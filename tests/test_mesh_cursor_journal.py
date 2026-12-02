@@ -26,7 +26,10 @@ What the tests below hold on to:
   snapshot, and a stale journal line replayed onto it moves it back, which
   asks for a re-delivery and loses no message;
 * the write is safe to call from a thread, which is what moving the delivery
-  path off the event loop (claunch-oopm9) will need.
+  path off the event loop (claunch-oopm9) will need;
+* the cursor lock covers the rename, not the write: a worker's slow snapshot
+  rewrite does not make a loop caller that appends a journal line wait for
+  its duration (claunch-52egj).
 * a full write that lands between an off-loop write's text and its worker
   taking the lock is not overwritten by that older text: every text carries
   the stamp it was built at, and a worker skips a text no newer than the one
@@ -588,3 +591,180 @@ def test_the_same_snapshot_on_the_loop_still_trips_the_guard(tmp_path, home, loo
     with loop_io_guard():
         with pytest.raises(_loop_io_guard.LoopIOError):
             asyncio.run(on_the_loop())
+
+
+def test_a_worker_snapshot_write_does_not_hold_the_cursor_lock(
+    tmp_path, home, monkeypatch
+):
+    """claunch-52egj: the loop must not wait on a worker's slow write.
+
+    A peer write-off rewrites the whole snapshot on a worker. Before this,
+    that worker held ``_cursor_lock`` across the whole ``write_text`` --
+    seconds on a busy disk (claunch-0ephi.17) -- and a loop caller that
+    appended a journal line sat behind it. The lock now covers the rename
+    only, so this test gates the write and has the loop append while it is
+    held open. The gate is a safety valve, not the assertion: what is
+    asserted is that the lock is free and the line lands before it opens.
+    """
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.cursors["w1"] = 3
+    entered = threading.Event()
+    gate = threading.Event()
+    real = mm._write_cursor_text
+
+    def slow(mesh_, text):
+        entered.set()
+        assert gate.wait(10), "the test never opened the gate"
+        return real(mesh_, text)
+
+    monkeypatch.setattr(mm, "_write_cursor_text", slow)
+
+    async def run():
+        task = asyncio.create_task(mm._persist_cursors_offloop(mesh))
+        assert await asyncio.to_thread(entered.wait, 10), "the worker never ran"
+        # The worker is inside the slow half; the lock must not be held.
+        assert not mm._cursor_lock.locked()
+        # A loop caller's append lands now, not once the gate opens.
+        mesh.cursors["w2"] = 7
+        mm._persist_cursors(mesh, changed={"members": ["w2"]})
+        assert json.loads(_journal_lines(d)[-1]) == {"m": {"w2": 7}}
+        gate.set()
+        await task
+
+    asyncio.run(run())
+
+    doc = json.loads((d / "cursors.json").read_text(encoding="utf-8"))
+    assert doc["members"] == {"w1": 3}
+    # The line was not in the text, so the journal was kept, not reset.
+    assert len(_journal_lines(d)) == 1
+    assert _reload(tmp_path).cursors == {"w1": 3, "w2": 7}
+    assert not list(d.glob("*.tmp")), "the write left a temp file behind"
+
+
+def test_a_full_write_on_another_thread_does_not_hold_the_lock(
+    tmp_path, home, monkeypatch
+):
+    """The same property for the synchronous full write (claunch-52egj).
+
+    ``_persist_cursors(mesh)`` keeps its contract -- it returns once the bytes
+    are on disk -- but the lock is taken only for the rename, so a caller
+    waiting on it is not waiting for the write's duration.
+    """
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.cursors["w1"] = 3
+    entered = threading.Event()
+    gate = threading.Event()
+    real = mm._write_cursor_text
+
+    def slow(mesh_, text):
+        entered.set()
+        assert gate.wait(10), "the test never opened the gate"
+        return real(mesh_, text)
+
+    monkeypatch.setattr(mm, "_write_cursor_text", slow)
+    done = []
+
+    def writer():
+        mm._persist_cursors(mesh)
+        done.append(True)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    assert entered.wait(10), "the writer never reached the slow half"
+    assert not mm._cursor_lock.locked()
+    gate.set()
+    thread.join(10)
+    assert done == [True]
+    assert not list(d.glob("*.tmp"))
+    assert json.loads((d / "cursors.json").read_text(encoding="utf-8"))["members"] == {
+        "w1": 3
+    }
+
+
+def test_a_line_appended_while_the_full_write_text_is_built_survives(
+    tmp_path, home, monkeypatch
+):
+    """claunch-52egj rework (review ask2-ec75fd78): count before the text.
+
+    The full write takes the journal's line count to decide whether the
+    landing may reset the journal. Reading it *after* building the text
+    counts a line the text does not hold, so the reset drops that position.
+    Here the append lands while the build is held open -- after the text
+    was produced, before it is landed -- and the reload must still see it.
+    """
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.cursors["w1"] = 3
+    entered = threading.Event()
+    gate = threading.Event()
+    real = mm._cursor_snapshot_string
+
+    def slow(mesh_):
+        text = real(mesh_)
+        entered.set()
+        assert gate.wait(10), "the test never opened the gate"
+        return text
+
+    monkeypatch.setattr(mm, "_cursor_snapshot_string", slow)
+    done = []
+
+    def writer():
+        mm._persist_cursors(mesh)
+        done.append(True)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    assert entered.wait(10), "the writer never built its text"
+    # The text predates this line, so the landing must keep the journal.
+    mesh.cursors["w2"] = 7
+    mm._persist_cursors(mesh, changed={"members": ["w2"]})
+    assert json.loads(_journal_lines(d)[-1]) == {"m": {"w2": 7}}
+    gate.set()
+    thread.join(10)
+    assert done == [True]
+    assert len(_journal_lines(d)) == 1, "the landing reset a journal the text lacked"
+    assert _reload(tmp_path).cursors == {"w1": 3, "w2": 7}
+    assert not list(d.glob("*.tmp"))
+
+
+def test_a_line_appended_while_the_offloop_text_is_built_survives(
+    tmp_path, home, monkeypatch
+):
+    """The same ordering for the off-loop write's text (review ask2-ec75fd78).
+
+    The text is built on the loop, which is what blocks here; the append
+    comes from another thread, the way a synchronous caller's does. With
+    the count read after the build, the landing resets the journal and the
+    position is gone.
+    """
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.cursors["w1"] = 3
+    entered = threading.Event()
+    gate = threading.Event()
+    real = mm._cursor_snapshot_string
+
+    def slow(mesh_):
+        text = real(mesh_)
+        entered.set()
+        assert gate.wait(10), "the test never opened the gate"
+        return text
+
+    monkeypatch.setattr(mm, "_cursor_snapshot_string", slow)
+
+    def append():
+        assert entered.wait(10), "the loop never built its text"
+        mesh.cursors["w2"] = 7
+        mm._persist_cursors(mesh, changed={"members": ["w2"]})
+        gate.set()
+
+    async def run():
+        task = asyncio.create_task(mm._persist_cursors_offloop(mesh))
+        thread = threading.Thread(target=append)
+        thread.start()
+        await task
+        thread.join(10)
+
+    asyncio.run(run())
+
+    assert len(_journal_lines(d)) == 1, "the landing reset a journal the text lacked"
+    assert _reload(tmp_path).cursors == {"w1": 3, "w2": 7}
+    assert not list(d.glob("*.tmp"))

@@ -15,13 +15,14 @@ and a failed spawn leaves the registry the way the synchronous path does.
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import sys
 import threading
 
 import pytest
 
 from claude_launcher import lineage, profile, store
-from claude_launcher.daemon import pty_backend
+from claude_launcher.daemon import db, pty_backend, search_records
 from claude_launcher.daemon.harness import SessionDef
 from claude_launcher.daemon.manager import SessionManager
 
@@ -167,6 +168,71 @@ def test_the_fake_pty_reports_eof_only_when_the_test_ends_it(spawns):
         # nothing but the fixture's own EOF could end it here.
         await asyncio.sleep(5.5)
         assert session.exited is False, "the fake PTY declared EOF on a timer"
+        session.pty.terminate()
+        await asyncio.sleep(0.05)
+
+    asyncio.run(run())
+
+
+def test_the_create_disk_writes_run_off_the_loop(spawns, monkeypatch):
+    """A create archives its opening task and writes the whole registry.
+
+    Both are sqlite writes, and on the loop they stopped the daemon: 2 of the
+    7 samples in a 3.783 s stall ran ``_registry_fields`` and
+    ``remember_many`` on the loop through ``_launched`` (claunch-0ephi.21).
+    ``launch_async`` hands both to one worker call and still returns only
+    after they are on disk -- the durability contract the loop-side write
+    had.
+    """
+    ran = []
+    real = SessionManager._launch_disk_writes
+
+    def recording(self, session):
+        ran.append(threading.get_ident())
+        return real(self, session)
+
+    monkeypatch.setattr(SessionManager, "_launch_disk_writes", recording)
+
+    async def run():
+        mgr = _manager()
+        session = mgr.stage(SessionDef(name="a", harness="py",
+                                       task="ship the kanban needle"))
+        loop_thread = threading.get_ident()
+        await mgr.launch_async(session)
+        assert ran and ran[0] != loop_thread, "the launch writes ran on the loop"
+        # One worker call ran both writes, and both landed before the await
+        # returned: the opening task and the registry record.
+        tasks = [r for r in search_records.rows("a") if r["kind"] == "opening-task"]
+        assert [r["text"] for r in tasks] == ["ship the kanban needle"]
+        names = {e["def"]["name"] for e in db.open_default().load_all()}
+        assert "a" in names
+        session.pty.terminate()
+        await asyncio.sleep(0.05)
+
+    asyncio.run(run())
+
+
+def test_a_failed_capture_or_registry_write_does_not_fail_the_launch(spawns, monkeypatch):
+    """The two writes are best effort: a disk that refuses them costs the
+    archive and the record, not the session (the contract claunch-0ephi.17
+    set for its off-loop writes)."""
+    from claude_launcher.daemon import manager as manager_mod
+
+    def broken_capture(*args, **kwargs):
+        raise sqlite3.OperationalError("disk is full")
+
+    def broken_persist(self):
+        raise RuntimeError("registry snapshot could not be built")
+
+    monkeypatch.setattr(manager_mod.search_records, "capture_task", broken_capture)
+    monkeypatch.setattr(SessionManager, "persist", broken_persist)
+
+    async def run():
+        mgr = _manager()
+        session = mgr.stage(SessionDef(name="a", harness="py", task="a task"))
+        launched = await mgr.launch_async(session)
+        assert launched is session and mgr.get("a") is session
+        assert session.pid == _Pty.pid
         session.pty.terminate()
         await asyncio.sleep(0.05)
 

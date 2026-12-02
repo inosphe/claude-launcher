@@ -121,6 +121,8 @@ RECEIPTS_MAX = 4000
 #: file keeps the name and the format it always had: an older daemon reading
 #: it sees exactly what it wrote.
 CURSOR_JOURNAL = "cursors.journal.jsonl"
+#: The whole-snapshot file the journal folds back into.
+CURSOR_SNAPSHOT = "cursors.json"
 CURSOR_JOURNAL_KEYS = {
     "members": "m",
     "links": "l",
@@ -2536,12 +2538,15 @@ class MeshManager:
         #: (claunch-ddewf.1). Today every caller runs on the event loop, but
         #: claunch-oopm9 moves the writes onto the delivery worker's thread --
         #: the journal keeps a line-per-write ordering and a byte count, and
-        #: two threads appending at once would interleave both.
+        #: two threads appending at once would interleave both. Held only
+        #: around the journal line, the snapshot's rename and its reset: the
+        #: whole-snapshot ``write_text`` runs before the lock is taken, so a
+        #: loop caller never waits behind one (claunch-52egj).
         self._cursor_lock = threading.Lock()
         #: Orders snapshot texts against each other (claunch-0ephi.17 rework,
-        #: review ask2-c1b3304c). Held only while a text is built and stamped;
-        #: never taken while ``_cursor_lock`` is not already held, so the
-        #: lock order is one way: ``_cursor_lock`` -> this one.
+        #: review ask2-c1b3304c). Held only while a text is built and stamped,
+        #: and released before ``_cursor_lock`` is taken: neither is ever held
+        #: while the other is.
         self._cursor_stamp_lock = threading.Lock()
         #: Sessions whose join briefing the onboarding path is folding into a
         #: single opening block. Held only for the length of one join call.
@@ -13657,11 +13662,16 @@ class MeshManager:
         mutation of ``mesh.cursors`` stays the caller's, as before.
         """
         try:
+            if changed is None:
+                # The full write keeps its synchronous contract -- the caller
+                # returns once the bytes are on disk -- but the lock is taken
+                # only for the rename: a loop caller that arrives while a
+                # worker writes a slow snapshot must not seat itself behind
+                # that write (claunch-52egj).
+                self._write_cursor_snapshot(mesh)
+                return
+            complete = False
             with self._cursor_lock:
-                if changed is None:
-                    self._write_cursor_snapshot(mesh)
-                    self._reset_cursor_journal(mesh)
-                    return
                 line: Dict[str, Dict[str, Any]] = {}
                 for table, keys in changed.items():
                     journal_key = CURSOR_JOURNAL_KEYS.get(table)
@@ -13710,12 +13720,17 @@ class MeshManager:
                     fh.flush()
                 mesh._cursor_journal_lines += 1
                 mesh._cursor_journal_bytes += len(payload)
-                if (
+                complete = (
                     mesh._cursor_journal_lines >= CURSOR_JOURNAL_COMPACT
                     or mesh._cursor_journal_bytes >= CURSOR_JOURNAL_MAX_BYTES
-                ):
-                    self._write_cursor_snapshot(mesh)
-                    self._reset_cursor_journal(mesh)
+                )
+            # Compaction folds the journal back into the snapshot outside the
+            # lock. A line another thread appends in between is left in the
+            # journal -- the landing resets it only when no line arrived
+            # since the text was built -- so a replay applies that line on
+            # top of the newer snapshot instead of losing it.
+            if complete:
+                self._write_cursor_snapshot(mesh)
         except OSError as exc:
             log.warning("mesh %r: cannot persist cursors: %s", mesh.name, exc)
 
@@ -13743,7 +13758,12 @@ class MeshManager:
         was being written: a line appended after the text was built is not
         in it, so truncating the journal would lose that position until the
         next write of the same key. Leaving the journal alone is always safe
-        -- a replay applies its lines on top of the newer snapshot.
+        -- a replay applies its lines on top of the newer snapshot. The line
+        count is read before the text is built, and that order is the guard
+        itself: read after, it counts a line the text does not hold and the
+        reset loses it (claunch-52egj rework, review ask2-ec75fd78). A count
+        read early can only be too small, which skips a reset a replay then
+        covers.
 
         A full write can also land between this call and the worker taking
         the lock -- another off-loop write queued after this one, or a caller
@@ -13754,8 +13774,8 @@ class MeshManager:
         stamp is what makes the two-off-loop-writes case come out right in
         both lock orders -- the later text wins whichever worker runs first.
         """
-        text, stamp = self._cursor_snapshot_text(mesh)
         lines = mesh._cursor_journal_lines
+        text, stamp = self._cursor_snapshot_text(mesh)
         await asyncio.to_thread(
             self._write_cursor_text_locked, mesh, text, lines, stamp
         )
@@ -13771,29 +13791,61 @@ class MeshManager:
         backlog and tells failed senders only when this returns.
         """
         try:
-            with self._cursor_lock:
-                if stamp <= mesh._cursor_landed_stamp:
-                    return
-                self._write_cursor_text(mesh, text)
-                mesh._cursor_landed_stamp = stamp
-                if mesh._cursor_journal_lines == journal_lines:
-                    self._reset_cursor_journal(mesh)
+            self._land_cursor_text(mesh, text, journal_lines, stamp)
         except OSError as exc:
             log.warning("mesh %r: cannot persist cursors: %s", mesh.name, exc)
 
-    def _write_cursor_snapshot(self, mesh: Mesh) -> None:
-        """Rewrite ``cursors.json`` from memory (the caller holds the lock).
+    def _land_cursor_text(
+        self, mesh: Mesh, text: str, journal_lines: int, stamp: int
+    ) -> None:
+        """Write ``text`` to a temp file, then rename it in under the lock.
 
-        A synchronous write always lands -- its text is built here, under the
-        lock, so it is the newest text there is. Its stamp is taken with the
-        text, so an off-loop text built earlier skips instead of writing over
-        it; a failed write leaves both the stamp and the landed mark where
-        they were, or the disk would keep the older snapshot with nothing
-        newer coming.
+        The slow half -- ``write_text`` of the whole snapshot, seconds on a
+        busy disk (claunch-0ephi.17: 7.331 s) -- runs before the lock is
+        taken, so a caller that arrives meanwhile waits for a rename, not for
+        the write (claunch-52egj: the loop blocked on a worker's rewrite).
+
+        The lock covers the stamp check, the rename and the journal reset.
+        The stamp keeps the newer text whichever writer reaches the lock
+        first (claunch-0ephi.17 rework, review ask2-c1b3304c); a text no newer
+        than the one already on disk is dropped whole, and the journal is
+        reset only when no line was appended since the text was built
+        (:meth:`_persist_cursors_offloop` says why). The temp file is removed
+        on every path but a successful rename.
         """
+        tmp = self._write_cursor_text(mesh, text)
+        try:
+            with self._cursor_lock:
+                if stamp <= mesh._cursor_landed_stamp:
+                    return
+                atomic.replace(tmp, self._mesh_dir(mesh.name) / CURSOR_SNAPSHOT)
+                mesh._cursor_landed_stamp = stamp
+                if mesh._cursor_journal_lines == journal_lines:
+                    self._reset_cursor_journal(mesh)
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+    def _write_cursor_snapshot(self, mesh: Mesh) -> None:
+        """Rewrite ``cursors.json`` from memory, synchronously.
+
+        The text is built here and the bytes are written before the cursor
+        lock is taken: the write still lands before this returns (the reload
+        contract), but no other caller -- the loop or a worker -- waits on
+        the lock for the duration of it (claunch-52egj). The journal's line
+        count is read before the text is built -- a line that lands while
+        the text is being built is not in it, and counting it would let the
+        reset drop it (claunch-52egj rework, review ask2-ec75fd78). Its stamp is taken
+        with the text, so an off-loop text built earlier skips instead of
+        writing over it; a failed write leaves both the stamp and the landed
+        mark where they were, or the disk would keep the older snapshot with
+        nothing newer coming.
+        """
+        lines = mesh._cursor_journal_lines
         text, stamp = self._cursor_snapshot_text(mesh)
-        self._write_cursor_text(mesh, text)
-        mesh._cursor_landed_stamp = stamp
+        self._land_cursor_text(mesh, text, lines, stamp)
 
     def _cursor_snapshot_text(self, mesh: Mesh) -> "tuple[str, int]":
         """The snapshot text and its stamp, taken together (order: text).
@@ -13807,12 +13859,20 @@ class MeshManager:
             mesh._cursor_write_stamp += 1
             return self._cursor_snapshot_string(mesh), mesh._cursor_write_stamp
 
-    def _write_cursor_text(self, mesh: Mesh, text: str) -> None:
-        """Write a snapshot's text to ``cursors.json`` (the caller holds the lock)."""
-        path = self._mesh_dir(mesh.name) / "cursors.json"
+    def _write_cursor_text(self, mesh: Mesh, text: str) -> Path:
+        """Write a snapshot's text to a temp file beside ``cursors.json``.
+
+        The slow half of every snapshot write, and why it is a separate step:
+        the caller holds the cursor lock only for the rename that follows
+        (:meth:`_land_cursor_text`), so the bytes must be on disk before the
+        lock is taken. The temp name is unique per writer
+        (:func:`atomic.scratch`), which also removes it if the write raises;
+        the caller removes it once the rename has (or has not) happened.
+        """
+        path = self._mesh_dir(mesh.name) / CURSOR_SNAPSHOT
         with atomic.scratch(path) as tmp:
             tmp.write_text(text, encoding="utf-8")
-            atomic.replace(tmp, path)
+        return tmp
 
     def _cursor_snapshot_string(self, mesh: Mesh) -> str:
         """The snapshot as JSON text, built on the calling (loop) thread.

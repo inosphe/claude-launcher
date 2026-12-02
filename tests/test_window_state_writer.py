@@ -229,3 +229,51 @@ def test_a_pending_save_is_not_rolled_back_by_a_load(tmp_path):
             assert w.flush(5)
 
     asyncio.run(run())
+
+
+def test_two_intervals_in_one_manager_share_the_state_lock(tmp_path):
+    """One daemon's next interval serializes with its own handed-over write.
+
+    The lock keeps travelling with the write inside one process too
+    (claunch-we4h7.1): the interval that saved hands the lock to the writer
+    and gets it back only after the last pending text has landed, so a second
+    interval -- same manager, same process -- must wait for that release. The
+    assertion is the order (both decisions in the file, first one first), not
+    the duration: a time bound would move with the machine's load.
+    """
+
+    async def run():
+        w = _make(tmp_path, caps=(1, 2))
+        gate = threading.Event()
+
+        def held_write(text: str) -> None:
+            gate.wait(5)
+            w._write_state_text(text)
+
+        w._state_writer._write = held_write
+        w.start()
+        try:
+            first = await w.acquire("targeted", session="a", pid=os.getpid())
+            assert first["granted"]
+            # The interval handed the lock to the writer; nothing released it.
+            assert w._state_writer._release, "the lock did not travel with the write"
+            path = tmp_path / "window.json"
+            before = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            assert "a" not in [h["session"] for h in before.get("holders", [])], (
+                "the first decision was on disk before its write landed"
+            )
+
+            gate.set()
+            assert w.flush(5)
+            assert w._state_writer._release == [], "the writer did not release the lock"
+
+            second = await w.acquire("targeted", session="b", pid=os.getpid())
+            assert second["granted"]
+            assert w.flush(5)
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            assert [h["session"] for h in doc["holders"]] == ["a", "b"]
+        finally:
+            gate.set()
+            w.close(2)
+
+    asyncio.run(run())
