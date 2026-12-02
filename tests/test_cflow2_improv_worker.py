@@ -5878,11 +5878,23 @@ def test_a_user_skip_marker_is_valid_evidence_for_landing_and_rebase():
     assert "`user — `" in validation
 
 
+def _pending_wait_until(doc):
+    """The ``until`` the round loop's ``pending-wait`` carries."""
+    rounds = _find_id(doc["body"], "rounds")
+    gate = _find_id(rounds, "pending-gate")
+    wait = _find_id(gate, "pending-wait")
+    assert wait is not None, "pending-gate carries no pending-wait"
+    return wait["wait"]["until"]
+
+
 def test_a_skipped_pending_item_is_settled_and_the_watch_leaves_it_alone():
     """The vocabulary decision (claunch-fnu6g.9, parent condition 1): skipped
     is a real status and settled, so (a) the 60 s watch does not probe it and
     cannot turn it back into finished, and (b) it blocks neither ``done`` nor
-    ``pending-wait`` -- those count running/lost/finished/green only."""
+    the ``pending-wait`` choice guard -- those count running/lost/finished/green
+    only. claunch-az237.35 adds the other side: a settled skip is a *wake*
+    reason for the wait (with running == 0), so it is named in ``until`` while
+    staying out of the judgement guards."""
     from claude_launcher.cflow2 import collections
 
     doc = _tracked_yaml(V2)
@@ -5897,14 +5909,30 @@ def test_a_skipped_pending_item_is_settled_and_the_watch_leaves_it_alone():
              "seq": 1}
     assert collections.unsettled(state, spec) == []
 
-    # the round-end counts are untouched: a skipped item is in none of them
+    # the round-end judgements are untouched: a skipped item is in none of them
     doc_text = V2.read_text(encoding="utf-8")
     for expr in ("count('pending_tests', 'running') == 0",
                  "count('pending_tests', 'lost') == 0",
                  "count('pending_tests', 'finished') == 0",
                  "count('pending_tests', 'green') == 0"):
         assert expr in doc_text, expr
-    assert "count('pending_tests', 'skipped')" not in doc_text
+
+    # the wake side (claunch-az237.35): the wait names the settled statuses.
+    until = _pending_wait_until(doc)
+    assert "count('pending_tests', 'skipped') > 0" in until
+    assert "count('pending_tests', 'dropped') > 0" in until
+    assert "count('pending_tests', 'running') == 0" in until
+    # every declared status that can still produce a pending result is named:
+    # a new pre-start status added later fails here until the wait is revisited.
+    for status in values:
+        if status in decl["status"]["settled"] or status in ("green", "red"):
+            continue
+        assert "count('pending_tests', '%s')" % status in until, status
+    # ... and the judgement guards still do not count the settled statuses
+    done = doc["procedures"]["queue-recheck"]["body"]["choose"]["options"]["done"]["when"]
+    assert "skipped" not in done and "dropped" not in done
+    pending = doc["procedures"]["queue-recheck"]["body"]["choose"]["options"]["pending-wait"]["when"]
+    assert "skipped" not in pending and "dropped" not in pending
 
 
 def test_pending_collect_judges_a_skip_receipt_as_skipped_not_green():
@@ -6240,34 +6268,206 @@ def test_a_pending_round_closes_without_landing_and_lands_once_green(tmp_path, m
     assert [t["label"] for t in st["tasks"]] == ["test-continued"]
 
 
-def test_a_lost_run_left_after_the_collect_goes_to_a_person(tmp_path, monkeypatch):
-    """lost is outside the cap (it counts running only), so a collect that
-    reports ok without starting the run again must not pass silently: the
-    boundary asks a person (pending-stall) instead of opening the next step."""
+#: The reason s7484-a's queue row carried (a person skipped the queued run).
+_PERSON_SKIP_REASON = ("skip — 테스트 스킵하고 진행하자 "
+                       "(user web; pending_verdict: a person skipped the run)")
+#: A machine lost: the run ended without a measurement, nobody decided.
+_MACHINE_LOST_REASON = ("lost (targeted-done; pending_verdict: the receipt says "
+                        "the run did not measure)")
+
+
+def _pending_tool(tmp_path):
+    """The engine's ``do: run`` executes in the run cwd; give it the classifier
+    it calls there (the canonical node's argv names ``tools/pending_lost.py``)."""
+    import shutil
+
+    target = tmp_path / "tools"
+    target.mkdir(exist_ok=True)
+    shutil.copy(Path(__file__).resolve().parents[1] / "tools" / "pending_lost.py",
+                target / "pending_lost.py")
+
+
+def _to_pending_wait(tmp_path, monkeypatch):
+    """One deferred run on the queue, then queue-recheck's pending-wait pick."""
     from claude_launcher.cflow2 import runtime
 
+    _pending_tool(tmp_path)
     st, kw = _pending_run(tmp_path, monkeypatch)
     st = runtime.report(_one(st, "test-continued"), "ok",
-                        {"branch": "s1-x", "base": "master", "done": "/s/x.exit", "pid": 7,
-                         "open": True}, **kw)
+                        {"branch": "s1-x", "base": "master", "done": "/s/x.exit",
+                         "pid": 7, "open": True}, **kw)
     st = runtime.report(_one(st, "tests-pending-mark"), "ok",
                         {"open": False, "branch": "s1-x", "tip": "abc123"}, **kw)
     choice, _ = _recheck_options(st)
-    st = runtime.select(choice["instance"], "pending-wait", reason="nothing else queued", **kw)
+    st = runtime.select(choice["instance"], "pending-wait",
+                        reason="nothing else queued", **kw)
+    assert st["status"] == "running" and not st["tasks"] and not st["choices"]
+    return st, kw
+
+
+def _set_item(kw, branch, **fields):
+    from claude_launcher.cflow2 import runtime
+
+    # now=2.0 keeps the fixture's clock before the 7200 s deadline; the change
+    # itself may finish a ``wait: until`` in the same call.
+    runtime.collection_op("set", "pending_tests", principal="driver", key=branch,
+                          fields=fields, cwd=kw["cwd"], scope=kw["scope"], now=2.0)
+
+
+def _wake(kw):
+    from claude_launcher.cflow2 import runtime
+
+    # A tick on the fixture's clock, before the 7200 s deadline: these tests
+    # measure the until, not the timeout (the timeout path has its own test).
+    return runtime.status(cwd=kw["cwd"], scope=kw["scope"], now=2.0)
+
+
+def test_a_settled_skip_wakes_the_pending_wait_and_recheck_closes(tmp_path, monkeypatch):
+    """s7484-a (claunch-az237.35): the queued run was skipped by a person after
+    it was already on the queue. The wait must wake on that settled row and
+    queue-recheck must close -- not sleep the 7200 s clock into pending-hold."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _to_pending_wait(tmp_path, monkeypatch)
+    _set_item(kw, "s1-x", status="skipped", reason=_PERSON_SKIP_REASON)
+    st = _wake(kw)
+    assert _pending_items(kw)["s1-x"]["status"] == "skipped"
+    choice, names = _recheck_options(st)
+    assert "done" in names and "pending-wait" not in names and "land-round" not in names
+    assert not [t for t in st["tasks"] if "pending-hold" in t["label"]]
+    st = runtime.select(choice["instance"], "done",
+                        reason="only a settled skip is left", **kw)
+    # done leaves the rounds loop for settle: the skip is not waited on again.
+    entered = [e.get("node") for e in runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
+               if e.get("event") == "entered"]
+    assert any("settle" in str(n) for n in entered), entered[-10:]
+    labels = [t["label"] for t in st["tasks"]]
+    assert not [x for x in labels if "pending-wait" in x or "pending-hold" in x], labels
+
+
+def test_a_skip_does_not_wake_while_another_run_is_in_flight(tmp_path, monkeypatch):
+    """A settled skip among rows still in flight is not a wake: the round keeps
+    waiting for the run that can still produce a result (parent th-39550b)."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _to_pending_wait(tmp_path, monkeypatch)
+    runtime.collection_op("push", "pending_tests", principal="driver",
+                          item={"branch": "s1-y", "base": "master", "done": "/s/y.exit"},
+                          cwd=kw["cwd"], scope=kw["scope"], now=2.0)
+    _set_item(kw, "s1-x", status="skipped", reason=_PERSON_SKIP_REASON)
+    st = _wake(kw)
+    assert not st["tasks"] and not st["choices"], (st["tasks"], st["choices"])
+    assert _pending_items(kw)["s1-y"]["status"] == "running"
+
+
+def test_a_dropped_row_wakes_the_pending_wait(tmp_path, monkeypatch):
+    """drop settles a row the same way a person's skip does (claunch-az237.35)."""
+    st, kw = _to_pending_wait(tmp_path, monkeypatch)
+    _set_item(kw, "s1-x", status="dropped")
+    st = _wake(kw)
+    choice, names = _recheck_options(st)
+    assert "done" in names and "pending-wait" not in names
+
+
+def test_a_finished_row_beside_a_skip_is_collected_after_the_wake(tmp_path, monkeypatch):
+    """finished 1 + skipped 1, running 0 (parent m-ea2ea281): the wait wakes on
+    the finished row, the boundary collects it, and the skip does not change
+    what the finished result means -- land-round opens, done stays closed."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _to_pending_wait(tmp_path, monkeypatch)
+    runtime.collection_op("push", "pending_tests", principal="driver",
+                          item={"branch": "s1-y", "base": "master", "done": "/s/y.exit"},
+                          cwd=kw["cwd"], scope=kw["scope"], now=2.0)
+    runtime.watch_apply(kw["cwd"], kw["scope"], "pending_tests", "s1-y", 0, now=2.0)
+    _set_item(kw, "s1-x", status="skipped", reason=_PERSON_SKIP_REASON)
+    st = _wake(kw)
+    assert [t["label"].rsplit("/", 1)[-1] for t in st["tasks"]] == ["pending-collect"]
+    _set_item(kw, "s1-y", status="green")
+    st = runtime.report(_collect_task(st), "ok",
+                        {"green": ["s1-y"], "red": [], "rerun": []}, **kw)
+    choice, names = _recheck_options(st)
+    assert "land-round" in names and "done" not in names
+
+
+def test_a_lost_run_left_after_the_collect_goes_to_a_person(tmp_path, monkeypatch):
+    """lost is outside the cap (it counts running only), so a collect that
+    reports ok without starting the run again must not pass silently: the
+    boundary asks a person (pending-hold) instead of opening the next step.
+    The row's reason carries a machine verdict, so the person-skip triage
+    leaves it for the collect task (direction b of th-39550b m-2aa89ac3)."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _to_pending_wait(tmp_path, monkeypatch)
     # the watch: exit 3 (no done-file, process gone) -> lost; the wait ends
     runtime.watch_apply(kw["cwd"], kw["scope"], "pending_tests", "s1-x", 3, now=2.0)
-    st = runtime.status(cwd=kw["cwd"], scope=kw["scope"])
+    _set_item(kw, "s1-x", reason=_MACHINE_LOST_REASON)
+    st = _wake(kw)
     assert _pending_items(kw)["s1-x"]["status"] == "lost"
     # the collect reports ok but leaves the record lost
     st = runtime.report(_collect_task(st), "ok",
                         {"green": [], "red": [], "rerun": []}, **kw)
     entered = [e.get("node") for e in runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
                if e.get("event") == "entered"]
-    assert any("pending-stall" in str(n) for n in entered), entered[-10:]
+    assert any("pending-hold" in str(n) for n in entered), entered[-10:]
     [ask] = st["tasks"]
-    assert ask["label"].endswith("pending-stall-choice/ask-frame"), ask["label"]
+    assert ask["label"].endswith("pending-hold-choice/ask-frame"), ask["label"]
     assert not [c for c in st["choices"]
                 if "next-round" in [o["name"] for o in c["options"]]]
+
+
+def test_a_person_skipped_lost_row_is_settled_without_a_card(tmp_path, monkeypatch):
+    """The s7484-a state as a lost row (skip verdict + process gone): the
+    engine's pending-lost-triage reads the exact ``pending_verdict:`` value and
+    moves it to skipped -- no relaunch, no collect task, no pending-hold card
+    (direction a of th-39550b m-2aa89ac3)."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _to_pending_wait(tmp_path, monkeypatch)
+    _set_item(kw, "s1-x", status="lost", reason=_PERSON_SKIP_REASON)
+    st = _wake(kw)
+    assert _pending_items(kw)["s1-x"]["status"] == "skipped"
+    assert not [t for t in st["tasks"] if "pending-hold" in t["label"]], st["tasks"]
+    assert not [t for t in st["tasks"] if t["label"].endswith("pending-collect")]
+    choice, names = _recheck_options(st)
+    assert "done" in names and "pending-wait" not in names
+
+
+def test_the_lost_triage_and_the_single_hold_card_are_wired():
+    """claunch-az237.35: the round-boundary collect runs the engine's exact
+    ``pending_verdict:`` triage before the agent task and before the card, and
+    the stall card is gone -- one pending-hold serves the timeout and the
+    undecided lost."""
+    doc = _tracked_yaml(V2)
+    procs = doc["procedures"]
+    assert "pending-stall" not in procs and "pending-stall-apply" not in procs
+    assert "pending-stall" not in V2.read_text(encoding="utf-8")
+
+    triage = _find_id(procs["pending-collect-run"]["body"], "pending-lost-triage")
+    loop = triage["try"][0]["foreach"]
+    assert loop["in"] == "items('pending_tests', 'lost')"
+    call = loop["do"][0]
+    assert call["call"] == "pending-lost-one"
+    assert call["with"] == {"branch": "$row.branch", "reason": "$row.reason"}
+
+    one = procs["pending-lost-one"]["nodes"]["triage"]
+    assert one["executor"] == ["engine"]
+    cmd = one["do"][0]["run"]["cmd"]
+    assert "'tools/pending_lost.py'" in cmd and "'--reason'" in cmd
+    move = one["do"][1]
+    assert move["set"]["fields"]["status"].strip("'\"") == "skipped"
+    assert "person_skip" in move["when"]
+
+    hold = procs["pending-hold"]
+    [card] = hold["body"]
+    topic = " ".join(card["with"]["topic"].split())
+    assert "skipped·dropped는 settled" in topic
+    assert "다시 묻지 않는다" in topic
+    assert "pending_verdict: a person skipped the run" in topic
+    assert set(card["cases"]) == {"rerun", "drop", "hold"}
+    text = V2.read_text(encoding="utf-8")
+    assert text.count("timeout: {call: pending-hold}") == 2  # wait + cap
+    assert "then: {call: pending-hold}" in text                 # lost left
 
 
 def test_a_lost_run_is_marked_by_the_watch():
