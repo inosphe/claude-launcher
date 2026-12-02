@@ -1389,6 +1389,11 @@ def build_app(
     # reason: a holder that dies must release without a human noticing.
     window = window if window is not None else window_mod.WindowManager(manager)
     app["window"] = window
+    # Flush the window's off-loop state writer before the process ends. The
+    # writer itself is started by the daemon bootstrap (``__main__``), so a
+    # test that builds the app directly keeps the inline write and no thread
+    # (claunch-we4h7).
+    app.on_shutdown.append(_close_window)
     # Test load running without a grant (2026-11-17): scanned off the loop
     # by the clock __main__ starts, charged against the window's budget.
     from . import window_unwindowed
@@ -2350,6 +2355,19 @@ async def _stop_rag(app: web.Application) -> None:
 
 async def _stop_stats_worker(app: web.Application) -> None:
     await app["stats_worker"].close()
+
+
+async def _close_window(app: web.Application) -> None:
+    """Flush the window's off-loop state writer before the process ends.
+
+    The write runs on its own thread (claunch-we4h7); a shutdown that returns
+    before it lands would leave the file a decision behind. ``to_thread``
+    keeps the join off the loop, and the join itself is bounded.
+    """
+    window = app.get("window")
+    closer = getattr(window, "close", None)
+    if closer is not None:
+        await asyncio.to_thread(closer)
 
 
 async def _start_loop_lag(app: web.Application) -> None:
