@@ -38,6 +38,8 @@ line, but the badge stayed for the rest of the fifteen minutes).
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 import time
 from dataclasses import dataclass
@@ -69,6 +71,26 @@ SCAN_INTERVAL = 1.0
 #: caps it, so a session whose stop truly ended without its screen changing
 #: is told again within the cap.
 NOTICE_HOLD_CAP = 6 * 3600.0
+
+#: Most characters kept from one screen row before the catalogue is run over
+#: it. The rows are materialized from the grid and joined, so one very wide
+#: row (or one that arrived with a megabyte of text on it) made the scan
+#: unbounded -- 5.222s of event-loop stall on boot a3468b137, whose cause
+#: was never reproduced against 65 KB of text (claunch-0ephi.20). The cap is
+#: per row, not on the joined text: keeping every row keeps both the
+#: ``_message_from`` row offsets and the "same window" fallback rule intact,
+#: so a truncated window decides exactly like the untruncated one would.
+SCAN_ROW_CHARS = 2000
+
+#: A scan whose read (grid rows, on the loop) or whose match (on a worker
+#: thread) takes at least this long is logged with its text size, so the
+#: next stall can be attributed instead of guessed at. Below it the log
+#: would only cost what the instrumentation is meant to measure.
+SCAN_SLOW_MS = 50.0
+
+#: The daemon log; the session module logs under its package name and the
+#: daemon's handler picks that up the same way.
+log = logging.getLogger(__name__)
 
 #: A row is skipped when it is a diff line: ``+ text``, ``- text``, or the
 #: line-numbered form a tool result uses (``  12 + text``). Writing a
@@ -437,6 +459,48 @@ def _message_from(text: str, rows: List[str], start: int, limit: int = 400) -> s
     return " ".join(text[begin: begin + limit].split())
 
 
+@dataclass(frozen=True)
+class _Window:
+    """One scan's live region: the rows read and the text they join into.
+
+    ``raw_chars`` is what the rows held before :data:`SCAN_ROW_CHARS` cut
+    them, so a truncated window is visible in the log and not just in the
+    absence of a match.
+    """
+
+    now: float
+    rows: List[str]
+    text: str
+    raw_chars: int
+
+    @property
+    def truncated(self) -> bool:
+        # Compare the rows kept against what they held, not ``len(text)``:
+        # the join puts a space between rows, and one cut character in a
+        # 16-row window hides behind those spaces (claunch-0ephi.20 review).
+        return sum(len(row) for row in self.rows) < self.raw_chars
+
+
+def _log_scan(harness: str, window: "_Window", found, read_ms: float,
+              match_ms: float) -> None:
+    """Write one scan's size and cost, when it is worth a line in the log.
+
+    A normal scan is a few milliseconds over a couple of kilobytes; logging
+    every one of them would cost what it measures. A slow read or match, or
+    a window the cap had to cut, is the case the next stall is attributed
+    from (claunch-0ephi.20) -- so those go to the log, truncated ones even
+    when fast, because they change what the scan could have seen.
+    """
+    if read_ms < SCAN_SLOW_MS and match_ms < SCAN_SLOW_MS and not window.truncated:
+        return
+    log.info(
+        "fault scan harness=%s rows=%d raw_chars=%d kept_chars=%d "
+        "truncated=%s match=%s read_ms=%.1f match_ms=%.1f",
+        harness, len(window.rows), window.raw_chars, len(window.text),
+        window.truncated, found[0].name if found else "-", read_ms, match_ms,
+    )
+
+
 class Detector:
     """One session's fault reading, computed from its rendered screen.
 
@@ -465,25 +529,65 @@ class Detector:
     def catalog(self) -> Catalog:
         return self._catalog
 
-    def scan(self, screen, now: Optional[float] = None) -> bool:
+    async def scan(self, screen, now: Optional[float] = None) -> bool:
         """Read the bottom of ``screen``; False when this call was throttled.
 
         The caller keeps its "screen unchanged" fingerprint only when this
         answers True, so a scan skipped by :data:`SCAN_INTERVAL` is retried
         on the next sample instead of waiting for the next screen change.
+
+        Reading the grid and recording the outcome stay on the caller's
+        thread (the screen's ``tail_lines`` takes the grid lock, and
+        ``_record`` is this detector's own state); only
+        :meth:`Catalog.match` -- the 28 catalogue patterns over the window
+        -- runs on a worker thread. That is the part whose cost is driven by
+        the text and which was found on the loop's stack when it stalled
+        (claunch-0ephi.20).
+        """
+        started = time.perf_counter()
+        window = self._window(screen, now)
+        read_ms = (time.perf_counter() - started) * 1000.0
+        if window is None:
+            return False
+        if not window.rows:
+            return True
+        match_started = time.perf_counter()
+        found = await asyncio.to_thread(
+            self._catalog.match, self.harness, window.text)
+        match_ms = (time.perf_counter() - match_started) * 1000.0
+        _log_scan(self.harness, window, found, read_ms, match_ms)
+        self._settle(window, found)
+        return True
+
+    def _window(self, screen, now: Optional[float] = None) -> Optional["_Window"]:
+        """The rows and text one scan runs over; None when throttled.
+
+        Returns a window with no rows when there is nothing to scan (no
+        patterns for this harness, or a live region of blank rows): the scan
+        still counts as run, exactly as it did before the rows were split
+        out of :meth:`scan`.
         """
         if not self._catalog.patterns_for(self.harness):
-            return True
+            return _Window(0.0, [], "", 0)
         now = self._clock() if now is None else now
         if now - self._last_scan < SCAN_INTERVAL:
-            return False
+            return None
         self._last_scan = now
-        rows = [row for row in screen.tail_lines(SCAN_ROWS) if _clean_row(row)]
-        if not rows:
-            return True
-        text = " ".join(rows)
-        found = self._catalog.match(self.harness, text)
+        raw = [row for row in screen.tail_lines(SCAN_ROWS) if _clean_row(row)]
+        rows = [row[:SCAN_ROW_CHARS] for row in raw]
+        return _Window(now, rows, " ".join(rows), sum(len(row) for row in raw))
+
+    def _settle(self, window: "_Window", found) -> None:
+        """Record (or clear) the outcome of one scan -- on the caller's thread."""
+        now, rows, text = window.now, window.rows, window.text
         if found is None:
+            if window.truncated:
+                # The cap cut part of the region away, so the miss may be
+                # the cap's rather than the screen's -- a truncated window
+                # cannot testify that the message left. Let the run close
+                # by its own window (or hold) instead (claunch-0ephi.20
+                # review, completion criterion 3).
+                return
             # No fault in the live region. This scan only ran because the
             # screen changed, so a record whose message is gone while rows
             # kept painting underneath it names a stop that is visibly over:
@@ -499,7 +603,7 @@ class Detector:
                 and now < max(previous["until"], previous.get("hold_until", 0.0))
             ):
                 previous["cleared"] = now
-            return True
+            return
         kind, _pattern, match = found
         message = _message_from(text, rows, match.start())
         status = _STATUS_CODE.search(text)
@@ -612,7 +716,6 @@ class Detector:
             "hold_until": hold_until,
             "cleared": None,
         }
-        return True
 
     def view(self, now: Optional[float] = None) -> Optional[dict]:
         """The last fault with its ``active`` flag (``None`` when never faulted)."""

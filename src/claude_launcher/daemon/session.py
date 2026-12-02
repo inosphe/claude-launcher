@@ -1980,7 +1980,9 @@ class Session(_StateNotified):
                 # moved can carry a new one, and the fingerprint is
                 # remembered only when the scan was actually allowed to
                 # run, so a throttled scan is retried on the next sample.
-                if hashes != self._fault_hashes and self._fault.scan(self.screen):
+                # The catalogue match runs on a worker thread
+                # (claunch-0ephi.20); the read and the record stay here.
+                if hashes != self._fault_hashes and await self._fault.scan(self.screen):
                     self._fault_hashes = hashes
                 new = self._compute_status(self.idle_threshold)
                 if new != self._status:
