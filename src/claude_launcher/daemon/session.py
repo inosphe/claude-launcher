@@ -1945,9 +1945,12 @@ class Session(_StateNotified):
         """The second half of a finish: the tail, the record and the hook.
 
         Split from the head (claunch-iufs8.2) so that a reap or a clock that
-        raises no longer skips the teardown. Every step here must still run
-        when an earlier one fails, which is why the drain -- the only step
-        that awaits work owned by another task -- is guarded on its own.
+        raises no longer skips the teardown. Every step here is guarded on its
+        own (claunch-iufs8.2.1): a record write, an exit broadcast or a pty
+        close that raises used to skip the steps after it -- including the
+        hook that tells the manager the session is gone. A guard logs and
+        moves on, because a session whose record or socket is broken still
+        has to end.
         """
         # The last words of a session are the ones somebody reads
         # afterwards, so the queue is rendered out rather than dropped
@@ -1958,17 +1961,37 @@ class Session(_StateNotified):
             await self._feeder.drain_now_async()
         except Exception:
             log.exception("tail drain of %r failed", self.sdef.name)
-        self._feeder.close()
+        try:
+            self._feeder.close()
+        except Exception:
+            log.exception("tail close of %r failed", self.sdef.name)
         if self._sampler:
-            self._sampler.cancel()
+            try:
+                self._sampler.cancel()
+            except Exception:
+                log.exception("sampler cancel of %r failed", self.sdef.name)
         try:
             self._log.close()
         except OSError:
             pass
-        self._stamp_missing_exit()
-        self._write_meta()
-        self._broadcast(("exit", self.exit_code))
-        self.pty.close()
+        except Exception:
+            log.exception("log close of %r failed", self.sdef.name)
+        try:
+            self._stamp_missing_exit()
+        except Exception:
+            log.exception("exit stamp of %r failed", self.sdef.name)
+        try:
+            self._write_meta()
+        except Exception:
+            log.exception("meta record of %r failed", self.sdef.name)
+        try:
+            self._broadcast(("exit", self.exit_code))
+        except Exception:
+            log.exception("exit broadcast of %r failed", self.sdef.name)
+        try:
+            self.pty.close()
+        except Exception:
+            log.exception("pty close of %r failed", self.sdef.name)
         if self.on_exit is not None:
             try:
                 self.on_exit(self)
