@@ -1360,7 +1360,21 @@ class SessionManager:
             # The replay off the loop (claunch-7l7b7), still before the spawn.
             await session.seed_screen_from_log_async()
         await session.start_async(*prepared[:3])
-        return self._launched(session, restoring, *prepared[2:])
+        launched = self._launched(session, restoring, *prepared[2:],
+                                  durable_done=not restoring)
+        if not restoring:
+            # The opening-task archive and the registry snapshot are both
+            # sqlite writes, and on the loop they stopped every socket and
+            # keystroke: 2 of the 7 samples in a 3.783 s stall ran
+            # ``_registry_fields`` and ``remember_many`` on the loop through
+            # ``_launched`` (claunch-0ephi.21). One worker call runs both,
+            # and this still returns only after they are on disk -- the
+            # durability contract the loop-side write had. The change hooks
+            # fire on the loop afterwards, where a RAG enqueue can see one
+            # (claunch-0ephi.16).
+            await asyncio.to_thread(self._launch_disk_writes, session)
+            self._run_change_hooks()
+        return launched
 
     def _admit_launch(self, session: Session, restoring: bool,
                       memory_override: bool = False) -> None:
@@ -1514,9 +1528,17 @@ class SessionManager:
         return argv, env, cwd, codex_home, known_codex_sessions
 
     def _launched(
-        self, session: Session, restoring: bool, cwd: str, codex_home, known_codex_sessions
+        self, session: Session, restoring: bool, cwd: str, codex_home, known_codex_sessions,
+        *, durable_done: bool = False,
     ) -> Session:
-        """Everything :meth:`launch` does after the spawn."""
+        """Everything :meth:`launch` does after the spawn.
+
+        ``durable_done`` says the caller has already run the launch's two disk
+        writes (:meth:`_launch_disk_writes`) or will, as ``launch_async`` does
+        on a worker thread after this returns (claunch-0ephi.21). The default
+        keeps the synchronous path exactly as it was: archive here, persist at
+        the end.
+        """
         if not restoring:
             self.events.record(session, "create", "세션 생성", cwd=cwd,
                                borrow=session.sdef.borrow)
@@ -1527,11 +1549,8 @@ class SessionManager:
             # it. Best effort for the same reason the event above is --
             # a session must not fail to start because an archive write
             # did.
-            try:
-                search_records.capture_task(session.sdef.name, session.sdef.task,
-                                            session.created_at or "")
-            except (OSError, sqlite3.Error):
-                log.exception("could not archive the opening task for %s", session.sdef.name)
+            if not durable_done:
+                self._archive_opening_task(session)
         if codex_home is not None and known_codex_sessions is not None:
             # The rollout appears a moment after the child starts, and the
             # scan that waits for it (``claim_new``) polls the whole rollout
@@ -1574,7 +1593,7 @@ class SessionManager:
             # each of which used to write the whole registry on the loop
             # (claunch-7l7b7). They share one write instead.
             self.persist_soon()
-        elif not restoring:
+        elif not restoring and not durable_done:
             # A restore persists once, after the last relaunch (restore_all).
             # Persisting here as well rewrote the whole registry -- every
             # record, exited ones included -- and re-read every live session's
@@ -1583,6 +1602,31 @@ class SessionManager:
             # the port is bound (claunch-t8bgj).
             self.persist()
         return session
+
+    def _archive_opening_task(self, session: Session, *, notify: bool = True) -> None:
+        """Archive the opening task; a failed write must not fail a launch."""
+        try:
+            search_records.capture_task(session.sdef.name, session.sdef.task,
+                                        session.created_at or "", notify=notify)
+        except (OSError, sqlite3.Error):
+            log.exception("could not archive the opening task for %s", session.sdef.name)
+
+    def _launch_disk_writes(self, session: Session) -> None:
+        """The two sqlite writes a create used to make on the loop.
+
+        ``launch_async`` hands this to ``asyncio.to_thread`` and awaits it, so
+        the caller still returns only after the records are on disk; what
+        leaves the loop is the wait itself (claunch-0ephi.21, whose stall
+        samples reached ``_registry_fields`` and ``remember_many`` through
+        ``_launched``). Both failures are logged and neither reaches the
+        launch: a session must start even when an archive or registry write
+        cannot land.
+        """
+        self._archive_opening_task(session, notify=False)
+        try:
+            self.persist()
+        except Exception:  # noqa: BLE001 -- an unbuildable record must not fail a launch
+            log.exception("failed to persist the session registry after launch")
 
     def flush_queued_input(self, session: Session) -> bool:
         """Type the operator lines queued while ``session`` was exited.

@@ -84,7 +84,7 @@ def run_change_hooks() -> None:
 OPENING_TASK_ID = "opening-task"
 
 
-def capture_task(session, task, at=""):
+def capture_task(session, task, at="", *, notify=True):
     """Archive a session's opening task so it outlives the registry entry.
 
     The task is already searchable while the session is registered, because
@@ -98,10 +98,14 @@ def capture_task(session, task, at=""):
     :func:`capture` stores structured snapshots -- embedding and the result
     excerpt both read this field, and JSON quoting would put escaped newlines
     in front of the reader.
+
+    ``notify=False`` is for a caller that hands the write to a worker thread
+    and runs :func:`run_change_hooks` itself on the loop afterwards -- the
+    same split as :func:`remember_many` (claunch-0ephi.21).
     """
     event = task_event(task, at)
     if event is not None:
-        remember(session, [event])
+        remember(session, [event], notify=notify)
     return event
 
 
