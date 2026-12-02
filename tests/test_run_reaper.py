@@ -53,6 +53,45 @@ STAND_IN = textwrap.dedent("""
 """)
 
 
+#: A stand-in pytest that starts the watcher, starts a marked child and an
+#: unmarked one, prints both pids and exits *normally* -- the other half of
+#: the contract (the incident's processes were found long after runs that had
+#: ended normally).
+NORMAL_EXIT = textwrap.dedent("""
+    import os, subprocess, sys
+    sys.path.insert(0, sys.argv[1])
+    import _run_reaper
+    mark = sys.argv[2]
+    os.environ[_run_reaper.MARK_ENV] = mark
+    _run_reaper.start_watcher(mark)
+    sleeper = [sys.executable, "-c", "import time; time.sleep(600)"]
+    marked = subprocess.Popen(sleeper, start_new_session=True)
+    env = {k: v for k, v in os.environ.items() if k != _run_reaper.MARK_ENV}
+    stranger = subprocess.Popen(sleeper, env=env, start_new_session=True)
+    print(marked.pid, stranger.pid, flush=True)
+""")
+
+#: A stand-in pytest whose watcher knows the run's base temp: it starts one
+#: child with its environment built from scratch whose argv names a path under
+#: that root, and one such child that names nothing. The stand-in is killed.
+KILLED_UNMARKED = textwrap.dedent("""
+    import os, subprocess, sys, time
+    sys.path.insert(0, sys.argv[1])
+    import _run_reaper
+    mark, root = sys.argv[2], sys.argv[3]
+    os.environ[_run_reaper.MARK_ENV] = mark
+    _run_reaper.start_watcher(mark, [root])
+    cfg = os.path.join(root, "server.cfg")
+    open(cfg, "w").close()
+    env = {"PATH": os.environ.get("PATH", "")}
+    sleeper = [sys.executable, "-c", "import time; time.sleep(600)"]
+    under = subprocess.Popen(sleeper + ["--config", cfg], env=env, start_new_session=True)
+    stranger = subprocess.Popen(sleeper, env=env, start_new_session=True)
+    print(under.pid, stranger.pid, flush=True)
+    time.sleep(600)
+""")
+
+
 def _alive(pid: int) -> bool:
     return _run_reaper._alive(pid)
 
@@ -92,6 +131,91 @@ def test_a_killed_runs_processes_in_other_sessions_are_ended():
                 os.kill(stranger, signal.SIGKILL)
             except OSError:
                 pass
+
+
+def test_a_run_that_exits_normally_ends_its_marked_children():
+    """The watcher runs when the write end closes for any reason -- a normal
+    exit as well as SIGKILL (claunch-8o0my). Only the killed path was pinned;
+    the 42-hour processes were found under runs that had ended normally."""
+    mark = f"reaper-test-{os.getpid()}-{os.urandom(4).hex()}"
+    stand_in = subprocess.Popen(
+        [sys.executable, "-c", NORMAL_EXIT, str(HERE), mark],
+        stdout=subprocess.PIPE, text=True)
+    marked = stranger = None
+    try:
+        marked, stranger = map(int, stand_in.stdout.readline().split())
+        assert stand_in.wait(timeout=30) == 0
+        assert _gone(marked), "a marked child outlived its normally-ended run"
+        assert _alive(stranger), "an unmarked process was killed"
+    finally:
+        if stand_in.poll() is None:
+            stand_in.kill()
+        _run_reaper.kill(mark)
+        for pid in (marked, stranger):
+            if pid:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+
+def test_a_killed_run_ends_an_unmarked_child_under_its_base_temp(tmp_path):
+    """A child whose environment was built from scratch has no mark, and the
+    session-end check cannot run after SIGKILL; the roots the watcher is given
+    are the only thing that ends it (claunch-8o0my). A child in the same
+    scrubbed environment that names nothing under the root survives, and the
+    watcher itself is never listed as a leftover of its own run."""
+    mark = f"reaper-test-{os.getpid()}-{os.urandom(4).hex()}"
+    root = tmp_path / "basetemp"
+    root.mkdir()
+    stand_in = subprocess.Popen(
+        [sys.executable, "-c", KILLED_UNMARKED, str(HERE), mark, str(root)],
+        stdout=subprocess.PIPE, text=True)
+    under = stranger = None
+    try:
+        under, stranger = map(int, stand_in.stdout.readline().split())
+        assert _run_reaper.marked(mark) == [], "a scrubbed child carries the mark"
+        found = _run_reaper.leftovers(mark, [str(root)], grace=0)
+        assert any(line.startswith(f"{under}:") for line in found)
+        assert not any("--reaper-root=" in line for line in found), found
+
+        stand_in.send_signal(signal.SIGKILL)
+        stand_in.wait(timeout=10)
+
+        assert _gone(under), "an unmarked child under the base temp outlived the killed run"
+        assert _alive(stranger), "a scrubbed child outside the root was killed"
+    finally:
+        if stand_in.poll() is None:
+            stand_in.kill()
+        _run_reaper.kill(mark, [str(root)])
+        for pid in (under, stranger):
+            if pid:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+
+def test_the_conftest_gives_the_watcher_the_run_base_temp(monkeypatch, tmp_path):
+    """The wiring, not just the library: the session start hands the run's base
+    temp to the watcher (claunch-8o0my). Without the roots the crash path has
+    nothing to find an unmarked child by."""
+    import types
+
+    import conftest
+
+    calls = []
+
+    def fake_start(mark, roots=()):
+        calls.append((mark, list(roots)))
+        return object()
+
+    monkeypatch.setattr(conftest._run_reaper, "start_watcher", fake_start)
+    monkeypatch.setattr(conftest, "_run_watcher", None)
+    config = types.SimpleNamespace(
+        _tmp_path_factory=types.SimpleNamespace(getbasetemp=lambda: tmp_path))
+    conftest._start_run_watcher(types.SimpleNamespace(config=config))
+    assert calls == [(conftest.PTYHOST_OWNER, [str(tmp_path)])]
 
 
 def test_leftovers_names_a_process_by_its_argv_under_the_base_temp(tmp_path):

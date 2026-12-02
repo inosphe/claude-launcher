@@ -198,14 +198,38 @@ _VM_ON_WINDOWS = pytest.mark.skip(
 _run_watcher = None
 
 
-def _start_run_watcher() -> None:
+def _watcher_roots(config) -> list:
+    """The run's base temp, for the watcher's crash path (claunch-8o0my).
+
+    A test that builds its child's environment from scratch leaves a process
+    with no owner mark; only its argv names this run's base temp. The
+    session-end check ends such a child on a normal exit, and nothing runs
+    after SIGKILL -- so the watcher gets the roots too. The factory is created
+    here if pytest has not built it yet: this hook may run before the tmpdir
+    plugin's own session start."""
+    try:
+        factory = getattr(config, "_tmp_path_factory", None)
+        if factory is None:
+            from _pytest.tmpdir import TempPathFactory
+
+            factory = TempPathFactory.from_config(config, _ispytest=True)
+            config._tmp_path_factory = factory
+        return [str(factory.getbasetemp())]
+    except Exception as exc:                        # noqa: BLE001
+        print(f"claunch-8o0my: base temp not known at start: {exc}", file=sys.stderr)
+        return []
+
+
+def _start_run_watcher(session=None) -> None:
     """Every pytest process, xdist workers included, gets its own watcher:
-    each has its own owner mark (``PTYHOST_OWNER`` below)."""
+    each has its own owner mark (``PTYHOST_OWNER`` below) and its own base
+    temp as the roots for the crash path."""
     global _run_watcher
     if _run_watcher is not None:
         return
+    roots = _watcher_roots(session.config) if session is not None else []
     try:
-        _run_watcher = _run_reaper.start_watcher(PTYHOST_OWNER)
+        _run_watcher = _run_reaper.start_watcher(PTYHOST_OWNER, roots)
     except Exception as exc:                        # noqa: BLE001
         print(f"claunch-8o0my: run reaper not started: {exc}", file=sys.stderr)
 
@@ -258,7 +282,7 @@ def pytest_testnodedown(node, error):
 def pytest_sessionstart(session):
     """Guard every direct pytest entry point, including unwrapped commands."""
     global _test_window_grant, _report_grant_id, _session_started, _result_file
-    _start_run_watcher()
+    _start_run_watcher(session)
     if os.environ.get("PYTEST_XDIST_WORKER"):
         return
     _session_started = time.monotonic()
