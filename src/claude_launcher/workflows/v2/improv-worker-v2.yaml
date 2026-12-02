@@ -1205,7 +1205,8 @@ rules:
         항목은 판단 필요로 남아 plan-wait가 기다린다.
       · `[claunch plan] The user EXCLUDED your plan's invariant <id>:` — 그 항목을 판단
         기준으로 쓰지 않고, 그 항목을 전제한 단계를 고친다. 같은 문장을 새 id로 다시
-        넣지 않는다.
+        넣지 않는다. plan_set은 제외된 항목을 목록에서 빼지 않고 그대로 되돌려 보낸다
+        (데몬은 누락을 거절한다).
       · `[claunch plan] The user CHANGED your plan's stance <축>: "a" -> "b"` — 다음
         갈림부터 새 수준을 따른다. 이미 한 단계·코드·커밋이 새 수준의 행동과 어긋나면
         규칙 plan-panel의 CHANGED 처리대로 되돌리거나 다시 한 뒤 plan을 고친다. 사용자가

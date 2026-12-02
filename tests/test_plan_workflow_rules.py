@@ -198,3 +198,17 @@ def test_handover_includes_adopted_obvious_items():
     for text in (plan, assign):
         assert "채택된 자명" in text and "동의한 항목" in text
         assert "사용자가 판정(동의)한 항목만" not in text
+
+
+def test_coordinator_carries_the_writing_criteria_itself():
+    # the coordinator definition does not include improv-worker-v2, so the criteria
+    # must be in a rule delivered to its align and assign nodes
+    doc = _coordinator()
+    rule = doc["rules"]["coordinator-plan"]
+    assert "improv-worker-v2" not in (doc.get("include") or [])
+    assert {"align", "assign"} <= set(rule["deliver"])
+    text = rule["text"]
+    for word in AXES + LEVELS + CLASSES + ("5개 이하", "수준별 행동은 구현하는"):
+        assert word in text, word
+    worker = _stance_text()
+    assert "5개 이하" in worker
