@@ -1804,3 +1804,28 @@ def test_the_receipt_of_a_worker_run_carries_the_snapshot_and_its_untracked_file
     measured = PoolScheduler._measured(info["ref"])
     assert measured["snapshot"] is True and measured["untracked"] == ["tests/test_new.py"]
     assert measured["tree"] == info["ref"]["tree"]
+
+
+def test_a_ref_that_became_live_during_the_scan_is_not_deleted(tmp_path, repo):
+    """claunch-i5bqz.19 (review G1): the answer of the scan is a few seconds
+    old when the deletion comes; the ref is looked at again first."""
+    clone, bare = repo
+    head = _git(clone, "rev-parse", "HEAD")
+    _git(clone, "push", "-q", "origin", f"{head}:refs/claunch/pool/late.1")
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.sched._candidate_tops = lambda: [(str(clone), "claunch")]
+        real_scan = rig.sched._scan
+
+        def scan_then_a_loan_pushes(plan):
+            rows = real_scan(plan)
+            rig.sched.loans["g"] = {"pushed": "refs/claunch/pool/late.1", "top": str(clone)}
+            return rows
+
+        rig.sched._scan = scan_then_a_loan_pushes
+        return await rig.sched.cleanup_refs(None, apply=True)
+
+    answer = asyncio.run(run())
+    assert answer["deleted"] == [] and answer["refused"][0]["why"] == "the deletion failed"
+    assert "refs/claunch/pool/late.1" in _git(bare, "for-each-ref", "--format=%(refname)")

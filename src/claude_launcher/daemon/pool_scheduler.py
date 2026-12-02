@@ -670,8 +670,10 @@ class PoolScheduler:
                 log.warning("pool scheduler: could not delete %s after %d tries; "
                             "the ref sweep takes it", item["ref"], item["tries"])
                 finished.append(item)
-        self.garbage = [g for g in self.garbage if not any(g is f for f in finished)]
-        self._save()
+        if finished:
+            self.garbage = [g for g in self.garbage if not any(g is f for f in finished)]
+        if finished or self.garbage:
+            self._save()
 
     # ---- refs nobody accounts for (claunch-i5bqz.19) --------------------- #
     #
@@ -776,7 +778,16 @@ class PoolScheduler:
         self._stamp(rows, plan["now"])
         return {"refs": rows, "grace": plan["grace"], "remote": plan["remote"]}
 
+    def _live_now(self, row: dict) -> bool:
+        """Whether a request or job accounts for the ref now: the scan is a
+        few seconds old, and a request made or a push finished meanwhile
+        (review G1). Loop only."""
+        local, remote = self._live_refs()
+        return row["ref"] in (local if row["where"] == "local" else remote)
+
     async def _delete_row(self, row: dict, plan: dict) -> bool:
+        if self._live_now(row):
+            return False
         if row["where"] == "local":
             return await asyncio.to_thread(pool_ref.delete_local, row["top"], row["ref"])
         return await asyncio.to_thread(self._delete_remote, row["top"], plan["remote"],
