@@ -44313,6 +44313,9 @@ async function poolJobRunHere(job) {
 function poolWaitingJobRow(job) {
   const row = el("div", "window-row pool-waiting");
   const origin = job.origin || {};
+  // The first column is the rank a lease row fills with its phase: a job has
+  // none yet, and leaving it out would shift every other column left.
+  row.appendChild(el("span", "window-rank", "-"));
   row.appendChild(el("span", "window-class", job.kind || "?"));
   row.appendChild(el("span", "window-owner", origin.session || origin.requester || origin.owner || "-"));
   const label = el("span", "window-label",
