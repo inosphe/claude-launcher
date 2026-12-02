@@ -16169,27 +16169,47 @@ async def _sessions_list(request: web.Request) -> web.Response:
         paging["fields"] = applied_fields
     if listing.limit is not None:
         paging["next_cursor"] = listed.next_cursor
+    # ``main_loop`` is passed to a branch read so a miss schedules its git
+    # read on the daemon's loop; ``prebuild`` marks a builder-thread call,
+    # which hands that scheduling to the daemon loop as well (it may not
+    # touch its own). Both are read by the preset path too, which runs its
+    # row loop and encode on a worker (claunch-0ephi.15).
+    main_loop = asyncio.get_running_loop()
+    prebuild = bool(getattr(request, "prebuild", False))
+    branch_loop = main_loop
+    if prebuild:
+        reads = request.app.get("shared_reads")
+        branch_loop = getattr(reads, "daemon_loop", None) or main_loop
+
     if listing.fields and listing.fields != "all":
         keys = session_listing.FIELD_PRESETS[listing.fields]
         derived = session_listing.DERIVED_FIELDS.intersection(keys)
-        if not derived:
+
+        def preset_payload() -> str:
+            """One preset's whole answer -- rows, branches, encode -- off the
+            loop.
+
+            claunch-0ephi.15: the row loop (``_branch_of`` included) and the
+            ``_dumps`` of the answer ran on the event loop; on 2026-12-02 a
+            cold ``fields=timeline&state=all`` answer was 5.9 MB and three of
+            six stall samples landed in ``json.iterencode``. A preset that
+            names a key ``info()`` lacks reads it here, the way the full row
+            does (claunch-pxir7.4). A branch miss schedules its git read on
+            the daemon's loop (``branch_loop``), never on this worker.
+            """
             rows = []
             for s in sessions:
-                info = s.info()
+                if derived:
+                    info, branch_dir = _preset_info(s, derived)
+                    if "branch" in derived:
+                        info["branch"] = _branch_of(
+                            branch_dir, checked=True, loop=branch_loop)
+                else:
+                    info = s.info()
                 rows.append({k: info.get(k) for k in keys})
-            return json_text_response(_dumps({"sessions": rows, **paging}))
-        # A preset that names a key ``info()`` lacks reads it off the loop,
-        # the way the full row does (claunch-pxir7.4).
-        infos = await asyncio.to_thread(
-            lambda: [_preset_info(s, derived) for s in sessions])
-        rows = []
-        for s, (info, branch_dir) in zip(sessions, infos):
-            if "branch" in derived:
-                # On the loop, as the full row's: a miss schedules its git
-                # read on the loop (_read_branch_later).
-                info["branch"] = _branch_of(branch_dir, checked=True)
-            rows.append({k: info.get(k) for k in keys})
-        return json_text_response(_dumps({"sessions": rows, **paging}))
+            return _dumps({"sessions": rows, **paging})
+
+        return json_text_response(await asyncio.to_thread(preset_payload))
 
     winddowns = request.app["beads"].winddowns
     handoffs = request.app["handoff"].pending
@@ -16204,12 +16224,6 @@ async def _sessions_list(request: web.Request) -> web.Response:
     # ``prebuild`` marks a builder-thread call, which hands that scheduling
     # to the daemon loop as well (it may not touch its own) and skips the
     # storage walk, whose helper must stay on the daemon's loop.
-    main_loop = asyncio.get_running_loop()
-    prebuild = bool(getattr(request, "prebuild", False))
-    branch_loop = main_loop
-    if prebuild:
-        reads = request.app.get("shared_reads")
-        branch_loop = getattr(reads, "daemon_loop", None) or main_loop
 
     def assemble() -> tuple:
         # One ``for-each-ref`` per repository for the whole list, not one per
