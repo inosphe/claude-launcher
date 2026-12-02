@@ -108,10 +108,12 @@ class Corpus:
     async def _details_for(self, root, issues):
         """One board's ``bd show`` records, read only where the listing moved.
 
-        ``bd show`` includes the comments the corpus needs and costs about
-        0.09 s per issue -- 40 ids took 3.55 s, 100 10.2 s, 200 22.9 s and
-        400 75.8 s on 2026-12-02 -- while a pass over every board re-read
-        every issue long before the next change. The listing carries
+        ``bd show`` costs about 0.09 s per issue -- 40 ids took 3.55 s, 100
+        10.2 s, 200 22.9 s and 400 75.8 s on 2026-12-02 -- while a pass over
+        every board re-read every issue long before the next change. (It
+        omits comments unless ``--include-comments`` is given; the corpus
+        does not pass that flag today, so comment documents are missing --
+        claunch-cfvwg.5.) The listing carries
         ``updated_at`` and ``comment_count``, so a row whose stamps are
         unchanged takes the record the previous pass read; an issue that
         left the listing leaves the corpus (claunch-cfvwg.2).
