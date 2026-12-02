@@ -3581,6 +3581,26 @@ roles: {type: whitelist, roles: [unreal]} # 생략하면 모든 역할
 - 판정을 통과한 호출은 이어서 세션의 fork 풀 `quick_fork:<세션>`(실행 중 fork 3개)에
   자리를 얻어야 한다. 풀이 차 있으면 기다리고, 대기 상한을 넘으면 inline fallback이다.
   규칙은 2.17.1의 「fork 풀」 항목이다(claunch-az237.11.1부터 `fork_calls`에도 적용).
+- 복사본이 callee를 붙잡은 채 끝내지 못하는 것도 fallback 사유다(claunch-i4fne). 시계가
+  `running`인 fork 호출을 볼 때마다 두 조건을 잰다.
+  - **대기 상한**: fork가 시작된 뒤 callee를 기다린 시간이
+    `daemon.cflow2_fork_callee_max`(초, 기본 1800, 0 이하는 상한 없음)를 넘으면 전환을
+    시작한다. 기산점은 fork 시작 시각이므로, 정상 진행 중이거나 사람 결정을 기다리는
+    callee도 전환 대상이다 — 상한이 재는 것은 「일이 없는 시간」이 아니라 「복사본을
+    붙잡은 시간」이다. 그런 callee에 기본 1800초가 맞는지는 운영에서 확인한다
+    (claunch-e2yov).
+  - **드라이버 정체**: callee 저널의 마지막 사건이 `driver_mcp_stale`이고(시계가
+    `MCP_LIVENESS_AFTER` 동안 드라이버의 `/mcp` 호출을 보지 못할 때 남긴다) 그 뒤
+    `DRIVER_STALE_GRACE`(60초) 동안 새 사건이 없으면 전환을 시작한다. 표지가 이 fork보다
+    오래됐거나 다른 드라이버의 것이면 무시한다.
+- 전환은 **복사본을 먼저 멈추고** 그 종료를 확인한 뒤에만 드라이버를 원래 드라이버로
+  옮긴다(`fork_call_stopping` → `call_fork_stop` 저널). callee에 두 작성자가 생기지 않게
+  하려는 순서다. 복사본이 `CALLEE_STOP_GRACE`(300초) 안에 사라지지 않으면 fallback하지
+  않고 드라이버에게 한 번 알리며 `call_fork_stop_failed`를 남긴다 — 그 복사본은 손으로
+  종료해야 한다. 복사본이 사라졌어도 callee가 그사이 끝났으면 fallback하지 않는다(결과가
+  돌아오는 중이다). 전환하면 `call_fork_fallback`이 대기 초(`waited_seconds`)와 종료
+  확인(`copy_exited`)을 fallback 레코드와 `fallback` 저널 이벤트에 싣는다. cause는 셋으로
+  갈린다: 복사본이 callee가 끝나기 전에 종료, 대기 상한 초과, 드라이버 정체.
 
 #### 2.12.3 실행 상태 표시와 사용자 호출 (claunch-8t5r0.3, .4)
 

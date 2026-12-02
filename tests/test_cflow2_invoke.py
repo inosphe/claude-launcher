@@ -525,6 +525,29 @@ def test_a_copy_that_will_not_stop_is_not_fallen_back(tmp_path, monkeypatch):
     assert [t for (_cwd, _who, t) in notices if "did not stop" in t]
 
 
+def test_a_callee_that_finished_during_the_stop_is_not_fallen_back(tmp_path, monkeypatch):
+    """The stop was asked for the cap and the copy then goes away -- but the
+    callee ended first. Its result is already on its way back, so the calling
+    run must not take over a run that has nothing left to do (claunch-e2yov,
+    the same guard the ordinary branch keeps)."""
+    k, rec = _running_fork(tmp_path, monkeypatch, callee_max=60,
+                           kill_child=lambda parent, child: None)
+    copy = rec["fork"]["session"]
+    nested = rec["nested"]
+    _scan(k, 1, T0 + 70)  # cap passed: stop asked, the copy is still alive
+    assert _calls(tmp_path)["c1"]["fork"]["stopping"]
+    callee = RunStore(nested["cwd"], nested["scope"])
+    callee.save_state(dict(callee.load_state(), status="done"))
+    k.mgr.get(copy).exited = True
+    # the call is still open (its closing is the clock's own question here);
+    # drive the call watch itself, as the pass would right after the stop
+    k.clock._fork_calls(_cwd(tmp_path), "w1", _state(tmp_path), [], False, now=T0 + 75)
+    rec = _calls(tmp_path)["c1"]
+    assert rec["fork"]["status"] == "running" and rec["mode"] != "inline"
+    assert not rec.get("fallback")
+    assert not _journal(tmp_path, "fallback")
+
+
 def test_a_masked_fork_failure_is_notified_once(tmp_path, monkeypatch):
     """DECISION C: the rail line and one warning notification."""
     k = _clock(tmp_path, monkeypatch)

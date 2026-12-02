@@ -2123,8 +2123,13 @@ class Cflow2Clock:
                 if stop:
                     # A stop was already asked for (a cap or a stale driver):
                     # the callee's driver moves only after the copy is gone
-                    # (claunch-i4fne).
+                    # (claunch-i4fne), and only while the callee still needs
+                    # one -- a callee that finished while the copy was being
+                    # stopped has its result on its way back, as in the
+                    # ordinary branch below (claunch-e2yov).
                     if self._live(copy) is None:
+                        if not self._callee_live(nested):
+                            continue  # finished: the result is on its way back
                         self._call_fallback(
                             cwd, scope, rec, driver, str(stop.get("why") or ""),
                             notices, clock_now, waited=waited, copy_exited=True)
