@@ -6045,6 +6045,22 @@ nodes:
         리더 — claunch-0ka8c) 묶음 첫머리에 「relation: stacked였으나 <demoted의
         사유>로 리더 큐로 라우팅(independent로 강등)」 한 줄을 싣는다. 받는
         리더가 이 요청이 부모의 스택을 거치지 않았다는 것을 그 줄로 안다.
+        같은 출력의 `use_preview_test`·`emergency_merge`(수신자의 값)를 이 회차
+        진입이 읽은 값(`${data.landing_target.value.use_preview_test}` /
+        `${data.landing_target.value.emergency_merge}`, claunch-cevpi)과
+        견준다. 다르면 재측정하지 않고 묶음에 「preview 면제 값 변동: 진입
+        <a> → 착지 <b>」 한 줄만 싣는다 — 무엇을 잴지는 워커가 정했고, 트레인
+        편성은 창 시점의 리더 값이 정한다(재측정·되돌림은 트레인 경로의 몫).
+      - 이 회차가 수신자 면제로 착지 트리 측정을 건너뛰었으면(measure=
+        `${data.tests_measure.measure}`가 `targeted`이고 진입 답의
+        `use_preview_test`가 false이거나 `emergency_merge`가 true) 면제 근거를
+        한 줄로 싣는다: 「preview skip: ${data.landing_target.value.owner}
+        use_preview_test=${data.landing_target.value.use_preview_test}
+        emergency_merge=${data.landing_target.value.emergency_merge} (입력 읽은 시각
+        ${data.landing_target.value.preview_read_at}, 게이트 exit
+        ${data.landing_target.code}) — 리더가 착지 전 측정 면제」. 심사자가 이
+        줄로 「왜 착지 트리 측정이 없는지」를 판정한다 — 면제된 회차의 측정
+        부재는 누락이 아니다.
       - 리뷰 판정이 누구에 의한 것인지 — `flow_status(results=['peer-review'])`의
         `result['peer-review'].value.by`를 본다. 응답자의 핸들이면 묶음에
         「리뷰: REVIEWED: pass @ <tip> (<핸들>, peer-review <ask id>)」를
@@ -11239,6 +11255,14 @@ procedures:
   # tests-measure-fallback으로 measure=preview를 세운다. 뒤처진 브랜치를 자기
   # 트리에서만 재면 그 초록이 통합을 보증하지 않으므로 direct로 흘리지 않는다.
   #
+  # 수신자 면제가 count 검사보다 먼저다(claunch-cevpi): 리더가 착지 전 트레인
+  # 측정을 꺼 두었거나(use_preview_test=false) 비상 병합이면(emergency_merge=
+  # true) 데몬이 그 측정을 읽지 않으므로, 뒤처졌어도 착지 트리에서 재는 것은
+  # 착지만 늦춘다. 값은 이 회차 진입에서 remote-setup이 잰 게이트 답
+  # (data.landing_target)에서 읽는다 — 데몬의 트레인 편성(merge_status)과 같은
+  # 답이라 두 판정이 갈리지 않는다. 값이 없거나(구 데몬) 게이트가 판정 불가면
+  # 면제로 보지 않고 아래 count 검사로 내려간다(모르면 측정한다).
+  #
   # 대상 신선도: remote-setup이 이미 `git fetch origin` 뒤 upstream을
   # `origin/<base>`로 세웠으므로 여기서 다시 fetch하지 않는다. 그 추적 ref가
   # 회차 중 낡을 수 있다는 가정이 남는다 — 한계는 ahead=0으로 direct가 되면
@@ -11248,7 +11272,9 @@ procedures:
     description: >-
       이번 회차의 측정 종류(preview|targeted)와 대상 ref·tip·뒤처짐을 진입에서
       한 번 잰다. 대상은 이 브랜치의 upstream(없으면 branch-setup의 base)이다.
-      mode=main이면 targeted, 뒤처짐이 0보다 크면 preview, 판정 불가는 preview다.
+      mode=main이면 targeted, 수신자(리더/부모)가 preview 측정을 면제했으면
+      (data.landing_target의 use_preview_test=false 또는 emergency_merge=true)
+      targeted, 뒤처짐이 0보다 크면 preview, 판정 불가는 preview다(claunch-cevpi).
     params:
       mode: {type: str, default: ""}
       base: {type: str, default: master}
@@ -11301,6 +11327,16 @@ procedures:
                    bind: tests_probe_count}
       - cond:
           - if: "$params.mode == 'main'"
+            then: mark-targeted
+          # claunch-cevpi: a receiver that exempts the pre-landing measurement
+          # (use_preview_test=false / emergency_merge=true) reads no landing-tree
+          # preview, so measuring one here only delays the request. The values
+          # come from data.landing_target, the gate answer remote-setup measured
+          # at this round's entry (the same answer the daemon's train build reads
+          # -- both use merge_status). An unmeasured answer (code != 0), an old
+          # daemon without the keys, or any doubt falls through to the count
+          # checks below: measure is the safe default.
+          - if: "$data.landing_target != null and $data.landing_target.code == 0 and $data.landing_target.value != null and ($data.landing_target.value.use_preview_test == false or $data.landing_target.value.emergency_merge == true)"
             then: mark-targeted
           - if: "$data.tests_probe_count.code != 0"
             then: mark-preview

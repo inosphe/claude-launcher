@@ -20,6 +20,7 @@ What is pinned here is the wiring that keeps them the same answer:
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 
 import pytest
@@ -87,6 +88,39 @@ def test_the_endpoint_answers_with_the_routers_own_verdict(home, monkeypatch, re
             await client.close()
 
     asyncio.run(run())
+
+
+def test_the_answer_carries_the_receivers_preview_inputs(home, tmp_path):
+    """claunch-cevpi: the routing answer carries the receiver run's
+    ``use_preview_test`` / ``emergency_merge`` -- read with the same helpers the
+    train build uses -- so improv-worker-v2's tests-measure skips its
+    landing-tree measurement only on an explicit exemption. A worker that
+    reads this answer and the daemon that builds the train see one value."""
+    from claude_launcher.cflow2.store import RunStore
+    from claude_launcher.daemon import api
+
+    store = RunStore(str(tmp_path), "leaf@main")
+    store.dir.mkdir(parents=True)
+    store.state_path.write_text(json.dumps(
+        {"data": {"inputs": {"use_preview_test": False, "emergency_merge": True}}}),
+        encoding="utf-8")
+    holder = landing_route.Holder(str(tmp_path), "leaf@main", True, "v2")
+
+    out = api._receiver_preview(holder)
+    assert out["use_preview_test"] is False, out
+    assert out["emergency_merge"] is True, out
+    assert out["preview_read_at"], out
+
+
+def test_the_receiver_preview_defaults_when_the_run_is_unreadable(home, tmp_path):
+    """A holder run that cannot be read answers the defaults true/false.
+    Measure is the safe default -- an unreadable run is never an exemption."""
+    from claude_launcher.daemon import api
+
+    holder = landing_route.Holder(str(tmp_path), "leaf@main", True, "v2")
+    out = api._receiver_preview(holder)
+    assert out["use_preview_test"] is True, out
+    assert out["emergency_merge"] is False, out
 
 
 def test_an_unknown_relation_is_cannot_tell(home, monkeypatch):

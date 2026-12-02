@@ -6559,25 +6559,33 @@ def test_the_entry_calculation_uses_argv_only_and_folds_to_preview():
                          for b in (n.get("branches") or []))]
     guards = [b.get("guard") for b in verdict.get("branches")]
     assert guards[0] == "$params.mode == 'main'"
+    # claunch-cevpi: the receiver's exemption sits between mode=main and the
+    # count checks and routes to targeted. Asserted by the keys it reads, not
+    # by the whole sentence (comparing the text with itself is how claunch-05eow
+    # slipped through).
+    assert guards[1] and "use_preview_test" in guards[1], guards[1]
+    assert "emergency_merge" in guards[1], guards[1]
     # claunch-05eow: this assertion used to spell "$data.tests_probe.count.*"
     # and passed while every real round folded to preview -- it compared the
     # text with itself and never ran the expression. The bind is a flat name
     # now (runtime writes `bind` literally as a data key and reads `.` only as
     # a path in expressions), so the guard must name that same flat key.
-    assert guards[1] == "$data.tests_probe_count.code != 0"
-    assert guards[2] == "$data.tests_probe_count.ahead > 0"
+    assert guards[2] == "$data.tests_probe_count.code != 0"
+    assert guards[3] == "$data.tests_probe_count.ahead > 0"
     # both expansions of the count call must bind one flat key: a dotted
     # name lands beside tests_probe instead of inside it (claunch-05eow)
     count_binds = {n.bind for n in chart.nodes.values()
                    if n.type == "scope" and n.get("proc") == "tests-measure-count"}
     assert count_binds == {"tests_probe_count"}, count_binds
-    assert guards[3] is None
-    # the first branch reroutes to targeted; the count failure and the
-    # behind-target branch reroute to preview
+    assert guards[4] is None
+    # the first two branches reroute to targeted (mode=main, then the receiver
+    # exemption); the count failure and the behind-target branch reroute to
+    # preview
     targets = [chart.node(b["child"]).label for b in verdict.get("branches")]
     assert targets[0] == "mark-targeted"
-    assert targets[1] == targets[2] == "mark-preview"
-    assert targets[3] == "mark-targeted"
+    assert targets[1] == "mark-targeted"
+    assert targets[2] == targets[3] == "mark-preview"
+    assert targets[4] == "mark-targeted"
     # the fallback is preview, not direct
     [fallback] = [n for n in chart.nodes.values()
                   if n.type == "control" and n.get("op") == "return"
@@ -6586,7 +6594,7 @@ def test_the_entry_calculation_uses_argv_only_and_folds_to_preview():
     assert fallback, "the failed calculation must fold to preview"
 
 
-def _run_the_entry_calculation(tmp_path, behind=0):
+def _run_the_entry_calculation(tmp_path, behind=0, landing=None):
     """Run the real ``tests-measure`` against a throwaway repository.
 
     The static shape test above compares the definition with itself; that is
@@ -6595,14 +6603,20 @@ def _run_the_entry_calculation(tmp_path, behind=0):
     passed because it asserted the same wrong path. This runs the procedure's
     git calls and expression evaluation for real: a repository whose ``HEAD``
     is level with ``master`` (``behind=0``), or checked out on a ``topic``
-    branch that stayed behind while ``master`` took ``behind`` more commits."""
+    branch that stayed behind while ``master`` took ``behind`` more commits.
+
+    ``landing`` (a dict) stands in for the ``data.landing_target`` the gate
+    measured at the round's entry (claunch-cevpi): a fixture procedure returns
+    it and ``bind`` writes it there before ``tests-measure`` runs, so the
+    receiver-exemption guard is exercised with a real value. ``None`` leaves
+    the declared default (an unmeasured answer) in place."""
     import json
     import subprocess
     from claude_launcher.cflow2 import runtime
     from claude_launcher.cflow2.store import RunStore
 
     repo = tmp_path / "repo"
-    repo.mkdir()
+    repo.mkdir(parents=True)
 
     def git(*args):
         return subprocess.run(["git", *args], cwd=repo, check=True,
@@ -6625,9 +6639,16 @@ def _run_the_entry_calculation(tmp_path, behind=0):
     head_tip = git("rev-parse", "HEAD").stdout.strip()
 
     doc = _tracked_yaml(V2)
-    doc["body"] = [{"call": "tests-measure",
-                    "with": {"mode": "", "base": "master"},
-                    "bind": "tests_measure"}]
+    body = [{"call": "tests-measure",
+             "with": {"mode": "", "base": "master"},
+             "bind": "tests_measure"}]
+    if landing is not None:
+        doc["procedures"]["landing-fixture"] = {
+            "returns": {"ok": {"code": "int?", "value": "dict?"}},
+            "body": [{"return": "ok", "value": landing}],
+        }
+        body.insert(0, {"call": "landing-fixture", "bind": "landing_target"})
+    doc["body"] = body
     doc.pop("spec", None)
     chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
                                   resolve_include=layers.resolver())
@@ -6671,6 +6692,53 @@ def test_the_entry_calculation_folds_a_behind_branch_to_preview(tmp_path):
     assert value["target_tip"] == master_tip, value
     assert value["ahead"] == 1, value
     assert value["code"] == 0, value
+
+
+@pytest.mark.parametrize("use_preview, emergency", [
+    (False, False),   # the leader turned the train measurement off
+    (True, True),     # the leader is merging in emergency mode
+])
+def test_a_receiver_exemption_skips_preview_even_when_behind(
+        tmp_path, use_preview, emergency):
+    """Completion criterion 1 (claunch-cevpi): a branch behind its target
+    measures ``targeted`` when the landing receiver exempted the pre-landing
+    measurement -- use_preview_test=false or emergency_merge=true -- so the
+    worker files its request without a landing-tree run."""
+    landing = {"code": 0, "value": {
+        "owner": "leaf", "use_preview_test": use_preview,
+        "emergency_merge": emergency,
+        "preview_read_at": "2026-12-02T04:45:00+00:00"}}
+    st, master_tip, head_tip = _run_the_entry_calculation(
+        tmp_path, behind=1, landing=landing)
+    assert head_tip != master_tip
+    value = st["data"]["tests_measure"]
+    assert value["measure"] == "targeted", value
+    assert value["target_ref"] == "refs/heads/master", value
+
+
+def test_without_an_exemption_a_behind_branch_stays_preview(tmp_path):
+    """Completion criterion 2 (claunch-cevpi): a receiver that did not exempt
+    (the defaults true/false) keeps the previous rule -- behind means preview."""
+    landing = {"code": 0, "value": {
+        "owner": "leaf", "use_preview_test": True, "emergency_merge": False,
+        "preview_read_at": "2026-12-02T04:45:00+00:00"}}
+    st, master_tip, head_tip = _run_the_entry_calculation(
+        tmp_path, behind=1, landing=landing)
+    assert head_tip != master_tip
+    assert st["data"]["tests_measure"]["measure"] == "preview"
+
+
+@pytest.mark.parametrize("landing", [
+    {"code": 2, "value": {"owner": None}},   # the gate could not tell
+    {"code": 0, "value": {"owner": "leaf"}},  # keys absent (an older daemon)
+])
+def test_an_unknown_exemption_falls_back_to_measuring(tmp_path, landing):
+    """Completion criterion 3 (claunch-cevpi): a gate that could not tell
+    (exit 2) or an answer without the keys is not read as an exemption -- a
+    behind branch still measures preview. Measure is the safe default."""
+    st, master_tip, _ = _run_the_entry_calculation(
+        tmp_path, behind=1, landing=landing)
+    assert st["data"]["tests_measure"]["measure"] == "preview"
 
 
 def test_the_two_procedures_probe_different_pointers():

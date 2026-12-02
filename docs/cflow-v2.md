@@ -6254,6 +6254,21 @@ remote_sync: {type: enum, choices: [off, pr, all], default: pr, set_by: [user]}
 - **값이 없을 때.** 이 입력 전에 시작한 런은 값을 갖지 않는다. 정의 갱신이 기본값
   true를 채우고(`_fill_new_inputs`), 채우기 전에도 리더의 cond(`== false`는 null에
   거짓)와 데몬(명시적 `false`만 끔)이 모두 true로 읽는다.
+- **워커의 착지 전 측정 면제 (claunch-cevpi).** 면제는 리더만의 일이 아니다 —
+  `improv-worker-v2`의 `tests-measure`도 그 값을 읽어, 면제된 런에서는 착지 트리
+  측정(`tools/preview_land.py`, `measure=preview`)을 하지 않고 자기 트리 측정으로
+  곧장 간다(`measure=targeted`). 판정은 이 회차 진입에서 잰 게이트 답
+  `claunch gate landing-target --json`의 `data.landing_target`에서 읽는다:
+  `use_preview_test=false` 또는 `emergency_merge=true`이면 뒤처졌어도 `targeted`다.
+  데몬은 `GET /api/cflow2/landing-target`의 답에 수신 런의 두 값을 싣고
+  (`use_preview_test`·`emergency_merge`·`preview_read_at`), 그 값을 데몬의 트레인
+  편성과 같은 리더(`daemon/merge_status.preview_test_on`·`emergency_merge_on`)로
+  읽으므로 워커와 데몬의 판정이 갈리지 않는다. 게이트가 exit 1·2이거나 답에 그 키가
+  없으면(구 데몬) 면제로 보지 않고 지금대로 측정한다 — 모르면 측정한다. 면제로
+  생략한 회차는 `LANDING REQUEST` 증거 묶음에 그 근거(`preview skip:` — 수신 세션,
+  입력 이름·값, 읽은 시각, 게이트 exit)를 남기고, 착지 단계에서 같은 게이트 답을
+  한 번 더 읽어 진입 값과 다르면 재측정하지 않고 그 사실만 적는다. 리더의 값이
+  착지 창 시점에 바뀌어도 트레인·되돌림 경로가 최종 판단을 한다.
 - **한 저장소에 리더가 둘일 때.** 각 런이 자기 값을 따른다. 트레인은 true인 리더들의
   행으로만 서고, false인 리더는 자기 행을 트레인 없이 머지한다. false인 리더의 머지가
   master를 옮기면 true인 리더의 트레인은 기존 base 이동 규칙(advance 판정 또는
