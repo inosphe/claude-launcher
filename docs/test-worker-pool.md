@@ -668,7 +668,7 @@ worker가 가져갈 커밋은 요청이 스스로 보고한다. 요청마다 클
   그대로라서 접두 요청은 그 시간 동안 로컬 grant를 기다린 뒤 worker 후보가 된다. worker 인프라 실패
   (lease 종료·`error` 결과·claim timeout)는 요청을 window queue로 돌려 로컬 grant로 실행하므로 트레인이
   빨갛게 되지 않는다. 영수증의 `grants`가 경로(`per-prefix`/`train-wide`)와 접두별 실행 위치·제외된 알려진
-  실패 수(`train-window:` 줄)를 싣는다. `test_window.py`에 요청 기본값 env가 없는 체크아웃은 예전의
+  실패 수(`train-window:` 줄; 공백이 든 worker 이름은 `_`로 바꿔 한 토큰으로 적는다)를 싣는다. 이 줄은 측정 직후 그 tree의 가장 새 영수증을 읽으므로, 이번 측정이 영수증 없이 끝나면(cannot tell) 같은 tree의 이전 영수증 값이 찍힌다 — 표시용이고 판정은 읽지 않는다. `test_window.py`에 요청 기본값 env가 없는 체크아웃은 예전의
   트레인 전체 grant 경로를 쓴다(`merge_train.supports_window_env`).
   `use_preview_test=false`·`emergency_merge=true`의 기존 동작은 바뀌지 않는다.
 - 비용(실측, 2026-12-02, 이 저장소, 변경이 있는 작업 트리): 스냅샷 생성은 `acquire`당 0.30 s

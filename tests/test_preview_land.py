@@ -28,6 +28,7 @@ import json
 import os
 import shlex
 import subprocess
+from types import SimpleNamespace
 import sys
 from pathlib import Path
 
@@ -637,3 +638,24 @@ def test_a_measurement_a_person_skipped_leaves_the_ref_and_names_the_verdict(rep
     assert done.returncode == 0, done.stdout + done.stderr
     git(repo, "rev-parse", "refs/claunch/preview/a")
     assert "HUMAN VERDICT skip by user (web)" in done.stdout
+
+
+def test_train_window_line_names_a_worker_with_spaces_as_one_token(monkeypatch, capsys, tmp_path):
+    """claunch-i5bqz.19.1 N1: the runner parses ``train-window:`` by whitespace,
+    so a worker name with spaces must not drop its prefix from the receipt."""
+    from claude_launcher import merge_train
+
+    sys.path.insert(0, str(ROOT / "tools"))
+    try:
+        import preview_land
+    finally:
+        sys.path.remove(str(ROOT / "tools"))
+    receipt = {"remote": {"worker": "Win Box 1"}, "known_failures": {"excluded": ["a", "b"]}}
+    ct = SimpleNamespace(newest_receipt=lambda wt, tree: receipt,
+                         worktree_tree=lambda wt: "tree")
+    monkeypatch.setattr(preview_land, "_load_merge_ready",
+                        lambda: SimpleNamespace(_load_changed_tests=lambda: ct))
+    preview_land._say_window(2, str(tmp_path), None)
+    out = capsys.readouterr().out
+    assert merge_train.parse_window_lines(out) == [
+        {"n": 2, "where": "worker:Win_Box_1", "excluded": 2}]

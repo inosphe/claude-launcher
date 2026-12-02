@@ -143,6 +143,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -217,7 +218,10 @@ def _say_window(n: int, wt: str, custom: Optional[str]) -> None:
 
     Each prefix is its own window request (claunch-i5bqz.19.1), so it may have
     run on a pool worker; the merge-train receipt records the line (``grants``).
-    ``local`` is the answer when the receipt names no remote. A custom
+    ``local`` is the answer when the receipt names no remote. The receipt is the
+    newest one filed under the prefix's tree, so a measurement that ended
+    without a receipt (cannot tell) shows an earlier receipt of the same tree;
+    the line is display and no verdict reads it. A custom
     measurement has no receipt, and an unreadable one is ``unknown``."""
     if custom:
         return
@@ -228,7 +232,9 @@ def _say_window(n: int, wt: str, custom: Optional[str]) -> None:
         if best is not None:
             remote = best.get("remote")
             if isinstance(remote, dict):
-                where = f"worker:{remote.get('worker') or remote.get('machine') or '?'}"
+                name = str(remote.get("worker") or remote.get("machine") or "?")
+                # one token: the runner reads the line by whitespace
+                where = "worker:" + (re.sub(r"\s+", "_", name.strip()) or "?")
             else:
                 where = "local"
             known = best.get("known_failures")
