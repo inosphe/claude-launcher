@@ -1304,6 +1304,28 @@ def test_window_api_report_and_history(home, tmp_path):
             assert history["entries"][0]["result"] == {"passed": 5}
             bad = await client.get("/api/window/history?days=soon", headers=headers)
             assert bad.status == 400
+            # A misspelled key is refused, not ignored (claunch-iu48x). aiohttp
+            # drops unknown query parameters silently, so `?cls=` used to turn
+            # the filter off and return every class -- and the answer said
+            # nothing about it, so a reader could not tell which query they ran.
+            # Two assertions because two different regressions: the alias must
+            # not be accepted, and the real key must still filter.
+            typo = await client.get("/api/window/history?cls=targeted", headers=headers)
+            assert typo.status == 400, await typo.text()
+            assert "class" in (await typo.json())["error"]
+            # The row this test made is the only one in the log, and it is a
+            # `targeted` one -- so `class=sweep` must return nothing while the
+            # unfiltered call returns it. (Asking for `class=targeted` cannot
+            # show the difference here: it is the same row either way.)
+            sweep = await (
+                await client.get("/api/window/history?class=sweep", headers=headers)
+            ).json()
+            every = await (await client.get("/api/window/history", headers=headers)).json()
+            assert every["total"] == 1
+            assert sweep["total"] == 0, (
+                "class=sweep must exclude the targeted row; if the filter is off "
+                "the answer is the same rows"
+            )
         finally:
             await client.close()
             await manager.shutdown_all()
