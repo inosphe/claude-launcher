@@ -2941,6 +2941,17 @@ th-c35a1d). 진입의 `tests-measure`가 `measure: preview | targeted`와 함께
 파일을 재지 않는다. pending_tests 레코드는 push 시점에 자기 done 경로를 들고
 있으므로 앞 회차의 미정산 항목도 자기 파일을 계속 폴링한다(claunch-asfp8).
 
+대기열에 결과만 남았을 때 회차 루프가 서는 `pending-wait`의 `until`은 세 사건을
+기다린다: `finished`·`lost`가 생겼거나, 도는 실행이 더 없는데 마지막 항목이
+`skipped`·`dropped`로 정착했거나, 도는 실행도 수집할 결과도 없이 착지할
+`green`만 남았을 때다(claunch-jsnxt). 셋째는 `running == 0`을 함께 걸어
+실행이 남아 있는 동안 참이 되지 않는다 — 스핀 방지 규칙은 그대로다. green으로
+깨어나면 회차 경계 수집(`pending-wait-collect`·`pending-collect`)은 걷을 것이
+없고, `queue-recheck`가 `land-round`를 골라 착지 회차를 연다. 그 회차의
+`wrapup`이 `branch-setup`의 `covers` 목록으로 초록 항목을 `landed`로
+정산하며, 정산을 빠뜨리면 `done` 가드(`green == 0`)가 서지 않아 같은 회차가
+기다림 없이 반복된다.
+
 `keep-continue`는 착지 트리 측정(`tools/preview_land.py`, `measure: preview`) 회차에만 선다(claunch-az237.8.3, claunch-dkoie): 옵션의 `when`이 `data.tests_measure.measure == 'preview'`를 요구하고, 이 문은 `tests-preview` 프로시저만 안는다. `tools/changed_tests.py`로 재는 회차는 결과 대기를 헤더바의 Defer로 한다. `targeted-test`가 그 명령에 `--defer-aware`를 붙이고(measure=preview 회차는 붙이지 않는다), 사람이 Defer를 누르면 실행 중이든 창을 기다리는 중이든 루트는 러너에 창이나 대기 자리를 넘기고 exit 75로 끝난다. `targeted-test`는 그때 `deferred {done, pid, reason, by}`(러너의 done 파일·pid, 빈 사유는 `(none)`)로 끝나고, `tests-gate`의 catch `deferred`가 같은 `test-continued`로 보낸다. pending_tests·pending_max·착지 요청의 계약은 그대로다. 대기 중 실행의 Defer는 요청이 `defer_queued`를 보낸 실행에만 열리고(`daemon/window.py` `judge`·`handoff`, `test_window.defer_waiting`), 이 변경 전의 데몬에서는 거절된다. preview_land 실행을 러너에 넘기는 확장은 claunch-az237.8의 후속 이슈다.
 실행 중인 표적 테스트나 통합 요청 직전 재측정을 사람이 생략하는 런의 선택(`test-skip-gate`, claunch-dsr4o; `integration-test-skip-gate`, claunch-h1xil)은 claunch-az237.8.1에서 없어졌다. 그 생략은 세션 헤더바·Window 페이지의 window 판정(skip/reject)이고, 판정된 실행의 exit 코드와 영수증 `human_verdict`를 `targeted-test`(재측정이면 `integration-validation`)가 읽는다.
 `workspace-gate`는 작업 위치의 불합치나 판정 불가에 대해 `current`,
@@ -5952,6 +5963,12 @@ PR은 닫고 브랜치는 지웠다.
   (`branch`·`base`·`base_hash`·`worktree`·`shared`·`mode`)로 보고한다. 하류
   노드는 지금처럼 `result['branch-setup']`을 읽는다. `branch-plan`의 공유
   판정은 부모 cwd 추론 대신 세션의 작업 위치 기록을 읽는다(D3).
+  여기에 `covers`가 더해졌다(claunch-jsnxt): land-only 회차가 함께 싣는 결과
+  대기 항목의 branch 목록이고, `branch-plan`·세 경로 노드·`branch-setup`이 모두
+  그 칸을 선언한다. `branch-setup`은 경로 노드의 값을 쓰고 그 칸이 비면
+  `branch-plan`의 값을 쓴다. `wrapup`이 이 값으로 초록 항목을 `landed`로
+  정산한다 — 정산을 빠뜨리면 `done` 가드가 서지 않아 land-round가 기다림 없이
+  반복된다.
 - branch-setup 뒤의 노드는 입력 대신 그 회차의 `mode`를 읽는다. mode가 main이면
   조건부 규칙 `work-on-main`이 delegate-work·commit·main-landed·wrapup에 전달되고,
   아니면 `no-master-commit`이 commit부터 wrapup까지에 전달된다. commit·stack-round·
