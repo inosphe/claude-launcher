@@ -1907,13 +1907,14 @@ class Session(_StateNotified):
             # while the first is still finishing.
             return
         try:
-            # The head is inside the try too (claunch-iufs8): it reaps the
-            # child and stamps the exit, and any exception here -- the
-            # clock, ``pty.reap``, the attach drop -- used to escape before
-            # the finally below, leaving ``_finishing`` up and ``_finished``
-            # and the exit event unset forever. Whoever waits on those
-            # (shutdown, the restart guard, archive) then waits without a
-            # bound. A finish that fails is logged, not retried.
+            # The head reaps the child and stamps the exit. It is one of the
+            # two halves of a finish (claunch-iufs8.2): the teardown below is
+            # separate, so a failure here -- the clock, ``pty.reap``, the
+            # attach drop -- no longer skips the log close, the meta record
+            # and the exit broadcast with it. Both halves sit inside their own
+            # try, and the finally sets the flags whether either half failed
+            # (claunch-iufs8: whoever waits on them -- shutdown, the restart
+            # guard, archive -- waits without a bound otherwise).
             self._finishing = True
             self.exited = True
             Session._attach_drop(self)
@@ -1924,27 +1925,10 @@ class Session(_StateNotified):
             self.ended_by_host = bool(getattr(self.pty, "host_ended", False))
             self.exited_at = _utcnow()
             self._status = STATUS_EXITED
-            # The last words of a session are the ones somebody reads
-            # afterwards, so the queue is rendered out rather than dropped
-            # with the pump — on the render pool, a slice at a time
-            # (claunch-0ephi.6: draining a whole tail inline was one of the
-            # event loop's multi-second bursts).
-            await self._feeder.drain_now_async()
-            self._feeder.close()
-            if self._sampler:
-                self._sampler.cancel()
-            try:
-                self._log.close()
-            except OSError:
-                pass
-            self._write_meta()
-            self._broadcast(("exit", self.exit_code))
-            self.pty.close()
-            if self.on_exit is not None:
-                try:
-                    self.on_exit(self)
-                except Exception:  # a hook must never break the exit itself
-                    log.exception("on_exit hook for %r failed", self.sdef.name)
+        except Exception:  # the teardown must still run
+            log.exception("finish head of %r failed", self.sdef.name)
+        try:
+            await self._teardown_after_exit()
         except Exception:  # a finish that fails must still set the flags below
             log.exception("finish of %r failed", self.sdef.name)
         finally:
@@ -1956,6 +1940,64 @@ class Session(_StateNotified):
             self._finished = True
             if self._exit_event is not None:
                 self._exit_event.set()
+
+    async def _teardown_after_exit(self) -> None:
+        """The second half of a finish: the tail, the record and the hook.
+
+        Split from the head (claunch-iufs8.2) so that a reap or a clock that
+        raises no longer skips the teardown. Every step here must still run
+        when an earlier one fails, which is why the drain -- the only step
+        that awaits work owned by another task -- is guarded on its own.
+        """
+        # The last words of a session are the ones somebody reads
+        # afterwards, so the queue is rendered out rather than dropped
+        # with the pump — on the render pool, a slice at a time
+        # (claunch-0ephi.6: draining a whole tail inline was one of the
+        # event loop's multi-second bursts).
+        try:
+            await self._feeder.drain_now_async()
+        except Exception:
+            log.exception("tail drain of %r failed", self.sdef.name)
+        self._feeder.close()
+        if self._sampler:
+            self._sampler.cancel()
+        try:
+            self._log.close()
+        except OSError:
+            pass
+        self._stamp_missing_exit()
+        self._write_meta()
+        self._broadcast(("exit", self.exit_code))
+        self.pty.close()
+        if self.on_exit is not None:
+            try:
+                self.on_exit(self)
+            except Exception:  # a hook must never break the exit itself
+                log.exception("on_exit hook for %r failed", self.sdef.name)
+
+    def _stamp_missing_exit(self) -> None:
+        """Fill what a failed head step left empty before the record is written.
+
+        ``exit_code`` and ``exited_at`` come from the head; if reap or the
+        clock raised there, writing the record as-is would archive a session
+        with no exit at all (claunch-iufs8.2). The fallbacks are best-effort
+        and stay guarded -- a record with a missing field is still better than
+        no record, which is what the head's failure used to cost.
+        """
+        if self.exited_at is None:
+            try:
+                self.exited_at = _utcnow()
+            except Exception:
+                log.exception("exit stamp of %r failed", self.sdef.name)
+        if self.exit_code is None:
+            code = getattr(self.pty, "exit_code", None)
+            if code is not None:
+                try:
+                    self.exit_code = code()
+                except Exception:
+                    log.exception("exit code of %r failed", self.sdef.name)
+        if self._status != STATUS_EXITED:
+            self._status = STATUS_EXITED
 
     def _write_meta(self) -> None:
         meta = {

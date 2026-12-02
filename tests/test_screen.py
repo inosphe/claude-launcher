@@ -1199,11 +1199,17 @@ def test_drain_now_async_renders_off_the_loop(monkeypatch):
 
 def test_a_finish_drains_the_tail_through_the_async_drain():
     """Session exit awaits drain_now_async -- an inline drain on the loop at
-    exit was one of the multi-second bursts the stall samples caught."""
+    exit was one of the multi-second bursts the stall samples caught.
+
+    The drain lives in ``_teardown_after_exit``, the finish's second half
+    (claunch-iufs8.2): the head and the teardown are separate so a failed
+    reap does not skip the drain. Both halves are read as one exit path."""
     import inspect
 
     from claude_launcher.daemon.session import Session
 
-    source = inspect.getsource(Session._finish)
+    source = inspect.getsource(Session._finish) + inspect.getsource(
+        Session._teardown_after_exit
+    )
     assert "drain_now_async" in source
     assert "drain_now()" not in source
