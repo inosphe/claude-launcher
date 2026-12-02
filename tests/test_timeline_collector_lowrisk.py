@@ -7,6 +7,7 @@ collection interval with a kick that is not swallowed by a pass in flight.
 """
 import asyncio
 import threading
+import time
 import types
 
 from claude_launcher.timeline import collect
@@ -38,6 +39,27 @@ class Stub:
 
     async def close(self):
         pass
+
+
+class _ReopeningStub(Stub):
+    """Runs ``reopen`` once, right after the restart slot has been read — the
+    window a concurrent answer lands in (claunch-rcl3h)."""
+
+    def __init__(self, reopen) -> None:
+        super().__init__()
+        self._reopen = reopen
+
+    async def get(self, path, **params):
+        out = await super().get(path, **params)
+        if path == "/api/daemon/restart-request" and self._reopen is not None:
+            fn, self._reopen = self._reopen, None
+            fn()
+        return out
+
+
+def _restart_row(key):
+    return {"key": key, "kind": "decision", "source": "restart", "session": "w2",
+            "t": STAMP, "state": "open", "title": key, "body": "", "payload": {}}
 
 
 def _session(name, **kw):
@@ -144,6 +166,32 @@ def test_a_gate_the_open_list_no_longer_names_is_closed(tmp_path):
     assert led.event("gate:stale")["state"] == "other"
     assert led.event("gate:stale")["closer"] == collect.GATE_STALE_CLOSER
     assert led.event("gate:live")["state"] == "open", "a live gate is not closed"
+
+
+def test_a_request_reopened_during_a_pass_is_not_closed(tmp_path):
+    """A pass that read the restart slot as x0 must not close x1 when an
+    answer reopens it while the pass is in flight — x1 was not in what the
+    pass read, and the answer path's next press would find a row this pass
+    had just closed (claunch-rcl3h)."""
+    led = _ledger(tmp_path)
+    led.upsert_events([_restart_row("restart:x1")])
+
+    def reopen():
+        # what the dashboard's answer path does between reading the slot and
+        # the daemon call: close-and-reopen so the row is fresher than the pass
+        led.close_missing("restart", set(), collect.now_iso(), "probe")
+        led.upsert_events([_restart_row("restart:x1")])
+
+    stub = _ReopeningStub(reopen)
+    stub.answer("/api/daemon/restart-request",
+                {"request": {"id": "x0", "status": "pending"}})
+    asyncio.run(Collector(stub, led).requests())
+    assert led.event("restart:x1")["state"] == "open", \
+        "a request fresher than the pass's read is left open"
+    # a later pass reads the slot fresh and closes what it did not see
+    time.sleep(0.02)
+    asyncio.run(Collector(stub, led).requests())
+    assert led.event("restart:x1")["state"] == "other"
 
 
 def test_a_truncated_open_read_closes_nothing(tmp_path, monkeypatch):
