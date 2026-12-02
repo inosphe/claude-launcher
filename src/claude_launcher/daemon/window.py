@@ -97,7 +97,11 @@ every instance under one base home (:func:`paths.base_home`) reads and writes
 one state file -- the default instance's ``<base home>/daemon/window.json`` --
 and every operation reloads it under an OS file lock (``window.lock``) before
 deciding anything. The arbiter is still "one decision at a time"; the lock is
-what makes that true across processes. What only the owning daemon can judge
+what makes that true across processes, and it is held until the write that
+carries a decision has landed (``_StateWriter.hand_over``) -- the write itself
+runs on the writer thread, so the event loop does not wait for the disk, but
+another instance cannot take the lock over a file that is missing the decision
+just made under it (claunch-we4h7). What only the owning daemon can judge
 stays with it: each entry names its ``instance``, a session's liveness is
 judged by the instance that runs it, a foreign *waiter* is dropped when the
 daemon process holding its long-poll (``daemon_pid``) is gone, a foreign
