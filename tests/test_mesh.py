@@ -129,7 +129,7 @@ async def _wait_drained(mesh, handle: str, timeout: float = 10.0) -> None:
     raise AssertionError(f"{handle!r} still has pending: {mesh.pending(handle)}")
 
 
-def _watch_deliveries(monkeypatch) -> list:
+def _watch_deliveries(monkeypatch, calls: list | None = None) -> list:
     """Record every recipient the delivery worker examines, and speed its poll.
 
     The ``sleep(1.5)`` this replaces was waiting out the worker's own 1 s poll
@@ -138,13 +138,26 @@ def _watch_deliveries(monkeypatch) -> list:
     looked and withheld" — instead of guessing how long that takes
     (claunch-cc1j6). The poll timeout is read off the module on every pass,
     so lowering it here does not touch production's 1 s.
+
+    The worker passes the pass's ``cost`` record to every visit, so the spy
+    forwards it like the other keyword (``force``): a spy that drops it calls
+    the real method with a different signature than production does and the
+    visit raises ``TypeError`` instead of holding (claunch-w3yr6).
+
+    ``calls``, when given, collects one dict of the keywords per visit so a
+    test can assert what the worker actually hands its visits. The spy
+    forwarding ``**kwargs`` keeps this file working when the real method
+    grows another keyword; the assertion that ``cost`` *arrives* is what
+    catches the case ``**kwargs`` alone cannot — a spy that swallows it.
     """
     seen: list = []
     real = MeshManager._deliver_to
 
-    async def _spy(self, mesh, member):
+    async def _spy(self, mesh, member, **kwargs):
         seen.append(member.handle)
-        return await real(self, mesh, member)
+        if calls is not None:
+            calls.append(dict(kwargs))
+        return await real(self, mesh, member, **kwargs)
 
     monkeypatch.setattr(MeshManager, "_deliver_to", _spy)
     monkeypatch.setattr(mesh_mod, "_POLL", 0.05)
@@ -537,7 +550,8 @@ def test_delivery_holds_while_a_human_is_typing(home, tmp_path, monkeypatch):
     async def run():
         mgr = _manager()
         mm = MeshManager(mgr, settle=0.1, busy_hold=30.0)
-        seen = _watch_deliveries(monkeypatch)
+        calls: list = []
+        seen = _watch_deliveries(monkeypatch, calls)
         mm.start()
         mm.create("m4")
         a = mgr.create(SessionDef(name="talker", harness="py", cwd=str(tmp_path)))
@@ -558,6 +572,16 @@ def test_delivery_holds_while_a_human_is_typing(home, tmp_path, monkeypatch):
         await _wait_passes(seen, "bob", count=base + 2)
         assert mm.get("m4").pending("bob")
         assert "mid-typing message" not in _screen_text(b)
+
+        # The worker hands every visit the pass's cost record. Asserting the
+        # keyword arrives (not what it holds — test_mesh_worker_quiet pins
+        # the accounting) is what keeps this spy from drifting back to a
+        # narrower signature than the call site: ``**kwargs`` forwarding
+        # alone would swallow a keyword silently instead of raising.
+        assert calls, "the worker visited nobody"
+        assert all("cost" in kwargs for kwargs in calls), (
+            "a visit went by without the pass's cost record"
+        )
 
         # the keyboard goes quiet: age the mark past the guard window
         b._last_human_input = time.monotonic() - session_mod.TYPING_GUARD
