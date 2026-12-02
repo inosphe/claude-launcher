@@ -528,9 +528,10 @@ skip 이 영구 구멍이 된다.
   `tools/sync_project_layer.py` 로 다시 만들었다(`--check` 통과).
 - `AGENTS.md`·`CLAUDE.md` 의 「일감의 정본은 beads다」 절 — 「`.beads/embeddeddolt/`
   디렉터리다, SQLite 파일이 아니다」 와 「보드의 실체는 `.beads/beads.db`」. 둘 다
-  고쳤다. `CLAUDE.md` 는 `make-claude-md.bat` 이 `AGENTS.md` 에서 만드는 사본이지만
-  이 저장소에서는 링크가 아니라 별도 파일로 커밋돼 있어, 같은 문장을 두 파일에
-  각각 고쳐야 했다.
+  고쳤다. 지금은 `AGENTS.md` 가 정본이고 `CLAUDE.md` 는
+  `tools/sync_claude_md.py` 가 `AGENTS.md` 에서 생성하는 사본이다 — 문장은
+  `AGENTS.md` 에서 고치고 `uv run --no-sync python tools/sync_claude_md.py` 로
+  다시 만들며, `--check`(테스트가 매번 실행한다)가 두 파일의 드리프트를 잡는다.
 
 이 절차를 이관기 코드 주석(`beads_board_migrate`)에는 적용하지 않았다 — 그 주석은
 이관 대상이 embedded 라는 전제 위의 것이고, 그 전제는 지금도 맞다.
