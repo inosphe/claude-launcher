@@ -43180,6 +43180,12 @@ function windowEntry(entry, position = null, queued = false) {
   }
   if (entry.forced) label.appendChild(el("span", "window-tag window-forced", "forced"));
   if (queued && entry.borrow) label.appendChild(windowBorrowTag(entry.borrow));
+  // Why a waiting request is not on a pool worker (claunch-i5bqz.18).
+  const poolWhy = queued && !entry.borrow && entry.pool && (entry.pool.refused || entry.pool.why);
+  if (poolWhy) {
+    const tag = label.appendChild(el("span", "window-tag window-pool-why", `pool: ${poolWhy}`));
+    tag.title = "The test worker pool's reason this request runs here instead of on a worker.";
+  }
   if (queued && Number(entry.priority)) {
     const priority = label.appendChild(el("span", "window-tag window-priority",
       `priority ${Number(entry.priority)}`));

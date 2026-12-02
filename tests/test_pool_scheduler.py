@@ -18,7 +18,7 @@ from typing import Optional
 
 import pytest
 
-from claude_launcher import test_window
+from claude_launcher import test_window, workspaces
 from claude_launcher.daemon import pool_baseline, pool_scheduler, window_borrow, worker_pool
 from claude_launcher.daemon import window as window_mod
 from claude_launcher.daemon.pool_scheduler import PoolScheduler
@@ -1411,3 +1411,138 @@ def test_a_baseline_outlives_the_worktree_that_asked_for_it(tmp_path, repo):
     assert lost["run"]["state"] == "failed" and "no checkout of claunch" in lost["run"]["reason"]
     # The ready list stays in use through a failed rerun.
     assert lost["ready"] is not None
+
+
+# ---- delayed sweep checkouts and targeted demand (claunch-i5bqz.18) ----------- #
+
+def _delayed_checkout(tmp_path, clone):
+    """A checkout the way the delayed-sweep runner makes one: a detached
+    worktree of the repository outside its registered path, with the local
+    ``delayed-sweep/<owner>/<sha>`` ref at HEAD."""
+    _git(clone, "switch", "-q", "-c", "s1-work")
+    head = _commit(clone, "tests/test_ds.py", "def test_ds():\n    pass\n")
+    ref = f"delayed-sweep/s1/{head}"
+    _git(clone, "branch", ref, head)
+    top = tmp_path / "scratch" / "delayed-sweep-x" / "1" / "checkout"
+    _git(clone, "worktree", "add", "-q", "--detach", str(top), head)
+    return top.resolve(), head, ref
+
+
+def test_a_delayed_sweep_of_a_landed_commit_goes_to_the_pool_under_the_remote_branch(
+        tmp_path, repo):
+    """The commit is on the remote already (a landed master tip) but this
+    clone's remote-tracking ref is stale: one fetch finds it, nothing is pushed."""
+    clone, bare = repo
+    top, head, ref = _delayed_checkout(tmp_path, clone)
+    other = tmp_path / "lander"
+    subprocess.run(["git", "clone", "-q", str(bare), str(other)], check=True, capture_output=True)
+    _git(other, "fetch", "-q", str(clone), "s1-work")
+    _git(other, "push", "-q", "origin", "FETCH_HEAD:refs/heads/landed")
+    assert _git(clone, "branch", "-r", "--contains", head) == ""
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.tops = (str(top),)
+        rec = rig.worker()
+        info = test_window.borrow_info(["tests", "-q"], cwd=str(top))
+        assert info["branch"] is None and info["toplevel"] == str(top)
+        answer = await _sweep(rig, info)
+        assert answer["borrowed"]
+        await rig.sched.run_once()
+        return (await _claim(rig, rec))["job"]
+
+    job = asyncio.run(run())
+    assert job["ref"] == "landed" and job["commit"] == head
+    assert subprocess.run(["git", "-C", str(bare), "for-each-ref", "refs/heads/delayed-sweep"],
+                          capture_output=True, text=True).stdout == ""
+
+
+def test_a_delayed_sweep_commit_on_no_remote_branch_runs_here_and_pushes_nothing(tmp_path, repo):
+    clone, bare = repo
+    top, head, ref = _delayed_checkout(tmp_path, clone)
+    seen = {}
+    real_note = WindowManager.pool_note
+    WindowManager.pool_note = lambda self, gid, value: seen.setdefault(gid, value) and \
+        real_note(self, gid, value)
+    try:
+        async def run():
+            rig = Rig(tmp_path, clone)
+            rig.tops = (str(top),)
+            rig.worker()
+            info = test_window.borrow_info(["tests", "-q"], cwd=str(top))
+            answer = await _sweep(rig, info)
+            gid = answer["grant_id"]
+            await rig.sched.run_once()
+            back = await rig.window.await_entry(gid, wait=1)
+            assert back["granted"] is True
+            return gid
+
+        gid = asyncio.run(run())
+    finally:
+        WindowManager.pool_note = real_note
+    assert "detached" in seen[gid]["refused"]
+    heads = subprocess.run(["git", "-C", str(bare), "for-each-ref", "refs/heads/"],
+                           capture_output=True, text=True).stdout
+    assert heads.count("\n") == 1  # master only
+
+
+def test_a_checkout_outside_the_workspace_path_is_attributed_by_its_git_common_dir(
+        tmp_path, repo, monkeypatch):
+    clone, _ = repo
+    top, _, _ = _delayed_checkout(tmp_path, clone)
+    registered = {str(clone.resolve()): workspaces.Workspace(name="claunch", path=str(clone))}
+    monkeypatch.setattr(workspaces, "owning", lambda path, doc=None: registered.get(str(path)))
+    monkeypatch.setattr(pool_scheduler, "_OWNER_CACHE", {})
+    assert pool_scheduler._workspace_of(str(clone.resolve())) == "claunch"
+    assert pool_scheduler._workspace_of(str(top)) == "claunch"
+    stranger = tmp_path / "stranger"
+    stranger.mkdir()
+    subprocess.run(["git", "init", "-q", str(stranger)], check=True)
+    assert pool_scheduler._workspace_of(str(stranger.resolve())) is None
+
+
+def test_a_targeted_run_that_waited_asks_for_the_whole_suite_baseline(tmp_path, repo):
+    clone, _ = repo
+    tip = _git(clone, "rev-parse", "refs/remotes/origin/master")
+
+    async def run():
+        rig = Rig(tmp_path, clone, targeted_after=120.0)
+        rec = rig.worker(platform=LINUX, baseline=False)
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())  # held, no info
+        waiter, gid = await _queued_targeted(rig)
+        await rig.sched.run_once()
+        # Not yet waited long enough: no demand.
+        assert rig.sched.baselines.get("claunch", "linux-wsl-py3.12") is None
+        rig.clock.offset = 121.0
+        await rig.sched.run_once()
+        doc = rig.sched.baselines.get("claunch", "linux-wsl-py3.12")
+        lease = await _claim(rig, rec)
+        waiter.cancel()
+        return doc, lease["job"]
+
+    doc, job = asyncio.run(run())
+    assert doc["run"]["state"] == "running" and doc["run"]["commit"] == tip
+    # The targeted run selects tests/test_ok.py; the baseline is the suite.
+    assert job["args"] == ["tests", "-q", "-m", "not browser"]
+    assert job["origin"]["by"] == pool_baseline.ORIGIN_BY
+
+
+def test_a_waiting_request_carries_the_pools_reason_for_staying_here(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone, targeted_after=120.0)
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())  # held, no info
+        waiter, gid = await _queued_targeted(rig)
+        await rig.sched.run_once()
+        reasons = [(_entry(rig, gid).get("pool") or {}).get("why")]
+        rig.worker(platform=LINUX, baseline=False)
+        rig.clock.offset = 121.0
+        await rig.sched.run_once()
+        reasons.append((_entry(rig, gid).get("pool") or {}).get("why"))
+        waiter.cancel()
+        return reasons
+
+    reasons = asyncio.run(run())
+    assert "runs here first" in reasons[0]
+    assert reasons[1] == "waiting for the baseline of linux-wsl-py3.12"

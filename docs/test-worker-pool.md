@@ -546,12 +546,21 @@ change:  pending -> applied | rejected | superseded
 ### 10.1 넘기는 요청
 
 - 넘길 수 있는 요청: `borrow_info`가 있고 dirty가 아니며 head·tree·toplevel이 있고
-  `rel_cwd`가 비었으며, toplevel이 등록된 workspace에 속하는 요청. `info.pool`이
+  `rel_cwd`가 비었으며, toplevel이 등록된 workspace에 속하는 요청. 속함은 등록 경로
+  안에 있거나(세션 워크트리), 그 저장소의 git worktree인 것이다: 경로 포함이 실패하면
+  `git rev-parse --git-common-dir`의 main 체크아웃이 등록된 workspace에 속하는지 본다
+  (claunch-i5bqz.18). 지연 스윕의 체크아웃(`<런처 홈>/daemon/sessions/<세션>/scratch/
+  delayed-sweep-<id>/<n>/checkout`, detached HEAD)이 이 경로로 풀린다. 결과는 toplevel별로
+  기억하고(없음은 30 s), git 호출은 한 번이다. `info.pool`이
   false(`CLAUNCH_WINDOW_POOL=0`)이거나 이미 `refused` 표시가 붙은 요청은 넘기지
   않는다.
 - 종류: `info.files`가 있으면 shard, 명령 분류가 sweep이면 sweep, 나머지는 표적.
   sweep은 acquire 시점에 바로, 대기 중이면 다음 회차에 넘긴다. shard도 대기 중인
   즉시 넘긴다. 표적은 로컬 우선이라 `pool_targeted_after`초 대기한 뒤에만 넘긴다.
+- 넘기지 않은 사유: 대기 중인 요청의 `pool.refused`(로컬 실행으로 확정된 사유)와
+  `pool.why`(아직 넘기지 않은 사유: 넘길 수 없는 요청의 사유, 표적의 로컬 우선 대기,
+  허용·online·정책·플랫폼 worker 없음, 기준 미준비, 슬롯 모두 사용 중)를 스케줄러가
+  매 회차 갱신한다. 웹 UI window 화면의 Queue 행이 `pool: <사유>` 태그로 보인다.
 - shard는 `pytest_args`에 `@shard-files`를 두고 파일 목록을 `info.files`로 보낸다.
   `@` 인자는 peer borrow가 거절하므로(`window_borrow.vet_borrow`) shard는 풀만
   가져간다. job에는 `@` 인자를 빼고 파일 목록을 붙인다.
@@ -604,6 +613,12 @@ change:  pending -> applied | rejected | superseded
 - push 전에 `refs/heads/<branch>`가 head를 포함하는지(`merge-base --is-ancestor`)
   확인한다. 포함하지 않으면(reset, 다른 갈래로 이동) push하지 않는다.
 - head가 이미 remote ref에 포함되어 있으면 push하지 않고 그 ref를 job의 `ref`로 쓴다.
+  판정은 로컬 remote-tracking ref(`for-each-ref --contains`)이고, detached 요청(지연
+  스윕: 착지한 master tip이라 대개 remote에 있다)은 도달할 수 없을 때 `git fetch
+  <pool_push_remote>`를 한 번 하고 다시 본다(claunch-i5bqz.18). 지연 스윕용
+  `delayed-sweep/*` ref는 push하지 않는다 — remote 브랜치가 착지마다 쌓이기 때문이다.
+  fetch 뒤에도 remote에 없는 detached 커밋은 지금 `refused`("detached: no branch to push")이고,
+  풀 전용 임시 브랜치 push와 정리는 claunch-i5bqz.19가 같은 자리에 이어 붙인다.
 - 다음 경우에는 그 요청을 `refused`로 표시하고 borrow를 풀어 로컬에서 실행하게 한다:
   detached HEAD, `pool_push_protected`의 브랜치(기본 master·main), head를 더는
   포함하지 않는 브랜치, push 거절·시간 초과.
@@ -663,10 +678,13 @@ worker의 플랫폼에서만 실패하는 테스트가 있으면 그 worker가 �
 d-args). 목록은 제외에만 쓰이므로 기준에서 실패하지 않은 테스트의 실패는 항상 센다.
 
 **기준 실행의 계기와 내용.**
-- 스케줄러가 sweep·shard 요청을 볼 때(acquire의 `wants`, 매 회차) 그 요청의
+- 스케줄러가 sweep·shard 요청, 또는 `pool_targeted_after`를 넘겨 대기한 표적 요청을
+  볼 때(acquire의 `wants`, 매 회차) 그 요청의
   workspace를 허용하는 승인·online worker 중 그 (workspace, 키)의 문서가 없는 것이
   있으면 기준을 요청한다. 요청이 한 번도 오지 않은 workspace에는 기준이 생기지 않는다.
-- 인자: 계기가 된 요청의 `pytest_args`에서 `@file`을 뺀 것. shard가 계기면 파일
+- 인자: 계기가 된 요청의 `pytest_args`에서 `@file`을 뺀 것. 표적 요청이 계기면 그 인자는
+  일부 테스트의 선택이라 쓰지 않고 `tests -q -m "<test_tiers.SWEEP_EXPR>"`(전체 스윕,
+  `TARGETED_BASELINE_ARGS`)로 돈다. shard가 계기면 파일
   목록 없이 돌므로 pytest의 `testpaths` 전체를 돈다.
 - 체크아웃: git을 부르는 자리는 workspace의 등록 경로(`workspaces.get`)이고, 없으면
   계기가 된 요청의 체크아웃(문서의 `toplevel`)이다. 요청자는 대개 세션 워크트리라
