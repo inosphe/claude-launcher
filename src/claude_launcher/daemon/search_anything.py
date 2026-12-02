@@ -24,15 +24,16 @@ def documents(key, title, text, **meta):
 class Corpus:
     def __init__(self, service, observer):
         self.service, self.observer = service, observer
-        #: board root -> {issue id: (updated_at, comment_count, record)}.
+        #: board root -> (shape, {issue id: (updated_at, comment_count, record)}).
         #: ``bd show`` costs about 0.09 s per issue and a pass re-read every
         #: issue of every board; the listing already carries what tells an
         #: unchanged row, so only those are read again (claunch-cfvwg.2).
-        #: The records are of one shape -- with the comments or without --
-        #: and ``_with_comments`` says which; a switch in between empties
-        #: the cache rather than mixing the two (claunch-cfvwg.5).
+        #: The records of one board are of one shape -- with the comments or
+        #: without -- and the shape rides that board's entry, because it is
+        #: decided per board (a board reached over the relay never takes the
+        #: flag). A board whose shape changed drops its own records and
+        #: re-reads; the other boards keep theirs (claunch-cfvwg.5).
         self._details = {}
-        self._with_comments = None
 
     async def docs(self, progress=None):
         """Every board's corpus documents, plus every session's records.
@@ -62,11 +63,27 @@ class Corpus:
         if progress is not None:
             progress.boards_total = len(roots)
             progress.boards_done = 0
+        # Read once per pass, not once per board and not once per 40-id
+        # batch: the setting is the same for every board, and a save mid-pass
+        # must not split one pass between two shapes. A board reached over
+        # the relay never takes the flag -- ``bd serve`` has no
+        # ``include_comments`` query key and the remote backend REFUSES
+        # ``show`` with flags, so asking would turn its whole corpus pass
+        # into an error. Such a board reads the way it always did and its
+        # comments stay out of the corpus (they come back as
+        # ``comments_omitted``).
+        want_comments = service.config().get("index_comments", True) is not False
         for root in roots.values():
             issues = await service.board.issues(root)
-            boards.append((root, await self._details_for(root, issues)))
+            boards.append((root, await self._details_for(root, issues, want_comments)))
             if progress is not None:
                 progress.boards_done += 1
+        # A board that left the corpus leaves its cache entry with it, the
+        # way an issue that left a listing leaves the board's entry
+        # (claunch-cfvwg.5 review; claunch-cfvwg.2).
+        known = {str(root) for root in roots.values()}
+        for stale in set(self._details) - known:
+            del self._details[stale]
         # The one-time pre-upgrade import asks 2,684 pairs through SQLite and
         # writes what is missing: 1.5-2.4 s on the loop on this machine, and
         # the first unified pass after every daemon start pays it
@@ -109,7 +126,7 @@ class Corpus:
         # (claunch-lol7h).
         return await asyncio.to_thread(_build, boards, snaps)
 
-    async def _details_for(self, root, issues):
+    async def _details_for(self, root, issues, want_comments=True):
         """One board's ``bd show`` records, read only where the listing moved.
 
         ``bd show`` costs about 0.09 s per issue -- 40 ids took 3.55 s, 100
@@ -128,29 +145,32 @@ class Corpus:
         turns it off again without a code change; the stamp above already
         follows a comment-only write through ``comment_count``
         (claunch-cfvwg.5, user decision d-enable).
+
+        The board's records are of one shape -- with the comments or without
+        -- and the shape is stored beside them: a board whose shape moved
+        drops its own records and re-reads, and the other boards keep theirs.
+        The shape is per board because it is decided per board (a board
+        reached over the relay never takes the flag).
         """
-        # Read once per pass, not once per 40-id batch: the setting is the
-        # same for every batch, and a save mid-pass must not split one pass
-        # between two shapes. A board reached over the relay never takes the
-        # flag -- ``bd serve`` has no ``include_comments`` query key and the
-        # remote backend REFUSES ``show`` with flags, so asking would turn
-        # its whole corpus pass into an error. Such a board reads the way it
-        # always did and its comments stay out of the corpus (they come back
-        # as ``comments_omitted``).
+        # A board reached over the relay never takes the flag -- ``bd serve``
+        # has no ``include_comments`` query key and the remote backend
+        # REFUSES ``show`` with flags, so asking would turn its whole corpus
+        # pass into an error. Such a board reads the way it always did and
+        # its comments stay out of the corpus (they come back as
+        # ``comments_omitted``). ``want_comments`` is the switch, read once
+        # per pass by the caller so a save mid-pass cannot split one pass
+        # between two shapes.
         transport = getattr(self.service.board, "transport_for", None)
         local = transport is None or transport(root) == "local"
-        comments = local and self.service.config().get("index_comments", True) is not False
-        # The cache holds records of ONE shape. A switch moves the shape, so
-        # every cached record is dropped BEFORE the changed set is computed
-        # and the pass re-reads the boards: the old records either carry
-        # comments the corpus must stop indexing or lack comments it must
-        # start indexing, and the stamps alone cannot tell (an unchanged
-        # issue would otherwise keep its old shape).
-        if comments != self._with_comments:
-            self._details.clear()
-            self._with_comments = comments
+        comments = local and want_comments is not False
         key = str(root)
-        cached = self._details.get(key, {})
+        shape, cached = self._details.get(key, (comments, {}))
+        # The stamps alone cannot tell a record read with comments from one
+        # read without (an unchanged issue carries the same stamps either
+        # way), so a shape that moved drops THIS board's records before the
+        # changed set is computed and the pass re-reads them.
+        if shape != comments:
+            cached = {}
         changed = []
         for issue in issues:
             iid = issue.get("id")
@@ -179,7 +199,7 @@ class Corpus:
             if hit is not None and (hit[0], hit[1]) == stamp:
                 fresh[iid] = hit
                 full.append(hit[2])
-        self._details[key] = fresh
+        self._details[key] = (comments, fresh)
         return full
 
 

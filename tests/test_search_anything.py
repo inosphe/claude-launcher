@@ -2523,6 +2523,54 @@ def _row(**over):
     return row
 
 
+def _two_board_corpus(tmp_path, *, index_comments=True):
+    """A corpus over a local board and a board reached over the relay.
+
+    Each board keeps its OWN call log, because the review asked for per-board
+    call counts: a total would let one board's re-read cancel another board's
+    zero and read as green (claunch-cfvwg.5 review).
+    """
+    local_root, relay_root = tmp_path / "local", tmp_path / "relay"
+    rows = {"local": [_row(id="l-1")], "relay": [_row(id="r-1")]}
+
+    class Board:
+        calls = {"local": [], "relay": []}
+
+        async def issues(self, root):
+            return [dict(r) for r in rows["local" if root == local_root else "relay"]]
+
+        def transport_for(self, root):
+            return "local" if root == local_root else "remote"
+
+        async def br(self, root, args):
+            side = "local" if root == local_root else "relay"
+            Board.calls[side].append(list(args))
+            asks = [a for a in args[1:] if not a.startswith("--")]
+            out = []
+            for row in rows[side]:
+                if row["id"] not in asks:
+                    continue
+                row = dict(row)
+                if "--include-comments" not in args:
+                    row.pop("comments", None)
+                out.append(row)
+            return out
+
+    async def resolve(cwd):
+        return cwd if cwd in (local_root, relay_root) else None
+
+    known = {"roots": [local_root, relay_root]}
+    cfg = {"index_comments": index_comments}
+    service = SimpleNamespace(manager=None, board=Board(),
+                              known_roots=lambda: list(known["roots"]),
+                              resolve_root=resolve, config=lambda: dict(cfg))
+    obs = SimpleNamespace(load_session=lambda n: {"events": [], "summary": ""},
+                          reports=SimpleNamespace(rows=lambda n: []),
+                          session_events=SimpleNamespace(rows=lambda s: []))
+    corpus = search_anything.Corpus(service, obs)
+    return corpus, Board, rows, known
+
+
 def test_a_second_pass_reads_only_the_issues_that_changed(tmp_path):
     """``bd show`` is about 0.09 s per issue (40 ids 3.55 s, 400 ids 75.8 s,
     2026-12-02), and a pass re-read every issue of every board every 16
@@ -2651,6 +2699,63 @@ def test_a_switch_flip_rereads_the_board_instead_of_reusing_the_old_shape(tmp_pa
     docs = asyncio.run(corpus.docs())
     assert Board.calls[-1] == ["show", "x-1"]
     assert not [d for d in docs if d.meta["kind"] == "comment"]
+
+
+def test_a_two_board_corpus_keeps_each_board_cached_across_passes(tmp_path):
+    """A corpus holds a local board and a board reached over the relay at the
+    same time. The relay board never takes ``--include-comments``, so the two
+    boards carry records of different shapes in one pass -- the cache keys its
+    shape per board (claunch-cfvwg.5 review). A shape held for the whole
+    corpus emptied every board's cache on every pass, and the relay board's
+    4,464 issues were re-read as ~112 ``bd show`` batches each time."""
+    corpus, Board, _, _ = _two_board_corpus(tmp_path)
+
+    asyncio.run(corpus.docs())
+    assert Board.calls["local"] == [["show", "l-1", "--include-comments"]]
+    assert Board.calls["relay"] == [["show", "r-1"]]
+
+    asyncio.run(corpus.docs())
+    assert Board.calls["local"] == [["show", "l-1", "--include-comments"]], "the local board was read again"
+    assert Board.calls["relay"] == [["show", "r-1"]], "the relay board was read again"
+
+
+def test_a_switch_flip_rereads_only_the_board_whose_shape_moved(tmp_path):
+    """The switch moves the local board's shape and nothing else: the relay
+    board reads the plain argv either way, so its records stay. A flip
+    re-reads the flipped board alone (claunch-cfvwg.5 review)."""
+    corpus, Board, _, _ = _two_board_corpus(tmp_path, index_comments=False)
+    asyncio.run(corpus.docs())
+    assert Board.calls["local"] == [["show", "l-1"]]
+    assert Board.calls["relay"] == [["show", "r-1"]]
+
+    # Off -> on.
+    corpus.service.config = lambda: {"index_comments": True}
+    docs = asyncio.run(corpus.docs())
+    assert Board.calls["local"] == [["show", "l-1"], ["show", "l-1", "--include-comments"]]
+    assert Board.calls["relay"] == [["show", "r-1"]], "the relay board's shape did not move, so it was not read"
+    assert [d for d in docs if d.meta["kind"] == "comment" and "comment needle" in d.chunks[0]]
+
+    # On -> off, the other direction.
+    corpus.service.config = lambda: {"index_comments": False}
+    docs = asyncio.run(corpus.docs())
+    assert Board.calls["local"][-1] == ["show", "l-1"]
+    assert len(Board.calls["local"]) == 3
+    assert Board.calls["relay"] == [["show", "r-1"]]
+    assert not [d for d in docs if d.meta["kind"] == "comment" and "comment needle" in d.chunks[0]]
+
+
+def test_a_board_that_left_the_corpus_leaves_its_cache_entry(tmp_path):
+    """An issue that left a listing leaves that board's cache, and a board
+    that left the corpus leaves its entry the same way -- the cache does not
+    hold a board the pass no longer reads (claunch-cfvwg.5 review)."""
+    corpus, Board, _, known = _two_board_corpus(tmp_path)
+    asyncio.run(corpus.docs())
+    assert set(corpus._details) == {str(tmp_path / "local"), str(tmp_path / "relay")}
+
+    known["roots"] = [tmp_path / "local"]
+    asyncio.run(corpus.docs())
+    assert set(corpus._details) == {str(tmp_path / "local")}
+    assert Board.calls["relay"] == [["show", "r-1"]], "a removed board was read again"
 
 
 def test_the_tracked_boards_announce_what_they_read(tmp_path):
