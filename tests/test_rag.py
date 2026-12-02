@@ -429,6 +429,104 @@ def test_the_sessions_cache_follows_the_briefing_and_forgets_what_left(tmp_path,
     asyncio.run(run())
 
 
+def test_a_cold_sessions_pass_builds_every_document_in_one_worker(tmp_path, monkeypatch):
+    """The build is off the loop, and a pass is one worker call.
+
+    A cold pass rebuilds every session in the fleet. On the live 3,991
+    sessions that held the event loop for 3.5 s in one piece
+    (claunch-cfvwg.4); the miss list now goes to a single
+    ``asyncio.to_thread``, so the loop is only held for what the loop itself
+    does. Nothing this pins is about speed -- it is about *where* the build
+    runs and how many times the loop hands it over.
+    """
+    calls: list = []
+    threads: list = []
+    real_build = rag._build_session_docs
+    real_doc = rag.session_doc
+
+    def spy_build(items):
+        calls.append([name for name, _key, _info, _brief in items])
+        return real_build(items)
+
+    def spy_doc(info, brief=None):
+        threads.append(threading.current_thread())
+        return real_doc(info, brief)
+
+    monkeypatch.setattr(rag, "_build_session_docs", spy_build)
+    monkeypatch.setattr(rag, "session_doc", spy_doc)
+
+    async def run():
+        svc = rag.RagService(manager=_fleet("s1", "s2", "s3"),
+                             config=lambda: dict(store.RAG_DEFAULTS),
+                             root_dir=tmp_path / "rag", briefing_for=lambda name: None)
+        try:
+            docs = await svc._docs("sessions", None)
+        finally:
+            await svc.shutdown()
+        assert [d.id for d in docs] == ["s1", "s2", "s3"]
+
+    asyncio.run(run())
+    assert calls == [["s1", "s2", "s3"]], calls      # one worker call, the whole list
+    assert len(threads) == 3, threads
+    assert all(t is not threading.main_thread() for t in threads), threads
+    assert len({id(t) for t in threads}) == 1, threads   # ... and one worker thread
+
+
+def test_a_fully_cached_sessions_pass_does_not_start_a_worker(tmp_path, monkeypatch):
+    """Nothing moved, so there is nothing for a thread to do."""
+    calls: list = []
+    real_build = rag._build_session_docs
+
+    def spy_build(items):
+        calls.append(len(items))
+        return real_build(items)
+
+    monkeypatch.setattr(rag, "_build_session_docs", spy_build)
+
+    async def run():
+        svc = rag.RagService(manager=_fleet("s1", "s2"),
+                             config=lambda: dict(store.RAG_DEFAULTS),
+                             root_dir=tmp_path / "rag", briefing_for=lambda name: None)
+        try:
+            await svc._docs("sessions", None)
+            await svc._docs("sessions", None)
+        finally:
+            await svc.shutdown()
+
+    asyncio.run(run())
+    assert calls == [2], calls
+
+
+def test_a_failed_session_build_leaves_the_cache_for_the_next_pass(tmp_path, monkeypatch):
+    """A worker that raises caches nothing; the next pass rebuilds in full."""
+    real = rag.session_doc
+    state = {"fail": True}
+
+    def flaky(info, brief=None):
+        if state["fail"]:
+            raise RuntimeError("build failed")
+        return real(info, brief)
+
+    monkeypatch.setattr(rag, "session_doc", flaky)
+
+    async def run():
+        svc = rag.RagService(manager=_fleet("s1", "s2"),
+                             config=lambda: dict(store.RAG_DEFAULTS),
+                             root_dir=tmp_path / "rag", briefing_for=lambda name: None)
+        try:
+            with pytest.raises(RuntimeError):
+                await svc._docs("sessions", None)
+            assert svc._session_docs == {}, svc._session_docs
+            state["fail"] = False
+            docs = await svc._docs("sessions", None)
+            assert [d.id for d in docs] == ["s1", "s2"]
+            assert sorted(svc._session_docs) == ["s1", "s2"]
+        finally:
+            await svc.shutdown()
+
+    asyncio.run(run())
+
+
 def test_the_fleet_corpus_gives_each_session_its_earlier_one_lines(tmp_path):
     """The caller has to pass them through, not just the document builder.
 
