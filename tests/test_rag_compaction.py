@@ -213,7 +213,7 @@ def test_the_end_of_a_pass_merges_an_index_that_is_due(tmp_path, monkeypatch):
         async def fake_index(kind, root, cfg):
             return index
 
-        async def fake_docs(kind, root):
+        async def fake_docs(kind, root, prog=None):
             return []
 
         def fake_reconcile(*_args):
@@ -255,7 +255,7 @@ def test_a_cancelled_pass_does_not_block_the_loop_on_the_write_lock(tmp_path, mo
         async def fake_index(kind, root, cfg):
             return index
 
-        async def fake_docs(kind, root):
+        async def fake_docs(kind, root, prog=None):
             return []
 
         def fake_reconcile(*_args):

@@ -1030,10 +1030,10 @@ def test_queue_reruns_a_key_enqueued_mid_sync(tmp_path, repo):
             reading = asyncio.Event()
             real_docs = svc._docs
 
-            async def slow_docs(kind, root):
+            async def slow_docs(kind, root, prog=None):
                 reading.set()
                 await gate.wait()
-                return await real_docs(kind, root)
+                return await real_docs(kind, root, prog)
 
             svc._docs = slow_docs
             assert svc.enqueue("beads", repo) is True
@@ -1081,10 +1081,10 @@ def test_a_forced_reindex_during_a_pass_runs_one_more_pass(tmp_path, repo):
             reading = asyncio.Event()
             real_docs = svc._docs
 
-            async def slow_docs(kind, root):
+            async def slow_docs(kind, root, prog=None):
                 reading.set()
                 await gate.wait()
-                return await real_docs(kind, root)
+                return await real_docs(kind, root, prog)
 
             svc._docs = slow_docs
             prog = svc.ensure_sync("beads", repo)
@@ -1173,10 +1173,10 @@ def test_reindex_returns_whether_it_started_and_cancel_is_a_route(tmp_path, repo
         reading = asyncio.Event()
         real_docs = service._docs
 
-        async def slow_docs(kind, root):
+        async def slow_docs(kind, root, prog=None):
             reading.set()
             await gate.wait()
-            return await real_docs(kind, root)
+            return await real_docs(kind, root, prog)
 
         service._docs = slow_docs
         client = await _serve(mgr, board, service)
