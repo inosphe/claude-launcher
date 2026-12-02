@@ -2486,6 +2486,91 @@ def test_a_failure_in_the_finish_head_still_runs_the_teardown(home, tmp_path):
     asyncio.run(run())
 
 
+def test_each_teardown_stage_runs_when_another_one_fails(home, tmp_path):
+    """Every step of ``_teardown_after_exit`` carries its own guard
+    (claunch-iufs8.2.1): one step that raises must not skip the steps after
+    it.
+
+    Before this only the drain and the exit hook were guarded, so a failing
+    meta write or exit broadcast skipped the pty close and the hook with
+    everything else after it. Each of three steps is broken in turn and the
+    steps that follow it are read back -- breaking only one would not show
+    whether the others are guarded at all, and a single ``_write_meta``
+    failure says nothing about ``_broadcast`` or ``pty.close``.
+    """
+    _register_py_harness()
+
+    def has_in_order(calls, wanted):
+        remaining = iter(calls)
+        return all(any(seen == name for seen in remaining) for name in wanted)
+
+    async def run():
+        mgr = _manager()
+        try:
+            # The steps expected to survive each broken step, in order.
+            cases = {
+                "meta": ["broadcast", "pty-close", "hook"],
+                "broadcast": ["pty-close", "hook"],
+                "pty-close": ["hook"],
+            }
+            for broken in cases:
+                calls = []
+                sess = mgr.create(
+                    SessionDef(
+                        name=f"lead-{broken}", harness="py", cwd=str(tmp_path)
+                    )
+                )
+
+                write_meta = sess._write_meta
+
+                def meta_step():
+                    calls.append("meta")
+                    if broken == "meta":
+                        raise RuntimeError("meta broke")
+                    return write_meta()
+
+                sess._write_meta = meta_step
+
+                broadcast = sess._broadcast
+
+                def broadcast_step(item):
+                    if item[0] == "exit":
+                        calls.append("broadcast")
+                        if broken == "broadcast":
+                            raise RuntimeError("exit broadcast broke")
+                    return broadcast(item)
+
+                sess._broadcast = broadcast_step
+
+                pty_close = sess.pty.close
+
+                def pty_step(*args, **kwargs):
+                    calls.append("pty-close")
+                    if broken == "pty-close":
+                        raise RuntimeError("pty close broke")
+                    return pty_close(*args, **kwargs)
+
+                sess.pty.close = pty_step
+
+                manager_hook = sess.on_exit
+
+                def exit_hook(session):
+                    calls.append("hook")
+                    if manager_hook is not None:
+                        manager_hook(session)
+
+                sess.on_exit = exit_hook
+
+                await asyncio.wait_for(sess.shutdown(), 30)
+                assert sess._finished is True
+                assert sess._exit_event.is_set()
+                assert has_in_order(calls, cases[broken]), (broken, calls)
+        finally:
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 def test_a_permitted_model_passes_the_gate_and_then_the_policy(home, tmp_path):
     """The two doors that can refuse a spawn, measured together
     (claunch-1x549.3).
