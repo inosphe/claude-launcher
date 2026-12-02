@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import threading
 import time
 
 from claude_launcher import harnesses, status_checks_mcp, store
@@ -137,6 +138,76 @@ def test_refresh_wakes_a_held_session_and_queues_the_request(home, tmp_path):
             await client.close()
 
     asyncio.run(run())
+
+
+def test_the_report_route_writes_off_the_loop_and_the_hooks_return_to_it(home, tmp_path, loop_io_guard):
+    """The report route's two writes run in a worker; its hooks run on the loop.
+
+    claunch-0ephi.16: the loop-stall samples caught ``atomic.replace`` (the
+    status-check JSON) and ``search_records.remember_many`` (the index mirror)
+    on the loop thread, inside this route. The write moved to
+    ``asyncio.to_thread``; the hook asks the RAG queue for a corpus sync and
+    ``enqueue`` answers ``False`` when the calling thread has no running loop,
+    so the hook must come back to the loop -- firing it in the worker would
+    drop the sync silently.
+
+    Mutation: calling ``status_checks.report`` directly from the handler makes
+    this red on the guard; firing the hooks inside the worker makes ``hooked``
+    hold the worker thread instead of the loop thread.
+    """
+    from claude_launcher.daemon import search_records
+
+    _register_py_harness()
+    loop_idents, hooked = [], []
+
+    def hook():
+        hooked.append(threading.get_ident())
+
+    # The hook list is a module global and other tests (or a leaked app from
+    # an earlier test) can leave hooks in it; a hook that raises would stop
+    # this one before it runs. Keep only this test's hook for the duration.
+    saved_hooks = list(search_records.change_hooks)
+    search_records.change_hooks[:] = [hook]
+    try:
+        async def run():
+            loop_idents.append(threading.get_ident())
+            mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+            client = await _serve(mgr)
+            try:
+                mgr.create(SessionDef(name="s1", harness="py", cwd=str(tmp_path)))
+                created = await client.post(
+                    "/api/status-checks",
+                    json={"name": "Tests", "question": "Tests passed?"},
+                    headers=BEARER,
+                )
+                assert created.status == 201
+                check = (await created.json())["check"]
+                with loop_io_guard():
+                    report = await client.post(
+                        "/api/sessions/s1/status-checks/reports",
+                        json={"answers": [{"id": check["id"], "answer": "yes"}]},
+                        headers=BEARER,
+                    )
+                status = report.status
+                body = await report.json()
+                saved = status_checks.session_entries("s1", enabled_only=True)
+            finally:
+                await mgr.shutdown_all()
+                await client.close()
+            return status, body, saved
+
+        status, body, saved = asyncio.run(run())
+    finally:
+        search_records.change_hooks[:] = saved_hooks
+
+    assert status == 200
+    assert body["checks"][0]["report"]["answer"] == "yes"
+    assert saved[0]["report"]["answer"] == "yes"
+    # Other paths (session creation, the events flush) fire the same hooks in
+    # their own threads, so the assertion is that the route's hook ran on the
+    # loop at least once -- a hook fired inside the report worker would leave
+    # the loop thread out of the list entirely.
+    assert loop_idents[0] in hooked, "the report's change hook must run on the loop thread"
 
 
 def test_status_checks_mcp_reads_and_reports_only_its_session(monkeypatch):

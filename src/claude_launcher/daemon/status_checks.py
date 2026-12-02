@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sqlite3
@@ -135,7 +136,7 @@ def session_entries(session: str, *, enabled_only: bool = False) -> List[dict]:
     ]
 
 
-def _index_answers(session: str, presets: dict, incoming: dict, at: str) -> None:
+def _index_answers(session: str, presets: dict, incoming: dict, at: str, *, notify: bool = True) -> None:
     """Mirror one report's answers into the search index, never raising.
 
     The index is a derived store, and this runs *after* ``_write`` has put the
@@ -159,12 +160,12 @@ def _index_answers(session: str, presets: dict, incoming: dict, at: str) -> None
         search_records.capture(session, "checks", [
             {**presets[key], "answer": answer, "reported_at": at}
             for key, answer in incoming.items()
-        ], at)
+        ], at, notify=notify)
     except (OSError, sqlite3.Error):
         log.exception("could not index the status-check answers for %s", session)
 
 
-def report(session: str, answers: list) -> List[dict]:
+def report(session: str, answers: list, *, notify: bool = True) -> List[dict]:
     """Record one agent's current Y/N answers for enabled presets."""
     data = _read()
     enabled = {row["id"] for row in data["presets"] if row["enabled"]}
@@ -187,8 +188,31 @@ def report(session: str, answers: list) -> List[dict]:
         reports[preset_id] = {"answer": answer, "reported_at": at, "source": "agent"}
     _write(data)
     presets = {p["id"]: p for p in data["presets"]}
-    _index_answers(session, presets, incoming, at)
+    _index_answers(session, presets, incoming, at, notify=notify)
     return session_entries(session, enabled_only=True)
+
+
+async def report_offloop(session: str, answers: list) -> List[dict]:
+    """:func:`report` for the event loop: both writes run in a worker thread.
+
+    ``report`` rewrites the status-check JSON (``atomic.replace``) and mirrors
+    the answers into the search index (``search_records``: SQLite connect,
+    ``CREATE TABLE IF NOT EXISTS``, upsert, commit). Both are synchronous and
+    were called straight from the request handler, so the loop stalled for
+    their duration (claunch-0ephi.16: three stall samples at 1.4-1.8 s under
+    load, all through ``search_records.remember_many``/``atomic.replace``).
+
+    The index write runs with ``notify=False`` and the change hooks are fired
+    here afterwards: those hooks ask the RAG queue for a corpus sync, and
+    ``enqueue`` needs a running loop, so a hook run inside the worker would be
+    dropped. The queue joins a key that is already pending, so firing after a
+    write that changed nothing costs a dictionary lookup.
+    """
+    from . import search_records
+
+    rows = await asyncio.to_thread(report, session, answers, notify=False)
+    search_records.run_change_hooks()
+    return rows
 
 
 def digests(sessions: List[str]) -> dict:

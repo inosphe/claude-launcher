@@ -1685,7 +1685,7 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _index_briefing(name: str, payload, at: str) -> None:
+def _index_briefing(name: str, payload, at: str, *, notify: bool = True) -> None:
     """Mirror one composed briefing into the search index, never raising.
 
     The index is a derived store and this runs *after* ``_persist`` has
@@ -1707,7 +1707,7 @@ def _index_briefing(name: str, payload, at: str) -> None:
     from . import search_records
 
     try:
-        search_records.capture(name, "briefing", payload, at)
+        search_records.capture(name, "briefing", payload, at, notify=notify)
     except (OSError, sqlite3.Error):
         log.exception("could not index the briefing for %s", name)
 
@@ -1798,8 +1798,19 @@ async def compose(session, cfg: dict, *, refresh: bool = False) -> dict:
     if kept:
         _failures.pop(name, None)
         _cache[name] = (cache_key, result)
-        _persist(name)
-        _index_briefing(name, parsed or {"raw": answer.text}, result["generated_at"])
+        # Both writes are what the loop-stall samples caught here
+        # (``atomic.replace`` in ``_write_file`` and
+        # ``search_records.remember_many`` in ``_index_briefing``), so they run
+        # in a worker. The hooks stay on the loop: ``rag.enqueue`` needs a
+        # running loop and would be dropped inside one (claunch-0ephi.16).
+        from . import search_records
+        await asyncio.to_thread(_write, name)
+        _run_hooks()
+        await asyncio.to_thread(
+            _index_briefing, name, parsed or {"raw": answer.text},
+            result["generated_at"], notify=False,
+        )
+        search_records.run_change_hooks()
     return result
 
 
