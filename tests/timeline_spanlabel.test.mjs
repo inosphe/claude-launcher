@@ -101,8 +101,10 @@ test("a hold band never carries a wait reason", () => {
 
 // The guard belongs to endLabel, not to each caller (claunch-d4klf.1 review).
 // The first version of this fix had it only in spanBand, so the hover -- which
-// calls endLabel directly -- printed `· released` for 97.8% of the 7-day hold
-// rows. A caller that forgets the guard is now a no-op instead of a defect.
+// calls endLabel directly -- printed `· released` on about 97% of the hold
+// rows (7-day window, 9,091 of 9,417: measured on window-history.jsonl, which
+// keeps 10,000 rows so the window has to be named). A caller that forgets the
+// guard is now a no-op instead of a defect.
 test("endLabel says nothing for a hold, whatever it ended by", () => {
   for (const end of ["released", "reaped", "human_skip", "human_skip_forced"]) {
     assert.equal(endLabel({ phase: "hold", end }),
