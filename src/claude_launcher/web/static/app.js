@@ -43186,6 +43186,17 @@ function windowEntry(entry, position = null, queued = false) {
     const tag = label.appendChild(el("span", "window-tag window-pool-why", `pool: ${poolWhy}`));
     tag.title = "The test worker pool's reason this request runs here instead of on a worker.";
   }
+  // What the request measures: a snapshot of a working directory carries
+  // uncommitted changes and untracked files to a worker (claunch-i5bqz.19).
+  const measured = entry.pool && entry.pool.ref;
+  if (queued && measured && measured.snapshot) {
+    const total = Number(measured.untracked_total) || 0;
+    const tag = label.appendChild(el("span", "window-tag window-snapshot",
+      total ? `snapshot, ${total} untracked` : "snapshot"));
+    const names = (measured.untracked || []).join("\n");
+    tag.title = "The commit this request measures is a snapshot of the working directory."
+      + (total ? `\nUntracked files in it${total > (measured.untracked || []).length ? " (first ones)" : ""}:\n${names}` : "");
+  }
   if (queued && Number(entry.priority)) {
     const priority = label.appendChild(el("span", "window-tag window-priority",
       `priority ${Number(entry.priority)}`));

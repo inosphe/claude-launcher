@@ -259,6 +259,8 @@ class PoolScheduler:
         self._swept_at = 0.0
         self._wake: Optional[asyncio.Event] = None
         self._busy: Optional[asyncio.Lock] = None
+        self._cleaning: Optional[asyncio.Lock] = None
+        self._cleanup_task: Optional[asyncio.Future] = None
         self._load()
 
     # ---- persistence ---------------------------------------------------- #
@@ -405,22 +407,42 @@ class PoolScheduler:
             return "every worker slot is busy"
         return None
 
+    #: untracked names a request's row and a receipt list
+    NOTED_UNTRACKED = 20
+
+    @classmethod
+    def _ref_note(cls, entry: dict) -> Optional[dict]:
+        """What the page and the receipt say of the commit a request measures:
+        a snapshot of the working directory or HEAD, and the untracked files
+        the snapshot carries (claunch-i5bqz.19)."""
+        ref = (entry.get("borrow_info") or {}).get("ref")
+        if not ref:
+            return None
+        total = int(ref.get("untracked_total") or 0)
+        return {"snapshot": bool(ref.get("snapshot")), "untracked_total": total,
+                "untracked": list(ref.get("untracked") or [])[:cls.NOTED_UNTRACKED]}
+
     def _note_waiting(self, entries: dict, now: float) -> None:
-        """Keep ``entry["pool"]["why"]`` current for the requests that wait here."""
+        """Keep ``entry["pool"]["why"]`` (why a request waits here) and
+        ``["ref"]`` (what it measures) current."""
         for gid, entry in entries.items():
-            if gid in self.loans or entry.get("borrow"):
-                continue
             current = dict(entry.get("pool") or {})
-            why = self.waiting_reason(entry, now)
-            if why == current.get("refused"):
-                why = None  # the page shows ``refused`` already
-            if why == current.get("why"):
-                continue
-            if why:
-                current["why"] = why
+            before = dict(current)
+            ref = self._ref_note(entry)
+            if ref is not None:
+                current["ref"] = ref
             else:
-                current.pop("why", None)
-            self.window.pool_note(gid, current or None)
+                current.pop("ref", None)
+            if gid not in self.loans and not entry.get("borrow"):
+                why = self.waiting_reason(entry, now)
+                if why == current.get("refused"):
+                    why = None  # the page shows ``refused`` already
+                if why:
+                    current["why"] = why
+                else:
+                    current.pop("why", None)
+            if current != before:
+                self.window.pool_note(gid, current or None)
 
     def _can_take(self, entry: dict) -> bool:
         if self.ineligible(entry) is not None:
@@ -597,7 +619,8 @@ class PoolScheduler:
         """What a receipt says of the commit a worker ran."""
         return {"commit": ref.get("commit"), "tree": ref.get("tree"),
                 "snapshot": bool(ref.get("snapshot")),
-                "untracked_total": int(ref.get("untracked_total") or 0)}
+                "untracked_total": int(ref.get("untracked_total") or 0),
+                "untracked": list(ref.get("untracked") or [])[:PoolScheduler.NOTED_UNTRACKED]}
 
     def _forget(self, grant_id: str) -> Optional[dict]:
         """End a loan: drop it, and queue the deletion of the remote ref its
@@ -613,15 +636,16 @@ class PoolScheduler:
                                  "since": self.clock(), "tries": 0})
             self._save()
 
-    def _delete_remote(self, top: str, remote: str, name: str) -> bool:
+    @staticmethod
+    def _delete_remote(top: str, remote: str, name: str, timeout: float) -> bool:
         """Delete ``name`` (under ``refs/claunch/pool/`` only) from ``remote``.
-        True when it is gone, also when it was never there. Blocking (git)."""
+        True when it is gone, also when it was never there. Blocking (git),
+        touches no scheduler state: run off the loop."""
         if not name.startswith(pool_ref.POOL_PREFIX):
             return False
         env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
         try:
-            proc = _git(top, "push", remote, f":{name}", timeout=self.config()["push_timeout"],
-                        env=env)
+            proc = _git(top, "push", remote, f":{name}", timeout=timeout, env=env)
         except (OSError, subprocess.TimeoutExpired):
             return False
         said = (proc.stderr or "") + (proc.stdout or "")
@@ -630,50 +654,50 @@ class PoolScheduler:
 
     async def _collect(self) -> None:
         """Delete the remote refs of ended jobs; a deletion that fails stays
-        for the next pass (``sweep_refs`` takes what is left)."""
-        kept = []
+        for the next pass (``sweep_refs`` takes what is left). The git runs
+        off the loop and the garbage list is touched on it only, so a job that
+        ends meanwhile adds to it undisturbed."""
+        timeout = self.config()["push_timeout"]
+        finished = []
         for item in list(self.garbage):
-            done = await asyncio.to_thread(self._delete_remote, item["top"],
-                                           item.get("remote") or self.config()["push_remote"],
-                                           item["ref"])
+            remote = item.get("remote") or self.config()["push_remote"]
+            done = await asyncio.to_thread(self._delete_remote, item["top"], remote,
+                                           item["ref"], timeout)
             item["tries"] = int(item.get("tries") or 0) + 1
-            if not done and item["tries"] < 5:
-                kept.append(item)
-            elif not done:
+            if done:
+                finished.append(item)
+            elif item["tries"] >= 5:
                 log.warning("pool scheduler: could not delete %s after %d tries; "
                             "the ref sweep takes it", item["ref"], item["tries"])
-        if kept != self.garbage:
-            self.garbage = kept
-            self._save()
+                finished.append(item)
+        self.garbage = [g for g in self.garbage if not any(g is f for f in finished)]
+        self._save()
 
     # ---- refs nobody accounts for (claunch-i5bqz.19) --------------------- #
+    #
+    # The scan runs git (a listing per repository and remote), so it runs off
+    # the loop. What it reads of the scheduler is copied on the loop first
+    # (:meth:`_plan`), and what it finds is recorded on the loop afterwards
+    # (:meth:`_stamp`): the threads touch no dict the loop changes.
 
-    def _repo_tops(self) -> Dict[str, Optional[str]]:
-        """The repositories whose refs are looked at: checkout -> workspace
-        name, one per repository (a workspace's registered path; the checkout
-        of a loan or a waiting request that no workspace owns)."""
-        tops: Dict[str, Optional[str]] = {}
-        for ws in workspaces.list_all():
-            if Path(ws.path).is_dir():
-                tops[ws.path] = ws.name
+    def _candidate_tops(self) -> "List[tuple]":
+        """(checkout, workspace name) of the repositories to look at: every
+        workspace's registered path, and the checkout of a loan, a pending
+        deletion or a request still waiting. Loop only."""
+        out: "List[tuple]" = [(ws.path, ws.name) for ws in workspaces.list_all()]
+        known = {top for top, _ in out}
         extra = [str(loan["top"]) for loan in self.loans.values() if loan.get("top")]
         extra += [g["top"] for g in self.garbage]
         extra += list(self._local.values())
         for top in extra:
-            if top not in tops and Path(top).is_dir():
-                tops[top] = self.workspace_of(top)
-        seen: Dict[str, str] = {}
-        out: Dict[str, Optional[str]] = {}
-        for top, name in tops.items():
-            root = _common_root(top) or top
-            if root in seen:
-                continue
-            seen[root] = top
-            out[top] = name
+            if top not in known:
+                known.add(top)
+                out.append((top, self.workspace_of(top)))
         return out
 
     def _live_refs(self) -> "tuple[set, set]":
-        """(local window refs, remote pool refs) some request or job accounts for."""
+        """(local window refs, remote pool refs) some request or job accounts
+        for. Loop only."""
         local = set()
         for entry in self.window.borrowable():
             name = ((entry.get("borrow_info") or {}).get("ref") or {}).get("name")
@@ -683,28 +707,43 @@ class PoolScheduler:
         remote |= {g["ref"] for g in self.garbage}
         return local, remote
 
-    def refs_state(self) -> dict:
-        """Every ``refs/claunch/window/*`` (local) and ``refs/claunch/pool/*``
-        (remote) of the known repositories, each ``live`` (a request or job
-        accounts for it) or ``orphan``. Blocking (git, one ls-remote per
-        repository): run off the loop."""
-        remote_name = self.config()["push_remote"]
+    def _plan(self) -> dict:
+        """Everything a scan reads of the scheduler, copied. Loop only."""
+        cfg = self.config()
         live_local, live_remote = self._live_refs()
-        now = self.clock()
+        return {"remote": cfg["push_remote"], "timeout": cfg["push_timeout"],
+                "grace": cfg["ref_grace"], "now": self.clock(),
+                "live_local": live_local, "live_remote": live_remote,
+                "tops": self._candidate_tops()}
+
+    @staticmethod
+    def _scan(plan: dict) -> List[dict]:
+        """Every ``refs/claunch/window/*`` (local) and ``refs/claunch/pool/*``
+        (remote) of the plan's repositories, each ``live`` (a request or job
+        accounts for it) or ``orphan``. Blocking (git, one ls-remote per
+        repository), reads only ``plan``: run off the loop."""
+        seen: Dict[str, str] = {}
+        tops: List[tuple] = []
+        for top, workspace in plan["tops"]:
+            if not Path(top).is_dir():
+                continue
+            root = _common_root(top) or top
+            if root in seen:
+                continue
+            seen[root] = top
+            tops.append((top, workspace))
         rows: List[dict] = []
-        for top, workspace in self._repo_tops().items():
+        for top, workspace in tops:
             for name in pool_ref.list_local(top):
                 rows.append({"where": "local", "top": top, "workspace": workspace, "ref": name,
-                             "state": "live" if name in live_local else "orphan"})
+                             "state": "live" if name in plan["live_local"] else "orphan"})
             try:
-                proc = _git(top, "ls-remote", remote_name, f"{pool_ref.POOL_PREFIX}*",
-                            timeout=self.config()["push_timeout"],
+                proc = _git(top, "ls-remote", plan["remote"], f"{pool_ref.POOL_PREFIX}*",
+                            timeout=plan["timeout"],
                             env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
             except (OSError, subprocess.TimeoutExpired):
-                rows.append({"where": "remote", "top": top, "workspace": workspace, "ref": "",
-                             "state": "unreachable"})
-                continue
-            if proc.returncode != 0:
+                proc = None
+            if proc is None or proc.returncode != 0:
                 rows.append({"where": "remote", "top": top, "workspace": workspace, "ref": "",
                              "state": "unreachable"})
                 continue
@@ -713,50 +752,62 @@ class PoolScheduler:
                 if name.startswith(pool_ref.POOL_PREFIX):
                     rows.append({"where": "remote", "top": top, "workspace": workspace,
                                  "ref": name, "sha": sha,
-                                 "state": "live" if name in live_remote else "orphan"})
+                                 "state": "live" if name in plan["live_remote"] else "orphan"})
+        return rows
+
+    def _stamp(self, rows: List[dict], now: float) -> None:
+        """Note when each orphan was first seen so, forget the ones that are
+        gone, and put the age on the rows. Loop only."""
+        present = set()
         for row in rows:
-            if row["state"] == "orphan":
-                first = self._orphans.setdefault((row["where"], row["top"], row["ref"]), now)
-                row["orphan_for"] = round(now - first)
-        return {"refs": rows, "grace": self.config()["ref_grace"], "remote": remote_name}
-
-    def delete_ref(self, where: str, top: str, name: str) -> bool:
-        """Delete one orphan ref. Blocking (git)."""
-        if where == "local":
-            return pool_ref.delete_local(top, name)
-        return self._delete_remote(top, self.config()["push_remote"], name)
-
-    def sweep_refs(self) -> List[dict]:
-        """Delete the refs nobody accounts for once they were seen so for
-        ``pool_ref_grace`` seconds (a ref may be a push in flight). Returns
-        the rows it deleted. Blocking (git): run off the loop."""
-        state = self.refs_state()
-        now = self.clock()
-        grace = self.config()["ref_grace"]
-        deleted = []
-        for row in state["refs"]:
             key = (row["where"], row["top"], row["ref"])
-            if row["state"] != "orphan":
+            present.add(key)
+            if row["state"] == "orphan":
+                row["orphan_for"] = round(now - self._orphans.setdefault(key, now))
+            else:
                 self._orphans.pop(key, None)
-                continue
-            if now - self._orphans.get(key, now) < grace:
-                continue
-            if self.delete_ref(row["where"], row["top"], row["ref"]):
-                self._orphans.pop(key, None)
-                deleted.append(row)
-                log.info("pool scheduler: deleted orphan %s ref %s", row["where"], row["ref"])
-        present = {(r["where"], r["top"], r["ref"]) for r in state["refs"]}
         for key in [k for k in self._orphans if k not in present]:
             self._orphans.pop(key, None)
+
+    async def refs_state(self) -> dict:
+        """The refs of the known repositories and what accounts for each."""
+        plan = self._plan()
+        rows = await asyncio.to_thread(self._scan, plan)
+        self._stamp(rows, plan["now"])
+        return {"refs": rows, "grace": plan["grace"], "remote": plan["remote"]}
+
+    async def _delete_row(self, row: dict, plan: dict) -> bool:
+        if row["where"] == "local":
+            return await asyncio.to_thread(pool_ref.delete_local, row["top"], row["ref"])
+        return await asyncio.to_thread(self._delete_remote, row["top"], plan["remote"],
+                                       row["ref"], plan["timeout"])
+
+    async def sweep_refs(self) -> List[dict]:
+        """Delete the refs nobody accounts for once they were seen so for
+        ``pool_ref_grace`` seconds (a ref may be a push in flight). Returns
+        the rows it deleted."""
+        plan = self._plan()
+        rows = await asyncio.to_thread(self._scan, plan)
+        self._stamp(rows, plan["now"])
+        deleted = []
+        for row in rows:
+            if row["state"] != "orphan" or row.get("orphan_for", 0) < plan["grace"]:
+                continue
+            if await self._delete_row(row, plan):
+                self._orphans.pop((row["where"], row["top"], row["ref"]), None)
+                deleted.append(row)
+                log.info("pool scheduler: deleted orphan %s ref %s", row["where"], row["ref"])
         return deleted
 
-    def cleanup_refs(self, refs: "Optional[List[dict]]", *, apply: bool) -> dict:
+    async def cleanup_refs(self, refs: "Optional[List[dict]]", *, apply: bool) -> dict:
         """A person's cleanup: ``refs`` ([{where, top, ref}]) or every orphan
         (``None``). A ref a request or job accounts for is refused, and so is
         one that is no pool ref. Without ``apply`` nothing is deleted and the
-        answer says what would be. Blocking (git)."""
-        state = self.refs_state()
-        by_key = {(r["where"], r["top"], r["ref"]): r for r in state["refs"] if r["ref"]}
+        answer says what would be."""
+        plan = self._plan()
+        rows = await asyncio.to_thread(self._scan, plan)
+        self._stamp(rows, plan["now"])
+        by_key = {(r["where"], r["top"], r["ref"]): r for r in rows if r["ref"]}
         if refs is None:
             chosen = [r for r in by_key.values() if r["state"] == "orphan"]
             refused: List[dict] = []
@@ -773,7 +824,7 @@ class PoolScheduler:
         deleted = []
         if apply:
             for row in chosen:
-                if self.delete_ref(row["where"], row["top"], row["ref"]):
+                if await self._delete_row(row, plan):
                     self._orphans.pop((row["where"], row["top"], row["ref"]), None)
                     deleted.append(row)
                 else:
@@ -1080,12 +1131,28 @@ class PoolScheduler:
 
     async def run_once(self) -> None:
         """One pass: results in, loans kept alive, new loans made, lent
-        requests pushed and offered."""
+        requests pushed and offered; then the cleanup of refs."""
         if self._busy is None:
             self._busy = asyncio.Lock()
         async with self._busy:
             await self._pass()
+        await self.cleanup_once()
 
+    async def cleanup_once(self) -> None:
+        """Delete the refs that are done with: the remote refs of ended jobs,
+        the local refs of requests that left the queue, and (every
+        ``pool_ref_sweep`` seconds) the orphans. Git runs here, so this is no
+        part of a pass: a remote that does not answer must not stop the loans'
+        beat or the delivery of results (claunch-i5bqz.19)."""
+        if self._cleaning is None:
+            self._cleaning = asyncio.Lock()
+        async with self._cleaning:
+            await self._collect()
+            await self._drop_local(self._entries())
+            now = self.clock()
+            if now - self._swept_at >= self.config()["ref_sweep"]:
+                self._swept_at = now
+                await self.sweep_refs()
     async def _pass(self) -> None:
         for job in self.pool.pending_results():
             self._deliver(job)
@@ -1180,11 +1247,6 @@ class PoolScheduler:
                         measured=self._measured(entry["borrow_info"]["ref"]))
             self._save()
             self.window.borrow_beat(gid, loan["token"], "pool:offered")
-        await self._collect()
-        await self._drop_local(entries)
-        if now - self._swept_at >= cfg["ref_sweep"]:
-            self._swept_at = now
-            await asyncio.to_thread(self.sweep_refs)
 
     async def _drop_local(self, entries: Dict[str, dict]) -> None:
         """Delete the local ref of every request that left the window queue."""
@@ -1209,11 +1271,24 @@ class PoolScheduler:
             if self.loans.get(gid) is loan:
                 self.window.borrow_beat(gid, loan["token"], "pool:pushing")
 
+    async def _cleanup_guarded(self) -> None:
+        try:
+            await self.cleanup_once()
+        except Exception:  # noqa: BLE001 -- the next pass starts it again
+            log.exception("pool scheduler: ref cleanup failed")
+
     async def loop(self) -> None:
         self._wake = asyncio.Event()
+        if self._busy is None:
+            self._busy = asyncio.Lock()
         while True:
             try:
-                await self.run_once()
+                async with self._busy:
+                    await self._pass()
+                # Its own task: git on a remote that stalls holds up the
+                # cleanup, never the next pass.
+                if self._cleanup_task is None or self._cleanup_task.done():
+                    self._cleanup_task = asyncio.ensure_future(self._cleanup_guarded())
             except Exception:  # noqa: BLE001 -- one bad pass must not end the loop
                 log.exception("pool scheduler: pass failed")
             try:
@@ -1239,6 +1314,8 @@ def install(app) -> Optional[PoolScheduler]:
         app_["pool_scheduler_task"] = asyncio.ensure_future(sched.loop())
 
     async def stop(app_) -> None:
+        if sched._cleanup_task is not None:
+            sched._cleanup_task.cancel()
         task = app_.get("pool_scheduler_task")
         if task is not None:
             task.cancel()

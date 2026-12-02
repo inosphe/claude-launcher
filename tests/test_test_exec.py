@@ -107,3 +107,25 @@ def test_fetch_brings_a_commit_from_the_remote(tmp_path):
     assert not test_exec.has_commit(str(clone), sha)
     test_exec.fetch_commit(str(clone), "origin", sha, "main")
     assert test_exec.has_commit(str(clone), sha)
+
+
+def test_fetch_takes_a_snapshot_commit_from_a_pool_ref_that_is_no_branch(tmp_path):
+    """claunch-i5bqz.19: the job's ``ref`` is ``refs/claunch/pool/<job id>``, a
+    commit no branch reaches (a snapshot of a working directory); the worker
+    brings it by that name."""
+    from claude_launcher import pool_ref
+
+    upstream, head, _ = make_repo(tmp_path / "up")
+    git(upstream, "config", "user.email", "t@t")
+    git(upstream, "config", "user.name", "t")
+    (upstream / "snap.txt").write_text("changed\n", encoding="utf-8")
+    made = pool_ref.make(str(upstream), "tok")
+    assert made["snapshot"] is True and made["commit"] != head
+    bare = tmp_path / "bare.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    git(upstream, "push", "-q", str(bare), f"{made['commit']}:refs/claunch/pool/j1.1")
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "init", "-q", str(clone)], check=True)
+    git(clone, "remote", "add", "origin", str(bare))
+    test_exec.fetch_commit(str(clone), "origin", made["commit"], "refs/claunch/pool/j1.1")
+    assert test_exec.has_commit(str(clone), made["commit"])

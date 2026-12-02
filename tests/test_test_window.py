@@ -540,3 +540,60 @@ def test_apply_verdict_sets_the_exit_status(monkeypatch, capsys):
     assert test_window.apply_verdict(session, grant)["verdict"] == "skip"
     assert session.exitstatus == 0
     assert "HUMAN VERDICT: skip" in capsys.readouterr().err
+
+
+def _ref_repo(tmp_path):
+    import subprocess
+
+    top = tmp_path / "repo"
+    top.mkdir()
+    run = lambda *a: subprocess.run(  # noqa: E731
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(top), *a],
+        check=True, capture_output=True, text=True).stdout.strip()
+    run("init", "-q")
+    (top / "a.py").write_text("a = 1\n", encoding="utf-8")
+    run("add", "-A")
+    run("commit", "-q", "-m", "first")
+    return top, run
+
+
+def test_the_local_measuring_ref_is_deleted_when_the_grant_is_released(monkeypatch, tmp_path):
+    """claunch-i5bqz.19 (review F1): a request granted at once is no waiting
+    request the daemon follows, so its client deletes its own ref."""
+    top, run = _ref_repo(tmp_path)
+    (top / "a.py").write_text("a = 2\n", encoding="utf-8")
+    client = _Client()
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: client)
+    monkeypatch.setattr(test_window, "borrow_info",
+                        lambda args, cwd=None: {"v": 1, "toplevel": str(top)})
+    grant = test_window.acquire("targeted", borrow_args=["tests"])
+    sent = client.calls[0][1]["borrow"]["ref"]
+    assert sent["snapshot"] is True and run("rev-parse", sent["name"]) == sent["commit"]
+    grant.release()
+    assert run("for-each-ref", "refs/claunch/window/") == ""
+
+
+def test_the_local_measuring_ref_is_deleted_when_the_remote_result_comes(monkeypatch, tmp_path):
+    top, run = _ref_repo(tmp_path)
+    client = _Borrowing({"granted": False, "remote": {"exit_code": 0, "machine": "b"}})
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: client)
+    monkeypatch.setattr(test_window, "borrow_info",
+                        lambda args, cwd=None: {"v": 1, "toplevel": str(top)})
+    with pytest.raises(test_window.RemoteResult):
+        test_window.acquire("targeted", borrow_args=["tests"])
+    assert run("for-each-ref", "refs/claunch/window/") == ""
+
+
+def test_a_refused_request_leaves_no_local_measuring_ref(monkeypatch, tmp_path):
+    top, run = _ref_repo(tmp_path)
+
+    class Refusing:
+        def post(self, path, body, **kwargs):
+            return {"granted": False, "timeout": True}
+
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: Refusing())
+    monkeypatch.setattr(test_window, "borrow_info",
+                        lambda args, cwd=None: {"v": 1, "toplevel": str(top)})
+    with pytest.raises(test_window.WindowUnavailable):
+        test_window.acquire("targeted", borrow_args=["tests"])
+    assert run("for-each-ref", "refs/claunch/window/") == ""

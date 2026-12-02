@@ -12,11 +12,13 @@ switching it off for itself is the case the window was built against.
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import re
 import secrets
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 from contextlib import contextmanager
@@ -184,6 +186,15 @@ class WindowGrant:
     _owns: bool = field(default=True, repr=False)
     _released: bool = field(default=False, repr=False)
     _verdict: Optional[dict] = field(default=None, repr=False)
+    #: (checkout, local measuring ref) of this request; deleted when the
+    #: request is over (release, handoff), claunch-i5bqz.19
+    _ref: Optional[tuple] = field(default=None, repr=False)
+
+    def drop_ref(self) -> None:
+        """Delete this request's local measuring ref (best effort, once)."""
+        ref, self._ref = self._ref, None
+        if ref:
+            _drop_ref(ref)
 
     def child_env(self, base: Optional[Mapping[str, str]] = None) -> dict[str, str]:
         """Environment that tells a nested pytest process this grant covers it.
@@ -259,9 +270,11 @@ class WindowGrant:
         if not isinstance(answer, dict) or int(answer.get("pid") or 0) != int(pid):
             return f"unexpected answer: {answer!r}"
         self._owns = False
+        self.drop_ref()
         return None
 
     def release(self) -> None:
+        self.drop_ref()
         if self._released or not self._owns:
             return
         self._released = True
@@ -640,7 +653,40 @@ def inherited_grant() -> Optional[WindowGrant]:
     )
 
 
-def acquire(
+#: the local measuring ref the running acquire made, for its wrapper
+_made = threading.local()
+
+
+def _drop_ref(ref: tuple) -> None:
+    with contextlib.suppress(Exception):
+        pool_ref.delete_local(ref[0], ref[1])
+
+
+def acquire(*args, **kwargs) -> "WindowGrant":
+    """:func:`_acquire`, and the request's local measuring ref deleted as soon
+    as the request is over (claunch-i5bqz.19): at the grant's release, at the
+    handoff, or here when no grant is returned (a remote result, a refusal,
+    an error). A deferred request keeps it: its place in the queue stays."""
+    _made.ref = None
+    try:
+        grant = _acquire(*args, **kwargs)
+    except QueuedDefer:
+        raise
+    except BaseException:
+        ref, _made.ref = _made.ref, None
+        if ref:
+            _drop_ref(ref)
+        raise
+    ref, _made.ref = _made.ref, None
+    if ref:
+        if isinstance(grant, WindowGrant) and grant.source != "disabled":
+            grant._ref = ref
+        else:
+            _drop_ref(ref)
+    return grant
+
+
+def _acquire(
     cls: str,
     *,
     label: str = "",
@@ -811,6 +857,7 @@ def acquire(
                         made = None
                     if made is not None:
                         info["ref"] = made
+                        _made.ref = (info["toplevel"], made["name"])
                 body["borrow"] = info
         # Said before the POST, which blocks until the grant or the budget runs
         # out. Without it a run that queues on the machine's window and is then
@@ -880,6 +927,11 @@ def acquire(
     if priority < 0:
         raise WindowUnavailable("background tests require the daemon priority queue")
     raise WindowUnavailable("daemon test window unavailable")
+
+
+# Callers read the keywords acquire takes (changed_tests looks up
+# ``borrow_judge``, ``borrow_tree``): the wrapper shows _acquire's signature.
+functools.update_wrapper(acquire, _acquire, assigned=("__module__",))
 
 
 def _handed_pid(rejoin: Mapping) -> int:

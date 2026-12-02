@@ -654,10 +654,26 @@ worker가 가져갈 커밋은 요청이 스스로 보고한다. 요청마다 클
   읽고 orphan을 발견하면 사용자에게 알린다. CLI는 `claunch window refs [--all]`(목록)과
   `claunch window refs --clean [--apply]`(기본 dry-run)이고, 웹 UI의 Pool 화면에 목록과
   삭제 버튼이 있다.
-- 프리뷰 테스트(트레인 측정, `tools/preview_land.py --train`)와 지연 스윕은 같은 경로를 쓴다:
-  그 체크아웃은 detached HEAD의 로컬 커밋(트레인의 병합 커밋, 아직 착지하지 않은 커밋)이라도
-  측정 ref가 그 커밋을 worker에 실어 보낸다. `use_preview_test=false`·`emergency_merge=true`의
-  기존 동작은 바뀌지 않는다.
+- 프리뷰 테스트(`tools/preview_land.py`)와 지연 스윕은 같은 경로를 쓴다: grant를 먼저 잡지 않고
+  `changed_tests`/`sweep.py`가 자기 요청을 큐에 세우므로 그 체크아웃(detached HEAD의 로컬 커밋이나
+  병합한 작업 트리)의 측정 ref가 worker에 실려 간다. 병합 트레인의 측정(`MergeTrainClock`,
+  `--train`)은 아직 이 경로를 타지 않는다: `merge_train.run_train`이 borrow 인자 없이 grant를
+  먼저 잡고 그 grant의 환경을 도구에 넘기므로, 안쪽 `changed_tests`의 acquire는 그 grant를 그대로
+  돌려받아 큐에 서지 않고 ref도 만들어지지 않는다(claunch-i5bqz.19.1이 연결한다).
+  `use_preview_test=false`·`emergency_merge=true`의 기존 동작은 바뀌지 않는다.
+- 비용(실측, 2026-12-02, 이 저장소, 변경이 있는 작업 트리): 스냅샷 생성은 `acquire`당 0.30 s
+  (콜드 캐시 첫 회 1.0 s)이고 풀에 worker가 없어도 든다. 깨끗한 트리는 `git status`만 든다.
+- 로컬 ref의 삭제(자동): 요청이 끝나면 클라이언트가 자기 ref를 지운다 — grant의 `release`·
+  `handoff`, 원격 결과나 거절·오류로 grant 없이 끝나는 경로(`test_window.acquire`).
+  데몬은 대기 중에 사라진 요청의 ref(`_drop_local`)와 위 주기 점검으로 누락분을 거둔다. 이 머신에서
+  실행 중인 요청의 로컬 ref는 데몬이 추적하지 않아 목록에 `orphan`으로 보일 수 있고, 지워도 실행에는
+  영향이 없다.
+- 정리 작업의 위치: 원격 삭제·주기 점검은 `_pass`가 아니라 별도 태스크(`cleanup_once`)에서 돌고,
+  git은 스레드에서 돌되 스레드는 스케줄러의 dict를 읽거나 쓰지 않는다(루프가 사본 `_plan`을 떠 넘기고
+  결과 `_stamp`는 루프에서 적는다). 원격이 응답하지 않아도 loan의 beat와 결과 전달은 멈추지 않는다.
+- 대기열 행과 영수증: 행의 `pool.ref`가 `{snapshot, untracked_total, untracked(최대 20)}`을 싣고
+  웹 창 화면이 「snapshot, N untracked」 태그로 보인다. 영수증은 `window.borrowed.pool.ref`에
+  `{commit, tree, snapshot, untracked_total, untracked}`를 남긴다.
 
 ### 10.3 회수와 재시도
 

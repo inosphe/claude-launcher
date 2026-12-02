@@ -1628,16 +1628,16 @@ def test_the_sweep_deletes_orphan_refs_after_the_grace_and_keeps_live_ones(tmp_p
     async def run():
         rig = Rig(tmp_path, clone)
         rig.registered = str(clone)
-        rig.sched._repo_tops = lambda: {str(clone): "claunch"}
+        rig.sched._candidate_tops = lambda: [(str(clone), "claunch")]
         rec = rig.worker()
         answer = await _sweep(rig)
         await rig.sched.run_once()
         await _claim(rig, rec)
         live = _pool_refs(bare)
         assert len(live) == 2
-        assert rig.sched.sweep_refs() == []            # first sight: the grace starts
+        assert await rig.sched.sweep_refs() == []            # first sight: the grace starts
         rig.clock.offset += rig.cfg["ref_grace"] + 1
-        deleted = rig.sched.sweep_refs()
+        deleted = await rig.sched.sweep_refs()
         return rig, answer, live, deleted
 
     rig, answer, live, deleted = asyncio.run(run())
@@ -1657,21 +1657,21 @@ def test_a_person_cleans_up_orphans_in_a_dry_run_first_and_a_live_ref_is_refused
 
     async def run():
         rig = Rig(tmp_path, clone)
-        rig.sched._repo_tops = lambda: {str(clone): "claunch"}
+        rig.sched._candidate_tops = lambda: [(str(clone), "claunch")]
         rec = rig.worker()
         await _sweep(rig)
         await rig.sched.run_once()
         await _claim(rig, rec)
         live_ref = next(r for r in _pool_refs(bare) if "orphan2" not in r)
-        dry = rig.sched.cleanup_refs(None, apply=False)
+        dry = await rig.sched.cleanup_refs(None, apply=False)
         assert [r["ref"] for r in dry["would_delete"]] == ["refs/claunch/pool/orphan2.1"]
         assert "refs/claunch/pool/orphan2.1" in _pool_refs(bare)
         asked = [{"where": "remote", "top": str(clone), "ref": live_ref},
                  {"where": "remote", "top": str(clone), "ref": "refs/heads/master"}]
-        refused = rig.sched.cleanup_refs(asked, apply=True)
+        refused = await rig.sched.cleanup_refs(asked, apply=True)
         assert [r["why"] for r in refused["refused"]] == [
             "a request or job still accounts for it", "no such pool ref"]
-        return rig.sched.cleanup_refs(None, apply=True)
+        return await rig.sched.cleanup_refs(None, apply=True)
 
     out = asyncio.run(run())
     assert [r["ref"] for r in out["deleted"]] == ["refs/claunch/pool/orphan2.1"]
@@ -1694,7 +1694,7 @@ def test_http_refs_list_and_cleanup_is_the_persons(tmp_path, repo):
         manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
         app = build_app(manager, "secret", started_at=time.monotonic())
         rig = Rig(tmp_path, clone)
-        rig.sched._repo_tops = lambda: {str(clone): "claunch"}
+        rig.sched._candidate_tops = lambda: [(str(clone), "claunch")]
         app["pool_scheduler"] = rig.sched
         client = TestClient(TestServer(app))
         await client.start_server()
@@ -1716,3 +1716,91 @@ def test_http_refs_list_and_cleanup_is_the_persons(tmp_path, repo):
     assert row["where"] == "local" and row["state"] == "orphan"
     assert refused == 403 and applied == 200
     assert "refs/claunch/window/orphan-http" not in _local_refs(clone)
+
+
+def test_a_pass_does_not_wait_for_the_ref_cleanup(tmp_path, repo):
+    """A remote that does not answer holds up the cleanup, never the pass that
+    keeps the loans alive and delivers results (claunch-i5bqz.19, review F2)."""
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+
+        async def stuck():
+            await asyncio.Event().wait()
+
+        rig.sched._collect = stuck
+        await asyncio.wait_for(rig.sched._pass(), 5)
+
+    asyncio.run(run())
+
+
+def test_the_ref_scan_reads_only_its_plan(tmp_path, repo):
+    """The scan runs on a thread: it is given a copy of what it reads
+    (review F3) and answers rows; the orphan clock is set on the loop."""
+    clone, _ = repo
+    head = _git(clone, "rev-parse", "HEAD")
+    _git(clone, "update-ref", "refs/claunch/window/a", head)
+    _git(clone, "update-ref", "refs/claunch/window/b", head)
+    _git(clone, "push", "-q", "origin", f"{head}:refs/claunch/pool/j.1")
+    plan = {"remote": "origin", "timeout": 30.0, "grace": 900, "now": 1000.0,
+            "live_local": {"refs/claunch/window/a"}, "live_remote": set(),
+            "tops": [(str(clone), "claunch"), (str(clone), "claunch")]}
+    rows = PoolScheduler._scan(plan)
+    state = {(r["where"], r["ref"]): r["state"] for r in rows}
+    assert state == {("local", "refs/claunch/window/a"): "live",
+                     ("local", "refs/claunch/window/b"): "orphan",
+                     ("remote", "refs/claunch/pool/j.1"): "orphan"}
+    assert "orphan_for" not in rows[0] and len(rows) == 3     # one repository once
+
+
+def test_garbage_added_while_the_collection_runs_is_kept(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.sched.garbage = [{"ref": "refs/claunch/pool/x.1", "top": str(clone),
+                              "remote": "origin", "since": 0, "tries": 0}]
+        real = rig.sched._delete_remote
+
+        def slow(*args):
+            rig.sched._discard("refs/claunch/pool/y.1", str(clone))   # a job ended meanwhile
+            return real(*args)
+
+        rig.sched._delete_remote = slow
+        await rig.sched._collect()
+        return rig.sched.garbage
+
+    kept = asyncio.run(run())
+    assert "refs/claunch/pool/y.1" in [g["ref"] for g in kept]
+
+
+def test_the_queue_row_and_the_loan_name_the_snapshot_and_its_untracked_files(tmp_path, repo):
+    """claunch-i5bqz.19 (review F4): what a worker measures beyond HEAD is
+    visible on the waiting request's row and kept for the receipt."""
+    clone, _ = repo
+    (clone / "tests" / "test_new.py").write_text("def test_new():\n    pass\n", encoding="utf-8")
+
+    async def run():
+        rig = Rig(tmp_path, clone, targeted_after=120.0)
+        rig.worker()
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())  # held, no info
+        task, gid = await _queued_targeted(rig, rig.info(("tests/test_ok.py",)))
+        await rig.sched.run_once()
+        row = _entry(rig, gid)
+        task.cancel()
+        return row
+
+    row = asyncio.run(run())
+    assert row["pool"]["ref"] == {"snapshot": True, "untracked_total": 1,
+                                  "untracked": ["tests/test_new.py"]}
+
+
+def test_the_receipt_of_a_worker_run_carries_the_snapshot_and_its_untracked_files(tmp_path, repo):
+    clone, _ = repo
+    (clone / "tests" / "test_new.py").write_text("def test_new():\n    pass\n", encoding="utf-8")
+    rig = Rig(tmp_path, clone)
+    info = rig.info()
+    measured = PoolScheduler._measured(info["ref"])
+    assert measured["snapshot"] is True and measured["untracked"] == ["tests/test_new.py"]
+    assert measured["tree"] == info["ref"]["tree"]

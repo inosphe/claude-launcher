@@ -1117,7 +1117,7 @@ def install(app, router) -> None:
     # repositories, each live or orphaned. Listing is open; deleting is a
     # person's (a session that finds an orphan asks one to clean it).
     async def h_refs(request):
-        return web.json_response(await asyncio.to_thread(scheduler().refs_state))
+        return web.json_response(await scheduler().refs_state())
 
     async def h_refs_cleanup(request):
         try:
@@ -1131,7 +1131,7 @@ def install(app, router) -> None:
                                  or not all(isinstance(r, dict) for r in refs)):
             raise PoolError(400, "bad_request", "refs must be a list of {where, top, ref} or null")
         apply = body.get("apply") is True
-        return 200, await asyncio.to_thread(scheduler().cleanup_refs, refs, apply=apply)
+        return 200, await scheduler().cleanup_refs(refs, apply=apply)
 
     router.add_get("/api/pool/refs", h_refs)
     router.add_post("/api/pool/refs/cleanup",
