@@ -23762,7 +23762,7 @@ async def h_session_status_checks_report(request: web.Request) -> web.Response:
             return json_error(400, "'answers' must be an array")
         return json_response({
             "session": name,
-            "checks": status_checks.report(name, answers),
+            "checks": await status_checks.report_offloop(name, answers),
         })
     except ManagerError:
         return json_error(404, f"no session named {name!r}")

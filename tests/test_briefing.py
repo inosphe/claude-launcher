@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 import time
 
 import pytest
@@ -1341,6 +1342,62 @@ def test_a_record_removed_during_composition_keeps_nothing(home, tmp_path, monke
     assert briefing.digest("s1") is None
     assert "s1" not in briefing._failures
     assert not (paths.session_dir("s1") / "briefing.json").exists()
+
+
+def test_compose_writes_the_file_and_the_index_off_the_loop(home, tmp_path, monkeypatch, loop_io_guard):
+    """The success path's two writes run in a worker; its hooks run on the loop.
+
+    claunch-0ephi.16: a loop-stall sample caught ``atomic.replace`` in
+    ``_write_file`` and another caught ``search_records.remember_many`` in
+    ``_index_briefing``, both on the loop inside ``compose``. Both writes now
+    go through ``asyncio.to_thread``. The briefing persist hook asks the RAG
+    queue for a sync and ``enqueue`` needs the running loop, so it is fired
+    back on the loop -- and the search-records change hook too, since it was
+    silenced inside the index write (``notify=False``).
+
+    Mutation: dropping the ``to_thread`` around either write makes this red on
+    the guard; firing the hooks inside the worker makes ``hooked`` hold the
+    worker thread.
+    """
+    from types import SimpleNamespace
+
+    from claude_launcher.daemon import search_records
+
+    session = SimpleNamespace(sdef=SessionDef(name="s1", harness="py", cwd=str(tmp_path)))
+    paths.session_dir("s1").mkdir(parents=True)
+
+    async def answer(cfg, prompt, **kw):
+        return briefing.LlmAnswer(
+            text=json.dumps({"goal": "g", "state": "idle",
+                             "one-line-job-description": "한 줄"}),
+            finish_reason="stop", completion_tokens=10,
+        )
+
+    monkeypatch.setattr(briefing, "call_llm", answer)
+    loop_idents, hooked = [], []
+
+    def hook():
+        hooked.append(threading.get_ident())
+
+    saved_hooks = list(search_records.change_hooks)
+    search_records.change_hooks[:] = [hook]
+    try:
+        async def scenario():
+            loop_idents.append(threading.get_ident())
+            return await briefing.compose(session, {"max_tokens": 100}, refresh=True)
+
+        # ``gather_cflow`` reads the run state on the loop; that read is
+        # outside this issue's two writes, so its module is allowed here.
+        with loop_io_guard("claude_launcher.daemon.briefing._write_file",
+                           "claude_launcher.daemon.search_records.remember_many",
+                           allow_modules={"claude_launcher.cflow.state"}):
+            result = asyncio.run(scenario())
+    finally:
+        search_records.change_hooks[:] = saved_hooks
+
+    assert result["briefing"]["one-line-job-description"] == "한 줄"
+    assert (paths.session_dir("s1") / "briefing.json").exists()
+    assert hooked == loop_idents, "change hooks must run on the loop thread"
 
 
 def test_compose_records_a_failure_until_the_next_success(home, tmp_path, monkeypatch):

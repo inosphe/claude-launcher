@@ -26,8 +26,8 @@ def database():
         db.close()
 
 
-def remember(session, events):
-    remember_many([(session, events)])
+def remember(session, events, *, notify=True):
+    return remember_many([(session, events)], notify=notify)
 
 
 def remember_many(batch, *, notify=True):
@@ -60,9 +60,21 @@ def remember_many(batch, *, notify=True):
                 changed |= bool(cursor.rowcount)
         db.commit()
     if changed and notify:
-        for hook in list(change_hooks):
-            hook()
+        run_change_hooks()
     return changed
+
+
+def run_change_hooks() -> None:
+    """Tell every registered hook the records changed.
+
+    A caller that moved its write into a worker thread (``asyncio.to_thread``)
+    runs this itself on the loop afterwards with ``notify=False``: the RAG
+    hook asks for a corpus sync, and ``RagService.enqueue`` answers ``False``
+    when the calling thread has no running loop, so a hook fired in the worker
+    would be dropped without a word (claunch-0ephi.16).
+    """
+    for hook in list(change_hooks):
+        hook()
 
 
 #: The opening task is one record per session, not one per write: the id is
@@ -103,12 +115,12 @@ def task_event(task, at=""):
             "at": at or "", "text": text, "source": "opening-task", "needs_action": False}
 
 
-def capture(session, kind, payload, at):
+def capture(session, kind, payload, at, *, notify=True):
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     event_id = kind + "-" + hashlib.sha256((session + at + text).encode()).hexdigest()[:24]
     event = {"id": event_id, "kind": kind, "origin": "record", "at": at,
              "text": text, "source": kind, "evidence": payload, "needs_action": False}
-    remember(session, [event])
+    remember(session, [event], notify=notify)
     return event
 
 
