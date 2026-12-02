@@ -5563,6 +5563,55 @@ def test_a_listing_read_whose_owner_stopped_is_not_waited_on_forever(repo, monke
     asyncio.run(run())
 
 
+def test_a_fresh_dead_entry_still_answers_within_the_cap(repo, monkeypatch):
+    """The arrival state of the incident: the entry is young (claunch-8awuz).
+
+    The other tests reach the cap by moving the clock past
+    ``SINGLE_MAX_AGE`` before the request arrives, so they exercise the
+    ``budget <= 0`` branch. The incident looked like this instead: a poller
+    arrives every 2 s and the ``_single`` entry was just stood up, so the
+    request lands with ``budget > 0`` and actually waits -- on a future a
+    stopped loop will never resolve. Removing ``asyncio.wait_for`` there
+    (back to the unbounded shield) hung every one of those readers, so this
+    test is what keeps that line honest (reviewer's finding, th-9fc549).
+
+    ``SINGLE_MAX_AGE`` is shrunk to 200 ms here so the wait is over in a
+    moment instead of two minutes; the clock stays injected and no real
+    sleeping is involved beyond that one short wait.
+    """
+    now = [1000.0]
+    board = beads_mod.Board(
+        FakeBr(), root_for=lambda cwd: repo, clock=lambda: now[0])
+    monkeypatch.setattr(board, "available", lambda: True)
+    monkeypatch.setattr(board, "has_board", lambda root, doc: True)
+    monkeypatch.setattr(beads_mod, "SINGLE_MAX_AGE", 0.2)
+    key = str(repo)
+
+    async def run():
+        # Young entry, dead owner: age 0, so the request takes the
+        # ``budget > 0`` branch and waits on it.
+        dead = concurrent.futures.Future()
+        board._single[key] = (now[0], dead)
+        parked = asyncio.ensure_future(asyncio.wrap_future(dead))
+
+        started = time.monotonic()
+        rows = await asyncio.wait_for(board.issues(repo), 5.0)
+        elapsed = time.monotonic() - started
+
+        assert rows == []
+        # It waited on the shared future and gave up at the cap, rather
+        # than answering at once (the cache) or never (the unbounded wait).
+        assert elapsed >= 0.2, f"did not wait on the entry at all ({elapsed:.2f}s)"
+        assert elapsed < 3.0, f"waited {elapsed:.1f}s past the cap"
+        await asyncio.sleep(0)
+        assert dead.done() and dead.result() is None
+        assert parked.done() and parked.result() is None
+        assert key not in board._single
+        assert board._cache[key][1] == []
+
+    asyncio.run(run())
+
+
 def test_a_wedged_board_is_not_waited_on_twice(repo, monkeypatch):
     """Two stalls in a row do not cost two caps (claunch-8awuz, s7458).
 
