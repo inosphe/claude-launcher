@@ -1488,6 +1488,11 @@ class Progress:
         self.phase: Optional[str] = None
         self.boards_done = 0
         self.boards_total = 0
+        #: Empty sessions passes skipped while the boot restore was still
+        #: adopting the fleet (claunch-cfvwg.1). A pass that finds the fleet
+        #: whole clears it; ``view`` carries it so a row that keeps
+        #: ``finished_at`` null says why.
+        self.boot_retries = 0
 
     def view(self) -> dict:
         return {
@@ -1497,6 +1502,7 @@ class Progress:
             "phase": self.phase,
             "boards_done": self.boards_done,
             "boards_total": self.boards_total,
+            "boot_retries": self.boot_retries,
             "syncing": bool(self.task is not None and not self.task.done()),
             "error": self.error,
             "started_at": self.started_at,
@@ -1523,6 +1529,17 @@ LEGACY_STORAGE_NAME = "all"
 #: it still ticks, because a ``rag:`` block filled in later is noticed by
 #: exactly this tick, but it stats nothing until then.
 WATCH_IDLE = 30.0
+
+#: How long a pass that has to enumerate sessions waits for the boot restore
+#: before it gives up and finishes honestly empty. The watcher's first tick
+#: can run while the fleet is still being adopted; a pass that read the
+#: registry then saw no sessions and marked itself finished, and no later
+#: pass ran until some session changed (claunch-cfvwg.1: a 2 s pass at boot
+#: left the sessions corpus at 0 documents for 18 minutes). One more pass
+#: follows each unfinished attempt, ``SESSION_BOOT_RETRY_DELAY`` apart, and
+#: the budget caps the wait so a registry that never restores cannot loop.
+SESSION_BOOT_RETRY_MAX = 15
+SESSION_BOOT_RETRY_DELAY = 2.0
 
 def board_stamp(root: Path) -> Tuple:
     """``(mtime_ns, size)`` per board file for ``root`` — ``None`` for a file
@@ -1975,6 +1992,9 @@ class RagService:
         prog.started_at = _now_iso()
         prog.finished_at = None
         prog.runs += 1
+        # Set when this pass gave up on a fleet that was still restoring; the
+        # ``finally`` below leaves ``finished_at`` null and queues one more.
+        boot_retry = False
         try:
             index = await self._index(kind, root, cfg)
             # The corpus read is the long, silent stage (board listings and
@@ -1985,6 +2005,22 @@ class RagService:
             prog.boards_done = 0
             prog.boards_total = 0
             docs = await self._docs(kind, root, prog)
+            # A pass over sessions cannot be trusted while the boot restore
+            # is still adopting the fleet: the registry answers with the part
+            # it has adopted so far (often none), and finishing on that both
+            # records "synced" for a corpus that is missing the fleet and,
+            # worse, lets ``_reconcile`` drop the rows a previous daemon
+            # indexed (claunch-cfvwg.1). The pass is not finished -- no
+            # reconcile, no ``finished_at`` -- and one more follows shortly,
+            # bounded by ``SESSION_BOOT_RETRY_MAX`` so a registry that never
+            # restores ends honestly empty.
+            if self._reads_sessions(kind) and self._fleet_restoring():
+                if prog.boot_retries < SESSION_BOOT_RETRY_MAX:
+                    prog.boot_retries += 1
+                    boot_retry = True
+                    prog.phase = None
+                    return
+            prog.boot_retries = 0
             prog.phase = "reconcile"
             # Writes go to a worker: each is a zvec call (a destroy, deletes,
             # one update per changed document) and ran on the event loop.
@@ -2059,21 +2095,66 @@ class RagService:
             # No stage outlives its pass: a stale ``phase`` would make an
             # idle row read as still working (claunch-cfvwg.3).
             prog.phase = None
-            prog.finished_at = _now_iso()
-            # A forced request that arrived during this pass is not dropped:
-            # it runs as one more pass now that this one is over. The flag is
-            # cleared first so the follow-up pass cannot re-arm itself. A
-            # cancel discards a forced pass queued behind the one it stopped
-            # — the two requests are opposite, and leaving the flag set would
-            # draw "재색인 예약" on a row no pass is going to visit.
-            if prog.cancel_requested:
-                prog.force_pending = False
-            elif prog.force_pending and not self._closed:
-                prog.force_pending = False
-                cfg_now = self.config()
-                if store.rag_configured(cfg_now):
-                    prog.task = asyncio.create_task(
-                        self._sync(kind, root, cfg_now, prog, True))
+            if boot_retry:
+                # Not finished: the row must not read as a completed sync,
+                # and the next attempt is queued a wait away so the fleet
+                # restore can land in between (claunch-cfvwg.1).
+                prog.finished_at = None
+                if not self._closed:
+                    prog.task = asyncio.create_task(self._boot_retry_pass(prog))
+            else:
+                prog.finished_at = _now_iso()
+                # A forced request that arrived during this pass is not dropped:
+                # it runs as one more pass now that this one is over. The flag is
+                # cleared first so the follow-up pass cannot re-arm itself. A
+                # cancel discards a forced pass queued behind the one it stopped
+                # — the two requests are opposite, and leaving the flag set would
+                # draw "재색인 예약" on a row no pass is going to visit.
+                if prog.cancel_requested:
+                    prog.force_pending = False
+                elif prog.force_pending and not self._closed:
+                    prog.force_pending = False
+                    cfg_now = self.config()
+                    if store.rag_configured(cfg_now):
+                        prog.task = asyncio.create_task(
+                            self._sync(kind, root, cfg_now, prog, True))
+
+    def _reads_sessions(self, kind: str) -> bool:
+        """Whether a corpus's documents come from the session registry."""
+        return kind == "sessions" or (kind == "unified" and self.all_docs is not None)
+
+    def _fleet_restoring(self) -> bool:
+        """Whether the boot restore is still adopting the previous fleet.
+
+        ``Manager.restoring`` is up from before the port binds until the last
+        record is adopted; a manager without it (a test double, a daemon that
+        never restores) reads as done.
+        """
+        return bool(self.manager is not None and getattr(self.manager, "restoring", False))
+
+    async def _boot_retry_pass(self, prog: Progress) -> None:
+        """One more sessions pass after the fleet restore was still running.
+
+        The delay lets the restore land between passes; the pass itself is
+        the ordinary one, so a second look at a still-restoring fleet retries
+        again until ``SESSION_BOOT_RETRY_MAX`` (claunch-cfvwg.1).
+        """
+        try:
+            await asyncio.sleep(SESSION_BOOT_RETRY_DELAY)
+            if self._closed:
+                return
+            # A producer (an enqueue from the watcher or a change hook) may
+            # have started a pass during the wait; that one reads the fleet
+            # as it is now, so this retry is redundant.
+            pending = prog.task
+            if pending is not None and pending is not asyncio.current_task() and not pending.done():
+                return
+            cfg_now = self.config()
+            if store.rag_configured(cfg_now):
+                prog.task = asyncio.create_task(
+                    self._sync("sessions", None, cfg_now, prog, False))
+        except asyncio.CancelledError:
+            raise
 
     async def _compact_if_due(self, index: VectorIndex) -> None:
         """Merge an index whose segments have piled up, on the background pool.

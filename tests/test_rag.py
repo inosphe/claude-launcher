@@ -873,6 +873,109 @@ def test_the_status_row_carries_the_read_stage(tmp_path):
     assert (row["phase"], row["boards_done"], row["boards_total"]) == ("docs", 2, 5)
 
 
+def test_a_boot_sessions_pass_waits_for_the_fleet_restore(tmp_path):
+    """The watcher's first tick can run while the boot restore is still
+    adopting the fleet. The pass then read no sessions, finished, and the
+    corpus stayed empty until some session changed -- a 2 s pass at boot with
+    ``total=0`` for 18 minutes (claunch-cfvwg.1). A pass that enumerates
+    sessions while the manager is restoring is not finished: ``finished_at``
+    stays null and one more pass is queued, and the pass completes normally
+    once the restore is over."""
+    async def run():
+        manager = _fleet("s1")
+        manager.restoring = True
+        svc = rag.RagService(manager=manager, config=lambda: dict(store.RAG_DEFAULTS),
+                             root_dir=tmp_path / "rag", briefing_for=lambda name: None)
+        try:
+            prog = svc._progress_of("sessions")
+            await svc._sync("sessions", None, dict(store.RAG_DEFAULTS), prog, False)
+            assert prog.finished_at is None, "an incomplete read was marked as a finished sync"
+            assert prog.boot_retries == 1
+            assert prog.task is not None and not prog.task.done(), "no follow-up pass was queued"
+            # The queued retry is the thing under test; do not let it start
+            # a real pass while the test moves the registry.
+            prog.task.cancel()
+            await asyncio.gather(prog.task, return_exceptions=True)
+            prog.task = None
+
+            manager.restoring = False
+            await svc._sync("sessions", None, dict(store.RAG_DEFAULTS), prog, False)
+            assert prog.finished_at is not None, "a restored pass was left unfinished"
+            assert prog.boot_retries == 0
+            assert prog.total == 1
+        finally:
+            await svc.shutdown()
+
+    asyncio.run(run())
+
+
+def test_an_empty_fleet_after_the_restore_finishes_the_pass(tmp_path):
+    """An empty read after the restore is the truth, not a timing accident:
+    it finishes like any pass. Otherwise a daemon with no sessions would
+    retry forever."""
+    async def run():
+        manager = _fleet()          # no sessions, restore already over
+        svc = rag.RagService(manager=manager, config=lambda: dict(store.RAG_DEFAULTS),
+                             root_dir=tmp_path / "rag", briefing_for=lambda name: None)
+        try:
+            prog = svc._progress_of("sessions")
+            await svc._sync("sessions", None, dict(store.RAG_DEFAULTS), prog, False)
+            assert prog.finished_at is not None
+            assert prog.total == 0
+            assert prog.task is None
+        finally:
+            await svc.shutdown()
+
+    asyncio.run(run())
+
+
+def test_the_boot_retry_budget_ends_the_wait(tmp_path):
+    """A registry that never finishes restoring must not leave the row
+    reading "still going" forever: after the budget the pass finishes
+    honestly empty."""
+    async def run():
+        manager = _fleet()
+        manager.restoring = True
+        svc = rag.RagService(manager=manager, config=lambda: dict(store.RAG_DEFAULTS),
+                             root_dir=tmp_path / "rag", briefing_for=lambda name: None)
+        try:
+            prog = svc._progress_of("sessions")
+            prog.boot_retries = rag.SESSION_BOOT_RETRY_MAX
+            await svc._sync("sessions", None, dict(store.RAG_DEFAULTS), prog, False)
+            assert prog.finished_at is not None
+            assert prog.boot_retries == 0, "the budget was not reset by the pass that ended it"
+        finally:
+            await svc.shutdown()
+
+    asyncio.run(run())
+
+
+def test_a_boot_unified_pass_waits_for_the_fleet_restore_too(tmp_path):
+    """The unified corpus is built from the same registry: finishing it over
+    a half-restored fleet would drop the session rows of the previous
+    daemon's index. It waits on the same gate (claunch-cfvwg.1)."""
+    async def run():
+        manager = _fleet("s1")
+        manager.restoring = True
+        svc = rag.RagService(manager=manager, config=lambda: dict(store.RAG_DEFAULTS),
+                             root_dir=tmp_path / "rag", briefing_for=lambda name: None)
+        async def all_docs(prog=None):
+            return []
+
+        svc.all_docs = all_docs
+        try:
+            prog = svc._progress_of("unified")
+            await svc._sync("unified", None, dict(store.RAG_DEFAULTS), prog, False)
+            assert prog.finished_at is None
+            assert prog.task is not None and not prog.task.done()
+            prog.task.cancel()
+            await asyncio.gather(prog.task, return_exceptions=True)
+        finally:
+            await svc.shutdown()
+
+    asyncio.run(run())
+
+
 def test_service_refuses_when_unconfigured_and_reports_endpoint_errors(tmp_path, repo):
     ep = Endpoint()
     br = FakeBr(_issues())
