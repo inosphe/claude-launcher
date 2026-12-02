@@ -24,6 +24,11 @@ def documents(key, title, text, **meta):
 class Corpus:
     def __init__(self, service, observer):
         self.service, self.observer = service, observer
+        #: board root -> {issue id: (updated_at, comment_count, record)}.
+        #: ``bd show`` costs about 0.09 s per issue and a pass re-read every
+        #: issue of every board; the listing already carries what tells an
+        #: unchanged row, so only those are read again (claunch-cfvwg.2).
+        self._details = {}
 
     async def docs(self):
         service = self.service
@@ -46,13 +51,7 @@ class Corpus:
         boards = []
         for root in roots.values():
             issues = await service.board.issues(root)
-            # br show accepts multiple IDs and includes comments in one read.
-            full = []
-            for offset in range(0, len(issues), 40):
-                ids = [i["id"] for i in issues[offset:offset + 40]]
-                data = await service.board.br(root, ["show", *ids])
-                full.extend(data if isinstance(data, list) else [data])
-            boards.append((root, full))
+            boards.append((root, await self._details_for(root, issues)))
         # The one-time pre-upgrade import asks 2,684 pairs through SQLite and
         # writes what is missing: 1.5-2.4 s on the loop on this machine, and
         # the first unified pass after every daemon start pays it
@@ -94,6 +93,49 @@ class Corpus:
         # 2000 issues and 735 sessions held it for 20 s without a break
         # (claunch-lol7h).
         return await asyncio.to_thread(_build, boards, snaps)
+
+    async def _details_for(self, root, issues):
+        """One board's ``bd show`` records, read only where the listing moved.
+
+        ``bd show`` includes the comments the corpus needs and costs about
+        0.09 s per issue -- 40 ids took 3.55 s, 100 10.2 s, 200 22.9 s and
+        400 75.8 s on 2026-12-02 -- while a pass over every board re-read
+        every issue long before the next change. The listing carries
+        ``updated_at`` and ``comment_count``, so a row whose stamps are
+        unchanged takes the record the previous pass read; an issue that
+        left the listing leaves the corpus (claunch-cfvwg.2).
+        """
+        key = str(root)
+        cached = self._details.get(key, {})
+        changed = []
+        for issue in issues:
+            iid = issue.get("id")
+            stamp = (issue.get("updated_at"), issue.get("comment_count"))
+            hit = cached.get(iid)
+            if hit is None or (hit[0], hit[1]) != stamp:
+                changed.append(iid)
+        fetched = {}
+        for offset in range(0, len(changed), 40):
+            ids = changed[offset:offset + 40]
+            data = await self.service.board.br(root, ["show", *ids])
+            for row in data if isinstance(data, list) else [data]:
+                if isinstance(row, dict) and row.get("id"):
+                    fetched[row["id"]] = row
+        fresh, full = {}, []
+        for issue in issues:
+            iid = issue.get("id")
+            stamp = (issue.get("updated_at"), issue.get("comment_count"))
+            row = fetched.get(iid)
+            if row is not None:
+                fresh[iid] = (stamp[0], stamp[1], row)
+                full.append(row)
+                continue
+            hit = cached.get(iid)
+            if hit is not None and (hit[0], hit[1]) == stamp:
+                fresh[iid] = hit
+                full.append(hit[2])
+        self._details[key] = fresh
+        return full
 
 
 class _Snap:
