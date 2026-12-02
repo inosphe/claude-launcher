@@ -1265,6 +1265,54 @@ def test_the_merged_store_is_bounded(repo, fresh_rail, bypassed, monkeypatch):
     assert session_commits._merged_members[key] == frozenset([mine])
 
 
+def _failing_git(monkeypatch, fails):
+    """``_git`` that answers ``None`` for the call ``fails`` names."""
+    real = session_commits._git
+
+    def failing(cwd, *args, **kw):
+        if fails(args):
+            return None
+        return real(cwd, *args, **kw)
+
+    monkeypatch.setattr(session_commits, "_git", failing)
+
+
+def test_a_failed_merge_walk_is_not_a_settled_answer(repo, fresh_rail, bypassed,
+                                                    monkeypatch):
+    """claunch-c82uc: ``_git`` folds a timeout, an OSError and a non-zero exit
+    into ``None``. A failed ``--ancestry-path`` walk read as "no merge" would
+    be kept for the process as an empty answer, and the key only moves when a
+    ref moves -- the PR would sit at zero commits until the daemon restarts."""
+    _merged_pr_repo(repo)
+    common = session_commits._common_dir(str(repo))
+    refs = session_commits._refs(common)
+    prs = [{"number": 7, "branch": "s1-feature", "base": "master"}]
+    _failing_git(monkeypatch, lambda args: "--ancestry-path" in args)
+    walk = session_commits._pr_commits_walk(
+        common, refs, *session_commits._pr_refs(refs, "s1-feature", "master"))
+    assert walk == (frozenset(), False)
+    session_commits._owners(common, refs, prs, set())
+    assert session_commits._merged_members == {}
+
+
+def test_a_failed_final_walk_is_not_a_settled_answer(repo, fresh_rail, bypassed,
+                                                    monkeypatch):
+    """The last ``rev-list`` failing is the same event as the first one
+    failing, and is answered the same way: not an answer at all."""
+    _merged_pr_repo(repo)
+    common = session_commits._common_dir(str(repo))
+    refs = session_commits._refs(common)
+    prs = [{"number": 7, "branch": "s1-feature", "base": "master"}]
+    # The ancestry walk succeeds (it is not the call that fails); the walk of
+    # what the merge brought in is the one that does not answer.
+    _failing_git(monkeypatch, lambda args: "^" in " ".join(args))
+    walk = session_commits._pr_commits_walk(
+        common, refs, *session_commits._pr_refs(refs, "s1-feature", "master"))
+    assert walk == (frozenset(), False)
+    session_commits._owners(common, refs, prs, set())
+    assert session_commits._merged_members == {}
+
+
 def test_prime_rails_settles_the_page_before_the_rows(repo, fresh_kept, monkeypatch):
     """The list's prime marks the page's records once per repository, and the
     per-row path that follows finds the stamp current and runs no git

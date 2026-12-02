@@ -418,6 +418,10 @@ def _pr_commits_walk(cwd: str, refs: Dict[str, str], heads: List[str],
     lacks, so :func:`_owners` keeps that answer for the process
     (claunch-c82uc).
 
+    A git call that failed is never ``settled``: ``_git`` folds a timeout, an
+    OSError and a non-zero exit into ``None``, and keeping that as an answer
+    would leave the PR at zero commits until a ref moved (claunch-c82uc).
+
     Open: what the head branch has that the base does not. Merged with a
     merge commit: the base no longer lacks anything, so the PR's commits are
     the ones that merge brought in — reachable from the head, not from the
@@ -441,11 +445,15 @@ def _pr_commits_walk(cwd: str, refs: Dict[str, str], heads: List[str],
     base_ref = ([r for r in bases if r.startswith("refs/remotes/")] or bases)[0]
     merges = _git(cwd, "rev-list", "--ancestry-path", "--merges", "--reverse",
                   f"{tip}..{base_ref}")
-    first = (merges or "").split()
+    if merges is None:
+        return frozenset(), False
+    first = merges.split()
     if not first:
         return frozenset(), True
     out = _git(cwd, "rev-list", tip, f"^{first[0]}^1")
-    return frozenset((out or "").split()), True
+    if out is None:
+        return frozenset(), False
+    return frozenset(out.split()), True
 
 
 def _states_of(cwd: str, refs: Dict[str, str],
