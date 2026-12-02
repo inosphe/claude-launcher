@@ -6124,12 +6124,12 @@ routing_slots:
   있으면 그 설정을 두고 옛 키만 지운다. 값은 검증 없이 옮기므로, 없어진 profile은
   카드의 preview 오류로 보인다.
 
-## 10g. 난이도별 자식 생성 — improv-coordinator-v2·improv-worker-v2 (claunch-az237.17, claunch-day9l)
+## 10g. 난이도별 자식 생성 — improv-coordinator-v2·improv-coordinator-picker-v2·improv-worker-v2 (claunch-az237.17, claunch-day9l)
 
 자식 워커를 세우는 자리가 셋으로 갈린다. 일감마다 부르는 쪽이 난이도를 고르고, 그
 이름의 slot이 자식의 profile·모델을 정한다. 세 slot은 10f의 선언·설정·API를 그대로
 쓰므로 설정 페이지 Routing slots에 추가 UI 없이 나타난다. 절차 `improv-child-spawn-v2`
-하나가 조율자와 워커 둘 다가 쓴다 — 어느 워크플로의 slot인지는 `slot_owner`
+하나가 조율자 둘과 워커가 쓴다 — 어느 워크플로의 slot인지는 `slot_owner`
 파라미터가 정한다.
 
 | slot | 뜻 | 내장 기본값 |
@@ -6140,10 +6140,14 @@ routing_slots:
 | `improv-worker-v2/design` | 정말 어려운 설계·Decision 과제 | 워커의 profile `@large` |
 | `improv-worker-v2/hard` | 다소 어려운 과제 | 워커의 profile `@medium` |
 | `improv-worker-v2/easy` | 쉬운 과제 | 워커의 profile `@small` |
+| `improv-coordinator-picker-v2/design` | 정말 어려운 설계·Decision 과제 | 조율자의 profile `@large` |
+| `improv-coordinator-picker-v2/hard` | 다소 어려운 과제 | 조율자의 profile `@medium` |
+| `improv-coordinator-picker-v2/easy` | 쉬운 과제 | 조율자의 profile `@small` |
 
 - 선언은 각 워크플로 yaml의 `routing_slots:`다(`improv-coordinator-v2.yaml`,
-  `improv-worker-v2.yaml`). 시작 입력은 두지 않는다 — 어느 slot을 쓸지는 런 시작
-  입력이 아니라 일감마다의 난이도 판정이 정한다. 두 워크플로의 같은 이름 slot은 id가
+  `improv-worker-v2.yaml`, `improv-coordinator-picker-v2.yaml`). 시작 입력은 두지 않는다 —
+  어느 slot을 쓸지는 런 시작
+  입력이 아니라 일감마다의 난이도 판정이 정한다. 세 워크플로의 같은 이름 slot은 id가
   다르므로 설정 값이 공유되지 않는다.
 - 자식 생성은 sub procedure **`improv-child-spawn-v2`**(`kind: procedure`) 하나에 있다.
   `forkable`은 두지 않는다 — 이 절차가 세운 자식의 부모는 부르는 세션이어야 하고,
@@ -6154,7 +6158,8 @@ routing_slots:
 - procedure의 파라미터: `board`·`issue`·`difficulty`·`relation`(필수)와
   `slot_owner`(기본 `improv-coordinator-v2`)·`stack`(기본 `""`).
   - `slot_owner` — 난이도 slot을 소유한 워크플로. resolve는 `<slot_owner>/<difficulty>`로
-    부른다. 값을 넘기지 않는 호출자(조율자·picker의 `assign`)는 조율자 slot을 쓴다.
+    부른다. 값을 넘기지 않는 호출자(`improv-coordinator-v2`의 `assign`)는 조율자 slot을
+    쓴다. `improv-coordinator-picker-v2`의 `assign`은 자기 이름을 넘긴다(claunch-day9l.1).
   - `stack` — 워커가 stacked 하위 워커를 세울 때만 주는 스택 브랜치 이름. 비어 있으면
     independent 자식(체크아웃이 트렁크에서 잘리고 착지 요청이 리더 착지 큐로 간다).
     주면 spawn에 `rebase_onto: <stack>`을 실어 스택 위에서 자르고, task에 기준 브랜치
@@ -6174,7 +6179,12 @@ routing_slots:
     재사용/신규, 난이도(design|hard|easy), relation(independent|stacked). 새 자식이면
     `flow_call {board, issue, difficulty, relation}`로 procedure를 부르고(`slot_owner`
     생략 → 조율자 slot) 그 `owner`·`evidence`를 자기 보고로 옮긴다.
-    `improv-coordinator-picker-v2`의 `assign`도 같다.
+  - **improv-coordinator-picker-v2** (claunch-day9l.1) — `assign`은 판단이
+    `improv-coordinator-v2`와 같고, procedure를 부를 때
+    `slot_owner: improv-coordinator-picker-v2`를 함께 넘긴다. 이 워크플로도
+    `routing_slots:`에 design·hard·easy를 자기 이름으로 선언하므로, 자식의 profile·모델은
+    `improv-coordinator-picker-v2/<난이도>`가 정한다. 이 값을 넘기지 않으면 procedure가
+    기본값인 조율자 slot을 읽어 이 워크플로의 slot 설정은 적용되지 않는다.
   - **improv-worker-v2** (claunch-day9l) — 워커가 하위 워커를 세우는 두 지점이 같은
     procedure를 `slot_owner: improv-worker-v2`로 부른다.
     1. `improv-work-v2`의 `implement` — 회차 도중 네 조건(브랜치·영역 불겹침, 규격
