@@ -658,10 +658,16 @@ collections:
   # 옮긴다. settled에 넣는 근거는 셋이다: (1) 종결이다 — 다시 수집할 것이 없다,
   # (2) watch가 프로브하는 대상은 unsettled뿐이라(collections.unsettled) 60초
   # targeted-done이 이 항목을 다시 finished로 되돌리지 않는다,
-  # (3) done·pending-wait·land-round 판정(count('pending_tests', ...)의
-  # running·lost·finished·green)에 들지 않아 회차 종료를 막지 않는다. 그래서
-  # 이 값을 더해도 :10808·:10816·:10823의 count() 식은 고치지 않는다 — 그 사실이
-  # 우연이 아니라 결정이다.
+  # (3) done·pending-wait 선택 가드·land-round 판정(count('pending_tests', ...)의
+  # running·lost·finished·green)에 들지 않아 회차 종료를 막지 않는다.
+  # 다만 그 settled는 **대기를 깨우는 사건**이기도 하다(claunch-az237.35): 대기열에
+  # 오른 running 항목을 나중에 사람이 skip·drop하면 그 항목이 settled로 정착하는데,
+  # pending-wait의 until이 finished·lost만 세면 7200초를 그대로 기다린 뒤
+  # pending-hold로 갔다(s7484-a 실측). 그래서 until에 `running == 0 and
+  # (skipped > 0 or dropped > 0)`를 더했다 — settled 항목이 남은 채 running이 있으면
+  # 참이 되지 않아 스핀하지 않고, 마지막 대기 항목이 skip·drop으로 정착한 순간에만
+  # 깨어난다. 판정 가드(done·pending-wait 선택)는 그대로 이 값을 세지 않는다 —
+  # 깨어남과 판정은 다른 자리다.
   #
   # settled는 brief 목록에서 빠지므로(collections.omitted), skip 증거(branch·tip·
   # 영수증 경로·`TESTS SKIPPED` 마커·draft PR)를 읽는 자리는 전체 목록을 써야 한다.
@@ -4055,15 +4061,18 @@ nodes:
       ok: {reason: "str?", files: "list?", tip: "str?", receipt: "str?", marker: "str?"}
     effects: [fs.read, board.write]
 
-  pending-stall-apply:
-    title: 결과 대기 정체 처리
+  pending-hold-apply:
+    title: 결과 대기 보류 처리
     prompt: |
-      사람이 결과 대기 정체에 답했다: ${data.pending_stall}. 답(decision)대로
-      running 항목을 처리한다(claunch-uucld).
-      · rerun: 셸의 그 실행을 멈추고(pid로 kill) 같은 tip을 $CLAUNCH_SCRATCH
+      사람이 결과 대기 보류 카드에 답했다: ${data.pending_hold}. 답(decision)대로
+      그 항목을 처리한다(claunch-uucld, claunch-az237.35).
+      카드에 실린 항목은 결정이 없는 running·lost뿐이다 — skipped·dropped는
+      settled이고 사람이 이미 결정했으므로 여기 오지 않으며 다시 묻지 않는다.
+      · rerun: 그 실행을 멈추고(pid로 kill) 같은 tip을 $CLAUNCH_SCRATCH
         아래 분리 워크트리(`git worktree add --detach <경로> <tip>`)에서
         targeted-test의 결과 대기 실행 형식으로 다시 띄운다. `flow_collection
         set`으로 done·pid를 새 값으로 바꾸고 status는 running으로 둔다.
+        lost 항목은 살아 있는 pid가 없을 수 있으니 그때는 띄우기만 한다.
       · drop: `flow_collection set`으로 status dropped. 항목의 이슈에
         `TESTS PENDING DROPPED @ <tip>: user — <사람의 reason>`을 남긴다. 그
         브랜치 위에 쌓인 항목이 있으면 그 항목들도 착지할 수 없다 — 이슈
@@ -4136,6 +4145,16 @@ nodes:
         수정 이슈 본문의 `pending-fix:` 줄로 찾는다).
 
       ── lost ──
+      **먼저 결정이 있는지 본다(claunch-az237.35).** 사람이 이미 skip하기로 한
+      실행은 대기열에서 lost로 보일 수 있다(영수증에 `human_verdict` skip이 실렸는데
+      프로세스가 사라진 경우). 그런 행은 이 작업에 오기 전에 `pending-collect-run`의
+      `pending-lost-one`이 **그 행의 영수증**으로 이미 `skipped`로 옮겼다 —
+      `tools/pending_lost.py`가 행의 done·receipt·tip·measure·target_tip을
+      `tools/pending_verdict`의 판정에 넘겨 `verdict`가 `skip`이고 `why`가 사람
+      skip일 때만 참이다. `ran: false`만 있는 영수증(측정이 없었다)은 사람의 결정이
+      아니다. 영수증을 읽을 수 없는 옛 행만 사유의 `pending_verdict:` 값을 정확히
+      비교하는 둘째 신호를 쓴다 — 사유에 그 문구가 인용돼 있어도 값이 아니면 결정이
+      아니다. 여기 남은 lost는 결정이 없는 행뿐이므로 다시 띄우거나 카드로 묻는다.
       done 파일 없이 프로세스가 사라졌다(세션·셸이 끝났다). 항목의 `measure`가
       정한 도구로 다시 띄운다 — `targeted`(또는 옛 항목)는 같은 tip을
       $CLAUNCH_SCRATCH 아래의 분리 워크트리(`git worktree add --detach <경로>
@@ -11204,11 +11223,12 @@ procedures:
 
   # 회차 경계의 수집 한 번(claunch-uucld). 수집 뒤에도 lost가 남았으면(되돌리지
   # 못했다) 사람에게 묻는다 — lost는 상한 계산(running만 센다)에서 빠지므로,
-  # 남긴 채 지나가면 상한이 그만큼 느슨해진다.
+  # 남긴 채 지나가면 상한이 그만큼 느슨해진다. 사람이 이미 skip한 lost는 그 전에
+  # pending-lost-one이 skipped로 옮기므로 카드의 대상이 아니다(claunch-az237.35).
   pending-collect-run:
     description: >-
-      finished·lost 결과 대기 항목을 수집하고, 수집 뒤에도 lost가 남으면
-      pending-stall로 사람의 처분을 받는다.
+      finished·lost 결과 대기 항목을 수집하고, 사람 skip이 아닌 lost가 남으면
+      pending-hold로 사람의 처분을 받는다.
     body:
       # 초록 경로는 엔진이 걷는다(claunch-vrlus.2): 끝난 항목마다 판정을
       # `tools/pending_verdict.py`로 받아, 새 실패 0이고 트리가 맞는 항목만
@@ -11234,6 +11254,29 @@ procedures:
                     target_tip: "$row.target_tip"
         catch:
           fail: []
+      # 사람이 이미 skip하기로 한 실행이 lost로 남아 있을 수 있다(claunch-az237.35):
+      # 행의 **영수증**을 tools/pending_verdict로 판정해(verdict skip + why가
+      # 사람 skip) person-skip만 skipped로 옮긴다. 영수증을 읽을 수 없는 옛 행만
+      # 사유의 `pending_verdict:` 값을 정확히 비교한다 — 토큰은 둘째 신호다.
+      # 이 단계 뒤에 남은 lost만 에이전트 수집(재실행)과 pending-hold 카드의 대상이다 —
+      # 사람이 이미 내린 결정을 다시 띄우거나 다시 묻지 않는다.
+      - id: pending-lost-triage
+        try:
+          - foreach:
+              in: "items('pending_tests', 'lost')"
+              as: row
+              do:
+                - call: pending-lost-one
+                  with:
+                    branch: "$row.branch"
+                    reason: "$row.reason"
+                    done: "$row.done"
+                    receipt: "$row.receipt"
+                    tip: "$row.tip"
+                    measure: "$row.measure"
+                    target_tip: "$row.target_tip"
+        catch:
+          fail: []
       - id: pending-collect-agent
         cond:
           - if: "count('pending_tests', 'finished') > 0 or count('pending_tests', 'lost') > 0"
@@ -11242,7 +11285,7 @@ procedures:
       - id: pending-lost-left
         cond:
           - if: "count('pending_tests', 'lost') > 0"
-            then: {call: pending-stall}
+            then: {call: pending-hold}
           - else: []
 
   pending-verdict-one:
@@ -11288,6 +11331,52 @@ procedures:
             when: '$data.pending_verdict.value.verdict == "green"'
             at: enter
     body: [verdict]
+
+  # 사람이 이미 skip하기로 한 실행이 lost로 남아 있을 수 있다(claunch-az237.35):
+  # 영수증에 human_verdict skip이 실렸는데 프로세스가 사라지면 watch는 그 행을
+  # lost로 옮긴다. 사유의 `pending_verdict:` 값을 tools/pending_lost.py가 정확히
+  # 비교해 사람 skip일 때만 그 행을 skipped로 옮긴다 — settled가 되므로 이후의
+  # 재실행과 pending-hold 카드가 그 행을 다시 다루지 않는다. 결정이 없는 lost는
+  # 손대지 않고 에이전트 수집·카드로 간다.
+  pending-lost-one:
+    description: >-
+      lost 행 하나를 그 **영수증**으로 판정하고(tools/pending_verdict 같은
+      도구가 읽는 verdict skip + why가 사람 skip), 영수증을 읽을 수 없을 때만
+      사유의 `pending_verdict:` 값을 정확히 비교한다 — 그 둘 중 하나가 사람
+      skip일 때만 skipped로 옮긴다(부분 일치로 접지 않는다). `ran: false`만
+      있는 영수증(측정이 없었다)은 사람의 결정이 아니다.
+    params:
+      branch: {type: str}
+      reason: {type: "str?", default: ""}
+      done: {type: "str?", default: ""}
+      receipt: {type: "str?", default: ""}
+      tip: {type: "str?", default: ""}
+      measure: {type: "str?", default: ""}
+      target_tip: {type: "str?", default: ""}
+    nodes:
+      triage:
+        title: 사람 skip인지 분류 (엔진)
+        executor: [engine]
+        effects: [process.run]
+        do:
+          - run:
+              cmd: ["'uv'", "'run'", "'--no-sync'", "'python'", "'tools/pending_lost.py'",
+                    "'--reason'", "$params.reason",
+                    "'--done'", "$params.done", "'--receipt'", "$params.receipt",
+                    "'--tip'", "$params.tip", "'--measure'", "$params.measure",
+                    "'--target-tip'", "$params.target_tip"]
+              into: pending_lost
+              parse: json
+              allow_exit: [0]
+            at: enter
+          - set:
+              in: pending_tests
+              key: "$params.branch"
+              fields: {status: "'skipped'"}
+            # 분류기는 {person_skip: true|false, verdict: <값>}을 낸다.
+            when: '$data.pending_lost.value.person_skip == true'
+            at: enter
+    body: [triage]
 
   # ── 측정 종류의 진입 계산 (claunch-dkoie) ──
   #
@@ -11650,34 +11739,47 @@ procedures:
                 done: "$result['targeted-test'].value.done",
                 pid: "$result['targeted-test'].value.pid"}
 
-  pending-stall:
+  # 결과 대기 보류 카드(claunch-uucld, claunch-az237.35). 두 자리에서 선다:
+  # pending-wait의 7200초 만료(오래 도는 running)와, 회차 경계 수집 뒤에도 결정
+  # 없는 lost가 남았을 때. 예전 정체 카드와 같은 카드이며 정의를 하나로 합쳤다.
+  # 사람이 이미 내린 결정(skipped·dropped)은 이 카드의 대상이 아니다 — 그런 행은
+  # settled이고, 사유에 사람 skip 토큰이 있는 lost는 pending-lost-one이 skipped로
+  # 옮긴다.
+  pending-hold:
     description: >-
-      결과 대기 실행이 두 시간 동안 끝나지 않았다(claunch-uucld). 더 기다릴지,
-      다시 띄울지, 버릴지는 기계가 정할 수 없으니 사람이 고른다.
+      결과를 낼 수 없는 항목(오래 도는 running, 결정 없는 lost)의 처분을 사람이
+      고른다(claunch-uucld, claunch-az237.35). 사람이 이미 skip·drop한 항목은
+      대상이 아니다.
     body:
-      - id: pending-stall-choice
+      - id: pending-hold-choice
         call: ask-user
-        bind: pending_stall
+        bind: pending_hold
         with:
-          context: "'pending_tests: running 항목이 7200초 동안 끝나지 않았다'"
+          context: "'pending_tests: 결과를 낼 수 없는 항목이 있다(오래 도는 running 또는 결정 없는 lost)'"
           require_reason: true
           topic: |
-            defer·keep-continue로 남긴 표적 실행이 두 시간 동안 끝나지 않았다. 대기열
-            (`flow_collection` list의 pending_tests)의 running 항목마다 브랜치·tip·
-            done 경로·pid·로그 끝부분을 근거로 싣는다.
+            결과 대기 항목의 처분을 사람이 고른다. 대기열
+            (`flow_collection` list의 pending_tests)에서 **running과, 결정이 없는
+            lost**만 싣는다. skipped·dropped는 settled이므로 싣지 않고 다시 묻지
+            않는다 — 사람이 이미 결정한 skip은 카드의 대상이 아니다. lost 행도
+            **그 영수증이 사람 skip인가**로 가른다: 영수증을 읽을 수 있으면
+            `verdict`가 `skip`이고 `why`가 사람 skip일 때(사유 토큰은 영수증을
+            못 읽을 때만 본다) 그 행은 사람의 결정이므로 카드에 싣지 않는다 —
+            엔진의 pending-lost-one이 먼저 skipped로 옮긴다.
+            running 항목마다 브랜치·tip·done 경로·pid·로그 끝부분을 근거로 싣는다.
             pid가 살아 있다는 것만으로 그 실행이 아직 돈다고 적지 않는다 — 실행이
             done 파일 없이 죽은 뒤 OS가 같은 pid를 다른 프로세스에 줄 수 있고,
             그러면 프로브는 항목을 running으로 둔다. `ps -o args= -p <pid>`로 그
             pid의 명령줄을 읽어 표적 명령인지 확인하고, 그 출력을 근거에 싣는다
             (Git Bash의 Windows pid면 `tasklist /FI "PID eq <pid>"`). 표적 명령이
             아니면 그 실행은 이미 끝났고 결과는 없다고 적는다.
-            선택지: rerun — 그 실행을 멈추고 같은 tip을 다시 띄운다. drop — 그
-            항목을 버린다(status dropped, 이슈에 `TESTS PENDING DROPPED @ <tip>:
-            <사유>`; 그 브랜치는 착지하지 않는다). hold — 지금 실행을 그대로 두고
-            다시 기다린다.
+            선택지: rerun — 그 실행을 멈추고 같은 tip을 다시 띄운다(lost면 살아
+            있는 pid가 없으니 띄우기만 한다). drop — 그 항목을 버린다(status
+            dropped, 이슈에 `TESTS PENDING DROPPED @ <tip>: <사유>`; 그 브랜치는
+            착지하지 않는다). hold — 지금 실행을 그대로 두고 다시 기다린다.
         cases:
-          rerun: [pending-stall-apply]
-          drop: [pending-stall-apply]
+          rerun: [pending-hold-apply]
+          drop: [pending-hold-apply]
           hold: []
   queue-recheck:
     description: >-
@@ -11757,6 +11859,11 @@ procedures:
             green이 모두 0일 때만 열린다. red만 남았으면 그 수정 이슈가 큐에
             있으므로 보통 next-round다. 수정할 수 없으면 done으로 가고,
             settle-check가 남은 red 항목의 처분을 묻는다.
+            **skipped·dropped는 settled다**(claunch-az237.35) — 사람이 이미
+            결정했으므로 green·red로 접지 않고, done을 막지 않으며, 다시 묻지
+            않는다. 대기열에 skip만 남았으면 여기서 done이 열린다. pending-wait의
+            선택 가드도 이 둘을 세지 않으므로, skip으로 깨어난 뒤 이 자리에 다시
+            서지 않는다.
         options:
           next-round:
             description: 배정 큐가 남았다 — 같은 런 안에서 다음 회차(새 목표·브랜치 판정·새 착지)를 시작한다
@@ -13504,6 +13611,12 @@ body:
           # (lost) 결과 대기 실행을 걷는다. green은 착지 대상이 되고, red는
           # 수정 이슈를 만들고, lost는 같은 tip으로 다시 띄워 running으로
           # 돌린다. 그래서 아래 상한 대기는 running만 센다.
+          # skipped·dropped로 정착한 항목은 여기서 걷지 않는다(claunch-az237.35):
+          # settled라 수집할 finished·lost가 없고(watch가 finished로 되돌리지도
+          # 않는다), 이 게이트는 대기가 아니라 회차 경계의 수집 진입이다. skip이
+          # 대기를 깨우는 자리는 아래 pending-wait의 until이며, 깨어난 경로는
+          # pending-wait → pending-recheck → queue-recheck로 이 게이트를 지나지
+          # 않는다. 그래서 이 조건은 finished·lost 그대로 둔다.
           - id: pending-collect-gate
             cond:
               - if: "count('pending_tests', 'finished') > 0 or count('pending_tests', 'lost') > 0"
@@ -13515,13 +13628,20 @@ body:
               # 남았다. 회차를 열지 않고 결과 하나를 기다려 걷은 뒤 다시 판정한다.
               - if: "$data.recheck.next == 'pending'"
                 then:
+                  # 깨어남은 두 사건이다(claunch-az237.35): (1) 수집할 결과가 생겼다
+                  # (finished·lost), (2) 대기 하던 실행이 더 없는데 마지막 항목이
+                  # 사람의 skip·drop으로 정착했다. (2)에 `running == 0`을 함께 거는
+                  # 이유는 settled 항목이 남은 동안 매 틱 참이 되어 pending-wait↔
+                  # queue-recheck가 스핀하는 것을 막는 것이다. skipped·dropped를
+                  # 단독 `count > 0`으로 더하면 그 스핀이 생긴다(s7484-a: 멈춘 자리는
+                  # 이 until이었다 — 해당 항목은 skipped, 실행은 이미 끝나 있었다).
                   - id: pending-wait
                     wait:
-                      until: "count('pending_tests', 'finished') > 0 or count('pending_tests', 'lost') > 0"
+                      until: "count('pending_tests', 'finished') > 0 or count('pending_tests', 'lost') > 0 or (count('pending_tests', 'running') == 0 and (count('pending_tests', 'skipped') > 0 or count('pending_tests', 'dropped') > 0))"
                       seconds: 7200
-                      describe: 결과 대기 실행 하나가 끝났거나 잃었다
+                      describe: 결과 대기 실행 하나가 끝났거나, 대기 중인 실행이 더 없는데 마지막 항목이 skip·drop으로 정착했거나, 잃었다
                     on:
-                      timeout: {call: pending-stall}
+                      timeout: {call: pending-hold}
                   - id: pending-wait-collect
                     cond:
                       - if: "count('pending_tests', 'finished') > 0 or count('pending_tests', 'lost') > 0"
@@ -13545,7 +13665,7 @@ body:
                       seconds: 7200
                       describe: 결과가 오지 않은 실행 수가 상한(pending_max) 아래로 내려갔다
                     on:
-                      timeout: {call: pending-stall}
+                      timeout: {call: pending-hold}
                   - id: pending-cap-collect
                     cond:
                       - if: "count('pending_tests', 'finished') > 0 or count('pending_tests', 'lost') > 0"

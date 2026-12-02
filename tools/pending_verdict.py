@@ -86,6 +86,13 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+#: The `why` a person's skip gets, and the exact `pending_verdict:` value
+#: tools/pending_lost.py compares a lost row's reason against. One sentence,
+#: two readers: reword it here and queued rows stop being recognised as a
+#: person's skip (they stay undecided and reach the hold card). The copy in
+#: pending_lost.py is pinned to this constant by tests/test_pending_lost.py.
+PERSON_SKIP_WHY = "a person skipped the run"
+
 _EMPTY = ("", "none", "null", "-")
 
 
@@ -242,7 +249,7 @@ def judge(*, branch: str, done: str, receipt: str, tip: str, cwd: str,
 
     if data.get("ran") is False or result["human_verdict"] == "skip":
         result["verdict"] = "skip"
-        result["why"] = ("a person skipped the run" if result["human_verdict"] == "skip"
+        result["why"] = (PERSON_SKIP_WHY if result["human_verdict"] == "skip"
                          else "the receipt says the run did not measure")
         return result
 
