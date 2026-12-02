@@ -1035,3 +1035,175 @@ def test_the_fast_screen_has_no_python_attribute_hook():
                if callable(getattr(pyte.HistoryScreen, n, None))}
     assert wrapped <= set(cls.__dict__)
     assert isinstance(screen_mod.ScreenState(10, 3)._screen, cls)
+
+
+# --------------------------------------------------------------------------- #
+# renders off the event loop (claunch-0ephi.6)
+# --------------------------------------------------------------------------- #
+import threading  # noqa: E402  (after the module's own imports, as above)
+import time  # noqa: E402
+
+
+def _off_loop(monkeypatch):
+    from claude_launcher.daemon import screen as screen_mod
+
+    monkeypatch.setattr(screen_mod, "renders_off_loop", lambda: True)
+
+
+class _ThreadRecorder(ScreenState):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.threads = []
+        self.sizes = []
+
+    def feed_render(self, data):
+        self.threads.append(threading.current_thread().name)
+        self.sizes.append(len(data))
+        super().feed_render(data)
+
+
+def test_a_render_slice_runs_off_the_loop_when_the_build_is_free_threaded(monkeypatch):
+    """The pump used to run pyte on the loop a slice at a time, so a burst of
+    output was still loop time. On a free-threaded build the slice goes to the
+    render pool instead."""
+    _off_loop(monkeypatch)
+
+    async def run():
+        screen = _ThreadRecorder(120, 30)
+        feeder = ScreenFeeder(screen)
+        feeder.submit(b"line-000001\r\n" * 20000)
+        await feeder.drained()
+        feeder.close()
+        return screen, feeder
+
+    screen, feeder = asyncio.run(run())
+    assert feeder.pending_bytes == 0
+    assert screen.threads, "the render never ran"
+    assert all(not name.startswith("MainThread") for name in screen.threads)
+    assert all(name.startswith("screen-render") for name in screen.threads)
+
+
+def test_a_loop_reader_sees_whole_rows_while_the_pool_renders(monkeypatch):
+    """A grid reader running on the loop during renders must see a row as a
+    whole line or not at all -- never the middle of one. The grid lock is
+    what this pins: without it a read lands between two pyte draw calls."""
+    _off_loop(monkeypatch)
+
+    async def run():
+        screen = ScreenState(80, 12)
+        feeder = ScreenFeeder(screen)
+        feeder.submit(b"".join(b"line-%06d\r\n" % i for i in range(6000)))
+        samples = []
+        while feeder.pending_bytes:
+            samples.append(screen.render_screen())
+            await asyncio.sleep(0)
+        await feeder.drained()
+        feeder.close()
+        return screen, samples
+
+    screen, samples = asyncio.run(run())
+    assert samples, "the reader never ran against a live render"
+
+    def _whole_or_prefix(row: str) -> bool:
+        # A row read under the lock is a whole line or a prefix of one
+        # (a slice can end mid-line); it is never two lines interleaved.
+        if row == "" or "line-".startswith(row):
+            return True
+        return row.startswith("line-") and row[5:].isdigit() and len(row) <= 11
+
+    for rows in samples:
+        assert len(rows) == 12
+        for row in rows:
+            assert _whole_or_prefix(row), row
+
+
+def test_a_reader_takes_the_grid_lock_so_it_waits_for_the_slice(monkeypatch):
+    """The lock is the contract: a reader blocks while a slice renders. If
+    this passes without waiting, the lock is not being taken by readers."""
+    screen = ScreenState(20, 5)
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold():
+        with screen._grid_lock:
+            held.set()
+            release.wait(2.0)
+
+    worker = threading.Thread(target=hold)
+    worker.start()
+    held.wait(2.0)
+    try:
+        started = time.monotonic()
+        timer = threading.Timer(0.15, release.set)
+        timer.start()
+        screen.render_screen()
+        elapsed = time.monotonic() - started
+        timer.cancel()
+    finally:
+        release.set()
+        worker.join(2.0)
+    assert elapsed >= 0.1, f"reader did not wait for the lock ({elapsed:.3f}s)"
+
+
+def test_modes_are_tracked_at_submit_time_not_at_render_time():
+    """``send-keys`` arriving right after a mode switch must encode the new
+    way; that is why track_modes runs in submit(), on the loop, before the
+    slice can render on the pool."""
+    async def run():
+        screen = ScreenState(60, 6)
+        feeder = ScreenFeeder(screen)
+        feeder.submit(b"\x1b[?1hhello\r\n")
+        before = screen.app_cursor_keys
+        await feeder.drained()
+        feeder.close()
+        return before, screen.app_cursor_keys
+
+    before, after = asyncio.run(run())
+    assert before is True          # tracked before any render happened
+    assert after is True
+
+
+def test_drain_now_renders_a_slice_at_a_time():
+    """The exit drain used to hand pyte whole chunks (up to DRAIN_TAIL at
+    once) -- the multi-second burst. It takes the same slices as the pump."""
+    from claude_launcher.daemon.screen import SLICE
+
+    screen = _ThreadRecorder(120, 30)
+    feeder = ScreenFeeder(screen, max_pending=10_000_000)
+    big = b"x" * 200_000
+    feeder._pending.append(big)
+    feeder._pending_size += len(big)
+    feeder.drain_now(tail=None)
+    assert feeder.pending_bytes == 0
+    assert screen.sizes and max(screen.sizes) <= SLICE
+
+
+def test_drain_now_async_renders_off_the_loop(monkeypatch):
+    _off_loop(monkeypatch)
+
+    async def run():
+        screen = _ThreadRecorder(120, 30)
+        feeder = ScreenFeeder(screen, max_pending=10_000_000)
+        feeder._pending.append(b"last words\r\n" * 5000)
+        feeder._pending_size += len(b"last words\r\n" * 5000)
+        await feeder.drain_now_async(tail=None)
+        feeder.close()
+        return screen, feeder
+
+    screen, feeder = asyncio.run(run())
+    assert feeder.pending_bytes == 0
+    assert "last words" in " ".join(screen.render_screen()) or "last words" in " ".join(screen.render_history())
+    assert screen.threads
+    assert all(name.startswith("screen-render") for name in screen.threads)
+
+
+def test_a_finish_drains_the_tail_through_the_async_drain():
+    """Session exit awaits drain_now_async -- an inline drain on the loop at
+    exit was one of the multi-second bursts the stall samples caught."""
+    import inspect
+
+    from claude_launcher.daemon.session import Session
+
+    source = inspect.getsource(Session._finish)
+    assert "drain_now_async" in source
+    assert "drain_now()" not in source

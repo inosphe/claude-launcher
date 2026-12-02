@@ -1786,7 +1786,7 @@ class Session(_StateNotified):
         seeding = self._seed_done
         if seeding is not None:
             await seeding.wait()
-        self._render_parked_tail()
+        await self._render_parked_tail_async()
         await self._feeder.drained()
 
     @property
@@ -1827,9 +1827,19 @@ class Session(_StateNotified):
         """An attached-only harness (``background_render: false``) parks its
         output while nobody is looking; a capture is somebody looking. The
         tail is bounded (BACKGROUND_PENDING_MAX), so this is one short
-        synchronous render, not the per-byte cost the flag switches off."""
+        synchronous render, not the per-byte cost the flag switches off.
+
+        Synchronous callers only; on the event loop use
+        :meth:`_render_parked_tail_async`, which renders the tail on the
+        render pool a slice at a time (claunch-0ephi.6).
+        """
         if not self.background_render and not self.is_focused():
             self._feeder.drain_now()
+
+    async def _render_parked_tail_async(self) -> None:
+        """:meth:`_render_parked_tail` for :meth:`screen_synced` on the loop."""
+        if not self.background_render and not self.is_focused():
+            await self._feeder.drain_now_async()
 
     def _append_log(self, chunk: bytes) -> None:
         try:
@@ -1875,9 +1885,16 @@ class Session(_StateNotified):
         if self.exited or self._detaching:
             # A detach ends the reader without the program ending.
             return
-        self._finish()
+        # The drain renders the tail off the loop, so the rest of the finish
+        # waits on a task rather than running inside this callback.
+        self._loop.create_task(self._finish())
 
-    def _finish(self) -> None:
+    async def _finish(self) -> None:
+        if self.exited:
+            # Two paths reach here (reader EOF and the sampler's liveness
+            # net); the drain below now yields, so the second one can arrive
+            # while the first is still finishing.
+            return
         self.exited = True
         if self._exit_event is not None:
             self._exit_event.set()
@@ -1890,9 +1907,10 @@ class Session(_StateNotified):
         self.exited_at = _utcnow()
         self._status = STATUS_EXITED
         # The last words of a session are the ones somebody reads afterwards,
-        # so the queue is rendered out (synchronously — the loop has nothing
-        # left to starve for this session) rather than dropped with the pump.
-        self._feeder.drain_now()
+        # so the queue is rendered out rather than dropped with the pump — on
+        # the render pool, a slice at a time (claunch-0ephi.6: draining a
+        # whole tail inline was one of the event loop's multi-second bursts).
+        await self._feeder.drain_now_async()
         self._feeder.close()
         if self._sampler:
             self._sampler.cancel()
@@ -1950,7 +1968,7 @@ class Session(_StateNotified):
                 # ConPTY can delay reader EOF past child exit; poll liveness
                 # as a safety net.
                 if not self._detaching and not self.pty.isalive():
-                    self._finish()
+                    await self._finish()
                     break
         except asyncio.CancelledError:
             pass
@@ -3421,7 +3439,7 @@ class Session(_StateNotified):
             self.pty.terminate(force=True)
             await asyncio.sleep(0.2)
             if not self.exited:
-                self._finish()
+                await self._finish()
 
     async def _exit_or(self, timeout: float) -> None:
         """Wait until :meth:`_finish` runs, or ``timeout`` seconds.
@@ -3854,14 +3872,25 @@ class DeadSession(_StateNotified):
 
         Replaying a log through pyte is not free, and most records are never
         looked at — so this stays unbuilt until someone captures or attaches.
+        A capture handler awaits :meth:`screen_synced` first, which builds it
+        on a worker thread (claunch-0ephi.6); this property is the
+        synchronous build for callers that cannot await.
         """
         if self._screen is None:
-            screen = ScreenState(
-                self.sdef.cols, self.sdef.rows, history=self._scrollback
-            )
-            self._replay_into(screen)
-            self._screen = screen
+            self._screen = self._build_screen()
         return self._screen
+
+    def _build_screen(self) -> ScreenState:
+        screen = ScreenState(
+            self.sdef.cols, self.sdef.rows, history=self._scrollback
+        )
+        self._replay_into(screen)
+        return screen
+
+    async def screen_synced(self) -> None:
+        """Build the replayed grid off the event loop, before a capture reads it."""
+        if self._screen is None:
+            self._screen = await asyncio.to_thread(self._build_screen)
 
     def _replay_into(self, screen: ScreenState) -> None:
         path = paths.session_log(self.sdef.name)
@@ -3870,9 +3899,16 @@ class DeadSession(_StateNotified):
             with open(path, "rb") as fh:
                 if size > REPLAY_TAIL_BYTES:
                     fh.seek(size - REPLAY_TAIL_BYTES)
-                screen.feed(fh.read())
+                data = fh.read()
         except OSError:
-            pass  # no log (or unreadable): an empty screen is honest enough
+            return  # no log (or unreadable): an empty screen is honest enough
+        # Slice, like the live feeder: one call over the whole tail is the
+        # multi-second render this change exists to keep off the loop
+        # (claunch-0ephi.6). Modes are tracked over the whole tail at once —
+        # the repaint and the attach handshakes read them.
+        screen.track_modes(data)
+        for at in range(0, len(data), REPLAY_SLICE_BYTES):
+            screen.feed_render(data[at:at + REPLAY_SLICE_BYTES])
 
     # ------------------------------------------------------------------ #
     # the live surface: nothing to drive any more
