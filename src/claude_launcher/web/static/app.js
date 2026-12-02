@@ -44233,7 +44233,104 @@ function poolLeaseRow(lease, workers) {
     `${job.workspace || "?"} · ${String(job.commit || "").slice(0, 8) || "?"} · ${worker ? worker.name : lease.worker_id}`);
   label.title = lease.lease_id || "";
   row.appendChild(label);
-  row.appendChild(el("span", "window-age", poolAgo(lease.issued_at)));
+  // A lease that keeps reporting is not stalled; a lease that has not said
+  // anything for hours is what a person comes here to stop (claunch-i5bqz.22).
+  const last = lease.last_progress_at || lease.issued_at;
+  const age = el("span", "window-age",
+    `${tx("pool.lease.age", { age: poolAgo(lease.issued_at) })} · ${tx("pool.lease.progress", { age: poolAgo(last) })}`);
+  age.title = `${lease.issued_at || "?"} / ${lease.last_progress_at || "-"}`;
+  row.appendChild(age);
+  const actions = el("span", "pool-lease-actions");
+  for (const action of ["return", "skip", "reject"]) {
+    const btn = el("button", "wf-btn clear", POOL_LEASE_TEXT[action]());
+    btn.type = "button";
+    btn.dataset.poolLeaseAction = action;
+    btn.disabled = poolBusy.has(`${lease.lease_id}/${action}`);
+    btn.addEventListener("click", () => poolLeaseAction(lease, action));
+    actions.appendChild(btn);
+  }
+  row.appendChild(actions);
+  return row;
+}
+
+/* Stop one running lease (POST /api/pool/leases/<id>/{return,skip,reject}):
+   it is a person's, so the daemon refuses a session. */
+/* Literal tx() calls only (see POOL_FIELD_TEXT): the i18n check finds the
+   catalog's readers by their literal keys, so the action tables keep them. */
+const POOL_LEASE_TEXT = {
+  return: () => tx("pool.lease.return"),
+  skip: () => tx("pool.lease.skip"),
+  reject: () => tx("pool.lease.reject"),
+};
+const POOL_LEASE_CONFIRM = {
+  return: () => tx("pool.lease.confirm.return"),
+  skip: () => tx("pool.lease.confirm.skip"),
+  reject: () => tx("pool.lease.confirm.reject"),
+};
+
+async function poolLeaseAction(lease, action) {
+  const key = `${lease.lease_id}/${action}`;
+  if (poolBusy.has(key)) return;
+  if (!window.confirm(POOL_LEASE_CONFIRM[action]())) return;
+  poolBusy.add(key);
+  if (windowPageOpen) renderWindow();
+  try {
+    const resp = await api(`/api/pool/leases/${encodeURIComponent(lease.lease_id)}/${action}`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const data = await resp.json().catch(() => ({}));
+    poolMessage = resp.ok ? "" : (data.error || `HTTP ${resp.status}`);
+    await refreshWindowPool();
+  } catch {
+    poolMessage = tx("pool.error.unreachable");
+  } finally {
+    poolBusy.delete(key);
+  }
+  if (windowPageOpen) renderWindow();
+}
+
+/* A job no worker has taken yet: run it here instead (POST
+   /api/pool/jobs/<id>/skip, the same hand-back a running lease's skip makes). */
+async function poolJobRunHere(job) {
+  const key = `${job.job_id}/run-here`;
+  if (poolBusy.has(key)) return;
+  if (!window.confirm(tx("pool.job.confirm.run-here"))) return;
+  poolBusy.add(key);
+  if (windowPageOpen) renderWindow();
+  try {
+    const resp = await api(`/api/pool/jobs/${encodeURIComponent(job.job_id)}/skip`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const data = await resp.json().catch(() => ({}));
+    poolMessage = resp.ok ? "" : (data.error || `HTTP ${resp.status}`);
+    await refreshWindowPool();
+  } catch {
+    poolMessage = tx("pool.error.unreachable");
+  } finally {
+    poolBusy.delete(key);
+  }
+  if (windowPageOpen) renderWindow();
+}
+
+function poolWaitingJobRow(job) {
+  const row = el("div", "window-row pool-waiting");
+  const origin = job.origin || {};
+  // The first column is the rank a lease row fills with its phase: a job has
+  // none yet, and leaving it out would shift every other column left.
+  row.appendChild(el("span", "window-rank", "-"));
+  row.appendChild(el("span", "window-class", job.kind || "?"));
+  row.appendChild(el("span", "window-owner", origin.session || origin.requester || origin.owner || "-"));
+  const label = el("span", "window-label",
+    `${job.workspace || "?"} · ${String(job.commit || "").slice(0, 8) || "?"} · ${job.job_id || "?"}`);
+  label.title = job.job_id || "";
+  row.appendChild(label);
+  row.appendChild(el("span", "window-age", poolAgo(job.offered_at)));
+  const btn = el("button", "wf-btn clear", tx("pool.job.run-here"));
+  btn.type = "button";
+  btn.dataset.poolJobAction = "run-here";
+  btn.disabled = poolBusy.has(`${job.job_id}/run-here`);
+  btn.addEventListener("click", () => poolJobRunHere(job));
+  const actions = el("span", "pool-lease-actions");
+  actions.appendChild(btn);
+  row.appendChild(actions);
   return row;
 }
 
@@ -44359,6 +44456,8 @@ function windowPoolSection(pool) {
   box.appendChild(lhead);
   if (!active.length) box.appendChild(el("p", "wf-note", tx("pool.leases.none")));
   active.forEach((lease) => box.appendChild(poolLeaseRow(lease, pool.workers)));
+  // Waiting jobs: a person may run one here instead of waiting for a worker.
+  (pool.leases.jobs || []).forEach((job) => box.appendChild(poolWaitingJobRow(job)));
   const baselines = pool.baselines || [];
   const bhead = el("div", "window-section-head");
   bhead.appendChild(el("h3", null, tx("pool.baselines.title")));

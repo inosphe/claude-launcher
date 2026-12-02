@@ -512,6 +512,49 @@ class PoolScheduler:
     def on_done(self, job: dict) -> None:
         self._deliver(job)
 
+    def on_stop(self, job: dict, action: str, reason: str) -> None:
+        """A person ended the job (claunch-i5bqz.22, docs 4.5a): skip puts the
+        request back in the window queue (an attempt more), reject has it run
+        here, and a baseline job fails its platform's baseline either way —
+        return does not come here (the lease was released, ``on_requeue``)."""
+        why = f"stopped by a person ({action})" + (f": {reason}" if reason else "")
+        if (job.get("origin") or {}).get("by") == pool_baseline.ORIGIN_BY:
+            workspace, key, run = self._baseline_of(job)
+            if run is None:
+                # Another run holds the baseline now (a newer job_id) or it has
+                # already ended: do not fail that one on this job's behalf.
+                log.warning("pool scheduler: stopped baseline job %s has no run of "
+                            "its own on %s/%s; left as it is",
+                            job.get("job_id"), workspace, key)
+                return
+            self.baselines.fail(workspace, key, why)
+            log.info("pool scheduler: baseline of %s on %s stopped by a person",
+                     workspace, key)
+            return
+        if not self.ours(job):
+            return
+        gid, loan = self._loan_of(job)
+        if loan is None:
+            # Nobody waits for it here any more: the job is withdrawn and its
+            # push, if the loan is gone, is one the ref sweep will find. Queue
+            # its deletion when its checkout is known (review D2).
+            self._discard_job_ref(job)
+            return
+        if action == "skip":
+            self.give_back(gid, why)
+        else:
+            self.refuse(gid, why)
+
+    def _discard_job_ref(self, job: dict) -> None:
+        """Queue the deletion of a stopped job's remote push: nothing accounts
+        for it once its loan is gone (``sweep_refs`` would take it after
+        ``pool_ref_grace``; this asks for it now). A job whose checkout is
+        unknown is left to the sweep."""
+        name = str(job.get("ref") or "")
+        top = self.workspace_path(str(job.get("workspace") or ""))
+        if name.startswith(pool_ref.POOL_PREFIX) and top:
+            self._discard(name, top)
+
     def _deliver(self, job: dict) -> None:
         if (job.get("origin") or {}).get("by") == pool_baseline.ORIGIN_BY:
             self._deliver_baseline(job)
@@ -1325,6 +1368,7 @@ def install(app) -> Optional[PoolScheduler]:
     sched = PoolScheduler(window, pool)
     pool.on_done = sched.on_done
     pool.on_requeue = sched.on_requeue
+    pool.on_stop = sched.on_stop
     window.pool_router = sched
     app["pool_scheduler"] = sched
 

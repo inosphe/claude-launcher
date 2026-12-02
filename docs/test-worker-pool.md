@@ -360,6 +360,74 @@ lease는 `released`, job은 `queued`로 돌아간다. 응답 `200` `{"released":
 다시 배정되지 않는다(claunch-i5bqz.8). 다른 worker가 받거나, 받을 worker가 없으면
 대기열에 남는다. 만료·회수(4.6)는 제외 목록에 더하지 않는다.
 
+### 4.5a 사람이 lease를 끊는다 (claunch-i5bqz.22)
+
+실행 중인 lease가 진행 없이 오래 남아 worker의 budget을 점유하는데, heartbeat는
+계속 오면 만료 회수(4.6)가 동작하지 않는다. worker 전체 회수(revoke)는 그 worker의
+다른 실행까지 멈추고 재승인을 요구한다. 그래서 lease 하나를 사람이 끝내는 세 동작을
+둔다. worker는 새 프로토콜 없이 4.3·4.6의 `cancel` 경로로 멈춘다.
+
+| 동작 | lease | job | 창 요청(스케줄러) | 기준 실행(10.6) |
+|---|---|---|---|---|
+| `return` | `active` → `released` | `leased` → `queued`(맨 앞), `exclude_workers += worker` | `on_requeue` → `give_back`: 시도 +1, `pool_max_attempts`에서 `refused` | `_baseline_retry`: 새 기준 job(시도 +1), 한도면 `failed` |
+| `skip` | `active` → `cancelled` | `leased` → `withdrawn` | `on_stop` → `give_back`: 시도 +1 | `baselines.fail`(그 플랫폼 `failed`) |
+| `reject` | `active` → `cancelled` | `leased` → `withdrawn` | `on_stop` → `refuse`: 이 머신에서 실행 | `baselines.fail` |
+| 대기 job `skip` | — (lease 없음) | `queued` → `withdrawn` | `on_stop` → `give_back` | `baselines.fail` |
+
+- **반환**은 4.5의 반납과 같은 규칙이다: 그 worker는 같은 job을 다시 받지 않고,
+  다른 worker가 받는다. 여기에 사람의 행위자 기록(`audit`)이 더해진다. 스케줄러가
+  설치된 데몬에서는 반환의 `on_requeue` → `give_back`이 그 job을 `withdrawn`으로
+  끝내고 다음 시도가 새 `job_id`로 선다 — 표의 job 칸(`queued`)은 그 job 행의
+  상태이고, 창 큐에 서는 것은 스케줄러가 다음 시도에 새로 만드는 job이다.
+- **건너뛰기**는 「다른 worker나 나중에 다시 시도한다」는 뜻이라 시도를 한 번 더
+  센다. **거부**는 「이 회차는 여기서 실행한다」는 뜻이라 시도를 더하지 않고 창
+  요청을 즉시 로컬 실행으로 돌린다(`refused` 표시, 10.3).
+- **기준 실행 job**(`origin.by: pool-baseline`)의 skip·reject는 그 플랫폼의 기준을
+  `failed`로 남긴다. 사람이 `POST /api/pool/baselines/<workspace>/<platform>/rerun`으로
+  다시 요청할 때까지 그 플랫폼의 worker는 그 워크스페이스 job을 받지 않는다(10.6).
+  반환은 기준을 자동으로 다시 요청한다 — 멈춘 것은 그 worker이지 그 실행의 뜻이
+  아니기 때문이다.
+- **worker가 멈추는 경로**: lease가 `active`가 아니게 되면 다음 진행 보고가 `410
+  lease_gone`, 다음 heartbeat의 `cancel` 목록이 그 lease id를 싣는다(4.3·4.6). worker는
+  그 신호로 실행을 끝내고 결과를 보내지 않는다(`worker_lease`, `worker_process`).
+- **감사**: lease와 대기 job에 `audit: {action, by, at, reason}`를 남긴다(`by`는
+  `user:<이름>` 또는 `user:cli`). `_lease_view`와 `GET /api/pool/leases`가 그대로
+  싣는다.
+
+**API** (모두 `person_route` — 세션의 요청은 `403 agent_refused`):
+
+| 라우트 | 본문 | 응답 |
+|---|---|---|
+| `POST /api/pool/leases/{lease_id}/return` | `{"reason": str?}` | `200 {"action", "lease", "job"}` — lease·job의 새 상태(`_lease_view`) |
+| `POST /api/pool/leases/{lease_id}/skip` | 같음 | 같음 |
+| `POST /api/pool/leases/{lease_id}/reject` | 같음 | 같음 |
+| `POST /api/pool/jobs/{job_id}/skip` | 같음 | `200 {"action", "job"}` — 아직 아무도 받지 않은 대기 job |
+
+없는 lease는 `404 unknown_lease`, 이미 끝난 lease는 `410 lease_gone`, 대기 상태가
+아닌 job의 skip은 `409 not_waiting`(그 job은 worker가 쥐고 있으니 lease id로 끊는다),
+이미 끝난 job은 `410 job_gone`, 모르는 동작은 `400 bad_request`다. `reason`은
+200자로 자른다.
+
+**CLI** (사람의 세션에서):
+
+```
+claunch window pool leases [--json]
+claunch window pool lease <lease_id> return|skip|reject [--reason TEXT] [--json]
+claunch window pool job <job_id> skip [--reason TEXT] [--json]
+```
+
+`leases`는 실행 중 lease마다 phase·worker·요청자·commit·**배정 뒤 경과와 마지막
+진행 보고 뒤 경과**를 보여 준다(정체 판단의 근거). `GET /api/pool/leases`의 각 lease가
+`issued_at`·`last_progress_at`을 싣는다 — `last_progress_at`은 진행 보고(그 lease의
+`/pool/lease/<id>/progress`, phase·detail)가 올 때마다 갱신된다. heartbeat는 올려 주지
+않는다: worker가 heartbeat마다 실행 중인 lease 전부를 실어 보내므로 거기서 갱신하면
+정체된 lease도 늘 방금 진행한 것으로 보인다(`expires_at`은 만료 시각이라 정체 판단에
+쓰지 않는다).
+
+**웹 UI**: Window 페이지의 풀 구역, 실행 중 lease 행마다 `반환`·`건너뛰기`·`거부`
+버튼과 확인 대화상자, phase·배정·마지막 진행 경과. 대기 job 행에는 `로컬로 실행`
+버튼(같은 skip 경로)이 있다.
+
 ### 4.6 회수
 
 - **무응답 회수**: lease의 만료 시각이 지나면(진행 보고·heartbeat 모두 없이
@@ -372,6 +440,12 @@ lease는 `released`, job은 `queued`로 돌아간다. 응답 `200` `{"released":
   `cancel`로 알게 된다.
 - 회수·철회·반납된 lease에 worker가 보내는 진행 보고·결과는 `410 lease_gone`이다.
   결과는 버려진다.
+- **사람이 끊은 lease**(4.5a)도 같은 방식으로 끝난다: `released`(반환)이거나
+  `cancelled`(건너뛰기·거부)가 되면 worker는 410과 `cancel` 목록으로 알게 된다.
+- **정체한 lease**: heartbeat는 계속 오는데 진행 보고(`phase`·`detail`)가 한동안 없는
+  lease는 만료되지 않는다 — 만료 시각이 heartbeat마다 연장되기 때문이다. 그런 lease의
+  `last_progress_at`이 4.5a가 사람에게 보여 주는 값이고, 사람이 그 lease 하나를
+  끊는 것이 이 만료 회수의 몫이다. `reap()`의 규칙은 바뀌지 않았다.
 - **데몬 재기동**: job과 lease는 영속되므로(8절) 재기동 뒤에도 같은 `lease_id`가
   유효하다. 데몬은 기동할 때 active lease의 만료 시각을 모두
   `기동 시각 + max(pool_lease_timeout, 300)`초 이후로 미룬다. 300 s는 window 대기자가
@@ -706,6 +780,41 @@ worker가 가져갈 커밋은 요청이 스스로 보고한다. 요청마다 클
   빼고 센다. 남는 worker가 없으면 그 요청은 넘기지 않으므로 window queue에서
   로컬 grant를 받는다. 만료·회수·`error` 결과는 제외하지 않는다.
 - 대기자가 취소되면(window의 borrow beat가 실패하면) job을 withdraw한다.
+
+### 10.7 사람이 요청을 풀에서 빼는 경로 (claunch-i5bqz.22)
+
+4.5a의 세 동작이 스케줄러 쪽에서 무엇을 하는지의 계약이다. 등록부(`worker_pool`)는
+lease와 job만 옮기고, 창 요청의 처분은 스케줄러 훅이 한다 — 등록부가 스케줄러를
+아는 유일한 자리다(훅이 없으면 등록부 전이만 한다).
+
+- **`on_stop(job, action, reason)`** — 사람이 lease나 대기 job을 끝냈을 때
+  (`intervene`의 `skip`/`reject`, `skip_waiting`, 둘 다 job을 `withdrawn`으로 만들고
+  부른다). 스케줄러는 `origin.by`로 갈래를 나눈다:
+  - `pool-baseline` — `baselines.fail(workspace, key, why)`. skip과 reject를 가르지
+    않는다: 둘 다 이 실행의 결과를 쓰지 않는다고 사람이 정한 것이다. 반환은 이
+    훅을 지나지 않는다(lease가 `released`라 `on_requeue` → `_baseline_retry`).
+    끊은 job이 그 플랫폼의 **현재 run이 아니면**(사람이 그 사이 rerun을 눌러 새
+    job_id가 실렸거나 run이 이미 끝났다) 그 run은 건드리지 않고
+    `log.warning("... has no run of its own on <workspace>/<key>; left as it is")`
+    한 줄만 남긴다 — 다른 실행의 결과를 이 job의 운명으로 덮지 않는다. lease와
+    job은 등록부가 이미 옮겼으므로 사람의 끊기는 그대로 유효하다.
+  - 이 스케줄러의 job(`origin.by: window`) — `lease → job → origin.grant_id`로 창
+    요청을 찾고, `loans[grant_id].job_id`가 그 job인지 대조한다(`_loan_of`).
+    `skip`은 `give_back`(시도 +1, `pool_note` 갱신), `reject`는 `refuse`(로컬 실행,
+    `pool_note.refused`)다.
+  - 다른 주체의 job — 건드리지 않는다(`on_done`·`on_requeue`와 같은 경계).
+- **loan이 없을 때** — 창 요청이 이미 떠났거나(`_forget`), 애초에 이 스케줄러의
+  job이 아니다. job은 이미 `withdrawn`이고 요청을 기다리는 사람은 없다. 남을 수 있는
+  것은 그 job이 만든 측정 ref(`refs/claunch/pool/<job id>`)다: 등록부 job의 `ref`와
+  워크스페이스의 등록 체크아웃으로 `_discard`를 예약해 `_collect`가 지운다. 체크아웃을
+  알 수 없으면 예약하지 않고, `sweep_refs`가 고아로 보고 `pool_ref_grace` 뒤 지운다
+  (10.2).
+- **반환의 시도 계수** — 반환은 4.5 반납과 같은 `give_back`을 지나므로 시도를 한 번
+  더 센다. 같은 worker가 반복해서 멈추는 요청은 `pool_max_attempts`에서 `refused`가
+  되어 로컬에서만 실행된다.
+- **정체 판단의 근거** — `GET /api/pool/leases`의 lease는 `issued_at`,
+  `last_progress_at`, `phase`, `detail`을 싣는다. 사람은 그 값으로 끊을 lease를 고르고,
+  감사(`audit{action, by, at, reason}`)가 lease에 남는다.
 
 ### 10.4 결과 전달
 

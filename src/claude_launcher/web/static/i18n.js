@@ -1568,6 +1568,46 @@
       en: "leased",
       ko: "배정됨",
     },
+    "pool.lease.age": {
+      en: "issued {age} ago",
+      ko: "배정 {age} 전",
+    },
+    "pool.lease.progress": {
+      en: "last progress {age} ago",
+      ko: "마지막 진행 보고 {age} 전",
+    },
+    "pool.lease.return": {
+      en: "Return",
+      ko: "반환",
+    },
+    "pool.lease.skip": {
+      en: "Skip",
+      ko: "건너뛰기",
+    },
+    "pool.lease.reject": {
+      en: "Reject",
+      ko: "거부",
+    },
+    "pool.lease.confirm.return": {
+      en: "Return this lease? The job goes back to the window queue and this worker is not offered it again. The worker stops at its next report.",
+      ko: "이 lease를 반환할까요? 작업은 창 대기열로 돌아가고 이 worker에게는 다시 배정하지 않습니다. worker는 다음 보고 때 멈춥니다.",
+    },
+    "pool.lease.confirm.skip": {
+      en: "Skip this lease? The job goes back to the window queue with one attempt counted, and the worker stops at its next report.",
+      ko: "이 lease를 건너뛸까요? 작업은 시도 1회가 더해진 채 창 대기열로 돌아가고, worker는 다음 보고 때 멈춥니다.",
+    },
+    "pool.lease.confirm.reject": {
+      en: "Reject this run? The request runs locally instead, and the worker stops at its next report.",
+      ko: "이 실행을 거부할까요? 요청은 이 머신에서 실행되고, worker는 다음 보고 때 멈춥니다.",
+    },
+    "pool.job.run-here": {
+      en: "Run here",
+      ko: "로컬로 실행",
+    },
+    "pool.job.confirm.run-here": {
+      en: "Run this waiting job here instead of leaving it for a worker?",
+      ko: "worker를 기다리는 이 작업을 대신 이 머신에서 실행할까요?",
+    },
     "pool.notice.title": {
       en: "Test worker asks to register",
       ko: "테스트 worker 등록 요청",

@@ -68,6 +68,8 @@ STATUSES = ("pending", "approved", "rejected", "revoked")
 JOB_KINDS = ("sweep", "shard", "targeted")
 PHASES = ("fetching", "checkout", "setup", "testing", "reporting")
 OUTCOMES = ("passed", "failed", "error", "timeout")
+#: What a person may do to a running lease (claunch-i5bqz.22, docs 4.5a).
+INTERVENTIONS = ("return", "skip", "reject")
 OS_NAMES = ("windows", "linux", "macos")
 
 #: Fields a daemon may ask a worker to change (docs/test-worker-pool.md 5.1,
@@ -343,7 +345,8 @@ class WorkerPool:
                  daemon_name: Callable[[], str] = lambda: "",
                  config: Optional[Callable[[], dict]] = None,
                  on_done: Optional[Callable[[dict], None]] = None,
-                 on_requeue: Optional[Callable[[dict], None]] = None) -> None:
+                 on_requeue: Optional[Callable[[dict], None]] = None,
+                 on_stop: Optional[Callable[[dict, str, str], None]] = None) -> None:
         self.path = Path(path) if path is not None else pool_path()
         self.clock = clock
         self.daemon_name = daemon_name
@@ -351,6 +354,8 @@ class WorkerPool:
         self.config = config or (lambda: settings())
         self.on_done = on_done
         self.on_requeue = on_requeue
+        # A person's skip/reject (claunch-i5bqz.22): (job, action, reason).
+        self.on_stop = on_stop
         self.workers: Dict[str, dict] = {}
         self.jobs: Dict[str, dict] = {}
         self.leases: Dict[str, dict] = {}
@@ -451,10 +456,20 @@ class WorkerPool:
         out = {k: v for k, v in lease.items() if k != "result"}
         out["expires_at"] = _iso(lease.get("expires"))
         out["issued_at"] = _iso(lease.get("issued"))
+        out["last_progress_at"] = _iso(lease.get("last_progress"))
+        # The lease list keeps the four fields 4.1 names (a worker's page and
+        # the harness read it); the stop routes answer with _job_view below.
         job = self.jobs.get(lease.get("job_id")) or {}
         out["job"] = {"kind": job.get("kind"), "workspace": job.get("workspace"),
                       "commit": job.get("commit"), "origin": job.get("origin") or {}}
         return out
+
+    @staticmethod
+    def _job_view(job: dict) -> dict:
+        return {"job_id": job.get("job_id"), "state": job.get("state"),
+                "kind": job.get("kind"), "workspace": job.get("workspace"),
+                "commit": job.get("commit"), "origin": job.get("origin") or {},
+                "ref": job.get("ref"), "audit": job.get("audit")}
 
     # ---- registration --------------------------------------------------- #
 
@@ -607,6 +622,10 @@ class WorkerPool:
                 cancel.append(lid)
                 continue
             lease["expires"] = now + self.config()["lease_timeout"]
+            # ``last_progress`` is the phase report only, not this heartbeat:
+            # the worker names every running lease on every heartbeat, so
+            # refreshing it here would show a stalled lease as freshly
+            # progressing (review 2 on claunch-i5bqz.22).
             if item.get("phase") in PHASES:
                 lease["phase"] = item["phase"]
         self._save()
@@ -821,6 +840,10 @@ class WorkerPool:
         lease["phase"] = phase
         lease["detail"] = str(body.get("detail") or "")[:200] or None
         lease["expires"] = self.clock() + self.config()["lease_timeout"]
+        # The person's view of a stalled lease (claunch-i5bqz.22): when the
+        # worker last reported a phase, not when the lease would lapse and not
+        # its heartbeat — a stalled lease keeps heartbeating.
+        lease["last_progress"] = self.clock()
         self._save_leases()
         return {"expires_at": _iso(lease["expires"]), "cancel": False}
 
@@ -897,15 +920,83 @@ class WorkerPool:
         check_protocol(body)
         lease = self._lease(rec, lease_id)
         lease["reason"] = str(body.get("reason") or "")[:200] or None
-        # Not back to the worker that gave it up (claunch-i5bqz.8): with one
-        # worker it would take the same job again at once.
-        job = self.jobs.get(lease["job_id"])
-        if job is not None:
-            excluded = list(job.get("exclude_workers") or [])
-            if rec["worker_id"] not in excluded:
-                job["exclude_workers"] = excluded + [rec["worker_id"]]
+        self._exclude(lease)
         self._end_lease(lease, "released", requeue=True)
         return {"released": True}
+
+    def _exclude(self, lease: dict) -> None:
+        """Not back to the worker that gave the job up (claunch-i5bqz.8):
+        with one worker it would take the same job again at once."""
+        job = self.jobs.get(lease["job_id"])
+        worker_id = lease.get("worker_id")
+        if job is None or not worker_id:
+            return
+        excluded = list(job.get("exclude_workers") or [])
+        if worker_id not in excluded:
+            job["exclude_workers"] = excluded + [worker_id]
+
+    # ---- a person stopping a lease (claunch-i5bqz.22) --------------------- #
+
+    def intervene(self, lease_id: str, action: str, *, by: str, reason: str = "") -> dict:
+        """A person ends an active lease (docs 4.5a): ``return`` hands the job
+        back to the queue and keeps the worker off it (the release rule),
+        ``skip`` and ``reject`` withdraw it. The worker learns from the next
+        progress/heartbeat answer (410 ``lease_gone`` / the cancel list), the
+        scheduler from the hook (``on_requeue`` / ``on_stop``)."""
+        if action not in INTERVENTIONS:
+            raise PoolError(400, "bad_request", f"action must be one of {', '.join(INTERVENTIONS)}")
+        lease = self.leases.get(str(lease_id or ""))
+        if lease is None:
+            raise PoolError(404, "unknown_lease", f"no lease {lease_id!r}")
+        if lease["state"] != "active":
+            raise PoolError(410, "lease_gone", f"lease {lease_id} is {lease['state']}")
+        job = self.jobs.get(lease["job_id"])
+        lease["audit"] = {"action": action, "by": str(by or "?")[:120],
+                          "at": _iso(self.clock()), "reason": str(reason or "")[:200] or None}
+        lease["reason"] = str(reason or "")[:200] or None
+        if action == "return":
+            self._exclude(lease)
+            self._end_lease(lease, "released", requeue=True)
+        else:
+            self._end_lease(lease, "cancelled", requeue=False)
+            if job is not None:
+                job["state"] = "withdrawn"
+                self._save_leases()
+                self._stopped(job, action, reason)
+        return {"action": action, "lease": self._lease_view(lease),
+                "job": self._job_view(job) if job is not None else None}
+
+    def skip_waiting(self, job_id: str, *, by: str, reason: str = "") -> dict:
+        """A person takes a job nobody has taken yet off the queue (skip,
+        docs 4.5a). A job a worker holds already is refused (409): its owner
+        is stopped through the lease."""
+        job = self.jobs.get(str(job_id or ""))
+        if job is None:
+            raise PoolError(404, "unknown_job", f"no job {job_id!r}")
+        if job["state"] == "leased":
+            raise PoolError(409, "not_waiting",
+                            f"job {job_id} is already leased; stop the lease instead "
+                            "(POST /api/pool/leases/{lease_id}/skip)")
+        if job["state"] != "queued":
+            raise PoolError(410, "job_gone", f"job {job_id} is {job['state']}")
+        if job_id in self._queue:
+            self._queue.remove(job_id)
+        job["state"] = "withdrawn"
+        job["audit"] = {"action": "skip", "by": str(by or "?")[:120],
+                        "at": _iso(self.clock()), "reason": str(reason or "")[:200] or None}
+        self._save_leases()
+        self._stopped(job, "skip", reason)
+        return {"action": "skip", "job": self._job_view(job)}
+
+    def _stopped(self, job: dict, action: str, reason: str) -> None:
+        """The scheduler's hook: the job ended by a person's action rather
+        than by its lease ending, so it decides what the request does now."""
+        if self.on_stop is None:
+            return
+        try:
+            self.on_stop(job, action, reason)
+        except Exception:  # noqa: BLE001 -- the scheduler's failure is not the person's
+            log.exception("worker pool: on_stop failed for %s", job.get("job_id"))
 
     def _end_lease(self, lease: dict, state: str, *, requeue: bool) -> None:
         lease["state"] = state
@@ -1073,6 +1164,36 @@ def install(app, router) -> None:
             raise PoolError(400, "bad_request", "the body must be a JSON object")
         return 202, pool.request_config(request.match_info["worker_id"], body)
 
+    # A person stopping a lease or a waiting job (claunch-i5bqz.22, docs 4.5a):
+    # return/skip/reject a lease, skip a job nobody took yet. The body is an
+    # optional {"reason"}; the actor is kept on the lease/job as its audit.
+    async def _reason(request) -> str:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = None
+        if body is None:
+            return ""
+        if not isinstance(body, dict):
+            raise PoolError(400, "bad_request", "the body must be a JSON object")
+        return str(body.get("reason") or "")
+
+    def _actor(request) -> str:
+        who = actors.from_request(request)
+        return f"{who.get('kind') or '?'}:{who.get('name') or who.get('via') or '?'}"
+
+    def intervene_route(action: str):
+        async def handler(request):
+            reason = await _reason(request)
+            return 200, pool.intervene(request.match_info["lease_id"], action,
+                                       by=_actor(request), reason=reason)
+        return handler
+
+    async def h_job_skip(request):
+        reason = await _reason(request)
+        return 200, pool.skip_waiting(request.match_info["job_id"],
+                                      by=_actor(request), reason=reason)
+
     # Per-platform baselines (claunch-i5bqz.5, docs 10.6): kept by the
     # scheduler (daemon/pool_scheduler.py), installed after this module.
     def scheduler():
@@ -1160,6 +1281,14 @@ def install(app, router) -> None:
     router.add_post("/api/pool/workers/{worker_id}/reject", person_route(h_reject))
     router.add_post("/api/pool/workers/{worker_id}/revoke", person_route(h_revoke))
     router.add_post("/api/pool/workers/{worker_id}/config", person_route(h_config))
+    for _action in INTERVENTIONS:
+        router.add_post(f"/api/pool/leases/{{lease_id}}/{_action}",
+                        person_route(intervene_route(_action),
+                                     "a lease is returned, skipped or rejected by a person, "
+                                     "not by a session"))
+    router.add_post("/api/pool/jobs/{job_id}/skip",
+                    person_route(h_job_skip, "a waiting job is skipped by a person, "
+                                             "not by a session"))
 
     async def reaper() -> None:
         while True:

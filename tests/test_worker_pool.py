@@ -592,3 +592,115 @@ def test_the_daemon_accepts_uv_system_certs_in_a_remote_config_request(tmp_path)
     pool = _pool(tmp_path)
     wid, token, rec = _approved(pool)
     assert pool.request_config(wid, {"set": {"uv_system_certs": True}})["change_id"]
+
+
+# ---- a person stopping a lease (claunch-i5bqz.22, docs 4.5a) --------------- #
+
+def _running(pool):
+    """One approved worker holding one job: (worker_id, rec, lease_id)."""
+    wid, _token, rec = _approved(pool)
+    pool.offer(dict(JOB))
+    lease = _claim(pool, rec, kinds=["sweep"])
+    assert lease is not None
+    return wid, rec, lease["lease_id"]
+
+
+def test_return_hands_the_job_back_and_keeps_the_worker_off_it(tmp_path):
+    pool = _pool(tmp_path)
+    wid, _rec, lid = _running(pool)
+    out = pool.intervene(lid, "return", by="user:yusanghyun", reason="stalled 7h")
+    assert out["lease"]["state"] == "released"
+    assert out["job"]["state"] == "queued"
+    job = pool.jobs[out["job"]["job_id"]]
+    # The release rule (claunch-i5bqz.8): the same worker does not take it again.
+    assert wid in job["exclude_workers"]
+    assert pool.list_leases()["jobs"][0]["job_id"] == job["job_id"]
+    assert out["lease"]["audit"] == {"action": "return", "by": "user:yusanghyun",
+                                     "at": out["lease"]["audit"]["at"], "reason": "stalled 7h"}
+
+
+def test_skip_and_reject_cancel_the_lease_and_withdraw_the_job(tmp_path):
+    for action in ("skip", "reject"):
+        pool = _pool(tmp_path / action)
+        _wid, _rec, lid = _running(pool)
+        seen = []
+        pool.on_stop = lambda job, act, why: seen.append((job["job_id"], act, why))
+        out = pool.intervene(lid, action, by="user:cli", reason="wrong machine")
+        assert out["lease"]["state"] == "cancelled"
+        assert out["job"]["state"] == "withdrawn"
+        assert seen == [(out["job"]["job_id"], action, "wrong machine")]
+        # Withdrawn jobs are not queued again and remember no exclusion.
+        assert pool.list_leases()["jobs"] == []
+        assert pool.jobs[out["job"]["job_id"]].get("exclude_workers") is None
+
+
+def test_intervene_refuses_an_unknown_or_finished_lease(tmp_path):
+    pool = _pool(tmp_path)
+    _wid, _rec, lid = _running(pool)
+    with pytest.raises(PoolError) as missed:
+        pool.intervene("l-nope", "skip", by="user:cli")
+    assert (missed.value.status, missed.value.code) == (404, "unknown_lease")
+    pool.intervene(lid, "reject", by="user:cli")
+    with pytest.raises(PoolError) as gone:
+        pool.intervene(lid, "return", by="user:cli")
+    assert (gone.value.status, gone.value.code) == (410, "lease_gone")
+    with pytest.raises(PoolError) as bad:
+        pool.intervene(lid, "pause", by="user:cli")
+    assert (bad.value.status, bad.value.code) == (400, "bad_request")
+
+
+def test_skipping_a_waiting_job_takes_it_off_the_queue(tmp_path):
+    pool = _pool(tmp_path)
+    _wid, _rec, _lid = _running(pool)  # one leased job, so the queue is empty
+    job_id = pool.offer(dict(JOB, job_id="j-wait"))
+    seen = []
+    pool.on_stop = lambda job, act, why: seen.append((job["job_id"], act))
+    out = pool.skip_waiting(job_id, by="user:cli", reason="not needed")
+    assert out["job"]["state"] == "withdrawn"
+    assert seen == [("j-wait", "skip")]
+    assert [j["job_id"] for j in pool.list_leases()["jobs"]] == []
+    assert pool.jobs[job_id]["audit"]["by"] == "user:cli"
+
+
+def test_a_leased_job_is_not_skipped_as_waiting(tmp_path):
+    pool = _pool(tmp_path)
+    _wid, _rec, lid = _running(pool)
+    job_id = pool.leases[lid]["job_id"]
+    with pytest.raises(PoolError) as exc:
+        pool.skip_waiting(job_id, by="user:cli")
+    assert (exc.value.status, exc.value.code) == (409, "not_waiting")
+
+
+def test_a_lease_reports_when_the_worker_last_said_anything(tmp_path):
+    clock = Clock()
+    pool = _pool(tmp_path, clock=clock)
+    _wid, rec, lid = _running(pool)
+    assert pool.leases[lid].get("last_progress") is None
+    clock.now += 3600
+    pool.progress(rec, lid, {"protocol": 1, "phase": "testing", "detail": "412/1123"})
+    assert pool.leases[lid]["last_progress"] == clock.now
+    assert pool._lease_view(pool.leases[lid])["last_progress_at"]
+
+
+def test_a_heartbeat_does_not_count_as_progress(tmp_path):
+    """Review 2 on claunch-i5bqz.22: the worker names every running lease on
+    every heartbeat, so refreshing ``last_progress`` there would show a
+    stalled lease as freshly progressing — the very case the field exists
+    for. Only a phase report moves it."""
+    clock = Clock()
+    pool = _pool(tmp_path, clock=clock)
+    _wid, rec, lid = _running(pool)
+    clock.now += 60
+    pool.progress(rec, lid, {"protocol": 1, "phase": "testing", "detail": "1/9"})
+    reported = pool.leases[lid]["last_progress"]
+    # Hours of heartbeats, no phase report: the age keeps growing.
+    for _ in range(4):
+        clock.now += 900
+        pool.heartbeat(rec, {"protocol": 1, "leases": [{"lease_id": lid, "phase": "testing"}]})
+    assert pool.leases[lid]["last_progress"] == reported
+    assert pool.leases[lid]["phase"] == "testing"
+    # The heartbeat still keeps the lease from being reaped.
+    assert pool.leases[lid]["expires"] > clock.now
+    # A new phase report is what moves it.
+    pool.progress(rec, lid, {"protocol": 1, "phase": "reporting", "detail": ""})
+    assert pool.leases[lid]["last_progress"] == clock.now
