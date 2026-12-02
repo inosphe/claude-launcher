@@ -6330,8 +6330,8 @@ For a request handed to a worker, the daemon pushes the commit under
 `refs/claunch/pool/<job id>` (never your branch, never forced) and deletes it
 when the job ends; the local side uses `refs/claunch/window/<token>`. A crash can
 leave orphans, which the daemon also sweeps after `pool_ref_grace` seconds.
-To look at them or clean up by hand (a person's command, refused inside a
-managed session):
+To look at them or clean up by hand (listing works from any shell; `--clean`
+deletes, so it is a person's command and is refused inside a managed session):
 
 ```
 claunch window refs [--all]            # list; --all also shows the live ones
