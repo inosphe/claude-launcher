@@ -1164,11 +1164,17 @@
       const closedByGate = !!(gate && gate.state && gate.state !== "open");
       if (!answer.at && !withdrawn && !closedByGate && typeof pane().askControls === "function") {
         const key = `ask:${thread.id}:${m.seq}`;
+        // A press here is out while either of its routes is (claunch-5pyem.1
+        // rework): answering or calling off (`ask:`) and stopping the
+        // reminder (`nudge:`). Both get the pressed button's mark.
+        const nudgeKey = `nudge:${thread.id}:${m.seq}`;
         msg.append(pane().askControls({
           type: data.type || "text",
           gate,
           choices: data.choices,
-          busy: state.sending.has(key),
+          busy: state.sending.has(key) || state.sending.has(nudgeKey),
+          // the pressed button is the pane's, keyed by the ask (claunch-5pyem.1)
+          pressKey: `${thread.id}:${m.seq}`,
           onAnswer: (decision, text) => answerEntry(thread.id, m.seq, decision, text),
           onWithdraw: gate ? undefined : (text) => withdrawEntry(thread.id, m.seq, text),
           // The repeated nudge of an unanswered ask stops here as well

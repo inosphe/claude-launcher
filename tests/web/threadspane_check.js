@@ -1987,8 +1987,12 @@ const bubbleFire = (node, type = "click") => {
     const btns = ask.querySelectorAll(".th-ask-btn");
     assert.deepEqual(btns.map((b) => b.textContent), ["승인", "거절"]);
     btns[0].fire("click");
-    assert.ok(qh.querySelectorAll(".th-ask-btn").every((b) => b.disabled && b.textContent === "전송 중…"),
-              "ordinary ask answers immediately show the pending state");
+    // Only the pressed button says 「전송 중…」; the others stay disabled under
+    // their own names, so the press reads as one choice taken (claunch-5pyem.1).
+    assert.deepEqual(qh.querySelectorAll(".th-ask-btn").map((b) => [b.textContent, b.disabled]),
+                     [["전송 중…", true], ["거절", true]],
+                     "the pressed button shows the pending state and the others are disabled");
+    assert.ok(qh.querySelector(".th-ask-btn-pressed"), "the pressed button is marked");
     assert.ok(qh.querySelectorAll(".th-ask-withdraw").every((b) => b.disabled),
               "withdrawal controls are disabled while answering");
     releaseAnswer();
@@ -2076,8 +2080,9 @@ const bubbleFire = (node, type = "click") => {
     bubble.querySelector(".th-ask-note").value = "다시 설계해 주세요";
     bubble.querySelector(".th-ask-note").fire("input");
     wh.querySelector(".th-ask-rediscuss").fire("click");
-    assert.ok(wh.querySelectorAll(".th-ask-withdraw").every((b) => b.disabled && b.textContent === "전송 중…"),
-              "withdrawal immediately shows the pending state");
+    assert.deepEqual(wh.querySelectorAll(".th-ask-withdraw").map((b) => [b.textContent, b.disabled]),
+                     [["질문 취소", true], ["전송 중…", true]],
+                     "withdrawal shows the pending state on the pressed button only");
     releaseWithdrawal();
     withdrawalWait = null;
     await settle();
@@ -2179,6 +2184,110 @@ const bubbleFire = (node, type = "click") => {
     P.unmount();
   }
 
+  /* a held press on 「nudge 끄기」 (claunch-5pyem.1 rework): the stop goes out
+     on its own `nudge:` route, which the answer buttons know nothing about --
+     so the ask's `busy` counts both routes and the pressed button is the one
+     marked. Only that button reads 「전송 중…」 and the answers beside it are
+     disabled, exactly as a held answer press does. */
+  {
+    let releaseNudge = null;
+    let stopDone = false;
+    const nT = {id: "th-hn", session: "s1", title: "Held nudge", status: "open", last_seq: 2,
+                last: {author: "agent", body: "이대로 할까요?"}};
+    const hMsgs = () => [
+      {seq: 1, author: "user", body: "준비됐습니다", at: "2026-11-01T00:00:00+00:00"},
+      {seq: 2, author: "agent", kind: "ask", body: "이대로 할까요?",
+       at: "2026-11-01T00:00:01+00:00",
+       data: {type: "approve", choices: [], answer: null,
+              nudge: stopDone ? {count: 1, next_at: null, stopped_at: 9} : {count: 1, next_at: 12}}},
+    ];
+    const hapi = async (p, opts = {}) => {
+      if (opts && opts.method === "POST" && p.endsWith("/nudge-stop")) {
+        await new Promise((r) => { releaseNudge = r; });
+        stopDone = true;
+        return {ok: true, status: 200, json: async () => ({message: hMsgs()[1]})};
+      }
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...nT}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-hn?")) doc = {thread: {...nT}, messages: hMsgs()};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const hh = document.createElement("div");
+    P.mount(hh, "s1", {api: hapi, storageKey: "hnk"});
+    await settle();
+    hh.querySelector(".th-ask-nudge-stop").fire("click");
+    await settle();
+    const heldStop = hh.querySelector(".th-ask-nudge-stop");
+    assert.ok(heldStop && heldStop.textContent === "전송 중…", "the pressed stop reads 「전송 중…」");
+    assert.ok(heldStop.classList.contains("th-ask-btn-pressed"),
+              "and carries the pressed mark");
+    assert.ok(heldStop.disabled, "the stop is disabled while it is out");
+    assert.deepEqual(hh.querySelectorAll(".th-ask-btn").map((b) => [b.textContent, b.disabled]),
+                     [["승인", true], ["거절", true]],
+                     "the answers beside a held stop are disabled under their names");
+    releaseNudge();
+    releaseNudge = null;
+    await settle();
+    assert.ok(hh.querySelector(".th-ask-nudge-off"), "a landed stop says 「nudge 꺼짐」");
+    P.unmount();
+  }
+
+  /* a held press on the 답변 대기 gate card's 「nudge 끄기」 (claunch-5pyem.1
+     rework): the gate card's stop went out unmarked, so the shared
+     `:disabled { opacity: .55 }` left it greyed -- which reads as unavailable
+     rather than as sent. It carries the same pressed mark as the bubble's,
+     and the jump to the card stays offered while the stop is out. */
+  {
+    let releaseGate = null;
+    let gateStopped = false;
+    const gateAsks = () => [{thread: "th-g", title: "Gate", status: "open", seq: 7,
+                             id: "m-00000007", at: "2026-10-13T00:00:07+00:00", type: "approve",
+                             gate: {kind: "approve", scope: "s7443@main", child: null},
+                             text: "gate?",
+                             nudge: gateStopped ? {count: 1, next_at: null, stopped_at: 9}
+                                                : {count: 1, next_at: 12}}];
+    const gapi = async (p, opts = {}) => {
+      if (opts && opts.method === "POST" && p.endsWith("/nudge-stop")) {
+        await new Promise((r) => { releaseGate = r; });
+        gateStopped = true;
+        return {ok: true, status: 200, json: async () => ({})};
+      }
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) {
+        doc = {session: "s1", open: 1, agent_seq: 7, guest_threads: [], asks: gateAsks(),
+               threads: [{id: "th-g", title: "Gate", status: "open", opened_by: "agent",
+                          last_seq: 7, last: {author: "agent", body: "m7"}}]};
+      } else if (p.startsWith("/api/threads/th-g?")) {
+        doc = {thread: {id: "th-g", title: "Gate", status: "open", session: "s1"}, messages: []};
+      }
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const gh = document.createElement("div");
+    P.mount(gh, "s1", {api: gapi, storageKey: "gk"});
+    await settle();
+    gh.querySelectorAll(".th-side-tab")[1].fire("click");
+    await settle();
+    const gstop = gh.querySelector(".th-askitem").querySelector(".th-ask-nudge-stop");
+    assert.ok(gstop && gstop.textContent === "nudge 끄기", "the gate card offers 「nudge 끄기」");
+    gstop.fire("click");
+    await settle();
+    const gcard = gh.querySelector(".th-askitem");
+    const gheld = gcard.querySelector(".th-ask-nudge-stop");
+    assert.ok(gheld && gheld.textContent === "전송 중…",
+              "the pressed gate stop reads 「전송 중…」");
+    assert.ok(gheld.classList.contains("th-ask-btn-pressed"),
+              "and carries the pressed mark");
+    assert.ok(gheld.disabled, "and is disabled while it is out");
+    assert.ok(gcard.querySelector(".th-askitem-go"),
+              "the jump to the gate's card stays offered while the stop is out");
+    releaseGate();
+    releaseGate = null;
+    await settle();
+    assert.ok(gh.querySelector(".th-askitem").querySelector(".th-ask-nudge-off"),
+              "a landed stop says 「nudge 꺼짐」");
+    P.unmount();
+  }
+
   /* a cflow run gate (claunch-1kd6q): the entry the daemon wrote for a run's
      ask draws the gate chip and the run's own buttons; pressing one posts the
      run's option name as the decision. A gate the run no longer waits on
@@ -2233,8 +2342,8 @@ const bubbleFire = (node, type = "click") => {
               "a gate card cannot be withdrawn from the thread");
     bubble.querySelectorAll(".th-ask-btn")[0].fire("click");
     const sending = gh.querySelectorAll(".th-ask-btn");
-    assert.ok([...sending].every((b) => b.disabled && b.textContent === "전송 중…"),
-              "the gate buttons immediately show the pending request and cannot be pressed again");
+    assert.deepEqual([...sending].map((b) => [b.textContent, b.disabled]), [["전송 중…", true], ["거절", true]],
+                     "the pressed gate button shows the pending request and the others cannot be pressed");
     sending[1].fire("click");
     assert.equal(gcalls.filter((c) => c[1].endsWith("/answer")).length, 1);
     releaseAnswer();
@@ -3039,6 +3148,106 @@ const bubbleFire = (node, type = "click") => {
     const landed = lh.querySelectorAll(".th-msg").find((m) => m.dataset.seq === "2");
     assert.ok(landed, "the pages above are read until the linked message is drawn");
     assert.ok(landed.classList.contains("th-jump-hit"), "and it is marked as the landing");
+    P.unmount();
+  }
+
+  /* A press on a 답변 대기 card (claunch-5pyem.1): while the answer is out only
+     the pressed button reads 「전송 중…」 and the others are disabled under their
+     names; a failed answer restores the buttons, keeps the note box's text,
+     and says why on the card. The answer is held until the test releases it. */
+  {
+    let failAnswer = true;
+    let releaseAnswer = null;
+    const cardAsks = [{thread: "th-c", title: "Card", status: "open", seq: 5, id: "m-00000005",
+                       at: "2026-10-13T00:00:05+00:00", type: "approve", gate: null, text: "approve?"}];
+    const capi = async (p, opts = {}) => {
+      if (opts && opts.method === "POST") {
+        await new Promise((r) => { releaseAnswer = r; });
+        if (failAnswer) return {ok: false, status: 500, json: async () => ({error: "answer refused"})};
+        return {ok: true, status: 200, json: async () => ({})};
+      }
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) {
+        doc = {session: "s1", open: 1, agent_seq: 5, guest_threads: [], asks: cardAsks.slice(),
+               threads: [{id: "th-c", title: "Card", status: "open", opened_by: "user",
+                          last_seq: 5, last: {author: "agent", body: "m5"}}]};
+      } else if (p.startsWith("/api/threads/th-c?")) {
+        doc = {thread: {id: "th-c", title: "Card", status: "open", session: "s1"}, messages: []};
+      }
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const ch = document.createElement("div");
+    P.mount(ch, "s1", {api: capi, storageKey: "ck"});
+    await settle();
+    ch.querySelectorAll(".th-side-tab")[1].fire("click");
+    await settle();
+    const card = ch.querySelector(".th-askitem");
+    assert.ok(card, "the card is drawn in the 답변 대기 list");
+    card.querySelector(".th-ask-note").value = "덧붙일 말";
+    card.querySelector(".th-ask-note").fire("input");
+    card.querySelectorAll(".th-ask-btn")[0].fire("click");
+    await settle();
+    const sending = ch.querySelector(".th-askitem").querySelectorAll(".th-ask-btn");
+    assert.deepEqual(sending.map((b) => [b.textContent, b.disabled]), [["전송 중…", true], ["거절", true]],
+                     "the card shows the pressed button as sending and disables the other");
+    releaseAnswer();
+    releaseAnswer = null;
+    await settle();
+    const failed = ch.querySelector(".th-askitem");
+    assert.ok(failed, "the card stays after a failed answer");
+    assert.deepEqual(failed.querySelectorAll(".th-ask-btn").map((b) => [b.textContent, b.disabled]),
+                     [["승인", false], ["거절", false]], "a failed answer restores both buttons");
+    assert.ok(failed.text().includes("answer refused"), "the reason is on the card");
+    assert.equal(failed.querySelector(".th-ask-note").value, "덧붙일 말",
+                 "the note box keeps what was typed after a failed answer");
+    P.unmount();
+  }
+
+  /* A press on a bubble ask that fails (claunch-5pyem.1 rework): the bubble
+     says why under its buttons, the buttons come back under their own names,
+     and the note typed before the press is still in the box. */
+  {
+    let failBubble = true;
+    let releaseBubble = null;
+    const bT = {id: "th-b", session: "s1", title: "Bubble", status: "open", last_seq: 3,
+                last: {author: "agent", body: "go?"}};
+    const bMsgs = () => [
+      {seq: 1, author: "user", body: "hi", at: "2026-10-21T00:00:00+00:00"},
+      {seq: 3, author: "agent", kind: "ask", body: "go?", at: "2026-10-21T00:00:01+00:00",
+       data: {type: "approve", choices: [], answer: null}},
+    ];
+    const bapi = async (p, opts = {}) => {
+      if (opts && opts.method === "POST") {
+        await new Promise((r) => { releaseBubble = r; });
+        if (failBubble) return {ok: false, status: 500, json: async () => ({error: "bubble refused"})};
+        return {ok: true, status: 200, json: async () => ({})};
+      }
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...bT}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-b?")) doc = {thread: {...bT}, messages: bMsgs()};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const bh = document.createElement("div");
+    P.mount(bh, "s1", {api: bapi, storageKey: "bk"});
+    await settle();
+    const bub = bh.querySelector(".th-ask");
+    assert.ok(bub, "the bubble ask renders");
+    bub.querySelector(".th-ask-note").value = "keep me";
+    bub.querySelector(".th-ask-note").fire("input");
+    bub.querySelectorAll(".th-ask-btn")[0].fire("click");
+    await settle();
+    assert.ok(bh.querySelector(".th-ask-btn-pressed"), "the bubble marks the pressed button");
+    assert.deepEqual(bh.querySelectorAll(".th-ask-btn").map((b) => [b.textContent, b.disabled]),
+                     [["전송 중…", true], ["거절", true]], "the bubble shows only the pressed button as sending");
+    releaseBubble();
+    releaseBubble = null;
+    await settle();
+    assert.ok(bh.querySelector(".th-ask-error") && bh.querySelector(".th-ask-error").text().includes("bubble refused"),
+              "the bubble says why the answer failed, under its buttons");
+    assert.deepEqual(bh.querySelectorAll(".th-ask-btn").map((b) => [b.textContent, b.disabled]),
+                     [["승인", false], ["거절", false]], "a failed bubble answer restores the buttons");
+    assert.equal(bh.querySelector(".th-ask-note").value, "keep me",
+                 "the bubble keeps the note after a failed answer");
     P.unmount();
   }
 
