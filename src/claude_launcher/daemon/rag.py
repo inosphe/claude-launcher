@@ -623,6 +623,19 @@ def session_doc(info: dict, briefing: Optional[dict] = None) -> Doc:
     )
 
 
+def _build_session_docs(items):
+    """Build the documents for the sessions whose cache key moved.
+
+    ``_docs`` hands the whole miss list here in one ``asyncio.to_thread``
+    (claunch-cfvwg.4): a cold pass rebuilds every session in the fleet, which
+    used to hold the event loop for seconds. Each item is a snapshot --
+    ``(name, key, info, brief)`` -- taken on the loop, so nothing this thread
+    touches is shared with a running coroutine.
+    """
+    return [(name, key, session_doc(info, brief))
+            for name, key, info, brief in items]
+
+
 # --------------------------------------------------------------------------- #
 # the index
 # --------------------------------------------------------------------------- #
@@ -1853,8 +1866,9 @@ class RagService:
 
             history = await asyncio.to_thread(
                 briefing.past_one_lines, [info["name"] for info in infos])
-            docs = []
             seen: set = set()
+            held: Dict[str, Doc] = {}
+            stale: List[Tuple[str, tuple, dict, Optional[dict]]] = []
             for info in infos:
                 info["past_one_lines"] = history.get(info["name"]) or []
                 brief = self._briefing_for(info["name"])
@@ -1865,11 +1879,20 @@ class RagService:
                 seen.add(info["name"])
                 hit = self._session_docs.get(info["name"])
                 if hit is not None and hit[0] == key:
-                    docs.append(hit[1])
+                    held[info["name"]] = hit[1]
                     continue
-                doc = session_doc(info, brief)
-                self._session_docs[info["name"]] = (key, doc)
-                docs.append(doc)
+                stale.append((info["name"], key, info, brief))
+            if stale:
+                # The build is pure work over a snapshot of the registry row
+                # and its briefing, and a cold pass builds every session in
+                # the fleet -- seconds of loop time at once (claunch-cfvwg.4,
+                # 3.5 s on 3,991 sessions). Hand the whole miss list to one
+                # worker thread and keep the cache update here on the loop.
+                built = await asyncio.to_thread(_build_session_docs, stale)
+                for name, key, doc in built:
+                    self._session_docs[name] = (key, doc)
+                    held[name] = doc
+            docs = [held[info["name"]] for info in infos]
             for name in [n for n in self._session_docs if n not in seen]:
                 del self._session_docs[name]
             return docs
