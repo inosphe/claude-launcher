@@ -1305,3 +1305,62 @@ def test_an_unchanged_transcript_is_not_read_again(home, tmp_path, monkeypatch):
     monkeypatch.setattr(ctxsize, "_tool_read_tail", boom)
     monkeypatch.setattr(ctxsize, "_tool_read_appended", boom)
     assert ctxsize.tool_calls_for_session(sdef, now=now) == 2
+
+
+def test_an_append_past_the_tail_budget_is_read_from_the_tail(home, tmp_path, monkeypatch):
+    """An append longer than ``MAX_TAIL`` pays the same budget as the tail read
+    instead of reading the whole gap (claunch-0ephi.22.2): an idle tab, then a
+    busy session, used to hand the worker every byte written in between."""
+    now = time.time()
+    sdef = _claude_session(tmp_path, claude_tools(1, now - 100))
+    assert ctxsize.tool_calls_for_session(sdef, now=now) == 1
+    path = ctxsize.transcript_of(sdef)
+    line = claude_tools(1, now - 5) + "\n"
+    grown = (ctxsize.MAX_TAIL // len(line)) + 2
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(line * grown)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("the whole gap was read as an append")
+
+    tail_reads = []
+    real = ctxsize._tool_read_tail
+    monkeypatch.setattr(ctxsize, "_tool_read_appended", boom)
+    monkeypatch.setattr(
+        ctxsize, "_tool_read_tail",
+        lambda *a, **k: tail_reads.append(a) or real(*a, **k),
+    )
+    calls = ctxsize.tool_calls_for_session(sdef, now=now)
+    assert tail_reads  # the long gap went through the bounded tail read
+    assert 0 < calls <= grown
+
+
+def test_the_file_is_read_outside_the_cache_lock(home, tmp_path, monkeypatch):
+    """The cache lock is held for lookups and publishes, not for the file
+    reads behind them: another worker reading its own transcript must not wait
+    on this one (claunch-0ephi.22.2)."""
+    now = time.time()
+    sdef = _claude_session(tmp_path, claude_tools(2, now - 60))
+    held = []
+    real_tail = ctxsize._tool_read_tail
+
+    def probing_tail(*args, **kwargs):
+        held.append(ctxsize._tool_reads_lock.locked())
+        return real_tail(*args, **kwargs)
+
+    monkeypatch.setattr(ctxsize, "_tool_read_tail", probing_tail)
+    assert ctxsize.tool_calls_for_session(sdef, now=now) == 2
+    assert held == [False]
+
+    path = ctxsize.transcript_of(sdef)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(claude_tools(1, now - 10) + "\n")
+    real_append = ctxsize._tool_read_appended
+
+    def probing_append(*args, **kwargs):
+        held.append(ctxsize._tool_reads_lock.locked())
+        return real_append(*args, **kwargs)
+
+    monkeypatch.setattr(ctxsize, "_tool_read_appended", probing_append)
+    assert ctxsize.tool_calls_for_session(sdef, now=now) == 3
+    assert held[-1] is False
