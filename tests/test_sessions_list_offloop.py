@@ -212,8 +212,14 @@ def test_a_preset_answer_is_built_and_encoded_off_the_loop(
         try:
             # Ended and archived rows: their values do not move between the
             # two reads the byte comparison needs.
+            # Names of this test's own: ``exited_rows._rows`` is a module
+            # global keyed by session name, and a full list read keeps a row
+            # for an exited session. Reusing another test's names ("ended")
+            # left that test reading this one's kept row (claunch-0ephi.15
+            # review: the preset occupancy case went red on exactly that).
             for name, archived_at in (
-                ("ended", None), ("retired", "2026-11-01T00:00:00+00:00"),
+                ("offloop-ended", None),
+                ("offloop-retired", "2026-11-01T00:00:00+00:00"),
             ):
                 mgr._sessions[name] = DeadSession(
                     SessionDef(name=name, harness="claude", cwd="/w"),
@@ -250,7 +256,7 @@ def test_a_preset_answer_is_built_and_encoded_off_the_loop(
 
     loop_thread, full, text, doc = asyncio.run(run())
 
-    assert sorted(r["name"] for r in doc["sessions"]) == ["ended", "retired"]
+    assert sorted(r["name"] for r in doc["sessions"]) == ["offloop-ended", "offloop-retired"]
     assert encoded and loop_thread not in encoded, (
         "the preset answer was encoded on the event loop's thread"
     )
