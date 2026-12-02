@@ -826,6 +826,53 @@ def test_service_indexes_incrementally_and_ranks(tmp_path, repo):
     asyncio.run(run())
 
 
+def test_a_pass_names_its_read_stage_before_the_counts(tmp_path):
+    """``total``/``pending``/``indexed`` are filled after ``_docs`` returns, so
+    a pass that reads boards for minutes reported 0/0 the whole time and read
+    as stuck. The stage and its board counters are published while it runs
+    (claunch-cfvwg.3)."""
+    seen = {}
+
+    async def run():
+        svc = rag.RagService(config=lambda: dict(store.RAG_DEFAULTS),
+                             root_dir=tmp_path / "rag")
+
+        async def fake_docs(kind, root, prog=None):
+            seen["phase"] = prog.phase
+            seen["boards_while_reading"] = (prog.boards_done, prog.boards_total)
+            prog.boards_total = 3
+            prog.boards_done = 2
+            return []
+
+        svc._docs = fake_docs
+        prog = svc._progress_of("sessions")
+        await svc._sync("sessions", None, dict(store.RAG_DEFAULTS), prog, False)
+        seen["after"] = (prog.phase, prog.boards_done, prog.boards_total)
+
+    asyncio.run(run())
+    assert seen["phase"] == "docs"
+    assert seen["boards_while_reading"] == (0, 0)
+    assert seen["after"] == (None, 2, 3)
+
+
+def test_the_status_row_carries_the_read_stage(tmp_path):
+    """The card reads the row, not the progress object: the stage has to be
+    on `/api/rag/status` for the wait to be visible (claunch-cfvwg.3)."""
+    svc = rag.RagService(config=lambda: dict(store.RAG_DEFAULTS), root_dir=tmp_path / "rag")
+
+    class Index:
+        entries: dict = {}
+        dims = 8
+        updated_at = None
+        path = tmp_path / "x.zvec"
+
+    svc._indexes["sessions"] = Index()
+    prog = svc._progress_of("sessions")
+    prog.phase, prog.boards_done, prog.boards_total = "docs", 2, 5
+    row = svc.status()["indexes"][0]
+    assert (row["phase"], row["boards_done"], row["boards_total"]) == ("docs", 2, 5)
+
+
 def test_service_refuses_when_unconfigured_and_reports_endpoint_errors(tmp_path, repo):
     ep = Endpoint()
     br = FakeBr(_issues())
@@ -983,10 +1030,10 @@ def test_queue_reruns_a_key_enqueued_mid_sync(tmp_path, repo):
             reading = asyncio.Event()
             real_docs = svc._docs
 
-            async def slow_docs(kind, root):
+            async def slow_docs(kind, root, prog=None):
                 reading.set()
                 await gate.wait()
-                return await real_docs(kind, root)
+                return await real_docs(kind, root, prog)
 
             svc._docs = slow_docs
             assert svc.enqueue("beads", repo) is True
@@ -1034,10 +1081,10 @@ def test_a_forced_reindex_during_a_pass_runs_one_more_pass(tmp_path, repo):
             reading = asyncio.Event()
             real_docs = svc._docs
 
-            async def slow_docs(kind, root):
+            async def slow_docs(kind, root, prog=None):
                 reading.set()
                 await gate.wait()
-                return await real_docs(kind, root)
+                return await real_docs(kind, root, prog)
 
             svc._docs = slow_docs
             prog = svc.ensure_sync("beads", repo)
@@ -1126,10 +1173,10 @@ def test_reindex_returns_whether_it_started_and_cancel_is_a_route(tmp_path, repo
         reading = asyncio.Event()
         real_docs = service._docs
 
-        async def slow_docs(kind, root):
+        async def slow_docs(kind, root, prog=None):
             reading.set()
             await gate.wait()
-            return await real_docs(kind, root)
+            return await real_docs(kind, root, prog)
 
         service._docs = slow_docs
         client = await _serve(mgr, board, service)
@@ -1937,7 +1984,7 @@ def test_the_active_recheck_runs_off_the_event_loop(tmp_path):
             svc = rag.RagService(manager=_LiveSessions(["live-1"]), config=lambda: cfg,
                                  root_dir=tmp_path / "rag")
 
-            async def docs():
+            async def docs(progress=None):
                 return [
                     rag.Doc("live-1", "h1", ["relay live"], {
                         "kind": "record", "sessions": [{"name": "live-1"}],
@@ -2000,7 +2047,7 @@ def test_the_unified_fuse_runs_off_the_event_loop(tmp_path, monkeypatch):
             cfg = _cfg(server)
             svc = rag.RagService(config=lambda: cfg, root_dir=tmp_path / "rag")
 
-            async def docs():
+            async def docs(progress=None):
                 return [rag.Doc("d-1", "h", ["relay here"], {
                     "kind": "record", "sessions": [], "excerpt": "relay here"})]
             svc.all_docs = docs

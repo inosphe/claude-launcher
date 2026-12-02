@@ -157,6 +157,19 @@ check("a failed row carries the time of the pass that failed",
 check("a bucket with no counts still draws a percentage of zero",
       cardApi.bucketState({ kind: "all", indexed: 0, total: 0, syncing: true }),
       { state: "busy", text: "색인 중 0/0 (0%)" });
+check("the corpus read names its stage and boards instead of 0/0",
+      [cardApi.bucketState({ kind: "all", indexed: 0, total: 0, syncing: true,
+                             phase: "docs", boards_done: 3, boards_total: 7 }),
+       cardApi.bucketState({ kind: "all", indexed: 0, total: 0, syncing: true,
+                             phase: "docs" })],
+      [{ state: "busy", text: "코퍼스 읽는 중 — 보드 3/7" },
+       { state: "busy", text: "코퍼스 읽는 중" }]);
+check("the reconcile stage says so, and the embed stage keeps its counts",
+      [cardApi.bucketState({ kind: "all", indexed: 0, total: 0, syncing: true,
+                             phase: "reconcile" }).text,
+       cardApi.bucketState({ kind: "all", indexed: 90, total: 300, syncing: true,
+                             phase: "embed" }).text],
+      ["변경분 계산 중", "색인 중 90/300 (30%)"]);
 
 /* ---- the queue line ------------------------------------------------------ */
 check("an idle queue names the depth, the last sync and the board watch",

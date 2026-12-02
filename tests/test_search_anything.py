@@ -446,7 +446,7 @@ def test_all_search_uses_reranker_and_rebuilds_for_endpoint_change(tmp_path):
         server = await _start_endpoint(endpoint)
         cfg = _cfg(server)
         service = rag.RagService(config=lambda: cfg, root_dir=tmp_path / "index")
-        async def docs():
+        async def docs(progress=None):
             return search_anything.documents("a", "record", "relay needle", kind="checks", sessions=[{"name": "s1"}])
         service.all_docs = docs
         try:
@@ -502,7 +502,7 @@ def test_search_answer_reports_the_sessions_state_read_now(tmp_path):
         cfg = _cfg(server, watch_interval=0)
         service = rag.RagService(manager=manager, config=lambda: cfg, root_dir=tmp_path / "index")
 
-        async def docs():
+        async def docs(progress=None):
             return (search_anything.documents("session:s1", "s1", "relay needle", kind="session",
                                               name="s1", sessions=[{"name": "s1"}], href="#/s/s1")
                     + search_anything.documents("beads:r:x-1", "x-1 · board", "relay needle",
@@ -577,7 +577,7 @@ def test_rerank_candidates_are_cut_to_rerank_chars(tmp_path):
         cfg = _cfg(server, watch_interval=0, rerank_top=2)
         service = rag.RagService(config=lambda: cfg, root_dir=tmp_path / "index")
 
-        async def docs():
+        async def docs(progress=None):
             body = "relay " + ("padding " * 900)
             return (search_anything.documents("beads:r:x-1", "x-1 long issue", body, kind="beads")
                     + search_anything.documents("beads:r:x-2", "x-2 long issue", body, kind="beads"))
@@ -604,7 +604,7 @@ def test_rerank_candidates_are_cut_to_rerank_chars(tmp_path):
 
 def _stream_corpus(service):
     """Three records in the unified corpus: enough for the reranker to reorder."""
-    async def docs():
+    async def docs(progress=None):
         out = []
         out += search_anything.documents("a", "zebra notes", "relay stripes", kind="checks")
         out += search_anything.documents("b", "relay board", "relay relay relay", kind="checks")
@@ -620,7 +620,7 @@ def test_body_keyword_rescues_a_document_outside_the_vector_candidates(tmp_path)
         service = rag.RagService(config=lambda: _cfg(server, candidates=3, rerank_model=""),
                                  root_dir=tmp_path / "index")
 
-        async def docs():
+        async def docs(progress=None):
             out = search_anything.documents("target", "pytest 프로필 지침",
                 "`.beads/issues.jsonl`을 직접 수정 금지", kind="beads", root="A", issue="target")
             for i in range(8):
@@ -654,7 +654,7 @@ def test_grouped_search_has_diverse_candidates_before_and_after_reranking(tmp_pa
         service = rag.RagService(config=lambda: _cfg(server, candidates=3, rerank_top=3),
                                  root_dir=tmp_path / "index")
 
-        async def docs():
+        async def docs(progress=None):
             out = []
             for i in range(20):
                 out += search_anything.documents(f"comment:A:x:{i}", "relay issue",
@@ -808,7 +808,7 @@ def test_active_search_filters_before_limits_and_refreshes_liveness(tmp_path):
         service = rag.RagService(config=lambda: cfg, root_dir=tmp_path / "index",
                                  manager=SimpleNamespace(list=lambda: sessions))
 
-        async def docs():
+        async def docs(progress=None):
             out = []
             # Many irrelevant exact and vector matches must not exhaust the
             # candidate window before the live task and owned board record.
@@ -2391,3 +2391,98 @@ def test_a_cold_session_event_cache_is_read_off_the_event_loop(tmp_path):
     loop_thread = asyncio.run(run())
     assert set(first) == {s.sdef.name for s in sessions}
     assert loop_thread not in set(first.values())
+
+
+def _counting_corpus(tmp_path, rows):
+    """A corpus over one board whose rows the test can change in place."""
+    root = tmp_path / "repo"
+
+    class Board:
+        calls = []
+
+        async def issues(self, root):
+            return [dict(r) for r in rows]
+
+        async def br(self, root, args):
+            Board.calls.append(list(args))
+            wanted = set(args[1:])
+            return [dict(r) for r in rows if r["id"] in wanted]
+
+    async def resolve(cwd):
+        return root
+
+    service = SimpleNamespace(manager=None, board=Board(), known_roots=lambda: [root],
+                              resolve_root=resolve)
+    obs = SimpleNamespace(load_session=lambda n: {"events": [], "summary": ""},
+                          reports=SimpleNamespace(rows=lambda n: []),
+                          session_events=SimpleNamespace(rows=lambda s: []))
+    return search_anything.Corpus(service, obs), Board
+
+
+def _row(**over):
+    row = {"id": "x-1", "title": "board", "description": "body",
+           "updated_at": "2026-12-02T00:00:00Z", "comment_count": 1,
+           "comments": [{"id": 1, "text": "comment needle"}]}
+    row.update(over)
+    return row
+
+
+def test_a_second_pass_reads_only_the_issues_that_changed(tmp_path):
+    """``bd show`` is about 0.09 s per issue (40 ids 3.55 s, 400 ids 75.8 s,
+    2026-12-02), and a pass re-read every issue of every board every 16
+    minutes. The listing's ``updated_at``/``comment_count`` say what moved
+    (claunch-cfvwg.2)."""
+    rows = [_row()]
+    corpus, Board = _counting_corpus(tmp_path, rows)
+
+    asyncio.run(corpus.docs())
+    assert Board.calls == [["show", "x-1"]]
+
+    asyncio.run(corpus.docs())
+    assert Board.calls == [["show", "x-1"]], "an unchanged pass read the board again"
+
+    rows[0]["comment_count"] = 2
+    rows[0]["comments"].append({"id": 2, "text": "second needle"})
+    docs = asyncio.run(corpus.docs())
+    assert Board.calls == [["show", "x-1"], ["show", "x-1"]]
+    assert any("second needle" in d.chunks[0] for d in docs)
+
+
+def test_only_the_changed_issues_in_a_board_are_read(tmp_path):
+    rows = [_row(), _row(id="x-2"), _row(id="x-3")]
+    corpus, Board = _counting_corpus(tmp_path, rows)
+
+    asyncio.run(corpus.docs())
+    assert Board.calls == [["show", "x-1", "x-2", "x-3"]]
+    rows[1]["updated_at"] = "2026-12-02T00:01:00Z"
+    asyncio.run(corpus.docs())
+    assert Board.calls[-1] == ["show", "x-2"]
+
+
+def test_the_tracked_boards_announce_what_they_read(tmp_path):
+    """The corpus read is minutes long and publishes no counters of its own;
+    the pass tells status which board it is on so the wait is legible
+    (claunch-cfvwg.3)."""
+    rows = [_row()]
+    corpus, _ = _counting_corpus(tmp_path, rows)
+
+    class Progress:
+        boards_done = 0
+        boards_total = 0
+
+    progress = Progress()
+    asyncio.run(corpus.docs(progress))
+    assert progress.boards_total == 1 and progress.boards_done == 1
+    # A caller that passes no progress (the sample path) still builds.
+    assert asyncio.run(corpus.docs())
+
+
+def test_an_issue_that_left_the_listing_leaves_the_corpus(tmp_path):
+    rows = [_row(), _row(id="x-2")]
+    corpus, _ = _counting_corpus(tmp_path, rows)
+
+    docs = asyncio.run(corpus.docs())
+    assert sum("comment needle" in d.chunks[0] for d in docs) == 2
+    rows.pop(1)
+    docs = asyncio.run(corpus.docs())
+    assert sum("comment needle" in d.chunks[0] for d in docs) == 1
