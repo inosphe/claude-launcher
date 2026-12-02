@@ -800,7 +800,7 @@ def acquire(
                     info["judge"] = True
                 if not _pool_on():
                     info["pool"] = False
-                elif _ref_on():
+                elif _ref_on() and info.get("toplevel"):
                     # The commit a pool worker runs (claunch-i5bqz.19): HEAD
                     # of a clean tree, else a snapshot. Without it the
                     # request runs here.
