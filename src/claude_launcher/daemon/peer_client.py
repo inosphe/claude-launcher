@@ -13,8 +13,19 @@ from typing import Optional, Tuple
 from urllib.parse import quote
 
 
-def build_request(path: str, body: dict, *, host: str = "peer") -> bytes:
-    payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+def encode_body(body: dict) -> bytes:
+    """The request body's bytes, exactly as :func:`build_request` writes them.
+
+    Split out so a caller can run it on a worker thread: the peer sync's body
+    is about 1.8 MB for the 4,663-member ``claunch`` roster and encoding it on
+    the event loop stalled the daemon (claunch-q8gbz).
+    """
+    return json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
+def build_request_raw(path: str, payload: bytes, *, host: str = "peer") -> bytes:
+    """``build_request`` for a body that is already encoded with
+    :func:`encode_body` -- the bytes and headers are the same."""
     # The head must be ASCII, but ``host`` is a relay machine name and those
     # are free text; the peer routes on the bridge, never on this header.
     host = quote(host, safe="-._~:")
@@ -27,6 +38,10 @@ def build_request(path: str, body: dict, *, host: str = "peer") -> bytes:
         "\r\n"
     )
     return head.encode("ascii") + payload
+
+
+def build_request(path: str, body: dict, *, host: str = "peer") -> bytes:
+    return build_request_raw(path, encode_body(body), host=host)
 
 
 class PeerHttpError(Exception):

@@ -1475,8 +1475,7 @@ def _wire_federation(mesh_manager: MeshManager, uplink) -> None:
     from . import peer_client, relay_uplink
     from .mesh import PeerUnreachable
 
-    async def peer_call(machine: str, path: str, body: dict) -> dict:
-        raw = peer_client.build_request(path, body, host=machine)
+    async def post_raw(machine: str, path: str, raw: bytes) -> dict:
         try:
             resp = await uplink.peer_http(machine, raw)
         except relay_uplink.PeerError as exc:
@@ -1492,6 +1491,19 @@ def _wire_federation(mesh_manager: MeshManager, uplink) -> None:
             raise MeshError(f"peer {machine!r} rejected {path}: {detail}")
         return payload
 
+    async def peer_call(machine: str, path: str, body: dict) -> dict:
+        return await post_raw(
+            machine, path, peer_client.build_request(path, body, host=machine)
+        )
+
+    async def peer_call_encoded(machine: str, path: str, payload: bytes) -> dict:
+        """``peer_call`` for a body already encoded off the event loop
+        (``MeshManager._peer_post``, claunch-q8gbz): identical bytes and
+        headers, only the encoding's thread is different."""
+        return await post_raw(
+            machine, path, peer_client.build_request_raw(path, payload, host=machine)
+        )
+
     async def peer_stream(machine: str, path: str, body: dict):
         """The same request, answered by a response that is read live —
         the shadow terminal (``daemon/shadow.py``). Returns the open
@@ -1504,6 +1516,7 @@ def _wire_federation(mesh_manager: MeshManager, uplink) -> None:
 
     mesh_manager.machine = uplink.name
     mesh_manager.peer_transport = peer_call
+    mesh_manager.peer_transport_encoded = peer_call_encoded
     mesh_manager.peer_streamer = peer_stream
     mesh_manager.relay_connected = lambda: uplink.connected
     mesh_manager.relay_url_for = uplink.carrier_url

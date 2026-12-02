@@ -47,7 +47,7 @@ import yaml
 from .. import atomic, digests, projects, prompt_packs
 from . import (
     delivery_strategy, loops, mesh_defs, mesh_ops, mesh_policy, mesh_roles,
-    paths, wire,
+    paths, peer_client, wire,
 )
 from . import mesh_strategy
 from .mesh_index import MeshIndex
@@ -2203,6 +2203,11 @@ class MeshManager:
         #: async (machine, path, body) -> dict; raises PeerUnreachable on
         #: transport failure, MeshError on an application-level rejection.
         self.peer_transport: Optional[Callable] = None
+        #: async (machine, path, payload: bytes) -> dict: the same call with
+        #: the request body already encoded. The daemon sets it so a sync can
+        #: move its JSON encoding to a worker thread (claunch-q8gbz); None
+        #: falls back to peer_transport, which encodes inside the call.
+        self.peer_transport_encoded: Optional[Callable] = None
         #: async (machine, path, body) -> PeerBridge: the same authenticated
         #: request with a response read live (the shadow terminal,
         #: daemon/shadow.py); raises PeerUnreachable like peer_transport.
@@ -10639,6 +10644,24 @@ class MeshManager:
             if self._link_pos(mesh, machine) >= len(mesh.messages):
                 return True
 
+    async def _peer_post(self, machine: str, path: str, body: dict) -> dict:
+        """POST one peer call, encoding the body off the event loop.
+
+        The encoding is the part that scales with the mesh (about 1.8 MB for
+        the 4,663-member ``claunch`` roster) and it used to run inside the
+        transport, on the loop, once per guest per sync -- tens of ms of
+        every peer's polling held a whole daemon (claunch-q8gbz). With
+        ``peer_transport_encoded`` set, the bytes are produced on a worker
+        thread and the transport only writes them. Without it -- most of the
+        suite, and a manager wired before this existed -- the dict goes
+        through ``peer_transport`` exactly as before.
+        """
+        encoded = self.peer_transport_encoded
+        if encoded is None:
+            return await self.peer_transport(machine, path, body)
+        payload = await asyncio.to_thread(peer_client.encode_body, body)
+        return await encoded(machine, path, payload)
+
     async def _sync_guest_once(
         self, mesh: Mesh, machine: str, guest: dict, status: dict, *,
         first: bool,
@@ -10671,47 +10694,48 @@ class MeshManager:
         if (not msgs and not nudges and not roster_due and not report_due
                 and not roles_due):
             return "done"  # already in step
+        body = {
+            "mesh": mesh.wire_name,
+            "machine": self.machine,
+            "token": guest["token_out"],
+            "base": cursor,
+            "messages": msgs,
+            "members": [m.to_dict() for m in mesh.members.values()],
+            "policy": mesh.policy,
+            "nudges": nudges,
+            # phase 7: rank order + the peer-to-peer edges we broker
+            # for this machine, so the graph converges everywhere.
+            "peers": list(mesh.peers),
+            "epoch": mesh.authority_epoch,
+            "links": self._link_grants_for(mesh, machine),
+            # State of every edge, including ones this peer is not an
+            # endpoint of, so its diagram shows the same graph as ours.
+            "edges": dict(mesh.edges),
+            # The member graph's strategy rides the same sync for the
+            # same reason, and for one more: a guest resolves
+            # recipients locally before forwarding, so it has to know
+            # the cuts or it would accept a send the authority then
+            # refuses. A strategy is its rule plus the exceptions, a
+            # few KB where the old pair table was 22 MB.
+            "link_strategy": mesh.link_strategy.to_dict(),
+            # Who spawned whom, in handles. Relayed rather than
+            # discovered: only the daemon hosting a session can see
+            # its parent, so this is the one path by which a guest
+            # learns the shape of another guest's team.
+            "lineage": self._lineage_map(mesh),
+            # Only when this peer is behind (see roles_due). Sent as
+            # {doc, version} so a null doc — the mesh going back to the
+            # packaged vocabulary — is distinguishable from "omitted".
+            **({"roles": {"doc": mesh.roles_doc,
+                          "version": mesh.roles_version}}
+               if roles_due else {}),
+        }
+        # The body is composed here, on the loop: ``Member.to_dict`` reads
+        # objects other handlers mutate in place (role, wired, machine), so a
+        # worker building that list would race them. Its JSON encoding -- the
+        # 1.8 MB that dominates this call -- runs off the loop (claunch-q8gbz).
         try:
-            resp = await self.peer_transport(
-                machine,
-                "/peer/mesh/sync",
-                {
-                    "mesh": mesh.wire_name,
-                    "machine": self.machine,
-                    "token": guest["token_out"],
-                    "base": cursor,
-                    "messages": msgs,
-                    "members": [m.to_dict() for m in mesh.members.values()],
-                    "policy": mesh.policy,
-                    "nudges": nudges,
-                    # phase 7: rank order + the peer-to-peer edges we broker
-                    # for this machine, so the graph converges everywhere.
-                    "peers": list(mesh.peers),
-                    "epoch": mesh.authority_epoch,
-                    "links": self._link_grants_for(mesh, machine),
-                    # State of every edge, including ones this peer is not an
-                    # endpoint of, so its diagram shows the same graph as ours.
-                    "edges": dict(mesh.edges),
-                    # The member graph's strategy rides the same sync for the
-                    # same reason, and for one more: a guest resolves
-                    # recipients locally before forwarding, so it has to know
-                    # the cuts or it would accept a send the authority then
-                    # refuses. A strategy is its rule plus the exceptions, a
-                    # few KB where the old pair table was 22 MB.
-                    "link_strategy": mesh.link_strategy.to_dict(),
-                    # Who spawned whom, in handles. Relayed rather than
-                    # discovered: only the daemon hosting a session can see
-                    # its parent, so this is the one path by which a guest
-                    # learns the shape of another guest's team.
-                    "lineage": self._lineage_map(mesh),
-                    # Only when this peer is behind (see roles_due). Sent as
-                    # {doc, version} so a null doc — the mesh going back to the
-                    # packaged vocabulary — is distinguishable from "omitted".
-                    **({"roles": {"doc": mesh.roles_doc,
-                                  "version": mesh.roles_version}}
-                       if roles_due else {}),
-                },
-            )
+            resp = await self._peer_post(machine, "/peer/mesh/sync", body)
         except Exception as exc:  # noqa: BLE001 — queue and retry with backoff
             if nudges:
                 mesh.pending_nudges[machine] = (
