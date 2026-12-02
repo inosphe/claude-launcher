@@ -88,7 +88,14 @@ def test_coordinator_prompts_point_at_the_rule():
 AXES = ("risk", "exploration", "refactor")
 LEVELS = ("conservative", "standard", "aggressive")
 CLASSES = ("obvious", "judgment")
-RULINGS = ("agreed", "asked to revise", "excluded")
+# strings sent by daemon/plan_api.py (claunch-sq0g4.1, 704732e40)
+RULINGS = (
+    "[claunch plan] The user agreed to your plan's invariant",
+    "[claunch plan] The user asked you to REVISE your plan's invariant",
+    "[claunch plan] The user EXCLUDED your plan's invariant",
+    '[claunch plan] The user CHANGED your plan\'s stance <축>: "a" -> "b"',
+    '[claunch plan] The user confirmed your plan\'s stance <축>: "x".',
+)
 
 
 def _worker():
@@ -182,3 +189,12 @@ def test_child_spawn_task_points_at_the_agreement_comment():
     doc = yaml.safe_load((V2 / "improv-child-spawn-v2.yaml").read_text(encoding="utf-8"))
     prompt = doc["procedures"]["child-spawn"]["nodes"]["spawn"]["prompt"] if "procedures" in doc else doc["nodes"]["spawn"]["prompt"]
     assert "PLAN AGREED" in prompt
+
+
+def test_handover_includes_adopted_obvious_items():
+    coord = yaml.safe_load((V2 / "improv-coordinator-v2.yaml").read_text(encoding="utf-8"))
+    plan = coord["rules"]["coordinator-plan"]["text"]
+    assign = coord["procedures"]["coordinate-issue"]["nodes"]["assign"]["prompt"]
+    for text in (plan, assign):
+        assert "채택된 자명" in text and "동의한 항목" in text
+        assert "사용자가 판정(동의)한 항목만" not in text

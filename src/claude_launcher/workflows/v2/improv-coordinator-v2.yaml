@@ -133,8 +133,8 @@ rules:
       · 판단 필요 항목은 사용자가 판정할 때까지 대기이고, 이 런에는 plan-wait가 없으므로
         `[claunch plan]` 블록이 사건이다. 그 항목에 의존하는 일감의 assign만 판정 뒤로
         미루고 다른 일감은 계속한다.
-      · 자식에게는 합의한 값만 넘긴다. 판정 전(`pending`·`revision_requested`) 항목과
-        제외된 항목은 넘기지 않는다. 일감에 해당하는 몫만 고른다(맥락 최소화). 전달은
+      · 자식에게는 채택된 자명(`obvious`) 항목과 사용자가 동의한 항목, 수준을 넘긴다.
+        판정 전(`pending`·`revision_requested`) 항목과 제외된 항목은 넘기지 않는다. 일감에 해당하는 몫만 고른다(맥락 최소화). 전달은
         그 일감 이슈의 코멘트이고 형식은 assign 작업이 정한다(`PLAN AGREED:`).
       · 사용자가 항목을 판정하거나 수준을 바꾼 블록이 오면 영향받는 일감의 담당자에게
         이슈 코멘트(`PLAN AGREED:` 갱신)와 재지시로 알린다.
@@ -271,8 +271,8 @@ procedures:
           남긴다: 첫 줄 `PLAN AGREED: <조율 세션> @ <plan revision>`, 이어 불변식마다
           `invariant <obvious|judgment> — <문장> (<근거 한 줄>)`, 축마다
           `stance <risk|exploration|refactor>=<conservative|standard|aggressive> — <근거>`.
-          사용자가 판정(동의)한 항목만 싣고, 판정 전(`pending`·`revision_requested`)·제외된
-          항목은 싣지 않는다. 그 일감에 의존하는 judgment 항목이 판정 전이면 이 일감의
+          채택된 자명 항목과 사용자가 동의한 항목을 싣고, 판정 전(`pending`·
+          `revision_requested`)·제외된 항목은 싣지 않는다. 그 일감에 의존하는 judgment 항목이 판정 전이면 이 일감의
           assign을 판정 뒤로 미루고 그 사실을 이슈에 적는다. 자식은 이 항목을 obvious로
           자기 plan에 옮기고 수준을 기본값으로 삼는다(improv-worker-v2의 규칙 plan-stance).
           합의값이 없으면 이 단계를 건너뛰고 그 사실을 보고하지 않는다. 재사용이면 같은
