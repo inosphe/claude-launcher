@@ -183,10 +183,26 @@ nodes:
       생성 이슈 정산이 self/spawn/pool로 가른다. 위임을 일찍 정하는 이유는
       병렬 시간이고, 직접 처리를 늦게 정하는 이유는 그것이 다음 회차의
       일이기 때문이다.
+      **이 작업에서 직접 spawn하지 않는다(claunch-day9l).** 위 넷이 참이고
+      이 작업이 직접 위임할 자리라면 sub procedure `improv-child-spawn-v2`가
+      세운다: `flow_call`(procedure: `improv-child-spawn-v2`, with: {board:
+      "<저장소 루트의 정규 경로>", issue: <id>, difficulty: <design|hard|easy>,
+      relation: <아래에서 정한 관계>, slot_owner: "improv-worker-v2", stack:
+      <stacked면 "<내 세션>-stack", independent면 "">})를 부르고
+      `calls[].scope`로 callee의 작업을 직접 진행한다. 난이도는 이슈 규격을 보고
+      셋 중 하나 고르고 근거를 한 줄 남긴다 — slot `improv-worker-v2/<난이도>`가
+      자식의 profile·모델을 정한다(docs/cflow-v2.md 10g). stacked 자식이면
+      먼저 아래의 stack side 런을 세운다(스택 브랜치가 있어야 `stack`을 줄 수
+      있다). 돌아온 값의 `owner`가 위임한 자식이다. fail이면 이슈를 wrapup의
+      생성 이슈 정산으로 넘긴다(self/pool). 범위 밖 발견은 `found-issue` 그룹
+      멤버가 가르고 멤버의 `found-handoff`가 넘긴다 — 그 경로는 이 절차를
+      부르지 않는다(멤버는 quick-fork 사본이다 — 사본이 세운 자식의 부모 문제는
+      improv-child-spawn-v2의 description, th-630137). 이 절차는 위 넷을 **이
+      작업이** 판정해 직접 넘기는 자리다.
 
       ── 자식의 관계: stacked / independent (claunch-yq80p.9) ──
-      자식 워커를 spawn할 때 관계를 정해 그 자식 런의 시작 입력으로 준다:
-      spawn의 `workflow: improv-worker-v2`, `cflow_inputs: {relation: <관계>}`.
+      하위 워커를 세울 때 관계를 정해 절차 호출의 `relation`로 넘긴다 — 절차가
+        그 값을 자식 런의 시작 입력으로 싣는다(`cflow_inputs: {relation: <관계>}`).
       관계를 빼면 그 런이 목표 수립에서 스스로 판단한다(기본 independent) —
       내 판단을 남기려면 값을 싣는다. 값이 없으면 체크아웃은 트렁크에서 잘리고
       (spawn.stack_base는 `relation: stacked`일 때만 부모 브랜치를 base로 삼는다,
@@ -230,15 +246,19 @@ nodes:
       보고에 따로 실을 값은 없다. 자식 spawn의 세부(기준 브랜치, task의 세 줄,
       rebase_onto, 넘겨받은 자식의 재정렬)는 stack 런의 open이 적고, 자식의
       요청 심사·착지는 그 런의 standby·land가 한다 — 그 런의 flow_* 호출에는
-      `side: stack`을 준다. 두 런이 만나는 자리는 신호 log다: 이 런의
+      `side: stack`을 준다. 새 stacked 자식의 **spawn 자체**는 위 위임 절의
+      sub procedure `improv-child-spawn-v2`가 한다(`stack: "<내 세션>-stack"`을
+      주면 절차가 `rebase_onto`와 기준 세 줄 task를 함께 실는다, claunch-day9l). 두 런이 만나는 자리는 신호 log다: 이 런의
       stack-cut이 컷을 요청하고(signals에 cut-wanted), cut-wait가 stack 런의 컷
       (side:stack:signals의 cut)을 기다려 stack-merge가 스택 브랜치를 --no-ff로
       한 번 머지하며, integration-request와 착지 확인이 제출(frozen)과
       착지(landed)를 알린다. 신호는 엔진이 쓴다 — 손으로 쓰지 않는다.
       자식의 태스크에 반드시 적는 세 줄: **기준 브랜치 = `<내 세션>-stack`
       @ <tip>, 통합 대상 = 그 브랜치(master도 내 회차 브랜치도 아님),
-      완료 보고·착지 요청 수신자 = 나**. 스폰은 `worktree: <내 세션>-
-      <요지>`와 `rebase_onto: <내 세션>-stack`으로 스택 위에 자른다.
+      완료 보고·착지 요청 수신자 = 나**. 새 stacked 자식은 위 절차가 스택
+      위에서 자르고 그 세 줄을 태스크에 적는다(claunch-day9l — 절차에
+      `stack: "<내 세션>-stack"`을 준다; 세부는 절차의 spawn 노드가 정본이다).
+      넘겨받은 자식(reparent)의 재정렬은 여전히 stack 런의 open이 한다.
       이 회차의 목표가 자식 스택뿐이면(위임 전용 회차 — mesh-delegate로 선
       워커의 첫 회차) 기능 커밋 0건이 정상이다: 스택을 세우고 자식을
       넘겨받은 것이 이 회차의 작업이고, 착지분은 stack-merge의 컷 머지다.
@@ -264,6 +284,10 @@ nodes:
       발견이 있었다면 그 이슈 id, 위임한 자식이 있으면 그 세션·이슈 id(승인
       대기가 길어지면 `pending <요청 id>`, spawn-pending)가 보고에 있다.
     rules: [spawn-pending]
+    # 발견 즉시 위임이 새 하위 워커를 세울 때 부르는 sub procedure(claunch-day9l).
+    # fork_calls를 두지 않는다 — 절차에 forkable이 없고(이 절차가 세운 자식의
+    # 부모는 부르는 세션이어야 한다), 호출은 inline으로 진행한다.
+    calls: [improv-child-spawn-v2]
     returns:
       ok: {files: list, summary: str, tried: list, found: "list?", delegated: "list?",
            stack_open: "bool?"}

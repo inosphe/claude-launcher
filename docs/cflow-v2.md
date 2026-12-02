@@ -6047,7 +6047,14 @@ profile을 설정 페이지에서 정하고 런 시작 입력으로 덮을 수 �
 |---|---|---|---|
 | `improv-worker-v2/delegate` | `route-delegate` → `delegate-work` 위임 fork | `delegate_route` | `ds4@small` |
 | `improv-worker-v2/reviewer` | `reviewer-ensure`의 자식 리뷰어 | `reviewer_route` | 워커의 profile `@large` |
+| `improv-worker-v2/design` | 워커가 세우는 하위 워커 — 정말 어려운 설계·Decision 일감(10g, claunch-day9l) | 없음 | 워커의 profile `@large` |
+| `improv-worker-v2/hard` | 워커가 세우는 하위 워커 — 다소 어려운 과제(10g, claunch-day9l) | 없음 | 워커의 profile `@medium` |
+| `improv-worker-v2/easy` | 워커가 세우는 하위 워커 — 쉬운 과제(10g, claunch-day9l) | 없음 | 워커의 profile `@small` |
 | `improv-leader-v2/sweep-watch` | 지연 스윕의 작업 감시 세션(`daemon/delayed_sweep.watch_route`) | 없음 | 리더의 profile |
+
+`improv-worker-v2`의 `design`·`hard`·`easy`는 `improv-coordinator-v2`의 같은 이름 slot과 id가
+다르다(`<workflow>/<slot>`의 앞부분이 다르다). 설정 페이지 Routing slots에는 두 벌이 따로
+보이고 따로 저장된다 — 조율자가 세우는 멤버 워커와 워커가 세우는 하위 워커는 다른 자리다.
 
 `improv-worker-v2/report`(회차 보고서의 session 자식, claunch-h6qjq)는 claunch-1uvx5.6에서
 없어졌다. 회차 보고서는 forkable procedure `improv-round-report-v2`를 엔진이 `invoke`로
@@ -6117,51 +6124,87 @@ routing_slots:
   있으면 그 설정을 두고 옛 키만 지운다. 값은 검증 없이 옮기므로, 없어진 profile은
   카드의 preview 오류로 보인다.
 
-## 10g. 난이도별 자식 생성 — improv-coordinator-v2 (claunch-az237.17)
+## 10g. 난이도별 자식 생성 — improv-coordinator-v2·improv-worker-v2 (claunch-az237.17, claunch-day9l)
 
-조율자가 멤버 일감에 자식 워커를 세우는 자리가 셋으로 갈린다. 일감마다 조율자가
-난이도를 고르고, 그 이름의 slot이 자식의 profile·모델을 정한다. 세 slot은 10f의
-선언·설정·API를 그대로 쓰므로 설정 페이지 Routing slots에 추가 UI 없이 나타난다.
+자식 워커를 세우는 자리가 셋으로 갈린다. 일감마다 부르는 쪽이 난이도를 고르고, 그
+이름의 slot이 자식의 profile·모델을 정한다. 세 slot은 10f의 선언·설정·API를 그대로
+쓰므로 설정 페이지 Routing slots에 추가 UI 없이 나타난다. 절차 `improv-child-spawn-v2`
+하나가 조율자와 워커 둘 다가 쓴다 — 어느 워크플로의 slot인지는 `slot_owner`
+파라미터가 정한다.
 
 | slot | 뜻 | 내장 기본값 |
 |---|---|---|
 | `improv-coordinator-v2/design` | 정말 어려운 설계·Decision 과제 | 조율자의 profile `@large` |
 | `improv-coordinator-v2/hard` | 다소 어려운 과제 | 조율자의 profile `@medium` |
 | `improv-coordinator-v2/easy` | 쉬운 과제 | 조율자의 profile `@small` |
+| `improv-worker-v2/design` | 정말 어려운 설계·Decision 과제 | 워커의 profile `@large` |
+| `improv-worker-v2/hard` | 다소 어려운 과제 | 워커의 profile `@medium` |
+| `improv-worker-v2/easy` | 쉬운 과제 | 워커의 profile `@small` |
 
-- 선언은 `improv-coordinator-v2.yaml`의 `routing_slots:`다. 시작 입력은 두지 않는다 —
-  어느 slot을 쓸지는 런 시작 입력이 아니라 일감마다의 난이도 판정이 정한다.
+- 선언은 각 워크플로 yaml의 `routing_slots:`다(`improv-coordinator-v2.yaml`,
+  `improv-worker-v2.yaml`). 시작 입력은 두지 않는다 — 어느 slot을 쓸지는 런 시작
+  입력이 아니라 일감마다의 난이도 판정이 정한다. 두 워크플로의 같은 이름 slot은 id가
+  다르므로 설정 값이 공유되지 않는다.
 - 자식 생성은 sub procedure **`improv-child-spawn-v2`**(`kind: procedure`) 하나에 있다.
   `forkable`은 두지 않는다 — 이 절차가 세운 자식의 부모는 부르는 세션이어야 하고,
   quick-fork 사본이 부르면 자식의 부모가 사본이 되어 callee가 끝날 때 자식의 게이트
-  (parent-plan-accept·end-decision·peer-review)가 조율자에게 오지 않는다. 그래서 부르는
-  쪽(`assign`)도 `fork_calls`를 두지 않고 inline으로 진행한다. `coordinate-issue`의
-  `assign` 작업은 판단만 한다:
-  재사용/신규, 난이도(design|hard|easy), relation(independent|stacked). 새 자식이면
-  `flow_call {board, issue, difficulty, relation}`로 procedure를 부르고 그 `owner`·
-  `evidence`를 자기 보고로 옮긴다. spawn 지시 산문은 `assign`에 두지 않는다.
+  (parent-plan-accept·end-decision·peer-review)가 부모에게 오지 않는다. 그래서 부르는
+  쪽도 `fork_calls`를 두지 않고 inline으로 진행한다. spawn 지시 산문은 부르는 노드에
+  두지 않는다.
+- procedure의 파라미터: `board`·`issue`·`difficulty`·`relation`(필수)와
+  `slot_owner`(기본 `improv-coordinator-v2`)·`stack`(기본 `""`).
+  - `slot_owner` — 난이도 slot을 소유한 워크플로. resolve는 `<slot_owner>/<difficulty>`로
+    부른다. 값을 넘기지 않는 호출자(조율자·picker의 `assign`)는 조율자 slot을 쓴다.
+  - `stack` — 워커가 stacked 하위 워커를 세울 때만 주는 스택 브랜치 이름. 비어 있으면
+    independent 자식(체크아웃이 트렁크에서 잘리고 착지 요청이 리더 착지 큐로 간다).
+    주면 spawn에 `rebase_onto: <stack>`을 실어 스택 위에서 자르고, task에 기준 브랜치
+    세 줄(기준 브랜치 `@ <tip>`, 통합 대상, 완료 보고·착지 요청 수신자 = 나)을 적는다.
 - procedure의 노드 둘:
-  - `route` — `claunch route-slot resolve improv-coordinator-v2/<난이도> --json`을
-    실행해 `selector`(profile)·`model`·`source`·`skipped`를 보고한다. 값은 프롬프트가
+  - `route` — `claunch route-slot resolve <slot_owner>/<난이도> --json`을 실행해
+    `selector`(profile)·`model`·`source`·`skipped`를 보고한다. 값은 프롬프트가
     `${data.child_route.*}`로 다음 노드에 넘기므로 에이전트가 모델 이름을 기억해
     붙이지 않는다.
   - `spawn` — 그 값으로 MCP `spawn`을 부르고(`profile`·`model`, `workflow:
-    improv-worker-v2`, `role: worker`, `cflow_inputs: {issue, relation}`,
-    세션 접두사 worktree), ASSIGN 코멘트에 `난이도 → slot → profile·model →
-    relation → 근거`를 남기고, `[claunch spawn-request <id>]` 승인 대기와 착지 간선
-    확인을 마친다.
+    improv-worker-v2`, `role: worker`, `cflow_inputs: {issue, relation}`, `stack`이
+    있으면 `rebase_onto`와 기준 세 줄 task, 세션 접두사 worktree), ASSIGN 코멘트에
+    `난이도 → slot(<slot_owner>/<난이도>) → profile·model → relation → 근거`를
+    남기고, `[claunch spawn-request <id>]` 승인 대기와 착지 간선 확인을 마친다.
+- 부르는 쪽:
+  - **improv-coordinator-v2** — `coordinate-issue`의 `assign` 작업은 판단만 한다:
+    재사용/신규, 난이도(design|hard|easy), relation(independent|stacked). 새 자식이면
+    `flow_call {board, issue, difficulty, relation}`로 procedure를 부르고(`slot_owner`
+    생략 → 조율자 slot) 그 `owner`·`evidence`를 자기 보고로 옮긴다.
+    `improv-coordinator-picker-v2`의 `assign`도 같다.
+  - **improv-worker-v2** (claunch-day9l) — 워커가 하위 워커를 세우는 두 지점이 같은
+    procedure를 `slot_owner: improv-worker-v2`로 부른다.
+    1. `improv-work-v2`의 `implement` — 회차 도중 네 조건(브랜치·영역 불겹침, 규격
+       확정, 컨텍스트 불필요, 착지 전 완료 크기)을 만족하는 위임. 관계는 그 노드의
+       기준대로 정하고(아직 master에 없는 코드가 필요하면 stacked), stacked면
+       `stack: "<세션>-stack"`을 함께 준다(stack side 런을 먼저 세운 뒤).
+    2. `improv-worker-v2`의 `wrapup` — 생성 이슈 정산의 **spawn** 갈래에서 살아 있는
+       자식에게 넘길 수 없고 위임 조건을 만족하는 이슈. `relation: independent`.
+    두 노드 모두 `calls: [improv-child-spawn-v2]`이고 `fork_calls`는 두지 않는다.
+    돌아온 `owner`를 자식으로 쓰고, fail이면 그 이슈는 wrapup의 self/pool 갈래로 간다.
+    난이도는 호출하는 쪽이 이슈 규격을 보고 셋 중 하나 고르고 근거를 한 줄 남긴다.
 - 해석 실패(종료 1·2, 명령 없음)의 처리: **profile은 빼고 model은 그 난이도의 기본
   등급**(design=large, hard=medium, easy=small)으로 세운다. model을 비운 spawn은
   데몬이 사람 승인 대기로 보내고 무응답이면 취소하므로(`daemon/spawn_gate.expire`가
   `permission_reason`이 있으면 `EXPIRED`로 끝낸다) 비우는 것이 곧 실패다. 이슈에는
-  `ROUTED: improv-coordinator-v2/<난이도> 해석 실패 → 기본 등급 <tier>: <이유>`를
+  `ROUTED: <slot_owner>/<난이도> 해석 실패 → 기본 등급 <tier>: <이유>`를
   남긴다. 같은 태도가 10c의 `route-delegate`(해석 실패 → direct)에 이미 있다.
 - 모델 등급: `daemon/api._spawn_model_permission`은 `small`·`medium`·`large`를 명시
   프리셋으로 승인 없이 통과시킨다. MCP `spawn` 도구 설명·`spawn.model_rule`·
   `spawn_gate.model_retry_hint`·설치되는 메시 스킬·`child-agents` 팩의 예시도 세 등급을
   모두 말한다(claunch-az237.17.1).
-- 재사용 경로(살아 있는 자식의 end-decision·release-decision에 new-task로 답하는 것)는
-  바뀌지 않는다: `assign`이 `relation:` 줄을 답에 넣을 뿐 profile은 바꾸지 않는다.
+- 재사용 경로는 바뀌지 않는다. 조율자 쪽에서는 살아 있는 자식의 end-decision·
+  release-decision에 new-task로 답하는 것(`assign`이 `relation:` 줄을 답에 넣을 뿐
+  profile은 바꾸지 않는다), 워커 쪽에서는 wrapup 정산의 **spawn** 갈래가 살아 있는
+  자식에게 `--assignee`로 넘기는 것이다. 둘 다 procedure를 부르지 않는다.
+- 워커가 이 procedure를 부르지 않는 자리 둘: `route-delegate`의 fork 위임
+  (10c — `oneshot-job-v2`를 도는 fork 자식, `improv-worker-v2/delegate` slot)과
+  `reviewer-ensure`의 자식 리뷰어(10b — role reviewer). `found-issue`의
+  `found-handoff`(범위 밖 발견을 quick-fork 멤버가 넘기는 경로)도 그대로다 — 멤버는
+  quick-fork 사본이라 위의 부모 문제에 해당한다.
 
 ## 11. 단계
 

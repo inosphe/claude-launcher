@@ -2,15 +2,21 @@ cflow: 2
 name: improv-child-spawn-v2
 kind: procedure
 description: >-
-  improv-coordinator-v2가 멤버 일감에 자식 워커 세션을 세우는 절차(claunch-az237.17).
-  난이도 파라미터(design|hard|easy)가 고르는 라우팅 slot을
-  `claunch route-slot resolve`로 해석해 그 profile·model로 MCP spawn을 부르고,
-  spawn-request 승인 대기와 착지 간선까지 마친 뒤 세션 이름을 돌려준다.
-  자식 재사용 판정·난이도·관계는 부르는 쪽(coordinate-issue의 assign)이 정한다.
+  자식 워커 세션을 세우는 절차(claunch-az237.17). improv-coordinator-v2가 멤버
+  일감에 세울 때와 improv-worker-v2(work·wrapup)가 하위 워커를 세울 때
+  (claunch-day9l) 같은 절차를 쓴다. 난이도 파라미터(design|hard|easy)가 고르는
+  라우팅 slot을 `claunch route-slot resolve`로 해석해 그 profile·model로 MCP spawn을
+  부르고, spawn-request 승인 대기와 착지 간선까지 마친 뒤 세션 이름을 돌려준다.
+  slot의 소유자는 `slot_owner` 파라미터다 — 비우면 improv-coordinator-v2(조율자의
+  design·hard·easy), improv-worker-v2를 주면 그 워크플로가 자기 이름으로 선언한
+  같은 이름의 slot이다(claunch-day9l). 두 워크플로의 slot은 id가 다르므로
+  설정 페이지에서 따로 고른다.
+  자식 재사용 판정·난이도·관계는 부르는 쪽이 정한다(조율자는 coordinate-issue의
+  assign, 워커는 work의 implement와 wrapup의 생성 이슈 정산).
   `forkable`을 두지 않는다: 이 절차가 세우는 자식의 부모는 부르는 세션이어야
   한다. quick-fork 사본이 부르면 그 자식의 부모가 사본이 되어, callee가 끝날 때
-  사본과 함께 사라지고 멤버 워커의 parent-plan-accept·end-decision·peer-review가
-  조율자에게 오지 않는다(리뷰 지적, th-630137). 그래서 호출은 언제나 inline이다.
+  사본과 함께 사라지고 자식의 parent-plan-accept·end-decision·peer-review가
+  부모에게 오지 않는다(리뷰 지적, th-630137). 그래서 호출은 언제나 inline이다.
 params:
   board:
     type: str
@@ -24,16 +30,32 @@ params:
     type: str
     required: true
     description: >-
-      조율자가 고른 난이도. design(정말 어려운 설계·Decision) | hard(다소 어려운 과제) |
-      easy(쉬운 과제). improv-coordinator-v2의 routing_slots에서 같은 이름의 slot을 고른다
+      부르는 쪽이 고른 난이도. design(정말 어려운 설계·Decision) | hard(다소 어려운 과제) |
+      easy(쉬운 과제). slot_owner의 routing_slots에서 같은 이름의 slot을 고른다
   relation:
     type: str
     required: true
     description: >-
       자식 런의 시작 입력 relation. independent(기준 master, 리더에게 착지) |
-      stacked(기준 부모의 스택 브랜치, 부모에게 착지). 부르는 쪽
-      (improv-coordinator-v2의 assign)이 일감 성격을 보고 해석해 넘긴다 —
-      자식 런은 이 값을 받으면 목표 수립에서 다시 판단하지 않는다
+      stacked(기준 부모의 스택 브랜치, 부모에게 착지). 부르는 쪽이 일감 성격을
+      보고 해석해 넘긴다 — 자식 런은 이 값을 받으면 목표 수립에서 다시 판단하지
+      않는다
+  slot_owner:
+    type: str
+    default: improv-coordinator-v2
+    description: >-
+      난이도 slot을 소유한 워크플로 이름. improv-coordinator-v2(기본값 — 조율자의
+      design·hard·easy) | improv-worker-v2(워커가 자기 이름으로 선언한 design·hard·easy,
+      claunch-day9l). resolve는 `<slot_owner>/<difficulty>`로 부른다
+  stack:
+    type: str
+    default: ""
+    description: >-
+      워커가 stacked 자식을 세울 때만 주는 스택 브랜치 이름(`<세션>-stack`). 비우면
+      independent 자식이다(체크아웃이 트렁크에서 잘리고 착지 요청이 리더 착지
+      큐로 간다). 주면 spawn에 `rebase_onto: <stack>`을 실어 스택 위에서 자르고,
+      task에 기준 브랜치 세 줄(기준 브랜치 @ <tip>, 통합 대상, 완료 보고·착지 요청
+      수신자 = 나)을 적는다. relation이 stacked일 때만 뜻이 있다
 
 returns:
   ok: {owner: str, evidence: str, slot: "str?", profile: "str?", model: "str?",
@@ -47,13 +69,13 @@ nodes:
   route:
     title: 난이도 slot 해석
     prompt: |
-      이 런은 improv-coordinator-v2의 assign 작업이 부른 자식 생성 sub procedure다
-      (claunch-az237.17). 일감은 ${params.board}의 ${params.issue}, 난이도는
-      「${params.difficulty}」다.
+      이 런은 자식 생성 sub procedure다(claunch-az237.17). 일감은
+      ${params.board}의 ${params.issue}, 난이도는 「${params.difficulty}」, slot 소유자는
+      「${params.slot_owner}」다.
 
       라우팅 slot을 해석한다. 값을 직접 고르지 않고 이 명령의 답을 쓴다:
 
-          claunch route-slot resolve improv-coordinator-v2/${params.difficulty} --json
+          claunch route-slot resolve ${params.slot_owner}/${params.difficulty} --json
 
       · 종료 코드 0 — JSON의 `selector`(profile[:harness])가 profile, `model`이
         model이다. `selector`가 비면 profile은 넘기지 않는다(이 세션의 profile을
@@ -81,7 +103,10 @@ nodes:
     title: 자식 세션 생성
     prompt: |
       앞 작업이 해석한 라우팅 값으로 자식 워커를 세운다. 일감은 ${params.board}의
-      ${params.issue}, 난이도 「${params.difficulty}」, 관계 「${params.relation}」이다.
+      ${params.issue}, 난이도 「${params.difficulty}」, 관계 「${params.relation}」,
+      slot 소유자 「${params.slot_owner}」이다. 스택 브랜치는
+      「${params.stack}」(비었으면 independent 자식 — 착지 요청이 리더 착지 큐로
+      간다).
 
       라우팅 해석 결과: slot 「${data.child_route.slot}」, profile
       「${data.child_route.profile}」, model 「${data.child_route.model}」,
@@ -107,11 +132,20 @@ nodes:
            라우팅 해석이 실패했으면(failed=true) profile 없이 model만 넘긴다.
          · `worktree`: 이 세션 이름을 접두사로 둔 요지를 준다 — 같은 워크트리를 두
            세션이 쓰지 않는다. 세션 이름은 주지 않는다(자식이 정한다).
+         · 스택 브랜치 「${params.stack}」이 비었으면 independent 자식이다 — 이
+           항은 여기서 끝. 비었지 않으면 stacked 자식이다: `rebase_onto:
+           ${params.stack}`을 더해 스택 위에서 자르고, task에 이 세 줄을
+           **반드시** 적는다 — **기준 브랜치 = ${params.stack} @ <스택 tip 전체
+           SHA>(`git rev-parse ${params.stack}`), 통합 대상 = 그 브랜치(master도
+           부모의 회차 브랜치도 아님), 완료 보고·착지 요청 수신자 = 나**. 스택
+           브랜치가 원격에 있으면(`git ls-remote <원격> refs/heads/${params.stack}`)
+           기준 줄 끝에 `@ <원격>/${params.stack}` 꼬리를 붙인다 — 자식은 그 꼬리가
+           있을 때만 스택 브랜치로 PR을 연다.
       3. ASSIGN 기록 — ${params.board}의 ${params.issue}에 한 코멘트로 남긴다:
          `ASSIGN: <세션 이름> — 난이도 <design|hard|easy> → slot
-         improv-coordinator-v2/<난이도> (source <출처>, profile <…>, model <…>)
+         ${params.slot_owner}/<난이도> (source <출처>, profile <…>, model <…>)
          — relation <관계> — 근거: <한 줄>`. 라우팅 해석이 실패했으면
-         `ROUTED: improv-coordinator-v2/${params.difficulty} 해석 실패 → 기본 등급 <tier>: <이유>`를
+         `ROUTED: ${params.slot_owner}/${params.difficulty} 해석 실패 → 기본 등급 <tier>: <이유>`를
          같은 코멘트에 함께 적는다. 이 줄이 나중에 「왜 이 등급으로 섰는가」의 근거다.
       4. 자식 spawn은 승인 대기로 돌아온다 (claunch-iw5i8.16) — role이 worker면
          spawn은 사람 승인 카드를 거치고 응답이 `pending`과 요청 id로 온다. 세션
@@ -131,8 +165,10 @@ nodes:
          사용자에게 알린다(단발성 확인은 thread_ask). 자식은 land 직전에
          `claunch gate landing-target --connect`로 한 번 더 잇는다 — 그래도 없으면
          자식 런이 착지 대상 없음 질문(landing-target-choice)에 선다. 그 질문의
-         merge-by-agent는 이 조율자(부모)가 답할 수 있다. 간선을 열었으면 retry는
-         사람의 답이다.
+         merge-by-agent는 이 세션(자식의 부모 — 조율자이거나 하위 워커를 둔
+         워커)이 답할 수 있다. 간선을 열었으면 retry는 사람의 답이다. stacked
+         자식이면 수신자는 이 세션이고 간선은 자식과 부모가 연결된 채 태어나므로
+         이미 있다 — `owner`가 이 세션인지 확인하는 것으로 충분하다.
       6. 보고 — owner는 세션 이름, evidence는 ASSIGN 코멘트의 첫 줄(난이도·slot·
          profile·model·관계)이다. slot·profile·model·reused·route_failed도 함께 낸다.
     done_when: |

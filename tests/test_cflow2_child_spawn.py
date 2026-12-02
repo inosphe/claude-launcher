@@ -1,5 +1,6 @@
 """improv-coordinator-v2's difficulty routing slots and its child-spawn procedure
-(claunch-az237.17).
+(claunch-az237.17), and improv-worker-v2's use of the same procedure
+(claunch-day9l).
 
 The coordinator declares three routing slots -- design, hard, easy -- and the
 child a member issue gets is created by one sub procedure,
@@ -8,11 +9,17 @@ relation and calls it. The procedure resolves the slot into a profile/model
 (``claunch route-slot resolve``) and spawns with those values, so the agent
 never has to remember which model to name.
 
-Measured here: the declaration and its defaults, the settings card's view of
-it, the resolve each difficulty lands on, the wiring between assign and the
-procedure, and the rule that a failed resolve still names a model -- a spawn
-without one is held for the person and cancelled unanswered
-(``spawn_gate.expire``).
+The worker declares the same three slot names under its own id and calls the
+same procedure with ``slot_owner: improv-worker-v2`` from the two places it
+creates a sub-worker (the work procedure's implement task, wrapup's created-
+issue settlement). Which workflow's slots are read is the ``slot_owner``
+parameter; omitting it is the coordinator's.
+
+Measured here: the declarations and their defaults, the settings card's view
+of them, the resolve each difficulty lands on, the wiring between each caller
+and the procedure, that the two slot sets are separate settings, and the rule
+that a failed resolve still names a model -- a spawn without one is held for
+the person and cancelled unanswered (``spawn_gate.expire``).
 """
 from __future__ import annotations
 
@@ -24,8 +31,13 @@ from claude_launcher.daemon import api, routing_slots
 from claude_launcher.profile import create as create_profile
 
 COORDINATOR = "improv-coordinator-v2"
+WORKER = "improv-worker-v2"
+WORK_PROC = "improv-work-v2"
 CHILD_SPAWN = "improv-child-spawn-v2"
 SLOTS = {"design": "large", "hard": "medium", "easy": "small"}
+REQUIRED_PARAMS = {"board", "issue", "difficulty", "relation"}
+# claunch-day9l: both default to what a coordinator caller gets.
+OPTIONAL_PARAMS = {"slot_owner": COORDINATOR, "stack": ""}
 
 
 def _one_profile(name: str) -> None:
@@ -131,9 +143,15 @@ def test_assign_only_calls_the_child_spawn_procedure():
     assert callee.kind == "procedure"
     assert callee.meta.get("forkable") is not True
     assert not [f for f in check.check(callee) if f.level == "error"]
-    assert set(callee.params) == {"board", "issue", "difficulty", "relation"}
-    for name, decl in callee.params.items():
-        assert decl.get("required") is True, name
+    # The four the coordinator has always passed are required; the two added
+    # for improv-worker-v2 (claunch-day9l) default to what the coordinator
+    # gets, so a caller that omits them resolves the coordinator's slots.
+    assert set(callee.params) == REQUIRED_PARAMS | set(OPTIONAL_PARAMS)
+    for name in REQUIRED_PARAMS:
+        assert callee.params[name].get("required") is True, name
+    for name in OPTIONAL_PARAMS:
+        assert callee.params[name].get("required") is not True, name
+        assert callee.params[name].get("default") == OPTIONAL_PARAMS[name], name
     # The caller reports the two values it carries on; the procedure is where
     # the rest of the record is written.
     assert set(assign.get("returns")["ok"]) == {"owner", "evidence"}
@@ -159,14 +177,17 @@ def test_the_relation_parameter_carries_the_callers_judgment_not_a_default():
     assert "다시 판단하지 않는다" in spawn
 
 
-def test_the_route_and_spawn_nodes_read_the_slot_from_the_difficulty():
-    """The slot id is interpolated from the difficulty parameter in both the
-    node that resolves it and the node that spawns with it."""
+def test_the_route_and_spawn_nodes_read_the_slot_from_the_slot_owner_and_difficulty():
+    """The slot id is interpolated from two parameters in both the node that
+    resolves it and the node that spawns with it: the owner the caller named
+    (claunch-day9l) and the difficulty. A literal workflow name there would
+    send the worker's children to the coordinator's slots."""
     proc = _doc(CHILD_SPAWN)
     route = _find_node(proc, "route")["prompt"]
-    assert "improv-coordinator-v2/${params.difficulty}" in route
     spawn = _find_node(proc, "spawn")["prompt"]
-    assert "improv-coordinator-v2/${params.difficulty}" in spawn
+    for prompt in (route, spawn):
+        assert "${params.slot_owner}/${params.difficulty}" in prompt
+        assert "improv-coordinator-v2/${params.difficulty}" not in prompt
 
 
 def test_a_medium_model_preset_needs_no_person_approval():
@@ -177,3 +198,139 @@ def test_a_medium_model_preset_needs_no_person_approval():
         assert api._spawn_model_permission(None, "parent", {"model": preset}) == "", preset
     assert api._spawn_model_permission(None, "parent", {})  # no model: needs the person
     assert api._spawn_model_permission(None, "parent", {"model": "default"})
+
+
+# ── improv-worker-v2: the same procedure, its own slots (claunch-day9l) ──────
+
+def test_the_worker_declares_the_same_three_slots_under_its_own_id():
+    """The worker's sub-worker slots carry the worker's id, so they are three
+    more rows on the settings card and not aliases of the coordinator's. No
+    start input: which one is used is decided per issue, by its difficulty."""
+    chart = layers.load(WORKER)
+    slots = chart.meta["routing_slots"]
+    for name, model in SLOTS.items():
+        decl = slots[name]
+        assert decl["default"] == {"model": model}, name
+        assert decl["input"] is None, name
+        assert decl["model"] is True, name
+        assert decl["label"].strip() and decl["help"].strip(), name
+    assert not [f for f in check.check(chart) if f.level == "error"]
+
+
+def test_the_workers_slots_leave_delegate_and_reviewer_as_they_were():
+    """claunch-cvife.1 / claunch-diyqv fixed these two; the three new slots are
+    added beside them, not in place of them."""
+    slots = layers.load(WORKER).meta["routing_slots"]
+    assert set(slots) == {"delegate", "reviewer", *SLOTS}
+    assert slots["delegate"]["default"] == {"profile": "ds4", "model": "small"}
+    assert slots["delegate"]["input"] == "delegate_route"
+    assert slots["reviewer"]["default"] == {"model": "large"}
+    assert slots["reviewer"]["input"] == "reviewer_route"
+
+
+def test_the_coordinator_and_worker_slots_are_separate_settings():
+    """Same slot names, different ids: a setting saved on one workflow's slot
+    moves that workflow's resolve and leaves the other's on its default."""
+    state = api._routing_slots_state()
+    rows = {row["id"]: row for row in state["slots"]}
+    for name in SLOTS:
+        worker_row = rows[f"{WORKER}/{name}"]
+        coord_row = rows[f"{COORDINATOR}/{name}"]
+        assert worker_row["workflow"] == WORKER and worker_row["slot"] == name
+        assert coord_row["workflow"] == COORDINATOR
+        assert worker_row.get("undeclared") is not True
+    _one_profile("ds4")
+    worker_chart, coord_chart = layers.load(WORKER), layers.load(COORDINATOR)
+    routing_slots.save({f"{WORKER}/hard": {"mode": "profile", "profile": "ds4",
+                                           "model": "xlarge"}})
+    worker = routing_slots.resolve(f"{WORKER}/hard", commit=False,
+                                   decl=worker_chart.meta["routing_slots"]["hard"])
+    coord = routing_slots.resolve(f"{COORDINATOR}/hard", commit=False,
+                                  decl=coord_chart.meta["routing_slots"]["hard"])
+    assert worker["ok"] and worker["source"] == "setting"
+    assert worker["profile"] == "ds4" and worker["model"] == "xlarge"
+    assert coord["ok"] and coord["source"] == "default", coord
+    assert coord["model"] == "medium" and coord["profile"] == ""
+
+
+def test_each_worker_difficulty_resolves_to_its_declared_default():
+    chart = layers.load(WORKER)
+    for name, model in SLOTS.items():
+        out = routing_slots.resolve(f"{WORKER}/{name}", commit=False,
+                                    decl=chart.meta["routing_slots"][name])
+        assert out["ok"], (name, out)
+        assert out["source"] == "default", name
+        assert out["model"] == model, name
+        assert out["profile"] == "", name  # the worker's own profile is kept
+
+
+def _node(chart, label):
+    """The one node of ``chart`` whose label is ``label``."""
+    [node] = [n for n in chart.nodes.values() if n.label == label]
+    return node
+
+
+def test_the_worker_calls_the_procedure_from_work_and_wrapup_only():
+    """The worker creates a sub-worker in two places -- the work procedure's
+    implement task and wrapup's created-issue settlement -- and both do it by
+    calling the procedure with their own id as the slot owner. The call stays
+    inline for the same reason the coordinator's does (th-630137): the
+    procedure is not forkable, and a quick-fork copy must not be the parent
+    of the sessions it spawns."""
+    worker, work = layers.load(WORKER), layers.load(WORK_PROC)
+    for chart, label in ((worker, "wrapup"), (work, "implement")):
+        node = _node(chart, label)
+        assert node.get("calls") == [CHILD_SPAWN], label
+        assert node.get("fork_calls") is not True, label
+        prompt = " ".join(node.props["prompt"].split())
+        assert f"procedure: `{CHILD_SPAWN}`" in prompt, label
+        assert 'slot_owner: "improv-worker-v2"' in prompt, label
+        assert f"{COORDINATOR}" not in prompt.replace(WORKER, ""), label
+        # Neither caller spells the spawn's own arguments any more -- the
+        # profile/model line and the ``worktree`` line are the procedure's.
+        # (implement still *names* ``cflow_inputs`` to say which value the
+        # procedure passes on as the child's start input; that is a
+        # description of the procedure, not a spawn instruction.)
+        for gone in ("profile 「", "model 「", "`worktree: <내 세션>-<요지>`",
+                     "새 자식을 spawn `--issue <id>`로"):
+            assert gone not in prompt, (label, gone)
+    # implement is a procedure of its own, so nothing of it leaks into the
+    # worker's own work task (that one calls improv-work-v2, nothing else).
+    assert _node(worker, "work").get("calls") == [WORK_PROC]
+
+
+def test_wrapup_hands_the_new_child_to_the_procedure_as_independent():
+    """wrapup's settlement used to say ``spawn --issue <id>``; it now names the
+    procedure and the relation a settlement child always has (it lands on the
+    leader's queue, not on this worker's stack)."""
+    prompt = " ".join(_node(layers.load(WORKER), "wrapup").props["prompt"].split())
+    assert "relation: independent" in prompt
+    assert "slot_owner: \"improv-worker-v2\"" in prompt
+    assert "새 자식을 spawn `--issue <id>`로 세운다" not in prompt
+    # the label the daemon reads off the issue is still what it was
+    assert "--add-label delegated" in prompt
+
+
+def test_implement_passes_the_stack_only_for_a_stacked_child():
+    """The relation is judged in implement (claunch-yq80p.9); a stacked child
+    is cut on the stack branch, which the procedure does when it is given the
+    branch name and not otherwise."""
+    node = _node(layers.load(WORK_PROC), "implement")
+    prompt = " ".join(node.props["prompt"].split())
+    assert 'stack: <stacked면 "<내 세션>-stack", independent면 "">' in prompt
+    assert "stack side 런을 세운다" in prompt
+
+
+def test_the_procedure_cuts_a_stacked_child_on_the_stack_branch():
+    """``stack`` names the branch: given, the spawn carries ``rebase_onto`` and
+    the three task lines a stack worker needs; empty, the child is independent
+    and nothing of the stack is passed. The prompt is compared with its runs of
+    whitespace folded -- how the yaml wraps a sentence is not the contract."""
+    proc = _doc(CHILD_SPAWN)
+    assert proc["params"]["stack"]["default"] == ""
+    spawn = " ".join(_find_node(proc, "spawn")["prompt"].split())
+    assert "rebase_onto: ${params.stack}" in spawn
+    assert "통합 대상 = 그 브랜치" in spawn          # the three task lines
+    assert "완료 보고·착지 요청 수신자 = 나" in spawn
+    assert "비었지 않으면 stacked 자식이다" in spawn
+    assert "비었으면 independent 자식이다" in spawn
