@@ -1016,7 +1016,7 @@ def test_the_listing_reads_the_config_document_once(home, monkeypatch):
     held, and this request carried 175 of them.
 
     The facts are built once before counting, as the daemon's 5 s interval
-    does; the refresh itself is allowed one read.
+    does; past that first build the listing must not read the config at all.
     """
     profile.create("work")
     profile.create("other")
@@ -1039,7 +1039,7 @@ def test_the_listing_reads_the_config_document_once(home, monkeypatch):
     body = json.loads(asyncio.run(api.h_profiles(_Warm())).text)
     names = {row["profile"] for row in body["profile_details"]}
     assert {"work", "other"} <= names
-    assert len(calls) <= 1, f"listing re-read the config {len(calls)} times"
+    assert not calls, f"listing re-read the config {len(calls)} times"
 
 
 def test_the_listing_does_not_build_the_whole_provider_table(home, monkeypatch):
