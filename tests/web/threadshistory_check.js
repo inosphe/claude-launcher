@@ -776,6 +776,32 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.strictEqual(answered.byClass('th-ask-btn').length, 0,
                      'an answered ask offers nothing more to press');
 
+  // A failed answer on the full page (claunch-5pyem.1 rework): the page reports
+  // the failure in its notice, and the note typed before the press stays in
+  // the card's box after the page re-reads the thread.
+  {
+    reply = () => ({ threads: [askThread(null)], total: 1, page: 1, per_page: 20, pages: 1, sessions });
+    page.open('feed');
+    await settle();
+    const openCard = view.byClass('thh-msg')[0];
+    const note = openCard.byClass('th-ask-note')[0];
+    note.value = 'keep me';
+    note.listeners.input();
+    const realApi = ctx.api;
+    ctx.api = async (url, opts) => {
+      if (url === '/api/threads/th-ask/asks/1/answer') {
+        return { ok: false, status: 500, json: async () => ({ error: 'answer refused' }) };
+      }
+      return realApi(url, opts);
+    };
+    openCard.byClass('th-ask-btn')[0].listeners.click();
+    await settle();
+    ctx.api = realApi;
+    const after = view.byClass('thh-msg')[0].byClass('th-ask-note')[0];
+    assert.ok(after, 'the card is still open after a failed answer');
+    assert.strictEqual(after.value, 'keep me', 'the note survives a failed answer on the full page');
+  }
+
   // An ask the user called off (claunch-c6wtt) is settled on the read-only
   // page too: its chip says which way, and a rediscuss comment shows under it.
   const withdrawnThread = (kind, text, by) => ({

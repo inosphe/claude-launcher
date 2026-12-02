@@ -3099,6 +3099,54 @@ const bubbleFire = (node, type = "click") => {
     P.unmount();
   }
 
+  /* A press on a bubble ask that fails (claunch-5pyem.1 rework): the bubble
+     says why under its buttons, the buttons come back under their own names,
+     and the note typed before the press is still in the box. */
+  {
+    let failBubble = true;
+    let releaseBubble = null;
+    const bT = {id: "th-b", session: "s1", title: "Bubble", status: "open", last_seq: 3,
+                last: {author: "agent", body: "go?"}};
+    const bMsgs = () => [
+      {seq: 1, author: "user", body: "hi", at: "2026-10-21T00:00:00+00:00"},
+      {seq: 3, author: "agent", kind: "ask", body: "go?", at: "2026-10-21T00:00:01+00:00",
+       data: {type: "approve", choices: [], answer: null}},
+    ];
+    const bapi = async (p, opts = {}) => {
+      if (opts && opts.method === "POST") {
+        await new Promise((r) => { releaseBubble = r; });
+        if (failBubble) return {ok: false, status: 500, json: async () => ({error: "bubble refused"})};
+        return {ok: true, status: 200, json: async () => ({})};
+      }
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...bT}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-b?")) doc = {thread: {...bT}, messages: bMsgs()};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const bh = document.createElement("div");
+    P.mount(bh, "s1", {api: bapi, storageKey: "bk"});
+    await settle();
+    const bub = bh.querySelector(".th-ask");
+    assert.ok(bub, "the bubble ask renders");
+    bub.querySelector(".th-ask-note").value = "keep me";
+    bub.querySelector(".th-ask-note").fire("input");
+    bub.querySelectorAll(".th-ask-btn")[0].fire("click");
+    await settle();
+    assert.ok(bh.querySelector(".th-ask-btn-pressed"), "the bubble marks the pressed button");
+    assert.deepEqual(bh.querySelectorAll(".th-ask-btn").map((b) => [b.textContent, b.disabled]),
+                     [["전송 중…", true], ["거절", true]], "the bubble shows only the pressed button as sending");
+    releaseBubble();
+    releaseBubble = null;
+    await settle();
+    assert.ok(bh.querySelector(".th-ask-error") && bh.querySelector(".th-ask-error").text().includes("bubble refused"),
+              "the bubble says why the answer failed, under its buttons");
+    assert.deepEqual(bh.querySelectorAll(".th-ask-btn").map((b) => [b.textContent, b.disabled]),
+                     [["승인", false], ["거절", false]], "a failed bubble answer restores the buttons");
+    assert.equal(bh.querySelector(".th-ask-note").value, "keep me",
+                 "the bubble keeps the note after a failed answer");
+    P.unmount();
+  }
+
   /* wiring */
   assert.ok(html.includes('id="term-threadsbtn"'));
   assert.ok(html.indexOf('src="static/threads-pane.js"') > 0
