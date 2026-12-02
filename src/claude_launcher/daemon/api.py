@@ -11111,7 +11111,7 @@ def _landing_target(manager: Any, mesh: Any, cwds: Sequence[str], cwd: str,
     found = (router.independent(cwd, session) if relation == "independent"
              else router.stacked(cwd, session))
     holder = found.holder
-    return {
+    answer = {
         "owner": found.owner,
         "holder": (None if holder is None else
                    {"cwd": holder.cwd, "run": holder.run, "main": holder.main,
@@ -11124,6 +11124,53 @@ def _landing_target(manager: Any, mesh: Any, cwds: Sequence[str], cwd: str,
         "found_in": found.found_in,
         "deferred": found.deferred,
         "relation": relation,
+    }
+    # The receiver's preview inputs travel with the routing answer (claunch-cevpi):
+    # improv-worker-v2's tests-measure skips the landing-tree measurement only on
+    # an explicit exemption, and the value it reads is the one the daemon's own
+    # train build reads (merge_status), so the two cannot disagree. Omitted when
+    # nobody was named -- there is no receiver to read and the worker measures.
+    if holder is not None:
+        answer.update(_receiver_preview(holder))
+    return answer
+
+
+def _receiver_preview(holder: Any) -> Dict[str, Any]:
+    """The landing receiver's preview inputs (claunch-cevpi).
+
+    ``improv-worker-v2``'s ``tests-measure`` decides whether the round measures
+    the landing tree (``preview``) or its own tree (``targeted``) before it
+    files a request. A leader whose ``use_preview_test`` is off -- or that is
+    merging in ``emergency_merge`` -- reads no landing-tree measurement, so the
+    worker skipping it loses no check and only saves the wait.
+
+    The two values are read from the very run the Router named (``holder.cwd``
+    / ``holder.run``) with the same readers ``merge_train.collect_requests``
+    uses (``merge_status.preview_test_on`` / ``emergency_merge_on``): one
+    definition of "explicitly off/on", so the worker's decision and the daemon's
+    train build cannot drift on the same run. A run that cannot be read, one
+    that predates these inputs, or a receiver that is not a leader run at all
+    (a parent worker's stack holds no value) answers the defaults true/false --
+    measure is the safe default, and the worker skips only on an explicit
+    ``use_preview_test=false`` / ``emergency_merge=true``. ``preview_read_at``
+    is when this answer was computed, so the worker can put the time it read
+    the value into its landing-request evidence."""
+    from . import merge_status
+
+    state: Dict[str, Any] = {}
+    run = getattr(holder, "run", None)
+    if run:
+        try:
+            store = cflow2_store.RunStore(str(holder.cwd), str(run))
+            if store.exists():
+                loaded = store.load_state()
+                state = loaded if isinstance(loaded, dict) else {}
+        except Exception:  # noqa: BLE001 - unreadable run -> defaults (measure)
+            state = {}
+    return {
+        "use_preview_test": merge_status.preview_test_on(state),
+        "emergency_merge": merge_status.emergency_merge_on(state),
+        "preview_read_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
 
