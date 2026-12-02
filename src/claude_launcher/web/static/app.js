@@ -44328,6 +44328,7 @@ function windowPoolSection(pool) {
   if (!baselines.length) box.appendChild(el("p", "wf-note", tx("pool.baselines.none")));
   baselines.forEach((b) => box.appendChild(poolBaselineRow(b)));
   box.appendChild(poolSettingCard());
+  box.appendChild(poolRefsCard());
   return box;
 }
 
@@ -48646,7 +48647,6 @@ function renderWorkspaces() {
   view.appendChild(loginLifetimeCard());
   view.appendChild(sweepBatchSettingCard());
   view.appendChild(poolSettingCard());
-  view.appendChild(poolRefsCard());
   view.appendChild(keySwitchSettingCard());
   view.appendChild(webdebugSettingCard());
   view.appendChild(modelTiersCard());
