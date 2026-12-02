@@ -672,9 +672,11 @@ def test_a_key_the_builder_does_not_warm_keeps_the_base_max_age(home):
     asyncio.run(run())
 
 
-def test_an_idle_builder_backs_off_and_a_write_resets_it(home):
-    """Two identical builds double the gap up to MAX_IDLE; a write drops it
-    back to MIN_GAP and marks the target woken."""
+def test_a_target_nobody_reads_holds_the_longest_gap(home):
+    """No read within READER_IDLE: every build is stretched to MAX_IDLE, even
+    though the bytes change every time (a live rail's bytes always do, which
+    is why the same-bytes backoff alone never fired -- claunch-0ephi.14). A
+    write drops the gap back to MIN_GAP and marks the target woken."""
 
     clock = Clock()
     handler = _Stable()
@@ -694,11 +696,97 @@ def test_an_idle_builder_backs_off_and_a_write_resets_it(home):
     stats = reads.stats()["routes"]["counted"]
     assert state.interval == shared_reads.MAX_IDLE == 30.0
     assert stats["prebuilds"] == 6
-    assert stats["prebuild_skipped"] == 5     # the first build changed
+    assert stats["prebuild_skipped"] == 6     # nobody read a single one
+    assert stats["last_hit_age_s"] is None
     assert stats["build_seconds_median"] is not None
     reads.wrote("POST", "/api/_test/w/{x}", 200)
     assert state.interval == shared_reads.MIN_GAP
     assert state.woken is True
+
+
+def test_a_watched_builder_waits_for_the_next_read(home):
+    """While someone reads the key, a build schedules no successor of its own:
+    it waits out MAX_IDLE and the next read pulls it forward. That is what
+    keeps prebuilds at or below the number of reads -- a rebuild every MIN_GAP
+    while a dashboard polled every five seconds produced 4.8 builds per read
+    (claunch-0ephi.14)."""
+
+    clock = Clock()
+    handler = _Stable()
+    target = shared_reads.PrebuildTarget(
+        name="counted", handler=handler,
+        specs=(shared_reads.Prebuild("counted", "/api/_test/counted"),))
+    reads = SharedReads(4.0, clock=clock, rules=RULES, overrides={}, prebuild=(target,))
+    reads._app = object()
+    reads._builder = _AliveBuilder()
+    reads._counters["counted"].last_hit = clock.now
+    state = reads._builder_states["counted"]
+    loop = asyncio.new_event_loop()
+    try:
+        for _ in range(4):
+            reads._run_target(state, loop)
+    finally:
+        loop.close()
+    stats = reads.stats()["routes"]["counted"]
+    assert state.interval == shared_reads.MAX_IDLE
+    assert state.next_at == clock.now + shared_reads.MAX_IDLE
+    assert stats["prebuild_skipped"] == 0
+    assert stats["last_hit_age_s"] == 0.0
+
+
+def test_a_read_of_an_unwarmed_key_does_not_count_as_a_reader(home):
+    """The builder follows reads of the keys it warms. A key it does not warm
+    (``state=ended`` and the like) is the request path's own and never takes a
+    prebuilt answer, so counting it as a reader would keep the builder awake
+    for no one (the review's finding, claunch-0ephi.14)."""
+
+    async def run():
+        clock = Clock()
+        client, reads, handler = await _serve_prebuilt(clock=clock)
+        try:
+            state = reads._builder_states["counted"]
+            state.interval = shared_reads.MAX_IDLE
+            state.next_at = clock.now + shared_reads.MAX_IDLE
+            await _get(client, "/api/_test/counted?view=all")
+            counters = reads._counters["counted"]
+            assert counters.last_hit is None
+            assert state.interval == shared_reads.MAX_IDLE
+            assert state.next_at == clock.now + shared_reads.MAX_IDLE
+            # The warmed key's own read is the signal.
+            await _get(client, "/api/_test/counted")
+            assert counters.last_hit == clock.now
+            assert state.interval == shared_reads.MIN_GAP
+            assert state.next_at <= clock.now + shared_reads.MIN_GAP
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_read_pulls_the_next_build_forward_and_restarts_the_backoff(home):
+    """A read is the builder's second signal beside a write: ``next_at`` comes
+    to within MIN_GAP and the interval starts over, so an idle target is
+    followed within a second of the first poll (claunch-0ephi.14)."""
+
+    async def run():
+        clock = Clock()
+        client, reads, handler = await _serve_prebuilt(clock=clock)
+        try:
+            state = reads._builder_states["counted"]
+            state.interval = shared_reads.MAX_IDLE
+            state.next_at = clock.now + shared_reads.MAX_IDLE
+            await _get(client, "/api/_test/counted")
+            assert state.interval == shared_reads.MIN_GAP
+            assert state.next_at <= clock.now + shared_reads.MIN_GAP
+            assert reads._counters["counted"].last_hit == clock.now
+            # The pull never delays a build that was already due sooner.
+            clock.now += 0.25
+            await _get(client, "/api/_test/counted")
+            assert state.next_at <= clock.now + shared_reads.MIN_GAP
+        finally:
+            await client.close()
+
+    asyncio.run(run())
 
 
 def test_the_builder_runs_on_its_own_loop_and_leaves_the_daemons_alone(home):
