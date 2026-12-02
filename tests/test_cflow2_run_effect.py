@@ -14,11 +14,15 @@ The contract this file pins:
   and the record is still in ``data`` so the reason can be read;
 * the existing push/set/remove/consume entries compile and run unchanged,
   and the collection checker addresses those entries only -- a chart that
-  declares collections accepts run entries (claunch-s6559.1).
+  declares collections accepts run entries (claunch-s6559.1);
+* the child runs with its own interpreter configuration, not the daemon's
+  (``instance_manifest.INTERPRETER_ONLY_ENV``; claunch-q60zb).
 """
 
 from __future__ import annotations
 
+import json
+import sys
 import textwrap
 
 import pytest
@@ -226,6 +230,45 @@ def test_the_record_is_in_the_status_payload(tmp_path):
     _start(tmp_path, RUN)
     payload = runtime.status(cwd=str(tmp_path), scope="t")
     assert payload["data"]["seen"]["value"] == "hello"
+
+
+def test_a_run_does_not_inherit_the_daemons_interpreter_setting(tmp_path, monkeypatch):
+    # ``PYTHON_GIL=0`` is how a free-threading build turns the GIL off, and a
+    # plain CPython refuses it during preinit -- before the child's code runs,
+    # so a ``do: run`` step that inherited it died with no output at all and
+    # the chain moved past it (claunch-q60zb: landing-target-now lost its
+    # landing request that way). ``verify_env`` already takes the variable out
+    # (claunch-v3d4i); this pins the same rule for the ``do: run`` seam.
+    #
+    # The child prints its own environment rather than a computed boolean, so
+    # a failure shows what it actually received. Each argv item is a cflow2
+    # expression, so a string constant is quoted twice: JSON quotes for the
+    # YAML scalar, then the expression's own quotes inside it.
+    printer = "import json,os;print(json.dumps(dict(os.environ)))"
+    cmd = ", ".join(json.dumps(repr(part)) for part in (sys.executable, "-c", printer))
+    body = """
+    nodes:
+      show:
+        prompt: show
+        effects: [process.run]
+        do:
+          - run:
+              cmd: [%s]
+              into: seen
+              parse: json
+            at: enter
+    body: {seq: [show]}
+    """ % cmd
+    monkeypatch.setenv("PYTHON_GIL", "0")
+    _start(tmp_path, body)
+    record = _state(tmp_path)["data"]["seen"]
+    assert "value" in record, (
+        "the do:run child produced no parsable JSON, so it never ran; "
+        f"its record was {record}")
+    child_env = record["value"]
+    assert "PYTHON_GIL" not in child_env, (
+        "the do:run child inherited the daemon's interpreter setting; "
+        f"child environment was {sorted(child_env)}")
 
 
 def test_existing_collection_ops_compile_and_run_unchanged(tmp_path):
