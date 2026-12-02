@@ -340,6 +340,67 @@ def test_the_snapshot_write_runs_off_the_loop(tmp_path, home, loop_io_guard):
     assert json.loads((d / "cursors.json").read_text(encoding="utf-8"))["members"] == mesh.cursors
 
 
+def test_the_offloop_snapshot_is_built_on_the_loop(tmp_path, home, loop_io_guard, monkeypatch):
+    """The worker writes text that was built before it started.
+
+    A free-threaded daemon lets the worker's ``json.dumps`` walk ``mesh.cursors``
+    while the loop grows it -- this venv's GIL build cannot show that, so the
+    worker is made to mutate the live table here and the file must still carry
+    the state at the call (claunch-0ephi.17 rework, review ask2-a3bb7309).
+    """
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.cursors["w1"] = 3
+    real = mm._write_cursor_text
+    written = []
+
+    def writer(mesh_, text):
+        mesh_.cursors["late"] = 9     # the loop's next delivery, while the worker writes
+        written.append(text)
+        return real(mesh_, text)
+
+    monkeypatch.setattr(mm, "_write_cursor_text", writer)
+
+    async def off_the_loop():
+        await mm._persist_cursors_offloop(mesh)
+
+    with loop_io_guard():
+        asyncio.run(off_the_loop())
+
+    assert written, "the worker never ran"
+    doc = json.loads((d / "cursors.json").read_text(encoding="utf-8"))
+    assert doc["members"] == {"w1": 3}
+    assert mesh.cursors["w1"] == 3 and mesh.cursors["late"] == 9
+
+
+def test_a_line_appended_while_the_worker_writes_survives(tmp_path, home, loop_io_guard, monkeypatch):
+    """The journal is truncated only when nothing was appended since the text
+    was built: a later line is not in the snapshot, so resetting would lose
+    the position it carries. The line left behind replays on top of the newer
+    snapshot -- the same value, applied twice."""
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.cursors["w1"] = 3
+    real = mm._write_cursor_text_locked
+
+    def slow(mesh_, text, lines):
+        mesh_.cursors["w2"] = 7
+        mm._persist_cursors(mesh_, changed={"members": ["w2"]})
+        return real(mesh_, text, lines)
+
+    monkeypatch.setattr(mm, "_write_cursor_text_locked", slow)
+
+    async def off_the_loop():
+        await mm._persist_cursors_offloop(mesh)
+
+    with loop_io_guard():
+        asyncio.run(off_the_loop())
+
+    (line,) = _journal_lines(d)
+    assert json.loads(line) == {"m": {"w2": 7}}
+    doc = json.loads((d / "cursors.json").read_text(encoding="utf-8"))
+    assert doc["members"] == {"w1": 3}
+    assert _reload(tmp_path).cursors["w2"] == 7
+
+
 def test_the_same_snapshot_on_the_loop_still_trips_the_guard(tmp_path, home, loop_io_guard):
     """Control: the write the test above moved is what the guard reports on
     the loop thread, so that green is the move and not a blind spot."""

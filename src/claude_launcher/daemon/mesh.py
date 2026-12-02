@@ -13286,25 +13286,62 @@ class MeshManager:
         except OSError as exc:
             log.warning("mesh %r: cannot persist cursors: %s", mesh.name, exc)
 
-    async def _persist_cursors_offloop(
-        self, mesh: Mesh, changed: Optional[Dict[str, Sequence[str]]] = None
-    ) -> None:
-        """Run :meth:`_persist_cursors` on a worker thread.
+    async def _persist_cursors_offloop(self, mesh: Mesh) -> None:
+        """Rewrite the cursor snapshot on a worker thread, from text built here.
 
-        The write is the same synchronous write it always was -- the journal
-        append and its flush, or the snapshot rewrite, ``os.replace`` and the
-        journal reset -- so a caller that awaits this still returns only once
-        the bytes are on disk: the reload contract is unchanged. What leaves
-        the loop is the disk wait itself. A peer write-off rewrites and
-        flushes the whole cursor snapshot, and on a busy disk that held every
-        session for seconds (claunch-0ephi.17: the 7.331 s stall sampled at
-        ``_write_cursor_snapshot``'s ``write_text``, reached through
-        ``_sync_guest_once`` -> ``_write_off_backlog``).
+        The write is the same synchronous write it always was -- the snapshot
+        ``write_text``, ``os.replace`` and the journal reset -- so a caller
+        that awaits this still returns only once the bytes are on disk: the
+        reload contract is unchanged. What leaves the loop is the disk wait
+        itself. A peer write-off rewrites and flushes the whole cursor
+        snapshot, and on a busy disk that held every session for seconds
+        (claunch-0ephi.17: the 7.331 s stall sampled at ``_write_cursor_snapshot``'s
+        ``write_text``, reached through ``_sync_guest_once`` ->
+        ``_write_off_backlog``).
+
+        The JSON is produced here, on the loop, and only the finished text
+        goes to the worker. The tables it reads (``mesh.cursors``,
+        ``mesh.link_cursors`` and friends) are mutated from the loop, and a
+        free-threaded daemon would let a worker's ``json.dumps`` walk one
+        while the loop grows it -- the venv's GIL build cannot show that
+        (claunch-0ephi.17 rework, review ask2-a3bb7309).
+
+        The journal is reset only when no line was appended while the text
+        was being written: a line appended after the text was built is not
+        in it, so truncating the journal would lose that position until the
+        next write of the same key. Leaving the journal alone is always safe
+        -- a replay applies its lines on top of the newer snapshot.
         """
-        await asyncio.to_thread(self._persist_cursors, mesh, changed)
+        text = self._cursor_snapshot_string(mesh)
+        lines = mesh._cursor_journal_lines
+        await asyncio.to_thread(self._write_cursor_text_locked, mesh, text, lines)
+
+    def _write_cursor_text_locked(
+        self, mesh: Mesh, text: str, journal_lines: int
+    ) -> None:
+        """The worker's half of :meth:`_persist_cursors_offloop`."""
+        with self._cursor_lock:
+            self._write_cursor_text(mesh, text)
+            if mesh._cursor_journal_lines == journal_lines:
+                self._reset_cursor_journal(mesh)
 
     def _write_cursor_snapshot(self, mesh: Mesh) -> None:
         """Rewrite ``cursors.json`` from memory (the caller holds the lock)."""
+        self._write_cursor_text(mesh, self._cursor_snapshot_string(mesh))
+
+    def _write_cursor_text(self, mesh: Mesh, text: str) -> None:
+        """Write a snapshot's text to ``cursors.json`` (the caller holds the lock)."""
+        path = self._mesh_dir(mesh.name) / "cursors.json"
+        with atomic.scratch(path) as tmp:
+            tmp.write_text(text, encoding="utf-8")
+            atomic.replace(tmp, path)
+
+    def _cursor_snapshot_string(self, mesh: Mesh) -> str:
+        """The snapshot as JSON text, built on the calling (loop) thread.
+
+        Every value is read here and serialized here, so the worker that
+        writes the bytes shares no mutable state with the loop.
+        """
         doc = {"members": mesh.cursors, "links": mesh.link_cursors}
         # Absent until a peer's backlog is first written off, like the
         # keys below: an older daemon reading the file sees no new key.
@@ -13328,10 +13365,7 @@ class MeshManager:
             doc["receipts"] = mesh.receipts
         if mesh.stranded_told:
             doc["stranded_told"] = mesh.stranded_told
-        path = self._mesh_dir(mesh.name) / "cursors.json"
-        with atomic.scratch(path) as tmp:
-            tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-            atomic.replace(tmp, path)
+        return json.dumps(doc, indent=2)
 
     def _reset_cursor_journal(self, mesh: Mesh) -> None:
         """Empty the journal after the snapshot has taken everything in it.
