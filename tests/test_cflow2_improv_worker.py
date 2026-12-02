@@ -6395,8 +6395,18 @@ def test_the_entry_calculation_uses_argv_only_and_folds_to_preview():
                          for b in (n.get("branches") or []))]
     guards = [b.get("guard") for b in verdict.get("branches")]
     assert guards[0] == "$params.mode == 'main'"
-    assert guards[1] == "$data.tests_probe.count.code != 0"
-    assert guards[2] == "$data.tests_probe.count.ahead > 0"
+    # claunch-05eow: this assertion used to spell "$data.tests_probe.count.*"
+    # and passed while every real round folded to preview -- it compared the
+    # text with itself and never ran the expression. The bind is a flat name
+    # now (runtime writes `bind` literally as a data key and reads `.` only as
+    # a path in expressions), so the guard must name that same flat key.
+    assert guards[1] == "$data.tests_probe_count.code != 0"
+    assert guards[2] == "$data.tests_probe_count.ahead > 0"
+    # both expansions of the count call must bind one flat key: a dotted
+    # name lands beside tests_probe instead of inside it (claunch-05eow)
+    count_binds = {n.bind for n in chart.nodes.values()
+                   if n.type == "scope" and n.get("proc") == "tests-measure-count"}
+    assert count_binds == {"tests_probe_count"}, count_binds
     assert guards[3] is None
     # the first branch reroutes to targeted; the count failure and the
     # behind-target branch reroute to preview
@@ -6410,6 +6420,93 @@ def test_the_entry_calculation_uses_argv_only_and_folds_to_preview():
                   and str(n.id).startswith(try_.id + ".catch")
                   and (n.get("value") or {}).get("measure", {}).get("lit") == "preview"]
     assert fallback, "the failed calculation must fold to preview"
+
+
+def _run_the_entry_calculation(tmp_path, behind=0):
+    """Run the real ``tests-measure`` against a throwaway repository.
+
+    The static shape test above compares the definition with itself; that is
+    how claunch-05eow slipped through -- the count result landed under the
+    literal key ``tests_probe.count`` and every guard read null, yet the test
+    passed because it asserted the same wrong path. This runs the procedure's
+    git calls and expression evaluation for real: a repository whose ``HEAD``
+    is level with ``master`` (``behind=0``), or checked out on a ``topic``
+    branch that stayed behind while ``master`` took ``behind`` more commits."""
+    import json
+    import subprocess
+    from claude_launcher.cflow2 import runtime
+    from claude_launcher.cflow2.store import RunStore
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=repo, check=True,
+                              capture_output=True, text=True)
+
+    git("init", "-q", "-b", "master")
+    git("config", "user.email", "measure@example.com")
+    git("config", "user.name", "measure")
+    (repo / "a.txt").write_text("a\n")
+    git("add", "a.txt")
+    git("commit", "-q", "-m", "one")
+    if behind:
+        git("branch", "topic")
+        for n in range(behind):
+            (repo / f"target-{n}.txt").write_text(f"{n}\n")
+            git("add", f"target-{n}.txt")
+            git("commit", "-q", "-m", f"target {n}")
+        git("switch", "-q", "topic")
+    master_tip = git("rev-parse", "master").stdout.strip()
+    head_tip = git("rev-parse", "HEAD").stdout.strip()
+
+    doc = _tracked_yaml(V2)
+    doc["body"] = [{"call": "tests-measure",
+                    "with": {"mode": "", "base": "master"},
+                    "bind": "tests_measure"}]
+    doc.pop("spec", None)
+    chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
+                                  resolve_include=layers.resolver())
+    st = runtime.start(chart, caps={}, cwd=str(repo), scope="measure", now=1.0)
+    # start() answers the brief status; the bound values are in the saved state
+    return RunStore(str(repo), "measure").load_state(), master_tip, head_tip
+
+
+def test_the_entry_calculation_reads_its_count_through_the_flat_bind(tmp_path):
+    """Completion criteria 1·2 (claunch-05eow): a branch level with its target
+    measures ``targeted`` with non-null ref·tip·ahead, and the count run stays
+    inside ``tests_probe`` -- no literal ``tests_probe.count`` sibling.
+
+    On the defective definition this run reported ``measure=preview`` with
+    ``target_ref``/``target_tip``/``ahead``/``code`` all null: the guard read
+    ``$data.tests_probe.count.code`` (missing -> null, ``null != 0`` true) and
+    the return copied the same nulls."""
+    st, master_tip, head_tip = _run_the_entry_calculation(tmp_path, behind=0)
+    assert head_tip == master_tip
+    value = st["data"]["tests_measure"]
+    assert value["measure"] == "targeted", value
+    assert value["target_ref"] == "refs/heads/master", value
+    assert value["target_tip"] == master_tip, value
+    assert value["ahead"] == 0, value
+    assert value["code"] == 0, value
+    probe = st["data"]["tests_probe"]
+    assert probe["count_run"]["code"] == 0 and probe["count_run"]["value"] == 0, probe
+    assert "tests_probe.count" not in st["data"]
+    assert st["data"]["tests_probe_count"]["ahead"] == 0
+
+
+def test_the_entry_calculation_folds_a_behind_branch_to_preview(tmp_path):
+    """Completion criterion 1 (claunch-05eow): a branch one commit behind its
+    target measures ``preview`` -- and still names the target ref·tip, so the
+    preview launch keeps its ``--base``/``--expect-base`` values."""
+    st, master_tip, head_tip = _run_the_entry_calculation(tmp_path, behind=1)
+    assert head_tip != master_tip
+    value = st["data"]["tests_measure"]
+    assert value["measure"] == "preview", value
+    assert value["target_ref"] == "refs/heads/master", value
+    assert value["target_tip"] == master_tip, value
+    assert value["ahead"] == 1, value
+    assert value["code"] == 0, value
 
 
 def test_the_two_procedures_probe_different_pointers():
