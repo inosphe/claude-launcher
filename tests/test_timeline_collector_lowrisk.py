@@ -277,3 +277,121 @@ def test_the_wait_is_bounded_by_the_interval():
     interval plus one pass. Pinned here so a later edit to either number is a
     visible decision rather than a drift."""
     assert collect.COLLECT_INTERVAL <= 30.0
+
+
+# -- 5. the collector's bead reads (claunch-0ephi.12) ------------------------
+
+class _BatchStub(Stub):
+    """Answers ``/api/beads/issues`` from the ids it was asked for."""
+
+    def __init__(self, parents=None):
+        super().__init__()
+        self.parents = dict(parents or {})
+        self.missing = set()
+        self.unread = set()
+
+    async def get(self, path, **params):
+        self.calls.append((path, dict(params)))
+        if path == "/api/beads/issues":
+            ids = [i for i in (params.get("ids") or "").split(",") if i]
+            issues = [
+                {"id": i, "title": i.upper(), "status": "open",
+                 "parent": self.parents.get(i), "updated_at": STAMP}
+                for i in ids if i not in self.missing and i not in self.unread
+            ]
+            return {"issues": issues,
+                    "missing": [i for i in ids if i in self.missing]}
+        return self.answers.get((path, params.get("state")), {})
+
+
+def test_issue_links_reads_the_link_endpoint_only(tmp_path):
+    """The full fleet answer is no longer read: the link map is its own
+    route, and the title seed is one batch summary read."""
+    stub = Stub()
+    stub.answer("/api/beads/issue-links", {"links": {
+        "a": ["s1", "stranger"], "b": ["lead"]}})
+    stub.answer("/api/beads/issues", {"issues": [
+        {"id": "a", "title": "A", "status": "open", "parent": "epic",
+         "updated_at": STAMP}]})
+    col = Collector(stub, _ledger(tmp_path))
+    col._sessions = {"s1": _session("s1"), "lead": _session("lead")}
+
+    assert asyncio.run(col.issue_links()) == 2
+
+    # Names the collector does not know are dropped, as before.
+    assert col.l.ref("issue_sessions", {}) == {"a": ["s1"], "b": ["lead"]}
+    paths = [c[0] for c in stub.calls]
+    assert "/api/beads" not in paths, "the full fleet answer is no longer read"
+    assert "/api/beads/issue-links" in paths
+    seed = col.l.refs("issues")["a"]
+    assert seed["title"] == "A" and seed["from_fleet"] is True
+    assert seed["parent"] == "epic"
+
+
+def test_issue_links_keeps_its_300_second_throttle(tmp_path):
+    """The link map is the lane grouping's input, and its refresh cadence is
+    the 300 s contract -- a second call inside the window reads nothing."""
+    stub = Stub()
+    stub.answer("/api/beads/issue-links", {"links": {}})
+    col = Collector(stub, _ledger(tmp_path))
+    col._sessions = {"s1": _session("s1")}
+
+    asyncio.run(col.issue_links())
+    calls = len(stub.calls)
+    assert asyncio.run(col.issue_links()) == 0
+    assert len(stub.calls) == calls
+
+
+def test_board_reads_issues_in_one_batch_and_follows_parents(tmp_path):
+    stub = _BatchStub(parents={"a": "epic"})
+    col = Collector(stub, _ledger(tmp_path))
+    col._sessions = {"s1": _session("s1", issue="a")}
+
+    assert asyncio.run(col.board()) == 2
+
+    assert col.l.refs("issues")["a"]["parent"] == "epic"
+    assert col.l.refs("issues")["epic"]["title"] == "EPIC"
+    calls = [c for c in stub.calls if c[0] == "/api/beads/issues"]
+    # The parent is learned from the answer, so it is a second batch -- not
+    # a per-issue fan-out.
+    assert [c[1]["ids"] for c in calls] == ["a", "epic"]
+    assert not [c for c in stub.calls if c[0].startswith("/api/beads/") and
+                c[0] not in ("/api/beads/issues", "/api/beads/issue-links")]
+
+
+def test_board_keeps_its_per_pass_fetch_bound(tmp_path):
+    """80 issues a pass survives the batch: the rest wait for the next pass,
+    so a cold collector does not read a whole board at once."""
+    stub = _BatchStub()
+    col = Collector(stub, _ledger(tmp_path))
+    col._sessions = {f"s{n}": _session(f"s{n}", issue=f"i-{n}") for n in range(85)}
+
+    assert asyncio.run(col.board()) == 80
+    first = [c for c in stub.calls if c[0] == "/api/beads/issues"]
+    assert len(first) == 1
+    assert len(first[0][1]["ids"].split(",")) == 80
+
+    assert asyncio.run(col.board()) == 5
+    rest = [c for c in stub.calls if c[0] == "/api/beads/issues"][1:]
+    assert sum(len(c[1]["ids"].split(",")) for c in rest) == 5
+
+
+def test_board_records_missing_but_retries_unread(tmp_path):
+    """``missing`` means no board has the id (recorded so it is not asked
+    again); an unread board means ask again next pass."""
+    stub = _BatchStub()
+    stub.missing.add("gone")
+    stub.unread.add("later")
+    col = Collector(stub, _ledger(tmp_path))
+    col._sessions = {"s1": _session("s1", issue="gone"),
+                     "s2": _session("s2", issue="later")}
+
+    assert asyncio.run(col.board()) == 0
+    refs = col.l.refs("issues")
+    assert refs["gone"]["missing"] is True
+    assert "later" not in refs, "an unread board is retried, not recorded missing"
+
+    before = len([c for c in stub.calls if c[0] == "/api/beads/issues"])
+    asyncio.run(col.board())
+    calls = [c for c in stub.calls if c[0] == "/api/beads/issues"][before:]
+    assert [c[1]["ids"] for c in calls] == ["later"]

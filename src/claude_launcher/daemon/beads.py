@@ -906,6 +906,53 @@ def _owned_of(specs: Sequence[tuple], index: MatchIndex) -> Dict[str, List[dict]
     return owners
 
 
+def _links_of(specs: Sequence[tuple], rows: Sequence[dict]) -> Dict[str, set]:
+    """``{issue id: {session name, ...}}`` for the work a session does.
+
+    The timeline's ``issue_links`` collector asks this question alone
+    (claunch-0ephi.12): the same match the fleet view draws, with
+    ``created_by`` on its own left out -- a leader files dozens of issues and
+    works on few of them. Pure and thread-safe, like :func:`_owned_of`, and
+    it runs on a worker thread from :meth:`Board.issue_links`.
+    """
+    index = MatchIndex(rows)
+    links: Dict[str, set] = {}
+    for name, issue, task in specs:
+        for rid, via in index.owned(name, issue=issue, task=task):
+            if set(via) - {"created_by"}:
+                links.setdefault(rid, set()).add(name)
+    return links
+
+
+#: The fields a batch issue read answers with (claunch-0ephi.12). The
+#: timeline's board collector keeps exactly these in its ledger; the prose,
+#: labels and comments belong to the detail route (``/api/beads/<id>``).
+_SUMMARY_FIELDS = ("id", "title", "status", "parent", "priority", "updated_at")
+
+
+def _issue_summary(raw: dict, workspace: str) -> dict:
+    """One listing row, cut to what a caller that follows ``parent`` needs."""
+    summary = {key: raw.get(key) for key in _SUMMARY_FIELDS}
+    summary["workspace"] = workspace
+    return summary
+
+
+def _summaries_of(
+    ids: Sequence[str], index: set, rows: Sequence[dict], workspace: str,
+) -> Dict[str, dict]:
+    """The requested ids found in ``rows``, projected for a batch answer.
+
+    Pure and thread-safe: the route runs it off the event loop, and the scan
+    is over the board's whole listing, not the requested ids.
+    """
+    found: Dict[str, dict] = {}
+    for raw in rows:
+        rid = raw.get("id")
+        if rid in index and rid not in found:
+            found[rid] = _issue_summary(raw, workspace)
+    return found
+
+
 def _status_rank(status: Optional[str]) -> int:
     order = {
         "in_progress": 0,
@@ -5462,6 +5509,92 @@ class Board:
             log.info(line)
         return result
 
+    async def issue_links(self, sessions: Sequence, extra_roots: Sequence[str] = ()) -> dict:
+        """``{issue id: [session name, ...]}`` across the fleet's boards.
+
+        The timeline's ``issue_links`` collector asks only this: which issues
+        each session works on. :meth:`fleet_view` answers it inside the full
+        board listing -- every issue, its sessions and why, plus the edges --
+        which measured 9.8 MB and 24-32 s on this fleet, against a caller
+        that needs a few kilobytes (claunch-0ephi.12). The match is the
+        fleet view's: ``link``/``assignee``/``task`` count and
+        ``created_by`` alone does not (a leader files dozens of issues).
+        ``fleet_view`` stays as the compatibility answer.
+
+        One board's listing that cannot be read is skipped and logged; the
+        others still answer, as they do in the fleet view.
+        """
+        result: dict = {"available": self.available(), "links": {}}
+        if not result["available"] and not beads_db.all_remote():
+            result["error"] = self._local_missing_reason()
+            return result
+        by_root, order = await self._group_by_root(sessions, extra_roots)
+        links: Dict[str, set] = {}
+        for root in order:
+            members = by_root[str(root)]
+            if not members:
+                continue
+            try:
+                rows = await self.issues_or_stale(root)
+            except cli_beads.BeadsError as exc:
+                log.debug("beads: issue links skipped %s: %s", root, exc)
+                continue
+            specs = [(s.sdef.name, s.sdef.issue, s.sdef.task) for s in members]
+            found = await asyncio.to_thread(_links_of, specs, rows)
+            for rid, names in found.items():
+                links.setdefault(rid, set()).update(names)
+        result["links"] = {rid: sorted(names) for rid, names in links.items()}
+        return result
+
+    async def issue_summaries(
+        self, sessions: Sequence, extra_roots: Sequence[str] = (),
+        ids: Sequence[str] = (),
+    ) -> dict:
+        """Summaries for specific issues, one listing per board (claunch-0ephi.12).
+
+        The timeline's board collector follows a session's issue up its
+        ``parent`` chain, and used to read one ``GET /api/beads/<id>`` per
+        issue (up to 80 a pass). Each of those reads the issue's comments,
+        family and reports, none of which the caller keeps. This projects
+        the requested ids out of the cached listing instead.
+
+        ``missing`` is "no board has this id" -- the caller records it so it
+        is not asked again for ten minutes. ``unread`` is "a board could not
+        be listed, so this cannot be called missing"; the caller retries
+        those on the next pass instead of recording them.
+        """
+        wanted = list(dict.fromkeys(str(i) for i in ids if i))
+        result: dict = {
+            "available": self.available(), "issues": [], "missing": [], "unread": [],
+        }
+        if not result["available"] and not beads_db.all_remote():
+            result["error"] = self._local_missing_reason()
+            result["unread"] = wanted
+            return result
+        by_root, order = await self._group_by_root(sessions, extra_roots)
+        index = set(wanted)
+        found: Dict[str, dict] = {}
+        failed = False
+        for root in order:
+            if len(found) == len(index):
+                break
+            try:
+                rows = await self.issues_or_stale(root)
+            except cli_beads.BeadsError as exc:
+                log.debug("beads: issue summaries skipped %s: %s", root, exc)
+                failed = True
+                continue
+            workspace = self.board_head(root).get("workspace") or ""
+            found.update(await asyncio.to_thread(
+                _summaries_of, wanted, index, rows, workspace))
+        result["issues"] = [found[i] for i in wanted if i in found]
+        absent = [i for i in wanted if i not in found]
+        if failed:
+            result["unread"] = absent
+        else:
+            result["missing"] = absent
+        return result
+
     async def boards_view(
         self, sessions: Sequence, extra_roots: Sequence[str] = (),
     ) -> dict:
@@ -5559,12 +5692,15 @@ class Board:
                 entry["error"] = str(exc)
                 result["boards"].append(entry)
                 continue
-            owners: Dict[str, List[dict]] = {}
-            for s in members:
-                for m in match(rows, s.sdef.name, issue=s.sdef.issue, task=s.sdef.task):
-                    owners.setdefault(m["id"], []).append(
-                        {"name": s.sdef.name, "via": m["via"], "status": s.status()}
-                    )
+            # The same indexed match the fleet view uses (claunch-0ephi.9.1):
+            # a page of 50 rows against thousands of sessions is the scan
+            # this route used to run on the event loop. Built and walked on
+            # a worker thread, with the statuses read here as plain values.
+            specs = [
+                (s.sdef.name, s.sdef.issue, s.sdef.task, s.status())
+                for s in members
+            ]
+            owners = await asyncio.to_thread(_owned_of, specs, MatchIndex(rows))
             entry["issues"] = [
                 {**preview_row(raw), "sessions": owners.get(raw.get("id"), [])}
                 for raw in rows
