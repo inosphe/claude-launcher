@@ -2900,7 +2900,9 @@ def _review_route(tmp_path, relation):
 
 
 @pytest.mark.parametrize("relation,label,first", [
-    (None, "landing-review", "worker"),
+    # claunch-7l7z7: relation이 비어 있으면 independent로 읽는다 — 묻는 상대도
+    # 리더부터다(종전에는 else 갈래로 가 부모부터 물었다).
+    (None, "landing-review-leader", "leader"),
     ("stacked", "landing-review", "worker"),
     ("independent", "landing-review-leader", "leader"),
 ])
@@ -2923,6 +2925,107 @@ def test_landing_review_asks_by_relation(tmp_path, monkeypatch, relation, label,
                     cwd=str(tmp_path), scope="m", now=2.0)
     st = runtime.status(cwd=str(tmp_path), scope="m", now=2.0, tick=False)
     assert st["status"] == "done" and st.get("outcome") == "held", st.get("outcome")
+
+
+# -- relation: empty at start, written once at intake (claunch-7l7z7) --------
+
+
+def test_the_relation_input_has_no_default_and_both_setters():
+    """The round starts with ``relation`` empty; goal setting (intake) writes
+    it once and a person may overwrite it later. A non-empty default would
+    make every agent write impossible (check ``set-by-default``) — that is the
+    defect this change removes: a child spawned without ``cflow_inputs`` used
+    to start ``stacked`` and nobody but a person could correct it."""
+    from claude_launcher.cflow2 import inputs as inputs_mod
+
+    doc = _safe_yaml(V2)
+    decl = doc["inputs"]["relation"]
+    assert "default" not in decl, decl
+    assert set(decl["set_by"]) == {"user", "agent"}, decl
+    assert decl["choices"] == ["stacked", "independent"]
+    chart = _chart()
+    ours = [f for f in check.check(chart)
+            if f.code in ("set-by-default", "set-by-required", "set-by-unread")]
+    assert ours == [], [f.message for f in ours]
+    values, errors = inputs_mod.normalize(chart.meta["inputs"], {})
+    assert errors == {}
+    assert values["relation"] is None
+
+
+def test_an_agent_writes_the_relation_once_and_a_person_overwrites_it():
+    from claude_launcher.cflow2 import inputs as inputs_mod
+
+    chart = _chart()
+    schema = chart.meta["inputs"]
+    values, errors = inputs_mod.normalize(schema, {})
+    assert errors == {}
+    values["relation"] = inputs_mod.settle(schema, values, "relation",
+                                           "independent", "agent")
+    assert values["relation"] == "independent"
+    with pytest.raises(inputs_mod.InputsError, match="written only while empty"):
+        inputs_mod.settle(schema, values, "relation", "stacked", "agent")
+    values["relation"] = inputs_mod.settle(schema, values, "relation",
+                                           "stacked", "user")
+    assert values["relation"] == "stacked"
+
+
+def test_a_relation_given_by_the_spawner_is_kept_not_rewritten():
+    """The coordinator passes ``cflow_inputs: {relation}``; the child's intake
+    must read that refusal as the creator's choice and carry on, not retry or
+    fail. The engine half of that contract is here; the intake wording is
+    pinned below."""
+    from claude_launcher.cflow2 import inputs as inputs_mod
+
+    chart = _chart()
+    values, errors = inputs_mod.normalize(chart.meta["inputs"],
+                                          {"relation": "independent"})
+    assert errors == {}
+    assert values["relation"] == "independent"
+    with pytest.raises(inputs_mod.InputsError, match="already holds"):
+        inputs_mod.settle(chart.meta["inputs"], values, "relation", "stacked", "agent")
+    assert values["relation"] == "independent"
+
+
+def test_intake_writes_the_relation_only_while_it_is_empty():
+    node = _safe_yaml(V2)["nodes"]["intake"]
+    prompt = node["prompt"]
+    assert "flow_input" in prompt
+    assert "already holds" in prompt
+    assert "재시도하거나 실패로 처리하지 않고" in prompt
+    assert "기본 판단은 independent" in prompt
+    assert "판단 근거" in prompt
+    assert "relation" in node["done_when"]
+    assert "이미 값이 있었으면" in node["done_when"]
+
+
+def test_branch_plan_reads_an_empty_relation_as_independent():
+    """The write happens where the base is decided (branch-plan), before the
+    path node acts: a value still empty there is recorded as independent so
+    landing-target is not asked about an empty relation (exit 2)."""
+    node = _safe_yaml(V2)["nodes"]["branch-plan"]
+    prompt = node["prompt"]
+    assert "relation was empty; read as independent" in prompt
+    assert "flow_input" in prompt
+    # the old wording made stacked the default; the value now comes from intake
+    assert "stacked(기본)" not in prompt
+
+
+def test_an_empty_relation_routes_the_landing_request_to_the_leader():
+    from claude_launcher.cflow2 import expr
+
+    chart = _chart()
+    node = next(n for n in chart.nodes.values() if n.label == "integration-request")
+    pushes = [t for t in node.get("triggers") or []
+              if (t.get("push") or {}).get("to") in ("parent:landing", "leader:landing")]
+    assert len(pushes) == 2
+
+    def fired(relation):
+        env = {"data": {"inputs": {"relation": relation}}, "outcome": "ok"}
+        return [t["push"]["to"] for t in pushes if expr.evaluate(t["when"], env)]
+
+    assert fired(None) == ["leader:landing"]
+    assert fired("independent") == ["leader:landing"]
+    assert fired("stacked") == ["parent:landing"]
 
 
 def test_landing_leaders_third_group_is_the_mesh_root():
@@ -4065,6 +4168,16 @@ def test_end_new_task_prompt_renders_this_runs_relation(tmp_path, monkeypatch):
         st = runtime.report(task["instance"], "ok",
                             {"issue": "claunch-y", "relation": relation}, **kw)
         assert st["status"] == "done"
+    # claunch-7l7z7: the input can still be empty; the prompt says to read it
+    # as independent (returns declares relation: str, so null is not an answer)
+    kw = {"cwd": str(tmp_path), "scope": "empty", "now": 1.0}
+    st = runtime.start(chart, caps={}, inputs={}, **kw)
+    (task,) = st["tasks"]
+    assert "${data.inputs.relation}" in _words(task["prompt"])
+    assert "`independent`로 읽어" in _words(task["prompt"])
+    st = runtime.report(task["instance"], "ok",
+                        {"issue": "claunch-y", "relation": "independent"}, **kw)
+    assert st["status"] == "done"
 
 
 def test_reviewer_is_released_at_auto_release_and_recycled_on_new_task():
@@ -7018,9 +7131,11 @@ def test_a_blocked_request_does_not_push_a_landing_row():
     for t in land_pushes:
         assert "$outcome == 'ok'" in t["when"], t["when"]
     # the pair still splits on relation -- the guard is added, not swapped in
+    # (claunch-7l7z7: the split is `== 'stacked'` / `!= 'stacked'` so a relation
+    # that is still empty falls on the leader side, as the definition reads it)
     assert {t["when"].replace(" and $outcome == 'ok'", "") for t in land_pushes} == {
-        "$data.inputs.relation != 'independent'",
-        "$data.inputs.relation == 'independent'",
+        "$data.inputs.relation == 'stacked'",
+        "$data.inputs.relation != 'stacked'",
     }
     for d in node.get("do") or []:
         if (d.get("item") or {}).get("name") == "'frozen'":

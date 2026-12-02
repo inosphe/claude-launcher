@@ -144,6 +144,21 @@ def test_assign_only_calls_the_child_spawn_procedure():
     assert "inline" in prompt              # the call is driven here, not by a fork
 
 
+def test_the_relation_parameter_carries_the_callers_judgment_not_a_default():
+    """claunch-7l7z7: improv-worker-v2 no longer defaults ``relation`` to
+    stacked, so the procedure must not tell the coordinator that omitting it
+    is safe or that a default fills it. The caller's judgment is the only
+    source; a child that already holds the value writes nothing at intake."""
+    proc = _doc(CHILD_SPAWN)
+    decl = proc["params"]["relation"]
+    assert decl["required"] is True
+    assert "기본값은 stacked" not in decl["description"]
+    spawn = _find_node(proc, "spawn")["prompt"]
+    assert "기본값은 stacked" not in spawn
+    assert "cflow_inputs: {issue: ${params.issue}, relation: ${params.relation}}" in spawn
+    assert "다시 판단하지 않는다" in spawn
+
+
 def test_the_route_and_spawn_nodes_read_the_slot_from_the_difficulty():
     """The slot id is interpolated from the difficulty parameter in both the
     node that resolves it and the node that spawns with it."""

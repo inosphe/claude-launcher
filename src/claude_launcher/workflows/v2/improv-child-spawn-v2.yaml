@@ -31,8 +31,9 @@ params:
     required: true
     description: >-
       자식 런의 시작 입력 relation. independent(기준 master, 리더에게 착지) |
-      stacked(기준 부모의 스택 브랜치, 부모에게 착지). 생략하지 않는다 —
-      improv-worker-v2의 기본값은 stacked다
+      stacked(기준 부모의 스택 브랜치, 부모에게 착지). 부르는 쪽
+      (improv-coordinator-v2의 assign)이 일감 성격을 보고 해석해 넘긴다 —
+      자식 런은 이 값을 받으면 목표 수립에서 다시 판단하지 않는다
 
 returns:
   ok: {owner: str, evidence: str, slot: "str?", profile: "str?", model: "str?",
@@ -96,7 +97,9 @@ nodes:
            적는다. 자식 런의 시작 이슈가 된다.
          · `workflow: improv-worker-v2`, `role: worker`, `issue: ${params.issue}`,
            `cflow_inputs: {issue: ${params.issue}, relation: ${params.relation}}`.
-           relation을 생략하지 않는다 — improv-worker-v2의 기본값은 stacked다.
+           relation을 생략하지 않는다 — 자식 런은 받은 값을 그대로 쓰고 목표
+           수립에서 다시 판단하지 않는다(빠뜨리면 그 런이 스스로 판단하지만,
+           부르는 쪽의 결정이 사라진다).
          · profile 「${data.child_route.profile}」, model 「${data.child_route.model}」.
            profile이 비었으면 넘기지 않는다(이 세션의 profile을 물려받는다).
            라우팅 해석이 실패했으면(failed=true) profile 없이 model만 넘긴다.

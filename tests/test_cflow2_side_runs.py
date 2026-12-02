@@ -693,19 +693,23 @@ def test_a_rewritten_round_branch_reaches_the_stack_run(tmp_path):
 
 
 def test_relation_wiring():
-    # claunch-yq80p.9: the worker declares relation (default stacked); its
-    # landing request goes to parent: or leader: by that input
+    # claunch-yq80p.9 / claunch-7l7z7: the worker declares relation with no
+    # default, written once at intake (agent) and overwritable by a person;
+    # its landing request goes to parent: or leader: by that input, and a
+    # still-empty value (null) reads as independent -> leader.
     worker = runtime.load_definition("improv-worker-v2")
     rel = worker.meta["inputs"]["relation"]
-    assert rel["choices"] == ["stacked", "independent"] and rel["default"] == "stacked"
+    assert rel["choices"] == ["stacked", "independent"]
+    assert rel["default"] is None
+    assert rel["set_by"] == ["agent", "user"]
     req = next(n for n in worker.nodes.values() if n.label == "integration-request")
     pushes = [(t.get("when"), t["push"]["to"]) for t in req.get("triggers") if t.get("push")]
     # each also guards on $outcome so a blocked round raises no request
     # (claunch-improver-integration-request-blocked-o6paj); the relation split
     # is what this test is about, so it is read off the first clause.
     assert [(w.split(" and $outcome == 'ok'")[0], to) for w, to in pushes] == [
-        ("$data.inputs.relation != 'independent'", "parent:landing"),
-        ("$data.inputs.relation == 'independent'", "leader:landing")]
+        ("$data.inputs.relation == 'stacked'", "parent:landing"),
+        ("$data.inputs.relation != 'stacked'", "leader:landing")]
     assert all("$outcome == 'ok'" in w for w, _ in pushes), pushes
     rebase = next(n for n in worker.nodes.values() if n.label == "rebase" and n.get("prompt"))
     assert [d.get("item", {}).get("name") for d in rebase.get("do")] == ["'rebased'"]

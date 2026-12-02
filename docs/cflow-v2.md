@@ -1655,6 +1655,15 @@ inputs:
   `user`에는 해당하지 않는다.
 - `user`의 빈 값: 빈 값은 그 입력을 비운다(type의 빈 값 — `null`, 빈 목록; `bool`의
   빈 표기는 `false`). `required: true`인 입력은 비울 수 없다.
+- 둘을 함께 두는 입력도 있다. improv-worker-v2의 `relation`(claunch-7l7z7)이 그
+  예다: `set_by: [user, agent]`에 `default`가 없어 런은 빈 값으로 시작하고, 목표
+  수립이 작업 성격을 보고 한 번 쓴다(기본 independent, 부모 브랜치 위의 후속
+  수정만 stacked). 사람은 run panel에서 언제든 덮어쓴다. 생성자(조율자·부모)가
+  `cflow_inputs`로 값을 실어 주면 시작 때 이미 차 있으므로 에이전트의 쓰기는
+  일어나지 않는다 — 에이전트가 그 거절(`already holds …; it is written only while
+  empty`)을 오류로 다루지 않는 것이 이 형태의 계약이다. 값이 빈 채 그 값을 읽는
+  자리에 닿으면 정의가 정한 뜻으로 읽고(여기서는 independent) 그 사실을
+  저널·보고에 남긴다.
 - 변경의 영향(claunch-cetzf.1): `inputs.dependencies(chart)`가 입력마다 그 값을
   읽는 규칙(`text`·`when`)과 노드(프롬프트·`done_when`·식 등 노드의 모든 문자열
   속성에서 `data.inputs.<이름>`·`$inputs.<이름>`을 찾는다)를 모은다.
@@ -2174,12 +2183,18 @@ nodes:
   ```yaml
   triggers:
     - at: leave
-      when: "$data.inputs.relation != 'independent'"
+      when: "$data.inputs.relation == 'stacked'"
       push: {to: parent:landing, each: "$facts.in_review", item: {…}}
     - at: leave
-      when: "$data.inputs.relation == 'independent'"
+      when: "$data.inputs.relation != 'stacked'"
       push: {to: leader:landing, each: "$facts.in_review", item: {…}}
   ```
+
+  갈래를 `== 'stacked'`로 재는 이유(claunch-7l7z7): `relation`은 시작 때 비어
+  있을 수 있고, `!= 'independent'`는 그 빈 값을 stacked 갈래로 보낸다.
+  improv-worker-v2는 빈 값을 independent로 읽으므로(목표 수립과 branch-plan이
+  값을 채우고, 못 채워도 이 비교는 leader 갈래로 간다) 두 갈래의 비교가
+  서로의 여집합이 되도록 `== 'stacked'` / `!= 'stacked'`로 적는다.
 
 #### 착지 접수 응답과 사용자 헤더
 
@@ -5343,11 +5358,17 @@ v2 워커의 착지 요청은 기본으로 pull request를 거친다. 로컬 착
 ### 자식 작업의 관계: stacked / independent (claunch-yq80p.9)
 
 워커가 자식 워커를 둘 때, 자식 런의 시작 입력 `relation`(improv-worker-v2, enum
-`stacked` | `independent`, 기본 `stacked`)이 그 자식의 기준 브랜치와 착지 경로를
-정한다. 관계는 spawn 필드가 아니다. spawn과 웹 폼이 이미 전달하고 검사하는
+`stacked` | `independent`)이 그 자식의 기준 브랜치와 착지 경로를 정한다. 이 입력은
+기본값이 없다(claunch-7l7z7): `set_by: [user, agent]`라서 런이 시작될 때 비어 있고,
+부모·조율자가 `cflow_inputs`로 실어 주지 않았으면 목표 수립(intake)이 작업 성격을
+보고 한 번 쓴다 — 기본 판단은 independent이고, 같은 영역의 후속 수정처럼 아직
+master에 없는 부모 브랜치 위에서 시작해야 할 때만 stacked다. 사람은 run panel의
+cflow variable에서 언제든 덮어쓴다. 값이 빈 채 이 값을 읽는 자리에 닿으면
+independent로 읽고 `relation was empty; read as independent`를 남긴다.
+관계는 spawn 필드가 아니다. spawn과 웹 폼이 이미 전달하고 검사하는
 `cflow_inputs`로 준다(`cflow_inputs: {relation: independent}`).
 
-| 항목 | stacked (기본) | independent |
+| 항목 | stacked | independent |
 |---|---|---|
 | 기준 브랜치 | 부모의 스택 브랜치(`<부모>-stack`, 부모가 리더면 master) | 대상 브랜치(master) |
 | 착지 요청 | `parent:landing` — 부모 워커의 stack 런(부모가 리더면 리더 런). 부모가 병합할 수 없으면 직계 조상, 그다음 mesh leader(2.8) | `leader:landing` — mesh leader(직계 조상, 또는 워커·조상의 형제)의 착지 큐(2.8) |
