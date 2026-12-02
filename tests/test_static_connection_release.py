@@ -368,3 +368,105 @@ def test_a_whole_load_gives_its_connections_back(home, tmp_path):
             await client.close()
 
     asyncio.run(run())
+
+
+def test_a_body_slower_than_the_window_still_ends_in_a_close(home, tmp_path):
+    """The window measures idleness, so a body in flight must not eat it.
+
+    ``_current_request`` is cleared before ``finish_response`` writes the
+    body, so a timer that only looked at it fired "idle" in the middle of a
+    large asset, closed nothing, and left the connection to aiohttp's own
+    3630 s keep-alive — the pool exhaustion claunch-6j09 removed, back
+    through one slow client (claunch-d5yp4.1.1 review). The client here
+    stops reading for longer than the window, exactly as a slow relay
+    would, and the connection still has to come back.
+    """
+
+    async def run():
+        client = await _serve(build_app(_manager(), "sekrit", started_at=time.monotonic()))
+        try:
+            port = client.server.port
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                writer.write(
+                    b"GET /static/app.js HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    b"Connection: keep-alive\r\n\r\n"
+                )
+                await writer.drain()
+                head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+                assert b" 200 " in head, head[:80]
+                length = 0
+                for line in head.split(b"\r\n"):
+                    if line.lower().startswith(b"content-length:"):
+                        length = int(line.split(b":", 1)[1].strip())
+                assert length > 0, head[:200]
+                # Stop reading past the idle window: the timer fires while
+                # the server is still writing this body.
+                await asyncio.sleep(STATIC_IDLE_CLOSE_SECONDS + 1.0)
+                await asyncio.wait_for(reader.readexactly(length), 30)
+                await asyncio.wait_for(
+                    reader.read(), STATIC_IDLE_CLOSE_SECONDS + 3.0
+                )
+                assert reader.at_eof(), (
+                    "the window dropped its timer during a body write and "
+                    "never came back for the connection"
+                )
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except (ConnectionResetError, OSError):
+                    pass
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_an_api_answer_bound_with_a_static_one_still_returns(home, tmp_path):
+    """An /api/ answer must not leave the connection without its window.
+
+    A connection that carried ``/static/style.css`` and then ``/api/health``
+    used to end with no timer: the request entry cancelled the asset's
+    timer and only static answers armed a new one. When both answers arrive
+    together (one socket, pipelined), the same hole shows on a single
+    response pair, and the connection lives until aiohttp's 3630 s
+    keep-alive (claunch-d5yp4.1.1 review).
+    """
+
+    async def run():
+        client = await _serve(build_app(_manager(), "sekrit", started_at=time.monotonic()))
+        try:
+            port = client.server.port
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                writer.write(
+                    b"GET /static/style.css HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    b"Connection: keep-alive\r\n\r\n"
+                )
+                await writer.drain()
+                head = await _read_one(reader)
+                assert b" 200 " in head, head[:80]
+                writer.write(
+                    b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    b"Authorization: Bearer sekrit\r\nConnection: keep-alive\r\n\r\n"
+                )
+                await writer.drain()
+                head = await _read_one(reader)
+                assert b" 200 " in head, head[:80]
+                await asyncio.wait_for(
+                    reader.read(), STATIC_IDLE_CLOSE_SECONDS + 3.0
+                )
+                assert reader.at_eof(), (
+                    "a static+api connection was left with no idle timer"
+                )
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except (ConnectionResetError, OSError):
+                    pass
+        finally:
+            await client.close()
+
+    asyncio.run(run())

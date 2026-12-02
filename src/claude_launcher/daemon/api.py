@@ -448,28 +448,34 @@ async def revalidate_middleware(request: web.Request, handler):
     Both apply to the page and its assets only. ``/api/`` is left alone: it
     is where the reads live, and they are on a socket of their own.
     """
-    # Any request on this connection means it is in use: drop a pending
-    # static idle-close before the handler runs, so a reused connection is
-    # never cut mid-answer (an /api/ poll landing between two asset loads
-    # must not inherit the asset's timer).
-    _cancel_idle_close(request)
-    response = await handler(request)
     path = request.path
+    if path == "/" or path.startswith("/static/"):
+        # This answer re-arms the timer below, so the pending one is
+        # dropped first rather than left to fire against this answer.
+        _cancel_idle_close(request)
+    response = await handler(request)
     if path == "/" or path.startswith("/static/"):
         response.headers.setdefault("Cache-Control", "no-cache")
         if _wants_gzip(request, response):
             response.enable_compression(web.ContentCoding.gzip)
         _schedule_idle_close(request)
+    # An /api/ answer does NOT cancel the timer and does not arm a new one.
+    # Dropping it here was a leak: /static/style.css followed by /api/health
+    # on the same connection left the connection with no timer at all, and
+    # aiohttp's own 3630 s keep-alive held it (claunch-d5yp4.1.1 review).
+    # Leaving it alone is enough -- a timer that fires while this answer is
+    # in flight re-arms itself (see ``_fire_idle_close``), so it can only
+    # close the connection once both answers are written.
     return response
 
 
 #: How long a static answer's connection stays reusable before the server
 #: closes it. Long enough for the browser's six connections to carry a
-#: whole page load -- the timer starts when an answer lands and any next
-#: request cancels it, so it only measures idleness -- and short enough
-#: that a terminal WebSocket upgrade queued behind those six waits seconds
-#: rather than the browser's 115-second keep-alive (claunch-6j09,
-#: claunch-d5yp4.1.1).
+#: whole page load -- the timer starts when an answer lands, a static
+#: request restarts it, and an /api/ answer leaves it running, so it only
+#: measures idleness -- and short enough that a terminal WebSocket upgrade
+#: queued behind those six waits seconds rather than the browser's
+#: 115-second keep-alive (claunch-6j09, claunch-d5yp4.1.1).
 STATIC_IDLE_CLOSE_SECONDS = 3.0
 
 #: Pending idle-close timers, by protocol. aiohttp's RequestHandler has
@@ -477,8 +483,10 @@ STATIC_IDLE_CLOSE_SECONDS = 3.0
 #: timeout is server-wide -- one value that cannot be both long (the
 #: ``/api/`` reads poll and want their socket back) and short (the page's
 #: assets must not hold the pool). The dict holds the protocol strongly
-#: only until the timer fires or is cancelled, at most
-#: :data:`STATIC_IDLE_CLOSE_SECONDS`, so a closed connection is not kept.
+#: only until the timer fires or is cancelled, so a closed connection is
+#: not kept. A timer that fires while the connection is busy re-arms
+#: rather than dropping out (``_fire_idle_close``), so the entry can live
+#: for as long as the connection stays in use.
 _IDLE_CLOSES: dict[int, tuple[object, asyncio.TimerHandle]] = {}
 
 
@@ -489,27 +497,68 @@ def _cancel_idle_close(request: web.Request) -> None:
         entry[1].cancel()
 
 
+def _busy(protocol: object) -> bool:
+    """Whether this connection may not be closed yet.
+
+    The window is only a measure of idleness, and "idle" here means the
+    connection is waiting for its next request with nothing else going on.
+    Two aiohttp facts make the obvious single check wrong.
+
+    ``_current_request`` is set only while the handler runs and is cleared
+    in ``_handle_request``'s ``finally`` *before* ``finish_response`` writes
+    the body, so it is ``None`` for the whole time a large asset is being
+    written to a slow client. ``_request_in_progress`` covers the outer
+    scope, ``finish_response`` included — but it does not exist before
+    aiohttp 3.10.6 and this repository's pin allows 3.10, so neither check
+    alone is sufficient: the first misses a body in flight, the second
+    reads as absent (and therefore idle) on an older aiohttp. Both are
+    consulted, and a missing attribute never counts as idle.
+
+    ``_messages`` is pipelined work already parsed and waiting; ``_waiter``
+    is aiohttp's own future that is pending exactly while ``start()`` sits
+    waiting for the next request line.
+    """
+    if getattr(protocol, "_current_request", None) is not None:
+        return True
+    if getattr(protocol, "_request_in_progress", True):
+        return True
+    if getattr(protocol, "_messages", None):
+        return True
+    waiter = getattr(protocol, "_waiter", None)
+    return waiter is None or waiter.done()
+
+
+def _fire_idle_close(protocol: object) -> None:
+    """Close the connection if it is idle; otherwise arm the timer again.
+
+    Re-arming is what makes the window safe. Before, a timer that fired
+    during a body write found ``_current_request`` already ``None``, did
+    nothing, and left no timer behind — the connection then lived until
+    aiohttp's 3630 s keep-alive, which is the pool exhaustion claunch-6j09
+    removed coming back through one large asset. A window that cannot
+    close yet must come back for another look.
+    """
+    _IDLE_CLOSES.pop(id(protocol), None)
+    if getattr(protocol, "_force_close", False):
+        return  # already closing; nothing to arm
+    if _busy(protocol):
+        _arm_idle_close(protocol)
+        return
+    protocol.force_close()
+
+
+def _arm_idle_close(protocol: object) -> None:
+    """(Re)start the idle timer for this connection."""
+    handle = asyncio.get_running_loop().call_later(
+        STATIC_IDLE_CLOSE_SECONDS, _fire_idle_close, protocol
+    )
+    _IDLE_CLOSES[id(protocol)] = (protocol, handle)
+
+
 def _schedule_idle_close(request: web.Request) -> None:
     """Close this connection once it has been idle for the static window."""
     _cancel_idle_close(request)
-    protocol = request.protocol
-
-    def fire() -> None:
-        _IDLE_CLOSES.pop(id(protocol), None)
-        if getattr(protocol, "_force_close", False):
-            return
-        if getattr(protocol, "_current_request", None) is not None:
-            return  # an answer is in flight; the next request reschedules
-        if getattr(protocol, "_messages", None):
-            return  # pipelined work waiting
-        waiter = getattr(protocol, "_waiter", None)
-        if waiter is not None and not waiter.done():
-            protocol.force_close()
-
-    handle = asyncio.get_running_loop().call_later(
-        STATIC_IDLE_CLOSE_SECONDS, fire
-    )
-    _IDLE_CLOSES[id(protocol)] = (protocol, handle)
+    _arm_idle_close(request.protocol)
 
 
 #: Extensions worth gzip-encoding under ``/static/`` — text-shaped assets
