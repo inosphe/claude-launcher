@@ -129,7 +129,9 @@ harnesses:
     # claunch's own tools, registered by the packaged pi_tools.mjs extension.
     # A profile's harness_options.pi.tools switches them per profile; a
     # session's `tools` (create/spawn forms, --tools) overrides per session.
-    tools: [full_read]
+    # Must equal pi_provider.BUILTIN_TOOLS, the names pi_tools.mjs registers:
+    # session tools are checked against this list (claunch-rjkez).
+    tools: [full_read, flow_status, flow_select, flow_report]
     heartbeat_args: [-p]
     description: >-
       The pi CLI agent using the packaged Anthropic API-key route and claunch

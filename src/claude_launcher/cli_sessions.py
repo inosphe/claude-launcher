@@ -3777,7 +3777,7 @@ def register(sub) -> None:
     p_new.add_argument(
         "--tools", metavar="NAMES",
         help="comma-separated builtin tools claunch adds to the harness "
-        "(Pi: full_read); omitted takes the profile's default, the literal "
+        "(Pi: full_read, flow_status, flow_select, flow_report); omitted takes the profile's default, the literal "
         "'none' means no builtin tools",
     )
     auth = p_new.add_mutually_exclusive_group()
@@ -4076,7 +4076,7 @@ def register(sub) -> None:
     p_spawn.add_argument("--effort", help="reasoning effort for the child")
     p_spawn.add_argument(
         "--tools", metavar="NAMES",
-        help="comma-separated builtin tools for the child (Pi: full_read); "
+        help="comma-separated builtin tools for the child (Pi: full_read, flow_status, flow_select, flow_report); "
         "inherited when omitted, 'none' means no builtin tools, and governed "
         "by spawn.allow_args when changed",
     )
