@@ -820,8 +820,9 @@ def test_a_hover_reaches_the_page_as_no_button_held(tmp_path, monkeypatch):
             y = box["y"] + box["height"] / 2
             left, right = box["x"] + 2, box["x"] + box["width"] - 2
 
-            async def drag(name):
+            async def drag(name, want):
                 await hub.evaluate(win, "getSelection().removeAllRanges()")
+                await hub.evaluate(win, "window.__moves = []")
                 await ws.send_json({"type": "input", "event": {
                     "kind": "mouse", "type": "mousePressed", "x": left, "y": y,
                     "button": "left", "buttons": 1, "clickCount": 1}})
@@ -831,11 +832,20 @@ def test_a_hover_reaches_the_page_as_no_button_held(tmp_path, monkeypatch):
                         "x": left + (right - left) * frac, "y": y,
                         "button": name, "buttons": 1}})
                     await asyncio.sleep(0.05)
+                # Wait for what this drag asserts, not for any change. Two
+                # separate traps, both seen in sweep 4fe94faa (claunch-sq0g4.2.1):
+                # a collapsed caret reports "Caret", which is already non-None,
+                # so waiting on "not None" returned the pre-drag state; and the
+                # selection reaches its final type before the last moves do, so
+                # a state-only wait can release the press mid-drag. So: wait for
+                # this drag's own outcome, and for all three moves to reach the
+                # page first.
                 for _ in range(50):
+                    moved = len(json.loads(await hub.evaluate(win, "JSON.stringify(window.__moves)")))
                     seen = await hub.evaluate(
                         win, "JSON.stringify({type: getSelection().type, "
                              "text: String(getSelection())})")
-                    if json.loads(seen)["type"] != "None":
+                    if moved >= 3 and json.loads(seen)["type"] == want:
                         break
                     await asyncio.sleep(0.1)
                 await ws.send_json({"type": "input", "event": {
@@ -843,11 +853,11 @@ def test_a_hover_reaches_the_page_as_no_button_held(tmp_path, monkeypatch):
                     "button": "left", "buttons": 0, "clickCount": 1}})
                 return json.loads(seen)
 
-            selected = await drag(await tab_button(1))
+            selected = await drag(await tab_button(1), "Range")
             assert selected["type"] == "Range" and "hello world" in selected["text"], selected
 
             # the shape this fix had before: the mask is right, the drag is dead
-            stalled = await drag("none")
+            stalled = await drag("none", "Caret")
             assert stalled == {"type": "Caret", "text": ""}, stalled
 
             # the table names each held button, and nothing when none is held

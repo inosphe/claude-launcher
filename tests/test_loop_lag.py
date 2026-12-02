@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from claude_launcher.daemon.loop_lag import LoopLag, can_sample
+from claude_launcher.daemon.loop_lag import LoopLag, SAMPLE_FROM, can_sample
 
 #: The stall sampler needs SIGPROF and signal.pthread_kill, which Windows does
 #: not have; there LoopLag.start() turns the sampler off (claunch-5xqhd.2.1.1).
@@ -140,18 +140,46 @@ def test_a_healthy_loop_is_never_sampled():
     def poke():
         calls.append(1)
 
+    awake = []
+
     async def go():
         lag = LoopLag(interval=0.01, log_threshold=0.2)
         lag.sampler._poke = poke
         lag.sampler.sample_interval = 0.01
         lag.start()
         try:
+            began = time.perf_counter()
             await asyncio.sleep(0.3)
+            awake.append(time.perf_counter() - began)
         finally:
             await lag.stop()
         return lag
 
     lag = asyncio.run(go())
+    # A process the OS descheduled is a stalled loop: the sampler poking after
+    # the machine took the CPU away is correct behaviour, and no process can
+    # assert otherwise on a loaded host. So the premise of this test -- the loop
+    # woke on time -- is measured, not assumed.
+    #
+    # It has to be measured from outside LoopLag: when the loop never wakes,
+    # LoopLag has no lag sample of its own to offer, and that is the case this
+    # has to catch. And the bound is SAMPLE_FROM * threshold, not threshold: the
+    # sampler starts poking at half the threshold and only drops the samples if
+    # the stall ends short, so a deschedule between those two values pokes
+    # without ever reaching `recent()`. A guard on the report threshold would
+    # skip past that and leave `calls == []` able to fail on a correct product.
+    #
+    # The sweep failure that prompted this (claunch-sq0g4.2.1) logged
+    # "event loop stall stacks: 0.296s" inside this sleep on a threshold of
+    # 0.2s: the loop really was stalled and the sampler's report was right.
+    overshoot = awake[0] - 0.3 if awake else float("inf")
+    poking_from = lag.log_threshold * SAMPLE_FROM
+    if overshoot >= poking_from:
+        pytest.skip(
+            f"the loop was not healthy: the 0.3s sleep took {awake[0]:.3f}s, "
+            f"{overshoot * 1000:.0f} ms past its deadline at or over the "
+            f"{poking_from * 1000:.0f} ms at which the sampler starts poking, so "
+            "a poke here says nothing about the healthy case")
     assert calls == []
     assert lag.sampler.recent() == []
 
