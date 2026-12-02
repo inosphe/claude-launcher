@@ -120,11 +120,15 @@ def sweep_once(manager, *, days: float, batch: int,
     failed: List[dict] = []
     for name in names[:batch]:
         try:
-            manager.archive(name, reason=REASON)
+            manager.archive(name, reason=REASON, persist=False)
         except Exception as exc:  # one bad record must not stop the rest
             failed.append({"name": name, "error": str(exc)})
         else:
             archived.append(name)
+    if archived:
+        # One registry pass for the whole batch instead of one per filing:
+        # the sweep's stall was N full-fleet passes (claunch-0ephi.17).
+        manager.persist()
     return {
         "archived": archived,
         "failed": failed,

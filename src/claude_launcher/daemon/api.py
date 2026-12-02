@@ -12027,15 +12027,19 @@ def _mesh_rail_answer(
         or ""
     ).strip()
     base = _mesh_rail_since(mm, since_raw) if since_raw else None
-    rows: List[dict] = []
+    wanted: List[Tuple[str, int]] = []
     removed: List[str] = []
     for row, rev in entries:
         if base is not None and rev <= base:
             continue
         if projects.matches(row.get("project"), project_filter):
-            rows.append(mm.mesh_rail_info(mm.get(row["name"])))
+            wanted.append((row["name"], rev))
         elif base is not None:
             removed.append(row["name"])
+    # Only the meshes whose revision moved rebuild their roster rows; the
+    # rest answer the row this process built for them (claunch-riter).
+    infos = mm.mesh_rail_infos(wanted, live=[row["name"] for row, _ in entries])
+    rows: List[dict] = [infos[name] for name, _rev in wanted if name in infos]
     body: Dict[str, Any] = {"meshes": rows, "stamp": stamp}
     if base is not None:
         body["partial"] = True

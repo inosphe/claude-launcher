@@ -1554,6 +1554,15 @@ class Mesh:
         #: journal holds and starts counting again.
         self._cursor_journal_lines: int = 0
         self._cursor_journal_bytes: int = 0
+        #: Snapshot write ordering (claunch-0ephi.17 rework, review
+        #: ask2-c1b3304c). Every snapshot text is stamped where it is built,
+        #: in the order the texts are built; a worker skips its text when an
+        #: equal or newer stamp has already landed. The stamp says "later
+        #: text", not merely "a write finished": two off-loop writes that
+        #: overlap must leave the *newer* text on disk whichever one takes the
+        #: lock first.
+        self._cursor_write_stamp: int = 0
+        self._cursor_landed_stamp: int = 0
         #: Retired primary/mirror state read off disk, held until the relay
         #: name is known so it can be folded into ``peers`` (see
         #: MeshManager._migrate_v2). None once migrated or not applicable.
@@ -2220,6 +2229,14 @@ class MeshManager:
         #: one revision series would make each view's ``since`` skip the
         #: other's changes.
         self.rail_index = MeshIndex()
+        #: mesh name -> (revision, the rail row built at it) for the rail
+        #: view (claunch-riter). A revision is the digest of the fields
+        #: ``mesh_rail_row`` covers -- the same ones the rail poll's 304 and
+        #: ``since`` answers already trust -- so a row whose revision did
+        #: not move is the row this process built for that mesh, and the
+        #: roster behind it does not have to be walked again. Pruned to the
+        #: meshes the index still lists.
+        self._rail_infos: Dict[str, Tuple[int, dict]] = {}
         #: session -> [(mesh, member)] over every registered mesh, in
         #: (mesh key, handle) order, with the :attr:`_Roster.epoch` it was
         #: built at (claunch-rdhhq).
@@ -2235,6 +2252,11 @@ class MeshManager:
         #: the journal keeps a line-per-write ordering and a byte count, and
         #: two threads appending at once would interleave both.
         self._cursor_lock = threading.Lock()
+        #: Orders snapshot texts against each other (claunch-0ephi.17 rework,
+        #: review ask2-c1b3304c). Held only while a text is built and stamped;
+        #: never taken while ``_cursor_lock`` is not already held, so the
+        #: lock order is one way: ``_cursor_lock`` -> this one.
+        self._cursor_stamp_lock = threading.Lock()
         #: Sessions whose join briefing the onboarding path is folding into a
         #: single opening block. Held only for the length of one join call.
         self._brief_deferred: set = set()
@@ -10581,7 +10603,7 @@ class MeshManager:
         cache[machine] = (key, out)
         return out
 
-    def _write_off_backlog(self, mesh: Mesh, machine: str, error: str) -> None:
+    async def _write_off_backlog(self, mesh: Mesh, machine: str, error: str) -> None:
         """Give up on ``machine``'s backlog: mark what it owed its members
         failed, tell each sender once, and move its position to the log end.
 
@@ -10610,7 +10632,9 @@ class MeshManager:
             "skipped": skipped,
             "error": error,
         }
-        self._persist_cursors(mesh)
+        # The snapshot rewrite is what a write-off costs the disk; it runs on
+        # a worker so the whole daemon does not wait for it (claunch-0ephi.17).
+        await self._persist_cursors_offloop(mesh)
         log.warning(
             "mesh %r: peer %r unreachable for %.0f min (%s): wrote off %d "
             "message(s), %d of them addressed to its members",
@@ -10811,7 +10835,7 @@ class MeshManager:
             self._mark_peer_down(mesh, machine, exc)
             down = now - mesh.peer_status[machine].get("down_since", now)
             if down >= PEER_GIVEUP_SECS:
-                self._write_off_backlog(mesh, machine, str(exc))
+                await self._write_off_backlog(mesh, machine, str(exc))
             log.info(
                 "mesh %r: %d message(s) queued for guest %r (%s); retry in %.0fs",
                 mesh.name, len(self.peer_undelivered(mesh, machine)), machine,
@@ -11602,6 +11626,47 @@ class MeshManager:
             "def_rev": mesh.def_rev,
             "me": self.machine or mesh.me,
         }
+
+    def mesh_rail_infos(
+        self, wanted: Iterable[Tuple[str, int]],
+        live: Optional[Iterable[str]] = None,
+    ) -> Dict[str, dict]:
+        """Rail rows for ``wanted`` (``(mesh name, revision)``), rebuilding
+        only the meshes whose revision moved (claunch-riter).
+
+        A revision is :attr:`rail_index`'s digest of
+        :meth:`mesh_rail_row`, the row the 304 and ``since`` answers already
+        treat as standing for the roster. So a mesh whose revision is the
+        one this process last answered at can answer the same row again;
+        rebuilding it would walk every local member's handle, session and
+        roles for bytes that did not change. That build, and the 1.8 MB of
+        fresh objects it leaves for the collector, is what the rail stall
+        samples caught on a 2,332-mesh fleet.
+
+        ``live`` is every name the index still lists; a cached row for any
+        other name is dropped. The returned rows are shared with the cache
+        and must not be mutated by a caller.
+        """
+        cache = self._rail_infos
+        if live is not None:
+            keep = set(live)
+            if any(name not in keep for name in cache):
+                cache = {n: v for n, v in cache.items() if n in keep}
+        out: Dict[str, dict] = {}
+        for name, rev in wanted:
+            hit = cache.get(name)
+            if hit is not None and hit[0] == rev:
+                out[name] = hit[1]
+                continue
+            mesh = self.get(name)
+            if mesh is None:
+                cache.pop(name, None)
+                continue
+            info = self.mesh_rail_info(mesh)
+            cache[name] = (rev, info)
+            out[name] = info
+        self._rail_infos = cache
+        return out
 
     def mesh_rail_info(self, mesh: Mesh) -> dict:
         """The dashboard rail's compact mesh summary.
@@ -13235,8 +13300,107 @@ class MeshManager:
         except OSError as exc:
             log.warning("mesh %r: cannot persist cursors: %s", mesh.name, exc)
 
+    async def _persist_cursors_offloop(self, mesh: Mesh) -> None:
+        """Rewrite the cursor snapshot on a worker thread, from text built here.
+
+        The write is the same synchronous write it always was -- the snapshot
+        ``write_text``, ``os.replace`` and the journal reset -- so a caller
+        that awaits this still returns only once the bytes are on disk: the
+        reload contract is unchanged. What leaves the loop is the disk wait
+        itself. A peer write-off rewrites and flushes the whole cursor
+        snapshot, and on a busy disk that held every session for seconds
+        (claunch-0ephi.17: the 7.331 s stall sampled at ``_write_cursor_snapshot``'s
+        ``write_text``, reached through ``_sync_guest_once`` ->
+        ``_write_off_backlog``).
+
+        The JSON is produced here, on the loop, and only the finished text
+        goes to the worker. The tables it reads (``mesh.cursors``,
+        ``mesh.link_cursors`` and friends) are mutated from the loop, and a
+        free-threaded daemon would let a worker's ``json.dumps`` walk one
+        while the loop grows it -- the venv's GIL build cannot show that
+        (claunch-0ephi.17 rework, review ask2-a3bb7309).
+
+        The journal is reset only when no line was appended while the text
+        was being written: a line appended after the text was built is not
+        in it, so truncating the journal would lose that position until the
+        next write of the same key. Leaving the journal alone is always safe
+        -- a replay applies its lines on top of the newer snapshot.
+
+        A full write can also land between this call and the worker taking
+        the lock -- another off-loop write queued after this one, or a caller
+        doing ``_persist_cursors(mesh)``. The worker carries the stamp its
+        text was built at (:meth:`_cursor_snapshot_text`) and skips when an
+        equal or newer text has landed: that text serialized newer memory, so
+        writing this older one over it would roll the cursor table back. The
+        stamp is what makes the two-off-loop-writes case come out right in
+        both lock orders -- the later text wins whichever worker runs first.
+        """
+        text, stamp = self._cursor_snapshot_text(mesh)
+        lines = mesh._cursor_journal_lines
+        await asyncio.to_thread(
+            self._write_cursor_text_locked, mesh, text, lines, stamp
+        )
+
+    def _write_cursor_text_locked(
+        self, mesh: Mesh, text: str, journal_lines: int, stamp: int
+    ) -> None:
+        """The worker's half of :meth:`_persist_cursors_offloop`.
+
+        A text older than (or equal to) the one already on disk is skipped
+        whole; a disk error is logged like :meth:`_persist_cursors` logs it,
+        because the caller is ``_write_off_backlog``, which clears its
+        backlog and tells failed senders only when this returns.
+        """
+        try:
+            with self._cursor_lock:
+                if stamp <= mesh._cursor_landed_stamp:
+                    return
+                self._write_cursor_text(mesh, text)
+                mesh._cursor_landed_stamp = stamp
+                if mesh._cursor_journal_lines == journal_lines:
+                    self._reset_cursor_journal(mesh)
+        except OSError as exc:
+            log.warning("mesh %r: cannot persist cursors: %s", mesh.name, exc)
+
     def _write_cursor_snapshot(self, mesh: Mesh) -> None:
-        """Rewrite ``cursors.json`` from memory (the caller holds the lock)."""
+        """Rewrite ``cursors.json`` from memory (the caller holds the lock).
+
+        A synchronous write always lands -- its text is built here, under the
+        lock, so it is the newest text there is. Its stamp is taken with the
+        text, so an off-loop text built earlier skips instead of writing over
+        it; a failed write leaves both the stamp and the landed mark where
+        they were, or the disk would keep the older snapshot with nothing
+        newer coming.
+        """
+        text, stamp = self._cursor_snapshot_text(mesh)
+        self._write_cursor_text(mesh, text)
+        mesh._cursor_landed_stamp = stamp
+
+    def _cursor_snapshot_text(self, mesh: Mesh) -> "tuple[str, int]":
+        """The snapshot text and its stamp, taken together (order: text).
+
+        Building the text and taking the stamp under one short lock keeps
+        stamp order equal to text order even when ``_persist_cursors`` is
+        called from another thread: a text that sees newer memory must also
+        carry the newer stamp, or a worker could skip it as stale.
+        """
+        with self._cursor_stamp_lock:
+            mesh._cursor_write_stamp += 1
+            return self._cursor_snapshot_string(mesh), mesh._cursor_write_stamp
+
+    def _write_cursor_text(self, mesh: Mesh, text: str) -> None:
+        """Write a snapshot's text to ``cursors.json`` (the caller holds the lock)."""
+        path = self._mesh_dir(mesh.name) / "cursors.json"
+        with atomic.scratch(path) as tmp:
+            tmp.write_text(text, encoding="utf-8")
+            atomic.replace(tmp, path)
+
+    def _cursor_snapshot_string(self, mesh: Mesh) -> str:
+        """The snapshot as JSON text, built on the calling (loop) thread.
+
+        Every value is read here and serialized here, so the worker that
+        writes the bytes shares no mutable state with the loop.
+        """
         doc = {"members": mesh.cursors, "links": mesh.link_cursors}
         # Absent until a peer's backlog is first written off, like the
         # keys below: an older daemon reading the file sees no new key.
@@ -13260,10 +13424,7 @@ class MeshManager:
             doc["receipts"] = mesh.receipts
         if mesh.stranded_told:
             doc["stranded_told"] = mesh.stranded_told
-        path = self._mesh_dir(mesh.name) / "cursors.json"
-        with atomic.scratch(path) as tmp:
-            tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-            atomic.replace(tmp, path)
+        return json.dumps(doc, indent=2)
 
     def _reset_cursor_journal(self, mesh: Mesh) -> None:
         """Empty the journal after the snapshot has taken everything in it.

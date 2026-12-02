@@ -3879,7 +3879,8 @@ class SessionManager:
                            "일시 중지된 세션 재개" if action == "resume" else "세션 재실행")
         return relaunched
 
-    def archive(self, name: str, *, reason: Optional[str] = None) -> AnySession:
+    def archive(self, name: str, *, reason: Optional[str] = None,
+                persist: bool = True) -> AnySession:
         """Move an exited record out of the working fleet while retaining it.
 
         The definition, conversation id and lineage remain in place, so
@@ -3924,7 +3925,13 @@ class SessionManager:
                 timespec="seconds"
             )
             self.note_state(session)      # exited -> archived (claunch-tyuio)
-            self.persist()
+            # The bulk sweep files several records per tick and writes the
+            # registry once for the lot (``persist=False``); a caller that
+            # files one record keeps the synchronous write here
+            # (claunch-0ephi.17: a whole-fleet pass per filing was the
+            # 3.819 s stall under ``auto_archive.sweep_once``).
+            if persist:
+                self.persist()
         # The clean rides on the filing itself (claunch-i0vje.2). It runs on
         # every call, not only the first: a second archive takes what an open
         # file or an older daemon left behind, and doing it here is what makes
