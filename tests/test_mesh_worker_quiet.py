@@ -382,3 +382,84 @@ def test_the_periodic_pass_runs_with_no_change_at_all(tmp_path, monkeypatch):
         )
 
     asyncio.run(run())
+
+
+# --------------------------------------------------------------------- #
+# A slow pass says what it spent and what it was looking at (0ephi.23)
+# --------------------------------------------------------------------- #
+def test_a_slow_pass_is_logged_with_its_segments_and_input_sizes(
+    tmp_path, fast_worker, monkeypatch, caplog
+):
+    """The freeze had ``_deliver_to`` in one of five frames and the rest of
+    its time somewhere else on the same thread, so one line has to answer
+    both questions at once: which part of the pass was slow, and how much
+    input was it looking at (claunch-0ephi.23). The threshold is zero here,
+    so every pass is written out and the fields can be read."""
+    monkeypatch.setattr(mesh_mod, "_SLOW_PASS_MS", 0.0)
+    caplog.set_level("WARNING", logger="claunch.daemon.mesh")
+
+    async def run():
+        mm, mesh = _mesh(tmp_path, {"lead": _Terminal(), "worker": _Terminal()})
+        await mm.send("team", "lead", "worker", "one message")
+        async with _Worker(mm, mesh) as worker:
+            await worker.run(0.05)
+
+    asyncio.run(run())
+    lines = [
+        record.getMessage() for record in caplog.records
+        if "slow delivery pass" in record.getMessage()
+    ]
+    assert lines, "a pass over the threshold wrote no line"
+    first = next(line for line in lines if "recipients 1" in line)
+    # The input sizes the issue asks for.
+    assert "members 2" in first
+    assert "local 2" in first
+    assert "candidates 1" in first
+    assert "entries 1" in first
+    assert "provisional 0" in first
+    # The segment breakdown, and the instrumentation's own time beside it.
+    for segment in ("key ", "filter ", "deliver ", "pending ", "gates ",
+                    "typing ", "append ", "stranded ", "own "):
+        assert segment in first, segment
+
+
+def test_a_fast_pass_writes_no_line(tmp_path, fast_worker, caplog):
+    """The line exists for stalls of seconds; a visit of a small roster must
+    stay silent, or the log itself becomes the cost it was meant to find."""
+    caplog.set_level("WARNING", logger="claunch.daemon.mesh")
+
+    async def run():
+        mm, mesh = _mesh(tmp_path, {f"m{i}": _Terminal() for i in range(5)})
+        async with _Worker(mm, mesh) as worker:
+            await worker.run(0.3)
+
+    asyncio.run(run())
+    assert not [
+        record for record in caplog.records
+        if "slow delivery pass" in record.getMessage()
+    ]
+
+
+def test_the_pass_timers_do_not_change_what_a_visit_does(tmp_path):
+    """The verdict and the delivery are the contract; the timers only read a
+    clock beside them (claunch-0ephi.23)."""
+
+    async def run():
+        cost = mesh_mod._PassCost(members=2, entries=1, provisional=0)
+        mm, mesh = _mesh(tmp_path, {"lead": _Terminal(), "worker": _Terminal()})
+        await mm.send("team", "lead", "worker", "with the timers on")
+        terminal = mesh.members["worker"]
+        assert await mm._deliver_to(mesh, terminal, cost=cost) is False
+        assert cost.candidates == 1, "the visit did not count its candidate"
+        assert cost.recipients == 1, "the visit did not count its recipient"
+        assert cost.pending_ms >= 0.0
+        assert cost.type_ms >= 0.0
+        assert cost.own_ms(cost.key_ms + cost.filter_ms + cost.deliver_ms) == 0.0
+
+        mm2, mesh2 = _mesh(tmp_path / "off", {"lead": _Terminal(),
+                                              "worker": _Terminal()})
+        await mm2.send("team", "lead", "worker", "with the timers off")
+        terminal2 = mesh2.members["worker"]
+        assert await mm2._deliver_to(mesh2, terminal2) is False
+
+    asyncio.run(run())
