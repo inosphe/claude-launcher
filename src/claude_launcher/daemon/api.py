@@ -2180,6 +2180,11 @@ def build_app(
     # pattern would be read as an issue called "queues".
     r.add_get("/api/beads/queues", h_beads_queues)
     r.add_get("/api/beads/stream", h_beads_stream)
+    # Before "/api/beads/{id}": the two reads the timeline collector makes
+    # (claunch-0ephi.12) -- the links alone, and a batch of issue summaries --
+    # would otherwise be read as issues called "issue-links" and "issues".
+    r.add_get("/api/beads/issue-links", h_beads_issue_links)
+    r.add_get("/api/beads/issues", h_beads_issues)
     # Before "/api/beads/{id}": the substring fallback behind the board
     # page's search box when the rag is not configured.
     r.add_get("/api/beads/text-search", h_beads_text_search)
@@ -24063,6 +24068,53 @@ async def h_beads_fleet(request: web.Request) -> web.Response:
     manager: SessionManager = request.app["manager"]
     extra = _beads_extra_roots(request)
     view = await request.app["beads"].fleet_view(list(manager.list()), extra)
+    return json_response(view)
+
+
+#: Most ids one batch issue read answers (claunch-0ephi.12). The timeline's
+#: board collector asks for at most 80 a pass; this bound is what keeps a
+#: hand-written request from turning the route into a full listing.
+ISSUE_BATCH_MAX = 100
+
+
+async def h_beads_issue_links(request: web.Request) -> web.Response:
+    """The session↔issue links alone — the timeline collector's read.
+
+    :meth:`Board.fleet_view` answers the same question inside the full board
+    listing (every issue, its sessions and why, plus the edges): on this
+    fleet that was 9.8 MB and 24-32 s a call, against a caller that keeps
+    only the links (claunch-0ephi.12). ``fleet_view`` stays as the
+    compatibility answer; this route is the cheap one.
+    """
+    manager: SessionManager = request.app["manager"]
+    extra = _beads_extra_roots(request)
+    view = await request.app["beads"].issue_links(list(manager.list()), extra)
+    return json_response(view)
+
+
+async def h_beads_issues(request: web.Request) -> web.Response:
+    """Summaries for several issue ids from one board read (claunch-0ephi.12).
+
+    The timeline's board collector follows a session's issue up its
+    ``parent`` chain and used to fan out one ``GET /api/beads/<id>`` per
+    issue (up to 80 a pass). Each of those reads the issue's comments,
+    family and reports, none of which that caller keeps. This projects the
+    requested ids out of each board's cached listing.
+
+    ``missing`` is "no board has this id"; ``unread`` is "a board could not
+    be read, so this cannot be called missing" — the caller records the first
+    and retries the second.
+    """
+    raw = request.query.get("ids", "")
+    ids = list(dict.fromkeys(i.strip() for i in raw.split(",") if i.strip()))
+    if not ids:
+        return json_error(400, "ids is required")
+    if len(ids) > ISSUE_BATCH_MAX:
+        return json_error(400, f"at most {ISSUE_BATCH_MAX} ids per read")
+    manager: SessionManager = request.app["manager"]
+    extra = _beads_extra_roots(request)
+    view = await request.app["beads"].issue_summaries(
+        list(manager.list()), extra, ids)
     return json_response(view)
 
 

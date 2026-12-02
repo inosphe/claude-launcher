@@ -1286,6 +1286,138 @@ def test_session_view_and_fleet_view_draw_the_same_match(repo):
     asyncio.run(run())
 
 
+def test_issue_links_answer_the_work_links_alone(repo):
+    """The timeline collector's read (claunch-0ephi.12): link, assignee and
+    task count; ``created_by`` alone does not, exactly as in fleet_view."""
+    br = FakeBr()
+    br.add(id="a", title="mine", assignee="s1", status="in_progress")
+    br.add(id="b", title="filed only", created_by="s1")
+    br.add(id="c", title="assigned", assignee="s1")
+    br.add(id="d", title="referenced")
+    board = _board(br, repo)
+
+    async def run():
+        s1 = _Sess(_sdef("s1", repo, issue="a", task="see issue: d"))
+        view = await board.issue_links([s1], extra_roots=[str(repo)])
+        assert view["available"] is True
+        # b is created_by s1 and nothing else -- a leader files dozens of
+        # issues and works on few of them, so it is not a work link.
+        assert view["links"] == {"a": ["s1"], "c": ["s1"], "d": ["s1"]}
+        assert not [c for c in br.calls if "show" in c], "the links route reads no detail"
+
+    asyncio.run(run())
+
+
+def test_stream_view_does_not_rescan_the_page_per_session(repo, monkeypatch):
+    """claunch-0ephi.9.1: ``stream_view`` used ``match()`` per session over
+    the page's rows. The indexed match answers the same owners; if the route
+    goes back to the scan, this raises."""
+    br = FakeBr()
+    br.add(id="a", assignee="s1")
+    br.add(id="b")
+    board = _board(br, repo)
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("stream_view still scans with match()")
+
+    monkeypatch.setattr(beads_mod, "match", boom)
+
+    async def run():
+        s1 = _Sess(_sdef("s1", repo))
+        view = await board.stream_view([s1], [str(repo)], limit=10)
+        entry = view["boards"][0]
+        owners = {i["id"]: [(s["name"], s["via"]) for s in i["sessions"]]
+                  for i in entry["issues"]}
+        assert owners == {"a": [("s1", ["assignee"])], "b": []}
+
+    asyncio.run(run())
+
+
+def test_stream_view_matches_off_the_event_loop(repo, monkeypatch):
+    """The owners are built on a worker thread, not while the loop waits."""
+    br = FakeBr()
+    br.add(id="a", assignee="s1")
+    board = _board(br, repo)
+    seen = {}
+    real = beads_mod._owned_of
+
+    def watch(specs, index):
+        seen["thread"] = threading.current_thread()
+        return real(specs, index)
+
+    monkeypatch.setattr(beads_mod, "_owned_of", watch)
+
+    async def run():
+        s1 = _Sess(_sdef("s1", repo))
+        await board.stream_view([s1], [str(repo)], limit=10)
+        assert seen["thread"] is not threading.main_thread()
+
+    asyncio.run(run())
+
+
+def test_issue_summaries_read_the_listing_once(repo):
+    """The batch read (claunch-0ephi.12) projects the requested ids out of a
+    single cached listing, carries ``parent`` for the caller's chain, and
+    names what no board has."""
+    br = FakeBr()
+    br.add(id="a", title="A", status="in_progress", parent="epic", priority=1)
+    br.add(id="epic", title="E")
+    br.add(id="unasked")
+    board = _board(br, repo)
+
+    async def run():
+        view = await board.issue_summaries([], [str(repo)], ["a", "epic", "nope"])
+        assert [i["id"] for i in view["issues"]] == ["a", "epic"]
+        assert view["missing"] == ["nope"] and view["unread"] == []
+        a = view["issues"][0]
+        assert set(a) == {"id", "title", "status", "parent", "priority",
+                          "updated_at", "workspace"}
+        assert a["parent"] == "epic" and a["title"] == "A"
+        listing = [c for c in br.calls if "list" in c]
+        assert len(listing) == 1, "one listing answers the whole batch"
+        assert not [c for c in br.calls if "show" in c], "no per-issue fan-out"
+
+    asyncio.run(run())
+
+
+def test_issue_routes_are_not_read_as_issue_ids(home, tmp_path, repo):
+    """The two literal routes sit before ``/api/beads/{id}``: "issue-links"
+    and "issues" are perfectly good issue ids to that pattern."""
+    br = FakeBr()
+    br.add(id="a", title="A", assignee="s1")
+    board = _board(br, repo)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm, board)
+        try:
+            resp = await client.get(
+                f"/api/beads/issue-links?cwd={repo}", headers=BEARER)
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert "links" in doc and "issue" not in doc
+
+            resp = await client.get(
+                f"/api/beads/issues?cwd={repo}&ids=a,nope", headers=BEARER)
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert [i["id"] for i in doc["issues"]] == ["a"]
+            assert doc["missing"] == ["nope"]
+
+            resp = await client.get(f"/api/beads/issues?cwd={repo}", headers=BEARER)
+            assert resp.status == 400
+
+            too_many = ",".join(f"i-{n}" for n in range(101))
+            resp = await client.get(
+                f"/api/beads/issues?cwd={repo}&ids={too_many}", headers=BEARER)
+            assert resp.status == 400
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_the_fleet_listing_leaves_the_prose_to_the_detail_route(repo):
     """The board cards and rows draw id, title, status, priority, labels,
     assignee and the sessions -- never the description or the close reason.

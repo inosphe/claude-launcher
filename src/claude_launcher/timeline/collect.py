@@ -77,6 +77,16 @@ GATE_OPEN_LIMIT = 5000
 #: default: tests/test_session_list_state_calls.py holds every in-tree list
 #: read to naming it (claunch-0ephi.9).
 SESSIONS_PATH = "/api/sessions?fields=timeline&state=all"
+#: Most issue summaries one batch read asks for. The daemon caps a batch at
+#: ``api.ISSUE_BATCH_MAX`` (100); 80 is also the per-pass fetch bound below,
+#: so a pass normally asks once.
+ISSUE_BATCH = 80
+#: Issues ``board()`` fetches in one pass (claunch-0ephi.12). The remainder
+#: is picked up by the next pass: a cold collector must not read a whole
+#: board at once.
+BOARD_FETCH_LIMIT = 80
+#: Seconds a fetched issue record is reused before ``board()`` reads it again.
+ISSUE_CACHE_AGE = 600.0
 #: How ``gates()`` closes a decision the registry's open list no longer names.
 GATE_STALE_CLOSER = "게이트 목록에 없음 (닫힘 시점 미기록)"
 #: Transcript records read per session per refresh.
@@ -723,38 +733,59 @@ class Collector:
 
     # -- board, categories, meshes (slow) ------------------------------------
     async def board(self) -> int:
+        """A session's issue and its ancestors, in batches (claunch-0ephi.12).
+
+        Each pass reads up to :data:`BOARD_FETCH_LIMIT` issues in ONE batch
+        request instead of one ``GET /api/beads/<id>`` each. The per-issue
+        route also reads comments, family and reports, none of which this
+        collector keeps, and a pass of 80 of them was 80 requests.
+
+        The bound and the ``parent`` recursion are unchanged: a pass asks for
+        at most the bound and follows each answer's parent on the next loop,
+        so the next pass picks up whatever did not fit. A batch answer's
+        ``missing`` list is "no board has it" (recorded for
+        :data:`ISSUE_CACHE_AGE` so it is not asked again); anything else that
+        did not come back is retried on the next pass rather than recorded.
+        """
         issues = self.l.refs("issues")
         want = {s.get("issue") for s in self._sessions.values() if s.get("issue")}
         n = 0
         seen = set()
         fetched = 0
-        while want and fetched < 80:
-            iid = want.pop()
-            if iid in seen:
-                continue
-            seen.add(iid)
-            cached = issues.get(iid)
-            if cached and cached.get("_at", 0) > time.time() - 600:
-                if cached.get("parent"):
-                    want.add(cached["parent"])
-                continue
-            try:
-                doc = await self.c.get(f"/api/beads/{iid}")
-            except DaemonError as exc:
-                if exc.status == 404:
-                    self.l.put_ref("issues", iid, {"id": iid, "missing": True, "_at": time.time()})
+        while want and fetched < BOARD_FETCH_LIMIT:
+            batch: List[str] = []
+            while want and fetched + len(batch) < BOARD_FETCH_LIMIT:
+                iid = want.pop()
+                if iid in seen:
                     continue
-                raise
-            fetched += 1
-            i = doc.get("issue") or {}
-            rec = {"id": iid, "title": i.get("title"), "status": i.get("status"),
-                   "parent": i.get("parent"), "priority": i.get("priority"),
-                   "workspace": doc.get("workspace"), "updated_at": norm_t(i.get("updated_at")),
-                   "_at": time.time()}
-            self.l.put_ref("issues", iid, rec)
-            n += 1
-            if rec["parent"]:
-                want.add(rec["parent"])
+                seen.add(iid)
+                cached = issues.get(iid)
+                if cached and cached.get("_at", 0) > time.time() - ISSUE_CACHE_AGE:
+                    if cached.get("parent"):
+                        want.add(cached["parent"])
+                    continue
+                batch.append(iid)
+            if not batch:
+                break
+            doc = await self.c.get("/api/beads/issues", ids=",".join(batch))
+            found = {i.get("id"): i for i in doc.get("issues") or [] if i.get("id")}
+            missing = set(doc.get("missing") or [])
+            for iid in batch:
+                i = found.get(iid)
+                if i is None:
+                    if iid in missing:
+                        self.l.put_ref("issues", iid, {
+                            "id": iid, "missing": True, "_at": time.time()})
+                    continue
+                fetched += 1
+                rec = {"id": iid, "title": i.get("title"), "status": i.get("status"),
+                       "parent": i.get("parent"), "priority": i.get("priority"),
+                       "workspace": i.get("workspace"),
+                       "updated_at": norm_t(i.get("updated_at")), "_at": time.time()}
+                self.l.put_ref("issues", iid, rec)
+                n += 1
+                if rec["parent"]:
+                    want.add(rec["parent"])
         return n
 
     async def issue_links(self) -> int:
@@ -767,27 +798,34 @@ class Collector:
         """
         if time.time() - getattr(self, "_links_at", 0) < 300:
             return 0
-        data = await self.c.get("/api/beads")
+        data = await self.c.get("/api/beads/issue-links")
         known = set(self._sessions)
         out: Dict[str, List[str]] = {}
-        meta: Dict[str, dict] = {}
-        for b in data.get("boards") or []:
-            for i in b.get("issues") or []:
-                names = []
-                for t in i.get("sessions") or []:
-                    via = t.get("via")
-                    via = set(via) if isinstance(via, list) else {via}
-                    if via - {"created_by"} and t.get("name") in known:
-                        names.append(t["name"])
-                if names:
-                    out[i["id"]] = sorted(set(names))
-                    meta[i["id"]] = {"title": i.get("title"), "status": i.get("status")}
+        for iid, names in (data.get("links") or {}).items():
+            kept = sorted({n for n in names or () if n in known})
+            if kept:
+                out[iid] = kept
         self.l.put_ref("refs", "issue_sessions", out)
+        # Titles the fleet answer used to carry. One batch summary read for
+        # the linked issues the board collector has not fetched yet; these
+        # records carry ``_at: 0`` so ``board()`` still refreshes them when
+        # it reaches them (the old ``from_fleet`` seed did the same).
         issues = self.l.refs("issues")
-        for iid, m in meta.items():  # titles for issues the board collector has not fetched
-            if iid not in issues:
-                self.l.put_ref("issues", iid, {"id": iid, "title": m["title"], "status": m["status"],
-                                               "parent": None, "_at": 0, "from_fleet": True})
+        want = [iid for iid in out if iid not in issues]
+        for start in range(0, len(want), ISSUE_BATCH):
+            chunk = want[start:start + ISSUE_BATCH]
+            doc = await self.c.get("/api/beads/issues", ids=",".join(chunk))
+            for i in doc.get("issues") or []:
+                iid = i.get("id")
+                if not iid:
+                    continue
+                self.l.put_ref("issues", iid, {
+                    "id": iid, "title": i.get("title"), "status": i.get("status"),
+                    "parent": i.get("parent"), "priority": i.get("priority"),
+                    "workspace": i.get("workspace"),
+                    "updated_at": norm_t(i.get("updated_at")),
+                    "_at": 0, "from_fleet": True,
+                })
         self._links_at = time.time()
         return len(out)
 
