@@ -167,43 +167,81 @@ def test_the_census_counts_same_named_callbacks_together():
     assert count >= top_ready + 5, census
 
 
-def test_the_census_ranks_by_count_and_breaks_ties_by_name():
-    """Most frequent first, ties broken by name, so the line is stable.
+def _queued(loop, recipe):
+    """Ready ``call_soon`` handles, ``recipe`` saying how many of each name.
 
-    A frequency table whose order follows dict insertion would print a
-    different line for the same queue from one wake-up to the next, which is
-    the one thing an operator comparing two incidents cannot have. The tie
-    break is by name because report order must not depend on which callback
-    happened to be queued first.
+    Distinct names are what the census counts: N callbacks of one function
+    collapse to a single row, so a test that queues one name repeatedly cannot
+    reach an ordering axis at all. That is how the first two versions of these
+    tests passed without measuring anything (claunch-47edk, twice over). Each
+    recipe below also lists its names out of the order it expects, so a census
+    that merely preserved insertion order would fail it.
     """
-    async def twice():
-        await asyncio.sleep(0)
+    handles = []
+    for name, times in recipe:
+        for _ in range(times):
+            def callback():
+                pass
+            callback.__qualname__ = name
+            handles.append(loop.call_soon(callback))
+    return handles
 
-    async def once():
-        await asyncio.sleep(0)
+
+def test_the_census_ranks_by_count():
+    """Most frequent first, on a queue whose counts actually differ.
+
+    The input is the assertion's premise: three distinct counts, so the count
+    axis is not a no-op. The expected list is compared whole rather than by an
+    ordering property, because an ordering comparison stays true for any input
+    whose counts all happen to be equal -- which is exactly the state a
+    degenerated recipe produces (claunch-47edk, found in review twice).
+    """
+    recipe = (("cold", 1), ("hot", 3), ("warm", 2))
 
     async def go():
         loop = asyncio.get_running_loop()
-        # ``twice`` gets two ready steps, ``once`` one -- so the counts differ
-        # and the order cannot be explained by the tie break alone.
-        tasks = [asyncio.ensure_future(twice()), asyncio.ensure_future(once())]
-        await asyncio.sleep(0)
-        loop.call_soon(lambda: None)   # a second step for ``twice`` only
+        handles = _queued(loop, recipe)
         try:
             return LoopLag()._ready_census(loop)
         finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            for handle in handles:
+                handle.cancel()
 
     census = asyncio.run(go())
-    counts = [count for _, count in census]
-    assert counts == sorted(counts, reverse=True), census
-    assert len(counts) >= 2, census
-    # Ties are ordered by name, not by insertion: the tie group must be sorted.
-    for (name_a, count_a), (name_b, count_b) in zip(census, census[1:]):
-        if count_a == count_b:
-            assert name_a <= name_b, census
+    expected = [("hot", 3), ("warm", 2), ("cold", 1)]
+    assert census == expected, (
+        f"count order wrong, or the input degenerated: {census}\n"
+        f"  counts={[c for _, c in census]} (want 3, 2, 1 and no tie)"
+    )
+
+
+def test_the_census_breaks_ties_by_name():
+    """Ties break by name, on a queue whose counts are all equal.
+
+    Every count is 2 on purpose: that makes the count axis a no-op, so the only
+    order this census can get wrong is the tie break. A table ordered by dict
+    insertion would print a different line for the same queue from one wake-up
+    to the next, which is the one thing an operator comparing two incidents
+    cannot have. The recipe lists its names out of alphabetical order so an
+    insertion-ordered census fails here too.
+    """
+    recipe = (("gamma", 2), ("alpha", 2), ("beta", 2))
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        handles = _queued(loop, recipe)
+        try:
+            return LoopLag()._ready_census(loop)
+        finally:
+            for handle in handles:
+                handle.cancel()
+
+    census = asyncio.run(go())
+    expected = [("alpha", 2), ("beta", 2), ("gamma", 2)]
+    assert census == expected, (
+        f"tie break wrong, or the input degenerated: {census}\n"
+        f"  names={[n for n, _ in census]} (want alphabetical within one count)"
+    )
 
 
 def _distinct_named_callbacks(loop, how_many):
