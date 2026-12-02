@@ -950,10 +950,16 @@ def test_the_boot_retry_budget_ends_the_wait(tmp_path):
     asyncio.run(run())
 
 
-def test_a_boot_unified_pass_waits_for_the_fleet_restore_too(tmp_path):
+def test_a_boot_unified_pass_waits_for_the_fleet_restore_too(tmp_path, monkeypatch):
     """The unified corpus is built from the same registry: finishing it over
     a half-restored fleet would drop the session rows of the previous
-    daemon's index. It waits on the same gate (claunch-cfvwg.1)."""
+    daemon's index. It waits on the same gate (claunch-cfvwg.1), and the
+    retry has to run the *same* corpus -- retrying ``sessions`` would write
+    the sessions counts onto the unified row (review of claunch-cfvwg.1)."""
+    monkeypatch.setattr(rag, "SESSION_BOOT_RETRY_DELAY", 0.01)
+    # The retry only re-arms a configured corpus; the suite has no endpoint.
+    monkeypatch.setattr(rag.store, "rag_configured", lambda cfg: True)
+
     async def run():
         manager = _fleet("s1")
         manager.restoring = True
@@ -963,13 +969,51 @@ def test_a_boot_unified_pass_waits_for_the_fleet_restore_too(tmp_path):
             return []
 
         svc.all_docs = all_docs
+        kinds = []
+        real_sync = svc._sync
+
+        async def spy(kind, root, cfg, prog, force):
+            kinds.append(kind)
+            return await real_sync(kind, root, cfg, prog, force)
+
+        svc._sync = spy
         try:
             prog = svc._progress_of("unified")
             await svc._sync("unified", None, dict(store.RAG_DEFAULTS), prog, False)
             assert prog.finished_at is None
             assert prog.task is not None and not prog.task.done()
+            # Let the queued retry run: while the fleet is still restoring
+            # it must be a unified pass, not a sessions one.
+            await asyncio.gather(prog.task)
+            assert kinds == ["unified", "unified"], kinds
+            assert prog.task is not None and not prog.task.done()
             prog.task.cancel()
             await asyncio.gather(prog.task, return_exceptions=True)
+        finally:
+            await svc.shutdown()
+
+    asyncio.run(run())
+
+
+def test_a_cancelled_boot_retry_chain_ends(tmp_path, monkeypatch):
+    """Stopping the row while a retry waits ends the chain: the next pass
+    is not started behind the user's back, and the row settles
+    (review of claunch-cfvwg.1)."""
+    monkeypatch.setattr(rag, "SESSION_BOOT_RETRY_DELAY", 0.01)
+
+    async def run():
+        manager = _fleet("s1")
+        manager.restoring = True
+        svc = rag.RagService(manager=manager, config=lambda: dict(store.RAG_DEFAULTS),
+                             root_dir=tmp_path / "rag", briefing_for=lambda name: None)
+        try:
+            prog = svc._progress_of("sessions")
+            await svc._sync("sessions", None, dict(store.RAG_DEFAULTS), prog, False)
+            assert prog.task is not None and not prog.task.done()
+            prog.cancel_requested = True
+            await asyncio.gather(prog.task)
+            assert prog.finished_at is not None, "a cancelled row was left reading as unfinished"
+            assert prog.task.done(), "a pass was started after the row was cancelled"
         finally:
             await svc.shutdown()
 

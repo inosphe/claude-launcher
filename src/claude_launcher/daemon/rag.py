@@ -2095,14 +2095,18 @@ class RagService:
             # No stage outlives its pass: a stale ``phase`` would make an
             # idle row read as still working (claunch-cfvwg.3).
             prog.phase = None
-            if boot_retry:
+            if boot_retry and not prog.cancel_requested and not self._closed:
                 # Not finished: the row must not read as a completed sync,
                 # and the next attempt is queued a wait away so the fleet
                 # restore can land in between (claunch-cfvwg.1).
                 prog.finished_at = None
-                if not self._closed:
-                    prog.task = asyncio.create_task(self._boot_retry_pass(prog))
+                prog.task = asyncio.create_task(
+                    self._boot_retry_pass(prog, kind, root))
             else:
+                # A canceled retry chain ends here instead of re-arming: the
+                # user stopped this row, and a pass they cancelled must not
+                # be started again behind their back (review of
+                # claunch-cfvwg.1).
                 prog.finished_at = _now_iso()
                 # A forced request that arrived during this pass is not dropped:
                 # it runs as one more pass now that this one is over. The flag is
@@ -2132,12 +2136,16 @@ class RagService:
         """
         return bool(self.manager is not None and getattr(self.manager, "restoring", False))
 
-    async def _boot_retry_pass(self, prog: Progress) -> None:
-        """One more sessions pass after the fleet restore was still running.
+    async def _boot_retry_pass(self, prog: Progress, kind: str,
+                               root: Optional[Path]) -> None:
+        """One more pass over the same corpus after the fleet was restoring.
 
         The delay lets the restore land between passes; the pass itself is
         the ordinary one, so a second look at a still-restoring fleet retries
-        again until ``SESSION_BOOT_RETRY_MAX`` (claunch-cfvwg.1).
+        again until ``SESSION_BOOT_RETRY_MAX`` (claunch-cfvwg.1). ``kind`` and
+        ``root`` are carried over: a unified pass has to retry the unified
+        corpus, not the sessions one, or its counts land on the wrong row
+        (review of claunch-cfvwg.1).
         """
         try:
             await asyncio.sleep(SESSION_BOOT_RETRY_DELAY)
@@ -2149,10 +2157,17 @@ class RagService:
             pending = prog.task
             if pending is not None and pending is not asyncio.current_task() and not pending.done():
                 return
+            if prog.cancel_requested:
+                # The row was stopped while we waited: end the chain here
+                # rather than start the pass the user cancelled (review of
+                # claunch-cfvwg.1).
+                prog.force_pending = False
+                prog.finished_at = _now_iso()
+                return
             cfg_now = self.config()
             if store.rag_configured(cfg_now):
                 prog.task = asyncio.create_task(
-                    self._sync("sessions", None, cfg_now, prog, False))
+                    self._sync(kind, root, cfg_now, prog, False))
         except asyncio.CancelledError:
             raise
 
