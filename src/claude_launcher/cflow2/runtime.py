@@ -3476,6 +3476,10 @@ def _start_txn(chart: ir.Chart, *, cwd: Optional[str] = None, scope: Optional[st
             st, chart, run_id, state, params=values, driver=who, now=now,
             inputs=input_values, previous=prev_for_run, side=side, mesh=mesh)
         r.save()
+        # The new run owns the slot: a driver marker the previous sessionless
+        # start left no longer describes it (claunch-miiov). The CLI writes a
+        # fresh one when this start too came from outside a session.
+        store_mod.clear_driver_marker(st.dir)
     r.run_after()
     out = status(cwd=cwd, scope=scope, now=now, tick=False)
     if access_note:
