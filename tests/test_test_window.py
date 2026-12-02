@@ -105,6 +105,79 @@ def test_background_priority_cannot_inherit_a_normal_grant(monkeypatch):
         test_window.acquire("sweep", priority=-1)
 
 
+@pytest.fixture
+def request_defaults(monkeypatch):
+    """The merge train's request defaults (claunch-i5bqz.19.1)."""
+    monkeypatch.setenv(test_window.WINDOW_PRIORITY_ENV, "-1")
+    monkeypatch.setenv(test_window.WINDOW_WAIT_ENV, "900")
+    monkeypatch.setenv(test_window.WINDOW_MAX_WORKERS_ENV, "1")
+
+
+def test_request_defaults_of_the_environment_fill_what_the_caller_left_out(
+        monkeypatch, request_defaults):
+    client = _Client()
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: client)
+    test_window.acquire("targeted", workers=4, min_workers=3).release()
+    body = client.calls[0][1]
+    assert (body["priority"], body["wait"], body["workers"]) == (-1, 900.0, 1)
+    assert body["min_workers"] == 1  # a floor above the cap would never be granted
+    client.calls.clear()
+    test_window.acquire("targeted").release()
+    assert client.calls[0][1]["workers"] == 1  # the cap also answers "the class ceiling"
+
+
+def test_a_callers_own_priority_wait_and_narrower_width_win(monkeypatch, request_defaults):
+    monkeypatch.setenv(test_window.WINDOW_MAX_WORKERS_ENV, "4")
+    client = _Client()
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: client)
+    test_window.acquire("targeted", priority=2, wait=30.0, workers=2).release()
+    body = client.calls[0][1]
+    assert (body["priority"], body["wait"], body["workers"]) == (2, 30.0, 2)
+
+
+def test_no_request_defaults_leave_acquire_as_it_was(monkeypatch):
+    client = _Client()
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: client)
+    test_window.acquire("targeted").release()
+    body = client.calls[0][1]
+    assert "priority" not in body and "workers" not in body
+    assert body["wait"] == test_window.DEFAULT_WAIT
+
+
+def test_an_unreadable_request_default_is_ignored(monkeypatch):
+    monkeypatch.setenv(test_window.WINDOW_PRIORITY_ENV, "background")
+    monkeypatch.setenv(test_window.WINDOW_WAIT_ENV, "nan")
+    monkeypatch.setenv(test_window.WINDOW_MAX_WORKERS_ENV, "0")
+    client = _Client()
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: client)
+    test_window.acquire("targeted").release()
+    body = client.calls[0][1]
+    assert "priority" not in body and "workers" not in body
+    assert body["wait"] == test_window.DEFAULT_WAIT
+
+
+def test_a_request_default_priority_does_not_refuse_an_inherited_grant(
+        monkeypatch, request_defaults):
+    # the defaults are for requests that queue; an inherited grant queues for nothing
+    monkeypatch.setenv(test_window.WINDOW_GRANT_ENV, "parent")
+    monkeypatch.setenv(test_window.WINDOW_CLASS_ENV, "targeted")
+    assert test_window.acquire("targeted").source == "inherited"
+
+
+def test_the_request_defaults_stop_at_the_pytest_a_grant_covers(monkeypatch, request_defaults):
+    client = _Client()
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: client)
+    grant = test_window.acquire("targeted")
+    env = grant.child_env()
+    grant.release()
+    for name in test_window.REQUEST_DEFAULT_ENVS:
+        assert name not in env
+    assert env[test_window.WINDOW_GRANT_ENV] == "g-1"
+    # a base the caller passes is not read back from the process environment
+    assert test_window.WINDOW_PRIORITY_ENV not in grant.child_env(
+        {test_window.WINDOW_PRIORITY_ENV: "-1"})
+
+
 def test_a_refusal_reason_reaches_the_caller(monkeypatch):
     class _Refusing(_Client):
         def post(self, path, body, **kwargs):

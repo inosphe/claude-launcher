@@ -1581,3 +1581,62 @@ def test_the_receipt_says_how_many_trains_measured_at_once(store, tmp_path):
                                     acquire=lambda cls, **kw: FakeGrant(),
                                     ensure=lambda *a: True)
     assert receipt["concurrent"] == 2
+
+
+# --- per-prefix window requests (claunch-i5bqz.19.1) ------------------------
+
+def _checkout_with_window_env(tmp_path, *, names=True):
+    src = tmp_path / "src" / "claude_launcher"
+    src.mkdir(parents=True)
+    body = ("CLAUNCH_WINDOW_PRIORITY CLAUNCH_WINDOW_WAIT CLAUNCH_WINDOW_MAX_WORKERS\n"
+            if names else "# an older window\n")
+    (src / "test_window.py").write_text(body, encoding="utf-8")
+    return tmp_path
+
+
+def test_run_train_asks_no_grant_when_the_checkout_reads_request_defaults(store, tmp_path):
+    """Each prefix queues its own window request: the train sets the request
+    defaults in the tool's env and holds no grant, so a prefix can be lent."""
+    _checkout_with_window_env(tmp_path)
+    store.reconcile(REPO, str(tmp_path), "master", BASE, rows(("A", TIP_A, "requested"),
+                                                              ("B", TIP_B, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE, BUNDLE))
+    calls = []
+
+    def runner(argv, **kw):
+        calls.append((argv, kw))
+        return SimpleNamespace(returncode=0, stdout="\n".join(
+            ["train-window: 1 worker:w1 excluded 2", line(1, "r1", "t1", 0),
+             "train-window: 2 local excluded 0", line(2, "r2", "t2", 0)]), stderr="")
+
+    receipt = merge_train.run_train(
+        store, train["id"], str(tmp_path / "s"), command=["tool"], tool_runner=runner,
+        acquire=lambda *a, **k: pytest.fail("a train-wide grant was taken"),
+        ensure=lambda *a: True, timeout=100, window_wait=30)
+    assert len(calls) == 1
+    env = calls[0][1]["env"]
+    assert env[test_window.WINDOW_PRIORITY_ENV] == "-1"
+    assert env[test_window.WINDOW_WAIT_ENV] == "30"
+    assert env[test_window.WINDOW_MAX_WORKERS_ENV] == "1"
+    assert env[test_window.WINDOW_REQUESTED_BY_ENV] == merge_train.PRINCIPAL
+    assert test_window.WINDOW_GRANT_ENV not in env
+    # the tool may wait the window once per prefix on top of its own time
+    assert calls[0][1]["timeout"] == 100 + 30 * 2
+    assert receipt["grants"]["mode"] == "per-prefix" and "grant" not in receipt
+    # where each prefix ran, and how many known failures its judge excluded
+    assert receipt["grants"]["prefixes"] == [
+        {"n": 1, "where": "worker:w1", "excluded": 2},
+        {"n": 2, "where": "local", "excluded": 0}]
+    assert receipt["exit"] == 0
+
+
+def test_run_train_keeps_the_train_wide_grant_for_an_older_checkout(store, tmp_path):
+    _checkout_with_window_env(tmp_path, names=False)
+    store.reconcile(REPO, str(tmp_path), "master", BASE, rows(("A", TIP_A, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE, BUNDLE))
+    receipt = merge_train.run_train(
+        store, train["id"], str(tmp_path / "s"), command=["tool"],
+        tool_runner=lambda argv, **kw: SimpleNamespace(
+            returncode=0, stdout=line(1, "r1", "t1", 0), stderr=""),
+        acquire=lambda cls, **kw: FakeGrant(), ensure=lambda *a: True)
+    assert receipt["grant"]["id"] == "g1" and receipt["grants"]["mode"] == "train-wide"

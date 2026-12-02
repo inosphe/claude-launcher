@@ -1830,3 +1830,56 @@ def test_a_ref_that_became_live_during_the_scan_is_not_deleted(tmp_path, repo):
     assert answer["deleted"] == [] and (
         answer["refused"][0]["why"] == "a request or job accounts for it now")
     assert "refs/claunch/pool/late.1" in _git(bare, "for-each-ref", "--format=%(refname)")
+
+
+def test_a_train_prefix_request_pushes_its_merge_commit_under_a_pool_ref_and_deletes_it(
+        tmp_path, repo):
+    """claunch-i5bqz.19.1: a train prefix is a targeted window request at
+    priority -1 whose measuring ref is the leader's local merge commit. After
+    the targeted wait it is lent: the commit (on no remote branch) is pushed
+    under ``refs/claunch/pool/<job id>``, and the ref is gone once the job ends."""
+    clone, bare = repo
+    base = _git(clone, "rev-parse", "HEAD")
+    _git(clone, "switch", "-q", "-c", "s1-work")
+    tip = _commit(clone, "tests/test_member.py", "def test_m():\n    pass\n")
+    _git(clone, "switch", "-q", "--detach", base)
+    # What preview_land builds for a prefix: a merge commit nobody pushed.
+    tree = _git(clone, "merge-tree", "--write-tree", base, tip).split()[0]
+    merge = _git(clone, "-c", "user.name=t", "-c", "user.email=t@x", "commit-tree", tree,
+                 "-p", base, "-p", tip, "-m", "train 1")
+    _git(clone, "checkout", "-q", "--detach", merge)
+    assert subprocess.run(["git", "-C", str(bare), "cat-file", "-e", merge]).returncode != 0
+
+    async def run():
+        rig = Rig(tmp_path, clone, targeted_after=120.0)
+        rec = rig.worker(platform=LINUX)
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())  # held
+        info = rig.info(("tests/test_ok.py",))
+        assert info["ref"]["commit"] == merge and info["ref"]["snapshot"] is False
+        task = asyncio.create_task(rig.window.acquire(
+            "targeted", session=None, pid=os.getpid(), label="merge-train t", wait=30.0,
+            priority=-1, borrow=info))
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if rig.window.status()["queue"]:
+                break
+        gid = rig.window.status()["queue"][-1]["grant_id"]
+        await rig.sched.run_once()
+        assert _pool_refs(bare) == []  # not lent before the targeted wait
+        rig.clock.offset = 121.0
+        await rig.sched.run_once()
+        lease = await _claim(rig, rec)
+        job = lease["job"]
+        assert job["kind"] == "targeted" and job["commit"] == merge
+        assert job["ref"] == f"refs/claunch/pool/{job['job_id']}"
+        assert _git(bare, "rev-parse", job["ref"]) == merge
+        assert _result(rig, rec, lease)["accepted"]
+        await rig.sched.run_once()
+        done = await rig.window.await_entry(gid, wait=1)
+        task.cancel()
+        await rig.sched._collect()
+        return done["remote"]
+
+    remote = asyncio.run(run())
+    assert _pool_refs(bare) == []
+    assert remote["pool"]["ref"]["commit"] == merge and remote["worker"] == "w1"
