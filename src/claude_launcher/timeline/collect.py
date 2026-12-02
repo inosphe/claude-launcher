@@ -89,6 +89,16 @@ BOARD_FETCH_LIMIT = 80
 ISSUE_CACHE_AGE = 600.0
 #: How ``gates()`` closes a decision the registry's open list no longer names.
 GATE_STALE_CLOSER = "게이트 목록에 없음 (닫힘 시점 미기록)"
+#: How ``window()`` names a grant-less wait that did not run into the
+#: ceiling. ``end`` carries the raw value into ``payload["end"]``; this is
+#: only what the title says, and the rest of the timeline is Korean
+#: (claunch-d4klf.1). A reason missing here is shown as its raw ``end``.
+GRANTLESS_END_LABEL = {
+    "reaped": "회수됨",
+    "disconnected": "연결 끊김",
+    "cancelled": "취소됨",
+    "unreported": "사유 미기록",
+}
 #: Transcript records read per session per refresh.
 TRANSCRIPT_PAGE = 120
 #: Sessions whose transcript is read in one cycle (the rest wait a cycle).
@@ -98,7 +108,11 @@ TRANSCRIPTS_PER_CYCLE = 6
 LANDING_RUNS_PER_CYCLE = 6
 #: The window history kept by the daemon (``window.HISTORY_RETENTION_DAYS``).
 WINDOW_DAYS = 7
-#: Rows of the window history read per cycle (newest first).
+#: Rows of the window history read per cycle (newest first). This TRUNCATES:
+#: a 24-hour span of the ledger is ~1,846 rows, so the timeline draws the
+#: newest 400 and nothing says the rest exist. The page's give-up count
+#: therefore cannot be reconciled against a 24-hour `no_grant_ends` total --
+#: compare it with the same newest-400 slice instead (claunch-d4klf.1 review).
 WINDOW_HISTORY_LIMIT = 400
 
 
@@ -1106,13 +1120,49 @@ class Collector:
                     "payload": {"phase": "wait", "cls": cls, "grant": gid,
                                 "workers": h.get("workers"), "end": h.get("end")},
                 })
-            elif req and not acq:  # gave up waiting
+            elif req and not acq:  # never got the window
+                # Only a wait that ran into the ceiling is a give-up
+                # (claunch-d4klf.1). The other grant-less ends are recorded
+                # per reason, so a row that was reaped mid-wait must not be
+                # drawn as the session giving up. The page draws every class
+                # on one canvas, so the count a reader adds up here is the
+                # `no_grant_ends["timeout"]` of an UNFILTERED `window
+                # history` -- not the per-class `gave_up_waiting`.
+                #
+                # `grantless` is what tells the page this row's `end` is a
+                # WAIT reason (claunch-d4klf.1 review). A grant-acquired wait
+                # (the branch above) carries `end` too, but there it is why
+                # the HOLD ended -- `released`, which the page must not draw
+                # as if the session had ended its wait. Without the flag the
+                # page's endLabel painted `released` on nearly every row it
+                # reads, because grant-acquired waits outnumber grant-less
+                # ones by roughly two orders of magnitude in the window this
+                # collector reads.
+                #
+                # No count is pinned here: the ledger moves, so a number
+                # written down stops reproducing within the hour (this one
+                # was corrected twice for that). To measure it, take the
+                # newest WINDOW_HISTORY_LIMIT rows of window-history.jsonl
+                # and compare `acquired_at` set against unset.
+                #
+                # The flag is added rather than dropping `end` from the
+                # granted branch. The ledger comment at the top of this
+                # module (GRANTLESS_END_LABEL) and claunch-d4klf.1's record
+                # both say the raw value stays in `payload["end"]` so a
+                # script reading it sees what the ledger said -- deleting it
+                # to suit the screen would break that. The flag tells the
+                # page which population the value belongs to; `end` keeps
+                # carrying the raw form.
+                reason = h.get("end") or "unreported"
+                gave_up = reason == "timeout"
                 rows.append({
                     "key": f"win:{gid}:wait", "kind": "span", "source": "window",
                     "session": who, "t": req, "t_close": end or req, "state": "done",
-                    "title": f"{cls} 창 대기 포기", "body": label,
+                    "title": f"{cls} 창 대기 "
+                             + ("포기" if gave_up else GRANTLESS_END_LABEL.get(reason, reason)),
+                    "body": label,
                     "payload": {"phase": "wait", "cls": cls, "grant": gid,
-                                "gave_up": True, "end": h.get("end")},
+                                "grantless": True, "gave_up": gave_up, "end": reason},
                 })
             if acq:
                 rows.append({

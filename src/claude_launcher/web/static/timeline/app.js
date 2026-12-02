@@ -105,12 +105,72 @@ function spanMs(s, nowMs) {
   const end = s.state === "open" || !s.t_close ? nowMs : Date.parse(s.t_close);
   return end - t;
 }
+// How a grant-less wait that did NOT run into the ceiling is named on the
+// page (claunch-d4klf.1). The ledger carries the raw `end` in payload.end;
+// this is only what the reader is shown, and an unmapped reason falls back
+// to itself. Only `timeout` is a give-up: the red dashes and the word 「포기」
+// belong to that one reasoning alone, so a reaped or cancelled wait is drawn
+// with its own word instead of silently looking like an ordinary wait.
+//
+// This table duplicates the four words in collect.py's GRANTLESS_END_LABEL.
+// It has to: a span's payload carries only the raw `end`, so the page must
+// know the label. But a reason added to one side and not the other shows up
+// as the raw English value here (`|| end`) -- the same two-copies-drift
+// accident this repo hit with the workflow canon and the project layer.
+const GRANTLESS_END_LABEL = {
+  reaped: "회수됨",
+  disconnected: "연결 끊김",
+  cancelled: "취소됨",
+  unreported: "사유 미기록",
+};
+/** What a wait ended by, for the bands/cards that draw it. "" for none.
+ *
+ * A reason is drawn only for a row that has one, and `payload.grantless`
+ * is what says so (claunch-d4klf.1 review). Two other kinds of span carry
+ * `payload.end` and must NOT be drawn with it:
+ *
+ * - a `hold`, whose `end` is why the hold ended. About 97% of them end in
+ *   `released`, a value this table does not know, so it would fall through
+ *   to the raw English past `|| end`. Measured on
+ *   `~/.claude-launcher/daemon/window-history.jsonl` (the ledger keeps
+ *   10,000 rows, so a window has to be named): 7-day window ending
+ *   2026-12-02T18:38Z, 9,417 hold rows, 9,091 `released` = 96.5%.
+ * - a grant-ACQUIRED wait, whose `end` is also the hold's end for the same
+ *   grant. These are nearly all of the rows the page reads: the collector
+ *   asks for `WINDOW_HISTORY_LIMIT` (400) of them, and grant-acquired waits
+ *   outnumber grant-less ones by roughly two orders of magnitude there. The
+ *   first version of this fix guarded only `hold`, so the hover printed
+ *   `· released` on nearly every wait band -- far more rows than the
+ *   grant-less population this issue set out to fix.
+ *
+ *   No count is pinned here on purpose. The ledger moves, so a number
+ *   written down today stops reproducing within the hour -- this comment
+ *   has already been corrected twice for exactly that. To measure it:
+ *   take the newest 400 rows of `window-history.jsonl` and compare
+ *   `acquired_at` set against unset. The ratio is what matters, not the
+ *   pair.
+ *
+ * The guard lives HERE rather than at each caller. Three call sites each
+ * remembering the same condition is what let the hold leak through the
+ * hover first, and then the granted-wait leak through all three.
+ *
+ * `timeout` is the other "": the band's red dashes and the hover's 「포기」
+ * draw it, and a second copy of that word in a facts row would be noise. */
+function endLabel(p) {
+  const payload = p || {};
+  if (payload.phase === "hold") return "";
+  if (!payload.grantless) return "";
+  const end = payload.end;
+  if (!end || end === "timeout") return "";
+  return GRANTLESS_END_LABEL[end] || end;
+}
 function spanBand(s, x0, x1, y) {
   const p = s.payload || {};
   const cls = p.phase === "hold" ? "span-hold" : "span-wait";
   const open = s.state === "open";
+  const why = endLabel(p);
   const title = `${p.cls || ""} 창 ${p.phase === "hold" ? "점유" : (p.queued ? "대기열" : "대기")}`
-    + ` · ${fmtDur(spanMs(s, Date.now()))}${open ? " (진행 중)" : ""}`
+    + ` · ${fmtDur(spanMs(s, Date.now()))}${open ? " (진행 중)" : ""}${why ? ` · ${why}` : ""}`
     + `\n${(s.body || "").slice(0, 160)}\n${fmtTime(Date.parse(s.t), true)} ~ ${open ? "지금" : fmtTime(Date.parse(s.t_close), true)}`;
   const cls2 = `${cls}${open ? " span-open" : ""}${p.gave_up ? " span-gave-up" : ""}`;
   return `<rect class="${cls2} hit" data-span="${esc(s.key)}" x="${x0}" y="${y - 3}" width="${Math.max(2, x1 - x0)}" height="6" rx="2"><title>${esc(title)}</title></rect>`;
@@ -1490,6 +1550,15 @@ function eventCard(ev) {
     ${sessionTools(ev.session, ev.key.startsWith("tmsg:") || ev.key.startsWith("umsg:") ? { thread: ev.key.split(":")[1], title: ev.title } : null)}`;
 }
 
+/** The body line of a mark card: the span's pytest command, or a landing's
+ * note. Pulled out of markCard so a test can read the one expression that
+ * decides it without lifting a function that builds DOM (claunch-d4klf.1
+ * review). `body` wins for both kinds -- the card's title line already
+ * carries the title, so preferring it here would drop the command. */
+function markBody(e) {
+  return e.body || e.title || "";
+}
+
 function markCard(e) {
   const p = e.payload || {};
   const t = Date.parse(e.t);
@@ -1498,6 +1567,14 @@ function markCard(e) {
   const head = isSpan
     ? `${esc(p.cls || "")} 테스트 창 ${p.phase === "hold" ? "점유" : (p.queued ? "대기열" : "대기")}`
     : `착지 ${esc(LANDING_LABEL[p.status] || p.status || "")}`;
+  // The card's own title line already prints the span's title (the `head`
+  // above), so the body keeps `e.body` -- the pytest command. An earlier
+  // version of this fix put the title first for spans and dropped that
+  // command from every span card (claunch-d4klf.1 review). The reason goes
+  // in a facts row instead, and only when there is one: `endLabel` returns
+  // "" for a plain wait, for a timeout, and for every hold, so an
+  // unconditional row would draw an empty <dd> on most cards.
+  const endWhy = isSpan ? endLabel(p) : "";
   return `<div class="card-head"><span class="badge">${isSpan ? "테스트 창" : "leader 착지 큐"}</span>${isSpan && e.state === "open" ? `<span class="badge badge-open">진행 중</span>` : ""}</div>
     <div class="title">${head} · ${esc(isSpan ? (e.session || "(세션 없음)") : (p.issue || ""))}</div>
     <dl class="facts">
@@ -1505,12 +1582,13 @@ function markCard(e) {
       <dt>${isSpan ? "구간" : "시각"}</dt><dd>${fmtTime(t, true)}${isSpan ? ` ~ ${e.state === "open" || !e.t_close ? "지금" : fmtTime(end, true)} · ${fmtDur(end - t)}` : ""}</dd>
       ${isSpan && p.workers ? `<dt>워커</dt><dd>${p.workers}</dd>` : ""}
       ${isSpan && p.result ? `<dt>결과</dt><dd>${esc(p.result)}</dd>` : ""}
+      ${endWhy ? `<dt>종료</dt><dd>${esc(endWhy)}</dd>` : ""}
       ${!isSpan && p.branch ? `<dt>브랜치</dt><dd>${esc(p.branch)}</dd>` : ""}
       ${!isSpan && p.pr_number ? `<dt>PR</dt><dd>${esc(String(p.pr_number))}${p.pr_url ? ` · <a href="${esc(p.pr_url)}" target="_blank" rel="noopener">링크 ↗</a>` : ""}</dd>` : ""}
       ${!isSpan && p.by ? `<dt>기록</dt><dd>${esc(p.by)}${p.principal ? ` (${esc(p.principal)})` : ""}</dd>` : ""}
       ${!isSpan && p.run ? `<dt>런</dt><dd>${esc(p.workflow || "")} · ${esc(p.scope || "")}</dd>` : ""}
     </dl>
-    <div class="body">${mdLite(e.body || e.title || "")}</div><div id="result"></div>
+    <div class="body">${mdLite(markBody(e))}</div><div id="result"></div>
     ${sessionTools(e.session)}`;
 }
 
@@ -1887,7 +1965,8 @@ svg.addEventListener("mousemove", (e) => {
       const p = s.payload || {};
       const end = s.state === "open" || !s.t_close ? Date.parse(st.view.now) : Date.parse(s.t_close);
       html = `<b>${esc(p.cls || "")} 테스트 창 ${p.phase === "hold" ? "점유" : (p.queued ? "대기열" : "대기")}</b>`
-        + `${s.state === "open" ? " · 진행 중" : ""}${p.gave_up ? " · 포기" : ""}\n`
+        + `${s.state === "open" ? " · 진행 중" : ""}`
+        + `${p.gave_up ? " · 포기" : (endLabel(p) ? ` · ${esc(endLabel(p))}` : "")}\n`
         + `${esc(trunc(s.body || "", 160))}\n`
         + `세션 ${esc(s.session || "(세션 없음)")} · ${fmtTime(Date.parse(s.t), true)} ~ ${s.state === "open" || !s.t_close ? "지금" : fmtTime(end, true)}\n`
         + `${fmtDur(end - Date.parse(s.t))}${p.workers ? ` · 워커 ${p.workers}` : ""}${p.result ? ` · 결과 ${esc(p.result)}` : ""}`;
