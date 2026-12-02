@@ -18,6 +18,9 @@ B. mesh scope (two daemons, in-process peer transport)
    B3 a viewer cannot route to a session that is in no shared mesh
    B4 shadow targets sort session names with digit runs as numbers
       (s9 before s10), the order the rail draws them in
+   B5 the snapshot the worker gets is plain data, and rows agree with it
+   B6 a snapshot does not follow a roster change made after it
+   B7 Directory.list assembles its rows on a worker, not the loop
 
 C. through HTTP (two apps, raw request/response bytes like the relay's)
    C1 /api/shadows lists the remote member with its card; local ones absent
@@ -36,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from types import SimpleNamespace
 
@@ -43,6 +47,7 @@ import pytest
 from aiohttp import WSMsgType
 
 from claude_launcher import store
+from claude_launcher.daemon import mesh as mesh_mod
 from claude_launcher.daemon import peer_client, session_input, shadow, status_checks
 from claude_launcher.daemon import relay_uplink
 from claude_launcher.daemon.api import build_app
@@ -446,6 +451,111 @@ def test_targets_sort_session_names_naturally(home, tmp_path):
         await mgr.shutdown_all()
 
     asyncio.run(run())
+
+
+def test_shadow_rows_agree_with_the_snapshot_they_came_from(home, tmp_path):
+    """B5: the split changes no answer, and the snapshot is plain data.
+
+    ``/api/shadows`` copies the rosters on the loop and assembles off it
+    (claunch-dcdhi). What crosses the thread boundary must be values only:
+    no ``Mesh``, no ``Member``, no roster dict, so a peer sync rewriting a
+    roster mid-assembly cannot reach the worker.
+    """
+    _register_py_harness()
+    calls = []
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        snapshot = mm_a.shadow_snapshot()
+        assert mm_a.shadow_targets() == mesh_mod.shadow_rows(snapshot)
+        machine, meshes = snapshot
+        assert isinstance(machine, str)
+        for wire, origin, project, mesh_me, authority, links, members in meshes:
+            assert all(isinstance(v, str) for v in (wire, origin, project,
+                                                    mesh_me, authority))
+            assert isinstance(links, frozenset)
+            assert isinstance(members, tuple)
+            for row in members:
+                assert len(row) == 5
+                assert all(isinstance(v, str) for v in row[:4])
+                assert isinstance(row[4], tuple)
+        await mm_a.shutdown()
+        await mm_b.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_a_snapshot_does_not_follow_a_later_roster_change(home, tmp_path):
+    """B6: the loop's copy is a copy; the roster moving on leaves it alone.
+
+    The old traversal held the loop across the whole of ``self.list()``; a
+    roster rewritten while it ran could be walked half old and half new.
+    The snapshot is settled before the worker sees it: adding a member
+    after it changes what a NEW snapshot says and not what this one assembles.
+    """
+    _register_py_harness()
+    calls = []
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        before = mm_a.shadow_snapshot()
+        code = mm_a.invite("m")["code"]
+        cwd = tmp_path / "cwd_late"
+        cwd.mkdir()
+        mgr.create(SessionDef(name="late", harness="py", cwd=str(cwd), rows=80))
+        await mm_b.join("m@pcA", "late", handle="late", code=code)
+        held = [t["session"] for t in mesh_mod.shadow_rows(before)]
+        now = [t["session"] for t in mm_a.shadow_targets()]
+        assert "late" not in held
+        assert "late" in now
+        await mm_a.shutdown()
+        await mm_b.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_directory_list_assembles_its_rows_off_the_loop(home, tmp_path, monkeypatch):
+    """B7: the grouping/sort runs on a worker, only the copy on the loop.
+
+    The loop stood inside ``shadow_targets`` for 3.5 s on a 2,332-mesh
+    roster (claunch-dcdhi). What stays on the loop is
+    ``shadow_snapshot``; ``shadow_rows`` is pure and is what the handler
+    hands a thread.
+    """
+    _register_py_harness()
+    calls = []
+    seen = {}
+    real_rows = mesh_mod.shadow_rows
+
+    def record_rows(snapshot):
+        seen["rows"] = threading.current_thread()
+        return real_rows(snapshot)
+
+    async def no_cards(self, mesh, host):
+        # What a host answers is C1's subject on the real HTTP path; the
+        # in-process peer transport here does not carry the shadow routes.
+        return {"cards": {}}
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        monkeypatch.setattr(mesh_mod, "shadow_rows", record_rows)
+        monkeypatch.setattr(shadow.Directory, "_cards", no_cards)
+        try:
+            rows = await shadow.Directory(mm_a).list()
+        finally:
+            monkeypatch.setattr(mesh_mod, "shadow_rows", real_rows)
+        assert [r["session"] for r in rows] == ["sb"]
+        await mm_a.shutdown()
+        await mm_b.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+    assert seen["rows"] is not threading.main_thread()
 
 
 def test_host_admits_only_linked_members(home, tmp_path):

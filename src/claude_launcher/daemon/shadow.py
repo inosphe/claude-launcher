@@ -71,6 +71,7 @@ from urllib.parse import quote
 from aiohttp import WSMsgType, web
 
 from . import briefing
+from . import mesh as mesh_mod
 from . import relay_uplink
 from . import session_input
 from . import transcript_view
@@ -571,8 +572,9 @@ class Directory:
     """The viewer's list of shadows, with each host's cards cached.
 
     Built fresh from the mesh rosters on every read (:meth:`MeshManager.
-    shadow_targets`), so a member that leaves disappears at once; only the
-    host's answers are cached, per (mesh, machine), for :data:`CARD_TTL`.
+    shadow_snapshot` on the loop, :func:`mesh.shadow_rows` on a worker), so a
+    member that leaves disappears at once; only the host's answers are
+    cached, per (mesh, machine), for :data:`CARD_TTL`.
     """
 
     def __init__(self, mesh_manager) -> None:
@@ -614,7 +616,13 @@ class Directory:
         return {"cards": cards}
 
     async def list(self) -> List[dict]:
-        targets = self._mm.shadow_targets()
+        # The rosters are copied on the loop (a peer sync may rewrite one at
+        # any moment) and the grouping/sort runs on a worker: the loop held
+        # 3.5 s inside ``shadow_targets`` on a 2,332-mesh roster
+        # (claunch-dcdhi).
+        targets = await asyncio.to_thread(
+            mesh_mod.shadow_rows, self._mm.shadow_snapshot()
+        )
         wanted = sorted({
             (m["mesh"], t["machine"])
             for t in targets for m in t["meshes"] if m["linked"]

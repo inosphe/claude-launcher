@@ -779,6 +779,56 @@ def _natural_name(name: str) -> tuple:
     )
 
 
+def shadow_rows(snapshot: tuple) -> List[dict]:
+    """The shadow list assembled from :meth:`MeshManager.shadow_snapshot`.
+
+    Pure: it reads no manager, no mesh and no roster, so it runs on a worker
+    thread while the loop keeps serving (claunch-dcdhi). ``snapshot`` is
+    ``(machine, meshes)`` as :meth:`MeshManager.shadow_snapshot` builds it.
+
+    ``_is_local`` is spelled out here over the captured values: a primary
+    row is ours when it carries our relay name; on a mirror, a row with no
+    machine or with ours. A member that is not ours is a shadow of the
+    daemon it names (or of the mesh's authority when its row names none).
+    """
+    machine, meshes = snapshot
+    rows: Dict[Tuple[str, str], dict] = {}
+    for (wire, origin, project, mesh_me, authority, links, members) in meshes:
+        # Mesh.name and Mesh.primary as the loop read them: each is cheap
+        # once and not 2,300 times (claunch-dcdhi).
+        name = f"{wire}@{origin}" if origin else wire
+        primary = "" if not authority or authority == mesh_me else authority
+        me = machine or mesh_me
+        # Handles in order, as the roster read used to walk them: two rows
+        # that answer for one session land in the ``meshes`` list in that
+        # order. The sort is cheap here and used to sit on the loop.
+        for handle, session, member_machine, role, subroles in sorted(members):
+            if primary:
+                local = bool(me) and member_machine == me
+            else:
+                local = member_machine in ("", me)
+            if local or not session:
+                continue
+            host = member_machine or authority
+            row = rows.setdefault(
+                (host, session),
+                {"machine": host, "session": session, "meshes": []},
+            )
+            row["meshes"].append({
+                "mesh": name,
+                "wire": wire,
+                "project": project,
+                "handle": handle,
+                "role": role,
+                "roles": [role, *subroles],
+                "linked": host in links,
+            })
+    return [
+        rows[k]
+        for k in sorted(rows, key=lambda k: (k[0], _natural_name(k[1])))
+    ]
+
+
 #: The role that leads a mesh, and the subrole every leader holds with it
 #: (claunch-lhgfx): a leader is always one who may merge.
 LEADER_ROLE = "leader"
@@ -9857,6 +9907,42 @@ class MeshManager:
             return ""
         return member.machine or mesh.authority
 
+    def shadow_snapshot(self) -> tuple:
+        """The rosters as plain tuples, read on the loop; see ``shadow_rows``.
+
+        This is the half of :meth:`shadow_targets` that has to happen on the
+        event loop: a roster dict may be rewritten by a peer sync at any
+        moment, so the loop copies what it needs into plain data and nothing
+        off it touches a member dict afterwards (claunch-dcdhi). The copy is
+        one attribute read and one tuple per member; the grouping and the
+        natural-name sort -- the expensive half -- run on a worker thread in
+        :func:`shadow_rows`.
+
+        Returns ``(machine, meshes)``: this daemon's relay name, and one
+        ``(wire, origin, project, me, authority, links, members)`` per mesh,
+        where ``members`` is ``(handle, session, machine, role, subroles)``
+        per roster row. Everything :func:`shadow_rows` needs to settle "is
+        this member ours" and how the mesh is spelled is in the tuple:
+        ``mesh.name`` (``wire`` plus ``origin``) and ``mesh.primary`` (rank
+        against ``authority``) are derived from it rather than read here.
+        """
+        machine = self.machine
+        meshes = []
+        for mesh in self.list():
+            meshes.append((
+                mesh.wire_name,
+                mesh.origin,
+                mesh.project or projects.DEFAULT,
+                mesh.me,
+                mesh.authority,
+                frozenset(mesh.links),
+                tuple(
+                    (m.handle, m.session, m.machine, m.role, tuple(m.subroles))
+                    for m in mesh.members.values()
+                ),
+            ))
+        return machine, meshes
+
     def shadow_targets(self) -> List[dict]:
         """Every other daemon's member of every mesh held here, grouped per
         (machine, session) — one session in two meshes is one shadow.
@@ -9874,31 +9960,12 @@ class MeshManager:
         them in this order (``shadowLineage`` keeps it and lays a spawned
         session under the one that spawned it), and a string sort would file
         ``s100`` between ``s10`` and ``s11``.
+
+        Synchronous callers (tests, CLI paths) get the whole thing in one
+        call. The HTTP path (:func:`daemon.shadow.Directory.list`) takes the
+        two halves apart and runs only :meth:`shadow_snapshot` here.
         """
-        rows: Dict[Tuple[str, str], dict] = {}
-        for mesh in self.list():
-            for handle in sorted(mesh.members):
-                member = mesh.members[handle]
-                host = self.host_machine(mesh, member)
-                if not host or not member.session:
-                    continue
-                row = rows.setdefault(
-                    (host, member.session),
-                    {"machine": host, "session": member.session, "meshes": []},
-                )
-                row["meshes"].append({
-                    "mesh": mesh.name,
-                    "wire": mesh.wire_name,
-                    "project": mesh.project or projects.DEFAULT,
-                    "handle": member.handle,
-                    "role": member.role,
-                    "roles": list(member.roles),
-                    "linked": host in mesh.links,
-                })
-        return [
-            rows[k]
-            for k in sorted(rows, key=lambda k: (k[0], _natural_name(k[1])))
-        ]
+        return shadow_rows(self.shadow_snapshot())
 
     def shadow_route(self, machine: str, session: str) -> Tuple[Mesh, Member]:
         """The mesh (and member row) to reach ``machine``'s ``session`` through.
