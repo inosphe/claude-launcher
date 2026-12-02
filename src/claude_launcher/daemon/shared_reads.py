@@ -56,10 +56,14 @@ The cadence follows the readers (claunch-0ephi.14). A write wakes the builder
 for one build, and a read of a key it warms brings the next build forward to
 within :data:`MIN_GAP` and restarts its backoff, so an open dashboard is
 followed at the poll cadence; a read of a key it does not warm is the request
-path's own and does not count. A name nothing has warmed-key-read for
-:data:`READER_IDLE` seconds is held at :data:`MAX_IDLE` whatever its bytes
-do -- a live rail's bytes change with every session's activity, so "the same
-bytes twice" alone never backed it off.
+path's own and does not count. The builder never schedules a build of its own
+while someone is reading: it waits for the next read to pull it forward, so a
+prebuilt answer is served at most as old as the distance between two reads of
+that key -- 5 s for the rail on the 2026-12-02 boot, one poll interval -- and
+never older than the reader's own next poll. A name nothing has
+warmed-key-read for :data:`READER_IDLE` seconds is held at :data:`MAX_IDLE`
+whatever its bytes do -- a live rail's bytes change with every session's
+activity, so "the same bytes twice" alone never backed it off.
 """
 
 from __future__ import annotations
@@ -351,7 +355,6 @@ class _TargetState:
     target: PrebuildTarget
     next_at: float = 0.0
     interval: float = MIN_GAP
-    last_bytes: Optional[tuple] = None
     last_publish: Optional[float] = None
     #: Set by :meth:`SharedReads.wrote`: the next build must not back off.
     woken: bool = False
@@ -730,9 +733,6 @@ class SharedReads:
             counters.build_seconds.append(round(elapsed, 3))
             idle = counters.last_hit is None or now - counters.last_hit > READER_IDLE
             if ok:
-                signature = tuple(bodies)
-                changed = state.last_bytes != signature
-                state.last_bytes = signature
                 if state.woken:
                     # A write woke this build: it is the one that brings the
                     # store forward for whoever reads next, so it is never
@@ -740,27 +740,30 @@ class SharedReads:
                     state.interval = MIN_GAP
                     wait = max(MIN_GAP, elapsed + MIN_GAP)
                 elif idle:
-                    # Nobody has asked for this name within READER_IDLE: hold
-                    # the gap at MAX_IDLE. "The same bytes twice" is not the
-                    # signal here -- a live rail's bytes change with every
-                    # session's activity, so on the 2026-12-02 boot that branch
-                    # never fired (prebuild_skipped 0 of 808 builds) and the
-                    # target was rebuilt every MIN_GAP for no reader
-                    # (claunch-0ephi.14). A read pulls next_at forward, and a
-                    # write wakes the builder.
+                    # Nobody has read a warmed key of this name within
+                    # READER_IDLE: hold the gap at MAX_IDLE. "The same bytes
+                    # twice" is not the signal here -- a live rail's bytes
+                    # change with every session's activity, so on the
+                    # 2026-12-02 boot that branch never fired (prebuild_skipped
+                    # 0 of 808 builds) and the target was rebuilt every MIN_GAP
+                    # for no reader (claunch-0ephi.14). A read pulls next_at
+                    # forward, and a write wakes the builder.
                     state.interval = MAX_IDLE
                     wait = max(MIN_GAP, elapsed + MIN_GAP, MAX_IDLE)
                     counters.prebuild_skipped += 1
-                elif changed:
-                    state.interval = MIN_GAP
-                    wait = max(MIN_GAP, elapsed + MIN_GAP)
                 else:
-                    # A watched but quiet target: the same bytes twice means
-                    # the next look can wait longer. A write or a read resets
-                    # this.
-                    state.interval = min(MAX_IDLE, max(state.interval * 2, MIN_GAP))
-                    wait = max(MIN_GAP, elapsed + MIN_GAP, state.interval)
-                    counters.prebuild_skipped += 1
+                    # Somebody is reading: the next build is the one their
+                    # next read asks for, so the builder schedules none of its
+                    # own and waits out the longest gap. Building on its own
+                    # at MIN_GAP while a dashboard polled every five seconds
+                    # produced 4.8 builds per read (measured with the same app
+                    # on both trees), and each build is what this issue is
+                    # about. The reader's next poll pulls ``next_at`` to
+                    # within MIN_GAP, so the answer it gets is at most one
+                    # read interval old -- the bound the module docstring
+                    # states.
+                    state.interval = MAX_IDLE
+                    wait = max(MIN_GAP, elapsed + MIN_GAP, MAX_IDLE)
                 state.woken = False
                 state.next_at = now + wait
             else:

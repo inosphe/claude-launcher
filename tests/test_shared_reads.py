@@ -704,10 +704,12 @@ def test_a_target_nobody_reads_holds_the_longest_gap(home):
     assert state.woken is True
 
 
-def test_a_watched_target_backs_off_only_on_unchanged_bytes(home):
-    """With a reader inside READER_IDLE the gap doubles while the bytes stay
-    the same and stops at MAX_IDLE; the reader, not the clock alone, decides
-    whether the target counts as watched."""
+def test_a_watched_builder_waits_for_the_next_read(home):
+    """While someone reads the key, a build schedules no successor of its own:
+    it waits out MAX_IDLE and the next read pulls it forward. That is what
+    keeps prebuilds at or below the number of reads -- a rebuild every MIN_GAP
+    while a dashboard polled every five seconds produced 4.8 builds per read
+    (claunch-0ephi.14)."""
 
     clock = Clock()
     handler = _Stable()
@@ -726,9 +728,9 @@ def test_a_watched_target_backs_off_only_on_unchanged_bytes(home):
     finally:
         loop.close()
     stats = reads.stats()["routes"]["counted"]
-    # 1 s (the first build changed) -> 2 -> 4 -> 8 while the bytes stay equal.
-    assert state.interval == 8.0
-    assert stats["prebuild_skipped"] == 3
+    assert state.interval == shared_reads.MAX_IDLE
+    assert state.next_at == clock.now + shared_reads.MAX_IDLE
+    assert stats["prebuild_skipped"] == 0
     assert stats["last_hit_age_s"] == 0.0
 
 
