@@ -187,6 +187,48 @@ def _queued(loop, recipe):
     return handles
 
 
+def _census_rows(census, ours):
+    """``census`` restricted to the names in ``ours``, order preserved.
+
+    The one place the narrowing lives, so a test that names it is testing the
+    code that ships. Callers pass the names they queued; foreign rows drop out.
+    """
+    return [row for row in census if row[0] in ours]
+
+
+def _census_of_recipe(recipe):
+    """The census rows for ``recipe``'s names, and nothing else's.
+
+    The ready queue is shared. Windows' ProactorEventLoop keeps a
+    ``call_soon(self._loop_self_reading)`` ready during ``run_forever()``
+    (``asyncio/windows_events.py``), and this file already subtracts that same
+    row as ``base_ready`` in
+    ``test_stall_log_reports_queue_sizes_after_the_wake_up``. Such a row is a
+    legitimate census entry, so comparing the whole census to the expected list
+    would fail on a correct implementation wherever one is present -- a false
+    red. These tests therefore compare only the rows for the names they queued;
+    a foreign row is not theirs to judge (claunch-47edk, found in review four).
+
+    Dropping foreign rows cannot hide a fault in what is left: the census is one
+    row per name, so every queued name contributes exactly one row, and the
+    expected list names each of them. A dropped row, a wrong count and a wrong
+    order all still fail.
+    """
+    ours = {name for name, _ in recipe}
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        handles = _queued(loop, recipe)
+        try:
+            census = LoopLag()._ready_census(loop)
+        finally:
+            for handle in handles:
+                handle.cancel()
+        return _census_rows(census, ours), census
+
+    return asyncio.run(go())
+
+
 def test_the_census_ranks_by_count():
     """Most frequent first, on a queue whose counts actually differ.
 
@@ -194,24 +236,16 @@ def test_the_census_ranks_by_count():
     axis is not a no-op. The expected list is compared whole rather than by an
     ordering property, because an ordering comparison stays true for any input
     whose counts all happen to be equal -- which is exactly the state a
-    degenerated recipe produces (claunch-47edk, found in review twice).
+    degenerated recipe produces (claunch-47edk, found in review twice). For why
+    the comparison covers only this test's names, see ``_census_of_recipe``.
     """
     recipe = (("cold", 1), ("hot", 3), ("warm", 2))
-
-    async def go():
-        loop = asyncio.get_running_loop()
-        handles = _queued(loop, recipe)
-        try:
-            return LoopLag()._ready_census(loop)
-        finally:
-            for handle in handles:
-                handle.cancel()
-
-    census = asyncio.run(go())
+    rows, census = _census_of_recipe(recipe)
     expected = [("hot", 3), ("warm", 2), ("cold", 1)]
-    assert census == expected, (
-        f"count order wrong, or the input degenerated: {census}\n"
-        f"  counts={[c for _, c in census]} (want 3, 2, 1 and no tie)"
+    assert rows == expected, (
+        f"count order wrong, or the input degenerated: {rows}\n"
+        f"  counts={[c for _, c in rows]} (want 3, 2, 1 and no tie)\n"
+        f"  (whole census for context: {census})"
     )
 
 
@@ -223,25 +257,66 @@ def test_the_census_breaks_ties_by_name():
     insertion would print a different line for the same queue from one wake-up
     to the next, which is the one thing an operator comparing two incidents
     cannot have. The recipe lists its names out of alphabetical order so an
-    insertion-ordered census fails here too.
+    insertion-ordered census fails here too. For why the comparison covers only
+    this test's names, see ``_census_of_recipe``.
     """
     recipe = (("gamma", 2), ("alpha", 2), ("beta", 2))
+    rows, census = _census_of_recipe(recipe)
+    expected = [("alpha", 2), ("beta", 2), ("gamma", 2)]
+    assert rows == expected, (
+        f"tie break wrong, or the input degenerated: {rows}\n"
+        f"  names={[n for n, _ in rows]} (want alphabetical within one count)\n"
+        f"  (whole census for context: {census})"
+    )
+
+
+@pytest.mark.parametrize("foreign_name", ["_loop_self_reading", "aaa_foreign"])
+def test_a_foreign_ready_row_does_not_fail_the_ordering_tests(foreign_name):
+    """A ready callback this suite did not queue must not turn the tests red.
+
+    This is the regression for the false red that made the two tests above
+    compare only their own names: with a whole-census comparison they failed on
+    a correct implementation whenever a foreign row was present, and a mutation
+    could not reveal that because the mutant broke the same way
+    (claunch-47edk, found in review four).
+
+    Two names, and both matter. ``_loop_self_reading`` is the row Windows'
+    ProactorEventLoop actually keeps ready. ``aaa_foreign`` sorts ahead of every
+    recipe name, so if the comparison ever went back to the whole census the
+    ordering tests would fail on position rather than only on an extra row --
+    that is the shape the live one has. ``loop._ready`` is seeded directly here
+    because a real foreign handle cannot be produced on the selector loop this
+    suite runs on; the seeding is the point, not a workaround.
+    """
+    expected = [("hot", 3), ("warm", 2), ("cold", 1)]
 
     async def go():
         loop = asyncio.get_running_loop()
-        handles = _queued(loop, recipe)
+        handles = _queued(loop, (("cold", 1), ("hot", 3), ("warm", 2)))
+
+        def foreign():
+            pass
+        foreign.__qualname__ = foreign_name
+        extra = loop.call_soon(foreign)
         try:
-            return LoopLag()._ready_census(loop)
+            census = LoopLag()._ready_census(loop)
         finally:
+            extra.cancel()
             for handle in handles:
                 handle.cancel()
+        return census
 
     census = asyncio.run(go())
-    expected = [("alpha", 2), ("beta", 2), ("gamma", 2)]
-    assert census == expected, (
-        f"tie break wrong, or the input degenerated: {census}\n"
-        f"  names={[n for n, _ in census]} (want alphabetical within one count)"
-    )
+    assert any(name == foreign_name for name, _ in census), (
+        f"the foreign row was not in the queue at all, so this proves nothing: "
+        f"{census}")
+    # Run the shipped helper, not a copy of its filter: a test that filtered
+    # here itself would stay green if the helper lost its narrowing, which is
+    # the same "the test does not reach the code it names" defect this file
+    # has been about (claunch-47edk, review four).
+    rows = _census_rows(census, {name for name, _ in expected})
+    assert rows == expected, (
+        f"a foreign ready row broke the ordering: {census}")
 
 
 def _distinct_named_callbacks(loop, how_many):
