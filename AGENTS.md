@@ -1,5 +1,7 @@
 # AGENTS.md — 이 저장소에서 에이전트가 지키는 규칙
 
+CLAUDE.md는 이 파일에서 `tools/sync_claude_md.py`가 생성하는 사본이다 — 직접 고치지 않고, 이 파일을 고친 뒤 `uv run --no-sync python tools/sync_claude_md.py`로 다시 만든다(`--check`가 드리프트를 잡는다).
+
 ## 워크플로(cflow)는 패키지 안이 정본이다
 
 - 정본은 `src/claude_launcher/workflows/*.yaml` 하나뿐이다. 워크플로 문구·스텝·
@@ -53,6 +55,13 @@
   (보드의 저장소는 데이터베이스이고, 이 저장소의 보드는 embedded 라
   `.beads/embeddeddolt/` 다. shared-server 보드면 이 머신의 서버 안에 있다.
   `claunch beads where` 가 그 위치를 알려 준다).
+- **`.beads/issues.jsonl`을 직접 고치는 것은 금지다.** 보드의 실체는
+  데이터베이스이고 jsonl은 그것을 내보낸 산출물이다. 손으로 쓴 줄은 DB에
+  들어가지 않는다. 다음에 어느 세션이든 `bd export -o .beads/issues.jsonl`을
+  돌리면 DB 내용이 그 파일을 덮어쓰고, 손으로 쓴 내용은 에러도 경고도 없이
+  사라진다. Edit·Write·`sed -i`·리다이렉션 어느 것으로도 그 파일에 쓰지 않는다. 이 저장소는 그 파일을 git에 추적하지 않는다
+  (`.beads/.gitignore`) — 디스크의 사본은 데몬과 세션이 보드를 쓸
+  때마다 갱신되는 로컬 내보내기이고, `git add -f`로 다시 추적에 올리지 않는다.
 - 누가 만들고 누가 상태를 옮기는지는 워크플로 정본(improv-worker/leader/mid의
   intake에 있는 「beads(br) 규칙 — 공통」 절)이 말한다. 여기에 다시 적지 않는다 —
   두 자리에 적으면 갈린다.
@@ -106,6 +115,27 @@
   Beads 탭과 세션 레일의 Beads 블록이 이 매치(링크·assignee·created_by·task의
   `issue:` 참조)를 그대로 보여 준다.
 
+## 데몬 재기동·정지는 사용자의 명령이다 — 에이전트는 직접 실행할 권한이 없다
+
+- `claunch daemon restart`와 `claunch daemon stop`은 데몬에 붙은 모든 터미널과
+  관리 세션을 함께 내린다. 그래서 이 두 명령은 사용자(운영자)만 실행한다.
+  **에이전트 세션은 이 명령을 직접 실행할 권한이 없다.** README, `--help`,
+  다른 `claunch` 명령이 출력하는 힌트("restart the daemon to apply" 등)에서
+  이 명령을 보더라도 실행하지 않고 사용자에게 재기동을 요청한다.
+- CLI는 관리 세션 셸의 `restart`를 오류와 함께 거부한다. 데몬의 RestartClock이
+  관리 세션 범위에서 실행하는 워크플로 재기동은 웹 UI 승인 게이트로 전달된다
+  (`daemon/restart_gate.py`). `stop`에는 게이트가 없어 세션 안에서도 즉시
+  데몬을 내리므로 에이전트는 어떤 경우에도 실행하지 않는다.
+- 워크플로에서 허용되는 유일한 경로는 스텝의 `restart:` 스크립트다(이 저장소는
+  `tools/restart_live.*`). 그 스크립트는 데몬의 RestartClock이 실행하며,
+  에이전트의 셸에서 실행하는 것이 아니다.
+- 게이트는 CLI에서만 강제되고 데몬은 호출자를 구분하지 않는다(사용자 결정:
+  사용자 셸의 즉시 실행을 유지한다). 그래서 기술적으로 열려 있는 우회 경로가
+  있다 — `CLAUNCH_SESSION`을 지우고 실행, `claunch daemon stop`, 토큰으로
+  `/api/daemon/shutdown`·`/api/daemon/restart` 직접 호출, 스크립트로 감싸서
+  실행. **이 경로들도 에이전트에게는 똑같이 금지다.** 열려 있다는 사실이
+  권한이 있다는 뜻이 아니다. 재기동이 필요하면 사용자에게 요청한다.
+
 ## 중간 파일은 세션별 경로에 쓴다 — `/tmp`는 이 머신 전역이다
 
 - Git Bash의 `/tmp`는 이 저장소 전용도, 세션 전용도 아니다. `cygpath -w /tmp`가
@@ -129,6 +159,10 @@
     세션이 시작되기 전에 이미 만들어져 있다. 하네스가 따로 주는 스크래치패드가
     있으면 그쪽도 같은 용도다.
   - 굳이 `/tmp`를 써야 하면 파일 이름에 세션을 넣는다: `/tmp/$CLAUNCH_SESSION-...`.
+  - 테스트 산출물 중 pytest basetemp 밖의 것(브라우저 프로필, playwright 리포트,
+    node 테스트 출력)은 `$CLAUNCH_TEST_DIR`(테스트 산출물 루트의 세션별 하위
+    디렉터리, kill/아카이브 시 데몬이 회수)에 쓴다. 루트는 `daemon.test_output_dir`
+    설정으로 명시한다(미설정 시 Windows `C:/t`, POSIX `<런처 홈>/basetemp`).
   - 저장소가 실행하는 파일에 고정 이름 `/tmp/<이름>`이 들어오면
     `uv run --no-sync python tools/check_tmp_paths.py`가 거절한다
     (대상: `tools/`, `src/claude_launcher/`의 스크립트와 워크플로의 명령 줄).
@@ -140,7 +174,13 @@
     (`<런처 홈>/basetemp/<세션>-<job>w`)와 다른 세션의 basetemp를 지우지 않는다.
     정리는 스윕이 비어 있는 구간에, 사용자 승인 범위(claunch-zrpa4)에서만 한다.
     pytest는 explicit basetemp 안의 테스트 디렉터리가 사라지면 `FileNotFoundError`로
-    실패한다(claunch-zbu54.1: 스윕 job ca5e348e 원인 미상, 삭제 주체 미기록).
+    실패한다. 지운 주체는 `tools/changed_tests.py`의 `prune_basetemps`였다
+    (claunch-sav1d): 이름 순서로 오래된 것부터 지우면서 살아 있는 실행을 가리지
+    않았고, 트레인은 `CLAUNCH_SESSION`이 없어 `worker` 네임스페이스를 공유했다.
+    두 규칙으로 고정한다 — 트레인 basetemp는 `train-<tid>` 네임스페이스를 쓰고,
+    프루너는 mtime이 최근인 디렉터리와 `popen-gw*`가 살아 있는 디렉터리를 건너뛴다.
+    데몬 리퍼는 지울 때마다 `basetemp-history.jsonl`에 남기므로, 이력 없는 소실은
+    프루너가 지운 것이다.
   - **이미 `/tmp`를 왕복시킨 측정이 있으면 다시 잰다.** 값이 맞았는지가 아니라
     근거가 섰는지가 문제다.
   - 손으로 친 재현 스크립트는 `uv run --no-sync python tools/isolated_home.py --
@@ -152,6 +192,262 @@
     그 자리였다. pytest 안의 같은 격리는 `tests/conftest.py`의 autouse `home`
     픽스처가 맡는다.
 
+## 테스트 계층 — T0·T1은 느린 꼬리를 제외하고 T2는 browser 하네스를 뺀 전체를 실행한다
+
+**정책 전문은 prompt pack `test-policy`에 있다.** 계층 정의, 느린 꼬리 마커 규칙,
+실행 모드, 표본 비율, 브라우저 하네스의 기본 skip 성질이 그 팩에 있고, 이 절은
+이 저장소에만 해당하는 수치와 상태를 남긴다. 팩이 오프닝에 없으면 `prompt_pack`으로
+읽는다.
+
+테스트 규칙은 그 팩 하나가 아니다 — 격리는 `test-isolation`(이 저장소에서는 오프닝에
+늘 실린다), pytest가 아닌 명령은 `non-pytest-project`, 산출물 경로는 `common`이
+정한다. `test-policy`의 「이 팩이 정하지 않는 것」 절이 그 구분을 담는다.
+
+- **새 워크트리에서는 표적 실행 전에 그 트리의 테스트 환경을 만든다.** `uv sync --extra test --directory <worktree>`로 그 트리의 `.venv`를 채운 뒤 표적 실행을 띄운다. 테스트 환경이 없는 트리에서 `uv run --no-sync`를 먼저 돌리면 의존성 없는 `.venv`가 서고, `changed_tests` 런치가 다른 체크아웃의 pytest를 가리켜 exit 2로 거절된다(claunch-mhgd3).
+
+- 꼬리에 들어가는 테스트(`821da79b` 기준, 전체 수집 11,077건):
+
+  | 원천 마커 | 건수 | 위치 | 상태 |
+  |---|---|---|---|
+  | `worktree` | 116 | `test_worktree.py` 73, `test_worktree_create_hook.py` 21, `test_worktree_inventory.py` 19, `test_cli_beads.py` 2, `test_migrate_session.py` 1 | 기존 마커 |
+  | `slow_shim` | 31 | `test_routing.py` 21, `test_metering.py` 5, `test_routing_dynamic.py` 5 | 기존 마커 |
+  | `browser` | 57 | `test_web_topology.py::test_browser_harness` (`BROWSER_CHECKS`) | 신규 마커. Playwright가 없으면 모두 skip |
+
+  합계 204건이고 나머지 10,873건이 T0·T1 대상이다. 소요 시간 근거는 아직 없다.
+  `--durations` 데이터가 도착하기 전까지
+  위 세 마커 이외의 느린 테스트는 후보로만 두며 마커를 붙이지 않았다.
+- T2(`tools/sweep.py`)의 명령은 `-m "not browser"` 하나를 단다(claunch-x221m, 사용자
+  결정 d-browser). 표현식의 정본은 `test_tiers.SWEEP_EXPR`이다. 하네스는 착지 후
+  `tools/browser_job.py --post-landing`만 판정한다. 근거는 claunch-nn4sa의 측정이다:
+  shard 2의 초과분 287–462 s가 하네스 137건이었고, 같은 tip에서 post-landing이 같은
+  하네스를 다시 실행했으며, 스윕 4건이 모두 하네스 실패로 failed였다. 스윕 영수증의
+  `browser`(`excluded`, `expr`, `judged_by`)가 제외 사실을 적는다. 그래서 green 스윕
+  영수증은 하네스에 대한 판정을 담지 않는다. `worktree`·`slow_shim`은 스윕에 남는다.
+- `tests/test_test_tiers.py`는 `SOURCE_MARKERS`를 위 표의 세 마커
+  (`worktree`, `slow_shim`, `browser`)에 고정한다. 마커를 더하거나 빼려면 이 표와
+  테스트를 함께 바꾼다.
+- 수정 필요 항목: `worktree.py`나 `routing` 코드를 고친 라운드는 같은 이름의
+  테스트 모듈이 대부분 꼬리여서 T0에서 거의 아무것도 실행하지 않는다.
+  이 경우 `--with-tail`로 실행하거나 T2 결과를 기다려야 한다. 직접 대응하는
+  테스트 모듈을 변경한 경우 꼬리를 유지할지는 정책 결정이 필요하다.
+- **하네스를 건드린 회차는 그 실행이 꼬리를 스스로 켠다**(claunch-swoah). 변경
+  파일이 `tests/web/`, `src/claude_launcher/web/static/`,
+  `tests/test_web_topology.py` 가운데 하나를 지나면 `test_tiers.promotes_tail`이
+  참이 되고, `changed_tests.py`가 그 실행의 `-m`을 `LIFTED_EXPR`로 올린다. 조건 목록은
+  `test_tiers.HARNESS_PATHS` 한 곳에 있고 `EXPLICIT_GUARDS`의 웹 항목과 같은 쌍을
+  반대에서 읽은 것이다.
+  - **승격된 sampling 실행은 표본을 유지한다**(claunch-3j2lj.1). 선택의 핵심 테스트는
+    다른 sampling 실행과 같이 표본 1차(red면 2차 확장)로 돌고, 선택 안의 꼬리 테스트
+    (`test_tiers.PROMOTED_TAIL_EXPR`, `slow_tail and not browser`)는 따로 수집해 1차에
+    전부 넣는다. 2차와 그 base 비교도 꼬리를 올린 `-m`으로 돈다. 꼬리 수집이 실패하면
+    선택 전체를 꼬리와 함께 한 번 돌리고 키는 `"tail"`이다. 손으로 준 `--with-tail`은
+    지금처럼 sampling을 끄고 선택 전체를 돈다. 근거: 2026-11-12~26 표적 실행 시간의
+    73%가 승격 실행이었고, 승격 실행 77개의 junit에 표본을 적용한 추정이 테스트 시간
+    0.37배였다(claunch-3j2lj.1 ESTIMATE 코멘트).
+  - **꼬리를 올린 실행도 `browser`는 돌리지 않는다**(claunch-ry8in). 올린 실행의
+    `-m`은 `not browser`(`test_tiers.LIFTED_EXPR`)이고, 승격이 돌리는 것은
+    `worktree`·`slow_shim`이다. 하네스의 판정은 이 머신에서 실행마다 바뀌어(15 s
+    대기 예산, 원인 미상) 한 번의 실행이 착지 게이트를 정할 수 없다.
+    착지 경로는 하네스를 기다리지 않는다(claunch-rq1x6, 사용자 결정 th-19b1e5).
+    지연 스윕 job이 스윕 판정 뒤 같은 체크아웃에서 `tools/browser_job.py
+    --post-landing`을 돌린다: sweep holder가 없고 window queue가 빈 때 시작하고(대기 상한
+    1800 s, 넘으면 하네스 0회로 `cannot_tell`, claunch-1u6u6.3), 착지한 master tip만,
+    하네스마다 1회, 재시도 없음, 대기 예산 15000 ms, 전체 시간 상한 3600 s. 시간
+    초과로만 실패한 하네스는 게이트가 skip하고 영수증의 `timeout_skipped`에 적히며,
+    비교·재확인·통지의 대상이 되지 않는다(2026-11-30 사용자 결정, 아래 브라우저 하네스
+    절). 하네스별 직전 측정값(조상 커밋의 착지 후 실행 중 그 하네스를
+    passed/failed로 잰 가장 늦은 값)이 통과였다가 실패한
+    하네스는 그 하네스만 직전 tip과 이번 tip에서 3회씩 다시 돌려,
+    직전 tip이 전부 통과하고 이번 tip이 전부 실패할 때만 `regressed`로 리더에게
+    통지된다(claunch-1u6u6.2). 확인되지 않은 것은 `unstable`로 영수증에만 남는다. 그
+    하네스를 잰 최근 5개 영수증 중 통지되지 않은 실패가 3개 이상이면 `persistent`로 한
+    번 통지된다(claunch-1u6u6.4). 리더의
+    handle-regression은 그 결과로 수정 이슈를 열지 않는다(claunch-kyyyf — 판정이
+    실행마다 바뀌는 원인이 미상인 동안, 되돌림은 claunch-ayxtq). 체크아웃의
+    `browser_job.py`에 `--post-landing`이 없는 옛 SHA의 job은 `skipped`로 기록된다.
+    `merge_ready`의 exit 6과 `--browser-skip`은
+    없어졌고, improv-worker-v2의 `browser-job`·`browser-skip-gate` 노드도 없다.
+    착지 후 실행은 이 tip의 격리 목록 `tests/web/browser_quarantine.json`(하네스 →
+    조사 이슈·근거, claunch-s2vtp)에 오른 하네스를 돌리지 않는다. 손으로 돌리는 반복
+    판정(옵션 없는 `browser_job.py`)은 base와 tip이 모두 올린 하네스만 빼고, 그
+    영수증은 착지 판정에 쓰이지 않는다.
+    규칙 전문은
+    `test-policy` 팩의 「브라우저 하네스는 착지 게이트를 정하지 않는다」 절이다. 아래 claunch-swoah 이력의
+    「하네스가 표적 실행에서 돈다」는 서술은 이 변경 전의 것이다.
+  - 예외는 **마커가 아니라 선택 규칙**이 만든다. `SOURCE_MARKERS`는 그대로이고
+    `browser`는 여전히 꼬리다. 회차 2(claunch-q72iy)가 그 실측이다: 표적 1123
+    green 인데 손댄 하네스는 빨갰고, 그 회차는 `NODE_PATH`를 세워 손으로 메꿨다.
+  - 비용은 `-m`이 전역이라 선택 전체의 꼬리다. 수는 **하네스 수에 딸려 움직이므로
+    여기에 박지 않는다** — 이 회차 하나에서도 master 가 하네스를 두 번 더해 86 → 89
+    로 갔고, 박아 둔 수치는 그때마다 낡았다(두 번 고쳤고 세 번째에 규칙으로 바꿨다).
+    읽는 법: 선택의 꼬리 건수는 `tests/test_web_topology.py` 하나면 하네스 수와
+    같고, `app.js` 가 끄는 30개 모듈이면 하네스 수 + 5(다른 모듈의 느린 시험)다.
+    웹 표면을 안 건드린 회차는 0건이다. 자기 실행의 실제 값은 영수증의
+    `tail_counts` 에서 읽는다 — 그것이 이 산문 대신 재는 자리다.
+  - 영수증이 그 사실을 스스로 싣는다: `tail_excluded`(이번 실행이 꼬리를
+    뺐는가)와 `tail_counts`(선택 안의 꼬리 건수, 수집만 해서 센다). `tail_counts`
+    가 `null` 이면 **모름**이고 0 과 다르다 — `r[...]`를 0 으로 접지 않는다.
+  - `tail_reason` 은 **어느 문으로 들어왔는가**를 적는다: `"full"` / `"--with-tail"`
+    / `"harness"` / `null`(뺐다). 손으로 켠 실행과 게이트가 승격한 실행을 나중에
+    구분할 수 없으면 `tail_excluded: false` 만으로는 「누가 결정했는가」가 사라진다.
+    네 갈래는 `changed_tests.tail_reason_for` 한 곳에 있고 `full` > `--with-tail` >
+    `harness` > `null` 순서다.
+  - 계수기는 `<repo>` 안에서 pytest 를 띄우므로 **그 트리를 건드리지 않는다**:
+    `PYTHONDONTWRITEBYTECODE=1` 을 세운다. collection 이 모듈을 import 하면
+    `__pycache__` 가 생기고, `.gitignore` 가 그것을 가리지 않는 저장소에서는
+    **영수증 키의 트리 해시가 계측 중에 움직인다**(실측: 영수증은 `94b92b1d` 로
+    접혔는데 계측 뒤 트리는 `fc46dde0` — 시험 37건이 빨개져 드러났다).
+  - 표적 영수증 키가 꼬리 축을 갖는다: partial `""`, partial+tail `"tail"`,
+    `full` `"full"`(꼬리를 내포하므로 안 움직인다), sampling `"sampling:0.3"`,
+    하네스 승격 sampling `"sampling:0.3+tail"`(표본 실행이라 `"tail"` 실행의 판정으로
+    쓰이지 않는다), `--with-tail` sampling `"tail"`(sampling을 끄고 선택 전체를 돈다).
+    승격 sampling의 조회는 자기 키가 없을 때 `"tail"` 영수증도 읽는다 — 선택 전체와
+    꼬리를 돈 green은 그 표본과 꼬리를 포함한다. 영수증의 `reuse.selection`은 파일
+    이름의 variant로 기록되고(꼬리 수집이 실패해 선택 전체를 돈 승격 sampling 실행은
+    `"tail"`), 조회는 찾은 영수증의 variant로 비교한다(`changed_tests.rekey`). 그래서
+    `--with-tail`·승격 partial의 green과 그 폴백 영수증이 서로를 재사용한다.
+    규칙은 `changed_tests.receipt_variant` 한 곳이다(claunch-3j2lj.1).
+  - `count_tail_tests`의 수집 명령에 `-q`를 **두 번 넣지 않는다**. pytest는
+    `-q`가 둘이면 `tests/test_x.py: 86` 형식으로 바꾸고 `collected` 낱말이 없어
+    파싱이 「모름」이 된다. 그리고 `86/382 tests collected`의 꼬리는 앞 숫자다.
+
+## T0·T1의 실행 모드 — sampling | partial | full
+
+**정책 전문은 prompt pack `test-policy`에 있다** — 모드 셋의 실행 범위, 모드를 정하는
+순서(`명령줄 인자` → `CLAUNCH_TEST_MODE` → `CI` → 기본 `sampling`), 표본 비율과 시드,
+영수증 키의 모드 축. 이 절은 이 저장소의 선언 파일만 가리킨다.
+
+- 테스트 트리 선언: `tests/test_tree.yaml`(형식: `src/claude_launcher/test_tree.py`).
+  지금 선언은 게이트 자신의 테스트(`test_changed_tests.py` 등, 노드 `test-gates`)를
+  `critical`로 두고, `when_changed`로 그 적용을 게이트 코드(`tools/changed_tests.py`,
+  `tools/merge_ready.py`, `src/claude_launcher/test_tree.py` 등)와 그 테스트 모듈을
+  바꾼 실행으로 한정한다(claunch-hnv43). 다른 실행에서 이 모듈들은 `normal`로 표본을
+  뽑고 예산 선택에 들어간다. 노드 `timeline`은 조건 없이 `critical`이다.
+- 마커 목록과 `-m` 표현식의 정본: `src/claude_launcher/test_tiers.py`.
+- 표적 영수증의 `changed_paths`·`selection_rules`·`module_seconds`(claunch-va4j5)의
+  뜻은 팩에 있다. 이 저장소의 크기 실측(최근 master 머지 중 선택 300–531모듈인 12건):
+  세 필드가 영수증을 74–138% 늘린다. `selection_rules`가 모듈당 약 60바이트,
+  `module_seconds`가 약 43바이트다.
+- red 실행의 base 비교는 실패한 id만 base에서 돌린다(claunch-3j2lj.2). 규칙과
+  영수증 필드 `base_scope`의 뜻은 팩에 있다. 이 저장소의 사전 측정(영수증 29건, base
+  커밋 4개)에서 판정 차이는 0건이었고, base 실행은 634–1,293 s에서 6–14 s로 줄었다.
+- sampling·partial 표적 실행은 시간 예산(기본 300 s, `--budget`·`CLAUNCH_TEST_BUDGET`)
+  안에서 돈다(claunch-hnv43). 예산에 들어가지 않는 모듈은 실행하지 않고, 실패 없이
+  예산이 끝난 실행은 exit 2 `cannot_tell`로 기록된다. 그 실행은 green이 아니며 착지를
+  막지 않는다. 규칙 전문은 팩의 「시간 예산」 절이다. 이 저장소의 수치:
+  - 예측의 기본값(테스트당 0.25 s, 모듈 13 s)은 스윕 `d289da65b` junit(9,837건,
+    모듈 410개)의 테스트 평균 0.222 s와 모듈 p90 12.9 s에서 정했다. 단계마다 더하는
+    고정 비용 15 s는 green 표적 영수증 416건의 (벽시계 − 모듈 시간 합/워커 수)
+    중앙값 6.6 s, p90 24.5 s에서 정했다.
+  - 그 실행에서 `critical`인 모듈은 예산과 무관하게 돈다. 최근 영수증 600건에서
+    `critical` 모듈을 6개 이상 실은 61건의 `critical` 시간 합 중앙값은 179.7 s다
+    (`test_changed_tests.py` 중앙값 76.5 s, `test_merge_ready.py` 67.5 s). 이 수치는
+    `when_changed` 도입 전의 것이다. 도입 뒤에는 게이트 코드를 바꾸지 않은 실행에서
+    `test-gates` 모듈이 `critical`이 아니다. 게이트 코드를 바꾼 넓은 선택은 워커 1개로
+    돌 때 `critical` 모듈만으로 예산을 넘을 수 있고, 그 실행은 `cannot_tell`로 끝난다.
+  - 최근 영수증 200건에 자기 `module_seconds`로 선택을 다시 맞춘 결과: 벽시계
+    300 s 초과 49건, 예산이 모듈을 뺀 것 55건, 맞춘 뒤 예측 최댓값 513.5 s(남은
+    모듈이 `critical`뿐인 실행).
+  - 영수증 키: 예산이 모듈을 빼거나 실행을 끊은 영수증은 `+budget`이 붙은 키
+    (`sampling:0.25+budget`, partial은 `budget`)에 기록되고 예산을 쓰는 조회만 읽는다.
+
+## 브라우저 하네스는 playwright를 찾지 못하면 skip된다
+
+**정책 전문은 prompt pack `test-policy`에 있다** — 왜 skip이 게이트를 눈멀게 하는지,
+게이트가 playwright를 찾는 순서, 워밍업·재실행·프로세스 상한. 이 절은 이 저장소의
+실측 이력만 남긴다.
+
+- `tests/web/*_browser.cjs` 하네스(`tests/test_web_topology.py`의 `BROWSER_CHECKS`가
+  선언하는 것)는 `test_browser_harness`가 playwright를 찾을 때만 실행된다. 이 저장소에는
+  `package.json`도 `node_modules`도 없으므로, 아래 탐색이 아무것도 찾지 못하면 그
+  하네스는 전부 `pytest.skip`이고 그 실행의 초록에는 그 결과가 들어 있지 않다.
+  **개수를 여기 적지 않는다** — 하네스를 더할 때마다 바뀌고, 그 값을 재는 게이트가
+  없어 낡은 채로 남는다. 세려면 `BROWSER_CHECKS`를 직접 센다.
+- 게이트의 탐색 순서(`find_playwright_dir`, claunch-pti7f): `NODE_PATH`의 항목 →
+  `npm root -g` → npx 캐시 `~/.npm/_npx/<해시>/node_modules`(최근 것부터). 찾은
+  디렉터리를 `harness_env`가 `NODE_PATH` 앞에 붙여 게이트 검사
+  (`require.resolve('playwright')`)와 하네스에 넘긴다. 그래서 전역 설치나 npx 캐시가
+  있으면 `NODE_PATH` 없이 열린다(이 머신에는 npx 캐시에 1.64.1이 있다). 특정 설치를
+  쓰려면 그 경로를 `NODE_PATH`로 준다.
+
+  ```
+  npm i -g playwright
+  uv run --no-sync pytest tests/test_web_topology.py -k browser_harness
+  ```
+
+  Chromium은 `~/.cache/ms-playwright`에 있는 것을 쓰고, 없으면
+  `npx playwright install chromium`이 받는다.
+- `CLAUNCH_PLAYWRIGHT`(하네스 여럿이 `require(process.env.CLAUNCH_PLAYWRIGHT ||
+  'playwright')`로 playwright를 찾고, `docs/search-anything.md`가 안내하는 변수)는 게이트의
+  탐색에 들어가지 않는다. 이 변수만 주고 위 세 자리에 playwright가 없으면 하네스 자신은
+  playwright를 찾지만 테스트는 skip된다(실측: 같은 경로를 이 변수로만 주면 게이트 검사는
+  `Cannot find module 'playwright'`로 exit 1, 하네스의 `require`는 exit 0).
+- 이 머신(WSL2)의 headless Chromium은 페이지에 첫 프레임을 늦게 주는 일이 있다(10회 중
+  9회 3 ms 미만, 1회 51.4 s, claunch-0uwor.1.2. 원인 미상). 그래서 게이트는 하네스 전에
+  빈 페이지의 첫 프레임을 최대 15 s 기다리고(pytest 프로세스당 1회), 오지 않으면
+  `browser frames unavailable within 15s (host rAF starvation)`로 skip한다(2026-11-30
+  이전의 상한은 120 s).
+- **시간 초과로만 실패한 하네스는 skip한다**(2026-11-30 사용자 결정). 같은 트리의 같은
+  하네스가 한 실행에서는 4 s에 통과하고 다른 실행에서는 30 s 대기에서 시간 초과로
+  끝났고, Firefox에서도 같았다. 원인 미상이다. 그래서 이 머신에서 시간 초과는 판정
+  불가이고 실패로 세지 않는다. 규칙은 `test_web_topology.timeout_skip` 한 곳이다:
+  종료 코드가 0이 아니고 출력에 `AssertionError`가 없으며 `Timeout <n>ms exceeded`,
+  `host rAF starvation`, `process tree killed` 중 하나가 있으면 skip이다
+  (`browser_outcome` `timeout_skipped`, 프레임 없음은 `no_frames`). `AssertionError`가
+  있으면 시간 초과와 함께 있어도 실패다. 기본 15000 ms 예산으로 한 번만 돌고 재실행은
+  없다. `CLAUNCH_HARNESS_RETRIES`를 명시하면 그 횟수만큼 120000 ms 예산으로 다시
+  돈다(`tools/browser_job.py`는 0).
+- 첫 프레임 대기의 이력: 종전의 대기는 하네스와 다른 브라우저에서 돌아 하네스의
+  프레임을 보장하지 않았다.
+  2026-11-23 측정(claunch-0azlx, `chrome-headless-shell` 1248): 새 브라우저의 첫
+  페이지는 5회 중 3회 첫 프레임이 94~102 s 늦었고, 오기 시작한 뒤에는 이어졌다.
+  실행 플래그(`--disable-gpu`, `--disable-gpu-compositing`, `--in-process-gpu`,
+  `channel: 'chromium'`)는 이 지연을 없애지 못했다. 그 동안 timelinecursor는 단독
+  10회가 모두 실패했다. 그래서 게이트는 그 대기를 하네스와 같은 브라우저에서 한다:
+  pytest 프로세스마다 `tests/web/browser_server.cjs`로 브라우저 서버를 한 번 띄워
+  첫 프레임을 기다리고, 하네스는 `CLAUNCH_BROWSER_WS`로 그 서버에 connect한다
+  (`harness_timeout.cjs`가 `chromium.launch`를 connect로 바꾼다). 실측: 서버 첫
+  프레임 92.4 s 한 번, 그 뒤 하네스 다섯 번 1.9~17.3 s, 모두 통과. 서버는 pytest가
+  쥔 stdin이 닫히면 브라우저를 닫고 끝난다. 그와 별도로 `budgeted()`가 넘기는
+  페이지마다 첫 프레임을 `HARNESS_TIMEOUT`까지 기다리고, 오지 않으면
+  `host rAF starvation`으로 끝낸다. 게이트는 그 실행을 skip한다
+  (`browser_outcome` `no_frames`). 서버 없이 하네스를 손으로
+  돌리면 그 대기가 하네스마다 붙는다(이 머신에서 하네스당 최대 ~100 s).
+- 하네스 프로세스 상한은 예산에 비례한다(15 s 예산에 60 s, 120 s 예산에 480 s).
+  `CLAUNCH_HARNESS_RETRIES`로 재실행을 켜면 재실행을 포함한 하네스 하나의 총 소요는
+  600 s다(claunch-pti7f.3). 상한을 넘으면 node와 그 자손을 함께 종료한다 —
+  Playwright는 POSIX에서 Chromium을 `detached: true`(별도 프로세스 그룹)로 띄우므로
+  node의 그룹만 종료하면 Chromium이 남는다. 종료 절차는 `/proc` 자손 수집 → 그룹
+  SIGTERM → 5 s 유예 → 재수집 → starttime이 같은 pid와 그 그룹에 SIGKILL이다. 실측:
+  `vmtab_browser.cjs`·`stats_browser.cjs`를 12 s 상한에 걸리게 했을 때 수집한 자손
+  6개(chrome-headless-shell 포함)가 종료 뒤 모두 사라졌다. junit 속성
+  `browser_outcome`이 `passed`/`failed`/`timeout_skipped`/`no_frames`/`timeout`을
+  적는다. `timeout`은 상한이 종료했고 출력에 `AssertionError`가 있어 실패로 남은
+  경우만이다.
+  `src/claude_launcher/cflow/engine.py`의 `_kill_tree`는 그룹 하나만 종료한다(같은
+  누수, claunch-pti7f.3 코멘트).
+- 이 목적을 위해 저장소에 `package.json`·lockfile을 들이지 않는다. `npm install`은
+  브라우저 바이너리를 받지 않으므로 재현성이 늘지 않고, 파이썬 스위트가 node 툴체인에
+  의존하게 된다.
+- 켠 상태에서 빨간 하네스는 실제 회귀다. skip은 그 실패를 게이트에 보이지 않게 한다
+  (부트 호출을 스트립하는 정규식을 깨져 네 하네스가 빨갰고, 하네스가
+  skip되는 동안 아무 게이트도 그것을 보고하지 않았다).
+- 선별 `-k browser_harness`가 모으는 것은 하네스 전부에, 이름에 같은 글자가 든
+  `test_browser_harnesses_strip_the_real_boot_call`과
+  `test_the_browser_harness_keyword_selects_every_harness`를 더한 만큼이다(그 키워드는
+  이름의 부분 문자열로 걸리므로 세 테스트를 함께 고른다). **이 수치도 여기 적지
+  않는다** — 하네스를 더할 때와 테스트 이름을 바꿀 때 함께 움직인다.
+  이 절을 쓴 시점의 실측(2026-10-28, `8c13c594`, 당시 하네스 57건·선별 58건):
+  **57 passed / 1 failed** — 실패 1건은 하네스 `spawngate_browser.cjs`이고,
+  나머지 하네스 56건과 부트 스트립
+  검사가 통과했다. 그러므로 이 수치는 「하네스 57건 중 1건 실패」가 아니다.
+- 하네스가 알림 카드를 **손으로 놓는** 경우(`notify(...)` 직접 호출)에는 `booted` 가 선 뒤에
+  놓는다. 로딩 중에 올린 알림은 기록 행으로만 가고 카드는 서지 않는다
+  종전 `noticeplace_browser.cjs` 는 첫 세션 행을 기다렸는데 그 행은
+  `boot()` 완료 전에 그려져 로딩 창에 걸렸고, 배치가 올바른 페이지에서도 8회 중 3회
+  실패했다(`0a7d5cac4` 이 고침). 그 간헐 실패가 회차 변경과 무관한
+  `PREEXISTING FAILURES` 로 관측된 기록이 있다. 로딩 중 알림 자체를 재는
+  `noticeload_browser.cjs` 는 그 규칙을 재는 하네스이므로 이 절의 대상이 아니다.
 
 --- 
 Claude Code가 인간처럼 말하도록 만드는 인스트럭션

@@ -1,5 +1,9 @@
 # AGENTS.md — 이 저장소에서 에이전트가 지키는 규칙
 
+이 파일은 `tools/sync_claude_md.py`가 `AGENTS.md`에서 생성한다 — 직접 고치지 않는다. 재생성: `uv run --no-sync python tools/sync_claude_md.py`
+
+CLAUDE.md는 이 파일에서 `tools/sync_claude_md.py`가 생성하는 사본이다 — 직접 고치지 않고, 이 파일을 고친 뒤 `uv run --no-sync python tools/sync_claude_md.py`로 다시 만든다(`--check`가 드리프트를 잡는다).
+
 ## 워크플로(cflow)는 패키지 안이 정본이다
 
 - 정본은 `src/claude_launcher/workflows/*.yaml` 하나뿐이다. 워크플로 문구·스텝·
@@ -23,6 +27,28 @@
 - 정본을 바꾼 머지가 master에 오르면 리더가 `claunch cflow update --force`로 전역
   레이어도 맞춘다 — 프로젝트 레이어가 없는 워크플로(예: improv-pm)는 전역 사본이
   실제로 도는 파일이다.
+- 세션이 다른 세션을 위해 **쓰는** 워크플로는 정본도 레이어도 아니다. PM 역할
+  (improv-pm)이 자식마다 만드는 절차 파일(overlay)은 `<저장소>/.cflow/generated/`
+  아래에 `<세션>-<이슈 id>.yaml`로 두고, spawn의 `workflow`에 그 **경로**를 댄다 —
+  spawn이 경로를 받는 자리는 이 디렉터리(자식 디렉터리 또는 부모 디렉터리의
+  것)뿐이고, 데몬이 세션을 만들기 전에 파일을 합성해 보고 깨졌으면 400으로
+  거절한다(`cflow/state.generated_workflow`, `daemon/onboard.preflight`). 파일은
+  `extends: improv-worker` 위에 그 자식만의 verify·checklist·스텝을 얹는 짧은
+  레이어이고, 정본 스텝의 instructions를 덮어쓰지 않는다. 런은 시작 시점에 이
+  파일을 스냅샷하므로 실행 중인 자식은 파일을 고쳐도 바뀌지 않는다 — 재계획은
+  새 파일로 새 런이다. `.cflow/`는 gitignore된 런 상태라 이 파일들은 커밋되지
+  않고, `claunch cflow ls`에도 오르지 않는다. `tests/test_cflow_pm.py`가 이
+  경계를 못박는다.
+- 패키지 안에도 레이어가 하나 있다: `improv-worker-remote.yaml`은
+  `extends: improv-worker` 위에 착지 매체가 원격 PR인 자리(remote-setup·pr-open
+  스텝, landed 체크리스트 항목)만 얹은 파일이다. 정본 스텝의 instructions는
+  덮어쓰지 않는다 — 워커 정본을 고치면 그대로 물려받는다. 패키지 디렉터리는
+  검색 레이어가 아니므로 이 파일을 파싱할 때는 `cflow/state.load_bundled`
+  (옆의 패키지 파일을 base로 합성)를 쓴다 — `model.load`는 `extends`를 거절한다.
+  이 저장소의 프로젝트 레이어 사본은 같은 레이어 파일에 `awaits:` 한 블록
+  (fetch 뒤 merge_ready 프로브)만 접붙인 것이고, 합성될 때 base는 프로젝트
+  레이어의 improv-worker(verify 게이트 포함)로 풀린다.
+  `tests/test_improv_worker_remote.py`가 이 경계를 못박는다.
 
 ## 일감의 정본은 beads다
 
@@ -65,7 +91,7 @@
   못했다는 뜻이다.
   기존 이슈를 고르는 답에서 이슈를 비워 두면(웹 폼·위저드의 Existing issue에
   선택 없음, `--issue-pending`, spawn의 `issue_pending`, 바디 `beads:
-  "existing-pending"`) 세 번째 무생성 답이다(ISSUE_PENDING):
+  "existing-pending"`) 세 번째 무생성 답이다(ISSUE_PENDING, claunch-5p2j4):
   아무것도 만들거나 배정하지 않고 v2 런의 `inputs.issue`는 비워 두며, 오프닝에
   `start issue pending:`으로 시작하는 줄을 붙인다 — 세션은 사용자나 부모가 id를
   알려 줄 때까지 기다렸다가 `flow_input`으로 시작 입력을 채우고 그 이슈를 잡는다.
@@ -85,7 +111,7 @@
   세션이 in_progress로 쥐고 있던 이슈는 `SESSION ENDED` 코멘트와 함께 open으로
   돌아가고, 데몬이 만들었는데 손도 안 댄 자리표시 이슈는 닫힌다. hold·pause·
   실패(failed)로 끝난 프로세스는 예외다 — 이슈는 in_progress로 남고, 그
-  기록이 kill·archive·remove로 종료될 때 같은 정리가 돈다.
+  기록이 kill·archive·remove로 종료될 때 같은 정리가 돈다(claunch-ijot0).
   데몬 재기동은 exit가 아니라서 아무것도 쓸지 않는다. 설정 키는 `daemon.beads_auto_issue` /
   `beads_winddown` / `beads_winddown_grace`(store.DAEMON_DEFAULTS). 웹 UI의
   Beads 탭과 세션 레일의 Beads 블록이 이 매치(링크·assignee·created_by·task의
@@ -148,7 +174,7 @@
     미커밋 변경을 근거로 삼는 판정(preflight·스윕 대조군)을 오염시킨다.
   - 스윕이 도는 동안(`claunch window` 상태가 sweep 보유) 스윕의 basetemp
     (`<런처 홈>/basetemp/<세션>-<job>w`)와 다른 세션의 basetemp를 지우지 않는다.
-    정리는 스윕이 비어 있는 구간에, 사용자 승인 범위에서만 한다.
+    정리는 스윕이 비어 있는 구간에, 사용자 승인 범위(claunch-zrpa4)에서만 한다.
     pytest는 explicit basetemp 안의 테스트 디렉터리가 사라지면 `FileNotFoundError`로
     실패한다. 지운 주체는 `tools/changed_tests.py`의 `prune_basetemps`였다
     (claunch-sav1d): 이름 순서로 오래된 것부터 지우면서 살아 있는 실행을 가리지
@@ -164,7 +190,7 @@
     `$CLAUNCH_SCRATCH` 아래 임시 디렉터리로 돌리고 데몬 인스턴스 변수 여섯 개를
     지우며 `CLAUNCH_TEST_REAL_HOMES`를 세우므로, 실제 홈이나 설정 파일로
     해석되는 순간 `config.RealHomeInTest`로 멈춘다 — `store.save()`를 부르는
-    재현이 실제 `~/.claude-launcher/.claunch.yaml`을 덮은 사고가
+    재현이 실제 `~/.claude-launcher/.claunch.yaml`을 덮은 사고(claunch-wo1zj)가
     그 자리였다. pytest 안의 같은 격리는 `tests/conftest.py`의 autouse `home`
     픽스처가 맡는다.
 
