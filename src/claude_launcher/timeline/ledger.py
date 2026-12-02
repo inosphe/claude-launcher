@@ -152,13 +152,32 @@ class Ledger:
                 self.version += 1
         return n
 
-    def close_missing(self, source: str, seen_keys: set, t_close: str, closer: str) -> int:
-        """Open decisions of ``source`` no longer listed by it are closed as 'other'."""
+    def now(self) -> str:
+        """The connection's own clock, in the ``updated`` column's format.
+
+        A collector takes this before it reads a source, then hands it to
+        :meth:`close_missing` as ``since``: only rows untouched since then
+        belong to the view it read (claunch-rcl3h)."""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now') AS t").fetchone()
+        return row["t"]
+
+    def close_missing(self, source: str, seen_keys: set, t_close: str, closer: str,
+                      since: Optional[str] = None) -> int:
+        """Open decisions of ``source`` no longer listed by it are closed as 'other'.
+
+        ``since`` is the moment the caller read the source. A row updated at
+        or after it was not in the read (a request reopened or created while
+        the pass was in flight) and is left open — closing it would answer a
+        request the pass never saw, and the caller's own reopen would lose
+        the race (claunch-rcl3h)."""
         n = 0
         with self.lock, self.db:
-            rows = self.db.execute(
-                "SELECT key FROM events WHERE source=? AND kind='decision' AND state='open'",
-                (source,)).fetchall()
+            sql = ("SELECT key FROM events WHERE source=? AND kind='decision' AND state='open'"
+                   + (" AND updated < ?" if since else ""))
+            args = (source, since) if since else (source,)
+            rows = self.db.execute(sql, args).fetchall()
             for row in rows:
                 if row["key"] not in seen_keys:
                     self.db.execute(
@@ -178,11 +197,15 @@ class Ledger:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self.writer, self.upsert_events, list(rows))
 
+    async def a_now(self) -> str:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self.writer, self.now)
+
     async def a_close_missing(self, source: str, seen_keys: set, t_close: str,
-                              closer: str) -> int:
+                              closer: str, since: Optional[str] = None) -> int:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
-            self.writer, self.close_missing, source, set(seen_keys), t_close, closer)
+            self.writer, self.close_missing, source, set(seen_keys), t_close, closer, since)
 
     async def a_log_command(self, command: str, target: str, event_key: Optional[str],
                             body: dict, ok: bool, response: Any) -> int:

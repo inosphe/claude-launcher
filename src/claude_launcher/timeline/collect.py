@@ -408,6 +408,12 @@ class Collector:
 
     # -- approval requests (display only in phase 1) -------------------------
     async def requests(self) -> int:
+        # The moment this pass reads the daemon's request lists. A request
+        # reopened or created after it was never in this read, so
+        # close_missing must not close it (claunch-rcl3h: a dashboard answer
+        # reopening a restart request lost this race and the next press saw
+        # a row the pass had just closed).
+        since = await self.l.a_now()
         rows = []
         kills = (await self.c.get("/api/kill-requests")).get("requests") or []
         for r in kills:
@@ -489,7 +495,7 @@ class Collector:
                                ("adopt", "adopt 요청 목록에서 사라짐 (주체 미기록)"),
                                ("restart", "재기동 요청 슬롯에서 사라짐 (주체 미기록)")):
             seen = {r["key"] for r in rows if r["source"] == source and r["state"] == "open"}
-            n += await self.l.a_close_missing(source, seen, now_iso(), closer)
+            n += await self.l.a_close_missing(source, seen, now_iso(), closer, since)
         return n
 
     # -- QA ------------------------------------------------------------------

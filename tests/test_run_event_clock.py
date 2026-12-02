@@ -356,10 +356,21 @@ def test_session_shutdown_marks_the_ending_as_requested():
     Session.shutdown, not Session.kill."""
     from claude_launcher.daemon.session import Session
 
-    fake = SimpleNamespace(exited=False, kill_requested=False, _deferred_deliveries=set())
+    # ``_finished``/``_finishing`` are class attributes of a real Session
+    # (session.py: ``_finishing: bool = False``), so a stand-in that leaves
+    # them out no longer models the object shutdown reads (claunch-rcl3h).
+    fake = SimpleNamespace(exited=False, kill_requested=False, _deferred_deliveries=set(),
+                           _finished=False, _finishing=False)
 
     def terminate(force=False):
+        # The program is gone and its finish ran: a real Session sets
+        # ``exited`` at the start of _finish and ``_finished`` at its end
+        # (session.py:3452, :1947). The double stands for the finished one,
+        # so shutdown does not enter its wait loop — that loop calls the
+        # Session-only ``_exit_or``, and the wait itself is covered by
+        # ``test_session_shutdown_wait``.
         fake.exited = True
+        fake._finished = True
 
     fake.pty = SimpleNamespace(terminate=terminate)
     asyncio.run(Session.shutdown(fake, grace=0.1))
