@@ -95,6 +95,320 @@ def test_stall_log_reports_queue_sizes_after_the_wake_up(caplog):
     )
 
 
+def test_the_stall_log_says_whose_callbacks_fill_the_ready_queue(caplog):
+    """The count says how long the next pass is; the census says who fills it.
+
+    The incident behind claunch-47edk had ``ready`` stuck near 2,600 with no
+    line naming its callers, so there was no way to start from the log. This
+    test pins the attribution: a Task's step is reported under its coroutine's
+    name, and a plain ``call_soon`` under the function's. Deleting the census
+    call (back to the count alone) leaves the count assertion above green and
+    fails this one, which is why it is separate.
+    """
+    async def a_named_coroutine():
+        await asyncio.sleep(0)
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        task = asyncio.ensure_future(a_named_coroutine())
+        await asyncio.sleep(0)          # let the task queue its first step
+        handle = loop.call_soon(lambda: None)
+        try:
+            LoopLag(log_threshold=1.0, sample_stalls=False).record(100.0, 2.0)
+        finally:
+            handle.cancel()
+            await task
+
+    with caplog.at_level("WARNING", logger="claunch.daemon.loop_lag"):
+        asyncio.run(go())
+    line = next(
+        (r.getMessage() for r in caplog.records
+         if r.getMessage().startswith("event loop ready queue holds:")),
+        "",
+    )
+    assert "a_named_coroutine=" in line, line
+    assert "<lambda>=" in line, line
+
+
+def test_the_census_counts_same_named_callbacks_together():
+    """The census is a frequency table, so repeats are one row with a count.
+
+    The cap is NOT tested here: it lives in the log line ``record()`` writes,
+    and a test of this method's return would pass whether or not that line
+    truncates (claunch-47edk, found in review). ``TOP_READY`` is read from
+    the module rather than imported at module import time so a build without
+    the census fails on ``_ready_census`` -- the behaviour this pins --
+    instead of on an ImportError for the constant.
+    """
+    from claude_launcher.daemon import loop_lag as loop_lag_mod
+    top_ready = getattr(loop_lag_mod, "TOP_READY", 8)
+
+    async def filler():
+        await asyncio.sleep(0)
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        tasks = [asyncio.ensure_future(filler()) for _ in range(top_ready + 5)]
+        await asyncio.sleep(0)
+        try:
+            return LoopLag()._ready_census(loop)   # AttributeError before the fix
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return []
+
+    census = asyncio.run(go())
+    assert census, "the census saw no ready callbacks at all"
+    # Every filler task runs the same coroutine, so they are ONE row.
+    assert len(census) == 1, census
+    name, count = census[0]
+    assert name.endswith("filler"), census
+    assert count >= top_ready + 5, census
+
+
+def _queued(loop, recipe):
+    """Ready ``call_soon`` handles, ``recipe`` saying how many of each name.
+
+    Distinct names are what the census counts: N callbacks of one function
+    collapse to a single row, so a test that queues one name repeatedly cannot
+    reach an ordering axis at all. That is how the first two versions of these
+    tests passed without measuring anything (claunch-47edk, twice over). Each
+    recipe below also lists its names out of the order it expects, so a census
+    that merely preserved insertion order would fail it.
+    """
+    handles = []
+    for name, times in recipe:
+        for _ in range(times):
+            def callback():
+                pass
+            callback.__qualname__ = name
+            handles.append(loop.call_soon(callback))
+    return handles
+
+
+def _census_rows(census, ours):
+    """``census`` restricted to the names in ``ours``, order preserved.
+
+    The one place the narrowing lives, so a test that names it is testing the
+    code that ships. Callers pass the names they queued; foreign rows drop out.
+    """
+    return [row for row in census if row[0] in ours]
+
+
+def _census_of_recipe(recipe):
+    """The census rows for ``recipe``'s names, and nothing else's.
+
+    The ready queue is shared. Windows' ProactorEventLoop keeps a
+    ``call_soon(self._loop_self_reading)`` ready during ``run_forever()``
+    (``asyncio/windows_events.py``), and this file already subtracts that same
+    row as ``base_ready`` in
+    ``test_stall_log_reports_queue_sizes_after_the_wake_up``. Such a row is a
+    legitimate census entry, so comparing the whole census to the expected list
+    would fail on a correct implementation wherever one is present -- a false
+    red. These tests therefore compare only the rows for the names they queued;
+    a foreign row is not theirs to judge (claunch-47edk, found in review four).
+
+    Dropping foreign rows cannot hide a fault in what is left: the census is one
+    row per name, so every queued name contributes exactly one row, and the
+    expected list names each of them. A dropped row, a wrong count and a wrong
+    order all still fail.
+    """
+    ours = {name for name, _ in recipe}
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        handles = _queued(loop, recipe)
+        try:
+            census = LoopLag()._ready_census(loop)
+        finally:
+            for handle in handles:
+                handle.cancel()
+        return _census_rows(census, ours), census
+
+    return asyncio.run(go())
+
+
+def test_the_census_ranks_by_count():
+    """Most frequent first, on a queue whose counts actually differ.
+
+    The input is the assertion's premise: three distinct counts, so the count
+    axis is not a no-op. The expected list is compared whole rather than by an
+    ordering property, because an ordering comparison stays true for any input
+    whose counts all happen to be equal -- which is exactly the state a
+    degenerated recipe produces (claunch-47edk, found in review twice). For why
+    the comparison covers only this test's names, see ``_census_of_recipe``.
+    """
+    recipe = (("cold", 1), ("hot", 3), ("warm", 2))
+    rows, census = _census_of_recipe(recipe)
+    expected = [("hot", 3), ("warm", 2), ("cold", 1)]
+    assert rows == expected, (
+        f"count order wrong, or the input degenerated: {rows}\n"
+        f"  counts={[c for _, c in rows]} (want 3, 2, 1 and no tie)\n"
+        f"  (whole census for context: {census})"
+    )
+
+
+def test_the_census_breaks_ties_by_name():
+    """Ties break by name, on a queue whose counts are all equal.
+
+    Every count is 2 on purpose: that makes the count axis a no-op, so the only
+    order this census can get wrong is the tie break. A table ordered by dict
+    insertion would print a different line for the same queue from one wake-up
+    to the next, which is the one thing an operator comparing two incidents
+    cannot have. The recipe lists its names out of alphabetical order so an
+    insertion-ordered census fails here too. For why the comparison covers only
+    this test's names, see ``_census_of_recipe``.
+    """
+    recipe = (("gamma", 2), ("alpha", 2), ("beta", 2))
+    rows, census = _census_of_recipe(recipe)
+    expected = [("alpha", 2), ("beta", 2), ("gamma", 2)]
+    assert rows == expected, (
+        f"tie break wrong, or the input degenerated: {rows}\n"
+        f"  names={[n for n, _ in rows]} (want alphabetical within one count)\n"
+        f"  (whole census for context: {census})"
+    )
+
+
+@pytest.mark.parametrize("foreign_name", ["_loop_self_reading", "aaa_foreign"])
+def test_a_foreign_ready_row_does_not_fail_the_ordering_tests(foreign_name):
+    """A ready callback this suite did not queue must not turn the tests red.
+
+    This is the regression for the false red that made the two tests above
+    compare only their own names: with a whole-census comparison they failed on
+    a correct implementation whenever a foreign row was present, and a mutation
+    could not reveal that because the mutant broke the same way
+    (claunch-47edk, found in review four).
+
+    Two names, and both matter. ``_loop_self_reading`` is the row Windows'
+    ProactorEventLoop actually keeps ready. ``aaa_foreign`` sorts ahead of every
+    recipe name, so if the comparison ever went back to the whole census the
+    ordering tests would fail on position rather than only on an extra row --
+    that is the shape the live one has. ``loop._ready`` is seeded directly here
+    because a real foreign handle cannot be produced on the selector loop this
+    suite runs on; the seeding is the point, not a workaround.
+    """
+    expected = [("hot", 3), ("warm", 2), ("cold", 1)]
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        handles = _queued(loop, (("cold", 1), ("hot", 3), ("warm", 2)))
+
+        def foreign():
+            pass
+        foreign.__qualname__ = foreign_name
+        extra = loop.call_soon(foreign)
+        try:
+            census = LoopLag()._ready_census(loop)
+        finally:
+            extra.cancel()
+            for handle in handles:
+                handle.cancel()
+        return census
+
+    census = asyncio.run(go())
+    assert any(name == foreign_name for name, _ in census), (
+        f"the foreign row was not in the queue at all, so this proves nothing: "
+        f"{census}")
+    # Run the shipped helper, not a copy of its filter: a test that filtered
+    # here itself would stay green if the helper lost its narrowing, which is
+    # the same "the test does not reach the code it names" defect this file
+    # has been about (claunch-47edk, review four).
+    rows = _census_rows(census, {name for name, _ in expected})
+    assert rows == expected, (
+        f"a foreign ready row broke the ordering: {census}")
+
+
+def _distinct_named_callbacks(loop, how_many):
+    """``how_many`` ready ``call_soon`` handles, each with its own name.
+
+    Distinct names matter: the census groups by name, so N callbacks of one
+    function collapse to a single row and a truncation test written that way
+    would pass without any truncation (claunch-47edk).
+    """
+    handles = []
+    for i in range(how_many):
+        def callback(i=i):
+            pass
+        callback.__qualname__ = f"distinct_{i}"
+        handles.append(loop.call_soon(callback))
+    return handles
+
+
+def _census_entries(line):
+    """The ``name=count`` entries of a census log line, in emitted order."""
+    return [part for part in line.split(": ", 1)[1].split(", ") if part]
+
+
+def test_the_stall_log_truncates_the_census_to_top_ready_rows(caplog):
+    """The cap is in the line an operator reads, so the test reads that line.
+
+    Deleting the ``[:TOP_READY]`` slice from ``record()`` leaves the census
+    tests green -- the cap lives only there -- so this test is the one that
+    fails when the truncation goes (claunch-47edk, found in review). It
+    counts the ``name=count`` entries in the emitted line rather than the
+    census's return, because the return is deliberately uncapped.
+
+    Both the untruncated census and the line are read at the same wake-up, so
+    the assertions below say what the count alone cannot: the input really was
+    longer than the cap (otherwise ``== top_ready`` would be measuring the
+    input, not the cap), the line is the census's leading rows in the same
+    order (the cap drops from the end, it does not reorder), and no two line
+    rows share a name (a row per name, so ``top_ready`` rows really are
+    ``top_ready`` distinct callbacks).
+
+    Nothing here assumes the ready queue held only this test's handles. It
+    need not: Windows' ProactorEventLoop keeps a
+    ``call_soon(self._loop_self_reading)`` ready during ``run_forever()``
+    (``asyncio/windows_events.py``; this file's
+    ``test_stall_log_reports_queue_sizes_after_the_wake_up`` subtracts the
+    same thing as ``base_ready``). Such a row is simply one more name in the
+    census -- it may take one of the ``top_ready`` rows and push one of ours
+    off the end, which is correct truncation rather than a broken input. What
+    would break the input is an untouched name count, and that is what the
+    first assertion measures.
+    """
+    from claude_launcher.daemon import loop_lag as loop_lag_mod
+    top_ready = getattr(loop_lag_mod, "TOP_READY", 8)
+    spare = 4
+
+    captured = {}
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        handles = _distinct_named_callbacks(loop, top_ready + spare)
+        try:
+            lag = LoopLag(log_threshold=1.0, sample_stalls=False)
+            # One wake-up: record() logs the line AND the census it logged is
+            # recomputed right here, from the same ready queue.
+            lag.record(100.0, 2.0)
+            captured["census"] = lag._ready_census(loop)
+        finally:
+            for handle in handles:
+                handle.cancel()
+
+    with caplog.at_level("WARNING", logger="claunch.daemon.loop_lag"):
+        asyncio.run(go())
+    line = next(
+        (r.getMessage() for r in caplog.records
+         if r.getMessage().startswith("event loop ready queue holds:")),
+        "",
+    )
+    assert line, caplog.text
+    entries = _census_entries(line)
+    census = captured["census"]
+
+    # The input really exceeds the cap, so the equality below measures the
+    # cap rather than the number of callbacks this test happened to queue.
+    assert len(census) > top_ready, f"input never reached the cap: {census}"
+    assert len(entries) == top_ready, f"the cap should fill: {len(entries)}: {line}"
+    # Leading rows, same order: the cap drops a suffix, it does not reorder.
+    assert [e.split("=")[0] for e in entries] == [n for n, _ in census[:top_ready]], line
+    # A row per name, so the counts are per callback name and not collapsed.
+    names = [e.split("=")[0] for e in entries]
+    assert len(set(names)) == len(names), line
+
+
 # --- what held the loop: the stall sampler (claunch-1o4bz) -----------------
 
 from claude_launcher.daemon.loop_lag import StallSampler, frame_stack
