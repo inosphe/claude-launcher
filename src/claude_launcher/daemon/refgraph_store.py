@@ -31,7 +31,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -132,9 +134,44 @@ class Graph:
                                  f"this claunch knows {SCHEMA_VERSION}")
             db.executescript(_SCHEMA)
             db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        #: the read connection :meth:`joined` uses -- see that method.
+        self._read_lock = threading.RLock()
+        self._reader: Optional[sqlite3.Connection] = None
+        self._closed = False
 
     def close(self) -> None:
+        with self._read_lock:
+            self._closed = True
+            reader, self._reader = self._reader, None
+        if reader is not None:
+            reader.close()
         self._db.close()
+
+    def _reader_conn(self) -> sqlite3.Connection:
+        """A second, long-lived connection for :meth:`joined`.
+
+        WAL lets a reader run while this store's writer holds the shared
+        connection, so the call does not queue behind a scan's ``add``
+        transaction. It is opened once and kept (the module docstring's
+        reason: a store that opens and closes per operation can meet the
+        VFS lock inversion)."""
+        with self._read_lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError(f"{self.path}: the store is closed")
+            if self._reader is None:
+                conn = sqlite3.connect(self.path, timeout=30.0, isolation_level=None,
+                                       check_same_thread=False)
+                try:
+                    conn.row_factory = sqlite3.Row
+                    for pragma in sqlite_shared.WAL_PRAGMAS:
+                        conn.execute(pragma)
+                except BaseException:
+                    conn.close()
+                    raise
+                # A store dropped without close() still closes this one too.
+                self._reader_finalizer = weakref.finalize(self, conn.close)
+                self._reader = conn
+            return self._reader
 
     # writes ------------------------------------------------------------- #
     def add(self, edges: Sequence[Dict[str, Any]], *, now: Optional[float] = None) -> int:
@@ -226,9 +263,15 @@ class Graph:
         return live(rows)[-limit:]
 
     def joined(self, a: str, b: str, *, src: str = SRC_CODE) -> bool:
-        """Whether a live ``src`` edge joins ``a`` and ``b``, either way."""
-        with self._db.use() as db:
-            rows = [_edge(r) for r in db.execute(
+        """Whether a live ``src`` edge joins ``a`` and ``b``, either way.
+
+        The model pass calls this once per candidate pair on the event loop
+        (:func:`refgraph.model_edges`'s ``has_code``), so it reads on its own
+        connection: under WAL a reader does not wait for the writer, and
+        this call no longer queues behind a scan's ``add`` transaction
+        (claunch-0ephi.19 -- the shared connection's lock was the stall)."""
+        with self._read_lock:
+            rows = [_edge(r) for r in self._reader_conn().execute(
                 "SELECT * FROM edges WHERE src = ? AND ((src_node = ? AND dst_node = ?) "
                 "OR (src_node = ? AND dst_node = ?)) ORDER BY id", (src, a, b, b, a))]
         return bool(live(rows))
