@@ -94,3 +94,51 @@ def test_a_cancelled_lease_removes_its_basetemp(tmp_path):
     assert run.outcome == "cancelled"
     assert not run.state["basetemp"].exists()
     assert not (tmp_path / "runs" / "l-cancel").exists()
+
+
+# ------------------------------------------------ uv system certificates (claunch-i5bqz.21)
+
+
+def _env_probe(tmp_path, monkeypatch, *, setting, ambient=None):
+    """Run one lease; what UV_SYSTEM_CERTS was in the setup command's and in the
+    pytest run's environment (``absent`` when unset)."""
+    monkeypatch.delenv("UV_SYSTEM_CERTS", raising=False)
+    if ambient is not None:
+        monkeypatch.setenv("UV_SYSTEM_CERTS", ambient)
+    seen = tmp_path / "seen"
+    seen.mkdir()
+    repo, sha, tree = make_repo(tmp_path, {
+        "tests/test_env.py": "import os, pathlib\n\n\ndef test_env():\n"
+                             f"    pathlib.Path({str(seen / 'suite')!r}).write_text("
+                             "os.environ.get('UV_SYSTEM_CERTS', 'absent'))\n"})
+    ws = workspace(repo)
+    ws["setup"] = [sys.executable, "-c",
+                   "import os, pathlib; pathlib.Path(%r).write_text("
+                   "os.environ.get('UV_SYSTEM_CERTS', 'absent'))" % str(seen / "setup")]
+
+    async def post(path, body):
+        return 200, {"accepted": True}
+
+    run = wl.LeaseRun(lease_for(repo, sha, tree, ["tests/test_env.py"]), post=post,
+                      workspace=ws, width=1, platform=PLATFORM, root=tmp_path / "runs",
+                      uv_system_certs=setting)
+    assert asyncio.run(run.run()) == "accepted"
+    assert run.outcome == "passed"
+    return (seen / "setup").read_text(), (seen / "suite").read_text()
+
+
+def test_the_setting_puts_uv_system_certs_into_the_setup_command_only(tmp_path, monkeypatch):
+    assert _env_probe(tmp_path, monkeypatch, setting=True) == ("1", "absent")
+
+
+def test_without_the_setting_setup_gets_no_uv_system_certs(tmp_path, monkeypatch):
+    assert _env_probe(tmp_path, monkeypatch, setting=False) == ("absent", "absent")
+
+
+def test_an_environment_value_the_worker_already_has_wins_over_the_setting(tmp_path, monkeypatch):
+    # Off in the settings, set by hand: the hand-set value is kept (it reaches
+    # setup; the pytest run inherits it as before this setting existed).
+    assert _env_probe(tmp_path, monkeypatch, setting=False, ambient="0")[0] == "0"
+    # On in the settings: a value already there is not overwritten.
+    (tmp_path / "b").mkdir()
+    assert _env_probe(tmp_path / "b", monkeypatch, setting=True, ambient="0")[0] == "0"

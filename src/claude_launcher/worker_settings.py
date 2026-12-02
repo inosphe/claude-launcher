@@ -41,6 +41,10 @@ HELP = {
     "min_free_cpu_pct": "Workstation: at least this share of the CPU must be unused.",
     "cpu_count": "Most CPUs the worker may use. The default is every logical CPU.",
     "cpu_multiplier": "Scales the CPU count (for example 0.5 uses half of it).",
+    "uv_system_certs": "Run the setup command (uv sync) with UV_SYSTEM_CERTS=1, for a network whose "
+                       "HTTPS goes through a proxy with its own certificate authority. A "
+                       "UV_SYSTEM_CERTS already in the worker's environment takes precedence. "
+                       "Applies from the next lease.",
     "budget": "Total pytest workers and the width of one sweep or targeted run. "
               "Empty fields are derived from the CPU allowance.",
 }

@@ -43856,6 +43856,7 @@ const POOL_POLICY_FIELDS = [
   ["min_idle_seconds", "int"], ["min_free_memory_mb", "int"],
   ["min_free_cpu_pct", "num"], ["cpu_count", "int?"], ["cpu_multiplier", "num"],
   ["budget.total", "int?"], ["budget.sweep_width", "int?"], ["budget.targeted_width", "int?"],
+  ["uv_system_certs", "bool"],
 ];
 
 function poolFieldValue(cfg, field) {
@@ -43875,6 +43876,7 @@ const POOL_FIELD_TEXT = {
   "budget.total": () => tx("pool.field.budget-total"),
   "budget.sweep_width": () => tx("pool.field.budget-sweep"),
   "budget.targeted_width": () => tx("pool.field.budget-targeted"),
+  "uv_system_certs": () => tx("pool.field.uv-certs"),
 };
 const POOL_MODE_TEXT = {
   dedicated: () => tx("pool.mode.dedicated"),
@@ -43986,6 +43988,11 @@ function poolChanges(rec) {
   if (mode !== undefined && mode !== String(cfg.mode || "")) set.mode = mode;
   for (const [field, kind] of POOL_POLICY_FIELDS) {
     const text = poolDraft[`${rec.worker_id}|${field}`];
+    if (kind === "bool") {
+      // A worker that predates the field reports nothing: that reads as off.
+      if (text !== undefined && (text === "true") !== (poolFieldValue(cfg, field) === "true")) set[field] = text === "true";
+      continue;
+    }
     if (poolBadInput.has(`${rec.worker_id}|${field}`)) { set[`!${field}`] = text || ""; continue; }
     if (text === undefined || text.trim() === poolFieldValue(cfg, field)) continue;
     let value;
@@ -44064,9 +44071,18 @@ function poolPolicyForm(rec) {
   select.addEventListener("change", () => { poolDraft[`${id}|mode`] = select.value; });
   modeRow.appendChild(select);
   form.appendChild(modeRow);
-  for (const [field] of POOL_POLICY_FIELDS) {
+  for (const [field, kind] of POOL_POLICY_FIELDS) {
     const row = el("label", "pool-field", `${poolFieldLabel(field)} `);
     const input = document.createElement("input");
+    if (kind === "bool") {
+      input.type = "checkbox";
+      input.dataset.pool = `${id}|${field}`;
+      input.checked = draftOf(field, poolFieldValue(cfg, field)) === "true";
+      input.addEventListener("change", () => { poolDraft[`${id}|${field}`] = input.checked ? "true" : "false"; });
+      row.appendChild(input);
+      form.appendChild(row);
+      continue;
+    }
     input.type = "number";
     input.step = "any";
     input.dataset.pool = `${id}|${field}`;
@@ -44105,8 +44121,9 @@ function poolConfigSummary(rec) {
   const cfg = rec.config;
   if (!cfg) return el("p", "wf-note", tx("pool.config.not-reported"));
   const parts = [`${tx("pool.field.mode")}: ${poolModeLabel(cfg.mode)}`];
-  for (const [field] of POOL_POLICY_FIELDS) {
+  for (const [field, kind] of POOL_POLICY_FIELDS) {
     const v = poolFieldValue(cfg, field);
+    if (kind === "bool") { parts.push(`${poolFieldLabel(field)}: ${v === "true" ? tx("pool.config.on") : tx("pool.config.off")}`); continue; }
     parts.push(`${poolFieldLabel(field)}: ${v === "" ? tx("pool.config.derived") : v}`);
   }
   return el("p", "pool-config", parts.join(" · "));

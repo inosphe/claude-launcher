@@ -584,3 +584,11 @@ def test_defaults_carry_the_pool_keys():
         assert key in store.DAEMON_DEFAULTS
     assert worker_pool.settings({})["lease_timeout"] == 60.0
     assert json.dumps(worker_pool.settings({}))
+
+
+def test_the_daemon_accepts_uv_system_certs_in_a_remote_config_request(tmp_path):
+    # claunch-i5bqz.21: the daemon checks the name only; the worker checks the value.
+    assert "uv_system_certs" in worker_pool.REMOTE_FIELDS
+    pool = _pool(tmp_path)
+    wid, token, rec = _approved(pool)
+    assert pool.request_config(wid, {"set": {"uv_system_certs": True}})["change_id"]

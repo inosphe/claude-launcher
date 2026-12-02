@@ -243,7 +243,7 @@ class HeldLease:
 
     instances = []
 
-    def __init__(self, lease, *, post, workspace, width, platform):
+    def __init__(self, lease, *, post, workspace, width, platform, **_):
         self.lease = lease
         self.kind = (lease.get("job") or {}).get("kind")
         self.phase = "testing"

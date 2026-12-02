@@ -264,3 +264,45 @@ def test_worker_name_falls_back_to_a_protocol_safe_host_name(monkeypatch):
     monkeypatch.setattr(wc.socket, "gethostname", lambda: "my host!")
     assert wc.worker_name(wc.defaults()) == "my-host-"
     assert wc.worker_name({**wc.defaults(), "name": "n1"}) == "n1"
+
+
+# ------------------------------------------------ uv system certificates (claunch-i5bqz.21)
+
+
+def test_an_old_settings_file_without_the_field_loads_with_it_off():
+    wc.path().parent.mkdir(parents=True)
+    wc.path().write_text(json.dumps({"mode": "dedicated"}), encoding="utf-8")
+    cfg = wc.load()
+    assert cfg["mode"] == "dedicated" and cfg["uv_system_certs"] is False
+
+
+@pytest.mark.parametrize("value", [1, 0, "true", "yes", None, 1.0])
+def test_uv_system_certs_takes_true_or_false_only(value):
+    # The one rule every entrance goes through: the file, a local edit
+    # (CLI, settings page) and a remote request.
+    with pytest.raises(ValueError, match="uv_system_certs"):
+        wc.validate_field("uv_system_certs", value)
+    cfg = with_daemon(wc.defaults())
+    _, errors = wc.apply_local_change(cfg, {"uv_system_certs": value})
+    assert [(e["code"], e["field"]) for e in errors] == [("out_of_range", "uv_system_certs")]
+    new, errors = wc.apply_remote_change(cfg, {"daemon": "d1", "set": {"uv_system_certs": value}})
+    assert [(e["code"], e["field"]) for e in errors] == [("out_of_range", "uv_system_certs")]
+    assert new == cfg
+    wc.path().parent.mkdir(parents=True, exist_ok=True)
+    wc.path().write_text(json.dumps({"uv_system_certs": value}), encoding="utf-8")
+    with pytest.raises(wc.ConfigError, match="uv_system_certs"):
+        wc.load()
+
+
+def test_uv_system_certs_remote_round_trip_and_the_daemon_switch():
+    cfg = with_daemon(wc.defaults())
+    new, errors = wc.apply_remote_change(
+        cfg, {"daemon": "d1", "set": {"uv_system_certs": True}}, now="2026-03-03T03:03:03Z")
+    assert errors == [] and new["uv_system_certs"] is True
+    assert new["last_change"] == {"by": "d1", "at": "2026-03-03T03:03:03Z"}
+    assert wc.remote_view(new)["uv_system_certs"] is True
+    wc.save(new)
+    assert wc.load()["uv_system_certs"] is True
+    off = with_daemon(wc.defaults(), remote_edit=False)
+    same, errors = wc.apply_remote_change(off, {"daemon": "d1", "set": {"uv_system_certs": True}})
+    assert errors[0]["code"] == "remote_edit_disabled" and same == off

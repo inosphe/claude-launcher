@@ -1460,6 +1460,14 @@
       en: "derived",
       ko: "자동 산정",
     },
+    "pool.config.on": {
+      en: "on",
+      ko: "켜짐",
+    },
+    "pool.config.off": {
+      en: "off",
+      ko: "꺼짐",
+    },
     "pool.field.mode": {
       en: "Mode",
       ko: "Mode",
@@ -1507,6 +1515,10 @@
     "pool.field.budget-targeted": {
       en: "Budget: targeted width",
       ko: "budget: 표적 실행 폭",
+    },
+    "pool.field.uv-certs": {
+      en: "uv setup uses system certificates",
+      ko: "uv setup에 시스템 인증서 사용",
     },
     "pool.change.pending": {
       en: "Change requested {ago} ago; waiting for the worker's next heartbeat.",
