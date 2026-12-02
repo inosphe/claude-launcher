@@ -122,6 +122,12 @@ dependents)으로 거른다 — 워커가 범위 아래에 만든 손자 일감�
 같은 보드에서 조회 원문에는 손자가 있다). `--type task` 라서
 「한 판 확인」(chore)도 나오지 않는다.
 
+조회는 ready 집합만 정한다. 그 순서는 `milestone.state` 가 매긴다 — priority 오름차순, 같으면
+생성 순(`created_at`), 그래도 같으면 id 순. priority 가 정수가 아니면(없음·문자열) 모든 정수
+뒤로 가고 `created_at` 이 없는 행은 있는 행 뒤로 간다. 조회의 정렬이 바뀌어도 배정 순서는
+바뀌지 않는다(`test_state_ranks_by_priority_whatever_the_querys_order`,
+`test_state_breaks_an_even_priority_by_created_order`).
+
 ### state 의 next
 
 | next | 조건 |

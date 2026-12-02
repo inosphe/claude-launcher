@@ -41,12 +41,16 @@ class FakeBoard:
 
     def add(self, iid, *, type="task", parent=None, status="open", labels=(),
             assignee=None, ref=None, blocked_by=(), priority=2, description=""):
+        #: The row's ``created_at``: a second per ``add`` call, so rows made
+        #: later read as newer (the real board stamps every issue).
+        self.made = getattr(self, "made", 0) + 1
         self.rows[iid] = {"id": iid, "title": iid, "issue_type": type,
                           "status": status, "priority": priority,
                           "labels": [f"spec:{NAME}", *labels],
                           "assignee": assignee, "external_ref": ref,
                           "parent": parent, "blocked_by": list(blocked_by),
-                          "description": description, "comments": []}
+                          "description": description, "comments": [],
+                          "created_at": f"2026-01-01T00:00:{self.made:02d}Z"}
         return iid
 
     def list_label(self, label):
@@ -71,7 +75,9 @@ class FakeBoard:
                if r["parent"] == epic and r["status"] == "open"
                and not r["assignee"] and r["issue_type"] == "task"
                and all(self.rows[b]["status"] == "closed" for b in r["blocked_by"])]
-        return [dict(r) for r in sorted(out, key=lambda r: r["priority"])]
+        return [dict(r) for r in sorted(
+            out, key=lambda r: (r["priority"] if isinstance(r["priority"], int)
+                                else 99))]
 
     def update(self, iid, *args):
         self.calls.append(("update", iid, args))
@@ -188,6 +194,59 @@ def test_state_assigns_in_priority_order_and_counts_blocked_scopes():
     assert st["next"] == "assign"
     assert st["ready"] == ["s1", "s2"] and st["blocked"] == ["s3"]
     assert st["check"] == "check"
+
+
+def test_state_ranks_by_priority_whatever_the_querys_order():
+    """The ready rows' order is the board query's, and the query sorts by
+    priority (``ready_args``). When the two disagree the lower priority number
+    goes first: the dispatcher's order does not ride on the query's."""
+    b = milestone_board()
+    real_ready = b.ready
+
+    def shuffled(epic):
+        return list(reversed(real_ready(epic)))
+
+    b.ready = shuffled
+    assert [r["id"] for r in b.ready("E")] == ["s3", "s2", "s1"]
+    assert milestone.state(b, NAME)["ready"] == ["s1", "s2", "s3"]
+
+
+def test_state_breaks_an_even_priority_by_created_order():
+    """Two scopes of one priority go out oldest first (the spec orders a
+    milestone's frames topologically, so creation order is that order)."""
+    b = milestone_board()
+    for s in ("s1", "s2", "s3"):
+        b.rows[s]["priority"] = 2
+    # The query answers in the opposite of the creation order.
+    real_ready = b.ready
+    b.ready = lambda epic: list(reversed(real_ready(epic)))
+    assert milestone.state(b, NAME)["ready"] == ["s1", "s2", "s3"]
+
+
+def test_an_untimed_or_unranked_ready_row_sorts_last_and_never_raises():
+    """A row the query returns without ``created_at`` or with a priority that
+    is not a number still ranks: no time -> after the timed rows, no number
+    -> after every ranked one, and rows alike on both go by id. Comparing a
+    ``None`` with an int raises, so the rank reads neither raw."""
+    b = milestone_board()
+    for s in ("s1", "s2", "s3"):
+        b.rows[s]["priority"] = 2
+    # s1 has a time, s2 none: the timed row leads.
+    del b.rows["s2"]["created_at"]
+    b.rows["s3"]["priority"] = None
+    real_ready = b.ready
+    b.ready = lambda epic: list(reversed(real_ready(epic)))
+    assert milestone.state(b, NAME)["ready"] == ["s1", "s2", "s3"]
+    # Two untimed rows of one priority go by id.
+    del b.rows["s1"]["created_at"]
+    assert milestone.state(b, NAME)["ready"] == ["s1", "s2", "s3"]
+    b.rows["s2"]["created_at"] = "2026-01-01T00:00:02Z"
+    assert milestone.state(b, NAME)["ready"] == ["s2", "s1", "s3"]
+    # A numeric string is not a number: it ranks with the unnumbered, last.
+    b.rows["s1"]["priority"] = "1"
+    assert milestone.state(b, NAME)["ready"] == ["s2", "s3", "s1"]
+    b.rows["s1"]["priority"] = 1
+    assert milestone.state(b, NAME)["ready"] == ["s1", "s2", "s3"]
 
 
 def _bd_board(path: Path):

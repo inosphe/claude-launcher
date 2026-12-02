@@ -101,6 +101,19 @@ def test_the_scheduler_builds_confirms_lands_and_freezes_after_integration():
     assert nodes["land-wait.stop"].props["criteria"] == ["silent"]
 
 
+def test_the_failure_limit_is_a_user_input_of_the_scheduler():
+    """claunch-workspec-ready-dispatcher-uegb4 scope 4: the failure limit is
+    the user's input (``fail_limit``, default 3), not a number in the prose.
+    Read from the definition (test-policy ``#no-prose-asserts``): the value
+    is asserted against the compiled chart's input schema, and no sentence
+    of a prompt is retyped here. The person's notice for a deferred scope is
+    a scheduler instruction only -- no node, run or code reads ``deferred``,
+    so nothing in this repository can pin it (see the issue's SCOPE 4 GRAPH
+    CHECK comment)."""
+    limit = chart("milestone-scheduler-v2").meta["inputs"]["fail_limit"]
+    assert limit["default"] == 3 and list(limit["set_by"]) == ["user"]
+
+
 def test_outside_allowlist_partial_and_the_hold_card_are_in_the_prose():
     """claunch-84jf1: an environment limit travels as ``unverified`` -- in
     both returns schemas and in the binding from the scope run's build."""

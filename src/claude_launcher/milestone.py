@@ -628,8 +628,16 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
     kids = children(board, name, epic["id"])
     scopes = [r for r in kids if is_scope(r)]
     checks = [r for r in kids if is_check(r)]
-    # The query's own order (priority) is the assignment order.
-    order = [r.get("id") for r in board.ready(epic["id"])]
+    # The query's rows are the ready set. Their order is ranked here, not
+    # taken from the query: priority first (lower number first), then creation
+    # order (``created_at``), then the id -- one order for one board. Ranking
+    # it here keeps the assignment order fixed should the binary behind
+    # ``ready`` change its own sort (claunch-workspec-ready-dispatcher-uegb4
+    # scope 3). A priority that is not an int sorts last, after every real
+    # one, as in :func:`scope_rows`; a row with no ``created_at`` sorts after
+    # the timed ones. Neither falls back to the query's order.
+    ready_rows = board.ready(epic["id"])
+    order = [r.get("id") for r in ready_rows]
     out: Dict[str, List[str]] = {k: [] for k in (
         "closed", "deferred", "decision", "reconcile", "held", "active", "ready",
         "blocked", "direct", "clerk_wait")}
@@ -653,7 +661,20 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
             out["ready"].append(sid)
         else:
             out["blocked"].append(sid)
-    out["ready"].sort(key=order.index)
+
+    def _rank(sid: str) -> tuple:
+        # The lookup is a scan per scope, so the sort is O(n^2) in the ready
+        # set. A milestone has a handful of ready scopes; should that grow to
+        # the hundreds, index ``ready_rows`` by id first.
+        row = next(r for r in ready_rows if r.get("id") == sid)
+        prio = row.get("priority")
+        # ``"~"`` sorts after every ISO stamp and every digit, so an untimed
+        # row follows the timed ones; ``bool`` is an int subclass, so it is
+        # read as its number.
+        return (prio if isinstance(prio, int) else 99,
+                str(row.get("created_at") or "~"), str(sid))
+
+    out["ready"].sort(key=_rank)
     # The clerk's records gate assignment (claunch-bf53p): a ready scope whose
     # record is not a pass at the plan revision and design there now leaves
     # ``ready`` for ``clerk_wait``. A read that failed holds nothing.
