@@ -42,7 +42,21 @@
    each round's plan (/api/plan/rounds). A row of round buttons switches the
    pane to a sealed round, drawn read-only (no choice, check, note or
    comment controls); the current plan is the default. A closure item carried
-   over from an earlier round names that round. */
+   over from an earlier round names that round.
+
+   Invariants and stance (claunch-sq0g4.2, contract in claunch-sq0g4.1): two
+   sections above the steps. An invariant is a statement the work must keep
+   true, with the session's class (obvious / judgment) and the user's ruling
+   (agree / revise / exclude, POST /node/{id}/decide). A ruling can be changed
+   later: the store takes another ruling on a decided item, and a revise on an
+   agreed or excluded one sets the ruling aside. An obvious item the user
+   asks to revise turns into a judgment item and keeps `class_was`, which the
+   class chip says. The stance is three axes at one of three levels each
+   (POST /stance/{axis}); `by` tells a level the session proposed from one the
+   user set, and pressing the level already shown confirms it. A pending
+   judgment item and an item under revision wait on the user; the plan's
+   `summary.waiting` already counts them, so the rail's plan button
+   (app.js planRailCache) needs no code of its own. */
 
 const PLAN_STEP_STATUS = {todo: "예정", doing: "진행 중", done: "완료", skipped: "건너뜀", blocked: "막힘"};
 const PLAN_VERDICT = {passed: "통과", failed: "실패", deferred: "보류"};
@@ -57,6 +71,39 @@ const NOTE_ACTIONS = ["here", "issue"];   // a note's optional picks (claunch-i0
    unchosen, and the session reworks it. */
 const PLAN_REDISCUSS = "결정 불가 - 재논의 요망";
 const PLAN_ACTION_LABEL =Object.fromEntries(PLAN_ACTIONS.map(a => [a.id, a.label]));
+const INV_STATE = {adopted: "채택됨", pending: "판단 대기", revision_requested: "수정 요청 중", agree: "동의함", exclude: "제외함"};
+const INV_CLASS = {obvious: "자명", judgment: "판단 필요"};
+const INV_RULING = {agree: "동의", revise: "수정 요청", exclude: "제외"};
+const STANCE_AXES = [
+  {id: "risk", label: "리스크 감수"},
+  {id: "exploration", label: "기존 설계 탐색·테스트 깊이"},
+  {id: "refactor", label: "리팩토링 범위"},
+];
+const STANCE_LEVELS = [
+  {id: "conservative", label: "보수"},
+  {id: "standard", label: "표준"},
+  {id: "aggressive", label: "적극"},
+];
+/* What each level makes the session do, per axis: a one-line summary of the
+   worker rule plan-stance. Standard is the procedure as it already was. */
+const STANCE_HELP = {
+  risk: {
+    conservative: "구현 중 plan에 없던 갈림을 만나면 갈림마다 기본안 없는 결정으로 올리고, 그 아래 단계만 멈춥니다.",
+    standard: "현행 절차입니다. 사용자가 정할 갈래만 결정으로 두고, 분명한 권장안은 기본안으로 씁니다.",
+    aggressive: "방식 갈림은 권장안을 스스로 택해 진행하고 택한 안과 배제한 안을 남깁니다. 결정은 범위 변경·불변식 충돌·되돌릴 수 없는 영향에만 올립니다.",
+  },
+  exploration: {
+    conservative: "바꿀 파일과 그것을 직접 검증하는 테스트만 읽습니다. 시그니처·계약을 바꿀 때만 호출자와 다른 모듈을 읽습니다.",
+    standard: "현행 절차입니다. 이슈와 관련 코드를 읽어 바꿀 파일, 접근 방법, 검증 방법을 정합니다.",
+    aggressive: "호출자·관련 모듈·기존 테스트를 읽고 관련 테스트를 실행해 결과를 계획에 싣습니다. 검증하는 테스트가 없으면 현재 동작을 고정하는 테스트를 먼저 추가합니다.",
+  },
+  refactor: {
+    conservative: "목표에 필요한 줄만 바꿉니다. 발견한 정리 후보는 이슈로 넘깁니다.",
+    standard: "현행 절차입니다. 목표에 직접 필요한 구조 변경만 하고 범위 밖 정리는 이슈로 넘깁니다.",
+    aggressive: "같은 모듈 또는 호출 경로의 정리는 범위 밖이어도 같은 회차에서 합니다. 동작 불변 변경은 별도 단계·별도 커밋으로 냅니다. 관계없는 코드는 이슈로 넘깁니다.",
+  },
+};
+const STANCE_BY = {session: "세션 제안", user: "사용자 변경"};
 const PLAN_VIA = {spawn: "자식 세션", same: "같은 이슈", issue: "하위 이슈"};
 
 function planNode(tag, text, cls) {
@@ -94,8 +141,29 @@ function planInline(parent, text) {
   return parent;
 }
 
+/* The state word of an invariant: the API's computed `state`, or the same
+   rule read from the node when an older payload lacks it. */
+function planInvState(n) {
+  if (n.state) return n.state;
+  const ruling = n.result && n.result.ruling;
+  if (ruling) return ruling;
+  if (n.revision_requested) return "revision_requested";
+  return n.class === "judgment" ? "pending" : "adopted";
+}
+/* A pending judgment item or one under revision waits on the user. */
+function planInvWaits(n) {
+  const st = planInvState(n);
+  return st === "pending" || st === "revision_requested";
+}
+
 /* One line saying what the user decided on a node, or null. */
 function planResultText(n) {
+  if (n.kind === "invariant") {
+    const r = n.result, rq = n.revision_requested;
+    if (r && r.ruling) return `판정: ${INV_RULING[r.ruling] || r.ruling}`;
+    if (rq) return "수정 요청 중 — 세션이 문장을 고치면 다시 판정합니다" + (rq.note ? ` — ${rq.note}` : "");
+    return null;
+  }
   const r = n.result;
   if (!r) {
     if (n.kind === "decision" && n.rediscussed) {
@@ -232,11 +300,11 @@ function makePlanPane({root, session, request, onChange, nested}) {
     if (target && target.focus) target.focus();
   }
 
-  async function act(id, body, done) {
+  async function act(id, body, done, path) {
     if (busy) return;
     busy = true; told[id] = ""; render();
     try {
-      await request(`${base}/node/${encodeURIComponent(id)}/decide`, "POST", {session, note: notes[id] || "", ...body});
+      await request(path || `${base}/node/${encodeURIComponent(id)}/decide`, "POST", {session, note: notes[id] || "", ...body});
       told[id] = done; delete notes[id];
       if (onChange) onChange();
     } catch (exc) {
@@ -438,6 +506,98 @@ function makePlanPane({root, session, request, onChange, nested}) {
     return li;
   }
 
+
+  /* Invariants (claunch-sq0g4.2): one row per statement, its class and state
+     chips, the session's grounds, and the rulings the user can still give.
+     A revise needs a note, so the click with an empty note says so and sends
+     nothing. */
+  function invariantItem(n) {
+    const st = planInvState(n);
+    const li = node("li", null, `ptree-node ptree-invariant plan-item plan-invariant plan-inv-${st}`
+      + (planInvWaits(n) ? " ptree-undecided" : " ptree-decided"));
+    const l = node("div", null, "ptree-label");
+    l.append(node("span", planInvWaits(n) ? "◆" : st === "exclude" ? "–" : "●", "ptree-mark"), node("code", n.id, "plan-id"),
+             node("span", INV_STATE[st] || st, "plan-chip plan-inv-state"));
+    const cls = node("span", (INV_CLASS[n.class] || n.class || "") + (n.class_was ? " (자명에서 전환)" : ""),
+                     "plan-chip plan-inv-class" + (n.class_was ? " plan-inv-converted" : ""));
+    if (n.class_was) cls.setAttribute("title", "자명 항목에 수정 요청이 들어와 판단 필요로 바뀌었습니다");
+    l.append(cls);
+    li.append(l, planBody(n.title, "plan-title plan-inv-title"));
+    if (n.detail) li.append(planBody(n.detail, "plan-detail"));
+    if (n.revised_from) li.append(node("p", `세션이 수정 요청에 따라 문장을 고쳤습니다 — 요청: ${n.revised_from.note}`, "plan-stale"));
+    if (!readOnly) {
+      const row = node("div", null, "plan-actions");
+      for (const ruling of ["agree", "revise", "exclude"]) {
+        if (ruling === "agree" && st === "adopted") continue;   // already taken as proposed
+        if (ruling === st || (ruling === "revise" && st === "revision_requested")) continue;
+        const again = st === "agree" || st === "exclude";
+        const label = INV_RULING[ruling] + (again && ruling !== "revise" ? "로 바꾸기" : "");
+        row.append(button(label, () => {
+          if (ruling === "revise" && !(notes[n.id] || "").trim()) {
+            told[n.id] = "수정 요청에는 의견이 필요합니다: 문장이 어떻게 바뀌어야 하는지 적어 주세요.";
+            render(); return;
+          }
+          act(n.id, {rev: n.rev, ruling}, ruling === "revise" ? "수정 요청을 세션에 전달했습니다 — 세션이 문장을 고칠 때까지 대기합니다"
+            : `「${INV_RULING[ruling]}」을 세션에 전달했습니다`);
+        }, null, `inv:${n.id}:${ruling}`));
+      }
+      li.append(noteBox(n, "의견 (수정 요청이면 필수 · 문장이 어떻게 바뀌어야 하는지)"), row);
+    }
+    tail(n, li);
+    return li;
+  }
+
+  /* Stance (claunch-sq0g4.2): three axes, each at one level. `by` says who
+     set it; the level the user sets stays theirs, so a row the user set reads
+     differently from a proposal. Pressing the level already shown confirms it. */
+  function stanceRow(axis, item) {
+    const li = node("li", null, `ptree-node plan-stance plan-stance-${axis.id}`);
+    const l = node("div", null, "ptree-label");
+    l.append(node("strong", axis.label, "plan-title"),
+             node("span", STANCE_BY[item.by] || item.by || "", "plan-chip plan-stance-by" + (item.by === "user" ? " plan-stance-user" : "")));
+    li.append(l);
+    if (item.why) li.append(planBody(item.why, "plan-detail plan-stance-why"));
+    const row = node("div", null, "plan-actions plan-levels");
+    for (const lv of STANCE_LEVELS) {
+      const on = item.level === lv.id;
+      const b = readOnly ? node("span", lv.label, "plan-chip" + (on ? " plan-level-on" : ""))
+        : button(lv.label, () => act(`stance:${axis.id}`, {rev: item.rev, level: lv.id},
+            on ? `「${lv.label}」을 확정해 세션에 전달했습니다` : `「${lv.label}」로 바꿔 세션에 전달했습니다`,
+            `${base}/stance/${encodeURIComponent(axis.id)}`), on ? "plan-level-on" : null, `level:${axis.id}:${lv.id}`);
+      if (on) b.setAttribute("aria-pressed", "true");
+      const help = (STANCE_HELP[axis.id] || {})[lv.id] || "";
+      b.setAttribute("title", on && !readOnly
+        ? `${help} (지금 수준입니다 — ${item.by === "user" ? "사용자 변경" : "다시 누르면 확정합니다"})` : help);
+      row.append(b);
+    }
+    li.append(row);
+    const cur = (STANCE_HELP[axis.id] || {})[item.level];
+    if (cur) li.append(node("p", cur, "plan-detail plan-stance-help"));
+    if (item.note) li.append(node("p", `내 메모: ${item.note}`, "plan-result"));
+    if (item.previous && item.by === "session") li.append(node("p", "세션이 수준을 다시 제안했습니다.", "plan-stale"));
+    if (told[`stance:${axis.id}`]) li.append(node("p", told[`stance:${axis.id}`], "plan-told"));
+    return li;
+  }
+
+  function sectionsOf(p, shell) {
+    const inv = p.invariants || [];
+    const stance = p.stance || {};
+    const axes = STANCE_AXES.filter(a => stance[a.id]);
+    if (inv.length) {
+      const waiting = inv.filter(planInvWaits).length;
+      shell.append(node("h4", "불변식" + (waiting ? ` (내 판정 대기 ${waiting}건)` : ""), "plan-section"));
+      const ul = node("ul", null, "ptree ptree-invariants");
+      for (const n of inv) ul.append(invariantItem(n));
+      shell.append(ul);
+    }
+    if (axes.length) {
+      shell.append(node("h4", "적극성", "plan-section"));
+      const ul = node("ul", null, "ptree ptree-stance");
+      for (const a of axes) ul.append(stanceRow(a, stance[a.id]));
+      shell.append(ul);
+    }
+  }
+
   function toggleMember(name) {
     if (members[name]) { members[name].view.stop(); delete members[name]; render(); return; }
     const el = node("div", null, "plan-joint-pane");
@@ -597,6 +757,8 @@ function makePlanPane({root, session, request, onChange, nested}) {
     }
     if (p.goal) shell.append(planBody(p.goal, "plan-goal"));
     shell.append(node("p", `단계 ${s.done}/${s.steps} 완료` + (s.current ? ` · 지금: ${s.current}` : ""), "plan-progress"), verdictLine(s));
+
+    sectionsOf(p, shell);
 
     shell.append(node("h4", "계획", "plan-section"));
     if ((p.steps || []).length) shell.append(stepTree(p.steps));
