@@ -16,6 +16,7 @@ interactive `/login` flow, so each profile keeps its own credentials.
 [Migrate](#migrating-skills--mcp-servers) ·
 [Config file](#configuration-source-of-truth) · [Usage](#usage-reporting) ·
 [Sessions](#managed-sessions-tmux-style-daemon) · [Web UI & API](#web-ui--http-api) ·
+[Test worker pool](#test-worker-pool) ·
 [Workflows](#cflow-declarative-agent-workflows) ·
 [How it works](#how-it-works) · [Configuration](#configuration)
 
@@ -6234,6 +6235,125 @@ Daemon settings live under `daemon:` in `~/.claude-launcher/.claunch.yaml`
 `megathread_concurrency`); runtime
 state (pid/port file, auth token, session logs) stays machine-local under
 `~/.claude-launcher/daemon/`.
+
+## Test worker pool
+
+The daemon serializes test runs per machine (the test window). A **test worker**
+is another machine — or another checkout on this one — that registers with the
+daemon and takes queued runs, so a sweep does not have to wait for the window.
+Nothing changes for a session: it asks for the window as before, and the daemon
+decides whether the request runs locally or on a worker. This section is the
+setup procedure; the protocol, the scheduler rules and the receipts are in
+[`docs/test-worker-pool.md`](docs/test-worker-pool.md).
+
+### Set up a worker
+
+On the worker machine:
+
+1. Install `git` and [`uv`](https://docs.astral.sh/uv/). A worker prepares each
+   checkout with `uv sync` (with `--extra test` when the project has it), so it
+   needs a way to reach the package index.
+2. Tell the worker which clone runs which workspace. The name must be the name
+   the daemon knows the workspace by (`claunch workspace ls` on the daemon
+   machine; `claunch workspace add [path]` registers one):
+
+   ```
+   claunch worker workspace add claunch ~/src/claunch
+   claunch worker workspace add claunch ~/src/claunch --clone <git-url>   # clone it first
+   ```
+
+   An existing clone is fine. The worker only fetches into it and runs each
+   lease in a separate detached worktree under `<launcher home>/worker/runs/`.
+   `--setup`, `--python` and `--remote` override the prepare command, the
+   interpreter and the fetch remote.
+3. Connect it to a daemon, then start it:
+
+   ```
+   claunch worker add-daemon http://<daemon-host>:8378
+   claunch worker add-daemon --relay <relay-ws-url> --relay-token <token> --backend <name>
+   claunch worker run [--name build-pc-3]
+   ```
+
+   The daemon listens on `127.0.0.1` by default. For a worker on another machine
+   set `daemon.host` in `~/.claude-launcher/.claunch.yaml` to a LAN address (or
+   use a relay) and restart the daemon. `claunch worker daemons` lists the
+   daemons and their connection state.
+4. Approve it in the web UI, **Window ▸ Test workers**. A new worker shows as
+   `pending` until a person approves it there; a session cannot approve, reject
+   or revoke a worker. Only an approved, online worker that lists the workspace
+   receives work.
+5. Tune it from the worker machine: `claunch worker settings` opens a
+   localhost-only settings page (`--no-open` prints the URL), and
+   `claunch worker config set KEY VALUE ...` changes `mode`
+   (`dedicated`, `workstation`, `disabled`), the idle and free-memory/CPU
+   thresholds and the `budget.total|sweep_width|targeted_width` limits.
+   `claunch worker config daemon-edit <daemon> on|off` allows or refuses edits
+   requested from that daemon's web UI.
+
+### A worker takes jobs only after its baseline is ready
+
+Before the first job of a workspace, the daemon runs the default branch once on
+each worker platform (`<os>[-wsl]-py<major.minor>`, for example `windows-py3.12`)
+and records the tests that already fail there. Later results on that platform
+count only failures outside that list. Until the baseline is `ready`, the worker
+receives only the baseline job; the requests run locally or on another platform
+meanwhile. If it ends `failed`, the platform stays blocked until a person
+requests it again (rerun, in the web UI's pool baselines list). Read the failure
+reason there before rerunning.
+
+### What goes to a worker
+
+| Run | Goes to a worker |
+|---|---|
+| Sweep and its shards | as soon as the request is queued |
+| Targeted runs, preview tests, merge-train prefixes | after waiting `pool_targeted_after` seconds (default 120) for a local window; a local window that opens sooner runs it locally |
+
+A request stays local when it has no **measuring ref** to hand over (a worker
+fetches a commit, it does not receive files): a checkout whose own code predates
+the measuring ref reports none — rebase it onto a current master to get one —
+as does `CLAUNCH_WINDOW_REF=0`, `CLAUNCH_WINDOW_POOL=0`, a repository that is no
+registered workspace, and a dirty tree with untracked files while
+`pool_snapshot_untracked` is off. When a worker run ends in an infrastructure
+failure (lease lost, fetch failed, setup failed), the request returns to the
+window queue and runs locally.
+
+Each waiting row in the web UI's window queue carries a `pool: <reason>` tag that
+says why it is not on a worker yet. The common reasons: `no approved worker allows
+workspace <name>`, `no allowed worker is online`, `every online worker's policy
+refuses work now`, `waiting for the baseline of <platform>`, and `every worker
+slot is busy`. A receipt of a worker run records `remote.worker`, the platform,
+the job and how many known failures were excluded.
+
+### Measuring refs
+
+For a request handed to a worker, the daemon pushes the commit under
+`refs/claunch/pool/<job id>` (never your branch, never forced) and deletes it
+when the job ends; the local side uses `refs/claunch/window/<token>`. A crash can
+leave orphans, which the daemon also sweeps after `pool_ref_grace` seconds.
+To look at them or clean up by hand (a person's command, refused inside a
+managed session):
+
+```
+claunch window refs [--all]            # list; --all also shows the live ones
+claunch window refs --clean            # dry run: what would be deleted
+claunch window refs --clean --apply    # delete the orphans
+```
+
+### Network and certificates
+
+- Worker → daemon: outbound to the daemon port (`daemon.port`, default 8378), or
+  to the relay's WebSocket URL when connected through a relay. Nothing connects
+  from the daemon to a worker.
+- Worker → git remote (`pool_push_remote`, default `origin`) to fetch the
+  measuring ref, and → the package index for `uv sync`.
+- Daemon: inbound on the daemon port from the workers' network. A daemon inside
+  WSL2 also needs the Windows host to forward that port to the WSL address.
+- Behind a corporate TLS proxy, `uv sync` can fail the baseline with
+  `invalid peer certificate: UnknownIssuer` and a hint to use `--system-certs`.
+  Start `claunch worker run` with `UV_SYSTEM_CERTS=1` in its environment so `uv`
+  uses the operating system's certificate store (the variable behind
+  `uv --system-certs`; check the name against `uv sync --help` for your `uv`
+  version). Then request the baseline again from the web UI.
 
 ## Usage reporting
 
