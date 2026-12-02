@@ -74,7 +74,7 @@ ORIGIN_BY = "window"
 
 #: what a baseline asked for by a targeted run runs: the whole suite under the
 #: sweep's marker expression, whatever the targeted run selected
-TARGETED_BASELINE_ARGS = ("tests", "-q", "-m", test_tiers.SWEEP_EXPR)
+TARGETED_BASELINE_ARGS = ("-q", "-m", test_tiers.SWEEP_EXPR)
 
 DEFAULTS = {
     "schedule": True,
@@ -146,7 +146,11 @@ def _common_root(toplevel: str) -> Optional[str]:
 def _workspace_of(toplevel: str) -> Optional[str]:
     """The workspace a checkout belongs to: the registered path it lives in,
     else the workspace whose repository it is a worktree of (a delayed sweep's
-    checkout lives under the session scratch, outside every workspace path)."""
+    checkout lives under the session scratch, outside every workspace path).
+
+    Runs ``git rev-parse`` synchronously on the event loop (``wants`` and
+    ``_pass``) for a checkout outside the registered paths only; a hit is
+    cached, a miss is asked again after ``_OWNER_MISS_TTL`` seconds."""
     ws = workspaces.owning(toplevel)
     if ws is not None:
         return ws.name
@@ -549,6 +553,19 @@ class PoolScheduler:
 
     # ---- making the job -------------------------------------------------- #
 
+    def _measuring_ref(self, top: str, on_remote: List[str]) -> str:
+        """The remote branch a detached request is run under, among those that
+        contain its commit: the remote's default branch, then a
+        ``pool_push_protected`` one, else the first. ``for-each-ref`` lists
+        every branch that went on from the commit, so its first entry is an
+        arbitrary work branch that may be deleted or rewritten later.
+        Blocking (git)."""
+        default, _ = self.default_branch(top)
+        for name in (default, *self.config()["push_protected"]):
+            if name in on_remote:
+                return name
+        return on_remote[0]
+
     def prepare(self, info: dict) -> dict:
         """The commit's place on the remote, pushing the branch when it has
         none. Blocking (git): run off the loop. Raises :class:`Refused`."""
@@ -589,7 +606,8 @@ class PoolScheduler:
                 pass
             on_remote = on_remote_branches()
         if on_remote:
-            return {"ref": branch if branch in on_remote else on_remote[0], "pushed": None}
+            return {"ref": branch if branch in on_remote else self._measuring_ref(top, on_remote),
+                    "pushed": None}
         if branch is None:
             raise Refused(f"{head[:12]} is on no remote branch (after a fetch) and HEAD is "
                           "detached: no branch to push")
@@ -667,7 +685,10 @@ class PoolScheduler:
         """A sweep or shard request, or a targeted run that waited past
         ``pool_targeted_after``, that a worker of a platform without a baseline
         for its workspace could take: ask for that baseline. A targeted run's
-        arguments select some tests, so its baseline runs the whole suite."""
+        arguments select some tests, so its baseline runs the whole suite:
+        ``-m`` without a path argument, which leaves the paths to the
+        workspace's own pytest ``testpaths`` (a workspace with no ``tests/``
+        directory would fail a baseline that named it)."""
         if self.ineligible(entry) is not None:
             return
         info = entry["borrow_info"]

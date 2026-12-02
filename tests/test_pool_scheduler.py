@@ -1457,6 +1457,61 @@ def test_a_delayed_sweep_of_a_landed_commit_goes_to_the_pool_under_the_remote_br
                           capture_output=True, text=True).stdout == ""
 
 
+def test_a_detached_request_runs_under_the_default_branch_not_an_arbitrary_work_branch(
+        tmp_path, repo):
+    """Every remote branch that went on from the commit contains it; the first
+    by name is a work branch that can be deleted, so master stands first."""
+    clone, bare = repo
+    top, head, _ = _delayed_checkout(tmp_path, clone)
+    for name in ("aaa-work", "master"):
+        _git(clone, "push", "-q", "origin", f"{head}:refs/heads/{name}")
+    _git(clone, "fetch", "-q", "origin")
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.tops = (str(top),)
+        rec = rig.worker()
+        info = test_window.borrow_info(["tests", "-q"], cwd=str(top))
+        await _sweep(rig, info)
+        await rig.sched.run_once()
+        return (await _claim(rig, rec))["job"]
+
+    assert asyncio.run(run())["ref"] == "master"
+
+
+def test_the_real_delayed_sweep_arguments_pass_every_eligibility_condition(tmp_path, repo):
+    """The borrow_info a delayed sweep sends is built from tools/sweep.py's own
+    command (``--basetemp``, ``--deselect``, ``-n``), as a whole run and as a
+    shard's ``@file`` word: both reach a worker from the scratch checkout."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "sweep_for_pool", Path(__file__).resolve().parent.parent / "tools" / "sweep.py")
+    sweep = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sweep)
+    clone, _ = repo
+    top, head, _ = _delayed_checkout(tmp_path, clone)
+    _git(clone, "push", "-q", "origin", f"{head}:refs/heads/master")
+    _git(clone, "fetch", "-q", "origin")
+    words = sweep.borrow_args(sweep.default_command("s1"), test_window.pytest_args_of)
+
+    async def run(args, files):
+        rig = Rig(tmp_path, clone)
+        rig.tops = (str(top),)
+        rec = rig.worker()
+        info = test_window.borrow_info(args, cwd=str(top))
+        if files is not None:
+            info["files"] = list(files)
+        assert rig.sched.ineligible({"borrow_info": info, "instance": "", "grant_id": "g"}) is None
+        await _sweep(rig, info)
+        await rig.sched.run_once()
+        return (await _claim(rig, rec))["job"]
+
+    whole = asyncio.run(run(words, None))
+    shard = asyncio.run(run([sweep.SHARD_FILES_WORD if w == "tests" else w for w in words],
+                            ["tests/test_ds.py"]))
+    assert whole["commit"] == head and shard["commit"] == head
+
+
 def test_a_delayed_sweep_commit_on_no_remote_branch_runs_here_and_pushes_nothing(tmp_path, repo):
     clone, bare = repo
     top, head, ref = _delayed_checkout(tmp_path, clone)
@@ -1523,7 +1578,7 @@ def test_a_targeted_run_that_waited_asks_for_the_whole_suite_baseline(tmp_path, 
     doc, job = asyncio.run(run())
     assert doc["run"]["state"] == "running" and doc["run"]["commit"] == tip
     # The targeted run selects tests/test_ok.py; the baseline is the suite.
-    assert job["args"] == ["tests", "-q", "-m", "not browser"]
+    assert job["args"] == ["-q", "-m", "not browser"]
     assert job["origin"]["by"] == pool_baseline.ORIGIN_BY
 
 

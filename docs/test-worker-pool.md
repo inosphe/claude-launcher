@@ -617,6 +617,10 @@ change:  pending -> applied | rejected | superseded
   스윕: 착지한 master tip이라 대개 remote에 있다)은 도달할 수 없을 때 `git fetch
   <pool_push_remote>`를 한 번 하고 다시 본다(claunch-i5bqz.18). 지연 스윕용
   `delayed-sweep/*` ref는 push하지 않는다 — remote 브랜치가 착지마다 쌓이기 때문이다.
+  head를 포함하는 remote 브랜치가 여럿이면(`--contains`는 그 뒤로 갈라진 브랜치를
+  모두 낸다) detached 요청의 `ref`는 remote의 기본 브랜치, 그다음 `pool_push_protected`에
+  있는 브랜치, 둘 다 없을 때만 첫 항목이다. 첫 항목은 사전순이라 지워지거나 다시 쓰일 수
+  있는 작업 브랜치이기 때문이다.
   fetch 뒤에도 remote에 없는 detached 커밋은 지금 `refused`("detached: no branch to push")이고,
   풀 전용 임시 브랜치 push와 정리는 claunch-i5bqz.19가 같은 자리에 이어 붙인다.
 - 다음 경우에는 그 요청을 `refused`로 표시하고 borrow를 풀어 로컬에서 실행하게 한다:
@@ -683,8 +687,10 @@ d-args). 목록은 제외에만 쓰이므로 기준에서 실패하지 않은 �
   workspace를 허용하는 승인·online worker 중 그 (workspace, 키)의 문서가 없는 것이
   있으면 기준을 요청한다. 요청이 한 번도 오지 않은 workspace에는 기준이 생기지 않는다.
 - 인자: 계기가 된 요청의 `pytest_args`에서 `@file`을 뺀 것. 표적 요청이 계기면 그 인자는
-  일부 테스트의 선택이라 쓰지 않고 `tests -q -m "<test_tiers.SWEEP_EXPR>"`(전체 스윕,
-  `TARGETED_BASELINE_ARGS`)로 돈다. shard가 계기면 파일
+  일부 테스트의 선택이라 쓰지 않고 `-q -m "<test_tiers.SWEEP_EXPR>"`(`TARGETED_BASELINE_ARGS`)로
+  돈다. 경로 인자를 두지 않아 workspace의 pytest `testpaths`가 전체를 정한다(`tests/`가
+  없는 workspace의 기준 실행이 exit 4로 failed가 되어 그 플랫폼을 막지 않는다). `-m` 식은
+  스윕과 같아 표적이 계기인 기준도 스윕 기준과 같은 집합을 잰다. shard가 계기면 파일
   목록 없이 돌므로 pytest의 `testpaths` 전체를 돈다.
 - 체크아웃: git을 부르는 자리는 workspace의 등록 경로(`workspaces.get`)이고, 없으면
   계기가 된 요청의 체크아웃(문서의 `toplevel`)이다. 요청자는 대개 세션 워크트리라
