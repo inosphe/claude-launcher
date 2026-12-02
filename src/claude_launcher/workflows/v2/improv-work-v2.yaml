@@ -186,8 +186,12 @@ nodes:
 
       ── 자식의 관계: stacked / independent (claunch-yq80p.9) ──
       자식 워커를 spawn할 때 관계를 정해 그 자식 런의 시작 입력으로 준다:
-      spawn의 `workflow: improv-worker-v2`, `cflow_inputs: {relation: <관계>}`
-      (생략하면 stacked). 판단 기준은 하나다 — **자식이 아직 master에 없는
+      spawn의 `workflow: improv-worker-v2`, `cflow_inputs: {relation: <관계>}`.
+      관계를 빼면 그 런이 목표 수립에서 스스로 판단한다(기본 independent) —
+      내 판단을 남기려면 값을 싣는다. 값이 없으면 체크아웃은 트렁크에서 잘리고
+      (spawn.stack_base는 `relation: stacked`일 때만 부모 브랜치를 base로 삼는다,
+      claunch-7l7z7) 그 런이 나중에 stacked를 골라도 base 기록은 없다.
+      판단 기준은 하나다 — **자식이 아직 master에 없는
       코드(내 회차 브랜치나 스택 브랜치에만 있는 것)를 필요로 하면 stacked, 아니면
       independent.** 「같은 기능의 일부」나 「내가 리뷰하고 싶다」는 기준이 아니다:
       independent 자식도 상태는 내가 본다.

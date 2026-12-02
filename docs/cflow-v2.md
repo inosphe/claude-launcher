@@ -1664,6 +1664,12 @@ inputs:
   empty`)을 오류로 다루지 않는 것이 이 형태의 계약이다. 값이 빈 채 그 값을 읽는
   자리에 닿으면 정의가 정한 뜻으로 읽고(여기서는 independent) 그 사실을
   저널·보고에 남긴다.
+  런 밖에서 같은 값을 읽는 자리도 있다: spawn의 체크아웃 base 파생
+  (`spawn.stack_base`, claunch-7l7z7)은 `relation: stacked`가 실려 있을 때만
+  부모 브랜치를 base로 삼는다. 빈 relation으로 세운 자식은 트렁크에서 잘리고
+  트리 기록에 base가 없다 — 그 런이 목표 수립에서 stacked를 쓰면 체크아웃은
+  트렁크 컷인데 착지 기준은 부모 브랜치가 된다. 스택이 필요하면 부르는 쪽이
+  `cflow_inputs: {relation: stacked}`를 실어야 한다.
 - 변경의 영향(claunch-cetzf.1): `inputs.dependencies(chart)`가 입력마다 그 값을
   읽는 규칙(`text`·`when`)과 노드(프롬프트·`done_when`·식 등 노드의 모든 문자열
   속성에서 `data.inputs.<이름>`·`$inputs.<이름>`을 찾는다)를 모은다.

@@ -931,10 +931,14 @@ def stack_base(cwd: str, parent: str, request: dict, *, parent_cwd: str = "") ->
     * that checkout's branch is **not the trunk** (``master``/``main``,
       :data:`claunch_launcher.reposync.DEFAULT_BRANCHES`). A checkout on the
       trunk is working where everyone works; nothing is stacked on it.
-    * the child is not marked ``relation: independent`` in its cflow inputs.
-      An independent child lands in the leader's queue on the trunk, so
-      stacking it on its parent would route its landing to the wrong target.
-      Absent means the workflow default, stacked, which is what this fills.
+    * the child's cflow input ``relation`` is explicitly ``stacked``. An
+      independent child lands in the leader's queue on the trunk, so stacking
+      it on its parent would route its landing to the wrong target. An absent
+      or empty value is not stacked either (claunch-7l7z7): the run is born
+      with an empty input and decides it at goal setting (intake), so a
+      checkout cut before that decision must not pin a base — and with it a
+      landing target — the run has not chosen yet. A caller that wants the
+      stack says ``relation: stacked``.
     * the branch still exists in the repository the child is being cut in.
       A child moved to another workspace is cut in that workspace's
       repository, where the parent's branch may not exist at all — there is
@@ -959,7 +963,8 @@ def stack_base(cwd: str, parent: str, request: dict, *, parent_cwd: str = "") ->
     if str(request.get("rebase_onto") or "") or str(request.get("branch_from") or ""):
         return ""
     inputs = request.get("cflow_inputs")
-    if isinstance(inputs, dict) and str(inputs.get("relation") or "") == "independent":
+    if not (isinstance(inputs, dict)
+            and str(inputs.get("relation") or "") == "stacked"):
         return ""
     parent = str(parent or "")
     if not parent or not cwd:

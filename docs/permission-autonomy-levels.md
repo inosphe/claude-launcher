@@ -174,7 +174,7 @@ D 0·0·0·2·2·2·3, E 0·0·1·2·3·3·3, F 0·0·0·1·2·3·3. 모든 축�
 | L0 | 런 없음. cflow2 위임 노드의 `effects` ⊆ `{fs.read, test.run}` → `ReadonlyPlan` | `default` | 해당 없음 | `beads: false` | 서브에이전트·read-only 위임 |
 | L1 | 런 없음 또는 협의 hold 상태(`consult-check → consult`) | `default` | 슬롯 0 | `beads: false` | 분석·협의 세션 |
 | L2 | `improv-worker-v2`, `require_coding_approval: true`, `require_merge_approval: true`, `auto_merge: false` | `auto` | 기본값 (reviewer 자식만 쓰도록 지시) | `issue: <id>` | 코딩 승인은 「이번만」으로 답한다 |
-| L3 | `improv-worker-v2` 기본값 (`require_*: false`, `auto_merge: true`, `relation: stacked`) | `auto` | 기본값 (`max_children 4`, `max_depth 3`) | `issue: <id>` | 현재 워커의 기본 |
+| L3 | `improv-worker-v2` 기본값 (`require_*: false`, `auto_merge: true`, `relation: independent` — 빈 값이면 목표 수립이 판단한다) | `auto` | 기본값 (`max_children 4`, `max_depth 3`) | `issue: <id>` | 현재 워커의 기본 |
 | L4 | L3 + `sides: stack`(stack-v2) 기동, `relation` 지정 | `auto` | 기본값 + `allow_workspace`/`allow_worktree` true | `beads: "none-auto"` 허용 | mesh-delegate로 선 중간 워커 |
 | L5 | `improv-leader-v2` | `auto` | 기본값 + `allow_profile` 설정 가능 | 리더 큐 | 착지 큐·머지 |
 | L6 | CLI (`claunch cflow2 approve/select/abort`, `claunch daemon restart`) | — | — | — | 사람 |

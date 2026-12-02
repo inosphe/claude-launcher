@@ -102,11 +102,13 @@ nodes:
         work가 정한다 — independent 자식은 master에서 잘리고 리더 착지 큐에 직접
         요청하므로 이 표와 landing에 들어오지 않는다. 표에 올리기 전에 자식 런의
         입력을 읽는다: `claunch cflow2 status -t <자식 세션> --json`의
-        inputs.relation이 stacked인가(없으면 stacked — 기본값). independent면 표에
+        inputs.relation이 `stacked`인가(빈 값은 이제 stacked가 아니다 — 그 런의
+        목표 수립이 판단한다, claunch-7l7z7). `stacked`가 아니면 표에
         올리지 않고, 그 자식의 착지 요청이 landing에 들어오면 받지 않고(rejected)
         사유를 적는다.
       - 자식 spawn(이후에도 같다): role worker, workflow improv-worker-v2,
-        `cflow_inputs: {relation: stacked}`(기본값이지만 명시한다),
+        `cflow_inputs: {relation: stacked}`(이 값이 있어야 체크아웃이 스택
+        브랜치에서 잘린다 — 빈 값은 이제 stacked가 아니다),
         `worktree: <세션>-<요지>`, **`rebase_onto: <세션>-stack`**, `issue:
         <자식 이슈 id>`(`claunch beads create ... --parent <회차 이슈>`로
         먼저 만든다). task에 반드시 세 줄: **기준 브랜치 = <세션>-stack @

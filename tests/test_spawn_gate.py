@@ -1351,14 +1351,32 @@ def _repo_with_parent(tmp_path):
 
 
 def test_card_facts_show_the_start_the_daemon_derives(home, tmp_path):
-    """A child request that names no start shows the base the daemon will cut
-    from, not a blank: the asker stands in its own worktree on ``p-work``, so
-    the tree record will carry ``base_branch: p-work`` and the person sees it
-    while approving."""
+    """A child request that says ``relation: stacked`` and names no start
+    shows the base the daemon will cut from, not a blank: the asker stands in
+    its own worktree on ``p-work``, so the tree record will carry
+    ``base_branch: p-work`` and the person sees it while approving."""
     _repo, parent_tree = _repo_with_parent(tmp_path)
     asker = {"name": "p", "profile": "work", "cwd": str(parent_tree)}
-    assert spawn_gate.card_facts({"worktree": "kid-1"}, asker)["worktree"] == {
-        "value": "kid-1 from p-work", "inherited": False}
+    assert spawn_gate.card_facts(
+        {"worktree": "kid-1", "cflow_inputs": {"relation": "stacked"}},
+        asker)["worktree"] == {"value": "kid-1 from p-work", "inherited": False}
+
+
+def test_card_facts_show_no_start_for_an_empty_relation(home, tmp_path):
+    """claunch-7l7z7: an absent or empty relation records no base, so the card
+    must not show one either — a derived row here would approve a landing
+    target the run decides at goal setting, and the record would not carry
+    it. Both shapes are pinned: the key absent, and the key empty."""
+    _repo, parent_tree = _repo_with_parent(tmp_path)
+    asker = {"name": "p", "profile": "work", "cwd": str(parent_tree)}
+
+    absent = spawn_gate.card_facts({"worktree": "kid-1"}, asker)["worktree"]
+    empty = spawn_gate.card_facts(
+        {"worktree": "kid-1", "cflow_inputs": {"relation": ""}},
+        asker)["worktree"]
+
+    assert absent == {"value": "kid-1", "inherited": False}
+    assert empty == {"value": "kid-1", "inherited": False}
 
 
 def test_the_card_shows_what_spawn_records_as_the_base(home, tmp_path):
@@ -1375,7 +1393,8 @@ def test_the_card_shows_what_spawn_records_as_the_base(home, tmp_path):
     arrival = repo / "wt" / "arrival"
     _git(repo, "worktree", "add", "-q", "-b", "b-arrival", str(arrival))
     asker = {"name": "p", "profile": "work", "cwd": str(parent_tree)}
-    request = {"worktree": "kid-1", "cwd": str(arrival)}
+    request = {"worktree": "kid-1", "cwd": str(arrival),
+               "cflow_inputs": {"relation": "stacked"}}
 
     shown = spawn_gate.card_facts(request, asker)["worktree"]["value"]
 
@@ -1418,7 +1437,8 @@ def test_a_new_checkout_still_shows_and_records_the_derived_base(home, tmp_path)
 
     _repo, parent_tree = _repo_with_parent(tmp_path)
     asker = {"name": "p", "cwd": str(parent_tree)}
-    request = {"worktree": "kid-fresh"}
+    request = {"worktree": "kid-fresh",
+               "cflow_inputs": {"relation": "stacked"}}
 
     row = spawn_gate.card_facts(request, asker)["worktree"]
     child = spawn.make_worktree(
