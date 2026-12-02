@@ -400,6 +400,22 @@ def _fmt_result(result) -> str:
     return f"{result.get('outcome', '?')}" + (f" ({counts})" if counts else "")
 
 
+def _fmt_no_grant_ends(by_end) -> str:
+    """The grant-less rows behind ``gave up waiting``, so nothing vanishes.
+
+    ``gave up waiting`` counts only the rows whose wait hit the ceiling; the
+    rest of the rows that got no grant ended for other reasons (the holding
+    session ended, its client went away, a person withdrew it). Printed
+    beside it, the total reads the same as before the count was narrowed
+    (claunch-d4klf).
+    """
+    if not isinstance(by_end, dict) or not by_end:
+        return ""
+    total = sum(by_end.values())
+    parts = ", ".join(f"{k} {v}" for k, v in sorted(by_end.items()))
+    return f" [no grant {total}: {parts}]"
+
+
 def _cmd_history(args) -> int:
     client = _client()
     if client is None:
@@ -434,6 +450,7 @@ def _cmd_history(args) -> int:
             f"max {_fmt_seconds(wait.get('max'))}; held p50 {_fmt_seconds(held.get('p50'))} "
             f"p90 {_fmt_seconds(held.get('p90'))} max {_fmt_seconds(held.get('max'))}; "
             f"gave up waiting {st.get('gave_up_waiting', 0)}, forced {st.get('forced', 0)}"
+            + _fmt_no_grant_ends(st.get("no_grant_ends"))
         )
     for entry in answer.get("entries") or []:
         who = _who(entry)

@@ -43124,9 +43124,19 @@ function windowHistorySection(history) {
     const failed = (Number(outcomes.failed) || 0) + (Number(outcomes.error) || 0);
     const wait = st.wait_seconds || {};
     const held = st.held_seconds || {};
+    // `gave_up_waiting` counts only the waits that hit the ceiling; the other
+    // requests that got no grant ended for their own reasons. Naming them
+    // keeps the rows from looking like they vanished (claunch-d4klf).
+    const noGrant = st.no_grant_ends || {};
+    const noGrantTotal = Object.values(noGrant)
+      .reduce((sum, n) => sum + (Number(n) || 0), 0);
+    const noGrantParts = Object.keys(noGrant).sort()
+      .map((k) => `${k} ${noGrant[k]}`).join(", ");
+    const gaveUp = `${Number(st.gave_up_waiting) || 0} gave up waiting`;
     stats.appendChild(windowSummary(
       `${cls} runs`, Number(st.runs) || 0, null,
-      `${failed} failed · ${Number(st.gave_up_waiting) || 0} gave up waiting`));
+      `${failed} failed · ${gaveUp}` +
+      (noGrantTotal ? ` · ${noGrantTotal} no grant (${noGrantParts})` : "")));
     stats.appendChild(windowSummary(
       `${cls} wait p50 / p90`, `${windowSeconds(wait.p50)} / ${windowSeconds(wait.p90)}`,
       null, `max ${windowSeconds(wait.max)}`));

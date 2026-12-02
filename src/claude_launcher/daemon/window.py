@@ -1902,6 +1902,19 @@ class WindowManager:
 
     @staticmethod
     def _stats(rows: List[dict]) -> dict:
+        """Per-class counts over ``rows`` -- the caller's already-filtered log.
+
+        ``gave_up_waiting`` counts only rows whose wait ran into the ceiling
+        (``end == "timeout"``): those are the requests that waited and then
+        gave up. It used to be ``len(mine) - len(runs)``, every row that got
+        no grant, which read as "gave up" but was mostly ``reaped`` (the
+        holding session ended), ``disconnected`` (its client went away) and
+        ``cancelled`` (a person withdrew it) -- requests nobody abandoned
+        after waiting (claunch-d4klf). ``no_grant_ends`` carries that whole
+        breakdown, so a reader can still see the rows the narrower count
+        leaves out. A granted row can never end ``timeout``: ``_unqueue``
+        only applies to queued entries.
+        """
         by_class = {}
         for cls in CLASSES:
             mine = [r for r in rows if r.get("cls") == cls]
@@ -1910,9 +1923,19 @@ class WindowManager:
             for r in runs:
                 outcome = (r.get("result") or {}).get("outcome") or "unreported"
                 outcomes[outcome] = outcomes.get(outcome, 0) + 1
+            # Grant-less rows by how they ended. Counted from ``mine``, the
+            # same population ``runs`` is taken from, so the two never
+            # disagree about which rows exist.
+            by_end: Dict[str, int] = {}
+            for r in mine:
+                if r.get("acquired_at"):
+                    continue
+                end = r.get("end") or "unreported"
+                by_end[end] = by_end.get(end, 0) + 1
             by_class[cls] = {
                 "runs": len(runs),
-                "gave_up_waiting": len(mine) - len(runs),
+                "gave_up_waiting": by_end.get("timeout", 0),
+                "no_grant_ends": by_end,
                 "forced": sum(1 for r in runs if r.get("forced")),
                 "outcomes": outcomes,
                 "wait_seconds": _spread(

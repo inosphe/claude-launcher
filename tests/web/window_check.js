@@ -346,6 +346,7 @@ const snapshot = {
     retention_days: 7, days: 7, total: 2,
     stats: { classes: {
       targeted: { runs: 2, gave_up_waiting: 1, forced: 0,
+                  no_grant_ends: { timeout: 1 },
                   outcomes: { passed: 1, failed: 1 },
                   wait_seconds: { p50: 12, p90: 90, max: 90 },
                   held_seconds: { p50: 65, p90: 200, max: 200 } },
@@ -370,6 +371,11 @@ const snapshot = {
         view.words().includes("targeted runs") && view.words().includes("1 failed") &&
         view.words().includes("12s / 1m") && view.words().includes("1m / 3m"),
         view.words());
+  // claunch-d4klf: `gave_up_waiting` now counts only timeouts, so the other
+  // grant-less rows must be named beside it or they look like they vanished.
+  check("history statistics name the grant-less rows behind gave up waiting",
+        view.words().includes("1 gave up waiting") &&
+        view.words().includes("1 no grant (timeout 1)"), view.words());
   check("each history row shows how it ended and its result",
         withClass("window-history-row").length === 2 &&
         view.words().includes("failed (30 passed, 2 failed)") &&

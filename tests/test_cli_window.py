@@ -104,6 +104,7 @@ def test_window_history_prints_the_retention_statistics_and_rows(monkeypatch, ca
                 "retention_days": 7, "days": 7, "total": 1,
                 "stats": {"classes": {"targeted": {
                     "runs": 1, "gave_up_waiting": 0, "forced": 0,
+                    "no_grant_ends": {},
                     "outcomes": {"passed": 1},
                     "wait_seconds": {"p50": 5, "p90": 5, "max": 5},
                     "held_seconds": {"p50": 90, "p90": 90, "max": 90},
@@ -126,6 +127,41 @@ def test_window_history_prints_the_retention_statistics_and_rows(monkeypatch, ca
     assert "targeted: 1 run(s) [1 passed]; wait p50 5s" in out
     assert "held p50 1.5m" in out
     assert "released wait 5s held 1.5m -n 2 passed (12 passed) -- pytest x" in out
+
+
+def test_window_history_prints_the_grant_less_ends_beside_gave_up(monkeypatch, capsys):
+    """The narrowed count must not make rows look like they vanished.
+
+    ``gave up waiting`` counts only ``end == "timeout"`` now; the other rows
+    that got no grant are named beside it, so the total a reader adds up is
+    the same as before (claunch-d4klf).
+    """
+
+    class _Reader(_Client):
+        def get(self, path):
+            self.posts.append(("get", path))
+            return {
+                "retention_days": 7, "days": 7, "total": 1,
+                "stats": {"classes": {"targeted": {
+                    "runs": 1441, "gave_up_waiting": 1, "forced": 0,
+                    "no_grant_ends": {"timeout": 1, "reaped": 19,
+                                      "disconnected": 11, "cancelled": 2},
+                    "outcomes": {"passed": 1017},
+                    "wait_seconds": {"p50": 0, "p90": 156, "max": 1218},
+                    "held_seconds": {"p50": 17, "p90": 198, "max": 2535},
+                }}},
+                "entries": [],
+            }
+
+    client = _Reader(None)
+    monkeypatch.setattr(cli_window, "_client", lambda: client)
+    args = argparse.Namespace(days=None, cls="targeted", session=None, limit=20, json=False)
+    assert cli_window._cmd_history(args) == 0
+    out = capsys.readouterr().out
+    assert "gave up waiting 1," in out
+    # The other 32 grant-less rows are still on screen, by reason.
+    assert "no grant 33:" in out
+    assert "reaped 19" in out and "disconnected 11" in out and "cancelled 2" in out
 
 
 def test_window_cancel_reports_an_empty_match(monkeypatch, capsys):
