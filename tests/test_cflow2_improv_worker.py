@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import json
 import re
 import textwrap
 from pathlib import Path
@@ -6283,8 +6284,11 @@ def _pending_tool(tmp_path):
 
     target = tmp_path / "tools"
     target.mkdir(exist_ok=True)
-    shutil.copy(Path(__file__).resolve().parents[1] / "tools" / "pending_lost.py",
-                target / "pending_lost.py")
+    tools = Path(__file__).resolve().parents[1] / "tools"
+    # pending_lost imports pending_verdict: the classifier reads the row's
+    # receipt with the same judge the collector uses.
+    for name in ("pending_lost.py", "pending_verdict.py"):
+        shutil.copy(tools / name, target / name)
 
 
 def _to_pending_wait(tmp_path, monkeypatch):
@@ -6433,11 +6437,56 @@ def test_a_person_skipped_lost_row_is_settled_without_a_card(tmp_path, monkeypat
     assert "done" in names and "pending-wait" not in names
 
 
+def _receipt(tmp_path, **data):
+    path = tmp_path / "receipt.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return str(path)
+
+
+def test_a_skip_receipt_settles_a_lost_row_and_the_card_stays_down(tmp_path, monkeypatch):
+    """(a) The row's own receipt is the evidence (claunch-az237.35): a person's
+    skip with no done file and no reason token -- the engine triage settles the
+    row from the receipt and no card is raised."""
+    st, kw = _to_pending_wait(tmp_path, monkeypatch)
+    receipt = _receipt(tmp_path, ran=False,
+                       human_verdict={"verdict": "skip", "by": "user"})
+    _set_item(kw, "s1-x", status="lost", receipt=receipt,
+              done=str(tmp_path / "missing.exit"),
+              reason="lost (the process is gone)")
+    st = _wake(kw)
+    assert _pending_items(kw)["s1-x"]["status"] == "skipped"
+    assert not [t for t in st["tasks"] if "pending-hold" in t["label"]], st["tasks"]
+    assert not [t for t in st["tasks"] if t["label"].endswith("pending-collect")]
+    choice, names = _recheck_options(st)
+    assert "done" in names and "pending-wait" not in names
+
+
+def test_a_receipt_that_did_not_measure_keeps_the_row_lost(tmp_path, monkeypatch):
+    """(b) ``ran: false`` without a human skip is a machine lost, not a
+    decision. The receipt wins over the reason token: the row stays lost and
+    the collect hands it to the hold card."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _to_pending_wait(tmp_path, monkeypatch)
+    receipt = _receipt(tmp_path, ran=False)
+    _set_item(kw, "s1-x", status="lost", receipt=receipt,
+              reason=_PERSON_SKIP_REASON)
+    st = _wake(kw)
+    assert _pending_items(kw)["s1-x"]["status"] == "lost"
+    st = runtime.report(_collect_task(st), "ok",
+                        {"green": [], "red": [], "rerun": []}, **kw)
+    entered = [e.get("node") for e in runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
+               if e.get("event") == "entered"]
+    assert any("pending-hold" in str(n) for n in entered), entered[-10:]
+    [ask] = st["tasks"]
+    assert ask["label"].endswith("pending-hold-choice/ask-frame"), ask["label"]
+
+
 def test_the_lost_triage_and_the_single_hold_card_are_wired():
-    """claunch-az237.35: the round-boundary collect runs the engine's exact
-    ``pending_verdict:`` triage before the agent task and before the card, and
-    the stall card is gone -- one pending-hold serves the timeout and the
-    undecided lost."""
+    """claunch-az237.35: the round-boundary collect runs the engine's receipt
+    triage (the reason token is only the fallback) before the agent task and
+    before the card, and the stall card is gone -- one pending-hold serves the
+    timeout and the undecided lost."""
     doc = _tracked_yaml(V2)
     procs = doc["procedures"]
     assert "pending-stall" not in procs and "pending-stall-apply" not in procs
@@ -6448,12 +6497,19 @@ def test_the_lost_triage_and_the_single_hold_card_are_wired():
     assert loop["in"] == "items('pending_tests', 'lost')"
     call = loop["do"][0]
     assert call["call"] == "pending-lost-one"
-    assert call["with"] == {"branch": "$row.branch", "reason": "$row.reason"}
+    assert call["with"] == {"branch": "$row.branch", "reason": "$row.reason",
+                            "done": "$row.done", "receipt": "$row.receipt",
+                            "tip": "$row.tip", "measure": "$row.measure",
+                            "target_tip": "$row.target_tip"}
 
     one = procs["pending-lost-one"]["nodes"]["triage"]
     assert one["executor"] == ["engine"]
     cmd = one["do"][0]["run"]["cmd"]
     assert "'tools/pending_lost.py'" in cmd and "'--reason'" in cmd
+    # the receipt is the evidence; the reason is the fallback (CHANGES
+    # REQUESTED at 310e1de85 -- no writer guaranteed the token).
+    for arg in ("'--receipt'", "'--done'", "'--measure'", "'--target-tip'"):
+        assert arg in cmd, arg
     move = one["do"][1]
     assert move["set"]["fields"]["status"].strip("'\"") == "skipped"
     assert "person_skip" in move["when"]
@@ -6463,7 +6519,8 @@ def test_the_lost_triage_and_the_single_hold_card_are_wired():
     topic = " ".join(card["with"]["topic"].split())
     assert "skipped·dropped는 settled" in topic
     assert "다시 묻지 않는다" in topic
-    assert "pending_verdict: a person skipped the run" in topic
+    assert "그 영수증이 사람 skip인가" in topic
+    assert "사유 토큰은 영수증을 못 읽을 때만" in topic
     assert set(card["cases"]) == {"rerun", "drop", "hold"}
     text = V2.read_text(encoding="utf-8")
     assert text.count("timeout: {call: pending-hold}") == 2  # wait + cap

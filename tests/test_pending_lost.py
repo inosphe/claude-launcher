@@ -82,6 +82,47 @@ def test_the_cli_prints_one_json_line(capsys):
                                "verdict": "a person skipped the run"}
 
 
+def _receipt(tmp_path, **data):
+    path = tmp_path / "receipt.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return str(path)
+
+
+def test_a_skip_receipt_settles_the_row_without_a_reason_token(tmp_path):
+    """(a) The receipt is the evidence: ``human_verdict: skip`` with no done
+    file and no pid is a person's decision, and the reason carries no token."""
+    receipt = _receipt(tmp_path, ran=False,
+                       human_verdict={"verdict": "skip", "by": "user"})
+    person_skip, verdict = pl.verdict_of(
+        "lost (the process is gone)", done=str(tmp_path / "missing.exit"),
+        receipt=receipt, tip="abc123")
+    assert person_skip is True
+    assert verdict == "a person skipped the run"
+
+
+def test_a_receipt_that_did_not_measure_is_not_a_decision(tmp_path):
+    """(b) ``ran: false`` alone is a machine lost, not a person's decision --
+    and the receipt wins over a reason that quotes the skip sentence."""
+    receipt = _receipt(tmp_path, ran=False)
+    person_skip, verdict = pl.verdict_of(S7484A, receipt=receipt)
+    assert person_skip is False
+    assert verdict == "the receipt says the run did not measure"
+
+
+def test_no_receipt_and_no_token_is_undecided(tmp_path):
+    """(c) Nothing to read: the row is left for the agent."""
+    assert pl.verdict_of("lost (the process is gone)") == (False, None)
+    assert pl.verdict_of("lost (the process is gone)",
+                         done=str(tmp_path / "missing.exit")) == (False, None)
+
+
+def test_an_unreadable_receipt_falls_back_to_the_token(tmp_path):
+    """The reason token is the second signal, read only without a receipt."""
+    path = tmp_path / "bad.json"
+    path.write_text("{not json", encoding="utf-8")
+    assert pl.verdict_of(S7484A, receipt=str(path))[0] is True
+
+
 def test_the_sentence_is_the_one_pending_verdict_writes():
     """The mirror: the collector copies ``pending_verdict``'s ``why`` into the
     row's reason, and this tool compares that text. A rewording on either side
