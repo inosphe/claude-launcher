@@ -1393,10 +1393,17 @@ class Cflow2Clock:
         # so the marker cannot resurrect a finished driver's run.
         name = cstore.session_of(scope)
         if name and name != cstore.DEFAULT_SCOPE:
+            # The real registry answers an unknown name with ManagerError, not
+            # KeyError (claunch-miiov review): catching only KeyError let the
+            # absent record fall into the "broken manager" branch below, so a
+            # marker on a NAMED scope never drove anything in production. A
+            # stub that raised KeyError hid exactly that.
+            from .manager import ManagerError  # local: manager imports the api
+
             try:
                 if self.manager.get(name) is not None:
                     return False
-            except KeyError:
+            except ManagerError:
                 pass
             except Exception:  # noqa: BLE001 - a broken manager claims nothing
                 return False

@@ -23,6 +23,7 @@ import pytest
 from claude_launcher import cli_cflow2, daemon_client
 from claude_launcher.cflow2 import frontend, runtime, store
 from claude_launcher.daemon import cflow2_clock, gate_registry
+from claude_launcher.daemon.manager import ManagerError
 
 T0 = 1_000_000.0
 
@@ -77,7 +78,10 @@ class FakeManager:
 
     def get(self, name):
         if name not in self.sessions:
-            raise KeyError(name)
+            # What the real registry raises (claunch-miiov review): a stub
+            # raising KeyError hid a clock that only caught KeyError and so
+            # refused every NAMED scope in production.
+            raise ManagerError(f"no session named {name!r}")
         return self.sessions[name]
 
 
@@ -243,6 +247,50 @@ def test_an_ended_driver_keeps_its_run_untouched(tmp_path):
     assert clock.owns("s1@main") is False
     assert clock._sessionless(str(run_dir), "s1@main") is False
     assert clock._drives(str(run_dir), "s1@main") is False
+
+
+def test_a_named_scope_with_no_record_is_driven_like_the_issue_case(tmp_path):
+    """The issue's real shape: ``--scope s7458-l@<branch>`` names a driver no
+    record belongs to, and the registry answers that with ManagerError. The
+    marker must carry it -- catching only KeyError left every named scope
+    refused in production while the KeyError stub stayed green."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    _start(run_dir, scope="s7458-l")
+    _mark(run_dir, scope="s7458-l", driver="s7458-l")
+    _queued_fork(run_dir, scope="s7458-l")
+
+    class Registry(FakeManager):
+        def get(self, name):
+            raise ManagerError(f"no session named {name!r}")
+
+    clock = _clock(Registry())
+    assert clock.owns("s7458-l@main") is False
+    assert clock._sessionless(str(run_dir), "s7458-l@main") is True
+    assert clock.take_cwd(str(run_dir)) is None, "the start's announcement is accepted"
+    clock.scan(now=T0 + 1)
+    rec = _state(run_dir, "s7458-l")["calls"]["c1"]
+    assert rec["fork"]["status"] == "fallback", "a named scope was not ticked"
+
+
+def test_the_stub_raises_what_the_registry_raises():
+    """Pins the review's finding: the fixture must not drift back to KeyError."""
+    with pytest.raises(ManagerError):
+        FakeManager().get("nobody")
+
+
+def test_a_manager_that_breaks_another_way_claims_nothing(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    _start(run_dir)
+    _mark(run_dir)
+
+    class Broken(FakeManager):
+        def get(self, name):
+            raise RuntimeError("registry is down")
+
+    clock = _clock(Broken())
+    assert clock._sessionless(str(run_dir), "s1@main") is False
 
 
 def test_a_marker_naming_another_daemon_is_not_honored(tmp_path):
