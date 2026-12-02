@@ -17,7 +17,9 @@ escalate가 됐다(실측 claunch-mhgd3.1, 2026-12-02: 부모 s7435가 03:55·04
 5. 해소 줄이 없으면 지금처럼 escalate라는 기본값과 HOLD의 뜻(상위·사람의
    제동)이 유지된다는 것.
 6. integration-request의 BLOCKED 해소 절이 HOLD 해소를 같은 규칙으로
-   설명하고, 증거 묶음의 「미해소 제동 마커」 줄이 해소된 HOLD를 적는다는 것.
+   설명하고, 증거 묶음의 「미해소 제동 마커」 줄이 해소된 HOLD를 마커 꼴이
+   아닌 문면(`해소 기록: ...`)으로 적는다는 것 — 그 줄을 다시 읽는 확인 4가
+   해소 기록을 열린 제동으로 오인하지 않게 한다(claunch-gpgw1.1).
 
 정의 문면이 실행 규칙의 정본이므로(에이전트가 이 프롬프트를 읽고 판정한다),
 시험은 그 문면의 요건을 고정한다 — `tests/test_rework_gate_ordering.py`의
@@ -153,19 +155,37 @@ def test_integration_request_explains_how_hold_is_cleared(integration_request: s
 
 
 def test_the_bundle_warns_about_marker_words_at_the_line_start(integration_request: str):
-    """claunch-mhgd3.1 실측: 판독기는 불릿 뒤의 `CHANGES REQUESTED`도 마커로
-    읽는다. 묶음 문면이 그 함정을 피하라고 안내해야 한다 — 안내가 없으면
+    """claunch-mhgd3.1 실측: 코드 판독기는 불릿 뒤의 `CHANGES REQUESTED`도
+    마커로 읽는다. 묶음 문면이 그 함정을 피하라고 안내해야 한다 — 안내가 없으면
     「없음」을 적으려는 사람이 마커 낱말을 불릿에 그대로 옮겨 착지를 막는다.
     기존 시험(`test_a_marker_may_be_indented_or_a_bullet`)이 그 판독 자체를
-    고정하므로 여기서는 문면의 안내만 잰다."""
+    고정하므로 여기서는 문면의 안내만 잰다. 목록에는 `HOLD`·`BLOCKED`도 든다 —
+    `gates/review_marker.py`가 그 둘도 줄 머리에서 찾는다."""
     assert "불릿 `- `·`* `까지 허용" in integration_request
+    assert "`CHANGES REQUESTED`·`HOLD`·`BLOCKED`·" in integration_request
     assert "「미해소 마커」 줄은 반드시 `미해소 마커:`" in integration_request
     assert "불릿 뒤에 마커 낱말을 두지 않는다" in integration_request
 
 
+def test_the_bundle_names_both_readers_and_their_different_ranges(integration_request: str):
+    """리뷰 지적(재심, s7435-av-1): 코드 게이트는 줄 머리 고정이고 확인 4는
+    코멘트 산문을 읽는다 — 목록만 넓히고 범위가 다르다는 사실을 적지 않으면
+    다음 사람이 「문장 중간이면 괜찮다」로 읽는다(claunch-gpgw1.1 실측: 인용한
+    낱말이 제동으로 읽혔다)."""
+    assert "판독기는 둘이고 범위가 다르다" in integration_request
+    assert "보드 코멘트의 **산문을 읽어**" in integration_request
+    assert "줄 머리만 피하는 것으로" in integration_request
+    assert "이 묶음 어디에도 그 낱말을 인용하지 않고" in integration_request
+
+
 def test_the_evidence_bundle_records_a_cleared_hold(integration_request: str):
     """상위가 보드에서 마커만 보고 아직 제동이 걸린 것으로 읽지 않도록,
-    증거 묶음의 「미해소 제동 마커」 줄이 해소된 HOLD를 적는다."""
-    assert "`HOLD @ <tip> — CLEARED <시각> <작성자>로 해소`" in integration_request
-    assert "`HOLD — CLEARED ...`" in integration_request
+    증거 묶음의 「미해소 제동 마커」 줄이 해소된 HOLD를 적는다. 그 줄은 마커
+    꼴이 아니어야 한다 — 확인 4가 그 코멘트를 다시 읽으므로 `HOLD @ <tip>`
+    꼴로 적으면 워커가 쓴 해소 기록이 열린 제동으로 되살아난다(재심 지적)."""
+    assert "`해소 기록: 앞선 상위 제동 @ <tip> — <시각> <작성자의 해소 줄>로 풀림`" in integration_request
+    assert "`해소 기록: 앞선 상위 제동 — ...`" in integration_request
     assert "미해소로 세지 않고" in integration_request
+    # 해소 기록을 마커 꼴로 적으라고 시키는 문면이 남아 있으면 안 된다.
+    assert "`HOLD @ <tip> — CLEARED" not in integration_request
+    assert "`HOLD — CLEARED" not in integration_request
