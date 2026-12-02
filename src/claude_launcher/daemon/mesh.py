@@ -13758,7 +13758,12 @@ class MeshManager:
         was being written: a line appended after the text was built is not
         in it, so truncating the journal would lose that position until the
         next write of the same key. Leaving the journal alone is always safe
-        -- a replay applies its lines on top of the newer snapshot.
+        -- a replay applies its lines on top of the newer snapshot. The line
+        count is read before the text is built, and that order is the guard
+        itself: read after, it counts a line the text does not hold and the
+        reset loses it (claunch-52egj rework, review ask2-ec75fd78). A count
+        read early can only be too small, which skips a reset a replay then
+        covers.
 
         A full write can also land between this call and the worker taking
         the lock -- another off-loop write queued after this one, or a caller
@@ -13769,8 +13774,8 @@ class MeshManager:
         stamp is what makes the two-off-loop-writes case come out right in
         both lock orders -- the later text wins whichever worker runs first.
         """
-        text, stamp = self._cursor_snapshot_text(mesh)
         lines = mesh._cursor_journal_lines
+        text, stamp = self._cursor_snapshot_text(mesh)
         await asyncio.to_thread(
             self._write_cursor_text_locked, mesh, text, lines, stamp
         )
@@ -13829,14 +13834,18 @@ class MeshManager:
         The text is built here and the bytes are written before the cursor
         lock is taken: the write still lands before this returns (the reload
         contract), but no other caller -- the loop or a worker -- waits on
-        the lock for the duration of it (claunch-52egj). Its stamp is taken
+        the lock for the duration of it (claunch-52egj). The journal's line
+        count is read before the text is built -- a line that lands while
+        the text is being built is not in it, and counting it would let the
+        reset drop it (claunch-52egj rework, review ask2-ec75fd78). Its stamp is taken
         with the text, so an off-loop text built earlier skips instead of
         writing over it; a failed write leaves both the stamp and the landed
         mark where they were, or the disk would keep the older snapshot with
         nothing newer coming.
         """
+        lines = mesh._cursor_journal_lines
         text, stamp = self._cursor_snapshot_text(mesh)
-        self._land_cursor_text(mesh, text, mesh._cursor_journal_lines, stamp)
+        self._land_cursor_text(mesh, text, lines, stamp)
 
     def _cursor_snapshot_text(self, mesh: Mesh) -> "tuple[str, int]":
         """The snapshot text and its stamp, taken together (order: text).

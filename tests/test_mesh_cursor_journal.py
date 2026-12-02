@@ -679,3 +679,92 @@ def test_a_full_write_on_another_thread_does_not_hold_the_lock(
     assert json.loads((d / "cursors.json").read_text(encoding="utf-8"))["members"] == {
         "w1": 3
     }
+
+
+def test_a_line_appended_while_the_full_write_text_is_built_survives(
+    tmp_path, home, monkeypatch
+):
+    """claunch-52egj rework (review ask2-ec75fd78): count before the text.
+
+    The full write takes the journal's line count to decide whether the
+    landing may reset the journal. Reading it *after* building the text
+    counts a line the text does not hold, so the reset drops that position.
+    Here the append lands while the build is held open -- after the text
+    was produced, before it is landed -- and the reload must still see it.
+    """
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.cursors["w1"] = 3
+    entered = threading.Event()
+    gate = threading.Event()
+    real = mm._cursor_snapshot_string
+
+    def slow(mesh_):
+        text = real(mesh_)
+        entered.set()
+        assert gate.wait(10), "the test never opened the gate"
+        return text
+
+    monkeypatch.setattr(mm, "_cursor_snapshot_string", slow)
+    done = []
+
+    def writer():
+        mm._persist_cursors(mesh)
+        done.append(True)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    assert entered.wait(10), "the writer never built its text"
+    # The text predates this line, so the landing must keep the journal.
+    mesh.cursors["w2"] = 7
+    mm._persist_cursors(mesh, changed={"members": ["w2"]})
+    assert json.loads(_journal_lines(d)[-1]) == {"m": {"w2": 7}}
+    gate.set()
+    thread.join(10)
+    assert done == [True]
+    assert len(_journal_lines(d)) == 1, "the landing reset a journal the text lacked"
+    assert _reload(tmp_path).cursors == {"w1": 3, "w2": 7}
+    assert not list(d.glob("*.tmp"))
+
+
+def test_a_line_appended_while_the_offloop_text_is_built_survives(
+    tmp_path, home, monkeypatch
+):
+    """The same ordering for the off-loop write's text (review ask2-ec75fd78).
+
+    The text is built on the loop, which is what blocks here; the append
+    comes from another thread, the way a synchronous caller's does. With
+    the count read after the build, the landing resets the journal and the
+    position is gone.
+    """
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.cursors["w1"] = 3
+    entered = threading.Event()
+    gate = threading.Event()
+    real = mm._cursor_snapshot_string
+
+    def slow(mesh_):
+        text = real(mesh_)
+        entered.set()
+        assert gate.wait(10), "the test never opened the gate"
+        return text
+
+    monkeypatch.setattr(mm, "_cursor_snapshot_string", slow)
+
+    def append():
+        assert entered.wait(10), "the loop never built its text"
+        mesh.cursors["w2"] = 7
+        mm._persist_cursors(mesh, changed={"members": ["w2"]})
+        gate.set()
+
+    async def run():
+        task = asyncio.create_task(mm._persist_cursors_offloop(mesh))
+        thread = threading.Thread(target=append)
+        thread.start()
+        await task
+        thread.join(10)
+
+    asyncio.run(run())
+
+    assert len(_journal_lines(d)) == 1, "the landing reset a journal the text lacked"
+    assert _reload(tmp_path).cursors == {"w1": 3, "w2": 7}
+    assert not list(d.glob("*.tmp"))
