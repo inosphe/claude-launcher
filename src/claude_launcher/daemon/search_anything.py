@@ -24,7 +24,6 @@ def documents(key, title, text, **meta):
 class Corpus:
     def __init__(self, service, observer):
         self.service, self.observer = service, observer
-        self.imported = False
 
     async def docs(self):
         service = self.service
@@ -54,9 +53,13 @@ class Corpus:
                 data = await service.board.br(root, ["show", *ids])
                 full.extend(data if isinstance(data, list) else [data])
             boards.append((root, full))
-        if not self.imported:
-            search_records.import_current()
-            self.imported = True
+        # The one-time pre-upgrade import asks 2,684 pairs through SQLite and
+        # writes what is missing: 1.5-2.4 s on the loop on this machine, and
+        # the first unified pass after every daemon start pays it
+        # (claunch-0ephi.18). It runs in a worker, and its flag is the
+        # process's rather than this object's, so a second Corpus in the same
+        # process does not repeat it.
+        await asyncio.to_thread(search_records.import_current_once)
         # What the rest of the pass needs from live objects, copied here on
         # the loop: the observer's caches and the sessions' definitions are
         # the loop's, and the build below runs on a worker thread. Each event

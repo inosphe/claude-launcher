@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 from contextlib import contextmanager
 from . import paths
 
@@ -213,6 +214,35 @@ def kinds_present(pairs):
                           (session, kind + "-", kind + ".", kind)).fetchone():
                 found.add((session, kind))
     return found
+
+
+#: Whether :func:`import_current` already ran in this process. The import is a
+#: one-time migration -- it asks whether each surviving briefing/checks pair
+#: already has a record and writes the ones that do not -- so a second run
+#: only repeats 2,684 SQLite lookups. The flag lived on ``Corpus`` and on the
+#: Observer before; each object ran the import once in its own lifetime, which
+#: is once per object rather than once per process (claunch-0ephi.18).
+_imported = False
+_import_lock = threading.Lock()
+
+
+def import_current_once() -> bool:
+    """Run :func:`import_current` at most once per process; True if it ran.
+
+    Safe from any thread: the lock makes two callers race to one run, and the
+    second one waits for the first rather than starting its own. Callers that
+    must not block the event loop run this in a worker
+    (:meth:`..daemon.search_anything.Corpus.docs`).
+    """
+    global _imported
+    if _imported:
+        return False
+    with _import_lock:
+        if _imported:
+            return False
+        import_current()
+        _imported = True
+        return True
 
 
 def import_current():
