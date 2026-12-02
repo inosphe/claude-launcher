@@ -681,6 +681,18 @@ def _unflock(handle) -> None:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _release_locks(handles) -> None:
+    """Unlock and close state-lock handles handed to the writer thread.
+
+    Each handle is released exactly once, after the write that needed it has
+    landed; a write that failed releases it too (``finally``).
+    """
+    for handle in handles:
+        _unflock(handle)
+        with contextlib.suppress(OSError):
+            handle.close()
+
+
 def _delta(base: dict, now: dict) -> dict:
     """What one unlocked section changed, as rows to put and rows to drop."""
     out: dict = {}
@@ -753,6 +765,11 @@ class _StateWriter:
     write. Until :meth:`start` (the daemon's startup) and after :meth:`close`
     the caller writes inline exactly as before -- a test that drives the
     manager directly still sees the file after the call that changed it.
+
+    The state lock keeps travelling with the write: :meth:`hand_over` gives it
+    to this thread, which releases it once the last pending text has landed, so
+    another daemon instance never takes the lock over a file that is missing a
+    decision already made under it (claunch-afmzw's one-decision-at-a-time).
     """
 
     def __init__(self, write: Callable[[str], None]) -> None:
@@ -764,6 +781,10 @@ class _StateWriter:
         self._idle = threading.Condition(self._lock)
         self._stop = False
         self._thread: Optional[threading.Thread] = None
+        #: State locks handed over by ``_locked_state``: released here once the
+        #: last pending write has landed (see :meth:`hand_over`). A list, so a
+        #: handle is released exactly once and none is dropped on the floor.
+        self._release: list = []
 
     def idle(self) -> bool:
         """True when no submitted text is waiting or being written."""
@@ -807,6 +828,25 @@ class _StateWriter:
         # here, the way every save worked before this class existed.
         self._write(text)
 
+    def hand_over(self, handle) -> bool:
+        """Give ``handle`` to the writer, to be released after its last write.
+
+        The state lock is what makes one decision at a time true across daemon
+        instances (claunch-afmzw): a decision is not visible to another
+        instance until the file holds it, so the lock must outlive the write.
+        The loop hands it over here instead of waiting for the disk itself.
+
+        Returns True when the writer owns the handle now -- the caller must not
+        unlock -- and False when nothing is pending (already written, or no
+        worker: the caller unlocks as before).
+        """
+        with self._lock:
+            if self._pending is None and not self._writing:
+                return False
+            if handle not in self._release:
+                self._release.append(handle)
+            return True
+
     def flush(self, timeout: float = STATE_FLUSH_TIMEOUT) -> bool:
         """Wait until nothing is pending or being written.
 
@@ -828,6 +868,11 @@ class _StateWriter:
                 while self._pending is None and not self._stop:
                     self._idle.wait(0.5)
                 if self._stop and self._pending is None:
+                    self._writing = False
+                    self._idle.notify_all()
+                    handed = self._release
+                    self._release = []
+                    _release_locks(handed)
                     return
                 text = self._pending
                 self._pending = None
@@ -839,9 +884,17 @@ class _StateWriter:
                 # of this daemon would then stay out of its file.
                 log.exception("window: state write failed")
             finally:
+                # Runs for a failed write too: a lock kept by a dead write
+                # would block every instance until this daemon restarts.
                 with self._lock:
+                    if self._pending is None:
+                        handed = self._release
+                        self._release = []
+                    else:
+                        handed = []  # a newer text is still to be written
                     self._writing = False
                     self._idle.notify_all()
+                _release_locks(handed)
 
 
 class WindowManager:
@@ -1060,8 +1113,13 @@ class WindowManager:
             self._lock_depth = 0
             self._lock_handle = None
             if handle is not None:
-                _unflock(handle)
-                handle.close()
+                # A decision taken here is not true for another instance until
+                # its write lands, so the lock stays held until then: the
+                # writer releases it (claunch-we4h7). With nothing pending the
+                # file already holds it and this unlocks as it always did.
+                if not self._state_writer.hand_over(handle):
+                    _unflock(handle)
+                    handle.close()
 
     def _snapshot(self) -> dict:
         return {
