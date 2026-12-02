@@ -692,6 +692,7 @@ CHECKS = [
         "meshmessages_check.js",
         "meshsender_check.js",
         "meshmembers_check.js",
+        "meshrail_check.js",
         "panel_check.js",
         "sesssend_check.js",
         "meshjoin_check.js",
