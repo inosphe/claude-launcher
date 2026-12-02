@@ -1197,6 +1197,27 @@ def test_the_span_tooltip_reads_a_duration_not_a_pixel_width():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_a_grant_less_wait_is_drawn_with_its_reason():
+    """The reason a wait ended must reach the page, not just the ledger
+    (claunch-d4klf.1). The first attempt put it in the span's `title`, which
+    no render path reads, so a reaped row stopped being painted as a give-up
+    and started looking like an ordinary wait.
+
+    tests/timeline_spanlabel.test.mjs lifts spanBand out of app.js and asserts
+    the markup it returns -- a `payload` assertion cannot catch this. Wired
+    here so it runs in the normal suite rather than only when invoked by
+    hand."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    result = subprocess.run(
+        [node, "--test",
+         str(Path(__file__).with_name("timeline_spanlabel.test.mjs"))],
+        capture_output=True, text=True, encoding="utf-8", timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_a_gutter_row_is_built_so_the_canvas_draws_lanes():
     """render() throws on its first lane if the row builder breaks, and then
     the canvas draws no lanes at all. When the duplicate `lane-leader` badge
