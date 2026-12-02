@@ -2386,7 +2386,12 @@ def test_a_child_named_after_a_leader_parent_does_not_inherit_the_leader_role(
 
 def test_children_stay_in_creation_order_when_the_clock_steps_back(home, tmp_path, monkeypatch):
     """A later child lists after an earlier one even if the wall clock stepped
-    back between their creations (the listing orders by ``created_at``)."""
+    back between their creations (the listing orders by ``created_at``).
+
+    This test no longer reaches the clock-exhaustion branch of
+    ``Session._finish`` -- the stub below falls back to its last stamp -- so
+    that branch is measured by
+    ``test_a_failure_while_finishing_still_ends_the_session``."""
     from claude_launcher.daemon import manager as manager_mod
     from claude_launcher.daemon import session as session_mod
 
