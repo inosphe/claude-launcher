@@ -1554,6 +1554,12 @@ class Mesh:
         #: journal holds and starts counting again.
         self._cursor_journal_lines: int = 0
         self._cursor_journal_bytes: int = 0
+        #: How many full snapshot writes have landed (claunch-0ephi.17
+        #: rework, review ask2-d52e5dcc). A write that was handed to a worker
+        #: carries the value it read on the loop and is skipped when this has
+        #: moved on: the newer write already serialized the newer memory, and
+        #: writing the older text over it would drop the keys it moved.
+        self._cursor_write_gen: int = 0
         #: Retired primary/mirror state read off disk, held until the relay
         #: name is known so it can be folded into ``peers`` (see
         #: MeshManager._migrate_v2). None once migrated or not applicable.
@@ -13311,23 +13317,52 @@ class MeshManager:
         in it, so truncating the journal would lose that position until the
         next write of the same key. Leaving the journal alone is always safe
         -- a replay applies its lines on top of the newer snapshot.
+
+        A full write can also land between this call and the worker taking
+        the lock -- another off-loop write queued after this one, or a caller
+        doing ``_persist_cursors(mesh)``. The worker carries the write
+        generation (:attr:`Mesh._cursor_write_gen`) it was built at and
+        skips when a newer full write has landed: that write serialized newer
+        memory, so writing this older text over it would roll the cursor
+        table back.
         """
         text = self._cursor_snapshot_string(mesh)
         lines = mesh._cursor_journal_lines
-        await asyncio.to_thread(self._write_cursor_text_locked, mesh, text, lines)
+        generation = mesh._cursor_write_gen
+        await asyncio.to_thread(
+            self._write_cursor_text_locked, mesh, text, lines, generation
+        )
 
     def _write_cursor_text_locked(
-        self, mesh: Mesh, text: str, journal_lines: int
+        self, mesh: Mesh, text: str, journal_lines: int, generation: int
     ) -> None:
-        """The worker's half of :meth:`_persist_cursors_offloop`."""
-        with self._cursor_lock:
-            self._write_cursor_text(mesh, text)
-            if mesh._cursor_journal_lines == journal_lines:
-                self._reset_cursor_journal(mesh)
+        """The worker's half of :meth:`_persist_cursors_offloop`.
+
+        A write that loses the race to a newer full write is skipped whole;
+        a disk error is logged like :meth:`_persist_cursors` logs it, because
+        the caller is ``_write_off_backlog``, which clears its backlog and
+        tells failed senders only when this returns.
+        """
+        try:
+            with self._cursor_lock:
+                if mesh._cursor_write_gen != generation:
+                    return
+                self._write_cursor_text(mesh, text)
+                mesh._cursor_write_gen += 1
+                if mesh._cursor_journal_lines == journal_lines:
+                    self._reset_cursor_journal(mesh)
+        except OSError as exc:
+            log.warning("mesh %r: cannot persist cursors: %s", mesh.name, exc)
 
     def _write_cursor_snapshot(self, mesh: Mesh) -> None:
-        """Rewrite ``cursors.json`` from memory (the caller holds the lock)."""
+        """Rewrite ``cursors.json`` from memory (the caller holds the lock).
+
+        The generation moves only after the bytes are on disk: a failed write
+        must not make a worker skip its own text, or the disk keeps the older
+        snapshot with nothing newer coming.
+        """
         self._write_cursor_text(mesh, self._cursor_snapshot_string(mesh))
+        mesh._cursor_write_gen += 1
 
     def _write_cursor_text(self, mesh: Mesh, text: str) -> None:
         """Write a snapshot's text to ``cursors.json`` (the caller holds the lock)."""
