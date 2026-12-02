@@ -529,34 +529,23 @@ def _drop_idle_close(request: web.Request) -> None:
 def _busy(protocol: object) -> bool:
     """Whether this connection may not be closed yet.
 
-    Only the attributes every supported aiohttp has are consulted --
-    ``_waiter``, ``_messages`` and ``_current_request`` -- because the
-    idle timer is armed *after* a response's body has been written (see
-    ``_arm_after_body``), so "an answer is in flight" is answered by not
-    having a timer at all rather than by probing protocol internals. An
-    earlier revision probed ``_request_in_progress``, which does not exist
-    before aiohttp 3.10.6 and made ``getattr(..., True)`` fold to "busy"
-    forever on 3.10.0-3.10.5 -- closing nothing at all there
-    (claunch-d5yp4.1.1 review, second pass).
+    One attribute answers it on every aiohttp this repository allows.
+    ``RequestHandler.start()`` keeps ``_waiter`` as a *pending* future only
+    while it sits waiting for the next request line; the whole time it is
+    handling a request -- handler, ``finish_response``, the body write --
+    ``_waiter`` is ``None``. That structure has not changed since 3.10.0,
+    and aiohttp's own ``_process_keepalive`` closes an idle connection on
+    exactly this condition.
 
-    ``_messages`` is pipelined work already parsed and waiting; ``_waiter``
-    is aiohttp's own future, pending exactly while ``start()`` sits waiting
-    for the next request line. ``_current_request`` covers the one window
-    the timer can still overlap: a straggler timer from a previous answer.
+    Earlier revisions probed ``_request_in_progress`` (absent before
+    3.10.6) and ``_handler_waiter`` (absent before 3.10.2) and folded a
+    missing attribute to "busy", which on 3.10.0-3.10.5 meant no static
+    connection ever closed. Measured against real aiohttp 3.10.0 with this
+    module: four of its ten tests went red. ``_waiter`` alone is right and
+    needs no version branch (claunch-d5yp4.1.1 review, third pass).
     """
-    if getattr(protocol, "_current_request", None) is not None:
-        return True
-    if getattr(protocol, "_messages", None):
-        return True
     waiter = getattr(protocol, "_waiter", None)
-    if waiter is not None and not waiter.done():
-        # ``start()`` is parked on this future waiting for the next request
-        # line -- aiohttp's own definition of an idle keep-alive connection
-        # (``_process_keepalive`` closes on exactly this condition).
-        return False
-    # Anything else is a transition we do not understand: keep the
-    # connection and look again rather than risk cutting an answer.
-    return True
+    return waiter is None or waiter.done()
 
 
 def _fire_idle_close(protocol: object) -> None:

@@ -476,38 +476,45 @@ def test_an_api_answer_bound_with_a_static_one_still_returns(home, tmp_path):
 class _PendingWaiter:
     """aiohttp's ``_waiter`` while ``start()`` waits for the next request."""
 
+    def __init__(self, done: bool = False):
+        self._done = done
+
     def done(self) -> bool:
-        return False
+        return self._done
 
 
 class _Aiohttp3100Protocol:
     """The attributes aiohttp 3.10.0's RequestHandler actually has.
 
-    Through 3.10.5 there is no ``_request_in_progress`` (added in 3.10.6)
-    and no ``_handler_waiter`` before 3.10.2, and this repository's pin
-    allows any of them. An earlier revision probed ``_request_in_progress``
-    with a truthy fallback, which folded to "busy" forever on those
-    versions: every static connection would then have stayed open to
-    aiohttp's own 3630 s keep-alive (claunch-d5yp4.1.1, second review).
-    This fake is that version, and the judgement has to be right on it.
+    Before 3.10.6 there is no ``_request_in_progress``, and
+    ``_handler_waiter`` only arrived in 3.10.2 -- and this repository's pin
+    allows any of them. Two earlier revisions probed those and folded a
+    missing attribute to "busy", which on 3.10.0-3.10.5 meant no static
+    connection ever closed. Measured with this module on real aiohttp
+    3.10.0, four of its ten tests went red (claunch-d5yp4.1.1, review).
+
+    ``_waiter`` is the whole answer and it exists on every version:
+    ``start()`` holds a pending future only while waiting for the next
+    request line, and ``None`` for the handler and the body write.
     """
 
-    _current_request = None
-    _messages = ()
-    _waiter = None
-
-    def __init__(self, *, waiting_for_request: bool):
+    def __init__(self, *, waiting_for_request: bool, cancelled: bool = False):
+        self._current_request = None
+        self._messages = ()
         if waiting_for_request:
-            self._waiter = _PendingWaiter()
+            self._waiter = _PendingWaiter(done=cancelled)
+        else:
+            # inside start(): handler running, or its body being written
+            self._waiter = None
 
 
 def test_the_idle_judgement_needs_no_version_specific_attribute(home, tmp_path):
-    """``_busy`` is decided by attributes 3.10.0 already has.
+    """``_busy`` is decided by ``_waiter``, which every aiohttp has.
 
-    A protocol that carries none of the later additions -- and is waiting
-    for its next request -- must read as idle, or the window never closes
-    on that aiohttp. And one with a request line already in the pipe must
-    read as busy, or the window closes mid-work.
+    A connection waiting for its next request line must read as idle, or
+    the window never closes on aiohttp before 3.10.6. One inside
+    ``start()`` -- handler running or body being written -- must read as
+    busy, or the window closes mid-answer.
     """
 
     assert _busy(_Aiohttp3100Protocol(waiting_for_request=True)) is False, (
@@ -515,9 +522,10 @@ def test_the_idle_judgement_needs_no_version_specific_attribute(home, tmp_path):
         "busy: its window would never fire and the socket would live to the "
         "3630 s keep-alive"
     )
-    busy = _Aiohttp3100Protocol(waiting_for_request=False)
-    busy._current_request = object()
-    assert _busy(busy) is True, (
-        "a 3.10.0-shaped connection with an answer in flight was judged "
-        "idle: a timer could close it mid-answer"
+    assert _busy(_Aiohttp3100Protocol(waiting_for_request=False)) is True, (
+        "a 3.10.0-shaped connection inside start() -- handler or body write "
+        "-- was judged idle: a timer could close it mid-answer"
     )
+    assert _busy(
+        _Aiohttp3100Protocol(waiting_for_request=True, cancelled=True)
+    ) is True, "a consumed waiter is not idle"
