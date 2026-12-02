@@ -407,9 +407,20 @@ def _pr_refs(refs: Dict[str, str], head: str,
     return heads, bases or _base_refs(refs)
 
 
-def _pr_commits_of(cwd: str, refs: Dict[str, str], heads: List[str],
-                   bases: List[str]) -> frozenset:
-    """The commits a PR from ``heads`` into ``bases`` carries.
+def _pr_commits_walk(cwd: str, refs: Dict[str, str], heads: List[str],
+                     bases: List[str]) -> Tuple[frozenset, bool]:
+    """``(commits, settled)`` for a PR from ``heads`` into ``bases``.
+
+    ``settled`` says the head is already on the base, which is the answer
+    that never changes for these refs: the walk had to go back to the merge
+    that brought the head in, or found none (a fast-forward or a squash
+    merge) and answered empty. Either way the head carries nothing the base
+    lacks, so :func:`_owners` keeps that answer for the process
+    (claunch-c82uc).
+
+    A git call that failed is never ``settled``: ``_git`` folds a timeout, an
+    OSError and a non-zero exit into ``None``, and keeping that as an answer
+    would leave the PR at zero commits until a ref moved (claunch-c82uc).
 
     Open: what the head branch has that the base does not. Merged with a
     merge commit: the base no longer lacks anything, so the PR's commits are
@@ -420,13 +431,13 @@ def _pr_commits_of(cwd: str, refs: Dict[str, str], heads: List[str],
     PR's frame without commits in it rather than guess.
     """
     if not heads or not bases:
-        return frozenset()
+        return frozenset(), False
     out = _git(cwd, "rev-list", *heads, "--not", *bases)
     if out is None:
-        return frozenset()
+        return frozenset(), False
     own = set(out.split())
     if own:
-        return frozenset(own)
+        return frozenset(own), False
     # Every head commit is on the base. Walk the base back to the merge that
     # brought the (remote, when there is one) head in.
     remote = [r for r in heads if r.startswith("refs/remotes/")]
@@ -434,11 +445,15 @@ def _pr_commits_of(cwd: str, refs: Dict[str, str], heads: List[str],
     base_ref = ([r for r in bases if r.startswith("refs/remotes/")] or bases)[0]
     merges = _git(cwd, "rev-list", "--ancestry-path", "--merges", "--reverse",
                   f"{tip}..{base_ref}")
-    first = (merges or "").split()
+    if merges is None:
+        return frozenset(), False
+    first = merges.split()
     if not first:
-        return frozenset()
+        return frozenset(), True
     out = _git(cwd, "rev-list", tip, f"^{first[0]}^1")
-    return frozenset((out or "").split())
+    if out is None:
+        return frozenset(), False
+    return frozenset(out.split()), True
 
 
 def _states_of(cwd: str, refs: Dict[str, str],
@@ -492,6 +507,10 @@ def _owners(
     by the (ref, sha) pairs the head and base resolved to -- not by the branch
     names -- so a rebuilt snapshot can keep the entries whose shas did not
     move (claunch-4n9mr).
+
+    A walk whose head was already on its base is kept past the build, under
+    the same key: that answer is fixed for those shas, and 89 % of a build's
+    walks are of that kind (claunch-c82uc).
     """
     owner: Dict[str, Tuple[int, int]] = {}
     for pr in prs or []:
@@ -503,9 +522,16 @@ def _owners(
                tuple((r, refs[r]) for r in bases if r in refs))
         with _rail_lock:
             inside = members.get(key) if members is not None else None
+            if inside is None:
+                inside = _merged_members.get(key)
         if inside is None:
-            inside = _pr_commits_of(cwd, refs, heads, bases)
-            if members is not None:
+            inside, settled = _pr_commits_walk(cwd, refs, heads, bases)
+            if settled:
+                with _rail_lock:
+                    if len(_merged_members) >= _MERGED_MEMBERS_MAX:
+                        _merged_members.clear()
+                    _merged_members[key] = inside
+            elif members is not None:
                 with _rail_lock:
                     members[key] = inside
         for sha in inside & shas:
@@ -892,6 +918,24 @@ _poll_stamps = threading.local()
 #: it can share the commits each PR carries instead of walking them again.
 _poll_members = threading.local()
 
+#: PR walks whose answer cannot change again, for the process's lifetime.
+#:
+#: A head that is already on its base stays there, and the set of commits its
+#: merge brought in is fixed by the two shas the key holds -- so the answer is
+#: a function of the key alone, and the next build would only re-derive it.
+#: Measured on this machine: 89 % (56/63) of the walks a build makes take that
+#: settled path, three ``rev-list`` calls each, and they were re-derived on
+#: every build because :func:`end_poll` drops the per-build cache
+#: (claunch-c82uc). An OPEN PR is not kept here: its head moves, and outside a
+#: build every caller is meant to read for itself.
+#:
+#: Keyed like ``members`` -- the (ref, sha) pairs the head and base resolved
+#: to -- so a moved ref takes a new key and the branch is read again. Bounded
+#: like the repository caches: reaching the cap clears it, and an entry that
+#: was cleared costs one walk and answers the same.
+_MERGED_MEMBERS_MAX = 4096
+_merged_members: Dict[Tuple, frozenset] = {}
+
 
 def begin_poll() -> None:
     """Read every repository's refs once for the work that follows.
@@ -957,7 +1001,8 @@ def _members_of(common: str) -> Optional[Dict[Tuple, frozenset]]:
     """``common``'s PR-membership cache for this build, or ``None``.
 
     ``None`` means no build is running, and :func:`_owners` then reads each
-    PR's commits for the caller alone.
+    open PR's commits for the caller alone. A settled PR does not reach that
+    reading at all: its answer is kept for the process (:data:`_merged_members`).
     """
     cache = getattr(_poll_members, "members", None)
     if cache is None:
