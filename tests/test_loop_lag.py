@@ -260,6 +260,11 @@ def _distinct_named_callbacks(loop, how_many):
     return handles
 
 
+def _census_entries(line):
+    """The ``name=count`` entries of a census log line, in emitted order."""
+    return [part for part in line.split(": ", 1)[1].split(", ") if part]
+
+
 def test_the_stall_log_truncates_the_census_to_top_ready_rows(caplog):
     """The cap is in the line an operator reads, so the test reads that line.
 
@@ -268,16 +273,41 @@ def test_the_stall_log_truncates_the_census_to_top_ready_rows(caplog):
     fails when the truncation goes (claunch-47edk, found in review). It
     counts the ``name=count`` entries in the emitted line rather than the
     census's return, because the return is deliberately uncapped.
+
+    Both the untruncated census and the line are read at the same wake-up, so
+    the assertions below say what the count alone cannot: the input really was
+    longer than the cap (otherwise ``== top_ready`` would be measuring the
+    input, not the cap), the line is the census's leading rows in the same
+    order (the cap drops from the end, it does not reorder), and no two line
+    rows share a name (a row per name, so ``top_ready`` rows really are
+    ``top_ready`` distinct callbacks).
+
+    Nothing here assumes the ready queue held only this test's handles. It
+    need not: Windows' ProactorEventLoop keeps a
+    ``call_soon(self._loop_self_reading)`` ready during ``run_forever()``
+    (``asyncio/windows_events.py``; this file's
+    ``test_stall_log_reports_queue_sizes_after_the_wake_up`` subtracts the
+    same thing as ``base_ready``). Such a row is simply one more name in the
+    census -- it may take one of the ``top_ready`` rows and push one of ours
+    off the end, which is correct truncation rather than a broken input. What
+    would break the input is an untouched name count, and that is what the
+    first assertion measures.
     """
     from claude_launcher.daemon import loop_lag as loop_lag_mod
     top_ready = getattr(loop_lag_mod, "TOP_READY", 8)
     spare = 4
 
+    captured = {}
+
     async def go():
         loop = asyncio.get_running_loop()
         handles = _distinct_named_callbacks(loop, top_ready + spare)
         try:
-            LoopLag(log_threshold=1.0, sample_stalls=False).record(100.0, 2.0)
+            lag = LoopLag(log_threshold=1.0, sample_stalls=False)
+            # One wake-up: record() logs the line AND the census it logged is
+            # recomputed right here, from the same ready queue.
+            lag.record(100.0, 2.0)
+            captured["census"] = lag._ready_census(loop)
         finally:
             for handle in handles:
                 handle.cancel()
@@ -290,12 +320,18 @@ def test_the_stall_log_truncates_the_census_to_top_ready_rows(caplog):
         "",
     )
     assert line, caplog.text
-    entries = [part for part in line.split(": ", 1)[1].split(", ") if part]
-    # Distinct names, so nothing collapsed: the only thing that can shorten
-    # this list is the cap itself.
-    assert len(entries) <= top_ready, f"{len(entries)} entries: {line}"
-    assert len(entries) == top_ready, f"the cap should fill, not underfill: {line}"
-    assert len({e.split("=")[0] for e in entries}) == len(entries), line
+    entries = _census_entries(line)
+    census = captured["census"]
+
+    # The input really exceeds the cap, so the equality below measures the
+    # cap rather than the number of callbacks this test happened to queue.
+    assert len(census) > top_ready, f"input never reached the cap: {census}"
+    assert len(entries) == top_ready, f"the cap should fill: {len(entries)}: {line}"
+    # Leading rows, same order: the cap drops a suffix, it does not reorder.
+    assert [e.split("=")[0] for e in entries] == [n for n, _ in census[:top_ready]], line
+    # A row per name, so the counts are per callback name and not collapsed.
+    names = [e.split("=")[0] for e in entries]
+    assert len(set(names)) == len(names), line
 
 
 # --- what held the loop: the stall sampler (claunch-1o4bz) -----------------
