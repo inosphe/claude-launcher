@@ -11185,6 +11185,13 @@ procedures:
   # run 결과는 data.tests_probe.*에 두고 `.value`·`.code`로 읽는다. measure
   # 스칼라는 verdict 갈래가 `printf '%s' preview|targeted`(parse: line)로 쓴다.
   #
+  # count 호출의 bind는 **점 없는 이름**(tests_probe_count)이다. into는 점을
+  # 경로로 풀어 중첩하지만(runtime._data_write) bind는 이름을 문자 그대로
+  # data의 키로 쓰므로(runtime._complete), `bind: tests_probe.count`는
+  # tests_probe와 형제인 키를 만들고 `$data.tests_probe.count.*`는 null이 된다 —
+  # null != 0이 참이라 갈래가 늘 preview로 접혔다(claunch-05eow, claunch-dkoie
+  # 회귀). 이름을 바꿀 때는 이 절의 읽기 자리도 함께 바꾼다.
+  #
   # 판정 불가는 보수적으로 preview다: count의 parse가 실패하면(대상 ref를 읽을
   # 수 없다) 이 절차가 CollectionError로 끝나고 호출부의 catch가
   # tests-measure-fallback으로 measure=preview를 세운다. 뒤처진 브랜치를 자기
@@ -11247,23 +11254,23 @@ procedures:
           - if: "$data.tests_probe.up.code == 0 and not empty($data.tests_probe.up.value)"
             then: {call: tests-measure-count,
                    with: {target: "$data.tests_probe.up.value"},
-                   bind: tests_probe.count}
+                   bind: tests_probe_count}
           - else: {call: tests-measure-count, with: {target: "$params.base"},
-                   bind: tests_probe.count}
+                   bind: tests_probe_count}
       - cond:
           - if: "$params.mode == 'main'"
             then: mark-targeted
-          - if: "$data.tests_probe.count.code != 0"
+          - if: "$data.tests_probe_count.code != 0"
             then: mark-preview
-          - if: "$data.tests_probe.count.ahead > 0"
+          - if: "$data.tests_probe_count.ahead > 0"
             then: mark-preview
           - else: mark-targeted
       - return: ok
         value: {measure: "$data.tests_probe.measure.value",
-                target_ref: "$data.tests_probe.count.ref",
-                target_tip: "$data.tests_probe.count.tip",
-                ahead: "$data.tests_probe.count.ahead",
-                code: "$data.tests_probe.count.code",
+                target_ref: "$data.tests_probe_count.ref",
+                target_tip: "$data.tests_probe_count.tip",
+                ahead: "$data.tests_probe_count.ahead",
+                code: "$data.tests_probe_count.code",
                 why: "진입 계산: remote-setup의 추적 ref 기준(재fetch 없음)"}
 
   tests-measure-count:
