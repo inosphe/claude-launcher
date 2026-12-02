@@ -21,6 +21,7 @@ from claude_launcher import (
     store,
     translators,
 )
+from claude_launcher import cli
 from claude_launcher.cli import main as cli_main
 
 DEEPSEEK = {
@@ -1018,6 +1019,17 @@ def test_pi_tools_extension_registers_full_read():
     assert "registerTool" in text
 
 
+def test_pi_harness_declares_exactly_the_builtin_tools(home):
+    # Session tools are validated against the harness declaration while the
+    # extension registers BUILTIN_TOOLS; a name in one and not the other is
+    # either refused though it exists or accepted though nothing registers it
+    # (claunch-rjkez: flow_* were refused with "known: full_read").
+    assert tuple(harnesses.get("pi").tools) == pi_provider.BUILTIN_TOOLS
+    text = pi_provider.tools_extension_path().read_text(encoding="utf-8")
+    for name in pi_provider.BUILTIN_TOOLS:
+        assert f'name: "{name}"' in text
+
+
 # --- per-session tools (SessionDef, spawn policy, run --tools, `claunch tools`) ---
 
 
@@ -1036,6 +1048,26 @@ def test_sessiondef_tools_round_trip_and_validation(home):
         dh.normalize(dh.SessionDef.from_dict({"name": "s", "profile": "work", "tools": ["nope"]}))
     with pytest.raises(dh.HarnessError, match="no builtin tools"):
         dh.normalize(dh.SessionDef.from_dict({"name": "s", "profile": "work:claude", "tools": ["full_read"]}))
+
+
+@pytest.mark.parametrize("chosen", [
+    ["full_read", "flow_status", "flow_select"],
+    ["full_read", "flow_status", "flow_select", "flow_report"],
+])
+def test_session_may_name_the_flow_tools(home, chosen):
+    from claude_launcher.daemon import harness as dh
+
+    _provider("ds", DEEPSEEK)
+    p = _profile_on("work", "ds", harness="pi")
+    sdef = dh.normalize(dh.SessionDef.from_dict({"name": "s", "profile": "work", "tools": chosen}))
+    assert sdef.tools == tuple(chosen)
+    entry = harnesses.get("pi")
+    assert cli.parse_tools_flag(",".join(chosen), entry) == chosen
+    env = runner.harness_child_env(p, entry, base_env={}, tools=list(sdef.tools))
+    if tuple(chosen) == pi_provider.BUILTIN_TOOLS:
+        assert pi_provider.ENV_TOOLS not in env  # the full set: nothing to narrow
+    else:
+        assert env[pi_provider.ENV_TOOLS] == ",".join(chosen)
 
 
 def test_session_tools_override_the_profile_default(home):
@@ -1109,7 +1141,13 @@ def test_run_tools_flag_and_profile_default_command(home, monkeypatch, capsys):
     assert store.profile_entry("work")["harness_options"]["pi"]["tools"] == {"full_read": False}
     assert cli_main(["tools", "work", "--on", "full_read"]) == 0
     assert "harness_options" not in store.profile_entry("work")
-    assert "full_read    on" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    for name in pi_provider.BUILTIN_TOOLS:
+        assert f"{name:<12} on" in out
+    # A flow tool can be switched off by name, and the listing says so.
+    assert cli_main(["tools", "work", "--off", "flow_report"]) == 0
+    out = capsys.readouterr().out
+    assert "flow_report  off" in out and "flow_status  on" in out
 
 
 # --- the xlarge tier (Fable) above large (Opus) ---------------------------------------

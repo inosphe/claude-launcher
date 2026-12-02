@@ -4923,6 +4923,12 @@ Every Pi session claunch launches also loads a packaged tools extension
   directory, a missing file or a binary is refused with a reason, and the
   header names the line and byte counts so the model can see what it just
   spent.
+- `flow_status`, `flow_select`, `flow_report` -- the cflow v2 agent tools,
+  so a Pi session can drive its own run.
+
+The names are `pi_provider.BUILTIN_TOOLS`, and the `pi` entry of
+`harnesses.yaml` declares the same list (a test keeps them equal), so each
+one can be named in a session's `tools` or switched off per profile.
 
 Which builtin tools a session gets is decided in two layers:
 
