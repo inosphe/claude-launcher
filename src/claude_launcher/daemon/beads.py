@@ -201,6 +201,28 @@ CACHE_TTL = 2.0
 #: (:meth:`Board.invalidate`), so a drag is never answered from before itself.
 STALE_TTL = 30.0
 
+#: How long one read may wait on another reader's in-flight ``br`` fork
+#: (:meth:`Board.issues`, ``_single``) before it stops treating that read as
+#: alive and forks its own. A shared read exists so a burst of pollers costs
+#: one fork; it must not cost them the answer.
+#:
+#: Bigger than :data:`BR_DEADLINE` on purpose: a live reader always resolves
+#: the pending future within that deadline -- success or failure -- so an
+#: entry older than it proves the owner is not coming back. The failure this
+#: bounds is the opposite of slow: the prebuild builder's loop stopped at an
+#: await nobody has identified, so the ``settle`` (``call_soon_threadsafe``)
+#: on its ``br`` was never delivered AND the ``wait_for`` that would have
+#: raised ``ran past 60s`` never ran either -- that budget lives on the same
+#: stopped loop. The future stayed pending for hours, and every board read
+#: in the daemon's own loop waited on it, across all boards, so the fleet
+#: view, the queues view and the issue links all hung (claunch-8awuz).
+#:
+#: A request that takes the fallback waits up to this plus one fresh
+#: fork's own ``BR_DEADLINE``, so the worst answer time is
+#: ``SINGLE_MAX_AGE + BR_DEADLINE`` -- 180 s at these values, against the
+#: 45-400 s of silence measured before (and unbounded before that).
+SINGLE_MAX_AGE = 120.0
+
 #: Above this many characters of ``br`` output the JSON is parsed on a worker
 #: thread instead of the event loop (claunch-igq4t). One board listing is
 #: ~10 MB and parsing it was 0.4-1.1 s of the loop behind every poll; a single
@@ -3291,7 +3313,9 @@ class Board:
         #: board: 20 identical ``list --all --limit 0`` processes at once, all
         #: children of this daemon, and a single ``beads show`` answering in
         #: 78s. ``_refreshing`` above only dedupes the BACKGROUND refresh.
-        self._single: Dict[str, "concurrent.futures.Future"] = {}
+        #: Each entry is ``(started_at, future)``: the start is what lets a
+        #: waiter tell a slow read from a dead one (:data:`SINGLE_MAX_AGE`).
+        self._single: Dict[str, Tuple[float, "concurrent.futures.Future"]] = {}
         #: Called with the root after every ``br`` write that succeeded —
         #: create, update, close, comments add, dep add, all of them go
         #: through :meth:`br`. The search index's producer hangs here
@@ -4181,18 +4205,90 @@ class Board:
             # there ("attached to a different loop", claunch-ntenp). Each
             # waiter wraps it on its own loop; the shield keeps a cancelled
             # waiter from cancelling the shared read.
-            shared = await asyncio.shield(asyncio.wrap_future(pending))
-            if shared is not None:
-                return shared
+            #
+            # The wait is bounded (:data:`SINGLE_MAX_AGE`). A shared read is
+            # only worth waiting for while its owner can still answer: one
+            # whose owner's loop stopped at an await nobody has identified
+            # never resolves this future, and waiting on it forever hung
+            # every board read in the daemon's loop (claunch-8awuz).
+            started, old = pending
+            age = now - started
+            budget = SINGLE_MAX_AGE - age
+            if budget > 0:
+                # ``shield`` INSIDE ``wait_for``: the timeout must cancel
+                # only this wait, never the shared future everyone else is
+                # parked on.
+                try:
+                    shared = await asyncio.wait_for(
+                        asyncio.shield(asyncio.wrap_future(old)), budget)
+                except asyncio.TimeoutError:
+                    shared = None
+                if shared is not None:
+                    return shared
+                if old.done() and not old.cancelled() and old.exception() is None:
+                    # The owner failed inside the budget and answered
+                    # ``None``: that is the ordinary retry, not a dead
+                    # reader, so read it here and let the next caller share
+                    # the result as before.
+                    return await self._shared_listing(root, key)
+            # Past the cap the owner is not coming back, so this board stops
+            # sharing at all: the entry is dropped and this request reads the
+            # board itself, WITHOUT standing up a fresh entry. Standing one
+            # up would hand the next caller a zero-second entry to join, and
+            # a wedged builder's board would then cost every poller another
+            # full cap -- 120 s apiece, which is exactly the repeated stall
+            # this issue is about (s7458, plan rev 5). N simultaneous
+            # requests now fork N ``br``s, which is the cost ``_single``
+            # exists to avoid -- but only on a board that has already proved
+            # its reader is gone.
+            if not old.done():
+                log.warning(
+                    "beads: the listing read of %s has waited %.0fs, past "
+                    "%.0fs -- reading it here instead (its reader's loop "
+                    "stopped; claunch-8awuz)", key, age, SINGLE_MAX_AGE)
+                # Wake whoever is parked on the dead future so they retry
+                # here too, instead of hanging on the very same object this
+                # cap was added to stop hanging on.
+                try:
+                    old.set_result(None)
+                except concurrent.futures.InvalidStateError:
+                    pass   # the owner resolved it between the check and now
+            # Drop the dead entry too: leaving it would keep a future nobody
+            # resolves in the table, and every caller would have to re-derive
+            # that it is dead.
+            if self._single.get(key) == (started, old):
+                self._single.pop(key, None)
+            return await self._fork_listing(root, key)
+        return await self._shared_listing(root, key)
+
+    async def _fork_listing(self, root: Path, key: str) -> List[dict]:
+        """One unshared ``br list`` for ``root``, cached for the next poll.
+
+        The path :meth:`issues` takes after the age cap (:data:`SINGLE_MAX_AGE`)
+        has declared the board's reader dead. It installs no ``_single``
+        entry, so it neither waits on nor replaces anybody: a caller that
+        arrives meanwhile forks its own, which is the trade the cap makes.
+        """
+        data = await self.br(root, ["list", "--all", "--limit", "0"])
+        # All three envelopes: a bare array (local bd/br), ``{"issues": ...}``
+        # or bd serve's ``{"items": ...}``. Reading only ``issues`` here
+        # answered an empty board over HTTP, which is the shape ③ fixes.
+        rows = _envelope_rows(data)
+        self._cache[key] = (self._clock(), rows)
+        return rows
+
+    async def _shared_listing(self, root: Path, key: str) -> List[dict]:
+        """The read whose answer every caller arriving meanwhile waits on.
+
+        Its ``_single`` entry is removed only while it is still this read's
+        own: a later read may have taken the entry over, and popping that
+        would hang every caller behind a future nothing resolves
+        (claunch-8awuz).
+        """
         future: "concurrent.futures.Future" = concurrent.futures.Future()
-        self._single[key] = future
+        self._single[key] = (self._clock(), future)
         try:
-            data = await self.br(root, ["list", "--all", "--limit", "0"])
-            # All three envelopes: a bare array (local bd/br), ``{"issues": ...}``
-            # or bd serve's ``{"items": ...}``. Reading only ``issues`` here
-            # answered an empty board over HTTP, which is the shape ③ fixes.
-            rows = _envelope_rows(data)
-            self._cache[key] = (self._clock(), rows)
+            rows = await self._fork_listing(root, key)
         except BaseException:
             # Resolve the waiters rather than leaving them on a future that
             # will never settle, and let them retry on their own account: one
@@ -4205,7 +4301,9 @@ class Board:
                 future.set_result(rows)
             return rows
         finally:
-            self._single.pop(key, None)
+            current = self._single.get(key)
+            if current is not None and current[1] is future:
+                self._single.pop(key, None)
 
     async def issues_or_stale(self, root: Path) -> List[dict]:
         """:meth:`issues`, except that a listing past :data:`CACHE_TTL` but

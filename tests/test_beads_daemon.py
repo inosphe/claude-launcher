@@ -17,6 +17,7 @@ real routes over the real session manager with a stub harness.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import logging
 import sys
@@ -5497,3 +5498,188 @@ def test_a_current_policy_stamp_never_takes_the_lock(tmp_path):
 
     asyncio.run(run())
     assert entered["n"] == 0, "the fast path still took the lock"
+
+
+def test_a_listing_read_whose_owner_stopped_is_not_waited_on_forever(repo, monkeypatch):
+    """A shared listing read is bounded by ``SINGLE_MAX_AGE`` (claunch-8awuz).
+
+    The prebuild builder runs a route's handler on an event loop of its own,
+    and on this daemon that loop stopped at an await nobody has identified
+    (SIGUSR1 showed only ``select()`` in 8 of 8 samples, so the ``await``
+    itself is unknown). With the loop stopped, the ``settle`` its ``br``
+    needs (``call_soon_threadsafe``) is never delivered AND the
+    ``wait_for`` that would have raised "ran past 60s" never runs either --
+    that budget lives on the same stopped loop. The ``issues()`` future the
+    builder stood up therefore stayed pending, and every board read in the
+    daemon's own loop hung on it: /api/beads, /api/beads/queues and
+    /api/beads/issue-links answered nothing for 45-400 s.
+
+    This models the dead owner by hand -- a future in ``_single`` that
+    nothing will resolve -- and measures the request path: it reads the
+    board itself instead of waiting forever, and the waiter already parked
+    on that future is woken rather than abandoned.
+
+    The clock is injected (``clock=lambda: now[0]``, the pattern the other
+    board tests here use): moving it forward is how the cap is reached,
+    with no real sleeping.
+    """
+    now = [1000.0]
+    board = beads_mod.Board(
+        FakeBr(), root_for=lambda cwd: repo, clock=lambda: now[0])
+    monkeypatch.setattr(board, "available", lambda: True)
+    monkeypatch.setattr(board, "has_board", lambda root, doc: True)
+    key = str(repo)
+
+    async def run():
+        # The dead owner: a reader whose loop stopped after it stood this
+        # future up, so nothing resolves it.
+        dead = concurrent.futures.Future()
+        board._single[key] = (now[0], dead)
+        # Another request already parked on that future, the way every
+        # daemon-route reader was parked on the builder's.
+        parked = asyncio.ensure_future(asyncio.wrap_future(dead))
+
+        # Past the cap, ``issues`` must stop trusting that owner.
+        now[0] += beads_mod.SINGLE_MAX_AGE + 1.0
+        started = time.monotonic()
+        rows = await asyncio.wait_for(board.issues(repo), 5.0)
+        elapsed = time.monotonic() - started
+
+        # It answered, with the board's rows and not an error, well inside
+        # a fresh fork's own deadline (the fallback's worst case is
+        # ``SINGLE_MAX_AGE + BR_DEADLINE``).
+        assert rows == []
+        assert elapsed < 5.0, f"waited {elapsed:.1f}s past the cap"
+        # The reader parked on the dead future was woken, not abandoned.
+        # Without this the cap reproduces the very hang on another caller
+        # (the parent's condition, s7458).
+        await asyncio.sleep(0)
+        assert dead.done() and dead.result() is None
+        assert parked.done() and parked.result() is None
+        # No entry was stood up in its place: the board gave up sharing.
+        assert key not in board._single
+        assert board._cache[key][1] == []
+
+    asyncio.run(run())
+
+
+def test_a_fresh_dead_entry_still_answers_within_the_cap(repo, monkeypatch):
+    """The arrival state of the incident: the entry is young (claunch-8awuz).
+
+    The other tests reach the cap by moving the clock past
+    ``SINGLE_MAX_AGE`` before the request arrives, so they exercise the
+    ``budget <= 0`` branch. The incident looked like this instead: a poller
+    arrives every 2 s and the ``_single`` entry was just stood up, so the
+    request lands with ``budget > 0`` and actually waits -- on a future a
+    stopped loop will never resolve. Removing ``asyncio.wait_for`` there
+    (back to the unbounded shield) hung every one of those readers, so this
+    test is what keeps that line honest (reviewer's finding, th-9fc549).
+
+    ``SINGLE_MAX_AGE`` is shrunk to 200 ms here so the wait is over in a
+    moment instead of two minutes; the clock stays injected and no real
+    sleeping is involved beyond that one short wait.
+    """
+    now = [1000.0]
+    board = beads_mod.Board(
+        FakeBr(), root_for=lambda cwd: repo, clock=lambda: now[0])
+    monkeypatch.setattr(board, "available", lambda: True)
+    monkeypatch.setattr(board, "has_board", lambda root, doc: True)
+    monkeypatch.setattr(beads_mod, "SINGLE_MAX_AGE", 0.2)
+    key = str(repo)
+
+    async def run():
+        # Young entry, dead owner: age 0, so the request takes the
+        # ``budget > 0`` branch and waits on it.
+        dead = concurrent.futures.Future()
+        board._single[key] = (now[0], dead)
+        parked = asyncio.ensure_future(asyncio.wrap_future(dead))
+
+        started = time.monotonic()
+        rows = await asyncio.wait_for(board.issues(repo), 5.0)
+        elapsed = time.monotonic() - started
+
+        assert rows == []
+        # It waited on the shared future and gave up at the cap, rather
+        # than answering at once (the cache) or never (the unbounded wait).
+        assert elapsed >= 0.2, f"did not wait on the entry at all ({elapsed:.2f}s)"
+        assert elapsed < 3.0, f"waited {elapsed:.1f}s past the cap"
+        await asyncio.sleep(0)
+        assert dead.done() and dead.result() is None
+        assert parked.done() and parked.result() is None
+        assert key not in board._single
+        assert board._cache[key][1] == []
+
+    asyncio.run(run())
+
+
+def test_a_wedged_board_is_not_waited_on_twice(repo, monkeypatch):
+    """Two stalls in a row do not cost two caps (claunch-8awuz, s7458).
+
+    The cap alone is not enough. If a capped-out read stood a fresh entry
+    up, the next request would join a zero-second entry that is just as
+    wedged and wait a whole cap again -- 120 s per poller, forever, which is
+    the stall this issue is about. A capped-out read must give up sharing
+    instead, so the second request reads the board at once.
+    """
+    now = [1000.0]
+    br = FakeBr()
+    board = beads_mod.Board(br, root_for=lambda cwd: repo, clock=lambda: now[0])
+    monkeypatch.setattr(board, "available", lambda: True)
+    monkeypatch.setattr(board, "has_board", lambda root, doc: True)
+    key = str(repo)
+
+    async def run():
+        # Stalled once: the entry is dead and past its cap.
+        dead = concurrent.futures.Future()
+        board._single[key] = (now[0], dead)
+        now[0] += beads_mod.SINGLE_MAX_AGE + 1.0
+        first = await asyncio.wait_for(board.issues(repo), 5.0)
+        assert first == []
+        # Nothing took its place to join...
+        assert key not in board._single, "a fresh entry was stood up to join"
+        # ...so a second poll after the 2 s cache expires reads at once.
+        now[0] += beads_mod.CACHE_TTL + 1.0
+        started = time.monotonic()
+        second = await asyncio.wait_for(board.issues(repo), 5.0)
+        elapsed = time.monotonic() - started
+        assert second == []
+        assert elapsed < 1.0, f"the second poll waited {elapsed:.1f}s"
+
+    asyncio.run(run())
+
+
+def test_a_slow_owner_does_not_pop_the_entry_a_later_reader_took(repo, monkeypatch):
+    """``issues`` removes only its own ``_single`` entry (claunch-8awuz).
+
+    A read that takes longer than the cap, and so is abandoned, must not
+    delete the entry a later reader has since put there. The cleanup used to
+    pop the key unconditionally, which would leave the next caller parked on
+    a future nothing resolves -- the same hang, in a rarer window.
+    """
+    br = FakeBr()
+    gate = threading.Event()
+
+    async def held_runner(argv, cwd):
+        await asyncio.get_running_loop().run_in_executor(None, gate.wait, 5.0)
+        return 0, json.dumps([{"id": "later", "title": "x"}]), ""
+
+    board = beads_mod.Board(held_runner, root_for=lambda cwd: repo)
+    monkeypatch.setattr(board, "available", lambda: True)
+    monkeypatch.setattr(board, "has_board", lambda root, doc: True)
+    key = str(repo)
+
+    async def run():
+        slow = asyncio.ensure_future(board.issues(repo))
+        await _until(lambda: key in board._single)
+        # A later reader takes the entry over, as the cap's abandonment path
+        # does when a fresh shared read starts.
+        replacement = concurrent.futures.Future()
+        board._single[key] = (board._clock(), replacement)
+        replacement.set_result([{"id": "from-the-replacement"}])
+
+        gate.set()
+        assert await asyncio.wait_for(slow, 5.0) == [{"id": "later", "title": "x"}]
+        assert key in board._single, "the slow owner popped the replacement"
+        assert board._single[key][1] is replacement
+
+    asyncio.run(run())
