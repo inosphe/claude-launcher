@@ -107,6 +107,43 @@ def test_an_undeclared_default_renders_as_none():
     assert "기본값은 없음이고" in chart.node("a").get("prompt")
 
 
+# -- the type reference follows the declaration (claunch-az237.34.2) ----------
+def _type_reference(default: str = "    default: stacked") -> str:
+    """The fixture, reading ``type`` where it read ``default``."""
+    return FIXTURE.format(default=default).replace(
+        "{{inputs.relation.default}}", "{{inputs.relation.type}}")
+
+
+def test_a_type_reference_renders_the_declared_type():
+    """The third declaration axis: ``type`` is a readable field, so the
+    prompt carries the declared ``enum``. Removing ``type`` from
+    ``FIELDS['inputs']`` makes this red -- compilation then raises
+    ``no field`` (the companion test below pins that error)."""
+    chart = _compile(_type_reference())
+    assert "기본값은 enum이고" in chart.node("a").get("prompt")
+
+
+def test_an_undeclared_type_renders_as_string():
+    """An input with no ``type`` is a string: the fixture's declaration drops
+    its ``type`` line (and its ``choices``, which only apply to enums) and
+    the reference still resolves."""
+    text = _type_reference().replace("    type: enum\n", "").replace(
+        "    choices: [stacked, independent]\n", "")
+    chart = _compile(text)
+    assert "기본값은 string이고" in chart.node("a").get("prompt")
+
+
+def test_removing_type_from_the_field_table_is_a_no_field_error(monkeypatch):
+    """The pin behind the two tests above: if ``type`` leaves
+    ``FIELDS['inputs']`` the reference is a compile error, not a silently
+    unresolved value -- ``render`` rejects the field with ``no field``."""
+    monkeypatch.setitem(
+        declrefs.FIELDS, "inputs",
+        tuple(f for f in declrefs.FIELDS["inputs"] if f != "type"))
+    with pytest.raises(frontend.FrontendError, match="no field"):
+        _compile(_type_reference())
+
+
 def test_the_compiled_prompt_carries_no_reference_and_a_new_text_id():
     chart = _compile(FIXTURE.format(default="    default: stacked"))
     node = chart.node("a")
