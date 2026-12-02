@@ -562,7 +562,20 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
 
     async def h_rail(_request):
         res, err = await call(plans.rail)
-        return err or web.json_response({"sessions": res})
+        if err:
+            return err
+        # 413 KB on the live daemon (claunch-d5yp4.1): encoded off the loop and
+        # gzip-compressed when the client accepts it, as every other JSON answer
+        # on the dashboard's five-second poll already is. ``web.json_response``
+        # neither moved the encode nor turned compression on, so the answer
+        # crossed the relay uplink as raw bytes every tick.
+        #
+        # ``dumps=json.dumps`` keeps this route's wire bytes exactly as
+        # ``web.json_response`` wrote them (escaped non-ASCII), the rule
+        # ``json_response_offloop`` documents for the routes it took over
+        # (claunch-ay0vd): compression is the only change here.
+        from .api import json_response_offloop
+        return await json_response_offloop({"sessions": res}, dumps=json.dumps)
 
     def step_tree(nodes: list) -> list:
         """A plan's steps as the plan page draws them (claunch-7jzp8.5):
