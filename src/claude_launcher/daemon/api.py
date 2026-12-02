@@ -25448,9 +25448,10 @@ def _lane_activity(session) -> dict:
     dot is graded by (``rail_fields`` in h_sessions_list), read off the session
     directly rather than through ``ctxsize.attach``: attach also reads the
     context window, and the rail runs it in a worker for that reason. Here it
-    is one lane head per drawn session, on the loop, so only the four cheap
-    readings are taken (``tool_calls_for_session`` is cached on the
-    transcript's stat)."""
+    is one lane head per drawn session; ``queues_view`` calls it once per lane
+    in a single worker thread (``beads._lane_activities``), because
+    ``tool_calls_for_session`` reads each transcript -- on the loop that read
+    was 46% of a 3.5 s stall's samples (claunch-0ephi.22)."""
     out: dict = {
         "last_activity_at": session.last_activity_at(),
         "paused_at": getattr(session, "paused_at", None),
