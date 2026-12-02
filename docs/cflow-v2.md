@@ -6403,6 +6403,22 @@ remote_sync: {type: enum, choices: [off, pr, all], default: pr, set_by: [user]}
   입력 이름·값, 읽은 시각, 게이트 exit)를 남기고, 착지 단계에서 같은 게이트 답을
   한 번 더 읽어 진입 값과 다르면 재측정하지 않고 그 사실만 적는다. 리더의 값이
   착지 창 시점에 바뀌어도 트레인·되돌림 경로가 최종 판단을 한다.
+  **착지 구간의 같은 갈래 (claunch-6h3qc).** `request-cycle`의
+  `integration-gate-route`도 면제를 읽는다. `merge-ready`가 1(기준선 이동, 병합
+  깨끗)이면 라우팅 직전에 `claunch gate landing-target --json`을 한 번 더 재고
+  (`data.landing_target_now`, 진입 값이 아니다), 그 지금 값이 exit 0이고
+  `use_preview_test=false` 또는 `emergency_merge=true`일 때만 `integration-validation`
+  (프리뷰 머지 위 재측정)을 세우지 않고 곧바로 `integration-request`로 간다 —
+  요청은 게이트의 0을 기다리지 않는다. 값이 바뀌었거나(면제 해제) 게이트가 판정
+  불가면 종전대로 검증이 서고, `merge-ready` 2(판정 불가)도 종전대로다. 감사
+  근거는 증거 묶음의 `preview skip:` 줄이고, 그 줄이 `use_preview_test`·
+  `emergency_merge`·`read_at`·`merge-ready exit`을 실어 「재측정 누락」과
+  구별된다(`integration-request` 프롬프트).
+  **대가.** 면제된 런은 기준선이 움직여도 착지 트리에서 다시 재지 않으므로, 그
+  위험을 리더가 비상 병합 또는 측정 면제로 이미 받아들인 상태라는 뜻이다 —
+  합친 트리에서만 드러나는 의미 충돌은 그 런의 착지 전 측정이 잡지 못하고, 착지 후
+  지연 스윕과 `handle-regression`이 진다. 리더가 회차 도중 면제를 끄면 다음
+  라우팅 재조회가 그 사실을 싣고 검증이 다시 선다.
 - **한 저장소에 리더가 둘일 때.** 각 런이 자기 값을 따른다. 트레인은 true인 리더들의
   행으로만 서고, false인 리더는 자기 행을 트레인 없이 머지한다. false인 리더의 머지가
   master를 옮기면 true인 리더의 트레인은 기존 base 이동 규칙(advance 판정 또는
