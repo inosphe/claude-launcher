@@ -569,6 +569,11 @@ async def _serve(
         goto_timeout=float(cfg["goto_approval_timeout"]),
         shared_read_max_age=float(cfg["shared_read_max_age"] or 0),
     )
+    # The window writes its state off the event loop (claunch-we4h7): the
+    # writer starts here, in the daemon process, so a test that builds the app
+    # directly keeps the inline write and no thread. The shutdown hook
+    # registered by build_app flushes it.
+    app["window"].start()
 
     # What this boot still has to do, readable from the first request that
     # lands (GET /api/health and /api/daemon both carry it; claunch-9akgh).

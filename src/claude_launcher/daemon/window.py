@@ -97,7 +97,11 @@ every instance under one base home (:func:`paths.base_home`) reads and writes
 one state file -- the default instance's ``<base home>/daemon/window.json`` --
 and every operation reloads it under an OS file lock (``window.lock``) before
 deciding anything. The arbiter is still "one decision at a time"; the lock is
-what makes that true across processes. What only the owning daemon can judge
+what makes that true across processes, and it is held until the write that
+carries a decision has landed (``_StateWriter.hand_over``) -- the write itself
+runs on the writer thread, so the event loop does not wait for the disk, but
+another instance cannot take the lock over a file that is missing the decision
+just made under it (claunch-we4h7). What only the owning daemon can judge
 stays with it: each entry names its ``instance``, a session's liveness is
 judged by the instance that runs it, a foreign *waiter* is dropped when the
 daemon process holding its long-poll (``daemon_pid``) is gone, a foreign
@@ -681,6 +685,18 @@ def _unflock(handle) -> None:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _release_locks(handles) -> None:
+    """Unlock and close state-lock handles handed to the writer thread.
+
+    Each handle is released exactly once, after the write that needed it has
+    landed; a write that failed releases it too (``finally``).
+    """
+    for handle in handles:
+        _unflock(handle)
+        with contextlib.suppress(OSError):
+            handle.close()
+
+
 def _delta(base: dict, now: dict) -> dict:
     """What one unlocked section changed, as rows to put and rows to drop."""
     out: dict = {}
@@ -729,6 +745,160 @@ def _shared(method):
             return method(self, *args, **kwargs)
 
     return wrapper
+
+
+#: How long a state flush waits by default (see :class:`_StateWriter`). The
+#: window document is a handful of holders, so a normal write is milliseconds;
+#: the ceiling is for a disk that stalls, and hitting it is logged -- the write
+#: itself is not cancelled.
+STATE_FLUSH_TIMEOUT = 10.0
+
+
+class _StateWriter:
+    """One worker thread writing the newest window-state text (claunch-we4h7).
+
+    The split follows ``daemon/mesh_defs.DefWriter`` (claunch-noib2): the loop
+    builds and serialises the document, because the live holders and queue may
+    only be read on the thread that changes them, and this thread only creates
+    the scratch file beside the target and renames it over it. What that
+    removes is the reason this exists: on 2026-12-02 the loop thread sat in
+    ``tempfile.mkstemp`` for 13.879 s saving a report, and every HTTP request
+    and terminal socket waited with it.
+
+    A newer text replaces one still waiting, so a burst of decisions costs one
+    write. Until :meth:`start` (the daemon's startup) and after :meth:`close`
+    the caller writes inline exactly as before -- a test that drives the
+    manager directly still sees the file after the call that changed it.
+
+    The state lock keeps travelling with the write: :meth:`hand_over` gives it
+    to this thread, which releases it once the last pending text has landed, so
+    another daemon instance never takes the lock over a file that is missing a
+    decision already made under it (claunch-afmzw's one-decision-at-a-time).
+    """
+
+    def __init__(self, write: Callable[[str], None]) -> None:
+        self._write = write
+        self._lock = threading.Lock()
+        #: Newest text waiting for the writer; a newer submit overwrites it.
+        self._pending: Optional[str] = None
+        self._writing = False
+        self._idle = threading.Condition(self._lock)
+        self._stop = False
+        self._thread: Optional[threading.Thread] = None
+        #: State locks handed over by ``_locked_state``: released here once the
+        #: last pending write has landed (see :meth:`hand_over`). A list, so a
+        #: handle is released exactly once and none is dropped on the floor.
+        self._release: list = []
+
+    def idle(self) -> bool:
+        """True when no submitted text is waiting or being written."""
+        with self._lock:
+            return self._pending is None and not self._writing
+
+    # -- lifecycle ------------------------------------------------------ #
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop = False
+            self._thread = threading.Thread(
+                target=self._run, name="window-state-writer", daemon=True
+            )
+            self._thread.start()
+
+    def close(self, timeout: float = STATE_FLUSH_TIMEOUT) -> None:
+        """Write what is pending, then stop the worker."""
+        self.flush(timeout)
+        with self._lock:
+            self._stop = True
+            thread = self._thread
+            self._thread = None
+            self._idle.notify_all()
+        if thread is not None:
+            thread.join(timeout)
+
+    # -- work ----------------------------------------------------------- #
+
+    def submit(self, text: str) -> None:
+        """Hand one document over; returns without waiting for the write."""
+        with self._lock:
+            thread = self._thread
+            if thread is not None and thread.is_alive():
+                self._pending = text
+                self._idle.notify_all()
+                return
+        # No worker (before ``start``, after ``close``, or a test): write it
+        # here, the way every save worked before this class existed.
+        self._write(text)
+
+    def hand_over(self, handle) -> bool:
+        """Give ``handle`` to the writer, to be released after its last write.
+
+        The state lock is what makes one decision at a time true across daemon
+        instances (claunch-afmzw): a decision is not visible to another
+        instance until the file holds it, so the lock must outlive the write.
+        The loop hands it over here instead of waiting for the disk itself.
+
+        Returns True when the writer owns the handle now -- the caller must not
+        unlock -- and False when nothing is pending (already written, or no
+        worker: the caller unlocks as before).
+        """
+        with self._lock:
+            if self._pending is None and not self._writing:
+                return False
+            if handle not in self._release:
+                self._release.append(handle)
+            return True
+
+    def flush(self, timeout: float = STATE_FLUSH_TIMEOUT) -> bool:
+        """Wait until nothing is pending or being written.
+
+        Returns ``False`` on timeout; the write is not cancelled.
+        """
+        deadline = time.monotonic() + timeout
+        with self._lock:
+            while self._pending is not None or self._writing:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    log.warning("window: state flush timed out; a write is pending")
+                    return False
+                self._idle.wait(left)
+        return True
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                while self._pending is None and not self._stop:
+                    self._idle.wait(0.5)
+                if self._stop and self._pending is None:
+                    self._writing = False
+                    self._idle.notify_all()
+                    handed = self._release
+                    self._release = []
+                    _release_locks(handed)
+                    return
+                text = self._pending
+                self._pending = None
+                self._writing = True
+            try:
+                self._write(text)
+            except Exception:
+                # A failing write must not end the thread: every later save
+                # of this daemon would then stay out of its file.
+                log.exception("window: state write failed")
+            finally:
+                # Runs for a failed write too: a lock kept by a dead write
+                # would block every instance until this daemon restarts.
+                with self._lock:
+                    if self._pending is None:
+                        handed = self._release
+                        self._release = []
+                    else:
+                        handed = []  # a newer text is still to be written
+                    self._writing = False
+                    self._idle.notify_all()
+                _release_locks(handed)
 
 
 class WindowManager:
@@ -863,6 +1033,13 @@ class WindowManager:
         # A save that failed leaves memory newer than the file; reloading
         # then would roll the window back, so it is skipped until a save works.
         self._saved_ok = True
+        # The state file is written by one worker thread once ``start`` runs
+        # (the daemon's startup). Building the document here keeps the live
+        # holders and queue on the thread that changes them; the write itself
+        # -- ``mkstemp`` sat on the loop for 13.879 s on 2026-12-02 -- runs on
+        # the worker. Before ``start`` (and in a test driving this manager
+        # directly) the write is inline, exactly as before.
+        self._state_writer = _StateWriter(self._write_state_text)
         with self._locked():
             self._drop_restored_queue()
             if self._owns_limits:
@@ -940,8 +1117,13 @@ class WindowManager:
             self._lock_depth = 0
             self._lock_handle = None
             if handle is not None:
-                _unflock(handle)
-                handle.close()
+                # A decision taken here is not true for another instance until
+                # its write lands, so the lock stays held until then: the
+                # writer releases it (claunch-we4h7). With nothing pending the
+                # file already holds it and this unlocks as it always did.
+                if not self._state_writer.hand_over(handle):
+                    _unflock(handle)
+                    handle.close()
 
     def _snapshot(self) -> dict:
         return {
@@ -1359,6 +1541,11 @@ class WindowManager:
         death is judged lazily at the next acquire/status instead."""
         if not self._saved_ok:
             return
+        if not self._state_writer.idle():
+            # A document newer than the file is still being written. Loading
+            # now would roll the in-memory window back to the older file, so
+            # the save that is in flight is the state (last write wins).
+            return
         try:
             doc = json.loads(self._state_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -1446,19 +1633,48 @@ class WindowManager:
             }
             if self._owns_limits:
                 doc["limits"]["by"] = self._instance or "default"
+        text = json.dumps(doc, indent=1, ensure_ascii=False)
+        # The newest document replaces one still waiting for the writer, so a
+        # burst of decisions costs one write, and the caller does not wait for
+        # the disk (claunch-we4h7).
+        self._state_writer.submit(text)
+
+    def _write_state_text(self, text: str) -> None:
+        """Replace the state file with ``text``.
+
+        Runs on the writer thread when one is started and inline otherwise (a
+        test, or before :meth:`start`). A failure is logged and remembered,
+        never raised: the in-memory window is the arbiter, and a failed save
+        must not fail the grant it was recording.
+        """
         try:
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
             with atomic.scratch(self._state_path) as tmp:
-                tmp.write_text(
-                    json.dumps(doc, indent=1, ensure_ascii=False), encoding="utf-8"
-                )
+                tmp.write_text(text, encoding="utf-8")
                 atomic.replace(tmp, self._state_path)
             self._saved_ok = True
         except OSError as exc:
-            # The in-memory window is the arbiter; the file is its survivor.
-            # A failed save must not fail the grant it was recording.
             self._saved_ok = False
             log.warning("window: state not saved: %s", exc)
+
+    # ---- off-loop persistence (claunch-we4h7) --------------------------- #
+
+    def start(self) -> None:
+        """Start the worker that writes the state file.
+
+        The daemon calls this once at startup. Until it runs, :meth:`_save`
+        writes inline, so a test that drives this manager directly still sees
+        the file after the call that changed it.
+        """
+        self._state_writer.start()
+
+    def flush(self, timeout: float = STATE_FLUSH_TIMEOUT) -> bool:
+        """Wait until the state file has caught up with memory."""
+        return self._state_writer.flush(timeout)
+
+    def close(self, timeout: float = STATE_FLUSH_TIMEOUT) -> None:
+        """Write what is pending, then stop the writer (daemon shutdown)."""
+        self._state_writer.close(timeout)
 
     # ---- run history (7 days) ------------------------------------------- #
 
