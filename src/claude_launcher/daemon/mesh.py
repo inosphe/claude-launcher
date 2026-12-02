@@ -738,6 +738,71 @@ _POLL = 1.0
 #: only answer is "nothing to do" (claunch-0mgbu).
 _QUIET_PASS = 30.0
 
+#: A delivery pass at least this slow is logged with its segment breakdown
+#: (claunch-0ephi.23). The stalls this exists for are seconds long, while a
+#: full visit of the 4,540-member ``claunch`` roster is tens of milliseconds,
+#: so one line per such pass stays quiet and still catches what a stall is
+#: made of. The line carries the pass's input sizes and the time this
+#: instrumentation itself took (``own``), so a pass the instrumentation
+#: slowed cannot be read as the work it was measuring.
+_SLOW_PASS_MS = 100.0
+
+
+class _PassCost:
+    """What one delivery pass spent, by segment (claunch-0ephi.23).
+
+    The stall this answers was never tied to one function: two multi-second
+    freezes had ``_deliver_to`` in one of five and one of two sampled frames,
+    and the rest of each freeze was somewhere else on the same thread. So a
+    pass is measured whole and cut into the pieces a reader can act on --
+    the candidate set, the recipient filter, each member's visit (and inside
+    it the log scan, the delivery gates, the typing, the writes) -- and a
+    pass that is slow is logged with the input sizes it was looking at.
+
+    Built only for a pass that is not skipped, and handed to
+    :meth:`MeshManager._deliver_to` so the segments inside a member's visit
+    land in the same record. The sub-segments of a visit are parts of
+    ``deliver_ms``; ``own_ms`` is the pass time outside every measured
+    segment -- loop bookkeeping and the clock reads this class makes -- so
+    the instrumentation's own cost is visible instead of being read as the
+    work it was measuring.
+    """
+
+    __slots__ = (
+        "started", "key_ms", "filter_ms", "deliver_ms", "pending_ms",
+        "gate_ms", "type_ms", "append_ms", "stranded_ms", "members",
+        "entries", "provisional", "local", "candidates", "recipients",
+        "slowest", "slowest_ms",
+    )
+
+    def __init__(self, *, members: int, entries: int, provisional: int) -> None:
+        self.started = time.monotonic()
+        self.key_ms = 0.0
+        self.filter_ms = 0.0
+        self.deliver_ms = 0.0
+        self.pending_ms = 0.0   # part of deliver_ms: the member's log scan
+        self.gate_ms = 0.0      # part of deliver_ms: hold/window/idle/pacing
+        self.type_ms = 0.0      # part of deliver_ms: format + session.deliver
+        self.append_ms = 0.0    # part of deliver_ms: receipts, cursors, reports
+        self.stranded_ms = 0.0  # part of deliver_ms: the gone-member branch
+        self.members = members
+        self.entries = entries
+        self.provisional = provisional
+        self.local = 0
+        self.candidates = 0
+        self.recipients = 0
+        self.slowest = ""
+        self.slowest_ms = 0.0
+
+    def own_ms(self, elapsed_ms: float) -> float:
+        """The pass time outside ``key``/``filter``/``deliver``.
+
+        The visit sub-segments are not subtracted: they are inside
+        ``deliver_ms``, and taking them off again would count them twice.
+        """
+        return elapsed_ms - self.key_ms - self.filter_ms - self.deliver_ms
+
+
 #: Peer flush retry backoff after a failure (seconds, doubling to the cap).
 _PEER_BACKOFF_BASE = 5.0
 _PEER_BACKOFF_MAX = 60.0
@@ -12155,7 +12220,9 @@ class MeshManager:
                     pass
                 if time.monotonic() - mesh.last_append < self.settle:
                     continue  # burst still settling; coalesce
+                key_started = time.monotonic()
                 key = self._delivery_key(mesh)
+                key_ms = (time.monotonic() - key_started) * 1000.0
                 # Nothing appended since the last pass, no roster change, and
                 # that pass left nothing undelivered: visiting the roster
                 # could only re-learn that. Only the visit is skipped -- the
@@ -12165,19 +12232,48 @@ class MeshManager:
                 quiet = (pass_key == key
                          and time.monotonic() - pass_at < _QUIET_PASS)
                 if not quiet:
+                    # One record per pass, so a slow one can say which part
+                    # of it was slow and how much input it held
+                    # (claunch-0ephi.23). Only a slow pass is written out.
+                    cost = _PassCost(
+                        members=len(mesh.members),
+                        entries=len(mesh.messages),
+                        provisional=len(mesh.provisional),
+                    )
+                    cost.started = key_started
+                    cost.key_ms = key_ms
                     owed = False
                     for handle in list(mesh.members):
                         member = mesh.members.get(handle)
-                        if member is None or not self._is_local(mesh, member):
+                        filter_started = time.monotonic()
+                        local = (member is not None
+                                 and self._is_local(mesh, member))
+                        cost.filter_ms += (
+                            time.monotonic() - filter_started
+                        ) * 1000.0
+                        if not local:
                             continue
+                        cost.local += 1
+                        visit_started = time.monotonic()
                         try:
-                            if await self._deliver_to(mesh, member):
+                            if await self._deliver_to(mesh, member, cost=cost):
                                 owed = True
                         except Exception:  # noqa: BLE001 — one member must not stall the mesh
                             log.exception(
                                 "mesh %r: delivery to %r failed", mesh.name, handle
                             )
                             owed = True  # unknown state: keep visiting
+                        finally:
+                            visit_ms = (
+                                time.monotonic() - visit_started
+                            ) * 1000.0
+                            cost.deliver_ms += visit_ms
+                            if visit_ms > cost.slowest_ms:
+                                cost.slowest_ms = visit_ms
+                                cost.slowest = handle
+                    elapsed_ms = (time.monotonic() - cost.started) * 1000.0
+                    if elapsed_ms >= _SLOW_PASS_MS:
+                        self._log_pass(mesh, cost, elapsed_ms)
                     # Taken BEFORE the pass: a stranded report is itself an
                     # append, and a key read after it would differ from every
                     # later tick's and never skip again.
@@ -12232,6 +12328,32 @@ class MeshManager:
                     log.exception("mesh %r: policy tick failed", mesh.name)
         except asyncio.CancelledError:
             pass
+
+    @staticmethod
+    def _log_pass(mesh: Mesh, cost: _PassCost, elapsed_ms: float) -> None:
+        """Write one slow delivery pass with its segments and input sizes.
+
+        The sample the issue was opened on was a multi-second freeze whose
+        frames put ``_deliver_to`` in one of five and one of two, so the
+        reader needs both halves of the answer from one line: what the pass
+        spent where (``key``/``filter``/``deliver`` and inside a visit
+        ``pending``/``gates``/``typing``/``append``/``stranded``) and what it
+        was looking at (members, local members, candidates, recipients, log
+        entries, provisional). ``own`` is everything else the pass spent --
+        loop bookkeeping and this instrumentation's clock reads -- so the
+        cost of measuring is separated from the cost of delivering.
+        """
+        log.warning(
+            "mesh %r: slow delivery pass %.1f ms -- key %.2f filter %.2f "
+            "deliver %.2f (pending %.2f gates %.2f typing %.2f append %.2f "
+            "stranded %.2f) own %.2f ms; members %d local %d candidates %d "
+            "recipients %d entries %d provisional %d slowest %r %.1f ms",
+            mesh.name, elapsed_ms, cost.key_ms, cost.filter_ms,
+            cost.deliver_ms, cost.pending_ms, cost.gate_ms, cost.type_ms,
+            cost.append_ms, cost.stranded_ms, cost.own_ms(elapsed_ms),
+            cost.members, cost.local, cost.candidates, cost.recipients,
+            cost.entries, cost.provisional, cost.slowest, cost.slowest_ms,
+        )
 
     async def _report_stranded(
         self, mesh: Mesh, member: Member, pending: List[dict], state: str
@@ -12329,7 +12451,8 @@ class MeshManager:
         return out
 
     async def _deliver_to(
-        self, mesh: Mesh, member: Member, *, force: bool = False
+        self, mesh: Mesh, member: Member, *, force: bool = False,
+        cost: Optional[_PassCost] = None,
     ) -> bool:
         """Type what ``member`` is owed, if anything is deliverable now.
 
@@ -12344,6 +12467,11 @@ class MeshManager:
         an acknowledgement taken on record, and a member whose terminal is
         gone -- that one is woken or reported, and the periodic pass picks it
         up again after a respawn.
+
+        ``cost`` is the running :class:`_PassCost` of the pass this visit is
+        part of (claunch-0ephi.23). Omitted by every other caller -- the
+        forced delivery behind ``flush_session`` and tests -- so a visit that
+        no slow pass is watching pays nothing for the timers.
         """
         try:
             session: Optional[AnySession] = self.manager.get(member.session)
@@ -12353,7 +12481,16 @@ class MeshManager:
         log_shape = (len(mesh.messages), len(mesh.provisional))
         if gone and not force and mesh._stranded_scan.get(member.handle) == log_shape:
             return False  # nothing appended since the last look at this dead member
+        if cost is not None:
+            scan_started = time.monotonic()
         pending = mesh.pending(member.handle)
+        if cost is not None:
+            scan_ended = time.monotonic()
+            cost.pending_ms += (scan_ended - scan_started) * 1000.0
+            cost.candidates += len(pending)
+            if pending:
+                cost.recipients += 1
+            gate_started = scan_ended
         if not pending:
             # This scan has established that nothing in the log up to here is
             # for this member, and nothing turns into a pending message for it
@@ -12373,6 +12510,8 @@ class MeshManager:
         ):
             # Nothing but acknowledgements on a mesh that keeps receipts on
             # record: taken as read without a paste, a turn, or a wake-up.
+            if cost is not None:
+                cost.gate_ms += (time.monotonic() - gate_started) * 1000.0
             return False
         if gone and pending and self._asleep(member.session):
             # A held recipient is not gone, only asleep (claunch-5l35i): wake
@@ -12381,8 +12520,12 @@ class MeshManager:
             # Owed: the respawn is what the next visit is for, and it does
             # not change any counter the delivery key reads.
             self.manager.wake_soon(member.session, by="mesh")
+            if cost is not None:
+                cost.gate_ms += (time.monotonic() - gate_started) * 1000.0
             return True
         if gone:
+            if cost is not None:
+                stranded_started = time.monotonic()
             if pending:
                 # Hold until respawn (same name, same cursor) — and tell
                 # whoever is waiting on this member, ONCE. Holding is right;
@@ -12399,6 +12542,14 @@ class MeshManager:
             mesh._stranded_scan[member.handle] = (
                 len(mesh.messages), len(mesh.provisional)
             )
+            if cost is not None:
+                stranded_ms = (time.monotonic() - stranded_started) * 1000.0
+                cost.stranded_ms += stranded_ms
+                # The same span, minus the gone branch, is the eligibility
+                # work this visit did before it got there.
+                cost.gate_ms += max(
+                    0.0, (time.monotonic() - gate_started) * 1000.0 - stranded_ms
+                )
             return False
         mesh._stranded_scan.pop(member.handle, None)
         # Seeing a live recipient re-arms warnings even when its queue is empty.
@@ -12407,12 +12558,18 @@ class MeshManager:
         # the write it already pays for (claunch-ddewf.1 keeps the position
         # the memory carries, not only the table that triggered the write).
         if mesh.stranded_told.pop(member.handle, None) is not None:
+            if cost is not None:
+                append_started = time.monotonic()
             self._persist_cursors(mesh, changed={
                 "stranded_told": [member.handle],
                 "members": [member.handle],
             })
+            if cost is not None:
+                cost.append_ms += (time.monotonic() - append_started) * 1000.0
         if not pending:
             mesh._first_pending.pop(member.handle, None)
+            if cost is not None:
+                cost.gate_ms += (time.monotonic() - gate_started) * 1000.0
             return False
         assert session is not None
         # ``force`` is a human at the dashboard saying "type it in now" (see
@@ -12439,6 +12596,8 @@ class MeshManager:
         # same dashboard pressing "deliver now", and a hold you can no longer
         # get out of is a trap, not a setting.
         if not force and session.delivery_held():
+            if cost is not None:
+                cost.gate_ms += (time.monotonic() - gate_started) * 1000.0
             return True  # held by a human until they say otherwise
         # The batching window (delivery strategy ``window``, claunch-2ybw3.6):
         # a block whose strategy is a window waits until its oldest message
@@ -12451,6 +12610,8 @@ class MeshManager:
         strategy = delivery_strategy.resolve_mesh(mesh.policy, types, role)
         window = self._window_gate(mesh, member, pending, strategy, force)
         if window is None:
+            if cost is not None:
+                cost.gate_ms += (time.monotonic() - gate_started) * 1000.0
             return True  # window: still collecting this recipient's block
         if not force and (
             session.status() != STATUS_IDLE or session.keyboard_busy()
@@ -12463,6 +12624,8 @@ class MeshManager:
                 mesh._first_pending.get(member.handle, time.monotonic()),
             )
             if held < self.busy_hold:
+                if cost is not None:
+                    cost.gate_ms += (time.monotonic() - gate_started) * 1000.0
                 return True  # idle-gate: don't interleave with a running turn
         # Pacing, and deliberately LAST of the automatic gates: it is the one
         # that still binds after the idle-gate has given up and decided to
@@ -12478,7 +12641,12 @@ class MeshManager:
         if not force:
             gap = self.paced_for(mesh, member.handle)
             if gap > 0:
+                if cost is not None:
+                    cost.gate_ms += (time.monotonic() - gate_started) * 1000.0
                 return True  # paced: the last delivery to this terminal is recent
+        if cost is not None:
+            cost.gate_ms += (time.monotonic() - gate_started) * 1000.0
+            type_started = time.monotonic()
         block = format_delivery(
             mesh.name, member.handle, pending,
             origins=self._delivery_origins(mesh, pending),
@@ -12496,8 +12664,12 @@ class MeshManager:
                     role=role, messages=len(pending), since=since,
                     **{k: v for k, v in window.items() if k != "idle_from"}):
             delivered = await session.deliver(block, force=force)
+        if cost is not None:
+            cost.type_ms += (time.monotonic() - type_started) * 1000.0
         if not delivered:
             return True  # undelivered: hold the cursor, the next tick retries
+        if cost is not None:
+            append_started = time.monotonic()
         self._mark_delivered(mesh, member, pending)
         receipt_keys = self._record_receipts(mesh, member.handle, pending)
         watch_keys = self._watch_delivered_responses(mesh, member.handle, pending)
@@ -12521,6 +12693,8 @@ class MeshManager:
             "receipts": receipt_keys,
             "response_watches": watch_keys,
         })
+        if cost is not None:
+            cost.append_ms += (time.monotonic() - append_started) * 1000.0
         log.info(
             "mesh %r: delivered %d message(s) to %r (session %r)",
             mesh.name, len(pending), member.handle, member.session,
