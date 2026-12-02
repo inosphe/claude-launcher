@@ -152,6 +152,17 @@ def test_integration_request_explains_how_hold_is_cleared(integration_request: s
     assert "마커보다 앞선 CLEARED도 풀지 않는다" in integration_request
 
 
+def test_the_bundle_warns_about_marker_words_at_the_line_start(integration_request: str):
+    """claunch-mhgd3.1 실측: 판독기는 불릿 뒤의 `CHANGES REQUESTED`도 마커로
+    읽는다. 묶음 문면이 그 함정을 피하라고 안내해야 한다 — 안내가 없으면
+    「없음」을 적으려는 사람이 마커 낱말을 불릿에 그대로 옮겨 착지를 막는다.
+    기존 시험(`test_a_marker_may_be_indented_or_a_bullet`)이 그 판독 자체를
+    고정하므로 여기서는 문면의 안내만 잰다."""
+    assert "불릿 `- `·`* `까지 허용" in integration_request
+    assert "「미해소 마커」 줄은 반드시 `미해소 마커:`" in integration_request
+    assert "불릿 뒤에 마커 낱말을 두지 않는다" in integration_request
+
+
 def test_the_evidence_bundle_records_a_cleared_hold(integration_request: str):
     """상위가 보드에서 마커만 보고 아직 제동이 걸린 것으로 읽지 않도록,
     증거 묶음의 「미해소 제동 마커」 줄이 해소된 HOLD를 적는다."""
