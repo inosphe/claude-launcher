@@ -9,6 +9,7 @@ a client cannot get right on its own.
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import time
 from pathlib import Path
@@ -2446,6 +2447,39 @@ def test_a_failure_while_finishing_still_ends_the_session(home, tmp_path):
             await asyncio.wait_for(sess.shutdown(), 30)
             assert sess._finished is True
             assert sess._exit_event.is_set()
+        finally:
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_a_failure_in_the_finish_head_still_runs_the_teardown(home, tmp_path):
+    """The head and the teardown are two halves (claunch-iufs8.2): a reap that
+    raises must not skip the log close, the meta record or the exit stamp.
+    Before the split the whole teardown was skipped with it, so a session
+    could be archived with no exit recorded at all."""
+    _register_py_harness()
+
+    async def run():
+        from claude_launcher.daemon import paths
+
+        mgr = _manager()
+        try:
+            sess = mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+
+            def broke(*_args, **_kwargs):
+                raise RuntimeError("reap broke")
+
+            sess.pty.reap = broke
+            await asyncio.wait_for(sess.shutdown(), 30)
+            assert sess._finished is True
+            assert sess._exit_event.is_set()
+            assert sess._log.closed is True
+            meta = json.loads(
+                paths.session_dir("lead").joinpath("meta.json").read_text(encoding="utf-8")
+            )
+            assert meta["exited_at"]
+            assert meta["exit_code"] is not None
         finally:
             await mgr.shutdown_all()
 
