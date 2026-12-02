@@ -680,6 +680,27 @@ def test_a_lease_reports_when_the_worker_last_said_anything(tmp_path):
     pool.progress(rec, lid, {"protocol": 1, "phase": "testing", "detail": "412/1123"})
     assert pool.leases[lid]["last_progress"] == clock.now
     assert pool._lease_view(pool.leases[lid])["last_progress_at"]
+
+
+def test_a_heartbeat_does_not_count_as_progress(tmp_path):
+    """Review 2 on claunch-i5bqz.22: the worker names every running lease on
+    every heartbeat, so refreshing ``last_progress`` there would show a
+    stalled lease as freshly progressing — the very case the field exists
+    for. Only a phase report moves it."""
+    clock = Clock()
+    pool = _pool(tmp_path, clock=clock)
+    _wid, rec, lid = _running(pool)
     clock.now += 60
-    pool.heartbeat(rec, {"protocol": 1, "leases": [{"lease_id": lid, "phase": "testing"}]})
+    pool.progress(rec, lid, {"protocol": 1, "phase": "testing", "detail": "1/9"})
+    reported = pool.leases[lid]["last_progress"]
+    # Hours of heartbeats, no phase report: the age keeps growing.
+    for _ in range(4):
+        clock.now += 900
+        pool.heartbeat(rec, {"protocol": 1, "leases": [{"lease_id": lid, "phase": "testing"}]})
+    assert pool.leases[lid]["last_progress"] == reported
+    assert pool.leases[lid]["phase"] == "testing"
+    # The heartbeat still keeps the lease from being reaped.
+    assert pool.leases[lid]["expires"] > clock.now
+    # A new phase report is what moves it.
+    pool.progress(rec, lid, {"protocol": 1, "phase": "reporting", "detail": ""})
     assert pool.leases[lid]["last_progress"] == clock.now

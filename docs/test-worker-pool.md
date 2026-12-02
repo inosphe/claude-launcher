@@ -375,7 +375,10 @@ lease는 `released`, job은 `queued`로 돌아간다. 응답 `200` `{"released":
 | 대기 job `skip` | — (lease 없음) | `queued` → `withdrawn` | `on_stop` → `give_back` | `baselines.fail` |
 
 - **반환**은 4.5의 반납과 같은 규칙이다: 그 worker는 같은 job을 다시 받지 않고,
-  다른 worker가 받는다. 여기에 사람의 행위자 기록(`audit`)이 더해진다.
+  다른 worker가 받는다. 여기에 사람의 행위자 기록(`audit`)이 더해진다. 스케줄러가
+  설치된 데몬에서는 반환의 `on_requeue` → `give_back`이 그 job을 `withdrawn`으로
+  끝내고 다음 시도가 새 `job_id`로 선다 — 표의 job 칸(`queued`)은 그 job 행의
+  상태이고, 창 큐에 서는 것은 스케줄러가 다음 시도에 새로 만드는 job이다.
 - **건너뛰기**는 「다른 worker나 나중에 다시 시도한다」는 뜻이라 시도를 한 번 더
   센다. **거부**는 「이 회차는 여기서 실행한다」는 뜻이라 시도를 더하지 않고 창
   요청을 즉시 로컬 실행으로 돌린다(`refused` 표시, 10.3).
@@ -415,8 +418,11 @@ claunch window pool job <job_id> skip [--reason TEXT] [--json]
 
 `leases`는 실행 중 lease마다 phase·worker·요청자·commit·**배정 뒤 경과와 마지막
 진행 보고 뒤 경과**를 보여 준다(정체 판단의 근거). `GET /api/pool/leases`의 각 lease가
-`issued_at`·`last_progress_at`을 싣는다 — `last_progress_at`은 진행 보고나 heartbeat의
-lease 항목이 올 때마다 갱신된다(`expires_at`은 만료 시각이라 정체 판단에 쓰지 않는다).
+`issued_at`·`last_progress_at`을 싣는다 — `last_progress_at`은 진행 보고(그 lease의
+`/pool/lease/<id>/progress`, phase·detail)가 올 때마다 갱신된다. heartbeat는 올려 주지
+않는다: worker가 heartbeat마다 실행 중인 lease 전부를 실어 보내므로 거기서 갱신하면
+정체된 lease도 늘 방금 진행한 것으로 보인다(`expires_at`은 만료 시각이라 정체 판단에
+쓰지 않는다).
 
 **웹 UI**: Window 페이지의 풀 구역, 실행 중 lease 행마다 `반환`·`건너뛰기`·`거부`
 버튼과 확인 대화상자, phase·배정·마지막 진행 경과. 대기 job 행에는 `로컬로 실행`

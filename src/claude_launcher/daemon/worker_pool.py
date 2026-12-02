@@ -622,7 +622,10 @@ class WorkerPool:
                 cancel.append(lid)
                 continue
             lease["expires"] = now + self.config()["lease_timeout"]
-            lease["last_progress"] = now
+            # ``last_progress`` is the phase report only, not this heartbeat:
+            # the worker names every running lease on every heartbeat, so
+            # refreshing it here would show a stalled lease as freshly
+            # progressing (review 2 on claunch-i5bqz.22).
             if item.get("phase") in PHASES:
                 lease["phase"] = item["phase"]
         self._save()
@@ -837,8 +840,9 @@ class WorkerPool:
         lease["phase"] = phase
         lease["detail"] = str(body.get("detail") or "")[:200] or None
         lease["expires"] = self.clock() + self.config()["lease_timeout"]
-        # The person's view of a stalled lease (claunch-i5bqz.22): how long
-        # since the worker last said anything, not when the lease would lapse.
+        # The person's view of a stalled lease (claunch-i5bqz.22): when the
+        # worker last reported a phase, not when the lease would lapse and not
+        # its heartbeat — a stalled lease keeps heartbeating.
         lease["last_progress"] = self.clock()
         self._save_leases()
         return {"expires_at": _iso(lease["expires"]), "cancel": False}
