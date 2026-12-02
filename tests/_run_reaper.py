@@ -26,6 +26,12 @@ is the environment at ``exec``, so a mark is read as the process got it.
   for any reason -- a normal exit or SIGKILL -- the watcher reads EOF and
   SIGKILLs every process carrying the mark, until a scan finds none. The
   watcher itself is started without the mark.
+* The watcher is also given the run's base temp (its argv carries it as
+  ``--reaper-root=<path>``, which :func:`_under` skips so the watcher is never
+  mistaken for a leftover of its own run). A child whose environment was built
+  from scratch carries no mark, and the session-end check below cannot run
+  after SIGKILL; without the roots that child would outlive a killed run
+  (measured: claunch-8o0my, 2026-12-02).
 * :func:`leftovers` is the session-end check: the processes still carrying
   the mark, or naming a path under the run's base temp in their argv.
 
@@ -45,6 +51,10 @@ import time
 from typing import Callable, Iterable, List, Optional
 
 MARK_ENV = "CLAUNCH_PTYHOST_OWNER"
+
+#: How the watcher's argv carries the run's base temp. ``_under`` skips it, so
+#: the watcher never counts as a leftover of the run it watches.
+ROOT_ARG = "--reaper-root="
 
 
 def supported() -> bool:
@@ -85,7 +95,7 @@ def _ancestors() -> set:
 
 def _under(argv: List[str], roots: Iterable[str]) -> bool:
     for arg in argv:
-        if arg.startswith("--basetemp"):
+        if arg.startswith("--basetemp") or arg.startswith(ROOT_ARG):
             continue
         value = arg.split("=", 1)[1] if arg.startswith("-") and "=" in arg else arg
         for root in roots:
@@ -166,16 +176,20 @@ def leftovers(mark: str, roots: Iterable[str] = (), grace: float = 5.0) -> List[
 _HELD: dict = {}
 
 
-def start_watcher(mark: str) -> Optional[subprocess.Popen]:
+def start_watcher(mark: str, roots: Iterable[str] = ()) -> Optional[subprocess.Popen]:
     """Start the watcher for ``mark`` once per process (its ``stdin`` is the
-    pipe's write end)."""
+    pipe's write end). ``roots`` (the run's base temp) lets it also end a child
+    that carries no mark but names a path under one of them: the shape a test
+    that built its child's environment from scratch leaves, which the
+    session-end check can only report while the run exits normally."""
     if not supported() or not mark or not hasattr(os, "fork"):
         return None
     if mark in _HELD:
         return _HELD[mark]
     env = {k: v for k, v in os.environ.items() if k != MARK_ENV}
+    root_args = [ROOT_ARG + os.path.realpath(str(r)) for r in roots if r]
     proc = subprocess.Popen(
-        [sys.executable, "-I", os.path.abspath(__file__), mark],
+        [sys.executable, "-I", os.path.abspath(__file__), mark, *root_args],
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, close_fds=True, env=env)
     # The intermediate child forks the watcher and exits at once.
@@ -184,7 +198,7 @@ def start_watcher(mark: str) -> Optional[subprocess.Popen]:
     return proc
 
 
-def _watch(mark: str) -> None:
+def _watch(mark: str, roots: Iterable[str] = ()) -> None:
     if os.fork() != 0:
         os._exit(0)
     os.setsid()
@@ -193,8 +207,9 @@ def _watch(mark: str) -> None:
             pass
     except OSError:
         pass
-    kill(mark)
+    kill(mark, roots)
 
 
 if __name__ == "__main__":
-    _watch(sys.argv[1])
+    _watch(sys.argv[1], [a[len(ROOT_ARG):] for a in sys.argv[2:]
+                         if a.startswith(ROOT_ARG)])
