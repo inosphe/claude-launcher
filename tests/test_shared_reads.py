@@ -734,6 +734,33 @@ def test_a_watched_builder_waits_for_the_next_read(home):
     assert stats["last_hit_age_s"] == 0.0
 
 
+def test_a_woken_build_schedules_no_successor_of_its_own(home):
+    """A write's build brings the store forward once and then settles like
+    any other: ``elapsed + MIN_GAP`` would build again for bytes nothing
+    changed since, once per write (claunch-0ephi.14.1). The next write wakes
+    it and the next read pulls it forward, so MAX_IDLE holds afterwards."""
+
+    clock = Clock()
+    handler = _Stable()
+    target = shared_reads.PrebuildTarget(
+        name="counted", handler=handler,
+        specs=(shared_reads.Prebuild("counted", "/api/_test/counted"),))
+    reads = SharedReads(4.0, clock=clock, rules=RULES, overrides={}, prebuild=(target,))
+    reads._app = object()
+    reads._builder = _AliveBuilder()
+    reads._counters["counted"].last_hit = clock.now  # a reader is active
+    state = reads._builder_states["counted"]
+    loop = asyncio.new_event_loop()
+    try:
+        reads.wrote("POST", "/api/_test/w/{x}", 200)
+        assert state.woken is True
+        reads._run_target(state, loop)
+    finally:
+        loop.close()
+    assert state.woken is False
+    assert state.next_at == clock.now + shared_reads.MAX_IDLE
+
+
 def test_a_read_of_an_unwarmed_key_does_not_count_as_a_reader(home):
     """The builder follows reads of the keys it warms. A key it does not warm
     (``state=ended`` and the like) is the request path's own and never takes a

@@ -58,9 +58,12 @@ within :data:`MIN_GAP` and restarts its backoff, so an open dashboard is
 followed at the poll cadence; a read of a key it does not warm is the request
 path's own and does not count. The builder never schedules a build of its own
 while someone is reading: it waits for the next read to pull it forward, so a
-prebuilt answer is served at most as old as the distance between two reads of
-that key -- 5 s for the rail on the 2026-12-02 boot, one poll interval -- and
-never older than the reader's own next poll. A name nothing has
+prebuilt answer is served at most as old as the gap between the read being
+served and the previous read of that same key -- 5 s for the rail on the
+2026-12-02 boot, one poll interval -- not "never older than the next poll":
+after a silence the first read that ends it is served the bytes the last build
+published, which can be as old as that silence (up to :data:`MAX_IDLE`) until
+its own read pulls a fresh build. A name nothing has
 warmed-key-read for :data:`READER_IDLE` seconds is held at :data:`MAX_IDLE`
 whatever its bytes do -- a live rail's bytes change with every session's
 activity, so "the same bytes twice" alone never backed it off.
@@ -708,7 +711,6 @@ class SharedReads:
 
     def _run_target(self, state: _TargetState, loop) -> None:
         """One build of every key of ``state``'s target, then the next gap."""
-        bodies = []
         started = time.monotonic()
         ok = True
         for spec in state.target.specs:
@@ -724,7 +726,6 @@ class SharedReads:
             if body is None:
                 ok = False
                 break
-            bodies.append(body)
         elapsed = time.monotonic() - started
         name = state.target.name
         now = self.clock()
@@ -735,11 +736,15 @@ class SharedReads:
             if ok:
                 if state.woken:
                     # A write woke this build: it is the one that brings the
-                    # store forward for whoever reads next, so it is never
-                    # stretched.
+                    # store forward for whoever reads next. It is never
+                    # stretched for being idle, but it schedules no successor
+                    # of its own either -- ``elapsed + MIN_GAP`` built once
+                    # more for bytes nothing had changed since, once per
+                    # write (claunch-0ephi.14.1). The next write wakes it and
+                    # the next read pulls it forward, so it settles below
+                    # like any other build.
                     state.interval = MIN_GAP
-                    wait = max(MIN_GAP, elapsed + MIN_GAP)
-                elif idle:
+                if idle:
                     # Nobody has read a warmed key of this name within
                     # READER_IDLE: hold the gap at MAX_IDLE. "The same bytes
                     # twice" is not the signal here -- a live rail's bytes
