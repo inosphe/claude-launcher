@@ -12758,6 +12758,9 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
    disabled by the markup, so only the pressed one carries the highlight. */
 .th-ask-btn-pressed { border-color: #d29922; color: #e6edf3; background: #221d10; }
 .th-ask-btn:disabled, .th-ask-withdraw:disabled, .th-ask-nudge-stop:disabled { opacity: 0.55; cursor: default; }
+/* The pressed button is disabled like its siblings, but it must stay readable:
+   the pending state is what tells the user the press went out. */
+.th-ask-btn-pressed:disabled { opacity: 1; }
 .th-ask-btn:not(:disabled):hover, .th-ask-withdraw:not(:disabled):hover, .th-ask-nudge-stop:not(:disabled):hover {
   border-color: #58a6ff; color: #e6edf3;
 }

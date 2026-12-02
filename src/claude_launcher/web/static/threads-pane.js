@@ -2598,13 +2598,15 @@ function ThreadsPaneModule(deps) {
          Both land on the entry as a withdrawal: 취소 drops the question, and
          재논의 drops it and asks the session to rework it with the user --
          which is what the comment box is for, so that button needs one. */
-      const cancel = node("button", "term-btn th-ask-withdraw th-ask-cancel",
+      const cancelPressed = busy && askPressed.get(draftKey) === "cancel";
+      const cancel = node("button", "term-btn th-ask-withdraw th-ask-cancel" + (cancelPressed ? " th-ask-btn-pressed" : ""),
                           pressLabel(draftKey, "cancel", "질문 취소"));
       cancel.type = "button";
       cancel.disabled = busy;
       cancel.title = "이 질문에 답하지 않고 취소합니다. 세션에 취소 사실이 전달됩니다.";
       cancel.addEventListener("click", () => withdrawAsk(t.id, m.seq, "cancel"));
-      const rediscuss = node("button", "term-btn th-ask-withdraw th-ask-rediscuss",
+      const rediscussPressed = busy && askPressed.get(draftKey) === "rediscuss";
+      const rediscuss = node("button", "term-btn th-ask-withdraw th-ask-rediscuss" + (rediscussPressed ? " th-ask-btn-pressed" : ""),
                              pressLabel(draftKey, "rediscuss", "재논의 요청"));
       rediscuss.type = "button";
       rediscuss.disabled = busy || !(askDrafts.get(draftKey) || "").trim();
@@ -2630,6 +2632,10 @@ function ThreadsPaneModule(deps) {
       buttons.append(stop);
     }
     box.append(field, hint, buttons);
+    // The failed press's message, one line under the buttons (the same line the
+    // ask tab and the full page show); the next press clears it.
+    const failed = !busy ? askErrors.get(draftKey) : null;
+    if (failed) box.append(node("small", "th-ask-error", `전송하지 못했습니다: ${failed}`));
     row.append(box);
     return row;
   }
@@ -2825,7 +2831,13 @@ function ThreadsPaneModule(deps) {
     field.rows = 1;
     // `pressKey` is `${thread}:${seq}`: the note box starts from the draft kept
     // for it, so a redraw during or after a press does not empty the box.
-    if (pressKey) field.value = askDrafts.get(pressKey) || "";
+    if (pressKey) {
+      field.value = askDrafts.get(pressKey) || "";
+      // Kept on every keystroke, so a redraw after a press (success or failure)
+      // starts from what was typed (inv-drafts). The full thread page's
+      // onAnswer does not write the draft itself.
+      field.addEventListener("input", () => askDrafts.set(pressKey, field.value));
+    }
     // The button pressed last for this ask, while its press is out.
     const pressedId = busy && pressKey ? askPressed.get(pressKey) : undefined;
     const press = (id, click) => () => {
