@@ -3835,6 +3835,14 @@ def compile_text(text: str, *, source: str = "",
             if f.level == _check.ERROR:
                 raise FrontendError(f"{where}: {f.code}: {f.message}")
             chart.warnings.append(f"{where}: {f.code}: {f.message}")
+    # declaration references ({{inputs.<name>.<field>}}, claunch-az237.34):
+    # the declaration is the source and the sentence is generated here, so a
+    # prompt cannot copy a fact the declaration later changes
+    from . import declrefs as _declrefs
+
+    problems = _declrefs.substitute_chart(chart)
+    if problems:
+        raise FrontendError(f"{file}: {problems[0]}")
     return chart
 
 

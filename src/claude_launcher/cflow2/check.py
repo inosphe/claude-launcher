@@ -21,6 +21,11 @@ Every check reads only the IR. Codes:
 - ``effects-undeclared`` (warning) a task without ``effects`` in a chart
                         that has a ``never_effect`` invariant or a rule
                         ``effect``: the never-effect check cannot see it
+- ``unresolved-decl-ref`` a ``{{inputs.<name>.<field>}}`` reference in a
+                        prompt that the compiler left unsubstituted
+- ``input-prose-drift`` a prompt line that states one declared input's or
+                        param's ``default``/``set_by`` by hand with a value
+                        the declaration does not hold
 
 Collections and triggers (docs/cflow-v2.md 2.7, 2.8; :func:`_collection_checks`):
 
@@ -725,6 +730,73 @@ def _input_checks(chart: ir.Chart) -> List[Finding]:
     return out
 
 
+def _declaration_checks(chart: ir.Chart) -> List[Finding]:
+    """Prompts against the declarations they describe (claunch-az237.34).
+
+    Two findings: ``unresolved-decl-ref`` -- a ``{{...}}`` the compiler did
+    not substitute (a chart built without ``frontend.compile_text``); and
+    ``input-prose-drift`` -- a line that names one declared input/param and
+    states its ``default`` or ``set_by`` by hand with a value the declaration
+    does not hold. The fact is then a second copy, and the copy is what
+    changes when the declaration does (the relation sentence of
+    ``improv-child-spawn-v2``, claunch-7l7z7).
+
+    The prose half compares ASCII value tokens on one line only; a line that
+    names two declarations is ambiguous and left alone. :data:`..declrefs.
+    PROSE_LIMITS` says what it cannot see, and it is appended to each finding
+    so a green run is not read as "no drift can exist".
+    """
+    from . import declrefs
+
+    out: List[Finding] = []
+    for nid, where, text in declrefs.prose_of_chart(chart):
+        for m in declrefs.UNRESOLVED_RE.finditer(text):
+            out.append(Finding(ERROR, "unresolved-decl-ref",
+                               f"{where}: {m.group(0)} was not substituted; write "
+                               f"{{{{inputs.<name>.<field>}}}} or "
+                               f"{{{{params.<name>.<field>}}}} with a declared name "
+                               f"and field (compile through frontend.compile_text "
+                               f"to substitute it)", nid))
+        node = chart.node(nid) if nid else None
+        decls = declrefs.decls_at(chart, node)
+        for lineno, line in enumerate(text.splitlines(), 1):
+            hit = [(kind, name, decl)
+                   for kind in declrefs.KINDS
+                   for name, decl in (decls.get(kind) or {}).items()
+                   if declrefs.mentions(line, name)]
+            if len(hit) != 1:
+                continue
+            kind, name, decl = hit[0]
+            claims = declrefs.claims_in_line(line)
+            if not claims:
+                continue
+            shown = line.strip()
+            if len(shown) > 80:
+                shown = shown[:77] + "..."
+            for field, claimed in claims:
+                if field not in declrefs.FIELDS[kind]:
+                    continue
+                if field == "set_by":
+                    declared = set(decl.get("set_by") or [])
+                    got = {x.strip() for x in claimed.split(",")}
+                    if got != declared:
+                        out.append(Finding(
+                            ERROR, "input-prose-drift",
+                            f"{where} line {lineno}: {kind[:-1]} {name!r} is described as "
+                            f"set_by {sorted(got)}, but its declaration says "
+                            f"{sorted(declared) or 'nobody'} — {shown!r}. "
+                            f"{declrefs.PROSE_LIMITS}", nid))
+                    continue
+                declared_text = declrefs.render(decl, kind, "default")
+                if claimed != declared_text:
+                    out.append(Finding(
+                        ERROR, "input-prose-drift",
+                        f"{where} line {lineno}: {kind[:-1]} {name!r} is described as "
+                        f"defaulting to {claimed!r}, but its declaration has "
+                        f"{declared_text!r} — {shown!r}. {declrefs.PROSE_LIMITS}", nid))
+    return out
+
+
 def _mutex_ident(node: ir.Node) -> Optional[Tuple[str, str]]:
     """``(scope, name)`` of a mutex whose name is fixed text; ``None`` for
     a name that is an expression (``${...}``)."""
@@ -937,6 +1009,7 @@ def check(chart: ir.Chart) -> List[Finding]:
                            "still needs its own max"))
 
     out.extend(_input_checks(chart))
+    out.extend(_declaration_checks(chart))
 
     graph = _build(chart)
     if _path(chart, graph, {END}, set()) is None:

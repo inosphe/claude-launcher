@@ -1706,6 +1706,141 @@ inputs:
   `chart.json` 스냅샷은 시작 때 값 그대로다. 다음 회차(2.1 recur)는 런 상태의
   `data.inputs`를 이어받는다.
 
+#### 프롬프트 안의 선언 참조(`{{...}}`, claunch-az237.34)
+
+같은 사실을 선언과 프롬프트 문장이 각자 적으면, 선언이 바뀌는 날 문장이 낡는다
+(`improv-child-spawn-v2`의 「relation 생략 시 기본값은 stacked」는 `default:
+stacked`를 복사한 것이었고, 그 기본값을 없앤 claunch-7l7z7이 문장을 손으로 고쳐야
+했다). 그래서 선언값이 필요한 자리는 문장에 직접 쓰지 않고 참조로 쓴다.
+
+```
+{{inputs.<이름>.<필드>}}     워크플로의 시작 입력
+{{params.<이름>.<필드>}}     그 작업이 있는 scope의 프로시저 파라미터
+```
+
+- 필드: `inputs`는 `type`, `default`, `required`, `choices`, `set_by`, `label`,
+  `help`, `placeholder`, `group`, `wide`; `params`는 `type`, `default`,
+  `required`, `description`. 값은 그대로의 글로 렌더한다 — 문자열은 적힌 대로,
+  `bool`은 `true`/`false`, 숫자는 숫자, 목록은 쉼표로 이어 붙이고, 선언되지 않은
+  값(`default` 없음)은 `없음`이다.
+- 치환은 컴파일 시점(`frontend.compile_text`)에 한다. 대상은 태스크의 `prompt`·
+  `done_when`, `ask`·`choose`의 `prompt`, 규칙의 `text`다. 치환 뒤 `text_id`는
+  새 문장으로 다시 계산한다.
+- 런타임 값(`${data.inputs.x}`, `${result[...]}`)과 섞이지 않는다. 참조가 읽는
+  것은 **컴파일 시점에 아는 선언값**뿐이다.
+- 선언되지 않은 이름·필드, 그리고 치환되고 남은 `{{...}}`는 컴파일 오류다.
+  컴파일을 지나지 않은 차트에서는 검사가 같은 자리를 `unresolved-decl-ref`로 낸다.
+- 참조로 바꾸지 않은 산문은 검사 `input-prose-drift`가 같은 줄에서 본다: 한 줄이
+  선언 이름 하나를 부르고 `기본값은 X`·`생략하면 X`·`set_by ...`로 선언과 다른
+  ASCII 값을 적으면 오류다. 이 검사가 잡지 못하는 것은 한국어 서술로 적은 값,
+  줄이 바뀐 문장, 참조로 바꾸지 않고 남긴 산문이다 — 초록은 「드리프트가 없다」가
+  아니라 「같은 줄의 ASCII 값이 어긋나지 않았다」로 읽어야 한다.
+
+#### 정의별 시작 입력 선언 (yaml에서 생성)
+
+정의 파일의 `inputs:` 선언을 yaml에서 그대로 옮긴 표다(claunch-az237.34). 고칠 때는
+yaml을 고치고 `uv run --no-sync python tools/sync_input_docs.py`를 돌린다 — 표를
+손으로 고치면 `tools/sync_input_docs.py --check`가 드리프트로 잡는다(`tools/
+sync_project_layer.py`가 쓰는 방식과 같다). 생성기는 이 표 블록만 다시 쓰며 문서의
+다른 절은 건드리지 않는다.
+
+<!-- begin: generated input declarations (tools/sync_input_docs.py) -->
+#### 정의별 시작 입력 선언 (yaml에서 생성)
+
+| 정의 | 입력 | type | required | default | set_by |
+|---|---|---|---|---|---|
+| gds-job-v2 | idle_seconds | int |  | 600 | - |
+| gds-job-v2 | deadline_seconds | int |  | 8100 | - |
+| gds-job-v2 | finish_idle_seconds | int |  | 60 | - |
+| gds-operator-v2 | operator | string | true | - | - |
+| gds-operator-v2 | gds6_url | string |  | `http://localhost:8888` | - |
+| improv-coordinator-picker-v2 | goal | text |  | "" | - |
+| improv-coordinator-picker-v2 | issue | string |  | "" | agent |
+| improv-coordinator-picker-v2 | board | string |  | "" | agent |
+| improv-coordinator-picker-v2 | scope | list |  | - | - |
+| improv-coordinator-picker-v2 | invariants | invariants |  | - | - |
+| improv-coordinator-picker-v2 | acceptance | acceptance |  | - | - |
+| improv-coordinator-v2 | goal | text |  | "" | - |
+| improv-coordinator-v2 | issue | string |  | "" | agent |
+| improv-coordinator-v2 | scope | list |  | - | - |
+| improv-coordinator-v2 | invariants | invariants |  | - | - |
+| improv-coordinator-v2 | acceptance | acceptance |  | - | - |
+| improv-leader-v2 | restart_live | bool |  | true | - |
+| improv-leader-v2 | remote_sync | enum: False, pr, all |  | `pr` | user |
+| improv-leader-v2 | emergency_merge | bool |  | false | user |
+| improv-leader-v2 | use_preview_test | bool |  | true | user |
+| improv-retrospection-v2 | since | string |  | `7d` | - |
+| improv-retrospection-v2 | until | string |  | "" | - |
+| improv-retrospection-v2 | workflow | string |  | `improv-worker-v2` | - |
+| improv-retrospection-v2 | workspace | string |  | "" | - |
+| improv-retrospection-v2 | max_round_minutes | int |  | 480 | - |
+| improv-worker-v2 | goal | text |  | "" | - |
+| improv-worker-v2 | issue | string |  | "" | agent |
+| improv-worker-v2 | start_at | enum: full, landing |  | `full` | - |
+| improv-worker-v2 | round_mode | enum: auto, coding, design, investigation |  | `auto` | user |
+| improv-worker-v2 | scope | list |  | - | - |
+| improv-worker-v2 | invariants | invariants |  | - | - |
+| improv-worker-v2 | acceptance | acceptance |  | - | - |
+| improv-worker-v2 | max_rounds | int |  | - | user |
+| improv-worker-v2 | require_coding_approval | bool |  | false | user |
+| improv-worker-v2 | require_merge_approval | bool |  | false | user |
+| improv-worker-v2 | allow_work_on_main | bool |  | false | user |
+| improv-worker-v2 | require_plan_closure | bool |  | false | user |
+| improv-worker-v2 | force_pr | bool |  | - | - |
+| improv-worker-v2 | force_no_pr | bool |  | - | - |
+| improv-worker-v2 | auto_merge | bool |  | true | user |
+| improv-worker-v2 | relation | enum: stacked, independent |  | - | user, agent |
+| improv-worker-v2 | reviewer_route | string |  | "" | user |
+| improv-worker-v2 | initial_reviewer | bool |  | false | user |
+| improv-worker-v2 | session_routing | bool |  | false | user |
+| improv-worker-v2 | parallel_fork | bool |  | false | user |
+| improv-worker-v2 | delegate_route | string |  | "" | user |
+| improv-worker-v2 | simulation | enum: off, advisory, required |  | `off` | user |
+| improv-worker-v2 | knowledge_recall | bool |  | false | user |
+| improv-worker-v2 | knowledge_record | bool |  | true | user |
+| improv-worker-v2 | glossary_draft | bool |  | true | user |
+| improv-worker-v2 | retrospection_auto_record | bool |  | true | user |
+| improv-worker-v2 | pending_max | int |  | 3 | user |
+| local-sync-v2 | request_id | string | true | - | - |
+| local-sync-v2 | epoch | string | true | - | - |
+| milestone-host-v2 | scheduler | string | true | - | - |
+| milestone-host-v2 | host | string | true | - | - |
+| milestone-host-v2 | repo | string | true | - | - |
+| milestone-host-v2 | workspace | string |  | "" | - |
+| milestone-host-v2 | workers | int |  | 1 | user |
+| milestone-request-v2 | spec | string | true | - | - |
+| milestone-request-v2 | deadline_hours | int |  | 48 | user |
+| milestone-scheduler-v2 | spec | string | true | - | - |
+| milestone-scheduler-v2 | concurrency | int |  | 1 | user |
+| milestone-scheduler-v2 | fail_limit | int |  | 3 | user |
+| milestone-scheduler-v2 | hosts | string |  | "" | - |
+| milestone-scheduler-v2 | worktree | string |  | "" | - |
+| milestone-worker-v2 | issue | string |  | "" | agent |
+| milestone-worker-v2 | spec | string |  | "" | agent |
+| oneshot-job-v2 | delegation | string |  | "" | - |
+| oneshot-job-v2 | delegation_scope | string |  | "" | - |
+| oneshot-job-v2 | delegation_cwd | string |  | "" | - |
+| operator-v2 | operator | string | true | - | - |
+| perf-monitor-v2 | focus | text |  | "" | - |
+| perf-monitor-v2 | seconds | int |  | 60 | - |
+| perf-monitor-v2 | rate | int |  | 100 | - |
+| perf-monitor-v2 | warmup_seconds | int |  | 900 | - |
+| perf-monitor-v2 | probe_path | string |  | `/api/sessions` | - |
+| relay-demo-v2 | issue | string | true | - | - |
+| relay-demo-v2 | demo_dir | string | true | - | - |
+| relay-demo-v2 | tunnel_name | string |  | "" | - |
+| reposync-merge-push-v2 | assignment | text | true | - | - |
+| review-request-v2 | issue | string |  | "" | - |
+| review-request-v2 | reviewer_route | string |  | "" | - |
+| sample-v2 | reviewer_note | text |  | "" | - |
+| stack-v2 | issue | string | true | - | - |
+| stack-v2 | base | string | true | - | - |
+| stack-v2 | remote | string |  | - | - |
+| stack-v2 | repo | string |  | - | - |
+| sweep-job-v2 | job | string | true | - | - |
+| sweep-job-v2 | database | string |  | "" | - |
+<!-- end: generated input declarations -->
+
 #### 회차 리셋과 잠금(`round_reset`·`lock`, claunch-5h24e.1)
 
 입력 값이 런의 진행에 따라 바뀌거나 다른 입력에 묶여야 할 때 쓰는 두 키다.

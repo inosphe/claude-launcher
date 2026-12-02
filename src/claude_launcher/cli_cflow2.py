@@ -228,6 +228,10 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         print(str(f))
     if not findings:
         print("checks: no findings")
+    if ((chart.meta or {}).get("inputs") or chart.params):
+        from .cflow2 import declrefs as declrefs_mod
+
+        print(f"note: {declrefs_mod.PROSE_LIMITS}")
     _print_input_deps(chart)
     caps = _caps_for(args.profile, args.harness)
     for w in getattr(caps, "warnings", []) or []:
