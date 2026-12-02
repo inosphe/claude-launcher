@@ -270,6 +270,20 @@ def fresh_rail(monkeypatch):
     across calls on purpose (one walk per repository per refs state)."""
     monkeypatch.setattr(session_commits, "_rail_dirs", {})
     monkeypatch.setattr(session_commits, "_rail_snaps", {})
+    # A merged PR's commits are kept past the build as well (claunch-c82uc).
+    monkeypatch.setattr(session_commits, "_merged_members", {})
+
+
+@pytest.fixture
+def bypassed(monkeypatch):
+    """Read past the snapshot's own PR frame, so the walk is what answers.
+
+    ``_snapshot`` keeps each PR's commits for its lifetime, so a second
+    ``rail`` call in one process is answered without reaching
+    :func:`_pr_commits_walk` at all. These tests are about the walk, so they
+    hand ``_owners`` ``None`` the way a build does outside the session list.
+    """
+    monkeypatch.setattr(session_commits, "_members_of", lambda common: None)
 
 
 @pytest.fixture
@@ -1128,6 +1142,127 @@ def test_a_moved_ref_re_marks_only_when_the_stamp_moved(repo, fresh_kept, monkey
     assert _row_states(batch["s1"]) == [(sha, "merged")]
     assert batch["s1"]["stamp"] != record["stamp"]
     assert session_commits.settle_batch([("s1", batch["s1"])]) == {}
+
+
+def _merged_pr_repo(repo):
+    """A repository whose recorded PR is merged with ``--no-ff``.
+
+    The merge is what makes the walk settled: the head's commits are all on
+    the base, and the set the merge brought in cannot change again.
+    """
+    commit(repo, "chore: base")
+    git("checkout", "-qb", "s1-feature", cwd=repo)
+    commit(repo, "feat: a", session="s1")
+    mine = _full_sha(repo)
+    git("checkout", "-q", "master", cwd=repo)
+    git("merge", "-q", "--no-ff", "-m", "Merge s1", "s1-feature", cwd=repo)
+    return mine
+
+
+def _pr_walks(monkeypatch):
+    """Every ``(_owners``) walk the module starts, by its first ``rev-list``."""
+    calls = []
+    real = session_commits._pr_commits_walk
+
+    def counting(cwd, refs, heads, bases):
+        calls.append((tuple(heads), tuple(bases)))
+        return real(cwd, refs, heads, bases)
+
+    monkeypatch.setattr(session_commits, "_pr_commits_walk", counting)
+    return calls
+
+
+def test_a_merged_pr_is_walked_once_for_the_process(repo, fresh_rail, bypassed, monkeypatch):
+    """claunch-c82uc: 89 % of a build's PR walks are of a head already on its
+    base, and the answer is fixed by the (ref, sha) pair the key holds -- but
+    ``end_poll`` dropped it and the next build paid the three ``rev-list``
+    calls again. Two builds, one walk."""
+    _merged_pr_repo(repo)
+    prs = [{"number": 7, "branch": "s1-feature", "base": "master"}]
+    walks = _pr_walks(monkeypatch)
+    for _ in range(2):
+        session_commits.begin_poll()
+        try:
+            found = session_commits.rail(str(repo), "s1", prs)
+        finally:
+            session_commits.end_poll()
+    assert len(walks) == 1
+    assert [c["pr"] for c in found["commits"]] == [7]
+
+
+def test_an_open_pr_is_walked_again_in_the_next_build(repo, fresh_rail, monkeypatch):
+    """An open PR's head moves, so its answer is only good for the build that
+    read it: outside a build each caller still reads for itself, and two
+    builds walk it once each."""
+    commit(repo, "chore: base")
+    git("checkout", "-qb", "s1-feature", cwd=repo)
+    commit(repo, "feat: a", session="s1")
+    prs = [{"number": 7, "branch": "s1-feature", "base": "master"}]
+    common = session_commits._common_dir(str(repo))
+    refs = session_commits._refs(common)
+    walks = _pr_walks(monkeypatch)
+    # Outside a build ``members`` is None and nothing is kept: two reads.
+    session_commits._owners(common, refs, prs, set())
+    session_commits._owners(common, refs, prs, set())
+    assert len(walks) == 2
+    assert session_commits._merged_members == {}
+    # Inside one build the repository shares it, and the next build walks again.
+    walks.clear()
+    for _ in range(2):
+        session_commits.begin_poll()
+        try:
+            session_commits._owners(common, refs, prs, set(),
+                                    members=session_commits._members_of(common))
+        finally:
+            session_commits.end_poll()
+    assert len(walks) == 2
+    assert session_commits._merged_members == {}
+
+
+def test_a_stored_merged_walk_gives_what_the_uncached_walk_gives(repo, fresh_rail, bypassed):
+    """The kept answer is an answer, not an approximation: the same PR read
+    with the store cold and warm carries the same commits."""
+    mine = _merged_pr_repo(repo)
+    common = session_commits._common_dir(str(repo))
+    refs = session_commits._refs(common)
+    heads, bases = session_commits._pr_refs(refs, "s1-feature", "master")
+    fresh = session_commits._pr_commits_walk(
+        common, refs, heads, bases)
+    session_commits.begin_poll()
+    try:
+        session_commits._owners(common, refs, [{"number": 7,
+                                                "branch": "s1-feature",
+                                                "base": "master"}], {mine})
+        warm = session_commits._merged_members
+    finally:
+        session_commits.end_poll()
+    key = (tuple((r, refs[r]) for r in heads if r in refs),
+           tuple((r, refs[r]) for r in bases if r in refs))
+    assert fresh == (frozenset([mine]), True)
+    assert warm[key] == fresh[0]
+
+
+def test_the_merged_store_is_bounded(repo, fresh_rail, bypassed, monkeypatch):
+    """``MAX_ROWS`` bounds rows, not this table. At the cap an entry is
+    dropped rather than the table growing, and a dropped entry costs one walk
+    and answers the same."""
+    mine = _merged_pr_repo(repo)
+    common = session_commits._common_dir(str(repo))
+    refs = session_commits._refs(common)
+    heads, bases = session_commits._pr_refs(refs, "s1-feature", "master")
+    key = (tuple((r, refs[r]) for r in heads if r in refs),
+           tuple((r, refs[r]) for r in bases if r in refs))
+    prs = [{"number": 7, "branch": "s1-feature", "base": "master"}]
+
+    monkeypatch.setattr(session_commits, "_MERGED_MEMBERS_MAX", 1)
+    # Take the one slot with another PR, as a long-lived daemon would have.
+    session_commits._merged_members[("other",)] = frozenset()
+    session_commits._owners(common, refs, prs, {mine})
+    assert session_commits._merged_members == {key: frozenset([mine])}
+    # Cleared by the next overflow, the same PR is walked and answers the same.
+    session_commits._merged_members.clear()
+    assert session_commits._owners(common, refs, prs, {mine})[mine] == (1, 7)
+    assert session_commits._merged_members[key] == frozenset([mine])
 
 
 def test_prime_rails_settles_the_page_before_the_rows(repo, fresh_kept, monkeypatch):
