@@ -84,6 +84,25 @@ const STANCE_LEVELS = [
   {id: "standard", label: "표준"},
   {id: "aggressive", label: "적극"},
 ];
+/* What each level makes the session do, per axis: a one-line summary of the
+   worker rule plan-stance. Standard is the procedure as it already was. */
+const STANCE_HELP = {
+  risk: {
+    conservative: "구현 중 plan에 없던 갈림을 만나면 갈림마다 기본안 없는 결정으로 올리고, 그 아래 단계만 멈춥니다.",
+    standard: "현행 절차입니다. 사용자가 정할 갈래만 결정으로 두고, 분명한 권장안은 기본안으로 씁니다.",
+    aggressive: "방식 갈림은 권장안을 스스로 택해 진행하고 택한 안과 배제한 안을 남깁니다. 결정은 범위 변경·불변식 충돌·되돌릴 수 없는 영향에만 올립니다.",
+  },
+  exploration: {
+    conservative: "바꿀 파일과 그것을 직접 검증하는 테스트만 읽습니다. 시그니처·계약을 바꿀 때만 호출자와 다른 모듈을 읽습니다.",
+    standard: "현행 절차입니다. 이슈와 관련 코드를 읽어 바꿀 파일, 접근 방법, 검증 방법을 정합니다.",
+    aggressive: "호출자·관련 모듈·기존 테스트를 읽고 관련 테스트를 실행해 결과를 계획에 싣습니다. 검증하는 테스트가 없으면 현재 동작을 고정하는 테스트를 먼저 추가합니다.",
+  },
+  refactor: {
+    conservative: "목표에 필요한 줄만 바꿉니다. 발견한 정리 후보는 이슈로 넘깁니다.",
+    standard: "현행 절차입니다. 목표에 직접 필요한 구조 변경만 하고 범위 밖 정리는 이슈로 넘깁니다.",
+    aggressive: "같은 모듈 또는 호출 경로의 정리는 범위 밖이어도 같은 회차에서 합니다. 동작 불변 변경은 별도 단계·별도 커밋으로 냅니다. 관계없는 코드는 이슈로 넘깁니다.",
+  },
+};
 const STANCE_BY = {session: "세션 제안", user: "사용자 변경"};
 const PLAN_VIA = {spawn: "자식 세션", same: "같은 이슈", issue: "하위 이슈"};
 
@@ -546,10 +565,14 @@ function makePlanPane({root, session, request, onChange, nested}) {
             on ? `「${lv.label}」을 확정해 세션에 전달했습니다` : `「${lv.label}」로 바꿔 세션에 전달했습니다`,
             `${base}/stance/${encodeURIComponent(axis.id)}`), on ? "plan-level-on" : null, `level:${axis.id}:${lv.id}`);
       if (on) b.setAttribute("aria-pressed", "true");
-      if (on && !readOnly) b.setAttribute("title", item.by === "user" ? "지금 수준입니다 (사용자 변경)" : "지금 수준입니다 — 다시 누르면 확정합니다");
+      const help = (STANCE_HELP[axis.id] || {})[lv.id] || "";
+      b.setAttribute("title", on && !readOnly
+        ? `${help} (지금 수준입니다 — ${item.by === "user" ? "사용자 변경" : "다시 누르면 확정합니다"})` : help);
       row.append(b);
     }
     li.append(row);
+    const cur = (STANCE_HELP[axis.id] || {})[item.level];
+    if (cur) li.append(node("p", cur, "plan-detail plan-stance-help"));
     if (item.note) li.append(node("p", `내 메모: ${item.note}`, "plan-result"));
     if (item.previous && item.by === "session") li.append(node("p", "세션이 수준을 다시 제안했습니다.", "plan-stale"));
     if (told[`stance:${axis.id}`]) li.append(node("p", told[`stance:${axis.id}`], "plan-told"));

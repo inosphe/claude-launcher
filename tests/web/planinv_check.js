@@ -167,6 +167,21 @@ async function settle() { for (let i = 0; i < 10; i++) await new Promise(resolve
   assert.deepStrictEqual(chips(stanceItems[1]), ['사용자 변경']);
   assert(text(stanceItems[0]).includes('리스크 감수') && text(stanceItems[1]).includes('기존 설계 탐색·테스트 깊이')
          && text(stanceItems[2]).includes('리팩토링 범위'));
+  // what each level does: a title on all nine buttons, and the level in force
+  // is spelled out under its row (claunch-sq0g4.2 rework)
+  const titles = new Set();
+  for (const axis of ['risk', 'exploration', 'refactor']) {
+    for (const lv of ['conservative', 'standard', 'aggressive']) {
+      const tt = byKey(host, `level:${axis}:${lv}`).getAttribute('title') || '';
+      assert(tt.length > 20, `${axis}/${lv} has a description`);
+      titles.add(tt.replace(/ \(지금 수준입니다.*$/, ''));
+    }
+  }
+  assert.strictEqual(titles.size, 9, 'the nine descriptions differ');
+  assert(byKey(host, 'level:risk:standard').getAttribute('title').startsWith('현행 절차입니다.'));
+  const helps = elements(host).filter(n => (n.className || '').includes('plan-stance-help'));
+  assert.strictEqual(helps.length, 3, 'one line per axis for the level in force');
+  assert(text(stanceItems[1]).includes('호출자·관련 모듈·기존 테스트를 읽고'), 'aggressive exploration is explained');
   assert.strictEqual(byKey(host, 'level:risk:standard').getAttribute('aria-pressed'), 'true');
   assert.strictEqual(byKey(host, 'level:risk:aggressive').getAttribute('aria-pressed'), null);
 

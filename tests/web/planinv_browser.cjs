@@ -57,6 +57,7 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</st
       const refresh = () => {
         const held = window.plan.invariants.filter((n) => n.state === "pending" || n.state === "revision_requested");
         window.plan.summary.waiting = held.length;
+        window.plan.summary.closable = held.length === 0;
         window.plan.summary.blockers = held.map((n) => ({ id: n.id, kind: "invariant", title: n.title,
           why: n.state === "pending" ? "judgment needed" : "revision requested", who: "user" }));
       };
