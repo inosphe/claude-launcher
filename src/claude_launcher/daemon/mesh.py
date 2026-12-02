@@ -1103,6 +1103,134 @@ class _Roster(dict):
         return super().__ior__(other)
 
 
+class _ShadowRev:
+    """A process-wide count of the roster changes ``_Roster.epoch`` misses.
+
+    ``/api/shadows`` builds its rows from every roster row's roles, each
+    mesh's link keys, its project and its peer rank. The roster epoch counts
+    dict membership and :attr:`Member.session` only: a member's roles are
+    assigned straight onto the attribute (:meth:`MeshManager.set_member_roles`),
+    link maps and peer lists are plain containers edited in place, and
+    ``project``/``origin``/``me`` are plain attributes — so rows cached under
+    the epoch alone would answer a stale role or link (claunch-dcdhi.1).
+    Every one of those writes bumps :attr:`rev`, and the rows are keyed by
+    ``(epoch, rev)`` (:meth:`MeshManager.shadow_version`).
+
+    Like the epoch it is shared by every manager in the process: a change
+    anywhere costs one rebuild and never a stale answer.
+    """
+
+    rev: int = 0
+
+    @classmethod
+    def bump(cls) -> None:
+        cls.rev += 1
+
+
+class _LinkMap(dict):
+    """``Mesh.links``: a mutation bumps :class:`_ShadowRev`.
+
+    A shadow row says whether this daemon holds a live link to a machine, so
+    adding or dropping one has to invalidate the cached rows. Flipping the
+    per-link ``enabled`` flag changes ``Mesh.linked`` without touching the
+    key set, and the cut path (:meth:`MeshManager._mark_edge`) bumps
+    :class:`_ShadowRev` for it.
+    """
+
+    def __setitem__(self, key, value) -> None:
+        super().__setitem__(key, value)
+        _ShadowRev.bump()
+
+    def __delitem__(self, key) -> None:
+        super().__delitem__(key)
+        _ShadowRev.bump()
+
+    def pop(self, *args):
+        out = super().pop(*args)
+        _ShadowRev.bump()
+        return out
+
+    def popitem(self):
+        out = super().popitem()
+        _ShadowRev.bump()
+        return out
+
+    def clear(self) -> None:
+        super().clear()
+        _ShadowRev.bump()
+
+    def update(self, *args, **kwargs) -> None:
+        super().update(*args, **kwargs)
+        _ShadowRev.bump()
+
+    def setdefault(self, key, default=None):
+        out = super().setdefault(key, default)
+        _ShadowRev.bump()
+        return out
+
+    def __ior__(self, other):
+        out = super().__ior__(other)
+        _ShadowRev.bump()
+        return out
+
+
+class _Peers(list):
+    """``Mesh.peers``: an in-place edit bumps :class:`_ShadowRev`.
+
+    ``peers[0]`` is the authority the shadow rows rank against, so a
+    handover or a join that edits the list in place has to invalidate them.
+    """
+
+    def _bump(self) -> None:
+        _ShadowRev.bump()
+
+    def append(self, item) -> None:
+        super().append(item)
+        self._bump()
+
+    def insert(self, index, item) -> None:
+        super().insert(index, item)
+        self._bump()
+
+    def remove(self, item) -> None:
+        super().remove(item)
+        self._bump()
+
+    def pop(self, *args):
+        out = super().pop(*args)
+        self._bump()
+        return out
+
+    def extend(self, items) -> None:
+        super().extend(items)
+        self._bump()
+
+    def __setitem__(self, key, value) -> None:
+        super().__setitem__(key, value)
+        self._bump()
+
+    def __delitem__(self, key) -> None:
+        super().__delitem__(key)
+        self._bump()
+
+    def __iadd__(self, other):
+        out = super().__iadd__(other)
+        self._bump()
+        return out
+
+    def clear(self) -> None:
+        super().clear()
+        self._bump()
+
+    def sort(self, *args, **kwargs) -> None:
+        super().sort(*args, **kwargs)
+        self._bump()
+
+    def reverse(self) -> None:
+        super().reverse()
+        self._bump()
+
+
 class Member:
     @property
     def session(self) -> str:
@@ -1113,6 +1241,42 @@ class Member:
         # The session index keys rows by this value (claunch-rdhhq).
         self._session = value
         _Roster.bump()
+
+    @property
+    def role(self) -> str:
+        return self._role
+
+    @role.setter
+    def role(self, value: str) -> None:
+        # The shadow rows carry the role, and set_member_roles assigns it
+        # straight onto the member: the roster epoch does not see this write
+        # (claunch-dcdhi.1).
+        if getattr(self, "_role", None) != value:
+            _ShadowRev.bump()
+        self._role = value
+
+    @property
+    def subroles(self) -> List[str]:
+        return self._subroles
+
+    @subroles.setter
+    def subroles(self, value) -> None:
+        value = list(value)
+        if list(getattr(self, "_subroles", ())) != value:
+            _ShadowRev.bump()
+        self._subroles = value
+
+    @property
+    def machine(self) -> str:
+        return self._machine
+
+    @machine.setter
+    def machine(self, value: str) -> None:
+        # Which daemon hosts the row is part of every shadow row, and
+        # federation stamps it onto a live member.
+        if getattr(self, "_machine", None) != value:
+            _ShadowRev.bump()
+        self._machine = value
 
     def __init__(
         self,
@@ -1347,6 +1511,63 @@ class Mesh:
     def members(self, value) -> None:
         self._members = _Roster(value)
         _Roster.bump()
+
+    @property
+    def project(self) -> str:
+        return self._project
+
+    @project.setter
+    def project(self, value: str) -> None:
+        # The shadow rows carry the project the mesh is filed under.
+        if getattr(self, "_project", None) != value:
+            _ShadowRev.bump()
+        self._project = value
+
+    @property
+    def origin(self) -> str:
+        return self._origin
+
+    @origin.setter
+    def origin(self, value: str) -> None:
+        # ``name@origin`` is how a shadow row spells the mesh.
+        if getattr(self, "_origin", None) != value:
+            _ShadowRev.bump()
+        self._origin = value
+
+    @property
+    def me(self) -> str:
+        return self._me
+
+    @me.setter
+    def me(self, value: str) -> None:
+        # Whether a row is ours depends on this daemon's relay name.
+        if getattr(self, "_me", None) != value:
+            _ShadowRev.bump()
+        self._me = value
+
+    @property
+    def peers(self) -> List[str]:
+        return self._peers
+
+    @peers.setter
+    def peers(self, value) -> None:
+        # ``peers[0]`` is the authority the rows rank against; the list is
+        # edited in place elsewhere, so it is a :class:`_Peers`.
+        fresh = _Peers(value)
+        if list(getattr(self, "_peers", ())) != list(fresh):
+            _ShadowRev.bump()
+        self._peers = fresh
+
+    @property
+    def links(self) -> Dict[str, dict]:
+        return self._links
+
+    @links.setter
+    def links(self, value) -> None:
+        fresh = _LinkMap(value or {})
+        if set(getattr(self, "_links", ())) != set(fresh):
+            _ShadowRev.bump()
+        self._links = fresh
 
     def __init__(
         self, name: str, *, created_at: str = "", me: str = "", project: str = "",
@@ -6860,6 +7081,11 @@ class MeshManager:
         mesh.edges[key] = bool(enabled)
         other = b if a == mesh.me else (a if b == mesh.me else "")
         if other and other in mesh.links:
+            # The flag does not change the key set (which is what bumps
+            # _LinkMap), so the shadow rows — whose "linked" follows the
+            # live credential — are invalidated here (claunch-dcdhi.1).
+            if mesh.links[other].get("enabled", True) != bool(enabled):
+                _ShadowRev.bump()
             mesh.links[other]["enabled"] = bool(enabled)
 
     def peer_link_accept(
@@ -9994,6 +10220,19 @@ class MeshManager:
             return ""
         return member.machine or mesh.authority
 
+    def shadow_version(self) -> tuple:
+        """The number :class:`daemon.shadow.Directory` caches its rows under.
+
+        ``(roster epoch, structural rev)``: the epoch counts members and
+        meshes moving in and out (and ``Member.session``), the rev counts
+        everything else a row is built from — a member's roles, the live
+        link keys, the mesh's project, its address and its peer rank
+        (:class:`_ShadowRev`). Two calls with no such write between them
+        answer the same tuple, so a repeated poll can serve its last rows
+        without copying a single roster (claunch-dcdhi.1).
+        """
+        return (_Roster.epoch, _ShadowRev.rev)
+
     def shadow_snapshot(self) -> tuple:
         """The rosters as plain tuples, read on the loop; see ``shadow_rows``.
 
@@ -10022,7 +10261,13 @@ class MeshManager:
                 mesh.project or projects.DEFAULT,
                 mesh.me,
                 mesh.authority,
-                frozenset(mesh.links),
+                # A link the operator cut is nobody to ask, so it is not a
+                # "linked" row (claunch-dcdhi.1): the snapshot settles that
+                # here, on the loop, exactly like the credential read.
+                frozenset(
+                    other for other, link in mesh.links.items()
+                    if link.get("enabled", True)
+                ),
                 tuple(
                     (m.handle, m.session, m.machine, m.role, tuple(m.subroles))
                     for m in mesh.members.values()

@@ -518,6 +518,154 @@ def test_a_snapshot_does_not_follow_a_later_roster_change(home, tmp_path):
     asyncio.run(run())
 
 
+def test_shadow_version_tracks_roles_links_filing_and_rank(home, tmp_path):
+    """B6b: every axis a row is built from moves the cache version.
+
+    ``_Roster.epoch`` sees roster membership and ``Member.session`` only;
+    a member's roles are assigned straight onto the attribute, a link is
+    cut on the credential, the project is re-filed and the authority is a
+    rank in ``peers`` — each must move ``shadow_version`` and answer new
+    rows (claunch-dcdhi.1).
+    """
+    _register_py_harness()
+    calls = []
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        mesh = mm_a.get("m")
+        start = mm_a.shadow_version()
+        assert mm_a.shadow_version() == start  # steady while nothing moves
+
+        mm_a.set_member_roles("m", "bob", add=["merger"])
+        after_role = mm_a.shadow_version()
+        assert after_role != start
+        roles = mm_a.shadow_targets()[0]["meshes"][0]["roles"]
+        assert "merger" in roles
+
+        mesh.project = "p1"
+        after_project = mm_a.shadow_version()
+        assert after_project != after_role
+        assert mm_a.shadow_targets()[0]["meshes"][0]["project"] == "p1"
+
+        # A cut link is nobody to ask: the row stops saying "linked".
+        mm_a._mark_edge(mesh, "pcA", "pcB", False)
+        after_cut = mm_a.shadow_version()
+        assert after_cut != after_project
+        assert mm_a.shadow_targets()[0]["meshes"][0]["linked"] is False
+
+        mm_a._mark_edge(mesh, "pcA", "pcB", True)
+        after_restore = mm_a.shadow_version()
+        assert after_restore != after_cut
+        assert mm_a.shadow_targets()[0]["meshes"][0]["linked"] is True
+
+        # A rank list edited in place moves the authority the rows rank by.
+        mesh.peers.append("pcB")
+        after_rank = mm_a.shadow_version()
+        assert after_rank != after_restore
+        mesh.peers.remove("pcB")
+        assert mm_a.shadow_version() != after_rank
+
+        await mm_a.shutdown()
+        await mm_b.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_reassigning_the_link_map_or_the_peers_moves_the_version(home, tmp_path):
+    """B6b: the setters move the version too, not only in-place edits.
+
+    Production reassigns ``Mesh.links`` and ``Mesh.peers`` when a mesh is
+    loaded from disk (``_migrate_v2``); the in-place test above cannot see
+    that path, so a future caller that reassigns at runtime would silently
+    keep stale rows (claunch-dcdhi.1, review by s7458).
+    """
+    _register_py_harness()
+    calls = []
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        mesh = mm_a.get("m")
+
+        before = mm_a.shadow_version()
+        mesh.links = dict(mesh.links)  # an equal reassignment is not a change
+        assert mm_a.shadow_version() == before
+        mesh.links = {**dict(mesh.links), "pcC": {"token_in": "", "token_out": "",
+                                                  "enabled": True}}
+        after_links = mm_a.shadow_version()
+        assert after_links != before
+        assert mm_a.shadow_targets()[0]["meshes"][0]["linked"] is True
+
+        mesh.peers = list(mesh.peers)  # an equal reassignment is not a change
+        assert mm_a.shadow_version() == after_links
+        mesh.peers = [*mesh.peers, "pcC"]
+        after_peers = mm_a.shadow_version()
+        assert after_peers != after_links
+        mm_a.shadow_targets()  # the fresh rows still assemble after the swap
+
+        await mm_a.shutdown()
+        await mm_b.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_the_directory_serves_its_rows_until_the_version_moves(
+    home, tmp_path, monkeypatch
+):
+    """B6c: a repeated poll copies no roster; a change rebuilds once.
+
+    ``/api/shadows`` polls at the rail's cadence, and every poll used to
+    copy the whole roster on the loop and re-group it on a worker
+    (claunch-dcdhi.1). The rows are kept under ``shadow_version`` — a poll
+    with nothing changed answers the last rows, and a role or filing change
+    answers rebuilt ones.
+    """
+    _register_py_harness()
+    calls = []
+    built = []
+    real_rows = mesh_mod.shadow_rows
+
+    def counting_rows(snapshot):
+        built.append(1)
+        return real_rows(snapshot)
+
+    async def no_cards(self, mesh, host):
+        return {"cards": {}}
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        monkeypatch.setattr(mesh_mod, "shadow_rows", counting_rows)
+        monkeypatch.setattr(shadow.Directory, "_cards", no_cards)
+        try:
+            directory = shadow.Directory(mm_a)
+            first = await directory.list()
+            second = await directory.list()
+            assert len(built) == 1
+            assert [r["session"] for r in second] == ["sb"]
+            assert second == first  # same answer, but from the cache
+
+            mm_a.get("m").project = "p1"
+            third = await directory.list()
+            assert len(built) == 2
+            assert third[0]["meshes"][0]["project"] == "p1"
+
+            mm_a.set_member_roles("m", "bob", add=["merger"])
+            fourth = await directory.list()
+            assert len(built) == 3
+            assert "merger" in fourth[0]["meshes"][0]["roles"]
+        finally:
+            monkeypatch.setattr(mesh_mod, "shadow_rows", real_rows)
+        await mm_a.shutdown()
+        await mm_b.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 def test_directory_list_assembles_its_rows_off_the_loop(home, tmp_path, monkeypatch):
     """B7: the grouping/sort runs on a worker, only the copy on the loop.
 
