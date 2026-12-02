@@ -6339,6 +6339,33 @@ claunch window refs --clean            # dry run: what would be deleted
 claunch window refs --clean --apply    # delete the orphans
 ```
 
+### Stopping a lease that is stuck
+
+A worker reports progress when it moves (fetch, checkout, setup, testing,
+reporting), and every report and heartbeat extends its lease, so a run that
+keeps heartbeating but makes no progress never lapses. A person stops one
+lease without revoking the whole worker (which stops its other runs and asks
+for approval again):
+
+```
+claunch window pool leases                       # what runs now: phase, worker, age, last progress
+claunch window pool lease <id> return            # back to the window queue; this worker is kept off it
+claunch window pool lease <id> skip              # back to the queue, one attempt counted
+claunch window pool lease <id> reject            # run it here instead
+claunch window pool job <id> skip                # a job no worker took yet: run it here
+```
+
+The same three buttons sit on each running lease in the Window page's pool
+section, with a confirm dialog and the last-progress age next to them; a
+waiting job has `Run here`. They are a person's: the daemon refuses them from
+a managed session (`403 agent_refused`), like the worker's own approve/revoke.
+The worker learns from its next report — the lease answers `410 lease_gone` and
+the heartbeat lists it under `cancel` — and ends the run without sending a
+result. A baseline run's skip or reject marks that platform's baseline failed;
+a return asks for the baseline again. Who did it, when and why is kept on the
+lease (`audit`) and listed by `claunch window pool leases --json`. Docs:
+`docs/test-worker-pool.md` 4.5a and 10.7.
+
 ### Network and certificates
 
 - Worker → daemon: outbound to the daemon port (`daemon.port`, default 8378), or

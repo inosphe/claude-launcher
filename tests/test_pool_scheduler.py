@@ -99,6 +99,7 @@ class Rig:
                               workspace_path=lambda name: self.registered if name == "claunch" else None)
         self.pool.on_done = sched.on_done
         self.pool.on_requeue = sched.on_requeue
+        self.pool.on_stop = sched.on_stop
         self.window.pool_router = sched
         return sched
 
@@ -1883,3 +1884,209 @@ def test_a_train_prefix_request_pushes_its_merge_commit_under_a_pool_ref_and_del
     remote = asyncio.run(run())
     assert _pool_refs(bare) == []
     assert remote["pool"]["ref"]["commit"] == merge and remote["worker"] == "w1"
+
+
+# ---- a person stopping a lease or a waiting job (claunch-i5bqz.22, 4.5a) ---- #
+
+def test_a_persons_return_keeps_the_worker_off_the_next_attempt(tmp_path, repo):
+    """D1: return is a release (exclude_workers), goes back through
+    on_requeue -> give_back, and the request is lent again to another worker."""
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone, max_attempts=5)
+        one = rig.worker("w1")
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())  # keeps it queued
+        gid = (await _sweep(rig))["grant_id"]
+        await rig.sched.run_once()
+        lease = await _claim(rig, one)
+        out = rig.pool.intervene(lease["lease_id"], "return", by="user:cli", reason="stalled")
+        assert out["lease"]["state"] == "released"
+        # on_requeue -> give_back: the job it held is withdrawn and the request
+        # is handed back; the next attempt is a new job id.
+        assert out["job"]["job_id"] == f"{gid}.1" and out["job"]["state"] == "withdrawn"
+        assert one["worker_id"] in rig.sched.released_by[gid]
+        two = rig.worker("w2")
+        rig.clock.offset = 10.0
+        await rig.sched.run_once()
+        [job] = rig.pool.list_leases()["jobs"]
+        assert job["job_id"] == f"{gid}.2" and job["exclude_workers"] == [one["worker_id"]]
+        assert await _claim(rig, one) is None
+        lease = await _claim(rig, two)
+        assert lease["job"]["job_id"] == f"{gid}.2"
+
+    asyncio.run(run())
+
+
+def test_a_persons_skip_gives_the_request_back_with_an_attempt(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone, max_attempts=5)
+        rec = rig.worker()
+        gid = (await _sweep(rig))["grant_id"]
+        await rig.sched.run_once()
+        lease = await _claim(rig, rec)
+        out = rig.pool.intervene(lease["lease_id"], "skip", by="user:cli", reason="wrong machine")
+        assert out["job"]["state"] == "withdrawn"
+        # give_back withdraws the job it held and hands the request back; the
+        # sweep was granted locally when it was queued, so what proves the
+        # hand-back is the attempt count the scheduler kept.
+        assert rig.sched.attempts[gid] == 1
+
+    asyncio.run(run())
+
+
+def test_a_persons_reject_runs_the_request_here(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone, max_attempts=5)
+        rec = rig.worker()
+        gid = (await _sweep(rig))["grant_id"]
+        await rig.sched.run_once()
+        lease = await _claim(rig, rec)
+        rig.pool.intervene(lease["lease_id"], "reject", by="user:cli", reason="not this run")
+        assert gid not in rig.sched.attempts           # refuse does not count an attempt
+        await rig.sched.run_once()
+        assert gid not in rig.sched.loans               # runs here from now on
+
+    asyncio.run(run())
+
+
+def test_skipping_a_waiting_job_gives_its_request_back(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone, max_attempts=5)
+        rec = rig.worker()
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())  # keeps it queued
+        gid = (await _sweep(rig))["grant_id"]
+        await rig.sched.run_once()
+        [job] = rig.pool.list_leases()["jobs"]
+        rig.pool.skip_waiting(job["job_id"], by="user:cli", reason="not now")
+        assert rig.sched.attempts[gid] == 1
+        assert await _claim(rig, rec) is None
+
+    asyncio.run(run())
+
+
+def test_a_persons_skip_fails_the_platforms_baseline(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker(baseline=False)
+        key = worker_pool.platform_key(LINUX)
+        rig.sched._note_demand({"grant_id": "g1", "cls": "sweep",
+                                "borrow_info": rig.info(("tests",))})
+        await rig.sched.run_once()
+        lease = await _claim(rig, rec)
+        assert rig.pool.jobs[lease["job"]["job_id"]]["origin"]["by"] == "pool-baseline"
+        rig.pool.intervene(lease["lease_id"], "skip", by="user:cli", reason="stalled")
+        run_state = rig.sched.baselines.get("claunch", key)["run"]
+        assert run_state["state"] == "failed"
+        assert "stopped by a person (skip)" in run_state["reason"]
+
+    asyncio.run(run())
+
+
+def test_a_stopped_job_whose_loan_is_gone_queues_its_ref_for_deletion(tmp_path, repo, monkeypatch):
+    """D2: no loan to forget with, but the checkout is known, so the push is
+    queued for deletion now (the ref sweep is the safety net)."""
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.registered = rig.top
+        rec = rig.worker()
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())
+        gid = (await _sweep(rig))["grant_id"]
+        await rig.sched.run_once()
+        [job] = rig.pool.list_leases()["jobs"]
+        ref = job["ref"]
+        rig.sched.loans.clear()          # the waiter left; nothing remembers the loan
+        rig.pool.skip_waiting(job["job_id"], by="user:cli", reason="gone")
+        assert [g["ref"] for g in rig.sched.garbage] == [ref]
+        assert rig.sched.garbage[0]["top"] == rig.top
+        # An unknown checkout is left to the sweep: nothing is queued.
+        rig2 = Rig(tmp_path / "b", clone)
+        rec2 = rig2.worker()
+        await rig2.window.acquire("sweep", session=None, pid=os.getpid())
+        (await _sweep(rig2))["grant_id"]
+        await rig2.sched.run_once()
+        [job2] = rig2.pool.list_leases()["jobs"]
+        rig2.sched.loans.clear()
+        rig2.pool.skip_waiting(job2["job_id"], by="user:cli")
+        assert rig2.sched.garbage == []
+
+    asyncio.run(run())
+
+
+def test_the_lease_intervention_routes_are_a_persons(tmp_path, repo, monkeypatch):
+    """claunch-i5bqz.22: return/skip/reject a lease and skip a waiting job are
+    the person's; a session (agent/cflow) is refused. Nothing else changes:
+    a reason is kept as the audit, an unknown lease is 404, a finished one 410."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon import actors
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    clone, _bare = repo
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        # The pool the routes close over is built inside build_app: point its
+        # file at the rig's so the rig's leases are the ones the routes see.
+        rig = Rig(tmp_path, clone, max_attempts=5)
+        monkeypatch.setattr(worker_pool, "pool_path", lambda: rig.pool.path)
+        app = build_app(manager, "secret", started_at=time.monotonic())
+        pool = app["worker_pool"]
+        pool.config = lambda: dict(rig.pool_cfg)
+        pool.on_stop = rig.sched.on_stop
+        rig.pool = pool
+        rig.sched.pool = pool
+        app["pool_scheduler"] = rig.sched
+        rec = rig.worker("w1")
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        person = {"Authorization": "Bearer secret"}
+        agent = {**person, actors.HEADER: "agent:s1"}
+        base = "/api/pool/leases/"
+        try:
+            gid = (await _sweep(rig))["grant_id"]
+            await rig.sched.run_once()
+            lease_id = (await _claim(rig, rec))["lease_id"]
+
+            refused = [await client.post(f"{base}{lease_id}/{a}", headers=agent, json={})
+                       for a in ("return", "skip", "reject")]
+            unknown = await client.post(f"{base}l-nope/skip", headers=person, json={})
+            done = await client.post(f"{base}{lease_id}/skip", headers=person,
+                                     json={"reason": "it stopped making progress"})
+            gone = await client.post(f"{base}{lease_id}/return", headers=person, json={})
+            # A waiting job is skipped at its own route; a leased one is 409.
+            other = rig.pool.offer({"kind": "sweep", "workspace": "claunch",
+                                    "commit": "c" * 40, "tree": "t" * 40, "args": ["-q"],
+                                    "job_id": "j-wait"})
+            job_agent = await client.post(f"/api/pool/jobs/{other}/skip", headers=agent, json={})
+            job_ok = await client.post(f"/api/pool/jobs/{other}/skip", headers=person,
+                                       json={"reason": "not needed"})
+            job_gone = await client.post(f"/api/pool/jobs/{other}/skip", headers=person, json={})
+            body = await done.json()
+            return refused, unknown, done, gone, body, job_agent, job_ok, job_gone
+        finally:
+            await client.close()
+            await manager.shutdown_all()
+
+    (refused, unknown, done, gone, body,
+     job_agent, job_ok, job_gone) = asyncio.run(run())
+    for resp in refused:
+        assert resp.status == 403
+    assert unknown.status == 404
+    assert done.status == 200
+    assert body["lease"]["state"] == "cancelled" and body["job"]["state"] == "withdrawn"
+    assert body["lease"]["audit"]["by"].startswith("user:")
+    assert body["lease"]["audit"]["reason"] == "it stopped making progress"
+    assert gone.status == 410
+    assert job_agent.status == 403 and job_ok.status == 200 and job_gone.status == 410

@@ -636,3 +636,35 @@ def test_bodies_carry_the_transport_and_the_idle_signal(tmp_path):
     assert registers["lan"]["transport"] == "lan" and registers["relay"]["transport"] == "relay"
     assert beats["lan"]["transport"] == "lan" and beats["far"]["transport"] == "relay"
     assert beats["lan"]["policy_state"]["input_idle_signal"] is False  # IDLE has no idle signal
+
+
+# --------------------------------------------------------------------------- #
+# a person stops the lease (claunch-i5bqz.22, docs 4.5a)
+# --------------------------------------------------------------------------- #
+
+def test_a_persons_stop_ends_the_run_without_a_result(tmp_path):
+    """The daemon's cancel paths, not a new protocol: a lease a person ends
+    answers 410 to the worker's next report and lists the lease under the
+    heartbeat's cancel, and the worker ends the run (no result posted)."""
+    HeldLease.instances = []
+
+    async def scenario():
+        d = await PoolDaemon(tmp_path / "d1").start()
+        write_config(tmp_path / "wcfg" / "config.json", {"d1": {"url": d.url}})
+        rec = Recorder()
+        worker = make_worker(tmp_path, recorder=rec, lease_factory=HeldLease)
+        task = await run_worker(worker)
+        await until(lambda: d.workers(), "registration")
+        d.approve_all()
+        d.pool.offer({"kind": "targeted", "workspace": "ws", "commit": "a" * 40, "tree": "b" * 40})
+        await until(lambda: HeldLease.instances, "the lease")
+        lid = HeldLease.instances[0].lease["lease_id"]
+        d.pool.intervene(lid, "reject", by="user:cli", reason="wrong machine")
+        await until(lambda: HeldLease.instances[0].cancelled, "the run to stop", timeout=10)
+        results = [p for p in rec.paths() if p.endswith("/result")]
+        await finish(worker, task, d)
+        return results, d.pool.leases[lid]["state"]
+
+    results, state = asyncio.run(scenario())
+    assert results == []            # a stopped run sends no result
+    assert state == "cancelled"

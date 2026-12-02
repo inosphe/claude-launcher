@@ -70,7 +70,13 @@ const registry = {
   ],
   leases: [
     { lease_id: "l-1", worker_id: "w-a1", state: "active", phase: "testing", issued_at: iso(95),
+      last_progress_at: iso(7200),
       job: { kind: "sweep", workspace: "claunch", commit: "abcdef0123456789", origin: { session: "s9" } } },
+  ],
+  // A job no worker took yet (claunch-i5bqz.22): the "run here" path.
+  waiting: [
+    { job_id: "g9.1", kind: "targeted", workspace: "claunch", commit: "0123456789abcdef",
+      origin: { session: "s7" }, offered_at: iso(40) },
   ],
   setting: {
     values: { enabled: true, heartbeat: 15, lease_timeout: 60, worker_timeout: 60,
@@ -134,7 +140,7 @@ const server = http.createServer((req, res) => {
     if (p === "/api/window") return send({ holders: windowState.holders, queue: [], caps: { targeted: 2, sweep: 1 }, cores: 8 });
     if (p === "/api/window/borrows") return send({ runs: [] });
     if (p === "/api/pool/workers") return send({ workers: registry.workers, settings: { enabled: true } });
-    if (p === "/api/pool/leases") return send({ jobs: [], leases: registry.leases });
+    if (p === "/api/pool/leases") return send({ jobs: registry.waiting, leases: registry.leases });
     if (p === "/api/pool/baselines") return send({ baselines: registry.baselines });
     if ((m = p.match(/^\/api\/pool\/baselines\/([^/]+)\/([^/]+)\/rerun$/)) && req.method === "POST") {
       calls.push(["rerun", decodeURIComponent(m[1]), decodeURIComponent(m[2])]);
@@ -154,6 +160,21 @@ const server = http.createServer((req, res) => {
         registry.setting.values[k] = v === null ? registry.setting.defaults[k] : v;
       }
       return send(registry.setting);
+    }
+    // A person stops a lease or a waiting job (claunch-i5bqz.22, docs 4.5a).
+    if ((m = p.match(/^\/api\/pool\/leases\/([^/]+)\/(return|skip|reject)$/)) && req.method === "POST") {
+      calls.push([m[2], m[1], body]);
+      const lease = registry.leases.find((x) => x.lease_id === m[1]);
+      const before = lease.state;
+      lease.state = m[2] === "return" ? "released" : "cancelled";
+      if (m[2] === "return") registry.leases.push({ ...lease, lease_id: "l-1b", state: "active", phase: "fetching", issued_at: iso(1) });
+      return send({ action: m[2], lease: { ...lease, audit: { action: m[2], by: "user:fixture", at: iso(1), reason: null } },
+        job: { job_id: "x", state: m[2] === "return" ? "queued" : "withdrawn" } });
+    }
+    if ((m = p.match(/^\/api\/pool\/jobs\/([^/]+)\/skip$/)) && req.method === "POST") {
+      calls.push(["job-skip", m[1], body]);
+      registry.waiting = registry.waiting.filter((j) => j.job_id !== m[1]);
+      return send({ action: "skip", job: { job_id: m[1], state: "withdrawn" } });
     }
     if ((m = p.match(/^\/api\/pool\/workers\/([^/]+)\/(approve|reject|revoke|config)$/))) {
       const rec = worker(m[1]);
@@ -475,6 +496,31 @@ const server = http.createServer((req, res) => {
       '.pool-baseline[data-baseline="claunch/windows-py3.12"]').innerText.includes(t), open);
     assert.equal(await failed.locator("[data-baseline-rerun]").isDisabled(), true,
       "a pair with an open rerun request cannot be asked for again");
+
+    /* 11. stopping a lease and running a waiting job here (claunch-i5bqz.22) */
+    const leaseRow = page.locator(".window-pool .pool-lease").first();
+    const shown = await leaseRow.innerText();
+    // fmtAge reads hours as "<h>h<mm>m": 7200 s of silence is "2h00m".
+    assert.ok(shown.includes(await T("pool.lease.progress", { age: "2h00m" })),
+      "the lease shows how long since the worker last reported (two hours of silence here)");
+    assert.ok(shown.includes("1m"), "and how long ago it was issued");
+    for (const action of ["return", "skip", "reject"]) {
+      assert.equal(await leaseRow.locator(`[data-pool-lease-action="${action}"]`).count(), 1,
+        `the row has its ${action} button`);
+    }
+    await leaseRow.locator('[data-pool-lease-action="skip"]').click();
+    await page.waitForFunction(() => document.querySelectorAll(".window-pool .pool-lease").length === 0
+      || ![...document.querySelectorAll(".window-pool .pool-lease")].some((r) => r.innerText.includes("l-1")));
+    assert.deepEqual(calls.filter((c) => c[0] === "skip" && c[1] === "l-1").map((c) => c[1]), ["l-1"],
+      "skip posts once for that lease");
+    const back = await T("pool.lease.confirm.return");
+    assert.ok(back.length > 10, "the confirm text is in the catalog");
+    const waitingRow = page.locator(".window-pool .pool-waiting").first();
+    assert.ok((await waitingRow.innerText()).includes("g9.1"), "a waiting job is listed by its id");
+    await waitingRow.locator('[data-pool-job-action="run-here"]').click();
+    await page.waitForFunction(() => !document.querySelector(".window-pool .pool-waiting"));
+    assert.deepEqual(calls.filter((c) => c[0] === "job-skip").map((c) => c[1]), ["g9.1"],
+      "run here posts the waiting job's skip once");
 
     /* 10. a number box holding text that is no number */
     const notNumber = (field) => T("pool.error.not-a-number", { field });

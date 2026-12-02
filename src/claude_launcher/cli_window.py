@@ -621,6 +621,89 @@ def _cmd_refs(args) -> int:
     return 0
 
 
+def _iso_age(iso: str) -> str:
+    """How long ago an ISO timestamp was, ``-`` when it does not parse."""
+    if not iso:
+        return "-"
+    from datetime import datetime, timezone
+
+    try:
+        at = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except ValueError:
+        return "-"
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    seconds = max(0, (datetime.now(timezone.utc) - at).total_seconds())
+    for limit, suffix in ((60, "s"), (3600, "m"), (86400, "h")):
+        if seconds < limit:
+            return f"{int(seconds)}{suffix}"
+    return f"{int(seconds / 86400)}d"
+
+
+def _cmd_pool_leases(args) -> int:
+    """What the pool runs right now and what waits (claunch-i5bqz.22)."""
+    client = _client()
+    if client is None:
+        return 2
+    try:
+        state = client.get("/api/pool/leases")
+    except daemon_client.DaemonClientError as exc:
+        print(f"claunch window pool leases: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        import json
+
+        print(json.dumps(state, ensure_ascii=False, indent=1))
+        return 0
+    leases = [l for l in state.get("leases") or [] if l.get("state") == "active"]
+    jobs = state.get("jobs") or []
+    print(f"{len(leases)} running lease(s), {len(jobs)} job(s) waiting for a worker")
+    for lease in leases:
+        job = lease.get("job") or {}
+        origin = job.get("origin") or {}
+        last = lease.get("last_progress_at") or lease.get("issued_at")
+        print(f"  {lease.get('lease_id')}  {lease.get('worker_id')}  "
+              f"{lease.get('phase') or '-':<9} {job.get('kind') or '?':<8} "
+              f"{job.get('workspace') or '?':<12} {str(job.get('commit') or '')[:8] or '?':<8} "
+              f"asked by {origin.get('session') or origin.get('requester') or origin.get('owner') or '-':<12} "
+              f"issued {_iso_age(lease.get('issued_at'))} ago, "
+              f"last progress {_iso_age(last)} ago")
+    for job in jobs:
+        origin = job.get("origin") or {}
+        print(f"  waiting  {job.get('job_id')}  {job.get('kind') or '?':<8} "
+              f"{job.get('workspace') or '?':<12} {str(job.get('commit') or '')[:8] or '?':<8} "
+              f"asked by {origin.get('session') or origin.get('requester') or origin.get('owner') or '-'}")
+    return 0
+
+
+def _cmd_pool_stop(args) -> int:
+    """Stop a lease (return|skip|reject) or a waiting job (skip). The daemon
+    refuses a session: these are a person's (docs 4.5a)."""
+    client = _client()
+    if client is None:
+        return 2
+    path = (f"/api/pool/leases/{args.id}/{args.command}"
+            if args.target == "lease" else f"/api/pool/jobs/{args.id}/skip")
+    try:
+        out = client.post(path, {"reason": args.reason} if args.reason else {})
+    except daemon_client.DaemonClientError as exc:
+        print(f"claunch window pool: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        import json
+
+        print(json.dumps(out, ensure_ascii=False, indent=1))
+        return 0
+    lease, job = out.get("lease") or {}, out.get("job") or {}
+    line = f"{out.get('action')}: "
+    if lease:
+        line += f"lease {lease.get('lease_id')} is {lease.get('state')}"
+    if job:
+        line += (", " if lease else "") + f"job {job.get('job_id')} is {job.get('state')}"
+    print(line)
+    return 0
+
+
 def register(sub) -> None:
     p_window = sub.add_parser(
         "window",
@@ -775,6 +858,33 @@ def register(sub) -> None:
     p.add_argument("--limit", type=int, default=20, help="entries to list (default 20)")
     p.add_argument("--json", action="store_true", help="the API answer as JSON")
     p.set_defaults(func=_cmd_history)
+
+    p = wsub.add_parser(
+        "pool",
+        help="the test worker pool's running leases and waiting jobs, and "
+        "stopping one that is stuck (a person's; a session is refused)",
+    )
+    poolsub = p.add_subparsers(dest="pool_command", required=True)
+    pp = poolsub.add_parser("leases", help="what runs now and what waits, with "
+                                           "how long since the worker last reported")
+    pp.add_argument("--json", action="store_true", help="the API answer as JSON")
+    pp.set_defaults(func=_cmd_pool_leases)
+    pp = poolsub.add_parser(
+        "lease",
+        help="stop a running lease: return (back to the window queue, this worker "
+        "kept off it), skip (back to the queue, an attempt more), reject (run it here)",
+    )
+    pp.add_argument("id", help="the lease id (`claunch window pool leases`)")
+    pp.add_argument("command", choices=["return", "skip", "reject"])
+    pp.add_argument("--reason", help="why; kept on the lease with who did it")
+    pp.add_argument("--json", action="store_true", help="the API answer as JSON")
+    pp.set_defaults(target="lease", func=_cmd_pool_stop)
+    pp = poolsub.add_parser("job", help="skip a job no worker has taken yet")
+    pp.add_argument("id", help="the job id (`claunch window pool leases`)")
+    pp.add_argument("command", choices=["skip"])
+    pp.add_argument("--reason", help="why; kept on the job with who did it")
+    pp.add_argument("--json", action="store_true", help="the API answer as JSON")
+    pp.set_defaults(target="job", func=_cmd_pool_stop)
 
     p = wsub.add_parser("guard", help=argparse.SUPPRESS)   # the PreToolUse hook; not for people
     p.set_defaults(func=_cmd_guard)
