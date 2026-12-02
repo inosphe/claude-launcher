@@ -130,12 +130,15 @@ def test_the_stall_log_says_whose_callbacks_fill_the_ready_queue(caplog):
     assert "<lambda>=" in line, line
 
 
-def test_the_census_reports_most_frequent_first_and_is_capped():
-    """A long log line is unreadable in an incident; the top callers are enough.
+def test_the_census_counts_same_named_callbacks_together():
+    """The census is a frequency table, so repeats are one row with a count.
 
-    The cap is read from the module rather than imported at module import
-    time, so a build without the census fails on ``_ready_census`` (the
-    behaviour this pins) instead of on an ImportError for the constant.
+    The cap is NOT tested here: it lives in the log line ``record()`` writes,
+    and a test of this method's return would pass whether or not that line
+    truncates (claunch-47edk, found in review). ``TOP_READY`` is read from
+    the module rather than imported at module import time so a build without
+    the census fails on ``_ready_census`` -- the behaviour this pins --
+    instead of on an ImportError for the constant.
     """
     from claude_launcher.daemon import loop_lag as loop_lag_mod
     top_ready = getattr(loop_lag_mod, "TOP_READY", 8)
@@ -157,11 +160,104 @@ def test_the_census_reports_most_frequent_first_and_is_capped():
 
     census = asyncio.run(go())
     assert census, "the census saw no ready callbacks at all"
-    assert len(census) <= top_ready, census
+    # Every filler task runs the same coroutine, so they are ONE row.
+    assert len(census) == 1, census
+    name, count = census[0]
+    assert name.endswith("filler"), census
+    assert count >= top_ready + 5, census
+
+
+def test_the_census_ranks_by_count_and_breaks_ties_by_name():
+    """Most frequent first, ties broken by name, so the line is stable.
+
+    A frequency table whose order follows dict insertion would print a
+    different line for the same queue from one wake-up to the next, which is
+    the one thing an operator comparing two incidents cannot have. The tie
+    break is by name because report order must not depend on which callback
+    happened to be queued first.
+    """
+    async def twice():
+        await asyncio.sleep(0)
+
+    async def once():
+        await asyncio.sleep(0)
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        # ``twice`` gets two ready steps, ``once`` one -- so the counts differ
+        # and the order cannot be explained by the tie break alone.
+        tasks = [asyncio.ensure_future(twice()), asyncio.ensure_future(once())]
+        await asyncio.sleep(0)
+        loop.call_soon(lambda: None)   # a second step for ``twice`` only
+        try:
+            return LoopLag()._ready_census(loop)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    census = asyncio.run(go())
     counts = [count for _, count in census]
     assert counts == sorted(counts, reverse=True), census
-    # ``__qualname__`` spells the enclosing scope too; the name is the tail.
-    assert census[0][0].endswith("filler"), census
+    assert len(counts) >= 2, census
+    # Ties are ordered by name, not by insertion: the tie group must be sorted.
+    for (name_a, count_a), (name_b, count_b) in zip(census, census[1:]):
+        if count_a == count_b:
+            assert name_a <= name_b, census
+
+
+def _distinct_named_callbacks(loop, how_many):
+    """``how_many`` ready ``call_soon`` handles, each with its own name.
+
+    Distinct names matter: the census groups by name, so N callbacks of one
+    function collapse to a single row and a truncation test written that way
+    would pass without any truncation (claunch-47edk).
+    """
+    handles = []
+    for i in range(how_many):
+        def callback(i=i):
+            pass
+        callback.__qualname__ = f"distinct_{i}"
+        handles.append(loop.call_soon(callback))
+    return handles
+
+
+def test_the_stall_log_truncates_the_census_to_top_ready_rows(caplog):
+    """The cap is in the line an operator reads, so the test reads that line.
+
+    Deleting the ``[:TOP_READY]`` slice from ``record()`` leaves the census
+    tests green -- the cap lives only there -- so this test is the one that
+    fails when the truncation goes (claunch-47edk, found in review). It
+    counts the ``name=count`` entries in the emitted line rather than the
+    census's return, because the return is deliberately uncapped.
+    """
+    from claude_launcher.daemon import loop_lag as loop_lag_mod
+    top_ready = getattr(loop_lag_mod, "TOP_READY", 8)
+    spare = 4
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        handles = _distinct_named_callbacks(loop, top_ready + spare)
+        try:
+            LoopLag(log_threshold=1.0, sample_stalls=False).record(100.0, 2.0)
+        finally:
+            for handle in handles:
+                handle.cancel()
+
+    with caplog.at_level("WARNING", logger="claunch.daemon.loop_lag"):
+        asyncio.run(go())
+    line = next(
+        (r.getMessage() for r in caplog.records
+         if r.getMessage().startswith("event loop ready queue holds:")),
+        "",
+    )
+    assert line, caplog.text
+    entries = [part for part in line.split(": ", 1)[1].split(", ") if part]
+    # Distinct names, so nothing collapsed: the only thing that can shorten
+    # this list is the cap itself.
+    assert len(entries) <= top_ready, f"{len(entries)} entries: {line}"
+    assert len(entries) == top_ready, f"the cap should fill, not underfill: {line}"
+    assert len({e.split("=")[0] for e in entries}) == len(entries), line
 
 
 # --- what held the loop: the stall sampler (claunch-1o4bz) -----------------
