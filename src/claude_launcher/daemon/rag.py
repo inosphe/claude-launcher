@@ -1479,12 +1479,24 @@ class Progress:
         #: boundary and keeps what it already embedded. A rebuild has no other
         #: stop — there was no route for it at all (claunch-i2i95).
         self.cancel_requested = False
+        #: Which stage of the pass is running, and how far the corpus read has
+        #: gone: ``total``/``pending``/``indexed`` are only known once the
+        #: documents are gathered, so a pass whose ``_docs`` reads every board
+        #: showed 0/0 for minutes and read as "no progress" (claunch-cfvwg.3).
+        #: ``phase`` names that stage — ``docs``, ``reconcile`` or ``embed`` —
+        #: and ``boards_done``/``boards_total`` move inside ``docs``.
+        self.phase: Optional[str] = None
+        self.boards_done = 0
+        self.boards_total = 0
 
     def view(self) -> dict:
         return {
             "total": self.total,
             "indexed": self.indexed,
             "pending": self.pending,
+            "phase": self.phase,
+            "boards_done": self.boards_done,
+            "boards_total": self.boards_total,
             "syncing": bool(self.task is not None and not self.task.done()),
             "error": self.error,
             "started_at": self.started_at,
@@ -1829,13 +1841,21 @@ class RagService:
             self._progress[key] = prog
         return prog
 
-    async def _docs(self, kind: str, root: Optional[Path]) -> List[Doc]:
+    async def _docs(self, kind: str, root: Optional[Path],
+                    prog: Optional["Progress"] = None) -> List[Doc]:
+        """The corpus's documents, reporting how far the read has gone into
+        ``prog`` when a sync pass is the caller (claunch-cfvwg.3)."""
         if kind == "unified":
-            return await self.all_docs() if self.all_docs else []
+            return await self.all_docs(prog) if self.all_docs else []
         if kind == "beads":
             if self.board is None or root is None:
                 return []
+            if prog is not None:
+                prog.boards_total = 1
+                prog.boards_done = 0
             issues = await self.board.issues(root)
+            if prog is not None:
+                prog.boards_done = 1
             return [issue_doc(i) for i in issues if i.get("id")]
         if kind == "sessions":
             if self.manager is None:
@@ -1957,7 +1977,15 @@ class RagService:
         prog.runs += 1
         try:
             index = await self._index(kind, root, cfg)
-            docs = await self._docs(kind, root)
+            # The corpus read is the long, silent stage (board listings and
+            # ``bd show``); the stage and its board counters are published
+            # before it starts so status tells a slow pass from a stuck one
+            # (claunch-cfvwg.3).
+            prog.phase = "docs"
+            prog.boards_done = 0
+            prog.boards_total = 0
+            docs = await self._docs(kind, root, prog)
+            prog.phase = "reconcile"
             # Writes go to a worker: each is a zvec call (a destroy, deletes,
             # one update per changed document) and ran on the event loop.
             stale = await pools.background(
@@ -1969,6 +1997,7 @@ class RagService:
                 await index.save_soon()
                 await self._compact_if_due(index)
                 return
+            prog.phase = "embed"
             client = self._client(cfg)
             batch = max(1, int(cfg.get("batch") or 1))
             # Embed document by document in groups whose chunk count fits one
@@ -2027,6 +2056,9 @@ class RagService:
             if index is not None:
                 await index.save_soon()
         finally:
+            # No stage outlives its pass: a stale ``phase`` would make an
+            # idle row read as still working (claunch-cfvwg.3).
+            prog.phase = None
             prog.finished_at = _now_iso()
             # A forced request that arrived during this pass is not dropped:
             # it runs as one more pass now that this one is over. The flag is

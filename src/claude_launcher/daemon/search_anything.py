@@ -30,7 +30,13 @@ class Corpus:
         #: unchanged row, so only those are read again (claunch-cfvwg.2).
         self._details = {}
 
-    async def docs(self):
+    async def docs(self, progress=None):
+        """Every board's corpus documents, plus every session's records.
+
+        ``progress`` (a ``rag.Progress``) is told how many boards the pass
+        will read and how many it has finished, so status shows the read it
+        used to report only as ``0/0`` for its whole length (claunch-cfvwg.3).
+        """
         service = self.service
         sessions = service.manager.list() if service.manager else []
         roots = {str(p): p for p in service.known_roots()}
@@ -49,9 +55,14 @@ class Corpus:
             if root:
                 roots[str(root)] = root
         boards = []
+        if progress is not None:
+            progress.boards_total = len(roots)
+            progress.boards_done = 0
         for root in roots.values():
             issues = await service.board.issues(root)
             boards.append((root, await self._details_for(root, issues)))
+            if progress is not None:
+                progress.boards_done += 1
         # The one-time pre-upgrade import asks 2,684 pairs through SQLite and
         # writes what is missing: 1.5-2.4 s on the loop on this machine, and
         # the first unified pass after every daemon start pays it

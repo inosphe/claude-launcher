@@ -39541,8 +39541,20 @@ function ragBucketState(row) {
     return { state: "failed", text: when ? `${row.error} · 마지막 실패 ${when}` : row.error };
   }
   if (row.syncing) {
+    // The counts are only known once the corpus read finished, so the read
+    // stage names itself and its boards instead of drawing 0/0 (0%) for
+    // minutes (claunch-cfvwg.3).
     const pct = row.total ? Math.floor((row.indexed / row.total) * 100) : 0;
-    return { state: "busy", text: `색인 중 ${row.indexed}/${row.total} (${pct}%)` +
+    let text;
+    if (row.phase === "docs") {
+      text = "코퍼스 읽는 중" + (row.boards_total
+        ? ` — 보드 ${row.boards_done}/${row.boards_total}` : "");
+    } else if (row.phase === "reconcile") {
+      text = "변경분 계산 중";
+    } else {
+      text = `색인 중 ${row.indexed}/${row.total} (${pct}%)`;
+    }
+    return { state: "busy", text: text +
       (row.cancel_requested ? " · 취소 요청됨" : "") +
       (row.force_pending ? " · 재색인 예약" : "") };
   }
