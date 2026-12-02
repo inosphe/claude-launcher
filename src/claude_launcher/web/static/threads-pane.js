@@ -2296,8 +2296,13 @@ function ThreadsPaneModule(deps) {
      the redrawn box still holds what was typed. */
   const askPressed = new Map();
   const askErrors = new Map();
+  /* A press on an ask is out while either of its routes is: `ask:` answers or
+     calls it off, `nudge:` stops its reminder (claunch-5pyem.1 rework). Both
+     mark the pressed button the same way, so 「nudge 끄기」 reads the way its
+     neighbours do instead of going grey with no sign of which button went. */
+  const pressOut = (dkey) => inflight.has(`ask:${dkey}`) || inflight.has(`nudge:${dkey}`);
   const pressLabel = (dkey, id, label) =>
-    inflight.has(`ask:${dkey}`) && askPressed.get(dkey) === id ? "전송 중…" : label;
+    pressOut(dkey) && askPressed.get(dkey) === id ? "전송 중…" : label;
   const ASK_TYPE_LABEL = {approve: "승인 요청", choice: "선택", text: "질문"};
   const GATE_DECISION_LABEL = {approve: "승인", deny: "거절", decline: "거절"};
 
@@ -2522,7 +2527,7 @@ function ThreadsPaneModule(deps) {
     box.append(node("small", "th-ask-waiting", mine ? "답변 대기" : "답변 대기 — 소유 세션의 창에서 답합니다"));
     if (!mine) { row.append(box); return row; }
     const draftKey = `${t.id}:${m.seq}`;
-    const busy = inflight.has(`ask:${t.id}:${m.seq}`);
+    const busy = pressOut(draftKey);
     const field = node("textarea", "th-ask-note");
     field.rows = 1;
     /* A gate option that declares `input: required` (claunch-9wghc) sends
@@ -2623,12 +2628,20 @@ function ThreadsPaneModule(deps) {
     if (nudge && nudge.stopped_at) {
       box.append(node("small", "th-ask-nudge-off", "nudge 꺼짐 — 이 질문의 알림을 다시 보내지 않습니다"));
     } else if (nudge) {
-      const stop = node("button", "term-btn th-ask-nudge-stop",
-                        inflight.has(`nudge:${t.id}:${m.seq}`) ? "전송 중…" : "nudge 끄기");
+      // The reminder is a press like any other on this card (claunch-5pyem.1
+      // rework): its own button reads 「전송 중…」 and is marked while its
+      // `nudge:` route is out, and the answer buttons are disabled beside it.
+      const stopPressed = busy && askPressed.get(draftKey) === "nudge";
+      const stop = node("button", "term-btn th-ask-nudge-stop" + (stopPressed ? " th-ask-btn-pressed" : ""),
+                        pressLabel(draftKey, "nudge", "nudge 끄기"));
       stop.type = "button";
-      stop.disabled = inflight.has(`nudge:${t.id}:${m.seq}`);
+      stop.disabled = busy;
       stop.title = "이 질문이 답을 기다리는 동안 반복되는 알림을 끕니다. 질문 자체는 그대로 남습니다.";
-      stop.addEventListener("click", () => stopNudge(t.id, m.seq));
+      stop.addEventListener("click", () => {
+        askPressed.set(draftKey, "nudge");
+        askErrors.delete(draftKey);
+        stopNudge(t.id, m.seq);
+      });
       buttons.append(stop);
     }
     box.append(field, hint, buttons);
@@ -2907,15 +2920,19 @@ function ThreadsPaneModule(deps) {
     }
     /* Stopping this ask's repeated nudge (claunch-8aw16.2), on the ask tab's
        card as well as in the thread: a stopped ask says so instead of
-       offering the press again. */
+       offering the press again. It is a press like the others (claunch-5pyem.1
+       rework): `pressOut` counts its `nudge:` route too, so only this button
+       reads 「전송 중…」 and the answer buttons are disabled beside it. */
     if (nudge && nudge.stopped_at) {
       wrap.append(node("small", "th-ask-nudge-off", "nudge 꺼짐 — 이 질문의 알림을 다시 보내지 않습니다"));
     } else if (nudge && onStop) {
-      const stop = node("button", "term-btn th-ask-nudge-stop", "nudge 끄기");
+      const stopPressed = !!busy && pressedId === "nudge";
+      const stop = node("button", "term-btn th-ask-nudge-stop" + (stopPressed ? " th-ask-btn-pressed" : ""),
+                        stopPressed ? "전송 중…" : "nudge 끄기");
       stop.type = "button";
       stop.disabled = !!busy;
       stop.title = "이 질문이 답을 기다리는 동안 반복되는 알림을 끕니다. 질문 자체는 그대로 남습니다.";
-      stop.addEventListener("click", () => onStop());
+      stop.addEventListener("click", press("nudge", () => onStop()));
       row.append(stop);
     }
     wrap.append(field, row, hint);
@@ -2997,7 +3014,7 @@ function ThreadsPaneModule(deps) {
           type: a.type,
           choices: a.choices,
           pressKey: `${a.thread}:${a.seq}`,
-          busy: inflight.has(`ask:${a.thread}:${a.seq}`),
+          busy: pressOut(`${a.thread}:${a.seq}`),
           onAnswer: (decision, text) => {
             askDrafts.set(`${a.thread}:${a.seq}`, text || "");
             answerAsk(a.thread, a.seq, decision);
@@ -3836,7 +3853,7 @@ function ThreadsPaneModule(deps) {
 
   function askInflightSig(thread) {
     return thread.messages.filter((m) => m.kind === "ask")
-      .map((m) => inflight.has(`ask:${thread.id}:${m.seq}`));
+      .map((m) => pressOut(`${thread.id}:${m.seq}`));
   }
 
   function render() {
@@ -3907,8 +3924,9 @@ function ThreadsPaneModule(deps) {
                                             t.topic_summary || "", t.topic_by || "", t.topic_at || "",
                                             topicAskedText(convo.id),
                                             inviting === convo.id, inflight.has(INVITE), convo.messages.length,
-                                            // the bubble's pressed ask button and its failure line (claunch-5pyem.1)
-                                            [...inflight].filter((k) => k.startsWith("ask:")).sort(),
+                                            // the bubble's pressed ask button and its failure line (claunch-5pyem.1):
+                                            // both routes count, `ask:` answers and `nudge:` stops its reminder
+                                            [...inflight].filter((k) => /^(ask|nudge):/.test(k)).sort(),
                                             [...askPressed].filter(([k]) => k.startsWith(`${convo.id}:`)),
                                             [...askErrors].filter(([k]) => k.startsWith(`${convo.id}:`)),
                                             inviting === convo.id ? kinCandidates(t) : null,

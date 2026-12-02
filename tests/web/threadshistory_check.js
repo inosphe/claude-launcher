@@ -802,6 +802,50 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
     assert.strictEqual(after.value, 'keep me', 'the note survives a failed answer on the full page');
   }
 
+  // A held 「nudge 끄기」 on the full page (claunch-5pyem.1 rework): the stop
+  // posts on its own `nudge:` key, so the card's busy must read that key too
+  // or the pressed stop shows no sign while the answers stay pressable.
+  {
+    const nudgeThread = () => ({
+      id: 'th-nudge', session: 's1', title: 'Nudge', status: 'open',
+      updated_at: '2026-10-14T10:00:00+00:00', omitted: 0,
+      messages: [{ seq: 1, thread: 'th-nudge', author: 'agent', kind: 'ask', body: '계속 알릴까요?',
+                   at: '2026-10-14T10:00:00+00:00',
+                   data: { type: 'approve', choices: [], answer: null,
+                           nudge: { count: 2, next_at: 12, last_at: 11 } } }],
+    });
+    reply = () => ({ threads: [nudgeThread()], total: 1, page: 1, per_page: 20, pages: 1, sessions });
+    page.open('feed');
+    await settle();
+    const heldCard = view.byClass('thh-msg')[0];
+    const realApi = ctx.api;
+    let releaseStop = null;
+    ctx.api = async (url, opts) => {
+      if (url === '/api/threads/th-nudge/asks/1/nudge-stop') {
+        await new Promise((r) => { releaseStop = r; });
+        return { ok: true, status: 200, json: async () => ({ message: { seq: 1 } }) };
+      }
+      return realApi(url, opts);
+    };
+    const stopBtn = heldCard.byClass('th-ask-nudge-stop')[0];
+    assert.ok(stopBtn && stopBtn.textContent === 'nudge 끄기', 'the card offers 「nudge 끄기」');
+    stopBtn.listeners.click();
+    await settle();
+    const heldStop = view.byClass('thh-msg')[0].byClass('th-ask-nudge-stop')[0];
+    assert.strictEqual(heldStop.textContent, '전송 중…', 'the pressed stop reads 「전송 중…」');
+    assert.ok(heldStop.className.split(' ').includes('th-ask-btn-pressed'),
+              'and carries the pressed mark');
+    assert.deepStrictEqual(view.byClass('th-ask-btn').map((b) => [b.textContent, b.disabled]),
+                           [['승인', true], ['거절', true]],
+                           'the answers beside a held stop are disabled under their names');
+    releaseStop();
+    releaseStop = null;
+    ctx.api = realApi;
+    await settle();
+    page.open('feed');
+    await settle();
+  }
+
   // An ask the user called off (claunch-c6wtt) is settled on the read-only
   // page too: its chip says which way, and a rediscuss comment shows under it.
   const withdrawnThread = (kind, text, by) => ({

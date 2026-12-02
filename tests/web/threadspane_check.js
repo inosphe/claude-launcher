@@ -2184,6 +2184,54 @@ const bubbleFire = (node, type = "click") => {
     P.unmount();
   }
 
+  /* a held press on 「nudge 끄기」 (claunch-5pyem.1 rework): the stop goes out
+     on its own `nudge:` route, which the answer buttons know nothing about --
+     so the ask's `busy` counts both routes and the pressed button is the one
+     marked. Only that button reads 「전송 중…」 and the answers beside it are
+     disabled, exactly as a held answer press does. */
+  {
+    let releaseNudge = null;
+    let stopDone = false;
+    const nT = {id: "th-hn", session: "s1", title: "Held nudge", status: "open", last_seq: 2,
+                last: {author: "agent", body: "이대로 할까요?"}};
+    const hMsgs = () => [
+      {seq: 1, author: "user", body: "준비됐습니다", at: "2026-11-01T00:00:00+00:00"},
+      {seq: 2, author: "agent", kind: "ask", body: "이대로 할까요?",
+       at: "2026-11-01T00:00:01+00:00",
+       data: {type: "approve", choices: [], answer: null,
+              nudge: stopDone ? {count: 1, next_at: null, stopped_at: 9} : {count: 1, next_at: 12}}},
+    ];
+    const hapi = async (p, opts = {}) => {
+      if (opts && opts.method === "POST" && p.endsWith("/nudge-stop")) {
+        await new Promise((r) => { releaseNudge = r; });
+        stopDone = true;
+        return {ok: true, status: 200, json: async () => ({message: hMsgs()[1]})};
+      }
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...nT}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-hn?")) doc = {thread: {...nT}, messages: hMsgs()};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const hh = document.createElement("div");
+    P.mount(hh, "s1", {api: hapi, storageKey: "hnk"});
+    await settle();
+    hh.querySelector(".th-ask-nudge-stop").fire("click");
+    await settle();
+    const heldStop = hh.querySelector(".th-ask-nudge-stop");
+    assert.ok(heldStop && heldStop.textContent === "전송 중…", "the pressed stop reads 「전송 중…」");
+    assert.ok(heldStop.classList.contains("th-ask-btn-pressed"),
+              "and carries the pressed mark");
+    assert.ok(heldStop.disabled, "the stop is disabled while it is out");
+    assert.deepEqual(hh.querySelectorAll(".th-ask-btn").map((b) => [b.textContent, b.disabled]),
+                     [["승인", true], ["거절", true]],
+                     "the answers beside a held stop are disabled under their names");
+    releaseNudge();
+    releaseNudge = null;
+    await settle();
+    assert.ok(hh.querySelector(".th-ask-nudge-off"), "a landed stop says 「nudge 꺼짐」");
+    P.unmount();
+  }
+
   /* a cflow run gate (claunch-1kd6q): the entry the daemon wrote for a run's
      ask draws the gate chip and the run's own buttons; pressing one posts the
      run's option name as the decision. A gate the run no longer waits on
