@@ -1204,7 +1204,15 @@ def test_every_way_a_request_ends_is_recorded(tmp_path):
         ends = [e["end"] for e in reversed(w.history()["entries"])]
         assert ends == ["timeout", "cancelled", "session_exited", "reaped"]
         stats = w.history()["stats"]["classes"]["sweep"]
-        assert stats["runs"] == 2 and stats["gave_up_waiting"] == 2
+        # `gave_up_waiting` counts only the wait that hit the ceiling; the
+        # other grant-less rows ended for their own reasons and are named in
+        # `no_grant_ends` (claunch-d4klf). This assertion used to read == 2,
+        # which was len(mine) - len(runs) -- every row without a grant.
+        assert stats["runs"] == 2 and stats["gave_up_waiting"] == 1
+        # Two different regressions, so two assertions: one for the meaning
+        # of the narrowed count, one for the two counts sharing a population.
+        assert stats["gave_up_waiting"] == stats["no_grant_ends"].get("timeout", 0)
+        assert stats["runs"] + sum(stats["no_grant_ends"].values()) == 4
 
     asyncio.run(run())
 
