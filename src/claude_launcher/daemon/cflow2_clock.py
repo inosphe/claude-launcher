@@ -4,7 +4,9 @@ One periodic loop over the v2 run slots (``<cwd>/.cflow2/runs/<scope>``) in
 the directories the daemon's live sessions stand in -- the scope is the
 session name, as for v1 -- whose driver is one of this daemon's sessions
 (:meth:`Cflow2Clock.owns`: another daemon's run in the same directory, or one
-whose driver ended, is not touched), that does what no agent call does:
+whose driver ended, is not touched; a run started outside any session carries a
+driver marker and is ticked while it is live, :meth:`Cflow2Clock._drives`),
+that does what no agent call does:
 
 * **waits**: :func:`..cflow2.runtime.wait_tick` with :func:`run_probe` (its
   own process group, run values only through the environment; probes run
@@ -704,10 +706,11 @@ class Cflow2Clock:
             return f"{cwd!r} is not a directory this daemon can read"
         if not path:
             return f"{cwd!r} is not a directory this daemon can read"
-        if not any(self.owns(scope) for scope in scopes):
+        if not any(self._drives(str(path), scope) for scope in scopes):
             return (f"no slot in {path} is one this daemon drives: a slot counts when "
                     f"it names this daemon and its driver session is live, held or "
-                    f"paused")
+                    f"paused, or when a start outside any session left its driver "
+                    f"marker (.driver)")
         if not self._add_extra_cwd(path):
             return (f"the scan set is full: {MAX_EXTRA_CWDS} outer directories are "
                     f"already remembered")
@@ -737,7 +740,7 @@ class Cflow2Clock:
                 scopes = cstore.list_scopes(path)
             except Exception:  # noqa: BLE001 - one bad entry is skipped
                 continue
-            if path and any(self.owns(scope) for scope in scopes):
+            if path and any(self._drives(str(path), scope) for scope in scopes):
                 kept.append(path)
         with self._lock:
             self.extra_cwds.update(kept)
@@ -1036,7 +1039,7 @@ class Cflow2Clock:
         marked: List[str] = []
         for cwd in cwds:
             for scope in cstore.list_scopes(cwd):
-                if not self.owns(scope):
+                if not self._drives(cwd, scope):
                     continue
                 try:
                     msgs = by_session.get(cstore.session_of(scope))
@@ -1361,6 +1364,71 @@ class Cflow2Clock:
             return True
         return bool(getattr(session, "held_at", None) or getattr(session, "paused_at", None))
 
+    def _sessionless(self, cwd: str, scope: str) -> bool:
+        """Whether a run started outside any session still stands in this slot
+        (claunch-miiov).
+
+        A CLI start in a plain shell names a driver no session record belongs
+        to; without this the slot had no owner and the clock never ticked it
+        (its queued fork stayed queued forever). The CLI leaves a driver
+        marker naming this daemon (:func:`..cflow2.store.driver_marker`), and
+        the slot counts while that run is live. The marker is dropped here on
+        the first pass that finds the run no longer live, so the directory
+        leaves the scan set on the next pass."""
+        try:
+            st = cstore.RunStore(cwd, scope)
+            doc = cstore.driver_marker(st.dir)
+        except Exception:  # noqa: BLE001 - an unreadable slot is not one
+            return False
+        if not doc:
+            return False
+        try:
+            mine = cstore.current_daemon()
+        except Exception:  # noqa: BLE001 - no daemon id, no claim
+            return False
+        if str(doc.get("daemon") or "") != mine:
+            return False
+        # Only a driver with no session record at all: a session that ended
+        # keeps the rule it had (nobody ticks its run until it comes back),
+        # so the marker cannot resurrect a finished driver's run.
+        name = cstore.session_of(scope)
+        if name and name != cstore.DEFAULT_SCOPE:
+            # The real registry answers an unknown name with ManagerError, not
+            # KeyError (claunch-miiov review): catching only KeyError let the
+            # absent record fall into the "broken manager" branch below, so a
+            # marker on a NAMED scope never drove anything in production. A
+            # stub that raised KeyError hid exactly that.
+            from .manager import ManagerError  # local: manager imports the api
+
+            try:
+                if self.manager.get(name) is not None:
+                    return False
+            except ManagerError:
+                pass
+            except Exception:  # noqa: BLE001 - a broken manager claims nothing
+                return False
+        try:
+            state = st.load_state()
+        except Exception:  # noqa: BLE001 - no readable run, no marker
+            return False
+        if str(state.get("status") or "") in runtime.LIVE_STATUSES:
+            return True
+        cstore.clear_driver_marker(st.dir)
+        return False
+
+    def _marked(self, cwd: str, scope: str) -> bool:
+        """Whether the slot carries a driver marker, without judging it."""
+        try:
+            return cstore.driver_marker(cstore.RunStore(cwd, scope).dir) is not None
+        except Exception:  # noqa: BLE001 - an unreadable slot carries none
+            return False
+
+    def _drives(self, cwd: str, scope: str) -> bool:
+        """Whether this clock ticks ``scope`` in ``cwd``: its driver is one of
+        this daemon's sessions (:meth:`owns`), or the run was started outside
+        any session and is still live (:meth:`_sessionless`)."""
+        return self.owns(scope) or self._sessionless(cwd, scope)
+
     def trigger_cwds(self) -> List[str]:
         """The directories a trigger's push is performed against: the last
         scan's, or a fresh walk when no scan has run yet.
@@ -1387,7 +1455,18 @@ class Cflow2Clock:
             extra = set(self.extra_cwds)
         dropped = False
         for cwd in extra:
-            if cstore.list_scopes(cwd):
+            scopes = cstore.list_scopes(cwd)
+            # A directory this daemon drives stays: a live session's slot, a
+            # held or paused one, or a sessionless slot that still runs
+            # (:meth:`_drives`). A directory whose only claim was a sessionless
+            # start carries a driver marker; when that run ends the marker is
+            # dropped and the directory leaves the set on the same pass, so a
+            # finished run is not kept in the scan set (claunch-miiov). A
+            # directory the in-process dispatcher added and no marker names
+            # keeps the rule it had: it stays while it holds any slot, whose
+            # runs are simply not this daemon's to tick (claunch-7iub9).
+            marked = any(self._marked(cwd, scope) for scope in scopes)
+            if any(self._drives(cwd, scope) for scope in scopes) or (scopes and not marked):
                 out.add(cwd)
             else:
                 with self._lock:
@@ -1430,7 +1509,7 @@ class Cflow2Clock:
                 for scope in cstore.list_scopes(cwd):
                     if self.stop.is_set():
                         return notices
-                    if not self.owns(scope):
+                    if not self._drives(cwd, scope):
                         # another daemon's session, or one that ended
                         self._open_delegations.pop((cwd, scope), None)
                         continue
@@ -1559,7 +1638,7 @@ class Cflow2Clock:
                 if names is not None:
                     if name not in names:
                         continue
-                elif not self.owns(scope):
+                elif not self._drives(cwd, scope):
                     continue
                 pair = (name, _resolve(cwd))
                 if pair in seen:

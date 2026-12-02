@@ -526,6 +526,23 @@ def _cmd_start(args: argparse.Namespace) -> int:
                             inputs=_parse_inputs(args.input, args.inputs_file),
                             caps=runtime.resolve_caps(args.profile), force=args.force,
                             mesh=mesh, catalog=_input_catalog(args.profile))
+    # A start from a process that is not a session leaves a driver marker in
+    # the slot: no live session stands for the driver it names, so without the
+    # marker the clock would skip the slot and the run would never move
+    # (claunch-miiov). Written before the announcement, which reads it.
+    if foreign is None and not os.environ.get(store.SESSION_ENV, "").strip():
+        try:
+            slot = store.RunStore(start_dir, args.scope)
+            store.write_driver_marker(slot.dir, {
+                "version": 1,
+                "daemon": store.current_daemon(),
+                "driver": ("" if slot.scope == store.DEFAULT_SCOPE
+                           else store.session_of(slot.scope)),
+                "started": store.utcnow(),
+            })
+        except (OSError, store.StoreError) as exc:
+            print(f"warning: could not leave a driver marker in {start_dir}: {exc}",
+                  file=sys.stderr)
     # A start here is outside the daemon: tell it where this slot lives, so
     # its clock scans the directory and its gates reach the dashboard
     # (claunch-gwxi6). What the daemon answers decides whether this start is

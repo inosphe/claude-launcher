@@ -16,6 +16,9 @@ Files in a slot:
   are exports after migration; never replace the checkpoint from those exports.
 - ``.lock``         -- held across every mutation (two processes write a run:
   the agent's MCP server and the daemon/CLI).
+- ``.driver``       -- present only for a run started outside any session (the
+  CLI in a plain shell): the daemon whose clock should tick it, the driver it
+  names, and when. Removed when the run is no longer live (claunch-miiov).
 
 Finished runs are moved to ``<cwd>/.cflow2/archive/<scope>/<run_id>/``.
 
@@ -56,6 +59,8 @@ STATE_FILE = "state.json"
 JOURNAL_FILE = "journal.jsonl"
 RECEIPTS_DIR = "receipts"
 LOCK_FILE = ".lock"
+#: The driver marker a sessionless start leaves in its slot (claunch-miiov).
+DRIVER_FILE = ".driver"
 RUN_FILES = (CHART_FILE, STATE_FILE, JOURNAL_FILE, checkpoint.FILE,
              checkpoint.FILE + "-journal")
 log = logging.getLogger(__name__)
@@ -810,6 +815,49 @@ def slot_daemon(path: Path) -> Optional[str]:
         return None
     value = state.get(DAEMON_KEY) if isinstance(state, dict) else None
     return str(value) if value else None
+
+
+def driver_marker(slot: Path) -> Optional[Dict[str, Any]]:
+    """The driver marker a sessionless start left in ``slot``, or None.
+
+    A start made by a process that is not a session (the CLI in a plain
+    shell, ``$CLAUNCH_SESSION`` unset) records the daemon whose clock should
+    tick the run, the driver the run names, and when it started
+    (:data:`DRIVER_FILE`). The daemon's clock reads it to tick a slot no live
+    session stands for (claunch-miiov) and drops it once the run is no longer
+    live. It is not a second source of truth for the run: only a slot whose
+    session record is missing at all is widened by it, so a driver that ended
+    keeps the rule it had."""
+    try:
+        doc = json.loads((Path(slot) / DRIVER_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or not str(doc.get("daemon") or ""):
+        return None
+    return doc
+
+
+def write_driver_marker(slot: Path, doc: Dict[str, Any]) -> None:
+    """Write ``slot``'s driver marker atomically (see :func:`driver_marker`)."""
+    path = Path(slot) / DRIVER_FILE
+    with atomic.scratch(path) as tmp:
+        tmp.write_text(json.dumps(doc, ensure_ascii=False, sort_keys=True),
+                       encoding="utf-8")
+        atomic.replace(tmp, path)
+
+
+def clear_driver_marker(slot: Path) -> bool:
+    """Remove ``slot``'s driver marker; True when one was there.
+
+    Called when the run it describes is no longer live, and when a new start
+    takes the slot over, so a marker never outlives the run that wrote it
+    (claunch-miiov). A missing file and an unreadable directory are both
+    "nothing to remove"."""
+    try:
+        (Path(slot) / DRIVER_FILE).unlink()
+        return True
+    except OSError:
+        return False
 
 
 def list_scopes(cwd: Optional[str] = None) -> List[str]:
