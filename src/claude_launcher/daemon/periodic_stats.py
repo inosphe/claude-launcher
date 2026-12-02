@@ -3,8 +3,8 @@
 The stall tables answer "when did the loop stop". They cannot answer "what
 does one tick cost": a task that is always a little slow never trips a stall
 threshold. This module keeps that second answer, in-process: two timestamps
-per pass -- entry and exit, nothing else -- in a bounded per-task buffer, and
-a window summary of count, total, p50 and p99.
+per pass -- entry and exit, nothing else -- and a window summary of count,
+total, p50 and p99.
 
 Recorded tasks are the four the issue names:
 
@@ -18,10 +18,25 @@ Recorded tasks are the four the issue names:
 Each is decorated with :func:`measured`. The decoration costs two
 ``time.monotonic()`` reads per pass; when the recorder is off
 (``daemon.periodic_stats`` false) ``begin`` returns ``None`` after one
-attribute check and nothing is stored. The recorder itself keeps only the
-last :data:`MAX_SAMPLES` passes per task: an older sample is dropped rather
-than growing the process, so a window longer than the buffer holds is
-answered from what is still there.
+attribute check and nothing is stored.
+
+Two structures answer two questions, because one cannot answer both
+(claunch-egz42 rework, review of 794bffa61):
+
+- **Counts and totals** come from one-second buckets kept per task, as many
+  as the window has seconds. A pass is counted in the bucket of the second it
+  *started* in, so a pass that runs long is neither counted twice nor lost at
+  the window edge. A bucket set holds high-frequency tasks -- ``screen._render``
+  runs tens to hundreds of times a second -- without truncating the count: the
+  bucket count is bounded by the window, not by how often the task ran.
+- **Percentiles** come from the last :data:`MAX_SAMPLES` passes per task.
+  That buffer is bounded by memory, so for a fast task it covers less than
+  the window; the row's ``sample_seconds`` says how much of the window the
+  percentiles actually stand on (``None`` when there are no samples yet).
+  The row's maximum comes from the buckets, so it is the window's maximum.
+
+Both read the same floor, ``now - window``: the buckets keep the boundary
+second whole, and the samples are filtered by their own start time.
 
 Read it with ``GET /api/periodic-tasks`` (the settings toggle is
 ``GET``/``PUT /api/periodic-tasks-setting``).
@@ -51,13 +66,16 @@ TASKS = (CFLOW_WATCH_TICK, CTXSUM_TICK, SYSPERF_TICK, SCREEN_RENDER)
 #: visible a few minutes later.
 WINDOW_S = 600.0
 
-#: Passes kept per task. A 5 s cycle fills this in ~5.7 hours and a per-slice
-#: render much faster; the oldest is dropped rather than the recorder
-#: growing without bound. The issue's window needs 120 samples of a 5 s task,
-#: so this is slack, not a limit on the window.
+#: Passes kept per task for the percentiles. This bounds a per-task buffer by
+#: memory, and it is a limit on the *sample* span, not on the window: the
+#: window's count and total come from the buckets below, which a fast task
+#: (``screen._render`` fills this in about a minute) cannot overflow.
 MAX_SAMPLES = 4096
 
 _Sample = Tuple[float, float]  # (monotonic start, duration seconds)
+#: One second of one task: (second the passes started in, count, total
+#: seconds, longest seconds).
+_Bucket = Tuple[int, int, float, float]
 
 
 def _percentile(values: List[float], q: float) -> Optional[float]:
@@ -72,13 +90,21 @@ class Recorder:
     """Per-task entry/exit timestamps, and the window summary over them."""
 
     def __init__(self, enabled: bool = True, max_samples: int = MAX_SAMPLES,
+                 window_s: float = WINDOW_S,
                  clock: Callable[[], float] = time.monotonic):
         self.enabled = bool(enabled)
         self.max_samples = max(1, int(max_samples))
+        self.window_s = max(1.0, float(window_s))
         self._clock = clock
         self._lock = threading.Lock()
         self._samples: Dict[str, Deque[_Sample]] = {
             name: deque(maxlen=self.max_samples) for name in TASKS
+        }
+        # One bucket per second of the window (plus two so a pass that started
+        # just before the floor's second is not dropped while still inside).
+        bucket_cap = int(math.ceil(self.window_s)) + 2
+        self._buckets: Dict[str, Deque[_Bucket]] = {
+            name: deque(maxlen=bucket_cap) for name in TASKS
         }
 
     def begin(self) -> Optional[float]:
@@ -108,31 +134,56 @@ class Recorder:
             if buf is None:
                 return
             buf.append((started, duration))
+            self._fold(name, started, duration)
+
+    def _fold(self, name: str, started: float, duration: float) -> None:
+        """Add one pass to ``name``'s second bucket (caller holds the lock)."""
+        second = int(math.floor(started))
+        buckets = self._buckets[name]
+        if buckets and buckets[-1][0] == second:
+            _, count, total, longest = buckets[-1]
+            buckets[-1] = (second, count + 1, total + duration,
+                           duration if duration > longest else longest)
+        else:
+            buckets.append((second, 1, duration, duration))
 
     def reset(self) -> None:
         with self._lock:
             for buf in self._samples.values():
+                buf.clear()
+            for buf in self._buckets.values():
                 buf.clear()
 
     def summary(self, window_s: float = WINDOW_S,
                 now: Optional[float] = None) -> List[dict]:
         """One row per task: passes inside the window, total, p50/p99 in ms."""
         moment = self._clock() if now is None else now
-        floor = moment - max(0.0, float(window_s))
+        span = max(0.0, float(window_s))
+        floor = moment - span
+        floor_second = int(math.floor(floor))
         with self._lock:
-            snapshot = {name: list(buf) for name, buf in self._samples.items()}
+            samples = {name: list(buf) for name, buf in self._samples.items()}
+            buckets = {name: list(buf) for name, buf in self._buckets.items()}
         rows = []
         for name in TASKS:
-            durations = sorted(d for started, d in snapshot.get(name, ())
-                               if started >= floor)
-            total = sum(durations)
+            kept = sorted(d for started, d in samples.get(name, ())
+                          if started >= floor)
+            in_window = [b for b in buckets.get(name, ()) if b[0] >= floor_second]
+            count = sum(b[1] for b in in_window)
+            total = sum(b[2] for b in in_window)
+            longest = max((b[3] for b in in_window), default=None)
+            oldest = min((started for started, _ in samples.get(name, ())
+                          if started >= floor), default=None)
+            sample_seconds = (None if oldest is None
+                              else round(min(span, moment - oldest), 3))
             rows.append({
                 "task": name,
-                "count": len(durations),
+                "count": count,
                 "total_ms": round(total * 1000.0, 3),
-                "p50_ms": _rounded(_percentile(durations, 0.50)),
-                "p99_ms": _rounded(_percentile(durations, 0.99)),
-                "max_ms": _rounded(durations[-1] if durations else None),
+                "p50_ms": _rounded(_percentile(kept, 0.50)),
+                "p99_ms": _rounded(_percentile(kept, 0.99)),
+                "max_ms": _rounded(longest),
+                "sample_seconds": sample_seconds,
             })
         return rows
 
