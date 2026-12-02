@@ -94,7 +94,9 @@ nodes:
          않고 그 자식에게 다음 작업을 보내며 reused=true로 보고한다.
       2. spawn — MCP `spawn`에 다음을 준다.
          · `task`: 이슈 id·보드 경로·목표·완료 기준·보고 대상(이 세션)·질문 채널을
-           적는다. 자식 런의 시작 이슈가 된다.
+           적는다. 자식 런의 시작 이슈가 된다. 이슈에 `PLAN AGREED:` 코멘트(부모 plan에서
+           합의한 불변식·수준)가 있으면 task에는 내용을 옮기지 않고 「이슈의 PLAN AGREED
+           코멘트를 읽고 자기 plan의 기본값으로 쓴다」는 한 줄만 적는다.
          · `workflow: improv-worker-v2`, `role: worker`, `issue: ${params.issue}`,
            `cflow_inputs: {issue: ${params.issue}, relation: ${params.relation}}`.
            relation을 생략하지 않는다 — 자식 런은 받은 값을 그대로 쓰고 목표

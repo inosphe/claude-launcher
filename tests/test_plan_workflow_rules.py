@@ -81,3 +81,104 @@ def test_coordinator_prompts_point_at_the_rule():
     prompts = _coordinator_prompts(_coordinator())
     for name in ("align", "investigate", "review-result"):
         assert "coordinator-plan" in prompts[name], name
+
+
+# ── claunch-sq0g4.3: invariants and stance (the worker defines the levels) ────────
+
+AXES = ("risk", "exploration", "refactor")
+LEVELS = ("conservative", "standard", "aggressive")
+CLASSES = ("obvious", "judgment")
+RULINGS = ("agreed", "asked to revise", "excluded")
+
+
+def _worker():
+    return yaml.safe_load((V2 / "improv-worker-v2.yaml").read_text(encoding="utf-8"))
+
+
+def _stance_text():
+    return _worker()["rules"]["plan-stance"]["text"]
+
+
+def test_stance_rule_is_delivered_to_the_planning_nodes():
+    doc = _worker()
+    r = doc["rules"]["plan-stance"]
+    assert r["deliver"] == doc["rules"]["plan-panel"]["deliver"]
+    assert "claunch-sq0g4" in r["why"]
+    for tool in ("plan_set", "plan_get", "plan_node"):
+        assert tool in r["text"] and tool in plan_mcp.TOOL_NAMES
+
+
+def test_stance_rule_names_the_contract_values():
+    text = _stance_text()
+    for word in AXES + LEVELS + CLASSES + RULINGS + ("invariants", "stance", "reopen", "PLAN AGREED"):
+        assert word in text, word
+
+
+def test_stance_rule_defines_every_axis_level_cell():
+    """Nine cells: each axis block lists each level on its own bullet line."""
+    text = _stance_text()
+    matrix = text.split("수준별 행동")[1].split("── 3.")[0]
+    block = None
+    seen = {}
+    for line in matrix.splitlines():
+        stripped = line.strip()
+        if stripped in AXES:
+            block = stripped
+            continue
+        for level in LEVELS:
+            if block and stripped.startswith(f"· {level}:"):
+                seen.setdefault(block, []).append(level)
+    assert seen == {axis: list(LEVELS) for axis in AXES}
+
+
+def test_stance_standard_cells_point_at_the_existing_rules():
+    text = _stance_text()
+    assert "규칙 plan-panel" in text and "규칙 scope-discipline" in text
+
+
+def test_stance_rule_keeps_the_scope_boundary_above_the_level():
+    text = _stance_text().split("── 3.")[1].split("── 4.")[0]
+    assert "scope-discipline" in text and "게이트" in text and "불변식" in text
+
+
+def test_stance_rule_caps_judgment_items_and_forwards_parent_agreement():
+    text = _stance_text()
+    assert "5개 이하" in text
+    assert "obvious로 쓰고" in text and "PLAN AGREED" in text
+
+
+def test_planning_nodes_write_both_sections_and_done_when_requires_them():
+    nodes = _worker()["nodes"]
+    for name in ("coding-plan", "plan-seed"):
+        assert "plan-stance" in nodes[name]["prompt"], name
+        assert "불변식" in nodes[name]["done_when"] and "수준" in nodes[name]["done_when"], name
+
+
+def test_plan_panel_points_at_the_stance_rule():
+    text = _worker()["rules"]["plan-panel"]["text"]
+    assert "plan-stance" in text and "CHANGED your plan's stance" in text
+
+
+def test_returns_and_gates_of_the_planning_nodes_are_unchanged():
+    nodes = _worker()["nodes"]
+    assert nodes["plan-seed"]["returns"] == {"ok": {"plan_waiting": "int?"}}
+    assert set(nodes["coding-plan"]["returns"]["ok"]) == {
+        "brief", "plan_waiting", "difficulty", "recommend", "why", "thread_id"}
+
+
+def test_coordinator_writes_both_sections_and_hands_agreed_values_to_children():
+    doc = _coordinator()
+    rule = doc["rules"]["coordinator-plan"]["text"]
+    assert "plan-stance" in rule and "PLAN AGREED" in rule
+    assert "pending" in rule and "revision_requested" in rule
+    assert "불변식" in doc["nodes"]["align"]["prompt"] and "불변식" in doc["nodes"]["align"]["done_when"]
+    assign = doc["procedures"]["coordinate-issue"]["nodes"]["assign"]
+    assert "PLAN AGREED" in assign["prompt"] and "PLAN AGREED" in assign["done_when"]
+    # the reuse branch (step 2) ends the task, so the hand-over comes before it
+    assert assign["prompt"].index("합의값 전달") < assign["prompt"].index("2. 재사용이면")
+
+
+def test_child_spawn_task_points_at_the_agreement_comment():
+    doc = yaml.safe_load((V2 / "improv-child-spawn-v2.yaml").read_text(encoding="utf-8"))
+    prompt = doc["procedures"]["child-spawn"]["nodes"]["spawn"]["prompt"] if "procedures" in doc else doc["nodes"]["spawn"]["prompt"]
+    assert "PLAN AGREED" in prompt
