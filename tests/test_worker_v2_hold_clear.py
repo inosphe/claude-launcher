@@ -159,23 +159,35 @@ def test_the_bundle_warns_about_marker_words_at_the_line_start(integration_reque
     마커로 읽는다. 묶음 문면이 그 함정을 피하라고 안내해야 한다 — 안내가 없으면
     「없음」을 적으려는 사람이 마커 낱말을 불릿에 그대로 옮겨 착지를 막는다.
     기존 시험(`test_a_marker_may_be_indented_or_a_bullet`)이 그 판독 자체를
-    고정하므로 여기서는 문면의 안내만 잰다. 목록에는 `HOLD`·`BLOCKED`도 든다 —
-    `gates/review_marker.py`가 그 둘도 줄 머리에서 찾는다."""
+    고정하므로 여기서는 문면의 안내만 잰다. 목록은 셋이다 — `review_marker.py`의
+    정규식이 `REVIEWED: pass`·`CHANGES REQUESTED`·`REVIEW SKIPPED` 셋뿐이고
+    `BLOCKED`는 종료 코드 이름, `HOLD`는 그 파일에 없다(재심 지적, s7435-av-1)."""
     assert "불릿 `- `·`* `까지 허용" in integration_request
-    assert "`CHANGES REQUESTED`·`HOLD`·`BLOCKED`·" in integration_request
+    assert "`CHANGES REQUESTED`·`REVIEWED: pass`· `REVIEW SKIPPED` **셋만** 찾는다" in integration_request
+    assert "`BLOCKED`는 그 파일에서 종료 코드" in integration_request
     assert "「미해소 마커」 줄은 반드시 `미해소 마커:`" in integration_request
     assert "불릿 뒤에 마커 낱말을 두지 않는다" in integration_request
 
 
 def test_the_bundle_names_both_readers_and_their_different_ranges(integration_request: str):
-    """리뷰 지적(재심, s7435-av-1): 코드 게이트는 줄 머리 고정이고 확인 4는
-    코멘트 산문을 읽는다 — 목록만 넓히고 범위가 다르다는 사실을 적지 않으면
-    다음 사람이 「문장 중간이면 괜찮다」로 읽는다(claunch-gpgw1.1 실측: 인용한
-    낱말이 제동으로 읽혔다)."""
-    assert "판독기는 둘이고 범위가 다르다" in integration_request
+    """리뷰 지적(재심, s7435-av-1): 코드 게이트는 셋을 줄 머리에서 읽고 확인 4는
+    코멘트 산문에서 마커 낱말(여기에는 `HOLD`·`BLOCKED`도 든다)을 줍는다.
+    두 판독기의 범위와 낱말 목록이 다르다는 사실을 적지 않으면 다음 사람이
+    코드 게이트 목록을 넓히거나, 반대로 산문 인용이 안전하다고 읽는다."""
+    assert "판독기는 둘이고 범위도 읽는 낱말도 다르다" in integration_request
     assert "보드 코멘트의 **산문을 읽어**" in integration_request
-    assert "줄 머리만 피하는 것으로" in integration_request
-    assert "이 묶음 어디에도 그 낱말을 인용하지 않고" in integration_request
+    assert "확인 4가 마커로 보는 낱말은 `CHANGES REQUESTED`·`HOLD`·`BLOCKED` 셋이다" in integration_request
+    assert "「없음」 줄과 해소 기록 줄에는 그 낱말을 인용하지 않고 뜻으로 쓴다" in integration_request
+
+
+def test_a_requirement_line_is_the_exception_to_the_no_quoting_rule(integration_request: str):
+    """재심 지적(s7435-av-1): 「어디에도 인용하지 않는다」는 같은 항목이 요구하는
+    `미해소 마커: <종류> @ <tip>` 줄과 충돌한다 — 그 줄의 `<종류>` 자리에는
+    마커 이름이 반드시 들어간다. 금지는 「없음」·해소 기록 줄로 한정되고
+    미해소 마커 줄은 예외라는 것이 문면에 있어야 두 문장을 함께 지킬 수 있다."""
+    assert "예외는 「미해소 마커」 줄이다" in integration_request
+    assert "`<종류>` 자리에 마커 이름을 그대로 쓴다" in integration_request
+    assert "인용 금지는 그 밖의 줄에만 적용된다" in integration_request
 
 
 def test_the_evidence_bundle_records_a_cleared_hold(integration_request: str):
