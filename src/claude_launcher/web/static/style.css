@@ -13329,6 +13329,20 @@ a.category-ref:hover { text-decoration: underline; }
    user cannot pick any of them. */
 .plan-rediscuss { margin-top: 6px; }
 .plan-rediscuss-note { display: block; margin-top: 2px; color: var(--plan-muted); font-size: 12px; max-width: 440px; }
+/* Invariants and stance (claunch-sq0g4.2). A statement that waits on the user
+   reads like an undecided decision; a settled one like a decided one. */
+.plan-inv-pending > .ptree-label .plan-inv-state, .plan-inv-revision_requested > .ptree-label .plan-inv-state { color: #e3b341; border-color: #e3b341; }
+.plan-inv-agree > .ptree-label .plan-inv-state, .plan-inv-adopted > .ptree-label .plan-inv-state { color: #7ee787; border-color: #2ea043; }
+.plan-inv-exclude { opacity: .72; }
+.plan-inv-exclude > .plan-inv-title { text-decoration: line-through; }
+.plan-chip.plan-inv-converted { color: #e3b341; border-color: #e3b341; }
+.plan-inv-title { margin: 2px 0 0 8px; }
+.plan-invariant > .plan-note, .plan-invariant > .plan-actions, .plan-invariant > .plan-result, .plan-invariant > .plan-told,
+.plan-invariant > .plan-detail, .plan-stance > .plan-detail, .plan-stance > .plan-actions, .plan-stance > .plan-told,
+.plan-stance > .plan-stale, .plan-stance > .plan-result { margin-left: 8px; }
+.plan-invariant > .plan-note { max-width: 440px; }
+.plan-chip.plan-stance-user { color: #79b8ff; border-color: #427fdf; }
+.plan-levels .wf-btn.plan-level-on, .plan-levels .plan-level-on { border-color: #427fdf; color: #79b8ff; font-weight: 600; }
 
 /* ---- Briefing and prompt packs pane (packs-pane.js, ↻ rebrief, claunch-6esft.1) ---- */
 .packs-host {
