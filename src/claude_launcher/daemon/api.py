@@ -3162,9 +3162,11 @@ def shared_prebuild_targets() -> tuple:
     Only the dashboard's own repeated polls are here. The session rail polls
     ``/api/sessions?view=rail&state=current`` every five seconds (app.js,
     ``refreshSessions``) and the rail's Beads pills poll ``/api/beads/queues``;
-    each is the default, no-argument form of its route, so a page that adds
-    its own filters (``project``, ``fields``, a Beads fold) keeps today's
-    request path. ``/api/beads`` (the fleet view) is deliberately absent: its
+    each is the default, no-argument form of its route. A page that adds its
+    own filters (``fields``, a Beads fold) keeps today's request path; the
+    rail's ``project`` filter is a :class:`shared_reads.Variant` instead --
+    built by the request path, served for ``VARIANT_MAX_AGE`` (claunch-qs9ii).
+    ``/api/beads`` (the fleet view) is deliberately absent: its
     regular reader is the five-minute timeline collector, and paying a
     permanent precompute for a 9.8 MB answer is not what that consumer needs
     (claunch-0ephi.12 owns it).
@@ -3183,6 +3185,22 @@ def shared_prebuild_targets() -> tuple:
                     "sessions", "/api/sessions",
                     (("view", "rail"), ("state", "current")),
                 ),
+            ),
+            # The same poll with a project filter on it (claunch-qs9ii): the
+            # builder does not warm one per project, but the request path's
+            # answer is served for VARIANT_MAX_AGE -- past the base ceiling
+            # and through a session write -- so a dashboard that narrows by
+            # project does not rebuild the registry walk on every poll. The
+            # two entries differ only in whether ``state=current`` is written
+            # out; the handler answers both from the same default. Any other
+            # parameter (state=all, the ended page, fields=...) is not a
+            # variant and keeps the base rules.
+            variants=(
+                shared_reads.Variant("/api/sessions", (("view", "rail"),),
+                                     variable=("project",)),
+                shared_reads.Variant(
+                    "/api/sessions", (("view", "rail"), ("state", "current")),
+                    variable=("project",)),
             ),
         ),
         shared_reads.PrebuildTarget(

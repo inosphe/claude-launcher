@@ -437,14 +437,15 @@ class _AliveBuilder:
 
 async def _serve_prebuilt(*, max_age=4.0, clock=None, handler=None,
                           path="/api/_test/counted", prebuild=True,
-                          overrides=None):
+                          overrides=None, variants=()):
     mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
     app = build_app(mgr, "sekrit", started_at=time.monotonic(),
                     shared_read_max_age=max_age)
     handler = handler or _Stable()
     target = shared_reads.PrebuildTarget(
         name="counted", handler=handler,
-        specs=(shared_reads.Prebuild("counted", path),))
+        specs=(shared_reads.Prebuild("counted", path),),
+        variants=tuple(variants))
     reads = SharedReads(max_age, clock=clock or time.monotonic, rules=RULES,
                         overrides={} if overrides is None else overrides,
                         prebuild=(target,) if prebuild else ())
@@ -543,6 +544,20 @@ def test_the_prebuild_keys_are_the_dashboards_own_polls(home):
     assert all(t.name != "beads-fleet" for t in targets.values())
     # The handler is the inner one, so a build never re-enters the read path.
     assert targets["sessions"].handler is api_mod._sessions_list.__wrapped__
+    # The rail's project filter is a variant, not a warmed key (claunch-qs9ii):
+    # the builder pays nothing for it, the request path serves it for the
+    # longer window -- and no other query of the route is widened with it.
+    variants = targets["sessions"].variants
+    assert any(
+        v.path == "/api/sessions" and ("view", "rail") in v.query
+        and v.variable == ("project",) for v in variants), variants
+    assert all(v.path == "/api/sessions" for v in variants)
+    assert not any(
+        v.matches(("sessions", "/api/sessions",
+                   (("state", "all"), ("view", "rail"))))
+        for v in variants)
+    assert all(
+        v.max_age == shared_reads.VARIANT_MAX_AGE for v in variants)
     # What app.js actually polls, read from the client source.
     source = (Path(api_mod.__file__).parent.parent / "web" / "static" / "app.js").read_text()
     assert "/api/sessions?view=rail&state=" in source
@@ -666,6 +681,92 @@ def test_a_key_the_builder_does_not_warm_keeps_the_base_max_age(home):
             stats = reads.stats()["routes"]["counted"]
             assert stats["computes"] == 2, stats
             assert stats["fallbacks"] == 0, stats
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_variant_key_is_served_past_the_base_ceiling(home):
+    """A declared variant -- the rail with ``?project=`` (claunch-qs9ii) --
+    is the request path's answer, served for VARIANT_MAX_AGE rather than the
+    base max_age. The mutation this holds: drop the variant declaration and
+    the key is rebuilt after 4 s, on every poll of a 5 s poller."""
+
+    async def run():
+        clock = Clock()
+        client, reads, handler = await _serve_prebuilt(
+            clock=clock,
+            variants=(shared_reads.Variant(
+                "/api/_test/counted", (("view", "rail"),), variable=("project",)),))
+        try:
+            reads._app = client.app
+            reads._builder = _AliveBuilder()
+            path = "/api/_test/counted?view=rail&project=claunch"
+            await _get(client, path)
+            assert reads.stats()["routes"]["counted"]["computes"] == 1
+            clock.now += 5          # past the base 4 s, inside the 12 s window
+            await _get(client, path)
+            stats = reads.stats()["routes"]["counted"]
+            assert stats["computes"] == 1 and stats["hits"] == 1, stats
+            clock.now += 8          # past VARIANT_MAX_AGE (13 s since the build)
+            await _get(client, path)
+            assert reads.stats()["routes"]["counted"]["computes"] == 2
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_variant_key_is_served_through_a_write_within_its_window(home):
+    """The parent's landing condition: inside the variant's window a session
+    write bumps the generation, and the stored answer is still served. The
+    cost is the documented staleness -- at most VARIANT_MAX_AGE seconds -- not
+    a rebuild on the next poll (claunch-qs9ii)."""
+
+    async def run():
+        clock = Clock()
+        client, reads, handler = await _serve_prebuilt(
+            clock=clock,
+            variants=(shared_reads.Variant(
+                "/api/_test/counted", (("view", "rail"),), variable=("project",)),))
+        try:
+            reads._app = client.app
+            reads._builder = _AliveBuilder()
+            path = "/api/_test/counted?view=rail&project=claunch"
+            await _get(client, path)
+            reads.wrote("POST", "/api/_test/w/{x}", 200)
+            clock.now += 5
+            await _get(client, path)
+            stats = reads.stats()["routes"]["counted"]
+            assert stats["computes"] == 1 and stats["hits"] == 1, stats
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_key_outside_the_variant_family_keeps_the_base_rules(home):
+    """The variant names the parameters that may vary (``project``); any other
+    parameter keeps the base ceiling, so ``state=all`` is not widened with it
+    (the review's finding, claunch-0ephi.10)."""
+
+    async def run():
+        clock = Clock()
+        client, reads, handler = await _serve_prebuilt(
+            clock=clock,
+            variants=(shared_reads.Variant(
+                "/api/_test/counted", (("view", "rail"),), variable=("project",)),))
+        try:
+            reads._app = client.app
+            reads._builder = _AliveBuilder()
+            other = "/api/_test/counted?view=rail&state=all"
+            await _get(client, other)
+            assert reads.stats()["routes"]["counted"]["computes"] == 1
+            clock.now += 5          # past the base 4 s, inside the variant window
+            await _get(client, other)
+            stats = reads.stats()["routes"]["counted"]
+            assert stats["computes"] == 2, stats
         finally:
             await client.close()
 
