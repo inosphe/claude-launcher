@@ -3188,6 +3188,8 @@ _LIVE_KEYS = (
     "cflow2_renudge_interval",
     # read by daemon/cflow2_clock.py at every fork-pool check (claunch-az237.11.1)
     "cflow2_fork_queue_max",
+    # read by daemon/cflow2_clock.py at every fork-callee check (claunch-i4fne)
+    "cflow2_fork_callee_max",
     "cflow_ping", "cflow_ping_interval", "cflow_ping_message",
     # read by /api/model-prices on every dashboard poll (claunch-efihh)
     "model_price_currency",

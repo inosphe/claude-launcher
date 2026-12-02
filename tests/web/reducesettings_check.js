@@ -66,6 +66,7 @@ const DEFAULTS = {
   "compaction.hook": true, "compaction.pty": true, "compaction.ctxsize": true,
   "compaction.ctx_drop": 0.3, "compaction.ctx_cooltime": 300.0, "compaction.measure": false,
   cflow2_renudge_interval: 600.0, cflow2_fork_queue_max: 600.0,
+  cflow2_fork_callee_max: 1800.0,
 };
 // The thread tool and limit keys (claunch-2ybw3.16): their own two cards.
 const THREAD_DEFAULTS = {

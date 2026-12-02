@@ -1280,6 +1280,12 @@ DAEMON_DEFAULTS = {
     # it runs inline at its call site. A call's own ``queue_max`` may only
     # shorten it. Read live by the clock on every pass.
     "cflow2_fork_queue_max": 600.0,
+    # How long a fork-mode call (an ``invoke`` or a task's ``fork_calls``) may
+    # stand on a live quick-fork copy before the daemon stops the copy and
+    # runs the callee inline (claunch-i4fne). The clock then journals the
+    # wait and the reason. 0 or less disables the cap. Read live by the clock
+    # on every pass; the code that reads it needs a daemon restart.
+    "cflow2_fork_callee_max": 1800.0,
     # claunch reposync (claunch-dh73y): "ask" -- a sync that pushes to the
     # shared remote waits for a person (a y/N prompt at the user's own
     # terminal, the web UI's approval card for an agent session); "auto" --

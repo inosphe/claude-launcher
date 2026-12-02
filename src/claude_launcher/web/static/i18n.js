@@ -899,6 +899,10 @@
       en: "How long a fork-mode call waits for a free place in its session's fork pool (3 running forks) before it runs inline at its call site. A call's queue_max may only shorten it.",
       ko: "fork 모드 호출이 세션의 fork 풀(실행 중 fork 3개)에서 자리를 기다리는 최대 시간입니다. 이 시간이 지나면 호출 자리에서 인라인으로 실행합니다. 호출의 queue_max는 이 값을 줄이기만 합니다.",
     },
+    "settings.reduceSettings.row.cflow2_fork_callee_max": {
+      en: "How long a fork-mode call stands on a live quick-fork copy before the daemon stops the copy and runs the callee inline. The clock journals the wait and the reason.",
+      ko: "fork 모드 호출이 살아 있는 quick-fork 복사본을 기다리는 최대 시간입니다. 이 시간이 지나면 데몬이 복사본을 멈추고 callee를 인라인으로 이어 갑니다. 0이면 상한이 없고, 대기 시간과 사유는 저널에 남습니다.",
+    },
     "settings.reduceSettings.row.compaction.ctx_cooltime": {
       en: "At most one context size read per session in this many seconds.",
       ko: "세션당 이 초 수마다 컨텍스트 크기를 최대 한 번 읽습니다.",

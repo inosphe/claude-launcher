@@ -6669,6 +6669,8 @@ REDUCE_SETTINGS_FIELDS = {
     "cflow2_renudge_interval": (float, 0.0, 86400.0),
     # The fork pool's longest wait (claunch-az237.11.1); 0 = inline at once.
     "cflow2_fork_queue_max": (float, 0.0, 86400.0),
+    # A fork call's longest stand on a live copy (claunch-i4fne); 0 = no cap.
+    "cflow2_fork_callee_max": (float, 0.0, 86400.0),
     # The thread MCP tools (claunch-2ybw3.16): read by threads_mcp.policy on
     # every tool call; the ranges are threads_mcp.SETTINGS'.
     **{key: (int, low, high) for key, (_d, low, high) in threads_mcp.SETTINGS.items()},

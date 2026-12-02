@@ -5701,7 +5701,8 @@ def call_forked(call_id: str, copy: str, *, cwd: Optional[str] = None,
         fork = rec.setdefault("fork", {})
         if fork.get("status") != FORK_QUEUED:
             raise FlowError(f"call {call_id}: fork is {fork.get('status')}, not queued")
-        fork.update({"status": FORK_RUNNING, "session": copy, "started": store_mod.utcnow()})
+        fork.update({"status": FORK_RUNNING, "session": copy, "started": store_mod.utcnow(),
+                     "started_ts": r.now})
         r.emit("call_forked", call=call_id, node=rec.get("node"), procedure=rec.get("procedure"),
                session=copy)
         out.update(rec)
@@ -5712,14 +5713,24 @@ def call_forked(call_id: str, copy: str, *, cwd: Optional[str] = None,
 
 
 def call_fork_fallback(call_id: str, cause: str, *, cwd: Optional[str] = None,
-                       scope: Optional[str] = None, now: Optional[float] = None
-                       ) -> Dict[str, Any]:
+                       scope: Optional[str] = None, now: Optional[float] = None,
+                       waited: Optional[float] = None,
+                       copy_exited: Optional[bool] = None) -> Dict[str, Any]:
     """Fork-mode call ``call_id`` could not run in a fork (the harness has
     no conversation to copy, the driver is a quick-fork, too little context
-    is left, the copy ended without the callee's result): it runs inline,
-    driven by the calling run's driver, and the fallback is recorded where
-    the session card, the header and the notification read it."""
+    is left, the copy ended or held the callee past its wait cap): it runs
+    inline, driven by the calling run's driver, and the fallback is recorded
+    where the session card, the header and the notification read it.
+
+    ``waited`` is the seconds the call stood on its fork copy (journaled as
+    ``waited_seconds``), and ``copy_exited`` says the copy was seen gone
+    before its driver role moved to the calling run (claunch-i4fne)."""
     out: Dict[str, Any] = {}
+    extra = {}
+    if waited is not None:
+        extra["waited_seconds"] = round(float(waited), 1)
+    if copy_exited is not None:
+        extra["copy_exited"] = bool(copy_exited)
 
     def op(r: Run) -> None:
         rec = (r.state.get("calls") or {}).get(call_id)
@@ -5731,7 +5742,7 @@ def call_fork_fallback(call_id: str, cause: str, *, cwd: Optional[str] = None,
                      "at": store_mod.utcnow()})
         rec["mode"] = CALL_MODE_INLINE
         rec["fallback"] = {"cause": str(cause or ""), "at": fork["at"],
-                           **({"fork_session": was} if was else {})}
+                           **({"fork_session": was} if was else {}), **extra}
         if rec.get("handle") and rec.get("instance") == rec.get("owner"):
             # an async invoke already left its node (it forked, or waited in
             # the pool): the driver drives the callee first, where it stands
@@ -5739,11 +5750,69 @@ def call_fork_fallback(call_id: str, cause: str, *, cwd: Optional[str] = None,
             rec["preempt"] = True
         r.emit("fallback", cause=f"fork call refused: {cause}", route="inline",
                decision="call", call=call_id, node=rec.get("node"),
-               procedure=rec.get("procedure"))
+               procedure=rec.get("procedure"), **extra)
         out.update(rec)
         out["driver"] = rec.get("driver") or acting_session(r.state)
     _mutate(cwd, scope, now, op)
     _set_callee_driver(out, str(out.get("driver") or ""))
+    return out
+
+
+def fork_call_stopping(call_id: str, cause: str, *, waited: Optional[float] = None,
+                       cwd: Optional[str] = None, scope: Optional[str] = None,
+                       now: Optional[float] = None) -> Dict[str, Any]:
+    """A running fork-mode call holds a live copy that is not finishing (its
+    callee wait cap passed, or its callee reports ``driver_mcp_stale``): the
+    clock records that it asked the copy to stop, so the fallback can wait
+    for the copy's exit before the calling run's driver takes the callee
+    over (claunch-i4fne). Idempotent: an existing request is kept."""
+    out: Dict[str, Any] = {}
+
+    def op(r: Run) -> None:
+        rec = (r.state.get("calls") or {}).get(call_id)
+        if not rec or rec.get("status") != CALL_OPEN:
+            return
+        fork = rec.setdefault("fork", {})
+        if fork.get("status") != FORK_RUNNING or fork.get("stopping"):
+            return
+        entry = {"requested": store_mod.utcnow(), "requested_ts": r.now,
+                 "why": str(cause or "")}
+        if waited is not None:
+            entry["waited_seconds"] = round(float(waited), 1)
+        fork["stopping"] = entry
+        r.emit("call_fork_stop", call=call_id, node=rec.get("node"),
+               procedure=rec.get("procedure"), session=fork.get("session"),
+               why=str(cause or ""), **({"waited_seconds": entry["waited_seconds"]}
+                                        if "waited_seconds" in entry else {}))
+        out.update(fork)
+    _mutate(cwd, scope, now, op)
+    return out
+
+
+def fork_call_stop_failed(call_id: str, *, cwd: Optional[str] = None,
+                          scope: Optional[str] = None,
+                          now: Optional[float] = None) -> Dict[str, Any]:
+    """The copy of a running fork-mode call did not stop within the clock's
+    grace: recorded once so the driver is told the call is not fallen back
+    and the copy has to be killed by hand (claunch-i4fne)."""
+    out: Dict[str, Any] = {}
+
+    def op(r: Run) -> None:
+        rec = (r.state.get("calls") or {}).get(call_id)
+        if not rec or rec.get("status") != CALL_OPEN:
+            return
+        fork = rec.setdefault("fork", {})
+        stop = fork.get("stopping") or {}
+        if fork.get("status") != FORK_RUNNING or not stop or stop.get("gave_up"):
+            return
+        stop["gave_up"] = store_mod.utcnow()
+        stop["gave_up_ts"] = r.now
+        fork["stopping"] = stop
+        r.emit("call_fork_stop_failed", call=call_id, node=rec.get("node"),
+               procedure=rec.get("procedure"), session=fork.get("session"),
+               why=stop.get("why") or "")
+        out.update(fork)
+    _mutate(cwd, scope, now, op)
     return out
 
 
