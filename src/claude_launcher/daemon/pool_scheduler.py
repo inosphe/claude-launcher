@@ -785,13 +785,17 @@ class PoolScheduler:
         local, remote = self._live_refs()
         return row["ref"] in (local if row["where"] == "local" else remote)
 
-    async def _delete_row(self, row: dict, plan: dict) -> bool:
+    async def _delete_row(self, row: dict, plan: dict) -> str:
+        """``deleted``, ``live`` (a request or job accounts for the ref now,
+        nothing was tried) or ``failed`` (git did not delete it)."""
         if self._live_now(row):
-            return False
+            return "live"
         if row["where"] == "local":
-            return await asyncio.to_thread(pool_ref.delete_local, row["top"], row["ref"])
-        return await asyncio.to_thread(self._delete_remote, row["top"], plan["remote"],
-                                       row["ref"], plan["timeout"])
+            done = await asyncio.to_thread(pool_ref.delete_local, row["top"], row["ref"])
+        else:
+            done = await asyncio.to_thread(self._delete_remote, row["top"], plan["remote"],
+                                           row["ref"], plan["timeout"])
+        return "deleted" if done else "failed"
 
     async def sweep_refs(self) -> List[dict]:
         """Delete the refs nobody accounts for once they were seen so for
@@ -804,7 +808,7 @@ class PoolScheduler:
         for row in rows:
             if row["state"] != "orphan" or row.get("orphan_for", 0) < plan["grace"]:
                 continue
-            if await self._delete_row(row, plan):
+            if await self._delete_row(row, plan) == "deleted":
                 self._orphans.pop((row["where"], row["top"], row["ref"]), None)
                 deleted.append(row)
                 log.info("pool scheduler: deleted orphan %s ref %s", row["where"], row["ref"])
@@ -835,9 +839,12 @@ class PoolScheduler:
         deleted = []
         if apply:
             for row in chosen:
-                if await self._delete_row(row, plan):
+                outcome = await self._delete_row(row, plan)
+                if outcome == "deleted":
                     self._orphans.pop((row["where"], row["top"], row["ref"]), None)
                     deleted.append(row)
+                elif outcome == "live":
+                    refused.append(dict(row, why="a request or job accounts for it now"))
                 else:
                     refused.append(dict(row, why="the deletion failed"))
         return {"applied": apply, "deleted" if apply else "would_delete": deleted if apply else chosen,

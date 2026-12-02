@@ -1827,5 +1827,6 @@ def test_a_ref_that_became_live_during_the_scan_is_not_deleted(tmp_path, repo):
         return await rig.sched.cleanup_refs(None, apply=True)
 
     answer = asyncio.run(run())
-    assert answer["deleted"] == [] and answer["refused"][0]["why"] == "the deletion failed"
+    assert answer["deleted"] == [] and (
+        answer["refused"][0]["why"] == "a request or job accounts for it now")
     assert "refs/claunch/pool/late.1" in _git(bare, "for-each-ref", "--format=%(refname)")
