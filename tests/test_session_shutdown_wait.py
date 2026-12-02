@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import time
 
+from claude_launcher.daemon import paths
 from claude_launcher.daemon import session as session_mod
 from claude_launcher.daemon.harness import SessionDef
 from test_daemon_e2e import _manager, _register_py_harness, _wait_screen
@@ -77,3 +78,73 @@ def test_a_program_that_does_not_end_is_forced_after_the_grace(home, tmp_path):
     # The soft signal, then -- once the grace ran out -- the forced one.
     assert calls == [False, True], calls
     assert elapsed >= 0.5, elapsed
+
+
+def _slow_drain(session, seconds: float) -> None:
+    """Make the off-loop tail drain take ``seconds``, so the finish task
+    outlives ``exited`` -- the window the restart guard and archive race."""
+
+    real = session._feeder.drain_now_async
+
+    async def slow() -> None:
+        await asyncio.sleep(seconds)
+        await real()
+
+    session._feeder.drain_now_async = slow
+
+
+def test_shutdown_waits_for_the_drained_tail_and_its_hook(home, tmp_path):
+    """``shutdown`` returns after the record is written and the hook ran.
+
+    claunch-0ephi.6 review: ``_finish`` sets ``exited`` before it drains the
+    tail off the loop, so a shutdown that only watched ``exited`` would
+    return while ``_write_meta`` and ``on_exit`` were still pending -- an
+    archive moved the directory out from under the late meta write.
+    """
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        session = mgr.create(SessionDef(name="t3", harness="py", cwd=str(tmp_path)))
+        await _wait_screen(session, "READY")
+        _slow_drain(session, 0.3)
+        order = []
+        session.on_exit = lambda s: order.append("hook")
+        await session.shutdown(grace=10.0)
+        order.append("returned")
+        return session, order
+
+    session, order = asyncio.run(run())
+    assert session.exited and session._finished
+    assert order == ["hook", "returned"], order
+    meta = paths.session_dir("t3") / "meta.json"
+    assert meta.exists()
+
+
+def test_a_restart_guard_holds_the_hook_until_the_tail_is_finished(home, tmp_path):
+    """Under the restart guard, exit hooks must not run.
+
+    ``_restart_exit_hooks`` defers permanent-exit effects while a restart is
+    undecided; ``_session_exited`` sees the guard and marks the hooks owed
+    instead of running them. That only happens if ``on_exit`` fires before
+    ``shutdown`` returns -- with an off-loop drain it fires later unless
+    shutdown waits for the finish (claunch-0ephi.6 review).
+    """
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        session = mgr.create(SessionDef(name="t4", harness="py", cwd=str(tmp_path)))
+        await _wait_screen(session, "READY")
+        _slow_drain(session, 0.3)
+        hooks = []
+        mgr.exit_hooks.append(lambda s: hooks.append(s.sdef.name))
+        with mgr._restart_exit_hooks(session):
+            await session.shutdown(grace=10.0)
+            # The finish -- and with it on_exit -- is done before shutdown
+            # returns, so the guard already saw it.
+            assert session._finished
+            assert hooks == [], hooks
+        return session, hooks
+
+    asyncio.run(run())

@@ -21,9 +21,13 @@ only ever overwrites in place and the wheel has nothing to scroll.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import os
 import re
 from collections import deque
 import logging
+import sys
+import threading
 import time
 from typing import Callable, Deque, List, Optional, Set, Tuple
 
@@ -172,10 +176,66 @@ for _event in sorted(pyte.HistoryScreen._wrapped):
 del _event
 
 
+# --------------------------------------------------------------------------- #
+# render threads
+# --------------------------------------------------------------------------- #
+#: Whether pyte renders on a worker thread (claunch-0ephi.6). The daemon runs
+#: free-threaded CPython (3.14t) on this machine, where the render is real
+#: parallel work; on a GIL build moving it to a thread buys no wall time and
+#: only adds a lock and a hand-off on the path that reads the grid, so the
+#: loop keeps it there (user decision th-69a3a7 m-a7fe7238).
+def renders_off_loop() -> bool:
+    checker = getattr(sys, "_is_gil_enabled", None)
+    if checker is None:
+        # An interpreter too old to say: treat it as a GIL build, like
+        # ``daemon/pools.py`` does. Only a free-threaded build says so.
+        return False
+    return not checker()
+
+
+#: One pool shared by every session: a thread per session would be thousands
+#: of threads, and a promise of parallelism the host cannot keep. Four is
+#: enough for the burst case (one session flooding) and bounded for the fleet.
+RENDER_THREADS = max(1, min(4, os.cpu_count() or 1))
+
+_render_pool: Optional[ThreadPoolExecutor] = None
+_render_pool_lock = threading.Lock()
+
+
+def render_pool() -> ThreadPoolExecutor:
+    """The daemon-wide pool that pyte renders on (see :func:`renders_off_loop`)."""
+    global _render_pool
+    with _render_pool_lock:
+        if _render_pool is None:
+            _render_pool = ThreadPoolExecutor(
+                max_workers=RENDER_THREADS, thread_name_prefix="screen-render"
+            )
+        return _render_pool
+
+
+def shutdown_render_pool() -> None:
+    """Let the render pool finish and stop it (daemon shutdown, tests)."""
+    global _render_pool
+    with _render_pool_lock:
+        pool, _render_pool = _render_pool, None
+    if pool is not None:
+        pool.shutdown(wait=True)
+
+
 class ScreenState:
-    """A pyte-backed screen + scrollback with launcher-specific helpers."""
+    """A pyte-backed screen + scrollback with launcher-specific helpers.
+
+    Since the render can run on a worker thread (``renders_off_loop``,
+    claunch-0ephi.6), every read and write of the grid goes through
+    :attr:`_grid_lock`. The lock is held for one render *slice* (a few
+    milliseconds), never for a burst: the feeder slices, and so does
+    :meth:`ScreenFeeder.drain_now`. The private-mode flags
+    (:meth:`track_modes`) stay outside it — they must move with the input,
+    not wait for a render.
+    """
 
     def __init__(self, cols: int, rows: int, history: int = 5000) -> None:
+        self._grid_lock = threading.RLock()
         self._screen = _HistoryScreen(cols, rows, history=history, ratio=0.5)
         self._stream = pyte.ByteStream(self._screen)
         self._mode_tail = b""
@@ -226,11 +286,13 @@ class ScreenState:
 
     @property
     def cols(self) -> int:
-        return self._screen.columns
+        with self._grid_lock:
+            return self._screen.columns
 
     @property
     def rows(self) -> int:
-        return self._screen.lines
+        with self._grid_lock:
+            return self._screen.lines
 
     def feed(self, data: bytes) -> None:
         """Track modes and render, in one go — the synchronous path.
@@ -260,9 +322,15 @@ class ScreenState:
 
         What reaches pyte is filtered first: see
         :meth:`_strip_unparseable_csi` for the sequences it cannot be given.
+
+        Runs on a render thread when the build is free-threaded; the grid
+        lock makes a reader that runs meanwhile wait for this call, not for
+        whatever it is part of. Callers therefore hand it slices, never a
+        burst (claunch-0ephi.6).
         """
-        self._stream.feed(self._strip_unparseable_csi(data))
-        self._revision += 1
+        with self._grid_lock:
+            self._stream.feed(self._strip_unparseable_csi(data))
+            self._revision += 1
 
     def _strip_unparseable_csi(self, data: bytes) -> bytes:
         """``data`` minus the CSI sequences pyte mis-reads (:data:`_CSI_UNPARSEABLE`).
@@ -402,8 +470,9 @@ class ScreenState:
         self.feed_render(b"\r\n" * self._screen.lines)
 
     def resize(self, cols: int, rows: int) -> None:
-        self._screen.resize(lines=rows, columns=cols)
-        self._revision += 1
+        with self._grid_lock:
+            self._screen.resize(lines=rows, columns=cols)
+            self._revision += 1
 
     def adopt(self, other: "ScreenState") -> None:
         """Take ``other``'s whole state in place, keeping this object.
@@ -415,21 +484,29 @@ class ScreenState:
         being built -- a resize, a new history bound from a viewer focusing
         -- is applied again on top, and nothing cached about the old grid
         survives the swap.
+
+        The grid lock (and this object's identity as the one readers hold)
+        stays ``self``'s: a reader that is inside a call when the swap lands
+        must still be waiting on the lock it will next take.
         """
-        cols, rows = self.cols, self.rows
-        limit, revision = self.history_limit, self._revision
-        self.__dict__.update(other.__dict__)
-        self._revision = max(revision, self._revision) + 1
-        self._hashes = None
-        self._line_cache = None
-        if self.history_limit != limit:
-            self.set_history_limit(limit)
-        if (self.cols, self.rows) != (cols, rows):
-            self.resize(cols, rows)
+        with self._grid_lock:
+            cols, rows = self.cols, self.rows
+            limit, revision = self.history_limit, self._revision
+            lock = self._grid_lock
+            self.__dict__.update(other.__dict__)
+            self._grid_lock = lock
+            self._revision = max(revision, self._revision) + 1
+            self._hashes = None
+            self._line_cache = None
+            if self.history_limit != limit:
+                self.set_history_limit(limit)
+            if (self.cols, self.rows) != (cols, rows):
+                self.resize(cols, rows)
 
     @property
     def history_limit(self) -> int:
-        return self._screen.history.size
+        with self._grid_lock:
+            return self._screen.history.size
 
     def set_history_limit(self, lines: int) -> None:
         """Re-bound the scrollback to ``lines``, keeping its newest rows.
@@ -439,26 +516,27 @@ class ScreenState:
         transcript log still has them); growing keeps everything and lets
         the history fill further from here.
         """
-        lines = max(0, int(lines))
-        h = self._screen.history
-        if h.size == lines:
-            return
-        top = deque(list(h.top)[-lines:] if lines else (), maxlen=lines)
-        bottom = deque(list(h.bottom)[:lines] if lines else (), maxlen=lines)
-        # ``position`` counts from the bottom: ``size`` means "showing the
-        # live screen", less means scrolled up by the difference. Keep that
-        # offset (bounded by what ``bottom`` still holds) rather than the raw
-        # number -- pyte's ``before_event`` spins ``next_page()`` until
-        # ``position == size``, and with an empty ``bottom`` that never
-        # advances, so a stale ``position`` below the new size hangs the feed.
-        scrolled = min(h.size - h.position, len(bottom))
-        self._screen.history = h._replace(
-            top=top, bottom=bottom, size=lines, position=lines - scrolled
-        )
-        self._revision += 1
-        # pyte marks no rows for this, and the grid a page turn draws from
-        # has changed, so the per-row cache cannot be carried across it.
-        self._line_cache = None
+        with self._grid_lock:
+            lines = max(0, int(lines))
+            h = self._screen.history
+            if h.size == lines:
+                return
+            top = deque(list(h.top)[-lines:] if lines else (), maxlen=lines)
+            bottom = deque(list(h.bottom)[:lines] if lines else (), maxlen=lines)
+            # ``position`` counts from the bottom: ``size`` means "showing the
+            # live screen", less means scrolled up by the difference. Keep that
+            # offset (bounded by what ``bottom`` still holds) rather than the raw
+            # number -- pyte's ``before_event`` spins ``next_page()`` until
+            # ``position == size``, and with an empty ``bottom`` that never
+            # advances, so a stale ``position`` below the new size hangs the feed.
+            scrolled = min(h.size - h.position, len(bottom))
+            self._screen.history = h._replace(
+                top=top, bottom=bottom, size=lines, position=lines - scrolled
+            )
+            self._revision += 1
+            # pyte marks no rows for this, and the grid a page turn draws from
+            # has changed, so the per-row cache cannot be carried across it.
+            self._line_cache = None
 
     # ------------------------------------------------------------------ #
     # capture
@@ -503,7 +581,8 @@ class ScreenState:
         row at a time, through :meth:`_row_text`.
         """
         screen = self._screen
-        return [self._row_text(screen.buffer[y]) for y in range(screen.lines)]
+        with self._grid_lock:
+            return [self._row_text(screen.buffer[y]) for y in range(screen.lines)]
 
     def render_history(self) -> List[str]:
         """Scrolled-off lines (oldest first), right-trimmed.
@@ -519,12 +598,14 @@ class ScreenState:
         # width is ``columns``; a column past the written cells reads as the
         # row's default char -- which :meth:`_row_text` fills in without
         # asking pyte for each one.
-        return [self._row_text(line) for line in self._screen.history.top]
+        with self._grid_lock:
+            return [self._row_text(line) for line in self._screen.history.top]
 
     @property
     def history_len(self) -> int:
         """Scrolled-off lines available for virtual scroll (oldest first)."""
-        return len(self._screen.history.top)
+        with self._grid_lock:
+            return len(self._screen.history.top)
 
     def history_sequence(self, limit: int = HISTORY_SEED_LINES) -> bytes:
         """The tail of the scrollback, as bytes that fill a terminal's own.
@@ -545,22 +626,24 @@ class ScreenState:
         session running a TUI that repaints instead of scrolling. Callers
         skip this entirely on the alternate screen; see ``ws.py``.
         """
-        history = self._screen.history.top
-        if not history or limit <= 0:
-            return b""
-        rows = list(history)[-limit:]
-        parts = ["\x1b[?1049l\x1b[2J\x1b[H"]
-        for i, row in enumerate(rows):
-            if i:
-                parts.append("\r\n")
-            parts.append(self._row_with_attrs(row))
-        parts.append("\x1b[0m\r\n")
-        return "".join(parts).encode("utf-8")
+        with self._grid_lock:
+            history = self._screen.history.top
+            if not history or limit <= 0:
+                return b""
+            rows = list(history)[-limit:]
+            parts = ["\x1b[?1049l\x1b[2J\x1b[H"]
+            for i, row in enumerate(rows):
+                if i:
+                    parts.append("\r\n")
+                parts.append(self._row_with_attrs(row))
+            parts.append("\x1b[0m\r\n")
+            return "".join(parts).encode("utf-8")
 
     def cursor(self) -> Tuple[int, int]:
         """Cursor position as (x, y), zero-based."""
-        c = self._screen.cursor
-        return (c.x, c.y)
+        with self._grid_lock:
+            c = self._screen.cursor
+            return (c.x, c.y)
 
     def line_hashes(self) -> Tuple[int, ...]:
         """A cheap per-row fingerprint of the visible grid (for idle detection).
@@ -593,23 +676,24 @@ class ScreenState:
         that move the grid without pyte's bookkeeping (``set_history_limit``)
         drop the cache instead.
         """
-        if self._hashes is not None and self._hashes[0] == self._revision:
-            return self._hashes[1]
-        screen = self._screen
-        rows = screen.lines
-        cache = self._line_cache
-        if cache is None or len(cache) != rows:
-            cache = [0] * rows
-            changed = range(rows)
-        else:
-            changed = [y for y in screen.dirty if 0 <= y < rows]
-        for y in changed:
-            cache[y] = self._hash_line(y)
-        screen.dirty.clear()
-        self._line_cache = cache
-        out = tuple(cache)
-        self._hashes = (self._revision, out)
-        return out
+        with self._grid_lock:
+            if self._hashes is not None and self._hashes[0] == self._revision:
+                return self._hashes[1]
+            screen = self._screen
+            rows = screen.lines
+            cache = self._line_cache
+            if cache is None or len(cache) != rows:
+                cache = [0] * rows
+                changed = range(rows)
+            else:
+                changed = [y for y in screen.dirty if 0 <= y < rows]
+            for y in changed:
+                cache[y] = self._hash_line(y)
+            screen.dirty.clear()
+            self._line_cache = cache
+            out = tuple(cache)
+            self._hashes = (self._revision, out)
+            return out
 
     def _hash_line(self, y: int) -> int:
         """One row's fingerprint, read the way :meth:`render_screen` reads it."""
@@ -625,9 +709,10 @@ class ScreenState:
         contributes nothing.
         """
         screen = self._screen
-        rows = screen.lines
-        start = max(0, rows - max(1, int(count)))
-        return [self._row_text(screen.buffer[y]) for y in range(start, rows)]
+        with self._grid_lock:
+            rows = screen.lines
+            start = max(0, rows - max(1, int(count)))
+            return [self._row_text(screen.buffer[y]) for y in range(start, rows)]
 
     def bottom_line(self) -> str:
         """The bottom row of the visible grid, right-trimmed.
@@ -645,10 +730,11 @@ class ScreenState:
         (The same way :meth:`render_history` already reads this grid.)
         """
         screen = self._screen
-        line = screen.buffer.get(screen.lines - 1)
-        if not line:
-            return ""
-        return self._row_text(line)
+        with self._grid_lock:
+            line = screen.buffer.get(screen.lines - 1)
+            if not line:
+                return ""
+            return self._row_text(line)
 
     def repaint_sequence(self, offset: int = 0) -> bytes:
         """An ANSI sequence that repaints the current grid on a fresh terminal.
@@ -677,41 +763,42 @@ class ScreenState:
         Leaving the alternate screen (or re-entering it, idempotently) makes
         the seeded grid land where the program is drawing.
         """
-        history = self._screen.history.top
-        rows = self._screen.lines
-        hlen = len(history)
-        offset = max(0, min(offset, hlen))
+        with self._grid_lock:
+            history = self._screen.history.top
+            rows = self._screen.lines
+            hlen = len(history)
+            offset = max(0, min(offset, hlen))
 
-        parts = [
-            "\x1b[?1049h" if self.alt_screen else "\x1b[?1049l",
-            "\x1b[2J\x1b[H",
-        ]
-        # And the mouse modes, for the reason the buffer is re-asserted: a
-        # viewer that attached after the program turned tracking on has only
-        # this repaint to learn it from, and a terminal that does not know
-        # swallows the wheel instead of reporting it — which is precisely how
-        # a session ends up unscrollable. Re-asserted in the program's own
-        # order (tracking levels, then the report encoding).
-        for mode in sorted(self._mouse_modes):
-            parts.append("\x1b[?%sh" % mode.decode())
-        if self.mouse_encoding:
-            parts.append("\x1b[?%dh" % _MOUSE_ENCODING_MODES[self.mouse_encoding])
-        start = hlen - offset
-        for i in range(rows):
-            if i:
-                parts.append("\r\n")
-            vpos = start + i
-            if vpos < hlen:
-                parts.append(self._row_with_attrs(history[vpos]))
+            parts = [
+                "\x1b[?1049h" if self.alt_screen else "\x1b[?1049l",
+                "\x1b[2J\x1b[H",
+            ]
+            # And the mouse modes, for the reason the buffer is re-asserted: a
+            # viewer that attached after the program turned tracking on has only
+            # this repaint to learn it from, and a terminal that does not know
+            # swallows the wheel instead of reporting it — which is precisely how
+            # a session ends up unscrollable. Re-asserted in the program's own
+            # order (tracking levels, then the report encoding).
+            for mode in sorted(self._mouse_modes):
+                parts.append("\x1b[?%sh" % mode.decode())
+            if self.mouse_encoding:
+                parts.append("\x1b[?%dh" % _MOUSE_ENCODING_MODES[self.mouse_encoding])
+            start = hlen - offset
+            for i in range(rows):
+                if i:
+                    parts.append("\r\n")
+                vpos = start + i
+                if vpos < hlen:
+                    parts.append(self._row_with_attrs(history[vpos]))
+                else:
+                    parts.append(self._row_with_attrs(self._screen.buffer[vpos - hlen]))
+            if offset > 0:
+                parts.append("\x1b[0m\x1b[?25l")
             else:
-                parts.append(self._row_with_attrs(self._screen.buffer[vpos - hlen]))
-        if offset > 0:
-            parts.append("\x1b[0m\x1b[?25l")
-        else:
-            x, y = self.cursor()
-            parts.append("\x1b[0m")
-            parts.append("\x1b[%d;%dH" % (y + 1, x + 1))
-        return "".join(parts).encode("utf-8")
+                c = self._screen.cursor
+                parts.append("\x1b[0m")
+                parts.append("\x1b[%d;%dH" % (c.y + 1, c.x + 1))
+            return "".join(parts).encode("utf-8")
 
     def row_sequence(self, index: int, offset: int = 0) -> bytes:
         """The bytes that put one row of the viewer's screen back as the grid
@@ -723,17 +810,18 @@ class ScreenState:
         ``offset`` selects the same window :meth:`repaint_sequence` paints, so
         a viewer scrolled back into history gets that window's row.
         """
-        history = self._screen.history.top
-        rows = self._screen.lines
-        hlen = len(history)
-        offset = max(0, min(offset, hlen))
-        index = max(0, min(index, rows - 1))
-        vpos = hlen - offset + index
-        if vpos < hlen:
-            row = self._row_with_attrs(history[vpos])
-        else:
-            row = self._row_with_attrs(self._screen.buffer[vpos - hlen])
-        return ("\x1b[%d;1H\x1b[2K%s\x1b[0m" % (index + 1, row)).encode("utf-8")
+        with self._grid_lock:
+            history = self._screen.history.top
+            rows = self._screen.lines
+            hlen = len(history)
+            offset = max(0, min(offset, hlen))
+            index = max(0, min(index, rows - 1))
+            vpos = hlen - offset + index
+            if vpos < hlen:
+                row = self._row_with_attrs(history[vpos])
+            else:
+                row = self._row_with_attrs(self._screen.buffer[vpos - hlen])
+            return ("\x1b[%d;1H\x1b[2K%s\x1b[0m" % (index + 1, row)).encode("utf-8")
 
     def _row_with_attrs(self, row) -> str:
         cols = self._screen.columns
@@ -926,6 +1014,10 @@ class ScreenFeeder:
         self._on_overflow = on_overflow
         self._pending: Deque[bytes] = deque()
         self._pending_size = 0
+        #: Serialises "take the next slice and render it" between the pump
+        #: task and :meth:`drain_now_async`. Held for one slice at a time, so
+        #: a drain and a pump can interleave without reordering the stream.
+        self._slice_lock = asyncio.Lock()
         #: Bytes dropped unrendered so far (see :data:`PENDING_MAX`).
         self.dropped_bytes = 0
         #: Slices pyte raised on and that were dropped (see :meth:`_render`).
@@ -1009,35 +1101,52 @@ class ScreenFeeder:
         if self._pending and (self._pump is None or self._pump.done()):
             self._pump = asyncio.get_event_loop().create_task(self._run())
 
+    @property
+    def off_loop(self) -> bool:
+        """Whether a render slice is executed on a pool thread."""
+        return renders_off_loop()
+
+    def _take_slice(self) -> bytes:
+        """Pop up to :data:`SLICE` bytes from the head of the queue.
+
+        A slice is up to SLICE bytes however many chunks that spans. The
+        unrendered remainder stays at the head of the queue rather than being
+        held in a local, so :attr:`pending_bytes` always answers "how much
+        has not reached the grid yet" -- mid-chunk included. That is the
+        number worth watching in an outage.
+        """
+        parts = []
+        room = self._slice
+        while self._pending and room:
+            head = self._pending[0]
+            if len(head) <= room:
+                self._pending.popleft()
+                parts.append(head)
+                room -= len(head)
+            else:
+                self._pending[0] = head[room:]
+                parts.append(head[:room])
+                room = 0
+        self._pending_size -= self._slice - room
+        return parts[0] if len(parts) == 1 else b"".join(parts)
+
+    async def _render_async(self, data: bytes) -> None:
+        """Render one slice, on the pool when the build is free-threaded."""
+        if not renders_off_loop():
+            self._render(data)
+            return
+        await asyncio.get_running_loop().run_in_executor(
+            render_pool(), self._render, data
+        )
+
     async def _run(self) -> None:
         try:
-            while self._pending:
-                # The unrendered remainder stays at the head of the queue
-                # rather than being held in a local, so pending_bytes always
-                # answers "how much has not reached the grid yet" -- mid-chunk
-                # included. That is the number worth watching in an outage.
-                #
-                # A slice is up to SLICE bytes of the queue, however many
-                # chunks that spans. The background pacing below is paid
-                # once per slice, so a slice of one small chunk made it a
-                # wait per chunk: an 18000-character echo arrives as ~200
-                # small reads, and at 0.05 s each it reached the grid ~10 s
-                # late where 22 KB should take ~0.3 s (claunch-an4fd.1).
-                parts = []
-                room = self._slice
-                while self._pending and room:
-                    head = self._pending[0]
-                    if len(head) <= room:
-                        self._pending.popleft()
-                        parts.append(head)
-                        room -= len(head)
-                    else:
-                        self._pending[0] = head[room:]
-                        parts.append(head[:room])
-                        room = 0
-                rendered = self._slice - room
-                self._pending_size -= rendered
-                self._render(parts[0] if len(parts) == 1 else b"".join(parts))
+            while True:
+                async with self._slice_lock:
+                    if not self._pending:
+                        break
+                    payload = self._take_slice()
+                    await self._render_async(payload)
                 # The whole point: hand the loop back between slices, so an
                 # accept or a delivery queued behind us gets its turn.
                 # Clear first, then recheck focus. A focus notification
@@ -1054,7 +1163,7 @@ class ScreenFeeder:
                 # The daemon-wide budget first (every background session
                 # shares it), then this session's own pacing.
                 if self._budget is not None:
-                    await self._budget.take(rendered)
+                    await self._budget.take(len(payload))
                 if not self._background_delay:
                     await asyncio.sleep(0)
                 else:
@@ -1091,19 +1200,40 @@ class ScreenFeeder:
     def drain_now(self, *, tail: int = DRAIN_TAIL) -> None:
         """Render what is pending, synchronously — at most the last ``tail`` bytes.
 
-        For teardown and for callers with no loop to await on (tests, the
+        For teardown threads and callers with no loop to await on (tests, the
         final capture of an exited session) -- never for the hot path, which
         is the stall this class exists to prevent. Bounded for the same
         reason (:data:`DRAIN_TAIL`): the last words of a session are what
         is read afterwards, and they are at the end of the queue, not the
         start. Everything is still in the transcript on disk.
+
+        Rendered a slice at a time, like the pump: this runs on the caller's
+        thread, and a queue drained in one call is the burst the feeder was
+        built to avoid (claunch-0ephi.6). On the event loop use
+        :meth:`drain_now_async`.
         """
         if tail is not None and self._pending_size > tail:
             self.dropped_bytes += self._shed(max(0, tail))
         while self._pending:
-            head = self._pending.popleft()
-            self._pending_size -= len(head)
-            self._render(head)
+            self._render(self._take_slice())
+        self._pending_size = 0
+        self._overflowing = False
+        self._idle.set()
+
+    async def drain_now_async(self, *, tail: int = DRAIN_TAIL) -> None:
+        """:meth:`drain_now` with the render on the pool, for the event loop.
+
+        Takes one slice under :attr:`_slice_lock` at a time, the same way the
+        pump does, so a pump that is running meanwhile renders its slices in
+        order rather than being cancelled mid-flight.
+        """
+        if tail is not None and self._pending_size > tail:
+            self.dropped_bytes += self._shed(max(0, tail))
+        while True:
+            async with self._slice_lock:
+                if not self._pending:
+                    break
+                await self._render_async(self._take_slice())
         self._pending_size = 0
         self._overflowing = False
         self._idle.set()
