@@ -15,10 +15,14 @@ from __future__ import annotations
 import asyncio
 import threading
 
+import pytest
+
 from claude_launcher.daemon import api as api_mod
+from claude_launcher.daemon import session_listing
 from claude_launcher.daemon.harness import SessionDef
 from claude_launcher.daemon.manager import SessionManager
 from claude_launcher.daemon.mesh import MeshManager
+from claude_launcher.daemon.session import DeadSession
 
 from test_api_wire import BEARER, _register_py_harness, _serve
 
@@ -175,3 +179,100 @@ def test_a_worker_that_trips_falls_back_to_the_loop(home, tmp_path, monkeypatch)
             await client.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("preset", ["timeline", "picker"])
+def test_a_preset_answer_is_built_and_encoded_off_the_loop(
+    home, tmp_path, monkeypatch, preset
+):
+    """``fields=<preset>`` builds its rows and encodes its answer in a worker.
+
+    claunch-0ephi.15: a cold ``fields=timeline&state=all`` answer was 5.9 MB.
+    Its row loop (``_preset_info`` and ``_branch_of`` included) and its
+    ``_dumps`` ran on the event loop, and three of six loop-stall samples
+    landed inside ``json.iterencode``. Both now run in
+    ``asyncio.to_thread``; the answer itself must not change, so the bytes
+    are compared with the projection master's code emitted for the same
+    fixture (``_dumps({"sessions": rows, **paging})``) -- keys and sizes
+    alone would miss a serialization difference.
+
+    Mutation: calling ``preset_payload()`` without ``asyncio.to_thread``
+    makes the thread assertions red.
+    """
+    keys = session_listing.FIELD_PRESETS[preset]
+    real_dumps = api_mod._dumps
+    real_branch = api_mod._branch_of
+    encoded, branched = [], []
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        loop_thread = threading.get_ident()
+        try:
+            # Ended and archived rows: their values do not move between the
+            # two reads the byte comparison needs.
+            # Names of this test's own: ``exited_rows._rows`` is a module
+            # global keyed by session name, and a full list read keeps a row
+            # for an exited session. Reusing another test's names ("ended")
+            # left that test reading this one's kept row (claunch-0ephi.15
+            # review: the preset occupancy case went red on exactly that).
+            for name, archived_at in (
+                ("offloop-ended", None),
+                ("offloop-retired", "2026-11-01T00:00:00+00:00"),
+            ):
+                mgr._sessions[name] = DeadSession(
+                    SessionDef(name=name, harness="claude", cwd="/w"),
+                    exit_code=0, archived_at=archived_at,
+                )
+            full_resp = await client.get(
+                "/api/sessions?fields=all&state=all", headers=BEARER
+            )
+            assert full_resp.status == 200, await full_resp.text()
+            full = {r["name"]: r for r in (await full_resp.json())["sessions"]}
+
+            def dumps(obj, *args, **kwargs):
+                if isinstance(obj, dict) and obj.get("fields") == preset:
+                    encoded.append(threading.get_ident())
+                return real_dumps(obj, *args, **kwargs)
+
+            def branch_of(cwd, **kwargs):
+                branched.append(threading.get_ident())
+                return real_branch(cwd, **kwargs)
+
+            monkeypatch.setattr(api_mod, "_dumps", dumps)
+            monkeypatch.setattr(api_mod, "_branch_of", branch_of)
+
+            resp = await client.get(
+                f"/api/sessions?fields={preset}&state=all", headers=BEARER
+            )
+            assert resp.status == 200, await resp.text()
+            text = await resp.text()
+            doc = await resp.json()
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+        return loop_thread, full, text, doc
+
+    loop_thread, full, text, doc = asyncio.run(run())
+
+    assert sorted(r["name"] for r in doc["sessions"]) == ["offloop-ended", "offloop-retired"]
+    assert encoded and loop_thread not in encoded, (
+        "the preset answer was encoded on the event loop's thread"
+    )
+    if "branch" in keys:
+        assert branched and loop_thread not in branched, (
+            "the preset's branch reads ran on the event loop's thread"
+        )
+
+    # The answer master's code produced for the same rows: the full row cut
+    # to the preset's keys, with ``task_line`` as its cut of ``task``.
+    rows = []
+    for row in doc["sessions"]:
+        source = full[row["name"]]
+        expected = {k: source.get(k) for k in keys}
+        if "task_line" in expected:
+            expected["task_line"] = session_listing.task_line(source.get("task"))
+        rows.append(expected)
+    paging = {"total": doc["total"], "counts": doc["counts"], "fields": doc["fields"]}
+    assert text == real_dumps({"sessions": rows, **paging})

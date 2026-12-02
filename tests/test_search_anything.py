@@ -73,6 +73,39 @@ def test_the_corpus_is_built_off_the_event_loop(tmp_path, monkeypatch):
     assert seen["write"] and loop_thread not in seen["write"]
 
 
+def test_import_current_runs_once_per_process_off_the_loop(tmp_path, monkeypatch):
+    """The pre-upgrade import is a one-time migration, and it is not the
+    loop's work (claunch-0ephi.18 / claunch-6ackf.1).
+
+    ``import_current`` asks ``kinds_present`` for 2,684 (session, kind) pairs
+    through SQLite before it writes anything -- 1.5-2.4 s on this machine.
+    The first unified pass after every daemon start paid it on the loop
+    (stall samples at 15:38:43 and 15:55:00, 90% of their frames in
+    ``kinds_present``). It now runs in a worker, and the flag is the
+    process's: a second ``Corpus`` in the same process must not repeat it.
+
+    Mutation: calling ``search_records.import_current_once`` directly in
+    ``Corpus.docs`` puts the import back on the loop (the thread assertion
+    goes red), and a per-object flag makes the second corpus import again.
+    """
+    first, _ = _world(tmp_path)
+    second, _ = _world(tmp_path)
+    ran, seen = [], []
+    monkeypatch.setattr(search_records, "_imported", False)
+    monkeypatch.setattr(search_records, "import_current",
+                        lambda: (ran.append(1), seen.append(threading.get_ident())))
+
+    async def run():
+        loop_thread = threading.get_ident()
+        await first.docs()
+        await second.docs()
+        return loop_thread
+
+    loop_thread = asyncio.run(run())
+    assert len(ran) == 1, "the one-time import must not repeat for a new Corpus"
+    assert seen and loop_thread not in seen, "import_current ran on the event loop"
+
+
 def test_a_pass_does_not_queue_another_pass_for_its_own_writes(tmp_path):
     """The records a pass writes are read back later in the same pass, so
     they are already in what it returns. Firing the change hook for them --
