@@ -1110,7 +1110,11 @@ def test_the_test_window_is_collected_as_wait_and_hold_spans(tmp_path, monkeypat
          "result": {"outcome": "passed"}},
         {"grant_id": "g-gaveup", "cls": "targeted", "session": "w2",
          "requested_at": "2026-11-12T10:10:00+00:00", "acquired_at": None,
-         "ended_at": "2026-11-12T10:12:00+00:00", "end": "gave up", "label": "pytest"}]}
+         "ended_at": "2026-11-12T10:12:00+00:00", "end": "timeout", "label": "pytest"},
+        # claunch-d4klf.1: a reaped wait is not a give-up.
+        {"grant_id": "g-reaped", "cls": "targeted", "session": "w3",
+         "requested_at": "2026-11-12T10:20:00+00:00", "acquired_at": None,
+         "ended_at": "2026-11-12T10:22:00+00:00", "end": "reaped", "label": "pytest"}]}
     asyncio.run(Collector(stub, led).window())
 
     def ev(key):
@@ -1128,6 +1132,25 @@ def test_the_test_window_is_collected_as_wait_and_hold_spans(tmp_path, monkeypat
     assert ev("win:g-wait:wait")["t_close"] is None, "a queued request is still waiting"
     assert ev("win:g-wait:wait")["session"] == "w9"
     assert ev("win:g-gaveup:wait")["t_close"] == "2026-11-12T10:12:00Z"
+
+    # claunch-d4klf.1: only a ceiling hit is drawn as a give-up. Before this,
+    # every grant-less row carried `gave_up` and the page painted it red and
+    # said 「포기」 -- 31 of 33 rows in a measured day were mislabelled.
+    #
+    # These are per-row assertions, not a sum: the page draws every class on
+    # one canvas, so its `gave_up` total is the UNFILTERED
+    # `no_grant_ends["timeout"]`, while `window history --class targeted`
+    # reports `gave_up_waiting` for one class. A sum could pass by accident.
+    gaveup = ev("win:g-gaveup:wait")
+    reaped = ev("win:g-reaped:wait")
+    assert gaveup["title"].endswith("포기"), "a timeout did run into the ceiling"
+    assert json.loads(gaveup["payload"])["gave_up"] is True
+    assert reaped["title"].endswith("회수됨"), \
+        "a reaped wait is drawn with its own reason, not as a give-up"
+    assert not json.loads(reaped["payload"]).get("gave_up")
+    # The raw reason stays in the payload; only the title is translated.
+    assert json.loads(reaped["payload"])["end"] == "reaped"
+    assert json.loads(gaveup["payload"])["end"] == "timeout"
 
     view = build_view(led, 24, {}, {}, focus=False)
     by = {s["key"]: s for s in view["spans"]}

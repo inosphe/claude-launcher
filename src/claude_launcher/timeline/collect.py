@@ -89,6 +89,16 @@ BOARD_FETCH_LIMIT = 80
 ISSUE_CACHE_AGE = 600.0
 #: How ``gates()`` closes a decision the registry's open list no longer names.
 GATE_STALE_CLOSER = "게이트 목록에 없음 (닫힘 시점 미기록)"
+#: How ``window()`` names a grant-less wait that did not run into the
+#: ceiling. ``end`` carries the raw value into ``payload["end"]``; this is
+#: only what the title says, and the rest of the timeline is Korean
+#: (claunch-d4klf.1). A reason missing here is shown as its raw ``end``.
+GRANTLESS_END_LABEL = {
+    "reaped": "회수됨",
+    "disconnected": "연결 끊김",
+    "cancelled": "취소됨",
+    "unreported": "사유 미기록",
+}
 #: Transcript records read per session per refresh.
 TRANSCRIPT_PAGE = 120
 #: Sessions whose transcript is read in one cycle (the rest wait a cycle).
@@ -1106,13 +1116,24 @@ class Collector:
                     "payload": {"phase": "wait", "cls": cls, "grant": gid,
                                 "workers": h.get("workers"), "end": h.get("end")},
                 })
-            elif req and not acq:  # gave up waiting
+            elif req and not acq:  # never got the window
+                # Only a wait that ran into the ceiling is a give-up
+                # (claunch-d4klf.1). The other grant-less ends are recorded
+                # per reason, so a row that was reaped mid-wait must not be
+                # drawn as the session giving up. The page draws every class
+                # on one canvas, so the count a reader adds up here is the
+                # `no_grant_ends["timeout"]` of an UNFILTERED `window
+                # history` -- not the per-class `gave_up_waiting`.
+                reason = h.get("end") or "unreported"
+                gave_up = reason == "timeout"
                 rows.append({
                     "key": f"win:{gid}:wait", "kind": "span", "source": "window",
                     "session": who, "t": req, "t_close": end or req, "state": "done",
-                    "title": f"{cls} 창 대기 포기", "body": label,
+                    "title": f"{cls} 창 대기 "
+                             + ("포기" if gave_up else GRANTLESS_END_LABEL.get(reason, reason)),
+                    "body": label,
                     "payload": {"phase": "wait", "cls": cls, "grant": gid,
-                                "gave_up": True, "end": h.get("end")},
+                                "gave_up": gave_up, "end": reason},
                 })
             if acq:
                 rows.append({
