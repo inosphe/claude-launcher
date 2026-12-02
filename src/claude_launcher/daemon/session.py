@@ -947,9 +947,18 @@ class Session(_StateNotified):
     #: screen; :meth:`screen_synced` waits on it. A class default, so a
     #: session put together without ``__init__`` (tests do) reads None.
     _seed_done: Optional[asyncio.Event] = None
-    #: Set by :meth:`_finish` with ``exited`` (see :meth:`_exit_or`). A class
-    #: default for the same reason: such a session has no event and waits by
-    #: polling, as before.
+    #: True while :meth:`_finish` is running, and true once it has finished.
+    #: ``_finish`` drains the tail off the loop, so it outlives ``exited``;
+    #: the second flag is what :meth:`shutdown` waits on, so "shutdown
+    #: returned" means the record was written and the exit hook ran. The
+    #: restart guard and archive move the session directory or keep its work
+    #: on that promise (claunch-0ephi.6 review). A class default, so a
+    #: session put together without ``__init__`` (tests do) reads False.
+    _finishing: bool = False
+    _finished: bool = False
+    #: Set when :meth:`_finish` has completed (see :meth:`_exit_or`). A class
+    #: default for the same reason: a session set ``exited`` any other way
+    #: has no event and waits by polling, as before.
     _exit_event: Optional[asyncio.Event] = None
 
     #: The key of the profile's pool this session's last launch handed the
@@ -1174,6 +1183,8 @@ class Session(_StateNotified):
         #: memory only.
         self.resumed_at: Optional[float] = None
         self.exited = False
+        self._finishing = False
+        self._finished = False
         self._exit_event = asyncio.Event()
         self._started_mono = time.monotonic()
         self._subscribers: Set[asyncio.Queue] = set()
@@ -1895,9 +1906,8 @@ class Session(_StateNotified):
             # net); the drain below now yields, so the second one can arrive
             # while the first is still finishing.
             return
+        self._finishing = True
         self.exited = True
-        if self._exit_event is not None:
-            self._exit_event.set()
         Session._attach_drop(self)
         for task in self._deferred_deliveries:
             task.cancel()
@@ -1906,26 +1916,37 @@ class Session(_StateNotified):
         self.ended_by_host = bool(getattr(self.pty, "host_ended", False))
         self.exited_at = _utcnow()
         self._status = STATUS_EXITED
-        # The last words of a session are the ones somebody reads afterwards,
-        # so the queue is rendered out rather than dropped with the pump — on
-        # the render pool, a slice at a time (claunch-0ephi.6: draining a
-        # whole tail inline was one of the event loop's multi-second bursts).
-        await self._feeder.drain_now_async()
-        self._feeder.close()
-        if self._sampler:
-            self._sampler.cancel()
         try:
-            self._log.close()
-        except OSError:
-            pass
-        self._write_meta()
-        self._broadcast(("exit", self.exit_code))
-        self.pty.close()
-        if self.on_exit is not None:
+            # The last words of a session are the ones somebody reads
+            # afterwards, so the queue is rendered out rather than dropped
+            # with the pump — on the render pool, a slice at a time
+            # (claunch-0ephi.6: draining a whole tail inline was one of the
+            # event loop's multi-second bursts).
+            await self._feeder.drain_now_async()
+            self._feeder.close()
+            if self._sampler:
+                self._sampler.cancel()
             try:
-                self.on_exit(self)
-            except Exception:  # a hook must never break the exit itself
-                log.exception("on_exit hook for %r failed", self.sdef.name)
+                self._log.close()
+            except OSError:
+                pass
+            self._write_meta()
+            self._broadcast(("exit", self.exit_code))
+            self.pty.close()
+            if self.on_exit is not None:
+                try:
+                    self.on_exit(self)
+                except Exception:  # a hook must never break the exit itself
+                    log.exception("on_exit hook for %r failed", self.sdef.name)
+        finally:
+            # Only now is the exit over: ``exited`` goes up when the program
+            # is gone, but the record, the closed log and the exit hook are
+            # this block's. Whoever waits on ``_finished`` (shutdown, and
+            # through it the restart guard and archive) must not run until
+            # then (claunch-0ephi.6 review).
+            self._finished = True
+            if self._exit_event is not None:
+                self._exit_event.set()
 
     def _write_meta(self) -> None:
         meta = {
@@ -3416,46 +3437,59 @@ class Session(_StateNotified):
             task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
-        if self.exited or not _signallable(self):
+        if self._finished:
             return
-        # An asked-for ending like kill(): redefine, migrate, archive and
-        # clear --running end sessions through here, not through kill().
-        self.kill_requested = True
-        _terminate(self, False)
-        # Mid-adoption the terminate is owed until the attach: wait for it,
-        # so the caller (archive, redefine) gets the session ended, not
-        # "still running".
-        if self.pty is None:
-            await self._until_adopted()
-        if self.pty is None:
-            return
-        deadline = time.monotonic() + grace
-        while not self.exited:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                break
-            await self._exit_or(min(SHUTDOWN_POLL, left))
         if not self.exited:
-            self.pty.terminate(force=True)
-            await asyncio.sleep(0.2)
-            if not self.exited:
-                await self._finish()
+            if not _signallable(self):
+                return
+            # An asked-for ending like kill(): redefine, migrate, archive and
+            # clear --running end sessions through here, not through kill().
+            self.kill_requested = True
+            _terminate(self, False)
+            # Mid-adoption the terminate is owed until the attach: wait for
+            # it, so the caller (archive, redefine) gets the session ended,
+            # not "still running".
+            if self.pty is None:
+                await self._until_adopted()
+            if self.pty is None:
+                return
+            deadline = time.monotonic() + grace
+            while not self._finished:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                await self._exit_or(min(SHUTDOWN_POLL, left))
+            if not self._finished and not self.exited:
+                self.pty.terminate(force=True)
+                await asyncio.sleep(0.2)
+                if not self.exited:
+                    await self._finish()
+        if self._finishing and not self._finished:
+            # The program has ended (the reader saw EOF) but its finish task
+            # is still draining the tail off the loop. Close, meta and the
+            # exit hook are what a caller means by "the session ended" --
+            # archive moves the directory and the restart guard keeps the
+            # session's work on that promise -- so wait for the finish to
+            # complete, not just for ``exited`` (claunch-0ephi.6 review).
+            await self._exit_or(None)
 
-    async def _exit_or(self, timeout: float) -> None:
-        """Wait until :meth:`_finish` runs, or ``timeout`` seconds.
+    async def _exit_or(self, timeout: Optional[float]) -> None:
+        """Wait until :meth:`_finish` completes, or ``timeout`` seconds.
 
         Every exit the daemon detects -- reader EOF on any backend, the
         sampler's ``isalive`` net for a late ConPTY EOF, the forced end --
-        goes through :meth:`_finish`, which sets the event, so the wait ends
-        with the program rather than up to a poll later (claunch-8x1ir: each
+        goes through :meth:`_finish`, which sets the event at the end of its
+        work (drain, close, meta, exit hook), so the wait ends with the
+        record written rather than up to a poll later (claunch-8x1ir: each
         shutdown of a live session cost one full 0.1 s poll). ``exited`` set
         any other way (tests assign it) does not set the event; the caller's
         loop still re-reads ``exited`` after ``timeout``, which is the poll
-        this replaced.
+        this replaced. ``timeout=None`` waits without a bound.
         """
         event = self._exit_event
         if event is None:
-            await asyncio.sleep(timeout)
+            if timeout is not None:
+                await asyncio.sleep(timeout)
             return
         try:
             await asyncio.wait_for(event.wait(), timeout)
@@ -3463,7 +3497,8 @@ class Session(_StateNotified):
             pass
         except RuntimeError:
             # The event is bound to another loop (first waited on there).
-            await asyncio.sleep(timeout)
+            if timeout is not None:
+                await asyncio.sleep(timeout)
 
     # ------------------------------------------------------------------ #
     # subscribers (WebSocket viewers)
