@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import threading
+import time
 
 import pytest
 from aiohttp import web
@@ -331,6 +333,36 @@ def test_graph_joined_either_way_and_respects_retraction(graph):
     assert not graph.joined("session:s1", "issue:claunch-x1y")      # model only
     graph.retract(e, evidence="test", now=NOW + 1)
     assert not graph.joined("issue:claunch-c1d", "issue:claunch-p1d")
+
+
+def test_joined_does_not_wait_for_a_writers_transaction(graph):
+    """claunch-0ephi.19: the model pass calls ``joined`` on the event loop,
+    once per candidate. A scan's write transaction on the shared connection
+    held those calls for up to 0.9 s in the boot window; reads run on their
+    own connection, so a writer must not block them."""
+    e = {"from": "issue:claunch-a1b", "rel": "blocks", "to": "issue:claunch-c1d",
+         "src": "code", "evidence": "e"}
+    graph.add([e], now=NOW)
+    holding, release = threading.Event(), threading.Event()
+
+    def writer():
+        with graph._db.write() as db:
+            db.execute("INSERT INTO edges (at, src_node, rel, dst_node, src, evidence, "
+                       "recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       (NOW, "session:busy", "mentions", "issue:claunch-z9z", "code", "busy", NOW))
+            holding.set()
+            release.wait(5)
+
+    t = threading.Thread(target=writer, daemon=True)
+    t.start()
+    assert holding.wait(5)
+    try:
+        started = time.monotonic()
+        assert graph.joined("issue:claunch-a1b", "issue:claunch-c1d")
+        assert time.monotonic() - started < 1.0
+    finally:
+        release.set()
+        t.join(5)
 
 
 # --------------------------------------------------------------------------- #
