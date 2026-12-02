@@ -787,6 +787,11 @@ lease와 job만 옮기고, 창 요청의 처분은 스케줄러 훅이 한다 �
   - `pool-baseline` — `baselines.fail(workspace, key, why)`. skip과 reject를 가르지
     않는다: 둘 다 이 실행의 결과를 쓰지 않는다고 사람이 정한 것이다. 반환은 이
     훅을 지나지 않는다(lease가 `released`라 `on_requeue` → `_baseline_retry`).
+    끊은 job이 그 플랫폼의 **현재 run이 아니면**(사람이 그 사이 rerun을 눌러 새
+    job_id가 실렸거나 run이 이미 끝났다) 그 run은 건드리지 않고
+    `log.warning("... has no run of its own on <workspace>/<key>; left as it is")`
+    한 줄만 남긴다 — 다른 실행의 결과를 이 job의 운명으로 덮지 않는다. lease와
+    job은 등록부가 이미 옮겼으므로 사람의 끊기는 그대로 유효하다.
   - 이 스케줄러의 job(`origin.by: window`) — `lease → job → origin.grant_id`로 창
     요청을 찾고, `loans[grant_id].job_id`가 그 job인지 대조한다(`_loan_of`).
     `skip`은 `give_back`(시도 +1, `pool_note` 갱신), `reject`는 `refuse`(로컬 실행,

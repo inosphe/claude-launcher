@@ -520,10 +520,16 @@ class PoolScheduler:
         why = f"stopped by a person ({action})" + (f": {reason}" if reason else "")
         if (job.get("origin") or {}).get("by") == pool_baseline.ORIGIN_BY:
             workspace, key, run = self._baseline_of(job)
-            if run is not None:
-                self.baselines.fail(workspace, key, why)
-                log.info("pool scheduler: baseline of %s on %s stopped by a person",
-                         workspace, key)
+            if run is None:
+                # Another run holds the baseline now (a newer job_id) or it has
+                # already ended: do not fail that one on this job's behalf.
+                log.warning("pool scheduler: stopped baseline job %s has no run of "
+                            "its own on %s/%s; left as it is",
+                            job.get("job_id"), workspace, key)
+                return
+            self.baselines.fail(workspace, key, why)
+            log.info("pool scheduler: baseline of %s on %s stopped by a person",
+                     workspace, key)
             return
         if not self.ours(job):
             return

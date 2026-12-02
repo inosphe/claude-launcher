@@ -10,6 +10,7 @@ daemon, a real worker process (claunch-i5bqz.2) or a real remote.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import subprocess
 import time
@@ -1987,6 +1988,35 @@ def test_a_persons_skip_fails_the_platforms_baseline(tmp_path, repo):
         run_state = rig.sched.baselines.get("claunch", key)["run"]
         assert run_state["state"] == "failed"
         assert "stopped by a person (skip)" in run_state["reason"]
+
+    asyncio.run(run())
+
+
+def test_a_stopped_baseline_job_whose_run_moved_is_left_alone(tmp_path, repo, caplog):
+    """G1 (review 1): a baseline job whose run names another job_id — the
+    baseline was asked for again, or it already ended — must not fail the run
+    holding the baseline now. It logs and returns, and the lease still ends."""
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker(baseline=False)
+        key = worker_pool.platform_key(LINUX)
+        rig.sched._note_demand({"grant_id": "g1", "cls": "sweep",
+                                "borrow_info": rig.info(("tests",))})
+        await rig.sched.run_once()
+        lease = await _claim(rig, rec)
+        assert rig.pool.jobs[lease["job"]["job_id"]]["origin"]["by"] == "pool-baseline"
+        # A newer run holds the baseline: the person stopped the old job.
+        rig.sched.baselines.update_run("claunch", key, state="running", job_id="b-other.2")
+        with caplog.at_level(logging.WARNING, logger="claunch.daemon.pool_scheduler"):
+            rig.pool.intervene(lease["lease_id"], "reject", by="user:cli", reason="stale")
+        run_state = rig.sched.baselines.get("claunch", key)["run"]
+        assert run_state["state"] == "running"          # the newer run is untouched
+        assert run_state["job_id"] == "b-other.2"
+        assert any("has no run of its own" in r.getMessage() for r in caplog.records)
+        # The lease still ended: the person's stop is recorded on the lease.
+        assert rig.pool.leases[lease["lease_id"]]["state"] == "cancelled"
 
     asyncio.run(run())
 
