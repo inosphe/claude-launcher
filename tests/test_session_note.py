@@ -204,6 +204,7 @@ def test_a_note_is_in_the_search_corpus(tmp_path):
     service = SimpleNamespace(
         manager=SimpleNamespace(list=lambda: [session]), board=Board(),
         known_roots=lambda: [root], resolve_root=resolve,
+        config=lambda: {"index_comments": True},
     )
     obs = SimpleNamespace(load_session=lambda n: {}, reports=SimpleNamespace(rows=lambda n: []))
     docs = asyncio.run(search_anything.Corpus(service, obs).docs())

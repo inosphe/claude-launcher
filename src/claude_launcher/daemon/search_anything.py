@@ -24,10 +24,15 @@ def documents(key, title, text, **meta):
 class Corpus:
     def __init__(self, service, observer):
         self.service, self.observer = service, observer
-        #: board root -> {issue id: (updated_at, comment_count, record)}.
+        #: board root -> (shape, {issue id: (updated_at, comment_count, record)}).
         #: ``bd show`` costs about 0.09 s per issue and a pass re-read every
         #: issue of every board; the listing already carries what tells an
         #: unchanged row, so only those are read again (claunch-cfvwg.2).
+        #: The records of one board are of one shape -- with the comments or
+        #: without -- and the shape rides that board's entry, because it is
+        #: decided per board (a board reached over the relay never takes the
+        #: flag). A board whose shape changed drops its own records and
+        #: re-reads; the other boards keep theirs (claunch-cfvwg.5).
         self._details = {}
 
     async def docs(self, progress=None):
@@ -58,11 +63,27 @@ class Corpus:
         if progress is not None:
             progress.boards_total = len(roots)
             progress.boards_done = 0
+        # Read once per pass, not once per board and not once per 40-id
+        # batch: the setting is the same for every board, and a save mid-pass
+        # must not split one pass between two shapes. A board reached over
+        # the relay never takes the flag -- ``bd serve`` has no
+        # ``include_comments`` query key and the remote backend REFUSES
+        # ``show`` with flags, so asking would turn its whole corpus pass
+        # into an error. Such a board reads the way it always did and its
+        # comments stay out of the corpus (they come back as
+        # ``comments_omitted``).
+        want_comments = service.config().get("index_comments", True) is not False
         for root in roots.values():
             issues = await service.board.issues(root)
-            boards.append((root, await self._details_for(root, issues)))
+            boards.append((root, await self._details_for(root, issues, want_comments)))
             if progress is not None:
                 progress.boards_done += 1
+        # A board that left the corpus leaves its cache entry with it, the
+        # way an issue that left a listing leaves the board's entry
+        # (claunch-cfvwg.5 review; claunch-cfvwg.2).
+        known = {str(root) for root in roots.values()}
+        for stale in set(self._details) - known:
+            del self._details[stale]
         # The one-time pre-upgrade import asks 2,684 pairs through SQLite and
         # writes what is missing: 1.5-2.4 s on the loop on this machine, and
         # the first unified pass after every daemon start pays it
@@ -105,21 +126,51 @@ class Corpus:
         # (claunch-lol7h).
         return await asyncio.to_thread(_build, boards, snaps)
 
-    async def _details_for(self, root, issues):
+    async def _details_for(self, root, issues, want_comments=True):
         """One board's ``bd show`` records, read only where the listing moved.
 
         ``bd show`` costs about 0.09 s per issue -- 40 ids took 3.55 s, 100
         10.2 s, 200 22.9 s and 400 75.8 s on 2026-12-02 -- while a pass over
-        every board re-read every issue long before the next change. (It
-        omits comments unless ``--include-comments`` is given; the corpus
-        does not pass that flag today, so comment documents are missing --
-        claunch-cfvwg.5.) The listing carries
-        ``updated_at`` and ``comment_count``, so a row whose stamps are
-        unchanged takes the record the previous pass read; an issue that
-        left the listing leaves the corpus (claunch-cfvwg.2).
+        every board re-read every issue long before the next change. The
+        listing carries ``updated_at`` and ``comment_count``, so a row whose
+        stamps are unchanged takes the record the previous pass read; an
+        issue that left the listing leaves the corpus (claunch-cfvwg.2).
+
+        ``bd show`` omits the comments unless ``--include-comments`` is
+        given, and the unified corpus wants them: a comment is a passage of
+        its own, and this repository keeps its verdicts and evidence in
+        comments. So the flag rides this call and only this one -- the
+        board's other ``show`` readers (the issue detail API, sessions,
+        milestone) keep the plain argv, and a test pins that. ``rag.index_comments``
+        turns it off again without a code change; the stamp above already
+        follows a comment-only write through ``comment_count``
+        (claunch-cfvwg.5, user decision d-enable).
+
+        The board's records are of one shape -- with the comments or without
+        -- and the shape is stored beside them: a board whose shape moved
+        drops its own records and re-reads, and the other boards keep theirs.
+        The shape is per board because it is decided per board (a board
+        reached over the relay never takes the flag).
         """
+        # A board reached over the relay never takes the flag -- ``bd serve``
+        # has no ``include_comments`` query key and the remote backend
+        # REFUSES ``show`` with flags, so asking would turn its whole corpus
+        # pass into an error. Such a board reads the way it always did and
+        # its comments stay out of the corpus (they come back as
+        # ``comments_omitted``). ``want_comments`` is the switch, read once
+        # per pass by the caller so a save mid-pass cannot split one pass
+        # between two shapes.
+        transport = getattr(self.service.board, "transport_for", None)
+        local = transport is None or transport(root) == "local"
+        comments = local and want_comments is not False
         key = str(root)
-        cached = self._details.get(key, {})
+        shape, cached = self._details.get(key, (comments, {}))
+        # The stamps alone cannot tell a record read with comments from one
+        # read without (an unchanged issue carries the same stamps either
+        # way), so a shape that moved drops THIS board's records before the
+        # changed set is computed and the pass re-reads them.
+        if shape != comments:
+            cached = {}
         changed = []
         for issue in issues:
             iid = issue.get("id")
@@ -127,10 +178,11 @@ class Corpus:
             hit = cached.get(iid)
             if hit is None or (hit[0], hit[1]) != stamp:
                 changed.append(iid)
+        tail = ["--include-comments"] if comments else []
         fetched = {}
         for offset in range(0, len(changed), 40):
             ids = changed[offset:offset + 40]
-            data = await self.service.board.br(root, ["show", *ids])
+            data = await self.service.board.br(root, ["show", *ids, *tail])
             for row in data if isinstance(data, list) else [data]:
                 if isinstance(row, dict) and row.get("id"):
                     fetched[row["id"]] = row
@@ -147,7 +199,7 @@ class Corpus:
             if hit is not None and (hit[0], hit[1]) == stamp:
                 fresh[iid] = hit
                 full.append(hit[2])
-        self._details[key] = fresh
+        self._details[key] = (comments, fresh)
         return full
 
 
@@ -245,7 +297,7 @@ def _build(boards, snaps):
     return docs
 
 
-EDITABLE = {"source", "sources", "profile", "base_url", "api_key", "embedding_model", "rerank_model", "verify_tls", "timeout", "batch", "candidates", "rerank_top", "watch_interval", "rate_limit", "preset", "presets", "root_serving"}
+EDITABLE = {"source", "sources", "profile", "base_url", "api_key", "embedding_model", "rerank_model", "verify_tls", "timeout", "batch", "candidates", "rerank_top", "watch_interval", "rate_limit", "preset", "presets", "root_serving", "index_comments"}
 SOURCES = ("custom", "profile")
 
 
@@ -402,6 +454,13 @@ def proposed(body):
             # always-hn5bc.1).
             if not isinstance(value, bool):
                 raise ValueError("root_serving must be boolean")
+            block[key] = value is True
+        elif key == "index_comments":
+            # The corpus's comment switch (claunch-cfvwg.5). Block-level, not
+            # per preset: it decides what a whole corpus pass asks each
+            # board for, and a preset names a connection, not a corpus.
+            if not isinstance(value, bool):
+                raise ValueError("index_comments must be boolean")
             block[key] = value is True
         else:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):

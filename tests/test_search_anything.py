@@ -14,14 +14,24 @@ from test_rag import Endpoint, FakeBr, _start_endpoint, _cfg
 
 def _world(tmp_path, n_sessions=3):
     """A registry of sessions with observer events, reports, daemon events
-    and opening tasks, on one board with a commented issue."""
+    and opening tasks, on one board with a commented issue.
+
+    ``br`` answers like ``bd show``: the comments ride along only when the
+    argv asks for them with ``--include-comments`` (claunch-cfvwg.5). It
+    hands back the row ITSELF rather than a copy, because a test here
+    mutates ``issue`` in place and expects the next read to show it (this
+    fake board has no update stamp to move).
+    """
     root = tmp_path / "repo"
     issue = {"id": "x-1", "title": "board", "description": "body",
              "comments": [{"id": 1, "text": "comment needle"}]}
 
     class Board:
         async def issues(self, root): return [issue]
-        async def br(self, root, args): return [issue]
+        async def br(self, root, args):
+            if "--include-comments" in args:
+                return [issue]
+            return [{k: v for k, v in issue.items() if k != "comments"}]
 
     sessions = [SimpleNamespace(sdef=SimpleNamespace(name=f"s{i}", cwd=str(root), task=f"task needle {i}",
                                                      issue=None, identity=f"w{i}", note=""),
@@ -31,7 +41,8 @@ def _world(tmp_path, n_sessions=3):
     async def resolve(cwd): return root
 
     service = SimpleNamespace(manager=SimpleNamespace(list=lambda: list(sessions)), board=Board(),
-                              known_roots=lambda: [root], resolve_root=resolve)
+                              known_roots=lambda: [root], resolve_root=resolve,
+                              config=lambda: {"index_comments": True})
     obs = SimpleNamespace(
         load_session=lambda n: {"events": [{"id": "o1", "kind": "observer", "text": "observed " + n, "at": "1"}],
                                 "summary": "summary " + n},
@@ -222,11 +233,16 @@ def test_unified_corpus_includes_comments_events_and_session_links(tmp_path):
              "comments": [{"id": 1, "text": "relay comment needle"}]}
     class Board:
         async def issues(self, root): return [issue]
-        async def br(self, root, args): return [issue]
+        async def br(self, root, args):
+            row = dict(issue)
+            if "--include-comments" not in args:
+                row.pop("comments", None)
+            return [row]
     session = SimpleNamespace(sdef=SimpleNamespace(name="s1", cwd=str(root), task="task", issue="x-1"))
     async def resolve(cwd): return root
     service = SimpleNamespace(manager=SimpleNamespace(list=lambda: [session]), board=Board(),
-                              known_roots=lambda: [root], resolve_root=resolve)
+                              known_roots=lambda: [root], resolve_root=resolve,
+                              config=lambda: {"index_comments": True})
     obs = SimpleNamespace(load_session=lambda n: {}, reports=SimpleNamespace(rows=lambda n: []))
     search_records.capture("s1", "briefing", {"goal": "kanban needle"}, "2026-09-18")
     docs = asyncio.run(search_anything.Corpus(service, obs).docs())
@@ -257,7 +273,8 @@ def test_opening_task_is_its_own_source_and_outlives_the_registry(tmp_path):
     async def resolve(cwd): return root
 
     service = SimpleNamespace(manager=SimpleNamespace(list=lambda: list(live)), board=Board(),
-                              known_roots=lambda: [], resolve_root=resolve)
+                              known_roots=lambda: [], resolve_root=resolve,
+                              config=lambda: {"index_comments": True})
     obs = SimpleNamespace(load_session=lambda n: {}, reports=SimpleNamespace(rows=lambda n: []))
     corpus = search_anything.Corpus(service, obs)
 
@@ -1536,6 +1553,70 @@ def test_settings_routes_round_trip_the_root_serving_flag_and_expose_the_cap(tmp
     asyncio.run(run())
 
 
+def test_the_comment_switch_round_trips_through_the_settings_routes(tmp_path):
+    """``rag.index_comments`` is a block-level setting the corpus reads, so it
+    has to be editable from the card and answer on the read the card opens
+    with; a non-boolean spelling is refused, not coerced (claunch-cfvwg.5)."""
+    async def run():
+        endpoint = Endpoint()
+        server = await _start_endpoint(endpoint)
+        store.save({"rag": _cfg(server, watch_interval=0)})
+        service = rag.RagService(root_dir=tmp_path / "index")
+        app = web.Application()
+        app["rag"] = service
+        app["observer"] = SimpleNamespace()
+        search_anything.install(app)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            body = await (await client.get("/api/rag/settings")).json()
+            assert body["index_comments"] is True
+            assert store.rag_config()["index_comments"] is True
+
+            response = await client.put("/api/rag/settings", json={"index_comments": False})
+            assert response.status == 200, await response.text()
+            assert store.rag_config()["index_comments"] is False
+            body = await (await client.get("/api/rag/settings")).json()
+            assert body["index_comments"] is False
+
+            # The corpus reads the same key the card wrote.
+            assert await _corpus_argv_flag(tmp_path) is False
+
+            response = await client.put("/api/rag/settings", json={"index_comments": "no"})
+            assert response.status == 400
+            assert "boolean" in (await response.json())["error"]
+        finally:
+            await service.shutdown()
+            await client.close()
+            await server.close()
+
+    asyncio.run(run())
+
+
+async def _corpus_argv_flag(tmp_path):
+    """What the corpus appends to ``bd show`` under the saved settings now."""
+    root = tmp_path / "repo"
+
+    class Board:
+        calls = []
+
+        async def issues(self, root):
+            return [{"id": "x-1", "title": "t", "updated_at": "1", "comment_count": 0}]
+
+        async def br(self, root, args):
+            Board.calls.append(list(args))
+            return [{"id": "x-1", "title": "t"}]
+
+    async def resolve(cwd):
+        return root
+
+    service = SimpleNamespace(manager=None, board=Board(), known_roots=lambda: [root],
+                              resolve_root=resolve, config=store.rag_config)
+    obs = SimpleNamespace(load_session=lambda n: {}, reports=SimpleNamespace(rows=lambda n: []))
+    await search_anything.Corpus(service, obs).docs()
+    return "--include-comments" in Board.calls[-1]
+
+
 def test_connection_test_honors_the_root_serving_escape(tmp_path):
     """The probe must exercise the same call shape the save would use: with
     root_serving set, a bare-host TEI endpoint is called at its root."""
@@ -2393,8 +2474,14 @@ def test_a_cold_session_event_cache_is_read_off_the_event_loop(tmp_path):
     assert loop_thread not in set(first.values())
 
 
-def _counting_corpus(tmp_path, rows):
-    """A corpus over one board whose rows the test can change in place."""
+def _counting_corpus(tmp_path, rows, *, index_comments=True):
+    """A corpus over one board whose rows the test can change in place.
+
+    ``Board.br`` answers the way ``bd show`` does: the comments ride along
+    only when the argv asks for them with ``--include-comments``, so a test
+    that pins the argv also sees what a real board would hand back
+    (claunch-cfvwg.5).
+    """
     root = tmp_path / "repo"
 
     class Board:
@@ -2405,14 +2492,23 @@ def _counting_corpus(tmp_path, rows):
 
         async def br(self, root, args):
             Board.calls.append(list(args))
-            wanted = set(args[1:])
-            return [dict(r) for r in rows if r["id"] in wanted]
+            asks = [a for a in args[1:] if not a.startswith("--")]
+            out = []
+            for row in rows:
+                if row["id"] not in asks:
+                    continue
+                row = dict(row)
+                if "--include-comments" not in args:
+                    row.pop("comments", None)
+                out.append(row)
+            return out
 
     async def resolve(cwd):
         return root
 
+    cfg = {"index_comments": index_comments}
     service = SimpleNamespace(manager=None, board=Board(), known_roots=lambda: [root],
-                              resolve_root=resolve)
+                              resolve_root=resolve, config=lambda: dict(cfg))
     obs = SimpleNamespace(load_session=lambda n: {"events": [], "summary": ""},
                           reports=SimpleNamespace(rows=lambda n: []),
                           session_events=SimpleNamespace(rows=lambda s: []))
@@ -2427,6 +2523,54 @@ def _row(**over):
     return row
 
 
+def _two_board_corpus(tmp_path, *, index_comments=True):
+    """A corpus over a local board and a board reached over the relay.
+
+    Each board keeps its OWN call log, because the review asked for per-board
+    call counts: a total would let one board's re-read cancel another board's
+    zero and read as green (claunch-cfvwg.5 review).
+    """
+    local_root, relay_root = tmp_path / "local", tmp_path / "relay"
+    rows = {"local": [_row(id="l-1")], "relay": [_row(id="r-1")]}
+
+    class Board:
+        calls = {"local": [], "relay": []}
+
+        async def issues(self, root):
+            return [dict(r) for r in rows["local" if root == local_root else "relay"]]
+
+        def transport_for(self, root):
+            return "local" if root == local_root else "remote"
+
+        async def br(self, root, args):
+            side = "local" if root == local_root else "relay"
+            Board.calls[side].append(list(args))
+            asks = [a for a in args[1:] if not a.startswith("--")]
+            out = []
+            for row in rows[side]:
+                if row["id"] not in asks:
+                    continue
+                row = dict(row)
+                if "--include-comments" not in args:
+                    row.pop("comments", None)
+                out.append(row)
+            return out
+
+    async def resolve(cwd):
+        return cwd if cwd in (local_root, relay_root) else None
+
+    known = {"roots": [local_root, relay_root]}
+    cfg = {"index_comments": index_comments}
+    service = SimpleNamespace(manager=None, board=Board(),
+                              known_roots=lambda: list(known["roots"]),
+                              resolve_root=resolve, config=lambda: dict(cfg))
+    obs = SimpleNamespace(load_session=lambda n: {"events": [], "summary": ""},
+                          reports=SimpleNamespace(rows=lambda n: []),
+                          session_events=SimpleNamespace(rows=lambda s: []))
+    corpus = search_anything.Corpus(service, obs)
+    return corpus, Board, rows, known
+
+
 def test_a_second_pass_reads_only_the_issues_that_changed(tmp_path):
     """``bd show`` is about 0.09 s per issue (40 ids 3.55 s, 400 ids 75.8 s,
     2026-12-02), and a pass re-read every issue of every board every 16
@@ -2436,15 +2580,19 @@ def test_a_second_pass_reads_only_the_issues_that_changed(tmp_path):
     corpus, Board = _counting_corpus(tmp_path, rows)
 
     asyncio.run(corpus.docs())
-    assert Board.calls == [["show", "x-1"]]
+    assert Board.calls == [["show", "x-1", "--include-comments"]]
 
     asyncio.run(corpus.docs())
-    assert Board.calls == [["show", "x-1"]], "an unchanged pass read the board again"
+    assert Board.calls == [["show", "x-1", "--include-comments"]], "an unchanged pass read the board again"
 
+    # A comment-only write moves no ``updated_at``; ``comment_count`` is what
+    # tells the pass to re-read, and the new comment reaches the corpus
+    # (claunch-cfvwg.5's second half, on claunch-cfvwg.2's stamp).
     rows[0]["comment_count"] = 2
     rows[0]["comments"].append({"id": 2, "text": "second needle"})
     docs = asyncio.run(corpus.docs())
-    assert Board.calls == [["show", "x-1"], ["show", "x-1"]]
+    assert Board.calls == [["show", "x-1", "--include-comments"],
+                           ["show", "x-1", "--include-comments"]]
     assert any("second needle" in d.chunks[0] for d in docs)
 
 
@@ -2453,10 +2601,161 @@ def test_only_the_changed_issues_in_a_board_are_read(tmp_path):
     corpus, Board = _counting_corpus(tmp_path, rows)
 
     asyncio.run(corpus.docs())
-    assert Board.calls == [["show", "x-1", "x-2", "x-3"]]
+    assert Board.calls == [["show", "x-1", "x-2", "x-3", "--include-comments"]]
     rows[1]["updated_at"] = "2026-12-02T00:01:00Z"
     asyncio.run(corpus.docs())
-    assert Board.calls[-1] == ["show", "x-2"]
+    assert Board.calls[-1] == ["show", "x-2", "--include-comments"]
+
+
+def test_the_corpus_alone_asks_for_comments(tmp_path):
+    """The flag is the corpus's, not the board's: ``Board.show`` (the issue
+    detail API and every other reader) keeps the plain ``show <id>`` argv, so
+    a request for one issue does not start carrying every comment
+    (claunch-cfvwg.5, decision d-enable)."""
+    from test_beads_bd_shapes import StubBoard
+
+    (tmp_path / ".beads").mkdir(parents=True)
+    (tmp_path / ".beads" / "beads.db").write_bytes(b"")
+    board = StubBoard({"show": (0, json.dumps({"id": "x-1", "title": "t"}), ""),
+                       "comments": (0, "[]", "")})
+    asyncio.run(board.show(tmp_path, "x-1"))
+    shows = [argv for argv in board.asked if "show" in argv]
+    assert shows and all("--include-comments" not in argv for argv in shows), shows
+
+    corpus, CorpusBoard = _counting_corpus(tmp_path, [_row(id="x-1")])
+    docs = asyncio.run(corpus.docs())
+    assert CorpusBoard.calls == [["show", "x-1", "--include-comments"]]
+    assert [d for d in docs if d.meta["kind"] == "comment"]
+
+
+def test_a_board_behind_the_relay_keeps_the_plain_show_argv(tmp_path):
+    """The remote backend refuses ``show`` with flags -- one ``get`` per id
+    and no flags, and ``bd serve`` has no ``include_comments`` query key --
+    so asking a remote board for comments would fail its whole corpus pass.
+    That board reads as before; only a local board takes the flag
+    (claunch-cfvwg.5)."""
+    rows = [_row()]
+    root = tmp_path / "repo"
+
+    class Board:
+        calls = []
+
+        async def issues(self, root):
+            return [dict(r) for r in rows]
+
+        # ``transport_for`` is what the corpus asks the board; a board with
+        # no such attribute is the local stub every other test uses.
+        def transport_for(self, root):
+            return "remote"
+
+        async def br(self, root, args):
+            Board.calls.append(list(args))
+            return [{"id": "x-1", "title": "t", "comment_count": 1}]
+
+    async def resolve(cwd):
+        return root
+
+    service = SimpleNamespace(manager=None, board=Board(), known_roots=lambda: [root],
+                              resolve_root=resolve, config=lambda: {"index_comments": True})
+    obs = SimpleNamespace(load_session=lambda n: {}, reports=SimpleNamespace(rows=lambda n: []))
+    docs = asyncio.run(search_anything.Corpus(service, obs).docs())
+    assert Board.calls == [["show", "x-1"]], "a remote board was asked for comments"
+    assert not [d for d in docs if d.meta["kind"] == "comment"]
+
+
+def test_turning_the_comment_switch_off_reads_and_builds_as_before(tmp_path):
+    """``rag.index_comments`` off is the pre-switch corpus: no flag, no
+    comment documents, and the cache keeps working -- the switch re-reads
+    every board on the next pass because the cache holds one shape
+    (claunch-cfvwg.5)."""
+    rows = [_row()]
+    corpus, Board = _counting_corpus(tmp_path, rows, index_comments=False)
+    docs = asyncio.run(corpus.docs())
+    assert Board.calls == [["show", "x-1"]]
+    assert not [d for d in docs if d.meta["kind"] == "comment"]
+
+    asyncio.run(corpus.docs())
+    assert Board.calls == [["show", "x-1"]], "an unchanged pass read the board again"
+
+
+def test_a_switch_flip_rereads_the_board_instead_of_reusing_the_old_shape(tmp_path):
+    """A record cached without comments cannot serve a pass that now wants
+    them (and the reverse), and the stamp cannot tell the two apart -- the
+    issue did not change. So a flipped switch empties the cache and the
+    pass reads the boards again (claunch-cfvwg.5)."""
+    rows = [_row()]
+    corpus, Board = _counting_corpus(tmp_path, rows, index_comments=False)
+    docs = asyncio.run(corpus.docs())
+    assert not [d for d in docs if d.meta["kind"] == "comment"]
+
+    # Flip it on: the same issue, the same stamps.
+    corpus.service.config = lambda: {"index_comments": True}
+    docs = asyncio.run(corpus.docs())
+    assert Board.calls == [["show", "x-1"], ["show", "x-1", "--include-comments"]]
+    assert [d for d in docs if d.meta["kind"] == "comment"]
+
+    # And off again, with the stamps still unchanged.
+    corpus.service.config = lambda: {"index_comments": False}
+    docs = asyncio.run(corpus.docs())
+    assert Board.calls[-1] == ["show", "x-1"]
+    assert not [d for d in docs if d.meta["kind"] == "comment"]
+
+
+def test_a_two_board_corpus_keeps_each_board_cached_across_passes(tmp_path):
+    """A corpus holds a local board and a board reached over the relay at the
+    same time. The relay board never takes ``--include-comments``, so the two
+    boards carry records of different shapes in one pass -- the cache keys its
+    shape per board (claunch-cfvwg.5 review). A shape held for the whole
+    corpus emptied every board's cache on every pass, and the relay board's
+    4,464 issues were re-read as ~112 ``bd show`` batches each time."""
+    corpus, Board, _, _ = _two_board_corpus(tmp_path)
+
+    asyncio.run(corpus.docs())
+    assert Board.calls["local"] == [["show", "l-1", "--include-comments"]]
+    assert Board.calls["relay"] == [["show", "r-1"]]
+
+    asyncio.run(corpus.docs())
+    assert Board.calls["local"] == [["show", "l-1", "--include-comments"]], "the local board was read again"
+    assert Board.calls["relay"] == [["show", "r-1"]], "the relay board was read again"
+
+
+def test_a_switch_flip_rereads_only_the_board_whose_shape_moved(tmp_path):
+    """The switch moves the local board's shape and nothing else: the relay
+    board reads the plain argv either way, so its records stay. A flip
+    re-reads the flipped board alone (claunch-cfvwg.5 review)."""
+    corpus, Board, _, _ = _two_board_corpus(tmp_path, index_comments=False)
+    asyncio.run(corpus.docs())
+    assert Board.calls["local"] == [["show", "l-1"]]
+    assert Board.calls["relay"] == [["show", "r-1"]]
+
+    # Off -> on.
+    corpus.service.config = lambda: {"index_comments": True}
+    docs = asyncio.run(corpus.docs())
+    assert Board.calls["local"] == [["show", "l-1"], ["show", "l-1", "--include-comments"]]
+    assert Board.calls["relay"] == [["show", "r-1"]], "the relay board's shape did not move, so it was not read"
+    assert [d for d in docs if d.meta["kind"] == "comment" and "comment needle" in d.chunks[0]]
+
+    # On -> off, the other direction.
+    corpus.service.config = lambda: {"index_comments": False}
+    docs = asyncio.run(corpus.docs())
+    assert Board.calls["local"][-1] == ["show", "l-1"]
+    assert len(Board.calls["local"]) == 3
+    assert Board.calls["relay"] == [["show", "r-1"]]
+    assert not [d for d in docs if d.meta["kind"] == "comment" and "comment needle" in d.chunks[0]]
+
+
+def test_a_board_that_left_the_corpus_leaves_its_cache_entry(tmp_path):
+    """An issue that left a listing leaves that board's cache, and a board
+    that left the corpus leaves its entry the same way -- the cache does not
+    hold a board the pass no longer reads (claunch-cfvwg.5 review)."""
+    corpus, Board, _, known = _two_board_corpus(tmp_path)
+    asyncio.run(corpus.docs())
+    assert set(corpus._details) == {str(tmp_path / "local"), str(tmp_path / "relay")}
+
+    known["roots"] = [tmp_path / "local"]
+    asyncio.run(corpus.docs())
+    assert set(corpus._details) == {str(tmp_path / "local")}
+    assert Board.calls["relay"] == [["show", "r-1"]], "a removed board was read again"
 
 
 def test_the_tracked_boards_announce_what_they_read(tmp_path):

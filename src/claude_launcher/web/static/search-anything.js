@@ -745,6 +745,14 @@ globalThis.SearchAnything = (() => {
         ["watch_interval", "변경 확인 주기 (초)", tr("settings.search.watch-interval-note", "보드와 세션의 변경을 확인하는 간격입니다. 0이면 주기 확인을 하지 않습니다.")],
       ]) field(key, title, "number", advanced, note);
       field("verify_tls", "TLS 인증서 검증", "checkbox", advanced, tr("settings.search.verify-tls-note", "자체 서명 인증서를 쓰는 endpoint에서만 끕니다."));
+      // The corpus's comment switch (claunch-cfvwg.5): on, an issue's
+      // comments are passages of their own in the unified corpus, so a
+      // verdict that only ever lived in a comment is searchable. Off
+      // restores the pre-switch corpus -- no comments, and the smaller
+      // cache and embedding pass that came with it. Block-level, not per
+      // preset: it decides what a pass reads, not which model embeds it.
+      field("index_comments", "이슈 코멘트도 색인", "checkbox", advanced,
+        tr("settings.search.index-comments-note", "켜면 통합 코퍼스가 각 이슈의 코멘트를 따로 색인합니다. 코퍼스 캐시와 첫 색인 시간이 늘어납니다."));
       form.append(advanced);
 
       function showSource() {

@@ -1079,6 +1079,10 @@
       en: "Turn off only for endpoints that use a self-signed certificate.",
       ko: "자체 서명 인증서를 쓰는 endpoint에서만 끕니다.",
     },
+    "settings.search.index-comments-note": {
+      en: "When on, the unified corpus indexes each issue's comments as passages of their own. The corpus cache and the first index get larger.",
+      ko: "켜면 통합 코퍼스가 각 이슈의 코멘트를 따로 색인합니다. 코퍼스 캐시와 첫 색인 시간이 늘어납니다.",
+    },
     "settings.search.watch-interval-note": {
       en: "Interval for checking the board and sessions for changes. 0 turns off periodic checks.",
       ko: "보드와 세션의 변경을 확인하는 간격입니다. 0이면 주기 확인을 하지 않습니다.",

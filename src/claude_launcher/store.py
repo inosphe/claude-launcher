@@ -2220,6 +2220,13 @@ RAG_DEFAULTS = {
     "rerank_model": "",
     "verify_tls": True,
     "root_serving": False,
+    #: Whether the unified corpus asks each board's ``bd show`` for the issue
+    #: comments, so a comment becomes a search passage of its own
+    #: (claunch-cfvwg.5, user decision d-enable = on). ``bd`` omits comments
+    #: unless ``--include-comments`` is given. On by default; turning it off
+    #: restores the pre-switch corpus without a code change. The corpus reads
+    #: it on every pass; no other ``bd show`` caller does.
+    "index_comments": True,
     "dimensions": 0,
     "timeout": 120.0,
     "batch": 16,
@@ -2637,6 +2644,10 @@ def rag_config(doc: Optional[dict] = None) -> dict:
         # the row opted out as root-serving.
         out["base_url"] = rag_normalize_base_url(out["base_url"], out["root_serving"])
     out["verify_tls"] = block.get("verify_tls", True) is not False
+    # The comment switch reads the same way: only an explicit ``false`` turns
+    # it off, so a hand-written "no" or a typo is the default (on) rather
+    # than a silent opt-out that would empty the comment corpus.
+    out["index_comments"] = block.get("index_comments", True) is not False
     for key in ("dimensions", "batch", "candidates", "rerank_top"):
         try:
             value = int(block.get(key) if block.get(key) is not None else RAG_DEFAULTS[key])

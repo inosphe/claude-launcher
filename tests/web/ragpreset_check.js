@@ -390,6 +390,16 @@ check("the root-serving opt-out sits in the custom box and rides the preset row"
        slice("loadPreset").includes("fields.root_serving.checked = p.root_serving === true;"),
        slice("editedPreset").includes("if (fields.root_serving.checked) preset.root_serving = true;")],
       [true, true, true]);
+/* The corpus's comment switch (claunch-cfvwg.5) is a BLOCK-level checkbox in
+   the advanced section, not a preset field: values() already ships every
+   checkbox in `fields`, so the card only has to draw it and give it the
+   config value -- a preset row carrying it would make two presets disagree
+   about what a corpus pass reads. */
+check("the comment switch is block-level, in advanced, and ships with every save",
+      [card.includes('field("index_comments", "이슈 코멘트도 색인", "checkbox", advanced,'),
+       !slice("editedPreset").includes("index_comments"),
+       slice("values").includes('input.type === "checkbox" ? input.checked')],
+      [true, true, true]);
 check("the DB field restores per preset and shows the name a save will store",
       [slice("loadPreset").includes('dbInput.value = p.db || "";'), slice("editedPreset").includes("if (db) preset.db = db;"),
        slice("showDbResolved").includes("ragDbSlug(fields.embedding_model.value)")],
