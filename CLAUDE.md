@@ -179,6 +179,8 @@
 늘 실린다), pytest가 아닌 명령은 `non-pytest-project`, 산출물 경로는 `common`이
 정한다. `test-policy`의 「이 팩이 정하지 않는 것」 절이 그 구분을 담는다.
 
+- **새 워크트리에서는 표적 실행 전에 그 트리의 테스트 환경을 만든다.** `uv sync --extra test --directory <worktree>`로 그 트리의 `.venv`를 채운 뒤 표적 실행을 띄운다. 테스트 환경이 없는 트리에서 `uv run --no-sync`를 먼저 돌리면 의존성 없는 `.venv`가 서고, `changed_tests` 런치가 다른 체크아웃의 pytest를 가리켜 exit 2로 거절된다(claunch-mhgd3).
+
 - 꼬리에 들어가는 테스트(`821da79b` 기준, 전체 수집 11,077건):
 
   | 원천 마커 | 건수 | 위치 | 상태 |
