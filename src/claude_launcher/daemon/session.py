@@ -1906,17 +1906,24 @@ class Session(_StateNotified):
             # net); the drain below now yields, so the second one can arrive
             # while the first is still finishing.
             return
-        self._finishing = True
-        self.exited = True
-        Session._attach_drop(self)
-        for task in self._deferred_deliveries:
-            task.cancel()
-        reap = getattr(self.pty, "reap", None)
-        self.exit_code = reap() if reap is not None else self.pty.exit_code()
-        self.ended_by_host = bool(getattr(self.pty, "host_ended", False))
-        self.exited_at = _utcnow()
-        self._status = STATUS_EXITED
         try:
+            # The head is inside the try too (claunch-iufs8): it reaps the
+            # child and stamps the exit, and any exception here -- the
+            # clock, ``pty.reap``, the attach drop -- used to escape before
+            # the finally below, leaving ``_finishing`` up and ``_finished``
+            # and the exit event unset forever. Whoever waits on those
+            # (shutdown, the restart guard, archive) then waits without a
+            # bound. A finish that fails is logged, not retried.
+            self._finishing = True
+            self.exited = True
+            Session._attach_drop(self)
+            for task in self._deferred_deliveries:
+                task.cancel()
+            reap = getattr(self.pty, "reap", None)
+            self.exit_code = reap() if reap is not None else self.pty.exit_code()
+            self.ended_by_host = bool(getattr(self.pty, "host_ended", False))
+            self.exited_at = _utcnow()
+            self._status = STATUS_EXITED
             # The last words of a session are the ones somebody reads
             # afterwards, so the queue is rendered out rather than dropped
             # with the pump — on the render pool, a slice at a time
@@ -1938,6 +1945,8 @@ class Session(_StateNotified):
                     self.on_exit(self)
                 except Exception:  # a hook must never break the exit itself
                     log.exception("on_exit hook for %r failed", self.sdef.name)
+        except Exception:  # a finish that fails must still set the flags below
+            log.exception("finish of %r failed", self.sdef.name)
         finally:
             # Only now is the exit over: ``exited`` goes up when the program
             # is gone, but the record, the closed log and the exit hook are
