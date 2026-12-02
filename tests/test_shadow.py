@@ -573,6 +573,45 @@ def test_shadow_version_tracks_roles_links_filing_and_rank(home, tmp_path):
     asyncio.run(run())
 
 
+def test_reassigning_the_link_map_or_the_peers_moves_the_version(home, tmp_path):
+    """B6b: the setters move the version too, not only in-place edits.
+
+    Production reassigns ``Mesh.links`` and ``Mesh.peers`` when a mesh is
+    loaded from disk (``_migrate_v2``); the in-place test above cannot see
+    that path, so a future caller that reassigns at runtime would silently
+    keep stale rows (claunch-dcdhi.1, review by s7458).
+    """
+    _register_py_harness()
+    calls = []
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        mesh = mm_a.get("m")
+
+        before = mm_a.shadow_version()
+        mesh.links = dict(mesh.links)  # an equal reassignment is not a change
+        assert mm_a.shadow_version() == before
+        mesh.links = {**dict(mesh.links), "pcC": {"token_in": "", "token_out": "",
+                                                  "enabled": True}}
+        after_links = mm_a.shadow_version()
+        assert after_links != before
+        assert mm_a.shadow_targets()[0]["meshes"][0]["linked"] is True
+
+        mesh.peers = list(mesh.peers)  # an equal reassignment is not a change
+        assert mm_a.shadow_version() == after_links
+        mesh.peers = [*mesh.peers, "pcC"]
+        after_peers = mm_a.shadow_version()
+        assert after_peers != after_links
+        mm_a.shadow_targets()  # the fresh rows still assemble after the swap
+
+        await mm_a.shutdown()
+        await mm_b.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 def test_the_directory_serves_its_rows_until_the_version_moves(
     home, tmp_path, monkeypatch
 ):
