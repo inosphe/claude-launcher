@@ -248,3 +248,76 @@ def test_receipts_and_watches_travel_in_the_same_line(tmp_path, home):
     reloaded = _reload(tmp_path)
     assert reloaded.receipts["m1|lead"] == "2026-12-01T00:00:00+00:00"
     assert reloaded.response_watches["m2|lead"]["id"] == "m2"
+
+
+def test_a_peer_sync_names_only_the_cursors_whose_member_left(tmp_path, home):
+    """The sync carries the whole roster every time, but the cursor snapshot
+    only changes when a member goes. Rewriting it per sync was a 439 KB write
+    on the event loop (a 1.11 s stall at 14:23:15, claunch-noib2); the sync
+    names the departed handles instead and leaves the snapshot alone."""
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.peers = ["pcA"]
+    mesh.links["pcA"] = {"token_in": "tok"}
+    mesh.cursors["w2"] = 3
+    mm._persist_cursors(mesh)
+    snapshot = (d / "cursors.json").read_text(encoding="utf-8")
+
+    result = mm.peer_sync_accept(
+        "team", "pcA", "tok", len(mesh.messages),
+        messages=[],
+        members=[{"handle": "lead"}, {"handle": "w1"}],   # w2 left
+        policy=None, nudges=[],
+    )
+
+    assert "resync" not in result
+    assert (d / "cursors.json").read_text(encoding="utf-8") == snapshot
+    (line,) = _journal_lines(d)
+    assert json.loads(line) == {"m": {"w2": None}}
+    again = _reload(tmp_path)
+    assert "w2" not in again.cursors
+    assert again.cursors.get("lead") == mesh.cursors.get("lead")
+
+
+def test_a_peer_sync_without_a_departure_writes_no_cursor_line(tmp_path, home):
+    """A roster that names the same members moves nothing here: the snapshot
+    is untouched and the journal gains no line."""
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.peers = ["pcA"]
+    mesh.links["pcA"] = {"token_in": "tok"}
+    snapshot = (d / "cursors.json").read_text(encoding="utf-8")
+
+    mm.peer_sync_accept(
+        "team", "pcA", "tok", len(mesh.messages),
+        messages=[],
+        members=[{"handle": h} for h in sorted(mesh.members)],
+        policy=None, nudges=[],
+    )
+
+    assert (d / "cursors.json").read_text(encoding="utf-8") == snapshot
+    assert _journal_lines(d) == []
+
+
+def test_a_guest_sync_names_the_link_cursor_it_moved(tmp_path, home):
+    """The authority's side of a sync moves one link cursor; it is a journal
+    line, and a reload reads the position back from it."""
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.peers = ["pcA", ""]
+    mesh.links["pcA"] = {"token_in": "tok", "token_out": "out"}
+    snapshot = (d / "cursors.json").read_text(encoding="utf-8")
+    # roster_seen behind the mesh's version: a sync to send, as in real life.
+    status = {"roster_seen": -1, "roles_seen": mesh.roles_version}
+
+    async def transport(machine, path, body):
+        assert path == "/peer/mesh/sync"
+        return {}
+
+    async def run():
+        mm.peer_transport = transport
+        return await mm._sync_guest_once(mesh, "pcA", {"token_out": "out"},
+                                         status, first=True)
+
+    assert asyncio.run(run()) is True
+    assert (d / "cursors.json").read_text(encoding="utf-8") == snapshot
+    (line,) = _journal_lines(d)
+    assert json.loads(line) == {"l": {"pcA": 0}}
+    assert _reload(tmp_path).link_cursors["pcA"] == mesh.link_cursors["pcA"]
