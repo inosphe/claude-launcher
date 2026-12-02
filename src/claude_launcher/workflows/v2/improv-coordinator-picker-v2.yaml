@@ -233,7 +233,12 @@ procedures:
           이름과 「재사용 — <후속 판정 근거 한 줄>」을 evidence로 보고한다. 후속 판정
           근거가 없는 재사용을 보고하지 않는다. procedure를 부르지 않는다.
           3. 새 자식이면 `flow_call`(procedure: `improv-child-spawn-v2`, with: {board:
-          "${params.board}", issue: "${params.issue}", difficulty: <난이도>, relation: independent})를 부른다.
+          "${params.board}", issue: "${params.issue}", difficulty: <난이도>, relation:
+          independent, slot_owner: "improv-coordinator-picker-v2"})를 부른다 —
+          slot `improv-coordinator-picker-v2/<난이도>`가 자식의 profile·모델을 정한다
+          (이 워크플로가 선언한 slot이다, claunch-day9l.1). 이 값을 빼면 절차가
+          조율자(improv-coordinator-v2)의 slot을 읽어 이 워크플로의 slot 설정은
+          적용되지 않는다.
           4. 진행한다 — 이 호출은 inline이다. `calls[].scope`를 주고 flow_status·flow_report로
           callee의 작업을 직접 진행한다.
           5. 옮긴다 — call_result가 오면 그 value의 owner를 이 작업의 보고로 내고,

@@ -396,3 +396,37 @@ def test_the_procedure_cuts_a_stacked_child_on_the_stack_branch():
     assert "완료 보고·착지 요청 수신자 = 나" in spawn
     assert "비었지 않으면 stacked 자식이다" in spawn
     assert "비었으면 independent 자식이다" in spawn
+
+
+def test_the_picker_passes_its_own_slot_owner_and_the_coordinator_does_not():
+    """Both coordinators declare design/hard/easy under their own id, so each
+    has to name which set the procedure reads (claunch-day9l.1). The picker
+    declares slots nothing read for as long as its assign omitted
+    ``slot_owner``: the procedure defaulted to improv-coordinator-v2's slots
+    and a setting saved for the picker's was never applied. The
+    improv-coordinator-v2 caller keeps omitting it -- the default is its own
+    id, and that call is unchanged. Prompts are compared with runs of
+    whitespace folded."""
+    picker = "improv-coordinator-picker-v2"
+    assert {n for n in ("design", "hard", "easy")} <= set(
+        _doc(picker)["routing_slots"])
+    chart = layers.load(picker)
+    assign = next(n for n in chart.nodes.values() if n.label == "assign")
+    assert assign.get("calls") == [CHILD_SPAWN]
+    assert assign.get("fork_calls") is not True
+    prompt = " ".join(assign.props["prompt"].split())
+    assert "procedure: `improv-child-spawn-v2`" in prompt
+    assert f'slot_owner: "{picker}"' in prompt
+    assert f"slot `{picker}/<난이도>`" in prompt
+    assert "inline" in prompt
+    # The procedure resolves the slot under the owner the caller named.
+    route = " ".join(
+        _find_node(_doc(CHILD_SPAWN), "route")["prompt"].split())
+    assert "claunch route-slot resolve ${params.slot_owner}/${params.difficulty}" in route
+    # The non-picker coordinator's call is the one that omits the parameter.
+    # Its node body is read raw: the compiled prompt also carries the texts of
+    # the node's rules, and a word a rule uses says nothing about the call.
+    own = " ".join(_find_node(_doc(COORDINATOR), "assign")["prompt"].split())
+    assert "procedure: `improv-child-spawn-v2`" in own
+    assert "slot_owner" not in own
+    assert _doc(CHILD_SPAWN)["params"]["slot_owner"]["default"] == COORDINATOR
