@@ -64,6 +64,28 @@ routing_slots:
     input: reviewer_route
     model: true
     default: {model: large}
+  # 하위 워커(claunch-day9l): 이 워커가 하위 워커 자식을 세울 때 난이도가 고르는
+  # 자리. improv-child-spawn-v2가 `slot_owner: improv-worker-v2`로 부른다 — 조율자의
+  # 같은 이름 slot(improv-coordinator-v2/design 등)과 id가 다르므로 설정 페이지에서
+  # 따로 고른다. 시작 입력은 두지 않는다: 어느 slot을 쓸지는 런 시작 입력이 아니라
+  # 일감마다의 난이도 판정(work의 implement·wrapup의 생성 이슈 정산)이 정한다.
+  # `{model: <등급>}`은 이 세션의 profile을 그대로 두고 모델 등급만 바꾼다
+  # (claunch-diyqv) — 위 reviewer와 같은 형태다.
+  design:
+    label: 하위 워커 — 어려운 설계·Decision 일감
+    help: 정말 어려운 설계·Decision 과제를 맡는 하위 워커. 기본값은 이 세션의 profile에 `large` 등급 모델을 얹는다
+    model: true
+    default: {model: large}
+  hard:
+    label: 하위 워커 — 다소 어려운 일감
+    help: 다소 어려운 과제를 맡는 하위 워커. 기본값은 이 세션의 profile에 `medium` 등급 모델을 얹는다
+    model: true
+    default: {model: medium}
+  easy:
+    label: 하위 워커 — 쉬운 일감
+    help: 쉬운 과제를 맡는 하위 워커. 기본값은 이 세션의 profile에 `small` 등급 모델을 얹는다
+    model: true
+    default: {model: small}
   # report(회차 보고서 작성 자식, claunch-h6qjq)는 없앴다(claunch-1uvx5.6): 보고서는
   # 이제 드라이버의 quick-fork가 쓰고, fork는 드라이버의 대화와 모델을 그대로
   # 이어받으므로 profile·모델을 고를 자리가 없다.
@@ -7013,8 +7035,17 @@ nodes:
         — 자식이 착수 전에 종료되면 데몬이 그 표지로 배정을 풀에 되돌린다
         (`DELEGATION RELEASED` 코멘트).
         그 자리를 지난 자식에게는 넘기지 않는다 — 그 자식은 큐를 다시 읽지 않는다.
-        맞는 자식이 없어도 work의 위임 조건을 만족하면 새 자식을 spawn `--issue <id>`로
-        세운다.
+        맞는 자식이 없어도 work의 위임 조건을 만족하면 새 자식을 세운다 — 직접
+        spawn하지 않고 sub procedure `improv-child-spawn-v2`가 세운다(claunch-day9l):
+        `flow_call`(procedure: `improv-child-spawn-v2`, with: {board: "<저장소 루트의
+        정규 경로>", issue: <id>, difficulty: <design|hard|easy>, relation:
+        independent, slot_owner: "improv-worker-v2"})를 부르고 `calls[].scope`로
+        callee의 작업을 직접 진행한다. 난이도는 이슈 규격을 보고 셋 중 하나 고르고
+        근거를 한 줄 남긴다 — 그 이름의 slot `improv-worker-v2/<난이도>`가 자식의
+        profile·모델을 정한다(docs/cflow-v2.md 10g). 호출은 inline이다(절차에
+        `forkable`이 없다 — quick-fork 사본이 세운 자식의 부모는 사본이 된다).
+        돌아온 값의 `owner`를 자식으로 쓴다. fail이면 그 이슈는 **self** 갈래로
+        보낸다.
       - **self** — 그 밖에 이 세션이 착수할 수 있는 것: `claunch beads update <id>
         --assignee $CLAUNCH_SESSION` + `claunch beads comments add <id> "SELF-QUEUED:
         from <원회차 id>"`. 규격이 모자라면 description을 먼저 채우고 assignee를
@@ -7097,6 +7128,10 @@ nodes:
       이슈 id)가 기록되었다. 배치 회차면 실린 항목마다 결과(커밋 해시 또는
       `WORK FAIL`과 그 사유 원문)가 항목별로 그 보고에 있다.
     rules: [spawn-pending]
+    # 생성 이슈 정산의 spawn 갈래가 새 하위 워커를 세울 때 부르는 sub procedure
+    # (claunch-day9l). fork_calls를 두지 않는다 — 절차에 forkable이 없고(이 절차가
+    # 세운 자식의 부모는 이 세션이어야 한다), 호출은 inline으로 이 세션이 진행한다.
+    calls: [improv-child-spawn-v2]
     # v1 wrapup 스텝의 triggers: [briefing]. 회차가 닫히는 자리에서 대시보드
     # 요약을 다시 쓴다.
     triggers: [briefing]

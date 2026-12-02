@@ -185,7 +185,7 @@ def resolve(tier_id: str) -> Optional[Tuple[str, str, str]]:
 | `src/claude_launcher/store.py` | 최상위 `model_tiers:` 블록 읽기/쓰기 헬퍼 |
 | `src/claude_launcher/daemon/api.py` | `GET/PUT /api/model-tiers`, route 적용 상태 조회 |
 | `src/claude_launcher/web/static/app.js` | 설정 페이지 tier 편집 카드 |
-| `src/claude_launcher/workflows/v2/improv-worker-v2.yaml` | `routing_slots:` 선언(delegate·reviewer)과 시작 입력 `delegate_route`·`reviewer_route`(claunch-cvife.1) |
+| `src/claude_launcher/workflows/v2/improv-worker-v2.yaml` | `routing_slots:` 선언(delegate·reviewer·design·hard·easy)과 시작 입력 `delegate_route`·`reviewer_route`. delegate·reviewer은 claunch-cvife.1, 하위 워커용 design·hard·easy(시작 입력 없음, 기본값 `{model: large\|medium\|small}`)는 claunch-day9l |
 | `src/claude_launcher/daemon/routing_slots.py`(신규) | slot 설정 정제·검증·저장, 필터와 전략, 해석, 옛 `daemon.delegate_*` 이전(claunch-cvife.1) |
 
 ## 7. 미검증 항목
@@ -219,3 +219,4 @@ def resolve(tier_id: str) -> Optional[Tuple[str, str, str]]:
 | 1 | shim 동적 라우트 + alias 해석 (기능 1·2 코어) | 완료 (f4d9f6e1) |
 | 2 | `model_tiers` 저장·검증·API·설정 카드 (기능 3 기반) | 백엔드 완료 (f3899576), 설정 카드 동반 커밋 예정 |
 | 3 | 라우팅 slot: improv-worker-v2 delegate·reviewer, improv-leader-v2 sweep-watch 연결 | claunch-cvife.1 (5.7) |
+| 4 | 하위 워커용 slot: improv-worker-v2 design·hard·easy — improv-child-spawn-v2를 `slot_owner`로 공용화하고 워커의 implement·wrapup이 그 절차를 부른다 (docs/cflow-v2.md 10g) | claunch-day9l |
