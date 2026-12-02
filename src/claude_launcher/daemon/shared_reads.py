@@ -51,6 +51,14 @@ wedged builder). The builder's own cadence is what bounds staleness -- one
 refresh per build, backing off while the fleet is quiet. That is why
 ``max_age`` no longer has to be longer than the build, which was the bug this
 closes: a 4 s ``max_age`` against an 8 s build meant every poll rebuilt.
+
+The cadence follows the readers (claunch-0ephi.14). A write wakes the builder
+for one build, and a read brings the next build forward to within
+:data:`MIN_GAP` and restarts its backoff, so an open dashboard is followed at
+the poll cadence. A name nothing has read for :data:`READER_IDLE` seconds is
+held at :data:`MAX_IDLE` whatever its bytes do -- a live rail's bytes change
+with every session's activity, so "the same bytes twice" alone never backed it
+off.
 """
 
 from __future__ import annotations
@@ -119,6 +127,16 @@ MIN_GAP = 1.0
 #: the same bytes (a quiet fleet) the gap doubles up to this; a write or a
 #: change in the bytes drops it back to :data:`MIN_GAP`.
 MAX_IDLE = 30.0
+
+#: How long, in seconds, after the last read of a name the builder stops
+#: treating the target as watched. A dashboard that is open reads every few
+#: seconds; once nothing has read the name for this long the builder holds
+#: its gap at :data:`MAX_IDLE` until a read pulls the next build forward
+#: (claunch-0ephi.14). Before this, a quiet target rebuilt every
+#: :data:`MIN_GAP` because the rail's bytes change with every session's
+#: activity and the "same bytes" backoff never fired (prebuild_skipped 0 of
+#: 808 builds on the 2026-12-02 boot).
+READER_IDLE = 60.0
 
 #: Build-time samples kept per target for ``build_seconds_median``.
 BUILD_SAMPLES = 20
@@ -318,6 +336,11 @@ class _Counters:
     by: collections.Counter = field(default_factory=collections.Counter)
     build_seconds: collections.deque = field(
         default_factory=lambda: collections.deque(maxlen=BUILD_SAMPLES))
+    #: When a reader last asked for this name, by ``SharedReads.clock``. The
+    #: builder reads it to tell a watched target (a dashboard is polling it)
+    #: from an idle one, and only an idle target over :data:`READER_IDLE` is
+    #: held at :data:`MAX_IDLE` (claunch-0ephi.14).
+    last_hit: Optional[float] = None
 
 
 @dataclass
@@ -700,20 +723,40 @@ class SharedReads:
             bodies.append(body)
         elapsed = time.monotonic() - started
         name = state.target.name
-        now = time.monotonic()
+        now = self.clock()
         with self._lock:
             counters = self._counters[name]
             counters.build_seconds.append(round(elapsed, 3))
+            idle = counters.last_hit is None or now - counters.last_hit > READER_IDLE
             if ok:
                 signature = tuple(bodies)
                 changed = state.last_bytes != signature
                 state.last_bytes = signature
-                if changed or state.woken:
+                if state.woken:
+                    # A write woke this build: it is the one that brings the
+                    # store forward for whoever reads next, so it is never
+                    # stretched.
+                    state.interval = MIN_GAP
+                    wait = max(MIN_GAP, elapsed + MIN_GAP)
+                elif idle:
+                    # Nobody has asked for this name within READER_IDLE: hold
+                    # the gap at MAX_IDLE. "The same bytes twice" is not the
+                    # signal here -- a live rail's bytes change with every
+                    # session's activity, so on the 2026-12-02 boot that branch
+                    # never fired (prebuild_skipped 0 of 808 builds) and the
+                    # target was rebuilt every MIN_GAP for no reader
+                    # (claunch-0ephi.14). A read pulls next_at forward, and a
+                    # write wakes the builder.
+                    state.interval = MAX_IDLE
+                    wait = max(MIN_GAP, elapsed + MIN_GAP, MAX_IDLE)
+                    counters.prebuild_skipped += 1
+                elif changed:
                     state.interval = MIN_GAP
                     wait = max(MIN_GAP, elapsed + MIN_GAP)
                 else:
-                    # A quiet fleet: the same bytes twice means the next look
-                    # can wait longer. A write or a change resets this.
+                    # A watched but quiet target: the same bytes twice means
+                    # the next look can wait longer. A write or a read resets
+                    # this.
                     state.interval = min(MAX_IDLE, max(state.interval * 2, MIN_GAP))
                     wait = max(MIN_GAP, elapsed + MIN_GAP, state.interval)
                     counters.prebuild_skipped += 1
@@ -735,6 +778,18 @@ class SharedReads:
     async def read(self, name: str, request: web.Request, handler) -> web.StreamResponse:
         key = self.key(name, request)
         counters = self._counters[name]
+        state = self._builder_states.get(name)
+        now = self.clock()
+        with self._lock:
+            # A read is the builder's second signal, beside a write: the next
+            # build is due within MIN_GAP and the backoff starts over, so a
+            # dashboard that just opened is followed at the same cadence as one
+            # that never stopped polling. ``min`` of ``next_at`` never delays a
+            # build, only brings an idle one forward.
+            counters.last_hit = now
+            if state is not None:
+                state.interval = MIN_GAP
+                state.next_at = min(state.next_at, now + MIN_GAP)
         served = self._served_by_builder(name, key)
         if served is not None:
             with self._lock:
@@ -754,7 +809,6 @@ class SharedReads:
         # Reading the override only in the warmed branch left a name without a
         # builder at the base max_age while ``stats()`` reported the override
         # (claunch-628aj review: 1.5 s held for 4 s).
-        state = self._builder_states.get(name)
         warmed = state is not None and key in state.spec_keys
         age = self.max_age_for(name) if state is None or warmed else self.max_age
         with self._lock:
@@ -878,6 +932,11 @@ class SharedReads:
                     "publish_age_s": (
                         None if state is None or state.last_publish is None
                         else round(now - state.last_publish, 3)),
+                    # How long since anything asked for this name, which is
+                    # what holds the builder at MAX_IDLE past READER_IDLE
+                    # (claunch-0ephi.14); ``None`` until the first read.
+                    "last_hit_age_s": (
+                        None if c.last_hit is None else round(now - c.last_hit, 3)),
                     "build_seconds_last": samples[-1] if samples else None,
                     "build_seconds_median": (
                         round(statistics.median(samples), 3) if samples else None),
