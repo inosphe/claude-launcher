@@ -564,6 +564,11 @@ DAEMON_DEFAULTS = {
     # ("event loop stall stacks", daemon/loop_lag.py StallSampler,
     # claunch-1o4bz). Off with loop_lag_log_s 0. Read when the daemon starts.
     "loop_lag_sample": True,
+    # Whether each periodic pass's cost is recorded (daemon/periodic_stats.py,
+    # claunch-egz42): an entry and an exit timestamp per pass, summarized over
+    # ten minutes at GET /api/periodic-tasks. On by default; the Settings card
+    # and PUT /api/periodic-tasks-setting turn it off live, without a restart.
+    "periodic_stats": True,
     # Seconds between the machine samples behind the rail header's CPU / MEM
     # / IO badge and the System performance page; each sample is also a line
     # of <daemon dir>/logs/sysperf.log, rotated at 2 MB x 5 (daemon/sysperf.py,

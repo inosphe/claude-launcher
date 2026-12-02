@@ -48,7 +48,7 @@ from aiohttp import web
 
 from .. import store
 from . import (briefing, chat_stream, ctxsum_events, ctxsum_store, ctxsum_tree, jev,
-               refgraph, transcript_view)
+               periodic_stats, refgraph, transcript_view)
 from .harness import CLAUDE_HARNESS
 from .session import STATUS_BUSY, STATUS_EXITED, STATUS_IDLE
 
@@ -1363,6 +1363,7 @@ class ContextSummaryClock:
                 del self._busy_seen[name]
         return due, statuses
 
+    @periodic_stats.measured(periodic_stats.CTXSUM_TICK)
     async def tick(self) -> None:
         try:
             cfg = await asyncio.to_thread(store.daemon_config)

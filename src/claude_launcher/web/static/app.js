@@ -39014,6 +39014,7 @@ function openSettings(section) {
   refreshPlannerToken();
   refreshLoopLagSetting();
   refreshBgRenderSetting();
+  refreshPeriodicStatsSetting();
   refreshLoginLifetime();
   refreshSweepBatchSetting();
   refreshPoolSetting();
@@ -48656,6 +48657,7 @@ function renderWorkspaces() {
   view.appendChild(plannerTokenCard());
   view.appendChild(loopLagSettingCard());
   view.appendChild(bgRenderSettingCard());
+  view.appendChild(periodicStatsCard());
   view.appendChild(loginLifetimeCard());
   view.appendChild(sweepBatchSettingCard());
   view.appendChild(poolSettingCard());
@@ -52166,6 +52168,94 @@ function bgRenderSettingCard() {
       `Defaults: ${st.defaults.budget_kib} KiB/s, ${st.defaults.delay}s.`));
   }
   card.appendChild(el("p", "wf-note", bgRenderNowLine(st.running)));
+  return card;
+}
+
+/* Per-pass cost of the periodic tasks (claunch-egz42) -- daemon.periodic_stats,
+   read and written with GET/PUT /api/periodic-tasks-setting. On, each pass of
+   cflow_watch.tick, ctxsum.tick, sysperf.tick and screen._render records an
+   entry and an exit timestamp; GET /api/periodic-tasks summarizes the last ten
+   minutes (count, total, p50, p99). A pass that is always a little slow never
+   trips the stall log, which is what this answers. Applies at once. */
+let periodicStatsSetting = {
+  enabled: true, isDefault: true, running: null,
+  loaded: false, error: "", busy: false,
+};
+
+function takePeriodicStatsSetting(data) {
+  Object.assign(periodicStatsSetting, {
+    enabled: !!data.enabled, isDefault: !!data.default,
+    running: data.running === undefined || data.running === null ? null : !!data.running,
+    loaded: true, error: "",
+  });
+}
+
+async function refreshPeriodicStatsSetting() {
+  try {
+    const resp = await api("/api/periodic-tasks-setting");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takePeriodicStatsSetting(data);
+  } catch (err) {
+    periodicStatsSetting.error = String(err);
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+async function savePeriodicStatsSetting(enabled) {
+  periodicStatsSetting.busy = true;
+  renderWorkspaces();
+  try {
+    const resp = await api("/api/periodic-tasks-setting", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takePeriodicStatsSetting(data);
+  } catch (err) {
+    periodicStatsSetting.error = String(err);
+  }
+  periodicStatsSetting.busy = false;
+  renderWorkspaces();
+}
+
+function periodicStatsNowLine(run) {
+  if (run === null) return "Now: unknown.";
+  return run
+    ? "Now: recording on."
+    : "Now: recording is off; the table shows only passes recorded before it was turned off.";
+}
+
+function periodicStatsCard() {
+  const st = periodicStatsSetting;
+  const card = el("section", "ws-add periodic-stats-settings");
+  card.appendChild(el("h3", null, "Periodic task cost"));
+  card.appendChild(el("p", "wf-note",
+    "Records how long one pass of each periodic task takes — cflow_watch.tick, ctxsum.tick, " +
+    "sysperf.tick and screen._render — by keeping an entry and an exit timestamp per pass. " +
+    "The ten-minute table (count, total, p50, p99) answers what a tick costs, which the stall " +
+    "log cannot: a pass that is always a little slow never trips it. Read it at " +
+    "GET /api/periodic-tasks. Applies at once, no restart. Same as daemon.periodic_stats."));
+  if (st.error) card.appendChild(el("p", "error", st.error));
+  if (!st.loaded) {
+    card.appendChild(el("p", "wf-note", "Reading…"));
+    return card;
+  }
+  const row = el("div", "ws-add-row");
+  const label = el("label", null, "Record per-pass cost ");
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.id = "periodic-stats-enabled";
+  input.checked = !!st.enabled;
+  input.disabled = st.busy;
+  input.addEventListener("change", () => savePeriodicStatsSetting(input.checked));
+  label.appendChild(input);
+  row.appendChild(label);
+  card.appendChild(row);
+  if (st.isDefault) card.appendChild(el("p", "wf-note", "Default: on."));
+  card.appendChild(el("p", "wf-note", periodicStatsNowLine(st.running)));
   return card;
 }
 

@@ -89,6 +89,7 @@ from . import line_sync
 from . import notice as notice_mod
 from . import rag as rag_mod
 from . import llm_usage
+from . import periodic_stats
 from . import shared_reads, spawn_events, wallclock
 from . import worktree_inventory
 from . import work_checkout
@@ -1350,6 +1351,13 @@ def build_app(
     except (TypeError, ValueError):
         sysperf_interval = sysperf_mod.INTERVAL
     sysperf_mod.install(app, interval=sysperf_interval)
+    # Per-pass cost of the periodic tasks (daemon/periodic_stats.py,
+    # claunch-egz42): entry and exit timestamps only, read at
+    # GET /api/periodic-tasks. On unless the saved setting turns it off; the
+    # settings route applies a change live, a hand-edited config is read here
+    # at daemon start.
+    periodic_stats.set_enabled(
+        bool(store.daemon_config().get("periodic_stats", True)))
     # Killed sessions archived after auto_archive_killed_days, a batch per
     # tick (daemon/auto_archive.py, claunch-wz6a5).
     from . import auto_archive
@@ -1570,6 +1578,9 @@ def build_app(
     r.add_get("/api/planner-token", h_planner_token)
     r.add_put("/api/planner-token", h_planner_token_save)
     r.add_delete("/api/planner-token", h_planner_token_clear)
+    r.add_get("/api/periodic-tasks", h_periodic_tasks)
+    r.add_get("/api/periodic-tasks-setting", h_periodic_tasks_setting_get)
+    r.add_put("/api/periodic-tasks-setting", h_periodic_tasks_setting_set)
     r.add_get("/api/loop-lag-setting", h_loop_lag_setting_get)
     r.add_put("/api/loop-lag-setting", h_loop_lag_setting_set)
     r.add_get("/api/background-render-setting", h_background_render_setting_get)
@@ -3089,6 +3100,60 @@ async def h_shared_reads(request: web.Request) -> web.Response:
     counts; see daemon/shared_reads.py.
     """
     return json_response(request.app["shared_reads"].stats())
+
+
+async def h_periodic_tasks(request: web.Request) -> web.Response:
+    """What one pass of each periodic task costs (claunch-egz42).
+
+    Per task inside the ten-minute window: how many passes, their total, p50
+    and p99 milliseconds. The stall tables say when the loop stopped; this
+    says what one pass costs. Entry and exit timestamps only -- see
+    daemon/periodic_stats.py.
+    """
+    return json_response(periodic_stats.payload())
+
+
+def _periodic_tasks_setting_state() -> dict:
+    """``daemon.periodic_stats`` as saved, its default, and what is running."""
+    cfg = store.daemon_config()
+    return {
+        "enabled": bool(cfg.get("periodic_stats", True)),
+        "default": bool(store.DAEMON_DEFAULTS["periodic_stats"]),
+        "running": periodic_stats.enabled(),
+    }
+
+
+async def h_periodic_tasks_setting_get(request: web.Request) -> web.Response:
+    """Whether per-pass recording is on, as saved and as the daemon runs it."""
+    try:
+        return json_response(_periodic_tasks_setting_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_periodic_tasks_setting_set(request: web.Request) -> web.Response:
+    """Set ``{"enabled": boolean}``; saved and applied without a restart."""
+    body = await _json_body(request)
+    enabled = body.get("enabled")
+    if not isinstance(enabled, bool):
+        return json_error(400, "'enabled' must be a boolean")
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get("daemon")
+        if not isinstance(block, dict):
+            block = {}
+            doc["daemon"] = block
+        block["periodic_stats"] = enabled
+
+    try:
+        store.update(_mutate)
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+    periodic_stats.set_enabled(enabled)
+    try:
+        return json_response(_periodic_tasks_setting_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
 
 
 def shared_prebuild_targets() -> tuple:
