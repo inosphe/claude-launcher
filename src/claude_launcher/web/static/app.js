@@ -43198,6 +43198,17 @@ function windowEntry(entry, position = null, queued = false) {
     const tag = label.appendChild(el("span", "window-tag window-pool-why", `pool: ${poolWhy}`));
     tag.title = "The test worker pool's reason this request runs here instead of on a worker.";
   }
+  // What the request measures: a snapshot of a working directory carries
+  // uncommitted changes and untracked files to a worker (claunch-i5bqz.19).
+  const measured = entry.pool && entry.pool.ref;
+  if (queued && measured && measured.snapshot) {
+    const total = Number(measured.untracked_total) || 0;
+    const tag = label.appendChild(el("span", "window-tag window-snapshot",
+      total ? `snapshot, ${total} untracked` : "snapshot"));
+    const names = (measured.untracked || []).join("\n");
+    tag.title = "The commit this request measures is a snapshot of the working directory."
+      + (total ? `\nUntracked files in it${total > (measured.untracked || []).length ? " (first ones)" : ""}:\n${names}` : "");
+  }
   if (queued && Number(entry.priority)) {
     const priority = label.appendChild(el("span", "window-tag window-priority",
       `priority ${Number(entry.priority)}`));
@@ -43822,6 +43833,10 @@ let poolAnnounced = new Set();   // pending worker ids already put in a notice
 let poolSetting = {
   values: {}, defaults: {}, limits: {}, kinds: {}, loaded: false, error: "", busy: false,
 };
+/* The measuring refs (refs/claunch/window/* local, refs/claunch/pool/* remote):
+   GET /api/pool/refs lists them, POST /api/pool/refs/cleanup deletes orphans
+   (claunch-i5bqz.19). */
+let poolRefs = { rows: [], grace: 0, remote: "", loaded: false, error: "", busy: false };
 
 const POOL_MODES = ["dedicated", "workstation", "disabled"];
 /* [field, kind]: int and num are typed numbers; budget fields live under
@@ -43891,6 +43906,7 @@ async function refreshWindowPool() {
       : null;
   } catch { /* api() owns auth and connection recovery */ }
   if (!poolSetting.loaded && !poolSetting.error) await refreshPoolSetting();
+  if (!poolRefs.loaded && !poolRefs.error) await refreshPoolRefs();
 }
 
 /* The dashboard tick's half: a registration waiting for a person is put in a
@@ -44324,6 +44340,7 @@ function windowPoolSection(pool) {
   if (!baselines.length) box.appendChild(el("p", "wf-note", tx("pool.baselines.none")));
   baselines.forEach((b) => box.appendChild(poolBaselineRow(b)));
   box.appendChild(poolSettingCard());
+  box.appendChild(poolRefsCard());
   return box;
 }
 
@@ -44397,6 +44414,73 @@ async function poolSettingRefuse(label) {
   poolSetting.error = tx("pool.error.not-a-number", { field: label });
   if (wsOpen) renderWorkspaces();
   if (windowPageOpen) renderWindow(true);
+}
+
+async function refreshPoolRefs() {
+  try {
+    const resp = await api("/api/pool/refs");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    Object.assign(poolRefs, { rows: data.refs || [], grace: data.grace || 0, remote: data.remote || "", loaded: true, error: "" });
+  } catch (err) {
+    poolRefs.error = String(err);
+  }
+  poolRefs.busy = false;
+  if (windowPageOpen) renderWindow(true);
+}
+
+async function cleanPoolRefs(refs) {
+  poolRefs.busy = true;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  if (windowPageOpen) renderWindow(true);
+  try {
+    const resp = await api("/api/pool/refs/cleanup", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ apply: true, refs }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+  } catch (err) {
+    poolRefs.error = String(err);
+  }
+  await refreshPoolRefs();
+}
+
+function poolRefsCard() {
+  const st = poolRefs;
+  const card = el("section", "ws-add pool-refs");
+  card.appendChild(el("h3", null, tx("pool.refs.title")));
+  card.appendChild(el("p", "wf-note", tx("pool.refs.intro", { grace: String(st.grace) })));
+  if (st.error) card.appendChild(el("p", "error", st.error));
+  const reload = el("button", "wf-btn", tx("pool.refs.reload"));
+  reload.type = "button";
+  reload.disabled = st.busy;
+  reload.addEventListener("click", () => refreshPoolRefs());
+  card.appendChild(reload);
+  if (!st.loaded) return card;
+  const orphans = st.rows.filter((r) => r.state === "orphan");
+  const all = el("button", "wf-btn clear", tx("pool.refs.clean-all", { n: String(orphans.length) }));
+  all.type = "button";
+  all.disabled = st.busy || !orphans.length;
+  all.addEventListener("click", () => cleanPoolRefs(null));
+  card.appendChild(all);
+  if (!st.rows.length) card.appendChild(el("p", "wf-note", tx("pool.refs.none")));
+  for (const r of st.rows) {
+    const row = el("div", "sweep-batch-field");
+    const where = r.where === "local" ? tx("pool.refs.local") : tx("pool.refs.remote", { remote: st.remote });
+    const state = r.state === "orphan" ? tx("pool.refs.state-orphan")
+      : r.state === "live" ? tx("pool.refs.state-live") : tx("pool.refs.state-unreachable");
+    row.appendChild(el("span", "sweep-batch-label", `${state} · ${where} · ${r.workspace || r.top} · ${r.ref || ""}`));
+    if (r.state === "orphan") {
+      const del = el("button", "wf-btn clear", tx("pool.refs.delete"));
+      del.type = "button";
+      del.disabled = st.busy;
+      del.addEventListener("click", () => cleanPoolRefs([{ where: r.where, top: r.top, ref: r.ref }]));
+      row.appendChild(del);
+    }
+    card.appendChild(row);
+  }
+  return card;
 }
 
 function poolSettingField(field, label, unit, detail) {
@@ -44516,6 +44600,9 @@ function poolSettingCard() {
   card.appendChild(poolSettingField("push_remote", tx("pool.setting.push-remote"), "", tx("pool.setting.push-remote-detail")));
   card.appendChild(poolSettingField("push_protected", tx("pool.setting.push-protected"), "", tx("pool.setting.push-protected-detail")));
   card.appendChild(poolSettingField("push_timeout", tx("pool.setting.push-timeout"), tx("pool.unit.seconds"), tx("pool.setting.push-timeout-detail")));
+  card.appendChild(poolSettingField("ref_grace", tx("pool.setting.ref-grace"), tx("pool.unit.seconds"), tx("pool.setting.ref-grace-detail")));
+  card.appendChild(poolSettingField("ref_sweep", tx("pool.setting.ref-sweep"), tx("pool.unit.seconds"), tx("pool.setting.ref-sweep-detail")));
+  card.appendChild(poolSettingField("snapshot_untracked", tx("pool.setting.snapshot-untracked"), "", tx("pool.setting.snapshot-untracked-detail")));
   card.appendChild(poolPlatformField());
   return card;
 }
@@ -44605,7 +44692,7 @@ function windowRenderParts() {
     windowCache && { ...windowCache }, windowHistory, windowError, windowRemote, windowRemoteBusy,
     windowBorrows, windowSweeps, windowPool, [...poolBusy].sort(), [...poolBaselineBusy].sort(),
     [...poolEditing].sort(),
-    { ...poolDraft }, [...poolBadInput], poolMessage, { ...poolSetting },
+    { ...poolDraft }, [...poolBadInput], poolMessage, { ...poolSetting }, { ...poolRefs },
     { ...windowLimitsDraft }, windowLimitsBusy,
     windowLimitsMessage, [...windowCancelBusy].sort(), [...windowBorrowBusy].sort(),
     [...windowSweepBusy].sort(), windowPageOpen,

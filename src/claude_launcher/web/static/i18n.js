@@ -1649,20 +1649,88 @@
       ko: "어느 remote에도 없는 커밋은 worker가 가져가기 전에 브랜치 이름으로 이 remote에 push합니다. 공백 없는 한 단어.",
     },
     "pool.setting.push-protected": {
-      en: "Branches never pushed",
-      ko: "push하지 않는 브랜치",
+      en: "Baseline branches",
+      ko: "기준 실행 브랜치 후보",
     },
     "pool.setting.push-protected-detail": {
-      en: "Separated by commas, at most 50. Empty pushes every branch.",
-      ko: "쉼표로 구분하며 최대 50개입니다. 비우면 모든 브랜치를 push합니다.",
+      en: "Separated by commas, at most 50. Branches a baseline run may measure when the remote has no HEAD; test requests push only their own measuring ref.",
+      ko: "쉼표로 구분하며 최대 50개입니다. 원격에 HEAD가 없을 때 기준 실행이 측정할 수 있는 브랜치이고, 테스트 요청은 자기 측정 ref만 push합니다.",
     },
     "pool.setting.push-timeout": {
       en: "Push timeout",
       ko: "push 제한 시간",
     },
     "pool.setting.push-timeout-detail": {
-      en: "A push that takes longer is given up. Range 1-3600.",
-      ko: "이 시간을 넘는 push는 포기합니다. 범위 1-3600.",
+      en: "A push or delete that takes longer is given up. Range 1-3600.",
+      ko: "이 시간을 넘는 push·삭제는 포기합니다. 범위 1-3600.",
+    },
+    "pool.setting.ref-grace": {
+      en: "Orphan ref grace",
+      ko: "어느 요청도 가리키지 않는 ref의 유예",
+    },
+    "pool.setting.ref-grace-detail": {
+      en: "A ref no request or job accounts for is deleted after this long. Range 1-604800.",
+      ko: "어느 요청·job도 가리키지 않는 ref는 이 시간이 지나면 삭제합니다. 범위 1-604800.",
+    },
+    "pool.setting.ref-sweep": {
+      en: "Orphan ref check interval",
+      ko: "남은 ref 점검 간격",
+    },
+    "pool.setting.ref-sweep-detail": {
+      en: "How often leftover refs are looked for. Range 1-86400.",
+      ko: "남은 ref를 찾는 주기입니다. 범위 1-86400.",
+    },
+    "pool.setting.snapshot-untracked": {
+      en: "Send snapshots with untracked files",
+      ko: "untracked 파일이 든 스냅샷 전달",
+    },
+    "pool.setting.snapshot-untracked-detail": {
+      en: "When off, a request whose snapshot carries untracked files runs here and is not sent to a worker.",
+      ko: "끄면 untracked 파일이 든 스냅샷의 요청은 worker에 넘기지 않고 이 머신에서 실행합니다.",
+    },
+    "pool.refs.title": {
+      en: "Measuring refs",
+      ko: "측정 ref",
+    },
+    "pool.refs.intro": {
+      en: "Local refs/claunch/window/* and remote refs/claunch/pool/* of test requests. An orphan is a ref no request or job accounts for; it is deleted automatically after {grace} s.",
+      ko: "테스트 요청의 로컬 refs/claunch/window/*와 원격 refs/claunch/pool/*입니다. orphan은 어느 요청·job도 가리키지 않는 ref이며 {grace}초 뒤 자동으로 삭제됩니다.",
+    },
+    "pool.refs.reload": {
+      en: "Reload",
+      ko: "새로 읽기",
+    },
+    "pool.refs.clean-all": {
+      en: "Delete all orphans ({n})",
+      ko: "orphan 모두 삭제 ({n})",
+    },
+    "pool.refs.none": {
+      en: "No refs.",
+      ko: "ref가 없습니다.",
+    },
+    "pool.refs.local": {
+      en: "local",
+      ko: "로컬",
+    },
+    "pool.refs.remote": {
+      en: "remote {remote}",
+      ko: "원격 {remote}",
+    },
+    "pool.refs.state-orphan": {
+      en: "orphan",
+      ko: "orphan",
+    },
+    "pool.refs.state-live": {
+      en: "in use",
+      ko: "사용 중",
+    },
+    "pool.refs.state-unreachable": {
+      en: "remote unreachable",
+      ko: "원격에 연결할 수 없음",
+    },
+    "pool.refs.delete": {
+      en: "Delete",
+      ko: "삭제",
     },
     "pool.setting.require-os": {
       en: "Required OS",

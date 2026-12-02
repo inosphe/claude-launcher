@@ -245,7 +245,7 @@ job 필드:
 | `workspace` | str | 워크스페이스 이름. worker의 `workspaces`에 있어야 배정된다 |
 | `commit` | str | 실행할 commit SHA |
 | `tree` | str | 기대 tree hash. worker는 체크아웃 뒤 같은지 확인한다 |
-| `ref` | str? | worker가 fetch할 원격 브랜치 이름 (d-push: 세션 작업 브랜치와 같은 이름) |
+| `ref` | str? | worker가 fetch할 원격 ref 이름 `refs/claunch/pool/<job id>` (10.2, claunch-i5bqz.19) |
 | `args` | list[str] | pytest 인자. `@file` 인자는 넣지 않는다(`offer`가 거절한다) |
 | `files` | list[str]? | 실행할 테스트 파일 목록(저장소 루트 기준 상대 경로). shard가 쓴다 |
 | `shard` | {index, total}? | shard일 때 |
@@ -497,7 +497,7 @@ worker 프로세스가 받은 값을 이 보고에 그대로 싣는다. 응답 `
 키와 10절의 스케줄러 키 여덟 개를 쓴다. 허용 범위: `pool_heartbeat` 1–3600,
 `pool_lease_timeout`·`pool_worker_timeout`·`pool_claim_timeout` 1–86400,
 `pool_targeted_after` 0–86400, `pool_max_attempts` 1–20(정수), `pool_push_timeout`
-1–3600, `pool_push_remote` 1–255자 문자열, `pool_push_protected` 문자열 50개까지의 목록(빈 목록 허용),
+1–3600, `pool_ref_grace` 1–604800, `pool_ref_sweep` 1–86400, `pool_snapshot_untracked` 불리언, `pool_push_remote` 1–255자 문자열, `pool_push_protected` 문자열 50개까지의 목록(빈 목록 허용),
 `pool_require_platform` `{os?, wsl?, python?}`(빈 객체는 모든 플랫폼). 키 목록과 형식은
 `worker_pool.POOL_SETTING_KEYS` 한 곳에 있고 기본값은 `pool_scheduler.DEFAULTS`와 같다.
 숫자 칸에 숫자가 아닌 글자(`1e`, `--`)가 들어 있으면 칸의 값은 빈 문자열로 읽히지만 빈 칸이 아니다 —
@@ -545,13 +545,17 @@ change:  pending -> applied | rejected | superseded
 
 ### 10.1 넘기는 요청
 
-- 넘길 수 있는 요청: `borrow_info`가 있고 dirty가 아니며 head·tree·toplevel이 있고
-  `rel_cwd`가 비었으며, toplevel이 등록된 workspace에 속하는 요청. 속함은 등록 경로
+- 넘길 수 있는 요청: `borrow_info`가 있고, 클라이언트가 측정 ref(`borrow_info.ref`,
+  10.2)를 보고했고, toplevel이 있으며, `rel_cwd`가 비었고, toplevel이 등록된 workspace에
+  속하는 요청. ref가 없는 요청(`CLAUNCH_WINDOW_REF=0`, ref가 없는 옛 클라이언트, 스냅샷을 만들지
+  못한 요청)은 worker가 가져올 커밋이 없으므로 로컬에서만 돈다. 변경이 있는 트리도 스냅샷
+  커밋이 있으면 넘긴다(claunch-i5bqz.19). 스냅샷에 untracked 파일이 있으면 설정
+  `pool_snapshot_untracked`가 켜져 있을 때만 넘긴다. 속함은 등록 경로
   안에 있거나(세션 워크트리), 그 저장소의 git worktree인 것이다: 경로 포함이 실패하면
   `git rev-parse --git-common-dir`의 main 체크아웃이 등록된 workspace에 속하는지 본다
   (claunch-i5bqz.18). 지연 스윕의 체크아웃(`<런처 홈>/daemon/sessions/<세션>/scratch/
   delayed-sweep-<id>/<n>/checkout`, detached HEAD)이 이 경로로 풀린다. 결과는 toplevel별로
-  기억하고(없음은 30 s), git 호출은 한 번이다. `info.pool`이
+  기억하고(없음은 30 s), git 호출은 한 번이고 5 s를 넘으면 없음으로 읽는다. `info.pool`이
   false(`CLAUNCH_WINDOW_POOL=0`)이거나 이미 `refused` 표시가 붙은 요청은 넘기지
   않는다.
 - 종류: `info.files`가 있으면 shard, 명령 분류가 sweep이면 sweep, 나머지는 표적.
@@ -569,8 +573,10 @@ change:  pending -> applied | rejected | superseded
   — 모듈 목록, `-m` 표현식, `--deselect`. 이 머신의 `--basetemp`는 뺀다. 표본·시간 예산은
   대기 뒤 이쪽에서 정하므로 worker는 선택 전체를 돌리고, sampling 모드의 영수증은 표본이 선택
   전체일 때와 같은 한 번 통과 모양(`sample: null`)으로 남는다. `borrow_files`는 쓰지 않는다
-  (`info.files`가 있으면 shard로 분류되어 대기 없이 넘어간다). `full` 모드, 미커밋 변경이
-  있는 체크아웃, 측정한 트리가 HEAD의 트리가 아닌 체크아웃은 인자를 싣지 않고 로컬에서만 돈다.
+  (`info.files`가 있으면 shard로 분류되어 대기 없이 넘어간다). `full` 모드는 인자를 싣지 않고 로컬에서만 돈다. 미커밋 변경이 있는
+  체크아웃은 `borrow_tree`(게이트가 잰 트리)를 함께 싣는다: 클라이언트가 만든 스냅샷의 트리가
+  그 값과 같을 때만 ref를 보고하고(`test_window.acquire`), 다르면(잰 뒤 파일이 바뀜) ref가 없어
+  로컬에서만 돈다.
   로컬 대기가 `pool_targeted_after`를 넘기 전에 창을 얻으면 종전대로 로컬 실행이다.
 - 표적 worker 영수증: 로컬 영수증의 키에 더해 `remote`(`machine`, `platform`, `worker`,
   `worker_id`, `job_id`, `python`, `tree`, `duration`)가 붙고 `window.source`가 `borrowed`다.
@@ -600,32 +606,74 @@ change:  pending -> applied | rejected | superseded
   `budget.total`에서 진행 중 lease와 대기 중 job을 뺀 값. 0이면 넘기지 않는다.
   OS는 조건이 아니다.
 
-### 10.2 push
+### 10.2 측정 ref와 push (claunch-i5bqz.19)
 
-- 배정이 확정된 뒤(용량 있는 worker가 있고 window의 borrow가 성립한 뒤), offer
-  직전에 기록된 head SHA를 `git push <pool_push_remote> <sha>:refs/heads/<branch>`로
-  보낸다. 강제 push는 하지 않는다. `GIT_TERMINAL_PROMPT=0`과 `pool_push_timeout`을
-  건다.
-- `<branch>`는 요청 시점의 브랜치다(claunch-i5bqz.10). 클라이언트가
-  `borrow_info.branch`에 `symbolic-ref --short HEAD`를 싣고, detached HEAD면 `null`을
-  싣는다. 요청이 큐에서 기다리는 동안 체크아웃이 다른 브랜치로 옮겨 가도 push 이름은
-  바뀌지 않는다. 그 필드가 없는 옛 클라이언트의 요청은 push 시점의 체크아웃 브랜치를 쓴다.
-- push 전에 `refs/heads/<branch>`가 head를 포함하는지(`merge-base --is-ancestor`)
-  확인한다. 포함하지 않으면(reset, 다른 갈래로 이동) push하지 않는다.
-- head가 이미 remote ref에 포함되어 있으면 push하지 않고 그 ref를 job의 `ref`로 쓴다.
-  판정은 로컬 remote-tracking ref(`for-each-ref --contains`)이고, detached 요청(지연
-  스윕: 착지한 master tip이라 대개 remote에 있다)은 도달할 수 없을 때 `git fetch
-  <pool_push_remote>`를 한 번 하고 다시 본다(claunch-i5bqz.18). 지연 스윕용
-  `delayed-sweep/*` ref는 push하지 않는다 — remote 브랜치가 착지마다 쌓이기 때문이다.
-  head를 포함하는 remote 브랜치가 여럿이면(`--contains`는 그 뒤로 갈라진 브랜치를
-  모두 낸다) detached 요청의 `ref`는 remote의 기본 브랜치, 그다음 `pool_push_protected`에
-  있는 브랜치, 둘 다 없을 때만 첫 항목이다. 첫 항목은 사전순이라 지워지거나 다시 쓰일 수
-  있는 작업 브랜치이기 때문이다.
-  fetch 뒤에도 remote에 없는 detached 커밋은 지금 `refused`("detached: no branch to push")이고,
-  풀 전용 임시 브랜치 push와 정리는 claunch-i5bqz.19가 같은 자리에 이어 붙인다.
+worker가 가져갈 커밋은 요청이 스스로 보고한다. 요청마다 클라이언트(`test_window.acquire`,
+`claude_launcher/pool_ref.py`)가 로컬 ref `refs/claunch/window/<토큰>`을 만들어
+`borrow_info.ref`로 보고한다: `{name, commit, tree, snapshot, untracked, untracked_total}`.
+토큰은 요청마다 다르므로 같은 이름이 다른 커밋을 가리키는 일이 없고, 강제 push가 필요한
+일도 없다. `CLAUNCH_WINDOW_REF=0`이면 ref를 보고하지 않는다(그 요청은 대리 실행에서 빠진다).
+
+- 작업 트리가 깨끗하면 ref는 HEAD를 가리킨다. 커밋을 만들지 않는다. 내용을 바꾸지 않은
+  변경(파일 touch)도 같다.
+- 변경이 있으면 스냅샷 커밋이다: 부모는 HEAD이고 트리는 작업 디렉터리의 내용(추적 파일의
+  변경과 `.gitignore`가 제외하지 않는 untracked 파일)이다. 빈 임시 index에서 `add -A`와
+  `write-tree`, `commit-tree`로 만들므로 브랜치·사용자 index·작업 트리를 건드리지 않는다
+  (`changed_tests.worktree_tree`와 같은 방식이라 같은 내용은 같은 트리다). 스냅샷은 쌓이지
+  않는다: 요청마다 HEAD의 자식 하나이고 이전 스냅샷 위에 얹지 않는다. 스냅샷이 담은
+  untracked 파일 수(`untracked_total`)와 이름(최대 100개, `untracked`)이 대기열 행과 영수증에
+  보인다. `CLAUNCH_WINDOW_SNAPSHOT_UNTRACKED=0`이면 클라이언트가 untracked를 담지 않는다. 데몬의
+  `pool_snapshot_untracked`를 끄면 untracked가 든 스냅샷은 worker에 넘기지 않고 로컬에서
+  돈다(자격 증명이 든 파일이 remote로 나가지 않게 하는 설정).
+- worker에 넘기기로 확정된 뒤(용량 있는 worker가 있고 window의 borrow가 성립한 뒤), offer
+  직전에 그 커밋을 `git push <pool_push_remote> <commit>:refs/claunch/pool/<job id>`로
+  보낸다. 강제 push는 하지 않는다. `GIT_TERMINAL_PROMPT=0`과 `pool_push_timeout`을 건다.
+  로컬에서 끝나는 요청은 push하지 않는다. 사용자의 작업 브랜치는 어떤 경우에도 push하지
+  않는다(.18까지의 브랜치 push·detached ref 선택·protected 판정은 이 경로로 대체되어
+  없어졌다). worker는 job의 `ref`(`refs/claunch/pool/<job id>`)를 fetch해 커밋을
+  체크아웃하고 트리 해시를 lease의 `tree`와 대조한다(`worker_lease.py`, 11.3).
+- 실측(2026-12-02, GitHub Enterprise `github.ncsoft.com`): 브랜치 밖 이름공간 `refs/claunch/pool/*`
+  에 이 계정이 push·fetch·삭제할 수 있다. 같은 ref를 무관한 커밋으로 옮기는 push는
+  non-fast-forward로 거절된다. remote에는 `refs/claunch/preview/*`(트레인 프리뷰)가 이미
+  있다. push가 CI를 시작하는지, remote의 ref 개수 상한은 실측하지 않았다.
 - 다음 경우에는 그 요청을 `refused`로 표시하고 borrow를 풀어 로컬에서 실행하게 한다:
-  detached HEAD, `pool_push_protected`의 브랜치(기본 master·main), head를 더는
-  포함하지 않는 브랜치, push 거절·시간 초과.
+  그 remote가 없음, 커밋이 ref의 트리와 다름(객체가 사라짐), push 거절·시간 초과.
+- 정리(자동): job이 끝나면(결과 전달, 반납·회수·취소로 요청이 큐로 돌아감, 재시도 소진)
+  그 remote ref를 삭제한다. 삭제는 `git push <remote> :<ref>`이고 실패하면 스케줄러 상태
+  (`scheduler.json`의 `garbage`)에 남아 다음 회차에 다시 시도한다(5회까지). 요청이 큐를
+  떠나면 로컬 `refs/claunch/window/<토큰>`도 지운다. 데몬 재기동·크래시로 남은 ref는 주기
+  점검(`pool_ref_sweep`초마다)이 찾는다: 어느 요청·job도 가리키지 않는 ref가
+  `pool_ref_grace`초 동안 계속 그렇게 보이면 삭제한다(push가 진행 중인 ref를 지우지 않기
+  위한 유예). 점검은 등록된 workspace의 저장소마다 `refs/claunch/window/*`와 remote의
+  `refs/claunch/pool/*`만 보고, 그 밖의 ref(`refs/claunch/preview/*`, 브랜치)는 어떤 경로로도
+  지우지 않는다.
+- 정리(수동): `GET /api/pool/refs`가 ref 목록과 상태(`live`, `orphan`, `unreachable`)를 낸다.
+  `POST /api/pool/refs/cleanup {apply, refs}`는 orphan만 삭제한다(`refs` 없음 = 모든
+  orphan, `apply` 없음 = 무엇이 지워질지만). 요청·job이 가리키는 ref와 풀 이름공간 밖의 ref는
+  거절한다. 삭제는 사람의 것이다: 세션(agent)의 요청은 403 `agent_refused`이고, 세션은 목록만
+  읽고 orphan을 발견하면 사용자에게 알린다. CLI는 `claunch window refs [--all]`(목록)과
+  `claunch window refs --clean [--apply]`(기본 dry-run)이고, 웹 UI의 Pool 화면에 목록과
+  삭제 버튼이 있다.
+- 프리뷰 테스트(`tools/preview_land.py`)와 지연 스윕은 같은 경로를 쓴다: grant를 먼저 잡지 않고
+  `changed_tests`/`sweep.py`가 자기 요청을 큐에 세우므로 그 체크아웃(detached HEAD의 로컬 커밋이나
+  병합한 작업 트리)의 측정 ref가 worker에 실려 간다. 병합 트레인의 측정(`MergeTrainClock`,
+  `--train`)은 아직 이 경로를 타지 않는다: `merge_train.run_train`이 borrow 인자 없이 grant를
+  먼저 잡고 그 grant의 환경을 도구에 넘기므로, 안쪽 `changed_tests`의 acquire는 그 grant를 그대로
+  돌려받아 큐에 서지 않고 ref도 만들어지지 않는다(claunch-i5bqz.19.1이 연결한다).
+  `use_preview_test=false`·`emergency_merge=true`의 기존 동작은 바뀌지 않는다.
+- 비용(실측, 2026-12-02, 이 저장소, 변경이 있는 작업 트리): 스냅샷 생성은 `acquire`당 0.30 s
+  (콜드 캐시 첫 회 1.0 s)이고 풀에 worker가 없어도 든다. 깨끗한 트리는 `git status`만 든다.
+- 로컬 ref의 삭제(자동): 요청이 끝나면 클라이언트가 자기 ref를 지운다 — grant의 `release`·
+  `handoff`, 원격 결과나 거절·오류로 grant 없이 끝나는 경로(`test_window.acquire`).
+  데몬은 대기 중에 사라진 요청의 ref(`_drop_local`)와 위 주기 점검으로 누락분을 거둔다. 이 머신에서
+  실행 중인 요청의 로컬 ref는 데몬이 추적하지 않아 목록에 `orphan`으로 보일 수 있고, 지워도 실행에는
+  영향이 없다.
+- 정리 작업의 위치: 원격 삭제·주기 점검은 `_pass`가 아니라 별도 태스크(`cleanup_once`)에서 돌고,
+  git은 스레드에서 돌되 스레드는 스케줄러의 dict를 읽거나 쓰지 않는다(루프가 사본 `_plan`을 떠 넘기고
+  결과 `_stamp`는 루프에서 적는다). 원격이 응답하지 않아도 loan의 beat와 결과 전달은 멈추지 않는다.
+- 대기열 행과 영수증: 행의 `pool.ref`가 `{snapshot, untracked_total, untracked(최대 20)}`을 싣고
+  웹 창 화면이 「snapshot, N untracked」 태그로 보인다. 영수증은 `window.borrowed.pool.ref`에
+  `{commit, tree, snapshot, untracked_total, untracked}`를 남긴다.
 
 ### 10.3 회수와 재시도
 
@@ -659,9 +707,12 @@ change:  pending -> applied | rejected | superseded
 | `pool_targeted_after` | `120` | 표적 요청을 넘기기 전 로컬 대기 시간(초) |
 | `pool_max_attempts` | `2` | 요청 하나를 worker에 넘기는 최대 횟수 |
 | `pool_claim_timeout` | `120` | offer한 job을 아무도 가져가지 않으면 돌려받는 시간(초) |
-| `pool_push_remote` | `"origin"` | push할 remote |
-| `pool_push_protected` | `["master", "main"]` | push하지 않는 브랜치 |
-| `pool_push_timeout` | `60` | push 시간 상한(초) |
+| `pool_push_remote` | `"origin"` | 측정 ref를 push할 remote |
+| `pool_push_protected` | `["master", "main"]` | remote에 HEAD가 없을 때 기준 실행(10.6)이 측정하는 브랜치 후보. 요청의 push에는 쓰지 않는다 |
+| `pool_push_timeout` | `60` | push·삭제 시간 상한(초) |
+| `pool_ref_grace` | `900` | 어느 요청·job도 가리키지 않는 ref를 지우기 전 유예(초) |
+| `pool_ref_sweep` | `300` | 그 ref를 찾는 주기 점검의 간격(초) |
+| `pool_snapshot_untracked` | `true` | false면 untracked 파일이 든 스냅샷을 worker에 넘기지 않는다 |
 | `pool_require_platform` | `{}` | 모든 job에 싣는 `require_platform`. 형식은 4.1의 객체 하나 `{os?, wsl?, python?}`(목록 아님). 빈 객체·미설정이면 조건 없음(모든 플랫폼). 객체가 아닌 값은 빈 객체로 읽는다. 판정 규칙: `os`가 있으면 같아야 하고, `wsl` 키가 있으면 참·거짓이 같아야 하고, `python`이 있으면 major.minor가 같아야 한다(`worker_pool.platform_matches`). 기준 job은 이 규칙으로 자기 플랫폼 키에 고정된다(10.6) |
 
 `pool_enabled` true(기본값)라도 승인된 worker가 없으면 window queue는 지금과 같이
@@ -752,6 +803,8 @@ d-args). 목록은 제외에만 쓰이므로 기준에서 실패하지 않은 �
 
 | 메서드·경로 | 응답 |
 |---|---|
+| `GET /api/pool/refs` | `{refs: [{where, top, workspace, ref, state, orphan_for?}], grace, remote}` — 측정 ref 목록(10.2). `state`는 `live`·`orphan`·`unreachable` |
+| `POST /api/pool/refs/cleanup` | 사람만. 본문 `{apply, refs}`: orphan ref를 삭제한다(`apply`가 거짓이면 대상만 낸다) |
 | `GET /api/pool/baselines` | `{baselines: [항목]}` |
 | `POST /api/pool/baselines/<workspace>/<platform>/rerun` | `202 {baseline: 항목}`. 에이전트 세션 요청은 `403 agent_refused`, 문서가 없는 쌍은 `404 unknown_baseline`, 이미 요청·실행 중이면 `409 already_running`, 스케줄러가 없으면 `503 no_scheduler` |
 
