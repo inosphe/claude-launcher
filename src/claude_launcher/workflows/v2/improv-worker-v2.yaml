@@ -425,16 +425,25 @@ inputs:
     group: PR
     help: 켜면(기본) PR을 제출한 뒤 착지 요청을 올리고 상위/리더의 머지까지 간다. 끄면 PR 제출에서 회차를 끝내고 사용자가 PR을 직접 머지한다(이슈는 in_review + PR SUBMITTED 마커로 남는다). 로컬 착지에는 적용되지 않는다
     set_by: [user]
+  # 관계는 런이 열릴 때 비어 있다(claunch-7l7z7). 목표 수립(intake)이 작업
+  # 성격을 보고 한 번 쓰고, 사람은 run panel의 cflow variable에서 언제든
+  # 덮어쓴다(set_by의 user는 차 있는 값도 덮어쓴다). 조율자·부모가 spawn의
+  # cflow_inputs로 실어 주면 그 값이 이미 있으므로 에이전트 쓰기는 일어나지
+  # 않는다 — settle이 「비어 있을 때 한 번」만 허용하기 때문이다.
   relation:
     type: enum
     choices: [stacked, independent]
-    default: stacked
+    set_by: [user, agent]
     label: 부모와의 관계
     help: >-
+      비워 두면 목표 수립에서 작업 성격을 보고 한 번 쓴다 — 기본 판단은
+      independent(대상 브랜치 master, 리더 착지 큐)이고, 같은 영역의 후속
+      수정처럼 아직 master에 없는 부모 브랜치 위에서 시작해야 할 때만 stacked다.
       stacked — 부모의 스택 브랜치(<부모>-stack, 부모가 리더면 master) 위에서 작업하고
       착지 요청을 부모에게 낸다(부모 착지에 실린다, PR이면 base = 부모 스택 브랜치).
       independent — 대상 브랜치(master) 위에서 작업하고 리더 착지 큐에 직접 요청한다
-      (부모는 상태만 본다). 아직 master에 없는 부모 쪽 코드가 필요하면 stacked다
+      (부모는 상태만 본다). 값이 빈 채 이 값을 읽는 자리에 닿으면 independent로
+      읽고 `relation was empty; read as independent`를 남긴다
   # reviewer-ensure가 세우는 자식 리뷰어의 라우팅(claunch-gqgcz → claunch-cvife.1).
   # 비우면 설정 페이지 Routing slots의 improv-worker-v2/reviewer 설정, 그것도
   # 없으면 지금처럼 리뷰어가 이 세션의 profile과 harness를 물려받는다.
@@ -1293,6 +1302,21 @@ nodes:
       아직 없으면 여기서 대기한다(회차는 목표가 생길 때 시작된다). 범위가
       주어졌으면 그 밖의 경로는 이 회차의 범위 밖이다(scope-discipline). 사용자
       불변식·완료 기준이 선언됐으면 아래 규칙 절에 실려 있다.
+      ── 관계(relation) 시작 입력 (claunch-7l7z7) ──
+      이 런의 `relation`(부모와의 관계)은 시작 때 비어 있을 수 있다. 지금 값을
+      먼저 확인한다(지금 relation=${data.inputs.relation} — 비어 있으면 참조가
+      풀리지 않은 채 이렇게 보인다).
+      · 비어 있으면 이 일감의 작업 성격을 보고 여기서 한 번 쓴다:
+        `flow_input`(name `relation`, value `independent` 또는 `stacked`).
+        기본 판단은 independent — 기준은 master이고 착지 요청은 리더 착지 큐로
+        간다. 같은 영역의 후속 수정처럼 아직 master에 없는 부모 브랜치·스택의
+        코드 위에서 시작해야 할 때만 stacked다. 어느 쪽이든 판단 근거 한 줄을
+        보고와 이슈 코멘트에 남긴다.
+      · 이미 값이 있으면(조율자·부모가 spawn의 `cflow_inputs`로 실어 줬거나
+        사람이 run panel에서 골랐다) 쓰지 않는다. `flow_input`이
+        「already holds …; it is written only while empty」로 거절하면 그것은
+        오류가 아니라 생성자의 선택이다 — 재시도하거나 실패로 처리하지 않고,
+        그 값을 이 회차의 근거로 삼아 진행한다.
       이 단계가 읽는 것은 오프닝·이슈 본문·보드(이슈와 코멘트)까지다(아래 스택
       기준의 git 참조 확인 — 기준 tip 비교와 rebase — 은 예외다). 코드와
       테스트를 읽어 바꿀 파일을 고르는 일은 coding-plan이 하고, 데이터 조회·
@@ -1323,6 +1347,8 @@ nodes:
     done_when: |
       목표·범위와 브랜치 요지, 스택 기준(부모가 워커일 때), 완료 증거 기준이
       보고에 기록되어 있다. 범위와 증거 기준은 기능·종류 수준이면 충분하다.
+      `relation`이 비어 있었으면 그 값을 썼고 판단 근거가 보고·이슈에 있고,
+      이미 값이 있었으면 그 값을 그대로 썼다는 사실(출처)이 보고에 있다.
     returns:
       ok: {goal: str, scope: str, branch_gist: str, base: "str?", evidence: str}
     effects: [fs.read]
@@ -2166,7 +2192,14 @@ nodes:
       (work의 「자식을 두면」 절).
 
       브랜치 기준은 시작 입력 relation(=${data.inputs.relation})이 정한다.
-      · stacked(기본): 상위 통합 대상이 기준이다. 부모가 스택을 둔 워커면 부모의
+      값이 비어 있으면(목표 수립이 쓰지 못했다 — 참조가 풀리지 않은 채 보이면
+      그 상태다) 여기서 `flow_input`(name `relation`, value `independent`)으로
+      쓴다. 이 단계 뒤의 판정과 착지 라우팅이 이 값을 읽고, 빈 값은
+      `claunch gate landing-target`에서 판정 불가(exit 2)가 된다. 쓴 이유를
+      「relation was empty; read as independent」 한 줄로 이슈 코멘트와 보고에
+      남긴다. 이미 값이 있으면(목표 수립이 썼거나 생성자·사람이 정했다) 쓰지
+      않고 그 값을 그대로 읽는다 — 쓰기 거절은 오류가 아니다.
+      · stacked: 상위 통합 대상이 기준이다. 부모가 스택을 둔 워커면 부모의
         스택 브랜치(또는 부모가 지정한 선행 자식 브랜치), 부모가 리더면 이 회차
         시작 시점의 통합 대상 브랜치(master)다. 부모가 없거나 부모가 착지를 받지
         못하는 세션(스택을 두지 않은 워커, 워크플로 없는 루트)도 master다 — 그
@@ -6196,10 +6229,14 @@ nodes:
     # in_review로 올라간 이슈에 차단된 tip이 다시 실린다. `do:`의 frozen
     # push는 처음부터 같은 가드를 갖고 있었다 — 같은 자리의 push 둘만
     # 빠져 있었다.
+    # 갈래는 `== 'stacked'`로 잰다(claunch-7l7z7): relation은 시작 때 비어
+    # 있을 수 있고, 종전의 `!= 'independent'`는 그 빈 값을 stacked 갈래로
+    # 보냈다 — 빈 값은 independent로 읽는 규칙(branch-plan의 폴백 쓰기와
+    # 함께)과 어긋난다. 이제 빈 값은 아래 `!= 'stacked'` 갈래로 간다.
     triggers:
       - briefing
       - at: leave
-        when: "$data.inputs.relation != 'independent' and $outcome == 'ok'"
+        when: "$data.inputs.relation == 'stacked' and $outcome == 'ok'"
         push:
           to: parent:landing
           each: "$facts.in_review"
@@ -6209,7 +6246,7 @@ nodes:
                  base: "$data.landing.base",
                  review: "$result['peer-review'].value.by"}
       - at: leave
-        when: "$data.inputs.relation == 'independent' and $outcome == 'ok'"
+        when: "$data.inputs.relation != 'stacked' and $outcome == 'ok'"
         push:
           to: leader:landing
           each: "$facts.in_review"
@@ -7122,8 +7159,11 @@ nodes:
          cflow2 journal`)에 독립된 한 줄 `relation: independent` 또는 `relation:
          stacked`가 있으면 그 값이다. 그 밖의 표현(산문 속 「independent로」 등)은
          읽지 않는다. 그 줄이 없으면 이 런의 시작 입력 relation(지금
-         ${data.inputs.relation})을 그대로 쓴다. 생략하면 정의의 기본값
-         stacked가 서고, 채워진 입력은 뒤에 flow_input으로 바꿀 수 없다.
+         ${data.inputs.relation})을 그대로 쓴다 — 이 런의 값이 비어 있으면
+         (참조가 풀리지 않은 채 보인다) `independent`로 읽어 그 값을 쓴다.
+         relation을 빼고 새 런을 시작하면 그 런은 빈 값에서 목표 수립이 다시
+         판단한다 — 이 런의 판단을 잇지 못한 것이므로 피한다(값이 이미 있으면
+         에이전트가 나중에 바꿀 수 없고, 사람만 덮어쓴다).
       3. 이 작업을 보고한다(value에 issue, relation). 런이 done이 된 뒤 **같은 턴에서**
          `flow_start`로 새 런을 시작한다: `workflow`는 이 런과 같은 정의,
          `inputs: {issue: <그 id>, relation: <2의 값>}`. 끝난 런은 시작이 보관한다.
@@ -10127,11 +10167,13 @@ procedures:
               description: 확인이 하나라도 깨졌다 — 착지 여부를 상위 세션에 묻는다
               when: "'escalate' in $params.allow"
               # 묻는 상대는 착지 요청을 받을 세션이다(relation, claunch-yq80p.12):
-              # stacked는 부모 워커부터, independent는 리더부터.
+              # stacked는 부모 워커부터, independent는 리더부터. 비교는
+              # `!= 'stacked'`로 한다(claunch-7l7z7): 빈 값은 independent로
+              # 읽으므로 else(부모 우선)로 보내지 않는다.
               then:
                 id: landing-review-route
                 cond:
-                  - if: "$data.inputs.relation == 'independent'"
+                  - if: "$data.inputs.relation != 'stacked'"
                     then:
                       seq: [landing-review-leader]
                       on:

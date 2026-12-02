@@ -266,9 +266,10 @@ def _derived_start(spec: dict, asker: Optional[dict]) -> tuple:
     claunch-lf9ks.1.1).
 
     An empty branch with an empty problem is "nothing to derive": the daemon
-    records no ``base_branch`` either (main checkout, trunk, detached,
-    independent relation, an explicit start the request already named, or a
-    checkout that will be reused). A
+    records no ``base_branch`` either (main checkout, trunk, detached, a
+    relation that is not explicitly ``stacked`` — absent, empty or
+    independent, claunch-7l7z7 —, an explicit start the request already named,
+    or a checkout that will be reused). A
     problem means the read failed; the card says so on the row rather than
     guess, and never fails with it (claunch-lf9ks.1)."""
     if not asker:

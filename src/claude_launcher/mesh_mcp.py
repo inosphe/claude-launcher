@@ -678,10 +678,13 @@ TOOLS = [
                         "starts. If that rebase cannot be done cleanly the "
                         "spawn is refused and nothing is created, so the child "
                         "never wakes up in a conflicted checkout. Omitted, a "
-                        "child is cut from the branch your own checkout is on "
-                        "when you work in a linked worktree off the trunk (a "
-                        "'relation: independent' child is not), and the tree "
-                        "record names it as the base"
+                        "child whose 'cflow_inputs' says 'relation: stacked' "
+                        "is cut from the branch your own checkout is on when "
+                        "you work in a linked worktree off the trunk, and the "
+                        "tree record names it as the base. A child with no "
+                        "'relation' or an empty one is cut from the trunk -- "
+                        "only an explicit 'stacked' derives the parent branch "
+                        "(claunch-7l7z7)"
                     ),
                 },
                 "branch_from": {

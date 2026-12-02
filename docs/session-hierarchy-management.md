@@ -71,13 +71,13 @@
 - `independent`(v2 `leader:landing`): mesh 리더만 본다(`landing_route.py:186-192`).
 - "머지할 수 있다"는 조건: 살아 있고, 워커의 mesh에서 `merger` 역할(리더는 자동 보유)을 갖고, 워커 저장소의 체크아웃에서 착지 큐를 가진 런을 돌린다(`landing_route.py:147-166`).
 
-그래서 부모가 바뀌어도 라우팅이 곧바로 깨지지는 않는다. 착지 큐가 없는 부모를 만나면 조상이나 mesh 리더로 넘어간다. 깨지는 것은 **기준 브랜치**다. `relation`과 부모의 스택 유무가 브랜치 기준을 정하고, 그 값은 시작 뒤에 바꿀 수 없다.
+그래서 부모가 바뀌어도 라우팅이 곧바로 깨지지는 않는다. 착지 큐가 없는 부모를 만나면 조상이나 mesh 리더로 넘어간다. 깨지는 것은 **기준 브랜치**다. `relation`과 부모의 스택 유무가 브랜치 기준을 정하고, 그 값은 시작 뒤에 에이전트가 바꿀 수 없다(사람은 run panel에서 덮어쓸 수 있다).
 
 ### 1.5 cflow 런 좌표
 
 | 좌표 | 사는 곳 | 이동 뒤 | 다시 쓸 수 있는가 |
 |---|---|---|---|
-| `relation` | `improv-worker-v2` 시작 입력(`improv-worker-v2.yaml:191-200`) | 그대로다 | 불가. `set_by`가 없고 값이 차 있다 |
+| `relation` | `improv-worker-v2` 시작 입력(`improv-worker-v2.yaml:434-448`) | 그대로다 | 사람은 run panel에서 덮어쓸 수 있다. 시작 뒤 에이전트는 쓸 수 없다 — 값은 비어 있을 때 목표 수립에서 한 번 쓰인다(`set_by: [user, agent]`) |
 | 회차 브랜치의 기준 | 시작 시 `relation`과 부모의 스택으로 정한다(`branch-setup`, 844-860행) | 그대로다 | 브랜치를 손으로 rebase해야 한다 |
 | stack side 런 입력 `issue`/`base`/`remote`/`repo` | `stack-v2` 시작 입력(`stack-v2.yaml:43-63`) | 그대로다 | 불가. 시작 입력이다 |
 | 스택 브랜치 `<세션>-stack` | git | 옛 기준 위에 남는다 | `git rebase --rebase-merges`로 옮긴다(`stack-v2` restack/rebase-notice) |

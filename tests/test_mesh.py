@@ -2618,6 +2618,23 @@ def test_the_spawn_schema_says_what_a_moved_child_changes():
     assert "falls back to 'free-role'" in flat(props["role"]["description"])
 
 
+def test_the_spawn_schema_says_only_an_explicit_stack_derives_the_base():
+    """spawn.stack_base derives the parent's branch only for a request that
+    carries ``cflow_inputs.relation == 'stacked'``; an absent or empty
+    relation is cut from the trunk (claunch-7l7z7). The tool schema is the
+    only place an agent is told what to load, so a shorter description must
+    not quietly drop the rule."""
+    from claude_launcher import mesh_mcp
+
+    spawn_tool = next(t for t in mesh_mcp.TOOLS if t["name"] == "spawn")
+    props = spawn_tool["inputSchema"]["properties"]
+    text = " ".join(props["rebase_onto"]["description"].split()).lower()
+
+    assert "'relation: stacked'" in text
+    assert "no 'relation' or an empty one is cut from the trunk" in text
+    assert "only an explicit 'stacked' derives the parent branch" in text
+
+
 def _pack_text(pack_id):
     from claude_launcher import prompt_packs
 
