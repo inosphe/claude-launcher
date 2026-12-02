@@ -204,3 +204,17 @@ def test_two_writers_through_the_page_and_the_worker_keep_both_fields(server):
     assert status == 200
     after = wc.load()
     assert after["mode"] == "dedicated" and after["daemons"]["d1"]["token"] == "t-9"
+
+
+def test_the_page_saves_uv_system_certs_and_refuses_a_number(server):
+    base, _ = server
+    html = call(base, "/")[1].decode()
+    assert 'id="uv_system_certs"' in html and 'data-help="uv_system_certs"' in html
+    state = json.loads(call(base, "/api/state")[1])
+    assert state["config"]["uv_system_certs"] is False and "uv_system_certs" in state["help"]
+    assert "UV_SYSTEM_CERTS" in state["help"]["uv_system_certs"]
+    status, _ = call(base, "/api/config", method="PUT", body={"uv_system_certs": True})
+    assert status == 200 and wc.load()["uv_system_certs"] is True
+    status, body = call(base, "/api/config", method="PUT", body={"uv_system_certs": 1})
+    assert status == 422 and json.loads(body)["errors"]
+    assert wc.load()["uv_system_certs"] is True

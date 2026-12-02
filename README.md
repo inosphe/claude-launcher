@@ -6350,10 +6350,18 @@ claunch window refs --clean --apply    # delete the orphans
   WSL2 also needs the Windows host to forward that port to the WSL address.
 - Behind a corporate TLS proxy, `uv sync` can fail the baseline with
   `invalid peer certificate: UnknownIssuer` and a hint to use `--system-certs`.
-  Start `claunch worker run` with `UV_SYSTEM_CERTS=1` in its environment so `uv`
-  uses the operating system's certificate store (the variable behind
-  `uv --system-certs`; check the name against `uv sync --help` for your `uv`
-  version). Then request the baseline again from the web UI.
+  Turn on the worker's `uv_system_certs` setting so the setup command (`uv sync`)
+  runs with `UV_SYSTEM_CERTS=1` and `uv` uses the operating system's certificate
+  store (the variable behind `uv --system-certs`; check the name against
+  `uv sync --help` for your `uv` version). Three places change it:
+  `claunch worker config set uv_system_certs true` on the worker, the "Use system
+  certificates for uv setup" checkbox on the localhost settings page
+  (`claunch worker settings`), or the same field in the worker's policy form in the
+  daemon's web UI (needs remote editing allowed for that daemon). A lease reads the
+  setting when it starts, so the change applies from the next lease: request the
+  baseline again from the web UI afterwards. The setting reaches only the setup
+  command, never the test run. A `UV_SYSTEM_CERTS` already in the worker's
+  environment takes precedence over the setting.
 
 ## Usage reporting
 

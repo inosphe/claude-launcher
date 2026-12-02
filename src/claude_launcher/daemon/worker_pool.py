@@ -73,7 +73,7 @@ OS_NAMES = ("windows", "linux", "macos")
 #: Fields a daemon may ask a worker to change (docs/test-worker-pool.md 5.1,
 #: claunch-i5bqz.3 CONTRACT). Range checks are the worker's.
 REMOTE_FIELDS = ("mode", "min_idle_seconds", "min_free_memory_mb", "min_free_cpu_pct",
-                 "cpu_count", "cpu_multiplier", "budget")
+                 "cpu_count", "cpu_multiplier", "budget", "uv_system_certs")
 BUDGET_FIELDS = ("total", "sweep_width", "targeted_width")
 REASON_CODES = ("unknown_field", "out_of_range", "not_remote_editable", "remote_edit_disabled",
                 "daemon_not_registered", "bad_request")

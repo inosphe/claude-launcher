@@ -19,6 +19,7 @@
     }
     if (!dirty) {
       mode.value = cfg.mode;
+      $("uv_system_certs").checked = !!cfg.uv_system_certs;
       NUM.forEach(function (k) { $(k).value = cfg[k] === null ? "" : cfg[k]; });
       BUD.forEach(function (k) { $("budget_" + k).value = cfg.budget[k] === null ? "" : cfg.budget[k]; });
     }
@@ -69,7 +70,7 @@
   $("form").addEventListener("input", function () { dirty = true; });
   $("form").addEventListener("submit", function (ev) {
     ev.preventDefault();
-    var body = { mode: $("mode").value, budget: {} };
+    var body = { mode: $("mode").value, uv_system_certs: $("uv_system_certs").checked, budget: {} };
     NUM.forEach(function (k) { var v = num(k); if (v !== null || k === "cpu_count") body[k] = v; });
     BUD.forEach(function (k) { body.budget[k] = num("budget_" + k); });
     fetch("/api/config", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })

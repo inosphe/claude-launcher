@@ -135,3 +135,15 @@ def test_cli_show_uses_the_running_workers_status(capsys):
                          "daemons": {}, "leases": []})
     rc, out, _ = run(capsys, "config")
     assert rc == 0 and "budget full" in out and "worker run:" in out
+
+
+def test_cli_sets_uv_system_certs_and_refuses_anything_but_true_or_false(capsys):
+    assert run(capsys, "config", "set", "uv_system_certs", "true")[0] == 0
+    assert wc.load()["uv_system_certs"] is True
+    for bad in ("1", "0", "yes"):
+        rc, _, err = run(capsys, "config", "set", "uv_system_certs", bad)
+        assert rc == 2 and "uv_system_certs" in err
+    assert wc.load()["uv_system_certs"] is True
+    rc, out, _ = run(capsys, "config")
+    assert rc == 0 and "uv_system_certs: True" in out
+    assert "UV_SYSTEM_CERTS already in the worker's environment takes precedence" in out

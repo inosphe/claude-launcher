@@ -536,7 +536,8 @@ class WorkerProcess:
 
         run = self._lease_factory(lease, post=post,
                                   workspace=(self.cfg.get("workspaces") or {}).get(job.get("workspace")),
-                                  width=width, platform=self._platform_doc())
+                                  width=width, platform=self._platform_doc(),
+                                  uv_system_certs=bool(self.cfg.get("uv_system_certs")))
         entry = Running(conn, run, width)
         lid = str(lease["lease_id"])
         self.running[lid] = entry

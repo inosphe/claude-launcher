@@ -400,11 +400,20 @@ lease는 `released`, job은 `queued`로 돌아간다. 응답 `200` `{"released":
 | `budget.total` | int ≥ 1 | (.3이 정함) | 가능 |
 | `budget.sweep_width` | int ≥ 1 | (.3이 정함) | 가능 |
 | `budget.targeted_width` | int ≥ 1 | (.3이 정함) | 가능 |
+| `uv_system_certs` | bool (`true` \| `false`, 숫자 0·1은 거절) | false | 가능 |
 | `daemons[<데몬 이름>].remote_edit` | bool | true | **불가** (localhost에서만) |
 | `last_change` | `{by: <데몬 이름> \| "local", at: ISO8601 UTC}` | — | worker가 기록 |
 
 값 범위 검사와 적용은 worker 쪽 `worker_config.apply_remote_change(config,
 request) -> (새 config, 거절 사유 목록)`이 한다(claunch-i5bqz.3).
+
+`uv_system_certs`(claunch-i5bqz.21)가 true이면 worker가 워크스페이스 setup 명령
+(`uv sync`)을 `UV_SYSTEM_CERTS=1` 환경에서 실행한다. 사내 TLS 프록시가 자체 인증
+기관으로 HTTPS를 가로채는 머신에서 `invalid peer certificate: UnknownIssuer`로
+기준 실행이 실패하는 경우에 쓴다. pytest 실행 환경에는 싣지 않는다. worker의 환경에
+`UV_SYSTEM_CERTS`가 이미 있으면 그 값이 설정보다 우선한다(설정이 false여도 지우지
+않고, true여도 덮어쓰지 않는다). lease는 시작할 때 이 값을 읽으므로 변경은 다음
+lease부터 적용되고 실행 중인 lease에는 영향이 없다.
 
 ### 5.2 변경 요청과 전달
 

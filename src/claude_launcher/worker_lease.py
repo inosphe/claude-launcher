@@ -150,7 +150,7 @@ class LeaseRun:
     def __init__(self, lease: dict, *, post: Callable[[str, dict], Awaitable[tuple]],
                  workspace: Optional[dict], width: int, platform: dict,
                  root: Optional[Path] = None, kill=test_exec.kill_tree,
-                 result_deadline: float = 60.0) -> None:
+                 result_deadline: float = 60.0, uv_system_certs: bool = False) -> None:
         self.lease = lease
         self.lease_id = str(lease["lease_id"])
         self.job = dict(lease.get("job") or {})
@@ -161,6 +161,7 @@ class LeaseRun:
         self.note = ""
         self._post = post
         self._workspace = workspace
+        self._uv_system_certs = bool(uv_system_certs)
         self._platform = platform
         self._root = root or runs_root()
         self._kill = kill
@@ -328,6 +329,10 @@ class LeaseRun:
         env = dict(os.environ)
         for name in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "CLAUNCH_SESSION"):
             env.pop(name, None)
+        if self._uv_system_certs:
+            # Only the setup command: a test run must not depend on the proxy's CA.
+            # A value the worker's own environment already holds stays.
+            env.setdefault("UV_SYSTEM_CERTS", "1")
         code, out = await test_exec._run_proc(command, cwd=checkout, env=env, state=self.state,
                                               timeout=test_exec.SETUP_TIMEOUT, kill=self._kill)
         if code != 0:

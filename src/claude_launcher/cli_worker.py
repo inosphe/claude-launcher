@@ -79,6 +79,8 @@ def _cmd_show(args) -> int:
     for key in wc.POLICY_FIELDS:
         if key != "budget":
             print(f"  {key}: {cfg[key]}")
+        if key == "uv_system_certs":
+            print("    (a UV_SYSTEM_CERTS already in the worker's environment takes precedence)")
     print(f"  budget: total {budget.total}, sweep {budget.sweep_width}, "
           f"targeted {budget.targeted_width}"
           + ("" if any(cfg['budget'].values()) else " (derived)"))
@@ -388,7 +390,8 @@ def register(sub) -> None:
     cfg_sub = cfg.add_subparsers(dest="config_command")
     setp = cfg_sub.add_parser(
         "set", help="KEY VALUE ...: mode, min_idle_seconds, min_free_memory_mb, "
-        "min_free_cpu_pct, cpu_count, cpu_multiplier, budget.total|sweep_width|targeted_width"
+        "min_free_cpu_pct, cpu_count, cpu_multiplier, uv_system_certs (true|false), "
+        "budget.total|sweep_width|targeted_width"
     )
     setp.add_argument("pairs", nargs="+", metavar="KEY VALUE")
     setp.set_defaults(func=_cmd_set)

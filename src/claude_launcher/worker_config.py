@@ -15,6 +15,13 @@ Fields (all optional in the file; a missing one takes its default):
     min_free_cpu_pct    0..100
     cpu_count           >= 1, or null for every logical CPU
     cpu_multiplier      > 0 and <= 16
+    uv_system_certs     true | false (default false): the workspace setup command
+                        (``uv sync``) runs with ``UV_SYSTEM_CERTS=1``, for a machine
+                        whose HTTPS goes through a TLS proxy with its own CA. The
+                        test run's environment never gets it. A ``UV_SYSTEM_CERTS``
+                        already in the worker's environment is left as it is. A lease
+                        reads the value when it starts, so a change applies from the
+                        next lease.
     budget              {total, sweep_width, targeted_width}, each >= 1 or null
                         (null = derived, ``worker_policy.resolve_budget``)
     daemons             {<name>: {remote_edit: bool, ...}} -- changed locally only.
@@ -68,7 +75,7 @@ from . import worker_policy as wp
 LOCAL = "local"
 POLICY_FIELDS = (
     "mode", "min_idle_seconds", "min_free_memory_mb", "min_free_cpu_pct",
-    "cpu_count", "cpu_multiplier", "budget",
+    "cpu_count", "cpu_multiplier", "budget", "uv_system_certs",
 )
 BUDGET_FIELDS = ("total", "sweep_width", "targeted_width")
 MAX_MULTIPLIER = 16.0
@@ -105,6 +112,7 @@ def defaults() -> Dict[str, Any]:
         "cpu_count": wp.logical_cpus(),
         "cpu_multiplier": wp.DEFAULT_CPU_MULTIPLIER,
         "budget": {"total": None, "sweep_width": None, "targeted_width": None},
+        "uv_system_certs": False,
         "daemons": {},
         "workspaces": {},
         "name": None,
@@ -146,6 +154,10 @@ def validate_field(name: str, value: Any) -> Any:
         return None if value is None else _number(name, value, 1, integer=True)
     if name == "cpu_multiplier":
         return _number(name, value, 0, MAX_MULTIPLIER, lo_open=True)
+    if name == "uv_system_certs":
+        if not isinstance(value, bool):
+            raise ValueError(f"uv_system_certs: expected true or false, got {value!r}")
+        return value
     if name == "budget":
         if not isinstance(value, dict):
             raise ValueError("budget: expected an object")
