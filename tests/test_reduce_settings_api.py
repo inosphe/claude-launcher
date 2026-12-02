@@ -70,6 +70,7 @@ def test_get_reads_the_defaults(home):
             **{f"compaction.{k}": v for k, v in comp.items()},
             "cflow2_renudge_interval": store.DAEMON_DEFAULTS["cflow2_renudge_interval"],
             "cflow2_fork_queue_max": store.DAEMON_DEFAULTS["cflow2_fork_queue_max"],
+            "cflow2_fork_callee_max": store.DAEMON_DEFAULTS["cflow2_fork_callee_max"],
             **{k: store.DAEMON_DEFAULTS[k] for k in NEW_KEYS},
         }
         assert data["values"] == expected

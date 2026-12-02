@@ -51220,6 +51220,10 @@ const REDUCE_SETTINGS_ROWS = [
    "How long a fork-mode call waits for a free place in its session's fork pool " +
    "(3 running forks) before it runs inline at its call site. A call's queue_max may only shorten it.",
    0, 86400, 1],
+  ["cflow2_fork_callee_max", "float", "cflow v2 fork callee wait cap (seconds, 0 = no cap)",
+   "How long a fork-mode call stands on a live quick-fork copy before the daemon stops " +
+   "the copy and runs the callee inline. The clock journals the wait and the reason.",
+   0, 86400, 1],
   ["thread_reply_brief", "bool", "Thread tools: brief answers by default",
    "thread_* tools answer with only what the next step uses unless the call passes full. " +
    "Off: the daemon's whole answer unless the call passes full: false."],

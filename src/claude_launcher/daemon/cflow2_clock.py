@@ -194,10 +194,42 @@ FORK_POOL_CAPACITY = 3
 #: (``daemon.cflow2_fork_queue_max``).
 DEFAULT_FORK_QUEUE_MAX = 600
 
+#: Seconds a fork-mode call may stand on a live copy before the clock stops
+#: the copy and runs the callee inline (``daemon.cflow2_fork_callee_max``,
+#: claunch-i4fne); 0 or less disables the cap. The copy is stopped first and
+#: the driver moves to the calling run only once the copy is gone, so the
+#: callee never has two writers.
+DEFAULT_FORK_CALLEE_MAX = 1800.0
+
+#: Seconds a stopped fork copy may stay alive before the clock gives up on
+#: stopping it: no fallback then (the callee would have two writers), and
+#: the driver is told once that the copy must be killed by hand.
+CALLEE_STOP_GRACE = 300.0
+
+#: Seconds the callee's journal must be silent after its last
+#: ``driver_mcp_stale`` event before the parent treats the copy as unable to
+#: drive it and falls back early (claunch-i4fne). The marker itself is
+#: written once the callee has waited on its driver for
+#: :data:`MCP_LIVENESS_AFTER`; this grace only rules out a momentary stutter.
+DRIVER_STALE_GRACE = 60.0
+
 #: Who the journal names when a session's own ending finished its run: the
 #: last question of a round was answered by ending the session, not by
 #: picking an option, and the record has to say which.
 EXIT_BY = "session-exit"
+
+
+def _epoch(ts: Any) -> Optional[float]:
+    """A journal ``ts`` (ISO string, or an epoch a test wrote) as seconds."""
+    if isinstance(ts, (int, float)):
+        return float(ts)
+    try:
+        from datetime import datetime
+
+        return datetime.fromisoformat(str(ts)).timestamp()
+    except (TypeError, ValueError):
+        return None
+
 
 Notice = Tuple[str, str, str]  # (cwd, session name, text)
 
@@ -1796,6 +1828,84 @@ class Cflow2Clock:
         except (TypeError, ValueError):
             return float(DEFAULT_FORK_QUEUE_MAX)
 
+    def _fork_callee_max(self) -> float:
+        """``cflow2_fork_callee_max``: the longest a fork-mode call may stand
+        on a live copy before the clock stops it and runs the callee inline
+        (claunch-i4fne). 0 or less disables the cap."""
+        try:
+            value = store.daemon_config().get("cflow2_fork_callee_max")
+        except Exception:  # noqa: BLE001 - a broken config keeps the default
+            value = None
+        try:
+            return max(0.0, float(DEFAULT_FORK_CALLEE_MAX if value is None else value))
+        except (TypeError, ValueError):
+            return float(DEFAULT_FORK_CALLEE_MAX)
+
+    def _fork_started_epoch(self, fork: Dict[str, Any]) -> Optional[float]:
+        """When the call's fork copy started: the numeric record, or the
+        ISO ``started`` older runs wrote."""
+        ts = fork.get("started_ts")
+        if isinstance(ts, (int, float)):
+            return float(ts)
+        return _epoch(fork.get("started"))
+
+    def _callee_live(self, nested: Dict[str, Any]) -> bool:
+        """Whether the call's callee run is still live (a finished callee's
+        result is already on its way back)."""
+        try:
+            callee = cstore.RunStore(nested.get("cwd"), nested.get("scope")).load_state()
+        except (cstore.StoreError, OSError):
+            return False
+        return callee.get("status") in runtime.LIVE_STATUSES
+
+    def _callee_driver_stale(self, nested: Dict[str, Any], copy: str,
+                             since: Optional[float], now: float) -> Optional[str]:
+        """Why the callee journal says its driver (the fork copy) cannot drive
+        it, or None (claunch-i4fne).
+
+        The callee clock writes ``driver_mcp_stale`` once a run waited on its
+        driver without a ``/mcp`` call (``MCP_LIVENESS_AFTER``). The marker is
+        the callee journal's last event and nothing followed it for
+        :data:`DRIVER_STALE_GRACE` seconds: a healthy copy would have moved
+        the callee. A marker older than this fork is ignored."""
+        cwd, scope = nested.get("cwd"), nested.get("scope")
+        if not cwd or not scope:
+            return None
+        try:
+            events = cstore.RunStore(cwd, scope).journal_tail(20)
+        except (cstore.StoreError, OSError):
+            return None
+        if not events:
+            return None
+        last = events[-1]
+        if last.get("event") != "driver_mcp_stale":
+            return None
+        who = str(last.get("driver") or "")
+        if who and copy and who != copy:
+            return None
+        ts = _epoch(last.get("ts"))
+        if ts is None or (since is not None and ts < since):
+            return None
+        silent = now - ts
+        if silent < DRIVER_STALE_GRACE:
+            return None
+        return (f"the fork copy {copy!r} could not drive the callee: the callee "
+                f"journal's last event is driver_mcp_stale and nothing followed "
+                f"it for {int(silent)}s (grace {int(DRIVER_STALE_GRACE)}s)")
+
+    def _fork_callee_stall(self, copy: str, nested: Dict[str, Any],
+                           started: Optional[float], waited: float,
+                           now: float) -> Optional[str]:
+        """Why the parent should stop ``copy`` and take the callee over, or
+        None (claunch-i4fne): the copy held the callee past
+        ``cflow2_fork_callee_max``, or the callee's journal reports a stale
+        driver past :data:`DRIVER_STALE_GRACE`."""
+        limit = self._fork_callee_max()
+        if limit > 0 and waited >= limit:
+            return (f"the fork copy {copy!r} kept the callee for {int(waited)}s "
+                    f"without finishing (cap {int(limit)}s)")
+        return self._callee_driver_stale(nested, copy, started, now)
+
     def _fork_pool_admit(self, cwd: str, rec: Dict[str, Any], driver: str,
                          now: float) -> Tuple[str, str]:
         """Whether fork-mode call ``rec`` takes a place in the pool
@@ -1925,29 +2035,77 @@ class Cflow2Clock:
                 self._call_fallback(cwd, scope, rec, driver, why, notices, clock_now)
             elif fork.get("status") == runtime.FORK_RUNNING:
                 copy = str(fork.get("session") or "")
-                if not copy or self._live(copy) is not None:
+                if not copy:
                     continue
                 nested = rec.get("nested") or {}
-                try:
-                    callee = cstore.RunStore(nested.get("cwd"), nested.get("scope")).load_state()
-                except (cstore.StoreError, OSError):
-                    callee = {}
-                if callee.get("status") not in runtime.LIVE_STATUSES:
+                started = self._fork_started_epoch(fork)
+                waited = clock_now - started if started is not None else 0.0
+                stop = fork.get("stopping") or {}
+                if stop:
+                    # A stop was already asked for (a cap or a stale driver):
+                    # the callee's driver moves only after the copy is gone
+                    # (claunch-i4fne).
+                    if self._live(copy) is None:
+                        self._call_fallback(
+                            cwd, scope, rec, driver, str(stop.get("why") or ""),
+                            notices, clock_now, waited=waited, copy_exited=True)
+                    elif (clock_now - float(stop.get("requested_ts") or clock_now)
+                          >= CALLEE_STOP_GRACE):
+                        try:
+                            failed = bool(runtime.fork_call_stop_failed(
+                                cid, cwd=cwd, scope=scope, now=clock_now))
+                        except (runtime.FlowError, cstore.StoreError) as exc:
+                            log.warning("cflow2 call %s/%s stop failed: %s", scope, cid, exc)
+                            failed = False
+                        if failed:
+                            notices.append((cwd, driver,
+                                            fork_copy_stop_failed_block(scope, rec, fork)))
+                    continue
+                if self._live(copy) is None:
+                    if not self._callee_live(nested):
+                        continue  # finished: the result is on its way back
+                    self._call_fallback(
+                        cwd, scope, rec, driver,
+                        f"the fork session {copy!r} ended before the callee finished", notices,
+                        clock_now, waited=waited)
+                    continue
+                if not self._callee_live(nested):
                     continue  # finished: the result is on its way back
-                self._call_fallback(
-                    cwd, scope, rec, driver,
-                    f"the fork session {copy!r} ended before the callee finished", notices,
-                    clock_now)
+                cause = self._fork_callee_stall(copy, nested, started, waited, clock_now)
+                if not cause:
+                    continue
+                try:
+                    recorded = runtime.fork_call_stopping(cid, cause, waited=waited,
+                                                          cwd=cwd, scope=scope,
+                                                          now=clock_now)
+                except (runtime.FlowError, cstore.StoreError) as exc:
+                    log.warning("cflow2 call %s/%s stop %s: %s", scope, cid, copy, exc)
+                    continue
+                if not recorded:
+                    continue  # the call closed between the pass's read and now
+                try:
+                    self.kill_child(driver, copy)
+                except Exception:  # noqa: BLE001 - a failed kill is retried next pass
+                    log.exception("cflow2 fork copy %s could not be stopped", copy)
+                if self._live(copy) is None:
+                    self._call_fallback(cwd, scope, rec, driver, cause, notices,
+                                        clock_now, waited=waited, copy_exited=True)
 
     def _call_fallback(self, cwd: str, scope: str, rec: Dict[str, Any], driver: str,
                        why: str, notices: List[Notice],
-                       now: Optional[float] = None) -> None:
+                       now: Optional[float] = None, *,
+                       waited: Optional[float] = None,
+                       copy_exited: Optional[bool] = None) -> None:
         """A fork-mode call goes inline: recorded on the call (the session
         card and header read it from the rail), typed into the driver, and
-        filed as a warning notification event (spawn_events)."""
+        filed as a warning notification event (spawn_events). ``waited`` and
+        ``copy_exited`` go into the journal so a later reader can see how long
+        the fork stood and that its copy was gone before the driver moved
+        (claunch-i4fne)."""
         cid = str(rec.get("id") or "")
         try:
-            runtime.call_fork_fallback(cid, why, cwd=cwd, scope=scope, now=now)
+            runtime.call_fork_fallback(cid, why, cwd=cwd, scope=scope, now=now,
+                                       waited=waited, copy_exited=copy_exited)
         except (runtime.FlowError, cstore.StoreError) as exc:
             log.warning("cflow2 call %s/%s fallback: %s", scope, cid, exc)
             return
@@ -3132,6 +3290,32 @@ def call_fallback_block(scope: str, rec: Dict[str, Any], cause: str) -> str:
         f"protocol: no fork drives this call, so you drive its callee run now: "
         f"flow_status with scope {nested.get('scope')!r}, then its tasks. The session "
         f"header and the notifications show this fallback to the user.",
+        "---"])
+
+
+def fork_copy_stop_failed_block(scope: str, rec: Dict[str, Any],
+                                fork: Dict[str, Any]) -> str:
+    """The driver's one notice when a stalled fork copy would not end: the
+    call is deliberately NOT fallen back while both drivers could write
+    (claunch-i4fne)."""
+    stop = fork.get("stopping") or {}
+    why = str(stop.get("why") or "")
+    if len(why) > 200:
+        why = why[:197] + "..."
+    nested = rec.get("nested") or {}
+    return "\n".join([
+        "---",
+        "# claunch cflow2: a fork copy did not stop -- machine-generated, "
+        "not typed by the user",
+        f"run: {scope}",
+        f"call: {rec.get('id')} ({rec.get('procedure')}, from task "
+        f"{rec.get('label') or rec.get('node')})",
+        f"copy: {fork.get('session')} is still alive {int(CALLEE_STOP_GRACE)}s after "
+        "the stop request",
+        f"reason: {why}",
+        f"protocol: the call is NOT fallen back while the copy may still write. "
+        f"Kill the copy by hand; the next clock pass then runs its callee inline "
+        f"(scope {nested.get('scope')!r}).",
         "---"])
 
 

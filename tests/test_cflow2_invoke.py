@@ -7,6 +7,7 @@ notification (DECISION C); and the compile checks on handles."""
 from __future__ import annotations
 
 import textwrap
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -249,7 +250,8 @@ class FakeManager:
         return self.sessions[name]
 
 
-def _clock(tmp_path, monkeypatch, *, harness_ok=True, queue_max=None):
+def _clock(tmp_path, monkeypatch, *, harness_ok=True, queue_max=None,
+           callee_max=None, kill_child=None):
     mgr = FakeManager(FakeSession("w1", _cwd(tmp_path)))
     forks, events, killed = [], [], []
 
@@ -269,13 +271,19 @@ def _clock(tmp_path, monkeypatch, *, harness_ok=True, queue_max=None):
 
     monkeypatch.setattr(spawn_events, "report",
                         lambda target, **kw: events.append((target, kw)))
+    overrides = {}
     if queue_max is not None:
+        overrides["cflow2_fork_queue_max"] = queue_max
+    if callee_max is not None:
+        overrides["cflow2_fork_callee_max"] = callee_max
+    if overrides:
         real = store.daemon_config
         monkeypatch.setattr(store, "daemon_config",
-                            lambda *a, **k: {**real(*a, **k), "cflow2_fork_queue_max": queue_max})
+                            lambda *a, **k: {**real(*a, **k), **overrides})
     clock = cflow2_clock.Cflow2Clock(
         mgr, poll=5, fork=fork, context_left=lambda s: (500_000, "stub"),
-        probe_runner=None, threaded=False, fork_min_context=100_000, kill_child=kill)
+        probe_runner=None, threaded=False, fork_min_context=100_000,
+        kill_child=kill_child or kill)
     return SimpleNamespace(clock=clock, mgr=mgr, forks=forks, events=events, killed=killed)
 
 
@@ -416,6 +424,105 @@ def test_a_task_fork_call_without_queue_max_waits_the_daemon_value(tmp_path, mon
     assert rec["mode"] == "inline" and "for 120s" in rec["fallback"]["cause"]
     # a task's own call is not an async handle: nothing preempts the run
     assert not rec.get("preempt")
+
+
+# -- a fork copy that stops driving the callee (claunch-i4fne) ---------------------
+
+ONE_FORK = """
+cflow: 2
+name: m
+nodes:
+  after: {prompt: A}
+body:
+  - {invoke: {procedure: probe, with: {target: t1}, async: h1, bind: r1}}
+  - {await: {of: [h1]}}
+  - after
+"""
+
+
+def _iso(at):
+    return datetime.fromtimestamp(at, timezone.utc).isoformat(timespec="seconds")
+
+
+def _running_fork(tmp_path, monkeypatch, **kw):
+    k = _clock(tmp_path, monkeypatch, **kw)
+    k.clock.scan(now=T0)
+    _start(tmp_path, ONE_FORK)
+    _scan(k, 3, T0 + 1)
+    rec = _calls(tmp_path)["c1"]
+    assert rec["fork"]["status"] == "running"
+    return k, rec
+
+
+def test_a_live_copy_past_the_callee_cap_falls_back_inline(tmp_path, monkeypatch):
+    """The cap: a copy that never finishes is stopped at the limit, and only
+    after it is gone does the calling run's driver take the callee over. The
+    journal records how long the fork stood and that the copy exited."""
+    k, rec = _running_fork(tmp_path, monkeypatch, callee_max=120)
+    copy = rec["fork"]["session"]
+    _scan(k, 1, T0 + 100)  # 99 s on the copy: under the cap
+    assert _calls(tmp_path)["c1"]["fork"]["status"] == "running"
+    _scan(k, 1, T0 + 122)
+    rec = _calls(tmp_path)["c1"]
+    assert rec["mode"] == "inline" and rec["fork"]["status"] == "fallback"
+    assert "cap 120s" in rec["fallback"]["cause"]
+    assert rec["fallback"]["copy_exited"] is True
+    assert (("w1", copy)) in k.killed
+    event = _journal(tmp_path, "fallback")[-1]
+    assert event["waited_seconds"] >= 120
+    assert event["copy_exited"] is True
+
+
+def test_a_callee_journal_with_a_stale_driver_falls_back_early(tmp_path, monkeypatch):
+    """The callee's own journal names the failure: ``driver_mcp_stale`` as its
+    last event, with no movement for the grace, is the copy being unable to
+    drive it -- the parent takes over before the cap."""
+    k, rec = _running_fork(tmp_path, monkeypatch, callee_max=100_000)
+    copy = rec["fork"]["session"]
+    nested = rec["nested"]
+    RunStore(nested["cwd"], nested["scope"]).append([{
+        "ts": _iso(T0 + 30), "event": "driver_mcp_stale", "driver": copy,
+        "waited_seconds": 900, "threshold": 900}])
+    _scan(k, 1, T0 + 60)  # silence 30 s: under DRIVER_STALE_GRACE
+    assert _calls(tmp_path)["c1"]["fork"]["status"] == "running"
+    _scan(k, 1, T0 + 95)  # silence 65 s
+    rec = _calls(tmp_path)["c1"]
+    assert rec["mode"] == "inline" and rec["fork"]["status"] == "fallback"
+    assert "driver_mcp_stale" in rec["fallback"]["cause"]
+    assert rec["fallback"]["copy_exited"] is True
+
+
+def test_a_copy_that_ends_before_the_callee_keeps_its_own_cause(tmp_path, monkeypatch):
+    """The pre-existing fallback keeps its cause ("the copy ended"), and now
+    records the wait too -- the three causes stay distinguishable."""
+    k, rec = _running_fork(tmp_path, monkeypatch, callee_max=100_000)
+    copy = rec["fork"]["session"]
+    k.mgr.get(copy).exited = True
+    _scan(k, 1, T0 + 31)
+    rec = _calls(tmp_path)["c1"]
+    assert rec["mode"] == "inline" and rec["fork"]["status"] == "fallback"
+    assert "ended before the callee finished" in rec["fallback"]["cause"]
+    assert "cap" not in rec["fallback"]["cause"]
+    assert "driver_mcp_stale" not in rec["fallback"]["cause"]
+    assert _journal(tmp_path, "fallback")[-1]["waited_seconds"] == 30
+
+
+def test_a_copy_that_will_not_stop_is_not_fallen_back(tmp_path, monkeypatch):
+    """If the copy does not go away, the driver keeps writing to the callee
+    too: no fallback. The driver is told once, and the journal records it."""
+    monkeypatch.setattr(cflow2_clock, "CALLEE_STOP_GRACE", 30.0)
+    k, rec = _running_fork(tmp_path, monkeypatch, callee_max=60,
+                           kill_child=lambda parent, child: None)
+    copy = rec["fork"]["session"]
+    _scan(k, 1, T0 + 70)  # cap passed: stop asked, copy still alive
+    rec = _calls(tmp_path)["c1"]
+    assert rec["fork"]["status"] == "running" and rec["mode"] != "inline"
+    assert "cap 60s" in rec["fork"]["stopping"]["why"]
+    assert _journal(tmp_path, "call_fork_stop")
+    notices = k.clock.scan(now=T0 + 110)  # past the stop grace
+    assert _calls(tmp_path)["c1"]["fork"]["status"] == "running"
+    assert _journal(tmp_path, "call_fork_stop_failed")
+    assert [t for (_cwd, _who, t) in notices if "did not stop" in t]
 
 
 def test_a_masked_fork_failure_is_notified_once(tmp_path, monkeypatch):
