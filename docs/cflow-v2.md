@@ -1745,7 +1745,6 @@ sync_project_layer.py`가 쓰는 방식과 같다). 생성기는 이 표 블록�
 다른 절은 건드리지 않는다.
 
 <!-- begin: generated input declarations (tools/sync_input_docs.py) -->
-#### 정의별 시작 입력 선언 (yaml에서 생성)
 
 | 정의 | 입력 | type | required | default | set_by |
 |---|---|---|---|---|---|

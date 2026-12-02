@@ -13,6 +13,7 @@ Usage (from the repository root)::
 
     uv run --no-sync python tools/sync_input_docs.py            # rewrite
     uv run --no-sync python tools/sync_input_docs.py --check    # exit 1 on drift
+                                                                # or a duplicated heading
 
 ``--doc`` and ``--defs`` point at another document or definition directory
 (the tests use temporary copies).
@@ -91,12 +92,27 @@ def rows(defs: Path) -> List[List[str]]:
 
 
 def render(defs: Path = DEFAULT_DEFS) -> str:
-    """The whole marked block, markers included."""
+    """The whole marked block, markers included.
+
+    The block opens with the table. The section heading belongs to the
+    document, hand-written above the markers; writing it here too put the same
+    title twice in ``docs/cflow-v2.md`` (claunch-az237.34.1).
+    """
     body = ["| 정의 | 입력 | type | required | default | set_by |",
             "|---|---|---|---|---|---|"]
     for row in rows(defs):
         body.append("| " + " | ".join(_cell(c) for c in row) + " |")
-    return "\n".join([BEGIN, HEADING, "", *body, END])
+    return "\n".join([BEGIN, "", *body, END])
+
+
+def heading_lines(text: str) -> int:
+    """How many lines of ``text`` are the section heading, exactly.
+
+    The heading is the document's own title. A line counts only when its
+    stripped text is ``HEADING`` itself, so the same words inside a table cell
+    or a prose line (which are not a line of their own) do not count.
+    """
+    return sum(1 for line in text.splitlines() if line.strip() == HEADING)
 
 
 def replace_block(text: str, block: str) -> str:
@@ -122,11 +138,23 @@ def main(argv: List[str] | None = None) -> int:
     text = doc.read_text(encoding="utf-8")
     block = render(Path(args.defs))
     updated = replace_block(text, block)
+    duplicated = heading_lines(updated) > 1
     if args.check:
-        if updated == text:
+        if updated == text and not duplicated:
             print(f"{doc}: input declaration table is current")
             return 0
-        print(f"{doc}: input declaration table is stale (run tools/sync_input_docs.py)",
+        if duplicated:
+            print(f"{doc}: the section heading {HEADING!r} appears more than once"
+                  " (keep the hand-written heading; the generated block writes none)",
+                  file=sys.stderr)
+        else:
+            print(f"{doc}: input declaration table is stale (run tools/sync_input_docs.py)",
+                  file=sys.stderr)
+        return 1
+    if duplicated:
+        print(f"{doc}: the section heading {HEADING!r} appears more than once"
+              " (keep the hand-written heading; the generated block writes none) —"
+              " nothing was written",
               file=sys.stderr)
         return 1
     if updated != text:
