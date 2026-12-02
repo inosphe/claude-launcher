@@ -12746,6 +12746,26 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .th-ask-need { display: block; margin-top: 4px; color: #d29922; font-size: 12px; }
 .th-ask-buttons { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .th-ask-btn { padding: 3px 12px; }
+/* A long choice wraps inside its card (claunch-5pyem.1): the shared .term-btn
+   rule keeps dashboard buttons on one line, and an ask card's buttons must
+   not overflow it, so the override is limited to the ask controls. */
+.th-ask-buttons, .th-ask-controls { min-width: 0; max-width: 100%; }
+.th-ask-btn, .th-ask-withdraw, .th-ask-nudge-stop {
+  white-space: normal; max-width: 100%; min-width: 0; height: auto;
+  overflow-wrap: anywhere; text-align: left;
+}
+/* The pressed button stays readable while its request is out; the others are
+   disabled by the markup, so only the pressed one carries the highlight. */
+.th-ask-btn-pressed { border-color: #d29922; color: #e6edf3; background: #221d10; }
+.th-ask-btn:disabled, .th-ask-withdraw:disabled, .th-ask-nudge-stop:disabled { opacity: 0.55; cursor: default; }
+.th-ask-btn:not(:disabled):hover, .th-ask-withdraw:not(:disabled):hover, .th-ask-nudge-stop:not(:disabled):hover {
+  border-color: #58a6ff; color: #e6edf3;
+}
+.th-ask-btn:not(:disabled):active { background: #1c2430; }
+.th-ask-btn:focus-visible, .th-ask-withdraw:focus-visible, .th-ask-nudge-stop:focus-visible {
+  outline: 2px solid #1f6feb; outline-offset: 1px;
+}
+.th-ask-error { display: block; margin-top: 4px; color: #f85149; font-size: 12px; overflow-wrap: anywhere; }
 /* Calling an ask off instead of answering it (claunch-c6wtt): set apart from
    the answer buttons so the two are not pressed by mistake, and the entry it
    leaves behind reads as settled, not as still waiting. */

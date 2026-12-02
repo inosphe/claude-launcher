@@ -755,6 +755,12 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.strictEqual(waiting.byClass('th-ask-withdraw').length, 1, 'and the way to call it off');
   calls.length = 0;
   askBtns[0].listeners.click();
+  // While the answer is out only the pressed button reads 「전송 중…」; the
+  // other stays disabled under its name (claunch-5pyem.1).
+  const pressedNow = view.byClass('thh-msg')[0].byClass('th-ask-btn');
+  assert.deepStrictEqual(pressedNow.map((b) => [b.textContent, b.disabled]),
+                         [['전송 중…', true], ['거절', true]],
+                         'the pressed button shows the pending state on the card');
   await settle();
   assert.ok(calls.includes('/api/threads/th-ask/asks/1/answer'),
             'the card answers through the same route the pane posts');

@@ -1987,8 +1987,12 @@ const bubbleFire = (node, type = "click") => {
     const btns = ask.querySelectorAll(".th-ask-btn");
     assert.deepEqual(btns.map((b) => b.textContent), ["승인", "거절"]);
     btns[0].fire("click");
-    assert.ok(qh.querySelectorAll(".th-ask-btn").every((b) => b.disabled && b.textContent === "전송 중…"),
-              "ordinary ask answers immediately show the pending state");
+    // Only the pressed button says 「전송 중…」; the others stay disabled under
+    // their own names, so the press reads as one choice taken (claunch-5pyem.1).
+    assert.deepEqual(qh.querySelectorAll(".th-ask-btn").map((b) => [b.textContent, b.disabled]),
+                     [["전송 중…", true], ["거절", true]],
+                     "the pressed button shows the pending state and the others are disabled");
+    assert.ok(qh.querySelector(".th-ask-btn-pressed"), "the pressed button is marked");
     assert.ok(qh.querySelectorAll(".th-ask-withdraw").every((b) => b.disabled),
               "withdrawal controls are disabled while answering");
     releaseAnswer();
@@ -2076,8 +2080,9 @@ const bubbleFire = (node, type = "click") => {
     bubble.querySelector(".th-ask-note").value = "다시 설계해 주세요";
     bubble.querySelector(".th-ask-note").fire("input");
     wh.querySelector(".th-ask-rediscuss").fire("click");
-    assert.ok(wh.querySelectorAll(".th-ask-withdraw").every((b) => b.disabled && b.textContent === "전송 중…"),
-              "withdrawal immediately shows the pending state");
+    assert.deepEqual(wh.querySelectorAll(".th-ask-withdraw").map((b) => [b.textContent, b.disabled]),
+                     [["질문 취소", true], ["전송 중…", true]],
+                     "withdrawal shows the pending state on the pressed button only");
     releaseWithdrawal();
     withdrawalWait = null;
     await settle();
@@ -2233,8 +2238,8 @@ const bubbleFire = (node, type = "click") => {
               "a gate card cannot be withdrawn from the thread");
     bubble.querySelectorAll(".th-ask-btn")[0].fire("click");
     const sending = gh.querySelectorAll(".th-ask-btn");
-    assert.ok([...sending].every((b) => b.disabled && b.textContent === "전송 중…"),
-              "the gate buttons immediately show the pending request and cannot be pressed again");
+    assert.deepEqual([...sending].map((b) => [b.textContent, b.disabled]), [["전송 중…", true], ["거절", true]],
+                     "the pressed gate button shows the pending request and the others cannot be pressed");
     sending[1].fire("click");
     assert.equal(gcalls.filter((c) => c[1].endsWith("/answer")).length, 1);
     releaseAnswer();
@@ -3039,6 +3044,58 @@ const bubbleFire = (node, type = "click") => {
     const landed = lh.querySelectorAll(".th-msg").find((m) => m.dataset.seq === "2");
     assert.ok(landed, "the pages above are read until the linked message is drawn");
     assert.ok(landed.classList.contains("th-jump-hit"), "and it is marked as the landing");
+    P.unmount();
+  }
+
+  /* A press on a 답변 대기 card (claunch-5pyem.1): while the answer is out only
+     the pressed button reads 「전송 중…」 and the others are disabled under their
+     names; a failed answer restores the buttons, keeps the note box's text,
+     and says why on the card. The answer is held until the test releases it. */
+  {
+    let failAnswer = true;
+    let releaseAnswer = null;
+    const cardAsks = [{thread: "th-c", title: "Card", status: "open", seq: 5, id: "m-00000005",
+                       at: "2026-10-13T00:00:05+00:00", type: "approve", gate: null, text: "approve?"}];
+    const capi = async (p, opts = {}) => {
+      if (opts && opts.method === "POST") {
+        await new Promise((r) => { releaseAnswer = r; });
+        if (failAnswer) return {ok: false, status: 500, json: async () => ({error: "answer refused"})};
+        return {ok: true, status: 200, json: async () => ({})};
+      }
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) {
+        doc = {session: "s1", open: 1, agent_seq: 5, guest_threads: [], asks: cardAsks.slice(),
+               threads: [{id: "th-c", title: "Card", status: "open", opened_by: "user",
+                          last_seq: 5, last: {author: "agent", body: "m5"}}]};
+      } else if (p.startsWith("/api/threads/th-c?")) {
+        doc = {thread: {id: "th-c", title: "Card", status: "open", session: "s1"}, messages: []};
+      }
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const ch = document.createElement("div");
+    P.mount(ch, "s1", {api: capi, storageKey: "ck"});
+    await settle();
+    ch.querySelectorAll(".th-side-tab")[1].fire("click");
+    await settle();
+    const card = ch.querySelector(".th-askitem");
+    assert.ok(card, "the card is drawn in the 답변 대기 list");
+    card.querySelector(".th-ask-note").value = "덧붙일 말";
+    card.querySelector(".th-ask-note").fire("input");
+    card.querySelectorAll(".th-ask-btn")[0].fire("click");
+    await settle();
+    const sending = ch.querySelector(".th-askitem").querySelectorAll(".th-ask-btn");
+    assert.deepEqual(sending.map((b) => [b.textContent, b.disabled]), [["전송 중…", true], ["거절", true]],
+                     "the card shows the pressed button as sending and disables the other");
+    releaseAnswer();
+    releaseAnswer = null;
+    await settle();
+    const failed = ch.querySelector(".th-askitem");
+    assert.ok(failed, "the card stays after a failed answer");
+    assert.deepEqual(failed.querySelectorAll(".th-ask-btn").map((b) => [b.textContent, b.disabled]),
+                     [["승인", false], ["거절", false]], "a failed answer restores both buttons");
+    assert.ok(failed.text().includes("answer refused"), "the reason is on the card");
+    assert.equal(failed.querySelector(".th-ask-note").value, "덧붙일 말",
+                 "the note box keeps what was typed after a failed answer");
     P.unmount();
   }
 

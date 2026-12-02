@@ -2289,17 +2289,34 @@ function ThreadsPaneModule(deps) {
      (annotated on every read) says whether the run still waits on it, so a
      gate the user answered elsewhere stops offering buttons. */
   const askDrafts = new Map();   // `${tid}:${seq}` -> the note being typed
+  /* The button an ask's press went through last (`${tid}:${seq}` -> its id:
+     "text", a decision, "cancel" or "rediscuss"), and the message of its last
+     failed press. While the press is out only that button reads 「전송 중…」;
+     the others are disabled. A failed press keeps the note in askDrafts, so
+     the redrawn box still holds what was typed. */
+  const askPressed = new Map();
+  const askErrors = new Map();
+  const pressLabel = (dkey, id, label) =>
+    inflight.has(`ask:${dkey}`) && askPressed.get(dkey) === id ? "전송 중…" : label;
   const ASK_TYPE_LABEL = {approve: "승인 요청", choice: "선택", text: "질문"};
   const GATE_DECISION_LABEL = {approve: "승인", deny: "거절", decline: "거절"};
 
   function answerAsk(tid, seq, decision) {
     const key = `ask:${tid}:${seq}`;
-    const text = (askDrafts.get(`${tid}:${seq}`) || "").trim();
+    const dkey = `${tid}:${seq}`;
+    const text = (askDrafts.get(dkey) || "").trim();
     if (decision === undefined && !text) return undefined;
+    askPressed.set(dkey, decision === undefined ? "text" : decision);
+    askErrors.delete(dkey);
     return once(key, () => act(async () => {
       const body = decision === undefined ? {text} : {decision, ...(text ? {text} : {})};
-      await request(`/api/threads/${encodeURIComponent(tid)}/asks/${seq}/answer`, body);
-      askDrafts.delete(`${tid}:${seq}`);
+      try {
+        await request(`/api/threads/${encodeURIComponent(tid)}/asks/${seq}/answer`, body);
+      } catch (e) {
+        askErrors.set(dkey, (e && e.message) || String(e));
+        throw e;
+      }
+      askDrafts.delete(dkey);
       convo = null;   // the answer landed on the entry in place: a fresh read redraws it
       convoCache.delete(tid);
       forgetConvo(tid);   // the kept copy predates this change to the entry
@@ -2314,9 +2331,16 @@ function ThreadsPaneModule(deps) {
   function withdrawAsk(tid, seq, kind) {
     const text = (askDrafts.get(`${tid}:${seq}`) || "").trim();
     if (kind === "rediscuss" && !text) return undefined;
+    askPressed.set(`${tid}:${seq}`, kind);
+    askErrors.delete(`${tid}:${seq}`);
     return once(`ask:${tid}:${seq}`, () => act(async () => {
-      await request(`/api/threads/${encodeURIComponent(tid)}/asks/${seq}/withdraw`,
-                    {kind, ...(text ? {text} : {})});
+      try {
+        await request(`/api/threads/${encodeURIComponent(tid)}/asks/${seq}/withdraw`,
+                      {kind, ...(text ? {text} : {})});
+      } catch (e) {
+        askErrors.set(`${tid}:${seq}`, (e && e.message) || String(e));
+        throw e;
+      }
       askDrafts.delete(`${tid}:${seq}`);
       convo = null;
       convoCache.delete(tid);
@@ -2532,7 +2556,10 @@ function ThreadsPaneModule(deps) {
     const buttons = node("div", "th-ask-buttons");
     const hint = node("small", "th-ask-need hidden", "");
     const button = (labelText, decision, title, need) => {
-      const b = node("button", "term-btn th-ask-btn", busy ? "전송 중…" : labelText);
+      const id = decision === undefined ? "text" : decision;
+      const pressed = busy && askPressed.get(draftKey) === id;
+      const b = node("button", "term-btn th-ask-btn" + (pressed ? " th-ask-btn-pressed" : ""),
+                     pressed ? "전송 중…" : labelText);
       b.type = "button";
       b.disabled = busy || (decision === undefined && !(askDrafts.get(draftKey) || "").trim());
       if (title) b.title = title;
@@ -2571,13 +2598,14 @@ function ThreadsPaneModule(deps) {
          Both land on the entry as a withdrawal: 취소 drops the question, and
          재논의 drops it and asks the session to rework it with the user --
          which is what the comment box is for, so that button needs one. */
-      const cancel = node("button", "term-btn th-ask-withdraw th-ask-cancel", busy ? "전송 중…" : "질문 취소");
+      const cancel = node("button", "term-btn th-ask-withdraw th-ask-cancel",
+                          pressLabel(draftKey, "cancel", "질문 취소"));
       cancel.type = "button";
       cancel.disabled = busy;
       cancel.title = "이 질문에 답하지 않고 취소합니다. 세션에 취소 사실이 전달됩니다.";
       cancel.addEventListener("click", () => withdrawAsk(t.id, m.seq, "cancel"));
       const rediscuss = node("button", "term-btn th-ask-withdraw th-ask-rediscuss",
-                             busy ? "전송 중…" : "재논의 요청");
+                             pressLabel(draftKey, "rediscuss", "재논의 요청"));
       rediscuss.type = "button";
       rediscuss.disabled = busy || !(askDrafts.get(draftKey) || "").trim();
       rediscuss.title = "질문을 취소하고 세션이 이 주제를 다시 논의하도록 요청합니다. 위 칸에 이유나 다시 논의할 내용을 적어야 합니다.";
@@ -2791,10 +2819,19 @@ function ThreadsPaneModule(deps) {
      `onWithdraw(text)` is offered only where the ask can be called off (a
      gate ask cannot -- the run owns the question). */
   function askControls(opts) {
-    const {type, gate, choices, onAnswer, onWithdraw, onStop, nudge, busy} = opts || {};
+    const {type, gate, choices, onAnswer, onWithdraw, onStop, nudge, busy, pressKey} = opts || {};
     const wrap = node("div", "th-ask-controls");
     const field = node("textarea", "th-ask-note");
     field.rows = 1;
+    // `pressKey` is `${thread}:${seq}`: the note box starts from the draft kept
+    // for it, so a redraw during or after a press does not empty the box.
+    if (pressKey) field.value = askDrafts.get(pressKey) || "";
+    // The button pressed last for this ask, while its press is out.
+    const pressedId = busy && pressKey ? askPressed.get(pressKey) : undefined;
+    const press = (id, click) => () => {
+      if (pressKey) { askPressed.set(pressKey, id); askErrors.delete(pressKey); }
+      click();
+    };
     const required = gate ? (gate.options || []).filter((o) => o.input === "required") : [];
     // `input: optional` (claunch-wulwa) reads the box too, and may be sent empty.
     const optional = gate ? (gate.options || []).filter((o) => o.input === "optional") : [];
@@ -2819,14 +2856,17 @@ function ThreadsPaneModule(deps) {
       onAnswer(decision, text);
     };
     const button = (label, decision, title, need) => {
-      const b = node("button", "term-btn th-ask-btn", busy ? "전송 중…" : label);
+      const id = decision === undefined ? "text" : decision;
+      const pressed = !!busy && pressedId === id;
+      const b = node("button", "term-btn th-ask-btn" + (pressed ? " th-ask-btn-pressed" : ""),
+                     pressed ? "전송 중…" : label);
       b.type = "button";
       b.disabled = !!busy || (decision === undefined && !String(field.value || "").trim());
       if (title) b.title = title;
       if (decision === undefined) {
         field.addEventListener("input", () => { b.disabled = !!busy || !String(field.value || "").trim(); });
       }
-      b.addEventListener("click", () => send(label, decision, need));
+      b.addEventListener("click", press(id, () => send(label, decision, need)));
       row.append(b);
       return b;
     };
@@ -2844,12 +2884,13 @@ function ThreadsPaneModule(deps) {
     else if (type === "choice") for (const c of choices || []) button(c, c);
     else button("답변 전송", undefined);
     if (!gate && onWithdraw) {
-      const cancel = node("button", "term-btn th-ask-withdraw th-ask-cancel",
-                          busy ? "전송 중…" : "질문 취소");
+      const cancelPressed = !!busy && pressedId === "cancel";
+      const cancel = node("button", "term-btn th-ask-withdraw th-ask-cancel" + (cancelPressed ? " th-ask-btn-pressed" : ""),
+                          cancelPressed ? "전송 중…" : "질문 취소");
       cancel.type = "button";
       cancel.disabled = !!busy;
       cancel.title = "이 질문에 답하지 않고 취소합니다. 세션에 취소 사실이 전달됩니다.";
-      cancel.addEventListener("click", () => onWithdraw(String(field.value || "").trim()));
+      cancel.addEventListener("click", press("cancel", () => onWithdraw(String(field.value || "").trim())));
       row.append(cancel);
     }
     /* Stopping this ask's repeated nudge (claunch-8aw16.2), on the ask tab's
@@ -2858,7 +2899,7 @@ function ThreadsPaneModule(deps) {
     if (nudge && nudge.stopped_at) {
       wrap.append(node("small", "th-ask-nudge-off", "nudge 꺼짐 — 이 질문의 알림을 다시 보내지 않습니다"));
     } else if (nudge && onStop) {
-      const stop = node("button", "term-btn th-ask-nudge-stop", busy ? "전송 중…" : "nudge 끄기");
+      const stop = node("button", "term-btn th-ask-nudge-stop", "nudge 끄기");
       stop.type = "button";
       stop.disabled = !!busy;
       stop.title = "이 질문이 답을 기다리는 동안 반복되는 알림을 끕니다. 질문 자체는 그대로 남습니다.";
@@ -2866,6 +2907,10 @@ function ThreadsPaneModule(deps) {
       row.append(stop);
     }
     wrap.append(field, row, hint);
+    // The message of the last failed press, one line under the buttons; the
+    // next press clears it.
+    const failed = pressKey && !busy ? askErrors.get(pressKey) : null;
+    if (failed) wrap.append(node("small", "th-ask-error", `전송하지 못했습니다: ${failed}`));
     // A click inside these controls answers the ask; it must not reach a
     // caller's row handler. The ask tab's card jumps to the thread on click
     // (below), and without this a press in its text box re-rendered the card
@@ -2939,6 +2984,8 @@ function ThreadsPaneModule(deps) {
         acts.append(askControls({
           type: a.type,
           choices: a.choices,
+          pressKey: `${a.thread}:${a.seq}`,
+          busy: inflight.has(`ask:${a.thread}:${a.seq}`),
           onAnswer: (decision, text) => {
             askDrafts.set(`${a.thread}:${a.seq}`, text || "");
             answerAsk(a.thread, a.seq, decision);
@@ -3825,6 +3872,10 @@ function ThreadsPaneModule(deps) {
     const sideSig = JSON.stringify([threads, (list && list.guest_threads) || [], (list && list.asks) || [],
                                     current, sideMode, seenJump, composing, composeQa,
                                     quotedFrom, [...unseen(allThreads(list), read)], inflight.has(""),
+                                    // a press on an ask card (its pressed button, claunch-5pyem.1) and a
+                                    // nudge stop change the card while they are out: the list redraws them
+                                    [...inflight].filter((k) => /^(ask|nudge):/.test(k)).sort(),
+                                    [...askPressed].filter(([k]) => inflight.has(`ask:${k}`)),
                                     (attached.get("") || []).length, forkOn, forkOwner, forkCap]);
     if (!typingIn(side) && (sideSig !== drawn.side || !side.firstChild)) {
       drawn.side = sideSig;
@@ -3844,6 +3895,10 @@ function ThreadsPaneModule(deps) {
                                             t.topic_summary || "", t.topic_by || "", t.topic_at || "",
                                             topicAskedText(convo.id),
                                             inviting === convo.id, inflight.has(INVITE), convo.messages.length,
+                                            // the bubble's pressed ask button and its failure line (claunch-5pyem.1)
+                                            [...inflight].filter((k) => k.startsWith("ask:")).sort(),
+                                            [...askPressed].filter(([k]) => k.startsWith(`${convo.id}:`)),
+                                            [...askErrors].filter(([k]) => k.startsWith(`${convo.id}:`)),
                                             inviting === convo.id ? kinCandidates(t) : null,
                                             // the open role editor and the presets it lists (claunch-c6uni)
                                             briefing.startsWith(convo.id + "\u0000") ? briefing : "",

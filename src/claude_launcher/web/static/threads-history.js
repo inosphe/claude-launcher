@@ -1169,6 +1169,8 @@
           gate,
           choices: data.choices,
           busy: state.sending.has(key),
+          // the pressed button is the pane's, keyed by the ask (claunch-5pyem.1)
+          pressKey: `${thread.id}:${m.seq}`,
           onAnswer: (decision, text) => answerEntry(thread.id, m.seq, decision, text),
           onWithdraw: gate ? undefined : (text) => withdrawEntry(thread.id, m.seq, text),
           // The repeated nudge of an unanswered ask stops here as well
