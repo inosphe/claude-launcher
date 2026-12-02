@@ -26,7 +26,11 @@ import time
 
 from aiohttp.test_utils import TestClient, TestServer
 
-from claude_launcher.daemon.api import _STATIC_DIR, build_app
+from claude_launcher.daemon.api import (
+    STATIC_IDLE_CLOSE_SECONDS,
+    _STATIC_DIR,
+    build_app,
+)
 from claude_launcher.daemon.manager import SessionManager
 
 BEARER = {"Authorization": "Bearer sekrit"}
@@ -46,7 +50,8 @@ async def _serve(app) -> TestClient:
     return client
 
 
-async def _raw_get(port: int, path: str, *, auth: bool = False) -> tuple[bytes, bool]:
+async def _raw_get(port: int, path: str, *, auth: bool = False,
+                   linger: float = LINGER) -> tuple[bytes, bool]:
     """One HTTP/1.1 GET on a socket of our own, kept open afterwards.
 
     Returns the response head and whether the server closed the connection,
@@ -63,7 +68,7 @@ async def _raw_get(port: int, path: str, *, auth: bool = False) -> tuple[bytes, 
     # Drain the body, then see whether the peer goes away on its own. EOF
     # here is the server closing; a timeout is the server holding.
     try:
-        await asyncio.wait_for(reader.read(), LINGER)
+        await asyncio.wait_for(reader.read(), linger)
         closed = reader.at_eof()
     except asyncio.TimeoutError:
         closed = False
@@ -75,19 +80,134 @@ async def _raw_get(port: int, path: str, *, auth: bool = False) -> tuple[bytes, 
     return head, closed
 
 
+async def _read_one(reader) -> bytes:
+    """Read one answer off a shared connection and drain exactly its body.
+
+    ``readuntil`` on a second request would otherwise scan through the
+    previous answer's body (app.js is megabytes) and trip the stream's
+    line limit, so the length header says how much to take.
+    """
+    head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+    length = 0
+    for line in head.split(b"\r\n"):
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":", 1)[1].strip())
+            break
+    if length:
+        await asyncio.wait_for(reader.readexactly(length), 10)
+    return head
+
 def test_an_asset_does_not_leave_its_connection_in_the_pool(home, tmp_path):
     """The load is what fills the browser's pool, so the load is where the
-    connections have to come back."""
+    connections have to come back — within a bound the server names.
+
+    The first answer to this was to close each asset's connection with its
+    response (claunch-6j09). At eighty assets a load (claunch-d5yp4.1.1:
+    80 requests, 2.27 MB of bodies) that is eighty handshakes for a page
+    the browser could have carried over six connections, so the connection
+    now stays up between assets and is closed once the connection has been
+    idle for ``STATIC_IDLE_CLOSE_SECONDS``. What this test pins is the
+    guarantee, not the mechanism: a load's connections come back inside
+    that bound. It also pins that they are NOT closed with each answer any
+    more — one socket answers several assets, which is the whole point.
+    """
 
     async def run():
         client = await _serve(build_app(_manager(), "sekrit", started_at=time.monotonic()))
         try:
             port = client.server.port
             for path in ("/", "/static/app.js", "/static/style.css"):
-                head, closed = await _raw_get(port, path)
-                assert b" 200 " in head, (path, head[:80])
-                assert b"connection: close" in head.lower(), (path, head[:200])
-                assert closed, f"{path} left its connection open"
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                try:
+                    writer.write(
+                        f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        f"Connection: keep-alive\r\n\r\n".encode()
+                    )
+                    await writer.drain()
+                    head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+                    assert b" 200 " in head, (path, head[:80])
+                    assert b"connection: close" not in head.lower(), (
+                        f"{path} still closes with its answer", head[:200]
+                    )
+                    # The bound: the server closes the idle connection itself
+                    # inside STATIC_IDLE_CLOSE_SECONDS (plus scheduling slack).
+                    await asyncio.wait_for(
+                        reader.read(), STATIC_IDLE_CLOSE_SECONDS + 3.0
+                    )
+                    assert reader.at_eof(), f"{path} left its connection open"
+                finally:
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except (ConnectionResetError, OSError):
+                        pass
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_one_connection_carries_several_assets(home, tmp_path):
+    """What the idle window buys: the six sockets the browser will open
+    serve the whole load, instead of one handshake per asset."""
+
+    async def run():
+        client = await _serve(build_app(_manager(), "sekrit", started_at=time.monotonic()))
+        try:
+            port = client.server.port
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                for path in ("/static/style.css", "/static/app.js", "/"):
+                    writer.write(
+                        f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        f"Connection: keep-alive\r\n\r\n".encode()
+                    )
+                    await writer.drain()
+                    head = await _read_one(reader)
+                    assert b" 200 " in head, (path, head[:80])
+                    assert not reader.at_eof(), f"{path} closed the shared connection"
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except (ConnectionResetError, OSError):
+                    pass
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_idle_close_does_not_cut_a_reused_connection(home, tmp_path, monkeypatch):
+    """A request arriving inside the idle window keeps the connection: the
+    pending close is dropped when the next request starts, so an answer is
+    never cut mid-flight."""
+
+    async def run():
+        client = await _serve(build_app(_manager(), "sekrit", started_at=time.monotonic()))
+        try:
+            port = client.server.port
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                for _ in range(2):
+                    writer.write(
+                        b"GET /static/style.css HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        b"Connection: keep-alive\r\n\r\n"
+                    )
+                    await writer.drain()
+                    head = await _read_one(reader)
+                    assert b" 200 " in head, head[:80]
+                    # Sleep most of the idle window between requests: a
+                    # timer that is not cancelled would fire inside this
+                    # gap and take the next answer with it.
+                    await asyncio.sleep(STATIC_IDLE_CLOSE_SECONDS * 0.6)
+                assert not reader.at_eof(), "a reused connection was closed early"
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except (ConnectionResetError, OSError):
+                    pass
         finally:
             await client.close()
 
@@ -211,12 +331,17 @@ def test_the_compression_gate(home):
     # enabled, body or no body).
     assert _wants_gzip(req(extra={"If-Modified-Since": "Wed, 21 Oct 2099 07:28:00 GMT"}), resp()) is False
     assert _wants_gzip(req(extra={"If-None-Match": '"abc"'}), resp()) is False
+
+
+def test_a_whole_load_gives_its_connections_back(home, tmp_path):
     """The whole point, at the size the failure has.
 
-    Twelve assets against a ceiling of six is what the dashboard asks for,
-    and the terminal's upgrade comes after all of them. This walks that
-    load and checks the far side: no connection from it is still held when
-    the last asset has arrived.
+    A dozen assets against a browser ceiling of six, the terminal's upgrade
+    queued behind them. This walks that load on separate sockets and checks
+    the far side: every one of them is closed by the server's idle window,
+    so the upgrade finds a slot — later than with the old close-per-answer,
+    but seconds later rather than the browser's two minutes (claunch-6j09,
+    claunch-d5yp4.1.1).
     """
 
     async def run():
@@ -234,7 +359,9 @@ def test_the_compression_gate(home):
                 "/static/diagram-viewport.js",
                 "/static/app.js",
             ]
-            results = await asyncio.gather(*(_raw_get(port, p) for p in load))
+            results = await asyncio.gather(
+                *(_raw_get(port, p, linger=STATIC_IDLE_CLOSE_SECONDS + 3.0) for p in load)
+            )
             held = [p for p, (_, closed) in zip(load, results) if not closed]
             assert not held, f"still holding after the load: {held}"
         finally:

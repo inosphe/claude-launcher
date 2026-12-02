@@ -424,29 +424,92 @@ async def revalidate_middleware(request: web.Request, handler):
 
     *Release.* A browser keeps a connection in its pool after the answer
     arrives -- Firefox for 115 seconds by default -- and counts it against
-    a per-server ceiling of six. This page asks for twelve assets on a
-    load, so the load alone fills that pool, and for the next two minutes a
-    terminal's WebSocket upgrade waits in the browser's own connection
-    queue without ever being sent. Measured: at 10:02:56 six firefox
-    connections opened for ``app.js``, ``observer.js``, ``search-anything
-    .js``, ``diagram-viewport.js``, ``session-tabs.js`` and one ``/api/
-    batch``; from 10:03:02 to 10:03:34 the page reported twenty terminal
-    sockets it could not open (claunch-6j09). Closing the connection with
-    the response returns the slot when the asset is delivered rather than
-    two minutes later. It costs one TCP handshake per asset, which over
-    127.0.0.1 is not a cost worth keeping the pool for.
+    a per-server ceiling of six. This page asks for seventy-odd assets on a
+    load, so the load alone fills that pool, and a terminal's WebSocket
+    upgrade then waits in the browser's own connection queue without ever
+    being sent: measured at twelve assets, six firefox connections held the
+    pool and the page reported twenty terminal sockets it could not open for
+    two minutes (claunch-6j09). The first fix closed each asset's connection
+    with its response, which returns the slot at delivery -- at the cost of
+    a TCP handshake per asset, which at eighty assets (claunch-d5yp4.1.1:
+    80 requests, 80 ``Connection: close`` headers, 2.27 MB of bodies on one
+    load) is a handshake the load does not need to pay.
+
+    So the connection is kept, but only for a moment: after a static answer
+    the protocol is told to close itself if it stays idle for
+    ``STATIC_IDLE_CLOSE_SECONDS``. The browser's six connections carry the
+    whole load between them, and the slot still comes back -- inside a few
+    seconds rather than two minutes -- so a terminal upgrade waits at most
+    that idle window instead of the browser's 115. The guarantee the
+    claunch-6j09 tests hold ("the slot comes back") is kept; its bound
+    moves from "with the response" to "within this window", and that bound
+    is what the tests now measure.
 
     Both apply to the page and its assets only. ``/api/`` is left alone: it
     is where the reads live, and they are on a socket of their own.
     """
+    # Any request on this connection means it is in use: drop a pending
+    # static idle-close before the handler runs, so a reused connection is
+    # never cut mid-answer (an /api/ poll landing between two asset loads
+    # must not inherit the asset's timer).
+    _cancel_idle_close(request)
     response = await handler(request)
     path = request.path
     if path == "/" or path.startswith("/static/"):
         response.headers.setdefault("Cache-Control", "no-cache")
         if _wants_gzip(request, response):
             response.enable_compression(web.ContentCoding.gzip)
-        response.force_close()
+        _schedule_idle_close(request)
     return response
+
+
+#: How long a static answer's connection stays reusable before the server
+#: closes it. Long enough for the browser's six connections to carry a
+#: whole page load -- the timer starts when an answer lands and any next
+#: request cancels it, so it only measures idleness -- and short enough
+#: that a terminal WebSocket upgrade queued behind those six waits seconds
+#: rather than the browser's 115-second keep-alive (claunch-6j09,
+#: claunch-d5yp4.1.1).
+STATIC_IDLE_CLOSE_SECONDS = 3.0
+
+#: Pending idle-close timers, by protocol. aiohttp's RequestHandler has
+#: ``__slots__`` and cannot carry an attribute, and its own keep-alive
+#: timeout is server-wide -- one value that cannot be both long (the
+#: ``/api/`` reads poll and want their socket back) and short (the page's
+#: assets must not hold the pool). The dict holds the protocol strongly
+#: only until the timer fires or is cancelled, at most
+#: :data:`STATIC_IDLE_CLOSE_SECONDS`, so a closed connection is not kept.
+_IDLE_CLOSES: dict[int, tuple[object, asyncio.TimerHandle]] = {}
+
+
+def _cancel_idle_close(request: web.Request) -> None:
+    """Drop a pending static idle close for this connection."""
+    entry = _IDLE_CLOSES.pop(id(request.protocol), None)
+    if entry is not None:
+        entry[1].cancel()
+
+
+def _schedule_idle_close(request: web.Request) -> None:
+    """Close this connection once it has been idle for the static window."""
+    _cancel_idle_close(request)
+    protocol = request.protocol
+
+    def fire() -> None:
+        _IDLE_CLOSES.pop(id(protocol), None)
+        if getattr(protocol, "_force_close", False):
+            return
+        if getattr(protocol, "_current_request", None) is not None:
+            return  # an answer is in flight; the next request reschedules
+        if getattr(protocol, "_messages", None):
+            return  # pipelined work waiting
+        waiter = getattr(protocol, "_waiter", None)
+        if waiter is not None and not waiter.done():
+            protocol.force_close()
+
+    handle = asyncio.get_running_loop().call_later(
+        STATIC_IDLE_CLOSE_SECONDS, fire
+    )
+    _IDLE_CLOSES[id(protocol)] = (protocol, handle)
 
 
 #: Extensions worth gzip-encoding under ``/static/`` — text-shaped assets
