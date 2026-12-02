@@ -88,14 +88,21 @@ def test_coordinator_prompts_point_at_the_rule():
 AXES = ("risk", "exploration", "refactor")
 LEVELS = ("conservative", "standard", "aggressive")
 CLASSES = ("obvious", "judgment")
-# strings sent by daemon/plan_api.py (claunch-sq0g4.1, 704732e40)
-RULINGS = (
-    "[claunch plan] The user agreed to your plan's invariant",
-    "[claunch plan] The user asked you to REVISE your plan's invariant",
-    "[claunch plan] The user EXCLUDED your plan's invariant",
-    '[claunch plan] The user CHANGED your plan\'s stance <축>: "a" -> "b"',
-    '[claunch plan] The user confirmed your plan\'s stance <축>: "x".',
-)
+def _block_heads():
+    """The heads daemon/plan_api.py types for the user's rulings (claunch-sq0g4.1)."""
+    from claude_launcher.daemon import plan_api
+
+    node = {"id": "I1", "kind": "invariant", "rev": 1, "title": "t", "detail": "d"}
+    heads = [plan_api._invariant_text(node, {"ruling": r})[0].replace("I1", "<id>")
+             for r in ("agree", "revise", "exclude")]
+    changed = plan_api.stance_text("s", "risk", {"level": "b"}, {"level": "a", "by": "session", "why": ""})
+    same = plan_api.stance_text("s", "risk", {"level": "a"}, {"level": "a", "by": "session", "why": ""})
+    for text in (changed, same):
+        heads.append(text.splitlines()[0].replace("stance risk", "stance <축>").replace('"a".', '"x".').split(" (")[0])
+    return heads
+
+
+RULINGS = tuple(_block_heads())
 
 
 def _worker():
