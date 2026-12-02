@@ -7,7 +7,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 
-from aiohttp import web
+from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
 
 from claude_launcher.cflow2 import store as cstore
@@ -41,6 +41,9 @@ def run(tmp_path, scenario, cwd="/w/claunch", clock=None):
                 data = await resp.json()
                 assert resp.status == status, data
                 return data
+            # The raw-response reader in the gzip test needs the served base;
+            # `req`'s own answers are decoded for it.
+            req.base_url = str(client.make_url("")).rstrip("/") + "/"
             await scenario(req, mgr)
 
     asyncio.run(go())
@@ -360,3 +363,43 @@ def test_a_decision_the_session_answers_as_its_default_wakes_the_clock(tmp_path)
                       {"label": "B", "effect": "safe", "risk": "slow"}]})
         assert clock.requests == ["s1"]
     run(tmp_path, scenario, clock=clock)
+
+
+def test_the_plan_rail_is_gzipped_when_the_client_accepts_it(tmp_path, monkeypatch):
+    """claunch-d5yp4.1: ``GET /api/plan/rail`` answered through
+    ``web.json_response`` -- 413 KB encoded on the loop and sent raw on every
+    dashboard tick. It now goes through the daemon's JSON answer path, so it
+    is compressed when the client accepts it and encoded off the loop.
+
+    ``JSON_GZIP_MIN`` is lowered so a small test plan crosses the size the
+    daemon compresses above (the real 413 KB answer carries far more than a
+    fixture can); the property under test is that this route reaches the
+    compressing helper at all. The decoded body is the same answer either
+    way."""
+    from claude_launcher.daemon import api as api_mod
+    monkeypatch.setattr(api_mod, "JSON_GZIP_MIN", 0)
+
+    async def scenario(req, mgr):
+        await req("POST", "/api/plan", PLAN)
+
+        import gzip as _gzip
+        async with ClientSession(auto_decompress=False) as raw:
+            gz = await raw.get(req.base_url + "api/plan/rail",
+                               headers={"Accept-Encoding": "gzip"})
+            assert gz.status == 200
+            assert gz.headers.get("Content-Encoding") == "gzip"
+            gz_body = await gz.read()
+
+            # An explicit `identity`: aiohttp's default Accept-Encoding asks
+            # for gzip, so a plain GET would be compressed too.
+            plain = await raw.get(req.base_url + "api/plan/rail",
+                                  headers={"Accept-Encoding": "identity"})
+            assert plain.status == 200
+            assert plain.headers.get("Content-Encoding") in (None, "identity")
+            plain_body = await plain.read()
+
+        assert gz_body != plain_body
+        gz_doc, plain_doc = json.loads(_gzip.decompress(gz_body)), json.loads(plain_body)
+        assert gz_doc == plain_doc
+        assert gz_doc["sessions"]["s1"]["title"] == "Ship X"
+    run(tmp_path, scenario)

@@ -1526,9 +1526,12 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if not nerr:
             out["nudges"] = nudges or {}
         # 1.5 MB on the live daemon, encoded on a cache miss: off the loop, in
-        # the bytes ``web.json_response`` wrote (claunch-ay0vd).
+        # the bytes ``web.json_response`` wrote (claunch-ay0vd). Compressed when
+        # the client accepts it (claunch-d5yp4.1): this answer rode the relay
+        # uplink raw on every dashboard tick, and gzip takes it to a fraction
+        # of that. The body is the same bytes once the client decodes it.
         from .api import json_response_offloop
-        return await json_response_offloop(out, dumps=json.dumps, compress=False)
+        return await json_response_offloop(out, dumps=json.dumps, compress=True)
 
     async def h_history(request):
         q = request.query
