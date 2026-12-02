@@ -637,6 +637,63 @@ def test_the_integration_worktree_must_hold_the_branch(repo):
         _integrate(milestone_board(), repo, _py("pass"))
 
 
+def test_a_merge_conflict_is_a_candidate_failure_a_person_deferred_at_the_limit(repo):
+    """The issue's evidence criterion: a conflict that blocks the automatic
+    merge sends the scope to the repeat-failure rule. The conflict is the same
+    counter as a failing candidate test (``kind=candidate``), and the third one
+    defers the scope -- the ref and the scope's status stay as they were."""
+    # The integration branch and the worker both rewrite the same line.
+    (repo["wt"] / "a.txt").write_text("integration\n", encoding="utf-8")
+    git(repo["wt"], "commit", "-q", "-am", "integration rewrites a.txt")
+    git(repo["main"], "checkout", "-q", "worker")
+    (repo["main"] / "a.txt").write_text("worker\n", encoding="utf-8")
+    git(repo["main"], "add", "a.txt")
+    git(repo["main"], "commit", "-q", "-m", "worker rewrites a.txt")
+    repo["worker"] = git(repo["main"], "rev-parse", "HEAD")
+    git(repo["main"], "checkout", "-q", "master")
+
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    first = _integrate(b, repo, _py("pass"))
+    assert first["result"] == "failed" and first["stage"] == "merge"
+    assert first["kind"] == "candidate" and first["counted"] == 1
+    assert first["deferred"] is False
+    assert git(repo["wt"], "rev-parse", "refs/heads/milestone/shelter-M1") == head
+    assert b.rows["s1"]["status"] == "open"
+
+    _integrate(b, repo, _py("pass"))
+    third = _integrate(b, repo, _py("pass"))
+    assert third["counted"] == 3 and third["deferred"] is True
+    assert b.rows["s1"]["status"] == "deferred"
+    assert b.rows["s1"]["comments"][-1].startswith("DEFERRED: 3 failure(s)")
+    assert b.rows["s1"]["comments"][1].startswith(f"MERGE CANDIDATE FAILED: @ {head[:12]}")
+    assert git(repo["wt"], "rev-parse", "refs/heads/milestone/shelter-M1") == head
+    assert not any(c[0] == "close" for c in b.calls)
+
+
+def test_a_head_moved_during_the_test_merges_nothing_and_says_run_again(repo):
+    """The HEAD-stays-put contract beside the candidate test: a scope that
+    lands while the candidate runs does not get overwritten. The integration
+    ref is left where it was and the result says the run is stale."""
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    # The test command itself commits in the integration worktree, so HEAD
+    # moves between reading it and the fast-forward.
+    mover = _py(f"import subprocess, sys; subprocess.run(['git', '-C', {str(repo['wt'])!r}, "
+                "'-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', "
+                "'--allow-empty', '-m', 'moved'], check=True)")
+    out = _integrate(b, repo, mover)
+    assert out["result"] == "stale" and out["candidate"] and out["head"] == head
+    # The test command's own commit is the only thing on the ref: integrate
+    # did not fast-forward it to the merge candidate.
+    tip = git(repo["wt"], "rev-parse", "refs/heads/milestone/shelter-M1")
+    assert tip != out["candidate"] and tip != head
+    assert b.rows["s1"]["status"] == "open"
+    assert not any(c[0] == "close" for c in b.calls)
+
+
 def test_ensure_worktree_reuses_and_refuses_another_branch(repo, tmp_path):
     planner = {**PLANNER, "repo": str(repo["main"])}
     again = milestone.ensure_worktree(planner, str(repo["wt"]))
