@@ -4599,6 +4599,59 @@ def test_the_queues_view_carries_the_dot_readings_on_drawn_lanes(repo):
     asyncio.run(run())
 
 
+def test_the_queues_view_reads_the_dot_readings_off_the_event_loop(repo):
+    """``activity_for`` reads each drawn lane's transcript -- on the live
+    daemon that read was 46% of a 3.5 s stall's samples (claunch-0ephi.22).
+    Every lane's call is made in one worker thread, in order, and a lane
+    whose reader fails loses only its own dot."""
+    import threading
+
+    br = FakeBr()
+    br.add(id="a", assignee="s1", status="open")
+    br.add(id="b", assignee="s2", status="open")
+    br.add(id="c", assignee="s3", status="open")
+    board = _board(br, repo)
+    seen: list = []
+
+    def activity(s):
+        seen.append((s.sdef.name, threading.get_ident()))
+        time.sleep(0.1)  # the transcript read the live daemon paid for
+        if s.sdef.name == "s2":
+            raise OSError("no transcript")
+        return {"moved_rows": 1, "tool_calls": 2}
+
+    async def run():
+        loop_thread = threading.get_ident()
+        ticks = 0
+        stop = asyncio.Event()
+
+        async def ticker():
+            nonlocal ticks
+            while not stop.is_set():
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        tick = asyncio.create_task(ticker())
+        sessions = [_Sess(_sdef(n, repo), status="busy") for n in ("s1", "s2", "s3")]
+        view = await board.queues_view(sessions, extra_roots=[str(repo)],
+                                       activity_for=activity)
+        stop.set()
+        await tick
+        return view, loop_thread, ticks
+
+    view, loop_thread, ticks = asyncio.run(run())
+    lanes = {l["session"]: l for l in view["boards"][0]["lanes"]}
+    assert lanes["s1"]["tool_calls"] == 2
+    # the failing reader costs that lane its dot, not the page
+    assert "tool_calls" not in lanes["s2"]
+    assert lanes["s3"]["tool_calls"] == 2
+    assert [n for n, _ in seen] == ["s1", "s2", "s3"]
+    threads = {t for _, t in seen}
+    assert len(threads) == 1 and loop_thread not in threads
+    # 0.3 s of reads; on the loop the ticker would not have moved at all
+    assert ticks >= 10, ticks
+
+
 def test_the_queues_route_reads_the_dot_readings_off_the_session(monkeypatch):
     """The route's reader takes the four readings the rail's dot is graded
     by straight off the session -- not through ``ctxsize.attach``, which

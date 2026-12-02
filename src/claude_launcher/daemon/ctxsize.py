@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from datetime import datetime
@@ -96,10 +97,30 @@ _reads: Dict[str, Tuple[float, int, Optional[dict]]] = {}
 #: p25 3, p75 15, p90 22. A shorter window reads zero between two slow tools.
 TOOL_WINDOW = 300.0
 
-#: path -> (mtime, size, tool-call times). Same identity rule as ``_reads``;
-#: the times are kept rather than a count because the count depends on the
-#: moment it is asked, and an unchanged file must not cost a re-read.
-_tool_reads: Dict[str, Tuple[float, int, List[float]]] = {}
+#: path -> the tool-call times read from it and where the read stopped. The
+#: times are kept rather than a count because the count depends on the moment
+#: it is asked, and the file's identity is what would change the answer, so an
+#: unchanged file costs one stat and nothing else (claunch-0ephi.22: a session
+#: that kept writing had its whole tail re-read -- up to ``MAX_TAIL`` bytes,
+#: every line decoded -- on every poll; now only the appended bytes are).
+class _ToolRead:
+    __slots__ = ("ident", "sig", "offset", "times")
+
+    def __init__(self, ident: Tuple[int, int], sig: Tuple[int, int],
+                 offset: int, times: List[float]) -> None:
+        self.ident = ident      # (st_dev, st_ino): a replaced file is re-read
+        self.sig = sig          # (st_mtime_ns, st_size): unchanged -> the cache
+        self.offset = offset    # bytes read so far, ending on a whole line
+        self.times = times      # kept list; readers must not change it
+
+
+_tool_reads: Dict[str, _ToolRead] = {}
+
+#: Serializes the cache and the file reads behind it. Two callers already
+#: share this cache across threads (the rail's worker and the queues worker),
+#: and a lost update there would count a line twice: the second reader would
+#: extend from an offset the first one had already consumed.
+_tool_reads_lock = threading.Lock()
 
 #: (harness, profile, conversation, cwd) -> (path or None, lookup time).
 _located: Dict[Tuple[str, str, str, str], Tuple[Optional[Path], float]] = {}
@@ -594,43 +615,8 @@ def read_tool_times(path: Path, since: float) -> Optional[List[float]]:
     older than ``since`` shows the window is covered or ``MAX_TAIL`` is
     spent. ``None`` when the file cannot be read.
     """
-    try:
-        size = path.stat().st_size
-    except OSError:
-        return None
-    window = FIRST_CHUNK
-    while True:
-        try:
-            with path.open("rb") as fh:
-                fh.seek(max(0, size - window))
-                blob = fh.read()
-        except OSError:
-            return None
-        lines = blob.decode("utf-8", errors="replace").splitlines()
-        if size > window and lines:
-            lines = lines[1:]          # the read began mid-line
-        times: List[float] = []
-        covered = False
-        for line in reversed(lines):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(entry, dict):
-                continue
-            at = _entry_time(entry)
-            if at is None:
-                continue
-            if at < since:
-                covered = True
-                break
-            times.extend([at] * tool_calls_in(entry))
-        if covered or window >= size or window >= MAX_TAIL:
-            return times
-        window = min(window * 4, MAX_TAIL)
+    state = _tool_read_tail(path, since)
+    return None if state is None else state.times
 
 
 def tool_calls_for_session(sdef, now: Optional[float] = None) -> Optional[int]:
@@ -649,23 +635,136 @@ def tool_calls_for_session(sdef, now: Optional[float] = None) -> Optional[int]:
 def tool_times_for_session(sdef) -> Optional[List[float]]:
     """The tool-call times :func:`tool_calls_for_session` counts, or ``None``
     when there is no transcript to read. The list is the cache's own: read it,
-    do not change it."""
+    do not change it.
+
+    A transcript that only grew is read from where the last read stopped, so
+    a session that keeps writing costs the appended lines, not the tail again
+    (claunch-0ephi.22). A file that shrank, was replaced, or changed without
+    growing is read from the tail as before.
+    """
     path = transcript_of(sdef)
     if path is None:
         return None
     try:
-        stat = path.stat()
+        st = path.stat()
     except OSError:
         return None
     key = str(path)
-    cached = _tool_reads.get(key)
-    if cached is not None and cached[0] == stat.st_mtime and cached[1] == stat.st_size:
-        return cached[2]
-    read = read_tool_times(path, stat.st_mtime - TOOL_WINDOW)
-    if read is None:
+    ident = (st.st_dev, st.st_ino)
+    sig = (st.st_mtime_ns, st.st_size)
+    since = st.st_mtime - TOOL_WINDOW
+    with _tool_reads_lock:
+        cached = _tool_reads.get(key)
+        if cached is not None and cached.ident == ident and cached.sig == sig:
+            return cached.times
+        state = None
+        if (cached is not None and cached.ident == ident
+                and st.st_size > cached.offset):
+            state = _tool_read_appended(path, cached, st, since)
+        if state is None:
+            state = _tool_read_tail(path, since)
+        if state is None:
+            return None
+        _tool_reads[key] = state
+        return state.times
+
+
+def _tool_times_in(blob: bytes, since: float, *,
+                   skip_first: bool) -> Tuple[List[float], bool]:
+    """Tool-call times in ``blob`` at or after ``since``, newest line first.
+
+    ``skip_first`` drops the leading line: the read began mid-line. The second
+    value says a line older than ``since`` was seen, so the window is covered
+    and the caller need not widen. A trailing line that is not JSON yet (the
+    harness in the middle of a write) is skipped like any unreadable line.
+    """
+    parts = blob.split(b"\n")
+    if skip_first and parts:
+        parts = parts[1:]
+    times: List[float] = []
+    covered = False
+    for raw in reversed(parts):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        at = _entry_time(entry)
+        if at is None:
+            continue
+        if at < since:
+            covered = True
+            break
+        times.extend([at] * tool_calls_in(entry))
+    return times, covered
+
+
+def _consumed(blob: bytes, start: int) -> int:
+    """The byte just past the last whole line of ``blob`` (which began at
+    ``start``). A final line with no newline is only consumed when it already
+    parses as JSON; otherwise it is left for the read after the write ends,
+    so half a line is never counted as a whole one."""
+    if not blob:
+        return start
+    cut = blob.rfind(b"\n")
+    if cut + 1 == len(blob):
+        return start + cut + 1
+    tail = blob[cut + 1:].strip()
+    if tail:
+        try:
+            if isinstance(json.loads(tail), dict):
+                return start + len(blob)
+        except ValueError:
+            pass
+    return start + cut + 1 if cut >= 0 else start
+
+
+def _tool_read_tail(path: Path, since: float) -> Optional[_ToolRead]:
+    """Read the tail of ``path`` back to ``since`` (widening to ``MAX_TAIL``),
+    and remember where the read stopped so an append can resume there."""
+    try:
+        st = path.stat()
+    except OSError:
         return None
-    _tool_reads[key] = (stat.st_mtime, stat.st_size, read)
-    return read
+    size = st.st_size
+    window = FIRST_CHUNK
+    while True:
+        start = max(0, size - window)
+        try:
+            with path.open("rb") as fh:
+                fh.seek(start)
+                blob = fh.read(size - start)
+        except OSError:
+            return None
+        times, covered = _tool_times_in(blob, since, skip_first=start > 0)
+        if covered or window >= size or window >= MAX_TAIL:
+            return _ToolRead((st.st_dev, st.st_ino), (st.st_mtime_ns, size),
+                             _consumed(blob, start), times)
+        window = min(window * 4, MAX_TAIL)
+
+
+def _tool_read_appended(path: Path, state: _ToolRead, st: os.stat_result,
+                        since: float) -> Optional[_ToolRead]:
+    """Parse only the bytes appended since ``state`` read the file."""
+    start = state.offset
+    size = st.st_size
+    if start < 0 or start > size:
+        return None
+    try:
+        with path.open("rb") as fh:
+            fh.seek(start)
+            blob = fh.read(size - start)
+    except OSError:
+        return None
+    fresh, _ = _tool_times_in(blob, since, skip_first=False)
+    kept = [t for t in state.times if t >= since]
+    kept.extend(fresh)
+    return _ToolRead(state.ident, (st.st_mtime_ns, size),
+                     _consumed(blob, start), kept)
 
 
 def count_tool_calls(times: Optional[List[float]],

@@ -1111,6 +1111,27 @@ def _cflow_summaries(
     return out
 
 
+def _lane_activities(
+    activity_for: Callable[[Any], dict],
+    sessions: Sequence[Any],
+) -> List[Optional[dict]]:
+    """``activity_for(session)`` for each drawn lane, in order -- run in a
+    worker thread by :meth:`Board.queues_view`. The readings read each
+    session's transcript (up to ``ctxsize.MAX_TAIL`` bytes, every line
+    decoded); on the loop they were 46% of a 3.5 s stall's samples
+    (claunch-0ephi.22). A lane whose reader fails loses its dot (``None``),
+    not the page."""
+    out: List[Optional[dict]] = []
+    for session in sessions:
+        try:
+            out.append(activity_for(session))
+        except Exception as exc:  # a dot is not worth the page
+            name = getattr(getattr(session, "sdef", None), "name", None)
+            log.debug("beads: no activity for %r: %s", name, exc)
+            out.append(None)
+    return out
+
+
 class LaneIndex:
     """:func:`queue_of`, :func:`created_of` and :func:`done_count` for every
     session of one board, from a single pass over its listing.
@@ -5829,6 +5850,11 @@ class Board:
         # (lane, session, cwd) for every lane whose head shows a run summary,
         # filled in below in one worker thread after every board is drawn.
         wanted: List[Tuple[dict, str, str]] = []
+        # (lane, session) for every drawn lane whose dot is graded: the
+        # readings read the transcript, so they are taken in one worker
+        # thread as well (claunch-0ephi.22 -- on the loop they were 46% of a
+        # 3.5 s stall's samples).
+        activity_wanted: List[Tuple[dict, Any]] = []
         for root in order:
             entry: dict = {
                 **self.board_head(root),
@@ -5881,10 +5907,8 @@ class Board:
                     lane.update(folded=True, count=len(queue), issues=[], created=[])
                 elif s is not None and activity_for is not None:
                     # Only for a head that is drawn: a folded lane has none.
-                    try:
-                        lane.update(activity_for(s))
-                    except Exception as exc:  # a dot is not worth the page
-                        log.debug("beads: no activity for %r: %s", name, exc)
+                    # Read after every board is drawn, in a worker thread.
+                    activity_wanted.append((lane, s))
                 entry["lanes"].append(lane)
             pool = [r for r in active if not r.get("assignee")]
             pool.sort(key=_queue_rank)
@@ -5894,6 +5918,13 @@ class Board:
             else:
                 entry["unassigned"] = preview_rows(pool)
             result["boards"].append(entry)
+        if activity_wanted and activity_for is not None:
+            readings = await asyncio.to_thread(
+                _lane_activities, activity_for, [s for _, s in activity_wanted],
+            )
+            for (lane, _session), reading in zip(activity_wanted, readings):
+                if reading is not None:
+                    lane.update(reading)
         if wanted and cflow_for is not None:
             found = await asyncio.to_thread(
                 _cflow_summaries, cflow_for, [(n, c) for _, n, c in wanted],

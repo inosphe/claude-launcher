@@ -1245,3 +1245,63 @@ def test_attach_carries_tool_calls_only_when_known(home, tmp_path):
     assert ctxsize.attach(Fake(sdef))["tool_calls"] == 2
     bare = SessionDef(name="s2", harness="claude", cwd=str(tmp_path), conversation_id=None)
     assert "tool_calls" not in ctxsize.attach(Fake(bare))
+
+
+def test_an_append_is_read_from_where_the_last_read_stopped(home, tmp_path, monkeypatch):
+    """A transcript that only grew costs the appended lines, not the tail
+    again (claunch-0ephi.22): a session that keeps writing used to have up to
+    ``MAX_TAIL`` bytes decoded on every poll."""
+    now = time.time()
+    sdef = _claude_session(tmp_path, claude_tools(2, now - 120))
+    assert ctxsize.tool_calls_for_session(sdef, now=now) == 2
+    path = ctxsize.transcript_of(sdef)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(claude_tools(1, now - 10) + "\n")
+    tail_reads = []
+    real = ctxsize._tool_read_tail
+    monkeypatch.setattr(
+        ctxsize, "_tool_read_tail",
+        lambda *a, **k: tail_reads.append(a) or real(*a, **k),
+    )
+    assert ctxsize.tool_calls_for_session(sdef, now=now) == 3
+    assert tail_reads == []  # the grown file was not read from the tail
+
+
+def test_a_rewritten_transcript_is_read_from_the_tail_again(home, tmp_path):
+    """A file that shrank (a rewrite) must not be extended from an offset
+    past its end: it is read from the tail, as before."""
+    now = time.time()
+    sdef = _claude_session(tmp_path, claude_tools(4, now - 100))
+    assert ctxsize.tool_calls_for_session(sdef, now=now) == 4
+    path = ctxsize.transcript_of(sdef)
+    path.write_text(claude_tools(1, now - 5) + "\n", encoding="utf-8")
+    assert ctxsize.tool_calls_for_session(sdef, now=now) == 1
+
+
+def test_half_written_line_is_counted_once_it_is_whole(home, tmp_path):
+    """The read stops at the last whole line: a line still being written is
+    not a call yet, and is counted when the write ends."""
+    now = time.time()
+    sdef = _claude_session(tmp_path, claude_tools(1, now - 50))
+    assert ctxsize.tool_calls_for_session(sdef, now=now) == 1
+    path = ctxsize.transcript_of(sdef)
+    line = claude_tools(1, now - 5)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(line[: len(line) // 2])
+    assert ctxsize.tool_calls_for_session(sdef, now=now) == 1
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(line[len(line) // 2:] + "\n")
+    assert ctxsize.tool_calls_for_session(sdef, now=now) == 2
+
+
+def test_an_unchanged_transcript_is_not_read_again(home, tmp_path, monkeypatch):
+    now = time.time()
+    sdef = _claude_session(tmp_path, claude_tools(2, now - 60))
+    assert ctxsize.tool_calls_for_session(sdef, now=now) == 2
+
+    def boom(*args, **kwargs):
+        raise AssertionError("an unchanged transcript was read again")
+
+    monkeypatch.setattr(ctxsize, "_tool_read_tail", boom)
+    monkeypatch.setattr(ctxsize, "_tool_read_appended", boom)
+    assert ctxsize.tool_calls_for_session(sdef, now=now) == 2
