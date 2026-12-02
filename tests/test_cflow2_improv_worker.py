@@ -268,7 +268,7 @@ def _coding_item(tmp_path, monkeypatch, approval, measure="preview"):
     doc["body"] = [{"call": "item"}, {"call": "item"}]
     doc.pop("spec", None)
     _fixed_measure(doc, measure)
-    for name in ("work", "test-skipped", "commit"):
+    for name in ("work", "test-skipped", "test-skipped-user", "commit"):
         doc["nodes"][name] = {"prompt": name}
     chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
                                   resolve_include=layers.resolver())
@@ -883,7 +883,7 @@ def _routing_item(tmp_path, monkeypatch, values, data=None, items=1, stub_target
     doc["body"] = [{"call": "item"}] * items
     doc.pop("spec", None)
     _fixed_measure(doc, measure)
-    for name in ("work", "test-skipped", "commit", "review"):
+    for name in ("work", "test-skipped", "test-skipped-user", "commit", "review"):
         doc["nodes"][name] = {"prompt": name}
     if stub_targeted:
         doc["nodes"]["targeted-test"] = {"prompt": "measure",
@@ -5753,11 +5753,14 @@ def test_test_continued_records_the_pointer_named_done_path():
     assert push["push"]["item"]["done"] == "$result['test-continued'].value.done"
 
 
-def test_a_header_bar_skip_goes_to_the_pending_queue_as_skipped(tmp_path, monkeypatch):
-    """The path a person's skip takes (claunch-fnu6g.9): the run exits 0 with
-    ``human_verdict`` in its receipt, targeted-test reports ``skipped`` with no
-    numbers (not zeroed), the loop ends there -- no re-measure -- and the race's
-    branch sends the item to test-continued, which puts it on pending_tests."""
+def test_a_header_bar_skip_records_the_marker_and_goes_on_to_commit(tmp_path, monkeypatch):
+    """The path a person's skip takes (claunch-fnu6g.9, claunch-az237.33): the
+    run exits 0 with ``human_verdict`` in its receipt, targeted-test reports
+    ``skipped`` with no numbers (not zeroed), the loop ends there -- no
+    re-measure -- and the branch after the join sends the round to
+    test-skipped-user. That node records the round-level marker and the round
+    commits and lands; nothing goes on pending_tests, because the skipped run
+    already ended and the queue is for results that arrive later."""
     from claude_launcher.cflow2 import runtime
 
     st, kw = _to_review(tmp_path, monkeypatch)
@@ -5770,32 +5773,30 @@ def test_a_header_bar_skip_goes_to_the_pending_queue_as_skipped(tmp_path, monkey
                          "tried": _MEASURED["tried"], "human_verdict": verdict,
                          "skipped": True, "skip_reason": "slow",
                          "skipped_by": "user (web)", "done": done, "pid": 4242}, **kw)
-    # the loop ended on the skip report itself: no second launch, no review
-    assert [t["label"] for t in st["tasks"]] == ["test-continued"]
+    # the loop ended on the skip report itself: no second launch, no review,
+    # and the round queues nothing for the round boundary to collect
+    assert _active_labels(st) == ["test-skipped-user"], st["tasks"]
     assert _continue_gates(st) == []
     value = st["result"]["targeted-test"]["value"]
     assert value["skipped"] is True
     # no numbers at all -- null, never zero (0 would read as a green run)
     assert value.get("failed") is None and value.get("new_failed") is None, value
     assert value.get("passed") is None, value
-    st = runtime.report(_one(st, "test-continued"), "ok",
-                        {"branch": "s1-x", "base": "master", "done": done, "pid": 4242,
-                         "reason": "slow", "issue": "claunch-x", "open": True}, **kw)
-    assert [t["label"] for t in st["tasks"]] == ["commit"]
+    st = runtime.report(_one(st, "test-skipped-user"), "ok",
+                        {"reason": "slow", "files": ["a.css"], "tip": "abc",
+                         "receipt": _MEASURED["receipt"]}, **kw)
+    assert _active_labels(st) == ["commit"], st["tasks"]
     view = runtime.collection_view(cwd=kw["cwd"], scope=kw["scope"])
-    [rec] = view["collections"]["pending_tests"]["items"]
-    assert (rec["branch"], rec["status"], rec["done"], rec["reason"]) == \
-        ("s1-x", "running", done, "slow")
-    # a skip measured nothing: the row carries no measurement kind (the skip
-    # route calls pending-measure with skip=true; claunch-dkoie)
-    assert rec.get("measure") is None and rec.get("target_tip") is None, rec
+    pending = (view["collections"].get("pending_tests") or {}).get("items")
+    assert pending in (None, []), pending
 
 
-def test_the_skip_report_ends_the_loop_and_names_the_pending_route():
-    """Static shape (claunch-fnu6g.9): the loop's until ends on ``skipped``
-    before the failure counts, targeted-test declares the skip fields (with the
-    numbers optional -- a skip measured nothing), and the try's branch after
-    the race sends it to test-continued rather than to commit."""
+def test_the_skip_report_ends_the_loop_and_names_the_skip_record_route():
+    """Static shape (claunch-fnu6g.9, claunch-az237.33): the loop's until ends
+    on ``skipped`` before the failure counts, targeted-test declares the skip
+    fields (with the numbers optional -- a skip measured nothing), and the
+    cond after the loop sends it to test-skipped-user rather than the pending
+    queue."""
     from claude_launcher.cflow2 import runtime  # noqa: F401 - the chart compiles
 
     doc = _tracked_yaml(V2)
@@ -5813,8 +5814,8 @@ def test_the_skip_report_ends_the_loop_and_names_the_pending_route():
     assert loop.get("mode") == "until", loop.props
     until = (loop.get("guard") or "").replace(" ", "")
     assert until.startswith("$data.tests_run.skipped==trueor"), until
-    # the cond after the loop inside the same try: a skip goes to the pending
-    # queue (pending-measure then test-continued), never straight to commit
+    # the cond after the loop inside the same try: a skip goes to the skip
+    # record node (test-skipped-user), never to the pending queue
     [after] = [n for n in chart.nodes.values()
                if n.parent == loop.parent and n.type == "cond"
                and any(b.get("guard") and "skipped" in b["guard"]
@@ -5823,13 +5824,58 @@ def test_the_skip_report_ends_the_loop_and_names_the_pending_route():
     assert "skipped" in taken["guard"], taken["guard"]
     seq = chart.node(taken["child"])
     children = seq.props.get("children") or []
-    assert any(c.endswith("test-continued") for c in children), children
-    # the skip route pins measure empty through pending-measure: the call
-    # carries skip=true and the procedure's first branch returns null.
-    [measure] = [chart.node(c) for c in children
-                 if chart.node(c).type == "scope"
-                 and chart.node(c).get("proc") == "pending-measure"]
-    assert measure.get("with_") == {"skip": {"lit": True}}, measure.get("with_")
+    assert any(c.endswith("test-skipped-user") for c in children), children
+    assert not any("test-continued" in c for c in children), children
+
+
+def test_the_user_skip_record_carries_the_files_and_the_landing_request_path():
+    """Completion criteria 1 and 2 (claunch-az237.33): the new node records the
+    marker at the pre-commit HEAD with the changed files and the receipt, says
+    the round goes on to a normal landing request, and does not queue the run
+    on pending_tests. test-continued keeps only defer and keep-continue, and
+    pending-measure lost its skip parameter."""
+    doc = _tracked_yaml(V2)
+    node = doc["nodes"]["test-skipped-user"]
+    prompt = " ".join(node["prompt"].split())
+    assert "TESTS SKIPPED @ <HEAD>: user — " in prompt
+    assert "receipt: <영수증 경로> — files: <바뀐 파일" in prompt
+    assert "tests: skipped (TESTS SKIPPED @ <해시>)" in prompt
+    assert "pending_tests" in prompt and "올리지 않는다" in prompt
+    assert "board.write" in node["effects"]
+
+    continued = " ".join(doc["nodes"]["test-continued"]["prompt"].split())
+    # the header-bar skip path and its `skip — ` prefix rule are gone
+    assert "skip — " not in continued
+    assert "**skip 길만 예외다**" not in continued
+    assert "헤더바에서 그 실행을" in continued and "test-skipped-user" in continued
+    assert "skip: true" not in continued
+
+    measure = doc["procedures"]["pending-measure"]
+    assert "skip" not in (measure.get("params") or {})
+    assert len(measure["body"]) == 1 and "return" in measure["body"][0]
+
+
+def test_a_user_skip_marker_is_valid_evidence_for_landing_and_rebase():
+    """Completion criterion 3 (claunch-az237.33): the landing decision's check
+    2, the rebase skip clause and integration-validation's skip clause all name
+    a person's skip (``user — ``) as valid evidence, so a skipped round is not
+    re-measured after landing is requested or a restack runs."""
+    doc = _tracked_yaml(V2)
+    [landing] = [step for step in doc["procedures"]["land"]["body"]
+                 if isinstance(step, dict) and step.get("id") == "landing"]
+    landing_prompt = " ".join(landing["choose"]["prompt"].split())
+    assert "사람의 헤더바 skip" in landing_prompt
+    assert "마커의 사유가 `user — `로 시작하면" in landing_prompt
+    assert "셀프 게이트 셋으로 대조하지 않는다" in landing_prompt
+
+    rebase = " ".join(doc["nodes"]["rebase"]["prompt"].split())
+    assert "사람이 표적 실행 중 헤더바에서" in rebase
+    assert "`user — `" in rebase
+    assert "다시 재지 않는다" in rebase
+
+    validation = " ".join(doc["nodes"]["integration-validation"]["prompt"].split())
+    assert "사람이 표적 실행 중 헤더바에서" in validation
+    assert "`user — `" in validation
 
 
 def test_a_skipped_pending_item_is_settled_and_the_watch_leaves_it_alone():
@@ -5877,10 +5923,15 @@ def test_pending_collect_judges_a_skip_receipt_as_skipped_not_green():
     assert "skipped" in doc["nodes"]["pending-collect"]["returns"]["ok"]
     assert "skipped" in " ".join(doc["nodes"]["pending-collect"]["done_when"].split())
 
-    # the round's own land leaves the skip fact on the board beside TESTS PENDING
+    # the round's own land leaves `TESTS PENDING` on the board; `TESTS SKIPPED`
+    # is written by pending-collect when the receipt says the person skipped
     mark = " ".join(doc["nodes"]["tests-pending-mark"]["prompt"].split())
-    assert "skip — " in mark and "TESTS SKIPPED @ <tip>" in mark
-    assert "skip — " in " ".join(doc["nodes"]["test-continued"]["prompt"].split())
+    assert "TESTS PENDING @ <tip>" in mark and "TESTS SKIPPED" in mark
+    # the header-bar skip no longer rides test-continued's `skip — ` prefix
+    # (claunch-az237.33: it goes to test-skipped-user instead)
+    assert "skip — " not in " ".join(
+        doc["nodes"]["test-continued"]["prompt"].split())
+    assert "skip — " not in flat
 
     # the reset_at warning sits beside the declaration (parent condition 1)
     head = V2.read_text(encoding="utf-8").split("  pending_tests:", 1)[0][-3000:]
@@ -5915,11 +5966,11 @@ def test_a_skip_report_does_not_break_the_delegate_rework_guard():
     assert expr.evaluate(guard, env(failed=3, new_failed=3)) is True
 
 
-def test_a_skip_on_delegated_work_still_reaches_the_pending_route(tmp_path, monkeypatch):
+def test_a_skip_on_delegated_work_still_reaches_the_skip_record(tmp_path, monkeypatch):
     """The same finding driven through the real chart: a delegate round
     (session_routing on, route.mode delegate) whose targeted run the person
-    skipped ends the loop and hands the item to test-continued instead of
-    failing at the rework guard (claunch-fnu6g.9)."""
+    skipped ends the loop and hands the round to test-skipped-user instead of
+    failing at the rework guard (claunch-fnu6g.9, claunch-az237.33)."""
     from claude_launcher.cflow2 import runtime
 
     st, kw = _routing_item(tmp_path, monkeypatch, {"session_routing": True},
@@ -5939,7 +5990,7 @@ def test_a_skip_on_delegated_work_still_reaches_the_pending_route(tmp_path, monk
                          "skipped": True, "skip_reason": "slow",
                          "skipped_by": "user (web)",
                          "done": "/s/targeted-launch.exit", "pid": 4242}, **kw)
-    assert [t["label"] for t in st["tasks"]] == ["test-continued"], st["tasks"]
+    assert _active_labels(st) == ["test-skipped-user"], st["tasks"]
     assert _continue_gates(st) == []
     value = st["result"]["targeted-test"]["value"]
     assert value["skipped"] is True and value.get("failed") is None
@@ -6430,38 +6481,33 @@ def test_the_two_procedures_probe_different_pointers():
         assert ".exit" not in probe and ".pid" not in probe, probe
 
 
-def test_pending_measure_copies_the_entry_value_or_blanks_the_skip():
-    """Completion criteria 2·4: the queue row's measure comes from the entry
-    calculation -- not from the agent's report -- and a skip leaves it empty
-    (a skip measured nothing)."""
+def test_pending_measure_copies_the_entry_value():
+    """Completion criteria 2·4 (claunch-dkoie, claunch-az237.33): the queue
+    row's measure comes from the entry calculation -- not from the agent's
+    report. A skip measured nothing, and the header-bar skip no longer reaches
+    this queue, so the procedure returns one shape instead of branching on
+    ``skip``."""
     chart = _chart()
     scope_nodes = [n for n in chart.nodes.values()
                    if n.type == "scope" and n.get("proc") == "pending-measure"]
     assert scope_nodes
     for scope in scope_nodes:
-        [cond] = [n for n in chart.nodes.values()
-                  if n.type == "cond" and n.parent == scope.get("child")]
-        branches = cond.get("branches")
-        assert branches[0]["guard"] == "$params.skip == true"
-        blank = chart.node(branches[0]["child"])
-        assert blank.get("value") == {"measure": {"lit": None},
-                                      "target_tip": {"lit": None}}, blank.props
-        copied = chart.node(branches[1]["child"])
-        assert copied.get("value") == {
+        # neither call site passes a skip flag any more (defer and
+        # keep-continue only; the header-bar skip goes to test-skipped-user)
+        assert scope.get("with_") in (None, {}), scope.get("with_")
+        seq = chart.node(scope.get("child"))
+        [child_id] = seq.props["children"]
+        ret = chart.node(child_id)
+        assert ret.get("op") == "return", ret.props
+        assert ret.get("value") == {
             "measure": {"expr": "$data.tests_measure.measure"},
             "target_tip": {"expr": "$data.tests_measure.target_tip"},
-        }, copied.props
-    # the route that calls it carries the skip value: the skip path true,
-    # the defer/keep-continue paths false
-    calls = [n for n in chart.nodes.values()
-             if n.type == "scope" and n.get("proc") == "pending-measure"]
-    skips = sorted(bool(c.get("with_", {}).get("skip", {}).get("lit")) for c in calls)
-    assert skips == [False, False, True], skips
+        }, ret.props
     # the push reads data.pending_measure, not the report (the node is
-    # expanded once per call site: skip, keep-continue, defer)
+    # expanded once per call site: keep-continue and defer)
     pushes = [step for n in chart.nodes.values() if n.label == "test-continued"
               for step in n.props.get("do") or [] if step.get("op") == "push"]
-    assert len(pushes) == 3, len(pushes)
+    assert len(pushes) == 2, len(pushes)
     for push in pushes:
         assert push["item"]["measure"] == "$data.pending_measure.measure"
         assert push["item"]["target_tip"] == "$data.pending_measure.target_tip"

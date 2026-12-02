@@ -665,9 +665,12 @@ collections:
     key: branch
     # measure: 이 항목이 어느 측정인가 — preview(착지 트리 tools/preview_land.py) 또는
     # targeted(자기 트리 tools/changed_tests.py). tests-measure가 진입에서 정하고
-    # test-continued가 push 시점에 적는다(claunch-dkoie). 측정이 없는 skip 항목은
-    # 이 값을 비운다 — 측정 종류와 결과를 한 값에 접지 않는다. target_tip은 preview가
-    # 병합한 대상의 tip이며, 회차 경계가 영수증의 base와 대조해 신선도를 판정한다.
+    # test-continued가 push 시점에 적는다(claunch-dkoie). 표적 실행 중 사람이 skip한
+    # 회차는 이 대기열에 오르지 않는다 — 그 회차는 착지 요청으로 간다(claunch-az237.33).
+    # defer·keep-continue로 올린 실행을 나중에 사람이 skip하면 pending-collect가 status
+    # skipped로 옮기지만, measure는 그 실행의 값 그대로다(측정 종류와 판정을 한 값에
+    # 접지 않는다). target_tip은 preview가 병합한 대상의 tip이며, 회차 경계가 영수증의
+    # base와 대조해 신선도를 판정한다.
     # 옛 항목(이 값이 없는 항목)은 영수증 경로로 판정한다(pending_verdict의 unknown 갈래).
     item: {branch: str, base: str, done: str, issue: "str?", tip: "str?", pid: "int?",
            reason: "str?", receipt: "str?", pr_url: "str?", fix: "str?", covers: "list?",
@@ -2773,18 +2776,13 @@ nodes:
          없이 진행하고 사유를 보고에 적는다.
       3. 주 이슈(배치면 실린 이슈마다)에 마커를 남긴다:
          `TESTS PENDING @ <tip>: user — <사람의 reason> — done <done 경로>`
-         (reason·done은 위 값). **reason이 `skip — `로 시작하면 그 줄에
-         `TESTS SKIPPED @ <tip>: user — <사유> — receipt: <영수증 경로>`를 함께
-         남기고**, draft PR 본문 첫 줄도 `TESTS SKIPPED — 착지 요청 전`으로 쓴다
-         (claunch-fnu6g.9) — 건너뛴 실행은 돌고 있지 않으므로 `PENDING`만
-         남기면 사람이 「아직 도는 측정」으로 읽는다. `SKIPPED` 줄의 꼬리는
-         다른 자리(targeted-test·pending-collect·test-policy 팩)와 같은
-         `— receipt: <경로>`다 — 영수증 경로는 대기열 항목의 receipt이고,
-         비었으면 `(unknown)`으로 적는다(s29-od 리뷰). `PENDING` 마커는 지우지
-         않는다: 회차 경계가 그 항목을 모아 `skipped`로 옮기는 자리다. 이 마커가 결과 대기의 정본 기록이다. 같은
+         (reason·done은 위 값). 이 마커가 결과 대기의 정본 기록이다. 같은
          tip에 `TESTS @ <tip>: ... green` 기록이 붙기 전에는 착지 결정의
          둘째 확인이 거짓이고, wrapup·settle-check는 이 이슈를 닫거나 정산된
-         것으로 읽지 않는다. 이슈 상태는 in_progress로 둔다.
+         것으로 읽지 않는다. 이슈 상태는 in_progress로 둔다. 실행이 나중에
+         사람의 헤더바 skip으로 끝나면 회차 경계 pending-collect가 영수증을
+         읽어 그 항목을 `skipped`로 옮기고 `TESTS SKIPPED` 줄을 남긴다 — 이
+         스텝은 그때를 미리 알 수 없으므로 `PENDING`만 쓴다.
       4. 상위에 fyi 한 줄을 보낸다: `TESTS PENDING <이슈> <브랜치> @ <tip> —
          결과 대기, 착지 요청 전`. 채널이 없으면 보내지 않는다.
       보고의 tip은 지금 HEAD, url은 draft PR url이다. `do:`가 그 둘을 대기열
@@ -3967,13 +3965,61 @@ nodes:
 
       이 작업은 test-decision의 skip(셀프 게이트)으로만 열린다. 표적 테스트가
       도는 동안 사람이 그 실행을 생략하는 길은 세션 헤더바·Window 페이지의
-      skip이고, 그 마커(`user — `로 시작하는 사유)는 targeted-test가 남긴다
-      (claunch-az237.8.1 — 런의 선택형 생략 문 test-skip-gate는 없어졌다).
+      skip이고, 그 마커(`user — `로 시작하는 사유)는 targeted-test가 남기며,
+      회차는 test-skipped-user가 생략 기록을 마무리한 뒤 커밋과 정상 착지
+      요청으로 간다(claunch-az237.33 — 런의 선택형 생략 문 test-skip-gate는
+      없어졌다).
     done_when: |
       표적 테스트 생략 선택의 reason, 생략 대상, 남은 검증 범위가 보고에
       기록되어 있고, 이슈에 `TESTS SKIPPED @ <해시>:` 코멘트가 있다.
     returns:
       ok: {reason: "str?", files: "list?", uncovered: "str?", marker: "str?"}
+    effects: [fs.read, board.write]
+
+  # 사람이 표적 테스트 실행 중에 세션 헤더바·Window 페이지에서 그 실행을 skip한
+  # 회차(claunch-az237.33). 이 회차는 측정이 없지만 착지 요청을 세운다: 생략
+  # 마커를 남기고 커밋 뒤 정상 land 경로로 간다. 예전에는 test-continued가 이
+  # 항목을 pending_tests에 올렸고, 회차 경계가 skipped로 정착시켜 어느 회차에서도
+  # 착지 요청에 실리지 않았다(gds6 PR #240이 draft로 멈춘 자리).
+  test-skipped-user:
+    title: 표적 테스트 생략 기록 (헤더바 skip)
+    prompt: |
+      사람이 표적 테스트 실행 중에 세션 헤더바(또는 Window 페이지)에서 그 실행을
+      skip했다. 측정이 없으므로 수치로 판정할 것이 없고, 재측정하지 않는다.
+      그래도 이 회차는 생략 기록을 보드에 남기고 커밋 뒤 **정상 착지 요청**으로
+      간다 — 결과 대기 대기열이나 draft PR에서 멈추지 않는다(claunch-az237.33).
+
+      ── 생략 마커: 뒤 단계가 읽는 자리 ──
+      커밋 전에 지금 HEAD와 이 회차가 바꾼 파일을 읽는다:
+      · `git rev-parse HEAD` — 그 해시가 마커의 `<HEAD>`다.
+      · `git diff --name-only $(git merge-base <통합 대상> HEAD)..HEAD` — 바뀐
+        파일 목록. 통합 대상은 intake가 정한 값이다(master, relation이 stacked면
+        부모의 스택 브랜치).
+      이 일감의 이슈에(배치 회차면 실린 이슈마다) 코멘트 하나를 남긴다:
+      `claunch beads comments add <id> "TESTS SKIPPED @ <HEAD>: user — <사유> —
+      receipt: <영수증 경로> — files: <바뀐 파일 목록>"`. 사유는 targeted-test
+      보고의 `skip_reason`(`${result['targeted-test'].value.skip_reason}`)이고
+      비었으면 `(none)`으로 적는다. 영수증 경로는 그 보고의 `receipt`다.
+      사유가 `user — `로 시작하는 것이 중요하다: 착지 결정(land의 확인 2)이 그
+      접두사를 사람의 판정으로 읽고, 셀프 게이트 셋으로 대조하지 않고 참으로
+      받는다(claunch-az237.8.1). 정렬(rebase)과 재측정(integration-validation)의
+      생략 절도 같은 마커를 근거로 삼는다. 그 두 절이 같은 트리를 다시 재는 길로
+      새지 않게 하는 것이 이 접두사다.
+      보고의 수치 칸은 비우지 않고 `tests: skipped (TESTS SKIPPED @ <해시>)`로
+      적는다. 「0/0 green」처럼 실행한 것으로 읽히는 값을 쓰지 않는다.
+
+      ── 하지 않는 것 ──
+      테스트를 다시 돌리지 않는다 — 사람이 이미 생략을 정했다. 결과 대기
+      대기열(pending_tests)에 올리지 않는다: 건너뛴 실행은 이미 끝났고, 대기열은
+      결과가 나중에 도착하는 실행(defer·keep-continue)의 자리다. 브랜치를
+      push하거나 draft PR을 열지도 않는다 — 커밋 뒤의 land가 착지 결정을 지나
+      착지 요청을 세운다.
+    done_when: |
+      커밋 전 HEAD 기준으로 이슈에 `TESTS SKIPPED @ <해시>: user — <사유> —
+      receipt: <경로> — files: <바뀐 파일>` 코멘트가 있고, 보고에 그 해시·사유·
+      영수증 경로·바뀐 파일과 `tests: skipped (TESTS SKIPPED @ <해시>)`가 있다.
+    returns:
+      ok: {reason: "str?", files: "list?", tip: "str?", receipt: "str?", marker: "str?"}
     effects: [fs.read, board.write]
 
   pending-stall-apply:
@@ -4027,10 +4073,10 @@ nodes:
         걷는다).
       · 사람이 건너뛰었다 (skipped, claunch-fnu6g.9): 영수증의 `ran`이 false이고
         `human_verdict.verdict`가 `skip`이면 측정이 없다 — 새 실패 수를 읽지
-        않고(값이 없으므로 0으로 접지 않는다) status skipped로 옮긴다. 영수증을
-        읽을 수 없는데 항목의 reason이 `skip — `로 시작하면(헤더바에서 건너뛴
-        사실을 test-continued가 남긴 표시) 같은 판정으로 가고 그 이유를 보고에
-        적는다 — green으로 접지 않는다. receipt에
+        않고(값이 없으므로 0으로 접지 않는다) status skipped로 옮긴다. 이 길은
+        결과 대기에 올렸던 실행(헤더바 defer·keep-continue)을 나중에 사람이
+        헤더바에서 skip한 경우다 — 표적 실행 중의 skip은 대기열에 오르지 않고
+        test-skipped-user가 착지 요청으로 보낸다(claunch-az237.33). receipt에
         영수증 경로, reason에 판정의 사유와 판정자를 적는다. 원래 이슈에
         `TESTS SKIPPED @ <tip>: user — <사유> — receipt: <경로>`를 남기고,
         수정 이슈를 만들지 않는다(고칠 실패가 없다). 이 항목은 green이 아니므로
@@ -4084,7 +4130,7 @@ nodes:
   test-continued:
     title: 표적 테스트 결과 대기 등록 (defer·keep-continue)
     prompt: |
-      사람이 표적 테스트의 결과를 기다리지 않기로 했다. 들어오는 길은 셋이다:
+      사람이 표적 테스트의 결과를 기다리지 않기로 했다. 들어오는 길은 둘이다:
       · **헤더바 defer**(claunch-az237.8.3): targeted-test가 `deferred`로 끝났다
         (`${result['targeted-test'].value.done}`, pid
         `${result['targeted-test'].value.pid}`, 사유
@@ -4094,19 +4140,11 @@ nodes:
       · **keep-continue**(claunch-uucld, preview_land 실행): test-continue-gate의
         keep-continue를 골랐다(flow_status의 `person_picks` 마지막 항목). 그
         reason을 보고에 그대로 옮긴다.
-      · **헤더바 skip**(claunch-fnu6g.9): targeted-test가 `skipped: true`로
-        끝났다 — 사람이 창에서 그 실행을 건너뛰었고, done 파일
-        (`${result['targeted-test'].value.done}`)이 이미 쓰였다(측정이 없다).
-        done·pid는 그 값을 그대로 쓰고, reason은 `skip — <skip_reason>`
-        (`${result['targeted-test'].value.skip_reason}`, 빈 사유는 `(none)`)으로
-        적는다 — 이 `skip — ` 접두사가 뒤 단계(tests-pending-mark·pending-collect)가
-        「사람이 건너뛴 항목」을 알아보는 표시다. 이 길은 아래 1의 「다시 띄운다」에 해당하지
-        않는다 — **건너뛴 실행을 다시 띄우지 않는다.** 대기열에는 올린다:
-        회차 경계 pending-collect가 영수증(`ran=false`·`human_verdict=skip`)을
-        읽어 그 항목을 `skipped`로 옮긴다(green도 red도 아니다 — 초록으로 접지
-        않고 수정 이슈도 만들지 않으며, land-only 회차의 착지 대상도 아니다).
-      어느 길이든 이 회차는 테스트 결과를 기다리지 않고 커밋으로 가며, 결과는 뒤의
-      회차 경계(pending-collect)에서 걷는다.
+      표적 실행 중에 사람이 헤더바에서 그 실행을 **skip한** 회차는 여기로 오지
+      않는다 — 측정이 아예 없고, 그 회차는 test-skipped-user가 생략 마커를 남긴
+      뒤 커밋과 정상 착지 요청으로 간다(claunch-az237.33).
+      두 길 모두 이 회차는 테스트 결과를 기다리지 않고 커밋으로 가며, 결과는
+      뒤의 회차 경계(pending-collect)에서 걷는다.
 
       ── 1. 실행을 살려 둔다 ──
       · 셸에서 돌고 있는 측정 실행은 멈추지 않는다. 런이 targeted-test 작업을
@@ -4115,8 +4153,7 @@ nodes:
         확인한다. done 파일 경로가 없는 형식이면 그 measure의 명령(tests-launch의
         「measure=preview / measure=targeted」 절)으로 그 형식으로 다시 띄운다 —
         preview 항목은 preview_land, targeted 항목은 changed_tests다. 아직
-        시작하지 않았으면 지금 띄운다. **skip 길만 예외다** — 건너뛴 실행은 이미
-        끝났고, 다시 띄우면 사람의 판정을 덮는다.
+        시작하지 않았으면 지금 띄운다.
       · done 파일이 이미 있으면(그 사이 끝났다) 그대로 둔다 — 대기열에 올리면
         데몬의 watch가 곧 finished로 옮기고 회차 경계의 수집이 읽는다.
       · 이 실행은 커밋 전의 작업 트리를 잰다. 뒤의 commit이 그 트리를 그대로
@@ -4145,16 +4182,12 @@ nodes:
         판정 불가로 답하고 lost로 옮기지 않으며, 그 실행은 대기 상한 7200초에
         가서야 사람에게 넘어간다).
       · issue: 주 이슈 id(${data.claim.issue}).
-      · receipt: skip 길이면 targeted-test 보고의 영수증 경로
-        (`${result['targeted-test'].value.receipt}`) — 건너뛴 측정에도 영수증이
-        있다. defer·keep-continue 길은 아직 영수증이 없으므로 비운다.
+      · receipt: defer·keep-continue 길은 아직 영수증이 없으므로 비운다.
       · measure·target_tip은 보고가 아니라 런이 진입 계산(`data.tests_measure`)에서
         그대로 실어 준다(claunch-dkoie) — 이 작업은 그 두 칸을 보고할 필요가
         없다. measure는 `preview` 또는 `targeted`이고, 라우팅 cond와 회차 경계
-        수집이 같은 값을 읽는다. **skip 길만 비운다** — 측정이 없으므로 측정
-        종류도 없다(측정 종류와 결과를 한 값에 접지 않는다). target_tip은
-        preview 항목이 병합한 대상의 tip이고, 회차 경계가 영수증의 base와
-        대조해 신선도를 판정한다.
+        수집이 같은 값을 읽는다. target_tip은 preview 항목이 병합한 대상의
+        tip이고, 회차 경계가 영수증의 base와 대조해 신선도를 판정한다.
       · open: true. land가 이 값을 읽어 착지 요청 대신 draft PR과
         tests-pending 마감으로 간다.
 
@@ -4751,8 +4784,8 @@ nodes:
         측정한 값이 없다). `tree`·`env`도 비운다. 이슈에 `TESTS SKIPPED @ <HEAD
         해시>: user — <판정의 reason> — receipt: <영수증 경로>` 마커를 남긴다.
         tests 루프는 이 보고로 끝나고(재측정하지 않는다) 합류 뒤의 갈래가
-        test-continued로 항목을 결과 대기 대기열에 올린다 — 회차 경계
-        pending-collect가 영수증을 읽어 `skipped`로 옮긴다. 뒤 단계는 이
+        test-skipped-user로 그 생략 기록을 마무리한 뒤 커밋과 정상 착지 요청으로
+        간다(claunch-az237.33) — 결과 대기 대기열에 올리지 않는다. 뒤 단계는 이
         `user — ` 마커를 재판정하지 않는다.
       · reject(exit 1): 실패로 센다. `failed`를 1 이상으로 적고, 다시 돌리기 전에
         판정의 reason을 고친다.
@@ -4817,8 +4850,8 @@ nodes:
         # 영수증의 human_verdict(사람의 헤더바 판정), 없으면 비운다.
         human_verdict: "dict?"
         # 사람이 헤더바에서 skip했다(claunch-fnu6g.9): 통과도 실패도 아닌 보고.
-        # tests 루프의 until이 이 값으로 끝나고, 합류 뒤 갈래가 test-continued로
-        # 항목을 pending_tests에 올린다(pending-collect가 skipped로 옮긴다).
+        # tests 루프의 until이 이 값으로 끝나고, 합류 뒤 갈래가 test-skipped-user로
+        # 보내 생략 마커를 남기고 착지 요청으로 간다(claunch-az237.33).
         skipped: "bool?"
         skip_reason: "str?"
         skipped_by: "str?"
@@ -5299,14 +5332,21 @@ nodes:
         초록으로 만들지 않는다.
 
       ── 표적 테스트를 생략한 일감 (TESTS SKIPPED 마커) ──
-      이 브랜치의 일감이 전부 셀프 게이트로 표적 테스트를 생략했으면(이슈마다
-      `TESTS SKIPPED @ <해시>:` 코멘트) 재측정할 표적 수치가 처음부터 없다.
-      그래서 rebase(3)에서도 표적 테스트를 돌리지 않는다(re-measure(1)의 같은
+      이 브랜치의 일감이 전부 표적 테스트를 생략했으면(이슈마다 `TESTS SKIPPED @
+      <해시>:` 코멘트) 재측정할 표적 수치가 처음부터 없다. 생략의 근거는 둘이다 —
+      셀프 게이트(test-decision의 skip)거나, 사람이 표적 실행 중 헤더바에서 그
+      실행을 skip한 것이다(마커의 사유가 `user — `로 시작한다, claunch-az237.33).
+      어느 쪽이든 rebase(3)에서도 표적 테스트를 돌리지 않는다(re-measure(1)의 같은
       규칙은 integration-validation에 있다):
       · rebase(3) — `git rebase <대상>`과 충돌 해결은 그대로 한다. 충돌을
         풀며 내 변경에 동작을 바꾸는 줄이 들어갔으면 생략 판정이 더는
         서지 않는다 — 그때는 표적 테스트를 돌리고 그 수치를 보고한다.
-        아니면 새 tip 해시와 「tests: skipped (마커 유지)」를 보고한다.
+        셀프 게이트 생략은 그 줄이 셀프 게이트 셋을 여전히 만족하는지로
+        판정하고, 사람이 생략한 회차(`user — `)는 사람이 정한 판정이므로
+        셀프 게이트 셋으로 대조하지 않는다(landing의 확인 2와 같은 규칙,
+        claunch-az237.8.1) — 충돌 해결이 동작을 바꾸지 않았으면 마커를 유지하고
+        다시 재지 않는다. 아니면 새 tip 해시와 「tests: skipped (마커 유지)」를
+        보고한다.
       배치에 표적 테스트를 돌린 일감이 하나라도 있으면 이 절을 쓰지 않고 위의
       일반 절차대로 그 일감의 수치를 다시 잰다.
 
@@ -5876,12 +5916,16 @@ nodes:
       잰다.
 
       ── TESTS SKIPPED 회차 ──
-      이 브랜치의 일감이 전부 셀프 게이트로 표적 테스트를 생략했으면(이슈마다
-      `TESTS SKIPPED @ <해시>:` 코멘트) 위 프리뷰 머지에서 측정 두 줄(`uv
-      sync`, `changed_tests.py`)을 빼고 머지와 `git update-ref` 줄만 실행한다.
+      이 브랜치의 일감이 전부 표적 테스트를 생략했으면(이슈마다 `TESTS SKIPPED @
+      <해시>:` 코멘트 — 셀프 게이트 생략이거나, 사람이 표적 실행 중 헤더바에서
+      skip한 회차다. 후자는 사유가 `user — `로 시작한다, claunch-az237.33) 위
+      프리뷰 머지에서 측정 두 줄(`uv sync`, `changed_tests.py`)을 빼고 머지와
+      `git update-ref` 줄만 실행한다.
       게이트는 그 ref의 두 부모만 보므로 ready로 바뀐다. 보고와 코멘트에는
       프리뷰 머지 해시와 「표적 측정 생략(TESTS SKIPPED 마커)」을 적는다 —
-      측정하지 않은 트리에 수치를 붙이지 않는다. 배치에 표적 테스트를 돌린
+      측정하지 않은 트리에 수치를 붙이지 않는다. 사람이 생략한 회차(`user — `)는
+      그 판정을 셀프 게이트 셋으로 대조하지 않는다(claunch-az237.8.1).
+      배치에 표적 테스트를 돌린
       일감이 하나라도 있으면 그 일감의 수치를 다시 잰다. 사람이 재측정을
       헤더바에서 skip했으면(영수증 `human_verdict`가 skip) 그 실행은 **초록으로
       세지 않는다**(claunch-fnu6g.9) — 수치 칸을 비우고, 이슈마다 `TESTS SKIPPED
@@ -8559,7 +8603,7 @@ procedures:
                             # null이라 첫 비교가 거짓이 되고, 이전 조건(failed == 0)으로 판정된다.
                             # 사람이 창에서 skip한 보고도 여기서 끝난다(claunch-fnu6g.9):
                             # 측정이 없으므로 수치로 판정할 것이 없고, 재측정은 하지 않는다.
-                            # skip 항목은 합류 뒤 갈래가 pending 경로로 보낸다.
+                            # skip 항목은 합류 뒤 갈래가 test-skipped-user로 보낸다.
                             # 결과는 두 프로시저가 같은 모양으로 돌려주고 call의 bind가
                             # data.tests_run에 세운다 — 바깥 루프는 그 한 이름을 읽는다.
                             until: "$data.tests_run.skipped == true or $data.tests_run.new_failed == 0 or $data.tests_run.failed == 0"
@@ -8618,36 +8662,33 @@ procedures:
                                           - {seq: [route-direct], bind: route}
                                           - {raise: replan}
                                   - else: []
-                        # 사람이 창에서 skip한 표적 실행(claunch-fnu6g.9): 측정이 없으므로
-                        # 루프는 끝났고(위 loop.until의 skipped 항), 여기서 그 사실을 회차
-                        # 경계로 넘긴다 — test-continued가 항목을 pending_tests에 올리고
-                        # pending-collect가 영수증(ran=false·human_verdict=skip)을 읽어
-                        # skipped로 옮긴다. green도 red도 아니다: 재측정하지 않고, 초록으로
-                        # 접지 않고, land-only 회차의 착지 대상도 되지 않는다.
+                        # 사람이 창에서 skip한 표적 실행(claunch-fnu6g.9, claunch-az237.33):
+                        # 측정이 없으므로 루프는 끝났고(위 loop.until의 skipped 항), 여기서
+                        # 생략 기록 노드로 보낸다. 그 노드가 커밋 전 HEAD 기준으로 이슈에
+                        # `TESTS SKIPPED @ <HEAD>: user — ...` 마커를 남기고, 회차는 커밋 뒤
+                        # land의 착지 결정을 지나 정상 착지 요청으로 간다 — landing의 확인 2가
+                        # `user — ` 사유를 이미 유효한 근거로 받는다(claunch-az237.8.1).
+                        # 결과 대기(pending_tests)에 올리지 않는다: 건너뛴 실행은 이미
+                        # 끝났고, 대기열은 결과가 나중에 도착하는 실행의 자리다. 대기열에
+                        # 올리면 회차 경계가 그 항목을 skipped로 정착시켜 어느 회차에서도
+                        # 착지 요청에 실리지 않는다(실측 gds6 PR #240).
                         - cond:
                             - if: "$data.tests_run.skipped == true"
-                              then:
-                                seq:
-                                  - {call: pending-measure, with: {skip: true},
-                                     bind: pending_measure}
-                                  - test-continued
-                                bind: pending
+                              then: [test-skipped-user]
                             - else: []
                       catch:
                         # 사람이 결과를 기다리지 않기로 했다(claunch-uucld): 실행을 pending_tests에
                         # 올리고 커밋으로 간다. 묶인 pending.open이 land의 tests-pending-route를 연다.
                         user-continued:
                           seq:
-                            - {call: pending-measure, with: {skip: false},
-                               bind: pending_measure}
+                            - {call: pending-measure, bind: pending_measure}
                             - test-continued
                           bind: pending
                         # 사람이 헤더바에서 defer했다(claunch-az237.8.3): targeted-test가
                         # 러너의 done 파일로 끝났다. 같은 test-continued로 대기열에 올린다.
                         deferred:
                           seq:
-                            - {call: pending-measure, with: {skip: false},
-                               bind: pending_measure}
+                            - {call: pending-measure, bind: pending_measure}
                             - test-continued
                           bind: pending
                         # 표적 실행이 사라졌다(lost): tests-wait가 90초 뒤 판정 불가로 끝난다.
@@ -9499,8 +9540,9 @@ procedures:
           # (runtime._ask_because, claunch-0rjnn.2) — 비면 사람이 저널을 읽어야 한다.
           require_reason: true
           prompt: |
-            이번 목표가 브랜치에 커밋됐고 표적 테스트가 green이다(또는 셀프
-            게이트로 생략했고 이슈에 `TESTS SKIPPED @ <해시>:` 마커가 있다). 이슈에
+            이번 목표가 브랜치에 커밋됐고 표적 테스트가 green이다(또는 표적
+            테스트를 생략했고(셀프 게이트, 또는 사람의 헤더바 skip) 이슈에
+            `TESTS SKIPPED @ <해시>:` 마커가 있다). 이슈에
             `TESTS PENDING @ <tip>` 마커(defer·keep-continue, claunch-uucld)가 있으면 같은
             tip의 `TESTS @ <tip>: ... green` 기록이 그 뒤에 있을 때만 green이다 —
             그 기록이 없으면 둘째 확인은 거짓이다. 결과 대기에서 온 land-only
@@ -9555,7 +9597,8 @@ procedures:
                참이고, 아니면 지금 tip에서 표적 선택을 한 번 더 돌려 그 수치로
                갈아 끼운다 — 그것도 못 하면 escalate다. 「초록이었다」는 어느
                트리에서 초록이었는지가 붙어야 판정이다.
-               표적 테스트를 셀프 게이트로 생략한 일감이면 수치 대신 그
+               표적 테스트를 생략한 일감이면(셀프 게이트 또는 사람의 헤더바
+               skip) 수치 대신 그
                생략 판정이 지금 tip에 대한 것인지를 본다: `git diff --name-only
                <TESTS SKIPPED 마커의 해시> HEAD`가 0줄이거나, 나온 파일이 전부
                test-decision의 skip 조건 셋을 그대로 만족하면 참이다(그 대조를
@@ -11272,22 +11315,14 @@ procedures:
       test-continued가 pending_tests 항목에 실을 measure·target_tip을 대기열에
       올리기 직전에 data.pending_measure로 세운다(claunch-dkoie). 값은 진입
       계산(data.tests_measure)이 정한 것을 그대로 옮긴다 — test-continued가
-      다시 판정하거나 에이전트 보고에 기대지 않는다. skip 길은 측정이 없으므로
-      둘 다 비운다(측정 종류와 결과를 한 값에 접지 않는다).
-    params:
-      skip: {type: bool, default: false}
+      다시 판정하거나 에이전트 보고에 기대지 않는다. 측정이 없는 skip 길은
+      이 대기열에 오지 않는다(claunch-az237.33).
     returns:
       ok: {measure: "str?", target_tip: "str?"}
     body:
-      - cond:
-          - if: "$params.skip == true"
-            then:
-              return: ok
-              value: {measure: null, target_tip: null}
-          - else:
-              return: ok
-              value: {measure: "$data.tests_measure.measure",
-                      target_tip: "$data.tests_measure.target_tip"}
+      - return: ok
+        value: {measure: "$data.tests_measure.measure",
+                target_tip: "$data.tests_measure.target_tip"}
 
   tests-measure-fallback:
     description: >-
