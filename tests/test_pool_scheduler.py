@@ -1457,6 +1457,22 @@ def test_a_delayed_sweep_of_a_landed_commit_goes_to_the_pool_under_the_remote_br
                           capture_output=True, text=True).stdout == ""
 
 
+def test_a_stuck_attribution_git_call_is_a_short_cached_miss(tmp_path, monkeypatch):
+    calls = []
+
+    def hung(top, *args, timeout=None, env=None):
+        calls.append(timeout)
+        raise subprocess.TimeoutExpired("git", timeout)
+
+    monkeypatch.setattr(workspaces, "owning", lambda path, doc=None: None)
+    monkeypatch.setattr(pool_scheduler, "_OWNER_CACHE", {})
+    monkeypatch.setattr(pool_scheduler, "_git", hung)
+    assert pool_scheduler._workspace_of(str(tmp_path)) is None
+    assert pool_scheduler._workspace_of(str(tmp_path)) is None
+    assert calls == [pool_scheduler._OWNER_GIT_TIMEOUT]  # asked once; the miss is cached
+    assert pool_scheduler._OWNER_GIT_TIMEOUT <= 10
+
+
 def test_a_detached_request_runs_under_the_default_branch_not_an_arbitrary_work_branch(
         tmp_path, repo):
     """Every remote branch that went on from the commit contains it; the first

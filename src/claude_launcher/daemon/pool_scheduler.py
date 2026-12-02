@@ -131,12 +131,20 @@ def _ts(value) -> Optional[float]:
 _OWNER_CACHE: "Dict[str, tuple]" = {}
 _OWNER_CACHE_MAX = 512
 _OWNER_MISS_TTL = 30.0
+#: Seconds the attribution's git call may take: it runs on the event loop, so
+#: a stuck checkout (a hung filesystem) is a miss, not a minute's stall.
+_OWNER_GIT_TIMEOUT = 5.0
 
 
 def _common_root(toplevel: str) -> Optional[str]:
     """The main checkout of the repository ``toplevel`` is a worktree of: the
     parent of its git common dir. None for a bare repository or no git."""
-    out = _out(toplevel, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    try:
+        proc = _git(toplevel, "rev-parse", "--path-format=absolute", "--git-common-dir",
+                    timeout=_OWNER_GIT_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return None  # a miss: _workspace_of remembers it for _OWNER_MISS_TTL
+    out = proc.stdout.strip() if proc.returncode == 0 else ""
     if not out:
         return None
     common = Path(out)
@@ -150,7 +158,8 @@ def _workspace_of(toplevel: str) -> Optional[str]:
 
     Runs ``git rev-parse`` synchronously on the event loop (``wants`` and
     ``_pass``) for a checkout outside the registered paths only; a hit is
-    cached, a miss is asked again after ``_OWNER_MISS_TTL`` seconds."""
+    cached, a miss (also a git call past ``_OWNER_GIT_TIMEOUT``) is asked again
+    after ``_OWNER_MISS_TTL`` seconds."""
     ws = workspaces.owning(toplevel)
     if ws is not None:
         return ws.name
