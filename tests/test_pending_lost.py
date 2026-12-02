@@ -82,6 +82,16 @@ def test_the_cli_prints_one_json_line(capsys):
                                "verdict": "a person skipped the run"}
 
 
+def test_the_sentence_is_the_one_pending_verdict_writes():
+    """The mirror: the collector copies ``pending_verdict``'s ``why`` into the
+    row's reason, and this tool compares that text. A rewording on either side
+    must fail here -- the failure direction is safe (the row stays undecided
+    and reaches the hold card), but it would be silent."""
+    import pending_verdict as pv
+
+    assert pl.PERSON_SKIP == pv.PERSON_SKIP_WHY
+
+
 def test_the_cli_with_no_reason_is_undecided(capsys):
     assert pl.main([]) == 0
     out = capsys.readouterr().out.strip()
