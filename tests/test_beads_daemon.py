@@ -4449,6 +4449,65 @@ def test_the_queues_view_with_no_run_reader_reads_no_summaries(repo, monkeypatch
     assert called == []
 
 
+def test_lane_names_keeps_first_seen_order_and_only_the_boards_own_others():
+    """One lane per name, where it first appears; an assignee no session of
+    the board answers to gets a lane after them, sorted. The view's own
+    partition, pinned without a board so the two halves cannot drift."""
+    members = [
+        _Sess(_sdef("b", Path("/repo"))),
+        _Sess(_sdef("a", Path("/repo"))),
+        _Sess(_sdef("b", Path("/repo"))),
+    ]
+    active = [
+        {"id": "1", "status": "open", "assignee": "a"},
+        {"id": "2", "status": "open", "assignee": "zed"},
+        {"id": "3", "status": "open", "assignee": "lead"},
+        {"id": "4", "status": "open"},
+    ]
+    names, others = beads_mod.lane_names(members, active)
+    assert names == ["b", "a"]
+    assert others == ["lead", "zed"]
+
+
+def test_lane_names_does_not_scan_the_names_list_per_member():
+    """claunch-udhfx: the queues build's hottest frame was a list membership
+    scan per board member (6,602 sessions on this fleet's claunch board) and
+    again per active row. Comparisons are counted rather than clocked, so the
+    regression is caught on any machine: a set costs one hash per name, a
+    list scan costs n comparisons on the way to n names."""
+
+    class CountedName(str):
+        comparisons = 0
+
+        def __eq__(self, other):
+            type(self).comparisons += 1
+            return str.__eq__(self, other)
+
+        def __ne__(self, other):
+            type(self).comparisons += 1
+            return not str.__eq__(self, other)
+
+        def __hash__(self):
+            return str.__hash__(self)
+
+    count = 2000
+    members = [
+        _Sess(_sdef(CountedName("session-%05d" % i), Path("/repo")))
+        for i in range(count)
+    ]
+    active = [
+        {"id": str(i), "status": "open",
+         "assignee": "session-%05d" % (i % count)}
+        for i in range(count)
+    ]
+    names, others = beads_mod.lane_names(members, active)
+    assert len(names) == count and others == []
+    # A list scan over 2,000 names is ~2M comparisons; a set costs a few per
+    # lookup. 10x the member count leaves room for hash collisions and for a
+    # different-but-still-linear implementation.
+    assert CountedName.comparisons < 10 * count
+
+
 def test_the_queues_view_folds_what_the_page_folds_into_counts(repo):
     """``fold`` leaves out the cards of the rows the Queues tab draws folded
     -- lanes that are not running or paused, a pool past the cap -- and
