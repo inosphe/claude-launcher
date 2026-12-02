@@ -136,10 +136,19 @@ const GRANTLESS_END_LABEL = {
  *   10,000 rows, so a window has to be named): 7-day window ending
  *   2026-12-02T18:38Z, 9,417 hold rows, 9,091 `released` = 96.5%.
  * - a grant-ACQUIRED wait, whose `end` is also the hold's end for the same
- *   grant. These are the many rows: 397 of the newest 400 ledger rows, with
- *   391 `released`. The first version of this fix guarded only `hold`, so
- *   the hover printed `· released` on all of them -- more rows than the
- *   grant-less population this issue set out to fix (3 of the same 400).
+ *   grant. These are nearly all of the rows the page reads: the collector
+ *   asks for `WINDOW_HISTORY_LIMIT` (400) of them, and grant-acquired waits
+ *   outnumber grant-less ones by roughly two orders of magnitude there. The
+ *   first version of this fix guarded only `hold`, so the hover printed
+ *   `· released` on nearly every wait band -- far more rows than the
+ *   grant-less population this issue set out to fix.
+ *
+ *   No count is pinned here on purpose. The ledger moves, so a number
+ *   written down today stops reproducing within the hour -- this comment
+ *   has already been corrected twice for exactly that. To measure it:
+ *   take the newest 400 rows of `window-history.jsonl` and compare
+ *   `acquired_at` set against unset. The ratio is what matters, not the
+ *   pair.
  *
  * The guard lives HERE rather than at each caller. Three call sites each
  * remembering the same condition is what let the hold leak through the
