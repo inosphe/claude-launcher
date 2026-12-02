@@ -3757,9 +3757,27 @@ async def h_window_report(request: web.Request) -> web.Response:
     return json_response({"reported": True})
 
 
+#: The query keys ``/api/window/history`` reads. Anything else is refused.
+#:
+#: aiohttp drops a query parameter it has no reader for, so a misspelled key
+#: used to turn its filter off and return every class -- and the answer said
+#: nothing about it, so a reader could not tell which query they had run. One
+#: person measured twice within a few minutes and could not say which number
+#: came from which query (claunch-iu48x). Refusing the key is the fix; an
+#: alias for `cls` would make the typo a normal path and keep the confusion.
+WINDOW_HISTORY_KEYS = frozenset({"days", "limit", "class", "session"})
+
+
 async def h_window_history(request: web.Request) -> web.Response:
     """The window's run log and statistics. Kept 7 days, then dropped."""
     q = request.query
+    unknown = sorted(set(q) - WINDOW_HISTORY_KEYS)
+    if unknown:
+        return json_error(
+            400,
+            f"unknown query parameter(s) {', '.join(repr(k) for k in unknown)} "
+            f"(known: {', '.join(sorted(WINDOW_HISTORY_KEYS))})",
+        )
     try:
         days = float(q["days"]) if q.get("days") else None
         limit = int(q.get("limit") or 50)
