@@ -15,6 +15,7 @@ import asyncio
 import json
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -1802,6 +1803,118 @@ def test_the_index_survives_entries_changing_while_it_ranks(tmp_path):
     assert errors == []
     assert len(index.entries) == 32
     index.close()
+
+
+class _LiveSessions:
+    """The session registry ``rag`` reads for liveness, holding named sessions."""
+
+    def __init__(self, names):
+        self._names = list(names)
+
+    def list(self):
+        return [
+            types.SimpleNamespace(
+                sdef=types.SimpleNamespace(name=name),
+                exited=False, paused_at=None, archived_at=None,
+            )
+            for name in self._names
+        ]
+
+
+def test_the_active_recheck_runs_off_the_event_loop(tmp_path):
+    """``mode=active`` re-checks liveness after the reranker, off the loop.
+
+    The pass walks the whole index (151,560 documents on the measured one);
+    run on the event loop it stalled the daemon for 3.251 s (claunch-6ackf).
+    Both passes -- before ranking and after the reranker -- must run in a
+    worker thread, and the second must still drop a document whose session
+    left while the reranker was running.
+    """
+    ep = Endpoint()
+
+    async def run():
+        server = await _start_endpoint(ep)
+        try:
+            cfg = _cfg(server)
+            svc = rag.RagService(manager=_LiveSessions(["live-1"]), config=lambda: cfg,
+                                 root_dir=tmp_path / "rag")
+
+            async def docs():
+                return [
+                    rag.Doc("live-1", "h1", ["relay live"], {
+                        "kind": "record", "sessions": [{"name": "live-1"}],
+                        "excerpt": "relay live"}),
+                    rag.Doc("gone-1", "h2", ["relay gone"], {
+                        "kind": "record", "sessions": [{"name": "gone-1"}],
+                        "excerpt": "relay gone"}),
+                ]
+            svc.all_docs = docs
+
+            idents = []
+            real = rag.RagService._inactive_from
+
+            def recording(index, live):
+                idents.append(threading.get_ident())
+                return real(index, live)
+
+            svc._inactive_from = recording
+            loop_ident = threading.get_ident()
+            view = await svc.search("unified", "relay", mode="active", wait=10)
+            # The first pass and the post-rerank recheck, both off the loop.
+            assert len(idents) == 2
+            assert loop_ident not in idents
+            ids = [row["id"] for row in view["results"]]
+            assert "live-1" in ids and "gone-1" not in ids
+            assert view["reranked"] is True
+        finally:
+            await server.close()
+
+    asyncio.run(run())
+
+
+def test_the_unified_fuse_runs_off_the_event_loop(tmp_path, monkeypatch):
+    """``search_keywords.fuse`` and the lexical set read the whole index.
+
+    ``keywords`` is asked for as many hits as there are entries, so both the
+    fusion and the set built from it belong in the worker thread with the
+    ranks that feed them (claunch-6ackf).
+    """
+    ep = Endpoint()
+    fuse_idents = []
+    lexical_idents = []
+    real_fuse = rag.search_keywords.fuse
+    real_lexical = rag.RagService._lexical_ids
+
+    def recording_fuse(*args, **kwargs):
+        fuse_idents.append(threading.get_ident())
+        return real_fuse(*args, **kwargs)
+
+    def recording_lexical(keywords, exact):
+        lexical_idents.append(threading.get_ident())
+        return real_lexical(keywords, exact)
+
+    monkeypatch.setattr(rag.search_keywords, "fuse", recording_fuse)
+    monkeypatch.setattr(rag.RagService, "_lexical_ids", staticmethod(recording_lexical))
+
+    async def run():
+        server = await _start_endpoint(ep)
+        try:
+            cfg = _cfg(server)
+            svc = rag.RagService(config=lambda: cfg, root_dir=tmp_path / "rag")
+
+            async def docs():
+                return [rag.Doc("d-1", "h", ["relay here"], {
+                    "kind": "record", "sessions": [], "excerpt": "relay here"})]
+            svc.all_docs = docs
+            loop_ident = threading.get_ident()
+            view = await svc.search("unified", "relay", rerank=False, wait=10)
+            assert fuse_idents and loop_ident not in fuse_idents
+            assert lexical_idents and loop_ident not in lexical_idents
+            assert [row["id"] for row in view["results"]] == ["d-1"]
+        finally:
+            await server.close()
+
+    asyncio.run(run())
 
 
 def test_a_second_holder_of_one_index_is_named_not_a_traceback(tmp_path):

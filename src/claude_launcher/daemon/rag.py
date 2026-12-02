@@ -2527,8 +2527,12 @@ class RagService:
                 window *= 2
             keywords = await asyncio.to_thread(index.keywords.rank, query, len(index.entries), exclude=excluded)
             exact = await asyncio.to_thread(index.lexical, query, index.size(), exclude=excluded)
-            order, scores, passages = search_keywords.fuse(index, ranked, keywords, exact, candidates)
-            lexical = {doc_id for doc_id, _ in keywords} | set(exact)
+            order, scores, passages = await asyncio.to_thread(
+                search_keywords.fuse, index, ranked, keywords, exact, candidates)
+            # ``keywords`` can name every document in the index (the rank is
+            # asked for as many hits as there are entries); building this set
+            # on the loop was part of a 3.251 s stall (claunch-6ackf).
+            lexical = await asyncio.to_thread(self._lexical_ids, keywords, exact)
         else:
             ranked = await asyncio.to_thread(index.rank, qvec, candidates, **rank_args)
             scores = dict(ranked)
@@ -2579,8 +2583,12 @@ class RagService:
                 d for d in order if d not in head
             ]
         if mode == "active":
-            # A session may exit while the reranker is running.
-            excluded = self._inactive_documents(index)
+            # A session may exit while the reranker is running. The same pass
+            # the first call already runs in a worker thread -- one walk of
+            # the index, 151,560 documents on the measured one -- is re-run
+            # here; running it on the loop stalled the daemon for 3.251 s
+            # (claunch-6ackf).
+            excluded = await asyncio.to_thread(self._inactive_from, index, self._live_names())
             order = [doc_id for doc_id in order if doc_id not in excluded]
         yield "reranked", self._search_view(
             kind, query, root, index, prog, order, scores, lexical, rerank_scores,
@@ -2618,16 +2626,6 @@ class RagService:
         assert last is not None  # search_stream always yields ``ranked`` first
         return last
 
-    def _inactive_documents(self, index: "VectorIndex") -> set:
-        """Exclude records outside live sessions and Beads, before ranking.
-
-        Beads and their comments require a live assignee or issue creator.
-        Mere session links and task references do not qualify. Unknown names
-        fail closed: old metadata
-        cannot establish that a removed process is still alive.
-        """
-        return self._inactive_from(index, self._live_names())
-
     def _live_names(self) -> set:
         """Names of the live sessions. Reads the manager, so call it on the loop."""
         return {
@@ -2638,11 +2636,28 @@ class RagService:
         }
 
     @staticmethod
+    def _lexical_ids(keywords, exact) -> set:
+        """The ids keyword or exact matching found, as the answer's ``lexical`` set.
+
+        Pure over its arguments: ``keywords`` is the rank's hit list (up to
+        the index size) and ``exact`` its lexical hits, so a worker thread
+        builds this set rather than the loop (claunch-6ackf).
+        """
+        return {doc_id for doc_id, _ in keywords} | set(exact)
+
+    @staticmethod
     def _inactive_from(index: "VectorIndex", live: set) -> set:
         """The ids whose records name no live session: one pass over the index.
 
-        Pure over its arguments, so a worker thread can run it -- the pass is
-        O(documents) and ran on the event loop.
+        Beads and their comments require a live assignee or issue creator.
+        Mere session links and task references do not qualify. Unknown names
+        fail closed: old metadata cannot establish that a removed process is
+        still alive.
+
+        Pure over its arguments, so a worker thread runs it: the pass is
+        O(documents) (151,560 on the measured index) and both call sites in
+        ``search_stream`` hand it to ``asyncio.to_thread`` -- on the loop it
+        stalled the daemon for 3.251 s (claunch-6ackf).
         """
         excluded = set()
         for doc_id, entry in index.items():
