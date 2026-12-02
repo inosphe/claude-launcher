@@ -101,42 +101,17 @@ def test_the_scheduler_builds_confirms_lands_and_freezes_after_integration():
     assert nodes["land-wait.stop"].props["criteria"] == ["silent"]
 
 
-def _step_prose(name, step):
-    """One step's prompt, with every line's indentation and wrapping removed."""
-    node = chart(name).nodes[step]
-    return " ".join(str(node.props.get("prompt") or "").split())
-
-
-def test_a_deferred_scope_is_told_to_the_user_by_thread():
-    """claunch-workspec-ready-dispatcher-uegb4 scope 4: a scope deferred at
-    the failure limit leaves the assignment order and a person is told. The
-    notice is no Python function -- it is the scheduler's instruction, in the
-    ``dispatch`` step's integrate results, right after the ``failed`` result
-    that carries ``deferred``. This pins that instruction's words (the
-    ``claunch milestone fail`` one and the ``thread`` one), so removing them
-    from the workflow turns this red."""
-    prose = _step_prose("milestone-scheduler-v2", "dispatch")
-    assert "deferred 가 true 면 범위가 미뤄졌다" in prose
-    assert "사용자에게 thread 로 알린다" in prose
-    # The sentence sits in the integrate results (after ``failed``), not
-    # somewhere else in the step.
-    failed_at = prose.index("- failed:")
-    deferred_at = prose.index("deferred 가 true 면")
-    held_at = prose.index("- held:")
-    assert failed_at < deferred_at < held_at
-
-
-def test_the_failure_limit_is_the_users_input_and_reaches_the_fail_command():
-    """Scope 4's number is no constant in the prose: the scheduler input
-    ``fail_limit`` (the user's, default 3) is what ``claunch milestone fail``
-    is told to use. A person who wants two failures sets it to 2."""
+def test_the_failure_limit_is_a_user_input_of_the_scheduler():
+    """claunch-workspec-ready-dispatcher-uegb4 scope 4: the failure limit is
+    the user's input (``fail_limit``, default 3), not a number in the prose.
+    Read from the definition (test-policy ``#no-prose-asserts``): the value
+    is asserted against the compiled chart's input schema, and no sentence
+    of a prompt is retyped here. The person's notice for a deferred scope is
+    a scheduler instruction only -- no node, run or code reads ``deferred``,
+    so nothing in this repository can pin it (see the issue's SCOPE 4 GRAPH
+    CHECK comment)."""
     limit = chart("milestone-scheduler-v2").meta["inputs"]["fail_limit"]
     assert limit["default"] == 3 and list(limit["set_by"]) == ["user"]
-    prose = _step_prose("milestone-scheduler-v2", "dispatch")
-    assert "claunch milestone fail <범위> --kind worker" in prose
-    assert "--limit ${data.inputs.fail_limit}" in prose
-    # The unreachable planner is not a scope failure: it is never counted.
-    assert "--kind unreachable" in prose and "범위 실패로 세지 않는다" in prose
 
 
 def test_outside_allowlist_partial_and_the_hold_card_are_in_the_prose():

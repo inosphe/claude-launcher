@@ -663,6 +663,9 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
             out["blocked"].append(sid)
 
     def _rank(sid: str) -> tuple:
+        # The lookup is a scan per scope, so the sort is O(n^2) in the ready
+        # set. A milestone has a handful of ready scopes; should that grow to
+        # the hundreds, index ``ready_rows`` by id first.
         row = next(r for r in ready_rows if r.get("id") == sid)
         prio = row.get("priority")
         # ``"~"`` sorts after every ISO stamp and every digit, so an untimed
