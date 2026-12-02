@@ -62,7 +62,7 @@ from aiohttp import web
 from .. import cflow_watch as watch_core
 from .. import store as cfg_store
 from ..cflow2 import store as v2_store
-from . import loops, pools
+from . import loops, pools, periodic_stats
 from . import delivery_strategy
 from .session import delivery_wake
 
@@ -594,6 +594,7 @@ class WatchBoard:
         changed = {u.get("target"): u for r, u in zip(rows, updated) if u != r}
         return [changed.get(r.get("target"), r) for r in self.subscriptions(watcher)]
 
+    @periodic_stats.measured(periodic_stats.CFLOW_WATCH_TICK)
     async def tick(self) -> None:
         """One pass: deliver what moved, advance the cursors that landed.
 

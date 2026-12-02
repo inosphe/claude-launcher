@@ -54,7 +54,7 @@ from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Tuple
 from aiohttp import web
 
 from .. import workspaces
-from . import paths
+from . import paths, periodic_stats
 
 #: Seconds between samples (``daemon.sysperf_interval_s``; 0 turns the
 #: collector off). The rail header asks for the latest sample at the same
@@ -570,6 +570,7 @@ class SysPerf:
                         type(exc).__name__, exc)
             return None
 
+    @periodic_stats.measured(periodic_stats.SYSPERF_TICK)
     def tick(self, reading: dict, *, usage: Optional[List[dict]] = None,
              sessions: Optional[Dict[str, int]] = None) -> Optional[dict]:
         """Fold one reading in; return the new sample (None for the first).

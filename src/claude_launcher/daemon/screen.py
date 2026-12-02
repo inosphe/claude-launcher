@@ -35,6 +35,8 @@ log = logging.getLogger(__name__)
 
 import pyte
 
+from . import periodic_stats
+
 _PRIVATE_MODE_RE = re.compile(rb"\x1b\[\?([0-9;]+)([hl])")
 
 #: The private mode number behind each mouse *report encoding* we track.
@@ -1238,6 +1240,7 @@ class ScreenFeeder:
         self._overflowing = False
         self._idle.set()
 
+    @periodic_stats.measured(periodic_stats.SCREEN_RENDER)
     def _render(self, data: bytes) -> None:
         """``feed_render`` that cannot kill the pump.
 
