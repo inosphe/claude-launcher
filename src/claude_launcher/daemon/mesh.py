@@ -2220,6 +2220,14 @@ class MeshManager:
         #: one revision series would make each view's ``since`` skip the
         #: other's changes.
         self.rail_index = MeshIndex()
+        #: mesh name -> (revision, the rail row built at it) for the rail
+        #: view (claunch-riter). A revision is the digest of the fields
+        #: ``mesh_rail_row`` covers -- the same ones the rail poll's 304 and
+        #: ``since`` answers already trust -- so a row whose revision did
+        #: not move is the row this process built for that mesh, and the
+        #: roster behind it does not have to be walked again. Pruned to the
+        #: meshes the index still lists.
+        self._rail_infos: Dict[str, Tuple[int, dict]] = {}
         #: session -> [(mesh, member)] over every registered mesh, in
         #: (mesh key, handle) order, with the :attr:`_Roster.epoch` it was
         #: built at (claunch-rdhhq).
@@ -11604,6 +11612,47 @@ class MeshManager:
             "def_rev": mesh.def_rev,
             "me": self.machine or mesh.me,
         }
+
+    def mesh_rail_infos(
+        self, wanted: Iterable[Tuple[str, int]],
+        live: Optional[Iterable[str]] = None,
+    ) -> Dict[str, dict]:
+        """Rail rows for ``wanted`` (``(mesh name, revision)``), rebuilding
+        only the meshes whose revision moved (claunch-riter).
+
+        A revision is :attr:`rail_index`'s digest of
+        :meth:`mesh_rail_row`, the row the 304 and ``since`` answers already
+        treat as standing for the roster. So a mesh whose revision is the
+        one this process last answered at can answer the same row again;
+        rebuilding it would walk every local member's handle, session and
+        roles for bytes that did not change. That build, and the 1.8 MB of
+        fresh objects it leaves for the collector, is what the rail stall
+        samples caught on a 2,332-mesh fleet.
+
+        ``live`` is every name the index still lists; a cached row for any
+        other name is dropped. The returned rows are shared with the cache
+        and must not be mutated by a caller.
+        """
+        cache = self._rail_infos
+        if live is not None:
+            keep = set(live)
+            if any(name not in keep for name in cache):
+                cache = {n: v for n, v in cache.items() if n in keep}
+        out: Dict[str, dict] = {}
+        for name, rev in wanted:
+            hit = cache.get(name)
+            if hit is not None and hit[0] == rev:
+                out[name] = hit[1]
+                continue
+            mesh = self.get(name)
+            if mesh is None:
+                cache.pop(name, None)
+                continue
+            info = self.mesh_rail_info(mesh)
+            cache[name] = (rev, info)
+            out[name] = info
+        self._rail_infos = cache
+        return out
 
     def mesh_rail_info(self, mesh: Mesh) -> dict:
         """The dashboard rail's compact mesh summary.

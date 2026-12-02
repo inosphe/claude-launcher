@@ -113,7 +113,51 @@ def test_a_304_is_decided_without_building_a_rail_row(home, tmp_path, monkeypatc
         mm.get("a").messages.append({"id": "m1"})
         resp = await _get(client, RAIL, 200, {"If-None-Match": etag})
         assert resp.headers["ETag"] != etag
+        # Only the mesh whose rail row moved walks its roster again; "b"
+        # answers the row built at its unchanged revision (claunch-riter).
+        assert sorted(calls) == ["a"]
+
+    _serve_run(tmp_path, scenario)
+
+
+def test_an_unchanged_mesh_answers_the_row_built_for_it(home, tmp_path, monkeypatch):
+    """The cache the moved-poll answer rides on: same revision, same row
+    object, no roster walk; a moved revision rebuilds only that mesh."""
+    calls = []
+    real = MeshManager.mesh_rail_info
+
+    def spy(self, mesh):
+        calls.append(mesh.name)
+        return real(self, mesh)
+
+    monkeypatch.setattr(MeshManager, "mesh_rail_info", spy)
+
+    async def scenario(mm, client, _app):
+        mm.create("a")
+        _fill(mm.get("a"), 3)
+        mm.create("b")
+        first = await (await _get(client, RAIL)).json()
         assert sorted(calls) == ["a", "b"]
+        calls.clear()
+
+        again = await (await _get(client, RAIL)).json()
+        assert calls == []
+        assert again["meshes"] == first["meshes"]
+
+        cached = mm._rail_infos["a"][1]
+        mm.get("a").members["m0000"] = Member("m0000", "m0000", role="reviewer")
+        mm._roster_changed(mm.get("a"))
+        calls.clear()
+        moved = await (await _get(client, RAIL)).json()
+        assert calls == ["a"]
+        (a2,) = [row for row in moved["meshes"] if row["name"] == "a"]
+        assert a2["members"][0]["role"] == "reviewer"
+        assert mm._rail_infos["a"][1] is not cached
+
+        # A mesh that left the index leaves the cache with it.
+        mm.delete("b")
+        await (await _get(client, RAIL)).json()
+        assert set(mm._rail_infos) == {"a"}
 
     _serve_run(tmp_path, scenario)
 
