@@ -1134,9 +1134,16 @@ class Collector:
                 # (the branch above) carries `end` too, but there it is why
                 # the HOLD ended -- `released`, which the page must not draw
                 # as if the session had ended its wait. Without the flag the
-                # page's endLabel painted `released` on 397 of the newest
-                # 400 ledger rows, against 3 rows of the population this
-                # whole issue is about.
+                # page's endLabel painted `released` on nearly every row it
+                # reads, because grant-acquired waits outnumber grant-less
+                # ones by roughly two orders of magnitude in the window this
+                # collector reads.
+                #
+                # No count is pinned here: the ledger moves, so a number
+                # written down stops reproducing within the hour (this one
+                # was corrected twice for that). To measure it, take the
+                # newest WINDOW_HISTORY_LIMIT rows of window-history.jsonl
+                # and compare `acquired_at` set against unset.
                 #
                 # The flag is added rather than dropping `end` from the
                 # granted branch. The ledger comment at the top of this

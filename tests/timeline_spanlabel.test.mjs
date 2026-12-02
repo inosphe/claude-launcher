@@ -64,9 +64,10 @@ const span = (payload, body) => ({
 
 // A GRANT-ACQUIRED wait: collect.py emits `phase: "wait"` with `end` set to
 // the grant's end reason, and NO `grantless` flag. These outnumber the
-// grant-less population ~100:1 in the ledger (397 vs 3 of the newest 400
-// rows), which is why one missing guard painted raw English on nearly every
-// wait band (claunch-d4klf.1 review).
+// grant-less population by roughly two orders of magnitude in the window
+// the collector reads, which is why one missing guard painted raw English
+// on nearly every wait band (claunch-d4klf.1 review). No count is pinned
+// here: the ledger moves and a number stops reproducing within the hour.
 const grantedSpan = (end, body) => ({
   key: "win:g2:wait",
   kind: "span",

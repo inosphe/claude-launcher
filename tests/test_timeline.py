@@ -1153,8 +1153,9 @@ def test_the_test_window_is_collected_as_wait_and_hold_spans(tmp_path, monkeypat
     assert json.loads(gaveup["payload"])["end"] == "timeout"
     # `grantless` is what tells the page this `end` is a WAIT reason
     # (claunch-d4klf.1 review). A grant-acquired wait carries `end` too --
-    # the hold's end, `released` for ~97% of them -- so without this flag
-    # the page painted raw English on 397 of the newest 400 ledger rows.
+    # the hold's end, `released` for almost all of them -- so without this
+    # flag the page painted raw English on nearly every row it reads. No
+    # count is pinned here: the ledger moves.
     assert json.loads(reaped["payload"])["grantless"] is True
     assert json.loads(gaveup["payload"])["grantless"] is True
     # The grant-acquired row must NOT carry it: its `end` is the hold's.
