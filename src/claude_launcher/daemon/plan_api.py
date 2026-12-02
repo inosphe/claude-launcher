@@ -13,7 +13,9 @@ plan pane, and the decisions the user takes there.
   POST /api/plan/node/{id}               patch     {session, title?, detail?, status?, options?, reopen?}
   POST /api/plan/clear                   clear     {session, revision}  (the plan is sealed first)
   POST /api/plan/round                   new_round {session, run, round, title?, goal?, issue?, leftover?}
-  POST /api/plan/node/{id}/decide        decide    {session, rev, choice?|verdict?|action?, note?}  (the user)
+  POST /api/plan/node/{id}/decide        decide    {session, rev, choice?|verdict?|action?|ruling?, note?}  (the user;
+                                         ruling = agree | revise | exclude on an invariant, claunch-sq0g4.1)
+  POST /api/plan/stance/{axis}           set_stance {session, rev, level, note?}  (the user: risk | exploration | refactor)
   POST /api/plan/feedback                feedback  {session, text, node?}                       (the user)
   POST /api/plan/node/{id}/deliver       deliver the waiting notification now {session}        (the user)
 
@@ -133,6 +135,11 @@ def decided_text(session: str, node: dict, previous: Optional[dict]) -> str:
             if was:
                 then = ("They confirmed " + ("your default" if previous.get("by") == "agent" else
                                              "their earlier choice") + "; nothing changes. " + then)
+    elif kind == "invariant":
+        if node.get("revision_requested") and not res:
+            # a revise settles nothing, so the user's opinion sits on the request, not on a result
+            res = {"note": node["revision_requested"].get("note", "")}
+        head, body, then = _invariant_text(node, res)
     elif kind == "verify":
         head = f"{PREFIX} The user checked your plan's verify item {node['id']}: {res.get('verdict')}."
         body = _what(node)
@@ -174,8 +181,47 @@ def decided_text(session: str, node: dict, previous: Optional[dict]) -> str:
     if res.get("note"):
         lines += ["their note:", _quote(res["note"])]
     if previous and kind != "decision":
-        before = previous.get("verdict") or previous.get("action") or previous
+        before = previous.get("verdict") or previous.get("action") or previous.get("ruling") or previous
         lines.append(f"(this replaces an earlier result: {before})")
+    lines.append(then)
+    return "\n".join(lines)
+
+
+def _invariant_text(node: dict, res: dict) -> tuple:
+    """(head, body, then) of the block for the user's ruling on an invariant."""
+    ruling = res.get("ruling") or ("revise" if node.get("revision_requested") else "")
+    ask = f"your plan's invariant {node['id']}"
+    if ruling == "revise":
+        return (f"{PREFIX} The user asked you to REVISE {ask}:", _what(node),
+                "It is not agreed: it stays unsettled and waits on the user (work that depends on it does not "
+                "start). Reword it with plan_node(id, title/detail) as their note asks -- no reopen is needed. "
+                "They then agree to it or exclude it. An obvious item they objected to is now a judgment one.")
+    if ruling == "exclude":
+        return (f"{PREFIX} The user EXCLUDED {ask}:", _what(node),
+                "Do not rely on it and do not do work that exists only to keep it. It stays listed as excluded: "
+                "send it back unchanged in plan_set (or leave invariants out of the call); putting the same "
+                "statement back under another id is refused.")
+    return (f"{PREFIX} The user agreed to {ask}:", _what(node),
+            "It is agreed: keep it true while you work. Send it back with its words exactly as plan_get "
+            "returns them; rewording an agreed invariant is refused unless you reopen it with plan_node "
+            "reopen=<what changed>.")
+
+
+def stance_text(session: str, axis: str, item: dict, previous: dict) -> str:
+    """The block for the user's change to one stance axis."""
+    was, now = previous.get("level"), item.get("level")
+    if was == now:
+        head = f"{PREFIX} The user confirmed your plan's stance {axis}: \"{now}\"."
+        then = "Nothing changes; the level is now the user's and you cannot write another."
+    else:
+        head = (f"{PREFIX} The user CHANGED your plan's stance {axis}: \"{was}\" -> \"{now}\" "
+                f"({'your level' if previous.get('by') == 'session' else 'their earlier level'}).")
+        then = (f"Work at \"{now}\" on this axis from now on, and revisit what you did at \"{was}\" where the "
+                f"new level calls for it. Send plan_set the same level (stance.{axis}.level) with your grounds; "
+                "you cannot write another one -- raise a disagreement in a thread.")
+    lines = [head, f"  grounds you gave: {previous.get('why', '')}"]
+    if item.get("note"):
+        lines += ["their note:", _quote(item["note"])]
     lines.append(then)
     return "\n".join(lines)
 
@@ -203,7 +249,8 @@ def child_changed_text(child: str, plan: Optional[dict], what: str) -> str:
 def child_decided_text(child: str, node: dict) -> str:
     """The block a parent gets when the user decided on its child's plan."""
     res = node.get("result") or {}
-    pick = res.get("choice") or res.get("verdict") or res.get("action") or ""
+    pick = res.get("choice") or res.get("verdict") or res.get("action") or res.get("ruling") or (
+        "revise" if node.get("revision_requested") else "")
     lines = [f"{PREFIX} the user decided on child {child}'s plan: {node['kind']} {node['id']} "
              f"\"{node.get('title') or ''}\" -> \"{pick}\""]
     if res.get("note"):
@@ -477,7 +524,15 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
     def with_delivery(plan: Optional[dict]) -> Optional[dict]:
         if plan is None:
             return None
-        for node in [*plan_store.walk(plan.get("steps") or []), *(plan.get("closure") or [])]:
+        for axis, item in (plan.get("stance") or {}).items():
+            view = outbox.view(f"{plan['session']}:stance:{axis}")
+            if view:
+                item["delivery"] = view
+        for node in [*plan_store.walk(plan.get("steps") or []), *(plan.get("closure") or []),
+                     *(plan.get("invariants") or [])]:
+            if node.get("kind") == "invariant":
+                # the pane's word for it, so it is not worked out twice (claunch-sq0g4.1)
+                node["state"] = plan_store.invariant_state(node)
             if node.get("kind") == "decision":
                 # the store's own choice, so the pane (and plan_get) reads the
                 # label from one place instead of retyping it (claunch-fiv0g)
@@ -652,7 +707,8 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
             return web.json_response({"error": f"no session {actor!r} on this daemon"}, status=404)
         res, err = await call(plans.set, actor, session, body.get("revision"), title=body.get("title"),
                               goal=body.get("goal"), issue=body.get("issue"), steps=body.get("steps"),
-                              closure=body.get("closure"), context=context_of(session))
+                              closure=body.get("closure"), context=context_of(session),
+                              invariants=body.get("invariants"), stance=body.get("stance"))
         if err:
             return err
         notify_change(session, actor, "plan_set")
@@ -660,7 +716,7 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
 
     async def h_patch(request):
         body = await body_of(request)
-        fields = {k: body.get(k) for k in ("title", "detail", "status", "options")}
+        fields = {k: body.get(k) for k in ("title", "detail", "status", "options", "class")}
         actor, session = actor_of(request, body), session_of(body)
         res, err = await call(plans.patch, actor, session, request.match_info["id"],
                               reopen=body.get("reopen"), **fields)
@@ -696,7 +752,7 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
         session = session_of(body)
         res, err = await call(plans.decide, actor_of(request, body), session, request.match_info["id"], body.get("rev"),
                               choice=body.get("choice"), verdict=body.get("verdict"), action=body.get("action"),
-                              note=body.get("note"))
+                              note=body.get("note"), ruling=body.get("ruling"))
         if err:
             return err
         node = res["node"]
@@ -719,6 +775,29 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
             # 바로 그 답이므로 clock이 그 런의 plan-wait를 지금 다시 잰다.
             wake_clock(session, f"decide {node['id']}")
         outbox.send(key, session, "decide", lambda: text)
+        res["delivery"] = outbox.view(key)
+        res["delivered"] = res["delivery"]["state"] != "failed"
+        return web.json_response(res)
+
+    async def h_stance(request):
+        body = await body_of(request)
+        session, axis = session_of(body), request.match_info["axis"]
+        res, err = await call(plans.set_stance, actor_of(request, body), session, axis, body.get("rev"),
+                              level=body.get("level"), note=body.get("note"))
+        if err:
+            return err
+        item = res["node"]
+        notify_parent(session, "child-decide",
+                      lambda: f"{PREFIX} the user set child {session}'s stance {axis} -> \"{item['level']}\"\n"
+                              f"Read it: plan_get session={session}. Notice only -- the child acts on it.")
+        text = stance_text(session, axis, item, res["previous"])
+        key = f"{session}:stance:{axis}"
+        if _paused_in_plan_gate(outbox, session):
+            res["delivery"] = {"state": "deferred", "queued_at": None, "settled_at": None,
+                               "forced": False, "kind": "stance"}
+            res["delivered"] = False
+            return web.json_response(res)
+        outbox.send(key, session, "stance", lambda: text)
         res["delivery"] = outbox.view(key)
         res["delivered"] = res["delivery"]["state"] != "failed"
         return web.json_response(res)
@@ -763,6 +842,7 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
     app.router.add_post("/api/plan/round", h_round)
     app.router.add_post("/api/plan/feedback", h_feedback)
     app.router.add_post("/api/plan/node/{id}", h_patch)
+    app.router.add_post("/api/plan/stance/{axis}", h_stance)
     app.router.add_post("/api/plan/node/{id}/decide", h_decide)
     app.router.add_post("/api/plan/node/{id}/deliver", h_deliver)
     return plans

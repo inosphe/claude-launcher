@@ -81,6 +81,24 @@ _CLOSURE = {"type": "object", "properties": {
                               "your own when its disposition was plain (then it waits on nobody)"},
 }, "required": ["kind", "title"]}
 
+_INVARIANT = {"type": "object", "properties": {
+    **_NODE_COMMON,
+    "title": {"type": "string", "description": "the invariant as one statement the work must keep true"},
+    "detail": {"type": "string", "description": "its grounds, optional"},
+    "class": {"type": "string", "enum": ["obvious", "judgment"],
+              "description": "obvious: adopted as you propose it (the user may revise or exclude it); "
+                             "judgment (default): waits for the user's ruling before work starts"},
+}, "required": ["title"]}
+_STANCE_AXIS = {"type": "object", "properties": {
+    "level": {"type": "string", "enum": ["conservative", "standard", "aggressive"]},
+    "why": {"type": "string", "description": "the grounds for that level, one line"},
+}, "required": ["level", "why"]}
+_STANCE = {"type": "object", "description": "how bold the work may be; nothing waits on it. risk: risk taking; "
+                                            "exploration: how closely the existing design is explored and "
+                                            "tested; refactor: how far refactoring reaches. A level the user "
+                                            "set stays",
+           "properties": {"risk": _STANCE_AXIS, "exploration": _STANCE_AXIS, "refactor": _STANCE_AXIS}}
+
 _FULL = {"full": {"type": "boolean",
                   "description": "answer with the whole plan (every step and closure item) instead of the "
                                  "brief answer: revision, title, summary and, for plan_node, the changed node "
@@ -105,18 +123,25 @@ TOOLS = [
                     "revision: the plan's revision as you last read it (0 for the "
                     "first plan); a refusal carries the current plan -- the user may have just decided. "
                     "The answer is brief -- the plan's revision, title and summary (what waits on the user, "
-                    "whether it may close); plan_get or full=true reads the steps back. " + LANGUAGE,
+                    "whether it may close); plan_get or full=true reads the steps back. "
+                    "invariants: the statements the work must keep true, each 'obvious' or 'judgment' -- a "
+                    "judgment one (or one the user asked to revise) waits for their agree before work starts, an "
+                    "excluded one stays out, and what you leave out of the call stays as it is. stance: the "
+                    "level of each axis with its grounds. " + LANGUAGE,
      "inputSchema": {"type": "object", "properties": {
          "revision": {"type": "integer"},
          "title": {"type": "string", "description": "the plan's name: the goal in a few words"},
          "goal": {"type": "string", "description": "the goal and scope in one to three lines"},
          "issue": {"type": "string", "description": "the beads issue this plan is for"},
          "steps": {"type": "array", "items": _STEP},
-         "closure": {"type": "array", "items": _CLOSURE}, **_FULL,
+         "closure": {"type": "array", "items": _CLOSURE},
+         "invariants": {"type": "array", "items": _INVARIANT, "description": "left out: unchanged; []: none"},
+         "stance": _STANCE, **_FULL,
      }, "required": ["revision", "title"]}},
     {"name": "plan_node",
      "description": "Change one node of your plan: a step's status as you work (no revision needed), or its "
-                    "title, detail or options. Changing what the user decides on (title, detail, options) "
+                    "title, detail or options (an invariant's: title, detail, class; the user's agree or "
+                    "exclude is set aside only with reopen, a revise request is answered by rewording). Changing what the user decides on (title, detail, options) "
                     "asks the user again: your own default on a decision, or a failed or unchecked check, is "
                     "set aside. A decision the user answered is not: a change to its words is refused (here "
                     "and in plan_set) unless you give reopen with the reason the question changed -- then the "
@@ -132,6 +157,7 @@ TOOLS = [
          "id": {"type": "string", "description": "the node id"},
          "status": {"type": "string", "enum": ["todo", "doing", "done", "skipped", "blocked", "open"]},
          "title": {"type": "string"}, "detail": {"type": "string"},
+         "class": {"type": "string", "enum": ["obvious", "judgment"], "description": "an invariant's class"},
          "options": {"type": "array", "items": _OPTION},
          "reopen": {"type": "string", "description": "ask the user again about a settled verify item or "
                                                      "followup, or an answered decision (the user's answer "
@@ -263,14 +289,15 @@ def call_tool(name: str, args: dict) -> dict:
                  if v}
         return c.get("/api/plan/overview" + ("?" + urllib.parse.urlencode(query) if query else ""))
     if name == "plan_set":
-        body = {k: args[k] for k in ("revision", "title", "goal", "issue", "steps", "closure") if k in args}
+        body = {k: args[k] for k in ("revision", "title", "goal", "issue", "steps", "closure", "invariants",
+                                     "stance") if k in args}
         res = c.post("/api/plan", {**body, "session": me, "by": me})
         return res if args.get("full") else _brief_write(res)
     if name == "plan_node":
         nid = str(args.get("id") or "")
         if not nid:
             raise PlanMcpError("id is required")
-        body = {k: args[k] for k in ("title", "detail", "status", "options", "reopen") if k in args}
+        body = {k: args[k] for k in ("title", "detail", "status", "options", "reopen", "class") if k in args}
         res = c.post(f"/api/plan/node/{urllib.parse.quote(nid, safe='')}", {**body, "session": me, "by": me})
         return res if args.get("full") else _brief_write(res)
     if name == "plan_clear":

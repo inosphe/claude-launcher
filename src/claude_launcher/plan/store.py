@@ -34,6 +34,22 @@ plan here is the same intent cut down to what that person decides on:
             it over as an issue (claunch-i0whx) -- an optional result that
             reaches the session like a followup's and gates nothing.
 
+  invariants  the statements the work must keep true, which the user agrees
+            on before work starts (claunch-sq0g4.1). An ``invariant`` node
+            carries the statement (``title``), its grounds (``detail``) and
+            the session's ``class``: ``obvious`` (adopted as proposed, the
+            user may revise or exclude it) or ``judgment`` (waits on the
+            user's ruling: ``agree``, ``revise`` or ``exclude``). A revise
+            sets no result: it stands a ``revision_requested`` mark (like the
+            decision's re-discuss) that keeps the item waiting while the
+            session rewords it; an obvious item the user revised becomes a
+            ``judgment`` one. ``agree`` and ``exclude`` are results: an
+            excluded item stays listed and cannot be put back by rewording.
+  stance    how bold the work may be, on three axes (:data:`AXES`), each at
+            one of :data:`LEVELS` with a line of grounds. The session writes
+            it and nothing waits on it; the user may change a level, and a
+            level the user set is not overwritten by the session.
+
 The plan is one JSON document per session, written whole by the session
 (``set``) or one node at a time (``patch``). Two writers share it:
 
@@ -100,6 +116,16 @@ MAX_OPTIONS = 8
 MAX_OPTION_TEXT = 1_000
 
 STEP_KINDS = ("step", "decision")
+INVARIANT_KINDS = ("invariant",)
+#: the session's classification of an invariant (claunch-sq0g4.1)
+CLASSES = ("obvious", "judgment")
+#: the user's rulings on an invariant
+RULINGS = ("agree", "revise", "exclude")
+#: the stance axes (risk taking, how closely the existing design is explored
+#: and tested, how far refactoring reaches) and the levels each takes
+AXES = ("risk", "exploration", "refactor")
+LEVELS = ("conservative", "standard", "aggressive")
+MAX_STANCE_WHY = 400
 CLOSURE_KINDS = ("verify", "followup", "note")
 STEP_STATUS = ("todo", "doing", "done", "skipped", "blocked")
 FOLLOWUP_STATUS = ("open", "done")
@@ -125,14 +151,15 @@ FINISHED = ("done", "skipped")
 
 #: The document keys a plan row stores. ``run`` and ``round`` are written by
 #: ``new_round`` only; every other write keeps them.
-DOC_KEYS = ("title", "goal", "issue", "context", "steps", "closure", "run", "round")
+DOC_KEYS = ("title", "goal", "issue", "context", "steps", "closure", "invariants", "stance", "run", "round")
 MAX_RUN = 120
 
 #: What the user decides on, per kind: a change to any of these moves the
 #: node's ``rev`` and takes its result away -- except on a closure node whose
 #: result :func:`_kept` holds (claunch-jw1v2).
 CONTENT = {"step": ("title", "detail", "under"), "decision": ("title", "detail", "options", "under"),
-           "verify": ("title", "detail"), "followup": ("title", "detail"), "note": ("title", "detail")}
+           "verify": ("title", "detail"), "followup": ("title", "detail"), "note": ("title", "detail"),
+           "invariant": ("title", "detail", "class")}
 
 
 def _kept(node: Optional[dict]) -> bool:
@@ -159,25 +186,27 @@ def _user_answered(node: Optional[dict]) -> bool:
     it go -- s7073 lost four that way rewriting its plan for a title
     (claunch-qbrii) -- so a write that changes its words is refused unless
     it reopens it (``patch(..., reopen=<reason>)``)."""
-    if not node or node.get("kind") != "decision":
+    if not node or node.get("kind") not in ("decision", "invariant"):
         return False
     res = node.get("result") or {}
+    if node["kind"] == "invariant":
+        return bool(res.get("ruling"))   # agree or exclude: the user's, never the session's
     return bool(res.get("choice")) and res.get("by") != "agent"
 
 
-def _answered_error(ids: list) -> "PlanError":
+def _answered_error(ids: list, noun: str = "decision") -> "PlanError":
     names = ", ".join(ids)
     return PlanError(
-        f"the user already answered decision {names}; this write changes its title, detail, options, "
-        "under or kind and would set that answer aside. Keep it a decision with its words exactly as "
+        f"the user already answered {noun} {names}; this write changes its title, detail, options, "
+        f"class, under or kind and would set that answer aside. Keep it a {noun} with its words exactly as "
         "plan_get returns them, or -- when the question itself changed and the user must answer again -- "
         "reopen it on purpose: plan_node(id=<id>, reopen=<what changed>, ...the new words).")
 
 
-def _dropped_error(ids: list) -> "PlanError":
+def _dropped_error(ids: list, noun: str = "decision") -> "PlanError":
     names = ", ".join(ids)
     return PlanError(
-        f"the user already answered decision {names}; this plan_set leaves it out (or gives it another id) "
+        f"the user already answered {noun} {names}; this plan_set leaves it out (or gives it another id) "
         "and would lose that answer without a trace. Send it back with the id and words plan_get returns. "
         "To take it out on purpose, reopen it first -- plan_node(id=<id>, reopen=<why it goes>) moves the "
         "answer to previous -- then leave it out of the next plan_set (claunch-uvs3q).")
@@ -392,6 +421,10 @@ class _Builder:
             node["options"] = _options(raw.get("options"))
         elif raw.get("options") not in (None, []):
             raise PlanError(f"only a decision has options (node {nid!r} is a {kind})")
+        if kind == "invariant":
+            self.invariant_class(node, raw)
+        elif raw.get("class") not in (None, ""):
+            raise PlanError(f"only an invariant has a class (node {nid!r} is a {kind})")
         under = raw.get("under")
         if under not in (None, ""):
             under = _text(under, f"node {nid!r} under", MAX_TITLE, required=True)
@@ -434,6 +467,21 @@ class _Builder:
             node["children"] = [self.node(c, STEP_KINDS, depth + 1, node) for c in children]
         return node
 
+    def invariant_class(self, node: dict, raw: dict) -> None:
+        """An invariant's ``class``: the session's, ``judgment`` unless it
+        says ``obvious``. One the user revised keeps ``judgment`` whatever
+        the session writes, so rewording it cannot make it adopted again."""
+        cls = raw.get("class")
+        if cls in (None, ""):
+            cls = "judgment"
+        if cls not in CLASSES:
+            raise PlanError(f"an invariant's class is one of {', '.join(CLASSES)}, not {cls!r}")
+        old = self.old.get(node["id"]) or {}
+        if old.get("kind") == "invariant" and old.get("class_was"):
+            cls = "judgment"
+            node["class_was"] = old["class_was"]
+        node["class"] = cls
+
     def carry(self, node: dict, old: Optional[dict]) -> bool:
         """The user's result survives only on the content it was given for,
         or on a settled closure node (:func:`_kept`) whatever its words.
@@ -457,8 +505,8 @@ class _Builder:
         if same or _kept(old):
             node["rev"] = old["rev"]
             node["result"] = old.get("result")
-            for key in ("previous", "reopened", "rediscussed"):
-                if old.get(key):
+            for key in ("previous", "reopened", "rediscussed", "revision_requested", "class_was"):
+                if old.get(key) and key not in node:
                     node[key] = old[key]
             return not same
         if _user_answered(old):
@@ -468,6 +516,10 @@ class _Builder:
         gone = old.get("result") or old.get("previous")
         if gone:
             node["previous"] = gone
+        if old.get("revision_requested"):
+            # reworded after the user's revise: the request is answered, and
+            # what it asked stays on the node for the pane to show
+            node["revised_from"] = old["revision_requested"]
         return False
 
 
@@ -511,7 +563,8 @@ def _parents(doc: Optional[dict]) -> dict:
 def _index(doc: Optional[dict]) -> dict:
     if not doc:
         return {}
-    return {n["id"]: n for n in [*walk(doc.get("steps") or []), *(doc.get("closure") or [])]}
+    return {n["id"]: n for n in [*walk(doc.get("steps") or []), *(doc.get("closure") or []),
+                                 *(doc.get("invariants") or [])]}
 
 
 LEFTOVER = ("carry", "require_disposed")
@@ -544,6 +597,95 @@ def closure_blocker(node: dict) -> Optional[tuple]:
     if res.get("action") != "drop" and node.get("status") != "done":
         return (f"followup kept ({res.get('action')}) and not done", "session")
     return None
+
+
+def invariant_blocker(node: dict) -> Optional[tuple]:
+    """(why, who) while an invariant waits on the user, else None.
+
+    A ``judgment`` item waits for the user's ruling; an item the user asked
+    to revise waits until they agree to, or exclude, what the session wrote
+    back -- agreement is what lets work start, and a revise is not one.
+    ``obvious`` items are adopted and wait on nobody; ``agree`` and
+    ``exclude`` are settled."""
+    if (node.get("result") or {}).get("ruling"):
+        return None
+    if node.get("revision_requested"):
+        return ("revision requested", "user")
+    if node.get("class") == "judgment":
+        return ("judgment needed", "user")
+    return None
+
+
+def invariant_state(node: dict) -> str:
+    """The pane's word for an invariant: adopted, pending, revision_requested,
+    agree or exclude (the user's ruling)."""
+    ruling = (node.get("result") or {}).get("ruling")
+    if ruling:
+        return ruling
+    if node.get("revision_requested"):
+        return "revision_requested"
+    return "pending" if node.get("class") == "judgment" else "adopted"
+
+
+def _title_key(title: str) -> str:
+    return " ".join((title or "").split()).casefold()
+
+
+def _excluded_error(node_id: str, other: str) -> "PlanError":
+    return PlanError(
+        f"the user excluded invariant {other}, and {node_id} says the same thing. An excluded invariant stays "
+        "excluded: leave it out of the plan, or -- if the statement really changed -- reword it under "
+        f"{other}'s id with plan_node(id={other!r}, reopen=<what changed>, ...).")
+
+
+def _noun(ids: list, before: Optional[dict]) -> str:
+    """``invariant`` when every id is one of the plan's invariants, else ``decision``."""
+    index = _index(before)
+    kinds = {(index.get(i) or {}).get("kind") for i in ids}
+    return "invariant" if kinds == {"invariant"} else "decision"
+
+
+def _check_excluded(before: Optional[dict], written: list) -> None:
+    """An invariant the user excluded stays out: a node with another id that
+    states the same thing would put it back unseen."""
+    excluded = {_title_key(n["title"]): n["id"] for n in (before or {}).get("invariants") or []
+                if (n.get("result") or {}).get("ruling") == "exclude"}
+    for node in written:
+        other = excluded.get(_title_key(node["title"]))
+        if other and other != node["id"]:
+            raise _excluded_error(node["id"], other)
+
+
+def _stance_write(old: dict, raw) -> dict:
+    """The stance after a session write (``raw`` None leaves it). Each axis
+    the session names needs a ``level`` and the ``why`` behind it; one the
+    user set keeps its level -- the session may only restate it."""
+    out = json.loads(json.dumps(old or {}))
+    if raw is None:
+        return out
+    if not isinstance(raw, dict):
+        raise PlanError(f"stance is {{axis: {{level, why}}}} with axes {', '.join(AXES)}")
+    for axis, item in raw.items():
+        if axis not in AXES:
+            raise PlanError(f"stance axis {axis!r} is one of {', '.join(AXES)}")
+        if not isinstance(item, dict):
+            raise PlanError(f"stance {axis} is {{level, why}}")
+        level = item.get("level")
+        if level not in LEVELS:
+            raise PlanError(f"stance {axis} level is one of {', '.join(LEVELS)}, not {level!r}")
+        why = _text(item.get("why"), f"stance {axis} why", MAX_STANCE_WHY, required=True)
+        cur = out.get(axis)
+        if cur is None:
+            out[axis] = {"level": level, "why": why, "by": "session", "rev": 1, "at": _now()}
+        elif cur["by"] == USER and cur["level"] != level:
+            raise PlanError(f"the user set stance {axis} to {cur['level']!r}; the session does not change it "
+                            f"(you wrote {level!r}). Keep {cur['level']!r}, or raise it in a thread")
+        elif (cur["level"], cur["why"]) != (level, why):
+            new = {**cur, "level": level, "why": why, "rev": cur["rev"] + 1, "at": _now()}
+            if cur["level"] != level:
+                new["previous"] = {"level": cur["level"], "why": cur["why"], "by": cur["by"]}
+            out[axis] = new
+    return {axis: out[axis] for axis in AXES if axis in out}
 
 
 def _round_value(value, name: str = "round") -> int:
@@ -601,6 +743,11 @@ def summarize(doc: dict) -> dict:
         held = closure_blocker(n)
         if held:
             block(n, *held)
+    invariants = doc.get("invariants") or []
+    for n in invariants:
+        held = invariant_blocker(n)
+        if held:
+            block(n, *held)
     waiting = [b for b in blockers if b["who"] == "user"]
     return {
         "steps": s_total, "done": s_done,
@@ -611,7 +758,10 @@ def summarize(doc: dict) -> dict:
         "followups": sum(1 for n in closure if n["kind"] == "followup"),
         "notes": sum(1 for n in closure if n["kind"] == "note"),
         "waiting": len(waiting),
-        "waiting_decisions": sum(1 for b in waiting if b["kind"] == "decision"),
+        "waiting_decisions": sum(1 for b in waiting if b["kind"] in ("decision", "invariant")),
+        "invariants": len(invariants),
+        "waiting_invariants": sum(1 for b in waiting if b["kind"] == "invariant"),
+        "stance": {axis: v["level"] for axis, v in (doc.get("stance") or {}).items()},
         "deferred": sum(1 for n in closure if n["kind"] == "verify"
                         and (n.get("result") or {}).get("verdict") == "deferred"),
         "blocked": sum(1 for n in steps if n["kind"] == "step" and n.get("status") == "blocked"),
@@ -663,7 +813,9 @@ class PlanStore:
     def _row(r: Optional[sqlite3.Row]) -> Optional[dict]:
         if r is None:
             return None
-        return {"session": r["session"], "revision": int(r["revision"]), **json.loads(r["doc"]),
+        # a plan written before the two sections existed reads as having none
+        return {"session": r["session"], "revision": int(r["revision"]), "invariants": [], "stance": {},
+                **json.loads(r["doc"]),
                 "summary": json.loads(r["summary"]), "created_at": r["created_at"], "updated_at": r["updated_at"]}
 
     def _load(self, db, session: str) -> Optional[dict]:
@@ -740,7 +892,8 @@ class PlanStore:
             src = self._load(db, source)
             if src is None:
                 return False
-            body = {k: src.get(k) for k in ("title", "goal", "issue", "context", "steps", "closure")}
+            body = {k: src.get(k) for k in ("title", "goal", "issue", "context", "steps", "closure",
+                                            "invariants", "stance")}
             self._store(db, target, None, body)
             self._event(db, target, actor, "copy", 1, data={"from": source})
             return True
@@ -748,15 +901,23 @@ class PlanStore:
     # -- the session's writes ---------------------------------------------
 
     def set(self, actor: str, session: str, revision, *, title, goal=None, issue=None, steps=None, closure=None,
-            context: Optional[dict] = None) -> dict:
+            context: Optional[dict] = None, invariants=None, stance=None) -> dict:
         """Write the whole plan. ``revision`` is the one last read, 0 when
-        the session has no plan yet."""
+        the session has no plan yet.
+
+        ``invariants`` and ``stance`` are the two sections of claunch-sq0g4.1.
+        Left out (None) they stay as they are, so a session that does not know
+        them cannot lose them by rewriting its steps; ``invariants=[]`` clears
+        the list (an answered item still refuses that, like any other node).
+        ``stance`` is ``{axis: {level, why}}`` and writes the axes it names."""
         self._owner(session, actor)
         revision = _revision(revision, floor=0)
         if steps is not None and not isinstance(steps, list):
             raise PlanError("steps must be a list of nodes")
         if closure is not None and not isinstance(closure, list):
             raise PlanError("closure must be a list of nodes")
+        if invariants is not None and not isinstance(invariants, list):
+            raise PlanError("invariants must be a list of nodes")
         title = _text(title, "title", MAX_TITLE, required=True)
         goal = _text(goal, "goal", MAX_GOAL)
         issue = _text(issue, "issue", 80) or None
@@ -769,19 +930,28 @@ class PlanStore:
                     "(the user may have decided on it). Read it again and rewrite it from what it says now.",
                     current=before)
             build = _Builder(_index(before))
+            kept = None
+            if invariants is None:
+                # left out: untouched -- their ids stay taken so nothing else reuses them
+                kept = json.loads(json.dumps((before or {}).get("invariants") or []))
+                build.ids.update(n["id"] for n in kept)
             doc = {"title": title, "goal": goal, "issue": issue,
                    "context": context if context is not None else (before or {}).get("context") or {},
                    "steps": [build.node(n, STEP_KINDS, 1) for n in steps or []],
                    "closure": [build.node(n, CLOSURE_KINDS, 1) for n in closure or []],
+                   "invariants": kept if kept is not None else
+                   [build.node(n, INVARIANT_KINDS, 1) for n in invariants],
+                   "stance": _stance_write((before or {}).get("stance") or {}, stance),
                    "run": (before or {}).get("run"), "round": (before or {}).get("round")}
             if build.answered:
-                raise _answered_error(build.answered)
+                raise _answered_error(build.answered, _noun(build.answered, before))
+            _check_excluded(before, doc["invariants"])
             # An answered decision this write leaves out -- or sends under
             # another id -- would go without even a ``previous``: refused
             # like a reword; taking it out goes through reopen (claunch-uvs3q).
             dropped = [n["id"] for n in _index(before).values() if _user_answered(n) and n["id"] not in build.ids]
             if dropped:
-                raise _dropped_error(dropped)
+                raise _dropped_error(dropped, _noun(dropped, before))
             # A node carried from an earlier round that the user still owes
             # stays even when this write leaves it out.
             for old in (before or {}).get("closure") or []:
@@ -808,14 +978,15 @@ class PlanStore:
         reason is kept on the node for the pane to show."""
         self._owner(session, actor)
         fields = {k: v for k, v in fields.items() if v is not None}
-        unknown = set(fields) - {"title", "detail", "status", "options"}
+        unknown = set(fields) - {"title", "detail", "status", "options", "class"}
         if unknown:
-            raise PlanError(f"a node patch takes title, detail, status and options, not {', '.join(sorted(unknown))}")
+            raise PlanError(f"a node patch takes title, detail, status, options and class, "
+                            f"not {', '.join(sorted(unknown))}")
         reason = _text(reopen, "reopen", MAX_NOTE) if reopen is not None else ""
         if reopen is not None and not reason:
             raise PlanError("reopen takes a reason: what changed in what the user checked")
         if not fields and not reason:
-            raise PlanError("nothing to change: give title, detail, status, options or reopen")
+            raise PlanError("nothing to change: give title, detail, status, options, class or reopen")
         with self._write() as db:
             before = self._load(db, session)
             if before is None:
@@ -825,13 +996,15 @@ class PlanStore:
                 raise NotFound(f"the plan of {session} has no node {node_id!r}")
             doc = json.loads(json.dumps({k: before[k] for k in DOC_KEYS if k in before}))
             target = _index(doc)[node_id]
-            raw = {**{k: target.get(k) for k in ("id", "kind", "title", "detail", "status", "options", "under")},
-                   **fields}
+            raw = {**{k: target.get(k) for k in ("id", "kind", "title", "detail", "status", "options", "under",
+                                                 "class")}, **fields}
             build = _Builder({node_id: old})
             fresh = build.node({**raw, "children": []}, (target["kind"],), 1, _parents(doc).get(node_id))
             fresh.pop("children", None)
             if build.answered and not reason:
-                raise _answered_error(build.answered)
+                raise _answered_error(build.answered, _noun(build.answered, before))
+            if fresh["kind"] == "invariant":
+                _check_excluded(before, [fresh])
             if fresh["kind"] == "decision":
                 for child in target.get("children") or []:
                     opt = next((o for o in fresh["options"] if o["label"] == child.get("under")), None)
@@ -839,10 +1012,10 @@ class PlanStore:
                         raise PlanError(f"node {child['id']} sits under option {child['under']!r}, which these "
                                         f"options drop or reject; move it with plan_set first")
             if reason:
-                if not old.get("result") or old["kind"] not in (*CLOSURE_KINDS, "decision"):
+                if not old.get("result") or old["kind"] not in (*CLOSURE_KINDS, "decision", "invariant"):
                     raise PlanError(f"node {node_id} has no settled result to reopen (only an answered decision "
-                                    "-- the user's answer or your own default -- a checked verify item or a "
-                                    "disposed followup reopens)")
+                                    "-- the user's answer or your own default -- an agreed or excluded "
+                                    "invariant, a checked verify item or a disposed followup reopens)")
                 fresh["previous"] = old["result"]
                 fresh["result"] = None
                 fresh["rev"] = old["rev"] + 1
@@ -998,19 +1171,20 @@ class PlanStore:
                                "ORDER BY id DESC LIMIT 1", (session, run, rnd)).fetchone()
         if r is None:
             return None
-        return {"session": session, "revision": int(r["revision"]), **json.loads(r["doc"]),
-                "run": r["run"], "round": r["round"],
+        return {"session": session, "revision": int(r["revision"]), "invariants": [], "stance": {},
+                **json.loads(r["doc"]), "run": r["run"], "round": r["round"],
                 "summary": json.loads(r["summary"]), "created_at": r["opened_at"], "updated_at": r["closed_at"],
                 "closed_at": r["closed_at"], "key": round_key(r["run"], r["round"]), "sealed": True}
 
     # -- the user's write --------------------------------------------------
 
     def decide(self, actor: str, session: str, node_id: str, rev, *, choice=None, verdict=None, action=None,
-               note=None) -> dict:
+               note=None, ruling=None) -> dict:
         """The user's result on one node: a decision's ``choice`` (an option
         label, or the store's :data:`REDISCUSS` -- which takes no choice but
         asks the session to rework the decision), a verify item's ``verdict`` (passed / failed / deferred), a followup's
-        ``action`` (here / issue / drop) or a note's optional ``action`` (here / issue). ``rev`` is the node's as the user
+        ``action`` (here / issue / drop), a note's optional ``action`` (here / issue) or an
+        invariant's ``ruling`` (agree / revise / exclude; revise needs a note). ``rev`` is the node's as the user
         saw it. Returns ``{"plan", "node", "previous"}``, plus ``rediscuss``
         when that was the choice."""
         if actor != USER:
@@ -1029,12 +1203,37 @@ class PlanStore:
                 raise Conflict(f"node {node_id} is at rev {node['rev']}, not {rev}: the session changed it since "
                                "you read it. Read it again and decide on what it says now.", current=before)
             kind = node["kind"]
-            given = {k for k, v in (("choice", choice), ("verdict", verdict), ("action", action)) if v}
-            want = {"decision": "choice", "verify": "verdict", "followup": "action", "note": "action"}.get(kind)
+            given = {k for k, v in (("choice", choice), ("verdict", verdict), ("action", action),
+                                    ("ruling", ruling)) if v}
+            want = {"decision": "choice", "verify": "verdict", "followup": "action", "note": "action",
+                    "invariant": "ruling"}.get(kind)
             if want is None:
                 raise PlanError(f"node {node_id} is a {kind}: the session moves it, there is nothing to decide")
             if given != {want}:
                 raise PlanError(f"a {kind} takes {want} (and an optional note)")
+            if kind == "invariant" and ruling == "revise":
+                # Like the decision's re-discuss: no result, so the item stays
+                # unsettled and waits on the user while the session rewords it
+                # (no reopen needed -- it holds no answer). An obvious item
+                # the user objects to becomes a judgment one: what the session
+                # writes back is agreed on, not assumed (claunch-sq0g4.1).
+                if not note:
+                    raise PlanError("a revise needs a note: what the statement should say instead")
+                previous = node.get("result")
+                if previous:
+                    node["previous"] = previous
+                node["result"] = None
+                node["revision_requested"] = {"note": note, "at": _now()}
+                if node.get("class") != "judgment":
+                    node["class_was"] = node.get("class")
+                    node["class"] = "judgment"
+                    node["rev"] += 1
+                node.pop("reopened", None)
+                after = self._store(db, session, before, doc)
+                self._event(db, session, USER, "decide", after["revision"], node_id,
+                            {"revise": node["revision_requested"], "previous": previous})
+                return {"plan": after, "node": _index(after)[node_id], "previous": previous,
+                        "revise": node["revision_requested"]}
             if kind == "decision" and choice == REDISCUSS:
                 # The store's own choice (claunch-fiv0g): the user cannot pick
                 # among the session's options and asks it to rework the
@@ -1072,6 +1271,11 @@ class PlanStore:
                 # rewrite from taking a default and hide the re-discuss button.
                 node.pop("rediscussed", None)
                 result = {"choice": choice, "by": USER}
+            elif kind == "invariant":
+                if ruling not in RULINGS:
+                    raise PlanError(f"a ruling is one of {', '.join(RULINGS)}")
+                node.pop("revision_requested", None)   # agreed or excluded: the request is settled
+                result = {"ruling": ruling, "by": USER}
             elif kind == "verify":
                 if verdict not in VERDICTS:
                     raise PlanError(f"a verdict is one of {', '.join(VERDICTS)}")
@@ -1098,6 +1302,48 @@ class PlanStore:
             after = self._store(db, session, before, doc)
             self._event(db, session, USER, "decide", after["revision"], node_id, {"result": result})
         return {"plan": after, "node": _index(after)[node_id], "previous": previous}
+
+    def set_stance(self, actor: str, session: str, axis: str, rev, *, level, note=None) -> dict:
+        """The user's change to one stance axis (claunch-sq0g4.1). ``rev`` is
+        the axis' as the user saw it; the session rewording that axis since
+        moves it and refuses the click, like a decision's. The level the user
+        picks stays: the session may restate it but not write another.
+        Returns ``{"plan", "axis", "node", "previous", "changed"}`` -- ``node``
+        is the axis' state, ``previous`` the ``{level, why, by}`` it replaced."""
+        if actor != USER:
+            raise Forbidden("only the user changes the stance")
+        if axis not in AXES:
+            raise PlanError(f"stance axis {axis!r} is one of {', '.join(AXES)}")
+        if level not in LEVELS:
+            raise PlanError(f"a stance level is one of {', '.join(LEVELS)}, not {level!r}")
+        rev = _revision(rev, "rev")
+        note = _text(note, "note", MAX_NOTE)
+        with self._write() as db:
+            before = self._load(db, session)
+            if before is None:
+                raise NotFound(f"{session} has no plan")
+            doc = json.loads(json.dumps({k: before[k] for k in DOC_KEYS if k in before}))
+            cur = (doc.get("stance") or {}).get(axis)
+            if cur is None:
+                raise NotFound(f"the plan of {session} has no stance on {axis}", current=before)
+            if cur["rev"] != rev:
+                raise Conflict(f"stance {axis} is at rev {cur['rev']}, not {rev}: the session changed it since "
+                               "you read it. Read it again and decide on what it says now.", current=before)
+            previous = {"level": cur["level"], "why": cur["why"], "by": cur["by"]}
+            changed = cur["level"] != level
+            if changed:
+                cur["previous"] = previous
+                cur["rev"] += 1
+            cur.update({"level": level, "by": USER, "at": _now()})
+            if note:
+                cur["note"] = note
+            else:
+                cur.pop("note", None)
+            after = self._store(db, session, before, doc)
+            self._event(db, session, USER, "stance", after["revision"], axis,
+                        {"level": level, "previous": previous, "note": note})
+        return {"plan": after, "axis": axis, "node": after["stance"][axis], "previous": previous,
+                "changed": changed}
 
     def feedback(self, actor: str, session: str, *, text, node=None) -> dict:
         """The user's free comment on the plan (or one node of it). Kept as
