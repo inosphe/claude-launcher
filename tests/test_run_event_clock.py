@@ -356,7 +356,11 @@ def test_session_shutdown_marks_the_ending_as_requested():
     Session.shutdown, not Session.kill."""
     from claude_launcher.daemon.session import Session
 
-    fake = SimpleNamespace(exited=False, kill_requested=False, _deferred_deliveries=set())
+    # ``_finished``/``_finishing`` are class attributes of a real Session
+    # (session.py: ``_finishing: bool = False``), so a stand-in that leaves
+    # them out no longer models the object shutdown reads (claunch-rcl3h).
+    fake = SimpleNamespace(exited=False, kill_requested=False, _deferred_deliveries=set(),
+                           _finished=False, _finishing=False)
 
     def terminate(force=False):
         fake.exited = True
