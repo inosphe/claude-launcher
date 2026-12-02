@@ -2232,6 +2232,62 @@ const bubbleFire = (node, type = "click") => {
     P.unmount();
   }
 
+  /* a held press on the 답변 대기 gate card's 「nudge 끄기」 (claunch-5pyem.1
+     rework): the gate card's stop went out unmarked, so the shared
+     `:disabled { opacity: .55 }` left it greyed -- which reads as unavailable
+     rather than as sent. It carries the same pressed mark as the bubble's,
+     and the jump to the card stays offered while the stop is out. */
+  {
+    let releaseGate = null;
+    let gateStopped = false;
+    const gateAsks = () => [{thread: "th-g", title: "Gate", status: "open", seq: 7,
+                             id: "m-00000007", at: "2026-10-13T00:00:07+00:00", type: "approve",
+                             gate: {kind: "approve", scope: "s7443@main", child: null},
+                             text: "gate?",
+                             nudge: gateStopped ? {count: 1, next_at: null, stopped_at: 9}
+                                                : {count: 1, next_at: 12}}];
+    const gapi = async (p, opts = {}) => {
+      if (opts && opts.method === "POST" && p.endsWith("/nudge-stop")) {
+        await new Promise((r) => { releaseGate = r; });
+        gateStopped = true;
+        return {ok: true, status: 200, json: async () => ({})};
+      }
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) {
+        doc = {session: "s1", open: 1, agent_seq: 7, guest_threads: [], asks: gateAsks(),
+               threads: [{id: "th-g", title: "Gate", status: "open", opened_by: "agent",
+                          last_seq: 7, last: {author: "agent", body: "m7"}}]};
+      } else if (p.startsWith("/api/threads/th-g?")) {
+        doc = {thread: {id: "th-g", title: "Gate", status: "open", session: "s1"}, messages: []};
+      }
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const gh = document.createElement("div");
+    P.mount(gh, "s1", {api: gapi, storageKey: "gk"});
+    await settle();
+    gh.querySelectorAll(".th-side-tab")[1].fire("click");
+    await settle();
+    const gstop = gh.querySelector(".th-askitem").querySelector(".th-ask-nudge-stop");
+    assert.ok(gstop && gstop.textContent === "nudge 끄기", "the gate card offers 「nudge 끄기」");
+    gstop.fire("click");
+    await settle();
+    const gcard = gh.querySelector(".th-askitem");
+    const gheld = gcard.querySelector(".th-ask-nudge-stop");
+    assert.ok(gheld && gheld.textContent === "전송 중…",
+              "the pressed gate stop reads 「전송 중…」");
+    assert.ok(gheld.classList.contains("th-ask-btn-pressed"),
+              "and carries the pressed mark");
+    assert.ok(gheld.disabled, "and is disabled while it is out");
+    assert.ok(gcard.querySelector(".th-askitem-go"),
+              "the jump to the gate's card stays offered while the stop is out");
+    releaseGate();
+    releaseGate = null;
+    await settle();
+    assert.ok(gh.querySelector(".th-askitem").querySelector(".th-ask-nudge-off"),
+              "a landed stop says 「nudge 꺼짐」");
+    P.unmount();
+  }
+
   /* a cflow run gate (claunch-1kd6q): the entry the daemon wrote for a run's
      ask draws the gate chip and the run's own buttons; pressing one posts the
      run's option name as the decision. A gate the run no longer waits on

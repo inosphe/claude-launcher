@@ -2998,13 +2998,22 @@ function ThreadsPaneModule(deps) {
         if (a.nudge && a.nudge.stopped_at) {
           acts.append(node("small", "th-ask-nudge-off", "nudge 꺼짐"));
         } else if (a.nudge) {
-          const stop = node("button", "term-btn th-ask-nudge-stop",
-                            inflight.has(`nudge:${a.thread}:${a.seq}`) ? "전송 중…" : "nudge 끄기");
+          // The gate card's stop is marked exactly as the bubble's and the
+          // answer cards' are (claunch-5pyem.1 rework): without the pressed
+          // class the shared `:disabled { opacity: .55 }` leaves the button
+          // greyed, which reads as unavailable rather than as sent.
+          const gateKey = `${a.thread}:${a.seq}`;
+          const gateStopPressed = pressOut(gateKey) && askPressed.get(gateKey) === "nudge";
+          const stop = node("button", "term-btn th-ask-nudge-stop"
+                            + (gateStopPressed ? " th-ask-btn-pressed" : ""),
+                            pressLabel(gateKey, "nudge", "nudge 끄기"));
           stop.type = "button";
-          stop.disabled = inflight.has(`nudge:${a.thread}:${a.seq}`);
+          stop.disabled = pressOut(gateKey);
           stop.title = "이 게이트 질문이 답을 기다리는 동안 반복되는 알림만 끕니다. 런의 게이트는 그대로입니다.";
           stop.addEventListener("click", (ev) => {
             if (ev && ev.stopPropagation) ev.stopPropagation();
+            askPressed.set(gateKey, "nudge");
+            askErrors.delete(gateKey);
             stopNudge(a.thread, a.seq);
           });
           acts.append(stop);
@@ -3904,7 +3913,8 @@ function ThreadsPaneModule(deps) {
                                     // a press on an ask card (its pressed button, claunch-5pyem.1) and a
                                     // nudge stop change the card while they are out: the list redraws them
                                     [...inflight].filter((k) => /^(ask|nudge):/.test(k)).sort(),
-                                    [...askPressed].filter(([k]) => inflight.has(`ask:${k}`)),
+                                    // both routes, so the gate card's held stop redraws with its mark
+                                    [...askPressed].filter(([k]) => pressOut(k)),
                                     (attached.get("") || []).length, forkOn, forkOwner, forkCap]);
     if (!typingIn(side) && (sideSig !== drawn.side || !side.firstChild)) {
       drawn.side = sideSig;
