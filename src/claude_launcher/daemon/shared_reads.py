@@ -53,12 +53,13 @@ refresh per build, backing off while the fleet is quiet. That is why
 closes: a 4 s ``max_age`` against an 8 s build meant every poll rebuilt.
 
 The cadence follows the readers (claunch-0ephi.14). A write wakes the builder
-for one build, and a read brings the next build forward to within
-:data:`MIN_GAP` and restarts its backoff, so an open dashboard is followed at
-the poll cadence. A name nothing has read for :data:`READER_IDLE` seconds is
-held at :data:`MAX_IDLE` whatever its bytes do -- a live rail's bytes change
-with every session's activity, so "the same bytes twice" alone never backed it
-off.
+for one build, and a read of a key it warms brings the next build forward to
+within :data:`MIN_GAP` and restarts its backoff, so an open dashboard is
+followed at the poll cadence; a read of a key it does not warm is the request
+path's own and does not count. A name nothing has warmed-key-read for
+:data:`READER_IDLE` seconds is held at :data:`MAX_IDLE` whatever its bytes
+do -- a live rail's bytes change with every session's activity, so "the same
+bytes twice" alone never backed it off.
 """
 
 from __future__ import annotations
@@ -779,15 +780,22 @@ class SharedReads:
         key = self.key(name, request)
         counters = self._counters[name]
         state = self._builder_states.get(name)
-        now = self.clock()
-        with self._lock:
-            # A read is the builder's second signal, beside a write: the next
-            # build is due within MIN_GAP and the backoff starts over, so a
-            # dashboard that just opened is followed at the same cadence as one
-            # that never stopped polling. ``min`` of ``next_at`` never delays a
-            # build, only brings an idle one forward.
-            counters.last_hit = now
-            if state is not None:
+        # A read is the builder's second signal, beside a write: the next
+        # build is due within MIN_GAP and the backoff starts over, so a
+        # dashboard that just opened is followed at the same cadence as one
+        # that never stopped polling. ``min`` of ``next_at`` never delays a
+        # build, only brings an idle one forward.
+        #
+        # Only a read of a key the builder warms is that signal. A key it
+        # does not warm (``state=ended``, ``fields=timeline``) is served by
+        # the request path alone and never by a precompute, so counting it
+        # as a reader kept the builder awake for an answer nobody would take
+        # from it (the review's finding, claunch-0ephi.14).
+        warmed = state is not None and key in state.spec_keys
+        if warmed:
+            now = self.clock()
+            with self._lock:
+                counters.last_hit = now
                 state.interval = MIN_GAP
                 state.next_at = min(state.next_at, now + MIN_GAP)
         served = self._served_by_builder(name, key)
@@ -809,7 +817,6 @@ class SharedReads:
         # Reading the override only in the warmed branch left a name without a
         # builder at the base max_age while ``stats()`` reported the override
         # (claunch-628aj review: 1.5 s held for 4 s).
-        warmed = state is not None and key in state.spec_keys
         age = self.max_age_for(name) if state is None or warmed else self.max_age
         with self._lock:
             stored = self._stored.get(key)
