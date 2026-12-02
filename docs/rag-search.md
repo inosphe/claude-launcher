@@ -46,6 +46,7 @@ rag:
   candidates: 40        # vector hits widened before reranking
   rerank_top: 12        # of those, how many the reranker scores
   watch_interval: 30    # seconds between checks of each board's .beads files; 0 = off
+  index_comments: true  # unified corpus reads each issue's comments too (claunch-cfvwg.5)
 ```
 
 `source` picks which row is in force (claunch-dkrqf, claunch-pxxn4).
@@ -434,6 +435,36 @@ records. The per-board and per-session collections hold the issues and the
 session definitions respectively; neither holds the comments or the session
 records. So `rag reindex --kind unified` does not rebuild a board's index —
 those are separate collections, one per board.
+
+The comments are in the corpus only because the corpus asks for them:
+`bd show` omits comments unless `--include-comments` is given, and the
+corpus appends that flag to its own read — no other `bd show` caller does,
+so the issue detail view and the milestone readers keep the smaller,
+comment-free answer (claunch-cfvwg.5). The `rag.index_comments` switch
+(default `true`, the "이슈 코멘트도 색인" checkbox under Settings ▸ Search
+settings ▸ 고급 설정) turns it off without a code change; off is the
+pre-switch corpus — the same documents, cache and pass as before the flag
+existed. Turning it back on re-reads every board on the next pass, because
+the cache holds records of one shape and the switch empties it (the stamp
+that drives incremental reads, `(updated_at, comment_count)`, cannot tell a
+comment-only write from an unchanged row once the shape has moved).
+
+A board reached over the relay keeps the flag out: `bd serve` has no
+`include_comments` query key and the remote backend refuses `show` with
+flags, so a remote board's corpus pass reads exactly as before and its
+comments stay out (its rows carry `comments_omitted`). The switch applies to
+locally reached boards, which is every board in a single-machine setup.
+
+What it costs, measured on this machine (claunch board, 2026-12-02): the
+`bd show` call itself showed no difference beyond run-to-run noise (4–14 s
+per 40 ids either way), the response carried 0.6–1.5 KB of JSON per comment,
+the corpus cache went from 22.5 MB to 71–140 MB of Python objects for one
+board, and the corpus grew by 52,634 documents. A unified pass over the
+whole fleet took **362 s** (`started_at` 16:37:47Z → `finished_at`
+16:43:49Z) before the change, with 155,242 documents and no backfill; the
+first pass after the change must embed the added comments once, and that
+time is not yet measured — a daemon restart is needed to load the new code,
+and the measurement is recorded on the issue when it runs.
 
 `all` was the name of that corpus before the rename (claunch-7aujp.1). It is
 no longer a value anyone accepts: the daemon answers 400 `kind must be one of
