@@ -9815,6 +9815,7 @@ a.window-owner:hover { color: #79c0ff; text-decoration: underline; }
 /* Remote borrowing (claunch-ohsyx): a queued row lent to another machine,
    the rebuild recipe a peer row offers, and why a row cannot be borrowed. */
 .window-tag.window-borrowed { color: #79c0ff; background: #102a43; }
+.window-tag.window-pool-why { color: #d2a8ff; background: #2a1a3d; }
 .window-tag.window-recipe { color: #7ee787; background: #12261e; }
 .window-tag.window-unborrowable { color: #8b949e; background: #21262d; white-space: normal; }
 /* Worker lanes card (claunch-xavjh.1): one bar cut into A/B/C by width,

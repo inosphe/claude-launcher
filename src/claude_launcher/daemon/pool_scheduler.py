@@ -54,7 +54,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
-from .. import atomic, store, workspaces
+from .. import atomic, store, test_tiers, workspaces
 from . import pool_baseline, worker_pool
 
 log = logging.getLogger("claunch.daemon.pool_scheduler")
@@ -71,6 +71,10 @@ PREPARE_BEAT = 10.0
 
 #: ``job.origin.by`` of the jobs this scheduler offers.
 ORIGIN_BY = "window"
+
+#: what a baseline asked for by a targeted run runs: the whole suite under the
+#: sweep's marker expression, whatever the targeted run selected
+TARGETED_BASELINE_ARGS = ("-q", "-m", test_tiers.SWEEP_EXPR)
 
 DEFAULTS = {
     "schedule": True,
@@ -121,9 +125,55 @@ def _ts(value) -> Optional[float]:
         return None
 
 
+#: toplevel -> (workspace name or None, resolved at); a checkout outside every
+#: registered path (a delayed sweep's, under the session scratch) is attributed
+#: through its git common dir, which costs a git call: remembered per top.
+_OWNER_CACHE: "Dict[str, tuple]" = {}
+_OWNER_CACHE_MAX = 512
+_OWNER_MISS_TTL = 30.0
+#: Seconds the attribution's git call may take: it runs on the event loop, so
+#: a stuck checkout (a hung filesystem) is a miss, not a minute's stall.
+_OWNER_GIT_TIMEOUT = 5.0
+
+
+def _common_root(toplevel: str) -> Optional[str]:
+    """The main checkout of the repository ``toplevel`` is a worktree of: the
+    parent of its git common dir. None for a bare repository or no git."""
+    try:
+        proc = _git(toplevel, "rev-parse", "--path-format=absolute", "--git-common-dir",
+                    timeout=_OWNER_GIT_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return None  # a miss: _workspace_of remembers it for _OWNER_MISS_TTL
+    out = proc.stdout.strip() if proc.returncode == 0 else ""
+    if not out:
+        return None
+    common = Path(out)
+    return str(common.parent) if common.name == ".git" else None
+
+
 def _workspace_of(toplevel: str) -> Optional[str]:
+    """The workspace a checkout belongs to: the registered path it lives in,
+    else the workspace whose repository it is a worktree of (a delayed sweep's
+    checkout lives under the session scratch, outside every workspace path).
+
+    Runs ``git rev-parse`` synchronously on the event loop (``wants`` and
+    ``_pass``) for a checkout outside the registered paths only; a hit is
+    cached, a miss (also a git call past ``_OWNER_GIT_TIMEOUT``) is asked again
+    after ``_OWNER_MISS_TTL`` seconds."""
     ws = workspaces.owning(toplevel)
-    return ws.name if ws is not None else None
+    if ws is not None:
+        return ws.name
+    now = time.time()
+    hit = _OWNER_CACHE.get(toplevel)
+    if hit is not None and (hit[0] is not None or now - hit[1] < _OWNER_MISS_TTL):
+        return hit[0]
+    root = _common_root(toplevel)
+    owner = workspaces.owning(root) if root else None
+    name = owner.name if owner is not None else None
+    if len(_OWNER_CACHE) >= _OWNER_CACHE_MAX:
+        _OWNER_CACHE.clear()
+    _OWNER_CACHE[toplevel] = (name, now)
+    return name
 
 
 def _workspace_path(name: str) -> Optional[str]:
@@ -288,6 +338,61 @@ class PoolScheduler:
         lent = sum(1 for loan in self.loans.values()
                    if loan.get("state") == "lent" and loan.get("workspace") == workspace)
         return free - waiting - lent
+
+    def waiting_reason(self, entry: dict, now: float) -> Optional[str]:
+        """Why a request that waits here is not on its way to a worker, in one
+        line for the window page (``entry["pool"]["why"]``); None when it is
+        about to be lent (or is). Cheap: no git beyond the cached workspace
+        attribution."""
+        why = self.ineligible(entry)
+        if why is not None:
+            return why
+        if not self._due(entry, now):
+            return (f"runs here first; goes to a worker after waiting "
+                    f"{self.config()['targeted_after']:.0f}s")
+        workspace = self.workspace_of(str(entry["borrow_info"]["toplevel"]))
+        exclude = self.released_by.get(str(entry["grant_id"])) or ()
+        required = self.config()["require_platform"] or None
+        allowing = [rec for rec in self.pool.workers.values()
+                    if rec.get("status") == "approved"
+                    and workspace in (rec.get("workspaces") or [])
+                    and rec["worker_id"] not in exclude]
+        if not allowing:
+            return f"no approved worker allows workspace {workspace}"
+        online = [rec for rec in allowing if self.pool.liveness(rec) == "online"]
+        if not online:
+            return "no allowed worker is online"
+        usable = [rec for rec in online
+                  if (rec.get("policy_state") or {}).get("eligible") is not False]
+        if not usable:
+            return "every online worker's policy refuses work now"
+        usable = [rec for rec in usable
+                  if worker_pool.platform_matches(rec.get("platform") or {}, required)]
+        if not usable:
+            return "no online worker matches pool_require_platform"
+        unready = sorted({self._key(rec) for rec in usable if not self._baseline_ready(workspace, rec)})
+        if len(unready) == len(set(self._key(rec) for rec in usable)):
+            return "waiting for the baseline of " + ", ".join(unready)
+        if self.capacity(workspace, exclude) <= 0:
+            return "every worker slot is busy"
+        return None
+
+    def _note_waiting(self, entries: dict, now: float) -> None:
+        """Keep ``entry["pool"]["why"]`` current for the requests that wait here."""
+        for gid, entry in entries.items():
+            if gid in self.loans or entry.get("borrow"):
+                continue
+            current = dict(entry.get("pool") or {})
+            why = self.waiting_reason(entry, now)
+            if why == current.get("refused"):
+                why = None  # the page shows ``refused`` already
+            if why == current.get("why"):
+                continue
+            if why:
+                current["why"] = why
+            else:
+                current.pop("why", None)
+            self.window.pool_note(gid, current or None)
 
     def _can_take(self, entry: dict) -> bool:
         if self.ineligible(entry) is not None:
@@ -457,6 +562,19 @@ class PoolScheduler:
 
     # ---- making the job -------------------------------------------------- #
 
+    def _measuring_ref(self, top: str, on_remote: List[str]) -> str:
+        """The remote branch a detached request is run under, among those that
+        contain its commit: the remote's default branch, then a
+        ``pool_push_protected`` one, else the first. ``for-each-ref`` lists
+        every branch that went on from the commit, so its first entry is an
+        arbitrary work branch that may be deleted or rewritten later.
+        Blocking (git)."""
+        default, _ = self.default_branch(top)
+        for name in (default, *self.config()["push_protected"]):
+            if name in on_remote:
+                return name
+        return on_remote[0]
+
     def prepare(self, info: dict) -> dict:
         """The commit's place on the remote, pushing the branch when it has
         none. Blocking (git): run off the loop. Raises :class:`Refused`."""
@@ -476,15 +594,32 @@ class PoolScheduler:
             branch = _out(top, "symbolic-ref", "-q", "--short", "HEAD") or None
         moved = branch is not None and _git(
             top, "merge-base", "--is-ancestor", head, f"refs/heads/{branch}").returncode != 0
-        listed = _out(top, "for-each-ref", "--contains", head, "--format=%(refname)",
-                      f"refs/remotes/{remote}/") or ""
         prefix = f"refs/remotes/{remote}/"
-        on_remote = [r[len(prefix):] for r in listed.splitlines()
-                     if r.startswith(prefix) and r[len(prefix):] != "HEAD"]
+
+        def on_remote_branches() -> List[str]:
+            listed = _out(top, "for-each-ref", "--contains", head, "--format=%(refname)",
+                          prefix) or ""
+            return [r[len(prefix):] for r in listed.splitlines()
+                    if r.startswith(prefix) and r[len(prefix):] != "HEAD"]
+
+        on_remote = on_remote_branches()
+        if not on_remote and branch is None:
+            # A detached checkout (a delayed sweep's) measures a landed
+            # commit, which the remote usually has: the local remote-tracking
+            # refs may only be stale, so fetch once and look again. Nothing
+            # is pushed for it -- a measuring ref is no branch of the user's.
+            env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+            try:
+                _git(top, "fetch", "--quiet", remote, timeout=cfg["push_timeout"], env=env)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            on_remote = on_remote_branches()
         if on_remote:
-            return {"ref": branch if branch in on_remote else on_remote[0], "pushed": None}
+            return {"ref": branch if branch in on_remote else self._measuring_ref(top, on_remote),
+                    "pushed": None}
         if branch is None:
-            raise Refused(f"{head[:12]} is on no remote and HEAD is detached: no branch to push")
+            raise Refused(f"{head[:12]} is on no remote branch (after a fetch) and HEAD is "
+                          "detached: no branch to push")
         if moved:
             # The branch went on without this commit (a reset, another line):
             # pushing ``head`` under its name would move it back.
@@ -556,8 +691,13 @@ class PoolScheduler:
         return [str(a) for a in info.get("pytest_args") or [] if not str(a).startswith("@")]
 
     def _note_demand(self, entry: dict) -> None:
-        """A sweep or shard request a worker of a platform without a
-        baseline for its workspace could take: ask for that baseline."""
+        """A sweep or shard request, or a targeted run that waited past
+        ``pool_targeted_after``, that a worker of a platform without a baseline
+        for its workspace could take: ask for that baseline. A targeted run's
+        arguments select some tests, so its baseline runs the whole suite:
+        ``-m`` without a path argument, which leaves the paths to the
+        workspace's own pytest ``testpaths`` (a workspace with no ``tests/``
+        directory would fail a baseline that named it)."""
         if self.ineligible(entry) is not None:
             return
         info = entry["borrow_info"]
@@ -577,7 +717,9 @@ class PoolScheduler:
                 continue
             self._demand[(workspace, key)] = {
                 "platform_info": dict(rec.get("platform") or {}),
-                "toplevel": str(info["toplevel"]), "args": self.baseline_args(info),
+                "toplevel": str(info["toplevel"]),
+                "args": self.baseline_args(info) if entry.get("cls") == "sweep"
+                else list(TARGETED_BASELINE_ARGS),
                 "by": f"demand:{entry.get('grant_id')}"}
 
     def request_baseline(self, workspace: str, key: str, *, by: str) -> Optional[dict]:
@@ -782,7 +924,7 @@ class PoolScheduler:
         entries = self._entries()
         if self.active():
             for entry in entries.values():
-                if entry.get("cls") == "sweep":
+                if entry.get("cls") == "sweep" or self._due(entry, now):
                     self._note_demand(entry)
             await self._baseline_pass()
         # Keep each loan alive in the window; drop the ones nobody waits for.
@@ -811,6 +953,7 @@ class PoolScheduler:
         if stale:
             self._save()
         if self.active():
+            self._note_waiting(entries, now)
             for gid, entry in entries.items():
                 if gid in self.loans or entry.get("borrow"):
                     continue
