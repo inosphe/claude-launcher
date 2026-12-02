@@ -1554,12 +1554,15 @@ class Mesh:
         #: journal holds and starts counting again.
         self._cursor_journal_lines: int = 0
         self._cursor_journal_bytes: int = 0
-        #: How many full snapshot writes have landed (claunch-0ephi.17
-        #: rework, review ask2-d52e5dcc). A write that was handed to a worker
-        #: carries the value it read on the loop and is skipped when this has
-        #: moved on: the newer write already serialized the newer memory, and
-        #: writing the older text over it would drop the keys it moved.
-        self._cursor_write_gen: int = 0
+        #: Snapshot write ordering (claunch-0ephi.17 rework, review
+        #: ask2-c1b3304c). Every snapshot text is stamped where it is built,
+        #: in the order the texts are built; a worker skips its text when an
+        #: equal or newer stamp has already landed. The stamp says "later
+        #: text", not merely "a write finished": two off-loop writes that
+        #: overlap must leave the *newer* text on disk whichever one takes the
+        #: lock first.
+        self._cursor_write_stamp: int = 0
+        self._cursor_landed_stamp: int = 0
         #: Retired primary/mirror state read off disk, held until the relay
         #: name is known so it can be folded into ``peers`` (see
         #: MeshManager._migrate_v2). None once migrated or not applicable.
@@ -2249,6 +2252,11 @@ class MeshManager:
         #: the journal keeps a line-per-write ordering and a byte count, and
         #: two threads appending at once would interleave both.
         self._cursor_lock = threading.Lock()
+        #: Orders snapshot texts against each other (claunch-0ephi.17 rework,
+        #: review ask2-c1b3304c). Held only while a text is built and stamped;
+        #: never taken while ``_cursor_lock`` is not already held, so the
+        #: lock order is one way: ``_cursor_lock`` -> this one.
+        self._cursor_stamp_lock = threading.Lock()
         #: Sessions whose join briefing the onboarding path is folding into a
         #: single opening block. Held only for the length of one join call.
         self._brief_deferred: set = set()
@@ -13320,35 +13328,35 @@ class MeshManager:
 
         A full write can also land between this call and the worker taking
         the lock -- another off-loop write queued after this one, or a caller
-        doing ``_persist_cursors(mesh)``. The worker carries the write
-        generation (:attr:`Mesh._cursor_write_gen`) it was built at and
-        skips when a newer full write has landed: that write serialized newer
-        memory, so writing this older text over it would roll the cursor
-        table back.
+        doing ``_persist_cursors(mesh)``. The worker carries the stamp its
+        text was built at (:meth:`_cursor_snapshot_text`) and skips when an
+        equal or newer text has landed: that text serialized newer memory, so
+        writing this older one over it would roll the cursor table back. The
+        stamp is what makes the two-off-loop-writes case come out right in
+        both lock orders -- the later text wins whichever worker runs first.
         """
-        text = self._cursor_snapshot_string(mesh)
+        text, stamp = self._cursor_snapshot_text(mesh)
         lines = mesh._cursor_journal_lines
-        generation = mesh._cursor_write_gen
         await asyncio.to_thread(
-            self._write_cursor_text_locked, mesh, text, lines, generation
+            self._write_cursor_text_locked, mesh, text, lines, stamp
         )
 
     def _write_cursor_text_locked(
-        self, mesh: Mesh, text: str, journal_lines: int, generation: int
+        self, mesh: Mesh, text: str, journal_lines: int, stamp: int
     ) -> None:
         """The worker's half of :meth:`_persist_cursors_offloop`.
 
-        A write that loses the race to a newer full write is skipped whole;
-        a disk error is logged like :meth:`_persist_cursors` logs it, because
-        the caller is ``_write_off_backlog``, which clears its backlog and
-        tells failed senders only when this returns.
+        A text older than (or equal to) the one already on disk is skipped
+        whole; a disk error is logged like :meth:`_persist_cursors` logs it,
+        because the caller is ``_write_off_backlog``, which clears its
+        backlog and tells failed senders only when this returns.
         """
         try:
             with self._cursor_lock:
-                if mesh._cursor_write_gen != generation:
+                if stamp <= mesh._cursor_landed_stamp:
                     return
                 self._write_cursor_text(mesh, text)
-                mesh._cursor_write_gen += 1
+                mesh._cursor_landed_stamp = stamp
                 if mesh._cursor_journal_lines == journal_lines:
                     self._reset_cursor_journal(mesh)
         except OSError as exc:
@@ -13357,12 +13365,28 @@ class MeshManager:
     def _write_cursor_snapshot(self, mesh: Mesh) -> None:
         """Rewrite ``cursors.json`` from memory (the caller holds the lock).
 
-        The generation moves only after the bytes are on disk: a failed write
-        must not make a worker skip its own text, or the disk keeps the older
-        snapshot with nothing newer coming.
+        A synchronous write always lands -- its text is built here, under the
+        lock, so it is the newest text there is. Its stamp is taken with the
+        text, so an off-loop text built earlier skips instead of writing over
+        it; a failed write leaves both the stamp and the landed mark where
+        they were, or the disk would keep the older snapshot with nothing
+        newer coming.
         """
-        self._write_cursor_text(mesh, self._cursor_snapshot_string(mesh))
-        mesh._cursor_write_gen += 1
+        text, stamp = self._cursor_snapshot_text(mesh)
+        self._write_cursor_text(mesh, text)
+        mesh._cursor_landed_stamp = stamp
+
+    def _cursor_snapshot_text(self, mesh: Mesh) -> "tuple[str, int]":
+        """The snapshot text and its stamp, taken together (order: text).
+
+        Building the text and taking the stamp under one short lock keeps
+        stamp order equal to text order even when ``_persist_cursors`` is
+        called from another thread: a text that sees newer memory must also
+        carry the newer stamp, or a worker could skip it as stale.
+        """
+        with self._cursor_stamp_lock:
+            mesh._cursor_write_stamp += 1
+            return self._cursor_snapshot_string(mesh), mesh._cursor_write_stamp
 
     def _write_cursor_text(self, mesh: Mesh, text: str) -> None:
         """Write a snapshot's text to ``cursors.json`` (the caller holds the lock)."""

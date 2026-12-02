@@ -28,9 +28,11 @@ What the tests below hold on to:
 * the write is safe to call from a thread, which is what moving the delivery
   path off the event loop (claunch-oopm9) will need.
 * a full write that lands between an off-loop write's text and its worker
-  taking the lock is not overwritten by that older text: the worker carries
-  the write generation it was built at and is skipped when a newer full
-  write has landed (claunch-0ephi.17 rework, review ask2-d52e5dcc).
+  taking the lock is not overwritten by that older text: every text carries
+  the stamp it was built at, and a worker skips a text no newer than the one
+  already on disk (claunch-0ephi.17 rework, review ask2-d52e5dcc). The stamp
+  is what keeps the *newer* text when two off-loop writes overlap in either
+  lock order (review ask2-c1b3304c).
 """
 
 from __future__ import annotations
@@ -386,10 +388,10 @@ def test_a_line_appended_while_the_worker_writes_survives(tmp_path, home, loop_i
     mesh.cursors["w1"] = 3
     real = mm._write_cursor_text_locked
 
-    def slow(mesh_, text, lines, generation):
+    def slow(mesh_, text, lines, stamp):
         mesh_.cursors["w2"] = 7
         mm._persist_cursors(mesh_, changed={"members": ["w2"]})
-        return real(mesh_, text, lines, generation)
+        return real(mesh_, text, lines, stamp)
 
     monkeypatch.setattr(mm, "_write_cursor_text_locked", slow)
 
@@ -412,19 +414,19 @@ def test_a_full_write_that_lands_before_the_worker_is_not_overwritten(
     """The loop's full write, made while the worker waits for the lock, wins.
 
     The worker's text was built before that write serialized the newer table,
-    so the worker's generation is stale and it writes nothing: otherwise the
-    older text would move ``w2`` back out of ``cursors.json`` and the reset
-    journal would leave a reload no line to read it from
+    so the worker's stamp is older and it writes nothing: otherwise the older
+    text would move ``w2`` back out of ``cursors.json`` and the reset journal
+    would leave a reload no line to read it from
     (claunch-0ephi.17 rework, review ask2-d52e5dcc).
     """
     mm, mesh, d, _ = _team(tmp_path)
     mesh.cursors["w1"] = 3
     real = mm._write_cursor_text_locked
 
-    def slow(mesh_, text, lines, generation):
+    def slow(mesh_, text, lines, stamp):
         mesh_.cursors["w2"] = 7      # the loop's full write, while the worker waits
         mm._persist_cursors(mesh_)
-        return real(mesh_, text, lines, generation)
+        return real(mesh_, text, lines, stamp)
 
     monkeypatch.setattr(mm, "_write_cursor_text_locked", slow)
 
@@ -450,9 +452,9 @@ def test_the_worker_write_then_a_full_write_keeps_both(tmp_path, home):
     """
     mm, mesh, d, _ = _team(tmp_path)
     mesh.cursors["w1"] = 3
+    text, stamp = mm._cursor_snapshot_text(mesh)
     mm._write_cursor_text_locked(
-        mesh, mm._cursor_snapshot_string(mesh), mesh._cursor_journal_lines,
-        mesh._cursor_write_gen,
+        mesh, text, mesh._cursor_journal_lines, stamp,
     )
     mesh.cursors["w2"] = 7
     mm._persist_cursors(mesh)
@@ -462,6 +464,65 @@ def test_the_worker_write_then_a_full_write_keeps_both(tmp_path, home):
     assert _journal_lines(d) == []
     reloaded = _reload(tmp_path)
     assert reloaded.cursors["w1"] == 3 and reloaded.cursors["w2"] == 7
+
+
+def _overlapping_jobs(mm, mesh, monkeypatch):
+    """Two off-loop texts built before either worker runs.
+
+    ``asyncio.to_thread`` is stubbed so both writes are queued, then the
+    caller runs them in whichever order it wants to freeze.
+    """
+    jobs = []
+
+    async def capture(fn, *args, **kwargs):
+        jobs.append((fn, args))
+        return None
+
+    monkeypatch.setattr(mesh_mod.asyncio, "to_thread", capture)
+
+    async def build():
+        mesh.cursors["w1"] = 3
+        await mm._persist_cursors_offloop(mesh)      # A: {"w1": 3}
+        mesh.cursors["w2"] = 7
+        await mm._persist_cursors_offloop(mesh)      # B: {"w1": 3, "w2": 7}
+
+    asyncio.run(build())
+    assert len(jobs) == 2
+    return jobs
+
+
+def test_overlapping_offloop_writes_leave_the_newer_text(tmp_path, home, monkeypatch):
+    """A first, then B: the later text must still land.
+
+    A text's stamp orders the texts themselves, so B (built after A) writes
+    over A even when the lock is taken in build order. A "did anything land"
+    check alone would skip B here and leave A's older table on disk
+    (claunch-0ephi.17 rework, review ask2-c1b3304c).
+    """
+    mm, mesh, d, _ = _team(tmp_path)
+    jobs = _overlapping_jobs(mm, mesh, monkeypatch)
+
+    jobs[0][0](*jobs[0][1])                          # A
+    jobs[1][0](*jobs[1][1])                          # B
+
+    doc = json.loads((d / "cursors.json").read_text(encoding="utf-8"))
+    assert doc["members"] == {"w1": 3, "w2": 7}
+    assert _journal_lines(d) == []
+    assert _reload(tmp_path).cursors == {"w1": 3, "w2": 7}
+
+
+def test_overlapping_offloop_writes_survive_the_reverse_order(tmp_path, home, monkeypatch):
+    """B first, then A: A is older and is skipped, B's newer text stays."""
+    mm, mesh, d, _ = _team(tmp_path)
+    jobs = _overlapping_jobs(mm, mesh, monkeypatch)
+
+    jobs[1][0](*jobs[1][1])                          # B
+    jobs[0][0](*jobs[0][1])                          # A skipped
+
+    doc = json.loads((d / "cursors.json").read_text(encoding="utf-8"))
+    assert doc["members"] == {"w1": 3, "w2": 7}
+    assert _journal_lines(d) == []
+    assert _reload(tmp_path).cursors == {"w1": 3, "w2": 7}
 
 
 def test_a_disk_error_on_the_worker_is_logged_not_raised(
@@ -475,7 +536,7 @@ def test_a_disk_error_on_the_worker_is_logged_not_raised(
     mm, mesh, d, _ = _team(tmp_path)
     mesh.cursors["w1"] = 3
     snapshot = (d / "cursors.json").read_text(encoding="utf-8")
-    generation = mesh._cursor_write_gen
+    landed = mesh._cursor_landed_stamp
 
     def boom(mesh_, text):
         raise OSError("disk full")
@@ -490,18 +551,18 @@ def test_a_disk_error_on_the_worker_is_logged_not_raised(
             asyncio.run(off_the_loop())
 
     assert "cannot persist cursors" in caplog.text
-    assert mesh._cursor_write_gen == generation      # a failed write did not land
+    assert mesh._cursor_landed_stamp == landed      # a failed write did not land
     assert (d / "cursors.json").read_text(encoding="utf-8") == snapshot
 
 
-def test_a_failed_full_write_does_not_advance_the_generation(
+def test_a_failed_full_write_does_not_advance_the_landed_stamp(
     tmp_path, home, monkeypatch, caplog
 ):
-    """A full write that raises must leave the generation where it was: if it
-    moved, a worker carrying its own older text would skip, and the disk would
-    keep the older snapshot with nothing newer coming."""
+    """A full write that raises must leave the landed stamp where it was: if
+    it moved, a worker carrying its own older text would skip, and the disk
+    would keep the older snapshot with nothing newer coming."""
     mm, mesh, _d, _ = _team(tmp_path)
-    generation = mesh._cursor_write_gen
+    landed = mesh._cursor_landed_stamp
 
     def boom(mesh_, text):
         raise OSError("disk full")
@@ -511,7 +572,7 @@ def test_a_failed_full_write_does_not_advance_the_generation(
         mm._persist_cursors(mesh)
 
     assert "cannot persist cursors" in caplog.text
-    assert mesh._cursor_write_gen == generation
+    assert mesh._cursor_landed_stamp == landed
 
 
 def test_the_same_snapshot_on_the_loop_still_trips_the_guard(tmp_path, home, loop_io_guard):
