@@ -61,8 +61,10 @@ assert.ok(/if \(options && options\.direct\) readOpts\.noBatch = true;/.test(ses
           "refreshSessions passes direct on as noBatch");
 assert.ok(/Object\.keys\(readOpts\)\.length \? readOpts : undefined/.test(sessions),
           "refreshSessions sends the options it built (and nothing when empty)");
-assert.ok(/options && options\.direct \? \{ noBatch: true \} : undefined/.test(meshes),
+assert.ok(/if \(options && options\.direct\) readOpts\.noBatch = true;/.test(meshes),
           "refreshMeshList passes direct on as noBatch");
+assert.ok(/Object\.keys\(readOpts\)\.length \? readOpts : undefined/.test(meshes),
+          "refreshMeshList sends the options it built (and nothing when empty)");
 
 // A plain poll still batches: direct is the first boot's option, not the
 // poll's. Nothing in either function may set noBatch outside that guard.

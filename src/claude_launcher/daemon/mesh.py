@@ -2162,6 +2162,11 @@ class MeshManager:
         self._roster_orders: Dict[str, Tuple[tuple, List[str], Dict[str, str]]] = {}
         #: Revisions of ``GET /api/mesh``'s rows, for its ``since`` answers.
         self.index = MeshIndex()
+        #: Revisions of the rail view's rows (claunch-o5yp4). Kept apart
+        #: from ``index``: the two views answer different rows, and sharing
+        #: one revision series would make each view's ``since`` skip the
+        #: other's changes.
+        self.rail_index = MeshIndex()
         #: session -> [(mesh, member)] over every registered mesh, in
         #: (mesh key, handle) order, with the :attr:`_Roster.epoch` it was
         #: built at (claunch-rdhhq).
@@ -11409,6 +11414,42 @@ class MeshManager:
             if h in mesh.members
             and member_in_state(self._member_category(mesh, mesh.members[h]), state)
         ]
+
+    def mesh_rail_row(self, mesh: Mesh) -> dict:
+        """What changes a rail answer, without building one (claunch-o5yp4).
+
+        The rail poll answers :meth:`mesh_rail_info` once per mesh, which
+        walks the roster to build a row per local member -- 1,816,456 B on
+        this fleet, and the route the 2.085 s loop stall at 12:29:07 KST was
+        attributed to. A poll that would answer the same bytes should cost
+        this row and nothing else.
+
+        Everything the rail row carries is here except ``members``, which
+        this row stands in for: a member's handle, session, role, subroles
+        and roles move only through the paths that bump ``roster_version``
+        (:meth:`_roster_changed` for a role edit, an add, a rename or a
+        removal; :meth:`_persist_def` for a definition write), and
+        ``local`` additionally reads ``me`` -- the daemon identity
+        :meth:`_is_local` compares a member's machine against. ``def_rev``
+        is kept for the same reason the index keeps it: a definition write
+        can move a row without a roster bump. A field this row cannot cover
+        must not be in the answer -- a 304 hiding a stale value is worse
+        than the read it saves.
+        """
+        return {
+            "name": mesh.name,
+            "address": self.address(mesh),
+            "project": mesh.project or projects.DEFAULT,
+            "parent_channel": list(mesh.parent_channel),
+            "primary": mesh.primary or None,
+            "visibility": mesh.visibility if not mesh.primary else None,
+            "member_count": len(mesh.members),
+            "messages": len(mesh.messages),
+            "requests": len(mesh.pending_requests) if not mesh.primary else 0,
+            "roster_version": mesh.roster_version,
+            "def_rev": mesh.def_rev,
+            "me": self.machine or mesh.me,
+        }
 
     def mesh_rail_info(self, mesh: Mesh) -> dict:
         """The dashboard rail's compact mesh summary.

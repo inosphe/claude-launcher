@@ -71266,6 +71266,61 @@ function renderGilBadge(state) {
   globalThis.StatusLine?.sync();
 }
 
+/* The rail poll's version, and what a `since` answer leaves the cache as
+   (claunch-o5yp4, the client half of the daemon's rail contract).
+
+   The route answers an `ETag` for the state it drew, not for the slice a
+   `since` read received, and a `304` when the version in hand is still that
+   state. Two things follow:
+
+   - a `304` means "the cache already says this": the poll returns before
+     touching `meshPollData`, so every mesh's `members` survive even though
+     the answer carried no rows. Emptying the cache on a 304 was the failure
+     shape this contract is written against -- a rail that blanked whenever
+     nothing had changed.
+   - a `partial` answer carries only the meshes whose revision moved and the
+     names that left; the other rows are the ones in hand. It is merged into
+     the held answer, never substituted for it.
+
+   The version is dropped past MESH_CACHE_FULL_MS: the poll goes out
+   unconditional and its body replaces the cache, so a merge that was missed
+   is right again within a minute. */
+const MESH_CACHE_FULL_MS = 60 * 1000;
+let meshPollEtag = null;
+let meshPollStamp = null;
+let meshPollVersionAt = 0;
+
+/* What this poll sends back: `{etag, since}`, or `{}` for a full read --
+   nothing held, or a version older than the safety window. */
+function meshPollRequest(held, now = Date.now()) {
+  if (!held || !meshPollEtag || !meshPollStamp) return {};
+  if (now - meshPollVersionAt >= MESH_CACHE_FULL_MS) return {};
+  return { etag: meshPollEtag, since: meshPollStamp };
+}
+
+/* What one answer leaves `meshPollData` as. `null` (a 304) keeps the cache;
+   a full answer replaces it; a `since` answer replaces only the rows it
+   names, drops `removed`, and keeps the rest -- which is where an unchanged
+   mesh's members live. A partial with no cache to merge into returns null:
+   the caller reads full instead. */
+function meshRailTake(held, answer) {
+  if (!answer) return held;
+  if (!answer.partial) return answer;
+  if (!held) return null;
+  const changed = new Map();
+  for (const row of answer.meshes || []) if (row && row.name) changed.set(row.name, row);
+  const gone = new Set(answer.removed || []);
+  const rows = [];
+  const seen = new Set();
+  for (const row of held.meshes || []) {
+    if (!row || !row.name || gone.has(row.name)) continue;
+    rows.push(changed.get(row.name) || row);
+    seen.add(row.name);
+  }
+  for (const [name, row] of changed) if (!seen.has(name)) rows.push(row);
+  return { ...answer, meshes: rows };
+}
+
 async function refreshMeshList(options) {
   // `cached`: redraw from the last answer, with no request -- a project
   // pick, which only changes which of the meshes in hand are drawn.
@@ -71276,9 +71331,42 @@ async function refreshMeshList(options) {
       // `direct`: out on its own connection now instead of waiting out the
       // batch window -- the first paint's reads, which have nothing to wait
       // for company with (see boot()).
+      const held = meshPollData;
+      const readOpts = {};
+      if (options && options.direct) readOpts.noBatch = true;
+      // Conditional while a version is held and young: a 304 costs no body,
+      // and the daemon decides it from a cheap stamp before building rows.
+      // The control socket carries per-path arguments and no per-path
+      // headers, so a batched read names the version and the stamp there; a
+      // direct HTTP read names them as headers.
+      const conditional = meshPollRequest(held);
+      if (conditional.etag) {
+        if (options && options.direct) {
+          readOpts.headers = {
+            "If-None-Match": conditional.etag,
+            "X-Mesh-Since": conditional.since,
+          };
+        } else {
+          readOpts.readArgs = { etag: conditional.etag, since: conditional.since };
+        }
+      }
       const resp = await api("/api/mesh?view=rail",
-                             options && options.direct ? { noBatch: true } : undefined);
-      data = await resp.json();
+                             Object.keys(readOpts).length ? readOpts : undefined);
+      // Nothing changed since the version in hand: the cache already says
+      // what this answer would say.
+      if (resp.status === 304) return;
+      // A failed poll must leave the page as it was, not empty the rail.
+      if (!resp.ok) return;
+      const etag = resp.headers && typeof resp.headers.get === "function"
+        ? resp.headers.get("ETag") : null;
+      const answer = await resp.json();
+      data = meshRailTake(held, answer);
+      if (!data) return;
+      if (etag) {
+        meshPollEtag = etag;
+        meshPollVersionAt = Date.now();
+      }
+      if (data.stamp) meshPollStamp = data.stamp;
     } catch {
       return;
     }

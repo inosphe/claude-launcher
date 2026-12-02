@@ -11807,11 +11807,105 @@ async def h_mesh_list(request: web.Request) -> web.Response:
     # state) was 480KB of the 525KB full answer on a nine-mesh daemon,
     # and only the mesh page and the flow view draw it -- they fetch
     # /api/mesh/<name>, which still carries it.
-    return json_response({
-        "meshes": [mm.mesh_rail_info(m) for m in meshes],
-        "outgoing": mm.outgoing_list(),
-        "relay": _relay_rail(request.app["relay_state"]()),
-    })
+    return _mesh_rail_answer(request, mm, project_filter)
+
+
+#: Where a rail reader carries the stamp it holds, beside the answer's
+#: ``ETag`` (claunch-o5yp4). A header -- and ``read_args.since`` on the
+#: control socket, which carries per-path arguments but no per-path headers
+#: -- rather than ``?since=``: the read's query string stays what it was, so
+#: a poll cannot accumulate one cache key per stamp in shared_reads
+#: (claunch-oth5f tracks that accumulation for the reads it wraps).
+MESH_SINCE_HEADER = "X-Mesh-Since"
+
+
+def _mesh_rail_since(mm: MeshManager, stamp: str) -> Optional[int]:
+    """The rail revision a reader's stamp names, or None (claunch-o5yp4).
+
+    A rail stamp is the index's ``boot.rev`` with the unconditional digest
+    appended (``boot.rev.digest``); the revision is read off the first two
+    parts and the digest is ignored here -- an unknown digest still names a
+    state this process answered, and the global keys ride every answer.
+    """
+    boot, _, rest = stamp.partition(".")
+    rev = rest.partition(".")[0]
+    return mm.rail_index.since(f"{boot}.{rev}")
+
+
+def _mesh_rail_answer(
+    request: web.Request, mm: MeshManager, project_filter: str
+) -> web.Response:
+    """``GET /api/mesh?view=rail``: the sidebar's poll (claunch-9ou8p), now
+    with a cheap stamp, a 304 and a ``since`` answer (claunch-o5yp4).
+
+    What this route cost: 1,816,456 B and 107-194 ms on the live daemon, and
+    the loop stall recorded at 12:29:07 KST on claunch-wj2xp -- the stack
+    samples were ``mesh_rail_info`` per mesh and the encode of their rows.
+    So the 304 is decided from :meth:`MeshManager.mesh_rail_row` -- stored
+    values and lengths, the same cost profile as the index view -- before
+    any rail row is built. Only a reader that needs rows pays for them, and
+    a ``since`` answer builds the rows of the meshes that moved.
+
+    The stamp covers every varying field of the answer:
+
+    * the row scalars, counts and ``members`` are covered by
+      ``mesh_rail_row`` (see its docstring for why ``members`` moves only
+      with ``roster_version``/``def_rev``);
+    * ``outgoing`` and ``relay`` move without any mesh -- a join request
+      landing, a relay row changing -- so both are digested whole into the
+      stamp, ``relay`` without its per-ping latency readings
+      (:func:`_relay_rail`) so a quiet fleet answers the same bytes;
+    * ``project_filter`` is part of the version: two readers of different
+      projects get different bodies, and an ``ETag`` that ignored the filter
+      would let one take the other's 304.
+
+    Every varying field is covered. A field this could not cover would have
+    to leave the answer: a 304 hiding a stale value is worse than the stall
+    it saves.
+
+    ``If-None-Match`` with the answer's ``ETag`` is a 304 with no body.
+    A reader that also sends the stamp it holds (``X-Mesh-Since``, or
+    ``read_args.since``) gets ``partial: true`` and only the meshes whose
+    revision is newer, plus ``removed``; a stamp this process cannot answer
+    for gets the whole rail, without ``partial``. The ``ETag`` is the
+    state's, not the slice's, so a merged partial answers the next poll with
+    a 304 just like a full one.
+    """
+    entries = mm.rail_index.refresh(mm.mesh_rail_row(m) for m in mm.list())
+    outgoing = mm.outgoing_list()
+    relay = _relay_rail(request.app["relay_state"]())
+    digest = hashlib.blake2b(
+        _dumps([outgoing, relay]).encode("utf-8"), digest_size=8
+    ).hexdigest()
+    stamp = f"{mm.rail_index.stamp()}.{digest}"
+    etag = '"rail-' + hashlib.blake2b(
+        (stamp + "\n" + project_filter).encode("utf-8"), digest_size=10
+    ).hexdigest() + '"'
+    headers = {"ETag": etag, "Cache-Control": "no-cache"}
+    if (request.headers.get("If-None-Match") or "").strip() == etag:
+        return web.Response(status=304, headers=headers)
+    since_raw = str(
+        request.headers.get(MESH_SINCE_HEADER)
+        or (request.get("read_args") or {}).get("since")
+        or ""
+    ).strip()
+    base = _mesh_rail_since(mm, since_raw) if since_raw else None
+    rows: List[dict] = []
+    removed: List[str] = []
+    for row, rev in entries:
+        if base is not None and rev <= base:
+            continue
+        if projects.matches(row.get("project"), project_filter):
+            rows.append(mm.mesh_rail_info(mm.get(row["name"])))
+        elif base is not None:
+            removed.append(row["name"])
+    body: Dict[str, Any] = {"meshes": rows, "stamp": stamp}
+    if base is not None:
+        body["partial"] = True
+        body["removed"] = mm.rail_index.removed_after(base) + removed
+    body["outgoing"] = outgoing
+    body["relay"] = relay
+    return json_response(body, headers=headers)
 
 
 def _mesh_index_answer(
