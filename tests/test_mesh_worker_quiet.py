@@ -20,8 +20,9 @@ things that must stay true for that to be safe:
 * a member whose block is still owed (a running turn, a window, pacing) is
   visited again every tick -- that member alone while the key holds
   (claunch-5m8qt) -- and the periodic pass still runs with no change at all,
-  for the state changes no counter sees (a respawned terminal waits for it,
-  at most ``_QUIET_PASS``).
+  for the state changes no counter sees;
+* a respawned member with messages waiting does not wait for that pass: the
+  tick its session is live again is a full pass (claunch-84jcd.1).
 """
 
 from __future__ import annotations
@@ -461,18 +462,20 @@ def test_an_owed_block_lands_once_and_in_order_when_the_turn_ends(
     asyncio.run(run())
 
 
-def test_a_respawned_member_waits_for_the_periodic_pass_while_another_is_owed(
+def test_a_respawned_member_is_delivered_at_once_while_another_is_owed(
     tmp_path, monkeypatch
 ):
-    """The bound the owed-only revisit sets (claunch-5m8qt review): a member
-    whose terminal was gone says False, so it is not on the owed list, and its
-    terminal coming back moves no counter the key reads. While another member
-    is owed, the ticks revisit only that one, so the respawned member's
-    backlog waits for the periodic pass -- at most ``_QUIET_PASS``, 30 s in
-    production -- the same bound it had before when nothing was owed."""
+    """A member whose terminal was gone says False, so it is not on the owed
+    list, and its terminal coming back moves no counter the key reads. Until
+    claunch-84jcd.1 its backlog waited for the periodic pass -- up to
+    ``_QUIET_PASS``, 30 s in production -- which is what made
+    ``test_mesh.py::test_delivery_waits_for_respawn`` fail on every run. The
+    worker now asks the members held for respawn every tick: the tick after
+    the return is one full pass that delivers, and the ticks around it still
+    visit only the owed member (claunch-5m8qt)."""
 
     monkeypatch.setattr(mesh_mod, "_POLL", 0.01)
-    monkeypatch.setattr(mesh_mod, "_QUIET_PASS", 0.6)
+    monkeypatch.setattr(mesh_mod, "_QUIET_PASS", 3600.0)
 
     async def run():
         back = _Terminal()
@@ -484,17 +487,17 @@ def test_a_respawned_member_waits_for_the_periodic_pass_while_another_is_owed(
         await mm.send("team", "lead", "back", "for when you return")
         async with _Worker(mm, mesh) as worker:
             await worker.run(0.15)  # full pass done; "back" was gone
+            assert mesh._held_for_respawn == {"back"}
             back.exited = False
             mark = len(worker.visited)
             await worker.run(0.2)
             between = worker.visited[mark:]
-            assert not back.delivered, "delivered before the periodic pass"
-            assert between and set(between) == {"worker"}, (
-                f"ticks before the periodic pass visited {sorted(set(between))}"
-            )
-            await worker.run(0.6)
-        assert back.delivered, "the periodic pass did not deliver the backlog"
+        assert back.delivered, "the respawned member waited for the periodic pass"
         assert "for when you return" in back.delivered[0]
+        assert mesh._held_for_respawn == set()
+        # One full pass (each member once) and owed-only revisits after it.
+        assert between.count("lead") == 1, between
+        assert between.count("back") == 1, between
 
     asyncio.run(run())
 
