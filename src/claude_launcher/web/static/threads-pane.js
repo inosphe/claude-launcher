@@ -1008,7 +1008,7 @@ function ThreadsPaneModule(deps) {
      (request), and a conversation already held is read past its last
      message beside the list instead of after it, so what is new since the
      copy on screen arrives in one round trip (claunch-az31y). */
-  async function load(retried, urgent = false) {
+  async function load(retried, urgent = false, pre = null) {
     const mine = ++seq;
     const era = wrote;
     const want = name;
@@ -1020,8 +1020,10 @@ function ThreadsPaneModule(deps) {
       // whether there is anything new to read; a pane coming into view does
       // not wait for it (claunch-az31y).
       const held = current && convo && convo.id === current ? convo : null;
+      // `pre`: a push's read of this thread, already out (onPushed).
       const early = !current ? null
         : !held ? readLastPage(current, 0, urgent)
+        : pre && pre.tid === current && pre.after === lastSeq(held) ? pre
         : urgent ? readThread(current, lastSeq(held), true) : null;
       // The cursor of the copy this pane holds (claunch-8aw16.9): the daemon
       // answers `unchanged` when nothing since it moved, which is most polls.
@@ -4166,6 +4168,7 @@ function ThreadsPaneModule(deps) {
       if (typeof document !== "undefined" && document.hidden) return;
       load();
     }, POLL_MS);
+    ThreadsPaneModule.pushed.add(onPushed);
     if (typeof document !== "undefined" && document.addEventListener) {
       document.addEventListener("visibilitychange", onVisible);
     }
@@ -4179,9 +4182,66 @@ function ThreadsPaneModule(deps) {
     load(false, true);
   }
 
+  /* The daemon stored a message in thread `id` (claunch-b3038, app.js
+     controlMessage -> ThreadsPane.push). The thread on screen is read now,
+     outside the batch, instead of at the next poll; the poll stays as it is
+     and is what carries the pane while the control socket is down. Frames
+     that arrive while that read is out are folded into exactly one more
+     read once it is answered. */
+  let pushRun = null, pushAgain = false;
+
+  /* The pushed thread's new messages, drawn without waiting for the list.
+     load() draws only after the list answers, and a new message moves the
+     list's rev, so that answer is the whole list -- 0.45-0.89 s median on
+     the live daemon (claunch-b3038). This read goes past the last message
+     held and is appended the moment it answers; load() goes out beside it
+     and takes it as its own read of the conversation (`pre`), so a push
+     costs the same two requests a pane coming into view does. An answer
+     that arrives after the conversation changed under it (another read
+     replaced it, a write was answered) is dropped, and one carrying a
+     proposal settlement is left to loadThread, which also updates the
+     proposal it settles. */
+  function pushRead(tid) {
+    const have = convo && convo.id === tid ? convo : null;
+    if (!have) return null;
+    const era = wrote;
+    const read = readThread(tid, lastSeq(have), true);
+    read.drawn = read.promise.then((doc) => {
+      if (tid !== current || era !== wrote || convo !== have) return;
+      const added = (doc.messages || []).filter((m) => m.seq > read.after);
+      if (!added.length || added.some((m) => m.data && m.data.fleet_proposal_result)) return;
+      convo = convEntry(tid, doc, have.messages.concat(added), have.older);
+      keepConvo(convo);
+      settleDrafts(tid, convo.messages);
+      render();
+    }, () => {});
+    return read;
+  }
+
+  function onPushed(frame) {
+    const id = frame && frame.id;
+    if (!host || remote || !id || id !== current) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (convo && convo.id === id && lastSeq(convo) >= Number(frame.seq)) return;
+    if (pushRun) { pushAgain = true; return; }
+    pushRun = (async () => {
+      try {
+        do {
+          pushAgain = false;
+          const read = pushRead(id);
+          await Promise.all([read && read.drawn, load(false, true, read)]);
+        } while (pushAgain && host);
+      } finally {
+        pushRun = null;
+      }
+    })();
+  }
+
   function unmount() {
     if (timer) clearInterval(timer);
     timer = null;
+    ThreadsPaneModule.pushed.delete(onPushed);
+    pushAgain = false;
     if (typeof document !== "undefined" && document.removeEventListener) {
       document.removeEventListener("visibilitychange", onVisible);
     }
@@ -4310,5 +4370,13 @@ function ThreadsPaneModule(deps) {
           imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, hasMention, fit, FOLD_KEY, SIDE_W_KEY,
           GATE_FOLD_KEY, gateSettled, withdrawnLabel, gateFoldedOnArrival, gateFoldSet, gateFoldRemember, askControls, embedCards, workCard, workOf};
 }
+/* The mounted panes of every instance, told of a thread's new seq. */
+ThreadsPaneModule.pushed = new Set();
 globalThis.ThreadsPane = ThreadsPaneModule();
 globalThis.ThreadsPane.create = (deps) => ThreadsPaneModule(deps);
+/* A control-socket `thread` frame ({id, seq}, daemon/thread_push.py). */
+globalThis.ThreadsPane.push = (frame) => {
+  for (const fn of [...ThreadsPaneModule.pushed]) {
+    try { fn(frame); } catch { /* one pane's failure is not the others' */ }
+  }
+};
