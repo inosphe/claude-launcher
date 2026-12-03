@@ -236,3 +236,59 @@ def test_leftovers_names_a_process_by_its_argv_under_the_base_temp(tmp_path):
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=10)
+
+
+#: A stand-in pytest whose own argv names its root only through the
+#: arguments under test (``sys.argv[3:]``; the root itself comes in the
+#: environment) and
+#: that ends the way pytest does: its watcher's pipe closes while it is still
+#: shutting down. Exits 0 when nothing kills it.
+SELF_NAMING = textwrap.dedent("""
+    import os, sys, time
+    sys.path.insert(0, sys.argv[1])
+    import _run_reaper
+    mark, root = sys.argv[2], os.environ.pop("REAPER_TEST_ROOT")
+    os.environ[_run_reaper.MARK_ENV] = mark
+    watcher = _run_reaper.start_watcher(mark, [root])
+    watcher.stdin.close()   # pytest's shutdown: the pipe closes first
+    time.sleep(3)           # ... and the process is still there
+    sys.exit(0)
+""")
+
+#: Starts the stand-in and exits with its code; its own argv carries the
+#: stand-in's arguments, so it names the root too (``uv run pytest ...``).
+WRAPPER = ("import subprocess, sys; "
+           "sys.exit(subprocess.call([sys.executable] + sys.argv[1:]))")
+
+
+@pytest.mark.parametrize("names_root", [
+    pytest.param(lambda root: ["--basetemp", root], id="basetemp-two-args"),
+    pytest.param(lambda root: [f"--basetemp={root}"], id="basetemp-equals"),
+    pytest.param(lambda root: ["--junit-xml", os.path.join(root, "x.xml")],
+                 id="other-option"),
+])
+def test_the_watcher_never_kills_the_pytest_it_watches(tmp_path, names_root):
+    """claunch-0o5rb: tests/test_sweep.py ran an inner pytest with
+    ``--basetemp <path>`` as two arguments. The path argument matched the
+    watcher's root, the pipe closed during the inner pytest's shutdown, and
+    its own watcher SIGKILLed it (exit -9 after a complete summary). Neither
+    the watched process nor its ancestors are leftovers, whatever argument
+    names the root."""
+    mark = f"reaper-test-{os.getpid()}-{os.urandom(4).hex()}"
+    root = tmp_path / "basetemp"
+    root.mkdir()
+    proc = subprocess.run(
+        [sys.executable, "-c", WRAPPER, "-c", SELF_NAMING, str(HERE), mark,
+         *names_root(str(root))],
+        env={**os.environ, "REAPER_TEST_ROOT": str(root)},
+        capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, (proc.returncode, proc.stderr)
+
+
+def test_under_skips_both_basetemp_forms(tmp_path):
+    root = str(tmp_path)
+    assert not _run_reaper._under(["pytest", "--basetemp", root, "tests"], [root])
+    assert not _run_reaper._under(["pytest", f"--basetemp={root}", "tests"], [root])
+    assert _run_reaper._under(
+        ["pytest", "--basetemp", root, "--junit-xml", os.path.join(root, "j.xml")],
+        [root])

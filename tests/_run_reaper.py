@@ -32,6 +32,12 @@ is the environment at ``exec``, so a mark is read as the process got it.
   from scratch carries no mark, and the session-end check below cannot run
   after SIGKILL; without the roots that child would outlive a killed run
   (measured: claunch-8o0my, 2026-12-02).
+* The watcher never kills the pytest it watches or that pytest's ancestors
+  (its argv carries their pids as ``--reaper-spare=<pid>``). The pytest
+  closes the pipe while it is still shutting down; a pytest started with an
+  argument that names its own base temp -- ``--basetemp <path>`` as two
+  arguments, ``--junit-xml <root>/x.xml`` -- otherwise counted as a leftover of
+  its own run and was SIGKILLed on the way out (claunch-0o5rb).
 * :func:`leftovers` is the session-end check: the processes still carrying
   the mark, or naming a path under the run's base temp in their argv.
 
@@ -55,6 +61,10 @@ MARK_ENV = "CLAUNCH_PTYHOST_OWNER"
 #: How the watcher's argv carries the run's base temp. ``_under`` skips it, so
 #: the watcher never counts as a leftover of the run it watches.
 ROOT_ARG = "--reaper-root="
+
+#: How the watcher's argv carries the pids it must never kill: the pytest
+#: that started it and that pytest's ancestors (claunch-0o5rb).
+SPARE_ARG = "--reaper-spare="
 
 
 def supported() -> bool:
@@ -94,7 +104,17 @@ def _ancestors() -> set:
 
 
 def _under(argv: List[str], roots: Iterable[str]) -> bool:
+    """Whether an argument names a path under one of ``roots``. The run's own
+    base temp is skipped in both forms, ``--basetemp=<path>`` and the two
+    arguments ``--basetemp <path>`` (claunch-0o5rb)."""
+    after_basetemp = False
     for arg in argv:
+        if after_basetemp:
+            after_basetemp = False
+            continue
+        if arg == "--basetemp":
+            after_basetemp = True
+            continue
         if arg.startswith("--basetemp") or arg.startswith(ROOT_ARG):
             continue
         value = arg.split("=", 1)[1] if arg.startswith("-") and "=" in arg else arg
@@ -105,15 +125,17 @@ def _under(argv: List[str], roots: Iterable[str]) -> bool:
 
 
 def marked(mark: str, roots: Iterable[str] = (),
-           keep: Optional[Callable[[List[str]], bool]] = None) -> List[int]:
+           keep: Optional[Callable[[List[str]], bool]] = None,
+           spare: Iterable[int] = ()) -> List[int]:
     """Live pids carrying ``mark`` in their environment, or (with ``roots``)
     naming a path under one of ``roots`` in their argv. ``keep`` narrows the
-    answer by argv. Never this process or its ancestors."""
+    answer by argv. Never this process or its ancestors, nor a pid in
+    ``spare``."""
     if not supported() or not mark:
         return []
     entry = f"{MARK_ENV}={mark}".encode()
     roots = [os.path.realpath(str(r)) for r in roots] + [str(r) for r in roots]
-    skip = _ancestors()
+    skip = _ancestors() | set(spare)
     found = []
     for name in os.listdir("/proc"):
         if not name.isdigit():
@@ -135,12 +157,13 @@ def marked(mark: str, roots: Iterable[str] = (),
 
 def kill(mark: str, roots: Iterable[str] = (),
          keep: Optional[Callable[[List[str]], bool]] = None,
-         rounds: int = 20) -> List[int]:
+         rounds: int = 20, spare: Iterable[int] = ()) -> List[int]:
     """SIGKILL what :func:`marked` finds, again until a scan finds nothing
     (a dying daemon can still start a child between two scans)."""
     killed: List[int] = []
+    spare = set(spare)
     for _ in range(rounds):
-        pids = marked(mark, roots, keep)
+        pids = marked(mark, roots, keep, spare)
         if not pids:
             break
         for pid in pids:
@@ -188,8 +211,12 @@ def start_watcher(mark: str, roots: Iterable[str] = ()) -> Optional[subprocess.P
         return _HELD[mark]
     env = {k: v for k, v in os.environ.items() if k != MARK_ENV}
     root_args = [ROOT_ARG + os.path.realpath(str(r)) for r in roots if r]
+    # This process and its ancestors: the watcher runs while this pytest is
+    # still shutting down, and its argv may name the root (claunch-0o5rb).
+    spare_args = [SPARE_ARG + str(pid) for pid in sorted(_ancestors())]
     proc = subprocess.Popen(
-        [sys.executable, "-I", os.path.abspath(__file__), mark, *root_args],
+        [sys.executable, "-I", os.path.abspath(__file__), mark, *root_args,
+         *spare_args],
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, close_fds=True, env=env)
     # The intermediate child forks the watcher and exits at once.
@@ -198,7 +225,7 @@ def start_watcher(mark: str, roots: Iterable[str] = ()) -> Optional[subprocess.P
     return proc
 
 
-def _watch(mark: str, roots: Iterable[str] = ()) -> None:
+def _watch(mark: str, roots: Iterable[str] = (), spare: Iterable[int] = ()) -> None:
     if os.fork() != 0:
         os._exit(0)
     os.setsid()
@@ -207,9 +234,10 @@ def _watch(mark: str, roots: Iterable[str] = ()) -> None:
             pass
     except OSError:
         pass
-    kill(mark, roots)
+    kill(mark, roots, spare=spare)
 
 
 if __name__ == "__main__":
-    _watch(sys.argv[1], [a[len(ROOT_ARG):] for a in sys.argv[2:]
-                         if a.startswith(ROOT_ARG)])
+    _watch(sys.argv[1],
+           [a[len(ROOT_ARG):] for a in sys.argv[2:] if a.startswith(ROOT_ARG)],
+           [int(a[len(SPARE_ARG):]) for a in sys.argv[2:] if a.startswith(SPARE_ARG)])
