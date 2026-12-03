@@ -1344,6 +1344,81 @@ def test_the_default_rail_leaves_out_ended_sessions_with_nothing_open(proj, monk
         executors.register(None)
 
 
+def test_the_default_rail_keeps_a_pointer_row_for_a_held_session(proj, monkeypatch):
+    """claunch-0f88e.1: a hold is not the end of a session -- its program is
+    down, its run is not. The poll answers a held session's row (delayed
+    holds too, a done run too) as a pointer with no gate open, so the rail
+    card's run line and the run light stay; a killed, paused or archived
+    session with nothing open is still left out, and a held session that was
+    archived is archived first."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    executors.register(None)
+    cwd = str(proj)
+    stamp = "2026-12-03T00:00:00+00:00"
+    markers = {
+        "live": {"exited": False},
+        "hold": {"exited": True, "held_at": stamp},
+        "hold_done": {"exited": True, "held_at": stamp},
+        "delayed": {"exited": True, "held_at": stamp, "delayed_at": stamp},
+        "killed": {"exited": True},
+        "paused": {"exited": True, "paused_at": stamp},
+        "filed_hold": {"exited": True, "held_at": stamp, "archived_at": stamp},
+    }
+    try:
+        # A run on a task opens no gate: the poll's filter alone decides.
+        (proj / ".claunch" / "workflows" / "v2" / "oneshot.yaml").write_text(
+            "cflow: 2\nname: oneshot\ndescription: one task\nnodes:\n"
+            "  a: {title: Step A, prompt: do a}\nbody:\n  seq: [a]\n",
+            encoding="utf-8")
+        for name in markers:
+            chart = "oneshot" if name == "hold_done" else "closurewait"
+            runtime.start(layers.load(chart, cwd), cwd=cwd, scope=name, caps={})
+        task = runtime.status(cwd=cwd, scope="hold_done")["tasks"][0]["instance"]
+        runtime.report(task, cwd=cwd, scope="hold_done")
+        sessions = [SimpleNamespace(sdef=SimpleNamespace(name=n, cwd=cwd),
+                                    status=lambda: "idle", **m)
+                    for n, m in markers.items()]
+        auth = {"Authorization": "Bearer sekrit"}
+
+        async def run():
+            mgr = SessionManager(idle_threshold=0.5, scrollback=50, restore_default=True)
+            monkeypatch.setattr(mgr, "list", lambda *a, **k: sessions)
+            monkeypatch.setattr(mgr, "get", lambda n: next(
+                s for s in sessions if s.sdef.name == n))
+            app = api_mod.build_app(mgr, "sekrit", started_at=time.monotonic())
+            gate_registry.backfill(app["gates"], sessions)
+            cflow2_web._RAIL.clear()
+            client = TestClient(TestServer(app))
+            await client.start_server()
+            try:
+                out = []
+                for path in ("/api/cflow2/rail", "/api/cflow2/rail?names=hold,killed"):
+                    resp = await client.get(path, headers=auth)
+                    out.append((resp.status, await resp.json()))
+                return out
+            finally:
+                await client.close()
+
+        (s1, default), (s2, named) = asyncio.run(run())
+        assert s1 == s2 == 200
+        assert set(default["rows"]) == {"live", "hold", "hold_done", "delayed"}
+        for name in ("hold", "hold_done", "delayed"):
+            row = default["rows"][name]
+            assert set(row) <= set(api_mod.RAIL_EXITED_FIELDS), name
+            assert row["scope"].startswith(name), name
+        assert default["rows"]["hold"]["session_category"] == "hold"
+        assert default["rows"]["delayed"]["session_category"] == "delayed"
+        assert default["rows"]["hold"]["status"] == "running"
+        assert default["rows"]["hold_done"]["status"] == "done"
+        # The page reads the whole row of a pointer through ``?names=``.
+        assert set(named["rows"]) == {"hold", "killed"}
+        assert named["rows"]["hold"]["workflow"] == "closurewait"
+        assert "answers" in named["rows"]["hold"]
+    finally:
+        executors.register(None)
+
+
 def test_the_include_all_answer_is_paged_by_a_cursor(proj, monkeypatch):
     """claunch-1e560: ``?include=all`` answers a page of ``limit`` sessions
     in creation order, with ``next_cursor`` naming the page's last session.

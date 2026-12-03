@@ -10461,7 +10461,13 @@ function applyCflow2Badges() {
     const r = (cflow2RailCache || {})[li.dataset.name];
     // The sub procedure line under it (subprocs.js, claunch-8t5r0.3).
     globalThis.SubprocUi?.card(li, r);
-    if (!r) { if (old) old.remove(); continue; }
+    // A pointer (an ended or held row whose whole row has not been read yet)
+    // has no `cwd`: its Run link would be `scope|undefined`. The line waits
+    // for the detail read, which repaints (claunch-0f88e.1).
+    if (!r || (typeof cflow2RailWhole === "function" && !cflow2RailWhole(r))) {
+      if (old) old.remove();
+      continue;
+    }
     const line = old || document.createElement("a");
     if (!old) {
       // Walks to the run page, which draws the v2 view for the slot; the
