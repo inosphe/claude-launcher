@@ -294,11 +294,17 @@ def read_master(repo: str) -> Optional[str]:
 
 
 def leader_runs(cwd: str, session: str,
-                scopes_cache: Optional[Dict[str, List[str]]] = None) -> List[Dict[str, Any]]:
+                scopes_cache: Optional[Dict[str, List[str]]] = None, *,
+                workflow: Optional[str] = None) -> List[Dict[str, Any]]:
     """The main-slot v2 runs of ``session`` in ``cwd`` (a side or nested run is
     not the session's merge state). ``scopes_cache`` keeps one directory
     listing per cwd across the calls of one :func:`collect` -- the main
-    checkout holds hundreds of slots and most sessions stand in it."""
+    checkout holds hundreds of slots and most sessions stand in it.
+
+    ``workflow`` keeps only the runs of that workflow, and leaves the others
+    out before their chart is read. The clocks ask for ``improv-leader-v2``
+    runs only; reading every session's chart to drop it afterwards was 88% of
+    a merge train step (claunch-1jy63.3: 276 charts, 9.7 s CPU of 11.0 s)."""
     from ..cflow2 import store as store2
 
     out: List[Dict[str, Any]] = []
@@ -316,6 +322,8 @@ def leader_runs(cwd: str, session: str,
             if not st.exists():
                 continue
             state = st.load_state()
+            if workflow is not None and state.get("workflow") != workflow:
+                continue
             chart = st.load_chart()
         except Exception:  # noqa: BLE001 -- an unreadable run is left out, not raised
             continue
