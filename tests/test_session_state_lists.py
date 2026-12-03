@@ -148,6 +148,39 @@ def test_the_attribute_hook_moves_a_record(home):
     assert sets.names(session_mod.CATEGORY_HOLD) == []
 
 
+def test_a_state_listener_hears_a_partition_move_once(home):
+    """claunch-2zzjl: the rail's builder learns of an in-daemon transition
+    through ``add_state_listener``. The hook rides every write of a state
+    field, so the listener is told only when the partition moved -- a write
+    of the value already held wakes nothing."""
+    mgr = _manager()
+    record = _dead(mgr, "one", T0, exit_code=0, held_at=T0)
+    heard = []
+    mgr.add_state_listener(lambda: heard.append(1))
+    record.held_at = None                    # hold -> killed
+    assert len(heard) == 1
+    record.held_at = None                    # same value again
+    record.exit_code = 0
+    assert len(heard) == 1
+    record.failed_at = LATER                 # killed -> failed
+    assert len(heard) == 2
+
+
+def test_a_failing_state_listener_does_not_stop_the_transition(home):
+    mgr = _manager()
+    record = _dead(mgr, "one", T0, exit_code=0, held_at=T0)
+    heard = []
+
+    def broken():
+        raise RuntimeError("listener")
+
+    mgr.add_state_listener(broken)
+    mgr.add_state_listener(lambda: heard.append(1))
+    record.held_at = None
+    assert heard == [1]
+    assert mgr.state_lists().category_of("one") == session_mod.CATEGORY_KILLED
+
+
 def test_the_failure_transition_reaches_the_lists(home):
     mgr = _manager()
     _dead(mgr, "one", T0, exit_code=0)

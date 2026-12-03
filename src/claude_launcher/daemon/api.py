@@ -1005,6 +1005,15 @@ def build_app(
         disk_dir=paths.shared_reads_dir(),
     )
     app.on_cleanup.append(_stop_shared_reads_builder)
+    # A session that ends, holds, pauses or is archived from inside the daemon
+    # (its process exited, a timer moved it) passes through no HTTP write, so
+    # the write middleware never woke the rail's builder for it (claunch-2zzjl).
+    # The manager tells the store directly instead; a test double without the
+    # hook keeps the write-only behaviour.
+    add_state_listener = getattr(manager, "add_state_listener", None)
+    if add_state_listener is not None:
+        reads = app["shared_reads"]
+        add_state_listener(lambda: reads.changed("sessions", "session-state"))
     app["mesh"] = mesh if mesh is not None else MeshManager(manager)
     # the cflow2 start check reads a session's ro/rw in-process (claunch-fnu6g C)
     from ..cflow2 import access_gate
@@ -3370,6 +3379,18 @@ def shared_prebuild_targets() -> tuple:
                 shared_reads.Variant(
                     "/api/sessions", (("view", "rail"), ("state", "current")),
                     variable=("project",)),
+            ),
+            # The rail's ended page (app.js reads it with ``limit`` and a
+            # ``cursor``): rebuilt 6.6 times a minute at the base 4 s ceiling,
+            # while its rows change only when a session ends or is archived --
+            # a generation move, now also from inside the daemon
+            # (claunch-2zzjl) -- or when a ref moves under a row's commit
+            # chips, which the refs token answers (claunch-8atql).
+            windows=(
+                shared_reads.Window(
+                    "/api/sessions", (("view", "rail"), ("state", "ended")),
+                    variable=("limit", "cursor", "project"),
+                    token=work_checkout.refs_token),
             ),
         ),
         shared_reads.PrebuildTarget(
@@ -16640,21 +16661,32 @@ async def _sessions_list(request: web.Request) -> web.Response:
                     # ended row drops (EXITED_ROW_AGGREGATES), and attaching it
                     # here only to remove it below would pay for the read twice.
                 else:
+                    # Each read of a live row is timed on its own as well as in
+                    # ``row.live`` (claunch-8atql): the section alone could not
+                    # say which of the four held 63% of a build's samples.
+                    part = prof.start()
                     info = ctxsize.attach(s)
+                    prof.add("row.live.ctx", prof.stop(part))
                     # The session's latest throughput through the metering shim
                     # (``tps``), read off the record file tails; absent when the
                     # session never went through a shim (the OAuth routes).
+                    part = prof.start()
                     metering.attach(info, meter, meter_age, meter_live, meter_groups)
+                    prof.add("row.live.meter", prof.stop(part))
                     # What the conversation has spent so far (``token_usage``),
                     # read incrementally off the same transcript; absent where the
                     # harness has no reader.
+                    part = prof.start()
                     tokenusage.attach(info, s.sdef, usage_budget)
+                    prof.add("row.live.tokens", prof.stop(part))
                     # Where the session works when that is not where it was
                     # started (``work_cwd``): read off the same transcript, so
                     # gates asking "where does this session stand" measure the
                     # worktree it moved into rather than the main checkout
                     # (claunch-4zc51.1.2).
+                    part = prof.start()
                     work_checkout.attach(info, s.sdef)
+                    prof.add("row.live.work", prof.stop(part))
                 # One section per row kind, so a build of 4,800 archived rows
                 # and a build of 44 live ones do not read as the same number.
                 prof.add("row.archived" if archived else
@@ -16687,6 +16719,7 @@ async def _sessions_list(request: web.Request) -> web.Response:
                 # kept on disk and brought up to date only while a commit is
                 # unmerged, since the list carries hundreds of those
                 # (claunch-0gysk, claunch-ork3b).
+                part = prof.start()
                 if not s.exited and not info.get("work_cwd_error"):
                     rail_cwd = info.get(work_checkout.FIELD) or _session_cwd(s)
                     chips = session_commits.rail(rail_cwd, info["name"],
@@ -16698,6 +16731,7 @@ async def _sessions_list(request: web.Request) -> web.Response:
                         session_commits.rail_superseded, rail_cwd, info["name"], chips))
                     if chips:
                         info["rail_commits"] = chips
+                prof.add("row.commits", prof.stop(part))
                 # A kill that is still a wind-down (see beads.Board): the row says
                 # so and its kill button turns into "stop now".
                 wd = winddowns.get(info.get("name") or "")
@@ -16715,16 +16749,20 @@ async def _sessions_list(request: web.Request) -> web.Response:
                 # (EXITED_ROW_AGGREGATES): a session that has exited is not
                 # being reminded, and a subscription belongs to a watcher that is
                 # still running.
+                part = prof.start()
                 if reminder_service is not None and not s.exited:
                     info["session_reminder"] = reminder_service.status(
                         info.get("name") or "", cfg=reminder_cfg, session=s,
                     )
+                prof.add("row.reminder", prof.stop(part))
                 # Which runs this session watches. Read here, in the worker, for
                 # the same reason as the row's other per-session files; an
                 # archived record skips it like its other numbers, since a
                 # subscription belongs to a watcher that is still running.
+                part = prof.start()
                 if not archived and not s.exited:
                     info["watch"] = _watch_rows(info.get("name") or "")
+                prof.add("row.watch", prof.stop(part))
                 # How much its scratch directory holds, from the measurement
                 # daemon/storage.py keeps. Only the standing numbers ride this
                 # poll: the walk costs hundreds of milliseconds to seconds on the
@@ -16733,10 +16771,12 @@ async def _sessions_list(request: web.Request) -> web.Response:
                 # queued for the background walker instead, and only for a session
                 # that is still running -- the rail carries hundreds of exited
                 # rows and none of them is worth a walk.
+                part = prof.start()
                 if not archived and not s.exited:
                     stale = storage_mod.attach(info, info.get("name") or "")
                     if stale and rail_view:
                         need_storage.append(info.get("name") or "")
+                prof.add("row.storage", prof.stop(part))
                 # One place for the ended row's projection, after every attach
                 # above: whatever an exited record carried of the aggregates goes,
                 # so a later attachment cannot quietly put one back

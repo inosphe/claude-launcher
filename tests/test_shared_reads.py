@@ -437,7 +437,7 @@ class _AliveBuilder:
 
 async def _serve_prebuilt(*, max_age=4.0, clock=None, handler=None,
                           path="/api/_test/counted", prebuild=True,
-                          overrides=None, variants=()):
+                          overrides=None, variants=(), windows=()):
     mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
     app = build_app(mgr, "sekrit", started_at=time.monotonic(),
                     shared_read_max_age=max_age)
@@ -445,7 +445,7 @@ async def _serve_prebuilt(*, max_age=4.0, clock=None, handler=None,
     target = shared_reads.PrebuildTarget(
         name="counted", handler=handler,
         specs=(shared_reads.Prebuild("counted", path),),
-        variants=tuple(variants))
+        variants=tuple(variants), windows=tuple(windows))
     reads = SharedReads(max_age, clock=clock or time.monotonic, rules=RULES,
                         overrides={} if overrides is None else overrides,
                         prebuild=(target,) if prebuild else ())
@@ -1122,3 +1122,184 @@ def test_a_304_answer_carries_no_provenance(home):
             await client.close()
 
     asyncio.run(run())
+
+
+# -- window keys and internal changes (claunch-8atql, claunch-2zzjl) ---------
+
+
+class _Token:
+    """A window token the test moves by hand (the refs signature stand-in)."""
+
+    def __init__(self) -> None:
+        self.value = 1
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        return self.value
+
+
+def _ended_window(token):
+    return shared_reads.Window(
+        "/api/_test/counted", (("view", "rail"), ("state", "ended")),
+        variable=("limit", "cursor"), max_age=30.0, token=token)
+
+
+def test_a_window_key_is_served_past_the_base_ceiling_while_its_token_holds(home):
+    """The rail's ended page (claunch-8atql): rebuilt at the base 4 s on every
+    poll before; inside its 30 s window and with an unchanged token it is
+    served. The mutation this holds: drop the window and the second read
+    computes."""
+
+    async def run():
+        clock = Clock()
+        token = _Token()
+        client, reads, handler = await _serve_prebuilt(
+            clock=clock, windows=(_ended_window(token),))
+        try:
+            reads._app = client.app
+            reads._builder = _AliveBuilder()
+            path = "/api/_test/counted?view=rail&state=ended&limit=200"
+            await _get(client, path)
+            clock.now += 20          # past the base 4 s, inside 30 s
+            await _get(client, path)
+            stats = reads.stats()["routes"]["counted"]
+            assert stats["computes"] == 1 and stats["hits"] == 1, stats
+            clock.now += 15          # 35 s since the build: past the window
+            await _get(client, path)
+            assert reads.stats()["routes"]["counted"]["computes"] == 2
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_moved_token_drops_the_window_answer(home):
+    """A ref moved under the ended rows' commit chips: the token differs from
+    the one the answer was built under, so the next read rebuilds inside the
+    window -- the chip is not shown stale for 30 s (th-c1b963)."""
+
+    async def run():
+        clock = Clock()
+        token = _Token()
+        client, reads, handler = await _serve_prebuilt(
+            clock=clock, windows=(_ended_window(token),))
+        try:
+            reads._app = client.app
+            reads._builder = _AliveBuilder()
+            path = "/api/_test/counted?view=rail&state=ended&limit=200"
+            await _get(client, path)
+            token.value = 2
+            clock.now += 5
+            await _get(client, path)
+            assert reads.stats()["routes"]["counted"]["computes"] == 2
+            clock.now += 5           # the new answer carries token 2: served
+            await _get(client, path)
+            stats = reads.stats()["routes"]["counted"]
+            assert stats["computes"] == 2 and stats["hits"] == 1, stats
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_write_still_drops_a_window_answer(home):
+    """Unlike a variant, a window keeps the generation rule: a session that
+    ends is a generation move, and the ended page must show it on the next
+    read rather than after 30 s."""
+
+    async def run():
+        clock = Clock()
+        client, reads, handler = await _serve_prebuilt(
+            clock=clock, windows=(_ended_window(_Token()),))
+        try:
+            reads._app = client.app
+            reads._builder = _AliveBuilder()
+            path = "/api/_test/counted?view=rail&state=ended&limit=200"
+            await _get(client, path)
+            reads.wrote("POST", "/api/_test/w/{x}", 200)
+            clock.now += 1
+            await _get(client, path)
+            assert reads.stats()["routes"]["counted"]["computes"] == 2
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_token_is_not_read_for_the_warmed_key(home):
+    """The token is the ended page's alone (th-c1b963): the warmed key the
+    builder publishes is served without asking it, so refs moving every
+    minute cannot add builds of the current rail."""
+
+    async def run():
+        token = _Token()
+        client, reads, handler = await _serve_prebuilt(
+            windows=(_ended_window(token),))
+        try:
+            reads._app = client.app
+            reads._builder = _AliveBuilder()
+            spec = reads.prebuild_targets[0].specs[0]
+            await reads._build_one(reads.prebuild_targets[0], spec)
+            await _get(client, "/api/_test/counted")
+            await _get(client, "/api/_test/counted?view=rail&state=all")
+            assert token.calls == 0
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_an_internal_change_wakes_the_builder_like_a_write(home):
+    """claunch-2zzjl: a session that ended inside the daemon passed through no
+    HTTP write, so the builder slept out its idle backoff. ``changed`` moves
+    the generation and wakes it exactly as an accepted write does."""
+
+    async def run():
+        clock = Clock()
+        client, reads, handler = await _serve_prebuilt(clock=clock)
+        try:
+            state = reads._builder_states["counted"]
+            state.next_at = clock.now + shared_reads.MAX_IDLE
+            state.interval = shared_reads.MAX_IDLE
+            before = reads._generation_of("counted")
+            reads.changed("counted", "session-state")
+            assert reads._generation_of("counted") == before + 1
+            assert state.woken
+            assert state.next_at <= clock.now + shared_reads.MIN_GAP
+            assert reads.stats()["routes"]["counted"]["invalidated_by"]["session-state"] == 1
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_daemon_wakes_the_session_rail_when_a_session_ends(home):
+    """The wiring: ``build_app`` hands the manager a listener, and a record
+    moving to another state partition bumps the ``sessions`` generation."""
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        app = build_app(mgr, "sekrit", started_at=time.monotonic(),
+                        shared_read_max_age=4.0)
+        reads = app["shared_reads"]
+        before = reads._generation_of("sessions")
+        assert mgr._state_listeners
+        for listener in mgr._state_listeners:
+            listener()
+        assert reads._generation_of("sessions") == before + 1
+
+    asyncio.run(run())
+
+
+def test_the_session_rail_declares_the_ended_window(home):
+    """The ended page is a window of the session target, with the refs token;
+    the current rail stays the warmed key and is not a window."""
+    target = next(t for t in api_mod.shared_prebuild_targets() if t.name == "sessions")
+    (window,) = target.windows
+    ended = ("sessions", "/api/sessions",
+             (("cursor", "x"), ("limit", "200"), ("state", "ended"), ("view", "rail")))
+    current = ("sessions", "/api/sessions", (("state", "current"), ("view", "rail")))
+    assert window.matches(ended)
+    assert not window.matches(current)
+    assert window.token is api_mod.work_checkout.refs_token

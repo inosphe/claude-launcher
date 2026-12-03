@@ -357,6 +357,35 @@ class Variant:
         return all(name in base or name in self.variable for name, _value in pairs)
 
 
+#: How long the request path serves a :class:`Window` key, in seconds, by
+#: default -- the session rail's ended page (claunch-8atql).
+WINDOW_MAX_AGE = 30.0
+
+
+@dataclass(frozen=True)
+class Window(Variant):
+    """A key family the request path builds, served longer while what it
+    depends on has not moved (claunch-8atql).
+
+    Matched like a :class:`Variant` (``query`` must be present, ``variable``
+    may vary). Unlike a variant, a write still drops it: its stored answer is
+    reused only while the name's generation is the one it was built under
+    **and** ``token()`` returns the value it returned when the build started.
+    ``token`` is a cheap, in-memory reading of the state the answer depends
+    on beyond the writes the generation counts -- for the session rail's
+    ended page, the repositories' ref signatures that its commit chips are
+    judged against (``work_checkout.refs_token``). It runs on the read path,
+    so it must not do I/O.
+
+    The ended page was rebuilt 6.6 times a minute at the base 4 s ceiling
+    (5.1 CPU-s/min, 2026-12-03 20:24-20:54), while the rows it lists change
+    only when a session ends, is archived, or a ref moves.
+    """
+
+    max_age: float = WINDOW_MAX_AGE
+    token: Optional[Callable[[], object]] = None
+
+
 @dataclass(frozen=True)
 class PrebuildTarget:
     """A route handler and the keys the builder keeps warm for it.
@@ -371,6 +400,7 @@ class PrebuildTarget:
     handler: Callable
     specs: Tuple[Prebuild, ...] = ()
     variants: Tuple[Variant, ...] = ()
+    windows: Tuple[Window, ...] = ()
 
 
 @dataclass
@@ -386,6 +416,9 @@ class _Stored:
     #: the session rail's per-row texts, which a reader cuts its own answer
     #: from (api.h_sessions_list). Read-only by the readers.
     extra: dict = field(default_factory=dict)
+    #: What a :class:`Window`'s ``token()`` answered when this build started;
+    #: ``None`` for every other key.
+    token: object = None
 
 
 @dataclass
@@ -441,6 +474,13 @@ class _TargetState:
         for variant in self.target.variants:
             if variant.matches(key):
                 return variant.max_age
+        return None
+
+    def window_for(self, key: tuple) -> Optional["Window"]:
+        """The :class:`Window` this key belongs to, or ``None``."""
+        for window in self.target.windows:
+            if window.matches(key):
+                return window
         return None
 
 
@@ -902,10 +942,18 @@ class SharedReads:
         # rules as they were.
         variant_age = (
             state.variant_max_age(key) if state is not None and not warmed else None)
+        # A window key (the rail's ended page) gets a longer ceiling but keeps
+        # the generation rule, and is reused only while its token is the one
+        # it was built under (claunch-8atql).
+        window = (state.window_for(key)
+                  if state is not None and not warmed and variant_age is None else None)
+        token = window.token() if window is not None and window.token is not None else None
         if state is None or warmed:
             age = self.max_age_for(name)
         elif variant_age is not None:
             age = variant_age
+        elif window is not None:
+            age = window.max_age
         else:
             age = self.max_age
         with self._lock:
@@ -913,7 +961,8 @@ class SharedReads:
             if stored is not None:
                 self._stored.move_to_end(key)
         same_version = stored is not None and (
-            stored.generation == generation or variant_age is not None)
+            stored.generation == generation or variant_age is not None) and (
+            window is None or stored.token == token)
         if (same_version and self.clock() - stored.done_at <= age):
             with self._lock:
                 counters.hits += 1
@@ -939,7 +988,8 @@ class SharedReads:
             # A task of its own, so the reader that started it going away
             # (a closed tab, a cancelled read) does not cancel it for the
             # others waiting on it.
-            task = asyncio.ensure_future(self._compute(name, key, generation, request, handler))
+            task = asyncio.ensure_future(
+                self._compute(name, key, generation, request, handler, token))
             # Retrieved here as well, so a failure nobody is left waiting for
             # is not reported as never retrieved.
             task.add_done_callback(lambda t: t.cancelled() or t.exception())
@@ -949,11 +999,13 @@ class SharedReads:
         stored = await asyncio.shield(flight[1])
         return _with_provenance(_rebuild(stored), provenance)
 
-    async def _compute(self, name, key, generation, request, handler) -> _Stored:
+    async def _compute(self, name, key, generation, request, handler,
+                       token: object = None) -> _Stored:
         try:
             response = await handler(request)
             stored = _capture(response, generation, self.clock(),
                               etag=name in ETAG_READS)
+            stored.token = token
         finally:
             current = self._flight.get(key)
             if current is not None and current[0] == generation:
@@ -975,26 +1027,43 @@ class SharedReads:
         if method in READ_METHODS or not template or status >= 400:
             return
         for name, rule in self.rules.items():
-            if not rule.matches(template):
-                continue
-            with self._lock:
-                self._generation[name] = self._generation.get(name, 0) + 1
-                counters = self._counters[name]
-                counters.invalidations += 1
-                counters.by[template] += 1
-                if self._prebuilt(name):
-                    # A prebuilt answer is not dropped: the next read serves
-                    # the previous bytes while the builder rebuilds. Only the
-                    # generation moves, which is what wakes the builder and
-                    # keeps a build started before this write out of the store.
-                    state = self._builder_states.get(name)
-                    if state is not None:
-                        state.woken = True
-                        state.interval = MIN_GAP
-                        state.next_at = min(state.next_at, self.clock() + MIN_GAP)
-                else:
-                    for key in [k for k in self._stored if k[0] == name]:
-                        del self._stored[key]
+            if rule.matches(template):
+                self._bump(name, template)
+
+    def changed(self, name: str, why: str = "internal") -> None:
+        """Something ``name`` answers from changed inside the daemon, with no
+        HTTP write to say so: drop its answers as an accepted write would, and
+        wake its builder (claunch-2zzjl).
+
+        The session rail's builder was woken only by writes, so a session that
+        ended on its own (process exit, a kill the daemon made) stayed
+        ``running`` on the rail until the builder's idle backoff ran out --
+        up to :data:`MAX_IDLE` plus a build. ``why`` is counted in
+        ``stats()['by']`` beside the write routes.
+        """
+        if name in self.rules:
+            self._bump(name, why)
+
+    def _bump(self, name: str, why: str) -> None:
+        """Move ``name``'s generation and wake or drop what depends on it."""
+        with self._lock:
+            self._generation[name] = self._generation.get(name, 0) + 1
+            counters = self._counters[name]
+            counters.invalidations += 1
+            counters.by[why] += 1
+            if self._prebuilt(name):
+                # A prebuilt answer is not dropped: the next read serves
+                # the previous bytes while the builder rebuilds. Only the
+                # generation moves, which is what wakes the builder and
+                # keeps a build started before this write out of the store.
+                state = self._builder_states.get(name)
+                if state is not None:
+                    state.woken = True
+                    state.interval = MIN_GAP
+                    state.next_at = min(state.next_at, self.clock() + MIN_GAP)
+            else:
+                for key in [k for k in self._stored if k[0] == name]:
+                    del self._stored[key]
 
     def stats(self) -> dict:
         now = self.clock()
