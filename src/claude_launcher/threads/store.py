@@ -112,9 +112,10 @@ import re
 import secrets
 import sqlite3
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .. import sqlite_shared
 from . import guest_brief
@@ -133,6 +134,19 @@ MAX_IMAGES = 10
 #: Other files one message may carry (daemon/uploads.MAX_FILES).
 MAX_FILES = 10
 MAX_OPEN_PER_SESSION = 50
+
+#: Called after a write that stored messages has committed, once per thread:
+#: ``(thread id, its new seq, its owner, its guests)`` (claunch-b3038,
+#: daemon/thread_push.py). None until the daemon installs one; a store written
+#: outside the daemon (the CLI, tests) tells nobody.
+_on_posted: Optional[Callable[[str, int, str, tuple], None]] = None
+
+
+def listen(fn: Optional[Callable[[str, int, str, tuple], None]]) -> None:
+    """Install (or, with None, remove) the :data:`_on_posted` listener."""
+    global _on_posted
+    _on_posted = fn
+
 #: Sessions one thread may have as guests (claunch-p9wes).
 MAX_GUESTS = 5
 PAGE = 500
@@ -987,6 +1001,8 @@ class ThreadStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite_shared.SharedConnection(self.path, row_factory=sqlite3.Row)
+        # thread id -> what the open write stored there (see _write)
+        self._posted: Optional[dict] = None
         with self._connect() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version > SCHEMA_VERSION:
@@ -1110,8 +1126,32 @@ class ThreadStore:
         (claude_launcher/sqlite_shared.py says why it is never reopened)."""
         return self._db.use()
 
+    @contextmanager
     def _write(self):
-        return self._db.write()
+        """A write transaction. The messages :meth:`_append` stored in it are
+        told to :data:`_on_posted` after the outermost write commits, so a
+        reader that hears of a seq finds it stored (claunch-b3038)."""
+        with self._db.write() as db:
+            outer = self._posted is None
+            if outer:
+                self._posted = {}
+            try:
+                yield db
+                posted = self._posted if outer else None
+                if posted and _on_posted is not None:
+                    for tid, entry in posted.items():
+                        entry["guests"] = tuple(r[0] for r in db.execute(
+                            "SELECT session FROM guests WHERE thread = ?", (tid,)))
+            finally:
+                if outer:
+                    self._posted = None
+        listener = _on_posted
+        if posted and listener is not None:
+            for tid, entry in posted.items():
+                try:
+                    listener(tid, entry["seq"], entry["owner"], entry["guests"])
+                except Exception:  # noqa: BLE001 -- a notice never fails the write
+                    pass
 
     def close_connection(self) -> None:
         self._db.close()
@@ -1236,6 +1276,8 @@ class ThreadStore:
         else:
             raise Conflict("could not draw a message id")
         seq = int(cur.lastrowid)
+        if self._posted is not None:
+            self._posted[row["id"]] = {"seq": seq, "owner": row["session"], "guests": ()}
         # The agent writing in a thread has seen everything in it so far.
         # Only the person reopens a closed thread (claunch-8aw16.16): an
         # agent's reply stays in it and the thread stays closed, and so does a

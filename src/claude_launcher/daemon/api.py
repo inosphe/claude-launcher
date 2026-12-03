@@ -77,6 +77,7 @@ from . import board_dump
 from . import bd_serve
 from . import p2p
 from . import ledger_push
+from . import thread_push
 from . import opening_contexts, opening_images
 from . import uploads
 from . import handoff as handoff_mod
@@ -2980,6 +2981,10 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
     - ``{"type":"ledger","seq":N,"parts":[...]}``: the context ledger
       changed (:mod:`.ledger_push`, claunch-5cijd.19); the attention path
       panel re-reads those parts.
+    - ``{"type":"thread","id":...,"seq":N}``: a message was stored in that
+      thread (:mod:`.thread_push`, claunch-b3038); the threads pane reads it
+      now instead of at its next poll. Id and seq only, and only for the
+      threads this socket may see.
 
     The socket being open is itself the liveness answer, which is what
     retires the probe the page used to spend a connection on.
@@ -2998,6 +3003,12 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
     if pusher is None or pusher.loop is not asyncio.get_running_loop():
         pusher = ledger_push.install()
     pusher.register(carrier)
+    # a thread's new seq (claunch-b3038, thread_push): only the threads this
+    # socket may see -- every one for the person, a declared session's own
+    threads_pusher = thread_push.current()
+    if threads_pusher is None or threads_pusher.loop is not asyncio.get_running_loop():
+        threads_pusher = thread_push.install()
+    threads_pusher.register(carrier, thread_push.viewer_of(request))
     reads: set[asyncio.Task] = set()
     # P2P signalling (claunch-mhzt4): offered only on a socket that is not
     # itself a P2P bridge, and only when the daemon has a hub.
@@ -3149,6 +3160,7 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
         if hub is not None:
             await hub.socket_gone(owner)
         pusher.unregister(carrier)
+        threads_pusher.unregister(carrier)
         await carrier.shutdown(ws.exception())
         request.app["websockets"].discard(ws)
         if not ws.closed:
