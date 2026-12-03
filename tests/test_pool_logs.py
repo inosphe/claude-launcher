@@ -45,6 +45,12 @@ def test_a_pytest_node_id_with_auth_in_its_name_is_left_alone():
     assert log_redact.redact(line) == line
 
 
+def test_author_and_authority_are_not_secret_names():
+    line = "author: Jane Doe, authority=ca.example, auth_token=abcdef1234"
+    assert log_redact.redact(line) == "author: Jane Doe, authority=ca.example, auth_token=***"
+    assert log_redact.secret_env_values({"GIT_AUTHOR_NAME": "Jane Doe"}) == []
+
+
 def test_secret_values_from_the_environment_are_masked_by_value():
     env = {"MY_SERVICE_TOKEN": "plain-value-xyz", "PATH": "/usr/bin", "SHORT_SECRET": "abc"}
     values = log_redact.secret_env_values(env)
@@ -197,6 +203,19 @@ def test_a_piece_never_splits_a_character():
     assert piece["text"] == "가" * 3 and "�" not in piece["text"]
 
 
+def test_a_lease_tape_keeps_its_offsets_after_dropping_what_was_acked():
+    # Review of claunch-i5bqz.26: a lease uploading every 0.05 s lost every
+    # byte written after its first ack.
+    log = worker_logs.LeaseLog(lambda text: text)
+    log.line("setup", "$ cmd")
+    assert log.pieces() == [{"phase": "setup", "offset": 0, "text": "$ cmd\n"}]
+    log.ack({"setup": 6})
+    log.output("setup", "hello\n")
+    log.line("setup", "[exit 0]")
+    assert log.pieces() == [{"phase": "setup", "offset": 6, "text": "hello\n[exit 0]\n"}]
+    assert log.tapes["setup"].base == 6
+
+
 def test_a_partial_line_waits_so_a_secret_is_masked_whole():
     lease_log = worker_logs.LeaseLog(log_redact.Redactor(["supersecretvalue"]))
     lease_log.output("testing", "token supersec")
@@ -298,6 +317,82 @@ def test_a_lease_sends_each_phase_with_commands_and_masked_output(tmp_path, monk
     # The output was on the daemon before the result ended the lease.
     assert seen and "1 passed" in seen[0]
     assert "[outcome passed, exit 0" in store.read_lease("l-log", "reporting", 0)["text"]
+
+
+def _waiting_lease(tmp_path, store, on_piece, setup=None):
+    """A lease whose daemon calls ``on_piece(phase, text)`` for each piece
+    it stores (review of claunch-i5bqz.26: output must reach the daemon
+    while the command still runs, not only in the final drain)."""
+    repo, sha, tree = make_repo(tmp_path, {"tests/test_ok.py": "def test_ok():\n    pass\n"})
+
+    async def post(path, body):
+        if path.endswith("/log"):
+            stored = {}
+            for piece in body["streams"]:
+                try:
+                    stored[piece["phase"]] = store.append_lease("l-live", piece["phase"], piece)
+                except LogError as exc:
+                    stored[piece["phase"]] = exc.stored
+                on_piece(piece["phase"], piece["text"])
+            return 200, {"stored": stored, "refused": [], "active": True}
+        return 200, {"accepted": True}
+
+    ws = {"path": str(repo), "python": sys.executable,
+          "setup": setup or [sys.executable, "-c", "pass"]}
+    lease = {"lease_id": "l-live", "job": {"job_id": "j-1", "kind": "targeted", "workspace": "ws",
+                                           "commit": sha, "tree": tree,
+                                           "files": ["tests/test_ok.py"]}}
+    return worker_lease.LeaseRun(lease, post=post, workspace=ws, width=1, platform=PLATFORM,
+                                 root=tmp_path / "runs", flush_every=0.05)
+
+
+def test_a_running_commands_output_reaches_the_daemon_before_it_ends(tmp_path):
+    # The setup command prints, then waits for a file only the daemon writes
+    # once it has stored that line (the command line it echoes does not
+    # hold the words, only the output does): it ends only if the upload went out
+    # while it ran (it gives up, failing the setup, after 20 s).
+    signal = tmp_path / "daemon-has-it"
+    script = ("import pathlib, sys, time\n"
+              "print('setup ' + 'started', flush=True)\n"
+              f"p = pathlib.Path({str(signal)!r})\n"
+              "end = time.monotonic() + 20\n"
+              "while not p.exists():\n"
+              "    if time.monotonic() > end:\n"
+              "        sys.exit(3)\n"
+              "    time.sleep(0.02)\n")
+    store = _store(tmp_path)
+
+    def on_piece(phase, text):
+        if phase == "setup" and "setup started\n" in text:
+            signal.touch()
+
+    run = _waiting_lease(tmp_path, store, on_piece, setup=[sys.executable, "-c", script])
+    assert asyncio.run(run.run()) == "accepted"
+    assert run.outcome == "passed"
+    setup = store.read_lease("l-live", "setup", 0)["text"]
+    assert "setup started\n" in setup and "[exit 0 after " in setup
+    assert "1 passed" in store.read_lease("l-live", "testing", 0)["text"]
+
+
+def test_the_fetch_command_reaches_the_daemon_while_the_fetch_runs(tmp_path, monkeypatch):
+    import threading
+
+    store = _store(tmp_path)
+    seen = threading.Event()
+
+    def hanging_fetch(repo, remote, sha, branch, say):
+        say(f"$ git -C {repo} fetch --no-tags {remote} {sha}")
+        if not seen.wait(20):  # the daemon never saw the line while it ran
+            raise RuntimeError("the fetch line did not reach the daemon in time")
+
+    def on_piece(phase, text):
+        if phase == "fetching" and "$ git -C " in text:
+            seen.set()
+
+    monkeypatch.setattr(worker_lease.test_exec, "fetch_commit", hanging_fetch)
+    run = _waiting_lease(tmp_path, store, on_piece)
+    assert asyncio.run(run.run()) == "accepted"
+    assert run.outcome == "passed"
 
 
 def test_a_lease_on_a_daemon_without_log_routes_runs_as_before(tmp_path):

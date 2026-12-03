@@ -28,7 +28,7 @@ MIN_SECRET = 6
 _URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@:]+(?::[^/\s@]*)?@")
 _AUTH_HEADER = re.compile(r"(?i)(\bauthorization\s*[:=]\s*)(?:(bearer|basic|token)\s+)?\S+")
 _BEARER = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
-_SECRET_NAME = r"[A-Za-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key|credential|auth)[A-Za-z0-9_.-]*"
+_SECRET_NAME = r"[A-Za-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key|credential|auth(?!or))[A-Za-z0-9_.-]*"
 # ``=`` or ``: `` (a colon then space), not ``::``: a pytest node id such as
 # ``tests/test_auth.py::test_x`` is not a name and a value. An optional quote
 # before the separator covers JSON (``"token": "..."``).
@@ -36,7 +36,7 @@ _SECRET_NAME = r"[A-Za-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key|cred
 # _AUTH_HEADER has handled those.
 _NAMED = re.compile(r"(?i)\b(" + _SECRET_NAME + r")(\"?(?:\s*=\s*|:\s+))"
                     r"(?!(?:bearer|basic|token)\s)(?!\*\*\*)(\"[^\"]*\"|'[^']*'|[^\s,;&]+)")
-_SECRET_ENV = re.compile(r"(?i)(token|secret|password|passwd|api[_-]?key|credential|auth)")
+_SECRET_ENV = re.compile(r"(?i)(token|secret|password|passwd|api[_-]?key|credential|auth(?!or))")
 
 
 def secret_env_values(environ: Optional[Mapping[str, str]] = None) -> List[str]:

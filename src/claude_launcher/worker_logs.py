@@ -117,10 +117,10 @@ class Tape:
         joins later."""
         if not self._compact_sent or len(self.sent) != 1:
             return
-        upto = min(self.sent.values())
+        upto = min(min(self.sent.values()), self.end)
         if upto > self.base:
-            del self.data[:min(upto, self.end) - self.base]
-            self.base = min(upto, self.end)
+            del self.data[:upto - self.base]
+            self.base = upto
 
 
 class LeaseLog:

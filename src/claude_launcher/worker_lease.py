@@ -370,15 +370,18 @@ class LeaseRun:
 
         await self._progress("fetching", commit[:12])
         remote = ws.get("remote") or "origin"
-        said: List[str] = []  # said in the thread, written here (the log is the loop's)
+        # Said in the thread, written on the loop (the log is the loop's) as
+        # it is said: a fetch that hangs shows its command while it hangs.
+        loop = asyncio.get_running_loop()
+
+        def say(line: str) -> None:
+            loop.call_soon_threadsafe(self.log.line, "fetching", line)
+
         try:
             await asyncio.to_thread(test_exec.fetch_commit, repo, remote, commit, job.get("ref"),
-                                    said.append)
+                                    say)
         except RuntimeError as exc:
             raise Release(f"commit not available: {exc}") from None
-        finally:
-            for line in said:
-                self.log.line("fetching", line)
 
         await self._progress("checkout")
         workdir.mkdir(parents=True, exist_ok=True)
