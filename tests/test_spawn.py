@@ -57,7 +57,7 @@ def _policy(**overrides) -> spawn.SpawnPolicy:
 # what a child inherits
 # --------------------------------------------------------------------------- #
 def test_child_inherits_everything_that_decides_what_runs():
-    child = spawn.check(_policy(), {}, parent=PARENT, depth=0, children=0)
+    child = spawn.check(_policy(), {}, parent=PARENT, depth=0)
     assert child == {
         "harness": "py",
         "profile": "work",
@@ -83,7 +83,7 @@ def test_child_inherits_everything_that_decides_what_runs():
 )
 def test_gated_fields_are_refused_by_default(field, value, gate):
     with pytest.raises(spawn.SpawnDenied) as exc:
-        spawn.check(_policy(), {field: value}, parent=PARENT, depth=0, children=0)
+        spawn.check(_policy(), {field: value}, parent=PARENT, depth=0)
     # The message has to name the key that would allow it: an agent that is
     # told only "denied" will retry the same call.
     assert f"spawn.allow_{gate}" in str(exc.value)
@@ -92,7 +92,7 @@ def test_gated_fields_are_refused_by_default(field, value, gate):
 def test_an_unlocked_field_is_taken_from_the_request():
     policy = _policy(allow_cwd=True)
     child = spawn.check(
-        policy, {"cwd": "/tmp/elsewhere"}, parent=PARENT, depth=0, children=0
+        policy, {"cwd": "/tmp/elsewhere"}, parent=PARENT, depth=0
     )
     assert child["cwd"] == "/tmp/elsewhere"
     assert child["profile"] == "work"  # still inherited
@@ -112,28 +112,28 @@ def test_a_gated_field_inherits_and_uses_the_args_policy_for_override_and_clear(
     cases are the fields, and each case's id is the name of the function it
     came from."""
     parent = {**PARENT, field: parent_value}
-    inherited = spawn.check(_policy(), {}, parent=parent, depth=0, children=0)
+    inherited = spawn.check(_policy(), {}, parent=parent, depth=0)
     assert inherited[field] == parent_value
 
     with pytest.raises(spawn.SpawnDenied, match="spawn.allow_args"):
-        spawn.check(_policy(), {field: override}, parent=parent, depth=0, children=0)
+        spawn.check(_policy(), {field: override}, parent=parent, depth=0)
 
     policy = _policy(allow_args=True)
     changed = spawn.check(
-        policy, {field: override}, parent=parent, depth=0, children=0
+        policy, {field: override}, parent=parent, depth=0
     )
     cleared = spawn.check(
-        policy, {field: ""}, parent=parent, depth=0, children=0
+        policy, {field: ""}, parent=parent, depth=0
     )
     assert changed[field] == override
     assert cleared[field] is None
-    assert field in spawn.capabilities(policy, depth=0, children=0)["may_choose"]
+    assert field in spawn.capabilities(policy, depth=0)["may_choose"]
 
 
 def test_env_is_merged_over_the_parents_not_replaced():
     policy = _policy(allow_env=True)
     child = spawn.check(
-        policy, {"env": {"B": "2"}}, parent=PARENT, depth=0, children=0
+        policy, {"env": {"B": "2"}}, parent=PARENT, depth=0
     )
     assert child["env"] == {"A": "1", "B": "2"}
 
@@ -147,16 +147,16 @@ def test_person_fields_lift_only_the_profile_model_and_effort_gates():
     request field of the same name is not the keyword."""
     policy = _policy()
     with pytest.raises(spawn.SpawnDenied, match="allow_profile"):
-        spawn.check(policy, {"profile": "talk"}, parent=PARENT, depth=0, children=0)
+        spawn.check(policy, {"profile": "talk"}, parent=PARENT, depth=0)
     child = spawn.check(policy, {"profile": "talk", "model": "opus"}, parent=PARENT,
-                        depth=0, children=0, person_fields=True)
+                        depth=0, person_fields=True)
     assert (child["profile"], child["model"]) == ("talk", "opus")
     with pytest.raises(spawn.SpawnDenied):
-        spawn.check(policy, {"args": ["--x"]}, parent=PARENT, depth=0, children=0,
+        spawn.check(policy, {"args": ["--x"]}, parent=PARENT, depth=0,
                     person_fields=True)
     with pytest.raises(spawn.SpawnDenied):
         spawn.check(policy, {"profile": "talk", "person_fields": True}, parent=PARENT,
-                    depth=0, children=0)
+                    depth=0)
 
 
 # --------------------------------------------------------------------------- #
@@ -167,7 +167,7 @@ def test_borrow_is_gated_behind_allow_profile():
     does the child hold. The denial names the key that grants it."""
     with pytest.raises(spawn.SpawnDenied) as exc:
         spawn.check(
-            _policy(), {"borrow": "lender"}, parent=PARENT, depth=0, children=0
+            _policy(), {"borrow": "lender"}, parent=PARENT, depth=0
         )
     assert "spawn.allow_profile" in str(exc.value)
 
@@ -176,7 +176,7 @@ def test_an_unlocked_borrow_travels_and_replaces_inherited_tokenlessness():
     policy = _policy(allow_profile=True)
     parent = {**PARENT, "null_token": True}
     child = spawn.check(
-        policy, {"borrow": "lender"}, parent=parent, depth=0, children=0
+        policy, {"borrow": "lender"}, parent=parent, depth=0
     )
     assert child["borrow"] == "lender"
     assert child["null_token"] is False
@@ -187,7 +187,7 @@ def test_null_is_never_gated_and_replaces_an_inherited_borrow():
     shipped (all-locked) policy still allows it."""
     parent = {**PARENT, "borrow": "lender"}
     child = spawn.check(
-        _policy(), {"null_token": True}, parent=parent, depth=0, children=0
+        _policy(), {"null_token": True}, parent=parent, depth=0
     )
     assert child["null_token"] is True
     assert child["borrow"] is None
@@ -195,7 +195,7 @@ def test_null_is_never_gated_and_replaces_an_inherited_borrow():
 
 def test_a_child_authenticates_the_way_its_parent_does():
     parent = {**PARENT, "borrow": "lender"}
-    child = spawn.check(_policy(), {}, parent=parent, depth=0, children=0)
+    child = spawn.check(_policy(), {}, parent=parent, depth=0)
     assert child["borrow"] == "lender"
 
 
@@ -210,7 +210,7 @@ def test_a_harness_swap_drops_the_inherited_runtime_and_auth_settings():
         "model": "opus", "effort": "high",
     }
     child = spawn.check(
-        policy, {"profile": "codex-profile"}, parent=parent, depth=0, children=0
+        policy, {"profile": "codex-profile"}, parent=parent, depth=0
     )
     assert child["borrow"] is None
     assert child["null_token"] is False
@@ -225,7 +225,6 @@ def test_an_explicit_api_key_profile_and_base_borrow_travel_together():
         {"profile": "talk:pi", "borrow": "work"},
         parent=PARENT,
         depth=0,
-        children=0,
     )
     assert child["profile"] == "talk:pi"
     assert child["harness"] == "pi"
@@ -244,7 +243,7 @@ def test_a_workspace_resolves_to_the_directory_it_names(tmp_path):
     ws.mkdir()
     workspaces.add(str(ws), name="hq")
     child = spawn.check(
-        _policy(), {"workspace": "hq"}, parent=PARENT, depth=0, children=0
+        _policy(), {"workspace": "hq"}, parent=PARENT, depth=0
     )
     assert child["cwd"] == str(ws.resolve())
     assert child["profile"] == "work"  # only the directory moved
@@ -254,11 +253,11 @@ def test_an_empty_registry_leaves_nothing_to_choose(tmp_path):
     """What makes the open default safe: with no workspace registered there
     is no directory an agent can name, so the child stays where its parent
     is whatever it asks for."""
-    child = spawn.check(_policy(), {}, parent=PARENT, depth=0, children=0)
+    child = spawn.check(_policy(), {}, parent=PARENT, depth=0)
     assert child["cwd"] == PARENT["cwd"]
     with pytest.raises(spawn.SpawnDenied) as exc:
         spawn.check(
-            _policy(), {"workspace": "hq"}, parent=PARENT, depth=0, children=0
+            _policy(), {"workspace": "hq"}, parent=PARENT, depth=0
         )
     assert "(none)" in str(exc.value)
 
@@ -275,7 +274,6 @@ def test_the_open_default_can_still_be_shut(tmp_path):
             {"workspace": "hq"},
             parent=PARENT,
             depth=0,
-            children=0,
         )
     assert "spawn.allow_workspace" in str(exc.value)
 
@@ -291,7 +289,6 @@ def test_a_workspace_may_also_be_named_by_its_path(tmp_path):
         {"workspace": str(ws)},
         parent=PARENT,
         depth=0,
-        children=0,
     )
     assert child["cwd"] == str(ws.resolve())
 
@@ -308,7 +305,6 @@ def test_an_unregistered_workspace_is_refused_with_the_registered_ones(tmp_path)
             {"workspace": "somewhere-else"},
             parent=PARENT,
             depth=0,
-            children=0,
         )
     assert "hq" in str(exc.value)
 
@@ -323,7 +319,7 @@ def test_a_registered_directory_that_is_gone_is_refused_here(tmp_path):
     ws.rmdir()
     with pytest.raises(spawn.SpawnDenied) as exc:
         spawn.check(
-            _policy(), {"workspace": "hq"}, parent=PARENT, depth=0, children=0
+            _policy(), {"workspace": "hq"}, parent=PARENT, depth=0
         )
     assert "not there" in str(exc.value)
 
@@ -338,7 +334,6 @@ def test_workspace_and_cwd_together_are_refused_rather_than_ranked(tmp_path):
             {"workspace": "hq", "cwd": "/tmp/elsewhere"},
             parent=PARENT,
             depth=0,
-            children=0,
         )
     assert "not both" in str(exc.value)
 
@@ -351,7 +346,7 @@ def test_the_two_directory_unlocks_are_independent(tmp_path):
     workspaces.add(str(ws), name="hq")
     with pytest.raises(spawn.SpawnDenied) as exc:
         spawn.check(
-            _policy(), {"cwd": str(ws)}, parent=PARENT, depth=0, children=0
+            _policy(), {"cwd": str(ws)}, parent=PARENT, depth=0
         )
     # even though that exact directory is registered: the *spelling* is what
     # allow_cwd governs, and 'workspace' is the way to name it
@@ -364,7 +359,7 @@ def test_capabilities_lists_the_workspaces_not_just_the_field(tmp_path):
     ws = tmp_path / "hq"
     ws.mkdir()
     workspaces.add(str(ws), name="hq")
-    report = spawn.capabilities(_policy(), depth=0, children=0)
+    report = spawn.capabilities(_policy(), depth=0)
     assert "workspace" in report["may_choose"]
     assert [w["name"] for w in report["workspaces"]] == ["hq"]
     assert report["workspaces"][0]["path"] == str(ws.resolve())
@@ -375,7 +370,7 @@ def test_capabilities_stays_quiet_about_workspaces_when_locked(tmp_path):
     ws.mkdir()
     workspaces.add(str(ws), name="hq")
     report = spawn.capabilities(
-        _policy(allow_workspace=False), depth=0, children=0
+        _policy(allow_workspace=False), depth=0
     )
     assert "workspace" not in report["may_choose"]
     assert "workspaces" not in report
@@ -385,13 +380,13 @@ def test_capabilities_lists_the_profiles_only_when_the_field_is_unlocked():
     """Same courtesy as workspaces: profile names live in a registry the
     agent cannot read, so an unlocked field names its options."""
     profile.create("other")
-    report = spawn.capabilities(_policy(), depth=0, children=0)
+    report = spawn.capabilities(_policy(), depth=0)
     assert "profile" not in report["may_choose"]
     assert "borrow" not in report["may_choose"]
     assert "profiles" not in report
     assert "profile_selectors" not in report
 
-    report = spawn.capabilities(_policy(allow_profile=True), depth=0, children=0)
+    report = spawn.capabilities(_policy(allow_profile=True), depth=0)
     assert "profile" in report["may_choose"]
     assert "borrow" in report["may_choose"]  # the same unlock covers both
     assert report["profiles"] == ["other", "talk", "work"]
@@ -413,7 +408,7 @@ def test_capabilities_only_lists_policy_allowed_profile_selectors():
     store.set_profile_field("talk", "provider", "claude-only")
 
     report = spawn.capabilities(
-        _policy(allow_profile=True), depth=0, children=0
+        _policy(allow_profile=True), depth=0
     )
 
     assert "other:pi" in report["profile_selectors"]
@@ -423,7 +418,7 @@ def test_capabilities_only_lists_policy_allowed_profile_selectors():
 
 
 def test_capabilities_always_offers_null_token():
-    report = spawn.capabilities(_policy(), depth=0, children=0)
+    report = spawn.capabilities(_policy(), depth=0)
     assert "null_token" in report["may_choose"]
 
 
@@ -502,7 +497,7 @@ def test_fork_hands_the_child_a_copy_of_the_parents_conversation():
     """Spelled as the two fields the harness already launches with, so the
     child's copy is restorable like any other conversation."""
     child = spawn.check(
-        _policy(), {"fork": True}, parent=TALKER, depth=0, children=0
+        _policy(), {"fork": True}, parent=TALKER, depth=0
     )
     assert child["resume"] == "c-1"
     assert child["fork_session"] is True
@@ -516,12 +511,12 @@ def test_fork_is_never_gated():
         allow_profile=False, allow_cwd=False, allow_workspace=False,
         allow_worktree=False, allow_args=False, allow_env=False,
     )
-    child = spawn.check(policy, {"fork": True}, parent=TALKER, depth=0, children=0)
+    child = spawn.check(policy, {"fork": True}, parent=TALKER, depth=0)
     assert child["fork_session"] is True
 
 
 def test_a_child_that_was_not_asked_to_fork_starts_fresh():
-    child = spawn.check(_policy(), {}, parent=TALKER, depth=0, children=0)
+    child = spawn.check(_policy(), {}, parent=TALKER, depth=0)
     assert "resume" not in child
     assert "fork_session" not in child
 
@@ -532,7 +527,7 @@ def test_forking_a_parent_with_no_conversation_is_refused():
     with pytest.raises(spawn.SpawnDenied) as exc:
         spawn.check(
             _policy(), {"fork": True},
-            parent={**TALKER, "conversation_id": None}, depth=0, children=0,
+            parent={**TALKER, "conversation_id": None}, depth=0,
         )
     assert "no conversation to fork" in str(exc.value)
 
@@ -549,18 +544,18 @@ def test_forking_a_conversation_with_no_transcript_is_refused():
     failure ``short_cwd`` describes."""
     quiet = {**TALKER, "conversation_id": "c-unspoken"}
     with pytest.raises(spawn.SpawnDenied) as exc:
-        spawn.check(_policy(), {"fork": True}, parent=quiet, depth=0, children=0)
+        spawn.check(_policy(), {"fork": True}, parent=quiet, depth=0)
     assert "no transcript on disk" in str(exc.value)
     # And the offer agrees with the refusal, which is the whole reason
     # can_fork exists: the row greys instead of inviting a spawn that dies.
     assert "fork" not in spawn.capabilities(
-        _policy(), depth=0, children=0, parent=quiet
+        _policy(), depth=0, parent=quiet
     )["may_choose"]
     # It becomes forkable the moment the parent has spoken — nothing else
     # about the parent changed.
     _wrote_a_transcript(quiet)
     assert "fork" in spawn.capabilities(
-        _policy(), depth=0, children=0, parent=quiet
+        _policy(), depth=0, parent=quiet
     )["may_choose"]
 
 
@@ -586,16 +581,16 @@ def test_a_transcript_with_nothing_in_it_is_not_a_conversation_to_fork():
     empty.write_text("", encoding="utf-8")
     with pytest.raises(spawn.SpawnDenied) as exc:
         spawn.check(
-            _policy(), {"fork": True}, parent=hollow, depth=0, children=0
+            _policy(), {"fork": True}, parent=hollow, depth=0
         )
     assert "no transcript on disk" in str(exc.value)
     assert "fork" not in spawn.capabilities(
-        _policy(), depth=0, children=0, parent=hollow
+        _policy(), depth=0, parent=hollow
     )["may_choose"]
     # One byte is a conversation, and nothing else about the parent changed.
     empty.write_text("{}", encoding="utf-8")
     assert "fork" in spawn.capabilities(
-        _policy(), depth=0, children=0, parent=hollow
+        _policy(), depth=0, parent=hollow
     )["may_choose"]
 
 
@@ -617,12 +612,12 @@ def test_forking_onto_another_harness_is_refused():
     with pytest.raises(spawn.SpawnDenied) as exc:
         spawn.check(
             policy, {"fork": True, "profile": "codex-profile"},
-            parent=TALKER, depth=0, children=0,
+            parent=TALKER, depth=0,
         )
     assert "claude" in str(exc.value)
     # ...and on a parent that was never claude either, without a swap.
     with pytest.raises(spawn.SpawnDenied):
-        spawn.check(_policy(), {"fork": True}, parent=PARENT, depth=0, children=0)
+        spawn.check(_policy(), {"fork": True}, parent=PARENT, depth=0)
 
 
 @pytest.mark.parametrize("source_args", [[], ["resume", "old"], ["fork", "older"]])
@@ -635,14 +630,14 @@ def test_codex_fork_uses_native_command_and_requires_rollout(tmp_path, source_ar
               "cwd": str(tmp_path), "args": ["--no-alt-screen", *source_args]}
     assert not spawn.can_fork(parent)
     with pytest.raises(spawn.SpawnDenied, match="no transcript"):
-        spawn.check(_policy(), {"fork": True}, parent=parent, depth=0, children=0)
+        spawn.check(_policy(), {"fork": True}, parent=parent, depth=0)
     path = harnesses.get("codex").profile_home(prof.config_dir) / "sessions" / "rollout.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"type": "session_meta", "payload": {
         "id": parent["conversation_id"], "cwd": str(tmp_path),
     }}) + "\n", encoding="utf-8")
     assert spawn.can_fork(parent)
-    child = spawn.check(_policy(), {"fork": True}, parent=parent, depth=0, children=0)
+    child = spawn.check(_policy(), {"fork": True}, parent=parent, depth=0)
     assert child["args"] == ["--no-alt-screen", "fork", parent["conversation_id"]]
     assert not child.get("conversation_id")
     assert not child.get("resume") and not child.get("fork_session")
@@ -651,7 +646,7 @@ def test_codex_fork_uses_native_command_and_requires_rollout(tmp_path, source_ar
     other = profile.create("other-cx")
     lineage.set_harness(other, "codex")
     moved = spawn.check(_policy(allow_profile=True), {"fork": True, "profile": "other-cx"},
-                        parent=parent, depth=0, children=0)
+                        parent=parent, depth=0)
     assert moved["args"] == ["--no-alt-screen", "fork", parent["conversation_id"]]
     spawn.carry_forked_conversation(moved, {"fork": True}, parent=parent)
     copied = harnesses.get("codex").profile_home(other.config_dir) / "sessions" / "rollout.jsonl"
@@ -679,29 +674,29 @@ def test_a_fork_cannot_also_move_the_child(tmp_path, moving):
     policy = _policy(allow_cwd=True)
     with pytest.raises(spawn.SpawnDenied) as exc:
         spawn.check(
-            policy, {"fork": True, **moving}, parent=TALKER, depth=0, children=0
+            policy, {"fork": True, **moving}, parent=TALKER, depth=0
         )
     assert "transcripts per working directory" in str(exc.value)
     # Each half is still fine on its own — it is the pair that cannot be.
-    assert spawn.check(policy, moving, parent=TALKER, depth=0, children=0)
+    assert spawn.check(policy, moving, parent=TALKER, depth=0)
 
 
 def test_capabilities_offers_fork_only_where_there_is_one_to_offer():
     """Ungated like null_token, but conditional on the parent rather than on
     the policy — so an agent reads whether it can fork instead of trying."""
     assert "fork" in spawn.capabilities(
-        _policy(), depth=0, children=0, parent=TALKER
+        _policy(), depth=0, parent=TALKER
     )["may_choose"]
     assert "fork" not in spawn.capabilities(
-        _policy(), depth=0, children=0, parent=PARENT
+        _policy(), depth=0, parent=PARENT
     )["may_choose"]
     assert "fork" not in spawn.capabilities(
-        _policy(), depth=0, children=0,
+        _policy(), depth=0,
         parent={**TALKER, "conversation_id": ""},
     )["may_choose"]
     # An unknown parent (no definition to read) claims nothing.
     assert "fork" not in spawn.capabilities(
-        _policy(), depth=0, children=0
+        _policy(), depth=0
     )["may_choose"]
 
 
@@ -724,7 +719,7 @@ def test_a_forked_child_launches_on_the_parents_conversation(short_cwd):
         **TALKER, "cwd": short_cwd, "args": [],
         "conversation_id": conversation,
     })
-    child = spawn.check(_policy(), {"fork": True}, parent=parent, depth=0, children=0)
+    child = spawn.check(_policy(), {"fork": True}, parent=parent, depth=0)
     sdef = harness_mod.normalize(
         SessionDef.from_dict({**child, "name": "helper", "parent": "lead"})
     )
@@ -735,10 +730,10 @@ def test_a_forked_child_launches_on_the_parents_conversation(short_cwd):
     assert SessionDef.from_dict(sdef.to_dict()).fork_affinity == parent["name"]
     # Nested copies keep the original family; a normal child starts fresh.
     nested = spawn.check(_policy(), {"fork": True},
-                         parent={**parent, "fork_affinity": "root"}, depth=0, children=0)
+                         parent={**parent, "fork_affinity": "root"}, depth=0)
     assert nested["fork_affinity"] == "root"
     plain = spawn.check(_policy(), {"fork_affinity": "forged"},
-                        parent={**parent, "fork_affinity": "root"}, depth=0, children=0)
+                        parent={**parent, "fork_affinity": "root"}, depth=0)
     assert "fork_affinity" not in plain
     # A fresh id for the copy: the child is restorable, and restoring it
     # reopens its own conversation rather than forking the parent again.
@@ -763,7 +758,7 @@ def test_a_forked_child_launches_on_the_parents_conversation(short_cwd):
 def test_harness_is_never_a_spawn_request_field():
     with pytest.raises(spawn.SpawnDenied) as exc:
         spawn.check(
-            _policy(), {"harness": "codex"}, parent=PARENT, depth=0, children=0
+            _policy(), {"harness": "codex"}, parent=PARENT, depth=0
         )
     assert "read-only" in str(exc.value)
     assert "profile" in str(exc.value)
@@ -776,7 +771,7 @@ def test_changing_profile_changes_harness_and_drops_inherited_args():
     lineage.set_harness(codex, "codex")
     policy = _policy(allow_profile=True)
     child = spawn.check(
-        policy, {"profile": "codex-profile"}, parent=PARENT, depth=0, children=0
+        policy, {"profile": "codex-profile"}, parent=PARENT, depth=0
     )
     assert child["harness"] == "codex"
     assert child["args"] == []
@@ -785,7 +780,7 @@ def test_changing_profile_changes_harness_and_drops_inherited_args():
 def test_qualified_profile_changes_harness_without_a_second_profile():
     policy = _policy(allow_profile=True)
     child = spawn.check(
-        policy, {"profile": "work:codex"}, parent=PARENT, depth=0, children=0
+        policy, {"profile": "work:codex"}, parent=PARENT, depth=0
     )
     assert child["profile"] == "work:codex"
     assert child["harness"] == "codex"
@@ -797,7 +792,7 @@ def test_a_bare_harness_selector_keeps_the_parents_profile():
     without knowing which profile its driver runs on."""
     policy = _policy(allow_profile=True)
     child = spawn.check(
-        policy, {"profile": ":codex"}, parent=PARENT, depth=0, children=0
+        policy, {"profile": ":codex"}, parent=PARENT, depth=0
     )
     assert child["profile"] == "work:codex"
     assert child["harness"] == "codex"
@@ -808,7 +803,7 @@ def test_a_bare_harness_selector_drops_the_parents_own_harness_qualifier():
     policy = _policy(allow_profile=True)
     parent = {**PARENT, "profile": "work:codex", "harness": "codex"}
     child = spawn.check(
-        policy, {"profile": ":py"}, parent=parent, depth=0, children=0
+        policy, {"profile": ":py"}, parent=parent, depth=0
     )
     assert child["profile"] == "work:py"
     assert child["harness"] == "py"
@@ -817,7 +812,7 @@ def test_a_bare_harness_selector_drops_the_parents_own_harness_qualifier():
 def test_a_bare_harness_selector_rides_the_profile_gate():
     with pytest.raises(spawn.SpawnDenied, match="allow_profile"):
         spawn.check(
-            _policy(), {"profile": ":codex"}, parent=PARENT, depth=0, children=0
+            _policy(), {"profile": ":codex"}, parent=PARENT, depth=0
         )
 
 
@@ -826,14 +821,14 @@ def test_a_bare_harness_selector_needs_a_parent_profile():
     with pytest.raises(spawn.SpawnDenied, match="PROFILE:HARNESS"):
         spawn.check(
             _policy(allow_profile=True), {"profile": ":codex"},
-            parent=parent, depth=0, children=0,
+            parent=parent, depth=0,
         )
 
 
 def test_even_naming_the_inherited_harness_is_refused():
     with pytest.raises(spawn.SpawnDenied, match="read-only"):
         spawn.check(
-            _policy(), {"harness": "py"}, parent=PARENT, depth=0, children=0
+            _policy(), {"harness": "py"}, parent=PARENT, depth=0
         )
 
 
@@ -843,126 +838,77 @@ def test_even_naming_the_inherited_harness_is_refused():
 def test_depth_limit_stops_runaway_nesting():
     policy = _policy(max_depth=2)
     with pytest.raises(spawn.SpawnDenied) as exc:
-        spawn.check(policy, {}, parent=PARENT, depth=2, children=0)
+        spawn.check(policy, {}, parent=PARENT, depth=2)
     assert "max_depth" in str(exc.value)
 
 
-def test_the_child_cap_neither_refuses_nor_warns():
-    """A request that says nothing about the cap crosses it silently.
-
-    The soft cap exists to interrupt a fan-out loop, not to forbid a fifth
-    child anyone actually wanted. No message is delivered at the cap.
-    """
-    policy = _policy(max_children=2)
+def test_there_is_no_child_cap():
+    """Nothing counts a parent's children: the policy has no such field and a
+    spawn at any number of children goes through without a warning."""
+    policy = _policy()
+    assert not hasattr(policy, "max_children")
+    assert "max_children" not in policy.to_dict()
     warnings: list = []
-    child = spawn.check(
-        policy, {}, parent=PARENT, depth=0, children=2, warnings=warnings
-    )
+    child = spawn.check(policy, {}, parent=PARENT, depth=0, warnings=warnings)
     assert child["harness"] == "py"  # the spawn went through, inherited
     assert warnings == []
 
 
-def test_a_crossing_needs_nowhere_to_put_its_warning():
-    """``warnings`` is optional, and omitting it never changes the verdict."""
-    child = spawn.check(_policy(max_children=2), {}, parent=PARENT, depth=0, children=2)
-    assert child["harness"] == "py"
+def test_an_old_max_children_key_in_the_config_is_ignored():
+    """A ``.claunch.yaml`` written before the cap was removed still loads, and
+    even a value that would have refused every spawn refuses nothing."""
+    policy = _policy(max_children=0)
+    assert "max_children" not in policy.to_dict()
+    assert spawn.check(policy, {}, parent=PARENT, depth=0)["harness"] == "py"
 
 
-def test_the_child_cap_still_refuses_a_request_that_asks_to_be_held_to_it():
-    """The strict reading survives, but it has to be asked for outright.
-
-    ``over_limit: false`` is what a fleet that wants a fan-out loop stopped
-    dead sends — and it is a real answer, not the absence of one, which is
-    why it cannot be read with a plain falsy ``get``.
-    """
-    policy = _policy(max_children=2)
-    with pytest.raises(spawn.SpawnDenied) as exc:
-        spawn.check(
-            policy, {"over_limit": False}, parent=PARENT, depth=0, children=2
-        )
-    assert "max_children" in str(exc.value)
-    assert "over_limit: false" in str(exc.value)
-
-
-def test_a_null_answer_reads_as_not_having_said():
-    """What a client sends for a field nobody filled in.
-
-    Refusing on it would turn an empty form into a no — and the no is the
-    one answer here that changes what the daemon does.
-    """
-    warnings: list = []
+@pytest.mark.parametrize("answer", [True, False, None])
+def test_an_over_limit_field_in_the_request_is_ignored(answer):
+    """Older clients still send ``over_limit``; neither value changes the
+    verdict, and ``False`` no longer asks for a refusal."""
     child = spawn.check(
-        _policy(max_children=2), {"over_limit": None},
-        parent=PARENT, depth=0, children=2, warnings=warnings,
+        _policy(), {"over_limit": answer}, parent=PARENT, depth=0
     )
     assert child["harness"] == "py"
-    assert warnings == []
 
 
-def test_saying_yes_to_the_cap_is_the_same_as_saying_nothing():
-    policy = _policy(max_children=2)
-    warnings: list = []
-    child = spawn.check(
-        policy, {"over_limit": True},
-        parent=PARENT, depth=0, children=2, warnings=warnings,
-    )
-    assert child["harness"] == "py"
-    assert warnings == []
-
-
-def test_no_warning_while_there_are_slots_left():
-    warnings: list = []
-    spawn.check(
-        _policy(max_children=2), {},
-        parent=PARENT, depth=0, children=1, warnings=warnings,
-    )
-    assert warnings == []
-
-
-def test_the_soft_cap_does_not_waive_the_depth_limit():
-    """Depth is the axis recursion runs away on, so it stays hard — and it
-    refuses whether or not the child cap was in play."""
+def test_the_depth_limit_refuses_whatever_the_request_says():
+    """Depth is the axis recursion runs away on, so it stays hard."""
     policy = _policy(max_depth=2)
     for request in ({}, {"over_limit": True}):
         with pytest.raises(spawn.SpawnDenied) as exc:
-            spawn.check(policy, request, parent=PARENT, depth=2, children=0)
+            spawn.check(policy, request, parent=PARENT, depth=2)
         assert "max_depth" in str(exc.value)
 
 
-def test_capabilities_keeps_the_child_cap_out_of_the_blocks():
-    """The cap does not block and is not reported as a notice either."""
-    report = spawn.capabilities(_policy(max_children=2), depth=0, children=2)
+def test_capabilities_reports_no_child_budget():
+    """No ``children_used``/``children_remaining``: a count that reads zero
+    looks like a wall, and nothing refuses on it."""
+    report = spawn.capabilities(_policy(), depth=0)
     assert report["can_spawn"] is True
     assert report["blocked_by"] == []
-    assert "soft_blocked_by" not in report
-    assert report["children_remaining"] == 0
+    for key in ("children_used", "children_remaining", "soft_blocked_by"):
+        assert key not in report
 
 
 def test_capabilities_still_blocks_on_the_hard_limits():
     """Depth and the off switch are what ``blocked_by`` is for now."""
-    deep = spawn.capabilities(_policy(max_depth=2), depth=2, children=0)
+    deep = spawn.capabilities(_policy(max_depth=2), depth=2)
     assert deep["can_spawn"] is False
     assert deep["blocked_by"] == ["depth limit reached (2/2)"]
 
-    off = spawn.capabilities(_policy(enabled=False), depth=0, children=0)
+    off = spawn.capabilities(_policy(enabled=False), depth=0)
     assert off["can_spawn"] is False
     assert off["blocked_by"] == ["spawning is disabled (spawn.enabled)"]
 
-    # Both at once: the hard one is the only one that reaches blocked_by.
-    hard = spawn.capabilities(
-        _policy(max_children=2, max_depth=1), depth=1, children=2
-    )
-    assert hard["blocked_by"] == ["depth limit reached (1/1)"]
-    assert hard["can_spawn"] is False
-
-    open_report = spawn.capabilities(_policy(), depth=0, children=0)
+    open_report = spawn.capabilities(_policy(enabled=True), depth=0)
     assert open_report["can_spawn"] is True
 
 
 def test_spawning_can_be_switched_off_entirely():
     policy = _policy(enabled=False)
     with pytest.raises(spawn.SpawnDenied):
-        spawn.check(policy, {}, parent=PARENT, depth=0, children=0)
+        spawn.check(policy, {}, parent=PARENT, depth=0)
 
 
 def test_a_malformed_spawn_block_reads_as_the_defaults():
@@ -970,17 +916,14 @@ def test_a_malformed_spawn_block_reads_as_the_defaults():
     feature — the limits fall back, they do not vanish and do not explode."""
     store.update(lambda doc: doc.update({"spawn": "yes please"}))
     policy = spawn.SpawnPolicy.load()
-    assert policy.max_children == spawn.DEFAULTS["max_children"]
+    assert policy.max_depth == spawn.DEFAULTS["max_depth"]
     assert policy.allow_args is False
 
 
 def test_capabilities_answers_before_a_refusal_is_provoked():
-    policy = _policy(max_children=2, allow_cwd=True)
-    report = spawn.capabilities(policy, depth=0, children=2)
-    # Standing AT the cap and still able to spawn: that is the answer the
-    # agent needs before it asks, and the reason it no longer has to.
+    policy = _policy(allow_cwd=True)
+    report = spawn.capabilities(policy, depth=0)
     assert report["can_spawn"] is True
-    assert report["children_remaining"] == 0
     assert "cwd" in report["may_choose"]
 
 
@@ -1496,7 +1439,7 @@ def test_worktree_auto_is_recorded_as_the_auto_sentinel():
     """
     for spelled in ("auto", "AUTO", " Auto "):
         child = spawn.check(
-            _policy(), {"worktree": spelled}, parent=PARENT, depth=0, children=0
+            _policy(), {"worktree": spelled}, parent=PARENT, depth=0
         )
         assert child["worktree"] == spawn.AUTO_WORKTREE
 
@@ -1506,18 +1449,18 @@ def test_worktree_none_asks_for_no_worktree_at_all():
     policy for nothing, so it passes where allow_worktree is off."""
     for policy in (_policy(), _policy(allow_worktree=False)):
         child = spawn.check(
-            policy, {"worktree": "None"}, parent=PARENT, depth=0, children=0
+            policy, {"worktree": "None"}, parent=PARENT, depth=0
         )
         assert "worktree" not in child
-    absent = spawn.check(_policy(), {}, parent=PARENT, depth=0, children=0)
+    absent = spawn.check(_policy(), {}, parent=PARENT, depth=0)
     assert "worktree" not in absent
-    null = spawn.check(_policy(), {"worktree": None}, parent=PARENT, depth=0, children=0)
+    null = spawn.check(_policy(), {"worktree": None}, parent=PARENT, depth=0)
     assert "worktree" not in null
 
 
 def test_a_worktree_name_is_recorded_as_the_name():
     child = spawn.check(
-        _policy(), {"worktree": "s45-detail"}, parent=PARENT, depth=0, children=0
+        _policy(), {"worktree": "s45-detail"}, parent=PARENT, depth=0
     )
     assert child["worktree"] == "s45-detail"
 
@@ -1531,12 +1474,12 @@ def test_worktree_booleans_and_the_empty_string_are_refused(value):
     named -- and nothing is recorded. A refusal is a WorktreeError (400), not
     SpawnDenied (403): the request is impossible, not forbidden."""
     with pytest.raises(worktree.WorktreeError) as exc:
-        spawn.check(_policy(), {"worktree": value}, parent=PARENT, depth=0, children=0)
+        spawn.check(_policy(), {"worktree": value}, parent=PARENT, depth=0)
     assert "'auto'" in str(exc.value) and "'none'" in str(exc.value)
     # Refused before the gate: a closed policy gives the same sentence.
     with pytest.raises(worktree.WorktreeError):
         spawn.check(_policy(allow_worktree=False), {"worktree": value},
-                    parent=PARENT, depth=0, children=0)
+                    parent=PARENT, depth=0)
 
 
 def test_the_auto_sentinel_still_needs_the_policy():
@@ -1545,7 +1488,7 @@ def test_the_auto_sentinel_still_needs_the_policy():
         spawn.check(
             _policy(allow_worktree=False),
             {"worktree": "auto"},
-            parent=PARENT, depth=0, children=0,
+            parent=PARENT, depth=0,
         )
     assert "allow_worktree" in str(exc.value)
 
@@ -1616,18 +1559,18 @@ def test_the_written_issue_travels_from_both_creation_commands(monkeypatch, tmp_
 # --------------------------------------------------------------------------- #
 # the daemon's own exemption from the count limits
 # --------------------------------------------------------------------------- #
-def test_exempt_depth_lifts_both_count_limits_for_one_request():
+def test_exempt_depth_lifts_the_depth_limit_for_one_request():
     """The PR wizard's monitor child: a watcher at the bottom of a full
     tree is not the runaway nesting the limits exist for, so the daemon may
     say so -- for that one request, and only as a keyword of its own."""
-    policy = _policy(max_depth=2, max_children=1)
+    policy = _policy(max_depth=2)
     warnings: list = []
     child = spawn.check(
-        policy, {}, parent=PARENT, depth=2, children=1,
+        policy, {}, parent=PARENT, depth=2,
         warnings=warnings, exempt_depth=True,
     )
     assert child["harness"] == "py"      # inherited as any child would be
-    assert warnings == []                # and not even the soft cap speaks
+    assert warnings == []
 
 
 def test_exempt_depth_is_never_read_from_the_request():
@@ -1635,14 +1578,14 @@ def test_exempt_depth_is_never_read_from_the_request():
     its way past the tree limits; the key is ignored like any unknown one."""
     policy = _policy(max_depth=2)
     with pytest.raises(spawn.SpawnDenied) as exc:
-        spawn.check(policy, {"exempt_depth": True}, parent=PARENT, depth=2, children=0)
+        spawn.check(policy, {"exempt_depth": True}, parent=PARENT, depth=2)
     assert "max_depth" in str(exc.value)
 
 
 def test_exempt_depth_does_not_switch_spawning_back_on():
     policy = _policy(enabled=False)
     with pytest.raises(spawn.SpawnDenied, match="switched off"):
-        spawn.check(policy, {}, parent=PARENT, depth=0, children=0, exempt_depth=True)
+        spawn.check(policy, {}, parent=PARENT, depth=0, exempt_depth=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -1656,21 +1599,21 @@ def test_a_claude_model_preset_becomes_the_alias_its_profile_resolves(preset, ex
     """The aliases read the profile's own environment, so a profile that
     declares no models still gets Claude's tiers."""
     child = spawn.check(
-        _policy(allow_args=True), {"model": preset}, parent=TALKER, depth=0, children=0
+        _policy(allow_args=True), {"model": preset}, parent=TALKER, depth=0
     )
     assert child["model"] == expected
 
 
 def test_a_model_name_that_is_no_preset_passes_through():
     child = spawn.check(
-        _policy(allow_args=True), {"model": "claude-x-1"}, parent=TALKER, depth=0, children=0
+        _policy(allow_args=True), {"model": "claude-x-1"}, parent=TALKER, depth=0
     )
     assert child["model"] == "claude-x-1"
 
 
 def test_the_subagent_preset_falls_back_to_small_without_a_declared_id():
     child = spawn.check(
-        _policy(allow_args=True), {"model": "subagent"}, parent=TALKER, depth=0, children=0
+        _policy(allow_args=True), {"model": "subagent"}, parent=TALKER, depth=0
     )
     assert child["model"] == "haiku"
 
@@ -1683,7 +1626,7 @@ def test_a_codex_preset_needs_the_id_its_profile_declares(monkeypatch):
     parent = {**PARENT, "harness": "codex", "profile": "cx:codex"}
     with pytest.raises(spawn.SpawnDenied, match="models.small"):
         spawn.check(_policy(allow_args=True), {"model": "small"},
-                    parent=parent, depth=0, children=0)
+                    parent=parent, depth=0)
 
     class _Spec:
         def model(self, role):
@@ -1693,7 +1636,7 @@ def test_a_codex_preset_needs_the_id_its_profile_declares(monkeypatch):
         spawn.providers, "launch_spec", lambda prof, *a, **k: _Spec()
     )
     child = spawn.check(_policy(allow_args=True), {"model": "small"},
-                        parent=parent, depth=0, children=0)
+                        parent=parent, depth=0)
     assert child["model"] == "gpt-mini"
 
 
@@ -1705,7 +1648,7 @@ def test_a_codex_default_preset_launches_with_no_model_argument():
     parent = {**PARENT, "harness": "codex", "profile": "cx:codex"}
     child = spawn.check(
         _policy(allow_args=True), {"model": "default"},
-        parent=parent, depth=0, children=0,
+        parent=parent, depth=0,
     )
     assert child["model"] is None
 
@@ -1735,10 +1678,10 @@ def test_a_borrowing_child_reads_its_preset_from_the_lender(home):
     parent = {**PARENT, "harness": "codex", "profile": "cx:codex"}
     policy = _policy(allow_args=True, allow_profile=True)
 
-    own = spawn.check(policy, {"model": "small"}, parent=parent, depth=0, children=0)
+    own = spawn.check(policy, {"model": "small"}, parent=parent, depth=0)
     borrowed = spawn.check(
         policy, {"model": "small", "borrow": "lender"},
-        parent=parent, depth=0, children=0,
+        parent=parent, depth=0,
     )
 
     assert own["model"] == "seat-small"
@@ -1754,7 +1697,7 @@ def test_a_claude_fork_onto_another_profile_carries_the_transcript(short_cwd):
     child = spawn.check(
         _policy(allow_profile=True, allow_args=True),
         {"fork": True, "profile": "cheap", "model": "small"},
-        parent=parent, depth=0, children=0,
+        parent=parent, depth=0,
     )
     assert child["resume"] == "c-1" and child["model"] == "haiku"
     spawn.carry_forked_conversation(child, {"fork": True}, parent=parent)
@@ -1766,7 +1709,7 @@ def test_a_claude_fork_onto_another_profile_carries_the_transcript(short_cwd):
 
 def test_a_same_profile_fork_copies_nothing(short_cwd, monkeypatch):
     parent = _wrote_a_transcript({**TALKER, "cwd": short_cwd})
-    child = spawn.check(_policy(), {"fork": True}, parent=parent, depth=0, children=0)
+    child = spawn.check(_policy(), {"fork": True}, parent=parent, depth=0)
     monkeypatch.setattr("shutil.copy2", lambda *a, **k: pytest.fail("copied"))
     spawn.carry_forked_conversation(child, {"fork": True}, parent=parent)
     spawn.carry_forked_conversation(child, {}, parent=parent)
@@ -1782,9 +1725,9 @@ def test_capabilities_state_the_model_rule_by_policy():
     # claunch-ie4cv: the report an agent reads before spawning says that a
     # spawn without small/medium/large is the one that gets cancelled
     # unanswered.
-    shut = spawn.capabilities(_policy(), depth=0, children=0)["model_rule"]
+    shut = spawn.capabilities(_policy(), depth=0)["model_rule"]
     assert "spawn.allow_args is false" in shut and "cancelled" in shut
-    open_ = spawn.capabilities(_policy(allow_args=True), depth=0, children=0)["model_rule"]
+    open_ = spawn.capabilities(_policy(allow_args=True), depth=0)["model_rule"]
     assert "'large'" in open_ and "'medium'" in open_ and "'small'" in open_
     assert "cancelled" in open_
 
@@ -1804,8 +1747,7 @@ def test_every_model_prose_names_the_tier_the_gate_accepts(monkeypatch):
     assert api._spawn_model_permission(None, "parent", {"model": "medium"}) == ""
     monkeypatch.setattr(spawn_gate, "_models_open", lambda: True)
     gate = {
-        "children": spawn.capabilities(_policy(allow_args=True), depth=0,
-                                      children=0)["model_rule"],
+        "children": spawn.capabilities(_policy(allow_args=True), depth=0)["model_rule"],
         "retry (child)": spawn_gate.model_retry_hint(spawn_gate.CHILD),
         "retry (root)": spawn_gate.model_retry_hint(spawn_gate.ROOT),
         "spawn tool": next(t["description"] for t in mesh_mcp.TOOLS

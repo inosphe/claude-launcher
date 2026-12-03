@@ -18611,8 +18611,8 @@ async def h_session_spawn(request: web.Request) -> web.Response:
     child exists even when the mesh join is what failed.
 
     ``warnings`` is the same idea one step earlier: what the policy allowed
-    and still wants said. A crossed child cap lands there instead of in a 403,
-    so the caller gets the child AND the sentence about it in one answer.
+    and still wants said. It lands there instead of in a 403, so the caller
+    gets the child AND the sentence about it in one answer.
     """
     manager: SessionManager = request.app["manager"]
     parent = request.match_info["name"]

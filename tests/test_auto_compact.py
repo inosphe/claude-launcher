@@ -141,7 +141,7 @@ CLAUDE_PARENT = {
 def test_a_child_inherits_the_parents_answer(home):
     profile_mod.create("talk")
     child = spawn.check(spawn.SpawnPolicy.load(), {}, parent=CLAUDE_PARENT,
-                        depth=0, children=0)
+                        depth=0)
     assert child["env"] == {OFF: "1", "A": "1"}
 
 
@@ -153,7 +153,7 @@ def test_a_child_may_answer_for_itself_under_the_shipped_policy(home):
     assert not policy.allow_env
     child = spawn.check(
         policy, {"auto_compact": {"enabled": True, "window": 120000}},
-        parent=CLAUDE_PARENT, depth=0, children=0,
+        parent=CLAUDE_PARENT, depth=0,
     )
     assert child["env"] == {"A": "1", WINDOW: "120000"}
 
@@ -167,7 +167,7 @@ def test_a_non_claude_child_is_refused_the_switch(home):
     with pytest.raises(ValueError, match="claude's switch"):
         spawn.check(spawn.SpawnPolicy.load(),
                     {"auto_compact": {"enabled": False}},
-                    parent=parent, depth=0, children=0)
+                    parent=parent, depth=0)
 
 
 def test_a_malformed_spawn_answer_is_refused(home):
@@ -175,7 +175,7 @@ def test_a_malformed_spawn_answer_is_refused(home):
     with pytest.raises(ValueError):
         spawn.check(spawn.SpawnPolicy.load(),
                     {"auto_compact": {"enabled": True, "window": 0}},
-                    parent=CLAUDE_PARENT, depth=0, children=0)
+                    parent=CLAUDE_PARENT, depth=0)
 
 
 # --------------------------------------------------------------------------- #

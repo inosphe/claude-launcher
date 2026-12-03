@@ -21434,7 +21434,6 @@ function syncSpawnMode() {
   // The policy has had its say on every folded row by now, so this is
   // where the fold can tell whether anything inside is the operator's.
   syncRuntimeFold(f, parent);
-  syncSpawnOverRow(f, report);
   syncNewWorktree();
   const row = $("new-fork-row");
   row.classList.toggle("hidden", !parent);
@@ -21587,34 +21586,6 @@ function syncSpawnCwdRow(f, parent) {
     : "(daemon cwd)";
 }
 
-/* The child cap is SOFT (spawn.py: it warns and lets the spawn through), so
-   a parent standing at its limit gets the crossing PRE-TICKED rather than a
-   dead end — the row is there to say the cap was reached and to let anyone
-   who wants the strict reading untick it, not to collect permission the
-   daemon no longer asks for. Shown only while the daemon actually reports
-   the cap reached, the same condition the CLI wizard's Over limit row is
-   shown under. */
-function syncSpawnOverRow(f, report) {
-  const soft = (report && report.soft_blocked_by) || [];
-  const row = $("new-over-row");
-  if (!row) return;
-  const wasHidden = row.classList.contains("hidden");
-  row.classList.toggle("hidden", !soft.length);
-  const text = $("new-over-text");
-  if (text) {
-    text.textContent = soft.length
-      ? `${soft.join("; ")} — untick to be refused at the cap instead`
-      : "";
-  }
-  // Pre-answered on the way UP only. Re-ticking it on every sync would undo
-  // an untick the operator had just made, the row being synced by more than
-  // the parent changing under it.
-  if (soft.length && wasHidden && f.over_limit) f.over_limit.checked = true;
-  // An answer given while the row was up, on a parent that then freed a
-  // slot, must not survive as a silent override either way.
-  if (!soft.length && f.over_limit) f.over_limit.checked = false;
-}
-
 /* What a child carries beyond its name, read through the disables: every
    row the policy left open and the operator actually filled in. The keys are
    the spawn API's, which is not always the picker's — the directory travels
@@ -21699,14 +21670,6 @@ function spawnChildFields(f, body) {
     // the path so the daemon says why, instead of dropping the pick here.
     if (name) body.workspace = name;
     else body.cwd = f.cwd.value;
-  }
-  // Both answers travel, and only from a VISIBLE row. `false` is the one
-  // that changes anything now — it asks the daemon for the refusal it no
-  // longer gives by default — so it cannot be dropped as falsy the way the
-  // `put` helper above drops empty strings.
-  const over = $("new-over-row");
-  if (over && !over.classList.contains("hidden") && f.over_limit) {
-    body.over_limit = !!f.over_limit.checked;
   }
   return body;
 }
@@ -69200,33 +69163,7 @@ function spawnPreflightNote(kids) {
       cls: "wf-warning",
     };
   }
-  if (kids && typeof kids.children_remaining === "number") {
-    // Zero left is not a refusal any more — the cap warns and lets it
-    // through — so it gets the daemon's own sentence about the crossing
-    // rather than "0 child slot(s) left", which reads as a dead end.
-    const soft = (kids.soft_blocked_by || []).join("; ");
-    if (!kids.children_remaining && soft) {
-      return { ok: true, cls: "wf-warning", msg: soft };
-    }
-    return {
-      ok: true, cls: "wf-note",
-      msg: `${kids.children_remaining} child slot(s) left`,
-    };
-  }
   return { ok: true, msg: "", cls: "wf-note" };
-}
-
-/* The blocks that are actually final: spawning switched off, the depth
-   ceiling. Those two are all `blocked_by` carries now — the SOFT child cap
-   left it when the cap stopped refusing (spawn.py, capabilities()) and lives
-   in `soft_blocked_by` alone, where it is a thing to SAY rather than a thing
-   to stop a form load for. The subtraction stays anyway, because it costs
-   nothing and it is what keeps this form usable against a daemon old enough
-   to still fold the cap into both lists — that fold is exactly how a parent
-   standing at its child cap once came up with every picker unfilled. */
-function spawnHardBlocks(report) {
-  const soft = new Set((report && report.soft_blocked_by) || []);
-  return ((report && report.blocked_by) || []).filter((b) => !soft.has(b));
 }
 
 /* ---- an empty picker is two different facts ----
@@ -69418,12 +69355,12 @@ function saveSpawnRecall(picks) {
 const NEW_FORM_DRAFT_FIELDS = [
   "cwd", "profile", "harness", "borrow", "null_token", "model", "effort",
   "skip_permissions", "codex_yolo", "codex_sandbox", "auto_compact",
-  "over_limit", "score_goal", "args", "mesh", "role", "workflow",
+  "score_goal", "args", "mesh", "role", "workflow",
   "worktree_mode",
 ];
 const NEW_FORM_DRAFT_CHECKS = [
   "skip_permissions", "codex_yolo", "codex_sandbox", "auto_compact",
-  "over_limit", "score_goal",
+  "score_goal",
 ];
 const NEW_FORM_DRAFT_KEY = `claunch_new_form:${BASE}`;
 let newFormDraftRestoring = false;
@@ -69994,14 +69931,14 @@ function sessionFormConfig(mode) {
         "daemon_prompt", "workspace_prompt", "prompter_contexts",
         "resume", "fork_session", "key_id", "auto_key_switch"] },
     spawn: { title: "Spawn child", submit: "Spawn child", sections,
-      editable: [...editable, "parent", "fork_parent", "over_limit"],
+      editable: [...editable, "parent", "fork_parent"],
       payload: ["name", "profile", "project", "workspace", "cwd", "args", "model", "effort", "tools", "worktree",
         "rebase_onto", "branch_from", "role", "subroles", "borrow", "null_token", "mesh", "meshes", "handle", "workflow",
         "workflow_version", "cflow_inputs",
         "context", "task", "note", "opening_images", "opening_files", "opening_contexts", "score_goal", "beads", "issue", "issue_text", "prompt_packs",
         "thread_title", "thread_text", "thread_guests", "on_created",
         "daemon_prompt", "workspace_prompt", "prompter_contexts",
-        "fork", "connect", "over_limit", "auto_compact", "auto_key_switch"] },
+        "fork", "connect", "auto_compact", "auto_key_switch"] },
     fork: { title: "Quick fork", submit: "Fork", sections: ["new-quick-fork"],
       editable: ["quick_fork_place", "quick_fork_mesh", "quick_fork_role",
         "quick_fork_workflow", "quick_fork_task", "quick_fork_self_merge",
@@ -71563,11 +71500,8 @@ function sessQuickJob(data) {
 
     // The policy's own verdict, before the button is pressed: a form that
     // lets you type a task and then refuses the press taught you nothing.
-    // Only a HARD block takes the button away, though -- the same subtraction
-    // the wizard now makes. The child cap does not refuse at all any more; it
-    // warns, and a leader standing at 4/4 that lost the button here never
-    // reached the wizard that would have spawned anyway.
-    const hard = spawnHardBlocks(kids);
+    // A block (spawning switched off, the depth ceiling) takes the button away.
+    const hard = (kids && kids.blocked_by) || [];
     if (hard.length) {
       say(hard.join("; ") || "this session may not spawn", "wf-warning");
       return; // spawnBtn stays disabled
@@ -71582,16 +71516,11 @@ function sessQuickJob(data) {
       return; // spawnBtn stays disabled
     }
     const verdict = spawnPreflightNote(kids);
-    const capped = !!(kids && (kids.soft_blocked_by || []).length);
-    // A source warning outranks the SLOT COUNT: the slots are the happy news,
-    // and overwriting the warning with it would hide the only line that
-    // explains why a picker is blank. The cap is not happy news, so it stands
-    // beside that note instead of being dropped behind it.
     const lines = [];
     if (srcNote) lines.push(srcNote);
-    if (verdict.msg && (capped || !srcNote)) lines.push(verdict.msg);
+    if (verdict.msg && !srcNote) lines.push(verdict.msg);
     if (lines.length) {
-      say(lines.join(" · "), (srcNote || capped) ? "wf-warning" : "wf-note");
+      say(lines.join(" · "), srcNote ? "wf-warning" : "wf-note");
     }
     spawnBtn.disabled = false;
   })();

@@ -14,7 +14,6 @@ field, in ``~/.claude-launcher/.claunch.yaml``::
 
     spawn:
       enabled: true
-      max_children: 4          # direct children per parent -- a SOFT cap
       max_depth: 3             # root session = depth 0 -- hard
       allow_profile: false
       allow_cwd: false
@@ -51,16 +50,12 @@ profile, in another directory, with flags nobody chose. Treat the numbers as
 blast-radius limits on honest mistakes — runaway recursion, a fan-out loop —
 not as a security boundary against a hostile session.
 
-``max_children`` is a **soft** cap for exactly that reason: it exists to
-interrupt a fan-out loop, not to forbid a fifth child anyone actually wanted.
-So by default it neither refuses nor warns: a request that says nothing about
-the cap is allowed through silently, and a parent standing at 5/4 afterwards is
-fine. The strict reading is still available, but it has to be asked for:
-``over_limit: false`` (the CLI's ``--within-limit``) is refused at the cap,
-which is what a fleet that wants the fan-out loop stopped dead sets.
-``max_depth`` stays hard: runaway recursion is the mistake the limits are for,
-depth is the axis it runs away on, and there the cheap-when-wrong direction is
-the refusal.
+There is no cap on how many children a session has: a fifth child someone
+actually wanted is never refused, warned about or counted against a slot.
+``max_depth`` is the one count limit and stays hard: runaway recursion is the
+mistake the limits are for, depth is the axis it runs away on, and there the
+cheap-when-wrong direction is the refusal. A ``spawn.max_children`` key left in
+an older ``.claunch.yaml`` is read as an unknown key and ignored.
 """
 
 from __future__ import annotations
@@ -93,7 +88,6 @@ from .reposync import DEFAULT_BRANCHES as TRUNK_BRANCHES
 #: says otherwise.
 DEFAULTS = {
     "enabled": True,
-    "max_children": 4,
     "max_depth": 3,
     "allow_profile": False,
     "allow_cwd": False,
@@ -187,7 +181,6 @@ class SpawnDenied(Exception):
 @dataclass(frozen=True)
 class SpawnPolicy:
     enabled: bool = True
-    max_children: int = 4
     max_depth: int = 3
     allow_profile: bool = False
     allow_cwd: bool = False
@@ -211,7 +204,6 @@ class SpawnPolicy:
             block.update({k: v for k, v in raw.items() if k in DEFAULTS})
         return cls(
             enabled=bool(block["enabled"]),
-            max_children=max(0, _int(block["max_children"], DEFAULTS["max_children"])),
             max_depth=max(0, _int(block["max_depth"], DEFAULTS["max_depth"])),
             allow_profile=bool(block["allow_profile"]),
             allow_cwd=bool(block["allow_cwd"]),
@@ -224,7 +216,6 @@ class SpawnPolicy:
     def to_dict(self) -> dict:
         return {
             "enabled": self.enabled,
-            "max_children": self.max_children,
             "max_depth": self.max_depth,
             "allow_profile": self.allow_profile,
             "allow_cwd": self.allow_cwd,
@@ -282,7 +273,6 @@ def check(
     *,
     parent: dict,
     depth: int,
-    children: int,
     warnings: Optional[List[str]] = None,
     exempt_depth: bool = False,
     person_fields: bool = False,
@@ -290,9 +280,7 @@ def check(
     """Validate a spawn request and return the child's inherited overrides.
 
     ``parent`` is the parent session's definition (``SessionDef.to_dict()``),
-    ``depth`` its own depth in the session tree and ``children`` how many
-    direct children it has **running** — the cap is on agents alive at once,
-    so an ended one does not hold its slot. The return value is the subset of a
+    ``depth`` its own depth in the session tree. The return value is the subset of a
     :class:`SessionDef` the child should be built from — inherited values,
     with any *permitted* override applied.
 
@@ -303,8 +291,7 @@ def check(
     unpack a tuple to find out. Passing nothing discards the warnings; it
     never changes the verdict.
 
-    ``exempt_depth`` lifts the two *count* limits -- ``max_depth`` and
-    ``max_children`` -- for this one request. It is a keyword the daemon's own
+    ``exempt_depth`` lifts the *count* limit ``max_depth`` for this one request. It is a keyword the daemon's own
     code passes, never a field of the request: the request dict is what an
     agent or a form sent, and a key in it named ``exempt_depth`` is ignored
     here exactly like any other unknown key, so no client can talk its way
@@ -339,20 +326,6 @@ def check(
             f"{policy.max_depth} (spawn.max_depth) — give the work to an "
             "existing session instead of nesting further"
         )
-    if children >= policy.max_children and not exempt_depth:
-        # A SOFT cap: crossing it is allowed and silent. Only a request that
-        # asked for the strict reading outright (``over_limit: false``) is
-        # refused. A JSON ``null`` counts as not saying -- it is what a client
-        # sends for a field nobody filled in.
-        if request.get("over_limit") is False:
-            raise SpawnDenied(
-                f"this session already has {children} direct child(ren) "
-                f"running, the limit is {policy.max_children} "
-                "(spawn.max_children) and this request asked to be held to it "
-                "('over_limit: false') — reuse one of them, or end one first "
-                "('kill'), which frees its slot; drop that field to spawn "
-                "past the cap"
-            )
 
     child = {
         "harness": parent.get("harness") or "",
@@ -1109,7 +1082,6 @@ def capabilities(
     policy: SpawnPolicy,
     *,
     depth: int,
-    children: int,
     parent: Optional[dict] = None,
 ) -> dict:
     """What this session may spawn right now — the report the MCP tool shows.
@@ -1122,7 +1094,6 @@ def capabilities(
     there is a conversation to copy is a fact about that one session, not
     about what the user unlocked.
     """
-    remaining = max(0, policy.max_children - children)
     blocked = []
     if not policy.enabled:
         blocked.append("spawning is disabled (spawn.enabled)")
@@ -1133,12 +1104,6 @@ def capabilities(
         "blocked_by": blocked,
         "depth": depth,
         "max_depth": policy.max_depth,
-        # ``children_used``, not ``children``: this report is merged into a
-        # payload that also carries the actual child list, and a count under
-        # that name would quietly replace it. It counts the RUNNING ones, so
-        # it can read lower than that list — which also carries the exited.
-        "children_used": children,
-        "children_remaining": remaining,
         "may_choose": sorted(
             [key for key, gate in _GATED_FIELDS if getattr(policy, gate)]
             # Always choosable: it removes a credential rather than granting

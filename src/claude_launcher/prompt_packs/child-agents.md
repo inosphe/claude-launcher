@@ -25,7 +25,7 @@ description: 실제 일감을 맡길 에이전트는 claunch MCP spawn으로 만
 
 절차:
 
-1. `children`으로 남은 슬롯과 선택할 수 있는 필드를 확인한다.
+1. `children`으로 spawn이 허용되는지(`blocked_by`)와 선택할 수 있는 필드를 확인한다.
 2. `spawn`으로 만든다. `role`·`task`를 주고, 코드를 고치는 자식에게는
    `worktree`를 준다: `auto`(새 체크아웃, 이름은 데몬이
    `<부모>-<자식>-<시각>`으로 짓는다) 또는 자식마다 다른 이름(앞에 세션 이름).

@@ -333,8 +333,7 @@ exclusive 역할이고 살아 있는 보유자는 한 명뿐이다(`daemon/mesh.
 이 계산은 리더가 spawn 트리의 뿌리(깊이 0)라고 가정한다. own 은 항상 그렇다. shared 나
 attach 의 리더가 이미 깊이 d 인 세션이면 실제 한도는 3-d 이고, 그 차이는 실행 시점의
 spawn 정책이 거절한다. 부모마다
-자식 수의 소프트 한도(`max_children` 4)는 거절하지 않는다. 그 값은 import 실행 시점의 spawn
-정책이 판정한다.
+자식 수에는 한도가 없다.
 
 ## 5. 리더: own 과 shared
 

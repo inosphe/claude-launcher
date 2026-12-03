@@ -78,8 +78,6 @@ class CodexWizardSources(wizard.Sources):
             "blocked_by": [],
             "depth": 0,
             "max_depth": 3,
-            "children_used": 0,
-            "children_remaining": 4,
             "may_choose": [],
             "spawnable_harnesses": ["codex"],
             "workspaces": [],
@@ -243,7 +241,6 @@ def test_spawn_wizard_codex_launch_uses_the_full_access_default(
         {"profile": answers.profile, "args": answers.args},
         parent=parent.to_dict(),
         depth=0,
-        children=0,
     )
     child = daemon_harness.normalize(SessionDef(name="child", **child_fields))
     argv, _, _ = daemon_harness.build_command(child)

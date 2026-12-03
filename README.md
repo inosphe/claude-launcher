@@ -5295,7 +5295,6 @@ with a `stack` sub run beside it).
 
   ```yaml
   spawn:
-    max_children: 4          # direct children per session -- SOFT: crossing it is silent
     max_depth: 3             # root session = depth 0 -- hard
     allow_workspace: true    # ...the one that starts open (see below)
     allow_cwd: false         # ...allow_profile / allow_args / allow_env too

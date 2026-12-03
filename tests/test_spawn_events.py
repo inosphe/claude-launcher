@@ -227,7 +227,7 @@ def test_a_session_delegation_the_engine_cannot_spawn_is_reported(tmp_path, monk
     run_dir.mkdir()
 
     def spawn(parent_name, body):
-        raise cflow2_exec.SpawnRefused("spawn policy: max_children reached")
+        raise cflow2_exec.SpawnRefused("spawn policy: max_depth reached")
 
     clock = _clock(FakeManager(FakeSession("own", str(run_dir))), spawn=spawn)
     clock.scan()
@@ -239,7 +239,7 @@ def test_a_session_delegation_the_engine_cannot_spawn_is_reported(tmp_path, monk
     assert recorded[0]["details"]["site"] == "cflow2.spawn"
     assert recorded[0]["details"]["level"] == "warning"
     assert recorded[0]["details"]["target"] == "own"
-    assert "max_children reached" in recorded[0]["details"]["reason"]
+    assert "max_depth reached" in recorded[0]["details"]["reason"]
     assert recorded[0]["details"]["executor"] == "session"
 
 
@@ -251,7 +251,7 @@ def test_a_fork_delegation_the_engine_cannot_fork_is_reported(tmp_path, monkeypa
     _, rows = reporting(tmp_path, "own")
 
     def refuse(parent, body):
-        raise cflow2_exec.SpawnRefused("spawn policy: max_children reached")
+        raise cflow2_exec.SpawnRefused("spawn policy: max_depth reached")
 
     clock = cflow2_clock.Cflow2Clock(
         FakeManager(FakeSession("own", str(tmp_path))), poll=5, fork=refuse,
@@ -267,7 +267,7 @@ def test_a_fork_delegation_the_engine_cannot_fork_is_reported(tmp_path, monkeypa
     assert recorded[0]["details"]["site"] == "cflow2.fork"
     assert recorded[0]["details"]["level"] == "warning"
     assert recorded[0]["details"]["executor"] == "fork"
-    assert "max_children reached" in recorded[0]["details"]["reason"]
+    assert "max_depth reached" in recorded[0]["details"]["reason"]
 
 
 def test_a_watcher_spawn_that_fails_is_reported_to_the_job_owner(tmp_path, monkeypatch):
@@ -530,7 +530,7 @@ def test_a_permanent_refusal_is_one_event_per_generation(tmp_path, monkeypatch):
     jobs = merges(q, repo, list("abcde"))
 
     def refuse(parent, body):
-        raise cflow2_exec.SpawnRefused("spawn policy: max_children reached",
+        raise cflow2_exec.SpawnRefused("spawn policy: max_depth reached",
                                        permanent=True)
 
     async def launch(*args, **kwargs):
@@ -547,7 +547,7 @@ def test_a_permanent_refusal_is_one_event_per_generation(tmp_path, monkeypatch):
     assert recorded[0]["details"]["permanent"] is True
     assert recorded[0]["details"]["site"] == "delayed_sweep.attend"
     assert recorded[0]["details"]["job"] == jobs[-1]["id"]
-    assert "max_children" in recorded[0]["details"]["reason"]
+    assert "max_depth" in recorded[0]["details"]["reason"]
 
     # A second pass makes no second attempt (the job is marked permanent), so
     # neither the block nor the event repeats.

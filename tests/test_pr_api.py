@@ -228,7 +228,7 @@ def test_monitor_spawns_a_watcher_child_past_the_tree_limits(home, tmp_path, mon
     _declare_monitor(repo)
     monkeypatch.setattr(prflow, "run", lambda cwd, request, *, session="": _ok_result(cwd, request))
     # a tree already at every limit: the wizard's child still comes
-    store.update(lambda doc: doc.update({"spawn": {"max_depth": 0, "max_children": 0}}))
+    store.update(lambda doc: doc.update({"spawn": {"max_depth": 0}}))
 
     async def run():
         mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
