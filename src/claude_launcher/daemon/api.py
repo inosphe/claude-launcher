@@ -17696,6 +17696,12 @@ async def _onboard_and_launch(
     except beads_mod.IssueNotOnBoard as exc:
         manager.discard(name)
         raise onboard.OnboardError(str(exc)) from None
+    except Exception:
+        # Anything else the link raises (claunch-iwx08's loop-bound lock) is
+        # a failed create like the others around it: discarded, or the
+        # staged record outlives the 500 with no program (claunch-l4vl0.1).
+        manager.discard(name)
+        raise
     report: dict = {}
     if linked:
         beads_mod.link_issue(session, linked["issue"])

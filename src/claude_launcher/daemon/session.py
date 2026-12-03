@@ -846,6 +846,21 @@ def _signallable(session) -> bool:
     return session.pty is not None or getattr(session, "adopting", None) is not None
 
 
+def unlaunched(session) -> bool:
+    """Whether ``session`` is a staged record nobody is going to launch.
+
+    No PTY, no adoption, and the task that staged it has finished without
+    launching or discarding it -- a create that raised past its discard
+    (claunch-l4vl0). While that task still runs, the record is a create in
+    flight and stays for it."""
+    if session.exited or session.pty is not None:
+        return False
+    if getattr(session, "adopting", None) is not None:
+        return False
+    task = getattr(session, "staged_by", None)
+    return task is None or task.done()
+
+
 def _terminate(session, force: bool) -> None:
     """Signal ``session``'s program, or owe the signal to
     :meth:`Session.adopt` while there is no PTY to signal yet."""
@@ -1004,6 +1019,10 @@ class Session(_StateNotified):
         #: ``force`` of an ending asked for while :attr:`adopting`; None when
         #: none was.
         self._ending_owed: Optional[bool] = None
+        #: The task that staged this session (SessionManager.stage), which
+        #: either launches it or discards it. Once that task is over and no
+        #: PTY came, nobody will launch it (:func:`unlaunched`).
+        self.staged_by: Optional[asyncio.Task] = None
         #: A resize asked for while :attr:`adopting`, for :meth:`adopt` to
         #: pass to the program once attached.
         self._resize_owed = False
