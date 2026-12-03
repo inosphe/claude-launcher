@@ -43,6 +43,7 @@ import contextlib
 import logging
 import os
 import platform as platform_mod
+import re
 import shutil
 import time
 import xml.etree.ElementTree as ET
@@ -131,6 +132,43 @@ def outcome_of(exit_code: int) -> str:
     return "passed" if exit_code == 0 else "failed" if exit_code == 1 else "error"
 
 
+#: Characters of the running command the heartbeat carries (after masking).
+COMMAND_MAX = 200
+# pytest's own progress words: ``[ 42%]`` at the end of a ``-q`` line, and
+# the count it collected (``collected 123 items``, or xdist's ``[123 items]``).
+_PERCENT = re.compile(r"\[\s*(\d{1,3})%\]")
+_TOTAL = re.compile(r"(?:collected (\d+) items?|\[(\d+) items?\])")
+
+
+class PytestProgress:
+    """The last ``[ NN%]`` and the collected count in a pytest run's output,
+    read as the output comes (a chunk may end inside the words)."""
+
+    def __init__(self) -> None:
+        self.percent: Optional[int] = None
+        self.total: Optional[int] = None
+        self._tail = ""
+
+    def feed(self, text: str) -> None:
+        text = self._tail + text
+        for m in _TOTAL.finditer(text):
+            self.total = int(m.group(1) or m.group(2))
+        found = _PERCENT.findall(text)
+        if found:
+            self.percent = min(100, int(found[-1]))
+        self._tail = text[-32:]
+
+    def view(self) -> Optional[dict]:
+        if self.percent is None and self.total is None:
+            return None
+        out: Dict[str, int] = {}
+        if self.percent is not None:
+            out["percent"] = self.percent
+        if self.total is not None:
+            out["total"] = self.total
+        return out
+
+
 class Release(Exception):
     """This worker gives the lease back: the job goes to another worker."""
 
@@ -173,8 +211,11 @@ class LeaseRun:
         self._kill = kill
         self._result_deadline = result_deadline
         self.state: dict = {}
-        self.log = worker_logs.LeaseLog(
-            log_redact.Redactor([*log_redact.secret_env_values(), *secrets]))
+        self._redact = log_redact.Redactor([*log_redact.secret_env_values(), *secrets])
+        self.log = worker_logs.LeaseLog(self._redact)
+        self._phase_started = time.monotonic()
+        self.command: Optional[str] = None  # the phase's last command, masked
+        self.pytest = PytestProgress()
         self._flush_every = flush_every
 
     # ---- the process tree, for the usage meter ------------------------- #
@@ -196,10 +237,46 @@ class LeaseRun:
             out["output_idle"] = round(max(0.0, time.monotonic() - stamp), 1)
         return out
 
+    def activity(self) -> dict:
+        """What the lease is doing inside its phase (claunch-i5bqz.26.1):
+        seconds in the phase, its last command (masked, cut), the running
+        process and pytest's progress. ``output_idle``/``proc_alive`` stay
+        the .23 fields beside it."""
+        out: Dict[str, Any] = {
+            "phase_age": round(max(0.0, time.monotonic() - self._phase_started), 1)}
+        if self.command:
+            out["command"] = self.command
+        proc = self.state.get("proc")
+        if proc is not None and proc.returncode is None:
+            out["pid"] = proc.pid
+        if self.phase == "testing":
+            progress = self.pytest.view()
+            if progress is not None:
+                out["pytest"] = progress
+        return out
+
+    def _set_phase(self, phase: str) -> None:
+        if phase != self.phase:
+            self._phase_started = time.monotonic()
+            self.command = None
+        self.phase = phase
+
+    def _line(self, phase: str, text: str) -> None:
+        """A line of the worker's own in the phase's log; a ``$ `` line is
+        the phase's command from here on."""
+        if text.startswith("$ ") and phase == self.phase:
+            self.command = self._redact(text[2:])[:COMMAND_MAX]
+        self.log.line(phase, text)
+
+    def _output(self, phase: str, text: str) -> None:
+        if phase == "testing":
+            self.pytest.feed(text)
+        self.log.output(phase, text)
+
     # ---- calls ------------------------------------------------------------ #
 
     async def _progress(self, phase: str, detail: str = "") -> None:
-        self.phase = phase
+        self._set_phase(phase)
         from .worker_transport import Unreachable
 
         try:
@@ -257,12 +334,12 @@ class LeaseRun:
     async def _run_logged(self, phase: str, argv: List[str], **kwargs):
         """``test_exec._run_proc`` with the command, its output and its end
         in the phase's log."""
-        self.log.line(phase, "$ " + " ".join(str(a) for a in argv))
+        self._line(phase, "$ " + " ".join(str(a) for a in argv))
         started = time.monotonic()
         try:
             code, out = await test_exec._run_proc(
                 argv, state=self.state, kill=self._kill,
-                on_output=lambda text: self.log.output(phase, text), **kwargs)
+                on_output=lambda text: self._output(phase, text), **kwargs)
         except test_exec.RunTimeout:
             self.log.line(phase, f"[killed: no end after {time.monotonic() - started:.1f}s]")
             raise
@@ -302,7 +379,7 @@ class LeaseRun:
                 self.log.line(self.phase, f"[error: {exc}]")
                 body = self._result("error", None, f"{exc}\n", clock)
             self.outcome = body["outcome"]
-            self.phase = "reporting"
+            self._set_phase("reporting")
             with contextlib.suppress(asyncio.CancelledError):
                 await self._progress("reporting")
             self.log.line("reporting", f"[outcome {body['outcome']}, exit {body['exit_code']}, "
@@ -375,7 +452,7 @@ class LeaseRun:
         loop = asyncio.get_running_loop()
 
         def say(line: str) -> None:
-            loop.call_soon_threadsafe(self.log.line, "fetching", line)
+            loop.call_soon_threadsafe(self._line, "fetching", line)
 
         try:
             await asyncio.to_thread(test_exec.fetch_commit, repo, remote, commit, job.get("ref"),
@@ -387,7 +464,7 @@ class LeaseRun:
         workdir.mkdir(parents=True, exist_ok=True)
         checkout = workdir / "checkout"
         self.state["repo"] = repo
-        self.log.line("checkout", f"$ git -C {repo} worktree add --detach {checkout} {commit}")
+        self._line("checkout", f"$ git -C {repo} worktree add --detach {checkout} {commit}")
         await asyncio.to_thread(test_exec.add_detached, repo, checkout, commit)
         tree = await asyncio.to_thread(test_exec.tree_of, checkout)
         self.state["tree"] = tree

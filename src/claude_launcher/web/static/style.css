@@ -9899,6 +9899,27 @@ a.window-owner:hover { color: #79c0ff; text-decoration: underline; }
   flex: 0 0 auto; margin-left: auto; display: flex; flex-wrap: wrap;
   justify-content: flex-end; align-items: center; gap: 4px;
 }
+/* What the lease is doing and its log (claunch-i5bqz.26.1): each on a line
+   of its own under the row's first line. */
+.window-row.pool-lease > .pool-lease-activity {
+  flex: 1 0 100%; min-width: 0; color: #8b949e; font-size: 11px;
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.pool-lease-command {
+  display: block; margin-top: 2px; color: #c9d1d9; font-family: ui-monospace, monospace;
+  font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.window-row.pool-lease > .pool-log { flex: 1 0 100%; min-width: 0; }
+.pool-log { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
+.pool-log-phases { display: flex; flex-wrap: wrap; gap: 4px; }
+.pool-log-phases .wf-btn.active { color: #e6edf3; background: #2d333b; border-color: #444c56; }
+.pool-log-text {
+  margin: 0; max-height: 320px; overflow: auto; padding: 6px 8px;
+  background: #0d1117; border: 1px solid #22262d; border-radius: 6px;
+  color: #c9d1d9; font-family: ui-monospace, monospace; font-size: 11px; line-height: 1.4;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.pool-log > .wf-note { margin: 0; }
 
 /* ------------------------------------------------------------------ */
 /* the Stats page: one session's usage over time and input by origin  */

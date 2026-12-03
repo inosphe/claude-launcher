@@ -1588,6 +1588,62 @@
       en: "Reject",
       ko: "거부",
     },
+    "pool.lease.activity.age": {
+      en: "{age} in this phase",
+      ko: "이 단계 {age}째",
+    },
+    "pool.lease.activity.pid": {
+      en: "pid {pid}",
+      ko: "pid {pid}",
+    },
+    "pool.lease.activity.pytest": {
+      en: "pytest {percent}%",
+      ko: "pytest {percent}%",
+    },
+    "pool.lease.activity.pytest-total": {
+      en: "pytest {percent}% of {total}",
+      ko: "pytest {total}건 중 {percent}%",
+    },
+    "pool.lease.activity.collected": {
+      en: "pytest collected {total}",
+      ko: "pytest {total}건 수집",
+    },
+    "pool.lease.activity.idle": {
+      en: "last output {age} ago",
+      ko: "마지막 출력 {age} 전",
+    },
+    "pool.lease.activity.exited": {
+      en: "process ended",
+      ko: "프로세스 종료됨",
+    },
+    "pool.log.show": {
+      en: "Log",
+      ko: "로그",
+    },
+    "pool.log.hide": {
+      en: "Hide log",
+      ko: "로그 닫기",
+    },
+    "pool.log.loading": {
+      en: "Reading the log…",
+      ko: "로그를 읽는 중…",
+    },
+    "pool.log.empty": {
+      en: "No output yet.",
+      ko: "아직 출력이 없습니다.",
+    },
+    "pool.log.following": {
+      en: "following: {size} bytes",
+      ko: "이어 읽는 중: {size}바이트",
+    },
+    "pool.log.ended": {
+      en: "{size} bytes",
+      ko: "{size}바이트",
+    },
+    "pool.log.dropped": {
+      en: "[{n} bytes not kept]",
+      ko: "[{n}바이트 보관되지 않음]",
+    },
     "pool.lease.confirm.return": {
       en: "Return this lease? The job goes back to the window queue and this worker is not offered it again. The worker stops at its next report.",
       ko: "이 lease를 반환할까요? 작업은 창 대기열로 돌아가고 이 worker에게는 다시 배정하지 않습니다. worker는 다음 보고 때 멈춥니다.",

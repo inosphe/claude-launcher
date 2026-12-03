@@ -8,6 +8,7 @@ would on a LAN. Every launcher home involved is the test's own (the autouse
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import subprocess
 import sys
@@ -584,22 +585,35 @@ def test_the_worker_reaches_a_daemon_through_the_relay(tmp_path):
             rec = d.workers()[0]
             backend = worker._hub.backend_name
             kind = worker.conns["far"].view()["transport"]
+            # The logs went the same way (claunch-i5bqz.26.1): the lease's
+            # phases by /pool/lease/<id>/log, the worker's own log by
+            # /pool/worker-log, both through the relay.
+            lid = next(iter(d.pool.leases))
+            lease_log = d.pool.lease_log(lid)
+            logging.getLogger("claunch.worker").warning("relay log probe")
+            await until(lambda: "relay log probe" in d.pool.worker_log(rec["worker_id"])["chunk"]["text"],
+                        "the worker log through the relay", timeout=30)
+            worker_text = d.pool.worker_log(rec["worker_id"])["chunk"]["text"]
         finally:
             await finish(worker, task)
             up.stop()
             up_task.cancel()
             await asyncio.gather(up_task, return_exceptions=True)
             await d.stop()
-        return result, rec, backend, kind
+        return result, rec, backend, kind, lease_log, worker_text
 
     try:
-        result, rec, backend, kind = asyncio.run(scenario())
+        result, rec, backend, kind, lease_log, worker_text = asyncio.run(scenario())
     finally:
         relay.terminate()
         relay.wait(10)
     assert result["outcome"] == "passed"
     assert backend == "claunch-worker-w1" and kind == "relay"
     assert rec["status"] == "approved"
+    tails = {t["phase"]: t["text"] for t in lease_log["tails"]}
+    assert {"fetching", "checkout", "setup", "testing", "reporting"} <= set(tails)
+    assert "-m pytest" in tails["testing"] and "[outcome passed" in tails["reporting"]
+    assert "relay log probe" in worker_text
 
 
 def test_bodies_carry_the_transport_and_the_idle_signal(tmp_path):

@@ -390,9 +390,19 @@ class WorkerProcess:
             "config": wc.remote_view(self.cfg),
             "last_change": copy.deepcopy(self.cfg.get("last_change")),
             "remote_edit": bool(conn.entry.get("remote_edit", True)),
-            "leases": [{"lease_id": lid, "phase": r.run.phase, **getattr(r.run, "progress_facts", dict)()}
-                       for lid, r in self.running.items() if r.conn is conn],
+            "leases": [self._lease_entry(lid, r) for lid, r in self.running.items() if r.conn is conn],
         }
+
+    @staticmethod
+    def _lease_entry(lease_id: str, r) -> dict:
+        """A running lease in the heartbeat: its phase, the .23 facts
+        (output_idle, proc_alive) and ``activity`` (claunch-i5bqz.26.1)."""
+        out = {"lease_id": lease_id, "phase": r.run.phase,
+               **getattr(r.run, "progress_facts", dict)()}
+        activity = getattr(r.run, "activity", None)
+        if activity is not None:
+            out["activity"] = activity()
+        return out
 
     async def _heartbeat(self, conn: Connection) -> None:
         status, answer = await self._call(conn, "/pool/heartbeat", self._heartbeat_body(conn))

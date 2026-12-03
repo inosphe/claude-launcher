@@ -45,7 +45,7 @@ import secrets
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .. import atomic, store
 from . import paths, pool_logs
@@ -289,6 +289,46 @@ SUMMARY_FIELDS = ("outcome", "exit_code", "platform", "commit", "tree", "duratio
                   "counts", "origin", "worker_id", "worker", "submitted_at")
 
 
+#: Characters of a lease's command kept from a heartbeat (the worker cuts at 200).
+ACTIVITY_COMMAND_MAX = 200
+
+
+def _number(value, low: float, high: float) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if low <= value <= high else None
+
+
+def _activity(value) -> Optional[dict]:
+    """The ``activity`` a worker says of a running lease (claunch-i5bqz.26.1):
+    the fields that have the expected shape, the rest dropped. Never raises:
+    a bad activity must not fail the heartbeat that extends the lease."""
+    if not isinstance(value, dict):
+        return None
+    out: Dict[str, Any] = {}
+    age = _number(value.get("phase_age"), 0, 10 ** 7)
+    if age is not None:
+        out["phase_age"] = round(age, 1)
+    command = value.get("command")
+    if isinstance(command, str) and command:
+        out["command"] = command[:ACTIVITY_COMMAND_MAX]
+    pid = value.get("pid")
+    if isinstance(pid, int) and not isinstance(pid, bool) and 0 < pid < 2 ** 32:
+        out["pid"] = pid
+    pytest = value.get("pytest")
+    if isinstance(pytest, dict):
+        progress = {}
+        percent = _number(pytest.get("percent"), 0, 100)
+        if percent is not None:
+            progress["percent"] = int(percent)
+        total = pytest.get("total")
+        if isinstance(total, int) and not isinstance(total, bool) and 0 <= total < 10 ** 7:
+            progress["total"] = total
+        if progress:
+            out["pytest"] = progress
+    return out
+
+
 def _str_list(value) -> List[str]:
     if not isinstance(value, list):
         return []
@@ -500,6 +540,8 @@ class WorkerPool:
         out["issued_at"] = _iso(lease.get("issued"))
         out["last_progress_at"] = _iso(lease.get("last_progress"))
         out["last_output_at"] = _iso(lease.get("last_output_at"))
+        # ``activity.phase_age`` is as of ``activity_at`` (the heartbeat).
+        out["activity_at"] = _iso(lease.get("activity_at"))
         out["stall_limit"] = self.stall_limit(lease)
         out["log_bytes"] = self.logs.lease_bytes(lease["lease_id"])
         # The lease list keeps the four fields 4.1 names (a worker's page and
@@ -682,6 +724,11 @@ class WorkerPool:
                 lease["last_output_at"] = now - float(idle)
             if isinstance(item.get("proc_alive"), bool):
                 lease["proc_alive"] = item["proc_alive"]
+            # A worker that sends no activity (an older one) leaves it unset.
+            activity = _activity(item.get("activity"))
+            if activity is not None:
+                lease["activity"] = activity
+                lease["activity_at"] = now
         self._save()
         out = {"interval": self.config()["heartbeat"], "status": rec["status"], "cancel": cancel}
         change = rec.get("config_change")

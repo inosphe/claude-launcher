@@ -44061,6 +44061,7 @@ async function refreshWindowPool() {
   } catch { /* api() owns auth and connection recovery */ }
   if (!poolSetting.loaded && !poolSetting.error) await refreshPoolSetting();
   if (!poolRefs.loaded && !poolRefs.error) await refreshPoolRefs();
+  await poolLogsFollow();
 }
 
 /* The dashboard tick's half: a registration waiting for a person is put in a
@@ -44315,7 +44316,10 @@ function poolWorkerRow(rec) {
     actions.appendChild(b);
   };
   if (rec.status === "pending") { button("approve", tx("pool.action.approve")); button("reject", tx("pool.action.reject"), "clear"); }
-  if (rec.status === "approved") button("revoke", tx("pool.action.revoke"), "clear");
+  if (rec.status === "approved") {
+    actions.appendChild(poolLogButton(poolLogKey("worker", rec.worker_id)));
+    button("revoke", tx("pool.action.revoke"), "clear");
+  }
   head.appendChild(actions);
   row.appendChild(head);
   if (rec.status === "pending") {
@@ -44372,6 +44376,8 @@ function poolWorkerRow(rec) {
     edit.addEventListener("click", () => { poolEditing.add(rec.worker_id); renderWindow(); });
     row.appendChild(edit);
   }
+  const logKey = poolLogKey("worker", rec.worker_id);
+  if (poolLogs[logKey]) row.appendChild(poolLogPanel(logKey));
   return row;
 }
 
@@ -44395,6 +44401,8 @@ function poolLeaseRow(lease, workers) {
   age.title = `${lease.issued_at || "?"} / ${lease.last_progress_at || "-"}`;
   row.appendChild(age);
   const actions = el("span", "pool-lease-actions");
+  const logKey = poolLogKey("lease", lease.lease_id);
+  actions.appendChild(poolLogButton(logKey));
   for (const action of ["return", "skip", "reject"]) {
     const btn = el("button", "wf-btn clear", POOL_LEASE_TEXT[action]());
     btn.type = "button";
@@ -44404,7 +44412,190 @@ function poolLeaseRow(lease, workers) {
     actions.appendChild(btn);
   }
   row.appendChild(actions);
+  const activity = poolLeaseActivity(lease);
+  if (activity) row.appendChild(activity);
+  if (poolLogs[logKey]) row.appendChild(poolLogPanel(logKey));
   return row;
+}
+
+/* What the lease is doing inside its phase (claunch-i5bqz.26.1): the
+   worker's activity{} from its last heartbeat, with the .23 facts beside it.
+   phase_age is as of activity_at; the age shown counts on from there. */
+function poolLeaseActivity(lease) {
+  const a = lease.activity || {};
+  const parts = [];
+  if (Number.isFinite(a.phase_age)) {
+    const at = Date.parse(lease.activity_at || "");
+    const since = Number.isFinite(at) ? Math.max(0, (Date.now() - at) / 1000) : 0;
+    parts.push(tx("pool.lease.activity.age", { age: fmtAge(a.phase_age + since) }));
+  }
+  const py = a.pytest || {};
+  if (Number.isFinite(py.percent)) {
+    parts.push(Number.isFinite(py.total)
+      ? tx("pool.lease.activity.pytest-total", { percent: py.percent, total: py.total })
+      : tx("pool.lease.activity.pytest", { percent: py.percent }));
+  } else if (Number.isFinite(py.total)) {
+    parts.push(tx("pool.lease.activity.collected", { total: py.total }));
+  }
+  if (a.pid) parts.push(tx("pool.lease.activity.pid", { pid: a.pid }));
+  if (lease.last_output_at) parts.push(tx("pool.lease.activity.idle", { age: poolAgo(lease.last_output_at) }));
+  if (lease.proc_alive === false) parts.push(tx("pool.lease.activity.exited"));
+  if (!parts.length && !a.command) return null;
+  const box = el("span", "pool-lease-activity", parts.join(" · "));
+  if (a.command) {
+    const cmd = el("code", "pool-lease-command", a.command);
+    cmd.title = a.command;
+    box.appendChild(cmd);
+  }
+  return box;
+}
+
+/* Reading a lease's or a worker's log while it runs (claunch-i5bqz.26.1):
+   GET /api/pool/leases/<id>/log (one phase, from an offset) and GET
+   /api/pool/workers/<id>/log. An open log reads on from where it ended on
+   each poll of the page while its lease or worker is live, and follows a
+   lease into its next phase unless a person picked a phase. */
+const POOL_LOG_KEEP = 256 * 1024;   // characters a panel holds
+let poolLogs = {};                  // "lease:<id>" | "worker:<id>" -> state
+
+function poolLogKey(kind, id) { return `${kind}:${id}`; }
+
+function poolLogButton(key) {
+  const open = !!poolLogs[key];
+  const btn = el("button", "wf-btn clear", open ? tx("pool.log.hide") : tx("pool.log.show"));
+  btn.type = "button";
+  btn.dataset.poolLog = key;
+  btn.addEventListener("click", () => poolLogToggle(key));
+  return btn;
+}
+
+async function poolLogToggle(key) {
+  if (poolLogs[key]) {
+    delete poolLogs[key];
+    if (windowPageOpen) renderWindow();
+    return;
+  }
+  poolLogs[key] = { phase: "", pinned: false, phases: [], text: "", offset: null, size: 0,
+                    live: true, loaded: false, loading: false, error: "", stick: true };
+  if (windowPageOpen) renderWindow();
+  await poolLogRead(key);
+  if (windowPageOpen) renderWindow();
+}
+
+async function poolLogPhase(key, phase) {
+  const st = poolLogs[key];
+  if (!st || st.phase === phase) return;
+  Object.assign(st, { phase, pinned: true, text: "", offset: null, size: 0, stick: true });
+  await poolLogRead(key);
+  if (windowPageOpen) renderWindow();
+}
+
+async function poolLogRead(key) {
+  const st = poolLogs[key];
+  if (!st || st.loading) return;
+  const cut = key.indexOf(":");
+  const kind = key.slice(0, cut);
+  const id = encodeURIComponent(key.slice(cut + 1));
+  st.loading = true;
+  try {
+    let url = kind === "lease" ? `/api/pool/leases/${id}/log` : `/api/pool/workers/${id}/log`;
+    if (kind === "lease") {
+      if (!st.phase) {
+        // The phases first: the lease's own phase if it has output, else its last.
+        const resp = await api(url);
+        const doc = await resp.json().catch(() => ({}));
+        if (!resp.ok) { st.error = doc.error || `HTTP ${resp.status}`; return; }
+        st.phases = (doc.phases || []).map((x) => x.phase);
+        st.live = doc.state === "active";
+        st.phase = st.phases.includes(doc.phase) ? doc.phase : (st.phases[st.phases.length - 1] || "");
+        if (!st.phase) { st.loaded = true; st.error = ""; return; }
+      }
+      url += `?phase=${encodeURIComponent(st.phase)}`;
+    }
+    if (st.offset !== null) url += `${url.includes("?") ? "&" : "?"}offset=${st.offset}`;
+    const resp = await api(url);
+    const doc = await resp.json().catch(() => ({}));
+    if (!resp.ok) { st.error = doc.error || `HTTP ${resp.status}`; return; }
+    if (kind === "lease") {
+      st.phases = (doc.phases || []).map((x) => x.phase);
+      st.live = doc.state === "active";
+    }
+    const chunk = doc.chunk || {};
+    let text = chunk.text || "";
+    if (st.offset !== null && chunk.start > st.offset) {
+      text = `${tx("pool.log.dropped", { n: chunk.start - st.offset })}\n${text}`;
+    }
+    st.text = (st.offset === null ? "" : st.text) + text;
+    if (st.text.length > POOL_LOG_KEEP) st.text = st.text.slice(-POOL_LOG_KEEP);
+    if (Number.isFinite(chunk.end)) st.offset = chunk.end;
+    if (Number.isFinite(chunk.size)) st.size = chunk.size;
+    st.loaded = true;
+    st.error = "";
+    // A lease that moved to a phase with output: follow it there.
+    if (kind === "lease" && !st.pinned && doc.phase && doc.phase !== st.phase && st.phases.includes(doc.phase)) {
+      Object.assign(st, { phase: doc.phase, text: "", offset: null, size: 0, stick: true });
+      st.loading = false;
+      await poolLogRead(key);
+    }
+  } catch {
+    st.error = tx("pool.error.unreachable");
+  } finally {
+    st.loading = false;
+  }
+}
+
+/* The page's poll: every open log of a live lease or an online worker reads
+   on; a log whose lease is no longer listed as running is closed. */
+async function poolLogsFollow() {
+  if (!windowPool) return;
+  const active = new Set(((windowPool.leases || {}).leases || [])
+    .filter((l) => l.state === "active").map((l) => poolLogKey("lease", l.lease_id)));
+  const online = new Set((windowPool.workers || [])
+    .filter((w) => w.liveness === "online").map((w) => poolLogKey("worker", w.worker_id)));
+  const reads = [];
+  for (const key of Object.keys(poolLogs)) {
+    if (key.startsWith("lease:") && !active.has(key)) { delete poolLogs[key]; continue; }
+    const live = active.has(key) || online.has(key);
+    if (live || !poolLogs[key].loaded) reads.push(poolLogRead(key));
+  }
+  await Promise.all(reads);
+}
+
+function poolLogPanel(key) {
+  const st = poolLogs[key];
+  const box = el("div", "pool-log");
+  box.dataset.poolLogPanel = key;
+  if (st.phases.length > 1 || (st.phases.length && key.startsWith("lease:"))) {
+    const tabs = el("div", "pool-log-phases");
+    for (const phase of st.phases) {
+      const b = el("button", `wf-btn clear${phase === st.phase ? " active" : ""}`, phase);
+      b.type = "button";
+      b.dataset.poolLogPhase = phase;
+      b.addEventListener("click", () => poolLogPhase(key, phase));
+      tabs.appendChild(b);
+    }
+    box.appendChild(tabs);
+  }
+  if (st.error) box.appendChild(el("p", "wf-warning", st.error));
+  const empty = st.loaded ? tx("pool.log.empty") : tx("pool.log.loading");
+  const pre = el("pre", "pool-log-text", st.text || empty);
+  pre.dataset.stick = st.stick ? "1" : "";
+  pre.addEventListener("scroll", () => {
+    st.stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
+    pre.dataset.stick = st.stick ? "1" : "";
+  });
+  box.appendChild(pre);
+  box.appendChild(el("p", "wf-note", st.live
+    ? tx("pool.log.following", { size: st.size }) : tx("pool.log.ended", { size: st.size })));
+  return box;
+}
+
+/* An open log that was at its end stays at its end as text comes in. */
+function poolLogsStick(view) {
+  if (!view || !view.querySelectorAll) return;
+  for (const pre of view.querySelectorAll(".pool-log-text[data-stick='1']")) {
+    pre.scrollTop = pre.scrollHeight;
+  }
 }
 
 /* Stop one running lease (POST /api/pool/leases/<id>/{return,skip,reject}):
@@ -44933,6 +45124,7 @@ function renderWindow(force) {
   // The held section was not drawn from these parts: the same parts must
   // draw it when the field is left.
   if (M && held) M.invalidate(view);
+  poolLogsStick(view);
   if (focusLimit) {
     const again = view.querySelector(`input[data-limit="${focusLimit}"]`);
     if (again && !again.disabled && document.activeElement !== again) again.focus();
@@ -44988,6 +45180,8 @@ function windowRenderParts() {
     windowBorrows, windowSweeps, windowPool, [...poolBusy].sort(), [...poolBaselineBusy].sort(),
     [...poolEditing].sort(),
     { ...poolDraft }, [...poolBadInput], poolMessage, { ...poolSetting }, { ...poolRefs },
+    Object.entries(poolLogs).map(([k, v]) => [k, v.phase, v.phases.join(), v.offset, v.text.length,
+      v.size, v.live, v.loaded, v.error]),
     { ...windowLimitsDraft }, windowLimitsBusy,
     windowLimitsMessage, [...windowCancelBusy].sort(), [...windowBorrowBusy].sort(),
     [...windowSweepBusy].sort(), windowPageOpen,
