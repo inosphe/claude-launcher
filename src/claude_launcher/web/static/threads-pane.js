@@ -4166,6 +4166,7 @@ function ThreadsPaneModule(deps) {
       if (typeof document !== "undefined" && document.hidden) return;
       load();
     }, POLL_MS);
+    ThreadsPaneModule.pushed.add(onPushed);
     if (typeof document !== "undefined" && document.addEventListener) {
       document.addEventListener("visibilitychange", onVisible);
     }
@@ -4179,9 +4180,36 @@ function ThreadsPaneModule(deps) {
     load(false, true);
   }
 
+  /* The daemon stored a message in thread `id` (claunch-b3038, app.js
+     controlMessage -> ThreadsPane.push). The thread on screen is read now,
+     outside the batch, instead of at the next poll; the poll stays as it is
+     and is what carries the pane while the control socket is down. Frames
+     that arrive while that read is out are folded into exactly one more
+     read once it is answered. */
+  let pushRun = null, pushAgain = false;
+  function onPushed(frame) {
+    const id = frame && frame.id;
+    if (!host || remote || !id || id !== current) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (convo && convo.id === id && lastSeq(convo) >= Number(frame.seq)) return;
+    if (pushRun) { pushAgain = true; return; }
+    pushRun = (async () => {
+      try {
+        do {
+          pushAgain = false;
+          await load(false, true);
+        } while (pushAgain && host);
+      } finally {
+        pushRun = null;
+      }
+    })();
+  }
+
   function unmount() {
     if (timer) clearInterval(timer);
     timer = null;
+    ThreadsPaneModule.pushed.delete(onPushed);
+    pushAgain = false;
     if (typeof document !== "undefined" && document.removeEventListener) {
       document.removeEventListener("visibilitychange", onVisible);
     }
@@ -4310,5 +4338,13 @@ function ThreadsPaneModule(deps) {
           imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, hasMention, fit, FOLD_KEY, SIDE_W_KEY,
           GATE_FOLD_KEY, gateSettled, withdrawnLabel, gateFoldedOnArrival, gateFoldSet, gateFoldRemember, askControls, embedCards, workCard, workOf};
 }
+/* The mounted panes of every instance, told of a thread's new seq. */
+ThreadsPaneModule.pushed = new Set();
 globalThis.ThreadsPane = ThreadsPaneModule();
 globalThis.ThreadsPane.create = (deps) => ThreadsPaneModule(deps);
+/* A control-socket `thread` frame ({id, seq}, daemon/thread_push.py). */
+globalThis.ThreadsPane.push = (frame) => {
+  for (const fn of [...ThreadsPaneModule.pushed]) {
+    try { fn(frame); } catch { /* one pane's failure is not the others' */ }
+  }
+};

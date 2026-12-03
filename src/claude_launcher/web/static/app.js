@@ -793,6 +793,14 @@ function controlMessage(sock, ev) {
     if (globalThis.AttnPanel) globalThis.AttnPanel.ledger(msg);
     return;
   }
+  // A thread has a new message (daemon/thread_push.py, claunch-b3038): the
+  // threads pane on it reads it now instead of at its next poll.
+  if (msg.type === "thread") {
+    if (globalThis.ThreadsPane && typeof globalThis.ThreadsPane.push === "function") {
+      globalThis.ThreadsPane.push({id: msg.id, seq: msg.seq});
+    }
+    return;
+  }
   if (msg.type === "p2p_answer" || msg.type === "p2p_error") p2pSignal(msg);
 }
 
