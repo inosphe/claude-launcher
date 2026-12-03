@@ -5594,7 +5594,7 @@ def test_the_policy_lock_can_be_taken_from_a_second_loop(tmp_path):
     async def fake_locked(*args, **kwargs):
         calls["done"] += 1
 
-    board._ensure_policy_locked = fake_locked
+    board._declare_policy = fake_locked
     results: dict = {}
 
     def other_loop():
@@ -5617,9 +5617,135 @@ def test_the_policy_lock_can_be_taken_from_a_second_loop(tmp_path):
     assert calls["done"] == 2
 
 
+_POLICY_STARVE_SCRIPT = r'''
+import asyncio, concurrent.futures, os, sys, threading, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from claude_launcher.daemon import beads as beads_mod
+
+beads_dir = Path(sys.argv[2])
+POOL, WAITERS = 4, 5
+
+class StubBackend:
+    """Stands in for LocalBackend, whose ``ensure`` asks the executor for a
+    slot (``to_thread(cli_beads.ensure_policy, ...)``). The slot request is
+    what used to be fatal: it happened while the policy lock was held."""
+    transport = "local"
+    async def ensure(self, _d):
+        await asyncio.to_thread(time.sleep, 0.02)
+        return True
+
+board = beads_mod.Board(lambda *a, **k: None)
+board._backend = StubBackend()
+
+loop = asyncio.new_event_loop()
+loop.set_default_executor(
+    concurrent.futures.ThreadPoolExecutor(max_workers=POOL))
+
+# The stamp moves the whole time, so no caller can take the "already
+# checked" early return -- every one of them goes for the policy turn. That
+# is the state a real daemon is in right after a policy file changes, which
+# is when several boards' first calls arrive at once.
+policy = beads_dir / "policy.yaml"
+stop_touch = threading.Event()
+
+def keep_moving():
+    while not stop_touch.is_set():
+        policy.write_text(str(time.time_ns()), encoding="utf-8")
+        time.sleep(0.002)
+
+done = {"n": 0}
+
+async def one():
+    await board._ensure_policy(beads_dir, None, None)
+    done["n"] += 1
+
+async def body():
+    await asyncio.gather(*[asyncio.create_task(one()) for _ in range(WAITERS)])
+
+threading.Thread(target=keep_moving, daemon=True).start()
+time.sleep(0.01)
+try:
+    loop.run_until_complete(asyncio.wait_for(body(), 20.0))
+except asyncio.TimeoutError:
+    stop_touch.set()
+    print(f"TIMEOUT: {done['n']}/{WAITERS} finished", flush=True)
+    os._exit(3)
+stop_touch.set()
+print(f"OK: {done['n']}/{WAITERS} finished", flush=True)
+'''
+
+
+def test_waiters_for_the_policy_lock_do_not_spend_executor_slots(tmp_path):
+    """A caller waiting for the policy turn must not hold an executor slot.
+
+    The daemon's default executor is shared with every ``to_thread`` in it.
+    ``_ensure_policy`` used to wait for the lock with
+    ``await asyncio.to_thread(lock.acquire)`` -- one slot per waiter, held for
+    the whole wait -- and then ask for more slots while holding it (the
+    stamps, the backend lookup, ``backend.ensure``). Once the waiters filled
+    the pool, the caller that WON could not get a slot to finish, and since
+    it never finished nothing released the lock: measured on the daemon's
+    24-slot pool, 24 waiters finish and 25 deadlock. ``edges()`` fans out 16
+    of these at once, so a real board reaches 25 without any cancellation.
+
+    The pool here is 4 and the waiters 5: the same one-over-the-pool shape,
+    small enough to run in a test.
+
+    The case runs in a child process because the wedged shape pins executor
+    threads that a test process cannot join -- in-process, the harness hangs
+    instead of reporting (measured twice). A clean exit is the verdict.
+    """
+    import subprocess
+
+    beads_dir = tmp_path / ".beads"
+    beads_dir.mkdir()
+    script = tmp_path / "starve.py"
+    script.write_text(_POLICY_STARVE_SCRIPT, encoding="utf-8")
+    src = str(Path(beads_mod.__file__).resolve().parents[2])
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(script), src, str(beads_dir)],
+            capture_output=True, text=True, timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("the policy-lock waiters wedged the executor they run on")
+    assert proc.returncode == 0, (
+        "waiters for the policy turn starved the shared executor they run on: "
+        f"rc={proc.returncode} out={proc.stdout.strip()!r} err={proc.stderr.strip()[-400:]!r}"
+    )
+    assert "OK: 5/5" in proc.stdout
+
+
+def test_the_policy_write_runs_with_the_lock_free(tmp_path):
+    """The write asks for executor slots, so it must run outside the lock.
+
+    A caller that waits for the policy lock waits with nothing held -- that
+    is what keeps a pool-full of waiters from wedging the caller that won
+    (:func:`test_waiters_for_the_policy_lock_do_not_spend_executor_slots`).
+    The property this pins directly: while ``_declare_policy`` is running,
+    the board's policy lock is not held, so a second caller can take the turn
+    bookkeeping without blocking on it.
+    """
+    beads_dir = tmp_path / ".beads"
+    beads_dir.mkdir()
+    board = beads_mod.Board(lambda *a, **k: None)
+    seen: dict = {}
+
+    async def slow_declare(*args, **kwargs):
+        lock = board._policy_locks.setdefault(str(beads_dir), threading.Lock())
+        seen["free_during_write"] = not lock.locked()
+
+    board._declare_policy = slow_declare
+
+    asyncio.run(board._ensure_policy(beads_dir, None, None))
+    assert seen.get("free_during_write") is True, (
+        "the policy lock was held while the declaration ran -- anything in "
+        "there that asks the executor for a slot can deadlock the pool")
+
+
+
 def test_a_current_policy_stamp_never_takes_the_lock(tmp_path):
-    """Two stats are cheaper than a lock and its writer thread; when the
-    stamp already matches, the locked path is not entered at all."""
     beads_dir = tmp_path / ".beads"
     beads_dir.mkdir()
     board = beads_mod.Board(lambda *a, **k: None)
@@ -5630,7 +5756,7 @@ def test_a_current_policy_stamp_never_takes_the_lock(tmp_path):
     async def fake_locked(*args, **kwargs):
         entered["n"] += 1
 
-    board._ensure_policy_locked = fake_locked
+    board._declare_policy = fake_locked
 
     async def run():
         real = asyncio.to_thread
