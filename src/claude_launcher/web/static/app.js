@@ -43934,6 +43934,105 @@ function poolAgo(iso) {
   return Number.isFinite(at) ? fmtAge(Math.max(0, (Date.now() - at) / 1000)) : "-";
 }
 
+/* The dispatch order (pool_dispatch_order, claunch-i5bqz.24): the slots a
+   request is offered to, first to last, for every kind of run, with the
+   placements the scheduler made last and why each slot was taken or skipped.
+   An edit writes the whole order in effect, so a worker approved later keeps
+   its place after the ones named. */
+async function poolDispatchWrite(ids) {
+  await savePoolSetting("dispatch_order", ids);
+  await refreshWindowPool();
+  if (windowPageOpen) renderWindow(true);
+}
+
+function poolDispatchSlotRow(slots, i) {
+  const slot = slots[i];
+  const row = el("li", "pool-dispatch-slot");
+  row.dataset.slot = slot.slot;
+  row.appendChild(el("span", "pool-dispatch-name",
+    slot.slot === "local" ? tx("pool.dispatch.local") : `${slot.name || slot.slot} (${slot.slot})`));
+  if (slot.registered === false) {
+    row.appendChild(el("span", "pool-dispatch-note", tx("pool.dispatch.unregistered")));
+  }
+  for (const why of slot.unassignable || []) {
+    row.appendChild(el("span", "pool-dispatch-note", why.text));
+  }
+  const ids = slots.map((s) => s.slot);
+  const move = (delta) => {
+    const next = ids.slice();
+    [next[i], next[i + delta]] = [next[i + delta], next[i]];
+    poolDispatchWrite(next);
+  };
+  const actions = el("span", "pool-dispatch-actions");
+  const up = el("button", "wf-btn", "\u2191");
+  up.type = "button";
+  up.dataset.dispatchAction = "up";
+  up.title = tx("pool.dispatch.up");
+  up.disabled = poolSetting.busy || i === 0;
+  up.addEventListener("click", () => move(-1));
+  const down = el("button", "wf-btn", "\u2193");
+  down.type = "button";
+  down.dataset.dispatchAction = "down";
+  down.title = tx("pool.dispatch.down");
+  down.disabled = poolSetting.busy || i === slots.length - 1;
+  down.addEventListener("click", () => move(1));
+  actions.append(up, down);
+  if (slot.registered === false) {
+    const drop = el("button", "wf-btn clear", tx("pool.dispatch.remove"));
+    drop.type = "button";
+    drop.dataset.dispatchAction = "remove";
+    drop.disabled = poolSetting.busy;
+    drop.addEventListener("click", () => poolDispatchWrite(ids.filter((id) => id !== slot.slot)));
+    actions.appendChild(drop);
+  }
+  row.appendChild(actions);
+  return row;
+}
+
+function poolDispatchDecisionRow(d) {
+  const row = el("li", "pool-dispatch-decision");
+  const taken = (d.slots || []).find((r) => r.taken);
+  const at = Number.isFinite(d.at) ? new Date(d.at * 1000).toLocaleTimeString() : "";
+  row.appendChild(el("div", "pool-dispatch-head", tx("pool.dispatch.decision", {
+    at, kind: d.kind || "?", label: d.label || d.grant_id || "",
+    slot: taken ? (taken.slot === "local" ? tx("pool.dispatch.local") : taken.name || taken.slot)
+      : tx("pool.dispatch.waits"),
+  })));
+  const why = el("ul", "pool-dispatch-why");
+  for (const r of d.slots || []) {
+    const li = el("li", r.taken ? "pool-dispatch-taken" : null,
+      `${r.slot === "local" ? tx("pool.dispatch.local") : r.name || r.slot}: ${r.why}`);
+    li.dataset.code = r.code;
+    why.appendChild(li);
+  }
+  row.appendChild(why);
+  return row;
+}
+
+function poolDispatchCard(dispatch) {
+  const d = dispatch || { order: [], slots: [], decisions: [] };
+  const card = el("section", "ws-add pool-dispatch");
+  card.id = "pool-dispatch";
+  card.appendChild(el("h3", null, tx("pool.dispatch.title")));
+  card.appendChild(el("p", "wf-note", tx("pool.dispatch.intro")));
+  const list = el("ol", "pool-dispatch-order");
+  d.slots.forEach((_s, i) => list.appendChild(poolDispatchSlotRow(d.slots, i)));
+  card.appendChild(list);
+  const reset = el("button", "wf-btn clear", tx("pool.action.reset"));
+  reset.type = "button";
+  reset.dataset.dispatchAction = "reset";
+  reset.disabled = poolSetting.busy || !(d.order || []).length;
+  reset.addEventListener("click", () => poolDispatchWrite(null));
+  card.appendChild(reset);
+  card.appendChild(el("h4", null, tx("pool.dispatch.decisions")));
+  const decisions = (d.decisions || []).slice(0, 8);
+  if (!decisions.length) card.appendChild(el("p", "wf-note", tx("pool.dispatch.none")));
+  const recent = el("ul", "pool-dispatch-decisions");
+  decisions.forEach((x) => recent.appendChild(poolDispatchDecisionRow(x)));
+  card.appendChild(recent);
+  return card;
+}
+
 /* How long until a moment ahead (a baseline's retry time); "now" once it passed. */
 function poolUntil(iso) {
   const at = Date.parse(iso || "");
@@ -43944,16 +44043,20 @@ function poolUntil(iso) {
 
 async function refreshWindowPool() {
   try {
-    const [w, l, b] = await Promise.all([
-      api("/api/pool/workers"), api("/api/pool/leases"), api("/api/pool/baselines")]);
+    const [w, l, b, d] = await Promise.all([
+      api("/api/pool/workers"), api("/api/pool/leases"), api("/api/pool/baselines"),
+      api("/api/pool/dispatch")]);
     if (!w.ok) { windowPool = null; return; }
     const data = await w.json().catch(() => null);
     const leases = l.ok ? await l.json().catch(() => null) : null;
     const base = b.ok ? await b.json().catch(() => null) : null;
+    const dispatch = d.ok ? await d.json().catch(() => null) : null;
     windowPool = data && Array.isArray(data.workers)
       ? { workers: data.workers, settings: data.settings || {},
           leases: leases && Array.isArray(leases.leases) ? leases : { jobs: [], leases: [] },
-          baselines: base && Array.isArray(base.baselines) ? base.baselines : [] }
+          baselines: base && Array.isArray(base.baselines) ? base.baselines : [],
+          dispatch: dispatch && Array.isArray(dispatch.slots)
+            ? dispatch : { order: [], slots: [], decisions: [] } }
       : null;
   } catch { /* api() owns auth and connection recovery */ }
   if (!poolSetting.loaded && !poolSetting.error) await refreshPoolSetting();
@@ -44523,6 +44626,7 @@ function windowPoolSection(pool) {
   box.appendChild(el("p", "wf-note", tx("pool.baselines.intro")));
   if (!baselines.length) box.appendChild(el("p", "wf-note", tx("pool.baselines.none")));
   baselines.forEach((b) => box.appendChild(poolBaselineRow(b)));
+  box.appendChild(poolDispatchCard(pool.dispatch));
   box.appendChild(poolSettingCard());
   box.appendChild(poolRefsCard());
   return box;
@@ -44780,7 +44884,6 @@ function poolSettingCard() {
   card.appendChild(poolSettingField("stall_timeout", tx("pool.setting.stall-timeout"), tx("pool.unit.seconds"), tx("pool.setting.stall-timeout-detail")));
   card.appendChild(poolSettingField("stall_timeout_testing", tx("pool.setting.stall-timeout-testing"), tx("pool.unit.seconds"), tx("pool.setting.stall-timeout-testing-detail")));
   card.appendChild(poolSettingField("schedule", tx("pool.setting.schedule"), "", tx("pool.setting.schedule-detail")));
-  card.appendChild(poolSettingField("targeted_after", tx("pool.setting.targeted-after"), tx("pool.unit.seconds"), tx("pool.setting.targeted-after-detail")));
   card.appendChild(poolSettingField("max_attempts", tx("pool.setting.max-attempts"), "", tx("pool.setting.max-attempts-detail")));
   card.appendChild(poolSettingField("baseline_retry_interval", tx("pool.setting.baseline-retry-interval"), tx("pool.unit.seconds"), tx("pool.setting.baseline-retry-interval-detail")));
   card.appendChild(poolSettingField("claim_timeout", tx("pool.setting.claim-timeout"), tx("pool.unit.seconds"), tx("pool.setting.claim-timeout-detail")));

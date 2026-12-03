@@ -1672,13 +1672,49 @@
       en: "Off lends nothing: every request runs on this machine (pool_schedule).",
       ko: "끄면 아무것도 맡기지 않고 모든 요청을 이 머신에서 실행합니다(pool_schedule).",
     },
-    "pool.setting.targeted-after": {
-      en: "Targeted runs wait",
-      ko: "표적 실행 대기",
+    "pool.dispatch.title": {
+      en: "Dispatch order",
+      ko: "배정 순서",
     },
-    "pool.setting.targeted-after-detail": {
-      en: "A targeted run goes to a worker only after this long in the window queue. Range 0-86400.",
-      ko: "표적 실행은 윈도우 큐에서 이 시간 이상 기다린 뒤에 worker에 맡깁니다. 범위 0-86400.",
+    "pool.dispatch.intro": {
+      en: "A run (sweep, shard or targeted) goes to the first slot in this list that has room for it, without waiting; a full slot is skipped. A worker the list does not name follows it, and local is last when it is left out. A run the pool may not take (no measuring ref, run from a subdirectory) runs here whatever the list says.",
+      ko: "실행(스윕·shard·표적)은 이 목록에서 빈 용량이 있는 첫 자리에 기다리지 않고 배정됩니다. 찬 자리는 건너뜁니다. 목록에 없는 worker는 목록 뒤에 붙고, local을 뺀 경우 local이 마지막입니다. pool이 맡을 수 없는 실행(측정 ref 없음, 하위 디렉터리 실행)은 목록과 무관하게 이 머신에서 실행됩니다.",
+    },
+    "pool.dispatch.local": {
+      en: "local (this machine)",
+      ko: "local (이 머신)",
+    },
+    "pool.dispatch.unregistered": {
+      en: "no worker with this id is registered; it is skipped",
+      ko: "이 id의 worker가 등록되어 있지 않아 건너뜁니다",
+    },
+    "pool.dispatch.up": {
+      en: "Move up",
+      ko: "위로",
+    },
+    "pool.dispatch.down": {
+      en: "Move down",
+      ko: "아래로",
+    },
+    "pool.dispatch.remove": {
+      en: "Remove",
+      ko: "제거",
+    },
+    "pool.dispatch.decisions": {
+      en: "Recent placements",
+      ko: "최근 배정",
+    },
+    "pool.dispatch.none": {
+      en: "No request has been placed since the daemon started.",
+      ko: "데몬이 시작된 뒤 배정된 요청이 없습니다.",
+    },
+    "pool.dispatch.waits": {
+      en: "waits (no slot had room)",
+      ko: "대기 (빈 자리 없음)",
+    },
+    "pool.dispatch.decision": {
+      en: "{at} {kind} {label} -> {slot}",
+      ko: "{at} {kind} {label} -> {slot}",
     },
     "pool.setting.stall-timeout": {
       en: "Stall limit",

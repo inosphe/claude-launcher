@@ -982,8 +982,9 @@ DAEMON_DEFAULTS = {
     "pool_stall_timeout_testing": 7200,
     # The pool's scheduler (claunch-i5bqz.4, daemon/pool_scheduler.py,
     # docs/test-worker-pool.md section 10). pool_schedule off lends nothing
-    # to the pool. A sweep or shard goes to a free worker at once; a targeted
-    # run only after pool_targeted_after seconds in the window queue. A job no
+    # to the pool. A request goes to the first slot of pool_dispatch_order
+    # (local and worker ids; empty = local, then the workers in registration
+    # order) with room for it, without waiting (claunch-i5bqz.24). A job no
     # worker takes within pool_claim_timeout seconds goes back to its place;
     # after pool_max_attempts give-backs the request runs here. Only when a
     # worker is to run a request, its measuring commit (HEAD of a clean tree,
@@ -997,7 +998,7 @@ DAEMON_DEFAULTS = {
     # pool_require_platform ({os?, wsl?, python?}, empty = any) narrows the
     # workers a job may go to.
     "pool_schedule": True,
-    "pool_targeted_after": 120,
+    "pool_dispatch_order": [],
     "pool_max_attempts": 2,
     # Seconds a baseline waits after an attempt that ended without a result
     # before it is offered again (claunch-i5bqz.23).

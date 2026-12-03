@@ -10,7 +10,7 @@ from claude_launcher import store
 from claude_launcher.daemon import pool_scheduler, worker_pool
 from claude_launcher.daemon.worker_pool import POOL_SETTING_KEYS, PoolError
 
-SCHEDULER_FIELDS = ("schedule", "targeted_after", "max_attempts", "claim_timeout", "push_remote",
+SCHEDULER_FIELDS = ("schedule", "dispatch_order", "max_attempts", "claim_timeout", "push_remote",
                     "push_protected", "push_timeout", "require_platform", "ref_grace", "ref_sweep",
                     "snapshot_untracked")
 
@@ -39,11 +39,13 @@ def test_every_scheduler_key_is_a_row_with_the_scheduler_default():
     assert set(state["kinds"]) == set(POOL_SETTING_KEYS)
     assert state["kinds"]["push_protected"] == "list"
     assert state["kinds"]["require_platform"] == "platform"
+    assert state["kinds"]["dispatch_order"] == "order"
+    assert "targeted_after" not in POOL_SETTING_KEYS
     assert "push_remote" not in state["limits"] and "max_attempts" in state["limits"]
 
 
 def test_the_scheduler_reads_what_was_saved_at_the_ends_of_each_range(saved):
-    for field in ("targeted_after", "max_attempts", "claim_timeout", "push_timeout",
+    for field in ("max_attempts", "claim_timeout", "push_timeout",
                   "ref_grace", "ref_sweep"):
         _key, _kind, lo, hi = POOL_SETTING_KEYS[field]
         for value in (lo, hi):
@@ -52,7 +54,7 @@ def test_the_scheduler_reads_what_was_saved_at_the_ends_of_each_range(saved):
 
 
 def test_each_key_is_saved_and_restored(saved):
-    good = {"schedule": False, "targeted_after": 0, "max_attempts": 5, "claim_timeout": 30,
+    good = {"schedule": False, "dispatch_order": ["w-1", "local", "w-2"], "max_attempts": 5, "claim_timeout": 30,
             "push_remote": "upstream", "push_protected": ["release", "main"], "push_timeout": 90,
             "ref_grace": 120, "ref_sweep": 60, "snapshot_untracked": False,
             "require_platform": {"os": "linux", "wsl": True, "python": "3.12"}}
@@ -69,7 +71,9 @@ def test_each_key_is_saved_and_restored(saved):
 
 
 @pytest.mark.parametrize("bad", [
-    {"schedule": 1}, {"targeted_after": -1}, {"targeted_after": "5"}, {"max_attempts": 0},
+    {"schedule": 1}, {"dispatch_order": "local"}, {"dispatch_order": ["local", "local"]},
+    {"dispatch_order": ["a b"]}, {"dispatch_order": [""]}, {"dispatch_order": [3]},
+    {"dispatch_order": ["w"] * 51}, {"max_attempts": 0},
     {"max_attempts": 2.5}, {"max_attempts": 21}, {"max_attempts": True}, {"claim_timeout": 0},
     {"push_timeout": 3601}, {"push_remote": ""}, {"push_remote": "two words"}, {"push_remote": 3},
     {"push_protected": "master"}, {"push_protected": ["a b"]}, {"push_protected": [""]},
@@ -125,3 +129,14 @@ def test_the_stall_and_baseline_retry_keys_are_defaults_settings_and_api_fields(
         state = worker_pool.setting_state()
         assert state["defaults"][field] == default and state["values"][field] == default
         assert field in state["limits"]
+
+
+def test_a_saved_dispatch_order_is_read_as_distinct_words_and_an_old_key_is_ignored(saved):
+    """claunch-i5bqz.24: a value that is no list reads as empty; a stored
+    ``pool_targeted_after`` changes nothing."""
+    saved["pool_targeted_after"] = 30
+    saved["pool_dispatch_order"] = "local"
+    assert pool_scheduler.settings()["dispatch_order"] == []
+    saved["pool_dispatch_order"] = ["w-1", "local", "w-1", "", 3]
+    assert pool_scheduler.settings()["dispatch_order"] == ["w-1", "local"]
+    assert "targeted_after" not in pool_scheduler.settings()

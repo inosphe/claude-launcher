@@ -9772,6 +9772,15 @@ body.embed #main { width: 100%; }
   grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
 }
 .pool-form-foot > .wf-note { margin: 0; }
+.pool-dispatch { margin: 0; border: none; border-top: 1px solid #22262d; border-radius: 0; }
+.pool-dispatch-order, .pool-dispatch-decisions, .pool-dispatch-why { margin: 4px 0; padding-left: 20px; }
+.pool-dispatch-slot { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; padding: 3px 0; }
+.pool-dispatch-name { font-family: monospace; overflow-wrap: anywhere; }
+.pool-dispatch-note { color: #ffa657; font-size: 11px; overflow-wrap: anywhere; }
+.pool-dispatch-actions { display: inline-flex; gap: 4px; margin-left: auto; }
+.pool-dispatch-head { color: #c6cdd5; overflow-wrap: anywhere; }
+.pool-dispatch-why { color: #8b949e; font-size: 11px; }
+.pool-dispatch-taken { color: #7ee787; }
 .window-pool > .pool-settings { margin: 0; border: none; border-top: 1px solid #22262d; border-radius: 0; }
 .window-row {
   display: grid;

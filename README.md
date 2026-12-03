@@ -6303,10 +6303,14 @@ reason there before rerunning.
 
 ### What goes to a worker
 
-| Run | Goes to a worker |
-|---|---|
-| Sweep and its shards | as soon as the request is queued |
-| Targeted runs, preview tests, merge-train prefixes | after waiting `pool_targeted_after` seconds (default 120) for a local window; a local window that opens sooner runs it locally |
+Every kind of run (sweeps and their shards, targeted runs, preview tests,
+merge-train prefixes) follows one ordered list of slots, `pool_dispatch_order`
+(`local` and worker ids; edit it in the web UI's WORKER screen). A run takes the
+first slot in the list that has room for it, without waiting; a full slot is
+skipped. An empty list means local first, then the workers in registration
+order; a worker the list does not name follows it, and local is last when the
+list leaves it out. The WORKER screen keeps the last placements with why each
+slot was taken or skipped.
 
 A request stays local when it has no **measuring ref** to hand over (a worker
 fetches a commit, it does not receive files): a checkout whose own code predates

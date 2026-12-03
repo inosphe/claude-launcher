@@ -86,6 +86,11 @@ class Rig:
         self.tops: tuple = ()
         #: the workspace's registered path (workspaces.get), None when unregistered
         self.registered: Optional[str] = None
+        #: the dispatch order puts each worker this rig registers before local,
+        #: so a request goes to a worker whenever one has room (the order
+        #: before claunch-i5bqz.24 for a sweep); False leaves the order empty:
+        #: local first, then the workers in registration order
+        self.workers_first = True
         self.sched = self.scheduler()
 
     def scheduler(self) -> PoolScheduler:
@@ -123,6 +128,9 @@ class Rig:
         token = self.pool.register_status({"protocol": 1, "worker_id": wid,
                                            "enroll_secret": SECRET})["token"]
         rec = self.pool.authenticate(f"Bearer {token}")
+        if self.workers_first:
+            self.cfg["dispatch_order"] = [*self.cfg["dispatch_order"][:-1], wid, "local"] \
+                if self.cfg.get("dispatch_order") else [wid, "local"]
         self.beat(rec, total=total, eligible=eligible)
         if baseline and self.sched.baselines.ready("claunch", worker_pool.platform_key(platform)) is None:
             self.seed_baseline(platform)
@@ -201,7 +209,8 @@ def test_acquisition_is_unchanged_when_the_pool_cannot_take_it(tmp_path, repo, s
         first = await _sweep(rig)
         # Behind the held sweep, a targeted waiter: the queue reads as before.
         waiter, gid = await _queued_targeted(rig)
-        await rig.sched.run_once()
+        if setup != "no-router":  # without a router no scheduler runs at all
+            await rig.sched.run_once()
         queue = rig.window.status()["queue"]
         waiter.cancel()
         return first, [q["grant_id"] for q in queue], [q.get("borrow") for q in queue], gid
@@ -295,33 +304,52 @@ def test_a_sweep_queued_before_a_worker_was_free_goes_at_the_next_pass(tmp_path,
     asyncio.run(run())
 
 
-# ---- targeted: here first ----------------------------------------------------- #
+# ---- targeted: the dispatch order decides, nothing waits (claunch-i5bqz.24) ---- #
 
-def test_a_targeted_run_is_granted_here_even_with_a_free_worker(tmp_path, repo):
+def test_a_targeted_run_is_granted_here_when_local_comes_first_and_is_free(tmp_path, repo):
     clone, _ = repo
 
     async def run():
         rig = Rig(tmp_path, clone)
+        rig.workers_first = False  # the empty order: local, then the workers
         rig.worker()
-        return await rig.window.acquire("targeted", session=None, pid=os.getpid(), wait=30,
-                                        borrow=rig.info(("tests/test_ok.py",)))
+        answer = await rig.window.acquire("targeted", session=None, pid=os.getpid(), wait=30,
+                                          borrow=rig.info(("tests/test_ok.py",)))
+        return answer, [d["slot"] for d in rig.sched.decisions]
 
-    assert asyncio.run(run())["granted"] is True
+    answer, slots = asyncio.run(run())
+    assert answer["granted"] is True and slots == ["local"]
 
 
-def test_a_targeted_run_goes_to_the_pool_only_after_it_waited(tmp_path, repo):
+def test_a_targeted_run_is_lent_at_once_when_a_worker_comes_first(tmp_path, repo):
     clone, _ = repo
 
     async def run():
-        rig = Rig(tmp_path, clone, targeted_after=120.0)
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker()  # the order: this worker, then local
+        answer = await rig.window.acquire("targeted", session=None, pid=os.getpid(), wait=30,
+                                          borrow=rig.info(("tests/test_ok.py",)))
+        return answer, rec["worker_id"], [d["slot"] for d in rig.sched.decisions]
+
+    answer, wid, slots = asyncio.run(run())
+    assert answer["borrowed"]["machine"] == "pool" and slots == [wid]
+
+
+def test_a_targeted_run_goes_to_the_pool_at_once_when_local_is_full(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.workers_first = False
         rec = rig.worker()
         await rig.window.acquire("sweep", session=None, pid=os.getpid())  # held, no info
         waiter, gid = await _queued_targeted(rig)
-        await rig.sched.run_once()
-        assert _entry(rig, gid).get("borrow") is None
-        rig.clock.offset = 121.0
-        await rig.sched.run_once()
+        # No waiting: it was lent the moment local had no room for it.
         assert _entry(rig, gid)["borrow"]["machine"] == "pool"
+        decision = next(d for d in rig.sched.decisions if d["grant_id"] == gid)
+        assert [(r["slot"], r["code"]) for r in decision["slots"]] == [
+            ("local", "full"), (rec["worker_id"], "free")]
+        await rig.sched.run_once()
         lease = await _claim(rig, rec)
         assert lease["job"]["kind"] == "targeted"
         assert lease["job"]["args"] == ["tests/test_ok.py"]
@@ -518,10 +546,9 @@ def test_a_silent_lease_returns_the_request_to_its_place_then_it_runs_here(tmp_p
         held = await rig.window.acquire("sweep", session=None, pid=os.getpid())  # no info
         waiter, first = await _queued_targeted(rig)
         _, second = await _queued_targeted(rig, rig.info(("tests",)))
-        rig.clock.offset = 500.0
         await rig.sched.run_once()
         assert _entry(rig, first)["borrow"]["machine"] == "pool"
-        # One free lease: the second due request waits, lent in the same pass or not.
+        # One free lease: the second request waits, lent in the same pass or not.
         assert _entry(rig, second).get("borrow") is None
         lease = await _claim(rig, rec)
         assert lease["job"]["job_id"] == f"{first}.1"
@@ -544,8 +571,11 @@ def test_a_silent_lease_returns_the_request_to_its_place_then_it_runs_here(tmp_p
         await rig.sched.run_once()
         assert _entry(rig, first).get("borrow") is None  # runs here from now on
         rig.window.release(held["grant_id"])
-        answer = await asyncio.wait_for(waiter, 5)
-        assert answer["granted"] is True
+        # Lent at acquisition, its client got the borrowed answer; the request
+        # is granted here now that the pool let go of it.
+        assert (await asyncio.wait_for(waiter, 5))["borrowed"]
+        assert [h["grant_id"] for h in rig.window.status()["holders"]
+                if h["grant_id"] == first and not h.get("borrow")] == [first]
 
     asyncio.run(run())
 
@@ -1107,7 +1137,7 @@ def test_a_targeted_run_is_judged_only_when_its_requester_files_the_exclusions(
     known = "tests/test_ok.py::test_unix"
 
     async def run():
-        rig = Rig(tmp_path, clone, targeted_after=120.0)
+        rig = Rig(tmp_path, clone)
         rig.seed_baseline(LINUX, {known: "failure"})
         rec = rig.worker(platform=LINUX)
         await rig.window.acquire("sweep", session=None, pid=os.getpid())  # held, no info
@@ -1427,19 +1457,15 @@ def test_a_checkout_outside_the_workspace_path_is_attributed_by_its_git_common_d
     assert pool_scheduler._workspace_of(str(stranger.resolve())) is None
 
 
-def test_a_targeted_run_that_waited_asks_for_the_whole_suite_baseline(tmp_path, repo):
+def test_a_targeted_run_that_no_slot_took_asks_for_the_whole_suite_baseline(tmp_path, repo):
     clone, _ = repo
     tip = _git(clone, "rev-parse", "refs/remotes/origin/master")
 
     async def run():
-        rig = Rig(tmp_path, clone, targeted_after=120.0)
+        rig = Rig(tmp_path, clone)
         rec = rig.worker(platform=LINUX, baseline=False)
         await rig.window.acquire("sweep", session=None, pid=os.getpid())  # held, no info
         waiter, gid = await _queued_targeted(rig)
-        await rig.sched.run_once()
-        # Not yet waited long enough: no demand.
-        assert rig.sched.baselines.get("claunch", "linux-wsl-py3.12") is None
-        rig.clock.offset = 121.0
         await rig.sched.run_once()
         doc = rig.sched.baselines.get("claunch", "linux-wsl-py3.12")
         lease = await _claim(rig, rec)
@@ -1457,20 +1483,19 @@ def test_a_waiting_request_carries_the_pools_reason_for_staying_here(tmp_path, r
     clone, _ = repo
 
     async def run():
-        rig = Rig(tmp_path, clone, targeted_after=120.0)
+        rig = Rig(tmp_path, clone)
         await rig.window.acquire("sweep", session=None, pid=os.getpid())  # held, no info
         waiter, gid = await _queued_targeted(rig)
         await rig.sched.run_once()
         reasons = [(_entry(rig, gid).get("pool") or {}).get("why")]
         rig.worker(platform=LINUX, baseline=False)
-        rig.clock.offset = 121.0
         await rig.sched.run_once()
         reasons.append((_entry(rig, gid).get("pool") or {}).get("why"))
         waiter.cancel()
         return reasons
 
     reasons = asyncio.run(run())
-    assert "runs here first" in reasons[0]
+    assert reasons[0] == "no approved worker allows workspace claunch"
     assert reasons[1] == "waiting for the baseline of linux-wsl-py3.12"
 
 
@@ -1614,8 +1639,7 @@ def test_the_local_ref_of_a_request_that_left_the_queue_is_deleted(tmp_path, rep
         task, gid = await _queued_targeted(rig)
         await rig.sched.run_once()
         assert len(_local_refs(clone)) == 1
-        task.cancel()
-        await asyncio.sleep(0.05)
+        rig.window.cancel(gid)  # the request leaves the queue
         await rig.sched.run_once()
         return rig
 
@@ -1787,7 +1811,7 @@ def test_the_queue_row_and_the_loan_name_the_snapshot_and_its_untracked_files(tm
     (clone / "tests" / "test_new.py").write_text("def test_new():\n    pass\n", encoding="utf-8")
 
     async def run():
-        rig = Rig(tmp_path, clone, targeted_after=120.0)
+        rig = Rig(tmp_path, clone)
         rig.worker()
         await rig.window.acquire("sweep", session=None, pid=os.getpid())  # held, no info
         task, gid = await _queued_targeted(rig, rig.info(("tests/test_ok.py",)))
@@ -1840,8 +1864,8 @@ def test_a_ref_that_became_live_during_the_scan_is_not_deleted(tmp_path, repo):
 def test_a_train_prefix_request_pushes_its_merge_commit_under_a_pool_ref_and_deletes_it(
         tmp_path, repo):
     """claunch-i5bqz.19.1: a train prefix is a targeted window request at
-    priority -1 whose measuring ref is the leader's local merge commit. After
-    the targeted wait it is lent: the commit (on no remote branch) is pushed
+    priority -1 whose measuring ref is the leader's local merge commit. With no
+    room here it is lent at once: the commit (on no remote branch) is pushed
     under ``refs/claunch/pool/<job id>``, and the ref is gone once the job ends."""
     clone, bare = repo
     base = _git(clone, "rev-parse", "HEAD")
@@ -1856,7 +1880,7 @@ def test_a_train_prefix_request_pushes_its_merge_commit_under_a_pool_ref_and_del
     assert subprocess.run(["git", "-C", str(bare), "cat-file", "-e", merge]).returncode != 0
 
     async def run():
-        rig = Rig(tmp_path, clone, targeted_after=120.0)
+        rig = Rig(tmp_path, clone)
         rec = rig.worker(platform=LINUX)
         await rig.window.acquire("sweep", session=None, pid=os.getpid())  # held
         info = rig.info(("tests/test_ok.py",))
@@ -1869,9 +1893,6 @@ def test_a_train_prefix_request_pushes_its_merge_commit_under_a_pool_ref_and_del
             if rig.window.status()["queue"]:
                 break
         gid = rig.window.status()["queue"][-1]["grant_id"]
-        await rig.sched.run_once()
-        assert _pool_refs(bare) == []  # not lent before the targeted wait
-        rig.clock.offset = 121.0
         await rig.sched.run_once()
         lease = await _claim(rig, rec)
         job = lease["job"]
@@ -2225,3 +2246,161 @@ def test_a_baseline_stalled_in_fetching_is_retried_after_the_interval_then_fails
     # Out of attempts: failed, with the stall in the reason.
     assert doc2["run"]["state"] == "failed" and "stalled in fetching" in doc2["run"]["reason"]
     assert "(2 attempt(s))" in doc2["run"]["reason"]
+
+
+# ---- the dispatch order (claunch-i5bqz.24) ------------------------------------- #
+
+async def _targeted(rig: Rig, info=None, **kw):
+    return await rig.window.acquire("targeted", session=None, pid=os.getpid(), label="pytest t",
+                                    wait=30.0,
+                                    borrow=info if info is not None else rig.info(("tests/test_ok.py",)),
+                                    **kw)
+
+
+def test_requests_take_the_first_slot_with_room_in_the_configured_order(tmp_path, repo):
+    """Local and two workers, the order w2, local, w1. With room everywhere the
+    first slot takes a request until it is full; with local full each request
+    skips it, and one that finds no slot waits and goes to the slot that frees
+    first, without any wait for it."""
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.workers_first = False
+        w1 = rig.worker("w1")
+        w2 = rig.worker("w2")
+        rig.cfg["dispatch_order"] = [w2["worker_id"], "local", w1["worker_id"]]
+        roomy = [await _targeted(rig) for _ in range(3)]
+        roomy_slots = [d["slot"] for d in rig.sched.decisions]
+        for answer in roomy:  # local grants stay held; the lent ones end below
+            if answer.get("granted"):
+                rig.window.release(answer["grant_id"])
+        # A sweep holds local now: it is full for every request.
+        rig.sched.decisions.clear()
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())
+        first = await _targeted(rig)    # w2 still has its lent job: w1 is next
+        third = asyncio.create_task(_targeted(rig))
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if len(rig.sched.decisions) == 2:
+                break
+        slots = [d["slot"] for d in rig.sched.decisions]
+        waiting_gid = rig.sched.decisions[-1]["grant_id"]
+        assert _entry(rig, waiting_gid).get("borrow") is None  # no slot had room: it waits
+        # w1 finishes its job: the waiting request is lent to it at the next pass.
+        await rig.sched.run_once()
+        lease = await _claim(rig, w1)
+        _result(rig, w1, lease)
+        await rig.sched.run_once()
+        assert _entry(rig, waiting_gid)["borrow"]["machine"] == "pool"
+        lent_to = rig.sched.decisions[-1]["slot"]
+        third.cancel()
+        return roomy_slots, first, slots, lent_to, (w1["worker_id"], w2["worker_id"])
+
+    roomy_slots, first, slots, lent_to, (w1, w2) = asyncio.run(run())
+    assert roomy_slots == [w2, "local", "local"]
+    assert first["borrowed"]
+    assert slots == [w1, None] and lent_to == w1
+
+
+def test_the_placement_keeps_why_each_slot_was_taken_or_skipped(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.workers_first = False
+        ok = rig.worker("ok")
+        off = rig.worker("off", eligible=False)
+        rig.cfg["dispatch_order"] = ["local", off["worker_id"], "w-gone", ok["worker_id"]]
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())  # local is held
+        answer = await _targeted(rig)
+        return answer, rig.sched.decisions[-1], ok["worker_id"], off["worker_id"]
+
+    answer, decision, ok, off = asyncio.run(run())
+    assert answer["borrowed"]
+    rows = {r["slot"]: r for r in decision["slots"]}
+    assert [r["slot"] for r in decision["slots"]] == ["local", off, "w-gone", ok]
+    assert (rows["local"]["code"], rows["local"]["taken"]) == ("full", False)
+    assert rows[off]["code"] == "policy" and not rows[off]["taken"]
+    assert rows["w-gone"]["code"] == "unregistered"
+    assert rows[ok]["code"] == "free" and rows[ok]["taken"] and decision["slot"] == ok
+
+
+def test_workers_the_list_leaves_out_follow_it_and_local_is_last_when_left_out(tmp_path, repo):
+    clone, _ = repo
+    rig = Rig(tmp_path, clone)
+    rig.workers_first = False
+    w1 = rig.worker("w1")["worker_id"]
+    assert rig.sched.slot_order() == ["local", w1]  # empty list: local, then the workers
+    rig.cfg["dispatch_order"] = [w1]
+    assert rig.sched.slot_order() == [w1, "local"]  # local left out: last
+    w2 = rig.worker("w2")["worker_id"]  # approved after the list was edited
+    assert rig.sched.slot_order() == [w1, w2, "local"]
+    rig.cfg["dispatch_order"] = ["local", "w-gone", w1]
+    assert rig.sched.slot_order() == ["local", "w-gone", w1, w2]
+
+
+def test_a_request_the_pool_may_not_take_runs_here_whatever_the_order_says(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        w1 = rig.worker()
+        rig.cfg["dispatch_order"] = [w1["worker_id"]]  # local left out of the list
+        info = rig.info(("tests/test_ok.py",))
+        info["ref"] = None  # the client reported no measuring ref
+        answer = await _targeted(rig, info)
+        return answer, rig.sched.decisions[-1]
+
+    answer, decision = asyncio.run(run())
+    assert answer["granted"] is True and not answer.get("borrowed")
+    assert decision["slot"] == "local" and decision["slots"][0]["code"] == "ineligible"
+    assert "no measuring ref" in decision["slots"][0]["why"]
+
+
+def test_a_sweep_follows_the_same_order_as_a_targeted_run(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.workers_first = False
+        rig.worker()
+        local_first = await _sweep(rig)  # the empty order: local first
+        return local_first, rig.sched.decisions[-1]["slot"]
+
+    answer, slot = asyncio.run(run())
+    assert answer["granted"] is True and slot == "local"
+
+
+def test_the_dispatch_endpoint_lists_the_order_the_slots_and_the_placements(tmp_path, repo):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    clone, _ = repo
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        app = build_app(manager, "secret", started_at=time.monotonic())
+        rig = Rig(tmp_path, clone)
+        rig.workers_first = False
+        w1 = rig.worker("w1", eligible=False)
+        rig.cfg["dispatch_order"] = [w1["worker_id"], "local"]
+        await _targeted(rig)
+        app["pool_scheduler"] = rig.sched
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            return await (await client.get("/api/pool/dispatch",
+                                           headers={"Authorization": "Bearer secret"})).json(), \
+                w1["worker_id"]
+        finally:
+            await client.close()
+            await manager.shutdown_all()
+
+    body, wid = asyncio.run(run())
+    assert body["order"] == [wid, "local"]
+    assert [s["slot"] for s in body["slots"]] == [wid, "local"]
+    assert body["slots"][0]["name"] == "w1" and body["slots"][0]["unassignable"][0]["code"] == "policy"
+    assert body["decisions"][0]["slot"] == "local"
