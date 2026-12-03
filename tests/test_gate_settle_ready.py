@@ -314,6 +314,164 @@ def test_gather_reads_board_comments_daemon_and_marks_failures(tmp_path):
     assert sr.classify(f)[0] == sr.CANNOT_TELL
 
 
+def test_assignee_without_a_daemon_record_has_no_mover():
+    # claunch-qau1c.1: a session the daemon has no record of is gone, the same
+    # as an exited one -- not "cannot tell", which wakes the session every poll
+    code, items = run(issues=[issue("a", assignee="gone")], comments={"a": []},
+                      sessions={"gone": {"missing": True}})
+    assert code == sr.NOBODY
+    assert items[0].mover == sr.MOVER_NONE
+    assert "기록이 없다" in items[0].note
+
+
+def _gather_with_assignee_error(tmp_path, exc):
+    class Client(FakeClient):
+        def get(self, path):
+            if path == "/api/sessions/o":
+                raise exc
+            return super().get(path)
+
+    def run_json(argv, cwd=None):
+        if argv[:3] == ["claunch", "beads", "list"]:
+            return [issue("a", assignee="o")], ""
+        return [], ""
+
+    client = Client({
+        f"/api/sessions/{ME}": {"status": "busy", "parent": "lead"},
+        f"/api/sessions/{ME}/children": {"children": []},
+        "/api/kill-requests": {"requests": []},
+        "/api/adopt-requests": {"requests": []},
+        "/api/sessions/lead": {"status": "idle"},
+    })
+    return sr.gather(ME, ME, str(tmp_path), client=client, run_json=run_json)
+
+
+def _item_for(f, ident):
+    # no run in tmp_path, so the run's own sources are unreadable: read the
+    # assignee's item rather than the whole verdict
+    return next(i for i in sr.classify(f)[1] if i.ident == ident)
+
+
+@pytest.mark.parametrize("status, message", [
+    # what the daemon answers today: manager.get's ManagerError, mapped to 400
+    (400, "GET /api/sessions/o: no session named 'o'"),
+    (404, "GET /api/sessions/o: not found"),
+])
+def test_gather_marks_a_session_the_daemon_has_no_record_of(tmp_path, status, message):
+    from claude_launcher.daemon_client import DaemonClientError
+
+    f = _gather_with_assignee_error(tmp_path, DaemonClientError(message, status=status))
+    assert f["sessions"]["o"] == {"missing": True}
+    assert _item_for(f, "a").code == sr.NOBODY
+
+
+@pytest.mark.parametrize("exc", [
+    "unreachable", "timeout", "server", "other-400",
+])
+def test_gather_keeps_other_daemon_errors_cannot_tell(tmp_path, exc):
+    from claude_launcher.daemon_client import DaemonClientError
+
+    err = {
+        "unreachable": DaemonClientError("cannot reach daemon"),
+        "timeout": DaemonClientError("GET /api/sessions/o: timed out", timed_out=True),
+        "server": DaemonClientError("GET /api/sessions/o: boom", status=500),
+        "other-400": DaemonClientError("GET /api/sessions/o: bad request", status=400),
+    }[exc]
+    f = _gather_with_assignee_error(tmp_path, err)
+    assert f["sessions"]["o"] is None
+    assert _item_for(f, "a").code == sr.CANNOT_TELL
+
+
+def _show_board(rows, show=None):
+    """A run_json whose board is ``rows`` and whose ``beads show`` answers
+    ``show(ids)`` (None: the call fails). Records every argv."""
+    calls = []
+
+    def run_json(argv, cwd=None):
+        calls.append(argv)
+        if argv[:3] == ["claunch", "beads", "list"]:
+            return rows, ""
+        if argv[:3] == ["claunch", "beads", "show"]:
+            ids = [a for a in argv[3:] if not a.startswith("--")]
+            got = show(ids) if show else None
+            return (got, "") if got is not None else (None, "boom")
+        if argv[:3] == ["claunch", "beads", "comments"]:
+            return [comment(f"per-issue {argv[3]}")], ""
+        return None, "no"
+    return run_json, calls
+
+
+def _shown(ids, counts=None):
+    counts = counts or {}
+    out = []
+    for i in ids:
+        n = counts.get(i, 1)
+        row = {"id": i, "comment_count": n}
+        if n:
+            row["comments"] = [comment(f"batched {i}")] * n
+        out.append(row)
+    return out
+
+
+def test_gather_reads_comments_in_one_show_call(tmp_path):
+    # claunch-qau1c.2: one `beads comments` per issue at ~1 s each took the
+    # probe past the engine's 60 s limit with 40-60 issues left
+    rows = [issue(f"i{n}") for n in range(3)]
+    run_json, calls = _show_board(rows, lambda ids: _shown(ids, {"i1": 0}))
+    f = sr.gather(ME, ME, str(tmp_path), run_json=run_json)
+    shows = [a for a in calls if a[:3] == ["claunch", "beads", "show"]]
+    assert len(shows) == 1
+    assert "--include-comments" in shows[0] and "--json" in shows[0]
+    assert not [a for a in calls if a[:3] == ["claunch", "beads", "comments"]]
+    assert f["comments"]["i0"] == [comment("batched i0")]
+    assert f["comments"]["i1"] == []  # no comments key, count 0: none
+
+
+def test_gather_falls_back_per_issue_where_the_batch_says_nothing(tmp_path):
+    rows = [issue("a"), issue("b"), issue("c")]
+
+    def show(ids):
+        # "b" is left out; "c" has comments the row does not carry
+        return [{"id": "a", "comment_count": 0}, {"id": "c", "comment_count": 2}]
+    run_json, calls = _show_board(rows, show)
+    f = sr.gather(ME, ME, str(tmp_path), run_json=run_json)
+    per = sorted(a[3] for a in calls if a[:3] == ["claunch", "beads", "comments"])
+    assert per == ["b", "c"]
+    assert f["comments"]["a"] == []
+    assert f["comments"]["b"] == [comment("per-issue b")]
+
+
+def test_gather_falls_back_per_issue_when_the_batch_fails(tmp_path):
+    rows = [issue("a"), issue("b")]
+    run_json, calls = _show_board(rows, None)
+    f = sr.gather(ME, ME, str(tmp_path), run_json=run_json)
+    assert f["comments"] == {"a": [comment("per-issue a")], "b": [comment("per-issue b")]}
+
+
+def test_gather_splits_the_batch_into_chunks(tmp_path):
+    rows = [issue(f"i{n}") for n in range(sr.COMMENTS_CHUNK + 1)]
+    run_json, calls = _show_board(rows, _shown)
+    sr.gather(ME, ME, str(tmp_path), run_json=run_json)
+    shows = [[a for a in argv[3:] if not a.startswith("--")]
+             for argv in calls if argv[:3] == ["claunch", "beads", "show"]]
+    assert [len(s) for s in shows] == [sr.COMMENTS_CHUNK, 1]
+
+
+def test_gather_reads_a_batch_markers_main_issue_through_the_same_path(tmp_path):
+    rows = [issue("a", status="in_review")]
+
+    def show(ids):
+        if ids == ["a"]:
+            return [{"id": "a", "comment_count": 1,
+                     "comments": [comment("PR SUBMITTED @ abc (batch of main-1)")]}]
+        return [{"id": i, "comment_count": 0} for i in ids]
+    run_json, calls = _show_board(rows, show)
+    f = sr.gather(ME, ME, str(tmp_path), run_json=run_json)
+    assert f["comments"]["main-1"] == []
+    assert [a[3] for a in calls if a[:3] == ["claunch", "beads", "show"]] == ["a", "main-1"]
+    assert not [a for a in calls if a[:3] == ["claunch", "beads", "comments"]]
+
+
 def test_gather_without_a_board_or_daemon_cannot_tell(tmp_path, monkeypatch):
     from claude_launcher import daemon_client
 
