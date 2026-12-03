@@ -6049,6 +6049,195 @@ def test_a_skipped_pending_item_is_settled_and_the_watch_leaves_it_alone():
     assert "skipped" not in pending and "dropped" not in pending
 
 
+def _rounds_gate(doc):
+    """The rounds loop and its pending-gate, for the wait's neighbours."""
+    rounds = _find_id(doc["body"], "rounds")
+    gate = _find_id(rounds, "pending-gate")
+    assert gate is not None, "the rounds loop carries no pending-gate"
+    return rounds, gate
+
+
+def _pending_wait_collect_cond(doc):
+    """The cond on ``pending-wait-collect``: what the wake path collects."""
+    rounds, gate = _rounds_gate(doc)
+    branch = _find_id(gate["cond"][0]["then"], "pending-wait-collect")
+    assert branch is not None, "pending-gate carries no pending-wait-collect"
+    return branch["cond"][0]["if"]
+
+
+def test_a_lone_green_pending_row_wakes_the_wait_and_lands_its_round(tmp_path, monkeypatch):
+    """claunch-jsnxt completion criteria 1 and 3: a queue holding one green row
+    and no run in flight is a wake, the wake path collects nothing (green is
+    already judged), and queue-recheck opens land-round instead of sleeping the
+    7200 s clock into pending-hold."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _to_pending_wait(tmp_path, monkeypatch)
+    _set_item(kw, "s1-x", status="green")
+    st = _wake(kw)
+    # the wait ended without the timeout path: no pending-hold card, no collect
+    assert not [t for t in st["tasks"] if "pending-hold" in t["label"]], st["tasks"]
+    assert not [t for t in st["tasks"] if t["label"].endswith("pending-collect")]
+    choice, names = _recheck_options(st)
+    assert "land-round" in names and "done" not in names and "pending-wait" not in names
+    st = runtime.select(choice["instance"], "land-round",
+                        reason="only a green row is left to land", **kw)
+    assert [t["label"] for t in st["tasks"]] == ["test-continued"]
+    assert st["data"]["recheck"]["mode"] == "land-only"
+
+
+def test_a_run_in_flight_beside_the_green_row_keeps_the_wait_asleep(tmp_path, monkeypatch):
+    """Completion criterion 2 (claunch-jsnxt): green + running is not a wake --
+    a run still out can add a row or end, and waking for the green alone would
+    make the wait spin against queue-recheck while the run is pending."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _to_pending_wait(tmp_path, monkeypatch)
+    runtime.collection_op("push", "pending_tests", principal="driver",
+                          item={"branch": "s1-y", "base": "master", "done": "/s/y.exit"},
+                          cwd=kw["cwd"], scope=kw["scope"], now=2.0)
+    _set_item(kw, "s1-x", status="green")
+    st = _wake(kw)
+    assert _pending_items(kw)["s1-y"]["status"] == "running"
+    assert not st["tasks"] and not st["choices"], (st["tasks"], st["choices"])
+
+
+def test_the_green_wake_does_not_skip_a_finished_row_beside_it(tmp_path, monkeypatch):
+    """The green branch of ``until`` excludes lost and finished, so a finished
+    row still wakes the wait through its own branch and reaches the boundary
+    collect -- the collect is what judges it green, not the wake."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _to_pending_wait(tmp_path, monkeypatch)
+    runtime.collection_op("push", "pending_tests", principal="driver",
+                          item={"branch": "s1-y", "base": "master", "done": "/s/y.exit"},
+                          cwd=kw["cwd"], scope=kw["scope"], now=2.0)
+    runtime.watch_apply(kw["cwd"], kw["scope"], "pending_tests", "s1-y", 0, now=2.0)
+    _set_item(kw, "s1-x", status="green")
+    st = _wake(kw)
+    assert [t["label"].rsplit("/", 1)[-1] for t in st["tasks"]] == ["pending-collect"]
+
+
+def test_the_green_wake_branch_is_named_where_the_wait_is_declared():
+    """Completion criterion 4 (claunch-jsnxt): the wake's three events are
+    named in its ``until`` and in its ``describe``, so a later reader of the
+    definition sees green beside the skip/drop wake. ``pending-wait-collect``
+    stays the finished/lost gate -- green wakes the wait, it is not collected."""
+    doc = _tracked_yaml(V2)
+    until = _pending_wait_until(doc)
+    assert "count('pending_tests', 'green') > 0" in until
+    # the green branch carries all three zero-counters, so a lost or finished
+    # row wakes through its own branch (and the agent collect) instead
+    for expr in ("count('pending_tests', 'running') == 0",
+                 "count('pending_tests', 'lost') == 0",
+                 "count('pending_tests', 'finished') == 0"):
+        assert expr in until, expr
+    rounds, gate = _rounds_gate(doc)
+    [wait] = [b for b in gate["cond"][0]["then"]
+              if isinstance(b, dict) and b.get("id") == "pending-wait"]
+    flat = " ".join(wait["wait"]["describe"].split())
+    assert "skip·drop" in flat and "green" in flat and "잃었" in flat
+    collect = _pending_wait_collect_cond(doc)
+    assert "count('pending_tests', 'green')" not in collect
+
+
+def test_the_land_only_round_carries_its_covered_branches_to_the_wrapup(tmp_path):
+    """claunch-jsnxt: the wake alone does not finish the job. A land-only round
+    that lands a green row must leave that row ``landed``, or queue-recheck's
+    ``done`` guard (green == 0, ``:12142``) never opens and land-round is picked
+    again with nothing left to land. That settlement reads
+    ``result['branch-setup'].value.covers`` in the wrapup prompt (``:7000``),
+    so every node between the plan and the wrapup has to carry the field.
+
+    Held at three levels: the returns declare it (the schema is what a report
+    is checked against), the setup prompt names both sources and the tie-break,
+    and the value the wrapup sentence references renders to the list the plan
+    reported. The settlement itself is an agent sentence, not a gate -- that
+    limit is on the issue (claunch-jsnxt)."""
+    from claude_launcher.cflow2 import runtime
+
+    doc = _tracked_yaml(V2)
+    for name in ("branch-plan", "branch-setup", "branch-reuse",
+                 "branch-in-place", "worktree-create"):
+        assert "covers" in doc["nodes"][name]["returns"]["ok"], name
+    setup_prompt = " ".join(doc["nodes"]["branch-setup"]["prompt"].split())
+    assert "result['branch-plan'].value.covers" in setup_prompt
+    assert "경로 노드의 값" in setup_prompt  # the tie-break is written down
+    wrapup = " ".join(doc["nodes"]["wrapup"]["prompt"].split())
+    assert "${result['branch-setup'].value.covers}" in wrapup
+
+    # the returns accept the field a land-only round reports, and the value the
+    # wrapup sentence interpolates is that list as written in the prompt
+    covered = ["s1-a", "s1-b"]
+    value = {"branch": "s1-b", "base": "master", "base_hash": "0" * 40,
+             "worktree": str(tmp_path), "shared": False, "mode": "reuse",
+             "covers": covered}
+    schema = doc["nodes"]["branch-setup"]["returns"]["ok"]
+    assert runtime.validate_result({"ok": schema}, "ok", value) == []
+    rendered = runtime.render("${result['branch-setup'].value.covers}",
+                              {"result": {"branch-setup": {"value": value}}})
+    assert rendered == '["s1-a", "s1-b"]'
+
+
+def test_the_plan_covers_reaches_the_wrapup_when_the_path_node_reports_none():
+    """claunch-jsnxt, review CHANGES REQUESTED @ c9324cefa: holding the schema
+    alone is not the contract. A land-only round takes ``branch-reuse`` (it
+    creates no branch), and the earlier test filled ``branch-setup``'s value by
+    hand -- so the node-to-node stretch was green while empty. Here the path
+    node reports no ``covers``, which is the normal land-only path, and the
+    value must still reach the wrapup sentence.
+
+    The setup prompt interpolates ``branch-plan``'s list, so the agent reading
+    it sees the values it must carry; the same list then survives
+    ``fill_optional`` and renders in the wrapup sentence. The settlement is
+    still an agent sentence (the issue records that limit), but it is now
+    executable from the input the plan alone supplies."""
+    from claude_launcher.cflow2 import runtime
+
+    doc = _tracked_yaml(V2)
+    covered = ["s1-a", "s1-b"]
+    plan_value = {"path": "branch-reuse", "mode": "reuse", "branch": "s1-b",
+                  "base": "master", "base_hash": "0" * 40,
+                  "worktree": "/w", "shared": False, "covers": covered}
+    # what branch-reuse reports when it says only the fields it is told to:
+    # every other field is there, covers is not
+    path_without = {"branch": "s1-b", "base": "master", "base_hash": "0" * 40,
+                    "worktree": "/w", "shared": False, "mode": "reuse"}
+
+    # 1) the fallback is a rendered expression, not a backtick literal: the
+    #    setup prompt the agent reads already carries the plan's list
+    setup_prompt = doc["nodes"]["branch-setup"]["prompt"]
+    rendered_setup = runtime.render(
+        setup_prompt,
+        {"data": {"branch_setup_path": path_without},
+         "result": {"branch-plan": {"value": plan_value}}})
+    assert '["s1-a", "s1-b"]' in rendered_setup
+    # and the tie-break says the path node's non-empty value wins
+    flat = " ".join(setup_prompt.split())
+    assert "이긴다" in flat
+
+    # 2) three path nodes say they must report the list, prompt and done_when --
+    #    the rule "a workflow prose fix reaches done_when" points here
+    for name in ("branch-reuse", "branch-in-place", "worktree-create"):
+        prompt = " ".join(doc["nodes"][name]["prompt"].split())
+        done = " ".join(doc["nodes"][name]["done_when"].split())
+        assert "covers" in prompt, name
+        assert "covers" in done, name
+
+    # 3) the value the plan alone supplies survives to the wrapup sentence:
+    #    branch-setup reports it as the fallback told it to, fill_optional keeps
+    #    it, and the wrapup interpolates the list rather than the raw token
+    setup_value = dict(path_without, covers=covered)
+    filled = runtime.fill_optional({"ok": doc["nodes"]["branch-setup"]["returns"]["ok"]},
+                                   "ok", setup_value)
+    assert filled["covers"] == covered
+    wrap_rendered = runtime.render(
+        doc["nodes"]["wrapup"]["prompt"],
+        {"result": {"branch-setup": {"value": filled}}})
+    assert '["s1-a", "s1-b"]' in wrap_rendered
+    assert "result['branch-setup'].value.covers" not in wrap_rendered
+
+
 def test_pending_collect_judges_a_skip_receipt_as_skipped_not_green():
     """claunch-fnu6g.9 completion criterion 3: the collector reads the receipt
     (ran false, human_verdict skip) and moves the item to skipped -- not green,
