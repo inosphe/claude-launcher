@@ -34,6 +34,9 @@ class Corpus:
         #: flag). A board whose shape changed drops its own records and
         #: re-reads; the other boards keep theirs (claunch-cfvwg.5).
         self._details = {}
+        #: ``(session, digest of the stored payload) -> documents`` of the
+        #: previous pass's records; see :func:`_build`.
+        self._event_docs = {}
 
     async def docs(self, progress=None):
         """Every board's corpus documents, plus every session's records.
@@ -124,7 +127,8 @@ class Corpus:
         # one every terminal's keystrokes wait on. On the loop, one pass over
         # 2000 issues and 735 sessions held it for 20 s without a break
         # (claunch-lol7h).
-        return await asyncio.to_thread(_build, boards, snaps)
+        docs, self._event_docs = await asyncio.to_thread(_build, boards, snaps, self._event_docs)
+        return docs
 
     async def _details_for(self, root, issues, want_comments=True):
         """One board's ``bd show`` records, read only where the listing moved.
@@ -215,18 +219,28 @@ class _Snap:
         self.created_at, self.identity, self.note, self.summary = created_at, identity, note, summary
 
 
-def _build(boards, snaps):
-    """The corpus from what :meth:`Corpus.docs` gathered. Runs on a worker
-    thread: it touches no live object, only the copies it was handed and the
-    record archive."""
+def _build(boards, snaps, event_docs=None):
+    """The corpus from what :meth:`Corpus.docs` gathered, and the per-record
+    documents to hand back as ``event_docs`` on the next pass. Runs on a
+    worker thread: it touches no live object, only the copies it was handed
+    and the record archive.
+
+    The pass runs every couple of minutes and almost all of its input is what
+    the previous pass saw (claunch-1jy63.4: a live pass moved 0-8 of 236,000
+    documents and cost 35 s of CPU). Two parts no longer pay for that again:
+    the owners come from one :class:`beads.MatchIndex` per board instead of
+    :func:`beads.match` walking every issue for every session (12-16 s of the
+    25-31 s replayed), and a record whose stored payload is unchanged reuses
+    its documents instead of being decoded and chunked again."""
     docs = []
     for root, full in boards:
         owners = {}
+        index = beads.MatchIndex(full)
         for snap in snaps:
             if snap.root != root:
                 continue
-            for match in beads.match(full, snap.name, issue=snap.issue, task=snap.task):
-                owners.setdefault(match["id"], []).append({"name": snap.name, "via": match["via"]})
+            for iid, via in index.owned(snap.name, issue=snap.issue, task=snap.task):
+                owners.setdefault(iid, []).append({"name": snap.name, "via": via})
         board_key = hashlib.sha256(str(root).encode()).hexdigest()[:16]
         for issue in full:
             iid = issue["id"]
@@ -276,25 +290,39 @@ def _build(boards, snaps):
                               (snap.identity, snap.note, snap.summary)),
                               kind="session", name=name, sessions=[{"name": name}],
                               href="#/s/" + quote(name, safe="")))
-    for event in search_records.rows():
-        name, eid = event["session"], event["id"]
-        text = event.get("text", "")
-        if event.get("evidence"):
-            text += "\n" + json.dumps(event["evidence"], ensure_ascii=False)
-        if event.get("details"):
-            text += "\n" + json.dumps(event["details"], ensure_ascii=False)
-        if event.get("answer"):
-            text += "\n" + event["answer"].get("text", "")
-        kind = event.get("kind", "observer")
-        # An opening task belongs to the session rather than to its
-        # Observer stream, so its result opens the session page the way
-        # the session's own document does.
-        href = "#/s/" if kind == "opening-task" else "#/observer/session/"
-        docs.extend(documents(f"event:{name}:{eid}", f"{name} · {kind}", text,
-                              kind=kind, event=eid, at=event.get("at"),
-                              sessions=[{"name": name}], href=href + quote(name, safe=""),
-                              source_url=f"api/search/records/{quote(name, safe='')}/{quote(eid, safe='')}"))
-    return docs
+    previous = event_docs or {}
+    current = {}
+    for name, payload in search_records.raw_rows():
+        # A digest rather than the payload itself: the stored text of every
+        # record kept between passes would be 176 MB on this machine's archive.
+        key = (name, hashlib.blake2b(payload.encode(), digest_size=16).digest())
+        made = previous.get(key)
+        if made is None:
+            made = _event_documents({**json.loads(payload), "session": name})
+        current[key] = made
+        docs.extend(made)
+    return docs, current
+
+
+def _event_documents(event):
+    """One archived record's documents."""
+    name, eid = event["session"], event["id"]
+    text = event.get("text", "")
+    if event.get("evidence"):
+        text += "\n" + json.dumps(event["evidence"], ensure_ascii=False)
+    if event.get("details"):
+        text += "\n" + json.dumps(event["details"], ensure_ascii=False)
+    if event.get("answer"):
+        text += "\n" + event["answer"].get("text", "")
+    kind = event.get("kind", "observer")
+    # An opening task belongs to the session rather than to its
+    # Observer stream, so its result opens the session page the way
+    # the session's own document does.
+    href = "#/s/" if kind == "opening-task" else "#/observer/session/"
+    return documents(f"event:{name}:{eid}", f"{name} · {kind}", text,
+                     kind=kind, event=eid, at=event.get("at"),
+                     sessions=[{"name": name}], href=href + quote(name, safe=""),
+                     source_url=f"api/search/records/{quote(name, safe='')}/{quote(eid, safe='')}")
 
 
 EDITABLE = {"source", "sources", "profile", "base_url", "api_key", "embedding_model", "rerank_model", "verify_tls", "timeout", "batch", "candidates", "rerank_top", "watch_interval", "rate_limit", "preset", "presets", "root_serving", "index_comments"}
