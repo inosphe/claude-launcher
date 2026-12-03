@@ -6348,14 +6348,14 @@ A different namespace has a different owner: `refs/claunch/preview/<branch>` is
 the merge `tools/preview_land.py` (or `tools/merge_ready.py`) measured, left for
 the leader's landing checks to read. Nothing used to delete them; on 2026-12-03
 this machine held 1,866 of them. `--preview` plans their cleanup, judged by the
-daemon, and `--older-than` is **required** — with ~1,900 refs an omitted
-argument would be a bulk plan, so there is no default:
+daemon. `--older-than` defaults to **14 days**; the plan always prints the age it
+used, so a wrong number is visible before anything is deleted:
 
 ```
-claunch window refs --preview --older-than 30            # the plan; nothing is deleted
-claunch window refs --preview --older-than 30 --all      # also name every kept ref and why
-claunch window refs --preview --older-than 30 --clean    # dry run: what would be deleted
-claunch window refs --preview --older-than 30 --clean --apply   # delete them
+claunch window refs --preview                            # the plan at the 14-day default; deletes nothing
+claunch window refs --preview --older-than 30 --all      # another horizon, naming every kept ref and why
+claunch window refs --preview --clean                    # dry run: what would be deleted
+claunch window refs --preview --clean --apply            # delete them
 ```
 
 Age is the commit's age (`%(committerdate:unix)`; a preview ref is a plain

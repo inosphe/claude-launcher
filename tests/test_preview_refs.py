@@ -322,14 +322,22 @@ def test_http_a_plan_is_readable_and_cleanup_is_the_persons(repo):
     assert applied["deleted"] == [ref]
 
 
-def test_the_cli_refuses_without_older_than(capsys):
-    """``--older-than`` is required in the command, before any daemon call."""
+def test_the_cli_plans_at_the_14_day_default_when_no_age_is_given(monkeypatch, capsys):
+    """``--older-than`` has a default (2026-12-03, th-e35274): a forgotten
+    argument should plan, not read as "nothing happened". The plan prints the
+    age it used so a wrong number is visible before anything is deleted."""
     from claude_launcher import cli_window
 
-    args = type("A", (), {"preview": True, "older_than": None, "repo": None,
+    client = _FakeClient(plan={"total": 0, "older_than_days": 14.0,
+                               "candidates": [], "kept": [],
+                               "counts": {"before": 0, "candidates": 0, "kept": 0}})
+    monkeypatch.setattr(cli_window, "_client", lambda: client)
+    args = type("A", (), {"preview": True, "older_than": None, "repo": "/tmp/some-repo",
                           "clean": False, "apply": False, "all": False})()
-    assert cli_window._cmd_preview_refs(args) == 2
-    assert "--older-than" in capsys.readouterr().err
+    assert cli_window._cmd_preview_refs(args) == 0
+    assert "older_than=14" in client.calls[0][1]
+    assert "14" in capsys.readouterr().out
+    assert cli_window.PREVIEW_DEFAULT_OLDER_THAN == 14.0
 
 
 class _FakeClient:

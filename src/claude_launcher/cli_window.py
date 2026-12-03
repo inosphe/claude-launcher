@@ -638,24 +638,27 @@ def _cmd_refs(args) -> int:
     return 0
 
 
+#: The age ``--preview`` counts from when ``--older-than`` is left out
+#: (2026-12-03 user decision, th-e35274). Two weeks: requiring the argument
+#: meant a forgotten one read as "nothing happened", and a typo
+#: (``30`` -> ``3``) costs the same whether or not a default exists. The
+#: real guard against deleting too much is the plan being the default --
+#: nothing is deleted without ``--apply``, and the plan prints the age it
+#: used.
+PREVIEW_DEFAULT_OLDER_THAN = 14.0
+
+
 def _cmd_preview_refs(args) -> int:
     """The landing preview refs (``refs/claunch/preview/*``, claunch-c3o8x).
 
-    A plan unless ``--apply``; only a person may apply. ``--older-than`` is
-    required: the repo here holds 1,866 of these, so an omitted argument
-    would be a bulk plan. The daemon judges (it alone knows which worktrees
-    and landing rows still read a ref); this command only reads its answer.
+    A plan unless ``--apply``; only a person may apply. ``--older-than``
+    defaults to :data:`PREVIEW_DEFAULT_OLDER_THAN` days. The daemon judges
+    (it alone knows which worktrees, sessions and landing rows still read a
+    ref); this command only reads its answer.
     """
     age = getattr(args, "older_than", None)
     if age is None:
-        print(
-            "refused: `claunch window refs --preview` needs --older-than <days>. "
-            "There is no default on purpose -- the repo here holds ~1,900 "
-            "preview refs, so an omitted argument would be a bulk plan. "
-            "Example: --preview --older-than 30",
-            file=sys.stderr,
-        )
-        return 2
+        age = PREVIEW_DEFAULT_OLDER_THAN
     top = getattr(args, "repo", None) or os.getcwd()
     client = _client()
     if client is None:
@@ -1027,8 +1030,8 @@ def register(sub) -> None:
                    help="read refs/claunch/preview/* (landing previews nothing used "
                    "to reclaim) instead of the window/pool refs; needs --older-than")
     p.add_argument("--older-than", type=float, metavar="DAYS",
-                   help="with --preview: only refs whose commit is at least this "
-                   "many days old. Required -- there is no default")
+                   help=f"with --preview: only refs whose commit is at least this "
+                   f"many days old (default: {PREVIEW_DEFAULT_OLDER_THAN:g})")
     p.add_argument("--repo", metavar="PATH",
                    help="with --preview: the repository to read (default: here)")
     p.set_defaults(func=_cmd_refs)
