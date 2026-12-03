@@ -975,6 +975,7 @@ CHECKS = [
         "threadsfavorite_check.js",
         "threadslink_check.js",
         "threadslistcache_check.js",
+        "threadsinstant_check.js",
         "threadsembed_check.js",
         "megathread_check.js",
         "talkpane_check.js",

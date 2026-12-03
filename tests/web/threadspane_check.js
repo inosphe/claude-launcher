@@ -1208,13 +1208,16 @@ const bubbleFire = (node, type = "click") => {
   assert.ok(timers.every((t) => t === null), "no poll outlives the pane");
 
   // reopening the pane on a session shown before in this page load draws
-  // its last list and thread at once, before any answer, and asks only for
-  // the list -- the thread is read again only past what is held
-  // (claunch-m793w)
+  // its last list and thread at once, before any answer (claunch-m793w); the
+  // thread is read again only past what is held, and that read goes out
+  // beside the list rather than after it (claunch-az31y)
   assert.deepEqual(JSON.parse(store.get("k:open")), {s1: "th-1"}, "the shown thread is remembered per session");
   calls.length = 0;
   P.mount(host, "s1", {api, storageKey: "k"});
-  assert.deepEqual(calls.map((c) => c[1]), ["/api/threads?session=s1"], "only the list goes out");
+  const heldSeq = messages["th-1"][messages["th-1"].length - 1].seq;
+  assert.deepEqual(calls.map((c) => c[1]).sort(),
+    [`/api/threads/th-1?after=${heldSeq}&mark_read=1`, "/api/threads?session=s1"].sort(),
+    "the list and the read past the kept messages go out together");
   assert.deepEqual(host.querySelectorAll(".th-item").map((i) => i.dataset.id), ["th-1", "th-2"],
     "the kept list is drawn before the read answers");
   const keptMsgs = host.querySelectorAll(".th-msg").length;
