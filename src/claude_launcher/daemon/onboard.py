@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -1747,8 +1748,8 @@ def open_with(session, block: str, *, before=None) -> None:
     # confirmed, and a resume of a session it never reached hands it over
     # then (deliver_owed_opening, claunch-5e0uv).
     session_opening.mark_owed(session.sdef.name)
-    # ``before`` is passed only when there is one, so an opening without
-    # images makes exactly the calls it made before the step existed.
+    # The delivery loop always runs a pre-paste step of its own (it notes
+    # the attempt, _noting_attempt); ``before`` is chained after it.
     kw = {"before": before} if before is not None else {}
     plan = (
         mcp_ready.plan_for(session.sdef)
@@ -1801,21 +1802,175 @@ def deliver_owed_opening(session) -> None:
     types the recorded text in once more and the mark clears when it lands.
 
     Nothing happens for a session whose opening landed, one whose record
-    predates the mark, one that took its opening on the command line (never
-    marked), or one whose opening a running loop is still typing in.
-    Images an opening carried are not handed over again: the record keeps
-    the text (session_opening's own rule)."""
+    predates the mark, or one that took its opening on the command line
+    (never marked). While a loop is still typing the opening in, this waits
+    for that loop to end and then reads the mark again.
+
+    A paste that began and was then cut off (claunch-5e0uv.1) may have been
+    submitted: the Enter is its own write and can go in before the program
+    goes down. Such an opening is looked for in the session's conversation
+    first; found as a user message, it is marked landed and not typed again.
+    Not found, or a conversation this cannot read, and it is typed in once.
+
+    The images the opening carried go in with it again while their files
+    are still in the session's folder (opening_images.claimed); any that are
+    gone are named in the text, as a failed paste is."""
     name = session.sdef.name
-    if session.exited or _typing_openings.get(name):
-        return
-    found = session_opening.owed(name)
-    if found is None:
+    if session.exited:
         return
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         return
-    open_with(session, found["text"])
+    if _typing_openings.get(name):
+        asyncio.ensure_future(_after_the_running_loop(session))
+        return
+    found = session_opening.owed(name)
+    if found is None:
+        return
+    if found.get("attempted"):
+        asyncio.ensure_future(_deliver_unless_seen(session, found))
+    else:
+        _hand_over_owed(session, found)
+
+
+async def _after_the_running_loop(session) -> None:
+    """Look again once the loop typing this opening has ended.
+
+    The loop may still be counted when the session comes back: a resume
+    inside its one-second wait between attempts finds it there. A loop that
+    follows a hold types into the woken session itself and clears the mark;
+    one whose session was paused returns at its next check without typing.
+    Either way the mark then says whether the opening is still owed."""
+    name = session.sdef.name
+    deadline = time.monotonic() + OPENING_RETRY_WINDOW
+    while _typing_openings.get(name) and time.monotonic() < deadline:
+        await asyncio.sleep(0.2)
+    if _typing_openings.get(name):
+        return
+    deliver_owed_opening(session)
+
+
+async def _deliver_unless_seen(session, found: dict) -> None:
+    """Type an owed opening whose paste began, unless the conversation
+    shows it arrived."""
+    name = session.sdef.name
+    try:
+        seen = await asyncio.to_thread(opening_in_conversation, session.sdef,
+                                       found["text"])
+    except Exception:
+        log.exception("looking for the opening of %r in its conversation failed",
+                      name)
+        seen = None
+    if seen:
+        log.info("the opening of %r is in its conversation; not typed again",
+                 name)
+        session_opening.mark_landed(name)
+        return
+    if session.exited or _typing_openings.get(name):
+        return
+    _hand_over_owed(session, found)
+
+
+#: How much of the second probe line is looked for in the conversation.
+OPENING_PROBE_CHARS = 200
+
+#: The shortest single line taken as a probe on its own. Shorter lines
+#: (``ok``, a list marker, a date) recur in unrelated messages.
+OPENING_PROBE_MIN_CHARS = 20
+
+
+def _probe(text: str) -> str:
+    """A regular expression that finds this opening and not another message.
+
+    Every block the daemon types shares its framing: ``---`` rules around a
+    ``# claunch ...`` heading and header lines, and the prompt packs an
+    opening starts with are the same text in every session of a workspace.
+    A probe on that framing finds any of those messages (claunch-5e0uv.1
+    review). The opening's own words follow the last ``---`` rule, so the
+    probe is the first two content lines after it, as written; one line
+    alone only when it is long enough to stand for the opening. '' when
+    nothing there tells it apart."""
+    lines = text.splitlines()
+    rules = [i for i, ln in enumerate(lines) if ln.strip() == "---"]
+    tail = lines[rules[-1] + 1:] if rules else lines
+    content = [
+        ln.strip() for ln in tail
+        if ln.strip()
+        and any(ch.isalnum() for ch in ln)
+        and not ln.strip().startswith(("#", "[claunch"))
+    ]
+    if not content:
+        return ""
+    if len(content) == 1 or len(content[0]) >= OPENING_PROBE_CHARS:
+        first = content[0][:OPENING_PROBE_CHARS]
+        return re.escape(first) if len(first) >= OPENING_PROBE_MIN_CHARS else ""
+    return (re.escape(content[0]) + r"\s+"
+            + re.escape(content[1][:OPENING_PROBE_CHARS]))
+
+
+def opening_in_conversation(sdef, text: str) -> Optional[bool]:
+    """Whether ``text`` was said to the agent in ``sdef``'s conversation.
+
+    True when a user message holds its probe (:func:`_probe`), False when
+    the conversation is readable and none does, None when there is nothing
+    to tell by: no conversation to read (the harness keeps none, or it is
+    not found), or nothing in the opening that tells it apart.
+    """
+    from . import transcript_view
+
+    probe = _probe(text)
+    if not probe:
+        return None
+    hits = transcript_view.search(
+        sdef.name, sdef, query=probe, regex=True, ignore_case=False, limit=1,
+        roles=("user",), prose_only=True,
+    )
+    if hits.get("source") is None:
+        return None
+    return bool(hits.get("matches"))
+
+
+def _hand_over_owed(session, found: dict) -> None:
+    """Type an owed opening in, with the images it carried."""
+    from . import opening_images
+
+    name = session.sdef.name
+    names = found.get("image_names")
+    if names is None:
+        names = opening_images.claimed(name) if found.get("images") else []
+    images, gone = [], []
+    for image in names:
+        path = opening_images.claimed_path(name, image)
+        if path is None:
+            gone.append(image)
+        else:
+            images.append(opening_images.Image(path,
+                                               opening_images.media_type(image)))
+    text = found["text"]
+    if gone:
+        text += ("\n\nThese opening images are no longer on this machine and "
+                 "were not pasted: " + ", ".join(gone))
+    if not images:
+        open_with(session, text)
+        return
+    from . import api as api_mod
+
+    step, factory = api_mod._opening_image_step(session, images, text)
+    open_with(session, factory, before=step)
+
+
+def _noting_attempt(name: str, before=None):
+    """The pre-paste step for an opening: it notes on the record that a
+    paste began (:func:`session_opening.mark_attempted`, claunch-5e0uv.1),
+    then runs ``before`` (an opening's images). :meth:`Session._deliver`
+    runs it once the terminal is ready and the composer clear, right ahead
+    of the paste; a delivery that never got that far leaves no note."""
+    async def step() -> None:
+        session_opening.mark_attempted(name)
+        if before is not None:
+            await before()
+    return step
 
 
 async def _deliver_until_it_lands(session, block, *, before=None) -> None:
@@ -1839,9 +1994,9 @@ async def _deliver_until_it_lands(session, block, *, before=None) -> None:
             if ((session.exited or getattr(session, "kill_requested", False))
                     and not getattr(session, "held_at", None)):
                 return
-            kw = {"before": before} if before is not None else {}
             with delivery_wake("notice"), opening_delivery():
-                delivered = await session.deliver(block, **kw)
+                delivered = await session.deliver(
+                    block, before=_noting_attempt(name, before))
             if delivered:
                 session_opening.mark_landed(name)
                 return

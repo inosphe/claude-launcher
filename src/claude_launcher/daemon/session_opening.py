@@ -29,8 +29,10 @@ opening that had to be typed in is marked *owed* when the typing starts
 (:func:`mark_owed`) and cleared once a delivery is confirmed
 (:func:`mark_landed`). A record that is still owed when the session comes
 back up (a pause before the opening landed, claunch-5e0uv) is handed over
-then, once (``onboard.deliver_owed_opening``). A record written before the
-mark existed is never owed.
+then, once (``onboard.deliver_owed_opening``). A paste of it that began is
+noted too (:func:`mark_attempted`): a delivery cut off after that may have
+landed, and the resume looks in the conversation before typing it again. A
+record written before the mark existed is never owed.
 """
 
 from __future__ import annotations
@@ -139,6 +141,7 @@ def _set_owed(name: str, owed: bool) -> bool:
             raw["owed"] = True
         else:
             raw.pop("owed", None)
+            raw.pop("attempted", None)
             raw["landed_at"] = _now()
         path = _path(name)
         with atomic.scratch(path) as tmp:
@@ -167,13 +170,45 @@ def mark_landed(name: str) -> bool:
         return False
 
 
+def mark_attempted(name: str) -> bool:
+    """Note that a paste of ``name``'s owed opening began.
+
+    Set the moment the text is handed to the paste (claunch-5e0uv.1). A
+    delivery cut off after that point may have been submitted -- the Enter
+    is a write of its own and can go in before the program goes down -- so a
+    resume must not take the owed mark alone as proof that the agent never
+    got it (``onboard.deliver_owed_opening`` looks in the conversation
+    first). A delivery cut off before it wrote nothing, and the mark stays
+    unset. False when there is no owed record to note it on."""
+    try:
+        with _lock:
+            raw = _read_raw(name)
+            if raw is None or not raw.get("owed") or raw.get("attempted"):
+                return False
+            raw["attempted"] = True
+            path = _path(name)
+            with atomic.scratch(path) as tmp:
+                tmp.write_text(json.dumps(raw, ensure_ascii=False),
+                               encoding="utf-8")
+                atomic.replace(tmp, path)
+        return True
+    except OSError:
+        log.warning("could not mark the opening of %r attempted", name,
+                    exc_info=True)
+        return False
+
+
 def owed(name: str) -> Optional[dict]:
     """``name``'s recorded opening (as :func:`read`) while it is marked owed,
-    else None."""
+    else None. ``attempted`` says whether a paste of it began
+    (:func:`mark_attempted`)."""
     raw = _read_raw(name)
     if raw is None or not raw.get("owed"):
         return None
-    return read(name)
+    found = read(name)
+    if found is not None:
+        found["attempted"] = bool(raw.get("attempted"))
+    return found
 
 
 def read(name: str) -> Optional[dict]:
