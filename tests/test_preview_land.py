@@ -880,6 +880,11 @@ def test_a_runners_finish_step_names_the_landing_tree_beside_its_done_file(
     # The runner's own path: ``acquire`` takes the window's spec out of the
     # environment, and the gate's ``run_then`` hands the done file to the step.
     ct = pl._load_merge_ready()._load_changed_tests()
+    # State this test sets is the test's own: other tests in the process read the
+    # module-level runner state and the gate's step list.
+    monkeypatch.setattr(ct.test_window, "_runner_state", {})
+    monkeypatch.setattr(ct, "_THEN", [])
+    monkeypatch.setattr(ct, "_HANDED_TO_RUNNER", [])
     monkeypatch.setenv(ct.test_window.WINDOW_DEFER_RUNNER_ENV, json.dumps(
         {"grant_id": "g", "cls": "targeted", "done": str(done)}))
     assert ct.test_window._runner_grant() is not None
@@ -889,9 +894,7 @@ def test_a_runners_finish_step_names_the_landing_tree_beside_its_done_file(
 
     def measure(wt, base_tip, custom, test_mode=None, only=None, prepared=False, then=None):
         seen.append(git(wt, "rev-parse", "HEAD^{tree}"))
-        ct._THEN.clear()
         ct._THEN.append(then)
-        ct._HANDED_TO_RUNNER.clear()
         return ct.run_then(code)
     monkeypatch.setattr(pl, "_measure", measure)
     _one(pl, repo, tmp_path / "scratch")
