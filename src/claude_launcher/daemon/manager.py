@@ -52,6 +52,7 @@ from .harness import SessionDef
 from .screen import BACKGROUND_RENDER_BUDGET, RenderBudget
 from .session import (
     STATUS_BUSY, DeadSession, Session, _utcnow, delivery_wake, lost_output_note,
+    unlaunched,
 )
 
 #: Either a live session or the record left behind by one that ended.
@@ -899,6 +900,7 @@ class SessionManager:
         session.wake_on_message = self.wake_async
         session.queue_on_message = self.queue_message
         session.message_restore_pending = self.message_restore_pending
+        session.staged_by = asyncio.current_task()
         self._sessions[name] = session
         return session
 
@@ -2771,6 +2773,8 @@ class SessionManager:
         where every caller gets it, instead of at each route.
         """
         session = self.get(name)
+        if not session.exited and unlaunched(session):
+            return self._end_unlaunched(session, by=by)
         if not session.exited:
             actors.note(session, by)
             self._asked_to_end(session)
@@ -2779,6 +2783,31 @@ class SessionManager:
                                **_known(by=by))
             self.persist()
         return session
+
+    def _end_unlaunched(self, session: Session, *, by: Optional[dict]) -> DeadSession:
+        """Kill of a staged record whose program never started and never
+        will (:func:`session.unlaunched`): there is nothing to signal, so the
+        ending is filed directly -- an exited record, which respawn and
+        remove reach, with the exit hooks an ending runs (claunch-l4vl0.2).
+        Before this, kill noted the asker and left the record ``starting``
+        for good: respawn and DELETE refused it as still running."""
+        actors.note(session, by)
+        dead = self._retire(session.sdef, {
+            "created_at": session.created_at,
+            "last_visited_at": getattr(session, "last_visited_at", None),
+            "last_input_at": getattr(session, "last_input_at", None),
+            "exited_at": _now_iso(),
+            "ended_by": getattr(session, "ended_by", None),
+        })
+        # The hooks below are this ending's sweep; the boot's is not owed.
+        if dead in self._retired_for_sweep:
+            self._retired_for_sweep.remove(dead)
+        self.note_state(dead)
+        self.events.record(dead, "kill", "시작되지 않은 세션 종료 요청",
+                           **_known(by=by))
+        self.persist()
+        self._run_exit_hooks(dead)
+        return dead
 
     def pause(self, name: str, *, force: bool = False,
               by: Optional[dict] = None) -> AnySession:
