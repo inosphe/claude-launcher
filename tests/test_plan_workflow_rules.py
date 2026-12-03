@@ -219,3 +219,39 @@ def test_coordinator_carries_the_writing_criteria_itself():
         assert word in text, word
     worker = _stance_text()
     assert "5개 이하" in worker
+
+
+#: claunch-sq0g4.5: the worker rule and the coordinator rule carry the same judgment
+#: criteria (classification basis, the three conditions, the detail order, what a judgment
+#: item can be answered with, the item count). The coordinator definition does not include
+#: improv-worker-v2, so the block is written in both and the two copies are compared with
+#: each other; no sentence of it is retyped here (test-policy #no-prose-asserts).
+SHARED_CRITERIA_BULLETS = 5
+
+
+def _bullets(text):
+    out, current = [], None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("· "):
+            current = [stripped]
+            out.append(current)
+        elif current is not None and stripped and not stripped.endswith(":"):
+            current.append(stripped)
+        else:
+            current = None
+    return [" ".join(" ".join(b).split()) for b in out]
+
+
+def test_worker_and_coordinator_carry_the_same_judgment_criteria_block():
+    import difflib
+
+    worker = _bullets(_stance_text())
+    coordinator = _bullets(_coordinator()["rules"]["coordinator-plan"]["text"])
+    match = difflib.SequenceMatcher(None, worker, coordinator, autojunk=False).find_longest_match(
+        0, len(worker), 0, len(coordinator)
+    )
+    assert match.size >= SHARED_CRITERIA_BULLETS, (
+        "the criteria block differs between improv-worker-v2 plan-stance and "
+        f"improv-coordinator-v2 coordinator-plan: shared run is {match.size} bullet(s)"
+    )
