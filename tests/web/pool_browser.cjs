@@ -37,7 +37,12 @@
         names at 1280 and 600 px (claunch-i5bqz.24);
     10. a number box holding text that is no number ("1e") is refused with the
         field named, in the settings card and in the policy form, and nothing is
-        sent (claunch-i5bqz.17). */
+        sent (claunch-i5bqz.17);
+    13. a lease shows what it is doing (pytest progress, command, process) and
+        its log, which reads on from its end while the lease runs; a worker's
+        own log opens from its row; a lease that ends keeps its open panel with
+        the worker's last line, and a finished lease's log opens from the
+        finished list (claunch-i5bqz.26.1). */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -77,7 +82,9 @@ const registry = {
   ],
   leases: [
     { lease_id: "l-1", worker_id: "w-a1", state: "active", phase: "testing", issued_at: iso(95),
-      last_progress_at: iso(7200),
+      last_progress_at: iso(7200), last_output_at: iso(4), proc_alive: true, activity_at: iso(2),
+      activity: { phase_age: 60, command: "python -m pytest -q tests/test_pool.py", pid: 4242,
+        pytest: { percent: 40, total: 300 } },
       job: { kind: "sweep", workspace: "claunch", commit: "abcdef0123456789", origin: { session: "s9" } } },
   ],
   // A job no worker took yet (claunch-i5bqz.22): the "run here" path.
@@ -140,6 +147,18 @@ const registry = {
   ],
 };
 registry.dispatchAll = registry.dispatch.slots.slice();
+// The logs the daemon holds (claunch-i5bqz.26.1): a lease's phases and a worker's own.
+const logs = {
+  lease: { "l-1": { setup: "$ uv sync\nResolved 12 packages\n", testing: "collected 300 items\n....  [ 40%]\n" } },
+  worker: { "w-a1": "claunch.worker INFO registered with home-daemon\n" },
+};
+const LOG_PHASES = ["fetching", "checkout", "setup", "testing", "reporting"];
+const chunkOf = (text, offset) => {
+  const buf = Buffer.from(text || "");
+  const end = buf.length;
+  const start = offset === null ? 0 : Math.min(offset, end);
+  return { text: buf.subarray(start, end).toString(), start, end, size: end, dropped: 0 };
+};
 const windowState = { holders: [] };
 const calls = [];
 let rerunHold = null; // {promise, release}: the next rerun answer waits for release()
@@ -175,6 +194,25 @@ const server = http.createServer((req, res) => {
     if (p === "/api/pool/leases") return send({ jobs: registry.waiting, leases: registry.leases });
     if (p === "/api/pool/baselines") return send({ baselines: registry.baselines });
     if (p === "/api/pool/dispatch") return send(registry.dispatch);
+    if ((m = p.match(/^\/api\/pool\/leases\/([^/]+)\/log$/)) && req.method === "GET") {
+      const lid = decodeURIComponent(m[1]);
+      const lease = registry.leases.find((x) => x.lease_id === lid) || {};
+      const own = logs.lease[lid] || {};
+      const phase = url.searchParams.get("phase");
+      const offset = url.searchParams.has("offset") ? Number(url.searchParams.get("offset")) : null;
+      calls.push(["lease-log", lid, phase, offset]);
+      const phases = LOG_PHASES.filter((x) => x in own).map((x) => ({ phase: x, size: Buffer.byteLength(own[x]), dropped: 0 }));
+      const out = { lease_id: lid, state: lease.state, phase: lease.phase, phases };
+      if (phase) out.chunk = { phase, ...chunkOf(own[phase], offset) };
+      else out.tails = phases.map((x) => ({ phase: x.phase, ...chunkOf(own[x.phase], null) }));
+      return send(out);
+    }
+    if ((m = p.match(/^\/api\/pool\/workers\/([^/]+)\/log$/)) && req.method === "GET") {
+      const wid = decodeURIComponent(m[1]);
+      const offset = url.searchParams.has("offset") ? Number(url.searchParams.get("offset")) : null;
+      calls.push(["worker-log", wid, offset]);
+      return send({ worker_id: wid, chunk: chunkOf(logs.worker[wid], offset) });
+    }
     if ((m = p.match(/^\/api\/pool\/baselines\/([^/]+)\/([^/]+)\/rerun$/)) && req.method === "POST") {
       calls.push(["rerun", decodeURIComponent(m[1]), decodeURIComponent(m[2])]);
       const b = registry.baselines.find((x) => x.workspace === decodeURIComponent(m[1]) && x.platform === decodeURIComponent(m[2]));
@@ -272,6 +310,87 @@ const server = http.createServer((req, res) => {
     const lease = await page.locator(".window-pool .pool-lease").innerText();
     assert.ok(lease.includes("s9") && lease.includes("abcdef01") && lease.includes("lin-wsl"),
       "the lease names its requester, short SHA and worker");
+
+    /* 13. what the lease is doing, and the logs while they run (claunch-i5bqz.26.1) */
+    assert.ok(lease.includes(await T("pool.lease.activity.pytest-total", { percent: 40, total: 300 })),
+      "the lease shows pytest's progress from the worker's activity");
+    assert.ok(lease.includes("python -m pytest -q tests/test_pool.py"), "and the command it runs");
+    assert.ok(lease.includes(await T("pool.lease.activity.pid", { pid: 4242 })), "and its process");
+    const leasePanel = '[data-pool-log-panel="lease:l-1"] .pool-log-text';
+    const panelHas = (sel, text) => page.waitForFunction(([s, t]) => {
+      const n = document.querySelector(s);
+      return !!n && n.textContent.includes(t);
+    }, [sel, text]);
+    // After refresh() the page is settled (refreshWindow awaits the log reads,
+    // then renders), so what a refresh should show is asserted without a wait:
+    // a wait that never ends is a timeout, and a timeout is skipped, not failed
+    // (test_web_topology.timeout_skip).
+    const shows = async (sel, text, why) => {
+      const n = page.locator(sel);
+      assert.equal(await n.count(), 1, `${why}: ${sel} is on the page`);
+      assert.ok((await n.textContent()).includes(text), `${why}: ${sel} shows ${JSON.stringify(text)}`);
+    };
+    const button = async (sel, why) => {
+      assert.equal(await page.locator(sel).count(), 1, `${why}: ${sel} is on the page`);
+      return page.locator(sel);
+    };
+    await (await button('.window-pool .pool-lease [data-pool-log="lease:l-1"]', "a running lease has a log button")).click();
+    await panelHas(leasePanel, "[ 40%]");
+    assert.equal(await page.locator('[data-pool-log-panel="lease:l-1"] [data-pool-log-phase]').count(), 2,
+      "the panel offers the phases that have output");
+    logs.lease["l-1"].testing += "....  [ 80%]\n";
+    await refresh();
+    await shows(leasePanel, "[ 80%]", "the open log of a running lease reads on at each poll");
+    const followed = await page.locator(leasePanel).textContent();
+    assert.equal(followed.split("[ 40%]").length - 1, 1, "the log reads on from its end, not again from the start");
+    assert.ok(calls.some((c) => c[0] === "lease-log" && c[2] === "testing" && c[3] > 0),
+      "a running lease's log is read on from an offset");
+    await (await button('[data-pool-log-panel="lease:l-1"] [data-pool-log-phase="setup"]', "the panel has a tab for the setup phase")).click();
+    await panelHas(leasePanel, "Resolved 12 packages");
+    assert.equal(await row("w-a1").locator('[data-pool-log="worker:w-a1"]').count(), 1, "a worker has a log button");
+    await row("w-a1").locator('[data-pool-log="worker:w-a1"]').click();
+    await panelHas('[data-pool-log-panel="worker:w-a1"] .pool-log-text', "registered with home-daemon");
+    logs.worker["w-a1"] += "claunch.worker WARNING heartbeat failed\n";
+    await refresh();
+    await shows('[data-pool-log-panel="worker:w-a1"] .pool-log-text', "heartbeat failed",
+      "an online worker's open log reads on at each poll");
+    await row("w-a1").locator('[data-pool-log="worker:w-a1"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-pool-log-panel="worker:w-a1"]'));
+    // A lease ends while its log is open: the panel stays, with what the
+    // worker sent last, until a person closes it.
+    registry.leases.push({ lease_id: "l-9", worker_id: "w-a1", state: "active", phase: "testing",
+      issued_at: iso(300), last_progress_at: iso(3),
+      job: { kind: "targeted", workspace: "claunch", commit: "9999999999999999", origin: { session: "s5" } } });
+    logs.lease["l-9"] = { testing: "collected 2 items\n.  [ 50%]\n" };
+    await refresh();
+    await (await button('.window-pool .pool-lease [data-pool-log="lease:l-9"]', "the new lease has a log button")).click();
+    const endPanel = '[data-pool-log-panel="lease:l-9"] .pool-log-text';
+    await panelHas(endPanel, "[ 50%]");
+    logs.lease["l-9"].testing += "F  [100%]\nFAILED tests/test_x.py::test_y - AssertionError\n";
+    logs.lease["l-9"].reporting = "[outcome failed, 1 failure]\n";
+    Object.assign(registry.leases.find((x) => x.lease_id === "l-9"),
+      { state: "done", phase: "reporting", ended_at: iso(1) });
+    await refresh();
+    assert.equal(await page.locator('.window-pool .pool-ended[data-lease="l-9"] [data-pool-log-panel="lease:l-9"]').count(), 1,
+      "a lease that ended keeps its open log panel, now in the finished list");
+    await shows(endPanel, "[outcome failed, 1 failure]", "the poll after the lease ended reads what its worker sent last");
+    await refresh();
+    await shows(endPanel, "[outcome failed, 1 failure]", "and the panel still shows it after another poll");
+    await (await button('[data-pool-log-panel="lease:l-9"] [data-pool-log-phase="testing"]', "the finished lease's panel keeps its phase tabs")).click();
+    await panelHas(endPanel, "FAILED tests/test_x.py::test_y");
+    await page.locator('.window-pool .pool-ended[data-lease="l-9"] [data-pool-log="lease:l-9"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-pool-log-panel="lease:l-9"]'));
+    // A lease that ended before the page opened its log: opened from its row.
+    registry.leases.push({ lease_id: "l-0", worker_id: "w-a2", state: "expired", phase: "setup",
+      issued_at: iso(5000), ended_at: iso(4000), end_reason: "no heartbeat",
+      job: { kind: "sweep", workspace: "claunch", commit: "0000000011111111", origin: { session: "s4" } } });
+    logs.lease["l-0"] = { setup: "$ uv sync\nerror: network unreachable\n" };
+    await refresh();
+    assert.ok((await page.locator(".window-pool").innerText()).includes(await T("pool.leases.ended.note", { n: 10 })),
+      "the finished list says how many it shows and where older logs are read");
+    await (await button('.window-pool .pool-ended[data-lease="l-0"] [data-pool-log="lease:l-0"]',
+      "a lease that ended before the page opened its log has a log button in the finished list")).click();
+    await panelHas('[data-pool-log-panel="lease:l-0"] .pool-log-text', "network unreachable");
 
     /* 2. no remote edit */
     assert.equal(await row("w-a2").locator('[data-pool-action="edit"]').count(), 0,
@@ -551,7 +670,7 @@ const server = http.createServer((req, res) => {
         return range.getBoundingClientRect();
       };
       const hits = [];
-      for (const row of document.querySelectorAll(".window-pool .pool-lease, .window-pool .pool-waiting")) {
+      for (const row of document.querySelectorAll(".window-pool .pool-lease, .window-pool .pool-waiting, .window-pool .pool-ended")) {
         const bodies = [...row.querySelectorAll(":scope > span:not(.pool-lease-actions)")].map(textRect);
         for (const button of row.querySelectorAll(".pool-lease-actions button")) {
           const b = button.getBoundingClientRect();
@@ -567,7 +686,7 @@ const server = http.createServer((req, res) => {
     for (const width of [1280, 600]) {
       await page.setViewportSize({ width, height: 900 });
       assert.deepEqual(await buttonsOverBody(), [],
-        `at ${width} px no lease or queued-job button lies over the row's text`);
+        `at ${width} px no lease, finished-lease or queued-job button lies over the row's text`);
     }
     await page.setViewportSize({ width: 1280, height: 900 });
     const leaseRow = page.locator(".window-pool .pool-lease").first();

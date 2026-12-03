@@ -677,12 +677,38 @@ def _cmd_pool_leases(args) -> int:
               f"asked by {origin.get('session') or origin.get('requester') or origin.get('owner') or '-':<12} "
               f"issued {_iso_age(lease.get('issued_at'))} ago, "
               f"last progress {_iso_age(last)} ago")
+        doing = _lease_activity(lease)
+        if doing:
+            print(f"      {doing}")
     for job in jobs:
         origin = job.get("origin") or {}
         print(f"  waiting  {job.get('job_id')}  {job.get('kind') or '?':<8} "
               f"{job.get('workspace') or '?':<12} {str(job.get('commit') or '')[:8] or '?':<8} "
               f"asked by {origin.get('session') or origin.get('requester') or origin.get('owner') or '-'}")
     return 0
+
+
+def _lease_activity(lease: dict) -> str:
+    """What the lease is doing inside its phase (claunch-i5bqz.26.1): the
+    worker's ``activity`` and the .23 facts, one line; "" when it says none."""
+    act = lease.get("activity") or {}
+    parts = []
+    if isinstance(act.get("phase_age"), (int, float)):
+        parts.append(f"{act['phase_age']:.0f}s in {lease.get('phase') or 'phase'}")
+    py = act.get("pytest") or {}
+    if "percent" in py:
+        parts.append(f"pytest {py['percent']}%" + (f" of {py['total']}" if "total" in py else ""))
+    elif "total" in py:
+        parts.append(f"pytest collected {py['total']}")
+    if act.get("pid"):
+        parts.append(f"pid {act['pid']}")
+    if lease.get("last_output_at"):
+        parts.append(f"last output {_iso_age(lease['last_output_at'])} ago")
+    if lease.get("proc_alive") is False:
+        parts.append("process ended")
+    if act.get("command"):
+        parts.append(f"$ {act['command']}")
+    return ", ".join(parts)
 
 
 def _cmd_pool_stop(args) -> int:

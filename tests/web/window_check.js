@@ -123,6 +123,8 @@ let poolDraft = {};
 let poolMessage = "";
 let poolSetting = { loaded: true, error: "" };
 async function refreshWindowPool() {}
+let poolLogs = {};
+function poolLogsStick() {}
 function windowPoolSection() { return el("section", "window-pool"); }
 function sweepBatchSettingCard() { return el("section", "sweep-batch-settings"); }
 async function api(url, opts) {

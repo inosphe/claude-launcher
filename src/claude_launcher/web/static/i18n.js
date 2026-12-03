@@ -1560,6 +1560,18 @@
       en: "No lease is running.",
       ko: "실행 중인 lease가 없습니다.",
     },
+    "pool.leases.ended.title": {
+      en: "Finished leases",
+      ko: "끝난 lease",
+    },
+    "pool.leases.ended.note": {
+      en: "The latest {n} finished leases. Older logs, within the retention limit, are read with the CLI: claunch window pool log <lease>",
+      ko: "최근 끝난 lease {n}건입니다. 그보다 오래된 로그는 보존 한도 안에서 CLI로 읽습니다: claunch window pool log <lease>",
+    },
+    "pool.leases.ended.at": {
+      en: "ended {age} ago",
+      ko: "{age} 전 종료",
+    },
     "pool.leases.waiting": {
       en: "{n} job(s) waiting for a worker",
       ko: "worker를 기다리는 작업 {n}건",
@@ -1587,6 +1599,62 @@
     "pool.lease.reject": {
       en: "Reject",
       ko: "거부",
+    },
+    "pool.lease.activity.age": {
+      en: "{age} in this phase",
+      ko: "이 단계 {age}째",
+    },
+    "pool.lease.activity.pid": {
+      en: "pid {pid}",
+      ko: "pid {pid}",
+    },
+    "pool.lease.activity.pytest": {
+      en: "pytest {percent}%",
+      ko: "pytest {percent}%",
+    },
+    "pool.lease.activity.pytest-total": {
+      en: "pytest {percent}% of {total}",
+      ko: "pytest {total}건 중 {percent}%",
+    },
+    "pool.lease.activity.collected": {
+      en: "pytest collected {total}",
+      ko: "pytest {total}건 수집",
+    },
+    "pool.lease.activity.idle": {
+      en: "last output {age} ago",
+      ko: "마지막 출력 {age} 전",
+    },
+    "pool.lease.activity.exited": {
+      en: "process ended",
+      ko: "프로세스 종료됨",
+    },
+    "pool.log.show": {
+      en: "Log",
+      ko: "로그",
+    },
+    "pool.log.hide": {
+      en: "Hide log",
+      ko: "로그 닫기",
+    },
+    "pool.log.loading": {
+      en: "Reading the log…",
+      ko: "로그를 읽는 중…",
+    },
+    "pool.log.empty": {
+      en: "No output yet.",
+      ko: "아직 출력이 없습니다.",
+    },
+    "pool.log.following": {
+      en: "following: {size} bytes",
+      ko: "이어 읽는 중: {size}바이트",
+    },
+    "pool.log.ended": {
+      en: "{size} bytes",
+      ko: "{size}바이트",
+    },
+    "pool.log.dropped": {
+      en: "[{n} bytes not kept]",
+      ko: "[{n}바이트 보관되지 않음]",
     },
     "pool.lease.confirm.return": {
       en: "Return this lease? The job goes back to the window queue and this worker is not offered it again. The worker stops at its next report.",
