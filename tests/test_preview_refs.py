@@ -317,7 +317,9 @@ def test_http_a_plan_is_readable_and_cleanup_is_the_persons(repo):
     plan, missing, refused, applied = asyncio.run(run())
     assert [r["ref"] for r in plan["candidates"]] == [ref]
     assert plan["counts"] == {"before": 1, "candidates": 1, "kept": 0}
-    assert missing == 400          # --older-than has no default
+    # the 14-day default is the CLI's, not the daemon's: the API refuses an
+    # age it is not given, so no caller inherits an implicit horizon
+    assert missing == 400
     assert refused == 403          # a session may not delete preview refs
     assert applied["deleted"] == [ref]
 

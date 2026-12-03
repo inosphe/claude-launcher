@@ -18,9 +18,13 @@ contract:
 * **Age is the commit's age.** A ref carries no timestamp of its own; all
   1,866 of this machine's preview refs are plain commits (no annotated
   tags), so ``%(committerdate:unix)`` is the commit's time.
-* **``--older-than`` has no default.** 1,866 rows make a missing argument
-  the equivalent of a bulk plan; ``claunch worktree prune``'s
-  ``--older-than 7`` is not the rule here.
+* **The CLI's ``--older-than`` defaults to 14 days; the daemon's does not.**
+  A person typing ``claunch window refs --preview`` without an age gets the
+  14-day plan and sees the number it used (2026-12-03, th-e35274: a
+  forgotten flag should plan, not read as "nothing happened"). The route
+  itself refuses a missing ``older_than``, so no caller inherits an
+  implicit horizon. ``claunch worktree prune``'s ``--older-than 7`` is not
+  the rule here.
 * **Nothing outside the preview namespace is ever read or deleted.** The
   automatic sweep is not a delivery path either: ``pool_scheduler``'s
   module docstring promises ``Nothing outside refs/claunch/pool/ and the
@@ -240,10 +244,12 @@ def plan(top: str, *, older_than_days: float, now: float,
          checkouts: Optional[Sequence[Dict[str, str]]] = None) -> Dict[str, Any]:
     """What ``--apply`` would delete, and why the rest stays. Never writes.
 
-    ``older_than_days`` has no default -- the caller must name it. A row
-    whose commit time cannot be read is kept: not knowing how old it is is
-    not knowing it is old. ``sessions`` are ``{cwd, category}`` records and
-    ``runs`` are leader views; :func:`apply` passes what the daemon holds.
+    ``older_than_days`` has no default *here*: the CLI fills in 14 days, the
+    route refuses a request without one, so no daemon-side caller inherits
+    an implicit horizon. A row whose commit time cannot be read is kept:
+    not knowing how old it is is not knowing it is old. ``sessions`` are
+    ``{cwd, category}`` records and ``runs`` are leader views;
+    :func:`apply` passes what the daemon holds.
     """
     rows = list_previews(top)
     checkouts = list(worktrees(top)) if checkouts is None else list(checkouts)
