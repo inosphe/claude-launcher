@@ -1998,18 +1998,26 @@ def test_reads_of_an_existing_board_run_without_the_board_lock(repo):
     board = _board(br, repo)
 
     async def run():
-        lock = board._locks.setdefault(str(repo), asyncio.Lock())
-        await lock.acquire()
+        lock = board._locks.setdefault(str(repo), threading.Lock())
+        lock.acquire()
+        rows = await asyncio.wait_for(board.issues(repo), timeout=1)
+        assert [r["id"] for r in rows] == ["a"]
+        # The write queues behind this held lock. It is SHIELDED from the
+        # timeout on purpose: a cancelled waiter cannot give the lock back
+        # until the acquire it is queued in finishes, and only this
+        # `release()` lets that happen -- awaiting a cancelled waiter while
+        # still holding the lock is a deadlock (measured: this exact
+        # ordering hung the module). Cancellation of a board-lock waiter is
+        # `test_a_cancelled_board_lock_waiter_does_not_keep_the_lock`'s
+        # subject, not this one's.
         try:
-            rows = await asyncio.wait_for(board.issues(repo), timeout=1)
-            assert [r["id"] for r in rows] == ["a"]
+            waiter = asyncio.ensure_future(
+                board.br(repo, ["create", "b"], actor="s1"))
             with pytest.raises(asyncio.TimeoutError):
-                await asyncio.wait_for(
-                    board.br(repo, ["create", "b"], actor="s1"), timeout=0.2
-                )
+                await asyncio.wait_for(asyncio.shield(waiter), timeout=0.2)
         finally:
             lock.release()
-        await board.br(repo, ["create", "b"], actor="s1")
+        await asyncio.wait_for(waiter, 10.0)
         assert sum(1 for c in br.calls if "create" in c) == 1
         assert any(i["title"] == "b" for i in br.issues.values())
 
@@ -5427,6 +5435,148 @@ def test_the_fleet_view_does_not_wait_for_the_edges(tmp_path, monkeypatch):
     assert entry["deps"] == [{"from": "claunch-1", "to": "claunch-2",
                               "type": "parent-child"}]
     assert elapsed < 2.0, f"the fleet view waited {elapsed:.1f}s for edges"
+
+
+# --------------------------------------------------------------------------- #
+# the board lock is not tied to one loop either (claunch-iwx08)
+# --------------------------------------------------------------------------- #
+def test_a_count_from_a_second_loop_does_not_meet_a_loop_bound_lock(repo):
+    """``/api/beads/stream`` answers 500 because ``count`` reaches the board
+    lock, and that lock is cached per root for the daemon's life. An
+    ``asyncio.Lock`` binds to the loop of its first ``acquire``; the
+    shared-reads builder runs its handler on a loop of its own, so whichever
+    loop takes it first makes every later call from the other one raise
+    ``RuntimeError: ... is bound to a different event loop``.
+
+    This is the same mechanism ``test_the_policy_lock_can_be_taken_from_a_second_loop``
+    pinned for ``_policy_locks`` (claunch-zsw76), on the lock that was left
+    behind: one class, one loop-crossing, two primitives, and only one of
+    them was fixed.
+
+    ``count`` is the argv that finds it: ``_reads_only`` answers False for
+    it, so it takes the lock even though the board exists.
+
+    The ORDER is what makes it fail, and it is not the obvious order. An
+    ``asyncio.Lock`` binds itself only when a loop actually QUEUES on a
+    held lock; an uncontended ``acquire`` -- even from a second loop --
+    returns before it ever asks which loop it is on. So the builder's first
+    read binds nothing. The main loop has to be IN a read that holds the
+    lock when the builder's read arrives and queues; that queue is what
+    records the builder's loop, and every later main-loop read dies:
+
+        RuntimeError: <asyncio.lock ... [unlocked, waiters:1]> is bound to
+        a different event loop
+
+    ``[unlocked, waiters:1]`` is the live daemon's own repr: the main loop
+    queued behind an acquire on the builder's loop. This test reproduces
+    that repr, not just the exception type.
+    """
+    main_holds = threading.Event()
+    release_main = threading.Event()
+    results: dict = {}
+    calls: list = []
+
+    async def fake_run(argv, cwd):
+        calls.append(list(argv))
+        # The main loop's first read holds the board lock until this test
+        # lets go -- precisely the window the builder's read arrives in.
+        if len(calls) == 1:
+            main_holds.set()
+            await asyncio.to_thread(release_main.wait, 10.0)
+        return 0, json.dumps({"count": 1, "schema_version": 1}), ""
+
+    board = beads_mod.Board(fake_run, root_for=lambda cwd: repo if cwd else None)
+
+    def other_loop():
+        async def go():
+            results["builder"] = await board.br(repo, ["count", "--json"])
+        try:
+            asyncio.run(go())
+        except BaseException as exc:  # noqa: BLE001 -- asserted below
+            results["builder_error"] = exc
+
+    async def run():
+        first = asyncio.ensure_future(board.br(repo, ["count", "--json"]))
+        assert await asyncio.to_thread(main_holds.wait, 10.0), (
+            "the main loop never got into its first read")
+        thread = threading.Thread(target=other_loop, name="builder-loop",
+                                  daemon=True)
+        thread.start()
+        # The builder's read queues on the lock this loop holds: that is the
+        # moment the lock records the builder's loop. The loop below stays
+        # as the builder's, so every later read from the main loop raises.
+        await asyncio.sleep(0.2)
+        release_main.set()
+        results["main_first"] = await first
+        try:
+            results["main_second"] = await asyncio.wait_for(
+                board.br(repo, ["count", "--json"]), 3.0)
+        except BaseException as exc:  # noqa: BLE001 -- asserted below
+            results["main_second"] = exc
+
+    asyncio.run(run())
+    assert results["main_first"] == {"count": 1, "schema_version": 1}
+    assert results["main_second"] == {"count": 1, "schema_version": 1}, (
+        "a later read from the main loop met a board lock bound to the "
+        f"builder's loop: {results['main_second']!r} (claunch-iwx08)")
+
+
+
+def test_a_cancelled_board_lock_waiter_does_not_keep_the_lock(repo):
+    """A caller cancelled while queued for the board lock must give it back.
+
+    ``threading.Lock`` is what lets the board lock serve two loops
+    (claunch-iwx08), but its ``acquire`` cannot be cancelled once it is in an
+    executor thread. A plain ``await asyncio.to_thread(lock.acquire)``
+    therefore leaves an orphan that takes the lock when it is released and
+    returns it to nobody -- the next caller waits for ever. Measured on this
+    code: the existing board-lock test's ``wait_for(..., 0.2)`` cancelled
+    that waiter and the whole module hung for ten minutes.
+
+    The assertion is the next caller's: it must get the lock inside a
+    second, with nobody left holding it afterwards.
+    """
+    br = FakeBr()
+    br.add(id="a")
+    board = _board(br, repo)
+    results: dict = {}
+
+    async def run():
+        lock = board._locks.setdefault(str(repo), threading.Lock())
+        holder = threading.Event()
+        step = threading.Event()
+
+        def hold():
+            lock.acquire()
+            holder.set()
+            step.wait(10.0)
+            lock.release()
+
+        thread = threading.Thread(target=hold, daemon=True)
+        thread.start()
+        assert await asyncio.to_thread(holder.wait, 10.0), "nobody took the lock"
+        # Queue a caller on the held lock, then cancel it mid-wait.
+        waiter = asyncio.ensure_future(board.br(repo, ["count", "--json"]))
+        await asyncio.sleep(0.05)
+        waiter.cancel()
+        # The holder must let go BEFORE this test waits on the waiter: the
+        # cancelled helper can only return the lock once that acquire has
+        # finished, so the two would wait on each other for ever (measured:
+        # this exact ordering hung the module for five minutes).
+        step.set()
+        await asyncio.to_thread(thread.join, 10.0)
+        try:
+            await asyncio.wait_for(waiter, 5.0)
+        except (asyncio.CancelledError, RuntimeError, asyncio.TimeoutError):
+            pass
+        # The lock the holder released must be free for this caller.
+        results["next"] = await asyncio.wait_for(
+            board.br(repo, ["count", "--json"]), 3.0)
+        results["free"] = not lock.locked()
+
+    asyncio.run(run())
+    assert results["next"] == {"count": 1, "schema_version": 1}
+    assert results["free"], "the cancelled waiter kept the board lock"
 
 
 # --------------------------------------------------------------------------- #

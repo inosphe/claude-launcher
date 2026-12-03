@@ -577,6 +577,47 @@ def _reads_only(args: Sequence[str]) -> bool:
     return False
 
 
+async def _acquire_blocking(lock: threading.Lock) -> None:
+    """Take a blocking ``lock`` without abandoning it when the caller is cancelled.
+
+    ``threading.Lock`` is what lets one board lock serve both the daemon loop
+    and the shared-reads builder's loop (claunch-iwx08) -- but a plain
+    ``await asyncio.to_thread(lock.acquire)`` leaks it. An executor thread
+    already blocked in ``acquire()`` cannot be cancelled, so a cancelled
+    caller leaves an orphan that takes the lock the moment it is released and
+    returns it to nobody. Every later caller of that board then waits for
+    ever (measured: the regression this helper exists to prevent, reported by
+    s7458 against the first cut of the fix).
+
+    ``shield`` is the whole of the difference: the executor's future keeps
+    running when the calling task is cancelled. This helper waits for that
+    acquire to finish -- a second ``shield``, repeated if the task is
+    cancelled again -- and then hands the lock back itself, so the cancelled
+    caller never keeps it and never has to.
+
+    Nothing is awaited after the acquire has succeeded. A cancellation that
+    was queued during the wait is therefore delivered at the caller's next
+    ``await``, which is inside the caller's own ``try``/``finally`` -- the
+    same ``finally`` that releases the lock on the normal path.
+    """
+    future = asyncio.get_running_loop().run_in_executor(None, lock.acquire)
+    try:
+        await asyncio.shield(future)
+    except asyncio.CancelledError:
+        # The acquire is still running (an executor thread cannot be
+        # cancelled). Let it finish, then give it back before re-raising.
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:  # noqa: BLE001 -- the future carries it
+                break
+        if not future.cancelled() and future.exception() is None:
+            lock.release()
+        raise
+
+
 class BeadsUnavailable(cli_beads.BeadsError):
     """The board cannot be reached for this session — no ``br``, no board."""
 
@@ -3269,7 +3310,15 @@ class Board:
         #: (:meth:`forget_paths`) so a change is visible on the next poll
         #: rather than after the TTL.
         self._refs: Dict[str, Tuple[float, beads_db.BoardRef]] = {}
-        self._locks: Dict[str, asyncio.Lock] = {}
+        #: Per board root, one call at a time on the path that can create or
+        #: rebuild the board (a write, ``init``, a read of a missing
+        #: database). A ``threading.Lock``, not an ``asyncio.Lock``, for the
+        #: reason :attr:`_policy_locks` gives above: this one is reached from
+        #: the daemon loop and from the shared-reads builder's own loop, and
+        #: an asyncio lock binds to the first loop that QUEUES on it
+        #: ("[unlocked, waiters:1] is bound to a different event loop" --
+        #: every ``/api/beads`` route answered 500 from it, claunch-iwx08).
+        self._locks: Dict[str, threading.Lock] = {}
         self._cache: Dict[str, Tuple[float, List[dict]]] = {}
         #: Short-lived pages for the board's incremental reader.  This is
         #: separate from ``_cache`` because a full listing is useful to the
@@ -3724,9 +3773,12 @@ class Board:
             return future.result()
 
         root = Path(ref.root)
-        lock = self._locks.setdefault(str(root), asyncio.Lock())
-        async with lock:
+        lock = self._locks.setdefault(str(root), threading.Lock())
+        await _acquire_blocking(lock)
+        try:
             result = await asyncio.to_thread(cli_beads.init_board, ref, runner)
+        finally:
+            lock.release()
         self._refs.pop(str(ref.root), None)
         self._policy_seen.pop(str(root / cli_beads.BEADS_DIR), None)
         self._declared.pop(str(ref.root), None)
@@ -3991,8 +4043,9 @@ class Board:
                 await self._ensure_declared(ref, root, backend)
             out = await self._run_planned(ref, root, args, actor, backend)
         else:
-            lock = self._locks.setdefault(key, asyncio.Lock())
-            async with lock:
+            lock = self._locks.setdefault(key, threading.Lock())
+            await _acquire_blocking(lock)
+            try:
                 # Both of these are read under the lock, not before it:
                 # creating the board is a step of its own, and two callers
                 # that each read "missing" outside the lock would both run it.
@@ -4008,6 +4061,8 @@ class Board:
                 if needs_declaration:
                     await self._ensure_declared(ref, root, backend)
                 out = await self._run_planned(ref, root, args, actor, backend)
+            finally:
+                lock.release()
         if args and not _reads_only(args):
             self.invalidate(root)
             for hook in list(self.write_hooks):
