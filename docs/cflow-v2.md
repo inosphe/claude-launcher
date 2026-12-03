@@ -5521,8 +5521,10 @@ v2 워커의 착지 요청은 기본으로 pull request를 거친다. 로컬 착
   `landing-status`로 남긴다) 게이트는 동결 tip 대신 **그 커밋이 대상 브랜치에
   있는지**를 직접 묻는다 — 리베이스·retip으로 tip이 바뀐 회차에도 답이 선다
   (gds6-zvwm.3.1 규격 3).
-  claude-launcher 체크아웃 안에서는 `claunch gate`가 그 체크아웃의
-  `tools/landed_check.py`를 실행한다(claunch-bxxji.1).
+  `claunch gate landed-check`는 체크아웃 안에서도 설치본으로 돈다 — 이 게이트는
+  cwd 저장소의 git ref·커밋만 읽는다(claunch-kst3n; 이전에는
+  체크아웃의 `tools/landed_check.py`를 실행했다, claunch-bxxji.1).
+  게이트별 디스패치 규칙은 아래 「`claunch gate` 디스패치」에 있다.
   기록의 `medium`이 `pr`이면 `--target <remote>/<base> --fetch`와 같은 질문이 된다 —
   리더가 원격 base에서 `gh pr merge`로 만든 머지는 fetch 전에는 이 저장소에 없다.
   `pr`인데 `remote`·`base`가 없으면 판정 불가(2)다. 그 밖의 매체와 기록이 없을 때는
@@ -5545,6 +5547,33 @@ v2 워커의 착지 요청은 기본으로 pull request를 거친다. 로컬 착
   워커 런의 `prs`와 리더 런의 `landing` 행에서 PR로 바로 이동한다. 상태 열은
   `prs`의 open/merged/closed를 색으로 구분한다. v1 리더의 `landing_queue:`는 PR
   필드를 싣지 않으므로 그 경우 PR 주소는 착지 요청 마커에서만 읽힌다.
+
+### `claunch gate` 디스패치: 트리의 스크립트와 설치본 (claunch-kst3n)
+
+`claunch gate <이름>`은 게이트마다 둘 중 한 쪽을 실행한다. 기준은 그 게이트의
+판정이 **트리 자신의 코드·시험·영수증을 실행해서** 나오는가다.
+
+| 실행 위치 | 게이트 | 판정 입력 |
+|---|---|---|
+| 체크아웃 안이면 그 체크아웃의 `tools/<게이트>.py`, 밖이면 판정 불가(2) | `merge-ready` | 이 저장소의 시험 계층·게이트 파일·영수증 규칙. 패키지 사본이 없다 |
+| 설치본(`claude_launcher.gates`), 체크아웃 안과 밖 모두 | `landed-check`, `abandoned-pr` | cwd 저장소의 git ref·커밋과 원격의 PR 상태 |
+| | `landing-target`, `plan-waiting` | 데몬의 세션 슬롯·트리 기록, 세션의 plan 상태 |
+| | `review-marker`, `session-idle`, `targeted-done` | 보드 코멘트, 세션 프로세스, done 파일과 pid |
+
+설치본 쪽 게이트의 입력은 어느 사본에서 읽어도 같다. 반면 게이트에 넘기는 인자는
+워크플로 정의가 정한다. v2 정의는 데몬이 기동할 때 패키지에서 읽은 최신본이고,
+브랜치의 `tools/` 스크립트는 그 브랜치가 분기한 시점의 코드다. 두 버전이 갈리면
+(예: 정의가 `targeted-done --current <파일>`을 넘기는데 브랜치는 `--current`가
+생기기 전에 분기했다) 트리의 옛 스크립트가 `unrecognized arguments`로 exit 2를
+내고, 프로브는 이를 판정 불가로 읽어 세 번 뒤 `tests-cannot-tell`로 간다
+(s7479 회차, 2026-12-02). 그래서 트리 쪽 집합(`cli_gate.TREE_GATES`)은 판정이
+트리 자신의 코드로 나오는 게이트로 한정한다. 게이트를 이 집합에 더하는 근거는
+「git을 읽는다」가 아니라 「트리의 코드·시험·영수증을 실행한다」다.
+
+한계: 설치본 쪽 게이트를 고치는 브랜치는 착지 전에는 그 수정으로 측정되지 않고,
+설치본이 master를 따라온 뒤에 반영된다. `tools/<게이트>.py` 스크립트는 저장소 자신의
+프로젝트 레이어가 직접 부르는 경로(`tests/test_gates_run_this_checkout.py`가 검사)로
+남아 있고 `claunch gate`의 설치본 쪽 게이트에는 쓰이지 않는다.
 
 ### 자식 작업의 관계: stacked / independent (claunch-yq80p.9)
 

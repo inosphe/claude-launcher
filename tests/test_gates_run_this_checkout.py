@@ -40,6 +40,14 @@ against the wrong tree and said nothing at all.
 that silent green specifically: it plants a decoy that would pass, and demands
 the gate ignore it.
 
+Scope (claunch-kst3n): this file holds the gate commands a *project-layer
+workflow names directly* (``uv run --no-sync python tools/<x>.py``) to that
+rule. It does not decide which gates ``claunch gate <name>`` runs from the
+tree: that is ``cli_gate.TREE_GATES`` (merge-ready alone), pinned in
+``tests/test_cli_gate.py``. The rest of ``claunch gate`` runs the installed
+package, because a branch cut before a new probe flag landed would otherwise
+run its old ``tools/`` script against the newer workflow definition.
+
 So the rule these pin, in one sentence: **a gate names a file inside this
 checkout, and that file puts this checkout's ``src`` in front of every
 installed copy before importing anything.** Neither PATH nor any ``.venv`` can
