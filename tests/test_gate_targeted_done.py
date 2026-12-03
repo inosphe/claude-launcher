@@ -1,6 +1,6 @@
 """``claunch gate targeted-done`` (claunch-uucld).
 
-improv-worker-v2's ``keep-continue`` closes a round without waiting for its
+improv-worker-v2's header-bar defer closes a round without waiting for its
 targeted tests; the run keeps going in the shell and the round records it in
 the ``pending_tests`` queue. This gate is that queue's watch probe: its exit
 code moves the record (finished, lost). A probe that guessed would

@@ -1361,7 +1361,7 @@ def test_land_returns_landed_held_rework():
     # pr-submitted is the fifth (claunch-ijkge): auto_merge=false stops at PR
     # submission and the person merges, so that ending needs its own outcome
     # rather than leaving the round as a merge the workflow did not do.
-    # tests-pending (claunch-uucld): keep-continue closes the round before the request
+    # tests-pending (claunch-uucld): a header-bar defer closes the round before the request
     assert set(land["returns"]) == {"landed", "held", "rework", "blocked", "pr-submitted",
                                     "tests-pending"}
     assert set(land["params"]) == {"mode", "allow"}
@@ -1423,16 +1423,15 @@ def _asked(chart, wrapper):
 
 #: The ``chooser: user`` chooses this definition keeps. The decisions listed
 #: above go through ask-user (63d53352, claunch-yq80p.8).
-#: test-continue-gate (claunch-uucld) is a button open beside the running
-#: tests loop, not a decision with a brief -- ask-user would add an ask-frame
-#: task next to the tests and hold the run in waiting_approval for as long as
-#: they run. Named exactly; no pattern or prefix match.
+#: Named exactly; no pattern or prefix match.
 #: (test-skip-gate and integration-test-skip-gate were listed here until
 #: claunch-az237.8.1 removed both: a person's skip of a running test is the
 #: window verdict from the header bar, read from the run's exit and receipt.
 #: browser-skip-gate and integration-browser-skip-gate went with
-#: claunch-rq1x6.)
-USER_CHOOSE_ALLOWED = frozenset({"test-continue-gate",
+#: claunch-rq1x6. test-continue-gate (claunch-uucld), the button beside the
+#: landing-tree measurement, went with claunch-az237.8.4: the header bar's
+#: Defer reaches that measurement now.)
+USER_CHOOSE_ALLOWED = frozenset({
                                  # the person's disposition during the 30-minute
                                  # blocked wait (claunch-az237.6)
                                  "blocked-disposition",
@@ -5563,29 +5562,23 @@ def test_a_skip_goes_from_the_choice_to_commit_without_a_test_task(tmp_path, mon
 
 
 def test_no_skip_gate_races_the_tests_loop():
-    """Static shape (claunch-dkoie): the preview measurement procedure races
-    the continue gate, and no handler waits for a skip the run can no longer
-    raise. The gate lives inside ``tests-preview`` only -- the changed_tests
-    path (``tests-direct``) has the header bar's Defer instead."""
+    """Static shape: no door races the tests loop on either measurement path.
+    A person's skip, reject and defer are the header bar's window verdict, read
+    from the run's exit and receipt -- on the changed_tests path and, since
+    claunch-az237.8.4, on the preview_land path too. ``test-continue-gate``
+    (a button, claunch-uucld) and its ``user-continued`` outcome are gone."""
     chart = _chart()
     labels = {n.label for n in chart.nodes.values()}
-    assert "test-skip-gate" not in labels
-    assert "integration-test-skip-gate" not in labels
-    assert "integration-test-skipped" not in labels
-    [gate] = [n for n in chart.nodes.values() if n.label == "test-continue-gate"]
-    race = chart.node(gate.parent)
-    assert race.type == "par" and race.get("settle") == "race"
-    assert set(race.get("branches")) == {"run", "continue-gate"}
-    # the race is a branch of the outer tests-gate try: the caught outcome
-    # leaves the procedure call and lands in the loop's try.
-    guard = chart.node(race.parent)
-    while guard.type != "try":
-        guard = chart.node(guard.parent)
-    assert "user-skipped" not in guard.get("catch")
-    assert {"user-continued", "deferred", "cannot-tell", "replan"} <= set(guard.get("catch"))
-    # exactly one gate, and it is the one under the preview branch: the
-    # direct procedure has no continue gate at all.
-    assert "tests-route.if0" in gate.id, gate.id
+    for gone in ("test-skip-gate", "integration-test-skip-gate",
+                 "integration-test-skipped", "test-continue-gate"):
+        assert gone not in labels, gone
+    guards = [n for n in chart.nodes.values()
+              if n.type == "try" and "deferred" in (n.get("catch") or {})]
+    assert guards, "the loop's try still catches a header-bar defer"
+    for guard in guards:
+        catch = set(guard.get("catch"))
+        assert "user-continued" not in catch and "user-skipped" not in catch
+        assert {"deferred", "cannot-tell", "replan"} <= catch
 
 
 def _to_review(tmp_path, monkeypatch, measure="preview"):
@@ -5631,44 +5624,6 @@ def _tests_wait_over(st, kw, code=0, at=None):
     return runtime.wait_tick(kw["now"] if at is None else at,
                              lambda cmd, cwd: (code, ""),
                              cwd=kw["cwd"], scope=kw["scope"])
-
-
-def test_the_two_branch_race_settles_when_the_tests_finish(tmp_path, monkeypatch):
-    """Nobody presses the continue gate: it is open while the loop runs, a
-    new failure keeps it open, and the loop's end drops it -- the race of two
-    branches settles on the tests."""
-    from claude_launcher.cflow2 import runtime
-
-    st, kw = _to_review(tmp_path, monkeypatch)
-    assert _active_labels(st) == ["review"]
-    [gate] = _continue_gates(st)
-    assert st["status"] == "running", "the run is not held on the gate"
-    st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
-    st = _tests_wait_over(st, kw)
-    st = runtime.report(_one(st, "targeted-test"), "ok",
-                        {**_MEASURED, "failed": 1, "new_failed": 1}, **kw)
-    # the loop's next iteration launches again before review (claunch-fnu6g.8).
-    # The gate stands inside the procedure, so each iteration opens its own
-    # (claunch-dkoie): the previous one was cancelled when its run branch ended.
-    st = _launch(st, kw)
-    assert _active_labels(st) == ["review"]
-    [next_gate] = _continue_gates(st)
-    assert next_gate["instance"] != gate["instance"]
-    with pytest.raises(runtime.FlowError):
-        runtime.select(gate["instance"], "keep-continue", reason="too late",
-                       caller="user", **kw)
-    st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
-    st = _tests_wait_over(st, kw)
-    st = runtime.report(_one(st, "targeted-test"), "ok", {**_MEASURED, "failed": 0}, **kw)
-    assert [t["label"] for t in st["tasks"]] == ["commit"]
-    assert _continue_gates(st) == []
-    with pytest.raises(runtime.FlowError):
-        runtime.select(gate["instance"], "keep-continue", reason="too late",
-                       caller="user", **kw)
-    journal = runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
-    left = [e for e in journal if e.get("event") == "left"
-            and e.get("instance") == gate["instance"]]
-    assert left and left[-1]["outcome"] == "cancelled"
 
 
 # -- claunch-fnu6g.8: the join (tests-wait ∥ review) and the launch owner
@@ -5946,7 +5901,7 @@ def test_the_user_skip_record_carries_the_files_and_the_landing_request_path():
     """Completion criteria 1 and 2 (claunch-az237.33): the new node records the
     marker at the pre-commit HEAD with the changed files and the receipt, says
     the round goes on to a normal landing request, and does not queue the run
-    on pending_tests. test-continued keeps only defer and keep-continue, and
+    on pending_tests. test-continued keeps only the header-bar defer, and
     pending-measure lost its skip parameter."""
     doc = _tracked_yaml(V2)
     node = doc["nodes"]["test-skipped-user"]
@@ -6334,70 +6289,12 @@ def test_targeted_test_says_how_a_header_bar_verdict_is_read():
     assert "human_verdict" in doc["nodes"]["targeted-test"]["returns"]["ok"]
 
 
-# -- claunch-uucld: keep-continue -- a person closes the round without the result
+# -- claunch-uucld: a person's defer closes the round without the result
 
 
 def _continue_gates(st):
     return [c for c in st["choices"]
             if c["label"].rsplit("/", 1)[-1] == "test-continue-gate"]
-
-
-def test_the_continue_gate_is_a_persons_option_beside_the_tests():
-    """Static shape: a person-only choose (no parent proxy) in the same race;
-    keep-continue raises user-continued, which the try sends to test-continued
-    bound to data.pending -- the value land's tests-pending-route reads."""
-    from claude_launcher.cflow2 import ir
-
-    chart = _chart()
-    [gate] = [n for n in chart.nodes.values() if n.label == "test-continue-gate"]
-    assert gate.type == "choose" and ir.chooser_set(gate) == {ir.CHOOSER_USER}
-    assert gate.get("require_reason") is True
-    race = chart.node(gate.parent)
-    assert race.type == "par" and race.get("settle") == "race"
-    assert race.get("branches")["continue-gate"] == gate.id
-    [opt] = gate.get("options")
-    assert opt["name"] == "keep-continue"
-    raised = chart.node(opt["child"])
-    assert raised.get("op") == "raise" and raised.get("outcome") == "user-continued"
-    guard = chart.node(race.parent)
-    while guard.type != "try":
-        guard = chart.node(guard.parent)
-    assert "user-continued" in guard.get("catch")
-    # A header-bar defer of a changed_tests run lands in the same handler
-    # (claunch-az237.8.3).
-    assert "deferred" in guard.get("catch")
-
-
-def test_keep_continue_queues_the_run_and_goes_on_to_commit(tmp_path, monkeypatch):
-    from claude_launcher.cflow2 import runtime
-
-    st, kw = _to_review(tmp_path, monkeypatch)
-    st = runtime.report(_one(st, "review"), "ok", _REVIEWED_PREVIEW, **kw)
-    st = _tests_wait_over(st, kw)
-    running = _one(st, "targeted-test")
-    [gate] = _continue_gates(st)
-    assert gate["chooser"] == "user"
-    with pytest.raises(runtime.FlowError):
-        runtime.select(gate["instance"], "keep-continue", reason="mine", **kw)
-    st = runtime.select(gate["instance"], "keep-continue", reason="20 min; next issue first",
-                        caller="user", **kw)
-    assert [t["label"] for t in st["tasks"]] == ["test-continued"]
-    assert _continue_gates(st) == []
-    assert st["person_picks"][-1]["label"] == "test-continue-gate"
-    with pytest.raises(runtime.FlowError):
-        runtime.report(running, "ok", _MEASURED, **kw)
-    st = runtime.report(_one(st, "test-continued"), "ok",
-                        {"branch": "s1-x", "base": "master", "done": "/s/targeted-s1-x.exit",
-                         "pid": 4242, "reason": "20 min; next issue first",
-                         "issue": "claunch-x", "open": True}, **kw)
-    assert [t["label"] for t in st["tasks"]] == ["commit"]
-    view = runtime.collection_view(cwd=kw["cwd"], scope=kw["scope"])
-    [rec] = view["collections"]["pending_tests"]["items"]
-    assert (rec["branch"], rec["status"], rec["done"], rec["pid"]) == \
-        ("s1-x", "running", "/s/targeted-s1-x.exit", 4242)
-    # the queue row carries the measurement kind and the target it merged
-    # onto, from the entry calculation (completion criterion 2)
-    assert (rec["measure"], rec["target_tip"]) == ("preview", TARGET_TIP)
 
 
 # -- claunch-az237.8.3: the header bar's Defer on the changed_tests path
@@ -6432,14 +6329,43 @@ def test_a_header_bar_defer_goes_to_test_continued(tmp_path, monkeypatch):
     assert (rec["measure"], rec["target_tip"]) == ("targeted", TARGET_TIP)
 
 
-def test_the_changed_tests_path_has_no_continue_gate(tmp_path, monkeypatch):
-    """keep-continue stands only for a preview_land run: a changed_tests run
-    is deferred from the header bar instead (claunch-az237.8.3, d3). The
-    route is decided at entry now (claunch-dkoie), so the gate never stands
-    on this path -- before or after review reports."""
+def test_a_header_bar_defer_of_the_landing_tree_measurement_goes_to_test_continued(
+    tmp_path, monkeypatch
+):
+    """claunch-az237.8.4: the preview_land path is deferred from the header bar
+    like the changed_tests one. preview_land exits 75 and its gate's runner
+    leaves the ref and removes the worktree; targeted-test reports ``deferred``
+    with the runner's done file, and the row on pending_tests says preview."""
     from claude_launcher.cflow2 import runtime
 
-    st, kw = _to_review(tmp_path, monkeypatch, measure="targeted")
+    st, kw = _to_review(tmp_path, monkeypatch, measure="preview")
+    assert _continue_gates(st) == []
+    st = runtime.report(_one(st, "review"), "ok", _REVIEWED_PREVIEW, **kw)
+    st = _tests_wait_over(st, kw)
+    done = "/s/window-defer/feedfacecafe.done"
+    st = runtime.report(_one(st, "targeted-test"), "deferred",
+                        {"done": done, "pid": 6161, "reason": "(none)",
+                         "by": "user (web)"}, **kw)
+    assert [t["label"] for t in st["tasks"]] == ["test-continued"]
+    st = runtime.report(_one(st, "test-continued"), "ok",
+                        {"branch": "s1-x", "base": "master", "done": done, "pid": 6161,
+                         "reason": "(none)", "issue": "claunch-x", "open": True}, **kw)
+    assert [t["label"] for t in st["tasks"]] == ["commit"]
+    view = runtime.collection_view(cwd=kw["cwd"], scope=kw["scope"])
+    [rec] = view["collections"]["pending_tests"]["items"]
+    assert (rec["status"], rec["done"], rec["pid"]) == ("running", done, 6161)
+    assert (rec["measure"], rec["target_tip"]) == ("preview", TARGET_TIP)
+
+
+@pytest.mark.parametrize("measure", ["targeted", "preview"])
+def test_neither_measurement_path_has_a_continue_gate(tmp_path, monkeypatch, measure):
+    """Both paths are deferred from the header bar (claunch-az237.8.3 for
+    changed_tests, claunch-az237.8.4 for preview_land); the route is decided at
+    entry (claunch-dkoie), so no gate stands on either -- before or after
+    review reports."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _to_review(tmp_path, monkeypatch, measure=measure)
     assert _continue_gates(st) == []
     st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
     st = _tests_wait_over(st, kw)
@@ -6447,34 +6373,14 @@ def test_the_changed_tests_path_has_no_continue_gate(tmp_path, monkeypatch):
     assert _continue_gates(st) == []
 
 
-def test_the_continue_gate_stands_on_the_preview_path_from_entry(tmp_path, monkeypatch):
-    """The entry calculation decides the path, so the gate does not wait for
-    review's report: on the preview path the person can close the round as
-    soon as the measurement is under way (claunch-dkoie)."""
-    from claude_launcher.cflow2 import runtime
-
-    st, kw = _to_review(tmp_path, monkeypatch, measure="preview")
-    [gate] = _continue_gates(st)
-    assert "keep-continue" in [o["name"] for o in gate["options"]]
-    st = runtime.select(gate["instance"], "keep-continue", reason="behind master; later",
-                        caller="user", **kw)
-    assert [t["label"] for t in st["tasks"]] == ["test-continued"]
-
-
 def test_targeted_test_declares_the_deferred_outcome():
-    """The schema a header-bar defer reports against, and the entry value the
-    keep-continue guard reads (claunch-az237.8.3, claunch-dkoie). The prose
-    that tells the agent when to pass ``--defer-aware`` is not pinned
+    """The schema a header-bar defer reports against (claunch-az237.8.3). The
+    prose that tells the agent when to pass ``--defer-aware`` is not pinned
     (claunch-3rngj); the routing it leads to is measured by the runtime tests
     above."""
     doc = _tracked_yaml(V2)
     node = doc["nodes"]["targeted-test"]
     assert set(node["returns"]["deferred"]) == {"done", "pid", "reason", "by"}
-    chart = _chart()
-    [gate] = [n for n in chart.nodes.values() if n.label == "test-continue-gate"]
-    [opt] = gate.get("options")
-    assert opt["name"] == "keep-continue"
-    assert "$data.tests_measure.measure == 'preview'" in opt["guard"]
 
 
 def _pending_run(tmp_path, monkeypatch):
@@ -6527,7 +6433,7 @@ def _pending_items(kw):
 
 
 def test_a_pending_round_closes_without_landing_and_lands_once_green(tmp_path, monkeypatch):
-    """keep-continue end to end: the round closes tests-pending (no landing
+    """a header-bar defer end to end: the round closes tests-pending (no landing
     request), queue-recheck may not go to done while the run is out, the
     watch's exit 0 makes it finished, the boundary collect reads it, and a
     green record opens the land-only round."""
@@ -7216,8 +7122,8 @@ def test_pending_measure_copies_the_entry_value():
                    if n.type == "scope" and n.get("proc") == "pending-measure"]
     assert scope_nodes
     for scope in scope_nodes:
-        # neither call site passes a skip flag any more (defer and
-        # keep-continue only; the header-bar skip goes to test-skipped-user)
+        # neither call site passes a skip flag any more (defer only; the
+        # header-bar skip goes to test-skipped-user)
         assert scope.get("with_") in (None, {}), scope.get("with_")
         seq = chart.node(scope.get("child"))
         [child_id] = seq.props["children"]
@@ -7228,10 +7134,10 @@ def test_pending_measure_copies_the_entry_value():
             "target_tip": {"expr": "$data.tests_measure.target_tip"},
         }, ret.props
     # the push reads data.pending_measure, not the report (the node is
-    # expanded once per call site: keep-continue and defer)
+    # expanded once per call site: the defer catch is the only one)
     pushes = [step for n in chart.nodes.values() if n.label == "test-continued"
               for step in n.props.get("do") or [] if step.get("op") == "push"]
-    assert len(pushes) == 2, len(pushes)
+    assert len(pushes) == 1, len(pushes)
     for push in pushes:
         assert push["item"]["measure"] == "$data.pending_measure.measure"
         assert push["item"]["target_tip"] == "$data.pending_measure.target_tip"
@@ -7599,7 +7505,7 @@ def test_land_declares_and_routes_blocked_out_of_the_batch():
     # pr-submitted (claunch-ijkge) is the auto_merge=false ending: the round
     # stops at PR submission and the person merges, so it is a declared
     # outcome too and has to leave the batch the same way.
-    # tests-pending (claunch-uucld): keep-continue closes the round before the request
+    # tests-pending (claunch-uucld): a header-bar defer closes the round before the request
     assert set(land["returns"]) == {"landed", "held", "rework", "blocked", "pr-submitted",
                                     "tests-pending"}
     # reason is required; the route fields are what a person's answer is

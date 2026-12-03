@@ -5251,15 +5251,28 @@ def main(argv: Optional[list] = None) -> int:
             "callers and workflow prose that still pass it are not broken"
         ),
     )
-    # The one way to turn the default off, and not a caller's choice: a run that
-    # cannot hand its tree to a runner asks for it (preview_land.py: the tree it
-    # measured is deleted after it), and improv-worker-v2's mode=main rounds do
-    # (their landing step is skipped, so a deferred row has nothing to be landed
-    # by and stays unsettled — claunch-tp3ih.1 d-mode-main). Suppressed from
-    # --help so it does not read as an option a person picks.
+    # The one way to turn the default off, and not a caller's choice: a run whose
+    # tree is deleted right after it (a hand re-measure in a scratch directory
+    # that nobody hands to ``--then``) cannot give a runner anything to measure,
+    # and improv-worker-v2's mode=main rounds ask for it (their landing step is
+    # skipped, so a deferred row has nothing to be landed by and stays
+    # unsettled — claunch-tp3ih.1 d-mode-main). preview_land.py no longer
+    # passes it: it hands its clean-up and its ref to ``--then`` instead
+    # (claunch-az237.8.4). Suppressed from --help so it does not read as an
+    # option a person picks.
     ap.add_argument(
         "--no-defer",
         action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    # What runs once the measurement has ended, in the process that measured
+    # (claunch-az237.8.4): the one that ran the tests, so a deferred run's
+    # runner, which outlives the root that exited 75. preview_land.py gives it
+    # the step that writes its preview ref and removes its scratch worktree.
+    ap.add_argument(
+        "--then-json",
+        default=None,
+        metavar="JSON",
         help=argparse.SUPPRESS,
     )
     ap.add_argument(
@@ -5343,6 +5356,19 @@ def main(argv: Optional[list] = None) -> int:
         ),
     )
     args = ap.parse_args(argv)
+    _THEN.clear()
+    _HANDED_TO_RUNNER.clear()
+    if args.then_json:
+        try:
+            then = json.loads(args.then_json)
+        except ValueError:
+            then = None
+        if not _then_allowed(then):
+            print("--then-json runs only preview_land.py --finish-preview "
+                  "(a JSON list: interpreter, its path, --finish-preview, spec)",
+                  file=sys.stderr)
+            return CANNOT_TELL
+        _THEN.append(then)
     slow_seconds = slow_test_threshold(args.slow_test_seconds)
     try:
         mode, how_mode = test_tree.resolve_mode(args.mode, os.environ)
@@ -5875,10 +5901,12 @@ def main(argv: Optional[list] = None) -> int:
         runner = [sys.executable, str(Path(__file__).resolve()),
                   *(sys.argv[1:] if argv is None else argv)]
         try:
-            return test_window.defer_waiting(exc, runner)
+            code = test_window.defer_waiting(exc, runner)
         except test_window.WindowUnavailable as why:
             print(f"cannot run selected tests: {why}", file=sys.stderr)
             return CANNOT_TELL
+        _HANDED_TO_RUNNER.append(True)
+        return code
     except test_window.HumanVerdict as exc:
         # A person judged this run while it waited (claunch-az237.8): nothing
         # ran, and the receipt says so -- no counts, the verdict, its exit.
@@ -5908,7 +5936,9 @@ def main(argv: Optional[list] = None) -> int:
         runner = [sys.executable, str(Path(__file__).resolve()),
                   *(sys.argv[1:] if argv is None else argv)]
         try:
-            return test_window.run_deferrable(grant, runner)
+            code = test_window.run_deferrable(grant, runner)
+            _HANDED_TO_RUNNER.append(True)
+            return code
         finally:
             grant.release()
 
@@ -6096,6 +6126,56 @@ def main(argv: Optional[list] = None) -> int:
         grant.release()
 
 
+#: ``--then-json`` of this process, as the argv it names (empty: none).
+_THEN: list = []
+#: Set once this process handed its measurement to a runner (the run was
+#: deferred, or the runner ran it while this root waited): the runner runs
+#: ``--then``, never the root that only waited on it.
+_HANDED_TO_RUNNER: list = []
+
+
+THEN_DONE_ENV = "CLAUNCH_THEN_DONE"
+
+
+def _then_allowed(then) -> bool:
+    """``--then-json`` is not a way to run a command from this gate: it names one
+    step, a checkout's ``tools/preview_land.py --finish-preview <spec>``, and
+    nothing else is accepted (claunch-az237.8.4). The script is not required to
+    sit beside this file: preview_land.py runs this gate from the scratch
+    worktree it measures, and names its own file, from the checkout it was
+    started in."""
+    if not (isinstance(then, list) and len(then) == 4
+            and all(isinstance(w, str) for w in then)):
+        return False
+    script = Path(then[1])
+    return (script.is_absolute() and script.name == "preview_land.py"
+            and script.parent.name == "tools" and script.is_file()
+            and then[2] == "--finish-preview")
+
+
+def run_then(code: int) -> int:
+    """Run ``--then`` once the measurement ended, with the exit it ended with.
+
+    The command gets ``--exit <code>`` and its own exit is the run's, so a step
+    that cleans up after the measurement (preview_land.py: its worktree, its
+    preview ref) decides what the done file of a deferred run says. A command
+    that cannot start leaves the measured exit as it was. No-op in a root that
+    only waited on its runner."""
+    if not _THEN or _HANDED_TO_RUNNER:
+        return code
+    try:
+        # A runner's done file: ``acquire`` took it out of the environment, so
+        # the step is told where it is (preview_land.py leaves a note beside it).
+        env = dict(os.environ)
+        done = getattr(test_window, "_runner_state", {}).get("done")
+        if done:
+            env[THEN_DONE_ENV] = str(done)
+        return subprocess.run([*_THEN[0], "--exit", str(int(code))], env=env).returncode
+    except OSError as exc:
+        print(f"--then could not start: {exc}", file=sys.stderr)
+        return code
+
+
 if __name__ == "__main__":
     # A deferrable root's runner leaves its exit in the done file.
-    raise SystemExit(test_window.runner_exit(main()))
+    raise SystemExit(test_window.runner_exit(run_then(main())))

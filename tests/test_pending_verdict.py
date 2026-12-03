@@ -293,7 +293,7 @@ def _filed(directory: Path, tree: str, **fields) -> Path:
 
 
 def test_a_preview_receipt_is_found_from_the_logs_landing_tree(repo, tmp_path, monkeypatch):
-    """A keep-continue row carries no receipt yet; the runner's log names the
+    """A deferred row carries no receipt yet; the runner's log names the
     tree it measured, and the receipt is filed under that tree."""
     tree = "d" * 40
     directory = _receipts_dir(tmp_path, monkeypatch)
@@ -307,6 +307,32 @@ def test_a_preview_receipt_is_found_from_the_logs_landing_tree(repo, tmp_path, m
                    cwd=str(repo), measure="preview", target_tip=BASE_TIP)
     assert out["receipt"] == str(filed)
     assert out["verdict"] == "green"
+
+
+@pytest.mark.parametrize("new_failures,verdict", [([], "green"), (["t::x"], "red")])
+def test_a_deferred_previews_receipt_is_found_from_the_tree_beside_the_runner_done(
+    repo, tmp_path, monkeypatch, new_failures, verdict
+):
+    """claunch-az237.8.4: a deferred preview's done file is the runner's
+    ``window-defer/<grant>.done`` with no launch log beside it, and the
+    workflow's rows measure with ``--worktree`` (no ref). The finish step names
+    the landing tree beside the done file, for a green and a red run alike, and
+    a ref an earlier measurement left is not consulted."""
+    tree = "f" * 40
+    directory = _receipts_dir(tmp_path, monkeypatch)
+    body = {"new_failures": new_failures, "counts": {"passed": 3, "failed": len(new_failures)}}
+    filed = _filed(directory, tree, **body)
+    _git(repo, "update-ref", "refs/claunch/preview/b", _tip(repo))
+    done = tmp_path / "window-defer" / "grant-1.done"
+    done.parent.mkdir()
+    done.write_text("0\n" if not new_failures else "1\n", encoding="utf-8")
+    kw = dict(branch="b", done=str(done), receipt="", tip=_tip(repo), cwd=str(repo),
+              measure="preview", target_tip=BASE_TIP)
+    assert pv.judge(**kw)["verdict"] == "unknown"
+    Path(str(done) + ".tree").write_text(tree + "\n", encoding="ascii")
+    out = pv.judge(**kw)
+    assert out["receipt"] == str(filed)
+    assert out["verdict"] == verdict
 
 
 def test_a_targeted_receipt_is_found_by_the_tip_tree(repo, tmp_path, monkeypatch):

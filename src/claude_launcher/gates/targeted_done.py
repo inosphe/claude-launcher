@@ -1,8 +1,8 @@
 """Where does a targeted run that a round left running stand?
 
-improv-worker-v2's ``keep-continue`` (claunch-uucld) lets a person close a
-round without waiting for its targeted tests: the test process keeps running
-in the session's shell, the round records it in the run's ``pending_tests``
+improv-worker-v2's header-bar defer (claunch-uucld, claunch-az237.8.3) lets a
+person close a round without waiting for its targeted tests: the test process
+keeps running as the gate's runner, the round records it in the run's ``pending_tests``
 queue and moves on, and the result is collected at a later round boundary.
 This gate is that queue's ``watch`` probe -- the daemon runs it every minute
 for each unsettled record, and the exit code moves the record's status
