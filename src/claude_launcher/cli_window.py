@@ -1028,7 +1028,7 @@ def register(sub) -> None:
     p.add_argument("--apply", action="store_true", help="with --clean: really delete")
     p.add_argument("--preview", action="store_true",
                    help="read refs/claunch/preview/* (landing previews nothing used "
-                   "to reclaim) instead of the window/pool refs; needs --older-than")
+                   "to reclaim) instead of the window/pool refs")
     p.add_argument("--older-than", type=float, metavar="DAYS",
                    help=f"with --preview: only refs whose commit is at least this "
                    f"many days old (default: {PREVIEW_DEFAULT_OLDER_THAN:g})")
