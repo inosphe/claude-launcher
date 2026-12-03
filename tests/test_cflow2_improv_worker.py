@@ -6179,6 +6179,65 @@ def test_the_land_only_round_carries_its_covered_branches_to_the_wrapup(tmp_path
     assert rendered == '["s1-a", "s1-b"]'
 
 
+def test_the_plan_covers_reaches_the_wrapup_when_the_path_node_reports_none():
+    """claunch-jsnxt, review CHANGES REQUESTED @ c9324cefa: holding the schema
+    alone is not the contract. A land-only round takes ``branch-reuse`` (it
+    creates no branch), and the earlier test filled ``branch-setup``'s value by
+    hand -- so the node-to-node stretch was green while empty. Here the path
+    node reports no ``covers``, which is the normal land-only path, and the
+    value must still reach the wrapup sentence.
+
+    The setup prompt interpolates ``branch-plan``'s list, so the agent reading
+    it sees the values it must carry; the same list then survives
+    ``fill_optional`` and renders in the wrapup sentence. The settlement is
+    still an agent sentence (the issue records that limit), but it is now
+    executable from the input the plan alone supplies."""
+    from claude_launcher.cflow2 import runtime
+
+    doc = _tracked_yaml(V2)
+    covered = ["s1-a", "s1-b"]
+    plan_value = {"path": "branch-reuse", "mode": "reuse", "branch": "s1-b",
+                  "base": "master", "base_hash": "0" * 40,
+                  "worktree": "/w", "shared": False, "covers": covered}
+    # what branch-reuse reports when it says only the fields it is told to:
+    # every other field is there, covers is not
+    path_without = {"branch": "s1-b", "base": "master", "base_hash": "0" * 40,
+                    "worktree": "/w", "shared": False, "mode": "reuse"}
+
+    # 1) the fallback is a rendered expression, not a backtick literal: the
+    #    setup prompt the agent reads already carries the plan's list
+    setup_prompt = doc["nodes"]["branch-setup"]["prompt"]
+    rendered_setup = runtime.render(
+        setup_prompt,
+        {"data": {"branch_setup_path": path_without},
+         "result": {"branch-plan": {"value": plan_value}}})
+    assert '["s1-a", "s1-b"]' in rendered_setup
+    # and the tie-break says the path node's non-empty value wins
+    flat = " ".join(setup_prompt.split())
+    assert "이긴다" in flat
+
+    # 2) three path nodes say they must report the list, prompt and done_when --
+    #    the rule "a workflow prose fix reaches done_when" points here
+    for name in ("branch-reuse", "branch-in-place", "worktree-create"):
+        prompt = " ".join(doc["nodes"][name]["prompt"].split())
+        done = " ".join(doc["nodes"][name]["done_when"].split())
+        assert "covers" in prompt, name
+        assert "covers" in done, name
+
+    # 3) the value the plan alone supplies survives to the wrapup sentence:
+    #    branch-setup reports it as the fallback told it to, fill_optional keeps
+    #    it, and the wrapup interpolates the list rather than the raw token
+    setup_value = dict(path_without, covers=covered)
+    filled = runtime.fill_optional({"ok": doc["nodes"]["branch-setup"]["returns"]["ok"]},
+                                   "ok", setup_value)
+    assert filled["covers"] == covered
+    wrap_rendered = runtime.render(
+        doc["nodes"]["wrapup"]["prompt"],
+        {"result": {"branch-setup": {"value": filled}}})
+    assert '["s1-a", "s1-b"]' in wrap_rendered
+    assert "result['branch-setup'].value.covers" not in wrap_rendered
+
+
 def test_pending_collect_judges_a_skip_receipt_as_skipped_not_green():
     """claunch-fnu6g.9 completion criterion 3: the collector reads the receipt
     (ran false, human_verdict skip) and moves the item to skipped -- not green,

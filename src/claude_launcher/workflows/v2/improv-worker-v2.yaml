@@ -2420,11 +2420,14 @@ nodes:
       보고한다. 생성된 파일을 임의로 삭제하지 않는다.
 
       보고에는 브랜치, 기준 브랜치와 기준 해시, 워크트리 경로, 공유 판정
-      (shared=true), mode(new), 실행한 명령을 남긴다.
+      (shared=true), mode(new), 실행한 명령을 남긴다. land-only 회차면
+      branch-plan이 정한 결과 대기 항목 목록(covers)도 그대로 보고한다 —
+      비어 있으면 빈 목록을 보고한다(claunch-jsnxt).
     done_when: |
       계획의 경로에 새 워크트리와 브랜치가 만들어졌고, 그 경로의 Git
       저장소·브랜치·점유 상태가 확인되었으며, 브랜치·기준 해시·워크트리
-      경로·shared·mode가 보고에 있다.
+      경로·shared·mode가 보고에 있다. land-only 회차면 `covers`가 보고에
+      있다(빈 목록 포함).
     returns:
       # covers: branch-plan이 정한 목록을 그대로 나른다(claunch-jsnxt) —
       # branch-setup이 이 값을 합쳐 wrapup에 넘긴다.
@@ -2447,11 +2450,14 @@ nodes:
       상위에 보고한다). 이미 있는 브랜치를 덮어쓰지 않는다.
 
       보고에는 브랜치, 기준 브랜치와 기준 해시, 워크트리 경로(지금 toplevel),
-      공유 판정(shared=false), mode, 실행한 명령을 남긴다.
+      공유 판정(shared=false), mode, 실행한 명령을 남긴다. land-only
+      회차면 branch-plan이 정한 결과 대기 항목 목록(covers)도 그대로
+      보고한다 — 비어 있으면 빈 목록을 보고한다(claunch-jsnxt).
     done_when: |
       mode가 main이면 master 체크아웃과 그 HEAD가 보고에 있고, 아니면 지금
       체크아웃이 계획의 브랜치를 가리키며 그 기준 해시가 계획과 같다.
-      브랜치·기준 해시·워크트리 경로·shared·mode가 보고에 있다.
+      브랜치·기준 해시·워크트리 경로·shared·mode가 보고에 있다. land-only
+      회차면 `covers`가 보고에 있다(빈 목록 포함).
     returns:
       ok: {branch: str, base: str, base_hash: str, worktree: "str?",
            shared: bool, mode: "str?", covers: "list?"}
@@ -2475,10 +2481,15 @@ nodes:
 
       보고에는 브랜치, 기준 브랜치와 기준 해시, 워크트리 경로, 공유 판정,
       mode(reuse), 실행한 명령과 재사용 근거·함께 쓰는 세션 이름을 남긴다.
+      land-only 회차는 이 노드를 타는 것이 정상 경로다 — branch-plan이 정한
+      결과 대기 항목 목록(covers)을 그대로 보고한다. 비어 있으면 빈 목록을
+      보고하며, 그 값이 없으면 wrapup이 초록 항목을 landed로 정산하지 못해
+      land-round가 대기 없이 되풀이된다(claunch-jsnxt).
     done_when: |
       계획의 브랜치가 작업 위치로 정해졌고, 그 브랜치의 기존 커밋을
       덮어쓰지 않았으며, 브랜치·기준 해시·워크트리 경로·shared·mode와 재사용
-      근거가 보고에 있다.
+      근거가 보고에 있다. land-only 회차면 `covers`가 보고에 있다(빈 목록
+      포함 — 싣는 항목이 없는 회차는 그 사실이 빈 목록이다).
     returns:
       ok: {branch: str, base: str, base_hash: str, worktree: "str?",
            shared: bool, mode: "str?", covers: "list?"}
@@ -2497,10 +2508,18 @@ nodes:
       경로 노드의 결과에서 브랜치(branch), 기준(base), 기준 해시(base_hash),
       워크트리 경로(worktree), 공유 판정(shared), mode를 그대로 옮긴다.
       값이 비어 있거나 이상하면 지어내지 않고 fail로 보고한다.
-      결과 대기 항목의 목록(covers, claunch-jsnxt)도 옮긴다 — 다만 경로 노드
-      결과에 그 칸이 없거나 비어 있으면 `result['branch-plan'].value.covers`를
-      쓴다. 두 값이 함께 있으면 **경로 노드의 값**이 이긴다: 경로 노드는
-      지금 실행된 결과이고, branch-plan은 그 판정이다. 이 목록이 없으면
+      결과 대기 항목의 목록(covers, claunch-jsnxt)도 옮긴다. 이 값은
+      branch-plan이 판정한 목록이 정본이고, 그것이 아래 식으로 이미 렌더된
+      프롬프트에 실려 있다:
+      · branch-plan의 covers: ${result['branch-plan'].value.covers}
+      아래 줄이 `${...}` 꼴 그대로 보이면 branch-plan이 이 회차에 covers를
+      싣지 않은 것이다(land-only가 아닌 회차다). 그때는 목록이 없는 회차이므로
+      그 문자열을 `covers`에 옮기지 말고 **칸을 비우거나 빈 목록 `[]`으로**
+      보고한다 — 문자열을 옮기면 반환값 검사가 `must be list`로 거절한다.
+      경로 노드의 결과에 그 칸이 있고 비어 있지 않으면 그 값이 이긴다 —
+      경로 노드는 지금 실행된 결과이고, branch-plan은 그 판정이다. 경로
+      노드의 값이 비었거나 칸이 없으면(land-only 회차의 branch-reuse가 그
+      정상 경로다) 위의 branch-plan 값을 그대로 보고한다. 이 목록이 없으면
       land-only 회차가 착지한 뒤 wrapup이 초록 항목을 landed로 정산하지 못한다
       (wrapup 프롬프트의 「결과 대기 항목을 착지시킨 land-only 회차」 절).
       시작 입력 allow_work_on_main은 이미 branch-plan이 mode=main으로

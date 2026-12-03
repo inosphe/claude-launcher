@@ -5965,10 +5965,12 @@ PR은 닫고 브랜치는 지웠다.
   판정은 부모 cwd 추론 대신 세션의 작업 위치 기록을 읽는다(D3).
   여기에 `covers`가 더해졌다(claunch-jsnxt): land-only 회차가 함께 싣는 결과
   대기 항목의 branch 목록이고, `branch-plan`·세 경로 노드·`branch-setup`이 모두
-  그 칸을 선언한다. `branch-setup`은 경로 노드의 값을 쓰고 그 칸이 비면
-  `branch-plan`의 값을 쓴다. `wrapup`이 이 값으로 초록 항목을 `landed`로
-  정산한다 — 정산을 빠뜨리면 `done` 가드가 서지 않아 land-round가 기다림 없이
-  반복된다.
+  그 칸을 선언한다. 세 경로 노드의 보고 지시와 `done_when`도 그 칸을 열거한다 —
+  land-only 회차는 새 브랜치를 파지 않으므로 `branch-reuse`가 정상 경로다.
+  `branch-setup`의 프롬프트는 `branch-plan`의 값을 식으로 삽입하고(`${result['branch-plan'].value.covers}`),
+  경로 노드의 값이 비어 있지 않으면 그것을 쓴다는 우선순위를 적는다. `wrapup`이
+  이 값으로 초록 항목을 `landed`로 정산한다 — 정산을 빠뜨리면 `done` 가드가
+  서지 않아 land-round가 기다림 없이 반복된다.
 - branch-setup 뒤의 노드는 입력 대신 그 회차의 `mode`를 읽는다. mode가 main이면
   조건부 규칙 `work-on-main`이 delegate-work·commit·main-landed·wrapup에 전달되고,
   아니면 `no-master-commit`이 commit부터 wrapup까지에 전달된다. commit·stack-round·
