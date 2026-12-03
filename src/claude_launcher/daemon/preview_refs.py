@@ -46,8 +46,13 @@ import subprocess
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 
+from . import merge_status
+
 #: The namespace ``tools/preview_land.py`` and ``tools/merge_ready.py`` write.
-PREVIEW_PREFIX = "refs/claunch/preview/"
+#: Taken from :mod:`merge_status` rather than retyped: that module already
+#: reads this namespace for the merge tab, and a second copy of the string is
+#: how the two would drift apart.
+PREVIEW_PREFIX = merge_status.PREVIEW_NS
 
 #: Landing statuses that end a row's claim on its preview (the settled values
 #: of ``landing-queue``, ``workflows/v2/improv-common.yaml``). A row in any
@@ -383,7 +388,6 @@ def preload(app, top: str) -> Dict[str, Any]:
     either -- that is declaration-level, and a run without one simply
     contributes no row.
     """
-    from . import merge_status
     from .session import session_category
 
     manager = app.get("manager") if hasattr(app, "get") else None
