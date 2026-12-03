@@ -690,6 +690,12 @@ class SessionManager:
         #: no terminal to type into (:mod:`claude_launcher.daemon.thread_notices`
         #: is typed in from here).
         self.launch_hooks: List[Callable[[Session], None]] = []
+        #: Called with the new incarnation after :meth:`respawn` /
+        #: :meth:`respawn_async` -- a person's resume, a hold's wake, a
+        #: delayed record's turn. The opening a session never received is
+        #: handed over from here (``onboard.deliver_owed_opening``,
+        #: claunch-5e0uv).
+        self.respawn_hooks: List[Callable[[Session], None]] = []
         # Old process objects, not names: the replacement must still report
         # its own exit normally. Values record an exit received during restart.
         self._restarting: Dict[int, bool] = {}
@@ -3990,12 +3996,16 @@ class SessionManager:
         action = "resume" if session.paused_at else "respawn"
         if getattr(session, "delayed_at", None):
             self.events.record(relaunched, "resume", "대기 중이던 세션 복원")
-            return relaunched
-        if getattr(session, "held_at", None):
+        elif getattr(session, "held_at", None):
             self.events.record(relaunched, "wake", "hold된 세션 복귀")
-            return relaunched
-        self.events.record(relaunched, action,
-                           "일시 중지된 세션 재개" if action == "resume" else "세션 재실행")
+        else:
+            self.events.record(relaunched, action,
+                               "일시 중지된 세션 재개" if action == "resume" else "세션 재실행")
+        for hook in list(self.respawn_hooks):
+            try:
+                hook(relaunched)
+            except Exception:  # noqa: BLE001 -- one hook must not silence the next
+                log.exception("respawn hook %r failed for %r", hook, relaunched.sdef.name)
         return relaunched
 
     def archive(self, name: str, *, reason: Optional[str] = None,

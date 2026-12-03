@@ -75,6 +75,7 @@ from . import harness as harness_mod, mcp_ready, mesh_roles, spawn_events
 from .harness import CLAUDE_HARNESS
 from . import mesh as mesh_mod
 from .mesh import LEADER_IMPLIES, LEADER_ROLE, MeshError
+from . import session_opening
 from .session import delivery_wake, opening_delivery, release_opening
 
 log = logging.getLogger(__name__)
@@ -1742,6 +1743,10 @@ def open_with(session, block: str, *, before=None) -> None:
         # opening (session.hold_for_opening) may go now.
         release_opening(session)
         return
+    # Typed in, so it can be missed: the record says so until a delivery is
+    # confirmed, and a resume of a session it never reached hands it over
+    # then (deliver_owed_opening, claunch-5e0uv).
+    session_opening.mark_owed(session.sdef.name)
     # ``before`` is passed only when there is one, so an opening without
     # images makes exactly the calls it made before the step existed.
     kw = {"before": before} if before is not None else {}
@@ -1777,6 +1782,42 @@ async def _deliver_after_mcp(session, block, plan, **kw) -> None:
 OPENING_RETRY_WINDOW = 300.0
 
 
+#: Sessions whose opening :func:`_deliver_until_it_lands` is typing in right
+#: now, by name, with how many such loops run. A resume while one runs is
+#: left to it (a held session's loop wakes the session to deliver), so
+#: :func:`deliver_owed_opening` does not type a second copy.
+_typing_openings: dict = {}
+
+
+def deliver_owed_opening(session) -> None:
+    """Hand over the opening of a session that came back up before it had one.
+
+    Registered as a manager respawn hook (claunch-5e0uv). A background create
+    types its opening in once the program is up (claunch-6qhv4); a session
+    paused before that delivery landed used to come back on resume with no
+    task at all, since the loop that types it stops at the ending and a
+    resume launches with ``--resume``, never the opening. The record
+    (:mod:`session_opening`) says whether the opening is still owed; this
+    types the recorded text in once more and the mark clears when it lands.
+
+    Nothing happens for a session whose opening landed, one whose record
+    predates the mark, one that took its opening on the command line (never
+    marked), or one whose opening a running loop is still typing in.
+    Images an opening carried are not handed over again: the record keeps
+    the text (session_opening's own rule)."""
+    name = session.sdef.name
+    if session.exited or _typing_openings.get(name):
+        return
+    found = session_opening.owed(name)
+    if found is None:
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    open_with(session, found["text"])
+
+
 async def _deliver_until_it_lands(session, block, *, before=None) -> None:
     """Type the opening block in, retrying while the terminal is not free.
 
@@ -1786,22 +1827,35 @@ async def _deliver_until_it_lands(session, block, *, before=None) -> None:
     the window closes — the session is brand new, so in practice the first
     attempt is also the last.
     """
+    name = session.sdef.name
+    _typing_openings[name] = _typing_openings.get(name, 0) + 1
     try:
         deadline = time.monotonic() + OPENING_RETRY_WINDOW
         while time.monotonic() < deadline:
-            if session.exited and not getattr(session, "held_at", None):
+            # An ending already asked for (a pause, a kill) is not a terminal
+            # to type into, even while its exit is still on its way. A hold
+            # is the exception: delivering to it wakes the session
+            # (session._deliver_after_hold), and that is how it gets this.
+            if ((session.exited or getattr(session, "kill_requested", False))
+                    and not getattr(session, "held_at", None)):
                 return
             kw = {"before": before} if before is not None else {}
             with delivery_wake("notice"), opening_delivery():
                 delivered = await session.deliver(block, **kw)
             if delivered:
+                session_opening.mark_landed(name)
                 return
             await asyncio.sleep(1.0)
         log.warning(
             "opening block for %r never landed within %.0fs",
-            session.sdef.name, OPENING_RETRY_WINDOW,
+            name, OPENING_RETRY_WINDOW,
         )
     finally:
+        left = _typing_openings.get(name, 0) - 1
+        if left > 0:
+            _typing_openings[name] = left
+        else:
+            _typing_openings.pop(name, None)
         # Landed, given up or cancelled: the deliveries a background create
         # held back for it (session.hold_for_opening) go now.
         release_opening(session)

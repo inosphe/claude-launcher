@@ -227,6 +227,29 @@ def test_the_score_goal_leads_a_recomposition(home):
 # --------------------------------------------------------------------------- #
 
 
+def test_an_opening_being_typed_is_owed_until_it_lands(home):
+    """The owed mark (claunch-5e0uv): set while the opening is typed in,
+    cleared once a delivery is confirmed, and a record written again for the
+    same name starts unmarked."""
+    assert session_opening.record("w1", "the task") is True
+    assert session_opening.owed("w1") is None
+    assert session_opening.mark_owed("w1") is True
+    assert session_opening.owed("w1")["text"] == "the task"
+    # the rest of the record reads as before
+    assert session_opening.read("w1")["text"] == "the task"
+    assert session_opening.mark_landed("w1") is True
+    assert session_opening.owed("w1") is None
+    assert session_opening.mark_landed("w1") is False
+    session_opening.mark_owed("w1")
+    session_opening.record("w1", "a new session's task")
+    assert session_opening.owed("w1") is None
+
+
+def test_a_session_without_a_record_is_never_owed(home):
+    assert session_opening.mark_owed("ghost") is False
+    assert session_opening.owed("ghost") is None
+
+
 def test_the_routes_read_and_re_inject_the_recorded_opening(home, tmp_path):
     _register_py_harness()
     mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
@@ -271,6 +294,8 @@ def test_the_routes_read_and_re_inject_the_recorded_opening(home, tmp_path):
             assert "text" not in doc  # the reply does not repeat the block
             screen = await _screen_count(mgr.get("root"), "echo:do the thing", 2)
             assert screen.count("echo:do the thing") >= 2
+            # It landed both times: nothing is owed to a later resume.
+            assert session_opening.owed("root") is None
 
             # An unknown session is refused the way every session route does.
             resp = await client.get("/api/sessions/ghost/opening", headers=BEARER)
