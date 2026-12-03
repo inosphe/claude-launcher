@@ -231,9 +231,10 @@ def test_picker_assign_reuses_a_worker_only_for_followup_work():
     assert "자식 이슈" in prompt
     assert "같은 브랜치·PR" in prompt
     assert "앞 회차의 결과 위" in prompt
-    # Anything outside that set is a new child; the child cap is not a reason.
+    # Anything outside that set is a new child; the child count is not a
+    # reason (claunch-ndrel.1 removed the cap and reworded this sentence).
     assert "새 자식" in prompt
-    assert "자식 수 상한은" in prompt
+    assert "자식 수는" in prompt
     assert "근거가 아니다" in prompt
 
 
