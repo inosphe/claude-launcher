@@ -498,6 +498,35 @@ const server = http.createServer((req, res) => {
       "a pair with an open rerun request cannot be asked for again");
 
     /* 11. stopping a lease and running a waiting job here (claunch-i5bqz.22) */
+    /* The lease and queued-job rows keep their action buttons off the row's
+       text at a wide and a narrow width (claunch-i5bqz.25): the rectangles of
+       each button and of each body span are compared. */
+    const buttonsOverBody = () => page.evaluate(() => {
+      const textRect = (node) => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return range.getBoundingClientRect();
+      };
+      const hits = [];
+      for (const row of document.querySelectorAll(".window-pool .pool-lease, .window-pool .pool-waiting")) {
+        const bodies = [...row.querySelectorAll(":scope > span:not(.pool-lease-actions)")].map(textRect);
+        for (const button of row.querySelectorAll(".pool-lease-actions button")) {
+          const b = button.getBoundingClientRect();
+          for (const t of bodies) {
+            if (b.left < t.right && t.left < b.right && b.top < t.bottom && t.top < b.bottom) {
+              hits.push(`${row.className}: ${button.textContent}`);
+            }
+          }
+        }
+      }
+      return hits;
+    });
+    for (const width of [1280, 600]) {
+      await page.setViewportSize({ width, height: 900 });
+      assert.deepEqual(await buttonsOverBody(), [],
+        `at ${width} px no lease or queued-job button lies over the row's text`);
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
     const leaseRow = page.locator(".window-pool .pool-lease").first();
     const shown = await leaseRow.innerText();
     // fmtAge reads hours as "<h>h<mm>m": 7200 s of silence is "2h00m".
