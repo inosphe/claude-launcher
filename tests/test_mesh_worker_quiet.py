@@ -364,6 +364,101 @@ def test_a_member_that_is_still_owed_keeps_the_roster_visited(tmp_path, fast_wor
     asyncio.run(run())
 
 
+class _Toggle(_Terminal):
+    """Mid-turn until ``free``; then it takes the paste."""
+
+    def __init__(self, name: str = "s1"):
+        super().__init__(name)
+        self.free = False
+
+    def status(self) -> str:
+        return STATUS_IDLE if self.free else "busy"
+
+    async def deliver(self, block, force=False):
+        if not self.free:
+            return False
+        return await super().deliver(block, force)
+
+
+def test_an_owed_member_is_revisited_alone(tmp_path, fast_worker):
+    """The spend claunch-5m8qt answers: one busy recipient used to buy a visit
+    to every member of the roster on every tick -- 4,800 on the claunch mesh.
+    With nothing appended since the full pass, the members it found nothing
+    owed for are not visited again until the periodic pass."""
+
+    async def run():
+        sessions = {f"m{i}": _Terminal() for i in range(20)}
+        sessions["worker"] = _Busy()
+        mm, mesh = _mesh(tmp_path, sessions)
+        mm.busy_hold = 3600.0
+        await mm.send("team", "m0", "worker", "waiting for your turn")
+        async with _Worker(mm, mesh) as worker:
+            await worker.run(0.1)
+            first = len(worker.visited)
+            await worker.run(0.2)
+            later = worker.visited[first:]
+        assert later, "the owed member was not visited again"
+        assert set(later) == {"worker"}, (
+            f"members with nothing owed were visited again: "
+            f"{sorted(set(later) - {'worker'})}"
+        )
+
+    asyncio.run(run())
+
+
+def test_a_message_off_the_owed_list_is_delivered_on_the_next_tick(
+    tmp_path, fast_worker
+):
+    """While only the owed member is being revisited, a new message to any
+    other member is an append: it moves the key, so the next tick is a full
+    pass -- nothing waits for the periodic pass (5 s here, 30 s in
+    production; parent's condition 1 on the claunch-5m8qt plan)."""
+
+    async def run():
+        idle = _Terminal()
+        mm, mesh = _mesh(tmp_path, {"lead": _Terminal(), "worker": _Busy(),
+                                    "idle": idle})
+        mm.busy_hold = 3600.0
+        await mm.send("team", "lead", "worker", "waiting for your turn")
+        async with _Worker(mm, mesh) as worker:
+            await worker.run(0.1)  # full pass done; only "worker" is owed
+            await mm.send("team", "lead", "idle", "this one is yours")
+            await worker.run(0.1)
+        assert idle.delivered, "the message off the owed list waited"
+        assert "this one is yours" in idle.delivered[0]
+
+    asyncio.run(run())
+
+
+def test_an_owed_block_lands_once_and_in_order_when_the_turn_ends(
+    tmp_path, fast_worker
+):
+    """Revisiting only the owed member changes which members are visited,
+    not what a visit does: when the turn ends the whole block goes in once,
+    in the order it was sent, and is not typed again on later ticks."""
+
+    async def run():
+        term = _Toggle()
+        mm, mesh = _mesh(tmp_path, {"lead": _Terminal(), "worker": term,
+                                    **{f"m{i}": _Terminal() for i in range(5)}})
+        mm.busy_hold = 3600.0
+        await mm.send("team", "lead", "worker", "first")
+        await mm.send("team", "lead", "worker", "second")
+        async with _Worker(mm, mesh) as worker:
+            await worker.run(0.1)
+            assert not term.delivered
+            term.free = True
+            await worker.run(0.2)
+        assert len(term.delivered) == 1, (
+            f"the block was typed {len(term.delivered)} times"
+        )
+        block = term.delivered[0]
+        assert block.index("first") < block.index("second")
+        assert mesh.pending("worker") == []
+
+    asyncio.run(run())
+
+
 def test_the_periodic_pass_runs_with_no_change_at_all(tmp_path, monkeypatch):
     """A held member's respawn and a dead one coming back change no counter
     the key reads; the interval is what covers them."""
