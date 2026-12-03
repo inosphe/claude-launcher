@@ -89,15 +89,17 @@ import urllib.parse
 from pathlib import Path
 
 from . import daemon_client, mcp_rpc, store
+from .threads import store as thread_store
+from .threads.store import WORK_MAX_ITEMS, WORK_MAX_SESSIONS, WORK_STATES
 from claude_launcher import request_context
 
 INSTRUCTIONS = """\
 Session threads (thread_* tools): answer a "[claunch thread th-... ]" block
-with thread_reply there, in markdown. thread_ask asks a simple question, or
-posts a cflow run gate the user answers as in the run panel (qa_ask is for
-the QA pane); thread_topic states the thread's subject (the title stays the
-user's). When the user must act now, alert them in a thread (each message
-there is a dashboard notice). Guide: 'mcp-threads' pack.
+with thread_reply there, in markdown. thread_ask asks a simple question or
+posts a cflow run gate (qa_ask is for the QA pane); thread_topic states the
+thread's subject; thread_work_report posts a work list as a card. When the
+user must act now, alert them in a thread (each message there is a dashboard
+notice). Guide: 'mcp-threads' pack.
 """
 
 _TID = {"thread_id": {"type": "string", "description": "thread id (th-xxxxxx)"}}
@@ -339,6 +341,48 @@ TOOLS = [
                                   "thread_ask question and a message naming @user still do). For threads "
                                   "the workflow opens by rote (a review report); default false"}, **_FULL},
          "required": ["title"]}},
+    {"name": "thread_work_report",
+     "description": "Report the work you are watching -- your own items and the ones your children or "
+                    "peers hold -- as one card in a thread, instead of a hand-written bullet list. Each "
+                    "item is one row: what the work is, its beads issue, the sessions on it, a state from "
+                    "a fixed set and a one-line note. The pane draws the rows as a card with the issue and "
+                    "sessions as links; readers without the card (a terminal block, a notice, thread_read) "
+                    "get the same rows as a markdown list in the message body. The card is the state you "
+                    "saw when you wrote it: it does not update, so post a new one when the picture has "
+                    "changed, not on a timer. Give 'thread_id' to post in a thread whose topic this "
+                    "belongs to, or 'thread_title' to open a new thread for it. 'text' is your own lead "
+                    "above the card (what just happened, what the reader should look at); the rows go in "
+                    "'items', not in 'text'.",
+     "inputSchema": {"type": "object", "properties": {
+         **_TID,
+         "thread_title": {"type": "string",
+                          "description": "instead of thread_id: open a new thread with this title (one "
+                                         "line naming the subject) and post the card as its first message"},
+         "heading": {"type": "string",
+                     "description": "the card's heading, one line (default '작업 현황')"},
+         "text": {"type": "string", "description": "your lead above the card, in markdown (optional)"},
+         "items": {"type": "array", "minItems": 1, "maxItems": WORK_MAX_ITEMS,
+                   "description": f"the rows, at most {WORK_MAX_ITEMS}, in the order to read them",
+                   "items": {"type": "object", "properties": {
+                       "title": {"type": "string",
+                                 "description": "what the work is, one line the user recognises"},
+                       "state": {"type": "string", "enum": list(WORK_STATES),
+                                 "description": "todo: not started; doing: being worked on; review: in "
+                                                "review; waiting: waits on a person or another change; "
+                                                "blocked: cannot proceed; landed: merged; done: finished "
+                                                "(nothing to merge, or merged and confirmed); stopped: "
+                                                "dropped or ended unfinished"},
+                       "issue": {"type": "string", "description": "its beads issue id, when it has one"},
+                       "sessions": {"type": "array", "items": {"type": "string"},
+                                    "description": "session names on it (sNNNN, sNNNN-x; a session of "
+                                                   "another daemon as <session>@<daemon>), at most "
+                                                   f"{WORK_MAX_SESSIONS}"},
+                       "note": {"type": "string",
+                                "description": "one line the state does not say: what step it is at, "
+                                               "what it waits on, the commit or PR"}},
+                       "required": ["title", "state"]}},
+         **_FULL},
+         "required": ["items"]}},
     {"name": "thread_invite",
      "description": "Invite another session into one of your threads as a guest. Its role is the brief you "
                     "give it: a preset ('reviewer' -- the default: reads and advises, does not do the work; "
@@ -557,6 +601,9 @@ def _brief_read(doc: dict, bodies: str = "preview") -> dict:
         # carried twice when both are in the page
         out["messages"] = [{k: v for k, v in m.items() if k != "reply_to_message"} if isinstance(m, dict) else m
                            for m in doc["messages"]]
+        # A work report's rows are in its body as text (claunch-z9bx5); the
+        # card's data would carry them a second time.
+        out["messages"] = [_without_work_rows(m) for m in out["messages"]]
         if bodies == "preview":
             cut = 0
             previewed = []
@@ -573,6 +620,13 @@ def _brief_read(doc: dict, bodies: str = "preview") -> dict:
                 out["note"] = (f"{cut} message body(ies) cut to {BODY_PREVIEW} characters (body_chars is "
                                "the whole length); pass bodies=\"full\" (or full=true) for the whole text")
     return out
+
+
+def _without_work_rows(m):
+    work = m.get("data", {}).get("work_report") if isinstance(m, dict) and isinstance(m.get("data"), dict) else None
+    if not isinstance(work, dict):
+        return m
+    return {**m, "data": {**m["data"], "work_report": {"items": len(work.get("items") or [])}}}
 
 
 def _brief_write(res: dict) -> dict:
@@ -735,6 +789,31 @@ def _write(c, me: str, name: str, args: dict) -> dict:
         if images:
             body["images"] = _stage_images(c, images)
         return _masked(c.post("/api/threads", body))
+    if name == "thread_work_report":
+        work = {"items": args.get("items")}
+        if args.get("heading"):
+            work["heading"] = args["heading"]
+        tid = str(args.get("thread_id") or "").strip()
+        title = str(args.get("thread_title") or "").strip()
+        if bool(tid) == bool(title):
+            raise ThreadMcpError("give thread_id (an existing thread) or thread_title (a new one), not both")
+        # Checked here first, so a report that would be refused does not leave
+        # an empty thread behind when it was to open one.
+        try:
+            thread_store.work_report(work)
+        except thread_store.ThreadError as exc:
+            raise ThreadMcpError(str(exc)) from None
+        opened = None
+        if title:
+            opened = _masked(c.post("/api/threads", {"session": me, "title": title}))
+            tid = str(((opened or {}).get("thread") or {}).get("id") or "")
+            if not tid:
+                raise ThreadMcpError("the thread was not opened: the daemon's answer names no thread id")
+        body = {"session": me, "text": args.get("text") or "", "work": work}
+        res = _masked(c.post(f"/api/threads/{tid}/messages", body))
+        if opened is not None and isinstance(res, dict):
+            res["opened"] = True
+        return res
     if name == "thread_invite":
         guest = str(args.get("session") or "").strip()
         if not guest:

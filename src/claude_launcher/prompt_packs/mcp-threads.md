@@ -60,6 +60,38 @@ the owner when the user writes it (the owner answers). A mention
 carries one. Use it whenever your answer is about one earlier message; a
 reply the user makes from the pane carries the same reference.
 
+### Reporting the work you watch: thread_work_report
+
+When a message would list several pieces of work with who is on each and
+where each stands -- a leader's children, the issues of one request, your own
+queue -- post it with `thread_work_report` instead of writing the list by
+hand in `thread_reply`. The pane draws it as one card, the same shape every
+time, with each issue and session as a link.
+
+- `items` is the list, in the order to read it. Each item has a `title` (what
+  the work is, in words the user recognises), a `state`, and where they exist
+  its `issue` id and the `sessions` on it. `note` is one line the state does
+  not say: the step it is at, what it waits on, the commit or PR.
+- `state` is one of `todo`, `doing`, `review`, `waiting`, `blocked`, `landed`,
+  `done`, `stopped`. Pick the one that is true now; put the detail in `note`
+  rather than stretching a state to mean it.
+- `text` is your own lead above the card: what just changed, what the user
+  should look at. Do not repeat the rows in it. A report that is only the
+  card needs no `text`.
+- Give `thread_id` when the report belongs to a thread's topic, or
+  `thread_title` to open a new thread for it (see "One thread, one topic").
+- List what the reader needs to follow, not everything you can see: the items
+  of the subject at hand, and only sessions that are actually on them. Read
+  the states from the board and the sessions' runs before you write them; a
+  state you did not check is not a report.
+- The card is the state you saw when you wrote it and does not update. Post a
+  new one when the picture has changed -- an item landed, a session was
+  added, something is blocked -- not on a timer, and not for one item's
+  progress note. Each card is a message and raises a notice like any other.
+- A single item's result, a question, or a decision is still a plain
+  `thread_reply`. Readers that draw no card (a guest's terminal block, a
+  notice, `thread_read`) get the same rows as a markdown list in the body.
+
 ### Asking the user: thread_ask vs qa_ask
 
 `thread_ask` asks the user a simple question in a thread — `type` 'approve'

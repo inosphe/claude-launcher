@@ -1093,7 +1093,19 @@
     if (thread && thread.session) meta.append(paneLink(m, thread));
     msg.append(meta);
     if (m.reply_to) msg.append(quoteOf(m, thread));
-    if (m.body) msg.append(body(node("div", "thh-body"), m.body, thread && thread.id));
+    // A work report (claunch-z9bx5): the pane's card, from the same module.
+    // The body repeats the rows as text for readers without the card, so the
+    // card stands in its place and only the author's lead is drawn above it.
+    const work = typeof pane().workOf === "function" ? pane().workOf(m) : null;
+    const shown = work ? (work.lead || "") : m.body;
+    if (shown) msg.append(body(node("div", "thh-body"), shown, thread && thread.id));
+    if (work) {
+      const card = pane().workCard(work);
+      if (typeof card.addEventListener === "function") {
+        card.addEventListener("click", (e) => { if (typeof e.stopPropagation === "function") e.stopPropagation(); });
+      }
+      msg.append(card);
+    }
     // An embedded message (claunch-8aw16.10): the same card the pane draws,
     // from the same module -- one renderer for both screens. Here the card's
     // anchor is the whole click: its address opens the thread (and the message)

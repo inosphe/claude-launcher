@@ -2064,6 +2064,15 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                 return web.json_response(
                     {"error": "attachments and embeds do not cross to a thread of another daemon"}, status=400)
             out = {"text": body.get("text")}
+            if body.get("work"):
+                # A work report (claunch-z9bx5) crosses as its text form: the
+                # other daemon keeps the thread, and the card's data is this
+                # store's to keep.
+                try:
+                    out["text"] = thread_store.work_report_body(
+                        body.get("text"), thread_store.work_report(body.get("work")))
+                except thread_store.ThreadError as exc:
+                    return store_error(exc)
             if body.get("reply_to"):
                 out["reply_to"] = body["reply_to"]
             return await shadow_threads.relay_guest(app, actor, pointer, "/peer/shadow/guest/post", out)
@@ -2076,7 +2085,8 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if err:
             return err
         res, err = await call(threads.post, actor, request.match_info["id"], body.get("text"), images=images,
-                              files=files, reply_to=body.get("reply_to"), embeds=body.get("embeds"))
+                              files=files, reply_to=body.get("reply_to"), embeds=body.get("embeds"),
+                              work=body.get("work"))
         mark("store")
         if err:
             await unkeep_attachments(images, files)

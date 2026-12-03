@@ -627,7 +627,7 @@ def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
         "closed_seq": r["closed_seq"] if "closed_seq" in r.keys() else 0,
         "new_posts": (max(0, int(r["last_seq"]) - int(r["closed_seq"]))
                       if r["status"] == "closed" and "closed_seq" in r.keys() else 0),
-        "last": last,
+        "last": _last_without_work_rows(last),
         "created_at": r["created_at"],
         "updated_at": r["updated_at"],
     }
@@ -761,6 +761,136 @@ def _embeds(value) -> Optional[str]:
         seen.add(("msg", mid))
         out.append({"thread": tid, "id": mid})
     return json.dumps(out, ensure_ascii=False)
+
+
+#: A work report (claunch-z9bx5): the list of work a session is watching and
+#: the sessions each item belongs to, written as one message the pane draws as
+#: a card. The states are a closed set so the card can mark each row the same
+#: way in every report; what a state does not say goes in the row's ``note``.
+WORK_STATES = ("todo", "doing", "review", "waiting", "blocked", "landed", "done", "stopped")
+#: The states as the card and the text form print them.
+WORK_STATE_LABELS = {"todo": "예정", "doing": "진행 중", "review": "리뷰 중", "waiting": "대기",
+                     "blocked": "막힘", "landed": "착지됨", "done": "완료", "stopped": "중단"}
+WORK_MAX_ITEMS = 30
+WORK_MAX_SESSIONS = 8
+WORK_MAX_HEADING = 200
+WORK_MAX_TITLE = 300
+WORK_MAX_NOTE = 500
+WORK_ISSUE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,79}")
+WORK_SESSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,79}(@[A-Za-z0-9_.\-]{1,80})?")
+WORK_HEADING = "작업 현황"
+
+
+def _last_without_work_rows(last: Optional[dict]) -> Optional[dict]:
+    """A thread row's last message without a work report's rows.
+
+    The row rides in every thread list, which is polled; the rows are in the
+    message itself (and, as text, in its body), so the row keeps only their
+    count. A copy: the caller's message keeps its data."""
+    work = (last.get("data") or {}).get("work_report") if isinstance(last, dict) else None
+    if not isinstance(work, dict):
+        return last
+    return {**last, "data": {**last["data"], "work_report": {"items": len(work.get("items") or [])}}}
+
+
+def work_report(value) -> Optional[dict]:
+    """A work report as the store keeps it, or None when none was given.
+
+    ``{"heading"?: str, "items": [{"title": str, "state": str, "issue"?: str,
+    "sessions"?: [str], "note"?: str}]}``. Every item names what the work is
+    and one of :data:`WORK_STATES`; the issue id and the session names are
+    kept as written (the pane links them, nothing is resolved here), so the
+    report is the state its author saw when it was written."""
+    if value in (None, {}):
+        return None
+    if not isinstance(value, dict):
+        raise ThreadError("work must be an object with 'items'")
+    unknown = sorted(set(value) - {"heading", "items"})
+    if unknown:
+        raise ThreadError("work has no field " + ", ".join(unknown) + ": it holds 'heading' and 'items'")
+    items = value.get("items")
+    if not isinstance(items, list) or not items:
+        raise ThreadError("work.items must be a non-empty list")
+    if len(items) > WORK_MAX_ITEMS:
+        raise ThreadError(f"work.items holds at most {WORK_MAX_ITEMS} items")
+    out: dict = {}
+    heading = value.get("heading")
+    if heading not in (None, ""):
+        out["heading"] = _work_line(heading, "work.heading", WORK_MAX_HEADING)
+    rows = []
+    for n, raw in enumerate(items, 1):
+        where = f"work.items[{n}]"
+        if not isinstance(raw, dict):
+            raise ThreadError(f"{where} must be an object")
+        extra = sorted(set(raw) - {"title", "state", "issue", "sessions", "note"})
+        if extra:
+            raise ThreadError(f"{where} has no field " + ", ".join(extra)
+                              + ": an item holds title, state, issue, sessions, note")
+        row = {"title": _work_line(raw.get("title"), f"{where}.title", WORK_MAX_TITLE)}
+        state = raw.get("state")
+        if state not in WORK_STATES:
+            raise ThreadError(f"{where}.state is one of " + ", ".join(WORK_STATES))
+        row["state"] = state
+        issue = raw.get("issue")
+        if issue not in (None, ""):
+            issue = str(issue).strip()
+            if not WORK_ISSUE_RE.fullmatch(issue):
+                raise ThreadError(f"{where}.issue {issue!r} is not an issue id")
+            row["issue"] = issue
+        sessions = raw.get("sessions")
+        if sessions not in (None, []):
+            if not isinstance(sessions, list):
+                raise ThreadError(f"{where}.sessions must be a list of session names")
+            if len(sessions) > WORK_MAX_SESSIONS:
+                raise ThreadError(f"{where}.sessions holds at most {WORK_MAX_SESSIONS} names")
+            names = []
+            for s in sessions:
+                name = str(s).strip().lstrip("@") if isinstance(s, str) else ""
+                if not WORK_SESSION_RE.fullmatch(name):
+                    raise ThreadError(f"{where}.sessions holds {s!r}, which is not a session name")
+                if name not in names:
+                    names.append(name)
+            row["sessions"] = names
+        note = raw.get("note")
+        if note not in (None, ""):
+            row["note"] = _work_line(note, f"{where}.note", WORK_MAX_NOTE)
+        rows.append(row)
+    out["items"] = rows
+    return out
+
+
+def _work_line(value, what: str, limit: int) -> str:
+    """One line of a work report: text, trimmed, with no line break."""
+    if not isinstance(value, str) or not value.strip():
+        raise ThreadError(f"{what} is required")
+    line = " ".join(value.split())
+    if len(line) > limit:
+        raise ThreadError(f"{what} is at most {limit} characters")
+    return line
+
+
+def work_report_text(report: dict) -> str:
+    """The report as markdown: what a reader without the card gets (a block
+    typed into a terminal, a notice, ``thread_read``, the CLI). One row per
+    item -- state, title, then the issue and sessions in brackets, then the
+    note -- which is the form the reports were written in by hand."""
+    lines = [f"**{report.get('heading') or WORK_HEADING}** ({len(report['items'])}건)"]
+    for row in report["items"]:
+        line = f"- [{WORK_STATE_LABELS[row['state']]}] {row['title']}"
+        refs = ([row["issue"]] if row.get("issue") else []) + list(row.get("sessions") or [])
+        if refs:
+            line += " (" + ", ".join(refs) + ")"
+        if row.get("note"):
+            line += f" — {row['note']}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def work_report_body(text, report: dict) -> str:
+    """The body of a work report message: the author's own lead text, if any,
+    then the report's text form."""
+    lead = text.strip() if isinstance(text, str) else ""
+    return (lead + "\n\n" if lead else "") + work_report_text(report)
 
 
 def _kind(value) -> str:
@@ -1269,7 +1399,7 @@ class ThreadStore:
                     "message": message, "created": created}
 
     def post(self, actor: str, tid: str, text, *, images=None, kind=None, ref=None, data=None,
-             system: bool = False, files=None, reply_to=None, embeds=None) -> dict:
+             system: bool = False, files=None, reply_to=None, embeds=None, work=None) -> dict:
         """A message: text, attached ``images``, or both. ``kind``, ``ref``
         and ``data`` give it an operator conversation's structure; ``system``
         writes it as the daemon (``author`` ``system``) on ``actor``'s
@@ -1278,7 +1408,18 @@ class ThreadStore:
         no message of this thread is refused, so a reply never points at a
         conversation the thread does not hold. ``embeds`` names messages of
         **other** threads to show as cards (claunch-8aw16.10): references
-        only, resolved when the thread is read."""
+        only, resolved when the thread is read. ``work`` makes the message a
+        work report (claunch-z9bx5, :func:`work_report`): the report is kept
+        in ``data["work_report"]`` with the author's own text as its ``lead``,
+        and the body carries the lead followed by the report's text form, so
+        every reader that draws no card still gets the report."""
+        report = work_report(work)
+        if report is not None:
+            if data or kind not in (None, "message"):
+                raise ThreadError("a work report is a plain message: it takes no kind or data")
+            lead = text.strip() if isinstance(text, str) else ""
+            text = work_report_body(text, report)
+            data = {"work_report": {**report, "lead": lead} if lead else report}
         images = _images(images)
         files = _files(files)
         body = _text(text, "text", MAX_BODY, required=not (images or files))
