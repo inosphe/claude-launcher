@@ -3135,6 +3135,136 @@ def settle_signalled(state: dict) -> bool:
     return False
 
 
+def _v2_identity(st) -> Optional[tuple]:
+    """What changes whenever the run's committed state does, read without
+    opening the database (claunch-1jy63.1): the checkpoint's stat and its
+    SQLite file change counter (header bytes 24-27, bumped by every write
+    transaction -- the same pair :func:`..cflow2.checkpoint._identity` keys its
+    cache on), or the stat of a JSON-only run's ``state.json`` (rewritten by
+    rename, so a write moves its inode). None when neither file is readable.
+
+    Taken BEFORE the state is read: a write that lands in between makes the
+    kept identity older than the state kept beside it, so the next pass sees
+    a new identity and reads again. The other order could pair a new identity
+    with an old state and keep it until the run is written again."""
+    path = st.checkpoint_path
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        try:
+            s = os.stat(st.state_path)
+        except OSError:
+            return None
+        return ("json", s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns)
+    except OSError:
+        return None
+    try:
+        s = os.fstat(fd)
+        header = os.read(fd, 28)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return ("ckpt", s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, header[24:28])
+
+
+class _V2Slot:
+    """The part of a v2 run's state the event clock's two v2 passes judge on,
+    with the store to read the rest from when a pass needs it."""
+
+    __slots__ = ("st", "scope", "run_id", "status", "parent", "next_round",
+                 "driver", "driver_parent", "settle", "workflow")
+
+    def __init__(self, st, scope: str, state: dict) -> None:
+        self.st = st
+        self.scope = scope
+        self.run_id = str(state.get("run_id") or "")
+        self.status = state.get("status")
+        self.parent = bool(state.get("parent"))
+        self.next_round = bool(state.get("next_round"))
+        self.driver = cflow2_runtime.driver_of(state)
+        self.driver_parent = str(state.get(cflow2_runtime.DRIVER_PARENT) or "")
+        self.settle = settle_signalled(state)
+        self.workflow = str(state.get("workflow") or "?")
+
+
+class _V2Index:
+    """Each v2 main run under the scanned sessions' directories, read once
+    per pass and re-read only when it was written (claunch-1jy63.1).
+
+    The two v2 passes of :meth:`RunEventClock.scan` used to read, for every
+    session, every run in that session's directory and then keep the ones
+    the session drives. Sessions share directories (27 sessions over one
+    checkout of 1,193 runs on 2026-12-04), so one pass made 46,388 state
+    reads for 3,620 distinct runs: 24.8 s of the 34 s a pass cost. The index
+    lists each directory once, reads each run once, and between passes keeps
+    a run's judged fields only while :func:`_v2_identity` is unchanged.
+    Runs that left the listing are dropped from the cache in the same pass."""
+
+    def __init__(self) -> None:
+        self._kept: Dict[Tuple[str, str], Tuple[tuple, _V2Slot]] = {}
+        #: Reads this pass actually made (the rest came from the cache);
+        #: read by the tests and the cost measurement.
+        self.loads = 0
+
+    def by_driver(self, cwds) -> Dict[str, Dict[str, List[_V2Slot]]]:
+        """``raw cwd -> driver -> main runs`` for each directory in ``cwds``;
+        a directory that cannot be listed is absent. Side runs and nested
+        runs are left out, as both passes leave them out."""
+        self.loads = 0
+        out: Dict[str, Dict[str, List[_V2Slot]]] = {}
+        seen: Set[Tuple[str, str]] = set()
+        listed: Dict[str, Optional[Dict[str, List[_V2Slot]]]] = {}
+        for cwd in cwds:
+            if cwd in out:
+                continue
+            try:
+                key = str(cflow2_store.resolve_cwd(cwd))
+            except Exception:
+                continue
+            if key not in listed:
+                listed[key] = self._list(cwd, seen)
+            if listed[key] is not None:
+                out[cwd] = listed[key]
+        for key in [k for k in self._kept if k not in seen]:
+            del self._kept[key]
+        return out
+
+    def _list(self, cwd: str, seen: Set[Tuple[str, str]]
+              ) -> Optional[Dict[str, List[_V2Slot]]]:
+        try:
+            scopes = cflow2_store.list_scopes(cwd)
+        except Exception:
+            return None
+        drivers: Dict[str, List[_V2Slot]] = {}
+        for scope in scopes:
+            if cflow2_store.side_of(scope):
+                continue
+            st = cflow2_runtime.RunStore(cwd, scope)
+            key = (str(st.cwd), scope)
+            seen.add(key)
+            ident = _v2_identity(st)
+            kept = self._kept.get(key)
+            if ident is not None and kept is not None and kept[0] == ident:
+                slot = kept[1]
+            else:
+                try:
+                    state = st.load_state()
+                except Exception:
+                    self._kept.pop(key, None)
+                    continue
+                self.loads += 1
+                slot = _V2Slot(st, scope, state)
+                if ident is not None:
+                    self._kept[key] = (ident, slot)
+                else:
+                    self._kept.pop(key, None)
+            if slot.parent:
+                continue
+            drivers.setdefault(slot.driver, []).append(slot)
+        return drivers
+
+
 class RunEventClock:
     """Tells a run's overseer when the run stops being its own agent's.
 
@@ -3246,6 +3376,9 @@ class RunEventClock:
         #: parent (claunch-vjp4y): ``(run_id, owed items)``. In memory, same
         #: trade as the rest -- a restart re-sends at most one line per run.
         self._v2_gates: Dict[Tuple[str, str], tuple] = {}
+        #: The v2 runs under the scanned sessions' directories, shared by the
+        #: two v2 passes and re-read only when written (claunch-1jy63.1).
+        self._v2_index = _V2Index()
         #: One-shot done runs whose session is queued for the end-sequence.
         #: scan() fills this; the loop drains it into :meth:`_finish_end`
         #: tasks. Same in-memory trade as the reminder's timers.
@@ -3424,13 +3557,29 @@ class RunEventClock:
                 and prev[1] in _RUNNING
             ):
                 events.append(self._event(cwd, scope, "round-done", payload))
-        self._scan_v2_ends(kill_on_end)
-        events.extend(self._scan_v2_gates(enabled))
+        runs = self._v2_runs()
+        self._scan_v2_ends(kill_on_end, runs)
+        events.extend(self._scan_v2_gates(enabled, runs))
         events.extend(self._exit_events(enabled))
         for key in list(self._seen):
             if key not in live:
                 del self._seen[key]
         return events
+
+    def _v2_runs(self):
+        """The index both v2 passes of one scan read: every directory of a
+        live or held session, listed and read once (claunch-1jy63.1). None
+        when the session list cannot be read -- each pass then reads its own,
+        and fails the same way it always did."""
+        try:
+            cwds = [
+                str(getattr(getattr(s, "sdef", None), "cwd", "") or "")
+                for s in self.manager.list()
+                if not getattr(s, "exited", True) or getattr(s, "held_at", None)
+            ]
+        except Exception:
+            return None
+        return self._v2_index.by_driver(cwds)
 
     def session_exited(self, session) -> None:
         """Exit hook (``SessionManager.exit_hooks``): note an ending nobody
@@ -3500,7 +3649,7 @@ class RunEventClock:
             "block": event_block(scope, kind, payload),
         }
 
-    def _scan_v2_gates(self, enabled: bool) -> List[dict]:
+    def _scan_v2_gates(self, enabled: bool, runs=None) -> List[dict]:
         """Tell a driver's parent when its child's v2 run waits on a person
         (claunch-vjp4y).
 
@@ -3529,7 +3678,7 @@ class RunEventClock:
         signatures move even while it is off, so turning it back on does not
         replay every gate that opened in the dark.
         """
-        from ..cflow2 import runtime as v2_runtime, store as v2_store
+        from ..cflow2 import runtime as v2_runtime
         from . import cflow2_web
 
         events: List[dict] = []
@@ -3546,43 +3695,33 @@ class RunEventClock:
             ]
         except Exception:
             return events
+        if runs is None:
+            runs = self._v2_index.by_driver(
+                str(getattr(getattr(s, "sdef", None), "cwd", "") or "") for s in sessions)
         live = set()
         for session in sessions:
             sdef = getattr(session, "sdef", None)
             name = str(getattr(sdef, "name", "") or "")
             cwd = str(getattr(sdef, "cwd", "") or "")
             parent = str(getattr(sdef, "parent", "") or "")
-            if not name or not cwd:
+            if not name or not cwd or cwd not in runs:
                 continue
-            try:
-                scopes = v2_store.list_scopes(cwd)
-            except Exception:
-                continue
-            for scope in scopes:
-                if v2_store.side_of(scope):
-                    continue
-                st = v2_runtime.RunStore(cwd, scope)
-                try:
-                    state = st.load_state()
-                except Exception:
-                    continue
-                if state.get("parent"):
-                    # A nested run (a ``calls`` slot) is not the session's own
-                    # run and ``parent`` here names its slot, not a session.
-                    # ``rail_entry`` and ``flow_gates`` only list the session's
-                    # own run, so a line for this scope would name the main run
-                    # from ``session_of(scope)`` and point the parent at a gate
-                    # that is not there (peer review of claunch-vjp4y). The
-                    # slot's gate is answered by whoever reads the slot's run.
-                    continue
-                if v2_runtime.driver_of(state) != name:
-                    continue
+            # A nested run (a ``calls`` slot) is not in the index: it is not
+            # the session's own run and ``parent`` there names its slot, not a
+            # session. ``rail_entry`` and ``flow_gates`` only list the
+            # session's own run, so a line for it would name the main run from
+            # ``session_of(scope)`` and point the parent at a gate that is not
+            # there (peer review of claunch-vjp4y). The slot's gate is
+            # answered by whoever reads the slot's run.
+            for slot in runs[cwd].get(name, ()):
+                st, scope = slot.st, slot.scope
                 key = (str(st.cwd), scope)
                 live.add(key)
-                self._sync_driver_parent(st, state, parent)
+                self._sync_driver_parent(
+                    st, {v2_runtime.DRIVER_PARENT: slot.driver_parent}, parent)
                 owed: List[str] = []
                 entry: dict = {}
-                if parent and state.get("status") in v2_runtime.LIVE_STATUSES:
+                if parent and slot.status in v2_runtime.LIVE_STATUSES:
                     try:
                         entry = cflow2_web.rail_entry(str(st.cwd), scope) or {}
                     except Exception:
@@ -3592,7 +3731,7 @@ class RunEventClock:
                 # ``{} -> {gate}`` is exactly the transition worth a line, and
                 # popping the empty state would swallow the next gate as a
                 # first sight.
-                sig = (str(state.get("run_id") or ""), tuple(owed))
+                sig = (slot.run_id, tuple(owed))
                 previous = self._v2_gates.get(key)
                 self._v2_gates[key] = sig
                 if previous is None or previous == sig or not enabled or not owed:
@@ -3601,8 +3740,7 @@ class RunEventClock:
                     "cwd": str(st.cwd), "scope": scope, "kind": "child-gate",
                     "to": parent,
                     "block": child_gate_block(
-                        scope, str(state.get("workflow") or "?"),
-                        str(state.get("run_id") or "-"), owed,
+                        scope, slot.workflow, slot.run_id or "-", owed,
                         entry.get("answers")),
                 })
         for key in list(self._v2_gates):
@@ -3633,7 +3771,7 @@ class RunEventClock:
         except Exception as exc:  # noqa: BLE001 - retried next pass
             log.debug("cflow2 driver_parent not refreshed for %s: %s", st.scope, exc)
 
-    def _scan_v2_ends(self, kill_on_end: bool) -> None:
+    def _scan_v2_ends(self, kill_on_end: bool, runs=None) -> None:
         """Kill-on-end for cflow v2 runs (claunch-du6mx).
 
         The v1 pass above reads the v1 registry only, so a v2 one-shot run
@@ -3652,46 +3790,26 @@ class RunEventClock:
         is the driver's own: ``session_for``'s canonical cwd and name, so
         every later lookup in the end-sequence finds the same session.
         """
-        from ..cflow2 import runtime as v2_runtime, store as v2_store
+        from ..cflow2 import runtime as v2_runtime
 
         try:
             sessions = [s for s in self.manager.list() if not getattr(s, "exited", True)]
         except Exception:
             return
+        if runs is None:
+            runs = self._v2_index.by_driver(
+                str(getattr(getattr(s, "sdef", None), "cwd", "") or "") for s in sessions)
         for session in sessions:
             sdef = getattr(session, "sdef", None)
             name = str(getattr(sdef, "name", "") or "")
             cwd = str(getattr(sdef, "cwd", "") or "")
-            if not name or not cwd:
+            if not name or not cwd or cwd not in runs:
                 continue
-            try:
-                scopes = v2_store.list_scopes(cwd)
-            except Exception:
-                continue
-            for scope in scopes:
-                if v2_store.side_of(scope):
-                    continue
-                st = v2_runtime.RunStore(cwd, scope)
-                try:
-                    state = st.load_state()
-                except Exception:
-                    continue
-                run_id = str(state.get("run_id") or "")
-                if (
-                    run_id
-                    and state.get("status") != v2_runtime.ST_DONE
-                    and not state.get("parent")
-                    and v2_runtime.driver_of(state) == name
-                    and settle_signalled(state)
-                ):
+            for slot in runs[cwd].get(name, ()):
+                st, scope, run_id = slot.st, slot.scope, slot.run_id
+                if run_id and slot.status != v2_runtime.ST_DONE and slot.settle:
                     self._queue_settle_reap(name, run_id)
-                if (
-                    not run_id
-                    or state.get("status") != v2_runtime.ST_DONE
-                    or state.get("parent")
-                    or state.get("next_round")
-                    or v2_runtime.driver_of(state) != name
-                ):
+                if not run_id or slot.status != v2_runtime.ST_DONE or slot.next_round:
                     continue
                 key = (str(st.cwd), scope, "cflow2:" + run_id)
                 if key in self._end_done:
@@ -3710,7 +3828,7 @@ class RunEventClock:
                     continue
                 if session_for(self.manager, v1_cwd, name) is not session:
                     continue
-                workflow = str(state.get("workflow") or "?")
+                workflow = slot.workflow
                 block = end_block(
                     name, run_id, workflow,
                     keep_alive=bool(session.sdef.keep_alive),
