@@ -314,6 +314,74 @@ def test_gather_reads_board_comments_daemon_and_marks_failures(tmp_path):
     assert sr.classify(f)[0] == sr.CANNOT_TELL
 
 
+def test_assignee_without_a_daemon_record_has_no_mover():
+    # claunch-qau1c.1: a session the daemon has no record of is gone, the same
+    # as an exited one -- not "cannot tell", which wakes the session every poll
+    code, items = run(issues=[issue("a", assignee="gone")], comments={"a": []},
+                      sessions={"gone": {"missing": True}})
+    assert code == sr.NOBODY
+    assert items[0].mover == sr.MOVER_NONE
+    assert "기록이 없다" in items[0].note
+
+
+def _gather_with_assignee_error(tmp_path, exc):
+    class Client(FakeClient):
+        def get(self, path):
+            if path == "/api/sessions/o":
+                raise exc
+            return super().get(path)
+
+    def run_json(argv, cwd=None):
+        if argv[:3] == ["claunch", "beads", "list"]:
+            return [issue("a", assignee="o")], ""
+        return [], ""
+
+    client = Client({
+        f"/api/sessions/{ME}": {"status": "busy", "parent": "lead"},
+        f"/api/sessions/{ME}/children": {"children": []},
+        "/api/kill-requests": {"requests": []},
+        "/api/adopt-requests": {"requests": []},
+        "/api/sessions/lead": {"status": "idle"},
+    })
+    return sr.gather(ME, ME, str(tmp_path), client=client, run_json=run_json)
+
+
+def _item_for(f, ident):
+    # no run in tmp_path, so the run's own sources are unreadable: read the
+    # assignee's item rather than the whole verdict
+    return next(i for i in sr.classify(f)[1] if i.ident == ident)
+
+
+@pytest.mark.parametrize("status, message", [
+    # what the daemon answers today: manager.get's ManagerError, mapped to 400
+    (400, "GET /api/sessions/o: no session named 'o'"),
+    (404, "GET /api/sessions/o: not found"),
+])
+def test_gather_marks_a_session_the_daemon_has_no_record_of(tmp_path, status, message):
+    from claude_launcher.daemon_client import DaemonClientError
+
+    f = _gather_with_assignee_error(tmp_path, DaemonClientError(message, status=status))
+    assert f["sessions"]["o"] == {"missing": True}
+    assert _item_for(f, "a").code == sr.NOBODY
+
+
+@pytest.mark.parametrize("exc", [
+    "unreachable", "timeout", "server", "other-400",
+])
+def test_gather_keeps_other_daemon_errors_cannot_tell(tmp_path, exc):
+    from claude_launcher.daemon_client import DaemonClientError
+
+    err = {
+        "unreachable": DaemonClientError("cannot reach daemon"),
+        "timeout": DaemonClientError("GET /api/sessions/o: timed out", timed_out=True),
+        "server": DaemonClientError("GET /api/sessions/o: boom", status=500),
+        "other-400": DaemonClientError("GET /api/sessions/o: bad request", status=400),
+    }[exc]
+    f = _gather_with_assignee_error(tmp_path, err)
+    assert f["sessions"]["o"] is None
+    assert _item_for(f, "a").code == sr.CANNOT_TELL
+
+
 def test_gather_without_a_board_or_daemon_cannot_tell(tmp_path, monkeypatch):
     from claude_launcher import daemon_client
 

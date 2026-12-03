@@ -191,8 +191,19 @@ def registered_self_improve(comments_by_issue: Dict[str, List[Dict[str, Any]]],
     return out
 
 
+#: A ``sessions`` value for a session the daemon has no record of.
+MISSING: Dict[str, Any] = {"missing": True}
+
+
+def _missing(info: Any) -> bool:
+    return isinstance(info, dict) and info.get("missing") is True
+
+
 def _alive(info: Optional[Dict[str, Any]]) -> Optional[bool]:
-    """True live, False gone, None unknown."""
+    """True live, False gone, None unknown. A session the daemon has no
+    record of (:data:`MISSING`) is gone, the same as an exited one."""
+    if _missing(info):
+        return False
     if not isinstance(info, dict) or "status" not in info:
         return None
     status = str(info.get("status") or "")
@@ -260,8 +271,9 @@ def classify_issue(issue: Dict[str, Any], comments: Optional[List[Dict[str, Any]
             return Item(ident, CANNOT_TELL, MOVER_UNKNOWN, f"assignee {assignee}의 상태를 읽지 못했다")
         if live:
             return Item(ident, WAITING, MOVER_OTHER, f"assignee {assignee}(살아 있음)가 닫기를 기다린다")
+        gone = ("데몬에 기록이 없다" if _missing(sessions.get(assignee)) else "종료됐다")
         return Item(ident, NOBODY, MOVER_NONE,
-                    f"assignee {assignee}가 종료됐다 — 보드에 남아 다음 adoption이 이어받는다")
+                    f"assignee {assignee}가 {gone} — 보드에 남아 다음 adoption이 이어받는다")
     if {"user", "verify"} <= labels:
         return Item(ident, NOBODY, MOVER_PERSON,
                     f"assignee 없음, 라벨 user·verify — 사용자가 확인한 뒤 `claunch beads close {ident}`")
@@ -415,6 +427,25 @@ def _get(client, path: str) -> Any:
         return None
 
 
+def _no_record(exc: Exception) -> bool:
+    """Did the daemon answer that it has no such session? It does so with 400
+    ``no session named '<name>'`` (``manager.get``'s ManagerError through the
+    API's error middleware); a 404 is read the same way. An unreachable
+    daemon, a timeout, a 5xx or any other refusal is not an answer about the
+    session (claunch-qau1c.1)."""
+    status = getattr(exc, "status", None)
+    return status == 404 or (status == 400 and "no session named" in str(exc))
+
+
+def _get_session(client, name: str) -> Any:
+    """The daemon's record of ``name``; :data:`MISSING` when the daemon says it
+    has none, None when it could not be read."""
+    try:
+        return client.get(f"/api/sessions/{quote(name, safe='')}")
+    except Exception as exc:  # noqa: BLE001 - everything else is "cannot tell"
+        return dict(MISSING) if _no_record(exc) else None
+
+
 def gather(session: str, scope: str, cwd: str, client=None,
            run_json: Callable[..., Tuple[Any, str]] = _run_json) -> Dict[str, Any]:
     """Every source :func:`classify` reads. A source that fails is None."""
@@ -480,7 +511,7 @@ def gather(session: str, scope: str, cwd: str, client=None,
     names = {i.get("assignee") for i in remaining if i.get("assignee") not in (None, "", session)}
     if parent:
         names.add(parent)
-    facts["sessions"] = {n: _get(client, f"/api/sessions/{quote(n, safe='')}") for n in names}
+    facts["sessions"] = {n: _get_session(client, n) for n in names}
     live = [c for c in facts["children"] or [] if isinstance(c, dict)
             and not c.get("quick_fork_of")
             and (not str(c.get("status") or "").startswith("exited") or c.get("held"))]
