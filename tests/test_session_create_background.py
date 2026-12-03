@@ -50,15 +50,17 @@ CHILD = (
 _HELD: list = []
 
 
-def _register_py_harness():
-    store.update(lambda doc: doc.update(
-        {"harnesses": {"py": {"command": [sys.executable, "-u", "-c", CHILD]}}}))
+def _register_py_harness(image_paste_keys=None):
+    body = {"command": [sys.executable, "-u", "-c", CHILD]}
+    if image_paste_keys:
+        body["image_paste_keys"] = list(image_paste_keys)
+    store.update(lambda doc: doc.update({"harnesses": {"py": body}}))
     if not profile.resolve("py").exists():
         lineage.set_harness(profile.create("py"), "py")
 
 
-def _serving(scenario, tmp_path):
-    _register_py_harness()
+def _serving(scenario, tmp_path, *, image_paste_keys=None):
+    _register_py_harness(image_paste_keys)
 
     async def run():
         mgr = SessionManager(idle_threshold=0.5, scrollback=400, restore_default=True)
@@ -718,6 +720,234 @@ def test_a_hold_whose_opening_is_still_being_typed_gets_it_once(
         assert screen.count("echo:opening of x18") == 1, screen
 
     _serving(scenario, tmp_path)
+
+
+def _cut_after_the_paste(mgr, name, monkeypatch):
+    """The next paste into ``name`` began, then the program went down (a
+    pause) before the write returned -- the window where an opening may have
+    been submitted while its delivery reports failure (claunch-5e0uv.1).
+
+    Nothing reaches this program's screen: whether the opening reached the
+    conversation is what each test's conversation file says, and a clean
+    screen lets a test count what the resume typed."""
+    session = mgr.get(name)
+    real = session.paste
+    cut = {"done": False}
+
+    async def paste(text, *, enter=False):
+        if not cut["done"]:
+            cut["done"] = True
+            mgr.pause(name, force=True)
+            raise session_mod.SessionGone("the program went down mid-paste")
+        return await real(text, enter=enter)
+
+    monkeypatch.setattr(session, "paste", paste)
+    return cut
+
+
+def _conversation(path, *user_texts):
+    """A claude-format conversation file holding ``user_texts``."""
+    import json as _json
+
+    path.write_text("".join(
+        _json.dumps({"type": "user", "timestamp": "2026-12-03T00:00:00Z",
+                     "message": {"role": "user", "content": t}}) + "\n"
+        for t in user_texts), encoding="utf-8")
+    return path
+
+
+async def _create_cut_mid_paste(client, app, mgr, name, monkeypatch, tmp_path):
+    gate = _held_launch(mgr, monkeypatch)
+    resp = await client.post("/api/sessions", headers=BEARER, json={
+        "name": name, "profile": "py", "cwd": str(tmp_path), "beads": False,
+        "task": f"opening of {name}",
+    })
+    assert resp.status == 201, await resp.text()
+    for _ in range(100):
+        if mgr.get(name) is not None:
+            break
+        await asyncio.sleep(0.05)
+    cut = _cut_after_the_paste(mgr, name, monkeypatch)
+    gate.set()
+    await settle_creates(app)
+    ended = await _until_exited(mgr, name)
+    assert cut["done"] and ended.paused_at
+    found = session_opening.owed(name)
+    assert found is not None and found["attempted"] is True
+    return ended
+
+
+def test_an_opening_cut_off_mid_paste_that_reached_the_conversation_is_not_typed_again(
+        home, tmp_path, monkeypatch):
+    """claunch-5e0uv.1 (2). The paste went in, then the program went down
+    before the delivery returned. The conversation holds the opening as a
+    user message, so the resume does not type it a second time."""
+    from claude_launcher.daemon import transcript_view
+
+    async def scenario(client, app, mgr, mm):
+        await _create_cut_mid_paste(client, app, mgr, "x19", monkeypatch, tmp_path)
+        convo = _conversation(tmp_path / "x19.jsonl", "opening of x19")
+        monkeypatch.setattr(transcript_view, "_source_of",
+                            lambda sdef, deep=True: convo)
+        back = await _resumed(mgr, "x19")
+        for _ in range(100):
+            if session_opening.owed("x19") is None:
+                break
+            await asyncio.sleep(0.05)
+        assert session_opening.owed("x19") is None
+        await asyncio.sleep(1.5)  # a copy typed in would be on screen by now
+        assert not await _screen(back, "echo:", timeout=0.5)
+
+    _serving(scenario, tmp_path)
+
+
+def test_an_opening_cut_off_mid_paste_missing_from_the_conversation_is_typed_once(
+        home, tmp_path, monkeypatch):
+    """The paste began but the conversation does not hold the opening (the
+    Enter never went in): the resume types it, once."""
+    from claude_launcher.daemon import transcript_view
+
+    async def scenario(client, app, mgr, mm):
+        await _create_cut_mid_paste(client, app, mgr, "x20", monkeypatch, tmp_path)
+        convo = _conversation(tmp_path / "x20.jsonl", "something else")
+        monkeypatch.setattr(transcript_view, "_source_of",
+                            lambda sdef, deep=True: convo)
+        back = await _resumed(mgr, "x20")
+        assert await _screen(back, "echo:opening of x20"), \
+            "the resumed session never got its opening"
+        await asyncio.sleep(1.5)
+        screen = await _screen(back, "echo:opening of x20")
+        assert screen.count("echo:opening of x20") == 1, screen
+
+    _serving(scenario, tmp_path)
+
+
+def test_an_opening_cut_off_mid_paste_with_no_conversation_to_read_is_typed_once(
+        home, tmp_path, monkeypatch):
+    """A harness that keeps no conversation (this test's py harness) cannot
+    tell whether the cut-off paste landed; the opening is typed in once
+    rather than left out."""
+    async def scenario(client, app, mgr, mm):
+        await _create_cut_mid_paste(client, app, mgr, "x21", monkeypatch, tmp_path)
+        back = await _resumed(mgr, "x21")
+        assert await _screen(back, "echo:opening of x21"), \
+            "the resumed session never got its opening"
+
+    _serving(scenario, tmp_path)
+
+
+def test_an_opening_cut_off_before_its_paste_is_not_noted_as_attempted(
+        home, tmp_path, held_arrange):
+    """A pause while the opening is still being composed stops the delivery
+    before any paste: the record is owed and not attempted, so the resume
+    types it without looking for it in the conversation."""
+    async def scenario(client, app, mgr, mm):
+        entered, release = held_arrange()
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x22", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "task": "opening of x22",
+        })
+        assert resp.status == 201, await resp.text()
+        await asyncio.wait_for(entered.wait(), 10)
+        session = mgr.get("x22")
+        for _ in range(100):
+            if session.pty is not None:
+                break
+            await asyncio.sleep(0.05)
+        mgr.pause("x22", force=True)
+        release.set()
+        await settle_creates(app)
+        await _until_exited(mgr, "x22")
+        found = session_opening.owed("x22")
+        assert found is not None and found["attempted"] is False
+
+    _serving(scenario, tmp_path)
+
+
+def _staged_image(tag: str) -> str:
+    from claude_launcher.daemon import opening_images
+
+    return opening_images.stage([b"\x89PNG\r\n\x1a\n" + tag.encode()], "image/png")
+
+
+def test_an_owed_opening_with_images_pastes_them_again_on_resume(
+        home, tmp_path, held_arrange, monkeypatch):
+    """claunch-5e0uv.1 (3). The images an opening carried stay in the
+    session's folder; a resume that hands the opening over puts them in the
+    composer again ahead of the text."""
+    pasted: list = []
+
+    async def paste_series(session, images, *, what="images"):
+        pasted.append([img.path.name for img in images])
+        return []
+
+    monkeypatch.setattr(api, "_paste_image_series", paste_series)
+
+    async def scenario(client, app, mgr, mm):
+        entered, release = held_arrange()
+        image = _staged_image("x23")
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x23", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "task": "opening of x23", "opening_images": [image],
+        })
+        assert resp.status == 201, await resp.text()
+        await asyncio.wait_for(entered.wait(), 10)
+        session = mgr.get("x23")
+        for _ in range(100):
+            if session.pty is not None:
+                break
+            await asyncio.sleep(0.05)
+        mgr.pause("x23", force=True)
+        release.set()
+        await settle_creates(app)
+        await _until_exited(mgr, "x23")
+        assert pasted == []
+        back = await _resumed(mgr, "x23")
+        assert await _screen(back, "echo:opening of x23")
+        assert pasted == [[f"01-{image}"]]
+
+    _serving(scenario, tmp_path, image_paste_keys=["M-v"])
+
+
+def test_an_owed_opening_whose_images_are_gone_names_them_on_resume(
+        home, tmp_path, held_arrange, monkeypatch):
+    """An image file that is no longer in the session's folder cannot be
+    pasted again; the text that goes in says which one is missing."""
+    from claude_launcher.daemon import opening_images
+
+    pasted: list = []
+
+    async def paste_series(session, images, *, what="images"):
+        pasted.append([img.path.name for img in images])
+        return []
+
+    monkeypatch.setattr(api, "_paste_image_series", paste_series)
+
+    async def scenario(client, app, mgr, mm):
+        entered, release = held_arrange()
+        image = _staged_image("x24")
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x24", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "task": "opening of x24", "opening_images": [image],
+        })
+        assert resp.status == 201, await resp.text()
+        await asyncio.wait_for(entered.wait(), 10)
+        session = mgr.get("x24")
+        for _ in range(100):
+            if session.pty is not None:
+                break
+            await asyncio.sleep(0.05)
+        mgr.pause("x24", force=True)
+        release.set()
+        await settle_creates(app)
+        await _until_exited(mgr, "x24")
+        (opening_images.session_dir("x24") / f"01-{image}").unlink()
+        back = await _resumed(mgr, "x24")
+        screen = await _screen(back, "were not pasted")
+        assert screen and f"01-{image}" in screen, screen
+        assert pasted == []
+
+    _serving(scenario, tmp_path, image_paste_keys=["M-v"])
 
 
 def test_a_create_cancelled_by_shutdown_is_filed_failed_and_undone(
