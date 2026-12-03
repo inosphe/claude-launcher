@@ -223,23 +223,29 @@ def test_coordinator_carries_the_writing_criteria_itself():
 
 #: claunch-sq0g4.5: the worker rule and the coordinator rule carry the same judgment
 #: criteria (classification basis, the three conditions, the detail order, what a judgment
-#: item can be answered with, the item count). The coordinator definition does not include
+#: item can be answered with, the item count) and the block of what is not written as an
+#: invariant (its heading and three bullets; claunch-sq0g4.7). The coordinator definition does not include
 #: improv-worker-v2, so the block is written in both and the two copies are compared with
 #: each other; no sentence of it is retyped here (test-policy #no-prose-asserts).
-SHARED_CRITERIA_BULLETS = 5
+SHARED_CRITERIA_BULLETS = 9
 
 
 def _bullets(text):
-    out, current = [], None
+    """Bullets of a rule text with their continuation lines joined, and the heading lines
+    (a line ending with a colon at the bullets' own indent)."""
+    out, current, indent = [], None, None
     for line in text.splitlines():
         stripped = line.strip()
+        depth = len(line) - len(line.lstrip())
         if stripped.startswith("· "):
-            current = [stripped]
+            current, indent = [stripped], depth
             out.append(current)
-        elif current is not None and stripped and not stripped.endswith(":"):
+        elif stripped and current is not None and depth > indent:
             current.append(stripped)
         else:
             current = None
+            if stripped.endswith(":") and not stripped.startswith("──") and depth == indent:
+                out.append([stripped])
     return [" ".join(" ".join(b).split()) for b in out]
 
 
@@ -248,10 +254,10 @@ def test_worker_and_coordinator_carry_the_same_judgment_criteria_block():
 
     worker = _bullets(_stance_text())
     coordinator = _bullets(_coordinator()["rules"]["coordinator-plan"]["text"])
-    match = difflib.SequenceMatcher(None, worker, coordinator, autojunk=False).find_longest_match(
-        0, len(worker), 0, len(coordinator)
-    )
-    assert match.size >= SHARED_CRITERIA_BULLETS, (
+    blocks = difflib.SequenceMatcher(None, worker, coordinator, autojunk=False).get_matching_blocks()
+    shared = [b for b in blocks if b.size]
+    size = sum(b.size for b in shared)
+    assert size >= SHARED_CRITERIA_BULLETS, (
         "the criteria block differs between improv-worker-v2 plan-stance and "
-        f"improv-coordinator-v2 coordinator-plan: shared run is {match.size} bullet(s)"
+        f"improv-coordinator-v2 coordinator-plan: shared run is {size} bullet(s)"
     )
