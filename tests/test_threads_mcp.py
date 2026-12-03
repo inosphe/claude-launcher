@@ -1022,6 +1022,10 @@ def test_thread_work_report_opens_a_thread_when_given_a_title(monkeypatch):
     ({"thread_id": "th-1", "thread_title": "x", "items": WORK_ITEMS}, "not both"),
     ({"thread_title": "x", "items": [{"title": "x", "state": "coding"}]}, "state is one of"),
     ({"thread_id": "th-1", "items": []}, "non-empty list"),
+    # Every field inside its own limit, the text form past the body's.
+    ({"thread_title": "x", "items": [{"title": "t" * 300, "state": "doing", "note": "n" * 500}] * 30},
+     "work report as text is"),
+    ({"thread_title": "x", "text": "l" * 19990, "items": WORK_ITEMS}, "work report as text is"),
 ])
 def test_thread_work_report_refuses_before_it_writes(monkeypatch, args, says):
     """A refused report reaches no endpoint -- in particular it does not

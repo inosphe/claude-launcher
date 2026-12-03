@@ -1848,6 +1848,22 @@ def test_a_malformed_work_report_is_refused_and_nothing_is_written(st, work, say
     assert st.read(tid)["messages"] == []
 
 
+def test_a_work_report_whose_text_form_is_too_long_is_refused_as_the_report(st):
+    """Thirty rows at the title and note limits pass every field's check and
+    come to more than a message body holds. The refusal names the report's
+    text form, not a ``text`` the caller never sent, and nothing is written."""
+    tid = st.open(S.USER, "s1", "Status")["thread"]["id"]
+    work = {"items": [{"title": "t" * S.WORK_MAX_TITLE, "state": "doing",
+                       "note": "n" * S.WORK_MAX_NOTE}] * S.WORK_MAX_ITEMS}
+    assert S.work_report(work)["items"]
+    with pytest.raises(S.ThreadError) as err:
+        st.post("s1", tid, "", work=work)
+    assert "work report as text is" in str(err.value) and str(S.MAX_BODY) in str(err.value)
+    assert st.read(tid)["messages"] == []
+    with pytest.raises(S.ThreadError):
+        S.work_report_body("l" * S.MAX_BODY, S.work_report({"items": [{"title": "x", "state": "todo"}]}))
+
+
 def test_a_work_report_is_a_plain_message(st):
     """It takes no kind or data of its own, and a message without ``work``
     is stored as it always was."""

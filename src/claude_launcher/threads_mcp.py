@@ -800,7 +800,7 @@ def _write(c, me: str, name: str, args: dict) -> dict:
         # Checked here first, so a report that would be refused does not leave
         # an empty thread behind when it was to open one.
         try:
-            thread_store.work_report(work)
+            thread_store.work_report_body(args.get("text"), thread_store.work_report(work))
         except thread_store.ThreadError as exc:
             raise ThreadMcpError(str(exc)) from None
         opened = None

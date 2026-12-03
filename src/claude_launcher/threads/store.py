@@ -888,9 +888,23 @@ def work_report_text(report: dict) -> str:
 
 def work_report_body(text, report: dict) -> str:
     """The body of a work report message: the author's own lead text, if any,
-    then the report's text form."""
-    lead = text.strip() if isinstance(text, str) else ""
-    return (lead + "\n\n" if lead else "") + work_report_text(report)
+    then the report's text form.
+
+    The length check is here because the fields' own limits do not bound it:
+    thirty rows at the title and note limits come to more than
+    :data:`MAX_BODY`. Every writer builds the body with this function (the
+    store, the relay to another daemon, the MCP tool before it opens a
+    thread), so the refusal names the report and comes before anything is
+    written."""
+    if text is not None and not isinstance(text, str):
+        raise ThreadError("text must be a string")
+    lead = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    body = (lead + "\n\n" if lead else "") + work_report_text(report)
+    if len(body) > MAX_BODY:
+        raise ThreadError(
+            f"the work report as text is {len(body)} characters, at most {MAX_BODY}: "
+            "shorten the titles and notes, or post fewer items")
+    return body
 
 
 def _kind(value) -> str:
