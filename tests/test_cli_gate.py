@@ -6,13 +6,16 @@ in a claude-launcher checkout, so elsewhere python exited 2 on the missing
 file -- the gate's own "could not tell" -- and every round ended at the
 landed-unclear question (claunch-eyajw, claunch-bxxji). These pin the two
 halves of the replacement: outside a checkout the installed package's copy
-answers 0/1, inside one the checkout's own script runs.
+answers 0/1, inside one the checkout's own script runs for the gate whose
+verdict is the tree's own (merge-ready) and the installed copy for every other
+gate (claunch-kst3n).
 """
 
 from __future__ import annotations
 
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -67,25 +70,86 @@ def test_the_cli_passes_flags_through_to_the_gate(plain_repo, monkeypatch):
     assert cli.main(["gate", "landed-check", "--repo", str(plain_repo), "--target", "master"]) == 0
 
 
-def test_inside_a_checkout_its_own_script_runs(tmp_path):
-    """A gate runs the tree it is checking: the checkout's tools/ script, with
-    the arguments and exit code passed through."""
+def _fake_checkout(tmp_path: Path) -> Path:
     co = tmp_path / "checkout"
     (co / "src" / "claude_launcher").mkdir(parents=True)
     (co / "src" / "claude_launcher" / "__init__.py").write_text("", encoding="utf-8")
     (co / "tools").mkdir()
-    marker = tmp_path / "ran.txt"
-    (co / "tools" / "landed_check.py").write_text(
-        "import sys\n"
-        f"open(r'{marker}', 'w').write(' '.join(sys.argv[1:]))\n"
-        "sys.exit(7)\n",
+    _git(co, "init", "-b", "master")
+    return co
+
+
+def test_inside_a_checkout_the_tree_finder_names_its_script(tmp_path):
+    """``checkout_script`` still names ``tools/<module>.py`` of the checkout
+    ``cwd`` is in; which gates it is asked for is :data:`TREE_GATES`."""
+    co = _fake_checkout(tmp_path)
+    (co / "tools" / "landed_check.py").write_text("raise SystemExit(7)\n", encoding="utf-8")
+    assert cli_gate.checkout_script("landed_check", str(co)) == co / "tools" / "landed_check.py"
+
+
+INSTALLED = sorted(n for n, m in cli_gate.GATES.items() if m not in cli_gate.TREE_GATES)
+
+
+@pytest.mark.parametrize("name", INSTALLED)
+def test_a_state_gate_runs_the_installed_copy_not_the_trees_script(name, tmp_path, monkeypatch):
+    """claunch-kst3n: a gate whose verdict is git/daemon/board/process state runs
+    the installed package inside a checkout too. The tree's ``tools/`` script
+    for it is a decoy that must not run."""
+    co = _fake_checkout(tmp_path)
+    module = cli_gate.GATES[name]
+    marker = tmp_path / "tree-script-ran"
+    (co / "tools" / f"{module}.py").write_text(
+        f"open(r'{marker}', 'w').write('x')\nraise SystemExit(7)\n", encoding="utf-8")
+    seen = {}
+
+    class _Impl:
+        @staticmethod
+        def main(argv):
+            seen["argv"] = list(argv)
+            return 11
+
+    monkeypatch.setattr(cli_gate.importlib, "import_module", lambda mod: _Impl)
+    assert cli_gate.run_gate(name, ["--flag", "v"], cwd=str(co)) == 11
+    assert seen["argv"] == ["--flag", "v"]
+    assert not marker.exists()
+
+
+def test_every_gate_is_in_exactly_one_place():
+    """Each gate runs the tree's script (TREE_GATES) or the installed copy. The
+    tree set names real gates and holds merge-ready alone: a gate joins it only
+    when its verdict is made by the tree's own tests or receipts."""
+    modules = set(cli_gate.GATES.values())
+    assert cli_gate.TREE_GATES <= modules
+    assert cli_gate.TREE_GATES == {"merge_ready"}
+    assert set(INSTALLED) == {n for n, m in cli_gate.GATES.items() if m not in cli_gate.TREE_GATES}
+
+
+def test_a_stale_tree_script_does_not_break_a_new_probe_flag(tmp_path):
+    """claunch-kst3n, the observed case: the workflow definition passes
+    ``targeted-done --current <pointer>``; the checkout is a branch cut before
+    ``--current`` existed, so its ``tools/targeted_done.py`` rejects the flag
+    with a usage error (exit 2, which a probe reads as "cannot tell"). The gate
+    must answer from the installed copy: the done-file there is 0."""
+    co = _fake_checkout(tmp_path)
+    (co / "tools" / "targeted_done.py").write_text(
+        "import argparse\n"
+        "ap = argparse.ArgumentParser()\n"
+        "ap.add_argument('--status'); ap.add_argument('--done'); ap.add_argument('--pid')\n"
+        "ap.parse_args()\n"
+        "raise SystemExit(0)\n",
         encoding="utf-8",
     )
-    _git(co, "init", "-b", "master")
+    stale = subprocess.run(
+        [sys.executable, str(co / "tools" / "targeted_done.py"), "--current", "x"],
+        capture_output=True, text=True,
+    )
+    assert stale.returncode == 2 and "unrecognized arguments: --current" in stale.stderr
 
-    assert cli_gate.checkout_script("landed_check", str(co)) == co / "tools" / "landed_check.py"
-    assert cli_gate.run_gate("landed-check", ["--landing"], cwd=str(co / "tools")) == 7
-    assert marker.read_text(encoding="utf-8") == "--landing"
+    done = tmp_path / "targeted-launch-1.exit"
+    done.write_text("0", encoding="utf-8")
+    pointer = tmp_path / "targeted-launch.current"
+    pointer.write_text(str(done), encoding="utf-8")
+    assert cli_gate.run_gate("targeted-done", ["--current", str(pointer)], cwd=str(co)) == 0
 
 
 def test_a_repository_with_a_tools_dir_but_no_package_is_not_a_checkout(tmp_path):

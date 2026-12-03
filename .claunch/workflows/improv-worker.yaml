@@ -3212,9 +3212,9 @@ steps:
         # tools/landed_check.py를 상대 경로로 부르지 않는다: 그 파일이
         # 없는 저장소에서 python이 파일 없음으로 실패하고, 그 코드가
         # 마침 2(판정 불가)와 같아 회차마다 사람에게 되묻는다
-        # (claunch-eyajw, claunch-weo4k). `claunch gate`는 체크아웃 안에서
-        # 그 체크아웃의 tools/landed_check.py를, 밖에서는 설치된 패키지의
-        # claude_launcher.gates.landed_check를 실행한다(cli_gate).
+        # (claunch-eyajw, claunch-weo4k). `claunch gate landed-check`는
+        # 체크아웃 안과 밖 모두 설치된 패키지의
+        # claude_launcher.gates.landed_check를 실행한다(cli_gate, claunch-kst3n).
         - id: merged
           describe: 동결된 내 tip을 부모로 갖는 머지 커밋이 통합 대상에 있다
           check: 'claunch gate landed-check'

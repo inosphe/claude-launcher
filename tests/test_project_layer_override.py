@@ -154,11 +154,17 @@ def _runs_project_code(command: str) -> bool:
 
 
 #: ``claunch gate <name>``: a PATH binary, but a dispatcher rather than a
-#: copy. In a claude-launcher checkout it runs that checkout's
-#: ``tools/<module>.py`` (``cli_gate.checkout_script``; the file it would
-#: reach here is ``cli_gate.script_in_tree``), which is what this
-#: rule asks for; it falls back to the installed package only somewhere no
-#: checkout exists.
+#: copy. It is excused from this rule in two separate ways (claunch-kst3n):
+#:
+#: * a tree gate (``cli_gate.TREE_GATES``, only merge-ready) runs that
+#:   checkout's ``tools/<module>.py`` inside a checkout
+#:   (``cli_gate.checkout_script``; the file it would reach here is
+#:   ``cli_gate.script_in_tree``), which is what this rule asks for;
+#: * every other registered gate runs the installed package on purpose: its
+#:   verdict reads the cwd's git refs, the daemon, the board or a done-file,
+#:   which is the same from any copy, and the arguments come from the workflow
+#:   definition, so an older tree's script would be the stale side. That is an
+#:   exception to the rule, not an instance of it.
 _GATE_RE = re.compile(r"^claunch gate (\S+)")
 
 
@@ -185,10 +191,28 @@ def _packaged_gate_runs_this_checkout(command: str) -> bool:
     if not m:
         return False
     module = cli_gate.GATES.get(m.group(1))
-    if module is None:
+    if module is None or module not in cli_gate.TREE_GATES:
         return False
     script = cli_gate.script_in_tree(module, ROOT)
     return script is not None and ROOT in script.parents
+
+
+def _packaged_gate_reads_state(command: str) -> bool:
+    """``claunch gate <name>`` for a registered gate that runs the installed
+    package by design (claunch-kst3n): not in ``cli_gate.TREE_GATES``.
+
+    The name still has to be registered in this tree's ``cli_gate.GATES``: an
+    unregistered name is what an older install answers ``invalid choice`` to,
+    the failure this whole rule exists for, so it stays an offender. The
+    reason a state gate may run the installed copy is in ``cli_gate``'s
+    module docstring: its verdict reads state the working directory holds, so
+    the copy that reads it does not change the answer.
+    """
+    m = _GATE_RE.match(command)
+    if not m:
+        return False
+    module = cli_gate.GATES.get(m.group(1))
+    return module is not None and module not in cli_gate.TREE_GATES
 
 
 def gate_commands(step) -> list:
@@ -364,10 +388,10 @@ def test_the_landed_gate_asks_the_packaged_gate_not_this_checkout():
     assert "tools/landed_check.py" not in remote_merged.check
 
     # This repository's own layer carries the packaged command too. It does
-    # not need its own spelling: `claunch gate` resolves to this checkout's
-    # `tools/landed_check.py` when it runs in one (``checkout_script``), which
-    # is the property a gate here must keep, and spelling the path twice would
-    # be one more copy to forget (claunch-weo4k review).
+    # not need its own spelling: `claunch gate landed-check` runs the
+    # installed package's gate (it reads this repository's git refs, which
+    # every copy reads the same, claunch-kst3n), and spelling a tools/ path
+    # would be one more copy to forget (claunch-weo4k review).
     local = model.load(OVERRIDES / "improv-worker.yaml")
     local_merged = local.steps["landed"].checklist.item("merged")
     assert local_merged is not None
@@ -486,11 +510,14 @@ def test_no_gate_calls_a_binary_off_PATH():
     the layer without touching either table is still held to the rule.
 
     One command is excused, and only after being checked: ``claunch gate
-    <name>`` (``_packaged_gate_runs_this_checkout``). It is the packaged
-    spelling the shipped workflows carry, and inside a checkout it runs that
-    checkout's script -- the property this rule is about. The excuse is
-    conditional, so it does not cover a ``claunch`` subcommand with no
-    checkout-resolving module behind it, which is the shape that failed.
+    <name>`` with a registered name. It is the packaged spelling the shipped
+    workflows carry. A tree gate (``_packaged_gate_runs_this_checkout``) runs
+    this checkout's script -- the property this rule is about; any other
+    registered gate (``_packaged_gate_reads_state``) runs the installed copy
+    on purpose, as an explicit exception (claunch-kst3n). Both excuses are
+    conditional on the name being registered, so they do not cover a
+    ``claunch`` subcommand with no registered module behind it, which is the
+    shape that failed.
 
     A prefix is all this checks, and a prefix turned out not to be enough:
     ``uv run --no-sync python -m claude_launcher.cli ...`` starts with the
@@ -519,6 +546,8 @@ def test_no_gate_calls_a_binary_off_PATH():
                     continue
                 if _packaged_gate_runs_this_checkout(command):
                     continue
+                if _packaged_gate_reads_state(command):
+                    continue
                 if not command.startswith(NO_SYNC):
                     offenders.append(f"{path.name}:{step_id} -> {command}")
     assert not offenders, (
@@ -527,6 +556,25 @@ def test_no_gate_calls_a_binary_off_PATH():
         "with \"invalid choice: 'report'\" because PATH held an older "
         "install. Offending gates: " + "; ".join(offenders)
     )
+
+
+@pytest.mark.parametrize("name", sorted(cli_gate.GATES))
+def test_a_registered_gate_gets_exactly_one_excuse(name):
+    """Each registered ``claunch gate`` name is excused as a tree gate or as a
+    state gate, never both and never neither (claunch-kst3n): the excuse for a
+    state gate (installed copy, by design) must not be read as "runs this
+    checkout"."""
+    command = f"claunch gate {name}"
+    tree = _packaged_gate_runs_this_checkout(command)
+    state = _packaged_gate_reads_state(command)
+    assert tree != state, (name, tree, state)
+    assert tree == (cli_gate.GATES[name] in cli_gate.TREE_GATES)
+
+
+def test_an_unregistered_gate_name_gets_no_excuse():
+    command = "claunch gate not-a-registered-gate"
+    assert not _packaged_gate_runs_this_checkout(command)
+    assert not _packaged_gate_reads_state(command)
 
 
 @pytest.mark.parametrize("stem", sorted(ARMED))

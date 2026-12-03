@@ -405,9 +405,9 @@ def test_a_worker_round_is_not_done_until_the_merge_is_confirmed():
         # Both copies name the packaged gate. A relative tools/ path is a
         # missing file in every other repository, and python exits 2, which
         # the gate reads as "cannot tell" (claunch-weo4k). Inside this
-        # checkout the same command runs this checkout's script
-        # (``cli_gate.checkout_script``), so the project layer needs no
-        # spelling of its own.
+        # checkout the same command runs the installed package's gate
+        # (landed-check reads git refs only, claunch-kst3n), so the project
+        # layer needs no spelling of its own.
         expected = "claunch gate landed-check"
         assert expected in merged.check, (
             f"{label}: the merged item must ask {expected!r} -- got {merged.check!r}"

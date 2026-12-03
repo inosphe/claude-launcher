@@ -7,16 +7,22 @@ exits 2 on the missing file, and 2 is also the gate's own "could not tell", so
 the run waits out three undecided probes and then asks a person
 (claunch-eyajw, claunch-bxxji).
 
-Which copy runs:
+Which copy runs (claunch-kst3n):
 
-* Inside a claude-launcher checkout -- a git toplevel holding
-  ``src/claude_launcher`` and ``tools/<module>.py`` -- that checkout's script,
-  under this interpreter. A gate runs the tree it is checking
-  (``tests/test_gates_run_this_checkout.py``): a branch that changes the check
-  is measured by its own change, not by whichever copy was installed last.
-* Anywhere else, the installed package's module
-  (:mod:`claude_launcher.gates`). That is the copy the workflow came with: a
-  v2 definition is read from the package unless a layer overrides it.
+* A gate whose verdict runs the *tree's own code, tests or receipts*
+  (:data:`TREE_GATES`) runs inside a claude-launcher checkout -- a git
+  toplevel holding ``src/claude_launcher`` and ``tools/<module>.py`` -- as
+  that checkout's script, under this interpreter. A branch that changes the
+  check is measured by its own change, not by whichever copy was installed.
+* Every other gate, and every gate outside a checkout, runs the installed
+  package's module (:mod:`claude_launcher.gates`). Those gates read git refs,
+  the daemon, the board or a process's done-file -- state that an installed
+  copy reads from the working directory exactly as the tree's copy would. Their
+  arguments come from the workflow *definition*, which is read from the package
+  (the copy the daemon started with); a branch cut before a new probe flag
+  landed would otherwise run its old ``tools/`` script against the new
+  definition and exit 2 on ``unrecognized arguments``, which the probe reads as
+  "cannot tell" (claunch-kst3n: ``targeted-done --current``).
 
 Arguments after the name pass through unchanged, and so does the exit code.
 """
@@ -32,6 +38,20 @@ from typing import List, Optional
 
 #: ``claunch gate`` name -> module under :mod:`claude_launcher.gates`, which is
 #: also the file name under a checkout's ``tools/``.
+#:
+#: Where each one runs (:data:`TREE_GATES` or the installed package), and why --
+#: the question is whether the verdict executes the tree's own code, tests or
+#: receipts, or only reads state that is the same from any copy:
+#:
+#: * landed-check     installed: git refs and commits of the cwd repository.
+#: * landing-target   installed: daemon session slots and the tree record.
+#: * plan-waiting     installed: the daemon's plan state for a session.
+#: * review-marker    installed: board comments of an issue.
+#: * session-idle     installed: a session's process state.
+#: * targeted-done    installed: a done-file and the pid beside it.
+#: * abandoned-pr     installed: git refs against the closed PRs of the remote.
+#: * merge-ready      tree: runs this repository's test tiers, gate files and
+#:                    receipts (CHECKOUT_ONLY, no packaged copy).
 GATES = {
     "landed-check": "landed_check",
     # Is there a session that would take this worker's landing request?
@@ -85,6 +105,13 @@ GATES = {
 #: the repository by its own means (claunch-1uvx5.5).
 CHECKOUT_ONLY = frozenset({"merge_ready"})
 
+#: Gates that run the checkout's ``tools/`` script when ``cwd`` is in a
+#: claude-launcher checkout: the ones whose verdict is made *by the tree's own
+#: code* (see the table above GATES). Everything else in :data:`GATES` runs the
+#: installed package, in a checkout and outside one alike. A gate joins this set
+#: only with that reason; being a git-reading gate is not one.
+TREE_GATES = CHECKOUT_ONLY
+
 
 def script_in_tree(module: str, root: Path) -> Optional[Path]:
     """``tools/<module>.py`` of ``root`` when ``root`` has the shape of a
@@ -120,7 +147,7 @@ def checkout_script(module: str, cwd: Optional[str] = None) -> Optional[Path]:
 
 def run_gate(name: str, args: List[str], cwd: Optional[str] = None) -> int:
     module = GATES[name]
-    script = checkout_script(module, cwd)
+    script = checkout_script(module, cwd) if module in TREE_GATES else None
     if script is not None:
         return subprocess.run([sys.executable, str(script), *args], cwd=cwd).returncode
     if module in CHECKOUT_ONLY:
@@ -146,9 +173,10 @@ def register(sub) -> None:
         help="run a workflow gate check (exit code is the verdict) in any repository",
         description=(
             "Run a packaged gate check with the arguments that follow its name. "
-            "Inside a claude-launcher checkout the checkout's tools/<gate>.py "
-            "runs, so a branch is checked by its own code; elsewhere the "
-            "installed package's copy runs. Gates: "
+            "The installed package's copy runs, except merge-ready, whose verdict "
+            "is made by the tree's own tests and receipts: inside a "
+            "claude-launcher checkout the checkout's tools/merge_ready.py runs. "
+            "Gates: "
             + ", ".join(sorted(GATES))
         ),
     )
