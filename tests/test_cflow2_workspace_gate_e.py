@@ -418,6 +418,42 @@ def test_a_verify_result_follows_the_run_when_the_session_moves(tmp_path):
     assert moved["result"]["a"] == {"outcome": "ok", "value": {"x": 1}}
 
 
+@pytest.mark.parametrize("tick", [True, False])
+def test_status_reads_a_run_that_moves_away_mid_read_as_gone(tmp_path, monkeypatch, tick):
+    """The move above runs on the verify thread while ``report`` reads the
+    run back: if the slots leave between ``status``'s existence check and its
+    load, the read answers "no run here" instead of raising (claunch-9sd22 --
+    under -n 4 the test above failed with ``StoreError`` from that gap)."""
+    from claude_launcher.cflow2 import relocate, store as cflow2_store
+
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    new.mkdir()
+    scope = "mover"
+    chart = _compile("""
+        nodes:
+          a: {prompt: a}
+        body: [a]
+    """)
+    kw = {"cwd": str(old), "scope": scope, "now": T0}
+    runtime.start(chart, caps={}, driver=scope, **kw)
+
+    real = cflow2_store.RunStore.exists
+    moves = []
+
+    def exists_then_move(self):
+        out = real(self)
+        if out and not moves:
+            moves.append(relocate.move_slots(str(old), str(new), scope))
+        return out
+
+    monkeypatch.setattr(cflow2_store.RunStore, "exists", exists_then_move)
+    got = runtime.status(tick=tick, **kw)
+    assert moves == [["mover@main"]]        # the slots did move mid-read
+    assert got["status"] == "idle"
+    assert runtime.status(cwd=str(new), scope=scope, now=T0)["status"] == "running"
+
+
 # -- the tree effect a gate answer stands for (E) ------------------------------
 
 GATE_ASK = """

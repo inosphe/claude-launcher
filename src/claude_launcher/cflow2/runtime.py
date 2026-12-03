@@ -9353,20 +9353,30 @@ def status(*, cwd: Optional[str] = None, scope: Optional[str] = None,
     """The run as the driver needs it: active tasks with rendered prompts,
     choices with the options their guards allow, waits, delegations."""
     st = RunStore(cwd, scope)
+    idle = {"status": "idle", "scope": st.scope, "cwd": str(st.cwd),
+            "note": "no cflow2 run here; start one with flow_start"}
     if not st.exists():
-        return {"status": "idle", "scope": st.scope, "cwd": str(st.cwd),
-                "note": "no cflow2 run here; start one with flow_start"}
-    if tick:
-        _reconcile_nested(st)
-        with st.lock():
-            r = Run.load(st, now)
-            moved = _tick_time(r) if r.status in LIVE_STATUSES else 0
-            owed = UNSEEN_MOVES in r.state
-            _note_time_moves(r, moved)
-            if moved or owed:
-                r.save()
-        r.run_after()
-    r = Run.load(st, now)
+        return idle
+    try:
+        if tick:
+            _reconcile_nested(st)
+            with st.lock():
+                r = Run.load(st, now)
+                moved = _tick_time(r) if r.status in LIVE_STATUSES else 0
+                owed = UNSEEN_MOVES in r.state
+                _note_time_moves(r, moved)
+                if moved or owed:
+                    r.save()
+            r.run_after()
+        r = Run.load(st, now)
+    except StoreError:
+        # The run left this directory after the check above: the daemon
+        # moved the session's run slots (relocate.move_slots) while this
+        # call was reading them -- e.g. a verify job that asked for the
+        # move finished first (claunch-9sd22). It is no longer here.
+        if st.exists():
+            raise
+        return idle
     return describe(r)
 
 
