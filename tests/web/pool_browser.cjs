@@ -40,7 +40,9 @@
         sent (claunch-i5bqz.17);
     13. a lease shows what it is doing (pytest progress, command, process) and
         its log, which reads on from its end while the lease runs; a worker's
-        own log opens from its row (claunch-i5bqz.26.1). */
+        own log opens from its row; a lease that ends keeps its open panel with
+        the worker's last line, and a finished lease's log opens from the
+        finished list (claunch-i5bqz.26.1). */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -339,6 +341,41 @@ const server = http.createServer((req, res) => {
     await panelHas('[data-pool-log-panel="worker:w-a1"] .pool-log-text', "heartbeat failed");
     await row("w-a1").locator('[data-pool-log="worker:w-a1"]').click();
     await page.waitForFunction(() => !document.querySelector('[data-pool-log-panel="worker:w-a1"]'));
+    // A lease ends while its log is open: the panel stays, with what the
+    // worker sent last, until a person closes it.
+    registry.leases.push({ lease_id: "l-9", worker_id: "w-a1", state: "active", phase: "testing",
+      issued_at: iso(300), last_progress_at: iso(3),
+      job: { kind: "targeted", workspace: "claunch", commit: "9999999999999999", origin: { session: "s5" } } });
+    logs.lease["l-9"] = { testing: "collected 2 items\n.  [ 50%]\n" };
+    await refresh();
+    await page.locator('.window-pool .pool-lease [data-pool-log="lease:l-9"]').click();
+    const endPanel = '[data-pool-log-panel="lease:l-9"] .pool-log-text';
+    await panelHas(endPanel, "[ 50%]");
+    logs.lease["l-9"].testing += "F  [100%]\nFAILED tests/test_x.py::test_y - AssertionError\n";
+    logs.lease["l-9"].reporting = "[outcome failed, 1 failure]\n";
+    Object.assign(registry.leases.find((x) => x.lease_id === "l-9"),
+      { state: "done", phase: "reporting", ended_at: iso(1) });
+    await refresh();
+    await panelHas(endPanel, "[outcome failed, 1 failure]");
+    await refresh();
+    assert.equal(await page.locator('.window-pool .pool-ended[data-lease="l-9"] [data-pool-log-panel="lease:l-9"]').count(), 1,
+      "a lease that ended keeps its open log panel, now in the finished list");
+    assert.ok((await page.locator(endPanel).textContent()).includes("[outcome failed, 1 failure]"),
+      "and the panel still shows the worker's last line after another poll");
+    await page.locator('[data-pool-log-panel="lease:l-9"] [data-pool-log-phase="testing"]').click();
+    await panelHas(endPanel, "FAILED tests/test_x.py::test_y");
+    await page.locator('.window-pool .pool-ended[data-lease="l-9"] [data-pool-log="lease:l-9"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-pool-log-panel="lease:l-9"]'));
+    // A lease that ended before the page opened its log: opened from its row.
+    registry.leases.push({ lease_id: "l-0", worker_id: "w-a2", state: "expired", phase: "setup",
+      issued_at: iso(5000), ended_at: iso(4000), end_reason: "no heartbeat",
+      job: { kind: "sweep", workspace: "claunch", commit: "0000000011111111", origin: { session: "s4" } } });
+    logs.lease["l-0"] = { setup: "$ uv sync\nerror: network unreachable\n" };
+    await refresh();
+    assert.ok((await page.locator(".window-pool").innerText()).includes(await T("pool.leases.ended.note", { n: 10 })),
+      "the finished list says how many it shows and where older logs are read");
+    await page.locator('.window-pool .pool-ended[data-lease="l-0"] [data-pool-log="lease:l-0"]').click();
+    await panelHas('[data-pool-log-panel="lease:l-0"] .pool-log-text', "network unreachable");
 
     /* 2. no remote edit */
     assert.equal(await row("w-a2").locator('[data-pool-action="edit"]').count(), 0,
@@ -618,7 +655,7 @@ const server = http.createServer((req, res) => {
         return range.getBoundingClientRect();
       };
       const hits = [];
-      for (const row of document.querySelectorAll(".window-pool .pool-lease, .window-pool .pool-waiting")) {
+      for (const row of document.querySelectorAll(".window-pool .pool-lease, .window-pool .pool-waiting, .window-pool .pool-ended")) {
         const bodies = [...row.querySelectorAll(":scope > span:not(.pool-lease-actions)")].map(textRect);
         for (const button of row.querySelectorAll(".pool-lease-actions button")) {
           const b = button.getBoundingClientRect();
@@ -634,7 +671,7 @@ const server = http.createServer((req, res) => {
     for (const width of [1280, 600]) {
       await page.setViewportSize({ width, height: 900 });
       assert.deepEqual(await buttonsOverBody(), [],
-        `at ${width} px no lease or queued-job button lies over the row's text`);
+        `at ${width} px no lease, finished-lease or queued-job button lies over the row's text`);
     }
     await page.setViewportSize({ width: 1280, height: 900 });
     const leaseRow = page.locator(".window-pool .pool-lease").first();

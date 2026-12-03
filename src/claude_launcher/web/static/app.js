@@ -44389,10 +44389,7 @@ function poolLeaseRow(lease, workers) {
   row.appendChild(el("span", "window-rank", lease.phase || tx("pool.lease.leased")));
   row.appendChild(el("span", "window-class", job.kind || "?"));
   row.appendChild(el("span", "window-owner", origin.session || origin.requester || origin.owner || "-"));
-  const label = el("span", "window-label",
-    `${job.workspace || "?"} · ${String(job.commit || "").slice(0, 8) || "?"} · ${worker ? worker.name : lease.worker_id}`);
-  label.title = lease.lease_id || "";
-  row.appendChild(label);
+  row.appendChild(poolLeaseLabel(lease, worker));
   // A lease that keeps reporting is not stalled; a lease that has not said
   // anything for hours is what a person comes here to stop (claunch-i5bqz.22).
   const last = lease.last_progress_at || lease.issued_at;
@@ -44414,6 +44411,41 @@ function poolLeaseRow(lease, workers) {
   row.appendChild(actions);
   const activity = poolLeaseActivity(lease);
   if (activity) row.appendChild(activity);
+  if (poolLogs[logKey]) row.appendChild(poolLogPanel(logKey));
+  return row;
+}
+
+function poolLeaseLabel(lease, worker) {
+  const job = lease.job || {};
+  const label = el("span", "window-label",
+    `${job.workspace || "?"} · ${String(job.commit || "").slice(0, 8) || "?"} · ${worker ? worker.name : lease.worker_id}`);
+  label.title = lease.lease_id || "";
+  return label;
+}
+
+/* A lease that has ended (claunch-i5bqz.26.1): how it ended and when, and its
+   log, kept by the daemon after the lease (pool_log_keep_days). The daemon's
+   lease list carries the last KEEP_FINISHED ended leases; the page shows the
+   newest POOL_ENDED_SHOW of them, older ones are read with the CLI. */
+const POOL_ENDED_SHOW = 10;
+
+function poolEndedLeaseRow(lease, workers) {
+  const row = el("div", "window-row pool-ended");
+  row.dataset.lease = lease.lease_id || "";
+  const worker = workers.find((w) => w.worker_id === lease.worker_id);
+  const job = lease.job || {};
+  const origin = job.origin || {};
+  row.appendChild(el("span", "window-rank", lease.state || "?"));
+  row.appendChild(el("span", "window-class", job.kind || "?"));
+  row.appendChild(el("span", "window-owner", origin.session || origin.requester || origin.owner || "-"));
+  row.appendChild(poolLeaseLabel(lease, worker));
+  const age = el("span", "window-age", tx("pool.leases.ended.at", { age: poolAgo(lease.ended_at) }));
+  age.title = [lease.ended_at, lease.end_reason].filter(Boolean).join(" · ");
+  row.appendChild(age);
+  const actions = el("span", "pool-lease-actions");
+  const logKey = poolLogKey("lease", lease.lease_id);
+  actions.appendChild(poolLogButton(logKey));
+  row.appendChild(actions);
   if (poolLogs[logKey]) row.appendChild(poolLogPanel(logKey));
   return row;
 }
@@ -44545,7 +44577,9 @@ async function poolLogRead(key) {
 }
 
 /* The page's poll: every open log of a live lease or an online worker reads
-   on; a log whose lease is no longer listed as running is closed. */
+   on. A lease that ended since its last read is read once more, for what its
+   worker sent last (the end of testing, the outcome line); its panel then
+   stays as it is until a person closes it. */
 async function poolLogsFollow() {
   if (!windowPool) return;
   const active = new Set(((windowPool.leases || {}).leases || [])
@@ -44554,9 +44588,10 @@ async function poolLogsFollow() {
     .filter((w) => w.liveness === "online").map((w) => poolLogKey("worker", w.worker_id)));
   const reads = [];
   for (const key of Object.keys(poolLogs)) {
-    if (key.startsWith("lease:") && !active.has(key)) { delete poolLogs[key]; continue; }
+    const st = poolLogs[key];
     const live = active.has(key) || online.has(key);
-    if (live || !poolLogs[key].loaded) reads.push(poolLogRead(key));
+    const justEnded = key.startsWith("lease:") && st.live;
+    if (live || justEnded || !st.loaded) reads.push(poolLogRead(key));
   }
   await Promise.all(reads);
 }
@@ -44807,6 +44842,16 @@ function windowPoolSection(pool) {
   box.appendChild(lhead);
   if (!active.length) box.appendChild(el("p", "wf-note", tx("pool.leases.none")));
   active.forEach((lease) => box.appendChild(poolLeaseRow(lease, pool.workers)));
+  const ended = (pool.leases.leases || []).filter((l) => l.state !== "active")
+    .sort((a, b) => String(b.ended_at || "").localeCompare(String(a.ended_at || "")));
+  if (ended.length) {
+    const ehead = el("div", "window-section-head");
+    ehead.appendChild(el("h3", null, tx("pool.leases.ended.title")));
+    ehead.appendChild(el("span", "window-count", String(Math.min(ended.length, POOL_ENDED_SHOW))));
+    box.appendChild(ehead);
+    box.appendChild(el("p", "wf-note", tx("pool.leases.ended.note", { n: POOL_ENDED_SHOW })));
+    ended.slice(0, POOL_ENDED_SHOW).forEach((lease) => box.appendChild(poolEndedLeaseRow(lease, pool.workers)));
+  }
   // Waiting jobs: a person may run one here instead of waiting for a worker.
   (pool.leases.jobs || []).forEach((job) => box.appendChild(poolWaitingJobRow(job)));
   const baselines = pool.baselines || [];

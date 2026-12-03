@@ -1560,6 +1560,18 @@
       en: "No lease is running.",
       ko: "실행 중인 lease가 없습니다.",
     },
+    "pool.leases.ended.title": {
+      en: "Finished leases",
+      ko: "끝난 lease",
+    },
+    "pool.leases.ended.note": {
+      en: "The latest {n} finished leases. Older logs, within the retention limit, are read with the CLI: claunch window pool log <lease>",
+      ko: "최근 끝난 lease {n}건입니다. 그보다 오래된 로그는 보존 한도 안에서 CLI로 읽습니다: claunch window pool log <lease>",
+    },
+    "pool.leases.ended.at": {
+      en: "ended {age} ago",
+      ko: "{age} 전 종료",
+    },
     "pool.leases.waiting": {
       en: "{n} job(s) waiting for a worker",
       ko: "worker를 기다리는 작업 {n}건",

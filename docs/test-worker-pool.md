@@ -544,7 +544,12 @@ claunch window pool job <job_id> skip [--reason TEXT] [--json]
   `activity_at` 시점의 값이다. 보내지 않는 옛 worker의 lease에는 `activity`가 없다.
   웹 WORKER 화면의 lease 행이 이 값과 `last_output_at`·`proc_alive`를 한 줄로 보이고,
   lease 행과 worker 행의 「로그」 버튼이 위 로그 읽기 경로를 열어 실행 중에는 매
-  폴마다 끝에서부터 이어 읽는다.
+  폴마다 끝에서부터 이어 읽는다. lease가 끝나면 열린 패널은 닫히지 않고 한 번 더
+  읽어 worker가 마지막으로 보낸 줄(testing의 끝, reporting의 `[outcome ...]`)까지
+  보인 뒤 사람이 닫을 때까지 남는다. 같은 화면의 「끝난 lease」 목록은
+  `GET /api/pool/leases`가 싣는 끝난 lease(최근 `KEEP_FINISHED`=50건) 가운데 끝난
+  시각이 늦은 10건을 행마다 로그 버튼과 함께 보인다. 그보다 오래된 lease의 로그는
+  보존 한도(`pool_log_keep_days`) 안에서 `claunch window pool log <lease>`로 읽는다.
 - **데몬 재기동**: job과 lease는 영속되므로(8절) 재기동 뒤에도 같은 `lease_id`가
   유효하다. 데몬은 기동할 때 active lease의 만료 시각을 모두
   `기동 시각 + max(pool_lease_timeout, 300)`초 이후로 미룬다. 300 s는 window 대기자가

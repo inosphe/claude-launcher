@@ -9879,23 +9879,30 @@ a.window-owner:hover { color: #79c0ff; text-decoration: underline; }
    line instead of placing it in a fixed grid track under another cell. The
    leading columns keep the widths of the grid above so the rows still line up. */
 .window-row.pool-lease,
-.window-row.pool-waiting {
+.window-row.pool-waiting,
+.window-row.pool-ended {
   display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px;
 }
 .window-row.pool-lease > .window-rank,
-.window-row.pool-waiting > .window-rank { flex: 0 0 45px; }
+.window-row.pool-waiting > .window-rank,
+.window-row.pool-ended > .window-rank { flex: 0 0 45px; }
 .window-row.pool-lease > .window-class,
-.window-row.pool-waiting > .window-class { flex: 0 0 72px; }
+.window-row.pool-waiting > .window-class,
+.window-row.pool-ended > .window-class { flex: 0 0 72px; }
 .window-row.pool-lease > .window-owner,
-.window-row.pool-waiting > .window-owner { flex: 0 0 140px; }
+.window-row.pool-waiting > .window-owner,
+.window-row.pool-ended > .window-owner { flex: 0 0 140px; }
 .window-row.pool-lease > .window-label,
-.window-row.pool-waiting > .window-label { flex: 1 1 150px; min-width: 0; }
+.window-row.pool-waiting > .window-label,
+.window-row.pool-ended > .window-label { flex: 1 1 150px; min-width: 0; }
 .window-row.pool-lease > .window-age,
-.window-row.pool-waiting > .window-age {
+.window-row.pool-waiting > .window-age,
+.window-row.pool-ended > .window-age {
   flex: 0 0 70px; min-width: 0; white-space: normal; overflow-wrap: anywhere;
 }
 .window-row.pool-lease > .pool-lease-actions,
-.window-row.pool-waiting > .pool-lease-actions {
+.window-row.pool-waiting > .pool-lease-actions,
+.window-row.pool-ended > .pool-lease-actions {
   flex: 0 0 auto; margin-left: auto; display: flex; flex-wrap: wrap;
   justify-content: flex-end; align-items: center; gap: 4px;
 }
@@ -9909,7 +9916,8 @@ a.window-owner:hover { color: #79c0ff; text-decoration: underline; }
   display: block; margin-top: 2px; color: #c9d1d9; font-family: ui-monospace, monospace;
   font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere;
 }
-.window-row.pool-lease > .pool-log { flex: 1 0 100%; min-width: 0; }
+.window-row.pool-lease > .pool-log,
+.window-row.pool-ended > .pool-log { flex: 1 0 100%; min-width: 0; }
 .pool-log { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
 .pool-log-phases { display: flex; flex-wrap: wrap; gap: 4px; }
 .pool-log-phases .wf-btn.active { color: #e6edf3; background: #2d333b; border-color: #444c56; }
