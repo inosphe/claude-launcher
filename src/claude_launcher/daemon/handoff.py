@@ -158,6 +158,7 @@ def compose_marker(
         f"fork: {fork}",
         f"marker: {marker}",
         f"forked_at: {forked_at}",
+        _identity_line(origin=origin, fork=fork),
         f"note: this session ({fork}) is a COPY of the conversation above, "
         f"taken from {origin} at this point. Everything above this block "
         f"happened in {origin} and stays its own; what happens below is this "
@@ -225,6 +226,32 @@ def compose_marker(
         ))
     lines.append("---")
     return "\n".join(lines)
+
+
+def _identity_line(*, origin: str, fork: str) -> str:
+    """The marker's ``you:`` line: which of the two names this session is.
+
+    The copy's requests have been observed to carry the ORIGIN's system
+    prompt (claunch-doiqu: two forks out of two under Claude Code 2.1.335,
+    read from the ``api-request-shape`` records of their transcripts) -- the
+    one that says the origin's handle "is yours" and its cflow run "is your
+    run" -- while the identity the daemon passes on the copy's own command
+    line is absent from them. Everything above the block agrees with that
+    prompt, so a copy told only "this session (<fork>) is a COPY" concluded
+    it was the origin and read its own name, as the driver of its call, for
+    another session's. The line therefore names the system prompt as the
+    thing that is out of date, and gives a check the copy can run.
+    """
+    return (
+        f"you: {fork} -- NOT {origin}. `echo $CLAUNCH_SESSION` in your shell "
+        f"prints {fork}. Your system prompt and the conversation above were "
+        f"carried over from {origin}: where they give {origin} as your "
+        f"handle, name {origin}'s parent as yours, or call {origin}'s cflow "
+        f"run \"your run\", they describe {origin}, and this block is the "
+        f"one that is right about you. A tool result, a reminder or a run "
+        f"that names {fork} (as session, driver, caller or sender) means "
+        f"this session; one that names {origin} means the other one."
+    )
 
 
 def _merge_line(*, origin: str, marker: str, allowed: bool) -> str:

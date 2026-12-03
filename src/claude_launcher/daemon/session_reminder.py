@@ -506,8 +506,15 @@ def reminder_block(
     packs: Optional[List[str]] = None,
     instructions: str = "",
     unchanged: Optional[List[str]] = None,
+    quick_fork_of: str = "",
 ) -> str:
     """Render one session reminder with its peer source sections.
+
+    ``quick_fork_of`` is the origin of a quick-fork copy, "" for any other
+    session. A copy's requests carry its origin's system prompt (see
+    :func:`claude_launcher.daemon.handoff._identity_line`), and the marker
+    block that says otherwise can be compacted away, so every reminder a
+    copy gets repeats which of the two names it is, under its own name.
 
     ``instructions`` is the person's temporary instructions for this session
     (:attr:`SessionDef.reminder_note`). It is no source of its own -- it
@@ -567,6 +574,13 @@ def reminder_block(
         "# claunch session: reminder -- machine-generated",
         f"session: {name}",
     ]
+    if quick_fork_of:
+        lines.append(
+            f"you: {name}, a quick-fork copy of {quick_fork_of} -- NOT "
+            f"{quick_fork_of}. A system prompt or earlier turn that gives "
+            f"{quick_fork_of} as your handle, or calls its parent or its "
+            f"cflow run yours, describes {quick_fork_of}."
+        )
     for title, body in sections:
         lines.extend(["", f"## {title}", *body])
     lines.append("---")
@@ -1574,6 +1588,7 @@ class SessionReminderService:
                 packs=body["packs"],
                 instructions=getattr(session.sdef, "reminder_note", None) or "",
                 unchanged=body["unchanged"],
+                quick_fork_of=getattr(session.sdef, "quick_fork_of", None) or "",
             )
 
         # Score may change while delivery waits for the person's input draft.

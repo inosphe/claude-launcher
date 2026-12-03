@@ -127,3 +127,19 @@ def test_the_door_sets_trims_lists_and_clears(proj):
             mgr.discard("w1")
 
     asyncio.run(scenario())
+
+
+def test_a_quick_fork_s_reminder_says_which_session_it_is():
+    """claunch-doiqu: a copy's requests carry its origin's system prompt, and
+    the marker block that corrects it can be compacted away. Every reminder
+    a copy gets repeats its own name against the origin's; any other
+    session's reminder is unchanged."""
+    block = session_reminder.reminder_block(
+        "s7489-d-qf3", roles=[], instructions="x", quick_fork_of="s7489-d",
+    )
+    rows = block.split("\n")
+    assert rows[2] == "session: s7489-d-qf3"
+    assert rows[3].startswith("you: s7489-d-qf3, a quick-fork copy of s7489-d -- NOT s7489-d.")
+    assert "system prompt" in rows[3] and "describes s7489-d." in rows[3]
+    plain = session_reminder.reminder_block("w1", roles=[], instructions="x")
+    assert "\nyou: " not in plain and "quick-fork" not in plain

@@ -122,6 +122,34 @@ def test_the_marker_block_names_origin_fork_marker_and_the_way_back():
     assert "does NOT merge" not in allowed
 
 
+def test_the_marker_tells_the_copy_which_of_the_two_names_it_is():
+    """claunch-doiqu: s7489-d-qf3 got this block and still answered as
+    's7489-d'. Its requests carried the origin's system prompt ("the handle
+    's7489-d' ... is yours", "scope 's7489-d' ... It is your run"), so the
+    one sentence saying "this session (s7489-d-qf3) is a COPY" stood against
+    the prompt and the whole conversation above it. The block now says which
+    name is the copy's, that the prompt is the origin's, and how to check."""
+    text = handoff_mod.compose_marker(
+        origin="s7489-d", fork="s7489-d-qf3", marker="qf-609d04ca",
+        forked_at="2026-12-03T06:24:22+00:00",
+    )
+    rows = text.split("\n")
+    you = [ln for ln in rows if ln.startswith("you: ")]
+    assert len(you) == 1, text
+    line = you[0]
+    assert line.startswith("you: s7489-d-qf3 -- NOT s7489-d.")
+    # a check the copy can run, not only an assertion to believe
+    assert "$CLAUNCH_SESSION" in line and "prints s7489-d-qf3" in line
+    # the system prompt is named as the thing that is the origin's
+    assert "system prompt" in line and "describe s7489-d," in line
+    # and a name in a tool result is told apart both ways
+    assert "names s7489-d-qf3" in line and "means this session" in line
+    assert "driver" in line
+    # stated before the narrative lines, right under the block's own fields
+    assert rows.index(line) == rows.index("forked_at: 2026-12-03T06:24:22+00:00") + 1
+    assert rows.index(line) < next(i for i, ln in enumerate(rows) if ln.startswith("note: "))
+
+
 def test_the_report_block_carries_the_agents_text_verbatim_under_a_header():
     merged = handoff_mod.compose_report(
         kind="merge", source="a-qf1", target="a", text="  did X\nleft Y  ",
