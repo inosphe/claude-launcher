@@ -76,7 +76,7 @@ refs(2점)·본문(1점)의 부분 문자열로 맞추고, 맞은 낱말 수, �
 
 | 노드 | 위치 | 시작 입력 | 기본값 |
 |---|---|---|---|
-| `knowledge-recall` | `category-tag` 뒤, 코딩 전 | `knowledge_recall` | `false` |
+| `knowledge-recall` | `consult-check` 뒤, 코딩 전 | `knowledge_recall` | `false` |
 | `knowledge-record` | `category-refresh` 뒤, 회차 보고 전 | `knowledge_record` | `true` |
 
 - 두 입력 모두 `set_by: [user]`라 런 페이지에서 런 도중에 바꿀 수 있고 다음 회차부터

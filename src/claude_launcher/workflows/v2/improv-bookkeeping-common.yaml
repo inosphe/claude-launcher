@@ -3,8 +3,10 @@ name: improv-bookkeeping-common
 kind: library
 description: >-
   improv-worker-v2의 bookkeeping procedure(improv-category-v2, improv-knowledge-v2,
-  improv-glossary-v2)가 `include`로 함께 쓰는 조각: 카테고리 배치 절차
-  (`category-tag`)와 앞 회차 임시본 소급 점검(`retro-fix`).
+  improv-glossary-v2)가 `include`로 함께 쓰는 조각: 카테고리 배치 조각
+  (`category-tag` — 이름은 코딩 전 호출 시절의 것이고, 지금 부르는 진입점은
+  improv-category-v2의 refresh(phase=wrapup)다)와 앞 회차 임시본 소급 점검
+  (`retro-fix`).
 
 # ── 이 파일의 자리 ──────────────────────────────────────────────────────
 # claunch-az237.1: 카테고리·지식·용어집 행위가 improv-worker-v2의 노드에서
