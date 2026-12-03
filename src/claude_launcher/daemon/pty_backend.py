@@ -67,6 +67,16 @@ class PtyHandle:
     def terminate(self, force: bool = False) -> None:
         raise NotImplementedError
 
+    def hangup(self) -> None:
+        """Tell the child its terminal went away.
+
+        An interactive shell ignores SIGTERM, so a soft stop by
+        :meth:`terminate` waited out every grace period it was given
+        (claunch-t9z1o: 2.0 s per shell hook at each daemon shutdown).
+        SIGHUP is what a closed terminal sends: the shell exits and passes it
+        on to its jobs. A backend without that signal stops softly instead."""
+        self.terminate(force=False)
+
     def close(self) -> None:
         raise NotImplementedError
 
@@ -412,6 +422,14 @@ class _UnixPty(PtyHandle):
                 self._proc.kill()
             else:
                 self._proc.terminate()
+        except OSError:
+            pass
+
+    def hangup(self) -> None:
+        import signal
+
+        try:
+            self._proc.send_signal(signal.SIGHUP)
         except OSError:
             pass
 

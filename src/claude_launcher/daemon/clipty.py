@@ -306,11 +306,11 @@ class ShellPty:
         return True
 
     async def shutdown(self, grace: float = 2.0) -> None:
-        """Terminate the child and wait briefly; force-kill stragglers."""
+        """Hang up the child and wait briefly; force-kill stragglers."""
         if self.exited or self._pty is None:
             return
         try:
-            self._pty.terminate(force=False)
+            self._pty.hangup()
         except Exception:  # noqa: BLE001 — best-effort teardown
             pass
         deadline = time.monotonic() + grace
