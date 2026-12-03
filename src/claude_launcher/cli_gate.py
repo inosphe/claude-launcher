@@ -78,6 +78,12 @@ GATES = {
     # besides its deadline (claunch-fvbz0). 0 idle long enough, 1 not yet,
     # 2 cannot tell.
     "session-idle": "session_idle",
+    # Is this session's settle done, waiting, or does it need someone?
+    # Polled every 60 s by improv-worker-v2's settle wait (settle-probe), so
+    # a wait on which nothing changed spends no session turn (claunch-qau1c).
+    # 0 settled, 1 waiting on another live session, 2 cannot tell, 3 nobody
+    # or a person's gate (end question), 4 this session has something to do.
+    "settle-ready": "settle_ready",
     # Where does a targeted run a round left running stand? The watch probe
     # of improv-worker-v2's pending_tests queue (a header-bar
     # defer, claunch-uucld, claunch-az237.8.3). 0 finished (done-file written), 1 not yet / no change,

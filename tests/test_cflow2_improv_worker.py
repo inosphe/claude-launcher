@@ -123,9 +123,11 @@ V1_TO_V2 = {
     "wrapup": ["wrapup", "round-report"],
     "queue-recheck": ["recheck"],
     "stack-round": ["stack-round"],
-    "settle-check": ["settle-check", "settle-poll"],
-    "settle-wait": ["settle-wait"],
-    "settle-stall": ["settle-stall"],
+    # claunch-qau1c: v1's settle-wait timer and settle-stall judgement are the
+    # daemon's settle-probe wait and its route in v2
+    "settle-check": ["settle-probe", "settle-route", "settle-check"],
+    "settle-wait": ["settle-probe"],
+    "settle-stall": ["settle-route"],
     "end-gate": ["end-decision"],
     "end-hold": ["end-hold"],
 }
@@ -193,15 +195,18 @@ V2_INSTEAD_BATCH = """상한 10개에 닿으면) 배치의 이슈 전부를 in_r
 #: in DIVERGENCES, and a re-introduced difference is a test failure, not a
 #: silently allowed one.
 
-#: claunch-7s4sr (user instruction 2026-11-09) set v2's recheck budget to
-#: 3 minutes x 10; claunch-2wneb (user decision 2026-11-12, th-776237) made
-#: v2's settle-stall the worker's judgement again, with the person's
-#: disposition moved to the end decision. v1 still asks the person here.
-V1_ONLY_CADENCE = """타이머가 여섯 번 깨우는 동안에도 안 서면
+#: claunch-qau1c (user decisions d-budget, d-labels, 2026-12-03) replaced
+#: v2's recheck turns (3 minutes x 10, claunch-7s4sr) and settle-stall
+#: (claunch-2wneb) with the daemon's settle-ready probe; the person's
+#: disposition stays at the end decision. v1 still waits on its timer.
+V1_ONLY_CADENCE = """그것을 확인하고, 미충족이면 settle-wait가 시계로 기다린다(사람이나
+상위에게 묻지 않는다). 타이머가 여섯 번 깨우는 동안에도 안 서면
 settle-stall로 사람이 처분한다."""
-V2_INSTEAD_CADENCE = """타이머가 3분 간격으로 열 번 깨우는 동안에도 안 서면
-settle-stall에서 워커가 끝나도 되는지 판정하고, 남은 항목의 처분은
-종료 결정에서 사람이 한다."""
+V2_INSTEAD_CADENCE = """그것을 확인한다: 데몬의 probe(`claunch gate settle-ready`)가 60초마다
+보드를 읽고, 워커 세션은 자기가 할 동작이 있을 때만 깨어난다(사람이나
+상위에게 묻지 않는다, claunch-qau1c). 옮길 주체가 없거나 사람의
+게이트만 남았으면, 또는 30분 안에 안 서면 남은 항목의 처분은 종료
+결정에서 사람이 한다."""
 
 #: Every declared v2 divergence from the v1 block, as (v1 text, v2 text).
 DIVERGENCES = [(V1_ONLY, V2_INSTEAD), (V1_ONLY_BATCH, V2_INSTEAD_BATCH),
@@ -223,6 +228,14 @@ def _as_v2(v1_block: str) -> str:
 
 def _chart():
     return layers.load("improv-worker-v2")
+
+
+def _at_settle_probe(st) -> bool:
+    """The run has reached settle's probe wait (claunch-qau1c): it waits there,
+    or -- when the fixture's probe answered 0 on the same tick -- it has
+    already passed it."""
+    return (any(str(w.get("node") or "").endswith("settle-probe") for w in st.get("waits") or [])
+            or "settle-probe" in (st.get("result") or {}))
 
 
 def _labels(chart) -> set:
@@ -1829,7 +1842,7 @@ def test_settle_waits_for_plan_closure_without_a_deadline_when_required(tmp_path
     assert [x["node"] for x in st["waits"]] == [w["node"]]
     st = runtime.wait_tick(86_500.0, lambda cmd, cwd: (0, ""), cwd=kw["cwd"], scope=kw["scope"])
     assert not any("closure" in x["node"] for x in st.get("waits") or [])
-    assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert _at_settle_probe(st)
 
 
 def test_settle_asks_pause_skip_reject_when_decisions_remain(tmp_path, monkeypatch):
@@ -1851,7 +1864,7 @@ def test_settle_asks_pause_skip_reject_when_decisions_remain(tmp_path, monkeypat
     # 질문은 대기가 끝나기를 기다리지 않고 서 있다 — 정산은 아직 열리지 않았다.
     [frame] = st["tasks"]
     assert frame["label"] == "closure-choice/ask-frame"
-    assert not any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert not _at_settle_probe(st)
     st = runtime.report(frame["instance"], "ok", {"brief": GATE_BRIEF},
                         **dict(kw, now=RACE_AT))
     [ask] = st["asks"]
@@ -1880,7 +1893,7 @@ def test_the_plan_gate_passes_without_a_question_when_nothing_is_owed(tmp_path, 
     assert not any("closure" in x["node"] for x in st.get("waits") or [])
     assert not any("closure" in t["label"] for t in st.get("tasks") or [])
     assert not st.get("asks")
-    assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert _at_settle_probe(st)
 
 
 def test_an_undecidable_precheck_still_opens_the_question(tmp_path, monkeypatch):
@@ -1935,7 +1948,7 @@ def test_the_question_is_not_set_up_when_only_the_users_items_remain(tmp_path, m
     assert not any("closure" in x["node"] for x in st.get("waits") or [])
     assert not any("closure" in t["label"] for t in st.get("tasks") or [])
     assert not st.get("asks")
-    assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert _at_settle_probe(st)
 
     # 세션 몫 step이 남으면 같은 게이트가 1을 답하고 질문이 선다
     store.set("az31", "az31", store.get("az31")["revision"], title="round",
@@ -1969,7 +1982,7 @@ def test_resolving_the_plan_closes_the_open_question(tmp_path, monkeypatch):
     st = runtime.wait_tick(90.0, lambda cmd, cwd: (0, ""), cwd=kw["cwd"], scope=kw["scope"])
     assert not st.get("asks")
     assert not any("closure" in x["node"] for x in st.get("waits") or [])
-    assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert _at_settle_probe(st)
 
 
 def test_the_plan_gate_goes_on_to_settle_after_five_unanswered_minutes(tmp_path, monkeypatch):
@@ -1981,12 +1994,12 @@ def test_the_plan_gate_goes_on_to_settle_after_five_unanswered_minutes(tmp_path,
     st = runtime.wait_tick(RACE_AT + 299.0, lambda cmd, cwd: (1, ""),
                            cwd=kw["cwd"], scope=kw["scope"])
     assert [a["label"] for a in st["asks"]] == ["closure-choice/ask-pose"]
-    assert not any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert not _at_settle_probe(st)
     st = runtime.wait_tick(RACE_AT + 301.0, lambda cmd, cwd: (1, ""),
                            cwd=kw["cwd"], scope=kw["scope"])
     assert not st.get("asks")
     assert not any("closure" in x["node"] for x in st.get("waits") or [])
-    assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert _at_settle_probe(st)
 
 
 def test_the_closure_gate_has_one_timer_the_outer_timeout(tmp_path, monkeypatch):
@@ -2016,7 +2029,7 @@ def test_an_undecidable_probe_leaves_the_question_open(tmp_path, monkeypatch):
     for now in (30.0, 60.0, 90.0, 120.0):
         st = runtime.wait_tick(now, lambda cmd, cwd: (2, "?"), cwd=kw["cwd"], scope=kw["scope"])
     assert [a["label"] for a in st["asks"]] == ["closure-choice/ask-pose"]
-    assert not any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert not _at_settle_probe(st)
     assert not any(x["node"].endswith("closure-wait-timed") for x in st.get("waits") or [])
     # 판정 불가로 서는 wait에도 기한이 없다 — 있으면 「판정 불가 시각 + 300초」가
     # TIMERS 줄(run_timers)에 칩으로 실려 질문의 실제 마감과 어긋난다(claunch-kjh99.4).
@@ -2081,12 +2094,12 @@ def test_pause_keeps_waiting_without_a_deadline(tmp_path, monkeypatch):
     st = _ask_answer(st, dict(kw, now=71.0), "pause", "천천히 볼게요")
     [w] = st["waits"]
     assert w["node"].endswith("closure-pause-wait") and w["seconds"] is None
-    assert not any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert not _at_settle_probe(st)
     # 하루를 기다려도, 미결이 남아 있는 한 정산으로 가지 않는다
     st = runtime.wait_tick(86_400.0, lambda cmd, cwd: (1, ""), cwd=kw["cwd"], scope=kw["scope"])
     assert [x["node"] for x in st["waits"]] == [w["node"]]
     st = runtime.wait_tick(86_500.0, lambda cmd, cwd: (0, ""), cwd=kw["cwd"], scope=kw["scope"])
-    assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert _at_settle_probe(st)
 
 
 def _closure_unclear(tmp_path, monkeypatch, where):
@@ -2113,25 +2126,25 @@ def test_closure_keep_waiting_waits_again(tmp_path, monkeypatch, where, node):
     st, kw = _closure_unclear(tmp_path, monkeypatch, where)
     st = _unclear_answer(st, kw, "keep-waiting", 200.0)
     assert [w["node"].rsplit("/", 1)[-1] for w in st["waits"]] == [node]
-    assert not any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert not _at_settle_probe(st)
     # 다시 선 대기는 미결이 0이 되면 정산으로 풀린다
     st = runtime.wait_tick(300.0, lambda cmd, cwd: (0, ""), cwd=kw["cwd"], scope=kw["scope"])
-    assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert _at_settle_probe(st)
 
 
 @pytest.mark.parametrize("where", ["watch", "pause"])
 def test_closure_proceed_goes_on_to_settle_check(tmp_path, monkeypatch, where):
     st, kw = _closure_unclear(tmp_path, monkeypatch, where)
     st = _unclear_answer(st, kw, "proceed", 200.0)
-    assert not st.get("waits")
-    assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert not [w for w in st.get("waits") or [] if "closure" in w["node"]]
+    assert _at_settle_probe(st)
 
 
 def test_skip_goes_on_to_settle_check(tmp_path, monkeypatch):
     st, kw = _gate_open(tmp_path, monkeypatch)
     st = _ask_answer(st, dict(kw, now=71.0), "skip")
-    assert not st.get("waits")
-    assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert not [w for w in st.get("waits") or [] if "closure" in w["node"]]
+    assert _at_settle_probe(st)
 
 
 def test_reject_records_the_reason_and_leaves_settle_for_a_new_run(tmp_path, monkeypatch):
@@ -2141,7 +2154,7 @@ def test_reject_records_the_reason_and_leaves_settle_for_a_new_run(tmp_path, mon
     st = _ask_answer(st, dict(kw, now=71.0), "reject", "테스트 결과가 의도와 다르다")
     assert [t["label"] for t in st["tasks"]] == ["closure-reject"]
     assert st["data"]["closure_gate"]["decision"] == "reject"
-    assert not any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert not _at_settle_probe(st)
 
 
 def test_the_plan_gate_pause_is_read_from_the_run_not_the_session(tmp_path, monkeypatch):
@@ -3756,35 +3769,15 @@ def test_the_round_count_is_not_capped():
     assert "self 상한" not in V2.read_text(encoding="utf-8")
 
 
-def test_settle_stall_is_the_workers_judgement_after_the_budget():
-    """claunch-2wneb (2026-11-12, user decision th-776237): the 30-minute
-    recheck budget (claunch-7s4sr) ends at the worker's own judgement, not a
-    person's proceed|keep-waiting question. Of 30 such questions in the run
-    journals, 15 were answered and one carried a reason; 6 of 8 keep-waiting
-    answers came back to the same question 30 minutes later. The judgement's
-    conditions are board facts, and proceed still meets a person at the end
-    decision, so the person's disposition is carried there instead."""
+def test_the_end_decision_brief_carries_the_settle_probe():
+    """claunch-2wneb moved the person's disposition of what is left to the end
+    decision; claunch-qau1c keeps it there, read from the probe's last
+    reading (data.settle_probe) instead of settle-stall's reason."""
     chart = _chart()
-    stall = next(n for n in chart.nodes.values() if n.label == "settle-stall")
-    # an agent choice, not a call into ask-user
-    assert stall.type == "choose"
-    assert stall.get("chooser") == "agent"
-    assert stall.get("require_reason") is True
-    assert not any(n.get("proc") == "ask-user" for n in chart.nodes.values()
-                   if n.id.startswith(stall.id + "."))
-    # no option lets the worker wait of its own accord: the cost 7s4sr stopped
-    options = [o["name"] for o in stall.get("options")]
-    assert options == ["proceed", "act"]
-    # proceed leaves settle; act goes back to the rechecks
-    targets = {o["name"]: (chart.node(o["child"]).get("op"),
-                           chart.node(o["child"]).get("target"))
-               for o in stall.get("options")}
-    assert targets == {"proceed": ("break", "settle/settle-watch"),
-                       "act": ("continue", "settle/settle-watch")}
-    # the end-decision brief carries the stall's reason: the person's one view
-    end = [n for n in chart.nodes.values()
-           if "settle-stall" in str(n.get("with_")) and "proceed" in str(n.get("with_"))]
+    assert chart.data["settle_probe"] == {"exit": None, "output": None}
+    end = [n for n in chart.nodes.values() if "data.settle_probe" in str(n.get("with_"))]
     assert [n.id for n in end] and all("end-decision" in n.id for n in end)
+    assert not [n for n in chart.nodes.values() if "settle-stall" in str(n.get("with_"))]
 
 
 def test_wrapup_and_settle_wait_say_the_new_settlement():
@@ -3792,7 +3785,7 @@ def test_wrapup_and_settle_wait_say_the_new_settlement():
     text = _words(V2.read_text(encoding="utf-8"))
     assert "두 자리가 같은 것을 읽어야 정산의" not in text
     assert "생성 이슈 정산 대기" not in text
-    assert "일감 완료 대기" in text
+    assert "claunch gate settle-ready" in text
 
 
 # -- claunch-60539: the round's issue is recorded in run data ----------------
@@ -5189,82 +5182,137 @@ def test_a_free_text_notice_still_opens_the_choice(tmp_path):
 
 
 def _settle_flow():
-    """settle-poll and its catch as they are in the definition; settled and
-    the stall question are stubbed."""
+    """settle-watch as it is in the definition (claunch-qau1c); what follows
+    it -- the retrospective and the end question -- is one stub task."""
     import json
 
     from claude_launcher.cflow2 import frontend
 
     doc = _tracked_yaml(V2)
-    watch = _find_id(doc["procedures"], "settle-watch")["loop"]["do"]
-    poll = watch["try"]
-    opts = poll["retry"]["do"]["choose"]["options"]
-    opts["settled"]["then"] = ["stub-settled", {"return": "ok"}]
-    keep = ("title", "prompt", "done_when", "effects")
-    nodes = {"settle-wait": {k: v for k, v in doc["nodes"]["settle-wait"].items() if k in keep},
-             "stub-settled": {"prompt": "settled"}, "stub-stall": {"prompt": "stall"}}
-    body = {"try": poll, "catch": {"unsettled": ["stub-stall", {"return": "ok"}]}}
+    watch = _find_id(doc["procedures"], "settle-watch")
     flow = {"cflow": 2, "name": "settle-flow", "returns": {"ok": {}},
-            "nodes": nodes, "body": [body]}
-    return poll, frontend.compile_text(json.dumps(flow, ensure_ascii=False))
+            "data": {"settle_probe": doc["data"]["settle_probe"]},
+            "nodes": {"stub-end": {"prompt": "end question"}},
+            "body": [watch, "stub-end", {"return": "ok"}]}
+    return watch, frontend.compile_text(json.dumps(flow, ensure_ascii=False))
 
 
-def test_the_settle_wait_paces_only_unsettled():
-    poll, _chart_ = _settle_flow()
-    assert "every" not in poll["retry"] and poll["retry"]["max"] == 11
-    assert poll["retry"]["do"]["choose"]["options"]["unsettled"]["interval"] == 180
-
-
-def _settle_step(st, kw, now):
-    from claude_launcher.cflow2 import runtime
-
-    for t in st["tasks"]:
-        assert t["label"] == "settle-wait", t["label"]
-        st = runtime.report(t["instance"], now=now, **kw)
-    return runtime.status(now=now, tick=False, **kw)
-
-
-def test_settled_can_be_chosen_while_unsettled_is_held(tmp_path, monkeypatch):
+def _settle_start(tmp_path, monkeypatch, t0):
     from claude_launcher.cflow2 import runtime
 
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    t0 = 1_000_000.0
     kw = {"cwd": str(tmp_path), "scope": "m"}
-    _poll, chart = _settle_flow()
-    runtime.start(chart, caps={}, now=t0, **kw)
-    st = runtime.select(None, "unsettled", "s1 open", now=t0, **kw)
-    st = _settle_step(st, kw, t0 + 1)
-    st = runtime.select(None, "unsettled", "s1 open", now=t0 + 2, **kw)
-    assert st["held"]["option"] == "unsettled" and st["held"]["opens_at"] == t0 + 180
-    # the last issue closes inside the window: settled is still selectable
-    st = runtime.select(None, "settled", "all closed", now=t0 + 60, **kw)
-    assert [t["label"] for t in st["tasks"]] == ["stub-settled"]
-    assert "hold_cancelled" in [e["event"] for e in runtime.journal(**kw)]
+    _watch, chart = _settle_flow()
+    st = runtime.start(chart, caps={}, now=t0, **kw)
+    return st, kw
 
 
-def test_unsettled_reaches_the_stall_after_ten_three_minute_rechecks(tmp_path, monkeypatch):
-    """Eleven checks, three minutes apart -- the 30-minute budget
-    (claunch-7s4sr). The shorter window keeps the waking turn inside the KV
-    cache's life."""
+def _probe(code, out):
+    return lambda cmd, cwd: (code, out)
+
+
+#: What `claunch gate settle-ready` prints (gates/settle_ready.render).
+WAITING_OUT = "waiting: x\n- claunch-a: 살아 있는 다른 세션 — assignee s1(살아 있음)가 닫기를 기다린다"
+NOBODY_OUT = "nobody: x\n- claunch-b: 사람의 게이트 — assignee 없음, 라벨 user·verify"
+ACT_OUT = "act: x\n- claunch-c: 이 세션 — 이 세션에 배정된 open 일감"
+
+
+def test_the_settle_wait_is_the_daemons_probe():
+    """d-budget (2026-12-03): the daemon checks every 60 s and ends the wait at
+    30 minutes; the 3-minute x 10 recheck turns, settle-wait and settle-stall
+    are gone (claunch-qau1c)."""
+    watch, _chart_ = _settle_flow()
+    [probe] = [n for n in watch["loop"]["do"] if n.get("id") == "settle-probe"]
+    assert probe["wait"]["probe"] == ["claunch", "gate", "settle-ready"]
+    assert (probe["wait"]["poll"], probe["wait"]["seconds"], probe["wait"]["undecided_max"]) \
+        == (60, 1800, 1)
+    assert probe["bind"] == "settle_probe"
+    assert watch["loop"]["max"] == 20
+    doc = _tracked_yaml(V2)
+    assert "settle-wait" not in doc["nodes"]
+    labels = _labels(_chart())
+    assert not {"settle-poll", "settle-wait", "settle-stall"} & labels
+    # the gate is one claunch runs from this checkout
+    from claude_launcher import cli_gate
+
+    assert cli_gate.GATES["settle-ready"] == "settle_ready"
+
+
+def test_a_wait_on_which_nothing_changes_spends_no_turn(tmp_path, monkeypatch):
+    """The acceptance criterion: no selected/reported entries pile up per cycle,
+    and the 30-minute bound goes to the end question without waking the
+    session; the brief's value carries each item and its mover."""
     from claude_launcher.cflow2 import runtime
 
-    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     t0 = 1_000_000.0
-    kw = {"cwd": str(tmp_path), "scope": "m"}
-    _poll, chart = _settle_flow()
-    runtime.start(chart, caps={}, now=t0, **kw)
-    st = runtime.select(None, "unsettled", "open", now=t0, **kw)
-    for k in range(1, 11):
-        # the recheck wakes, re-reads and picks unsettled again; the pick is
-        # held until the window opens and the daemon's tick confirms it.
-        st = _settle_step(st, kw, t0 + (k - 1) * 180 + 1)
-        runtime.select(None, "unsettled", "open", now=t0 + (k - 1) * 180 + 2, **kw)
-        st = runtime.wait_tick(t0 + k * 180, **kw)
-        assert st["ticked"] == 1
-    # ten windows later (30 minutes) the retry budget is spent: the stall
-    # question stands instead of an eleventh recheck.
-    assert 10 * 180 == 1800
-    assert [t["label"] for t in st["tasks"]] == ["stub-stall"]
+    st, kw = _settle_start(tmp_path, monkeypatch, t0)
+    [w] = st["waits"]
+    assert w["node"].endswith("settle-probe")
+    for k in range(1, 30):
+        st = runtime.wait_tick(t0 + k * 60, _probe(1, WAITING_OUT), **kw)
+        assert not st["tasks"] and not st["choices"], k
+    events = [e["event"] for e in runtime.journal(**kw)]
+    assert not {"selected", "reported", "select_held"} & set(events)
+    st = runtime.wait_tick(t0 + 1801, _probe(1, WAITING_OUT), **kw)
+    assert [t["label"] for t in st["tasks"]] == ["stub-end"]
+    assert st["data"]["settle_probe"]["exit"] == 1
+    assert "claunch-a: 살아 있는 다른 세션" in st["data"]["settle_probe"]["output"]
+
+
+def test_nobody_or_a_persons_gate_goes_to_the_end_question_at_once(tmp_path, monkeypatch):
+    """d-labels: an unassigned user+verify issue is a person's gate -- the end
+    question opens without the 30-minute wait, with the probe's lines."""
+    from claude_launcher.cflow2 import runtime
+
+    t0 = 1_000_000.0
+    st, kw = _settle_start(tmp_path, monkeypatch, t0)
+    st = runtime.wait_tick(t0 + 60, _probe(3, NOBODY_OUT), **kw)
+    assert [t["label"] for t in st["tasks"]] == ["stub-end"]
+    assert st["data"]["settle_probe"]["exit"] == 3
+    assert "claunch-b: 사람의 게이트" in st["data"]["settle_probe"]["output"]
+
+
+def test_the_last_issue_closing_inside_the_wait_settles_at_the_next_poll(tmp_path, monkeypatch):
+    """claunch-jbk5w's condition holds: settle ends while it is waiting."""
+    from claude_launcher.cflow2 import runtime
+
+    t0 = 1_000_000.0
+    st, kw = _settle_start(tmp_path, monkeypatch, t0)
+    st = runtime.wait_tick(t0 + 60, _probe(1, WAITING_OUT), **kw)
+    assert not st["tasks"]
+    st = runtime.wait_tick(t0 + 120, _probe(0, "settled: 남은 항목 없음"), **kw)
+    assert [t["label"] for t in st["tasks"]] == ["stub-end"]
+    assert st["data"]["settle_probe"]["output"].startswith("settled:")
+
+
+@pytest.mark.parametrize("code", [4, 2])
+def test_an_action_or_an_unreadable_source_wakes_the_session_once(tmp_path, monkeypatch, code):
+    from claude_launcher.cflow2 import runtime
+
+    t0 = 1_000_000.0
+    st, kw = _settle_start(tmp_path, monkeypatch, t0)
+    st = runtime.wait_tick(t0 + 60, _probe(code, ACT_OUT), **kw)
+    [c] = st["choices"]
+    assert c["label"] == "settle-check"
+    assert [o["name"] for o in c["options"]] == ["settled", "acted", "stall"]
+    assert "claunch-c: 이 세션" in c["prompt"]
+    # acted: back to the probe's wait, with no turn until it answers again
+    st = runtime.select(None, "acted", "unqueued claunch-c, pool ask sent", now=t0 + 70, **kw)
+    assert [w["node"].rsplit("/", 1)[-1] for w in st["waits"]] == ["settle-probe"]
+    assert not st["tasks"] and not st["choices"]
+    # the probe reads the same state again -> 3 (gates/settle_ready.suppress_repeat)
+    st = runtime.wait_tick(t0 + 140, _probe(3, NOBODY_OUT), **kw)
+    assert [t["label"] for t in st["tasks"]] == ["stub-end"]
+
+
+def test_stall_goes_to_the_end_question(tmp_path, monkeypatch):
+    from claude_launcher.cflow2 import runtime
+
+    t0 = 1_000_000.0
+    st, kw = _settle_start(tmp_path, monkeypatch, t0)
+    st = runtime.wait_tick(t0 + 60, _probe(4, ACT_OUT), **kw)
+    st = runtime.select(None, "stall", "nothing for this session", now=t0 + 70, **kw)
+    assert [t["label"] for t in st["tasks"]] == ["stub-end"]
 
 
 # -- claunch-ygbsd: the session retrospective before the end decision ---------

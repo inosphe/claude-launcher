@@ -1,0 +1,369 @@
+"""``claunch gate settle-ready`` (claunch-qau1c): the settle probe's classes,
+each before and after the action that moves it, the sources it cannot read,
+and the rule that a wake on an unchanged state does not wake again."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from claude_launcher import cli_gate
+from claude_launcher.gates import settle_ready as sr
+
+ME = "w1"
+
+
+def issue(ident, *, status="open", created_by=ME, assignee=None, labels=(), issue_type="task"):
+    return {"id": ident, "status": status, "created_by": created_by, "assignee": assignee,
+            "labels": list(labels), "issue_type": issue_type}
+
+
+def comment(text, author=ME):
+    return {"author": author, "text": text}
+
+
+def facts(**over):
+    base = {"session": ME, "issues": [], "comments": {}, "prs": [], "pending_tests": [],
+            "children": [], "kill_requests": [], "adopt_requests": [], "sessions": {},
+            "reviewers": set(), "child_runs": {}, "stack_live": False, "parent": "lead"}
+    base.update(over)
+    return base
+
+
+def run(**over):
+    code, items, _ = sr.classify(facts(**over))
+    return code, items
+
+
+def test_registered_as_a_gate():
+    assert cli_gate.GATES["settle-ready"] == "settle_ready"
+
+
+def test_nothing_left_is_settled():
+    code, items = run(issues=[issue("a", status="closed"), issue("b", created_by="x"),
+                              issue("d", issue_type="doc")])
+    assert (code, items) == (sr.SETTLED, [])
+
+
+# --- nobody / a person's gate (3) -------------------------------------------
+
+
+def test_pool_issue_has_no_mover():
+    code, items = run(issues=[issue("a")], comments={"a": []})
+    assert code == sr.NOBODY
+    assert items[0].mover == sr.MOVER_NONE
+
+
+def test_user_verify_labels_are_a_persons_gate_with_the_command():
+    code, items = run(issues=[issue("a", labels=("session", "user", "verify"))],
+                      comments={"a": []})
+    assert code == sr.NOBODY
+    assert items[0].mover == sr.MOVER_PERSON
+    assert "claunch beads close a" in items[0].line()
+
+
+def test_assignee_that_exited_has_no_mover():
+    code, items = run(issues=[issue("a", assignee="gone")], comments={"a": []},
+                      sessions={"gone": {"status": "exited", "exited_at": "t"}})
+    assert code == sr.NOBODY
+
+
+def test_pending_child_kill_request_is_a_persons_gate():
+    code, items = run(children=[{"name": "c1", "status": "idle"}],
+                      kill_requests=[{"id": "k1", "session": ME, "target": "c1"}])
+    assert code == sr.NOBODY
+    assert "k1" in items[0].note
+
+
+def test_child_run_on_a_persons_question_names_the_command():
+    code, items = run(children=[{"name": "c1", "status": "idle"}],
+                      child_runs={"c1": {"status": "waiting_approval", "reason": "loop_limit",
+                                         "active": ["round/await@3"]}})
+    assert code == sr.NOBODY
+    assert "claunch cflow2 extend round/await@3 -t c1" in items[0].note
+
+
+# --- waiting (1) ----------------------------------------------------------------
+
+
+def test_live_assignee_waits():
+    code, items = run(issues=[issue("a", assignee="other")], comments={"a": []},
+                      sessions={"other": {"status": "busy"}})
+    assert code == sr.WAITING
+
+
+def test_waiting_outranks_nobody():
+    code, _ = run(issues=[issue("a", assignee="other"), issue("b")],
+                  comments={"a": [], "b": []}, sessions={"other": {"status": "idle"}})
+    assert code == sr.WAITING
+
+
+def test_tests_pending_marker_and_unsettled_pending_tests_wait():
+    code, _ = run(issues=[issue("a", status="in_progress", assignee=ME)],
+                  comments={"a": [comment("TESTS PENDING @ abc: running")]})
+    assert code == sr.WAITING
+    code, _ = run(pending_tests=[{"branch": "b", "status": "running"}])
+    assert code == sr.WAITING
+    code, _ = run(pending_tests=[{"branch": "b", "status": "landed"}])
+    assert code == sr.SETTLED
+
+
+# --- this session acts (4), and after it acted ------------------------------------
+
+
+def test_own_open_issue_wakes_then_after_unqueue_it_is_pool():
+    before = run(issues=[issue("a", assignee=ME)], comments={"a": []})
+    assert before[0] == sr.ACT
+    # unqueue clears the assignee and comments UNQUEUED
+    after = run(issues=[issue("a")], comments={"a": [comment("UNQUEUED: cannot start")]})
+    assert after[0] == sr.NOBODY
+
+
+def test_own_hold_wakes_until_confirm_requested_then_waits_on_live_parent():
+    held = issue("a", status="in_progress", assignee=ME)
+    code, _ = run(issues=[held], comments={"a": [comment("HOLD: frozen")]})
+    assert code == sr.ACT
+    asked = [comment("HOLD: frozen"), comment("HOLD CONFIRM REQUESTED: lead")]
+    code, _ = run(issues=[held], comments={"a": asked}, sessions={"lead": {"status": "idle"}})
+    assert code == sr.WAITING
+    code, _ = run(issues=[held], comments={"a": asked},
+                  sessions={"lead": {"status": "exited", "exited_at": "t"}})
+    assert code == sr.NOBODY
+    # the leader's HOLD settles it
+    code, _ = run(issues=[held], comments={"a": asked + [comment("HOLD: keep", author="lead")]})
+    assert code == sr.SETTLED
+
+
+def test_live_stack_and_stackless_child_wake():
+    assert run(children=[{"name": "c1", "status": "busy"}], stack_live=True)[0] == sr.ACT
+    assert run(stack_live=True)[0] == sr.ACT
+    code, items = run(children=[{"name": "c1", "status": "busy"}])
+    assert code == sr.ACT and "adopt" in items[0].note
+    # once the leader filed the adopt, it is the person's card to answer
+    code, _ = run(children=[{"name": "c1", "status": "busy"}],
+                  adopt_requests=[{"id": "ad1", "session": "lead", "target": "c1"}])
+    assert code == sr.NOBODY
+
+
+def test_reviewers_quick_forks_and_exited_children_are_not_counted():
+    code, _ = run(children=[{"name": "rv", "status": "idle"},
+                            {"name": "qf", "status": "idle", "quick_fork_of": ME},
+                            {"name": "old", "status": "exited"}],
+                  reviewers={"rv"})
+    assert code == sr.SETTLED
+
+
+def test_act_outranks_everything():
+    code, _ = run(issues=[issue("a", assignee="other"), issue("b", assignee=ME)],
+                  comments={"a": [], "b": []}, sessions={"other": {"status": "idle"}})
+    assert code == sr.ACT
+
+
+# --- settled exceptions ------------------------------------------------------------
+
+
+def test_submitted_pr_in_this_runs_prs_is_settled():
+    marked = [comment("PR SUBMITTED @ abc: https://git.example/o/r/pull/12")]
+    code, _ = run(issues=[issue("a", status="in_review", assignee=ME)], comments={"a": marked},
+                  prs=[{"number": 12, "status": "open"}])
+    assert code == sr.SETTLED
+    # not in this run's prs (a PR opened by hand) -> the person's to dispose of
+    code, items = run(issues=[issue("a", status="in_review", assignee=ME)],
+                      comments={"a": marked}, prs=[])
+    assert code == sr.NOBODY and items[0].mover == sr.MOVER_PERSON
+    # someone else's marker does not count
+    other = [comment("PR SUBMITTED @ abc: https://git.example/o/r/pull/12", author="x")]
+    code, _ = run(issues=[issue("a", status="in_review", assignee=ME)], comments={"a": other},
+                  prs=[{"number": 12}])
+    assert code == sr.NOBODY
+
+
+def test_batch_marker_reads_the_main_issues_pr():
+    code, _ = run(issues=[issue("b", status="in_review", assignee=ME)],
+                  comments={"b": [comment("PR SUBMITTED @ abc (batch of a)")],
+                            "a": [comment("PR SUBMITTED @ abc: #7")]},
+                  prs=[{"number": 7}])
+    assert code == sr.SETTLED
+
+
+def test_registered_self_improve_is_settled():
+    si = issue("s", labels=("self-improve",))
+    reg = {"r": [comment("SELF-IMPROVE REGISTERED @ run1: s, t")], "s": []}
+    code, _ = run(issues=[si, issue("r", status="closed")], comments=reg)
+    assert code == sr.SETTLED
+    code, _ = run(issues=[si], comments={"s": []})
+    assert code == sr.NOBODY
+
+
+# --- cannot tell (2) -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("over", [
+    {"issues": None},
+    {"prs": None},
+    {"issues": [issue("a")], "comments": {"a": None}},
+    {"issues": [issue("a", assignee="other")], "comments": {"a": []}, "sessions": {"other": None}},
+    {"children": None},
+    {"children": [{"name": "c1", "status": "idle"}], "kill_requests": None},
+    {"children": [{"name": "c1", "status": "idle"}], "reviewers": None},
+    {"children": [{"name": "c1", "status": "idle"}], "stack_live": None},
+    {"children": [{"name": "c1", "status": "idle"}], "adopt_requests": None},
+])
+def test_unreadable_sources_cannot_tell(over):
+    code, items = run(**over)
+    assert code == sr.CANNOT_TELL
+    assert any(i.mover == sr.MOVER_UNKNOWN for i in items)
+
+
+def test_cannot_tell_outranks_waiting_and_nobody_but_not_act():
+    code, _ = run(issues=[issue("a", assignee="other"), issue("b")],
+                  comments={"a": [], "b": []}, sessions={"other": {"status": "idle"}},
+                  children=None)
+    assert code == sr.CANNOT_TELL
+    code, _ = run(issues=[issue("b", assignee=ME)], comments={"b": []}, children=None)
+    assert code == sr.ACT
+
+
+# --- output and the repeat rule ----------------------------------------------------------
+
+
+def test_output_is_one_verdict_line_then_one_line_per_item():
+    code, items, notes = sr.classify(facts(issues=[issue("a"), issue("b", assignee="o")],
+                                           comments={"a": [], "b": []},
+                                           sessions={"o": {"status": "idle"}}))
+    out = sr.render(code, items, notes).splitlines()
+    assert out[0].startswith("waiting:")
+    assert out[1:] == [i.line() for i in items]
+    assert all(line.startswith("- ") and " — " in line for line in out[1:])
+
+
+def test_a_wake_on_an_unchanged_state_goes_to_the_end_question():
+    out = "act: x\n- a: 이 세션 — y"
+    assert sr.suppress_repeat(sr.ACT, out, None) == (sr.ACT, out)
+    code, shown = sr.suppress_repeat(sr.ACT, out, {"code": sr.ACT, "output": out})
+    assert code == sr.NOBODY and "- a: 이 세션 — y" in shown
+    # a 2 is never lowered: an unreadable source stays unreadable
+    assert sr.suppress_repeat(sr.CANNOT_TELL, out, {"code": sr.CANNOT_TELL, "output": out}) \
+        == (sr.CANNOT_TELL, out)
+    assert sr.suppress_repeat(sr.ACT, out, {"code": sr.CANNOT_TELL, "output": out})[0] == sr.ACT
+    # a changed state wakes again; a previous 1 does not count as a wake
+    assert sr.suppress_repeat(sr.ACT, out, {"code": sr.ACT, "output": "other"})[0] == sr.ACT
+    assert sr.suppress_repeat(sr.ACT, out, {"code": sr.WAITING, "output": out})[0] == sr.ACT
+    assert sr.suppress_repeat(sr.WAITING, out, {"code": sr.ACT, "output": out})[0] == sr.WAITING
+
+
+def test_main_keeps_the_last_reading_per_run(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path))
+    f = facts(issues=[issue("a", assignee=ME)], comments={"a": []})
+    monkeypatch.setattr(sr, "gather", lambda *a, **k: f)
+    argv = ["--session", ME, "--scope", ME, "--run", "r1", "--cwd", str(tmp_path)]
+    assert sr.main(argv) == sr.ACT
+    assert sr.main(argv) == sr.NOBODY
+    assert "직전 깨움과 같은 상태" in capsys.readouterr().out
+    rec = json.loads((tmp_path / "settle-ready" / "r1.json").read_text(encoding="utf-8"))
+    assert rec["code"] == sr.ACT
+    # another run of the same session keeps its own record
+    assert sr.main(argv[:-4] + ["--run", "r2", "--cwd", str(tmp_path)]) == sr.ACT
+
+
+def test_main_without_a_session_cannot_tell(monkeypatch, capsys):
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    assert sr.main(["--session", ""]) == sr.CANNOT_TELL
+
+
+# --- gathering ------------------------------------------------------------------------
+
+
+class FakeClient:
+    def __init__(self, routes):
+        self.routes = routes
+
+    def get(self, path):
+        if path not in self.routes:
+            raise RuntimeError(f"404 {path}")
+        return self.routes[path]
+
+
+def test_gather_reads_board_comments_daemon_and_marks_failures(tmp_path):
+    calls = []
+
+    def run_json(argv, cwd=None):
+        calls.append(argv)
+        if argv[:3] == ["claunch", "beads", "list"]:
+            return [issue("a", assignee="o"), issue("z", created_by="x")], ""
+        if argv[:3] == ["claunch", "beads", "comments"]:
+            return [], ""
+        return None, "no"
+
+    client = FakeClient({
+        f"/api/sessions/{ME}": {"status": "busy", "parent": "lead"},
+        f"/api/sessions/{ME}/children": {"children": []},
+        "/api/kill-requests": {"requests": []},
+        "/api/adopt-requests": {"requests": []},
+        "/api/sessions/o": {"status": "idle"},
+        "/api/sessions/lead": {"status": "idle"},
+    })
+    f = sr.gather(ME, ME, str(tmp_path), client=client, run_json=run_json)
+    assert [i["id"] for i in sr.remaining_issues(f["issues"], ME)] == ["a"]
+    assert f["comments"] == {"a": []}
+    assert ["claunch", "beads", "comments", "z", "--json"] not in calls
+    assert f["sessions"]["o"] == {"status": "idle"}
+    # no run in tmp_path: the run's collections are a source it could not read
+    assert f["prs"] is None
+    assert sr.classify(f)[0] == sr.CANNOT_TELL
+
+
+def test_gather_without_a_board_or_daemon_cannot_tell(tmp_path, monkeypatch):
+    from claude_launcher import daemon_client
+
+    monkeypatch.setattr(daemon_client, "connect", lambda *a, **k: None)
+    f = sr.gather(ME, ME, str(tmp_path), run_json=lambda argv, cwd=None: (None, "boom"))
+    assert f["issues"] is None and f["children"] is None
+    code, items = sr.classify(f)[:2]
+    assert code == sr.CANNOT_TELL
+    assert "boom" in items[0].note
+
+
+def test_without_a_scratch_or_a_run_id_it_keeps_waking_and_says_so(tmp_path, monkeypatch, capsys):
+    """The engine always passes both (cflow2/runtime._value_env); when one is
+    empty nothing is recorded, the same 4 wakes again, and the output tells
+    the session to choose stall (review m-0ed68f8a point 1)."""
+    f = facts(issues=[issue("a", assignee=ME)], comments={"a": []})
+    monkeypatch.setattr(sr, "gather", lambda *a, **k: f)
+    monkeypatch.delenv("CLAUNCH_SCRATCH", raising=False)
+    argv = ["--session", ME, "--run", "r1", "--cwd", str(tmp_path)]
+    assert sr.main(argv) == sr.ACT
+    assert sr.main(argv) == sr.ACT
+    assert sr.NO_RECORD in capsys.readouterr().out
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path))
+    assert sr.main(argv[:2] + ["--run", "", "--cwd", str(tmp_path)]) == sr.ACT
+    assert sr.main(argv[:2] + ["--run", "", "--cwd", str(tmp_path)]) == sr.ACT
+    assert not (tmp_path / "settle-ready").exists()
+
+
+def test_repeated_cannot_tell_keeps_waking(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path))
+    f = facts(issues=None)
+    monkeypatch.setattr(sr, "gather", lambda *a, **k: f)
+    argv = ["--session", ME, "--run", "r1", "--cwd", str(tmp_path)]
+    assert sr.main(argv) == sr.CANNOT_TELL
+    assert sr.main(argv) == sr.CANNOT_TELL
+
+
+def test_no_record_neither_reads_nor_moves_the_daemons_last_reading(tmp_path, monkeypatch, capsys):
+    """A diagnostic run with the run's id does not change what the daemon's
+    next reading compares with (review m-0ed68f8a point 3)."""
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path))
+    f = facts(issues=[issue("a", assignee=ME)], comments={"a": []})
+    monkeypatch.setattr(sr, "gather", lambda *a, **k: f)
+    argv = ["--session", ME, "--run", "r1", "--cwd", str(tmp_path)]
+    record = tmp_path / "settle-ready" / "r1.json"
+    assert sr.main(argv + ["--no-record"]) == sr.ACT
+    assert not record.exists()
+    assert sr.main(argv) == sr.ACT
+    before = record.read_text(encoding="utf-8")
+    # a hand run on an already-woken state still answers 4 and leaves the record
+    assert sr.main(argv + ["--no-record"]) == sr.ACT
+    assert record.read_text(encoding="utf-8") == before
+    assert sr.main(argv) == sr.NOBODY
