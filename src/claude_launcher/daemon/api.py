@@ -18276,8 +18276,10 @@ async def _onboard_background_steps(request, session, body: dict, ob: _Onboardin
         _tell_create_failure(request, session, parent=parent, reason=failure)
         timer.log("background-failed")
         return
-    if (session.exited or getattr(session, "kill_requested", False)
-            or manager._sessions.get(name) is not session):
+    killed = (getattr(session, "kill_requested", False)
+              and not (getattr(session, "paused_at", None)
+                       or getattr(session, "held_at", None)))
+    if session.exited or killed or manager._sessions.get(name) is not session:
         # Ended while it was arranged -- a kill from the rail or the parent
         # in the seconds after the answer. What was arranged after that (a
         # join, a run) belongs to nobody and is undone. A kill asked for
@@ -18285,6 +18287,8 @@ async def _onboard_background_steps(request, session, body: dict, ob: _Onboardin
         # (claunch-aatjh) and its exit may not have been processed yet, so
         # the kill that was asked for counts here, not only an exit already
         # seen. A pause or hold does not: the session resumes as a member.
+        # Both go through Session.kill and set kill_requested too, so their
+        # markers are what tells them apart.
         session_mod.release_opening(session)
         await _onboard_undo(request, ob, name=name, cwd=cwd)
         log.info("session %r ended while its create was arranging; undone", name)

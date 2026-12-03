@@ -526,6 +526,53 @@ def test_a_kill_before_the_program_is_up_keeps_no_membership(
     _serving(scenario, tmp_path)
 
 
+@pytest.mark.parametrize("ending", ["pause", "hold"])
+def test_a_pause_or_hold_before_the_program_is_up_keeps_the_membership(
+        home, tmp_path, monkeypatch, ending):
+    """A pause or hold in the same window also reaches ``kill_requested``
+    (both end through ``Session.kill``), but the session resumes later as a
+    member: the create keeps the join it arranged. The signal is held back
+    as in test_a_kill_before_the_program_is_up_keeps_no_membership."""
+    real_deliver = session_mod.Session._deliver_owed_ending
+    held: list = []
+
+    def deliver_later(self):
+        held.append(self)
+
+    monkeypatch.setattr(session_mod.Session, "_deliver_owed_ending", deliver_later)
+
+    async def scenario(client, app, mgr, mm):
+        mm.create("team")
+        gate = _held_launch(mgr, monkeypatch)
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x14", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "mesh": "team", "role": "worker", "task": "t",
+        })
+        assert resp.status == 201, await resp.text()
+        for _ in range(200):
+            if "x14" in mm.get("team").members:
+                break
+            await asyncio.sleep(0.05)
+        assert "x14" in mm.get("team").members
+        if ending == "hold":
+            # pinned: the py harness would not reopen a conversation, and an
+            # unpinned hold refuses such a session (Manager.hold)
+            mgr.hold("x14", force=True, pin=True)
+        else:
+            mgr.pause("x14", force=True)
+        gate.set()
+        await settle_creates(app)
+        session = mgr.get("x14")
+        assert session.kill_requested
+        assert held == [session] and not session.exited
+        assert "x14" in mm.get("team").members
+        real_deliver(session)
+        ended = await _until_exited(mgr, "x14")
+        assert ended.exited and not ended.failed_at
+
+    _serving(scenario, tmp_path)
+
+
 def test_a_pause_before_the_program_is_up_pauses_it_once_it_is(
         home, tmp_path, monkeypatch):
     """A pause in the same window (claunch-aatjh) is owed the same way, and
