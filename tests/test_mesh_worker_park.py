@@ -199,6 +199,34 @@ def test_a_session_coming_back_gets_its_backlog(tmp_path, fast):
     _run(run)
 
 
+def test_a_respawn_on_a_ticking_mesh_delivers_before_the_periodic_pass(
+    tmp_path, fast
+):
+    """A live member keeps the mesh ticking, so no park is involved: the
+    respawned member's return moves nothing in the delivery key and nobody
+    is owed, and only the periodic pass (``_QUIET_PASS``, here 5 s) would
+    reach it -- the worker asks the members held for respawn every tick
+    instead (claunch-84jcd.1)."""
+
+    async def run():
+        mm, sessions = _registry(tmp_path)
+        child = _Terminal(exited=True)
+        _add(mm, sessions, "pair", {"lead": _Terminal(), "child": child})
+        mm.start()
+        await asyncio.sleep(0.1)
+        await mm.send("pair", "lead", "child", "for when you return")
+        await asyncio.sleep(0.1)
+        assert "pair" not in mm._parked
+        assert mm.get("pair")._held_for_respawn == {"child"}
+        child.exited = False
+        await asyncio.sleep(0.2)
+        assert child.delivered and "for when you return" in child.delivered[0]
+        assert mm.get("pair")._held_for_respawn == set()
+        await _stop(mm)
+
+    _run(run)
+
+
 def test_a_live_member_joining_unparks_the_mesh(tmp_path, fast):
     async def run():
         mm, sessions = _registry(tmp_path)

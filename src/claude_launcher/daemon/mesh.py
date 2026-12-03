@@ -1852,6 +1852,13 @@ class Mesh:
         #: member's cursor every second is what a 16k-message mesh with 170
         #: exited members spends half the daemon's CPU on (claunch-qx5c).
         self._stranded_scan: Dict[str, Tuple[int, int]] = {}
+        #: Members whose session was gone at the last look while messages
+        #: wait for them (claunch-84jcd.1). Their session coming back moves
+        #: nothing :meth:`MeshManager._delivery_key` reads, so the worker
+        #: checks these few sessions every tick and runs a full pass the
+        #: tick one is live again -- otherwise the backlog waits for the
+        #: periodic pass, up to ``_QUIET_PASS``.
+        self._held_for_respawn: Set[str] = set()
         #: ``pair key -> connected`` memo for the delivery pass's reach
         #: question (claunch-fq9uj). A pass asks it once per log entry
         #: addressed to a member, and most entries are broadcasts, so the same
@@ -5056,6 +5063,7 @@ class MeshManager:
         mesh.members.pop(handle, None)
         mesh.cursors.pop(handle, None)
         mesh._first_pending.pop(handle, None)
+        mesh._held_for_respawn.discard(handle)
         # Handles are reusable, so a rejoining name must not inherit the
         # write-offs made against whoever wore it last — the same reason the
         # member edges below are pruned.
@@ -12615,15 +12623,17 @@ class MeshManager:
         it. Without this axis the newly deliverable broadcast waited for the
         periodic pass, up to ``_QUIET_PASS``.
 
-        What it deliberately leaves out: the session registry. A member whose
+        What it deliberately leaves out: the session registry. Counting
+        sessions here would put every session created or dropped on THIS
+        daemon, on any mesh, back to a full roster pass. A member whose
         terminal comes back without touching the roster (a crash respawn, not
         a held member's wake -- that one says it is owed and is revisited
-        every tick) is what the periodic pass is for: it waits up to
-        ``_QUIET_PASS`` for it, even while another member is owed, because
-        the ticks between full passes revisit only the owed members
-        (claunch-5m8qt). The same holds for a member that turns local. Counting sessions here
-        would put every session created or dropped on THIS daemon, on any
-        mesh, back to a full roster pass.
+        every tick) is caught by :meth:`_respawned` instead, which the worker
+        asks every tick about the gone members that have messages waiting
+        (claunch-84jcd.1). A gone member with nothing waiting, and a member
+        that turns local, are still left to the periodic pass, up to
+        ``_QUIET_PASS``: the ticks between full passes revisit only the owed
+        members (claunch-5m8qt).
         """
         log_msgs = mesh.messages
         tail = str(log_msgs[-1].get("id") or "") if log_msgs else ""
@@ -12675,7 +12685,8 @@ class MeshManager:
                 # for the state changes no counter sees. Only the visits are
                 # narrowed -- the peer duties below run on every tick.
                 full = (pass_key != key
-                        or time.monotonic() - pass_at >= _QUIET_PASS)
+                        or time.monotonic() - pass_at >= _QUIET_PASS
+                        or self._respawned(mesh))
                 if full or owed:
                     handles = list(mesh.members) if full else owed
                     # Taken BEFORE the pass: a stranded report is itself an
@@ -12739,6 +12750,26 @@ class MeshManager:
                     self._parked[mesh.name] = self._delivery_key(mesh)
         except asyncio.CancelledError:
             self._parked.pop(mesh.name, None)
+
+    def _respawned(self, mesh: Mesh) -> bool:
+        """Whether a member held for respawn has a live session again
+        (claunch-84jcd.1).
+
+        Reads only :attr:`Mesh._held_for_respawn` -- the gone members with
+        messages waiting -- so a mesh with thousands of exited members and
+        nothing addressed to them pays nothing here.
+        """
+        for handle in mesh._held_for_respawn:
+            member = mesh.members.get(handle)
+            if member is None:
+                continue
+            try:
+                session = self.manager.get(member.session)
+            except ManagerError:
+                continue
+            if not session.exited:
+                return True
+        return False
 
     def _parkable(self, mesh: Mesh) -> bool:
         """Whether ``mesh``'s worker has nothing a tick could do until an
@@ -12983,9 +13014,9 @@ class MeshManager:
         (claunch-0mgbu, claunch-5m8qt). False also covers the cases no later
         pass changes on its own: nothing addressed to the member, an
         acknowledgement taken on record, and a member whose terminal is gone
-        -- that one is woken or reported, is not on the owed list, and is
-        picked up again after a respawn by the next full pass: a key change
-        or the periodic pass, at most ``_QUIET_PASS`` later.
+        -- that one is woken or reported, is not on the owed list, and, when
+        messages wait for it, goes on :attr:`Mesh._held_for_respawn`, so the
+        tick its session is live again is a full pass (claunch-84jcd.1).
 
         ``cost`` is the running :class:`_PassCost` of the pass this visit is
         part of (claunch-0ephi.23). Omitted by every other caller -- the
@@ -13046,6 +13077,7 @@ class MeshManager:
             if cost is not None:
                 stranded_started = time.monotonic()
             if pending:
+                mesh._held_for_respawn.add(member.handle)
                 # Hold until respawn (same name, same cursor) — and tell
                 # whoever is waiting on this member, ONCE. Holding is right;
                 # holding in silence is what lets a sender spend its next ten
@@ -13055,6 +13087,7 @@ class MeshManager:
                     "missing" if session is None else "exited",
                 )
             else:
+                mesh._held_for_respawn.discard(member.handle)
                 mesh._first_pending.pop(member.handle, None)
             # Stamped AFTER the report: the report is itself an append, and
             # counting it would buy exactly one more full rescan per death.
@@ -13071,6 +13104,7 @@ class MeshManager:
                 )
             return False
         mesh._stranded_scan.pop(member.handle, None)
+        mesh._held_for_respawn.discard(member.handle)
         # Seeing a live recipient re-arms warnings even when its queue is empty.
         # The cursor goes in the same line: the pass that found nothing owed
         # for it above advanced that position without writing it, and this is
