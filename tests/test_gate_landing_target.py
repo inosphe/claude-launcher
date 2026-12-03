@@ -282,8 +282,9 @@ def test_claunch_gate_knows_the_name():
     from claude_launcher import cli_gate
 
     assert cli_gate.GATES["landing-target"] == "landing_target"
-    # ...and the tools/ entry exists, so `claunch gate` inside a checkout
-    # runs the tree it is checking rather than an installed copy.
+    # ...and the tools/ entry exists: the project layer's direct
+    # `python tools/landing_target.py` spelling reaches it (`claunch gate`
+    # itself runs the installed package for this gate, claunch-kst3n).
     script = Path(__file__).resolve().parents[1] / "tools" / "landing_target.py"
     assert script.is_file()
 
