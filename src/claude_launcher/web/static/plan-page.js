@@ -501,8 +501,8 @@ function makePlanPage({root, request}) {
           _state: () => ({data, by, project, only, folded: [...folded]})};
 }
 
-async function planPageRequest(path, method = "GET", body) {
-  const response = await api(path, {method, ...(body ? {headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)} : {})});
+async function planPageRequest(path, method = "GET", body, opts) {
+  const response = await api(path, {method, ...(opts || {}), ...(body ? {headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)} : {})});
   const result = await response.json().catch(() => ({}));
   if (!response.ok) throw Object.assign(Error(result.error || `HTTP ${response.status}`), {status: response.status});
   return result;
