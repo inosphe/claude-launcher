@@ -5897,29 +5897,46 @@ def test_the_runner_of_a_gate_runs_the_tests_and_starts_no_runner(repo, gate, mo
 
 def test_a_runner_of_a_nested_gate_is_inherited_not_re_deferrable(repo, gate, monkeypatch):
     """``claunch window run -- ... changed_tests.py`` puts two layers of the
-    default on at once (claunch-tp3ih.1 nested case, parent review m-34abcbe8).
+    default on at once (claunch-tp3ih.1 nested case, parent review m-34abcbe8,
+    reviewer note on stubbing ``acquire``).
 
-    The outer root's runner launches the wrapped command with
-    ``grant.child_env()`` (cli_window.py:554), which carries
-    ``CLAUNCH_WINDOW_GRANT_ID`` (test_window.py:223). The inner gate's
-    ``acquire()`` takes that as an inherited grant (test_window.py:648), and
-    ``is_runner()`` is false inside it because ``_runner_grant()`` pops
-    ``CLAUNCH_WINDOW_DEFER_RUNNER`` (test_window.py:398). So the inner run
-    measures in this process: one runner for the pair, not two.
+    Nothing in the chain is stubbed: the outer root's daemon grant gives the
+    environment the wrapped command gets (``WindowGrant.child_env``, which
+    ``cli_window`` hands the command), that environment is this process's, and
+    the inner gate's real ``test_window.acquire`` reads it. It gets an
+    inherited grant, and ``is_runner()`` is false because only the outer
+    runner holds ``_runner_state``. So the inner gate measures in this process:
+    one runner for the pair, not two.
     """
     _write(repo, "src/pkg/mesh.py", "x = 2\n")
-    inherited = changed_tests.test_window.WindowGrant(
-        "targeted", "g-inherited", 1, "inherited", 0.0, None, _owns=False)
-    seen = []
-    monkeypatch.setattr(changed_tests.test_window, "acquire",
-                        lambda *a, **kw: seen.append(kw) or inherited)
-    monkeypatch.setattr(changed_tests.test_window, "is_runner", lambda: False)
+    outer = changed_tests.test_window.WindowGrant(
+        "targeted", "g-outer", 2, "daemon", 0.0, None)
+    env = outer.child_env({})
+    for name in (changed_tests.test_window.WINDOW_DEFER_RUNNER_ENV,
+                 changed_tests.test_window.WINDOW_MODE_ENV):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        if name.startswith("CLAUNCH_WINDOW"):
+            monkeypatch.setenv(name, value)
+    monkeypatch.setattr(changed_tests.test_window, "_runner_state", {})
     monkeypatch.setattr(changed_tests.test_window, "run_deferrable",
                         lambda *a: pytest.fail("the inner layer must not start a runner"))
+    grants = []
+    real_acquire = changed_tests.test_window.acquire
+
+    def spy(*a, **kw):
+        grant = real_acquire(*a, **kw)
+        grants.append((kw, grant))
+        return grant
+
+    monkeypatch.setattr(changed_tests.test_window, "acquire", spy)
     # The inner gate asked for a deferrable grant (it did not say --no-defer),
-    # but the grant it got is not the daemon's: it measures here.
+    # but what the environment gives it is the outer grant: it measures here.
     assert gate() == 0
-    assert seen[0]["defer_aware"] is True, "it did ask"
+    kw, grant = grants[0]
+    assert kw["defer_aware"] is True, "it did ask"
+    assert (grant.source, grant.grant_id) == ("inherited", "g-outer")
+    assert not changed_tests.test_window.is_runner()
     assert gate.runs() == 1, "but it ran the tests itself: one runner for the pair"
 
 

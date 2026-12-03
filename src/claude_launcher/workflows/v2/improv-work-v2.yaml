@@ -130,6 +130,11 @@ nodes:
         `cat /proc/$BASHPID/winpid > "${done%.exit}.pid"`로 쓴다).
         표적 명령은 저장소의 선택 도구다(이 저장소는
         `uv run --no-sync python tools/changed_tests.py`). 파이프를 붙이지 않는다.
+        **mode=main 회차(`allow_work_on_main`)면 표적 명령에 `--no-defer`를 붙인다**
+        (`uv run --no-sync python tools/changed_tests.py --no-defer`, 사용자 결정
+        d-mode-main, claunch-tp3ih.1): 그 회차는 착지 절차를 건너뛰어 defer가 아끼는
+        대기가 없고, defer로 오른 항목이 settle-check를 막는다. defer는 기본 on이라
+        `--defer-aware`를 빼는 것으로는 꺼지지 않는다.
       · **기다리지 않는다.** `kill -0`, 폴링, `run_in_background`의 완료 알림을
         기다리는 것 모두 이 작업의 일이 아니다. 띄운 뒤 보고의 summary에
         `런치: <done> pid <pid>` 한 줄을 남기고 작업을 끝낸다.

@@ -2203,7 +2203,7 @@ steps:
           git worktree add --detach <tmp> <대상>
           git -C <tmp> merge --no-ff <브랜치>
           uv sync --extra test --directory <tmp>
-          uv run --directory <tmp> --no-sync python tools/changed_tests.py --repo <tmp> --base <대상>
+          uv run --directory <tmp> --no-sync python tools/changed_tests.py --repo <tmp> --base <대상> --no-defer
           git update-ref refs/claunch/preview/<브랜치> $(git -C <tmp> rev-parse HEAD)
         가운데 두 줄이 측정이고, 수치는 보고와 코멘트에 옮긴다. `--repo <tmp>`를
         빼면 changed_tests는 데몬에게 이 세션의 체크아웃을 물어 그 트리를

@@ -56,7 +56,7 @@ report. The worker leaves the preview merge behind as a ref:
     git worktree add --detach <tmp> <target>
     git -C <tmp> merge --no-ff <branch>
     uv sync --extra test --directory <tmp>
-    uv run --directory <tmp> --no-sync python tools/changed_tests.py --repo <tmp> --base <target>
+    uv run --directory <tmp> --no-sync python tools/changed_tests.py --repo <tmp> --base <target> --no-defer
     git update-ref refs/claunch/preview/<branch> $(git -C <tmp> rev-parse HEAD)
 
 The two middle lines are the measurement, and both halves of the second one
@@ -66,6 +66,8 @@ carry weight (``claunch-873ys``). Without ``--repo <tmp>``,
 session's own receipt and reads as a green re-measure of the preview. With
 ``--repo`` but no ``uv sync``, ``<tmp>`` has no environment of its own and
 the gate refuses rather than run another checkout's pytest (``claunch-7sj``).
+``--no-defer`` keeps window defer off: ``<tmp>`` is deleted after the run, so a
+runner would have no tree to run in (the same reason ``preview_land`` passes it).
 
 Given that measurement, this asks one question of the ref it leaves behind: are its two parents exactly this tip and the
 target's tip? If they are, the numbers were taken on the pair being judged
@@ -2085,7 +2087,7 @@ def _recipe(branch: str, target: str, ref: str) -> str:
         f"    git -C <tmp> merge --no-ff {branch}\n"
         "    uv sync --extra test --directory <tmp>\n"
         "    uv run --directory <tmp> --no-sync python tools/changed_tests.py "
-        f"--repo <tmp> --base {target}\n"
+        f"--repo <tmp> --base {target} --no-defer\n"
         "    (report the numbers; --repo <tmp> is what makes them the "
         "preview's -- without it the session's own tree is measured)\n"
         f"    git update-ref {ref} $(git -C <tmp> rev-parse HEAD)\n"
