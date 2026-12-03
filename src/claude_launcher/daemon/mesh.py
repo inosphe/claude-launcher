@@ -740,6 +740,15 @@ _POLL = 1.0
 #: only answer is "nothing to do" (claunch-0mgbu).
 _QUIET_PASS = 30.0
 
+#: How often the one park sweeper looks at the parked meshes (seconds). A
+#: mesh with no live local member parks its delivery worker instead of
+#: waking every :data:`_POLL` (claunch-84jcd): on 2026-12-04 the daemon held
+#: 2,865 meshes, 2,449 of them closed parent-child channels, and every loop
+#: stall woke all 2,865 workers in the same iteration. The sweeper notices
+#: what used to be the parked worker's own poll -- a member's session coming
+#: back, a join, an append that did not set the event -- in this time.
+_PARK_SWEEP = _POLL
+
 #: A delivery pass at least this slow is logged with its segment breakdown
 #: (claunch-0ephi.23). The stalls this exists for are seconds long, while a
 #: full visit of the 4,540-member ``claunch`` roster is tens of milliseconds,
@@ -2661,6 +2670,11 @@ class MeshManager:
         self._urgent_sent: Dict[str, List[float]] = {}
         self._urgent_pair: Dict[Tuple[str, str], float] = {}
         self._workers: Dict[str, asyncio.Task] = {}
+        #: Meshes whose delivery worker is parked (claunch-84jcd), each with
+        #: the :meth:`_delivery_key` it parked on; :meth:`_park_sweeper`
+        #: wakes one when the key moves or a member's session comes back.
+        self._parked: Dict[str, tuple] = {}
+        self._sweeper: Optional[asyncio.Task] = None
         #: Serialises the cursor snapshot and its append journal
         #: (claunch-ddewf.1). Today every caller runs on the event loop, but
         #: claunch-oopm9 moves the writes onto the delivery worker's thread --
@@ -3610,6 +3624,8 @@ class MeshManager:
             self._defs.start()
         for name in self._meshes:
             self._ensure_worker(name)
+        if self._sweeper is None:
+            self._sweeper = asyncio.ensure_future(self._park_sweeper())
 
     def flush_defs(self, timeout: float = mesh_defs.FLUSH_TIMEOUT) -> bool:
         """Wait for definition writes that have been handed to the writer.
@@ -3627,14 +3643,19 @@ class MeshManager:
         writer, self._defs = self._defs, None
         if writer is not None:
             await asyncio.to_thread(writer.close)
-        for task in self._workers.values():
+        sweeper, self._sweeper = self._sweeper, None
+        tasks = list(self._workers.values())
+        if sweeper is not None:
+            tasks.append(sweeper)
+        for task in tasks:
             task.cancel()
-        for task in self._workers.values():
+        for task in tasks:
             try:
                 await task
             except (asyncio.CancelledError, Exception):
                 pass
         self._workers.clear()
+        self._parked.clear()
 
     # ------------------------------------------------------------------ #
     # registry operations
@@ -3782,6 +3803,7 @@ class MeshManager:
         task = self._workers.pop(mesh.name, None)
         if task is not None:
             task.cancel()
+        self._parked.pop(mesh.name, None)
         del self._meshes[mesh.name]
         # Retire the directory rather than deleting history: rename with a
         # timestamp suffix so a recreated mesh starts clean.
@@ -9406,6 +9428,9 @@ class MeshManager:
         task = self._workers.pop(old_key, None)
         if task is not None:
             self._workers[new_key] = task
+        parked = self._parked.pop(old_key, None)
+        if parked is not None:
+            self._parked[new_key] = parked
         old_dir = self._mesh_dir(old_key)
         self._dirs.pop(old_key, None)
         new_dir = self._mesh_root() / new_key
@@ -12616,13 +12641,25 @@ class MeshManager:
         pass_key: Optional[tuple] = None
         pass_at = 0.0
         owed: List[str] = []
+        # Parked (claunch-84jcd): no timeout on the wait below, so a mesh
+        # nobody here can be delivered to costs nothing per tick. The event
+        # is set by an append or by :meth:`_park_sweeper`.
+        parked = False
         try:
             while True:
                 try:
-                    await asyncio.wait_for(mesh.wake.wait(), timeout=_POLL)
+                    await asyncio.wait_for(
+                        mesh.wake.wait(), timeout=None if parked else _POLL
+                    )
                     mesh.wake.clear()
                 except asyncio.TimeoutError:
                     pass
+                if parked:
+                    parked = False
+                    self._parked.pop(mesh.name, None)
+                    # A session coming back moves nothing in the key, so the
+                    # tick after a park is a full pass whatever the key says.
+                    pass_key = None
                 if time.monotonic() - mesh.last_append < self.settle:
                     continue  # burst still settling; coalesce
                 key_started = time.monotonic()
@@ -12697,6 +12734,71 @@ class MeshManager:
                     await mesh_policy.tick(self, mesh)
                 except Exception:  # noqa: BLE001 — a policy bug must not stall delivery
                     log.exception("mesh %r: policy tick failed", mesh.name)
+                if not owed and self._parkable(mesh):
+                    parked = True
+                    self._parked[mesh.name] = self._delivery_key(mesh)
+        except asyncio.CancelledError:
+            self._parked.pop(mesh.name, None)
+
+    def _parkable(self, mesh: Mesh) -> bool:
+        """Whether ``mesh``'s worker has nothing a tick could do until an
+        event the sweeper sees (claunch-84jcd).
+
+        True when every member is local and none has a live session (gone or
+        exited), and nothing on the mesh is waiting on the clock: no peer
+        link or mirror duty, no rename notice, no fast-path entry, no
+        response watch, and no burst still settling. The worker's own
+        ``owed`` list is the caller's to check. A held session is live: its
+        wake comes from delivery, so its mesh keeps ticking.
+
+        :func:`mesh_policy.tick` skips an exited or missing session, and
+        :meth:`_response_watch_tick` has dropped the watches on exited
+        recipients by the time this runs (it runs first), so neither has
+        work left on a mesh this answers true for.
+        """
+        if (mesh.primary or mesh.links or mesh.pending_grants
+                or mesh.rename_notice or mesh.provisional
+                or mesh.response_watches):
+            return False
+        if time.monotonic() - mesh.last_append < self.settle:
+            return False
+        for member in mesh.members.values():
+            if not self._is_local(mesh, member):
+                return False
+            try:
+                session = self.manager.get(member.session)
+            except ManagerError:
+                continue
+            if not session.exited:
+                return False
+        return True
+
+    async def _park_sweeper(self) -> None:
+        """Wake the parked workers whose mesh changed (claunch-84jcd).
+
+        One coroutine in place of one 1 s poll per parked mesh: on a loop
+        stall only this wakes, instead of every parked worker's timeout at
+        once. A key that moved (an append, a join, a roster or lineage
+        change) or a member whose session is live again wakes the worker;
+        its next tick is a full delivery pass.
+        """
+        try:
+            while True:
+                await asyncio.sleep(_PARK_SWEEP)
+                for name, key in list(self._parked.items()):
+                    mesh = self._meshes.get(name)
+                    if mesh is None:
+                        self._parked.pop(name, None)
+                        continue
+                    try:
+                        moved = (self._delivery_key(mesh) != key
+                                 or not self._parkable(mesh))
+                    except Exception:  # noqa: BLE001 -- one mesh must not stop the sweep
+                        log.exception("mesh %r: park check failed", name)
+                        moved = True
+                    if moved:
+                        self._parked.pop(name, None)
+                        mesh.wake.set()
         except asyncio.CancelledError:
             pass
 
