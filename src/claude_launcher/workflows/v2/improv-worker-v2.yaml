@@ -166,11 +166,13 @@ routing_slots:
 #                            상태 줄은 round-report-stamp. claunch-1uvx5.6)
 #   queue-recheck         -> queue-recheck          (choose, 프로시저)
 #   stack-round           -> stack-round            (choose)
-#   settle-check          -> settle-check           (choose, retry settle-poll)
-#   settle-wait           -> settle-wait            (retry의 between, unsettled interval 180)
-#   settle-stall          -> settle-stall           (choose agent: proceed|act,
-#                            claunch-2wneb — 30분 예산(claunch-7s4sr) 뒤 이 세션의
-#                            판정. 사람의 처분은 end-decision brief로 간다)
+#   settle-check          -> settle-probe(wait, probe `claunch gate settle-ready`,
+#                            60초 폴·30분 상한), settle-route, settle-check(choose
+#                            agent: settled|acted|stall — probe가 4·2일 때만)
+#   settle-wait           -> settle-probe           (데몬의 probe가 기다린다 — 세션 턴 없음,
+#                            claunch-qau1c)
+#   settle-stall          -> settle-route           (probe 3·30분 상한이면 종료 질문으로;
+#                            사람의 처분은 end-decision brief(data.settle_probe)로 간다)
 #   end-gate              -> end-deadline(timeout 300), end-decision(ask-user),
 #                            auto-release(정리), release-decision(ask-user: end|hold|new-task)
 #                            (v1의 게이트는 end-decision이 맡는다. 5분 기한·정리·재질문은
@@ -282,14 +284,12 @@ routing_slots:
 #   착지 거절(declined) 뒤의 되감기는 `rework-budget`이 `$visits['rework-gate']`로
 #   예산을 보고 가른다: 3회까지는 `rework-auto`(사람 없이) -> `rework-gate`,
 #   그 뒤는 `rework-decision`(사람 승인) -> `rework-gate`. 사용자 지시 2026-10-26.
-# - settle-wait의 timer(every 600, max 6, after settle-stall) -> retry
-#   settle-poll(max 11 = 첫 확인 + 열 번 깨움)과 catch unsettled. 3분 간격은
-#   retry의 every가 아니라 settle-check의 unsettled 옵션 interval이 진다 --
-#   간격 동안에도 settled를 고를 수 있어야 한다(claunch-jbk5w, await와 같은 이유).
-#   간격 180초는 사용자 지시(2026-11-09, claunch-7s4sr)다: 깨어난 턴이 KV 캐시가
-#   무효화되기 전에 열려 prefill을 다시 하지 않게 하고, 재확인 예산은 3분 × 10회
-#   = 30분으로 끊어 기다림이 시간당 비용을 계속 쓰지 않게 한다. 예산 뒤의
-#   settle-stall은 이 세션 스스로 기다리기로 고를 수 없다(claunch-2wneb).
+# - settle-wait의 timer(every 600, max 6, after settle-stall) -> settle-probe의
+#   wait(poll 60, seconds 1800, claunch-qau1c). 종전의 3분 × 10회 재확인
+#   (claunch-7s4sr)과 settle-stall(claunch-2wneb)을 대체한다(2026-12-03 사용자
+#   결정 d-budget). 판정을 데몬의 probe가 하므로 변화 없는 주기에 세션 턴이 없고,
+#   대기 중에도 마지막 일감이 닫히면 다음 폴에서 끝난다(claunch-jbk5w의 조건).
+#   30분 상한 뒤에는 세션을 깨우지 않고 종료 질문으로 간다.
 # - wrapup 뒤 queue-recheck -> intake 루프 -> 본문 loop rounds. 세션 정산
 #   (settle-check, 회고, 종료 예고, end-watch)은 그 루프의 finally다 — 모든
 #   경로가 지난다(spec.paths.settle-before-end). 종료 예고는 게이트 앞이다
@@ -766,6 +766,10 @@ params:
 data:
   recheck: {next: next-round, mode: full}
   land_out: {}
+  # 정산 probe(settle-probe, claunch-qau1c)의 마지막 판정. 대기가 끝날 때마다
+  # 엔진이 bind로 덮어쓴다: ok면 {output}, timeout·undecidable이면 {exit,
+  # output, ...}. end-decision의 brief가 남은 항목·주체·명령을 이 값에서 옮긴다.
+  settle_probe: {exit: null, output: null}
   # 주 이슈(claunch-60539): resolve-issue가 확정한 {issue, how}를 확정할 때마다
   # 덮어쓴다. issue는 beads id이고, 이슈 없이 진행하면 null이다. 귀속을 다시
   # 확정하지 않는 회차(stack-round 등)에서는 마지막 확정 값이 남는다.
@@ -7101,7 +7105,7 @@ nodes:
       하나라도 나오면 항목마다 배정을 정하고 **이 자리에서 직접 친다**:
       - **spawn** — 살아 있는 자식(`children`)의 영역(같은 파일·모듈·UI 면)이고, 그
         자식 런이 큐를 다시 읽는 자리 앞에 있으면(`claunch cflow2 status -t <자식>
-        --json`의 현재 노드가 queue-recheck·settle-check·settle-wait·settle-stall·
+        --json`의 현재 노드가 queue-recheck·settle-probe·settle-check·
         end-decision·end-notice·end-hold가 아니고 status가 done이 아니다):
         `claunch beads update <id> --assignee <자식> --add-label delegated` +
         `claunch beads comments add <id> "DELEGATED: from <원회차 id> to <자식>"` +
@@ -7266,35 +7270,6 @@ nodes:
     effects: [fs.read, fs.write, board.write]
 
   # ── 세션 정산 (settle) ───────────────────────────────────────────────
-  settle-wait:
-    title: 일감 완료 대기 (시계가 깨운다)
-    prompt: |
-      이 세션이 만들었거나 배정받은 일감이 전부 닫히기를(또는 상위의 HOLD를)
-      기다린다(claunch-0b8dx). 남은 것은 자식·다른 세션이 착지시켜 닫을 일감,
-      상위의 처분(pool ask, HOLD 확인 ask)을 기다리는 일감이다. 아무에게도
-      묻지 않는다 — 깨우는 것도 데몬의 시계가 한다.
-
-      하지 않는 것부터 적는다:
-      · 상위에게 재촉을 보내지 않는다. 상위는 wrapup의 정산 알림(pool
-        항목이 있으면 ask)으로 이미 요청받았고, 그 답이 이 자리의 조건을
-        만든다. 여기서 한 번 더 밀면 같은 요청이 두 번 간다.
-      · 보드에 코멘트를 쓰지 않는다. 이 세션이 칠 배정(spawn·self)은
-        wrapup에서 이미 쳤고, 여기 남은 것의 완료는 그 일감을 쥔 세션의
-        닫기이거나 리더·운영자의 쓰기(HOLD, 재배정)다.
-      · 브랜치·워크트리를 건드리지 않는다.
-
-      이 스텝은 settle-poll 재시도 사이의 대기다. 대기 한 줄을 보고하면
-      settle-check가 바로 다시 열린다. 간격은 settle-check의 unsettled 옵션
-      (`interval: 180`)이 지킨다: 3분 안에 unsettled를 고르면 보류되고, 창이
-      열릴 때 데몬이 이 세션을 깨운다 — 깨어나서 할 일은 보드를 다시 읽고
-      정산 여부를 판정하는 것 하나뿐이다. 손으로 폴링하지 않는다. 재시도가
-      다 차도(3분 × 10회 = 30분) 조건이 안 서면 settle-stall에서 이 세션이
-      끝나도 되는지 판정한다(claunch-7s4sr의 예산, claunch-2wneb의 판정).
-    done_when: |
-      대기 사실 한 줄이 보고에 있고, 상위에 재촉을 보내지 않았으며 보드에 쓰지
-      않았다.
-    effects: [fs.read]
-
   auto-release:
     title: 자동 릴리스 (종료 전 정리)
     prompt: |
@@ -12102,8 +12077,8 @@ procedures:
             있는 것)가 있으면, 그 id들로 wrapup의 pool ask와 같은 형식
             (id, pool, 한 줄 근거 — 왜 착수할 수 없게 됐는가)의 ask 한 통을
             지금 상위에게 보낸다. 그 이슈들은 wrapup에서 self였으므로 pool
-            ask에 실린 적이 없고, 뒤의 settle-wait는 상위에게 다시 요청하지
-            않는다 — 여기가 그 처분을 묻는 유일한 자리다.
+            ask에 실린 적이 없고, 뒤의 정산 대기(settle-probe)는 상위에게 다시
+            요청하지 않는다 — 여기가 그 처분을 묻는 유일한 자리다.
           여기서 스스로 자기 배정을 치지 않는다 — 배정은 wrapup 정산에서
           이미 쳤다(claunch-034c4). 이 스텝이 쓰는 것은 done의 되돌리기와
           그 ask뿐이다.
@@ -13072,12 +13047,12 @@ procedures:
 
   settle:
     description: >-
-      세션 종료 전 정산(v1 settle-check, settle-wait, settle-stall, end-gate,
-      end-hold)과 세션 회고(retrospective). 이 세션이 만들었거나 배정받은 일감이 전부 closed(예외는 리더의
-      HOLD)인지 보드로 확인하고(claunch-0b8dx),
-      아니면 3분 간격으로 열 번 다시 본 뒤 settle-stall에서 이 세션이 끝나도
-      되는지 판정한다(claunch-7s4sr의 예산, claunch-2wneb의 판정 — 남은 항목의
-      처분은 종료 결정에서 사람이 한다). 마지막에 사용자가
+      세션 종료 전 정산(v1 settle-check, end-gate, end-hold)과 세션
+      회고(retrospective). 이 세션이 만들었거나 배정받은 일감이 전부 closed(예외는 리더의
+      HOLD)인지 데몬의 probe(`claunch gate settle-ready`)가 60초마다 보드로
+      판정하고(claunch-0b8dx, claunch-qau1c), 이 세션의 동작이 필요할 때만 세션을
+      깨운다. 옮길 주체가 없거나 사람의 게이트만 남았으면, 또는 30분 상한이 지나면
+      남은 항목의 처분은 종료 결정에서 사람이 한다. 마지막에 사용자가
       세션 종료를 승인하거나 보류한다.
     body:
       # 정산 앞 계획 closure 게이트(claunch-5sryb). probe `claunch gate
@@ -13301,243 +13276,108 @@ procedures:
                           - closure-reject
                           - end-new-task
                           - {return: ok}
+      # 정산 대기(claunch-qau1c): 판정은 데몬이 도는 probe(`claunch gate
+      # settle-ready`)가 60초마다 한다 — 변화가 없는 주기에는 세션 턴이 생기지
+      # 않는다. 종전의 3분 × 10회 재확인(settle-poll의 retry, settle-wait,
+      # unsettled interval 180, claunch-7s4sr)과 그 뒤의 settle-stall
+      # (claunch-2wneb)을 대체한다(2026-12-03 사용자 결정 d-budget「60초 확인 +
+      # 30분 상한 뒤 종료 질문」, d-labels「assignee 없음 + user·verify 라벨이면
+      # 사람의 게이트」). 대기 중에도 마지막 일감이 닫히면 다음 폴에서 바로
+      # 끝난다(claunch-jbk5w의 조건). 종료 코드와 갈래:
+      #   0 정산 완료                         -> 회고·종료 질문으로
+      #   1 살아 있는 다른 세션이 옮길 항목만   -> 계속 대기, 30분 상한 뒤 종료 질문
+      #   3 옮길 주체 없음·사람의 게이트만      -> 바로 종료 질문
+      #   4 이 세션의 동작 / 2 판정 불가        -> settle-check 한 턴
+      # 종료 질문의 brief는 data.settle_probe(마지막 판정의 항목·주체·명령)를
+      # 옮긴다. settle-check가 동작한 뒤 상태가 그대로면 probe가 같은 출력의 4를
+      # 3으로 낮춰 다시 깨우지 않는다. 30분 상한은 이 루프에 다시 들어올 때마다
+      # 새로 걸리고, 반복은 max 20이 막는다.
       - id: settle-watch
         loop:
           while: "true"
           max: 20
           do:
-            try:
-              id: settle-poll
-              retry:
-                max: 11
-                # 간격은 unsettled 옵션의 interval이 진다(claunch-jbk5w): retry에
-                # every를 걸면 정지하는 3분 동안 settle-check가 닫혀, 그사이 마지막
-                # 일감이 닫혀도 settled를 고를 수 없다. interval이면 unsettled만
-                # 보류되고 settled를 고르면 보류가 취소된다. 횟수(첫 확인 + 열
-                # 번)와 총 대기(30분)는 사용자 지시(claunch-7s4sr)다 — 10분 간격
-                # 여섯 번(~60분)은 캐시가 무효한 턴을 여섯 번 사고, keep-waiting이
-                # 그 60분을 다시 도는 동안 비용이 계속 쌓였다. 3분은 사용자가
-                # KV 캐시 무효화 시간을 고려해 정한 간격이다.
-                between: settle-wait
-                do:
-                  id: settle-check
-                  choose:
-                    chooser: agent
-                    require_reason: true
-                    prompt: |
-                      이 세션이 만들었거나 이 세션에 배정된 일감이 전부 완료됐는지 보드로
-                      확인한다(claunch-0b8dx: 세션은 모든 일감이 완료 처리돼야 끝난다).
-                      closed·tombstone이 아닌 것을 모두 읽는다(`br`에 생성자 필터가 없어
-                      못박은 명령): `claunch beads list --all --limit 0 --json | uv run
-                      --no-sync python -c "import json,os,sys; d =
-                      json.load(sys.stdin); d = d.get('issues', []) if isinstance(d, dict) else d; me = os.environ['CLAUNCH_SESSION'];
-                      print(json.dumps([i for i in d if i.get('status') not in ('closed',
-                      'tombstone') and me in (i.get('created_by'), i.get('assignee'))
-                      and i.get('issue_type') != 'doc'], ensure_ascii=False))"`. 목록이
-                      비어야 완료다. `doc` 타입은 세지 않는다(claunch-2wneb): doc은 참조
-                      전용 기록이고 일감이 아니다 — 배정하지 않고 `in_ready`로 전이하지
-                      않으며(beads 규칙 절), 닫을 자리가 없으므로 정산 대상에 넣으면 이
-                      세션이 끝날 수 없다. 측정 기록을 doc으로 바꾼 뒤에도 settle-check가
-                      그것을 계속 세던 것이 claunch-taq8f다.
-                      남은 항목은 두 예외를 빼고 전부 미정산이다 — 첫째는 **상위의
-                      HOLD**다: `claunch beads comments <id> --json`에서 `author`가 이
-                      세션이 아닌(상위·리더가 쓴) `HOLD:` 코멘트가 있고 그 뒤에 해소
-                      코멘트가 없다. 이 세션이 스스로 쓴 `HOLD:`(landing-declined-hold,
-                      wrapup의 hold 동결)는 예외가 아니다. 둘째는 **이 세션이 PR만
-                      제출하고 머지를 남긴 이슈**다(claunch-ijkge): 상태가 in_review이고,
-                      `claunch beads comments <id> --json`에 `author`가 이 세션인
-                      `PR SUBMITTED @` 코멘트가 있고, **그 마커의 PR(URL 또는 번호, 배치의
-                      둘째 이후 이슈의 `(batch of <주 이슈>)` 마커면 주 이슈 마커의 PR)이 이
-                      런의 `prs` 기록에 있다**(`flow_collection`으로 `prs`를 읽는다 —
-                      착지 절차의 pr-open이 연 PR만 거기에 실린다, claunch-az237.13).
-                      auto_merge=false로 돈 회차는 머지를 사용자가 PR에서 직접 하므로,
-                      그 이슈가 in_review로 남은 것은 유실이 아니라 정상 종료 상태다.
-                      세 조건이 함께 서지 않으면(마커가 다른 세션의 것, 상태가
-                      in_progress, 착지 절차 밖에서 손으로 연 PR이라 `prs`에 없다 등)
-                      미정산이다 — 손으로 연 PR은 착지 큐에도 머지 주체에도 실리지
-                      않아, 정상 종료로 읽으면 아무도 머지하지 않은 채 남는다(사례
-                      PR #1380). 이전 런에서 제출한 PR도 이 런의 `prs`에 없으므로
-                      미정산이고, 그 처분은 settle-stall 뒤 종료 결정에서 사람이 한다.
-                      `TESTS PENDING @` 마커가 있는 이슈(defer, claunch-uucld)는
-                      예외가 아니다 — 같은 tip의 green 기록과 착지가 붙거나 사람이
-                      버리기로(dropped) 할 때까지 미정산이다. 이 런의 pending_tests에
-                      settled(landed·dropped)가 아닌 항목이 남아 있어도 같은 이유로
-                      완료가 아니다(`flow_collection`으로 읽는다).
-                      살아 있는 다른 세션이 assignee라는 것도 정산이 아니다: 그 세션이
-                      닫을 때까지 기다린다(자식에게 넘긴 일감도 같다).
-                      정산 대상에서 빼는 것이 하나 더 있다 — **사용자가 보드 풀에 남기기로
-                      승인한 self-improve 이슈**(claunch-c4e6f, 리더 승인 msg-74aacd2fcfd6).
-                      세 조건을 모두 만족할 때만이다: (1) label에 `self-improve`가 있다,
-                      (2) assignee가 비어 있다, (3) 그 id가 이 세션이 쓴 `SELF-IMPROVE
-                      REGISTERED @ <런 id>: <id,...>` 코멘트(end-decision의 self-improve 뒤
-                      합의 게이트에서 사람이 register를 답해 남긴 기록)에 실려 있다. 하나라도
-                      아니면 다른 항목과 같이 미정산이다 — assignee가 생긴 self-improve
-                      이슈는 그 assignee의 일감이다. 항목마다 할 일:
-                      · **이 세션이 HOLD로 동결한 회차 이슈**(in_progress, assignee가 이
-                        세션, 이 세션이 쓴 `HOLD:`): 상태·assignee를 그대로 둔다. 상위의
-                        HOLD가 아직 없고 확인 요청을 보낸 적이 없으면(`HOLD CONFIRM
-                        REQUESTED:` 코멘트가 없으면) 상위에게 ask 한 통을 보낸다 — id,
-                        동결 이유, 브랜치 @ tip, 「HOLD로 확인(그 이슈에 `HOLD:` 코멘트)
-                        하거나 다른 세션에 배정해 달라」 — 그리고 `claunch beads comments
-                        add <id> "HOLD CONFIRM REQUESTED: <상위>"`를 남긴다(한 번만).
-                      · **in_progress인 항목에는 queue-recheck의 done 규칙(unqueue)을
-                        적용하지 않는다** — assignee를 비우면 데몬의 종료 처리
-                        (assignee가 이 세션인 in_progress → open)가 닿지 않고, 고아로
-                        읽혀 머지 없이 닫힐 수 있다.
-                      · assignee가 **이 세션 자신**인 open·in_ready 항목은 착수할 수
-                        있었으면 queue-recheck가 next-round를 냈어야 했다
-                        (claunch-034c4) — unsettled를 고르기 전에 queue-recheck의 done
-                        규칙을 적용한다(풀에 되돌리고 `UNQUEUED:` 코멘트, 상위에게 pool
-                        ask 한 통 — 상위는 HOLD를 남기거나 다른 세션에 배정한다; 이
-                        세션이 착수할 수 없다고 판정해 되돌린 일감이므로 이 세션에
-                        다시 배정하는 답(`ASSIGNED by leader:`)은 이 자리의 답이
-                        아니다 — 받으면 같은 판정이 되풀이된다).
-                      위 두 ask를 보내지 않으면 settle-wait는 재요청을 하지 않으므로
-                      아무도 처분을 요청받지 못한 채 settle-stall까지 간다. 한 일을
-                      reason에 적는다.
-                      reviewer-ensure가 이 런에서 세운 자식 리뷰어는 너가 끝내지
-                      않는다 — 데몬이 끝낸다(claunch-5aysr): 이 런이 settle에 들어설 때
-                      signals에 `settle` 레코드가 쌓이고, 데몬은 그것을 보고 직속
-                      리뷰어(메시 role reviewer)를 종료한 뒤 사용자에게 알림만 보낸다.
-                      그 리뷰어 앞으로 열린 질문이 있으면 그 질문이 닫힐 때까지 남긴다.
-                      데몬은 런이 done이 된 뒤와 이 세션이 끝날 때도 남은 리뷰어를
-                      종료한다(claunch-du6mx.1, claunch-472wq.1). 그러니 아래 자식
-                      판정에서 리뷰어는 세지 않는다 — 아직 살아 있어도 미정산이
-                      아니다. **퀵포크(사용자가 웹 UI에서 이 세션으로부터 연 사본,
-                      `children`의 quick_fork_of가 있는 것)도 세지 않는다** — 그것은
-                      사용자의 것이고 사용자가 merge할 때 끝난다. 다른 자식을 MCP
-                      `kill`로 끝내는 것은 사용자 승인을 기다리는 요청이다(답은
-                      `[claunch kill-request]` 블록으로 온다) — 답을 기다리는 동안 그
-                      자식은 살아 있다. 리뷰어가 아닌 자식에게는 세션의 종료가 번지지
-                      않는다 — 자식은 살아남고, kill로 끝난 세션의 자식은 부모 자리에 종료된
-                      그 세션이 그대로 남는다. 세션이 끝나서 자식이 옮겨지는 것은 두
-                      경우다: 그 세션의 기록이 지워질 때(한 단계 위로), 그리고 그 세션이
-                      quick-fork로서 merge를 마칠 때(wrap-up을 받은 세션 아래로).
-                      한 일을 reason에 적는다.
-                      stack side 런이 아직 서 있으면(flow_status의 `sides.stack.live`가 true)
-                      미정산이다 — 살아 있는 스택 자식이 있으면 queue-recheck가 stack-round를
-                      냈어야 했고, 없으면 stack 런에서 seal을 먼저 고른다. stack 없이
-                      살아 있는 자식(`children`)이 있고 리더의 adopt(reparent)가
-                      확인되지 않으면 그것도 미정산이다 — 그 adopt ask는 자식을 남긴 채
-                      세션이 끝나야 할 때 여기서 보내고, 답은 `claunch cflow asks`나 mesh
-                      기록에서 확인한다.
-                      무엇을 확인해 무엇이 나왔는지(이슈마다 판정, 자식 유무)를
-                      reason에 적는다.
-                      미정산 항목마다 **그것을 옮길 수 있는 주체**를 함께 적는다
-                      (claunch-2wneb) — 예산이 끝난 뒤 settle-stall이 이 분류로 판정한다:
-                      · 이 세션 — 자식이 이 세션에 보낸 LANDING REQUEST, 살아 있는 stack
-                        side 런, 위의 ask·unqueue를 아직 하지 않은 항목.
-                      · 살아 있는 다른 세션 — 그 세션이 assignee다(그 세션의 런 위치를
-                        `claunch cflow2 status -t <세션> --json`으로 적는다).
-                      · 사람의 게이트 — 항목을 막는 것이 사람의 답이다: 이 세션이 올린
-                        자식 kill 요청이 미승인(`[claunch kill-request]` 블록이 아직
-                        없다), 자식 런이 사람의 게이트(end-decision·release-decision 등의
-                        ask, loop_limit, halt)에서 서 있다. 이 세션이 기다려도 그 답은
-                        오지 않는다. 그 게이트의 id·instance와 사람이 답하는 명령(예:
-                        `claunch cflow2 approve <instance> -t <세션> --option <선택지>`,
-                        `claunch cflow2 extend <instance> -t <세션>`, 대시보드의 kill 요청
-                        카드)을 적는다.
-                      · 없음 — assignee가 없고 답할 세션도 없다(pool에 남는 이슈). 이
-                        세션이 끝나면 보드에 open으로 남아 다음 adoption이 이어받는다.
-                      모호하면 unsettled다 — 리더에게 한 번 더 묻는 쪽이, 유실된 채
-                      세션이 사라지는 쪽보다 싸다.
+            - id: settle-probe
+              bind: settle_probe
+              wait:
+                probe: [claunch, gate, settle-ready]
+                poll: 60
+                seconds: 1800
+                undecided_max: 1
+                describe: "세션 정산 판정 — 0 정산 / 1 대기 / 2 판정 불가 / 3 옮길 주체 없음·사람의 게이트 / 4 이 세션의 동작"
+              on:
+                timeout: []
+                undecidable: []
+            - id: settle-route
+              cond:
+                - if: "$result['settle-probe'].outcome == 'ok'"
+                  then: {break: settle-watch}
+                - if: "$result['settle-probe'].outcome == 'timeout' or ($result['settle-probe'].outcome == 'undecidable' and $result['settle-probe'].value.exit == 3)"
+                  then: {break: settle-watch}
+                - else:
+                    id: settle-check
+                    choose:
+                      chooser: agent
+                      require_reason: true
+                      prompt: |
+                        정산 probe(`claunch gate settle-ready`)가 이 세션의 동작이 필요하거나
+                        판정하지 못했다고 답했다 — 종료 코드
+                        `${result['settle-probe'].value.exit}`, 출력:
 
-                      **깨어난 턴에서는 사용자에게 보고하지 않는다** — 재확인은 3분마다
-                      돌고, 그때마다 보고를 하나씩 내면 대시보드 알림과 메시지가 대기
-                      시간에 비례해 쌓인다. 보고할 내용이 있는 경우에만 보고한다: 보드가
-                      변했거나(일감이 닫힘·새 HOLD·자식 종료), 이 세션이 처분할 것이
-                      새로 생겼거나, 사람이 알아야 할 사실이 새로 확인된 경우다. 바뀐
-                      것이 없으면 보드를 다시 읽고 같은 판정으로 unsettled를 고른 뒤
-                      턴을 끝낸다 — 보고 없이 끝나는 턴이 정상이다.
+                        ```
+                        ${result['settle-probe'].value.output}
+                        ```
 
-                      unsettled 옵션에는 3분 간격이 걸려 있다(`interval: 180`). 직전
-                      unsettled 뒤 3분이 안 됐으면 그 선택은 보류되고, 창이 열릴 때
-                      데몬이 확정해 다음 재확인으로 넘기며 이 세션을 깨운다. 3분 간격은
-                      사용자 지시다(claunch-7s4sr) — 깨어난 턴이 KV 캐시가 무효화되기
-                      전에 열려 컨텍스트를 다시 prefill 하지 않게 하려는 값이다. 그러니
-                      unsettled를 고른 뒤에는 턴을 끝낸다. 보류 중에도 이 선택은
-                      열려 있다: 그사이 일감이 닫혔다는 신호(자식의 종료 통지, 상위의
-                      HOLD 등)로 깨어났으면 보드를 다시 읽고, 정산이 서면 settled를
-                      고른다 — unsettled 보류는 취소된다. 직전 확인이 몇 초 전이고
-                      그 뒤 깨운 신호가 없으면(settle-wait 바로 뒤에 열린 경우) 보드를
-                      다시 읽지 않고 같은 판정으로 unsettled를 고른다.
-                      재확인 예산은 3분 × 10회(총 30분)다. 다 쓰면 settle-stall에서
-                      이 세션이 위의 주체 분류로 판정한다(claunch-2wneb) — 이 세션이 옮길
-                      항목이 없으면 proceed로 회고와 종료 결정(사람의 게이트)으로 가고,
-                      있으면 act로 그것을 처리한 뒤 이 대기로 돌아와 예산을 새로 건다.
-                    options:
-                      settled:
-                        description: 만든·배정된 일감이 전부 closed(또는 리더 HOLD)이고 stack은 봉인됐으며 살아 있는 자식도 없다(또는 adopt 완료) — 세션 종료 승인으로
-                        then: {break: settle-watch}
-                      unsettled:
-                        description: 미정산 항목이 있다 — 상위(리더)의 정산을 기다린다(3분에 한 번)
-                        interval: 180
-                        then: {raise: unsettled}
-            catch:
-              unsettled:
-                # 열 번 깨우는 동안(3분 × 10회 = 30분, claunch-7s4sr) 정산이 서지
-                # 않았다 — 이 세션이 끝나도 되는가를 이 세션이 판정한다
-                # (claunch-2wneb, 2026-11-12 사용자 결정 th-776237의 1+3안).
-                # 이 자리의 내력: claunch-e179c(2026-11-07)가 에이전트의 판정으로
-                # 만들었고, claunch-7s4sr(2026-11-09)가 사람의 proceed|keep-waiting
-                # 질문으로 되돌렸다(qa-80084390 1안). 되돌린 이유는 비용이었다 —
-                # 에이전트가 스스로 60분 × 20회를 도는 동안 비용이 쌓였다. 사람의
-                # 판단이 필요해서가 아니었다. 그 질문은 저널 39개에서 30번 열렸고
-                # 사람이 답한 15건 중 사유가 적힌 답은 1건, keep-waiting 8건 중 6건은
-                # 30분 뒤 같은 질문으로 돌아왔다(claunch-2wneb ANALYSIS). proceed의
-                # 조건은 아래처럼 보드·세션의 사실로 정해져 사람이 더할 판단이 없고,
-                # proceed 뒤에는 사람의 게이트인 end-decision이 그대로 선다 — 사람의
-                # 처분(kill 승인, 이슈 닫기·pool 유지)은 그 질문의 brief에 싣는다.
-                # 비용 상한은 그대로다: 기다림은 30분 예산 단위이고, 이 세션 스스로
-                # 기다리기로 고르는 선택지(keep-waiting)는 없다. act는 이 세션이 할
-                # 일이 있을 때만이고, 그 반복은 settle-watch의 max 20이 막는다.
-                - id: settle-stall
-                  choose:
-                    chooser: agent
-                    require_reason: true
-                    prompt: |
-                      3분 간격 열 번(30분)의 재확인이 보드를 다시 읽었지만 정산이 서지
-                      않았다. 이 세션이 지금 끝나도 되는가를 판정한다 — 사람에게 묻지
-                      않는다. 사람의 판단은 다음 종료 결정(end-decision)에서 받는다.
+                        출력의 둘째 줄부터가 남은 항목이다(`- <id>: <주체> — <상태·명령>`).
+                        세션은 모든 일감이 완료 처리돼야 끝난다(claunch-0b8dx). 이 턴에서
+                        할 일은 주체가 「이 세션」인 줄의 동작과 「판정 불가」인 줄의 손
+                        측정뿐이다. 「살아 있는 다른 세션」·「사람의 게이트」·「없음」 줄은
+                        건드리지 않는다 — probe가 계속 본다.
 
-                      남은 항목은 settle-check의 명령으로 다시 읽는다: `claunch beads
-                      list --all --limit 0 --json`(생성자·assignee·`doc` 필터는
-                      settle-check의 프롬프트에 있다), `claunch sessions --project all`,
-                      자식·다른 세션의 런은 `claunch cflow2 status -t <세션> --json`
-                      (loop_limit·waiting_approval 등), 이 세션의 저널은 `claunch cflow2
-                      journal -t <세션>`.
+                        「이 세션」 줄마다:
+                        · **이 세션의 HOLD**(in_progress, 이 세션이 쓴 `HOLD:`): 상태·
+                          assignee를 그대로 둔다. 상위에게 ask 한 통 — id, 동결 이유,
+                          브랜치 @ tip, 「HOLD로 확인(그 이슈에 `HOLD:` 코멘트)하거나 다른
+                          세션에 배정해 달라」 — 을 보내고 `claunch beads comments add <id>
+                          "HOLD CONFIRM REQUESTED: <상위>"`를 남긴다(한 번만).
+                        · **in_progress인 항목에는 queue-recheck의 done 규칙(unqueue)을
+                          적용하지 않는다** — assignee를 비우면 데몬의 종료 처리
+                          (assignee가 이 세션인 in_progress → open)가 닿지 않고, 고아로
+                          읽혀 머지 없이 닫힐 수 있다.
+                        · **이 세션에 배정된 open·in_ready 일감**: 착수할 수 있었으면
+                          queue-recheck가 next-round를 냈어야 했다(claunch-034c4). done
+                          규칙을 적용한다 — 풀에 되돌리고 `UNQUEUED:` 코멘트, 상위에게
+                          pool ask 한 통(상위는 HOLD를 남기거나 다른 세션에 배정한다; 이
+                          세션에 다시 배정하는 답 `ASSIGNED by leader:`는 이 자리의 답이
+                          아니다 — 받으면 같은 판정이 되풀이된다).
+                        · **stack side 런이 서 있다**: 살아 있는 스택 자식이 있으면 그
+                          착지 요청을 stack 런에서 처리하고, 없으면 stack 런에서 seal을
+                          고른다.
+                        · **stack 없이 살아 있는 자식**: 자식을 남긴 채 이 세션이 끝나야
+                          하므로 리더에게 adopt(reparent) ask를 보낸다. 리뷰어와
+                          퀵포크(`quick_fork_of`)는 probe가 세지 않는다 — 리뷰어는 데몬이
+                          끝내고(claunch-5aysr), 퀵포크는 사용자의 것이다.
 
-                      남은 항목마다 settle-check가 적은 「옮길 수 있는 주체」(이 세션 /
-                      살아 있는 다른 세션 / 사람의 게이트 / 없음)를 다시 확인해 reason에
-                      한 줄씩 적는다(예: 「claunch-gr62q: assignee s1334 살아 있음, s1334
-                      런은 round/land/await@137 loop_limit 대기 — 사람의 게이트, `claunch
-                      cflow2 extend round/land/await@137 -t s1334`」). 이 reason을 종료
-                      결정의 brief가 그대로 옮긴다 — 사람이 답할 게이트와 명령이 여기에
-                      없으면 사람은 그것을 처분할 수 없다.
+                        「판정 불가」 줄은 그 원천을 손으로 읽는다: 보드 `claunch beads list
+                        --all --limit 0 --json`과 `claunch beads comments <id> --json`, 런의
+                        collections(`flow_collection`의 `prs`·`pending_tests`), `children`,
+                        `claunch cflow2 status -t <세션> --json`. 읽은 결과를 위 네 주체
+                        (이 세션 / 살아 있는 다른 세션 / 사람의 게이트 / 없음)로 분류해
+                        reason에 한 줄씩 적는다 — 이 reason이 종료 질문의 brief에 실린다.
 
-                      proceed — 남은 항목마다 옮길 주체가 이 세션이 아니다: (a) 이 세션이
-                      아닌 살아 있는 세션이 assignee로 쥐고 있다(그 세션의 런이 사람의
-                      게이트에서 서 있어도 성립한다), (b) assignee가 없거나 이 세션의
-                      종료 처리로 open이 되어 보드에 남는다(다음 adoption이 이어받는다),
-                      (c) 사람의 게이트(자식 kill 요청 미승인, 자식 런의 사람 질문·
-                      loop_limit)가 막고 있다 — 이 세션이 기다려도 그 답은 오지 않는다.
-                      리뷰어가 아닌 살아 있는 자식은 이 세션이 끝나도 살아남는다.
-                      act — 이 세션이 옮길 항목이 있다: 살아 있는 자식이 이 세션에
-                      LANDING REQUEST를 보냈다, stack side 런이 서 있다(flow_status의
-                      `sides.stack.live`), settle-check의 HOLD 확인 ask·unqueue를 아직
-                      하지 않았다. 그 일을 지금 하고(착지 요청은 stack 런에서, 남은 ask는
-                      settle-check의 절차대로) 한 일을 reason에 적는다. 그 뒤 재확인
-                      예산이 새로 걸린다. 할 일 없이 act를 고르지 않는다 — 그것은 이
-                      세션이 스스로 30분을 더 기다리는 것이고, 그 비용이 claunch-7s4sr이
-                      막은 것이다.
-                    options:
-                      proceed:
-                        description: 남은 항목을 옮길 주체가 이 세션이 아니다(다른 살아 있는 세션·사람의 게이트·보드 pool) — 회고와 종료 결정(사람)으로
-                        then: {break: settle-watch}
-                      act:
-                        description: 이 세션이 처리할 항목(자식의 LANDING REQUEST, 살아 있는 stack 런, 아직 보내지 않은 ask)이 있다 — 처리한 뒤 재확인으로
-                        then: {continue: settle-watch}
-      # 회고(claunch-ygbsd): 정산이 서고(또는 settle-stall이 proceed로 넘기고) 세션이
+                        한 일과 항목마다의 판정을 reason에 적는다. 바뀐 것이 없으면 보고하지
+                        않는다(대시보드 알림이 쌓인다).
+                      options:
+                        settled:
+                          description: 손으로 읽어 보니 남은 항목이 없다(probe가 원천을 읽지 못했을 뿐) — 회고와 종료 결정으로
+                          then: {break: settle-watch}
+                        acted:
+                          description: 「이 세션」 줄의 동작(ask·unqueue·착지 요청 처리·seal·adopt ask)을 했다 — probe 대기로 돌아간다(상태가 그대로면 probe가 다시 깨우지 않는다)
+                          then: {continue: settle-watch}
+                        stall:
+                          description: 이 세션이 할 동작이 없다(남은 항목의 주체가 다른 살아 있는 세션·사람의 게이트·없음) — 회고와 종료 결정(사람)으로
+                          then: {break: settle-watch}
+      # 회고(claunch-ygbsd): 정산이 서고(또는 정산 대기가 종료 질문으로 넘기고) 세션이
       # 아직 살아 있는 마지막 자리 — 종료 결정 뒤에는 대화를 되짚을 세션이 없다.
       # 회고가 fail이어도 종료 결정은 막지 않는다: 회고는 기록이고 정산이 아니다.
       # 회고할지는 이 세션이 정한다(claunch-1uvx5.7, 사용자 결정 — 기계 판정이
@@ -13697,16 +13537,18 @@ procedures:
                         (등록한 이슈 id, 또는 등록 없음)와, new-task로 시작할 후보가
                         있으면 그 id.
 
-                        정산이 서지 않은 채 settle-stall의 proceed로 이 질문에 왔으면
-                        (저널에 `settle-stall`의 선택 `proceed`가 있으면) brief의 근거
-                        첫머리에 그 reason을 옮긴다: 남은 일감 id·자식마다 누가 쥐고
-                        있는지와 실제로 막고 있는 지점(다른 세션의 loop_limit·승인 대기,
-                        미승인 kill 요청, 종료된 통합 세션 등). 사람이 그 지점을 따로
-                        처분해야 하면 항목마다 그 처분과 명령(예: `claunch cflow2 extend
-                        <instance> -t <세션>`, 대시보드의 kill 요청 카드, assignee 없는
-                        이슈를 닫을지 pool에 둘지)을 한 줄씩 적는다. settle-stall은 사람에게
-                        묻지 않으므로(claunch-2wneb) 남은 항목을 사람이 보는 자리는 여기
-                        하나다 — 종료를 승인하는 순간 판단할 값이다(claunch-e179c).
+                        정산 probe의 마지막 판정(claunch-qau1c)은 런의 `data.settle_probe`에
+                        있다(`flow_status`의 `data`, 또는 `claunch cflow2 status --json`).
+                        그 `output`의 첫 줄이 `settled:`가 아니면 정산이 서지 않은 채 이 질문에
+                        왔다(옮길 주체 없음·사람의 게이트, 또는 30분 상한). 그때는 brief의
+                        근거 첫머리에 출력의 항목 줄(`- <id>: <주체> — <상태·명령>`)을 한
+                        줄씩 옮긴다 — 남은 일감 id·자식마다 누가 쥐고 있는지와 실제로 막고
+                        있는 지점, 사람이 처분할 명령(예: `claunch cflow2 extend <instance>
+                        -t <세션>`, 대시보드의 kill 요청 카드, `claunch beads close <id>`).
+                        저널에 settle-check의 선택(`stall`·`acted`)이 있으면 그 reason도
+                        옮긴다. 정산 대기는 사람에게 묻지 않으므로 남은 항목을 사람이 보는
+                        자리는 여기 하나다 — 종료를 승인하는 순간 판단할 값이다
+                        (claunch-e179c).
 
                         판단 근거: `claunch cflow2 journal -t <세션>`,
                         `claunch beads show <이슈> --json`.

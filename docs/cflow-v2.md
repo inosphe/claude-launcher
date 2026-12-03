@@ -2867,7 +2867,10 @@ Finding이다.
 바뀌었다. 원래 옵션의 설명은 `topic`에 「선택지:」 줄로 옮겼다.
 그 뒤 `settle-stall`은 사람의 질문에서 빠졌다(claunch-2wneb): 지금은 `chooser: agent`
 choose(`proceed` | `act`, `require_reason`)이고, 남은 항목의 처분은 그 다음의
-`end-decision`이 사람에게 묻는다.
+`end-decision`이 사람에게 묻는다. 그 뒤 `settle-stall`은 없어졌다(claunch-qau1c):
+정산 판정은 데몬이 60초마다 도는 probe `claunch gate settle-ready`(`settle-probe`
+wait, 30분 상한)가 하고, 남은 항목·주체·명령은 `data.settle_probe`로
+`end-decision`의 brief에 실린다.
 `test-continue-gate`(claunch-uucld, 착지 트리 측정의 keep-continue 선택 문)는 claunch-az237.8.4에서 없어졌다: preview_land 측정도 헤더바의 Defer로 결과 대기를 한다. 허용 목록은 `tests/test_cflow2_improv_worker.py`의 `USER_CHOOSE_ALLOWED`다.
 
 루프의 몸통은 합류형이다(claunch-fnu6g.8, 사용자 결정 th-468227): `tests-launch`가 측정 실행을 띄우고(구현 `improv-work-v2`의 implement가 이미 띄웠으면 같은 실행에 붙는다 — 런치 소유자는 한 곳이고, 실행의 done 파일은 실행마다 다른 이름 `$CLAUNCH_SCRATCH/<measure>-launch-<stamp>.exit`이며 tests-wait과 targeted-test는 포인터 `<measure>-launch.current`가 가리키는 그 경로를 읽는다 — claunch-asfp8, 지난 회차의 done 파일이 이번 회차의 결과로 읽히지 않는다; implement는 구현 앞에서 measure를 재고 preview 회차에는 띄우지 않는다 — claunch-dkoie), `tests-join`(par `settle: all`)이 `tests-wait`와 `review`를 함께 기다린 뒤 `targeted-test`가 그 실행의 결과를 걷는다. 회차의 측정 종류는 진입의 `tests-measure`가 한 번 정하고, 루프의 `tests-route`가 `tests-preview`(착지 트리, `preview-launch.current`)와 `tests-direct`(자기 트리, `targeted-launch.current`) 두 프로시저로 라우팅한다 — 아래 「테스트 측정 종류」 절. `tests-wait`의 프로브는 `claunch gate targeted-done --current <포인터>`이고, 포인터가 없거나 이 회차의 시작보다 오래됐으면 2(판정 불가)를 낸다(게이트는 프롬프트와 달리 템플릿을 풀지 않으므로 `--since`를 주지 않으면 run data `$CFLOW_DATA_ROUND_START`의 `since`를 쓴다). done 파일 없이 pid가 사라진 실행(exit 3)이나 판정 불가(exit 2)가 `undecided_max` 세 번 이어지면 wait가 `undecidable`로 끝나 `on`이 `cannot-tell`을 올린다 — `tests-gate`의 catch가 `tests-cannot-tell`로 보내 이슈에 `TESTS CANNOT TELL @ <해시>`를 남기고, 회차는 수치 없이 커밋으로 간다. 통과로 접지 않는다. 창의 세션당 targeted 폭 1 때문에 리뷰가 preview_land 측정도 필요로 하는 회차는 두 측정이 동시에 창을 들지 못한다(둘째가 큐에 선다) — 합류형이 줄이는 것은 회차 지연이고 머신 처리량이 아니다.
