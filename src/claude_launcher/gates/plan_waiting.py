@@ -198,7 +198,7 @@ def _on_user(summary: Dict[str, Any], scope: str) -> List[Dict[str, Any]]:
     """The blocker rows on the user that ``scope`` waits on."""
     rows = [r for r in summary.get("blockers") or [] if isinstance(r, dict) and r.get("who") == "user"]
     if scope == "start":
-        rows = [r for r in rows if r.get("kind") == "decision"]
+        rows = [r for r in rows if r.get("kind") in ("decision", "invariant")]
     return rows
 
 
@@ -319,8 +319,19 @@ def _render(summary: Optional[Dict[str, Any]], code: int, why: str = "",
         return f"plan waiting: the session still holds {len(rows)} item(s){tail}"
     titles = _what_waits(summary, scope)
     tail = f": {'; '.join(titles)}" if titles else ""
-    what = "decision(s) waiting" if scope == "start" else "plan waiting"
+    what = _start_what(_on_user(summary, scope)) if scope == "start" else "plan waiting"
     return f"{what}: {waiting_count(summary, scope)}{tail}"
+
+
+def _start_what(rows: List[Dict[str, Any]]) -> str:
+    """The noun a start stop is named by: decisions alone keep the wording
+    they always had; a judgment or revision invariant is named as one."""
+    kinds = {r.get("kind") for r in rows}
+    if "invariant" not in kinds:
+        return "decision(s) waiting"
+    if "decision" not in kinds:
+        return "invariant(s) waiting"
+    return "decision(s) and invariant(s) waiting"
 
 
 NOTICE_TITLE = "plan 게이트 대기"
@@ -342,10 +353,15 @@ def notice_key(summary: Dict[str, Any], scope: str) -> str:
 def notice_text(summary: Dict[str, Any], scope: str) -> str:
     """The message a person reads: why the run stopped and on what."""
     rows = _on_user(summary, scope)
-    gate = ("작업 시작 게이트(고르지 않은 결정만 센다)" if scope == "start"
-            else "정산 게이트(결정·verify·followup을 모두 센다)")
+    if scope == "start" and any(r.get("kind") == "invariant" for r in rows):
+        gate = "작업 시작 게이트(고르지 않은 결정과 판단 필요·수정 요청 불변식을 센다)"
+    elif scope == "start":
+        gate = "작업 시작 게이트(고르지 않은 결정만 센다)"
+    else:
+        gate = "정산 게이트(결정·verify·followup을 모두 센다)"
     lines = [f"이 세션의 cflow 런이 {gate}에서 멈췄습니다. 계획 패널에서 아래 항목을 처리하면 이어 갑니다.", ""]
-    why = {"decision not taken": "결정 대기", "not checked yet": "확인 대기", "not disposed of": "처리 대기"}
+    why = {"decision not taken": "결정 대기", "not checked yet": "확인 대기", "not disposed of": "처리 대기",
+           "judgment needed": "판단 필요", "revision requested": "수정 요청 대기"}
     for r in rows:
         lines.append(f"- `{r.get('id', '')}` {r.get('title', '')} — {why.get(r.get('why'), r.get('why', ''))}")
     return "\n".join(lines)
