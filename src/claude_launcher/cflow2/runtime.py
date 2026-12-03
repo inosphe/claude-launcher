@@ -399,14 +399,76 @@ class Run:
         })
         if _col_specs(self):
             # ``${col.<name>}`` (prompts)
-            out["col"] = {name: col_mod.items(cs)
-                          for name, cs in (self.state.get("collections") or {}).items()}
+            out["col"] = _LazyCols(self.state.get("collections") or {})
         # items()/count()/fresh()/exists() and side() (doc 2.7, 2.9)
         out[expr_mod.COLLECTIONS_KEY] = _ColResolver(self)
         qtypes = (self.chart.meta or {}).get("question_types")
         if qtypes:
             out[expr_mod.QUESTIONS_KEY] = qtypes  # guide(name), docs 2.10
         return out
+
+
+class _LazyCols(dict):
+    """``${col.<name>}``: each collection's records, copied when a template
+    reads that name (claunch-1jy63.2).
+
+    The environment is built for every expression a pass evaluates, and
+    copying every collection's records each time was a third of the clock's
+    CPU (1,194 builds, 2.1M deepcopy calls in one pass) for a name only
+    prompts read. A name is copied on first read and kept for the life of
+    this environment, so a read sees the records as they were then, as the
+    eager copy did."""
+
+    def __init__(self, cols: Dict[str, Any]) -> None:
+        super().__init__()
+        self._cols = cols
+
+    def _fill(self, key: Any) -> None:
+        if key in self._cols and not dict.__contains__(self, key):
+            dict.__setitem__(self, key, col_mod.items(self._cols[key]))
+
+    def _fill_all(self) -> None:
+        for key in self._cols:
+            self._fill(key)
+
+    def __getitem__(self, key: Any) -> Any:
+        self._fill(key)
+        return dict.__getitem__(self, key)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        self._fill(key)
+        return dict.get(self, key, default)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._cols
+
+    def __iter__(self):
+        return iter(self._cols)
+
+    def __len__(self) -> int:
+        return len(self._cols)
+
+    def keys(self):
+        self._fill_all()
+        return dict.keys(self)
+
+    def values(self):
+        self._fill_all()
+        return dict.values(self)
+
+    def items(self):
+        self._fill_all()
+        return dict.items(self)
+
+    def __eq__(self, other: object) -> bool:
+        self._fill_all()
+        return dict.__eq__(self, other)
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __repr__(self) -> str:
+        self._fill_all()
+        return dict.__repr__(self)
 
 
 def _sync_waiting(r: "Run") -> None:
