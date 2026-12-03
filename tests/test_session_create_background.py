@@ -84,11 +84,16 @@ def _serving(scenario, tmp_path, *, image_paste_keys=None):
 
 
 async def _screen(session, needle: str, timeout: float = 15.0) -> str:
-    """The session's whole screen once ``needle`` is on it ('' if never)."""
+    """The session's whole screen once ``needle`` is on it ('' if never).
+
+    Read with its line breaks taken out. The harness echoes each line while
+    the terminal still echoes the paste, so an echo can start mid-row and
+    wrap at the screen's width (``echo:opening of x`` / ``21``); a needle
+    split that way would read as never typed in."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         await session.screen_synced()
-        text = "\n".join(session.capture(history=True) + session.capture())
+        text = "".join(session.capture(history=True) + session.capture())
         if needle in text:
             return text
         await asyncio.sleep(0.1)
@@ -943,8 +948,7 @@ def test_an_owed_opening_whose_images_are_gone_names_them_on_resume(
         await _until_exited(mgr, "x24")
         (opening_images.session_dir("x24") / f"01-{image}").unlink()
         back = await _resumed(mgr, "x24")
-        screen = await _screen(back, "were not pasted")
-        assert screen and f"01-{image}" in screen, screen
+        assert await _screen(back, f"were not pasted: 01-{image}")
         assert pasted == []
 
     _serving(scenario, tmp_path, image_paste_keys=["M-v"])
