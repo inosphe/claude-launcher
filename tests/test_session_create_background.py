@@ -459,3 +459,57 @@ def test_a_kill_before_the_program_is_up_does_not_retire_a_create_in_flight(
                 if e["kind"] == "kill" and "시작되지 않은" in (e.get("text") or "")] == []
 
     _serving(scenario, tmp_path)
+
+
+def test_a_create_cancelled_by_shutdown_is_filed_failed_and_undone(
+        home, tmp_path, monkeypatch, caplog):
+    """Shutdown cancels a create still arranging after its answer
+    (_settle_create_tasks). A restart keeps the PTY host's sessions, so the
+    program would live on with no opening and no record of why: instead the
+    opening gate is released, the arrangement undone, the session filed as
+    failed and the parent told, and the cancellation still propagates."""
+    caplog.set_level(logging.INFO, logger="claunch.daemon.api")
+
+    async def scenario(client, app, mgr, mm):
+        mm.create("team")
+        mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+        await mm.join("team", "lead", handle="lead")
+        started = asyncio.Event()
+        real = mgr.launch_async
+
+        async def hanging_launch(session, **kwargs):
+            if session.sdef.name != "w2":
+                return await real(session, **kwargs)
+            # The program is slow to come up: the arrangement (the join)
+            # finishes and the create waits on the start when shutdown comes.
+            started.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(mgr, "launch_async", hanging_launch)
+        resp = await client.post("/api/sessions/lead/children", headers=BEARER, json={
+            "name": "w2", "mesh": "team", "role": "worker", "task": "work",
+        })
+        assert resp.status == 201, await resp.text()
+        await asyncio.wait_for(started.wait(), 10)
+        child = mgr.get("w2")
+        for _ in range(200):
+            if "w2" in mm.get("team").members:
+                break
+            await asyncio.sleep(0.05)
+        assert "w2" in mm.get("team").members
+        tasks = [t for t in app["create_tasks"] if not t.done()]
+        assert tasks
+        monkeypatch.setattr(api, "CREATE_TASKS_SETTLE", 0.05)
+        await api._settle_create_tasks(app)
+        assert all(t.cancelled() for t in tasks), "the cancellation was swallowed"
+        assert child._opening_gate.is_set()
+        assert "w2" not in mm.get("team").members
+        record = mgr.get("w2")
+        assert record.exited and record.failed_at, "the record was not filed as failed"
+        reasons = [e["details"].get("reason", "") for e in _events(mgr, "w2")
+                   if e["kind"] == "fail"]
+        assert any("daemon stopped" in r for r in reasons), reasons
+        assert await _screen(mgr.get("lead"), "echo:[claunch spawn] session w2 failed to start")
+        assert "half=background-cancelled" in caplog.text
+
+    _serving(scenario, tmp_path)

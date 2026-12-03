@@ -17532,6 +17532,8 @@ def _plan_primary_role(roleset, plan, name: str) -> str:
 #: How long shutdown lets the creates still arranging after their answer
 #: finish before it cancels them.
 CREATE_TASKS_SETTLE = 10.0
+#: How long shutdown then waits for the cancelled ones to file themselves.
+CREATE_TASKS_CANCEL_SETTLE = 5.0
 
 
 async def _settle_create_tasks(app) -> None:
@@ -17541,6 +17543,10 @@ async def _settle_create_tasks(app) -> None:
     done, pending = await asyncio.wait(tasks, timeout=CREATE_TASKS_SETTLE)
     for task in pending:
         task.cancel()
+    if pending:
+        # A cancelled create files its session as failed and undoes its
+        # arrangement (_onboard_background); that runs before shutdown goes on.
+        await asyncio.wait(pending, timeout=CREATE_TASKS_CANCEL_SETTLE)
 
 
 async def settle_creates(app) -> None:
@@ -18209,6 +18215,34 @@ async def _onboard_background(request, session, body: dict, ob: _Onboarding, *,
     session_mod.hold_for_opening(session)
     launch = asyncio.ensure_future(
         manager.launch_async(session, opening="", memory_override=memory_override))
+    try:
+        await _onboard_background_steps(request, session, body, ob, parent=parent,
+                                        launch=launch)
+    except asyncio.CancelledError:
+        # Shutdown cancels a create still arranging (_settle_create_tasks).
+        # The program would outlive the daemon (a restart keeps the PTY
+        # host's sessions) with no opening and no record of why; it is
+        # filed as failed instead -- killed, so the next daemon does not
+        # adopt it -- and what was arranged is undone.
+        session_mod.release_opening(session)
+        if not launch.done():
+            launch.cancel()
+        reason = "the daemon stopped while the session was being arranged"
+        if manager._sessions.get(name) is session and not session.exited:
+            manager.fail_launch(name, reason)
+            _tell_create_failure(request, session, parent=parent, reason=reason)
+        await _onboard_undo(request, ob, name=name, cwd=cwd)
+        timer.log("background-cancelled")
+        raise
+
+
+async def _onboard_background_steps(request, session, body: dict, ob: _Onboarding, *,
+                                    parent: Optional[str], launch: asyncio.Future) -> None:
+    """The body of :func:`_onboard_background` once the program is starting:
+    the arrangement beside it, then the opening, or the failure filed."""
+    manager: SessionManager = request.app["manager"]
+    name, cwd = session.sdef.name, session.sdef.cwd
+    timer = ob.timer
     failure = ""
     try:
         await _onboard_compose(request, session, body, ob, parent=parent)
