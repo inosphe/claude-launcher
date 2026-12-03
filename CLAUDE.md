@@ -76,8 +76,10 @@ CLAUDE.md는 이 파일에서 `tools/sync_claude_md.py`가 생성하는 사본�
   세션이 붙잡고 있으면 assignee를 손대지 않고 참가만 시킨다(join: JOINED 코멘트
   + 오프닝에 "너는 assignee가 아니다" + 공유 메시가 있으면 보유 세션에 fyi).
   `issue` 필드(Board, `--issue`, spawn, 편입된 v2 입력)로 준 id가 보드에 없다고
-  확인되면(오타, 다른 보드의 id) 세션을 만들지 않고 400으로 거절한다
-  (`beads.IssueNotOnBoard`). task·context 산문에서 읽은 참조는 거절하지 않는다. 보드를 쓸 수 없으면(br 없음, 보드
+  확인되면(오타, 다른 보드의 id) 그 세션은 실행되지 않는다(`beads.IssueNotOnBoard`).
+  생성·spawn 응답은 이 확인 전에 나가므로(claunch-6qhv4) 세션은 failed 기록과 그
+  사유로 남고, 부모 에이전트에게 통지된다. 400 거절은 `wait: true`로 요청한 생성에서만
+  난다. task·context 산문에서 읽은 참조는 거절하지 않는다. 보드를 쓸 수 없으면(br 없음, 보드
   없음, `beads_auto_issue` off) 거절하지 않고 이슈 없이 시작하며, 응답의
   `beads`(`input_issue`, `settled: false`, `why`)와 오프닝 한 줄에 이유를 남긴다 —
   이 보고는 `issue` 필드로 준 id에만 낸다(산문 참조는 보고하지 않는다).

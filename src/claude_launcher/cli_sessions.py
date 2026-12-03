@@ -364,7 +364,9 @@ def _cmd_new_session(args: argparse.Namespace) -> int:
         f"(harness: {info['harness']}"
         + (f", profile: {info['profile']}" if info.get("profile") else "")
         + (f", role: {joined_role}" if joined_role else "")
-        + f", pid: {info.get('pid')})"
+        # No pid yet when the daemon answered before the start (claunch-6qhv4).
+        + (f", pid: {info.get('pid')}" if info.get("pid") else "")
+        + ")"
     )
     _warn_dropped_auth(args, info)
     _warn_dropped_model(args, info)
@@ -823,6 +825,13 @@ def _print_onboarding(result: dict) -> None:
     exists even when the mesh join is what went wrong, and a caller told only
     "created" would go looking for a member that is not there.
     """
+    launch = result.get("launch") or {}
+    if isinstance(launch, dict) and launch.get("state") == "pending":
+        # The daemon answered before arranging (claunch-6qhv4): the legs below
+        # are not in this answer. A leg that fails is reported on the session
+        # (and to its parent) as it happens.
+        print("  starting: the issue link, mesh join and run are arranged in the "
+              "background -- a failure files the session as failed")
     mesh = result.get("mesh") or {}
     if mesh:
         if mesh.get("ok"):

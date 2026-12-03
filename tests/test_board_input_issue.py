@@ -23,6 +23,9 @@ from claude_launcher.cflow2.store import RunStore
 from claude_launcher.daemon import api as api_mod, beads as beads_mod, cflow2_web
 from claude_launcher.daemon.manager import SessionManager
 
+# These tests read what a create arranged off its own answer (claunch-6qhv4).
+pytestmark = pytest.mark.usefixtures("create_waits")
+
 
 BEARER = {"Authorization": "Bearer sekrit"}
 CHILD = "import sys, time\nsys.stdout.write('ready\\n'); sys.stdout.flush()\ntime.sleep(60)\n"

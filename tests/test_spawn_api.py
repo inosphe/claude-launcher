@@ -27,6 +27,9 @@ from claude_launcher.daemon.mesh import MeshManager
 
 from _tty_echo import NO_TTY_ECHO
 
+# These tests read what a create arranged off its own answer (claunch-6qhv4).
+pytestmark = pytest.mark.usefixtures("create_waits")
+
 CHILD = (
     "import sys\n"
     "print('READY')\n"

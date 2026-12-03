@@ -798,6 +798,60 @@ def delivery_wake(by: str):
         _DELIVERY_WAKE.reset(token)
 
 
+#: True inside the delivery that types a session's opening (onboard.open_with).
+#: Every other delivery to a session whose opening is still to come waits for
+#: it (:func:`hold_for_opening`), so a mesh message or a run notice that
+#: arrives while a create is arranging in the background cannot reach the agent
+#: ahead of the instruction it exists for (claunch-6qhv4).
+_OPENING_DELIVERY: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "claunch_opening_delivery", default=False
+)
+
+#: The longest a delivery waits for a session's opening. Past it the delivery
+#: goes ahead: the gate orders messages, it must never drop one.
+OPENING_GATE_MAX = 600.0
+
+
+@contextlib.contextmanager
+def opening_delivery():
+    """Mark the deliveries made inside this block as the session's opening."""
+    token = _OPENING_DELIVERY.set(True)
+    try:
+        yield
+    finally:
+        _OPENING_DELIVERY.reset(token)
+
+
+def hold_for_opening(session) -> asyncio.Event:
+    """Make deliveries to ``session`` wait until :func:`release_opening`.
+
+    For a session started before its opening is composed: the create answers
+    first and arranges the issue link, the mesh join and the run while the
+    program comes up, then types the opening in."""
+    gate = asyncio.Event()
+    session._opening_gate = gate
+    return gate
+
+
+def release_opening(session) -> None:
+    """Let the deliveries :func:`hold_for_opening` held go out. Idempotent."""
+    gate = getattr(session, "_opening_gate", None)
+    if gate is not None:
+        gate.set()
+
+
+async def _wait_for_opening(session) -> None:
+    gate = getattr(session, "_opening_gate", None)
+    if gate is None or gate.is_set() or _OPENING_DELIVERY.get():
+        return
+    try:
+        await asyncio.wait_for(gate.wait(), OPENING_GATE_MAX)
+    except asyncio.TimeoutError:
+        log.warning("delivery to %r went ahead of an opening that never came "
+                    "within %.0fs", session.sdef.name, OPENING_GATE_MAX)
+        gate.set()
+
+
 async def _leave_bash_mode(session, reason: str) -> None:
     """Take a composer out of bash mode before typing an automated line.
 
@@ -2458,6 +2512,7 @@ class Session(_StateNotified):
                     return notice_attach.compose(carried, body) if body else ""
             else:
                 text = notice_attach.compose(carried, text)
+        await _wait_for_opening(self)
         while True:
             async with self._delivery_lock:
                 result = await self._deliver(

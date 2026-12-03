@@ -10,6 +10,9 @@ from claude_launcher.daemon.harness import SessionDef
 from claude_launcher.daemon.mesh import MeshManager
 from test_spawn_api import _manager, _register_py_harness, _serve, BEARER
 
+# These tests read what a create arranged off its own answer (claunch-6qhv4).
+pytestmark = pytest.mark.usefixtures("create_waits")
+
 
 @pytest.mark.parametrize("different_project", [False, True])
 @pytest.mark.parametrize("team", ["parent-team", "child-team", "-"])

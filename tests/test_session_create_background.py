@@ -1,0 +1,419 @@
+"""A create answers before its session is arranged (claunch-6qhv4).
+
+``POST /api/sessions`` and ``POST /api/sessions/{name}/children`` answer once
+the request is checked and the session staged. The issue link, the mesh join,
+the run and the opening are arranged after the answer while the program comes
+up, and the opening is typed in once both are done. These tests fix:
+
+* the answer does not wait for the arrangement, and the program is started
+  while the arrangement is still running;
+* the opening reaches the program, ahead of any delivery that arrived while
+  it was being composed;
+* a failure after the answer keeps the session as a failed record with its
+  reason, undoes what was arranged, and tells the parent agent;
+* a request that can be refused is still refused in the answer (400, 409),
+  with no session left behind;
+* ``wait: true`` answers with the arranged report, as every create did before.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+import time
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+from claude_launcher import lineage, profile, store
+from claude_launcher.daemon import api, onboard
+from claude_launcher.daemon import beads as beads_mod
+from claude_launcher.daemon.api import build_app, settle_creates
+from claude_launcher.daemon.harness import SessionDef
+from claude_launcher.daemon.manager import MemoryRefused, SessionManager
+from claude_launcher.daemon.mesh import MeshManager
+
+BEARER = {"Authorization": "Bearer sekrit"}
+
+CHILD = (
+    "import sys\n"
+    "print('READY')\n"
+    "for line in sys.stdin:\n"
+    "    print('echo:' + line.strip())\n"
+)
+
+
+#: The releases of the arrangements a scenario holds (``held_arrange``).
+_HELD: list = []
+
+
+def _register_py_harness():
+    store.update(lambda doc: doc.update(
+        {"harnesses": {"py": {"command": [sys.executable, "-u", "-c", CHILD]}}}))
+    if not profile.resolve("py").exists():
+        lineage.set_harness(profile.create("py"), "py")
+
+
+def _serving(scenario, tmp_path):
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=400, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        app = build_app(mgr, "sekrit", started_at=time.monotonic(), mesh=mm)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await scenario(client, app, mgr, mm)
+        finally:
+            # A scenario that failed while it held an arrangement would leave
+            # the create waiting for it forever.
+            for release in _HELD:
+                release.set()
+            _HELD.clear()
+            await asyncio.wait_for(settle_creates(app), 30)
+            await mgr.shutdown_all()
+            await client.close()
+
+    asyncio.run(run())
+
+
+async def _screen(session, needle: str, timeout: float = 15.0) -> str:
+    """The session's whole screen once ``needle`` is on it ('' if never)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        await session.screen_synced()
+        text = "\n".join(session.capture(history=True) + session.capture())
+        if needle in text:
+            return text
+        await asyncio.sleep(0.1)
+    return ""
+
+
+@pytest.fixture
+def held_arrange(monkeypatch):
+    """``onboard.arrange`` waits for ``release`` before it does its work, so
+    a test can look at a create between its answer and its arrangement."""
+    real = onboard.arrange
+    entered, release = asyncio.Event, asyncio.Event
+    state = {}
+
+    async def held(*args, **kwargs):
+        state["entered"].set()
+        await state["release"].wait()
+        return await real(*args, **kwargs)
+
+    def arm():
+        state["entered"], state["release"] = entered(), release()
+        _HELD.append(state["release"])
+        return state["entered"], state["release"]
+
+    monkeypatch.setattr(onboard, "arrange", held)
+    return arm
+
+
+def _events(mgr, name):
+    return mgr.events.rows(mgr.get(name))
+
+
+def test_the_answer_comes_before_the_arrangement_and_the_program_starts_meanwhile(
+        home, tmp_path, held_arrange):
+    async def scenario(client, app, mgr, mm):
+        entered, release = held_arrange()
+        mm.create("team")
+        resp = await asyncio.wait_for(client.post("/api/sessions", headers=BEARER, json={
+            "name": "x1", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "mesh": "team", "role": "worker", "task": "do the thing",
+        }), 10)
+        doc = await resp.json()
+        assert resp.status == 201, doc
+        assert doc["launch"]["state"] == "pending"
+        assert doc["name"] == "x1"
+        # None of what is arranged after the answer is in it.
+        assert "mesh" not in doc and "beads" not in doc
+        await asyncio.wait_for(entered.wait(), 10)
+        assert "x1" not in mm.get("team").members
+        # The program is started while the join waits.
+        session = mgr.get("x1")
+        for _ in range(100):
+            if session.pty is not None:
+                break
+            await asyncio.sleep(0.05)
+        assert session.pty is not None, "the program did not start before the arrangement ended"
+        release.set()
+        await settle_creates(app)
+        assert "x1" in mm.get("team").members
+        assert await _screen(session, "echo:do the thing")
+
+    _serving(scenario, tmp_path)
+
+
+def test_a_delivery_made_while_the_opening_is_composed_follows_it(home, tmp_path, held_arrange):
+    async def scenario(client, app, mgr, mm):
+        entered, release = held_arrange()
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x2", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "task": "the opening task",
+        })
+        assert resp.status == 201, await resp.text()
+        await asyncio.wait_for(entered.wait(), 10)
+        session = mgr.get("x2")
+        for _ in range(100):
+            if session.pty is not None:
+                break
+            await asyncio.sleep(0.05)
+        early = asyncio.ensure_future(session.deliver("early bird"))
+        await asyncio.sleep(1.5)  # the program is up and settled by now
+        assert not early.done(), "a delivery went in ahead of the opening"
+        release.set()
+        await settle_creates(app)
+        assert await asyncio.wait_for(early, 30) is True
+        screen = await _screen(session, "echo:early bird")
+        assert screen, "the held delivery never landed"
+        assert screen.index("echo:the opening task") < screen.index("echo:early bird"), screen
+
+    _serving(scenario, tmp_path)
+
+
+def test_a_failed_start_keeps_a_failed_record_undoes_the_join_and_tells_the_parent(
+        home, tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="claunch.daemon.api")
+
+    async def scenario(client, app, mgr, mm):
+        mm.create("team")
+        mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+        await mm.join("team", "lead", handle="lead")
+        real = mgr.launch_async
+
+        async def failing(session, **kwargs):
+            if session.sdef.name == "w1":
+                # After the join, so there is a membership to undo.
+                await asyncio.sleep(0.5)
+                raise RuntimeError("no such program")
+            return await real(session, **kwargs)
+
+        monkeypatch.setattr(mgr, "launch_async", failing)
+        resp = await client.post("/api/sessions/lead/children", headers=BEARER, json={
+            "name": "w1", "mesh": "team", "role": "worker", "task": "work",
+        })
+        doc = await resp.json()
+        assert resp.status == 201, doc
+        assert doc["launch"]["state"] == "pending"
+        await settle_creates(app)
+        child = mgr.get("w1")
+        assert child.exited and child.failed_at, "the record was not filed as failed"
+        reasons = [e["details"].get("reason", "") for e in _events(mgr, "w1")
+                   if e["kind"] == "fail"]
+        assert any("no such program" in r for r in reasons), reasons
+        assert "w1" not in mm.get("team").members
+        # The parent agent is told, in its terminal.
+        assert await _screen(mgr.get("lead"), "echo:[claunch spawn] session w1 failed to start")
+        assert "half=background-failed" in caplog.text
+
+    _serving(scenario, tmp_path)
+
+
+def test_an_arrangement_that_raises_files_the_session_as_failed(home, tmp_path, monkeypatch):
+    async def scenario(client, app, mgr, mm):
+        async def broken(*args, **kwargs):
+            raise RuntimeError("the run would not start")
+
+        monkeypatch.setattr(onboard, "arrange", broken)
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x3", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "task": "anything",
+        })
+        assert resp.status == 201, await resp.text()
+        await settle_creates(app)
+        session = mgr.get("x3")
+        # The program had started beside the arrangement: it is ended, and
+        # its ending is a failure with the arrangement's reason.
+        for _ in range(100):
+            if session.exited:
+                break
+            await asyncio.sleep(0.05)
+            session = mgr.get("x3")
+        assert session.exited and session.failed_at
+        reasons = [e["details"].get("reason", "") for e in _events(mgr, "x3")
+                   if e["kind"] == "fail"]
+        assert any("the run would not start" in r for r in reasons), reasons
+
+    _serving(scenario, tmp_path)
+
+
+def test_an_issue_the_board_does_not_hold_files_the_session_as_failed(home, tmp_path):
+    async def scenario(client, app, mgr, mm):
+        async def not_on_board(session, **kwargs):
+            raise beads_mod.IssueNotOnBoard("claunch-zzz", str(tmp_path))
+
+        app["beads"].ensure_issue = not_on_board
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x4", "profile": "py", "cwd": str(tmp_path), "issue": "claunch-zzz",
+        })
+        assert resp.status == 201, await resp.text()
+        await settle_creates(app)
+        for _ in range(100):
+            if mgr.get("x4").exited:
+                break
+            await asyncio.sleep(0.05)
+        assert mgr.get("x4").failed_at
+        reasons = [e["details"].get("reason", "") for e in _events(mgr, "x4")
+                   if e["kind"] == "fail"]
+        assert any("not on the board" in r for r in reasons), reasons
+
+    _serving(scenario, tmp_path)
+
+
+def test_a_request_that_can_be_refused_is_refused_in_the_answer(home, tmp_path):
+    async def scenario(client, app, mgr, mm):
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x5", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "mesh": "nosuch-mesh", "task": "t",
+        })
+        assert resp.status == 400, await resp.text()
+        assert "x5" not in [s.sdef.name for s in mgr.list()]
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x5", "profile": "py", "cwd": str(tmp_path),
+            "beads": False, "issue_text": "t", "issue": "claunch-1",
+        })
+        assert resp.status == 400, await resp.text()
+        assert "x5" not in [s.sdef.name for s in mgr.list()]
+
+    _serving(scenario, tmp_path)
+
+
+def test_memory_pressure_is_still_refused_in_the_answer(home, tmp_path, monkeypatch):
+    async def scenario(client, app, mgr, mm):
+        def refuse(session, restoring, memory_override=False):
+            raise MemoryRefused("memory is short")
+
+        monkeypatch.setattr(mgr, "_admit_launch", refuse)
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x6", "profile": "py", "cwd": str(tmp_path), "beads": False,
+        })
+        assert resp.status == 409, await resp.text()
+        assert "memory is short" in (await resp.json())["error"]
+        assert "x6" not in [s.sdef.name for s in mgr.list()]
+
+    _serving(scenario, tmp_path)
+
+
+def test_wait_answers_with_the_arranged_report(home, tmp_path):
+    async def scenario(client, app, mgr, mm):
+        mm.create("team")
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x7", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "mesh": "team", "role": "worker", "task": "t", "wait": True,
+        })
+        doc = await resp.json()
+        assert resp.status == 201, doc
+        assert "launch" not in doc
+        assert doc["mesh"]["ok"] is True and doc["mesh"]["handle"] == "x7"
+        assert doc["beads"] == {"issue": None, "mode": beads_mod.NONE_WAIT}
+        assert "x7" in mm.get("team").members
+
+    _serving(scenario, tmp_path)
+
+
+def test_a_join_that_did_not_happen_is_reported_after_the_answer(home, tmp_path, monkeypatch):
+    real = onboard.arrange
+
+    async def partial(*args, **kwargs):
+        arranged, opening = await real(*args, **kwargs)
+        arranged["workflow"] = {"ok": False, "error": "no such workflow here"}
+        return arranged, opening
+
+    monkeypatch.setattr(onboard, "arrange", partial)
+
+    async def scenario(client, app, mgr, mm):
+        mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+        resp = await client.post("/api/sessions/lead/children", headers=BEARER, json={
+            "name": "w2", "task": "t",
+        })
+        assert resp.status == 201, await resp.text()
+        await settle_creates(app)
+        assert not mgr.get("w2").failed_at
+        reported = [e for e in _events(mgr, "w2") if e["kind"] == "fallback"]
+        assert reported and "workflow did not start: no such workflow here" in reported[-1]["text"]
+
+    _serving(scenario, tmp_path)
+
+
+def test_each_half_of_a_create_logs_its_phases(home, tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="claunch.daemon.api")
+
+    async def scenario(client, app, mgr, mm):
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x8", "profile": "py", "cwd": str(tmp_path), "beads": False, "task": "t",
+        })
+        assert resp.status == 201, await resp.text()
+        await settle_creates(app)
+
+    _serving(scenario, tmp_path)
+    answer = [r.getMessage() for r in caplog.records
+              if "session-create profile name=x8 half=answer" in r.getMessage()]
+    background = [r.getMessage() for r in caplog.records
+                  if "session-create profile name=x8 half=background:" in r.getMessage()]
+    assert answer and "check.preflight=" in answer[0] and "stage=" in answer[0], answer
+    assert background and "launch.beads=" in background[0] and "launch.process=" in background[0]
+
+
+def test_the_spawn_gate_answers_an_approval_without_waiting_for_the_arrangement(
+        home, tmp_path, held_arrange):
+    """An agent's spawn waits for a person; the person's approve then creates
+    the child. It answers once the child is staged, not once it is arranged."""
+    async def scenario(client, app, mgr, mm):
+        entered, release = held_arrange()
+        mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+        resp = await client.post(
+            "/api/sessions/lead/children",
+            headers={**BEARER, "X-Claunch-Actor": "agent:lead"},
+            json={"name": "w3", "task": "t"},
+        )
+        doc = await resp.json()
+        assert resp.status == 202, doc
+        rid = doc["request"]["id"]
+        resp = await asyncio.wait_for(client.post(
+            f"/api/spawn-requests/{rid}/approve", headers=BEARER), 10)
+        assert resp.status < 300, await resp.text()
+        await asyncio.wait_for(entered.wait(), 10)
+        assert mgr.get("w3").sdef.parent == "lead"
+        release.set()
+        await settle_creates(app)
+        assert await _screen(mgr.get("w3"), "echo:t")
+
+    _serving(scenario, tmp_path)
+
+
+def test_a_session_killed_while_it_is_arranged_keeps_no_membership(home, tmp_path, held_arrange):
+    """A kill in the seconds after the answer: the arrangement that finishes
+    after it is undone, and the ending stays a kill (not a failure)."""
+    async def scenario(client, app, mgr, mm):
+        entered, release = held_arrange()
+        mm.create("team")
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x9", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "mesh": "team", "role": "worker", "task": "t",
+        })
+        assert resp.status == 201, await resp.text()
+        await asyncio.wait_for(entered.wait(), 10)
+        session = mgr.get("x9")
+        for _ in range(100):
+            if session.pty is not None:
+                break
+            await asyncio.sleep(0.05)
+        mgr.kill("x9", force=True)
+        for _ in range(100):
+            if mgr.get("x9").exited:
+                break
+            await asyncio.sleep(0.05)
+        release.set()
+        await settle_creates(app)
+        assert mgr.get("x9").exited and not mgr.get("x9").failed_at
+        assert "x9" not in mm.get("team").members
+        # Nor is the person warned about a join that a killed session could
+        # not make: the arrangement was undone, not reported.
+        assert [e for e in _events(mgr, "x9") if e["kind"] == "fallback"] == []
+
+    _serving(scenario, tmp_path)
