@@ -32,6 +32,15 @@ claunch-pxir7.2가 정한 목록 조회의 필터 순서, 페이지, 부모 표�
 레일 기본 응답에도 `counts.killed` 등 종료 수가 남는다. `total`은 상태 필터를
 적용한 집합의 크기라 레일 기본 응답에서는 실행 중 행 수다.
 
+`view=rail&state=ended` 페이지의 저장된 답은 최대 30초까지 다시 쓴다
+(`shared_reads.Window`, claunch-8atql). 다른 키의 상한은 4초다. 두 경우 중
+하나라도 생기면 30초 안이라도 다시 만든다. (1) 세션의 상태 구간이 바뀌거나 쓰기
+요청이 들어와 세대 번호가 올라갔다. (2) 저장소 상태 서명(refs·worktrees 디렉터리의
+수정 시각, `work_checkout.refs_token`)이 바뀌었다. 그래서 종료 행과 커밋 칩은
+늦게 표시되지 않는다. 같은 서명은 행의 작업 위치 추정에도 쓰인다. 저장소의
+`git worktree list`·`for-each-ref` 결과는 서명이 같은 동안 다시 읽지 않고,
+최대 60초까지 쓴다(`work_checkout.CHECKOUTS_TTL`).
+
 ## 필드 프리셋
 
 `fields=`는 행을 프리셋의 키로만 답한다. 행의 선택(필터·페이지)은 바꾸지 않는다.
