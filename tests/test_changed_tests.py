@@ -2766,6 +2766,99 @@ def _facade(repo: Path, extra: dict = None) -> None:
     _git(repo, "commit", "-qam", "change the module behind the facade")
 
 
+def _forget_src_importers() -> None:
+    """A new gate run (or a runner), which has parsed nothing yet."""
+    changed_tests._SRC_IMPORTERS.clear()
+
+
+def _src_cache(repo):
+    return changed_tests._import_cache_path(repo, changed_tests.SRC_IMPORT_CACHE_NAME)
+
+
+def _parse_counter(monkeypatch):
+    real = changed_tests._imported_names_from_text
+    fingerprint = changed_tests._parser_fingerprint()   # of the real parser
+    monkeypatch.setattr(changed_tests, "_parser_fingerprint", lambda: fingerprint)
+    parsed: list = []
+
+    def spy(text, pkg=""):
+        parsed.append(text)
+        return real(text, pkg)
+
+    monkeypatch.setattr(changed_tests, "_imported_names_from_text", spy)
+    return parsed
+
+
+def test_the_src_import_map_outlives_the_process_that_parsed_it(repo, monkeypatch):
+    """claunch-tp3ih.1: a deferred run's runner starts a second process that
+    parsed all of ``src`` again (6.01 s of 7.5-8.3 s of preparation). The
+    second read answers from the file under ``.git/claunch`` and parses
+    nothing, and it gives the same map."""
+    _facade(repo)
+    _forget_src_importers()
+    first = changed_tests.src_importers(repo)
+    assert _src_cache(repo).is_file(), "no cache written beside the index"
+    _forget_src_importers()
+    parsed = _parse_counter(monkeypatch)
+    assert changed_tests.src_importers(repo) == first
+    assert parsed == [], "parsed a module the cache already had"
+
+
+def test_an_edited_src_file_is_the_only_one_parsed_again_and_is_never_stale(repo, monkeypatch):
+    """The stale case the cache must not have: a file rewritten to the same
+    size, with the mtime put back (what checkout or rsync can do), still
+    changes the map, because the entry is trusted by content."""
+    _facade(repo)
+    _forget_src_importers()
+    before = changed_tests.src_importers(repo)
+    assert "pkg.deep" in before and "pkg.facade" in before["pkg.deep"]
+
+    target = repo / "src" / "pkg" / "facade.py"
+    stat = target.stat()
+    text = target.read_text()
+    swapped = text.replace("deep", "mesh")            # same length, other import
+    assert len(swapped) == len(text) and swapped != text
+    target.write_text(swapped)
+    os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    _forget_src_importers()
+    parsed = _parse_counter(monkeypatch)
+    after = changed_tests.src_importers(repo)
+    assert parsed == [swapped], "exactly the edited file is parsed again"
+    assert "pkg.facade" not in after.get("pkg.deep", set()), "a stale importer survived"
+    assert "pkg.facade" in after["pkg.mesh"]
+
+
+def test_the_src_cache_is_dropped_when_the_parser_changes_or_an_entry_is_malformed(
+        repo, monkeypatch):
+    _facade(repo)
+    _forget_src_importers()
+    expected = changed_tests.src_importers(repo)
+    cache = _src_cache(repo)
+
+    # a parser change retires every entry
+    _forget_src_importers()
+    parsed = _parse_counter(monkeypatch)
+    monkeypatch.setattr(changed_tests, "_parser_fingerprint", lambda: "another-parser")
+    assert changed_tests.src_importers(repo) == expected
+    assert len(parsed) == 4, "entries written by another parser were trusted"
+
+    # an entry of the wrong shape, a truncated file and a wrong package all miss
+    monkeypatch.undo()
+    _forget_src_importers()
+    data = json.loads(cache.read_text())
+    assert data["parser"] == "another-parser"
+    data["parser"] = changed_tests._parser_fingerprint()   # the real parser again
+    data["files"]["src/pkg/facade.py"] = ["only", "three", "items"]
+    data["files"]["src/pkg/deep.py"][0] = "some.other.package"
+    cache.write_text(json.dumps(data))
+    parsed = _parse_counter(monkeypatch)
+    assert changed_tests.src_importers(repo) == expected
+    assert len(parsed) == 2, "the two bad entries are parsed, the rest are trusted"
+    _forget_src_importers()
+    cache.write_text('{"version": 1, "files": ')      # truncated mid-write
+    assert changed_tests.src_importers(repo) == expected
+
+
 def test_a_guard_one_hop_out_is_named_when_the_selection_looks_healthy(repo, capsys):
     """``bd87fdc`` in miniature.
 

@@ -1297,13 +1297,18 @@ def _entry_names(entry) -> Optional[List[str]]:
     return names
 
 
-def _import_cache_path(repo: Path) -> Optional[Path]:
+def _import_cache_path(repo: Path, name: str = "test-imports-v2.json") -> Optional[Path]:
     git = _git_dir(repo)
-    return None if git is None else git / "claunch" / "test-imports-v2.json"
+    return None if git is None else git / "claunch" / name
 
 
-def _read_import_cache(repo: Path) -> Optional[dict]:
-    path = _import_cache_path(repo)
+#: The ``src`` import map's file in the same directory (claunch-tp3ih.1). Its
+#: own file so a rewrite of one map never costs the other its entries.
+SRC_IMPORT_CACHE_NAME = "src-imports-v1.json"
+
+
+def _read_import_cache(repo: Path, name: str = "test-imports-v2.json") -> Optional[dict]:
+    path = _import_cache_path(repo, name)
     if path is None:
         return None
     try:
@@ -1318,8 +1323,10 @@ def _read_import_cache(repo: Path) -> Optional[dict]:
     return files if isinstance(files, dict) else None
 
 
-def _write_import_cache(repo: Path, entries: Dict[str, list]) -> None:
-    path = _import_cache_path(repo)
+def _write_import_cache(
+    repo: Path, entries: Dict[str, list], name: str = "test-imports-v2.json"
+) -> None:
+    path = _import_cache_path(repo, name)
     if path is None:
         return
     payload = {
@@ -1421,6 +1428,17 @@ def src_importers(repo: Path) -> dict:
     key = str(repo.resolve())
     cached = _SRC_IMPORTERS.get(key)
     if cached is None:
+        # Parsing 900+ files is ~6 s and a runner (defer on by default,
+        # claunch-tp3ih.1) does it a second time, so the per-file names are
+        # reused across processes under the same rule as test_imports: an
+        # entry is trusted only when the file's content still hashes to what
+        # it was parsed from (mtime and size alone are a hint, never the
+        # answer), and a change to the parser drops them all. The names a
+        # file yields depend on its content and its path (its package), and
+        # the path is the entry's key and slot 0 records the package it was
+        # resolved against, so a change to that rule misses too.
+        stored = _read_import_cache(repo, SRC_IMPORT_CACHE_NAME) or {}
+        current: dict = {}
         cached = {}
         for path in sorted((repo / "src").rglob("*.py")):
             rel = path.relative_to(repo).as_posix()
@@ -1431,9 +1449,25 @@ def src_importers(repo: Path) -> dict:
                 pkg = mod
             else:
                 pkg = mod.rsplit(".", 1)[0] if "." in mod else ""
-            for target in _imported_names(path, pkg):
+            fingerprint = _content_fingerprint(path)
+            names = None
+            if fingerprint is not None:
+                digest, text = fingerprint
+                entry = stored.get(rel)
+                known = _entry_names(entry)
+                if known is not None and entry[0] == pkg and entry[2] == digest:
+                    names = set(known)
+                    current[rel] = entry
+                else:
+                    names = _imported_names_from_text(text, pkg)
+                    current[rel] = [pkg, 0, digest, sorted(names)]
+            else:
+                names = _imported_names(path, pkg)
+            for target in names:
                 cached.setdefault(target, set()).add(mod)
         _SRC_IMPORTERS[key] = cached
+        if current != stored:
+            _write_import_cache(repo, current, SRC_IMPORT_CACHE_NAME)
     return cached
 
 
