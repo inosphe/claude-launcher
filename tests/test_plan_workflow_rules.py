@@ -221,63 +221,37 @@ def test_coordinator_carries_the_writing_criteria_itself():
     assert "5개 이하" in worker
 
 
-#: claunch-sq0g4.5: judgment is classified by the effect of the user's answer, not by the
-#: shape of the sentence. Both the worker rule and the coordinator rule carry the criteria.
-def _criteria_texts():
-    return {
-        "worker plan-stance": _stance_text(),
-        "coordinator-plan": _coordinator()["rules"]["coordinator-plan"]["text"],
-    }
+#: claunch-sq0g4.5: the worker rule and the coordinator rule carry the same judgment
+#: criteria (classification basis, the three conditions, the detail order, what a judgment
+#: item can be answered with, the item count). The coordinator definition does not include
+#: improv-worker-v2, so the block is written in both and the two copies are compared with
+#: each other; no sentence of it is retyped here (test-policy #no-prose-asserts).
+SHARED_CRITERIA_BULLETS = 5
 
 
-@pytest.mark.parametrize("name", ["worker plan-stance", "coordinator-plan"])
-def test_judgment_needs_all_three_conditions_and_the_old_shape_rule_is_gone(name):
-    text = _criteria_texts()[name]
-    assert "판단이 갈리면 judgment" not in text
-    assert "좁히거나 해석한 문장" not in text
-    assert "사용자의 답이 결과물을 바꾸는가" in text
-    for condition in ("(1) 범위 안에서", "(2) 어느 안을 고르느냐에 따라 결과물이 달라진다", "(3) 되돌리는 비용이 크거나 사용자만 아는 사실"):
-        assert condition in text, condition
-    assert "모두 성립할 때만" in text
-    assert "0건이 보통" in text and "2~3건" in text and "5개 이하" in text
+def _bullets(text):
+    out, current = [], None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("· "):
+            current = [stripped]
+            out.append(current)
+        elif current is not None and stripped and not stripped.endswith(":"):
+            current.append(stripped)
+        else:
+            current = None
+    return [" ".join(" ".join(b).split()) for b in out]
 
 
-@pytest.mark.parametrize("name", ["worker plan-stance", "coordinator-plan"])
-def test_judgment_detail_order_and_alternative_are_required(name):
-    text = _criteria_texts()[name]
-    assert "첫 줄에 무엇을 묻는지 쉬운 말로" in text
-    order = ("다른 안", "그 안의 리스크", "나중에 바꿀 수 있는지", "측정 수치와 출처는 그")
-    positions = [text.index(word, text.index("첫 줄에 무엇을 묻는지")) for word in order]
-    assert positions == sorted(positions)
-    assert "다른 안이 없으면 이 항목은 judgment가 아니다" in text
+def test_worker_and_coordinator_carry_the_same_judgment_criteria_block():
+    import difflib
 
-
-@pytest.mark.parametrize("name", ["worker plan-stance", "coordinator-plan"])
-def test_premises_choices_and_reversible_readings_are_not_invariants(name):
-    text = _criteria_texts()[name]
-    assert "기본 전제와 조건부 질문" in text
-    assert "측정 단계가" in text and "decision으로 올린다" in text
-    assert "둘 이상의 안 중 하나를 고르는" in text and "effect(기대 효과)와 risk(리스크)" in text
-    # the reversible reading: a default decision when an alternative exists, a note line otherwise
-    assert "판단이 갈려도 되돌릴 수 있는 해석" in text
-    assert "`default: true`를 붙인 decision" in text and "`rejected`" in text
-    assert "「세션의 해석: …」" in " ".join(text.split())
-    reading = " ".join(text.split("판단이 갈려도 되돌릴 수 있는 해석")[1].split())
-    assert "conservative" in reading
-    # a reading only becomes a decision when the answer changes the result (plan-panel)
-    assert "어느 안이냐에 따라 결과물이 달라지면" in reading
-    assert "결과물이 달라지지" in reading and "decision도" in reading
-    # other repositories' cases do not belong in the canonical rule
-    assert "옛 저장소" not in text and "265" not in text
-
-
-@pytest.mark.parametrize("name", ["worker plan-stance", "coordinator-plan"])
-def test_judgment_invariant_is_answerable_by_agree_revise_or_exclude(name):
-    text = _criteria_texts()[name]
-    assert "동의·수정 요청·제외로 답할 수 있는" in text
-    assert "여러 안에서 고르는 항목은 그 셋으로 답할 수 없으므로" in text
-
-
-def test_worker_implementation_branching_points_to_the_decision_route():
-    text = _stance_text().split("── 5.")[1]
-    assert "불변식에 쓰지 않는 것" in text and "decision으로 올린다" in text
+    worker = _bullets(_stance_text())
+    coordinator = _bullets(_coordinator()["rules"]["coordinator-plan"]["text"])
+    match = difflib.SequenceMatcher(None, worker, coordinator, autojunk=False).find_longest_match(
+        0, len(worker), 0, len(coordinator)
+    )
+    assert match.size >= SHARED_CRITERIA_BULLETS, (
+        "the criteria block differs between improv-worker-v2 plan-stance and "
+        f"improv-coordinator-v2 coordinator-plan: shared run is {match.size} bullet(s)"
+    )
