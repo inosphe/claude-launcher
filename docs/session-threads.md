@@ -696,6 +696,27 @@ newest 모드의 오른쪽은 고른 스레드가 있으면 그것을, 없으면
 | 배지 | 목록과 대화 머리의 `newest` 배지는 첫 행에만 붙는다 — newest 모드에서 고른 다른 스레드에는 붙지 않는다 |
 | `?project=` | 페이지는 그 쿼리를 읽지 않는다. `app.js` `parseHash()`가 `?` 앞에서 자르고, `syncProjectHash()`가 `history.replaceState`로 주소에 되돌린다 — 대시보드의 프로젝트 선택은 이 페이지의 선택과 무관하다 |
 
+### 작업 현황 카드 — thread_work_report (claunch-z9bx5)
+
+`thread_work_report(thread_id=… | thread_title=…, heading?, text?, items=[…])` — 세션이
+지켜보는 작업 목록과 각 작업의 연관 세션을 메시지 한 건으로 보고한다. 패널과 전체
+쓰레드 페이지는 그 메시지를 카드로 그린다.
+
+| 항목 | 내용 |
+|---|---|
+| 입력 | `items`의 각 항목은 `title`(작업 요지), `state`, 선택 항목 `issue`(beads 이슈 id), `sessions`(세션 이름 목록), `note`(한 줄 메모)다. `heading`은 카드 제목(기본 「작업 현황」), `text`는 카드 위에 쓰는 글이다. |
+| 상태 | `todo` 예정, `doing` 진행 중, `review` 리뷰 중, `waiting` 대기, `blocked` 막힘, `landed` 착지됨, `done` 완료, `stopped` 중단(`threads/store.py`의 `WORK_STATES`). |
+| 상한 | 항목 30개, 항목당 세션 8개, `title` 300자, `note` 500자, `heading` 200자. |
+| 저장 | `kind`는 `message`이고 `data.work_report`에 `{heading?, items, lead?}`를 저장한다(`lead`는 `text`). 본문에는 `text`와 같은 항목의 마크다운 목록을 함께 저장한다. 카드를 그리지 않는 읽기 경로(터미널에 타이핑되는 블록, 알림, `thread_read`, CLI)는 본문을 읽는다. |
+| 표시 | 카드는 본문의 목록 대신 그려지고 `lead`만 카드 위에 그려진다. `issue`는 `#/beads/<id>`, 세션 이름은 `#/s/<이름>` 링크다. `<세션>@<데몬>` 형식의 이름은 링크 없이 글자로 표시한다. |
+| 시점 | 카드는 보고 시점의 기록이다. 읽을 때 세션이나 이슈의 현재 상태를 조회하지 않는다. |
+| 목록 | 쓰레드 목록 행의 `last`에는 항목 수만 싣는다(`data.work_report.items`가 정수). `thread_read`의 간략 응답도 같다. |
+| 새 쓰레드 | `thread_title`을 주면 그 제목으로 쓰레드를 열고 첫 메시지로 올린다. `thread_id`와 `thread_title` 중 하나만 준다. 도구는 요청을 보내기 전에 항목을 검증하므로, 거절된 보고는 쓰레드를 만들지 않는다. |
+| 거절 | 정해지지 않은 `state`, 빈 `title`, 형식에 맞지 않는 `issue`·세션 이름, 정의되지 않은 필드는 400이다. 항목별 상한을 모두 지켜도 `text`와 목록 글을 합친 본문이 `MAX_BODY`(20,000자)를 넘으면 거절한다. 이 검사는 `store.work_report_body` 한 곳에 있고 저장소, 다른 데몬으로의 전달, 도구의 사전 검증이 같은 함수를 호출한다. |
+| 다른 데몬 | 다른 데몬이 보관하는 쓰레드에는 본문(글과 목록)만 전달된다. |
+
+HTTP로는 `POST /api/threads/{id}/messages`의 `work: {heading?, items}`다.
+
 ### feed 카드의 메시지 한도와 「이전 메시지」 (claunch-8aw16.4)
 
 feed 모드의 한 페이지는 스레드 20개를 싣는다. 각 카드가 스레드의 마지막 메시지 200개를 모두 그리면 한 화면이

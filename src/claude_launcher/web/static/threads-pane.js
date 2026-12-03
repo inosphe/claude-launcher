@@ -2062,6 +2062,8 @@ function ThreadsPaneModule(deps) {
     // id; `data-mid` stays the message's name for replies.
     const extra = {id: m.id || "", seq: m.seq};
     if (m.embed_cards && m.embed_cards.length) extra.cards = m.embed_cards;
+    const work = workOf(m);
+    if (work) extra.work = work;
     if (m.reply_to) {
       const origin = m.reply_to_message
         || (convo && convo.messages || []).find((x) => x.id === m.reply_to);
@@ -2245,6 +2247,60 @@ function ThreadsPaneModule(deps) {
     return PLAN_STATE_LABEL[state] || "";
   }
 
+  /* A work report (thread_work_report, claunch-z9bx5): the list of work a
+     session is watching and the sessions on each item, drawn as one card.
+     The message's body carries the same rows as text for readers that draw
+     no card, so here the card stands in place of that text and only the
+     author's own lead (`lead`) is drawn above it. The rows are the state the
+     author saw when it wrote the report: nothing is resolved on the read. An
+     issue id links to the board and a session name to its page, so the
+     current state is one click away. */
+  const WORK_STATE_LABEL = {todo: "예정", doing: "진행 중", review: "리뷰 중", waiting: "대기", blocked: "막힘",
+                            landed: "착지됨", done: "완료", stopped: "중단"};
+  function workOf(m) {
+    const w = m && m.data && m.data.work_report;
+    return w && Array.isArray(w.items) && w.items.length ? w : null;
+  }
+  function workCard(work) {
+    const box = node("div", "th-work");
+    const head = node("div", "th-work-head");
+    head.append(node("span", "th-work-title", work.heading || "작업 현황"),
+                node("span", "th-work-count", `${work.items.length}건`));
+    box.append(head);
+    const list = node("ul", "th-work-items");
+    for (const it of work.items) {
+      const state = WORK_STATE_LABEL[it.state] ? it.state : "todo";
+      const row = node("li", `th-work-item th-work-${state}`);
+      const main = node("div", "th-work-main");
+      main.append(node("span", `th-work-state th-work-state-${state}`, WORK_STATE_LABEL[state]),
+                  node("span", "th-work-what", it.title || ""));
+      row.append(main);
+      const refs = node("div", "th-work-refs");
+      if (it.issue) {
+        const a = node("a", "th-work-issue", it.issue);
+        a.href = "#/beads/" + encodeURIComponent(it.issue);
+        a.title = "이슈 — 클릭하면 보드에서 엽니다";
+        refs.append(a);
+      }
+      for (const s of it.sessions || []) {
+        // A session of another daemon (`<session>@<daemon>`) has no page here.
+        const remote = String(s).includes("@");
+        const a = node(remote ? "span" : "a", "th-work-session", s);
+        if (!remote) {
+          const proj = projectOf.get(s);
+          a.href = "#/s/" + encodeURIComponent(s) + (proj ? `?project=${encodeURIComponent(proj)}` : "");
+          a.title = "세션 — 클릭하면 그 세션으로 갑니다";
+        }
+        refs.append(a);
+      }
+      if (it.issue || (it.sessions || []).length) row.append(refs);
+      if (it.note) row.append(node("div", "th-work-note", it.note));
+      list.append(row);
+    }
+    box.append(list);
+    return box;
+  }
+
   /* An embedded message's cards, if any (bullets only need the one entry). */
   function cardsOf(extra) {
     return extra && extra.cards && extra.cards.length ? extra.cards : null;
@@ -2286,7 +2342,10 @@ function ThreadsPaneModule(deps) {
     }
     row.append(meta);
     if (extra && extra.reply) row.append(quoteOf(extra.reply));
-    if (text || !(images.length || files.length)) row.append(bodyOf(text, tid));
+    const work = extra && extra.work ? extra.work : null;
+    const shown = work ? (work.lead || "") : text;
+    if (shown || !(images.length || files.length || work)) row.append(bodyOf(shown, tid));
+    if (work) row.append(workCard(work));
     const cards = cardsOf(extra);
     if (cards) row.append(embedCards(cards, tid));
     if (images.length) row.append(picturesOf(images));
@@ -4249,7 +4308,7 @@ function ThreadsPaneModule(deps) {
 
   return {mount, unmount, remotePath: (path, body, where) => { const was = remote; remote = where; try { return remotePath(path, body); } finally { remote = was; } }, refresh: () => host && load(), select, focus, compose, composeQuote: composeFrom, excerpt, unseen, speaker, guestTags, presetText, briefBody, allThreads, sendKey, newlineKey, pick, linkLabel, splitLinks, stamp,
           imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, hasMention, fit, FOLD_KEY, SIDE_W_KEY,
-          GATE_FOLD_KEY, gateSettled, withdrawnLabel, gateFoldedOnArrival, gateFoldSet, gateFoldRemember, askControls, embedCards};
+          GATE_FOLD_KEY, gateSettled, withdrawnLabel, gateFoldedOnArrival, gateFoldSet, gateFoldRemember, askControls, embedCards, workCard, workOf};
 }
 globalThis.ThreadsPane = ThreadsPaneModule();
 globalThis.ThreadsPane.create = (deps) => ThreadsPaneModule(deps);

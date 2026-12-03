@@ -974,3 +974,83 @@ def test_thread_list_carries_the_summary_beside_the_title(monkeypatch):
     assert "topic_summary" not in second
 
 
+
+
+# -- thread_work_report (claunch-z9bx5) ----------------------------------------
+
+class WorkClient:
+    def __init__(self):
+        self.calls = []
+
+    def post(self, path, body):
+        self.calls.append(("POST", path, body))
+        if path == "/api/threads":
+            return {"thread": {"id": "th-new", "status": "open", "title": body["title"]}}
+        return {"thread": {"id": path.split("/")[3], "status": "open"},
+                "message": {"id": "m-0000beef", "kind": "message", "body": "long text form"}}
+
+
+WORK_ITEMS = [{"title": "서기 장부 회귀", "state": "doing", "issue": "gds6-acsq", "sessions": ["s7-a"],
+               "note": "코딩 중"}]
+
+
+def test_thread_work_report_posts_the_rows_as_work(monkeypatch):
+    client = WorkClient()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    res = threads_mcp.call_tool("thread_work_report", {
+        "thread_id": "th-1", "heading": "진행 상황", "text": "한 건 착지", "items": WORK_ITEMS})
+    assert client.calls == [("POST", "/api/threads/th-1/messages", {
+        "session": "s7", "text": "한 건 착지", "work": {"items": WORK_ITEMS, "heading": "진행 상황"}})]
+    # The brief answer names what was written, not the body.
+    assert res == {"thread": {"id": "th-1", "status": "open"}, "message": {"id": "m-0000beef"}}
+
+
+def test_thread_work_report_opens_a_thread_when_given_a_title(monkeypatch):
+    client = WorkClient()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    res = threads_mcp.call_tool("thread_work_report", {"thread_title": "gds6 진행 상황", "items": WORK_ITEMS})
+    assert client.calls[0] == ("POST", "/api/threads", {"session": "s7", "title": "gds6 진행 상황"})
+    assert client.calls[1] == ("POST", "/api/threads/th-new/messages",
+                               {"session": "s7", "text": "", "work": {"items": WORK_ITEMS}})
+    assert res["thread"]["id"] == "th-new" and res["opened"] is True
+
+
+@pytest.mark.parametrize("args, says", [
+    ({"items": WORK_ITEMS}, "thread_id (an existing thread) or thread_title"),
+    ({"thread_id": "th-1", "thread_title": "x", "items": WORK_ITEMS}, "not both"),
+    ({"thread_title": "x", "items": [{"title": "x", "state": "coding"}]}, "state is one of"),
+    ({"thread_id": "th-1", "items": []}, "non-empty list"),
+    # Every field inside its own limit, the text form past the body's.
+    ({"thread_title": "x", "items": [{"title": "t" * 300, "state": "doing", "note": "n" * 500}] * 30},
+     "work report as text is"),
+    ({"thread_title": "x", "text": "l" * 19990, "items": WORK_ITEMS}, "work report as text is"),
+])
+def test_thread_work_report_refuses_before_it_writes(monkeypatch, args, says):
+    """A refused report reaches no endpoint -- in particular it does not
+    leave an empty thread behind when it was to open one."""
+    client = WorkClient()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    with pytest.raises(threads_mcp.ThreadMcpError) as err:
+        threads_mcp.call_tool("thread_work_report", args)
+    assert says in str(err.value)
+    assert client.calls == []
+
+
+def test_a_brief_read_does_not_carry_a_work_reports_rows_twice():
+    doc = {"messages": [{"id": "m-1", "body": "**작업 현황** (1건)\n- [예정] x",
+                         "data": {"work_report": {"items": [{"title": "x", "state": "todo"}]}}},
+                        {"id": "m-2", "body": "plain"}]}
+    out = threads_mcp._brief_read(doc, "full")
+    assert out["messages"][0]["data"] == {"work_report": {"items": 1}}
+    assert out["messages"][0]["body"].endswith("- [예정] x") and out["messages"][1] == {"id": "m-2", "body": "plain"}
+
+
+def test_the_work_report_tool_is_listed_with_the_stores_states():
+    tool = next(t for t in threads_mcp.TOOLS if t["name"] == "thread_work_report")
+    item = tool["inputSchema"]["properties"]["items"]["items"]
+    assert item["properties"]["state"]["enum"] == list(threads_mcp.WORK_STATES)
+    assert item["required"] == ["title", "state"]
+    assert "thread_work_report" in threads_mcp.INSTRUCTIONS

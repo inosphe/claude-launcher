@@ -3433,6 +3433,37 @@ def test_the_refresh_route_asks_the_owner_for_a_new_summary(tmp_path):
     run(tmp_path, scenario)
 
 
+def test_a_work_report_posts_a_card_message(tmp_path):
+    """claunch-z9bx5: ``work`` on a post makes the message a work report --
+    the rows in ``data["work_report"]``, the same rows as text in the body --
+    and the thread list, which is polled, carries the rows' count only."""
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "Status"}))["thread"]["id"]
+        work = {"heading": "진행 상황", "items": [
+            {"title": "서기 장부 회귀", "state": "doing", "issue": "gds6-acsq", "sessions": ["s2"], "note": "코딩 중"},
+            {"title": "메뉴 위계", "state": "landed"}]}
+        res = await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "한 건 착지", "work": work})
+        assert res["message"]["data"]["work_report"] == {**work, "lead": "한 건 착지"}
+        read = await req("GET", f"/api/threads/{tid}")
+        msg = read["messages"][-1]
+        assert msg["author"] == "agent" and msg["kind"] == "message"
+        assert msg["data"]["work_report"]["items"][0]["sessions"] == ["s2"]
+        assert msg["body"].startswith("한 건 착지\n\n**진행 상황** (2건)\n- [진행 중] 서기 장부 회귀 (gds6-acsq, s2)")
+        listed = await req("GET", "/api/threads?session=s1")
+        assert listed["threads"][0]["last"]["data"] == {"work_report": {"items": 2}}, \
+            "the list row counts the rows; the rows stay in the message"
+        # A report the store refuses is a 400 with its reason, and writes nothing.
+        bad = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s1", "work": {"items": [{"title": "x", "state": "coding"}]}}, status=400)
+        assert "state is one of" in bad["error"]
+        assert len((await req("GET", f"/api/threads/{tid}"))["messages"]) == len(read["messages"])
+        # A post without ``work`` is what it was.
+        plain = await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "plain"})
+        assert "data" not in plain["message"]
+    run(tmp_path, scenario)
+
+
 def test_a_message_embeds_another_threads_message_as_a_card(tmp_path):
     """claunch-8aw16.10: an embed keeps the reference and the read resolves it.
 

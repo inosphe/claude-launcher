@@ -14844,6 +14844,40 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
 .th-embed-plan { border-left-color: #7ec699; }
 .th-embed-remote, .th-embed-missing { border-left-color: var(--warn, #d6a04a); }
 
+/* A work report (thread_work_report, claunch-z9bx5): one card, one row per
+   work item -- the state chip and what the work is on the first line, the
+   issue and sessions as links under it, then the note. The chip's colour is
+   the state; the row's left edge repeats it so a long list can be scanned
+   without reading the chips. */
+.th-work {
+  margin-top: 6px; padding: 8px 10px; border-radius: 6px;
+  border: 1px solid var(--line, #3338); background: var(--panel-2, #ffffff08);
+}
+.th-work-head { display: flex; gap: 8px; align-items: baseline; margin-bottom: 6px; }
+.th-work-title { font-weight: 600; }
+.th-work-count { opacity: .6; font-variant-numeric: tabular-nums; }
+.th-work-items { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.th-work-item { padding: 2px 0 2px 8px; border-left: 3px solid var(--work-c, #8b949e); }
+.th-work-main { display: flex; gap: 8px; align-items: baseline; }
+.th-work-state {
+  flex: none; padding: 0 6px; border-radius: 9px; font-size: .85em; white-space: nowrap;
+  color: var(--work-c, #8b949e); border: 1px solid var(--work-c, #8b949e);
+}
+.th-work-what { overflow-wrap: anywhere; }
+.th-work-refs { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 2px; font-size: .9em; }
+.th-work-issue, .th-work-session { font-family: var(--mono, monospace); opacity: .85; }
+a.th-work-issue, a.th-work-session { color: var(--accent, #7aa2f7); text-decoration: none; }
+a.th-work-issue:hover, a.th-work-session:hover { text-decoration: underline; }
+.th-work-note { margin-top: 2px; opacity: .8; overflow-wrap: anywhere; }
+.th-work-todo, .th-work-state-todo { --work-c: #8b949e; }
+.th-work-doing, .th-work-state-doing { --work-c: #7aa2f7; }
+.th-work-review, .th-work-state-review { --work-c: #bb9af7; }
+.th-work-waiting, .th-work-state-waiting { --work-c: #d6a04a; }
+.th-work-blocked, .th-work-state-blocked { --work-c: #f7768e; }
+.th-work-landed, .th-work-state-landed { --work-c: #7ec699; }
+.th-work-done, .th-work-state-done { --work-c: #7ec699; }
+.th-work-stopped, .th-work-state-stopped { --work-c: #6e7681; }
+
 /* The item a plan link landed on (claunch-8aw16.11): the same outline the
    threads pane lights a message with (`.th-msg.th-jump-hit`), on the plan
    tree's branch. The pane removes it after 1800 ms. */

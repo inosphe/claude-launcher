@@ -1788,3 +1788,87 @@ def test_the_rail_since_an_operator_conversation_is_out_of_the_window(st):
     st.post(op, tid, "an operator answer")
     assert st.rail(since=first["stamp"]) == {"unchanged": True, "stamp": first["stamp"]}
     assert set(st.rail()["sessions"]) == {"s1"}
+
+
+# -- work reports (claunch-z9bx5) ---------------------------------------------
+
+WORK = {"heading": "나머지 진행 상황", "items": [
+    {"title": "서기 장부 회귀", "state": "doing", "issue": "gds6-acsq", "sessions": ["s6451-dx"],
+     "note": "코딩 중"},
+    {"title": "메뉴 위계", "state": "landed"},
+]}
+
+
+def test_a_work_report_is_kept_as_data_and_repeated_as_text(st):
+    """The card's rows live in ``data["work_report"]``; the body carries the
+    author's lead and the same rows as markdown, so a reader that draws no
+    card (a terminal block, a notice, thread_read) still gets the report."""
+    tid = st.open(S.USER, "s1", "Status")["thread"]["id"]
+    msg = st.post("s1", tid, " 메뉴 위계가 착지했습니다. ", work=WORK)["message"]
+    assert msg["kind"] == "message"
+    assert msg["data"] == {"work_report": {**WORK, "lead": "메뉴 위계가 착지했습니다."}}
+    assert msg["body"] == (
+        "메뉴 위계가 착지했습니다.\n\n"
+        "**나머지 진행 상황** (2건)\n"
+        "- [진행 중] 서기 장부 회귀 (gds6-acsq, s6451-dx) — 코딩 중\n"
+        "- [착지됨] 메뉴 위계")
+    # It reads back the same, and a report needs no lead: the card alone.
+    assert st.read(tid)["messages"][-1]["data"] == msg["data"]
+    bare = st.post("s1", tid, "", work={"items": [{"title": "x", "state": "todo"}]})["message"]
+    assert bare["data"] == {"work_report": {"items": [{"title": "x", "state": "todo"}]}}
+    assert bare["body"] == "**작업 현황** (1건)\n- [예정] x"
+
+
+def test_a_work_report_normalises_its_rows():
+    out = S.work_report({"items": [{"title": "  two\nlines  ", "state": "review", "issue": " claunch-z9bx5 ",
+                                    "sessions": ["@s7502", "s7502", "s29@pcB"], "note": ""}]})
+    assert out == {"items": [{"title": "two lines", "state": "review", "issue": "claunch-z9bx5",
+                              "sessions": ["s7502", "s29@pcB"]}]}
+    assert S.work_report(None) is None and S.work_report({}) is None
+
+
+@pytest.mark.parametrize("work, says", [
+    ([], "must be an object"),
+    ({"items": []}, "non-empty list"),
+    ({"items": [{"title": "x", "state": "todo"}] * (S.WORK_MAX_ITEMS + 1)}, "at most"),
+    ({"items": [{"title": "x", "state": "coding"}]}, "state is one of"),
+    ({"items": [{"title": "", "state": "todo"}]}, "title is required"),
+    ({"items": [{"title": "x", "state": "todo", "issue": "not an id"}]}, "is not an issue id"),
+    ({"items": [{"title": "x", "state": "todo", "sessions": "s1"}]}, "must be a list"),
+    ({"items": [{"title": "x", "state": "todo", "sessions": ["a b"]}]}, "not a session name"),
+    ({"items": [{"title": "x", "state": "todo", "owner": "s1"}]}, "has no field owner"),
+    ({"items": [{"title": "x", "state": "todo"}], "rows": 1}, "has no field rows"),
+    ({"items": [{"title": "x" * (S.WORK_MAX_TITLE + 1), "state": "todo"}]}, "at most"),
+])
+def test_a_malformed_work_report_is_refused_and_nothing_is_written(st, work, says):
+    tid = st.open(S.USER, "s1", "Status")["thread"]["id"]
+    with pytest.raises(S.ThreadError) as err:
+        st.post("s1", tid, "lead", work=work)
+    assert says in str(err.value)
+    assert st.read(tid)["messages"] == []
+
+
+def test_a_work_report_whose_text_form_is_too_long_is_refused_as_the_report(st):
+    """Thirty rows at the title and note limits pass every field's check and
+    come to more than a message body holds. The refusal names the report's
+    text form, not a ``text`` the caller never sent, and nothing is written."""
+    tid = st.open(S.USER, "s1", "Status")["thread"]["id"]
+    work = {"items": [{"title": "t" * S.WORK_MAX_TITLE, "state": "doing",
+                       "note": "n" * S.WORK_MAX_NOTE}] * S.WORK_MAX_ITEMS}
+    assert S.work_report(work)["items"]
+    with pytest.raises(S.ThreadError) as err:
+        st.post("s1", tid, "", work=work)
+    assert "work report as text is" in str(err.value) and str(S.MAX_BODY) in str(err.value)
+    assert st.read(tid)["messages"] == []
+    with pytest.raises(S.ThreadError):
+        S.work_report_body("l" * S.MAX_BODY, S.work_report({"items": [{"title": "x", "state": "todo"}]}))
+
+
+def test_a_work_report_is_a_plain_message(st):
+    """It takes no kind or data of its own, and a message without ``work``
+    is stored as it always was."""
+    tid = st.open(S.USER, "s1", "Status")["thread"]["id"]
+    with pytest.raises(S.ThreadError, match="plain message"):
+        st.post("s1", tid, "x", work=WORK, data={"a": 1})
+    plain = st.post("s1", tid, "just text")["message"]
+    assert "data" not in plain and plain["body"] == "just text"
