@@ -130,6 +130,15 @@ def capture(session, kind, payload, at, *, notify=True):
 
 
 def rows(session=None, *, kinds=None, limit=None):
+    return [{**json.loads(payload), "session": name}
+            for name, payload in raw_rows(session, kinds=kinds, limit=limit)]
+
+
+def raw_rows(session=None, *, kinds=None, limit=None):
+    """:func:`rows` before decoding: ``(session, payload)`` pairs in the same
+    order, the payload as stored. The unified corpus keys its per-record
+    documents by a digest of the stored text, so an unchanged record is neither decoded
+    nor chunked again on the next pass (claunch-1jy63.4)."""
     with database() as db:
         clauses, args = [], []
         if session is not None:
@@ -145,8 +154,7 @@ def rows(session=None, *, kinds=None, limit=None):
         if limit is not None:
             sql += " LIMIT ?"
             args.append(limit)
-        records = list(reversed(db.execute(sql, args).fetchall()))
-    return [{**json.loads(payload), "session": name} for name, payload in records]
+        return list(reversed(db.execute(sql, args).fetchall()))
 
 
 def find(session, event_id):

@@ -171,6 +171,64 @@ def test_one_connection_for_every_session_in_a_pass(tmp_path, monkeypatch):
     assert len(opened) <= 3, len(opened)
 
 
+def test_owners_come_from_one_index_of_the_board(tmp_path, monkeypatch):
+    """The owners of each issue are read off one ``beads.MatchIndex`` per
+    board. ``beads.match`` walked every issue for every session -- 12-16 s of
+    a 25-31 s corpus build over 9,600 sessions and 3,400 issues
+    (claunch-1jy63.4) -- and the owners it gave are the same, in the same
+    order: by session, each with its ``via`` reasons in match's order."""
+    corpus, sessions = _world(tmp_path)
+    issue = corpus.service.board
+    rows = asyncio.run(issue.issues(tmp_path))
+    rows[0]["assignee"] = "s1"
+    rows[0]["created_by"] = "s1"
+    sessions[0].sdef.task = "see issue: x-1"
+    sessions[2].sdef.issue = "x-1"
+
+    def walked(*a, **k):
+        raise AssertionError("the corpus walked the board for one session")
+
+    monkeypatch.setattr(search_anything.beads, "match", walked)
+    docs = asyncio.run(corpus.docs())
+    for kind in ("beads", "comment"):
+        doc = next(d for d in docs if d.meta["kind"] == kind)
+        assert doc.meta["sessions"] == [{"name": "s0", "via": ["task"]},
+                                        {"name": "s1", "via": ["assignee", "created_by"]},
+                                        {"name": "s2", "via": ["link"]}]
+
+
+def test_an_unchanged_record_is_not_chunked_again_on_the_next_pass(tmp_path, monkeypatch):
+    """A pass runs every couple of minutes and nearly every archived record
+    is what the last pass read; its documents are reused rather than decoded
+    and chunked again (claunch-1jy63.4). A record whose stored payload
+    changed is rebuilt, and the corpus is the one a fresh build gives."""
+    corpus, _ = _world(tmp_path)
+    search_records.remember("s0", [{"id": "n1", "kind": "note", "text": "first needle", "at": "9"}])
+    made = []
+    real = search_anything.documents
+
+    def counting(key, *a, **k):
+        if key.startswith("event:"):
+            made.append(key)
+        return real(key, *a, **k)
+
+    monkeypatch.setattr(search_anything, "documents", counting)
+    first = asyncio.run(corpus.docs())
+    assert "event:s0:n1" in made
+    made.clear()
+    second = asyncio.run(corpus.docs())
+    assert made == []
+    assert second == first
+
+    search_records.remember("s0", [{"id": "n1", "kind": "note", "text": "second needle", "at": "9"}])
+    third = asyncio.run(corpus.docs())
+    assert made == ["event:s0:n1"]
+    fresh = asyncio.run(search_anything.Corpus(corpus.service, corpus.observer).docs())
+    assert third == fresh
+    (note,) = [d for d in third if d.id.startswith("event:s0:n1:")]
+    assert "second needle" in note.chunks[0]
+
+
 def test_a_batch_applies_in_order_like_separate_calls():
     """The batch replaces calls made one after another, so a later entry for
     the same record wins, as the later call did."""
