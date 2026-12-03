@@ -13252,7 +13252,8 @@ a.category-ref:hover { text-decoration: underline; }
 .plan-item-head { display: flex; gap: 8px; align-items: baseline; }
 .plan-title { overflow-wrap: anywhere; }
 .plan-chip { font-size: 11px; padding: 0 6px; border: 1px solid var(--plan-border); border-radius: 10px; color: var(--plan-muted); white-space: nowrap; }
-.plan-id { font-size: 11px; color: var(--plan-muted); font-family: var(--mono, monospace); white-space: nowrap; user-select: all; }
+.plan-id { font-size: 11px; color: var(--plan-muted); font-family: var(--mono, monospace); white-space: nowrap; user-select: all; cursor: copy; }
+.plan-id:hover { color: inherit; text-decoration: underline dotted; }
 .plan-detail { margin: 2px 0 0 4px; color: var(--plan-muted); white-space: pre-wrap; font-size: 12px; }
 /* A goal or a detail line drawn as markdown (claunch-ok72g.2): `.md-p` and
    `.md-list` keep the report's 8px bottom margin, which is too much inside a
