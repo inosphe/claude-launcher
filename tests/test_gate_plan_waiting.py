@@ -358,3 +358,78 @@ def test_the_start_scope_and_the_round_are_read_together(monkeypatch, capsys):
     for scope in ("start", "settle"):
         assert gate.main(["--session", "s1", "--scope", scope, "--round", "3"]) == gate.ROUND_NOT_OPEN
     capsys.readouterr()
+
+
+# --------------------------------------------------------------------------- #
+# the start stop names the invariants it waits on (claunch-sq0g4.6)
+# --------------------------------------------------------------------------- #
+def _plan_with_invariants(invariants, steps=None, session="s1"):
+    """A real plan with invariants, written through the store."""
+    path = paths.daemon_dir() / gate.DB_NAME
+    store = plan_store.PlanStore(path)
+    store.set(session, session, 0, title="round", steps=steps or [], closure=[],
+              invariants=invariants)
+
+
+def test_a_judgment_invariant_alone_is_what_the_start_gate_waits_on():
+    _plan_with_invariants([{"id": "inv-a", "title": "기존 로그 형식을 유지한다",
+                            "class": "judgment"}])
+    summary, why = gate.read_summary(gate.db_path(), "s1")
+    assert why == "" and summary["waiting_decisions"] == 1
+    assert gate.verdict(summary, "start") == gate.WAITING
+    assert [r["id"] for r in gate._on_user(summary, "start")] == ["inv-a"]
+
+
+def test_the_start_notice_lists_the_invariant_with_its_reason():
+    _plan_with_invariants([{"id": "inv-a", "title": "기존 로그 형식을 유지한다",
+                            "class": "judgment"}])
+    summary, _ = gate.read_summary(gate.db_path(), "s1")
+    text = gate.notice_text(summary, "start")
+    assert "`inv-a` 기존 로그 형식을 유지한다 — 판단 필요" in text
+    assert "판단 필요·수정 요청 불변식을 센다" in text
+    assert "고르지 않은 결정만 센다" not in text
+
+
+def test_a_revision_request_is_listed_with_its_reason():
+    summary = {"blockers": [{"id": "inv-r", "kind": "invariant", "title": "문장을 고친다",
+                             "why": "revision requested", "who": "user"}],
+               "waiting": 1, "waiting_decisions": 1}
+    assert "`inv-r` 문장을 고친다 — 수정 요청 대기" in gate.notice_text(summary, "start")
+
+
+def test_the_one_line_names_the_invariants_that_wait():
+    summary = {"blockers": [{"id": "inv-a", "kind": "invariant", "title": "문장",
+                             "why": "judgment needed", "who": "user"}],
+               "waiting": 1, "waiting_decisions": 1}
+    assert gate._render(summary, gate.WAITING, scope="start") == \
+        "invariant(s) waiting: 1: inv-a 문장"
+
+
+def test_mixed_decisions_and_invariants_are_named_as_both():
+    summary = {"blockers": [
+        {"id": "c1", "kind": "decision", "title": "어느 쪽", "why": "decision not taken", "who": "user"},
+        {"id": "inv-a", "kind": "invariant", "title": "문장", "why": "judgment needed", "who": "user"}],
+        "waiting": 2, "waiting_decisions": 2}
+    line = gate._render(summary, gate.WAITING, scope="start")
+    assert line.startswith("decision(s) and invariant(s) waiting: 2: ")
+    assert "c1 어느 쪽" in line and "inv-a 문장" in line
+
+
+def test_decisions_alone_keep_the_start_wording_and_the_notice_head():
+    summary = {"blockers": [{"id": "c1", "kind": "decision", "title": "어느 쪽",
+                             "why": "decision not taken", "who": "user"}],
+               "waiting": 1, "waiting_decisions": 1}
+    assert gate._render(summary, gate.WAITING, scope="start") == "decision(s) waiting: 1: c1 어느 쪽"
+    text = gate.notice_text(summary, "start")
+    assert "작업 시작 게이트(고르지 않은 결정만 센다)" in text
+    assert "`c1` 어느 쪽 — 결정 대기" in text
+
+
+def test_notice_key_takes_the_invariant_ids_so_a_changed_set_is_told_again():
+    one = {"blockers": [{"id": "inv-a", "kind": "invariant", "title": "문장",
+                         "why": "judgment needed", "who": "user"}]}
+    two = {"blockers": one["blockers"] + [{"id": "inv-b", "kind": "invariant", "title": "문장 둘",
+                                           "why": "judgment needed", "who": "user"}]}
+    assert gate.notice_key(one, "start") == "start:inv-a"
+    assert gate.notice_key(two, "start") == "start:inv-a,inv-b"
+    assert gate.notice_key(one, "start") != gate.notice_key(two, "start")

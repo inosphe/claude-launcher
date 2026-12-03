@@ -41,12 +41,13 @@ database at all, a probe without a round to compare, an unreadable row.
 Two gates read it, and they wait on different things (claunch-jw1v2).
 ``--scope settle`` (the default, and what the probe always answered) counts
 everything the user owes the plan -- the settle closure gate waits on that.
-``--scope start`` counts only the unchosen decisions
-(``summary.waiting_decisions``): the start gates in front of ``work`` wait
-on the branch the user still has to pick, and a verify item left from the
-round before -- a check of work that already landed -- is not a reason to
-hold the next round's start. A row the store wrote before that count
-existed is answered from its ``blockers`` (the decision rows on the user).
+``--scope start`` counts the unchosen decisions and the invariants the user
+has to judge or revise (``summary.waiting_decisions``): the start gates in
+front of ``work`` wait on what the user still has to answer, and a verify
+item left from the round before -- a check of work that already landed -- is
+not a reason to hold the next round's start. A row the store wrote before
+that count existed is answered from its ``blockers`` (the decision and
+invariant rows on the user).
 
 ``--all-user`` is the settle closure gate's second question
 (claunch-az237.31): what is left that the user does not hold. ``waiting``
@@ -117,7 +118,8 @@ ROUND_NOT_OPEN = 3
 #: Where the daemon keeps the plan document and its computed summary.
 DB_NAME = "plan.sqlite3"
 
-#: What a gate waits on: ``start`` the unchosen decisions only, ``settle``
+#: What a gate waits on: ``start`` the unchosen decisions and the invariants
+#: the user owes a judgment or revision on, ``settle``
 #: everything on the user (decisions, unchecked verify items, undisposed
 #: followups).
 SCOPES = ("start", "settle")
@@ -198,14 +200,14 @@ def _on_user(summary: Dict[str, Any], scope: str) -> List[Dict[str, Any]]:
     """The blocker rows on the user that ``scope`` waits on."""
     rows = [r for r in summary.get("blockers") or [] if isinstance(r, dict) and r.get("who") == "user"]
     if scope == "start":
-        rows = [r for r in rows if r.get("kind") == "decision"]
+        rows = [r for r in rows if r.get("kind") in ("decision", "invariant")]
     return rows
 
 
 def waiting_count(summary: Optional[Dict[str, Any]], scope: str = "settle") -> Optional[int]:
     """How many things ``scope`` waits on, or None when the summary cannot
     say. ``start`` reads ``waiting_decisions``; a row written before that
-    count existed is counted from its decision blockers, and one with no
+    count existed is counted from its decision and invariant blockers, and one with no
     blockers list either cannot tell (it has not shown the decisions are
     taken)."""
     if not isinstance(summary, dict) or "waiting" not in summary:
@@ -319,8 +321,19 @@ def _render(summary: Optional[Dict[str, Any]], code: int, why: str = "",
         return f"plan waiting: the session still holds {len(rows)} item(s){tail}"
     titles = _what_waits(summary, scope)
     tail = f": {'; '.join(titles)}" if titles else ""
-    what = "decision(s) waiting" if scope == "start" else "plan waiting"
+    what = _start_what(_on_user(summary, scope)) if scope == "start" else "plan waiting"
     return f"{what}: {waiting_count(summary, scope)}{tail}"
+
+
+def _start_what(rows: List[Dict[str, Any]]) -> str:
+    """The noun a start stop is named by: decisions alone keep the wording
+    they always had; a judgment or revision invariant is named as one."""
+    kinds = {r.get("kind") for r in rows}
+    if "invariant" not in kinds:
+        return "decision(s) waiting"
+    if "decision" not in kinds:
+        return "invariant(s) waiting"
+    return "decision(s) and invariant(s) waiting"
 
 
 NOTICE_TITLE = "plan 게이트 대기"
@@ -342,10 +355,15 @@ def notice_key(summary: Dict[str, Any], scope: str) -> str:
 def notice_text(summary: Dict[str, Any], scope: str) -> str:
     """The message a person reads: why the run stopped and on what."""
     rows = _on_user(summary, scope)
-    gate = ("작업 시작 게이트(고르지 않은 결정만 센다)" if scope == "start"
-            else "정산 게이트(결정·verify·followup을 모두 센다)")
+    if scope == "start" and any(r.get("kind") == "invariant" for r in rows):
+        gate = "작업 시작 게이트(고르지 않은 결정과 판단 필요·수정 요청 불변식을 센다)"
+    elif scope == "start":
+        gate = "작업 시작 게이트(고르지 않은 결정만 센다)"
+    else:
+        gate = "정산 게이트(결정·verify·followup을 모두 센다)"
     lines = [f"이 세션의 cflow 런이 {gate}에서 멈췄습니다. 계획 패널에서 아래 항목을 처리하면 이어 갑니다.", ""]
-    why = {"decision not taken": "결정 대기", "not checked yet": "확인 대기", "not disposed of": "처리 대기"}
+    why = {"decision not taken": "결정 대기", "not checked yet": "확인 대기", "not disposed of": "처리 대기",
+           "judgment needed": "판단 필요", "revision requested": "수정 요청 대기"}
     for r in rows:
         lines.append(f"- `{r.get('id', '')}` {r.get('title', '')} — {why.get(r.get('why'), r.get('why', ''))}")
     return "\n".join(lines)
