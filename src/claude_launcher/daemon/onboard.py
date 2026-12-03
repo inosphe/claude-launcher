@@ -1751,10 +1751,9 @@ def open_with(session, block: str, *, before=None) -> None:
         else mcp_ready.Plan()
     )
     if plan.waits:
-        task = asyncio.ensure_future(_deliver_after_mcp(session, block, plan, **kw))
+        asyncio.ensure_future(_deliver_after_mcp(session, block, plan, **kw))
     else:
-        task = asyncio.ensure_future(_deliver_until_it_lands(session, block, **kw))
-    task.add_done_callback(lambda _t: release_opening(session))
+        asyncio.ensure_future(_deliver_until_it_lands(session, block, **kw))
 
 
 async def _deliver_after_mcp(session, block, plan, **kw) -> None:
@@ -1787,17 +1786,22 @@ async def _deliver_until_it_lands(session, block, *, before=None) -> None:
     the window closes — the session is brand new, so in practice the first
     attempt is also the last.
     """
-    deadline = time.monotonic() + OPENING_RETRY_WINDOW
-    while time.monotonic() < deadline:
-        if session.exited and not getattr(session, "held_at", None):
-            return
-        kw = {"before": before} if before is not None else {}
-        with delivery_wake("notice"), opening_delivery():
-            delivered = await session.deliver(block, **kw)
-        if delivered:
-            return
-        await asyncio.sleep(1.0)
-    log.warning(
-        "opening block for %r never landed within %.0fs",
-        session.sdef.name, OPENING_RETRY_WINDOW,
-    )
+    try:
+        deadline = time.monotonic() + OPENING_RETRY_WINDOW
+        while time.monotonic() < deadline:
+            if session.exited and not getattr(session, "held_at", None):
+                return
+            kw = {"before": before} if before is not None else {}
+            with delivery_wake("notice"), opening_delivery():
+                delivered = await session.deliver(block, **kw)
+            if delivered:
+                return
+            await asyncio.sleep(1.0)
+        log.warning(
+            "opening block for %r never landed within %.0fs",
+            session.sdef.name, OPENING_RETRY_WINDOW,
+        )
+    finally:
+        # Landed, given up or cancelled: the deliveries a background create
+        # held back for it (session.hold_for_opening) go now.
+        release_opening(session)

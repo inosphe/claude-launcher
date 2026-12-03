@@ -171,7 +171,11 @@ def test_a_delivery_made_while_the_opening_is_composed_follows_it(home, tmp_path
         assert await asyncio.wait_for(early, 30) is True
         screen = await _screen(session, "echo:early bird")
         assert screen, "the held delivery never landed"
-        assert screen.index("echo:the opening task") < screen.index("echo:early bird"), screen
+        # Read as one string: the terminal wraps long lines anywhere, the
+        # needles included. The first sight of each text is where the
+        # terminal echoed what was typed, in the order it was typed.
+        flat = screen.replace("\n", "")
+        assert flat.index("the opening task") < flat.index("early bird"), screen
 
     _serving(scenario, tmp_path)
 
