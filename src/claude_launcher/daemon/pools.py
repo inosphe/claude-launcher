@@ -31,6 +31,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Optional, TypeVar
 
+from . import executor_meter
+
 T = TypeVar("T")
 
 _background: Optional[ThreadPoolExecutor] = None
@@ -119,12 +121,11 @@ def install(loop: asyncio.AbstractEventLoop, cfg: dict) -> dict:
     global _background
     n_inter = interactive_size(int(cfg.get("thread_pool_interactive") or 0))
     n_back = background_size(int(cfg.get("thread_pool_background") or 0))
-    loop.set_default_executor(
-        ThreadPoolExecutor(max_workers=n_inter, thread_name_prefix="interactive")
-    )
-    old, _background = _background, ThreadPoolExecutor(
-        max_workers=n_back, thread_name_prefix="background"
-    )
+    # Both pools count each job's CPU by what ran and who submitted it
+    # (claunch-t7d3w, daemon/executor_meter.py); CLAUNCH_EXECUTOR_METER=0 makes
+    # them plain ThreadPoolExecutors.
+    loop.set_default_executor(executor_meter.make_pool("interactive", n_inter))
+    old, _background = _background, executor_meter.make_pool("background", n_back)
     if old is not None:
         old.shutdown(wait=False)
     return {"interactive": n_inter, "background": n_back}

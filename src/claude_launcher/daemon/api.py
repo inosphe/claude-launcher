@@ -84,6 +84,7 @@ from . import sweep_warning
 from . import fork_merge_check
 from . import loop_lag as loop_lag_mod
 from . import loop_occupancy as loop_occupancy_mod
+from . import executor_meter
 from . import pools
 from . import line_sync
 from . import notice as notice_mod
@@ -1457,6 +1458,7 @@ def build_app(
         interval=loop_occupancy_mod.INTERVAL,
         report_interval=loop_occupancy_mod.REPORT_INTERVAL,
         enabled=loop_occupancy_mod.enabled_from_env(),
+        executor_window=lambda: executor_meter.take_windows(limit=30),
     )
     app.on_startup.append(_start_loop_occupancy)
     app.on_shutdown.append(_stop_loop_occupancy)
@@ -1635,6 +1637,7 @@ def build_app(
     r.add_put("/api/window/limits", h_window_set_limits)
     r.add_post("/api/auth/session", h_auth_session)
     r.add_get("/api/daemon", h_daemon_info)
+    r.add_get("/api/daemon/executor", h_daemon_executor)
     r.add_post("/api/daemon/shutdown", h_daemon_shutdown)
     r.add_post("/api/daemon/restart", h_daemon_restart)
     r.add_get("/api/daemon/restart-check", h_daemon_restart_check)
@@ -3933,6 +3936,23 @@ def fleet_partial(app: web.Application) -> bool:
     again once the full answer returned. The answers built from the fleet
     (``/api/cflow2/rail``, ``/api/cflow``) carry this as ``partial``."""
     return boot_status(app)["phase"] != "ready"
+
+
+async def h_daemon_executor(request: web.Request) -> web.Response:
+    """CPU of the two thread pools by job and submitter (claunch-t7d3w).
+
+    ``pools`` is cumulative since the pool was made (``started_at``,
+    ``window_s``); ``last_window`` is what the last loop occupancy log window
+    held. ``?limit=N`` caps the rows per pool (default 50, 0 = all). Reading
+    is a dict copy under each meter's lock plus one ``/proc`` read per pool
+    thread, done off the loop.
+    """
+    try:
+        limit = int(request.query.get("limit", "50"))
+    except ValueError:
+        return json_response({"error": "limit must be an integer"}, status=400)
+    return json_response(
+        await asyncio.to_thread(executor_meter.snapshot, None if limit <= 0 else limit))
 
 
 async def h_daemon_info(request: web.Request) -> web.Response:
