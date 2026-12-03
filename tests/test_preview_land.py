@@ -688,3 +688,187 @@ def test_train_window_line_names_a_worker_with_spaces_as_one_token(monkeypatch, 
     out = capsys.readouterr().out
     assert merge_train.parse_window_lines(out) == [
         {"n": 2, "where": "worker:Win_Box_1", "excluded": 2}]
+
+
+# ---- a person's defer reaches the landing-tree measurement (claunch-az237.8.4) ---------- #
+#
+# D10 the measurement passes the gate ``--then-json`` (its ref and its clean-up run in
+#     the process that measured) and no ``--no-defer``; a bundle or a train, whose tree
+#     is deleted right after, keeps ``--no-defer``
+# D11 a root whose measurement was deferred (exit 75) leaves the worktree to the runner;
+#     every other exit removes it
+# D12 the step ``--then-json`` runs writes the ref only for a green measurement whose
+#     candidate tip and base are still the ones the measurement started from, and removes
+#     the worktree on every path (success, red, cancelled or timed out wait)
+# D13 a worktree whose measurement died (no runner ever started) is removed by the next
+#     preview once its lease is old
+
+
+def _preview_land():
+    sys.path.insert(0, str(ROOT / "tools"))
+    try:
+        import preview_land
+    finally:
+        sys.path.remove(str(ROOT / "tools"))
+    return preview_land
+
+
+def _one(pl, repo, scratch, branch="a", **kw):
+    return pl._preview_one(
+        str(repo), str(scratch), branch, git(repo, "rev-parse", branch),
+        git(repo, "rev-parse", "master"), "master", f"refs/claunch/preview/{branch}",
+        None, None, None, **kw)
+
+
+def _then_runs(pl, monkeypatch, code, before=None):
+    """A gate that exits ``code`` and runs the step it was given, as the real one does."""
+    def measure(wt, base_tip, custom, test_mode=None, only=None, prepared=False, then=None):
+        if before:
+            before()
+        return subprocess.run([*then, "--exit", str(code)]).returncode if then else code
+    monkeypatch.setattr(pl, "_measure", measure)
+
+
+def _no_preview_ref(repo, branch="a"):
+    return subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
+         f"refs/claunch/preview/{branch}"], capture_output=True).returncode != 0
+
+
+def test_the_deferrable_measurement_hands_its_ref_and_cleanup_to_the_gate():
+    pl = _preview_land()
+    seen = []
+    real = subprocess.run
+    pl.subprocess.run = lambda step, *a, **k: (
+        seen.append(step) or subprocess.CompletedProcess(step, 0))
+    try:
+        assert pl._measure("/w", "base", None, then=["finish", "--finish-preview", "{}"]) == 0
+        assert pl._measure("/w", "base", None) == 0
+    finally:
+        pl.subprocess.run = real
+    gates = [step for step in seen if "tools/changed_tests.py" in step]
+    deferrable, plain = gates
+    assert "--no-defer" not in deferrable
+    assert json.loads(deferrable[deferrable.index("--then-json") + 1]) == [
+        "finish", "--finish-preview", "{}"]
+    assert "--no-defer" in plain and "--then-json" not in plain
+
+
+def test_a_deferred_measurement_leaves_its_worktree_to_the_runner(repo, tmp_path, monkeypatch):
+    pl = _preview_land()
+    monkeypatch.setattr(pl, "_measure", lambda *a, **k: pl.DEFER_EXIT)
+    assert _one(pl, repo, tmp_path / "scratch") == 75
+    assert len(worktrees(repo)) == 2          # the checkout and the measured merge
+    assert len(list((tmp_path / "scratch").glob("preview-*.lease"))) == 1
+    assert _no_preview_ref(repo)
+
+
+@pytest.mark.parametrize("code,final,ref", [(0, 0, True), (1, 1, False), (2, 1, False),
+                                            (130, 1, False)])
+def test_the_step_the_gate_runs_cleans_up_on_every_exit(repo, tmp_path, monkeypatch,
+                                                         code, final, ref):
+    """Success, a red run, a wait that timed out (2) and one that was cancelled (130):
+    the worktree is gone and only a green run leaves the ref; the root reports the
+    step's exit, which is what a deferred run's done file carries."""
+    pl = _preview_land()
+    _then_runs(pl, monkeypatch, code)
+    assert _one(pl, repo, tmp_path / "scratch") == final
+    assert len(worktrees(repo)) == 1
+    assert _no_preview_ref(repo) is (not ref)
+    assert list((tmp_path / "scratch").glob("preview-*")) == []
+
+
+@pytest.mark.parametrize("moved", ["a", "master"])
+def test_a_ref_is_not_written_once_the_tip_or_the_base_moved(repo, tmp_path, monkeypatch, moved):
+    pl = _preview_land()
+
+    def move():
+        git(repo, "switch", "-q", moved)
+        commit(repo, "moved.txt", "moved\n", "moved")
+        git(repo, "switch", "-q", "master")
+    _then_runs(pl, monkeypatch, 0, before=move)
+    assert _one(pl, repo, tmp_path / "scratch") == pl.TIPS_MOVED
+    assert _no_preview_ref(repo)
+    assert len(worktrees(repo)) == 1
+
+
+def test_a_gate_that_never_reached_the_step_is_concluded_by_the_root(repo, tmp_path, monkeypatch):
+    """The dependency step failed before the gate started: nobody ran ``--then-json``."""
+    pl = _preview_land()
+    monkeypatch.setattr(pl, "_measure", lambda *a, **k: 1)
+    assert _one(pl, repo, tmp_path / "scratch") == 1
+    assert _no_preview_ref(repo) and len(worktrees(repo)) == 1
+
+
+def test_a_bundle_measures_each_candidate_without_a_deferral(repo, tmp_path, monkeypatch):
+    pl = _preview_land()
+    asked = []
+
+    def one(*args, **kw):
+        asked.append(kw.get("defer"))
+        return 0
+    monkeypatch.setattr(pl, "_measure", lambda *a, **k: 1)
+    monkeypatch.setattr(pl, "_preview_one", one)
+    tips = [(n, git(repo, "rev-parse", n), f"refs/claunch/preview/{n}") for n in ("a", "b")]
+    pl._bundle(str(repo), str(tmp_path / "scratch"), tips, git(repo, "rev-parse", "master"),
+               "master", None, None, {})
+    assert asked == [False, False]
+
+
+def test_stale_worktrees_are_removed_by_the_next_preview(repo, tmp_path):
+    pl = _preview_land()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    old, fresh = scratch / "preview-old", scratch / "preview-fresh"
+    for wt in (old, fresh):
+        git(repo, "worktree", "add", "-q", "--detach", str(wt), "master")
+        pl._lease(str(wt)).write_text("1\n")
+    stale = pl._lease(str(old))
+    os.utime(stale, (1, 1))
+    assert pl._sweep_stale(str(repo), str(scratch)) == [str(old)]
+    assert not old.exists() and not stale.exists()
+    assert fresh.exists() and pl._lease(str(fresh)).exists()
+    assert len(worktrees(repo)) == 2
+
+
+def test_the_finish_command_line_writes_the_ref_a_runner_would(repo, tmp_path, monkeypatch):
+    """The real command line ``--then-json`` names, run as a subprocess the way the gate runs it."""
+    pl = _preview_land()
+    real = subprocess.run
+
+    def measure(wt, base_tip, custom, test_mode=None, only=None, prepared=False, then=None):
+        assert then[1:3] == [str(PREVIEW), "--finish-preview"]
+        return real([*then, "--exit", "0"]).returncode
+    monkeypatch.setattr(pl, "_measure", measure)
+    assert _one(pl, repo, tmp_path / "scratch") == 0
+    head = git(repo, "rev-parse", "refs/claunch/preview/a")
+    assert set(git(repo, "log", "-1", "--format=%P", head).split()) == {
+        git(repo, "rev-parse", "master"), git(repo, "rev-parse", "a")}
+    assert len(worktrees(repo)) == 1
+
+
+def test_the_finish_command_refuses_a_malformed_spec(tmp_path):
+    done = subprocess.run([sys.executable, str(PREVIEW), "--finish-preview", "not json"],
+                          capture_output=True, text=True)
+    assert done.returncode == 2
+
+
+def test_a_deferred_runners_worktree_is_not_swept_while_it_can_still_be_running(repo, tmp_path):
+    """The lease is a time bound, not a pid check: the root that wrote it has exited 75
+    by design, so a dead root pid says nothing. The longest a measurement can take is the
+    window wait (``DEFAULT_WAIT``, 5400 s) plus the gate's own budget; the sweep waits
+    ``STALE_SECONDS`` (6 h), several times that, and a lease just under it is kept."""
+    import time
+
+    from claude_launcher import test_window
+
+    pl = _preview_land()
+    assert pl.STALE_SECONDS >= 3 * test_window.DEFAULT_WAIT
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    wt = scratch / "preview-waiting"
+    git(repo, "worktree", "add", "-q", "--detach", str(wt), "master")
+    pl._lease(str(wt)).write_text("999999\n")     # a pid nobody has
+    os.utime(pl._lease(str(wt)), (time.time() - pl.STALE_SECONDS + 600,) * 2)
+    assert pl._sweep_stale(str(repo), str(scratch)) == []
+    assert wt.exists()

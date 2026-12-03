@@ -160,6 +160,17 @@ OK, MEASURE_FAILED, CANNOT_RUN, CONFLICT = 0, 1, 2, 3
 #: retry of this preview, and because it fires before a worktree exists
 #: (claunch-az237.32). This command's 4 means nothing for ``merge_ready.py``'s.
 BASE_MOVED_CONFLICT = 4
+#: The candidate's tip or the base moved while a measurement ran, so the preview
+#: ref the measurement would have left names a merge nobody asks for any more
+#: (claunch-az237.8.4). No ref is written; the caller measures again.
+TIPS_MOVED = 5
+#: ``test_window.DEFER_EXIT``: a person deferred the measurement and its runner
+#: goes on without the process that started it.
+DEFER_EXIT = 75
+#: A scratch worktree whose lease is older than this belongs to a measurement
+#: that died without cleaning up (its root before the runner started, or a
+#: kill); the next preview removes it.
+STALE_SECONDS = 6 * 3600
 
 
 def _git(repo: str, *args: str) -> subprocess.CompletedProcess:
@@ -188,16 +199,25 @@ DEFAULT_PREPARE = "uv sync --extra test --directory ."
 
 def _measure(wt: str, base_tip: str, custom: Optional[str],
              test_mode: Optional[str] = None, only: Optional[List[str]] = None,
-             prepared: bool = False) -> int:
+             prepared: bool = False, then: Optional[List[str]] = None) -> int:
+    """Run the measurement in ``wt``.
+
+    ``then`` is the argv the gate runs once its measurement ended, in the process
+    that measured it (``changed_tests.py --then-json``): a deferred run's runner
+    outlives the root that exited 75, so only it can leave the preview ref and
+    remove ``wt`` (claunch-az237.8.4). With it the gate may be deferred by a
+    person. Without it (a bundle, a train) the measured tree is deleted by the
+    caller after the run, so a runner would have nothing to measure and the gate
+    is asked not to defer (``--no-defer``).
+    """
     if custom:
         return subprocess.run(custom, shell=True, cwd=wt).returncode
     gate = ["uv", "run", "--directory", wt, "--no-sync", "python", "tools/changed_tests.py",
-            "--repo", wt, "--base", base_tip,
-            # No defer here (claunch-tp3ih.1): the measurement runs in a temporary
-            # worktree that this script deletes afterwards (``_preview_one``'s
-            # finally), so a runner handed the grant would have no tree to measure.
-            # Deferring a landing-tree measurement is claunch-az237.8.4's job.
-            "--no-defer"]
+            "--repo", wt, "--base", base_tip]
+    if then is None:
+        gate.append("--no-defer")
+    else:
+        gate += ["--then-json", json.dumps(then)]
     if test_mode:
         gate += ["--mode", test_mode]
     for module in only or ():
@@ -211,7 +231,9 @@ def _measure(wt: str, base_tip: str, custom: Optional[str],
         steps = steps[1:]
     for step in steps:
         code = subprocess.run(step).returncode
-        if code == GATE_CANNOT_TELL and step is gate and _budget_undecided(wt):
+        # With ``then`` the step has judged the budget itself (``_conclude``).
+        if code == GATE_CANNOT_TELL and step is gate and then is None \
+                and _budget_undecided(wt):
             return 0
         if code != 0:
             return code
@@ -445,11 +467,142 @@ def _snapshot(repo: str) -> Optional[str]:
     return made.stdout.strip() if made.returncode == 0 else None
 
 
+def _remove_worktree(repo: str, wt: str) -> None:
+    _git(repo, "worktree", "remove", "--force", wt)
+    shutil.rmtree(wt, ignore_errors=True)
+    _git(repo, "worktree", "prune")
+
+
+def _lease(wt: str) -> Path:
+    """The file that says a scratch worktree is a live measurement's."""
+    return Path(wt + ".lease")
+
+
+def _marker(wt: str) -> Path:
+    """The file ``_finish`` leaves with the exit it concluded with."""
+    return Path(wt + ".finished")
+
+
+def _sweep_stale(repo: str, scratch: str, now: Optional[float] = None) -> List[str]:
+    """Remove the scratch worktrees whose measurement died (claunch-az237.8.4).
+
+    A deferred measurement's runner cleans up after itself, and a root that did
+    not defer does too. A root that died before the runner started, or a kill of
+    the runner, leaves a worktree nobody removes. Each measurement leaves a lease
+    next to its worktree; one older than ``STALE_SECONDS`` is such a leftover.
+    Returns the worktrees removed.
+    """
+    import time
+
+    removed: List[str] = []
+    cutoff = (time.time() if now is None else now) - STALE_SECONDS
+    try:
+        leases = sorted(Path(scratch).glob("preview-*.lease"))
+    except OSError:
+        return removed
+    for lease in leases:
+        try:
+            if lease.stat().st_mtime > cutoff:
+                continue
+        except OSError:
+            continue
+        wt = str(lease)[:-len(".lease")]
+        _remove_worktree(repo, wt)
+        for extra in (lease, Path(wt + ".finished")):
+            try:
+                extra.unlink()
+            except OSError:
+                pass
+        removed.append(wt)
+    return removed
+
+
+def _conclude(repo: str, wt: str, name: str, tip: str, base_tip: str, base_name: str,
+              ref: Optional[str], head: str, only: Optional[List[str]], code: int) -> int:
+    """What a measurement that ended with ``code`` leaves: the preview ref or none.
+
+    The ref is written only for a green measurement and only while the
+    candidate's tip and the base are still the ones the measurement started from
+    (claunch-az237.8.4): a person may defer the measurement, and the ref is then
+    written long after it began. A ref over a tip nobody asks for any more is a
+    preview ``merge_ready`` would refuse. Returns the exit of the command.
+    """
+    narrowed = f" [narrowed to {len(only)} module(s)]" if only else ""
+    if code == GATE_CANNOT_TELL and _budget_undecided(wt):
+        code = 0
+    if code != 0:
+        print(f"measure failed: exit {code} on the merge of {name} onto "
+              f"{base_name} ({base_tip[:12]}); no preview ref left")
+        return MEASURE_FAILED
+    if ref is None:
+        tree = _git(wt, "rev-parse", "HEAD^{tree}").stdout.strip()
+        print(f"landing tree: {tree} (working tree of {name} + {base_name} "
+              f"{base_tip[:12]}; no preview ref -- there is no tip yet)" + narrowed)
+        return OK
+    moved = [what for what, now, was in (
+        (name, _rev(repo, name), tip), (base_name, _rev(repo, base_name), base_tip))
+        if what != "worktree" and now != was]
+    if moved:
+        print(f"preview not written: {' and '.join(moved)} moved since the measurement "
+              f"started ({name} {tip[:12]}, {base_name} {base_tip[:12]}); no preview ref left")
+        return TIPS_MOVED
+    updated = _git(repo, "update-ref", ref, head)
+    if updated.returncode != 0:
+        print(f"cannot run: update-ref {ref}: {updated.stderr.strip()}", file=sys.stderr)
+        return CANNOT_RUN
+    print(f"preview: {ref} -> {head[:12]} (tip {tip[:12]} + {base_name} {base_tip[:12]})"
+          + narrowed)
+    _say_verdict(wt, _git(wt, "rev-parse", "HEAD^{tree}").stdout.strip())
+    return OK
+
+
+def _finish(spec: dict, code: int) -> int:
+    """``--finish-preview``: the step ``changed_tests.py --then-json`` runs.
+
+    It runs in the process that measured: the root when the run was not
+    deferred, the runner when it was. It leaves the ref (or none), removes the
+    worktree on every path, and records its exit where the root reads it.
+    """
+    wt = spec["wt"]
+    try:
+        final = _conclude(spec["repo"], wt, spec["name"], spec["tip"], spec["base_tip"],
+                          spec["base_name"], spec.get("ref") or None, spec["head"],
+                          spec.get("only") or None, code)
+    except Exception as exc:  # noqa: BLE001 - the worktree is removed whatever happens
+        print(f"cannot run: {exc}", file=sys.stderr)
+        final = CANNOT_RUN
+    finally:
+        _remove_worktree(spec["repo"], wt)
+    try:
+        _marker(wt).write_text(f"{final}\n", encoding="ascii")
+        _lease(wt).unlink()
+    except OSError:
+        pass
+    return final
+
+
+def _finished(wt: str) -> Optional[int]:
+    """The exit ``_finish`` concluded with, or None when it did not run."""
+    try:
+        return int(_marker(wt).read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return None
+
+
 def _preview_one(repo: str, scratch: str, name: str, tip: str, base_tip: str, base_name: str,
                  ref: Optional[str], custom: Optional[str], test_mode: Optional[str],
-                 only: Optional[List[str]]) -> int:
+                 only: Optional[List[str]], defer: bool = True) -> int:
+    """Merge ``tip`` onto ``base_tip`` in a scratch worktree, measure, leave the ref.
+
+    A measurement by the changed-tests gate may be deferred by a person
+    (claunch-az237.8.4): the gate then exits 75 at once, this root leaves the
+    worktree alone, and the gate's runner finishes the run -- its ref, its
+    clean-up, its exit in the done file -- through ``--then-json``.
+    """
     Path(scratch).mkdir(parents=True, exist_ok=True)
+    _sweep_stale(repo, scratch)
     wt = tempfile.mkdtemp(prefix="preview-", dir=scratch)
+    deferred = False
     try:
         added = _git(repo, "worktree", "add", "--detach", wt, base_tip)
         if added.returncode != 0:
@@ -462,29 +615,36 @@ def _preview_one(repo: str, scratch: str, name: str, tip: str, base_tip: str, ba
             print(f"conflict: {name} does not merge onto {base_name} ({base_tip[:12]})")
             return CONFLICT
         head = _git(wt, "rev-parse", "HEAD").stdout.strip()
+        if defer and not custom:
+            spec = {"repo": repo, "wt": wt, "name": name, "tip": tip, "base_tip": base_tip,
+                    "base_name": base_name, "ref": ref or "", "head": head, "only": only or []}
+            try:
+                _lease(wt).write_text(f"{os.getpid()}\n", encoding="ascii")
+            except OSError:
+                pass
+            then = [sys.executable, str(Path(__file__).resolve()),
+                    "--finish-preview", json.dumps(spec)]
+            code = _measure(wt, base_tip, None, test_mode, only, then=then)
+            if code == DEFER_EXIT:
+                deferred = True
+                print(f"preview deferred: the measurement of {name} goes on without this "
+                      f"command; its runner leaves the preview ref (or none) and removes {wt}")
+                return DEFER_EXIT
+            done = _finished(wt)
+            if done is not None:
+                return done
+            # The gate never reached --then (the dependency step failed): conclude here.
+            return _conclude(repo, wt, name, tip, base_tip, base_name, ref, head, only, code)
         code = _measure(wt, base_tip, custom, test_mode, only)
-        if code != 0:
-            print(f"measure failed: exit {code} on the merge of {name} onto "
-                  f"{base_name} ({base_tip[:12]}); no preview ref left")
-            return MEASURE_FAILED
-        if ref is None:
-            tree = _git(wt, "rev-parse", "HEAD^{tree}").stdout.strip()
-            print(f"landing tree: {tree} (working tree of {name} + {base_name} "
-                  f"{base_tip[:12]}; no preview ref -- there is no tip yet)"
-                  + (f" [narrowed to {len(only)} module(s)]" if only else ""))
-            return OK
-        updated = _git(repo, "update-ref", ref, head)
-        if updated.returncode != 0:
-            print(f"cannot run: update-ref {ref}: {updated.stderr.strip()}", file=sys.stderr)
-            return CANNOT_RUN
-        print(f"preview: {ref} -> {head[:12]} (tip {tip[:12]} + {base_name} {base_tip[:12]})"
-              + (f" [narrowed to {len(only)} module(s)]" if only else ""))
-        _say_verdict(wt, _git(wt, "rev-parse", "HEAD^{tree}").stdout.strip())
-        return OK
+        return _conclude(repo, wt, name, tip, base_tip, base_name, ref, head, only, code)
     finally:
-        _git(repo, "worktree", "remove", "--force", wt)
-        shutil.rmtree(wt, ignore_errors=True)
-        _git(repo, "worktree", "prune")
+        if not deferred:
+            _remove_worktree(repo, wt)
+            for extra in (_lease(wt), _marker(wt)):
+                try:
+                    extra.unlink()
+                except OSError:
+                    pass
 
 
 def _bundle(repo: str, scratch: str, cands: List[tuple], base_tip: str, base_name: str,
@@ -535,8 +695,10 @@ def _bundle(repo: str, scratch: str, cands: List[tuple], base_tip: str, base_nam
         shutil.rmtree(wt, ignore_errors=True)
         _git(repo, "worktree", "prune")
     for name, tip, ref in merged:
+        # One by one inside a bundle that already ran: a deferred candidate would
+        # leave the rest of the bundle unmeasured behind an exit 75.
         one = _preview_one(repo, scratch, name, tip, base_tip, base_name, ref, custom,
-                           test_mode, only_by.get(name))
+                           test_mode, only_by.get(name), defer=False)
         code = max(code, one) if one != OK else code
     return code
 
@@ -712,7 +874,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="the shell command --prepare runs in the train worktree instead of "
                          "the default measurement's dependency step; a checkout that replaces "
                          "the measurement with --measure-cmd needs this")
+    ap.add_argument("--finish-preview", default=None, metavar="JSON", help=argparse.SUPPRESS)
+    ap.add_argument("--exit", dest="measured_exit", type=int, default=0, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
+    if args.finish_preview:
+        # What changed_tests.py --then-json runs after a measurement (``_finish``).
+        try:
+            spec = json.loads(args.finish_preview)
+            spec["wt"], spec["repo"]  # noqa: B018 - the keys _finish reads
+        except (ValueError, KeyError, TypeError):
+            print("cannot run: --finish-preview wants the JSON preview_land hands it",
+                  file=sys.stderr)
+            return CANNOT_RUN
+        return _finish(spec, args.measured_exit)
     if (args.prepare or args.prepare_cmd) and not args.train:
         print("cannot run: --prepare and --prepare-cmd build the train's worktree; give "
               "--train", file=sys.stderr)

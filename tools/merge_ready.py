@@ -66,8 +66,13 @@ carry weight (``claunch-873ys``). Without ``--repo <tmp>``,
 session's own receipt and reads as a green re-measure of the preview. With
 ``--repo`` but no ``uv sync``, ``<tmp>`` has no environment of its own and
 the gate refuses rather than run another checkout's pytest (``claunch-7sj``).
-``--no-defer`` keeps window defer off: ``<tmp>`` is deleted after the run, so a
-runner would have no tree to run in (the same reason ``preview_land`` passes it).
+``--no-defer`` keeps window defer off for this hand-run form: ``<tmp>`` is
+deleted by hand after the run, so a runner that outlived the root would have no
+tree to run in. The command that can be deferred is ``tools/preview_land.py
+--branch <branch> --base <target>`` (claunch-az237.8.4): it does these steps
+itself and hands the ref and the removal of its worktree to the gate's own
+runner (``changed_tests.py --then-json``), which is why the re-measure the
+verdict hint spells out is that command and not the five lines above.
 
 Given that measurement, this asks one question of the ref it leaves behind: are its two parents exactly this tip and the
 target's tip? If they are, the numbers were taken on the pair being judged
@@ -2079,18 +2084,21 @@ def _narrow_recipe(branch: str, target: str, modules: List[str]) -> str:
 
 
 def _recipe(branch: str, target: str, ref: str) -> str:
-    """The cheaper remedy, spelled out where the verdict is read."""
+    """The cheaper remedy, spelled out where the verdict is read.
+
+    One command (``tools/preview_land.py``): it merges in a scratch worktree,
+    measures that tree with ``--repo`` and a ``uv sync`` of its own (the details
+    claunch-873ys and claunch-7sj are about), leaves ``ref`` on a green run and
+    removes the worktree. A person may defer the measurement from the header
+    bar: its runner then finishes all of that (claunch-az237.8.4).
+    """
     return (
         "  re-measure on the merge that will actually happen (the branch does "
         "not move):\n"
-        f"    git worktree add --detach <tmp> {target}\n"
-        f"    git -C <tmp> merge --no-ff {branch}\n"
-        "    uv sync --extra test --directory <tmp>\n"
-        "    uv run --directory <tmp> --no-sync python tools/changed_tests.py "
-        f"--repo <tmp> --base {target} --no-defer\n"
-        "    (report the numbers; --repo <tmp> is what makes them the "
-        "preview's -- without it the session's own tree is measured)\n"
-        f"    git update-ref {ref} $(git -C <tmp> rev-parse HEAD)\n"
+        f"    uv run --no-sync python tools/preview_land.py --branch {branch} "
+        f"--base {target}\n"
+        f"    (it leaves {ref} on a green run and removes its scratch worktree; "
+        "report the numbers it prints)\n"
         f"  or rebase: git rebase {target}"
     )
 
