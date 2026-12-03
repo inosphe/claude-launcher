@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -1747,8 +1748,8 @@ def open_with(session, block: str, *, before=None) -> None:
     # confirmed, and a resume of a session it never reached hands it over
     # then (deliver_owed_opening, claunch-5e0uv).
     session_opening.mark_owed(session.sdef.name)
-    # ``before`` is passed only when there is one, so an opening without
-    # images makes exactly the calls it made before the step existed.
+    # The delivery loop always runs a pre-paste step of its own (it notes
+    # the attempt, _noting_attempt); ``before`` is chained after it.
     kw = {"before": before} if before is not None else {}
     plan = (
         mcp_ready.plan_for(session.sdef)
@@ -1871,27 +1872,58 @@ async def _deliver_unless_seen(session, found: dict) -> None:
     _hand_over_owed(session, found)
 
 
-#: How much of an opening's first line is looked for in the conversation.
-#: The paste is stamped in front (``delivery_stamp``) and may be shown
-#: folded, so the first line is the part that reads the same.
+#: How much of the second probe line is looked for in the conversation.
 OPENING_PROBE_CHARS = 200
+
+#: The shortest single line taken as a probe on its own. Shorter lines
+#: (``ok``, a list marker, a date) recur in unrelated messages.
+OPENING_PROBE_MIN_CHARS = 20
+
+
+def _probe(text: str) -> str:
+    """A regular expression that finds this opening and not another message.
+
+    Every block the daemon types shares its framing: ``---`` rules around a
+    ``# claunch ...`` heading and header lines, and the prompt packs an
+    opening starts with are the same text in every session of a workspace.
+    A probe on that framing finds any of those messages (claunch-5e0uv.1
+    review). The opening's own words follow the last ``---`` rule, so the
+    probe is the first two content lines after it, as written; one line
+    alone only when it is long enough to stand for the opening. '' when
+    nothing there tells it apart."""
+    lines = text.splitlines()
+    rules = [i for i, ln in enumerate(lines) if ln.strip() == "---"]
+    tail = lines[rules[-1] + 1:] if rules else lines
+    content = [
+        ln.strip() for ln in tail
+        if ln.strip()
+        and any(ch.isalnum() for ch in ln)
+        and not ln.strip().startswith(("#", "[claunch"))
+    ]
+    if not content:
+        return ""
+    if len(content) == 1 or len(content[0]) >= OPENING_PROBE_CHARS:
+        first = content[0][:OPENING_PROBE_CHARS]
+        return re.escape(first) if len(first) >= OPENING_PROBE_MIN_CHARS else ""
+    return (re.escape(content[0]) + r"\s+"
+            + re.escape(content[1][:OPENING_PROBE_CHARS]))
 
 
 def opening_in_conversation(sdef, text: str) -> Optional[bool]:
     """Whether ``text`` was said to the agent in ``sdef``'s conversation.
 
-    True when its first non-blank line is in a user message, False when the
-    conversation is readable and holds no such message, None when there is
-    no conversation to read (the harness keeps none, or it is not found).
+    True when a user message holds its probe (:func:`_probe`), False when
+    the conversation is readable and none does, None when there is nothing
+    to tell by: no conversation to read (the harness keeps none, or it is
+    not found), or nothing in the opening that tells it apart.
     """
     from . import transcript_view
 
-    probe = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
-    probe = probe[:OPENING_PROBE_CHARS]
+    probe = _probe(text)
     if not probe:
         return None
     hits = transcript_view.search(
-        sdef.name, sdef, query=probe, ignore_case=False, limit=1,
+        sdef.name, sdef, query=probe, regex=True, ignore_case=False, limit=1,
         roles=("user",), prose_only=True,
     )
     if hits.get("source") is None:

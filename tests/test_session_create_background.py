@@ -791,7 +791,9 @@ def test_an_opening_cut_off_mid_paste_that_reached_the_conversation_is_not_typed
 
     async def scenario(client, app, mgr, mm):
         await _create_cut_mid_paste(client, app, mgr, "x19", monkeypatch, tmp_path)
-        convo = _conversation(tmp_path / "x19.jsonl", "opening of x19")
+        typed = session_opening.owed("x19")["text"]
+        convo = _conversation(tmp_path / "x19.jsonl",
+                              "[claunch delivered 2026-12-03 09:00:00 +0900]\n" + typed)
         monkeypatch.setattr(transcript_view, "_source_of",
                             lambda sdef, deep=True: convo)
         back = await _resumed(mgr, "x19")
@@ -825,6 +827,63 @@ def test_an_opening_cut_off_mid_paste_missing_from_the_conversation_is_typed_onc
         assert screen.count("echo:opening of x20") == 1, screen
 
     _serving(scenario, tmp_path)
+
+
+def test_a_cut_off_opening_framed_like_other_blocks_is_typed_again_when_only_they_are_in_the_conversation(
+        home, tmp_path, monkeypatch):
+    """Review of claunch-5e0uv.1. An opening opens with the same ``---``
+    framing as every other block the daemon types (packs, a mesh briefing);
+    a conversation holding only another such block does not hold the
+    opening, so the resume types it, once."""
+    from claude_launcher.daemon import transcript_view
+
+    task = "---\n# claunch mesh: join briefing\n---\n\nopening of x25"
+
+    async def scenario(client, app, mgr, mm):
+        gate = _held_launch(mgr, monkeypatch)
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x25", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "task": task,
+        })
+        assert resp.status == 201, await resp.text()
+        for _ in range(100):
+            if mgr.get("x25") is not None:
+                break
+            await asyncio.sleep(0.05)
+        cut = _cut_after_the_paste(mgr, "x25", monkeypatch)
+        gate.set()
+        await settle_creates(app)
+        ended = await _until_exited(mgr, "x25")
+        assert cut["done"] and ended.paused_at
+        assert session_opening.owed("x25")["attempted"] is True
+        convo = _conversation(
+            tmp_path / "x25.jsonl",
+            "---\n# claunch mesh: join briefing\n---\nsomething else entirely")
+        monkeypatch.setattr(transcript_view, "_source_of",
+                            lambda sdef, deep=True: convo)
+        back = await _resumed(mgr, "x25")
+        assert await _screen(back, "echo:opening of x25"), \
+            "a conversation holding only another framed block hid the opening"
+        await asyncio.sleep(1.5)
+        screen = await _screen(back, "echo:opening of x25")
+        assert screen.count("echo:opening of x25") == 1, screen
+
+    _serving(scenario, tmp_path)
+
+
+def test_the_probe_reads_the_openings_own_words_after_its_framing():
+    """The probe skips the framing and packs an opening shares with other
+    blocks, and gives up rather than match on a short line alone."""
+    import re as _re
+
+    pack = ("---\n# claunch prompt pack: common -- shipped with claunch\n"
+            "text id: abc\n---\nthe same pack body every session gets\n")
+    opening = pack + "---\n\ndo the thing for x26\n\nissue: claunch-x26 -- yours\n"
+    probe = onboard._probe(opening)
+    assert _re.search(probe, "[claunch delivered]\n" + opening)
+    assert not _re.search(probe, pack + "---\n\nsomething else\n")
+    assert onboard._probe("---\n# claunch x\n---\nshort") == ""
+    assert onboard._probe("---\n---\n") == ""
 
 
 def test_an_opening_cut_off_mid_paste_with_no_conversation_to_read_is_typed_once(
