@@ -268,6 +268,9 @@ class DaemonBackend(Backend):
                          {"session": session, "role": role})
 
     def spawn(self, parent, body):
+        # The import connects and joins the members it creates next, so each
+        # create answers once its session is arranged (claunch-6qhv4).
+        body = {**body, "wait": True}
         if parent is None:
             out = self.client.post("/api/sessions", body)
             return str(out.get("name") or (out.get("session") or {}).get("name"))

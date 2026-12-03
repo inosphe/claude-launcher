@@ -420,6 +420,22 @@ def disk_sync_off(request, monkeypatch):
 
 
 @pytest.fixture
+def create_waits(monkeypatch):
+    """Every create and spawn the test makes answers with its arranged report
+    (``"wait": true``), as before claunch-6qhv4.
+
+    For the modules whose tests read what a create arranged -- the mesh it
+    joined, the run it started, the issue it linked, the opening on the
+    command line -- off the create's own answer, or a refusal that came back
+    as a 400. The answer a create gives by default, before any of that is
+    arranged, is tests/test_session_create_background.py's.
+    """
+    from claude_launcher.daemon import api
+
+    monkeypatch.setattr(api, "_create_waits", lambda body: body.pop("wait", True) is not False)
+
+
+@pytest.fixture
 def loop_io_guard():
     """The ``forbid_loop_io`` context manager (tests/_loop_io_guard.py, claunch-0ephi.7).
 

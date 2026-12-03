@@ -21,6 +21,9 @@ from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.manager import SessionManager
 from claude_launcher.daemon.mesh import MeshManager
 
+# These tests read what a create arranged off its own answer (claunch-6qhv4).
+pytestmark = pytest.mark.usefixtures("create_waits")
+
 
 BEARER = {"Authorization": "Bearer sekrit"}
 CHILD = (

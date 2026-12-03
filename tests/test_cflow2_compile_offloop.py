@@ -93,6 +93,7 @@ def _create(proj, body):
     return asyncio.run(run())
 
 
+@pytest.mark.usefixtures("create_waits")  # reads the arranged answer (claunch-6qhv4)
 def test_a_v2_session_start_compiles_nothing_on_the_loop(proj, compiles):
     status, doc = _create(proj, {"task": "go", "workflow": "flow",
                                  "workflow_version": 2})

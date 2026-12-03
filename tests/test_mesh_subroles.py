@@ -429,6 +429,7 @@ def test_role_filter_allows_any_reads_the_whole_set():
 # --------------------------------------------------------------------------- #
 # E. spawn / onboarding
 # --------------------------------------------------------------------------- #
+@pytest.mark.usefixtures("create_waits")  # reads the arranged answer (claunch-6qhv4)
 def test_a_spawn_seats_the_child_with_its_subroles(home, tmp_path):
     _register_py_harness()
 

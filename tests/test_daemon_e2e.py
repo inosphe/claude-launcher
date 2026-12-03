@@ -19,6 +19,7 @@ import pytest
 from claude_launcher import credentials, lineage, profile, store
 from claude_launcher.daemon import codex_sessions, db, manager as manager_mod, paths
 from claude_launcher.daemon.api import build_app
+from claude_launcher.daemon.api import settle_creates as api_settle_creates
 from claude_launcher.daemon.harness import SessionDef
 from claude_launcher.daemon.manager import ManagerError, SessionManager
 from claude_launcher.daemon.session import SessionGone
@@ -2549,6 +2550,8 @@ def test_api_roles_offers_the_packaged_preview_and_roles_are_harness_neutral(
                 headers=bearer,
             )
             assert resp.status == 201, await resp.text()
+            # The join happens after the answer (claunch-6qhv4).
+            await api_settle_creates(app)
             assert mgr.get("roled").sdef.role is None
             assert app["mesh"].member_for_session(
                 app["mesh"].get("team"), "roled"

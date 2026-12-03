@@ -30,7 +30,7 @@ import time
 
 from claude_launcher import lineage, profile, prompt_packs, store
 from claude_launcher.daemon import session_opening
-from claude_launcher.daemon.api import build_app
+from claude_launcher.daemon.api import build_app, settle_creates
 from claude_launcher.daemon.harness import SessionDef
 from claude_launcher.daemon.manager import SessionManager
 from claude_launcher.daemon.mesh import MeshManager
@@ -245,6 +245,8 @@ def test_the_routes_read_and_re_inject_the_recorded_opening(home, tmp_path):
                       "prompt_packs": [], "task": "do the thing"},
             )
             assert resp.status == 201, await resp.text()
+            # The opening is composed after the answer (claunch-6qhv4).
+            await settle_creates(app)
 
             # The create path recorded what it was about to hand over.
             found = session_opening.read("root")

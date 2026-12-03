@@ -1123,6 +1123,10 @@ def build_app(
     app["ws_sync_locks"] = {}
     # The create's worktree-and-name step (claunch-0ephi.2); see _create_session_held.
     app["session_stage_lock"] = asyncio.Lock()
+    # The creates still arranging after their answer (claunch-6qhv4), held so
+    # a task is not collected mid-way and so shutdown can let them finish.
+    app["create_tasks"] = set()
+    app.on_shutdown.append(_settle_create_tasks)
     app["goto_gate"] = goto_gate.GotoGate(
         app,
         manager=manager,
@@ -17085,6 +17089,8 @@ async def _create_session_held(request: web.Request, body: dict,
     a worktree is cut; it is released once the session is staged, or by the
     caller on any return before that."""
     manager: SessionManager = request.app["manager"]
+    timer = _CreateTimer(str(body.get("name") or "?"))
+    background = not _create_waits(body)
     # The project is settled first: it is checked against the registry (a
     # session filed under an unknown name is reachable from no listing), and
     # its default workspace is what a request naming no directory starts
@@ -17231,9 +17237,12 @@ async def _create_session_held(request: web.Request, body: dict,
         return 409 if "already exists" in str(exc) else 400, {"error": str(exc)}
     # The name is reserved now: the next create may settle its own.
     await held.aclose()
+    timer.name = session.sdef.name
+    timer.mark("stage")
     try:
         result = await _onboard_and_launch(request, session, body,
-                                           memory_override=memory_override)
+                                           memory_override=memory_override,
+                                           background=background, timer=timer)
     except MemoryRefused as exc:
         # A top-level create the guard refused is a request's to carry only
         # when the spawn gate is the one creating it; a person's own form
@@ -17249,6 +17258,16 @@ async def _create_session_held(request: web.Request, body: dict,
 
 
 async def h_sessions_check(request: web.Request) -> web.Response:
+    """:func:`_sessions_check`, timed: the form asks here before every create,
+    so its time is part of what a person waits for (claunch-6qhv4)."""
+    started = time.monotonic()
+    try:
+        return await _sessions_check(request)
+    finally:
+        log.info("session-check profile: total=%.3fs", time.monotonic() - started)
+
+
+async def _sessions_check(request: web.Request) -> web.Response:
     """What a create would be told about itself, with nothing created.
 
     The first step of a two-step create (claunch-lrdva): the form (and an
@@ -17521,21 +17540,114 @@ def _plan_primary_role(roleset, plan, name: str) -> str:
         return plan.role or ""
 
 
+#: How long shutdown lets the creates still arranging after their answer
+#: finish before it cancels them.
+CREATE_TASKS_SETTLE = 10.0
+#: How long shutdown then waits for the cancelled ones to file themselves.
+CREATE_TASKS_CANCEL_SETTLE = 5.0
+
+
+async def _settle_create_tasks(app) -> None:
+    tasks = [t for t in app.get("create_tasks") or () if not t.done()]
+    if not tasks:
+        return
+    done, pending = await asyncio.wait(tasks, timeout=CREATE_TASKS_SETTLE)
+    for task in pending:
+        task.cancel()
+    if pending:
+        # A cancelled create files its session as failed and undoes its
+        # arrangement (_onboard_background); that runs before shutdown goes on.
+        await asyncio.wait(pending, timeout=CREATE_TASKS_CANCEL_SETTLE)
+
+
+async def settle_creates(app) -> None:
+    """Wait for every create still arranging after its answer -- what a
+    caller that reads the arranged session (a test, a script) waits on."""
+    while True:
+        tasks = [t for t in app.get("create_tasks") or () if not t.done()]
+        if not tasks:
+            return
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _create_waits(body: dict) -> bool:
+    """Whether a create or spawn asked to be answered only once its session
+    is arranged and started (``"wait": true``), with the whole report --
+    for a caller whose next step needs the arranged session, such as a spec
+    import that connects the members it just created. Taken off the body.
+    Every other create answers once its request is checked (claunch-6qhv4)."""
+    return body.pop("wait", False) is True
+
+
+class _Onboarding:
+    """What :func:`_onboard_check` settled about a create, for the rest of it."""
+
+    __slots__ = ("plan", "selected", "image_ids", "file_ids", "context_items",
+                 "initial_thread", "created_hook", "declined_at_creation",
+                 "packs_required", "report", "opening", "linked", "files",
+                 "images", "thread", "parent_thread", "timer")
+
+    def __init__(self, timer):
+        self.timer = timer
+        self.report: dict = {}
+        self.opening = ""
+        self.linked = None
+        self.files: list = []
+        self.images: list = []
+        self.thread = None
+        self.parent_thread = None
+
+
+class _CreateTimer:
+    """Seconds per phase of one create, logged as one line per half
+    (claunch-6qhv4): ``session-create profile`` beside the sessions-list
+    profile, so a slow create says where its time went."""
+
+    def __init__(self, name: str):
+        self.name = name
+        self.started = self.last = time.monotonic()
+        self.parts: list = []
+
+    def mark(self, label: str) -> None:
+        now = time.monotonic()
+        self.parts.append((label, now - self.last))
+        self.last = now
+
+    def log(self, half: str) -> None:
+        total = time.monotonic() - self.started
+        log.info("session-create profile name=%s half=%s: total=%.3fs %s",
+                 self.name, half, total,
+                 " ".join(f"{k}={v:.3f}s" for k, v in self.parts))
+
+
 async def _onboard_and_launch(
     request: web.Request, session, body: dict, *, parent: Optional[str] = None,
-    memory_override: bool = False,
+    memory_override: bool = False, background: bool = False,
+    timer: Optional[_CreateTimer] = None,
 ) -> dict:
     """Arrange a staged session, then start it — the shared second half of
     create and spawn.
 
-    The order is the point. Everything checkable is checked before the harness
-    exists, so a mistyped mesh costs nothing; the join and the run then happen
-    while the session is registered but not running, which is what lets their
-    composed opening message go in as an argument rather than be typed into a
-    terminal that may not be reading yet. Anything arranged is undone if the
-    harness then fails to start, because the name goes straight back into
-    circulation and a leftover membership would be inherited by whoever takes
-    it next.
+    Everything checkable is checked before anything is arranged, so a
+    mistyped mesh costs nothing and is a 400 with no session left behind
+    (:func:`_onboard_check`).
+
+    ``background`` is what the create and spawn routes ask for
+    (claunch-6qhv4): the caller is answered as soon as the request is
+    checked, and the issue link, the mesh join, the run and the opening are
+    arranged while the program comes up (:func:`_onboard_background`). The
+    opening is then typed in rather than put on the command line, and the
+    deliveries that would otherwise reach the agent first wait for it
+    (``session.hold_for_opening``). A failure after the answer files the
+    session as failed with its reason and tells the parent, instead of
+    discarding a session its caller was already told exists.
+
+    Without it (the internal callers that read what was arranged -- a
+    handoff, an agent start, a review spawn) the whole of it happens before
+    the return, in the old order: arranged first, so the composed opening
+    goes in as an argument, and undone if the harness then fails to start,
+    because the name goes straight back into circulation and a leftover
+    membership would be inherited by whoever takes it next.
 
     A child's mesh is settled first of all, before the request is validated:
     naming no mesh means *the parent's*, and preflight has to see the mesh
@@ -17544,14 +17656,73 @@ async def _onboard_and_launch(
     """
     manager: SessionManager = request.app["manager"]
     name, cwd = session.sdef.name, session.sdef.cwd
+    timer = timer or _CreateTimer(name)
+    ob = await _onboard_check(request, session, body, parent=parent, timer=timer)
+    if background:
+        try:
+            # Under memory pressure the answer is still the guard's refusal,
+            # given now: a session the caller was told exists and that then
+            # never starts is the thing this split must not produce.
+            manager._admit_launch(session, False, memory_override)
+        except MemoryRefused:
+            manager.discard(name)
+            raise
+        task = asyncio.ensure_future(_onboard_background(
+            request, session, body, ob, parent=parent,
+            memory_override=memory_override))
+        # The background task is now the one that launches or files this
+        # session, not the request that staged it and is about to answer:
+        # a kill in the seconds before the program is up must not read the
+        # record as one nobody will launch (session.unlaunched, claunch-l4vl0)
+        # and retire it while the launch goes on to start a program for it.
+        session.staged_by = task
+        tasks = request.app.get("create_tasks")
+        if tasks is not None:
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+        timer.mark("answer")
+        timer.log("answer")
+        return {"launch": {"state": "pending",
+                           "note": "the session is starting: the issue link, mesh "
+                                   "join and run are arranged in the background; a "
+                                   "failure files the session as failed and is "
+                                   "reported to its parent"}}
+    try:
+        await _onboard_compose(request, session, body, ob, parent=parent)
+        timer.mark("launch.compose")
+        # An opening with images is typed in, never put on the command line:
+        # the images go into the composer first and the text is submitted
+        # with them (_opening_image_step), and a command-line prompt would be
+        # submitted on its own before any image could join it.
+        await manager.launch_async(session, opening="" if ob.images else ob.opening,
+                                   memory_override=memory_override)
+        timer.mark("launch.process")
+    except Exception:
+        await _onboard_undo(request, ob, name=name, cwd=cwd)
+        manager.discard(name)
+        raise
+    report = await _onboard_after_launch(request, session, ob)
+    timer.mark("launch.after")
+    timer.log("sync")
+    return report
+
+
+async def _onboard_check(request, session, body: dict, *, parent: Optional[str],
+                         timer: _CreateTimer) -> _Onboarding:
+    """The checks a create answers with: everything a request can get wrong
+    is refused here, with the staged session discarded, before anything is
+    arranged or started."""
+    manager: SessionManager = request.app["manager"]
+    name, cwd = session.sdef.name, session.sdef.cwd
+    ob = _Onboarding(timer)
     try:
         try:
-            selected = score_goal.enabled(body.get(
+            ob.selected = score_goal.enabled(body.get(
                 "score_goal", store.daemon_config().get("score_goal_default", False)
             ))
         except ValueError as exc:
             raise onboard.OnboardError(str(exc)) from None
-        session.sdef = replace(session.sdef, score_goal=selected)
+        session.sdef = replace(session.sdef, score_goal=ob.selected)
         # The operator's note, written in the form that starts the session
         # (claunch-zy9yk): the same field and limit as the note endpoint
         # (manager.set_note), set here so create and spawn both carry it.
@@ -17570,25 +17741,26 @@ async def _onboard_and_launch(
             beads_mod.check_request(body)
         except beads_mod.BoardRequestError as exc:
             raise onboard.OnboardError(str(exc)) from None
-        image_ids = _opening_image_ids(body, session.sdef.harness)
-        file_ids = _opening_file_ids(body)
-        context_items = _opening_contexts(body)
+        ob.image_ids = _opening_image_ids(body, session.sdef.harness)
+        ob.file_ids = _opening_file_ids(body)
+        ob.context_items = _opening_contexts(body)
         # The thread this session starts in (claunch-m21yg), checked here with
         # everything else a request can get wrong: a guest that does not exist
         # is a refused request, not a session that comes up with a thread
         # missing the person it was meant to talk to.
-        initial_thread = _initial_thread(body, name, manager)
-        created_hook = await asyncio.to_thread(_checked_on_created, request, body, name)
+        ob.initial_thread = _initial_thread(body, name, manager)
+        ob.created_hook = await asyncio.to_thread(_checked_on_created, request, body, name)
         # The operator's explicit "no workflow" on a session they create
         # (claunch-val3l.1): the CLI's --no-workflow, the form's cleared
         # role default. Taken out before preflight, which reads '-' as a
         # workflow name, and recorded on the session below. A spawn's '-'
         # keeps its own meaning (decline the parent's pair, inherit_workflow).
-        declined_at_creation = (
+        ob.declined_at_creation = (
             not parent and body.get("workflow") == onboard.NO_WORKFLOW
         )
-        if declined_at_creation:
+        if ob.declined_at_creation:
             body.pop("workflow")
+        timer.mark("check.request")
         # The v2 layers compiled off the loop (claunch-cb65c.1): what follows
         # reads them synchronously, and a cold cache (a new cwd, a daemon
         # just started) cost seconds of compile on the loop.
@@ -17613,6 +17785,7 @@ async def _onboard_and_launch(
                 cflow2_web.warm, cwd, str(body.get("workflow") or "").strip(),
                 body.get("workflow_version"), (parent_cwd,),
             )
+        timer.mark("check.warm")
         plan = onboard.preflight(
             body,
             mesh_mgr=_mesh_mgr(request),
@@ -17623,13 +17796,14 @@ async def _onboard_and_launch(
             parent_cwd=manager.get(parent).sdef.cwd if parent else "",
             profile=session.sdef.profile or "",
         )
+        timer.mark("check.preflight")
         # Checked before anything is arranged, like the board answer above: a
         # pack, ticked or role-required, that exists neither where the session
         # will run nor in claunch is a refused request, never a session that
         # started without guidance it was promised. One the workspace has not
         # installed goes in as claunch's copy (prompt_packs.pack_copy).
         try:
-            packs, packs_required = await asyncio.to_thread(
+            packs, ob.packs_required = await asyncio.to_thread(
                 _session_prompt_packs, body,
                 _session_prompt_roles(request, plan, name=name), cwd=cwd,
             )
@@ -17648,10 +17822,25 @@ async def _onboard_and_launch(
                 beads_mod.adopt_input_issue(body, plan.cflow_inputs)
             except beads_mod.BoardRequestError as exc:
                 raise onboard.OnboardError(str(exc)) from None
+        timer.mark("check.packs")
     except Exception:
         manager.discard(name)
         raise
     manager.assign_identity(session, plan.identity)
+    ob.plan = plan
+    return ob
+
+
+async def _onboard_compose(request, session, body: dict, ob: _Onboarding, *,
+                           parent: Optional[str]) -> None:
+    """Link the issue, join the meshes, start the run and compose the opening
+    (into ``ob``). Raises on what fails; what it arranged before failing is in
+    ``ob`` for :func:`_onboard_undo`."""
+    manager: SessionManager = request.app["manager"]
+    name, cwd = session.sdef.name, session.sdef.cwd
+    timer = ob.timer
+    plan = ob.plan
+    report = ob.report
 
     # Where this session's landing request would go, read with the same Router
     # the push uses (claunch-lrdva). Reported, never a refusal: the caller and
@@ -17676,6 +17865,7 @@ async def _onboard_and_launch(
         message = onboard.precheck_message(precheck, name)
         if message:
             precheck["message"] = message
+    timer.mark("launch.precheck")
 
     # The board link, settled before the opening is composed so the agent's
     # first message names the issue it will be working — the record the
@@ -17689,7 +17879,9 @@ async def _onboard_and_launch(
     # issue, a v2 input folded in above). An `issue: <id>` read out of the
     # task or context is not refused: prose like "Known issue: flaky tests"
     # matches the same pattern (s88 P1). A board that cannot be read is
-    # still no reason to refuse; that is reported in `unsettled` below.
+    # still no reason to refuse; that is reported in `unsettled` below. In a
+    # background create the refusal comes after the answer, so it files the
+    # session as failed with that reason (_onboard_background).
     #
     # A workflow with no terminal for the board (gds-job-v2, the one-shot
     # analysis session an application starts) answers the board question the
@@ -17705,15 +17897,9 @@ async def _onboard_and_launch(
             session, body=body, parent=parent, manager=manager, unsettled=unsettled
         )
     except beads_mod.IssueNotOnBoard as exc:
-        manager.discard(name)
         raise onboard.OnboardError(str(exc)) from None
-    except Exception:
-        # Anything else the link raises (claunch-iwx08's loop-bound lock) is
-        # a failed create like the others around it: discarded, or the
-        # staged record outlives the 500 with no program (claunch-l4vl0.1).
-        manager.discard(name)
-        raise
-    report: dict = {}
+    ob.linked = linked
+    timer.mark("launch.beads")
     if linked:
         beads_mod.link_issue(session, linked["issue"])
         report["beads"] = {k: v for k, v in linked.items() if k != "issue_row"}
@@ -17810,7 +17996,7 @@ async def _onboard_and_launch(
         note = ""
         # A '-' with nothing to refuse (the form judged another directory's
         # list, or the override picks none) records nothing.
-        if declined_at_creation and offered:
+        if ob.declined_at_creation and offered:
             session.sdef = replace(session.sdef, cflow_declined={
                 "workflow": offered,
                 "reason": "declined by the operator at creation",
@@ -17839,17 +18025,14 @@ async def _onboard_and_launch(
             and "issue" in plan.cflow_inputs):
         plan = replace(plan, cflow_inputs={
             **plan.cflow_inputs, "issue": linked["issue"] if linked else ""})
+    ob.plan = plan
 
     opening = ""
     if plan.wanted:
-        try:
-            arranged, opening = await onboard.arrange(
-                plan, name=name, cwd=cwd, mesh_mgr=_mesh_mgr(request),
-                manager=manager,
-            )
-        except Exception:
-            manager.discard(name)
-            raise
+        arranged, opening = await onboard.arrange(
+            plan, name=name, cwd=cwd, mesh_mgr=_mesh_mgr(request),
+            manager=manager,
+        )
         report.update(arranged)
         # The meshes joined beside the main one report their failures here
         # (claunch-lrdva): a name that does not exist was already refused in
@@ -17862,6 +18045,7 @@ async def _onboard_and_launch(
             extra_warnings = onboard.extra_mesh_warnings(extra, name)
             if extra_warnings:
                 report["warnings"] = extra_warnings
+    timer.mark("launch.arrange")
     if session.sdef.prompt_packs:
         # Ahead of the arranged part, so the opening still ends with the task:
         # the packs are standing rules for the whole session, and the task is
@@ -17878,23 +18062,23 @@ async def _onboard_and_launch(
         else:
             opening = rules + ("\n\n" + opening if opening else "")
         report["prompt_packs"] = [p["id"] for p in session.sdef.prompt_packs]
-        if packs_required:
-            report["prompt_packs_required"] = packs_required
+        if ob.packs_required:
+            report["prompt_packs_required"] = ob.packs_required
         shipped_copies = [
             p["id"] for p in session.sdef.prompt_packs
             if p.get("source") == prompt_packs.PACKAGE
         ]
         if shipped_copies:
             report["prompt_packs_shipped"] = shipped_copies
-    if selected:
+    if ob.selected:
         # The goal is the head of the opening itself — one block either way
         # it travels (argv or typed in), never a slash command.
         opening = score_goal.prompt(session.sdef) + (
             "\n\n" + opening if opening else ""
         )
-    if created_hook is not None:
+    if ob.created_hook is not None:
         from . import threads_api
-        tid, actor, target_thread = created_hook
+        tid, actor, target_thread = ob.created_hook
         guest_block = threads_api.guest_invited_text(target_thread, actor)
         # Instructions belong in the first prompt, before the review task
         # can run. Registration itself is only attempted after launch.
@@ -17903,32 +18087,27 @@ async def _onboard_and_launch(
                         "invitation notice before using this thread. If registration fails, "
                         "the creation result reports it; do not perform review work elsewhere.")
         opening = (opening + "\n\n" if opening else "") + guest_block
-    contexts = opening_contexts.store(name, context_items)
+    contexts = opening_contexts.store(name, ob.context_items)
     if contexts:
         # After the task they belong to and ahead of uploaded files: each item
         # is its own file, and the opening says where and how to read it.
         opening = (opening + "\n\n" if opening else "") + opening_contexts.block(contexts)
         report["opening_contexts"] = [c["path"] for c in contexts]
-    files = uploads.claim(file_ids, name)
+    ob.files = files = uploads.claim(ob.file_ids, name)
     if files:
         # The paths ride at the end of the opening, after the task they
         # belong to; the files are the session's from here on.
         opening = (opening + "\n\n" if opening else "") + uploads.block(files)
         report["opening_files"] = [str(f.path) for f in files]
-    images = opening_images.claim(image_ids, name)
+    ob.images = images = opening_images.claim(ob.image_ids, name)
     # The session starts in its own thread (claunch-m21yg): opened here, ahead
     # of the opening's record, so the [claunch thread <id>] block is part of
     # what the session is first told — the pane's "re-inject" then hands over
     # the same text. A thread that cannot be opened is a refused request, not
     # a session that comes up without the conversation it was asked for.
-    thread = None
-    if initial_thread is not None:
-        try:
-            thread = _open_initial_thread(request, initial_thread, name)
-        except Exception:
-            manager.discard(name)
-            await onboard.unwind(report, name=name, cwd=cwd, mesh_mgr=_mesh_mgr(request))
-            raise
+    if ob.initial_thread is not None:
+        thread = _open_initial_thread(request, ob.initial_thread, name)
+        ob.thread = thread
         opening = (opening + "\n\n" if opening else "") + thread.pop("block")
         report["thread"] = thread
     # The parent-child thread (claunch-pubfq): a child that plans under its
@@ -17936,7 +18115,6 @@ async def _onboard_and_launch(
     # parent seated as its guest. Opened ahead of the launch so the child's
     # opening names it; never a reason to refuse the session (logged and
     # reported instead -- the parent can open it later, thread_open_child).
-    parent_thread = None
     if _wants_parent_channel(parent, plan, session, body):
         try:
             parent_thread = await request.app["thread_parent_channel"](
@@ -17944,6 +18122,7 @@ async def _onboard_and_launch(
                 # the machinery's plan conversation: no notice cards for the
                 # person (claunch-1a6ol); the asks and @user in it still do
                 muted=True)
+            ob.parent_thread = parent_thread
             pt = parent_thread["thread"]
             from . import threads_api
             opening = ((opening + "\n\n" if opening else "")
@@ -17963,27 +18142,37 @@ async def _onboard_and_launch(
                                files=[f.record() for f in files])
     except OSError:
         log.warning("could not record the opening of %r", name, exc_info=True)
+    ob.opening = opening
+    timer.mark("launch.opening")
+
+
+async def _onboard_undo(request, ob: _Onboarding, *, name: str, cwd: str) -> None:
+    """Undo what :func:`_onboard_compose` arranged for a session that will
+    not run: its threads and its memberships and run."""
+    thread = ob.thread
+    if thread is not None:
+        # The thread belongs to a session that never started: leaving it
+        # behind puts a conversation in a pane whose owner does not exist.
+        _drop_initial_thread(request, thread.get("id") or "")
+    parent_thread = ob.parent_thread
+    if parent_thread is not None and parent_thread.get("created"):
+        _drop_initial_thread(request, parent_thread["thread"]["id"])
     try:
-        # An opening with images is typed in, never put on the command line:
-        # the images go into the composer first and the text is submitted
-        # with them (_opening_image_step), and a command-line prompt would be
-        # submitted on its own before any image could join it.
-        await manager.launch_async(session, opening="" if images else opening,
-                                   memory_override=memory_override)
-    except Exception:
-        if thread is not None:
-            # The thread belongs to a session that never started: leaving it
-            # behind puts a conversation in a pane whose owner does not exist.
-            _drop_initial_thread(request, thread.get("id") or "")
-        if parent_thread is not None and parent_thread.get("created"):
-            _drop_initial_thread(request, parent_thread["thread"]["id"])
-        manager.discard(name)
-        await onboard.unwind(report, name=name, cwd=cwd, mesh_mgr=_mesh_mgr(request))
-        raise
-    if created_hook is not None:
+        await onboard.unwind(ob.report, name=name, cwd=cwd, mesh_mgr=_mesh_mgr(request))
+    except Exception:  # noqa: BLE001 -- the failure being undone is the one to report
+        log.exception("could not undo the onboarding of %r", name)
+
+
+async def _onboard_after_launch(request, session, ob: _Onboarding) -> dict:
+    """What follows a started program: the creation hook's invitation, the
+    opening (typed in when the command line did not carry it), the issue
+    holder's nudge. Returns the report."""
+    name = session.sdef.name
+    report = ob.report
+    if ob.created_hook is not None:
         # The session now exists. A failed hook must not turn a successful
         # launch into an HTTP error that invites a duplicate-session retry.
-        tid, actor, _ = created_hook
+        tid, actor, _ = ob.created_hook
         try:
             invited = await request.app["thread_invite"](actor, tid, name)
             report["on_created"] = {"thread_guest": tid, "ok": True,
@@ -17991,12 +18180,13 @@ async def _onboard_and_launch(
         except Exception as exc:
             log.exception("session %s created, but thread guest hook failed", name)
             report["on_created"] = {"thread_guest": tid, "ok": False, "error": str(exc)}
-    if images:
-        report["opening_images"] = [str(img.path) for img in images]
-        step, text = _opening_image_step(session, images, opening)
+    if ob.images:
+        report["opening_images"] = [str(img.path) for img in ob.images]
+        step, text = _opening_image_step(session, ob.images, ob.opening)
         onboard.open_with(session, text, before=step)
     else:
-        onboard.open_with(session, opening)
+        onboard.open_with(session, ob.opening)
+    linked = ob.linked
     if linked and linked.get("mode") == beads_mod.JOIN:
         # Last, because it names a session that now exists: the holder is told
         # only once there is something for it to settle with. After launch for
@@ -18005,6 +18195,7 @@ async def _onboard_and_launch(
         report["beads"]["notified"] = await _tell_issue_holder(
             request, joiner=name, linked=linked
         )
+    plan = ob.plan
     notice = deprecated_workflow_notice(plan.workflow, plan.workflow_version)
     if notice:
         # The session starts all the same (D4, claunch-fvbz0): a caller that
@@ -18013,6 +18204,161 @@ async def _onboard_and_launch(
         log.warning("session %s: %s", name, notice["message"])
         report["deprecated"] = notice
     return report
+
+
+async def _onboard_background(request, session, body: dict, ob: _Onboarding, *,
+                              parent: Optional[str], memory_override: bool) -> None:
+    """The rest of a create after its caller was answered (claunch-6qhv4).
+
+    The program starts at once; the issue link, the mesh join, the run and
+    the opening are arranged while it comes up, and the opening is typed in
+    when both are done. Deliveries wait for it (session.hold_for_opening),
+    so nothing a join or a run sends reaches the agent ahead of its opening.
+
+    A failure files the session as failed with its reason (manager.fail_launch)
+    and is reported: a warning event and notice for the person, and a typed
+    block for the parent agent that asked for it."""
+    manager: SessionManager = request.app["manager"]
+    name, cwd = session.sdef.name, session.sdef.cwd
+    timer = ob.timer
+    timer.started = timer.last = time.monotonic()
+    timer.parts = []
+    session_mod.hold_for_opening(session)
+    launch = asyncio.ensure_future(
+        manager.launch_async(session, opening="", memory_override=memory_override))
+    try:
+        await _onboard_background_steps(request, session, body, ob, parent=parent,
+                                        launch=launch)
+    except asyncio.CancelledError:
+        # Shutdown cancels a create still arranging (_settle_create_tasks).
+        # The program would outlive the daemon (a restart keeps the PTY
+        # host's sessions) with no opening and no record of why; it is
+        # filed as failed instead -- killed, so the next daemon does not
+        # adopt it -- and what was arranged is undone.
+        session_mod.release_opening(session)
+        if not launch.done():
+            launch.cancel()
+        reason = "the daemon stopped while the session was being arranged"
+        if manager._sessions.get(name) is session and not session.exited:
+            manager.fail_launch(name, reason)
+            _tell_create_failure(request, session, parent=parent, reason=reason)
+        await _onboard_undo(request, ob, name=name, cwd=cwd)
+        timer.log("background-cancelled")
+        raise
+
+
+async def _onboard_background_steps(request, session, body: dict, ob: _Onboarding, *,
+                                    parent: Optional[str], launch: asyncio.Future) -> None:
+    """The body of :func:`_onboard_background` once the program is starting:
+    the arrangement beside it, then the opening, or the failure filed."""
+    manager: SessionManager = request.app["manager"]
+    name, cwd = session.sdef.name, session.sdef.cwd
+    timer = ob.timer
+    failure = ""
+    try:
+        await _onboard_compose(request, session, body, ob, parent=parent)
+    except onboard.OnboardError as exc:
+        failure = str(exc)
+    except Exception as exc:  # noqa: BLE001 -- filed on the session, below
+        log.exception("background onboarding of %r failed", name)
+        failure = f"{type(exc).__name__}: {exc}"
+    try:
+        await launch
+        timer.mark("launch.process")
+    except Exception as exc:  # noqa: BLE001 -- filed on the session, below
+        if not failure:
+            log.warning("session %r did not start", name, exc_info=True)
+            failure = f"the program did not start: {type(exc).__name__}: {exc}"
+    if failure:
+        session_mod.release_opening(session)
+        await _onboard_undo(request, ob, name=name, cwd=cwd)
+        manager.fail_launch(name, failure)
+        _tell_create_failure(request, session, parent=parent, reason=failure)
+        timer.log("background-failed")
+        return
+    if session.exited or manager._sessions.get(name) is not session:
+        # Ended while it was arranged -- a kill from the rail or the parent
+        # in the seconds after the answer. Its exit has run; what was arranged
+        # after that (a join, a run) belongs to nobody and is undone.
+        session_mod.release_opening(session)
+        await _onboard_undo(request, ob, name=name, cwd=cwd)
+        log.info("session %r ended while its create was arranging; undone", name)
+        timer.log("background-ended")
+        return
+    # The definition changed after the launch wrote it (the issue link, a
+    # declined workflow): written again, coalesced with the next write.
+    manager.persist_soon()
+    try:
+        report = await _onboard_after_launch(request, session, ob)
+    except Exception:  # noqa: BLE001 -- the session runs; the log says what did not
+        session_mod.release_opening(session)
+        log.exception("after-launch steps of %r failed", name)
+        report = ob.report
+    timer.mark("launch.after")
+    _tell_onboard_warnings(request, name, report, parent=parent)
+    timer.log("background")
+
+
+def _create_failure_target(session, parent: Optional[str]) -> str:
+    """The agent that asked for ``session``: its parent, or the agent named
+    as its creator (a root session the spawn gate made for one)."""
+    if parent:
+        return parent
+    created_by = getattr(session.sdef, "created_by", None) or {}
+    if created_by.get("kind") == actors.AGENT:
+        return str(created_by.get("name") or "")
+    return ""
+
+
+def _tell_create_failure(request, session, *, parent: Optional[str], reason: str) -> None:
+    """Report a create that failed after its answer: a warning event and
+    notice (on the parent when there is one, else on the session's own
+    record) and, for an agent that asked for it, a typed block."""
+    manager: SessionManager = request.app["manager"]
+    name = session.sdef.name
+    asker = _create_failure_target(session, parent)
+    _report_spawn_failure(request, asker or name, f"{name}: {reason}",
+                          site="api.create.background", child=name)
+    if not asker:
+        return
+    text = (f"[claunch spawn] session {name} failed to start: {reason}\n"
+            f"The record is kept as failed (it did not run your task). Read "
+            f"the reason above, fix the request, and spawn again if the work "
+            f"still needs a session.")
+    try:
+        _deliver_to_session(manager, asker, text)
+    except Exception:  # noqa: BLE001 -- the event above already carries it
+        log.exception("could not tell %r that %r failed to start", asker, name)
+
+
+def _tell_onboard_warnings(request, name: str, report: dict, *,
+                           parent: Optional[str]) -> None:
+    """What the create's answer used to carry and the person read off the
+    form (onboardFailureNotices): a mesh join or run that did not happen, a
+    membership beside the main one that did not land. The session runs; the
+    person and the parent are told as a fallback event."""
+    lines = []
+    mesh = report.get("mesh") or {}
+    if isinstance(mesh, dict) and mesh.get("ok") is False and not mesh.get("pending"):
+        lines.append(f"mesh join failed: {mesh.get('error') or 'no reason given'}")
+    flow = report.get("workflow") or {}
+    if isinstance(flow, dict) and flow.get("ok") is False:
+        lines.append(f"workflow did not start: {flow.get('error') or 'no reason given'}")
+    lines.extend(str(w) for w in report.get("warnings") or ())
+    hook = report.get("on_created") or {}
+    if isinstance(hook, dict) and hook.get("ok") is False:
+        lines.append(f"thread guest invite failed: {hook.get('error') or 'no reason given'}")
+    if not lines:
+        return
+    failures = getattr(request.app["manager"], "spawn_failures", None) or spawn_events.installed()
+    if failures is None:
+        return
+    try:
+        failures.report(name, kind="fallback", reason="; ".join(lines),
+                        site="api.create.background", notify_on=parent or "")
+    except Exception:  # noqa: BLE001 -- a report must not fail the session
+        log.exception("could not report the onboarding warnings of %r", name)
+
 
 
 #: v1 workflows that still start but have a v2 replacement, as
@@ -18422,6 +18768,7 @@ async def _spawn_child(request, parent: str, body: dict, *,
     a refusal makes that request the wait instead of filing a second one
     (claunch-gdy6i)."""
     manager: SessionManager = request.app["manager"]
+    background = not _create_waits(body)
     warnings: list = []
     try:
         session = await manager.stage_child_async(parent, body, warnings=warnings, created_by=created_by,
@@ -18440,7 +18787,8 @@ async def _spawn_child(request, parent: str, body: dict, *,
         return (409 if "already exists" in str(exc) else 400), {"error": str(exc)}
     try:
         result = await _onboard_and_launch(request, session, body, parent=parent,
-                                           memory_override=memory_override)
+                                           memory_override=memory_override,
+                                           background=background)
     except MemoryRefused as exc:
         # Not a failure: the create waits for memory instead of failing
         # (claunch-gdy6i). The staged record and everything arranged for it

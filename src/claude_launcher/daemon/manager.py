@@ -1227,9 +1227,14 @@ class SessionManager:
             # settle_hooks).
             session.failed_at = _now_iso()
             self.note_state(session)
-            self.events.record(session, "fail", "요청 없이 비정상 종료",
-                               exit_code=session.exit_code,
-                               **_known(ended_by=getattr(session, "ended_by", None)))
+            launch_failure = getattr(session, "launch_failure", None)
+            if launch_failure:
+                self.events.record(session, "fail", "세션 시작 준비 실패",
+                                   exit_code=session.exit_code, reason=launch_failure)
+            else:
+                self.events.record(session, "fail", "요청 없이 비정상 종료",
+                                   exit_code=session.exit_code,
+                                   **_known(ended_by=getattr(session, "ended_by", None)))
             log.warning(
                 "session %r exited on its own with code %s; filed as failed",
                 session.sdef.name, session.exit_code,
@@ -1305,6 +1310,10 @@ class SessionManager:
         hold or relaunch asked for it. A clean exit 0 the agent's harness
         made by itself (``/exit``) is an ending somebody chose, and stays
         killed."""
+        if getattr(session, "launch_failure", None):
+            # Killed by its own create, whose setup failed after the program
+            # started (fail_launch): a failure, whoever sent the signal.
+            return True
         if getattr(session, "kill_requested", False):
             return False
         if getattr(session, "paused_at", None) or id(session) in self._restarting:
@@ -1851,6 +1860,43 @@ class SessionManager:
                 # exit deciding for them.
                 if getattr(session, "exit_code", None) is None:
                     tree_access.release_owner(name)
+
+    def fail_launch(self, name: str, reason: str) -> bool:
+        """File a session whose create failed after the caller was answered
+        as *failed*, with ``reason`` (claunch-6qhv4).
+
+        A create answers once the session is staged and its request checked;
+        the issue link, the mesh join, the run and the program's start come
+        after. When one of those fails the record stays, filed as failed like
+        a program that died on its own, so the person and the parent read why
+        instead of finding the session gone. A session that never started is
+        retired into an exited record here and its exit hooks run; one whose
+        program is running is killed, and its exit files it
+        (:meth:`_failed_on_its_own`). Returns whether a record was filed."""
+        session = self._sessions.get(name)
+        if session is None or getattr(session, "failed_at", None):
+            return False
+        if getattr(session, "pty", None) is not None:
+            if session.exited:
+                return False
+            session.launch_failure = reason
+            session.kill(force=True)
+            return True
+        if session.exited:
+            return False
+        now = _now_iso()
+        dead = self._retire(session.sdef, {
+            "created_at": getattr(session, "created_at", None) or now,
+            "exited_at": now,
+            "failed_at": now,
+        })
+        self.note_state(dead)
+        self.events.record(dead, "fail", "세션 시작 실패", reason=reason)
+        log.warning("session %r failed to start; filed as failed: %s", name, reason)
+        self.persist()
+        self._run_exit_hooks(dead)
+        self._run_change_hooks()
+        return True
 
     def _check_name(self, name: str) -> None:
         if not _NAME_RE.match(name):

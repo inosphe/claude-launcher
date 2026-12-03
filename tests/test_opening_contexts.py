@@ -172,6 +172,7 @@ def test_the_opening_block_names_each_item_and_how_to_read_it(home):
 # -- the create request ----------------------------------------------------------
 
 
+@pytest.mark.usefixtures("create_waits")  # reads the arranged answer (claunch-6qhv4)
 def test_a_create_stores_the_items_and_ends_the_opening_with_them(home, tmp_path, monkeypatch):
     openings, definitions = {}, {}
     real_build = harness_mod.build_command

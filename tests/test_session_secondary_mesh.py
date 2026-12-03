@@ -28,6 +28,9 @@ import pytest
 from claude_launcher.daemon import onboard
 from claude_launcher.daemon.mesh import MeshConflict, MeshError
 
+# These tests read what a create arranged off its own answer (claunch-6qhv4).
+pytestmark = pytest.mark.usefixtures("create_waits")
+
 
 class _FakeMesh:
     def __init__(self, name: str) -> None:
