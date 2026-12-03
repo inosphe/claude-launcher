@@ -58,7 +58,6 @@ RAW_WRITER_ALLOWLIST = {
     ("beads_board_migrate.py", "restore_exclude"): "Path.write_bytes of the snapshotted .git/info/exclude bytes back to that file after bd init --stealth -- a file, not a pty",
     ("daemon/vm_api.py", "_materialize"): "Path.write_bytes of a decoded screenshot into the VM shots directory -- a file, not a pty",
     ("daemon/shared_reads.py", "_persist"): "Path.write_bytes of a prebuilt dashboard answer into daemon/shared-reads/ so a restart serves it while it rebuilds (claunch-3gb17) -- a file, not a pty",
-    ("daemon/pool_logs.py", "_trim"): "Path.write_bytes of a pool log's kept tail into its atomic.scratch temp file before atomic.replace swaps it in (claunch-i5bqz.26, claunch-c0ce9) -- a file, not a pty",
     ("daemon/clipty.py", "write_bytes"): "SessionShell.write_bytes overrides ShellPty.write_bytes to count the pane's keystrokes as shell activity (claunch-2v5cp) and passes them on via super() -- the same unmanaged shell pty, not an agent message",
     ("daemon/clipty.py", "accept"): "the user accepted a proposed line into a session's own shell — a keystroke-equivalent on an unmanaged pty, not an agent message; there is no Session.deliver here",
 }
@@ -92,12 +91,8 @@ def _scan():
     keys: list = []
     for rel, path in _module_files():
         tree = ast.parse(path.read_text(encoding="utf-8"))
+        raw.extend(_raw_writer_offenders(rel, tree))
         for node, scope in _calls_with_scope(tree):
-            func = node.func
-            if (isinstance(func, ast.Attribute) and func.attr in RAW_WRITERS
-                    and (rel, scope) not in RAW_WRITER_ALLOWLIST):
-                raw.append(f"{rel}:{node.lineno} in {scope or '<module>'}() "
-                           f"calls .{func.attr}()")
             if (rel, scope) in KEYS_ENDPOINT_ALLOWLIST:
                 continue
             for arg in ast.walk(node):
@@ -108,6 +103,20 @@ def _scan():
                     break
     _SCAN["raw"], _SCAN["keys"] = raw, keys
     return raw, keys
+
+
+def _raw_writer_offenders(rel: str, tree: ast.AST) -> list:
+    """The raw-writer calls in one parsed module ``rel`` that sit outside
+    RAW_WRITER_ALLOWLIST. Split out of ``_scan`` so the positive control
+    below can run the same check on synthetic source."""
+    found = []
+    for node, scope in _calls_with_scope(tree):
+        func = node.func
+        if (isinstance(func, ast.Attribute) and func.attr in RAW_WRITERS
+                and (rel, scope) not in RAW_WRITER_ALLOWLIST):
+            found.append(f"{rel}:{node.lineno} in {scope or '<module>'}() "
+                         f"calls .{func.attr}()")
+    return found
 
 
 def _calls_with_scope(tree: ast.AST):
@@ -137,6 +146,27 @@ def test_only_deliver_writes_messages_into_a_session():
         "these call the raw PTY writers directly; use session.deliver(text) so "
         "the paste/Enter chunking stays in one place:\n  " + "\n  ".join(offenders)
     )
+
+
+@pytest.mark.parametrize("call", [
+    "await s.write_bytes(b'hi')",
+    "await s.paste('hi')",
+    "await s.send_keys('Enter')",
+])
+def test_the_raw_writer_scan_still_catches_a_real_pty_write(call):
+    """Positive control for the scan above (claunch-c0ce9): a raw PTY write
+    in a function the allowlist does not name is reported, and the same call
+    inside an allowlisted (module, function) pair is not. Without both
+    directions a scan that went blind, or one that stopped honouring the
+    allowlist, would still pass ``test_only_deliver_writes_messages_into_a_session``."""
+    def tree(fn: str):
+        return ast.parse(f"async def {fn}(s):\n    {call}\n")
+
+    offenders = _raw_writer_offenders("daemon/pool_logs.py", tree("_trim"))
+    assert len(offenders) == 1
+    assert offenders[0].startswith("daemon/pool_logs.py:2 in _trim() calls .")
+    assert ("daemon/session.py", "deliver") in RAW_WRITER_ALLOWLIST
+    assert _raw_writer_offenders("daemon/session.py", tree("deliver")) == []
 
 
 def test_no_second_http_path_for_delivering_messages():

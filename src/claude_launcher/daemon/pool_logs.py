@@ -195,7 +195,14 @@ class LogStore:
         if 0 <= nl < len(tail) - 1:
             tail = tail[nl + 1:]
         with atomic.scratch(data) as tmp:
-            tmp.write_bytes(tail)
+            # Written through an open file rather than Path.write_bytes: the
+            # delivery contract's guard (tests/test_delivery_contract.py) reads
+            # call names, and a PTY write is spelled .write_bytes() too. The
+            # open writes only the scratch file beside the log; atomic.replace
+            # then swaps it in, so the log is never seen half-written
+            # (claunch-c0ce9).
+            with tmp.open("wb") as fh:
+                fh.write(tail)
             atomic.replace(tmp, data)
         return size - len(tail)
 
