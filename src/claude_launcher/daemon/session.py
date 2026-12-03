@@ -900,6 +900,25 @@ def _signallable(session) -> bool:
     return session.pty is not None or getattr(session, "adopting", None) is not None
 
 
+def _creating(session) -> bool:
+    """Whether ``session`` is a create in flight: staged, no program yet,
+    and the task that staged it still running -- the window a background
+    create (claunch-6qhv4) opens between its answer and its spawn. An ending
+    asked for here is owed (:attr:`Session._ending_owed`) and delivered once
+    :meth:`Session.start` attaches the program (claunch-aatjh); before, it
+    was dropped and the program came up anyway."""
+    if session.exited or getattr(session, "pty", None) is not None:
+        return False
+    task = getattr(session, "staged_by", None)
+    return task is not None and not task.done()
+
+
+def _endable(session) -> bool:
+    """Whether kill, pause and hold act on ``session`` now: a program to
+    signal (:func:`_signallable`), or one still coming (:func:`_creating`)."""
+    return _signallable(session) or _creating(session)
+
+
 def unlaunched(session) -> bool:
     """Whether ``session`` is a staged record nobody is going to launch.
 
@@ -1071,8 +1090,9 @@ class Session(_StateNotified):
         #: for has no PTY to signal yet -- it is owed (:attr:`_ending_owed`)
         #: and :meth:`adopt` delivers it once attached.
         self.adopting: Optional[dict] = None
-        #: ``force`` of an ending asked for while :attr:`adopting`; None when
-        #: none was.
+        #: ``force`` of an ending asked for while :attr:`adopting`, or while
+        #: the create that staged this session was still in flight
+        #: (:func:`_creating`); None when none was.
         self._ending_owed: Optional[bool] = None
         #: The task that staged this session (SessionManager.stage), which
         #: either launches it or discards it. Once that task is over and no
@@ -1432,6 +1452,7 @@ class Session(_StateNotified):
             env=env, cwd=cwd, cols=self.sdef.cols, rows=self.sdef.rows,
             name=self.sdef.name,
         ))
+        self._deliver_owed_ending()
 
     async def start_async(
         self, argv: List[str], env: Dict[str, str], cwd: str
@@ -1456,6 +1477,7 @@ class Session(_StateNotified):
             env=env, cwd=cwd, cols=self.sdef.cols, rows=self.sdef.rows,
             name=self.sdef.name,
         ))
+        self._deliver_owed_ending()
 
     def adopt(
         self, handle, replay: bytes, reply: dict, saved: dict,
@@ -1509,10 +1531,14 @@ class Session(_StateNotified):
         if self._resize_owed:
             self._resize_owed = False
             self.pty.resize(self.sdef.cols, self.sdef.rows)
+        self._deliver_owed_ending()
+
+    def _deliver_owed_ending(self) -> None:
+        """Signal the ending asked for before the program was attached --
+        while the boot adopted it, or while its create was still in flight
+        (:func:`_creating`) -- so the exit reads as that kill, pause or hold."""
         owed, self._ending_owed = self._ending_owed, None
         if owed is not None:
-            # Asked for while the screen was being built: delivered now, so
-            # the exit reads as that kill, pause or hold.
             self.pty.terminate(force=owed)
 
     async def _until_adopted(self, timeout: float = 30.0) -> None:
@@ -3546,7 +3572,7 @@ class Session(_StateNotified):
             self.ended_by = dict(by)
 
     def kill(self, *, force: bool = False, by: Optional[dict] = None) -> None:
-        if self.exited or not _signallable(self):
+        if self.exited or not _endable(self):
             return
         if by:
             self.note_ender(by)
@@ -3563,7 +3589,7 @@ class Session(_StateNotified):
         running with the marker set, which the rail draws as "pausing" — the
         same window a plain kill has, made visible.
         """
-        if self.exited or not _signallable(self):
+        if self.exited or not _endable(self):
             return
         self.paused_at = _utcnow()
         self.kill(force=force, by=by)
@@ -3576,7 +3602,7 @@ class Session(_StateNotified):
         Marker before signal, for the reason :meth:`pause` gives: the exit
         funnel reads it to decide that nothing has ended.
         """
-        if self.exited or not _signallable(self):
+        if self.exited or not _endable(self):
             return
         self.held_at = _utcnow()
         if pin:

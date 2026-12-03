@@ -424,23 +424,41 @@ def test_a_session_killed_while_it_is_arranged_keeps_no_membership(home, tmp_pat
     _serving(scenario, tmp_path)
 
 
-def test_a_kill_before_the_program_is_up_does_not_retire_a_create_in_flight(
+def _held_launch(mgr, monkeypatch):
+    """Hold ``mgr.launch_async`` until the returned gate is set: the create
+    has answered and staged its record, and the program is not up yet."""
+    gate = asyncio.Event()
+    _HELD.append(gate)
+    real = mgr.launch_async
+
+    async def held_launch(*args, **kwargs):
+        await gate.wait()
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(mgr, "launch_async", held_launch)
+    return gate
+
+
+async def _until_exited(mgr, name, timeout: float = 15.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and not mgr.get(name).exited:
+        await asyncio.sleep(0.05)
+    return mgr.get(name)
+
+
+def test_a_kill_before_the_program_is_up_ends_it_once_it_is(
         home, tmp_path, monkeypatch):
     """The request that staged the session has answered, but the background
-    task still launches it: the record is a create in flight, which a kill
-    must not file as one nobody will launch (session.unlaunched,
-    claunch-l4vl0) -- that retired the record while the launch went on to
-    start a program nobody owns."""
+    task still launches it (claunch-aatjh). A kill then is owed, not
+    dropped: the record stays for the create -- it is not one nobody will
+    launch (session.unlaunched, claunch-l4vl0) -- and the program is
+    signalled the moment it is attached, so the kill's asker is who ended
+    it. Before, kill returned without a PTY to signal and the program came
+    up and stayed."""
+    by = {"kind": "user", "via": "web"}
+
     async def scenario(client, app, mgr, mm):
-        gate = asyncio.Event()
-        _HELD.append(gate)
-        real = mgr.launch_async
-
-        async def held_launch(*args, **kwargs):
-            await gate.wait()
-            return await real(*args, **kwargs)
-
-        monkeypatch.setattr(mgr, "launch_async", held_launch)
+        gate = _held_launch(mgr, monkeypatch)
         resp = await client.post("/api/sessions", headers=BEARER, json={
             "name": "x10", "profile": "py", "cwd": str(tmp_path), "beads": False,
             "task": "t",
@@ -449,14 +467,131 @@ def test_a_kill_before_the_program_is_up_does_not_retire_a_create_in_flight(
         session = mgr.get("x10")
         assert session.pty is None
         assert not session_mod.unlaunched(session)
-        mgr.kill("x10", force=True)
+        mgr.kill("x10", force=True, by=by)
         assert mgr.get("x10") is session and not session.exited
+        assert session.kill_requested
         gate.set()
         await settle_creates(app)
-        assert mgr.get("x10") is session
-        assert session.pty is not None and not session.exited
+        ended = await _until_exited(mgr, "x10")
+        assert ended.exited, "the program the kill was owed to is still running"
+        assert not ended.failed_at
+        assert ended.ended_by == by
         assert [e for e in _events(mgr, "x10")
                 if e["kind"] == "kill" and "시작되지 않은" in (e.get("text") or "")] == []
+
+    _serving(scenario, tmp_path)
+
+
+def test_a_kill_before_the_program_is_up_keeps_no_membership(
+        home, tmp_path, monkeypatch):
+    """The owed kill is signalled when the program is attached, and the exit
+    it causes may land after the create looks. The create reads the kill
+    that was asked for (``kill_requested``), not only an exit already
+    processed, and undoes the join it arranged (as
+    test_a_session_killed_while_it_is_arranged_keeps_no_membership).
+
+    The signal is held back here until the create has looked, so the test
+    does not depend on how fast the program dies."""
+    real_deliver = session_mod.Session._deliver_owed_ending
+    held: list = []
+
+    def deliver_later(self):
+        held.append(self)
+
+    monkeypatch.setattr(session_mod.Session, "_deliver_owed_ending", deliver_later)
+
+    async def scenario(client, app, mgr, mm):
+        mm.create("team")
+        gate = _held_launch(mgr, monkeypatch)
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x13", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "mesh": "team", "role": "worker", "task": "t",
+        })
+        assert resp.status == 201, await resp.text()
+        for _ in range(200):
+            if "x13" in mm.get("team").members:
+                break
+            await asyncio.sleep(0.05)
+        assert "x13" in mm.get("team").members
+        mgr.kill("x13")
+        gate.set()
+        await settle_creates(app)
+        session = mgr.get("x13")
+        assert held == [session] and not session.exited
+        assert "x13" not in mm.get("team").members
+        real_deliver(session)
+        ended = await _until_exited(mgr, "x13")
+        assert ended.exited and not ended.failed_at
+
+    _serving(scenario, tmp_path)
+
+
+@pytest.mark.parametrize("ending", ["pause", "hold"])
+def test_a_pause_or_hold_before_the_program_is_up_keeps_the_membership(
+        home, tmp_path, monkeypatch, ending):
+    """A pause or hold in the same window also reaches ``kill_requested``
+    (both end through ``Session.kill``), but the session resumes later as a
+    member: the create keeps the join it arranged. The signal is held back
+    as in test_a_kill_before_the_program_is_up_keeps_no_membership."""
+    real_deliver = session_mod.Session._deliver_owed_ending
+    held: list = []
+
+    def deliver_later(self):
+        held.append(self)
+
+    monkeypatch.setattr(session_mod.Session, "_deliver_owed_ending", deliver_later)
+
+    async def scenario(client, app, mgr, mm):
+        mm.create("team")
+        gate = _held_launch(mgr, monkeypatch)
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x14", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "mesh": "team", "role": "worker", "task": "t",
+        })
+        assert resp.status == 201, await resp.text()
+        for _ in range(200):
+            if "x14" in mm.get("team").members:
+                break
+            await asyncio.sleep(0.05)
+        assert "x14" in mm.get("team").members
+        if ending == "hold":
+            # pinned: the py harness would not reopen a conversation, and an
+            # unpinned hold refuses such a session (Manager.hold)
+            mgr.hold("x14", force=True, pin=True)
+        else:
+            mgr.pause("x14", force=True)
+        gate.set()
+        await settle_creates(app)
+        session = mgr.get("x14")
+        assert session.kill_requested
+        assert held == [session] and not session.exited
+        assert "x14" in mm.get("team").members
+        real_deliver(session)
+        ended = await _until_exited(mgr, "x14")
+        assert ended.exited and not ended.failed_at
+
+    _serving(scenario, tmp_path)
+
+
+def test_a_pause_before_the_program_is_up_pauses_it_once_it_is(
+        home, tmp_path, monkeypatch):
+    """A pause in the same window (claunch-aatjh) is owed the same way, and
+    the record reads as paused, not killed, once the program it was owed to
+    has ended."""
+    async def scenario(client, app, mgr, mm):
+        gate = _held_launch(mgr, monkeypatch)
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x12", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "task": "t",
+        })
+        assert resp.status == 201, await resp.text()
+        mgr.pause("x12", force=True)
+        assert not mgr.get("x12").exited
+        gate.set()
+        await settle_creates(app)
+        ended = await _until_exited(mgr, "x12")
+        assert ended.exited, "the program the pause was owed to is still running"
+        assert ended.paused_at and not ended.failed_at
 
     _serving(scenario, tmp_path)
 
