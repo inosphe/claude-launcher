@@ -123,10 +123,49 @@ def test_malformed_progress_fields_are_ignored(tmp_path):
     assert "last_output_at" not in lease and "proc_alive" not in lease
 
 
-def test_a_stalled_lease_is_still_reaped_after_a_restart(tmp_path):
+def _restarted(tmp_path, clock):
+    return WorkerPool(tmp_path / "pool" / "workers.json", clock=clock, daemon_name=lambda: "d1",
+                      config=lambda: dict(CFG))
+
+
+def test_the_first_reap_after_a_long_stop_does_not_reclaim_before_the_worker_beats(tmp_path):
+    # The daemon was down longer than the stall limit: the stored progress time
+    # is older than the limit, but nobody has had a chance to refresh it yet
+    # (claunch-i5bqz.27).
     pool, clock, rec, lid = _leased(tmp_path)
     pool.progress(rec, lid, {"protocol": 1, "phase": "fetching"})
     clock.now += 5000
-    again = WorkerPool(tmp_path / "pool" / "workers.json", clock=clock, daemon_name=lambda: "d1",
-                       config=lambda: dict(CFG))
+    again = _restarted(tmp_path, clock)
+    assert again.reap() == []
+    assert again.leases[lid]["state"] == "active"
+    # The worker comes back, reports a phase: judged by that report.
+    again.progress(rec, lid, {"protocol": 1, "phase": "setup"})
+    _beat_for(again, clock, rec, lid, 1700, phase="setup")
+    assert again.reap() == []
+    assert again.leases[lid]["state"] == "active"
+
+
+def test_a_stalled_lease_is_reaped_a_stall_limit_after_the_restart(tmp_path):
+    pool, clock, rec, lid = _leased(tmp_path)
+    pool.progress(rec, lid, {"protocol": 1, "phase": "fetching"})
+    clock.now += 5000
+    again = _restarted(tmp_path, clock)
+    clock.now += 1799
+    _beat(again, rec, lid, phase="fetching")
+    assert again.reap() == []
+    clock.now += 2
+    _beat(again, rec, lid, phase="fetching")
     assert again.reap() == [lid]
+    assert again.leases[lid]["end_reason"].startswith("stalled in fetching")
+
+
+def test_a_lease_whose_worker_never_beats_again_is_reclaimed_after_the_grace(tmp_path):
+    pool, clock, rec, lid = _leased(tmp_path)
+    pool.progress(rec, lid, {"protocol": 1, "phase": "fetching"})
+    clock.now += 5000
+    again = _restarted(tmp_path, clock)
+    clock.now += max(CFG["lease_timeout"], worker_pool.RESTART_GRACE) - 1
+    assert again.reap() == []
+    clock.now += 2
+    assert again.reap() == [lid]
+    assert again.leases[lid]["state"] == "expired"

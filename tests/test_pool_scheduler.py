@@ -793,6 +793,29 @@ def test_a_job_no_worker_takes_goes_back_after_the_claim_timeout(tmp_path, repo)
     asyncio.run(run())
 
 
+def test_a_claim_timeout_keeps_the_pinned_worker_out_of_the_next_placement(tmp_path, repo):
+    """claunch-i5bqz.24.1: the worker that did not claim in time is in
+    ``released_by`` and the placement row says why."""
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone, claim_timeout=120.0)
+        rec = rig.worker()
+        answer = await _sweep(rig)
+        gid = answer["grant_id"]
+        await rig.sched.run_once()
+        entry = dict(_entry(rig, gid))
+        assert rig.sched.released_by.get(gid) is None
+        rig.clock.offset = 121.0
+        await rig.sched.run_once()
+        assert rig.sched.released_by[gid] == [rec["worker_id"]]
+        row = next(r for r in rig.sched.place(entry)["slots"] if r["slot"] == rec["worker_id"])
+        assert row["code"] == "released"
+        assert "claim timeout" in row["why"]
+
+    asyncio.run(run())
+
+
 def test_a_worker_that_could_not_prepare_gives_the_request_back(tmp_path, repo):
     clone, _ = repo
 

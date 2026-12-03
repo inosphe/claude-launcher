@@ -470,7 +470,7 @@ class PoolScheduler:
             if gate is not None:
                 row.update(code=gate["code"], why=gate["text"])
             elif slot in exclude:
-                row.update(code="released", why="the worker released this request")
+                row.update(code="released", why="the worker released this request or did not claim it within the claim timeout")
             elif shared <= 0 or self.worker_free(rec) < self._width(rec, self.kind_of(entry)):
                 row.update(code="budget", why="the worker's slots are all in use")
             else:

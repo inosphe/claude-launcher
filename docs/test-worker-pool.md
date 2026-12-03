@@ -556,6 +556,9 @@ claunch window pool job <job_id> skip [--reason TEXT] [--json]
   재기동 뒤 다시 붙을 때까지 자리를 지키는 시간(`daemon/window.py`의
   `REATTACH_GRACE`)과 같은 값이다. 그 안에 worker의 heartbeat·진행 보고·결과가
   오면 lease는 이어지고, 오지 않으면 다음 `reap()`이 회수한다.
+  정체 판정(`stall_basis`)에도 기동 시각이 들어간다(`restarted_at`): 데몬이 정체
+  상한보다 오래 내려가 있었어도 첫 `reap()`은 저장된 진행·출력 시각으로 lease를
+  회수하지 않고, 정체 회수는 기동 시각 + 그 단계의 상한 이후에 선다(claunch-i5bqz.27).
 
 ## 5. worker 설정 조회와 원격 변경
 

@@ -475,10 +475,15 @@ class WorkerPool:
         self.leases = {k: v for k, v in (doc.get("leases") or {}).items() if isinstance(v, dict)}
         self._queue = [j for j in doc.get("queue") or [] if j in self.jobs
                        and self.jobs[j].get("state") == "queued"]
-        floor = self.clock() + max(self.config()["lease_timeout"], RESTART_GRACE)
+        now = self.clock()
+        floor = now + max(self.config()["lease_timeout"], RESTART_GRACE)
         for lease in self.leases.values():
             if lease.get("state") == "active":
                 lease["expires"] = max(float(lease.get("expires") or 0), floor)
+                # The stored progress time is from before the daemon went down:
+                # judging a stall by it could reclaim the lease before its
+                # worker has had a beat to refresh it (claunch-i5bqz.27).
+                lease["restarted_at"] = now
 
     def _save_leases(self) -> None:
         path = leases_path(self.path)
@@ -1228,11 +1233,13 @@ class WorkerPool:
     @staticmethod
     def stall_basis(lease: dict) -> float:
         """When the lease last made progress: the later of its last phase
-        report, its worker's last output and its issue. A heartbeat is not
-        in it -- a stalled worker keeps beating (claunch-i5bqz.23)."""
+        report, its worker's last output, its issue and the daemon's last
+        start. A heartbeat is not in it -- a stalled worker keeps beating
+        (claunch-i5bqz.23)."""
         return max(float(lease.get("last_progress") or 0.0),
                    float(lease.get("last_output_at") or 0.0),
-                   float(lease.get("issued") or 0.0))
+                   float(lease.get("issued") or 0.0),
+                   float(lease.get("restarted_at") or 0.0))
 
     def reap(self) -> List[str]:
         """Reclaim every active lease past its expiry or stalled past its
