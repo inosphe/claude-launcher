@@ -308,6 +308,84 @@ worker 하나가 lease 여러 개를 동시에 쥘 수 있다. 몇 개를 쥘지
 - 진행 보고와 heartbeat 모두 lease 만료 시각을 `now + pool_lease_timeout`으로
   연장한다.
 
+### 4.3a 로그 (claunch-i5bqz.26)
+
+worker는 lease의 단계별 출력과 자기 프로세스 로그를 실행 중에 데몬으로 보낸다.
+두 경로 모두 worker 토큰으로 인증한다. 조각(piece)의 위치는 **worker가 센 바이트
+오프셋**이다(마스킹 전 원문의 UTF-8 바이트 수). 데몬은 저장한 위치와 같은 오프셋의
+조각만 받는다.
+
+`POST /pool/lease/{lease_id}/log`
+
+```json
+{"protocol": 1, "streams": [
+  {"phase": "testing", "offset": 40960, "text": "....F..\n"},
+  {"phase": "setup", "from": 1200, "offset": 9000, "text": "..."}]}
+```
+
+- 그 lease를 받은 worker만 쓸 수 있다(다른 worker는 `409 lease_not_yours`).
+  lease의 상태는 묻지 않는다. 결과 제출·반납 뒤에 도착한 마지막 조각도 받는다.
+  없는 lease는 `404 unknown_lease`이다.
+- `phase`는 4.3의 다섯 값 중 하나이고, 그 밖의 값은 경로를 만들기 전에 `400`으로
+  거절한다. `lease_id`·`worker_id`도 `[A-Za-z0-9._-]{1,64}`(`.`·`..` 제외)만 받는다.
+- `text`는 조각당 256 KiB 이하다(넘으면 `413 too_large`). worker는 64 KiB씩,
+  한 요청에 192 KiB까지 보낸다.
+- `from`은 worker가 버퍼 한도를 넘겨 보내지 못한 구간을 선언한다. `from`은 데몬이
+  가진 위치와 같아야 하고, 데몬은 그 자리에 `[N bytes the worker could not send]`
+  한 줄을 쓴다.
+- 응답 `200` `{"stored": {"<phase>": n}, "refused": ["<phase>"], "active": bool}`.
+  `stored`는 단계마다 데몬이 가진 위치(worker 오프셋)이다. 오프셋이 맞지 않은
+  단계는 `refused`에 오르고, worker는 `stored`의 위치에서 다시 보낸다.
+
+`POST /pool/worker-log`
+
+```json
+{"protocol": 1, "session": "9f2c41aa0b7d3e11", "offset": 0, "text": "..."}
+```
+
+- `session`은 worker 프로세스마다 새로 만드는 값이다. 값이 바뀌면 데몬은
+  `[worker process restarted at <시각>]` 한 줄을 쓰고 오프셋을 0부터 다시 센다.
+- 응답 `200` `{"stored": n, "refused": bool}`.
+
+worker 쪽 동작(`worker_logs.py`):
+
+- lease 출력은 `worker_logs.FLUSH_EVERY`(3초)마다, 그리고 결과 제출·반납 직전에
+  남은 것을 최대 10초 동안 보낸다. 각 단계 로그에는 실행한 명령(`$ ...`), 출력,
+  종료(`[exit N after Xs]`, 시간 초과는 `[killed: ...]`)가 들어간다. fetching은
+  `git fetch` 명령 줄과 git이 거절한 경우 그 마지막 오류 줄을, reporting은
+  결과(`[outcome ..., exit ..., ...s]`)를 적는다.
+- 프로세스 로그(`claunch.worker`, `claude_launcher` 로거, INFO 이상)는 연결마다
+  heartbeat 뒤에 보낸다. 데몬 연결의 상태·오류는 바뀔 때만, 정책 판정은 결과가
+  바뀔 때만 적는다. lease 시작·종료와 예외(traceback 포함)도 적는다.
+- 보내지 않은 바이트는 스트림마다 1 MiB까지 들고 있다. 넘으면 오래된 것을 버리고
+  다음 조각에 `from`을 단다.
+- **옛 데몬과의 조합.** 이 경로가 없는 데몬은 `code` 없는 404로 답한다. lease
+  로그는 그 lease에서 더 보내지 않고, 프로세스 로그는 그 연결에서 600초 동안 보내지
+  않는다. lease는 그대로 진행하고 결과의 `output_tail`도 전과 같다. 옛 worker는 이
+  경로를 부르지 않으므로 그 lease의 로그는 비어 있고, lease 목록의 `log_bytes`가 0이다.
+
+마스킹(`log_redact.py`)은 worker가 보내기 전에 한 번, 데몬이 저장하기 전에 한 번
+한다. 대상: URL의 userinfo(`https://user:pw@host`), `Authorization` 헤더 값,
+`Bearer <token>`, 이름에 token·secret·password·passwd·api key·credential·auth가 든
+`name=value`·`name: value`(`::`는 제외해 pytest 노드 id는 남는다), 그리고 worker의
+환경변수 중 이름이 그런 것들의 값과 데몬 토큰의 값(6자 이상). 부분 줄은 줄 끝이
+오거나 4 KiB를 넘거나 다음 업로드가 올 때까지 기다렸다가 마스킹한다.
+
+조회(데몬 Bearer·쿠키 인증, `/api/pool`과 같다):
+
+- `GET /api/pool/leases/{lease_id}/log` →
+  `{lease_id, state, phase, phases: [{phase, size, dropped}], tails: [{phase, text, start, end, size, dropped}]}`.
+  `tails`는 단계마다 최근 부분이다.
+- `GET /api/pool/leases/{lease_id}/log?phase=testing&offset=N&limit=M` →
+  `tails` 대신 `chunk: {phase, text, start, end, size, dropped}`. 오프셋은 데몬
+  파일 기준(마커·마스킹 포함)이다. `offset`을 빼면 최근 `limit` 바이트(최대 256 KiB),
+  `start`가 `offset`보다 크면 그 사이는 보존 한도로 지워졌다. 레지스트리에서 정리된
+  lease도 로그가 남아 있는 동안 답한다.
+- `GET /api/pool/workers/{worker_id}/log[?offset=N&limit=M]` → `{worker_id, chunk}`.
+- `GET /api/pool/leases`의 각 lease에 `log_bytes`(단계 합계)가 붙는다.
+- CLI: `claunch window pool log <lease> [--phase P] [--offset N] [--follow] [--json]`,
+  `claunch window pool worker-log <worker> [--follow] [--json]`.
+
 ### 4.4 결과 제출
 
 `POST /pool/lease/{lease_id}/result` (worker 토큰)
@@ -587,13 +665,21 @@ worker 프로세스가 받은 값을 이 보고에 그대로 싣는다. 응답 `
 | `pool_stall_timeout` | `1800` | `testing` 밖의 단계에서 진행 보고·출력 없이 이 초가 지나면 heartbeat가 와도 lease 회수 (60–604800) |
 | `pool_stall_timeout_testing` | `7200` | `testing` 단계의 같은 상한 (60–604800) |
 | `pool_baseline_retry_interval` | `300` | 실패한 baseline을 다시 시도하기까지의 최소 간격(초, 1–86400). 횟수는 `pool_max_attempts` |
+| `pool_log_lease_bytes` | `2097152` | lease의 testing 단계 로그 한도(바이트). 넘으면 최근 3/4을 남긴다 |
+| `pool_log_phase_bytes` | `262144` | 다른 단계 로그 각각의 한도 |
+| `pool_log_worker_bytes` | `1048576` | worker 프로세스 로그 한도 |
+| `pool_log_keep_days` | `7` | 끝난 lease와 worker의 로그를 이 일수가 지나면 지운다 |
+| `pool_log_total_bytes` | `268435456` | 로그 전체가 이보다 크면 오래된 것부터 지운다. 실행 중인 lease는 지우지 않는다 |
 
 웹 UI의 설정 카드(Settings·Window 페이지)는 `PUT /api/pool-setting`으로 위 네
 키와 10절의 스케줄러 키 여덟 개를 쓴다. 허용 범위: `pool_heartbeat` 1–3600,
 `pool_lease_timeout`·`pool_worker_timeout`·`pool_claim_timeout` 1–86400,
 `pool_targeted_after` 0–86400, `pool_max_attempts` 1–20(정수), `pool_push_timeout`
 1–3600, `pool_ref_grace` 1–604800, `pool_ref_sweep` 1–86400, `pool_snapshot_untracked` 불리언, `pool_push_remote` 1–255자 문자열, `pool_push_protected` 문자열 50개까지의 목록(빈 목록 허용),
-`pool_require_platform` `{os?, wsl?, python?}`(빈 객체는 모든 플랫폼). 키 목록과 형식은
+`pool_require_platform` `{os?, wsl?, python?}`(빈 객체는 모든 플랫폼),
+`pool_log_lease_bytes` 65536–67108864, `pool_log_phase_bytes` 16384–16777216,
+`pool_log_worker_bytes` 16384–67108864, `pool_log_keep_days` 0.04–365,
+`pool_log_total_bytes` 1048576–68719476736(바이트 키는 정수). 키 목록과 형식은
 `worker_pool.POOL_SETTING_KEYS` 한 곳에 있고 기본값은 `pool_scheduler.DEFAULTS`와 같다.
 숫자 칸에 숫자가 아닌 글자(`1e`, `--`)가 들어 있으면 칸의 값은 빈 문자열로 읽히지만 빈 칸이 아니다 —
 설정 카드와 worker 정책 폼은 그 입력을 저장·전송하지 않고 필드 이름과 함께 「숫자여야 합니다」를 보인다
@@ -610,6 +696,10 @@ worker 프로세스가 받은 값을 이 보고에 그대로 싣는다. 응답 `
 - 결과 본문은 `pool/results/<job_id>.json`에 따로 쓴다(4.4). `leases.json`은
   grant·진행 보고·반납·회수마다 다시 쓰이므로 본문을 싣지 않는다. 수령 확인
   (`ack`) 전의 결과는 재기동 뒤에도 `pending_results()`로 다시 읽힌다.
+- 로그는 `pool/logs/leases/<lease_id>/<phase>.log`와 `pool/logs/workers/<worker_id>.log`에
+  쓰고, 옆의 `<이름>.meta.json`에 지운 바이트 수(`dropped`), worker 오프셋과의 차이
+  (`shift`), worker 프로세스 `session`을 둔다. 회수 루프가 600초마다 7절의 보존
+  한도를 적용한다(`WorkerPool.sweep_logs`).
 - heartbeat가 lease 만료 시각만 연장할 때는 파일을 다시 쓰지 않는다. 재기동 뒤의
   만료 시각은 4.6의 유예가 정한다.
 - 스케줄러(.4)가 재기동 뒤 같은 요청을 다시 `offer`하면 job이 둘이 된다. 그래서

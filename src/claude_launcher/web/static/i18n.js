@@ -1768,6 +1768,54 @@
       en: "When off, a request whose snapshot carries untracked files runs here and is not sent to a worker.",
       ko: "끄면 untracked 파일이 든 스냅샷의 요청은 worker에 넘기지 않고 이 머신에서 실행합니다.",
     },
+    "pool.unit.bytes": {
+      en: "bytes",
+      ko: "바이트",
+    },
+    "pool.unit.days": {
+      en: "days",
+      ko: "일",
+    },
+    "pool.setting.log-lease-bytes": {
+      en: "Test output log per lease",
+      ko: "lease별 테스트 출력 로그",
+    },
+    "pool.setting.log-lease-bytes-detail": {
+      en: "The most of a lease's testing-phase output kept on this daemon. Past it the oldest part is dropped and the log keeps its newest three quarters. Range 65536-67108864.",
+      ko: "lease의 테스트 단계 출력을 이 데몬에 보관하는 최대 크기입니다. 넘으면 오래된 앞부분을 버리고 최근 3/4을 남깁니다. 범위 65536-67108864.",
+    },
+    "pool.setting.log-phase-bytes": {
+      en: "Other phase logs per lease",
+      ko: "lease별 다른 단계 로그",
+    },
+    "pool.setting.log-phase-bytes-detail": {
+      en: "The same limit for each of the fetching, checkout, setup and reporting phases. Range 16384-16777216.",
+      ko: "fetching·checkout·setup·reporting 단계 각각의 같은 한도입니다. 범위 16384-16777216.",
+    },
+    "pool.setting.log-worker-bytes": {
+      en: "Worker process log",
+      ko: "worker 프로세스 로그",
+    },
+    "pool.setting.log-worker-bytes-detail": {
+      en: "The most of each worker's own log (registration, heartbeat failures, policy decisions, errors) kept here. Range 16384-67108864.",
+      ko: "worker마다 자기 로그(등록, heartbeat 실패, 정책 판정, 예외)를 보관하는 최대 크기입니다. 범위 16384-67108864.",
+    },
+    "pool.setting.log-keep-days": {
+      en: "Log retention",
+      ko: "로그 보존 기간",
+    },
+    "pool.setting.log-keep-days-detail": {
+      en: "Logs of finished leases and of workers older than this are deleted. A running lease's log is never deleted. Range 0.04-365.",
+      ko: "끝난 lease와 worker의 로그 중 이보다 오래된 것은 삭제합니다. 실행 중인 lease의 로그는 삭제하지 않습니다. 범위 0.04-365.",
+    },
+    "pool.setting.log-total-bytes": {
+      en: "Total log size",
+      ko: "로그 전체 크기",
+    },
+    "pool.setting.log-total-bytes-detail": {
+      en: "When all pool logs together are larger, the oldest are deleted until they fit, except running leases. Range 1048576-68719476736.",
+      ko: "풀 로그 전체가 이보다 크면 실행 중인 lease를 제외하고 오래된 것부터 삭제합니다. 범위 1048576-68719476736.",
+    },
     "pool.refs.title": {
       en: "Measuring refs",
       ko: "측정 ref",

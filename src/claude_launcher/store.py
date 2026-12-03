@@ -1010,6 +1010,17 @@ DAEMON_DEFAULTS = {
     "pool_ref_sweep": 300,
     "pool_snapshot_untracked": True,
     "pool_require_platform": {},
+    # A test worker's output kept on the daemon (claunch-i5bqz.26,
+    # daemon/pool_logs.py): each lease phase stream keeps its newest
+    # pool_log_lease_bytes (testing) or pool_log_phase_bytes (the other
+    # phases), each worker's own log its newest pool_log_worker_bytes; a log
+    # older than pool_log_keep_days days, or the oldest past
+    # pool_log_total_bytes in all, is removed (never a running lease's).
+    "pool_log_lease_bytes": 2 * 1024 * 1024,
+    "pool_log_phase_bytes": 256 * 1024,
+    "pool_log_worker_bytes": 1024 * 1024,
+    "pool_log_keep_days": 7,
+    "pool_log_total_bytes": 256 * 1024 * 1024,
     # Window guard (daemon/window_guard.py): a managed claude session's Bash call
     # that starts a non-pytest test runner (npm test, node --test, playwright,
     # vitest, cargo/go test ...) outside `claunch window run` is refused with the

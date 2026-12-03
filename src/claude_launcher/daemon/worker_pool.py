@@ -48,7 +48,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .. import atomic, store
-from . import paths
+from . import paths, pool_logs
 
 log = logging.getLogger("claunch.daemon.worker_pool")
 
@@ -61,6 +61,10 @@ RESULT_BODY_MAX = 8 * 1024 * 1024
 MAX_PENDING = 32
 #: Finished leases (and finished jobs) kept for the page.
 KEEP_FINISHED = 50
+
+#: How often the reaper applies the log limits (pool_log_keep_days,
+#: pool_log_total_bytes); each stream's own size limit applies as it is written.
+LOG_SWEEP_EVERY = 600.0
 #: How long a lease outlives a daemon restart before the reaper may take it:
 #: the window's own reattach grace (``daemon/window.py``), so a worker and a
 #: window waiter get the same time to come back.
@@ -120,6 +124,12 @@ POOL_SETTING_KEYS = {
     "ref_sweep": ("pool_ref_sweep", "number", 1, 86400),
     "snapshot_untracked": ("pool_snapshot_untracked", "bool", None, None),
     "require_platform": ("pool_require_platform", "platform", None, None),
+    # A worker's output kept on the daemon (claunch-i5bqz.26, daemon/pool_logs.py).
+    "log_lease_bytes": ("pool_log_lease_bytes", "int", 64 * 1024, 64 * 1024 * 1024),
+    "log_phase_bytes": ("pool_log_phase_bytes", "int", 16 * 1024, 16 * 1024 * 1024),
+    "log_worker_bytes": ("pool_log_worker_bytes", "int", 16 * 1024, 64 * 1024 * 1024),
+    "log_keep_days": ("pool_log_keep_days", "number", 0.04, 365),
+    "log_total_bytes": ("pool_log_total_bytes", "int", 1024 * 1024, 64 * 1024 * 1024 * 1024),
 }
 _NUMERIC_KINDS = ("number", "int")
 
@@ -164,6 +174,8 @@ def settings(doc: Optional[dict] = None) -> dict:
         "worker_timeout": _num(cfg.get("pool_worker_timeout"), 60.0),
         "stall_timeout": _num(cfg.get("pool_stall_timeout"), STALL_TIMEOUT),
         "stall_timeout_testing": _num(cfg.get("pool_stall_timeout_testing"), STALL_TIMEOUT_TESTING),
+        **{field: (int if isinstance(default, int) else float)(_num(cfg.get(f"pool_{field}"), float(default)))
+           for field, default in pool_logs.DEFAULTS.items()},
     }
 
 
@@ -249,6 +261,12 @@ def pool_path() -> Path:
 
 def leases_path(workers: Path) -> Path:
     return workers.with_name("leases.json")
+
+
+def logs_dir(workers: Path) -> Path:
+    """Where lease output and worker logs live (daemon/pool_logs.py): kept
+    out of leases.json for the reason results are."""
+    return workers.with_name("logs")
 
 
 def results_dir(workers: Path) -> Path:
@@ -374,6 +392,9 @@ class WorkerPool:
         self.leases: Dict[str, dict] = {}
         self._queue: List[str] = []
         self._cond: Optional[asyncio.Condition] = None
+        # Each lease's output and each worker's own log (claunch-i5bqz.26).
+        self.logs = pool_logs.LogStore(logs_dir(self.path), limits=lambda: self.config(),
+                                       clock=self.clock)
         self._load()
         self._load_leases()
 
@@ -472,6 +493,7 @@ class WorkerPool:
         out["last_progress_at"] = _iso(lease.get("last_progress"))
         out["last_output_at"] = _iso(lease.get("last_output_at"))
         out["stall_limit"] = self.stall_limit(lease)
+        out["log_bytes"] = self.logs.lease_bytes(lease["lease_id"])
         # The lease list keeps the four fields 4.1 names (a worker's page and
         # the harness read it); the stop routes answer with _job_view below.
         job = self.jobs.get(lease.get("job_id")) or {}
@@ -900,6 +922,85 @@ class WorkerPool:
                     log.exception("worker pool: on_done failed for %s", job["job_id"])
         return {"accepted": True}
 
+    # ---- output and logs (claunch-i5bqz.26) ----------------------------- #
+
+    def upload_log(self, rec: dict, lease_id: str, body: dict) -> dict:
+        """A piece of each of a lease's phase streams. Taken from the lease's
+        own worker in any state: the last pieces may arrive after the result
+        ended it. ``stored`` answers, per phase, how far the daemon has it."""
+        check_protocol(body)
+        lease = self.leases.get(str(lease_id or ""))
+        if lease is None:
+            raise PoolError(404, "unknown_lease", f"no lease {lease_id!r}")
+        if lease["worker_id"] != rec["worker_id"]:
+            raise PoolError(409, "lease_not_yours", f"lease {lease_id} belongs to another worker")
+        streams = body.get("streams")
+        if not isinstance(streams, list) or not streams:
+            raise PoolError(400, "bad_request", "streams must be a non-empty list")
+        stored: Dict[str, int] = {}
+        refused: Dict[str, int] = {}
+        for piece in streams:
+            try:
+                phase = pool_logs.check_phase(piece.get("phase") if isinstance(piece, dict) else None)
+                stored[phase] = self.logs.append_lease(lease["lease_id"], phase, piece)
+            except pool_logs.LogError as exc:
+                if exc.code != "offset_mismatch":
+                    raise PoolError(exc.status, exc.code, exc.message) from None
+                refused[phase] = exc.stored  # type: ignore[attr-defined]
+        return {"stored": {**stored, **refused}, "refused": sorted(refused),
+                "active": lease["state"] == "active"}
+
+    def upload_worker_log(self, rec: dict, body: dict) -> dict:
+        check_protocol(body)
+        try:
+            stored = self.logs.append_worker(rec["worker_id"], body)
+        except pool_logs.LogError as exc:
+            if exc.code != "offset_mismatch":
+                raise PoolError(exc.status, exc.code, exc.message) from None
+            return {"stored": exc.stored, "refused": True}  # type: ignore[attr-defined]
+        return {"stored": stored, "refused": False}
+
+    def lease_log(self, lease_id: str, phase: Optional[str] = None,
+                  offset: Optional[int] = None, limit: int = pool_logs.READ_MAX) -> dict:
+        """What a person reads: the phases with output, and one phase's bytes
+        (``phase``) or every phase's newest part (none). A lease the registry
+        trimmed still answers while its log is kept."""
+        try:
+            lid = pool_logs.check_id(lease_id, "lease")
+            phases = self.logs.lease_phases(lid)
+            lease = self.leases.get(lid)
+            if lease is None and not phases:
+                raise PoolError(404, "unknown_lease", f"no lease {lease_id!r} and no log for it")
+            out = {"lease_id": lid, "state": (lease or {}).get("state"),
+                   "phase": (lease or {}).get("phase"), "phases": phases}
+            if phase is not None:
+                out["chunk"] = {"phase": phase, **self.logs.read_lease(lid, phase, offset, limit)}
+            else:
+                each = max(1024, limit // max(1, len(phases)))
+                out["tails"] = [{"phase": p["phase"], **self.logs.read_lease(lid, p["phase"], None, each)}
+                                for p in phases]
+            return out
+        except pool_logs.LogError as exc:
+            raise PoolError(exc.status, exc.code, exc.message) from None
+
+    def worker_log(self, worker_id: str, offset: Optional[int] = None,
+                   limit: int = pool_logs.READ_MAX) -> dict:
+        try:
+            wid = pool_logs.check_id(worker_id, "worker")
+            if wid not in self.workers:
+                raise PoolError(404, "unknown_worker", f"no worker {worker_id!r}")
+            return {"worker_id": wid, "chunk": self.logs.read_worker(wid, offset, limit)}
+        except pool_logs.LogError as exc:
+            raise PoolError(exc.status, exc.code, exc.message) from None
+
+    def sweep_logs(self) -> List[str]:
+        """Logs past their keep time or over the total, never a running lease's."""
+        active = [lid for lid, lease in self.leases.items() if lease.get("state") == "active"]
+        removed = self.logs.sweep(active)
+        if removed:
+            log.info("worker pool: removed %d log(s): %s", len(removed), ", ".join(removed[:10]))
+        return removed
+
     def _result_file(self, job_id: str) -> Path:
         return results_dir(self.path) / f"{job_id}.json"
 
@@ -1176,6 +1277,12 @@ def install(app, router) -> None:
     async def h_config_result(request, rec, body):
         return 200, pool.config_result(rec, body)
 
+    async def h_lease_log_upload(request, rec, body):
+        return 200, pool.upload_log(rec, request.match_info["lease_id"], body)
+
+    async def h_worker_log_upload(request, rec, body):
+        return 200, pool.upload_worker_log(rec, body)
+
     router.add_post("/pool/register", worker_route(h_register, auth=False))
     router.add_post("/pool/register/status", worker_route(h_register_status, auth=False))
     router.add_post("/pool/heartbeat", worker_route(h_heartbeat))
@@ -1184,6 +1291,8 @@ def install(app, router) -> None:
     router.add_post("/pool/lease/{lease_id}/result", worker_route(h_result))
     router.add_post("/pool/lease/{lease_id}/release", worker_route(h_release))
     router.add_post("/pool/config/result", worker_route(h_config_result))
+    router.add_post("/pool/lease/{lease_id}/log", worker_route(h_lease_log_upload))
+    router.add_post("/pool/worker-log", worker_route(h_worker_log_upload))
 
     def person_route(fn, what: str = "a worker is approved, rejected, revoked or reconfigured"):
         async def handler(request):
@@ -1209,6 +1318,39 @@ def install(app, router) -> None:
 
     async def h_leases(request):
         return web.json_response(pool.list_leases())
+
+    def _int_query(request, name: str) -> Optional[int]:
+        raw = request.query.get(name)
+        if raw in (None, ""):
+            return None
+        try:
+            value = int(raw)
+        except ValueError:
+            raise PoolError(400, "bad_request", f"{name} must be a whole number") from None
+        if value < 0:
+            raise PoolError(400, "bad_request", f"{name} must not be negative")
+        return value
+
+    async def h_lease_log(request):
+        try:
+            phase = request.query.get("phase") or None
+            if phase is not None:
+                pool_logs.check_phase(phase)
+            limit = _int_query(request, "limit") or pool_logs.READ_MAX
+            return web.json_response(pool.lease_log(request.match_info["lease_id"], phase,
+                                                    _int_query(request, "offset"), limit))
+        except pool_logs.LogError as exc:
+            return error(PoolError(exc.status, exc.code, exc.message))
+        except PoolError as exc:
+            return error(exc)
+
+    async def h_worker_log(request):
+        try:
+            limit = _int_query(request, "limit") or pool_logs.READ_MAX
+            return web.json_response(pool.worker_log(request.match_info["worker_id"],
+                                                     _int_query(request, "offset"), limit))
+        except PoolError as exc:
+            return error(exc)
 
     async def h_approve(request):
         return 200, {"worker": pool.approve(request.match_info["worker_id"])}
@@ -1341,6 +1483,8 @@ def install(app, router) -> None:
     router.add_put("/api/pool-setting", person_route(h_setting_set, "a pool setting is changed"))
     router.add_get("/api/pool/workers", h_workers)
     router.add_get("/api/pool/leases", h_leases)
+    router.add_get("/api/pool/leases/{lease_id}/log", h_lease_log)
+    router.add_get("/api/pool/workers/{worker_id}/log", h_worker_log)
     router.add_post("/api/pool/workers/{worker_id}/approve", person_route(h_approve))
     router.add_post("/api/pool/workers/{worker_id}/reject", person_route(h_reject))
     router.add_post("/api/pool/workers/{worker_id}/revoke", person_route(h_revoke))
@@ -1354,6 +1498,8 @@ def install(app, router) -> None:
                     person_route(h_job_skip, "a waiting job is skipped by a person, "
                                              "not by a session"))
 
+    swept = [float("-inf")]
+
     async def reaper() -> None:
         while True:
             await asyncio.sleep(pool.config()["heartbeat"])
@@ -1361,6 +1507,13 @@ def install(app, router) -> None:
                 pool.reap()
             except Exception:  # noqa: BLE001 -- one bad pass must not end the loop
                 log.exception("worker pool: reap failed")
+            now = time.monotonic()
+            if now - swept[0] >= LOG_SWEEP_EVERY:
+                swept[0] = now
+                try:
+                    await asyncio.to_thread(pool.sweep_logs)
+                except Exception:  # noqa: BLE001
+                    log.exception("worker pool: log sweep failed")
 
     async def start(app_) -> None:
         app_["worker_pool_reaper"] = asyncio.ensure_future(reaper())

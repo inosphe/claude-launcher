@@ -44790,6 +44790,11 @@ function poolSettingCard() {
   card.appendChild(poolSettingField("ref_grace", tx("pool.setting.ref-grace"), tx("pool.unit.seconds"), tx("pool.setting.ref-grace-detail")));
   card.appendChild(poolSettingField("ref_sweep", tx("pool.setting.ref-sweep"), tx("pool.unit.seconds"), tx("pool.setting.ref-sweep-detail")));
   card.appendChild(poolSettingField("snapshot_untracked", tx("pool.setting.snapshot-untracked"), "", tx("pool.setting.snapshot-untracked-detail")));
+  card.appendChild(poolSettingField("log_lease_bytes", tx("pool.setting.log-lease-bytes"), tx("pool.unit.bytes"), tx("pool.setting.log-lease-bytes-detail")));
+  card.appendChild(poolSettingField("log_phase_bytes", tx("pool.setting.log-phase-bytes"), tx("pool.unit.bytes"), tx("pool.setting.log-phase-bytes-detail")));
+  card.appendChild(poolSettingField("log_worker_bytes", tx("pool.setting.log-worker-bytes"), tx("pool.unit.bytes"), tx("pool.setting.log-worker-bytes-detail")));
+  card.appendChild(poolSettingField("log_keep_days", tx("pool.setting.log-keep-days"), tx("pool.unit.days"), tx("pool.setting.log-keep-days-detail")));
+  card.appendChild(poolSettingField("log_total_bytes", tx("pool.setting.log-total-bytes"), tx("pool.unit.bytes"), tx("pool.setting.log-total-bytes-detail")));
   card.appendChild(poolPlatformField());
   return card;
 }

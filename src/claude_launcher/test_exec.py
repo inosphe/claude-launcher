@@ -14,6 +14,7 @@ its behaviour and the points its tests patch are unchanged.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import logging
 import os
@@ -23,7 +24,7 @@ import signal
 import subprocess
 import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from . import reposync, test_window
 
@@ -200,23 +201,40 @@ def has_commit(repo: str, sha: str) -> bool:
     return reposync._ok(repo, "cat-file", "-e", f"{sha}^{{commit}}")
 
 
-def fetch_commit(repo: str, remote: str, sha: str, branch: Optional[str]) -> None:
+def fetch_commit(repo: str, remote: str, sha: str, branch: Optional[str],
+                 say: Optional[Callable[[str], None]] = None) -> None:
     """Make ``sha`` present in ``repo``: already there, or fetched with
     ``branch`` from ``remote``, or (the branch moved on and dropped it) by
     id from a remote that serves reachable commits so. RuntimeError when
-    none of that brings it."""
+    none of that brings it. ``say`` is given a line per step: the command
+    and, when git refused, its last line of error."""
+    say = say or (lambda _line: None)
     if has_commit(repo, sha):
+        say(f"{sha[:12]} is already in {repo}")
         return
     if branch:
-        reposync.git(repo, "fetch", "--no-tags", remote, branch,
-                     check=False, timeout=GIT_TIMEOUT)
+        _fetch(repo, ("fetch", "--no-tags", remote, branch), say)
         if has_commit(repo, sha):
             return
-    reposync.git(repo, "fetch", "--no-tags", remote, sha, check=False,
-                 timeout=GIT_TIMEOUT)
+    _fetch(repo, ("fetch", "--no-tags", remote, sha), say)
     if not has_commit(repo, sha):
         where = f"{remote} {branch}" if branch else remote
         raise RuntimeError(f"{sha[:12]} could not be fetched from {where}")
+
+
+def _fetch(repo: str, args: tuple, say: Callable[[str], None]) -> None:
+    """One ``git fetch``; a refusal is said and passed over (the caller
+    checks for the commit), a timeout or a git that cannot run raises."""
+    say(f"$ git -C {repo} {' '.join(args)}")
+    started = time.monotonic()
+    try:
+        reposync.git(repo, *args, timeout=GIT_TIMEOUT)
+    except reposync.SyncError as exc:
+        if not str(exc).startswith(f"git {' '.join(args)}: "):
+            raise
+        say(f"[{exc} after {time.monotonic() - started:.1f}s]")
+        return
+    say(f"[exit 0 after {time.monotonic() - started:.1f}s]")
 
 
 def add_detached(repo: str, checkout: Path, sha: str) -> None:
@@ -406,10 +424,12 @@ def _link_scan(top: Path) -> "tuple[Optional[str], list[Path]]":
 
 
 async def _run_proc(argv, *, cwd, env, state: dict, timeout: Optional[float] = None,
-                    kill=None):
+                    kill=None, on_output: Optional[Callable[[str], None]] = None):
     """Run ``argv`` with stdout and stderr together; the process is kept in
     ``state`` so a stop kills it (with its xdist workers, as a group).
-    ``kill`` ends it on a timeout or a cancel (default :func:`_kill`)."""
+    ``kill`` ends it on a timeout or a cancel (default :func:`_kill`).
+    ``on_output`` is given the output as it comes, decoded (a test worker's
+    live log, claunch-i5bqz.26); the whole output is returned either way."""
     kill = kill or _kill
     kwargs = {"start_new_session": True} if os.name != "nt" else {}
     proc = await asyncio.create_subprocess_exec(
@@ -418,6 +438,7 @@ async def _run_proc(argv, *, cwd, env, state: dict, timeout: Optional[float] = N
     state["proc"] = proc
     state["last_output"] = time.monotonic()
     chunks: list = []
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     async def drain() -> None:
         # Reading in pieces (not communicate()) stamps the time of the last
@@ -429,6 +450,14 @@ async def _run_proc(argv, *, cwd, env, state: dict, timeout: Optional[float] = N
                 break
             chunks.append(piece)
             state["last_output"] = time.monotonic()
+            if on_output is not None:
+                text = decoder.decode(piece)
+                if text:
+                    on_output(text)
+        if on_output is not None:
+            rest = decoder.decode(b"", final=True)
+            if rest:
+                on_output(rest)
         await proc.wait()
 
     try:

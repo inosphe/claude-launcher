@@ -128,6 +128,7 @@ def settings(doc: Optional[dict] = None) -> dict:
         "ref_sweep": _num(cfg.get("pool_ref_sweep"), DEFAULTS["ref_sweep"], floor=1),
         "snapshot_untracked": bool(cfg.get("pool_snapshot_untracked",
                                            DEFAULTS["snapshot_untracked"])),
+        **{field: base[field] for field in worker_pool.pool_logs.DEFAULTS},
     }
 
 

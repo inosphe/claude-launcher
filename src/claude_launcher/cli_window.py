@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from typing import Optional
 
 from . import daemon_client
 
@@ -712,6 +713,112 @@ def _cmd_pool_stop(args) -> int:
     return 0
 
 
+#: Seconds between reads of ``--follow``.
+FOLLOW_EVERY = 2.0
+
+
+def _log_get(client, path: str, **query):
+    from urllib.parse import urlencode
+
+    query = {k: v for k, v in query.items() if v is not None}
+    return client.get(path + ("?" + urlencode(query) if query else ""))
+
+
+def _print_chunk(chunk: dict, asked: Optional[int]) -> int:
+    """Write a chunk's text; a hole before it (trimmed by the retention
+    limit) is said. The offset to read from next."""
+    if asked is not None and chunk.get("start", 0) > asked:
+        sys.stdout.write(f"[{chunk['start'] - asked} bytes no longer kept]\n")
+    sys.stdout.write(chunk.get("text") or "")
+    sys.stdout.flush()
+    return int(chunk.get("end") or 0)
+
+
+def _cmd_pool_log(args) -> int:
+    """A lease's output by phase, while it runs and after (claunch-i5bqz.26)."""
+    import json
+    import time
+
+    client = _client()
+    if client is None:
+        return 2
+    path = f"/api/pool/leases/{args.id}/log"
+    try:
+        if args.phase:
+            doc = _log_get(client, path, phase=args.phase, offset=args.offset)
+            if args.json and not args.follow:
+                print(json.dumps(doc, ensure_ascii=False, indent=1))
+                return 0
+            offsets = {args.phase: _print_chunk(doc["chunk"], args.offset)}
+        else:
+            doc = _log_get(client, path)
+            if args.json and not args.follow:
+                print(json.dumps(doc, ensure_ascii=False, indent=1))
+                return 0
+            offsets = {}
+            for tail in doc.get("tails") or []:
+                print(f"== {tail['phase']} ({tail.get('size', 0)} bytes"
+                      + (f", {tail['dropped']} dropped" if tail.get("dropped") else "") + ") ==")
+                offsets[tail["phase"]] = _print_chunk(tail, None)
+            if not doc.get("tails"):
+                print(f"(no output yet; the lease is {doc.get('state') or 'unknown here'})")
+        shown = args.phase or (list(offsets)[-1] if offsets else None)
+        while args.follow:
+            more = False
+            for item in doc.get("phases") or []:
+                phase = item["phase"]
+                if args.phase and phase != args.phase:
+                    continue
+                if item.get("size", 0) <= offsets.get(phase, 0):
+                    continue
+                if phase != shown:
+                    print(f"== {phase} ==")
+                    shown = phase
+                chunk = _log_get(client, path, phase=phase, offset=offsets.get(phase, 0))["chunk"]
+                offsets[phase] = _print_chunk(chunk, offsets.get(phase, 0))
+                more = True
+            if not more and doc.get("state") != "active":
+                break
+            if not more:
+                time.sleep(FOLLOW_EVERY)
+            doc = _log_get(client, path, limit=1024)
+    except daemon_client.DaemonClientError as exc:
+        print(f"claunch window pool log: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+def _cmd_pool_worker_log(args) -> int:
+    """A worker process's own log as its daemon keeps it (claunch-i5bqz.26)."""
+    import json
+    import time
+
+    client = _client()
+    if client is None:
+        return 2
+    path = f"/api/pool/workers/{args.id}/log"
+    try:
+        doc = _log_get(client, path, offset=args.offset)
+        if args.json and not args.follow:
+            print(json.dumps(doc, ensure_ascii=False, indent=1))
+            return 0
+        offset = _print_chunk(doc["chunk"], args.offset)
+        while args.follow:
+            chunk = _log_get(client, path, offset=offset)["chunk"]
+            if chunk.get("end", 0) > offset or chunk.get("start", 0) > offset:
+                offset = _print_chunk(chunk, offset)
+            else:
+                time.sleep(FOLLOW_EVERY)
+    except daemon_client.DaemonClientError as exc:
+        print(f"claunch window pool worker-log: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
 def register(sub) -> None:
     p_window = sub.add_parser(
         "window",
@@ -894,6 +1001,27 @@ def register(sub) -> None:
     pp.add_argument("--reason", help="why; kept on the job with who did it")
     pp.add_argument("--json", action="store_true", help="the API answer as JSON")
     pp.set_defaults(target="job", func=_cmd_pool_stop)
+    pp = poolsub.add_parser(
+        "log",
+        help="a lease's output by phase (fetching, checkout, setup, testing, "
+        "reporting), running or finished within the retention limit")
+    pp.add_argument("id", help="the lease id (`claunch window pool leases`)")
+    pp.add_argument("--phase", choices=["fetching", "checkout", "setup", "testing", "reporting"],
+                    help="one phase; without it, the newest part of each")
+    pp.add_argument("--offset", type=int, help="with --phase: from this byte (default: the newest part)")
+    pp.add_argument("--follow", "-f", action="store_true",
+                    help="keep printing new output until the lease ends")
+    pp.add_argument("--json", action="store_true", help="the API answer as JSON")
+    pp.set_defaults(func=_cmd_pool_log)
+    pp = poolsub.add_parser(
+        "worker-log",
+        help="a worker process's own log: registration, heartbeat failures, "
+        "policy decisions, errors")
+    pp.add_argument("id", help="the worker id (the WORKER screen, /api/pool)")
+    pp.add_argument("--offset", type=int, help="from this byte (default: the newest part)")
+    pp.add_argument("--follow", "-f", action="store_true", help="keep printing what comes")
+    pp.add_argument("--json", action="store_true", help="the API answer as JSON")
+    pp.set_defaults(func=_cmd_pool_worker_log)
 
     p = wsub.add_parser("guard", help=argparse.SUPPRESS)   # the PreToolUse hook; not for people
     p.set_defaults(func=_cmd_guard)
