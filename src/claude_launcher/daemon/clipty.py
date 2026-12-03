@@ -163,6 +163,8 @@ class ShellPty:
         self.pid: Optional[int] = None
         self._pty = None
         self._reader: Optional[threading.Thread] = None
+        #: The wait for an exit status that EOF outran (see :meth:`_on_eof`).
+        self._eof_task: Optional[asyncio.Task] = None
         self._buffer: deque = deque()          # raw output chunks, oldest last
         self._buffered = 0                     # their total length
         #: Bytes ever read from the child in this incarnation. The ring keeps
@@ -356,12 +358,50 @@ class ShellPty:
         if self.exited:
             return
         self.exited = True
-        self.exit_code = pty.exit_code()
+        code = pty.exit_code()
+        if code is None:
+            # EOF can reach the loop before the child's exit status is
+            # collectable (claunch-0j6gb.1): read once, a shell that exited 0
+            # was reported as None (claunch-gqmdj). Wait for it off the loop's
+            # critical path, bounded like the session's own wait
+            # (Session._await_missing_exit_code).
+            self._eof_task = self._loop.create_task(self._await_eof_exit_code(pty))
+            return
+        self._finish_eof(pty, code)
+
+    async def _await_eof_exit_code(self, pty) -> None:
+        """Re-poll ``pty``'s exit status for up to ``pty_backend.REAP_TIMEOUT``.
+
+        A restart while this waits retires ``pty`` and installs a successor;
+        the result then belongs to a child nobody is reading, and the shell's
+        state -- the successor's -- is left alone.
+        """
+        deadline = time.monotonic() + pty_backend.REAP_TIMEOUT
+        code = None
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            await asyncio.sleep(min(0.02, left))
+            if pty is not self._pty:
+                return
+            code = pty.exit_code()
+            if code is not None:
+                break
+        if pty is not self._pty:
+            return
+        if code is None:
+            log.warning("exit code of the shell unknown: the child was not "
+                        "collected within %.1fs", pty_backend.REAP_TIMEOUT)
+        self._finish_eof(pty, code)
+
+    def _finish_eof(self, pty, code: Optional[int]) -> None:
+        self.exit_code = code
         try:
             pty.close()
         except Exception:  # noqa: BLE001 — best-effort teardown
             pass
-        self._broadcast(("exit", self.exit_code))
+        self._broadcast(("exit", code))
 
     # ------------------------------------------------------------------ #
     # commands
