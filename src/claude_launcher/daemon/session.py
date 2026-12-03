@@ -852,13 +852,14 @@ def unlaunched(session) -> bool:
     No PTY, no adoption, and the task that staged it has finished without
     launching or discarding it -- a create that raised past its discard
     (claunch-l4vl0). While that task still runs, the record is a create in
-    flight and stays for it."""
-    if session.exited or session.pty is not None:
+    flight and stays for it. A record no manager staged (no task on it)
+    is never this case."""
+    if session.exited or getattr(session, "pty", None) is not None:
         return False
     if getattr(session, "adopting", None) is not None:
         return False
     task = getattr(session, "staged_by", None)
-    return task is None or task.done()
+    return task is not None and task.done()
 
 
 def _terminate(session, force: bool) -> None:
