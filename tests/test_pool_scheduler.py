@@ -120,7 +120,8 @@ class Rig:
                          commit="c" * 40, tree="t" * 40, branch="master")
         return store.finish(workspace, key, failures=dict(failures or {}), worker="seed")
 
-    def worker(self, name="w1", platform=LINUX, *, total=1, eligible=True, baseline=True):
+    def worker(self, name="w1", platform=LINUX, *, total=1, eligible=True, baseline=True,
+               widths=None):
         wid = self.pool.register({"protocol": 1, "name": name, "platform": dict(platform),
                                   "version": "0.1", "workspaces": ["claunch"],
                                   "enroll_secret": SECRET})["worker_id"]
@@ -131,13 +132,13 @@ class Rig:
         if self.workers_first:
             self.cfg["dispatch_order"] = [*self.cfg["dispatch_order"][:-1], wid, "local"] \
                 if self.cfg.get("dispatch_order") else [wid, "local"]
-        self.beat(rec, total=total, eligible=eligible)
+        self.beat(rec, total=total, eligible=eligible, widths=widths)
         if baseline and self.sched.baselines.ready("claunch", worker_pool.platform_key(platform)) is None:
             self.seed_baseline(platform)
         return rec
 
-    def beat(self, rec, *, total=1, eligible=True):
-        self.pool.heartbeat(rec, {"protocol": 1, "budget": {"total": total},
+    def beat(self, rec, *, total=1, eligible=True, widths=None):
+        self.pool.heartbeat(rec, {"protocol": 1, "budget": {"total": total, **(widths or {})},
                                   "policy_state": {"mode": "dedicated", "eligible": eligible,
                                                    "reasons": []}})
 
@@ -2301,6 +2302,42 @@ def test_requests_take_the_first_slot_with_room_in_the_configured_order(tmp_path
     assert roomy_slots == [w2, "local", "local"]
     assert first["borrowed"]
     assert slots == [w1, None] and lent_to == w1
+
+
+def test_a_worker_counts_its_room_in_widths_so_a_sweep_goes_to_one_it_can_start_on(tmp_path, repo):
+    """A worker of total 4 with sweep width 4 and targeted width 2 that runs one
+    targeted lease has 2 left: it claims no sweep. The request is not pinned to
+    it (a lease counted as 1 left 3 and the sweep waited for a claim that never
+    came, with the free worker barred by the pin)."""
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.workers_first = False
+        wide = {"sweep_width": 4, "targeted_width": 2}
+        a = rig.worker("a", total=4, widths=wide)
+        b = rig.worker("b", total=4, widths=wide)
+        rig.cfg["dispatch_order"] = [a["worker_id"], b["worker_id"], "local"]
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())  # local is held
+        await _targeted(rig)                                  # lent to a
+        await rig.sched.run_once()
+        lease = await _claim(rig, a)
+        assert lease["job"]["kind"] == "targeted"
+        free_a = rig.sched.worker_free(rig.pool.workers[a["worker_id"]])
+        rig.sched.decisions.clear()
+        waiting = asyncio.create_task(_sweep(rig))
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if rig.sched.decisions:
+                break
+        decision = rig.sched.decisions[-1]
+        waiting.cancel()
+        return free_a, decision, a["worker_id"], b["worker_id"]
+
+    free_a, decision, a, b = asyncio.run(run())
+    assert free_a == 2
+    assert decision["slot"] == b
+    assert next(r for r in decision["slots"] if r["slot"] == a)["code"] == "budget"
 
 
 def test_the_placement_keeps_why_each_slot_was_taken_or_skipped(tmp_path, repo):

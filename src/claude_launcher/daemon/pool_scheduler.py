@@ -386,18 +386,34 @@ class PoolScheduler:
                    if loan.get("state") == "lent" and loan.get("workspace") == workspace)
         return free - waiting - lent
 
+    @staticmethod
+    def _width(rec: dict, kind: str) -> int:
+        """Slots a lease of ``kind`` takes on ``rec``: the worker claims by
+        width (``worker_process.lease_width``), not by lease count."""
+        budget = rec.get("budget") or {}
+        field = "sweep_width" if kind in ("sweep", "shard") else "targeted_width"
+        return max(1, int(budget.get(field) or 1))
+
     def worker_free(self, rec: dict) -> int:
-        """Leases ``rec`` could start now, less the jobs placed on it and not
-        taken yet and the requests lent for it and not offered yet."""
+        """Slots of ``rec`` left, in the widths its claim counts: its total
+        less the active leases, the jobs placed on it and not taken yet and
+        the requests lent for it and not offered yet. A request of ``kind``
+        fits when this is at least ``_width(rec, kind)``."""
         wid = rec["worker_id"]
         total = int(((rec.get("budget") or {}).get("total")) or 1)
-        busy = sum(1 for lease in self.pool.leases.values()
-                   if lease["worker_id"] == wid and lease["state"] == "active")
-        placed = sum(1 for jid in self.pool._queue
-                     if wid in ((self.pool.jobs.get(jid) or {}).get("only_workers") or ()))
-        lent = sum(1 for loan in self.loans.values()
-                   if loan.get("state") == "lent" and loan.get("slot") == wid)
-        return total - busy - placed - lent
+        used = 0
+        for lease in self.pool.leases.values():
+            if lease["worker_id"] == wid and lease["state"] == "active":
+                job = self.pool.jobs.get(lease["job_id"]) or {}
+                used += self._width(rec, job.get("kind") or "targeted")
+        for jid in self.pool._queue:
+            job = self.pool.jobs.get(jid) or {}
+            if wid in (job.get("only_workers") or ()):
+                used += self._width(rec, job.get("kind") or "targeted")
+        for loan in self.loans.values():
+            if loan.get("state") == "lent" and loan.get("slot") == wid:
+                used += self._width(rec, loan.get("kind") or "targeted")
+        return total - used
 
     def slot_order(self) -> List[str]:
         """The slots in dispatch order: ``pool_dispatch_order`` (empty: local
@@ -455,7 +471,7 @@ class PoolScheduler:
                 row.update(code=gate["code"], why=gate["text"])
             elif slot in exclude:
                 row.update(code="released", why="the worker released this request")
-            elif shared <= 0 or self.worker_free(rec) <= 0:
+            elif shared <= 0 or self.worker_free(rec) < self._width(rec, self.kind_of(entry)):
                 row.update(code="budget", why="the worker's slots are all in use")
             else:
                 row.update(code="free", taken=True, why="the worker has room")
@@ -640,13 +656,14 @@ class PoolScheduler:
         # lent() follows with the token (window.acquire, no await between).
         self._wanted[str(entry["grant_id"])] = {
             "workspace": self.workspace_of(str(entry["borrow_info"]["toplevel"])),
-            "slot": placed["slot"]}
+            "slot": placed["slot"], "kind": self.kind_of(entry)}
         return POOL_MACHINE
 
     def lent(self, grant_id: str, token: str) -> None:
         wanted = self._wanted.pop(grant_id, None) or {}
         self.loans[grant_id] = {"token": token, "state": "lent", "since": self.clock(),
-                                "workspace": wanted.get("workspace"), "slot": wanted.get("slot")}
+                                "workspace": wanted.get("workspace"), "slot": wanted.get("slot"),
+                                "kind": wanted.get("kind")}
         self._save()
         if self._wake is not None:
             self._wake.set()
@@ -1422,6 +1439,10 @@ class PoolScheduler:
                 continue
             if loan["state"] == "offered" and job.get("state") == "queued" \
                     and now - float(loan.get("offered") or now) > cfg["claim_timeout"]:
+                gone = self.released_by.setdefault(gid, [])
+                for wid in job.get("only_workers") or ():
+                    if wid not in gone:
+                        gone.append(wid)
                 self.give_back(gid, f"no worker took it within {cfg['claim_timeout']:.0f}s")
         # Forget attempts of requests that left the queue.
         stale = [g for g in set(self.attempts) | set(self.released_by) if g not in entries]
@@ -1443,7 +1464,8 @@ class PoolScheduler:
                     self.loans[gid] = {"token": lent["token"], "state": "lent", "since": now,
                                        "workspace": self.workspace_of(
                                            str(entry["borrow_info"]["toplevel"])),
-                                       "slot": placed["slot"]}
+                                       "slot": placed["slot"],
+                                       "kind": self.kind_of(entry)}
                     self._record(entry, placed)
                     self._save()
         # Push and offer what was lent.
