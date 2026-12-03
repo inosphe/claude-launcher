@@ -645,7 +645,8 @@ def session_category(session) -> str:
       ``auto_archive``, ``leader_fault``, ``mesh``, ``observer``,
       ``operators_v2`` and ``ask_nudge`` — with ``cflow2_definition`` and
       ``gate_registry`` asking it as well;
-    * ``cli_worktree``, outside the daemon.
+    * ``cli_worktree``, outside the daemon, and ``preview_refs`` reading
+      which checkouts a live session can still come back into.
 
     The partition is also re-derived from the fields in places that never
     call this function. This list is not closed — a change to the partition
