@@ -6,6 +6,9 @@
    to hold:
      push       -- a frame for the thread on screen reads it at once, outside
                    the batch (`noBatch`), and the new message is drawn.
+     draw-first -- that message is drawn while the list read beside it is
+                   still out: the list answer (the whole list, since its rev
+                   moved) does not hold the drawing up.
      coalesce   -- frames for that thread that arrive while the read is out
                    cause exactly one more read once it is answered.
      ignore     -- a frame for another thread, for a seq already held, while
@@ -95,6 +98,8 @@ const msgs = {'th-a': [msg(1, 'th-a', 'hello')], 'th-b': [msg(1, 'th-b', 'other'
 // While `stall` is set every read waits for it to resolve: a slow daemon.
 let stall = null;
 let release = null;
+// While `listStall` is set only the list read waits for it.
+let listStall = null;
 const stallReads = () => { stall = new Promise(r => { release = r; }); };
 
 const doc = {
@@ -118,6 +123,7 @@ const ctx = vm.createContext({
     const u = String(url);
     calls.push([u, opts]);
     if (stall) await stall;
+    if (u.startsWith('/api/threads?') && listStall) await listStall;
     if (u.startsWith('/api/threads?')) {
       const body = {session: 's1', threads: rows.map(r => ({...r})), guest_threads: [], asks: [],
                     open: rows.length, agent_seq: 1, hold: null};
@@ -162,12 +168,30 @@ const fireVisible = () => { for (const fn of docListeners.visibilitychange || []
   assert.deepStrictEqual(unbatched(), urls(), `every read of a push skips the batch (got ${JSON.stringify(calls)})`);
   assert.deepStrictEqual(bodies(), ['hello', 'while away'], 'the new message is drawn');
 
+  // --- draw-first: the list read is slow; the pushed message is drawn anyway.
+  let listGo;
+  listStall = new Promise(r => { listGo = r; });
+  msgs['th-a'].push(msg(3, 'th-a', 'list is slow'));
+  rows = rows.map(r => r.id === 'th-a' ? {...r, last_seq: 3} : r);
+  calls.length = 0;
+  pane.push({id: 'th-a', seq: 3});
+  await settle();
+  assert.ok(urls().some(u => u.startsWith('/api/threads?')), `the list is read beside it (got ${urls()})`);
+  assert.strictEqual(urls().filter(u => u.startsWith('/api/threads/th-a?')).length, 1,
+                     `one read of the thread, shared with load (got ${urls()})`);
+  assert.ok(host.textContent.includes('list is slow'),
+            'the new message is on screen before the list answers');
+  listStall = null;
+  listGo();
+  await settle();
+  assert.strictEqual(host.textContent.split('list is slow').length - 1, 1, 'drawn once after the list answers');
+
   // --- ignore: a seq already held, another thread, a hidden tab.
   calls.length = 0;
-  pane.push({id: 'th-a', seq: 2});
+  pane.push({id: 'th-a', seq: 3});
   pane.push({id: 'th-b', seq: 9});
   doc.hidden = true;
-  pane.push({id: 'th-a', seq: 3});
+  pane.push({id: 'th-a', seq: 4});
   doc.hidden = false;
   await settle();
   assert.deepStrictEqual(urls(), [], `nothing is read (got ${urls()})`);
@@ -175,13 +199,13 @@ const fireVisible = () => { for (const fn of docListeners.visibilitychange || []
   // --- coalesce: three frames while the first read is out -> one more read.
   stallReads();
   calls.length = 0;
-  pane.push({id: 'th-a', seq: 3});
+  pane.push({id: 'th-a', seq: 4});
   await settle();
   const first = calls.length;
   assert.ok(first >= 1, 'the first frame reads');
-  pane.push({id: 'th-a', seq: 4});
   pane.push({id: 'th-a', seq: 5});
   pane.push({id: 'th-a', seq: 6});
+  pane.push({id: 'th-a', seq: 7});
   await settle();
   assert.strictEqual(calls.length, first, 'nothing more goes out while the read is out');
   const gate = release;
