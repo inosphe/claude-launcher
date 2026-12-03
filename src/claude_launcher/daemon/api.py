@@ -14449,11 +14449,16 @@ async def _spawn_gate_create(app, spec: dict, asker: str, record: dict) -> Tuple
     return await _create_session(request, dict(spec), **extra)
 
 
-def _with_card_facts(manager: SessionManager, record: dict) -> dict:
+def _with_card_facts(manager: SessionManager, record: dict,
+                     pairs: Optional[dict] = None) -> dict:
     """``record`` plus ``facts``: the project, profile, model, workspace,
     role and workflow its session would run as, inherited values resolved
     against the asker (claunch-mgope, claunch-1x549.1). Read-time only --
-    the stored record keeps the spec as the agent sent it."""
+    the stored record keeps the spec as the agent sent it.
+
+    ``pairs`` is shared by the records of one list answer: the pair is the
+    same for every request of one asker standing in one place, and each
+    reading parses the asker's whole run chart (claunch-1jy63.5)."""
     resume = record.get("kind") == spawn_gate.RESUME
     spec = record.get("fallback") if resume else record.get("spec")
     child = not resume and record.get("scope") == spawn_gate.CHILD
@@ -14468,12 +14473,18 @@ def _with_card_facts(manager: SessionManager, record: dict) -> dict:
     paired = ""
     if child and asker and not str((spec or {}).get("workflow") or "").strip():
         parent_cwd = str(asker.get("cwd") or "")
-        try:
-            paired = onboard.paired_child_workflow(
-                parent=str(record.get("session") or ""), parent_cwd=parent_cwd,
-                cwd=str((spec or {}).get("cwd") or "") or parent_cwd)
-        except Exception:  # noqa: BLE001 - the card must not fail on a broken run
-            paired = ""
+        key = (str(record.get("session") or ""), parent_cwd,
+               str((spec or {}).get("cwd") or "") or parent_cwd)
+        if pairs is not None and key in pairs:
+            paired = pairs[key]
+        else:
+            try:
+                paired = onboard.paired_child_workflow(
+                    parent=key[0], parent_cwd=key[1], cwd=key[2])
+            except Exception:  # noqa: BLE001 - the card must not fail on a broken run
+                paired = ""
+            if pairs is not None:
+                pairs[key] = paired
     facts = spawn_gate.card_facts(
         spec, asker, top_level=not child,
         # a root spec is _root_spec's completion; the agent's own words are
@@ -14487,9 +14498,10 @@ def _with_card_facts(manager: SessionManager, record: dict) -> dict:
 async def h_spawn_requests_list(request: web.Request) -> web.Response:
     manager: SessionManager = request.app["manager"]
     records = request.app["spawn_gate"].list()
+    pairs: dict = {}
     # off the loop: the pair is read from run files and the v2 layers
     return json_response({"requests": await asyncio.to_thread(
-        lambda: [_with_card_facts(manager, rec) for rec in records])})
+        lambda: [_with_card_facts(manager, rec, pairs) for rec in records])})
 
 
 async def h_spawn_request_get(request: web.Request) -> web.Response:
