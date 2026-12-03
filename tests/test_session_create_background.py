@@ -19,6 +19,7 @@ up, and the opening is typed in once both are done. These tests fix:
 from __future__ import annotations
 
 import asyncio
+import re
 import logging
 import sys
 import time
@@ -920,12 +921,25 @@ def test_a_cut_off_opening_whose_task_ends_with_a_daemon_block_is_found_by_its_t
                               "[claunch delivered 2026-12-03 09:00:00 +0900]\n" + typed)
         monkeypatch.setattr(transcript_view, "_source_of",
                             lambda sdef, deep=True: convo)
+        queries = []
+        search = transcript_view.search
+
+        def recorded(*args, **kw):
+            queries.append(kw.get("query"))
+            return search(*args, **kw)
+
+        monkeypatch.setattr(transcript_view, "search", recorded)
         back = await _resumed(mgr, "x27")
         for _ in range(100):
             if session_opening.owed("x27") is None:
                 break
             await asyncio.sleep(0.05)
         assert session_opening.owed("x27") is None
+        # The probe was the task's own words. The daemon's "no issue:" note
+        # after the task would find this opening too, so the outcome alone
+        # does not show where the probe came from (review of d918a340b).
+        assert queries and all(q.startswith(re.escape("opening of x27"))
+                               for q in queries), queries
         await asyncio.sleep(1.5)  # a copy typed in would be on screen by now
         assert not await _screen(back, "echo:", timeout=0.5)
 
