@@ -3253,7 +3253,10 @@ function ThreadsPaneModule(deps) {
     // folded -- folding it would hide posts nobody counted.
     const quietClosed = threads.filter(closedQuiet);
     const live = threads.filter((t) => !closedQuiet(t));
-    if (!live.length && !quietClosed.length) {
+    if (!list) {
+      // The pane is up before its list (claunch-az31y): unread is not empty.
+      side.append(node("p", "wf-note th-list-loading", "불러오는 중…"));
+    } else if (!live.length && !quietClosed.length) {
       side.append(node("p", "wf-note", "쓰레드가 없습니다. 주제별로 쓰레드를 열면 세션과 따로 대화할 수 있습니다. 주제와 첫 메시지는 비워 두어도 됩니다."));
     } else {
       const page = listPage(live);
@@ -3443,7 +3446,10 @@ function ThreadsPaneModule(deps) {
         missing = "";
         current = t.id;
         convo = cachedConvo(t.id);
-        if (convo) render();   // what was read last, while the read goes out
+        // Drawn now, not when the read answers: the row is marked and the
+        // right half shows what was read last or that it is being read
+        // (claunch-az31y).
+        render();
         load(false, true);     // a thread the person opened: not behind the page's batch
       });
       li.addEventListener("dblclick", () => {
@@ -3475,7 +3481,11 @@ function ThreadsPaneModule(deps) {
 
   function renderConvo(main) {
     if (!convo) {
-      main.replaceChildren(node("p", "wf-note", "왼쪽에서 쓰레드를 고르거나 새 쓰레드를 여세요."));
+      // A chosen thread on its way, or a list not read yet: the half is
+      // held with a loading line rather than an invitation to choose.
+      const waiting = !!current || !list;
+      main.replaceChildren(node("p", waiting ? "wf-note th-convo-loading" : "wf-note",
+                                waiting ? "불러오는 중…" : "왼쪽에서 쓰레드를 고르거나 새 쓰레드를 여세요."));
       return;
     }
     const t = convo.thread;
@@ -3907,7 +3917,10 @@ function ThreadsPaneModule(deps) {
     applySideW(root, loadSideW());
     // With no thread on screen there is no conversation to hold the right
     // half for: the list (and the new-thread form) takes the whole width.
-    root.classList.toggle("th-solo", !convo);
+    // A thread chosen whose conversation is still being read keeps both
+    // halves, its half saying so, and so does a pane whose list has not
+    // come yet: the layout stands before the slowest answer (claunch-az31y).
+    root.classList.toggle("th-solo", !convo && !current && !!list);
     const head = root.querySelector(".th-head");
     const side = root.querySelector(".th-side");
     const main = root.querySelector(".th-main");
@@ -3934,7 +3947,7 @@ function ThreadsPaneModule(deps) {
     // Redraw only what changed, so a poll neither scrolls the reader back
     // to the bottom nor rebuilds what they are typing in.
     const read = loadRead();
-    const sideSig = JSON.stringify([threads, (list && list.guest_threads) || [], (list && list.asks) || [],
+    const sideSig = JSON.stringify([!!list, threads, (list && list.guest_threads) || [], (list && list.asks) || [],
                                     current, sideMode, seenJump, composing, composeQa,
                                     quotedFrom, [...unseen(allThreads(list), read)], inflight.has(""),
                                     // a press on an ask card (its pressed button, claunch-5pyem.1) and a
@@ -3978,7 +3991,7 @@ function ThreadsPaneModule(deps) {
                                             editing, inflight.has(RENAME),
                                             lastUser ? inflight.has(`resend:${convo.id}:${lastUser.seq}`) : false,
                                             replying.get(convo.id) || null]
-                                           : null);
+                                           : ["none", current, !!list]);
     if (mainSig === drawn.main && main.firstChild) return;
     if (typingIn(main.querySelector(".th-guests"))) return;
     const oldTitleBox = main.querySelector(".th-rename-input");
@@ -4049,10 +4062,10 @@ function ThreadsPaneModule(deps) {
       // asked for by id and not in the kept list: nothing is drawn in its
       // place while the load below says whether it is there
       convo = asked && !allThreads(list).some((t) => t.id === asked) ? null : cachedConvo(current);
-      render();
-    } else {
-      host.replaceChildren(node("p", "wf-note", "불러오는 중…"));
     }
+    // Both halves stand before any answer: the list's and the
+    // conversation's loading lines fill them (claunch-az31y).
+    render();
     // The pane has just come into view: read now, outside the page's batch
     // (claunch-az31y), and poll from here on.
     load(false, true);
@@ -4119,6 +4132,7 @@ function ThreadsPaneModule(deps) {
     quotedFrom = null;
     missing = "";
     if (current !== tid) { current = tid; convo = cachedConvo(tid); seenJump = null; }
+    render();
     load(false, true);
   }
 

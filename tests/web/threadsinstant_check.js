@@ -17,6 +17,13 @@
                    batch; a hidden tab reads nothing; an unmounted pane does
                    not answer the event.
      select     -- a thread the person opens is read outside the batch too.
+     slow       -- while the daemon is slow to answer, the pane does not
+                   wait for it to draw (th-2319e5): a pane mounted on a
+                   session with nothing kept stands with both halves and
+                   their loading lines before the list answers, and a row
+                   clicked whose conversation is not kept is marked at once
+                   with the right half saying it is being read -- the list
+                   does not take the whole width (`th-solo`) meanwhile.
 */
 const assert = require('assert');
 const fs = require('fs');
@@ -98,6 +105,11 @@ const msg = (seq, id, body) =>
 let rows = [trow('th-a'), trow('th-b')];
 const msgs = {'th-a': [msg(1, 'th-a', 'hello')], 'th-b': [msg(1, 'th-b', 'other')]};
 
+// While `stall` is set every read waits for it to resolve: a slow daemon.
+let stall = null;
+let release = null;
+const stallReads = () => { stall = new Promise(r => { release = r; }); };
+
 const doc = {
   hidden: false,
   createElement: t => new Node(t),
@@ -118,6 +130,7 @@ const ctx = vm.createContext({
   api: async (url, opts = {}) => {
     const u = String(url);
     calls.push([u, opts]);
+    if (stall) await stall;
     if (u.startsWith('/api/threads?')) {
       const body = {session: 's1', threads: rows.map(r => ({...r})), guest_threads: [], asks: [],
                     open: rows.length, agent_seq: 1, hold: null};
@@ -220,6 +233,56 @@ const fireVisible = () => { for (const fn of docListeners.visibilitychange || []
   assert.ok(urls().some(u => u.startsWith('/api/threads/th-b?')), `the opened thread is read (got ${urls()})`);
   assert.deepStrictEqual(unbatched(), urls(), 'outside the batch');
   assert.deepStrictEqual(bodies(), ['other'], 'and drawn');
+
+  // --- slow, click: a row whose conversation is not kept is marked and
+  // the right half held at once, before its read answers.
+  rows = [...rows, trow('th-c')];
+  msgs['th-c'] = [msg(1, 'th-c', 'third')];
+  pane.unmount();
+  pane.mount(host, 's1', {api: ctx.api});
+  await settle();
+  const rowOf = (id) => host.all(c => c.tagName === 'LI' && c.title && c.title.startsWith(id + ' '))[0];
+  assert.ok(rowOf('th-c'), 'the new row is listed');
+  stallReads();
+  rowOf('th-c').listeners.click[0]();
+  const root = () => host.querySelector('.th-pane');
+  assert.ok(rowOf('th-c').classList.contains('on'), 'the clicked row is marked before any answer');
+  assert.ok(!root().classList.contains('th-solo'), 'both halves stay while the conversation is read');
+  assert.ok(host.querySelector('.th-convo-loading'), 'the right half says it is being read');
+  assert.deepStrictEqual(bodies(), [], 'the conversation left behind is not shown under the new row');
+  release(); stall = null;
+  await settle();
+  assert.ok(!host.querySelector('.th-convo-loading'), 'the loading line goes when the read answers');
+  assert.ok(host.byClass('th-msg').some(el => /third$/.test(el.textContent)), 'and the conversation is drawn');
+
+  // --- slow, first open: a session with nothing kept stands with both
+  // halves before the list answers.
+  pane.unmount();
+  stallReads();
+  pane.mount(host, 's2', {api: ctx.api});
+  assert.ok(root(), 'the pane is laid out before any answer');
+  assert.ok(!root().classList.contains('th-solo'), 'with both halves');
+  assert.ok(host.querySelector('.th-list-loading'), 'the list half says it is being read');
+  assert.ok(host.querySelector('.th-convo-loading'), 'and so does the conversation half');
+  release(); stall = null;
+  await settle();
+  assert.ok(!host.querySelector('.th-list-loading'), 'the list replaces its loading line');
+  assert.ok(host.byClass('th-msg').length >= 1, 'and the first thread is drawn');
+
+  // --- slow, remount with the list kept and the thread not: both halves.
+  pane.unmount();
+  stallReads();
+  // th-d is new since the kept list: nothing of it is held
+  rows = [...rows, trow('th-d')];
+  msgs['th-d'] = [msg(1, 'th-d', 'fourth')];
+  pane.focus('s2', 'th-d');
+  pane.mount(host, 's2', {api: ctx.api});
+  assert.ok(!root().classList.contains('th-solo'), 'a kept list beside an unkept thread keeps both halves');
+  assert.ok(host.querySelector('.th-convo-loading'), 'the thread\'s half says it is being read');
+  assert.ok(!host.querySelector('.th-list-loading'), 'the kept list is drawn');
+  release(); stall = null;
+  await settle();
+  assert.ok(host.byClass('th-msg').some(el => /fourth$/.test(el.textContent)), 'and the thread is drawn once read');
 
   pane.unmount();
   process.stdout.write('ok\n');
