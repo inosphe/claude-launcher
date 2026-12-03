@@ -437,7 +437,7 @@ class _AliveBuilder:
 
 async def _serve_prebuilt(*, max_age=4.0, clock=None, handler=None,
                           path="/api/_test/counted", prebuild=True,
-                          overrides=None, variants=()):
+                          overrides=None, variants=(), windows=()):
     mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
     app = build_app(mgr, "sekrit", started_at=time.monotonic(),
                     shared_read_max_age=max_age)
@@ -445,7 +445,7 @@ async def _serve_prebuilt(*, max_age=4.0, clock=None, handler=None,
     target = shared_reads.PrebuildTarget(
         name="counted", handler=handler,
         specs=(shared_reads.Prebuild("counted", path),),
-        variants=tuple(variants))
+        variants=tuple(variants), windows=tuple(windows))
     reads = SharedReads(max_age, clock=clock or time.monotonic, rules=RULES,
                         overrides={} if overrides is None else overrides,
                         prebuild=(target,) if prebuild else ())
@@ -1122,3 +1122,120 @@ def test_a_304_answer_carries_no_provenance(home):
             await client.close()
 
     asyncio.run(run())
+
+
+# -- window keys and internal changes (claunch-8atql, claunch-2zzjl) ---------
+
+
+def _ended_window():
+    return shared_reads.Window(
+        "/api/_test/counted", (("view", "rail"), ("state", "ended")),
+        variable=("limit", "cursor"), max_age=30.0)
+
+
+def test_a_window_key_is_served_past_the_base_ceiling(home):
+    """The rail's ended page (claunch-8atql): rebuilt at the base 4 s on every
+    poll before; inside its 30 s window and at the same generation it is
+    served. The mutation this holds: drop the window and the second read
+    computes."""
+
+    async def run():
+        clock = Clock()
+        client, reads, handler = await _serve_prebuilt(
+            clock=clock, windows=(_ended_window(),))
+        try:
+            reads._app = client.app
+            reads._builder = _AliveBuilder()
+            path = "/api/_test/counted?view=rail&state=ended&limit=200"
+            await _get(client, path)
+            clock.now += 20          # past the base 4 s, inside 30 s
+            await _get(client, path)
+            stats = reads.stats()["routes"]["counted"]
+            assert stats["computes"] == 1 and stats["hits"] == 1, stats
+            clock.now += 15          # 35 s since the build: past the window
+            await _get(client, path)
+            assert reads.stats()["routes"]["counted"]["computes"] == 2
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_write_still_drops_a_window_answer(home):
+    """Unlike a variant, a window keeps the generation rule: a session that
+    ends is a generation move, and the ended page must show it on the next
+    read rather than after 30 s."""
+
+    async def run():
+        clock = Clock()
+        client, reads, handler = await _serve_prebuilt(
+            clock=clock, windows=(_ended_window(),))
+        try:
+            reads._app = client.app
+            reads._builder = _AliveBuilder()
+            path = "/api/_test/counted?view=rail&state=ended&limit=200"
+            await _get(client, path)
+            reads.wrote("POST", "/api/_test/w/{x}", 200)
+            clock.now += 1
+            await _get(client, path)
+            assert reads.stats()["routes"]["counted"]["computes"] == 2
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_an_internal_change_wakes_the_builder_like_a_write(home):
+    """claunch-2zzjl: a session that ended inside the daemon passed through no
+    HTTP write, so the builder slept out its idle backoff. ``changed`` moves
+    the generation and wakes it exactly as an accepted write does."""
+
+    async def run():
+        clock = Clock()
+        client, reads, handler = await _serve_prebuilt(clock=clock)
+        try:
+            state = reads._builder_states["counted"]
+            state.next_at = clock.now + shared_reads.MAX_IDLE
+            state.interval = shared_reads.MAX_IDLE
+            before = reads._generation_of("counted")
+            reads.changed("counted", "session-state")
+            assert reads._generation_of("counted") == before + 1
+            assert state.woken
+            assert state.next_at <= clock.now + shared_reads.MIN_GAP
+            assert reads.stats()["routes"]["counted"]["invalidated_by"]["session-state"] == 1
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_daemon_wakes_the_session_rail_when_a_session_ends(home):
+    """The wiring: ``build_app`` hands the manager a listener, and a record
+    moving to another state partition bumps the ``sessions`` generation."""
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        app = build_app(mgr, "sekrit", started_at=time.monotonic(),
+                        shared_read_max_age=4.0)
+        reads = app["shared_reads"]
+        before = reads._generation_of("sessions")
+        assert mgr._state_listeners
+        for listener in mgr._state_listeners:
+            listener()
+        assert reads._generation_of("sessions") == before + 1
+
+    asyncio.run(run())
+
+
+def test_the_session_rail_declares_the_ended_window(home):
+    """The ended page is a window of the session target, kept 30 s under the
+    generation rule alone; the current rail stays the warmed key and is not a
+    window."""
+    target = next(t for t in api_mod.shared_prebuild_targets() if t.name == "sessions")
+    (window,) = target.windows
+    ended = ("sessions", "/api/sessions",
+             (("cursor", "x"), ("limit", "200"), ("state", "ended"), ("view", "rail")))
+    current = ("sessions", "/api/sessions", (("state", "current"), ("view", "rail")))
+    assert window.matches(ended)
+    assert not window.matches(current)
+    assert window.max_age == shared_reads.WINDOW_MAX_AGE

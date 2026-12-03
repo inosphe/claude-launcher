@@ -44,6 +44,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
 
@@ -72,12 +73,40 @@ _reads: Dict[str, Tuple[float, int, Optional[str]]] = {}
 _repos: Dict[str, Tuple[Optional[str], float]] = {}
 REPO_MISS_TTL = 30.0
 
-#: common dir -> (checkouts, when). A repository's worktree list changes when
-#: someone cuts or removes a checkout; a few seconds of staleness costs a
-#: branch-section miss, never a wrong checkout, because the caller re-reads
-#: the branch's HEAD before using the answer.
-_checkout_cache: Dict[str, Tuple[List[Tuple[str, Optional[str]]], float]] = {}
-CHECKOUTS_TTL = 5.0
+@dataclass
+class _RepoRead:
+    """What one repository's two git reads answered, and the repository state
+    they answered for (claunch-8atql).
+
+    ``checkouts`` is ``git worktree list`` as ``(path, branch)``, main first;
+    ``heads`` is every local branch's committer time from one
+    ``for-each-ref refs/heads/``. Each is read the first time something asks
+    and kept while :func:`_signature` of the repository is unchanged, up to
+    :data:`CHECKOUTS_TTL`.
+    """
+
+    sig: Optional[tuple]
+    when: float
+    checkouts: Optional[List[Tuple[str, Optional[str]]]] = None
+    heads: Optional[Dict[str, float]] = None
+
+
+#: common dir -> :class:`_RepoRead`. A repository's worktree list changes when
+#: someone cuts or removes a checkout or switches one's branch, and its branch
+#: times change when a ref moves; each of those moves a modification time
+#: :func:`_signature` reads, so an unchanged signature is an unchanged answer.
+#: The rail build asked both reads again every build (about every 5 s, once
+#: per repository for the worktree list and once per *row* for the branch
+#: times): 24 of 38 stack samples of the build thread were in them on
+#: 2026-12-03 (claunch-8atql), when this cache expired after 5 s.
+_checkout_cache: Dict[str, _RepoRead] = {}
+
+#: The longest a :class:`_RepoRead` is kept even when the signature is
+#: unchanged, in seconds: the bound on what a signature cannot see (a
+#: checkout directory removed without ``git worktree prune``, a clock that
+#: stepped back). A stale entry costs a branch-section miss, never a wrong
+#: checkout, because the caller re-reads the branch's HEAD before using it.
+CHECKOUTS_TTL = 60.0
 
 #: sessions root -> (session names, when). The names decide which session a
 #: round branch belongs to when names share a prefix (:func:`_own_branch`);
@@ -148,6 +177,78 @@ def _git(cwd: str, *args: str):
     return cflow_landing._git(cwd, *args)
 
 
+def _mtime(path: str) -> int:
+    """``path``'s modification time in nanoseconds, or -1 when it is absent."""
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return -1
+
+
+def _signature(common: str) -> Optional[tuple]:
+    """The modification times that move whenever a :class:`_RepoRead` of the
+    repository whose common git directory is ``common`` would answer
+    differently, or None when the directory cannot be read.
+
+    * ``worktrees/`` gains or loses an entry when a checkout is cut or
+      removed, and ``worktrees/<x>/HEAD`` is rewritten when that checkout
+      switches branch; ``HEAD`` is the main checkout's.
+    * A ref update writes ``<ref>.lock`` and renames it over the ref, which
+      moves the modification time of the directory holding it -- every
+      directory under ``refs/heads/`` and ``refs/remotes/`` is read, so a
+      branch named with a slash (``delayed-sweep/s29/x``) is seen in its own
+      subdirectory. ``packed-refs`` moves on a pack or on a deletion.
+
+    Measured on this machine's repository (2,367 worktree entries, 11 ref
+    directories): 13.9 ms, against one ``git worktree list`` reading the same
+    2,367 entries in a child process.
+    """
+    try:
+        entries = sorted(os.scandir(os.path.join(common, "worktrees")),
+                         key=lambda e: e.name)
+    except FileNotFoundError:
+        entries = []
+    except OSError:
+        return None
+    parts: List[object] = [
+        _mtime(os.path.join(common, "HEAD")),
+        _mtime(os.path.join(common, "packed-refs")),
+        _mtime(os.path.join(common, "worktrees")),
+    ]
+    parts.extend((e.name, _mtime(os.path.join(e.path, "HEAD"))) for e in entries)
+    for top in ("heads", "remotes"):
+        for root, _dirs, _files in os.walk(os.path.join(common, "refs", top)):
+            parts.append((root, _mtime(root)))
+    return tuple(parts)
+
+
+def _repo_read(mine: str) -> _RepoRead:
+    """The kept reads of the repository ``mine`` (its common git directory),
+    current for its state now.
+
+    Inside a build (:func:`begin_poll` .. :func:`end_poll`) the repository is
+    looked at once for the whole build, signature included (claunch-gfm8r):
+    the rows of one build see one answer. Outside one, or in the next build,
+    the kept entry is reused while :func:`_signature` is unchanged and it is
+    younger than :data:`CHECKOUTS_TTL`; otherwise a fresh entry starts empty
+    and its reads are made when first asked.
+    """
+    scope = getattr(_poll, "reads", None)
+    if scope is not None:
+        hit = scope.get(mine)
+        if hit is not None:
+            return hit
+    sig = _signature(mine)
+    now = time.monotonic()
+    hit = _checkout_cache.get(mine)
+    if hit is None or sig is None or hit.sig != sig or now - hit.when >= CHECKOUTS_TTL:
+        hit = _RepoRead(sig=sig, when=now)
+        _checkout_cache[mine] = hit
+    if scope is not None:
+        scope[mine] = hit
+    return hit
+
+
 def _checkouts(home: str, *, include_main: bool = False) -> List[Tuple[str, Optional[str]]]:
     """Every linked checkout of ``home``'s repository as ``(path, branch)``.
 
@@ -157,40 +258,57 @@ def _checkouts(home: str, *, include_main: bool = False) -> List[Tuple[str, Opti
     ``git worktree list`` gives.
     ``branch`` is None for a detached checkout, which is never a round's work.
 
-    Cached by repository for :data:`CHECKOUTS_TTL`, and the cache holds the
+    Kept by repository (:func:`_repo_read`), and the entry holds the
     repository's WHOLE list rather than this caller's slice: :func:`attach`
     asks once per row of a session list, and several of those sessions can be
     in checkouts of one repository. Caching a slice keyed by the repository
     would hand the second session the first one's exclusions.
-
-    Inside a build (:func:`begin_poll` .. :func:`end_poll`) the list is read
-    once for the whole build and the TTL is ignored (claunch-gfm8r): a build
-    takes longer than the TTL, so the TTL expired mid-build and the same
-    repository was listed again for a later row. The cost of the longer life
-    is that a checkout cut while the build runs is not in it -- the same lag
-    the TTL already gave, judged by the next build either way.
     """
     mine = _repo(home)
     if mine is None:
         return []
-    now = time.monotonic()
-    scope = getattr(_poll, "checkouts", None)
-    if scope is not None:
-        # One read for the whole build, TTL not consulted: the build lasts
-        # longer than the TTL, so the TTL could only make the same repository
-        # be listed again for a later row of the same build.
-        hit = scope.get(mine)
-        if hit is None:
-            hit = (_read_checkouts(home), now)
-            scope[mine] = hit
-    else:
-        hit = _checkout_cache.get(mine)
-        if hit is None or now - hit[1] >= CHECKOUTS_TTL:
-            hit = (_read_checkouts(home), now)
-            _checkout_cache[mine] = hit
+    hit = _repo_read(mine)
+    listed = hit.checkouts
+    if listed is None:
+        listed = _read_checkouts(home)
+        hit.checkouts = listed
     if include_main:
-        return list(hit[0])
-    return [(p, b) for p, b in hit[0] if _norm(p) != _norm(home)]
+        return list(listed)
+    return [(p, b) for p, b in listed if _norm(p) != _norm(home)]
+
+
+def _heads(home: str) -> Optional[Dict[str, float]]:
+    """Every local branch of ``home``'s repository -> its committer time, or
+    None when git does not answer.
+
+    One ``for-each-ref`` per repository, kept with the worktree list
+    (:func:`_repo_read`): :func:`by_branch` used to run it once per session
+    row and filter that session's branches out of the whole namespace.
+    """
+    mine = _repo(home)
+    if mine is None:
+        return None
+    hit = _repo_read(mine)
+    if hit.heads is not None:
+        return hit.heads
+    done = _git(home, "for-each-ref",
+                "--format=%(refname) %(committerdate:unix)",
+                "refs/heads/")
+    if done is None or done.returncode != 0:
+        return None
+    prefix = "refs/heads/"
+    out: Dict[str, float] = {}
+    for line in (done.stdout or "").splitlines():
+        name, _, when = line.rpartition(" ")
+        name = name.strip()
+        if not name.startswith(prefix):
+            continue
+        try:
+            out[name[len(prefix):]] = float(when)
+        except ValueError:
+            out[name[len(prefix):]] = 0.0
+    hit.heads = out
+    return out
 
 
 def _read_checkouts(home: str) -> List[Tuple[str, Optional[str]]]:
@@ -214,21 +332,22 @@ def _read_checkouts(home: str) -> List[Tuple[str, Optional[str]]]:
     return out
 
 
-#: One list build's checkout reads (claunch-gfm8r): repository common dir ->
-#: (checkouts, when), held from :func:`begin_poll` to :func:`end_poll` so a
-#: build longer than :data:`CHECKOUTS_TTL` still reads each repository once.
+#: One list build's repository reads (claunch-gfm8r): repository common dir
+#: -> :class:`_RepoRead`, held from :func:`begin_poll` to :func:`end_poll` so
+#: every row of one build sees one answer and the signature is computed once
+#: per repository per build.
 _poll = threading.local()
 
 
 def begin_poll() -> None:
     """Open a list build's scope (called where the build assembles its rows)."""
-    _poll.checkouts = {}
+    _poll.reads = {}
     _poll.branches = {}
 
 
 def end_poll() -> None:
-    """Close it; the TTL cache is the answer again."""
-    _poll.checkouts = None
+    """Close it; the kept entries are the answer again."""
+    _poll.reads = None
     _poll.branches = None
 
 
@@ -394,10 +513,10 @@ def by_branch(home: str, session: str) -> Optional[str]:
 
 def _branch_stamps(home: str, session: str,
                    sessions: Iterable[str] = ()) -> Optional[Dict[str, float]]:
-    """Round branch -> committer time, in one git call, or None.
+    """Round branch -> committer time, or None.
 
-    The whole ``refs/heads/`` namespace is read with the full refname, and the
-    session's branches are picked out in Python. A ``refs/heads/<session>-*``
+    Picked out of :func:`_heads` -- the whole ``refs/heads/`` namespace read
+    once per repository with the full refname. A ``refs/heads/<session>-*``
     pattern matches with ``FNM_PATHNAME``, so ``*`` stops at ``/`` and a round
     branch whose gist contains one (``s2-fix/part``) is absent from that
     answer; ``%(refname:short)`` prints ``heads/<name>`` when a tag shares the
@@ -408,28 +527,13 @@ def _branch_stamps(home: str, session: str,
     The keys are the same branch strings ``worktree list`` reports, and the
     ownership filter is :func:`_own_branch` with the same ``sessions``: the
     prefix is not ownership (``s2`` vs ``s2-r``), and ``session`` itself is a
-    name a round branch can have. One child process for every candidate.
+    name a round branch can have.
     """
-    done = _git(home, "for-each-ref",
-                "--format=%(refname) %(committerdate:unix)",
-                "refs/heads/")
-    if done is None or done.returncode != 0:
+    heads = _heads(home)
+    if heads is None:
         return None
-    prefix = "refs/heads/"
-    out: Dict[str, float] = {}
-    for line in (done.stdout or "").splitlines():
-        name, _, when = line.rpartition(" ")
-        name = name.strip()
-        if not name.startswith(prefix):
-            continue
-        name = name[len(prefix):]
-        if not _own_branch(name, session, sessions):
-            continue
-        try:
-            out[name] = float(when)
-        except ValueError:
-            out[name] = 0.0
-    return out
+    return {name: when for name, when in heads.items()
+            if _own_branch(name, session, sessions)}
 
 
 def current_repository(run_cwd: Any) -> Optional[str]:

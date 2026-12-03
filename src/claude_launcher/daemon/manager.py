@@ -552,6 +552,12 @@ class SessionManager:
         #: changes state without the registry's membership moving. Set before
         #: the registry below, whose on_state hook reads it.
         self._state_lists: Optional[session_states.StateLists] = None
+        #: Told when a record moves to another state partition
+        #: (:meth:`add_state_listener`, claunch-2zzjl), and the partition each
+        #: name was last announced in, so a write of an unchanged value is
+        #: not announced again.
+        self._state_listeners: List[Callable[[], None]] = []
+        self._announced: Dict[str, str] = {}
         self._sessions: Dict[str, AnySession] = _SessionMap(on_state=self.note_state)
         #: The creation-ordered list and the parent index, rebuilt from
         #: ``_sessions`` at most once per membership epoch (claunch-n95vg;
@@ -2541,7 +2547,8 @@ class SessionManager:
         read rebuilds), and one bucket move otherwise.
         """
         index = self._state_lists
-        if index is None:
+        listeners = self._state_listeners
+        if index is None and not listeners:
             return
         sdef = getattr(session, "sdef", None)
         name = str(getattr(sdef, "name", "") or "")
@@ -2554,7 +2561,30 @@ class SessionManager:
             # write): it is not in the lists yet, and the read that follows
             # its creation rebuilds them.
             return
-        index.note(name, category)
+        if index is not None:
+            index.note(name, category)
+        # Tell the listeners only when the record's partition actually moved:
+        # the hook rides every write of a state field, including writes of the
+        # value it already held (claunch-2zzjl).
+        if listeners and self._announced.get(name) != category:
+            self._announced[name] = category
+            for listener in tuple(listeners):
+                try:
+                    listener()
+                except Exception:  # noqa: BLE001 - a listener never fails a transition
+                    log.exception("session state listener failed")
+
+    def add_state_listener(self, listener: Callable[[], None]) -> None:
+        """Call ``listener`` (no arguments) whenever a record moves to another
+        state partition -- an exit, a hold, a pause, an archive -- whichever
+        path made the move (claunch-2zzjl).
+
+        The session rail's precompute is woken this way: before, only HTTP
+        writes woke it, so a session that ended on its own stayed ``running``
+        on the rail until the builder's idle backoff ran out. The listener
+        runs on the thread that wrote the state field and must not block.
+        """
+        self._state_listeners.append(listener)
 
     def sessions_named(self, names: Iterable[str]) -> List[AnySession]:
         """The records for ``names``, in that order.
