@@ -10001,7 +10001,12 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
     with the row: the session moves without its run file changing.
 
     The default answer leaves out every session that has exited and holds no
-    open gate in the registry (claunch-1e560): the ``settled`` and ``filed``
+    open gate in the registry (claunch-1e560), except a held one
+    (``held_at``, delayed holds too, not an archived record): a hold takes
+    the program down and keeps the run, so its row stays -- a pointer, like
+    any ended row -- and the card's run line and the run light stay with it
+    (claunch-0f88e.1). Killed, paused, failed and archived sessions are
+    left out as before. The ``settled`` and ``filed``
     rows above, whose ``answers`` are emptied anyway, so nothing on them is
     waiting on a person. They were 98% of the answer (3,908 of 3,939 rows,
     4.44 MB, 1.3 s) on a poll every open dashboard repeats every 2 s, and the
@@ -10118,8 +10123,14 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
     left_out = set()
     for session in sessions:
         name = session.sdef.name
-        if (not everything and held is not None and session.exited
-                and name not in held):
+        # A hold takes the program down, not the session (claunch-0f88e.1):
+        # its run is still the card's run line and the header's run light,
+        # so it is read like a live session's. An archived record is filed
+        # whatever else it carries.
+        parked = bool(getattr(session, "held_at", None)
+                      and not getattr(session, "archived_at", None))
+        ended = session.exited and not parked
+        if not everything and held is not None and ended and name not in held:
             left_out.add(name)
             continue
         category = session_mod.session_category(session)
@@ -10127,7 +10138,7 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
         if cwd:
             if held is not None and category == session_mod.CATEGORY_ARCHIVED:
                 filed.append((name, cwd))
-            elif held is not None and session.exited and name not in held:
+            elif held is not None and ended and name not in held:
                 settled.append((name, cwd))
             else:
                 pairs.append((name, cwd))
