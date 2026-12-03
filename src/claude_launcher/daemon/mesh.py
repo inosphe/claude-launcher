@@ -12592,8 +12592,11 @@ class MeshManager:
 
         What it deliberately leaves out: the session registry. A member whose
         terminal comes back without touching the roster (a crash respawn, not
-        a held member's wake -- that one says it is owed and keeps every tick
-        visiting) is what the periodic pass is for. Counting sessions here
+        a held member's wake -- that one says it is owed and is revisited
+        every tick) is what the periodic pass is for: it waits up to
+        ``_QUIET_PASS`` for it, even while another member is owed, because
+        the ticks between full passes revisit only the owed members
+        (claunch-5m8qt). The same holds for a member that turns local. Counting sessions here
         would put every session created or dropped on THIS daemon, on any
         mesh, back to a full roster pass.
         """
@@ -12606,12 +12609,13 @@ class MeshManager:
                 len(mesh.members))
 
     async def _worker(self, mesh: Mesh) -> None:
-        # The state the last pass looked at and when it ran, so a tick that
-        # changed nothing and left nothing owed skips the roster entirely
-        # (claunch-0mgbu). ``pass_key`` is None while something is still owed
-        # -- then every tick visits, exactly as before.
+        # The state the last full pass looked at and when it ran
+        # (claunch-0mgbu), and the members that pass left owed
+        # (claunch-5m8qt). A tick whose key is still ``pass_key`` inside
+        # ``_QUIET_PASS`` visits only ``owed`` -- nobody, when nothing is owed.
         pass_key: Optional[tuple] = None
         pass_at = 0.0
+        owed: List[str] = []
         try:
             while True:
                 try:
@@ -12624,62 +12628,28 @@ class MeshManager:
                 key_started = time.monotonic()
                 key = self._delivery_key(mesh)
                 key_ms = (time.monotonic() - key_started) * 1000.0
-                # Nothing appended since the last pass, no roster change, and
-                # that pass left nothing undelivered: visiting the roster
-                # could only re-learn that. Only the visit is skipped -- the
-                # peer duties below run on this tick as they always did --
-                # and _QUIET_PASS still buys a visit, for the state changes
-                # no counter sees.
-                quiet = (pass_key == key
-                         and time.monotonic() - pass_at < _QUIET_PASS)
-                if not quiet:
-                    # One record per pass, so a slow one can say which part
-                    # of it was slow and how much input it held
-                    # (claunch-0ephi.23). Only a slow pass is written out.
-                    cost = _PassCost(
-                        members=len(mesh.members),
-                        entries=len(mesh.messages),
-                        provisional=len(mesh.provisional),
-                    )
-                    cost.started = key_started
-                    cost.key_ms = key_ms
-                    owed = False
-                    for handle in list(mesh.members):
-                        member = mesh.members.get(handle)
-                        filter_started = time.monotonic()
-                        local = (member is not None
-                                 and self._is_local(mesh, member))
-                        cost.filter_ms += (
-                            time.monotonic() - filter_started
-                        ) * 1000.0
-                        if not local:
-                            continue
-                        cost.local += 1
-                        visit_started = time.monotonic()
-                        try:
-                            if await self._deliver_to(mesh, member, cost=cost):
-                                owed = True
-                        except Exception:  # noqa: BLE001 — one member must not stall the mesh
-                            log.exception(
-                                "mesh %r: delivery to %r failed", mesh.name, handle
-                            )
-                            owed = True  # unknown state: keep visiting
-                        finally:
-                            visit_ms = (
-                                time.monotonic() - visit_started
-                            ) * 1000.0
-                            cost.deliver_ms += visit_ms
-                            if visit_ms > cost.slowest_ms:
-                                cost.slowest_ms = visit_ms
-                                cost.slowest = handle
-                    elapsed_ms = (time.monotonic() - cost.started) * 1000.0
-                    if elapsed_ms >= _SLOW_PASS_MS:
-                        self._log_pass(mesh, cost, elapsed_ms)
+                # Nothing appended since the last full pass and no roster
+                # change: a member that pass found nothing owed for can only
+                # re-learn that, so only the members it left owed are visited
+                # again (claunch-5m8qt) -- on the claunch mesh one busy
+                # recipient used to buy a visit to all 4,800 members every
+                # tick. Any append or roster change moves the key and buys a
+                # full pass on the next tick, and _QUIET_PASS still buys one
+                # for the state changes no counter sees. Only the visits are
+                # narrowed -- the peer duties below run on every tick.
+                full = (pass_key != key
+                        or time.monotonic() - pass_at >= _QUIET_PASS)
+                if full or owed:
+                    handles = list(mesh.members) if full else owed
                     # Taken BEFORE the pass: a stranded report is itself an
                     # append, and a key read after it would differ from every
                     # later tick's and never skip again.
-                    pass_key = None if owed else key
-                    pass_at = time.monotonic()
+                    owed = await self._delivery_pass(
+                        mesh, handles, key_started, key_ms
+                    )
+                    if full:
+                        pass_key = key
+                        pass_at = time.monotonic()
                 if mesh.rename_notice and self.peer_transport is not None:
                     try:
                         await self._flush_rename_notice(mesh)
@@ -12729,6 +12699,51 @@ class MeshManager:
                     log.exception("mesh %r: policy tick failed", mesh.name)
         except asyncio.CancelledError:
             pass
+
+    async def _delivery_pass(
+        self, mesh: Mesh, handles: List[str], started: float, key_ms: float
+    ) -> List[str]:
+        """Visit ``handles`` in order; return the local ones still owed.
+
+        One record per pass, so a slow one can say which part of it was slow
+        and how much input it held (claunch-0ephi.23). Only a slow pass is
+        written out. A handle that has left the roster is passed over.
+        """
+        cost = _PassCost(
+            members=len(mesh.members),
+            entries=len(mesh.messages),
+            provisional=len(mesh.provisional),
+        )
+        cost.started = started
+        cost.key_ms = key_ms
+        owed: List[str] = []
+        for handle in handles:
+            member = mesh.members.get(handle)
+            filter_started = time.monotonic()
+            local = member is not None and self._is_local(mesh, member)
+            cost.filter_ms += (time.monotonic() - filter_started) * 1000.0
+            if not local:
+                continue
+            cost.local += 1
+            visit_started = time.monotonic()
+            try:
+                if await self._deliver_to(mesh, member, cost=cost):
+                    owed.append(handle)
+            except Exception:  # noqa: BLE001 — one member must not stall the mesh
+                log.exception(
+                    "mesh %r: delivery to %r failed", mesh.name, handle
+                )
+                owed.append(handle)  # unknown state: keep visiting
+            finally:
+                visit_ms = (time.monotonic() - visit_started) * 1000.0
+                cost.deliver_ms += visit_ms
+                if visit_ms > cost.slowest_ms:
+                    cost.slowest_ms = visit_ms
+                    cost.slowest = handle
+        elapsed_ms = (time.monotonic() - cost.started) * 1000.0
+        if elapsed_ms >= _SLOW_PASS_MS:
+            self._log_pass(mesh, cost, elapsed_ms)
+        return owed
 
     @staticmethod
     def _log_pass(mesh: Mesh, cost: _PassCost, elapsed_ms: float) -> None:
@@ -12861,13 +12876,14 @@ class MeshManager:
         message is still owed and a later pass may be able to type it (the
         block is waiting on the member's turn, the batching window, the
         pacing gap, a human's hold, or a paste that did not land). The
-        delivery worker keeps visiting the roster every tick while any member
-        says that, and skips the roster only when the last pass said False
-        for every one of them (claunch-0mgbu). False also covers the cases
-        no later pass changes on its own: nothing addressed to the member,
-        an acknowledgement taken on record, and a member whose terminal is
-        gone -- that one is woken or reported, and the periodic pass picks it
-        up again after a respawn.
+        delivery worker keeps the members that say that on its owed list and
+        revisits them, and only them, every tick while the delivery key holds
+        (claunch-0mgbu, claunch-5m8qt). False also covers the cases no later
+        pass changes on its own: nothing addressed to the member, an
+        acknowledgement taken on record, and a member whose terminal is gone
+        -- that one is woken or reported, is not on the owed list, and is
+        picked up again after a respawn by the next full pass: a key change
+        or the periodic pass, at most ``_QUIET_PASS`` later.
 
         ``cost`` is the running :class:`_PassCost` of the pass this visit is
         part of (claunch-0ephi.23). Omitted by every other caller -- the
