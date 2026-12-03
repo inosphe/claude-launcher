@@ -6134,6 +6134,9 @@ _THEN: list = []
 _HANDED_TO_RUNNER: list = []
 
 
+THEN_DONE_ENV = "CLAUNCH_THEN_DONE"
+
+
 def _then_allowed(then) -> bool:
     """``--then-json`` is not a way to run a command from this gate: it names one
     step, a checkout's ``tools/preview_land.py --finish-preview <spec>``, and
@@ -6161,7 +6164,13 @@ def run_then(code: int) -> int:
     if not _THEN or _HANDED_TO_RUNNER:
         return code
     try:
-        return subprocess.run([*_THEN[0], "--exit", str(int(code))]).returncode
+        # A runner's done file: ``acquire`` took it out of the environment, so
+        # the step is told where it is (preview_land.py leaves a note beside it).
+        env = dict(os.environ)
+        done = getattr(test_window, "_runner_state", {}).get("done")
+        if done:
+            env[THEN_DONE_ENV] = str(done)
+        return subprocess.run([*_THEN[0], "--exit", str(int(code))], env=env).returncode
     except OSError as exc:
         print(f"--then could not start: {exc}", file=sys.stderr)
         return code

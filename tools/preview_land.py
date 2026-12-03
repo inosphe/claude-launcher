@@ -569,7 +569,7 @@ def _note_landing_tree(wt: str) -> None:
     before the worktree is removed, whatever the measurement concluded.
     """
     try:
-        done = json.loads(os.environ.get("CLAUNCH_WINDOW_DEFER_RUNNER") or "{}").get("done")
+        done = os.environ.get("CLAUNCH_THEN_DONE")  # changed_tests.THEN_DONE_ENV
         tree = _git(wt, "rev-parse", "HEAD^{tree}").stdout.strip()
         if done and tree:
             Path(done + LANDING_TREE_SUFFIX).write_text(tree + "\n", encoding="ascii")
