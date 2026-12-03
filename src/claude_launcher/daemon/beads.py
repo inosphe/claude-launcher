@@ -618,6 +618,18 @@ async def _acquire_blocking(lock: threading.Lock) -> None:
         raise
 
 
+def _wake_policy_waiter(future: "asyncio.Future") -> None:
+    """Complete a policy-turn waiter, unless it was cancelled meanwhile.
+
+    Scheduled onto the waiter's OWN loop (:meth:`Board._finish_policy_turn`),
+    so the ``done`` check and the ``set_result`` happen on the thread that owns
+    the future. A waiter cancelled between the schedule and this call is
+    already done, and ``set_result`` on it would raise into the loop.
+    """
+    if not future.done():
+        future.set_result(None)
+
+
 class BeadsUnavailable(cli_beads.BeadsError):
     """The board cannot be reached for this session — no ``br``, no board."""
 
@@ -3379,14 +3391,26 @@ class Board:
         #: Per board directory, how its ``policy.yaml`` looked when the custom
         #: statuses were last made sure of (:meth:`_ensure_policy`).
         self._policy_seen: Dict[str, tuple] = {}
-        #: Per board directory, one :meth:`_ensure_policy` at a time: its
-        #: stamp and write run in worker threads, so two calls for one board
-        #: would otherwise both see "not looked at" and both write. A
-        #: ``threading.Lock``, not an ``asyncio.Lock``: this runs on the
-        #: daemon loop and on the shared-reads builder's own loop, and an
-        #: asyncio lock made on one refuses to be taken on the other
+        #: Per board directory, the turn-taking lock for :meth:`_ensure_policy`.
+        #: It guards :attr:`_policy_writing` and :attr:`_policy_waiters` and
+        #: nothing else: the stamp and the write run outside it, because every
+        #: one of those asks the executor for a slot and a slot requested while
+        #: other callers queue on this lock is what deadlocked the pool
+        #: (claunch-6x2iu). A ``threading.Lock``, not an ``asyncio.Lock``: this
+        #: runs on the daemon loop and on the shared-reads builder's own loop,
+        #: and an asyncio lock made on one refuses to be taken on the other
         #: ("waiters:12 is bound to a different event loop", claunch-zsw76).
         self._policy_locks: Dict[str, threading.Lock] = {}
+        #: Board directories whose policy one caller is declaring RIGHT NOW.
+        #: Guarded by :attr:`_policy_locks`, and it is the only thing that lock
+        #: still guards: the write itself runs after the lock is released, so a
+        #: holder never asks the executor for a slot (claunch-6x2iu).
+        self._policy_writing: Set[str] = set()
+        #: Per board directory, the futures of the callers that arrived while a
+        #: declaration was in flight. The writer completes them when it is done
+        #: so those callers wait for the declaration without holding anything --
+        #: an executor slot least of all.
+        self._policy_waiters: Dict[str, List[asyncio.Future]] = {}
         #: roots whose board was already asked for (and given) claunch's
         #: custom status/type declarations. See :meth:`_ensure_declared`.
         self._declared: Dict[str, bool] = {}
@@ -3841,35 +3865,112 @@ class Board:
                 return (beads_dir.is_dir(), None)
 
         key = str(beads_dir)
-        # The common case is "already checked this exact file": two stats
-        # (already off the loop) answer it, and the lock is never taken
-        # (claunch-zsw76). The write itself stays under the lock, where the
-        # stamp is taken again -- a policy changed between the two reads is
-        # still caught, and so is the write of the caller that held the lock
-        # before this one: handing the pre-lock stamp in made each of eight
-        # concurrent callers write (the first write moves the stamp).
-        now = await asyncio.to_thread(stamp)
-        if self._policy_seen.get(key) == now:
+        while True:
+            # The common case is "already checked this exact file": two stats
+            # (off the loop) answer it and no turn is taken (claunch-zsw76).
+            now = await asyncio.to_thread(stamp)
+            if self._policy_seen.get(key) == now:
+                return
+            # The backend lookup reads the config file (``store.load``), so it
+            # cannot be inlined either -- it runs here, before the turn.
+            if backend is None:
+                backend = (await asyncio.to_thread(self.backend_for, root)
+                           if root is not None else self._backend)
+            owner, waiting = self._claim_policy_turn(key)
+            if not owner:
+                # Someone else is declaring it right now. Wait for them with
+                # NOTHING held -- no lock, and no executor slot, which is the
+                # whole point (claunch-6x2iu) -- then look again. The loop is
+                # bounded in practice: every iteration past this point is one
+                # completed declaration by another caller, and a declaration
+                # records the stamp it left, so the next look short-circuits.
+                # A caller can only loop again if yet another caller took the
+                # turn in between, and there are finitely many of those.
+                try:
+                    await waiting
+                finally:
+                    self._drop_policy_waiter(key, waiting)
+                continue
+            try:
+                await self._declare_policy(
+                    beads_dir, key, target, stamp, backend)
+            finally:
+                self._finish_policy_turn(key)
             return
-        lock = self._policy_locks.setdefault(key, threading.Lock())
-        await asyncio.to_thread(lock.acquire)
-        try:
-            await self._ensure_policy_locked(
-                beads_dir, root, key, target, stamp, backend)
-        finally:
-            lock.release()
 
-    async def _ensure_policy_locked(self, beads_dir: Path, root: Optional[Path],
-                                    key: str, target: Path, stamp,
-                                    backend: Optional[BoardBackend] = None, *,
-                                    now: Optional[tuple] = None) -> None:
-        if now is None:
-            now = await asyncio.to_thread(stamp)  # two stats: off the loop (claunch-0ephi.4)
+    def _claim_policy_turn(self, key: str):
+        """Enter ``key``'s declaration turn, or join the one in flight.
+
+        Answers ``(True, None)`` for the one caller that may declare, and
+        ``(False, future)`` for the others, whose future the declarer
+        completes when it is done.
+
+        **Nothing may be awaited between the acquire and the release here.**
+        The turn is a flag two threads set (the daemon loop and the
+        shared-reads builder's own loop, claunch-zsw76), so the window must be
+        in-memory only and short enough to block a thread on: a caller must
+        never spend an executor slot waiting for it (claunch-6x2iu).
+        """
+        lock = self._policy_locks.setdefault(key, threading.Lock())
+        with lock:
+            if key not in self._policy_writing:
+                self._policy_writing.add(key)
+                return True, None
+            waiting = asyncio.get_running_loop().create_future()
+            self._policy_waiters.setdefault(key, []).append(waiting)
+            return False, waiting
+
+    def _drop_policy_waiter(self, key: str, future) -> None:
+        """Forget a waiter that stopped waiting (cancelled, or already woken).
+
+        Synchronous for the same reason :meth:`_claim_policy_turn` is: the
+        daemon loop thread must not block on anything here, and a cancelled
+        caller must be able to drop out of the list without an ``await`` that
+        a second cancellation could interrupt.
+        """
+        lock = self._policy_locks.setdefault(key, threading.Lock())
+        with lock:
+            waiting = self._policy_waiters.get(key)
+            if not waiting:
+                return
+            if future in waiting:
+                waiting.remove(future)
+            if not waiting:
+                self._policy_waiters.pop(key, None)
+
+    def _finish_policy_turn(self, key: str) -> None:
+        """Give ``key``'s turn up and wake everyone who joined it.
+
+        Synchronous, and reached from a ``finally``: a declarer cancelled or
+        failed mid-write must still open the gate, or every caller that
+        joined this turn waits for ever.
+        """
+        lock = self._policy_locks.setdefault(key, threading.Lock())
+        with lock:
+            self._policy_writing.discard(key)
+            waiting = self._policy_waiters.pop(key, [])
+        for future in waiting:
+            if future.done():
+                continue          # the waiter was cancelled meanwhile
+            try:
+                future.get_loop().call_soon_threadsafe(_wake_policy_waiter, future)
+            except RuntimeError:  # its loop is closed; nobody is waiting
+                pass
+
+    async def _declare_policy(self, beads_dir: Path, key: str, target: Path,
+                              stamp,
+                              backend: Optional[BoardBackend] = None) -> None:
+        """Write the declaration. Runs with the TURN, not with the lock held.
+
+        :meth:`_ensure_policy` lets one declarer per board in at a time
+        (:meth:`_claim_policy_turn`), and that is what keeps eight concurrent
+        callers to one write. The ``threading.Lock`` no longer covers this:
+        everything here asks the executor for slots, which is exactly what
+        must not happen while other callers queue on a lock (claunch-6x2iu).
+        """
+        now = await asyncio.to_thread(stamp)  # two stats: off the loop (claunch-0ephi.4)
         if self._policy_seen.get(key) == now:
             return
-        if backend is None:
-            backend = (await asyncio.to_thread(self.backend_for, root)
-                       if root is not None else self._backend)
         if backend.transport != "local":
             # Stamped as looked at: this asks the same question every time
             # otherwise, and the answer cannot change while the backend is
