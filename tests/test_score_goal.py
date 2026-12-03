@@ -36,7 +36,9 @@ class Session:
     def status(self):
         return self.state
 
-    async def deliver(self, text):
+    async def deliver(self, text, *, before=None):
+        if before is not None:
+            await before()
         if callable(text):
             text = text()
         if not text:
