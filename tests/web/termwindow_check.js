@@ -102,7 +102,7 @@ new Function(
   + "let termWindowView = null; let termWindowTick = null;\n"
   + "let termWindowJudging = new Set(); let termWindowError = \"\";\n"
   + slice("windowVerdictText") + slice("windowVerdictBlock")
-  + slice("windowDeferShown") + slice("windowVerdictButtons")
+  + slice("windowDeferBlock") + slice("windowVerdictButtons")
   + slice("windowJudge") + slice("termWindowVerdict")
   + slice("renderTermWindow") + `
 Object.assign(exports, {
@@ -300,14 +300,16 @@ ctx.setPage("terminal");
   check("a waiting row can be judged too (it ends without running)",
         byClass(strip, "tw-skip").length === 1 && !byClass(strip, "tw-skip")[0].disabled);
 
-  check("a waiting row has no defer, even when deferrable",
+  // claunch-tp3ih.1 (user decision d3): the button stays and says why it is off.
+  check("a waiting row whose root cannot hand its place on shows defer, off with the reason",
         (() => {
           ctx.renderTermWindow(VIEW({
             waiting: [{ grant_id: "q8", cls: "targeted", label: "t", position: 1, ahead: 0,
                         enqueued_at: ago(5), waited_seconds: 5, reason: "", estimate: null,
                         verdict_aware: true, defer_aware: true }],
           }));
-          return byClass(strip, "tw-defer").length === 0;
+          const btn = byClass(strip, "tw-defer")[0];
+          return !!btn && btn.disabled && /cannot hand its place/.test(btn.title);
         })());
 
   check("a waiting row whose runner can take its place has defer (claunch-az237.8.3)",
@@ -323,8 +325,12 @@ ctx.setPage("terminal");
 
   /* ---- a person's defer (claunch-az237.8.1) ---- */
   ctx.renderTermWindow(VIEW({ holding: [HOLD()] }));
-  check("a run that cannot be deferred has no defer button (absent, not off)",
-        byClass(strip, "tw-defer").length === 0 && byClass(strip, "tw-skip").length === 1);
+  check("a run that cannot be deferred shows defer off, with the reason (claunch-tp3ih.1)",
+        (() => {
+          const btn = byClass(strip, "tw-defer")[0];
+          return !!btn && btn.disabled && /did not ask for it/.test(btn.title)
+            && byClass(strip, "tw-skip").length === 1;
+        })());
   ctx.renderTermWindow(VIEW({ holding: [HOLD({ defer_aware: true })] }));
   let defer = byClass(strip, "tw-defer")[0];
   check("a deferrable held run has defer beside skip and reject",

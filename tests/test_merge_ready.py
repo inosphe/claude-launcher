@@ -391,7 +391,7 @@ def test_the_recipe_measures_the_preview_and_not_the_sessions_tree(repo, capsys)
     sync = "uv sync --extra test --directory <tmp>"
     measure = (
         "uv run --directory <tmp> --no-sync python tools/changed_tests.py "
-        "--repo <tmp> --base clean-target"
+        "--repo <tmp> --base clean-target --no-defer"
     )
     assert sync in lines, out
     assert measure in lines, out

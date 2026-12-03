@@ -496,7 +496,8 @@ def _cmd_run(args) -> int:
     the command then runs under a runner (this same ``window run`` started
     again, in its own session), and on ``defer`` this process exits 75 at once
     while the runner runs the command to the end and writes its exit to the
-    done file it names.
+    done file it names. It is on by default (claunch-tp3ih.1) and the flag is
+    still accepted, so older callers and workflow prose keep working.
     """
     import shlex
     import subprocess
@@ -515,6 +516,13 @@ def _cmd_run(args) -> int:
     runner = [sys.executable, "-c",
               "import sys; from claude_launcher.cli import main; sys.exit(main())",
               *sys.argv[1:]]
+    # Defer is on by default (claunch-tp3ih.1). ``--defer-aware`` is still
+    # accepted so older callers and workflow prose do not break; it asks for
+    # what the default already is. There is no caller's flag to turn it off:
+    # a command that cannot hand its work to a runner (a tree deleted after
+    # the run) simply does not read the verdict, and the daemon refuses a
+    # defer on it (``daemon/window.py`` judge).
+    defer_aware = True
     try:
         grant = test_window.acquire(
             args.cls,
@@ -523,12 +531,12 @@ def _cmd_run(args) -> int:
             workers=args.workers or 0,
             # This root reads a person's verdict when its child ends.
             verdict_aware=True,
-            defer_aware=bool(getattr(args, "defer_aware", False)),
+            defer_aware=defer_aware,
         )
     except test_window.QueuedDefer as exc:
         # Deferred while it waited (claunch-az237.8.3): the runner takes the
         # place in the queue and runs the command; this root exits 75.
-        if not getattr(args, "defer_aware", False) or test_window.is_runner():
+        if not defer_aware or test_window.is_runner():
             print(f"window run: {exc}", file=sys.stderr)
             return 1
         try:
@@ -542,7 +550,7 @@ def _cmd_run(args) -> int:
     except test_window.WindowUnavailable as exc:
         print(f"window run: {exc}", file=sys.stderr)
         return 1
-    if getattr(args, "defer_aware", False) and grant.source == "daemon" \
+    if defer_aware and grant.source == "daemon" \
             and not test_window.is_runner():
         try:
             return test_window.run_deferrable(grant, runner)
@@ -777,10 +785,11 @@ def register(sub) -> None:
                    help="the parallel width the command uses (default: the class "
                    "ceiling); the grant's width is in $CLAUNCH_WINDOW_ADVISORY_N")
     p.add_argument("--defer-aware", action="store_true",
-                   help="let a person defer the run from the window: this "
-                   "process then exits 75 and the command runs to the end in "
-                   "a runner that writes its exit to a done file (off by "
-                   "default; claunch-az237.8.1)")
+                   help="accepted for compatibility: a person can defer this "
+                   "run from the window (on by default since claunch-tp3ih.1; "
+                   "claunch-az237.8.1). On a defer this process exits 75 and "
+                   "the command runs to the end in a runner that writes its "
+                   "exit to a done file")
     p.add_argument("command", nargs=argparse.REMAINDER,
                    help="-- then the command and its arguments")
     p.set_defaults(func=_cmd_run)

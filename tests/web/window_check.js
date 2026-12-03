@@ -167,7 +167,7 @@ new Function(
   + slice("openWindowPage") + slice("stopWindowPoll")
   + slice("refreshWindow") + slice("windowOwner") + slice("windowAge")
   + slice("windowVerdictText") + slice("windowVerdictBlock")
-  + slice("windowDeferShown") + slice("windowVerdictButtons") + slice("windowJudge")
+  + slice("windowDeferBlock") + slice("windowVerdictButtons") + slice("windowJudge")
   + slice("windowVerdictAction")
   + slice("windowEntry") + slice("windowSummary") + slice("windowLanesCard")
   + slice("windowUnwindowedSection") + slice("renderWindow") + slice("windowRenderParts") + slice("windowClockTick") + slice("renderWindowInto")
@@ -262,10 +262,14 @@ const snapshot = {
         withClass("window-actions").length === 4 &&
         withClass("window-skip").length === 4 && withClass("window-reject").length === 4,
         [withClass("window-actions").length, withClass("window-skip").length]);
-  check("only a deferrable held run has defer (claunch-az237.8.1)",
-        withClass("window-defer").length === 1 &&
+  // claunch-tp3ih.1 (user decision d3): every row carries Defer; only the
+  // deferrable one can press it, and the rest say why on the button.
+  check("every row shows defer, and only the deferrable held run can press it",
+        withClass("window-defer").length === 4 &&
+        withClass("window-defer")[0].disabled === false &&
+        withClass("window-defer").slice(1).every((b) => b.disabled) &&
         withClass("window-row")[0].words().includes("Defer"),
-        withClass("window-defer").length);
+        withClass("window-defer").map((b) => b.disabled));
   check("a forced holder, its width and a raised priority are tagged",
         withClass("window-forced").length === 1 &&
         view.words().includes("-n 8") && view.words().includes("priority 2"),
@@ -568,8 +572,8 @@ const snapshot = {
   // acquire): its buttons are off and a click sends nothing.
   const plainRow = ctx.entry(snapshot.holders[1]);
   const plainOff = plainRow.all().filter((n) => n.classes.has("window-verdict"));
-  check("a run that does not read a verdict has its buttons off",
-        plainOff.length === 2 && plainOff.every((b) => b.disabled) &&
+  check("a run that does not read a verdict has all three buttons off, with reasons",
+        plainOff.length === 3 && plainOff.every((b) => b.disabled) &&
         plainOff.every((b) => String(b.title).includes("does not read a verdict")),
         plainOff.map((b) => [b.disabled, b.title]));
   const plainBefore = ctx.sweepState().posted.length;

@@ -1520,10 +1520,19 @@ def test_the_tree_and_the_selection_still_key_a_run(repo, gate):
 # --------------------------------------------------------------------------- #
 # when the key is measured: the window can make the run wait (claunch-1cn7l)
 # --------------------------------------------------------------------------- #
-def _fake_grant(monkeypatch, during, verdict=None):
-    """Stand in for the window: run ``during`` where the wait would be."""
+def _fake_grant(monkeypatch, during, verdict=None, source="disabled"):
+    """Stand in for the window: run ``during`` where the wait would be.
+
+    ``source`` is what the stand-in grant reports, and its default is the
+    ``CLAUNCH_WINDOW=off`` grant (``"disabled"``) so the tests run in this
+    process and a case can count them. Since claunch-tp3ih.1 defer is on by
+    default, a ``"daemon"`` grant would start a runner instead; the cases that
+    need that say so and stub ``run_deferrable`` themselves.
+    """
 
     class Grant:
+        # What test_window.WindowGrant reports: the gate asks for a deferrable
+        # grant only from the daemon (changed_tests.py:5867).
         advisory_n = 1
 
         def child_env(self, base=None):
@@ -1537,6 +1546,8 @@ def _fake_grant(monkeypatch, during, verdict=None):
 
         def verdict(self):
             return verdict
+
+    Grant.source = source
 
     calls = {"n": 0}
 
@@ -2753,6 +2764,99 @@ def _facade(repo: Path, extra: dict = None) -> None:
     _seed_on_base(repo, files)
     _write(repo, "src/pkg/deep.py", "x = 2\n")
     _git(repo, "commit", "-qam", "change the module behind the facade")
+
+
+def _forget_src_importers() -> None:
+    """A new gate run (or a runner), which has parsed nothing yet."""
+    changed_tests._SRC_IMPORTERS.clear()
+
+
+def _src_cache(repo):
+    return changed_tests._import_cache_path(repo, changed_tests.SRC_IMPORT_CACHE_NAME)
+
+
+def _parse_counter(monkeypatch):
+    real = changed_tests._imported_names_from_text
+    fingerprint = changed_tests._parser_fingerprint()   # of the real parser
+    monkeypatch.setattr(changed_tests, "_parser_fingerprint", lambda: fingerprint)
+    parsed: list = []
+
+    def spy(text, pkg=""):
+        parsed.append(text)
+        return real(text, pkg)
+
+    monkeypatch.setattr(changed_tests, "_imported_names_from_text", spy)
+    return parsed
+
+
+def test_the_src_import_map_outlives_the_process_that_parsed_it(repo, monkeypatch):
+    """claunch-tp3ih.1: a deferred run's runner starts a second process that
+    parsed all of ``src`` again (6.01 s of 7.5-8.3 s of preparation). The
+    second read answers from the file under ``.git/claunch`` and parses
+    nothing, and it gives the same map."""
+    _facade(repo)
+    _forget_src_importers()
+    first = changed_tests.src_importers(repo)
+    assert _src_cache(repo).is_file(), "no cache written beside the index"
+    _forget_src_importers()
+    parsed = _parse_counter(monkeypatch)
+    assert changed_tests.src_importers(repo) == first
+    assert parsed == [], "parsed a module the cache already had"
+
+
+def test_an_edited_src_file_is_the_only_one_parsed_again_and_is_never_stale(repo, monkeypatch):
+    """The stale case the cache must not have: a file rewritten to the same
+    size, with the mtime put back (what checkout or rsync can do), still
+    changes the map, because the entry is trusted by content."""
+    _facade(repo)
+    _forget_src_importers()
+    before = changed_tests.src_importers(repo)
+    assert "pkg.deep" in before and "pkg.facade" in before["pkg.deep"]
+
+    target = repo / "src" / "pkg" / "facade.py"
+    stat = target.stat()
+    text = target.read_text()
+    swapped = text.replace("deep", "mesh")            # same length, other import
+    assert len(swapped) == len(text) and swapped != text
+    target.write_text(swapped)
+    os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    _forget_src_importers()
+    parsed = _parse_counter(monkeypatch)
+    after = changed_tests.src_importers(repo)
+    assert parsed == [swapped], "exactly the edited file is parsed again"
+    assert "pkg.facade" not in after.get("pkg.deep", set()), "a stale importer survived"
+    assert "pkg.facade" in after["pkg.mesh"]
+
+
+def test_the_src_cache_is_dropped_when_the_parser_changes_or_an_entry_is_malformed(
+        repo, monkeypatch):
+    _facade(repo)
+    _forget_src_importers()
+    expected = changed_tests.src_importers(repo)
+    cache = _src_cache(repo)
+
+    # a parser change retires every entry
+    _forget_src_importers()
+    parsed = _parse_counter(monkeypatch)
+    monkeypatch.setattr(changed_tests, "_parser_fingerprint", lambda: "another-parser")
+    assert changed_tests.src_importers(repo) == expected
+    assert len(parsed) == 4, "entries written by another parser were trusted"
+
+    # an entry of the wrong shape, a truncated file and a wrong package all miss
+    monkeypatch.undo()
+    _forget_src_importers()
+    data = json.loads(cache.read_text())
+    assert data["parser"] == "another-parser"
+    data["parser"] = changed_tests._parser_fingerprint()   # the real parser again
+    data["files"]["src/pkg/facade.py"] = ["only", "three", "items"]
+    data["files"]["src/pkg/deep.py"][0] = "some.other.package"
+    cache.write_text(json.dumps(data))
+    parsed = _parse_counter(monkeypatch)
+    assert changed_tests.src_importers(repo) == expected
+    assert len(parsed) == 2, "the two bad entries are parsed, the rest are trusted"
+    _forget_src_importers()
+    cache.write_text('{"version": 1, "files": ')      # truncated mid-write
+    assert changed_tests.src_importers(repo) == expected
 
 
 def test_a_guard_one_hop_out_is_named_when_the_selection_looks_healthy(repo, capsys):
@@ -5559,6 +5663,9 @@ def test_a_large_selection_asks_for_its_width_with_a_bounded_wait(repo, gate, mo
     seen = []
 
     class Grant:
+        # The CLAUNCH_WINDOW=off grant: this case counts the runs in this
+        # process, so the now-default deferrable path must not start a runner.
+        source = "disabled"
         advisory_n = 1
 
         def child_env(self, base=None):
@@ -5756,15 +5863,18 @@ def test_a_defer_on_the_first_sampled_pass_still_runs_the_second(
 ):
     """A deferred run goes on as if unjudged: a red first pass expands."""
     _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    # A disabled window keeps the tests in this process so both passes are
+    # counted here; what the default deferrable path does has its own cases.
     _fake_grant(monkeypatch, lambda: None, verdict=_DEFER)
     sampled_gate.state["fail"] = ["tests/test_mesh.py::test_00"]
     assert sampled_gate("--sampling") == 0, "pass 2 is green, and is the verdict"
     assert len(sampled_gate.runs()) == 2
 
 
-def test_a_defer_aware_gate_hands_its_tests_to_a_runner(repo, gate, monkeypatch):
-    """``--defer-aware``: the root asks for a deferrable grant and runs no test
-    itself; the runner is this same script with the same arguments."""
+def test_a_gate_with_no_flag_hands_its_tests_to_a_runner(repo, gate, monkeypatch):
+    """Defer is on by default (claunch-tp3ih.1): with no flag at all the root
+    asks for a deferrable grant and runs no test itself; the runner is this same
+    script with the same arguments."""
     _write(repo, "src/pkg/mesh.py", "x = 2\n")
     seen, handed = [], []
 
@@ -5782,23 +5892,53 @@ def test_a_defer_aware_gate_hands_its_tests_to_a_runner(repo, gate, monkeypatch)
     monkeypatch.setattr(changed_tests.test_window, "acquire", acquire)
     monkeypatch.setattr(changed_tests.test_window, "run_deferrable",
                         lambda grant, argv: handed.append(argv) or 75)
-    assert gate("--defer-aware") == 75
+    assert gate() == 75
     assert seen[0]["defer_aware"] is True
     assert gate.runs() == 0, "the root runs no test"
     (argv,) = handed
     assert argv[0] == sys.executable
     assert Path(argv[1]) == Path(changed_tests.__file__).resolve()
     assert argv[2:] == ["--repo", str(repo), "--base", "master",
-                        "--receipts", str(gate.receipts), "--defer-aware"]
+                        "--receipts", str(gate.receipts)]
 
-    # Without the flag nothing changes: no defer_aware, no runner.
-    seen.clear()
-    handed.clear()
-    _fake_grant(monkeypatch, lambda: None)
+
+def test_the_old_flag_is_still_accepted_and_changes_nothing(repo, gate, monkeypatch):
+    """``--defer-aware`` is kept so callers and workflow prose that pass it do
+    not break; it asks for what is now the default (claunch-tp3ih.1)."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    seen, handed = [], []
+
+    class Grant:
+        source = "daemon"
+        advisory_n = 1
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(changed_tests.test_window, "acquire",
+                        lambda *a, **kw: seen.append(kw) or Grant())
+    monkeypatch.setattr(changed_tests.test_window, "run_deferrable",
+                        lambda grant, argv: handed.append(argv) or 75)
+    assert gate("--defer-aware") == 75
+    assert seen[0]["defer_aware"] is True
+    (argv,) = handed
+    assert "--defer-aware" in argv, "the flag rides the runner's argv unchanged"
+
+
+def test_the_internal_no_defer_turns_the_runner_off(repo, gate, monkeypatch):
+    """``--no-defer`` is the one way off, and it is not a caller's choice:
+    preview_land (the tree it measured is deleted) and improv-worker-v2's
+    mode=main rounds (their landing step is skipped) are the two.
+    """
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    seen, handed = [], []
     monkeypatch.setattr(changed_tests.test_window, "acquire",
                         lambda *a, **kw: seen.append(kw) or _plain_grant())
-    assert gate("--no-reuse") == 0
-    assert seen[0]["defer_aware"] is False and handed == []
+    monkeypatch.setattr(changed_tests.test_window, "run_deferrable",
+                        lambda grant, argv: handed.append(argv) or 75)
+    assert gate("--no-defer") == 0
+    assert seen[0]["defer_aware"] is False
+    assert handed == [] and gate.runs() == 1, "the tests run in this process"
 
 
 
@@ -5806,9 +5946,10 @@ def test_a_gate_deferred_while_waiting_hands_its_place_and_files_nothing(
     repo, gate, monkeypatch
 ):
     """claunch-az237.8.3: a defer while the run waits is QueuedDefer. A
-    ``--defer-aware`` root hands the place to its runner (same argv) and
-    exits 75 with no receipt -- the runner files the measured one. Without
-    the flag nothing is handed and the run cannot tell (no receipt)."""
+    deferrable root hands the place to its runner (same argv) and exits 75 with
+    no receipt -- the runner files the measured one. With ``--no-defer``
+    (the default is now on, claunch-tp3ih.1) nothing is handed and the run
+    cannot tell (no receipt)."""
     _write(repo, "src/pkg/mesh.py", "x = 2\n")
     grant = changed_tests.test_window.WindowGrant(
         "targeted", "g-q", 1, "daemon", 0.0, None, _owns=False)
@@ -5821,26 +5962,75 @@ def test_a_gate_deferred_while_waiting_hands_its_place_and_files_nothing(
     monkeypatch.setattr(changed_tests.test_window, "acquire", deferred)
     monkeypatch.setattr(changed_tests.test_window, "defer_waiting",
                         lambda e, argv: handed.append((e, argv)) or 75)
-    assert gate("--defer-aware") == 75
+    assert gate() == 75
     assert gate.runs() == 0
     [(got, argv)] = handed
-    assert got is exc and argv[-1] == "--defer-aware"
+    assert got is exc
     assert Path(argv[1]) == Path(changed_tests.__file__).resolve()
     assert list(changed_tests.receipts_dir(repo, gate.receipts).glob("*.json")) == []
 
     handed.clear()
-    assert gate() == changed_tests.CANNOT_TELL
+    assert gate("--no-defer") == changed_tests.CANNOT_TELL
     assert handed == [] and gate.runs() == 0
 
 
-def test_the_runner_of_a_defer_aware_gate_runs_the_tests(repo, gate, monkeypatch):
+def test_the_runner_of_a_gate_runs_the_tests_and_starts_no_runner(repo, gate, monkeypatch):
+    """Whether the default or the old flag got it here, a runner runs the tests
+    in this process. ``is_runner()`` is what stops it starting a second runner
+    for the same argv."""
     _write(repo, "src/pkg/mesh.py", "x = 2\n")
     monkeypatch.setattr(changed_tests.test_window, "acquire", lambda *a, **kw: _plain_grant())
     monkeypatch.setattr(changed_tests.test_window, "is_runner", lambda: True)
     monkeypatch.setattr(changed_tests.test_window, "run_deferrable",
                         lambda *a: pytest.fail("a runner starts no runner"))
-    assert gate("--defer-aware") == 0
+    assert gate() == 0
     assert gate.runs() == 1
+    assert gate("--defer-aware") == 0, "the old flag is still accepted"
+
+
+def test_a_runner_of_a_nested_gate_is_inherited_not_re_deferrable(repo, gate, monkeypatch):
+    """``claunch window run -- ... changed_tests.py`` puts two layers of the
+    default on at once (claunch-tp3ih.1 nested case, parent review m-34abcbe8,
+    reviewer note on stubbing ``acquire``).
+
+    Nothing in the chain is stubbed: the outer root's daemon grant gives the
+    environment the wrapped command gets (``WindowGrant.child_env``, which
+    ``cli_window`` hands the command), that environment is this process's, and
+    the inner gate's real ``test_window.acquire`` reads it. It gets an
+    inherited grant, and ``is_runner()`` is false because only the outer
+    runner holds ``_runner_state``. So the inner gate measures in this process:
+    one runner for the pair, not two.
+    """
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    outer = changed_tests.test_window.WindowGrant(
+        "targeted", "g-outer", 2, "daemon", 0.0, None)
+    env = outer.child_env({})
+    for name in (changed_tests.test_window.WINDOW_DEFER_RUNNER_ENV,
+                 changed_tests.test_window.WINDOW_MODE_ENV):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        if name.startswith("CLAUNCH_WINDOW"):
+            monkeypatch.setenv(name, value)
+    monkeypatch.setattr(changed_tests.test_window, "_runner_state", {})
+    monkeypatch.setattr(changed_tests.test_window, "run_deferrable",
+                        lambda *a: pytest.fail("the inner layer must not start a runner"))
+    grants = []
+    real_acquire = changed_tests.test_window.acquire
+
+    def spy(*a, **kw):
+        grant = real_acquire(*a, **kw)
+        grants.append((kw, grant))
+        return grant
+
+    monkeypatch.setattr(changed_tests.test_window, "acquire", spy)
+    # The inner gate asked for a deferrable grant (it did not say --no-defer),
+    # but what the environment gives it is the outer grant: it measures here.
+    assert gate() == 0
+    kw, grant = grants[0]
+    assert kw["defer_aware"] is True, "it did ask"
+    assert (grant.source, grant.grant_id) == ("inherited", "g-outer")
+    assert not changed_tests.test_window.is_runner()
+    assert gate.runs() == 1, "but it ran the tests itself: one runner for the pair"
 
 
 def _plain_grant():

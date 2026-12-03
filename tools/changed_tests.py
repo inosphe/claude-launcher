@@ -1297,13 +1297,18 @@ def _entry_names(entry) -> Optional[List[str]]:
     return names
 
 
-def _import_cache_path(repo: Path) -> Optional[Path]:
+def _import_cache_path(repo: Path, name: str = "test-imports-v2.json") -> Optional[Path]:
     git = _git_dir(repo)
-    return None if git is None else git / "claunch" / "test-imports-v2.json"
+    return None if git is None else git / "claunch" / name
 
 
-def _read_import_cache(repo: Path) -> Optional[dict]:
-    path = _import_cache_path(repo)
+#: The ``src`` import map's file in the same directory (claunch-tp3ih.1). Its
+#: own file so a rewrite of one map never costs the other its entries.
+SRC_IMPORT_CACHE_NAME = "src-imports-v1.json"
+
+
+def _read_import_cache(repo: Path, name: str = "test-imports-v2.json") -> Optional[dict]:
+    path = _import_cache_path(repo, name)
     if path is None:
         return None
     try:
@@ -1318,8 +1323,10 @@ def _read_import_cache(repo: Path) -> Optional[dict]:
     return files if isinstance(files, dict) else None
 
 
-def _write_import_cache(repo: Path, entries: Dict[str, list]) -> None:
-    path = _import_cache_path(repo)
+def _write_import_cache(
+    repo: Path, entries: Dict[str, list], name: str = "test-imports-v2.json"
+) -> None:
+    path = _import_cache_path(repo, name)
     if path is None:
         return
     payload = {
@@ -1421,6 +1428,17 @@ def src_importers(repo: Path) -> dict:
     key = str(repo.resolve())
     cached = _SRC_IMPORTERS.get(key)
     if cached is None:
+        # Parsing 900+ files is ~6 s and a runner (defer on by default,
+        # claunch-tp3ih.1) does it a second time, so the per-file names are
+        # reused across processes under the same rule as test_imports: an
+        # entry is trusted only when the file's content still hashes to what
+        # it was parsed from (mtime and size alone are a hint, never the
+        # answer), and a change to the parser drops them all. The names a
+        # file yields depend on its content and its path (its package), and
+        # the path is the entry's key and slot 0 records the package it was
+        # resolved against, so a change to that rule misses too.
+        stored = _read_import_cache(repo, SRC_IMPORT_CACHE_NAME) or {}
+        current: dict = {}
         cached = {}
         for path in sorted((repo / "src").rglob("*.py")):
             rel = path.relative_to(repo).as_posix()
@@ -1431,9 +1449,25 @@ def src_importers(repo: Path) -> dict:
                 pkg = mod
             else:
                 pkg = mod.rsplit(".", 1)[0] if "." in mod else ""
-            for target in _imported_names(path, pkg):
+            fingerprint = _content_fingerprint(path)
+            names = None
+            if fingerprint is not None:
+                digest, text = fingerprint
+                entry = stored.get(rel)
+                known = _entry_names(entry)
+                if known is not None and entry[0] == pkg and entry[2] == digest:
+                    names = set(known)
+                    current[rel] = entry
+                else:
+                    names = _imported_names_from_text(text, pkg)
+                    current[rel] = [pkg, 0, digest, sorted(names)]
+            else:
+                names = _imported_names(path, pkg)
+            for target in names:
                 cached.setdefault(target, set()).add(mod)
         _SRC_IMPORTERS[key] = cached
+        if current != stored:
+            _write_import_cache(repo, current, SRC_IMPORT_CACHE_NAME)
     return cached
 
 
@@ -5210,11 +5244,23 @@ def main(argv: Optional[list] = None) -> int:
         "--defer-aware",
         action="store_true",
         help=(
-            "let a person defer this run from the window (claunch-az237.8.1): "
-            "the tests run in a runner process, and on a defer this process "
-            "exits 75 at once while the runner runs them to the end and files "
-            "the receipt with the real result and the verdict. Off by default"
+            "accepted for compatibility, and now the default (claunch-tp3ih.1): "
+            "a daemon grant runs its tests in a runner process, and on a defer "
+            "this process exits 75 at once while the runner runs them to the end "
+            "and files the receipt with the real result and the verdict. Kept so "
+            "callers and workflow prose that still pass it are not broken"
         ),
+    )
+    # The one way to turn the default off, and not a caller's choice: a run that
+    # cannot hand its tree to a runner asks for it (preview_land.py: the tree it
+    # measured is deleted after it), and improv-worker-v2's mode=main rounds do
+    # (their landing step is skipped, so a deferred row has nothing to be landed
+    # by and stays unsettled — claunch-tp3ih.1 d-mode-main). Suppressed from
+    # --help so it does not read as an option a person picks.
+    ap.add_argument(
+        "--no-defer",
+        action="store_true",
+        help=argparse.SUPPRESS,
     )
     ap.add_argument(
         "--with-tail",
@@ -5791,7 +5837,9 @@ def main(argv: Optional[list] = None) -> int:
             min_wait=WIDE_WAIT if wide else 0.0,
             # This root reads a person's verdict (run_and_record).
             verdict_aware=True,
-            defer_aware=bool(args.defer_aware),
+            # Defer is on by default (claunch-tp3ih.1): the header bar's Defer
+            # button shows for this run unless the caller said --no-defer.
+            defer_aware=not args.no_defer,
             **borrow,
         )
     except test_window.RemoteResult as exc:
@@ -5819,7 +5867,9 @@ def main(argv: Optional[list] = None) -> int:
         # A person deferred this run while it waited (claunch-az237.8.3): the
         # same command, as this root's runner, takes the run's place in the
         # queue, runs the tests and files the receipt; this root exits 75.
-        if not args.defer_aware or test_window.is_runner():
+        # ``--no-defer`` asked for no runner at all, and a runner must not start
+        # another one for the same command (it runs the same argv).
+        if args.no_defer or test_window.is_runner():
             print(f"cannot run selected tests: {exc}", file=sys.stderr)
             return CANNOT_TELL
         runner = [sys.executable, str(Path(__file__).resolve()),
@@ -5848,10 +5898,13 @@ def main(argv: Optional[list] = None) -> int:
         print(f"cannot run selected tests: {exc}", file=sys.stderr)
         return CANNOT_TELL
 
-    if args.defer_aware and grant.source == "daemon" and not test_window.is_runner():
-        # A deferrable run (claunch-az237.8.1): the same command runs the
-        # tests as this root's runner and takes this grant; this process only
-        # waits, and exits 75 if a person defers the run.
+    if not args.no_defer and grant.source == "daemon" \
+            and not test_window.is_runner():
+        # A deferrable run (claunch-az237.8.1), now the default (claunch-tp3ih.1):
+        # the same command runs the tests as this root's runner and takes this
+        # grant; this process only waits, and exits 75 if a person defers the run.
+        # Only a daemon grant: CI and ``CLAUNCH_WINDOW=off`` runs keep them in
+        # this process, and a runner never starts another runner.
         runner = [sys.executable, str(Path(__file__).resolve()),
                   *(sys.argv[1:] if argv is None else argv)]
         try:

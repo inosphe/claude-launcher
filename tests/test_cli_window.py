@@ -188,6 +188,10 @@ def test_window_run_holds_a_grant_for_any_command_and_reports_its_exit(monkeypat
 
     class _Grant:
         grant_id = "g-run"
+        # The CLAUNCH_WINDOW=off grant: defer (on by default since
+        # claunch-tp3ih.1) starts a runner only for a daemon grant, and this
+        # case is about the command running in this process.
+        source = "disabled"
 
         def child_env(self):
             import os
@@ -225,6 +229,9 @@ def test_window_run_keeps_a_nested_pytests_own_report(monkeypatch):
     reports = []
     grant = type("G", (), {"grant_id": "g2", "child_env": lambda self: None,
                            "release": lambda self: None,
+                           # no runner: this case is about a nested pytest's own
+                           # report, and defer is on by default (claunch-tp3ih.1)
+                           "source": "disabled",
                            "verdict": lambda self: None})()
     monkeypatch.setattr(test_window, "acquire", lambda cls, **kw: grant)
     monkeypatch.setattr(test_window, "report_result", lambda *a: reports.append(a))
@@ -257,6 +264,7 @@ def test_window_run_turns_a_verdict_into_its_exit(monkeypatch, capsys):
 
     class _Grant:
         grant_id = "g3"
+        source = "disabled"   # see the case above: no runner, the command runs here
 
         def child_env(self):
             return None
@@ -341,9 +349,10 @@ def test_status_tags_a_request_lent_to_another_machine():
     assert "borrowed by box2 (testing)" in line
 
 
-def test_window_run_defer_aware_hands_the_command_to_a_runner(monkeypatch, tmp_path):
-    # claunch-az237.8.1: --defer-aware runs nothing here; the runner is this
-    # same `window run` started again, and its entry really is the CLI.
+def test_window_run_hands_the_command_to_a_runner_with_no_flag(monkeypatch, tmp_path):
+    # claunch-az237.8.1, default on since claunch-tp3ih.1: a plain `window run`
+    # runs nothing here; the runner is this same `window run` started again, and
+    # its entry really is the CLI.
     import subprocess
     import sys
     from claude_launcher import test_window
@@ -364,35 +373,45 @@ def test_window_run_defer_aware_hands_the_command_to_a_runner(monkeypatch, tmp_p
     monkeypatch.setattr(test_window, "acquire", acquire)
     monkeypatch.setattr(test_window, "run_deferrable",
                         lambda grant, argv: handed.append(argv) or 75)
-    monkeypatch.setattr(sys, "argv", ["claunch", "window", "run", "--defer-aware", "--", "true"])
+    monkeypatch.setattr(sys, "argv", ["claunch", "window", "run", "--", "true"])
     marker = tmp_path / "ran"
     args = _run_args(sys.executable, "-c", f"open({str(marker)!r}, 'w').write('x')")
-    args.defer_aware = True
     assert cli_window._cmd_run(args) == 75
     assert seen[0]["defer_aware"] is True and seen[-1] == "release"
     assert not marker.exists(), "the root runs no command"
     (argv,) = handed
     assert argv[0] == sys.executable and argv[1] == "-c"
-    assert argv[3:] == ["window", "run", "--defer-aware", "--", "true"]
+    assert argv[3:] == ["window", "run", "--", "true"]
     shown = subprocess.run([*argv[:3], "window", "run", "--help"],
                            capture_output=True, text=True, timeout=60)
     assert shown.returncode == 0 and "--defer-aware" in shown.stdout
 
-    # Off by default: a plain run asks for no defer.
+    # The old flag is still accepted and asks for what is now the default.
     seen.clear()
+    monkeypatch.setattr(sys, "argv", ["claunch", "window", "run", "--defer-aware", "--", "true"])
+    args = _run_args(sys.executable, "-c", "pass")
+    args.defer_aware = True
+    assert cli_window._cmd_run(args) == 75
+    assert seen[0]["defer_aware"] is True
+
+    # A non-daemon grant (CLAUNCH_WINDOW=off, CI) keeps the command in this
+    # process: the default asks for defer, but no runner is started.
+    seen.clear()
+    handed.clear()
     monkeypatch.setattr(test_window, "acquire", lambda cls, **kw: seen.append(kw) or type(
-        "G", (), {"grant_id": "g", "child_env": lambda self: None,
+        "G", (), {"grant_id": "g", "source": "disabled",
+                  "child_env": lambda self: None, "advisory_n": 1,
                   "release": lambda self: None, "verdict": lambda self: None})())
     monkeypatch.setattr(cli_window, "_reported", lambda gid: True)
     assert cli_window._cmd_run(_run_args(sys.executable, "-c", "pass")) == 0
-    assert seen[0]["defer_aware"] is False
+    assert seen[0]["defer_aware"] is True and handed == []
 
 
 
 def test_window_run_deferred_while_waiting_hands_its_place_to_a_runner(monkeypatch, tmp_path):
     # claunch-az237.8.3: a defer that comes while the run waits is raised as
-    # QueuedDefer; a --defer-aware root hands the place to the same command
-    # line and exits 75; without --defer-aware nothing is handed.
+    # QueuedDefer; a deferrable root (the default since claunch-tp3ih.1) hands
+    # the place to the same command line and exits 75.
     import sys
     from claude_launcher import test_window
 
@@ -417,15 +436,17 @@ def test_window_run_deferred_while_waiting_hands_its_place_to_a_runner(monkeypat
     assert got is exc and argv[3:] == ["window", "run", "--defer-aware", "--", "true"]
 
     handed.clear()
-    args.defer_aware = False
+    # Inside its own runner no root hands its place on again: the runner is the
+    # same argv, so that would start a second runner for one run.
+    monkeypatch.setattr(test_window, "is_runner", lambda: True)
     assert cli_window._cmd_run(args) == 1
     assert handed == [] and not marker.exists()
+    monkeypatch.setattr(test_window, "is_runner", lambda: False)
 
     def refused(e, argv):
         raise test_window.WindowUnavailable("no place")
 
     monkeypatch.setattr(test_window, "defer_waiting", refused)
-    args.defer_aware = True
     assert cli_window._cmd_run(args) == 1
 
 def test_window_run_as_a_runner_keeps_the_commands_exit_on_a_defer(monkeypatch, capsys):

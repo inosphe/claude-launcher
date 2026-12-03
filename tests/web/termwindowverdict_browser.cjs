@@ -5,8 +5,9 @@
    its button), Skip asks for a confirmation with a reason and posts exactly
    one verdict, Cancel posts nothing, the judged row then says how it counts
    with its buttons off, and the buttons of a borrowed row and of a run that
-   does not read a verdict are off. A deferrable run (claunch-az237.8.1) has a
-   Defer button that asks before it posts; the other rows have none. */
+   does not read a verdict are off. Every row carries a Defer button
+   (claunch-tp3ih.1): a deferrable run's asks before it posts, and the others
+   are off with the reason on the button itself. */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -109,10 +110,20 @@ const server = http.createServer(async (req, res) => {
     }, { x: box.x + box.width / 2, y: box.y + box.height / 2 });
     assert.ok(top, 'nothing covers the skip button');
 
-    // Defer is there only on the deferrable row, and asks first.
-    assert.equal(await lines.nth(0).locator('.tw-defer').count(), 1, 'a deferrable run has defer');
+    // Every row carries Defer; a row that cannot be deferred says why instead
+    // of hiding the button (claunch-tp3ih.1, user decision d3).
+    for (const n of [0, 1, 2, 3]) {
+      assert.equal(await lines.nth(n).locator('.tw-defer').count(), 1,
+        `row ${n} shows Defer, off or on`);
+    }
+    assert.match(await lines.nth(1).locator('.tw-defer').getAttribute('title'),
+      /does not read a verdict/, 'a run that reads no verdict says so on Defer');
+    assert.match(await lines.nth(2).locator('.tw-defer').getAttribute('title'),
+      /borrowed/, 'a borrowed run says so on Defer');
+    assert.match(await lines.nth(3).locator('.tw-defer').getAttribute('title'),
+      /did not ask for it/, 'a request that never offered defer says so');
     for (const n of [1, 2, 3]) {
-      assert.equal(await lines.nth(n).locator('.tw-defer').count(), 0, `row ${n} has no defer`);
+      assert.ok(await lines.nth(n).locator('.tw-defer').isDisabled(), `row ${n} defer is off`);
     }
     const heldDefer = lines.nth(0).locator('.tw-defer');
     assert.ok(await heldDefer.isVisible() && await heldDefer.isEnabled());
@@ -148,6 +159,8 @@ const server = http.createServer(async (req, res) => {
     assert.match(await lines.nth(0).textContent(), /ending: skip by user \(web\) — counted as passed: flaky harness/);
     assert.ok(await lines.nth(0).locator('.tw-skip').isDisabled(), 'a judged run cannot be judged again');
     assert.ok(await lines.nth(0).locator('.tw-reject').isDisabled());
+    assert.ok(await lines.nth(0).locator('.tw-defer').isDisabled());
+    assert.match(await lines.nth(0).locator('.tw-defer').getAttribute('title'), /already judged/);
     assert.deepEqual(errors, []);
     console.log('termwindowverdict_browser: buttons, borrowed-off, dismiss, POST, judged row passed');
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
