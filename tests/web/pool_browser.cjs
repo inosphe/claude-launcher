@@ -501,6 +501,13 @@ const server = http.createServer((req, res) => {
     /* The lease and queued-job rows keep their action buttons off the row's
        text at a wide and a narrow width (claunch-i5bqz.25): the rectangles of
        each button and of each body span are compared. */
+    // The user's screenshot condition (claunch-i5bqz.25): a lease issued 18h48m
+    // ago whose last report is 3 minutes old, so its age text is long. It is
+    // added here, after the single-lease checks above, and drawn with l-1.
+    registry.leases.push({ lease_id: "l-2", worker_id: "w-a2", state: "active", phase: "testing",
+      issued_at: iso(67680), last_progress_at: iso(180),
+      job: { kind: "sweep", workspace: "claunch", commit: "fedcba9876543210", origin: { session: "s9" } } });
+    await refresh();
     const buttonsOverBody = () => page.evaluate(() => {
       const textRect = (node) => {
         const range = document.createRange();
