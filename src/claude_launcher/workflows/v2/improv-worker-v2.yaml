@@ -9152,9 +9152,9 @@ procedures:
               # `claunch gate`로 부른다. 이 정의는 모든 저장소로 배포되므로,
               # claude-launcher에만 있는 tools/landed_check.py를 상대 경로로 부르면
               # 다른 저장소에서 python이 exit 2(판정 불가와 같은 값)를 내고 회차마다
-              # landed-unclear 질문이 뜬다(claunch-eyajw). claude-launcher 체크아웃
-              # 안에서는 claunch gate가 그 체크아웃의 tools/landed_check.py를 실행한다
-              # (cli_gate).
+              # landed-unclear 질문이 뜬다(claunch-eyajw). claunch gate landed-check는
+              # 체크아웃 안과 밖 모두 설치된 패키지의 사본을 실행한다(cli_gate,
+              # claunch-kst3n).
               # 착지 기록은 저장소도 말한다(gds6-zvwm.1): 이 프로브가 재는
               # 체크아웃(세션 자신의 것, 없으면 런 디렉터리)의 <remote> URL이
               # 기록의 repo가 아니거나 기록의 tip이 그 체크아웃에 없으면
