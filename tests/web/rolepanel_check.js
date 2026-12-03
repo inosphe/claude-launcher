@@ -123,7 +123,7 @@ new Function(
   stubs
   + sliceConst("const QUICKJOB_FALLBACK = {")
   + slice("qjWorktreeOn") + slice("qjWorktreeName")
-  + slice("spawnReport") + slice("spawnPreflightNote") + slice("spawnHardBlocks")
+  + slice("spawnReport") + slice("spawnPreflightNote")
   + slice("postSpawn")
   + slice("spawnMissingSources") + slice("spawnSourceNote")
   + slice("qjStamp") + slice("idleNudgeText")
@@ -158,7 +158,7 @@ const QJ_ROUTES = () => ({
   "GET /api/roles": { doc: { roles: [{ name: "leader" }, { name: "worker" }] } },
   "GET /api/cflow/workflows": { doc: { workflows: ["improv-worker", "review"] } },
   "GET /api/sessions/lead1/children":
-    { doc: { can_spawn: true, children_remaining: 3 } },
+    { doc: { can_spawn: true, blocked_by: [] } },
 });
 
 const qjParts = (box) => {
@@ -205,7 +205,7 @@ async function main() {
   check("workflow picker lands on the yaml default",
     p.wf.value === "improv-worker", p.wf && p.wf.value);
   check("worktree default is read from the yaml", p.wt && p.wt.checked === true);
-  check("capability line reports the slots", texts(box).includes("3 child slot(s) left"));
+  check("no child-slot count is shown", !texts(box).includes("slot(s) left"));
   check("spawn is armed once the sets are in", p.spawn.disabled === false);
 
   /* the poll must not rebuild the form under a half-typed task */
@@ -291,84 +291,26 @@ async function main() {
     fix && fix.body);
   check("...and frees the button", qjParts(stale).spawn.disabled === false);
 
-  /* ---- the child cap is a warning here, not a wall ----------------------
-     spawn.py reports the SOFT cap in soft_blocked_by alone now: can_spawn
-     stays true and blocked_by is empty, because the cap warns and lets the
-     spawn through. The panel has to keep the button AND say the cap was
-     reached -- a leader at 4/4 that loses the button loses the one press
-     that reaches the wizard, and a leader that loses the sentence spawns a
-     fifth worker without being told it did. */
-  ctx.drop();
-  routes = QJ_ROUTES();
-  routes["GET /api/sessions/lead1/children"] = {
-    doc: {
-      can_spawn: true,
-      blocked_by: [],
-      soft_blocked_by: [
-        "child limit reached (4 running/4) — spawning anyway is allowed " +
-        "and the daemon counts it against you",
-      ],
-      children_remaining: 0,
-    },
-  };
-  ctx.resetOpens();
-  const capped = ctx.sessQuickJob(data);
-  await settle();
-  check("the child cap keeps the button alive",
-    qjParts(capped).spawn.disabled === false);
-  check("...and says which cap was reached",
-    texts(capped).includes("child limit reached (4 running/4)"),
-    texts(capped).slice(-260));
-  check("...and says the spawn goes through anyway",
-    texts(capped).includes("spawning anyway is allowed"),
-    texts(capped).slice(-260));
-  await qjParts(capped).spawn.fire("click");
-  await settle();
-  check("a capped leader still reaches the wizard", ctx.opens().length === 1,
-    ctx.opens().length);
-
-  /* A daemon old enough to fold the cap into blocked_by as well: the panel
-     subtracts it (spawnHardBlocks) rather than reading a wall into it. */
-  ctx.drop();
-  routes = QJ_ROUTES();
-  routes["GET /api/sessions/lead1/children"] = {
-    doc: {
-      can_spawn: false,
-      blocked_by: ["child limit reached (4/4)"],
-      soft_blocked_by: ["child limit reached (4/4)"],
-      children_remaining: 0,
-    },
-  };
-  ctx.resetOpens();
-  const folded = ctx.sessQuickJob(data);
-  await settle();
-  check("an old daemon's folded cap is still not a wall",
-    qjParts(folded).spawn.disabled === false);
-  await qjParts(folded).spawn.fire("click");
-  await settle();
-  check("...and still reaches the wizard", ctx.opens().length === 1,
-    ctx.opens().length);
-
-  /* A hard block sitting UNDER the soft one still closes the panel: nothing
-     about the child cap undoes the depth ceiling. */
+  /* ---- a block closes the panel ----------------------------------------
+     There is no child cap. What spawn.py still blocks on (spawning switched
+     off, the depth ceiling) arrives in blocked_by, and that alone takes the
+     button away. */
   ctx.drop();
   routes = QJ_ROUTES();
   routes["GET /api/sessions/lead1/children"] = {
     doc: {
       can_spawn: false,
       blocked_by: ["depth limit reached (3/3)"],
-      soft_blocked_by: ["child limit reached (4/4)"],
-      children_remaining: 0,
     },
   };
   ctx.resetOpens();
   const both = ctx.sessQuickJob(data);
   await settle();
-  check("a hard block outranks the soft cap",
+  check("a block closes the panel",
     qjParts(both).spawn.disabled === true);
-  check("...and the note quotes the HARD one",
+  check("...and the note quotes it",
     texts(both).includes("depth limit reached"), texts(both).slice(-200));
-  check("...and the soft cap alone opens no wizard",
+  check("...and opens no wizard",
     ctx.opens().length === 0, ctx.opens().length);
 
   /* ---- a picker emptied by a failed fetch says so, and refuses to save ---
@@ -391,9 +333,6 @@ async function main() {
     texts(dead).includes("not because there is nothing to offer"));
   check("...and Save is shut so it cannot overwrite the yaml",
     dp.save.disabled === true);
-  // The slot count must not paint over the warning.
-  check("...the warning outranks the slot count",
-    !texts(dead).includes("3 child slot(s) left"), texts(dead).slice(-200));
   // Spawning is still allowed: the wizard is where the pick is finally made,
   // and it raises its own warning. Only the silent WRITE is forbidden.
   check("...but dispatch still works", dp.spawn.disabled === false);

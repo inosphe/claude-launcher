@@ -237,7 +237,6 @@ def test_a_policy_locked_row_is_not_remembered(home, monkeypatch):
     """
     locked = {
         "can_spawn": True, "blocked_by": [], "depth": 0, "max_depth": 3,
-        "children_used": 0, "children_remaining": 3,
         # profile stays the parent's: the row is shown, greyed, with the
         # parent's own answer in it
         "may_choose": [], "spawnable_harnesses": [], "workspaces": [],
@@ -263,7 +262,6 @@ def test_a_policy_locked_row_is_not_remembered(home, monkeypatch):
 
 LOCKED_REPORT = {
     "can_spawn": True, "blocked_by": [], "depth": 0, "max_depth": 3,
-    "children_used": 0, "children_remaining": 3,
     "may_choose": [], "spawnable_harnesses": [], "workspaces": [],
     "profiles": ["work", "ds4"],
 }

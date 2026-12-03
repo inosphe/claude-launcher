@@ -331,7 +331,7 @@ steps:
         판독의 순서로), 필요 시 spawn/재배정
       - 위임: 일감이 쌓이거나 내 턴이 남의 작업으로 채워지면 그 자리에서
         자식 세션을 spawn해 넘긴다 — 리더의 손은 결정·통합·조정이고,
-        생산은 워커의 몫이다. 슬롯은 `children`이 답하고(budget), 코드에
+        생산은 워커의 몫이다. spawn 가능 여부는 `children`이 답하고(`blocked_by`), 코드에
         닿는 자식은 워크트리를 하나씩 준다. **spawn에 workflow를 적지
         않는다** — 이 런의 짝(default_child_cflow: improv-worker)이 자식에
         붙고, 그게 이 워크플로가 짝을 선언하는 이유다(mesh-delegate 스킬로

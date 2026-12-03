@@ -548,12 +548,10 @@ def test_the_policy_refuses_with_403_not_400(home, tmp_path):
     """A refused spawn is well-formed, so it is not a bad request — the
     distinction is what tells an agent to stop retrying and ask a human.
 
-    Provoked with ``over_limit: false``, because the child cap on its own no
-    longer refuses: it warns and lets the spawn through. Asking to be held to
-    it is what still produces the 403 this is about.
+    Provoked with the depth limit, the one count limit left.
     """
     _register_py_harness()
-    store.update(lambda doc: doc.update({"spawn": {"max_children": 1}}))
+    store.update(lambda doc: doc.update({"spawn": {"max_depth": 1}}))
 
     async def run():
         mgr = _manager()
@@ -566,11 +564,10 @@ def test_the_policy_refuses_with_403_not_400(home, tmp_path):
             )
             assert resp.status == 201
             resp = await client.post(
-                "/api/sessions/lead/children",
-                json={"name": "w2", "over_limit": False}, headers=BEARER,
+                "/api/sessions/w1/children", json={"name": "w1a"}, headers=BEARER
             )
             assert resp.status == 403
-            assert "max_children" in (await resp.json())["error"]
+            assert "max_depth" in (await resp.json())["error"]
 
             await mgr.shutdown_all()
         finally:
@@ -579,13 +576,10 @@ def test_the_policy_refuses_with_403_not_400(home, tmp_path):
     asyncio.run(run())
 
 
-def test_the_child_cap_spawns_anyway_without_a_warning(home, tmp_path):
-    """The default at the cap: a 201 with the child in it, and no warning.
-
-    This is the whole point of the soft cap. A leader standing at 4/4 with a
-    P0 to hand out gets the fifth worker on the same call it asked for it,
-    instead of a 403 that costs it a turn to read and answer.
-    """
+def test_a_parent_may_have_any_number_of_children_without_a_warning(home, tmp_path):
+    """No child cap: a 201 with the child in it, and no warning, however many
+    the parent already has. A stale ``max_children`` key in the config, even
+    one that would have refused everything, changes nothing."""
     _register_py_harness()
     store.update(lambda doc: doc.update({"spawn": {"max_children": 1}}))
 
@@ -599,7 +593,7 @@ def test_the_child_cap_spawns_anyway_without_a_warning(home, tmp_path):
                 "/api/sessions/lead/children", json={"name": "w1"}, headers=BEARER
             )
             assert resp.status == 201
-            assert "warnings" not in await resp.json()   # a slot was free
+            assert "warnings" not in await resp.json()
 
             resp = await client.post(
                 "/api/sessions/lead/children", json={"name": "w2"}, headers=BEARER
@@ -607,9 +601,9 @@ def test_the_child_cap_spawns_anyway_without_a_warning(home, tmp_path):
             assert resp.status == 201
             body = await resp.json()
             assert body["session"]["name"] == "w2"
-            assert "warnings" not in body   # the cap is crossed silently
+            assert "warnings" not in body
 
-            # And the child is really there, holding a slot of its own.
+            # And the child is really there.
             assert sorted(mgr.live_children("lead")) == ["w1", "w2"]
 
             await mgr.shutdown_all()
@@ -619,15 +613,10 @@ def test_the_child_cap_spawns_anyway_without_a_warning(home, tmp_path):
     asyncio.run(run())
 
 
-def test_ending_a_child_at_the_cap_makes_room_for_the_next(home, tmp_path):
-    """What the refusal above tells the agent to do, actually working.
-
-    The message says to end one first, so ending one has to be enough — with
-    the exited record counted the agent would follow that advice, be refused
-    again, and have no way left to tell a full daemon from a stuck one.
-    """
+def test_an_ended_child_stays_in_the_tree_but_not_among_the_live_ones(home, tmp_path):
+    """The exited record stays (``respawn`` reads it); ``live_children`` is
+    the running ones only."""
     _register_py_harness()
-    store.update(lambda doc: doc.update({"spawn": {"max_children": 1}}))
 
     async def run():
         mgr = _manager()
@@ -644,7 +633,6 @@ def test_ending_a_child_at_the_cap_makes_room_for_the_next(home, tmp_path):
             assert resp.status == 200
             await _wait_for(lambda: mgr.get("w1").exited, "w1 to exit")
 
-            # the replacement the refusal invited — one call, not two
             resp = await client.post(
                 "/api/sessions/lead/children", json={"name": "w2"}, headers=BEARER
             )
@@ -660,9 +648,8 @@ def test_ending_a_child_at_the_cap_makes_room_for_the_next(home, tmp_path):
     asyncio.run(run())
 
 
-def test_children_reports_the_subtree_and_the_remaining_budget(home, tmp_path):
+def test_children_reports_the_subtree_and_what_may_be_spawned(home, tmp_path):
     _register_py_harness()
-    store.update(lambda doc: doc.update({"spawn": {"max_children": 3}}))
 
     async def run():
         mgr = _manager()
@@ -682,7 +669,7 @@ def test_children_reports_the_subtree_and_the_remaining_budget(home, tmp_path):
             body = await resp.json()
             assert [c["name"] for c in body["children"]] == ["w1"]
             assert body["descendants"] == ["w1", "w1a"]  # the whole subtree
-            assert body["children_remaining"] == 2
+            assert "children_remaining" not in body
             assert body["can_spawn"] is True
 
             await mgr.shutdown_all()
@@ -1395,11 +1382,10 @@ def test_a_session_that_fails_to_start_does_not_leave_its_mesh_seat_behind(
 
 
 def test_an_agent_ends_the_child_it_spawned(home, tmp_path):
-    """The counterpart of the POST: a slot given back by the one who took it.
+    """The counterpart of the POST: ending a child the session spawned.
 
     Without it a session could grow a team and never retire it — every child
-    is a live terminal against the spawn budget, and the only way to end one
-    was to ask a human.
+    is a live terminal, and the only way to end one was to ask a human.
     """
     _register_py_harness()
 
@@ -1411,8 +1397,7 @@ def test_an_agent_ends_the_child_it_spawned(home, tmp_path):
             mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
             caps = await (await client.get(
                 "/api/sessions/lead/children", headers=BEARER)).json()
-            before = (caps["children_used"], caps["children_remaining"])
-            assert before[0] == 0
+            assert caps["children"] == []
 
             resp = await client.post(
                 "/api/sessions/lead/children", json={"name": "w1"}, headers=BEARER
@@ -1421,7 +1406,7 @@ def test_an_agent_ends_the_child_it_spawned(home, tmp_path):
             assert mgr.children("lead") == ["w1"]
             caps = await (await client.get(
                 "/api/sessions/lead/children", headers=BEARER)).json()
-            assert caps["children_used"] == 1
+            assert [c["name"] for c in caps["children"]] == ["w1"]
 
             resp = await _approved_child_kill(client, "lead", "w1")
             assert resp.status == 200
@@ -1436,13 +1421,8 @@ def test_an_agent_ends_the_child_it_spawned(home, tmp_path):
             last = mm.mesh_info(mesh, state="all")["members"][-1]
             assert last["reachability"] == "exited"
 
-            # and the slot came back on THAT call, not on a second one. The
-            # first cut of this counted exited children against the cap, so
-            # `kill` freed the terminal and kept the budget — which reads as
-            # working right up until someone tries to spawn a replacement.
             caps = await (await client.get(
                 "/api/sessions/lead/children", headers=BEARER)).json()
-            assert (caps["children_used"], caps["children_remaining"]) == before
             assert caps["can_spawn"] is True
             # the child list still shows it: the record is what respawn needs
             assert [c["name"] for c in caps["children"]] == ["w1"]
@@ -1450,8 +1430,7 @@ def test_an_agent_ends_the_child_it_spawned(home, tmp_path):
             # calling again changes nothing, and says so. This used to drop
             # the record, which put the destructive step exactly where a
             # caller reaches when the first call looked like it had not
-            # worked — and the first real use did look like that, because of
-            # the budget bug asserted just above. The retry deleted a record
+            # worked. The retry deleted a record
             # that was supposed to stay respawnable, and stranded the mesh
             # row naming it. A retry an agent can be induced into must be safe.
             resp = await client.post(

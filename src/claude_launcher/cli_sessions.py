@@ -681,11 +681,6 @@ def _cmd_spawn(args: argparse.Namespace) -> int:
         k: v
         for k, v in (
             ("name", args.name),
-            # True only. The cap crosses by default, so "did not say" has to
-            # reach the daemon as an ABSENT key -- and the False that
-            # --within-limit sets is put back below, past the truthy filter
-            # that would otherwise swallow it.
-            ("over_limit", getattr(args, "over_limit", None)),
             ("fork", getattr(args, "fork", False)),
             ("mesh", args.mesh),
             # DEPRECATED --as (claunch-exo1o): warned about below and sent
@@ -737,12 +732,6 @@ def _cmd_spawn(args: argparse.Namespace) -> int:
         payload["beads"] = False
     elif getattr(args, "issue_pending", False):
         payload["beads"] = "existing-pending"
-    # Same shape, same reason as `beads` above: `over_limit: False` is the
-    # answer --within-limit gives, and the comprehension keeps only truthy
-    # values, so it has to be set after or "hold me to the cap" would read as
-    # "you did not say" and cross it.
-    if getattr(args, "over_limit", None) is False:
-        payload["over_limit"] = False
     # And again: the daemon prompt rides by default, so only the False that
     # --no-daemon-prompt sets is ever sent.
     if getattr(args, "no_daemon_prompt", False):
@@ -3994,18 +3983,6 @@ def register(sub) -> None:
         "harness and a parent that has one, and cannot be combined with "
         "--workspace or --worktree: claude keeps transcripts per directory, "
         "so a child started elsewhere would find nothing to open",
-    )
-    p_spawn.add_argument(
-        "--over-limit", dest="over_limit", action="store_true", default=None,
-        help="spawn past the parent's child cap (spawn.max_children). This "
-        "is what happens anyway -- the cap is soft and crossing it is "
-        "silent, with no warning -- so the flag only says it out loud",
-    )
-    p_spawn.add_argument(
-        "--within-limit", dest="over_limit", action="store_false", default=None,
-        help="be REFUSED at the parent's child cap instead of spawned past it "
-        "-- the strict reading of spawn.max_children, which a fan-out loop "
-        "should be stopped dead by",
     )
     p_spawn.add_argument("-s", "--name", help="child session name")
     p_spawn.add_argument(

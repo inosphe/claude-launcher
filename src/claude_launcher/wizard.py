@@ -2953,26 +2953,6 @@ class SpawnWizard(Form):
         )
         parent.select(get("parent") or here or "")
 
-        # Only exists while the parent's child cap is actually reached (shown
-        # by _rebuild_for_parent), and pre-answered yes when it does: the cap
-        # warns rather than refusing, so this row reports a crossing that is
-        # about to happen and offers the strict reading to whoever wants it.
-        # A row that is always there stops being read.
-        over_limit = ChoiceField(
-            key="over_limit", label="Over limit", hidden=True,
-            hint="the child cap is soft: it warns and lets the spawn "
-                 "through (the parent may end up at, say, 5/4). Answer no "
-                 "to be refused at the cap instead",
-            options=[
-                Option("yes - spawn past it, with a warning", True),
-                Option("no - hold me to the cap, refuse", False),
-            ],
-        )
-        # Only a recalled NO needs moving: yes is where the row already
-        # stands, and an unanswered row means "did not say", which is yes.
-        if get("over_limit") is False:
-            over_limit.select(False)
-
         name = TextField(
             key="name", label="Name", placeholder="(auto)",
             hint="the child's session name, how every other command refers to it",
@@ -3170,7 +3150,7 @@ class SpawnWizard(Form):
         )
         attach.select(bool(get("attach")))
         return [
-            parent, over_limit, name, profile, model, effort, borrow, null, fork,
+            parent, name, profile, model, effort, borrow, null, fork,
             project, workspace,
             *worktree_fields(""), codex_yolo, codex_sandbox,
             *self._tool_fields, args_field,
@@ -3609,18 +3589,12 @@ class SpawnWizard(Form):
         info = self._session(parent)
         report = self._report
 
-        used = report.get("children_used")
-        left = report.get("children_remaining")
+        depth = report.get("depth")
         self.field("parent").hint = (
             "the session this one becomes a child of"
-            if used is None else
-            f"child of this one: {used} running, {left} left "
-            f"(depth {report.get('depth')}/{report.get('max_depth')})"
+            if depth is None else
+            f"child of this one (depth {depth}/{report.get('max_depth')})"
         )
-        # The override row exists only when the daemon says the cap is what
-        # stands in the way AND says it is soft (an older daemon reports no
-        # soft_blocked_by, and would refuse the override anyway).
-        self.field("over_limit").hidden = not report.get("soft_blocked_by")
 
         may = report.get("may_choose") or []
         # The report carries the names when the field is unlocked (the same
@@ -3782,47 +3756,13 @@ class SpawnWizard(Form):
             ))
             return out
         blocked = list(self._report.get("blocked_by") or [])
-        soft = list(self._report.get("soft_blocked_by") or [])
-        # The soft cap is not in ``blocked_by`` any more -- it does not
-        # refuse. It becomes a refusal only where the operator ASKED for one,
-        # which is the no on this row, and then it is theirs to take back.
-        if soft and self._cap_answer() is False:
-            blocked = blocked + [b for b in soft if b not in blocked]
-        elif soft:
-            # ...and subtracted where a daemon old enough to fold it into
-            # both lists put it there. That daemon still honours the
-            # `over_limit: true` this form is about to send, so stopping on
-            # its fold would refuse a spawn it would have allowed.
-            blocked = [b for b in blocked if b not in soft]
         if blocked:
-            fix = (
-                "the Over limit row says no: answer yes to spawn past the "
-                "cap with a warning, or free a slot ('claunch kill-session "
-                "<child>')"
-                if soft and all(b in soft for b in blocked) else
-                "pick another parent, or free a slot "
-                "('claunch kill-session <child>')"
-            )
-            out.append(("parent", "; ".join(blocked) + " - " + fix))
+            out.append((
+                "parent",
+                "; ".join(blocked) + " - pick another parent",
+            ))
         out.extend(check_worktree(self))
         return out
-
-    def _cap_answer(self) -> Optional[bool]:
-        """What the Over limit row says, or ``None`` when it was not asked.
-
-        Three-valued because the daemon's default is three-valued: absent
-        means "did not say", which crosses the cap with a warning, and only an
-        explicit ``False`` asks to be refused at it. Collapsing that to a bool
-        would send a no nobody gave.
-
-        Read through the hidden flag, like borrow reads through its disable:
-        an answer given while the row was shown, on a parent that then changed
-        to one with slots free, must not travel as an override nobody was
-        asked about.
-        """
-        if self.field("over_limit").hidden:
-            return None
-        return bool(self.value("over_limit"))
 
     # -- the answers ----------------------------------------------------- #
     def apply(self, args: Any) -> Any:
@@ -3833,7 +3773,6 @@ class SpawnWizard(Form):
         are the daemon's, unchanged.
         """
         args.parent = self.value("parent")
-        args.over_limit = self._cap_answer()
         args.name = self.value("name")
         args.harness = None
         # Read through the disable, like borrow and args below: a value
@@ -3973,11 +3912,6 @@ class SpawnWizard(Form):
 
     def summary(self) -> str:
         parts = ["child of " + str(self.value("parent"))]
-        answer = self._cap_answer()
-        if answer is True:
-            parts.append("over the child cap")
-        elif answer is False:
-            parts.append("held to the child cap")
         if self.value("profile"):
             parts.append("profile " + str(self.value("profile")))
         if not self.field("model").hidden and self.value("model"):

@@ -556,7 +556,7 @@ def test_spawned_forks_launch_with_family_routing_and_keep_it_on_restore(upstrea
     project.mkdir(parents=True, exist_ok=True)
     (project / f"{parent.conversation_id}.jsonl").write_text("{}")
     policy = spawn.SpawnPolicy.load()
-    child = spawn.check(policy, {"fork": True}, parent=parent.to_dict(), depth=0, children=0)
+    child = spawn.check(policy, {"fork": True}, parent=parent.to_dict(), depth=0)
     child = harness.normalize(harness.SessionDef.from_dict({**child, "name": "copy"}))
     argv, env, _ = harness.build_command(child)
     assert "--fork-session" in argv

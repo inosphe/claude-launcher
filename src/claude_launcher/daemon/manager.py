@@ -2092,12 +2092,13 @@ class SessionManager:
 
         ``exempt_depth`` is handed to :func:`claude_launcher.spawn.check` as
         the keyword of the same name -- the daemon's own say-so that this one
-        child is not counted against ``max_depth``/``max_children``. Never
+        child is not counted against ``max_depth``. Never
         read from ``request``; see the policy function for why.
 
         ``warnings`` is passed straight down to
         :func:`claude_launcher.spawn.check`, which appends to it what the
-        policy *allowed but wants said* — a crossed child cap, today. The
+        policy *allowed but wants said* — a project default workspace the
+        policy keeps the child out of, today. The
         caller owns the list because it is the caller that has somewhere to
         put it: the API turns it into a field of the 201 body.
 
@@ -2143,7 +2144,6 @@ class SessionManager:
             parent=session.sdef.to_dict(),
             # A root has no parent whose depth or brood it adds to.
             depth=self.depth(placed) if placed else 0,
-            children=len(self.live_children(placed)) if placed else 0,
             warnings=warnings,
             exempt_depth=exempt_depth,
             person_fields=person_fields,
@@ -2243,7 +2243,6 @@ class SessionManager:
         return spawn_mod.capabilities(
             spawn_mod.SpawnPolicy.load(),
             depth=self.depth(parent),
-            children=len(self.live_children(parent)),
             # For 'fork' alone: whether there is a conversation to copy is a
             # fact about this session, not about the policy.
             parent=session.sdef.to_dict() if session else None,
@@ -2632,22 +2631,10 @@ class SessionManager:
     def live_children(self, name: str) -> List[str]:
         """Direct children of ``name`` that are still running.
 
-        What the spawn budget counts, and the only place the distinction is
-        drawn: the tree, :meth:`descendants` and :meth:`commands` all need the
-        exited record, or an agent could neither see what it built nor drop
-        the record of a child it had just ended.
-
-        A budget that counted the exited would make ``kill`` half a tool —
-        the terminal is gone, the slot is not, and the agent has to end the
-        same child twice to spawn again. It is a cap on how many agents are
-        running at once, so it counts the ones that are.
-
-        The trade is that ``claunch respawn`` can now put a parent one over
-        the cap, since the slot it left is gone by the time it comes back.
-        That is a human's explicit call on a session that already existed,
-        and the plain create path has never been budget-checked either; the
-        report clamps ``children_remaining`` at zero and says the limit is
-        reached, which is true.
+        The only place the running/exited distinction is drawn: the tree,
+        :meth:`descendants` and :meth:`commands` all need the exited record,
+        or an agent could neither see what it built nor drop the record of a
+        child it had just ended.
         """
         return [
             n for n in self._tree_snapshot()[1].get(name, ())

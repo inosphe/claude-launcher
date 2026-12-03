@@ -674,7 +674,7 @@ def test_the_monitor_notice_goes_to_the_driver_not_the_scope_name(tmp_path):
 
 def test_session_spawn_refused_falls_back_to_next_executor(tmp_path):
     def spawn(parent_name, body):
-        raise cflow2_exec.SpawnRefused("spawn policy: max_children reached")
+        raise cflow2_exec.SpawnRefused("spawn policy: max_depth reached")
 
     clock = _clock(FakeManager(FakeSession("own", str(tmp_path))), spawn=spawn)
     clock.scan()
@@ -684,7 +684,7 @@ def test_session_spawn_refused_falls_back_to_next_executor(tmp_path):
     rec = RunStore(str(tmp_path), "own").load_state()["delegations"][did]
     assert rec["executor"] == "subagent" and rec["status"] == "pending"
     fb = [e for e in _events(tmp_path, "fallback") if e.get("delegation") == did]
-    assert fb and fb[-1]["route"] == "session -> subagent" and "max_children" in fb[-1]["cause"]
+    assert fb and fb[-1]["route"] == "session -> subagent" and "max_depth" in fb[-1]["cause"]
 
 
 def test_session_refused_with_no_other_executor_goes_inline(tmp_path):

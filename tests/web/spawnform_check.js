@@ -86,7 +86,7 @@ function box(id) {
     },
   };
 }
-for (const id of ["parent-hint", "new-fork-row", "new-over-row", "new-over-text",
+for (const id of ["parent-hint", "new-fork-row",
                   "new-model-row", "new-effort-row",
                   "new-claude-runtime", "new-claude-runtime-hint",
                   "new-claude-compact-hint",
@@ -94,7 +94,6 @@ for (const id of ["parent-hint", "new-fork-row", "new-over-row", "new-over-text"
                   "new-pi-runtime", "new-pi-runtime-hint"]) {
   box_[id] = box(id);
 }
-box_["new-over-row"].classes.add("hidden");
 box_["new-claude-runtime"].classes.add("hidden");
 box_["new-codex-runtime"].classes.add("hidden");
 box_["new-pi-runtime"].classes.add("hidden");
@@ -133,7 +132,6 @@ const form = {
   codex_yolo: control(""), codex_sandbox: control(""),
   fork_parent: control(""),
   role: picker([["(no role)", ""], ["worker", "worker"]]),
-  over_limit: control(""),
 };
 form.profile.value = "work";
 form.harness.value = "claude";
@@ -218,7 +216,6 @@ new Function(
    slice("spawnParent"), slice("syncSpawnMode"),
    slice("syncSpawnProfileRow"), slice("pickProjectWhenEmpty"),
    slice("syncSpawnProjectRow"), slice("syncSpawnCwdRow"),
-   slice("syncSpawnOverRow"),
    // The permission row's open gate, shared with the submit's confirm step
    // (skipconfirm_check pins the other half of that pair).
    slice("newClaudePermissionOpen"),
@@ -425,7 +422,6 @@ async function main() {
     may_choose: ["args", "model", "effort", "borrow", "null_token", "profile", "worktree"],
     spawnable_harnesses: [],
     workspaces: [{ name: "repo", path: "F:/repo", exists: true }],
-    soft_blocked_by: [],
   };
   await ctx.policy();
   check("the report was fetched for the parent named", fetched, ["lead"]);
@@ -683,8 +679,7 @@ async function main() {
         box_["new-pi-runtime-hint"].textContent,
         "no builtin tools · inherited from pilot (spawn.allow_args)");
   check("a locked panel sends no tools key", "tools" in ctx.fields(form, {}), false);
-  reports.pilot = { may_choose: ["args"], spawnable_harnesses: [],
-                    soft_blocked_by: [] };
+  reports.pilot = { may_choose: ["args"], spawnable_harnesses: [], };
   await ctx.policy();
   check("the args unlock hands the rows back",
         form._piToolInputs[0].input.disabled, false);
@@ -710,49 +705,9 @@ async function main() {
   check("...and the Pi tools panel goes down with the harness",
         box_["new-pi-runtime"].classList.contains("hidden"), true);
 
-  /* The soft child cap: shown, PRE-TICKED, and only while the daemon says
-     the cap is reached. The cap warns rather than refusing, so the row is
-     there to report the crossing and to let anyone who wants the strict
-     reading untick it — not to collect a permission the daemon no longer
-     asks for. */
-  check("no cap reached, no over-limit row",
-        box_["new-over-row"].classList.contains("hidden"), true);
-  reports.lead.soft_blocked_by = ["child limit reached (4 running/4)"];
-  await reread("lead");
-  check("a parent at its limit is told, and the crossing is pre-answered",
-        [box_["new-over-row"].classList.contains("hidden"),
-         box_["new-over-text"].textContent
-           .startsWith("child limit reached (4 running/4)"),
-         form.over_limit.checked],
-        [false, true, true]);
-  check("the pre-tick travels", ctx.fields(form, {}).over_limit, true);
-  /* Untick = "hold me to the cap", and THAT has to travel too: it is the one
-     answer that changes what the daemon does, and a falsy-dropping payload
-     builder would swallow it into "you did not say", which crosses. */
-  form.over_limit.checked = false;
-  check("an untick travels as a false, not as nothing",
-        ctx.fields(form, {}).over_limit, false);
-  /* A re-sync on the SAME parent must not put the tick back over that
-     untick: the row is synced by more than the parent changing under it (the
-     session list refreshing does it too), and re-answering yes on every
-     sync would quietly undo the one answer that changes anything.
-     Deliberately not `reread`, which clears the parent first: that hides the
-     row, and a hidden row's answer is cleared on purpose — see below. */
-  ctx.sync();
-  await ctx.policy();
-  check("a re-sync on the same parent leaves the untick alone",
-        [box_["new-over-row"].classList.contains("hidden"),
-         form.over_limit.checked],
-        [false, false]);
-  /* ...and a slot freed while the form stood open takes the row and every
-     answer with it: an answer to a question no longer asked must not travel
-     as a silent override, in either direction. */
-  reports.lead.soft_blocked_by = [];
-  await reread("lead");
-  check("a freed slot takes the row and the answer with it",
-        [box_["new-over-row"].classList.contains("hidden"),
-         form.over_limit.checked, ctx.fields(form, {}).over_limit],
-        [true, false, undefined]);
+  /* There is no child cap: no row, no answer, nothing in the payload. */
+  check("the form has no over-limit row", box_["new-over-row"], undefined);
+  check("no over_limit travels", ctx.fields(form, {}).over_limit, undefined);
 
   /* The fork: offered here, because this parent is claude and has a
      conversation pinned. */
@@ -777,8 +732,7 @@ async function main() {
 
   /* A report that arrives after the pick moved on is dropped: it describes a
      parent this form is no longer building a child of. */
-  reports.quiet = { may_choose: ["profile"], spawnable_harnesses: [],
-                    soft_blocked_by: [] };
+  reports.quiet = { may_choose: ["profile"], spawnable_harnesses: [], };
   const late = ctx.policy();
   form.parent.value = "pi";
   ctx.sync();
@@ -911,11 +865,10 @@ async function main() {
       model: "sonnet", cwd: "F:/repo" });
   ctx.setSessions(SESSIONS);
   ctx.refresh();
-  const modelOpen = { may_choose: ["model"], spawnable_harnesses: [],
-                      soft_blocked_by: [] };
+  const modelOpen = { may_choose: ["model"], spawnable_harnesses: [], };
   reports.rec = modelOpen;
   reports.rec2 = modelOpen;
-  reports.shut = { may_choose: [], spawnable_harnesses: [], soft_blocked_by: [] };
+  reports.shut = { may_choose: [], spawnable_harnesses: [], };
   await reread("rec");
   check("nothing remembered: the row starts on the parent's model",
         [form.model.disabled, form.model.value], [false, "sonnet"]);

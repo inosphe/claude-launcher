@@ -465,14 +465,14 @@ def test_a_spawned_child_carries_the_answer(home):
               "cwd": "/tmp/p", "args": [], "env": {}, "effort": None}
 
     child = spawn.check(spawn.SpawnPolicy.load(), {"auto_key_switch": True},
-                        parent=parent, depth=0, children=0)
+                        parent=parent, depth=0)
 
     assert child["auto_key_switch"] is True
     # The field is a session's own answer, not an inherited one: a request
     # that says nothing leaves the child at its default rather than copying
     # the parent's setting.
     plain = spawn.check(spawn.SpawnPolicy.load(), {}, parent=parent,
-                        depth=0, children=0)
+                        depth=0)
     assert "auto_key_switch" not in plain
 
 

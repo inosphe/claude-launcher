@@ -151,7 +151,7 @@ function buildForm() {
   f.model = select([""]);
   f.effort = select(["", "low", "high"]);
   for (const n of ["skip_permissions", "codex_yolo", "codex_sandbox",
-                   "auto_compact", "over_limit", "score_goal"]) f[n] = checkbox();
+                   "auto_compact", "score_goal"]) f[n] = checkbox();
   f.args = el("input");
   f.mesh = select([""]);
   f.role = select(OFFER.roles[""]);

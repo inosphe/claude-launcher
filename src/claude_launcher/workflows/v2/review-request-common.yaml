@@ -75,7 +75,7 @@ fragments:
         `--dry-run`을 빼지 않는다 — rotation 전략이면 커서를 옮기는 resolve가
         아래 1의 profile 항목에서 한 번 더 불려, 스폰 한 번에 커서가 두 칸
         움직이고 엔트리가 둘인 티어에서는 늘 같은 엔트리가 고정된다.
-      · 1 — 자식 리뷰어를 세운다. `children`으로 남은 슬롯을 본 뒤
+      · 1 — 자식 리뷰어를 세운다. `children`으로 spawn이 허용되는지(`blocked_by`) 본 뒤
         MCP `spawn`(또는 `claunch spawn`)에:
           handle: 주지 않는다 (리뷰어의 mesh handle은 그 세션 이름이다 —
                   claunch-exo1o. 주어도 데몬이 버린다)

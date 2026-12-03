@@ -885,26 +885,19 @@ def test_the_two_no_issue_answers_travel_as_two_values_of_one_key(
     assert body(*new, "--issue-pending")["beads"] == "existing-pending"
 
 
-def test_the_child_cap_flags_are_three_valued(home):
-    """"Did not say" has to reach the daemon as an ABSENT key.
-
-    The cap crosses by default, so a `False` default would send "hold me to
-    the cap" on every plain `claunch spawn` — the exact refusal this stopped
-    giving. Three states, three answers: None / True / False.
-    """
+def test_the_child_cap_flags_are_gone(home):
+    """There is no child cap to opt into or out of: ``--over-limit`` and
+    ``--within-limit`` are not ``spawn`` options any more."""
     parser = cli.build_parser()
-    assert parser.parse_args(["spawn"]).over_limit is None
-    assert parser.parse_args(["spawn", "--over-limit"]).over_limit is True
-    assert parser.parse_args(["spawn", "--within-limit"]).over_limit is False
+    assert not hasattr(parser.parse_args(["spawn"]), "over_limit")
+    for flag in ("--over-limit", "--within-limit"):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["spawn", flag])
 
 
-def test_the_child_cap_answer_reaches_the_payload(home, monkeypatch, capsys):
-    """...and survives the truthy filter that builds the request body.
-
-    `over_limit: False` is a real answer and a falsy value at once, which is
-    what the payload comprehension drops. It has to be put back, or the one
-    flag that still asks for a refusal would silently do nothing.
-    """
+def test_the_spawn_payload_carries_no_child_cap_answer(home, monkeypatch, capsys):
+    """The request body has no ``over_limit`` key, and the other flags still
+    reach it."""
     from claude_launcher import cli_sessions, daemon_client
 
     posts = []
@@ -922,9 +915,7 @@ def test_the_child_cap_answer_reaches_the_payload(home, monkeypatch, capsys):
         run("spawn", *flags)
         return posts[-1][1]
 
-    assert "over_limit" not in body()               # did not say
-    assert body("--over-limit")["over_limit"] is True
-    assert body("--within-limit")["over_limit"] is False
+    assert "over_limit" not in body()
     assert body("--model", "terra")["model"] == "terra"
     assert body("--model", "")["model"] == ""
     # tools: absent inherits, `none` is the empty list the truthy filter

@@ -1100,18 +1100,18 @@ def test_spawn_inherits_gates_and_resets_tools(home):
     _profile_on("work", "ds", harness="pi")
     parent = {"name": "p", "harness": "pi", "profile": "work", "cwd": str(home), "tools": ["full_read"]}
     policy = spawn_mod.SpawnPolicy(allow_args=False)
-    child = spawn_mod.check(policy, {"name": "c"}, parent=parent, depth=0, children=0)
+    child = spawn_mod.check(policy, {"name": "c"}, parent=parent, depth=0)
     assert child["tools"] == ["full_read"]
     with pytest.raises(spawn_mod.SpawnDenied):
-        spawn_mod.check(policy, {"name": "c", "tools": []}, parent=parent, depth=0, children=0)
+        spawn_mod.check(policy, {"name": "c", "tools": []}, parent=parent, depth=0)
     policy = spawn_mod.SpawnPolicy(allow_args=True, allow_profile=True)
-    child = spawn_mod.check(policy, {"name": "c", "tools": "none"}, parent=parent, depth=0, children=0)
+    child = spawn_mod.check(policy, {"name": "c", "tools": "none"}, parent=parent, depth=0)
     assert child["tools"] == []
-    child = spawn_mod.check(policy, {"name": "c", "tools": ["full_read"]}, parent=parent, depth=0, children=0)
+    child = spawn_mod.check(policy, {"name": "c", "tools": ["full_read"]}, parent=parent, depth=0)
     assert child["tools"] == ["full_read"]
     # A harness flip drops the inherited choice unless the request set one.
     profile.create("cl")
-    child = spawn_mod.check(policy, {"name": "c", "profile": "cl"}, parent=parent, depth=0, children=0)
+    child = spawn_mod.check(policy, {"name": "c", "profile": "cl"}, parent=parent, depth=0)
     assert "tools" not in child
 
 

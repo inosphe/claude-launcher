@@ -249,7 +249,7 @@ def test_a_refused_quick_fork_route_falls_back_inline(tmp_path):
     mgr = FakeManager(FakeSession("own", str(tmp_path)))
 
     def refuse(parent, body):
-        raise cflow2_exec.SpawnRefused("spawn policy: max_children reached")
+        raise cflow2_exec.SpawnRefused("spawn policy: max_depth reached")
 
     clock = cflow2_clock.Cflow2Clock(mgr, poll=5, probe_runner=None, threaded=False,
                                      fork=refuse, context_left=lambda s: (500_000, "stub"),
