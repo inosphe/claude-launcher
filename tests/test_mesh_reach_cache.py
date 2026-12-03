@@ -484,11 +484,19 @@ def test_a_role_write_alone_moves_the_key_and_flips_the_answer(home):
 def test_persist_def_alone_moves_the_key(home):
     """``def_rev`` moves the key on its own, with nothing else moving.
 
-    Every path that raises ``roster_version`` also calls ``_persist_def``, so
-    in production this axis is redundant with that one today. The test asserts
-    the axis works rather than that it is unique: if ``_persist_def`` ever
-    stops raising ``def_rev``, or the key stops reading it, a stale link table
-    outlives the definition write that changed it.
+    What this measures is that the axis *works*, not that it is *independent*.
+    Nine of ``roster_version``'s ten writers also call ``_persist_def``, which
+    raises this counter too, so at those sites either one alone would carry
+    the key; the tenth, ``_sync_guest_once``, raises ``roster_version`` and
+    ``remote_lineage_rev`` together and not this one (see the section comment
+    above, and ``test_a_guest_reporting_its_lineage_moves_the_key``, which
+    pins that). So no single write is measured by this counter and nothing
+    else -- which is also why a mutation that removes ``def_rev`` reddens this
+    test while leaving the sync path's green.
+
+    If ``_persist_def`` ever stops raising ``def_rev``, or the key stops
+    reading it, a stale link table outlives the definition write that changed
+    it.
     """
     mgr, mm, mesh = _cousins()
     assert mesh.connected("w1", "rev") is False
