@@ -602,9 +602,9 @@ def _cmd_refs(args) -> int:
 
     ``--preview`` reads the landing preview refs instead
     (``daemon/preview_refs.py``, claunch-c3o8x): ``refs/claunch/preview/*``,
-    which nothing used to reclaim. It needs ``--older-than`` -- there is no
-    default, because 1,866 rows make a missing argument a bulk plan -- and it
-    follows the same dry-run-unless-``--apply`` shape."""
+    which nothing used to reclaim. ``--older-than`` defaults to
+    :data:`PREVIEW_DEFAULT_OLDER_THAN` days and the plan prints the age it
+    used; it follows the same dry-run-unless-``--apply`` shape."""
     if getattr(args, "preview", False):
         return _cmd_preview_refs(args)
     client = _client()
