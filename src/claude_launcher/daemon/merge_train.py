@@ -142,7 +142,8 @@ def collect_requests(manager, mesh=None, *, runs_of=None, common_of=None
 
     if runs_of is None:
         cache: Dict[str, List[str]] = {}
-        runs_of = lambda cwd, session: merge_status.leader_runs(cwd, session, cache)  # noqa: E731
+        runs_of = lambda cwd, session: merge_status.leader_runs(  # noqa: E731
+            cwd, session, cache, workflow=LEADER_WORKFLOW)
     if common_of is None:
         from ..cflow import landing as cflow_landing
         common_of = cflow_landing.common_dir

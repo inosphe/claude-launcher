@@ -701,6 +701,42 @@ def test_collect_requests_reads_the_switch_from_the_real_run_state(tmp_path, mon
     executors.register(None)
 
 
+def test_collect_requests_reads_no_chart_of_a_run_that_is_not_a_leader_run(tmp_path, monkeypatch):
+    """Every session's main run is listed on each tick; only the leader runs are
+    kept. Their charts were read first and dropped after -- 276 charts, 88% of
+    a step's CPU (claunch-1jy63.3). The rows are the same; the other charts
+    are not read."""
+    from claude_launcher.cflow2 import executors, layers, runtime, store as store2
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    executors.register(None)
+    cwd = str(tmp_path / "co")
+    Path(cwd).mkdir()
+    runtime.start(layers.load("improv-leader-v2"), cwd=cwd, scope="s29@main", caps={},
+                  now=1_000_000.0, driver="s29")
+    runtime.collection_op("push", "landing", cwd=cwd, scope="s29@main", principal="driver",
+                          session="s29", now=1_000_001.0,
+                          item={"issue": "A", "branch": "s1-a", "tip": TIP_A,
+                                "requested_by": "s1"})
+    runtime.start(layers.load("local-sync-v2"), cwd=cwd, scope="s1@main", caps={},
+                  inputs={"request_id": "r1", "epoch": "1"}, now=1_000_002.0, driver="s1")
+    sessions = [SimpleNamespace(sdef=SimpleNamespace(name=name, cwd=cwd, project=""),
+                                archived_at=None, exited=False) for name in ("s29", "s1")]
+    manager = SimpleNamespace(list=lambda: sessions)
+    mesh = SimpleNamespace(meshes_for_session=lambda n: [{"roles": ["leader"]}] if n == "s29"
+                           else [{"roles": ["worker"]}])
+    charts = []
+    load_chart = store2.RunStore.load_chart
+    monkeypatch.setattr(store2.RunStore, "load_chart",
+                        lambda self: charts.append(self.scope) or load_chart(self))
+
+    out = clock_mod.collect_requests(manager, mesh, common_of=lambda c: REPO)
+
+    assert [r["issue"] for r in out[REPO]["rows"]] == ["A"]
+    assert charts == ["s29@main"]
+    executors.register(None)
+
+
 def test_preview_test_is_on_unless_the_run_says_false():
     from claude_launcher.daemon import merge_status
 

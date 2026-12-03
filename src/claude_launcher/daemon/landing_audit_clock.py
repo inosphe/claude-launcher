@@ -165,7 +165,7 @@ def leader_queues(manager, mesh=None, *,
         cache: Dict[str, List[str]] = {}
 
         def runs_of(cwd: str, session: str) -> List[Dict[str, Any]]:
-            return merge_status.leader_runs(cwd, session, cache)
+            return merge_status.leader_runs(cwd, session, cache, workflow=LEADER_WORKFLOW)
 
     out: Dict[str, Dict[str, Any]] = {}
     for cand in merge_status.session_candidates(manager, mesh):
