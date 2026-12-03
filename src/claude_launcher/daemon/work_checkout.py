@@ -108,12 +108,22 @@ _checkout_cache: Dict[str, _RepoRead] = {}
 #: checkout, because the caller re-reads the branch's HEAD before using it.
 CHECKOUTS_TTL = 60.0
 
-#: sessions root -> (session names, when). The names decide which session a
-#: round branch belongs to when names share a prefix (:func:`_own_branch`);
-#: :func:`attach` asks once per row, so the directory is listed at most once
-#: per :data:`NAMES_TTL`.
-_names_cache: Dict[str, Tuple[FrozenSet[str], float]] = {}
+#: sessions root -> (session names, the root's mtime when listed, when
+#: last checked, when listed). The names decide which session a round branch belongs to when
+#: names share a prefix (:func:`_own_branch`); :func:`attach` asks once per
+#: row. Within :data:`NAMES_TTL` the answer is reused as is; after it one
+#: ``stat`` of the root decides whether to list again, because adding or
+#: removing a session directory changes the root's mtime. Listing is the
+#: cost that matters: ``scandir`` gives the GIL up for every entry, and on a
+#: GIL build with busy threads each entry waits for it again -- 10,048
+#: entries took 2-17 s with 16 busy threads at a 1-5 ms switch interval,
+#: and the ended rail page listed the root again for every row
+#: (claunch-ipbux).
+_names_cache: Dict[str, Tuple[FrozenSet[str], int, float, float]] = {}
 NAMES_TTL = 5.0
+#: The longest a listing is reused on an unchanged mtime alone, in seconds:
+#: the bound on an entry made in the same mtime tick right after the listing.
+NAMES_MAX_AGE = 300.0
 
 
 def _cwd_of(entry: dict) -> Optional[str]:
@@ -425,16 +435,30 @@ def _session_names(*, fresh: bool = False) -> FrozenSet[str]:
     its branches fall back to the separator rule. Unreadable is empty."""
     root = paths.sessions_root()
     key = str(root)
-    now = time.monotonic()
-    hit = _names_cache.get(key)
-    if not fresh and hit is not None and now - hit[1] < NAMES_TTL:
+    hit = None if fresh else _names_cache.get(key)
+    if hit is not None and time.monotonic() - hit[2] < NAMES_TTL:
         return hit[0]
+    try:
+        mtime = os.stat(root).st_mtime_ns
+    except OSError:
+        now = time.monotonic()
+        _names_cache[key] = (frozenset(), -1, now, now)
+        return frozenset()
+    if (hit is not None and hit[1] == mtime
+            and time.monotonic() - hit[3] < NAMES_MAX_AGE):
+        _names_cache[key] = (hit[0], mtime, time.monotonic(), hit[3])
+        return hit[0]
+    # The mtime is read before the listing, so a directory made while it
+    # runs moves the mtime past the one stored and the next check lists
+    # again. The times are taken after it: a listing slower than the TTL
+    # must still serve the calls after it (claunch-ipbux).
     try:
         with os.scandir(root) as entries:
             names = frozenset(e.name for e in entries if e.is_dir())
     except OSError:
         names = frozenset()
-    _names_cache[key] = (names, now)
+    now = time.monotonic()
+    _names_cache[key] = (names, mtime, now, now)
     return names
 
 
