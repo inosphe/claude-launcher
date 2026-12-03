@@ -3858,28 +3858,31 @@ improv-worker-v2는 회차의 작업 본체를 동적 호출로 부른다. 호�
 #### 2.12.5 improv-worker-v2의 bookkeeping procedure (claunch-az237.1)
 
 카테고리 배치·지식 기록 참조·지식 기록 임시본·용어집 임시본은 forkable procedure다.
-워커의 다섯 작업은 각각 `calls: [<procedure>]`와 `fork_calls: true`만 가진 얇은
+워커의 네 작업은 각각 `calls: [<procedure>]`와 `fork_calls: true`만 가진 얇은
 작업이고, 탐색·작성·임시본 기록은 원세션의 quick-fork에서 돈다(2.12.2). fork를 세울
 수 없으면 엔진의 inline fallback이 원세션에서 같은 procedure를 돌린다. 어느 경로든
-부르는 작업이 받는 것은 callee의 return 값뿐이다(`runtime._call_result`).
+부르는 작업이 받는 것은 callee의 return 값뿐이다(`runtime._call_result`). 코딩 전
+`category-tag`(phase=intake) 작업은 claunch-smufv가 없앴다 — 그 호출은 회차를
+세우고 반환값을 읽는 노드가 없었고, 카테고리 배치는 이제 회차 마감 뒤 한 번만 선다.
 
 | 정의 | 부르는 작업 | params | 반환(ok) |
 |---|---|---|---|
-| `improv-category-v2` | `category-tag`(phase=intake), `category-refresh`(phase=wrapup) | owner, issue, goal, phase | assigned, path?, created?, draft_id?, note |
+| `improv-category-v2` | `category-refresh`(phase=wrapup) — phase=intake는 남아 있으나 워커는 부르지 않는다 | owner, issue, goal, phase | assigned, path?, created?, draft_id?, note |
 | `improv-knowledge-recall-v2` | `knowledge-recall` | owner, issue, goal | records(`{id, impact}`), note, query? |
 | `improv-knowledge-v2` | `knowledge-record` | owner, issue | draft_ids, note |
 | `improv-glossary-v2` | `glossary-draft` | owner, issue | draft_ids, note, pending? |
 
 - 절차 문구 중 둘 이상이 함께 쓰는 조각(카테고리 배치 `category-tag`, 앞 회차 임시본
   소급 점검 `retro-fix`)은 `kind: library` 파일 `improv-bookkeeping-common`에 있고, 세
-  procedure가 include한다. 워커에 남은 조각 `bookkeeping-call`은 다섯 작업이 호출 뒤에
+  procedure가 include한다. 워커에 남은 조각 `bookkeeping-call`은 네 작업이 호출 뒤에
   따르는 공통 절차(fork면 기다림, inline이면 진행, call_result 옮김)다.
 - `owner`는 원세션 이름이다. 카테고리 payload는 `items`에 owner 세션과 회차 이슈를
   반드시 적는다 — 생략하면 데몬이 임시본을 남긴 세션(fork)을 배치한다.
 - fork가 남긴 임시본은 fork 세션 소유다(`wrapup_draft`는 부른 세션에 묶인다). 그래서
-  fork의 `wrapup_list`에는 원세션·앞 fork의 임시본이 보이지 않는다. 카테고리의 두 번째
-  호출은 트리에서 원세션의 배치를 읽어 중복을 판정하고, 소급 점검은 보이는 것만 본다.
-  임시본 소유자를 원세션으로 기록하는 것은 데몬 쪽 claunch-az237.3이다.
+  fork의 `wrapup_list`에는 원세션·앞 fork의 임시본이 보이지 않는다. 마감의
+  `category-refresh`는 트리에서 원세션의 배치를 읽어 중복을 판정하고, 소급 점검은
+  보이는 것만 본다. 임시본 소유자를 원세션으로 기록하는 것은 데몬 쪽
+  claunch-az237.3이다.
 - 시작 입력 `knowledge_recall`·`knowledge_record`·`glossary_draft`는 그대로 각 작업을
   켜고 끈다. 옛 입력 `bookkeeping_fork`와 후보 전용 procedure `improv-category-plan-v2`는
   없어졌다(사용자 결정 d-default).
@@ -3893,7 +3896,7 @@ improv-worker-v2는 회차의 작업 본체를 동적 호출로 부른다. 호�
 | 자리 | 시점 | 방식 | phase |
 |---|---|---|---|
 | land의 `round-report-early` | 착지 요청(integration-request)과 landing-nudge 직후 | 비동기(`async: round_report_job`). 드라이버는 착지 감시로 가고, confirm-landed 뒤 `round-report-early-wait`(await, 1800 s)가 받는다 | landing-wait |
-| worker-round의 `round-report` | 마감(wrapup, bookkeeping) 뒤, `round_report.path`가 빈 회차만 | 동기 | after-wrapup |
+| worker-round의 `round-report` | 마감(wrapup) 뒤, bookkeeping 세 호출(`category-refresh`·`knowledge-post`·`glossary-post`) 앞 — `round_report.path`가 빈 회차만 (claunch-smufv) | 동기 | after-wrapup |
 | worker-round의 `round-report-stamp` | 그 뒤 | wait 프로브 `claunch report stamp --from-run` | — |
 
 - 두 invoke 모두 fork가 서면 드라이버의 quick-fork가 드라이버의 대화를 가진 채로 쓴다.

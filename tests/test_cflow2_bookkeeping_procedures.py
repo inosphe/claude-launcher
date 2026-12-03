@@ -1,7 +1,7 @@
 """improv-worker-v2's bookkeeping steps call forkable procedures (claunch-az237.1).
 
-knowledge-recall, category-tag, category-refresh, knowledge-record and
-glossary-draft are thin tasks: each declares ``calls: [<procedure>]`` and
+knowledge-recall, category-refresh, knowledge-record and glossary-draft are
+thin tasks: each declares ``calls: [<procedure>]`` and
 ``fork_calls: true``, the procedure declares ``forkable: true``, and what comes
 back to the owning session is the procedure's return value alone. These tests
 take the real nodes out of the canon and drive a call through the runtime on
@@ -25,11 +25,8 @@ WORKER = V2 / "improv-worker-v2.yaml"
 
 #: worker task -> (procedure, call arguments, callee task, callee report value)
 CASES = {
-    "category-tag": (
-        "improv-category-v2",
-        {"owner": "owner", "issue": "X-1", "goal": "g", "phase": "intake"},
-        "tag",
-        {"assigned": True, "path": "a/b", "draft_id": "wd-1", "note": "placed"}),
+    # claunch-smufv removed the pre-coding category-tag task; the wrapup
+    # category-refresh is the one category call left in the worker.
     "category-refresh": (
         "improv-category-v2",
         {"owner": "owner", "issue": "X-1", "goal": "g", "phase": "wrapup"},
@@ -58,7 +55,7 @@ def _doc():
     return yaml.load(WORKER.read_text(encoding="utf-8"), Loader=frontend._Loader)
 
 
-def test_the_five_tasks_are_thin_forkable_calls():
+def test_the_four_tasks_are_thin_forkable_calls():
     worker = {n.label: n for n in layers.load("improv-worker-v2").nodes.values()}
     for label, (proc, _with, _task, _value) in CASES.items():
         node = worker[label]
@@ -154,9 +151,9 @@ def test_only_the_return_value_comes_back_to_the_owner(tmp_path, monkeypatch, la
 def test_a_fork_may_not_drive_the_owners_task(tmp_path, monkeypatch):
     """The copy drives the callee only; reporting the owner's task is refused
     through the real MCP dispatch."""
-    proc, args, _task, _value = CASES["category-tag"]
-    kw = _start(tmp_path, monkeypatch, "category-tag")
-    out = runtime.call(proc, "category-tag", args, **kw)
+    proc, args, _task, _value = CASES["category-refresh"]
+    kw = _start(tmp_path, monkeypatch, "category-refresh")
+    out = runtime.call(proc, "category-refresh", args, **kw)
     runtime.call_forked(out["called"]["call"], "owner-fork", **kw)
     from claude_launcher import mcp_server
 
@@ -165,7 +162,7 @@ def test_a_fork_may_not_drive_the_owners_task(tmp_path, monkeypatch):
         reply = mcp_server.SERVER.handle({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "flow_report", "arguments": {
-                "cwd": kw["cwd"], "scope": "owner", "node": "category-tag",
+                "cwd": kw["cwd"], "scope": "owner", "node": "category-refresh",
                 "value": {"assigned": False, "note": "not mine"}}}})
     assert reply["result"]["isError"] is True
     assert "owner-fork may not operate" in reply["result"]["content"][0]["text"]
