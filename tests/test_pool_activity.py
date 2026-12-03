@@ -121,7 +121,7 @@ def test_a_real_run_reports_pytest_progress_while_its_tests_run(tmp_path):
         run = holder.get("run")
         if run is not None and run.phase == "testing" and not gate.exists():
             act = run.activity()
-            if act.get("pytest", {}).get("total") == 2 and act.get("pid"):
+            if act.get("pytest") == {"percent": 50, "total": 2} and act.get("pid"):
                 seen.append(act)
                 gate.write_text("x")
         if path.endswith("/log"):
@@ -237,3 +237,28 @@ def test_api_pool_leases_carries_activity(tmp_path):
     view = asyncio.run(run())
     assert view["activity"] == {"phase_age": 5.0, "pid": 9, "pytest": {"percent": 10}}
     assert view["activity_at"]
+
+
+def test_the_cli_lease_list_shows_what_the_lease_is_doing(tmp_path, monkeypatch, capsys):
+    import argparse
+
+    from claude_launcher import cli_window
+
+    pool, _clock, rec, lid = _leased(tmp_path)
+    _beat(pool, rec, lid, phase="testing", output_idle=3.0, proc_alive=True, activity={
+        "phase_age": 75.4, "command": "python -m pytest -q", "pid": 31,
+        "pytest": {"percent": 12, "total": 400}})
+
+    class Client:
+        def get(self, path, **_):
+            assert path == "/api/pool/leases"
+            return pool.list_leases()
+
+    monkeypatch.setattr(cli_window, "_client", lambda: Client())
+    assert cli_window._cmd_pool_leases(argparse.Namespace(json=False)) == 0
+    out = capsys.readouterr().out
+    # The pool's clock is a test clock; the CLI reads ages on the real one.
+    assert "      75s in testing, pytest 12% of 400, pid 31, last output " in out
+    assert out.rstrip().endswith(" ago, $ python -m pytest -q")
+    # A lease whose worker says nothing of it has no such line.
+    assert cli_window._lease_activity({"phase": "setup"}) == ""
