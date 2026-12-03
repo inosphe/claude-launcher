@@ -1880,46 +1880,89 @@ OPENING_PROBE_CHARS = 200
 OPENING_PROBE_MIN_CHARS = 20
 
 
-def _probe(text: str) -> str:
+def _is_content(line: str) -> bool:
+    """A line of words: no rule, heading or block tag."""
+    ln = line.strip()
+    return (bool(ln) and any(ch.isalnum() for ch in ln)
+            and not ln.startswith(("#", "[claunch")))
+
+
+def _segments(lines) -> list:
+    """``lines`` split at the daemon's blocks (``---`` / ``# claunch ...`` /
+    ``---``) quoted in them, the blocks left out. A markdown rule before a
+    heading of the task's own stays: only the daemon's headings start
+    ``# claunch``."""
+    out, part, i = [], [], 0
+    while i < len(lines):
+        if lines[i].strip() == "---":
+            nxt = next((j for j in range(i + 1, len(lines)) if lines[j].strip()),
+                       None)
+            if nxt is not None and lines[nxt].lstrip().startswith("# claunch"):
+                end = next((j for j in range(nxt + 1, len(lines))
+                            if lines[j].strip() == "---"), len(lines) - 1)
+                out.append(part)
+                part, i = [], end + 1
+                continue
+        part.append(lines[i])
+        i += 1
+    out.append(part)
+    return out
+
+
+def _probe(text: str, task: str = "") -> str:
     """A regular expression that finds this opening and not another message.
 
     Every block the daemon types shares its framing: ``---`` rules around a
     ``# claunch ...`` heading and header lines, and the prompt packs an
     opening starts with are the same text in every session of a workspace.
     A probe on that framing finds any of those messages (claunch-5e0uv.1
-    review). The opening's own words follow the last ``---`` rule, so the
-    probe is the first two content lines after it, as written; one line
-    alone only when it is long enough to stand for the opening. '' when
-    nothing there tells it apart."""
+    review). The opening's own words are its task, the last part the
+    daemon composes (:func:`arrange`): when ``task`` stands in ``text`` as
+    written, the probe is taken from it, past any daemon block it quotes
+    (claunch-5e0uv.1.1 -- a task that ends with such a block left nothing
+    after the opening's last rule). When it does not, or gives no probe (a
+    short one-line task), the opening's own words are taken to follow its
+    last ``---`` rule. '' when nothing tells it apart."""
+    task = (task or "").strip()
+    if task and task in text:
+        for part in _segments(task.splitlines()):
+            probe = _probe_of(part)
+            if probe:
+                return probe
     lines = text.splitlines()
     rules = [i for i, ln in enumerate(lines) if ln.strip() == "---"]
-    tail = lines[rules[-1] + 1:] if rules else lines
-    content = [
-        ln.strip() for ln in tail
-        if ln.strip()
-        and any(ch.isalnum() for ch in ln)
-        and not ln.strip().startswith(("#", "[claunch"))
-    ]
-    if not content:
+    return _probe_of(lines[rules[-1] + 1:] if rules else lines)
+
+
+def _probe_of(lines) -> str:
+    """From the first content line of ``lines`` to the second, as written
+    (a heading or rule between them included, or the probe would not match
+    the text it came from); the first alone only when it is long enough to
+    stand for the opening. '' when there is none."""
+    idx = [k for k, ln in enumerate(lines) if _is_content(ln)]
+    if not idx:
         return ""
-    if len(content) == 1 or len(content[0]) >= OPENING_PROBE_CHARS:
-        first = content[0][:OPENING_PROBE_CHARS]
+    first = lines[idx[0]].strip()
+    if len(idx) == 1 or len(first) >= OPENING_PROBE_CHARS:
+        first = first[:OPENING_PROBE_CHARS]
         return re.escape(first) if len(first) >= OPENING_PROBE_MIN_CHARS else ""
-    return (re.escape(content[0]) + r"\s+"
-            + re.escape(content[1][:OPENING_PROBE_CHARS]))
+    span = [ln.strip() for ln in lines[idx[0]:idx[1]] if ln.strip()]
+    span.append(lines[idx[1]].strip()[:OPENING_PROBE_CHARS])
+    return r"\s+".join(re.escape(ln) for ln in span)
 
 
 def opening_in_conversation(sdef, text: str) -> Optional[bool]:
     """Whether ``text`` was said to the agent in ``sdef``'s conversation.
 
-    True when a user message holds its probe (:func:`_probe`), False when
+    True when a user message holds its probe (:func:`_probe`, from
+    ``sdef.task`` when the opening carries it), False when
     the conversation is readable and none does, None when there is nothing
     to tell by: no conversation to read (the harness keeps none, or it is
     not found), or nothing in the opening that tells it apart.
     """
     from . import transcript_view
 
-    probe = _probe(text)
+    probe = _probe(text, str(getattr(sdef, "task", "") or ""))
     if not probe:
         return None
     hits = transcript_view.search(
