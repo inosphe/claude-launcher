@@ -448,6 +448,30 @@ def test_record_model_through_scanner(graph):
     assert out == {"added": 0, "unresolved": {rg.DROP_CODE: 1}}
 
 
+def test_record_model_resolves_off_the_loop_thread(graph, monkeypatch):
+    """Resolving the candidates reads SQLite; on the loop thread that held
+    the daemon for 68 s and 102 s (claunch-8o41a)."""
+    app, scanner = _app(graph)
+    seen = []
+    real = rg.model_edges
+
+    def spy(*args, **kwargs):
+        seen.append(threading.get_ident())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(rg, "model_edges", spy)
+    cands = [{"from": "self", "rel": "fixes", "to": "claunch-c1d", "quote": "q", "conf": 0.9}]
+
+    async def go():
+        loop_thread = threading.get_ident()
+        out = await scanner.record_model("s7341-h", 7, cands, now=NOW)
+        return loop_thread, out
+
+    loop_thread, out = run(go())
+    assert out == {"added": 1, "unresolved": {}}
+    assert seen and loop_thread not in seen
+
+
 def test_api_node_edges_stats(graph):
     app, scanner = _app(graph)
 

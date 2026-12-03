@@ -744,8 +744,13 @@ class Scanner:
             return {"added": 0, "unresolved": {}}
         resolver, _ = await self.resolver()
         tally = rg.Tally()
-        edges = rg.model_edges(candidates, resolver, tally, session=session,
-                               segment_id=segment_id, at=now, has_code=self.graph.joined)
+        # Off the loop, like every other edge pass here: resolving a candidate
+        # reads SQLite (gate_lookup waits on the ctxsum ledger's lock,
+        # ``has_code`` reads the graph), and on the loop thread that wait held
+        # the daemon for 68 s and 102 s after a boot (claunch-8o41a).
+        edges = await asyncio.to_thread(
+            rg.model_edges, candidates, resolver, tally, session=session,
+            segment_id=segment_id, at=now, has_code=self.graph.joined)
         added = await asyncio.to_thread(self.graph.add, edges, now=now)
         await asyncio.to_thread(self.graph.count_unresolved, tally.raws,
                                 src=refgraph_store.SRC_MODEL, now=now, samples=tally.samples)
