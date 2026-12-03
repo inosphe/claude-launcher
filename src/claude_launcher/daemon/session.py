@@ -2085,6 +2085,10 @@ class Session(_StateNotified):
         except Exception:
             log.exception("exit stamp of %r failed", self.sdef.name)
         try:
+            await self._await_missing_exit_code()
+        except Exception:
+            log.exception("exit code wait of %r failed", self.sdef.name)
+        try:
             self._write_meta()
         except Exception:
             log.exception("meta record of %r failed", self.sdef.name)
@@ -2125,6 +2129,37 @@ class Session(_StateNotified):
                     log.exception("exit code of %r failed", self.sdef.name)
         if self._status != STATUS_EXITED:
             self._status = STATUS_EXITED
+
+    async def _await_missing_exit_code(self) -> None:
+        """Poll for an exit code the stamp could not read yet, bounded.
+
+        ``_stamp_missing_exit`` falls back to ``pty.exit_code()``, a bare
+        poll. EOF on the master comes a moment before the kernel has a status
+        to collect (claunch-0j6gb.1) -- the moment ``reap`` waits out -- so
+        right after a reap that raised, that poll can read None for a child
+        that is still exiting, and under load it did: meta.json was written
+        with no exit code (claunch-hc19g). Wait the reap's own bound
+        (``pty_backend.REAP_TIMEOUT``) on the loop, not blocking it. A child
+        still not collected after that stays None: an unknown code is
+        recorded as unknown rather than as a made-up one.
+        """
+        if self.exit_code is not None:
+            return
+        poll = getattr(self.pty, "exit_code", None)
+        if poll is None:
+            return
+        deadline = time.monotonic() + pty_backend.REAP_TIMEOUT
+        while True:
+            code = poll()
+            if code is not None:
+                self.exit_code = code
+                return
+            left = deadline - time.monotonic()
+            if left <= 0:
+                log.warning("exit code of %r unknown: the child was not collected "
+                            "within %.1fs", self.sdef.name, pty_backend.REAP_TIMEOUT)
+                return
+            await asyncio.sleep(min(0.02, left))
 
     def _write_meta(self) -> None:
         meta = {

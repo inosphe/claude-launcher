@@ -2489,6 +2489,101 @@ def test_a_failure_in_the_finish_head_still_runs_the_teardown(home, tmp_path):
     asyncio.run(run())
 
 
+def test_the_exit_stamp_waits_for_a_child_not_yet_collected(home, tmp_path):
+    """The fallback exit stamp waits the reap's bound for the status
+    (claunch-hc19g).
+
+    When ``reap`` raises, ``_stamp_missing_exit`` reads ``pty.exit_code()``,
+    a bare poll. EOF on the master comes a moment before the kernel has a
+    status to collect (claunch-0j6gb.1), so under load that one poll read
+    None and meta.json was archived with no exit code -- the sweep failure
+    of ``test_a_failure_in_the_finish_head_still_runs_the_teardown``. The
+    gap is forced here: the first poll answers None as a child still
+    exiting does, later polls read the real status.
+    """
+    _register_py_harness()
+
+    async def run():
+        from claude_launcher.daemon import paths
+
+        mgr = _manager()
+        try:
+            sess = mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+
+            def broke(*_args, **_kwargs):
+                raise RuntimeError("reap broke")
+
+            real_poll = sess.pty.exit_code
+            polls = []
+
+            def not_collected_yet():
+                polls.append(1)
+                return None if len(polls) == 1 else real_poll()
+
+            sess.pty.reap = broke
+            sess.pty.exit_code = not_collected_yet
+            await asyncio.wait_for(sess.shutdown(), 30)
+            meta = json.loads(
+                paths.session_dir("lead").joinpath("meta.json").read_text(encoding="utf-8")
+            )
+            assert len(polls) >= 2
+            assert meta["exit_code"] is not None
+            assert sess.exit_code == meta["exit_code"]
+        finally:
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_an_exit_code_never_collected_stays_unknown_within_the_bound(
+    home, tmp_path, monkeypatch, caplog
+):
+    """The other side of the exit stamp's wait (claunch-hc19g): a status
+    that never comes leaves ``exit_code`` None -- unknown, not a made-up
+    code -- with a warning, and the wait ends at its bound. Without the bound
+    the teardown would never reach the record and ``shutdown`` would hang."""
+    import logging
+
+    from claude_launcher.daemon import pty_backend
+
+    monkeypatch.setattr(pty_backend, "REAP_TIMEOUT", 0.2)
+    _register_py_harness()
+
+    async def run():
+        from claude_launcher.daemon import paths
+
+        mgr = _manager()
+        try:
+            sess = mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+
+            def broke(*_args, **_kwargs):
+                raise RuntimeError("reap broke")
+
+            polls = []
+
+            def never_collected():
+                polls.append(1)
+                return None
+
+            sess.pty.reap = broke
+            sess.pty.exit_code = never_collected
+            with caplog.at_level(logging.WARNING, logger="claude_launcher.daemon.session"):
+                await asyncio.wait_for(sess.shutdown(), 30)
+            assert sess._finished is True
+            meta = json.loads(
+                paths.session_dir("lead").joinpath("meta.json").read_text(encoding="utf-8")
+            )
+            assert meta["exited_at"]
+            assert meta["exit_code"] is None
+            # 0.2 s at one poll per 0.02 s, plus the stamp's own poll.
+            assert 2 <= len(polls) <= 20
+            assert any("exit code of 'lead' unknown" in r.getMessage() for r in caplog.records)
+        finally:
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 def test_each_teardown_stage_runs_when_another_one_fails(home, tmp_path):
     """Every step of ``_teardown_after_exit`` carries its own guard
     (claunch-iufs8.2.1): one step that raises must not skip the steps after
