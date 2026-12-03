@@ -28,6 +28,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from claude_launcher import lineage, profile, store
 from claude_launcher.daemon import api, onboard
+from claude_launcher.daemon import session as session_mod
 from claude_launcher.daemon import beads as beads_mod
 from claude_launcher.daemon.api import build_app, settle_creates
 from claude_launcher.daemon.harness import SessionDef
@@ -419,5 +420,42 @@ def test_a_session_killed_while_it_is_arranged_keeps_no_membership(home, tmp_pat
         # Nor is the person warned about a join that a killed session could
         # not make: the arrangement was undone, not reported.
         assert [e for e in _events(mgr, "x9") if e["kind"] == "fallback"] == []
+
+    _serving(scenario, tmp_path)
+
+
+def test_a_kill_before_the_program_is_up_does_not_retire_a_create_in_flight(
+        home, tmp_path, monkeypatch):
+    """The request that staged the session has answered, but the background
+    task still launches it: the record is a create in flight, which a kill
+    must not file as one nobody will launch (session.unlaunched,
+    claunch-l4vl0) -- that retired the record while the launch went on to
+    start a program nobody owns."""
+    async def scenario(client, app, mgr, mm):
+        gate = asyncio.Event()
+        _HELD.append(gate)
+        real = mgr.launch_async
+
+        async def held_launch(*args, **kwargs):
+            await gate.wait()
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(mgr, "launch_async", held_launch)
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x10", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "task": "t",
+        })
+        assert resp.status == 201, await resp.text()
+        session = mgr.get("x10")
+        assert session.pty is None
+        assert not session_mod.unlaunched(session)
+        mgr.kill("x10", force=True)
+        assert mgr.get("x10") is session and not session.exited
+        gate.set()
+        await settle_creates(app)
+        assert mgr.get("x10") is session
+        assert session.pty is not None and not session.exited
+        assert [e for e in _events(mgr, "x10")
+                if e["kind"] == "kill" and "시작되지 않은" in (e.get("text") or "")] == []
 
     _serving(scenario, tmp_path)
