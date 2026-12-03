@@ -87,8 +87,8 @@ const sealedPlan = {
             blockers: [{id: 'v1', title: 'old check', why: 'not checked yet', who: 'user'}]},
 };
 
-async function request(raw, method = 'GET', body) {
-  calls.push({path: raw, method, body});
+async function request(raw, method = 'GET', body, opts) {
+  calls.push({path: raw, method, body, opts});
   const url = new URL(raw, 'http://test');
   if (url.pathname === '/api/plan/rounds') {
     if (!roundsDoc) throw Object.assign(Error('no rounds'), {status: 404});
@@ -593,6 +593,56 @@ const posts = () => JSON.parse(JSON.stringify(calls.filter(c => c.method === 'PO
          'an item the plan does not have is said out loud');
   assert.strictEqual(all(hostF).filter(hitClass).length, 0, 'and nothing is lit');
   paneF.unmount();
+
+  // The read the person waits on goes outside the page's read batch
+  // (claunch-az31y.2): the plan of a pane being opened, and of a round picked.
+  // The plan is drawn as soon as it answers -- the round list and the joint
+  // group do not hold it -- and the 5 s poll stays in the batch. A pane
+  // opened again on the same session draws the page's last plan at once.
+  {
+    const held = [];
+    const stalled = (raw, method, body, opts) => {
+      const p = new URL(raw, 'http://test').pathname;
+      if (p === '/api/plan/rounds' || p === '/api/plan/joint') {
+        return new Promise((resolve, reject) => held.push(() => request(raw, method, body, opts).then(resolve, reject)));
+      }
+      return request(raw, method, body, opts);
+    };
+    timers.splice(0);
+    calls.splice(0);
+    const host6 = new Element('div');
+    const fresh = ctx.PlanPane.create({});
+    fresh.mount(host6, 'sNew', {request: stalled}); await settle();
+    const firstPlan = calls.find(c => new URL(c.path, 'http://test').pathname === '/api/plan');
+    assert.strictEqual(firstPlan.opts && firstPlan.opts.noBatch, true, 'the plan read of an opened pane goes outside the batch');
+    assert.strictEqual(held.length, 2, 'the round list and the joint group go out with it, not after it');
+    assert(flatText(host6).includes(plan.title), 'the plan is drawn while the round list and the joint group are still out');
+    for (const go of held.splice(0)) go();
+    await settle();
+    calls.splice(0);
+    runTimers(); await settle();
+    for (const go of held.splice(0)) go();
+    await settle();
+    const polled = calls.filter(c => new URL(c.path, 'http://test').pathname === '/api/plan');
+    assert.strictEqual(polled.length, 1, 'the 5 s poll reads the plan');
+    assert.strictEqual(polled[0].opts, undefined, 'and stays in the batch');
+    fresh.unmount();
+
+    // Reopened: the last plan stands before the read answers.
+    let release = null;
+    const slow = (raw, method, body, opts) => new URL(raw, 'http://test').pathname === '/api/plan'
+      ? new Promise(resolve => { release = () => resolve(request(raw, method, body, opts)); })
+      : request(raw, method, body, opts);
+    const host7 = new Element('div');
+    const again = ctx.PlanPane.create({});
+    again.mount(host7, 'sNew', {request: slow}); await settle();
+    assert(flatText(host7).includes(plan.title), 'a reopened pane draws the last plan before its read answers');
+    assert(!flatText(host7).includes('loading…'), 'and no loading line');
+    release(); await settle();
+    assert(flatText(host7).includes(plan.title));
+    again.unmount();
+    timers.splice(0);
+  }
 
   console.log('ok');
 })().catch(error => { console.error(error); process.exit(1); });

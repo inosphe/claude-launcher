@@ -77,11 +77,14 @@ function QaPaneModule(deps) {
     return target;
   }
 
-  async function load() {
+  /* The read on mount goes outside the page's read batch (claunch-az31y.2);
+     the poll stays batched. */
+  async function load(urgent) {
     const mine = ++seq;
     const want = name;
     try {
-      const resp = await api(`/api/qa?session=${encodeURIComponent(want)}`);
+      const resp = await api(`/api/qa?session=${encodeURIComponent(want)}`,
+                             urgent === true ? {noBatch: true} : {});
       const doc = await resp.json().catch(() => ({}));
       if (mine !== seq || want !== name) return;
       if (!resp.ok) { error = doc.error || `HTTP ${resp.status}`; render(); return; }
@@ -630,7 +633,7 @@ function QaPaneModule(deps) {
     checking.clear();
     target.replaceChildren();
     render();
-    load();
+    load(true);
     timer = setInterval(() => { if (!document.hidden) load(); }, POLL_MS);
   }
 

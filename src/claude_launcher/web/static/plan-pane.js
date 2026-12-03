@@ -236,33 +236,45 @@ function makePlanPane({root, session, request, onChange, nested}) {
   const told = {};       // node id -> the last write's message
   let focusWanted = "";  // the plan item an address asked for (claunch-8aw16.11)
   let focusMiss = "";
+  let opening = true;    // the first load is out: a link's item waits for it (a kept copy may be drawn)
   let focusAgain = false;  // a miss was decided during this draw: paint the message now
 
-  async function load() {
+  /* `urgent` is a read someone is waiting on (the pane was opened, a round
+     was picked): it goes outside the page's read batch, which otherwise
+     holds it behind whatever else the page asked for in the same window
+     (claunch-az31y.2). The 5 s poll stays batched. The plan is drawn as soon
+     as it arrives; the round list and the joint group follow and redraw. */
+  async function load(urgent) {
     const mine = ++seq;
+    const sess = encodeURIComponent(session);
+    const opts = urgent === true ? {noBatch: true} : undefined;
+    const side = nested ? null : Promise.all([
+      request(`${base}/rounds?session=${sess}`).then((out) => out, () => null),
+      request(`${base}/joint?session=${sess}`).then((out) => out.group, () => null),
+    ]);
     try {
-      const q = `session=${encodeURIComponent(session)}` + (viewing ? `&round=${encodeURIComponent(viewing)}` : "");
-      const out = await request(`${base}?${q}`);
+      const q = `session=${sess}` + (viewing ? `&round=${encodeURIComponent(viewing)}` : "");
+      const out = await request(`${base}?${q}`, "GET", undefined, opts);
       if (mine !== seq) return;
       data = out; error = "";
     } catch (exc) { if (mine === seq) error = exc.message; }
-    if (!nested) {
-      try {
-        const out = await request(`${base}/rounds?session=${encodeURIComponent(session)}`);
-        if (mine === seq) rounds = out;
-      } catch (_exc) { if (mine === seq) rounds = null; }
-      try {
-        const out = await request(`${base}/joint?session=${encodeURIComponent(session)}`);
-        if (mine === seq) joint = out.group;
-      } catch (_exc) { if (mine === seq) joint = null; }
+    if (mine !== seq) return;
+    if (side) {
+      redraw();
+      const [r, j] = await side;
+      if (mine !== seq) return;
+      rounds = r; joint = j;
+      if (!viewing) planKeep(session, {data, rounds, joint});
     }
-    if (mine === seq) {
-      const el = root();
-      if (fingerprint() === drawn) deferred = false;   // same plan: leave the DOM alone
-      else if (planIsField(planFocused(el)) || planSelecting(el)) deferred = true;
-      else { deferred = false; render(); }
-      schedule();
-    }
+    if (opening) { opening = false; if (focusWanted) drawn = null; }   // the waiting link lands now
+    redraw();
+    schedule();
+  }
+  function redraw() {
+    const el = root();
+    if (fingerprint() === drawn) deferred = false;   // same plan: leave the DOM alone
+    else if (planIsField(planFocused(el)) || planSelecting(el)) deferred = true;
+    else { deferred = false; render(); }
   }
   function schedule() { clearTimeout(timer); timer = setTimeout(load, 5000); }
 
@@ -282,7 +294,7 @@ function makePlanPane({root, session, request, onChange, nested}) {
 
   /* What a draw depends on. Equal fingerprints draw the same DOM. */
   function fingerprint() {
-    return JSON.stringify([data, joint, error, busy, jointOpen, told, Object.keys(members).sort()]);
+    return JSON.stringify([data, joint, rounds, error, busy, jointOpen, told, Object.keys(members).sort()]);
   }
 
   /* What the redraw must put back: the focus and its control, and how far
@@ -325,7 +337,7 @@ function makePlanPane({root, session, request, onChange, nested}) {
 
   function showRound(key) {
     if (viewing === key) return;
-    viewing = key; data = null; render(); load();
+    viewing = key; data = null; render(); load(true);
   }
 
   /* The row that switches between the current plan and the sealed rounds,
@@ -700,7 +712,9 @@ function makePlanPane({root, session, request, onChange, nested}) {
   }
 
   function settleFocus(el) {
-    if (!focusWanted || !el) return;
+    // Before the first load is in, the draw may be the page's copy or lack the
+    // round row: the load's last draw lands or misses, once.
+    if (!focusWanted || !el || opening) return;
     const want = focusWanted;
     let hit = null;
     for (const item of byClass(el, "plan-item")) {
@@ -813,11 +827,28 @@ function makePlanPane({root, session, request, onChange, nested}) {
     ++seq; clearTimeout(timer); timer = null;
     for (const name of Object.keys(members)) { members[name].view.stop(); delete members[name]; }
   }
-  return {open: load, stop, focus, _state: () => ({data, notes, joint, rounds, viewing})};
+  /* Opening shows the session's last plan from this page at once, then
+     reads the current one. */
+  function open() {
+    const last = nested ? null : planKept.get(session);
+    if (last && !data) { ({data, rounds, joint} = last); render(); }
+    return load(true);
+  }
+  return {open, stop, focus, _state: () => ({data, notes, joint, rounds, viewing})};
 }
 
-async function planRequest(path, method = "GET", body) {
-  const response = await api(path, {method, ...(body ? {headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)} : {})});
+/* The last plan each session's pane read on this page (current round only),
+   newest last; a reopened pane draws it while its first read is out. */
+const PLAN_KEPT_MAX = 32;
+const planKept = new Map();
+function planKeep(session, entry) {
+  planKept.delete(session);
+  planKept.set(session, entry);
+  while (planKept.size > PLAN_KEPT_MAX) planKept.delete(planKept.keys().next().value);
+}
+
+async function planRequest(path, method = "GET", body, opts) {
+  const response = await api(path, {method, ...(opts || {}), ...(body ? {headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)} : {})});
   const result = await response.json().catch(() => ({}));
   if (!response.ok) throw Object.assign(Error(result.error || `HTTP ${response.status}`), {status: response.status, body: result});
   return result;

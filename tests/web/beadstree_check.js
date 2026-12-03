@@ -103,16 +103,18 @@ async function main() {
 
   // ---- the module, driven by a stub request ------------------------------
   const requests = [];
+  const sentOpts = [];
+  const polls = [];
   let answer = payload();
   let failNext = null;
   const ctx = vm.createContext({
     document: {createElement: (tag) => new Element(tag)},
-    api: async (url) => {
-      requests.push(url);
+    api: async (url, opts) => {
+      requests.push(url); sentOpts.push(opts);
       if (failNext) { const e = failNext; failNext = null; throw e; }
       return {ok: true, json: async () => answer};
     },
-    setTimeout: (fn, ms) => 0,   // the poll is inspected, never run
+    setTimeout: (fn, ms) => { polls.push(fn); return 0; },   // inspected; run only where a case says so
     clearTimeout: () => {},
   });
   vm.runInContext(src, ctx, {filename: 'beads-tree-pane.js'});
@@ -125,6 +127,14 @@ async function main() {
   await new Promise(r => setImmediate(r));      // one load resolved
   assert.deepStrictEqual(requests, ['/api/sessions/lead/beads/tree'],
                          'the pane asks the session\'s own tree route');
+  // The read on open goes outside the page's read batch; the poll stays in
+  // it (claunch-az31y.2).
+  assert.strictEqual(sentOpts[0] && sentOpts[0].noBatch, true, 'the read on open goes outside the batch');
+  polls.pop()();
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(requests.length, 2, 'the poll reads once');
+  assert(!(sentOpts[1] && sentOpts[1].noBatch), 'the poll stays in the batch');
+  requests.splice(0); sentOpts.splice(0);
 
   const pane = host.all().find(n => n.className === 'beads-tree-pane');
   assert(pane, 'the pane root is drawn');
