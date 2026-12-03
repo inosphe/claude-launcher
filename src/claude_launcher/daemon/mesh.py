@@ -2025,15 +2025,36 @@ class Mesh:
           one whose ``rev`` starts at 0: a key of counters alone would see
           0 before and after a sync that changed the ACL rule itself.
 
-        KNOWN GAP, pinned by test rather than fixed here: ``handoff.py``'s
+        KNOWN GAP, pinned by test rather than fixed here. ``handoff.py``'s
         adopt path calls ``SessionManager.escalate_children(to=target)`` and
-        then ``manager.persist()``. Neither touches a mesh counter -- the
+        then ``manager.persist()``; neither touches a mesh counter (the
         session registry does not know meshes exist, and its docstring says
-        the caller owes the ``link_lineage`` -- so a move made there flips
-        ``connected`` for 38% of the live roster's pairs with this key
-        unchanged. Before this cache the staleness lasted one call; with it,
-        it lasts as long as the key holds. That path is out of scope this
-        round (claunch-fq9uj) and the cut is pinned by
+        the caller owes the ``link_lineage``). For an ordinary merge the
+        caller pays it before anything else runs: the route
+        (``api.py``'s ``h_session_handoff``) hands ``adopted`` straight to
+        ``link_lineage``, whose loop body raises ``lineage_rev`` through
+        ``_note_lineage`` before it awaits anything.
+
+        Two branches inside ``complete`` do yield first, and there the gap is
+        real. ``handoff.py`` awaits ``asyncio.to_thread(switch_back, ...)``
+        after ``escalate_children`` when a premerge pin was applied
+        (``pinned_checkout`` set), and awaits ``target.deliver`` on the
+        branch where escalation raised. ``asyncio.to_thread`` lets the loop
+        run other tasks -- the delivery worker among them -- before
+        ``complete`` returns and the route pays the note. **During that
+        window the delivery pass that calls this method sees the tree moved
+        and every counter still**: a pair that must be apart can be answered
+        as connected, which is the direction that cannot be taken back.
+
+        So the window is conditional, not universal: it needs the premerge
+        pin to have been applied and ``escalate_children`` to have actually
+        moved children. The 38% figure is a share of the live roster's
+        *pairs*, not the frequency of this window -- they measure different
+        things and neither substitutes for the other. Before this cache the
+        staleness lasted one call; with it, it lasts as long as the key
+        holds. That path is out of scope this round (claunch-fq9uj.1) and
+        both the conditional window and the unqualified claim it replaced are
+        pinned by
         ``test_the_handoff_adopt_path_is_a_known_gap_not_a_silent_one``.
         """
         strategy = self.link_strategy

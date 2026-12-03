@@ -385,12 +385,22 @@ def test_the_first_call_after_an_axis_move_is_already_right(home):
 # (f) the gap this round does not close, pinned
 # --------------------------------------------------------------------------- #
 def test_the_handoff_adopt_path_is_a_known_gap_not_a_silent_one(home):
-    """``handoff.py`` moves the tree and writes no mesh counter.
+    """``escalate_children`` moves the tree and writes no mesh counter.
 
     ``SessionManager.escalate_children(to=...)`` replaces ``sdef.parent`` and
     calls ``_tree_changed()`` -- neither of which a mesh sees -- and the
-    registry's own docstring says the caller owes the ``link_lineage``. The
-    adopt path does not pay it (claunch-fq9uj.1).
+    registry's own docstring says the caller owes the ``link_lineage``. What
+    this pins is that single step in isolation: the caller's repayment is a
+    later frame, and the gap is the span between them (claunch-fq9uj.1).
+
+    How wide that span is in production was corrected during review. The
+    route pays ``link_lineage`` immediately, so for an ordinary merge there is
+    no window at all. But ``complete`` yields twice between the move and its
+    return -- ``await asyncio.to_thread(switch_back, ...)`` when a premerge pin
+    was applied, ``await target.deliver`` when escalation raised -- and a
+    delivery pass can run in either. So the window is conditional, and this
+    test does not claim it is universal: it asserts only that the move itself
+    raises nothing, which is what makes the window possible.
 
     This test asserts the gap *as it is*, so closing it later is a deliberate
     change with a failing test to follow. It is not a claim that the current
