@@ -115,7 +115,7 @@ function ThreadsPaneModule(deps) {
      attachments, forks -- is hidden (.th-remote) and refused here. */
   let remote = null;
   const REMOTE_REFUSED = "다른 데몬의 쓰레드에서는 읽기와 답글만 할 수 있습니다";
-  let timer = null, seq = 0, list = null, error = "";
+  let timer = null, seq = 0, wrote = 0, list = null, error = "";
   let current = "";          // the selected thread id
   // A thread a link asked for by id (focus, claunch-5cijd.21) until the next
   // list read says whether the session has it; `missing` is one it did not
@@ -1010,6 +1010,7 @@ function ThreadsPaneModule(deps) {
      copy on screen arrives in one round trip (claunch-az31y). */
   async function load(retried, urgent = false) {
     const mine = ++seq;
+    const era = wrote;
     const want = name;
     try {
       // A thread with nothing on screen yet is read beside the list rather
@@ -1056,7 +1057,7 @@ function ThreadsPaneModule(deps) {
       asked = "";
       if (!missing) current = pick(all, current);
       remember(current);
-      await loadThread(early, urgent);
+      await loadThread(early, urgent, era);
     } catch (e) {
       if (mine !== seq || want !== name) return;
       if (e && e.message && !/fetch/i.test(e.message)) error = e.message;
@@ -1100,8 +1101,15 @@ function ThreadsPaneModule(deps) {
     saveConvo(entry.id, entry);
   }
 
-  async function loadThread(early = null, urgent = false) {
+  /* `era`: the count of writes answered (`wrote`) when this read's load
+     began. A write answered since makes the answer stale: it describes the
+     thread as it was, so it is not kept and the next redraw cannot show it.
+     A newer poll tick does not: the poll does not wait for its answers, and
+     dropping on every tick would keep a slow pane from ever showing new
+     messages (th-b9635a m-ebb231f2). */
+  async function loadThread(early = null, urgent = false, era = wrote) {
     const tid = current;
+    const stale = () => tid !== current || era !== wrote;
     if (!tid) { convo = null; return; }
     const have = convo && convo.id === tid ? convo : null;
     const after = lastSeq(have);
@@ -1119,7 +1127,7 @@ function ThreadsPaneModule(deps) {
     if (!have) {
       const page = early && early.tid === tid && early.before === 0;
       const doc = await (page ? early.promise : readLastPage(tid, 0, urgent).promise);
-      if (tid !== current) return;
+      if (stale()) return;
       convo = convEntry(tid, doc, doc.messages || [], doc.has_older);
       keepConvo(convo);
       settleDrafts(tid, convo.messages);
@@ -1130,7 +1138,7 @@ function ThreadsPaneModule(deps) {
     const ahead = !fresh && early && early.tid === tid && early.after === after;
     const doc = await (ahead ? early
       : fresh ? readLastPage(tid, 0, urgent) : readThread(tid, after, urgent)).promise;
-    if (tid !== current) return;
+    if (stale()) return;
     const added = doc.messages || [];
     // A proposal settlement updates its original message and appends a result
     // in the same transaction sequence. An incremental read only returns the
@@ -1182,15 +1190,38 @@ function ThreadsPaneModule(deps) {
     }
   }
 
+  /* A write, then the pane brought up to date (claunch-u03er). The write's
+     answer carries the thread as the daemon now holds it, and the pane draws
+     that at once (adopt); the reread after it goes out on its own rather
+     than in the page's read batch, whose other reads it otherwise waits for
+     -- 0.5-38 s on the live daemon against a 5-252 ms write. */
   async function act(fn) {
+    let res;
     try {
       notice = "";
-      await fn();
+      res = await fn();
     } catch (e) {
       notice = (e && e.message) || String(e);
     }
-    await load();
+    wrote += 1;
+    if (res && res.thread) adopt(res.thread);
+    await load(false, true);
     if (onChange) onChange();
+  }
+
+  /* What a write's answer says about the thread, drawn before any read
+     confirms it. Only the fields a write moves; the reread that follows
+     replaces the whole row. act() starts that reread at once, and counts
+     the write (`wrote`) first, which drops every conversation read sent
+     before the write answered (loadThread): such an answer describes the
+     thread as it was, and keeping it would put the head back at the next
+     redraw (th-931fae m-45166657). */
+  const ADOPTED = ["status", "muted", "title", "guests", "updated_at"];
+  function adopt(t) {
+    const patch = (row) => { for (const k of ADOPTED) if (k in t) row[k] = t[k]; };
+    for (const row of allThreads(list)) if (row.id === t.id) patch(row);
+    if (convo && convo.id === t.id) patch(convo.thread);
+    render();
   }
 
   /* One post per target at a time: a double click (or Enter pressed twice)
@@ -1468,6 +1499,7 @@ function ThreadsPaneModule(deps) {
             ? `${guest}는 이미 이 쓰레드의 게스트입니다. 첫 요청은 보내지 않았습니다.`
             : `${guest}는 이미 이 쓰레드의 게스트입니다.`)
         : deliveryNotice(res, guest);
+      return res;
     }));
   }
 
@@ -1500,6 +1532,7 @@ function ThreadsPaneModule(deps) {
       notice = res.changed === false ? `${guest}의 역할은 그대로입니다.`
         : res.delivered === false ? `${guest}의 역할을 바꿨지만 그 세션에 알리지 못했습니다. 세션이 다시 열리면 thread_list에서 새 역할을 읽습니다.`
         : `${guest}의 역할을 바꾸고 그 세션에 알렸습니다.`;
+      return res;
     }));
   }
 
@@ -1524,8 +1557,9 @@ function ThreadsPaneModule(deps) {
   function rename(tid, title, was) {
     if (!title || title === was) { stopRename(); return undefined; }
     return once(RENAME, () => act(async () => {
-      await request(`/api/threads/${encodeURIComponent(tid)}/title`, {title});
+      const res = await request(`/api/threads/${encodeURIComponent(tid)}/title`, {title});
       if (renaming === tid) { renaming = ""; drafts.delete(RENAME); }
+      return res;
     }));
   }
 
