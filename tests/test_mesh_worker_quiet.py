@@ -17,9 +17,11 @@ things that must stay true for that to be safe:
 * a fast-path message parked in ``provisional`` does too -- it never touches
   the sequenced log, the sequence or the roster, and the delivery it is owed
   is read from ``provisional`` (claunch-0mgbu review);
-* a member whose block is still owed (a running turn, a window, pacing) keeps
-  the roster being visited every tick, and the periodic pass still runs with
-  no change at all, for the state changes no counter sees.
+* a member whose block is still owed (a running turn, a window, pacing) is
+  visited again every tick -- that member alone while the key holds
+  (claunch-5m8qt) -- and the periodic pass still runs with no change at all,
+  for the state changes no counter sees (a respawned terminal waits for it,
+  at most ``_QUIET_PASS``).
 """
 
 from __future__ import annotations
@@ -455,6 +457,44 @@ def test_an_owed_block_lands_once_and_in_order_when_the_turn_ends(
         block = term.delivered[0]
         assert block.index("first") < block.index("second")
         assert mesh.pending("worker") == []
+
+    asyncio.run(run())
+
+
+def test_a_respawned_member_waits_for_the_periodic_pass_while_another_is_owed(
+    tmp_path, monkeypatch
+):
+    """The bound the owed-only revisit sets (claunch-5m8qt review): a member
+    whose terminal was gone says False, so it is not on the owed list, and its
+    terminal coming back moves no counter the key reads. While another member
+    is owed, the ticks revisit only that one, so the respawned member's
+    backlog waits for the periodic pass -- at most ``_QUIET_PASS``, 30 s in
+    production -- the same bound it had before when nothing was owed."""
+
+    monkeypatch.setattr(mesh_mod, "_POLL", 0.01)
+    monkeypatch.setattr(mesh_mod, "_QUIET_PASS", 0.6)
+
+    async def run():
+        back = _Terminal()
+        back.exited = True
+        mm, mesh = _mesh(tmp_path, {"lead": _Terminal(), "worker": _Busy(),
+                                    "back": back})
+        mm.busy_hold = 3600.0
+        await mm.send("team", "lead", "worker", "waiting for your turn")
+        await mm.send("team", "lead", "back", "for when you return")
+        async with _Worker(mm, mesh) as worker:
+            await worker.run(0.15)  # full pass done; "back" was gone
+            back.exited = False
+            mark = len(worker.visited)
+            await worker.run(0.2)
+            between = worker.visited[mark:]
+            assert not back.delivered, "delivered before the periodic pass"
+            assert between and set(between) == {"worker"}, (
+                f"ticks before the periodic pass visited {sorted(set(between))}"
+            )
+            await worker.run(0.6)
+        assert back.delivered, "the periodic pass did not deliver the backlog"
+        assert "for when you return" in back.delivered[0]
 
     asyncio.run(run())
 

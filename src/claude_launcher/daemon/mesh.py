@@ -12592,8 +12592,11 @@ class MeshManager:
 
         What it deliberately leaves out: the session registry. A member whose
         terminal comes back without touching the roster (a crash respawn, not
-        a held member's wake -- that one says it is owed and keeps every tick
-        visiting) is what the periodic pass is for. Counting sessions here
+        a held member's wake -- that one says it is owed and is revisited
+        every tick) is what the periodic pass is for: it waits up to
+        ``_QUIET_PASS`` for it, even while another member is owed, because
+        the ticks between full passes revisit only the owed members
+        (claunch-5m8qt). The same holds for a member that turns local. Counting sessions here
         would put every session created or dropped on THIS daemon, on any
         mesh, back to a full roster pass.
         """
@@ -12873,13 +12876,14 @@ class MeshManager:
         message is still owed and a later pass may be able to type it (the
         block is waiting on the member's turn, the batching window, the
         pacing gap, a human's hold, or a paste that did not land). The
-        delivery worker keeps visiting the roster every tick while any member
-        says that, and skips the roster only when the last pass said False
-        for every one of them (claunch-0mgbu). False also covers the cases
-        no later pass changes on its own: nothing addressed to the member,
-        an acknowledgement taken on record, and a member whose terminal is
-        gone -- that one is woken or reported, and the periodic pass picks it
-        up again after a respawn.
+        delivery worker keeps the members that say that on its owed list and
+        revisits them, and only them, every tick while the delivery key holds
+        (claunch-0mgbu, claunch-5m8qt). False also covers the cases no later
+        pass changes on its own: nothing addressed to the member, an
+        acknowledgement taken on record, and a member whose terminal is gone
+        -- that one is woken or reported, is not on the owed list, and is
+        picked up again after a respawn by the next full pass: a key change
+        or the periodic pass, at most ``_QUIET_PASS`` later.
 
         ``cost`` is the running :class:`_PassCost` of the pass this visit is
         part of (claunch-0ephi.23). Omitted by every other caller -- the
