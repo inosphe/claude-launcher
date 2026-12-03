@@ -207,7 +207,8 @@ def call_fork_task(rec: Dict[str, Any], *, cwd: str, scope: str, driver: str) ->
         f"{rec.get('label') or rec.get('node')} of {driver!r}'s cflow run ({scope!r}). "
         f"The conversation above is {driver!r}'s up to the moment of the fork: use it, "
         f"but from here on this call is your whole job. Do not carry on {driver!r}'s "
-        f"own tasks; it waits for this call.",
+        f"own tasks; it waits for this call."
+        + executors.fork_identity_note(driver),
         "",
         f"Drive the callee run with the flow_* tools, always with scope={sub!r} and "
         f"cwd={where!r}: flow_status(scope=..., cwd=...) first, then each of its tasks "

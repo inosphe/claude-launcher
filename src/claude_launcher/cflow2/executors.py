@@ -271,6 +271,26 @@ def session_task(brief: Mapping[str, Any], *, cwd: str, scope: str, receipt_path
     return build_prompt(brief, result=shape + submit)
 
 
+def fork_identity_note(driver: str) -> str:
+    """One sentence for a fork's task: which session the run's tools mean.
+
+    A copy carries its origin's conversation and, as observed, its origin's
+    system prompt, so it can take itself for ``driver`` (claunch-doiqu:
+    s7489-d-qf3 read ``driver: s7489-d-qf3`` in the callee's ``flow_status``
+    as another session and asked the user who should drive the call). The
+    copy's own name is the daemon's to choose and is not known here; the
+    marker block above this task carries it on its ``fork:`` and ``you:``
+    lines.
+    """
+    return (
+        f" You are the copy, not {driver!r}: your name is the one on the "
+        "'fork:' and 'you:' lines of the block above (and in $CLAUNCH_SESSION). "
+        "Where a flow_* answer names that session as the run's driver, it "
+        f"means you -- there is no other session to wait for or to ask, and "
+        f"{driver!r} will not do this part."
+    )
+
+
 def fork_task(brief: Mapping[str, Any], *, cwd: str, scope: str, driver: str) -> str:
     """The task under the marker block of a quick-fork running a ``fork``
     delegation (claunch-dm09i.1).
@@ -293,6 +313,7 @@ def fork_task(brief: Mapping[str, Any], *, cwd: str, scope: str, driver: str) ->
         f"from here on this delegation is your whole job. {driver!r} goes on with the "
         f"rest of its run (and other forks may be working beside you in this same "
         f"checkout) -- do not carry on {driver!r}'s own tasks."
+        + fork_identity_note(driver)
     )
     if brief.get("nested"):
         result = str(brief.get("submit") or "")

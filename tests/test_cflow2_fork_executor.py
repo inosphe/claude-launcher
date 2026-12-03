@@ -295,6 +295,26 @@ def test_the_fork_task_says_where_its_part_starts_and_ends():
     assert "handoff(text=" in text and "cancelled" in text
 
 
+def test_a_fork_task_says_the_run_s_driver_name_is_the_copy_itself():
+    """claunch-doiqu: the copy driving call c3 read ``driver: s7489-d-qf3``
+    in the callee's flow_status as another session, said so to the user and
+    stopped. Both fork briefs now say the copy is not the driver it was
+    forked from and that the name the flow tools give is its own."""
+    rec = {"id": "c3", "procedure": "improv-round-report-v2", "label": "round-report-early",
+           "nested": {"scope": "s7489-d@main~c3", "cwd": "/w"}}
+    call = cflow2_exec.call_fork_task(rec, cwd="/w", scope="s7489-d@main", driver="s7489-d")
+    brief = {"delegation": "d3", "label": "part", "nested": {"scope": "own~d3"},
+             "submit": "drive scope 'own~d3'", "tasks": [{"label": "piece", "prompt": "x"}]}
+    delegated = executors.fork_task(brief, cwd="/w", scope="own", driver="own")
+    for text, driver in ((call, "s7489-d"), (delegated, "own")):
+        assert f"You are the copy, not {driver!r}" in text
+        assert "'fork:' and 'you:' lines" in text and "$CLAUNCH_SESSION" in text
+        assert "as the run's driver, it means you" in text
+        assert "no other session to wait for or to ask" in text
+    # in the first paragraph, before the instructions that name the scope
+    assert call.index("You are the copy") < call.index("Drive the callee run")
+
+
 def test_context_left_reads_the_compact_threshold_first(monkeypatch):
     from claude_launcher.daemon import ctxsize
 
