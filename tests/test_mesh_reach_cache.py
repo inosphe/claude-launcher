@@ -25,9 +25,10 @@ from __future__ import annotations
 import asyncio
 
 from claude_launcher.daemon import mesh_strategy
-from claude_launcher.daemon.mesh import MeshManager
+from claude_launcher.daemon.mesh import MeshManager, _ShadowRev
 
 from test_mesh_strategy import _cousins
+from test_mesh_sync_encode import _team
 from test_mesh_wire import _Manager, _member
 
 
@@ -411,3 +412,127 @@ def test_the_handoff_adopt_path_is_a_known_gap_not_a_silent_one(home):
     )
     # the pair is siblings by the tree now, but the mesh still says apart
     assert mesh.connected("w1", "rev") is False
+
+
+# --------------------------------------------------------------------------- #
+# (i) the axes the tree-backed writes carry: _ShadowRev, and the rest
+# --------------------------------------------------------------------------- #
+# Three of the eight axes had no test: dropping _ShadowRev, def_rev or
+# roster_version left all 18 green. They are not dead -- each does move the
+# key -- but nothing here measured them, so a refactor that dropped
+# `_persist_def` from one path, or that "optimised" def_rev and roster_version
+# down to a single counter, would have passed review. That is the same shape as
+# the bug this file's (h) pins: a counter covered by another counter looks
+# tested while nothing tests it.
+#
+# All three now have one, and the roster_version one corrected a claim this
+# file first made. Nine of that counter's ten writers also call
+# _persist_def, which raises def_rev -- so nine are genuinely redundant with
+# that axis. The tenth is _sync_guest_once, which raises roster_version and
+# _note_remote_lineage together and does NOT call _persist_def: a guest
+# reporting its lineage moves this axis with def_rev standing still. The axis
+# is still not independently testable, because the same write raises
+# remote_lineage_rev and either counter alone would carry the key -- but that
+# is "another axis happens to cover it", not "there is no such write", and
+# the difference is what a later refactor would trip over.
+def test_a_role_write_alone_moves_the_key_and_flips_the_answer(home):
+    """``_ShadowRev`` is the ONLY counter a role assignment raises.
+
+    ``Member.role``'s setter bumps ``_ShadowRev`` and nothing else -- the
+    roster epoch counts membership and ``session``, not roles -- so this is
+    the one write that isolates that axis. It matters because ``_leads`` reads
+    ``roles``: promoting a member to leader connects a pair that was apart,
+    and a memo that did not see the write would keep the pair cut.
+
+    The write goes through the attribute, not ``set_member_roles``, and that
+    is deliberate rather than convenient: ``set_member_roles`` also calls
+    ``_roster_changed``, whose ``_persist_def`` raises ``def_rev``. Going
+    through it would make this test pass without the ``_ShadowRev`` axis. The
+    attribute is the write the axis exists for -- the setter's own comment
+    says so -- so testing it directly is testing the contract, not poking
+    internals.
+    """
+    mgr, mm, mesh = _cousins()
+    assert mesh.connected("w1", "rev") is False     # cousins, cached apart
+    key_before = mesh._reach_key()
+    rev_before = _ShadowRev.rev
+
+    mesh.members["rev"].role = "leader"
+
+    assert _ShadowRev.rev > rev_before, "the setter did not raise the axis"
+    assert mesh._reach_key() != key_before, (
+        "a role write moved no axis: _ShadowRev left _reach_key "
+        "(claunch-fq9uj) -- a leader can now be unreachable to its own workers"
+    )
+    assert mesh.connected("w1", "rev") is True
+
+    # and back: the same axis has to carry the demotion too
+    mesh.members["rev"].role = "reviewer"
+    assert mesh.connected("w1", "rev") is False
+
+
+def test_persist_def_alone_moves_the_key(home):
+    """``def_rev`` moves the key on its own, with nothing else moving.
+
+    Every path that raises ``roster_version`` also calls ``_persist_def``, so
+    in production this axis is redundant with that one today. The test asserts
+    the axis works rather than that it is unique: if ``_persist_def`` ever
+    stops raising ``def_rev``, or the key stops reading it, a stale link table
+    outlives the definition write that changed it.
+    """
+    mgr, mm, mesh = _cousins()
+    assert mesh.connected("w1", "rev") is False
+    key_before = mesh._reach_key()
+    def_before = mesh.def_rev
+
+    mm._persist_def(mesh)
+
+    assert mesh.def_rev > def_before
+    assert mesh._reach_key() != key_before, (
+        "a definition write moved no axis: def_rev left _reach_key "
+        "(claunch-fq9uj)"
+    )
+
+
+def test_a_guest_reporting_its_lineage_moves_the_key(tmp_path):
+    """The one roster_version write that does not also raise ``def_rev``.
+
+    ``_sync_guest_once`` records a guest's lineage and raises
+    ``roster_version`` without calling ``_persist_def`` -- a guest sync does
+    not rewrite the definition, which is what keeps the sync cheap. So this
+    is the site where "every roster_version writer also raises def_rev" is
+    false, and it is exactly the event ``remote_lineage_rev`` was added for
+    this round.
+
+    The test cannot isolate ``roster_version``: the same write raises
+    ``remote_lineage_rev`` too, and either counter alone carries the key, so
+    dropping one still leaves the other. What it pins is that a guest's
+    lineage report reaches the memo through *some* axis, which is the
+    property production needs; the counters' mutual coverage is written down
+    in the section comment above rather than pretended away here.
+    """
+    mm, mesh = _team(tmp_path)
+    mesh.remote_lineage = {}
+    assert mesh.connected("w1", "w2") is True      # siblings; cached
+    key_before = mesh._reach_key()
+    def_before = mesh.def_rev
+
+    async def encoded(machine, path, payload):
+        return {"lineage": {"w1": "pa"}}
+
+    mm.peer_transport_encoded = encoded
+    status = {"roster_seen": -1, "roles_seen": mesh.roles_version}
+    asyncio.run(
+        mm._sync_guest_once(mesh, "pcX", {"token_out": "tout"}, status, first=True)
+    )
+
+    assert mesh.remote_lineage == {"w1": "pa"}     # the write really happened
+    assert mesh.def_rev == def_before, (
+        "this is the site the roster_version comment is about: it must NOT "
+        "call _persist_def, or the comment above is wrong (claunch-fq9uj)"
+    )
+    assert mesh._reach_key() != key_before, (
+        "a guest's lineage report moved no axis -- its parent is read from "
+        "Mesh.remote_lineage by member_facts, so the memo would keep a "
+        "lineage it no longer has (claunch-fq9uj)"
+    )
