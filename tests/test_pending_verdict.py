@@ -293,7 +293,7 @@ def _filed(directory: Path, tree: str, **fields) -> Path:
 
 
 def test_a_preview_receipt_is_found_from_the_logs_landing_tree(repo, tmp_path, monkeypatch):
-    """A keep-continue row carries no receipt yet; the runner's log names the
+    """A deferred row carries no receipt yet; the runner's log names the
     tree it measured, and the receipt is filed under that tree."""
     tree = "d" * 40
     directory = _receipts_dir(tmp_path, monkeypatch)

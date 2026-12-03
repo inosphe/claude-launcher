@@ -59,8 +59,8 @@ GATES = {
     # 2 cannot tell.
     "session-idle": "session_idle",
     # Where does a targeted run a round left running stand? The watch probe
-    # of improv-worker-v2's pending_tests queue (keep-continue,
-    # claunch-uucld). 0 finished (done-file written), 1 not yet / no change,
+    # of improv-worker-v2's pending_tests queue (a header-bar
+    # defer, claunch-uucld, claunch-az237.8.3). 0 finished (done-file written), 1 not yet / no change,
     # 2 cannot tell, 3 lost (no done-file, no live process).
     "targeted-done": "targeted_done",
     # Does this branch carry commits of a pull request that was closed

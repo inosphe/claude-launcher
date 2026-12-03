@@ -1890,9 +1890,10 @@ def optional_choice(inst: Dict[str, Dict[str, Any]], chart, iid: str) -> bool:
     :func:`_cancel_children` the moment the settle is satisfied, so
     leaving the door alone changes nothing. ``improv-worker-v2``'s
     ``test-continue-gate`` -- a button racing the targeted-test loop under
-    ``settle: race`` -- is the case this exists for (claunch-hbmhk; it was
-    first ``test-skip-gate``, claunch-dsr4o, removed by claunch-az237.8.1):
-    the rail used to draw it exactly like a gate the run was stopped on.
+    ``settle: race`` -- was the case this exists for (claunch-hbmhk; it was
+    first ``test-skip-gate``, claunch-dsr4o, removed by claunch-az237.8.1, and
+    went itself with claunch-az237.8.4): the rail used to draw it exactly like
+    a gate the run was stopped on. The shape stays for any race of this kind.
 
     The nearest enclosing ``par`` answers it. ``race`` and ``any`` decide
     on the first branch, so every branch is skippable while there are two
