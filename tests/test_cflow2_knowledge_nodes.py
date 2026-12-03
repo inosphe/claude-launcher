@@ -1,8 +1,9 @@
 """improv-worker-v2's knowledge nodes (claunch-269q1).
 
-knowledge-recall stands after category-tag and runs only when the start input
-knowledge_recall is true (default false: the A/B arm without recall);
-knowledge-record stands after category-refresh and runs unless
+knowledge-recall stands after the pre-coding consult (it stood after
+category-tag until claunch-smufv removed that call) and runs only when the
+start input knowledge_recall is true (default false: the A/B arm without
+recall); knowledge-record stands after category-refresh and runs unless
 knowledge_record is false (default true). These tests take the two cond
 blocks out of the real definition and drive them through the runtime, so a
 change to either guard is measured, not restated.
@@ -51,22 +52,58 @@ def test_inputs_are_human_switches_recall_off_record_on():
         assert sch[name]["set_by"] == ["user"], name
 
 
-def test_nodes_stand_right_after_the_category_nodes():
+def test_nodes_stand_right_after_the_pre_coding_and_wrapup_calls():
     doc = _doc()
-    for ident, before, task in (("knowledge-pre", "category-tag", "knowledge-recall"),
-                                ("knowledge-post", "category-refresh", "knowledge-record")):
-        found = _find(doc["procedures"], ident) or _find(doc["body"], ident)
-        assert found, ident
-        seq, i = found
-        assert seq[i - 1] == before
-        assert seq[i]["cond"][0]["then"] == [task]
+    found = _find(doc["procedures"], "knowledge-pre") or _find(doc["body"], "knowledge-pre")
+    assert found, "knowledge-pre"
+    seq, i = found
+    # claunch-smufv: the pre-coding category-tag call is gone, so the recall
+    # now stands right after the pre-coding consult.
+    assert seq[i - 1]["id"] == "pre-coding-consult"
+    assert seq[i]["cond"][0]["then"] == ["knowledge-recall"]
+    found = _find(doc["procedures"], "knowledge-post") or _find(doc["body"], "knowledge-post")
+    assert found, "knowledge-post"
+    seq, i = found
+    assert seq[i - 1] == "category-refresh"
+    assert seq[i]["cond"][0]["then"] == ["knowledge-record"]
     labels = {n.label for n in layers.load("improv-worker-v2").nodes.values()}
     assert {"knowledge-recall", "knowledge-record", "glossary-draft"} <= labels
     # claunch-ar8jn: the glossary drafts stand right after the knowledge
-    # records and before the round report.
+    # records; claunch-smufv moved the round report before all three wrapup
+    # calls, so the stamp follows the glossary.
     seq, i = _find(doc["procedures"], "glossary-post") or _find(doc["body"], "glossary-post")
-    assert seq[i - 1]["id"] == "knowledge-post" and seq[i + 1]["id"] == "round-report-write"
+    assert seq[i - 1]["id"] == "knowledge-post" and seq[i + 1]["id"] == "round-report-stamp"
     assert seq[i]["cond"][0]["then"] == ["glossary-draft"]
+
+
+def test_the_round_report_stands_before_the_three_wrapup_calls():
+    """claunch-smufv: the report procedure reads only issue, since and kind,
+    so it stands before category-refresh, knowledge-post and glossary-post."""
+    doc = _doc()
+    found = _find(doc["procedures"], "round-report-write") or _find(doc["body"], "round-report-write")
+    assert found, "round-report-write"
+    seq, i = found
+    order = [item.get("id") if isinstance(item, dict) else item for item in seq]
+    report = order.index("round-report-write")
+    for later in ("category-refresh", "knowledge-post", "glossary-post"):
+        assert order.index(later) > report, later
+    # the report still stands after the wrapup that binds round_close
+    assert any(isinstance(item, dict) and item.get("bind") == "round_close"
+               for item in seq[:report])
+
+
+def test_the_pre_coding_sequence_no_longer_calls_the_category_procedure():
+    """claunch-smufv: the pre-coding category-tag call and its node definition
+    are gone; the wrapup category-refresh remains the only category call."""
+    doc = _doc()
+    body = doc["procedures"]["worker-round"]["body"]
+    order = [item.get("id") if isinstance(item, dict) else item for item in body]
+    assert "category-tag" not in order
+    assert "category-tag" not in doc["nodes"]
+    assert "category-refresh" in order
+    worker = {n.label: n for n in layers.load("improv-worker-v2").nodes.values()}
+    assert "category-tag" not in worker
+    assert worker["category-refresh"].get("calls") == ["improv-category-v2"]
 
 
 def _raw(name):
@@ -138,10 +175,9 @@ def _run(tmp_path, monkeypatch, values):
     pre = _find(doc["procedures"], "knowledge-pre") or _find(doc["body"], "knowledge-pre")
     post = _find(doc["procedures"], "knowledge-post") or _find(doc["body"], "knowledge-post")
     gloss = _find(doc["procedures"], "glossary-post") or _find(doc["body"], "glossary-post")
-    doc["body"] = ["category-tag", pre[0][pre[1]], "category-refresh", post[0][post[1]], gloss[0][gloss[1]]]
+    doc["body"] = [pre[0][pre[1]], "category-refresh", post[0][post[1]], gloss[0][gloss[1]]]
     doc.pop("spec", None)
-    for name in ("category-tag", "category-refresh"):
-        doc["nodes"][name] = {"prompt": name}
+    doc["nodes"]["category-refresh"] = {"prompt": "category-refresh"}
     # The bookkeeping prompts read the intake's goal; the fixture has no intake.
     for name in ("knowledge-recall", "knowledge-record", "glossary-draft"):
         doc["nodes"][name]["prompt"] = name
@@ -162,13 +198,13 @@ def _run(tmp_path, monkeypatch, values):
 
 
 @pytest.mark.parametrize("values, expected", [
-    ({}, ["category-tag", "category-refresh", "knowledge-record", "glossary-draft"]),
-    ({"knowledge_recall": True}, ["category-tag", "knowledge-recall", "category-refresh", "knowledge-record",
+    ({}, ["category-refresh", "knowledge-record", "glossary-draft"]),
+    ({"knowledge_recall": True}, ["knowledge-recall", "category-refresh", "knowledge-record",
                                   "glossary-draft"]),
-    ({"knowledge_recall": True, "knowledge_record": False}, ["category-tag", "knowledge-recall", "category-refresh",
+    ({"knowledge_recall": True, "knowledge_record": False}, ["knowledge-recall", "category-refresh",
                                                              "glossary-draft"]),
-    ({"knowledge_record": False}, ["category-tag", "category-refresh", "glossary-draft"]),
-    ({"glossary_draft": False}, ["category-tag", "category-refresh", "knowledge-record"]),
+    ({"knowledge_record": False}, ["category-refresh", "glossary-draft"]),
+    ({"glossary_draft": False}, ["category-refresh", "knowledge-record"]),
 ])
 def test_switches_route_the_two_nodes(tmp_path, monkeypatch, values, expected):
     assert _run(tmp_path, monkeypatch, values) == expected

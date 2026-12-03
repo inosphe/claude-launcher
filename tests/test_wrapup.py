@@ -188,9 +188,10 @@ def test_confirm_writes_each_kind_into_its_store(home, tmp_path):
 
 
 def test_an_auto_category_draft_is_written_without_the_user(home, tmp_path):
-    """claunch-vgzxn: improv-worker-v2's category-tag step files its placement
-    with auto, so the tree takes it at once with settled_by=auto; a second
-    call that keeps the same placement does not re-confirm it."""
+    """claunch-vgzxn: improv-worker-v2's category-refresh step (the only
+    category call left after claunch-smufv) files its placement with auto, so
+    the tree takes it at once with settled_by=auto; a repeat call that keeps
+    the same placement does not re-confirm it."""
     async def scenario(call, mgr):
         d = (await call("/api/wrapup", {"session": "s1", "kind": "category", "auto": True,
                                         "payload": {"new": {"label": "워크플로"}},

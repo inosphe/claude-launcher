@@ -235,18 +235,20 @@ routing_slots:
 #                            (착지 대상 없음 갈래의 첫 자리 — 같은 프로브로 그 사이
 #                            다른 세션의 머지로 이미 착지했는지 잰다. claunch-gukrf,
 #                            claunch-1uvx5.4)
-#   (v2 전용)              -> category-tag, category-refresh
-#                            (워크스페이스 카테고리 배치 — intake 뒤·코딩 전과
-#                            wrapup 뒤. 세션의 wrap-up 임시본으로 남기고 사용자가
-#                            확정할 때 반영. claunch-06fwj, claunch-ar8jn)
+#   (v2 전용)              -> category-refresh
+#                            (워크스페이스 카테고리 배치 — wrapup 뒤 한 번.
+#                            세션의 wrap-up 임시본으로 남기고 사용자가 확정할 때
+#                            반영. 코딩 전 category-tag 호출은 claunch-smufv가
+#                            없앴다. claunch-06fwj, claunch-ar8jn)
 #   (v2 전용)              -> knowledge-recall, knowledge-record
-#                            (워크스페이스 지식 기록 — category-tag 뒤 참조,
+#                            (워크스페이스 지식 기록 — 코딩 전 참조(intake 뒤),
 #                            category-refresh 뒤 임시본. 시작 입력 knowledge_recall·
 #                            knowledge_record가 켠다. claunch-269q1, claunch-ar8jn)
 #   (v2 전용)              -> glossary-draft
-#                            (용어집 임시본 — knowledge-record 뒤, round-report 앞.
-#                            시작 입력 glossary_draft가 켠다. claunch-ar8jn)
-#                            위 다섯 노드는 forkable procedure(improv-category-v2,
+#                            (용어집 임시본 — knowledge-record 뒤. round-report-write는
+#                            이 셋보다 앞이다(claunch-smufv). 시작 입력 glossary_draft가
+#                            켠다. claunch-ar8jn)
+#                            위 네 노드는 forkable procedure(improv-category-v2,
 #                            improv-knowledge-recall-v2, improv-knowledge-v2,
 #                            improv-glossary-v2)를 부르는 얇은 노드다 — 원세션에는
 #                            결과 레퍼런스만 돌아온다(claunch-az237.1, docs 2.12.5)
@@ -578,7 +580,7 @@ inputs:
     # sim-check는 full 회차마다, sim-gate는 착지 절차마다 읽으므로 사람이 런 도중에
     # 바꾸면 다음 회차·다음 착지부터 적용된다.
     set_by: [user]
-  # 워크스페이스 지식 기록(claunch-269q1). 참조(pre)는 category-tag 뒤, 기록(post)은
+  # 워크스페이스 지식 기록(claunch-269q1). 참조(pre)는 코딩 전(intake 뒤), 기록(post)은
   # category-refresh 뒤에 선다. 참조를 켠 런과 끈 런을 비교하려고(A/B) 참조의 기본은
   # 꺼짐, 기록의 기본은 켜짐이다. 회차마다 cond가 다시 읽으므로 사람이 런 도중에
   # 바꾸면 다음 회차부터 적용된다.
@@ -1287,18 +1289,22 @@ rules:
     deliver: [coding-plan, plan-seed, implement, architect, investigate, wrapup]
 
 # ── 카테고리 갱신 절차(claunch-06fwj) ──────────────────────────────────
-# 회차 앞(intake 뒤·코딩 전)과 wrapup 뒤의 두 노드(category-tag, category-refresh)가
-# 같은 procedure improv-category-v2를 phase만 달리해 부른다(claunch-az237.1). 절차
-# 산문은 improv-bookkeeping-common의 조각 category-tag 하나에 있다.
+# 회차 마감(wrapup) 뒤의 한 노드(category-refresh)가 procedure
+# improv-category-v2를 phase=wrapup으로 부른다(claunch-az237.1). 절차 산문은
+# improv-bookkeeping-common의 조각 category-tag 하나에 있다. 코딩 전 호출
+# (category-tag, phase=intake)은 claunch-smufv가 없앴다 — 회차가 그 결과를
+# 기다리지 않게 하고, 카테고리 배치는 회차가 끝난 뒤 한 번만 선다. 대가:
+# 세션이 마감 전에 죽으면 그 회차는 카테고리 없이 끝난다(이슈에 적힌 승인된 대가).
 # 배치는 트리에 바로 쓰지 않고 세션의 wrap-up 임시본으로 남긴다(사용자 결정
 # 2026-10-30, claunch-ar8jn — claunch-06fwj의 「즉시 등록」을 대체한다). 사용자가
 # wrap-up pane에서 수정·삭제·확정하고, 확정할 때 데몬이 그 인자로 category_assign과
 # 같은 연산을 실행한다. 겹치는 라벨은 그 확정에서 409로 거절되고 임시본은 failed로
 # 남는다.
 # 카테고리만 auto로 확정한다(사용자 결정 2026-11-12, claunch-vgzxn): 임시본을
-# 남기는 즉시 트리에 반영되고, 회차가 두 번(category-tag → category-refresh)
-# 부르므로 두 번째는 첫 배치가 그대로면 아무것도 남기지 않는다 — 그래야
-# 「카테고리에 두 번 접근」이 같은 배치를 두 번 확정하는 일이 되지 않는다.
+# 남기는 즉시 트리에 반영된다. 마감의 category-refresh 한 번만 서므로 이제 한
+# 회차에 한 번 접근하지만, procedure의 넷째 단계(배치가 그대로면 아무것도 남기지
+# 않는다)는 그대로 둔다 — 같은 회차·같은 세션에서 다시 불려도 중복 확정이 되지
+# 않는다.
 # 지식 기록·용어집은 사용자 확정 그대로다(claunch-ar8jn이 그 둘에는 남는다).
   # 조사 회차의 마감(claunch-5h24e, plan 결정 d-inv-close). round_kind가 회차마다
   # 바뀌므로 조건부 규칙이다 — 작업 회차의 wrapup에는 붙지 않는다. 회차 보고서는
@@ -1385,7 +1391,7 @@ rules:
     deliver: [wrapup]
 
 fragments:
-  # bookkeeping 다섯 노드(category-tag, category-refresh, knowledge-recall,
+  # bookkeeping 네 노드(category-refresh, knowledge-recall,
   # knowledge-record, glossary-draft)가 procedure를 부른 뒤 공통으로 따르는
   # 절차(claunch-az237.1). 노드마다 다른 것은 1번(무엇을 어떤 인자로 부르는가)뿐이다.
   bookkeeping-call: |
@@ -6933,32 +6939,17 @@ nodes:
     effects: [fs.read]
 
   # ── bookkeeping: 카테고리·지식·용어집(claunch-az237.1) ─────────────────
-  # 다섯 노드는 각각 forkable procedure를 부르는 얇은 노드다(calls + fork_calls).
+  # 네 노드는 각각 forkable procedure를 부르는 얇은 노드다(calls + fork_calls).
   # 탐색·작성·임시본 기록은 원세션의 quick-fork에서 돌고, 원세션에는 callee의
   # return 값(경로·임시본 id·기록 id와 한 줄 영향)만 돌아온다. fork를 세울 수
   # 없으면 엔진의 inline fallback이 원세션에서 같은 procedure를 돌린다
   # (docs/cflow-v2.md 2.12.2). 절차 문구는 procedure 파일과
   # improv-bookkeeping-common의 조각에 있다 — 여기에 다시 적지 않는다.
-  # 카테고리는 두 번 부른다 — 코딩 전(category-tag, phase=intake)과 회차 마감
-  # 뒤(category-refresh, phase=wrapup). 두 번째는 배치가 그대로면 쓰지 않는다
-  # (claunch-vgzxn, 조각 category-tag 4번).
-  category-tag:
-    title: 카테고리 배치 (코딩 전)
-    calls: [improv-category-v2]
-    fork_calls: true
-    prompt: |
-      카테고리 배치는 sub procedure `improv-category-v2`가 한다.
-      1. 부른다: `flow_call`에 `procedure: improv-category-v2`, `with: {owner:
-         <이 세션 이름 — $CLAUNCH_SESSION>, issue: "${data.claim.issue}"(이슈 없는
-         회차면 ""), goal: <intake 보고의 목표 — ${result.intake.value.goal}>, phase: intake}`.
-      ${frag:bookkeeping-call}
-    done_when: |
-      improv-category-v2 호출이 끝났고 그 return 값(또는 호출이 실패·거절된 사유)이
-      이 작업의 보고에 있다.
-    returns:
-      ok: {assigned: bool, path: "str?", created: "str?", draft_id: "str?", note: str}
-    effects: [board.write]
-
+  # 카테고리는 회차 마감 뒤 한 번 부른다(category-refresh, phase=wrapup) — 배치가
+  # 그대로면 쓰지 않는다(claunch-vgzxn, 조각 category-tag 4번). 코딩 전 호출
+  # (category-tag, phase=intake)은 claunch-smufv가 없앴다: 그 호출은 회차를 세우고
+  # 반환값을 읽는 노드가 없었다. 부르는 곳이 없어진 노드 정의도 함께 지운다 —
+  # 절차 improv-category-v2의 phase는 그대로라 필요하면 다시 부를 수 있다.
   category-refresh:
     title: 카테고리 갱신 (wrapup)
     calls: [improv-category-v2]
@@ -12428,10 +12419,6 @@ procedures:
                             description: 사용자가 협의만 하자고 명시했거나 바꿀 대상을 특정할 수 없다 — 코드를 바꾸지 않고 사용자 협의 단계에서 기다린다
                             then: [pre-coding-consult-hold]
                   - else: []
-              # 코딩 전 카테고리 배치(claunch-06fwj): intake가 일감 귀속을
-              # 마쳤고 아직 작업을 시작하지 않은 자리다. 회차를 막지 않는다 —
-              # 결과(assigned=false와 사유)는 노드가 보고로 낸다.
-              - category-tag
               # 코딩 전 지식 기록 참조(claunch-269q1): 시작 입력 knowledge_recall이
               # 켜졌을 때만. 기본은 꺼짐(A/B 비교용).
               - id: knowledge-pre
@@ -13064,10 +13051,28 @@ procedures:
       # 회차 보고서의 착지 상태 줄로 찍힌다(round-report-stamp, 프로브 환경의
       # CFLOW_DATA_ROUND_CLOSE).
       - {seq: [wrapup], bind: round_close}
+      # 회차 보고서(claunch-1uvx5.6, claunch-smufv): 마감 기록 세 호출
+      # (category-refresh·knowledge-post·glossary-post)보다 앞에 선다. 그 절차는
+      # issue·since·kind만 받고 세 호출의 결과를 읽지 않으므로 늦게 설 이유가 없다.
+      # 착지 요청을 낸 회차는 요청 직후의 비동기 호출(land의 round-report-early)이
+      # 이미 썼다 — 그 경로가 round_report에 있다. 경로가 빈 회차(요청 없이 끝났다:
+      # 차단·보류·PR 제출·결과 대기·조사·설계, 또는 앞 호출이 취소·실패했다)만
+      # 여기서 같은 절차를 동기로 부른다. fork를 세울 수 있으면 fork가, 없으면
+      # 드라이버가 inline으로 쓴다.
+      - id: round-report-write
+        cond:
+          - if: "empty($data.round_report.path)"
+            then:
+              - id: round-report
+                invoke:
+                  procedure: improv-round-report-v2
+                  with: {issue: "$data.claim.issue", since: "$data.round_start.since",
+                         kind: "$data.round_kind.kind", phase: after-wrapup}
+                  bind: round_report
+          - else: []
       # wrapup 뒤 카테고리 재확인(claunch-06fwj): 회차가 실제로 무엇이었는지가
-      # 마감 기록까지 끝난 이 자리에서 가장 정확하다. 앞의 category-tag와 같은
-      # procedure(improv-category-v2, phase=wrapup)를 부르고, 배치가 그대로면
-      # 쓰지 않는다.
+      # 마감 기록까지 끝난 이 자리에서 가장 정확하다. procedure
+      # (improv-category-v2, phase=wrapup)를 부르고, 배치가 그대로면 쓰지 않는다.
       - category-refresh
       # 회차 마감 뒤 지식 기록(claunch-269q1): knowledge_record가 꺼졌을 때만 건너뛴다.
       # 이 입력이 없던 런의 null은 기본값(켜짐)으로 읽는다.
@@ -13082,22 +13087,6 @@ procedures:
         cond:
           - if: "$data.inputs.glossary_draft != false"
             then: [glossary-draft]
-          - else: []
-      # 회차 보고서(claunch-1uvx5.6). 착지 요청을 낸 회차는 요청 직후의 비동기
-      # 호출(land의 round-report-early)이 이미 썼다 — 그 경로가 round_report에
-      # 있다. 경로가 빈 회차(요청 없이 끝났다: 차단·보류·PR 제출·결과 대기·조사·
-      # 설계, 또는 앞 호출이 취소·실패했다)만 여기서 같은 절차를 동기로 부른다.
-      # fork를 세울 수 있으면 fork가, 없으면 드라이버가 inline으로 쓴다.
-      - id: round-report-write
-        cond:
-          - if: "empty($data.round_report.path)"
-            then:
-              - id: round-report
-                invoke:
-                  procedure: improv-round-report-v2
-                  with: {issue: "$data.claim.issue", since: "$data.round_start.since",
-                         kind: "$data.round_kind.kind", phase: after-wrapup}
-                  bind: round_report
           - else: []
       # 착지 상태 줄(claunch-1uvx5.6): 페이지의 `data-claunch-landing` 요소에 wrapup
       # 보고의 landing 한 문장을 찍는다. 페이지의 나머지는 다시 쓰지 않는다. 기계가
