@@ -142,6 +142,9 @@ rules:
       · judgment 항목의 detail은 다음 순서로 쓴다: 첫 줄에 무엇을 묻는지 쉬운 말로,
         이어서 다른 안, 그 안의 리스크, 나중에 바꿀 수 있는지. 측정 수치와 출처는 그
         뒤에 둔다. 다른 안이 없으면 이 항목은 judgment가 아니다.
+      · judgment 불변식은 「이 기준을 지킨다」에 동의·수정 요청·제외로 답할 수 있는
+        항목이다. 무엇을 만들지를 여러 안에서 고르는 항목은 그 셋으로 답할 수 없으므로
+        decision이다.
       · judgment 항목 수는 0건이 보통이고 많아도 2~3건이다. 사용자가 한 번에 판정할 수
         있는 수(5개 이하)를 상한으로 유지하고, 넘으면 서로 겹치는 문장을 합친다.
       · 불변식에 쓰지 않는 것: (a) 기본 전제와 조건부 질문. 다른 안이 없어 고를 것이 없는
@@ -149,10 +152,11 @@ rules:
         뒤 세 조건을 판정해 decision으로 올린다. (b) 둘 이상의 안 중 하나를 고르는
         질문. decision으로 쓰고 선택지마다 effect(기대 효과)와 risk(리스크)를 적는다.
         (c) 판단이 갈려도 되돌릴 수 있는 해석. 「자명」 불변식으로 쓰지 않는다. 범위 안에
-        다른 안이 있으면 권장안에 `default: true`를 붙인 decision으로 쓰고 배제한 안은
-        `rejected`에 이유를 적으며(risk 수준이 conservative이면 default 없는 decision),
-        다른 안이 없으면 plan의 goal 또는 해당 단계 detail에 「세션의 해석: …」 한 줄로
-        적는다.
+        다른 안이 있고 어느 안이냐에 따라 결과물이 달라지면 권장안에
+        `default: true`를 붙인 decision으로 쓰고 배제한 안은 `rejected`에 이유를
+        적는다(risk 수준이 conservative이면 default 없는 decision). 결과물이 달라지지
+        않으면 decision도 만들지 않는다. 다른 안이 없으면 plan의 goal 또는 해당 단계
+        detail에 「세션의 해석: …」 한 줄로 적는다.
       · 수준은 축(risk, exploration, refactor)마다 `conservative` | `standard` |
         `aggressive`와 근거 한 줄을 쓴다. 사용자가 일감에 수준을 직접 적었으면 그 값을
         따르고 인용한다. 직접 적은 값이 없으면 일감 문구, 변경 대상의 공용 정도, 대응

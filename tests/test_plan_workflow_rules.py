@@ -261,8 +261,21 @@ def test_premises_choices_and_reversible_readings_are_not_invariants(name):
     # the reversible reading: a default decision when an alternative exists, a note line otherwise
     assert "판단이 갈려도 되돌릴 수 있는 해석" in text
     assert "`default: true`를 붙인 decision" in text and "`rejected`" in text
-    assert "「세션의 해석: …」" in text
-    assert "conservative" in text.split("판단이 갈려도 되돌릴 수 있는 해석")[1]
+    assert "「세션의 해석: …」" in " ".join(text.split())
+    reading = " ".join(text.split("판단이 갈려도 되돌릴 수 있는 해석")[1].split())
+    assert "conservative" in reading
+    # a reading only becomes a decision when the answer changes the result (plan-panel)
+    assert "어느 안이냐에 따라 결과물이 달라지면" in reading
+    assert "결과물이 달라지지" in reading and "decision도" in reading
+    # other repositories' cases do not belong in the canonical rule
+    assert "옛 저장소" not in text and "265" not in text
+
+
+@pytest.mark.parametrize("name", ["worker plan-stance", "coordinator-plan"])
+def test_judgment_invariant_is_answerable_by_agree_revise_or_exclude(name):
+    text = _criteria_texts()[name]
+    assert "동의·수정 요청·제외로 답할 수 있는" in text
+    assert "여러 안에서 고르는 항목은 그 셋으로 답할 수 없으므로" in text
 
 
 def test_worker_implementation_branching_points_to_the_decision_route():
