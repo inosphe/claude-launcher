@@ -556,6 +556,27 @@ def _conclude(repo: str, wt: str, name: str, tip: str, base_tip: str, base_name:
     return OK
 
 
+LANDING_TREE_SUFFIX = ".tree"
+
+
+def _note_landing_tree(wt: str) -> None:
+    """In a deferred run's runner, leave the measured landing tree beside its done file.
+
+    The runner's done file (``window-defer/<grant>.done``) has no launch log
+    beside it, and a measurement that wrote no ref (``--worktree``, a red run)
+    names its tree nowhere else once the worktree is gone. ``pending_verdict``
+    reads ``<done>.tree`` to find the receipt filed under that tree. Written
+    before the worktree is removed, whatever the measurement concluded.
+    """
+    try:
+        done = json.loads(os.environ.get("CLAUNCH_WINDOW_DEFER_RUNNER") or "{}").get("done")
+        tree = _git(wt, "rev-parse", "HEAD^{tree}").stdout.strip()
+        if done and tree:
+            Path(done + LANDING_TREE_SUFFIX).write_text(tree + "\n", encoding="ascii")
+    except Exception:  # noqa: BLE001 - a note for the verdict, never a reason to fail
+        pass
+
+
 def _finish(spec: dict, code: int) -> int:
     """``--finish-preview``: the step ``changed_tests.py --then-json`` runs.
 
@@ -564,6 +585,7 @@ def _finish(spec: dict, code: int) -> int:
     worktree on every path, and records its exit where the root reads it.
     """
     wt = spec["wt"]
+    _note_landing_tree(wt)
     try:
         final = _conclude(spec["repo"], wt, spec["name"], spec["tip"], spec["base_tip"],
                           spec["base_name"], spec.get("ref") or None, spec["head"],

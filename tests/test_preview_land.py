@@ -867,6 +867,28 @@ def test_the_finish_command_line_writes_the_ref_a_runner_would(repo, tmp_path, m
     assert len(worktrees(repo)) == 1
 
 
+@pytest.mark.parametrize("code", [0, 1])
+def test_a_runners_finish_step_names_the_landing_tree_beside_its_done_file(
+    repo, tmp_path, monkeypatch, code
+):
+    """claunch-az237.8.4: ``pending_verdict`` finds a deferred row's receipt from
+    ``<done>.tree``; the step writes it in the runner (the env the window gives it
+    names the done file), green or red, before the worktree is removed."""
+    pl = _preview_land()
+    done = tmp_path / "window-defer" / "g.done"
+    done.parent.mkdir()
+    runner_env = dict(os.environ, CLAUNCH_WINDOW_DEFER_RUNNER=json.dumps({"done": str(done)}))
+    real = subprocess.run
+    seen = []
+
+    def measure(wt, base_tip, custom, test_mode=None, only=None, prepared=False, then=None):
+        seen.append(git(wt, "rev-parse", "HEAD^{tree}"))
+        return real([*then, "--exit", str(code)], env=runner_env).returncode
+    monkeypatch.setattr(pl, "_measure", measure)
+    _one(pl, repo, tmp_path / "scratch")
+    assert Path(str(done) + ".tree").read_text().strip() == seen[0]
+
+
 def test_the_finish_command_refuses_a_malformed_spec(tmp_path):
     done = subprocess.run([sys.executable, str(PREVIEW), "--finish-preview", "not json"],
                           capture_output=True, text=True)

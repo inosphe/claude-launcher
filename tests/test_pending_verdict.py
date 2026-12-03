@@ -309,28 +309,30 @@ def test_a_preview_receipt_is_found_from_the_logs_landing_tree(repo, tmp_path, m
     assert out["verdict"] == "green"
 
 
-def test_a_deferred_previews_receipt_is_found_from_its_ref_beside_a_runner_done_file(
-    repo, tmp_path, monkeypatch
+@pytest.mark.parametrize("new_failures,verdict", [([], "green"), (["t::x"], "red")])
+def test_a_deferred_previews_receipt_is_found_from_the_tree_beside_the_runner_done(
+    repo, tmp_path, monkeypatch, new_failures, verdict
 ):
     """claunch-az237.8.4: a deferred preview's done file is the runner's
-    ``window-defer/<grant>.done`` with no launch log beside it. The preview ref
-    the runner's finish step left names the landing tree the receipt is filed
-    under."""
-    tree = _tip_tree(repo)
+    ``window-defer/<grant>.done`` with no launch log beside it, and the
+    workflow's rows measure with ``--worktree`` (no ref). The finish step names
+    the landing tree beside the done file, for a green and a red run alike, and
+    a ref an earlier measurement left is not consulted."""
+    tree = "f" * 40
     directory = _receipts_dir(tmp_path, monkeypatch)
-    filed = _filed(directory, tree)
+    body = {"new_failures": new_failures, "counts": {"passed": 3, "failed": len(new_failures)}}
+    filed = _filed(directory, tree, **body)
     _git(repo, "update-ref", "refs/claunch/preview/b", _tip(repo))
     done = tmp_path / "window-defer" / "grant-1.done"
     done.parent.mkdir()
-    done.write_text("0\n", encoding="utf-8")
-    out = pv.judge(branch="b", done=str(done), receipt="", tip=_tip(repo),
-                   cwd=str(repo), measure="preview", target_tip=BASE_TIP)
+    done.write_text("0\n" if not new_failures else "1\n", encoding="utf-8")
+    kw = dict(branch="b", done=str(done), receipt="", tip=_tip(repo), cwd=str(repo),
+              measure="preview", target_tip=BASE_TIP)
+    assert pv.judge(**kw)["verdict"] == "unknown"
+    Path(str(done) + ".tree").write_text(tree + "\n", encoding="ascii")
+    out = pv.judge(**kw)
     assert out["receipt"] == str(filed)
-    assert out["verdict"] == "green"
-    # No ref and no log: nothing names the tree, the row stays unknown.
-    out = pv.judge(branch="other", done=str(done), receipt="", tip=_tip(repo),
-                   cwd=str(repo), measure="preview", target_tip=BASE_TIP)
-    assert out["verdict"] == "unknown"
+    assert out["verdict"] == verdict
 
 
 def test_a_targeted_receipt_is_found_by_the_tip_tree(repo, tmp_path, monkeypatch):
