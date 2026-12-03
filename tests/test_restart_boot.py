@@ -119,6 +119,9 @@ def test_a_failing_shutdown_hook_is_logged_and_the_next_one_runs(caplog):
         app.on_shutdown.append(boom)
         app.on_shutdown.append(record)
         api._time_shutdown_hooks(app)
+        # aiohttp freezes the signals when the app starts; send() refuses
+        # an unfrozen one.
+        app.on_shutdown.freeze()
         await app.on_shutdown.send(app)
         assert seen == ["record"]
 
