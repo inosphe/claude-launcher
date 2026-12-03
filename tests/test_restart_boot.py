@@ -24,6 +24,7 @@ import json
 import time
 from pathlib import Path
 
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -128,6 +129,58 @@ def test_a_failing_shutdown_hook_is_logged_and_the_next_one_runs(caplog):
     with caplog.at_level(logging.ERROR, logger=api.log.name):
         asyncio.run(run())
     assert any("shutdown hook 'boom' failed" in r.getMessage() for r in caplog.records)
+
+
+def test_the_cleanup_hooks_and_the_connection_close_are_named(caplog, monkeypatch):
+    """``runner.cleanup()`` closes the open connections between the shutdown
+    and the cleanup hooks. Only the shutdown hooks were named, so most of a
+    26 s "http runner" step had no name in the log (claunch-t9z1o)."""
+    import logging
+
+    monkeypatch.setattr(api, "SLOW_SHUTDOWN_HOOK", 0.04)
+
+    async def run():
+        app = web.Application()
+
+        async def quick(application):
+            pass
+
+        async def slow_cleanup(application):
+            await asyncio.sleep(0.06)
+
+        app.on_shutdown.append(quick)
+        app.on_cleanup.append(slow_cleanup)
+        api._time_shutdown_hooks(app)
+        app.on_shutdown.freeze()
+        app.on_cleanup.freeze()
+        await app.on_shutdown.send(app)
+        await asyncio.sleep(0.06)  # where aiohttp closes the connections
+        await app.on_cleanup.send(app)
+
+    with caplog.at_level(logging.INFO, logger=api.log.name):
+        asyncio.run(run())
+    lines = [r.getMessage() for r in caplog.records]
+    assert any(m.startswith("shutdown connections took ") for m in lines), lines
+    assert any(m.startswith("cleanup hook 'slow_cleanup' took ") for m in lines), lines
+    assert not any("'quick'" in m for m in lines), lines
+
+
+def test_a_failing_cleanup_hook_still_raises():
+    """Timing a cleanup hook does not change what its failure does."""
+
+    async def run():
+        app = web.Application()
+
+        async def boom(application):
+            raise RuntimeError("cleanup failed")
+
+        app.on_cleanup.append(boom)
+        api._time_shutdown_hooks(app)
+        app.on_cleanup.freeze()
+        with pytest.raises(RuntimeError):
+            await app.on_cleanup.send(app)
+
+    asyncio.run(run())
 
 
 def test_notify_shutdown_says_whether_a_successor_is_coming():

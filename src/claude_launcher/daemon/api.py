@@ -2456,40 +2456,58 @@ SLOW_SHUTDOWN_HOOK = 1.0
 
 
 def _time_shutdown_hooks(app: web.Application) -> None:
-    """Name any shutdown hook that holds the teardown for a second or more.
+    """Name any shutdown or cleanup step that holds the teardown a second or more.
 
     aiohttp calls each hook with the app; these wrappers keep that call
-    shape. A hook that raises is logged and does not raise further:
+    shape. A shutdown hook that raises is logged and does not raise further:
     aiohttp's ``on_shutdown.send`` stops at the first exception, so one
     failing hook skipped every hook after it and failed ``runner.cleanup()``
     -- and with it the restart, which then never spawned its successor
     (claunch-5men0: ``_stop_loop_lag`` raised ``deque mutated during
-    iteration``). Cancellation still passes through.
-    """
-    hooks = list(app.on_shutdown)
+    iteration``). Cancellation still passes through. A cleanup hook's error
+    still propagates, as it did before it was timed.
 
-    def timed(hook):
+    ``runner.cleanup()`` runs the shutdown hooks, then closes the open
+    connections (each up to the site's ``shutdown_timeout``), then the
+    cleanup hooks. Only the shutdown hooks were named, so a 26 s "http
+    runner" step showed 9 s of names and 17 s of nothing (claunch-t9z1o).
+    The gap between the last shutdown hook and the first cleanup hook is
+    the connection close, and it is named as ``connections``.
+    """
+    marks: dict = {}
+
+    def timed(hook, kind: str, *, swallow: bool):
+        name = getattr(hook, "__name__", None) or type(hook).__name__
+
         async def wrapper(application) -> None:
+            if kind == "cleanup" and "shutdown_done" in marks and "cleanup_began" not in marks:
+                marks["cleanup_began"] = time.monotonic()
+                gap = marks["cleanup_began"] - marks["shutdown_done"]
+                if gap >= SLOW_SHUTDOWN_HOOK:
+                    log.info("shutdown connections took %.1fs", gap)
             began = time.monotonic()
             try:
                 await hook(application)
             except Exception:
-                log.exception(
-                    "shutdown hook %r failed",
-                    getattr(hook, "__name__", hook),
-                )
+                if not swallow:
+                    raise
+                log.exception("%s hook %r failed", kind, name)
             finally:
                 took = time.monotonic() - began
+                if kind == "shutdown":
+                    marks["shutdown_done"] = time.monotonic()
                 if took >= SLOW_SHUTDOWN_HOOK:
-                    log.info(
-                        "shutdown hook %r took %.1fs",
-                        getattr(hook, "__name__", hook), took,
-                    )
+                    log.info("%s hook %r took %.1fs", kind, name, took)
 
-        wrapper.__name__ = getattr(hook, "__name__", "shutdown_hook")
+        wrapper.__name__ = name
         return wrapper
 
-    app.on_shutdown[:] = [timed(hook) for hook in hooks]
+    app.on_shutdown[:] = [
+        timed(hook, "shutdown", swallow=True) for hook in list(app.on_shutdown)
+    ]
+    app.on_cleanup[:] = [
+        timed(hook, "cleanup", swallow=False) for hook in list(app.on_cleanup)
+    ]
 
 
 #: How long one socket gets to answer a close before teardown abandons it.
