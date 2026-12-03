@@ -1060,7 +1060,7 @@ def test_a_build_reads_each_repositorys_checkouts_once(repo, tmp_path, monkeypat
         # the TTL entry stale as that wait would, and the scope must still
         # answer from its one read rather than list the repository again.
         mine = work_checkout._repo(str(tree))
-        work_checkout._checkout_cache[mine] = (first, time.monotonic() - 60.0)
+        work_checkout._checkout_cache[mine].when -= 600.0
         second = work_checkout._checkouts(str(tree), include_main=True)
     finally:
         work_checkout.end_poll()
@@ -1069,36 +1069,39 @@ def test_a_build_reads_each_repositorys_checkouts_once(repo, tmp_path, monkeypat
     assert first and second
 
 
-def test_outside_a_build_the_checkout_ttl_still_expires(repo):
-    """The scope ends with the build: after end_poll the 5 s TTL is the rule
-    again, so a later call re-reads once it has expired."""
+def test_outside_a_build_the_checkout_cap_still_expires(repo):
+    """The scope ends with the build: after end_poll an entry older than
+    CHECKOUTS_TTL is replaced even with an unchanged signature."""
     _root, tree = repo
     work_checkout._checkout_cache.clear()
     work_checkout._checkouts(str(tree))
     mine = work_checkout._repo(str(tree))
     assert mine in work_checkout._checkout_cache
-    stale = time.monotonic() - 60.0
-    work_checkout._checkout_cache[mine] = (work_checkout._checkout_cache[mine][0], stale)
-    # The build reads into its own scope and leaves the TTL entry alone.
+    entry = work_checkout._checkout_cache[mine]
+    entry.when -= work_checkout.CHECKOUTS_TTL + 1
+    stale = entry.when
+    # The build looks once and keeps what it finds for the build's rows.
     work_checkout.begin_poll()
     work_checkout._checkouts(str(tree))
     work_checkout.end_poll()
-    assert work_checkout._checkout_cache[mine][1] == stale
-    # Back outside the build, the expired entry is replaced by a fresh read.
-    work_checkout._checkouts(str(tree))
-    assert work_checkout._checkout_cache[mine][1] > stale
+    assert work_checkout._checkout_cache[mine].when > stale
 
 
 def test_the_build_scope_is_per_thread(repo):
     """The session list assembles its rows on the build thread; a read from
-    another thread must not share -- or lose -- that thread's read."""
+    another thread must not share -- or lose -- that thread's scope. Across
+    threads the signature-kept entry is shared, which is the point of it:
+    the other thread answers without a git read while nothing moved."""
     root, tree = repo
     work_checkout._checkout_cache.clear()
     work_checkout.begin_poll()
     try:
         work_checkout._checkouts(str(tree))
+        mine = work_checkout._repo(str(tree))
+        held = work_checkout._poll.reads[mine]
         seen = {}
         def read():
+            seen["scope"] = getattr(work_checkout._poll, "reads", None)
             seen["calls"] = []
             wrapped = work_checkout._git
             work_checkout._git = lambda cwd, *a: (seen["calls"].append(a[0] if a else ""), wrapped(cwd, *a))[1]
@@ -1109,7 +1112,9 @@ def test_the_build_scope_is_per_thread(repo):
         thread = threading.Thread(target=read)
         thread.start()
         thread.join()
-        assert seen["calls"] == ["worktree"]
+        assert seen["scope"] is None
+        assert seen["calls"] == []
+        assert work_checkout._poll.reads[mine] is held
     finally:
         work_checkout.end_poll()
 
@@ -1364,3 +1369,148 @@ def test_activate_work_location_refuses_without_a_gate_decision(tmp_path):
     response = asyncio.run(h_session_activate_work_location(request))
     assert response.status == 409
     assert "gate decided nothing" in json.loads(response.body)["error"]
+
+
+# -- signature-kept repository reads (claunch-8atql) -------------------------
+
+
+def _commit_on(tree, name, when="2026-05-01T00:00:00+0000"):
+    (tree / name).write_text(name + "\n", encoding="utf-8")
+    _git(tree, "add", name)
+    env = {"GIT_COMMITTER_DATE": when, "GIT_AUTHOR_DATE": when}
+    subprocess.run(["git", "-C", str(tree), "commit", "-q", "-m", name],
+                   check=True, env={**os.environ, **env})
+
+
+def _builds(fn, n=1):
+    """``n`` list builds, each its own begin_poll/end_poll scope."""
+    out = []
+    for _ in range(n):
+        work_checkout.begin_poll()
+        try:
+            out.append(fn())
+        finally:
+            work_checkout.end_poll()
+    return out
+
+
+def test_an_unchanged_repository_is_not_read_again_by_the_next_build(tmp_path, monkeypatch):
+    """claunch-8atql: the rail build listed every repository's worktrees and
+    its branch times on every build (18 a minute), 63% of the rows' time.
+    While the repository's signature holds, the next build reuses both."""
+    _root, parent, _old, new = _two_round_checkouts(tmp_path, monkeypatch)
+    calls = _counted_git(monkeypatch)
+    answers = _builds(lambda: work_checkout.by_branch(str(parent), "s2"), n=3)
+    assert answers == [str(new)] * 3
+    kinds = [c[1][0] for c in calls if c[1]]
+    assert kinds.count("worktree") == 1, kinds
+    assert kinds.count("for-each-ref") == 1, kinds
+
+
+def test_one_branch_read_serves_every_session_of_a_repository(tmp_path, monkeypatch):
+    """``for-each-ref`` ran once per row; now once per repository, and each
+    session filters its own branches out of that one answer."""
+    root, parent, _old, new = _two_round_checkouts(tmp_path, monkeypatch)
+    other = tmp_path / "s3-x"
+    _git(root, "worktree", "add", "-q", "-b", "s3-x", str(other))
+    _commit_on(other, "o.txt")
+    work_checkout._checkout_cache.clear()
+    calls = _counted_git(monkeypatch)
+
+    def both():
+        return (work_checkout.by_branch(str(parent), "s2"),
+                work_checkout.by_branch(str(parent), "s3"))
+
+    assert _builds(both) == [(str(new), str(other))]
+    assert [c[1][0] for c in calls if c[1]].count("for-each-ref") == 1
+
+
+@pytest.mark.parametrize("move", ["commit", "worktree-add", "switch", "pack", "delete"])
+def test_a_repository_change_is_seen_by_the_next_build(tmp_path, monkeypatch, move):
+    """The invalidation the cache stands on: each way a later answer can
+    differ moves the signature, so the next build reads again -- nobody
+    clears the cache by hand here."""
+    root, parent, old, new = _two_round_checkouts(tmp_path, monkeypatch)
+    first = _builds(lambda: work_checkout.by_branch(str(parent), "s2"))[0]
+    assert first == str(new)
+    expect = None
+    if move == "commit":
+        _commit_on(old, "late.txt", when="2026-06-01T00:00:00+0000")
+        expect = str(old)
+    elif move == "worktree-add":
+        expect = str(_later_round_kept(tmp_path, "s2-third"))
+    elif move == "switch":
+        _git(old, "switch", "-q", "--detach")
+        expect = str(new)
+    elif move == "pack":
+        _git(root, "pack-refs", "--all")
+        _commit_on(old, "late.txt", when="2026-06-01T00:00:00+0000")
+        expect = str(old)
+    elif move == "delete":
+        _git(new, "switch", "-q", "--detach")
+        _git(root, "branch", "-D", "s2-new")
+        expect = str(old)
+    calls = _counted_git(monkeypatch)
+    assert _builds(lambda: work_checkout.by_branch(str(parent), "s2"))[0] == expect
+    assert [c[1][0] for c in calls if c[1]], "the change was not seen: no git read"
+
+
+def _later_round_kept(tmp_path, branch):
+    """:func:`_later_round` without its cache clear: the signature alone has
+    to notice the new checkout."""
+    root = tmp_path / "repo"
+    tree = tmp_path / branch.replace("/", "-")
+    _git(root, "worktree", "add", "-q", "-b", branch, str(tree))
+    _commit_on(tree, "third.txt", when="2026-07-01T00:00:00+0000")
+    return tree
+
+
+@pytest.mark.parametrize("ref", ["refs/heads/s2-deep/a/b", "refs/remotes/origin/s7458-x/foo",
+                                 "refs/heads/delayed-sweep/s29/x"])
+def test_a_ref_in_a_nested_directory_moves_the_signature(repo, ref):
+    """A directory's modification time moves only when an entry directly in
+    it changes; a ref under ``a/b/`` changes ``b``, not ``refs/heads``. Every
+    directory under ``refs/heads`` and ``refs/remotes`` is in the signature,
+    so the nested ref is seen (th-c1b963)."""
+    root, _tree = repo
+    common = work_checkout._repo(str(root))
+    _git(root, "update-ref", ref, "HEAD")
+    before = work_checkout._signature(common)
+    time.sleep(0.02)
+    _commit_on(root, "n.txt")
+    _git(root, "update-ref", ref, "HEAD")
+    assert work_checkout._signature(common) != before
+
+
+def test_the_cap_rereads_a_repository_whose_signature_did_not_move(repo, monkeypatch):
+    """What a signature cannot see -- two ref updates inside one timestamp
+    tick, a checkout directory removed without ``git worktree prune`` -- is
+    bounded by CHECKOUTS_TTL: an entry that old is read again even when the
+    signature is identical (th-c1b963). Here the signature is pinned, as a
+    nested ref rewritten inside one tick would leave it."""
+    _root, tree = repo
+    monkeypatch.setattr(work_checkout, "_signature", lambda common: ("pinned",))
+    work_checkout._checkout_cache.clear()
+    calls = _counted_git(monkeypatch)
+    _builds(lambda: work_checkout._checkouts(str(tree)), n=2)
+    assert [c[1][0] for c in calls if c[1]].count("worktree") == 1
+    mine = work_checkout._repo(str(tree))
+    work_checkout._checkout_cache[mine].when -= work_checkout.CHECKOUTS_TTL
+    _builds(lambda: work_checkout._checkouts(str(tree)))
+    assert [c[1][0] for c in calls if c[1]].count("worktree") == 2
+
+
+def test_the_refs_token_moves_when_a_ref_moves(repo):
+    """The ended page's token (``shared_reads.Window``) is the last computed
+    signatures: equal while nothing moved, different after a commit."""
+    root, tree = repo
+    work_checkout._checkout_cache.clear()
+    work_checkout._signatures.clear()
+    _builds(lambda: work_checkout._checkouts(str(tree)))
+    token = work_checkout.refs_token()
+    assert token
+    _builds(lambda: work_checkout._checkouts(str(tree)))
+    assert work_checkout.refs_token() == token
+    _commit_on(tree, "t.txt")
+    _builds(lambda: work_checkout._checkouts(str(tree)))
+    assert work_checkout.refs_token() != token
