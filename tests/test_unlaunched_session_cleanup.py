@@ -71,7 +71,7 @@ class _BrokenBoard:
         return nothing
 
 
-def test_a_board_link_that_raises_leaves_no_session_behind(py_harness, tmp_path):
+def _create_with_a_broken_board(tmp_path, **extra):
     from aiohttp.test_utils import TestClient, TestServer
 
     async def run():
@@ -82,15 +82,37 @@ def test_a_board_link_that_raises_leaves_no_session_behind(py_harness, tmp_path)
         await client.start_server()
         try:
             resp = await client.post("/api/sessions", headers=BEARER, json={
-                "name": "w1", "profile": "py", "cwd": str(tmp_path), "task": "do it"})
-            return resp.status, [s.sdef.name for s in mgr.list()]
+                "name": "w1", "profile": "py", "cwd": str(tmp_path), "task": "do it",
+                **extra})
+            await api_mod.settle_creates(app)
+            names = [s.sdef.name for s in mgr.list()]
+            record = mgr.get("w1") if "w1" in names else None
+            return resp.status, names, record
         finally:
             await mgr.shutdown_all()
             await client.close()
 
-    status, names = asyncio.run(run())
+    return asyncio.run(run())
+
+
+def test_a_board_link_that_raises_leaves_no_session_behind(py_harness, tmp_path):
+    """A create that waits for its arrangement (``wait: true``) answers the
+    failure and discards the staged record."""
+    status, names, _ = _create_with_a_broken_board(tmp_path, wait=True)
     assert status >= 500
     assert "w1" not in names
+
+
+def test_a_board_link_that_raises_after_the_answer_files_the_session_failed(
+        py_harness, tmp_path):
+    """A background create (claunch-6qhv4) was answered before the link ran:
+    the record is not discarded under a caller that was told it exists, and
+    it is not left ``starting`` either -- it is an exited, failed record,
+    which respawn and remove reach."""
+    status, names, record = _create_with_a_broken_board(tmp_path)
+    assert status == 201
+    assert "w1" in names
+    assert record.exited and record.failed_at
 
 
 # --- claunch-l4vl0.2: kill ends a record nobody will launch ---------------
