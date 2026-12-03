@@ -32,7 +32,9 @@ import asyncio
 import json
 import sqlite3
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -79,6 +81,22 @@ CREATE TABLE IF NOT EXISTS commands (
 """
 
 
+def _format_ms(ms: int) -> str:
+    """Epoch milliseconds in the ``updated`` column's format
+    (``strftime('%Y-%m-%dT%H:%M:%fZ')``)."""
+    dt = datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S") + ".%03dZ" % (ms % 1000)
+
+
+def _parse_ms(s: str) -> int:
+    """The inverse of :func:`_format_ms`; 0 for a value it cannot read."""
+    try:
+        dt = datetime.strptime(s, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return 0
+    return int(dt.timestamp() * 1000 + 0.5)
+
+
 class Ledger:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -101,6 +119,22 @@ class Ledger:
         # while the loop keeps serving the page.
         self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ledger-write")
         self.version = 0  # bumped on every write; the page polls it
+        # ``updated`` stamps come from :meth:`_stamp`, never from SQLite's
+        # ``'now'`` (claunch-v79fo): the column has millisecond resolution, so
+        # a pass's ``since`` and the previous pass's writes could carry the
+        # same value, and ``close_missing`` (``updated < since``) then left a
+        # request the source no longer listed open. The stamp is strictly
+        # increasing per ledger, starting past what the file already holds.
+        self.clock = lambda: time.time_ns() // 1_000_000  # epoch ms; tests pin it
+        row = self.db.execute("SELECT MAX(updated) AS m FROM events").fetchone()
+        self._last_ms = _parse_ms(row["m"]) if row and row["m"] else 0
+
+    def _stamp(self) -> str:
+        """The next ``updated`` value: the clock, or one millisecond past the
+        previous stamp when the clock has not moved on. Callers hold
+        ``self.lock``, so stamps are issued in write order."""
+        self._last_ms = max(int(self.clock()), self._last_ms + 1)
+        return _format_ms(self._last_ms)
 
     def close(self) -> None:
         """Wait for the writer thread's queue, then close both connections.
@@ -119,6 +153,7 @@ class Ledger:
     def upsert_events(self, rows: Iterable[Dict[str, Any]]) -> int:
         n = 0
         with self.lock, self.db:
+            stamp = None  # one stamp per batch: it commits as one transaction
             for r in rows:
                 payload = json.dumps(r.get("payload") or {}, ensure_ascii=False)
                 cur = self.db.execute(
@@ -137,31 +172,32 @@ class Ledger:
                     if tuple(cur) == new:
                         continue
                 self.db.execute(
-                    "INSERT INTO events(key,kind,source,session,t,t_close,state,closer,title,body,payload)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET"
+                    "INSERT INTO events(key,kind,source,session,t,t_close,state,closer,title,body,payload,updated)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET"
                     " kind=excluded.kind, t=excluded.t, t_close=excluded.t_close,"
                     " state=excluded.state, closer=excluded.closer, title=excluded.title,"
                     " body=excluded.body, payload=excluded.payload,"
-                    " updated=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+                    " updated=excluded.updated",
                     # ``new``, not ``r``: it carries the kept 'user' close above
                     (r["key"], r["kind"], r["source"], r.get("session") or "", r["t"],
                      new[2], new[3], new[4],
-                     r.get("title") or "", r.get("body") or "", payload))
+                     r.get("title") or "", r.get("body") or "", payload, stamp or (stamp := self._stamp())))
                 n += 1
             if n:
                 self.version += 1
         return n
 
     def now(self) -> str:
-        """The connection's own clock, in the ``updated`` column's format.
+        """A stamp in the ``updated`` column's format, strictly after every
+        write already made and strictly before every later one.
 
         A collector takes this before it reads a source, then hands it to
         :meth:`close_missing` as ``since``: only rows untouched since then
-        belong to the view it read (claunch-rcl3h)."""
+        belong to the view it read (claunch-rcl3h). The strict order on both
+        sides is what keeps a row written in the same millisecond as ``since``
+        on the right side of it (claunch-v79fo)."""
         with self.lock:
-            row = self.db.execute(
-                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now') AS t").fetchone()
-        return row["t"]
+            return self._stamp()
 
     def close_missing(self, source: str, seen_keys: set, t_close: str, closer: str,
                       since: Optional[str] = None) -> int:
@@ -178,12 +214,13 @@ class Ledger:
                    + (" AND updated < ?" if since else ""))
             args = (source, since) if since else (source,)
             rows = self.db.execute(sql, args).fetchall()
+            stamp = None
             for row in rows:
                 if row["key"] not in seen_keys:
                     self.db.execute(
                         "UPDATE events SET state='other', t_close=?, closer=?,"
-                        " updated=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE key=?",
-                        (t_close, closer, row["key"]))
+                        " updated=? WHERE key=?",
+                        (t_close, closer, stamp or (stamp := self._stamp()), row["key"]))
                     n += 1
             if n:
                 self.version += 1
@@ -273,8 +310,8 @@ class Ledger:
                 self.db.execute(
                     "UPDATE events SET state='user', closer='타임라인에서 사용자가 응답',"
                     " t_close=COALESCE(t_close, strftime('%Y-%m-%dT%H:%M:%SZ','now')),"
-                    " updated=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
-                    " WHERE key=? AND kind='decision'", (event_key,))
+                    " updated=?"
+                    " WHERE key=? AND kind='decision'", (self._stamp(), event_key))
             self.version += 1
             return int(cur.lastrowid)
 
