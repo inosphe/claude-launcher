@@ -657,3 +657,39 @@ def test_a_platform_without_sigprof_runs_without_the_sampler(monkeypatch, caplog
     assert out["sampler"] is None
     assert "this platform has no SIGPROF/pthread_kill" in caplog.text
     assert out["snap"]["max_ms"] >= 50.0
+
+
+def test_the_census_is_empty_when_the_ready_queue_changes_under_it():
+    """On the free-threaded build another thread can queue a callback while
+    the census copies ``loop._ready``; the copy raises ``RuntimeError``. The
+    census returns nothing instead of raising out of the stall report --
+    which, during a restart's teardown, stopped the successor spawn
+    (claunch-5men0)."""
+
+    class Mutating:
+        def __iter__(self):
+            raise RuntimeError("deque mutated during iteration")
+
+    class Loop:
+        _ready = Mutating()
+
+    assert LoopLag()._ready_census(Loop()) == []
+
+
+def test_stop_does_not_raise_what_the_measuring_task_raised(caplog):
+    import logging
+
+    async def go():
+        lag = LoopLag(interval=0.01, sample_stalls=False)
+
+        async def broken():
+            raise RuntimeError("deque mutated during iteration")
+
+        lag._task = asyncio.ensure_future(broken())
+        await asyncio.sleep(0)
+        await lag.stop()   # raised RuntimeError before claunch-5men0
+        return lag._task
+
+    with caplog.at_level(logging.ERROR, logger="claunch.daemon.loop_lag"):
+        assert asyncio.run(go()) is None
+    assert any("loop-lag task failed" in r.getMessage() for r in caplog.records)

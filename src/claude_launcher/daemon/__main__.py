@@ -1259,11 +1259,23 @@ class _Teardown:
     def __init__(self) -> None:
         self._started = time.perf_counter()
         self._slow: list = []
+        self._failed: list = []
 
     async def step(self, name: str, awaitable) -> None:
+        """Run one step; a step that raises is logged and the teardown goes on.
+
+        Every step after a failing one still has to run, and ``_serve`` still
+        has to return ``RESTART_CODE`` when a restart was asked for: an
+        exception that left here skipped the rest of the teardown and the
+        successor spawn, so a restart left the daemon down (claunch-5men0).
+        Cancellation still passes through.
+        """
         began = time.perf_counter()
         try:
             await awaitable
+        except Exception:
+            self._failed.append(name)
+            log.exception("shutdown step %r failed", name)
         finally:
             took = time.perf_counter() - began
             if took >= SLOW_TEARDOWN_STEP:
@@ -1272,9 +1284,10 @@ class _Teardown:
 
     def report(self) -> None:
         log.info(
-            "shutdown teardown took %.1fs%s",
+            "shutdown teardown took %.1fs%s%s",
             time.perf_counter() - self._started,
             "".join(f"; {n} {t:.1f}s" for n, t in self._slow),
+            f"; failed: {', '.join(self._failed)}" if self._failed else "",
         )
 
 

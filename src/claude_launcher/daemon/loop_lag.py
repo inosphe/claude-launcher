@@ -333,8 +333,15 @@ class LoopLag:
         task, self._task = self._task, None
         if task is not None:
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            try:
                 await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                # The measuring task died on its own error. Stopping it is
+                # all the caller asked for; raising here failed the daemon's
+                # shutdown hook and with it the restart (claunch-5men0).
+                log.exception("loop-lag task failed")
 
     async def _run(self) -> None:
         while True:
@@ -371,6 +378,14 @@ class LoopLag:
         try:
             entries = list(loop._ready)
         except (AttributeError, TypeError):
+            return []
+        except RuntimeError:
+            # ``deque mutated during iteration``: another thread queued a
+            # callback (``call_soon_threadsafe``) while the copy ran. On the
+            # free-threaded build nothing holds that thread off, and this
+            # raised out of the restart's teardown and left the daemon down
+            # with no successor (claunch-5men0). The census is a diagnostic;
+            # a missed one costs one log line.
             return []
         for handle in entries:
             try:
