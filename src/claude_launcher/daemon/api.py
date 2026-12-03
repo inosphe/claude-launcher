@@ -3384,13 +3384,12 @@ def shared_prebuild_targets() -> tuple:
             # ``cursor``): rebuilt 6.6 times a minute at the base 4 s ceiling,
             # while its rows change only when a session ends or is archived --
             # a generation move, now also from inside the daemon
-            # (claunch-2zzjl) -- or when a ref moves under a row's commit
-            # chips, which the refs token answers (claunch-8atql).
+            # (claunch-2zzjl). Its rows carry no commit chips (those come from
+            # /rail-commits), so the generation is the only rule (claunch-8atql).
             windows=(
                 shared_reads.Window(
                     "/api/sessions", (("view", "rail"), ("state", "ended")),
-                    variable=("limit", "cursor", "project"),
-                    token=work_checkout.refs_token),
+                    variable=("limit", "cursor", "project")),
             ),
         ),
         shared_reads.PrebuildTarget(

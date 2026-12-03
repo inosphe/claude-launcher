@@ -1127,35 +1127,22 @@ def test_a_304_answer_carries_no_provenance(home):
 # -- window keys and internal changes (claunch-8atql, claunch-2zzjl) ---------
 
 
-class _Token:
-    """A window token the test moves by hand (the refs signature stand-in)."""
-
-    def __init__(self) -> None:
-        self.value = 1
-        self.calls = 0
-
-    def __call__(self):
-        self.calls += 1
-        return self.value
-
-
-def _ended_window(token):
+def _ended_window():
     return shared_reads.Window(
         "/api/_test/counted", (("view", "rail"), ("state", "ended")),
-        variable=("limit", "cursor"), max_age=30.0, token=token)
+        variable=("limit", "cursor"), max_age=30.0)
 
 
-def test_a_window_key_is_served_past_the_base_ceiling_while_its_token_holds(home):
+def test_a_window_key_is_served_past_the_base_ceiling(home):
     """The rail's ended page (claunch-8atql): rebuilt at the base 4 s on every
-    poll before; inside its 30 s window and with an unchanged token it is
+    poll before; inside its 30 s window and at the same generation it is
     served. The mutation this holds: drop the window and the second read
     computes."""
 
     async def run():
         clock = Clock()
-        token = _Token()
         client, reads, handler = await _serve_prebuilt(
-            clock=clock, windows=(_ended_window(token),))
+            clock=clock, windows=(_ended_window(),))
         try:
             reads._app = client.app
             reads._builder = _AliveBuilder()
@@ -1174,35 +1161,6 @@ def test_a_window_key_is_served_past_the_base_ceiling_while_its_token_holds(home
     asyncio.run(run())
 
 
-def test_a_moved_token_drops_the_window_answer(home):
-    """A ref moved under the ended rows' commit chips: the token differs from
-    the one the answer was built under, so the next read rebuilds inside the
-    window -- the chip is not shown stale for 30 s (th-c1b963)."""
-
-    async def run():
-        clock = Clock()
-        token = _Token()
-        client, reads, handler = await _serve_prebuilt(
-            clock=clock, windows=(_ended_window(token),))
-        try:
-            reads._app = client.app
-            reads._builder = _AliveBuilder()
-            path = "/api/_test/counted?view=rail&state=ended&limit=200"
-            await _get(client, path)
-            token.value = 2
-            clock.now += 5
-            await _get(client, path)
-            assert reads.stats()["routes"]["counted"]["computes"] == 2
-            clock.now += 5           # the new answer carries token 2: served
-            await _get(client, path)
-            stats = reads.stats()["routes"]["counted"]
-            assert stats["computes"] == 2 and stats["hits"] == 1, stats
-        finally:
-            await client.close()
-
-    asyncio.run(run())
-
-
 def test_a_write_still_drops_a_window_answer(home):
     """Unlike a variant, a window keeps the generation rule: a session that
     ends is a generation move, and the ended page must show it on the next
@@ -1211,7 +1169,7 @@ def test_a_write_still_drops_a_window_answer(home):
     async def run():
         clock = Clock()
         client, reads, handler = await _serve_prebuilt(
-            clock=clock, windows=(_ended_window(_Token()),))
+            clock=clock, windows=(_ended_window(),))
         try:
             reads._app = client.app
             reads._builder = _AliveBuilder()
@@ -1221,29 +1179,6 @@ def test_a_write_still_drops_a_window_answer(home):
             clock.now += 1
             await _get(client, path)
             assert reads.stats()["routes"]["counted"]["computes"] == 2
-        finally:
-            await client.close()
-
-    asyncio.run(run())
-
-
-def test_the_token_is_not_read_for_the_warmed_key(home):
-    """The token is the ended page's alone (th-c1b963): the warmed key the
-    builder publishes is served without asking it, so refs moving every
-    minute cannot add builds of the current rail."""
-
-    async def run():
-        token = _Token()
-        client, reads, handler = await _serve_prebuilt(
-            windows=(_ended_window(token),))
-        try:
-            reads._app = client.app
-            reads._builder = _AliveBuilder()
-            spec = reads.prebuild_targets[0].specs[0]
-            await reads._build_one(reads.prebuild_targets[0], spec)
-            await _get(client, "/api/_test/counted")
-            await _get(client, "/api/_test/counted?view=rail&state=all")
-            assert token.calls == 0
         finally:
             await client.close()
 
@@ -1293,8 +1228,9 @@ def test_the_daemon_wakes_the_session_rail_when_a_session_ends(home):
 
 
 def test_the_session_rail_declares_the_ended_window(home):
-    """The ended page is a window of the session target, with the refs token;
-    the current rail stays the warmed key and is not a window."""
+    """The ended page is a window of the session target, kept 30 s under the
+    generation rule alone; the current rail stays the warmed key and is not a
+    window."""
     target = next(t for t in api_mod.shared_prebuild_targets() if t.name == "sessions")
     (window,) = target.windows
     ended = ("sessions", "/api/sessions",
@@ -1302,4 +1238,4 @@ def test_the_session_rail_declares_the_ended_window(home):
     current = ("sessions", "/api/sessions", (("state", "current"), ("view", "rail")))
     assert window.matches(ended)
     assert not window.matches(current)
-    assert window.token is api_mod.work_checkout.refs_token
+    assert window.max_age == shared_reads.WINDOW_MAX_AGE

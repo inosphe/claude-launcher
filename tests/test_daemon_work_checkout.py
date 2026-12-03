@@ -1499,18 +1499,3 @@ def test_the_cap_rereads_a_repository_whose_signature_did_not_move(repo, monkeyp
     _builds(lambda: work_checkout._checkouts(str(tree)))
     assert [c[1][0] for c in calls if c[1]].count("worktree") == 2
 
-
-def test_the_refs_token_moves_when_a_ref_moves(repo):
-    """The ended page's token (``shared_reads.Window``) is the last computed
-    signatures: equal while nothing moved, different after a commit."""
-    root, tree = repo
-    work_checkout._checkout_cache.clear()
-    work_checkout._signatures.clear()
-    _builds(lambda: work_checkout._checkouts(str(tree)))
-    token = work_checkout.refs_token()
-    assert token
-    _builds(lambda: work_checkout._checkouts(str(tree)))
-    assert work_checkout.refs_token() == token
-    _commit_on(tree, "t.txt")
-    _builds(lambda: work_checkout._checkouts(str(tree)))
-    assert work_checkout.refs_token() != token

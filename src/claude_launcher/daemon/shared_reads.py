@@ -369,21 +369,17 @@ class Window(Variant):
 
     Matched like a :class:`Variant` (``query`` must be present, ``variable``
     may vary). Unlike a variant, a write still drops it: its stored answer is
-    reused only while the name's generation is the one it was built under
-    **and** ``token()`` returns the value it returned when the build started.
-    ``token`` is a cheap, in-memory reading of the state the answer depends
-    on beyond the writes the generation counts -- for the session rail's
-    ended page, the repositories' ref signatures that its commit chips are
-    judged against (``work_checkout.refs_token``). It runs on the read path,
-    so it must not do I/O.
+    reused only while the name's generation is the one it was built under.
+    The ended page carries no commit chips (``/rail-commits`` reads those),
+    so the generation -- a write, or a session changing state, which
+    ``changed`` counts (claunch-2zzjl) -- is everything its rows depend on.
 
     The ended page was rebuilt 6.6 times a minute at the base 4 s ceiling
     (5.1 CPU-s/min, 2026-12-03 20:24-20:54), while the rows it lists change
-    only when a session ends, is archived, or a ref moves.
+    only when a session ends or is archived.
     """
 
     max_age: float = WINDOW_MAX_AGE
-    token: Optional[Callable[[], object]] = None
 
 
 @dataclass(frozen=True)
@@ -416,9 +412,6 @@ class _Stored:
     #: the session rail's per-row texts, which a reader cuts its own answer
     #: from (api.h_sessions_list). Read-only by the readers.
     extra: dict = field(default_factory=dict)
-    #: What a :class:`Window`'s ``token()`` answered when this build started;
-    #: ``None`` for every other key.
-    token: object = None
 
 
 @dataclass
@@ -943,11 +936,9 @@ class SharedReads:
         variant_age = (
             state.variant_max_age(key) if state is not None and not warmed else None)
         # A window key (the rail's ended page) gets a longer ceiling but keeps
-        # the generation rule, and is reused only while its token is the one
-        # it was built under (claunch-8atql).
+        # the generation rule (claunch-8atql).
         window = (state.window_for(key)
                   if state is not None and not warmed and variant_age is None else None)
-        token = window.token() if window is not None and window.token is not None else None
         if state is None or warmed:
             age = self.max_age_for(name)
         elif variant_age is not None:
@@ -961,8 +952,7 @@ class SharedReads:
             if stored is not None:
                 self._stored.move_to_end(key)
         same_version = stored is not None and (
-            stored.generation == generation or variant_age is not None) and (
-            window is None or stored.token == token)
+            stored.generation == generation or variant_age is not None)
         if (same_version and self.clock() - stored.done_at <= age):
             with self._lock:
                 counters.hits += 1
@@ -989,7 +979,7 @@ class SharedReads:
             # (a closed tab, a cancelled read) does not cancel it for the
             # others waiting on it.
             task = asyncio.ensure_future(
-                self._compute(name, key, generation, request, handler, token))
+                self._compute(name, key, generation, request, handler))
             # Retrieved here as well, so a failure nobody is left waiting for
             # is not reported as never retrieved.
             task.add_done_callback(lambda t: t.cancelled() or t.exception())
@@ -999,13 +989,11 @@ class SharedReads:
         stored = await asyncio.shield(flight[1])
         return _with_provenance(_rebuild(stored), provenance)
 
-    async def _compute(self, name, key, generation, request, handler,
-                       token: object = None) -> _Stored:
+    async def _compute(self, name, key, generation, request, handler) -> _Stored:
         try:
             response = await handler(request)
             stored = _capture(response, generation, self.clock(),
                               etag=name in ETAG_READS)
-            stored.token = token
         finally:
             current = self._flight.get(key)
             if current is not None and current[0] == generation:

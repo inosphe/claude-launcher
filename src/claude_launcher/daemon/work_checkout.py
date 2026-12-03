@@ -108,12 +108,6 @@ _checkout_cache: Dict[str, _RepoRead] = {}
 #: checkout, because the caller re-reads the branch's HEAD before using it.
 CHECKOUTS_TTL = 60.0
 
-#: common dir -> the last signature :func:`_repo_read` computed for it. Read
-#: by :func:`refs_token`, which answers from memory: the signature is computed
-#: where the rows are assembled (the builder thread), never on a request path
-#: that only asks whether the refs moved.
-_signatures: Dict[str, Optional[tuple]] = {}
-
 #: sessions root -> (session names, when). The names decide which session a
 #: round branch belongs to when names share a prefix (:func:`_own_branch`);
 #: :func:`attach` asks once per row, so the directory is listed at most once
@@ -250,22 +244,9 @@ def _repo_read(mine: str) -> _RepoRead:
     if hit is None or sig is None or hit.sig != sig or now - hit.when >= CHECKOUTS_TTL:
         hit = _RepoRead(sig=sig, when=now)
         _checkout_cache[mine] = hit
-    _signatures[mine] = sig
     if scope is not None:
         scope[mine] = hit
     return hit
-
-
-def refs_token() -> tuple:
-    """Every repository's last signature, as one comparable value.
-
-    A stored answer that depends on refs (the ended rows' commit chips) keeps
-    the token it was built under and is reused only while the token is equal
-    (``shared_reads.Window``). Answered from memory: the signatures are the
-    ones :func:`_repo_read` last computed, on whichever thread assembled rows
-    -- the rail's builder does so every build -- so asking costs no stat.
-    """
-    return tuple(sorted(_signatures.items(), key=lambda item: item[0]))
 
 
 def _checkouts(home: str, *, include_main: bool = False) -> List[Tuple[str, Optional[str]]]:
