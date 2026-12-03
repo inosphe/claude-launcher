@@ -482,6 +482,50 @@ def test_a_kill_before_the_program_is_up_ends_it_once_it_is(
     _serving(scenario, tmp_path)
 
 
+def test_a_kill_before_the_program_is_up_keeps_no_membership(
+        home, tmp_path, monkeypatch):
+    """The owed kill is signalled when the program is attached, and the exit
+    it causes may land after the create looks. The create reads the kill
+    that was asked for (``kill_requested``), not only an exit already
+    processed, and undoes the join it arranged (as
+    test_a_session_killed_while_it_is_arranged_keeps_no_membership).
+
+    The signal is held back here until the create has looked, so the test
+    does not depend on how fast the program dies."""
+    real_deliver = session_mod.Session._deliver_owed_ending
+    held: list = []
+
+    def deliver_later(self):
+        held.append(self)
+
+    monkeypatch.setattr(session_mod.Session, "_deliver_owed_ending", deliver_later)
+
+    async def scenario(client, app, mgr, mm):
+        mm.create("team")
+        gate = _held_launch(mgr, monkeypatch)
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x13", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "mesh": "team", "role": "worker", "task": "t",
+        })
+        assert resp.status == 201, await resp.text()
+        for _ in range(200):
+            if "x13" in mm.get("team").members:
+                break
+            await asyncio.sleep(0.05)
+        assert "x13" in mm.get("team").members
+        mgr.kill("x13")
+        gate.set()
+        await settle_creates(app)
+        session = mgr.get("x13")
+        assert held == [session] and not session.exited
+        assert "x13" not in mm.get("team").members
+        real_deliver(session)
+        ended = await _until_exited(mgr, "x13")
+        assert ended.exited and not ended.failed_at
+
+    _serving(scenario, tmp_path)
+
+
 def test_a_pause_before_the_program_is_up_pauses_it_once_it_is(
         home, tmp_path, monkeypatch):
     """A pause in the same window (claunch-aatjh) is owed the same way, and
