@@ -321,24 +321,39 @@ const server = http.createServer((req, res) => {
       const n = document.querySelector(s);
       return !!n && n.textContent.includes(t);
     }, [sel, text]);
-    await page.locator('.window-pool .pool-lease [data-pool-log="lease:l-1"]').click();
+    // After refresh() the page is settled (refreshWindow awaits the log reads,
+    // then renders), so what a refresh should show is asserted without a wait:
+    // a wait that never ends is a timeout, and a timeout is skipped, not failed
+    // (test_web_topology.timeout_skip).
+    const shows = async (sel, text, why) => {
+      const n = page.locator(sel);
+      assert.equal(await n.count(), 1, `${why}: ${sel} is on the page`);
+      assert.ok((await n.textContent()).includes(text), `${why}: ${sel} shows ${JSON.stringify(text)}`);
+    };
+    const button = async (sel, why) => {
+      assert.equal(await page.locator(sel).count(), 1, `${why}: ${sel} is on the page`);
+      return page.locator(sel);
+    };
+    await (await button('.window-pool .pool-lease [data-pool-log="lease:l-1"]', "a running lease has a log button")).click();
     await panelHas(leasePanel, "[ 40%]");
     assert.equal(await page.locator('[data-pool-log-panel="lease:l-1"] [data-pool-log-phase]').count(), 2,
       "the panel offers the phases that have output");
     logs.lease["l-1"].testing += "....  [ 80%]\n";
     await refresh();
-    await panelHas(leasePanel, "[ 80%]");
+    await shows(leasePanel, "[ 80%]", "the open log of a running lease reads on at each poll");
     const followed = await page.locator(leasePanel).textContent();
     assert.equal(followed.split("[ 40%]").length - 1, 1, "the log reads on from its end, not again from the start");
     assert.ok(calls.some((c) => c[0] === "lease-log" && c[2] === "testing" && c[3] > 0),
       "a running lease's log is read on from an offset");
-    await page.locator('[data-pool-log-panel="lease:l-1"] [data-pool-log-phase="setup"]').click();
+    await (await button('[data-pool-log-panel="lease:l-1"] [data-pool-log-phase="setup"]', "the panel has a tab for the setup phase")).click();
     await panelHas(leasePanel, "Resolved 12 packages");
+    assert.equal(await row("w-a1").locator('[data-pool-log="worker:w-a1"]').count(), 1, "a worker has a log button");
     await row("w-a1").locator('[data-pool-log="worker:w-a1"]').click();
     await panelHas('[data-pool-log-panel="worker:w-a1"] .pool-log-text', "registered with home-daemon");
     logs.worker["w-a1"] += "claunch.worker WARNING heartbeat failed\n";
     await refresh();
-    await panelHas('[data-pool-log-panel="worker:w-a1"] .pool-log-text', "heartbeat failed");
+    await shows('[data-pool-log-panel="worker:w-a1"] .pool-log-text', "heartbeat failed",
+      "an online worker's open log reads on at each poll");
     await row("w-a1").locator('[data-pool-log="worker:w-a1"]').click();
     await page.waitForFunction(() => !document.querySelector('[data-pool-log-panel="worker:w-a1"]'));
     // A lease ends while its log is open: the panel stays, with what the
@@ -348,7 +363,7 @@ const server = http.createServer((req, res) => {
       job: { kind: "targeted", workspace: "claunch", commit: "9999999999999999", origin: { session: "s5" } } });
     logs.lease["l-9"] = { testing: "collected 2 items\n.  [ 50%]\n" };
     await refresh();
-    await page.locator('.window-pool .pool-lease [data-pool-log="lease:l-9"]').click();
+    await (await button('.window-pool .pool-lease [data-pool-log="lease:l-9"]', "the new lease has a log button")).click();
     const endPanel = '[data-pool-log-panel="lease:l-9"] .pool-log-text';
     await panelHas(endPanel, "[ 50%]");
     logs.lease["l-9"].testing += "F  [100%]\nFAILED tests/test_x.py::test_y - AssertionError\n";
@@ -356,13 +371,12 @@ const server = http.createServer((req, res) => {
     Object.assign(registry.leases.find((x) => x.lease_id === "l-9"),
       { state: "done", phase: "reporting", ended_at: iso(1) });
     await refresh();
-    await panelHas(endPanel, "[outcome failed, 1 failure]");
-    await refresh();
     assert.equal(await page.locator('.window-pool .pool-ended[data-lease="l-9"] [data-pool-log-panel="lease:l-9"]').count(), 1,
       "a lease that ended keeps its open log panel, now in the finished list");
-    assert.ok((await page.locator(endPanel).textContent()).includes("[outcome failed, 1 failure]"),
-      "and the panel still shows the worker's last line after another poll");
-    await page.locator('[data-pool-log-panel="lease:l-9"] [data-pool-log-phase="testing"]').click();
+    await shows(endPanel, "[outcome failed, 1 failure]", "the poll after the lease ended reads what its worker sent last");
+    await refresh();
+    await shows(endPanel, "[outcome failed, 1 failure]", "and the panel still shows it after another poll");
+    await (await button('[data-pool-log-panel="lease:l-9"] [data-pool-log-phase="testing"]', "the finished lease's panel keeps its phase tabs")).click();
     await panelHas(endPanel, "FAILED tests/test_x.py::test_y");
     await page.locator('.window-pool .pool-ended[data-lease="l-9"] [data-pool-log="lease:l-9"]').click();
     await page.waitForFunction(() => !document.querySelector('[data-pool-log-panel="lease:l-9"]'));
@@ -374,7 +388,8 @@ const server = http.createServer((req, res) => {
     await refresh();
     assert.ok((await page.locator(".window-pool").innerText()).includes(await T("pool.leases.ended.note", { n: 10 })),
       "the finished list says how many it shows and where older logs are read");
-    await page.locator('.window-pool .pool-ended[data-lease="l-0"] [data-pool-log="lease:l-0"]').click();
+    await (await button('.window-pool .pool-ended[data-lease="l-0"] [data-pool-log="lease:l-0"]',
+      "a lease that ended before the page opened its log has a log button in the finished list")).click();
     await panelHas('[data-pool-log-panel="lease:l-0"] .pool-log-text', "network unreachable");
 
     /* 2. no remote edit */
