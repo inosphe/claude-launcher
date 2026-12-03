@@ -85,6 +85,7 @@ DEFAULTS = {
     "schedule": True,
     "targeted_after": 120.0,
     "max_attempts": 2,
+    "baseline_retry_interval": 300.0,
     "claim_timeout": 120.0,
     "push_remote": "origin",
     "push_protected": ["master", "main"],
@@ -116,6 +117,8 @@ def settings(doc: Optional[dict] = None) -> dict:
         "schedule": bool(cfg.get("pool_schedule", DEFAULTS["schedule"])),
         "targeted_after": _num(cfg.get("pool_targeted_after"), DEFAULTS["targeted_after"]),
         "max_attempts": int(_num(cfg.get("pool_max_attempts"), DEFAULTS["max_attempts"], floor=1)),
+        "baseline_retry_interval": _num(cfg.get("pool_baseline_retry_interval"),
+                                        DEFAULTS["baseline_retry_interval"], floor=1),
         "claim_timeout": _num(cfg.get("pool_claim_timeout"), DEFAULTS["claim_timeout"], floor=1),
         "push_remote": str(cfg.get("pool_push_remote") or DEFAULTS["push_remote"]),
         "push_protected": [str(b) for b in protected] if isinstance(protected, list) else [],
@@ -344,21 +347,12 @@ class PoolScheduler:
         already offered and not yet taken, and the requests lent in this pass
         and not offered yet (``lent``): without them one pass lends every
         due request against the same free lease."""
-        required = self.config()["require_platform"] or None
         free = 0
         for rec in self.pool.workers.values():
-            if rec.get("status") != "approved" or self.pool.liveness(rec) != "online":
-                continue
             if rec["worker_id"] in exclude:
                 continue  # it released this request (claunch-i5bqz.8)
-            if workspace not in (rec.get("workspaces") or []):
+            if self.worker_gate(rec) is not None or self.workspace_gate(workspace, rec) is not None:
                 continue
-            if (rec.get("policy_state") or {}).get("eligible") is False:
-                continue
-            if not worker_pool.platform_matches(rec.get("platform") or {}, required):
-                continue
-            if not self._baseline_ready(workspace, rec):
-                continue  # its platform's baseline is not ready (claunch-i5bqz.5)
             total = int(((rec.get("budget") or {}).get("total")) or 1)
             busy = sum(1 for lease in self.pool.leases.values()
                        if lease["worker_id"] == rec["worker_id"] and lease["state"] == "active")
@@ -368,6 +362,68 @@ class PoolScheduler:
         lent = sum(1 for loan in self.loans.values()
                    if loan.get("state") == "lent" and loan.get("workspace") == workspace)
         return free - waiting - lent
+
+    def worker_gate(self, rec: dict) -> "Optional[dict]":
+        """Why ``rec`` takes no job at all now, or None: its status, its
+        liveness, its own policy, ``pool_require_platform``. One place for
+        ``capacity`` and for the page's per-worker reasons (claunch-i5bqz.23)."""
+        if rec.get("status") != "approved":
+            return {"code": "not_approved", "text": f"the worker is {rec.get('status')}"}
+        if self.pool.liveness(rec) != "online":
+            return {"code": "offline", "text": "the worker is offline (no recent heartbeat)"}
+        state = rec.get("policy_state") or {}
+        if state.get("eligible") is False:
+            why = "; ".join(str(r) for r in state.get("reasons") or []) or "its policy refuses work now"
+            return {"code": "policy", "text": f"the worker's policy refuses work now: {why}"}
+        required = self.config()["require_platform"] or None
+        if not worker_pool.platform_matches(rec.get("platform") or {}, required):
+            return {"code": "platform", "text": "its platform does not match pool_require_platform"}
+        return None
+
+    def workspace_gate(self, workspace: str, rec: dict) -> "Optional[dict]":
+        """Why ``rec`` takes no job of ``workspace``, or None: the workspace
+        is not one it allows, or its platform's baseline is not ready."""
+        if workspace not in (rec.get("workspaces") or []):
+            return {"code": "workspace", "text": f"the worker does not allow workspace {workspace}",
+                    "workspace": workspace}
+        if not self._baseline_ready(workspace, rec):
+            return {"code": "baseline", "text": self._baseline_why(workspace, rec),
+                    "workspace": workspace}
+        return None
+
+    def _baseline_why(self, workspace: str, rec: dict) -> str:
+        """The baseline's state in a line, with the reason its run failed."""
+        key = self._key(rec)
+        run = (self.baselines.get(workspace, key) or {}).get("run") or {}
+        state = run.get("state")
+        if state == "failed":
+            return (f"the baseline of {workspace} on {key} failed: {run.get('reason') or '?'}; "
+                    "a person runs it again from the pool page")
+        if state == "running":
+            return (f"the baseline of {workspace} on {key} is running (attempt "
+                    f"{run.get('attempts')}) and is not ready")
+        if state == "requested":
+            return (f"the baseline of {workspace} on {key} waits for its next attempt"
+                    + (f" (last: {run['reason']})" if run.get("reason") else ""))
+        return f"no baseline of {workspace} on {key} yet"
+
+    def unassignable(self, rec: dict) -> List[dict]:
+        """Every reason ``rec`` is not taking work, for the worker page: the
+        worker-wide one, or one per allowed workspace, and a full budget."""
+        why = self.worker_gate(rec)
+        if why is not None:
+            return [why]
+        out = []
+        for workspace in rec.get("workspaces") or []:
+            gate = self.workspace_gate(workspace, rec)
+            if gate is not None:
+                out.append(gate)
+        total = int(((rec.get("budget") or {}).get("total")) or 1)
+        busy = sum(1 for lease in self.pool.leases.values()
+                   if lease["worker_id"] == rec["worker_id"] and lease["state"] == "active")
+        if busy >= total:
+            out.append({"code": "budget", "text": f"its budget is in use ({busy}/{total})"})
+        return out
 
     def waiting_reason(self, entry: dict, now: float) -> Optional[str]:
         """Why a request that waits here is not on its way to a worker, in one
@@ -492,7 +548,7 @@ class PoolScheduler:
         """A lease ended without a result: the request goes back to its place
         in the window queue (not the registry's)."""
         if (job.get("origin") or {}).get("by") == pool_baseline.ORIGIN_BY:
-            self._baseline_retry(job, "its lease ended without a result")
+            self._baseline_retry(job, job.get("requeue_reason") or "its lease ended without a result")
             return
         if not self.ours(job):
             return
@@ -1073,6 +1129,8 @@ class PoolScheduler:
             run = doc.get("run") or {}
             if run.get("state") != "requested":
                 continue
+            if float(run.get("retry_after") or 0.0) > self.clock():
+                continue  # the last attempt ended without a result: wait out the interval
             workspace, key = doc["workspace"], doc["platform"]
             top = self.checkout_of(doc)
             if top is None:
@@ -1119,11 +1177,17 @@ class PoolScheduler:
         if run is None:
             self.pool.withdraw(job["job_id"])
             return
+        # The registry put the ended attempt's job back on its queue: take it
+        # off, or a worker claims the attempt that was given up on (and the next
+        # attempt's own job is offered beside it).
+        self.pool.withdraw(job["job_id"])
         if int(run.get("attempts") or 0) >= self.config()["max_attempts"]:
             self.baselines.fail(workspace, key, f"{reason} ({run.get('attempts')} attempt(s))")
         else:
-            self.baselines.update_run(workspace, key, state="requested", job_id=None,
-                                      reason=reason)
+            self.baselines.update_run(
+                workspace, key, state="requested", job_id=None, reason=reason,
+                retry_after=self.clock() + self.config().get(
+                    "baseline_retry_interval", DEFAULTS["baseline_retry_interval"]))
         log.info("pool scheduler: baseline of %s on %s: %s", workspace, key, reason)
 
     def _deliver_baseline(self, job: dict) -> None:

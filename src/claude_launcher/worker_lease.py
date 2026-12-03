@@ -174,6 +174,19 @@ class LeaseRun:
         proc = self.state.get("proc")
         return [proc.pid] if proc is not None and proc.returncode is None else []
 
+    def progress_facts(self) -> dict:
+        """What the heartbeat reports besides the phase: seconds since the
+        running command last printed, and whether it is alive. Absent between
+        commands (claunch-i5bqz.23)."""
+        proc = self.state.get("proc")
+        if proc is None:
+            return {}
+        stamp = self.state.get("last_output")
+        out = {"proc_alive": proc.returncode is None}
+        if stamp is not None:
+            out["output_idle"] = round(max(0.0, time.monotonic() - stamp), 1)
+        return out
+
     # ---- calls ------------------------------------------------------------ #
 
     async def _progress(self, phase: str, detail: str = "") -> None:

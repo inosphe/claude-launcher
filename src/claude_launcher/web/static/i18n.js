@@ -1680,6 +1680,30 @@
       en: "A targeted run goes to a worker only after this long in the window queue. Range 0-86400.",
       ko: "표적 실행은 윈도우 큐에서 이 시간 이상 기다린 뒤에 worker에 맡깁니다. 범위 0-86400.",
     },
+    "pool.setting.stall-timeout": {
+      en: "Stall limit",
+      ko: "정지 회수 시간",
+    },
+    "pool.setting.stall-timeout-detail": {
+      en: "A lease whose worker still beats but reported no phase and no output for this long is reclaimed, in any phase but testing. Range 60-604800.",
+      ko: "worker가 heartbeat는 보내지만 단계 보고와 출력이 이 시간 동안 없는 lease를 testing 외의 단계에서 회수합니다. 범위 60-604800.",
+    },
+    "pool.setting.stall-timeout-testing": {
+      en: "Stall limit in testing",
+      ko: "testing 단계 정지 회수 시간",
+    },
+    "pool.setting.stall-timeout-testing-detail": {
+      en: "The same limit while the lease is in its testing phase; it has to cover a whole suite. Range 60-604800.",
+      ko: "lease가 testing 단계일 때의 같은 기준입니다. 스위트 전체 실행 시간을 덮어야 합니다. 범위 60-604800.",
+    },
+    "pool.setting.baseline-retry-interval": {
+      en: "Baseline retry interval",
+      ko: "baseline 재시도 간격",
+    },
+    "pool.setting.baseline-retry-interval-detail": {
+      en: "A baseline attempt that ended without a result is offered again after this long, up to the attempt limit. Range 1-86400.",
+      ko: "결과 없이 끝난 baseline 시도는 이 시간이 지난 뒤 다시 제시되며, 시도 횟수 상한까지 반복합니다. 범위 1-86400.",
+    },
     "pool.setting.max-attempts": {
       en: "Attempts before running here",
       ko: "이 머신에서 실행하기 전 시도 횟수",
@@ -1883,6 +1907,18 @@
     "pool.baselines.no-commit": {
       en: "no commit yet",
       ko: "커밋 없음",
+    },
+    "pool.baselines.attempt": {
+      en: "Attempt {n} ended without a result: {reason}. Next attempt: {next}.",
+      ko: "{n}번째 시도가 결과 없이 끝났습니다: {reason}. 다음 시도: {next}.",
+    },
+    "pool.baselines.due": {
+      en: "now",
+      ko: "곧",
+    },
+    "pool.worker.not-taking": {
+      en: "Not taking work now:",
+      ko: "지금 배정되지 않는 사유:",
     },
     "pool.baselines.failed-hint": {
       en: "No worker of this platform takes jobs of this workspace until a baseline is ready.",

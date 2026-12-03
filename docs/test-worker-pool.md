@@ -161,7 +161,7 @@ Bearer 토큰과 다른 값이다. `/pool/*`은 `/api/` 밖에 있어 데몬의 
 
 | 메서드·경로 | 동작 |
 |---|---|
-| `GET /api/pool/workers` | `{"workers": [...], "settings": {...}}`. worker 레코드 목록(`tokens`·`enroll_secret` 해시는 싣지 않는다). 레코드는 저장된 필드에 더해 `liveness`, `platform_key`, `last_heartbeat_at`, `leases`(활성 lease id), `budget_use`(`{total, sweep, targeted}`: 활성 lease 수와 종류별 수, shard는 sweep)를 싣는다 |
+| `GET /api/pool/workers` | `{"workers": [...], "settings": {...}}`. worker 레코드 목록(`tokens`·`enroll_secret` 해시는 싣지 않는다). 레코드는 저장된 필드에 더해 `liveness`, `platform_key`, `last_heartbeat_at`, `leases`(활성 lease id), `budget_use`(`{total, sweep, targeted}`: 활성 lease 수와 종류별 수, shard는 sweep), `unassignable`(스케줄러가 이 worker에 일을 주지 않는 사유 목록 `[{code, workspace?, text}]`: 미승인·오프라인·작업공간 불허·정책·플랫폼 불일치·baseline 미완료·budget 소진. 비어 있으면 받을 수 있다)을 싣는다 |
 | `POST /api/pool/workers/{worker_id}/approve` | `pending` → `approved`, 토큰 발급 |
 | `POST /api/pool/workers/{worker_id}/reject` | `pending` → `rejected` |
 | `POST /api/pool/workers/{worker_id}/revoke` | `approved` → `revoked`, 그 worker의 lease를 모두 회수 |
@@ -442,10 +442,19 @@ claunch window pool job <job_id> skip [--reason TEXT] [--json]
   결과는 버려진다.
 - **사람이 끊은 lease**(4.5a)도 같은 방식으로 끝난다: `released`(반환)이거나
   `cancelled`(건너뛰기·거부)가 되면 worker는 410과 `cancel` 목록으로 알게 된다.
-- **정체한 lease**: heartbeat는 계속 오는데 진행 보고(`phase`·`detail`)가 한동안 없는
-  lease는 만료되지 않는다 — 만료 시각이 heartbeat마다 연장되기 때문이다. 그런 lease의
-  `last_progress_at`이 4.5a가 사람에게 보여 주는 값이고, 사람이 그 lease 하나를
-  끊는 것이 이 만료 회수의 몫이다. `reap()`의 규칙은 바뀌지 않았다.
+- **정체한 lease** (claunch-i5bqz.23): heartbeat는 만료 시각만 연장하므로, 진행 보고
+  없이 heartbeat만 오는 lease는 `pool_lease_timeout`으로는 회수되지 않는다. 그래서
+  `reap()`이 heartbeat와 무관하게 정체 상한을 따로 본다. 기준 시각은 `last_progress_at`
+  (없으면 `issued_at`)과 `last_output_at` 중 늦은 것이고, 지난 시간이 상한을 넘으면
+  lease는 `expired`, job은 `queued`로 돌아간다. 사유는 lease의 `end_reason`과 job의
+  `requeue_reason`에 남는다(`stalled in <phase>: no phase report or output for <s>s
+  (limit <s>s), the worker still beats`). 상한은 `testing` 단계 `pool_stall_timeout_testing`
+  (기본 7200 s), 나머지 단계 `pool_stall_timeout`(기본 1800 s)이다. 사람이 lease 하나를
+  끊는 4.5a는 그대로 남는다.
+- **heartbeat의 단계 내 진행** (claunch-i5bqz.23, .26과 합의): `leases[]` 각 항목은 명령이
+  실행 중일 때 `output_idle`(초, worker의 monotonic 경과: 마지막 출력 이후)과
+  `proc_alive`(bool)를 더 싣는다. 데몬은 `last_output_at = 받은 시각 − output_idle`로
+  저장한다. 명령 사이에는 두 필드가 없다. `activity{}`는 .26이 쓸 자리로 비워 둔다.
 - **데몬 재기동**: job과 lease는 영속되므로(8절) 재기동 뒤에도 같은 `lease_id`가
   유효하다. 데몬은 기동할 때 active lease의 만료 시각을 모두
   `기동 시각 + max(pool_lease_timeout, 300)`초 이후로 미룬다. 300 s는 window 대기자가
@@ -575,6 +584,9 @@ worker 프로세스가 받은 값을 이 보고에 그대로 싣는다. 응답 `
 | `pool_heartbeat` | `15` | worker의 heartbeat·pending 재문의 간격(초), 데몬의 `reap()` 간격 |
 | `pool_lease_timeout` | `60` | 진행 보고·heartbeat 없이 이 초가 지나면 lease 회수 |
 | `pool_worker_timeout` | `60` | heartbeat 없이 이 초가 지나면 `liveness: offline` |
+| `pool_stall_timeout` | `1800` | `testing` 밖의 단계에서 진행 보고·출력 없이 이 초가 지나면 heartbeat가 와도 lease 회수 (60–604800) |
+| `pool_stall_timeout_testing` | `7200` | `testing` 단계의 같은 상한 (60–604800) |
+| `pool_baseline_retry_interval` | `300` | 실패한 baseline을 다시 시도하기까지의 최소 간격(초, 1–86400). 횟수는 `pool_max_attempts` |
 
 웹 UI의 설정 카드(Settings·Window 페이지)는 `PUT /api/pool-setting`으로 위 네
 키와 10절의 스케줄러 키 여덟 개를 쓴다. 허용 범위: `pool_heartbeat` 1–3600,

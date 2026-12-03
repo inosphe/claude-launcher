@@ -378,7 +378,7 @@ class WorkerProcess:
             "config": wc.remote_view(self.cfg),
             "last_change": copy.deepcopy(self.cfg.get("last_change")),
             "remote_edit": bool(conn.entry.get("remote_edit", True)),
-            "leases": [{"lease_id": lid, "phase": r.run.phase}
+            "leases": [{"lease_id": lid, "phase": r.run.phase, **getattr(r.run, "progress_facts", dict)()}
                        for lid, r in self.running.items() if r.conn is conn],
         }
 
