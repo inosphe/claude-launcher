@@ -6342,6 +6342,34 @@ claunch window refs --clean            # dry run: what would be deleted
 claunch window refs --clean --apply    # delete the orphans
 ```
 
+#### Landing preview refs
+
+A different namespace has a different owner: `refs/claunch/preview/<branch>` is
+the merge `tools/preview_land.py` (or `tools/merge_ready.py`) measured, left for
+the leader's landing checks to read. Nothing used to delete them; on 2026-12-03
+this machine held 1,866 of them. `--preview` plans their cleanup, judged by the
+daemon, and `--older-than` is **required** — with ~1,900 refs an omitted
+argument would be a bulk plan, so there is no default:
+
+```
+claunch window refs --preview --older-than 30            # the plan; nothing is deleted
+claunch window refs --preview --older-than 30 --all      # also name every kept ref and why
+claunch window refs --preview --older-than 30 --clean    # dry run: what would be deleted
+claunch window refs --preview --older-than 30 --clean --apply   # delete them
+```
+
+Age is the commit's age (`%(committerdate:unix)`; a preview ref is a plain
+commit), not when the ref was written. A ref is kept however old it is when
+anything still reads it: a worktree stands on its commit (for a detached
+checkout that ref is often the only evidence `claunch worktree prune` has), a
+live session works on its branch, or a landing row of a run that has not
+finished reads it with that row still unsettled. Deletion is one `git
+update-ref --stdin` transaction carrying the sha the plan read, so a ref that
+moved meanwhile stops the whole batch instead of half of it landing. The
+deletion is a person's, like `--clean`: the daemon refuses it from a managed
+session, and it needs a daemon that has `GET /api/preview-refs` (restart to
+load it).
+
 ### Stopping a lease that is stuck
 
 A worker reports progress when it moves (fetch, checkout, setup, testing,
