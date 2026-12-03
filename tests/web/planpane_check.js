@@ -176,6 +176,27 @@ const posts = () => JSON.parse(JSON.stringify(calls.filter(c => c.method === 'PO
   const sub = d1.children.find(c => c.className === 'ptree ptree-steps');
   assert.strictEqual(sub.children[0].className, 'ptree-node ptree-step ptree-st-doing plan-item plan-step');
   assert.deepStrictEqual(sub.children[0].children[0].children.map(c => c.textContent), ['◐', 's2', 'write store', '진행 중']);
+  // A pressed id goes on the clipboard (claunch-f13k7) through app.js's
+  // copyToBrowserClipboard, and a notice says so; the press does not reach
+  // the row under it. Without app.js the press copies nothing and throws nothing.
+  {
+    const chip = elements(d1.children[0]).find(n => n.className === 'plan-id');
+    assert.strictEqual(chip.getAttribute('title'), '클릭하면 id를 복사합니다');
+    assert.strictEqual(await chip.onclick({stopPropagation() {}}), false, 'no app.js: nothing copied');
+    const copied = [], notices = [];
+    let stopped = 0, cleared = 0, answer = true;
+    ctx.copyToBrowserClipboard = async (t) => { copied.push(t); return answer; };
+    ctx.notify = (title, body, opts) => { notices.push([title, body, opts.key]); };
+    ctx.getSelection = () => ({removeAllRanges() { cleared++; }});
+    assert.strictEqual(await chip.onclick({stopPropagation() { stopped++; }}), true);
+    assert.deepStrictEqual(copied, ['d1']);
+    assert.deepStrictEqual(notices, [['plan id 복사됨', 'd1', 'plan-id-copy']]);
+    assert.strictEqual(stopped, 1); assert.strictEqual(cleared, 1);
+    answer = false;
+    assert.strictEqual(await chip.onclick(), false);
+    assert.strictEqual(notices[1][0], '복사 실패'); assert.strictEqual(cleared, 1, 'a failed copy keeps the selection');
+    delete ctx.copyToBrowserClipboard; delete ctx.notify; delete ctx.getSelection;
+  }
   const closures = all(host).find(n => n.className === 'ptree ptree-closures');
   assert.deepStrictEqual(closures.children.map(c => c.className),
     ['ptree-node ptree-closure ptree-st-todo plan-item plan-verify', 'ptree-node ptree-closure ptree-st-todo plan-item plan-followup']);

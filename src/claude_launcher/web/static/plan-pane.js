@@ -113,6 +113,38 @@ function planNode(tag, text, cls) {
   return n;
 }
 
+/* A node id, pressed to copy (claunch-f13k7): the session names items by id
+   in threads and terminal text, and the user quotes one back. The copy goes
+   through app.js copyToBrowserClipboard (navigator.clipboard, or a selected
+   textarea where the page is plain http); a page without app.js leaves the
+   id selectable by hand (user-select: all). A notice reports the result,
+   since the id itself does not change; a copy that worked drops the
+   selection the press made, which would otherwise hold back the next redraw. */
+function planIdChip(id) {
+  const c = planNode("code", id, "plan-id");
+  c.setAttribute("title", "클릭하면 id를 복사합니다");
+  c.onclick = (ev) => {
+    if (ev && ev.stopPropagation) ev.stopPropagation();
+    return planCopyId(id);
+  };
+  return c;
+}
+async function planCopyId(id) {
+  const copy = globalThis.copyToBrowserClipboard;
+  if (typeof copy !== "function") return false;
+  const ok = await copy(id, document.body);
+  const notify = globalThis.notify;
+  if (ok) {
+    const sel = typeof globalThis.getSelection === "function" ? globalThis.getSelection() : null;
+    if (sel && sel.removeAllRanges) sel.removeAllRanges();
+    if (typeof notify === "function")
+      notify("plan id 복사됨", id, {source: "page", key: "plan-id-copy", ms: 1500, routine: true});
+  } else if (typeof notify === "function") {
+    notify("복사 실패", "브라우저가 거부했습니다 — id를 선택해 직접 복사해 주세요.", {source: "page", key: "plan-id-copy"});
+  }
+  return ok;
+}
+
 /* A body line of the plan, drawn as markdown (claunch-ok72g.2). The page's
    renderer (app.js mdInto) builds nodes and never parses HTML, so a session's
    own words are shown as markdown and nothing else runs. A page that loads
@@ -394,7 +426,7 @@ function makePlanPane({root, session, request, onChange, nested}) {
   function label(mark, chip, title, id) {
     const l = node("div", null, "ptree-label");
     l.append(node("span", mark, "ptree-mark"));
-    if (id) l.append(node("code", id, "plan-id"));
+    if (id) l.append(planIdChip(id));
     l.append(node("span", title, "plan-title"), node("span", chip, "plan-chip"));
     return l;
   }
@@ -528,7 +560,7 @@ function makePlanPane({root, session, request, onChange, nested}) {
     const li = node("li", null, `ptree-node ptree-invariant plan-item plan-invariant plan-inv-${st}`
       + (planInvWaits(n) ? " ptree-undecided" : " ptree-decided"));
     const l = node("div", null, "ptree-label");
-    l.append(node("span", planInvWaits(n) ? "◆" : st === "exclude" ? "–" : "●", "ptree-mark"), node("code", n.id, "plan-id"),
+    l.append(node("span", planInvWaits(n) ? "◆" : st === "exclude" ? "–" : "●", "ptree-mark"), planIdChip(n.id),
              node("span", INV_STATE[st] || st, "plan-chip plan-inv-state"));
     const cls = node("span", (INV_CLASS[n.class] || n.class || "") + (n.class_was ? " (자명에서 전환)" : ""),
                      "plan-chip plan-inv-class" + (n.class_was ? " plan-inv-converted" : ""));
