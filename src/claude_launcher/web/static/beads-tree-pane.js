@@ -77,10 +77,13 @@ function makeBeadsTreePane({ root, session, request }) {
     });
   }
 
-  async function load() {
+  /* The read on open goes outside the page's read batch (claunch-az31y.2);
+     the poll stays batched. */
+  async function load(urgent) {
     const mine = ++seq;
     try {
-      const out = await request(`/api/sessions/${encodeURIComponent(session)}/beads/tree`);
+      const out = await request(`/api/sessions/${encodeURIComponent(session)}/beads/tree`,
+                                urgent === true ? {noBatch: true} : undefined);
       if (mine !== seq) return;
       data = out; error = "";
     } catch (exc) {
@@ -196,14 +199,14 @@ function makeBeadsTreePane({ root, session, request }) {
   }
 
   return {
-    open: load,
+    open: () => load(true),
     stop: () => { ++seq; clearTimeout(timer); timer = null; },
     _state: () => ({ data, error }),
   };
 }
 
-async function beadsTreeRequest(path) {
-  const response = await api(path);
+async function beadsTreeRequest(path, opts) {
+  const response = await api(path, opts || {});
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {
     throw Object.assign(Error(result.error || `HTTP ${response.status}`),

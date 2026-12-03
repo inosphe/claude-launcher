@@ -456,5 +456,24 @@ function q(over = {}) {
     assert.deepEqual(layouts.s2, { split: false }, "only the terminal on screen opens");
   }
 
+  // The read on mount goes outside the page's read batch; the poll stays in
+  // it (claunch-az31y.2).
+  {
+    const sent = [];
+    let poll = null;
+    const api = async (url, opts) => { sent.push(opts); return { ok: true, status: 200, json: async () => ({ session: "s1", unresolved: 0, agent_seq: 0, questions: [] }) }; };
+    const ctx = vm.createContext({ document, setInterval: (fn) => { poll = fn; return 1; }, clearInterval() {}, setTimeout: () => 0, console, JSON });
+    vm.runInContext(fs.readFileSync(path.join(STATIC, "qa-pane.js"), "utf8"), ctx);
+    const host = document.createElement("div");
+    ctx.QaPane.mount(host, "sQ", { api });
+    await tick();
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0] && sent[0].noBatch, true, "the read on mount goes outside the batch");
+    poll(); await tick();
+    assert.equal(sent.length, 2, "the poll reads once");
+    assert.ok(!(sent[1] && sent[1].noBatch), "the poll stays in the batch");
+    ctx.QaPane.unmount();
+  }
+
   console.log("qa pane checks passed");
 })().catch((e) => { console.error(e); process.exitCode = 1; });

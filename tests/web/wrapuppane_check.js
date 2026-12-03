@@ -40,8 +40,8 @@ function listing() {
   return {session: 's1', drafts, unresolved: open.length, counts, alive};
 }
 
-async function request(raw, method = 'GET', body) {
-  calls.push({path: raw, method, body});
+async function request(raw, method = 'GET', body, opts) {
+  calls.push({path: raw, method, body, opts});
   const url = new URL(raw, 'http://test');
   const m = url.pathname.match(/^\/api\/wrapup\/([^/]+)(?:\/(confirm|discard))?$/);
   if (url.pathname === '/api/wrapup') return listing();
@@ -69,8 +69,9 @@ const ctx = vm.createContext({
   document: {createElement: tag => new Element(tag)},
   api: async () => { throw new Error('the pane must use the injected request'); },
   URL, console, JSON,
-  setTimeout: () => 0, clearTimeout: () => {},
+  setTimeout: (fn) => { polls.push(fn); return 0; }, clearTimeout: () => {},
 });
+const polls = [];   // the 5 s poll is inspected, run only where a case says so
 vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/web/static/wrapup-pane.js'), 'utf8'), ctx);
 
 const all = (node) => [node, ...node.children.flatMap(c => typeof c === 'object' ? all(c) : [])];
@@ -202,5 +203,22 @@ const posts = () => JSON.parse(JSON.stringify(calls.filter(c => c.method === 'PO
   assert.strictEqual(cards.length, 1, 'announced once');
   n.sync(ended);
   assert.deepStrictEqual(dismissed, ['wrapup-s3']);
+
+  // The read of an opened pane goes outside the page's read batch; the 5 s
+  // poll stays in it (claunch-az31y.2).
+  {
+    calls.splice(0); polls.splice(0);
+    const hostB = new Element('div');
+    const paneB = ctx.WrapupPane.create({});
+    paneB.mount(hostB, 's1', {request}); await settle();
+    const opened = calls.filter(c => c.method === 'GET');
+    assert.strictEqual(opened.length, 1);
+    assert.strictEqual(opened[0].opts && opened[0].opts.noBatch, true, 'the read on open goes outside the batch');
+    calls.splice(0);
+    polls.pop()(); await settle();
+    assert.strictEqual(calls.length, 1, 'the poll reads once');
+    assert(!(calls[0].opts && calls[0].opts.noBatch), 'the poll stays in the batch');
+    paneB.unmount();
+  }
   console.log('ok');
 })().catch(error => { console.error(error); process.exit(1); });

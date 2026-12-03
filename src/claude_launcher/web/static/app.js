@@ -63678,7 +63678,7 @@ function repointDetail(name) {
   // The panel's subject is one of the cards the rail expands (railCardMode),
   // so the row it now describes has to change density with it.
   if (typeof syncRailDensity === "function") syncRailDensity();
-  refreshSession();
+  refreshSession(true);
   sessPollTimer = setInterval(visiblePoll(refreshSession, () => sessPollTimer), 5000);
 }
 
@@ -63699,12 +63699,15 @@ function closeDetail() {
   go(hashWithDetail(location.hash, null));
 }
 
-async function refreshSession() {
+/* `urgent` is the read the panel's opening waits on: it goes outside the
+   page's read batch (claunch-az31y.2). The 5 s poll stays batched. */
+async function refreshSession(urgent) {
   if (!sessName) return;
   const want = sessName;
   let data;
   try {
-    const resp = await api(`/api/sessions/${encodeURIComponent(want)}/meta`);
+    const resp = await api(`/api/sessions/${encodeURIComponent(want)}/meta`,
+                           urgent === true ? { noBatch: true } : {});
     data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       // The body only: the head says which session this is, and that reading

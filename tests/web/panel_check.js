@@ -123,7 +123,8 @@ const history = {
   state: null,
   replaceState(st, _t, h) { this.state = st; if (h !== undefined) location.hash = h; },
 };
-function refreshSession() { refreshes++; }
+const refreshUrgent = [];
+function refreshSession(urgent) { refreshes++; refreshUrgent.push(urgent === true); }
 // The panel's kept /meta answers (claunch-m793w), and what was drawn from one.
 const sessMetaKept = new Map();
 const drawnMeta = [];
@@ -224,6 +225,7 @@ Object.assign(exports, {
   parseHash, syncDetailPanel, openDetail, closeDetail, dropDetail, showView,
   sessHead,
   page: () => currentPage, open: () => sessName, polls: () => refreshes,
+  urgent: () => refreshUrgent.slice(),
   went: () => gone, fits: () => fits, cur: () => currentName,
   setPage: (p) => { currentPage = p; }, setCur: (c) => { currentName = c; },
   goto: (h) => { location.hash = h; history.state = null; route(); },
@@ -298,6 +300,9 @@ check("wide: opening writes the address", ctx.hash() === "#/s/coder2?detail=code
 check("wide: opening does not change the page", ctx.page() === "terminal", ctx.page());
 check("wide: the rail is up", up() && where() === "layout");
 check("wide: it polls", ctx.polls() === 1, ctx.polls());
+// The read the opened panel waits on goes outside the page's read batch
+// (claunch-az31y.2); the 5 s poll (setInterval, not run here) calls it bare.
+check("wide: the opening read is urgent", ctx.urgent()[0] === true, ctx.urgent());
 // it just took a column off #main, and no resize event says so
 check("wide: opening re-fits the terminal", ctx.fits() === fitsBefore + 1);
 check("wide: the handle is up beside it", handleUp() && split.parentNode === ids.layout);
@@ -545,7 +550,8 @@ const viewNode = { innerHTML: "", appendChild() {} };
 function $() { return viewNode; }
 function el() { return {}; }
 function renderSession(data) { drawn.push(data.name); }
-async function api() { const a = answers.shift(); if (a.during) a.during(); return a.resp; }
+const sentOpts = [];
+async function api(_path, opts) { sentOpts.push(opts); const a = answers.shift(); if (a.during) a.during(); return a.resp; }
 function reply(status, body, during) {
   answers.push({ during, resp: { ok: status === 200, status, json: async () => body } });
 }
@@ -569,6 +575,14 @@ function reply(status, body, during) {
     await run("refreshSession()");
     check("refresh: bounded, the oldest goes first",
           run("[...sessMetaKept.keys()].join()") === "b,c", run("[...sessMetaKept.keys()].join()"));
+    // claunch-az31y.2: refreshSession(true) -- the panel opening -- reads
+    // outside the batch; the bare call of the poll stays in it.
+    run('sentOpts.length = 0; reply(200, { name: "c" }); reply(200, { name: "c" })');
+    await run("refreshSession(true)");
+    await run("refreshSession()");
+    check("refresh: the opening read goes outside the batch, the poll stays in it",
+          run("JSON.stringify(sentOpts.map((o) => !!(o && o.noBatch)))") === "[true,false]",
+          run("JSON.stringify(sentOpts)"));
     console.log(failures ? `\n${failures} failure(s)` : "all panel checks passed");
     process.exit(failures ? 1 : 0);
   })().catch((err) => { console.error(err); process.exit(1); });

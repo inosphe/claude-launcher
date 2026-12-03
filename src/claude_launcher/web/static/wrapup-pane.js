@@ -109,10 +109,13 @@ function makeWrapupPane({root, session, request}) {
   const forms = {};      // draft id -> {revision, form, dirty}
   const notes = {};      // draft id -> the last write's message
 
-  async function load() {
+  /* The read on open goes outside the page's read batch (claunch-az31y.2);
+     the 5 s poll stays batched. */
+  async function load(urgent) {
     const mine = ++seq;
     try {
-      const out = await request(`${base}?session=${encodeURIComponent(session)}`);
+      const out = await request(`${base}?session=${encodeURIComponent(session)}`, "GET", undefined,
+                                urgent === true ? {noBatch: true} : undefined);
       if (mine !== seq) return;
       data = out; error = "";
       if (!tab) tab = (WRAPUP_KINDS.find(k => (out.counts || {})[k.id] > 0) || WRAPUP_KINDS[0]).id;
@@ -287,11 +290,11 @@ function makeWrapupPane({root, session, request}) {
     el.append(shell);
   }
 
-  return {open: load, stop: () => { ++seq; clearTimeout(timer); timer = null; }, _state: () => ({data, tab, forms})};
+  return {open: () => load(true), stop: () => { ++seq; clearTimeout(timer); timer = null; }, _state: () => ({data, tab, forms})};
 }
 
-async function wrapupRequest(path, method = "GET", body) {
-  const response = await api(path, {method, ...(body ? {headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)} : {})});
+async function wrapupRequest(path, method = "GET", body, opts) {
+  const response = await api(path, {method, ...(opts || {}), ...(body ? {headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)} : {})});
   const result = await response.json().catch(() => ({}));
   if (!response.ok) throw Object.assign(Error(result.error || `HTTP ${response.status}`), {status: response.status, body: result});
   return result;
