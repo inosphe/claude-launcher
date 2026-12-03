@@ -1773,6 +1773,13 @@ class Mesh:
         #: rather than on Member because it stays derived at the source — a
         #: parent stored on a member would be a second truth to keep in step.
         self.remote_lineage: Dict[str, str] = {}
+        #: Bumped by every write to :attr:`remote_lineage`
+        #: (:meth:`MeshManager._note_remote_lineage`). A guest-reported parent
+        #: is what ``MemberFacts.parent`` is for a member hosted elsewhere, and
+        #: none of the mesh's other counters sees that dict: the authority's
+        #: sync replaces it wholesale and the join path writes one entry, both
+        #: outside the roster (claunch-fq9uj).
+        self.remote_lineage_rev: int = 0
         #: Primary side: policy nudge instructions awaiting fanout,
         #: machine -> [{handle, kind, body}].
         self.pending_nudges: Dict[str, List[dict]] = {}
@@ -1836,6 +1843,22 @@ class Mesh:
         #: member's cursor every second is what a 16k-message mesh with 170
         #: exited members spends half the daemon's CPU on (claunch-qx5c).
         self._stranded_scan: Dict[str, Tuple[int, int]] = {}
+        #: ``pair key -> connected`` memo for the delivery pass's reach
+        #: question (claunch-fq9uj). A pass asks it once per log entry
+        #: addressed to a member, and most entries are broadcasts, so the same
+        #: pair comes back every tick: 3,543 questions over 3,381 distinct
+        #: pairs, of which there are only 305 distinct senders. Answering each
+        #: from the strategy rebuilds both ends' ``MemberFacts`` -- a tree walk
+        #: apiece, 3,385 builds per sweep, 4.77 us a call. The memo made it
+        #: 0.52 us and no builds, and took a 4,734-member scan from 37.05 ms
+        #: to 18.26 ms on the live claunch roster.
+        #:
+        #: Keyed on :meth:`_reach_key` -- every counter a change to the answer
+        #: raises -- so a stale answer cannot outlive the state that made it.
+        #: Cleared wholesale when the key moves, because a roster that moved
+        #: invalidates nearly every entry at once.
+        self._reach_cache: Dict[str, bool] = {}
+        self._reach_cache_key: Optional[tuple] = None
         #: Append-journal state for the cursor snapshot (claunch-ddewf.1):
         #: lines written since the last full snapshot, and the journal's size
         #: in bytes. Both are process-local -- a restart replays whatever the
@@ -1970,6 +1993,82 @@ class Mesh:
             for h in wanted
         }
 
+    def _reach_key(self) -> tuple:
+        """Everything a cached ``connected`` answer depends on.
+
+        The answer is decided from two things: the member's ``MemberFacts``
+        (parent, orphan mark, roles) and the link strategy's tables. Every
+        writer of either is named here, and each one is a counter this returns
+        (claunch-fq9uj):
+
+        * ``_Roster.epoch`` -- a member joined, left or was renamed.
+        * ``mesh.roster_version`` -- the authority rebuilt the roster, and
+          (``peer_sync_accept``) the hop-late arrival of guest lineage, which
+          has no counter of its own.
+        * ``mesh.def_rev`` -- the definition was written (links among it).
+        * ``mesh.lineage_rev`` -- a re-parent may have moved the tree, which
+          local members' facts are computed from (``_note_lineage``; the same
+          axis ``_delivery_key`` reads).
+        * ``_ShadowRev.rev`` -- a member's role or machine changed in place.
+          ``_leads`` reads ``roles`` and ``_is_local`` reads ``machine``, and
+          neither goes through the roster dict that the epoch counts.
+        * ``mesh.remote_lineage_rev`` -- a guest-reported parent changed
+          (:meth:`_note_remote_lineage`). ``MemberFacts.parent`` for a member
+          hosted elsewhere is read from that dict, and none of the counters
+          above sees a write to it: ``peer_sync_accept`` replaces the whole
+          map and the join path writes one entry, neither through the roster.
+        * ``id(strategy)`` and ``strategy.rev`` -- the link tables and the
+          object holding them. ``Mesh.isolate`` calls ``set_pair`` directly,
+          without the ``_persist_def`` that raises ``def_rev``, so the
+          strategy carries its own counter. Identity is in the key as well
+          because ``_adopt_link_strategy`` replaces the object with a fresh
+          one whose ``rev`` starts at 0: a key of counters alone would see
+          0 before and after a sync that changed the ACL rule itself.
+
+        KNOWN GAP, pinned by test rather than fixed here. ``handoff.py``'s
+        adopt path calls ``SessionManager.escalate_children(to=target)`` and
+        then ``manager.persist()``; neither touches a mesh counter (the
+        session registry does not know meshes exist, and its docstring says
+        the caller owes the ``link_lineage``). For an ordinary merge the
+        caller pays it before anything else runs: the route
+        (``api.py``'s ``h_session_handoff``) hands ``adopted`` straight to
+        ``link_lineage``, whose loop body raises ``lineage_rev`` through
+        ``_note_lineage`` before it awaits anything.
+
+        Two branches inside ``complete`` do yield first, and there the gap is
+        real. ``handoff.py`` awaits ``asyncio.to_thread(switch_back, ...)``
+        after ``escalate_children`` when a premerge pin was applied
+        (``pinned_checkout`` set), and awaits ``target.deliver`` on the
+        branch where escalation raised. ``asyncio.to_thread`` lets the loop
+        run other tasks -- the delivery worker among them -- before
+        ``complete`` returns and the route pays the note. **During that
+        window the delivery pass that calls this method sees the tree moved
+        and every counter still**: a pair that must be apart can be answered
+        as connected, which is the direction that cannot be taken back.
+
+        So the window is conditional, not universal: it needs the premerge
+        pin to have been applied and ``escalate_children`` to have actually
+        moved children. The 38% figure is a share of the live roster's
+        *pairs*, not the frequency of this window -- they measure different
+        things and neither substitutes for the other. Before this cache the
+        staleness lasted one call; with it, it lasts as long as the key
+        holds. That path is out of scope this round (claunch-fq9uj.1) and
+        both the conditional window and the unqualified claim it replaced are
+        pinned by
+        ``test_the_handoff_adopt_path_is_a_known_gap_not_a_silent_one``.
+        """
+        strategy = self.link_strategy
+        return (
+            _Roster.epoch,
+            self.roster_version,
+            self.def_rev,
+            self.lineage_rev,
+            _ShadowRev.rev,
+            self.remote_lineage_rev,
+            id(strategy),
+            getattr(strategy, "rev", 0),
+        )
+
     def connected(self, a: str, b: str) -> bool:
         """May ``a`` and ``b`` message each other? The mesh's link strategy
         answers (:class:`.mesh_strategy.DefaultStrategy` documents the rules).
@@ -1978,11 +2077,39 @@ class Mesh:
         member at all is connected to everyone: an external sender is the
         operator at a CLI or a dashboard (or the policy engine), and the member
         graph governs what the members may do, not what may be said to them.
+
+        The answer is memoized under :meth:`_reach_key`. The delivery pass
+        asks this once per addressed log entry and nearly every entry is a
+        broadcast, so the same pair recurs every tick and each miss builds
+        facts for both ends -- a tree walk apiece. The memo is keyed the way
+        the strategy keys its own tables (:func:`.mesh_strategy.pair_key`, so
+        the two ends asking is one entry) and on every counter a change to the
+        answer raises.
+
+        The key is checked on a hit as well as on a miss. Checking only on a
+        miss would serve one answer computed before the last axis move -- and
+        on a hard ACL one wrong answer is one message through a cut.
         """
         if a == b or a not in self.members or b not in self.members:
             return True
+        pair = mesh_strategy.pair_key(a, b)
+        cache = self._reach_cache
+        key = self._reach_key()
+        if key == self._reach_cache_key:
+            # Same state as when this table was built: an absent entry is a
+            # pair not asked since, which is the only reason to compute now.
+            hit = cache.get(pair)
+            if hit is not None:
+                return hit
+        else:
+            # The state moved. Every entry may be stale at once, so the table
+            # goes rather than being checked one key at a time.
+            self._reach_cache = cache = {}
+            self._reach_cache_key = key
         facts = self.member_facts((a, b))
-        return self.link_strategy.connected(a, b, facts.get, self.kin)
+        answer = self.link_strategy.connected(a, b, facts.get, self.kin)
+        cache[pair] = answer
+        return answer
 
     def blacklist_refusal(self, a: str, b: str) -> Optional[str]:
         """The refusal sentence when ``a`` cannot reach ``b`` *because* the
@@ -4940,6 +5067,7 @@ class MeshManager:
         else:
             mesh.remote_activity.pop(handle, None)
             mesh.remote_lineage.pop(handle, None)
+            self._note_remote_lineage(mesh)
             self._drop_leases(mesh, handle)
             self._persist_cursors(mesh)
             self._roster_changed(mesh)
@@ -7646,6 +7774,23 @@ class MeshManager:
         """
         mesh.lineage_rev += 1
 
+    def _note_remote_lineage(self, mesh: Mesh) -> None:
+        """Say that a guest-reported parent changed (claunch-fq9uj).
+
+        :meth:`_note_lineage` covers the local tree; this covers
+        :attr:`Mesh.remote_lineage`, which is where ``MemberFacts.parent``
+        comes from for a member this daemon does not host. The two are
+        separate because their writers are: a sync from the authority replaces
+        the whole map (``peer_sync_accept``) and a join records one entry
+        (``_wire_member``), neither of which touches the roster that the
+        epoch counts.
+
+        A pop for a member that left is covered twice over -- ``roster_version``
+        moves with it -- but \"covered twice\" is how a counter stops being
+        read; every write says so here.
+        """
+        mesh.remote_lineage_rev += 1
+
     async def link_lineage(self, child: str, parent: str) -> List[dict]:
         """Record the parent a re-parented session now has, and open the edge
         it needs, in every mesh the child is in on this daemon.
@@ -7935,6 +8080,7 @@ class MeshManager:
         if parent and parent in mesh.members and parent != member.handle:
             if not self._is_local(mesh, member):
                 mesh.remote_lineage[member.handle] = parent
+                self._note_remote_lineage(mesh)
         else:
             parent = ""
         member.wired = True
@@ -9456,6 +9602,7 @@ class MeshManager:
         mesh.members.pop(handle, None)
         mesh.remote_activity.pop(handle, None)
         mesh.remote_lineage.pop(handle, None)
+        self._note_remote_lineage(mesh)
         # The decisions recorded about it go with it.
         mesh.link_strategy.forget(h for h in mesh.members if h != handle)
         if not keep_link and not any(
@@ -9482,6 +9629,7 @@ class MeshManager:
             mesh.members.pop(h, None)
             mesh.remote_activity.pop(h, None)
             mesh.remote_lineage.pop(h, None)
+            self._note_remote_lineage(mesh)
             self._drop_leases(mesh, h)
         mesh.roster_version += 1
         self._persist_def(mesh)
@@ -9704,6 +9852,7 @@ class MeshManager:
         mesh.members.pop(handle, None)
         mesh.remote_activity.pop(handle, None)
         mesh.remote_lineage.pop(handle, None)
+        self._note_remote_lineage(mesh)
         self._drop_leases(mesh, handle)
         self._roster_changed(mesh)
         return member.to_dict()
@@ -10567,6 +10716,7 @@ class MeshManager:
                 str(h): str(p) for h, p in lineage.items()
                 if p and str(h) != str(p)
             }
+            self._note_remote_lineage(mesh)
         if isinstance(roles, dict):
             # Present only when the authority thinks we are behind. `doc` may
             # legitimately be None — that is the mesh returning to the
@@ -11219,6 +11369,7 @@ class MeshManager:
                 # said; the worker's next pass does the sending, since we are
                 # inside a flush and must not start another.
                 mesh.roster_version += 1
+                self._note_remote_lineage(mesh)
         # Only this machine's link cursor moved; everything else that
         # changed here (remote lineage, activity) is not in the snapshot.
         # The whole-file rewrite this replaces was the sync's own cost, on

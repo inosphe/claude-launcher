@@ -175,6 +175,12 @@ class DefaultStrategy(LinkStrategy):
     name: str = "default"
     whitelist: Dict[str, dict] = field(default_factory=dict)
     blacklist: Dict[str, dict] = field(default_factory=dict)
+    #: Bumped by every write to either list (:meth:`set_pair`, :meth:`forget`,
+    #: :meth:`touch`). A caller that caches :meth:`connected` keys its cache on
+    #: this, because none of the mesh's other invalidation counters sees a
+    #: link-table write: ``Mesh.isolate`` calls :meth:`set_pair` directly,
+    #: without the ``_persist_def`` that raises ``def_rev`` (claunch-fq9uj).
+    rev: int = 0
 
     LEADER = "leader"
 
@@ -342,7 +348,10 @@ class DefaultStrategy(LinkStrategy):
         else:
             self.whitelist.pop(key, None)
             self.blacklist[key] = record
-        return before != (key in self.whitelist, key in self.blacklist)
+        changed = before != (key in self.whitelist, key in self.blacklist)
+        if changed:
+            self.rev += 1
+        return changed
 
     def forget(self, members: Iterable[str]) -> int:
         keep = set(members)
@@ -351,7 +360,21 @@ class DefaultStrategy(LinkStrategy):
             for key in [k for k in table if any(h not in keep for h in k.split("|"))]:
                 del table[key]
                 dropped += 1
+        if dropped:
+            self.rev += 1
         return dropped
+
+    def touch(self) -> None:
+        """Say that this strategy's answer may have changed.
+
+        The escape hatch for a write that does not go through :meth:`set_pair`
+        or :meth:`forget` — a caller that edits ``whitelist``/``blacklist``
+        directly, or one that swaps the strategy under a cache keyed on
+        :attr:`rev`. ``rev`` is process-local and monotonic per object, so a
+        replacement object starting at 0 cannot collide with the one it
+        replaced as long as the reader also keys on the object's identity.
+        """
+        self.rev += 1
 
     def entry(self, a: str, b: str) -> Optional[Tuple[str, dict]]:
         key = pair_key(a, b)
