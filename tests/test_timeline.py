@@ -749,6 +749,55 @@ def test_requests_the_daemon_stopped_listing_are_closed(tmp_path):
     assert led.event("restart:r2")["state"] == "other"
 
 
+def test_a_request_written_in_the_same_millisecond_as_the_next_pass_is_still_closed(tmp_path):
+    """claunch-v79fo: ``updated`` has millisecond resolution. When a pass's
+    writes and the next pass's ``since`` fell in the same millisecond,
+    ``close_missing`` (``updated < since``) left a request the daemon no
+    longer listed open -- the test above failed intermittently under -n 4.
+    A clock pinned to one value makes every stamp tie unless the ledger
+    orders them itself."""
+    from claude_launcher.timeline.collect import Collector
+
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    led.clock = lambda: 1_796_000_000_000
+    stub = _StubClient()
+    stub.answers["/api/daemon/restart-request"] = {"request": {"id": "r1", "status": "pending"}}
+    col = Collector(stub, led)
+    asyncio.run(col.requests())
+    # the stamp comes from the ledger's clock (SQLite's own 'now' cannot be pinned)
+    assert led.event("restart:r1")["updated"].startswith("2026-11-30T00:53:20.")
+    stub.answers["/api/daemon/restart-request"] = {"request": {"id": "r2", "status": "pending"}}
+    asyncio.run(col.requests())
+    assert led.event("restart:r1")["state"] == "other"
+    assert led.event("restart:r2")["state"] == "open"
+    stub.answers["/api/daemon/restart-request"] = {"request": None}
+    asyncio.run(col.requests())
+    assert led.event("restart:r2")["state"] == "other"
+
+
+def test_ledger_stamps_order_writes_around_since(tmp_path):
+    """claunch-v79fo / claunch-rcl3h: a row written before ``now()`` is
+    strictly older than it and a row written after is not, on a clock that
+    does not move and on one that steps back; a reopened ledger starts past
+    the stamps its file already holds."""
+    path = tmp_path / "ledger.sqlite3"
+    led = Ledger(path)
+    ticks = iter([5_000, 5_000, 4_000, 4_000, 4_000])
+    led.clock = lambda: next(ticks)
+    led.upsert_events([_decision("qa:a")])
+    since = led.now()
+    led.upsert_events([_decision("qa:b")])
+    assert led.close_missing("qa", set(), "t", "gone", since) == 1
+    assert led.event("qa:a")["state"] == "other"
+    assert led.event("qa:b")["state"] == "open", "written after since: not in the read"
+    last = led.event("qa:a")["updated"]
+    led.close()
+    again = Ledger(path)
+    again.clock = lambda: 1_000
+    assert again.now() > last
+    again.close()
+
+
 def test_a_failed_run_start_card_is_named_for_what_it_is(tmp_path):
     """claunch-jlr6m: the dashboard's start-failure card rides the same
     /api/flow-nudges list as a flow_nudge; the timeline row says which one."""
