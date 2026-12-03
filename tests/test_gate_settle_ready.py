@@ -243,6 +243,10 @@ def test_a_wake_on_an_unchanged_state_goes_to_the_end_question():
     assert sr.suppress_repeat(sr.ACT, out, None) == (sr.ACT, out)
     code, shown = sr.suppress_repeat(sr.ACT, out, {"code": sr.ACT, "output": out})
     assert code == sr.NOBODY and "- a: 이 세션 — y" in shown
+    # a 2 is never lowered: an unreadable source stays unreadable
+    assert sr.suppress_repeat(sr.CANNOT_TELL, out, {"code": sr.CANNOT_TELL, "output": out}) \
+        == (sr.CANNOT_TELL, out)
+    assert sr.suppress_repeat(sr.ACT, out, {"code": sr.CANNOT_TELL, "output": out})[0] == sr.ACT
     # a changed state wakes again; a previous 1 does not count as a wake
     assert sr.suppress_repeat(sr.ACT, out, {"code": sr.ACT, "output": "other"})[0] == sr.ACT
     assert sr.suppress_repeat(sr.ACT, out, {"code": sr.WAITING, "output": out})[0] == sr.ACT
@@ -319,3 +323,47 @@ def test_gather_without_a_board_or_daemon_cannot_tell(tmp_path, monkeypatch):
     code, items = sr.classify(f)[:2]
     assert code == sr.CANNOT_TELL
     assert "boom" in items[0].note
+
+
+def test_without_a_scratch_or_a_run_id_it_keeps_waking_and_says_so(tmp_path, monkeypatch, capsys):
+    """The engine always passes both (cflow2/runtime._value_env); when one is
+    empty nothing is recorded, the same 4 wakes again, and the output tells
+    the session to choose stall (review m-0ed68f8a point 1)."""
+    f = facts(issues=[issue("a", assignee=ME)], comments={"a": []})
+    monkeypatch.setattr(sr, "gather", lambda *a, **k: f)
+    monkeypatch.delenv("CLAUNCH_SCRATCH", raising=False)
+    argv = ["--session", ME, "--run", "r1", "--cwd", str(tmp_path)]
+    assert sr.main(argv) == sr.ACT
+    assert sr.main(argv) == sr.ACT
+    assert sr.NO_RECORD in capsys.readouterr().out
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path))
+    assert sr.main(argv[:2] + ["--run", "", "--cwd", str(tmp_path)]) == sr.ACT
+    assert sr.main(argv[:2] + ["--run", "", "--cwd", str(tmp_path)]) == sr.ACT
+    assert not (tmp_path / "settle-ready").exists()
+
+
+def test_repeated_cannot_tell_keeps_waking(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path))
+    f = facts(issues=None)
+    monkeypatch.setattr(sr, "gather", lambda *a, **k: f)
+    argv = ["--session", ME, "--run", "r1", "--cwd", str(tmp_path)]
+    assert sr.main(argv) == sr.CANNOT_TELL
+    assert sr.main(argv) == sr.CANNOT_TELL
+
+
+def test_no_record_neither_reads_nor_moves_the_daemons_last_reading(tmp_path, monkeypatch, capsys):
+    """A diagnostic run with the run's id does not change what the daemon's
+    next reading compares with (review m-0ed68f8a point 3)."""
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path))
+    f = facts(issues=[issue("a", assignee=ME)], comments={"a": []})
+    monkeypatch.setattr(sr, "gather", lambda *a, **k: f)
+    argv = ["--session", ME, "--run", "r1", "--cwd", str(tmp_path)]
+    record = tmp_path / "settle-ready" / "r1.json"
+    assert sr.main(argv + ["--no-record"]) == sr.ACT
+    assert not record.exists()
+    assert sr.main(argv) == sr.ACT
+    before = record.read_text(encoding="utf-8")
+    # a hand run on an already-woken state still answers 4 and leaves the record
+    assert sr.main(argv + ["--no-record"]) == sr.ACT
+    assert record.read_text(encoding="utf-8") == before
+    assert sr.main(argv) == sr.NOBODY

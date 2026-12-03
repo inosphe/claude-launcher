@@ -34,10 +34,19 @@ waiting or into nobody); anything still waiting on a live session keeps the
 wait; only when nothing else is left does nobody/person end it.
 
 A wake that changed nothing does not wake again: when the previous reading
-of this run returned 4 (or 2) and this reading's output is the same, the
-session already had its turn on exactly this state and nothing moved -- the
-reading is 3 and goes to the end question, with that said in its output. The
-last reading is kept in ``$CLAUNCH_SCRATCH/settle-ready/<run>.json``.
+of this run returned 4 and this reading's output is the same, the session
+already had its turn on exactly this state and nothing moved -- the reading
+is 3 and goes to the end question, with that said in its output. A 2 is
+never lowered this way: a source that stayed unreadable is still unreadable,
+and the session it wakes measures by hand and ends the repeat itself
+(settle-check's ``stall`` or ``settled``). The last reading is kept in
+``$CLAUNCH_SCRATCH/settle-ready/<run>.json``. The engine hands every wait
+probe both ``CLAUNCH_SCRATCH`` and ``CFLOW2_RUN`` (``cflow2/runtime._value_env``);
+when either is empty there is no record, the output says so, and the bound
+is settle-check's ``stall`` and the loop's ``max``. A person or a session
+running this by hand has no ``CFLOW2_RUN`` in its shell, so it records
+nothing; ``--no-record`` keeps a hand run with ``--run`` from moving the
+daemon's "previous" reading.
 
 Output: one verdict line, then one line per item in Korean,
 ``- <id>: <주체> — <상태·명령>``. The workflow carries it into the end
@@ -365,11 +374,17 @@ def render(code: int, items: List[Item], notes: List[str]) -> str:
     return "\n".join(lines)
 
 
+#: The line a reading carries when it has no record to compare with.
+NO_RECORD = ("반복 억제 기록 없음(CLAUNCH_SCRATCH 또는 런 id가 비어 있다) — 이 출력이 직전 "
+             "깨움과 같아도 다시 깨운다. 처리할 것이 없으면 settle-check에서 stall을 고른다")
+
+
 def suppress_repeat(code: int, output: str, last: Optional[Dict[str, Any]]) -> Tuple[int, str]:
     """A wake on a state the session already woke on, with nothing moved
-    since, becomes 3 (claunch-qau1c, parent review point 1)."""
-    if code in (ACT, CANNOT_TELL) and isinstance(last, dict) \
-            and last.get("code") in (ACT, CANNOT_TELL) and last.get("output") == output:
+    since, becomes 3 (claunch-qau1c, parent review point 1). Only a 4: a 2
+    stays a 2 (review m-0ed68f8a point 2)."""
+    if code == ACT and isinstance(last, dict) \
+            and last.get("code") == ACT and last.get("output") == output:
         note = ("직전 깨움과 같은 상태다 — 세션이 한 번 처리한 뒤에도 바뀐 것이 없어 "
                 "다시 깨우지 않고 종료 질문으로 보낸다")
         head, _, rest = output.partition("\n")
@@ -524,6 +539,8 @@ def main(argv: Optional[List[str]] = None, *, client=None,
     ap.add_argument("--scope", default=os.environ.get("CFLOW2_SCOPE", ""))
     ap.add_argument("--run", default=os.environ.get("CFLOW2_RUN", ""))
     ap.add_argument("--cwd", default=os.getcwd())
+    ap.add_argument("--no-record", action="store_true",
+                    help="read only: neither read nor write the run's last reading")
     args = ap.parse_args(argv)
     if not args.session:
         print("cannot tell: no session (CLAUNCH_SESSION is unset)")
@@ -532,9 +549,14 @@ def main(argv: Optional[List[str]] = None, *, client=None,
                    run_json=run_json)
     code, items, notes = classify(facts)
     output = render(code, items, notes)
+    if args.no_record:
+        print(output)
+        return code
     path = _record_path(args.run)
     final, shown = suppress_repeat(code, output, _load_last(path))
     _save_last(path, code, output)
+    if path is None and final == ACT:
+        shown = f"{shown}\n{NO_RECORD}"
     print(shown)
     return final
 

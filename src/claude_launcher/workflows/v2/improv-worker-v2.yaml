@@ -13290,7 +13290,8 @@ procedures:
       #   4 이 세션의 동작 / 2 판정 불가        -> settle-check 한 턴
       # 종료 질문의 brief는 data.settle_probe(마지막 판정의 항목·주체·명령)를
       # 옮긴다. settle-check가 동작한 뒤 상태가 그대로면 probe가 같은 출력의 4를
-      # 3으로 낮춰 다시 깨우지 않는다. 30분 상한은 이 루프에 다시 들어올 때마다
+      # 3으로 낮춰 다시 깨우지 않는다(2는 낮추지 않는다 — 세션이 손으로 재고
+      # stall·settled로 끝낸다). 30분 상한은 이 루프에 다시 들어올 때마다
       # 새로 걸리고, 반복은 max 20이 막는다.
       - id: settle-watch
         loop:
@@ -13357,6 +13358,11 @@ procedures:
                           하므로 리더에게 adopt(reparent) ask를 보낸다. 리뷰어와
                           퀵포크(`quick_fork_of`)는 probe가 세지 않는다 — 리뷰어는 데몬이
                           끝내고(claunch-5aysr), 퀵포크는 사용자의 것이다.
+
+                        이 확인 명령을 진단으로 다시 돌릴 때는 `--no-record`를 붙인다 — 붙이지
+                        않고 런 id를 주면 데몬의 다음 판정이 비교할 「직전」 기록이 바뀐다.
+                        출력에 「반복 억제 기록 없음」 줄이 있으면 같은 상태로 다시 깨어날 수
+                        있다 — 처리할 것이 없으면 stall을 고른다.
 
                         「판정 불가」 줄은 그 원천을 손으로 읽는다: 보드 `claunch beads list
                         --all --limit 0 --json`과 `claunch beads comments <id> --json`, 런의
