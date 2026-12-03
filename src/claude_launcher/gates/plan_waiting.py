@@ -41,12 +41,13 @@ database at all, a probe without a round to compare, an unreadable row.
 Two gates read it, and they wait on different things (claunch-jw1v2).
 ``--scope settle`` (the default, and what the probe always answered) counts
 everything the user owes the plan -- the settle closure gate waits on that.
-``--scope start`` counts only the unchosen decisions
-(``summary.waiting_decisions``): the start gates in front of ``work`` wait
-on the branch the user still has to pick, and a verify item left from the
-round before -- a check of work that already landed -- is not a reason to
-hold the next round's start. A row the store wrote before that count
-existed is answered from its ``blockers`` (the decision rows on the user).
+``--scope start`` counts the unchosen decisions and the invariants the user
+has to judge or revise (``summary.waiting_decisions``): the start gates in
+front of ``work`` wait on what the user still has to answer, and a verify
+item left from the round before -- a check of work that already landed -- is
+not a reason to hold the next round's start. A row the store wrote before
+that count existed is answered from its ``blockers`` (the decision and
+invariant rows on the user).
 
 ``--all-user`` is the settle closure gate's second question
 (claunch-az237.31): what is left that the user does not hold. ``waiting``
@@ -117,7 +118,8 @@ ROUND_NOT_OPEN = 3
 #: Where the daemon keeps the plan document and its computed summary.
 DB_NAME = "plan.sqlite3"
 
-#: What a gate waits on: ``start`` the unchosen decisions only, ``settle``
+#: What a gate waits on: ``start`` the unchosen decisions and the invariants
+#: the user owes a judgment or revision on, ``settle``
 #: everything on the user (decisions, unchecked verify items, undisposed
 #: followups).
 SCOPES = ("start", "settle")
@@ -205,7 +207,7 @@ def _on_user(summary: Dict[str, Any], scope: str) -> List[Dict[str, Any]]:
 def waiting_count(summary: Optional[Dict[str, Any]], scope: str = "settle") -> Optional[int]:
     """How many things ``scope`` waits on, or None when the summary cannot
     say. ``start`` reads ``waiting_decisions``; a row written before that
-    count existed is counted from its decision blockers, and one with no
+    count existed is counted from its decision and invariant blockers, and one with no
     blockers list either cannot tell (it has not shown the decisions are
     taken)."""
     if not isinstance(summary, dict) or "waiting" not in summary:
