@@ -48,7 +48,7 @@ TOOLS = [
          "auto": {"type": "boolean",
                   "description": "category and retrospection only: confirm it at once, without the user "
                                  "(default false). Give the value your instructions name (a run's "
-                                 "retrospection_auto_record, the category-tag step of improv-worker-v2); "
+                                 "retrospection_auto_record, the category-refresh step of improv-worker-v2); "
                                  "refused for glossary and knowledge"},
      }, "required": ["kind", "payload"]}},
     {"name": "wrapup_update",

@@ -29,7 +29,7 @@ Automatic confirm. A draft of an :data:`AUTO_KINDS` kind (a retrospection,
 claunch-lmnlv; a category placement, claunch-vgzxn) may be filed with
 ``auto``: the daemon confirms it at once as :data:`AUTO` instead of waiting
 on the user (the run input ``retrospection_auto_record``, and the
-improv-worker-v2 ``category-tag`` step). The row goes through the same
+improv-worker-v2 ``category-refresh`` step). The row goes through the same
 ``applying`` -> ``confirmed``/``failed`` steps and keeps ``settled_by =
 'auto'``, so the pane shows it was written without a person; a store
 refusal leaves it ``failed`` for the user like any other. Glossary and

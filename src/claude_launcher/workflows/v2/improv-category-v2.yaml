@@ -5,15 +5,18 @@ forkable: true
 description: >-
   improv-worker-v2의 카테고리 배치(claunch-az237.1). 원세션과 회차 이슈를
   워크스페이스 카테고리 트리에 배치하는 임시본(auto 확정)을 남기고, 원세션에는
-  배치 경로·임시본 id·한 줄 note만 돌려준다. phase=intake는 코딩 전 배치,
-  phase=wrapup은 회차 마감 뒤 재확인(배치가 그대로면 쓰지 않음)과 앞 회차
-  임시본 소급 점검이다.
+  배치 경로·임시본 id·한 줄 note만 돌려준다. phase=wrapup은 회차 마감 뒤
+  재확인(배치가 그대로면 쓰지 않음)과 앞 회차 임시본 소급 점검이다.
+  phase=intake(코딩 전 배치)는 남아 있으나 improv-worker-v2는 claunch-smufv
+  뒤로 부르지 않는다.
 
 # ── 이 파일의 자리 ──────────────────────────────────────────────────────
-# improv-worker-v2의 category-tag(phase=intake)와 category-refresh(phase=wrapup)가
-# `calls: [improv-category-v2]` + `fork_calls: true`로 부른다. 두 선언이 모두
-# 있으면 호출은 원세션의 quick-fork에서 돌고(docs/cflow-v2.md 2.12.2), fork를
-# 만들 수 없으면 엔진이 inline fallback으로 원세션에서 같은 본문을 돌린다.
+# improv-worker-v2의 category-refresh(phase=wrapup)가 `calls: [improv-category-v2]`
+# + `fork_calls: true`로 부른다. 두 선언이 모두 있으면 호출은 원세션의
+# quick-fork에서 돌고(docs/cflow-v2.md 2.12.2), fork를 만들 수 없으면 엔진이
+# inline fallback으로 원세션에서 같은 본문을 돌린다.
+# phase=intake(tag 노드, 코딩 전 배치)는 남아 있으나 improv-worker-v2는
+# claunch-smufv 뒤로 부르지 않는다 — 다른 호출자나 재도입을 위한 진입점이다.
 # 어느 쪽이든 원세션에 돌아가는 것은 아래 return 값뿐이다
 # (runtime._call_result가 callee 루트의 outcome/value만 싣는다).
 # 절차 문구는 improv-bookkeeping-common의 조각이다 — 여기에 사본을 두지 않는다.
@@ -36,7 +39,9 @@ nodes:
   tag:
     title: 카테고리 배치 (코딩 전)
     prompt: |
-      이 런은 improv-worker-v2의 category-tag가 부른 sub procedure 호출이다.
+      이 런은 improv-category-v2의 intake 단계 진입점(tag)이다. improv-worker-v2는
+      claunch-smufv 뒤로 이 진입점을 부르지 않는다 — 지금 부르는 회차는 마감 뒤의
+      refresh뿐이고, 이 노드는 다른 호출자나 재도입을 위해 남긴다.
       원세션의 quick-fork에서 돌 수도, fork를 만들 수 없어 원세션에서 inline으로
       돌 수도 있다 — 어느 쪽이든 소스·브랜치·커밋은 건드리지 않고, 보고는 이
       런의 scope로 낸다. 원세션에 돌아가는 것은 이 작업의 보고 값(경로·임시본
@@ -69,10 +74,11 @@ nodes:
       ${frag:category-tag}
       이 호출은 회차 마감 뒤다: wrapup이 정리·마감 코멘트·인수인계 이슈를 남긴
       뒤이므로 이번 회차가 실제로 무엇이었는지가 가장 정확히 드러나는 시점이다.
-      이 회차의 앞 호출(category-tag)이 이미 `auto`로 확정한 배치가 있다 —
-      조각 4번의 첫 갈래를 그 자리에서 적용한다: 트리를 다시 읽어 원세션
-      `${params.owner}`이 있는 노드를 찾고, 이번 회차의 작업이 그 노드와 여전히
-      맞으면 **아무것도 남기지 않고** 그 판단을 note에 적는다. 다른 주제가
+      이 회차에 앞서 intake 단계의 category-tag 호출이 `auto`로 확정한 배치가
+      있을 수 있다(improv-worker-v2는 claunch-smufv 뒤로 그 호출을 하지 않으므로
+      보통은 없다). 있으면 조각 4번의 첫 갈래를 그 자리에서 적용한다: 트리를
+      다시 읽어 원세션 `${params.owner}`이 있는 노드를 찾고, 이번 회차의 작업이
+      그 노드와 여전히 맞으면 **아무것도 남기지 않고** 그 판단을 note에 적는다. 다른 주제가
       되었으면 바뀐 이유를 reason에 적고 그 배치를 새 임시본으로 남긴다
       (`auto: true`). 배치를 정한 뒤에는 보이는 다른 임시본까지 소급해 점검한다.
       ${frag:retro-fix}
