@@ -1192,6 +1192,49 @@ def test_the_card_route_reads_the_pair_for_a_child_request(home, tmp_path, monke
     assert set(asked) == {("op", "/w/op", "/w/op")}
 
 
+def test_the_list_reads_each_askers_pair_once(home, tmp_path, monkeypatch):
+    # Each reading of the pair parses the asker's whole run chart; one list
+    # answer reads it once per asker and place, not once per request
+    # (claunch-1jy63.5).
+    from claude_launcher.daemon import onboard
+
+    asked = []
+
+    def paired(*, parent, parent_cwd, cwd):
+        asked.append((parent, parent_cwd, cwd))
+        return f"pair-of-{parent}@{cwd}"
+
+    monkeypatch.setattr(onboard, "paired_child_workflow", paired)
+
+    async def run():
+        mgr = _manager(_FakeSession("op"), _FakeSession("lead"))
+        app = build_app(mgr, "sekrit", started_at=time.monotonic())
+        gate = app["spawn_gate"]
+        gate.on_settle = None
+        client = await _client(app)
+        try:
+            ids = {}
+            for n in range(3):
+                ids[gate.submit_spawn(session="op", spec={"role": "worker", "task": f"t{n}"},
+                                      reason="r", scope="child")["id"]] = "pair-of-op@/w/op"
+            ids[gate.submit_spawn(session="op", spec={"role": "worker", "task": "elsewhere",
+                                                      "cwd": "/w/other"},
+                                  reason="r", scope="child")["id"]] = "pair-of-op@/w/other"
+            for n in range(2):
+                ids[gate.submit_spawn(session="lead", spec={"role": "worker", "task": f"l{n}"},
+                                      reason="r", scope="child")["id"]] = "pair-of-lead@/w/lead"
+            rows = (await (await client.get("/api/spawn-requests", headers=AUTH)).json())["requests"]
+            return ids, {r["id"]: r for r in rows}
+        finally:
+            await client.close()
+
+    ids, by_id = asyncio.run(run())
+    for rid, want in ids.items():
+        assert by_id[rid]["facts"]["workflow"] == {"value": want, "inherited": True}
+    assert sorted(asked) == sorted([("op", "/w/op", "/w/op"), ("op", "/w/op", "/w/other"),
+                                    ("lead", "/w/lead", "/w/lead")])
+
+
 def test_card_facts_without_an_asker_show_the_spec_alone(home):
     facts = spawn_gate.card_facts({"cwd": "/not/registered"}, None)
     assert facts["project"] == {"value": "default", "inherited": False}
