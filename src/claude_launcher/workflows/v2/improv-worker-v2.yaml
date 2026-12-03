@@ -4729,6 +4729,12 @@ nodes:
          반복)의 review가 돌릴 모듈을 냈으면(`${result['review'].value.modules}`)
          targeted에서 그 선택을 쓴다 — 첫 반복에서는 review가 아직 돌지 않았으므로
          기본 선택으로 띄우고, 그 선택을 review가 합류 뒤에 갱신한다.
+         **mode=main 회차면 targeted 측정 명령에 `--no-defer`를 붙인다**(사용자
+         결정 d-mode-main, claunch-tp3ih.1): 그 회차는 착지 절차를 건너뛰어 defer가
+         아끼는 대기가 없고, defer로 오른 항목이 착지 대상을 얻지 못해
+         settle-check를 막는다(위 targeted-test의 「헤더바 defer」 절). defer는
+         기본 on이므로 이 인자로만 끈다 — `--defer-aware`를 빼는 것으로는 꺼지지
+         않는다.
       3. **기다리지 않는다.** 띄운 뒤 done·pid를 보고하고 끝난다 — 보고의 `done`은
          포인터가 가리키는 경로다. 기다리는 것은 tests-wait이고, 그동안 review가
          par {settle: all}로 병렬로 돈다. 여기서 셸에서 기다리면 합류형이 순차로
@@ -5037,15 +5043,25 @@ nodes:
       · reject(exit 1): 실패로 센다. `failed`를 1 이상으로 적고, 다시 돌리기 전에
         판정의 reason을 고친다.
 
-      ── 헤더바 defer: 결과를 기다리지 않고 회차를 넘긴다 (claunch-az237.8.3) ──
-      이 회차의 measure가 targeted이면 표적 명령(`tools/changed_tests.py`)에
-      `--defer-aware`를 붙인다. 그 실행은 테스트를 자기 러너에서 돌리고, 사람이
-      헤더바의 Defer를 누르면 — 실행 중이든 창을 기다리는 중이든 — 러너에
-      창(또는 대기 자리)을 넘기고 exit 75로 먼저 끝난다. 러너는 테스트를 끝까지
-      돌리고 영수증을 쓴 뒤 자기 exit를 자기 done 파일에 쓴다.
-      · measure가 preview면 `--defer-aware`를 붙이지 않는다(착지 트리 측정의 결과
-        대기는 tests-preview의 test-continue-gate keep-continue다 — preview_land
-        실행은 측정 뒤 임시 워크트리를 지워 러너에 넘길 수 없다).
+      ── 헤더바 defer: 결과를 기다리지 않고 회차를 넘긴다 (claunch-az237.8.3, 기본 on: claunch-tp3ih.1) ──
+      `tools/changed_tests.py`의 defer는 이제 **기본 on**이다(사용자 결정 d1=A,
+      2026-12-03). 표적 명령에 `--defer-aware`를 붙일 필요가 없다 — 붙여도
+      받아들이고 아무것도 바꾸지 않는다. 그래서 이 회차의 표적 실행은 measure가
+      targeted이면 플래그 없이도 defer할 수 있다: 그 실행은 테스트를 자기 러너에서
+      돌리고, 사람이 헤더바의 Defer를 누르면 — 실행 중이든 창을 기다리는 중이든 —
+      러너에 창(또는 대기 자리)을 넘기고 exit 75로 먼저 끝난다. 러너는 테스트를
+      끝까지 돌리고 영수증을 쓴 뒤 자기 exit를 자기 done 파일에 쓴다.
+      · measure가 preview면 이 회차의 몫이 아니다 — preview_land가 띄우는 실행은
+        측정 뒤 임시 워크트리를 지워 러너에 넘길 트리가 없으므로 그 도구가
+        `--no-defer`를 붙인다(대기는 tests-preview의 test-continue-gate
+        keep-continue다). 이 회차는 플래그를 더하거나 빼지 않는다.
+      · branch-setup의 mode가 main인 회차는 표적 명령에 **내부 인자
+        `--no-defer`를 붙인다**(사용자 결정 d-mode-main, 2026-12-03,
+        claunch-tp3ih.1). 그 회차는 land의 main-gate가 착지 절차를 통째로
+        건너뛰므로(9826~ 의 main-gate) defer가 아끼는 대기가 없고, defer로
+        pending_tests에 오른 항목은 착지시킬 land-round가 서지 않아 unsettled로
+        남아 settle-check를 막는다. `--no-defer`는 사람이 고르는 플래그가 아니고
+        `--help`에 없다 — 이 회차 하나를 위해 있는 인자다.
       · 판정: 결과 대기 실행의 done 파일이 75이고 로그에 `HUMAN VERDICT: defer by
         <누구>` 줄이 있으면 defer다. 다른 exit에서 75를 추정하지 않는다.
       · 그때 이 작업은 `deferred`로 보고한다: `done`·`pid`는 로그의 「its exit will
@@ -11911,7 +11927,9 @@ procedures:
                       review: {seq: [review]}
                 - targeted-test
             # 사람의 결과 대기 문은 preview 경로만 안는다(claunch-dkoie,
-            # claunch-az237.8.3). changed_tests 실행은 헤더바 Defer가 같은 일을 한다.
+            # claunch-az237.8.3). changed_tests 실행은 헤더바 Defer가 같은 일을
+            # 하고, 그 Defer는 지금 기본 on이다(claunch-tp3ih.1) — mode=main
+            # 회차만 --no-defer로 끈다(사용자 결정 d-mode-main).
             continue-gate:
               id: test-continue-gate
               choose:

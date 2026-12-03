@@ -28080,33 +28080,53 @@ function windowVerdictBlock(entry) {
   return "";
 }
 
-/* Is there a defer button for this entry at all? Only a run whose request
-   said defer_aware can be deferred (claunch-az237.8.1): any other root would
-   end its tests, so the button is absent, not disabled. A waiting run also
-   needs defer_queued -- its root hands the place in the queue to a runner
-   (claunch-az237.8.3); a client from before that cannot. */
-function windowDeferShown(entry, queued = false) {
-  return !!(entry && entry.defer_aware && (!queued || entry.defer_queued));
+/* Why the Defer button is off for this entry, or "" when it can be pressed.
+   claunch-tp3ih.1 (user decision d3): the button is shown on every row, and a
+   row that cannot be deferred says why rather than hiding it — a person
+   hunting for a missing button learns nothing.
+   The defer path is the root's: it needs a request that said defer_aware
+   (claunch-az237.8.1), and a waiting run also needs defer_queued, its root
+   handing the place in the queue to a runner (claunch-az237.8.3). */
+function windowDeferBlock(entry, queued = false) {
+  const base = windowVerdictBlock(entry);
+  if (base) return base;
+  if (!entry.defer_aware) {
+    // Not a fault in the button: the run never offered the choice. A sweep
+    // root, a landing-tree measurement (preview_land), and a run started
+    // before defer was on by default all land here.
+    return "this run cannot be deferred — its request did not ask for it " +
+      "(a sweep, a landing-tree measurement, or a run started before defer " +
+      "was on by default)";
+  }
+  if (queued && !entry.defer_queued) {
+    return "this waiting run cannot be deferred — its request cannot hand " +
+      "its place in the queue to a runner (a client from before " +
+      "claunch-az237.8.3)";
+  }
+  return "";
 }
 
-/* The verdict buttons one entry carries: [verdict, label, title]. */
+/* The verdict buttons one entry carries: [verdict, label, title, block].
+   ``block`` is why that button is off ("" when it can be pressed); every row
+   carries Skip, Reject and Defer so the reason is visible (claunch-tp3ih.1). */
 function windowVerdictButtons(entry, queued = false) {
-  const out = [
-    ["skip", "Skip", "End this run now; it counts as passed and its receipt says a person skipped it."],
-    ["reject", "Reject", "End this run now; it counts as failed and its receipt says a person rejected it."],
+  return [
+    ["skip", "Skip", "End this run now; it counts as passed and its receipt says a person skipped it.", windowVerdictBlock(entry)],
+    ["reject", "Reject", "End this run now; it counts as failed and its receipt says a person rejected it.", windowVerdictBlock(entry)],
+    ["defer", "Defer", "Let the waiting caller go on now (exit 75); the tests run to the end and their receipt carries the result and that a person deferred it.", windowDeferBlock(entry, queued)],
   ];
-  if (windowDeferShown(entry, queued)) {
-    out.push(["defer", "Defer", "Let the waiting caller go on now (exit 75); the tests run to the end and their receipt carries the result and that a person deferred it."]);
-  }
-  return out;
 }
 
 /* POST /api/window/verdict after the person confirms and names a reason.
    ``prompt`` is the confirm: Cancel (null) sends nothing; an empty reason is
    allowed. Returns the error text, or "" when the daemon took the verdict. */
-async function windowJudge(entry, verdict) {
+async function windowJudge(entry, verdict, queued = false) {
   const grantId = entry && entry.grant_id;
-  if (!grantId || windowVerdictBlock(entry)) return windowVerdictBlock(entry);
+  // The row's reason applies to every verdict; a defer has one of its own
+  // (claunch-tp3ih.1: the button is shown, and says why it is off).
+  const block = (verdict === "defer" ? windowDeferBlock(entry, queued) : "") ||
+    windowVerdictBlock(entry);
+  if (!grantId || block) return block;
   const what = verdict === "skip"
     ? "Skip this run? It ends now and counts as PASSED."
     : verdict === "defer"
@@ -28126,13 +28146,13 @@ async function windowJudge(entry, verdict) {
     : data.error || `HTTP ${resp.status}`;
 }
 
-async function termWindowVerdict(entry, verdict) {
+async function termWindowVerdict(entry, verdict, queued = false) {
   const grantId = entry && entry.grant_id;
   if (!grantId || termWindowJudging.has(grantId)) return;
   termWindowJudging.add(grantId);
   renderTermWindow(termWindowView);
   try {
-    termWindowError = await windowJudge(entry, verdict);
+    termWindowError = await windowJudge(entry, verdict, queued);
   } catch { /* api() owns auth and connection recovery */
     termWindowError = `unable to ${verdict} the run`;
   } finally {
@@ -28296,12 +28316,15 @@ function renderTermWindow(v) {
     const acts = line.appendChild(el("span", "tw-acts"));
     const block = windowVerdictBlock(r.entry);
     const busy = !!(r.entry && termWindowJudging.has(r.entry.grant_id));
-    for (const [verdict, text, title] of windowVerdictButtons(r.entry, r.kind === "waiting")) {
+    for (const [verdict, text, title, whyOff] of windowVerdictButtons(r.entry, r.kind === "waiting")) {
       const b = el("button", `wf-btn clear tw-verdict tw-${verdict}`, text);
       b.type = "button";
-      b.disabled = !!block || busy;
-      b.title = block ? `${text}: ${block}` : title;
-      b.addEventListener("click", () => termWindowVerdict(r.entry, verdict));
+      // The row's own reason first, then this button's (a defer on a run that
+      // never asked for it says so on the Defer button alone — claunch-tp3ih.1).
+      const why = block || whyOff;
+      b.disabled = !!why || busy;
+      b.title = why ? `${text}: ${why}` : title;
+      b.addEventListener("click", () => termWindowVerdict(r.entry, verdict, r.kind === "waiting"));
       acts.appendChild(b);
     }
     box.appendChild(line);
@@ -43240,12 +43263,13 @@ function windowEntry(entry, position = null, queued = false) {
   }
   const actions = row.appendChild(el("span", "window-actions"));
   const block = windowVerdictBlock(entry);
-  for (const [verdict, text, title] of windowVerdictButtons(entry, queued)) {
+  for (const [verdict, text, title, whyOff] of windowVerdictButtons(entry, queued)) {
     const button = el("button", `wf-btn clear window-verdict window-${verdict}`, text);
     button.type = "button";
-    button.disabled = !!block || windowCancelBusy.has(entry.grant_id);
-    button.title = block ? `${text}: ${block}` : title;
-    button.addEventListener("click", () => windowVerdictAction(entry, verdict, button));
+    const why = block || whyOff;
+    button.disabled = !!why || windowCancelBusy.has(entry.grant_id);
+    button.title = why ? `${text}: ${why}` : title;
+    button.addEventListener("click", () => windowVerdictAction(entry, verdict, button, queued));
     actions.appendChild(button);
   }
   if (queued) {
@@ -43267,13 +43291,13 @@ function windowEntry(entry, position = null, queued = false) {
 }
 
 /* Skip or reject from the Window page: the same request as the strip's. */
-async function windowVerdictAction(entry, verdict, button) {
+async function windowVerdictAction(entry, verdict, button, queued = false) {
   const grantId = entry && entry.grant_id;
   if (!grantId || windowCancelBusy.has(grantId)) return;
   windowCancelBusy.add(grantId);
   if (button) button.disabled = true;
   try {
-    windowError = await windowJudge(entry, verdict);
+    windowError = await windowJudge(entry, verdict, queued);
     if (!windowError) await refreshWindow();
   } catch { /* api() owns auth and connection recovery */
     windowError = `unable to ${verdict} the run`;
