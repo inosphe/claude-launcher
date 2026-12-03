@@ -886,6 +886,76 @@ def test_the_probe_reads_the_openings_own_words_after_its_framing():
     assert onboard._probe("---\n---\n") == ""
 
 
+def test_a_cut_off_opening_whose_task_ends_with_a_daemon_block_is_found_by_its_task(
+        home, tmp_path, monkeypatch):
+    """claunch-5e0uv.1.1. The task ends with a block framed like the
+    daemon's own, so what follows the opening's last ``---`` rule is the
+    daemon's own note, not the task. The conversation holds the opening;
+    the probe is taken from the task's words (the session's task reaches
+    it), and the resume does not type it a second time."""
+    from claude_launcher.daemon import transcript_view
+
+    task = ("opening of x27, in words of its own\nsecond line of x27\n\n"
+            "---\n# claunch quoted block\nquoted: yes\n---")
+
+    async def scenario(client, app, mgr, mm):
+        gate = _held_launch(mgr, monkeypatch)
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x27", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "task": task,
+        })
+        assert resp.status == 201, await resp.text()
+        for _ in range(100):
+            if mgr.get("x27") is not None:
+                break
+            await asyncio.sleep(0.05)
+        cut = _cut_after_the_paste(mgr, "x27", monkeypatch)
+        gate.set()
+        await settle_creates(app)
+        ended = await _until_exited(mgr, "x27")
+        assert cut["done"] and ended.paused_at
+        typed = session_opening.owed("x27")["text"]
+        assert typed.index("quoted: yes") < typed.index("no issue:"), typed
+        convo = _conversation(tmp_path / "x27.jsonl",
+                              "[claunch delivered 2026-12-03 09:00:00 +0900]\n" + typed)
+        monkeypatch.setattr(transcript_view, "_source_of",
+                            lambda sdef, deep=True: convo)
+        back = await _resumed(mgr, "x27")
+        for _ in range(100):
+            if session_opening.owed("x27") is None:
+                break
+            await asyncio.sleep(0.05)
+        assert session_opening.owed("x27") is None
+        await asyncio.sleep(1.5)  # a copy typed in would be on screen by now
+        assert not await _screen(back, "echo:", timeout=0.5)
+
+    _serving(scenario, tmp_path)
+
+
+def test_the_probe_reads_the_task_past_the_daemon_blocks_it_quotes():
+    """With the task at hand the probe is its own words, wherever the
+    daemon's blocks stand around or inside it; a markdown rule of the
+    task's own is kept, and a task too short to tell apart leaves the
+    probe to the opening's tail as before."""
+    import re as _re
+
+    block = "---\n# claunch quoted block\nquoted: yes\n---"
+    task = "do the thing for x28\nwith a second line\n\n" + block
+    opening = ("---\n# claunch mesh: join briefing\nyou: x28\n---\n\n" + task
+               + "\n\n[claunch thread th-1 \"x\"] your channel")
+    assert onboard._probe(opening) == ""
+    probe = onboard._probe(opening, task)
+    assert _re.search(probe, "[claunch delivered]\n" + opening)
+    assert not _re.search(probe, block + "\nsomething else\n")
+    assert onboard._probe(opening, block + "\n" + task.split("\n\n")[0]) == ""
+    own = "intro line of x28 task\n---\n## a heading of its own\nbody"
+    assert _re.search(onboard._probe(own, own), own)
+    short = "fix x28"
+    tail = "---\n# claunch x\n---\nfix x28\nissue: claunch-x28 -- yours\n"
+    assert onboard._probe(tail, short) == onboard._probe(tail)
+    assert onboard._probe(tail, "not in the opening at all, x28") == onboard._probe(tail)
+
+
 def test_an_opening_cut_off_mid_paste_with_no_conversation_to_read_is_typed_once(
         home, tmp_path, monkeypatch):
     """A harness that keeps no conversation (this test's py harness) cannot
