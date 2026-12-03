@@ -100,6 +100,33 @@ def test_a_slow_shutdown_hook_is_named():
     asyncio.run(run())
 
 
+def test_a_failing_shutdown_hook_is_logged_and_the_next_one_runs(caplog):
+    """aiohttp's ``on_shutdown.send`` stops at the first exception. The
+    wrapper logs a hook that raises and returns, so the hooks after it run
+    and ``runner.cleanup()`` does not fail the restart (claunch-5men0)."""
+    import logging
+
+    async def run():
+        app = web.Application()
+        seen = []
+
+        async def boom(application):
+            raise RuntimeError("deque mutated during iteration")
+
+        async def record(application):
+            seen.append("record")
+
+        app.on_shutdown.append(boom)
+        app.on_shutdown.append(record)
+        api._time_shutdown_hooks(app)
+        await app.on_shutdown.send(app)
+        assert seen == ["record"]
+
+    with caplog.at_level(logging.ERROR, logger=api.log.name):
+        asyncio.run(run())
+    assert any("shutdown hook 'boom' failed" in r.getMessage() for r in caplog.records)
+
+
 def test_notify_shutdown_says_whether_a_successor_is_coming():
     async def run():
         class Sock:

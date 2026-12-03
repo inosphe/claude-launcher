@@ -202,25 +202,49 @@ def test_teardown_names_the_slow_steps(monkeypatch, caplog):
     assert len(summary) == 1 and "; slow " in summary[0]
 
 
-def test_a_failing_teardown_step_is_still_timed(caplog, monkeypatch):
-    """A step that raises is still named when slow; the error propagates to
-    the caller exactly as the bare ``await`` it replaced did."""
+def test_a_failing_teardown_step_is_logged_and_the_teardown_goes_on(caplog, monkeypatch):
+    """A step that raises is logged, still timed, and does not stop the steps
+    after it; the summary names it. An exception that left ``step`` skipped
+    the rest of the teardown and the successor spawn, so a restart left the
+    daemon down (claunch-5men0)."""
     monkeypatch.setattr(daemon_main, "SLOW_TEARDOWN_STEP", 0.0)
+    ran = []
 
     async def boom():
-        raise RuntimeError("x")
+        raise RuntimeError("deque mutated during iteration")
+
+    async def after():
+        ran.append("after")
 
     async def run():
         teardown = daemon_main._Teardown()
+        await teardown.step("boom", boom())
+        await teardown.step("after", after())
+        teardown.report()
+
+    with caplog.at_level(logging.INFO, logger=daemon_main.log.name):
+        asyncio.run(run())
+    assert ran == ["after"]
+    messages = [r.getMessage() for r in caplog.records]
+    assert "shutdown step 'boom' failed" in messages
+    assert any("shutdown step 'boom' took" in m for m in messages)
+    summary = [m for m in messages if m.startswith("shutdown teardown took")]
+    assert len(summary) == 1 and summary[0].endswith("; failed: boom")
+
+
+def test_a_cancelled_teardown_step_still_cancels():
+    async def run():
+        teardown = daemon_main._Teardown()
+        task = asyncio.ensure_future(teardown.step("wait", asyncio.sleep(10)))
+        await asyncio.sleep(0)
+        task.cancel()
         try:
-            await teardown.step("boom", boom())
-        except RuntimeError:
+            await task
+        except asyncio.CancelledError:
             return True
         return False
 
-    with caplog.at_level(logging.INFO, logger=daemon_main.log.name):
-        assert asyncio.run(run())
-    assert any("'boom'" in r.getMessage() for r in caplog.records)
+    assert asyncio.run(run())
 
 
 def test_a_persist_from_a_worker_thread_leaves_the_pending_one(home, monkeypatch):

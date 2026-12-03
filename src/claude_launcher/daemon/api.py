@@ -2459,8 +2459,12 @@ def _time_shutdown_hooks(app: web.Application) -> None:
     """Name any shutdown hook that holds the teardown for a second or more.
 
     aiohttp calls each hook with the app; these wrappers keep that call
-    shape and pass the exception through untouched, so a failing hook still
-    fails the cleanup the way it did.
+    shape. A hook that raises is logged and does not raise further:
+    aiohttp's ``on_shutdown.send`` stops at the first exception, so one
+    failing hook skipped every hook after it and failed ``runner.cleanup()``
+    -- and with it the restart, which then never spawned its successor
+    (claunch-5men0: ``_stop_loop_lag`` raised ``deque mutated during
+    iteration``). Cancellation still passes through.
     """
     hooks = list(app.on_shutdown)
 
@@ -2469,6 +2473,11 @@ def _time_shutdown_hooks(app: web.Application) -> None:
             began = time.monotonic()
             try:
                 await hook(application)
+            except Exception:
+                log.exception(
+                    "shutdown hook %r failed",
+                    getattr(hook, "__name__", hook),
+                )
             finally:
                 took = time.monotonic() - began
                 if took >= SLOW_SHUTDOWN_HOOK:
