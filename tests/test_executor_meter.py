@@ -212,3 +212,58 @@ def test_the_endpoint_answers_the_snapshot():
     assert {"started_at", "window_s", "pool_thread_cpu_s", "coverage_of_pool_threads"} <= set(pool)
     assert body["last_window"] == {"background": None}
 
+
+
+def test_a_job_across_a_window_edge_reads_above_one_and_is_counted_in_flight():
+    """A job's CPU lands in the window it ends in, so that window may read > 1."""
+    cpu = {"t": 0.0}
+    meter = executor_meter.ExecutorMeter("p", thread_cpu=lambda tid: cpu["t"])
+    worker = threading.Thread(target=lambda: None)
+    worker.start()
+    worker.join()
+    meter._threads = lambda: (worker,)
+    started, release = threading.Event(), threading.Event()
+
+    def long_job():
+        started.set()
+        release.wait(5)
+
+    runner = threading.Thread(target=meter.run, args=(long_job, (), {}, "v", time.perf_counter()))
+    runner.start()
+    assert started.wait(5)
+    cpu["t"] = 1.0  # the pool threads spent 1 s, all of it in the running job
+    first = meter.take_window()
+    assert first["in_flight"] == 1 and first["oldest_in_flight_s"] >= 0.0
+    assert first["attributed_cpu_s"] == 0.0 and first["coverage_of_pool_threads"] == 0.0
+    release.set()
+    runner.join(5)
+    # The job's own CPU is tiny here, so stand in a 1.5 s job ending in this window.
+    meter.record("long", "v", 1.5, 2.0, 0.0, False)
+    cpu["t"] = 1.5
+    second = meter.take_window()
+    assert second["in_flight"] == 0 and second["oldest_in_flight_s"] is None
+    assert second["coverage_of_pool_threads"] > 1.0  # not capped
+    assert all("max_wall_s_since_start" in r and "max_wall_s" not in r for r in second["rows"])
+    assert "max_wall_s" in meter.summary()["rows"][0]
+
+
+def test_a_thread_set_changing_while_read_is_retried_then_left_unknown():
+    meter = executor_meter.ExecutorMeter("p", thread_cpu=lambda tid: 2.0)
+    worker = threading.current_thread()
+    calls = {"n": 0}
+
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("Set changed size during iteration")
+        return (worker,)
+
+    meter._threads = flaky
+    assert meter.pool_thread_cpu() == 2.0 and calls["n"] == 2
+
+    def broken():
+        raise RuntimeError("Set changed size during iteration")
+
+    meter._threads = broken
+    assert meter.pool_thread_cpu() is None
+    assert meter.summary()["pool_thread_cpu_s"] is None

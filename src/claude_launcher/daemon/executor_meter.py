@@ -202,6 +202,9 @@ class ExecutorMeter:
         self._threads: Callable[[], Iterable[threading.Thread]] = lambda: ()
         self._window: Optional[dict] = None
         self._last_window: Optional[dict] = None
+        # Jobs running now, by worker thread (a worker runs one job at a time):
+        # their CPU is in the pool threads' CPU but not yet in any row.
+        self._in_flight: Dict[int, float] = {}
 
     # -- recording ------------------------------------------------------
     def record(self, target: str, via: str, cpu: float, wall: float,
@@ -221,6 +224,9 @@ class ExecutorMeter:
     def run(self, fn: Callable, args: Tuple, kwargs: dict, via: str, queued: float):
         """Run one job on the worker thread and record it."""
         w0 = time.perf_counter()
+        me = threading.get_ident()
+        with self._lock:
+            self._in_flight[me] = w0
         c0 = time.thread_time()
         error = True
         try:
@@ -230,6 +236,8 @@ class ExecutorMeter:
         finally:
             cpu = time.thread_time() - c0
             w1 = time.perf_counter()
+            with self._lock:
+                self._in_flight.pop(me, None)
             self.record(target_name(fn, args), via, cpu, w1 - w0, w0 - queued, error)
 
     # -- reading --------------------------------------------------------
@@ -239,9 +247,18 @@ class ExecutorMeter:
         A ``ThreadPoolExecutor`` keeps its workers until shutdown, so the live
         threads are every thread the pool ever ran a job on.
         """
+        threads = None
+        for _ in range(3):
+            try:
+                threads = list(self._threads())
+                break
+            except RuntimeError:  # the pool grew while its thread set was read
+                continue
+        if threads is None:
+            return None
         total = 0.0
         seen = False
-        for t in list(self._threads()):
+        for t in threads:
             tid = getattr(t, "native_id", None)
             cpu = None if tid is None else self._thread_cpu(tid)
             if cpu is not None:
@@ -249,19 +266,24 @@ class ExecutorMeter:
                 seen = True
         return total if seen else None
 
-    def _counts(self) -> Dict[Tuple[str, str], Tuple[int, int, float, float, float, float]]:
+    def _counts(self) -> Tuple[Dict[Tuple[str, str], Tuple], dict]:
         with self._lock:
-            return {k: r.as_tuple() for k, r in self._rows.items()}
+            rows = {k: r.as_tuple() for k, r in self._rows.items()}
+            starts = list(self._in_flight.values())
+        oldest = None if not starts else time.perf_counter() - min(starts)
+        return rows, {"in_flight": len(starts),
+                      "oldest_in_flight_s": None if oldest is None else round(oldest, 3)}
 
     def _state(self) -> dict:
-        return {"at": self._clock(), "wall_at": time.time(),
-                "rows": self._counts(), "pool_cpu": self.pool_thread_cpu()}
+        rows, flight = self._counts()
+        return {"at": self._clock(), "wall_at": time.time(), "rows": rows,
+                "flight": flight, "pool_cpu": self.pool_thread_cpu()}
 
     def summary(self, limit: Optional[int] = None) -> dict:
         """Cumulative rows since the meter was made."""
         now = self._state()
         return _describe(now["rows"], now["pool_cpu"], self.started_at,
-                         now["at"] - self._started, limit)
+                         now["at"] - self._started, limit, now["flight"], "max_wall_s")
 
     def take_window(self, limit: Optional[int] = None) -> dict:
         """Rows since the previous call (or since the meter was made)."""
@@ -281,7 +303,10 @@ class ExecutorMeter:
         pool_cpu = (None if now["pool_cpu"] is None or prev["pool_cpu"] is None
                     else now["pool_cpu"] - prev["pool_cpu"])
         self._window = now
-        window = _describe(rows, pool_cpu, prev["wall_at"], now["at"] - prev["at"], limit)
+        # The longest single job is not a difference of two snapshots, so a
+        # window row carries the maximum since the meter was made, named so.
+        window = _describe(rows, pool_cpu, prev["wall_at"], now["at"] - prev["at"], limit,
+                           now["flight"], "max_wall_s_since_start")
         self._last_window = window
         return window
 
@@ -290,7 +315,8 @@ class ExecutorMeter:
 
 
 def _describe(rows: Dict[Tuple[str, str], Tuple], pool_cpu: Optional[float],
-              started_at: float, window_s: float, limit: Optional[int]) -> dict:
+              started_at: float, window_s: float, limit: Optional[int],
+              flight: dict, max_key: str) -> dict:
     ordered = sorted(rows.items(), key=lambda kv: kv[1][2], reverse=True)
     attributed = sum(v[2] for _, v in ordered)
     shown = ordered if limit is None else ordered[:limit]
@@ -300,12 +326,16 @@ def _describe(rows: Dict[Tuple[str, str], Tuple], pool_cpu: Optional[float],
         "calls": sum(v[0] for _, v in ordered),
         "attributed_cpu_s": round(attributed, 3),
         "pool_thread_cpu_s": None if pool_cpu is None else round(pool_cpu, 3),
+        # Not capped at 1: a job's CPU is counted when it ends, so a window
+        # holding the end of a long job can show more than its threads spent.
         "coverage_of_pool_threads": (
-            None if not pool_cpu else round(min(1.0, attributed / pool_cpu), 3)),
+            None if not pool_cpu else round(attributed / pool_cpu, 3)),
+        "in_flight": flight["in_flight"],
+        "oldest_in_flight_s": flight["oldest_in_flight_s"],
         "rows": [
             {"target": t, "via": v, "calls": c, "errors": e,
              "cpu_s": round(cpu, 4), "wall_s": round(wall, 4),
-             "wait_s": round(wait, 4), "max_wall_s": round(mx, 4)}
+             "wait_s": round(wait, 4), max_key: round(mx, 4)}
             for (t, v), (c, e, cpu, wall, wait, mx) in shown
         ],
         "rows_total": len(ordered),
@@ -349,7 +379,12 @@ def meters() -> Dict[str, ExecutorMeter]:
 
 NOTE = ("coverage_of_pool_threads = attributed_cpu_s / pool_thread_cpu_s, where the "
         "denominator is the CPU of that pool's own threads only (interactive / "
-        "background), not of the process")
+        "background), not of the process. A job's CPU is counted when the job ends, "
+        "so one window can read above 1 and the one before it below; in_flight and "
+        "oldest_in_flight_s show the jobs still running. To judge attribution over a "
+        "span, take two snapshots of this endpoint that far apart and divide the "
+        "difference of attributed_cpu_s by the difference of pool_thread_cpu_s, "
+        "noting in_flight at both ends")
 
 
 def snapshot(limit: Optional[int] = 50) -> dict:
@@ -381,10 +416,11 @@ def window_lines(windows: Optional[dict], rows: int = LOG_ROWS) -> List[str]:
         cov = w["coverage_of_pool_threads"]
         lines.append(
             "executor %s: calls=%d attributed_cpu=%.2fs pool_thread_cpu=%s coverage=%s "
-            "(share of the %s pool's own threads, not the process)" % (
+            "in_flight=%d (share of the %s pool's own threads, not the process; "
+            "CPU counted at job end)" % (
                 name, w["calls"], w["attributed_cpu_s"],
                 "?" if pool_cpu is None else "%.2fs" % pool_cpu,
-                "?" if cov is None else "%.1f%%" % (100.0 * cov), name))
+                "?" if cov is None else "%.1f%%" % (100.0 * cov), w["in_flight"], name))
         for r in w["rows"][:rows]:
             lines.append("  %.2fs cpu %.2fs wall %5d calls  %s  via %s" % (
                 r["cpu_s"], r["wall_s"], r["calls"], r["target"], r["via"]))
