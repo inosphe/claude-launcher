@@ -2536,9 +2536,9 @@ class WindowManager:
                     "advisory_n": holder["workers"],
                     "forced": True,
                 }
-            # A sweep a pool worker can take goes there first (claunch-i5bqz.4,
-            # worker first): it waits in the queue lent to the pool, and the
-            # client awaits its remote result as for a borrow.
+            # A request whose first slot with room in the pool's dispatch order
+            # is a worker (claunch-i5bqz.24) waits in the queue lent to the
+            # pool, and the client awaits its remote result as for a borrow.
             lent = self._pool_lend(entry) if wait > 0 else None
             if lent is None:
                 ahead = self._ahead_of(priority)
@@ -3184,19 +3184,27 @@ class WindowManager:
         }
         return token
 
+    def _local_free(self, entry: dict) -> bool:
+        """Could this window grant a new request now: nothing blocks it and
+        nothing outranks it in the queue (what ``acquire`` asks before it
+        grants). The pool's dispatch order reads it as local's room."""
+        ahead = self._ahead_of(int(entry.get("priority") or 0))
+        blocker = self._blocker(entry["cls"], entry.get("session"), ahead, entry=entry)
+        return blocker is None and (not ahead or self._lanes() is not None)
+
     def _pool_lend(self, entry: dict) -> Optional[Tuple[dict, str]]:
         """Lend a new request to the worker pool at acquisition, or None.
 
-        Asked before a local grant (worker first, claunch-i5bqz.4); only the
-        scheduler's ``wants`` decides which requests (a sweep with a commit a
-        worker can run, and a worker free to take it). The entry joins the
+        Asked before a local grant; only the scheduler's ``wants`` decides
+        which requests (the first slot of its dispatch order with room for
+        the request is a worker, claunch-i5bqz.24). The entry joins the
         queue at its place, borrowed by the pool, and the answer is the one
         a borrowed waiter gets (``borrowed``)."""
         router = self.pool_router
         if router is None or not entry.get("borrow_info"):
             return None
         try:
-            machine = router.wants(entry)
+            machine = router.wants(entry, local_free=self._local_free(entry))
         except Exception:  # noqa: BLE001 -- the pool must never break acquisition
             log.exception("window: pool router failed; granting here")
             return None

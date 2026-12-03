@@ -100,8 +100,9 @@ STALL_TIMEOUT_TESTING = 7200.0
 #: field -> (``store.DAEMON_DEFAULTS`` key, kind, smallest value, largest value).
 #: One table, so a scheduler key (claunch-i5bqz.4) is one more row. A kind is
 #: ``bool``, ``number``, ``int`` (a whole number), ``text`` (one word, the
-#: bounds are its length), ``list`` (of such words, the bounds are the count)
-#: or ``platform`` (the ``{os?, wsl?, python?}`` of 4.1, no bounds). The scheduler
+#: bounds are its length), ``list`` (of such words, the bounds are the count),
+#: ``order`` (a list of distinct words, claunch-i5bqz.24: ``local`` and worker
+#: ids) or ``platform`` (the ``{os?, wsl?, python?}`` of 4.1, no bounds). The scheduler
 #: rows' smallest values are the floors ``pool_scheduler.settings`` applies when
 #: it reads them, so a saved value is never one the scheduler replaces by its
 #: default (tests/test_worker_pool_settings.py holds the two together).
@@ -113,7 +114,7 @@ POOL_SETTING_KEYS = {
     "stall_timeout": ("pool_stall_timeout", "number", 60, 604800),
     "stall_timeout_testing": ("pool_stall_timeout_testing", "number", 60, 604800),
     "schedule": ("pool_schedule", "bool", None, None),
-    "targeted_after": ("pool_targeted_after", "number", 0, 86400),
+    "dispatch_order": ("pool_dispatch_order", "order", 0, 50),
     "max_attempts": ("pool_max_attempts", "int", 1, 20),
     "baseline_retry_interval": ("pool_baseline_retry_interval", "number", 1, 86400),
     "claim_timeout": ("pool_claim_timeout", "number", 1, 86400),
@@ -213,6 +214,13 @@ def _check_setting(field: str, kind: str, lo, hi, value) -> None:
                 or not all(_word(v, 1, 255) for v in value):
             raise PoolError(400, "bad_request",
                             f"{field} must be a list of up to {hi} words or null")
+    elif kind == "order":
+        if not isinstance(value, list) or not lo <= len(value) <= hi \
+                or not all(_word(v, 1, 64) for v in value):
+            raise PoolError(400, "bad_request",
+                            f"{field} must be a list of up to {hi} words (local or a worker id) or null")
+        if len(set(value)) != len(value):
+            raise PoolError(400, "bad_request", f"{field} names a slot twice")
     else:
         _check_platform(field, value)
 
@@ -773,6 +781,9 @@ class WorkerPool:
         if exclude is not None and (not isinstance(exclude, list)
                                     or not all(isinstance(w, str) for w in exclude)):
             raise ValueError("exclude_workers must be a list of worker ids")
+        only = job.get("only_workers")
+        if only is not None and (not isinstance(only, list) or not all(isinstance(w, str) for w in only)):
+            raise ValueError("only_workers must be a list of worker ids")
         job_id = str(job.get("job_id") or "j-" + secrets.token_hex(5))
         # The id names the result file (results/<job_id>.json), so it may not
         # carry a path separator out of that directory.
@@ -788,6 +799,7 @@ class WorkerPool:
             "shard": job.get("shard"), "timeout": job.get("timeout"),
             "require_platform": dict(required) if required else None,
             "exclude_workers": list(exclude) if exclude else None,
+            "only_workers": list(only) if only else None,
             "origin": job.get("origin") if isinstance(job.get("origin"), dict) else {},
             "state": "queued", "offered_at": _iso(self.clock()), "result": None,
         }
@@ -815,6 +827,8 @@ class WorkerPool:
             job = self.jobs[job_id]
             if rec["worker_id"] in (job.get("exclude_workers") or ()):
                 continue  # it released this job (claunch-i5bqz.8)
+            if job.get("only_workers") and rec["worker_id"] not in job["only_workers"]:
+                continue  # the scheduler placed it on another slot (claunch-i5bqz.24)
             if job["kind"] in kinds and job["workspace"] in workspaces \
                     and platform_matches(rec.get("platform") or {}, job.get("require_platform")):
                 return job_id
@@ -834,7 +848,8 @@ class WorkerPool:
         self.leases[lease_id] = lease
         self._save_leases()
         public_job = {k: v for k, v in job.items()
-                      if k not in ("state", "result", "offered_at", "exclude_workers")}
+                      if k not in ("state", "result", "offered_at", "exclude_workers",
+                                   "only_workers")}
         return {"lease_id": lease_id, "job": public_job,
                 "issued_at": _iso(lease["issued"]), "expires_at": _iso(lease["expires"])}
 
@@ -1408,6 +1423,12 @@ def install(app, router) -> None:
             raise PoolError(503, "no_scheduler", "the pool scheduler is not running")
         return sched
 
+    async def h_dispatch(request):
+        sched = app.get("pool_scheduler")
+        if sched is None:
+            return web.json_response({"order": [], "slots": [], "decisions": []})
+        return web.json_response(sched.dispatch_state())
+
     async def h_baselines(request):
         from . import pool_baseline
 
@@ -1463,6 +1484,7 @@ def install(app, router) -> None:
     router.add_get("/api/pool/refs", h_refs)
     router.add_post("/api/pool/refs/cleanup",
                     person_route(h_refs_cleanup, "pool refs are deleted"))
+    router.add_get("/api/pool/dispatch", h_dispatch)
     router.add_get("/api/pool/baselines", h_baselines)
     router.add_post("/api/pool/baselines/{workspace}/{platform}/rerun",
                     person_route(h_baseline_rerun, "a baseline is run again"))

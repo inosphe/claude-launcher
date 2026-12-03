@@ -6492,8 +6492,8 @@ def _offered(monkeypatch, outcome):
 
 def test_a_targeted_run_offers_its_selection_to_the_pool(repo, tmp_path, monkeypatch):
     """The ``acquire`` call carries the selection as pytest arguments, so the
-    window entry holds a ``borrow_info`` the scheduler's targeted rule (lend
-    after ``pool_targeted_after``) applies to."""
+    window entry holds a ``borrow_info`` the scheduler's dispatch order
+    (``pool_dispatch_order``) applies to."""
     from claude_launcher import test_exec
     from claude_launcher.daemon import pool_scheduler
     _write(repo, "tests/test_mesh.py", "x = 2\n")

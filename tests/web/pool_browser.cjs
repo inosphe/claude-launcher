@@ -31,6 +31,10 @@
         a failed rerun (claunch-i5bqz.17);
      9. a text field in the settings card keeps its value and focus across a
         redraw while it is being typed in;
+    11. the dispatch order card lists the slots in effect and the last placements
+        with why each slot was taken or skipped, moves and removes a slot by
+        writing the whole order, resets it, and keeps its buttons off the slot
+        names at 1280 and 600 px (claunch-i5bqz.24);
     10. a number box holding text that is no number ("1e") is refused with the
         field named, in the settings card and in the policy form, and nothing is
         sent (claunch-i5bqz.17). */
@@ -83,20 +87,38 @@ const registry = {
   ],
   setting: {
     values: { enabled: true, heartbeat: 15, lease_timeout: 60, worker_timeout: 60,
-      schedule: true, targeted_after: 600, max_attempts: 3, claim_timeout: 900,
+      schedule: true, dispatch_order: [], max_attempts: 3, claim_timeout: 900,
       push_remote: "origin", push_protected: ["master"], push_timeout: 120, require_platform: {},
       stall_timeout: 1800, stall_timeout_testing: 7200, baseline_retry_interval: 300 },
     defaults: { enabled: true, heartbeat: 15, lease_timeout: 60, worker_timeout: 60,
-      schedule: true, targeted_after: 600, max_attempts: 3, claim_timeout: 900,
+      schedule: true, dispatch_order: [], max_attempts: 3, claim_timeout: 900,
       push_remote: "origin", push_protected: ["master"], push_timeout: 120, require_platform: {},
       stall_timeout: 1800, stall_timeout_testing: 7200, baseline_retry_interval: 300 },
     limits: { heartbeat: [1, 3600], lease_timeout: [1, 86400], worker_timeout: [1, 86400],
-      targeted_after: [0, 86400], max_attempts: [1, 20], claim_timeout: [1, 86400], push_timeout: [1, 3600],
+      max_attempts: [1, 20], claim_timeout: [1, 86400], push_timeout: [1, 3600],
       stall_timeout: [60, 604800], stall_timeout_testing: [60, 604800], baseline_retry_interval: [1, 86400] },
     kinds: { enabled: "bool", heartbeat: "number", lease_timeout: "number", worker_timeout: "number",
-      schedule: "bool", targeted_after: "number", max_attempts: "int", claim_timeout: "number",
+      schedule: "bool", dispatch_order: "order", max_attempts: "int", claim_timeout: "number",
       push_remote: "text", push_protected: "list", push_timeout: "number", require_platform: "platform",
       stall_timeout: "number", stall_timeout_testing: "number", baseline_retry_interval: "number" },
+  },
+  // The dispatch order (claunch-i5bqz.24): slots in effect and the last placements.
+  dispatch: {
+    order: [],
+    slots: [
+      { slot: "local", name: "local" },
+      { slot: "w-a1", name: "lin-wsl", registered: true, unassignable: [] },
+      { slot: "w-gone", name: null, registered: false, unassignable: [] },
+    ],
+    decisions: [
+      { at: NOW / 1000 - 20, grant_id: "g1", cls: "targeted", kind: "targeted", label: "pytest t",
+        slot: "w-a1",
+        slots: [
+          { slot: "local", name: "local", code: "full", taken: false, why: "the local window cannot grant it now" },
+          { slot: "w-a1", name: "lin-wsl", code: "free", taken: true, why: "the worker has room" },
+          { slot: "w-gone", name: "w-gone", code: "later", taken: false, why: "an earlier slot took it" },
+        ] },
+    ],
   },
   baselines: [
     { workspace: "claunch", platform: "linux-wsl-py3.12", state: "ready", commit: "1234567890abcdef",
@@ -117,6 +139,7 @@ const registry = {
       rerun: { state: "failed", requested_at: iso(60), by: "person", reason: "worker lost mid-run" } },
   ],
 };
+registry.dispatchAll = registry.dispatch.slots.slice();
 const windowState = { holders: [] };
 const calls = [];
 let rerunHold = null; // {promise, release}: the next rerun answer waits for release()
@@ -151,6 +174,7 @@ const server = http.createServer((req, res) => {
     if (p === "/api/pool/workers") return send({ workers: registry.workers, settings: { enabled: true } });
     if (p === "/api/pool/leases") return send({ jobs: registry.waiting, leases: registry.leases });
     if (p === "/api/pool/baselines") return send({ baselines: registry.baselines });
+    if (p === "/api/pool/dispatch") return send(registry.dispatch);
     if ((m = p.match(/^\/api\/pool\/baselines\/([^/]+)\/([^/]+)\/rerun$/)) && req.method === "POST") {
       calls.push(["rerun", decodeURIComponent(m[1]), decodeURIComponent(m[2])]);
       const b = registry.baselines.find((x) => x.workspace === decodeURIComponent(m[1]) && x.platform === decodeURIComponent(m[2]));
@@ -167,6 +191,12 @@ const server = http.createServer((req, res) => {
       calls.push(["setting", body]);
       for (const [k, v] of Object.entries(body)) {
         registry.setting.values[k] = v === null ? registry.setting.defaults[k] : v;
+        if (k === "dispatch_order") {
+          const slots = registry.dispatchAll;
+          const ids = v === null ? ["local", "w-a1", "w-gone"] : v;
+          registry.dispatch.order = v === null ? [] : v;
+          registry.dispatch.slots = ids.map((id) => slots.find((x) => x.slot === id));
+        }
       }
       return send(registry.setting);
     }
@@ -400,26 +430,23 @@ const server = http.createServer((req, res) => {
     await page.press("#pool-setting-max_attempts", "Tab");
     await settled(before + 1);
     await page.waitForFunction(() => document.querySelector("#pool-setting-max_attempts").value === "5");
-    await page.fill("#pool-setting-targeted_after", "30.5");
-    await page.press("#pool-setting-targeted_after", "Tab");
-    await settled(before + 2);
     await page.fill("#pool-setting-push_protected", "master, release");
     await page.press("#pool-setting-push_protected", "Tab");
-    await settled(before + 3);
+    await settled(before + 2);
     await page.fill("#pool-setting-push_remote", "upstream");
     await page.press("#pool-setting-push_remote", "Tab");
-    await settled(before + 4);
+    await settled(before + 3);
     await page.locator("#pool-setting-schedule").uncheck();
-    await settled(before + 5);
+    await settled(before + 4);
     await page.waitForFunction(() => !document.querySelector("#pool-setting-schedule").checked
       && !document.querySelector("#pool-setting-require_platform-os").disabled);
     await page.selectOption("#pool-setting-require_platform-os", "linux");
-    await settled(before + 6);
+    await settled(before + 5);
     await page.waitForFunction(() => !document.querySelector("#pool-setting-require_platform-wsl").disabled);
     await page.selectOption("#pool-setting-require_platform-wsl", "true");
-    for (let i = 0; i < 100 && written().length < before + 7; i++) await page.waitForTimeout(50);
+    for (let i = 0; i < 100 && written().length < before + 6; i++) await page.waitForTimeout(50);
     assert.deepEqual(written().slice(before), [
-      { max_attempts: 5 }, { targeted_after: 30.5 }, { push_protected: ["master", "release"] },
+      { max_attempts: 5 }, { push_protected: ["master", "release"] },
       { push_remote: "upstream" }, { schedule: false },
       { require_platform: { os: "linux" } }, { require_platform: { os: "linux", wsl: true } },
     ], "each scheduler key is written in its own type, one field per change");
@@ -566,6 +593,43 @@ const server = http.createServer((req, res) => {
     await page.waitForFunction(() => !document.querySelector(".window-pool .pool-waiting"));
     assert.deepEqual(calls.filter((c) => c[0] === "job-skip").map((c) => c[1]), ["g9.1"],
       "run here posts the waiting job's skip once");
+
+    /* 11. the dispatch order (claunch-i5bqz.24) */
+    const slotIds = () => page.$$eval(".pool-dispatch-slot", (rows) => rows.map((r) => r.dataset.slot));
+    assert.deepEqual(await slotIds(), ["local", "w-a1", "w-gone"], "the slots are listed in the order in effect");
+    const dispatchText = await page.locator("#pool-dispatch").innerText();
+    assert.ok(dispatchText.includes(await T("pool.dispatch.title")), "the card has its title");
+    assert.ok(dispatchText.includes(await T("pool.dispatch.unregistered")),
+      "a slot of a worker no longer registered says so");
+    assert.ok(dispatchText.includes("the local window cannot grant it now")
+      && dispatchText.includes("the worker has room"),
+    "a placement shows why each slot was skipped or taken");
+    assert.equal(await page.locator(".pool-dispatch-taken").count(), 1, "one slot of a placement was taken");
+    const dispatchWritten = () => calls.filter((c) => c[0] === "setting" && "dispatch_order" in c[1]).map((c) => c[1]);
+    await page.locator('.pool-dispatch-slot[data-slot="w-a1"] [data-dispatch-action="up"]').click();
+    await page.waitForFunction(() => document.querySelector(".pool-dispatch-slot").dataset.slot === "w-a1");
+    assert.deepEqual(dispatchWritten().pop(), { dispatch_order: ["w-a1", "local", "w-gone"] },
+      "moving a slot writes the whole order in effect");
+    assert.equal(await page.locator('.pool-dispatch-slot[data-slot="w-a1"] [data-dispatch-action="up"]').isDisabled(), true,
+      "the first slot cannot move up");
+    await page.locator('.pool-dispatch-slot[data-slot="w-gone"] [data-dispatch-action="remove"]').click();
+    await page.waitForFunction(() => document.querySelectorAll(".pool-dispatch-slot").length === 2);
+    assert.deepEqual(dispatchWritten().pop(), { dispatch_order: ["w-a1", "local"] },
+      "a slot of an unregistered worker can be taken out");
+    for (const width of [1280, 600]) {
+      await page.setViewportSize({ width, height: 900 });
+      const overlaps = await page.evaluate(() => [...document.querySelectorAll(".pool-dispatch-slot")].filter((row) => {
+        const name = row.querySelector(".pool-dispatch-name").getBoundingClientRect();
+        const acts = row.querySelector(".pool-dispatch-actions").getBoundingClientRect();
+        return name.left < acts.right && acts.left < name.right && name.top < acts.bottom && acts.top < name.bottom;
+      }).map((row) => row.dataset.slot));
+      assert.deepEqual(overlaps, [], `at ${width} px no slot's buttons lie over its name`);
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.locator('[data-dispatch-action="reset"]').click();
+    await page.waitForFunction(() => document.querySelectorAll(".pool-dispatch-slot").length === 3);
+    assert.deepEqual(dispatchWritten().pop(), { dispatch_order: null }, "reset restores the default order");
+    assert.deepEqual(await slotIds(), ["local", "w-a1", "w-gone"]);
 
     /* 10. a number box holding text that is no number */
     const notNumber = (field) => T("pool.error.not-a-number", { field });

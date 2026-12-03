@@ -10,14 +10,18 @@ exactly as for a run another machine borrowed (``test_window._await_borrowed``,
 ``replay_remote``, ``tools/sweep.py``'s ``_remote_run``). Nothing on the
 client side knows the pool exists.
 
-When a request goes (user decisions on claunch-i5bqz.4):
+Where a request goes (user decisions on claunch-i5bqz.24): one ordered list of
+slots -- ``local`` and the workers' ids, ``pool_dispatch_order``; empty means
+local first, then the workers in registration order, and a worker the list
+does not name follows it -- for every kind of run (sweep, shard, targeted).
+:meth:`PoolScheduler.place` walks the list and the request takes the first slot
+with room for it, without waiting; a full slot is skipped. At acquisition
+:meth:`PoolScheduler.wants` answers (``local_free``: the window could grant the
+request now); a request that queued because no slot had room is placed again at
+every tick. A request the pool may not take (:meth:`PoolScheduler.ineligible`)
+runs here whatever the list says. Each placement keeps the slots it looked at
+and why each was taken or skipped (``decisions``, ``entry["pool"]["order"]``).
 
-* a sweep or a sweep shard goes to a worker first: when a worker can take it,
-  :meth:`PoolScheduler.wants` answers at acquisition and the request is lent
-  instead of granted here. A sweep that queued before a worker was free is
-  lent at the next tick.
-* a targeted run stays here first: only one that has waited
-  ``pool_targeted_after`` seconds in the queue is lent.
 * a request goes only as a commit its client reported as a measuring ref
   (``borrow_info["ref"]``, ``claude_launcher.pool_ref``): HEAD of a clean
   tree, else a snapshot commit of the working directory. A request without
@@ -50,6 +54,7 @@ worker -- whenever no worker can take it: acquisition is then what it was.
 from __future__ import annotations
 
 import asyncio
+import collections
 import json
 import logging
 import os
@@ -66,6 +71,10 @@ log = logging.getLogger("claunch.daemon.pool_scheduler")
 
 #: The borrower name a loan carries until a worker takes its lease.
 POOL_MACHINE = "pool"
+#: The slot of this machine's own window in ``pool_dispatch_order``.
+LOCAL = "local"
+#: Placements kept for the page (``PoolScheduler.decisions``).
+DECISIONS_KEPT = 200
 #: What of a worker's output the window keeps (window_borrow.OUTPUT_TAIL).
 OUTPUT_TAIL = 256 * 1024
 GIT_TIMEOUT = 60.0
@@ -83,7 +92,7 @@ TARGETED_BASELINE_ARGS = ("-q", "-m", test_tiers.SWEEP_EXPR)
 
 DEFAULTS = {
     "schedule": True,
-    "targeted_after": 120.0,
+    "dispatch_order": [],
     "max_attempts": 2,
     "baseline_retry_interval": 300.0,
     "claim_timeout": 120.0,
@@ -105,6 +114,16 @@ def _num(value, default: float, *, floor: float = 0.0) -> float:
     return out if out >= floor else default
 
 
+def _order(value) -> List[str]:
+    """``pool_dispatch_order`` as saved: its distinct words, in order; a value
+    that is no list reads as empty."""
+    out: List[str] = []
+    for item in value if isinstance(value, list) else []:
+        if isinstance(item, str) and item and item not in out:
+            out.append(item)
+    return out
+
+
 def settings(doc: Optional[dict] = None) -> dict:
     """The scheduler's daemon settings (``store.DAEMON_DEFAULTS`` ``pool_*``), live."""
     cfg = store.daemon_config(doc)
@@ -115,7 +134,7 @@ def settings(doc: Optional[dict] = None) -> dict:
         "enabled": base["enabled"],
         "heartbeat": base["heartbeat"],
         "schedule": bool(cfg.get("pool_schedule", DEFAULTS["schedule"])),
-        "targeted_after": _num(cfg.get("pool_targeted_after"), DEFAULTS["targeted_after"]),
+        "dispatch_order": _order(cfg.get("pool_dispatch_order")),
         "max_attempts": int(_num(cfg.get("pool_max_attempts"), DEFAULTS["max_attempts"], floor=1)),
         "baseline_retry_interval": _num(cfg.get("pool_baseline_retry_interval"),
                                         DEFAULTS["baseline_retry_interval"], floor=1),
@@ -244,8 +263,11 @@ class PoolScheduler:
         #: grant_id -> worker ids that released it (claunch-i5bqz.8): its next
         #: job excludes them, and capacity does not count them for it
         self.released_by: Dict[str, List[str]] = {}
-        #: grant_id -> workspace, from wants() to the lent() that follows it
-        self._wanted: Dict[str, Optional[str]] = {}
+        #: grant_id -> {workspace, slot}, from wants() to the lent() that follows it
+        self._wanted: Dict[str, dict] = {}
+        #: the last placements, newest last (claunch-i5bqz.24): {at, grant_id,
+        #: cls, kind, label, slot, slots}
+        self.decisions: "collections.deque[dict]" = collections.deque(maxlen=DECISIONS_KEPT)
         #: per-platform known failures (claunch-i5bqz.5, daemon/pool_baseline.py)
         self.baselines = baselines if baselines is not None else pool_baseline.BaselineStore(
             Path(pool.path).parent / "baselines", clock=clock)
@@ -364,6 +386,120 @@ class PoolScheduler:
                    if loan.get("state") == "lent" and loan.get("workspace") == workspace)
         return free - waiting - lent
 
+    @staticmethod
+    def _width(rec: dict, kind: str) -> int:
+        """Slots a lease of ``kind`` takes on ``rec``: the worker claims by
+        width (``worker_process.lease_width``), not by lease count."""
+        budget = rec.get("budget") or {}
+        field = "sweep_width" if kind in ("sweep", "shard") else "targeted_width"
+        return max(1, int(budget.get(field) or 1))
+
+    def worker_free(self, rec: dict) -> int:
+        """Slots of ``rec`` left, in the widths its claim counts: its total
+        less the active leases, the jobs placed on it and not taken yet and
+        the requests lent for it and not offered yet. A request of ``kind``
+        fits when this is at least ``_width(rec, kind)``."""
+        wid = rec["worker_id"]
+        total = int(((rec.get("budget") or {}).get("total")) or 1)
+        used = 0
+        for lease in self.pool.leases.values():
+            if lease["worker_id"] == wid and lease["state"] == "active":
+                job = self.pool.jobs.get(lease["job_id"]) or {}
+                used += self._width(rec, job.get("kind") or "targeted")
+        for jid in self.pool._queue:
+            job = self.pool.jobs.get(jid) or {}
+            if wid in (job.get("only_workers") or ()):
+                used += self._width(rec, job.get("kind") or "targeted")
+        for loan in self.loans.values():
+            if loan.get("state") == "lent" and loan.get("slot") == wid:
+                used += self._width(rec, loan.get("kind") or "targeted")
+        return total - used
+
+    def slot_order(self) -> List[str]:
+        """The slots in dispatch order: ``pool_dispatch_order`` (empty: local
+        first), then the registered workers it does not name, in registration
+        order, then local when the list left it out. A name that is no worker
+        any more stays: ``place`` skips it and says so."""
+        order = list(self.config()["dispatch_order"]) or [LOCAL]
+        named = set(order)
+        for rec in sorted(self.pool.workers.values(), key=lambda r: r.get("created") or 0):
+            if rec["worker_id"] not in named:
+                order.append(rec["worker_id"])
+        if LOCAL not in named:
+            order.append(LOCAL)
+        return order
+
+    def place(self, entry: dict, local_free: bool = False) -> dict:
+        """Which slot takes ``entry``: ``{"slot": id or None, "slots": [...]}``.
+
+        The first slot of :meth:`slot_order` with room for it; ``None`` when no
+        slot has (it waits in the window queue and is placed again at the next
+        tick). ``local_free``: the window could grant it here now. Each row of
+        ``slots`` is ``{slot, name, code, why, taken}``: the slots it looked at
+        and, after the one it took, the ones it did not reach."""
+        gid = str(entry.get("grant_id") or "")
+        why = self.ineligible(entry)
+        if why is not None:
+            return {"slot": LOCAL, "ineligible": why, "slots": [{
+                "slot": LOCAL, "name": LOCAL, "code": "ineligible", "taken": True,
+                "why": f"it cannot go to a worker: {why}"}]}
+        workspace = self.workspace_of(str(entry["borrow_info"]["toplevel"]))
+        exclude = self.released_by.get(gid) or ()
+        shared = self.capacity(workspace, exclude)
+        rows: List[dict] = []
+        chosen: Optional[str] = None
+        for slot in self.slot_order():
+            row = {"slot": slot, "name": LOCAL if slot == LOCAL else slot, "code": "later",
+                   "taken": False, "why": "an earlier slot took it"}
+            rows.append(row)
+            if chosen is not None:
+                continue
+            if slot == LOCAL:
+                if local_free:
+                    row.update(code="free", taken=True, why="the local window can grant it now")
+                    chosen = slot
+                else:
+                    row.update(code="full", why="the local window cannot grant it now")
+                continue
+            rec = self.pool.workers.get(slot)
+            if rec is None:
+                row.update(code="unregistered", why="no worker with this id is registered")
+                continue
+            row["name"] = rec.get("name") or slot
+            gate = self.worker_gate(rec) or self.workspace_gate(workspace, rec)
+            if gate is not None:
+                row.update(code=gate["code"], why=gate["text"])
+            elif slot in exclude:
+                row.update(code="released", why="the worker released this request")
+            elif shared <= 0 or self.worker_free(rec) < self._width(rec, self.kind_of(entry)):
+                row.update(code="budget", why="the worker's slots are all in use")
+            else:
+                row.update(code="free", taken=True, why="the worker has room")
+                chosen = slot
+        return {"slot": chosen, "slots": rows}
+
+    def dispatch_state(self) -> dict:
+        """What ``GET /api/pool/dispatch`` answers (claunch-i5bqz.24): the
+        configured order, the order in effect (``slot_order``) with each
+        slot's name and, for a worker, why it takes nothing now, and the last
+        placements, newest first."""
+        slots = []
+        for slot in self.slot_order():
+            rec = self.pool.workers.get(slot) if slot != LOCAL else None
+            row = {"slot": slot, "name": LOCAL if slot == LOCAL else (rec or {}).get("name")}
+            if slot != LOCAL:
+                row["registered"] = rec is not None
+                row["unassignable"] = self.unassignable(rec) if rec is not None else []
+            slots.append(row)
+        return {"order": list(self.config()["dispatch_order"]), "slots": slots,
+                "decisions": list(reversed(self.decisions))}
+
+    def _record(self, entry: dict, placed: dict) -> None:
+        self.decisions.append({
+            "at": self.clock(), "grant_id": entry.get("grant_id"), "cls": entry.get("cls"),
+            "kind": self.kind_of(entry), "label": entry.get("label") or "",
+            "slot": placed["slot"], "slots": placed["slots"]})
+
     def worker_gate(self, rec: dict) -> "Optional[dict]":
         """Why ``rec`` takes no job at all now, or None: its status, its
         liveness, its own policy, ``pool_require_platform``. One place for
@@ -434,9 +570,6 @@ class PoolScheduler:
         why = self.ineligible(entry)
         if why is not None:
             return why
-        if not self._due(entry, now):
-            return (f"runs here first; goes to a worker after waiting "
-                    f"{self.config()['targeted_after']:.0f}s")
         workspace = self.workspace_of(str(entry["borrow_info"]["toplevel"]))
         exclude = self.released_by.get(str(entry["grant_id"])) or ()
         required = self.config()["require_platform"] or None
@@ -491,6 +624,10 @@ class PoolScheduler:
             else:
                 current.pop("ref", None)
             if gid not in self.loans and not entry.get("borrow"):
+                if self.ineligible(entry) is None:
+                    current["order"] = self.place(entry, False)["slots"]
+                else:
+                    current.pop("order", None)
                 why = self.waiting_reason(entry, now)
                 if why == current.get("refused"):
                     why = None  # the page shows ``refused`` already
@@ -501,31 +638,32 @@ class PoolScheduler:
             if current != before:
                 self.window.pool_note(gid, current or None)
 
-    def _can_take(self, entry: dict) -> bool:
-        if self.ineligible(entry) is not None:
-            return False
-        workspace = self.workspace_of(str(entry["borrow_info"]["toplevel"]))
-        return workspace is not None and self.capacity(
-            workspace, self.released_by.get(str(entry["grant_id"])) or ()) > 0
-
     # ---- the window's router ------------------------------------------- #
 
-    def wants(self, entry: dict) -> Optional[str]:
-        """At acquisition: lend this new request to the pool? A sweep or a
-        shard a worker can take now (worker first); never a targeted run."""
-        if not self.active() or entry.get("cls") != "sweep":
+    def wants(self, entry: dict, local_free: bool = False) -> Optional[str]:
+        """At acquisition: lend this new request to the pool? The first slot
+        of the dispatch order with room for it takes it (``place``): a worker
+        slot means lent, local means the window grants it here as it would."""
+        if not self.active():
             return None
-        self._note_demand(entry)
-        if not self._can_take(entry):
+        placed = self.place(entry, local_free)
+        if any(r["slot"] != LOCAL and r["code"] != "later" for r in placed["slots"]):
+            self._note_demand(entry)
+        self._record(entry, placed)
+        entry["pool"] = {**(entry.get("pool") or {}), "order": placed["slots"]}
+        if placed["slot"] in (None, LOCAL):
             return None
         # lent() follows with the token (window.acquire, no await between).
-        self._wanted[str(entry["grant_id"])] = self.workspace_of(
-            str(entry["borrow_info"]["toplevel"]))
+        self._wanted[str(entry["grant_id"])] = {
+            "workspace": self.workspace_of(str(entry["borrow_info"]["toplevel"])),
+            "slot": placed["slot"], "kind": self.kind_of(entry)}
         return POOL_MACHINE
 
     def lent(self, grant_id: str, token: str) -> None:
+        wanted = self._wanted.pop(grant_id, None) or {}
         self.loans[grant_id] = {"token": token, "state": "lent", "since": self.clock(),
-                                "workspace": self._wanted.pop(grant_id, None)}
+                                "workspace": wanted.get("workspace"), "slot": wanted.get("slot"),
+                                "kind": wanted.get("kind")}
         self._save()
         if self._wake is not None:
             self._wake.set()
@@ -980,7 +1118,7 @@ class PoolScheduler:
         log.info("pool scheduler: pushed %s as %s/%s", commit[:12], remote, name)
         return {"ref": name, "pushed": name}
 
-    def job_for(self, entry: dict, attempt: int, ref: str) -> dict:
+    def job_for(self, entry: dict, attempt: int, ref: str, slot: Optional[str] = None) -> dict:
         info = entry["borrow_info"]
         required = self.config()["require_platform"]
         job = {
@@ -1011,6 +1149,8 @@ class PoolScheduler:
                     and not self._baseline_ready(job["workspace"], rec)]
         if exclude:
             job["exclude_workers"] = exclude
+        if slot and slot != LOCAL:
+            job["only_workers"] = [slot]  # the slot the dispatch order chose
         return job
 
     # ---- per-platform baselines (claunch-i5bqz.5) ------------------------ #
@@ -1030,9 +1170,8 @@ class PoolScheduler:
         return [str(a) for a in info.get("pytest_args") or [] if not str(a).startswith("@")]
 
     def _note_demand(self, entry: dict) -> None:
-        """A sweep or shard request, or a targeted run that waited past
-        ``pool_targeted_after``, that a worker of a platform without a baseline
-        for its workspace could take: ask for that baseline. A targeted run's
+        """A request that a worker of a platform without a baseline for its
+        workspace could take: ask for that baseline. A targeted run's
         arguments select some tests, so its baseline runs the whole suite:
         ``-m`` without a path argument, which leaves the paths to the
         workspace's own pytest ``testpaths`` (a workspace with no ``tests/``
@@ -1249,12 +1388,6 @@ class PoolScheduler:
     def _entries(self) -> Dict[str, dict]:
         return {e["grant_id"]: e for e in self.window.borrowable()}
 
-    def _due(self, entry: dict, now: float) -> bool:
-        if entry.get("cls") == "sweep":
-            return True
-        since = _ts(entry.get("enqueued_at"))
-        return since is not None and now - since >= self.config()["targeted_after"]
-
     async def run_once(self) -> None:
         """One pass: results in, loans kept alive, new loans made, lent
         requests pushed and offered; then the cleanup of refs."""
@@ -1287,8 +1420,7 @@ class PoolScheduler:
         entries = self._entries()
         if self.active():
             for entry in entries.values():
-                if entry.get("cls") == "sweep" or self._due(entry, now):
-                    self._note_demand(entry)
+                self._note_demand(entry)
             await self._baseline_pass()
         # Keep each loan alive in the window; drop the ones nobody waits for.
         for gid, loan in list(self.loans.items()):
@@ -1307,6 +1439,10 @@ class PoolScheduler:
                 continue
             if loan["state"] == "offered" and job.get("state") == "queued" \
                     and now - float(loan.get("offered") or now) > cfg["claim_timeout"]:
+                gone = self.released_by.setdefault(gid, [])
+                for wid in job.get("only_workers") or ():
+                    if wid not in gone:
+                        gone.append(wid)
                 self.give_back(gid, f"no worker took it within {cfg['claim_timeout']:.0f}s")
         # Forget attempts of requests that left the queue.
         stale = [g for g in set(self.attempts) | set(self.released_by) if g not in entries]
@@ -1320,13 +1456,17 @@ class PoolScheduler:
             for gid, entry in entries.items():
                 if gid in self.loans or entry.get("borrow"):
                     continue
-                if not self._due(entry, now) or not self._can_take(entry):
+                placed = self.place(entry, False)
+                if placed["slot"] in (None, LOCAL):
                     continue
                 lent = self.window.borrow(gid, POOL_MACHINE)
                 if lent.get("ok"):
                     self.loans[gid] = {"token": lent["token"], "state": "lent", "since": now,
                                        "workspace": self.workspace_of(
-                                           str(entry["borrow_info"]["toplevel"]))}
+                                           str(entry["borrow_info"]["toplevel"])),
+                                       "slot": placed["slot"],
+                                       "kind": self.kind_of(entry)}
+                    self._record(entry, placed)
                     self._save()
         # Push and offer what was lent.
         for gid, loan in list(self.loans.items()):
@@ -1362,7 +1502,7 @@ class PoolScheduler:
                 self._save()
                 log.info("pool scheduler: %s left the pool before its offer", gid)
                 continue
-            job = self.job_for(entry, attempt, placed["ref"])
+            job = self.job_for(entry, attempt, placed["ref"], loan.get("slot"))
             try:
                 job_id = self.pool.offer(job)
             except ValueError as exc:

@@ -5846,8 +5846,8 @@ def main(argv: Optional[list] = None) -> int:
     count = units or len(files)
     wanted = min(MAX_WORKERS, count) if count > 1 else 1
     wide = mode != test_tree.FULL and count >= WIDE_SELECTION
-    # A targeted run may be lent to a pool worker once it has waited
-    # ``pool_targeted_after`` here (claunch-i5bqz.9); shorter waits stay local.
+    # A targeted run may be lent to a pool worker when the pool's dispatch
+    # order puts a slot with room before local (claunch-i5bqz.9, .24).
     # Only a keyword this test_window takes is sent: the delayed runner may
     # load this file into a daemon whose test_window predates borrowing.
     borrow_cmd = [w for w in build_command(files, deselect=deselect, with_tail=promoted,

@@ -167,7 +167,8 @@ Bearer 토큰과 다른 값이다. `/pool/*`은 `/api/` 밖에 있어 데몬의 
 | `POST /api/pool/workers/{worker_id}/revoke` | `approved` → `revoked`, 그 worker의 lease를 모두 회수 |
 | `POST /api/pool/workers/{worker_id}/config` | 설정 변경 요청 등록 (5절) |
 | `GET /api/pool/leases` | 대기 job과 lease 목록. lease마다 `job`(`{kind, workspace, commit, origin}`)이 붙는다(claunch-i5bqz.6) |
-| `GET /api/pool-setting` | 풀 데몬 설정 `{"values", "defaults", "limits", "kinds"}` (필드: `enabled`, `heartbeat`, `lease_timeout`, `worker_timeout`과 스케줄러 키 `schedule`, `targeted_after`, `max_attempts`, `claim_timeout`, `push_remote`, `push_protected`, `push_timeout`, `require_platform`; `kinds`는 필드별 형식 bool·number·int·text·list·platform) |
+| `GET /api/pool-setting` | 풀 데몬 설정 `{"values", "defaults", "limits", "kinds"}` (필드: `enabled`, `heartbeat`, `lease_timeout`, `worker_timeout`과 스케줄러 키 `schedule`, `dispatch_order`, `max_attempts`, `claim_timeout`, `push_remote`, `push_protected`, `push_timeout`, `require_platform`; `kinds`는 필드별 형식 bool·number·int·text·list·order·platform) |
+| `GET /api/pool/dispatch` | `{order, slots, decisions}` — 설정된 순서, 실제 적용되는 자리 순서(`slots`: `{slot, name, registered?, unassignable?}`), 최근 배정(`decisions`, 최신 먼저, 최대 200건, 데몬 재기동 때 비워진다). 10.1a |
 | `PUT /api/pool-setting` | 위 필드를 쓴다. `null`은 기본값으로 되돌린다(7절의 키). 범위 밖 값이나 형식이 틀린 값은 `400 bad_request`(요청의 모든 필드를 검증한 뒤에만 쓴다), 필드를 하나도 주지 않아도 `400`. `int` 형식은 정수로 떨어지는 값(`3.0`)을 받아 정수(`3`)로 저장한다 |
 
 에이전트 세션의 요청(`actors.from_request(request)["kind"]`가 `agent` 또는
@@ -674,7 +675,7 @@ worker 프로세스가 받은 값을 이 보고에 그대로 싣는다. 응답 `
 웹 UI의 설정 카드(Settings·Window 페이지)는 `PUT /api/pool-setting`으로 위 네
 키와 10절의 스케줄러 키 여덟 개를 쓴다. 허용 범위: `pool_heartbeat` 1–3600,
 `pool_lease_timeout`·`pool_worker_timeout`·`pool_claim_timeout` 1–86400,
-`pool_targeted_after` 0–86400, `pool_max_attempts` 1–20(정수), `pool_push_timeout`
+`pool_dispatch_order` 서로 다른 단어 50개까지의 목록(`local`과 worker id, 빈 목록 허용), `pool_max_attempts` 1–20(정수), `pool_push_timeout`
 1–3600, `pool_ref_grace` 1–604800, `pool_ref_sweep` 1–86400, `pool_snapshot_untracked` 불리언, `pool_push_remote` 1–255자 문자열, `pool_push_protected` 문자열 50개까지의 목록(빈 목록 허용),
 `pool_require_platform` `{os?, wsl?, python?}`(빈 객체는 모든 플랫폼),
 `pool_log_lease_bytes` 65536–67108864, `pool_log_phase_bytes` 16384–16777216,
@@ -745,10 +746,11 @@ change:  pending -> applied | rejected | superseded
   않는다.
 - 종류: `info.files`가 있으면 shard, 명령 분류가 sweep이면 sweep, 나머지는 표적.
   sweep은 acquire 시점에 바로, 대기 중이면 다음 회차에 넘긴다. shard도 대기 중인
-  즉시 넘긴다. 표적은 로컬 우선이라 `pool_targeted_after`초 대기한 뒤에만 넘긴다.
+  즉시 넘긴다. 표적도 같은 규칙이다: 종류별 구분은 없고 10.1a의 순서 목록 하나가 자리를 정한다.
 - 넘기지 않은 사유: 대기 중인 요청의 `pool.refused`(로컬 실행으로 확정된 사유)와
-  `pool.why`(아직 넘기지 않은 사유: 넘길 수 없는 요청의 사유, 표적의 로컬 우선 대기,
-  허용·online·정책·플랫폼 worker 없음, 기준 미준비, 슬롯 모두 사용 중)를 스케줄러가
+  `pool.why`(아직 넘기지 않은 사유: 넘길 수 없는 요청의 사유,
+  허용·online·정책·플랫폼 worker 없음, 기준 미준비, 슬롯 모두 사용 중)와
+  `pool.order`(그 요청이 자리마다 받은 판정, 10.1a)를 스케줄러가
   매 회차 갱신한다. 웹 UI window 화면의 Queue 행이 `pool: <사유>` 태그로 보인다.
 - shard는 `pytest_args`에 `@shard-files`를 두고 파일 목록을 `info.files`로 보낸다.
   `@` 인자는 peer borrow가 거절하므로(`window_borrow.vet_borrow`) shard는 풀만
@@ -762,7 +764,7 @@ change:  pending -> applied | rejected | superseded
   체크아웃은 `borrow_tree`(게이트가 잰 트리)를 함께 싣는다: 클라이언트가 만든 스냅샷의 트리가
   그 값과 같을 때만 ref를 보고하고(`test_window.acquire`), 다르면(잰 뒤 파일이 바뀜) ref가 없어
   로컬에서만 돈다.
-  로컬 대기가 `pool_targeted_after`를 넘기 전에 창을 얻으면 종전대로 로컬 실행이다.
+  순서 목록에서 local이 먼저이고 창이 비어 있으면 종전대로 로컬 실행이다.
 - 표적 worker 영수증: 로컬 영수증의 키에 더해 `remote`(`machine`, `platform`, `worker`,
   `worker_id`, `job_id`, `python`, `tree`, `duration`)가 붙고 `window.source`가 `borrowed`다.
   판정은 sweep과 같다(10.6): 그 플랫폼의 기존 실패를 뺀 나머지가 모두 통과이면 exit 0이고,
@@ -790,6 +792,35 @@ change:  pending -> applied | rejected | superseded
   `pool_require_platform`에 맞고 그 플랫폼의 기준이 ready인(10.6) worker의
   `budget.total`에서 진행 중 lease와 대기 중 job을 뺀 값. 0이면 넘기지 않는다.
   OS는 조건이 아니다.
+
+### 10.1a 배정 순서 (claunch-i5bqz.24)
+
+실행 자리 `local`과 worker들을 한 줄로 나열한 순서 목록(`pool_dispatch_order`) 하나를 모든 실행 종류
+(스윕·shard·표적·프리뷰·트레인 접두)에 같은 순서로 쓴다(사용자 결정 d-pool-priority B안,
+d-pool-targeted-wait 대기 없음). 이전의 「스윕은 worker 먼저, 표적은 local 먼저에 120초 대기」
+구분은 없다. `pool_targeted_after`는 없어졌고 저장된 옛 값은 읽지 않는다.
+
+- 판정(`PoolScheduler.place`): 순서 목록 앞에서부터 요청을 받을 빈 용량이 있는 첫 자리에 기다리지 않고
+  배정한다. 찬 자리는 건너뛴다. worker 자리가 비었다는 것은 승인·online·정책·플랫폼·workspace·기준 실행
+  완료 조건(`worker_gate`·`workspace_gate`)을 통과하고, 그 요청을 놓은 적이 없으며, 그 worker의 budget
+  (`worker_free`: 총량 − 진행 lease − 그 worker에 정해진 대기 job − 정해졌으나 아직 offer하지 않은 요청)과
+  `capacity`가 남았다는 뜻이다. local 자리가 비었다는 것은 window가 이 요청을 지금 부여할 수 있다는
+  뜻이다(`WindowManager._local_free`: `_blocker`가 없고 앞서는 대기 요청이 없음).
+- 획득 시점(`wants`)에 판정하고, 빈 자리가 없어 대기열에 남은 요청은 매 회차 다시 판정한다. 정해진 worker는
+  job의 `only_workers`로 고정되어 다른 worker가 그 job을 가져가지 않는다. 그 worker가 `pool_claim_timeout` 안에
+  가져가지 않으면 돌려받아 다시 판정한다(시도 횟수에 든다).
+- 목록과 등록의 불일치: 목록에 없는 등록 worker(편집 뒤 새로 승인된 것 포함)는 목록 뒤에 등록 순서로 붙고,
+  목록이 local을 빼면 local이 마지막이다. 목록에 있으나 등록에 없는 id는 건너뛰고 화면에 「등록 안 됨」으로
+  남으며 웹 UI의 제거 버튼으로 지운다. 저장은 형식 오류와 중복 항목을 거절한다.
+- 자격이 없는 요청(`ineligible`이 사유를 내는 것: 측정 ref 없음, 하위 디렉터리 실행, 등록되지 않은 저장소,
+  시도 초과 등)은 목록과 무관하게 local에서 돈다. 이 일감은 그 규칙을 바꾸지 않는다.
+- 기록: 배정마다 `{at, grant_id, cls, kind, label, slot, slots}`를 남기고 `slots`는 본 자리마다
+  `{slot, name, code, why, taken}`이다. `code`는 `free`(빈 자리), `full`(local이 참), `budget`,
+  `released`(그 worker가 놓은 요청), `unregistered`, worker 조건의 코드(`not_approved`·`offline`·`policy`·`platform`·
+  `workspace`·`baseline`), `later`(앞 자리가 이미 가져가 보지 않음), `ineligible`이다. 대기 중인 요청의 판정은
+  window 행의 `pool.order`, 끝난 배정은 `GET /api/pool/dispatch`의 `decisions`(최대 200건)이고 웹 UI의
+  WORKER 화면 「배정 순서」 카드가 둘을 보인다. 그 카드가 순서 목록을 편집한다(위·아래 이동, 등록 안 된 자리
+  제거, 초기화).
 
 ### 10.2 측정 ref와 push (claunch-i5bqz.19)
 
@@ -849,8 +880,8 @@ worker가 가져갈 커밋은 요청이 스스로 보고한다. 요청마다 클
   커밋이므로 측정 ref는 그 커밋이다(원격 브랜치에 없는 로컬 커밋이 `refs/claunch/pool/<job id>`로
   push되고 job이 끝나면 지워진다). 우선순위 -1, 폭, 요청자 이름은 예전 grant와 같고, 같은 저장소에서
   트레인이 하나만 도는 규칙은 클럭의 `pick`이 정한다. 요청 기본값은 그 요청 하나에만 쓰이고 측정
-  pytest의 환경에는 넘어가지 않는다(`WindowGrant.child_env`). 로컬 우선 규칙(`pool_targeted_after`)은
-  그대로라서 접두 요청은 그 시간 동안 로컬 grant를 기다린 뒤 worker 후보가 된다. worker 인프라 실패
+  pytest의 환경에는 넘어가지 않는다(`WindowGrant.child_env`). 접두 요청도 10.1a의 순서 목록을 따른다:
+  local이 차 있으면 기다리지 않고 worker로 간다. worker 인프라 실패
   (lease 종료·`error` 결과·claim timeout)는 요청을 window queue로 돌려 로컬 grant로 실행하므로 트레인이
   빨갛게 되지 않는다. 영수증의 `grants`가 경로(`per-prefix`/`train-wide`)와 접두별 실행 위치·제외된 알려진
   실패 수(`train-window:` 줄; 공백이 든 worker 이름은 `_`로 바꿔 한 토큰으로 적는다)를 싣는다. 이 줄은 측정 직후 그 tree의 가장 새 영수증을 읽으므로, 이번 측정이 영수증 없이 끝나면(cannot tell) 같은 tree의 이전 영수증 값이 찍힌다 — 표시용이고 판정은 읽지 않는다. `test_window.py`에 요청 기본값 env가 없는 체크아웃은 예전의
@@ -934,7 +965,7 @@ lease와 job만 옮기고, 창 요청의 처분은 스케줄러 훅이 한다 �
 | 키 | 기본값 | 뜻 |
 |---|---|---|
 | `pool_schedule` | `true` | false면 스케줄러가 아무 요청도 넘기지 않는다 |
-| `pool_targeted_after` | `120` | 표적 요청을 넘기기 전 로컬 대기 시간(초) |
+| `pool_dispatch_order` | `[]` | 요청이 가는 자리의 순서(`local`과 worker id). 빈 목록은 local 먼저, 이어서 등록 순서의 worker. 10.1a |
 | `pool_max_attempts` | `2` | 요청 하나를 worker에 넘기는 최대 횟수 |
 | `pool_claim_timeout` | `120` | offer한 job을 아무도 가져가지 않으면 돌려받는 시간(초) |
 | `pool_push_remote` | `"origin"` | 측정 ref를 push할 remote |
@@ -963,8 +994,7 @@ worker의 플랫폼에서만 실패하는 테스트가 있으면 그 worker가 �
 d-args). 목록은 제외에만 쓰이므로 기준에서 실패하지 않은 테스트의 실패는 항상 센다.
 
 **기준 실행의 계기와 내용.**
-- 스케줄러가 sweep·shard 요청, 또는 `pool_targeted_after`를 넘겨 대기한 표적 요청을
-  볼 때(acquire의 `wants`, 매 회차) 그 요청의
+- 스케줄러가 요청을 볼 때(acquire의 `wants`, 매 회차) worker 자리를 살피게 되면 그 요청의
   workspace를 허용하는 승인·online worker 중 그 (workspace, 키)의 문서가 없는 것이
   있으면 기준을 요청한다. 요청이 한 번도 오지 않은 workspace에는 기준이 생기지 않는다.
 - 인자: 계기가 된 요청의 `pytest_args`에서 `@file`을 뺀 것. 표적 요청이 계기면 그 인자는
