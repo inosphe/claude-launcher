@@ -280,6 +280,35 @@ def test_only_is_passed_to_the_changed_tests_gate(tmp_path):
     assert gate.count("--only") == 2
 
 
+def test_the_measurement_asks_the_gate_not_to_defer():
+    """A landing-tree measurement is never deferrable (claunch-tp3ih.1).
+
+    Defer is on by default for the gate now, and this run cannot honour it: the
+    tree it measured lives in a temporary worktree that ``_preview_one`` deletes
+    afterwards, so a runner handed this grant would have nothing to measure.
+    The preview lands that measurement for a person to defer itself, in
+    claunch-az237.8.4.
+    """
+    sys.path.insert(0, str(ROOT / "tools"))
+    try:
+        import preview_land
+    finally:
+        sys.path.remove(str(ROOT / "tools"))
+    seen = []
+    real = subprocess.run
+    preview_land.subprocess.run = lambda step, *a, **k: (
+        seen.append(step) or subprocess.CompletedProcess(step, 0))
+    try:
+        assert preview_land._measure("/w", "base", None) == 0
+    finally:
+        preview_land.subprocess.run = real
+    gate = next(step for step in seen if "tools/changed_tests.py" in step)
+    assert "--no-defer" in gate
+    # The same gate still names the tree and base it measures.
+    assert gate[gate.index("--repo") + 1] == "/w"
+    assert gate[gate.index("--base") + 1] == "base"
+
+
 def test_the_workflow_that_measures_reads_the_line_the_gate_prints():
     """The canonical text and the tools are one contract (claunch-hu29j): the
     line a caller is told to look for, and the tool that prints it.

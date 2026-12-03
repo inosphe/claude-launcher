@@ -192,7 +192,12 @@ def _measure(wt: str, base_tip: str, custom: Optional[str],
     if custom:
         return subprocess.run(custom, shell=True, cwd=wt).returncode
     gate = ["uv", "run", "--directory", wt, "--no-sync", "python", "tools/changed_tests.py",
-            "--repo", wt, "--base", base_tip]
+            "--repo", wt, "--base", base_tip,
+            # No defer here (claunch-tp3ih.1): the measurement runs in a temporary
+            # worktree that this script deletes afterwards (``_preview_one``'s
+            # finally), so a runner handed the grant would have no tree to measure.
+            # Deferring a landing-tree measurement is claunch-az237.8.4's job.
+            "--no-defer"]
     if test_mode:
         gate += ["--mode", test_mode]
     for module in only or ():

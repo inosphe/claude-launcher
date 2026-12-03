@@ -5210,11 +5210,23 @@ def main(argv: Optional[list] = None) -> int:
         "--defer-aware",
         action="store_true",
         help=(
-            "let a person defer this run from the window (claunch-az237.8.1): "
-            "the tests run in a runner process, and on a defer this process "
-            "exits 75 at once while the runner runs them to the end and files "
-            "the receipt with the real result and the verdict. Off by default"
+            "accepted for compatibility, and now the default (claunch-tp3ih.1): "
+            "a daemon grant runs its tests in a runner process, and on a defer "
+            "this process exits 75 at once while the runner runs them to the end "
+            "and files the receipt with the real result and the verdict. Kept so "
+            "callers and workflow prose that still pass it are not broken"
         ),
+    )
+    # The one way to turn the default off, and not a caller's choice: a run that
+    # cannot hand its tree to a runner asks for it (preview_land.py: the tree it
+    # measured is deleted after it), and improv-worker-v2's mode=main rounds do
+    # (their landing step is skipped, so a deferred row has nothing to be landed
+    # by and stays unsettled — claunch-tp3ih.1 d-mode-main). Suppressed from
+    # --help so it does not read as an option a person picks.
+    ap.add_argument(
+        "--no-defer",
+        action="store_true",
+        help=argparse.SUPPRESS,
     )
     ap.add_argument(
         "--with-tail",
@@ -5791,7 +5803,9 @@ def main(argv: Optional[list] = None) -> int:
             min_wait=WIDE_WAIT if wide else 0.0,
             # This root reads a person's verdict (run_and_record).
             verdict_aware=True,
-            defer_aware=bool(args.defer_aware),
+            # Defer is on by default (claunch-tp3ih.1): the header bar's Defer
+            # button shows for this run unless the caller said --no-defer.
+            defer_aware=not args.no_defer,
             **borrow,
         )
     except test_window.RemoteResult as exc:
@@ -5819,7 +5833,9 @@ def main(argv: Optional[list] = None) -> int:
         # A person deferred this run while it waited (claunch-az237.8.3): the
         # same command, as this root's runner, takes the run's place in the
         # queue, runs the tests and files the receipt; this root exits 75.
-        if not args.defer_aware or test_window.is_runner():
+        # ``--no-defer`` asked for no runner at all, and a runner must not start
+        # another one for the same command (it runs the same argv).
+        if args.no_defer or test_window.is_runner():
             print(f"cannot run selected tests: {exc}", file=sys.stderr)
             return CANNOT_TELL
         runner = [sys.executable, str(Path(__file__).resolve()),
@@ -5848,10 +5864,13 @@ def main(argv: Optional[list] = None) -> int:
         print(f"cannot run selected tests: {exc}", file=sys.stderr)
         return CANNOT_TELL
 
-    if args.defer_aware and grant.source == "daemon" and not test_window.is_runner():
-        # A deferrable run (claunch-az237.8.1): the same command runs the
-        # tests as this root's runner and takes this grant; this process only
-        # waits, and exits 75 if a person defers the run.
+    if not args.no_defer and grant.source == "daemon" \
+            and not test_window.is_runner():
+        # A deferrable run (claunch-az237.8.1), now the default (claunch-tp3ih.1):
+        # the same command runs the tests as this root's runner and takes this
+        # grant; this process only waits, and exits 75 if a person defers the run.
+        # Only a daemon grant: CI and ``CLAUNCH_WINDOW=off`` runs keep them in
+        # this process, and a runner never starts another runner.
         runner = [sys.executable, str(Path(__file__).resolve()),
                   *(sys.argv[1:] if argv is None else argv)]
         try:
