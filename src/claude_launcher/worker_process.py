@@ -30,6 +30,11 @@ calls itself. ``last_change.by`` records that key.
 
 Every heartbeat round the process writes ``worker_status`` so the settings
 page and ``claunch worker config`` show the decision it made.
+
+The process's own log (``claunch.worker`` and ``claude_launcher``: a daemon's
+status and errors as they change, policy decisions as they change, lease
+starts and ends, exceptions) is kept by ``worker_logs.WorkerLog`` and sent to
+each approved daemon after its heartbeat (claunch-i5bqz.26).
 """
 
 from __future__ import annotations
@@ -47,6 +52,7 @@ from typing import Any, Callable, Dict, List, Optional
 from . import __version__
 from . import worker_config as wc
 from . import worker_lease as wl
+from . import worker_logs
 from . import worker_measure as wm
 from . import worker_policy as wp
 from . import worker_status as ws
@@ -165,6 +171,7 @@ class WorkerProcess:
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
         self.started_at = time.time()
+        self.logbook = worker_logs.WorkerLog()
 
     # ---- settings ------------------------------------------------------- #
 
@@ -205,6 +212,7 @@ class WorkerProcess:
                 if conn.task:
                     conn.task.cancel()
                 self._stop_leases(conn, "the daemon was removed from the worker's settings")
+                self.logbook.forget(key)
         for key, entry in wanted.items():
             conn = self.conns.get(key)
             if conn is not None:
@@ -278,7 +286,11 @@ class WorkerProcess:
     async def decide(self) -> wp.Decision:
         self.reload()
         reading = await self.reading()
+        before = self.decision
         self.decision = wp.evaluate(self.policy(), reading, active_workers=self.used())
+        d = self.decision
+        if before is None or (before.accept, before.code) != (d.accept, d.code):
+            log.info("policy: %s", "takes work" if d.accept else f"takes no work ({d.code}): {d.reason}")
         return self.decision
 
     def policy_state(self) -> dict:
@@ -437,6 +449,8 @@ class WorkerProcess:
     async def _connection(self, conn: Connection) -> None:
         """Enroll, then heartbeat every interval until the process stops."""
         while not self._stop.is_set():
+            before = (conn.status, conn.error)
+            logged = False
             try:
                 if conn.status in ("rejected", "revoked"):
                     return
@@ -445,6 +459,8 @@ class WorkerProcess:
                 if conn.status == "approved":
                     await self._heartbeat(conn)
                     self._wake.set()
+                    self.logbook.secrets([conn.token or "", conn.entry.get("enroll_secret") or ""])
+                    await self.logbook.upload(conn.key, lambda path, body: self._call(conn, path, body))
             except wt.Unreachable as exc:
                 conn.error = str(exc)
                 if conn.last_ok is not None and self._clock() - conn.last_ok > self.disconnect_after:
@@ -453,13 +469,27 @@ class WorkerProcess:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 -- keep the connection alive
-                log.warning("daemon %s: %s", conn.key, exc)
+                log.warning("daemon %s: %s", conn.key, exc, exc_info=True)
                 conn.error = str(exc)
+                logged = True
+            self._log_change(conn, before, logged)
             self.write_status()
             try:
                 await asyncio.wait_for(self._stop.wait(), conn.interval)
             except asyncio.TimeoutError:
                 pass
+
+    @staticmethod
+    def _log_change(conn: Connection, before: tuple, logged: bool) -> None:
+        """A daemon's status or error, in the worker log when it changes
+        (not every heartbeat: an unreachable daemon would fill it)."""
+        status, error = before
+        if conn.status != status:
+            log.info("daemon %s: %s -> %s", conn.key, status, conn.status)
+        if conn.error and conn.error != error and not logged:
+            log.warning("daemon %s: %s", conn.key, conn.error)
+        elif error and not conn.error:
+            log.info("daemon %s: answering again", conn.key)
 
     # ---- leases --------------------------------------------------------- #
 
@@ -537,9 +567,12 @@ class WorkerProcess:
         run = self._lease_factory(lease, post=post,
                                   workspace=(self.cfg.get("workspaces") or {}).get(job.get("workspace")),
                                   width=width, platform=self._platform_doc(),
-                                  uv_system_certs=bool(self.cfg.get("uv_system_certs")))
+                                  uv_system_certs=bool(self.cfg.get("uv_system_certs")),
+                                  secrets=[c.token for c in self.conns.values() if c.token])
         entry = Running(conn, run, width)
         lid = str(lease["lease_id"])
+        log.info("lease %s: %s job %s of %s from %s", lid, kind, job.get("job_id"),
+                 job.get("workspace"), conn.key)
         self.running[lid] = entry
         entry.task = asyncio.ensure_future(self._drive(lid, entry))
         self.write_status()
@@ -614,6 +647,16 @@ class WorkerProcess:
     # ---- lifecycle ------------------------------------------------------ #
 
     async def run(self) -> None:
+        loggers = [logging.getLogger("claunch.worker"), logging.getLogger("claude_launcher")]
+        for logger in loggers:
+            logger.addHandler(self.logbook)
+        try:
+            await self._run()
+        finally:
+            for logger in loggers:
+                logger.removeHandler(self.logbook)
+
+    async def _run(self) -> None:
         self.reload(force=True)
         for conn in self.conns.values():
             if conn.task is None:

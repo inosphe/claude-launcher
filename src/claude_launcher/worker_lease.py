@@ -16,6 +16,11 @@ workspace:
 and the checkout is removed whatever happened. The run pieces are the
 borrower's (``test_exec``).
 
+Each phase's output -- the commands run, what they print, how they ended --
+goes to the daemon while the run goes on (``worker_logs.LeaseLog``, every
+``worker_logs.FLUSH_EVERY`` seconds, and what is left before the result or
+the release), masked first (claunch-i5bqz.26).
+
 What goes back:
 
 * a lease this worker cannot take on -- the workspace is not set up here, the
@@ -42,9 +47,9 @@ import shutil
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional
 
-from . import config, pytest_basetemp, test_exec, test_window
+from . import config, log_redact, pytest_basetemp, test_exec, test_window, worker_logs
 
 log = logging.getLogger(__name__)
 
@@ -150,7 +155,8 @@ class LeaseRun:
     def __init__(self, lease: dict, *, post: Callable[[str, dict], Awaitable[tuple]],
                  workspace: Optional[dict], width: int, platform: dict,
                  root: Optional[Path] = None, kill=test_exec.kill_tree,
-                 result_deadline: float = 60.0, uv_system_certs: bool = False) -> None:
+                 result_deadline: float = 60.0, uv_system_certs: bool = False,
+                 secrets: Iterable[str] = (), flush_every: float = worker_logs.FLUSH_EVERY) -> None:
         self.lease = lease
         self.lease_id = str(lease["lease_id"])
         self.job = dict(lease.get("job") or {})
@@ -167,6 +173,9 @@ class LeaseRun:
         self._kill = kill
         self._result_deadline = result_deadline
         self.state: dict = {}
+        self.log = worker_logs.LeaseLog(
+            log_redact.Redactor([*log_redact.secret_env_values(), *secrets]))
+        self._flush_every = flush_every
 
     # ---- the process tree, for the usage meter ------------------------- #
 
@@ -229,6 +238,37 @@ class LeaseRun:
                 return last
             await asyncio.sleep(2.0)
 
+    # ---- the log ---------------------------------------------------------- #
+
+    async def _pump(self) -> None:
+        """Upload the phase output every ``flush_every`` seconds."""
+        while await self.log.upload(self._post, self.lease_id):
+            await asyncio.sleep(self._flush_every)
+
+    async def _flush_log(self, pump: asyncio.Task) -> None:
+        """What is left of the output, before the result or the release
+        ends the lease (the daemon takes pieces after, but a reader polling
+        the finished lease should find it whole)."""
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+        with contextlib.suppress(Exception):
+            await self.log.drain(self._post, self.lease_id, time.monotonic() + 10.0)
+
+    async def _run_logged(self, phase: str, argv: List[str], **kwargs):
+        """``test_exec._run_proc`` with the command, its output and its end
+        in the phase's log."""
+        self.log.line(phase, "$ " + " ".join(str(a) for a in argv))
+        started = time.monotonic()
+        try:
+            code, out = await test_exec._run_proc(
+                argv, state=self.state, kill=self._kill,
+                on_output=lambda text: self.log.output(phase, text), **kwargs)
+        except test_exec.RunTimeout:
+            self.log.line(phase, f"[killed: no end after {time.monotonic() - started:.1f}s]")
+            raise
+        self.log.line(phase, f"[exit {code} after {time.monotonic() - started:.1f}s]")
+        return code, out
+
     # ---- the run ---------------------------------------------------------- #
 
     async def run(self) -> str:
@@ -237,32 +277,44 @@ class LeaseRun:
         ``cancelled``."""
         workdir = self._root / self.lease_id
         clock = time.monotonic()
+        pump = asyncio.ensure_future(self._pump())
         try:
             try:
                 body = await self._execute(workdir, clock)
             except Release as exc:
                 self.outcome = "released"
                 self.note = str(exc)
+                self.log.line(self.phase, f"[released: {exc}]")
+                await self._flush_log(pump)
                 await self._release(str(exc))
                 return f"released: {exc}"
             except Refuse as exc:
+                self.log.line(self.phase, f"[refused: {exc}]")
                 body = self._result("error", None, f"{exc}\n", clock)
             except test_exec.RunTimeout as exc:
+                self.log.line(self.phase, f"[timeout: {exc}]")
                 body = self._result("timeout", None, f"{exc}\n", clock)
             except asyncio.CancelledError:
                 self.outcome = "cancelled"
                 raise
             except Exception as exc:  # noqa: BLE001 -- any failure is an error result
                 log.warning("lease %s failed: %s", self.lease_id, exc)
+                self.log.line(self.phase, f"[error: {exc}]")
                 body = self._result("error", None, f"{exc}\n", clock)
             self.outcome = body["outcome"]
             self.phase = "reporting"
             with contextlib.suppress(asyncio.CancelledError):
                 await self._progress("reporting")
+            self.log.line("reporting", f"[outcome {body['outcome']}, exit {body['exit_code']}, "
+                                       f"{body['duration']}s]")
+            await self._flush_log(pump)
             verdict = await self._send_result(body)
             self.note = verdict
             return verdict
         finally:
+            if not pump.done():
+                pump.cancel()
+                await asyncio.gather(pump, return_exceptions=True)
             proc = self.state.get("proc")
             if proc is not None and proc.returncode is None:
                 self._kill(proc)
@@ -318,18 +370,25 @@ class LeaseRun:
 
         await self._progress("fetching", commit[:12])
         remote = ws.get("remote") or "origin"
+        said: List[str] = []  # said in the thread, written here (the log is the loop's)
         try:
-            await asyncio.to_thread(test_exec.fetch_commit, repo, remote, commit, job.get("ref"))
+            await asyncio.to_thread(test_exec.fetch_commit, repo, remote, commit, job.get("ref"),
+                                    said.append)
         except RuntimeError as exc:
             raise Release(f"commit not available: {exc}") from None
+        finally:
+            for line in said:
+                self.log.line("fetching", line)
 
         await self._progress("checkout")
         workdir.mkdir(parents=True, exist_ok=True)
         checkout = workdir / "checkout"
         self.state["repo"] = repo
+        self.log.line("checkout", f"$ git -C {repo} worktree add --detach {checkout} {commit}")
         await asyncio.to_thread(test_exec.add_detached, repo, checkout, commit)
         tree = await asyncio.to_thread(test_exec.tree_of, checkout)
         self.state["tree"] = tree
+        self.log.line("checkout", f"tree {tree}, lease {expected}")
         if tree != expected:
             raise Release(f"tree mismatch: checkout {tree[:12]}, lease {expected[:12]}")
         info = {"pytest_args": args, "rel_cwd": ""}
@@ -346,8 +405,8 @@ class LeaseRun:
             # Only the setup command: a test run must not depend on the proxy's CA.
             # A value the worker's own environment already holds stays.
             env.setdefault("UV_SYSTEM_CERTS", "1")
-        code, out = await test_exec._run_proc(command, cwd=checkout, env=env, state=self.state,
-                                              timeout=test_exec.SETUP_TIMEOUT, kill=self._kill)
+        code, out = await self._run_logged("setup", command, cwd=checkout, env=env,
+                                           timeout=test_exec.SETUP_TIMEOUT)
         if code != 0:
             raise Refuse(f"{' '.join(command)} exit {code}: {out[-400:]}")
         python = Path(ws["python"]) if ws.get("python") else self.python_of(checkout)
@@ -368,8 +427,8 @@ class LeaseRun:
             argv.append("@" + str(write_argsfile(workdir / "args.txt", files)))
         argv += [f"--basetemp={basetemp}", f"--junit-xml={junit}", "-o", "junit_family=xunit1"]
         timeout = job.get("timeout")
-        code, output = await test_exec._run_proc(
-            argv, cwd=checkout, state=self.state, kill=self._kill,
+        code, output = await self._run_logged(
+            "testing", argv, cwd=checkout,
             timeout=float(timeout) if timeout else None,
             env=test_exec.suite_env(home, grant_id=f"pool-{self.lease_id}",
                                     cls=window_class(self.kind), width=self.width,
