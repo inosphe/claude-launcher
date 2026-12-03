@@ -6039,12 +6039,15 @@ def _then_script(tmp_path, exit_code, monkeypatch):
     The gate accepts only ``preview_land.py --finish-preview <spec>`` next to it, so the
     test points that name at a recording script."""
     out = tmp_path / "then.out"
-    script = tmp_path / "preview_land.py"
+    # The gate and the step sit in different checkouts, as they do when
+    # preview_land.py measures a scratch worktree from the checkout it started in.
+    script = tmp_path / "checkout" / "tools" / "preview_land.py"
+    script.parent.mkdir(parents=True)
     script.write_text(
         "import sys\n"
         f"open({str(out)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
         f"raise SystemExit({exit_code})\n", encoding="utf-8")
-    monkeypatch.setattr(changed_tests, "__file__", str(tmp_path / "changed_tests.py"))
+    monkeypatch.setattr(changed_tests, "__file__", str(tmp_path / "scratch" / "tools" / "changed_tests.py"))
     return json.dumps([sys.executable, str(script), "--finish-preview", "spec"]), out
 
 
@@ -6088,10 +6091,11 @@ def test_a_root_that_only_waited_on_its_runner_runs_no_step(repo, gate, monkeypa
     json.dumps(["echo", "hi"]),
     json.dumps([sys.executable, "/elsewhere/preview_land.py", "--finish-preview", "{}"]),
     json.dumps([sys.executable, str(SCRIPT.with_name("preview_land.py")), "--branch", "x"]),
+    json.dumps([sys.executable, str(SCRIPT.with_name("merge_ready.py")), "--finish-preview", "{}"]),
 ])
 def test_the_step_is_one_command_and_nothing_else(repo, gate, then):
     """``--then-json`` is not a way to run a command from this gate: only
-    ``preview_land.py --finish-preview <spec>`` beside it is accepted, and a
+    a checkout's ``tools/preview_land.py --finish-preview <spec>`` is accepted, and a
     refusal comes before anything is measured."""
     _write(repo, "src/pkg/mesh.py", "x = 2\n")
     assert gate("--then-json", then) == changed_tests.CANNOT_TELL

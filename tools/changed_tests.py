@@ -6136,12 +6136,17 @@ _HANDED_TO_RUNNER: list = []
 
 def _then_allowed(then) -> bool:
     """``--then-json`` is not a way to run a command from this gate: it names one
-    step, ``preview_land.py --finish-preview <spec>`` next to this file, and
-    nothing else is accepted (claunch-az237.8.4)."""
+    step, a checkout's ``tools/preview_land.py --finish-preview <spec>``, and
+    nothing else is accepted (claunch-az237.8.4). The script is not required to
+    sit beside this file: preview_land.py runs this gate from the scratch
+    worktree it measures, and names its own file, from the checkout it was
+    started in."""
     if not (isinstance(then, list) and len(then) == 4
             and all(isinstance(w, str) for w in then)):
         return False
-    return (Path(then[1]).resolve() == Path(__file__).resolve().with_name("preview_land.py")
+    script = Path(then[1])
+    return (script.is_absolute() and script.name == "preview_land.py"
+            and script.parent.name == "tools" and script.is_file()
             and then[2] == "--finish-preview")
 
 

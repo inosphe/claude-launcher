@@ -541,7 +541,7 @@ def _conclude(repo: str, wt: str, name: str, tip: str, base_tip: str, base_name:
         return OK
     moved = [what for what, now, was in (
         (name, _rev(repo, name), tip), (base_name, _rev(repo, base_name), base_tip))
-        if what != "worktree" and now != was]
+        if now != was]
     if moved:
         print(f"preview not written: {' and '.join(moved)} moved since the measurement "
               f"started ({name} {tip[:12]}, {base_name} {base_tip[:12]}); no preview ref left")

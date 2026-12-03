@@ -831,6 +831,26 @@ def test_stale_worktrees_are_removed_by_the_next_preview(repo, tmp_path):
     assert len(worktrees(repo)) == 2
 
 
+def test_the_gate_in_the_measured_worktree_accepts_the_step_preview_land_names(
+    repo, tmp_path, monkeypatch
+):
+    """The step is named from the checkout preview_land.py runs in, while the gate
+    that gets it is the scratch worktree's ``tools/changed_tests.py``: two files in
+    two directories. A check that compared them by path refused every real
+    measurement (the reviewer's finding on d57d84a2e); this runs the argv
+    ``_preview_one`` builds through the gate's own check, with no mock of it."""
+    pl = _preview_land()
+    seen = []
+    monkeypatch.setattr(pl, "_measure", lambda *a, then=None, **k: seen.append(then) or 0)
+    _one(pl, repo, tmp_path / "scratch")
+    (then,) = seen
+    ct = pl._load_merge_ready()._load_changed_tests()
+    scratch_gate = tmp_path / "scratch" / "wt" / "tools" / "changed_tests.py"
+    monkeypatch.setattr(ct, "__file__", str(scratch_gate))
+    assert Path(then[1]).parent != scratch_gate.parent
+    assert ct._then_allowed(then)
+
+
 def test_the_finish_command_line_writes_the_ref_a_runner_would(repo, tmp_path, monkeypatch):
     """The real command line ``--then-json`` names, run as a subprocess the way the gate runs it."""
     pl = _preview_land()
