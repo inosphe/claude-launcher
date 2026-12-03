@@ -13,6 +13,9 @@
      stale     -- a read that left before the write and answers after it
                   with the state from before does not put the head back
                   (s7496's review, th-931fae m-45166657).
+     overlap   -- a poll tick that starts before the last one's read
+                  answered does not drop that answer: only a write does
+                  (s7496-c's review, th-b9635a m-ebb231f2).
      settled   -- once the reread answers, the pane shows what it says.
 */
 const assert = require("assert/strict");
@@ -255,6 +258,32 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   await settle();
   assert.equal(toggle().textContent, "✕", "settled: open, as the daemon holds it");
   assert.equal(thread.status, "open");
+
+  /* ---- overlap: a poll tick that starts while the last one's read is out ---- */
+  // The poll does not wait for its answer (setInterval). When the list and
+  // the conversation read together take longer than a tick, the next tick
+  // starts first; the earlier tick's messages must still be kept -- only a
+  // write makes a read stale (s7496-c's review, th-b9635a m-ebb231f2).
+  messages.push({seq: 3, id: "m-3", thread: "th-a", body: "third", author: "agent", at: "2026-12-03T10:02:00+00:00"});
+  thread.last_seq = 3;
+  touch();
+  holdIf = (u) => /^\/api\/threads\/th-a\?/.test(u);
+  timers[timers.length - 1]();
+  await settle();
+  assert.equal(held.length, 1, "the first tick's conversation read is out");
+  timers[timers.length - 1]();
+  await settle();
+  assert.equal(held.length, 2, "the next tick started before the first answered");
+  release(1);               // the first tick's answer arrives late
+  await settle();
+  host.querySelector(".th-fold").fire("click");
+  host.querySelector(".th-fold").fire("click");
+  const bodies = () => host.querySelectorAll(".th-msg-body").map((b) => b.textContent);
+  assert.ok(bodies().includes("third"), "a late poll answer is kept when no write came between");
+  holdIf = () => false;
+  release();
+  await settle();
+  assert.equal(bodies().filter((b) => b === "third").length, 1, "settled: the message shows once");
 
   pane.unmount();
   console.log("threadswrite_check: ok");

@@ -115,7 +115,7 @@ function ThreadsPaneModule(deps) {
      attachments, forks -- is hidden (.th-remote) and refused here. */
   let remote = null;
   const REMOTE_REFUSED = "다른 데몬의 쓰레드에서는 읽기와 답글만 할 수 있습니다";
-  let timer = null, seq = 0, list = null, error = "";
+  let timer = null, seq = 0, wrote = 0, list = null, error = "";
   let current = "";          // the selected thread id
   // A thread a link asked for by id (focus, claunch-5cijd.21) until the next
   // list read says whether the session has it; `missing` is one it did not
@@ -1010,6 +1010,7 @@ function ThreadsPaneModule(deps) {
      copy on screen arrives in one round trip (claunch-az31y). */
   async function load(retried, urgent = false) {
     const mine = ++seq;
+    const era = wrote;
     const want = name;
     try {
       // A thread with nothing on screen yet is read beside the list rather
@@ -1056,7 +1057,7 @@ function ThreadsPaneModule(deps) {
       asked = "";
       if (!missing) current = pick(all, current);
       remember(current);
-      await loadThread(early, urgent, mine);
+      await loadThread(early, urgent, era);
     } catch (e) {
       if (mine !== seq || want !== name) return;
       if (e && e.message && !/fetch/i.test(e.message)) error = e.message;
@@ -1100,12 +1101,15 @@ function ThreadsPaneModule(deps) {
     saveConvo(entry.id, entry);
   }
 
-  /* `mine`: the load this read belongs to. A newer load -- the one a write
-     starts at once (act) among them -- makes its answer stale: it is not
-     kept, so the next redraw cannot show the thread as it was. */
-  async function loadThread(early = null, urgent = false, mine = seq) {
+  /* `era`: the count of writes answered (`wrote`) when this read's load
+     began. A write answered since makes the answer stale: it describes the
+     thread as it was, so it is not kept and the next redraw cannot show it.
+     A newer poll tick does not: the poll does not wait for its answers, and
+     dropping on every tick would keep a slow pane from ever showing new
+     messages (th-b9635a m-ebb231f2). */
+  async function loadThread(early = null, urgent = false, era = wrote) {
     const tid = current;
-    const stale = () => tid !== current || mine !== seq;
+    const stale = () => tid !== current || era !== wrote;
     if (!tid) { convo = null; return; }
     const have = convo && convo.id === tid ? convo : null;
     const after = lastSeq(have);
@@ -1199,6 +1203,7 @@ function ThreadsPaneModule(deps) {
     } catch (e) {
       notice = (e && e.message) || String(e);
     }
+    wrote += 1;
     if (res && res.thread) adopt(res.thread);
     await load(false, true);
     if (onChange) onChange();
@@ -1206,10 +1211,11 @@ function ThreadsPaneModule(deps) {
 
   /* What a write's answer says about the thread, drawn before any read
      confirms it. Only the fields a write moves; the reread that follows
-     replaces the whole row. act() starts that reread at once, and its new
-     `seq` drops every read sent before the write (load, loadThread): such
-     an answer describes the thread as it was, and keeping it would put the
-     head back at the next redraw (th-931fae m-45166657). */
+     replaces the whole row. act() starts that reread at once, and counts
+     the write (`wrote`) first, which drops every conversation read sent
+     before the write answered (loadThread): such an answer describes the
+     thread as it was, and keeping it would put the head back at the next
+     redraw (th-931fae m-45166657). */
   const ADOPTED = ["status", "muted", "title", "guests", "updated_at"];
   function adopt(t) {
     const patch = (row) => { for (const k of ADOPTED) if (k in t) row[k] = t[k]; };
