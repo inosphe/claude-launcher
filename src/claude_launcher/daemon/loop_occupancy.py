@@ -260,8 +260,13 @@ class LoopOccupancy:
         clock: Callable[[], float] = time.monotonic,
         poke: Optional[Callable[[], None]] = None,
         cpu_reader: Callable[[], Optional[float]] = read_loop_cpu,
+        executor_window: Optional[Callable[[], Optional[dict]]] = None,
     ) -> None:
         self.interval = interval
+        #: The thread pools' rows for the same window (claunch-t7d3w,
+        #: ``executor_meter.take_windows``), logged under the loop rows so the
+        #: loop's and the pools' time of one window read in one place.
+        self._executor_window = executor_window
         self.report_interval = report_interval
         self.enabled = enabled
         self._clock = clock
@@ -464,6 +469,12 @@ class LoopOccupancy:
                 n * scale, 100.0 * n / total, cat))
         if unmeasured > 0.05:
             lines.append("  %.2fs (unmeasured: window - covered)  unmeasured" % unmeasured)
+        if self._executor_window is not None:
+            from . import executor_meter
+
+            windows = self._executor_window()
+            entry["executor"] = windows
+            lines.extend(executor_meter.window_lines(windows))
         log.info("\n".join(lines))
         self._last_report = entry
         self._counts.clear()
