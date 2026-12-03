@@ -140,6 +140,20 @@ def _tip_tree(tip: str, cwd: str) -> Optional[str]:
     return out.stdout.strip() or None
 
 
+def _preview_ref_tree(branch: str, cwd: str) -> str:
+    """The landing tree the branch's preview ref stands for, or ``""``.
+
+    A deferred preview's done file is the runner's (``window-defer/<grant>.done``),
+    which has no launch log beside it, and a green preview that wrote its ref
+    prints no ``landing tree:`` line. The ref ``preview_land.py`` leaves names
+    the tree it measured; the verdict still compares the receipt's base with the
+    target the row recorded, so a ref left by an older measurement reads stale.
+    """
+    if not branch:
+        return ""
+    return _tip_tree(f"refs/claunch/preview/{branch}", cwd) or ""
+
+
 def _count(value: Any) -> Optional[int]:
     return value if isinstance(value, int) else None
 
@@ -223,7 +237,9 @@ def judge(*, branch: str, done: str, receipt: str, tip: str, cwd: str,
     # landing tree it measured; a targeted run measured the tip tree.
     if not receipt_path and done_path:
         if measure == "preview":
-            receipt_path = _find_receipt(cwd, _landing_tree(_log_for(done_path)))
+            tree = (_landing_tree(_log_for(done_path))
+                    or _preview_ref_tree(branch, cwd))
+            receipt_path = _find_receipt(cwd, tree)
         elif measure in ("", "targeted"):
             receipt_path = _find_receipt(cwd, _tip_tree(_text(tip), cwd) or "")
         if receipt_path:
