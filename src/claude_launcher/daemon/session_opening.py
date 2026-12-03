@@ -23,9 +23,14 @@ opening task -- and every reader says ``recomposed`` rather than presenting a
 reconstruction as the original.
 
 Nothing here changes the session definition (``SessionDef.task`` and
-``prompt_packs`` stay records of their own), and nothing is replayed
-automatically: an automatic re-send would duplicate an opening that did land,
-and only a person can see that it did.
+``prompt_packs`` stay records of their own). An automatic re-send would
+duplicate an opening that did land, so the record says whether it did: an
+opening that had to be typed in is marked *owed* when the typing starts
+(:func:`mark_owed`) and cleared once a delivery is confirmed
+(:func:`mark_landed`). A record that is still owed when the session comes
+back up (a pause before the opening landed, claunch-5e0uv) is handed over
+then, once (``onboard.deliver_owed_opening``). A record written before the
+mark existed is never owed.
 """
 
 from __future__ import annotations
@@ -110,8 +115,7 @@ def record(name: str, text: str, *, images: int = 0,
     return True
 
 
-def read(name: str) -> Optional[dict]:
-    """The recorded opening for ``name``, or None when there is none."""
+def _read_raw(name: str) -> Optional[dict]:
     path = _path(name)
     try:
         if os.stat(path).st_size > MAX_BYTES:
@@ -120,6 +124,62 @@ def read(name: str) -> Optional[dict]:
     except (OSError, ValueError):
         return None
     if not isinstance(raw, dict) or not isinstance(raw.get("text"), str):
+        return None
+    return raw
+
+
+def _set_owed(name: str, owed: bool) -> bool:
+    """Write the owed mark on ``name``'s record. False when there is no
+    record to mark, or it already says so."""
+    with _lock:
+        raw = _read_raw(name)
+        if raw is None or bool(raw.get("owed")) == owed:
+            return False
+        if owed:
+            raw["owed"] = True
+        else:
+            raw.pop("owed", None)
+            raw["landed_at"] = _now()
+        path = _path(name)
+        with atomic.scratch(path) as tmp:
+            tmp.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+            atomic.replace(tmp, path)
+    return True
+
+
+def mark_owed(name: str) -> bool:
+    """Mark ``name``'s recorded opening as not yet handed over: it is being
+    typed in and no delivery is confirmed. A failure to write is logged, not
+    raised -- the opening still goes in, only a later resume cannot tell."""
+    try:
+        return _set_owed(name, True)
+    except OSError:
+        log.warning("could not mark the opening of %r owed", name, exc_info=True)
+        return False
+
+
+def mark_landed(name: str) -> bool:
+    """Clear the owed mark: a delivery of ``name``'s opening was confirmed."""
+    try:
+        return _set_owed(name, False)
+    except OSError:
+        log.warning("could not mark the opening of %r landed", name, exc_info=True)
+        return False
+
+
+def owed(name: str) -> Optional[dict]:
+    """``name``'s recorded opening (as :func:`read`) while it is marked owed,
+    else None."""
+    raw = _read_raw(name)
+    if raw is None or not raw.get("owed"):
+        return None
+    return read(name)
+
+
+def read(name: str) -> Optional[dict]:
+    """The recorded opening for ``name``, or None when there is none."""
+    raw = _read_raw(name)
+    if raw is None:
         return None
     text = raw["text"]
     if not text.strip():

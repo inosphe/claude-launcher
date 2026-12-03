@@ -888,7 +888,11 @@ async def _deliver_after_hold(session, text, **kwargs) -> bool:
     except Exception:
         log.exception("message wake of %r failed", session.sdef.name)
         return False
-    if current.exited:
+    if current is session or current.exited:
+        # Not woken: a pinned hold answers with the held record itself
+        # (manager.wake_async), and before its exit is processed that record
+        # is not exited -- delivering to it again came straight back here
+        # until the stack ran out (claunch-5e0uv).
         return False
     return await current.deliver(text, **kwargs)
 

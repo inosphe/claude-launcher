@@ -1201,6 +1201,12 @@ def build_app(
         _mesh_audience, manager, board
     )
     manager.exit_hooks.append(board.session_exited)
+    # A session resumed before its opening landed gets it then
+    # (claunch-5e0uv); a manager stand-in without the hook list has no
+    # respawn to hook.
+    respawn_hooks = getattr(manager, "respawn_hooks", None)
+    if respawn_hooks is not None:
+        respawn_hooks.append(onboard.deliver_owed_opening)
     # The cflow v2 gates that wait on a person, recorded on disk as they open
     # and close (claunch-6vq2m.1). The rail reads compare against it; an
     # archived or removed session's gates close with the record.
@@ -18276,10 +18282,11 @@ async def _onboard_background_steps(request, session, body: dict, ob: _Onboardin
         _tell_create_failure(request, session, parent=parent, reason=failure)
         timer.log("background-failed")
         return
-    killed = (getattr(session, "kill_requested", False)
-              and not (getattr(session, "paused_at", None)
-                       or getattr(session, "held_at", None)))
-    if session.exited or killed or manager._sessions.get(name) is not session:
+    resumable = bool(getattr(session, "paused_at", None)
+                     or getattr(session, "held_at", None))
+    killed = getattr(session, "kill_requested", False) and not resumable
+    ended = session.exited and not resumable
+    if ended or killed or manager._sessions.get(name) is not session:
         # Ended while it was arranged -- a kill from the rail or the parent
         # in the seconds after the answer. What was arranged after that (a
         # join, a run) belongs to nobody and is undone. A kill asked for
@@ -18288,7 +18295,9 @@ async def _onboard_background_steps(request, session, body: dict, ob: _Onboardin
         # the kill that was asked for counts here, not only an exit already
         # seen. A pause or hold does not: the session resumes as a member.
         # Both go through Session.kill and set kill_requested too, so their
-        # markers are what tells them apart.
+        # markers are what tells them apart -- and an exit already processed
+        # for one is not an ending either: it goes on to the opening, which
+        # is marked owed and given on resume (claunch-5e0uv).
         session_mod.release_opening(session)
         await _onboard_undo(request, ob, name=name, cwd=cwd)
         log.info("session %r ended while its create was arranging; undone", name)
@@ -24146,6 +24155,10 @@ async def h_session_opening(request: web.Request) -> web.Response:
             session.deliver(found["text"], force=True),
             timeout=OPENING_DELIVER_TIMEOUT,
         )
+        if delivered and found["source"] == session_opening.RECORDED:
+            # The person's hand-over counts: a later resume must not type it
+            # a second time (onboard.deliver_owed_opening).
+            await asyncio.to_thread(session_opening.mark_landed, name)
     except asyncio.TimeoutError:
         # `deliver` can be cancelled mid-paste, so this says what was NOT
         # confirmed rather than what was not written: the caller may have to

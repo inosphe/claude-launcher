@@ -29,6 +29,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from claude_launcher import lineage, profile, store
 from claude_launcher.daemon import api, onboard
 from claude_launcher.daemon import session as session_mod
+from claude_launcher.daemon import session_opening
 from claude_launcher.daemon import beads as beads_mod
 from claude_launcher.daemon.api import build_app, settle_creates
 from claude_launcher.daemon.harness import SessionDef
@@ -592,6 +593,129 @@ def test_a_pause_before_the_program_is_up_pauses_it_once_it_is(
         ended = await _until_exited(mgr, "x12")
         assert ended.exited, "the program the pause was owed to is still running"
         assert ended.paused_at and not ended.failed_at
+
+    _serving(scenario, tmp_path)
+
+
+async def _resumed(mgr, name):
+    """Resume a paused record the way the rail's resume does."""
+    return await asyncio.wait_for(mgr.respawn_async(name), 30)
+
+
+def test_a_pause_before_the_program_is_up_gets_the_opening_on_resume(
+        home, tmp_path, monkeypatch):
+    """claunch-5e0uv. The pause is owed to the program and lands as soon as
+    it is up (claunch-aatjh), so the opening -- typed in after the program is
+    up -- never reaches it. The record keeps the opening owed, and the resume
+    types it into the new program, once."""
+    async def scenario(client, app, mgr, mm):
+        gate = _held_launch(mgr, monkeypatch)
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x15", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "task": "opening of x15",
+        })
+        assert resp.status == 201, await resp.text()
+        mgr.pause("x15", force=True)
+        gate.set()
+        await settle_creates(app)
+        ended = await _until_exited(mgr, "x15")
+        assert ended.exited and ended.paused_at
+        assert session_opening.owed("x15") is not None
+        back = await _resumed(mgr, "x15")
+        screen = await _screen(back, "echo:opening of x15")
+        assert screen, "the resumed session never got its opening"
+        for _ in range(100):
+            if session_opening.owed("x15") is None:
+                break
+            await asyncio.sleep(0.05)
+        assert session_opening.owed("x15") is None
+
+    _serving(scenario, tmp_path)
+
+
+def test_a_pause_before_the_opening_lands_gets_it_on_resume(
+        home, tmp_path, held_arrange):
+    """The other window: the program is up and the opening is still being
+    composed when the pause lands. The loop that types the opening stops at
+    the ending; the resume hands it over."""
+    async def scenario(client, app, mgr, mm):
+        entered, release = held_arrange()
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x16", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "task": "opening of x16",
+        })
+        assert resp.status == 201, await resp.text()
+        await asyncio.wait_for(entered.wait(), 10)
+        session = mgr.get("x16")
+        for _ in range(100):
+            if session.pty is not None:
+                break
+            await asyncio.sleep(0.05)
+        mgr.pause("x16", force=True)
+        release.set()
+        await settle_creates(app)
+        ended = await _until_exited(mgr, "x16")
+        assert ended.paused_at
+        assert session_opening.owed("x16") is not None
+        back = await _resumed(mgr, "x16")
+        assert await _screen(back, "echo:opening of x16"), \
+            "the resumed session never got its opening"
+
+    _serving(scenario, tmp_path)
+
+
+def test_an_opening_that_landed_is_not_typed_again_on_resume(
+        home, tmp_path, monkeypatch):
+    async def scenario(client, app, mgr, mm):
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x17", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "task": "opening of x17",
+        })
+        assert resp.status == 201, await resp.text()
+        await settle_creates(app)
+        session = mgr.get("x17")
+        assert await _screen(session, "echo:opening of x17")
+        for _ in range(100):
+            if session_opening.owed("x17") is None:
+                break
+            await asyncio.sleep(0.05)
+        assert session_opening.owed("x17") is None
+        mgr.pause("x17", force=True)
+        await _until_exited(mgr, "x17")
+        typed: list = []
+        monkeypatch.setattr(onboard, "open_with",
+                            lambda s, block, **kw: typed.append(block))
+        await _resumed(mgr, "x17")
+        assert typed == []
+
+    _serving(scenario, tmp_path)
+
+
+def test_a_hold_whose_opening_is_still_being_typed_gets_it_once(
+        home, tmp_path, monkeypatch):
+    """A held session's opening loop keeps going: a delivery to a hold wakes
+    the session (session._deliver_after_hold). A wake while it runs is left
+    to that loop, so the opening goes in once and not twice."""
+    async def scenario(client, app, mgr, mm):
+        gate = _held_launch(mgr, monkeypatch)
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "x18", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "task": "opening of x18",
+        })
+        assert resp.status == 201, await resp.text()
+        # pinned: the py harness would not reopen a conversation
+        mgr.hold("x18", force=True, pin=True)
+        gate.set()
+        await settle_creates(app)
+        ended = await _until_exited(mgr, "x18")
+        assert ended.held_at
+        assert onboard._typing_openings.get("x18")
+        back = await _resumed(mgr, "x18")
+        screen = await _screen(back, "echo:opening of x18")
+        assert screen, "the woken session never got its opening"
+        await asyncio.sleep(2.5)  # a second copy would be in by now
+        screen = await _screen(back, "echo:opening of x18")
+        assert screen.count("echo:opening of x18") == 1, screen
 
     _serving(scenario, tmp_path)
 
