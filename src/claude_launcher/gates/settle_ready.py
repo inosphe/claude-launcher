@@ -446,6 +446,40 @@ def _get_session(client, name: str) -> Any:
         return dict(MISSING) if _no_record(exc) else None
 
 
+#: Issues per ``beads show --include-comments`` call. One call per issue took
+#: 1.0-1.5 s on the board this was measured on, so 40-60 remaining issues
+#: reached the engine's 60 s probe limit; one call for 20 issues took 6.5 s
+#: (claunch-qau1c.2).
+COMMENTS_CHUNK = 50
+
+
+def read_comments(ids: List[str], run_json: Callable[..., Tuple[Any, str]]
+                  ) -> Dict[str, Optional[List[Dict[str, Any]]]]:
+    """Each issue's comments, None where they could not be read.
+
+    Read in chunks with ``beads show <ids> --json --include-comments``. A row
+    with no ``comments`` key and a ``comment_count`` of 0 has none; a row the
+    batch left out, or whose comments it did not carry, or a chunk whose call
+    failed, is read on its own with ``beads comments <id> --json``."""
+    out: Dict[str, Optional[List[Dict[str, Any]]]] = {}
+    for at in range(0, len(ids), COMMENTS_CHUNK):
+        chunk = ids[at:at + COMMENTS_CHUNK]
+        got, _ = run_json(["claunch", "beads", "show", *chunk, "--json", "--include-comments"])
+        for row in got if isinstance(got, list) else []:
+            ident = str(row.get("id")) if isinstance(row, dict) else ""
+            if ident not in chunk:
+                continue
+            if isinstance(row.get("comments"), list):
+                out[ident] = row["comments"]
+            elif row.get("comment_count") == 0:
+                out[ident] = []
+    for ident in ids:
+        if ident not in out:
+            got, _ = run_json(["claunch", "beads", "comments", ident, "--json"])
+            out[ident] = got if isinstance(got, list) else None
+    return out
+
+
 def gather(session: str, scope: str, cwd: str, client=None,
            run_json: Callable[..., Tuple[Any, str]] = _run_json) -> Dict[str, Any]:
     """Every source :func:`classify` reads. A source that fails is None."""
@@ -457,18 +491,15 @@ def gather(session: str, scope: str, cwd: str, client=None,
         facts["issues"] = board
     else:
         facts["issues"], facts["issues_error"] = None, f"보드를 읽지 못했다: {err or 'unexpected shape'}"
-    comments: Dict[str, Optional[List[Dict[str, Any]]]] = {}
     remaining = remaining_issues(facts["issues"] or [], session)
-    for i in remaining:
-        ident = str(i.get("id"))
-        got, _ = run_json(["claunch", "beads", "comments", ident, "--json"])
-        comments[ident] = got if isinstance(got, list) else None
+    comments = read_comments([str(i.get("id")) for i in remaining], run_json)
     # batch markers name a main issue that may not be ours to list
-    for ident, cs in list(comments.items()):
+    mains = []
+    for cs in list(comments.values()):
         _, batch = pr_refs(cs or [], session)
-        if batch and batch not in comments:
-            got, _ = run_json(["claunch", "beads", "comments", batch, "--json"])
-            comments[batch] = got if isinstance(got, list) else None
+        if batch and batch not in comments and batch not in mains:
+            mains.append(batch)
+    comments.update(read_comments(mains, run_json))
     facts["comments"] = comments
 
     state = None
