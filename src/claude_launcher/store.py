@@ -973,6 +973,13 @@ DAEMON_DEFAULTS = {
     "pool_heartbeat": 15,
     "pool_lease_timeout": 60,
     "pool_worker_timeout": 60,
+    # A lease whose worker still beats but reports no phase and no output for
+    # this long is reclaimed and its job goes back on the queue
+    # (claunch-i5bqz.23): pool_stall_timeout_testing while the worker is in its
+    # testing phase (a sweep's length; the longest local sweep of a week was
+    # 1698 s at p99), pool_stall_timeout in every other phase.
+    "pool_stall_timeout": 1800,
+    "pool_stall_timeout_testing": 7200,
     # The pool's scheduler (claunch-i5bqz.4, daemon/pool_scheduler.py,
     # docs/test-worker-pool.md section 10). pool_schedule off lends nothing
     # to the pool. A sweep or shard goes to a free worker at once; a targeted
@@ -992,6 +999,9 @@ DAEMON_DEFAULTS = {
     "pool_schedule": True,
     "pool_targeted_after": 120,
     "pool_max_attempts": 2,
+    # Seconds a baseline waits after an attempt that ended without a result
+    # before it is offered again (claunch-i5bqz.23).
+    "pool_baseline_retry_interval": 300,
     "pool_claim_timeout": 120,
     "pool_push_remote": "origin",
     "pool_push_protected": ["master", "main"],

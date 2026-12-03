@@ -416,8 +416,23 @@ async def _run_proc(argv, *, cwd, env, state: dict, timeout: Optional[float] = N
         *[str(a) for a in argv], cwd=str(cwd), env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, **kwargs)
     state["proc"] = proc
+    state["last_output"] = time.monotonic()
+    chunks: list = []
+
+    async def drain() -> None:
+        # Reading in pieces (not communicate()) stamps the time of the last
+        # output, which the worker reports so the daemon can tell a run that
+        # still prints from one that only keeps beating.
+        while True:
+            piece = await proc.stdout.read(65536)
+            if not piece:
+                break
+            chunks.append(piece)
+            state["last_output"] = time.monotonic()
+        await proc.wait()
+
     try:
-        out = await asyncio.wait_for(proc.communicate(), timeout)
+        await asyncio.wait_for(drain(), timeout)
     except asyncio.TimeoutError:
         kill(proc)
         raise RunTimeout(f"{argv[0]} did not finish in {timeout:.0f}s") from None
@@ -427,4 +442,4 @@ async def _run_proc(argv, *, cwd, env, state: dict, timeout: Optional[float] = N
     finally:
         if state.get("proc") is proc and proc.returncode is not None:
             state.pop("proc", None)
-    return proc.returncode, (out[0] or b"").decode("utf-8", errors="replace")
+    return proc.returncode, b"".join(chunks).decode("utf-8", errors="replace")

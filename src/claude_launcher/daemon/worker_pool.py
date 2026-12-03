@@ -19,7 +19,9 @@ the LAN or through a relay's ``PEER_OPEN`` bridge.
   scheduler's (claunch-i5bqz.4): :meth:`WorkerPool.offer` /
   :meth:`WorkerPool.withdraw`. A lease without a beat or a progress report for
   ``pool_lease_timeout`` seconds is reclaimed by :meth:`WorkerPool.reap` and
-  its job goes back on the queue.
+  its job goes back on the queue; so is a lease whose worker still beats but
+  has reported no phase and no output for ``pool_stall_timeout`` seconds
+  (``pool_stall_timeout_testing`` in its testing phase, claunch-i5bqz.23).
 
 The worker routes sit under ``/pool/`` -- outside ``/api/``, so the daemon's
 Bearer middleware does not apply -- and check the worker token themselves,
@@ -84,6 +86,12 @@ REASON_CODES = ("unknown_field", "out_of_range", "not_remote_editable", "remote_
 #: bridge ends on this daemon's loopback port, so the address says nothing).
 TRANSPORTS = ("lan", "relay")
 
+#: Seconds without a phase report or output before a lease is reclaimed, when
+#: the settings carry no value (a config dict that predates the keys):
+#: the testing phase runs a whole suite, the others a fetch or a setup.
+STALL_TIMEOUT = 1800.0
+STALL_TIMEOUT_TESTING = 7200.0
+
 #: The daemon settings the pool page edits (``/api/pool-setting``): setting
 #: field -> (``store.DAEMON_DEFAULTS`` key, kind, smallest value, largest value).
 #: One table, so a scheduler key (claunch-i5bqz.4) is one more row. A kind is
@@ -98,9 +106,12 @@ POOL_SETTING_KEYS = {
     "heartbeat": ("pool_heartbeat", "number", 1, 3600),
     "lease_timeout": ("pool_lease_timeout", "number", 1, 86400),
     "worker_timeout": ("pool_worker_timeout", "number", 1, 86400),
+    "stall_timeout": ("pool_stall_timeout", "number", 60, 604800),
+    "stall_timeout_testing": ("pool_stall_timeout_testing", "number", 60, 604800),
     "schedule": ("pool_schedule", "bool", None, None),
     "targeted_after": ("pool_targeted_after", "number", 0, 86400),
     "max_attempts": ("pool_max_attempts", "int", 1, 20),
+    "baseline_retry_interval": ("pool_baseline_retry_interval", "number", 1, 86400),
     "claim_timeout": ("pool_claim_timeout", "number", 1, 86400),
     "push_remote": ("pool_push_remote", "text", 1, 255),
     "push_protected": ("pool_push_protected", "list", 0, 50),
@@ -151,6 +162,8 @@ def settings(doc: Optional[dict] = None) -> dict:
         "heartbeat": _num(cfg.get("pool_heartbeat"), 15.0),
         "lease_timeout": _num(cfg.get("pool_lease_timeout"), 60.0),
         "worker_timeout": _num(cfg.get("pool_worker_timeout"), 60.0),
+        "stall_timeout": _num(cfg.get("pool_stall_timeout"), STALL_TIMEOUT),
+        "stall_timeout_testing": _num(cfg.get("pool_stall_timeout_testing"), STALL_TIMEOUT_TESTING),
     }
 
 
@@ -457,6 +470,8 @@ class WorkerPool:
         out["expires_at"] = _iso(lease.get("expires"))
         out["issued_at"] = _iso(lease.get("issued"))
         out["last_progress_at"] = _iso(lease.get("last_progress"))
+        out["last_output_at"] = _iso(lease.get("last_output_at"))
+        out["stall_limit"] = self.stall_limit(lease)
         # The lease list keeps the four fields 4.1 names (a worker's page and
         # the harness read it); the stop routes answer with _job_view below.
         job = self.jobs.get(lease.get("job_id")) or {}
@@ -628,6 +643,15 @@ class WorkerPool:
             # progressing (review 2 on claunch-i5bqz.22).
             if item.get("phase") in PHASES:
                 lease["phase"] = item["phase"]
+            # What the worker says of the phase's inside (claunch-i5bqz.23,
+            # agreed with .26): seconds since its last output on ITS monotonic
+            # clock, so a worker's clock offset never moves the stall judgment.
+            # A worker that does not send them (an older one) leaves both unset.
+            idle = item.get("output_idle")
+            if isinstance(idle, (int, float)) and not isinstance(idle, bool) and idle >= 0:
+                lease["last_output_at"] = now - float(idle)
+            if isinstance(item.get("proc_alive"), bool):
+                lease["proc_alive"] = item["proc_alive"]
         self._save()
         out = {"interval": self.config()["heartbeat"], "status": rec["status"], "cancel": cancel}
         change = rec.get("config_change")
@@ -998,12 +1022,16 @@ class WorkerPool:
         except Exception:  # noqa: BLE001 -- the scheduler's failure is not the person's
             log.exception("worker pool: on_stop failed for %s", job.get("job_id"))
 
-    def _end_lease(self, lease: dict, state: str, *, requeue: bool) -> None:
+    def _end_lease(self, lease: dict, state: str, *, requeue: bool,
+                   reason: Optional[str] = None) -> None:
         lease["state"] = state
         lease["ended_at"] = _iso(self.clock())
+        if reason:
+            lease["end_reason"] = reason
         job = self.jobs.get(lease["job_id"])
         if requeue and job is not None and job["state"] == "leased":
             job["state"] = "queued"
+            job["requeue_reason"] = reason
             self._queue.insert(0, job["job_id"])
             if self.on_requeue is not None:
                 try:
@@ -1026,14 +1054,43 @@ class WorkerPool:
             if jid not in live:
                 del self.jobs[jid]
 
+    def stall_limit(self, lease: dict) -> float:
+        """Seconds a lease may go without a phase report or output: the
+        testing limit in its testing phase, the other in any other phase."""
+        cfg = self.config()
+        if lease.get("phase") == "testing":
+            return float(cfg.get("stall_timeout_testing") or STALL_TIMEOUT_TESTING)
+        return float(cfg.get("stall_timeout") or STALL_TIMEOUT)
+
+    @staticmethod
+    def stall_basis(lease: dict) -> float:
+        """When the lease last made progress: the later of its last phase
+        report, its worker's last output and its issue. A heartbeat is not
+        in it -- a stalled worker keeps beating (claunch-i5bqz.23)."""
+        return max(float(lease.get("last_progress") or 0.0),
+                   float(lease.get("last_output_at") or 0.0),
+                   float(lease.get("issued") or 0.0))
+
     def reap(self) -> List[str]:
-        """Reclaim every active lease past its expiry; their ids."""
+        """Reclaim every active lease past its expiry or stalled past its
+        limit; their ids. A reclaimed lease keeps ``end_reason``."""
         now = self.clock()
         out = []
         for lease in list(self.leases.values()):
-            if lease["state"] == "active" and lease["expires"] < now:
+            if lease["state"] != "active":
+                continue
+            if lease["expires"] < now:
                 self._end_lease(lease, "expired", requeue=True)
-                out.append(lease["lease_id"])
+            else:
+                still = now - self.stall_basis(lease)
+                limit = self.stall_limit(lease)
+                if still <= limit:
+                    continue
+                phase = lease.get("phase") or "no phase"
+                self._end_lease(lease, "expired", requeue=True, reason=(
+                    f"stalled in {phase}: no phase report or output for {still:.0f}s "
+                    f"(limit {limit:.0f}s), the worker still beats"))
+            out.append(lease["lease_id"])
         if out:
             log.info("worker pool: reclaimed %d lease(s): %s", len(out), ", ".join(out))
         return out
@@ -1141,7 +1198,14 @@ def install(app, router) -> None:
         return handler
 
     async def h_workers(request):
-        return web.json_response({"workers": pool.list_workers(), "settings": pool.config()})
+        workers = pool.list_workers()
+        sched = app.get("pool_scheduler")
+        for item in workers:
+            # Why this worker is not taking work (claunch-i5bqz.23); [] = it is,
+            # or the pool has no scheduler.
+            rec = pool.workers.get(item["worker_id"])
+            item["unassignable"] = sched.unassignable(rec) if sched is not None and rec else []
+        return web.json_response({"workers": workers, "settings": pool.config()})
 
     async def h_leases(request):
         return web.json_response(pool.list_leases())

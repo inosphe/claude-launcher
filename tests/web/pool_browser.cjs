@@ -66,7 +66,10 @@ const registry = {
       budget: { total: 2, sweep_width: 2, targeted_width: 1 },
       budget_use: { total: 0, sweep: 0, targeted: 0 }, remote_edit: false,
       policy_state: { mode: "dedicated", eligible: true, reasons: [] },
-      config: { ...JSON.parse(JSON.stringify(CONFIG)), mode: "dedicated" }, leases: [] },
+      config: { ...JSON.parse(JSON.stringify(CONFIG)), mode: "dedicated" },
+      unassignable: [{ code: "baseline", workspace: "claunch",
+        text: "the baseline of claunch on macos-py3.12 failed: invalid peer certificate: UnknownIssuer; a person runs it again from the pool page" }],
+      leases: [] },
   ],
   leases: [
     { lease_id: "l-1", worker_id: "w-a1", state: "active", phase: "testing", issued_at: iso(95),
@@ -81,15 +84,19 @@ const registry = {
   setting: {
     values: { enabled: true, heartbeat: 15, lease_timeout: 60, worker_timeout: 60,
       schedule: true, targeted_after: 600, max_attempts: 3, claim_timeout: 900,
-      push_remote: "origin", push_protected: ["master"], push_timeout: 120, require_platform: {} },
+      push_remote: "origin", push_protected: ["master"], push_timeout: 120, require_platform: {},
+      stall_timeout: 1800, stall_timeout_testing: 7200, baseline_retry_interval: 300 },
     defaults: { enabled: true, heartbeat: 15, lease_timeout: 60, worker_timeout: 60,
       schedule: true, targeted_after: 600, max_attempts: 3, claim_timeout: 900,
-      push_remote: "origin", push_protected: ["master"], push_timeout: 120, require_platform: {} },
+      push_remote: "origin", push_protected: ["master"], push_timeout: 120, require_platform: {},
+      stall_timeout: 1800, stall_timeout_testing: 7200, baseline_retry_interval: 300 },
     limits: { heartbeat: [1, 3600], lease_timeout: [1, 86400], worker_timeout: [1, 86400],
-      targeted_after: [0, 86400], max_attempts: [1, 20], claim_timeout: [1, 86400], push_timeout: [1, 3600] },
+      targeted_after: [0, 86400], max_attempts: [1, 20], claim_timeout: [1, 86400], push_timeout: [1, 3600],
+      stall_timeout: [60, 604800], stall_timeout_testing: [60, 604800], baseline_retry_interval: [1, 86400] },
     kinds: { enabled: "bool", heartbeat: "number", lease_timeout: "number", worker_timeout: "number",
       schedule: "bool", targeted_after: "number", max_attempts: "int", claim_timeout: "number",
-      push_remote: "text", push_protected: "list", push_timeout: "number", require_platform: "platform" },
+      push_remote: "text", push_protected: "list", push_timeout: "number", require_platform: "platform",
+      stall_timeout: "number", stall_timeout_testing: "number", baseline_retry_interval: "number" },
   },
   baselines: [
     { workspace: "claunch", platform: "linux-wsl-py3.12", state: "ready", commit: "1234567890abcdef",
@@ -102,6 +109,8 @@ const registry = {
       reason: "worker went away", failures: [], now_passing: [], behind: null, rerun: null },
     // The daemon's view() has no "none": a pair never run is the run it was asked for.
     { workspace: "other", platform: "linux-wsl-py3.12", state: "requested", commit: null,
+      attempts: 1, retry_after: new Date(NOW + 300000).toISOString().replace(/\.\d+Z$/, "Z"),
+      reason: "stalled in fetching: no phase report or output for 1805s (limit 1800s), the worker still beats",
       failures: [], now_passing: [], behind: null, rerun: null },
     { workspace: "third", platform: "linux-wsl-py3.12", state: "ready", commit: "0a1b2c3d4e5f6789",
       failures: [], now_passing: [], behind: null,
@@ -541,6 +550,27 @@ const server = http.createServer((req, res) => {
     await page.press("#pool-setting-heartbeat", "Tab");
     await page.waitForFunction(() => ![...document.querySelectorAll(".pool-settings .error")].length);
     assert.equal(sent(), sentBefore + 1, "a number saves and takes the error away");
+    /* 12. why a worker takes no work, the stall settings, a baseline's attempts
+       (claunch-i5bqz.23) */
+    await refresh();
+    const reasons = row("w-a2").locator(".pool-unassignable p");
+    assert.equal(await reasons.count(), 1, "a worker the scheduler skips lists its reason");
+    assert.ok((await reasons.first().innerText()).includes("UnknownIssuer"), "the reason is the daemon's own");
+    assert.equal(await reasons.first().getAttribute("data-unassignable"), "baseline");
+    assert.ok((await row("w-a2").innerText()).includes(await T("pool.worker.not-taking")));
+    for (const key of ["stall_timeout", "stall_timeout_testing", "baseline_retry_interval"]) {
+      assert.equal(await page.locator(`#pool-setting-${key}`).count(), 1, `the settings card edits ${key}`);
+    }
+    assert.equal(await page.inputValue("#pool-setting-stall_timeout_testing"), "7200");
+    await page.fill("#pool-setting-stall_timeout", "900");
+    await page.press("#pool-setting-stall_timeout", "Tab");
+    for (let i = 0; i < 100 && !calls.some((c) => c[0] === "setting" && c[1].stall_timeout === 900); i++) await page.waitForTimeout(50);
+    assert.deepEqual(calls.filter((c) => c[0] === "setting").pop()[1], { stall_timeout: 900 },
+      "a stall limit saves on its own key");
+    const attempt = await brow("other/linux-wsl-py3.12").innerText();
+    const attemptHead = (await T("pool.baselines.attempt", { n: 1, reason: "R", next: "N" })).split("R")[0];
+    assert.ok(attempt.includes(attemptHead) && attempt.includes("stalled in fetching: no phase report or output for 1805s"),
+      "a baseline whose attempt ended without a result shows what ended it");
     assert.deepEqual(errors, [], "no page error");
     console.log("pool_browser ok");
   } finally {

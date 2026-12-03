@@ -43910,6 +43910,14 @@ function poolAgo(iso) {
   return Number.isFinite(at) ? fmtAge(Math.max(0, (Date.now() - at) / 1000)) : "-";
 }
 
+/* How long until a moment ahead (a baseline's retry time); "now" once it passed. */
+function poolUntil(iso) {
+  const at = Date.parse(iso || "");
+  if (!Number.isFinite(at)) return "-";
+  const left = (at - Date.now()) / 1000;
+  return left > 0 ? fmtAge(left) : tx("pool.baselines.due");
+}
+
 async function refreshWindowPool() {
   try {
     const [w, l, b] = await Promise.all([
@@ -44210,6 +44218,19 @@ function poolWorkerRow(rec) {
     facts.appendChild(el("span", "window-tag", tx("pool.policy.no-idle-signal")));
   }
   row.appendChild(facts);
+  // Why this worker is not taking work now (claunch-i5bqz.23): one line per
+  // reason the scheduler skips it, the daemon's own words.
+  const unassignable = Array.isArray(rec.unassignable) ? rec.unassignable : [];
+  if (unassignable.length) {
+    const reasons = el("div", "pool-unassignable");
+    reasons.appendChild(el("span", "wf-note", tx("pool.worker.not-taking")));
+    for (const item of unassignable) {
+      const line = el("p", "pool-refusing", item.text || item.code || "?");
+      line.dataset.unassignable = item.code || "";
+      reasons.appendChild(line);
+    }
+    row.appendChild(reasons);
+  }
   row.appendChild(poolChangeStatus(rec));
   if (rec.remote_edit === false) {
     row.appendChild(el("p", "wf-note", tx("pool.edit.off")));
@@ -44409,6 +44430,12 @@ function poolBaselineRow(b) {
   if (b.state === "failed") {
     row.appendChild(el("p", "wf-warning", tx("pool.baselines.failed-hint")));
     if (b.reason) row.appendChild(el("p", "pool-baseline-reason", `${tx("pool.baselines.reason")}: ${b.reason}`));
+  }
+  if ((b.state === "requested" || b.state === "running") && (b.attempts || b.reason)) {
+    // An attempt that ended without a result: what ended it and when the next one is offered.
+    row.appendChild(el("p", "wf-note", tx("pool.baselines.attempt", {
+      n: b.attempts || 0, reason: b.reason || "-",
+      next: b.retry_after ? poolUntil(b.retry_after) : "-" })));
   }
   if (b.rerun) {
     const state = (POOL_BASELINE_STATE_TEXT[b.rerun.state] || (() => b.rerun.state || "?"))();
@@ -44726,9 +44753,12 @@ function poolSettingCard() {
   card.appendChild(poolSettingField("heartbeat", tx("pool.setting.heartbeat"), tx("pool.unit.seconds"), tx("pool.setting.heartbeat-detail")));
   card.appendChild(poolSettingField("lease_timeout", tx("pool.setting.lease-timeout"), tx("pool.unit.seconds"), tx("pool.setting.lease-timeout-detail")));
   card.appendChild(poolSettingField("worker_timeout", tx("pool.setting.worker-timeout"), tx("pool.unit.seconds"), tx("pool.setting.worker-timeout-detail")));
+  card.appendChild(poolSettingField("stall_timeout", tx("pool.setting.stall-timeout"), tx("pool.unit.seconds"), tx("pool.setting.stall-timeout-detail")));
+  card.appendChild(poolSettingField("stall_timeout_testing", tx("pool.setting.stall-timeout-testing"), tx("pool.unit.seconds"), tx("pool.setting.stall-timeout-testing-detail")));
   card.appendChild(poolSettingField("schedule", tx("pool.setting.schedule"), "", tx("pool.setting.schedule-detail")));
   card.appendChild(poolSettingField("targeted_after", tx("pool.setting.targeted-after"), tx("pool.unit.seconds"), tx("pool.setting.targeted-after-detail")));
   card.appendChild(poolSettingField("max_attempts", tx("pool.setting.max-attempts"), "", tx("pool.setting.max-attempts-detail")));
+  card.appendChild(poolSettingField("baseline_retry_interval", tx("pool.setting.baseline-retry-interval"), tx("pool.unit.seconds"), tx("pool.setting.baseline-retry-interval-detail")));
   card.appendChild(poolSettingField("claim_timeout", tx("pool.setting.claim-timeout"), tx("pool.unit.seconds"), tx("pool.setting.claim-timeout-detail")));
   card.appendChild(poolSettingField("push_remote", tx("pool.setting.push-remote"), "", tx("pool.setting.push-remote-detail")));
   card.appendChild(poolSettingField("push_protected", tx("pool.setting.push-protected"), "", tx("pool.setting.push-protected-detail")));

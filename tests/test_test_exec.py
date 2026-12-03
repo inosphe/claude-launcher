@@ -129,3 +129,13 @@ def test_fetch_takes_a_snapshot_commit_from_a_pool_ref_that_is_no_branch(tmp_pat
     git(clone, "remote", "add", "origin", str(bare))
     test_exec.fetch_commit(str(clone), "origin", made["commit"], "refs/claunch/pool/j1.1")
     assert test_exec.has_commit(str(clone), made["commit"])
+
+
+def test_run_proc_stamps_the_time_of_the_last_output(tmp_path):
+    """The worker reports ``output_idle`` from this stamp (claunch-i5bqz.23)."""
+    state = {}
+    code, out = asyncio.run(test_exec._run_proc(
+        [sys.executable, "-u", "-c", "import time; print('a'); time.sleep(0.3); print('b')"],
+        cwd=tmp_path, env=None, state=state))
+    assert code == 0 and out.split() == ["a", "b"]
+    assert isinstance(state["last_output"], float)

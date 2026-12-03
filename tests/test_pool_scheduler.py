@@ -1170,6 +1170,9 @@ def test_a_baseline_that_cannot_run_is_retried_then_failed(tmp_path, repo):
             _failing_result(rig, rec, lease, code=2, outcome="failed",
                             failed=["tests/test_ok.py::test_x"], output="Interrupted\n")
             await rig.sched.run_once()
+            # The next attempt is offered after pool_baseline_retry_interval.
+            rig.clock.offset += rig.cfg["baseline_retry_interval"] + 1
+            await rig.sched.run_once()
         return rig
 
     rig = asyncio.run(run())
@@ -2120,3 +2123,105 @@ def test_the_lease_intervention_routes_are_a_persons(tmp_path, repo, monkeypatch
     assert body["lease"]["audit"]["reason"] == "it stopped making progress"
     assert gone.status == 410
     assert job_agent.status == 403 and job_ok.status == 200 and job_gone.status == 410
+
+
+# ---- stalled leases, retry interval, and why a worker takes nothing (claunch-i5bqz.23) ---- #
+
+def _codes(rows):
+    return [row["code"] for row in rows]
+
+
+def test_a_worker_says_why_it_takes_no_work(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker(platform=LINUX, baseline=False)
+        key = worker_pool.platform_key(LINUX)
+        out = {"no_baseline": rig.sched.unassignable(rec)}
+        rig.sched.baselines.request("claunch", key, platform_info=dict(LINUX), toplevel=rig.top,
+                                    args=["tests"], by="test")
+        rig.sched.baselines.update_run("claunch", key, state="running", job_id="b-x.1", attempts=1)
+        out["running"] = rig.sched.unassignable(rec)
+        rig.sched.baselines.fail("claunch", key, "worker w1 ended it: invalid peer certificate: UnknownIssuer")
+        out["failed"] = rig.sched.unassignable(rec)
+        rig.seed_baseline(LINUX)
+        out["ready"] = rig.sched.unassignable(rec)
+        rig.beat(rec, total=1, eligible=False)
+        rec["policy_state"]["reasons"] = ["the machine is in use"]
+        out["policy"] = rig.sched.unassignable(rec)
+        rig.beat(rec, total=1, eligible=True)
+        rig.pool.offer(dict(JOB_FOR_BUDGET))
+        await _claim(rig, rec)
+        out["budget"] = rig.sched.unassignable(rec)
+        rig.pool.revoke(rec["worker_id"])
+        out["revoked"] = rig.sched.unassignable(rig.pool.workers[rec["worker_id"]])
+        return out
+
+    out = asyncio.run(run())
+    assert _codes(out["no_baseline"]) == ["baseline"] and "no baseline" in out["no_baseline"][0]["text"]
+    assert out["no_baseline"][0]["workspace"] == "claunch"
+    assert "is running (attempt 1)" in out["running"][0]["text"]
+    assert _codes(out["failed"]) == ["baseline"]
+    assert "UnknownIssuer" in out["failed"][0]["text"] and "runs it again" in out["failed"][0]["text"]
+    assert out["ready"] == []
+    assert _codes(out["policy"]) == ["policy"] and "the machine is in use" in out["policy"][0]["text"]
+    assert _codes(out["budget"]) == ["budget"] and "1/1" in out["budget"][0]["text"]
+    assert _codes(out["revoked"]) == ["not_approved"]
+
+
+JOB_FOR_BUDGET = {"kind": "sweep", "workspace": "claunch", "commit": "c" * 40, "tree": "t" * 40,
+                  "args": ["-q"], "origin": {"by": "test"}}
+
+
+def test_the_workers_page_lists_the_reason_per_worker(tmp_path, repo):
+    clone, _ = repo
+    rig = Rig(tmp_path, clone)
+    rec = rig.worker(platform=LINUX, baseline=False)
+    rows = rig.sched.unassignable(rec)
+    assert rows and set(rows[0]) == {"code", "text", "workspace"}
+
+
+def _stall_the_baseline_lease(rig, lease):
+    """The worker beats on but its lease reported nothing for hours."""
+    stuck = rig.pool.leases[lease["lease_id"]]
+    stuck["issued"] -= 10_000
+    stuck["last_progress"] = stuck["issued"]
+    stuck["phase"] = "fetching"
+    return rig.pool.reap()
+
+
+def test_a_baseline_stalled_in_fetching_is_retried_after_the_interval_then_fails_with_the_reason(
+        tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone, baseline_retry_interval=300.0, max_attempts=2)
+        rec = rig.worker(platform=LINUX, baseline=False)
+        key = worker_pool.platform_key(LINUX)
+        await _sweep(rig)
+        await rig.sched.run_once()
+        first = await _claim(rig, rec)
+        rig.pool.heartbeat(rec, {"protocol": 1, "leases": [{"lease_id": first["lease_id"]}]})
+        assert _stall_the_baseline_lease(rig, first) == [first["lease_id"]]
+        doc1 = rig.sched.baselines.get("claunch", key)
+        # Inside the interval nothing is offered again.
+        await rig.sched.run_once()
+        waiting = rig.sched.baselines.get("claunch", key)["run"]["state"], await _claim(rig, rec)
+        rig.clock.offset += 301
+        await rig.sched.run_once()
+        second = await _claim(rig, rec)
+        assert _stall_the_baseline_lease(rig, second) == [second["lease_id"]]
+        doc2 = rig.sched.baselines.get("claunch", key)
+        return doc1, waiting, second, doc2
+
+    doc1, waiting, second, doc2 = asyncio.run(run())
+    run1 = doc1["run"]
+    assert run1["state"] == "requested" and run1["attempts"] == 1
+    assert run1["reason"].startswith("stalled in fetching: no phase report or output for")
+    assert run1["retry_after"] > time.time() + 200
+    assert waiting == ("requested", None)
+    assert second is not None and second["job"]["origin"]["attempt"] == 2
+    # Out of attempts: failed, with the stall in the reason.
+    assert doc2["run"]["state"] == "failed" and "stalled in fetching" in doc2["run"]["reason"]
+    assert "(2 attempt(s))" in doc2["run"]["reason"]

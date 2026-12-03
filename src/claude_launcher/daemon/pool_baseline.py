@@ -335,6 +335,8 @@ def view(doc: dict, behind: Optional[dict] = None) -> dict:
         "finished_at": shown.get("finished_at"),
         "worker": (ready or {}).get("worker"),
         "reason": None if ready else (run or {}).get("reason"),
+        "attempts": (run or {}).get("attempts"),
+        "retry_after": _iso((run or {}).get("retry_after")),
         "failures": [{"nodeid": n, "kind": k} for n, k in sorted(failures.items())],
         "now_passing": [{"nodeid": n, **v} for n, v in sorted(passing.items())],
         "behind": behind,

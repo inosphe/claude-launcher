@@ -142,3 +142,23 @@ def test_an_environment_value_the_worker_already_has_wins_over_the_setting(tmp_p
     # On in the settings: a value already there is not overwritten.
     (tmp_path / "b").mkdir()
     assert _env_probe(tmp_path / "b", monkeypatch, setting=True, ambient="0")[0] == "0"
+
+
+def test_progress_facts_report_output_idle_and_liveness_only_while_a_command_runs(monkeypatch):
+    """claunch-i5bqz.23: the heartbeat carries seconds since the last output."""
+    async def post(path, body):
+        return 200, {"accepted": True}
+
+    run = wl.LeaseRun(lease_for(None, "a" * 40, "b" * 40, []), post=post, workspace=None,
+                      width=1, platform=PLATFORM)
+    assert run.progress_facts() == {}
+
+    class Proc:
+        pid = 1
+        returncode = None
+
+    monkeypatch.setattr(wl.time, "monotonic", lambda: 130.0)
+    run.state.update(proc=Proc(), last_output=100.0)
+    assert run.progress_facts() == {"proc_alive": True, "output_idle": 30.0}
+    Proc.returncode = 0
+    assert run.progress_facts()["proc_alive"] is False

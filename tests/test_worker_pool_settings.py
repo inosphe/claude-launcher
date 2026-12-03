@@ -112,3 +112,16 @@ def test_a_float_already_stored_is_read_not_refused(saved, field):
     assert worker_pool.setting_state()["values"][field] == lo + 1
     assert pool_scheduler.settings()[field] == lo + 1
     assert type(pool_scheduler.settings()[field]) is int
+
+
+def test_the_stall_and_baseline_retry_keys_are_defaults_settings_and_api_fields(saved):
+    """claunch-i5bqz.23: the three keys exist in the store defaults, are rows of
+    ``POOL_SETTING_KEYS`` and appear in what ``/api/pool-setting`` answers."""
+    for field, key, default in (("stall_timeout", "pool_stall_timeout", 1800),
+                                ("stall_timeout_testing", "pool_stall_timeout_testing", 7200),
+                                ("baseline_retry_interval", "pool_baseline_retry_interval", 300)):
+        assert POOL_SETTING_KEYS[field][0] == key
+        assert store.DAEMON_DEFAULTS[key] == default
+        state = worker_pool.setting_state()
+        assert state["defaults"][field] == default and state["values"][field] == default
+        assert field in state["limits"]
