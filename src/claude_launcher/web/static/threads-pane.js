@@ -870,7 +870,15 @@ function ThreadsPaneModule(deps) {
     return `${base}/${m[1]}${q ? `?${q}` : ""}`;
   }
 
-  async function request(path, body) {
+  /* `urgent`: the read goes out on its own instead of joining the page's
+     read batch (claunch-az31y). app.js gathers a tick's reads into one batch
+     and the daemon answers it whole, path after path, so a read that joins
+     the batch of a page being entered waits for every other read of that
+     page. The first refresh of a pane that has just come into view is the
+     one a person is looking at; the polls after it stay in the batch, which
+     is what keeps the page inside its connection budget (app.js
+     HTTP_BUDGET). */
+  async function request(path, body, urgent = false) {
     if (remote) {
       const to = remotePath(path, body);
       if (!to) throw Error(REMOTE_REFUSED);
@@ -880,7 +888,7 @@ function ThreadsPaneModule(deps) {
       }
       path = to;
     }
-    const opts = body === undefined ? {} : {
+    const opts = body === undefined ? (urgent ? {noBatch: true} : {}) : {
       method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
     };
     const resp = await api(path, opts);
@@ -995,21 +1003,30 @@ function ThreadsPaneModule(deps) {
     render();
   }
 
-  async function load(retried) {
+  /* `urgent`: this load is the pane coming into view -- a mount, or the
+     browser tab shown again -- rather than a poll. Its reads skip the batch
+     (request), and a conversation already held is read past its last
+     message beside the list instead of after it, so what is new since the
+     copy on screen arrives in one round trip (claunch-az31y). */
+  async function load(retried, urgent = false) {
     const mine = ++seq;
     const want = name;
     try {
       // A thread with nothing on screen yet is read beside the list rather
-      // than after it: the two go out in one batch, so opening the pane
-      // costs one round trip to the daemon instead of two (claunch-8utpv).
-      // A poll of a thread already shown still waits for the list, which
-      // says whether there is anything new to read.
-      const early = current && !(convo && convo.id === current) ? readLastPage(current) : null;
+      // than after it: the two go out together, so opening the pane costs
+      // one round trip to the daemon instead of two (claunch-8utpv). A poll
+      // of a thread already shown still waits for the list, which says
+      // whether there is anything new to read; a pane coming into view does
+      // not wait for it (claunch-az31y).
+      const held = current && convo && convo.id === current ? convo : null;
+      const early = !current ? null
+        : !held ? readLastPage(current, 0, urgent)
+        : urgent ? readThread(current, lastSeq(held), true) : null;
       // The cursor of the copy this pane holds (claunch-8aw16.9): the daemon
       // answers `unchanged` when nothing since it moved, which is most polls.
       const known = list && list.rev;
       const doc = await request(`/api/threads?session=${encodeURIComponent(want)}`
-        + (known ? `&since=${encodeURIComponent(known)}` : ""));
+        + (known ? `&since=${encodeURIComponent(known)}` : ""), undefined, urgent);
       if (mine !== seq || want !== name) return;
       error = "";
       // An unchanged answer leaves the list on screen and in the cache alone.
@@ -1022,7 +1039,7 @@ function ThreadsPaneModule(deps) {
       // The retry carries no cursor, and a cursor-less read is answered whole.
       const short = !!(doc && doc.unchanged);
       if (short && !(known && list) && !retried) {
-        await load(true);
+        await load(true, urgent);
         return;
       }
       if (!short) {
@@ -1039,7 +1056,7 @@ function ThreadsPaneModule(deps) {
       asked = "";
       if (!missing) current = pick(all, current);
       remember(current);
-      await loadThread(early);
+      await loadThread(early, urgent);
     } catch (e) {
       if (mine !== seq || want !== name) return;
       if (e && e.message && !/fetch/i.test(e.message)) error = e.message;
@@ -1053,20 +1070,25 @@ function ThreadsPaneModule(deps) {
      timeline closes what they have now seen (th-e526d4). The pane polls
      only while it is mounted and the tab is visible, so a read sent from
      here means the conversation is in front of them. */
-  function readLastPage(tid, before = 0) {
+  function readLastPage(tid, before = 0, urgent = false) {
     // `before=0` is explicit, not implied: the route without it reads
     // forward from the start, which is the whole answer this replaces.
     const query = `before=${before || 0}&limit=${PAGE_MSGS}`;
-    const promise = request(`/api/threads/${encodeURIComponent(tid)}?${query}&mark_read=1`);
+    const promise = request(`/api/threads/${encodeURIComponent(tid)}?${query}&mark_read=1`, undefined, urgent);
     promise.catch(() => {});   // an early read the list made moot is not an error
     return {tid, before, promise};
   }
 
   /* The messages after the last one held: a poll's read. */
-  function readThread(tid, after) {
-    const promise = request(`/api/threads/${encodeURIComponent(tid)}?after=${after}&mark_read=1`);
+  function readThread(tid, after, urgent = false) {
+    const promise = request(`/api/threads/${encodeURIComponent(tid)}?after=${after}&mark_read=1`, undefined, urgent);
     promise.catch(() => {});
     return {tid, after, promise};
+  }
+
+  /* The seq of the last message held, the cursor of an incremental read. */
+  function lastSeq(entry) {
+    return entry && entry.messages.length ? entry.messages[entry.messages.length - 1].seq : 0;
   }
 
   function convEntry(tid, doc, messages, older) {
@@ -1078,11 +1100,11 @@ function ThreadsPaneModule(deps) {
     saveConvo(entry.id, entry);
   }
 
-  async function loadThread(early = null) {
+  async function loadThread(early = null, urgent = false) {
     const tid = current;
     if (!tid) { convo = null; return; }
     const have = convo && convo.id === tid ? convo : null;
-    const after = have && have.messages.length ? have.messages[have.messages.length - 1].seq : 0;
+    const after = lastSeq(have);
     const row = allThreads(list).find((t) => t.id === tid);
     if (have) settleDrafts(tid, have.messages);   // a cached draft already on screen
     if (have && row && row.last_seq <= after && row.updated_at === have.thread.updated_at) {
@@ -1095,14 +1117,19 @@ function ThreadsPaneModule(deps) {
     // nothing held is read from its end, not from its start (claunch-jfb6u).
     const fresh = !!(have && row && row.last_seq <= after);
     if (!have) {
-      const doc = await (early && early.tid === tid ? early.promise : readLastPage(tid).promise);
+      const page = early && early.tid === tid && early.before === 0;
+      const doc = await (page ? early.promise : readLastPage(tid, 0, urgent).promise);
       if (tid !== current) return;
       convo = convEntry(tid, doc, doc.messages || [], doc.has_older);
       keepConvo(convo);
       settleDrafts(tid, convo.messages);
       return;
     }
-    const doc = await (fresh ? readLastPage(tid) : readThread(tid, after)).promise;
+    // The read sent beside the list stands for this one when it asked for
+    // the same messages: past the same last message of the same thread.
+    const ahead = !fresh && early && early.tid === tid && early.after === after;
+    const doc = await (ahead ? early
+      : fresh ? readLastPage(tid, 0, urgent) : readThread(tid, after, urgent)).promise;
     if (tid !== current) return;
     const added = doc.messages || [];
     // A proposal settlement updates its original message and appends a result
@@ -3417,7 +3444,7 @@ function ThreadsPaneModule(deps) {
         current = t.id;
         convo = cachedConvo(t.id);
         if (convo) render();   // what was read last, while the read goes out
-        load();
+        load(false, true);     // a thread the person opened: not behind the page's batch
       });
       li.addEventListener("dblclick", () => {
         missing = "";
@@ -4026,16 +4053,32 @@ function ThreadsPaneModule(deps) {
     } else {
       host.replaceChildren(node("p", "wf-note", "불러오는 중…"));
     }
-    load();
+    // The pane has just come into view: read now, outside the page's batch
+    // (claunch-az31y), and poll from here on.
+    load(false, true);
     timer = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       load();
     }, POLL_MS);
+    if (typeof document !== "undefined" && document.addEventListener) {
+      document.addEventListener("visibilitychange", onVisible);
+    }
+  }
+
+  /* The browser tab shown again: the poll skipped every tick while it was
+     hidden, so what arrived meanwhile is read now rather than at the next
+     tick, up to POLL_MS later (claunch-az31y). */
+  function onVisible() {
+    if (!host || (typeof document !== "undefined" && document.hidden)) return;
+    load(false, true);
   }
 
   function unmount() {
     if (timer) clearInterval(timer);
     timer = null;
+    if (typeof document !== "undefined" && document.removeEventListener) {
+      document.removeEventListener("visibilitychange", onVisible);
+    }
     seq++;
     if (host) host.replaceChildren();
     host = null;
@@ -4076,7 +4119,7 @@ function ThreadsPaneModule(deps) {
     quotedFrom = null;
     missing = "";
     if (current !== tid) { current = tid; convo = cachedConvo(tid); seenJump = null; }
-    load();
+    load(false, true);
   }
 
   /* Show thread `tid` of `session` (a notice card about its reply), and --
