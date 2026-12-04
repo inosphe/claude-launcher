@@ -41,12 +41,13 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import gc
 import logging
 import os
 import signal
 import threading
 import time
-from typing import Callable, Deque, List, Optional, Tuple
+from typing import Any, Callable, Deque, List, Optional, Tuple
 
 #: Seconds between wake-ups. Short enough to catch a stall a person notices
 #: (100 ms), cheap enough to be nothing (ten timer callbacks a second).
@@ -83,6 +84,11 @@ TOP_READY = 8
 #: taken before it are lost; starting at half and dropping the ones that end
 #: short doubles the samples of a stall just over the threshold.
 SAMPLE_FROM = 0.5
+
+#: ``stat0`` not passed to :meth:`StallSampler._sample_stall` (``None`` is a
+#: real reading: no /proc).
+_UNREAD: Any = object()
+
 #: Samples kept per stall at most (a stall of minutes would otherwise grow
 #: the counter for its whole length); the duration is still measured.
 MAX_SAMPLES = 2000
@@ -133,6 +139,90 @@ def can_sample() -> Optional[str]:
     return None
 
 
+#: GC collections kept for matching against stalls (claunch-0ephi.24). Each
+#: is (start, end, generation, collected); a stall report sums the ones that
+#: overlap it, so the window only has to outlast one stall.
+GC_EVENTS = 256
+
+
+class GcLog:
+    """Times every cyclic GC collection through ``gc.callbacks``.
+
+    The callback only reads the clock and appends a tuple: a stall report
+    must not be paid for by the loop it measures. On a free-threaded build a
+    collection stops every thread, so a long one is a whole-process pause --
+    the shape a stall with one or two stack samples has (claunch-0ephi.24).
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._events: Deque[Tuple[float, float, int, int]] = collections.deque(
+            maxlen=GC_EVENTS
+        )
+        self._t0: Optional[float] = None
+        self._installed = False
+
+    def _callback(self, phase: str, info: dict) -> None:
+        if phase == "start":
+            self._t0 = self._clock()
+            return
+        t0, self._t0 = self._t0, None
+        if t0 is None:
+            return
+        self._events.append((
+            t0, self._clock(),
+            int(info.get("generation", -1)), int(info.get("collected", 0)),
+        ))
+
+    def install(self) -> None:
+        if not self._installed:
+            gc.callbacks.append(self._callback)
+            self._installed = True
+
+    def uninstall(self) -> None:
+        if self._installed:
+            self._installed = False
+            with contextlib.suppress(ValueError):
+                gc.callbacks.remove(self._callback)
+
+    def overlap(self, start: float, end: float) -> Tuple[float, int, int]:
+        """(seconds, collections, oldest generation) of GC inside [start, end]."""
+        seconds, count, oldest = 0.0, 0, -1
+        for t0, t1, generation, _ in list(self._events):
+            lo, hi = max(t0, start), min(t1, end)
+            if hi > lo or (t0 >= start and t1 <= end):
+                seconds += max(0.0, hi - lo)
+                count += 1
+                oldest = max(oldest, generation)
+        return seconds, count, oldest
+
+
+def proc_stat() -> Optional[Tuple[int, int]]:
+    """(major page faults, RSS bytes) of this process, or None off Linux.
+
+    Read on the sampler thread, never the loop. Major faults that rise across
+    a stall mean pages came back from disk -- memory pressure or swap
+    (claunch-0ephi.24).
+    """
+    try:
+        with open("/proc/self/stat", "rb") as f:
+            raw = f.read().decode("ascii", "replace")
+    except OSError:
+        return None
+    # Field 2 (comm) may hold spaces; everything after its ')' is fixed.
+    fields = raw.rpartition(")")[2].split()
+    try:
+        return int(fields[9]), int(fields[21]) * _PAGE_SIZE
+    except (IndexError, ValueError):
+        return None
+
+
+try:
+    _PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
+except (AttributeError, ValueError, OSError):
+    _PAGE_SIZE = 4096
+
+
 class StallSampler:
     """Read the loop thread's stack while the loop is stalled.
 
@@ -175,6 +265,9 @@ class StallSampler:
         self._collecting = False
         self._previous_handler: object = None
         self._installed = False
+        self.gc_log = GcLog(clock)
+        #: Reads (major faults, RSS) at a stall's start and end; tests replace it.
+        self._proc_stat = proc_stat
 
     def beat(self) -> None:
         self._beat = self._clock()
@@ -198,6 +291,7 @@ class StallSampler:
             # failing with EINTR (Python retries most anyway, PEP 475).
             signal.siginterrupt(SAMPLE_SIGNAL, False)
             self._installed = True
+        self.gc_log.install()
         self._loop_ident = loop_ident
         self._beat = self._clock()
         self._stop.clear()
@@ -212,6 +306,7 @@ class StallSampler:
         if thread is not None:
             thread.join(timeout=2.0)
         self._collecting = False
+        self.gc_log.uninstall()
         if self._installed:
             self._installed = False
             with contextlib.suppress(ValueError, TypeError, OSError):
@@ -224,25 +319,53 @@ class StallSampler:
         return self._clock() - beat - self.interval
 
     def _run(self) -> None:
-        while not self._stop.wait(self.sample_interval):
+        # A whole-process pause that starts while the loop is healthy freezes
+        # this thread in the wait below, not in _sample_stall's: how late this
+        # wait came back, and the /proc reading taken before it, are the
+        # pause's own values. Measured after the stall was noticed they read
+        # as "this thread on time, no faults" -- the opposite answer.
+        stat = self._proc_stat()
+        while True:
+            asleep = self._clock()
+            if self._stop.wait(self.sample_interval):
+                return
+            late = max(0.0, self._clock() - asleep - self.sample_interval)
             beat = self._beat
-            if self._late(beat) < self.threshold * SAMPLE_FROM:
-                continue
-            self._sample_stall(beat)
+            if self._late(beat) >= self.threshold * SAMPLE_FROM:
+                self._sample_stall(beat, thread_lag=late, stat0=stat)
+            stat = self._proc_stat()
 
-    def _sample_stall(self, beat: float) -> None:
+    def _sample_stall(
+        self, beat: float, thread_lag: float = 0.0, stat0: Any = _UNREAD,
+    ) -> None:
+        """Sample one stall from ``beat`` until the loop beats again.
+
+        ``thread_lag`` is how late this thread's wake-up that noticed the
+        stall came back; ``stat0`` the (major faults, RSS) reading taken
+        before that wake-up. Without one it is read here.
+        """
         counts: "collections.Counter[Tuple[str, ...]]" = collections.Counter()
         self._pending.clear()
+        if stat0 is _UNREAD:
+            stat0 = self._proc_stat()
         self._collecting = True
         pokes = 0
+        # This thread is the one that is not the loop: how late its own
+        # wake-ups come tells a whole-process pause (both late) from the loop
+        # alone being held (this thread on time) -- claunch-1o4bz.3.
         try:
             while self._beat == beat and not self._stop.is_set():
                 if pokes < MAX_SAMPLES:
                     self._poke()
                     pokes += 1
+                asleep = self._clock()
                 self._stop.wait(self.sample_interval)
+                thread_lag = max(
+                    thread_lag, self._clock() - asleep - self.sample_interval
+                )
         finally:
             self._collecting = False
+        stat1 = self._proc_stat()
         # popleft, not iteration: a handler that read _collecting just before
         # it went False may still append, and iterating a deque that grows
         # raises.
@@ -261,13 +384,26 @@ class StallSampler:
         stalled = self._beat - beat - self.interval
         if stalled < self.threshold:
             return  # sampled from half the threshold, ended short of it
-        self.report(stalled, samples, counts)
+        gc_s, gc_n, gc_gen = self.gc_log.overlap(beat + self.interval, self._beat)
+        faults = rss = None
+        if stat0 is not None and stat1 is not None:
+            faults, rss = stat1[0] - stat0[0], stat1[1] - stat0[1]
+        self.report(
+            stalled, samples, counts,
+            gc=(gc_s, gc_n, gc_gen), thread_lag=thread_lag,
+            majflt=faults, rss_delta=rss,
+        )
 
     def report(
         self,
         stalled: float,
         samples: int,
         counts: "collections.Counter[Tuple[str, ...]]",
+        *,
+        gc: Optional[Tuple[float, int, int]] = None,
+        thread_lag: Optional[float] = None,
+        majflt: Optional[int] = None,
+        rss_delta: Optional[int] = None,
     ) -> dict:
         top = counts.most_common(TOP_STACKS)
         entry = {
@@ -276,11 +412,35 @@ class StallSampler:
             "samples": samples,
             "stacks": [{"count": n, "frames": list(st)} for st, n in top],
         }
+        # Three values that tell the candidates for a whole-process pause
+        # apart (claunch-0ephi.24): GC time inside the stall, how late the
+        # sampler thread itself woke, and the major faults / RSS change across
+        # the sampled part (from half the threshold to the end).
+        if gc is not None:
+            entry["gc_s"] = round(gc[0], 3)
+            entry["gc_collections"] = gc[1]
+            entry["gc_oldest_gen"] = gc[2]
+        if thread_lag is not None:
+            entry["thread_lag_s"] = round(thread_lag, 3)
+        if majflt is not None:
+            entry["majflt"] = majflt
+            entry["rss_delta_mb"] = round((rss_delta or 0) / 1048576, 1)
         self._recent.append(entry)
         lines = [
             "event loop stall stacks: %.3fs, %d sample(s) of the loop thread, "
             "%d distinct" % (stalled, samples, len(counts))
         ]
+        extra = []
+        if gc is not None:
+            extra.append("gc %.3fs in %d collection(s), oldest gen %d"
+                         % (gc[0], gc[1], gc[2]))
+        if thread_lag is not None:
+            extra.append("sampler thread late %.3fs" % thread_lag)
+        if majflt is not None:
+            extra.append("majflt +%d, rss %+.1f MB"
+                         % (majflt, (rss_delta or 0) / 1048576))
+        if extra:
+            lines.append("  pause: " + "; ".join(extra))
         for st, n in top:
             share = 100.0 * n / samples if samples else 0.0
             lines.append("  %d/%d (%.0f%%), innermost first:" % (n, samples, share))
