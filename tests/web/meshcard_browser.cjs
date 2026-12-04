@@ -143,7 +143,12 @@ async function measure(browser, viewport) {
   assert.ok(c.scrollTop > before.scrollTop, `the list moved down by the added row at ${at(c)}`);
   await page.evaluate((meshes) => { meshCache = meshes; renderHome(); }, MESHES);
 
-  await page.locator("#home-view .home-mesh-more").click();
+  // Safari does not focus a button on a mouse press; model that with a
+  // click that moves no focus, so the focus asserted after it is the page's.
+  await page.evaluate(() => {
+    document.activeElement && document.activeElement.blur();
+    document.querySelector("#home-view .home-mesh-more").click();
+  });
   c = await card();
   assert.equal(c.items, 6, `pressing again folds it back at ${at(c)}`);
   assert.equal(c.more.text, "+294 more");
