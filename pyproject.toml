@@ -37,7 +37,9 @@ claunch_window = "claude_launcher.pytest_window_plugin"
 test = ["pytest>=7", "pytest-xdist>=3"]
 # WebRTC DataChannel for relay-tunnelled pages (claunch-mhzt4). Optional:
 # pulls PyAV (~65MB) and cryptography; the daemon runs unchanged without it.
-p2p = ["aiortc>=1.9"]
+# crc32c: a C CRC32C with free-threaded wheels, used for aiortc's SCTP checksum
+# where google-crc32c has only its pure-Python build (claunch-5dhev).
+p2p = ["aiortc>=1.9", "crc32c>=2.9"]
 
 [build-system]
 requires = ["hatchling"]
