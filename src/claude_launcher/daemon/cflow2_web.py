@@ -1360,6 +1360,9 @@ def rail_entry(cwd: str, scope: str) -> Optional[dict]:
         "cwd": str(st.cwd),
         "scope": st.scope,
         "run": state.get("run_id"),
+        # the run's number among its slot's runs, any workflow (claunch-m2fcu)
+        "session_run": (None if state.get("parent")
+                        else state.get(runtime.SESSION_RUN_KEY) or runtime.session_run_number(st)),
         **({"_landing_route": landing_route} if landing_route is not None else {}),
         "workflow": state.get("workflow"),
         "status": status,

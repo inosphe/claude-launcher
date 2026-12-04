@@ -405,7 +405,8 @@ def _print_status(payload: Dict[str, Any], as_json: bool) -> None:
     if payload.get("status") == "idle":
         print(payload.get("note"))
         return
-    print(f"{payload.get('workflow')} [{payload.get('run')}] {payload.get('status')}"
+    run_no = f"run #{payload['session_run']} " if payload.get("session_run") else ""
+    print(f"{run_no}{payload.get('workflow')} [{payload.get('run')}] {payload.get('status')}"
           + (f" ({payload['reason']})" if payload.get("reason") else ""))
     if payload.get("status") not in ("running", "waiting_approval"):
         print(f"outcome: {payload.get('outcome')}  value: "

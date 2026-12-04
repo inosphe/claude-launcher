@@ -10418,6 +10418,12 @@ function cflow2RailMarkState(r) {
    run is held; an optional door is named as optional and gets no flag, since
    nothing is being held. Both can be open at once, and the order is the
    order of the claims: what stops the run first. */
+/* "run #N · " — this run's number among the runs of its session, any
+   workflow; empty when the daemon sends none (a nested call, an older daemon). */
+function cflow2RunTag(r) {
+  return Number.isFinite(r.session_run) ? `run #${r.session_run} · ` : "";
+}
+
 function cflow2RailLabel(r) {
   if (r.status === "error") return `error${r.error ? ": " + r.error : ""}`;
   if (r.gated) {
@@ -10509,7 +10515,7 @@ function applyCflow2Badges() {
     tag.textContent = "v2";
     const txt = document.createElement("span");
     txt.className = "sess-cflow2-text";
-    txt.textContent = `${r.workflow || "cflow2"} · ${cflow2RailLabel(r)}`;
+    txt.textContent = `${cflow2RunTag(r)}${r.workflow || "cflow2"} · ${cflow2RailLabel(r)}`;
     line.title = r.gated ? cflow2RailTip(r) : (r.current || []).join("\n");
     const linkLabel = document.createElement("span");
     linkLabel.className = "sess-cflow-link";

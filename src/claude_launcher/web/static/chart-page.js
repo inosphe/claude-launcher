@@ -699,7 +699,7 @@ globalThis.ChartPage = (() => {
     const v2 = typeof cflow2RailCache !== "undefined" ? (cflow2RailCache || {})[name] : null;
     if (v2 && typeof cflow2RailMarkState === "function") {
       return { version: "v2", state: cflow2RailMarkState(v2),
-               label: `${v2.workflow || "cflow2"} · ${cflow2RailLabel(v2)}`,
+               label: `${typeof cflow2RunTag === "function" ? cflow2RunTag(v2) : ""}${v2.workflow || "cflow2"} · ${cflow2RailLabel(v2)}`,
                changedAt: cflowChangedAt(v2) };
     }
     const v1 = typeof sessCflowRun === "function" ? sessCflowRun(name) : null;
