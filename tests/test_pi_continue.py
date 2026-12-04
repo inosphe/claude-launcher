@@ -187,6 +187,56 @@ def test_a_failed_write_opens_a_fresh_conversation_and_leaves_no_file(home, tmp_
     _run(body)
 
 
+def test_a_create_that_fails_after_the_copy_removes_the_copy(home, tmp_path):
+    async def body(client, mgr):
+        assert (await _create(client, "src", tmp_path)).status == 201
+        src = _source_path(mgr, "src", tmp_path)
+        original = _write_source(src)
+        assert (await _create(client, "dup", tmp_path)).status == 201
+
+        resp = await _create(client, "dup", tmp_path, continue_from="src")
+        assert resp.status == 409, await resp.text()
+        assert sorted(p.name for p in src.parent.iterdir()) == [src.name]
+        assert src.read_bytes() == original
+
+    _run(body)
+
+
+def test_a_source_still_being_written_is_copied_up_to_its_last_complete_line(home, tmp_path):
+    async def body(client, mgr):
+        assert (await _create(client, "src", tmp_path)).status == 201
+        src = _source_path(mgr, "src", tmp_path)
+        original = _write_source(src)
+        half = b'{"type":"message","id":"m3","message":{"role":"assis'
+        src.write_bytes(original + half)
+
+        doc = await (await _create(client, "next", tmp_path, continue_from="src")).json()
+        assert doc["continue_from"]["status"] == "forked", doc
+        dst = Path(harness_mod.pi_session_file(
+            str(_pi_home()), str(tmp_path), doc["continue_from"]["conversation_id"]))
+        copied = dst.read_bytes()
+        assert copied.split(b"\n", 1)[1] == original.split(b"\n", 1)[1]
+        assert copied.endswith(b"\n") and half not in copied
+        assert src.read_bytes() == original + half
+
+    _run(body)
+
+
+def test_a_source_with_no_complete_line_opens_a_fresh_conversation_and_says_why(home, tmp_path):
+    async def body(client, mgr):
+        assert (await _create(client, "src", tmp_path)).status == 201
+        src = _source_path(mgr, "src", tmp_path)
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_bytes(json.dumps(SOURCE_LINES[0]).encode())  # header, not yet newline-terminated
+
+        doc = await (await _create(client, "next", tmp_path, continue_from="src")).json()
+        assert doc["continue_from"]["status"] == "fresh", doc
+        assert "no complete line" in doc["continue_from"]["reason"]
+        assert sorted(p.name for p in src.parent.iterdir()) == [src.name]
+
+    _run(body)
+
+
 def test_a_profile_that_is_not_pi_is_refused(home, tmp_path):
     async def body(client, mgr):
         resp = await client.post("/api/sessions", headers=BEARER, json={

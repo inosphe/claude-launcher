@@ -17404,64 +17404,77 @@ async def _create_session_held(request: web.Request, body: dict,
             pi_continue.continue_session, manager, continue_from, body)
         if continued.conversation_id:
             body["conversation_id"] = continued.conversation_id
-    # ``role`` is onboarding state owned by the selected mesh. Keep the
-    # original request for :func:`onboard.preflight`, while the persistent
-    # session definition receives no harness-specific second copy.
-    definition = dict(body)
-    definition.pop("role", None)
-    definition.pop("subroles", None)
-    # ``issue_text`` belongs to the newly minted board record.  It is needed
-    # below while beads creates that record, but must not enter the temporary
-    # session-definition copy (or a future SessionDef field could retain the
-    # specification in the daemon's restart record).
-    # Creation hooks are consumed once; respawn never repeats them.
-    definition.pop("on_created", None)
-    definition.pop("issue_text", None)
-    # The context items go to their own files (daemon/opening_contexts.py);
-    # the definition is the restart record and does not carry their text.
-    definition.pop("opening_contexts", None)
-    # Nor the initial thread's (claunch-m21yg): it was opened once, at start,
-    # and a restart record that carried it would be a second thread nothing
-    # opens.
-    for _key in INITIAL_THREAD_KEYS:
-        definition.pop(_key, None)
-    definition.pop("prompt_packs", None)
-    # v2 start inputs belong to the run (chart.json), not to the session.
-    definition.pop("cflow_inputs", None)
-    # Who created it is the request's, never the body's (claunch-o6xws). A
-    # create the spawn gate makes carries its own actor (who set it up).
-    definition["created_by"] = (getattr(request, "gate_actor", None)
-                                or actors.from_request(request))
+    # A copy written for a create that then fails before any session owns it
+    # (a refused definition, a taken name, a refused onboarding) would stay
+    # on disk with nothing to open it: remove it unless the create answered
+    # or was filed for a replay that reuses its id.
+    copy_kept = continued is None
     try:
-        sdef = SessionDef.from_dict(definition)
-    except (KeyError, ValueError, TypeError) as exc:
-        return 400, {"error": f"bad session definition: {exc}"}
-    try:
-        session = manager.stage(sdef, auto=settled_auto)
-    except ManagerError as exc:
-        return 409 if "already exists" in str(exc) else 400, {"error": str(exc)}
-    # The name is reserved now: the next create may settle its own.
-    await held.aclose()
-    timer.name = session.sdef.name
-    timer.mark("stage")
-    try:
-        result = await _onboard_and_launch(request, session, body,
-                                           memory_override=memory_override,
-                                           background=background, timer=timer)
-    except MemoryRefused as exc:
-        # A top-level create the guard refused is a request's to carry only
-        # when the spawn gate is the one creating it; a person's own form
-        # gets the reason (claunch-gdy6i).
-        if memory_wait_record:
-            return await _file_memory_wait(request, "", dict(body), refusal=str(exc),
-                                           record_id=memory_wait_record,
-                                           scope=spawn_gate.ROOT)
-        return 409, {"error": str(exc)}
-    except onboard.OnboardError as exc:
-        return 400, onboard.error_body(exc)
-    if continued is not None:
-        result = {**result, "continue_from": continued.to_dict()}
-    return 201, {**session.info(), **result}
+        # ``role`` is onboarding state owned by the selected mesh. Keep the
+        # original request for :func:`onboard.preflight`, while the persistent
+        # session definition receives no harness-specific second copy.
+        definition = dict(body)
+        definition.pop("role", None)
+        definition.pop("subroles", None)
+        # ``issue_text`` belongs to the newly minted board record.  It is needed
+        # below while beads creates that record, but must not enter the temporary
+        # session-definition copy (or a future SessionDef field could retain the
+        # specification in the daemon's restart record).
+        # Creation hooks are consumed once; respawn never repeats them.
+        definition.pop("on_created", None)
+        definition.pop("issue_text", None)
+        # The context items go to their own files (daemon/opening_contexts.py);
+        # the definition is the restart record and does not carry their text.
+        definition.pop("opening_contexts", None)
+        # Nor the initial thread's (claunch-m21yg): it was opened once, at start,
+        # and a restart record that carried it would be a second thread nothing
+        # opens.
+        for _key in INITIAL_THREAD_KEYS:
+            definition.pop(_key, None)
+        definition.pop("prompt_packs", None)
+        # v2 start inputs belong to the run (chart.json), not to the session.
+        definition.pop("cflow_inputs", None)
+        # Who created it is the request's, never the body's (claunch-o6xws). A
+        # create the spawn gate makes carries its own actor (who set it up).
+        definition["created_by"] = (getattr(request, "gate_actor", None)
+                                    or actors.from_request(request))
+        try:
+            sdef = SessionDef.from_dict(definition)
+        except (KeyError, ValueError, TypeError) as exc:
+            return 400, {"error": f"bad session definition: {exc}"}
+        try:
+            session = manager.stage(sdef, auto=settled_auto)
+        except ManagerError as exc:
+            return 409 if "already exists" in str(exc) else 400, {"error": str(exc)}
+        # The name is reserved now: the next create may settle its own.
+        await held.aclose()
+        timer.name = session.sdef.name
+        timer.mark("stage")
+        try:
+            result = await _onboard_and_launch(request, session, body,
+                                               memory_override=memory_override,
+                                               background=background, timer=timer)
+        except MemoryRefused as exc:
+            # A top-level create the guard refused is a request's to carry only
+            # when the spawn gate is the one creating it; a person's own form
+            # gets the reason (claunch-gdy6i).
+            if memory_wait_record:
+                # The filed request is replayed with this body, whose
+                # conversation_id names the copy: keep it for the replay.
+                copy_kept = True
+                return await _file_memory_wait(request, "", dict(body), refusal=str(exc),
+                                               record_id=memory_wait_record,
+                                               scope=spawn_gate.ROOT)
+            return 409, {"error": str(exc)}
+        except onboard.OnboardError as exc:
+            return 400, onboard.error_body(exc)
+        if continued is not None:
+            result = {**result, "continue_from": continued.to_dict()}
+        copy_kept = True
+        return 201, {**session.info(), **result}
+    finally:
+        if not copy_kept:
+            await asyncio.to_thread(pi_continue.discard_copy, continued)
 
 
 async def h_sessions_check(request: web.Request) -> web.Response:
