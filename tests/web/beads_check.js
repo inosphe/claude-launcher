@@ -171,16 +171,16 @@ ctx.setDetail(null);
 
 /* ---- the merged page -------------------------------------------------- */
 let tabs = ctx.tabs();
-check("the combined page names all three readings", tabs.kids.map((n) => n.text),
-      ["Board", "Queues", "Reports"]);
+check("the combined page names all four readings", tabs.kids.map((n) => n.text),
+      ["Board", "Queues", "보류된 착지", "Reports"]);
 check("each reading has its Beads route", tabs.kids.map((n) => n.href),
-      ["#/beads", "#/beads/queues", "#/beads/reports"]);
+      ["#/beads", "#/beads/queues", "#/beads/held", "#/beads/reports"]);
 check("the board reading starts selected", tabs.kids.map((n) => n.classes.has("on")),
-      [true, false, false]);
+      [true, false, false, false]);
 ctx.setSection("reports");
 tabs = ctx.tabs();
 check("the reports reading becomes selected", tabs.kids.map((n) => n.classes.has("on")),
-      [false, false, true]);
+      [false, false, false, true]);
 
 /* ---- filters ---------------------------------------------------------- */
 const issues = [
