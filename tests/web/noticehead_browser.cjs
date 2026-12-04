@@ -137,6 +137,51 @@ const ask = (id) => ({
     assert.equal(h.cards, 4, `unmuting brings the card back: ${JSON.stringify(h)}`);
     assert.equal(h.waiting, 0, "the waiting box is empty again");
     assert.equal(h.count, "4", `the badge follows it: ${JSON.stringify(h)}`);
+
+    // Collapse to one button (claunch-j1fht): the strip is undrawn, the header
+    // shrinks to the button and the badge, the cards are kept, a new card
+    // raises the count and does not reopen the strip, and the choice is kept.
+    const wide = (await head()).at;
+    await page.locator("#notice-head-collapse").click();
+    await settle();
+    const fold = () => page.evaluate(() => {
+      const h = document.getElementById("notice-head");
+      const strip = document.getElementById("notices");
+      const shown = (id) => getComputedStyle(document.getElementById(id)).display !== "none";
+      return {
+        hidden: h.classList.contains("hidden") || getComputedStyle(h).display === "none",
+        stripDrawn: getComputedStyle(strip).display !== "none",
+        cards: strip.querySelectorAll(":scope > .notice").length,
+        count: document.getElementById("notice-head-count").textContent,
+        width: Math.round(h.getBoundingClientRect().width),
+        title: shown("notice-head-title"), mute: shown("notice-head-mute"),
+        pressed: document.getElementById("notice-head-collapse").getAttribute("aria-pressed"),
+        stored: localStorage.getItem("claunch.noticeCollapse"),
+      };
+    });
+    let c = await fold();
+    assert.equal(c.hidden, false, `the collapsed header stays up: ${JSON.stringify(c)}`);
+    assert.equal(c.stripDrawn, false, `collapsing undraws the strip: ${JSON.stringify(c)}`);
+    assert.equal(c.cards, 4, `collapsing keeps the cards: ${JSON.stringify(c)}`);
+    assert.equal(c.count, "4", `the button still counts them: ${JSON.stringify(c)}`);
+    assert.ok(c.width < (wide.right - wide.left) / 2, `the header is one small cell: ${JSON.stringify(c)}`);
+    assert.equal(c.title || c.mute, false, `the other controls are gone: ${JSON.stringify(c)}`);
+    assert.equal(c.pressed, "true");
+    assert.equal(c.stored, "1", "the collapsed choice is kept per browser");
+    await page.evaluate((recs) => applyRunGate(recs, []), ["ask-1", "ask-2", "ask-3", "ask-4", "ask-5"].map(ask));
+    await settle();
+    c = await fold();
+    assert.equal(c.stripDrawn, false, `a new card does not reopen the strip: ${JSON.stringify(c)}`);
+    assert.equal(c.count, "5", `the count goes up: ${JSON.stringify(c)}`);
+    await page.locator("#notice-head-collapse").click();
+    await settle();
+    c = await fold();
+    assert.equal(c.stripDrawn, true, `expanding draws the strip again: ${JSON.stringify(c)}`);
+    assert.equal(c.cards, 5, `all cards are there: ${JSON.stringify(c)}`);
+    assert.equal(c.count, "5");
+    assert.equal(c.stored, "0");
+    await page.evaluate((recs) => applyRunGate(recs, []), ["ask-1", "ask-2", "ask-3", "ask-4"].map(ask));
+    await settle();
     const ages = await page.evaluate(() => [...document.querySelectorAll("#notices > .notice")]
       .map((n) => n.querySelectorAll(".notice-when").length));
     assert.deepEqual(ages, [1, 1, 1, 1], `re-placing a card does not age it twice: ${JSON.stringify(ages)}`);
