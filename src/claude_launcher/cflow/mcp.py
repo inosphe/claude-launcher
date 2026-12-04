@@ -828,8 +828,9 @@ _LANDING_QUEUE_V2_REFUSAL = (
     "requests a run receives (a leader's or a stack run's). Your own landing "
     "request is filed in the queue of the run that lands it (your parent's or "
     "the mesh leader's): the 'landing request routed' block the daemon typed "
-    "here names that queue, and 'claunch gate landed-check --landing' says "
-    "whether your tip has landed"
+    "here names that queue. Whether your tip has landed is your own run's to "
+    "judge: its landing-wait step measures it, and flow_status shows where "
+    "the run stands"
 )
 
 

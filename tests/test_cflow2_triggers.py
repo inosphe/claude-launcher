@@ -842,8 +842,10 @@ def test_landing_queue_on_a_v2_run_without_a_landing_collection_names_where_the_
         v1_mcp.call_tool("landing_queue", {})
     text = str(err.value)
     assert "declares no 'landing' collection" in text
-    assert "landing request routed" in text and "landed-check" in text
-    assert "v1 tools" not in text and "flow_status" not in text
+    assert "landing request routed" in text and "flow_status" in text
+    # no shell command: 'landed-check --landing' with no value reads the probe
+    # environment, which an agent's shell does not have (review of aefcb37f2)
+    assert "v1 tools" not in text and "landed-check" not in text
     # the other v1 tools keep their v2 pointer
     with pytest.raises(engine.CflowError, match="flow_select"):
         v1_mcp.call_tool("select", {"option": "x"})
