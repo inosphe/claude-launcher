@@ -63,9 +63,10 @@ function world() {
     asked, drawn, fold,
     $: () => ({ innerHTML: "", appendChild() {} }),
     el: () => ({}),
-    api(p) {
+    api(p, opts) {
       return new Promise((resolve) => {
-        asked.push({ path: p, answer: (doc) => resolve({ ok: true, json: async () => doc }) });
+        asked.push({ path: p, noBatch: !!(opts && opts.noBatch),
+                     answer: (doc) => resolve({ ok: true, json: async () => doc }) });
       });
     },
     renderCflow2Into: (_into, doc) => drawn.push(["v2", doc]),
@@ -85,6 +86,9 @@ function world() {
     splitPanes.set("run", splitRec);
     function paneFor(kind) { return splitPanes.get(kind) || null; }
     let sessRunFold = fold;
+    const sessMetaKept = new Map();
+    this.splitRec = splitRec;
+    this.sessMetaKept = sessMetaKept;
     ${code}
     this.refreshWf = refreshWf;
     this.refreshSplit = refreshSplit;
@@ -95,9 +99,8 @@ function world() {
 
 const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
 
-async function scenario(fn, v1doc) {
-  const w = world();
-  const done = w[fn]();
+async function scenario(fn, v1doc, w = world(), arg) {
+  const done = w[fn](arg);
   await flush();
   const paths = w.asked.map((a) => a.path.split("?")[0]);
   check(`${fn}: both reads leave before either answer`,
@@ -119,6 +122,46 @@ async function scenario(fn, v1doc) {
     check(`${fn}: a live v1 run draws v1`,
           live.length === 1 && live[0][0] === "v1" && live[0][1] === V1_LIVE, live);
   }
+  /* claunch-az31y.2.1: the opening read goes outside the read batch (a
+     batched read waits for the slowest path beside it), the poll stays in
+     it. The page and the fold say so with `urgent`; the split pane's first
+     read is the one before it has drawn. */
+  const how = (w) => w.asked.map((a) => a.noBatch);
+  for (const fn of ["refreshWf", "refreshSessRun"]) {
+    const opening = world();
+    await scenario(fn, V1_IDLE, opening, true);
+    check(`${fn}(true): the opening reads skip the batch`, how(opening).join() === "true,true", how(opening));
+    const poll = world();
+    await scenario(fn, V1_IDLE, poll);
+    check(`${fn}(): the poll stays batched`, how(poll).join() === "false,false", how(poll));
+  }
+  const split = world();
+  await scenario("refreshSplit", V1_IDLE, split);
+  check("refreshSplit: reads before the first draw skip the batch", how(split).join() === "true,true", how(split));
+  split.asked.length = 0;
+  await scenario("refreshSplit", V1_IDLE, split);
+  check("refreshSplit: the poll after the first draw is batched", how(split).join() === "false,false", how(split));
+  // The slot comes from the details panel's kept meta: no meta read of its own.
+  const kept = world();
+  kept.splitRec.cwd = null; kept.splitRec.scope = null;
+  kept.sessMetaKept.set("s1", { cflow: { cwd: "/repo", scope: "s1" } });
+  await scenario("refreshSplit", V1_IDLE, kept);
+  const keptPaths = kept.asked.map((a) => a.path.split("?")[0]);
+  check("refreshSplit: kept meta resolves the slot without asking",
+        !keptPaths.some((p) => p.endsWith("/meta")) && kept.splitRec.cwd === "/repo", keptPaths);
+  // Nothing kept: the meta read itself goes outside the batch.
+  const asked = world();
+  asked.splitRec.cwd = null; asked.splitRec.scope = null;
+  const pending = asked.refreshSplit();
+  await flush();
+  check("refreshSplit: the slot's meta read skips the batch",
+        asked.asked.length === 1 && asked.asked[0].path.endsWith("/meta") && asked.asked[0].noBatch,
+        asked.asked.map((a) => [a.path, a.noBatch]));
+  asked.asked[0].answer({ cflow: { cwd: "/repo", scope: "s1" } });
+  await flush();
+  for (const a of asked.asked.slice(1)) a.answer(a.path.startsWith("/api/cflow2/") ? V2_DOC : V1_IDLE);
+  await pending;
+
   if (failures) {
     console.log(`runbatch_check: ${failures} failure(s)`);
     process.exit(1);

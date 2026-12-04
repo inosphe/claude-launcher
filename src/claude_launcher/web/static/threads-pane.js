@@ -888,7 +888,7 @@ function ThreadsPaneModule(deps) {
       }
       path = to;
     }
-    const opts = body === undefined ? (urgent ? {noBatch: true} : {}) : {
+    const opts = body === undefined ? (urgent ? {noBatch: true, urgent: true} : {}) : {
       method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
     };
     const resp = await api(path, opts);

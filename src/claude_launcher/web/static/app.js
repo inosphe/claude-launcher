@@ -146,6 +146,8 @@ function apiFetch(path, opts) {
 }
 
 async function api(path, opts = {}) {
+  if (openingReadDepth > 0 && !opts.noBatch) opts = { ...opts, noBatch: true, urgent: true };
+  if (urgentReadable(path, opts)) return urgentRead(path, opts);
   const batched = batchQueue(path, opts);
   if (batched) return batched;
   let resp = await budgeted(() => apiFetch(path, opts));
@@ -2012,9 +2014,55 @@ function batchQueue(path, opts) {
   return promise;
 }
 
+/* A read a screen's opening waits on (`opts.urgent`, claunch-az31y.2.1):
+   out at once, alone. Batched, it would wait out the batch window and then
+   every path beside it -- the daemon answers a read's paths one after
+   another (`_control_read`), so a 5 ms list sent with a 1 s /api/git came
+   back after 1 s. Sent over HTTP (`noBatch` alone), it would take one of the
+   page's two connections (HTTP_BUDGET), and a session's opening reads --
+   its meta, each open pane's first read -- queued behind each other there.
+   So it goes as a read of its own on the control socket, which the daemon
+   answers beside the others (CONTROL_READS_IN_FLIGHT), and falls back to
+   the HTTP batch route the way any batch does when the socket is not up. */
+function urgentReadable(path, opts) {
+  if (!opts.urgent || opts.headers || opts.body || opts.signal) return false;
+  if ((opts.method || "GET").toUpperCase() !== "GET") return false;
+  if (typeof path !== "string" || !path.startsWith("/api/")) return false;
+  return !path.startsWith("/api/batch") && !path.startsWith("/api/health");
+}
+
+/* The reads a screen fires while it opens, made urgent without naming it at
+   every loader (claunch-az31y.2.1): `openingReads(fn)` runs `fn`, and every
+   api() call made before `fn` returns -- each loader's first read, which
+   comes before its first await -- goes out as an urgent read. A read made
+   after an await (a loader's second read, the poll) is outside it. */
+let openingReadDepth = 0;
+function openingReads(fn) {
+  openingReadDepth += 1;
+  try {
+    return fn();
+  } finally {
+    openingReadDepth -= 1;
+  }
+}
+
+function urgentRead(path, opts) {
+  const waiting = [];
+  const promise = new Promise((resolve, reject) => waiting.push({ resolve, reject }));
+  if (opts.readArgs) waiting.args = opts.readArgs;
+  flushReads(new Map([[path, waiting]]));
+  return promise;
+}
+
 async function batchFlush() {
   const pending = batchPending;
   batchPending = null;
+  return flushReads(pending);
+}
+
+/* Send `pending` (path -> its waiters) as one read: the socket first, then
+   the HTTP batch route, then one request per path. */
+async function flushReads(pending) {
   if (!pending || !pending.size) return;
   const paths = [...pending.keys()];
   // A fetch Response reads once, so each waiter past the first gets a clone,
@@ -16683,10 +16731,12 @@ function refillNewHarnessOptions(f, want, force = false) {
   refillSpawnHarnesses(newProfileUi(f), want);
 }
 
-async function readBorrowOptions(selector) {
+/* `opts`: the read's options -- `{noBatch, urgent}` from a form opening on
+   it (claunch-az31y.2.1). */
+async function readBorrowOptions(selector, opts) {
   if (!selector) return { options: [], capability: { allowed: false } };
   const resp = await api(
-    `/api/borrow-options?profile=${encodeURIComponent(selector)}`
+    `/api/borrow-options?profile=${encodeURIComponent(selector)}`, opts || {}
   );
   const doc = await resp.json().catch(() => ({}));
   if (!resp.ok) throw new Error(doc.error || `HTTP ${resp.status}`);
@@ -21252,12 +21302,14 @@ async function refreshSpawnPolicy() {
   // flight -- "" among the possibilities, which the daemon reads as its own
   // directory. Left alone, that list stood for the rest of the modal's life.
   if (!name) { refreshWorkflowChoices(); refreshNewWorktree(); return; }
+  // Asked during the form's opening, the reads after the report keep it
+  // (openingReads, claunch-az31y.2.1): they come after an await.
+  const opening = openingReadDepth > 0;
   const report = await spawnReport(name);
   if (newSpawnReportFor !== name) return;   // the pick moved on while we asked
   newSpawnReport = report;
-  syncSpawnMode();
-  refreshWorkflowChoices();
-  refreshNewWorktree();
+  const after = () => { syncSpawnMode(); refreshWorkflowChoices(); refreshNewWorktree(); };
+  if (opening) openingReads(after); else after();
 }
 
 /* The workspace a picked directory IS, by name. The picker's values are
@@ -34026,22 +34078,27 @@ async function openWorkflow(cwd, scope) {
   wfLastData = null;
   showView("wf");
   $("wf-view").innerHTML = "<p class='wf-note'>loading…</p>";
-  await refreshWf();
+  await refreshWf(true);
   wfPollTimer = setInterval(visiblePoll(refreshWf, () => wfPollTimer), 5000);
 }
 
-async function refreshWf() {
+/* `urgent`: the page's opening read, sent outside the read batch -- a
+   batched read waits out the batch window and then the slowest path beside
+   it (claunch-az31y.2.1). The 5 s poll stays batched. */
+async function refreshWf(urgent) {
   if (!wfCwd) return;
   const cwd = wfCwd, scope = wfScope;
   const request = ++wfRefreshRequest;
+  const readOpts = urgent === true ? { noBatch: true, urgent: true } : {};
   // The v2 read goes out beside the v1 one rather than after it: both land
   // in one batch, so a v2 run (the usual case) costs one round trip on the
   // daemon's loop instead of two (claunch-74t39). Its answer is only used
   // when the v1 slot says idle and points at v2.
   const v1Read = api(
-    `/api/cflow/run?cwd=${encodeURIComponent(wfCwd)}&scope=${encodeURIComponent(wfScope)}`
+    `/api/cflow/run?cwd=${encodeURIComponent(wfCwd)}&scope=${encodeURIComponent(wfScope)}`,
+    readOpts
   );
-  const v2Read = fetchCflow2Run(cwd, scope);
+  const v2Read = fetchCflow2Run(cwd, scope, readOpts);
   let data;
   try {
     const resp = await v1Read;
@@ -34525,14 +34582,24 @@ async function refreshSplit(kind = "run", target) {
   const want = rec.name;
   const view = rec.body;
   const stale = () => (target ? !target.isLive() : paneFor(kind) !== rec);
+  // Until the pane has drawn once its reads go outside the read batch, which
+  // would hold them for the batch window and the slowest path beside them;
+  // the 5 s poll after that stays batched (claunch-az31y.2.1).
+  const readOpts = rec.drawn ? {} : { noBatch: true, urgent: true };
   // A run is keyed by (cwd, scope) and the meta endpoint already answers
   // that resolution for a session — ask it rather than re-deriving the slot
   // rules here. null is "not asked yet"; "" is "asked, and there is none",
   // which unlike a failed ask is an answer, so the poll stops asking.
   if (rec.cwd === null) {
     let flow;
-    try {
-      const resp = await api(`/api/sessions/${encodeURIComponent(want)}/meta`);
+    // The details panel keeps the meta it read last (refreshSession): a
+    // session's run slot is in it, so the pane draws without asking again
+    // -- that read is a 170 kB answer taking 0.35-3 s (claunch-az31y.2.1).
+    const kept = typeof sessMetaKept !== "undefined" ? sessMetaKept.get(want) : null;
+    if (kept && kept.cflow && kept.cflow.cwd) {
+      flow = kept.cflow;
+    } else try {
+      const resp = await api(`/api/sessions/${encodeURIComponent(want)}/meta`, readOpts);
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) return;   // the poll will come back round
       flow = data.cflow || null;
@@ -34556,9 +34623,10 @@ async function refreshSplit(kind = "run", target) {
   // Beside the v1 read, in the same batch, as on the run page (refreshWf).
   const v1Read = api(
     `/api/cflow/run?cwd=${encodeURIComponent(rec.cwd)}` +
-    `&scope=${encodeURIComponent(rec.scope)}`
+    `&scope=${encodeURIComponent(rec.scope)}`,
+    readOpts
   );
-  const v2Read = fetchCflow2Run(rec.cwd, rec.scope);
+  const v2Read = fetchCflow2Run(rec.cwd, rec.scope, readOpts);
   let data;
   try {
     const resp = await v1Read;
@@ -34584,11 +34652,13 @@ async function refreshSplit(kind = "run", target) {
       return;
     }
     rec.lastData = null;
+    rec.drawn = true;
     renderCflow2Into(view, v2,
                      { after: () => refreshSplit(kind, target), host: "split", fullLink: true });
     return;
   }
   rec.lastData = data;
+  rec.drawn = true;
   renderSplit(rec, data);
 }
 
@@ -36545,33 +36615,39 @@ async function openNewSession(mesh) {
   // The page's own form is nobody's request: whatever an earlier Manual held
   // for its asker's profile is not this opening's (holdOpenerProfile).
   holdOpenerProfile($("new-session"), "");
-  // As in openSessionModal: the rows the poll leaves alone are read here.
-  refreshResumeChoices();
-  refreshParentChoices();
-  setSessionModalTab("new");
-  promptPackFormOpened();
-  applySessionModalRecall($("new-session"));
-  refreshScoreGoalDefault($("new-session"));
+  // As in openSessionModal: the rows the poll leaves alone are read here,
+  // and every read the opening starts goes out at once on its own
+  // (openingReads, claunch-az31y.2.1). The option sets are asked for before
+  // a #/new/<mesh> link's mesh list and roles are waited for, not after.
   pendingNewMesh = mesh || "";
+  const optionSets = openingReads(() => {
+    refreshResumeChoices();
+    refreshParentChoices();
+    setSessionModalTab("new");
+    promptPackFormOpened();
+    applySessionModalRecall($("new-session"));
+    refreshScoreGoalDefault($("new-session"));
+    if (typeof maybeLoadRemoteMeshes === "function") maybeLoadRemoteMeshes();
+    return Promise.all([
+      Promise.resolve(refreshWorkspaces()).catch(() => {}),
+      Promise.resolve(refreshProjects()).catch(() => {}),
+      Promise.resolve(refreshWorkflowChoices()).catch(() => {}),
+    ]);
+  });
   if (pendingNewMesh) {
     if (!(meshCache || []).some((m) => m.name === pendingNewMesh)) {
-      await refreshMeshList();
+      await openingReads(() => refreshMeshList());
     }
     syncOnboardPickers();
     const form = $("new-session");
-    if (form.mesh.value) await refreshRoles(form.mesh.value);
+    if (form.mesh.value) await openingReads(() => refreshRoles(form.mesh.value));
   }
-  if (typeof maybeLoadRemoteMeshes === "function") maybeLoadRemoteMeshes();
-  await Promise.all([
-    Promise.resolve(refreshWorkspaces()).catch(() => {}),
-    Promise.resolve(refreshProjects()).catch(() => {}),
-    Promise.resolve(refreshWorkflowChoices()).catch(() => {}),
-  ]);
+  await optionSets;
   syncOnboardPickers();
   // The usage readout is only asked for while the form is on screen
   // (renderNewUsage's own rule), so opening the page is what starts it —
   // boot's profile fill runs while the reader is somewhere else.
-  renderNewUsage();
+  openingReads(() => renderNewUsage());
 }
 
 /* The create form's mesh and workflow pickers. Both are lists the daemon
@@ -63151,10 +63227,10 @@ function cflow2Undecidable(journal) {
   return (journal || []).filter((e) => e.event === "left" && e.outcome === "undecidable");
 }
 
-async function fetchCflow2Run(cwd, scope) {
+async function fetchCflow2Run(cwd, scope, opts) {
   try {
     const resp = await api(`/api/cflow2/run?cwd=${encodeURIComponent(cwd)}` +
-                           `&scope=${encodeURIComponent(scope)}`);
+                           `&scope=${encodeURIComponent(scope)}`, opts || {});
     const doc = await resp.json().catch(() => ({}));
     return resp.ok ? doc : { error: doc.error || `HTTP ${resp.status}` };
   } catch {
@@ -64592,7 +64668,7 @@ async function refreshSession(urgent) {
   let data;
   try {
     const resp = await api(`/api/sessions/${encodeURIComponent(want)}/meta`,
-                           urgent === true ? { noBatch: true } : {});
+                           urgent === true ? { noBatch: true, urgent: true } : {});
     data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       // The body only: the head says which session this is, and that reading
@@ -67206,7 +67282,7 @@ function sessKeySection(s) {
   pick.title = "restart this session on another key of the same pool";
   pick.addEventListener("click", () => openKeyPicker(s.name, poolProfile));
   box.append(line, pick);
-  fetchKeyPool(poolProfile).then((pool) => {
+  fetchKeyPool(poolProfile, { urgent: true }).then((pool) => {
     if (!pool || !pool.pooled || (pool.keys || []).length < 2) {
       box.remove();
       return;
@@ -67425,9 +67501,23 @@ function sessReborrow(data) {
   // used to draw a profile picker out of the same response; claunch-credy
   // removed it (a profile move loses the pinned conversation), so only
   // `profile_details` is still read here.
+  //
+  // The models themselves come from `data.harness`; the snapshot only labels
+  // them. So the row is drawn now, from the labels the page already holds
+  // (the boot's profile read), and drawn again when the read below answers
+  // -- keeping a model the person picked meanwhile (claunch-az31y.2.1).
+  let modelPicked = false;
+  modelSel.addEventListener("change", () => { modelPicked = true; syncPicks(); });
+  const showModels = () => {
+    const picked = modelSel.value;
+    fillModels(baseProfileName(s.profile));
+    if (modelPicked) modelSel.value = picked;
+    syncPicks();
+  };
+  showModels();
   (async () => {
     try {
-      const resp = await api("/api/profiles");
+      const resp = await api("/api/profiles", { noBatch: true, urgent: true });
       const doc = await resp.json().catch(() => ({}));
       // Only the per-selector facts are read now (model_ids among them):
       // the rows to offer were the profile picker, which this form no longer
@@ -67438,9 +67528,7 @@ function sessReborrow(data) {
       }
     } catch { /* an older daemon: the model row still lists the aliases */ }
     if (sessReborrowBox !== form) return; // the panel moved on mid-flight
-    fillModels(baseProfileName(s.profile));
-    modelSel.addEventListener("change", () => syncPicks());
-    syncPicks();
+    showModels();
   })();
 
   const say = (msg, cls) => {
@@ -67464,7 +67552,7 @@ function sessReborrow(data) {
       // same check against old.harness before stopping anything.
       const runtimeSelector = s.profile && !s.profile.includes(":") && s.harness
         ? `${s.profile}:${s.harness}` : (s.profile || "");
-      doc = await readBorrowOptions(runtimeSelector);
+      doc = await readBorrowOptions(runtimeSelector, { noBatch: true, urgent: true });
     } catch (e) {
       readError = `cannot validate borrow candidates: ${e.message || e}`;
       say(readError, "wf-warning");
@@ -67608,7 +67696,10 @@ function sessReborrow(data) {
 const keyPools = new Map();        // profile -> {at, data}
 const keyPoolPending = new Map();  // profile -> Promise
 
-function fetchKeyPool(profile, { fresh = false } = {}) {
+/* `urgent`: a form opening on the pool reads it outside the batch
+   (claunch-az31y.2.1); the rail's reads stay batched. A read already in
+   flight answers either. */
+function fetchKeyPool(profile, { fresh = false, urgent = false } = {}) {
   if (!profile) return Promise.resolve(null);
   // `fresh` asks for a read, not for a second one. The rail asks once per
   // row, and a pool past its clock is past it for every row of that profile,
@@ -67616,7 +67707,8 @@ function fetchKeyPool(profile, { fresh = false } = {}) {
   // and every answer started a whole pass (claunch-rw7tw.1).
   const pending = keyPoolPending.get(profile);
   if (pending) return pending;
-  const req = api(`/api/profiles/${encodeURIComponent(profile)}/keys`)
+  const req = api(`/api/profiles/${encodeURIComponent(profile)}/keys`,
+                  urgent ? { noBatch: true, urgent: true } : {})
     .then(async (resp) => {
       const data = await resp.json().catch(() => null);
       const ok = resp.ok ? data : null;
@@ -69452,7 +69544,7 @@ function sessRunFoldFor(flow, unfold) {
   fold.addEventListener("toggle", () => {
     stopSessRun();
     if (!fold.open) return;
-    refreshSessRun();
+    refreshSessRun(true);
     sessRunTimer = setInterval(visiblePoll(refreshSessRun, () => sessRunTimer), 5000);
   });
   sessRunFold = fold;
@@ -69469,16 +69561,20 @@ function stopSessRun() {
   if (sessRunTimer) { clearInterval(sessRunTimer); sessRunTimer = null; }
 }
 
-async function refreshSessRun() {
+/* `urgent`: the fold's opening read, sent outside the read batch as the
+   run page's is (refreshWf, claunch-az31y.2.1); the 5 s poll stays batched. */
+async function refreshSessRun(urgent) {
   const fold = sessRunFold;
   if (!fold || !fold.open) return;
   const body = fold.querySelector(".sess-run-body");
+  const readOpts = urgent === true ? { noBatch: true, urgent: true } : {};
   // Beside the v1 read, in the same batch, as on the run page (refreshWf).
   const v1Read = api(
     `/api/cflow/run?cwd=${encodeURIComponent(fold.dataset.cwd)}` +
-    `&scope=${encodeURIComponent(fold.dataset.scope)}`
+    `&scope=${encodeURIComponent(fold.dataset.scope)}`,
+    readOpts
   );
-  const v2Read = fetchCflow2Run(fold.dataset.cwd, fold.dataset.scope);
+  const v2Read = fetchCflow2Run(fold.dataset.cwd, fold.dataset.scope, readOpts);
   let data;
   try {
     const resp = await v1Read;
@@ -69503,7 +69599,7 @@ async function refreshSessRun() {
       return;
     }
     renderCflow2Into(body, v2,
-                     { after: refreshSessRun, host: "fold", fullLink: true, archive: false });
+                     { after: () => refreshSessRun(), host: "fold", fullLink: true, archive: false });
     return;
   }
   renderSessRun(body, data);
@@ -70865,8 +70961,10 @@ let sessionParentMeta = {};   // parent name -> { meshes, handle }
 
 async function readParentMeshes(name) {
   if (sessionParentMeta[name]) return sessionParentMeta[name];
-  let doc = null;
-  try {
+  // The details panel's last read of that session answers it without a read
+  // of its own (refreshSession keeps it, claunch-az31y.2.1).
+  let doc = typeof sessMetaKept !== "undefined" ? sessMetaKept.get(name) || null : null;
+  if (!doc) try {
     doc = await api(`/api/sessions/${encodeURIComponent(name)}/meta`)
       .then((r) => (r.ok ? r.json() : null));
   } catch { doc = null; }
@@ -70924,6 +71022,10 @@ function renderSessionConnect() {
 }
 
 async function refreshSessionConnect(force = false) {
+  // Asked during the form's opening: the members read below comes after an
+  // await, so it carries the opening with it (openingReads) -- it is a 2 MB
+  // answer of about a second, and a batch beside it waited as long.
+  const opening = openingReadDepth > 0;
   const parent = spawnParent();
   const meta = parent ? await readParentMeshes(parent.name) : null;
   const mesh = parent ? sessionMeshNow(meta) : "";
@@ -70937,7 +71039,8 @@ async function refreshSessionConnect(force = false) {
   try {
     // Only the live members can be connected to, and the ended ones are
     // what makes this answer expensive (see refreshMeshView).
-    info = await api(`/api/mesh/${encodeURIComponent(mesh)}?state=current`)
+    info = await api(`/api/mesh/${encodeURIComponent(mesh)}?state=current`,
+                     opening ? { noBatch: true, urgent: true } : {})
       .then((r) => (r.ok ? r.json() : null));
   } catch { info = null; }
   if (sessionConnectFor !== key) return;   // the pick moved on while we asked
@@ -71192,6 +71295,11 @@ async function openSessionModal(opts = {}) {
   if (opts.spawnRequest) restoreNewFormPristine();
   // The rows the poll no longer keeps up behind a closed form
   // (claunch-p3i0n.1) are read here, on the way in.
+  // Every read started from here to the option sets' Promise.all is the
+  // box's opening: each goes out at once on its own (openingReads), not in
+  // the page's batch, where a 5 ms list waited for /api/git's second
+  // (claunch-az31y.2.1).
+  const optionSets = openingReads(() => {
   refreshResumeChoices();
   refreshParentChoices();
   setSessionModalTab(tab);
@@ -71217,12 +71325,14 @@ async function openSessionModal(opts = {}) {
   // The option sets the form stands on. Each failure degrades its own
   // field, exactly as it does on the page: a daemon that could not answer
   // about worktrees is not a reason to refuse to draw the form.
-  await Promise.all([
+  return Promise.all([
     Promise.resolve(refreshWorkspaces()).catch(() => {}),
     Promise.resolve(refreshProjects()).catch(() => {}),
     Promise.resolve(refreshWorkflowChoices()).catch(() => {}),
     Promise.resolve(refreshRoles(f.mesh.value || "")).catch(() => {}),
   ]);
+  });
+  await optionSets;
   if (sessionModal !== st) return;
   syncOnboardPickers();
   // Again, and deliberately: the fills above rebuild the role and workflow
@@ -71233,7 +71343,7 @@ async function openSessionModal(opts = {}) {
   spendSpawnSameDirectory(f, f._sessionView);
   syncSessionModalChrome();
   // See openNewSession: the readout is asked for once the form is on screen.
-  renderNewUsage();
+  openingReads(() => renderNewUsage());
 }
 
 /* Give the form back. The node returns to `#new-view` before the overlay is
@@ -71368,11 +71478,16 @@ async function spawnSameRailRow(name) {
    too (claunch-4g9ek); they are read before the box opens, because the form
    shows them beside the task. */
 async function openSpawnSame(s) {
-  const seed = spawnSameSeed(s, await spawnSameRailRow(s.name));
   // The opening's images and files travel with its text (claunch-4g9ek):
   // "another one like this" means what this session was given, and an
-  // opening is often a screenshot and a capture beside the words.
-  const attached = await spawnSameAttachments(s.name);
+  // opening is often a screenshot and a capture beside the words. The two
+  // reads the box waits for go out together, at once (openingReads,
+  // claunch-az31y.2.1): one after the other, in the batch, they were two
+  // batch windows before the box opened.
+  const [row, attached] = await Promise.all(openingReads(() => [
+    spawnSameRailRow(s.name), spawnSameAttachments(s.name),
+  ]));
+  const seed = spawnSameSeed(s, row);
   // Carried even when empty (claunch-4g9ek review): the form's held
   // attachments survive a cancelled box as a draft, so a seed that said
   // nothing about them would leave the previous box's -- another opening's --

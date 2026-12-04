@@ -84,7 +84,7 @@ function QaPaneModule(deps) {
     const want = name;
     try {
       const resp = await api(`/api/qa?session=${encodeURIComponent(want)}`,
-                             urgent === true ? {noBatch: true} : {});
+                             urgent === true ? {noBatch: true, urgent: true} : {});
       const doc = await resp.json().catch(() => ({}));
       if (mine !== seq || want !== name) return;
       if (!resp.ok) { error = doc.error || `HTTP ${resp.status}`; render(); return; }

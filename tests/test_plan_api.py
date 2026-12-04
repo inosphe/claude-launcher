@@ -193,6 +193,23 @@ def test_joint_tree_reads_the_live_parent(tmp_path):
     run(tmp_path, scenario)
 
 
+def test_joint_live_keeps_the_trees_the_page_draws(tmp_path):
+    """claunch-az31y.2.1: ``live=1`` drops the trees whose sessions have all
+    ended -- the plan page draws none of them, and their step trees were
+    most of the 4 MB answer it waited for."""
+    async def scenario(req, mgr):
+        await req("POST", "/api/plan", PLAN)
+        await req("POST", "/api/plan", {**PLAN, "session": "s2", "by": "s2"})
+        both = (await req("GET", "/api/plan/joint?steps=1"))["groups"]
+        assert sorted(g["root"] for g in both) == ["s2", "s29"]   # s1 hangs under its parent s29
+        mgr.sessions["s2"].exited = True
+        live = (await req("GET", "/api/plan/joint?steps=1&live=1"))["groups"]
+        assert [g["root"] for g in live] == ["s29"]
+        assert live[0]["members"][-1]["tree"][0]["id"] == "d1"
+        assert len((await req("GET", "/api/plan/joint?steps=1"))["groups"]) == 2
+    run(tmp_path, scenario)
+
+
 def test_rounds_open_seal_list_and_read(tmp_path):
     """claunch-r3j1o.1: POST /api/plan/round, GET /api/plan/rounds and
     GET /api/plan?round=."""

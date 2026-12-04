@@ -83,7 +83,7 @@ function makeBeadsTreePane({ root, session, request }) {
     const mine = ++seq;
     try {
       const out = await request(`/api/sessions/${encodeURIComponent(session)}/beads/tree`,
-                                urgent === true ? {noBatch: true} : undefined);
+                                urgent === true ? {noBatch: true, urgent: true} : undefined);
       if (mine !== seq) return;
       data = out; error = "";
     } catch (exc) {

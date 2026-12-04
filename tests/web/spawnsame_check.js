@@ -78,7 +78,7 @@ check("switching to New session spends the held directory",
 // statement before the closing brace.
 {
   const openerSrc = slice("openSessionModal");
-  const fills = openerSrc.indexOf("await Promise.all");
+  const fills = openerSrc.search(/await (Promise\.all|optionSets)/);
   check("...and openSessionModal asks again once the workspace list has landed",
         fills >= 0 &&
         openerSrc.indexOf("spendSpawnSameDirectory(f, f._sessionView)") > fills);
@@ -479,7 +479,7 @@ check("...and a start-input seed with it",
     openSessionModal: async (opts) => made.push(opts),
   };
   vm.createContext(octx);
-  vm.runInContext(slice("openSpawnSame") + "\nthis.f = openSpawnSame;", octx);
+  vm.runInContext("let openingReadDepth = 0;\n" + slice("openingReads") + "\n" + slice("openSpawnSame") + "\nthis.f = openSpawnSame;", octx);
   await octx.f({ name: "s9", status: "busy", cwd: "C:/repo", task: "t" });
   const opts = made[0] || {};
   const seeded = opts.seed || {};

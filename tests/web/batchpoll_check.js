@@ -91,6 +91,10 @@ function build(handler, extra = {}) {
     slice("batchable"),
     slice("batchQueue"),
     slice("batchFlush"),
+    slice("flushReads"),
+    slice("urgentReadable"),
+    slice("urgentRead"),
+    "let openingReadDepth = 0;",
     // The control socket is down for every check in this file, which is what
     // makes them the HTTP fallback's tests: the reads below are the ones the
     // page issues when the socket it prefers is not available.

@@ -599,24 +599,51 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
         return out
 
     async def with_steps(groups: list) -> list:
+        """Every planned member's step tree, read in one thread hop: one hop
+        per member made the plan page's tree wait 2-4 s for ~850 plans
+        (claunch-az31y.2.1)."""
+        names = [m["session"] for g in groups for m in g["members"] if m.get("has_plan")]
+
+        def read_all() -> dict:
+            out = {}
+            for name in names:
+                try:
+                    out[name] = plans.get(name)
+                except plan_store.PlanError:
+                    out[name] = None
+            return out
+
+        read = await asyncio.to_thread(read_all) if names else {}
         for g in groups:
             for m in g["members"]:
-                if not m.get("has_plan"):
-                    continue
-                plan, err = await call(plans.get, m["session"])
-                m["tree"] = step_tree((plan or {}).get("steps") or []) if not err else []
+                if m.get("has_plan"):
+                    m["tree"] = step_tree((read.get(m["session"]) or {}).get("steps") or [])
         return groups
+
+    def live_sessions() -> set:
+        """The sessions the plan overview lists by default: neither archived
+        nor exited (h_overview without ``all``)."""
+        from . import session as session_mod
+        return {s.sdef.name for s in manager.list()
+                if not s.exited
+                and session_mod.session_category(s) != session_mod.CATEGORY_ARCHIVED}
 
     async def h_joint(request):
         """``steps=1`` adds each planned member's step tree as ``tree``, for
-        the plan page's tree view (``steps`` there is the rail's count)."""
+        the plan page's tree view (``steps`` there is the rail's count).
+        ``live=1`` keeps only the trees holding a session the overview lists
+        by default -- the ones the page draws (claunch-az31y.2.1)."""
         session = request.query.get("session") or ""
         steps = request.query.get("steps") in ("1", "true", "yes")
+        live = request.query.get("live") in ("1", "true", "yes")
         rail, err = await call(plans.rail)
         if err:
             return err
         if not session:
             groups = plan_joint.groups(rail, parent_of)
+            if live:
+                shown = live_sessions()
+                groups = [g for g in groups if any(m["session"] in shown for m in g["members"])]
             return web.json_response({"groups": await with_steps(groups) if steps else groups})
         group = plan_joint.group_of(rail, parent_of, session)
         if group and steps:
