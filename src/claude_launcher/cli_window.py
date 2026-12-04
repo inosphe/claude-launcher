@@ -598,7 +598,15 @@ def _cmd_refs(args) -> int:
     """The measuring refs of window requests (claunch-i5bqz.19): the local
     ``refs/claunch/window/*`` and the remote ``refs/claunch/pool/*``. A dry
     run unless ``--apply``; only orphans (no request or job accounts for them)
-    are ever deleted, and deleting is a person's: a session is refused."""
+    are ever deleted, and deleting is a person's: a session is refused.
+
+    ``--preview`` reads the landing preview refs instead
+    (``daemon/preview_refs.py``, claunch-c3o8x): ``refs/claunch/preview/*``,
+    which nothing used to reclaim. ``--older-than`` defaults to
+    :data:`PREVIEW_DEFAULT_OLDER_THAN` days and the plan prints the age it
+    used; it follows the same dry-run-unless-``--apply`` shape."""
+    if getattr(args, "preview", False):
+        return _cmd_preview_refs(args)
     client = _client()
     if client is None:
         return 2
@@ -627,6 +635,89 @@ def _cmd_refs(args) -> int:
         print(f"  deleted {row.get('where')} {row.get('ref')}")
     for row in out.get("refused") or []:
         print(f"  kept {row.get('ref')}: {row.get('why')}")
+    return 0
+
+
+#: The age ``--preview`` counts from when ``--older-than`` is left out
+#: (2026-12-03 user decision, th-e35274). Two weeks: requiring the argument
+#: meant a forgotten one read as "nothing happened", and a typo
+#: (``30`` -> ``3``) costs the same whether or not a default exists. The
+#: real guard against deleting too much is the plan being the default --
+#: nothing is deleted without ``--apply``, and the plan prints the age it
+#: used.
+PREVIEW_DEFAULT_OLDER_THAN = 14.0
+
+
+def _cmd_preview_refs(args) -> int:
+    """The landing preview refs (``refs/claunch/preview/*``, claunch-c3o8x).
+
+    A plan unless ``--apply``; only a person may apply. ``--older-than``
+    defaults to :data:`PREVIEW_DEFAULT_OLDER_THAN` days. The daemon judges
+    (it alone knows which worktrees, sessions and landing rows still read a
+    ref); this command only reads its answer.
+    """
+    age = getattr(args, "older_than", None)
+    if age is None:
+        age = PREVIEW_DEFAULT_OLDER_THAN
+    top = getattr(args, "repo", None) or os.getcwd()
+    client = _client()
+    if client is None:
+        return 2
+    from urllib.parse import quote
+
+    query = f"?top={quote(top)}&older_than={age:g}"
+    try:
+        plan = client.get("/api/preview-refs" + query)
+    except daemon_client.DaemonClientError as exc:
+        # ``status`` is the daemon's own answer. 404 means this daemon
+        # predates the endpoint (the code is installed, the process is not),
+        # and only that case is worth a restart. ``None`` means no answer
+        # came at all -- an unreachable daemon is a different problem, and a
+        # message that reads "404" only by accident is not this one.
+        if exc.status == 404:
+            print(
+                f"claunch window refs --preview: the daemon does not have "
+                f"/api/preview-refs yet -- restart the daemon to load it ({exc})",
+                file=sys.stderr,
+            )
+        else:
+            print(f"claunch window refs --preview: {exc}", file=sys.stderr)
+        return 2
+    counts = plan.get("counts") or {}
+    candidates = plan.get("candidates") or []
+    kept = plan.get("kept") or []
+    if args.all:
+        for row in candidates:
+            print(f"  delete  {row.get('ref')}  {row.get('age_days')}d  ({row.get('sha', '')[:12]})")
+        for row in kept:
+            print(f"  keep    {row.get('ref')}  {row.get('why')}")
+    print(f"{counts.get('before', plan.get('total', 0))} preview ref(s): "
+          f"{counts.get('candidates', len(candidates))} would be deleted, "
+          f"{counts.get('kept', len(kept))} kept "
+          f"(--older-than {plan.get('older_than_days', age):g} days)")
+    if not args.clean:
+        return 0
+    if not args.apply:
+        print(f"dry run: would delete {len(candidates)} preview ref(s) -- pass --apply")
+        return 0
+    try:
+        out = client.post("/api/preview-refs/cleanup",
+                          {"top": top, "older_than": age})
+    except daemon_client.DaemonClientError as exc:
+        print(f"claunch window refs --preview: {exc}", file=sys.stderr)
+        return 1
+    for ref in out.get("deleted") or []:
+        print(f"  deleted {ref}")
+    for row in out.get("failed") or []:
+        print(f"  kept {row.get('ref')}: {row.get('why')}")
+    before = (out.get("before") or {})
+    after = (out.get("after") or {})
+    print(f"{len(out.get('deleted') or [])} deleted "
+          f"({before.get('total', '?')} -> {after.get('total', '?')} preview ref(s)"
+          + (f", mode {out['mode']}" if out.get("mode") else "") + ")")
+    if out.get("failed"):
+        print(f"{len(out['failed'])} ref(s) were not deleted -- see above", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -930,13 +1021,22 @@ def register(sub) -> None:
     p = wsub.add_parser(
         "refs",
         help="the measuring refs of window requests (refs/claunch/window/*, "
-        "refs/claunch/pool/*): list them, and clean up the orphans",
+        "refs/claunch/pool/*): list them, and clean up the orphans; "
+        "--preview reads the landing preview refs instead",
     )
     p.add_argument("--all", action="store_true", help="also list the live ones")
     p.add_argument("--clean", action="store_true",
                    help="delete the orphans (a dry run unless --apply; a person's, "
                    "refused inside a managed session)")
     p.add_argument("--apply", action="store_true", help="with --clean: really delete")
+    p.add_argument("--preview", action="store_true",
+                   help="read refs/claunch/preview/* (landing previews nothing used "
+                   "to reclaim) instead of the window/pool refs")
+    p.add_argument("--older-than", type=float, metavar="DAYS",
+                   help=f"with --preview: only refs whose commit is at least this "
+                   f"many days old (default: {PREVIEW_DEFAULT_OLDER_THAN:g})")
+    p.add_argument("--repo", metavar="PATH",
+                   help="with --preview: the repository to read (default: here)")
     p.set_defaults(func=_cmd_refs)
 
     p = wsub.add_parser("release", help="hand a grant back")

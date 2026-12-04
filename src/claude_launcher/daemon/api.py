@@ -1643,6 +1643,12 @@ def build_app(
     # requests lent to the pool's workers, their results carried back.
     from . import pool_scheduler
     pool_scheduler.install(app)
+    # Landing preview refs nobody reclaims (daemon/preview_refs.py,
+    # claunch-c3o8x): a plan by default, a person's --apply to delete. Kept
+    # out of the pool's scan on purpose -- that one is swept without a
+    # person (see preview_refs's module docstring).
+    from . import preview_refs
+    preview_refs.install(app, r)
     r.add_get("/api/window/limits", h_window_limits)
     r.add_put("/api/window/limits", h_window_set_limits)
     r.add_post("/api/auth/session", h_auth_session)

@@ -889,7 +889,9 @@ worker가 가져갈 커밋은 요청이 스스로 보고한다. 요청마다 클
   `pool_ref_grace`초 동안 계속 그렇게 보이면 삭제한다(push가 진행 중인 ref를 지우지 않기
   위한 유예). 점검은 등록된 workspace의 저장소마다 `refs/claunch/window/*`와 remote의
   `refs/claunch/pool/*`만 보고, 그 밖의 ref(`refs/claunch/preview/*`, 브랜치)는 어떤 경로로도
-  지우지 않는다.
+  지우지 않는다. preview ref는 이 자동 경로가 지우지 않지만 회수 주체가 따로 있다 —
+  `claunch window refs --preview [--older-than N] [--clean [--apply]]`(기본 계획, 삭제는 사람만,
+  14일 기본값)이고 정본은 `daemon/preview_refs.py`다(claunch-c3o8x).
 - 정리(수동): `GET /api/pool/refs`가 ref 목록과 상태(`live`, `orphan`, `unreachable`)를 낸다.
   `POST /api/pool/refs/cleanup {apply, refs}`는 orphan만 삭제한다(`refs` 없음 = 모든
   orphan, `apply` 없음 = 무엇이 지워질지만). 요청·job이 가리키는 ref와 풀 이름공간 밖의 ref는

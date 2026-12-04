@@ -6342,6 +6342,37 @@ claunch window refs --clean            # dry run: what would be deleted
 claunch window refs --clean --apply    # delete the orphans
 ```
 
+#### Landing preview refs
+
+A different namespace has a different owner: `refs/claunch/preview/<branch>` is
+the merge `tools/preview_land.py` (or `tools/merge_ready.py`) measured, left for
+the leader's landing checks to read. Nothing used to delete them; on 2026-12-03
+this machine held 1,866 of them. `--preview` plans their cleanup, judged by the
+daemon. `--older-than` defaults to **14 days**; the plan always prints the age it
+used, so a wrong number is visible before anything is deleted:
+
+```
+claunch window refs --preview                            # the plan at the 14-day default; deletes nothing
+claunch window refs --preview --older-than 30 --all      # another horizon, naming every kept ref and why
+claunch window refs --preview --clean                    # dry run: what would be deleted
+claunch window refs --preview --clean --apply            # delete them
+```
+
+Age is the commit's age (`%(committerdate:unix)`; a preview ref is a plain
+commit), not when the ref was written. A ref is kept however old it is when
+anything still reads it: a detached worktree's HEAD is an ancestor of its
+commit (for such a checkout that ref is often the only evidence `claunch
+worktree prune` has, and `cli_worktree._reachable` asks the same descendant
+question), a live session works on its branch, or a landing row of a run that
+has not finished reads it with that row still unsettled. Deletion is one `git
+update-ref --stdin` transaction carrying the sha the plan read. A `prepare`
+that refuses (a ref moved since the plan was read) leaves every ref where it
+was and lists each candidate as failed — on a git with transactions (2.30 and
+newer) the batch is all or nothing, and the one-at-a-time fallback is used only
+on a git without `start`. The deletion is a person's, like `--clean`: the
+daemon refuses it from a managed session, and it needs a daemon that has `GET
+/api/preview-refs` (restart to load it).
+
 ### Stopping a lease that is stuck
 
 A worker reports progress when it moves (fetch, checkout, setup, testing,
