@@ -789,3 +789,46 @@ def test_a_sampled_stall_reports_sampler_lag_gc_overlap_and_fault_delta():
     assert round(kw["thread_lag"], 3) == 1.95
     assert kw["gc"][1] == 1 and round(kw["gc"][0], 3) == 1.5
     assert kw["majflt"] == 4 and kw["rss_delta"] == 20 * 1048576
+
+
+def test_a_pause_that_starts_between_samples_reports_the_sampler_late():
+    # claunch-1o4bz.3 review: a whole-process pause that begins while the loop
+    # is healthy freezes the sampler in _run's own wait. That wait's overshoot
+    # and the /proc reading taken before it belong to the stall; read after
+    # the stall is noticed they say "sampler on time, no faults".
+    now = [100.0]
+    sampler = StallSampler(threshold=1.0, interval=0.1, sample_interval=0.05,
+                           clock=lambda: now[0], poke=lambda: None)
+    stats = iter([(10, 500 * 1048576), (13, 510 * 1048576), (13, 510 * 1048576)])
+    sampler._proc_stat = lambda: next(stats)
+    reports = []
+    sampler.report = lambda *a, **kw: reports.append((a, kw))
+    # One outer wait comes back 6.9 s late (the pause); the loop beats on the
+    # sampler's next tick, so _sample_stall's own wait is on time.
+    waits = iter([0.05 + 6.9, 0.05])
+
+    class Stop:
+        def __init__(self):
+            self.done = False
+
+        def is_set(self):
+            return self.done
+
+        def wait(self, t):
+            try:
+                now[0] += next(waits)
+            except StopIteration:
+                self.done = True
+                return True
+            if now[0] > 106.96:
+                sampler._beat = now[0]  # the loop woke right after
+            return False
+
+    sampler._stop = Stop()
+    sampler._beat = 100.0
+    sampler._run()
+    (args, kw), = reports
+    stalled = args[0]
+    assert stalled > 6.5
+    assert kw["thread_lag"] >= stalled - 0.1
+    assert kw["majflt"] == 3 and kw["rss_delta"] == 10 * 1048576

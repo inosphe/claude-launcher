@@ -47,7 +47,7 @@ import os
 import signal
 import threading
 import time
-from typing import Callable, Deque, List, Optional, Tuple
+from typing import Any, Callable, Deque, List, Optional, Tuple
 
 #: Seconds between wake-ups. Short enough to catch a stall a person notices
 #: (100 ms), cheap enough to be nothing (ten timer callbacks a second).
@@ -84,6 +84,11 @@ TOP_READY = 8
 #: taken before it are lost; starting at half and dropping the ones that end
 #: short doubles the samples of a stall just over the threshold.
 SAMPLE_FROM = 0.5
+
+#: ``stat0`` not passed to :meth:`StallSampler._sample_stall` (``None`` is a
+#: real reading: no /proc).
+_UNREAD: Any = object()
+
 #: Samples kept per stall at most (a stall of minutes would otherwise grow
 #: the counter for its whole length); the duration is still measured.
 MAX_SAMPLES = 2000
@@ -314,22 +319,40 @@ class StallSampler:
         return self._clock() - beat - self.interval
 
     def _run(self) -> None:
-        while not self._stop.wait(self.sample_interval):
+        # A whole-process pause that starts while the loop is healthy freezes
+        # this thread in the wait below, not in _sample_stall's: how late this
+        # wait came back, and the /proc reading taken before it, are the
+        # pause's own values. Measured after the stall was noticed they read
+        # as "this thread on time, no faults" -- the opposite answer.
+        stat = self._proc_stat()
+        while True:
+            asleep = self._clock()
+            if self._stop.wait(self.sample_interval):
+                return
+            late = max(0.0, self._clock() - asleep - self.sample_interval)
             beat = self._beat
-            if self._late(beat) < self.threshold * SAMPLE_FROM:
-                continue
-            self._sample_stall(beat)
+            if self._late(beat) >= self.threshold * SAMPLE_FROM:
+                self._sample_stall(beat, thread_lag=late, stat0=stat)
+            stat = self._proc_stat()
 
-    def _sample_stall(self, beat: float) -> None:
+    def _sample_stall(
+        self, beat: float, thread_lag: float = 0.0, stat0: Any = _UNREAD,
+    ) -> None:
+        """Sample one stall from ``beat`` until the loop beats again.
+
+        ``thread_lag`` is how late this thread's wake-up that noticed the
+        stall came back; ``stat0`` the (major faults, RSS) reading taken
+        before that wake-up. Without one it is read here.
+        """
         counts: "collections.Counter[Tuple[str, ...]]" = collections.Counter()
         self._pending.clear()
-        stat0 = self._proc_stat()
+        if stat0 is _UNREAD:
+            stat0 = self._proc_stat()
         self._collecting = True
         pokes = 0
         # This thread is the one that is not the loop: how late its own
         # wake-ups come tells a whole-process pause (both late) from the loop
         # alone being held (this thread on time) -- claunch-1o4bz.3.
-        thread_lag = 0.0
         try:
             while self._beat == beat and not self._stop.is_set():
                 if pokes < MAX_SAMPLES:
