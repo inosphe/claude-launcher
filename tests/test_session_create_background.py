@@ -84,21 +84,65 @@ def _serving(scenario, tmp_path, *, image_paste_keys=None):
     asyncio.run(run())
 
 
+def _flat(text: str) -> str:
+    """``text`` with every whitespace character taken out."""
+    return "".join(text.split())
+
+
 async def _screen(session, needle: str, timeout: float = 15.0) -> str:
     """The session's whole screen once ``needle`` is on it ('' if never).
 
-    Read with its line breaks taken out. The harness echoes each line while
-    the terminal still echoes the paste, so an echo can start mid-row and
-    wrap at the screen's width (``echo:opening of x`` / ``21``); a needle
-    split that way would read as never typed in."""
+    Read flat (:func:`_flat`): line breaks and spaces taken out, of the
+    screen and of ``needle`` alike, so look for and count other texts in it
+    through :func:`_flat` too. The harness echoes each line while the
+    terminal still echoes the paste, so an echo can start mid-row and wrap
+    at the screen's width (``echo:opening of x`` / ``21``). Rows are read
+    right-trimmed, so a wrap that falls on a space loses that space as well
+    (``echo:opening of`` / ``x20`` joins as ``ofx20``, claunch-zpyur); a
+    needle split either way would read as never typed in."""
+    want = _flat(needle)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         await session.screen_synced()
-        text = "".join(session.capture(history=True) + session.capture())
-        if needle in text:
+        text = _flat("".join(session.capture(history=True) + session.capture()))
+        if want in text:
             return text
         await asyncio.sleep(0.1)
     return ""
+
+
+class _Rows:
+    """A session whose screen is ``rows``, as :meth:`Session.capture` reads
+    them: one right-trimmed string per row."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    async def screen_synced(self):
+        pass
+
+    def capture(self, *, history=False):
+        return [] if history else list(self.rows)
+
+
+@pytest.mark.parametrize("rows", [
+    # the echo started mid-row and wrapped on the space after "of": the
+    # trimmed row ends "of", the next row starts "x20" (claunch-zpyur)
+    ["user to type one.echo:opening of", "x20", "echo:"],
+    # ... on the space after "opening"
+    ["user to type one.echo:opening", "of x20"],
+    # ... inside a word (12669acce)
+    ["user to type one.echo:opening of x", "20"],
+])
+def test_a_needle_wrapped_at_the_screen_width_is_found(rows):
+    """claunch-zpyur. A wrap that falls on a space loses it to the row's
+    trim; the needle is still on the screen and is found, and counted once."""
+    async def run():
+        screen = await _screen(_Rows(rows), "echo:opening of x20", timeout=1)
+        assert screen, rows
+        assert screen.count(_flat("echo:opening of x20")) == 1, screen
+
+    asyncio.run(run())
 
 
 @pytest.fixture
@@ -181,11 +225,11 @@ def test_a_delivery_made_while_the_opening_is_composed_follows_it(home, tmp_path
         assert await asyncio.wait_for(early, 30) is True
         screen = await _screen(session, "echo:early bird")
         assert screen, "the held delivery never landed"
-        # Read as one string: the terminal wraps long lines anywhere, the
-        # needles included. The first sight of each text is where the
-        # terminal echoed what was typed, in the order it was typed.
-        flat = screen.replace("\n", "")
-        assert flat.index("the opening task") < flat.index("early bird"), screen
+        # Read flat: the terminal wraps long lines anywhere, the needles
+        # included. The first sight of each text is where the terminal
+        # echoed what was typed, in the order it was typed.
+        assert (screen.index(_flat("the opening task"))
+                < screen.index(_flat("early bird"))), screen
 
     _serving(scenario, tmp_path)
 
@@ -723,7 +767,7 @@ def test_a_hold_whose_opening_is_still_being_typed_gets_it_once(
         assert screen, "the woken session never got its opening"
         await asyncio.sleep(2.5)  # a second copy would be in by now
         screen = await _screen(back, "echo:opening of x18")
-        assert screen.count("echo:opening of x18") == 1, screen
+        assert screen.count(_flat("echo:opening of x18")) == 1, screen
 
     _serving(scenario, tmp_path)
 
@@ -825,7 +869,7 @@ def test_an_opening_cut_off_mid_paste_missing_from_the_conversation_is_typed_onc
             "the resumed session never got its opening"
         await asyncio.sleep(1.5)
         screen = await _screen(back, "echo:opening of x20")
-        assert screen.count("echo:opening of x20") == 1, screen
+        assert screen.count(_flat("echo:opening of x20")) == 1, screen
 
     _serving(scenario, tmp_path)
 
@@ -867,7 +911,7 @@ def test_a_cut_off_opening_framed_like_other_blocks_is_typed_again_when_only_the
             "a conversation holding only another framed block hid the opening"
         await asyncio.sleep(1.5)
         screen = await _screen(back, "echo:opening of x25")
-        assert screen.count("echo:opening of x25") == 1, screen
+        assert screen.count(_flat("echo:opening of x25")) == 1, screen
 
     _serving(scenario, tmp_path)
 
