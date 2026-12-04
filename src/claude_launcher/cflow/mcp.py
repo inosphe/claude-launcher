@@ -817,6 +817,23 @@ _V2_COUNTERPART = {
 }
 
 
+#: ``landing_queue`` from a v2 run that declares no ``landing`` collection --
+#: a worker's run. The tool lists the requests a run *receives*; the worker's
+#: own request sits in its parent's (or the leader's) queue. s6451-ea (gds6,
+#: 2026-12-04) called it to check its own landing and was told the tool was a
+#: v1 one and to use flow_status, neither of which answers that (claunch-n9olu).
+_LANDING_QUEUE_V2_REFUSAL = (
+    "no landing queue here: this session's cflow v2 run declares no 'landing' "
+    "collection, so 'landing_queue' has nothing to list -- it lists the landing "
+    "requests a run receives (a leader's or a stack run's). Your own landing "
+    "request is filed in the queue of the run that lands it (your parent's or "
+    "the mesh leader's): the 'landing request routed' block the daemon typed "
+    "here names that queue. Whether your tip has landed is your own run's to "
+    "judge: its landing-wait step measures it, and flow_status shows where "
+    "the run stands"
+)
+
+
 def _v2_run_here(run: Optional[str]) -> bool:
     """This session drives a cflow v2 run in this directory (and the call
     names no v1 sub run)."""
@@ -856,6 +873,8 @@ def call_tool(name: str, args: dict) -> dict:
     except state_mod.StateError as exc:
         if "no active cflow run" not in str(exc) or not _v2_run_here(_run_arg(name, args)):
             raise
+        if name == "landing_queue":
+            raise engine.CflowError(_LANDING_QUEUE_V2_REFUSAL) from exc
         raise engine.CflowError(
             f"no cflow v1 run here: this session drives a cflow v2 run, and v1 tools "
             f"('{name}') do not reach it. Use the flow_* tools -- "
