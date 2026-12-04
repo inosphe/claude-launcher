@@ -77,6 +77,45 @@ def config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
             "interval": interval if interval > 0 else TICK}
 
 
+class MemoryNotified:
+    """The record of releases already announced, in memory (tests)."""
+
+    def __init__(self) -> None:
+        self._keys: set = set()
+
+    def has(self, key: str) -> bool:
+        return key in self._keys
+
+    def add(self, key: str) -> None:
+        self._keys.add(key)
+
+
+class NotifiedLog(MemoryNotified):
+    """The same record, kept in ``<daemon dir>/hold-until-notified.jsonl``.
+
+    Append-only (``journal``): a restart reads it back, so a release the
+    previous daemon already announced is not announced again, and one whose
+    comment landed but whose notice did not go out is found by its missing
+    entry."""
+
+    def __init__(self, path=None) -> None:
+        super().__init__()
+        from .. import journal
+        from . import paths
+
+        self.path = path or (paths.daemon_dir() / "hold-until-notified.jsonl")
+        self._keys = {str(e.get("key")) for e in journal.read(self.path, events=["notified"])}
+
+    def add(self, key: str) -> None:
+        from datetime import datetime, timezone
+
+        from .. import journal
+
+        super().add(key)
+        journal.append(self.path, "notified", {"key": key},
+                       at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"))
+
+
 def _change_key(issue: Dict[str, Any]) -> Tuple[str, int]:
     return (str(issue.get("updated_at") or ""), int(issue.get("comment_count") or 0))
 
@@ -110,9 +149,14 @@ class Clock:
                  notify: Callable[[Any, Dict[str, Any], hu.Hold, str, str], Any],
                  cfg: Optional[Dict[str, Any]] = None,
                  interval: Optional[float] = None, initial: Optional[float] = None,
-                 max_reads: int = MAX_READS):
+                 max_reads: int = MAX_READS, notified: Any = None):
         self.boards, self.issues, self.comments = boards, issues, comments
         self.write, self.notify = write, notify
+        #: Releases already announced (``has``/``add``).
+        self.notified = notified if notified is not None else MemoryNotified()
+        #: ``(board, issue) -> comments`` of an issue the daemon has written a
+        #: mark on, until its notices are confirmed.
+        self._marked: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
         self.cfg = cfg
         self.interval = interval
         self.initial = INITIAL if initial is None else initial
@@ -193,6 +237,10 @@ class Clock:
             unread += max(0, len(todo) - budget)
             batch, budget = todo[:budget], max(0, budget - len(todo))
             await self._read(board, name, by_id, batch, record)
+            for iid in batch:
+                comments = self._marked.pop((name, iid), None)
+                if comments is not None:
+                    rows += await self._tell_owed(board, name, by_id[iid], comments, record)
             for (bname, iid), found in list(self._holds.items()):
                 if bname != name or iid not in by_id:
                     continue
@@ -215,6 +263,8 @@ class Clock:
                     return
             key = (name, iid)
             self._seen[key] = _change_key(by_id[iid])
+            if self._marks(comments):
+                self._marked[key] = comments
             found = hu.unresolved(comments)
             if found:
                 self._holds[key] = found
@@ -241,23 +291,92 @@ class Clock:
             row["no_dep"] = not self._has_dep(issue)
         key = (name, iid)
         try:
+            if state in (RELEASABLE, UNMERGED_STATE):
+                # A write that landed but answered with an error would repeat
+                # on retry: read the issue's comments once more right before
+                # writing (a rare event) and stand down when the record is there.
+                fresh = await self.comments(board, iid)
+                self._comments[key] = fresh
+                if state == RELEASABLE and not any(
+                        h.index == hold.index for h in hu.unresolved(fresh)):
+                    self._forget(key, hold)
+                    self._seen.pop(key, None)
+                    owed = await self._tell_owed(board, name, issue, fresh, record)
+                    row["state"] = "unnotified" if owed else "released"
+                    return row
             if state == RELEASABLE:
                 text = hu.daemon_release_text(hold, hu.merged_hash(prereq.get("close_reason")))
                 await self.write(board, iid, text)
                 record["released"].append(f"{name}/{iid}")
                 self._forget(key, hold)
                 self._seen.pop(key, None)       # re-read: the release is now a comment
-                self.notify(board, issue, hold, "released", text)
-                row["state"] = "released"
+                self._announce(board, name, issue, hold, "released", text, row)
             elif state == UNMERGED_STATE and not self._written(key, UNMERGED, hold):
                 text = unmerged_text(hold, prereq)
                 await self.write(board, iid, text)
                 record["unmerged"].append(f"{name}/{iid}")
                 self._seen.pop(key, None)
-                self.notify(board, issue, hold, "unmerged", text)
+                self._announce(board, name, issue, hold, "unmerged", text, row)
         except Exception as exc:  # noqa: BLE001 -- a failed write is retried next pass
             record["errors"].append(f"{name}/{iid}: {exc}")
         return row
+
+    @staticmethod
+    def _nkey(name: str, iid: str, hold: hu.Hold, kind: str) -> str:
+        return f"{name}|{iid}|{hold.tip}|{kind}"
+
+    def _announce(self, board: Any, name: str, issue: Dict[str, Any], hold: hu.Hold,
+                  kind: str, text: str, row: Dict[str, Any]) -> None:
+        """Tell the receiver once and record it. A notice nobody could take
+        stays unrecorded and shows in the list as ``unnotified``."""
+        if self.notify(board, issue, hold, kind, text) is False:
+            row["state"] = "unnotified"
+            return
+        self.notified.add(self._nkey(name, str(issue.get("id")), hold, kind))
+        if kind == "released":
+            row["state"] = "released"
+
+    @staticmethod
+    def _marks(comments: List[Dict[str, Any]]) -> List[Tuple[hu.Hold, str, str]]:
+        """The daemon's own marks in ``comments``: ``(hold, kind, text)`` for a
+        release it wrote or an unmerged-prerequisite note it wrote."""
+        out: List[Tuple[hu.Hold, str, str]] = []
+        for h in hu.holds(comments):
+            if h.kind != hu.UNTIL:
+                continue
+            rel = hu.releases(h, comments)
+            if rel is not None and str(rel.get("author")) == hu.DAEMON_AUTHOR:
+                out.append((h, "released", str(rel.get("text") or "")))
+                continue
+            for c in comments[h.index + 1:]:
+                if str(c.get("author")) == hu.DAEMON_AUTHOR and \
+                        str(c.get("text") or "").startswith(f"{UNMERGED} @ {h.tip}"):
+                    out.append((h, "unmerged", str(c.get("text") or "")))
+                    break
+        return out
+
+    async def _tell_owed(self, board: Any, name: str, issue: Dict[str, Any],
+                         comments: List[Dict[str, Any]], record: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Announce each daemon mark on this issue that has no record yet --
+        a release whose comment landed but whose notice did not go out (the
+        daemon stopped between the two, or the write answered with an error).
+        Writes nothing to the board. The rows returned are the ones nobody
+        could be told about."""
+        rows: List[Dict[str, Any]] = []
+        iid = str(issue.get("id"))
+        for hold, kind, text in self._marks(comments):
+            if self.notified.has(self._nkey(name, iid, hold, kind)):
+                continue
+            row = {"board": name, "issue": iid, "title": issue.get("title"),
+                   "assignee": issue.get("assignee"), "status": issue.get("status"),
+                   "kind": hold.kind, "tip": hold.tip, "prereq": hold.prereq,
+                   "prereq_status": "closed", "held_at": hold.at, "by": hold.author,
+                   "reason": hold.reason, "state": "released", "no_dep": False}
+            self._announce(board, name, issue, hold, kind, text, row)
+            record.setdefault("notified", []).append(self._nkey(name, iid, hold, kind))
+            if row["state"] == "unnotified":
+                rows.append(row)
+        return rows
 
     @staticmethod
     def _has_dep(issue: Dict[str, Any]) -> bool:
@@ -345,27 +464,31 @@ def install(app) -> "Clock":
         except Exception:  # noqa: BLE001
             return ""
 
-    def notify(root: Any, issue: Dict[str, Any], hold: hu.Hold, kind: str, text: str) -> None:
+    def notify(root: Any, issue: Dict[str, Any], hold: hu.Hold, kind: str, text: str) -> bool:
+        """True when the notice was handed to a session or posted for the user."""
         body = notice_text(root, issue, hold, kind, text)
         key = f"hold-until:{root}:{issue.get('id')}:{hold.tip}:{kind}"
         try:
             target = live(hold.author) or live(parent_of(hold.author))
             if target is not None and app.get("plan_outbox") is not None:
                 app["plan_outbox"].send(key, target, "hold-until", lambda: body)
-                return
+                return True
             threads = app.get("threads")
             if threads is None or not hold.author:
                 log.warning("hold-until: nobody to tell about %s", issue.get("id"))
-                return
+                return False
             ref = key
             if threads.by_ref(hold.author, ref) is not None:
-                return
+                return True
             title = f"보류 알림 — {issue.get('id')}"
             tid = threads.open(hold.author, hold.author, title)["thread"]["id"]
             threads.post(hold.author, tid, f"@{thread_store.USER} {body}", ref=ref)
+            return True
         except Exception:  # noqa: BLE001 -- a notice never fails the pass
             log.warning("hold-until: notice for %s failed", issue.get("id"), exc_info=True)
+            return False
 
-    clock = Clock(boards=boards, issues=issues, comments=comments, write=write, notify=notify)
+    clock = Clock(boards=boards, issues=issues, comments=comments, write=write, notify=notify,
+                  notified=NotifiedLog())
     app["hold_until_clock"] = clock
     return clock

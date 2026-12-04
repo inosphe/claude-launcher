@@ -1156,6 +1156,13 @@ DAEMON_DEFAULTS = {
     "landing_audit_enqueue": False,
     "landing_audit_interval": 300.0,
     "landing_audit_base": "master",
+    # HOLD-UNTIL release on the daemon's clock (daemon/hold_until_clock.py,
+    # claunch-wq4z6): every hold_until_interval seconds it writes
+    # `CLEARED: hold @ <tip>` for a HOLD-UNTIL whose prerequisite closed as
+    # `merged <hash>` and tells the marker author. hold_until_clock=false
+    # turns the pass off. A plain `HOLD:` is never released.
+    "hold_until_clock": True,
+    "hold_until_interval": 60.0,
     # World-model simulations (sim/store.py, claunch-efnbt): the pi profiles
     # a new simulation's interpreter (B) and judge (C) run on, and the model
     # of each (one its profile offers; the judge's belongs to the

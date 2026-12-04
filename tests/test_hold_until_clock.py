@@ -118,7 +118,7 @@ def test_prerequisite_closed_without_merge_releases_nothing_and_tells_once():
     assert text.startswith(f"{hc.UNMERGED} @ {TIP}") and not text.startswith("CLEARED")
     assert fb.notices == [("b", "held-1", "unmerged")]
     run(clock.pass_once())
-    run(fb.clock().pass_once())                 # also across a restart
+    run(fb.clock(notified=clock.notified).pass_once())   # also across a restart
     assert len(fb.writes) == 1 and len(fb.notices) == 1
     assert len(hu.unresolved(fb.boards["b"]["comments"]["held-1"])) == 1
     assert clock.snapshot()["rows"][0]["state"] == hc.UNMERGED_STATE
@@ -165,7 +165,9 @@ def test_prerequisite_closing_later_needs_no_second_comment_read():
     fb.boards["b"]["issues"]["pre-1"].update(status="closed", close_reason="merged abc1234")
     run(clock.pass_once())
     assert len(fb.writes) == 1
-    assert fb.reads == reads                    # the prerequisite's close is read from the listing
+    # the close itself came from the listing; the one extra read is the re-check
+    # of this issue's comments right before the write
+    assert fb.reads == reads + 1
 
 
 def test_unchanged_issues_are_not_reread():
@@ -342,3 +344,64 @@ def test_a_restart_does_not_raise_a_second_card_for_the_same_release(tmp_path):
     run(again.pass_once())
     replies = [r for row in app["threads"].rail()["sessions"].values() for r in row["replies"]]
     assert len(replies) == 1 and len(fb.writes) == 1
+
+
+def test_a_write_that_landed_but_errored_is_not_repeated_or_announced_twice():
+    fb = FakeBoards({"b": board("closed", "merged abc1234")})
+    original = fb.write
+
+    async def lands_then_errors(b, i, text):
+        await original(b, i, text)
+        raise RuntimeError("timeout after the write landed")
+
+    fb.write = lands_then_errors
+    clock = fb.clock()
+    assert run(clock.pass_once())["errors"]
+    fb.write = original
+    run(clock.pass_once())
+    assert len(fb.boards["b"]["comments"]["held-1"]) == 2     # the marker and one release
+    assert fb.notices == [("b", "held-1", "released")]        # the owed notice goes out once
+    run(clock.pass_once())
+    assert len(fb.notices) == 1
+
+
+def test_a_release_written_without_a_notice_is_announced_once_after_restart():
+    fb = FakeBoards({"b": board("closed", "merged abc1234")})
+    seen = hc.MemoryNotified()
+    first = fb.clock(notified=seen)
+    first.notify = lambda *a: False                 # nobody could be told
+    run(first.pass_once())
+    assert len(fb.writes) == 1 and fb.notices == []
+    assert [r["state"] for r in first.snapshot()["rows"]] == ["unnotified"]
+    second = fb.clock(notified=seen)                # a restarted daemon
+    run(second.pass_once())
+    assert len(fb.writes) == 1                      # no second CLEARED
+    assert fb.notices == [("b", "held-1", "released")]
+    run(fb.clock(notified=seen).pass_once())        # and no third try
+    assert len(fb.notices) == 1
+
+
+def test_notified_log_survives_a_restart(tmp_path):
+    path = tmp_path / "n.jsonl"
+    hc.NotifiedLog(path).add("b|held-1|tip|released")
+    assert hc.NotifiedLog(path).has("b|held-1|tip|released")
+    assert not hc.NotifiedLog(path).has("b|held-2|tip|released")
+
+
+def test_held_landings_endpoint_serves_the_clock_snapshot():
+    import json
+    from types import SimpleNamespace
+
+    from claude_launcher.daemon import api
+
+    fb = FakeBoards({"b": board()})
+    clock = fb.clock()
+    run(clock.pass_once())
+
+    async def call(app):
+        return json.loads((await api.h_beads_held_landings(SimpleNamespace(app=app))).body)
+
+    got = run(call({"hold_until_clock": clock}))
+    assert got["available"] is True
+    assert [(r["issue"], r["state"]) for r in got["rows"]] == [("held-1", hc.WAITING)]
+    assert run(call({})) == {"rows": [], "unread": 0, "at": None, "available": False}
