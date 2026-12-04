@@ -181,12 +181,12 @@ function check(what, got, want) {
 
 /* ---- 1. the tab ------------------------------------------------------- */
 const tabs = ctx.tabs();
-check("the page has three readings, Queues in the middle",
-      tabs.children.map((n) => n.text), ["Board", "Queues", "Reports"]);
+check("the page has four readings, Queues second",
+      tabs.children.map((n) => n.text), ["Board", "Queues", "보류된 착지", "Reports"]);
 check("each on its own route", tabs.children.map((n) => n.href),
-      ["#/beads", "#/beads/queues", "#/beads/reports"]);
+      ["#/beads", "#/beads/queues", "#/beads/held", "#/beads/reports"]);
 check("the Queues reading is selected here",
-      tabs.children.map((n) => n.classes.has("on")), [false, true, false]);
+      tabs.children.map((n) => n.classes.has("on")), [false, true, false, false]);
 
 /* ---- 2. rows ------------------------------------------------------------ */
 const STATUSES = ["open", "in_ready", "in_progress", "in_review", "blocked"];

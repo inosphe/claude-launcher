@@ -1763,6 +1763,8 @@ def build_app(
     r.add_get("/api/periodic-tasks", h_periodic_tasks)
     r.add_get("/api/periodic-tasks-setting", h_periodic_tasks_setting_get)
     r.add_put("/api/periodic-tasks-setting", h_periodic_tasks_setting_set)
+    r.add_get("/api/hold-until-setting", h_hold_until_setting_get)
+    r.add_put("/api/hold-until-setting", h_hold_until_setting_set)
     r.add_get("/api/loop-lag-setting", h_loop_lag_setting_get)
     r.add_put("/api/loop-lag-setting", h_loop_lag_setting_set)
     r.add_get("/api/background-render-setting", h_background_render_setting_get)
@@ -3375,6 +3377,67 @@ async def h_periodic_tasks_setting_set(request: web.Request) -> web.Response:
     periodic_stats.set_enabled(enabled)
     try:
         return json_response(_periodic_tasks_setting_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+def _hold_until_setting_state() -> dict:
+    """``daemon.hold_until_clock`` / ``hold_until_interval`` as saved, with defaults and floor."""
+    from . import hold_until_clock as hc
+
+    conf = hc.config(store.daemon_config())
+    return {
+        "clock": conf["enabled"],
+        "interval": conf["interval"],
+        "default_clock": bool(store.DAEMON_DEFAULTS["hold_until_clock"]),
+        "default_interval": float(store.DAEMON_DEFAULTS["hold_until_interval"]),
+        "min_interval": hc.MIN_INTERVAL,
+    }
+
+
+async def h_hold_until_setting_get(request: web.Request) -> web.Response:
+    """The HOLD-UNTIL clock's on/off and pass interval, as saved."""
+    try:
+        return json_response(_hold_until_setting_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_hold_until_setting_set(request: web.Request) -> web.Response:
+    """Set ``clock`` (boolean) and/or ``interval`` (seconds); no restart needed.
+
+    The clock task runs while the setting is off and reads both values on every
+    pass, so a saved change applies on the next pass (an interval after the wait
+    already under way).
+    """
+    from . import hold_until_clock as hc
+
+    body = await _json_body(request)
+    if "clock" not in body and "interval" not in body:
+        return json_error(400, "give 'clock' (boolean) and/or 'interval' (seconds)")
+    updates: dict = {}
+    if "clock" in body:
+        if not isinstance(body["clock"], bool):
+            return json_error(400, "'clock' must be a boolean")
+        updates["hold_until_clock"] = body["clock"]
+    if "interval" in body:
+        iv = body["interval"]
+        if isinstance(iv, bool) or not isinstance(iv, (int, float)) or not math.isfinite(iv):
+            return json_error(400, "'interval' must be a finite number of seconds")
+        if iv < hc.MIN_INTERVAL:
+            return json_error(400, f"'interval' must be at least {hc.MIN_INTERVAL:g} seconds")
+        updates["hold_until_interval"] = float(iv)
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get("daemon")
+        if not isinstance(block, dict):
+            block = {}
+            doc["daemon"] = block
+        block.update(updates)
+
+    try:
+        store.update(_mutate)
+        return json_response(_hold_until_setting_state())
     except store.StoreError as exc:
         return json_error(500, str(exc))
 

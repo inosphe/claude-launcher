@@ -52,6 +52,9 @@ log = logging.getLogger("claunch.daemon.hold_until_clock")
 #: Seconds between passes and the first pass's delay after boot.
 TICK = 60.0
 INITIAL = 20.0
+#: The shortest ``hold_until_interval`` the web setting accepts: a pass reads
+#: every board, so a shorter wait would keep the daemon polling them.
+MIN_INTERVAL = 5.0
 #: Comment reads per pass, and how many run at once.
 MAX_READS = 40
 READ_CONCURRENCY = 4

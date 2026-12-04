@@ -290,7 +290,7 @@ const STATE = {
     input: ["beadsSection", "beadsCache", "beadsError", "beadsFocus", "beadsDetail", "beadsDirection",
       "beadsFilter", "beadsLayout", "beadsPage", "beadsPri", "beadsSession", "beadsSort", "beadsTotal",
       "beadsWorkspace", "beadsMore", "beadsLoading", "beadsLanePages", "beadsNew", "beadsRelated",
-      "beadsSearch", "beadsSearchFocus", "beadsQueues", "beadsQueuesError",
+      "beadsSearch", "beadsSearchFocus", "beadsQueues", "beadsQueuesError", "beadsHeld", "beadsHeldError",
       "beadsQSpentOpen", "beadsQPoolOpen", "beadsQCellOpen",
       "reportsCache", "reportsError", "reportsState", "reportsSession", "reportsIssue", "reportsOldest",
       "ragConfigured", "sessionsCache"],
