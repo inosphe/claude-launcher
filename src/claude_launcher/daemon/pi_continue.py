@@ -52,6 +52,7 @@ class Outcome:
     status: str  # FORKED | FRESH
     reason: str = ""
     conversation_id: str = ""
+    path: str = ""  # the copy written for this create; not part of the answer
 
     def to_dict(self) -> dict:
         out = {"from": self.source, "status": self.status}
@@ -126,13 +127,20 @@ def write_copy(src: str, dst: str, *, new_id: str, cwd: str) -> None:
     """Write ``dst`` as pi's ``--fork`` writes it: a fresh header over the
     source's remaining lines, unchanged.
 
-    Raises ``ValueError`` when ``src`` does not start with a pi session
-    header, and ``OSError`` when the write fails; nothing is left at ``dst``
-    in either case.
+    Only complete lines are copied. A source pi is still writing may end in
+    half a line, which is dropped; a source with no newline at all has not
+    finished its header line, so there is nothing to copy yet.
+
+    Raises ``ValueError`` when ``src`` does not start with a complete pi
+    session header, and ``OSError`` when the write fails; nothing is left at
+    ``dst`` in either case.
     """
     with open(src, "rb") as stream:
         first = stream.readline()
         rest = stream.read()
+    if not first.endswith(b"\n"):
+        raise ValueError("source has no complete line yet")
+    rest = rest[: rest.rfind(b"\n") + 1]
     try:
         header = json.loads(first)
     except ValueError as exc:
@@ -173,8 +181,20 @@ def continue_session(manager, source_name: str, body: dict) -> Outcome:
     home = _pi_home(str(body["profile"]))
     cwd = os.path.abspath(str(body.get("cwd") or "") or os.getcwd())
     new_id = str(uuid.uuid4())
+    dst = pi_session_file(str(home), cwd, new_id)
     try:
-        write_copy(src, pi_session_file(str(home), cwd, new_id), new_id=new_id, cwd=cwd)
+        write_copy(src, dst, new_id=new_id, cwd=cwd)
     except (OSError, ValueError) as exc:
         return Outcome(source_name, FRESH, f"could not copy the conversation: {exc}")
-    return Outcome(source_name, FORKED, conversation_id=new_id)
+    return Outcome(source_name, FORKED, conversation_id=new_id, path=dst)
+
+
+def discard_copy(outcome: Optional[Outcome]) -> None:
+    """Remove the copy ``outcome`` wrote, for a create that ended without a
+    session to own it. Only that one file; the source is never touched."""
+    if outcome is None or not outcome.path:
+        return
+    try:
+        os.unlink(outcome.path)
+    except OSError:
+        pass
