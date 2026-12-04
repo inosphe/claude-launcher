@@ -1,0 +1,179 @@
+/* The home page's Mesh card on a narrow screen (claunch-xwmw2).
+
+   The card used to be one subtitle joining every mesh's name; with hundreds
+   of `parent-<id>` meshes it ran past the bottom of the screen. It now shows
+   a count, the first six names and a "+N more" button, and the opened list
+   scrolls inside a height cap. This harness serves 300 meshes and measures
+   the card where the home page is on screen: the report's screen (a folding
+   phone's inner screen held sideways, about 890 x 626 CSS px) and the
+   narrowest desktop layout (821 px; at 820 px and below the phone layout
+   shows the rail in place of the home page, app.js syncLayout, so the card
+   is not drawn there -- the 465 px outer screen included). It pins:
+
+   - the collapsed card is shorter than the viewport and lists six names;
+   - the button is a 44 px touch target and pressing it stays on the home
+     page (only the card's head is a link);
+   - opened, every name is in the list and the card is still shorter than the
+     viewport; the open state survives a re-render (the dashboard poll
+     re-renders the home page);
+   - the opened list keeps its scroll position (by the row in view, so a mesh
+     added above does not move it) and the button keeps the focus across a
+     re-render and a press;
+   - pressing it again folds the list back to six;
+   - the head still links to #/mesh. */
+const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+const { chromium } = require("playwright");
+const { safeListen } = require("./safe_listen.cjs");
+const root = path.join(__dirname, "../../src/claude_launcher/web/static");
+
+const MESHES = Array.from({ length: 300 }, (_, i) => ({
+  name: `parent-${(0x0023c5d1dc80 + i * 7919).toString(16).padStart(12, "0")}`,
+  member_count: 2, members: [], roles: {},
+}));
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://fixture");
+  if (url.pathname.startsWith("/api/")) {
+    res.setHeader("Content-Type", "application/json");
+    if (url.pathname === "/api/batch") { res.statusCode = 404; return res.end("{}"); }
+    let data = {};
+    if (url.pathname === "/api/daemon") data = { version: "fixture", boot_id: "test" };
+    else if (url.pathname === "/api/sessions") data = { sessions: [], llm_configured: false };
+    else if (url.pathname === "/api/mesh") data = { meshes: MESHES, outgoing: [] };
+    else if (/^\/api\/(profiles|workspaces|cflow|harnesses|roles)$/.test(url.pathname)) data = [];
+    return res.end(JSON.stringify(data));
+  }
+  const file = path.join(root, url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/static\//, ""));
+  try {
+    res.setHeader("Content-Type", file.endsWith(".js") ? "text/javascript"
+      : file.endsWith(".css") ? "text/css" : "text/html");
+    res.end(fs.readFileSync(file));
+  } catch { res.statusCode = 404; res.end(); }
+});
+
+async function measure(browser, viewport) {
+  const tag = `${viewport.width}x${viewport.height}`;
+  const page = await browser.newPage({ viewport, reducedMotion: "reduce", hasTouch: true });
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(String(e)));
+  await page.addInitScript(() => localStorage.setItem("claunch_token:/", "fixture-token"));
+  await page.goto(`http://127.0.0.1:${server.address().port}/#/`);
+  await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
+  // The mesh poll fills meshCache on its own clock; set it from the
+  // fixture so the card is measured on the 300 meshes, then re-render.
+  await page.evaluate((meshes) => { meshCache = meshes; renderHome(); }, MESHES);
+
+  const card = () => page.evaluate(() => {
+    const c = document.querySelector("#home-view .home-mesh");
+    if (!c) return null;
+    const box = c.getBoundingClientRect();
+    const more = c.querySelector(".home-mesh-more");
+    const list = c.querySelector(".home-mesh-list");
+    const head = c.querySelector("a.home-card-head");
+    return {
+      height: Math.round(box.height),
+      viewport: window.innerHeight,
+      items: c.querySelectorAll(".home-mesh-item").length,
+      sub: (c.querySelector(".home-sub") || {}).textContent,
+      more: more ? { text: more.textContent, h: Math.round(more.getBoundingClientRect().height),
+                     expanded: more.getAttribute("aria-expanded") } : null,
+      listScrolls: list ? list.scrollHeight > list.clientHeight : false,
+      scrollTop: list ? Math.round(list.scrollTop) : null,
+      topRow: list ? (() => {
+        const lt = list.getBoundingClientRect().top;
+        const row = [...list.children].find((li) => li.getBoundingClientRect().bottom > lt + 1);
+        return row ? row.title : null;
+      })() : null,
+      focused: !!(more && document.activeElement === more),
+      head: head ? head.getAttribute("href") : null,
+      anchorAround: !!c.closest("a"),
+      hash: location.hash,
+    };
+  });
+  const at = (c) => `${tag}: ${JSON.stringify(c)}`;
+
+  let c = await card();
+  assert.ok(c, `${tag}: the home page has a Mesh card`);
+  assert.ok(c.height > 0, `the card is on screen at ${at(c)}`);
+  assert.equal(c.sub, "300 meshes", `the card counts the meshes at ${at(c)}`);
+  assert.equal(c.items, 6, `collapsed, six names at ${at(c)}`);
+  assert.ok(c.height < c.viewport, `collapsed, the card fits the screen at ${at(c)}`);
+  assert.ok(c.more, `${tag}: a button opens the rest`);
+  assert.equal(c.more.text, "+294 more", `the button counts what is hidden at ${at(c)}`);
+  assert.equal(c.more.expanded, "false");
+  assert.ok(c.more.h >= 44, `the button is a 44px touch target at ${at(c)}`);
+  assert.equal(c.head, "#/mesh", "the head still leads to the Mesh page");
+  assert.equal(c.anchorAround, false, "the card is not inside a link");
+
+  await page.locator("#home-view .home-mesh-more").click();
+  c = await card();
+  assert.equal(c.hash, "#/", `pressing the button stays on the home page at ${at(c)}`);
+  assert.equal(c.items, 300, `opened, every name is listed at ${at(c)}`);
+  assert.equal(c.more.expanded, "true");
+  assert.equal(c.more.text, "Show fewer");
+  assert.ok(c.listScrolls, `the opened list scrolls in its own cap at ${at(c)}`);
+  assert.ok(c.height < c.viewport, `opened, the card still fits the screen at ${at(c)}`);
+
+  assert.ok(c.focused, `the pressed button keeps the focus at ${at(c)}`);
+
+  // The poll re-renders the home page; the opened list stays open, scrolled
+  // where it was, with the focus still on the button.
+  await page.evaluate(() => { document.querySelector("#home-view .home-mesh-list").scrollTop = 2000; });
+  const before = await card();
+  await page.evaluate(() => renderHome());
+  c = await card();
+  assert.equal(c.items, 300, `a re-render keeps it open at ${at(c)}`);
+  assert.ok(before.scrollTop > 0, `the list scrolled before the re-render at ${at(before)}`);
+  assert.equal(c.scrollTop, before.scrollTop, `a re-render keeps the scroll position at ${at(c)}`);
+  assert.equal(c.topRow, before.topRow, `a re-render keeps the row in view at ${at(c)}`);
+  assert.ok(c.focused, `a re-render keeps the focus on the button at ${at(c)}`);
+
+  // A mesh appears above the row in view between two renders: the same row
+  // stays in view (restored by name, not by pixels).
+  await page.evaluate((meshes) => {
+    meshCache = [{ name: "parent-000000000000", member_count: 2, members: [], roles: {} }, ...meshes];
+    renderHome();
+  }, MESHES);
+  c = await card();
+  assert.equal(c.topRow, before.topRow, `a mesh added above keeps the same row in view at ${at(c)}`);
+  assert.ok(c.scrollTop > before.scrollTop, `the list moved down by the added row at ${at(c)}`);
+  await page.evaluate((meshes) => { meshCache = meshes; renderHome(); }, MESHES);
+
+  // Safari does not focus a button on a mouse press; model that with a
+  // click that moves no focus, so the focus asserted after it is the page's.
+  await page.evaluate(() => {
+    document.activeElement && document.activeElement.blur();
+    document.querySelector("#home-view .home-mesh-more").click();
+  });
+  c = await card();
+  assert.equal(c.items, 6, `pressing again folds it back at ${at(c)}`);
+  assert.equal(c.more.text, "+294 more");
+  assert.ok(c.focused, `folding keeps the focus on the button at ${at(c)}`);
+
+  // A few meshes: no button, every name shown.
+  await page.evaluate((meshes) => { meshCache = meshes.slice(0, 3); renderHome(); }, MESHES);
+  c = await card();
+  assert.equal(c.items, 3);
+  assert.equal(c.more, null, `nothing hidden, no button at ${at(c)}`);
+  assert.equal(c.sub, "3 meshes");
+
+  assert.deepEqual(errors, [], `${tag}: no page errors: ${errors.join(" | ")}`);
+  await page.close();
+}
+
+(async () => {
+  await safeListen(server);
+  const browser = budgeted(await chromium.launch({ headless: true }));
+  try {
+    await measure(browser, { width: 890, height: 626 });
+    await measure(browser, { width: 821, height: 600 });
+    console.log("meshcard_browser: ok");
+  } finally {
+    await browser.close();
+    server.close();
+  }
+})().catch((e) => { console.error(e); process.exitCode = 1; });

@@ -38683,6 +38683,95 @@ function homeCard(title, href, subtitle) {
   return card;
 }
 
+/* The Mesh card (claunch-xwmw2). It used to be one subtitle joining every
+   mesh's name, and a machine with hundreds of `parent-<id>` meshes made it
+   taller than the screen. Now: a count, the first HOME_MESH_SHOWN names,
+   and a button for the rest. The opened list scrolls inside its own height
+   cap (style.css .home-mesh-list.open), so the card stays bounded either way.
+   The card is a div with only its head as the link: a button inside an <a>
+   would navigate on press. The open state outlives the re-render every poll
+   does. */
+const HOME_MESH_SHOWN = 6;
+let homeMeshOpen = false;
+
+function homeMeshCard() {
+  const card = el("div", "home-card home-mesh");
+  const head = el("a", "home-card-head");
+  head.href = "#/mesh";
+  head.appendChild(el("h3", null, "Mesh"));
+  head.appendChild(el("span", "home-go", "›"));
+  card.appendChild(head);
+  if (!meshCache.length) {
+    card.appendChild(el("p", "home-sub", "no meshes yet"));
+    return card;
+  }
+  card.appendChild(el("p", "home-sub", plural(meshCache.length, "mesh", "meshes")));
+  const hidden = Math.max(0, meshCache.length - HOME_MESH_SHOWN);
+  const open = homeMeshOpen && hidden > 0;
+  const list = el("ul", "home-mesh-list" + (open ? " open" : ""));
+  for (const m of open ? meshCache : meshCache.slice(0, HOME_MESH_SHOWN)) {
+    const item = el("li", "home-mesh-item");
+    item.appendChild(el("span", "home-row-name", m.name));
+    item.appendChild(el("span", "meta", String(m.member_count ?? (m.members || []).length)));
+    item.title = m.name;
+    list.appendChild(item);
+  }
+  card.appendChild(list);
+  if (hidden) {
+    const more = el("button", "home-mesh-more", open ? "Show fewer" : `+${hidden} more`);
+    more.type = "button";
+    more.setAttribute("aria-expanded", open ? "true" : "false");
+    more.onclick = () => {
+      homeMeshOpen = !open;
+      homeMeshFocusNext = true;
+      renderHome();
+    };
+    card.appendChild(more);
+  }
+  return card;
+}
+
+/* renderHome rebuilds every card, so the opened list would come back
+   scrolled to the top and the button would lose focus each time the session
+   poll or the mesh poll re-renders the home page (claunch-xwmw2 review).
+   Keep both across the rebuild. The scroll position is kept as the name of
+   the first row in view plus how far into it the list was scrolled, so a
+   mesh added or removed above it between renders does not move the reader
+   to another row. When that row is gone, it falls back to the old scrollTop
+   in pixels, which then lands wherever the new list puts that offset. */
+let homeMeshFocusNext = false;
+
+function homeMeshKeep() {
+  const card = document.querySelector("#home-view .home-mesh");
+  const focused = homeMeshFocusNext
+    || !!(card && document.activeElement
+      && document.activeElement.classList.contains("home-mesh-more")
+      && card.contains(document.activeElement));
+  homeMeshFocusNext = false;
+  const list = card && card.querySelector(".home-mesh-list.open");
+  if (!list || !list.scrollTop) return { focused, name: null, offset: 0, top: 0 };
+  const top = list.scrollTop;
+  for (const item of list.children) {
+    if (item.offsetTop + item.offsetHeight > top) {
+      return { focused, name: item.title, offset: top - item.offsetTop, top };
+    }
+  }
+  return { focused, name: null, offset: 0, top };
+}
+
+function homeMeshRestore(kept) {
+  const card = document.querySelector("#home-view .home-mesh");
+  if (!card || !kept) return;
+  const list = card.querySelector(".home-mesh-list.open");
+  if (list && kept.top) {
+    const row = kept.name
+      ? [...list.children].find((item) => item.title === kept.name) : null;
+    list.scrollTop = row ? row.offsetTop + kept.offset : kept.top;
+  }
+  const more = card.querySelector(".home-mesh-more");
+  if (kept.focused && more) more.focus({ preventScroll: true });
+}
+
 function plural(n, one, many) {
   return `${n} ${n === 1 ? one : many || one + "s"}`;
 }
@@ -38690,6 +38779,7 @@ function plural(n, one, many) {
 function renderHome() {
   if (currentPage !== "home") return;
   const view = $("home-view");
+  const meshKept = homeMeshKeep();
   view.innerHTML = "";
 
   const grid = el("div", "home-grid");
@@ -38731,12 +38821,7 @@ function renderHome() {
   // only useful destination, and with something running it still is.
   grid.appendChild(sessions);
 
-  grid.appendChild(homeCard(
-    "Mesh", "#/mesh",
-    meshCache.length
-      ? meshCache.map((m) => `${m.name} (${m.member_count ?? m.members.length})`).join(" · ")
-      : "no meshes yet"
-  ));
+  grid.appendChild(homeMeshCard());
 
   const runs = cflowCache.filter((r) => r.status && r.status !== "idle");
   grid.appendChild(homeCard(
@@ -38770,6 +38855,7 @@ function renderHome() {
   grid.appendChild(daemonCard());
 
   view.appendChild(grid);
+  homeMeshRestore(meshKept);
 }
 
 /* The daemon's own card: what is serving (from the last /api/daemon read;
