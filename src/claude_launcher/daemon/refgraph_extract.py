@@ -173,6 +173,99 @@ def mesh_edges(messages: Iterable[Dict[str, Any]], member_session: Callable[[str
     return out
 
 
+#: The graph cursor holding, per mesh name, ``[messages read, id of the last
+#: one]`` -- how far :func:`_record_meshes` got in each mesh's log.
+MESH_CURSOR = "mesh"
+
+
+def _mesh_tail(messages: List[dict], mark: Any) -> int:
+    """Where to resume in ``messages``: past ``mark`` when the record at that
+    position still carries the id it had, else 0.
+
+    A mesh's log only grows by appending (its delivery cursors are positions
+    into the same list), so a matching id at ``mark[0] - 1`` means everything
+    before it was read. Any other shape -- the log was cut or rewritten, the
+    mark is from an older format -- reads the mesh again from the start;
+    :meth:`refgraph_store.Graph.add` skips the edges already recorded."""
+    if not (isinstance(mark, list) and len(mark) == 2 and isinstance(mark[0], int)):
+        return 0
+    n, last = mark
+    if 0 < n <= len(messages) and str(messages[n - 1].get("id") or "") == str(last):
+        return n
+    return 0
+
+
+#: How long a mesh message stays in the retry window: each pass hands the
+#: messages of the last week to :func:`mesh_edges` again, so a reference that
+#: did not resolve on its first pass (an issue, commit or session not yet
+#: known) becomes an edge on a later one. Live refgraph, read-only
+#: (claunch-hh38g review): of 23,381 mesh edges recorded 120 s or more after
+#: their message's first edges, 93.1% came within an hour, 95.0% within a day
+#: and 99.9% within a week. The week held 10,640 of 119,491 messages, so a
+#: pass reads about 9% of the logs again. References that resolve later than
+#: this are not retried.
+#:
+#: Retrying only the messages that had an unresolved reference was weighed
+#: and not taken: 65,395 of the 119,491 messages (54.7%) carry a reference
+#: that never resolves (mostly hex words read as commits), so without an
+#: expiry it reads half the logs on every pass, and a member handle that maps
+#: to no session leaves no miss to remember.
+MESH_RETRY_SECONDS = 7 * 86400.0
+
+
+def _mesh_retry_start(messages: List[dict], start: int, now: float) -> int:
+    """Pull ``start`` back over the messages whose ``ts`` is inside the retry
+    window, reading backwards from it and stopping at the first older one.
+
+    A ``ts`` that does not parse counts as old, so a broken stamp never keeps
+    a message in the window for ever. The walk assumes the log is in ``ts``
+    order; a clock skew between machines can stop it early, which misses a
+    retry and never records an edge twice (:meth:`refgraph_store.Graph.add`
+    skips known edges). A mesh with no recent message costs one compare."""
+    cutoff = now - MESH_RETRY_SECONDS
+    while start > 0:
+        at = to_epoch(messages[start - 1].get("ts"))
+        if at is None or at < cutoff:
+            break
+        start -= 1
+    return start
+
+
+def _record_meshes(graph: refgraph_store.Graph, meshes: List[Tuple[Any, List[dict]]],
+                   resolver: rg.Resolver, tally: rg.Tally, *, now: float) -> int:
+    """Record the edges of every mesh message not read by an earlier pass,
+    and move the mesh cursor past them. Returns how many edges were new.
+
+    One call for all meshes: with 2,865 meshes a pass made two thread hops
+    per mesh and handed every message of every log to :func:`mesh_edges`
+    again (376.6 s of CPU in 36 min on the live daemon, claunch-hh38g).
+    Telling a mesh with nothing new costs a length and one id compare, and
+    the messages of the last :data:`MESH_RETRY_SECONDS` are read again so
+    late-resolving references still become edges."""
+    marks = graph.cursor(MESH_CURSOR)
+    marks = marks if isinstance(marks, dict) else {}
+    edges: List[Dict[str, Any]] = []
+    fresh: Dict[str, Any] = {}
+    for mesh, messages in meshes:
+        name = getattr(mesh, "name", None)
+        if not name:
+            continue
+        start = _mesh_retry_start(messages, _mesh_tail(messages, marks.get(name)), now)
+        if messages:
+            fresh[name] = [len(messages), str(messages[-1].get("id") or "")]
+        if start >= len(messages):
+            continue
+
+        def member(handle: str, m=mesh) -> Optional[str]:
+            mem = (getattr(m, "members", None) or {}).get(handle)
+            return getattr(mem, "session", None)
+        edges += mesh_edges(messages[start:], member, resolver, tally, now=now)
+    added = graph.add(edges, now=now) if edges else 0
+    if fresh != marks:
+        graph.set_cursor(MESH_CURSOR, fresh, now=now)
+    return added
+
+
 def thread_edges(threads: Iterable[Dict[str, Any]], messages: Iterable[Dict[str, Any]],
                  resolver: rg.Resolver, tally: rg.Tally, *, now: float) -> List[Dict[str, Any]]:
     """``threads``: rows with ``id``, ``qa``, ``created_at``; ``messages``:
@@ -706,12 +799,9 @@ class Scanner:
                 if commits:
                     await asyncio.to_thread(graph.set_cursor, key,
                                             max(c["at"] for c in commits), now=now)
-            for mesh, messages in read["meshes"]:
-                def member(handle: str, m=mesh) -> Optional[str]:
-                    mem = (getattr(m, "members", None) or {}).get(handle)
-                    return getattr(mem, "session", None)
-                await put("mesh", await asyncio.to_thread(mesh_edges, messages, member, resolver,
-                                                    tally, now=now))
+            n = await asyncio.to_thread(_record_meshes, graph, read["meshes"], resolver, tally,
+                                        now=now)
+            added["mesh"] = added.get("mesh", 0) + n
             after = (await asyncio.to_thread(graph.cursor, "threads")) or 0
             threads, msgs = await asyncio.to_thread(_safe, lambda: self._thread_rows(after),
                                                     ([], []))

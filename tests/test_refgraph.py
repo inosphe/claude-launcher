@@ -8,6 +8,7 @@ import json
 import subprocess
 import threading
 import time
+from datetime import datetime, timezone
 
 import pytest
 from aiohttp import web
@@ -432,6 +433,211 @@ def test_scan_records_and_counts(graph):
     run(scanner.scan(now=NOW + 86400))
     st = graph.stats(NOW + 86400 - 10, NOW + 86400 + 10)
     assert st["unresolved"][0]["count"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# the mesh step reads each log from where the last pass stopped (claunch-hh38g)
+# --------------------------------------------------------------------------- #
+class _Member:
+    def __init__(self, session):
+        self.session = session
+
+
+class _Mesh:
+    def __init__(self, name, messages):
+        self.name, self.messages = name, messages
+        self.members = {"a": _Member("s7341"), "b": _Member("s7341-h")}
+
+
+class _MeshMgr:
+    def __init__(self, meshes):
+        self.meshes = meshes
+
+    def list(self):
+        return list(self.meshes)
+
+    def history(self, name, limit=50):
+        m = next(x for x in self.meshes if x.name == name)
+        return m.messages[-limit:] if limit > 0 else list(m.messages)
+
+
+#: Message stamps older than the retry window, so a pass reads each message
+#: once unless a test puts it inside the window on purpose.
+OLD = NOW - 2 * rx.MESH_RETRY_SECONDS
+
+
+def _msgs(tag, n, start=0, ts0=OLD):
+    return [{"id": f"msg-{tag}{j:08d}", "from": "a" if j % 2 else "b", "ts": ts0 + j,
+             "body": f"see msg-{tag}{max(j - 1, 0):08d} claunch-c1d claunch-zz{j}",
+             **({"reply_to": f"msg-{tag}{j - 1:08d}"} if j else {})}
+            for j in range(start, start + n)]
+
+
+def _mesh_app(graph, meshes):
+    app, scanner = _app(graph)
+    app["mesh"] = _MeshMgr(meshes)
+    return app, scanner
+
+
+def _mesh_rows(graph):
+    with graph._db.use() as db:
+        return sorted(tuple(r) for r in db.execute(
+            "SELECT src_node, rel, dst_node, evidence FROM edges "
+            "WHERE src = 'code' AND evidence LIKE 'mesh:%'"))
+
+
+def _spy_mesh_edges(monkeypatch):
+    handed = []
+    real = rx.mesh_edges
+
+    def spy(messages, *a, **k):
+        messages = list(messages)
+        handed.append([m["id"] for m in messages])
+        return real(messages, *a, **k)
+
+    monkeypatch.setattr(rx, "mesh_edges", spy)
+    return handed
+
+
+def test_mesh_step_records_the_same_edges_as_reading_every_log(graph, tmp_path):
+    """Edges equal those of handing each whole log to mesh_edges, the pass
+    before the cursor."""
+    meshes = [_Mesh("m1", _msgs("aa", 5)), _Mesh("m2", _msgs("bb", 3)), _Mesh("m3", [])]
+    app, scanner = _mesh_app(graph, meshes)
+    run(scanner.scan(now=NOW))
+
+    ref = rs.Graph(tmp_path / "ref" / "refgraph.sqlite")
+    try:
+        resolver, _ = run(scanner.resolver())
+        for m in meshes:
+            ref.add(rx.mesh_edges(m.messages, lambda h, m=m: m.members[h].session, resolver,
+                                  rg.Tally(), now=NOW), now=NOW)
+        assert _mesh_rows(graph) == _mesh_rows(ref)
+        assert len(_mesh_rows(graph)) > 8
+    finally:
+        ref.close()
+
+
+def test_mesh_step_reads_only_messages_past_the_cursor(graph, monkeypatch):
+    meshes = [_Mesh("m1", _msgs("aa", 4)), _Mesh("m2", _msgs("bb", 2))]
+    app, scanner = _mesh_app(graph, meshes)
+    handed = _spy_mesh_edges(monkeypatch)
+    run(scanner.scan(now=NOW))
+    assert sorted(len(h) for h in handed) == [2, 4]
+
+    handed.clear()
+    out = run(scanner.scan(now=NOW + 1))
+    assert handed == [] and out["added"]["mesh"] == 0
+
+    meshes[1].messages += _msgs("bb", 1, start=2)
+    out = run(scanner.scan(now=NOW + 2))
+    assert handed == [["msg-bb00000002"]]
+    assert out["added"]["mesh"] > 0
+    assert graph.cursor(rx.MESH_CURSOR) == {"m1": [4, "msg-aa00000003"],
+                                            "m2": [3, "msg-bb00000002"]}
+
+
+def test_mesh_step_rereads_a_log_that_was_cut_or_rewritten(graph, monkeypatch):
+    meshes = [_Mesh("m1", _msgs("aa", 4))]
+    app, scanner = _mesh_app(graph, meshes)
+    run(scanner.scan(now=NOW))
+    handed = _spy_mesh_edges(monkeypatch)
+
+    # the front was cut: position 4 no longer holds the id the mark names
+    meshes[0].messages = meshes[0].messages[2:] + _msgs("aa", 2, start=4)
+    out = run(scanner.scan(now=NOW + 1))
+    assert handed == [[f"msg-aa{j:08d}" for j in range(2, 6)]]
+    assert out["added"]["mesh"] > 0
+    assert graph.cursor(rx.MESH_CURSOR) == {"m1": [4, "msg-aa00000005"]}
+
+    # a mark of another shape reads the mesh again from the start too
+    graph.set_cursor(rx.MESH_CURSOR, {"m1": 4})
+    handed.clear()
+    assert run(scanner.scan(now=NOW + 2))["added"]["mesh"] == 0
+    assert len(handed) == 1 and len(handed[0]) == 4
+
+
+def test_mesh_step_thread_hops_do_not_grow_with_the_mesh_count(graph, monkeypatch):
+    """Two thread hops per mesh made 5,730 a pass at 2,865 meshes."""
+    hops = []
+    real = asyncio.to_thread
+
+    async def counting(fn, *a, **k):
+        hops.append(getattr(fn, "__name__", repr(fn)))
+        return await real(fn, *a, **k)
+
+    monkeypatch.setattr(rx.asyncio, "to_thread", counting)
+
+    def hops_for(count):
+        g = rs.Graph(graph.path.parent / f"g{count}" / "refgraph.sqlite")
+        try:
+            _, scanner = _mesh_app(g, [_Mesh(f"m{i}", _msgs(f"{i:02d}", 2)) for i in range(count)])
+            hops.clear()
+            run(scanner.scan(now=NOW))
+            return len(hops)
+        finally:
+            g.close()
+
+    assert hops_for(3) == hops_for(30)
+
+
+def _iso(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
+
+
+def _issue_targets(graph):
+    return {dst for _, rel, dst, _ in _mesh_rows(graph) if dst.startswith("issue:")}
+
+
+@pytest.mark.parametrize("stamp", [float, _iso], ids=["epoch", "iso"])
+def test_mesh_step_retries_a_reference_that_resolves_on_a_later_pass(graph, stamp):
+    """A message of the last hour is read again, so an issue the board did
+    not know on the first pass becomes an edge once it does."""
+    msgs = _msgs("aa", 3, ts0=NOW - 600)
+    for m in msgs:
+        m["ts"] = stamp(m["ts"])
+    app, scanner = _mesh_app(graph, [_Mesh("m1", msgs)])
+    run(scanner.scan(now=NOW))
+    assert "issue:claunch-zz1" not in _issue_targets(graph)
+
+    app["beads"].rows.append({"id": "claunch-zz1", "title": "늦게 생긴 이슈", "status": "open"})
+    out = run(scanner.scan(now=NOW + 60))
+    assert "issue:claunch-zz1" in _issue_targets(graph)
+    assert out["added"]["mesh"] > 0
+
+
+@pytest.mark.parametrize("stamp", [float, _iso], ids=["epoch", "iso"])
+def test_mesh_step_retry_window_ends_after_an_hour(graph, monkeypatch, stamp):
+    msgs = _msgs("aa", 2, ts0=NOW)
+    for m in msgs:
+        m["ts"] = stamp(m["ts"])
+    app, scanner = _mesh_app(graph, [_Mesh("m1", msgs)])
+    run(scanner.scan(now=NOW + 1))
+    handed = _spy_mesh_edges(monkeypatch)
+
+    # msg 0 is exactly an hour old, msg 1 one second younger: both inside
+    run(scanner.scan(now=NOW + rx.MESH_RETRY_SECONDS))
+    assert handed == [["msg-aa00000000", "msg-aa00000001"]]
+    # a second later msg 0 has left the window
+    handed.clear()
+    run(scanner.scan(now=NOW + rx.MESH_RETRY_SECONDS + 1))
+    assert handed == [["msg-aa00000001"]]
+    handed.clear()
+    run(scanner.scan(now=NOW + rx.MESH_RETRY_SECONDS + 2))
+    assert handed == []
+
+
+def test_mesh_step_does_not_keep_a_message_with_an_unreadable_stamp(graph, monkeypatch):
+    """A broken or missing ts counts as old: the message is read once, not
+    on every pass."""
+    msgs = _msgs("aa", 3, ts0=NOW - 60)
+    msgs[1]["ts"] = "not a time"
+    del msgs[2]["ts"]
+    app, scanner = _mesh_app(graph, [_Mesh("m1", msgs)])
+    run(scanner.scan(now=NOW))
+    handed = _spy_mesh_edges(monkeypatch)
+    run(scanner.scan(now=NOW + 1))
+    assert handed == []
 
 
 def test_record_model_through_scanner(graph):
