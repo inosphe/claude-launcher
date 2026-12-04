@@ -669,16 +669,19 @@ def _cmd_preview_refs(args) -> int:
     try:
         plan = client.get("/api/preview-refs" + query)
     except daemon_client.DaemonClientError as exc:
-        # A daemon that predates this endpoint answers 404: the code is
-        # installed, the daemon is not. Say so rather than guess.
-        if getattr(exc, "status", None) == 404 or "404" in str(exc):
+        # ``status`` is the daemon's own answer. 404 means this daemon
+        # predates the endpoint (the code is installed, the process is not),
+        # and only that case is worth a restart. ``None`` means no answer
+        # came at all -- an unreachable daemon is a different problem, and a
+        # message that reads "404" only by accident is not this one.
+        if exc.status == 404:
             print(
                 f"claunch window refs --preview: the daemon does not have "
                 f"/api/preview-refs yet -- restart the daemon to load it ({exc})",
                 file=sys.stderr,
             )
-            return 2
-        print(f"claunch window refs --preview: {exc}", file=sys.stderr)
+        else:
+            print(f"claunch window refs --preview: {exc}", file=sys.stderr)
         return 2
     counts = plan.get("counts") or {}
     candidates = plan.get("candidates") or []

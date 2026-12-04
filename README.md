@@ -6360,15 +6360,18 @@ claunch window refs --preview --clean --apply            # delete them
 
 Age is the commit's age (`%(committerdate:unix)`; a preview ref is a plain
 commit), not when the ref was written. A ref is kept however old it is when
-anything still reads it: a worktree stands on its commit (for a detached
-checkout that ref is often the only evidence `claunch worktree prune` has), a
-live session works on its branch, or a landing row of a run that has not
-finished reads it with that row still unsettled. Deletion is one `git
-update-ref --stdin` transaction carrying the sha the plan read, so a ref that
-moved meanwhile stops the whole batch instead of half of it landing. The
-deletion is a person's, like `--clean`: the daemon refuses it from a managed
-session, and it needs a daemon that has `GET /api/preview-refs` (restart to
-load it).
+anything still reads it: a detached worktree's HEAD is an ancestor of its
+commit (for such a checkout that ref is often the only evidence `claunch
+worktree prune` has, and `cli_worktree._reachable` asks the same descendant
+question), a live session works on its branch, or a landing row of a run that
+has not finished reads it with that row still unsettled. Deletion is one `git
+update-ref --stdin` transaction carrying the sha the plan read. A ``prepare``
+that refuses (a ref moved since the plan was read) leaves every ref where it
+was and lists each candidate as failed — on a git with transactions (2.30 and
+newer) the batch is all or nothing, and the one-at-a-time fallback is used only
+on a git without ``start``. The deletion is a person's, like `--clean`: the
+daemon refuses it from a managed session, and it needs a daemon that has `GET
+/api/preview-refs` (restart to load it).
 
 ### Stopping a lease that is stuck
 

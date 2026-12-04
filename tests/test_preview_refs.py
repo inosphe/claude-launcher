@@ -106,7 +106,37 @@ def test_a_detached_worktree_standing_on_a_preview_commit_keeps_the_ref(tmp_path
     plan = pr.plan(str(repo), older_than_days=30, now=time.time())
     assert plan["candidates"] == []
     kept = next(r for r in plan["kept"] if r["ref"] == ref)
-    assert "a worktree stands on" in kept["why"]
+    assert "ancestor" in kept["why"]
+
+
+def test_a_worktree_below_the_preview_commit_keeps_the_ref(tmp_path, repo):
+    """``C0 <- C1``: the checkout stands on C0 and the preview ref names C1.
+
+    ``cli_worktree._reachable`` asks ``for-each-ref --contains <worktree
+    HEAD> refs/claunch/preview`` -- "is a preview ref a *descendant* of this
+    checkout" -- so this ref is that checkout's evidence too, even though the
+    two commits differ and neither is on a branch. Equality would have called
+    it a candidate and deleted the checkout's last ground.
+    """
+    now = int(time.time())
+    base = _git(repo, "rev-parse", "HEAD")
+    c0 = _commit(repo, "below.txt", at=now - 90 * 86400, branch=False)
+    _git(repo, "checkout", "-q", "--detach", c0)
+    c1 = _commit(repo, "above.txt", at=now - 60 * 86400, branch=False)
+    assert _git(repo, "rev-parse", f"{c1}^") == c0, "C1 must sit on C0"
+    ref = _preview(repo, "above", c1)
+    _git(repo, "worktree", "add", "--detach", str(tmp_path / "below"), c0)
+    assert _git(tmp_path / "below", "rev-parse", "HEAD") == c0
+    assert c0 != base
+    # neither commit is on a branch: refs/heads cannot reach C1, so the ref
+    # under test is the only thing that reaches it
+    assert _git(repo, "for-each-ref", "--contains", c1, "refs/heads",
+                "--format=%(refname)") == ""
+
+    plan = pr.plan(str(repo), older_than_days=30, now=now)
+    assert [r["ref"] for r in plan["candidates"]] == []
+    kept = next(r for r in plan["kept"] if r["ref"] == ref)
+    assert "ancestor" in kept["why"]
 
 
 def test_a_worktree_that_does_not_stand_on_the_commit_keeps_nothing(repo):
@@ -235,13 +265,12 @@ def test_the_age_boundary(repo):
 def test_apply_deletes_the_plan_and_reports_both_counts(repo):
     now = int(time.time())
     old = _commit(repo, "gone.txt", at=now - 40 * 86400)
-    keep = _commit(repo, "keep.txt", at=now - 40 * 86400)
-    _commit(repo, "head.txt", at=now)
+    keep = _commit(repo, "keep.txt", at=now - 40 * 86400, branch=False)
     _preview(repo, "gone", old)
     kept_ref = _preview(repo, "kept", keep)
-    # a worktree stands on ``keep``: its preview ref is the evidence
-    _git(repo, "update-ref", "refs/heads/live", keep)
-    _git(repo, "worktree", "add", str(repo.parent / "w"), "live")
+    # a *detached* checkout stands on ``keep``: no branch reaches it, so its
+    # preview ref is the only evidence ``worktree prune`` has
+    _git(repo, "worktree", "add", "--detach", str(repo.parent / "w"), keep)
 
     out = pr.apply(str(repo), older_than_days=30, now=now)
     assert out["deleted"] == ["refs/claunch/preview/gone"]
@@ -252,10 +281,11 @@ def test_apply_deletes_the_plan_and_reports_both_counts(repo):
 
 # --- 9. one stale ref means nothing is deleted -----------------------------
 
-def test_a_ref_that_moved_since_the_plan_stops_the_whole_delete(repo):
+def test_a_moved_ref_stops_the_whole_delete(repo):
     """``prepare`` refuses when an old value no longer matches, and a
-    refused transaction leaves every ref where it was -- so a person is
-    never left with half the batch gone."""
+    refused transaction leaves every ref where it was. A git with
+    transactions therefore deletes *none* of the batch -- the person who
+    read the plan is never left with half of it gone."""
     now = int(time.time())
     a = _commit(repo, "a.txt", at=now - 40 * 86400)
     b = _commit(repo, "b.txt", at=now - 40 * 86400)
@@ -265,14 +295,37 @@ def test_a_ref_that_moved_since_the_plan_stops_the_whole_delete(repo):
     rows = [{"ref": "refs/claunch/preview/a", "sha": a},
             {"ref": "refs/claunch/preview/b", "sha": wrong}]
     out = pr.delete_refs(str(repo), rows)
-    assert out["mode"] == "per-ref"
+    assert pr.transactions_supported(str(repo)), "this test assumes a transaction git"
+    assert out["mode"] == "transaction"
     assert "transaction_error" in out          # ``prepare`` refused the batch
-    assert out["deleted"] == ["refs/claunch/preview/a"]
-    assert [f["ref"] for f in out["failed"]] == ["refs/claunch/preview/b"]
-    assert "cannot lock ref" in out["failed"][0]["why"]
-    # the ref that moved is still there, and the failure says so
+    assert out["deleted"] == []
+    # every candidate is listed as failed, and both refs are still there
+    assert [f["ref"] for f in out["failed"]] == ["refs/claunch/preview/a",
+                                                 "refs/claunch/preview/b"]
+    assert "cannot lock ref" in out["failed"][1]["why"]
     assert _git(repo, "for-each-ref", "--format=%(refname)", "refs/claunch/preview") == \
-        "refs/claunch/preview/b"
+        "refs/claunch/preview/a\nrefs/claunch/preview/b"
+
+
+def test_a_git_without_start_falls_back_to_per_ref(repo, monkeypatch):
+    """The only path that deletes one at a time is a git too old to have
+    ``start``. It is entered by the probe, never by a transaction failure."""
+    now = int(time.time())
+    shas = [_commit(repo, f"{n}.txt", at=now - 40 * 86400) for n in ("a", "b")]
+    rows = [{"ref": _preview(repo, n, s), "sha": s} for n, s in zip("ab", shas)]
+    monkeypatch.setattr(pr, "transactions_supported", lambda top: False)
+    out = pr.delete_refs(str(repo), rows)
+    assert out["mode"] == "per-ref"
+    assert out["deleted"] == ["refs/claunch/preview/a", "refs/claunch/preview/b"]
+    assert "transaction_error" not in out
+
+
+def test_the_probe_leaves_the_repository_alone(repo):
+    """An empty transaction: it answers "does this git have ``start``" and
+    writes nothing, whichever way it answers."""
+    before = _git(repo, "for-each-ref", "--format=%(refname) %(objectname)")
+    assert pr.transactions_supported(str(repo)) is True
+    assert _git(repo, "for-each-ref", "--format=%(refname) %(objectname)") == before
 
 
 # --- 10. the endpoints: anyone reads a plan, only a person deletes ---------
@@ -305,21 +358,34 @@ def test_http_a_plan_is_readable_and_cleanup_is_the_persons(repo):
             plan = await (await client.get(
                 f"/api/preview-refs?top={repo}&older_than=30", headers=person)).json()
             missing = await client.get(f"/api/preview-refs?top={repo}", headers=person)
+            negative = await client.get(
+                f"/api/preview-refs?top={repo}&older_than=-1", headers=person)
+            post_negative = await client.post(
+                "/api/preview-refs/cleanup", headers=person,
+                json={"top": str(repo), "older_than": -1})
+            post_missing = await client.post(
+                "/api/preview-refs/cleanup", headers=person, json={"top": str(repo)})
             refused = await client.post("/api/preview-refs/cleanup", headers=agent,
                                         json={"top": str(repo), "older_than": 30})
             applied = await client.post("/api/preview-refs/cleanup", headers=person,
                                         json={"top": str(repo), "older_than": 30})
-            return plan, missing.status, refused.status, await applied.json()
+            return (plan, missing.status, negative.status, post_negative.status,
+                    post_missing.status, refused.status, await applied.json())
         finally:
             await client.close()
             await manager.shutdown_all()
 
-    plan, missing, refused, applied = asyncio.run(run())
+    (plan, missing, negative, post_negative, post_missing,
+     refused, applied) = asyncio.run(run())
     assert [r["ref"] for r in plan["candidates"]] == [ref]
     assert plan["counts"] == {"before": 1, "candidates": 1, "kept": 0}
     # the 14-day default is the CLI's, not the daemon's: the API refuses an
     # age it is not given, so no caller inherits an implicit horizon
     assert missing == 400
+    # the write route applies the read route's rule: a negative age would make
+    # every ref a candidate (measured: 1,572 of this machine's at -1)
+    assert negative == 400 and post_negative == 400
+    assert post_missing == 400
     assert refused == 403          # a session may not delete preview refs
     assert applied["deleted"] == [ref]
 
@@ -401,14 +467,30 @@ def test_the_cli_applies_and_reports_before_and_after(monkeypatch, capsys):
 
 
 def test_the_cli_says_to_restart_a_daemon_that_lacks_the_endpoint(monkeypatch, capsys):
-    """The endpoint is code that a running daemon does not have yet. Saying so
-    beats a bare HTTP error a person cannot act on."""
+    """A 404 is the daemon's own answer: the code is installed, the process
+    is not. Saying so beats a bare HTTP error a person cannot act on."""
     from claude_launcher import cli_window, daemon_client
 
     client = _FakeClient(error=daemon_client.DaemonClientError("not found", status=404))
     monkeypatch.setattr(cli_window, "_client", lambda: client)
     assert cli_window._cmd_preview_refs(_args()) == 2
     assert "restart the daemon" in capsys.readouterr().err
+
+
+def test_the_cli_does_not_blame_the_daemon_for_an_unreachable_one(monkeypatch, capsys):
+    """``status is None`` -- the request never got an answer -- is a
+    different problem, and "restart the daemon" is the wrong advice for it.
+    The decision reads ``DaemonClientError.status``; a message that happens
+    to contain "404" is not an answer from the daemon."""
+    from claude_launcher import cli_window, daemon_client
+
+    for message in ("cannot reach daemon", "connection refused (404 upstream)"):
+        client = _FakeClient(error=daemon_client.DaemonClientError(message, status=None))
+        monkeypatch.setattr(cli_window, "_client", lambda c=client: c)
+        assert cli_window._cmd_preview_refs(_args()) == 2
+        err = capsys.readouterr().err
+        assert "restart the daemon" not in err
+        assert message in err
 
 
 def test_a_good_batch_is_one_transaction(repo):

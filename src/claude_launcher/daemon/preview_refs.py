@@ -31,11 +31,16 @@ contract:
   local refs/claunch/window/ is ever deleted``. This module is where a
   preview ref is deleted, and only from a person's ``--apply``.
 * **A ref still in use is kept.** :func:`preservation` says why, and each
-  reason names where its fact comes from.
-* **A deletion is all or nothing.** ``git update-ref --stdin`` runs
-  ``start`` / ``delete`` / ``prepare`` / ``commit``; a failed ``prepare``
-  aborts the whole set. Git older than 2.30 has no transaction, and that
-  fallback deletes one at a time *and reports each failure*.
+  reason names where its fact comes from. "In use" is decided by reachability,
+  not equality: a preview ref keeps a worktree an ancestor of its commit,
+  because that is the question ``cli_worktree._reachable`` asks of the same
+  refs.
+* **A deletion is all or nothing**, on a git that has transactions.
+  ``git update-ref --stdin`` runs ``start`` / ``delete`` / ``prepare`` /
+  ``commit``; a refused ``prepare`` aborts the whole set and nothing is
+  deleted. Only a git without ``start`` (older than 2.30) falls back to
+  deleting one at a time, and that fallback reports each failure. The probe
+  that tells the two apart is :func:`transactions_supported`.
 """
 
 from __future__ import annotations
@@ -211,8 +216,135 @@ def live_session_branches(checkouts: Sequence[Dict[str, str]],
     return out
 
 
+def _related(top: str, tips: Sequence[str], *args: str) -> Optional[Set[str]]:
+    """Every commit ``git rev-list <tips>`` prints, as a set.
+
+    ``rev-list`` prints the whole ancestry, not only the tips named, so the
+    caller tests membership with the set and never reads its length as a
+    count of tips. ``None`` means git could not answer.
+    """
+    if not tips:
+        return set()
+    script = "".join(f"{t}\n" for t in tips)
+    proc = _git(top, *args, input_text=script, timeout=GIT_TIMEOUT * 6)
+    if proc is None or proc.returncode != 0:
+        return None
+    return set(proc.stdout.splitlines())
+
+
+def _descendants(top: str, seeds: Sequence[str],
+                 within: Sequence[str]) -> Optional[Set[str]]:
+    """The commits in ``within`` that ``seeds`` reach by walking *down*.
+
+    "``seed`` is an ancestor of ``tip``" is the question
+    ``cli_worktree._reachable`` asks, and it is not what
+    ``git rev-list tip ^seed`` answers -- that prints the history *under*
+    ``tip`` and asks whether ``seed`` is in it (the reverse). One
+    ``git rev-list --parents --stdin`` over ``seeds`` and ``within`` names
+    every commit's parents, which gives the child edges to walk downward
+    from the seeds. Only the ancestors of ``seeds``-plus-``within`` are
+    read, so this stays linear in what the plan is looking at.
+
+    ``None`` means git could not answer; the caller then keeps what it
+    cannot rule out.
+    """
+    if not seeds or not within:
+        return set()
+    script = "".join(f"{s}\n" for s in sorted(set(seeds) | set(within)))
+    proc = _git(top, "rev-list", "--parents", "--stdin", input_text=script,
+                timeout=GIT_TIMEOUT * 6)
+    if proc is None or proc.returncode != 0:
+        return None
+    children: Dict[str, List[str]] = {}
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        for parent in parts[1:]:
+            children.setdefault(parent, []).append(parts[0])
+    seen: Set[str] = set()
+    stack = list(seeds)
+    while stack:
+        sha = stack.pop()
+        if sha in seen:
+            continue
+        seen.add(sha)
+        stack.extend(children.get(sha, ()))
+    return seen & set(within)
+
+
+def worktree_preserved(top: str, rows: Sequence[Dict[str, Any]],
+                       checkouts: Sequence[Dict[str, str]]) -> Set[str]:
+    """The refs whose commit a detached worktree stands on, directly or below.
+
+    ``cli_worktree._reachable`` keeps a detached checkout alive while its
+    commit is reachable from ``refs/heads`` *or* ``refs/claunch/preview`` --
+    and it asks that with ``for-each-ref --contains <worktree HEAD>
+    refs/claunch/preview``, which is true when the *preview's* commit is a
+    descendant of the worktree's HEAD. So the rule here is the same
+    descendant question, not equality: a preview ref keeps the worktrees
+    below it, which is exactly the evidence those checkouts lose when it is
+    deleted.
+
+    A checkout whose commit already has a branch is not asked about: that
+    branch is its evidence whatever happens to the preview ref, so only the
+    heads that nothing else covers can lose anything here
+    (``refs/heads`` reachability is one ``rev-list`` call, and 657 of this
+    machine's 1,112 detached heads are outside it). The descendant walk over
+    those 657 heads and the plan's candidates took 0.25 s on this machine
+    and agreed with a ``merge-base --is-ancestor`` oracle on 16 sampled
+    commits.
+
+    Asked per ref with ``for-each-ref --contains`` instead -- the way
+    ``_reachable`` itself asks -- the same question cost ~1,600 calls and
+    50-150 s.
+    """
+    heads = sorted({str(c["head"]) for c in checkouts
+                    if c.get("head") and not c.get("branch")})
+    tips = sorted({str(r.get("sha")) for r in rows if r.get("sha")})
+    if not heads or not tips:
+        return set()
+    guarded = _heads_without_branch_evidence(top, heads)
+    if guarded is None:
+        guarded = heads          # cannot tell: ask about all of them
+    if not guarded:
+        return set()
+    reached = _descendants(top, guarded, tips)
+    if reached is None:
+        # git could not answer: keep every candidate rather than delete a
+        # worktree's only evidence. A plan that keeps too much is a plan a
+        # person re-runs; a delete cannot be re-run.
+        return {str(r["ref"]) for r in rows if r.get("sha")}
+    return {str(r["ref"]) for r in rows if str(r.get("sha")) in reached}
+
+
+def _heads_without_branch_evidence(top: str,
+                                   heads: Sequence[str]) -> Optional[Set[str]]:
+    """The ``heads`` that are not ancestors of any ``refs/heads`` tip.
+
+    Reachable-from-a-branch means *ancestry* of a branch tip -- the same
+    reading ``cli_worktree._reachable`` takes from ``for-each-ref
+    --contains <sha> refs/heads``. One ``git rev-list --stdin`` over the
+    branch tips prints their whole ancestry (not just the tips), so
+    membership is a set test; the heads missing from it are the ones whose
+    only remaining evidence is a preview ref. ``None`` means git could not
+    answer.
+    """
+    proc = _git(top, "for-each-ref", "--format=%(objectname)", "refs/heads")
+    if proc is None or proc.returncode != 0:
+        return None
+    tips = sorted({line for line in proc.stdout.splitlines() if line})
+    if not tips:
+        return set(heads)
+    reach = _related(top, tips, "rev-list", "--stdin")
+    if reach is None:
+        return None
+    return set(heads) - reach
+
+
 def preservation(rows: Sequence[Dict[str, Any]], checkouts: Sequence[Dict[str, str]],
-                 live_branches: Set[str], landing: Dict[str, str]) -> Dict[str, str]:
+                 live_branches: Set[str], landing: Dict[str, str],
+                 top: Optional[str] = None) -> Dict[str, str]:
     """``ref -> the reason it is kept``, from the facts a plan reads once.
 
     Three reasons, each with the fact it stands on:
@@ -221,7 +353,10 @@ def preservation(rows: Sequence[Dict[str, Any]], checkouts: Sequence[Dict[str, s
       :func:`worktrees`; deleting the ref would leave that checkout's commit
       reachable from nothing, and ``claunch worktree prune`` removes a
       checkout only while its commit is reachable from ``refs/heads`` or
-      ``refs/claunch/preview`` (``cli_worktree._reachable``).
+      ``refs/claunch/preview`` (``cli_worktree._reachable``). Both refs are
+      asked the *descendant* question, so :func:`worktree_preserved` answers
+      it the same way. Without ``top`` there is no repository to ask, and
+      that reason is skipped -- :func:`plan` always passes it.
     * **a live session works on the branch** -- ``live_branches`` are the
       branches of :data:`LIVE_SESSION_CATEGORIES` sessions; a preview ref is
       named for its branch (``tools/merge_ready.py`` writes
@@ -229,11 +364,10 @@ def preservation(rows: Sequence[Dict[str, Any]], checkouts: Sequence[Dict[str, s
     * **a live landing row reads it** -- ``landing`` from
       :func:`live_landing_refs`.
     """
-    heads = {c.get("head") for c in checkouts if c.get("head")}
     kept: Dict[str, str] = dict(landing)
-    for row in rows:
-        if row.get("sha") in heads:
-            kept.setdefault(row["ref"], f"a worktree stands on {str(row['sha'])[:12]}")
+    if top is not None:
+        for ref in worktree_preserved(top, rows, checkouts):
+            kept.setdefault(ref, "a detached worktree's HEAD is an ancestor of it")
     for branch in live_branches:
         kept.setdefault(PREVIEW_PREFIX + branch,
                         f"a live session works on branch {branch}")
@@ -260,7 +394,7 @@ def plan(top: str, *, older_than_days: float, now: float,
     checkouts = list(worktrees(top)) if checkouts is None else list(checkouts)
     landing = live_landing_refs(runs, previews or {})
     branches = live_session_branches(checkouts, sessions)
-    kept_reasons = preservation(rows, checkouts, branches, landing)
+    kept_reasons = preservation(rows, checkouts, branches, landing, top=top)
     candidates: List[Dict[str, Any]] = []
     kept: List[Dict[str, Any]] = []
     for row in rows:
@@ -301,13 +435,33 @@ def _usable(row: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def transactions_supported(top: str) -> bool:
+    """Whether this git has ``update-ref`` transactions (2.30 and newer).
+
+    The probe is an *empty* transaction -- ``start`` / ``prepare`` /
+    ``commit`` with no ``delete`` in it -- so it either answers and changes
+    nothing or fails and changes nothing. A git without ``start`` rejects the
+    first line and exits non-zero. Measured on this machine (git 2.43.0):
+    exit 0, three ``ok`` lines on stdout.
+    """
+    proc = _git(top, "update-ref", "--stdin",
+                input_text="start\nprepare\ncommit\n")
+    return proc is not None and proc.returncode == 0
+
+
 def delete_refs(top: str, rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """Delete ``rows`` (``{ref, sha}``) together, or not at all.
 
     Returns ``{deleted: [...], failed: [{ref, why}], mode: "transaction" |
-    "per-ref"}``. In ``transaction`` mode either every ref is gone or none
-    is; in ``per-ref`` mode (git older than 2.30, which has no ``start``)
-    each failure is listed, so a partial apply is visible.
+    "per-ref"}``.
+
+    On a git that has transactions the promise is absolute: either every ref
+    is gone or none is. A ``prepare`` that refuses (a ref moved since the
+    plan read it) leaves every ref where it was and puts every candidate in
+    ``failed`` with git's own message -- deleting the rest one by one after
+    that refusal is exactly the half-batch the plan told a person would not
+    happen. Only a git without ``start`` falls back to one ref at a time, and
+    that fallback lists each failure so a partial apply is visible.
     """
     wanted: List[Dict[str, Any]] = []
     failed: List[Dict[str, Any]] = []
@@ -319,13 +473,15 @@ def delete_refs(top: str, rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             wanted.append(row)
     if not wanted:
         return {"deleted": [], "failed": failed, "mode": "transaction"}
+    if not transactions_supported(top):
+        return _delete_one_by_one(top, wanted, failed)
     error = _delete_transaction(top, wanted)
     if error is None:
         return {"deleted": [r["ref"] for r in wanted], "failed": failed,
                 "mode": "transaction"}
-    one_by_one = _delete_one_by_one(top, wanted, failed)
-    one_by_one["transaction_error"] = error
-    return one_by_one
+    return {"deleted": [],
+            "failed": failed + [{"ref": r["ref"], "why": error} for r in wanted],
+            "mode": "transaction", "transaction_error": error}
 
 
 def _delete_transaction(top: str, rows: Sequence[Dict[str, Any]]) -> Optional[str]:
@@ -335,8 +491,9 @@ def _delete_transaction(top: str, rows: Sequence[Dict[str, Any]]) -> Optional[st
     ``prepare`` refuses if any ref moved meanwhile -- and a refused
     ``prepare`` leaves every ref where it was (measured: a transaction with
     one stale old value exits 128 and deletes nothing). ``commit`` is the
-    only step that writes. A git without ``start`` fails here too, and the
-    caller then deletes one at a time and says so.
+    only step that writes. Whether this git has ``start`` is settled first by
+    :func:`transactions_supported`; this function is only called when it
+    does.
     """
     script = ("start\n"
               + "".join(f"delete {r['ref']} {r['sha']}\n" for r in rows)
@@ -419,19 +576,30 @@ def install(app, router) -> None:
     """
     from . import actors
 
-    def _number(request, name: str) -> float:
+    def _checked_age(raw) -> float:
+        """``older_than`` as a day count, refused when it cannot mean one.
+
+        One rule for the read and the write: a missing value cannot be
+        guessed at, and a negative one would make every ref a candidate
+        (measured: ``older_than_days=-1`` names 1,572 of this machine's
+        refs) -- the opposite of an age. The CLI supplies the 14-day
+        default; the route never does.
+        """
         from aiohttp import web
 
-        raw = request.query.get(name, "")
         try:
             value = float(raw)
         except (TypeError, ValueError):
             raise web.HTTPBadRequest(
-                text=f"{name} is required and must be a number of days", content_type="text/plain")
+                text="older_than is required and must be a number of days",
+                content_type="text/plain")
         if value < 0:
-            raise web.HTTPBadRequest(
-                text=f"{name} must not be negative", content_type="text/plain")
+            raise web.HTTPBadRequest(text="older_than must not be negative",
+                                     content_type="text/plain")
         return value
+
+    def _number(request, name: str) -> float:
+        return _checked_age(request.query.get(name, ""))
 
     def _top(request) -> str:
         from aiohttp import web
@@ -459,6 +627,8 @@ def install(app, router) -> None:
         return web.json_response(answer)
 
     async def h_cleanup(request):
+        """Delete. ``AGENT``·``CFLOW`` 만 거절하고 나머지 종류는 통과한다 — 새
+        종류는 통과 쪽으로 기운다(``actors``)."""
         from aiohttp import web
 
         if actors.from_request(request).get("kind") in (actors.AGENT, actors.CFLOW):
@@ -476,12 +646,7 @@ def install(app, router) -> None:
         if not top or not os.path.isdir(top):
             raise web.HTTPBadRequest(text="top is required and must be a directory",
                                      content_type="text/plain")
-        raw = body.get("older_than", request.query.get("older_than", ""))
-        try:
-            age = float(raw)
-        except (TypeError, ValueError):
-            raise web.HTTPBadRequest(text="older_than is required and must be a number of days",
-                                     content_type="text/plain")
+        age = _checked_age(body.get("older_than", request.query.get("older_than", "")))
         facts = await asyncio.to_thread(preload, app, top)
         answer = await asyncio.to_thread(
             apply, top, older_than_days=age, now=time.time(),
