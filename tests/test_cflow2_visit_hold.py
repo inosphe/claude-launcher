@@ -114,6 +114,52 @@ def test_release_turns_the_input_off_and_ends_the_loop_normally(tmp_path):
     assert not d.st.get("visit_limits")
 
 
+REENTRY = """
+    max_visits: 2
+    inputs:
+      on: {type: bool, default: true, set_by: [user]}
+    nodes:
+      a: {prompt: A}
+      b: {prompt: B}
+      after: {prompt: AFTER}
+    body:
+      loop:
+        while: "true"
+        max: 1000
+        do:
+          seq:
+            - loop:
+                while: "$data.inputs.on == true"
+                max: 1000
+                visit_hold: {extend: [50], timeout: 300, release: on}
+                do: {seq: [a, b]}
+            - after
+"""
+
+
+def test_a_release_gives_the_body_a_fresh_budget_for_the_next_turn_on(tmp_path):
+    # the outer loop enters the held loop again once its input is back on:
+    # the body (and the nodes under it) must run, not park on the limit the
+    # first pass already used up (review of claunch-fb1ej)
+    d = Drv(tmp_path, REENTRY)
+    for _ in range(2):
+        d.report("a")
+        d.report("b")
+    assert d.st["reason"] == "visit_limit", d.st.get("reason")
+    d.st = runtime.extend_visits(release=True, **d.kw())
+    assert d.tasks() == ["after"]
+    runtime.set_input("on", True, caller=runtime.CALLER_USER, **d.kw())
+    d.report("after")
+    assert d.st["status"] == "running" and d.tasks() == ["a"], d.st.get("reason")
+    for _ in range(2):
+        d.report("a")
+        d.report("b")
+    # a fresh budget is max_visits again, and then the hold comes back
+    assert d.st["reason"] == "visit_limit"
+    lim = runtime.status(**d.kw())["visit_limits"][0]
+    assert lim["visits"] == 6 and lim["max"] == 5
+
+
 def test_no_answer_within_the_timeout_releases_by_itself(tmp_path):
     d = Drv(tmp_path)
     d.to_limit()

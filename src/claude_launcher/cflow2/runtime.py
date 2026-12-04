@@ -1150,9 +1150,38 @@ def _visit_release(r: Run, iid: str, by: str) -> None:
     r.emit("input_set", name=name, value=False, by=by)
     r.events[-1]["was"] = was
     r.emit("selected", node=n.id, instance=iid, option="release", by=by, kind=HOLD_VISIT)
+    _visit_budget_reset(r, n)
     _complete(r, iid, ir.OUTCOME_OK,
               {"reason": "visit_limit", "released": name, "by": by,
                "visits": r.state["visits"].get(key)})
+
+
+def _visit_budget_reset(r: Run, body: ir.Node) -> None:
+    """Give a released loop body a fresh visit budget (claunch-fb1ej): the
+    body and every node under it may again be entered ``max_visits`` times
+    from now on, so a later run of the same loop (its input turned back on)
+    runs its body instead of parking on the limit it already reached.
+
+    ``visits`` keeps the counts -- ``$visits`` reads them and the dashboard
+    shows them -- and ``visit_extra`` rises to ``visits`` (never lowered: a
+    raise a person gave earlier stays), so the limit ``base + visit_extra``
+    sits ``base`` entries above the count reached. Visit counts are per node
+    key across the run, so a node under the body that is also entered from
+    outside it gets the same raise on that outside path."""
+    base = (r.chart.meta or {}).get("max_visits")
+    try:
+        base = ir.DEFAULT_MAX_VISITS if base is None else int(base)
+    except (TypeError, ValueError):
+        base = ir.DEFAULT_MAX_VISITS
+    if base == 0:
+        return
+    visits = r.state.get("visits") or {}
+    extra = r.state.setdefault("visit_extra", {})
+    for node in ir.subtree_nodes(r.chart, body.id):
+        key = node_key(node)
+        need = int(visits.get(key) or 0)
+        if need > int(extra.get(key) or 0):
+            extra[key] = need
 
 
 def _enter_child(r: Run, parent: str, node_id: Optional[str], role: str,

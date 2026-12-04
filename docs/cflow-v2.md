@@ -4663,6 +4663,12 @@ slot 이름에 접미(`runs/s15@main`)와 디렉터리 한 층(`runs/<daemon>/s1
   (아니면 검사 오류 `visit-hold-release`), 답 「release」(`extend --visits --release`,
   웹 본문 `release: true`)는 그 입력을 `false`로 쓰고 멈춘 본문을 실행하지 않은 채
   `ok`로 끝낸다 — 그 입력을 읽는 `while`이 거짓이 되어 반복이 정상 종료된다.
+  release는 본문과 그 아래 노드마다 방문 예산을 새로 준다: `visits`는 그대로 두고
+  `visit_extra`를 `max(현재 값, visits)`로 올려 상한을 지금 방문 수보다
+  `max_visits`만큼 위에 둔다. 그래서 같은 런에서
+  그 입력을 다시 켜면 본문이 다시 `max_visits`번 돈다. 방문 수는 노드 key마다 런
+  전체에서 세므로, 본문 밖에서도 들어가는 아래 노드는 그 바깥 경로의 상한도 같이
+  늘어난다.
   `timeout`(초, `release` 필요)이 지나도록 답이 없으면 엔진이 그 release를 스스로
   적용한다(저널 `selected` `option: release, by: timeout`). `flow_status`의
   `visit_limits` 항목은 `visit_hold`(`extend`, `release`, `timeout`, `deadline`)를
