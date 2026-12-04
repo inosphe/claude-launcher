@@ -920,3 +920,75 @@ def test_the_general_server_mode_stays_refused_while_the_shared_one_is_allowed()
     for refused in ("--server", "--server-host", "--server-port"):
         assert cli_beads.call_policy_reason(
             ["init", "--prefix", "p", refused, "x"]) is not None, refused
+
+
+# --------------------------------------------------------------------------- #
+# bd's shorthands (claunch-nngk1.2)
+# --------------------------------------------------------------------------- #
+def test_the_comment_shorthand_is_run_as_comments_add():
+    """``bd comment <id> <text>`` is bd's shorthand for ``comments add``; the
+    argv that RUNS is rewritten, leading globals kept where they were."""
+    assert cli_beads.expand_shorthand(["comment", "cl-1", "hello"]) == [
+        "comments", "add", "cl-1", "hello"]
+    assert cli_beads.expand_shorthand(
+        ["--json", "comment", "cl-1", "--file", "n.txt"]) == [
+        "--json", "comments", "add", "cl-1", "--file", "n.txt"]
+    # Not a shorthand, or already the long form: untouched.
+    assert cli_beads.expand_shorthand(["comments", "add", "cl-1", "x"]) == [
+        "comments", "add", "cl-1", "x"]
+    assert cli_beads.expand_shorthand(["show", "comment"]) == ["show", "comment"]
+    assert cli_beads.expand_shorthand([]) == []
+    assert cli_beads.call_policy_reason(
+        cli_beads.expand_shorthand(["comment", "cl-1", "hello"])) is None
+
+
+def test_the_expanded_shorthand_gets_the_comments_add_text_guards(tmp_path):
+    """The reason the rewrite is in the run argv rather than BR_ALIASES: a
+    dash-leading body goes behind ``--`` and a ``--``-leading one is refused,
+    exactly as for ``comments add`` (claunch-dwstn)."""
+    args = cli_beads.expand_shorthand(["comment", "cl-1", "- branch: x"])
+    (cmd,) = cli_beads.plan(args, tmp_path, None, True, False,
+                            db=str(tmp_path / "b.db"))
+    assert cmd[-4:] == ["add", "cl-1", "--", "- branch: x"]
+    with pytest.raises(cli_beads.BeadsError, match="not an option bd has"):
+        cli_beads.plan(cli_beads.expand_shorthand(
+            ["comment", "cl-1", "--text", "x"]), tmp_path, None, True, False,
+            db=str(tmp_path / "b.db"))
+
+
+def test_a_shorthand_only_option_is_refused_with_the_long_spelling():
+    """``comment --stdin`` has no ``comments add`` form, so it is not
+    rewritten; the refusal names the spelling that works."""
+    args = ["comment", "cl-1", "--stdin"]
+    assert cli_beads.expand_shorthand(args) == args
+    reason = cli_beads.call_policy_reason(args)
+    assert reason is not None
+    assert "'claunch beads comments add <id> <text>'" in reason
+    assert "--stdin" in reason and "--file <path>" in reason
+    # A ``--stdin`` after ``--`` is body text, not the option.
+    assert cli_beads.expand_shorthand(["comment", "cl-1", "--", "--stdin"]) == [
+        "comments", "add", "cl-1", "--", "--stdin"]
+
+
+def test_a_refused_verb_without_a_shorthand_gets_no_hint():
+    reason = cli_beads.call_policy_reason(["delete", "cl-1"])
+    assert reason is not None and "shorthand" not in reason
+
+
+def test_the_shell_path_expands_before_the_policy(monkeypatch, tmp_path):
+    """``cli_beads.run`` hands the policy the long form, so ``claunch beads
+    comment`` is no longer refused at the door."""
+    seen = []
+
+    class Stop(Exception):
+        pass
+
+    def policy(args, transport="local"):
+        seen.append(list(args))
+        raise Stop
+
+    monkeypatch.setattr(cli_beads, "_require_br", lambda: None)
+    monkeypatch.setattr(cli_beads, "check_call_policy", policy)
+    with pytest.raises(Stop):
+        cli_beads.run(["comment", "cl-1", "hello"], cwd=str(tmp_path))
+    assert seen == [["comments", "add", "cl-1", "hello"]]
