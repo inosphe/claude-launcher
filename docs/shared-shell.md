@@ -42,7 +42,11 @@
    세션 터미널에 블록을 타이핑한다: `[claunch nudge] <메모> … Your session's
    shell has N unread bytes from offset M …`. 세션은 `shell_read`를 offset
    없이 불러 그 지점부터 읽는다. 넛지는 셸에 아무것도 쓰지 않고, 읽기
-   커서도 움직이지 않는다.
+   커서도 움직이지 않는다. 블록의 마지막 두 줄은 `clipty.SUGGEST_HINT`다:
+   그 셸에서 명령이 필요하면 `shell_suggest(text=..., why=...)`로 사용자에게
+   실행을 요청하라는 사용법과, 절차 전문이 있는 프롬프트 팩 `mcp-shell`을
+   `rebrief(pack="mcp-shell")`로 읽으라는 안내다. 셸 활동으로 자동으로 오는
+   블록(`shell activity`)도 같은 두 줄로 끝난다.
 
 ## 규칙
 
