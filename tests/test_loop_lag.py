@@ -693,3 +693,99 @@ def test_stop_does_not_raise_what_the_measuring_task_raised(caplog):
     with caplog.at_level(logging.ERROR, logger="claunch.daemon.loop_lag"):
         assert asyncio.run(go()) is None
     assert any("loop-lag task failed" in r.getMessage() for r in caplog.records)
+
+
+# -- whole-process pause values (claunch-0ephi.24, claunch-1o4bz.3) ---------- #
+
+
+def test_gc_log_times_real_collections_and_sums_only_the_overlap():
+    import gc
+
+    from claude_launcher.daemon.loop_lag import GcLog
+
+    log = GcLog()
+    log.install()
+    try:
+        before = time.monotonic()
+        gc.collect()
+        after = time.monotonic()
+    finally:
+        log.uninstall()
+    seconds, count, oldest = log.overlap(before, after)
+    assert count >= 1 and oldest == 2 and seconds >= 0.0
+    assert log.overlap(after + 1, after + 2) == (0.0, 0, -1)
+    assert log._callback not in gc.callbacks
+
+
+def test_gc_log_counts_a_collection_cut_by_the_window_edge_partially():
+    from claude_launcher.daemon.loop_lag import GcLog
+
+    clock = iter([10.0, 14.0])
+    log = GcLog(clock=lambda: next(clock))
+    log._callback("start", {"generation": 1})
+    log._callback("stop", {"generation": 1, "collected": 5})
+    seconds, count, oldest = log.overlap(12.0, 20.0)
+    assert (round(seconds, 3), count, oldest) == (2.0, 1, 1)
+
+
+def test_proc_stat_reads_major_faults_and_rss_on_linux():
+    import sys
+
+    from claude_launcher.daemon.loop_lag import proc_stat
+
+    stat = proc_stat()
+    if not sys.platform.startswith("linux"):
+        assert stat is None
+        return
+    faults, rss = stat
+    assert faults >= 0 and rss > 1024 * 1024
+
+
+def test_a_report_carries_the_three_pause_values(caplog):
+    import collections
+
+    sampler = StallSampler(threshold=1.0, interval=0.1)
+    with caplog.at_level("WARNING", logger="claunch.daemon.loop_lag"):
+        entry = sampler.report(
+            6.9, 2, collections.Counter({("a.py:1 x",): 2}),
+            gc=(6.5, 1, 2), thread_lag=6.8, majflt=0, rss_delta=-3 * 1048576,
+        )
+    assert entry["gc_s"] == 6.5 and entry["gc_collections"] == 1
+    assert entry["gc_oldest_gen"] == 2
+    assert entry["thread_lag_s"] == 6.8
+    assert entry["majflt"] == 0 and entry["rss_delta_mb"] == -3.0
+    assert "pause: gc 6.500s in 1 collection(s), oldest gen 2" in caplog.text
+    assert "sampler thread late 6.800s" in caplog.text
+    assert "majflt +0, rss -3.0 MB" in caplog.text
+
+
+def test_a_sampled_stall_reports_sampler_lag_gc_overlap_and_fault_delta():
+    import collections
+
+    now = [100.0]
+    sampler = StallSampler(threshold=1.0, interval=0.1, sample_interval=0.05,
+                           clock=lambda: now[0], poke=lambda: None)
+    stats = iter([(10, 500 * 1048576), (14, 520 * 1048576)])
+    sampler._proc_stat = lambda: next(stats)
+    sampler.gc_log._events.append((100.5, 102.5, 2, 7))
+    reports = []
+    sampler.report = lambda *a, **kw: reports.append((a, kw))
+    waits = iter([2.0, 0.05])
+
+    class Stop:
+        def is_set(self):
+            return False
+
+        def wait(self, t):
+            now[0] += next(waits)
+            if now[0] >= 102.0:
+                sampler._beat = now[0]  # the loop woke
+
+    sampler._stop = Stop()
+    beat = sampler._beat = 99.0
+    sampler._sample_stall(beat)
+    (args, kw), = reports
+    assert round(args[0], 3) == round(102.0 - 99.0 - 0.1, 3)
+    assert round(kw["thread_lag"], 3) == 1.95
+    assert kw["gc"][1] == 1 and round(kw["gc"][0], 3) == 1.5
+    assert kw["majflt"] == 4 and kw["rss_delta"] == 20 * 1048576
