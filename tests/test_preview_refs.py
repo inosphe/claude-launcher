@@ -320,6 +320,28 @@ def test_a_git_without_start_falls_back_to_per_ref(repo, monkeypatch):
     assert "transaction_error" not in out
 
 
+def test_a_git_that_cannot_answer_keeps_every_candidate(repo, monkeypatch):
+    """``_descendants`` returning ``None`` means git could not tell whether a
+    worktree sits below a ref. The rule then leans the safe way: every
+    candidate is kept, because a plan that keeps too much is a plan a person
+    re-runs and a delete cannot be re-run."""
+    now = int(time.time())
+    old = _commit(repo, "old.txt", at=now - 60 * 86400, branch=False)
+    _preview(repo, "old", old)
+    ref = "refs/claunch/preview/old"
+    _git(repo, "worktree", "add", "--detach", str(repo.parent / "wt"), old)
+    # nothing on refs/heads reaches ``old``, so the checkout guarding it is
+    # the one that gets asked about
+    assert _git(repo, "for-each-ref", "--contains", old, "refs/heads",
+                "--format=%(refname)") == ""
+    monkeypatch.setattr(pr, "_descendants", lambda *a, **k: None)
+
+    plan = pr.plan(str(repo), older_than_days=30, now=now)
+    assert plan["candidates"] == []
+    kept = next(r for r in plan["kept"] if r["ref"] == ref)
+    assert "ancestor" in kept["why"]
+
+
 def test_the_probe_leaves_the_repository_alone(repo):
     """An empty transaction: it answers "does this git have ``start``" and
     writes nothing, whichever way it answers."""
@@ -358,34 +380,45 @@ def test_http_a_plan_is_readable_and_cleanup_is_the_persons(repo):
             plan = await (await client.get(
                 f"/api/preview-refs?top={repo}&older_than=30", headers=person)).json()
             missing = await client.get(f"/api/preview-refs?top={repo}", headers=person)
-            negative = await client.get(
-                f"/api/preview-refs?top={repo}&older_than=-1", headers=person)
-            post_negative = await client.post(
-                "/api/preview-refs/cleanup", headers=person,
-                json={"top": str(repo), "older_than": -1})
-            post_missing = await client.post(
-                "/api/preview-refs/cleanup", headers=person, json={"top": str(repo)})
+            # every value that is not an age: a negative, and the two
+            # non-finite ones. ``nan`` is the one that used to get through --
+            # ``nan < 0`` is false and so is ``age < nan``, so it named every
+            # ref a candidate.
+            bad = {}
+            for label, raw in (("missing", None), ("negative", -1),
+                               ("nan", "nan"), ("inf", "inf")):
+                query = "/api/preview-refs?top={}".format(repo)
+                if raw is not None:
+                    query += f"&older_than={raw}"
+                bad["get_" + label] = (await client.get(query, headers=person)).status
+                body = {"top": str(repo)}
+                if raw is not None:
+                    body["older_than"] = raw
+                bad["post_" + label] = (await client.post(
+                    "/api/preview-refs/cleanup", headers=person, json=body)).status
             refused = await client.post("/api/preview-refs/cleanup", headers=agent,
                                         json={"top": str(repo), "older_than": 30})
+            # the refused requests must have deleted nothing: measured before
+            # the apply below, which does delete it
+            survived = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "--verify", ref],
+                capture_output=True, text=True).stdout.strip()
             applied = await client.post("/api/preview-refs/cleanup", headers=person,
                                         json={"top": str(repo), "older_than": 30})
-            return (plan, missing.status, negative.status, post_negative.status,
-                    post_missing.status, refused.status, await applied.json())
+            return plan, bad, survived, refused.status, await applied.json()
         finally:
             await client.close()
             await manager.shutdown_all()
 
-    (plan, missing, negative, post_negative, post_missing,
-     refused, applied) = asyncio.run(run())
+    plan, bad, survived, refused, applied = asyncio.run(run())
     assert [r["ref"] for r in plan["candidates"]] == [ref]
     assert plan["counts"] == {"before": 1, "candidates": 1, "kept": 0}
     # the 14-day default is the CLI's, not the daemon's: the API refuses an
     # age it is not given, so no caller inherits an implicit horizon
-    assert missing == 400
-    # the write route applies the read route's rule: a negative age would make
-    # every ref a candidate (measured: 1,572 of this machine's at -1)
-    assert negative == 400 and post_negative == 400
-    assert post_missing == 400
+    assert bad == {"get_" + k: 400 for k in ("missing", "negative", "nan", "inf")} | {
+        "post_" + k: 400 for k in ("missing", "negative", "nan", "inf")}
+    # and a refused request deletes nothing: the age-0 ref is still there
+    assert survived == old
     assert refused == 403          # a session may not delete preview refs
     assert applied["deleted"] == [ref]
 

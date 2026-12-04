@@ -46,6 +46,7 @@ contract:
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import subprocess
 import time
@@ -580,10 +581,15 @@ def install(app, router) -> None:
         """``older_than`` as a day count, refused when it cannot mean one.
 
         One rule for the read and the write: a missing value cannot be
-        guessed at, and a negative one would make every ref a candidate
-        (measured: ``older_than_days=-1`` names 1,572 of this machine's
-        refs) -- the opposite of an age. The CLI supplies the 14-day
-        default; the route never does.
+        guessed at, and a value that is not an *age* would make every ref a
+        candidate -- the opposite of an age. Two such values, and the second
+        is easy to miss: a negative number (``-1`` names 1,572 of this
+        machine's refs) and a non-finite one (``nan`` compares false against
+        both ``< 0`` and ``age < older_than_days``, so it passes every check
+        and makes every ref a candidate too -- measured: 1,598 of 1,872).
+        ``inf`` happens to name none today, but "a finite number of days" is
+        one rule rather than a special case, so it goes through the same
+        gate. The CLI supplies the 14-day default; the route never does.
         """
         from aiohttp import web
 
@@ -593,9 +599,10 @@ def install(app, router) -> None:
             raise web.HTTPBadRequest(
                 text="older_than is required and must be a number of days",
                 content_type="text/plain")
-        if value < 0:
-            raise web.HTTPBadRequest(text="older_than must not be negative",
-                                     content_type="text/plain")
+        if not math.isfinite(value) or value < 0:
+            raise web.HTTPBadRequest(
+                text="older_than must be a finite number of days, zero or more",
+                content_type="text/plain")
         return value
 
     def _number(request, name: str) -> float:
