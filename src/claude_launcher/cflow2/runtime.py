@@ -3310,6 +3310,19 @@ def check_shell_refs(chart: ir.Chart) -> List[str]:
 CONTEXT_KEY = "context"
 
 
+#: The state key of the run's number among all the runs of its slot, whatever
+#: workflow each ran (claunch-m2fcu): shown as ``run #N`` before everything
+#: else in a run's status. ``round`` counts a run's own rounds and stays as is.
+SESSION_RUN_KEY = "session_run"
+
+
+def session_run_number(st: RunStore) -> int:
+    """The number the slot's next run takes: the archived runs, whatever their
+    workflow, plus this one. A finished run leaves the slot for the archive
+    before the next one starts (:func:`start`), so the count is complete."""
+    return len(st.archived()) + 1
+
+
 def _new_run_state(st: RunStore, chart: ir.Chart, *, params: Dict[str, Any], data: Any,
                    caps: Any, driver: str, now: Optional[float],
                    parent: Optional[Dict[str, Any]] = None,
@@ -3348,6 +3361,7 @@ def _new_run_state(st: RunStore, chart: ir.Chart, *, params: Dict[str, Any], dat
         # interval): ``previous`` is the slot's last run of this definition
         prev = previous or {}
         state["round"] = int(prev.get("round") or 1) + 1 if prev.get("next_round") else 1
+        state[SESSION_RUN_KEY] = session_run_number(st)
         if prev.get("windows"):
             state["windows"] = dict(prev["windows"])
     if side:
@@ -9495,7 +9509,12 @@ def status(*, cwd: Optional[str] = None, scope: Optional[str] = None,
 
 def describe(r: Run) -> Dict[str, Any]:
     s = r.state
-    out: Dict[str, Any] = {
+    out: Dict[str, Any] = {}
+    if not s.get("parent"):
+        # first key: a status reads "run #N" before anything else. A run
+        # started before the key existed is the slot's next number as well.
+        out[SESSION_RUN_KEY] = s.get(SESSION_RUN_KEY) or session_run_number(r.store)
+    out.update({
         "run": s.get("run_id"), "workflow": s.get("workflow"), "status": s.get("status"),
         "scope": s.get("scope"), "started": s.get("started"),
         # Which run this answer is about, directory included: a command can
@@ -9504,7 +9523,7 @@ def describe(r: Run) -> Dict[str, Any]:
         # answer that names only the scope would not say which one it read.
         "cwd": str(r.store.cwd),
         "driver": driver_of(s) or None,
-    }
+    })
     if s.get("mesh"):
         out["mesh"] = s["mesh"]
     if s.get("parent"):

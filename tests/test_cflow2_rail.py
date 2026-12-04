@@ -1749,3 +1749,17 @@ def test_v2_presses_ask_a_person_for_text_only_on_reframe():
     choice = {"kind": "choose", "instance": "c1", "require_reason": True,
               "options": [{"name": "end"}, {"name": "continue"}]}
     assert not any(p.get("reason_required") for p in flow_nudge.v2_presses(row, choice))
+
+
+def test_rail_entry_carries_the_session_run_number(proj):
+    """``session_run`` (claunch-m2fcu): the run's number among its slot's
+    runs, any workflow, for the rail's ``run #N`` before everything else."""
+    cwd = str(proj)
+    v2 = proj / ".claunch" / "workflows" / "v2"
+    (v2 / "loopy.yaml").write_text(LOOPY, encoding="utf-8")
+    runtime.start(layers.load("pick", cwd), cwd=cwd, scope="s1", caps={})
+    assert _rail(cwd, "s1")["s1"]["session_run"] == 1
+    runtime.abort("again", cwd=cwd, scope="s1")
+    runtime.start(layers.load("loopy", cwd), cwd=cwd, scope="s1", caps={})
+    r = _rail(cwd, "s1")["s1"]
+    assert (r["workflow"], r["session_run"]) == ("loopy", 2)

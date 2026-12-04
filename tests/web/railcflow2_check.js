@@ -81,7 +81,7 @@ new Function(
   [wfGlyphTable(),
    src.slice(src.indexOf("const CFLOW2_CHOOSE_PREFIX ="),
              src.indexOf(";", src.indexOf("const CFLOW2_CHOOSE_PREFIX =")) + 1),
-   slice("cflow2RailUserChoices"), slice("cflow2RailMarkState"), slice("cflow2RailLabel"),
+   slice("cflow2RailUserChoices"), slice("cflow2RailMarkState"), slice("cflow2RailLabel"), slice("cflow2RunTag"),
    slice("cflow2RailTip"), slice("applyCflow2Badges")].join("\n") + `
 exports.apply = applyCflow2Badges;
 exports.setRows = (rows) => { cflow2RailCache = rows; };
@@ -121,6 +121,13 @@ ctx.setRows({ s1: running });
 ctx.apply();
 check("a running run is named on its session's row",
       lineText(rows.s1), "improv-worker-v2 · running · round 2 · 목표 수립");
+// claunch-m2fcu: the run's number among its session's runs leads the line.
+ctx.setRows({ s1: { ...running, session_run: 3 } });
+ctx.apply();
+check("the session run number leads the line",
+      lineText(rows.s1), "run #3 · improv-worker-v2 · running · round 2 · 목표 수립");
+ctx.setRows({ s1: running });
+ctx.apply();
 check("the line carries a v2 tag", line(rows.s1).children[1].textContent, "v2");
 check("the mark says running",
       [line(rows.s1).children[0].className, line(rows.s1).children[0].textContent],

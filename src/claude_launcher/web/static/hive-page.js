@@ -771,7 +771,7 @@ globalThis.HivePage = (() => {
       || archivedRuns[name] || null;
     if (v2 && typeof cflow2RailMarkState === "function") {
       return { state: cflow2RailMarkState(v2),
-               label: `${v2.workflow || "cflow2"} · ${cflow2RailLabel(v2)}`, ...cflowFacts(v2, null) };
+               label: `${typeof cflow2RunTag === "function" ? cflow2RunTag(v2) : ""}${v2.workflow || "cflow2"} · ${cflow2RailLabel(v2)}`, ...cflowFacts(v2, null) };
     }
     const v1 = typeof sessCflowRun === "function" ? sessCflowRun(name) : null;
     if (v1 && typeof wfMarkState === "function") {

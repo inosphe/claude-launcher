@@ -116,6 +116,12 @@ v1(`src/claude_launcher/cflow/`)과 병행한다.
   시작은 드라이버가 한다.
 - 회차 번호: 슬롯의 상태 `round`. 새 런은 이전 런(같은 슬롯, 같은 정의 이름)에
   `next_round`가 있으면 그 번호 + 1, 없으면 1이다. `flow_status`가 `round`를 싣는다.
+- 세션 누적 런 번호 `session_run` (claunch-m2fcu): 같은 슬롯에서 워크플로 종류와
+  무관하게 센 런의 순번이다. 런이 시작할 때 보관된 런 수 + 1을 상태 `session_run`에
+  저장하고(중첩 호출 런은 제외), `flow_status`가 첫 키로, `rail_entry`가 필드로
+  싣는다. `claunch cflow2 status`는 첫 줄을 `run #N <워크플로> [...]`로, 대시보드
+  레일·차트·허브 라벨은 `run #N · <워크플로> · ...`로 시작한다. 키가 없는 옛 런은
+  같은 계산으로 읽는다. `round`·`round_now` 계산은 바꾸지 않는다.
 - 표시용 회차 `round_now` (claunch-oxmso, claunch-oxmso.1): `recur`하지 않고 같은
   런 안의 루프로 회차를 도는 정의(`improv-worker-v2`·`perf-monitor-v2`의 `rounds`)는
   `round`가 1에 머물므로, `flow_status`·`rail_entry`·`run_detail`이 표시용 값

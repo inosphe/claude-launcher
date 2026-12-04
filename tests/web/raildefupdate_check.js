@@ -105,7 +105,7 @@ new Function(
   [wfGlyphTable(),
    src.slice(src.indexOf("const CFLOW2_CHOOSE_PREFIX ="),
              src.indexOf(";", src.indexOf("const CFLOW2_CHOOSE_PREFIX =")) + 1),
-   slice("cflow2RailUserChoices"), slice("cflow2RailMarkState"), slice("cflow2RailLabel"),
+   slice("cflow2RailUserChoices"), slice("cflow2RailMarkState"), slice("cflow2RailLabel"), slice("cflow2RunTag"),
    slice("cflow2RailTip"), slice("applyCflow2Badges")].join("\n") + `
 exports.apply = applyCflow2Badges;
 exports.setRows = (rows) => { cflow2RailCache = rows; };
