@@ -662,9 +662,13 @@ def test_the_shell_pack_ships_on_demand():
     assert "mcp-shell" in prompt_packs.mcp_ids()
     assert prompt_packs.loadable_copy(None, "mcp-shell").body == pack.body
     assert len(pack.body) <= 3000
-    # The nudge's hint points here, so the pack carries the procedure it
-    # names (claunch-e9lb2).
-    assert "shell_suggest(text=" in pack.body and "shell_suggestions" in pack.body
+    # The nudge's hint points here (claunch-e9lb2): every shell_* name the
+    # hint and the pack tell a session to call is a tool it has
+    # (claunch-rb60f), so renaming a tool cannot leave either one stale.
+    tools = {t["name"] for t in shell_mcp.TOOLS}
+    for text in ("\n".join(clipty.SUGGEST_HINT), pack.body):
+        named = set(re.findall(r"\bshell_[a-z_]+", text))
+        assert named and named <= tools, named - tools
 
 
 def test_suggestions_broadcast_to_attached_viewers(tmp_path):
