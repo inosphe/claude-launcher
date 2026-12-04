@@ -64,7 +64,11 @@ option:disabled { color: #6b7280; }
   --issue-closed: #8b949e;  --issue-closed-bg: #21262d;
 }
 
-#layout { display: flex; height: 100vh; position: relative; }
+/* --app-h is the visible viewport (app.js, syncViewportHeight). On iOS Safari
+   100vh is the height with the address bar and toolbar retracted, so a
+   layout sized to it runs under them and the bottom of the rail and the
+   pages cannot be scrolled into view. */
+#layout { display: flex; height: 100vh; height: var(--app-h, 100dvh); position: relative; }
 
 /* The width is a preference, not a constant: the drag bar beside it writes
    --rail-w (remembered by the browser), 260px until someone moves it.
@@ -2329,7 +2333,7 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
 #rail-nav-dock { flex: none; }
 #rail-nav-pin { display: none; }
 
-/* Desktop with a pointer: the nav is one row tall, and the rows past the
+/* Wider than a phone: the nav is one row tall, and the rows past the
    first open over the session list while the pointer or the focus is in it
    (claunch-cka36). The dock keeps that one row's place in the rail, so the
    list never moves; the nav sits on the dock's bottom edge and grows up.
@@ -2337,13 +2341,13 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
    first row is the bottom one: the row under the pointer stays where it
    was when the rest opens above it. Every cell is one fixed row tall --
    the row height is what the collapsed nav is clipped to. A phone shows
-   the whole nav (the rail is the menu there), and so does a screen with
-   no hover, which would have no way to open it.
+   the whole nav (the rail is the menu there). A touch screen wider than a
+   phone folds it too; with no hover the pin is what opens it.
    The pin at the dock's right end keeps every row shown: pinned, the nav
    stands in the rail's flow (still flipped, so the rows keep the order the
    hover shows) and the session list gives up its room. The choice is
    remembered per browser (app.js, RAIL_NAV_PIN_KEY). */
-@media (min-width: 821px) and (hover: hover) {
+@media (min-width: 821px) {
   #rail-nav-dock {
     /* Must be at least the number of links in #rail-nav, or the rows past it
        are unreachable while the dock is hovered (the pin shows them all).
@@ -2364,12 +2368,6 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
     transition: max-height 120ms ease-out;
   }
   #rail-nav a { transform: scaleY(-1); line-height: 12px; }
-  /* :focus-visible and not :focus-within -- a click focuses the link too,
-     and the nav would stay open after the pointer has left it. */
-  #rail-nav-dock:hover #rail-nav, #rail-nav:has(a:focus-visible) {
-    max-height: calc(var(--rail-nav-row) * var(--rail-nav-rows));
-    box-shadow: 0 0 12px rgba(0, 0, 0, 0.45);
-  }
   #rail-nav-pin {
     display: block; position: absolute; right: 0; bottom: 0; z-index: 31;
     width: var(--rail-nav-pin); height: calc(var(--rail-nav-row) + 1px); padding: 0;
@@ -2388,7 +2386,18 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
   #rail-nav-dock.pinned #rail-nav { position: static; height: 100%; max-height: none;
     box-shadow: none; overflow-y: auto; }
 }
-@media (min-width: 821px) and (hover: hover) and (prefers-reduced-motion: reduce) {
+/* Opening on hover or keyboard focus needs a pointer. A touch screen wider
+   than a phone (an iPad) folds the nav the same way and has the pin as its
+   only way to open it: tap it to show every row. */
+@media (min-width: 821px) and (hover: hover) {
+  /* :focus-visible and not :focus-within -- a click focuses the link too,
+     and the nav would stay open after the pointer has left it. */
+  #rail-nav-dock:hover #rail-nav, #rail-nav:has(a:focus-visible) {
+    max-height: calc(var(--rail-nav-row) * var(--rail-nav-rows));
+    box-shadow: 0 0 12px rgba(0, 0, 0, 0.45);
+  }
+}
+@media (min-width: 821px) and (prefers-reduced-motion: reduce) {
   #rail-nav { transition: none; }
 }
 
