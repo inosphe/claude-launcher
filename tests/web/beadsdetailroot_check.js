@@ -41,7 +41,8 @@ function restartBeadsStream() { restarts.push(beadsWorkspace); }
 async function api(url) { requests.push(url); return answer; }
 const BEADS_DETAIL_KEEP = 64;
 const beadsDetailKept = new Map();
-` + slice("beadsRootOf") + slice("beadsDetailKey") + slice("keepBeadsDetail") + slice("refreshBeadsDetail"), ctx);
+` + slice("beadsRootOf") + slice("beadsDetailKey") + slice("keepBeadsDetail") + slice("refreshBeadsDetail")
+  + slice("beadsFollowDetailBoard"), ctx);
 
 function reply(status, body) {
   ctx.answer = { ok: status === 200, status, json: async () => body };

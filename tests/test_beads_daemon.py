@@ -5962,3 +5962,126 @@ def test_a_slow_owner_does_not_pop_the_entry_a_later_reader_took(repo, monkeypat
         assert board._single[key][1] is replacement
 
     asyncio.run(run())
+
+
+# --------------------------------------------------------------------------- #
+# the detail route's reads run side by side (claunch-jx5y6)
+# --------------------------------------------------------------------------- #
+def test_an_issue_and_its_comments_are_read_at_the_same_time(repo):
+    """``Board.show`` starts the comments read without waiting for the issue
+    read. Each is one board process (0.5-0.9 s on the live board), and in turn
+    they doubled the detail pane's wait. The issue read here only answers once
+    the comments read has started; read in turn, it would wait forever."""
+    br = FakeBr()
+    br.add(id="a", title="the issue")
+    board = _board(br, repo)
+    real = board.br
+    comments_started = asyncio.Event()
+
+    async def gated(root, args, **kw):
+        if args[:1] == ["comments"]:
+            comments_started.set()
+        elif args[:1] == ["show"]:
+            await asyncio.wait_for(comments_started.wait(), 10)
+        return await real(root, args, **kw)
+
+    board.br = gated
+    got = asyncio.run(board.show(repo, "a"))
+    assert got["title"] == "the issue"
+    assert got["comments"] == []
+
+
+def test_a_missing_issue_is_still_an_error_when_its_comments_answered(repo):
+    """The two reads start together, so a comments answer can arrive for an
+    id the issue read refuses. The refusal still decides the call."""
+    br = FakeBr()
+    board = _board(br, repo)
+    real = board.br
+
+    async def answering(root, args, **kw):
+        if args[:1] == ["comments"]:
+            return []
+        return await real(root, args, **kw)
+
+    board.br = answering
+    with pytest.raises(cli_beads.BeadsError):
+        asyncio.run(board.show(repo, "nowhere-1"))
+
+
+def test_the_detail_route_reads_the_family_beside_the_issue(home, tmp_path, repo):
+    """``/api/beads/<id>`` starts the family read without waiting for the
+    issue read. The issue read here only answers once the family read has
+    started; read in turn (issue, then family) the route would not answer."""
+    br = FakeBr()
+    br.add(id="epic", title="the epic")
+    br.add(id="kid", title="the child")
+    br.link("kid", "epic")
+    board = _board(br, repo)
+    real_br, real_family = board.br, board.family
+    family_started = asyncio.Event()
+
+    async def family(root, issue_id, **kw):
+        family_started.set()
+        return await real_family(root, issue_id, **kw)
+
+    async def gated(root, args, **kw):
+        if args[:1] == ["show"]:
+            await asyncio.wait_for(family_started.wait(), 10)
+        return await real_br(root, args, **kw)
+
+    board.family = family
+    board.br = gated
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm, board)
+        try:
+            resp = await client.get(f"/api/beads/kid?cwd={repo}", headers=BEARER)
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert doc["issue"]["title"] == "the child"
+            assert [n["id"] for n in doc["hierarchy"]["ancestors"]] == ["epic"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_family_is_read_on_the_board_the_issue_was_found_on(home, tmp_path, repo):
+    """The family read starts on the board the page named, before the issue
+    answers. When the issue turns out to live one board over (show_on_any),
+    the family drawn is that board's, not the empty one of the board asked."""
+    from claude_launcher import workspaces
+
+    other = tmp_path / "other"
+    (other / ".beads").mkdir(parents=True)
+    (other / ".beads" / "beads.db").write_bytes(b"")
+    workspaces.add(str(other), "other")
+    here, there = FakeBr(), FakeBr()
+    here.add(id="local-1", title="on the selected board")
+    there.add(id="far-epic", title="the far epic")
+    there.add(id="far-kid", title="one board over")
+    there.link("far-kid", "far-epic")
+    runner = _Boards({repo: here, other: there})
+    roots = [repo, other]
+    board = beads_mod.Board(
+        runner,
+        root_for=lambda cwd: next(
+            (r for r in roots if cwd and Path(cwd).is_relative_to(r)), None),
+    )
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm, board)
+        try:
+            resp = await client.get(f"/api/beads/far-kid?cwd={repo}", headers=BEARER)
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert doc["root"] == str(other)
+            assert [n["id"] for n in doc["hierarchy"]["ancestors"]] == ["far-epic"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())

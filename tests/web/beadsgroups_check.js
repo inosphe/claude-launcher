@@ -34,6 +34,8 @@ const BEADS_STATUSES = ['open', 'in_ready', 'in_progress', 'in_review', 'blocked
 const BEADS_ACTIVE = new Set(BEADS_STATUSES.slice(0, -1));
 function renderBeads() {}
 async function refreshBeadsDetail() {}
+function beadsFollowDetailBoard() { return false; }
+let beadsFocus = "";
 function refreshBeadsRelated() {}
 function api(url) { return new Promise(resolve => requests.push({ url, resolve })); }
 ` + "let beadsIdPrefixes = new Set();\n" + slice("beadsNotePrefixes") + "\n"
