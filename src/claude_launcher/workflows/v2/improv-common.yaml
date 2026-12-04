@@ -45,7 +45,8 @@ fragments:
       `CHANGES REQUESTED @ <hash>: <무엇을>` (상위가 착지를 거절하며 남기는
       tip 없는 `CHANGES REQUESTED: <무엇을>`은 리뷰 판정이 아니라 상위의
       제동이다 — 그 둘은 `@ <hash>`의 유무로 갈린다) /
-      `HOLD: <이유>` / `BLOCKED: <게이트>` / `merged <hash>`. 코멘트는 산문
+      `HOLD: <이유>` / `HOLD-UNTIL: <선행 이슈> merged @ <tip> — <이유>`(선행 이슈
+      착지를 기다리는 보류는 이 꼴로 쓴다 — 데몬이 풀고 알린다) / `BLOCKED: <게이트>` / `merged <hash>`. 코멘트는 산문
       문단이 아니라 (축, 트리, 값)의 줄로 적는다 — 보드는 저장소에 커밋되므로
       산문은 무게만 늘리고 되짚을 때 읽히지 않는다. 긴 묶음은 파일로 붙인다:
       `claunch beads comments add <id> -f <파일>`.
