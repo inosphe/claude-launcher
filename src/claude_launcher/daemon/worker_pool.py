@@ -157,6 +157,20 @@ def _iso(ts: Optional[float]) -> Optional[str]:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _started_at(value) -> Optional[str]:
+    """A worker's ``process_started_at`` as the UTC ISO string the page shows,
+    or None for a value that is no ISO time (an old worker sends none)."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        when = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _num(value, default: float) -> float:
     try:
         out = float(value)
@@ -595,6 +609,7 @@ class WorkerPool:
             "platform": platform,
             "version": str(body.get("version") or ""),
             "transport": body.get("transport") if body.get("transport") in TRANSPORTS else None,
+            "process_started_at": _started_at(body.get("process_started_at")),
             "workspaces": _str_list(body.get("workspaces")),
             "budget": body.get("budget") if isinstance(body.get("budget"), dict) else {},
             "policy_state": None,
@@ -705,6 +720,12 @@ class WorkerPool:
             rec["remote_edit"] = body["remote_edit"]
         if body.get("transport") in TRANSPORTS:
             rec["transport"] = body["transport"]
+        # The worker process's own start time (claunch-i5bqz.29): a restart is
+        # the one thing that changes it. A body without it (an old worker)
+        # leaves the record as it was.
+        started = _started_at(body.get("process_started_at"))
+        if started is not None:
+            rec["process_started_at"] = started
         cancel = []
         reported = body.get("leases") if isinstance(body.get("leases"), list) else []
         for item in reported:

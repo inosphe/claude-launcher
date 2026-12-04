@@ -12,6 +12,7 @@ import logging
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -650,6 +651,14 @@ def test_bodies_carry_the_transport_and_the_idle_signal(tmp_path):
     assert registers["lan"]["transport"] == "lan" and registers["relay"]["transport"] == "relay"
     assert beats["lan"]["transport"] == "lan" and beats["far"]["transport"] == "relay"
     assert beats["lan"]["policy_state"]["input_idle_signal"] is False  # IDLE has no idle signal
+    # The process start time (claunch-i5bqz.29): one value for the whole process,
+    # in the registration and in every heartbeat, and a new process picks a new one.
+    started = worker._started_iso()
+    assert started == datetime.fromtimestamp(worker.started_at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert {b["process_started_at"] for b in registers.values()} == {started}
+    assert {b["process_started_at"] for b in beats.values()} == {started}
+    worker.started_at += 3600
+    assert worker._started_iso() != started
 
 
 # --------------------------------------------------------------------------- #

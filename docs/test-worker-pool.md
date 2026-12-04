@@ -120,6 +120,13 @@ backend 이름으로 `PEER_OPEN`을 열어 HTTP/1.1 요청 하나를 보낸다. 
   전송 방식을 보고하고, 웹 UI가 그 값을 그대로 표시한다. 이 키가 없거나 다른
   값이면 레코드의 `transport`는 `null`이고 화면은 「경로 알 수 없음」으로 표시한다.
   heartbeat가 같은 키를 실어 갱신할 수 있다(3절).
+- `process_started_at`: ISO 8601 UTC 문자열, 선택(claunch-i5bqz.29). worker
+  프로세스가 기동할 때 한 번 정한 시각이고, 한 프로세스의 모든 요청이 같은
+  값을 싣는다(heartbeat 시각이나 데몬 수신 시각이 아니다). 재시작하면 값이
+  바뀐다. 데몬은 레코드에 저장해 `/api/pool/workers`로 내고, 웹 UI가 워커 행에
+  보인다. 이 키가 없거나 ISO 시각이 아니면(이전 버전 worker) 레코드는 이전 값을
+  유지하고, 값이 한 번도 없으면 화면은 「기동 시각 알 수 없음」을 보인다.
+  heartbeat가 같은 키를 실어 갱신한다(3절).
 - `workspaces`: worker가 받겠다는 워크스페이스 이름 목록(worker 설정의 허용
   워크스페이스).
 - `enroll_secret`: 승인 결과를 받아 갈 때 쓰는 비밀이다. 데몬은 SHA-256 해시만
@@ -196,6 +203,7 @@ Bearer 토큰과 다른 값이다. `/pool/*`은 `/api/` 밖에 있어 데몬의 
   "last_change": {"by": "local", "at": "2026-11-26T12:00:00Z"},
   "remote_edit": true,
   "transport": "relay",
+  "process_started_at": "2026-12-04T06:50:12Z",
   "leases": [{"lease_id": "l-...", "phase": "testing"}]
 }
 ```

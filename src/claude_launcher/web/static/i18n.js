@@ -1552,18 +1552,6 @@
       en: "{field} must be a number.",
       ko: "{field}은(는) 숫자여야 합니다.",
     },
-    "pool.leases.title": {
-      en: "Running leases",
-      ko: "실행 중 lease",
-    },
-    "pool.leases.none": {
-      en: "No lease is running.",
-      ko: "실행 중인 lease가 없습니다.",
-    },
-    "pool.leases.ended.title": {
-      en: "Finished leases",
-      ko: "끝난 lease",
-    },
     "pool.leases.ended.note": {
       en: "The latest {n} finished leases. Older logs, within the retention limit, are read with the CLI: claunch window pool log <lease>",
       ko: "최근 끝난 lease {n}건입니다. 그보다 오래된 로그는 보존 한도 안에서 CLI로 읽습니다: claunch window pool log <lease>",
@@ -1571,10 +1559,6 @@
     "pool.leases.ended.at": {
       en: "ended {age} ago",
       ko: "{age} 전 종료",
-    },
-    "pool.leases.waiting": {
-      en: "{n} job(s) waiting for a worker",
-      ko: "worker를 기다리는 작업 {n}건",
     },
     "pool.lease.leased": {
       en: "leased",
@@ -1751,6 +1735,10 @@
     "pool.dispatch.local": {
       en: "local (this machine)",
       ko: "local (이 머신)",
+    },
+    "pool.dispatch.to-worker": {
+      en: "to the worker row",
+      ko: "워커 줄로 이동",
     },
     "pool.dispatch.unregistered": {
       en: "no worker with this id is registered; it is skipped",
@@ -1992,17 +1980,9 @@
       en: "no",
       ko: "아니오",
     },
-    "pool.baselines.title": {
-      en: "Baselines",
-      ko: "기준 실행",
-    },
     "pool.baselines.intro": {
       en: "Each platform's baseline is a run of the workspace's tests before a worker of that platform takes jobs of it. The failures listed were already failing there, so a later run does not count them as new.",
       ko: "플랫폼별 기준 실행은 그 플랫폼의 worker가 워크스페이스의 작업을 받기 전에 테스트를 돌린 결과입니다. 목록의 실패는 그 플랫폼에서 이미 실패하던 것이므로 이후 실행에서 새 실패로 세지 않습니다.",
-    },
-    "pool.baselines.none": {
-      en: "No baseline yet. One is asked for when a worker of a platform is first needed for a workspace.",
-      ko: "아직 기준 실행이 없습니다. 어떤 플랫폼의 worker가 워크스페이스에 처음 필요해질 때 요청됩니다.",
     },
     "pool.baselines.state.requested": {
       en: "requested",
@@ -2067,6 +2047,110 @@
     "pool.baselines.due": {
       en: "now",
       ko: "곧",
+    },
+    "pool.fact.started": {
+      en: "Started {at} ({ago} ago)",
+      ko: "기동 {at} ({ago} 전)",
+    },
+    "pool.fact.started-unknown": {
+      en: "Start time unknown: this worker is older than the field and shows it after its machine's code is updated",
+      ko: "기동 시각 알 수 없음: 이 필드가 없는 이전 버전 worker이며, worker 머신의 코드를 갱신하면 표시됩니다",
+    },
+    "pool.baselines.state.none": {
+      en: "none",
+      ko: "없음",
+    },
+    "pool.baselines.none-hint": {
+      en: "No baseline of this workspace on {platform} exists yet, so no action is needed. The daemon asks for one when a test request for this workspace (sweep, shard or targeted run) from a client that can lend a measuring ref reaches the pool while this worker is online; there is no button for a pair with no record.",
+      ko: "이 워크스페이스의 {platform} 기준 실행이 아직 없으므로 조치할 것은 없습니다. 측정 ref를 넘길 수 있는 클라이언트의 이 워크스페이스 테스트 요청(sweep·shard·표적 실행)이 풀에 오고 이 워커가 online이면 데몬이 요청합니다. 기록이 없는 쌍에는 버튼이 없습니다.",
+    },
+    "pool.baselines.restart-note": {
+      en: "Restarting the worker does not clear a failed baseline; only a new run does.",
+      ko: "worker를 재시작해도 실패한 기준 실행은 지워지지 않습니다. 다시 실행해야 바뀝니다.",
+    },
+    "pool.baselines.rerun-refused": {
+      en: "Run again was refused: {reason}",
+      ko: "다시 실행이 거절되었습니다: {reason}",
+    },
+    "pool.blocker.offline": {
+      en: "Start the worker (claunch worker) on {name}'s machine; it reconnects by itself.",
+      ko: "{name} 머신에서 worker(claunch worker)를 실행하세요. 연결은 자동으로 다시 맺어집니다.",
+    },
+    "pool.blocker.policy": {
+      en: "Wait until {name}'s machine is idle, or change its mode and limits with Edit on this row.",
+      ko: "{name} 머신이 유휴 상태가 될 때까지 기다리거나, 이 행의 편집에서 모드와 한도를 바꾸세요.",
+    },
+    "pool.blocker.platform": {
+      en: "Change pool_require_platform in the pool settings card below, or use a worker of the required platform.",
+      ko: "아래 풀 설정 카드에서 pool_require_platform을 바꾸거나 요구한 플랫폼의 worker를 사용하세요.",
+    },
+    "pool.blocker.workspace": {
+      en: "Add workspace {workspace} to the allowed workspaces in {name}'s worker settings on its machine.",
+      ko: "{name} 머신의 worker 설정에서 허용 워크스페이스에 {workspace}를 추가하세요.",
+    },
+    "pool.blocker.budget": {
+      en: "Nothing to do: every slot is in use by a running lease below, and the worker takes work again when one ends.",
+      ko: "할 일 없음: 모든 슬롯을 아래의 실행 중 lease가 쓰고 있으며, 하나가 끝나면 다시 배정됩니다.",
+    },
+    "pool.blocker.baseline-none": {
+      en: "No baseline of {workspace} exists yet; no action is needed. One is asked for when a test request for {workspace} (sweep, shard or targeted run) reaches the pool.",
+      ko: "{workspace}의 기준 실행이 아직 없으므로 조치할 것은 없습니다. {workspace}의 테스트 요청(sweep·shard·표적 실행)이 풀에 오면 요청됩니다.",
+    },
+    "pool.blocker.baseline-failed": {
+      en: "Press the run-again button on the {workspace} line below.",
+      ko: "아래 {workspace} 줄의 다시 실행 버튼을 누르세요.",
+    },
+    "pool.blocker.baseline-wait": {
+      en: "Nothing to press: the {workspace} baseline is already asked for or running, and the worker takes work when it is ready.",
+      ko: "누를 것 없음: {workspace} 기준 실행이 이미 요청되었거나 실행 중이며, 준비되면 배정됩니다.",
+    },
+    "pool.tree.fold": {
+      en: "Fold",
+      ko: "접기",
+    },
+    "pool.tree.unfold": {
+      en: "Unfold",
+      ko: "펼치기",
+    },
+    "pool.tree.summary": {
+      en: "{workspaces} workspace(s) · {leases} lease(s) running",
+      ko: "작업공간 {workspaces}개 · 실행 중 lease {leases}건",
+    },
+    "pool.tree.no-workspaces": {
+      en: "This worker allows no workspace.",
+      ko: "이 worker가 허용한 작업공간이 없습니다.",
+    },
+    "pool.actions.title": {
+      en: "Needs action",
+      ko: "조치 필요",
+    },
+    "pool.actions.none": {
+      en: "Nothing waits for a person: no registration to decide, no online worker kept out of assignment, no failed baseline.",
+      ko: "사람이 할 조치가 없습니다. 결정할 등록 요청, 배정에서 빠진 온라인 worker, 실패한 기준 실행이 없습니다.",
+    },
+    "pool.actions.pending": {
+      en: "Registration to decide: {name}",
+      ko: "승인 대기 worker: {name}",
+    },
+    "pool.actions.stuck": {
+      en: "Online worker not taking work: {name} ({why})",
+      ko: "배정에서 빠진 온라인 worker: {name} ({why})",
+    },
+    "pool.actions.failed": {
+      en: "Failed baseline: {workspace} on {platform}",
+      ko: "실패한 기준 실행: {workspace} ({platform})",
+    },
+    "pool.unbound.title": {
+      en: "Not tied to a worker",
+      ko: "worker에 매이지 않은 항목",
+    },
+    "pool.unbound.note": {
+      en: "Baselines no approved worker serves (its worker is revoked or removed) and leases of workers no longer listed.",
+      ko: "승인된 worker가 맡지 않는 기준 실행(worker가 회수되었거나 삭제됨)과 목록에 없는 worker의 lease입니다.",
+    },
+    "pool.jobs.title": {
+      en: "Jobs waiting for a worker",
+      ko: "worker를 기다리는 작업",
     },
     "pool.worker.not-taking": {
       en: "Not taking work now:",

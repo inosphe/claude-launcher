@@ -9745,6 +9745,36 @@ body.embed #main { width: 100%; }
 .pool-baseline-head .window-actions { margin-left: auto; }
 .pool-baseline > p { margin: 0; padding: 0; }
 .pool-baseline-reason { color: #ffa657; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* The hierarchy under a worker (claunch-i5bqz.29): workspace lines and leases
+   sit inside the worker's block, set in from its left edge. */
+.pool-tree { display: flex; flex-direction: column; gap: 4px; }
+.pool-tree-head { display: flex; align-items: center; gap: 8px; }
+.pool-tree-head .pool-fold { min-width: 26px; padding: 0 6px; }
+.pool-tree-summary { margin: 0; }
+.pool-tree > .pool-baseline, .pool-tree > .window-row, .pool-tree > .wf-note {
+  margin-left: 14px; border-left: 2px solid #2b3139;
+}
+.pool-tree > .pool-baseline { padding: 6px 10px; }
+.pool-tree > .pool-baseline.failed { border-left-color: #ff7b72; }
+.pool-state.none { color: #8b949e; background: #21262d; }
+.pool-unassignable { display: flex; flex-direction: column; gap: 2px; }
+.pool-unassignable > p { margin: 0; }
+.pool-action-hint { color: #79c0ff; margin-left: 12px; }
+.pool-baseline-error { overflow-wrap: anywhere; }
+/* The summary at the top of the section: what waits for a person. */
+.pool-actions {
+  display: flex; flex-direction: column; gap: 6px; padding: 10px 12px;
+  border-top: 1px solid #22262d; border-bottom: 1px solid #22262d; background: #161b22;
+  font-size: 12px;
+}
+.pool-actions-head { display: flex; align-items: center; gap: 8px; }
+.pool-actions-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
+.pool-action { text-align: left; white-space: normal; }
+.pool-action.failed { color: #ff7b72; }
+.pool-action.stuck, .pool-action.pending { color: #e3b341; }
+.pool-actions-none { margin: 0; }
+.pool-jumped { outline: 2px solid #388bfd; outline-offset: -2px; }
+.pool-unbound { border-top: 1px solid #22262d; }
 .pool-baseline-list { color: #8b949e; }
 .pool-baseline-items {
   margin: 4px 0 0; padding-left: 18px; max-height: 220px; overflow: auto;

@@ -42,7 +42,17 @@
         its log, which reads on from its end while the lease runs; a worker's
         own log opens from its row; a lease that ends keeps its open panel with
         the worker's last line, and a finished lease's log opens from the
-        finished list (claunch-i5bqz.26.1). */
+        finished list (claunch-i5bqz.26.1);
+    14. the hierarchy (claunch-i5bqz.29): a worker, under it one line per workspace
+        with its baseline, under that its leases. A worker that takes no work
+        starts open and one that does starts folded to a summary line with its
+        running leases; the lines that keep it from taking work show folded too;
+        a person's fold survives redraws. The summary at the top counts what
+        waits for a person and its items open and scroll to the worker's row.
+        Each reason carries one sentence of what to do; a failed baseline has
+        the run-again button on the worker's line, a refusal is shown on that
+        line, and a pair with no record has a sentence and no button. The
+        worker's process start time is shown, or said to be unknown. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -63,6 +73,9 @@ const registry = {
     { worker_id: "w-p1", name: "build-win", status: "pending", platform_key: "windows-py3.12",
       version: "0.1", workspaces: ["claunch"], created_at: iso(30), liveness: "never", leases: [] },
     { worker_id: "w-a1", name: "lin-wsl", status: "approved", platform_key: "linux-wsl-py3.12",
+      workspaces: ["claunch", "other", "third", "gds5"], process_started_at: iso(7200),
+      unassignable: [{ code: "policy",
+        text: "the worker's policy refuses work now: idle 42s < min_idle_seconds 300" }],
       version: "0.1", transport: "relay", liveness: "online", last_heartbeat_at: iso(7),
       budget: { total: 4, sweep_width: 4, targeted_width: 2 },
       budget_use: { total: 1, sweep: 1, targeted: 0 }, remote_edit: true,
@@ -71,14 +84,37 @@ const registry = {
       config: JSON.parse(JSON.stringify(CONFIG)), last_change: { by: "local", at: iso(600) },
       leases: ["l-1"] },
     { worker_id: "w-a2", name: "mac-lock", status: "approved", platform_key: "macos-py3.12",
+      workspaces: ["claunch"],
       version: "0.1", transport: null, liveness: "online", last_heartbeat_at: iso(3),
       budget: { total: 2, sweep_width: 2, targeted_width: 1 },
       budget_use: { total: 0, sweep: 0, targeted: 0 }, remote_edit: false,
       policy_state: { mode: "dedicated", eligible: true, reasons: [] },
       config: { ...JSON.parse(JSON.stringify(CONFIG)), mode: "dedicated" },
       unassignable: [{ code: "baseline", workspace: "claunch",
-        text: "the baseline of claunch on macos-py3.12 failed: invalid peer certificate: UnknownIssuer; a person runs it again from the pool page" }],
+        text: "the baseline of claunch on macos-py3.12 failed: invalid peer certificate: UnknownIssuer" }],
       leases: [] },
+    // The worker of the user's report: online, nothing wrong with its policy, kept
+    // out of assignment by a failed baseline and by a workspace with no record.
+    { worker_id: "w-a3", name: "horde-win", status: "approved", platform_key: "windows-py3.14",
+      workspaces: ["claunch", "gds6"], process_started_at: iso(300),
+      version: "0.1", transport: "relay", liveness: "online", last_heartbeat_at: iso(2),
+      budget: { total: 2, sweep_width: 2, targeted_width: 1 },
+      budget_use: { total: 0, sweep: 0, targeted: 0 }, remote_edit: true,
+      policy_state: { mode: "dedicated", eligible: true, reasons: [] },
+      config: { ...JSON.parse(JSON.stringify(CONFIG)), mode: "dedicated" },
+      unassignable: [
+        { code: "baseline", workspace: "claunch",
+          text: "the baseline of claunch on windows-py3.14 failed: stalled in fetching: no phase report or output for 1805s (limit 1800s), 2 attempt(s)" },
+        { code: "baseline", workspace: "gds6", text: "no baseline of gds6 on windows-py3.14 yet" }],
+      leases: [] },
+    // Takes work: its rows start folded to the summary line.
+    { worker_id: "w-a4", name: "quiet-lin", status: "approved", platform_key: "linux-py3.12",
+      workspaces: ["claunch"], version: "0.1", transport: "lan", liveness: "online", last_heartbeat_at: iso(4),
+      budget: { total: 2, sweep_width: 2, targeted_width: 1 },
+      budget_use: { total: 1, sweep: 0, targeted: 1 }, remote_edit: true,
+      policy_state: { mode: "dedicated", eligible: true, reasons: [] },
+      config: { ...JSON.parse(JSON.stringify(CONFIG)), mode: "dedicated" },
+      unassignable: [], leases: ["l-q"] },
   ],
   leases: [
     { lease_id: "l-1", worker_id: "w-a1", state: "active", phase: "testing", issued_at: iso(95),
@@ -86,7 +122,11 @@ const registry = {
       activity: { phase_age: 60, command: "python -m pytest -q tests/test_pool.py", pid: 4242,
         pytest: { percent: 40, total: 300 } },
       job: { kind: "sweep", workspace: "claunch", commit: "abcdef0123456789", origin: { session: "s9" } } },
+    { lease_id: "l-q", worker_id: "w-a4", state: "active", phase: "testing", issued_at: iso(50),
+      last_progress_at: iso(5),
+      job: { kind: "targeted", workspace: "claunch", commit: "1111111122222222", origin: { session: "s3" } } },
   ],
+  // (leases continue below)
   // A job no worker took yet (claunch-i5bqz.22): the "run here" path.
   waiting: [
     { job_id: "g9.1", kind: "targeted", workspace: "claunch", commit: "0123456789abcdef",
@@ -114,7 +154,8 @@ const registry = {
     order: [],
     slots: [
       { slot: "local", name: "local" },
-      { slot: "w-a1", name: "lin-wsl", registered: true, unassignable: [] },
+      { slot: "w-a1", name: "lin-wsl", registered: true,
+        unassignable: [{ code: "policy", text: "the worker's policy refuses work now: busy hours" }] },
       { slot: "w-gone", name: null, registered: false, unassignable: [] },
     ],
     decisions: [
@@ -122,6 +163,8 @@ const registry = {
         slot: "w-a1",
         slots: [
           { slot: "local", name: "local", code: "full", taken: false, why: "the local window cannot grant it now" },
+          { slot: "w-a3", name: "horde-win", code: "baseline", taken: false,
+            why: "the baseline of claunch on windows-py3.14 failed: stalled in fetching" },
           { slot: "w-a1", name: "lin-wsl", code: "free", taken: true, why: "the worker has room" },
           { slot: "w-gone", name: "w-gone", code: "later", taken: false, why: "an earlier slot took it" },
         ] },
@@ -132,7 +175,14 @@ const registry = {
       finished_at: iso(300), failures: [{ nodeid: "tests/test_a.py::test_known", kind: "assertion" }],
       now_passing: [{ nodeid: "tests/test_b.py::test_fixed" }], behind: { tip: "f".repeat(40), commits: 3, seconds: 90 },
       rerun: null },
-    { workspace: "claunch", platform: "macos-py3.12", state: "running", commit: "abcdef1234567890",
+    { workspace: "claunch", platform: "macos-py3.12", state: "failed", commit: null,
+      reason: "invalid peer certificate: UnknownIssuer", failures: [], now_passing: [], behind: null, rerun: null },
+    { workspace: "gds5", platform: "linux-wsl-py3.12", state: "running", commit: "abcdef1234567890",
+      failures: [], now_passing: [], behind: null, rerun: null },
+    { workspace: "claunch", platform: "windows-py3.14", state: "failed", commit: null,
+      reason: "stalled in fetching: no phase report or output for 1805s (limit 1800s), 2 attempt(s)",
+      failures: [], now_passing: [], behind: null, rerun: null },
+    { workspace: "claunch", platform: "linux-py3.12", state: "ready", commit: "5555555566666666",
       failures: [], now_passing: [], behind: null, rerun: null },
     { workspace: "claunch", platform: "windows-py3.12", state: "failed", commit: null,
       reason: "worker went away", failures: [], now_passing: [], behind: null, rerun: null },
@@ -217,6 +267,7 @@ const server = http.createServer((req, res) => {
       calls.push(["rerun", decodeURIComponent(m[1]), decodeURIComponent(m[2])]);
       const b = registry.baselines.find((x) => x.workspace === decodeURIComponent(m[1]) && x.platform === decodeURIComponent(m[2]));
       if (!b) return send({ error: "unknown_baseline" }, 404);
+      if (b.refuse) return send({ error: b.refuse, code: "already_running" }, 409);
       const hold = rerunHold;
       rerunHold = null;
       return (hold ? hold.promise : Promise.resolve()).then(() => {
@@ -297,8 +348,9 @@ const server = http.createServer((req, res) => {
     await page.waitForSelector(".window-pool .pool-worker");
 
     /* 1. the list */
-    const names = await page.$$eval(".window-pool .pool-worker .pool-name", (n) => n.map((x) => x.textContent));
-    assert.deepEqual(names, ["build-win", "lin-wsl", "mac-lock"], "registration requests come first");
+    const names = await page.$$eval(".window-pool .pool-worker-head .pool-name", (n) => n.map((x) => x.textContent));
+    assert.deepEqual(names, ["build-win", "horde-win", "lin-wsl", "mac-lock", "quiet-lin"],
+      "registration requests come first");
     const lin = await row("w-a1").innerText();
     assert.ok(lin.includes("linux-wsl-py3.12"), "the platform key is shown");
     assert.ok(lin.includes("RELAY"), "the transport the worker reported is shown");
@@ -397,6 +449,100 @@ const server = http.createServer((req, res) => {
       "a worker that disallows remote edits has no edit button");
     assert.equal(await row("w-a1").locator('[data-pool-action="edit"]').count(), 1);
 
+    /* 14a. the hierarchy: the summary, what starts open, folding that survives redraws */
+    const summary = page.locator("[data-pool-actions]");
+    const kinds = await summary.locator("[data-pool-action-kind]").evaluateAll(
+      (n) => n.map((x) => x.dataset.poolActionKind).sort());
+    assert.deepEqual(kinds, ["failed", "failed", "failed", "pending", "stuck", "stuck", "stuck"],
+      "the summary counts a registration, three online workers kept out of assignment and three failed baselines");
+    assert.equal(await summary.locator(".window-count").innerText(), "7");
+    assert.deepEqual(
+      await summary.locator('[data-pool-action-kind="failed"]').evaluateAll((n) => n.map((x) => x.dataset.poolJump).sort()),
+      ["unbound", "w-a2", "w-a3"], "a failed baseline opens the row of the worker that serves it, else the unbound group");
+    assert.equal(await summary.evaluate((n) => !!(n.compareDocumentPosition(document.querySelector(".pool-worker"))
+      & Node.DOCUMENT_POSITION_FOLLOWING)), true, "the summary stands above the worker rows");
+    assert.equal(await page.locator(".pool-unbound .pool-baseline[data-baseline=\"claunch/windows-py3.12\"]").count(), 1,
+      "a baseline no approved worker serves is kept in its own group");
+    await summary.locator('[data-pool-jump="unbound"]').click();
+    assert.equal(await page.locator(".pool-unbound.pool-jumped").count(), 1, "the unbound item moves to its group");
+    // Which rows start open: a worker that takes no work does, one that does is folded to its summary line.
+    const tree = (id) => row(id).locator(".pool-tree");
+    assert.equal(await tree("w-a1").evaluate((n) => n.classList.contains("open")), true, "a worker kept out by its policy starts open");
+    assert.equal(await tree("w-a3").evaluate((n) => n.classList.contains("open")), true, "a worker kept out by a baseline starts open");
+    assert.equal(await tree("w-a4").evaluate((n) => n.classList.contains("open")), false, "a worker that takes work starts folded");
+    assert.ok((await tree("w-a4").innerText()).includes(await T("pool.tree.summary", { workspaces: 1, leases: 1 })),
+      "the folded worker's line counts its running leases");
+    assert.equal(await row("w-a4").locator(".pool-lease").count(), 0, "its lease row is folded away");
+    assert.equal(await row("w-a4").locator('.pool-baseline[data-baseline="claunch/linux-py3.12"]').count(), 0,
+      "so is its ready baseline");
+    await row("w-a4").locator("[data-pool-fold]").click();
+    assert.equal(await row("w-a4").locator(".pool-lease").count(), 1, "unfolded, the lease row is under its worker");
+    assert.equal(await row("w-a4").locator('.pool-baseline[data-baseline="claunch/linux-py3.12"]').count(), 1,
+      "and the baseline line of its workspace");
+    await page.waitForTimeout(1100);
+    await refresh();
+    assert.equal(await row("w-a4").locator(".pool-lease").count(), 1, "an unfolded worker stays unfolded across a redraw");
+    assert.equal(await row("w-a4").locator("[data-pool-fold]").getAttribute("aria-expanded"), "true");
+    // A worker folded by a person still shows what keeps it from taking work.
+    await row("w-a1").locator("[data-pool-fold]").click();
+    assert.equal(await row("w-a1").locator(".pool-lease").count(), 0, "a folded worker hides its leases");
+    assert.equal(await row("w-a1").locator('.pool-baseline[data-baseline="claunch/linux-wsl-py3.12"]').count(), 0,
+      "and its ready baseline");
+    assert.equal(await row("w-a1").locator('.pool-baseline[data-baseline="other/linux-wsl-py3.12"]').count(), 1,
+      "but not the baseline that is asked for and keeps it from taking work");
+    assert.equal(await row("w-a1").locator('.pool-baseline[data-baseline="gds5/linux-wsl-py3.12"]').count(), 1);
+    // The summary item of a folded worker unfolds its row and moves to it.
+    await summary.locator('[data-pool-jump="w-a1"]').click();
+    assert.equal(await row("w-a1").evaluate((n) => n.classList.contains("pool-jumped")), true);
+    assert.equal(await tree("w-a1").evaluate((n) => n.classList.contains("open")), true, "the item unfolds the worker");
+    assert.equal(await row("w-a1").locator(".pool-lease").count(), 1, "and its leases show again");
+    assert.equal(await row("w-a1").evaluate((n) => { const t = n.getBoundingClientRect().top; return t > -8 && t < innerHeight; }),
+      true, "and the row is scrolled into view");
+    await row("w-a4").locator("[data-pool-fold]").click();
+    assert.equal(await tree("w-a4").evaluate((n) => n.classList.contains("open")), false, "a person can fold it again");
+    // A pair with no baseline record is information, not something to do: a worker kept out only by
+    // such pairs is not counted, and the line is not drawn as a warning.
+    const keptReasons = worker("w-a3").unassignable;
+    worker("w-a3").unassignable = keptReasons.filter((u) => u.workspace === "gds6");
+    await page.waitForTimeout(1100);
+    await refresh();
+    assert.deepEqual(
+      await summary.locator("[data-pool-action-kind]").evaluateAll((n) => n.map((x) => x.dataset.poolActionKind).sort()),
+      ["failed", "failed", "failed", "pending", "stuck", "stuck"],
+      "a worker whose only reason is a pair with no record is not in the summary");
+    assert.equal(await row("w-a3").locator('.pool-baseline.none[data-baseline="gds6/windows-py3.14"] .wf-warning').count(), 0,
+      "a pair with no record is not a warning");
+    assert.equal(await row("w-a3").locator('.pool-baseline.none[data-baseline="gds6/windows-py3.14"] .wf-note').count(), 1);
+    worker("w-a3").unassignable = keptReasons;
+    await page.waitForTimeout(1100);
+    await refresh();
+    assert.equal(await summary.locator('[data-pool-action-kind="stuck"]').count(), 3, "and counted again with the failed baseline's reason");
+    // The dispatch card points at the worker row for a reason that row holds the action for.
+    const toWorker = page.locator("[data-dispatch-to-worker]");
+    assert.equal(await page.locator('.pool-dispatch-slot[data-slot="w-a1"] [data-dispatch-to-worker="w-a1"]').count(), 1,
+      "a gated slot of the dispatch card has a pointer to the worker row");
+    assert.equal(await page.locator('.pool-dispatch-why li[data-code="baseline"] [data-dispatch-to-worker="w-a3"]').count(), 1,
+      "so has a placement's reason that ends at the failed baseline");
+    assert.equal(await page.locator('.pool-dispatch-why li[data-code="free"] [data-dispatch-to-worker]').count(), 0,
+      "a slot that took the request has none");
+    await page.locator('.pool-dispatch-why [data-dispatch-to-worker="w-a3"]').click();
+    assert.equal(await page.locator('.pool-worker[data-worker="w-a3"].pool-jumped').count(), 1, "the pointer moves to the worker row");
+    // The worker's process start: a value, then a restart's new value; a worker without the field says so.
+    assert.equal(await row("w-a1").locator("[data-pool-started]").getAttribute("data-pool-started"), worker("w-a1").process_started_at);
+    assert.ok(!(await row("w-a1").locator(".pool-started").innerText()).includes(await T("pool.fact.started-unknown")));
+    assert.equal(await row("w-a2").locator(".pool-started").innerText(), await T("pool.fact.started-unknown"),
+      "a worker that sent no start time says it is unknown");
+    const restarted = iso(5);
+    worker("w-a3").process_started_at = restarted;
+    await refresh();
+    assert.equal(await row("w-a3").locator("[data-pool-started]").getAttribute("data-pool-started"), restarted,
+      "a restart shows as a new start time");
+    // Every reason has its own sentence.
+    assert.equal(await row("w-a1").locator('[data-action-hint="policy"]').innerText(),
+      await T("pool.blocker.policy", { name: "lin-wsl" }), "a policy refusal says what to do");
+    assert.ok(!(await page.locator(".window-pool").innerText()).includes("from the pool page"),
+      "no sentence names a place and leaves the action out");
+
     /* 4. the notice, once */
     await page.evaluate(async () => { await refreshPoolRegistrations(); await refreshPoolRegistrations(); });
     let notices = await page.evaluate(() => window.__notices);
@@ -408,6 +554,9 @@ const server = http.createServer((req, res) => {
     await row("w-p1").locator('[data-pool-action="approve"]').click();
     await page.waitForSelector('.pool-worker[data-worker="w-p1"].approved');
     assert.deepEqual(calls.filter((c) => c[0] === "approve").map((c) => c[1]), ["w-p1"]);
+    assert.equal(await page.locator(".pool-unbound").count(), 0, "an approved worker takes its baseline out of the unbound group");
+    assert.equal(await row("w-p1").locator('.pool-baseline.failed[data-baseline="claunch/windows-py3.12"]').count(), 1,
+      "the failed baseline of its platform is on its row, folded or not");
     await page.evaluate(async () => { await refreshPoolRegistrations(); });
     notices = await page.evaluate(() => window.__notices);
     assert.equal(notices.length, 1, "an answered request raises no second notice");
@@ -594,7 +743,11 @@ const server = http.createServer((req, res) => {
 
     /* 8. the baselines */
     const brow = (key) => page.locator(`.pool-baseline[data-baseline="${key}"]`);
-    assert.equal(await page.locator(".window-pool .pool-baseline").count(), 5, "one row per workspace/platform");
+    // One line per pair under its worker, the revoked worker's pairs in the unbound group, the
+    // folded worker's ready pair out of sight, and the pair with no record as a line of its own.
+    assert.equal(await page.locator(".window-pool .pool-baseline").count(), 8, "one line per workspace/platform shown");
+    assert.equal(await page.locator(".window-pool .pool-unbound .pool-baseline").count(), 4,
+      "the revoked worker's four pairs are in the unbound group");
     const ready = await brow("claunch/linux-wsl-py3.12").innerText();
     assert.ok(ready.includes(await T("pool.baselines.state.ready")) && ready.includes("12345678"),
       "a ready baseline shows its state and short commit");
@@ -604,7 +757,7 @@ const server = http.createServer((req, res) => {
     await brow("claunch/linux-wsl-py3.12").locator("summary").first().click();
     assert.ok((await brow("claunch/linux-wsl-py3.12").innerText()).includes("tests/test_a.py::test_known"),
       "the known failure is named");
-    const running = brow("claunch/macos-py3.12");
+    const running = brow("gds5/linux-wsl-py3.12");
     assert.ok((await running.innerText()).includes(await T("pool.baselines.state.running")));
     assert.equal(await running.locator("[data-baseline-rerun]").isDisabled(), true,
       "a baseline being run cannot be asked for again");
@@ -652,6 +805,42 @@ const server = http.createServer((req, res) => {
     assert.equal(await failed.locator("[data-baseline-rerun]").isDisabled(), true,
       "a pair with an open rerun request cannot be asked for again");
 
+    /* 14b. the action is on the blocked worker's row (claunch-i5bqz.29) */
+    const horde = row("w-a3");
+    const hordeFailed = horde.locator('.pool-baseline[data-baseline="claunch/windows-py3.14"]');
+    const hints = await horde.locator('[data-action-hint="baseline"]').allInnerTexts();
+    assert.deepEqual(hints, [await T("pool.blocker.baseline-failed", { workspace: "claunch" }),
+      await T("pool.blocker.baseline-none", { workspace: "gds6" })], "each baseline reason names its action");
+    assert.equal(await hordeFailed.locator("[data-baseline-rerun]").innerText(), await T("pool.baselines.recover"),
+      "the failed baseline has the run-again button on the worker's line");
+    assert.ok((await hordeFailed.innerText()).includes(await T("pool.baselines.restart-note")),
+      "the failed line says a restart does not clear it");
+    const none = horde.locator('.pool-baseline.none[data-baseline="gds6/windows-py3.14"]');
+    assert.equal(await none.locator("button").count(), 0, "a pair with no record has no button to press");
+    assert.ok((await none.innerText()).includes(await T("pool.baselines.none-hint", { platform: "windows-py3.14" })));
+    assert.ok((await none.innerText()).includes(await T("pool.baselines.state.none")));
+    // A refusal is shown on the line where the button was pressed.
+    const asked = "a baseline of claunch on windows-py3.14 is already asked for or running";
+    registry.baselines.find((b) => b.platform === "windows-py3.14").refuse = asked;
+    const rerunsBefore = calls.filter((c) => c[0] === "rerun").length;
+    await hordeFailed.locator("[data-baseline-rerun]").click();
+    await page.waitForFunction(() => document.querySelector(
+      '.pool-worker[data-worker="w-a3"] .pool-baseline-error'));
+    assert.equal(await hordeFailed.locator(".pool-baseline-error").innerText(),
+      await T("pool.baselines.rerun-refused", { reason: asked }), "the daemon's refusal is on the worker's line");
+    assert.equal(calls.filter((c) => c[0] === "rerun").length, rerunsBefore + 1);
+    assert.equal(await hordeFailed.locator("[data-baseline-rerun]").isDisabled(), false, "a refused run can be asked for again");
+    delete registry.baselines.find((b) => b.platform === "windows-py3.14").refuse;
+    await hordeFailed.locator("[data-baseline-rerun]").click();
+    await page.waitForFunction(() => document.querySelector(
+      '.pool-worker[data-worker="w-a3"] [data-baseline-rerun="claunch/windows-py3.14"]').disabled
+      && !document.querySelector('.pool-worker[data-worker="w-a3"] .pool-baseline-error'));
+    assert.equal(await horde.locator(".pool-baseline-error").count(), 0, "the refusal goes when the run is asked for");
+    if (process.env.POOL_SCREENSHOT_DIR) {
+      fs.mkdirSync(process.env.POOL_SCREENSHOT_DIR, { recursive: true });
+      await page.locator(".window-pool").first().screenshot({ path: path.join(process.env.POOL_SCREENSHOT_DIR, "pool-hierarchy.png") });
+    }
+
     /* 11. stopping a lease and running a waiting job here (claunch-i5bqz.22) */
     /* The lease and queued-job rows keep their action buttons off the row's
        text at a wide and a narrow width (claunch-i5bqz.25): the rectangles of
@@ -689,7 +878,8 @@ const server = http.createServer((req, res) => {
         `at ${width} px no lease, finished-lease or queued-job button lies over the row's text`);
     }
     await page.setViewportSize({ width: 1280, height: 900 });
-    const leaseRow = page.locator(".window-pool .pool-lease").first();
+    // w-a1 was revoked above, so its lease is in the group of leases no approved worker owns.
+    const leaseRow = page.locator('.pool-unbound .pool-lease').first();
     const shown = await leaseRow.innerText();
     // fmtAge reads hours as "<h>h<mm>m": 7200 s of silence is "2h00m".
     assert.ok(shown.includes(await T("pool.lease.progress", { age: "2h00m" })),
@@ -772,7 +962,7 @@ const server = http.createServer((req, res) => {
     /* 12. why a worker takes no work, the stall settings, a baseline's attempts
        (claunch-i5bqz.23) */
     await refresh();
-    const reasons = row("w-a2").locator(".pool-unassignable p");
+    const reasons = row("w-a2").locator(".pool-unassignable [data-unassignable]");
     assert.equal(await reasons.count(), 1, "a worker the scheduler skips lists its reason");
     assert.ok((await reasons.first().innerText()).includes("UnknownIssuer"), "the reason is the daemon's own");
     assert.equal(await reasons.first().getAttribute("data-unassignable"), "baseline");

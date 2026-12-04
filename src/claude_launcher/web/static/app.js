@@ -43869,6 +43869,8 @@ let windowPool = null;           // {workers, settings, leases:{jobs,leases}, ba
 let poolBusy = new Set();        // "<worker>/<action>" in flight
 let poolBaselineBusy = new Set(); // "<workspace>/<platform>" being asked to run again
 let poolEditing = new Set();     // worker ids whose policy form is open
+let poolFold = new Map();        // worker id -> true (rows open) / false (closed), a person's choice (claunch-i5bqz.29)
+let poolBaselineError = new Map(); // "<workspace>/<platform>" -> why the daemon refused a run-again
 let poolDraft = {};              // "<worker>|<field>" -> text being typed
 let poolBadInput = new Set();    // "<worker>|<field>" whose number box holds text that is no number (validity.badInput)
 let poolMessage = "";
@@ -43947,6 +43949,9 @@ async function poolDispatchWrite(ids) {
   if (windowPageOpen) renderWindow(true);
 }
 
+/* Gate codes whose action is on the worker's own row. */
+const POOL_WORKER_ROW_CODES = new Set(["not_approved", "offline", "policy", "platform", "workspace", "baseline"]);
+
 function poolDispatchSlotRow(slots, i) {
   const slot = slots[i];
   const row = el("li", "pool-dispatch-slot");
@@ -43958,6 +43963,14 @@ function poolDispatchSlotRow(slots, i) {
   }
   for (const why of slot.unassignable || []) {
     row.appendChild(el("span", "pool-dispatch-note", why.text));
+  }
+  if (slot.slot !== "local" && slot.registered !== false && (slot.unassignable || []).length) {
+    // The actions for these reasons are on the worker's own row.
+    const go = el("button", "wf-btn clear", tx("pool.dispatch.to-worker"));
+    go.type = "button";
+    go.dataset.dispatchToWorker = slot.slot;
+    go.addEventListener("click", () => poolJump(slot.slot));
+    row.appendChild(go);
   }
   const ids = slots.map((s) => s.slot);
   const move = (delta) => {
@@ -44005,6 +44018,14 @@ function poolDispatchDecisionRow(d) {
     const li = el("li", r.taken ? "pool-dispatch-taken" : null,
       `${r.slot === "local" ? tx("pool.dispatch.local") : r.name || r.slot}: ${r.why}`);
     li.dataset.code = r.code;
+    if (POOL_WORKER_ROW_CODES.has(r.code)) {
+      // The text ends at the reason; the action for it is on the worker's row.
+      const go = el("button", "wf-btn clear", tx("pool.dispatch.to-worker"));
+      go.type = "button";
+      go.dataset.dispatchToWorker = r.slot;
+      go.addEventListener("click", () => poolJump(r.slot));
+      li.appendChild(go);
+    }
     why.appendChild(li);
   }
   row.appendChild(why);
@@ -44297,7 +44318,7 @@ function poolChangeStatus(rec) {
   return box;
 }
 
-function poolWorkerRow(rec) {
+function poolWorkerRow(rec, pool) {
   const row = el("div", `pool-worker ${rec.status}`);
   row.dataset.worker = rec.worker_id;
   const head = el("div", "pool-worker-head");
@@ -44335,6 +44356,14 @@ function poolWorkerRow(rec) {
   const use = rec.budget_use || {};
   const budget = rec.budget || {};
   facts.appendChild(el("span", null, tx("pool.fact.heartbeat", { ago: rec.last_heartbeat_at ? poolAgo(rec.last_heartbeat_at) : "-" })));
+  // When this worker process started: a restart is the one thing that moves it
+  // (claunch-i5bqz.29). A worker from before the field says nothing, which the
+  // page states instead of leaving the place empty.
+  const started = el("span", "pool-started", rec.process_started_at
+    ? tx("pool.fact.started", { at: new Date(rec.process_started_at).toLocaleString(), ago: poolAgo(rec.process_started_at) })
+    : tx("pool.fact.started-unknown"));
+  started.dataset.poolStarted = rec.process_started_at || "";
+  facts.appendChild(started);
   facts.appendChild(el("span", null, tx("pool.fact.budget", {
     used: use.total || 0, total: budget.total === undefined ? "?" : budget.total,
     sweep: use.sweep || 0, sweepWidth: budget.sweep_width === undefined ? "?" : budget.sweep_width,
@@ -44361,9 +44390,17 @@ function poolWorkerRow(rec) {
       const line = el("p", "pool-refusing", item.text || item.code || "?");
       line.dataset.unassignable = item.code || "";
       reasons.appendChild(line);
+      // What to do about it and where: one sentence per reason.
+      const hint = poolBlockerHint(item, rec, pool);
+      if (hint) {
+        const next = el("p", "pool-action-hint", hint);
+        next.dataset.actionHint = item.code || "";
+        reasons.appendChild(next);
+      }
     }
     row.appendChild(reasons);
   }
+  row.appendChild(poolWorkerTree(rec, pool));
   row.appendChild(poolChangeStatus(rec));
   if (rec.remote_edit === false) {
     row.appendChild(el("p", "wf-note", tx("pool.edit.off")));
@@ -44722,6 +44759,7 @@ const POOL_BASELINE_STATE_TEXT = {
   running: () => tx("pool.baselines.state.running"),
   ready: () => tx("pool.baselines.state.ready"),
   failed: () => tx("pool.baselines.state.failed"),
+  none: () => tx("pool.baselines.state.none"),
 };
 const POOL_BASELINE_LIST_CAP = 50;
 
@@ -44737,10 +44775,13 @@ async function poolBaselineRerun(b) {
       `/api/pool/baselines/${encodeURIComponent(b.workspace)}/${encodeURIComponent(b.platform)}/rerun`,
       { method: "POST" });
     const data = await resp.json().catch(() => ({}));
-    poolMessage = resp.ok ? "" : (data.error || `HTTP ${resp.status}`);
+    // The refusal is shown on the baseline's own line (409 already asked for,
+    // 403 an agent, 404 no such pair), where the button was pressed.
+    if (resp.ok) poolBaselineError.delete(key);
+    else poolBaselineError.set(key, data.error || `HTTP ${resp.status}`);
     await refreshWindowPool();
   } catch {
-    poolMessage = tx("pool.error.unreachable");
+    poolBaselineError.set(key, tx("pool.error.unreachable"));
   } finally {
     poolBaselineBusy.delete(key);
   }
@@ -44759,12 +44800,14 @@ function poolBaselineList(title, items, render) {
   return det;
 }
 
-function poolBaselineRow(b) {
-  const row = el("div", `pool-baseline ${b.state}`);
+/* One baseline as a row. ``nested`` is the line under a worker (claunch-i5bqz.29):
+   the worker's own platform is on its row, so the line leaves the tag out. */
+function poolBaselineRow(b, nested) {
+  const row = el("div", `pool-baseline ${b.state}${nested ? " nested" : ""}`);
   row.dataset.baseline = `${b.workspace}/${b.platform}`;
   const head = el("div", "pool-baseline-head");
   head.appendChild(el("span", "pool-name", b.workspace));
-  head.appendChild(el("span", "window-tag", b.platform));
+  if (!nested) head.appendChild(el("span", "window-tag", b.platform));
   head.appendChild(el("span", `pool-state ${b.state}`,
     (POOL_BASELINE_STATE_TEXT[b.state] || (() => b.state))()));
   head.appendChild(el("span", "window-tag", b.commit ? String(b.commit).slice(0, 8) : tx("pool.baselines.no-commit")));
@@ -44784,6 +44827,7 @@ function poolBaselineRow(b) {
   row.appendChild(head);
   if (b.state === "failed") {
     row.appendChild(el("p", "wf-warning", tx("pool.baselines.failed-hint")));
+    row.appendChild(el("p", "wf-note pool-restart-note", tx("pool.baselines.restart-note")));
     if (b.reason) row.appendChild(el("p", "pool-baseline-reason", `${tx("pool.baselines.reason")}: ${b.reason}`));
   }
   if ((b.state === "requested" || b.state === "running") && (b.attempts || b.reason)) {
@@ -44791,6 +44835,11 @@ function poolBaselineRow(b) {
     row.appendChild(el("p", "wf-note", tx("pool.baselines.attempt", {
       n: b.attempts || 0, reason: b.reason || "-",
       next: b.retry_after ? poolUntil(b.retry_after) : "-" })));
+  }
+  const refused = poolBaselineError.get(`${b.workspace}/${b.platform}`);
+  if (refused) {
+    const why = el("p", "wf-warning pool-baseline-error", tx("pool.baselines.rerun-refused", { reason: refused }));
+    row.appendChild(why);
   }
   if (b.rerun) {
     const state = (POOL_BASELINE_STATE_TEXT[b.rerun.state] || (() => b.rerun.state || "?"))();
@@ -44815,6 +44864,210 @@ function poolBaselineRow(b) {
   return row;
 }
 
+/* ---- The worker hierarchy (claunch-i5bqz.29) ----------------------------
+   A worker is the top unit. Under it, one line per workspace it allows: that
+   workspace's baseline on the worker's platform (ready, running, requested,
+   failed, or none), with the reason and the button that moves it on. Under
+   those, the worker's leases, running and finished. What keeps a worker from
+   taking work stays visible when its rows are folded, and every reason carries
+   the one thing to do about it. The summary at the top counts what waits for a
+   person and jumps to the row. */
+const POOL_BLOCKER_HINT = {
+  offline: (item, rec) => tx("pool.blocker.offline", { name: rec.name }),
+  policy: (item, rec) => tx("pool.blocker.policy", { name: rec.name }),
+  platform: () => tx("pool.blocker.platform"),
+  workspace: (item, rec) => tx("pool.blocker.workspace", { name: rec.name, workspace: item.workspace || "?" }),
+  budget: () => tx("pool.blocker.budget"),
+};
+
+function poolBlockerItems(rec) {
+  return rec.status === "approved" && Array.isArray(rec.unassignable) ? rec.unassignable : [];
+}
+
+/* A worker a person has something to do for: it takes no work for a reason
+   other than a full budget (a busy worker is doing what it is for). */
+function poolWorkerStuck(rec, pool) {
+  return poolBlockerItems(rec).some((item) => item.code !== "budget" && !poolNoRecord(item, rec, pool));
+}
+
+/* A baseline reason for a pair the daemon has no record of: nothing to press
+   and nothing failed, so it does not count as something to do. */
+function poolNoRecord(item, rec, pool) {
+  return item.code === "baseline" && !poolBaselineOf(pool, rec, item.workspace);
+}
+
+function poolWorkspaceNames(rec) {
+  const names = [...(rec.workspaces || [])];
+  for (const item of poolBlockerItems(rec)) {
+    if (item.code === "baseline" && item.workspace && !names.includes(item.workspace)) names.push(item.workspace);
+  }
+  return names;
+}
+
+function poolBaselineOf(pool, rec, workspace) {
+  return (pool.baselines || []).find((b) => b.workspace === workspace && b.platform === rec.platform_key) || null;
+}
+
+/* The sentence for one reason: what to do and where. The daemon's own words
+   (item.text) say what is wrong. */
+function poolBlockerHint(item, rec, pool) {
+  if (item.code === "baseline") {
+    const workspace = item.workspace || "?";
+    const b = poolBaselineOf(pool, rec, item.workspace);
+    if (!b) return tx("pool.blocker.baseline-none", { workspace });
+    if (b.state === "failed") return tx("pool.blocker.baseline-failed", { workspace });
+    return tx("pool.blocker.baseline-wait", { workspace });
+  }
+  const hint = POOL_BLOCKER_HINT[item.code];
+  return hint ? hint(item, rec) : "";
+}
+
+/* The line under a worker for one workspace. A pair the daemon has no baseline
+   record of yet has no run to ask again (the daemon opens one when a request
+   for that workspace waits for the platform), so it carries the sentence and
+   no button. */
+function poolWorkspaceLine(rec, workspace, b) {
+  if (b) return poolBaselineRow(b, true);
+  const row = el("div", "pool-baseline none nested");
+  row.dataset.baseline = `${workspace}/${rec.platform_key}`;
+  const head = el("div", "pool-baseline-head");
+  head.appendChild(el("span", "pool-name", workspace));
+  head.appendChild(el("span", "pool-state none", tx("pool.baselines.state.none")));
+  row.appendChild(head);
+  row.appendChild(el("p", "wf-note", tx("pool.baselines.none-hint", { platform: rec.platform_key || "?" })));
+  return row;
+}
+
+function poolLeasesOf(pool, rec) {
+  const all = (pool.leases && pool.leases.leases) || [];
+  const mine = all.filter((l) => l.worker_id === rec.worker_id);
+  return {
+    active: mine.filter((l) => l.state === "active"),
+    ended: mine.filter((l) => l.state !== "active")
+      .sort((a, b) => String(b.ended_at || "").localeCompare(String(a.ended_at || ""))),
+  };
+}
+
+/* Rows under an approved worker. A worker that takes no work starts open, a
+   worker that does starts folded to its summary line; a person's choice stays
+   across the page's redraws. The workspaces whose baseline is not ready show
+   folded too: they are why the worker takes nothing. */
+function poolWorkerTree(rec, pool) {
+  const wrap = el("div", "pool-tree");
+  if (rec.status !== "approved") return wrap;
+  const open = poolFold.has(rec.worker_id) ? poolFold.get(rec.worker_id) : poolWorkerStuck(rec, pool);
+  const lines = poolWorkspaceNames(rec).map((workspace) => ({ workspace, b: poolBaselineOf(pool, rec, workspace) }));
+  const { active, ended } = poolLeasesOf(pool, rec);
+  wrap.dataset.tree = rec.worker_id;
+  wrap.classList.toggle("open", open);
+  const head = el("div", "pool-tree-head");
+  const toggle = el("button", "wf-btn clear pool-fold", open ? "▾" : "▸");
+  toggle.type = "button";
+  toggle.dataset.poolFold = rec.worker_id;
+  toggle.setAttribute("aria-expanded", open ? "true" : "false");
+  toggle.title = open ? tx("pool.tree.fold") : tx("pool.tree.unfold");
+  toggle.addEventListener("click", () => { poolFold.set(rec.worker_id, !open); renderWindow(); });
+  head.appendChild(toggle);
+  head.appendChild(el("span", "wf-note pool-tree-summary",
+    tx("pool.tree.summary", { workspaces: lines.length, leases: active.length })));
+  wrap.appendChild(head);
+  const notReady = (line) => !line.b || line.b.state !== "ready";
+  (open ? lines : lines.filter(notReady)).forEach((line) =>
+    wrap.appendChild(poolWorkspaceLine(rec, line.workspace, line.b)));
+  if (!open) return wrap;
+  if (!lines.length) wrap.appendChild(el("p", "wf-note", tx("pool.tree.no-workspaces")));
+  active.forEach((lease) => wrap.appendChild(poolLeaseRow(lease, pool.workers)));
+  ended.slice(0, POOL_ENDED_SHOW).forEach((lease) => wrap.appendChild(poolEndedLeaseRow(lease, pool.workers)));
+  if (ended.length) wrap.appendChild(el("p", "wf-note", tx("pool.leases.ended.note", { n: POOL_ENDED_SHOW })));
+  return wrap;
+}
+
+/* What waits for a person: registrations to decide, online workers that take
+   no work, failed baselines. ``target`` is the worker row the item opens. */
+function poolActionItems(pool) {
+  const items = [];
+  const approved = pool.workers.filter((w) => w.status === "approved");
+  for (const w of pool.workers.filter((x) => x.status === "pending")) {
+    items.push({ kind: "pending", target: w.worker_id, text: tx("pool.actions.pending", { name: w.name }) });
+  }
+  for (const w of approved.filter((x) => x.liveness === "online" && poolWorkerStuck(x, pool))) {
+    const first = poolBlockerItems(w).find((item) => item.code !== "budget" && !poolNoRecord(item, w, pool));
+    items.push({ kind: "stuck", target: w.worker_id,
+      text: tx("pool.actions.stuck", { name: w.name, why: first.code || "?" }) });
+  }
+  for (const b of (pool.baselines || []).filter((x) => x.state === "failed")) {
+    const owner = approved.find((w) => w.platform_key === b.platform && poolWorkspaceNames(w).includes(b.workspace));
+    items.push({ kind: "failed", target: owner ? owner.worker_id : "unbound",
+      text: tx("pool.actions.failed", { workspace: b.workspace, platform: b.platform }) });
+  }
+  return items;
+}
+
+function poolJump(target) {
+  if (target !== "unbound") poolFold.set(target, true);
+  renderWindow();
+  const node = target === "unbound"
+    ? document.querySelector(".pool-unbound")
+    : document.querySelector(`.pool-worker[data-worker="${CSS.escape(target)}"]`);
+  if (!node) return;
+  node.scrollIntoView({ block: "start" });
+  node.classList.add("pool-jumped");
+  setTimeout(() => node.classList.remove("pool-jumped"), 2500);
+}
+
+function poolActionSummary(pool) {
+  const box = el("div", "pool-actions");
+  box.dataset.poolActions = "";
+  const items = poolActionItems(pool);
+  const head = el("div", "pool-actions-head");
+  head.appendChild(el("strong", null, tx("pool.actions.title")));
+  head.appendChild(el("span", "window-count", String(items.length)));
+  box.appendChild(head);
+  if (!items.length) {
+    box.appendChild(el("p", "wf-note pool-actions-none", tx("pool.actions.none")));
+    return box;
+  }
+  const list = el("ul", "pool-actions-list");
+  for (const item of items) {
+    const li = el("li", null);
+    const btn = el("button", `wf-btn clear pool-action ${item.kind}`, item.text);
+    btn.type = "button";
+    btn.dataset.poolJump = item.target;
+    btn.dataset.poolActionKind = item.kind;
+    btn.addEventListener("click", () => poolJump(item.target));
+    li.appendChild(btn);
+    list.appendChild(li);
+  }
+  box.appendChild(list);
+  return box;
+}
+
+/* What no worker row holds: baselines of a pair no approved worker serves (its
+   worker is offline for good, revoked or removed) and leases of a worker that
+   is not in the list. Nothing the page showed before is dropped. */
+function poolUnbound(pool) {
+  const approved = pool.workers.filter((w) => w.status === "approved");
+  const baselines = (pool.baselines || []).filter((b) =>
+    !approved.some((w) => w.platform_key === b.platform && poolWorkspaceNames(w).includes(b.workspace)));
+  const known = new Set(approved.map((w) => w.worker_id));
+  const leases = ((pool.leases && pool.leases.leases) || []).filter((l) => !known.has(l.worker_id));
+  const active = leases.filter((l) => l.state === "active");
+  const ended = leases.filter((l) => l.state !== "active")
+    .sort((a, b) => String(b.ended_at || "").localeCompare(String(a.ended_at || "")));
+  if (!baselines.length && !leases.length) return null;
+  const box = el("div", "pool-unbound");
+  const head = el("div", "window-section-head");
+  head.appendChild(el("h3", null, tx("pool.unbound.title")));
+  head.appendChild(el("span", "window-count", String(baselines.length + leases.length)));
+  box.appendChild(head);
+  box.appendChild(el("p", "wf-note", tx("pool.unbound.note")));
+  baselines.forEach((b) => box.appendChild(poolBaselineRow(b)));
+  active.forEach((lease) => box.appendChild(poolLeaseRow(lease, pool.workers)));
+  ended.slice(0, POOL_ENDED_SHOW).forEach((lease) => box.appendChild(poolEndedLeaseRow(lease, pool.workers)));
+  if (ended.length) box.appendChild(el("p", "wf-note", tx("pool.leases.ended.note", { n: POOL_ENDED_SHOW })));
+  return box;
+}
+
 function windowPoolSection(pool) {
   // One component: a worker list is short, and a form inside it is replaced
   // with the section instead of reconciled row by row.
@@ -44829,41 +45082,24 @@ function windowPoolSection(pool) {
     box.appendChild(el("p", "wf-warning", tx("pool.disabled")));
   }
   if (poolMessage) box.appendChild(el("p", "wf-warning", poolMessage));
+  box.appendChild(poolActionSummary(pool));
   if (!pool.workers.length) box.appendChild(el("p", "wf-note", tx("pool.empty")));
   // Registration requests first: they wait for a person.
   const order = { pending: 0, approved: 1, revoked: 2, rejected: 3 };
   [...pool.workers].sort((a, b) => (order[a.status] - order[b.status]) || a.name.localeCompare(b.name))
-    .forEach((rec) => box.appendChild(poolWorkerRow(rec)));
-  const active = (pool.leases.leases || []).filter((l) => l.state === "active");
-  const lhead = el("div", "window-section-head");
-  lhead.appendChild(el("h3", null, tx("pool.leases.title")));
-  lhead.appendChild(el("span", "window-count", String(active.length)));
-  if ((pool.leases.jobs || []).length) {
-    lhead.appendChild(el("span", "wf-note", tx("pool.leases.waiting", { n: pool.leases.jobs.length })));
-  }
-  box.appendChild(lhead);
-  if (!active.length) box.appendChild(el("p", "wf-note", tx("pool.leases.none")));
-  active.forEach((lease) => box.appendChild(poolLeaseRow(lease, pool.workers)));
-  const ended = (pool.leases.leases || []).filter((l) => l.state !== "active")
-    .sort((a, b) => String(b.ended_at || "").localeCompare(String(a.ended_at || "")));
-  if (ended.length) {
-    const ehead = el("div", "window-section-head");
-    ehead.appendChild(el("h3", null, tx("pool.leases.ended.title")));
-    ehead.appendChild(el("span", "window-count", String(Math.min(ended.length, POOL_ENDED_SHOW))));
-    box.appendChild(ehead);
-    box.appendChild(el("p", "wf-note", tx("pool.leases.ended.note", { n: POOL_ENDED_SHOW })));
-    ended.slice(0, POOL_ENDED_SHOW).forEach((lease) => box.appendChild(poolEndedLeaseRow(lease, pool.workers)));
-  }
+    .forEach((rec) => box.appendChild(poolWorkerRow(rec, pool)));
+  if ((pool.baselines || []).length) box.appendChild(el("p", "wf-note pool-baselines-intro", tx("pool.baselines.intro")));
   // Waiting jobs: a person may run one here instead of waiting for a worker.
-  (pool.leases.jobs || []).forEach((job) => box.appendChild(poolWaitingJobRow(job)));
-  const baselines = pool.baselines || [];
-  const bhead = el("div", "window-section-head");
-  bhead.appendChild(el("h3", null, tx("pool.baselines.title")));
-  bhead.appendChild(el("span", "window-count", String(baselines.length)));
-  box.appendChild(bhead);
-  box.appendChild(el("p", "wf-note", tx("pool.baselines.intro")));
-  if (!baselines.length) box.appendChild(el("p", "wf-note", tx("pool.baselines.none")));
-  baselines.forEach((b) => box.appendChild(poolBaselineRow(b)));
+  const jobs = pool.leases.jobs || [];
+  if (jobs.length) {
+    const jhead = el("div", "window-section-head");
+    jhead.appendChild(el("h3", null, tx("pool.jobs.title")));
+    jhead.appendChild(el("span", "window-count", String(jobs.length)));
+    box.appendChild(jhead);
+    jobs.forEach((job) => box.appendChild(poolWaitingJobRow(job)));
+  }
+  const unbound = poolUnbound(pool);
+  if (unbound) box.appendChild(unbound);
   box.appendChild(poolDispatchCard(pool.dispatch));
   box.appendChild(poolSettingCard());
   box.appendChild(poolRefsCard());
@@ -45225,7 +45461,7 @@ function windowRenderParts() {
     // A saved limit is written into windowCache in place (saveWindowLimits).
     windowCache && { ...windowCache }, windowHistory, windowError, windowRemote, windowRemoteBusy,
     windowBorrows, windowSweeps, windowPool, [...poolBusy].sort(), [...poolBaselineBusy].sort(),
-    [...poolEditing].sort(),
+    [...poolEditing].sort(), [...poolFold], [...poolBaselineError],
     { ...poolDraft }, [...poolBadInput], poolMessage, { ...poolSetting }, { ...poolRefs },
     Object.entries(poolLogs).map(([k, v]) => [k, v.phase, v.phases.join(), v.offset, v.text.length,
       v.size, v.live, v.loaded, v.error]),
