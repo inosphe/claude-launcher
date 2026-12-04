@@ -138,7 +138,7 @@ from . import broadcast_gate
 from . import flow_nudge
 from . import spawn_gate
 from . import reposync_agent, reposync_pause
-from . import host_code, list_profile, profiling, restart_gate
+from . import host_code, list_profile, pi_continue, profiling, restart_gate
 from . import restart_notice
 from .harness import PI_HARNESS, HarnessError, SessionDef, carries_opening, check_kind
 from . import score_goal
@@ -17324,6 +17324,23 @@ async def _create_session_held(request: web.Request, body: dict,
         return 400, {"error": str(exc)}
     body.setdefault("restore", manager.restore_default)
     body.setdefault("name", "")
+    # ``continue_from``: open the new pi session on a copy of an earlier
+    # session's conversation. Settled before the definition is staged so the
+    # copy exists (or the reason it does not is known) when the definition is
+    # written; a create without the key is untouched by any of this.
+    continued = None
+    if "continue_from" in body:
+        continue_from = str(body.pop("continue_from") or "").strip()
+        if not continue_from:
+            return 400, {"error": "'continue_from' must name a session"}
+        try:
+            pi_continue.check_request(body)
+        except pi_continue.ContinueRefused as exc:
+            return 400, {"error": str(exc)}
+        continued = await asyncio.to_thread(
+            pi_continue.continue_session, manager, continue_from, body)
+        if continued.conversation_id:
+            body["conversation_id"] = continued.conversation_id
     # ``role`` is onboarding state owned by the selected mesh. Keep the
     # original request for :func:`onboard.preflight`, while the persistent
     # session definition receives no harness-specific second copy.
@@ -17379,6 +17396,8 @@ async def _create_session_held(request: web.Request, body: dict,
         return 409, {"error": str(exc)}
     except onboard.OnboardError as exc:
         return 400, onboard.error_body(exc)
+    if continued is not None:
+        result = {**result, "continue_from": continued.to_dict()}
     return 201, {**session.info(), **result}
 
 
