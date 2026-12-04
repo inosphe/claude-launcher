@@ -5218,8 +5218,24 @@ class Board:
         return rows
 
     async def show(self, root: Path, issue_id: str) -> dict:
-        """One issue in full, with its comments."""
-        data = await self.br(root, ["show", issue_id])
+        """One issue in full, with its comments.
+
+        The two reads run at the same time. Each is one board process
+        (0.5-0.9 s measured on the live claunch board, claunch-jx5y6), and
+        the comments read does not depend on the issue read, so waiting for
+        one before starting the other doubled the detail pane's wait. A
+        failed issue read still wins: its error is raised whatever the
+        comments read answered.
+        """
+        shown, comments = await asyncio.gather(
+            self.br(root, ["show", issue_id]),
+            # ``bd comments <id>`` -- bd has no ``comments list`` (see below).
+            self.br(root, ["comments", issue_id]),
+            return_exceptions=True,
+        )
+        if isinstance(shown, BaseException):
+            raise shown
+        data = shown
         issue = data[0] if isinstance(data, list) and data else data
         if not isinstance(issue, dict) or "error" in issue:
             # ``bd --json`` puts a FAILURE on stdout as ``{"error": ...}``
@@ -5233,23 +5249,20 @@ class Board:
                 f"no issue {issue_id!r}"
                 + (f": {issue['error']}" if isinstance(issue, dict) else "")
             )
-        try:
-            # ``bd comments <id>`` -- bd has no ``comments list``.
-            #
-            # Measured on bd 1.3.4, rc read without a pipe or assignment
-            # (``bd ... >out 2>err; echo rc=$?``):
-            #
-            #   bd comments list <id> --json  -> rc=1
-            #   bd comments list <id>         -> rc=1
-            #   bd comments <id> --json       -> rc=0, the comment array
-            #
-            # So the wrong verb failed LOUDLY at the binary, and what made it
-            # silent is the ``except`` right below: ``br()`` raises
-            # ``BeadsError`` on a non-zero exit and this caught it, turning a
-            # real failure into an empty comment list. The defect is the wrong
-            # verb name AND a catch that hid it -- not an rc=0 answer.
-            comments = await self.br(root, ["comments", issue_id])
-        except cli_beads.BeadsError as exc:
+        # ``bd comments <id>`` -- bd has no ``comments list``.
+        #
+        # Measured on bd 1.3.4, rc read without a pipe or assignment
+        # (``bd ... >out 2>err; echo rc=$?``):
+        #
+        #   bd comments list <id> --json  -> rc=1
+        #   bd comments list <id>         -> rc=1
+        #   bd comments <id> --json       -> rc=0, the comment array
+        #
+        # So the wrong verb failed LOUDLY at the binary, and what made it
+        # silent was an ``except`` that caught ``br()``'s ``BeadsError`` and
+        # turned a real failure into an empty comment list. The defect was
+        # the wrong verb name AND a catch that hid it -- not an rc=0 answer.
+        if isinstance(comments, cli_beads.BeadsError):
             # An issue with no comments and an issue whose comments could not
             # be READ look the same to every caller -- ``.get("comments") or
             # []`` is what they all write. That matters here because some of
@@ -5259,16 +5272,13 @@ class Board:
             # a visible one.
             #
             # The list stays empty (the issue itself is still worth returning),
-            # but the failure is now NAMED in the payload and logged, so a
-            # caller that cares can tell the two apart.
+            # but the failure is NAMED in the payload and logged, so a caller
+            # that cares can tell the two apart.
             log.warning("beads: comments for %r could not be read: %s",
-                        issue_id, exc)
-            comments = []
-            return {
-                **issue,
-                "comments": [] if not isinstance(comments, list) else comments,
-                "comments_error": str(exc),
-            }
+                        issue_id, comments)
+            return {**issue, "comments": [], "comments_error": str(comments)}
+        if isinstance(comments, BaseException):
+            raise comments
         if isinstance(comments, dict):
             comments = comments.get("comments") or []
         return {**issue, "comments": comments if isinstance(comments, list) else []}

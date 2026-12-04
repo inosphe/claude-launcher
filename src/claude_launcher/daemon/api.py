@@ -26271,6 +26271,28 @@ async def h_beads_issue(request: web.Request) -> web.Response:
     if not board.has_board(root):
         return json_error(404, f"no board for {cwd}")
     issue_id = request.match_info["id"]
+
+    async def family_of(where, wanted):
+        try:
+            return await board.family(where, wanted)
+        except Exception:  # a family is drawn beside an issue that already answered
+            log.exception("beads: family read failed for %s", wanted)
+            return {"ancestors": [], "children": []}
+
+    # The issue, its family and its reports are three independent reads, and
+    # each costs one or more board processes or a directory walk. Run one
+    # after another they added up to 1.3-1.6 s on the live board before the
+    # pane could draw anything (claunch-jx5y6), so they start together. The
+    # family is asked of the board the page named; when the issue turns out
+    # to live on another board (show_on_any) it is read again there below.
+    family_task = asyncio.ensure_future(family_of(root, issue_id))
+    # One listdir per session that ever wrote a report, plus a head read per
+    # hit: on the live fleet (819 report directories) that walk held
+    # the loop for 2.1s (claunch-4p0st.1), so it runs on a worker thread.
+    # It reads only the filesystem, nothing the loop mutates.
+    reports_task = asyncio.ensure_future(
+        asyncio.to_thread(reports_mod.for_issue, issue_id))
+    asked_root = root
     try:
         if request.query.get("strict") == "1":
             issue = await board.show(root, issue_id)
@@ -26280,7 +26302,13 @@ async def h_beads_issue(request: web.Request) -> web.Response:
                 _beads_extra_roots(request),
             )
     except BeadsError as exc:
+        family_task.cancel()
+        reports_task.cancel()
         return json_error(404, str(exc))
+    except BaseException:
+        family_task.cancel()
+        reports_task.cancel()
+        raise
     linked = []
     for session in request.app["manager"].list():
         sdef = session.sdef
@@ -26289,16 +26317,13 @@ async def h_beads_issue(request: web.Request) -> web.Response:
             linked.append({
                 "name": sdef.name, "status": session.status(), "via": matches[0]["via"],
             })
-    try:
-        family = await board.family(root, issue.get("id") or issue_id)
-    except Exception:  # a family is drawn beside an issue that already answered
-        log.exception("beads: family read failed for %s", issue_id)
-        family = {"ancestors": [], "children": []}
-    # One listdir per session that ever wrote a report, plus a head read per
-    # hit: on the live fleet (819 report directories) that walk held
-    # the loop for 2.1s (claunch-4p0st.1), so it runs on a worker thread.
-    # It reads only the filesystem, nothing the loop mutates.
-    reports = await asyncio.to_thread(reports_mod.for_issue, issue_id)
+    found_id = issue.get("id") or issue_id
+    if root == asked_root and found_id == issue_id:
+        family = await family_task
+    else:
+        family_task.cancel()
+        family = await family_of(root, found_id)
+    reports = await reports_task
     return json_response({
         # The board this issue is on, by name as well as by root: an issue id
         # is unique on its own board and nowhere else, so the panel says which

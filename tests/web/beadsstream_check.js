@@ -31,6 +31,8 @@ const BEADS_PAGE_SIZE = 48;
 const BEADS_ACTIVE = new Set(["open", "in_ready", "in_progress", "in_review", "blocked"]);
 function renderBeads() { shown.push(beadsCache && beadsCache.marker); }
 async function refreshBeadsDetail() {}
+function beadsFollowDetailBoard() { return false; }
+let beadsFocus = "";
 function refreshBeadsRelated() {}
 function api(url) { return new Promise(resolve => requests.push({ url, resolve })); }
 ` + "let beadsIdPrefixes = new Set();\n" + slice("beadsNotePrefixes") + "\n"

@@ -39986,19 +39986,26 @@ async function refreshBeadsDetail() {
     if (beadsFocus === detailWanted) {
       beadsDetail = resp.ok ? data : { error: data.error || `HTTP ${resp.status}` };
       if (resp.ok) keepBeadsDetail(data.root || root, detailWanted, data);
-      // The daemon answers from the board the issue is on, which is not
-      // always the one asked about: a link to an issue carries no board, so
-      // an id not on the loaded page was asked for on the selected one
-      // (claunch-ob8sz). The tabs and lanes follow it to that board. Only a
-      // board the listing has: one it lacks would be reset to the first tab
-      // by the next page read, and that read would come back here again.
-      if (resp.ok && data.root && data.root !== beadsWorkspace
-          && ((beadsCache && beadsCache.boards) || []).some((b) => b.root === data.root)) {
-        beadsWorkspace = data.root;
-        if (beadsOpen && beadsSection === "board") restartBeadsStream();
-      }
+      beadsFollowDetailBoard();
     }
   } catch { /* preserve the last detail while the connection is unavailable */ }
+}
+
+/* The daemon answers from the board the issue is on, which is not always the
+   one asked about: a link to an issue carries no board, so an id not on the
+   loaded page was asked for on the selected one (claunch-ob8sz). The tabs and
+   lanes follow it to that board. Only a board the listing has: one it lacks
+   would be reset to the first tab by the next page read, and that read would
+   come back here again. Called when the detail arrives and again when the
+   page arrives, because the two are read side by side (claunch-jx5y6) and
+   either may land first. */
+function beadsFollowDetailBoard() {
+  const data = beadsDetail;
+  if (!data || data.error || !data.root || data.root === beadsWorkspace) return false;
+  if (!((beadsCache && beadsCache.boards) || []).some((b) => b.root === data.root)) return false;
+  beadsWorkspace = data.root;
+  if (beadsOpen && beadsSection === "board") restartBeadsStream();
+  return true;
 }
 
 /* A board has a separate bounded page for each status. The tree has one
@@ -40023,6 +40030,15 @@ async function loadBeadsPage(opts = {}) {
   const version = beadsStreamVersion;
   const boardMode = beadsLayout === "board";
   beadsLoading = true;
+  // The open issue is read beside the page, not after it: the two are
+  // independent requests of a second or more each on the live board, and
+  // reading them in turn kept an address naming an issue blank for both
+  // (claunch-jx5y6). It is drawn as soon as it lands.
+  const detailFor = beadsFocus;
+  const detailRead = refreshBeadsDetail().then(() => {
+    if (detailFor && detailFor === beadsFocus && version === beadsStreamVersion
+        && beadsOpen && beadsSection === "board") renderBeads();
+  });
   try {
     let data;
     if (boardMode) {
@@ -40064,7 +40080,8 @@ async function loadBeadsPage(opts = {}) {
       beadsLoading = false;
       return await loadBeadsPage({ page: beadsPageCount() - 1 });
     }
-    await refreshBeadsDetail();
+    await detailRead;
+    if (version !== beadsStreamVersion || beadsFollowDetailBoard()) return;
     refreshBeadsRelated();
   } catch (err) {
     if (version === beadsStreamVersion) beadsError = String(err.message || err);
@@ -41772,7 +41789,21 @@ function renderBeadsInto(view) {
   if (boards.length) view.appendChild(beadsWorkspaceTabs(boards));
   view.appendChild(beadsFilterBar());
   if (!beadsCache) {
-    if (!beadsError) view.appendChild(el("p", "wf-note", "loading…"));
+    // An address that names an issue (#/beads/<id>) shows that issue while
+    // the board's page is still on its way: the detail is read beside the
+    // page rather than after it (loadBeadsPage), and waiting for the page to
+    // draw it put the listing's whole read in front of the issue the reader
+    // asked for (claunch-jx5y6).
+    if (beadsFocus) {
+      const body = el("div", "beads-body split");
+      const list = el("div", "beads-list");
+      if (!beadsError) list.appendChild(el("p", "wf-note", "loading…"));
+      body.appendChild(list);
+      body.appendChild(beadsDetailPane());
+      view.appendChild(body);
+    } else if (!beadsError) {
+      view.appendChild(el("p", "wf-note", "loading…"));
+    }
     return;
   }
   view.appendChild(beadsNewBlock());

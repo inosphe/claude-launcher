@@ -869,6 +869,7 @@ CHECKS = [
         "beads_check.js",
         "beadsstream_check.js",
         "beadsdetailroot_check.js",
+        "beadsdetailfirst_check.js",
         "beadstree_check.js",
         "ragsearch_check.js",
         "ragpreset_check.js",
