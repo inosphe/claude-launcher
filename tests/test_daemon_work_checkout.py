@@ -1499,3 +1499,93 @@ def test_the_cap_rereads_a_repository_whose_signature_did_not_move(repo, monkeyp
     _builds(lambda: work_checkout._checkouts(str(tree)))
     assert [c[1][0] for c in calls if c[1]].count("worktree") == 2
 
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def _counted_scandir(monkeypatch, clock=None, during=0.0):
+    """Count the listings of any directory; ``during`` seconds pass on
+    ``clock`` while each one runs (a listing slowed by GIL waits)."""
+    calls = []
+    real = os.scandir
+
+    def scandir(path):
+        calls.append(str(path))
+        if clock is not None:
+            clock.now += during
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    return calls
+
+
+def test_an_unchanged_sessions_root_is_listed_once(monkeypatch):
+    """claunch-ipbux: the ended rail asks for the names once per row, and on
+    a GIL build each listing of 10,048 entries waited seconds for the GIL.
+    Past the TTL an unchanged root is checked with one stat, not listed."""
+    from claude_launcher.daemon import paths
+    for name in (PARENT, CHILD):
+        paths.session_dir(name).mkdir(parents=True)
+    clock = _Clock()
+    monkeypatch.setattr(work_checkout.time, "monotonic", clock)
+    calls = _counted_scandir(monkeypatch)
+    for _ in range(20):
+        assert {PARENT, CHILD} <= work_checkout._session_names()
+        clock.now += work_checkout.NAMES_TTL + 1
+    assert len(calls) == 1
+
+
+def test_a_listing_slower_than_the_ttl_still_serves_the_next_call(monkeypatch):
+    """The time is taken after the listing: when one listing outlasts the
+    TTL, the call right after it is answered from it, not listed again."""
+    from claude_launcher.daemon import paths
+    paths.session_dir(PARENT).mkdir(parents=True)
+    clock = _Clock()
+    monkeypatch.setattr(work_checkout.time, "monotonic", clock)
+    calls = _counted_scandir(monkeypatch, clock, during=work_checkout.NAMES_TTL * 4)
+    work_checkout._session_names()
+    clock.now += 1
+    work_checkout._session_names()
+    assert len(calls) == 1
+
+
+def test_a_new_session_directory_is_seen_after_the_ttl(monkeypatch):
+    from claude_launcher.daemon import paths
+    paths.session_dir(PARENT).mkdir(parents=True)
+    clock = _Clock()
+    monkeypatch.setattr(work_checkout.time, "monotonic", clock)
+    assert CHILD not in work_checkout._session_names()
+    root = paths.sessions_root()
+    before = os.stat(root).st_mtime_ns
+    paths.session_dir(CHILD).mkdir(parents=True)
+    os.utime(root, ns=(before + 10**9, before + 10**9))
+    clock.now += work_checkout.NAMES_TTL + 1
+    assert CHILD in work_checkout._session_names()
+    paths.session_dir(CHILD).rmdir()
+    os.utime(root, ns=(before + 2 * 10**9, before + 2 * 10**9))
+    clock.now += work_checkout.NAMES_TTL + 1
+    assert CHILD not in work_checkout._session_names()
+
+
+def test_an_unchanged_mtime_is_trusted_only_up_to_the_max_age(monkeypatch):
+    """A directory made in the same mtime tick right after a listing leaves
+    the mtime as stored; the listing is redone after NAMES_MAX_AGE."""
+    from claude_launcher.daemon import paths
+    paths.session_dir(PARENT).mkdir(parents=True)
+    clock = _Clock()
+    monkeypatch.setattr(work_checkout.time, "monotonic", clock)
+    root = paths.sessions_root()
+    stamp = os.stat(root).st_mtime_ns
+    work_checkout._session_names()
+    paths.session_dir(CHILD).mkdir(parents=True)
+    os.utime(root, ns=(stamp, stamp))
+    clock.now += work_checkout.NAMES_TTL + 1
+    assert CHILD not in work_checkout._session_names()
+    clock.now += work_checkout.NAMES_MAX_AGE
+    assert CHILD in work_checkout._session_names()
