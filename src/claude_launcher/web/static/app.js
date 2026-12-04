@@ -39017,6 +39017,7 @@ function openSettings(section) {
   refreshLoopLagSetting();
   refreshBgRenderSetting();
   refreshPeriodicStatsSetting();
+  refreshHoldUntilSetting();
   refreshLoginLifetime();
   refreshSweepBatchSetting();
   refreshPoolSetting();
@@ -49536,6 +49537,7 @@ function renderWorkspaces() {
   view.appendChild(loopLagSettingCard());
   view.appendChild(bgRenderSettingCard());
   view.appendChild(periodicStatsCard());
+  view.appendChild(holdUntilCard());
   view.appendChild(loginLifetimeCard());
   view.appendChild(sweepBatchSettingCard());
   view.appendChild(poolSettingCard());
@@ -53134,6 +53136,111 @@ function periodicStatsCard() {
   card.appendChild(row);
   if (st.isDefault) card.appendChild(el("p", "wf-note", "Default: on."));
   card.appendChild(el("p", "wf-note", periodicStatsNowLine(st.running)));
+  return card;
+}
+
+/* HOLD-UNTIL clock (claunch-wq4z6.1) -- daemon.hold_until_clock and
+   daemon.hold_until_interval, read and written with GET/PUT
+   /api/hold-until-setting. The clock task runs while the setting is off and
+   reads both values on every pass, so a change applies without a restart:
+   the on/off switch on the next pass, the interval after the wait already
+   under way. */
+let holdUntilSetting = {
+  clock: true, interval: 60, defaultClock: true, defaultInterval: 60, minInterval: 5,
+  loaded: false, error: "", busy: false,
+};
+
+function takeHoldUntilSetting(data) {
+  Object.assign(holdUntilSetting, {
+    clock: !!data.clock, interval: Number(data.interval),
+    defaultClock: !!data.default_clock, defaultInterval: Number(data.default_interval),
+    minInterval: Number(data.min_interval), loaded: true, error: "",
+  });
+}
+
+async function refreshHoldUntilSetting() {
+  try {
+    const resp = await api("/api/hold-until-setting");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeHoldUntilSetting(data);
+  } catch (err) {
+    holdUntilSetting.error = String(err);
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+async function saveHoldUntilSetting(body) {
+  holdUntilSetting.busy = true;
+  renderWorkspaces();
+  try {
+    const resp = await api("/api/hold-until-setting", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeHoldUntilSetting(data);
+  } catch (err) {
+    holdUntilSetting.error = String(err);
+  }
+  holdUntilSetting.busy = false;
+  renderWorkspaces();
+}
+
+function holdUntilCard() {
+  const st = holdUntilSetting;
+  const card = el("section", "ws-add hold-until-settings");
+  card.appendChild(el("h3", null, "HOLD-UNTIL release clock"));
+  card.appendChild(el("p", "wf-note",
+    "Releases a landing hold written as HOLD-UNTIL once its prerequisite issue closes as " +
+    "merged: the daemon writes the CLEARED comment and notifies the session. Off, the clock " +
+    "keeps running but writes nothing. A change applies without a restart: the switch on the " +
+    "next pass, the interval after the 현재 대기 (the sleep already under way) ends. " +
+    "Same as daemon.hold_until_clock and daemon.hold_until_interval."));
+  if (st.error) card.appendChild(el("p", "error", st.error));
+  if (!st.loaded) {
+    card.appendChild(el("p", "wf-note", "Reading…"));
+    return card;
+  }
+  const row = el("div", "ws-add-row");
+  const label = el("label", null, "Release automatically ");
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.id = "hold-until-clock";
+  input.checked = st.clock;
+  input.disabled = st.busy;
+  input.addEventListener("change", () => saveHoldUntilSetting({ clock: input.checked }));
+  label.appendChild(input);
+  row.appendChild(label);
+  card.appendChild(row);
+  const row2 = el("div", "ws-add-row");
+  row2.appendChild(el("label", null, "Seconds between passes "));
+  const secs = document.createElement("input");
+  secs.type = "number";
+  secs.id = "hold-until-interval";
+  secs.min = String(st.minInterval);
+  secs.step = "1";
+  secs.value = String(st.interval);
+  secs.disabled = st.busy;
+  row2.appendChild(secs);
+  const save = el("button", null, "Save");
+  save.disabled = st.busy;
+  save.addEventListener("click", () => {
+    const n = Number(secs.value);
+    if (!Number.isFinite(n) || n < st.minInterval) {
+      st.error = `The interval must be a number >= ${st.minInterval} seconds.`;
+      renderWorkspaces();
+      return;
+    }
+    st.error = "";
+    saveHoldUntilSetting({ interval: n });
+  });
+  row2.appendChild(save);
+  card.appendChild(row2);
+  card.appendChild(el("p", "wf-note",
+    `Defaults: ${st.defaultClock ? "on" : "off"}, ${st.defaultInterval}s. Shortest: ${st.minInterval}s.`));
   return card;
 }
 
