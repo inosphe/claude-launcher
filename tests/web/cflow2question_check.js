@@ -157,6 +157,14 @@ check("a visit limit names its own presses, without a reset",
 check("...and both carry visits: true",
       fns.cf2LimitPresses(true, 9).map(([, , b]) => b),
       [{ by: 1, visits: true }, { stop: true, visits: true }]);
+check("a visit limit under loop.visit_hold offers its raises, the release and stop (claunch-fb1ej)",
+      fns.cf2LimitPresses(true, 200, { extend: [50, 100, 200], release: "emergency_merge",
+                                       timeout: 300 }).map(([, , b]) => b),
+      [{ by: 50, visits: true }, { by: 100, visits: true }, { by: 200, visits: true },
+       { release: true, visits: true }, { stop: true, visits: true }]);
+check("...and the release names the input it turns off",
+      /emergency_merge/.test(fns.cf2LimitPresses(true, 200, { extend: [], release: "emergency_merge" })[0][0]),
+      true);
 const legend = fns.cf2AnswerLegend([["a", "does A"], ["b", ""], ["c", "does C"]]);
 check("the legend is a .cf2-legend list, one row per meaning, empty ones left out",
       [legend.tag, legend.className, legend.children.map((li) => li.children.map(text).join(""))],
@@ -234,7 +242,7 @@ check("the run page's ask card takes its kind from cf2AskKind",
 const limitSrc = src.slice(src.indexOf("const limitCard = "),
                            src.indexOf("for (const lim of run.loop_limits"));
 check("the limit card labels its presses and legend from cf2LimitPresses",
-      limitSrc.includes("cf2LimitPresses(visitsKind, lim.max)")
+      limitSrc.includes("cf2LimitPresses(visitsKind, lim.max, hold)")
         && limitSrc.includes("cf2AnswerLegend(presses)"),
       true);
 const choiceSrc = src.slice(src.indexOf("for (const c of run.choices || [])"),
