@@ -8,6 +8,7 @@ import json
 import subprocess
 import threading
 import time
+from datetime import datetime, timezone
 
 import pytest
 from aiohttp import web
@@ -460,8 +461,13 @@ class _MeshMgr:
         return m.messages[-limit:] if limit > 0 else list(m.messages)
 
 
-def _msgs(tag, n, start=0):
-    return [{"id": f"msg-{tag}{j:08d}", "from": "a" if j % 2 else "b", "ts": NOW + j,
+#: Message stamps older than the retry window, so a pass reads each message
+#: once unless a test puts it inside the window on purpose.
+OLD = NOW - 2 * rx.MESH_RETRY_SECONDS
+
+
+def _msgs(tag, n, start=0, ts0=OLD):
+    return [{"id": f"msg-{tag}{j:08d}", "from": "a" if j % 2 else "b", "ts": ts0 + j,
              "body": f"see msg-{tag}{max(j - 1, 0):08d} claunch-c1d claunch-zz{j}",
              **({"reply_to": f"msg-{tag}{j - 1:08d}"} if j else {})}
             for j in range(start, start + n)]
@@ -573,6 +579,65 @@ def test_mesh_step_thread_hops_do_not_grow_with_the_mesh_count(graph, monkeypatc
             g.close()
 
     assert hops_for(3) == hops_for(30)
+
+
+def _iso(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
+
+
+def _issue_targets(graph):
+    return {dst for _, rel, dst, _ in _mesh_rows(graph) if dst.startswith("issue:")}
+
+
+@pytest.mark.parametrize("stamp", [float, _iso], ids=["epoch", "iso"])
+def test_mesh_step_retries_a_reference_that_resolves_on_a_later_pass(graph, stamp):
+    """A message of the last hour is read again, so an issue the board did
+    not know on the first pass becomes an edge once it does."""
+    msgs = _msgs("aa", 3, ts0=NOW - 600)
+    for m in msgs:
+        m["ts"] = stamp(m["ts"])
+    app, scanner = _mesh_app(graph, [_Mesh("m1", msgs)])
+    run(scanner.scan(now=NOW))
+    assert "issue:claunch-zz1" not in _issue_targets(graph)
+
+    app["beads"].rows.append({"id": "claunch-zz1", "title": "늦게 생긴 이슈", "status": "open"})
+    out = run(scanner.scan(now=NOW + 60))
+    assert "issue:claunch-zz1" in _issue_targets(graph)
+    assert out["added"]["mesh"] > 0
+
+
+@pytest.mark.parametrize("stamp", [float, _iso], ids=["epoch", "iso"])
+def test_mesh_step_retry_window_ends_after_an_hour(graph, monkeypatch, stamp):
+    msgs = _msgs("aa", 2, ts0=NOW)
+    for m in msgs:
+        m["ts"] = stamp(m["ts"])
+    app, scanner = _mesh_app(graph, [_Mesh("m1", msgs)])
+    run(scanner.scan(now=NOW + 1))
+    handed = _spy_mesh_edges(monkeypatch)
+
+    # msg 0 is exactly an hour old, msg 1 one second younger: both inside
+    run(scanner.scan(now=NOW + rx.MESH_RETRY_SECONDS))
+    assert handed == [["msg-aa00000000", "msg-aa00000001"]]
+    # a second later msg 0 has left the window
+    handed.clear()
+    run(scanner.scan(now=NOW + rx.MESH_RETRY_SECONDS + 1))
+    assert handed == [["msg-aa00000001"]]
+    handed.clear()
+    run(scanner.scan(now=NOW + rx.MESH_RETRY_SECONDS + 2))
+    assert handed == []
+
+
+def test_mesh_step_does_not_keep_a_message_with_an_unreadable_stamp(graph, monkeypatch):
+    """A broken or missing ts counts as old: the message is read once, not
+    on every pass."""
+    msgs = _msgs("aa", 3, ts0=NOW - 60)
+    msgs[1]["ts"] = "not a time"
+    del msgs[2]["ts"]
+    app, scanner = _mesh_app(graph, [_Mesh("m1", msgs)])
+    run(scanner.scan(now=NOW))
+    handed = _spy_mesh_edges(monkeypatch)
+    run(scanner.scan(now=NOW + 1))
+    assert handed == []
 
 
 def test_record_model_through_scanner(graph):
