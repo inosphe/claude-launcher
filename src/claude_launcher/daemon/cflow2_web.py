@@ -1851,6 +1851,9 @@ def _rail_answers(cwd: str, scope: str, state: dict) -> List[dict]:
         out.append({"kind": runtime.HOLD_VISIT, "instance": lim.get("instance"),
                     "label": lim.get("label") or lim.get("node"),
                     "count": lim.get("visits"), "max": lim.get("max"),
+                    # the loop's visit_hold policy (claunch-fb1ej): its raises,
+                    # its release and the deadline the timeout releases at
+                    **({"visit_hold": lim["visit_hold"]} if lim.get("visit_hold") else {}),
                     **_rail_opened(lim.get("opened_at"))})
     if state.get("status") == runtime.ST_WAITING:
         for a in state.get("approvals") or []:

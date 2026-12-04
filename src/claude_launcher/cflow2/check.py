@@ -894,6 +894,16 @@ def check(chart: ir.Chart) -> List[Finding]:
             mx = n.get("max")
             if isinstance(mx, bool) or not isinstance(mx, int) or mx < 1:
                 out.append(Finding(ERROR, "unbounded-loop", f"loop {n.id} has no positive max", n.id))
+            # loop.visit_hold.release writes a start input false (claunch-fb1ej):
+            # it must name a declared bool input, or the release has nothing
+            # to turn off and the loop would run its body again.
+            release = (n.get("visit_hold") or {}).get("release")
+            if release:
+                decl = ((chart.meta or {}).get("inputs") or {}).get(release)
+                if not isinstance(decl, dict) or decl.get("type") != "bool":
+                    out.append(Finding(ERROR, "visit-hold-release",
+                                       f"loop {n.id}: visit_hold.release {release!r} is not a "
+                                       f"declared bool start input", n.id))
 
     denials: List[Tuple[str, str, Optional[str], Optional[str]]] = []
     for name, inv in ((chart.spec or {}).get("invariants") or {}).items():

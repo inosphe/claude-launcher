@@ -1580,6 +1580,15 @@ body:
                   loop:
                     max: 500
                     while: "$data.inputs.emergency_merge == true"
+                    # claunch-fb1ej: 이 루프의 본문이 런 방문 한도(max_visits)에 닿으면
+                    # 사람에게 50·100·200회 연장 또는 「비상 병합 중단 후 정상 진행」
+                    # (release: emergency_merge를 false로 쓰고 본문을 돌리지 않고 끝내
+                    # while이 거짓이 된다 — standby로 돌아간다)을 묻는다. 300초 안에
+                    # 답이 없으면 엔진이 그 release를 적용한다.
+                    visit_hold:
+                      extend: [50, 100, 200]
+                      timeout: 300
+                      release: emergency_merge
                     do:
                       seq:
                         - emergency-merge

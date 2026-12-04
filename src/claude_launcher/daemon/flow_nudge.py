@@ -121,6 +121,20 @@ _V2_LIMIT_PRESSES = {
                     ("Stop here", {"stop": True, "visits": True})),
 }
 
+def visit_hold_presses(hold: dict) -> tuple:
+    """A visit limit's presses when its loop declares ``visit_hold``
+    (claunch-fb1ej), as app.js ``cf2LimitPresses`` draws them: one raise per
+    ``extend`` amount, the release (the input written false, the loop ends
+    normally) when it names one, then stop."""
+    out = [(f"Allow {n} more visits", {"by": int(n), "visits": True})
+           for n in hold.get("extend") or []]
+    if hold.get("release"):
+        out.append((f"Release: set {hold['release']} false and continue",
+                    {"release": True, "visits": True}))
+    out.append(("Stop here", {"stop": True, "visits": True}))
+    return tuple(out)
+
+
 #: A loop limit's raises, as a share of the loop's ``max``: a fifth and three
 #: fifths, floored, at least one each, never the same twice. A 25-max loop
 #: keeps the 5 / 15 presses it has had (claunch-n6ms0); the await-landing loop
@@ -198,8 +212,11 @@ def v2_presses(entry: dict, answer: dict) -> list:
                 press["recommended"] = True
             out.append(press)
         return out
-    presses = (_loop_presses(answer.get("max")) if kind == "loop_limit"
-               else _V2_LIMIT_PRESSES.get(kind))
+    if kind == "visit_limit" and answer.get("visit_hold"):
+        presses = visit_hold_presses(answer["visit_hold"])
+    else:
+        presses = (_loop_presses(answer.get("max")) if kind == "loop_limit"
+                   else _V2_LIMIT_PRESSES.get(kind))
     if presses:
         return [{"label": label, "path": "/api/cflow2/extend", "body": {**body, **extra}}
                 for label, extra in presses]

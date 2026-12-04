@@ -995,7 +995,7 @@ body:
 | `cond` | `cond: [{if: EXPR, then: T}, …, {else: T}]` | 식으로 기계가 고르는 분기 |
 | `choose` | `choose: {prompt, chooser, options: {name: {description, then: T}}}` | 에이전트나 사용자가 고르는 분기. 옵션에 `when: EXPR`을 붙이면 거짓일 때 고를 수 없다. `interval: SECONDS`를 붙이면 에이전트의 선택이 그 간격으로 제한된다(아래 「choose interval」, 늘어나는 간격은 「대기 간격 전략」). 옵션의 `fields:`는 선택과 함께 넘길 값, `quiet: true`는 드라이버를 보내지 않는 에이전트 선택이다(아래 「choose fields·quiet」) |
 | `foreach` | `foreach: {in: EXPR, as: item, do: T, par: false}` | 목록의 항목마다 실행 |
-| `loop` | `loop: {while: EXPR \| until: EXPR, max: N, do: T, rounds: true, self_answer: {probe, describe}}` | 조건 루프. `max` 필수. `rounds: true`는 이 루프의 반복이 워크플로의 회차라는 선언이다(표시용 `round_now`가 이 값만 회차로 읽는다, 2.1). `self_answer`는 상한에 선 이 반복을 세션 에이전트가 `flow_extend`로 열 수 있게 하는 명령이다(4.2 — 통과할 때만 열린다) |
+| `loop` | `loop: {while: EXPR \| until: EXPR, max: N, do: T, rounds: true, self_answer: {probe, describe}}` | 조건 루프. `max` 필수. `rounds: true`는 이 루프의 반복이 워크플로의 회차라는 선언이다(표시용 `round_now`가 이 값만 회차로 읽는다, 2.1). `self_answer`는 상한에 선 이 반복을 세션 에이전트가 `flow_extend`로 열 수 있게 하는 명령이다(4.2 — 통과할 때만 열린다). `visit_hold: {extend, timeout, release}`는 본문에 걸린 방문 상한의 답(연장 폭, 입력을 끄고 정상 종료, 시간 초과 시 그 종료)이다(4.2) |
 | `par` | `par: {branches: {a: T, b: T}, settle: all}` | 병렬 실행. `settle`은 `all`, `allSettled`, `race`, `any`, `quorum:K` |
 | `retry` | `retry: {do: T, max: N, every: SECONDS, until: EXPR, between: T}` | 재시도. `between`은 시도 사이에 실행하는 트리 |
 | `timeout` | `timeout: {do: T, seconds: N, else: T}` | 기한 초과 시 `else`로 감 |
@@ -4656,6 +4656,17 @@ slot 이름에 접미(`runs/s15@main`)와 디렉터리 한 층(`runs/<daemon>/s1
   `waiting_approval`(reason `visit_limit`)가 된다. 사람이
   `claunch cflow2 extend --visits [--by N | --stop]`(웹 `POST /api/cflow2/extend`,
   `kind: visits`)로 그 노드의 허용 방문 수를 늘리거나 그 인스턴스를 `fail`로 끝낸다.
+- 반복 본문의 방문 상한 정책(`loop.visit_hold`, claunch-fb1ej): 반복이
+  `visit_hold: {extend: [N...], timeout: 초, release: <bool 입력>}`를 선언하면 그
+  반복의 본문(`do`)에 걸린 방문 상한이 그 정책으로 답해진다. `extend`는 사람이 누를
+  연장 폭 목록(정수 1 이상, 1~6개)이다. `release`는 선언된 bool 시작 입력의 이름이고
+  (아니면 검사 오류 `visit-hold-release`), 답 「release」(`extend --visits --release`,
+  웹 본문 `release: true`)는 그 입력을 `false`로 쓰고 멈춘 본문을 실행하지 않은 채
+  `ok`로 끝낸다 — 그 입력을 읽는 `while`이 거짓이 되어 반복이 정상 종료된다.
+  `timeout`(초, `release` 필요)이 지나도록 답이 없으면 엔진이 그 release를 스스로
+  적용한다(저널 `selected` `option: release, by: timeout`). `flow_status`의
+  `visit_limits` 항목은 `visit_hold`(`extend`, `release`, `timeout`, `deadline`)를
+  싣는다. 선언하지 않은 노드의 방문 상한은 위의 +1/stop 그대로다.
 - 멈춤의 범위:
 
   | 대기 | 범위 |
