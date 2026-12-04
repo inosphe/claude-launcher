@@ -12,13 +12,12 @@ passes) are daemon settings the operator reads and writes at
   switched on, and a clock that started on stops writing after it is switched
   off. Both rest on one fact -- the task runs while the setting is off and
   every pass reads the setting again;
-* the Settings card exists in the web page and talks to that route.
+* the Settings card is run against stub nodes by tests/web/holduntilsetting_check.js.
 """
 
 from __future__ import annotations
 
 import asyncio
-import pathlib
 import time
 
 import pytest
@@ -34,7 +33,6 @@ from test_hold_until_clock import FakeBoards, board, run
 
 BEARER = {"Authorization": "Bearer sekrit"}
 ROUTE = "/api/hold-until-setting"
-APP_JS = pathlib.Path(hc.__file__).resolve().parents[1] / "web" / "static" / "app.js"
 
 
 def _with_client(body):
@@ -199,16 +197,3 @@ def test_the_loop_keeps_running_while_off_and_takes_the_interval_from_the_settin
     off_passes = run(scenario())
     assert off_passes >= 3 and all(p for p in passes[:off_passes])   # ran, and skipped
     assert any(p is None for p in passes[off_passes:])               # then really passed
-
-
-# --- the Settings card -------------------------------------------------------------
-
-
-def test_the_settings_card_talks_to_the_route_and_names_the_waiting_limit():
-    src = APP_JS.read_text(encoding="utf-8")
-    assert "/api/hold-until-setting" in src
-    for name in ("holdUntilSetting", "refreshHoldUntilSetting", "saveHoldUntilSetting",
-                 "holdUntilCard"):
-        assert name in src, name
-    # a changed interval starts after the sleep already under way: the card says so
-    assert "현재 대기" in src or "sleep already under way" in src

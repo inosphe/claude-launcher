@@ -53197,7 +53197,7 @@ function holdUntilCard() {
     "Releases a landing hold written as HOLD-UNTIL once its prerequisite issue closes as " +
     "merged: the daemon writes the CLEARED comment and notifies the session. Off, the clock " +
     "keeps running but writes nothing. A change applies without a restart: the switch on the " +
-    "next pass, the interval after the 현재 대기 (the sleep already under way) ends. " +
+    "next pass, the interval once the wait already under way ends. " +
     "Same as daemon.hold_until_clock and daemon.hold_until_interval."));
   if (st.error) card.appendChild(el("p", "error", st.error));
   if (!st.loaded) {
