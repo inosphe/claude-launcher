@@ -441,6 +441,10 @@ def test_a_nudge_wakes_the_session_at_its_cursor_and_is_the_users(tmp_path):
         assert (f"has {sent['unread_bytes']} unread bytes from offset "
                 f"{sent['last_read']}") in block
         assert "shell_read with no offset" in block
+        # It ends with how to ask the user to run a command there, and where
+        # the tools' guidance is (claunch-e9lb2).
+        assert block.endswith("\n".join(clipty.SUGGEST_HINT))
+        assert "shell_suggest(text=" in block and "rebrief(pack=\"mcp-shell\")" in block
         # A nudge is a message to the session; it does not move the cursor,
         # and it typed nothing into the shell (the probe reads through the
         # base implementation, which leaves the cursor alone).
@@ -658,6 +662,9 @@ def test_the_shell_pack_ships_on_demand():
     assert "mcp-shell" in prompt_packs.mcp_ids()
     assert prompt_packs.loadable_copy(None, "mcp-shell").body == pack.body
     assert len(pack.body) <= 3000
+    # The nudge's hint points here, so the pack carries the procedure it
+    # names (claunch-e9lb2).
+    assert "shell_suggest(text=" in pack.body and "shell_suggestions" in pack.body
 
 
 def test_suggestions_broadcast_to_attached_viewers(tmp_path):

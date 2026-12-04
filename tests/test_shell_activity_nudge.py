@@ -195,6 +195,7 @@ def test_the_registry_queues_a_block_at_the_sessions_terminal(tmp_path):
         block = manager.queued[0]()
         assert block.startswith("[claunch nudge] shell activity (1 input")
         assert "shell_read with no offset" in block
+        assert block.endswith("\n".join(clipty.SUGGEST_HINT))
         registry.drop("s1")
         assert registry.nudger("s1") is None
         await shell.shutdown()

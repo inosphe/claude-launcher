@@ -87,6 +87,20 @@ SUGGESTION_KEEP_DECIDED = 200
 #: that the block stays a line in the session's terminal.
 NUDGE_MAX_TEXT = 2000
 
+#: The lines every nudge ends with (claunch-e9lb2): what the session does when
+#: what it read in the shell calls for a command only the user may run. The
+#: nudge itself types nothing into the shell; the one route in is a proposal
+#: the user accepts, and the shell_* tools' guidance is the mcp-shell pack.
+SUGGEST_HINT = (
+    "If a command has to run in this shell (the user's privileges), ask the "
+    "user with shell_suggest(text=<the exact input>, why=<one sentence>): it "
+    "runs only when the user accepts it in the CLI pane. shell_suggestions "
+    "shows whether it was accepted; then shell_read reads its output. Do not "
+    "say it ran until that output shows it.",
+    "Guide: prompt pack 'mcp-shell' -- load it with rebrief(pack=\"mcp-shell\") "
+    "if your context does not hold it.",
+)
+
 
 def _now() -> str:
     """UTC seconds, the timestamp shape the daemon's records use."""
@@ -649,6 +663,7 @@ class SessionShell(ShellPty):
             f"Your session's shell has {unread} unread bytes from offset "
             f"{after}; shell_read with no offset reads from there."
         )
+        lines.extend(SUGGEST_HINT)
         return "\n".join(lines)
 
     def activity_nudge_text(self, counts: dict) -> str:
