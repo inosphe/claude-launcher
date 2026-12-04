@@ -9518,6 +9518,9 @@ body.embed #main { width: 100%; }
   #notices { top: calc(var(--notices-top, 8px) + var(--notices-shift, 0px)); right: 8px; left: 8px; width: auto; }
   /* The header spans the same width the phone's strip does. */
   #notice-head { top: var(--notices-top, 8px); right: 8px; left: 8px; width: auto; }
+  /* Collapsed it is one button, not the strip's width: freeing `left` lets
+     the header shrink to its content against the right edge. */
+  #notice-head.collapsed { left: auto; }
 }
 /* The phone's strip is one card high (claunch-0a5nk.1.1): four cards at
    390px used to cover the whole screen. The newest card is drawn whole and

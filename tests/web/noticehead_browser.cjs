@@ -180,6 +180,37 @@ const ask = (id) => ({
     assert.equal(c.cards, 5, `all cards are there: ${JSON.stringify(c)}`);
     assert.equal(c.count, "5");
     assert.equal(c.stored, "0");
+    // A phone is where this is for: the mobile rule stretches the header to
+    // the screen's width, and the collapsed one must still be one cell, kept
+    // on screen after a drag.
+    await page.setViewportSize({ width: 390, height: 800 });
+    await settle();
+    await page.locator("#notice-head-collapse").click();
+    await settle();
+    const phoneBox = () => page.evaluate(() => {
+      const r = document.getElementById("notice-head").getBoundingClientRect();
+      return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top),
+        width: Math.round(r.width), vw: window.innerWidth };
+    });
+    let pb = await phoneBox();
+    assert.ok(pb.width < 100, `at 390px the collapsed header is one cell: ${JSON.stringify(pb)}`);
+    assert.ok(pb.right <= pb.vw && pb.left >= 0, `and inside the screen: ${JSON.stringify(pb)}`);
+    await page.mouse.move(pb.left + 10, pb.top + 8);
+    await page.mouse.down();
+    await page.mouse.move(pb.left + 10 - 120, pb.top + 8 + 40, { steps: 8 });
+    await page.mouse.up();
+    await settle();
+    pb = await phoneBox();
+    assert.ok(pb.width < 100 && pb.left >= 0 && pb.right <= pb.vw,
+      `a dragged collapsed header stays one cell on screen: ${JSON.stringify(pb)}`);
+    await page.evaluate(() => { localStorage.removeItem("claunch.noticeDrag"); });
+    await page.locator("#notice-head-collapse").click();
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.reload();
+    await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
+    await page.evaluate(() => { window.runGateFeed = () => {}; });
+    await page.evaluate((recs) => applyRunGate(recs, []), ["ask-1", "ask-2", "ask-3", "ask-4"].map(ask));
+    await settle();
     await page.evaluate((recs) => applyRunGate(recs, []), ["ask-1", "ask-2", "ask-3", "ask-4"].map(ask));
     await settle();
     const ages = await page.evaluate(() => [...document.querySelectorAll("#notices > .notice")]
