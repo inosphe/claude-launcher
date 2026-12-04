@@ -5697,6 +5697,9 @@ mark.beads-hit { background: #d29922; color: #0d1117; border-radius: 2px; paddin
    paragraph, the workspace row, the filter row, then the content, 12px apart. */
 .beads-page-tabs { margin-bottom: 12px; }
 .beads-intro { margin: 0 0 12px; }
+.beads-held-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.beads-held-table th, .beads-held-table td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--border, #3333); vertical-align: top; }
+.beads-held-flag { font-weight: 600; }
 .seq-tabs.beads-workspace-tabs { overflow-x: auto; flex-wrap: nowrap; margin-top: 0; margin-bottom: 12px; }
 .beads-workspace-tabs .seq-tab { flex-shrink: 0; }
 /* A filter row is itself a `.seq-tabs`; the groups nested in it (priority,

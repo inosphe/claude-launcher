@@ -65,6 +65,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import quote
 
+from .. import hold_until
+
 #: Nothing remains.
 SETTLED = 0
 #: Only items another live session (or the daemon) moves remain.
@@ -93,7 +95,7 @@ _PR_URL = re.compile(r"https?://\S+?/pull/(\d+)")
 _PR_NUM = re.compile(r"#(\d+)\b")
 _BATCH_OF = re.compile(r"\(batch of ([A-Za-z0-9._-]+)\)")
 _SELF_IMPROVE = re.compile(r"^SELF-IMPROVE REGISTERED @ [^:]*:\s*(.+)$", re.S)
-_HOLD_LIFTED = ("HOLD RELEASED", "UNHOLD", "HOLD LIFTED")
+_HOLD_LIFTED = hold_until.LIFTED
 
 
 class Item:
@@ -139,9 +141,16 @@ def _by(c: Dict[str, Any]) -> str:
     return str(c.get("author") or "")
 
 
+def _until_holds(comments: List[Dict[str, Any]]) -> List[hold_until.Hold]:
+    """The ``HOLD-UNTIL`` markers no ``CLEARED: hold @ <tip>`` has released
+    (claunch-wq4z6). ``startswith("HOLD:")`` does not match them, so the two
+    hold readers below add them explicitly."""
+    return [h for h in hold_until.unresolved(comments) if h.kind == hold_until.UNTIL]
+
+
 def leader_hold(comments: List[Dict[str, Any]], me: str) -> bool:
-    """A ``HOLD:`` written by someone other than this session, not lifted
-    by a later comment."""
+    """A ``HOLD:`` or an unreleased ``HOLD-UNTIL`` written by someone other
+    than this session, not lifted by a later comment."""
     held = False
     for c in comments:
         t = _text(c)
@@ -149,11 +158,13 @@ def leader_hold(comments: List[Dict[str, Any]], me: str) -> bool:
             held = True
         elif held and t.upper().startswith(_HOLD_LIFTED):
             held = False
-    return held
+    return held or any(h.author and h.author != me for h in _until_holds(comments))
 
 
 def own_hold(comments: List[Dict[str, Any]], me: str) -> bool:
-    return any(_text(c).startswith("HOLD:") and _by(c) == me for c in comments)
+    """This session's own ``HOLD:``, or its own unreleased ``HOLD-UNTIL``."""
+    return (any(_text(c).startswith("HOLD:") and _by(c) == me for c in comments)
+            or any(h.author == me for h in _until_holds(comments)))
 
 
 def _has(comments: List[Dict[str, Any]], prefix: str, me: Optional[str] = None) -> bool:

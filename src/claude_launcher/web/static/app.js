@@ -33518,7 +33518,8 @@ function mobileTitle() {
     case "settings": return "settings";
     case "workspaces": return "workspaces";
     case "beads": return beadsSection === "reports" ? "reports"
-      : beadsSection === "queues" ? "queues" : "beads";
+      : beadsSection === "queues" ? "queues"
+      : beadsSection === "held" ? "held" : "beads";
     case "worktrees": return "worktrees";
     case "artifacts": return "artifacts";
     case "commit": return "commit";
@@ -36103,7 +36104,7 @@ function parseHash(h) {
   // #/beads is the board; #/beads/reports its reports reading; and
   // #/beads/<id> the board with one issue opened. Keep #/reports as a
   // bookmark-compatible spelling of the merged page's Reports tab.
-  if (parts[0] === "beads") return parts[1] === "reports" || parts[1] === "queues"
+  if (parts[0] === "beads") return parts[1] === "reports" || parts[1] === "queues" || parts[1] === "held"
     ? { page: "beads", section: parts[1] }
     : { page: "beads", id: parts[1] || "" };
   if (parts[0] === "reports") return { page: "beads", section: "reports" };
@@ -39848,6 +39849,8 @@ let beadsNew = {
 let beadsSection = "board"; // board | queues | reports
 let beadsQueues = null;    // the last /api/beads/queues payload
 let beadsQueuesError = "";
+let beadsHeld = null;      // the last /api/beads/held-landings payload
+let beadsHeldError = "";
 let beadsDragging = "";    // the issue id a Queues card drag is carrying
 /* The board searched — the box in the filter bar. While a query stands,
    the lanes give way to its ranked rows; Esc or the clear button brings
@@ -39889,7 +39892,8 @@ function openBeads(id, section) {
   const keepBoard = beadsOpen && beadsSection === "board" && beadsCache
     && beadsLoadedWorkspace === beadsWorkspace;
   beadsSection = section === "reports" ? "reports"
-    : section === "queues" ? "queues" : "board";
+    : section === "queues" ? "queues"
+    : section === "held" ? "held" : "board";
   const focus = id || "";
   if (focus !== beadsFocus) {
     beadsDetail = (focus && beadsDetailKept.get(beadsDetailKey(beadsRootOf(focus), focus))) || null;
@@ -39915,6 +39919,7 @@ function openBeads(id, section) {
     // The Queues tab reads its own endpoint; without this first read it sat
     // on "loading…" until the 15 s poll came round.
     if (beadsSection === "queues") refreshQueues();
+    if (beadsSection === "held") refreshHeldLandings();
     if (!beadsTimer) beadsTimer = setInterval(visiblePoll(refreshBeads, () => beadsTimer), 15000);
   }
 }
@@ -39927,6 +39932,7 @@ function stopBeadsPoll() {
 async function refreshBeads() {
   if (!beadsOpen) return;
   if (beadsSection === "queues") { await refreshQueues(); return; }
+  if (beadsSection === "held") { await refreshHeldLandings(); return; }
   // The poll re-reads the page the reader is on, and only that one.
   await loadBeadsPage({ page: beadsPage });
 }
@@ -41756,6 +41762,7 @@ function beadsRenderParts() {
     beadsWorkspace, beadsMore, beadsLoading, { ...beadsLanePages },
     { ...beadsNew, draft: beadsNew.draft && { ...beadsNew.draft } }, beadsRelated,
     { ...beadsSearch }, beadsSearchFocus, beadsQueues, beadsQueuesError,
+    beadsHeld, beadsHeldError,
     [...beadsQSpentOpen].sort(), [...beadsQPoolOpen].sort(), [...beadsQCellOpen].sort(),
     reportsCache, reportsError, reportsState, reportsSession, reportsIssue, reportsOldest,
     ragConfigured,
@@ -41777,6 +41784,10 @@ function renderBeadsInto(view) {
   }
   if (beadsSection === "queues") {
     renderQueues(view);
+    return;
+  }
+  if (beadsSection === "held") {
+    renderHeldLandings(view);
     return;
   }
   view.appendChild(el("p", "wf-note beads-intro",
@@ -41845,6 +41856,7 @@ function beadsPageTabs() {
   for (const [section, label, href] of [
     ["board", "Board", "#/beads"],
     ["queues", "Queues", "#/beads/queues"],
+    ["held", "보류된 착지", "#/beads/held"],
     ["reports", "Reports", "#/beads/reports"],
   ]) {
     const tab = el("a", "seq-tab" + (beadsSection === section ? " on" : ""), label);
@@ -41925,6 +41937,100 @@ async function refreshQueues() {
     }
   } catch { return; }   // auth overlay is up, or the daemon is away
   if (beadsOpen && beadsSection === "queues") renderBeads();
+}
+
+/* 「보류된 착지」: the landing holds nothing has lifted yet (claunch-wq4z6),
+   on every board the daemon watches. The daemon's hold-until clock builds the
+   rows; this only draws them. A row whose prerequisite already merged but
+   whose release is not written is the one to look at first. */
+const HELD_STATE = {
+  waiting: "선행 대기 중",
+  releasable: "선행이 merged — 해제 대기",
+  released: "방금 해제됨",
+  unmerged: "선행이 merged 없이 닫힘",
+  missing: "선행을 이 보드에서 찾지 못함",
+  plain: "HOLD: (자동 해제 없음)",
+};
+
+async function refreshHeldLandings() {
+  try {
+    const resp = await api("/api/beads/held-landings");
+    if (resp.status === 404) {
+      beadsHeldError = "이 데몬에는 보류된 착지 목록이 없다 — 'claunch daemon restart' 뒤에 나타난다";
+    } else {
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) beadsHeldError = data.error || `HTTP ${resp.status}`;
+      else { beadsHeld = data; beadsHeldError = ""; }
+    }
+  } catch { return; }   // auth overlay is up, or the daemon is away
+  if (beadsOpen && beadsSection === "held") renderBeads();
+}
+
+function heldLandingRow(r) {
+  const flagged = r.state === "releasable" || r.state === "unmerged" || r.state === "missing";
+  const tr = el("tr", "beads-held-row" + (flagged ? " beads-held-flag" : ""));
+  tr.dataset.state = r.state;
+  const issue = el("a", "mono", r.issue || "?");
+  issue.href = "#/beads/" + encodeURIComponent(r.issue || "");
+  issue.title = r.title || "";
+  const cells = [
+    issue,
+    r.assignee || "—",
+    r.tip ? el("span", "mono", String(r.tip).slice(0, 12)) : "—",
+    r.prereq ? `${r.prereq} (${r.prereq_status || "?"})` : "—",
+    HELD_STATE[r.state] || r.state || "?",
+    r.held_at ? String(r.held_at).replace("T", " ").replace("Z", "") : "—",
+    r.board ? String(r.board).split("/").pop() : "—",
+  ];
+  for (const c of cells) {
+    const td = el("td");
+    if (typeof c === "string") td.textContent = c; else td.appendChild(c);
+    tr.appendChild(td);
+  }
+  if (r.no_dep) {
+    const note = el("span", "wf-note", " · dep 없음");
+    note.title = "이 HOLD-UNTIL의 이슈에는 선행 이슈의 blocks 의존이 없다";
+    tr.children[3].appendChild(note);
+  }
+  if (r.reason) tr.title = r.reason;
+  return tr;
+}
+
+function renderHeldLandings(view) {
+  view.appendChild(el("p", "wf-note beads-intro",
+    "아직 풀리지 않은 착지 순서 보류다. `HOLD-UNTIL: <이슈> merged @ <tip>` 보류는 선행 이슈가 " +
+    "merged로 닫히면 데몬이 `CLEARED` 코멘트를 쓰고 보류를 건 세션에 알린다. `HOLD:` 보류는 " +
+    "자동으로 풀리지 않는다. 데몬이 아는 모든 보드를 보여 주며, 강조된 줄(선행이 이미 닫혔는데 " +
+    "해제가 없는 것)을 먼저 본다."));
+  if (beadsHeldError) view.appendChild(el("p", "wf-warning", beadsHeldError));
+  if (!beadsHeld) {
+    if (!beadsHeldError) view.appendChild(el("p", "wf-note", "loading…"));
+    return;
+  }
+  if (beadsHeld.available === false) {
+    view.appendChild(el("p", "wf-note", "이 데몬에서 hold-until 시계가 꺼져 있다."));
+    return;
+  }
+  const rows = beadsHeld.rows || [];
+  if (beadsHeld.unread) {
+    view.appendChild(el("p", "wf-note",
+      `데몬이 재기동 뒤 아직 읽지 못한 이슈 ${beadsHeld.unread}건 — 다음 주기마다 이어서 읽는다.`));
+  }
+  if (!rows.length) {
+    view.appendChild(el("p", "wf-note", "보류된 착지가 없다."));
+    return;
+  }
+  const table = el("table", "beads-held-table");
+  const head = el("tr");
+  for (const h of ["이슈", "담당자", "브랜치 tip", "선행 이슈", "상태", "보류 시각", "보드"]) {
+    head.appendChild(el("th", null, h));
+  }
+  table.appendChild(head);
+  const order = { releasable: 0, unmerged: 1, missing: 2, waiting: 3, plain: 4, released: 5 };
+  for (const r of [...rows].sort((a, b) => (order[a.state] ?? 9) - (order[b.state] ?? 9))) {
+    table.appendChild(heldLandingRow(r));
+  }
+  view.appendChild(table);
 }
 
 function renderQueues(view) {

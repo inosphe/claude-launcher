@@ -2376,6 +2376,9 @@ def build_app(
     # in registration order and "candidates" is a perfectly good issue id as
     # far as that pattern is concerned.
     r.add_get("/api/beads/candidates", h_beads_candidates)
+    # Landing holds nothing has released yet (claunch-wq4z6): the Beads page's
+    # "보류된 착지" list, read from the hold-until clock.
+    r.add_get("/api/beads/held-landings", h_beads_held_landings)
     # Before "/api/beads/{id}": a literal segment registered after the
     # pattern would be read as an issue called "queues".
     r.add_get("/api/beads/queues", h_beads_queues)
@@ -26226,6 +26229,27 @@ async def h_beads_assign(request: web.Request) -> web.Response:
     except BeadsError as exc:
         return json_error(404 if beads_mod.not_found(exc) else 500, str(exc))
     return json_response({"root": str(root), **moved})
+
+
+async def h_beads_held_landings(request: web.Request) -> web.Response:
+    """The landing holds (``HOLD-UNTIL`` and plain ``HOLD:``) that no release
+    has lifted, on every board the daemon watches (claunch-wq4z6).
+
+    Read from the hold-until clock's last pass, not from the boards: the
+    clock already reads each board once per pass, and a request that read
+    comments itself would repeat that cost on every poll. ``unread`` counts
+    the issues the clock has not read yet since the daemon started (it reads
+    a bounded number per pass); ``at`` is when the last pass ran. A row's
+    ``state`` is ``waiting`` (prerequisite open), ``releasable`` (prerequisite
+    merged, the release is not written yet -- shown highlighted),
+    ``unmerged`` (prerequisite closed without a merge), ``missing``
+    (prerequisite not on this board) or ``plain`` (a ``HOLD:`` nothing
+    releases automatically); ``no_dep`` marks a ``HOLD-UNTIL`` whose issue
+    has no dependency recorded."""
+    clock = request.app.get("hold_until_clock")
+    if clock is None:
+        return json_response({"rows": [], "unread": 0, "at": None, "available": False})
+    return json_response({**clock.snapshot(), "available": True})
 
 
 async def h_beads_candidates(request: web.Request) -> web.Response:

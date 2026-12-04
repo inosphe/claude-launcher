@@ -66,7 +66,7 @@ CLAUDE.md는 이 파일에서 `tools/sync_claude_md.py`가 생성하는 사본�
   intake에 있는 「beads(br) 규칙 — 공통」 절)이 말한다. 여기에 다시 적지 않는다 —
   두 자리에 적으면 갈린다.
 - 데몬도 보드를 쓴다(`src/claude_launcher/daemon/beads.py`) — 에이전트가 자리에
-  없는 세 순간만. (1) 생성: task를 가진 세션(new-session, 웹 폼, spawn)에 이슈를
+  없는 네 순간만. (1) 생성: task를 가진 세션(new-session, 웹 폼, spawn)에 이슈를
   만들어 assignee로 배정하고 오프닝에 `issue: <id>`를 실어 준다. 요청이 기존
   이슈를 말하면(`--issue`/`issue` 필드/task의 `issue: <id>`, 위저드·웹 폼의
   Board 라디오) 새로 만들지 않고 `beads.adoption`이 소유권을 판정한다 — 비었거나
@@ -112,8 +112,23 @@ CLAUDE.md는 이 파일에서 `tools/sync_claude_md.py`가 생성하는 사본�
   돌아가고, 데몬이 만들었는데 손도 안 댄 자리표시 이슈는 닫힌다. hold·pause·
   실패(failed)로 끝난 프로세스는 예외다 — 이슈는 in_progress로 남고, 그
   기록이 kill·archive·remove로 종료될 때 같은 정리가 돈다(claunch-ijot0).
-  데몬 재기동은 exit가 아니라서 아무것도 쓸지 않는다. 설정 키는 `daemon.beads_auto_issue` /
-  `beads_winddown` / `beads_winddown_grace`(store.DAEMON_DEFAULTS). 웹 UI의
+  데몬 재기동은 exit가 아니라서 아무것도 쓸지 않는다. (4) 보류 해제: 시계
+  (`daemon/hold_until_clock.py`, 60초)가 모든 보드에서 `HOLD-UNTIL: <이슈>
+  merged @ <tip> — <이유>` 마커를 읽고, 선행 이슈가 `merged <hash>`로 닫혔으면
+  작성 주체 `claunch-daemon`으로 `CLEARED: hold @ <tip> — ...`를 한 번 쓴 뒤
+  마커를 건 세션에(살아 있지 않으면 상위, 그것도 없으면 사용자 스레드의 알림
+  카드) 알린다. 병합 없이 닫히면 해제하지 않고 `PREREQ CLOSED UNMERGED @ <tip>`
+  코멘트와 알림만 남긴다. 일반 `HOLD:`는 해제하지 않고, 담당자 세션을 깨우거나
+  새 회차를 시작하지도 않는다. 알린 해제는 `<데몬 디렉터리>/hold-until-notified.jsonl`에
+  기록되어 재시작 뒤에도 알림이 두 번 가지 않고, 코멘트만 쓰이고 알림이
+  빠진 해제는 알림만 다시 보낸다. 해제 판독의 정본은
+  `src/claude_launcher/hold_until.py`이고 settle-ready 게이트가 같은 함수를
+  쓴다. 웹 Beads의 「보류된 착지」 탭(`GET /api/beads/held-landings`)이 해제되지
+  않은 보류와 상태(대기·해제 가능·미병합·알림 미전송)를 보여 준다. 한계: 코멘트의
+  `author`는 `--actor`로 지정할 수 있어 그 필드를 위조하면 데몬 해제로 읽힌다.
+  설정 키는 `daemon.hold_until_clock` / `hold_until_interval`, 앞의 세 순간은
+  `daemon.beads_auto_issue` / `beads_winddown` / `beads_winddown_grace`
+  (store.DAEMON_DEFAULTS). 웹 UI의
   Beads 탭과 세션 레일의 Beads 블록이 이 매치(링크·assignee·created_by·task의
   `issue:` 참조)를 그대로 보여 준다.
 
