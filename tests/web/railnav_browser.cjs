@@ -15,7 +15,7 @@
         reload through localStorage, and unpinning folds it again;
      6. on a phone width the whole nav shows, as before, without the pin;
      7. on a touch screen wider than a phone the nav folds to one row, the
-        pin opens it, and the layout is as tall as --app-h. */
+        pin opens it, and the layout is as tall as the window, also when pinch-zoomed. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -202,8 +202,9 @@ async function settle(page) {
 
     // 7. a touch screen wider than a phone (an iPad): no hover, so nothing
     //    opens the nav by itself. It folds to one row like the desktop's, the
-    //    pin opens it, and the layout is as tall as the visible viewport
-    //    (--app-h), not the 100vh that runs under Safari's toolbar.
+    //    pin opens it, and the layout is as tall as the dynamic viewport
+    //    (100dvh), not the 100vh that runs under Safari's toolbar, and it
+    //    keeps that height when the page is pinch-zoomed.
     const touch = await browser.newContext({
       viewport: { width: 1024, height: 700 }, hasTouch: true, isMobile: true });
     const tp = await touch.newPage();
@@ -220,9 +221,17 @@ async function settle(page) {
     const topen = await tp.evaluate(measure);
     assert.ok(topen.dockHeight > tfold.dockHeight * 2, `touch: the pin opens every row: ${topen.dockHeight}`);
     assert.ok(topen.dockBottom <= topen.innerHeight + 1, "touch: the pinned dock stays in the window");
-    await tp.evaluate(() => document.documentElement.style.setProperty("--app-h", "600px"));
-    const layoutH = await tp.evaluate(() => document.getElementById("layout").getBoundingClientRect().height);
-    assert.equal(Math.round(layoutH), 600, `the layout follows --app-h: ${layoutH}`);
+    const layoutH = () => tp.evaluate(() => ({
+      layout: document.getElementById("layout").getBoundingClientRect().height,
+      inner: window.innerHeight }));
+    const plain = await layoutH();
+    assert.ok(Math.abs(plain.layout - plain.inner) <= 1, `the layout fills the window: ${JSON.stringify(plain)}`);
+    // a pinch zoom halves visualViewport.height but not the layout viewport
+    const cdp = await touch.newCDPSession(tp);
+    await cdp.send("Emulation.setPageScaleFactor", { pageScaleFactor: 2 });
+    await settle(tp);
+    const zoomed = await layoutH();
+    assert.ok(Math.abs(zoomed.layout - zoomed.inner) <= 1, `zoomed x2 the layout still fills the window: ${JSON.stringify(zoomed)}`);
     await touch.close();
 
     assert.deepEqual(errors, []);

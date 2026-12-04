@@ -64,11 +64,13 @@ option:disabled { color: #6b7280; }
   --issue-closed: #8b949e;  --issue-closed-bg: #21262d;
 }
 
-/* --app-h is the visible viewport (app.js, syncViewportHeight). On iOS Safari
-   100vh is the height with the address bar and toolbar retracted, so a
-   layout sized to it runs under them and the bottom of the rail and the
-   pages cannot be scrolled into view. */
-#layout { display: flex; height: 100vh; height: var(--app-h, 100dvh); position: relative; }
+/* On iOS Safari 100vh is the height with the address bar and toolbar
+   retracted, so a layout sized to it runs under them and the bottom of the
+   rail and the pages cannot be scrolled into view. 100dvh follows the
+   visible viewport and, unlike --app-h (visualViewport.height, divided by the
+   pinch-zoom scale), does not shrink when the page is zoomed. The phone
+   block below keeps --app-h for the on-screen keyboard. */
+#layout { display: flex; height: 100vh; height: 100dvh; position: relative; }
 
 /* The width is a preference, not a constant: the drag bar beside it writes
    --rail-w (remembered by the browser), 260px until someone moves it.
