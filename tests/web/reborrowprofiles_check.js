@@ -101,8 +101,12 @@ const PROFILES = {
 };
 
 const posted = [];
+const reads = [];
+let holdProfiles = null;   // a gate: /api/profiles answers when it opens
 const api = async (url, init) => {
+  reads.push({ url, urgent: !!(init && init.urgent && init.noBatch) });
   if (url.startsWith("/api/profiles")) {
+    if (holdProfiles) await holdProfiles;
     return { ok: true, status: 200, json: async () => PROFILES };
   }
   if (url.endsWith("/reborrow")) {
@@ -371,6 +375,31 @@ async function main() {
     check("and the body carries no model and no profile",
       !("model" in oldBody) && !("profile" in oldBody), oldBody);
     PROFILES.profile_details = saved;
+  }
+
+  /* --- the form's opening reads (claunch-az31y.2.1) ------------------- */
+  {
+    ctx.drop();
+    reads.length = 0;
+    let open = null;
+    holdProfiles = new Promise((resolve) => { open = resolve; });
+    const form = ctx.render(CLAUDE_SESSION);
+    await settle();
+    const sels = tags(form, "select");
+    check("the model row is drawn before /api/profiles answers",
+      sels[1].options.some((o) => o.value === "opus"), sels[1].options.map((o) => o.value));
+    const urgentOf = (prefix) => reads.filter((r) => r.url.startsWith(prefix)).map((r) => r.urgent);
+    check("/api/profiles is read outside the batch", urgentOf("/api/profiles").join() === "true",
+      urgentOf("/api/profiles"));
+    check("/api/borrow-options is read outside the batch", urgentOf("/api/borrow-options").join() === "true",
+      urgentOf("/api/borrow-options"));
+    // A model picked while the read is out survives the redraw it brings.
+    sels[1].value = "opus";
+    await sels[1].fire("change");
+    open();
+    holdProfiles = null;
+    await settle();
+    check("a model picked meanwhile is kept", sels[1].value === "opus", sels[1].value);
   }
 
   console.log("reborrowprofiles_check: " + (failures ? `${failures} failing` : "ok"));

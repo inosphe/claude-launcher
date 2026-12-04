@@ -212,6 +212,7 @@ new Function(
    slice("renderNewPiRuntime"),
    slice("fillSpawnSelect"), slice("profileBorrowCapability"),
    slice("spawnUnlocked"), slice("refreshSpawnPolicy"),
+   "let openingReadDepth = 0;", slice("openingReads"),
    slice("spawnWorkspaceName"), slice("refreshParentChoices"),
    slice("spawnParent"), slice("syncSpawnMode"),
    slice("syncSpawnProfileRow"), slice("pickProjectWhenEmpty"),

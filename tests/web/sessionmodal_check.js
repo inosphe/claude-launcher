@@ -287,7 +287,7 @@ const calls = [];
 /* The bag the sliced module closed over. Mutated in place rather than
    rebuilt, so a check can change what the functions see. */
 const state = {
-  meshCache: [], workflowsCache: [], calls, recall: {},
+  meshCache: [], workflowsCache: [], calls, recall: {}, urgent: [],
   parent: () => parentNow,
   candidate: (m) => !!m && m.live !== false,
   workspaces: [{ name: "launcher", path: "F:/works/claude-launcher" }],
@@ -328,12 +328,12 @@ function applySpawnModelRecall() { state.calls.push("model-recall"); }
 function syncNewWorktree() { state.calls.push("worktree-sync"); }
 function syncSpawnMode() { state.calls.push("spawn-mode"); }
 function refreshSpawnPolicy() { state.calls.push("policy"); }
-function refreshNewWorktree() { state.calls.push("worktree"); }
-function refreshWorkflowChoices() { state.calls.push("workflows"); }
-function refreshWorkspaces() { state.calls.push("workspaces"); }
-function refreshProjects() { state.calls.push("projects"); }
+function refreshNewWorktree() { state.calls.push("worktree"); if (openingReadDepth > 0) state.urgent.push("worktree"); }
+function refreshWorkflowChoices() { state.calls.push("workflows"); if (openingReadDepth > 0) state.urgent.push("workflows"); }
+function refreshWorkspaces() { state.calls.push("workspaces"); if (openingReadDepth > 0) state.urgent.push("workspaces"); }
+function refreshProjects() { state.calls.push("projects"); if (openingReadDepth > 0) state.urgent.push("projects"); }
 function refreshResumeChoices() { state.calls.push("resume"); }
-function refreshRoles(mesh) { state.calls.push("roles:" + mesh); }
+function refreshRoles(mesh) { state.calls.push("roles:" + mesh); if (openingReadDepth > 0) state.urgent.push("roles"); }
 function refreshIssueChoices() { state.calls.push("issues"); }
 function beadsMode() { return "new"; }
 function refreshParentChoices() { state.calls.push("parents"); }
@@ -355,10 +355,11 @@ function Option(label, value) {
 }
 // The usage readout both openers drive (claunch-yx2bd) has its own harness
 // (formusage_check.js); here it only has to exist.
-function renderNewUsage() { state.calls.push("usage"); }
+function renderNewUsage() { state.calls.push("usage"); if (openingReadDepth > 0) state.urgent.push("usage"); }
 ` + slice("clampSpawnSize") + slice("spawnSizeRecall") + slice("spawnSizeApply")
   + slice("spawnSizeRemember")
   + slice("readParentMeshes")
+  + "let openingReadDepth = 0;\n" + slice("openingReads")
   + slice("ensureOption") + slice("holdOpenerProfile") + slice("applySessionModalSeed")
   + slice("applySessionModalRecall") + slice("sessionMeshNow")
   + slice("renderSessionConnect") + slice("refreshSessionConnect")
@@ -747,6 +748,21 @@ async function main() {
   ctx.connectFields(form, hidden);
   check("a tick standing on a folded row is not an answer", hidden.connect,
         undefined);
+
+  // claunch-az31y.2.1: the reads each opener starts are its opening reads
+  // (openingReads), so each goes out at once on its own, outside the batch.
+  if (ctx.modal()) ctx.close();
+  state.urgent.length = 0;
+  await ctx.open({ tab: "new" });
+  check("the box's option reads are opening reads",
+        ["worktree", "workspaces", "projects", "workflows", "roles", "usage"]
+          .every((n) => state.urgent.includes(n)) || state.urgent, true);
+  ctx.close();
+  state.urgent.length = 0;
+  await ctx.page();
+  check("the page's option reads are opening reads",
+        ["workspaces", "projects", "workflows", "usage"].every((n) => state.urgent.includes(n))
+          || state.urgent, true);
 
   console.log("sessionmodal_check: " + (failures ? `${failures} failing` : "ok"));
   process.exitCode = failures ? 1 : 0;

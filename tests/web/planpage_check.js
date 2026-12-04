@@ -131,7 +131,7 @@ async function settle() { for (let i = 0; i < 10; i++) await new Promise(resolve
 
 (async () => {
   ctx.PlanPage.open({request}); await settle();
-  assert.deepStrictEqual(calls, ['/api/plan/overview', '/api/plan/joint?steps=1']);
+  assert.deepStrictEqual(calls, ['/api/plan/overview', '/api/plan/joint?steps=1&live=1']);
   const liOf = (session) => all(host).find(n => n.tag === 'li' && n.className === 'ptree-node ptree-session'
     && all(n.children[0]).some(c => c.className === 'plan-page-session' && c.textContent === session));
   const byTitle = (title) => all(host).find(n => n.tag === 'li' && n.children[0] && n.children[0].children
@@ -281,9 +281,9 @@ async function settle() { for (let i = 0; i < 10; i++) await new Promise(resolve
   assert(text().includes('other: agg'));
 
   // back to the tree: the joint trees are read again
-  const before = calls.filter(c => c === '/api/plan/joint?steps=1').length;
+  const before = calls.filter(c => c === '/api/plan/joint?steps=1&live=1').length;
   buttons('트리')[0].onclick(); await settle();
-  assert.strictEqual(calls.filter(c => c === '/api/plan/joint?steps=1').length, before + 1);
+  assert.strictEqual(calls.filter(c => c === '/api/plan/joint?steps=1&live=1').length, before + 1);
   assert.deepStrictEqual(rows(), ['s1', 's2', 's3']);
 
   // a session with a plan that no spawn or issue joins to another: its own
@@ -299,6 +299,7 @@ async function settle() { for (let i = 0; i < 10; i++) await new Promise(resolve
   // ended sessions too
   buttons('끝난 세션 포함')[0].onclick(); await settle();
   assert(calls.includes('/api/plan/overview?all=1'));
+  assert(calls.includes('/api/plan/joint?steps=1'), 'with ended sessions every tree is asked for');
 
   // The 10 s poll does not take the focus (claunch-nerp0.1). A field inside
   // the aggregation pane: the poll draws nothing while it is focused, and the
@@ -451,6 +452,44 @@ async function settle() { for (let i = 0; i < 10; i++) await new Promise(resolve
   assert(br2 > 0, 'the rejected reason\'s own line break survives');
   assert.strictEqual(rejected2[0].children[br2 + 1].textContent, 'and no rollback',
                      'the line after the break came out as its own text');
+
+  /* claunch-az31y.2.1: the open's first reads go out on their own
+     (noBatch), the overview draws before the tree's steps arrive (a stage
+     list under 트리 불러오는 중…, not a tree of no joins), the tree draws
+     when they come, and the 10 s poll is batched again. */
+  const host3 = new Element('div', doc);
+  const doc3 = {createElement: tag => new Element(tag, doc3), getElementById: id => (id === 'plan-view' ? host3 : null),
+                activeElement: null};
+  host3.doc = doc3;
+  const timers3 = [];
+  const sent3 = [];
+  let releaseJoint = null;
+  async function request3(raw, method, body, opts) {
+    sent3.push([raw, opts ? !!opts.noBatch : false]);
+    const url = new URL(raw, 'http://test');
+    if (url.pathname === '/api/plan/overview') return OVERVIEW;
+    if (url.pathname === '/api/plan/joint') return new Promise(resolve => { releaseJoint = () => resolve(JOINT); });
+    throw new Error('unexpected ' + raw);
+  }
+  const ctx3 = vm.createContext({
+    document: doc3, api: async () => { throw new Error('the page must use the injected request'); },
+    URL, console, JSON, Object, Promise, Set,
+    makePlanPane: () => ({open() {}, stop() {}}),
+    setTimeout: (fn) => { timers3.push(fn); return timers3.length; }, clearTimeout: () => {},
+  });
+  vm.runInContext(fs.readFileSync(path.join(STATIC, 'plan-page.js'), 'utf8'), ctx3);
+  ctx3.PlanPage.open({request: request3}); await settle();
+  assert.deepStrictEqual(sent3, [['/api/plan/overview', true], ['/api/plan/joint?steps=1&live=1', true]]);
+  const text3 = () => all(host3).map(n => n.textContent).join('\n');
+  assert(text3().includes('트리 불러오는 중…'), 'the overview drew before the tree came: ' + text3());
+  assert(text3().includes('Child') && !text3().includes('계획 없는 세션'), text3());
+  releaseJoint(); await settle();
+  assert(!text3().includes('트리 불러오는 중…') && text3().includes('storage'), 'the tree drew when it came');
+  sent3.length = 0;
+  timers3.splice(0).forEach(fn => fn()); await settle();
+  assert.deepStrictEqual(sent3.map(([, urgent]) => urgent), [false, false], 'the poll is batched');
+  releaseJoint(); await settle();
+  ctx3.PlanPage.stop();
 
   ctx.PlanPage.stop();
   console.log('ok');

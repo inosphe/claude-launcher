@@ -71,6 +71,9 @@ class FakeManager:
     def message_restore_pending(self, name):
         return name in self.restoring
 
+    def list(self):
+        return list(self.sessions.values())
+
     def get(self, name):
         if name not in self.sessions:
             raise KeyError(name)

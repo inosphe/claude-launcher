@@ -712,13 +712,18 @@ async function flushPrefersSocketThenFallsBack() {
       slice("batchable"),
       slice("batchQueue"),
       slice("batchFlush"),
+    maybeSlice("flushReads"),
+    maybeSlice("urgentReadable"),
+    maybeSlice("urgentRead"),
+    "let openingReadDepth = 0;",
+    maybeSlice("openingReads") || "function openingReads(fn) { return fn(); }",
       "const BATCH_MAX = 24;",
       "const BATCH_WINDOW_MS = 0;",
       "const HTTP_BUDGET = 2;",
       "let httpInFlight = 0;",
       "const httpWaiting = [];",
       "let batchPending = null;",
-      "return { api, batchFlush };",
+      "return { api, batchFlush, openingReads };",
     ].join("\n");
     const make = new Function(
       "url", "fetch", "relogin", "showAuth", "setTimeout", "clearTimeout",
@@ -747,6 +752,47 @@ async function flushPrefersSocketThenFallsBack() {
   assert.strictEqual(onSocket.calls.length, 0, "no HTTP request while the socket answers");
   assert.deepStrictEqual(asked, [["/api/sessions", "/api/cflow"]]);
   assert.deepStrictEqual(await viaSocket[0].json(), { via: "control", path: "/api/sessions" });
+
+  // An urgent read (claunch-az31y.2.1) leaves at once as a read of its own:
+  // it does not join the open batch, so it neither waits for the batch window
+  // nor for the slow path the batch carries, and it spends no connection.
+  const solo = [];
+  const gates = [];
+  const onSolo = buildFlush((paths) => {
+    solo.push(paths);
+    return new Promise((resolve) => gates.push({ paths, open: () => {
+      const answers = {};
+      for (const p of paths) answers[p] = { via: "control", path: p };
+      resolve({ answers, errors: {} });
+    } }));
+  });
+  const slow = onSolo.api("/api/git?cwd=x");
+  const urgent = onSolo.api("/api/workspaces", { noBatch: true, urgent: true });
+  assert.deepStrictEqual(solo, [["/api/workspaces"]], "sent before the batch window closed");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepStrictEqual(solo, [["/api/workspaces"], ["/api/git?cwd=x"]], "the batch went on its own");
+  gates[0].open();
+  assert.deepStrictEqual(await (await urgent).json(), { via: "control", path: "/api/workspaces" },
+                         "answered while the slow batch is still out");
+  gates[1].open();
+  await slow;
+  assert.strictEqual(onSolo.calls.length, 0, "no HTTP request for either");
+  // A read started inside a screen's opening (openingReads) is urgent without
+  // saying so; one started after the opening has returned is batched.
+  solo.length = 0;
+  gates.length = 0;
+  const opened = onSolo.openingReads(() => onSolo.api("/api/roles"));
+  const later = onSolo.api("/api/projects");
+  assert.deepStrictEqual(solo, [["/api/roles"]], "the opening's read left at once");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepStrictEqual(solo, [["/api/roles"], ["/api/projects"]], "the later read waited for the batch");
+  gates.forEach((g) => g.open());
+  await Promise.all([opened, later]);
+  // Socket down: the urgent read takes the HTTP batch route, alone.
+  const urgentOff = buildFlush(async () => { throw new Error("control socket down"); });
+  const fallback = await urgentOff.api("/api/projects", { noBatch: true, urgent: true });
+  assert.deepStrictEqual(urgentOff.calls.map((c) => [c.url, c.body.paths]), [["/api/batch", ["/api/projects"]]]);
+  assert.deepStrictEqual(await fallback.json(), { via: "http", path: "/api/projects" });
 
   // The socket is down: the same reads, unchanged, over HTTP.
   const offSocket = buildFlush(async () => { throw new Error("control socket down"); });

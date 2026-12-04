@@ -279,7 +279,7 @@ function makePlanPane({root, session, request, onChange, nested}) {
   async function load(urgent) {
     const mine = ++seq;
     const sess = encodeURIComponent(session);
-    const opts = urgent === true ? {noBatch: true} : undefined;
+    const opts = urgent === true ? {noBatch: true, urgent: true} : undefined;
     const side = nested ? null : Promise.all([
       request(`${base}/rounds?session=${sess}`).then((out) => out, () => null),
       request(`${base}/joint?session=${sess}`).then((out) => out.group, () => null),

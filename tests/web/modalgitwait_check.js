@@ -59,8 +59,10 @@ const refresh = slice("refreshNewWorktree");
 
 /* ---- the fetch is outside the awaited group ---------------------------- */
 
-// The group is the one `await Promise.all([...])` in the opener.
-const at = open.indexOf("await Promise.all(");
+// The group is the one `Promise.all([...])` in the opener: awaited where it
+// is built, or returned out of the opening's reads (openingReads,
+// claunch-az31y.2.1) and awaited after them.
+const at = open.search(/(await|return) Promise\.all\(/);
 check("the opener still awaits a group of fills", at >= 0, true);
 const groupEnd = open.indexOf("]);", at);
 const group = open.slice(at, groupEnd);

@@ -115,7 +115,7 @@ function makeWrapupPane({root, session, request}) {
     const mine = ++seq;
     try {
       const out = await request(`${base}?session=${encodeURIComponent(session)}`, "GET", undefined,
-                                urgent === true ? {noBatch: true} : undefined);
+                                urgent === true ? {noBatch: true, urgent: true} : undefined);
       if (mine !== seq) return;
       data = out; error = "";
       if (!tab) tab = (WRAPUP_KINDS.find(k => (out.counts || {})[k.id] > 0) || WRAPUP_KINDS[0]).id;

@@ -81,7 +81,7 @@ check("...as does the refresh-all button",
       /refreshHarnesses\(\),\n\s*refreshRoles\(\),\n\s*refreshProfiles\(\),/.test(src),
       true);
 check("a mesh pick is still read for that mesh",
-      /if \(form\.mesh\.value\) await refreshRoles\(form\.mesh\.value\);/.test(src),
+      /if \(form\.mesh\.value\) await (openingReads\(\(\) => )?refreshRoles\(form\.mesh\.value\)\)?;/.test(src),
       true);
 check("no argument means the mesh the picker holds",
       /meshName = \(document\.querySelector\("#new-session select\[name=mesh\]"\) \|\| \{\}\)\.value \|\| ""/

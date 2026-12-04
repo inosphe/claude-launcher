@@ -107,25 +107,44 @@ function makePlanPage({root, request}) {
     return tag === "textarea" || tag === "input";
   }
 
-  async function load() {
+  /* The first read of an open goes out on its own (noBatch): a batched read
+     waits out the batch window and then the slowest path it was sent with
+     (claunch-az31y.2.1). The overview (tens of ms) draws as soon as it is
+     here; the tree's steps (/api/plan/joint, seconds) redraw when they
+     come. ``live=1`` asks only for the trees holding a session the
+     overview lists; with 끝난 세션 포함 every tree is asked for. */
+  async function load(urgent) {
     const mine = ++seq;
+    const opts = urgent === true ? {noBatch: true, urgent: true} : undefined;
+    const overview = request("/api/plan/overview" + (everyone ? "?all=1" : ""), "GET", undefined, opts);
+    const tree = by === "tree"
+      ? request("/api/plan/joint?steps=1" + (everyone ? "" : "&live=1"), "GET", undefined, opts)
+      : Promise.resolve(null);
+    // Nothing drawn from a tree yet: draw the overview first, the tree when it comes.
+    if (by === "tree" && !joint) {
+      overview.then((o) => {
+        if (mine !== seq || joint) return;
+        data = o; error = ""; show();
+      }, () => {});
+    }
     try {
-      const [o, j] = await Promise.all([
-        request("/api/plan/overview" + (everyone ? "?all=1" : "")),
-        by === "tree" ? request("/api/plan/joint?steps=1") : Promise.resolve(null),
-      ]);
+      const [o, j] = await Promise.all([overview, tree]);
       if (mine !== seq) return;
       data = o; joint = j; error = "";
     } catch (exc) { if (mine === seq) error = exc.message; }
     if (mine === seq) {
-      // The same answer draws nothing, and a change waits while the user
-      // holds a text selection here (th-437508: a redraw dropped the drag).
-      const el = root();
-      if (fetched() === drawn) deferred = false;
-      else if (isField(focusedEl(el)) || selecting(el)) deferred = true;
-      else { deferred = false; render(); }
+      show();
       clearTimeout(timer); timer = setTimeout(load, 10000);
     }
+  }
+
+  /* The same answer draws nothing, and a change waits while the user holds
+     a text selection here (th-437508: a redraw dropped the drag). */
+  function show() {
+    const el = root();
+    if (fetched() === drawn) deferred = false;
+    else if (isField(focusedEl(el)) || selecting(el)) deferred = true;
+    else { deferred = false; render(); }
   }
 
   /* A poll that arrived while a field was focused drew nothing; draw once
@@ -480,15 +499,18 @@ function makePlanPage({root, request}) {
     pick.onchange = () => { project = pick.value; render(); };
     keyed(pick, "project");
     tools.append(pick,
-      button("트리", () => { by = "tree"; load(); }, by === "tree", "by:tree"),
+      button("트리", () => { by = "tree"; load(true); }, by === "tree", "by:tree"),
       button("단계별", () => { by = "stage"; render(); }, by === "stage", "by:stage"),
-      button("끝난 세션 포함", () => { everyone = !everyone; load(); }, everyone, "all"));
+      button("끝난 세션 포함", () => { everyone = !everyone; load(true); }, everyone, "all"));
     if (by === "tree") tools.append(button("모두 펼치기", () => foldAll(false), false, "expand-all"),
                                     button("모두 접기", () => foldAll(true), false, "collapse-all"));
     shell.append(tools, aggregatorBlock());
 
     const rows = filtered();
     if (!rows.length) shell.append(node("p", "해당하는 세션이 없습니다.", "plan-muted"));
+    // The overview came before the tree (load): its stage list stands in
+    // until the tree's steps arrive, rather than a tree of no joins.
+    else if (by === "tree" && !joint) shell.append(node("p", "트리 불러오는 중…", "wf-note"), ...byStage(rows));
     else shell.append(...(by === "tree" ? byTree(rows) : byStage(rows)));
     el.append(shell);
   }
@@ -514,7 +536,7 @@ globalThis.PlanPage = (() => {
   function open(opts = {}) {
     if (view) view.stop();
     view = makePlanPage({root: host, request: opts.request || planPageRequest});
-    view.open();
+    view.open(true);
   }
   function stop() { if (view) view.stop(); view = null; }
   return {open, stop, _view: () => view};
