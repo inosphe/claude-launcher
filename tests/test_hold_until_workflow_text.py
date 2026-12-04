@@ -1,9 +1,10 @@
-"""The workflow canon tells a session how to read ``HOLD-UNTIL`` (claunch-wq4z6).
+"""The workflow canon names what the code reads for ``HOLD-UNTIL`` (claunch-wq4z6).
 
-Pinned: check 4 lists the marker as a kind of hold, accepts the daemon-signed
-``CLEARED: hold @ <tip>`` for it only, says which author field makes a line the
-daemon's, and treats an unmerged-prerequisite note as no release. The code
-reading lives in ``hold_until.py``; these tests keep the prose pointing at it.
+The canon is prose, so these checks take the values from the code
+(``hold_until`` and ``hold_until_clock``) and look for them in the definition:
+a constant changed in code without the definition following goes red, and a
+rewording of the prose that keeps the values stays green. Also pinned: the
+definition files parse, and the project layer carries the same text.
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ import pytest
 import yaml
 
 import claude_launcher
+from claude_launcher import hold_until as hu
+from claude_launcher.daemon import hold_until_clock as hc
 
 ROOT = Path(claude_launcher.__file__).parent / "workflows"
 FILES = [ROOT / "v2" / "improv-worker-v2.yaml", ROOT / "improv-worker.yaml"]
@@ -23,18 +26,36 @@ def _text(path: Path) -> str:
     return " ".join(path.read_text(encoding="utf-8").split())
 
 
+def _fragments() -> list:
+    """What a session must be able to find in the definition, from the code."""
+    hold = hu.Hold(hu.UNTIL, "w", "t", 0, tip="<tip>", prereq="<선행 이슈>")
+    release = hu.daemon_release_text(hold, "<hash>")
+    marker = "HOLD-UNTIL: <선행 이슈> merged @ <tip>"
+    assert hu.parse_hold_until(marker + " — <이유>") == {
+        "prereq": "<선행 이슈>", "tip": "<tip>", "reason": "<이유>"}
+    return [marker, release, hu.DAEMON_AUTHOR, f"{hc.UNMERGED} @ <tip>",
+            "src/claude_launcher/hold_until.py"]
+
+
 @pytest.mark.parametrize("path", FILES, ids=lambda p: p.name)
-def test_check_4_reads_hold_until_with_its_release_rules(path: Path):
+def test_definition_parses_and_carries_the_values_the_code_reads(path: Path):
     yaml.safe_load(path.read_text(encoding="utf-8"))
     t = _text(path)
-    assert "`HOLD-UNTIL: <선행 이슈> merged @ <tip> — <이유>`" in t
-    assert "`CLEARED: hold @ <tip> — <선행 이슈> merged <hash> (daemon)`" in t
-    assert "`claunch-daemon`" in t
-    assert "일반 `HOLD:`는 데몬이 풀지 않고" in t
-    assert "`PREREQ CLOSED UNMERGED @ <tip>`" in t
-    assert "src/claude_launcher/hold_until.py" in t
+    for fragment in _fragments():
+        assert fragment in t, fragment
 
 
-def test_integration_request_names_the_daemon_release():
-    t = _text(FILES[0])
-    assert "`HOLD-UNTIL: <선행 이슈> merged @ <tip> — <이유>`도 `HOLD`의 한 꼴이다" in t
+def test_the_daemon_release_is_accepted_for_hold_until_only():
+    """The rule the definition describes, run on the code: the daemon's CLEARED
+    releases a ``HOLD-UNTIL`` and never a plain ``HOLD:``."""
+    until = hu.Hold(hu.UNTIL, "w", "t", 0, tip="abc", prereq="p-1")
+    cleared = {"author": hu.DAEMON_AUTHOR,
+               "text": hu.daemon_release_text(until, "deadbeef")}
+    marker = {"author": "w", "text": "HOLD-UNTIL: p-1 merged @ abc"}
+    assert hu.releases(hu.holds([marker, cleared])[0], [marker, cleared]) is cleared
+    plain = [{"author": "w", "text": "HOLD @ abc: wait"}, cleared]
+    assert len(hu.unresolved(plain)) == 1
+
+
+def test_integration_request_names_hold_until():
+    assert "HOLD-UNTIL: <선행 이슈> merged @ <tip>" in _text(FILES[0])

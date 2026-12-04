@@ -51,6 +51,11 @@ _PLAIN = re.compile(r"^HOLD(?:\s*@\s*(?P<tip>[0-9A-Za-z][0-9A-Za-z._/-]*))?:")
 #: ``merged <hash>`` at the head of an issue's close reason.
 _MERGED = re.compile(r"^merged\s+(?P<hash>[0-9a-fA-F]{7,40})\b")
 
+#: A later comment starting with one of these lifts a plain ``HOLD:`` whoever
+#: wrote it (the settle gate and milestone.py read the same words); the list
+#: lives here so the gate and the web list cannot drift apart.
+LIFTED = ("HOLD RELEASED", "UNHOLD", "HOLD LIFTED")
+
 #: Hold kinds.
 UNTIL = "hold-until"
 PLAIN = "hold"
@@ -123,13 +128,17 @@ def releases(hold: Hold, comments: List[Dict[str, Any]]) -> Optional[Dict[str, A
 
     A ``CLEARED: hold @ <tip>`` after the marker, written by the marker's own
     author or -- for ``HOLD-UNTIL`` only -- by the daemon (``DAEMON_AUTHOR``).
-    ``HOLD-UNTIL`` and ``HOLD @ <tip>:`` need the same tip; a tip-less
+    A plain hold is also lifted by a later ``HOLD RELEASED`` / ``UNHOLD`` /
+    ``HOLD LIFTED`` comment of any author (:data:`LIFTED`, what the settle
+    gate reads). ``HOLD-UNTIL`` and ``HOLD @ <tip>:`` need the same tip; a tip-less
     ``HOLD:`` takes a CLEARED of any tip from its author (claunch-az237.36).
     A release by any other author is ignored, and so is one older than the
     marker."""
     for c in comments[hold.index + 1:]:
         if not isinstance(c, dict):
             continue
+        if hold.kind == PLAIN and _text(c).upper().startswith(LIFTED):
+            return c
         tip = parse_cleared(_text(c))
         if tip is None:
             continue

@@ -291,14 +291,16 @@ class Clock:
             row["no_dep"] = not self._has_dep(issue)
         key = (name, iid)
         try:
-            if state in (RELEASABLE, UNMERGED_STATE):
+            if state == RELEASABLE:
                 # A write that landed but answered with an error would repeat
                 # on retry: read the issue's comments once more right before
-                # writing (a rare event) and stand down when the record is there.
+                # the release is written (once per release) and stand down
+                # when the record is there. An unmerged note needs no such
+                # read: the cached comments say whether it is written, and a
+                # second note is harmless.
                 fresh = await self.comments(board, iid)
                 self._comments[key] = fresh
-                if state == RELEASABLE and not any(
-                        h.index == hold.index for h in hu.unresolved(fresh)):
+                if not any(h.index == hold.index for h in hu.unresolved(fresh)):
                     self._forget(key, hold)
                     self._seen.pop(key, None)
                     owed = await self._tell_owed(board, name, issue, fresh, record)

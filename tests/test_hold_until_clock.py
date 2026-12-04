@@ -405,3 +405,30 @@ def test_held_landings_endpoint_serves_the_clock_snapshot():
     assert got["available"] is True
     assert [(r["issue"], r["state"]) for r in got["rows"]] == [("held-1", hc.WAITING)]
     assert run(call({})) == {"rows": [], "unread": 0, "at": None, "available": False}
+
+
+def test_an_unmerged_prerequisite_costs_no_comment_read_after_the_note():
+    fb = FakeBoards({"b": board("closed", "duplicate of pre-9")})
+    clock = fb.clock()
+    per_pass = []
+    for _ in range(6):
+        before = fb.reads
+        run(clock.pass_once())
+        per_pass.append(fb.reads - before)
+    assert len(fb.writes) == 1
+    assert per_pass[0] == 1 and per_pass[1] <= 1 and per_pass[2:] == [0, 0, 0, 0], per_pass
+
+
+def test_an_unmerged_prerequisite_reads_once_right_after_a_restart_then_never():
+    fb = FakeBoards({"b": board("closed", "duplicate of pre-9")})
+    run(fb.clock().pass_once())                 # the note is written
+    seen = hc.MemoryNotified()
+    seen.add("b|held-1|" + TIP + "|unmerged")
+    again = fb.clock(notified=seen)             # a restarted daemon remembers nothing else
+    per_pass = []
+    for _ in range(4):
+        before = fb.reads
+        run(again.pass_once())
+        per_pass.append(fb.reads - before)
+    assert per_pass == [1, 0, 0, 0], per_pass
+    assert len(fb.writes) == 1 and len(fb.notices) == 1

@@ -152,3 +152,48 @@ def test_released_hold_until_no_longer_brakes():
 def test_plain_hold_behaviour_is_unchanged():
     assert gate([c("HOLD: judgment", author="lead")])[0] == sr.SETTLED
     assert gate([c("HOLD: frozen")])[0] == sr.ACT
+
+
+def test_plain_hold_is_lifted_by_the_words_the_gate_reads():
+    """The web list and the settle gate read one list of lifting words
+    (``hu.LIFTED``): a ``HOLD RELEASED`` after a plain hold lifts it in both."""
+    from claude_launcher.gates import settle_ready
+
+    assert settle_ready._HOLD_LIFTED is hu.LIFTED
+    for word in hu.LIFTED:
+        comments = [{"author": "lead", "text": "HOLD: wait"},
+                    {"author": "other", "text": f"{word}: ok"}]
+        assert hu.unresolved(comments) == []
+    still = [{"author": "lead", "text": "HOLD: wait"}, {"author": "x", "text": "note"}]
+    assert len(hu.unresolved(still)) == 1
+    # a lifting word before the hold does not lift it
+    early = [{"author": "x", "text": "UNHOLD"}, {"author": "lead", "text": "HOLD: wait"}]
+    assert len(hu.unresolved(early)) == 1
+    # HOLD-UNTIL keeps its own rule: those words do not release it
+    until = [{"author": "w", "text": "HOLD-UNTIL: p-1 merged @ abc"},
+             {"author": "x", "text": "HOLD RELEASED: ok"}]
+    assert len(hu.unresolved(until)) == 1
+
+
+def test_gate_and_list_read_a_release_by_another_session_the_same_way():
+    """``leader_hold`` ignores who wrote the lifting line and so does the list."""
+    from claude_launcher.gates import settle_ready
+
+    for word in hu.LIFTED:
+        comments = [{"author": "lead", "text": "HOLD: wait"},
+                    {"author": "someone-else", "text": f"{word}: done"}]
+        assert settle_ready.leader_hold(comments, "worker") is False
+        assert hu.unresolved(comments) == []
+    open_ = [{"author": "lead", "text": "HOLD: wait"}]
+    assert settle_ready.leader_hold(open_, "worker") is True
+    assert len(hu.unresolved(open_)) == 1
+
+
+def test_lifting_words_do_not_release_hold_until_in_the_gate_either():
+    from claude_launcher.gates import settle_ready
+
+    comments = [{"author": "lead", "text": "HOLD-UNTIL: p-1 merged @ abc"},
+                {"author": "lead", "text": "HOLD RELEASED: ok"}]
+    assert settle_ready.leader_hold(comments, "worker") is True
+    comments.append({"author": "lead", "text": "CLEARED: hold @ abc — done"})
+    assert settle_ready.leader_hold(comments, "worker") is False

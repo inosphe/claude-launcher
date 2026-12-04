@@ -95,7 +95,7 @@ _PR_URL = re.compile(r"https?://\S+?/pull/(\d+)")
 _PR_NUM = re.compile(r"#(\d+)\b")
 _BATCH_OF = re.compile(r"\(batch of ([A-Za-z0-9._-]+)\)")
 _SELF_IMPROVE = re.compile(r"^SELF-IMPROVE REGISTERED @ [^:]*:\s*(.+)$", re.S)
-_HOLD_LIFTED = ("HOLD RELEASED", "UNHOLD", "HOLD LIFTED")
+_HOLD_LIFTED = hold_until.LIFTED
 
 
 class Item:
