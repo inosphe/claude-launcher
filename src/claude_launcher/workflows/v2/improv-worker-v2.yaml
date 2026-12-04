@@ -13298,9 +13298,9 @@ procedures:
       # settle-ready`)가 60초마다 한다 — 변화가 없는 주기에는 세션 턴이 생기지
       # 않는다. 종전의 3분 × 10회 재확인(settle-poll의 retry, settle-wait,
       # unsettled interval 180, claunch-7s4sr)과 그 뒤의 settle-stall
-      # (claunch-2wneb)을 대체한다(2026-12-03 사용자 결정 d-budget「60초 확인 +
-      # 30분 상한 뒤 종료 질문」, d-labels「assignee 없음 + user·verify 라벨이면
-      # 사람의 게이트」). 대기 중에도 마지막 일감이 닫히면 다음 폴에서 바로
+      # (claunch-2wneb)을 대체한다(2026-12-03 사용자 결정 d-budget:
+      # 「60초 확인 + 30분 상한 뒤 종료 질문」, d-labels「assignee 없음 +
+      # user·verify 라벨이면 사람의 게이트」). 대기 중에도 마지막 일감이 닫히면 다음 폴에서 바로
       # 끝난다(claunch-jbk5w의 조건). 종료 코드와 갈래:
       #   0 정산 완료                         -> 회고·종료 질문으로
       #   1 살아 있는 다른 세션이 옮길 항목만   -> 계속 대기, 30분 상한 뒤 종료 질문
