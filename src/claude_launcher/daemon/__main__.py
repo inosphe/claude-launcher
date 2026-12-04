@@ -839,6 +839,11 @@ async def _serve(
                                             window=app.get("window"))
     landing_audit_clock.start()
     app["landing_audit_clock"] = landing_audit_clock
+    # A HOLD-UNTIL is released when its prerequisite lands (claunch-wq4z6).
+    from .hold_until_clock import install as install_hold_until
+
+    hold_until_clock = install_hold_until(app)
+    hold_until_clock.start()
     ping_clock = cflow_clock.StallPingClock(manager)
     ping_clock.start()
     window_clock = cflow_clock.WindowClock(manager)
@@ -1157,6 +1162,7 @@ async def _serve(
         await teardown.step("delayed_sweep_clock", delayed_sweep_clock.shutdown())
         await teardown.step("merge_train_clock", merge_train_clock.shutdown())
         await teardown.step("landing_audit_clock", landing_audit_clock.shutdown())
+        await teardown.step("hold_until_clock", hold_until_clock.shutdown())
         await teardown.step("reminder_clock", reminder_clock.shutdown())
         await teardown.step("ask_clock", ask_clock.shutdown())
         await teardown.step("mesh", mesh_manager.shutdown())
