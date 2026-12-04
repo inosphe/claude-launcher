@@ -9082,6 +9082,21 @@ body.embed #main { width: 100%; }
 }
 #notice-head-mute:hover { color: #e6edf3; }
 #notice-head-mute[aria-pressed="true"] { color: #d29922; }
+/* Collapse to one button (claunch-j1fht). The strip is undrawn and the header
+   shrinks to the bell button with the count beside it; pressing the button
+   expands again. The cards are kept, so the count still says what is waiting. */
+#notice-head-collapse {
+  padding: 0 3px; background: none; border: none; cursor: pointer;
+  color: #c9d1d9; font-size: 13px; line-height: 1;
+}
+#notice-head-collapse:hover { color: #e6edf3; }
+#notices.collapsed { display: none; }
+#notice-head.collapsed { width: auto; gap: 5px; padding: 4px 7px; }
+#notice-head.collapsed #notice-head-grip,
+#notice-head.collapsed #notice-head-title,
+#notice-head.collapsed #notice-head-fold,
+#notice-head.collapsed #notice-head-mute { display: none; }
+#notice-head.collapsed #notice-head-count { margin-left: 0; order: 2; }
 /* The folded/expanded default (claunch-lseul.3): the reader's answer to "do
    cards open collapsed or whole". It wears the same quiet button as mute,
    and reads in the glyph what the next press will do — ▾ while cards open
@@ -9503,6 +9518,9 @@ body.embed #main { width: 100%; }
   #notices { top: calc(var(--notices-top, 8px) + var(--notices-shift, 0px)); right: 8px; left: 8px; width: auto; }
   /* The header spans the same width the phone's strip does. */
   #notice-head { top: var(--notices-top, 8px); right: 8px; left: 8px; width: auto; }
+  /* Collapsed it is one button, not the strip's width: freeing `left` lets
+     the header shrink to its content against the right edge. */
+  #notice-head.collapsed { left: auto; }
 }
 /* The phone's strip is one card high (claunch-0a5nk.1.1): four cards at
    390px used to cover the whole screen. The newest card is drawn whole and

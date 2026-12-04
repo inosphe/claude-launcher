@@ -78488,6 +78488,7 @@ function watchNoticeStrip() {
 const NOTICE_DRAG_KEY = "claunch.noticeDrag";
 const NOTICE_MUTE_KEY = "claunch.noticeMute";
 const NOTICE_FOLD_DEFAULT_KEY = "claunch.noticeFoldDefault";
+const NOTICE_COLLAPSE_KEY = "claunch.noticeCollapse";
 
 function noticeDragLoad() {
   try {
@@ -78574,9 +78575,36 @@ function noticeMuted() {
 /* How many cards stand in the strip. The edge cards a phone or a full
    desktop hides are still notices the reader has, so they count: the
    number says how much is waiting, not how much fits on screen. */
+/* Collapsed to one button (claunch-j1fht): the reader hides the whole strip
+   for a while on a small screen. The header shrinks to the count badge and
+   one button, and the cards stay where they are, only undrawn — like mute,
+   the history rows and the bell count never stop. A new card does not
+   reopen it; the count on the button goes up instead. */
+function noticeCollapsed() {
+  try {
+    return typeof localStorage !== "undefined"
+      && localStorage.getItem(NOTICE_COLLAPSE_KEY) === "1";
+  } catch (e) { return false; }
+}
+
+function noticeSetCollapsed(on) {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(NOTICE_COLLAPSE_KEY, on ? "1" : "0");
+  } catch (e) { /* the choice holds for this page only */ }
+  noticeHeadSync();
+}
+
 function noticeHeadCount() {
   const host = $("notices");
   if (!host) return 0;
+  // A collapsed strip is undrawn on purpose, so it has no box to measure; its
+  // cards still stand and still count. The history panel hides it for another
+  // reason and keeps the old rule below.
+  if (noticeCollapsed() && host.classList && host.classList.contains("collapsed")
+      && !host.classList.contains("panel-open")
+      && typeof host.children === "object" && host.children) {
+    return host.children.length;
+  }
   if (typeof host.getClientRects !== "function" || typeof host.children !== "object" || !host.children) {
     return typeof host.children === "object" && host.children ? host.children.length : 0;
   }
@@ -78598,10 +78626,24 @@ function noticeHeadCount() {
 function noticeHeadSync() {
   const head = $("notice-head");
   if (!head || !head.classList) return;
+  // The strip's own class goes first: the count below measures the strip, and
+  // an expanding strip must be drawn again before it is measured.
+  const stripHost = $("notices");
+  if (stripHost && stripHost.classList) stripHost.classList.toggle("collapsed", noticeCollapsed());
   const count = noticeHeadCount();
   const muted = noticeMuted();
   head.classList.toggle("hidden", count === 0 && !muted);
   head.classList.toggle("muted", muted);
+  const collapsed = noticeCollapsed();
+  head.classList.toggle("collapsed", collapsed);
+  const collapseBtn = $("notice-head-collapse");
+  if (collapseBtn) {
+    collapseBtn.setAttribute("aria-pressed", collapsed ? "true" : "false");
+    collapseBtn.title = collapsed ? "expand notification cards" : "collapse notification cards to one button";
+    collapseBtn.setAttribute("aria-label", collapseBtn.title);
+    const cg = collapsed ? (muted ? "🔕" : "🔔") : "—";
+    if (collapseBtn.textContent !== cg) collapseBtn.textContent = cg;
+  }
   const badge = $("notice-head-count");
   if (badge) {
     const text = String(count);
@@ -78668,6 +78710,13 @@ function noticeHeadWire() {
     mute.addEventListener("click", (ev) => {
       if (ev && ev.stopPropagation) ev.stopPropagation();
       noticeSetMuted(!noticeMuted());
+    });
+  }
+  const collapseBtn = $("notice-head-collapse");
+  if (collapseBtn && typeof collapseBtn.addEventListener === "function") {
+    collapseBtn.addEventListener("click", (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      noticeSetCollapsed(!noticeCollapsed());
     });
   }
   // The folded/expanded default (claunch-lseul.3). Its press is a press on a
