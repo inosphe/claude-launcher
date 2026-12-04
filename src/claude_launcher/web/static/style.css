@@ -2448,6 +2448,28 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
 .home-row .meta { margin-left: auto; color: #7d8590; font-size: 11px; }
 .home-rows .wf-note { padding-top: 6px; font-size: 12px; }
 
+/* home Mesh card (claunch-xwmw2): a count, the first names, and a button for
+   the rest. Only the head is a link, so the button does not navigate. The
+   opened list scrolls inside a cap measured against the dynamic viewport
+   (100dvh: iOS Safari's toolbar covers the bottom of 100vh), so the card never
+   outgrows the screen; the button is a 44px touch target. */
+.home-mesh:hover { border-color: #2a2e36; background: #1b1e24; }
+a.home-card-head { color: inherit; text-decoration: none; }
+a.home-card-head:hover h3 { color: #58a6ff; }
+.home-mesh-list { list-style: none; margin: 10px 0 0; padding: 0; }
+.home-mesh-list.open { max-height: 40vh; max-height: 40dvh; overflow-y: auto; }
+.home-mesh-item {
+  display: flex; align-items: center; gap: 8px; padding: 4px 0;
+  font-size: 13px; color: #c6cdd5; border-top: 1px solid #22262d; min-width: 0;
+}
+.home-mesh-item .meta { margin-left: auto; color: #7d8590; font-size: 11px; flex: none; }
+.home-mesh-more {
+  display: block; width: 100%; min-height: 44px; margin-top: 8px;
+  background: none; border: 1px solid #2a2e36; border-radius: 6px;
+  color: #58a6ff; font-size: 13px; cursor: pointer;
+}
+.home-mesh-more:hover { border-color: #3c444d; background: #1f232a; }
+
 /* Both readings of the Flows page draw the same card, so both lists wear
    the same rules -- the Orphans tab is a filter over the Runs list, not a
    second design. */
@@ -15032,25 +15054,3 @@ a.th-work-issue:hover, a.th-work-session:hover { text-decoration: underline; }
 .term-header.landingq-open [data-sh="term-landingq"] {position: absolute; left: 14px; right: var(--tb-reserve, 96px); bottom: 8px;
   max-width: none; height: var(--lq-row); align-items: center;}
 .term-header.landingq-open [data-sh="term-details"] {top: calc(50% - (var(--lq-row) + 8px) / 2);}
-
-/* home Mesh card (claunch-xwmw2): a count, the first names, and a button for
-   the rest. Only the head is a link, so the button does not navigate. The
-   opened list scrolls inside a cap measured against the dynamic viewport
-   (100dvh: iOS Safari's toolbar covers the bottom of 100vh), so the card never
-   outgrows the screen; the button is a 44px touch target. */
-.home-mesh:hover { border-color: #2a2e36; background: #1b1e24; }
-a.home-card-head { color: inherit; text-decoration: none; }
-a.home-card-head:hover h3 { color: #58a6ff; }
-.home-mesh-list { list-style: none; margin: 10px 0 0; padding: 0; }
-.home-mesh-list.open { max-height: 40vh; max-height: 40dvh; overflow-y: auto; }
-.home-mesh-item {
-  display: flex; align-items: center; gap: 8px; padding: 4px 0;
-  font-size: 13px; color: #c6cdd5; border-top: 1px solid #22262d; min-width: 0;
-}
-.home-mesh-item .meta { margin-left: auto; color: #7d8590; font-size: 11px; flex: none; }
-.home-mesh-more {
-  display: block; width: 100%; min-height: 44px; margin-top: 8px;
-  background: none; border: 1px solid #2a2e36; border-radius: 6px;
-  color: #58a6ff; font-size: 13px; cursor: pointer;
-}
-.home-mesh-more:hover { border-color: #3c444d; background: #1f232a; }
