@@ -31,8 +31,8 @@ def _fragments() -> list:
     hold = hu.Hold(hu.UNTIL, "w", "t", 0, tip="<tip>", prereq="<선행 이슈>")
     release = hu.daemon_release_text(hold, "<hash>")
     marker = "HOLD-UNTIL: <선행 이슈> merged @ <tip>"
-    assert hu.parse_hold_until(marker + " — <이유>") == {
-        "prereq": "<선행 이슈>", "tip": "<tip>", "reason": "<이유>"}
+    assert hu.parse_hold_until("HOLD-UNTIL: p-1 merged @ abc — why") == {
+        "prereq": "p-1", "tip": "abc", "reason": "why"}
     return [marker, release, hu.DAEMON_AUTHOR, f"{hc.UNMERGED} @ <tip>",
             "src/claude_launcher/hold_until.py"]
 
