@@ -537,6 +537,70 @@ BR_FLAG_ALIASES = {
     "--fix": "--repair",
 }
 
+#: bd's own shorthands for an ALLOWED command, rewritten in the argv that is
+#: RUN, not only in the words the policy reads (claunch-nngk1.2).
+#:
+#: ``bd comment <id> <text>`` is documented as "Shorthand for 'bd comments
+#: add <id> "text"'" (``bd comment --help``, bd 1.3.4) and sessions type it:
+#: s6451-ed did on 2026-12-04 and met "'comment' has no call site". It is not
+#: a :data:`BR_ALIASES` row because that table only feeds the DECISION and
+#: the caller's argv is what runs -- ``comment`` would pass the policy and
+#: then skip :func:`flag_text_positionals`, whose ``comments add`` branch is
+#: what keeps a ``--``-leading body from being stored (claunch-dwstn). So the
+#: shorthand is rewritten to the long form before anything reads it, and
+#: from there it is a ``comments add`` like any other.
+BD_SHORTHANDS = {
+    "comment": ("comments", "add"),
+}
+
+#: Options a shorthand has that its long form does not. A call carrying one
+#: is left as typed: rewriting it would hand ``comments add`` a flag bd
+#: refuses (``bd comments add --help`` lists ``-a/--author`` and
+#: ``-f/--file`` only), so it goes to the policy as ``comment`` and is
+#: refused with the hint :func:`call_policy_reason` gives a shorthand.
+BD_SHORTHAND_ONLY_OPTIONS = {
+    "comment": ("--stdin",),
+}
+
+
+def expand_shorthand(args: Sequence[str]) -> List[str]:
+    """``args`` with a bd shorthand subcommand rewritten to its long form.
+
+    The subcommand is found where br starts reading (:func:`call_subcommand`),
+    so ``--json comment x t`` becomes ``--json comments add x t`` with the
+    leading options kept where they were. Anything that is not a shorthand,
+    or a shorthand carrying an option only it has
+    (:data:`BD_SHORTHAND_ONLY_OPTIONS`), comes back unchanged.
+    """
+    words = list(args or ())
+    sub = call_subcommand(words)
+    if not sub or sub[0] not in BD_SHORTHANDS:
+        return words
+    verb = sub[0]
+    only = set(BD_SHORTHAND_ONLY_OPTIONS.get(verb, ()))
+    for word in sub[1:]:
+        if word == "--":
+            break
+        if word.split("=", 1)[0] in only:
+            return words
+    at = len(words) - len(sub)
+    return words[:at] + list(BD_SHORTHANDS[verb]) + list(sub[1:])
+
+
+def _shorthand_hint(verb: str) -> str:
+    """The sentence a refusal of a bd shorthand ends with, or ``""``."""
+    long_form = BD_SHORTHANDS.get(verb)
+    if long_form is None:
+        return ""
+    spelled = " ".join(long_form)
+    only = BD_SHORTHAND_ONLY_OPTIONS.get(verb, ())
+    hint = (f"; {verb!r} is bd's shorthand for {spelled!r}: use "
+            f"'claunch beads {spelled} <id> <text>'")
+    if only:
+        hint += (f" ({', '.join(only)} has no {spelled!r} form: write the "
+                 f"text to a file and pass --file <path>)")
+    return hint
+
 
 def normalized_for_policy(words: Sequence[str]) -> Tuple[str, ...]:
     """``words`` with br's global options dropped and its aliases rewritten.
@@ -807,7 +871,7 @@ def call_policy_reason(args: Sequence[str],
         return (
             f"{verb!r} has no call site in this repository, so it is not on "
             f"the board call allow list (bd has 117 top-level commands; "
-            f"claunch uses {len(allowed)})"
+            f"claunch uses {len(allowed)})" + _shorthand_hint(verb)
         )
 
     allowed_flags = BOARD_CALL_ALLOWED_FLAGS.get(verb)
@@ -3181,6 +3245,9 @@ def needs_declaration(args: Sequence[str]) -> bool:
 
 def run(args: List[str], cwd: Optional[str] = None, expected_db: Optional[str] = None) -> int:
     """Resolve the board for ``cwd`` and run ``br`` with ``args`` against it."""
+    # Before the policy and before plan(): the long form is what both read
+    # and what runs (BD_SHORTHANDS).
+    args = expand_shorthand(args)
     ref = None
     if expected_db is not None:
         try:
