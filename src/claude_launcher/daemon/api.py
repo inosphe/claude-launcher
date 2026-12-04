@@ -10796,8 +10796,10 @@ async def h_cflow2_extend(request: web.Request) -> web.Response:
     ``reset`` the loop's count (it gets its full ``max`` again), or ``stop``
     the loop (it finishes ``fail``). With ``visits: true`` it answers a
     ``visit_limit`` hold instead (``runtime.extend_visits``: ``by`` more
-    visits of the node over the run, or ``stop``; no reset). Body: cwd,
-    scope, node (optional with one hold), by, stop, reset, visits."""
+    visits of the node over the run, ``stop``, or ``release`` for a loop body
+    whose loop declares ``visit_hold.release``, claunch-fb1ej; no reset).
+    Body: cwd, scope, node (optional with one hold), by, stop, reset, visits,
+    release."""
     resolved, err = await _cflow_action_cwd(request)
     if err:
         return err
@@ -10809,12 +10811,16 @@ async def h_cflow2_extend(request: web.Request) -> web.Response:
         return json_error(400, "'by' must be a whole number")
     stop = bool(body.get("stop"))
     reset = bool(body.get("reset"))
+    release = bool(body.get("release"))
     if reset and body.get("visits"):
         return json_error(400, "'reset' answers a loop limit, not a visit limit")
+    if release and not body.get("visits"):
+        return json_error(400, "'release' answers a visit limit (visits: true)")
     # ``visits: true`` answers a ``visit_limit`` hold (the chart's
     # max_visits) instead of a loop's ``loop_limit``.
     if body.get("visits"):
-        extend = functools.partial(cflow2_runtime.extend_visits, node, by, stop=stop)
+        extend = functools.partial(cflow2_runtime.extend_visits, node, by, stop=stop,
+                                   **({"release": True} if release else {}))
     else:
         extend = functools.partial(cflow2_runtime.extend_loop, node, by, stop=stop,
                                    reset=reset)

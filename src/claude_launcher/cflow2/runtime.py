@@ -1072,10 +1072,39 @@ def _max_visits(r: Run, key: str) -> Optional[int]:
     return base + int((r.state.get("visit_extra") or {}).get(key) or 0)
 
 
+def _visit_hold_of(r: Run, iid: str) -> Optional[Dict[str, Any]]:
+    """The ``visit_hold`` policy (claunch-fb1ej) that answers a visit limit
+    parked on instance ``iid``: the one its parent loop declares when ``iid``
+    is that loop's body, else ``None`` (the plain hold)."""
+    inst = r.inst.get(iid) or {}
+    parent = inst.get("parent")
+    if not parent or parent not in r.inst or inst.get("role") != "body":
+        return None
+    pnode = r.chart.node(r.inst[parent]["node"])
+    if pnode.type != ir.T_LOOP:
+        return None
+    return pnode.get("visit_hold") or None
+
+
+def _visit_hold_view(hold: Dict[str, Any], opened_at: Optional[float]) -> Dict[str, Any]:
+    """What a visit-limit entry carries of its loop's ``visit_hold``: the
+    raises, the input a release turns off, and when the timeout releases."""
+    out: Dict[str, Any] = {"extend": list(hold.get("extend") or []),
+                           "release": hold.get("release"),
+                           "timeout": hold.get("timeout")}
+    if hold.get("timeout") and isinstance(opened_at, (int, float)):
+        out["deadline"] = float(opened_at) + float(hold["timeout"])
+    return out
+
+
 def _visit_limit(r: Run, iid: str, node: ir.Node) -> None:
     """Entering ``node`` once more would pass the run's ``max_visits``: the
     instance is parked before its body starts and the run holds for a person
-    (``claunch cflow2 extend --visits``). Only this instance waits."""
+    (``claunch cflow2 extend --visits``). Only this instance waits.
+
+    When ``node`` is the body of a loop that declares ``visit_hold``
+    (claunch-fb1ej), the hold carries that policy: its raises, its release,
+    and a deadline after which :func:`_tick_time` applies the release."""
     key = node_key(node)
     inst = r.inst[iid]
     inst["await"] = AW_LIMIT
@@ -1084,9 +1113,75 @@ def _visit_limit(r: Run, iid: str, node: ir.Node) -> None:
     approval = {"kind": HOLD_VISIT, "instance": iid, "node": node.id,
                 "label": shown_label(r.chart, node), "visits": visits,
                 "max": _max_visits(r, key), "opened_at": r.now}
+    hold = _visit_hold_of(r, iid)
+    if hold:
+        approval["visit_hold"] = _visit_hold_view(hold, r.now)
+        if hold.get("timeout"):
+            inst["frame"]["release_at"] = r.now + float(hold["timeout"])
     r.state.setdefault("approvals", []).append(approval)
     r.emit("waiting", node=node.id, instance=iid, kind=HOLD_VISIT, visits=visits,
            max=approval["max"])
+
+
+def _visit_release(r: Run, iid: str, by: str) -> None:
+    """Release a visit limit parked on a loop body (claunch-fb1ej): write the
+    loop's ``visit_hold.release`` input false and finish the parked body
+    ``ok`` without running it, so the loop's guard -- read again as the body
+    finishes -- ends the loop normally. ``by`` is who released it: the
+    person (``user``) or the hold's own timeout (``timeout``)."""
+    n = r.node_of(iid)
+    key = node_key(n)
+    hold = _visit_hold_of(r, iid) or {}
+    name = hold.get("release")
+    if not name:
+        raise FlowError(f"{shown_label(r.chart, n) or n.id}: its visit limit declares no "
+                        f"release (loop.visit_hold.release); extend or stop it")
+    inst = r.inst[iid]
+    inst["await"] = None
+    inst["frame"].pop("visit_limit", None)
+    inst["frame"].pop("release_at", None)
+    r.state["approvals"] = [a for a in r.state.get("approvals", [])
+                            if a.get("instance") != iid]
+    data = r.state.setdefault("data", {})
+    current = dict(data.get("inputs") or {})
+    was = current.get(name)
+    current[name] = False
+    data["inputs"] = current
+    r.emit("input_set", name=name, value=False, by=by)
+    r.events[-1]["was"] = was
+    r.emit("selected", node=n.id, instance=iid, option="release", by=by, kind=HOLD_VISIT)
+    _visit_budget_reset(r, n)
+    _complete(r, iid, ir.OUTCOME_OK,
+              {"reason": "visit_limit", "released": name, "by": by,
+               "visits": r.state["visits"].get(key)})
+
+
+def _visit_budget_reset(r: Run, body: ir.Node) -> None:
+    """Give a released loop body a fresh visit budget (claunch-fb1ej): the
+    body and every node under it may again be entered ``max_visits`` times
+    from now on, so a later run of the same loop (its input turned back on)
+    runs its body instead of parking on the limit it already reached.
+
+    ``visits`` keeps the counts -- ``$visits`` reads them and the dashboard
+    shows them -- and ``visit_extra`` rises to ``visits`` (never lowered: a
+    raise a person gave earlier stays), so the limit ``base + visit_extra``
+    sits ``base`` entries above the count reached. Visit counts are per node
+    key across the run, so a node under the body that is also entered from
+    outside it gets the same raise on that outside path."""
+    base = (r.chart.meta or {}).get("max_visits")
+    try:
+        base = ir.DEFAULT_MAX_VISITS if base is None else int(base)
+    except (TypeError, ValueError):
+        base = ir.DEFAULT_MAX_VISITS
+    if base == 0:
+        return
+    visits = r.state.get("visits") or {}
+    extra = r.state.setdefault("visit_extra", {})
+    for node in ir.subtree_nodes(r.chart, body.id):
+        key = node_key(node)
+        need = int(visits.get(key) or 0)
+        if need > int(extra.get(key) or 0):
+            extra[key] = need
 
 
 def _enter_child(r: Run, parent: str, node_id: Optional[str], role: str,
@@ -6872,15 +6967,25 @@ def extend_loop(node: Optional[str] = None, by: int = 1, *, stop: bool = False,
 
 
 def extend_visits(node: Optional[str] = None, by: int = 1, *, stop: bool = False,
+                  release: bool = False,
                   cwd: Optional[str] = None, scope: Optional[str] = None,
                   now: Optional[float] = None) -> Dict[str, Any]:
     """Answer a ``visit_limit``: allow the node ``by`` more visits over the
-    run (its parked instance then starts), or ``stop`` it (the instance
-    finishes ``fail``)."""
+    run (its parked instance then starts), ``stop`` it (the instance
+    finishes ``fail``), or ``release`` it -- only for a loop body whose loop
+    declares ``visit_hold.release`` (claunch-fb1ej): the input is written
+    false and the body finishes ``ok`` unrun, so the loop ends normally."""
+    if stop and release:
+        raise FlowError("stop and release are two answers; give one")
+
     def op(r: Run) -> None:
         _require_progress(r)
         iid = _find(r, node, (AW_LIMIT,), "visit limit",
                     pred=lambda i: bool(r.inst[i]["frame"].get("visit_limit")))
+        if release:
+            _person_acted(r)
+            _visit_release(r, iid, CALLER_USER)
+            return
         n = r.node_of(iid)
         key = node_key(n)
         if not stop and by < 1:
@@ -6888,6 +6993,7 @@ def extend_visits(node: Optional[str] = None, by: int = 1, *, stop: bool = False
         inst = r.inst[iid]
         inst["await"] = None
         inst["frame"].pop("visit_limit", None)
+        inst["frame"].pop("release_at", None)
         r.state["approvals"] = [a for a in r.state.get("approvals", [])
                                 if a.get("instance") != iid]
         if stop:
@@ -8422,6 +8528,13 @@ def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
                     _complete(r, iid, ir.OUTCOME_TIMEOUT, {"seconds": node.get("seconds")})
                 fired = True
                 break
+            if inst.get("await") == AW_LIMIT and frame.get("visit_limit") \
+                    and frame.get("release_at") is not None and r.now >= frame["release_at"]:
+                # nobody answered a visit_hold in time (claunch-fb1ej): its
+                # timeout applies the release
+                _visit_release(r, iid, "timeout")
+                fired = True
+                break
             if inst.get("await") == AW_CHOOSE and frame.get("held") \
                     and r.now >= _held_opens(r, node, frame["held"]):
                 if _release_hold(r, iid, node):
@@ -9635,10 +9748,16 @@ def describe(r: Run) -> Dict[str, Any]:
                 asks.append(_describe_ask(r, iid, node, rec, env))
         elif aw == AW_LIMIT and inst["frame"].get("visit_limit"):
             key = node_key(node)
-            visit_limits.append({"instance": iid, "node": node.id, "label": shown_label(r.chart, node),
-                                 "visits": (s.get("visits") or {}).get(key),
-                                 "max": _max_visits(r, key),
-                                 **_opened_at(r, iid, HOLD_VISIT)})
+            entry = {"instance": iid, "node": node.id, "label": shown_label(r.chart, node),
+                     "visits": (s.get("visits") or {}).get(key),
+                     "max": _max_visits(r, key),
+                     **_opened_at(r, iid, HOLD_VISIT)}
+            hold = _visit_hold_of(r, iid)
+            if hold:
+                entry["visit_hold"] = _visit_hold_view(hold, entry.get("opened_at"))
+                if inst["frame"].get("release_at") is not None:
+                    entry["visit_hold"]["deadline"] = float(inst["frame"]["release_at"])
+            visit_limits.append(entry)
         elif aw == AW_LIMIT:
             limit = {"instance": iid, "node": node.id, "label": shown_label(r.chart, node),
                      "iterations": _loop_count(inst["frame"]),

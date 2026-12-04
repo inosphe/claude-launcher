@@ -28700,15 +28700,16 @@ function termCflow2Answers(r, a, session) {
     }));
   }
   if (a.kind === "loop_limit" || a.kind === "visit_limit") {
-    return withWake(cf2LimitPresses(a.kind === "visit_limit", a.max).map(([label, , extra]) => ({
-      label,
-      ...(extra.by ? { cls: "approve" } : {}),
-      ...(extra.stop ? { title: "it finishes with outcome fail" } : {}),
-      path: "/api/cflow2/extend",
-      body: { ...body, ...extra },
-      ask: extra.by ? `${label} at ${what}?`
-        : "Stop here? It finishes with outcome fail.",
-    })));
+    return withWake(cf2LimitPresses(a.kind === "visit_limit", a.max, a.visit_hold)
+      .map(([label, , extra]) => ({
+        label,
+        ...(extra.by || extra.release ? { cls: "approve" } : {}),
+        ...(extra.stop ? { title: "it finishes with outcome fail" } : {}),
+        path: "/api/cflow2/extend",
+        body: { ...body, ...extra },
+        ask: extra.by || extra.release ? `${label} at ${what}?`
+          : "Stop here? It finishes with outcome fail.",
+      })));
   }
   return [];
 }
@@ -59843,11 +59844,28 @@ function cf2AskLegendItems(opts, isBrief) {
    await-landing loop at max 5 gets 1 and 3 -- 15 there would open three
    times the loop's own ceiling (claunch-gpgw1). Without a usable max the old
    fixed pair stands, so a card drawn from an older payload still works. A
-   visit limit raises by one. The engine's reset of a loop's count stays on
-   the API and CLI, not on the card (claunch-n6ms0). */
-function cf2LimitPresses(visitsKind, max) {
+   visit limit raises by one -- unless its loop declares `visit_hold`
+   (claunch-fb1ej): then one press per declared raise, a release (the
+   declared input written false, the loop ends and the run goes on) and stop.
+   The engine's reset of a loop's count stays on the API and CLI, not on the
+   card (claunch-n6ms0). */
+function cf2LimitPresses(visitsKind, max, hold) {
   const stop = ["end it here: it finishes with outcome fail and the run follows that",
                 { stop: true }];
+  if (visitsKind && hold && ((hold.extend || []).length || hold.release)) {
+    const out = (hold.extend || []).map((n) => [
+      `Allow ${n} more visits`, `raise the limit by ${n}: the node may be entered ${n} more times`,
+      { by: Number(n), visits: true }]);
+    if (hold.release) {
+      out.push([`Release: ${hold.release} off, continue`,
+                `write ${hold.release} false and finish this visit without running it: ` +
+                "the loop ends and the run goes on normally" +
+                (hold.timeout ? ` (applied by itself after ${Math.round(hold.timeout)}s)` : ""),
+                { release: true, visits: true }]);
+    }
+    out.push(["Stop here", stop[0], { ...stop[1], visits: true }]);
+    return out;
+  }
   if (visitsKind) {
     return [["Allow one more visit", "raise the limit by one: the node may be entered once more",
              { by: 1, visits: true }],
@@ -62041,10 +62059,19 @@ function renderCflow2Into(box, data, ui, force = false) {
   }
   const limitCard = (lim, title, visitsKind) => {
     const card = cf2Card("limit", lim.label || lim.node, title);
-    const presses = cf2LimitPresses(visitsKind, lim.max);
+    const hold = visitsKind ? lim.visit_hold : null;
+    const presses = cf2LimitPresses(visitsKind, lim.max, hold);
+    if (hold && hold.release && hold.deadline) {
+      // claunch-fb1ej: the hold releases by itself at its deadline
+      const left = Math.max(0, Math.round(Number(hold.deadline) - Date.now() / 1000));
+      card.appendChild(el("div", "cf2-limit-timeout",
+        `no answer by ${new Date(Number(hold.deadline) * 1000).toLocaleTimeString()} ` +
+        `(${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} left): ` +
+        `${hold.release} is set false and the run goes on`));
+    }
     const row = el("div", "cf2-press");
     for (const [label, , extra] of presses) {
-      const b = el("button", extra.by ? "wf-btn sm approve" : "wf-btn sm", label);
+      const b = el("button", extra.by || extra.release ? "wf-btn sm approve" : "wf-btn sm", label);
       b.title = withWake(extra.stop ? "it finishes with outcome fail" : "");
       b.addEventListener("click", async () => {
         if (extra.stop && !confirm("Stop here? It finishes with outcome fail.")) return;

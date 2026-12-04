@@ -90,7 +90,8 @@ def extend(cwd: str, scope: Optional[str], args: Dict[str, Any]) -> Dict[str, An
     if kind == "visits":
         if reset:
             raise runtime.FlowError("'reset' answers a loop limit, not a visit limit")
-        return runtime.extend_visits(node, by, stop=stop, cwd=cwd, scope=scope or None)
+        extra = {"release": True} if args.get("release") else {}
+        return runtime.extend_visits(node, by, stop=stop, cwd=cwd, scope=scope or None, **extra)
     return runtime.extend_loop(node, by, stop=stop, reset=reset, cwd=cwd, scope=scope or None)
 
 

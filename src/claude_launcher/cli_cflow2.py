@@ -453,8 +453,18 @@ def _print_status(payload: Dict[str, Any], as_json: bool) -> None:
         print("  acceptance failed: " + ", ".join(str(x.get("id")) for x in acc.get("failed")
                                                  or []) + " (claunch cflow2 approve acceptance)")
     for lim in payload.get("visit_limits") or []:
+        hold = lim.get("visit_hold") or {}
+        answers = "--by N | --stop" + (" | --release" if hold.get("release") else "")
         print(f"  visit limit {lim['instance']}: {lim['visits']}/{lim['max']} "
-              f"(claunch cflow2 extend --visits {lim['instance']} [--by N | --stop])")
+              f"(claunch cflow2 extend --visits {lim['instance']} [{answers}])")
+        if hold.get("release"):
+            when = ""
+            if hold.get("deadline"):
+                import datetime as _dt
+                when = (" -- released by itself at " + _dt.datetime.fromtimestamp(
+                    float(hold["deadline"])).strftime("%H:%M:%S"))
+            print(f"    visit_hold: extend {hold.get('extend') or []}, release sets "
+                  f"{hold['release']} false{when}")
     for lim in payload.get("loop_limits") or []:
         print(f"  loop limit {lim['instance']}: {lim['iterations']}/{lim['max']} "
               f"(claunch cflow2 extend {lim['instance']} [--by N | --stop])")
@@ -798,8 +808,11 @@ def _cmd_extend(args: argparse.Namespace) -> int:
     if args.visits:
         if args.reset:
             raise SystemExit("error: --reset answers a loop limit, not --visits")
-        payload = runtime.extend_visits(args.node, args.by, stop=args.stop, cwd=cwd,
-                                        scope=args.scope)
+    elif args.release:
+        raise SystemExit("error: --release answers a visit limit (--visits)")
+    if args.visits:
+        payload = runtime.extend_visits(args.node, args.by, stop=args.stop,
+                                        release=args.release, cwd=cwd, scope=args.scope)
     else:
         payload = runtime.extend_loop(args.node, args.by, stop=args.stop, reset=args.reset,
                                       cwd=cwd, scope=args.scope)
@@ -1274,6 +1287,9 @@ def register(sub) -> None:
     g.add_argument("--reset", action="store_true",
                    help="reset the loop's count to 0: it gets its full max again and "
                    "earlier extensions are dropped (--by is ignored)")
+    g.add_argument("--release", action="store_true",
+                   help="with --visits, for a loop body whose loop declares "
+                   "visit_hold.release: write that input false and end the loop normally")
     q.add_argument("--visits", action="store_true",
                    help="answer a visit_limit (a node past the run's max_visits) instead of "
                    "a loop's max: --by more visits, or --stop")
