@@ -342,6 +342,24 @@ def test_a_git_that_cannot_answer_keeps_every_candidate(repo, monkeypatch):
     assert "ancestor" in kept["why"]
 
 
+def test_a_guarded_head_list_that_cannot_be_read_keeps_every_candidate(repo, monkeypatch):
+    """The other ``None``: ``_heads_without_branch_evidence`` cannot tell
+    which checkouts have a branch behind them, so every checkout is asked
+    about. Same safe direction, different place -- without this the second
+    branch could stop leaning anywhere and nothing would notice."""
+    now = int(time.time())
+    old = _commit(repo, "old.txt", at=now - 60 * 86400)
+    _commit(repo, "head.txt", at=now)
+    ref = _preview(repo, "old", old)
+    _git(repo, "worktree", "add", "--detach", str(repo.parent / "wt"), old)
+    monkeypatch.setattr(pr, "_heads_without_branch_evidence", lambda *a, **k: None)
+
+    plan = pr.plan(str(repo), older_than_days=30, now=now)
+    assert plan["candidates"] == []
+    kept = next(r for r in plan["kept"] if r["ref"] == ref)
+    assert "ancestor" in kept["why"]
+
+
 def test_the_probe_leaves_the_repository_alone(repo):
     """An empty transaction: it answers "does this git have ``start``" and
     writes nothing, whichever way it answers."""

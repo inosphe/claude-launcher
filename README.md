@@ -6365,11 +6365,11 @@ commit (for such a checkout that ref is often the only evidence `claunch
 worktree prune` has, and `cli_worktree._reachable` asks the same descendant
 question), a live session works on its branch, or a landing row of a run that
 has not finished reads it with that row still unsettled. Deletion is one `git
-update-ref --stdin` transaction carrying the sha the plan read. A ``prepare``
+update-ref --stdin` transaction carrying the sha the plan read. A `prepare`
 that refuses (a ref moved since the plan was read) leaves every ref where it
 was and lists each candidate as failed — on a git with transactions (2.30 and
 newer) the batch is all or nothing, and the one-at-a-time fallback is used only
-on a git without ``start``. The deletion is a person's, like `--clean`: the
+on a git without `start`. The deletion is a person's, like `--clean`: the
 daemon refuses it from a managed session, and it needs a daemon that has `GET
 /api/preview-refs` (restart to load it).
 
