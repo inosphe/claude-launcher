@@ -28,7 +28,19 @@ they press **nudge** in that pane. You receive a block starting
 `[claunch nudge]` in your terminal: it carries their optional note and the
 offset your unread output starts at. Answer it with `shell_read` and no
 `offset` — that reads exactly those bytes. Nothing was typed into the shell
-by the nudge.
+by the nudge. The same block arrives on its own (`shell activity`) when
+the shell is used.
+
+When what you read calls for a command in that shell (a step that needs
+the user's privileges, a login, a machine-local tool), ask the user to run
+it — the block's last lines say so too:
+
+1. `shell_suggest(text="<exact input>", why="<one sentence>")` queues it
+   in the CLI pane and answers with its id (`sh-xxxxxx`).
+2. Tell the user what you proposed and why, naming that id.
+3. `shell_suggestions` shows if it was accepted, rejected or still
+   pending; `shell_withdraw` takes it back.
+4. Once it is accepted, `shell_read` with no `offset` reads its output.
 
 There is no tool that types into the shell, and no argument that names
 another session's shell: a proposal belongs to the session that makes it,
