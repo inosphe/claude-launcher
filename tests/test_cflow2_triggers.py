@@ -828,6 +828,27 @@ def test_landing_queue_tool_lists_and_marks_a_v2_collection(tmp_path, monkeypatc
     assert v1_mcp._seen_run is None  # the v2 payload does not arm the v1 fence
 
 
+def test_landing_queue_on_a_v2_run_without_a_landing_collection_names_where_the_request_is(
+        tmp_path, monkeypatch):
+    # s6451-ea (gds6, 2026-12-04, claunch-n9olu): a worker's v2 run declares no
+    # 'landing' collection; the tool lists what a run receives, and the worker's
+    # own request is in its parent's queue. The refusal said "v1 tools do not
+    # reach it ... flow_status", which answers neither.
+    _, work = _dirs(tmp_path)
+    _start(work, WORKER, "w1")
+    monkeypatch.chdir(work)
+    monkeypatch.setenv(state_mod.SESSION_ENV, "w1")
+    with pytest.raises(engine.CflowError) as err:
+        v1_mcp.call_tool("landing_queue", {})
+    text = str(err.value)
+    assert "declares no 'landing' collection" in text
+    assert "landing request routed" in text and "landed-check" in text
+    assert "v1 tools" not in text and "flow_status" not in text
+    # the other v1 tools keep their v2 pointer
+    with pytest.raises(engine.CflowError, match="flow_select"):
+        v1_mcp.call_tool("select", {"option": "x"})
+
+
 # -- leader: (claunch-yq80p.9) ---------------------------------------------------------
 
 MID = """cflow: 2
