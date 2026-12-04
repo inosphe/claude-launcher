@@ -534,8 +534,9 @@ class PoolScheduler:
         run = (self.baselines.get(workspace, key) or {}).get("run") or {}
         state = run.get("state")
         if state == "failed":
-            return (f"the baseline of {workspace} on {key} failed: {run.get('reason') or '?'}; "
-                    "a person runs it again from the pool page")
+            # No place named for the person's next step: the pool page puts the
+            # run-again button on the worker's own row (claunch-i5bqz.29).
+            return f"the baseline of {workspace} on {key} failed: {run.get('reason') or '?'}"
         if state == "running":
             return (f"the baseline of {workspace} on {key} is running (attempt "
                     f"{run.get('attempts')}) and is not ready")

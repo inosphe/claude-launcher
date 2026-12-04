@@ -2208,7 +2208,8 @@ def test_a_worker_says_why_it_takes_no_work(tmp_path, repo):
     assert out["no_baseline"][0]["workspace"] == "claunch"
     assert "is running (attempt 1)" in out["running"][0]["text"]
     assert _codes(out["failed"]) == ["baseline"]
-    assert "UnknownIssuer" in out["failed"][0]["text"] and "runs it again" in out["failed"][0]["text"]
+    assert "UnknownIssuer" in out["failed"][0]["text"]
+    assert "pool page" not in out["failed"][0]["text"]  # the page puts the button on the worker's row
     assert out["ready"] == []
     assert _codes(out["policy"]) == ["policy"] and "the machine is in use" in out["policy"][0]["text"]
     assert _codes(out["budget"]) == ["budget"] and "1/1" in out["budget"][0]["text"]

@@ -46,6 +46,7 @@ import logging
 import os
 import secrets
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -324,6 +325,11 @@ class WorkerProcess:
         kind = getattr(conn.transport, "kind", None)
         return kind if kind in ("lan", "relay") else None
 
+    def _started_iso(self) -> str:
+        """When this process started, fixed at construction: every heartbeat of
+        one process carries the same value, a restart carries a new one."""
+        return datetime.fromtimestamp(self.started_at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
     def _workspaces(self) -> List[str]:
         return sorted(self.cfg.get("workspaces") or {})
 
@@ -339,6 +345,7 @@ class WorkerProcess:
                 "version": __version__, "workspaces": self._workspaces(),
                 "budget": self._budget_doc(), "enroll_secret": secret,
                 "transport": self._transport_kind(conn),
+                "process_started_at": self._started_iso(),
             }, auth=False)
             if status != 202:
                 conn.status, conn.error = "error", f"register: HTTP {status} {answer.get('code') or ''}"
@@ -386,6 +393,7 @@ class WorkerProcess:
             "workspaces": self._workspaces(),
             "budget": self._budget_doc(),
             "transport": self._transport_kind(conn),
+            "process_started_at": self._started_iso(),
             "policy_state": self.policy_state(),
             "config": wc.remote_view(self.cfg),
             "last_change": copy.deepcopy(self.cfg.get("last_change")),

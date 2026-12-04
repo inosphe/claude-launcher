@@ -704,3 +704,37 @@ def test_a_heartbeat_does_not_count_as_progress(tmp_path):
     # A new phase report is what moves it.
     pool.progress(rec, lid, {"protocol": 1, "phase": "reporting", "detail": ""})
     assert pool.leases[lid]["last_progress"] == clock.now
+
+
+# ---- process start time (claunch-i5bqz.29) ---------------------------------- #
+
+def test_process_started_at_is_stored_and_a_restart_changes_it(tmp_path):
+    pool = _pool(tmp_path)
+    pool.register({"protocol": 1, "name": "w1", "platform": dict(PLATFORM), "version": "0.1",
+                   "workspaces": ["claunch"], "enroll_secret": SECRET,
+                   "process_started_at": "2026-12-04T06:50:12Z"})
+    assert pool.list_workers()[0]["process_started_at"] == "2026-12-04T06:50:12Z"
+    wid = pool.list_workers()[0]["worker_id"]
+    pool.approve(wid)
+    rec = pool.workers[wid]
+    # Every heartbeat of one process carries the same value; the record keeps it.
+    pool.heartbeat(rec, {"protocol": 1, "process_started_at": "2026-12-04T06:50:12Z"})
+    assert pool.list_workers()[0]["process_started_at"] == "2026-12-04T06:50:12Z"
+    # A restart sends a new one, an offset time is normalised to UTC.
+    pool.heartbeat(rec, {"protocol": 1, "process_started_at": "2026-12-04T16:10:00+09:00"})
+    assert pool.list_workers()[0]["process_started_at"] == "2026-12-04T07:10:00Z"
+
+
+def test_a_worker_without_process_started_at_keeps_none_and_junk_is_ignored(tmp_path):
+    pool = _pool(tmp_path)
+    _register(pool)
+    wid = pool.list_workers()[0]["worker_id"]
+    rec = pool.workers[wid]
+    assert pool.list_workers()[0]["process_started_at"] is None
+    pool.heartbeat(rec, {"protocol": 1})
+    pool.heartbeat(rec, {"protocol": 1, "process_started_at": "yesterday"})
+    pool.heartbeat(rec, {"protocol": 1, "process_started_at": 12345})
+    assert pool.list_workers()[0]["process_started_at"] is None
+    pool.heartbeat(rec, {"protocol": 1, "process_started_at": "2026-12-04T06:50:12Z"})
+    pool.heartbeat(rec, {"protocol": 1})
+    assert pool.list_workers()[0]["process_started_at"] == "2026-12-04T06:50:12Z"
