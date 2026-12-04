@@ -16,6 +16,9 @@
    - opened, every name is in the list and the card is still shorter than the
      viewport; the open state survives a re-render (the dashboard poll
      re-renders the home page);
+   - the opened list keeps its scroll position (by the row in view, so a mesh
+     added above does not move it) and the button keeps the focus across a
+     re-render and a press;
    - pressing it again folds the list back to six;
    - the head still links to #/mesh. */
 const assert = require("node:assert/strict");
@@ -79,6 +82,13 @@ async function measure(browser, viewport) {
       more: more ? { text: more.textContent, h: Math.round(more.getBoundingClientRect().height),
                      expanded: more.getAttribute("aria-expanded") } : null,
       listScrolls: list ? list.scrollHeight > list.clientHeight : false,
+      scrollTop: list ? Math.round(list.scrollTop) : null,
+      topRow: list ? (() => {
+        const lt = list.getBoundingClientRect().top;
+        const row = [...list.children].find((li) => li.getBoundingClientRect().bottom > lt + 1);
+        return row ? row.title : null;
+      })() : null,
+      focused: !!(more && document.activeElement === more),
       head: head ? head.getAttribute("href") : null,
       anchorAround: !!c.closest("a"),
       hash: location.hash,
@@ -108,15 +118,36 @@ async function measure(browser, viewport) {
   assert.ok(c.listScrolls, `the opened list scrolls in its own cap at ${at(c)}`);
   assert.ok(c.height < c.viewport, `opened, the card still fits the screen at ${at(c)}`);
 
-  // The poll re-renders the home page; the opened list stays open.
+  assert.ok(c.focused, `the pressed button keeps the focus at ${at(c)}`);
+
+  // The poll re-renders the home page; the opened list stays open, scrolled
+  // where it was, with the focus still on the button.
+  await page.evaluate(() => { document.querySelector("#home-view .home-mesh-list").scrollTop = 2000; });
+  const before = await card();
   await page.evaluate(() => renderHome());
   c = await card();
   assert.equal(c.items, 300, `a re-render keeps it open at ${at(c)}`);
+  assert.ok(before.scrollTop > 0, `the list scrolled before the re-render at ${at(before)}`);
+  assert.equal(c.scrollTop, before.scrollTop, `a re-render keeps the scroll position at ${at(c)}`);
+  assert.equal(c.topRow, before.topRow, `a re-render keeps the row in view at ${at(c)}`);
+  assert.ok(c.focused, `a re-render keeps the focus on the button at ${at(c)}`);
+
+  // A mesh appears above the row in view between two renders: the same row
+  // stays in view (restored by name, not by pixels).
+  await page.evaluate((meshes) => {
+    meshCache = [{ name: "parent-000000000000", member_count: 2, members: [], roles: {} }, ...meshes];
+    renderHome();
+  }, MESHES);
+  c = await card();
+  assert.equal(c.topRow, before.topRow, `a mesh added above keeps the same row in view at ${at(c)}`);
+  assert.ok(c.scrollTop > before.scrollTop, `the list moved down by the added row at ${at(c)}`);
+  await page.evaluate((meshes) => { meshCache = meshes; renderHome(); }, MESHES);
 
   await page.locator("#home-view .home-mesh-more").click();
   c = await card();
   assert.equal(c.items, 6, `pressing again folds it back at ${at(c)}`);
   assert.equal(c.more.text, "+294 more");
+  assert.ok(c.focused, `folding keeps the focus on the button at ${at(c)}`);
 
   // A few meshes: no button, every name shown.
   await page.evaluate((meshes) => { meshCache = meshes.slice(0, 3); renderHome(); }, MESHES);

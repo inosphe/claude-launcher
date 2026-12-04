@@ -38721,10 +38721,55 @@ function homeMeshCard() {
     const more = el("button", "home-mesh-more", open ? "Show fewer" : `+${hidden} more`);
     more.type = "button";
     more.setAttribute("aria-expanded", open ? "true" : "false");
-    more.onclick = () => { homeMeshOpen = !open; renderHome(); };
+    more.onclick = () => {
+      homeMeshOpen = !open;
+      homeMeshFocusNext = true;
+      renderHome();
+    };
     card.appendChild(more);
   }
   return card;
+}
+
+/* renderHome rebuilds every card, so the opened list would come back
+   scrolled to the top and the button would lose focus each time the session
+   poll or the mesh poll re-renders the home page (claunch-xwmw2 review).
+   Keep both across the rebuild. The scroll position is kept as the name of
+   the first row in view plus how far into it the list was scrolled, so a
+   mesh added or removed above it between renders does not move the reader
+   to another row. When that row is gone, it falls back to the old scrollTop
+   in pixels, which then lands wherever the new list puts that offset. */
+let homeMeshFocusNext = false;
+
+function homeMeshKeep() {
+  const card = document.querySelector("#home-view .home-mesh");
+  const focused = homeMeshFocusNext
+    || !!(card && document.activeElement
+      && document.activeElement.classList.contains("home-mesh-more")
+      && card.contains(document.activeElement));
+  homeMeshFocusNext = false;
+  const list = card && card.querySelector(".home-mesh-list.open");
+  if (!list || !list.scrollTop) return { focused, name: null, offset: 0, top: 0 };
+  const top = list.scrollTop;
+  for (const item of list.children) {
+    if (item.offsetTop + item.offsetHeight > top) {
+      return { focused, name: item.title, offset: top - item.offsetTop, top };
+    }
+  }
+  return { focused, name: null, offset: 0, top };
+}
+
+function homeMeshRestore(kept) {
+  const card = document.querySelector("#home-view .home-mesh");
+  if (!card || !kept) return;
+  const list = card.querySelector(".home-mesh-list.open");
+  if (list && kept.top) {
+    const row = kept.name
+      ? [...list.children].find((item) => item.title === kept.name) : null;
+    list.scrollTop = row ? row.offsetTop + kept.offset : kept.top;
+  }
+  const more = card.querySelector(".home-mesh-more");
+  if (kept.focused && more) more.focus({ preventScroll: true });
 }
 
 function plural(n, one, many) {
@@ -38734,6 +38779,7 @@ function plural(n, one, many) {
 function renderHome() {
   if (currentPage !== "home") return;
   const view = $("home-view");
+  const meshKept = homeMeshKeep();
   view.innerHTML = "";
 
   const grid = el("div", "home-grid");
@@ -38809,6 +38855,7 @@ function renderHome() {
   grid.appendChild(daemonCard());
 
   view.appendChild(grid);
+  homeMeshRestore(meshKept);
 }
 
 /* The daemon's own card: what is serving (from the last /api/daemon read;
