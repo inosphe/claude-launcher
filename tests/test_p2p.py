@@ -202,6 +202,106 @@ def test_the_daemon_starts_no_hub_when_off_or_without_aiortc(monkeypatch):
     assert main_mod._start_p2p({"p2p_enabled": True}, 1, "t") is None
 
 
+def _checksum_world(monkeypatch, *, impl="python", fast=True, agrees=True, named=True):
+    """Fake google_crc32c / crc32c / aiortc.rtcsctptransport in sys.modules."""
+    import sys
+    import types
+
+    slow = lambda data: 0xE3069283 if data == b"123456789" else 1  # noqa: E731
+    if impl is None:
+        monkeypatch.setitem(sys.modules, "google_crc32c", None)  # import fails
+    else:
+        monkeypatch.setitem(sys.modules, "google_crc32c",
+                            types.SimpleNamespace(implementation=impl, value=slow))
+    if fast:
+        c = (lambda data: slow(data)) if agrees else (lambda data: 7)
+        monkeypatch.setitem(sys.modules, "crc32c", types.SimpleNamespace(crc32c=c))
+    else:
+        monkeypatch.setitem(sys.modules, "crc32c", None)
+    transport = types.SimpleNamespace(crc32c=slow) if named else types.SimpleNamespace()
+    pkg = types.SimpleNamespace(rtcsctptransport=transport)
+    monkeypatch.setitem(sys.modules, "aiortc", pkg)
+    monkeypatch.setitem(sys.modules, "aiortc.rtcsctptransport", transport)
+    return slow, transport
+
+
+@pytest.mark.parametrize("impl", ["c", None])
+def test_a_c_build_or_no_google_crc32c_changes_nothing(monkeypatch, impl):
+    slow, transport = _checksum_world(monkeypatch, impl=impl)
+    assert p2p.fit_checksum() is None
+    assert transport.crc32c is slow
+
+
+def test_a_pure_python_checksum_is_swapped_for_crc32c(monkeypatch):
+    """claunch-5dhev: aiortc's SCTP transport gets crc32c's C function."""
+    import logging
+    import sys
+
+    slow, transport = _checksum_world(monkeypatch)
+    level, line = p2p.fit_checksum()
+    assert level == logging.INFO and "crc32c (C)" in line
+    assert transport.crc32c is sys.modules["crc32c"].crc32c
+
+
+@pytest.mark.parametrize("kw, why", [
+    ({"fast": False}, "crc32c not importable"),
+    ({"agrees": False}, "disagrees"),
+    ({"named": False}, "no longer names crc32c"),
+])
+def test_without_a_usable_swap_the_slow_path_stays_and_is_named(monkeypatch, kw, why):
+    import logging
+
+    slow, transport = _checksum_world(monkeypatch, **kw)
+    level, line = p2p.fit_checksum()
+    assert level == logging.WARNING
+    assert why in line and "install_freethreaded" in line
+    assert getattr(transport, "crc32c", slow) is slow
+
+
+@pytest.mark.parametrize("kw, level", [({}, "INFO"), ({"fast": False}, "WARNING")])
+def test_the_hub_start_logs_what_it_did_with_the_checksum(monkeypatch, caplog, kw, level):
+    import logging
+
+    from claude_launcher.daemon import __main__ as main_mod
+
+    _checksum_world(monkeypatch, **kw)
+
+    class _Hub:
+        def __init__(self, **kw):
+            self.stun, self.predict = kw["stun"], kw["predict"]
+
+        def warm(self):
+            pass
+
+    monkeypatch.setattr(p2p, "_AIORTC", True)
+    monkeypatch.setattr(p2p, "Hub", _Hub)
+    with caplog.at_level(logging.INFO, logger=main_mod.log.name):
+        assert main_mod._start_p2p({"p2p_enabled": True}, 1, "t") is not None
+    hits = [r for r in caplog.records if "claunch-5dhev" in r.getMessage()]
+    assert [r.levelname for r in hits] == [level]
+
+
+def test_crc32c_gives_google_crc32cs_values():
+    """The swap is safe only while both give the same CRC32C for any input."""
+    import os
+    import warnings
+
+    crc32c = pytest.importorskip("crc32c")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        google_crc32c = pytest.importorskip("google_crc32c")
+    for n in (0, 1, 7, 12, 128, 1200, 8000):
+        data = os.urandom(n)
+        assert crc32c.crc32c(data) == google_crc32c.value(data), n
+
+
+@needs_aiortc
+def test_aiortc_still_names_the_checksum_the_swap_replaces():
+    from aiortc import rtcsctptransport
+
+    assert callable(getattr(rtcsctptransport, "crc32c", None))
+
+
 # --------------------------------------------------------------- the socket
 async def _serve(tmp_path, *, hub=True, predict=0):
     mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)

@@ -1465,6 +1465,9 @@ def _start_p2p(cfg: dict, port: int, token: str):
     if not p2p.available():
         log.info("P2P off: aiortc not installed (pip install 'claude-launcher[p2p]')")
         return None
+    said = p2p.fit_checksum()
+    if said:
+        log.log(*said)
     hub = p2p.Hub(
         local_port=port,
         token=token,

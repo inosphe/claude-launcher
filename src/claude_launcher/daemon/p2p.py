@@ -43,6 +43,7 @@ import json
 import logging
 import secrets
 import time
+import warnings
 from typing import Callable, Dict, List, Optional, Tuple
 
 import aiohttp
@@ -82,6 +83,49 @@ def available() -> bool:
         except Exception:  # noqa: BLE001 -- any import failure means "not here"
             _AIORTC = False
     return _AIORTC
+
+
+def fit_checksum() -> Optional[Tuple[int, str]]:
+    """Give aiortc's SCTP transport a C CRC32C when google-crc32c is the
+    pure-Python build; return the (log level, line) saying what was found.
+
+    aiortc checksums every SCTP packet with ``google_crc32c.value`` on the
+    event loop (``rtcsctptransport.py`` binds it as its module name
+    ``crc32c``). google-crc32c ships no free-threaded wheel and its source
+    build falls back to pure Python without libcrc32c, which cost 31-1,580 us
+    a packet and 6.2% of the loop's CPU (claunch-5dhev). The ``crc32c``
+    package (the ``p2p`` extra) has free-threaded wheels and gives the same
+    value; the module name is pointed at it. None when google-crc32c is the
+    C build or not there at all -- nothing to say."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            import google_crc32c
+    except Exception:  # noqa: BLE001 -- no aiortc checksum module, nothing to say
+        return None
+    if getattr(google_crc32c, "implementation", None) != "python":
+        return None
+    why = ""
+    try:
+        import crc32c
+        from aiortc import rtcsctptransport
+    except Exception as exc:  # noqa: BLE001 -- any import failure leaves the slow path
+        why = f"crc32c not importable ({exc})"
+    else:
+        fast = crc32c.crc32c
+        probe = b"123456789"
+        if getattr(rtcsctptransport, "crc32c", None) is None:
+            why = "aiortc's SCTP transport no longer names crc32c"
+        elif fast(probe) != google_crc32c.value(probe):
+            why = "crc32c disagrees with google-crc32c"
+        else:
+            rtcsctptransport.crc32c = fast
+            return (logging.INFO, "P2P: SCTP checksums use crc32c (C) in place of "
+                    "the pure-Python google-crc32c (claunch-5dhev)")
+    return (logging.WARNING,
+            f"P2P: google-crc32c is the pure-Python build and {why} -- every SCTP "
+            "packet's checksum runs in Python on the event loop (claunch-5dhev); "
+            "reinstall with tools/install_freethreaded.sh (.ps1 on Windows)")
 
 
 # ------------------------------------------------------------------ framing
