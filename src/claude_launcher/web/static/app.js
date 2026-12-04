@@ -38683,6 +38683,50 @@ function homeCard(title, href, subtitle) {
   return card;
 }
 
+/* The Mesh card (claunch-xwmw2). It used to be one subtitle joining every
+   mesh's name, and a machine with hundreds of `parent-<id>` meshes made it
+   taller than the screen. Now: a count, the first HOME_MESH_SHOWN names,
+   and a button for the rest. The opened list scrolls inside its own height
+   cap (style.css .home-mesh-list.open), so the card stays bounded either way.
+   The card is a div with only its head as the link: a button inside an <a>
+   would navigate on press. The open state outlives the re-render every poll
+   does. */
+const HOME_MESH_SHOWN = 6;
+let homeMeshOpen = false;
+
+function homeMeshCard() {
+  const card = el("div", "home-card home-mesh");
+  const head = el("a", "home-card-head");
+  head.href = "#/mesh";
+  head.appendChild(el("h3", null, "Mesh"));
+  head.appendChild(el("span", "home-go", "›"));
+  card.appendChild(head);
+  if (!meshCache.length) {
+    card.appendChild(el("p", "home-sub", "no meshes yet"));
+    return card;
+  }
+  card.appendChild(el("p", "home-sub", plural(meshCache.length, "mesh", "meshes")));
+  const hidden = Math.max(0, meshCache.length - HOME_MESH_SHOWN);
+  const open = homeMeshOpen && hidden > 0;
+  const list = el("ul", "home-mesh-list" + (open ? " open" : ""));
+  for (const m of open ? meshCache : meshCache.slice(0, HOME_MESH_SHOWN)) {
+    const item = el("li", "home-mesh-item");
+    item.appendChild(el("span", "home-row-name", m.name));
+    item.appendChild(el("span", "meta", String(m.member_count ?? (m.members || []).length)));
+    item.title = m.name;
+    list.appendChild(item);
+  }
+  card.appendChild(list);
+  if (hidden) {
+    const more = el("button", "home-mesh-more", open ? "Show fewer" : `+${hidden} more`);
+    more.type = "button";
+    more.setAttribute("aria-expanded", open ? "true" : "false");
+    more.onclick = () => { homeMeshOpen = !open; renderHome(); };
+    card.appendChild(more);
+  }
+  return card;
+}
+
 function plural(n, one, many) {
   return `${n} ${n === 1 ? one : many || one + "s"}`;
 }
@@ -38731,12 +38775,7 @@ function renderHome() {
   // only useful destination, and with something running it still is.
   grid.appendChild(sessions);
 
-  grid.appendChild(homeCard(
-    "Mesh", "#/mesh",
-    meshCache.length
-      ? meshCache.map((m) => `${m.name} (${m.member_count ?? m.members.length})`).join(" · ")
-      : "no meshes yet"
-  ));
+  grid.appendChild(homeMeshCard());
 
   const runs = cflowCache.filter((r) => r.status && r.status !== "idle");
   grid.appendChild(homeCard(
