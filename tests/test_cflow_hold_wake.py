@@ -256,7 +256,7 @@ def test_cflow2_cli_person_commands_nudge_the_driver(tmp_path, monkeypatch, caps
     cli_cflow2._cmd_move(ns(scope="drv", node="n", reason=None, approve=False, deny=False))
     cli_cflow2._cmd_report(ns(scope="drv", node="n", outcome="ok", value=None, reason=None))
     cli_cflow2._cmd_extend(ns(scope="drv", node="n", by=1, stop=False, reset=False,
-                              visits=False))
+                              visits=False, release=False))
 
     assert [s for s, _ in sent] == ["drv"] * 5
     assert sent[0][1] == cli_cflow2.NUDGE_SELECTED.format(option="yes", note="")
