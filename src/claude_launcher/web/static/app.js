@@ -6178,6 +6178,30 @@ function syncSessionGroupTabSearch(sessions = null) {
   }
 }
 
+/* On a phone the state chips sit on one line that scrolls sideways, and a
+   touch screen draws no scrollbar, so the chips past the right edge read as
+   cut off (claunch-w7jl5). `data-more` marks a row with chips still to scroll
+   to; the stylesheet fades the right edge while it is set. It is cleared once
+   the row is scrolled to its end, and it is never set on a row that wraps. */
+function syncChipOverflow() {
+  const row = $("session-chips");
+  if (!row || typeof row.addEventListener !== "function") return;
+  if (!row.dataset.overflowWired) {
+    row.dataset.overflowWired = "1";
+    row.addEventListener("scroll", syncChipOverflow, { passive: true });
+    // A foldable switching screens changes the row's width while the page
+    // stays open, and the window's `resize` event can fire before the media
+    // queries have re-laid the row, so the row itself is watched.
+    if (typeof ResizeObserver === "function") new ResizeObserver(syncChipOverflow).observe(row);
+    else window.addEventListener("resize", syncChipOverflow);
+  }
+  row.toggleAttribute("data-more", row.scrollWidth - row.clientWidth - row.scrollLeft > 1);
+}
+
+// The row is in the page's markup, so it can be wired and measured as soon as
+// this script runs, before any poll has answered.
+syncChipOverflow();
+
 function syncSessionFilters(sessions) {
   const list = $("session-list");
   if (!list) return;
@@ -6215,6 +6239,7 @@ function syncSessionFilters(sessions) {
       : sessionFilter.includes(filter);
     button.setAttribute("aria-pressed", String(pressed));
   }
+  syncChipOverflow();
   const searching = typeof sessionMatchesSearch === "function";
   const byName = new Map((sessions || []).map((s) => [s.name, s]));
   const rows = [...list.querySelectorAll("li[data-name]")];

@@ -13,8 +13,9 @@
      1. at 830px the row wraps: it does not scroll sideways (scrollWidth <=
         clientWidth), every chip lies inside the row and the viewport, and the
         chips keep their 26px height;
-     2. at 465px the last chip lies inside the viewport, or the row scrolls to
-        bring it there. */
+     2. at 465px the row, which scrolls sideways, fades its right edge while
+        chips are still to scroll to (data-more) and drops the fade once it is
+        scrolled to its end, where the last chip lies inside the viewport. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -95,6 +96,9 @@ const measure = (page) => page.evaluate(() => {
         assert.ok(c.right <= m.innerWidth + 0.5, `830px: every chip inside the viewport: ${seen}`);
         assert.ok(Math.abs(c.height - 26) < 1, `830px: chips keep 26px: ${JSON.stringify(c)}`);
       }
+      assert.ok(!(await page.evaluate(
+        () => document.querySelector(".session-filter-buttons").hasAttribute("data-more"))),
+        "830px: a wrapping row shows no fade");
       console.log(`chipoverflow 830: lines ${m.lines}, chip height ${m.last.height}, `
         + `row ${m.client}px, content ${m.scroll}px`);
       assert.deepEqual(errors, []);
@@ -104,20 +108,67 @@ const measure = (page) => page.evaluate(() => {
     // 2. a phone
     {
       const { context, page, errors } = await open(browser, 465, 900);
+      const fade = () => page.evaluate(() => {
+        const row = document.querySelector(".session-filter-buttons");
+        return {
+          more: row.hasAttribute("data-more"),
+          mask: getComputedStyle(row).maskImage || getComputedStyle(row).webkitMaskImage,
+        };
+      });
+      // The counts were rewritten after the page drew, which app.js measures after each
+      // poll; a scroll event on the row stands in for that here.
+      await page.evaluate(() => document.querySelector(".session-filter-buttons").dispatchEvent(new Event("scroll")));
+      await page.waitForTimeout(100);
       let m = await measure(page);
-      if (m.last.right > m.innerWidth + 0.5) {
-        await page.evaluate(() => {
-          const row = document.querySelector(".session-filter-buttons");
-          row.scrollLeft = row.scrollWidth;
-        });
-        await page.waitForTimeout(100);
-        m = await measure(page);
-      }
+      const seen0 = JSON.stringify({ ...m, chips: undefined });
+      assert.ok(m.scroll > m.client, `465px: the fixture row overflows: ${seen0}`);
+      // Chips are still to scroll to, so the right edge is faded and says so.
+      let f = await fade();
+      assert.ok(f.more && f.mask && f.mask !== "none",
+        `465px: an overflowing row shows a fade: ${JSON.stringify(f)} ${seen0}`);
+      // Scrolled to the end, the fade goes away and the last chip is inside the viewport.
+      await page.evaluate(() => {
+        const row = document.querySelector(".session-filter-buttons");
+        row.scrollLeft = row.scrollWidth;
+      });
+      await page.waitForTimeout(150);
+      m = await measure(page);
+      f = await fade();
       const seen = JSON.stringify({ ...m, chips: undefined });
       assert.ok(m.last.right <= m.innerWidth + 0.5 && m.last.right <= m.rowRight + 0.5,
         `465px: the last chip is reachable inside the viewport: ${seen}`);
+      assert.ok(!f.more && (!f.mask || f.mask === "none"),
+        `465px: no fade once the row is scrolled to its end: ${JSON.stringify(f)} ${seen}`);
       console.log(`chipoverflow 465: lines ${m.lines}, chip height ${m.last.height}, `
-        + `row ${m.client}px, content ${m.scroll}px`);
+        + `row ${m.client}px, content ${m.scroll}px, fade shown then cleared`);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    // 3. a window that changes width while the page stays open (a foldable
+    //    switching between its outer and inner screen)
+    {
+      const { context, page, errors } = await open(browser, 465, 900);
+      const state = () => page.evaluate(() => {
+        const row = document.querySelector(".session-filter-buttons");
+        return { more: row.hasAttribute("data-more"), scroll: row.scrollWidth, client: row.clientWidth,
+          wrap: getComputedStyle(row).flexWrap };
+      });
+      await page.evaluate(() => document.querySelector(".session-filter-buttons").dispatchEvent(new Event("scroll")));
+      await page.waitForTimeout(100);
+      let st = await state();
+      assert.ok(st.more && st.wrap === "nowrap", `465px: scrolling row with a fade: ${JSON.stringify(st)}`);
+      await page.setViewportSize({ width: 830, height: 600 });
+      await page.waitForTimeout(250);
+      st = await state();
+      assert.ok(!st.more && st.wrap === "wrap" && st.scroll <= st.client,
+        `465 -> 830px: the row wraps and drops the fade: ${JSON.stringify(st)}`);
+      await page.setViewportSize({ width: 465, height: 900 });
+      await page.waitForTimeout(250);
+      st = await state();
+      assert.ok(st.more && st.wrap === "nowrap",
+        `830 -> 465px: the row scrolls again and shows the fade: ${JSON.stringify(st)}`);
+      console.log("chipoverflow resize: 465 -> 830 -> 465 follows the width");
       assert.deepEqual(errors, []);
       await context.close();
     }

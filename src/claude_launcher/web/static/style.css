@@ -8658,6 +8658,11 @@ body.embed #main { width: 100%; }
   #mobile-top :is(#m-menu, #m-more, #m-notice-bell) { min-width: var(--tap-min); min-height: var(--tap-min); }
   /* chip rows: one line, sideways scroll */
   .session-filter-buttons { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
+  /* chips still to scroll to: fade the right edge; app.js clears data-more at the end */
+  .session-filter-buttons[data-more] {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  }
   .session-filters button { flex: 0 0 auto; padding: 3px 8px; }
   .seq-tabs:not(.beads-filters) { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
   .seq-tabs:not(.beads-filters) > .seq-tab { flex-shrink: 0; }

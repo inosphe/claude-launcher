@@ -177,7 +177,8 @@ ctx.set("current");
 // line that scrolls sideways (claunch-w7jl5).
 const baseRow = css.match(/^\.session-filter-buttons\s*\{[^}]*\}/m);
 check("buttons wrap above a phone", !!baseRow && /flex-wrap:\s*wrap/.test(baseRow[0]) && !/overflow-x/.test(baseRow[0]), true);
-check("buttons stay in a scrolling single row on a phone", /^\s+\.session-filter-buttons\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*overflow-x:\s*auto/m.test(css), true);
+const phoneBlock = css.match(/@media \(max-width: 600px\) \{[\s\S]*?\n\}\n/g) || [];
+check("buttons stay in a scrolling single row on a phone", phoneBlock.some((b) => /^\s+\.session-filter-buttons\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*overflow-x:\s*auto/m.test(b)), true);
 
 const grouped = ctx.groupRows([
   [{ name: "alpha", cwd: "F:/works/repo/.claude/worktrees/a" }, 0],
