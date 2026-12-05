@@ -16,9 +16,11 @@ const a = src.indexOf("function byLineage(");
 const b = src.indexOf("async function refreshSessions(");
 if (a < 0 || b <= a) throw new Error("cannot locate byLineage in app.js");
 const ctx = {};
-new Function("exports", "BASE", "localStorage",
+// The slice runs the page's top-level calls too, and one of them reads the
+// chip row by id: no row here, which that call treats as nothing to do.
+new Function("exports", "BASE", "localStorage", "$",
   src.slice(a, b) + "\nexports.byLineage = byLineage;")(
-    ctx, "/", { getItem: () => null, setItem() {} }
+    ctx, "/", { getItem: () => null, setItem() {} }, () => null
   );
 const { byLineage } = ctx;
 
