@@ -33874,22 +33874,16 @@ syncViewportHeight();
    numbers that would tell, so they can be read off a device and compared
    between the expanded and the collapsed bar. It changes no layout.
 
-   Off by default. `?debug=viewport` turns it on and keeps it on for this
-   browser (localStorage), `?debug=off` turns it off again. */
+   Off by default. `?debug=viewport` in the address turns it on for that page
+   load only: nothing is stored, so a later load without the parameter has no
+   overlay. An earlier version kept the request in localStorage; the key is
+   removed once here so a browser that still holds it stops showing the
+   overlay. */
 const VIEWPORT_DEBUG_KEY = "claunch.debugViewport";
 
 function viewportDebugWanted() {
-  let want = false;
-  try { want = localStorage.getItem(VIEWPORT_DEBUG_KEY) === "1"; } catch { /* storage blocked */ }
-  const asked = new URLSearchParams(location.search).get("debug");
-  if (asked === "viewport") want = true;
-  else if (asked === "off") want = false;
-  else return want;
-  try {
-    if (want) localStorage.setItem(VIEWPORT_DEBUG_KEY, "1");
-    else localStorage.removeItem(VIEWPORT_DEBUG_KEY);
-  } catch { /* storage blocked */ }
-  return want;
+  try { localStorage.removeItem(VIEWPORT_DEBUG_KEY); } catch { /* storage blocked */ }
+  return new URLSearchParams(location.search).get("debug") === "viewport";
 }
 
 function viewportDebugRows() {
