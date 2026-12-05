@@ -173,7 +173,11 @@ check("preset stores only actual categories", writes.at(-1)[1], '["running","hol
 check("combined preset is second in the page", [...html.matchAll(/id="session-filter-([^"]+)"/g)].map((m) => m[1]),
       ["current", "running-paused", "running", "hold", "delayed", "failed", "paused", "killed", "archived"]);
 ctx.set("current");
-check("buttons stay in a scrolling single row", /\.session-filter-buttons\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*overflow-x:\s*auto/.test(css), true);
+// Above a phone the row wraps so no chip is cut off; at <= 600px it stays one
+// line that scrolls sideways (claunch-w7jl5).
+const baseRow = css.match(/^\.session-filter-buttons\s*\{[^}]*\}/m);
+check("buttons wrap above a phone", !!baseRow && /flex-wrap:\s*wrap/.test(baseRow[0]) && !/overflow-x/.test(baseRow[0]), true);
+check("buttons stay in a scrolling single row on a phone", /^\s+\.session-filter-buttons\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*overflow-x:\s*auto/m.test(css), true);
 
 const grouped = ctx.groupRows([
   [{ name: "alpha", cwd: "F:/works/repo/.claude/worktrees/a" }, 0],

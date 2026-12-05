@@ -20,7 +20,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
-const { budgeted } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 
@@ -53,7 +53,7 @@ async function open(browser, width, height) {
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   await page.goto(`http://127.0.0.1:${server.address().port}/`);
-  await page.locator(".session-filter-buttons button").first().waitFor();
+  await page.locator(".session-filter-buttons button").first().waitFor({ timeout: HARNESS_TIMEOUT });
   await page.evaluate((counts) => {
     document.querySelectorAll(".session-filter-buttons .session-filter-count")
       .forEach((c, i) => { c.textContent = counts[i] || "99"; });
