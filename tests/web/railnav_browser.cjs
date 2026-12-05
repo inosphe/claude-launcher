@@ -13,7 +13,9 @@
      5. the pin keeps every row shown with the pointer away, the dock grows
         to hold them (the list gives up its room), the choice survives a
         reload through localStorage, and unpinning folds it again;
-     6. on a phone width the whole nav shows, as before, without the pin. */
+     6. on a phone width the whole nav shows, as before, without the pin;
+     7. on a touch screen wider than a phone the nav folds to one row, the
+        pin opens it, and the layout is as tall as the window, also when pinch-zoomed. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -197,6 +199,40 @@ async function settle(page) {
     });
     assert.deepEqual(phone, { transform: "none", overflow: "visible", position: "static", pin: "none" },
       "a phone keeps the plain nav");
+
+    // 7. a touch screen wider than a phone (an iPad): no hover, so nothing
+    //    opens the nav by itself. It folds to one row like the desktop's, the
+    //    pin opens it, and the layout is as tall as the dynamic viewport
+    //    (100dvh), not the 100vh that runs under Safari's toolbar, and it
+    //    keeps that height when the page is pinch-zoomed.
+    const touch = await browser.newContext({
+      viewport: { width: 1024, height: 700 }, hasTouch: true, isMobile: true });
+    const tp = await touch.newPage();
+    tp.on("pageerror", (e) => errors.push(String(e)));
+    await tp.goto(base);
+    await settle(tp);
+    assert.equal(await tp.evaluate(() => matchMedia("(hover: hover)").matches), false,
+      "the touch context has no hover");
+    const tfold = await tp.evaluate(measure);
+    assert.ok(Math.abs(tfold.dockHeight - 47) < 1, `touch: the dock is one row: ${tfold.dockHeight}`);
+    assert.equal(tfold.visible.length, tfold.columns, `touch: one row of links shows: ${tfold.visible}`);
+    await tp.tap("#rail-nav-pin");
+    await settle(tp);
+    const topen = await tp.evaluate(measure);
+    assert.ok(topen.dockHeight > tfold.dockHeight * 2, `touch: the pin opens every row: ${topen.dockHeight}`);
+    assert.ok(topen.dockBottom <= topen.innerHeight + 1, "touch: the pinned dock stays in the window");
+    const layoutH = () => tp.evaluate(() => ({
+      layout: document.getElementById("layout").getBoundingClientRect().height,
+      inner: window.innerHeight }));
+    const plain = await layoutH();
+    assert.ok(Math.abs(plain.layout - plain.inner) <= 1, `the layout fills the window: ${JSON.stringify(plain)}`);
+    // a pinch zoom halves visualViewport.height but not the layout viewport
+    const cdp = await touch.newCDPSession(tp);
+    await cdp.send("Emulation.setPageScaleFactor", { pageScaleFactor: 2 });
+    await settle(tp);
+    const zoomed = await layoutH();
+    assert.ok(Math.abs(zoomed.layout - zoomed.inner) <= 1, `zoomed x2 the layout still fills the window: ${JSON.stringify(zoomed)}`);
+    await touch.close();
 
     assert.deepEqual(errors, []);
     console.log("railnav_browser: ok");
