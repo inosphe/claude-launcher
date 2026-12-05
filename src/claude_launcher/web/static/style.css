@@ -14986,6 +14986,23 @@ a.th-work-issue:hover, a.th-work-session:hover { text-decoration: underline; }
   display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden;
 }
 
+/* The viewport readout, drawn only by `?debug=viewport` (claunch-npk4c). It is
+   fixed to a corner and takes no pointer input, so it moves nothing it
+   measures. The probe is an empty block whose padding is read to turn
+   env(safe-area-inset-*) into pixels. */
+#viewport-debug {
+  position: fixed; top: 4px; left: 4px; z-index: 2147483000;
+  padding: 4px 6px; border-radius: 3px; pointer-events: none;
+  background: rgba(0, 0, 0, .78); color: #d0ffd0;
+  font: 11px/1.35 ui-monospace, Menlo, Consolas, monospace;
+}
+#viewport-debug div { display: flex; justify-content: space-between; gap: 10px; }
+#viewport-debug b { font-weight: 600; }
+#viewport-debug-probe {
+  position: fixed; top: 0; left: 0; width: 0; height: 0; visibility: hidden;
+  pointer-events: none;
+}
+
 /* ---- The same header, mounted again (a canvas tile) ----
    A canvas tile mounts a second copy of the header, and that copy
    carries `data-sh="term-x"` instead of the ids (an id may appear once

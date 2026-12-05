@@ -33866,6 +33866,92 @@ if (window.visualViewport) {
 window.addEventListener("resize", syncViewportHeight);
 syncViewportHeight();
 
+/* A readout of the heights the page is laid out against (claunch-npk4c).
+
+   On iOS Safari the layout can be taller than the visible area while the
+   address bar is expanded, so the bottom of the page is cut off until a
+   scroll collapses the bar. The cause is not known; this overlay prints the
+   numbers that would tell, so they can be read off a device and compared
+   between the expanded and the collapsed bar. It changes no layout.
+
+   Off by default. `?debug=viewport` turns it on and keeps it on for this
+   browser (localStorage), `?debug=off` turns it off again. */
+const VIEWPORT_DEBUG_KEY = "claunch.debugViewport";
+
+function viewportDebugWanted() {
+  let want = false;
+  try { want = localStorage.getItem(VIEWPORT_DEBUG_KEY) === "1"; } catch { /* storage blocked */ }
+  const asked = new URLSearchParams(location.search).get("debug");
+  if (asked === "viewport") want = true;
+  else if (asked === "off") want = false;
+  else return want;
+  try {
+    if (want) localStorage.setItem(VIEWPORT_DEBUG_KEY, "1");
+    else localStorage.removeItem(VIEWPORT_DEBUG_KEY);
+  } catch { /* storage blocked */ }
+  return want;
+}
+
+function viewportDebugRows() {
+  const vv = window.visualViewport;
+  const root = document.documentElement;
+  const inset = (side) => {
+    const probe = document.getElementById("viewport-debug-probe");
+    if (!probe) return "n/a";
+    probe.style.paddingTop = `env(safe-area-inset-${side}, 0px)`;
+    return getComputedStyle(probe).paddingTop;
+  };
+  const layout = document.getElementById("layout");
+  const px = (n) => `${Math.round(n * 100) / 100}px`;
+  return [
+    ["innerHeight", px(window.innerHeight)],
+    ["vv.height", vv ? px(vv.height) : "n/a"],
+    ["vv.scale", vv ? String(Math.round(vv.scale * 1000) / 1000) : "n/a"],
+    ["vv.offsetTop", vv ? px(vv.offsetTop) : "n/a"],
+    ["clientHeight", px(root.clientHeight)],
+    ["--app-h", root.style.getPropertyValue("--app-h") || "unset"],
+    ["#layout h", layout ? px(layout.getBoundingClientRect().height) : "n/a"],
+    ["safe top", inset("top")],
+    ["safe bottom", inset("bottom")],
+  ];
+}
+
+function renderViewportDebug() {
+  const box = document.getElementById("viewport-debug");
+  if (!box) return;
+  box.textContent = "";
+  for (const [name, value] of viewportDebugRows()) {
+    const row = document.createElement("div");
+    const k = document.createElement("span");
+    k.textContent = name;
+    const v = document.createElement("b");
+    v.textContent = value;
+    row.append(k, v);
+    box.append(row);
+  }
+}
+
+function startViewportDebug() {
+  if (document.getElementById("viewport-debug")) return;
+  const box = document.createElement("div");
+  box.id = "viewport-debug";
+  box.setAttribute("aria-hidden", "true");
+  const probe = document.createElement("div");
+  probe.id = "viewport-debug-probe";
+  document.body.append(box, probe);
+  renderViewportDebug();
+  const again = () => renderViewportDebug();
+  window.addEventListener("resize", again);
+  window.addEventListener("scroll", again, true);
+  window.addEventListener("orientationchange", again);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", again);
+    window.visualViewport.addEventListener("scroll", again);
+  }
+}
+
+if (viewportDebugWanted()) startViewportDebug();
+
 MOBILE_MQ.addEventListener("change", () => {
   // Rotating a tablet, or dragging a window across the breakpoint. The route
   // does not change — only whether the rail and the page can share the

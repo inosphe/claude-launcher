@@ -179,6 +179,8 @@ function railCardKey() {}
 function go() {}
 // The drag on the strip needs real pointer input: tabdragscroll_browser.cjs.
 function enableTabDragScroll() {}
+// The chip row's overflow fade needs layout: chipoverflow_browser.cjs.
+function syncChipOverflow() {}
 `;
 
 const names = [
