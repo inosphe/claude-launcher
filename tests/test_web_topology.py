@@ -1112,6 +1112,7 @@ BROWSER_CHECKS = [
         "mobileheadermenu_browser.cjs",
         "mobiletabs_browser.cjs",
         "mobiletokens_browser.cjs",
+        "chipoverflow_browser.cjs",
         "mobiledetail_browser.cjs",
         "mobilefab_browser.cjs",
         "phonetabs_browser.cjs",

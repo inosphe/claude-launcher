@@ -256,13 +256,16 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
   padding: 4px 6px; margin-bottom: -1px; background: #11151b;
   position: relative; z-index: 4;
 }
+/* The rail is 260px by default and nine chips need about 356px on one line,
+   so the row wraps: a touch screen shows no scrollbar and a chip past the
+   edge reads as cut off (claunch-w7jl5). A phone (<= 600px) keeps one line
+   that scrolls sideways, see the phone block below. */
 .session-filter-buttons {
-  display: flex; flex-wrap: nowrap; gap: 4px; overflow-x: auto;
+  display: flex; flex-wrap: wrap; gap: 4px;
   padding: 0 0 5px; margin-bottom: 3px; border-bottom: 1px solid #29313c;
-  scrollbar-width: thin;
 }
 .session-filters button {
-  flex: 1 0 0; min-width: 36px; min-height: 26px;
+  flex: 1 0 auto; min-width: 36px; min-height: 26px;
   display: flex; align-items: center; justify-content: center; gap: 5px;
   white-space: nowrap; padding: 3px 2px; border: 1px solid #29313c; border-radius: 2px;
   background: #171c24; color: #8b949e; cursor: pointer;
@@ -8654,6 +8657,7 @@ body.embed #main { width: 100%; }
      in operator_fab.css, next to the toasts in chat.css that clear it */
   #mobile-top :is(#m-menu, #m-more, #m-notice-bell) { min-width: var(--tap-min); min-height: var(--tap-min); }
   /* chip rows: one line, sideways scroll */
+  .session-filter-buttons { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
   .session-filters button { flex: 0 0 auto; padding: 3px 8px; }
   .seq-tabs:not(.beads-filters) { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
   .seq-tabs:not(.beads-filters) > .seq-tab { flex-shrink: 0; }
