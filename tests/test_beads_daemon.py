@@ -1384,6 +1384,79 @@ def test_issue_summaries_read_the_listing_once(repo):
     asyncio.run(run())
 
 
+def _summary_boards(board, monkeypatch, boards, delay=0.0):
+    """Stand ``board`` on several fake boards: ``boards`` is
+    ``[(root name, issue prefix, [ids])]`` in fleet order. Returns the list
+    of roots whose listing was read."""
+    roots = [Path(f"/b/{name}") for name, _, _ in boards]
+    spec = {str(r): (prefix, ids) for r, (_, prefix, ids) in zip(roots, boards)}
+    reads = []
+
+    async def group(_sessions, _extra=()):
+        return {str(r): [] for r in roots}, list(roots)
+
+    async def listing(root):
+        reads.append(Path(root).name)
+        await asyncio.sleep(delay)
+        return [{"id": i, "title": i} for i in spec[str(root)][1]]
+
+    monkeypatch.setattr(board, "_group_by_root", group)
+    monkeypatch.setattr(board, "issues_or_stale", listing)
+    monkeypatch.setattr(board, "board_head", lambda root: {
+        "workspace": Path(root).name, "issue_prefix": spec[str(root)][0]})
+    return reads
+
+
+def test_issue_summaries_read_the_ids_own_board_first(repo, monkeypatch):
+    """claunch-lrt95.1: boards were read one after another in fleet order, so
+    a batch of claunch ids waited for the cold listings of every board before
+    claunch's. The board whose prefix the ids carry is read first, and a board
+    no id points at is not read once everything is found."""
+    board = _board(FakeBr(), repo)
+    reads = _summary_boards(board, monkeypatch, [
+        ("gds5", "gds5", ["gds5-a"]),
+        ("gds6", "gds6", ["gds6-a"]),
+        ("claunch", "claunch", ["claunch-a", "claunch-b"]),
+    ])
+
+    async def run():
+        view = await board.issue_summaries([], [], ["claunch-b", "claunch-a"])
+        assert [i["id"] for i in view["issues"]] == ["claunch-b", "claunch-a"]
+        assert view["issues"][0]["workspace"] == "claunch"
+        assert view["missing"] == [] and view["unread"] == []
+        assert reads == ["claunch"]
+
+    asyncio.run(run())
+
+
+def test_issue_summaries_read_the_other_boards_at_once(repo, monkeypatch):
+    """An id no prefix claims (or one no board has) still sends the batch to
+    every board -- ``missing`` means no board has it -- but those boards are
+    read together, so the wait is the slowest listing and not their sum."""
+    board = _board(FakeBr(), repo)
+    reads = _summary_boards(board, monkeypatch, [
+        ("gds5", "gds5", ["gds5-a"]),
+        ("gds6", "gds6", ["gds6-a", "odd-1"]),
+        ("claunch", "claunch", ["claunch-a"]),
+        ("mux", "mux", []),
+        ("ue", "ue", []),
+    ], delay=0.3)
+
+    async def run():
+        start = time.monotonic()
+        view = await board.issue_summaries(
+            [], [], ["claunch-a", "odd-1", "nope-9"])
+        took = time.monotonic() - start
+        assert [i["id"] for i in view["issues"]] == ["claunch-a", "odd-1"]
+        assert view["issues"][1]["workspace"] == "gds6"
+        assert view["missing"] == ["nope-9"] and view["unread"] == []
+        assert sorted(reads) == ["claunch", "gds5", "gds6", "mux", "ue"]
+        # One after another: 5 x 0.3 = 1.5 s. Two waves: 0.6 s.
+        assert took < 1.2, f"two waves of 0.3 s took {took:.2f} s"
+
+    asyncio.run(run())
+
+
 def test_issue_routes_are_not_read_as_issue_ids(home, tmp_path, repo):
     """The two literal routes sit before ``/api/beads/{id}``: "issue-links"
     and "issues" are perfectly good issue ids to that pattern."""

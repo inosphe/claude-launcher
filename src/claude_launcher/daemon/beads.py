@@ -5889,20 +5889,37 @@ class Board:
             return result
         by_root, order = await self._group_by_root(sessions, extra_roots)
         index = set(wanted)
+        heads = await asyncio.to_thread(lambda: [self.board_head(r) for r in order])
         found: Dict[str, dict] = {}
         failed = False
-        for root in order:
-            if len(found) == len(index):
-                break
+
+        async def read(root: Path, head: dict) -> Dict[str, dict]:
+            nonlocal failed
             try:
                 rows = await self.issues_or_stale(root)
             except cli_beads.BeadsError as exc:
                 log.debug("beads: issue summaries skipped %s: %s", root, exc)
                 failed = True
+                return {}
+            return await asyncio.to_thread(
+                _summaries_of, wanted, index, rows, head.get("workspace") or "")
+
+        # A board whose listing is past STALE_TTL is a ``br list --all`` of
+        # seconds. Read one after another, a batch paid the cold boards that
+        # happen to sit before the ids' own board -- gds5 then gds6 then
+        # claunch, 1.5 + 2.0 + 3.9 s (claunch-lrt95.1). So the boards whose
+        # prefix the ids carry go first, the rest only for what is still
+        # unfound, and each wave reads its boards at once.
+        prefixes = {h.get("issue_prefix") for h in heads} - {None, ""}
+        asked = {p for p in prefixes if any(i.startswith(p + "-") for i in wanted)}
+        first = [(r, h) for r, h in zip(order, heads) if h.get("issue_prefix") in asked]
+        rest = [(r, h) for r, h in zip(order, heads) if h.get("issue_prefix") not in asked]
+        for wave in (first, rest):
+            if not wave or len(found) == len(index):
                 continue
-            workspace = self.board_head(root).get("workspace") or ""
-            found.update(await asyncio.to_thread(
-                _summaries_of, wanted, index, rows, workspace))
+            for part in await asyncio.gather(*(read(r, h) for r, h in wave)):
+                for rid, summary in part.items():
+                    found.setdefault(rid, summary)
         result["issues"] = [found[i] for i in wanted if i in found]
         absent = [i for i in wanted if i not in found]
         if failed:
