@@ -325,6 +325,9 @@ def test_when_changed_is_a_non_empty_list_on_a_critical_node(node):
     (["src/claude_launcher/web/static/app.js"], False),
     (["src/claude_launcher/daemon/beads.py", "tests/test_daemon_beads.py"], False),
     (["tools/changed_tests.py"], True),
+    # The verdict lives in the package; tools/merge_ready.py is only its
+    # entry point (claunch-ll42g), so a verdict change touches this file alone.
+    (["src/claude_launcher/gates/merge_ready.py"], True),
     (["src/claude_launcher/test_tree.py"], True),
     (["tests/test_tree.yaml"], True),
     (["tests/test_merge_ready.py"], True),
@@ -460,3 +463,20 @@ def test_fit_keeps_the_callers_keep_whatever_it_costs():
                                seed="s", keep=["tests/test_failed.py"])
     assert fit.kept == ["tests/test_failed.py"]
     assert list(fit.dropped) == ["tests/test_other.py"]
+
+
+def test_the_package_file_of_every_checkout_only_gate_is_declared_in_test_gates():
+    """claunch-ll42g: a gate that runs through a checkout's ``tools/`` entry
+    point keeps its verdict in ``src/claude_launcher/gates/<module>.py``. A
+    change to that file alone is a gate change, so it must be in test-gates'
+    ``when_changed`` or the gate's own tests are sampled."""
+    import yaml
+
+    from claude_launcher import cli_gate
+
+    root = Path(__file__).resolve().parents[1]
+    tree = yaml.safe_load((root / "tests" / "test_tree.yaml").read_text(encoding="utf-8"))
+    declared = next(n for n in tree["nodes"] if n["name"] == "test-gates")["when_changed"]
+    for module in cli_gate.CHECKOUT_ONLY:
+        assert f"src/claude_launcher/gates/{module}.py" in declared, module
+        assert f"tools/{module}.py" in declared, module
