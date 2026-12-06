@@ -686,6 +686,58 @@ def test_predicted_candidates_ride_the_answer(home, tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+@needs_aiortc
+def test_a_srflx_trickled_before_the_offer_widens_the_next_window(home, tmp_path):
+    """The page sends its offer before gathering ends, so the SDP has no
+    srflx and the address arrives as p2p_ice. That address still counts the
+    attempt: the second offer towards it carries one more predicted port
+    (claunch-0ephi.27.1)."""
+    from aiortc import RTCPeerConnection
+
+    srflx = {"candidate": "candidate:9 1 udp 1686052607 198.51.100.7 61000 typ srflx "
+                          "raddr 192.168.0.5 rport 51234",
+             "sdpMid": "0", "sdpMLineIndex": 0}
+
+    async def fake_probe(servers):
+        return {"stun:a:1": [("203.0.113.9", 20000), ("203.0.113.9", 20001)]}
+
+    async def attempt(ws, pid):
+        pc = RTCPeerConnection()
+        pc.createDataChannel("claunch-control", ordered=True)
+        try:
+            await pc.setLocalDescription(await pc.createOffer())
+            bare = "\r\n".join(line for line in pc.localDescription.sdp.split("\r\n")
+                               if not line.startswith("a=candidate:")
+                               and line != "a=end-of-candidates")
+            # before the offer: held as early ICE, summarised when it lands
+            await ws.send_json({"type": "p2p_ice", "id": pid, "candidate": srflx})
+            await ws.send_json({"type": "p2p_offer", "id": pid, "sdp": bare})
+            answer = await _next(ws, "p2p_answer")
+            assert answer["id"] == pid
+            await ws.send_json({"type": "p2p_bye", "id": pid, "reason": "test done"})
+            return answer
+        finally:
+            await asyncio.wait_for(pc.close(), 5)
+
+    async def run():
+        client, hub = await _serve(tmp_path, predict=3)
+        hub.profiler = p2p_nat.NatProfiler(["stun:a:1"], prober=fake_probe)
+        try:
+            async with client.ws_connect("/api/control/ws", headers=BEARER) as ws:
+                await _next(ws, "init")
+                first = await attempt(ws, "t1")
+                assert await _gone(hub)
+                second = await attempt(ws, "t2")
+                assert await _gone(hub)
+            assert first["predicted"] == 3
+            assert second["predicted"] == 4
+        finally:
+            await hub.stop()
+            await client.close()
+
+    asyncio.run(run())
+
+
 # --------------------------------------------------- attempt records (claunch-0ephi.27)
 # The daemon logged an offer only when answering it raised: an attempt that
 # failed at ICE or that the browser gave up on left no line, so 1.5 days of
