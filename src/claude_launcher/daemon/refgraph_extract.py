@@ -260,7 +260,7 @@ def _record_meshes(graph: refgraph_store.Graph, meshes: List[Tuple[Any, List[dic
     # repository, before mesh_edges resolves them one at a time.
     prefetch = getattr(resolver.lookups.get("commit"), "prefetch", None)
     if prefetch is not None and todo:
-        tokens = commit_tokens([part for _, part in todo])
+        tokens = mention_commit_tokens(m for _, part in todo for m in part)
         if tokens:
             prefetch(tokens)
     for mesh, part in todo:
@@ -428,6 +428,31 @@ def commit_tokens(objs: Iterable[Any], *, limit: Optional[int] = None) -> List[s
     return list(seen)
 
 
+def mention_commit_tokens(messages: Iterable[Dict[str, Any]]) -> List[str]:
+    """The commit raws :func:`mesh_edges` may ask about, in first-seen order.
+
+    It resolves hashes only out of a message's ``body``
+    (:func:`..refgraph.mention_edges` over :func:`..refgraph.ids_in`), and
+    only tokens :data:`..refgraph.SHA_RE` matches that hold both a digit and
+    a letter. Scanning the whole record instead (ids, timestamps, delivery
+    fields) batched 159,553 tokens for the 33,597 asked about on a first pass
+    over every log, and the batch outran :data:`GIT_TIMEOUT`
+    (claunch-0ephi.25). This is a superset of what ``ids_in`` yields: it skips
+    ``ids_in``'s test that the span is not part of another id, which only
+    removes candidates.
+    """
+    seen: Dict[str, None] = {}
+    for m in messages:
+        body = m.get("body") if isinstance(m, dict) else None
+        if not isinstance(body, str):
+            continue
+        for found in rg.SHA_RE.finditer(body):
+            raw = found.group(0)
+            if raw not in seen and rg._SHA_DIGIT.search(raw) and rg._SHA_ALPHA.search(raw):
+                seen[raw] = None
+    return list(seen)
+
+
 #: How long "no repository has this hash as a commit" is believed before the
 #: next batch asks again. A found commit is believed for as long as the lookup
 #: lives (a commit does not stop existing). Most misses never resolve -- hex
@@ -440,6 +465,12 @@ COMMIT_MISS_TTL = 3600.0
 #: Answers a lookup holds before it starts over: a bound on memory for a
 #: daemon that runs for weeks, far above one pass's tokens (~60,000).
 COMMIT_MEMO_MAX = 400_000
+#: Hashes one ``cat-file --batch-check`` process is given. The batch costs
+#: 0.1-0.2 ms a hash per repository on this machine (claunch-0ephi.25), so a
+#: chunk stays near a second, far inside :data:`GIT_TIMEOUT`; one process for
+#: a first pass's ~160,000 tokens ran 32 s and was killed by it, which left
+#: every hash of the pass to ``rev-parse``.
+COMMIT_BATCH_CHUNK = 5_000
 
 
 class _CommitLookup:
@@ -541,27 +572,33 @@ class _CommitLookup:
     def _batch(self, repo: str, raws: Sequence[str]) -> Optional[Dict[str, Optional[str]]]:
         """``{raw: full sha}`` for the hashes ``repo`` has as commits and
         ``{raw: None}`` for the ones it reported missing (or ambiguous, or not
-        a commit), or None when the batch itself could not run. A raw past the
-        end of a short answer is in neither."""
-        payload = "".join(f"{raw}^{{commit}}\n" for raw in raws)
-        try:
-            done = subprocess.run(
-                ["git", "-C", repo, "cat-file", "--batch-check"],
-                input=payload, capture_output=True, text=True,
-                timeout=GIT_TIMEOUT, encoding="utf-8", errors="replace",
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if done.returncode != 0:
-            return None
+        a commit), or None when no chunk of the batch could run. A raw past
+        the end of a short answer, or in a chunk that failed, is in neither.
+
+        The hashes go in chunks of :data:`COMMIT_BATCH_CHUNK`, one process
+        each, so the timeout bounds a chunk, not the pass."""
         out: Dict[str, Optional[str]] = {}
-        lines = (done.stdout or "").splitlines()
-        for raw, line in zip(raws, lines):
-            fields = line.split(" ")
-            # ``<sha> commit <size>`` for a commit; ``<raw> missing`` (or
-            # ``ambiguous``) for anything this repository cannot answer.
-            out[raw] = fields[0] if len(fields) >= 2 and fields[1] == "commit" else None
-        return out
+        ran = False
+        for at in range(0, len(raws), COMMIT_BATCH_CHUNK):
+            chunk = raws[at:at + COMMIT_BATCH_CHUNK]
+            payload = "".join(f"{raw}^{{commit}}\n" for raw in chunk)
+            try:
+                done = subprocess.run(
+                    ["git", "-C", repo, "cat-file", "--batch-check"],
+                    input=payload, capture_output=True, text=True,
+                    timeout=GIT_TIMEOUT, encoding="utf-8", errors="replace",
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if done.returncode != 0:
+                continue
+            ran = True
+            for raw, line in zip(chunk, (done.stdout or "").splitlines()):
+                fields = line.split(" ")
+                # ``<sha> commit <size>`` for a commit; ``<raw> missing`` (or
+                # ``ambiguous``) for anything this repository cannot answer.
+                out[raw] = fields[0] if len(fields) >= 2 and fields[1] == "commit" else None
+        return out if ran else None
 
 
 def git_lookup(repos: Sequence[str]) -> rg.Lookup:

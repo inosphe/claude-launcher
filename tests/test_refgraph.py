@@ -853,6 +853,8 @@ def test_mesh_step_prefetches_the_hashes_of_exactly_the_messages_it_reads(graph,
     wanted = {f"aa{j:06x}" for j in range(3)} | {f"bb{j:06x}" for j in range(2)}
     assert wanted <= batched
     assert set(spy.asked) <= batched
+    assert not batched & {f"aa{j:08d}" for j in range(3)}, \
+        "a message's id is not something mesh_edges asks a commit lookup about"
 
     spy.batches.clear()
     spy.asked.clear()
