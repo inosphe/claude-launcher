@@ -432,3 +432,116 @@ def test_an_unmerged_prerequisite_reads_once_right_after_a_restart_then_never():
         per_pass.append(fb.reads - before)
     assert per_pass == [1, 0, 0, 0], per_pass
     assert len(fb.writes) == 1 and len(fb.notices) == 1
+
+
+# --------------------------------------------------------------------------- #
+# scan state kept across a restart (claunch-wq4z6.2)
+# --------------------------------------------------------------------------- #
+def _extra_issue(fb, iid, n=1):
+    fb.boards["b"]["issues"][iid] = {"id": iid, "status": "open", "title": iid,
+                                     "updated_at": "t0"}
+    fb.boards["b"]["comments"][iid] = [{"author": "x", "text": f"note {i}",
+                                        "created_at": "t"} for i in range(n)]
+
+
+def test_a_restarted_clock_reads_only_the_issues_that_changed(tmp_path):
+    path = tmp_path / "scan.json"
+    fb = FakeBoards({"b": board()})
+    for i in range(5):
+        _extra_issue(fb, f"o-{i}")
+    run(fb.clock(scan_path=path).pass_once())
+    assert fb.reads == 6 and path.exists()
+
+    fb.boards["b"]["comments"]["o-3"].append({"author": "x", "text": "new", "created_at": "t"})
+    fb.reads = 0
+    again = fb.clock(scan_path=path)
+    run(again.pass_once())
+    assert fb.reads == 1                         # only o-3; held-1 and the rest are unchanged
+    (row,) = again.snapshot()["rows"]            # the stored hold is listed on the first pass
+    assert (row["issue"], row["state"]) == ("held-1", hc.WAITING)
+    assert again.snapshot()["unread"] == 0
+
+
+def test_a_hold_stored_before_the_restart_is_released_once_when_its_prerequisite_closed_meanwhile(tmp_path):
+    path = tmp_path / "scan.json"
+    fb = FakeBoards({"b": board()})
+    run(fb.clock(scan_path=path).pass_once())
+    fb.boards["b"]["issues"]["pre-1"].update(status="closed", close_reason="merged abc1234")
+    again = fb.clock(scan_path=path)
+    run(again.pass_once())
+    run(again.pass_once())
+    third = fb.clock(scan_path=path)
+    run(third.pass_once())
+    assert [w[2].startswith("CLEARED: hold @ " + TIP) for w in fb.writes] == [True]
+    assert fb.notices == [("b", "held-1", "released")]
+
+
+def test_a_missing_corrupt_or_foreign_version_file_reads_everything_again(tmp_path):
+    path = tmp_path / "scan.json"
+    for content in (None, "{not json", '{"version": 99, "issues": []}', "[]",
+                    '{"version": 1, "issues": [{"board": "b"}]}'):
+        fb = FakeBoards({"b": board()})
+        _extra_issue(fb, "o-1")
+        run(fb.clock(scan_path=path).pass_once())
+        if content is None:
+            path.unlink()
+        else:
+            path.write_text(content, encoding="utf-8")
+        fb.reads = 0
+        again = fb.clock(scan_path=path)
+        run(again.pass_once())
+        assert fb.reads == 2, content
+
+
+def test_closed_and_vanished_issues_leave_the_file(tmp_path):
+    import json
+
+    path = tmp_path / "scan.json"
+    fb = FakeBoards({"b": board()})
+    _extra_issue(fb, "o-1")
+    _extra_issue(fb, "o-2")
+    clock = fb.clock(scan_path=path)
+    run(clock.pass_once())
+    ids = lambda: sorted(e["issue"] for e in json.loads(path.read_text())["issues"])  # noqa: E731
+    assert ids() == ["held-1", "o-1", "o-2"]
+    fb.boards["b"]["issues"]["o-1"]["status"] = "closed"
+    del fb.boards["b"]["issues"]["o-2"]
+    run(clock.pass_once())
+    assert ids() == ["held-1"]
+
+
+def test_the_file_is_written_only_when_its_content_changed(tmp_path):
+    path = tmp_path / "scan.json"
+    fb = FakeBoards({"b": board()})
+    clock = fb.clock(scan_path=path)
+    run(clock.pass_once())
+    first = path.stat().st_mtime_ns
+    run(clock.pass_once())
+    assert path.stat().st_mtime_ns == first
+    assert not list(tmp_path.glob("scan.json.*"))      # no scratch file is left behind
+
+
+def test_an_unmerged_note_is_not_written_again_after_a_restart_from_the_file(tmp_path):
+    path = tmp_path / "scan.json"
+    fb = FakeBoards({"b": board("closed", "duplicate of pre-9")})
+    seen = hc.MemoryNotified()
+    run(fb.clock(scan_path=path, notified=seen).pass_once())
+    run(fb.clock(scan_path=path, notified=seen).pass_once())
+    again = fb.clock(scan_path=path, notified=seen)
+    fb.reads = 0
+    for _ in range(3):
+        run(again.pass_once())
+    assert len(fb.writes) == 1 and fb.reads == 0
+
+
+def test_an_issue_with_an_unannounced_mark_is_read_again_after_a_restart(tmp_path):
+    path = tmp_path / "scan.json"
+    fb = FakeBoards({"b": board("closed", "merged abc1234")})
+    fb.notify = lambda *a: False                   # nobody could be told
+    first = fb.clock(scan_path=path)
+    run(first.pass_once())
+    run(first.pass_once())
+    fb.notices.clear()
+    fb.notify = lambda board_, issue, hold, kind, text: fb.notices.append((issue["id"], kind))
+    run(fb.clock(scan_path=path).pass_once())
+    assert fb.notices == [("held-1", "released")]

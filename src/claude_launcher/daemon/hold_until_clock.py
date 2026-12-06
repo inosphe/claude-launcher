@@ -24,11 +24,21 @@ across readers) tells which issues changed and how many comments each has.
 Comments are read only for an issue whose ``updated_at`` or comment count
 differs from the last pass, at most :data:`MAX_READS` per pass and
 :data:`READ_CONCURRENCY` at a time, as awaited subprocess calls: nothing here
-blocks the event loop. After a restart nothing is remembered, so the first
-passes read every open issue that has comments, :data:`MAX_READS` at a time;
-``Clock.snapshot()['unread']`` says how many still wait. The unresolved holds
-found are kept in memory and re-checked against the listing on every pass, so
-a prerequisite that closes needs no comment read at all.
+blocks the event loop. The unresolved holds found are kept and re-checked
+against the listing on every pass, so a prerequisite that closes needs no
+comment read at all.
+
+Restart (claunch-wq4z6.2). The change keys (``_seen``) and the holds found
+(``_holds``) are written to ``<daemon dir>/hold-until-scan.json`` at the end of
+a pass whose content changed (one atomic write per pass at most) and read back
+at boot, so a restarted daemon reads only the issues whose key differs from the
+stored one. Without that file (missing, unreadable, another ``version``) every
+open issue that has comments is read, :data:`MAX_READS` at a time, and
+``Clock.snapshot()['unread']`` says how many still wait. The file only decides
+which comments to read: a release is still judged from the current listing
+every pass and from a fresh comment read right before it is written. An issue
+whose daemon mark has no notice recorded yet is left out of the file, so the
+next boot reads it again and announces it.
 
 Every board the daemon knows is watched (the same list the Beads tab shows).
 A prerequisite is looked up on the held issue's own board: boards cannot
@@ -40,10 +50,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
+from .. import atomic
 from .. import hold_until as hu
 from .. import store as cfg_store
 
@@ -60,6 +72,9 @@ MAX_READS = 40
 READ_CONCURRENCY = 4
 #: The marker the daemon writes when a prerequisite closed with no merge.
 UNMERGED = "PREREQ CLOSED UNMERGED"
+#: The ``version`` of ``hold-until-scan.json``; another value is ignored.
+SCAN_VERSION = 1
+SCAN_FILE = "hold-until-scan.json"
 _DONE = ("closed", "tombstone")
 
 #: Row ``state`` values of the held-landing list.
@@ -152,7 +167,8 @@ class Clock:
                  notify: Callable[[Any, Dict[str, Any], hu.Hold, str, str], Any],
                  cfg: Optional[Dict[str, Any]] = None,
                  interval: Optional[float] = None, initial: Optional[float] = None,
-                 max_reads: int = MAX_READS, notified: Any = None):
+                 max_reads: int = MAX_READS, notified: Any = None,
+                 scan_path: Any = None):
         self.boards, self.issues, self.comments = boards, issues, comments
         self.write, self.notify = write, notify
         #: Releases already announced (``has``/``add``).
@@ -174,6 +190,12 @@ class Clock:
         self._rows: List[Dict[str, Any]] = []
         self._unread = 0
         self.last: Optional[Dict[str, Any]] = None
+        #: Issues whose daemon mark is not announced yet: not persisted.
+        self._owed: set = set()
+        self.scan_path = scan_path
+        self._saved: Optional[str] = None
+        if scan_path is not None:
+            self._load_scan()
 
     # -- lifecycle -------------------------------------------------------------
     def start(self) -> None:
@@ -215,15 +237,17 @@ class Clock:
         rows: List[Dict[str, Any]] = []
         unread = 0
         budget = self.max_reads
+        names: set = set()
         for board in await self.boards():
             name = str(board)
+            names.add(name)
             try:
                 listing = await self.issues(board)
             except Exception as exc:  # noqa: BLE001 -- one unreadable board does not stop the rest
                 record["errors"].append(f"{name}: {exc}")
                 continue
             by_id = {str(i.get("id")): i for i in listing if isinstance(i, dict)}
-            live = {k for k in self._holds if k[0] == name}
+            live = {k for k in (*self._holds, *self._seen) if k[0] == name}
             todo = []
             for iid, issue in by_id.items():
                 key = (name, iid)
@@ -251,7 +275,77 @@ class Clock:
                     row = await self._settle(board, name, by_id, iid, hold, record)
                     rows.append(row)
         self._rows, self._unread = rows, unread
+        await self._save_scan(names, record)
         return record
+
+    # -- the scan state file ---------------------------------------------------------
+    def _load_scan(self) -> None:
+        """Read ``_seen``/``_holds`` back; any fault leaves the state empty."""
+        try:
+            doc = json.loads(atomic.read_text(self.scan_path))
+            if not isinstance(doc, dict) or doc.get("version") != SCAN_VERSION:
+                return
+            seen: Dict[Tuple[str, str], Tuple[str, int]] = {}
+            holds: Dict[Tuple[str, str], List[hu.Hold]] = {}
+            comments: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+            for e in doc["issues"]:
+                key = (str(e["board"]), str(e["issue"]))
+                updated, count = e["seen"]
+                seen[key] = (str(updated), int(count))
+                found = [hu.Hold(kind=str(h["kind"]), author=str(h["author"]),
+                                 at=str(h["at"]), index=int(h["index"]),
+                                 tip=str(h["tip"]), prereq=str(h["prereq"]),
+                                 reason=str(h["reason"])) for h in e["holds"]]
+                if found:
+                    holds[key] = found
+                    comments[key] = [
+                        {"author": hu.DAEMON_AUTHOR, "text": f"{UNMERGED} @ {tip}"}
+                        for tip in e["unmerged"]]
+        except (OSError, ValueError, KeyError, TypeError):
+            log.info("hold-until: no usable scan state at %s; reading from scratch",
+                     self.scan_path)
+            return
+        self._seen, self._holds, self._comments = seen, holds, comments
+
+    def _scan_doc(self, names: set) -> str:
+        issues = []
+        for key, change in sorted(self._seen.items()):
+            if key[0] not in names or key in self._owed:
+                continue
+            found = self._holds.get(key, [])
+            issues.append({
+                "board": key[0], "issue": key[1], "seen": list(change),
+                "holds": [{"kind": h.kind, "author": h.author, "at": h.at,
+                           "index": h.index, "tip": h.tip, "prereq": h.prereq,
+                           "reason": h.reason} for h in found],
+                "unmerged": [h.tip for h in found if self._written(key, UNMERGED, h)]})
+        return json.dumps({"version": SCAN_VERSION, "issues": issues},
+                          ensure_ascii=False, separators=(",", ":"))
+
+    async def _save_scan(self, names: set, record: Dict[str, Any]) -> None:
+        """Write the state when it differs from what the file holds (once a
+        pass); a failed write is logged and retried on the next change."""
+        if self.scan_path is None:
+            return
+        for key in [k for k in self._seen if k[0] not in names]:
+            self._seen.pop(key, None)       # a board the daemon no longer lists
+            self._holds.pop(key, None)
+        doc = self._scan_doc(names)
+        if doc == self._saved:
+            return
+
+        def write() -> None:
+            self.scan_path.parent.mkdir(parents=True, exist_ok=True)
+            with atomic.scratch(self.scan_path) as tmp:
+                tmp.write_text(doc, encoding="utf-8")
+                atomic.replace(tmp, self.scan_path)
+
+        try:
+            await asyncio.to_thread(write)
+            self._saved = doc
+        except OSError as exc:
+            log.warning("hold-until: scan state not saved: %s", exc)
+            record["errors"].append(f"scan state: {exc}")
 
     async def _read(self, board: Any, name: str, by_id: Dict[str, Dict[str, Any]],
                     ids: List[str], record: Dict[str, Any]) -> None:
@@ -268,6 +362,8 @@ class Clock:
             self._seen[key] = _change_key(by_id[iid])
             if self._marks(comments):
                 self._marked[key] = comments
+            else:
+                self._owed.discard(key)
             found = hu.unresolved(comments)
             if found:
                 self._holds[key] = found
@@ -381,6 +477,7 @@ class Clock:
             record.setdefault("notified", []).append(self._nkey(name, iid, hold, kind))
             if row["state"] == "unnotified":
                 rows.append(row)
+        (self._owed.add if rows else self._owed.discard)((name, iid))
         return rows
 
     @staticmethod
@@ -493,7 +590,9 @@ def install(app) -> "Clock":
             log.warning("hold-until: notice for %s failed", issue.get("id"), exc_info=True)
             return False
 
+    from . import paths
+
     clock = Clock(boards=boards, issues=issues, comments=comments, write=write, notify=notify,
-                  notified=NotifiedLog())
+                  notified=NotifiedLog(), scan_path=paths.daemon_dir() / SCAN_FILE)
     app["hold_until_clock"] = clock
     return clock
