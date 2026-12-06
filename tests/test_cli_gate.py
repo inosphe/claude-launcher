@@ -271,4 +271,10 @@ def test_every_gate_is_packaged_or_checkout_only():
 
     for name, module in cli_gate.GATES.items():
         packaged = importlib.util.find_spec(f"claude_launcher.gates.{module}") is not None
-        assert packaged != (module in cli_gate.CHECKOUT_ONLY), name
+        assert packaged, name
+        # A checkout-only gate's packaged module loads files of a checkout's
+        # tools/ at import (merge_ready: sweep.py), so outside a checkout it
+        # cannot run: the dispatcher answers 2 instead of importing it
+        # (claunch-ll42g). The checkout's script is what runs inside one.
+        if module in cli_gate.CHECKOUT_ONLY:
+            assert (ROOT / "tools" / f"{module}.py").is_file(), name

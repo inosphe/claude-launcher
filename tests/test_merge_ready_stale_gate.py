@@ -41,7 +41,7 @@ import claude_launcher
 from claude_launcher.cflow2 import frontend, layers, runtime
 
 ROOT = Path(__file__).resolve().parents[1]
-GATE = ROOT / "tools" / "merge_ready.py"
+GATE = ROOT / "src" / "claude_launcher" / "gates" / "merge_ready.py"
 WF = Path(claude_launcher.__file__).parent / "workflows"
 V2 = WF / "v2" / "improv-worker-v2.yaml"
 
