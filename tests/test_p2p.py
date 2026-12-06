@@ -147,6 +147,42 @@ def test_the_profiler_keeps_the_lowest_base_it_has_read():
     assert asyncio.run(run()) == (10400, 10400)
 
 
+def test_a_failed_probe_reuses_the_last_sequential_reading():
+    """unknown/unreachable left the answer without predicted candidates; the
+    process's earlier sequential reading is reused instead
+    (claunch-0ephi.27.1)."""
+    readings = iter([
+        _obs("9.9.9.9", a=[10400, 10401, 10402]),
+        {},
+    ])
+
+    async def prober(servers):
+        return next(readings)
+
+    async def run():
+        prof = p2p_nat.NatProfiler(["stun:a:3478"], ttl=0.0, prober=prober)
+        await prof.get()
+        return await prof.get()
+
+    got = asyncio.run(run())
+    assert (got.kind, got.public_ip, got.base, got.stale) == (
+        "sequential", "9.9.9.9", 10400, "unreachable")
+    assert len(p2p_nat.predict(got, 4)) == 4
+    assert p2p._nat_text(got) == "sequential base 10400 (reused: probe read unreachable)"
+
+
+def test_a_failed_probe_without_an_earlier_reading_predicts_nothing():
+    async def prober(servers):
+        return {}
+
+    async def run():
+        return await p2p_nat.NatProfiler(["stun:a:3478"], ttl=0.0, prober=prober).get()
+
+    got = asyncio.run(run())
+    assert got.kind == "unreachable" and not got.stale
+    assert p2p_nat.predict(got, 16) == []
+
+
 def test_attempts_towards_one_address_are_counted():
     prof = p2p_nat.NatProfiler([])
     assert prof.note_attempt("5.5.5.5") == 0
@@ -676,6 +712,21 @@ def test_the_bye_text_carries_the_browsers_reason_and_phases():
     assert len(p2p._bye_text({"reason": "x" * 1000})) == p2p.REASON_MAX
     # what is not a number of ms is left out, not echoed into the log
     assert p2p._bye_text({"reason": "r", "phases": {"offer": "evil\nline"}}) == "r"
+
+
+def test_the_bye_text_cannot_start_a_log_line():
+    text = p2p._bye_text({"reason": "gave up\nP2P x: connected in 1 ms",
+                          "phases": {"off\rer": 5, "ok": True}})
+    assert "\n" not in text and "\r" not in text
+    assert text == "gave up P2P x: connected in 1 ms (ms: off er 5)"
+
+
+def test_a_trickled_srflx_names_the_browser_address():
+    """An offer sent before gathering finished has no srflx in its SDP; the
+    trickled one (already summarised) widens the predicted window."""
+    assert p2p._summary_srflx_ip(["host", "srflx 198.51.100.7:61000"]) == "198.51.100.7"
+    assert p2p._summary_srflx_ip(["srflx 2001:db8::1:61000/tcp"]) == "2001:db8::1"
+    assert p2p._summary_srflx_ip(["host", "relay 1.2.3.4:5"]) is None
 
 
 def test_a_measured_nat_is_named_with_its_base():
