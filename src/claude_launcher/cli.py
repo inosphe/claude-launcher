@@ -17,9 +17,7 @@ from pathlib import Path
 
 import importlib
 
-from . import __version__, bootstrap, stdio
-from .daemon import instance_manifest
-from .daemon import paths as daemon_paths
+from . import __version__, stdio
 
 
 class _LazyModule:
@@ -1682,6 +1680,14 @@ def _selected_command(argv: Optional[List[str]]) -> Optional[str]:
     abbreviation argparse would accept) gives None, and the caller then
     builds the whole parser -- the answer stays argparse's either way.
     """
+    tok = _first_token(argv)
+    if tok is None or tok.startswith("-"):
+        return None
+    return tok
+
+
+def _first_token(argv: Optional[List[str]]) -> Optional[str]:
+    """The first token of ``argv`` past ``-L``/``--instance`` and its value."""
     if argv is None:
         return None
     i = 0
@@ -1693,14 +1699,21 @@ def _selected_command(argv: Optional[List[str]]) -> Optional[str]:
         if tok.startswith("--instance=") or (tok.startswith("-L") and len(tok) > 2):
             i += 1
             continue
-        if tok.startswith("-"):
-            return None
         return tok
     return None
 
 
 def _modules_to_register(argv: Optional[List[str]]) -> List[str]:
-    """Every subcommand module, or only the one ``argv`` names."""
+    """Every subcommand module, only the one ``argv`` names, or none.
+
+    None for a plain ``--version`` (claunch-lrt95.2): argparse prints the
+    version and exits at that token, before any subcommand is looked at, and
+    the top-level options it parses do not depend on the modules. Only the
+    exact spelling takes this path -- an abbreviation gets every module, as
+    before.
+    """
+    if _first_token(argv) == "--version":
+        return []
     module = _COMMAND_MODULE.get(_selected_command(argv) or "")
     if module is not None:
         return [module]
@@ -2212,6 +2225,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         argv = sys.argv[1:]
     parser = build_parser(argv)
     args = parser.parse_args(argv)
+    # Here, after parsing: ``--version`` and ``--help`` exit inside
+    # parse_args, and these three pull yaml, logging and the profile store
+    # (~150 ms of a ~170 ms import, claunch-lrt95.2). Every command still
+    # imports them before it runs, so a broken import fails the same command.
+    from . import bootstrap
+    from .daemon import instance_manifest
+    from .daemon import paths as daemon_paths
+
     if getattr(args, "instance", None):
         try:
             # Into the environment so daemon paths, auto-started daemons and

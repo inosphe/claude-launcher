@@ -147,3 +147,61 @@ def test_a_handled_error_still_prints_one_line(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_cmd_list", boom)
     assert cli.main(["list"]) == 1
     assert capsys.readouterr().err.strip() == "error: broken lineage"
+
+
+# claunch-lrt95.2: ``claunch --version`` printed one line after importing every
+# subcommand module and the profile store (~0.5 s under load). It now parses
+# with no subcommand module and loads bootstrap only for a command that runs.
+
+_STARTUP_ONLY_FOR_COMMANDS = (
+    "claude_launcher.bootstrap",
+    "claude_launcher.daemon.instance_manifest",
+    "claude_launcher.store",
+    "yaml",
+)
+
+
+def test_version_loads_no_subcommand_module_and_no_bootstrap():
+    loaded = _child(
+        "import json, sys, contextlib, io; from claude_launcher import cli\n"
+        "out = io.StringIO()\n"
+        "with contextlib.redirect_stdout(out):\n"
+        "    try: cli.main(['-L', 'dev', '--version'])\n"
+        "    except SystemExit as e: code = e.code\n"
+        "print(json.dumps({'out': out.getvalue(), 'code': code, 'loaded': sorted("
+        "m for m in sys.modules if m.startswith(('claude_launcher.', 'yaml')))}))"
+    )
+    assert loaded["code"] == 0
+    assert loaded["out"].startswith("claude-launcher ")
+    assert [m for m in loaded["loaded"] if m.startswith("claude_launcher.cli_")] == []
+    assert [m for m in _STARTUP_ONLY_FOR_COMMANDS if m in loaded["loaded"]] == []
+
+
+@pytest.mark.parametrize(
+    "argv", [["--version"], ["-L", "dev", "--version"], ["--version", "beads", "list"]]
+)
+def test_a_plain_version_registers_no_module(argv):
+    assert cli._modules_to_register(argv) == []
+
+
+@pytest.mark.parametrize("argv", [["--vers"], ["--help", "--version"], ["-L", "--version"]])
+def test_anything_but_the_plain_version_keeps_its_old_modules(argv):
+    """An abbreviation, an option ahead of it, or ``-L`` swallowing it is
+    argparse's to answer: the parser is built as before."""
+    assert cli._modules_to_register(argv) != []
+
+
+def test_a_broken_startup_import_still_fails_every_command(monkeypatch, capsys):
+    """The deferred imports run before any command's work: a module that
+    cannot import fails the command at once, and only ``--version`` (which
+    never needed it) gets through."""
+    import claude_launcher
+
+    monkeypatch.delattr(claude_launcher, "bootstrap", raising=False)
+    monkeypatch.setitem(sys.modules, "claude_launcher.bootstrap", None)
+    with pytest.raises(ImportError):
+        cli.main(["list"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--version"])
+    assert exc.value.code == 0
+    assert capsys.readouterr().out.startswith("claude-launcher ")
