@@ -1457,6 +1457,67 @@ def test_issue_summaries_read_the_other_boards_at_once(repo, monkeypatch):
     asyncio.run(run())
 
 
+def test_issue_summaries_find_ids_no_prefix_names(repo, monkeypatch):
+    """An id whose prefix names no board, and a board whose directory name is
+    not its issue prefix: the first wave reads only the board the prefix
+    does name, the rest are searched for what is left, and an id no board
+    has comes back in ``missing``."""
+    board = _board(FakeBr(), repo)
+    reads = _summary_boards(board, monkeypatch, [
+        ("inbox", "claunch", ["claunch-a"]),
+        ("gds6", "gds6", ["legacy-7"]),
+        ("mux", "mux", []),
+    ])
+
+    async def run():
+        view = await board.issue_summaries(
+            [], [], ["legacy-7", "claunch-a", "ghost-1"])
+        assert [i["id"] for i in view["issues"]] == ["legacy-7", "claunch-a"]
+        assert view["issues"][1]["workspace"] == "inbox"
+        assert view["issues"][0]["workspace"] == "gds6"
+        assert view["missing"] == ["ghost-1"] and view["unread"] == []
+        assert reads[0] == "inbox"
+        assert sorted(reads[1:]) == ["gds6", "mux"]
+
+    asyncio.run(run())
+
+
+def test_issue_summaries_keep_other_boards_when_one_fails_or_lags(repo, monkeypatch):
+    """Read together, a board that cannot be listed costs only its own ids --
+    they come back in ``unread``, not ``missing`` -- and a slow board delays
+    the answer by its own listing, without dropping what the others found."""
+    board = _board(FakeBr(), repo)
+    reads = _summary_boards(board, monkeypatch, [
+        ("gds5", "gds5", ["gds5-a"]),
+        ("gds6", "gds6", ["gds6-a"]),
+        ("slow", "slow", ["slow-a"]),
+    ])
+    listing = board.issues_or_stale
+
+    async def flaky(root):
+        name = Path(root).name
+        if name == "gds5":
+            reads.append(name)
+            raise beads_mod.cli_beads.BeadsError("board locked")
+        if name == "slow":
+            await asyncio.sleep(0.4)
+        return await listing(root)
+
+    monkeypatch.setattr(board, "issues_or_stale", flaky)
+
+    async def run():
+        start = time.monotonic()
+        view = await board.issue_summaries(
+            [], [], ["gds6-a", "slow-a", "gds5-a", "other-1"])
+        took = time.monotonic() - start
+        assert [i["id"] for i in view["issues"]] == ["gds6-a", "slow-a"]
+        assert view["unread"] == ["gds5-a", "other-1"]
+        assert view["missing"] == []
+        assert took < 0.75, f"one 0.4 s board took {took:.2f} s"
+
+    asyncio.run(run())
+
+
 def test_issue_routes_are_not_read_as_issue_ids(home, tmp_path, repo):
     """The two literal routes sit before ``/api/beads/{id}``: "issue-links"
     and "issues" are perfectly good issue ids to that pattern."""
