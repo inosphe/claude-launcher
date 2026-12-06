@@ -1554,3 +1554,36 @@ def test_card_facts_note_a_start_they_could_not_derive(home, tmp_path, monkeypat
     row = spawn_gate.card_facts({"worktree": "kid-1"}, asker)["worktree"]
     assert row == {"value": "kid-1", "inherited": False,
                    "note": "derived start unavailable: git read failed"}
+
+
+def test_the_cards_checkout_question_reads_the_repository_root_once(tmp_path, monkeypatch):
+    """claunch-0ephi.26: ``cuts_new_branch`` is asked for every card on every
+    spawn-requests poll and each answer started a git process. The root is
+    kept per directory while the directory and the root's ``.git`` remain;
+    a directory with no repository is asked again."""
+    from claude_launcher import worktree
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    calls = []
+
+    def root(cwd):
+        calls.append(cwd)
+        return repo if cwd == str(repo) else None
+
+    monkeypatch.setattr(worktree, "repo_root", root)
+    monkeypatch.setattr(worktree, "_KNOWN_ROOTS", {})
+    monkeypatch.setattr(worktree, "_branch_exists", lambda _root, _name: False)
+    assert worktree.cuts_new_branch(str(repo), "fresh") is True
+    assert worktree.cuts_new_branch(str(repo), "fresh") is True
+    assert calls == [str(repo)]
+
+    assert worktree.cuts_new_branch(str(plain), "fresh") is False
+    assert worktree.cuts_new_branch(str(plain), "fresh") is False
+    assert calls == [str(repo), str(plain), str(plain)]
+
+    (repo / ".git").rmdir()
+    assert worktree.cuts_new_branch(str(repo), "fresh") is True
+    assert calls[-1] == str(repo) and len(calls) == 4

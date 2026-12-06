@@ -141,17 +141,26 @@ def startable(cwd: str) -> List[dict]:
     """The v2 workflows startable in ``cwd`` (procedures left out), cached
     against every file in the three v2 layer directories -- an ``include`` is
     resolved by name from the same directories, so that set covers it."""
+    return _with_drift(_listed(cwd), cwd)
+
+
+def _listed(cwd: str) -> List[dict]:
+    """:func:`startable` without the ``package_drift`` decoration -- the
+    cached list itself. Readers that want names or compile errors read this:
+    the decoration changes neither, and computing it walks the package
+    digests once per entry while the daemon's pinned copy has drifted
+    (claunch-0ephi.26: most of a spawn-requests list answer)."""
     stamp = _stamp(cwd)
     hit = _LISTS.get(cwd)
     if hit is not None and hit[0] == stamp:
-        return _with_drift(hit[1], cwd)
+        return hit[1]
     out = []
     for item in layers.list_definitions(cwd):
         entry = _entry(item, cwd)
         if entry is not None:
             out.append(entry)
     _LISTS[cwd] = (stamp, out)
-    return _with_drift(out, cwd)
+    return out
 
 
 def drift_view(name: str, cwd: str) -> Optional[dict]:
@@ -222,7 +231,7 @@ def definition_update_view(cwd: str, scope: str, state: Optional[dict] = None) -
 
 
 def v2_names(cwd: str) -> List[str]:
-    return [e["name"] for e in startable(cwd) if not e.get("error")]
+    return [e["name"] for e in _listed(cwd) if not e.get("error")]
 
 
 def v2_error(name: str, cwd: str) -> Optional[str]:
@@ -231,7 +240,7 @@ def v2_error(name: str, cwd: str) -> Optional[str]:
     broken definition out; a refusal that names the workflow quotes this so
     the reason is not lost (claunch-qjgfr: a daemon whose compiler predates
     a definition on disk refused it as "no v2 workflow named ...")."""
-    for entry in startable(cwd):
+    for entry in _listed(cwd):
         if entry["name"] == name and entry.get("error"):
             return str(entry["error"])
     return None
@@ -547,15 +556,36 @@ def has_run(cwd: str, scope: str) -> bool:
         return False
 
 
+#: chart.json path -> ((mtime_ns, size, inode), its ``default_child_cflow``).
+#: A run's chart is megabytes of JSON and the spawn-requests list reads it for
+#: every asker on every poll; the stamp changes whenever the file is rewritten
+#: (claunch-0ephi.26).
+_CHILD_PAIRS: Dict[str, Tuple[tuple, str]] = {}
+_CHILD_PAIRS_MAX = 256
+
+
 def paired_child(parent_cwd: str, parent: str) -> str:
     """``meta.default_child_cflow`` of the live v2 run ``parent`` drives."""
     if not parent_cwd or live_run(parent_cwd, parent) is None:
         return ""
     try:
-        raw = json.loads(store2.RunStore(parent_cwd, parent).chart_path.read_text(encoding="utf-8"))
+        path = store2.RunStore(parent_cwd, parent).chart_path
+        st = path.stat()
     except (OSError, ValueError):
         return ""
-    return str(((raw or {}).get("meta") or {}).get("default_child_cflow") or "")
+    key, stamp = str(path), (st.st_mtime_ns, st.st_size, st.st_ino)
+    hit = _CHILD_PAIRS.get(key)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    paired = str(((raw or {}).get("meta") or {}).get("default_child_cflow") or "")
+    if len(_CHILD_PAIRS) >= _CHILD_PAIRS_MAX:
+        _CHILD_PAIRS.clear()
+    _CHILD_PAIRS[key] = (stamp, paired)
+    return paired
 
 
 def node_view(node: ir.Node, prompts: bool = False) -> dict:

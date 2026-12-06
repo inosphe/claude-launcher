@@ -254,6 +254,30 @@ def repo_root(cwd: str) -> Optional[Path]:
     return git_dir.parent
 
 
+#: cwd -> its :func:`repo_root`, for the read-only display question
+#: :func:`cuts_new_branch` answers. The spawn-requests list asks it for every
+#: card on every poll, and each answer was a git process (claunch-0ephi.26).
+#: A hit is trusted while ``cwd`` is a directory and the root still has its
+#: ``.git``; a ``None`` is never kept, so a directory that becomes a
+#: repository is read again.
+_KNOWN_ROOTS: dict = {}
+_KNOWN_ROOTS_MAX = 256
+
+
+def _known_repo_root(cwd: str) -> Optional[Path]:
+    if not cwd or not os.path.isdir(cwd):
+        return None
+    hit = _KNOWN_ROOTS.get(cwd)
+    if hit is not None and (hit / ".git").is_dir():
+        return hit
+    root = repo_root(cwd)
+    if root is not None:
+        if len(_KNOWN_ROOTS) >= _KNOWN_ROOTS_MAX:
+            _KNOWN_ROOTS.clear()
+        _KNOWN_ROOTS[cwd] = root
+    return root
+
+
 def _branch_exists(root: Path, name: str) -> bool:
     return _git(
         ["show-ref", "--verify", "--quiet", f"refs/heads/{name}"], cwd=str(root)
@@ -1014,7 +1038,7 @@ def cuts_new_branch(cwd: str, name: str) -> bool:
     repository from ``cwd`` and the launcher's worktree directory, the way
     :func:`create` does.
     """
-    root = repo_root(cwd)
+    root = _known_repo_root(cwd)
     if root is None:
         return False
     try:

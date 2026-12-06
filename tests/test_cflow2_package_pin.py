@@ -211,3 +211,22 @@ def test_the_daemon_start_pin_reaches_the_pickers_and_the_run_page(package):
     assert v2["flow"]["package_drift"]["files"] == ["flow.yaml"]
     assert "fresh" not in v2
     assert run["package_drift"]["files"] == ["flow.yaml"]
+
+
+def test_names_and_errors_do_not_compute_the_drift_view(package, monkeypatch):
+    """claunch-0ephi.26: the spawn-requests list asks ``v2_names`` for every
+    asker on every poll, and while the pinned copy has drifted the decoration
+    walked the package digests once per entry -- most of that answer. Names
+    and compile errors do not depend on it; ``startable`` still carries it."""
+    live, cwd, pinned = package
+    layers.pin_package(pinned)
+    (live / "flow.yaml").write_text(FLOW + "# moved\n", encoding="utf-8")
+
+    def refuse(*_a, **_k):
+        raise AssertionError("drift_view computed for a name lookup")
+
+    monkeypatch.setattr(cflow2_web, "drift_view", refuse)
+    assert sorted(cflow2_web.v2_names(cwd)) == ["flow", "other"]
+    assert cflow2_web.v2_error("flow", cwd) is None
+    with pytest.raises(AssertionError, match="name lookup"):
+        cflow2_web.startable(cwd)
