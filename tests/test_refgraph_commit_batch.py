@@ -195,3 +195,84 @@ def test_prefetch_ignores_a_token_that_is_not_hex(monkeypatch):
     monkeypatch.setattr(lookup, "_batch", fake_batch)
     lookup.prefetch(["0123abc4", "0123ab\nc4", "zzzzzzzz", "0123"])
     assert seen == [["0123abc4"]]
+
+
+# --------------------------------------------------------------------------- #
+# answers outlive a pass, misses included (claunch-0ephi.25)
+# --------------------------------------------------------------------------- #
+def test_commit_tokens_has_no_cap_by_default():
+    """The scan's batches pass no cap: a token left out is a ``rev-parse`` per
+    repository later (the board's tokens alone filled the old 4,000 cap)."""
+    many = " ".join(f"{i:07x}0" for i in range(5000))
+    assert len(rx.commit_tokens([many])) == 5000
+
+
+def _count_git(monkeypatch):
+    calls = []
+    real = subprocess.run
+
+    def spy(cmd, *args, **kwargs):
+        calls.append(list(cmd))
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(rx.subprocess, "run", spy)
+    return calls
+
+
+def test_a_hash_no_repository_has_is_remembered_missing(repo, monkeypatch):
+    """Every repository's batch said "missing": the per-hash loop would say
+    None too, so the ask that follows spawns nothing. Hex words in prose are
+    most of a pass's tokens; each one asked again cost a ``rev-parse`` per
+    repository on every pass."""
+    lookup = rx.git_lookup([str(repo)])
+    lookup.prefetch(["deadbeef1"])
+    calls = _count_git(monkeypatch)
+    assert lookup("deadbeef1") is None
+    assert calls == []
+
+
+def test_a_short_batch_answer_memoises_nothing_past_its_end(monkeypatch):
+    """A raw with no answer line was not reported missing; it is left to the
+    per-hash path rather than believed absent."""
+    lookup = rx.git_lookup(["/repo/one"])
+    monkeypatch.setattr(lookup, "_batch", lambda repo, raws: {raws[0]: None})
+    asked = []
+    monkeypatch.setattr(rx, "_git", lambda repo, *a: asked.append(a) or None)
+    lookup.prefetch(["0123abc4", "4567def8"])
+    assert lookup("0123abc4") is None and asked == []
+    assert lookup("4567def8") is None and len(asked) == 1
+
+
+def test_a_failed_repository_batch_keeps_misses_unanswered(monkeypatch):
+    """If one repository's batch did not run, "missing in the others" does not
+    mean missing everywhere."""
+    lookup = rx.git_lookup(["/repo/one", "/repo/two"])
+    monkeypatch.setattr(lookup, "_batch",
+                        lambda repo, raws: None if repo == "/repo/one" else {r: None for r in raws})
+    asked = []
+    monkeypatch.setattr(rx, "_git", lambda repo, *a: asked.append(repo) or None)
+    lookup.prefetch(["0123abc4"])
+    assert lookup("0123abc4") is None
+    assert asked == ["/repo/one", "/repo/two"]
+
+
+def test_a_miss_is_asked_again_after_its_ttl_and_a_find_is_kept(monkeypatch):
+    now = [1000.0]
+    lookup = rx._CommitLookup(["/repo/one"], clock=lambda: now[0])
+    found = "f" * 40
+    asked = []
+
+    def fake_batch(repo, raws):
+        asked.append(list(raws))
+        return {r: (found if r == "0123abc4" else None) for r in raws}
+
+    monkeypatch.setattr(lookup, "_batch", fake_batch)
+    lookup.prefetch(["0123abc4", "4567def8"])
+    assert asked == [["0123abc4", "4567def8"]]
+    lookup.prefetch(["0123abc4", "4567def8"])
+    assert len(asked) == 1, "both answers still hold"
+
+    now[0] += rx.COMMIT_MISS_TTL + 1
+    lookup.prefetch(["0123abc4", "4567def8"])
+    assert asked[1:] == [["4567def8"]], "only the miss is asked again"
+    assert lookup("0123abc4") == found
