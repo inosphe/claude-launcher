@@ -184,8 +184,10 @@ async function linkNegotiates() {
 
   // Somebody else's answer is not ours.
   assert.strictEqual(link.handle({ type: "p2p_answer", id: "other", sdp: "x", nonce: "n" }), false);
-  assert.strictEqual(link.handle({ type: "p2p_answer", id: "L1", sdp: "v=0 answer", nonce: "N0NCE" }), true);
+  assert.strictEqual(link.handle({ type: "p2p_answer", id: "L1", sdp: "v=0 answer", nonce: "N0NCE",
+    nat: "sequential base 10400", predicted: 16, answer_ms: 820 }), true);
   await tick();
+  assert.deepStrictEqual(link.answer, { nat: "sequential base 10400", predicted: 16, answer_ms: 820 });
   assert.strictEqual(pc.remote.sdp, "v=0 answer");
 
   // The channel opens: the nonce goes first, as text.
@@ -234,6 +236,12 @@ async function linkFails() {
     made[0].state("failed");
     assert.deepStrictEqual(fails, ["daemon: too many peers"]);
     assert.ok(signals.some((f) => f.type === "p2p_bye" && f.id === "L2"));
+    // The bye says why and how far it got, for the daemon's log (claunch-0ephi.27).
+    const bye = signals.find((f) => f.type === "p2p_bye");
+    assert.strictEqual(bye.reason, "daemon: too many peers");
+    assert.strictEqual(typeof bye.phases.offer, "number");
+    assert.strictEqual(typeof bye.phases.failed, "number");
+    assert.strictEqual(link.reason, "daemon: too many peers");
     assert.ok(made[0].closed);
   }
   // Gathering never completes: the cap sends the offer anyway.
@@ -256,6 +264,9 @@ async function linkFails() {
     t.fire(t.pending().find((x) => x.ms === 15000));
     assert.strictEqual(why, "no channel in time");
     assert.ok(made[0].closed);
+    const bye = signals.find((f) => f.type === "p2p_bye");
+    assert.strictEqual(bye.reason, "no channel in time");
+    assert.strictEqual(bye.phases.answer, undefined, "never answered: no answer phase");
   }
   // The relay went away before the offer: fail, do not wait.
   {
@@ -341,7 +352,8 @@ function build(opts = {}) {
       this.o.onReady(sock, this);
       return sock;
     }
-    fail(r) { this.o.onFail(r, this); }
+    // As the real Link: the reason and phases are on the link when onFail runs.
+    fail(r, phases) { this.reason = r; this.phases = phases || { offer: 3, failed: 15000 }; this.o.onFail(r, this); }
   }
   const ClaunchP2P = { ...P, Link: FakeLink };
 
@@ -370,6 +382,8 @@ function build(opts = {}) {
     "let p2pOff = null;",
     "let p2pLastFail = null;",
     "let p2pNextAt = 0;",
+    `const P2P_HISTORY_MAX = ${constOf("P2P_HISTORY_MAX")};`,
+    "const p2pHistory = [];",
     `const P2P_STOP_KEY = ${constOf("P2P_STOP_KEY")};`,
     "let p2pStopped = false;",
     `const P2P_ACTION = ${constOf("P2P_ACTION")};`,
@@ -377,7 +391,8 @@ function build(opts = {}) {
     "const channelLinks = new Map();",
     ...["controlUp", "controlAbort", "openControlSocket", "controlMessage",
         "controlBootFrom", "controlClosed",
-        "p2pTunnel", "p2pInit", "p2pSchedule", "p2pAttempt", "p2pSignal", "p2pFailed",
+        "p2pTunnel", "p2pInit", "p2pSchedule", "p2pAttempt", "p2pNote", "p2pHistoryLine",
+        "p2pSignal", "p2pFailed",
         "controlAdopt", "controlRetire", "controlRetiredMessage", "controlRetireCheck",
         "scheduleControlReopen", "ensureControlSocket", "controlRead", "controlAnswer",
         "detachText", "controlPart", "channelsCarrierGone", "p2pStatus", "p2pRender",
@@ -395,7 +410,8 @@ function build(opts = {}) {
     + " get latencyStarts() { return latencyStarts; },"
     + " get stopped() { return p2pStopped; },"
     + " p2pStop, p2pStart, p2pRetry, actions: () => p2pActions(p2pStatus()),"
-    + " retired: () => controlRetired.size, waiting: () => controlWaiting.size };",
+    + " retired: () => controlRetired.size, waiting: () => controlWaiting.size,"
+    + " history: () => p2pHistory.map(p2pHistoryLine) };",
   ].join("\n");
 
   // The badge beside the latency one: what p2pRender writes.
@@ -741,12 +757,20 @@ function badgeStates() {
   assert.strictEqual(h.badge.className, "badge p2p-relay");
   assert.match(h.badge.title, /^P2P not in use: ice failed \(1 failed try\); next try at /);
   h.t.fire(h.t.pending().find((x) => x.ms === 10000));
-  h.links[1].fail("no answer in 15s");
+  h.links[1].answer = { nat: "sequential base 10400", predicted: 16, answer_ms: 900 };
+  h.links[1].fail("no answer in 15s", { offer: 2, answer: 950, failed: 15000 });
   assert.match(h.badge.title, /no answer in 15s \(2 failed tries\)/);
+  // The menu lists the attempts, newest first, with where each stopped and
+  // the daemon's side of it (claunch-0ephi.27).
+  const hist = h.app.history();
+  assert.strictEqual(hist.length, 2);
+  assert.match(hist[0], /failed: no answer in 15s -- offer 2ms, answer 950ms, failed 15000ms; daemon NAT sequential base 10400, 16 predicted port\(s\)$/);
+  assert.match(hist[1], /failed: ice failed -- offer 3ms, failed 15000ms; no answer from the daemon$/);
 
   // On the channel: P2P; the failure is forgotten.
   h.t.fire(h.t.pending().find((x) => x.ms === 20000));
   h.links[2].ready();
+  assert.match(h.app.history()[0], / connected -- /);
   assert.strictEqual(h.badge.textContent, "P2P");
   assert.strictEqual(h.badge.className, "badge p2p-on");
   assert.match(h.badge.title, /DataChannel/);

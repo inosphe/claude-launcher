@@ -648,3 +648,99 @@ def test_predicted_candidates_ride_the_answer(home, tmp_path, monkeypatch):
             await client.close()
 
     asyncio.run(run())
+
+
+# --------------------------------------------------- attempt records (claunch-0ephi.27)
+# The daemon logged an offer only when answering it raised: an attempt that
+# failed at ICE or that the browser gave up on left no line, so 1.5 days of
+# tries read as one offer. Every attempt now ends in one record and one log
+# line that says where it stopped.
+
+@pytest.mark.parametrize("line, want", [
+    ("candidate:1 1 udp 2122260223 192.168.0.5 51234 typ host generation 0", "host"),
+    ("candidate:2 1 udp 1686052607 198.51.100.7 61000 typ srflx raddr 192.168.0.5 rport 51234",
+     "srflx 198.51.100.7:61000"),
+    ("candidate:3 1 tcp 1518280447 192.168.0.5 9 typ host tcptype active", "host/tcp"),
+    ("candidate:4 1 udp 2122260223 abcd.local 51234 typ host", "host"),
+    ("garbage", "?"),
+])
+def test_a_candidate_is_summarised_by_type_and_public_address(line, want):
+    assert p2p.candidate_summary(line) == want
+
+
+def test_the_bye_text_carries_the_browsers_reason_and_phases():
+    text = p2p._bye_text({"reason": "no channel in time",
+                          "phases": {"offer": 1502, "answer": 9800, "failed": 15000}})
+    assert text == "no channel in time (ms: offer 1502, answer 9800, failed 15000)"
+    assert p2p._bye_text({}) == "closed"
+    assert len(p2p._bye_text({"reason": "x" * 1000})) == p2p.REASON_MAX
+    # what is not a number of ms is left out, not echoed into the log
+    assert p2p._bye_text({"reason": "r", "phases": {"offer": "evil\nline"}}) == "r"
+
+
+def test_a_measured_nat_is_named_with_its_base():
+    assert p2p._nat_text(None) == "unmeasured"
+    assert p2p._nat_text(p2p_nat.Profile("sequential", "203.0.113.9", 10400)) == "sequential base 10400"
+    assert p2p._nat_text(p2p_nat.Profile("unknown")) == "unknown"
+
+
+@needs_aiortc
+def test_an_attempt_the_browser_gives_up_on_is_recorded_with_its_reason(home, tmp_path, caplog):
+    import logging
+
+    async def run():
+        client, hub = await _serve(tmp_path)
+        try:
+            async with client.ws_connect("/api/control/ws", headers=BEARER) as ws:
+                await _next(ws, "init")
+                page = _Browser(ws, "quit")
+                answer = await page.negotiate()
+                assert answer["nat"] == "unmeasured" and answer["predicted"] == 0
+                assert isinstance(answer["answer_ms"], int)
+                await ws.send_json({"type": "p2p_bye", "id": "quit",
+                                    "reason": "no channel in time",
+                                    "phases": {"offer": 5, "answer": 40}})
+                assert await _gone(hub)
+                await _shut(page)
+            st = hub.status()
+            assert st["attempts"] == {"offers": 1, "connected": 0, "failed": 1}
+            rec = st["recent"][-1]
+            assert rec["outcome"] == "failed"
+            assert rec["reason"] == "browser: no channel in time (ms: offer 5, answer 40)"
+            assert rec["answer_ms"] == answer["answer_ms"]
+            assert "host" in rec["browser"]
+        finally:
+            await hub.stop()
+            await client.close()
+
+    with caplog.at_level(logging.INFO, logger=p2p.log.name):
+        asyncio.run(run())
+    lines = [r.getMessage() for r in caplog.records if r.name == p2p.log.name]
+    assert any("/quit: answered in" in m for m in lines)
+    assert any("/quit: failed after" in m and "browser: no channel in time" in m for m in lines)
+
+
+@needs_aiortc
+def test_a_connected_attempt_is_counted_and_logged(home, tmp_path, caplog):
+    import logging
+
+    async def run():
+        client, hub = await _serve(tmp_path)
+        try:
+            async with client.ws_connect("/api/control/ws", headers=BEARER) as ws:
+                await _next(ws, "init")
+                page = _Browser(ws, "ok")
+                page.send((await page.negotiate())["nonce"])
+                await page.frame("init")
+                st = hub.status()
+                assert st["attempts"] == {"offers": 1, "connected": 1, "failed": 0}
+                assert st["recent"][-1]["outcome"] == "connected"
+                assert isinstance(st["recent"][-1]["connect_ms"], int)
+                await _shut(page)
+        finally:
+            await hub.stop()
+            await client.close()
+
+    with caplog.at_level(logging.INFO, logger=p2p.log.name):
+        asyncio.run(run())
+    assert any("/ok: connected in" in r.getMessage() for r in caplog.records)

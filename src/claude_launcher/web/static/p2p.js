@@ -168,6 +168,8 @@
       this.timer = null;
       this.t0 = Date.now();
       this.phases = {};
+      this.answer = null;      // what the daemon said of its side: nat, predicted, answer_ms
+      this.reason = null;      // why this attempt failed, once it has
     }
 
     _phase(name) { this.phases[name] = Date.now() - this.t0; }
@@ -245,6 +247,8 @@
       if (msg.type !== "p2p_answer") return false;
       this.nonce = msg.nonce;
       this._phase("answer");
+      this.answer = { nat: msg.nat || null, predicted: typeof msg.predicted === "number" ? msg.predicted : null,
+        answer_ms: typeof msg.answer_ms === "number" ? msg.answer_ms : null };
       this.pc.setRemoteDescription({ type: "answer", sdp: msg.sdp })
         .catch((err) => this.fail("answer refused: " + (err && err.message || err)));
       return true;
@@ -278,6 +282,8 @@
     fail(reason) {
       if (this.done) return;
       this.done = true;
+      this.reason = reason;
+      this._phase("failed");
       // Nothing on the way may keep onFail from being called: without it
       // the page waits on this link for good and never tries again.
       try { this.clearTimer(this.timer); } catch { /* the timer is moot */ }
@@ -285,8 +291,13 @@
       this.onFail(reason, this);
     }
 
+    /* The bye carries why and when (ms from the start to each phase), so the
+       daemon's log says where an attempt it could not see end stopped
+       (claunch-0ephi.27). */
     close() {
-      try { this.signal({ type: "p2p_bye", id: this.id }); } catch { /* relay down */ }
+      const bye = { type: "p2p_bye", id: this.id, phases: this.phases };
+      if (this.reason) bye.reason = this.reason;
+      try { this.signal(bye); } catch { /* relay down */ }
       if (this.sock) { this.sock.onclose = null; this.sock.close(); }
       try { if (this.pc) this.pc.close(); } catch { /* already closed */ }
     }

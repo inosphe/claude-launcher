@@ -38,6 +38,7 @@ makes reassembly a concatenation.
 from __future__ import annotations
 
 import asyncio
+import collections
 import hmac
 import json
 import logging
@@ -67,6 +68,10 @@ LOW_WATER = 256 * 1024
 AUTH_TIMEOUT = 30.0
 MAX_PEERS = 16
 CLOSE_TIMEOUT = 5.0
+#: How many finished attempts :meth:`Hub.status` keeps.
+RECENT_ATTEMPTS = 20
+#: A browser's reason in its ``p2p_bye`` is logged up to this many characters.
+REASON_MAX = 200
 #: What the bridge sends the loopback socket so its pongs say ``via: p2p``.
 VIA_HEADER = "X-Claunch-Via"
 
@@ -184,6 +189,20 @@ class _Peer:
         self.dc = None
         self.bridge: Optional[asyncio.Task] = None
         self.closed = False
+        # What one attempt did, for its log lines and Hub.status (claunch-0ephi.27).
+        self.answer_ms: Optional[int] = None
+        self.connect_ms: Optional[int] = None
+        self.nat: Optional[str] = None
+        self.predicted = 0
+        self.browser: List[str] = []
+        self.reason: Optional[str] = None
+
+    def elapsed_ms(self) -> int:
+        return int((time.monotonic() - self.created) * 1000)
+
+    def note_browser(self, cand: Optional[dict]) -> None:
+        if isinstance(cand, dict) and cand.get("candidate"):
+            self.browser.append(candidate_summary(str(cand["candidate"])))
 
 
 class Hub:
@@ -214,6 +233,8 @@ class Hub:
         self._tasks: set = set()
         self._http: Optional[aiohttp.ClientSession] = None
         self._stopped = False
+        self.counts = {"offers": 0, "connected": 0, "failed": 0}
+        self.recent: collections.deque = collections.deque(maxlen=RECENT_ATTEMPTS)
 
     # What the page is told in the control socket's init frame.
     def browser_info(self) -> dict:
@@ -225,6 +246,8 @@ class Hub:
             "peers": sum(1 for p in self._peers.values() if p.authed and not p.closed),
             "pending": sum(1 for p in self._peers.values() if not p.authed and not p.closed),
             "nat": prof.as_dict() if prof else None,
+            "attempts": dict(self.counts),
+            "recent": list(self.recent),
         }
 
     def warm(self) -> None:
@@ -262,12 +285,18 @@ class Hub:
         key = f"{owner}/{pid}"
         old = self._peers.get(key)
         if old is not None:
-            await self._close(old)
+            await self._close(old, "replaced by a new offer with the same id")
+        self.counts["offers"] += 1
         pc = RTCPeerConnection(RTCConfiguration(
             iceServers=[RTCIceServer(urls=u) for u in self.stun]))
         peer = _Peer(key, pc, secrets.token_urlsafe(24), time.monotonic())
         self._peers[key] = peer
         peer.pending_ice.extend(self._early.pop(key, []))
+        for line in sdp.splitlines():
+            if line.startswith("a=candidate:"):
+                peer.browser.append(candidate_summary(line[2:]))
+        for cand in peer.pending_ice:
+            peer.note_browser(cand)
         self._wire(peer)
         try:
             nat = self._spawn(self.profiler.get()) if self.predict else None
@@ -283,15 +312,25 @@ class Hub:
             browser_ip = _first_srflx_ip(sdp)
             if browser_ip:
                 recent = self.profiler.note_attempt(browser_ip)
-            text = add_candidates(pc.localDescription.sdp,
-                                  p2p_nat.predict(profile, self.predict, recent))
+            predicted = p2p_nat.predict(profile, self.predict, recent)
+            text = add_candidates(pc.localDescription.sdp, predicted)
         except Exception as exc:  # noqa: BLE001 -- one offer, not the socket
-            log.info("P2P offer %s failed: %s", key, exc)
-            await self._close(peer)
+            # The usual cause is the browser's bye arriving first: it gave up
+            # waiting for this answer, and its reason is already on the peer.
+            log.info("P2P offer %s failed after %d ms: %s", key, peer.elapsed_ms(), exc)
+            await self._close(peer, f"offer failed: {exc}")
             await send({"type": "p2p_error", "id": pid, "error": str(exc) or "offer failed"})
             return
+        peer.answer_ms = peer.elapsed_ms()
+        peer.nat = _nat_text(profile)
+        peer.predicted = len(predicted)
+        log.info("P2P %s: answered in %d ms (nat %s, %d predicted candidate(s), "
+                 "browser candidates so far: %s)", key, peer.answer_ms, peer.nat,
+                 peer.predicted, ", ".join(peer.browser) or "none")
         self._spawn(self._expire(peer))
-        await send({"type": "p2p_answer", "id": pid, "sdp": text, "nonce": peer.nonce})
+        await send({"type": "p2p_answer", "id": pid, "sdp": text, "nonce": peer.nonce,
+                    "nat": peer.nat, "predicted": peer.predicted,
+                    "answer_ms": peer.answer_ms})
 
     async def ice(self, owner: str, frame: dict) -> None:
         """A trickled browser candidate (``candidate: null`` = no more)."""
@@ -308,15 +347,18 @@ class Hub:
             return
         if peer.closed:
             return
+        peer.note_browser(cand)
         if not peer.remote_set:
             peer.pending_ice.append(cand)
             return
         await self._add_ice(peer, cand)
 
     async def bye(self, owner: str, frame: dict) -> None:
+        """The page ended the attempt. Its ``reason`` and ``phases`` (ms
+        from its start to offer / answer / open) say where it stopped."""
         peer = self._peers.get(f"{owner}/{frame.get('id')}")
         if peer is not None:
-            await self._close(peer)
+            await self._close(peer, "browser: " + _bye_text(frame))
 
     async def socket_gone(self, owner: str) -> None:
         """The signalling socket closed: peers still negotiating on it lose
@@ -327,7 +369,7 @@ class Hub:
             del self._early[key]
         for peer in [p for p in self._peers.values()
                      if p.key.startswith(owner + "/") and not p.authed]:
-            await self._close(peer)
+            await self._close(peer, "signalling socket closed")
 
     async def _add_ice(self, peer: _Peer, cand: Optional[dict]) -> None:
         from aiortc.sdp import candidate_from_sdp
@@ -351,8 +393,7 @@ class Hub:
     async def _expire(self, peer: _Peer) -> None:
         await asyncio.sleep(AUTH_TIMEOUT)
         if not peer.authed and not peer.closed:
-            log.info("P2P %s: no authenticated channel in %.0fs", peer.key, AUTH_TIMEOUT)
-            await self._close(peer)
+            await self._close(peer, f"no authenticated channel in {AUTH_TIMEOUT:.0f}s")
 
     # ------------------------------------------------------------ the channel
     def _wire(self, peer: _Peer) -> None:
@@ -361,7 +402,7 @@ class Hub:
         @pc.on("connectionstatechange")
         async def _state() -> None:
             if pc.connectionState in ("failed", "closed"):
-                await self._close(peer)
+                await self._close(peer, f"ice {pc.connectionState}")
 
         @pc.on("datachannel")
         def _channel(dc) -> None:
@@ -377,8 +418,7 @@ class Hub:
                 try:
                     frame = asm.feed(message)
                 except ValueError as exc:
-                    log.info("P2P %s: bad frame (%s), closing", peer.key, exc)
-                    self._spawn(self._close(peer))
+                    self._spawn(self._close(peer, f"bad frame ({exc})"))
                     return
                 if frame is None:
                     return
@@ -388,16 +428,16 @@ class Hub:
                             and hmac.compare_digest(data, peer.nonce)):
                         peer.authed = True
                         peer.nonce = ""  # single use
+                        self._connected(peer)
                         peer.bridge = self._spawn(self._bridge(peer, inbox))
                     else:
-                        log.info("P2P %s: channel did not authenticate, closing", peer.key)
-                        self._spawn(self._close(peer))
+                        self._spawn(self._close(peer, "channel did not authenticate"))
                     return
                 inbox.put_nowait(frame)
 
             @dc.on("close")
             def _closed() -> None:
-                self._spawn(self._close(peer))
+                self._spawn(self._close(peer, "channel closed"))
 
     async def _bridge(self, peer: _Peer, inbox: asyncio.Queue) -> None:
         """Carry frames between the DataChannel and a loopback control socket
@@ -453,14 +493,42 @@ class Hub:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 -- the peer ends, the daemon does not
-            log.info("P2P %s: bridge ended: %s", peer.key, exc)
+            await self._close(peer, f"bridge ended: {exc}")
         finally:
-            await self._close(peer)
+            await self._close(peer, "bridge ended")
 
-    async def _close(self, peer: _Peer) -> None:
+    def _connected(self, peer: _Peer) -> None:
+        peer.connect_ms = peer.elapsed_ms()
+        self.counts["connected"] += 1
+        log.info("P2P %s: connected in %d ms (answer %s ms, nat %s, browser candidates: %s)",
+                 peer.key, peer.connect_ms, peer.answer_ms, peer.nat,
+                 ", ".join(peer.browser) or "none")
+        self.recent.append(self._record(peer, "connected"))
+
+    def _record(self, peer: _Peer, outcome: str) -> dict:
+        return {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "key": peer.key,
+                "outcome": outcome, "reason": peer.reason,
+                "answer_ms": peer.answer_ms, "connect_ms": peer.connect_ms,
+                "elapsed_ms": peer.elapsed_ms(), "nat": peer.nat,
+                "predicted": peer.predicted, "browser": list(peer.browser)}
+
+    async def _close(self, peer: _Peer, reason: str = "closed") -> None:
         if peer.closed:
             return
         peer.closed = True
+        peer.reason = reason
+        if peer.authed:
+            log.info("P2P %s: connection ended after %d ms: %s",
+                     peer.key, peer.elapsed_ms(), reason)
+        else:
+            # One line per attempt that never connected: what the browser
+            # offered and where it stopped is what tells the NATs apart.
+            self.counts["failed"] += 1
+            log.info("P2P %s: failed after %d ms: %s (answer %s ms, nat %s, "
+                     "%d predicted, browser candidates: %s)", peer.key,
+                     peer.elapsed_ms(), reason, peer.answer_ms, peer.nat,
+                     peer.predicted, ", ".join(peer.browser) or "none")
+            self.recent.append(self._record(peer, "failed"))
         peer.nonce = ""
         if self._peers.get(peer.key) is peer:
             del self._peers[peer.key]
@@ -479,7 +547,7 @@ class Hub:
     async def stop(self) -> None:
         self._stopped = True
         for peer in list(self._peers.values()):
-            await self._close(peer)
+            await self._close(peer, "daemon stopping")
         for task in list(self._tasks):
             task.cancel()
         if self._http is not None:
@@ -522,6 +590,41 @@ def add_candidates(sdp: str, addrs) -> str:
                      f"raddr {host[4]} rport {host[5]}")
     last = at[-1] + 1
     return nl.join(lines[:last] + extra + lines[last:])
+
+
+def candidate_summary(line: str) -> str:
+    """One ICE candidate as ``<type>`` or, for a reflexive one,
+    ``<type> <ip>:<port>`` -- the public address its NAT gave it. Two srflx
+    ports from one browser for two STUN servers mean the browser's own NAT
+    maps per destination too (claunch-0ephi.27)."""
+    parts = line.split()
+    if len(parts) < 8 or "typ" not in parts:
+        return "?"
+    kind = parts[parts.index("typ") + 1] if parts.index("typ") + 1 < len(parts) else "?"
+    proto = parts[2].lower()
+    if kind in ("srflx", "prflx", "relay"):
+        return f"{kind} {parts[4]}:{parts[5]}" + ("" if proto == "udp" else f"/{proto}")
+    return kind if proto == "udp" else f"{kind}/{proto}"
+
+
+def _nat_text(profile) -> str:
+    if profile is None:
+        return "unmeasured"
+    if profile.kind == "sequential":
+        return f"sequential base {profile.base}"
+    return str(profile.kind)
+
+
+def _bye_text(frame: dict) -> str:
+    reason = frame.get("reason")
+    text = reason[:REASON_MAX] if isinstance(reason, str) and reason else "closed"
+    phases = frame.get("phases")
+    if isinstance(phases, dict):
+        shown = [f"{k} {v}" for k, v in phases.items()
+                 if isinstance(k, str) and isinstance(v, (int, float)) and len(k) <= 16][:8]
+        if shown:
+            text += " (ms: " + ", ".join(shown) + ")"
+    return text
 
 
 def _first_srflx_ip(sdp: str) -> Optional[str]:

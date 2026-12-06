@@ -867,6 +867,8 @@ let p2pTimer = null;
 let p2pOff = null;            // why P2P is not tried here, or null
 let p2pLastFail = null;       // the last failed attempt's reason
 let p2pNextAt = 0;            // Date.now() of the next scheduled try
+const P2P_HISTORY_MAX = 5;
+const p2pHistory = [];        // the last attempts, newest first (claunch-0ephi.27)
 const P2P_STOP_KEY = "claunch.p2p.stopped";
 let p2pStopped = p2pRemembered();   // stopped from the badge menu (per browser)
 const controlRetired = new Set();
@@ -916,12 +918,31 @@ function p2pAttempt() {
       if (relay !== controlSock || relay.readyState !== WebSocket.OPEN) return false;
       try { relay.send(JSON.stringify(frame)); return true; } catch { return false; }
     },
-    onReady: (sock) => controlAdopt(sock, link),
-    onFail: (reason) => { if (p2pLink === link) p2pFailed(reason); },
+    onReady: (sock) => { p2pNote(link, true); controlAdopt(sock, link); },
+    onFail: (reason) => { p2pNote(link, false); if (p2pLink === link) p2pFailed(reason); },
   });
   p2pLink = link;
   p2pRender();
   link.start();
+}
+
+/* One attempt for the badge menu: when, how it ended, and the daemon's side
+   of it (its NAT and how many predicted ports it offered). */
+function p2pNote(link, ok) {
+  p2pHistory.unshift({
+    at: Date.now(), ok, reason: ok ? null : link.reason,
+    phases: Object.assign({}, link.phases), answer: link.answer,
+  });
+  p2pHistory.length = Math.min(p2pHistory.length, P2P_HISTORY_MAX);
+}
+
+function p2pHistoryLine(h) {
+  const when = new Date(h.at).toLocaleTimeString();
+  const steps = Object.entries(h.phases).map(([k, v]) => `${k} ${v}ms`).join(", ");
+  const side = h.answer
+    ? `daemon NAT ${h.answer.nat || "?"}, ${h.answer.predicted ?? "?"} predicted port(s)`
+    : "no answer from the daemon";
+  return `${when} ${h.ok ? "connected" : "failed: " + h.reason} -- ${steps || "no phase reached"}; ${side}`;
 }
 
 function p2pSignal(msg) {
@@ -1017,6 +1038,17 @@ function p2pMenuFill() {
   why.className = "p2p-menu-why";
   why.textContent = s ? s.tip : "P2P is not tried on this page";
   menu.appendChild(why);
+  if (p2pHistory.length) {
+    const list = document.createElement("ol");
+    list.className = "p2p-menu-history";
+    for (const h of p2pHistory) {
+      const item = document.createElement("li");
+      item.className = h.ok ? "ok" : "failed";
+      item.textContent = p2pHistoryLine(h);
+      list.appendChild(item);
+    }
+    menu.appendChild(list);
+  }
   for (const act of p2pActions(s)) {
     const [label, run] = P2P_ACTION[act];
     const btn = document.createElement("button");
