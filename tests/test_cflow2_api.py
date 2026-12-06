@@ -413,6 +413,36 @@ def test_a_v2_parent_pairs_its_child_from_its_chart(proj):
     assert onboard.paired_child_workflow(parent="nobody", parent_cwd=cwd, cwd=cwd) == ""
 
 
+def test_the_pair_is_read_from_the_chart_once_until_it_is_rewritten(proj, monkeypatch):
+    """claunch-0ephi.26: the spawn-requests list reads every asker's pair on
+    every poll; the chart is megabytes of JSON, so its answer is kept until the
+    file changes."""
+    import json
+    from pathlib import Path
+
+    cwd = str(proj)
+    runtime.start(layers.load("pick", cwd), cwd=cwd, scope="pm", caps={})
+    reads = []
+    real = Path.read_text
+
+    def counting(self, *a, **k):
+        if self.name == "chart.json":
+            reads.append(str(self))
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", counting)
+    assert cflow2_web.paired_child(cwd, "pm") == "kid"
+    assert cflow2_web.paired_child(cwd, "pm") == "kid"
+    assert len(reads) == 1
+
+    chart = Path(reads[0])
+    raw = json.loads(real(chart, encoding="utf-8"))
+    raw["meta"]["default_child_cflow"] = "demo"
+    chart.write_text(json.dumps(raw) + "\n", encoding="utf-8")
+    assert cflow2_web.paired_child(cwd, "pm") == "demo"
+    assert len(reads) == 2
+
+
 # --------------------------------------------------------------------------- #
 # the run page and the person's answers
 # --------------------------------------------------------------------------- #
