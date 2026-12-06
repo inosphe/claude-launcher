@@ -811,3 +811,65 @@ def test_a_scan_writes_the_graph_off_the_event_loop(graph, monkeypatch):
     out = run(scanner.scan(now=NOW))
     assert out["added"]["spawn"] == 1
     assert threads == {False}
+
+
+# --------------------------------------------------------------------------- #
+# commit hashes of the mesh step: one batch of what it reads, answers kept
+# across passes (claunch-0ephi.25)
+# --------------------------------------------------------------------------- #
+class _BatchSpy:
+    """A commit lookup that records what is prefetched and asked."""
+
+    def __init__(self):
+        self.repos = []
+        self.batches = []
+        self.asked = []
+
+    def __call__(self, raw):
+        self.asked.append(raw)
+        return None
+
+    def prefetch(self, raws):
+        self.batches.append(list(raws))
+
+
+def _hex_msgs(tag, n, start=0, ts0=OLD):
+    return [{"id": f"msg-{tag}{j:08d}", "from": "a", "ts": ts0 + j,
+             "body": f"fixed in {tag}{j:06x}"} for j in range(start, start + n)]
+
+
+def test_mesh_step_prefetches_the_hashes_of_exactly_the_messages_it_reads(graph, monkeypatch):
+    """The resolver's batch covered the boards plus every mesh message up to a
+    4,000-token cap; the board filled it, the mesh window got none of its
+    55,740 tokens, and each was a ``rev-parse`` per repository (204 s of a
+    225 s mesh step, live copy). Now the mesh step batches what it reads --
+    the messages past its cursor -- and every hash it then asks is in it."""
+    meshes = [_Mesh("m1", _hex_msgs("aa", 3)), _Mesh("m2", _hex_msgs("bb", 2))]
+    app, scanner = _mesh_app(graph, meshes)
+    spy = _BatchSpy()
+    monkeypatch.setattr(scanner, "_commit_lookup", lambda repos: spy)
+    run(scanner.scan(now=NOW))
+    batched = {t for b in spy.batches for t in b}
+    wanted = {f"aa{j:06x}" for j in range(3)} | {f"bb{j:06x}" for j in range(2)}
+    assert wanted <= batched
+    assert set(spy.asked) <= batched
+    assert not batched & {f"aa{j:08d}" for j in range(3)}, \
+        "a message's id is not something mesh_edges asks a commit lookup about"
+
+    spy.batches.clear()
+    spy.asked.clear()
+    meshes[1].messages += _hex_msgs("bb", 1, start=2)
+    run(scanner.scan(now=NOW + 1))
+    batched = {t for b in spy.batches for t in b}
+    earlier = rx.commit_tokens([meshes[0].messages, meshes[1].messages[:2]])
+    assert "bb000002" in batched
+    assert not batched & set(earlier), "messages read by the last pass are not batched again"
+    assert set(spy.asked) <= {t for b in spy.batches for t in b}
+
+
+def test_scanner_keeps_one_commit_lookup_while_its_repositories_stay(graph):
+    app, scanner = _app(graph)
+    one = scanner._commit_lookup(["/r/one"])
+    assert scanner._commit_lookup(["/r/one"]) is one
+    two = scanner._commit_lookup(["/r/one", "/r/two"])
+    assert two is not one and two.repos == ["/r/one", "/r/two"]

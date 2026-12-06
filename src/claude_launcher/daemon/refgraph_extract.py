@@ -246,6 +246,7 @@ def _record_meshes(graph: refgraph_store.Graph, meshes: List[Tuple[Any, List[dic
     marks = marks if isinstance(marks, dict) else {}
     edges: List[Dict[str, Any]] = []
     fresh: Dict[str, Any] = {}
+    todo: List[Tuple[Any, List[dict]]] = []
     for mesh, messages in meshes:
         name = getattr(mesh, "name", None)
         if not name:
@@ -253,13 +254,20 @@ def _record_meshes(graph: refgraph_store.Graph, meshes: List[Tuple[Any, List[dic
         start = _mesh_retry_start(messages, _mesh_tail(messages, marks.get(name)), now)
         if messages:
             fresh[name] = [len(messages), str(messages[-1].get("id") or "")]
-        if start >= len(messages):
-            continue
-
+        if start < len(messages):
+            todo.append((mesh, messages[start:]))
+    # The hashes of exactly the messages read below, in one batch per
+    # repository, before mesh_edges resolves them one at a time.
+    prefetch = getattr(resolver.lookups.get("commit"), "prefetch", None)
+    if prefetch is not None and todo:
+        tokens = mention_commit_tokens(m for _, part in todo for m in part)
+        if tokens:
+            prefetch(tokens)
+    for mesh, part in todo:
         def member(handle: str, m=mesh) -> Optional[str]:
             mem = (getattr(m, "members", None) or {}).get(handle)
             return getattr(mem, "session", None)
-        edges += mesh_edges(messages[start:], member, resolver, tally, now=now)
+        edges += mesh_edges(part, member, resolver, tally, now=now)
     added = graph.add(edges, now=now) if edges else 0
     if fresh != marks:
         graph.set_cursor(MESH_CURSOR, fresh, now=now)
@@ -385,22 +393,28 @@ _SHA_TOKEN = re.compile(r"(?<![0-9a-fA-F])[0-9a-f]{7,40}(?![0-9a-fA-F])")
 _HEX = re.compile(r"[0-9a-f]+")
 
 
-def commit_tokens(objs: Iterable[Any], *, limit: int = 4000) -> List[str]:
+def commit_tokens(objs: Iterable[Any], *, limit: Optional[int] = None) -> List[str]:
     """Every sha-shaped token in ``objs`` (nested dicts, lists and strings),
-    in first-seen order, capped at ``limit``.
+    in first-seen order, capped at ``limit`` when one is given.
 
     This is what a pass hands to :meth:`_CommitLookup.prefetch`: the readers
     that resolve a hash out of a body (:func:`..refgraph.mention_edges`) would
     otherwise ask for them one at a time, and each ask is a child process.
+    The scan passes no cap: a token the batch did not see is a ``rev-parse``
+    per repository later. With a cap of 4,000 the board's own 7,382 tokens
+    filled it and none of the mesh retry window's 55,740 got in -- 9,785
+    ``rev-parse`` lookups and 204 s of the mesh step's 225 s wall
+    (claunch-0ephi.25).
     """
     seen: Dict[str, None] = {}
+    full = (lambda: False) if limit is None else (lambda: len(seen) >= limit)
 
     def walk(obj: Any) -> None:
-        if len(seen) >= limit:
+        if full():
             return
         if isinstance(obj, str):
             for token in _SHA_TOKEN.findall(obj):
-                if len(seen) >= limit:
+                if full():
                     return
                 seen.setdefault(token, None)
         elif isinstance(obj, dict):
@@ -412,6 +426,51 @@ def commit_tokens(objs: Iterable[Any], *, limit: int = 4000) -> List[str]:
 
     walk(objs)
     return list(seen)
+
+
+def mention_commit_tokens(messages: Iterable[Dict[str, Any]]) -> List[str]:
+    """The commit raws :func:`mesh_edges` may ask about, in first-seen order.
+
+    It resolves hashes only out of a message's ``body``
+    (:func:`..refgraph.mention_edges` over :func:`..refgraph.ids_in`), and
+    only tokens :data:`..refgraph.SHA_RE` matches that hold both a digit and
+    a letter. Scanning the whole record instead (ids, timestamps, delivery
+    fields) batched 159,553 tokens for the 33,597 asked about on a first pass
+    over every log, and the batch outran :data:`GIT_TIMEOUT`
+    (claunch-0ephi.25). This is a superset of what ``ids_in`` yields: it skips
+    ``ids_in``'s test that the span is not part of another id, which only
+    removes candidates.
+    """
+    seen: Dict[str, None] = {}
+    for m in messages:
+        body = m.get("body") if isinstance(m, dict) else None
+        if not isinstance(body, str):
+            continue
+        for found in rg.SHA_RE.finditer(body):
+            raw = found.group(0)
+            if raw not in seen and rg._SHA_DIGIT.search(raw) and rg._SHA_ALPHA.search(raw):
+                seen[raw] = None
+    return list(seen)
+
+
+#: How long "no repository has this hash as a commit" is believed before the
+#: next batch asks again. A found commit is believed for as long as the lookup
+#: lives (a commit does not stop existing). Most misses never resolve -- hex
+#: words in prose: 50,194 of the mesh retry window's 55,740 tokens -- and a
+#: batch over all of them took 60 s of wall on the live repositories, so a
+#: pass that asked every time paid that again. A commit that appears later (a
+#: hash written before its commit was fetched) becomes an edge within this
+#: time, inside the mesh retry window (:data:`MESH_RETRY_SECONDS`).
+COMMIT_MISS_TTL = 3600.0
+#: Answers a lookup holds before it starts over: a bound on memory for a
+#: daemon that runs for weeks, far above one pass's tokens (~60,000).
+COMMIT_MEMO_MAX = 400_000
+#: Hashes one ``cat-file --batch-check`` process is given. The batch costs
+#: 0.1-0.2 ms a hash per repository on this machine (claunch-0ephi.25), so a
+#: chunk stays near a second, far inside :data:`GIT_TIMEOUT`; one process for
+#: a first pass's ~160,000 tokens ran 32 s and was killed by it, which left
+#: every hash of the pass to ``rev-parse``.
+COMMIT_BATCH_CHUNK = 5_000
 
 
 class _CommitLookup:
@@ -427,71 +486,119 @@ class _CommitLookup:
     repository. Anything the batch did not answer (an unreadable repository)
     still goes through ``rev-parse`` when it is asked for, which is the
     answer path this had before.
+
+    The answers outlive a pass: :class:`Scanner` keeps one lookup for as long
+    as its repositories stay the same, so a pass asks git only about tokens
+    it has not seen. A hash every repository's batch reported missing is
+    remembered as missing for :data:`COMMIT_MISS_TTL` seconds, then asked
+    again; a found one is kept (claunch-0ephi.25).
     """
 
-    def __init__(self, repos: Sequence[str]) -> None:
+    def __init__(self, repos: Sequence[str], *,
+                 clock: Callable[[], float] = time.time) -> None:
         self.repos = list(repos)
+        self._clock = clock
         self._memo: Dict[str, Optional[str]] = {}
+        self._missed_at: Dict[str, float] = {}
+
+    def _known(self, raw: str) -> bool:
+        """``raw`` has an answer that still holds."""
+        if raw not in self._memo:
+            return False
+        at = self._missed_at.get(raw)
+        if at is not None and self._clock() - at > COMMIT_MISS_TTL:
+            self._memo.pop(raw, None)
+            self._missed_at.pop(raw, None)
+            return False
+        return True
+
+    def _remember(self, raw: str, sha: Optional[str]) -> None:
+        if len(self._memo) >= COMMIT_MEMO_MAX:
+            self._memo.clear()
+            self._missed_at.clear()
+        self._memo[raw] = sha
+        if sha is None:
+            self._missed_at[raw] = self._clock()
+        else:
+            self._missed_at.pop(raw, None)
 
     def __call__(self, raw: str) -> Optional[str]:
-        if raw in self._memo:
-            return self._memo[raw]
+        if self._known(raw):
+            return self._memo.get(raw)
         for repo in self.repos:
             out = _git(repo, "rev-parse", "--verify", "--quiet", f"{raw}^{{commit}}")
             if out and out.strip():
-                self._memo[raw] = out.strip()
-                return self._memo[raw]
-        self._memo[raw] = None
+                self._remember(raw, out.strip())
+                return out.strip()
+        self._remember(raw, None)
         return None
 
     def prefetch(self, raws: Sequence[str]) -> None:
         """Resolve ``raws`` in one ``cat-file`` per repository, in order.
 
         The first repository that has a hash owns it, exactly as the
-        per-hash loop does. A batch that fails says nothing about its hashes
-        -- they are left unanswered (not memoised as missing) and the next
-        ask falls back to ``rev-parse``.
+        per-hash loop does. A hash every repository answered "missing" for is
+        remembered as missing, as the per-hash loop would conclude. A batch
+        that fails says nothing about its hashes -- the ones still unfound
+        are left unanswered (not memoised as missing) and the next ask falls
+        back to ``rev-parse``.
         """
         # Hex only, and no newlines: ``cat-file --batch-check`` answers one
         # line per input line, so a raw that split into two would shift every
         # answer after it onto the wrong hash. ``Resolver._lookup`` applies
         # the same test before it asks.
         pending = [raw for raw in dict.fromkeys(raws)
-                   if raw not in self._memo and len(raw) >= rg.MIN_SHA
+                   if not self._known(raw) and len(raw) >= rg.MIN_SHA
                    and _HEX.fullmatch(raw)]
+        every_repo_said = True
+        unsaid: set = set()
         for repo in self.repos:
             if not pending:
                 return
             answered = self._batch(repo, pending)
             if answered is None:
+                every_repo_said = False
                 continue
             for raw, sha in answered.items():
-                self._memo[raw] = sha
-            pending = [raw for raw in pending if raw not in answered]
+                if sha:
+                    self._remember(raw, sha)
+            unsaid.update(raw for raw in pending if raw not in answered)
+            pending = [raw for raw in pending if not answered.get(raw)]
+        if every_repo_said:
+            for raw in pending:
+                if raw not in unsaid:
+                    self._remember(raw, None)
 
     def _batch(self, repo: str, raws: Sequence[str]) -> Optional[Dict[str, Optional[str]]]:
-        """``{raw: full sha}`` for the hashes ``repo`` has as commits, or None
-        when the batch itself could not run."""
-        payload = "".join(f"{raw}^{{commit}}\n" for raw in raws)
-        try:
-            done = subprocess.run(
-                ["git", "-C", repo, "cat-file", "--batch-check"],
-                input=payload, capture_output=True, text=True,
-                timeout=GIT_TIMEOUT, encoding="utf-8", errors="replace",
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if done.returncode != 0:
-            return None
+        """``{raw: full sha}`` for the hashes ``repo`` has as commits and
+        ``{raw: None}`` for the ones it reported missing (or ambiguous, or not
+        a commit), or None when no chunk of the batch could run. A raw past
+        the end of a short answer, or in a chunk that failed, is in neither.
+
+        The hashes go in chunks of :data:`COMMIT_BATCH_CHUNK`, one process
+        each, so the timeout bounds a chunk, not the pass."""
         out: Dict[str, Optional[str]] = {}
-        lines = (done.stdout or "").splitlines()
-        for raw, line in zip(raws, lines):
-            fields = line.split(" ")
-            # ``<sha> commit <size>`` for a commit; ``<raw> missing`` (or
-            # ``ambiguous``) for anything this repository cannot answer.
-            if len(fields) >= 2 and fields[1] == "commit":
-                out[raw] = fields[0]
-        return out
+        ran = False
+        for at in range(0, len(raws), COMMIT_BATCH_CHUNK):
+            chunk = raws[at:at + COMMIT_BATCH_CHUNK]
+            payload = "".join(f"{raw}^{{commit}}\n" for raw in chunk)
+            try:
+                done = subprocess.run(
+                    ["git", "-C", repo, "cat-file", "--batch-check"],
+                    input=payload, capture_output=True, text=True,
+                    timeout=GIT_TIMEOUT, encoding="utf-8", errors="replace",
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if done.returncode != 0:
+                continue
+            ran = True
+            for raw, line in zip(chunk, (done.stdout or "").splitlines()):
+                fields = line.split(" ")
+                # ``<sha> commit <size>`` for a commit; ``<raw> missing`` (or
+                # ``ambiguous``) for anything this repository cannot answer.
+                out[raw] = fields[0] if len(fields) >= 2 and fields[1] == "commit" else None
+        return out if ran else None
 
 
 def git_lookup(repos: Sequence[str]) -> rg.Lookup:
@@ -546,6 +653,7 @@ class Scanner:
         self._graph = graph
         self._lock = asyncio.Lock()
         self._task: Optional[asyncio.Task] = None
+        self._commits: Optional[_CommitLookup] = None
 
     @property
     def graph(self) -> refgraph_store.Graph:
@@ -633,6 +741,15 @@ class Scanner:
             return [dict(r) for r in db.execute(
                 "SELECT id, title, body, thread, created_at FROM questions")]
 
+    def _commit_lookup(self, repos: List[str]) -> rg.Lookup:
+        """The commit lookup of these repositories, kept across passes so a
+        hash is asked of git once (see :class:`_CommitLookup`); a different
+        set of repositories starts a new one."""
+        held = self._commits
+        if held is None or held.repos != list(repos):
+            held = self._commits = _CommitLookup(repos)
+        return held
+
     # resolver -------------------------------------------------------- #
     async def resolver(self) -> Tuple[rg.Resolver, Dict[str, Any]]:
         """A resolver over the stores as they are now, and what was read for
@@ -707,13 +824,14 @@ class Scanner:
         # One ``cat-file`` batch per repository for the hashes these rows
         # carry, before any edge builder asks for one at a time. The token
         # scan and the batch both run in the thread: a full pass costs 0.35 s
-        # to scan 4.8 MB (measured 2026-11-30) and 1.5 s to answer at the
-        # token cap, and this is an async function -- on the loop that is a
-        # stall the daemon's own watchdog reports.
-        commit_lookup = git_lookup(repos)
+        # to scan 4.8 MB (measured 2026-11-30), and this is an async function
+        # -- on the loop that is a stall the daemon's own watchdog reports.
+        # The mesh logs are not in this batch: the mesh step reads only the
+        # messages past its cursor and in its retry window, and prefetches
+        # those itself (:func:`_record_meshes`).
+        commit_lookup = self._commit_lookup(repos)
         await _prefetch_commits(commit_lookup,
-                                [rows for _, rows in boards.values()] + list(knowledge_rows)
-                                + [message for _, log_ in meshes for message in log_])
+                                [rows for _, rows in boards.values()] + list(knowledge_rows))
         resolver = rg.Resolver(
             {"session": lambda raw: raw if raw in names else None,
              "mesh": lambda raw: raw if raw in mesh_ids else None,
