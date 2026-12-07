@@ -13560,8 +13560,10 @@ class HolderIndex:
 
     def __init__(self, name: str):
         self.name = name
-        #: base directory -> [(scope, driver)] of its live top-level runs
-        self._bases: Dict[str, List[Tuple[str, str]]] = {}
+        #: base directory -> [(scope, driver, status)] of its top-level runs,
+        #: live or not: :meth:`holders` filters the live ones, and the landing
+        #: probe's ``slots`` reads the rest off the same scan (claunch-g34h9)
+        self._bases: Dict[str, List[Tuple[str, str, str]]] = {}
         #: (base, scope) -> whether its chart declares ``name``; read only for
         #: a run some caller asked about, as :func:`holders` always did
         self._declares: Dict[Tuple[str, str], bool] = {}
@@ -13580,12 +13582,15 @@ class HolderIndex:
             if base in seen:
                 continue
             seen.add(base)
-            for scope, driver in self._live(base):
-                if driver == session and self._declared(base, scope):
+            for scope, driver, status in self.runs(base):
+                if (status in LIVE_STATUSES and driver == session
+                        and self.declared(base, scope)):
                     out.append((base, scope))
         return out
 
-    def _live(self, base: str) -> List[Tuple[str, str]]:
+    def runs(self, base: str) -> List[Tuple[str, str, str]]:
+        """``(scope, driver, status)`` of every top-level run of this daemon
+        in ``base`` whose state reads, as of this instance's first look."""
         found = self._bases.get(base)
         if found is not None:
             return found
@@ -13599,12 +13604,11 @@ class HolderIndex:
                 continue
             if state.get("parent"):
                 continue  # a nested delegation run holds no collections
-            if state.get("status") in LIVE_STATUSES:
-                found.append((scope, driver_of(state)))
+            found.append((scope, driver_of(state), str(state.get("status") or "")))
         self._bases[base] = found
         return found
 
-    def _declared(self, base: str, scope: str) -> bool:
+    def declared(self, base: str, scope: str) -> bool:
         key = (base, scope)
         if key not in self._declares:
             try:

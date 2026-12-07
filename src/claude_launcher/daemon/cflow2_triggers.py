@@ -796,7 +796,8 @@ def _push_one(owner: str, role: str, v2: List[Tuple[str, str]],
     return push_v1(v1[0], owner, items, session)
 
 
-def landing_slots(manager: Any, cwds: Sequence[str]) -> Callable[
+def landing_slots(manager: Any, cwds: Sequence[str], *,
+                  holders: Optional[Callable[..., Any]] = None) -> Callable[
         [str, Optional[str]], List[Tuple[str, Optional[str], str]]]:
     """The ``slots`` a :class:`.landing_route.Router` reads to tell a receiver
     that is absent from one that has not stood up yet (claunch-prcea).
@@ -820,53 +821,41 @@ def landing_slots(manager: Any, cwds: Sequence[str]) -> Callable[
     never there", which is the very distinction this reader exists to make.
     A v1 leader therefore keeps the old reading (a warning), which is no
     regression; the deferral is added only where it can be measured.
+
+    ``holders`` is the :func:`landing_holders` closure the same Router reads.
+    Given one, this answers off the scan that closure holds (claunch-g34h9):
+    the Router asks ``slots`` only after ``holders`` found no live run, and
+    a ``holders`` handed a cached scan re-reads before it says "nobody", so
+    the scan this reads was taken for the same answer. Without one -- the
+    create precheck, a stand-in ``holders`` -- the closure takes its own scan
+    on first use and keeps it, as ``holders`` does: one route, one reading.
     """
-    from ..cflow2 import store as cstore
+    index_of = getattr(holders, "index", None)
+    own: Dict[str, "runtime.HolderIndex"] = {}
 
-    # Per-closure, like :attr:`runtime.HolderIndex._declares` and for the same
-    # reason: the closure lives for one route or one precheck, so a chart read
-    # is reused within a pass and never outlives the pass. A module-level cache
-    # would answer for a slot this daemon has since restarted.
-    declared: Dict[Tuple[str, str], bool] = {}
-
-    def _declares(base: str, scope: str) -> bool:
-        key = (base, scope)
-        if key not in declared:
-            try:
-                chart = cstore.RunStore(base, scope).load_chart()
-            except Exception:  # noqa: BLE001 - unreadable is not a declaration
-                declared[key] = False
-            else:
-                declared[key] = LANDING in runtime._chart_col_specs(chart)
-        return declared[key]
+    def _index() -> "runtime.HolderIndex":
+        if callable(index_of):
+            return index_of()
+        if "index" not in own:
+            own["index"] = runtime.HolderIndex(LANDING)
+        return own["index"]
 
     def slots(session: str, repo: Optional[str]) -> List[Tuple[str, Optional[str], str]]:
         session = str(session or "").strip()
         if not session:
             return []
-        out: List[Tuple[str, Optional[str], str]] = []
+        index = _index()
+        out = set()
         for cwd in list(cwds) + session_cwds(manager, session):
             try:
-                base = str(cstore.resolve_cwd(cwd))
+                base = str(cflow2_store.resolve_cwd(cwd))
             except (OSError, ValueError):
                 continue
             if repo is not None and cflow_landing.common_dir(base) != repo:
                 continue
-            for scope in cstore.list_scopes(base):
-                if not cstore.is_own(scope):
-                    continue  # another daemon's session of the same name
-                try:
-                    state = cstore.RunStore(base, scope).load_state()
-                except cstore.StoreError:
-                    continue
-                if state.get("parent"):
-                    continue  # a nested delegation run holds no collections
-                if runtime.driver_of(state) != session:
-                    continue
-                if not _declares(base, scope):
-                    continue
-                out.append((base, scope,
-                            str(state.get("status") or "unknown")))
+            for scope, driver, status in index.runs(base):
+                if driver == session and index.declared(base, scope):
+                    out.add((base, scope, status or "unknown"))
         return sorted(out, key=lambda s: (s[0], s[1] or ""))
     return slots
 
@@ -1010,6 +999,10 @@ def landing_holders(manager: Any, cwds: Sequence[str], *,
         if scan_cache is not None:
             scan_cache.put(key, state["index"])
         return ask(session, repo)
+
+    # The scan this closure answers from now, for ``landing_slots`` to read
+    # instead of taking its own (claunch-g34h9).
+    holders.index = lambda: state["index"]  # type: ignore[attr-defined]
     return holders
 
 
@@ -1045,8 +1038,9 @@ def push_landing(manager: Any, mesh: Any, *, cwd: str, session: str, target: str
     ``leader`` the mesh leader only. The detail says who was passed over."""
     from .landing_route import Router
 
-    router = Router(manager, mesh, landing_holders(manager, cwds),
-                    slots=landing_slots(manager, cwds))
+    holders = landing_holders(manager, cwds)
+    router = Router(manager, mesh, holders,
+                    slots=landing_slots(manager, cwds, holders=holders))
     found = router.independent(cwd, session) if target == "leader" else router.stacked(cwd, session)
     if found.holder is None:
         if found.deferred and not found.undecidable:
