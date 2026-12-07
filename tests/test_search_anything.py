@@ -2895,7 +2895,7 @@ def _export_corpus(tmp_path, rows, *, transport="local", export_ok=True,
                 out.append(row)
             return out
 
-    async def resolve(cwd):
+    async def resolve(cwd, verdicts=None):
         return root
 
     cfg = {"index_comments": index_comments}
