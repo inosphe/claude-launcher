@@ -286,6 +286,10 @@ def _resolve(cwd: str) -> str:
 #: executors.HEARTBEAT_STALE is 90s; a pass blocked on a probe or a spawn
 #: call must not let it go stale).
 HEARTBEAT_EVERY = 20.0
+#: A directory written within this many nanoseconds of the stat may still be
+#: written in the same mtime tick, so its cached listing or marker is not
+#: trusted (:meth:`Cflow2Clock._scopes`, :meth:`Cflow2Clock._marker`).
+_RACY_NS = 2_000_000_000
 #: A pass that has made no progress (no slot, probe or spawn started) for
 #: this long is stuck: the heartbeat stops so delegations fall back.
 PROGRESS_MAX = 600.0
@@ -571,6 +575,13 @@ class Cflow2Clock:
         #: pass also settles restarts of the previous boot -- ticks every
         #: slot once.
         self._quiet: Dict[Tuple[str, str], Tuple[Any, float, str, str]] = {}
+        #: ``cwd -> (runs/ stat, scopes, slots without state, scope -> slot
+        #: directory)``: a directory's listing, kept while ``runs/`` keeps its
+        #: stat (:meth:`_scopes`).
+        self._listings: Dict[str, Tuple[tuple, List[str], List[Path], Dict[str, Path]]] = {}
+        #: ``slot directory -> (its stat, driver marker)``, kept while the
+        #: slot directory keeps its stat (:meth:`_marker`).
+        self._markers: Dict[Path, Tuple[tuple, Optional[Dict[str, Any]]]] = {}
         #: Sessions a write asked to be looked at now (:meth:`request_pass`):
         #: the next pass measures those sessions' plan waits whatever their
         #: poll interval says, and does not skip their slots as quiet. By
@@ -1397,6 +1408,85 @@ class Cflow2Clock:
             return True
         return bool(getattr(session, "held_at", None) or getattr(session, "paused_at", None))
 
+    def _scopes(self, cwd: str) -> List[str]:
+        """``cstore.list_scopes(cwd)``, kept while ``runs/`` keeps its stat.
+
+        Adding, removing or renaming a slot moves ``runs/``; a slot that held
+        no state at the last listing is re-checked, since writing its first
+        state file does not. A ``runs/`` written within the racy margin
+        (:data:`_RACY_NS`) is listed again. The listing stats two or three
+        files per slot, and the dashboard's rail poll walked every slot of 28
+        directories on every poll for the same answer (claunch-lrt95.8.1)."""
+        key = _resolve(cwd)
+        base = Path(key) / cstore.BASE_DIR / "runs"
+        try:
+            d = os.stat(base)
+            stamp: Optional[tuple] = (d.st_dev, d.st_ino, d.st_mtime_ns)
+            if time.time_ns() - d.st_mtime_ns <= _RACY_NS:
+                stamp = None
+        except FileNotFoundError:
+            stamp = ("absent",)                 # creating runs/ makes the stat succeed
+        except OSError:
+            stamp = None
+        hit = self._listings.get(key)
+        if (stamp is not None and hit is not None and hit[0] == stamp
+                and not any(cstore.slot_holds_run(p) for p in hit[2])):
+            return list(hit[1])
+        scopes, pending = cstore.list_scopes_detail(cwd)
+        if hit is not None:
+            # Slots removed since the last listing take their markers along.
+            gone = set(hit[3].values()) - {self._listings_dir(hit, s) for s in scopes}
+            for slot in gone:
+                self._markers.pop(slot, None)
+        if stamp is not None:
+            self._listings[key] = (stamp, scopes, pending, {})
+        else:
+            self._listings.pop(key, None)
+        return list(scopes)
+
+    @staticmethod
+    def _listings_dir(hit: tuple, scope: str) -> Optional[Path]:
+        return hit[3].get(scope)
+
+    def _slot_dir(self, cwd: str, scope: str) -> Path:
+        """``RunStore(cwd, scope).dir``, remembered with ``cwd``'s listing."""
+        # The scan's directories are resolved already (:meth:`cwds`): resolve
+        # only a path the listing does not know as written.
+        hit = self._listings.get(cwd)
+        if hit is None:
+            hit = self._listings.get(_resolve(cwd))
+        dirs = hit[3] if hit is not None else None
+        if dirs is not None:
+            found = dirs.get(scope)
+            if found is not None:
+                return found
+        found = cstore.RunStore(cwd, scope).dir
+        if dirs is not None:
+            dirs[scope] = found
+        return found
+
+    def _marker(self, cwd: str, scope: str) -> Optional[Dict[str, Any]]:
+        """``cstore.driver_marker`` of the slot, kept while the slot
+        directory keeps its stat: writing or removing the marker moves it.
+        A directory written within the racy margin is read again."""
+        slot = self._slot_dir(cwd, scope)
+        try:
+            d = os.stat(slot)
+            stamp: Optional[tuple] = (d.st_dev, d.st_ino, d.st_mtime_ns)
+            if time.time_ns() - d.st_mtime_ns <= _RACY_NS:
+                stamp = None
+        except OSError:
+            stamp = None
+        hit = self._markers.get(slot)
+        if stamp is not None and hit is not None and hit[0] == stamp:
+            return hit[1]
+        doc = cstore.driver_marker(slot)
+        if stamp is not None:
+            self._markers[slot] = (stamp, doc)
+        else:
+            self._markers.pop(slot, None)
+        return doc
+
     def _sessionless(self, cwd: str, scope: str) -> bool:
         """Whether a run started outside any session still stands in this slot
         (claunch-miiov).
@@ -1409,11 +1499,14 @@ class Cflow2Clock:
         the first pass that finds the run no longer live, so the directory
         leaves the scan set on the next pass."""
         try:
-            st = cstore.RunStore(cwd, scope)
-            doc = cstore.driver_marker(st.dir)
+            doc = self._marker(cwd, scope)
         except Exception:  # noqa: BLE001 - an unreadable slot is not one
             return False
         if not doc:
+            return False
+        try:
+            st = cstore.RunStore(cwd, scope)
+        except Exception:  # noqa: BLE001 - an unreadable slot is not one
             return False
         try:
             mine = cstore.current_daemon()
@@ -1452,7 +1545,7 @@ class Cflow2Clock:
     def _marked(self, cwd: str, scope: str) -> bool:
         """Whether the slot carries a driver marker, without judging it."""
         try:
-            return cstore.driver_marker(cstore.RunStore(cwd, scope).dir) is not None
+            return self._marker(cwd, scope) is not None
         except Exception:  # noqa: BLE001 - an unreadable slot carries none
             return False
 
@@ -1488,7 +1581,7 @@ class Cflow2Clock:
             extra = set(self.extra_cwds)
         dropped = False
         for cwd in extra:
-            scopes = cstore.list_scopes(cwd)
+            scopes = self._scopes(cwd)
             # A directory this daemon drives stays: a live session's slot, a
             # held or paused one, or a sessionless slot that still runs
             # (:meth:`_drives`). A directory whose only claim was a sessionless
@@ -1539,7 +1632,7 @@ class Cflow2Clock:
             self.wake_waits(cwds, now)
             self._mark()
             for cwd in cwds:
-                for scope in cstore.list_scopes(cwd):
+                for scope in self._scopes(cwd):
                     if self.stop.is_set():
                         return notices
                     if not self._drives(cwd, scope):
@@ -1661,7 +1754,7 @@ class Cflow2Clock:
         seen: Set[Tuple[str, str]] = set()
         for cwd in self.trigger_cwds():
             try:
-                scopes = cstore.list_scopes(cwd)
+                scopes = self._scopes(cwd)
             except Exception:  # noqa: BLE001 - one unreadable directory
                 continue
             for scope in scopes:
