@@ -359,16 +359,74 @@ def _refs(cwd: str) -> Optional[Dict[str, str]]:
     return refs
 
 
+class _RefIndex:
+    """One refs reading, indexed by the branch name each ref goes by.
+
+    ``by_branch`` maps a name to the sorted refs that carry it:
+    ``refs/heads/<name>`` and every ``refs/remotes/<remote>/<name>``.
+    ``remotes`` is every remote-tracking ref, sorted.
+    """
+
+    __slots__ = ("refs", "size", "by_branch", "remotes")
+
+    def __init__(self, refs: Dict[str, str]) -> None:
+        by_branch: Dict[str, List[str]] = {}
+        remotes: List[str] = []
+        for r in refs:
+            if r.startswith("refs/heads/"):
+                name = r[len("refs/heads/"):]
+            elif r.startswith("refs/remotes/"):
+                remotes.append(r)
+                if r.count("/") < 3:
+                    continue
+                name = r.split("/", 3)[-1]
+            else:
+                continue
+            by_branch.setdefault(name, []).append(r)
+        for names in by_branch.values():
+            names.sort()
+        remotes.sort()
+        self.refs = refs
+        self.size = len(refs)
+        self.by_branch = by_branch
+        self.remotes = remotes
+
+
+#: id(refs) -> index of that refs reading. A session list asks every row's PRs
+#: for their head and base refs, and each ask walked the repository's whole
+#: refs list (8,000+ on this machine): 717,396 ``startswith`` calls in two
+#: replayed builds (claunch-lrt95.14.1.1). A refs reading is a dict built once
+#: by :func:`_refs` and shared by a build or a ``_kept_refs`` window, so the
+#: index is built once per reading. The entry holds the dict itself, so its id
+#: cannot be reused while the entry lives, and a fresh reading of moved refs is
+#: a new dict with a new index.
+_REF_INDEX_MAX = 16
+_ref_indexes: Dict[int, _RefIndex] = {}
+_ref_index_lock = threading.Lock()
+
+
+def _ref_index(refs: Dict[str, str]) -> _RefIndex:
+    key = id(refs)
+    with _ref_index_lock:
+        hit = _ref_indexes.get(key)
+    if hit is not None and hit.refs is refs and hit.size == len(refs):
+        return hit
+    index = _RefIndex(refs)
+    with _ref_index_lock:
+        if len(_ref_indexes) >= _REF_INDEX_MAX:
+            _ref_indexes.clear()
+        _ref_indexes[key] = index
+    return index
+
+
 def _base_refs(refs: Dict[str, str]) -> List[str]:
+    """``master``'s refs (local and ``refs/remotes/<remote>/master``), else ``main``'s."""
+    by_branch = _ref_index(refs).by_branch
     for base in _BASE_NAMES:
-        found = [
-            r for r in refs
-            if r == f"refs/heads/{base}"
-            or (r.startswith("refs/remotes/") and r.endswith(f"/{base}")
-                and r.count("/") == 3)
-        ]
+        found = [r for r in by_branch.get(base, ())
+                 if r.startswith("refs/heads/") or r.count("/") == 3]
         if found:
-            return sorted(found)
+            return found
     return []
 
 
@@ -376,12 +434,11 @@ def _branch_refs(refs: Dict[str, str], branch: str) -> List[str]:
     """The local and remote-tracking refs a PR's head branch goes by."""
     if not branch:
         return []
-    return sorted(
-        r for r in refs
-        if r == f"refs/heads/{branch}"
-        or (r.startswith("refs/remotes/") and r.split("/", 3)[-1] == branch
-            and r.count("/") >= 3)
-    )
+    return list(_ref_index(refs).by_branch.get(branch, ()))
+
+
+def _remote_refs(refs: Dict[str, str]) -> List[str]:
+    return list(_ref_index(refs).remotes)
 
 
 def _not_reachable(cwd: str, shas: List[str], refs: List[str]) -> Optional[set]:
@@ -468,7 +525,7 @@ def _states_of(cwd: str, refs: Dict[str, str],
     if not shas:
         return {}
     unpushed = _not_reachable(
-        cwd, shas, sorted(r for r in refs if r.startswith("refs/remotes/")))
+        cwd, shas, _remote_refs(refs))
     unmerged = _not_reachable(cwd, shas, _base_refs(refs))
     if unpushed is None or unmerged is None:
         return None
