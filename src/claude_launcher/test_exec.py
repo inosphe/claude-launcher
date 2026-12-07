@@ -427,14 +427,17 @@ def _proc_group_kwargs(os_name: Optional[str] = None) -> dict:
     """``Popen`` arguments that put the child in a process group of its own.
 
     POSIX: its own session, so :func:`_kill` can end the group. Windows: its
-    own process group (``CREATE_NEW_PROCESS_GROUP``). Without it the child
-    shares the worker's console, and a console control event the suite raises
-    (``os.kill(pid, 0)`` is ``CTRL_C_EVENT`` on Windows) reaches the worker
-    too and stops it with "the worker is stopping" (claunch-ud8ih). The group
+    own process group and own console (``CREATE_NO_WINDOW |
+    CREATE_NEW_PROCESS_GROUP``, the flags routing.py and beads_service.py
+    use). A process group alone keeps the worker's console, and a console
+    control event the suite raises (``os.kill(pid, 0)`` is ``CTRL_C_EVENT`` on
+    Windows, not limited to a group) reaches every process on that console,
+    the worker included ("the worker is stopping", claunch-ud8ih). Output is
+    piped, so a windowless console changes nothing for collection. The group
     is ended by :func:`kill_tree` (``taskkill /T``), not by Ctrl-C."""
     if (os_name or os.name) != "nt":
         return {"start_new_session": True}
-    return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)}
+    return {"creationflags": 0x08000000 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)}
 
 
 async def _run_proc(argv, *, cwd, env, state: dict, timeout: Optional[float] = None,

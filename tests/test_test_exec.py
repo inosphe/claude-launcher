@@ -148,5 +148,6 @@ def test_the_suite_runs_in_its_own_process_group_on_both_platforms():
 
     assert test_exec._proc_group_kwargs("posix") == {"start_new_session": True}
     nt = test_exec._proc_group_kwargs("nt")
-    assert nt == {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)}
+    assert nt == {"creationflags": 0x08000000 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)}
     assert nt["creationflags"] & 0x200
+    assert nt["creationflags"] & 0x08000000  # CREATE_NO_WINDOW: own console
