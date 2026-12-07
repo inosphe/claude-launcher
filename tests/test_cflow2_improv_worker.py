@@ -6994,6 +6994,33 @@ def test_the_entry_calculation_uses_argv_only_and_folds_to_preview():
     assert fallback, "the failed calculation must fold to preview"
 
 
+
+def _engine_run_programs(node):
+    """Every ``do: - run: {cmd: [...]}`` first argv element below ``node``."""
+    if isinstance(node, dict):
+        run = node.get("run")
+        if isinstance(run, dict) and isinstance(run.get("cmd"), list) and run["cmd"]:
+            yield run["cmd"][0]
+        for value in node.values():
+            yield from _engine_run_programs(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _engine_run_programs(value)
+
+
+def test_engine_runs_call_no_shell_builtin_program():
+    """An engine ``run`` step execs its argv without a shell, on the daemon's
+    PATH. On Windows that PATH has no Git Bash ``usr/bin``, so ``printf``
+    failed with WinError 2 in ``mark-preview``/``mark-targeted`` and every
+    entry calculation folded to preview (claunch-tbsay.1.1.1). The programs
+    allowed here are the ones the daemon itself needs on any host."""
+    allowed = {"'git'", "'claunch'", "'uv'"}
+    programs = {p for path in sorted((WF_DIR / "v2").glob("*.yaml"))
+                for p in _engine_run_programs(_safe_yaml(path))}
+    assert programs, "the walk found no engine run step"
+    assert programs <= allowed, sorted(programs - allowed)
+
+
 def _run_the_entry_calculation(tmp_path, behind=0, landing=None):
     """Run the real ``tests-measure`` against a throwaway repository.
 

@@ -11709,7 +11709,11 @@ procedures:
   # 계산은 셸 없이 do: run의 argv로만 한다 — 문면이 식을 조립하지 않는다.
   # do: run의 into는 {code, stdout, stderr, value, selected} 레코드를 쓰므로
   # run 결과는 data.tests_probe.*에 두고 `.value`·`.code`로 읽는다. measure
-  # 스칼라는 verdict 갈래가 `printf '%s' preview|targeted`(parse: line)로 쓴다.
+  # 스칼라는 verdict 갈래가 `git check-ref-format --allow-onelevel --normalize
+  # preview|targeted`(parse: line)로 쓴다 — 그 단어를 그대로 출력한다. 엔진에는
+  # data에 값을 쓰는 do 연산이 없어 명령의 출력으로 쓰고, 명령은 git이다:
+  # `printf`는 Git Bash 밖의 Windows PATH(데몬·스윕 러너)에 없어 이 노드가
+  # WinError 2로 실패했고 진입 계산이 늘 preview로 접혔다(claunch-tbsay.1.1.1).
   #
   # count 호출의 bind는 **점 없는 이름**(tests_probe_count)이다. into는 점을
   # 경로로 풀어 중첩하지만(runtime._data_write) bind는 이름을 문자 그대로
@@ -11768,7 +11772,8 @@ procedures:
         effects: [process.run]
         do:
           - run:
-              cmd: ["'printf'", "'%s'", "'preview'"]
+              cmd: ["'git'", "'check-ref-format'", "'--allow-onelevel'", "'--normalize'",
+                    "'preview'"]
               into: tests_probe.measure
               parse: line
               allow_exit: [0]
@@ -11779,7 +11784,8 @@ procedures:
         effects: [process.run]
         do:
           - run:
-              cmd: ["'printf'", "'%s'", "'targeted'"]
+              cmd: ["'git'", "'check-ref-format'", "'--allow-onelevel'", "'--normalize'",
+                    "'targeted'"]
               into: tests_probe.measure
               parse: line
               allow_exit: [0]
