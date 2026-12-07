@@ -6281,7 +6281,8 @@ On the worker machine:
    lease in a detached worktree it keeps for the workspace (a checkout slot,
    see "Checkout reuse" below).
    `--setup`, `--python` and `--remote` override the prepare command, the
-   interpreter and the fetch remote.
+   interpreter and the fetch remote (see
+   [Overriding the prepare command](#overriding-the-prepare-command) below).
 3. Connect it to a daemon, then start it:
 
    ```
@@ -6354,6 +6355,38 @@ nothing. `claunch worker workspace remove NAME` removes the workspace's slots.
 The stamp does not see a file inside an environment directory that a test
 changed; a worker whose environments drift can delete `<launcher home>/worker/slots`
 while it is stopped.
+
+#### Overriding the prepare command
+
+`claunch worker workspace add NAME PATH --setup "<command>"` sets the command
+that prepares the checkout of workspace `NAME` on this worker. It takes
+precedence over the checkout's `.claunch/pool.yaml` and over the lockfile rule
+(`docs/test-worker-pool.md` 11.3a). The worker splits the string into arguments
+and starts the program directly, without a shell. A Windows program that is a
+`.cmd` file, such as `npm` or `pnpm`, must therefore be wrapped in `cmd /c`:
+
+```
+claunch worker workspace add claunch ~/src/claunch --setup "npm ci --ignore-scripts"
+claunch worker workspace add claunch C:\src\claunch --setup "cmd /c npm ci --ignore-scripts"
+```
+
+`--ignore-scripts` stops npm from running the install script of every package,
+not only the one that fails to build. Use it only when the lockfile shows that
+no needed package depends on its install script. A native module that ships
+prebuilt binaries is the usual case: npm runs `node-gyp rebuild` for it, which
+needs Python and the MSVC toolchain on Windows, and the flag skips that step.
+Check `hasInstallScript` in `package-lock.json` before you use it.
+
+Running `worker workspace add` again with the same name replaces the whole
+workspace entry. `--clone`, `--setup`, `--python` and `--remote` are not kept
+from the earlier entry, so pass each one that you still need. To remove the
+override, register the workspace again without `--setup`.
+
+The worker reads its settings file again when the file's modification time or
+size changes. The workspace entry is read at each lease, so a changed `--setup`
+applies from the next lease: the stamp in "Checkout reuse" above counts the
+prepare steps, so that lease runs them again. The worker does not need a
+restart.
 
 ### A worker takes jobs only after its baseline is ready
 

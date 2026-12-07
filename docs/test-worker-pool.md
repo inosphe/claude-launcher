@@ -1341,6 +1341,34 @@ setup:
 파일이 있지만 `setup`이 없으면 3으로 넘어간다. 형식이 틀린 파일은 거절이다.
 `uv_system_certs`(5.1)는 준비 단계 전부의 환경에 적용된다.
 
+**`worker` 단계 설정 — `worker workspace add --setup`.** 워커 머신에서 워크스페이스
+이름마다 준비 명령을 정한다(`cli_worker._cmd_workspace_add`). 명령은 `shlex.split`으로
+인자 목록이 되고 셸을 거치지 않은 채 바로 실행된다(`pool_setup.plan_for`의 `worker`
+갈래). 그래서 Windows에서 `.cmd`인 `npm`·`pnpm`은 `cmd /c`로 감싸야 한다:
+
+```
+claunch worker workspace add claunch ~/src/claunch --setup "npm ci --ignore-scripts"
+claunch worker workspace add claunch C:\src\claunch --setup "cmd /c npm ci --ignore-scripts"
+```
+
+- 우선순위는 이 설정 → 체크아웃의 `.claunch/pool.yaml` → lockfile 규칙이다. 덮어쓰기는
+  그 워커의 그 워크스페이스에만 적용된다. 다른 워커나 다른 워크스페이스는 바뀌지
+  않는다.
+- `pool.yaml`의 단계와 lockfile 규칙은 셸(`cmd /c`·`sh -c`)로 실행한다. 설정은 셸을
+  거치지 않으므로 `&&`·리디렉션·환경 변수 확장이 동작하지 않는다.
+- `--ignore-scripts`는 npm이 모든 패키지의 install 스크립트를 실행하지 않게 한다.
+  빌드가 필요한 패키지가 install 스크립트에 기대는지 `package-lock.json`의
+  `hasInstallScript`로 먼저 확인한다. 네이티브 모듈이 빌드된 바이너리를 동봉한다면
+  npm이 `node-gyp rebuild`를 실행하며 Python·MSVC를 요구하는데, 이 옵션은 그 빌드를
+  건너뛴다(gds6의 better-sqlite3 13.0.3, lease l-a0bf720e29).
+- 같은 이름으로 `worker workspace add`를 다시 실행하면 항목 전체가 교체된다(병합이
+  아니다). `--clone`·`--setup`·`--python`·`--remote`는 이전 항목에서 이어지지 않으므로
+  필요한 것을 다시 준다. `--setup`을 지우려면 `--setup` 없이 다시 등록한다.
+- 설정 파일은 결정마다 mtime과 size로 다시 읽고(`worker_process` 모듈 설명), 워크스페이스
+  항목은 lease마다 설정에서 읽는다(`worker_process.py`의 lease 생성). 그래서 재시작 없이
+  바뀐 값이 다음 lease부터 적용된다. 슬롯을 재사용하는 워커에서는 `--setup`을 바꾸면 스탬프의
+  계획 비교(`plan changed`)가 어긋나 그 lease가 setup을 다시 실행한다(11.3b).
+
 ### 11.3b 체크아웃 슬롯 (claunch-i5bqz.41)
 
 lease마다 worktree를 만들고 setup을 처음부터 실행하면 설치와 네이티브 빌드가 매번 반복된다
