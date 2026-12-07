@@ -1472,6 +1472,10 @@
       en: "off",
       ko: "꺼짐",
     },
+    "pool.config.none": {
+      en: "none",
+      ko: "없음",
+    },
     "pool.field.mode": {
       en: "Mode",
       ko: "Mode",
@@ -1523,6 +1527,10 @@
     "pool.field.uv-certs": {
       en: "uv setup uses system certificates",
       ko: "uv setup에 시스템 인증서 사용",
+    },
+    "pool.field.command-workspaces": {
+      en: "Runs commands (not pytest) for",
+      ko: "pytest가 아닌 명령을 실행할 작업공간",
     },
     "pool.change.pending": {
       en: "Change requested {ago} ago; waiting for the worker's next heartbeat.",

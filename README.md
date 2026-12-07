@@ -6288,6 +6288,24 @@ On the worker machine:
    thresholds and the `budget.total|sweep_width|targeted_width` limits.
    `claunch worker config daemon-edit <daemon> on|off` allows or refuses edits
    requested from that daemon's web UI.
+6. To let the worker run test commands that are not pytest
+   (`claunch window run -- <command>`, for example an npm repository's test
+   runner) for a workspace, add the workspace to `command_workspaces`:
+   `claunch worker config set command_workspaces gds6`, the Commands boxes on
+   the settings page, or the same boxes in the daemon's policy form (needs
+   remote editing allowed). It is empty by default; the daemon sends such a
+   request only to a worker that lists its workspace, and the worker refuses one
+   it does not list. The command is the requester's own code: tick a workspace
+   only if you trust every commit that may be sent to it. Before the command the
+   worker prepares the checkout: the workspace's `setup` setting, else the
+   checkout's `.claunch/pool.yaml` (`setup.steps`, each step any of `windows:`,
+   `linux:`, `macos:` and the fallback `default:`), else the lockfile (`uv sync`, `npm ci`,
+   `pnpm install --frozen-lockfile`); see `docs/test-worker-pool.md` 11.3a.
+   Files the command writes stay in the worker's checkout: only its output and
+   exit come back. A command whose arguments hold a path of the requesting
+   machine (`bash -c '... > /home/x/o.txt'`, `OUT=/abs`) or an environment
+   variable (`$CLAUNCH_SCRATCH`) is not sent and runs locally
+   (`docs/test-worker-pool.md` 10.1b).
 
 ### A worker takes jobs only after its baseline is ready
 

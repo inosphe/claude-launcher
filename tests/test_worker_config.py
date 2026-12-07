@@ -306,3 +306,44 @@ def test_uv_system_certs_remote_round_trip_and_the_daemon_switch():
     off = with_daemon(wc.defaults(), remote_edit=False)
     same, errors = wc.apply_remote_change(off, {"daemon": "d1", "set": {"uv_system_certs": True}})
     assert errors[0]["code"] == "remote_edit_disabled" and same == off
+
+
+# ------------------------------------------- command_workspaces (claunch-i5bqz.32)
+
+
+def test_command_workspaces_defaults_to_none_and_an_old_file_loads_without_it():
+    assert wc.defaults()["command_workspaces"] == []
+    wc.path().parent.mkdir(parents=True, exist_ok=True)
+    wc.path().write_text(json.dumps({"mode": "dedicated"}), encoding="utf-8")
+    assert wc.load()["command_workspaces"] == []
+
+
+@pytest.mark.parametrize("value, expected", [
+    (["gds6"], ["gds6"]), (["b", "a", "b"], ["a", "b"]), ("gds6, claunch", ["claunch", "gds6"]),
+    ([], []), ("", []),
+])
+def test_command_workspaces_takes_names(value, expected):
+    assert wc.validate_field("command_workspaces", value) == expected
+
+
+@pytest.mark.parametrize("value", [None, True, ["a b"], [3], {"gds6": True}, ["x" * 65]])
+def test_command_workspaces_refuses_what_is_not_a_list_of_names(value):
+    with pytest.raises(ValueError, match="command_workspaces"):
+        wc.validate_field("command_workspaces", value)
+
+
+def test_command_workspaces_remote_round_trip_and_the_daemon_switch():
+    """The setting can be turned on remotely (user decision allow-edit-path),
+    and only while the worker lets that daemon edit (remote_edit)."""
+    cfg = with_daemon(wc.defaults())
+    new, errors = wc.apply_remote_change(
+        cfg, {"daemon": "d1", "set": {"command_workspaces": ["gds6"]}}, now="2026-12-07T00:00:00Z")
+    assert errors == [] and new["command_workspaces"] == ["gds6"]
+    assert new["last_change"] == {"by": "d1", "at": "2026-12-07T00:00:00Z"}
+    assert wc.remote_view(new)["command_workspaces"] == ["gds6"]
+    wc.save(new)
+    assert wc.load()["command_workspaces"] == ["gds6"]
+    off = with_daemon(wc.defaults(), remote_edit=False)
+    same, errors = wc.apply_remote_change(
+        off, {"daemon": "d1", "set": {"command_workspaces": ["gds6"]}})
+    assert errors[0]["code"] == "remote_edit_disabled" and same == off

@@ -81,7 +81,8 @@ OS_NAMES = ("windows", "linux", "macos")
 #: Fields a daemon may ask a worker to change (docs/test-worker-pool.md 5.1,
 #: claunch-i5bqz.3 CONTRACT). Range checks are the worker's.
 REMOTE_FIELDS = ("mode", "min_idle_seconds", "min_free_memory_mb", "min_free_cpu_pct",
-                 "cpu_count", "cpu_multiplier", "budget", "uv_system_certs")
+                 "cpu_count", "cpu_multiplier", "budget", "uv_system_certs",
+                 "command_workspaces")
 BUDGET_FIELDS = ("total", "sweep_width", "targeted_width")
 REASON_CODES = ("unknown_field", "out_of_range", "not_remote_editable", "remote_edit_disabled",
                 "daemon_not_registered", "bad_request")
@@ -376,6 +377,17 @@ def platform_key(platform: dict) -> str:
     platform = platform or {}
     wsl = "-wsl" if platform.get("wsl") else ""
     return f"{platform.get('os') or 'unknown'}{wsl}-py{_minor(platform.get('python') or '')}"
+
+
+def command_workspaces(rec: dict) -> List[str]:
+    """The workspaces whose commands that are not pytest ``rec``'s operator
+    allows it to run (claunch-i5bqz.32): the worker's policy field
+    ``command_workspaces`` as its heartbeat reported it, kept to the
+    workspaces it allows at all. Empty for a worker that reports none (the
+    default, and every worker older than the field)."""
+    allowed = set(rec.get("workspaces") or [])
+    return [w for w in _str_list((rec.get("config") or {}).get("command_workspaces"))
+            if w in allowed]
 
 
 def platform_matches(platform: dict, required: Optional[dict]) -> bool:
@@ -847,6 +859,10 @@ class WorkerPool:
         if files is not None:
             if not isinstance(files, list) or not all(isinstance(f, str) and _safe_file(f) for f in files):
                 raise ValueError("job files must be repository-relative paths")
+        command = job.get("command")
+        if command is not None and (not isinstance(command, list) or not command
+                                    or not all(isinstance(w, str) for w in command)):
+            raise ValueError("job command must be a non-empty list of strings")
         required = job.get("require_platform")
         if required is not None and not isinstance(required, dict):
             raise ValueError("require_platform must be an object")
@@ -876,6 +892,11 @@ class WorkerPool:
             "origin": job.get("origin") if isinstance(job.get("origin"), dict) else {},
             "state": "queued", "offered_at": _iso(self.clock()), "result": None,
         }
+        if command is not None:
+            # A command that is not pytest (claunch-i5bqz.32): kept only when
+            # set, so a pytest job's record keeps its shape; _match hands it
+            # only to a worker that allows commands for the workspace.
+            rec["command"] = list(command)
         self.jobs[job_id] = rec
         self._queue.append(job_id)
         self._save_leases()
@@ -900,6 +921,13 @@ class WorkerPool:
             job = self.jobs[job_id]
             if rec["worker_id"] in (job.get("exclude_workers") or ()):
                 continue  # it released this job (claunch-i5bqz.8)
+            if job.get("command") is not None \
+                    and job["workspace"] not in command_workspaces(rec):
+                # A command that is not pytest (claunch-i5bqz.32) goes only to
+                # a worker whose operator allowed commands for the workspace;
+                # checked here, at the hand-over, so a worker that registered
+                # after the job was made is held to it too.
+                continue
             if job.get("only_workers") and rec["worker_id"] not in job["only_workers"]:
                 continue  # the scheduler placed it on another slot (claunch-i5bqz.24)
             if job["kind"] in kinds and job["workspace"] in workspaces \
@@ -988,7 +1016,8 @@ class WorkerPool:
         if outcome not in OUTCOMES:
             raise PoolError(400, "bad_request", f"outcome must be one of {', '.join(OUTCOMES)}")
         full = {k: body.get(k) for k in ("outcome", "exit_code", "platform", "commit", "tree",
-                                         "duration", "counts", "output_tail", "junit", "origin")}
+                                         "duration", "counts", "output_tail", "junit", "origin",
+                                         "setup")}
         full["worker_id"] = rec["worker_id"]
         full["worker"] = rec.get("name")
         full["submitted_at"] = _iso(self.clock())

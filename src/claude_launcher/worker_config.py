@@ -22,6 +22,13 @@ Fields (all optional in the file; a missing one takes its default):
                         already in the worker's environment is left as it is. A lease
                         reads the value when it starts, so a change applies from the
                         next lease.
+    command_workspaces  workspace names (default none): the workspaces whose
+                        requests that are not pytest (``claunch window run``,
+                        claunch-i5bqz.32) this worker runs as they come -- the
+                        command a requester sends, after the setup protocol.
+                        A daemon routes such a request only to a worker that
+                        lists the workspace here, and the worker refuses one
+                        that it does not list. Text "a,b" is read as a list.
     budget              {total, sweep_width, targeted_width}, each >= 1 or null
                         (null = derived, ``worker_policy.resolve_budget``)
     daemons             {<name>: {remote_edit: bool, ...}} -- changed locally only.
@@ -75,7 +82,7 @@ from . import worker_policy as wp
 LOCAL = "local"
 POLICY_FIELDS = (
     "mode", "min_idle_seconds", "min_free_memory_mb", "min_free_cpu_pct",
-    "cpu_count", "cpu_multiplier", "budget", "uv_system_certs",
+    "cpu_count", "cpu_multiplier", "budget", "uv_system_certs", "command_workspaces",
 )
 BUDGET_FIELDS = ("total", "sweep_width", "targeted_width")
 MAX_MULTIPLIER = 16.0
@@ -113,6 +120,7 @@ def defaults() -> Dict[str, Any]:
         "cpu_multiplier": wp.DEFAULT_CPU_MULTIPLIER,
         "budget": {"total": None, "sweep_width": None, "targeted_width": None},
         "uv_system_certs": False,
+        "command_workspaces": [],
         "daemons": {},
         "workspaces": {},
         "name": None,
@@ -158,6 +166,14 @@ def validate_field(name: str, value: Any) -> Any:
         if not isinstance(value, bool):
             raise ValueError(f"uv_system_certs: expected true or false, got {value!r}")
         return value
+    if name == "command_workspaces":
+        if isinstance(value, str):
+            value = [part.strip() for part in value.split(",") if part.strip()]
+        if not isinstance(value, list) or not all(isinstance(v, str) and NAME_RE.match(v)
+                                                   for v in value):
+            raise ValueError("command_workspaces: expected a list of workspace names, "
+                             f"got {value!r}")
+        return sorted(set(value))
     if name == "budget":
         if not isinstance(value, dict):
             raise ValueError("budget: expected an object")

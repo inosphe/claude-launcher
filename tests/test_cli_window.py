@@ -240,6 +240,28 @@ def test_window_run_keeps_a_nested_pytests_own_report(monkeypatch):
     assert reports == []
 
 
+def test_window_run_sends_the_command_and_replays_a_remote_result(monkeypatch, capsys):
+    # claunch-i5bqz.32: window run offers its command to the pool; when a
+    # worker ran it, the output, a REMOTE RESULT line and the exit end it, and
+    # the command is not run here.
+    from claude_launcher import test_window
+
+    seen = {}
+
+    def acquire(cls, **kw):
+        seen.update(kw)
+        raise test_window.RemoteResult({"exit_code": 4, "machine": "horde-uba-1",
+                                        "platform": "windows", "tree": "a" * 40,
+                                        "output": "3 passed, 1 failed"})
+
+    monkeypatch.setattr(test_window, "acquire", acquire)
+    assert cli_window._cmd_run(_run_args("false")) == 4
+    assert seen["borrow_command"] == ["false"]
+    out = capsys.readouterr()
+    assert out.out == "3 passed, 1 failed\n"
+    assert "window run: REMOTE RESULT exit 4 on horde-uba-1" in out.err
+
+
 def test_window_run_refusal_and_missing_command(monkeypatch, capsys):
     from claude_launcher import test_window
 

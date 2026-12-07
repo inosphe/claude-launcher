@@ -22,6 +22,7 @@
       $("uv_system_certs").checked = !!cfg.uv_system_certs;
       NUM.forEach(function (k) { $(k).value = cfg[k] === null ? "" : cfg[k]; });
       BUD.forEach(function (k) { $("budget_" + k).value = cfg.budget[k] === null ? "" : cfg.budget[k]; });
+      fillCommands(cfg);
     }
     var d = state.decision;
     setText($("decision"), (d.accept ? "Accepting work: " : "Not accepting work: ") + d.reason, d.accept ? "accept" : "reject");
@@ -49,6 +50,30 @@
     });
   }
 
+  // One box per workspace this worker has; a name the list holds for a
+  // workspace since removed stays ticked so saving does not drop it silently.
+  function fillCommands(cfg) {
+    var box = $("command_workspaces"); box.textContent = "";
+    var allowed = cfg.command_workspaces || [];
+    var names = Object.keys(cfg.workspaces || {});
+    allowed.forEach(function (n) { if (names.indexOf(n) < 0) names.push(n); });
+    names.sort();
+    if (!names.length) { setText(box, "No workspaces on this worker.", "muted"); return; }
+    names.forEach(function (n) {
+      var lab = document.createElement("label");
+      var cb = document.createElement("input"); cb.type = "checkbox"; cb.className = "command-ws";
+      cb.value = n; cb.checked = allowed.indexOf(n) >= 0;
+      lab.appendChild(cb); lab.appendChild(document.createTextNode(" " + n + ": run commands"));
+      box.appendChild(lab);
+    });
+  }
+
+  function commandWorkspaces() {
+    var out = [];
+    document.querySelectorAll("input.command-ws").forEach(function (cb) { if (cb.checked) out.push(cb.value); });
+    return out;
+  }
+
   function setEdit(name, box) {
     var want = box.checked;
     fetch("/api/daemons/" + encodeURIComponent(name), { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ remote_edit: want }) })
@@ -70,7 +95,8 @@
   $("form").addEventListener("input", function () { dirty = true; });
   $("form").addEventListener("submit", function (ev) {
     ev.preventDefault();
-    var body = { mode: $("mode").value, uv_system_certs: $("uv_system_certs").checked, budget: {} };
+    var body = { mode: $("mode").value, uv_system_certs: $("uv_system_certs").checked,
+                 command_workspaces: commandWorkspaces(), budget: {} };
     NUM.forEach(function (k) { var v = num(k); if (v !== null || k === "cpu_count") body[k] = v; });
     BUD.forEach(function (k) { body.budget[k] = num("budget_" + k); });
     fetch("/api/config", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })

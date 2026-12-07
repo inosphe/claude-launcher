@@ -568,6 +568,9 @@ const server = http.createServer((req, res) => {
     // A worker that reports no uv_system_certs reads as off; ticking it is a change.
     assert.equal(await page.isChecked('[data-pool="w-a1|uv_system_certs"]'), false);
     await page.check('[data-pool="w-a1|uv_system_certs"]');
+    // claunch-i5bqz.32: one box per workspace the worker has, none ticked.
+    assert.equal(await row("w-a1").locator('[data-pool^="w-a1|command_workspaces|"]').count(), 4);
+    await page.check('[data-pool="w-a1|command_workspaces|gds5"]');
     await page.fill('[data-pool="w-a1|min_free_cpu_pct"]', "50");
     // The heartbeat stamps are under a minute old, so the page's clock part is
     // per second: a second later the poll replaces the whole pool section.
@@ -578,11 +581,14 @@ const server = http.createServer((req, res) => {
       "w-a1|min_free_cpu_pct", "the field being typed in keeps focus across the redraw");
     assert.equal(await page.inputValue('[data-pool="w-a1|mode"]'), "dedicated");
     assert.equal(await page.isChecked('[data-pool="w-a1|uv_system_certs"]'), true, "a ticked box survives a redraw");
+    assert.equal(await page.isChecked('[data-pool="w-a1|command_workspaces|gds5"]'), true,
+      "a ticked workspace survives a redraw");
     await row("w-a1").locator('[data-pool-action="request"]').click();
     await page.waitForFunction(() => !document.querySelector('[data-pool="w-a1|mode"]'));
     const config = calls.filter((c) => c[0] === "config");
     assert.equal(config.length, 1);
-    assert.deepEqual(config[0][2], { set: { mode: "dedicated", min_free_cpu_pct: 50, uv_system_certs: true } },
+    assert.deepEqual(config[0][2], { set: { mode: "dedicated", min_free_cpu_pct: 50, uv_system_certs: true,
+      command_workspaces: ["gds5"] } },
       "only the changed fields are sent");
     assert.equal(await row("w-a1").locator(".pool-change-pending").count(), 1, "the pending request is shown");
     // The worker answered: refused.

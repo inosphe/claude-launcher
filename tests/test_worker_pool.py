@@ -594,6 +594,15 @@ def test_the_daemon_accepts_uv_system_certs_in_a_remote_config_request(tmp_path)
     assert pool.request_config(wid, {"set": {"uv_system_certs": True}})["change_id"]
 
 
+def test_the_daemon_accepts_command_workspaces_in_a_remote_config_request(tmp_path):
+    # claunch-i5bqz.32 (user decision allow-edit-path): the setting can be
+    # requested remotely; the worker validates and applies it under remote_edit.
+    assert "command_workspaces" in worker_pool.REMOTE_FIELDS
+    pool = _pool(tmp_path)
+    wid, token, rec = _approved(pool)
+    assert pool.request_config(wid, {"set": {"command_workspaces": ["claunch"]}})["change_id"]
+
+
 # ---- a person stopping a lease (claunch-i5bqz.22, docs 4.5a) --------------- #
 
 def _running(pool):

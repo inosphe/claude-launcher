@@ -391,6 +391,7 @@ def register(sub) -> None:
     setp = cfg_sub.add_parser(
         "set", help="KEY VALUE ...: mode, min_idle_seconds, min_free_memory_mb, "
         "min_free_cpu_pct, cpu_count, cpu_multiplier, uv_system_certs (true|false), "
+        "command_workspaces (a,b: workspaces whose non-pytest commands this worker runs), "
         "budget.total|sweep_width|targeted_width"
     )
     setp.add_argument("pairs", nargs="+", metavar="KEY VALUE")
