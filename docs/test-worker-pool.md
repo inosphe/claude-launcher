@@ -847,10 +847,20 @@ change:  pending -> applied | rejected | superseded
 창을 요청하는 경로다.
 
 - 이식: 첫 단어가 Python 인터프리터이면 `{python}` 토큰으로 바꾼다(worker가 자기
-  인터프리터로 되돌린다). 저장소 밖의 절대 경로 프로그램이나 저장소 밖 경로를 가리키는
-  인자가 있으면 `command`가 비고 `command_why`가 사유를 적으며, 그 요청은 로컬에서만
-  돈다(`pool.why`: `its command cannot run on another machine: …`). 측정 ref는 pytest
-  요청과 같다(10.2).
+  인터프리터로 되돌린다). 인자 전체가 저장소 안의 절대 경로이면(`--opt=` 값 포함) 저장소
+  상대 경로로 바꾼다. 다음 중 하나가 있으면 `command`가 비고 `command_why`가 사유를
+  적으며, 그 요청은 로컬에서만 돈다(`pool.why`: `its command cannot run on another
+  machine: …`).
+  - 저장소 밖의 절대 경로 프로그램, 또는 저장소 밖 경로를 가리키는 인자
+  - 인자 안에 섞인 절대 경로: 셸 문자열(`bash -c 'pytest > /home/x/o.txt'`), `KEY=/abs`,
+    리다이렉션. `/dev/null`·`/dev/stdout`·`/dev/stderr`·`/dev/stdin`만 예외다.
+  - 환경변수 참조(`$NAME`, `${NAME}`, `%NAME%`): worker의 셸이나 프로그램은 그 값을
+    worker의 환경에서 푼다.
+
+  측정 ref는 pytest 요청과 같다(10.2).
+- 명령이 쓰는 파일은 worker의 체크아웃에 생기고 요청 머신으로 돌아오지 않는다. 돌아오는
+  것은 stdout·stderr와 exit뿐이다. 결과를 파일로 남기는 실행기는 원격 실행에서 그 파일
+  대신 `REMOTE RESULT` 줄(아래 결과 항목)의 exit를 판정으로 읽어야 한다(gds6는 gds6-goul).
 - 배정: 그 워크스페이스를 `command_workspaces`(5.1)에 둔 worker만 자리가 된다. 없으면
   `pool.why`가 `it is a command, not pytest, and no worker allows commands for
   workspace <이름>`이다. 기준 실행(10.6)의 준비 여부는 보지 않고, 결과를 judge하지

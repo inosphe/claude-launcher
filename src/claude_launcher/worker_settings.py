@@ -49,7 +49,9 @@ HELP = {
                           "with any command) this worker runs. The worker prepares the checkout "
                           "(workspace setup, else the repository's .claunch/pool.yaml, else its "
                           "lockfile) and runs the command the requester sent, as the requester's "
-                          "own code. Leave a workspace unticked unless you trust every commit "
+                          "own code. Files the command writes stay in this worker's checkout; "
+                          "only its output and exit go back to the requester. Leave a workspace "
+                          "unticked unless you trust every commit "
                           "that may be sent to it. Applies from the next lease.",
     "budget": "Total pytest workers and the width of one sweep or targeted run. "
               "Empty fields are derived from the CPU allowance.",

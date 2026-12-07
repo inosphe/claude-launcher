@@ -244,6 +244,38 @@ def test_portable_command_tokenises_python_and_relativises_repo_paths(tmp_path):
         == (["run.sh"], "")
 
 
+@pytest.mark.parametrize("command", [
+    ["bash", "-c", "pytest -q > /home/x/scratch/out.txt"],
+    ["make", "test", "OUT=/home/x/o.json"],
+    ["sh", "-c", "pytest > $CLAUNCH_SCRATCH/x.log"],
+    ["bash", "-c", "pytest > ${CLAUNCH_SCRATCH}/x.log"],
+    ["pwsh", "-Command", "pytest > %TEMP%\\x.log"],
+    ["pwsh", "-Command", "pytest > C:\\Users\\x\\o.txt"],
+    ["node", "run.js", "--report", "dir=/srv/out"],
+])
+def test_portable_command_keeps_a_command_that_names_this_machine_here(tmp_path, command):
+    # claunch-i5bqz.32 review (CHANGES REQUESTED @ 0a96e52f5): a path inside
+    # an argument or an environment variable means this machine's file or
+    # value; on a worker the command would write its own, and the requester
+    # would find no file or a stale one.
+    top = tmp_path / "repo"
+    top.mkdir()
+    words, why = test_window.portable_command(command, top, top)
+    assert words is None and why
+
+
+@pytest.mark.parametrize("command, expected", [
+    (["bash", "-c", "pytest -q > /dev/null"], ["bash", "-c", "pytest -q > /dev/null"]),
+    (["bash", "-c", "pytest -q tests/test_a.py 2>&1"], ["bash", "-c", "pytest -q tests/test_a.py 2>&1"]),
+    (["make", "test", "OUT=build/o.json"], ["make", "test", "OUT=build/o.json"]),
+    (["npm", "run", "test", "--", "--grep", "a b"], ["npm", "run", "test", "--", "--grep", "a b"]),
+])
+def test_portable_command_still_ships_a_command_with_only_repository_words(tmp_path, command, expected):
+    top = tmp_path / "repo"
+    top.mkdir()
+    assert test_window.portable_command(command, top, top) == (expected, "")
+
+
 def test_command_borrow_info_carries_the_command_not_pytest_args(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()

@@ -1169,8 +1169,12 @@ def portable_command(command: Sequence[str], cwd: Path, top: Path) -> Tuple[Opti
     A Python interpreter as the first word becomes :data:`PYTHON_TOKEN` (the
     worker runs the workspace's own python); an absolute path inside the
     repository becomes relative to ``cwd``; one outside it is this machine's
-    and the command stays here. Unlike :func:`portable_args` no option is
-    dropped: a command's options are not pytest's.
+    and the command stays here. So does a command whose argument holds a
+    path anywhere else in it (a shell string, ``KEY=/abs``) or refers to an
+    environment variable: the worker would write its own file or expand its
+    own value, and only stdout, stderr and the exit come back. Unlike
+    :func:`portable_args` no option is dropped: a command's options are not
+    pytest's.
     """
     words = [str(w) for w in command]
     if not words:
@@ -1183,10 +1187,39 @@ def portable_command(command: Sequence[str], cwd: Path, top: Path) -> Tuple[Opti
     out = portable_args(words[1:], cwd, top, pytest=False)
     if out is None:
         return None, "its arguments name paths outside the repository"
+    for word in out:
+        why = _machine_bound(word)
+        if why:
+            return None, f"its argument {word!r} {why}"
     head = words[0]
     if head != PYTHON_TOKEN and os.path.isabs(head):
         head = os.path.relpath(Path(head).resolve(), cwd).replace(os.sep, "/")
     return [head, *out], ""
+
+
+#: A path inside an argument rather than the whole of one: in a shell string
+#: (``bash -c 'pytest > /home/x/o.txt'``), after ``KEY=`` (``make OUT=/x``) or a
+#: redirection. Only a whole argument (or ``--opt=``'s value) is rewritten by
+#: :func:`portable_args`; a path anywhere else names this machine's file, and
+#: the worker would write or read its own (claunch-i5bqz.32 review).
+_EMBEDDED_PATH = re.compile(r"""(?:^|[\s='"(;|&<>,])(/[^\s'"`;|&<>()]*|[A-Za-z]:[\\/][^\s'"`;|&<>()]*)""")
+#: A variable the worker's shell or program would expand from ITS environment.
+_ENV_REF = re.compile(r"\$\{?[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%")
+#: Paths that name the same thing on every machine.
+_DEVICE_PATHS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/stdin"})
+
+
+def _machine_bound(word: str) -> str:
+    """Why ``word`` (a command argument after :func:`portable_args`) means
+    something only on this machine, or "": it holds an absolute path, or it
+    refers to an environment variable."""
+    for match in _EMBEDDED_PATH.finditer(word):
+        if match.group(1) not in _DEVICE_PATHS:
+            return f"holds the path {match.group(1)} of this machine"
+    ref = _ENV_REF.search(word)
+    if ref:
+        return f"refers to the environment variable {ref.group(0)}, which the worker sets otherwise"
+    return ""
 
 
 def _inside(path: str, top: Path) -> bool:
