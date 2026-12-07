@@ -1545,11 +1545,11 @@ def test_a_ref_in_a_nested_directory_moves_the_signature(repo, ref):
     root, _tree = repo
     common = work_checkout._repo(str(root))
     _git(root, "update-ref", ref, "HEAD")
-    before = work_checkout._signature(common)
+    before = work_checkout.repo_signature(common)
     time.sleep(0.02)
     _commit_on(root, "n.txt")
     _git(root, "update-ref", ref, "HEAD")
-    assert work_checkout._signature(common) != before
+    assert work_checkout.repo_signature(common) != before
 
 
 def test_the_cap_rereads_a_repository_whose_signature_did_not_move(repo, monkeypatch):
@@ -1559,7 +1559,7 @@ def test_the_cap_rereads_a_repository_whose_signature_did_not_move(repo, monkeyp
     signature is identical (th-c1b963). Here the signature is pinned, as a
     nested ref rewritten inside one tick would leave it."""
     _root, tree = repo
-    monkeypatch.setattr(work_checkout, "_signature", lambda common: (("pinned",), ("pinned",)))
+    monkeypatch.setattr(work_checkout, "repo_signature", lambda common: (("pinned",), ("pinned",)))
     work_checkout._checkout_cache.clear()
     calls = _counted_git(monkeypatch)
     _builds(lambda: work_checkout._checkouts(str(tree)), n=2)

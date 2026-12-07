@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -464,3 +465,104 @@ def test_cli_answers_exit_2_when_the_session_read_fails(monkeypatch):
                           "dry_run": False, "json": False})()
     assert cli_worktree._cmd_prune(args) == cli_worktree.EXIT_NO_DAEMON
     assert cli_worktree._cmd_list(args) == cli_worktree.EXIT_NO_DAEMON
+
+
+# -- git answers kept across loads (claunch-lrt95.25) -------------------------
+
+
+@pytest.fixture
+def kept(monkeypatch):
+    """Readings kept from the first load on: every time in a just-built test
+    repository is younger than the racy margin, which would keep nothing."""
+    monkeypatch.setattr(inv, "_RACY_SECONDS", 0.0)
+    inv._GIT_READS.clear()
+    yield
+    inv._GIT_READS.clear()
+
+
+def _counted_git(monkeypatch):
+    calls = []
+    real = inv._git
+
+    def counting(args, cwd, timeout=inv._READ_TIMEOUT):
+        calls.append(args[0])
+        return real(args, cwd, timeout=timeout)
+
+    monkeypatch.setattr(inv, "_git", counting)
+    return calls
+
+
+def test_a_second_listing_asks_git_nothing_while_the_repository_holds(
+        repo, kept, monkeypatch):
+    """The page asked git its four questions on every load (2.1 s a call on
+    the live fleet); an unchanged repository now answers from the kept read,
+    and the answer is the one the first load gave."""
+    worktree.create(repo, "one")
+    two = worktree.create(repo, "two")
+    git("checkout", "-q", "--detach", cwd=two.path)
+    calls = _counted_git(monkeypatch)
+    first = inv.list_repo(str(repo), [])
+    assert calls, "the first load reads git"
+    del calls[:]
+    assert inv.list_repo(str(repo), []) == first
+    assert calls == []
+
+
+def _fresh(repo):
+    inv._GIT_READS.clear()
+    return inv.list_repo(str(repo), [])
+
+
+def test_the_kept_listing_answers_as_a_fresh_read_after_each_change(repo, kept):
+    """Each change the page shows moves the signature, so the kept read is
+    never served for a repository that changed: after every step the answer
+    equals a read with nothing kept."""
+    a = worktree.create(repo, "a")
+    b = worktree.create(repo, "b")
+
+    def commit(where, name):
+        (where / name).write_text(name, encoding="utf-8")
+        git("add", "-A", cwd=where)
+        git("commit", "-qm", name, cwd=where)
+
+    def same():
+        kept_answer = inv.list_repo(str(repo), [])
+        assert kept_answer == _fresh(repo)
+        # Keep the read of this state for the next step to be served from.
+        inv.list_repo(str(repo), [])
+        return {w["name"]: w for w in kept_answer["worktrees"]}
+
+    same()
+    commit(a.path, "a1")  # a branch moves ahead of the trunk
+    assert same()["a"]["ahead"] == 1
+    commit(repo, "m1")  # the trunk moves: every branch falls behind
+    assert same()["b"]["behind"] == 1
+    worktree.create(repo, "c")  # a checkout is cut
+    assert "c" in same()
+    git("worktree", "lock", str(b.path), cwd=repo)
+    assert same()["b"]["locked"] is True
+    git("worktree", "unlock", str(b.path), cwd=repo)
+    assert same()["b"]["locked"] is False
+    git("checkout", "-q", "--detach", cwd=b.path)  # a checkout switches
+    assert same()["b"]["detached"] is True
+    git("worktree", "move", str(b.path), str(b.path.parent / "b2"), cwd=repo)
+    assert "b2" in same()
+    shutil.rmtree(a.path)  # deleted outside git: prunable and missing
+    gone = same()["a"]
+    assert gone["missing"] is True and gone["prunable"] is True
+    git("worktree", "prune", cwd=repo)
+    assert "a" not in same()
+
+
+def test_a_detached_checkout_the_listing_does_not_show_costs_no_merge_base(
+        repo, tmp_path, kept, monkeypatch):
+    """Most detached entries of the live repository are session scratch
+    checkouts the page never lists; asking ``merge-base`` for each of them
+    made one load 13 s. Only a listed detached row asks."""
+    shown = worktree.create(repo, "shown")
+    git("checkout", "-q", "--detach", cwd=shown.path)
+    git("worktree", "add", "-q", "--detach", str(tmp_path / "scratch-wt"), cwd=repo)
+    calls = _counted_git(monkeypatch)
+    by = {w["name"]: w for w in inv.list_repo(str(repo), [])["worktrees"]}
+    assert set(by) == {"shown"} and by["shown"]["merged"] is True
+    assert calls.count("merge-base") == 1

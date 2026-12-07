@@ -83,7 +83,7 @@ class _RepoRead:
     ``checkouts`` is ``git worktree list`` as ``(path, branch)``, main first;
     ``heads`` is every local branch's committer time from one
     ``for-each-ref refs/heads/``. Each is read the first time something asks
-    and kept while its half of :func:`_signature` is unchanged, up to
+    and kept while its half of :func:`repo_signature` is unchanged, up to
     :data:`CHECKOUTS_TTL`.
 
     The two halves are kept apart (claunch-lrt95.21): ``sig`` is the
@@ -138,7 +138,7 @@ class _CheckoutIndex:
 #: common dir -> :class:`_RepoRead`. A repository's worktree list changes when
 #: someone cuts or removes a checkout or switches one's branch, and its branch
 #: times change when a ref moves; each of those moves a modification time
-#: :func:`_signature` reads, so an unchanged signature is an unchanged answer.
+#: :func:`repo_signature` reads, so an unchanged signature is an unchanged answer.
 #: The rail build asked both reads again every build (about every 5 s, once
 #: per repository for the worktree list and once per *row* for the branch
 #: times): 24 of 38 stack samples of the build thread were in them on
@@ -240,10 +240,18 @@ def _mtime(path: str) -> int:
         return -1
 
 
-def _signature(common: str) -> Optional[tuple]:
+def repo_signature(common: str, *, entry_files: Tuple[str, ...] = ("HEAD",),
+                   ref_tops: Tuple[str, ...] = ("heads", "remotes")
+                   ) -> Optional[tuple]:
     """The modification times that move whenever a :class:`_RepoRead` of the
     repository whose common git directory is ``common`` would answer
     differently, or None when the directory cannot be read.
+
+    ``entry_files`` are the files read in each ``worktrees/<x>/`` entry and
+    ``ref_tops`` the directories under ``refs/`` walked; the defaults are what
+    :class:`_RepoRead` depends on. The Worktrees page's reading
+    (:mod:`worktree_inventory`) asks for more of each entry -- its ``locked``
+    and ``gitdir`` files -- and for local branches only.
 
     Two halves, ``(worktrees, refs)``: the first moves when the worktree
     list would answer differently, the second when the branch times would
@@ -273,9 +281,10 @@ def _signature(common: str) -> Optional[tuple]:
         _mtime(os.path.join(common, "HEAD")),
         _mtime(os.path.join(common, "worktrees")),
     ]
-    tree.extend((e.name, _mtime(os.path.join(e.path, "HEAD"))) for e in entries)
+    tree.extend((e.name, *(_mtime(os.path.join(e.path, f)) for f in entry_files))
+                for e in entries)
     refs: List[object] = [_mtime(os.path.join(common, "packed-refs"))]
-    for top in ("heads", "remotes"):
+    for top in ref_tops:
         for root, _dirs, _files in os.walk(os.path.join(common, "refs", top)):
             refs.append((root, _mtime(root)))
     return (tuple(tree), tuple(refs))
@@ -288,7 +297,7 @@ def _repo_read(mine: str) -> _RepoRead:
     Inside a build (:func:`begin_poll` .. :func:`end_poll`) the repository is
     looked at once for the whole build, signature included (claunch-gfm8r):
     the rows of one build see one answer. Outside one, or in the next build,
-    the kept entry is reused while :func:`_signature` is unchanged and it is
+    the kept entry is reused while :func:`repo_signature` is unchanged and it is
     younger than :data:`CHECKOUTS_TTL`; otherwise a fresh entry starts empty
     and its reads are made when first asked.
     """
@@ -298,7 +307,7 @@ def _repo_read(mine: str) -> _RepoRead:
         if hit is not None:
             return hit
     with _span("sig"):
-        sig = _signature(mine)
+        sig = repo_signature(mine)
     tree, refs = sig if sig is not None else (None, None)
     now = time.monotonic()
     hit = _checkout_cache.get(mine)
@@ -570,7 +579,7 @@ def _branch_at(path: str, index: Optional["_CheckoutIndex"] = None) -> Optional[
 
     A checkout the repository's worktree list names is answered from that
     list (``index.branch_of``) with no git call: the list is kept current by
-    the worktree half of :func:`_signature`, which carries every checkout's
+    the worktree half of :func:`repo_signature`, which carries every checkout's
     ``HEAD``, so a branch switch replaces it (claunch-lrt95.21). The fork
     below cost 5 ms quiet per row and was taken by every row of a build
     once :data:`BRANCH_TTL` ran out.
