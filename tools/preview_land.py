@@ -229,8 +229,11 @@ def _measure(wt: str, base_tip: str, custom: Optional[str],
     if prepared:
         # The dependency step already ran, outside the window (claunch-zi78r).
         steps = steps[1:]
+    # The steps above prepare ``wt`` themselves: the gate's own setup
+    # (daemon.window_setup, claunch-fdb2r) would only repeat ``uv sync``.
+    env = dict(os.environ, CLAUNCH_WINDOW_SETUP="0")  # tree_setup.ENV
     for step in steps:
-        code = subprocess.run(step).returncode
+        code = subprocess.run(step, env=env).returncode
         # With ``then`` the step has judged the budget itself (``_conclude``).
         if code == GATE_CANNOT_TELL and step is gate and then is None \
                 and _budget_undecided(wt):

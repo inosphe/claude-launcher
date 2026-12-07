@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from pathlib import Path
 from typing import Optional
 
 from . import daemon_client
@@ -480,6 +481,30 @@ def _reported(grant_id: str) -> bool:
                for h in state.get("holders") or [])
 
 
+def _cmd_setup(args) -> int:
+    """``window setup [TREE]``: :func:`tree_setup.ensure` once, for a caller
+    without claunch's dependencies (``tools/changed_tests.py`` in a fresh
+    tree's empty ``.venv``, ``tree_setup.ensure_external``). It does not keep
+    the tree's lock: the caller takes it shared itself. Exit 1 when a step
+    failed, 0 otherwise (also when the setting is off -- the status says so)."""
+    import json
+
+    from . import tree_setup
+
+    try:
+        result = tree_setup.ensure(Path(args.tree))
+    except tree_setup.SetupFailed as exc:
+        print(f"window setup: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        tree_setup.release_all()
+    if args.json:
+        print(json.dumps({"status": result.status, "reason": result.reason}))
+    else:
+        print(f"window setup: {result.status}" + (f" ({result.reason})" if result.reason else ""))
+    return 0
+
+
 def _cmd_run(args) -> int:
     """Hold the window for one command of any kind (claunch-ersj2).
 
@@ -513,6 +538,18 @@ def _cmd_run(args) -> int:
         print("window run wants a command: claunch window run [options] -- <command>",
               file=sys.stderr)
         return 2
+    # The tree's environment, before the window is asked for (claunch-fdb2r):
+    # on with daemon.window_setup, a slot is never held while uv sync / npm ci
+    # runs. A deferred runner comes here again, finds the stamp fresh and only
+    # takes the tree's lock shared.
+    from . import tree_setup
+
+    try:
+        tree_setup.ensure(Path.cwd(), no_setup=getattr(args, "no_setup", False))
+    except tree_setup.SetupFailed as exc:
+        print(f"window run: the tree could not be prepared, so the command did not run "
+              f"(--no-setup runs it as the tree is): {exc}", file=sys.stderr)
+        return 1
     # The same command line as this process, run as its runner on a defer.
     runner = [sys.executable, "-c",
               "import sys; from claude_launcher.cli import main; sys.exit(main())",
@@ -1040,9 +1077,23 @@ def register(sub) -> None:
                    "claunch-az237.8.1). On a defer this process exits 75 and "
                    "the command runs to the end in a runner that writes its "
                    "exit to a done file")
+    p.add_argument("--no-setup", action="store_true",
+                   help="do not check or prepare the tree first (daemon.window_setup, "
+                   "claunch-fdb2r)")
     p.add_argument("command", nargs=argparse.REMAINDER,
                    help="-- then the command and its arguments")
     p.set_defaults(func=_cmd_run)
+
+    p = wsub.add_parser(
+        "setup",
+        help="check a work tree against its last setup and prepare it when it changed "
+        "(.claunch/pool.yaml, else the lockfile rule); what window run does first "
+        "when daemon.window_setup is on",
+    )
+    p.add_argument("tree", nargs="?", default=".", help="the work tree (default: here)")
+    p.add_argument("--json", action="store_true",
+                   help="end with one JSON line: {status, reason}")
+    p.set_defaults(func=_cmd_setup)
 
     p = wsub.add_parser(
         "refs",

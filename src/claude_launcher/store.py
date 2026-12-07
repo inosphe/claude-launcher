@@ -1190,6 +1190,14 @@ DAEMON_DEFAULTS = {
     # at the launcher home. The exit reaper reaps a session's whole subtree
     # under this root when the session ends. Read LIVE on every root call.
     "test_output_dir": "",
+    # A session's own test run (``claunch window run``,
+    # ``tools/changed_tests.py``) checks its work tree against the last setup
+    # and prepares it when it changed -- ``.claunch/pool.yaml``'s setup, else
+    # the lockfile rule, as a pool worker does -- before it asks for the
+    # window (claude_launcher/tree_setup.py, claunch-fdb2r). Off by default
+    # until it has been measured. Read by every run, so a change applies to
+    # the next one.
+    "window_setup": False,
     # Base URL of a prompter server (daemon/prompter.py) whose prompt
     # snippets the web UI lists beside the footer's prompt presets. None =
     # off. Read LIVE on every request, so the settings page's PUT applies
