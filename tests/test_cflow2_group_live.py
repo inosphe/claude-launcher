@@ -274,6 +274,76 @@ def test_an_async_call_left_open_by_a_finished_member_is_kept_and_stopped(tmp_pa
     assert r.state()["calls"]["c1"]["status"] == "cancelled"
 
 
+SYNC_MEMBER = """
+cflow: 2
+name: t
+nodes:
+  a: {prompt: A}
+  after: {prompt: AFTER}
+procedures:
+  sub:
+    params: {n: {}}
+    body:
+      - timeout:
+          seconds: 30
+          do:
+            - {invoke: {procedure: probe, with: {target: x}}}
+          ELSE
+body:
+  group: {name: g, run: sub, limit: 2, limit_counts: live, do: a}
+"""
+
+
+def _sync_member(tmp_path, monkeypatch, then=""):
+    """A live member whose synchronous invoke runs in a fork copy when its
+    timeout leaves the block: the call is cancelled with ``stop: requested``
+    (no handle). ``then`` is the timeout's ``else`` (empty: the member ends)."""
+    from test_cflow2_invoke import PROBE, _clock, _scan
+
+    v2 = tmp_path / "proj" / ".claunch" / "workflows" / "v2"
+    (v2 / "probe.yaml").write_text(textwrap.dedent(PROBE), encoding="utf-8")
+    k = _clock(tmp_path, monkeypatch)
+    k.clock.scan(now=T0)
+    text = SYNC_MEMBER.replace("ELSE", f"else: {then}" if then else "")
+    r = Run(tmp_path, text, scope="w1")
+    r.fork(1)
+    _scan(k, 3, T0 + 1)
+    rec = r.state()["calls"]["c1"]
+    assert (rec.get("handle"), rec["fork"]["status"], bool(rec["member"])) == (None, "running", True)
+    runtime.status(cwd=r.cwd, scope=r.scope, now=T0 + 40)  # the timeout cancels the call
+    return k, r, _scan
+
+
+def test_a_cancelled_sync_fork_of_a_finished_member_is_stopped_then_dropped(tmp_path, monkeypatch):
+    """The member's timeout cancels its synchronous fork call and ends the
+    member in the same move: the fold keeps the record until the clock has
+    stopped the copy (it reads ``calls`` for that), and the stop drops it
+    (claunch-z6uif, review @ e1432e097)."""
+    k, r, scan = _sync_member(tmp_path, monkeypatch)
+    assert r.frame()["tally"]["outcomes"] == {"timeout": 1} and r.frame()["members"] == []
+    rec = r.state()["calls"]["c1"]
+    assert (rec["status"], rec["fork"]["stop"]) == ("cancelled", "requested")
+    assert r.events("calls_pruned") == []
+    scan(k, 1, T0 + 41)
+    assert k.killed == [("w1", "w1-qf1")]
+    assert r.state()["calls"] == {}
+    assert [e["calls"] for e in r.events("calls_pruned")] == [["c1"]]
+
+
+def test_a_cancelled_sync_fork_of_a_running_member_stays_after_the_stop(tmp_path, monkeypatch):
+    """The same cancel inside a member that goes on (the timeout's ``else``):
+    the stop leaves its record, which goes when the member is folded."""
+    k, r, scan = _sync_member(tmp_path, monkeypatch, then="after")
+    assert len(r.frame()["members"]) == 1
+    scan(k, 1, T0 + 41)
+    assert k.killed == [("w1", "w1-qf1")]
+    rec = r.state()["calls"]["c1"]
+    assert (rec["status"], rec["fork"]["stop"]) == ("cancelled", "sent")
+    assert r.events("calls_pruned") == []
+    r.st = runtime.report(r.task("AFTER"), "ok", None, **r.kw())
+    assert r.frame()["members"] == [] and r.state()["calls"] == {}
+
+
 def test_call_ids_continue_after_the_highest_in_a_state_without_a_counter():
     state = {"calls": {f"c{n}": {} for n in (1, 2, 17)}}
     assert runtime._next_call_id(state) == "c18"

@@ -5834,23 +5834,42 @@ def _live_member_of(r: Run, iid: str) -> Optional[str]:
 
 def _prune_member_calls(r: Run, member: str) -> None:
     """Drop the finished calls a folded ``live`` group member made (the
-    journal keeps ``call_started``/``call_returned``). Kept: an open call, an
-    async one (its handle may still be awaited) and one with a masked failure
-    -- the engine, the daemon clock (its notification) and the session rail
-    (daemon/cflow2_web.py's masked list) still read each of them."""
+    journal keeps ``call_started``/``call_returned``). Kept: what
+    :func:`_member_call_kept` names."""
     calls = r.state.get("calls") or {}
     gone = []
     for cid, rec in list(calls.items()):
         if not isinstance(rec, dict) or rec.get("member") != member:
             continue
-        if rec.get("status") == CALL_OPEN or rec.get("handle"):
-            continue
-        if rec.get("masked_fail"):
+        if _member_call_kept(rec):
             continue
         del calls[cid]
         gone.append(cid)
     if gone:
         r.emit("calls_pruned", member=member, calls=gone)
+
+
+def _member_call_kept(rec: Dict[str, Any]) -> bool:
+    """A call record a folded member leaves in ``calls``: an open call, an
+    async one (its handle may still be awaited), one with a masked failure
+    and a cancelled fork whose copy is not stopped yet -- the engine, the
+    daemon clock (the notification; :func:`fork_stop_requested`) and the
+    session rail (daemon/cflow2_web.py's masked list) still read each of
+    them. The last leaves once the clock stopped the copy
+    (:func:`fork_stopped`)."""
+    if rec.get("status") == CALL_OPEN or rec.get("handle"):
+        return True
+    if rec.get("masked_fail"):
+        return True
+    return (rec.get("fork") or {}).get("stop") == "requested"
+
+
+def _member_folded(r: Run, member: str) -> bool:
+    """``member`` no longer stands in its group frame's ``members``: its
+    ``live`` group folded it (:func:`_group_fold`)."""
+    group = (r.inst.get(member) or {}).get("parent")
+    frame = (r.inst.get(group) or {}).get("frame") or {}
+    return not any(m.get("instance") == member for m in frame.get("members") or [])
 
 
 def _call_result(r: Run, rec: Dict[str, Any], status_: Optional[str], outcome: Any,
@@ -6402,9 +6421,15 @@ def fork_stop_requested(state: Dict[str, Any]) -> List[Dict[str, Any]]:
 def fork_stopped(call_id: str, *, cwd: Optional[str] = None, scope: Optional[str] = None,
                  now: Optional[float] = None) -> None:
     def op(r: Run) -> None:
-        rec = (r.state.get("calls") or {}).get(call_id)
+        calls = r.state.get("calls") or {}
+        rec = calls.get(call_id)
         if rec and (rec.get("fork") or {}).get("stop") == "requested":
             rec["fork"]["stop"] = "sent"
+            # a folded live member kept the record only for this stop
+            member = rec.get("member")
+            if member and _member_folded(r, member) and not _member_call_kept(rec):
+                del calls[call_id]
+                r.emit("calls_pruned", member=member, calls=[call_id])
     _mutate(cwd, scope, now, op)
 
 
