@@ -33,12 +33,31 @@ def _imported_modules(node: ast.stmt) -> list[str]:
     return []
 
 
-def _is_platform_test(test: ast.expr) -> bool:
-    """True when a condition names ``sys.platform`` or ``os.name``."""
-    for sub in ast.walk(test):
-        if (isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name)
-                and (sub.value.id, sub.attr) in {("sys", "platform"), ("os", "name")}):
-            return True
+def _excludes_windows(test: ast.expr) -> bool:
+    """True when the condition is false on Windows.
+
+    Only a single comparison of ``sys.platform`` or ``os.name`` against a
+    string literal counts. ``sys.platform != "win32"`` and ``sys.platform ==
+    "linux"`` exclude Windows; ``sys.platform == "win32"`` does not.
+    """
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1):
+        return False
+    left, op, right = test.left, test.ops[0], test.comparators[0]
+    if not (isinstance(left, ast.Attribute) and isinstance(left.value, ast.Name)):
+        return False
+    if not (isinstance(right, ast.Constant) and isinstance(right.value, str)):
+        return False
+    value = right.value
+    if (left.value.id, left.attr) == ("sys", "platform"):
+        windows = "win32"
+    elif (left.value.id, left.attr) == ("os", "name"):
+        windows = "nt"
+    else:
+        return False
+    if isinstance(op, ast.NotEq):
+        return value == windows
+    if isinstance(op, ast.Eq):
+        return value != windows
     return False
 
 
@@ -56,8 +75,10 @@ def _module_level_violations(tree: ast.Module) -> list[str]:
 
     def visit(body: list[ast.stmt]) -> None:
         for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue  # a function-local import runs only when the function is called
             if isinstance(node, ast.If):
-                if not _is_platform_test(node.test):
+                if not _excludes_windows(node.test):
                     visit(node.body)
                 visit(node.orelse)
             elif isinstance(node, ast.Try):
@@ -71,6 +92,12 @@ def _module_level_violations(tree: ast.Module) -> list[str]:
                 for mod in _imported_modules(node):
                     if _root(mod) in POSIX_ONLY_MODULES:
                         found.append(mod)
+                # class, with, for, while, match: their bodies run at import time
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, ast.stmt):
+                        visit([child])
+                    elif isinstance(child, ast.match_case):
+                        visit(child.body)
 
     visit(tree.body)
     return found
@@ -85,10 +112,18 @@ REJECTED = {
     "inside a plain if": "if True:\n    import fcntl\n",
     "if on another attribute": "import cfg\nif cfg.name:\n    import fcntl\n",
     "try without ImportError": "try:\n    import fcntl\nexcept OSError:\n    pass\n",
+    "win32 branch": 'import sys\nif sys.platform == "win32":\n    import fcntl\n',
+    "else of a non-Windows branch": 'import sys\nif sys.platform != "win32":\n    pass\nelse:\n    import fcntl\n',
+    "class body": "class C:\n    import fcntl\n",
+    "with body": "with open(__file__) as f:\n    import fcntl\n",
+    "for body": "for _ in ():\n    import fcntl\n",
+    "while body": "while False:\n    import fcntl\n",
+    "match body": "match 1:\n    case _:\n        import fcntl\n",
 }
 
 ALLOWED = {
     "platform branch": 'import sys\nif sys.platform != "win32":\n    import fcntl\n',
+    "linux branch": 'import sys\nif sys.platform == "linux":\n    import fcntl\n',
     "os.name branch": 'import os\nif os.name == "posix":\n    import termios\n',
     "try with ImportError": "try:\n    import fcntl\nexcept ImportError:\n    fcntl = None\n",
     "try with a tuple handler": "try:\n    import pwd\nexcept (ImportError, OSError):\n    pwd = None\n",
