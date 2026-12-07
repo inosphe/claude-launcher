@@ -397,7 +397,13 @@ class _UnixPty(PtyHandle):
         # the exec; without it the hook stays.
         setsid = _setsid_ctty()
         if setsid is not None:
-            if shutil.which(argv[0], path=env.get("PATH", os.defpath)) is None:
+            # A program named with a directory part is looked up where the
+            # exec will look: the child's ``cwd`` (claunch-lrt95.22). A bare
+            # name is found on PATH; an absolute path ignores the join.
+            program = argv[0]
+            if os.path.dirname(program):
+                program = os.path.join(cwd or "", program)
+            if shutil.which(program, path=env.get("PATH", os.defpath)) is None:
                 os.close(self._master)
                 os.close(slave)
                 raise PtyError(f"could not spawn {argv[0]!r}: not found")

@@ -452,3 +452,68 @@ def test_resize_never_signals_the_daemons_own_process_group(
         pty.terminate(force=True)
         pty.reap(2.0)
         pty.close()
+
+
+# where a relative argv[0] is looked for (claunch-lrt95.22)
+# --------------------------------------------------------------------------- #
+def _program(where, code: int):
+    where.mkdir(parents=True, exist_ok=True)
+    path = where / "prog"
+    path.write_text(f"#!/bin/sh\nexit {code}\n")
+    path.chmod(0o755)
+    return path
+
+
+def _exit_code_of(argv, cwd) -> int:
+    pty = pty_backend.spawn_local(
+        argv, env=dict(os.environ), cwd=cwd, cols=80, rows=24,
+    )
+    try:
+        return pty.reap(5.0)
+    finally:
+        pty.close()
+
+
+def test_a_relative_program_is_found_in_the_childs_directory(
+    fresh_probe, tmp_path, monkeypatch
+):
+    """The exec resolves ``./bin/prog`` against the child's ``cwd``; the check
+    before it must look there too, not in the daemon's own directory."""
+    _needs_setsid()
+    child, daemon = tmp_path / "child", tmp_path / "daemon"
+    _program(child / "bin", 7)
+    daemon.mkdir()
+    monkeypatch.chdir(daemon)
+    assert _exit_code_of(["./bin/prog"], str(child)) == 7
+
+
+def test_a_relative_program_only_in_the_daemons_directory_is_not_found(
+    fresh_probe, tmp_path, monkeypatch
+):
+    _needs_setsid()
+    child, daemon = tmp_path / "child", tmp_path / "daemon"
+    child.mkdir()
+    _program(daemon / "bin", 7)
+    monkeypatch.chdir(daemon)
+    with pytest.raises(pty_backend.PtyError, match="not found"):
+        _exit_code_of(["./bin/prog"], str(child))
+
+
+def test_without_a_cwd_a_relative_program_is_found_where_the_daemon_runs(
+    fresh_probe, tmp_path, monkeypatch
+):
+    """``cwd=None`` leaves the child in the daemon's directory, which is
+    where the exec looks, so the check looks there as well."""
+    _needs_setsid()
+    _program(tmp_path / "bin", 5)
+    monkeypatch.chdir(tmp_path)
+    assert _exit_code_of(["./bin/prog"], None) == 5
+
+
+def test_an_absolute_program_is_found_whatever_the_childs_directory(
+    fresh_probe, tmp_path
+):
+    _needs_setsid()
+    prog = _program(tmp_path / "elsewhere", 6)
+    (tmp_path / "child").mkdir()
+    assert _exit_code_of([str(prog)], str(tmp_path / "child")) == 6
