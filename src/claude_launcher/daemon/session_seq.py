@@ -55,8 +55,10 @@ from __future__ import annotations
 import itertools
 import json
 import logging
+import os
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Tuple
 
@@ -180,23 +182,113 @@ def _children_on_disk(base: str) -> int:
     disagreeing, which is an unbounded loop in :func:`allocate_child`. This one
     caller is a scan of somebody else's namespace, so this one caller is where
     "is that a name a machine wrote?" belongs.
+
+    The scan is answered from :func:`_root_index` -- one table per sessions
+    root, rebuilt only when that root's directory changed -- instead of being
+    walked again for every question (claunch-lrt95.16: the walk ran an
+    ``is_dir`` per entry on the daemon's loop, 10,577 of them, and held it for
+    6.6 s). Every root's table holds every base at once, so the answer is the
+    same one the walk gave, for any ``base``.
     """
-    prefix = base + "-"
     highest = -1
-    for name in dirs():
-        if not name.startswith(prefix):
-            continue
-        head = name[len(prefix):].split("-", 1)[0]
-        if not head:
-            continue
-        index = None
-        if len(head) <= _DISK_LETTER_LIMIT:
-            index = _letter_index(head)
-        if index is None and len(head) <= _DISK_NUMBER_LIMIT:
-            index = _number_index(head)
-        if index is not None:
-            highest = max(highest, index)
+    for root in _roots():
+        held = _root_index(root).get(base)
+        if held is not None and held > highest:
+            highest = held
     return highest + 1
+
+
+def _disk_index(head: str) -> "int|None":
+    """``head`` as a suffix index when it is short enough to be a machine's.
+
+    The bound :func:`_children_on_disk` explains, kept to one place so the
+    table and any reading of it apply the same one.
+    """
+    index = None
+    if len(head) <= _DISK_LETTER_LIMIT:
+        index = _letter_index(head)
+    if index is None and len(head) <= _DISK_NUMBER_LIMIT:
+        index = _number_index(head)
+    return index
+
+
+def _highest_by_base(names: Iterable[str]) -> dict:
+    """``{base: highest suffix index}`` over ``names``, for every base at once.
+
+    A base is any prefix of a name that ends where a ``-`` begins -- exactly
+    the names :func:`_children_on_disk` would match with ``base + "-"`` -- and
+    its head is the segment after that ``-``. ``s12-a-1`` therefore counts for
+    ``s12`` (head ``a``) and for ``s12-a`` (head ``1``).
+    """
+    out: dict = {}
+    for name in names:
+        parts = name.split("-")
+        for i in range(1, len(parts)):
+            head = parts[i]
+            if not head:
+                continue
+            index = _disk_index(head)
+            if index is None:
+                continue
+            base = "-".join(parts[:i])
+            if out.get(base, -1) < index:
+                out[base] = index
+    return out
+
+
+#: How close to "now" a root's mtime may be and still be trusted as the key of
+#: its table. A directory's mtime has a granularity (coarse on some
+#: filesystems), so an entry made in the same tick as the scan, after it, would
+#: leave the mtime unchanged and the table short. A table whose mtime is this
+#: recent is used once and rebuilt on the next question.
+_RACY_NS = 2_000_000_000
+
+#: ``{root: (mtime_ns, table)}``; ``mtime_ns`` is ``None`` for a table that
+#: must be rebuilt on its next read (see :data:`_RACY_NS`).
+_indexes: dict = {}
+_indexes_lock = threading.Lock()
+
+
+def _root_index(root: Path) -> dict:
+    """``root``'s ``{base: highest index}`` table, rebuilt when ``root`` changed.
+
+    Whether it changed is one ``stat`` of the root: adding or removing an
+    entry moves a directory's mtime, whoever does it -- this daemon, another
+    instance, the CLI, a person's ``mkdir``. The table is only ever used to
+    *propose* a name; the reservation is still the ``mkdir`` in
+    :func:`claim_child`, which refuses a name that exists however the table
+    came to miss it.
+    """
+    key = str(root)
+    try:
+        mtime = os.stat(root).st_mtime_ns
+    except OSError:
+        with _indexes_lock:
+            _indexes.pop(key, None)
+        return {}
+    with _indexes_lock:
+        held = _indexes.get(key)
+    if held is not None and held[0] == mtime:
+        return held[1]
+    scanned_at = time.time_ns()
+    table = _highest_by_base(_scan(root))
+    trusted = mtime if scanned_at - mtime > _RACY_NS else None
+    with _indexes_lock:
+        _indexes[key] = (trusted, table)
+    return table
+
+
+def warm() -> None:
+    """Build every root's table now, so the first question finds it built.
+
+    The daemon calls this off its loop at boot. A question that comes first
+    builds the table itself, on whatever thread asked.
+    """
+    try:
+        for root in _roots():
+            _root_index(root)
+    except Exception:  # noqa: BLE001 - a warm-up that fails costs one rebuild later
+        log.warning("session-name index warm-up failed", exc_info=True)
 
 
 def _letter_index(text: str) -> "int|None":
@@ -306,12 +398,14 @@ def recover(records: Iterable[str] = ()) -> int:
     return max(numbers(itertools.chain(dirs(), records)), default=-1) + 1
 
 
-def dirs() -> Iterator[str]:
-    """Every session directory name under this launcher home, across instances.
+def _roots() -> "list[Path]":
+    """Every sessions root under this launcher home, across instances, once each.
 
-    The default instance's root, the named instances' roots, and whatever the
-    active instance resolves to — which is a third place only when an instance
-    manifest gave this process a home of its own.
+    The default instance's root, the named instances' roots
+    (``daemons/<name>/sessions`` -- real instances, since the counter file is
+    one per launcher home and shared by them, claunch-62wxc), and whatever the
+    active instance resolves to -- which is a third place only when an
+    instance manifest gave this process a home of its own.
     """
     root = paths.base_home()
     found = [root / "daemon" / "sessions", paths.sessions_root()]
@@ -319,18 +413,34 @@ def dirs() -> Iterator[str]:
     if instances.is_dir():
         found.extend(sorted(instances.glob("*/sessions")))
     seen = set()
+    out = []
     for sessions in found:
         key = str(sessions)
         if key in seen:
             continue
         seen.add(key)
-        try:
-            children = list(sessions.iterdir())
-        except OSError:
-            continue
-        for child in children:
-            if child.is_dir():
-                yield child.name
+        out.append(sessions)
+    return out
+
+
+def _scan(sessions: Path) -> "list[str]":
+    """The directory names directly under ``sessions``; none when it is unreadable.
+
+    ``os.scandir`` answers "is it a directory?" from the entry's type, which
+    the listing already carries, so this costs no ``stat`` per entry (it falls
+    back to one only for a symlink or a filesystem that reports no type).
+    """
+    try:
+        with os.scandir(sessions) as entries:
+            return [entry.name for entry in entries if entry.is_dir()]
+    except OSError:
+        return []
+
+
+def dirs() -> Iterator[str]:
+    """Every session directory name under this launcher home, across instances."""
+    for sessions in _roots():
+        yield from _scan(sessions)
 
 
 def read(

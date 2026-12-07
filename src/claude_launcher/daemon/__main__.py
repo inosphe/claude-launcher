@@ -31,6 +31,7 @@ from aiohttp import web
 from .. import config, daemon_client, providers, routing, session_env, store
 from .. import beads_db, beads_service
 from . import basetemp_reaper
+from . import session_seq
 from . import host_watch
 from . import pr_stamps
 from . import cflow2_clock as cflow2_clock_mod
@@ -538,6 +539,9 @@ async def _serve(
             log.info("free-threaded Python, GIL off")
     pty_host = _connect_pty_host(cfg)
     manager = _build_session_manager(cfg)
+    # The child-name index reads every session directory once; built off the
+    # loop so the first /api/sessions/check finds it ready (claunch-lrt95.16).
+    asyncio.get_running_loop().run_in_executor(None, session_seq.warm)
     # Said now, before the window manager or any handler can ask about a
     # session: until the restore below has run, a name this manager does not
     # know is a session still coming back (claunch-qzomq).

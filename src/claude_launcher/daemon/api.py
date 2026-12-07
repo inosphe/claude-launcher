@@ -17454,7 +17454,11 @@ async def _create_session_held(request: web.Request, body: dict,
             # once the name is on the definition.
             settled_auto = not str(body.get("name") or "").strip()
             try:
-                body["name"] = manager.settle_name(
+                # Off the loop: an auto child name reads the session
+                # directories (claunch-lrt95.16). The default executor is the
+                # metered interactive pool (pools.install).
+                body["name"] = await asyncio.to_thread(
+                    manager.settle_name,
                     str(body.get("name") or ""),
                     parent=str(body.get("parent") or "").strip() or None,
                 )
@@ -17657,8 +17661,12 @@ async def _sessions_check(request: web.Request) -> web.Response:
             }
     name = ""
     try:
-        name = manager.settle_name(str(body.get("name") or ""),
-                                   parent=parent or None)
+        # Off the loop: an auto child name reads the session directories,
+        # which held the loop 6.6 s on a cold cache (claunch-lrt95.16). The
+        # default executor is the metered interactive pool (pools.install).
+        name = await asyncio.to_thread(manager.settle_name,
+                                       str(body.get("name") or ""),
+                                       parent=parent or None)
     except ManagerError as exc:
         errors.append(str(exc))
         out["name"] = ""
