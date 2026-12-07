@@ -17634,10 +17634,16 @@ async def _create_session_held(request: web.Request, body: dict,
                     manager.settle_name, "", parent=sdef.parent or None)
             except ManagerError as exc:
                 return 409 if "already exists" in str(exc) else 400, {"error": str(exc)}
-            sdef = SessionDef.from_dict({**sdef.to_dict(), "name": settled})
+            sdef = replace(sdef, name=settled)
             settled_auto = True
         try:
-            session = manager.stage(sdef, auto=settled_auto)
+            # The reservation (the name's directory, the counter) and the
+            # location record (``git`` runs, trees.json) are the disk half of
+            # stage(); they too run off the loop, still under the stage lock
+            # (claunch-lrt95.16.1.1). stage() then only builds and registers.
+            sdef = await asyncio.to_thread(
+                manager.prepare_stage, sdef, auto=settled_auto)
+            session = manager.stage(sdef, prepared=True)
         except ManagerError as exc:
             return 409 if "already exists" in str(exc) else 400, {"error": str(exc)}
         # The name is reserved now: the next create may settle its own.

@@ -830,6 +830,7 @@ class SessionManager:
         delivery_hold: bool = False,
         auto: Optional[bool] = None,
         parent: Optional[str] = None,
+        prepared: bool = False,
     ) -> Session:
         """Register a session without starting it.
 
@@ -874,38 +875,44 @@ class SessionManager:
         for an auto name (it decides which counter the name spends). The
         definition's own ``parent`` is used when this is ``None``, so a
         caller that only fills the field is still named as a child.
+
+        ``prepared`` says ``sdef`` already came out of :meth:`prepare_stage`:
+        its name is reserved and its location recorded, so only the in-memory
+        half runs here. The create route prepares in a worker thread, under
+        its stage lock, because that half is disk writes and ``git`` runs
+        (claunch-lrt95.16.1.1); every other caller lets stage() prepare.
         """
-        # The name is reserved here, and only here: every check that could
-        # refuse this request has already passed, so a number is spent only on
-        # a session that is going to exist. ``settle_name`` (which callers that
-        # must name a worktree use) computes a candidate and writes nothing --
-        # see its docstring for why the two are split.
-        requested = str(sdef.name or "")
-        if auto is None:
-            auto = not requested.strip()
-        holder = parent if parent is not None else (sdef.parent or None)
-        name = self._reserve(
-            self.settle_name(requested, parent=holder), auto=auto, parent=holder
-        )
-        sdef = self._resolve_resume(
-            SessionDef.from_dict({**sdef.to_dict(), "name": name})
-        )
-        if not restoring:
-            sdef = self._record_location(sdef)
+        if prepared:
+            name = sdef.name
+            if name in self._sessions:
+                # Another path registered it while the preparation ran in its
+                # thread; the reservation on disk is spent, as discard's is.
+                self._release_prepared(sdef)
+                raise ManagerError(f"session {name!r} already exists")
+        else:
+            sdef = self.prepare_stage(sdef, restoring=restoring, auto=auto, parent=parent)
+            name = sdef.name
         if created_at is None:
             created_at = self._fresh_created_at()
-        session = Session(
-            harness_mod.normalize(sdef, restoring=restoring),
-            idle_threshold=self.idle_threshold,
-            scrollback=self.scrollback,
-            created_at=created_at,
-            last_visited_at=last_visited_at,
-            last_input_at=last_input_at,
-            delivery_hold=delivery_hold,
-            focused_session_scheduling=self.focused_session_scheduling,
-            background_render_delay=self.background_render_delay,
-            render_budget=self.render_budget,
-        )
+        try:
+            session = Session(
+                harness_mod.normalize(sdef, restoring=restoring),
+                idle_threshold=self.idle_threshold,
+                scrollback=self.scrollback,
+                created_at=created_at,
+                last_visited_at=last_visited_at,
+                last_input_at=last_input_at,
+                delivery_hold=delivery_hold,
+                focused_session_scheduling=self.focused_session_scheduling,
+                background_render_delay=self.background_render_delay,
+                render_budget=self.render_budget,
+            )
+        except BaseException:
+            # A refused definition (an unknown profile, say) after the
+            # preparation: nothing is registered, so the tree it took goes back.
+            if not restoring:
+                self._release_prepared(sdef)
+            raise
         session.on_exit = self._session_exited
         session.on_command_submitted = self._session_command_submitted
         session.on_progress = self._session_progress
@@ -915,6 +922,50 @@ class SessionManager:
         session.staged_by = asyncio.current_task()
         self._sessions[name] = session
         return session
+
+    def prepare_stage(
+        self,
+        sdef: SessionDef,
+        *,
+        restoring: bool = False,
+        auto: Optional[bool] = None,
+        parent: Optional[str] = None,
+    ) -> SessionDef:
+        """The disk half of :meth:`stage`: ``sdef`` with its name reserved and
+        its location recorded. Safe to run in a worker thread; it registers
+        nothing (claunch-lrt95.16.1.1).
+
+        The name is reserved here, and only here: every check that could
+        refuse this request has already passed, so a number is spent only on
+        a session that is going to exist. That is why the resume check runs
+        first -- it reads only the registry and can refuse.
+        ``settle_name`` (which callers that must name a worktree use) computes
+        a candidate and writes nothing -- see its docstring for why the two
+        are split.
+
+        A caller that prepares and then does not stage hands the result to
+        :meth:`_release_prepared`; the number stays spent, as in
+        :meth:`discard`.
+        """
+        sdef = self._resolve_resume(sdef)
+        requested = str(sdef.name or "")
+        if auto is None:
+            auto = not requested.strip()
+        holder = parent if parent is not None else (sdef.parent or None)
+        name = self._reserve(
+            self.settle_name(requested, parent=holder), auto=auto, parent=holder
+        )
+        sdef = replace(sdef, name=name)
+        if not restoring:
+            sdef = self._record_location(sdef)
+        return sdef
+
+    def _release_prepared(self, sdef: SessionDef) -> None:
+        """Give back what :meth:`prepare_stage` recorded for a session that
+        will not be staged: the tree it took ownership of. Like
+        :meth:`discard`, the reserved number is not handed back."""
+        if self._sessions.get(sdef.name) is None:
+            tree_access.release_owner(sdef.name)
 
     def _session_progress(self, session: Session, body: bytes) -> None:
         """Store a progress sequence a session wrote to its terminal.
