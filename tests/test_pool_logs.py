@@ -310,7 +310,10 @@ def test_a_lease_sends_each_phase_with_commands_and_masked_output(tmp_path, monk
     phases = [p["phase"] for p in store.lease_phases("l-log")]
     assert phases == ["fetching", "checkout", "setup", "testing", "reporting"]
     setup = store.read_lease("l-log", "setup", 0)["text"]
-    assert setup.startswith("$ ") and "setup says hello\n" in setup and "[exit 0 after " in setup
+    # A slot checkout logs why setup runs ahead of the command (claunch-i5bqz.41).
+    first, second = setup.split("\n", 2)[:2]
+    assert first.startswith("[setup runs: ") and first.endswith("]") and second.startswith("$ ")
+    assert "setup says hello\n" in setup and "[exit 0 after " in setup
     testing = store.read_lease("l-log", "testing", 0)["text"]
     assert "-m pytest" in testing and "1 passed" in testing
     assert "envsecret-0123456789" not in testing and "value ***" in testing
