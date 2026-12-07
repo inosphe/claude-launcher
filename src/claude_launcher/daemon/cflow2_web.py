@@ -1972,7 +1972,9 @@ RAIL_UPGRADE_BUDGET_S = 0.05
 #: is worked off, a gate it holds that moved while the daemon was down is not
 #: in the registry. ``filled_at`` is when the list went from empty to owing,
 #: ``peak`` the most it owed since, ``polls`` the polls that worked it off,
-#: ``drained_at`` when it was empty again (``None`` while it still owes).
+#: ``drained_at`` when it was empty again (``None`` while it still owes),
+#: ``added`` the rows owed since it filled. Polls update these without a lock,
+#: so under concurrent polls they are approximate (claunch-lrt95.14.1.2.1).
 _RAIL_OWED_STATS: Dict[str, Any] = {"filled_at": None, "drained_at": None,
                                     "peak": 0, "polls": 0, "added": 0}
 
@@ -1983,7 +1985,8 @@ def _owe(key: Tuple[str, str], name: str) -> None:
         return
     stats = _RAIL_OWED_STATS
     if not _RAIL_OWED:
-        stats.update(filled_at=time.time(), drained_at=None, peak=0, polls=0)
+        stats.update(filled_at=time.time(), drained_at=None, peak=0, polls=0,
+                     added=0)
     _RAIL_OWED[key] = name
     stats["added"] += 1
     stats["peak"] = max(stats["peak"], len(_RAIL_OWED))
