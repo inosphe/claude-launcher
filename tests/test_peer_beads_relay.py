@@ -568,6 +568,31 @@ def test_a_board_with_no_stored_address_falls_back(monkeypatch):
     assert beads_relay.serve_addr("shelter-zero-2") == ("127.0.0.1", 47305)
 
 
+@pytest.mark.parametrize("stored, env", [
+    ("http://[::1]:{port}", None),
+    (None, "[::1]:{port}"),
+])
+def test_an_ipv6_loopback_address_is_bracketed_once(bd_token, monkeypatch,
+                                                    tmp_path, stored, env):
+    """Both spellings reach the dial with exactly one pair of brackets."""
+    import urllib.request as ur
+
+    dialled = []
+
+    def fake_urlopen(req, timeout=None):
+        dialled.append(req.full_url)
+        raise ur.URLError("not dialled")
+
+    monkeypatch.setattr(beads_relay.urllib.request, "urlopen", fake_urlopen)
+    if stored:
+        beads_db.set_bd_serve("b6", stored.format(port=45153))
+    if env:
+        monkeypatch.setenv(beads_relay.ADDR_ENV, env.format(port=45153))
+    route = beads_relay.BoardRoute(board="b6", db=str(tmp_path / "b.db"))
+    assert route.ready() is False
+    assert dialled and dialled[0].startswith("http://[::1]:45153/")
+
+
 @pytest.mark.parametrize("url", [
     "http://10.0.0.5:45153",
     "https://127.0.0.1:45153",

@@ -644,7 +644,9 @@ class BoardRoute:
         # itself had already decided not to send.
         method, path, body = _compose(operation, payload)
         host, port = serve_addr(self.board)
-        if ":" in host:
+        if ":" in host and not host.startswith("["):
+            # An IPv6 literal from the stored URL; the env spelling already
+            # carries its brackets.
             host = f"[{host}]"
         url = f"http://{host}:{port}{path}"
         data = None
