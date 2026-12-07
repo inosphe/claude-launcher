@@ -44,6 +44,7 @@ class _Manager:
 
     def __init__(self):
         self._defs = {}
+        self.stage_lock = asyncio.Lock()
 
     def add(self, name, *, role=None, parent=None):
         self._defs[name] = _Session(_Def(name, role=role, parent=parent))

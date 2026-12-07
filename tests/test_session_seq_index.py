@@ -485,3 +485,159 @@ def test_staging_keeps_fields_the_record_does_not_carry(home, tmp_path):
         mgr.discard(session.sdef.name)
 
     asyncio.run(go())
+
+
+# -- the other async creates: spawn, respawn, the simulation API (claunch-lrt95.16.1.3)
+
+
+def _no_launch(monkeypatch):
+    """create_async stages, then launches; only the staging is measured."""
+    async def launch(self, session, **kw):
+        return session
+
+    monkeypatch.setattr(SessionManager, "launch_async", launch)
+
+
+@pytest.mark.parametrize("slowed", ["reserve", "location"])
+@pytest.mark.parametrize("path", ["create", "spawn"])
+def test_the_other_creates_prepare_the_session_off_the_loop(
+    home, monkeypatch, tmp_path, path, slowed,
+):
+    """create_async (the simulation API) and stage_child_async (every
+    spawn route) reserved the name and recorded the location on the loop.
+    Both now prepare in a worker thread under the manager's stage lock."""
+    from claude_launcher.daemon import tree_access
+
+    _register_py_profile()
+    _no_launch(monkeypatch)
+    tree = _linked_worktree(tmp_path)
+
+    async def go():
+        mgr = _manager()
+        if path == "spawn":
+            await mgr.create_async(_def(name="boss", cwd=str(tree)))
+        if slowed == "reserve":
+            _slow(monkeypatch, session_seq, "claim", "claim_child")
+        else:
+            _slow(monkeypatch, tree_access, "record_owner")
+        if path == "create":
+            work = mgr.create_async(_def(cwd=str(tree)))
+        else:
+            work = mgr.stage_child_async("boss", {})
+        return await _max_lag(work)
+
+    lag, session = asyncio.run(go())
+    assert session.sdef.name == ("s0" if path == "create" else "boss-a")
+    assert lag < LAG_LIMIT, f"loop lag {lag:.3f}s during a {SLOW}s {slowed}"
+
+
+def test_the_api_create_and_a_spawn_share_one_stage_lock(home):
+    from claude_launcher.daemon.api import build_app
+
+    async def go():
+        mgr = _manager()
+        app = build_app(mgr, "sekrit", started_at=time.monotonic())
+        return app["session_stage_lock"] is mgr.stage_lock
+
+    assert asyncio.run(go())
+
+
+def test_concurrent_creates_and_spawns_get_distinct_names(home, monkeypatch, tmp_path):
+    """Root creates and children of one parent, all at once, while each
+    reservation waits in its thread: every name is different."""
+    _register_py_profile()
+    _no_launch(monkeypatch)
+
+    async def go():
+        mgr = _manager()
+        await mgr.create_async(_def(name="boss", cwd=str(tmp_path)))
+        _slow(monkeypatch, session_seq, "claim", "claim_child")
+        made = await asyncio.gather(
+            *(mgr.create_async(_def(cwd=str(tmp_path))) for _ in range(3)),
+            *(mgr.stage_child_async("boss", {}) for _ in range(3)),
+        )
+        return [s.sdef.name for s in made]
+
+    names = asyncio.run(go())
+    assert len(set(names)) == len(names), names
+
+
+def test_a_respawn_keeps_its_name_and_does_not_move_the_counter(home, monkeypatch):
+    """A respawn re-creates a session under the name it had: a person's name
+    for the counter (claunch-62wxc), so the next automatic name is unchanged."""
+    from claude_launcher.daemon.harness import SessionDef
+
+    _register_py_profile()
+    _no_launch(monkeypatch)
+
+    async def go():
+        mgr = _manager()
+        first = await mgr.create_async(_def())
+        mgr._retire(SessionDef(name="old", profile="py"),
+                    {"created_at": "2026-08-24T08:30:00+00:00"})
+        revived = await mgr.respawn_async("old")
+        nxt = await mgr.create_async(_def())
+        return first.sdef.name, revived.sdef.name, nxt.sdef.name
+
+    assert asyncio.run(go()) == ("s0", "old", "s1")
+
+
+def test_a_respawn_never_leaves_its_name_missing(home, monkeypatch):
+    """respawn_async takes the exited record off the list and stages the new
+    one in its place. An await between the two (waiting for the stage lock,
+    or a worker thread) let a reader in between to find no session of that
+    name: a held session's wake answered 'no session named' to the dashboard
+    poll. A restore has nothing to prepare off the loop, so it does not wait
+    for the lock another create holds."""
+    from claude_launcher.daemon.harness import SessionDef
+
+    _register_py_profile()
+    _no_launch(monkeypatch)
+
+    async def go():
+        mgr = _manager()
+        mgr._retire(SessionDef(name="old", profile="py"),
+                    {"created_at": "2026-08-24T08:30:00+00:00"})
+        seen = []
+        async with mgr.stage_lock:          # another create is preparing
+            task = asyncio.create_task(mgr.respawn_async("old"))
+            for _ in range(5):
+                await asyncio.sleep(0)
+                seen.append(mgr.get("old").sdef.name)
+            revived = await asyncio.wait_for(task, 5.0)
+        return seen, revived.sdef.name
+
+    seen, name = asyncio.run(go())
+    assert seen == ["old"] * 5 and name == "old"
+
+
+@pytest.mark.worktree
+def test_concurrent_worktree_spawns_name_their_own_checkouts(home, monkeypatch, tmp_path):
+    """What the stage lock is for: a spawn that cuts a checkout settles the
+    child's name first, names the checkout after it, and reserves the name
+    only after the cut. Two such spawns of one parent, the cut slowed so they
+    overlap: without the lock both settle the same name and share one
+    checkout (claunch-lrt95.16.1.3). With it each child gets its own."""
+    from claude_launcher import worktree as worktree_mod
+
+    _register_py_profile()
+    _no_launch(monkeypatch)
+    tree = _linked_worktree(tmp_path)
+
+    async def go():
+        mgr = _manager()
+        await mgr.create_async(_def(name="boss", cwd=str(tree)))
+        _slow(monkeypatch, worktree_mod, "resolve")
+        return await asyncio.gather(
+            mgr.stage_child_async("boss", {"worktree": "auto"}),
+            mgr.stage_child_async("boss", {"worktree": "auto"}),
+            return_exceptions=True,
+        )
+
+    made = asyncio.run(go())
+    assert not [m for m in made if isinstance(m, BaseException)], made
+    names = [s.sdef.name for s in made]
+    cwds = [str(s.sdef.cwd) for s in made]
+    assert len(set(names)) == 2 and len(set(cwds)) == 2, (names, cwds)
+    for name, cwd in zip(names, cwds):
+        assert name in pathlib.Path(cwd).name, (name, cwd)

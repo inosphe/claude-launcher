@@ -1152,7 +1152,7 @@ def build_app(
     app["ws_usage_tasks"] = {}
     app["ws_sync_locks"] = {}
     # The create's worktree-and-name step (claunch-0ephi.2); see _create_session_held.
-    app["session_stage_lock"] = asyncio.Lock()
+    app["session_stage_lock"] = manager.stage_lock
     # The creates still arranging after their answer (claunch-6qhv4), held so
     # a task is not collected mid-way and so shutdown can let them finish.
     app["create_tasks"] = set()
