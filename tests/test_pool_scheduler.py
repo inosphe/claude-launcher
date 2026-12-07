@@ -2582,6 +2582,20 @@ def test_a_command_runs_on_the_worker_and_its_exit_comes_back(tmp_path, repo):
     assert remote["machine"] == "pool:w1"
 
 
+def test_the_daemon_takes_an_empty_argument_and_refuses_an_empty_program(tmp_path, repo):
+    # The same shape the worker checks (claunch-i5bqz.37): ``pytest -m ''``
+    # is an ordinary command, and a command with no program name is not.
+    clone, _ = repo
+    rig = Rig(tmp_path, clone)
+    base = {"kind": "targeted", "workspace": "claunch", "commit": "c" * 40,
+            "tree": "t" * 40, "origin": {"grant_id": "g-empty"}}
+    job_id = rig.pool.offer({**base, "job_id": "j-empty-arg",
+                             "command": ["uv", "run", "pytest", "-q", "-m", ""]})
+    assert rig.pool.jobs[job_id]["command"] == ["uv", "run", "pytest", "-q", "-m", ""]
+    with pytest.raises(ValueError, match="non-empty list of strings"):
+        rig.pool.offer({**base, "job_id": "j-no-program", "command": ["", "-m", "x"]})
+
+
 def test_a_command_that_names_this_machine_stays_here(tmp_path, repo):
     clone, _ = repo
     rig = Rig(tmp_path, clone)

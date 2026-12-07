@@ -860,7 +860,10 @@ class WorkerPool:
             if not isinstance(files, list) or not all(isinstance(f, str) and _safe_file(f) for f in files):
                 raise ValueError("job files must be repository-relative paths")
         command = job.get("command")
+        # The first word names the program; later words are arguments and may
+        # be empty, as the worker's check_command accepts (claunch-i5bqz.37).
         if command is not None and (not isinstance(command, list) or not command
+                                    or not isinstance(command[0], str) or not command[0]
                                     or not all(isinstance(w, str) for w in command)):
             raise ValueError("job command must be a non-empty list of strings")
         required = job.get("require_platform")

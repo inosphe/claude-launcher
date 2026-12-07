@@ -231,6 +231,35 @@ def test_a_malformed_command_is_refused(tmp_path):
     assert "non-empty list of words" in result["output_tail"]
 
 
+def test_a_command_whose_program_is_empty_is_refused(tmp_path):
+    result, _ = _run_lease(tmp_path, PROBE, job={"command": ["", "probe.py"]})
+    assert result["outcome"] == "error"
+    assert "non-empty list of words" in result["output_tail"]
+
+
+def test_an_empty_argument_reaches_the_child_process_unchanged(tmp_path):
+    # The real launch path (test_exec._run_proc, create_subprocess_exec with
+    # the list as it is): the child prints its argv, so an empty word that is
+    # dropped, joined or quoted on the way shows up here.
+    result, _ = _run_lease(tmp_path, PROBE,
+                           job={"command": ["{python}", "probe.py", "3", "-m", ""]})
+    assert (result["outcome"], result["exit_code"]) == ("failed", 3)
+    assert "ARGS ['3', '-m', '']" in result["output_tail"]
+
+
+def test_check_command_accepts_an_empty_argument_and_refuses_an_empty_program():
+    assert wl.check_command(["pytest", "-q", "-m", ""]) == ["pytest", "-q", "-m", ""]
+    assert wl.check_command(["", "-m", "x"]) == "command must be a non-empty list of words"
+    assert wl.check_command(["pytest", 3]) == "command must be a non-empty list of words"
+
+
+def test_windows_quotes_an_empty_argument_as_two_quote_marks():
+    # On Windows the list is joined by subprocess.list2cmdline when it is
+    # spawned; the empty word must survive that join as "" (not vanish).
+    import subprocess
+    assert subprocess.list2cmdline(["pytest", "-q", "-m", ""]) == 'pytest -q -m ""'
+
+
 POOL_YAML = """setup:
   steps:
     - default: echo one > one.txt

@@ -1177,8 +1177,8 @@ def portable_command(command: Sequence[str], cwd: Path, top: Path) -> Tuple[Opti
     pytest's.
     """
     words = [str(w) for w in command]
-    if not words:
-        return None, "the command is empty"
+    if not words or not words[0]:
+        return None, "the command has no program name"
     first = words[0]
     if _PYTHON_NAME.match(Path(first).name):
         words[0] = PYTHON_TOKEN
