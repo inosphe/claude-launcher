@@ -955,3 +955,16 @@ def test_pressure_that_returns_before_the_launch_keeps_the_wait(home, tmp_path):
             await client.close()
 
     asyncio.run(run())
+
+
+def test_liveness_on_windows_never_sends_signal_zero(monkeypatch):
+    """``os.kill(pid, 0)`` is a console Ctrl-C there (claunch-ud8ih)."""
+    from claude_launcher import daemon_client
+    from claude_launcher.daemon import session_procs
+
+    for mod in (memory_guard, session_procs):
+        monkeypatch.setattr(mod.sys, "platform", "win32")
+        monkeypatch.setattr(daemon_client, "process_alive", lambda pid: pid == 7)
+        monkeypatch.setattr(mod.os, "kill", lambda *a: (_ for _ in ()).throw(AssertionError("os.kill")))
+        assert mod._alive(7) is True
+        assert mod._alive(8) is False
