@@ -751,7 +751,10 @@ def test_fingerprint_names_entries_as_relative_paths(setup, tmp_path, monkeypatc
         dirs[:] = [d for d in dirs if not (Path(walked) / d).is_symlink()]
         expected += [str((Path(walked) / n).relative_to(mine)) for n in dirs + names]
     expected += [str((mine / "a" / "link").relative_to(mine))]
-    named = {ast.literal_eval(line)[0] for line in fed[:-1]}
+    # Parts hash their entries separately and the snapshot joins the part
+    # digests and the root's stat; only the entry tuples name a path.
+    entries = [ast.literal_eval(line) for line in fed if line.startswith("(")]
+    named = {entry[0] for entry in entries if isinstance(entry[0], str)}
     assert named == set(expected)
 
 
@@ -1554,3 +1557,98 @@ def test_a_reason_that_is_not_descriptor_exhaustion_is_left_alone(setup, monkeyp
 
     assert plan["items"]
     assert all(row["reason"] == "[Errno 13] Permission denied" for row in plan["items"])
+
+
+# ---- claunch-lrt95.15: the plan's walk statistics, parallel walk, slow note ----
+
+def _tree(base, subdirs=4, files=3):
+    base.mkdir()
+    (base / "top.txt").write_text("top")
+    for i in range(subdirs):
+        sub = base / f"d{i}" / "inner"
+        sub.mkdir(parents=True)
+        for j in range(files):
+            (sub / f"f{j}.txt").write_text("x" * (i + j + 1))
+    return base
+
+
+def test_subtrees_are_read_by_several_threads_and_the_fingerprint_does_not_depend_on_it(
+        tmp_path, monkeypatch):
+    """A cold directory read waits on the disk, so subtrees are read in parallel.
+
+    The fingerprint must equal the one a single thread makes, and a size change
+    deep in one subtree must still change it.
+    """
+    tree = _tree(tmp_path / "tree")
+    seen = set()
+    real = ac._walk_part
+
+    def spy(*args, **kwargs):
+        seen.add(threading.get_ident())
+        time.sleep(0.05)  # keeps each subtree busy long enough to overlap
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ac, "_walk_part", spy)
+    monkeypatch.setattr(ac, "SERIAL_FIRST", 0.0)  # read every subtree in the pool
+    many = ac._snapshot(tree)
+    assert len(seen) > 1
+    monkeypatch.setattr(ac, "WALK_WORKERS", 1)
+    one = ac._snapshot(tree)
+    assert many["fingerprint"] == one["fingerprint"]
+    assert (many["files"], many["dirs"]) == (13, 8)
+    (tree / "d2" / "inner" / "f0.txt").write_text("changed in place, longer")
+    assert ac._snapshot(tree)["fingerprint"] != many["fingerprint"]
+
+
+def test_plan_logs_one_line_with_session_and_walk_statistics(setup, caplog):
+    service, root, _, _ = setup
+    mine = completed(root / "s1c1012000000")
+    (mine / "sub").mkdir()
+    (mine / "sub" / "more").write_text("abc")
+    with caplog.at_level(logging.INFO, logger=ac.log.name):
+        service.plan("s1")
+    lines = [r.getMessage() for r in caplog.records if "cleanup: plan for" in r.getMessage()]
+    assert len(lines) == 1
+    assert lines[0].startswith("cleanup: plan for s1: 1 item(s), 1 dir(s), 3 file(s), ")
+    assert " walk " in lines[0] and lines[0].endswith("s")
+
+
+def test_api_names_the_calling_session_on_the_slow_request_line(setup):
+    service, root, _, _ = setup
+    completed(root / "s1c1012000000")
+    notes = []
+
+    @web.middleware
+    async def watch(request, handler):
+        try:
+            return await handler(request)
+        finally:
+            notes.append(request.get("slow_note"))
+
+    async def scenario():
+        app = web.Application(middlewares=[watch])
+        app["manager"], app["window"] = service.manager, SimpleNamespace()
+        artifact_cleanup_api.install(app)
+        async with TestClient(TestServer(app)) as client:
+            await client.post("/api/artifact-cleanup", json={"session": "s1"})
+            await client.post("/api/artifact-cleanup", json={"session": "s 1\nforged"})
+
+    asyncio.run(scenario())
+    assert notes[0] == "cleanup=plan session=s1"
+    assert notes[1] == "cleanup=plan session=s1forged"
+
+
+def test_a_tree_read_within_the_serial_window_is_not_given_to_threads(tmp_path, monkeypatch):
+    """A tree in the page cache is read by one thread; threads made it 6x slower."""
+    tree = _tree(tmp_path / "tree")
+    seen = set()
+    real = ac._walk_part
+
+    def spy(*args, **kwargs):
+        seen.add(threading.get_ident())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ac, "_walk_part", spy)
+    monkeypatch.setattr(ac, "SERIAL_FIRST", 3600.0)
+    ac._snapshot(tree)
+    assert seen == {threading.get_ident()}

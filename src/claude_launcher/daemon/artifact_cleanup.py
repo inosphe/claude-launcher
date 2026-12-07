@@ -19,6 +19,7 @@ import stat
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from . import basetemp_reaper as basetemp, open_files, paths
 
@@ -157,16 +158,29 @@ def _attempts(record: dict) -> int:
         return 0
 
 
-def _snapshot(path: Path, deadline: float | None = None) -> dict:
-    _plain(path)
-    # A preview worktree (a top-level .git file) keeps the strict rule: its
-    # removal goes through git, and nested worktrees inside it are not ours.
-    top = path / ".git"
-    worktree = os.path.lexists(top) and _regular(top)
+#: Threads that read one tree's subdirectories at once. A cold directory read
+#: waits on the disk, not the CPU (claunch-lrt95.15: 17,719 directories took
+#: 12.4 s cold and 0.22 s cached), so several reads in flight finish sooner.
+WALK_WORKERS = 8
+#: Seconds the subtrees are read one after another before the rest are read in
+#: parallel. A tree already in the page cache is done inside this time, and
+#: threads only slow it down (48,654 files: 1.29 s in one thread, 8.7 s in
+#: eight); a cold one is not, and that is where parallel reads pay off.
+SERIAL_FIRST = 1.0
+
+
+def _walk_part(base: str, start: str, shallow: bool, path: Path, worktree: bool,
+               deadline: float | None):
+    """Digest the entries below ``start``; names stay relative to ``base``.
+
+    ``shallow`` reads only ``start``'s own entries and also returns the
+    subdirectories to read next. The parts are joined in a fixed order by
+    :func:`_snapshot`, so the fingerprint does not depend on thread timing.
+    """
     digest = hashlib.sha256()
-    size = files = 0
-    base = os.fspath(path)
-    for root, dirs, names in os.walk(base, followlinks=False, onerror=_walk_error):
+    size = files = dirs_seen = 0
+    children = []
+    for root, dirs, names in os.walk(start, followlinks=False, onerror=_walk_error):
         if deadline is not None and time.monotonic() > deadline:
             raise CleanupError("not measured within the plan's time budget; request a new plan")
         # Relative names by slicing: Path.relative_to per entry was most of
@@ -204,9 +218,52 @@ def _snapshot(path: Path, deadline: float | None = None) -> dict:
             if stat.S_ISREG(st.st_mode):
                 files += 1
                 size += st.st_size
+            else:
+                dirs_seen += 1
+        if shallow:
+            children = [os.path.join(root, name) for name in dirs]
+            break
+    return digest.hexdigest(), size, files, dirs_seen, children
+
+
+def _snapshot(path: Path, deadline: float | None = None) -> dict:
+    _plain(path)
+    # A preview worktree (a top-level .git file) keeps the strict rule: its
+    # removal goes through git, and nested worktrees inside it are not ours.
+    top = path / ".git"
+    worktree = os.path.lexists(top) and _regular(top)
+    base = os.fspath(path)
+    started = time.monotonic()
+    first, size, files, dirs_seen, children = _walk_part(base, base, True, path, worktree, deadline)
+    parts = [first]
+    index = 0
+    while index < len(children) and time.monotonic() - started < SERIAL_FIRST:
+        part, part_size, part_files, part_dirs, _ = _walk_part(
+            base, children[index], False, path, worktree, deadline)
+        parts.append(part)
+        size += part_size
+        files += part_files
+        dirs_seen += part_dirs
+        index += 1
+    rest = children[index:]
+    if rest:
+        with ThreadPoolExecutor(max_workers=min(WALK_WORKERS, len(rest))) as pool:
+            futures = [pool.submit(_walk_part, base, child, False, path, worktree, deadline)
+                       for child in rest]
+            # Joined in directory order, so a failure reports the first
+            # subtree in that order and the digest never depends on timing.
+            for future in futures:
+                part, part_size, part_files, part_dirs, _ = future.result()
+                parts.append(part)
+                size += part_size
+                files += part_files
+                dirs_seen += part_dirs
+    digest = hashlib.sha256()
+    digest.update("".join(parts).encode())
     st = path.stat()
     digest.update(repr((st.st_dev, st.st_ino, st.st_mtime_ns)).encode())
-    return {"fingerprint": digest.hexdigest(), "bytes": size, "files": files}
+    return {"fingerprint": digest.hexdigest(), "bytes": size, "files": files,
+            "dirs": dirs_seen, "seconds": time.monotonic() - started}
 
 
 def _walk_error(error):
@@ -371,12 +428,20 @@ class Cleanup:
                 result.append((path, reason))
         return result
 
-    def _item(self, path, repo, reserved="", deadline=None):
+    def _item(self, path, repo, reserved="", deadline=None, stats=None):
         row = {"path": str(path), "status": "cleanup_pending"}
         try:
             if reserved:
                 raise CleanupError(reserved)
-            row.update(_snapshot(path, deadline))
+            snapshot = _snapshot(path, deadline)
+            # Walk statistics go to the plan's log line, not into the row.
+            dirs, seconds = snapshot.pop("dirs"), snapshot.pop("seconds")
+            if stats is not None:
+                stats["dirs"] += dirs
+                stats["files"] += snapshot["files"]
+                stats["bytes"] += snapshot["bytes"]
+                stats["walk"] += seconds
+            row.update(snapshot)
             if not path.is_dir():
                 raise CleanupError("not a directory")
             git = path / ".git"
@@ -424,10 +489,19 @@ class Cleanup:
 
     def plan(self, session, budget=PLAN_BUDGET):
         repo, scratch, root = self._context(session)
-        deadline = time.monotonic() + budget
+        started = time.monotonic()
+        deadline = started + budget
         token = secrets.token_hex(16)
-        items = [self._item(p, repo, why, deadline)
+        stats = {"dirs": 0, "files": 0, "bytes": 0, "walk": 0.0}
+        items = [self._item(p, repo, why, deadline, stats)
                  for p, why in self._candidates(session, scratch, root, repo)]
+        # One INFO line per plan, so a slow /api/artifact-cleanup request can be
+        # attributed to a session and to what its walk had to read
+        # (claunch-lrt95.15).
+        log.info("cleanup: plan for %s: %d item(s), %d dir(s), %d file(s), %d byte(s), "
+                 "walk %.2fs of %.2fs",
+                 session, len(items), stats["dirs"], stats["files"], stats["bytes"],
+                 stats["walk"], time.monotonic() - started)
         now = time.time()
         plan = {"plan_id": token, "session": session, "created_at": now, "items": items}
         standing = self._schedule_record(session)

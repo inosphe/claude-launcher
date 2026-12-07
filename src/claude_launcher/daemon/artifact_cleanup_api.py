@@ -68,6 +68,10 @@ def install(app):
                 raise CleanupError("a managed session is required")
             if token is not None and (not isinstance(token, str) or not token):
                 raise CleanupError("plan_id must be a nonempty string")
+            # The slow request line names the calling session (claunch-lrt95.15);
+            # the session is capped like the /mcp note's.
+            request["slow_note"] = (f"cleanup={'plan' if token is None else 'apply'} "
+                                    f"session={''.join(session.split())[:64]}")
             if rows is not None:
                 # A row is chosen by its position in the daemon's plan; the
                 # deeper checks (range, duplicates) are ``apply``'s, so a
