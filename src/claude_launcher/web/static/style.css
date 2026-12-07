@@ -9864,6 +9864,9 @@ body.embed #main { width: 100%; }
   box-sizing: border-box; width: 100%; padding: 4px 6px; font-size: 12px;
   color: #c9d1d9; background: #0d1117; border: 1px solid #30363d; border-radius: 4px;
 }
+/* One box per workspace (command_workspaces): a wrapping row, boxes at their own size. */
+.pool-field.pool-names { display: flex; flex-wrap: wrap; gap: 4px 12px; grid-column: 1 / -1; }
+.pool-field.pool-names input { width: auto; }
 .pool-form-foot {
   grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
 }

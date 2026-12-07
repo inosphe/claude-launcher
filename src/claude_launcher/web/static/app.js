@@ -44711,7 +44711,7 @@ function poolNamesField(rec, field, current) {
   const id = rec.worker_id;
   const chosen = new Set(current ? current.split(",") : []);
   const names = [...new Set([...(rec.workspaces || []), ...chosen])].sort();
-  const row = el("div", "pool-field");
+  const row = el("div", "pool-field pool-names");
   row.dataset.poolNames = `${id}|${field}`;
   row.appendChild(el("span", null, `${poolFieldLabel(field)} `));
   if (!names.length) row.appendChild(el("span", "wf-note", tx("pool.config.none")));
