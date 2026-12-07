@@ -513,7 +513,7 @@ def start_run(chart: ir.Chart, *, inputs: Optional[dict] = None, **kwargs: Any) 
 
 async def start_run_async(chart: ir.Chart, *, inputs: Optional[dict] = None,
                           **kwargs: Any) -> dict:
-    """:func:`start_run` on the daemon's background pool: the whole start --
+    """:func:`start_run` on the daemon's start executor: the whole start --
     the chart snapshot, the run state, the save (an SQLite commit and an
     fsynced checkpoint replace) and what the run queues for after the lock --
     runs off the event loop. Same arguments, same result.
@@ -523,12 +523,12 @@ async def start_run_async(chart: ir.Chart, *, inputs: Optional[dict] = None,
     saturated disk (claunch-lrt95.6). The start holds the slot's flock from
     its first read to the save, so a second start or a report on the same
     scope waits for it on its own thread, and a reader without the lock sees
-    only whole files (the run before, or none). The background pool, not the
-    interactive one: a flock wait there holds one worker, and the cflow2
-    clock that takes the same locks already runs on it."""
+    only whole files (the run before, or none). The executor is the start's
+    own (:func:`pools.cflow2_start`): on the background pool a start waited
+    for a worker whenever the clocks' scans held all of them."""
     from . import pools
 
-    return await pools.background(start_run, chart, inputs=inputs, **kwargs)
+    return await pools.on(pools.cflow2_start(), start_run, chart, inputs=inputs, **kwargs)
 
 
 def params_for(chart: ir.Chart, params: Any, context: Optional[str]) -> dict:

@@ -237,3 +237,39 @@ def test_the_spawn_path_writes_the_same_chart_as_the_sync_start(proj):
     runtime.start(chart, cwd=str(proj), scope="w2",
                   caps=runtime.resolve_caps(plan.profile or None))
     assert spawned == RunStore(str(proj), "w2").chart_path.read_text(encoding="utf-8")
+
+
+def test_a_start_does_not_wait_behind_a_full_background_pool(proj):
+    """The clocks' scans share the background pool, and a scan ran up to
+    118 s in one daemon (claunch-lrt95.6). The start has its own executor
+    (``pools.cflow2_start``), so with every background worker in a scan a
+    start still finishes at once."""
+    from claude_launcher.daemon import pools
+
+    chart = layers.load("pick", str(proj))
+    release = threading.Event()
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        pools.install(loop, {"thread_pool_background": 2})
+        started = [threading.Event(), threading.Event()]
+        scans = [
+            asyncio.ensure_future(pools.background(lambda e=e: (e.set(), release.wait(10))))
+            for e in started
+        ]
+        for e in started:
+            assert await loop.run_in_executor(None, e.wait, 5)
+        t0 = time.monotonic()
+        out = await cflow2_web.start_run_async(chart, cwd=str(proj), scope="w1", caps={})
+        took = time.monotonic() - t0
+        release.set()
+        await asyncio.gather(*scans)
+        return out, took
+
+    try:
+        out, took = asyncio.run(main())
+    finally:
+        release.set()
+        pools.shutdown()
+    assert out["status"] == "running"
+    assert took < 0.5, f"the start waited {took:.2f}s behind a full background pool"

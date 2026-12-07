@@ -267,3 +267,19 @@ def test_a_thread_set_changing_while_read_is_retried_then_left_unknown():
     meter._threads = broken
     assert meter.pool_thread_cpu() is None
     assert meter.summary()["pool_thread_cpu_s"] is None
+
+
+def test_the_longest_queue_wait_is_kept_for_the_pool_and_the_window():
+    """The rows sum a target's queue waits; whether one job waited long is
+    the pool's ``max_wait_s`` (claunch-lrt95.6), since the meter was made in
+    the summary and within the window in a window."""
+    meter = executor_meter.ExecutorMeter("p", thread_cpu=lambda tid: None)
+    meter.record("t1", "v", 0.1, 0.1, 2.5, False)
+    meter.record("t2", "v", 0.1, 0.1, 0.25, False)
+    first = meter.take_window()
+    assert first["max_wait_s"] == 2.5
+    meter.record("t1", "v", 0.1, 0.1, 0.5, False)
+    second = meter.take_window()
+    assert second["max_wait_s"] == 0.5
+    assert meter.summary()["max_wait_s"] == 2.5
+    assert "max_wait=0.50s" in executor_meter.window_lines({"p": second})[0]

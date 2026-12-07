@@ -254,10 +254,13 @@ owner는 둘 다 쓸 수 있다.
 상태를 만들고 저장한다(한 트랜잭션, `_start_txn`). 스냅샷(`RunStore.write_chart` — IR
 직렬화와 fsync가 붙은 원자 교체)과 저장(SQLite 커밋과 체크포인트 원자 교체)은 디스크가
 밀리면 초 단위가 된다. 세션 생성 경로(`daemon/onboard`)는 데몬의 이벤트 루프에서 시작을
-부르므로, `daemon/cflow2_web.start_run_async`가 시작 전체를 데몬의 background 풀
-(`daemon/pools.background`)에서 실행한다. 같은 scope의 두 번째 시작·보고는 슬롯 flock에서
-자기 스레드로 기다리고, 락 없이 읽는 쪽은 원자 교체된 파일만 본다(이전 런 또는 런 없음).
-interactive 풀이 아닌 이유는 flock 대기가 요청용 작업자를 붙잡지 않게 하기 위함이다.
+부르므로, `daemon/cflow2_web.start_run_async`가 시작 전체를 시작 전용 실행기
+(`daemon/pools.cflow2_start`, 워커 2개)에서 실행한다. 같은 scope의 두 번째 시작·보고는 슬롯
+flock에서 자기 스레드로 기다리고, 락 없이 읽는 쪽은 원자 교체된 파일만 본다(이전 런 또는
+런 없음). background 풀은 클록의 scan이 함께 쓰므로 워커가 모두 scan에 있으면 시작이 그중
+하나가 끝날 때까지 기다렸다(합성 측정 2.8 s, scan 한 건 최대 118 s). interactive 풀은 같은
+데몬의 17분 창에서 큐 대기 합이 547 s였다. 이 실행기는 `/api/daemon/executor`의
+`cflow2-start` 풀로 계측된다.
 `daemon/api._cflow2_start`는 같은 시작을 `asyncio.to_thread`로 부른다. 그 밖의 호출자(CLI,
 stdio MCP, 데몬의 착지·재기동 클록 스레드)는 동기 `start`를 자기 스레드에서 부른다.
 
