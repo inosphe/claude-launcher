@@ -496,6 +496,70 @@ def test_holder_index_reads_each_slot_once(tmp_path, monkeypatch):
     assert runtime.HolderIndex("nope").holders("lead", [str(tmp_path)]) == []
 
 
+def test_a_new_holder_index_reads_only_the_slots_that_changed(tmp_path, monkeypatch):
+    # A landing probe scans every slot of every live session's directory,
+    # minutes after the last probe; a slot whose file has not changed since
+    # is answered from the summary read last time (claunch-g34h9).
+    _start(tmp_path, TWO, driver="lead")
+    runtime.start(_chart(TWO, COLS), cwd=str(tmp_path), scope="u", caps={},
+                  driver="other", now=T0)
+    base = str(tmp_path.resolve())
+    assert runtime.HolderIndex("landing").holders("other", [str(tmp_path)]) == \
+        [(base, "u@main")]
+    reads = []
+    real = RunStore.load_state
+    monkeypatch.setattr(RunStore, "load_state",
+                        lambda self: reads.append(self.scope) or real(self))
+    again = runtime.HolderIndex("landing")
+    assert again.holders("lead", [str(tmp_path)]) == [(base, "t@main")]
+    assert reads == []
+    runtime.abort("x", cwd=str(tmp_path), scope="u")
+    reads.clear()  # the abort reads the run itself
+    after = runtime.HolderIndex("landing")
+    assert after.holders("other", [str(tmp_path)]) == []
+    assert ("u@main", "other", "aborted") in after.runs(base)
+    assert reads == ["u@main"]
+    # a slot that is gone leaves the kept summaries with the next scan
+    import shutil
+
+    shutil.rmtree(RunStore(str(tmp_path), "u").dir)
+    assert [r[0] for r in runtime.HolderIndex("landing").runs(base)] == ["t@main"]
+    assert set(runtime._SUMMARIES[base]) == {"t@main"}
+
+
+def test_a_wal_commit_before_its_checkpoint_is_read(tmp_path):
+    # In WAL mode a commit goes to ``-wal``; the main file's stat and change
+    # counter stay as they were until a WAL checkpoint, so a signature of the
+    # main file alone would keep answering the old status (claunch-g34h9).
+    import json
+    import sqlite3
+
+    from claude_launcher.cflow2 import checkpoint
+
+    _start(tmp_path, TWO, driver="lead")
+    st = RunStore(str(tmp_path), "t")
+    db = str(st.checkpoint_path)
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    base = str(tmp_path.resolve())
+    assert [r[2] for r in runtime.HolderIndex("landing").runs(base)] == ["running"]
+    writer = sqlite3.connect(db, isolation_level=None)
+    try:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        before = open(db, "rb").read(28)
+        state = json.loads(writer.execute("SELECT state FROM snapshot WHERE id=1").fetchone()[0])
+        state["status"] = "done"
+        text = json.dumps(state)
+        writer.execute("UPDATE snapshot SET state=?, state_sha=?, revision=revision+1 "
+                       "WHERE id=1", (text, checkpoint.digest(text)))
+        # committed to -wal only, the writer still open: no checkpoint yet
+        assert os.path.getsize(db + "-wal") > 0
+        assert open(db, "rb").read(28) == before
+        assert [r[2] for r in runtime.HolderIndex("landing").runs(base)] == ["done"]
+    finally:
+        writer.close()
+
+
 NESTED = """
 nodes:
   a: {prompt: A}
