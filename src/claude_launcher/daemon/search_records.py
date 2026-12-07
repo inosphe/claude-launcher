@@ -14,6 +14,23 @@ from . import paths
 
 change_hooks = []
 
+_mark_lock = threading.Lock()
+_mark_last = 0
+
+
+def next_mark() -> int:
+    """A number no earlier call returned, for a record writer to stamp a
+    session's records with whenever it saves them (claunch-lrt95.8.2).
+
+    The corpus pass keeps the stamps it wrote under and skips a session whose
+    stamps are the same on the next pass. One process-wide counter, so a
+    cache entry that is dropped and read back gets a stamp its earlier life
+    never had, and a lock because the daemon runs free-threaded."""
+    global _mark_last
+    with _mark_lock:
+        _mark_last += 1
+        return _mark_last
+
 
 @contextmanager
 def database():

@@ -3372,7 +3372,6 @@ def _open_delegations(state: Dict[str, Any]) -> Set[str]:
             and rec.get("executor") != ir.EXEC_SUBAGENT}
 
 
-#: Why the clock says a run moved (the protocol line of :func:`moved_block`).
 def _cancelled_child_unended(state: Dict[str, Any]) -> bool:
     """Whether a cancelled session delegation still has a child the clock has
     not ended (:meth:`Cflow2Clock._end_cancelled_children` acts on it)."""
@@ -3402,6 +3401,7 @@ def _slot_files(cwd: str, scope: str) -> Optional[Tuple[Any, ...]]:
     return tuple(out)
 
 
+#: Why the clock says a run moved (the protocol line of :func:`moved_block`).
 WHY_CLOCK = "a wait passed or timed out, or a held choice's window opened"
 WHY_BATCH = ("a batched option's window opened -- the queue it gathers has "
              "records waiting (size reached or interval passed)")

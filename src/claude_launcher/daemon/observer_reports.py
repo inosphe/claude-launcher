@@ -17,6 +17,11 @@ MAX_IMAGE = 5 * 1024 * 1024
 log = logging.getLogger(__name__)
 
 
+def _next_mark():
+    from . import search_records
+    return search_records.next_mark()
+
+
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -25,6 +30,9 @@ class Reports:
     def __init__(self, root, manager):
         self.root, self.manager = root / "observer-reports", manager
         self.cache = {}
+        #: Each session's stamp, taken when its list is read in or saved; every
+        #: change to a list is followed by :meth:`save` (claunch-lrt95.8.2).
+        self.marks = {}
         self.delivering = set()
 
     def path(self, name):
@@ -37,6 +45,7 @@ class Reports:
                 self.cache[name] = rows if isinstance(rows, list) else []
             except (OSError, ValueError):
                 self.cache[name] = []
+            self.marks[name] = _next_mark()
         return self.cache[name]
 
     def preload(self, name):
@@ -52,10 +61,13 @@ class Reports:
             rows = json.loads(self.path(name).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             rows = []
-        self.cache.setdefault(name, rows if isinstance(rows, list) else [])
+        rows = rows if isinstance(rows, list) else []
+        if self.cache.setdefault(name, rows) is rows:
+            self.marks[name] = _next_mark()
 
     def save(self, name):
         from . import search_records
+        self.marks[name] = search_records.next_mark()
         try:
             search_records.remember(name, self.rows(name))
         except (OSError, sqlite3.Error):
