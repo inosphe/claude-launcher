@@ -2574,6 +2574,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         "threads": threads, "call": call, "link": link, "deliver": deliver, "tell": tell,
         "tell_user_message": tell_user_message, "mention_delivery": mention_delivery,
         "session_mentions": session_mentions, "guest_wrote_text": guest_wrote_text,
+        "recipients_line": recipients_line, "with_recipients": with_recipients,
     })
 
     r = app.router

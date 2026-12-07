@@ -217,6 +217,8 @@ def test_remote_guest_invite_mentions_both_ways(home, tmp_path):
             assert res["message"]["author"] == thread_store.GUEST
             assert res["message"]["guest"] == "sb@pcB"
             assert await _wait_for(lambda: "guest-advice" in _screen(sa))
+            # the block names who it was typed into, as a local guest's does
+            assert "recipients: typed into sa (owner, you)" in _screen(sa)
 
             # B4: the owner names the remote guest: typed into sb on pcB
             resp = await client_a.post(f"/api/threads/{tid}/messages",
