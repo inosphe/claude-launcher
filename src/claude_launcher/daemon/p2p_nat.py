@@ -168,10 +168,16 @@ class Profile:
     base: Optional[int] = None
     detail: Dict[str, List[Optional[int]]] = field(default_factory=dict)
     measured_at: float = 0.0
+    #: Set when this is an earlier sequential reading reused because the
+    #: latest probe read ``unknown``/``unreachable``: that probe's kind.
+    stale: str = ""
 
     def as_dict(self) -> dict:
-        return {"kind": self.kind, "public_ip": self.public_ip,
-                "base": self.base, "detail": self.detail}
+        out = {"kind": self.kind, "public_ip": self.public_ip,
+               "base": self.base, "detail": self.detail}
+        if self.stale:
+            out["stale"] = self.stale
+        return out
 
 
 def classify(observed: Dict[str, List[Optional[Tuple[str, int]]]]) -> Profile:
@@ -233,6 +239,7 @@ class NatProfiler:
         self._probe = prober
         self._profile: Optional[Profile] = None
         self._lowest: Optional[int] = None
+        self._last_sequential: Optional[Profile] = None
         self._lock = asyncio.Lock()
         self._attempts: Dict[str, List[float]] = {}
 
@@ -258,6 +265,15 @@ class NatProfiler:
                 if self._lowest is None or prof.base < self._lowest:
                     self._lowest = prof.base
                 prof.base = self._lowest
+                self._last_sequential = prof
+            elif self._last_sequential is not None:
+                # A probe that read no or inconsistent ports says nothing new
+                # about the NAT; the earlier sequential reading still predicts
+                # better than no candidates at all (claunch-0ephi.27.1).
+                last = self._last_sequential
+                prof = Profile("sequential", public_ip=last.public_ip,
+                               base=self._lowest, detail=last.detail,
+                               stale=prof.kind)
             prof.measured_at = time.monotonic()
             self._profile = prof
             log.info("NAT profile: %s", prof.as_dict())

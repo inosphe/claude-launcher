@@ -309,7 +309,10 @@ class Hub:
             await pc.setLocalDescription(answer)  # gathers (aiortc does not trickle)
             profile = await nat if nat is not None else None
             recent = 0
-            browser_ip = _first_srflx_ip(sdp)
+            # The offer's SDP holds the browser's srflx only when it waited
+            # for gathering; a trickled one arrives as p2p_ice, which
+            # note_browser has summarised by now (claunch-0ephi.27.1).
+            browser_ip = _first_srflx_ip(sdp) or _summary_srflx_ip(peer.browser)
             if browser_ip:
                 recent = self.profiler.note_attempt(browser_ip)
             predicted = p2p_nat.predict(profile, self.predict, recent)
@@ -611,20 +614,38 @@ def _nat_text(profile) -> str:
     if profile is None:
         return "unmeasured"
     if profile.kind == "sequential":
-        return f"sequential base {profile.base}"
+        stale = f" (reused: probe read {profile.stale})" if profile.stale else ""
+        return f"sequential base {profile.base}{stale}"
     return str(profile.kind)
+
+
+def _printable(text: str) -> str:
+    """``text`` with every control character (newlines included) replaced by
+    a space, so a browser-sent value cannot start a forged log line."""
+    return "".join(" " if not ch.isprintable() else ch for ch in text)
 
 
 def _bye_text(frame: dict) -> str:
     reason = frame.get("reason")
-    text = reason[:REASON_MAX] if isinstance(reason, str) and reason else "closed"
+    text = (_printable(reason[:REASON_MAX]) if isinstance(reason, str) and reason
+            else "closed")
     phases = frame.get("phases")
     if isinstance(phases, dict):
-        shown = [f"{k} {v}" for k, v in phases.items()
-                 if isinstance(k, str) and isinstance(v, (int, float)) and len(k) <= 16][:8]
+        shown = [f"{_printable(k)} {v}" for k, v in phases.items()
+                 if isinstance(k, str) and isinstance(v, (int, float))
+                 and not isinstance(v, bool) and len(k) <= 16][:8]
         if shown:
             text += " (ms: " + ", ".join(shown) + ")"
     return text
+
+
+def _summary_srflx_ip(summaries: List[str]) -> Optional[str]:
+    """The address of the first ``srflx <ip>:<port>`` in
+    :func:`candidate_summary` output."""
+    for item in summaries:
+        if item.startswith("srflx "):
+            return item[len("srflx "):].rsplit(":", 1)[0]
+    return None
 
 
 def _first_srflx_ip(sdp: str) -> Optional[str]:

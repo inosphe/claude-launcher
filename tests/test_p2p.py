@@ -147,6 +147,42 @@ def test_the_profiler_keeps_the_lowest_base_it_has_read():
     assert asyncio.run(run()) == (10400, 10400)
 
 
+def test_a_failed_probe_reuses_the_last_sequential_reading():
+    """unknown/unreachable left the answer without predicted candidates; the
+    process's earlier sequential reading is reused instead
+    (claunch-0ephi.27.1)."""
+    readings = iter([
+        _obs("9.9.9.9", a=[10400, 10401, 10402]),
+        {},
+    ])
+
+    async def prober(servers):
+        return next(readings)
+
+    async def run():
+        prof = p2p_nat.NatProfiler(["stun:a:3478"], ttl=0.0, prober=prober)
+        await prof.get()
+        return await prof.get()
+
+    got = asyncio.run(run())
+    assert (got.kind, got.public_ip, got.base, got.stale) == (
+        "sequential", "9.9.9.9", 10400, "unreachable")
+    assert len(p2p_nat.predict(got, 4)) == 4
+    assert p2p._nat_text(got) == "sequential base 10400 (reused: probe read unreachable)"
+
+
+def test_a_failed_probe_without_an_earlier_reading_predicts_nothing():
+    async def prober(servers):
+        return {}
+
+    async def run():
+        return await p2p_nat.NatProfiler(["stun:a:3478"], ttl=0.0, prober=prober).get()
+
+    got = asyncio.run(run())
+    assert got.kind == "unreachable" and not got.stale
+    assert p2p_nat.predict(got, 16) == []
+
+
 def test_attempts_towards_one_address_are_counted():
     prof = p2p_nat.NatProfiler([])
     assert prof.note_attempt("5.5.5.5") == 0
@@ -650,6 +686,58 @@ def test_predicted_candidates_ride_the_answer(home, tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+@needs_aiortc
+def test_a_srflx_trickled_before_the_offer_widens_the_next_window(home, tmp_path):
+    """The page sends its offer before gathering ends, so the SDP has no
+    srflx and the address arrives as p2p_ice. That address still counts the
+    attempt: the second offer towards it carries one more predicted port
+    (claunch-0ephi.27.1)."""
+    from aiortc import RTCPeerConnection
+
+    srflx = {"candidate": "candidate:9 1 udp 1686052607 198.51.100.7 61000 typ srflx "
+                          "raddr 192.168.0.5 rport 51234",
+             "sdpMid": "0", "sdpMLineIndex": 0}
+
+    async def fake_probe(servers):
+        return {"stun:a:1": [("203.0.113.9", 20000), ("203.0.113.9", 20001)]}
+
+    async def attempt(ws, pid):
+        pc = RTCPeerConnection()
+        pc.createDataChannel("claunch-control", ordered=True)
+        try:
+            await pc.setLocalDescription(await pc.createOffer())
+            bare = "\r\n".join(line for line in pc.localDescription.sdp.split("\r\n")
+                               if not line.startswith("a=candidate:")
+                               and line != "a=end-of-candidates")
+            # before the offer: held as early ICE, summarised when it lands
+            await ws.send_json({"type": "p2p_ice", "id": pid, "candidate": srflx})
+            await ws.send_json({"type": "p2p_offer", "id": pid, "sdp": bare})
+            answer = await _next(ws, "p2p_answer")
+            assert answer["id"] == pid
+            await ws.send_json({"type": "p2p_bye", "id": pid, "reason": "test done"})
+            return answer
+        finally:
+            await asyncio.wait_for(pc.close(), 5)
+
+    async def run():
+        client, hub = await _serve(tmp_path, predict=3)
+        hub.profiler = p2p_nat.NatProfiler(["stun:a:1"], prober=fake_probe)
+        try:
+            async with client.ws_connect("/api/control/ws", headers=BEARER) as ws:
+                await _next(ws, "init")
+                first = await attempt(ws, "t1")
+                assert await _gone(hub)
+                second = await attempt(ws, "t2")
+                assert await _gone(hub)
+            assert first["predicted"] == 3
+            assert second["predicted"] == 4
+        finally:
+            await hub.stop()
+            await client.close()
+
+    asyncio.run(run())
+
+
 # --------------------------------------------------- attempt records (claunch-0ephi.27)
 # The daemon logged an offer only when answering it raised: an attempt that
 # failed at ICE or that the browser gave up on left no line, so 1.5 days of
@@ -676,6 +764,21 @@ def test_the_bye_text_carries_the_browsers_reason_and_phases():
     assert len(p2p._bye_text({"reason": "x" * 1000})) == p2p.REASON_MAX
     # what is not a number of ms is left out, not echoed into the log
     assert p2p._bye_text({"reason": "r", "phases": {"offer": "evil\nline"}}) == "r"
+
+
+def test_the_bye_text_cannot_start_a_log_line():
+    text = p2p._bye_text({"reason": "gave up\nP2P x: connected in 1 ms",
+                          "phases": {"off\rer": 5, "ok": True}})
+    assert "\n" not in text and "\r" not in text
+    assert text == "gave up P2P x: connected in 1 ms (ms: off er 5)"
+
+
+def test_a_trickled_srflx_names_the_browser_address():
+    """An offer sent before gathering finished has no srflx in its SDP; the
+    trickled one (already summarised) widens the predicted window."""
+    assert p2p._summary_srflx_ip(["host", "srflx 198.51.100.7:61000"]) == "198.51.100.7"
+    assert p2p._summary_srflx_ip(["srflx 2001:db8::1:61000/tcp"]) == "2001:db8::1"
+    assert p2p._summary_srflx_ip(["host", "relay 1.2.3.4:5"]) is None
 
 
 def test_a_measured_nat_is_named_with_its_base():
