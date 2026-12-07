@@ -170,3 +170,50 @@ def test_the_branch_directory_check_is_a_separate_step(tmp_path, monkeypatch):
     api_mod._branch_cache[str(tmp_path)] = ("main", time.monotonic())
     assert api_mod._branch_of(str(tmp_path), checked=True) == "main"
     assert calls == []
+
+
+def test_a_saturated_interactive_pool_does_not_hold_the_branch_reading(
+    tmp_path, monkeypatch
+):
+    """claunch-lrt95.13: the reading has a pool of its own.
+
+    On the loop's default executor this millisecond read queued behind jobs
+    that hold a worker for minutes (a definition sweep, an index swap). Here
+    every interactive worker is held, and the reading must still land.
+    """
+    from claude_launcher.daemon import pools
+
+    _clear_cache()
+    monkeypatch.setattr(
+        api_mod.worktree_mod, "current_branch", lambda p: "free-branch")
+    release = threading.Event()
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        pools.install(loop, {"thread_pool_interactive": 2})
+        started = [threading.Event(), threading.Event()]
+        busy = [
+            loop.run_in_executor(None, lambda e=e: (e.set(), release.wait(10)))
+            for e in started
+        ]
+        for e in started:
+            assert e.wait(5), "the interactive workers never started"
+        try:
+            assert api_mod._branch_of(str(tmp_path)) == ""
+            for _ in range(40):
+                await asyncio.sleep(0.05)
+                if str(tmp_path) not in api_mod._branch_reading:
+                    break
+            # Every interactive worker is still held; the reading landed anyway.
+            assert not any(f.done() for f in busy)
+            assert api_mod._branch_of(str(tmp_path)) == "free-branch"
+        finally:
+            release.set()
+            await asyncio.gather(*busy)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+        pools.shutdown()
+        _clear_cache()

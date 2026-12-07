@@ -123,7 +123,7 @@ def install(loop: asyncio.AbstractEventLoop, cfg: dict) -> dict:
     Returns the sizes in force. Called once from ``_serve``; a second call
     replaces the background pool and leaves the old one to drain.
     """
-    global _background, _sessions_assemble
+    global _background, _sessions_assemble, _branch_read
     n_inter = interactive_size(int(cfg.get("thread_pool_interactive") or 0))
     n_back = background_size(int(cfg.get("thread_pool_background") or 0))
     # Both pools count each job's CPU by what ran and who submitted it
@@ -136,6 +136,11 @@ def install(loop: asyncio.AbstractEventLoop, cfg: dict) -> dict:
     with _sessions_assemble_lock:
         old, _sessions_assemble = (
             _sessions_assemble, executor_meter.make_pool(SESSIONS_ASSEMBLE, 1))
+    if old is not None:
+        old.shutdown(wait=False)
+    with _branch_read_lock:
+        old, _branch_read = (
+            _branch_read, executor_meter.make_pool(BRANCH_READ, BRANCH_READ_WORKERS))
     if old is not None:
         old.shutdown(wait=False)
     return {"interactive": n_inter, "background": n_back}
@@ -165,6 +170,38 @@ def sessions_assemble() -> ThreadPoolExecutor:
             _sessions_assemble = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix=SESSIONS_ASSEMBLE)
         return _sessions_assemble
+
+
+#: The thread name prefix and meter name of :func:`branch_read`.
+BRANCH_READ = "branch-read"
+BRANCH_READ_WORKERS = 2
+
+_branch_read: Optional[ThreadPoolExecutor] = None
+_branch_read_lock = threading.Lock()
+
+
+def branch_read() -> ThreadPoolExecutor:
+    """The two worker threads a session's branch reading runs on (claunch-lrt95.13).
+
+    ``daemon.api._read_branch_later`` reads one ``HEAD`` file per checkout: a
+    job of milliseconds. On the interactive pool it queued behind jobs that
+    hold a worker for minutes (the cflow2 definition sweep, a RAG index swap,
+    a rail read): 718 s of that pool's 906 s queue wait in one 32-minute window
+    were branch readings. A pool of its own keeps the reading behind other
+    branch readings only. :func:`install` makes it a metered pool, so its wait
+    shows in ``/api/daemon/executor`` as ``branch-read``. Without
+    :func:`install` (tests that drive a handler without ``_serve``) it is a
+    plain pool made on first use.
+    """
+    global _branch_read
+    pool = _branch_read
+    if pool is not None:
+        return pool
+    with _branch_read_lock:
+        if _branch_read is None:
+            _branch_read = ThreadPoolExecutor(
+                max_workers=BRANCH_READ_WORKERS, thread_name_prefix=BRANCH_READ)
+        return _branch_read
 
 
 def shutdown() -> None:

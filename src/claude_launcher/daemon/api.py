@@ -8694,7 +8694,10 @@ def _read_branch_later(cwd: str, *, loop: Optional[asyncio.AbstractEventLoop] = 
 
     _branch_reading.add(cwd)
     try:
-        loop.run_in_executor(None, _read).add_done_callback(_landed)
+        # Its own pool, not the loop's default one: there this millisecond
+        # read queued behind jobs that hold a worker for minutes
+        # (claunch-lrt95.13).
+        loop.run_in_executor(pools.branch_read(), _read).add_done_callback(_landed)
     except RuntimeError:
         # The loop this was meant for has closed (a shutting-down daemon):
         # forget the marker so a later ask can try again.

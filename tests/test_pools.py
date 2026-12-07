@@ -144,3 +144,20 @@ def test_tune_gil_shortens_the_switch_interval_only_with_the_gil_on(monkeypatch)
         assert store.DAEMON_DEFAULTS["gil_switch_interval"] == pools_mod.GIL_SWITCH_INTERVAL
     finally:
         sys.setswitchinterval(original)
+
+
+def test_branch_read_is_its_own_metered_pool():
+    from claude_launcher.daemon import executor_meter
+
+    async def main():
+        pools.install(asyncio.get_running_loop(), {})
+        pool = pools.branch_read()
+        name = await asyncio.get_running_loop().run_in_executor(
+            pool, lambda: threading.current_thread().name)
+        return pool, name
+
+    pool, name = asyncio.run(main())
+    assert name.startswith(pools.BRANCH_READ)
+    assert pool._max_workers == pools.BRANCH_READ_WORKERS
+    if executor_meter.enabled_from_env():
+        assert pools.BRANCH_READ in executor_meter.meters()
