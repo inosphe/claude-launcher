@@ -33,10 +33,10 @@ def _steps(plan):
 FILE = """setup:
   timeout: 1800
   steps:
-    - common: npm ci
+    - default: npm ci
     - windows: cmake -B build -G Ninja
       macos: cmake -B build -G Xcode
-      common: cmake -B build
+      default: cmake -B build
     - linux: ./linux-only.sh
 """
 
@@ -94,11 +94,24 @@ def test_a_file_without_setup_falls_through_to_the_lockfile(tmp_path):
     ("setup:\n  steps:\n    - bash: x\n", "unknown key(s) bash"),
     ("setup:\n  steps:\n    - posix: x\n", "unknown key(s) posix"),
     ("setup:\n  steps:\n    - run: x\n", "unknown key(s) run"),
-    ("setup:\n  steps:\n    - common: ''\n", "each command must be text"),
-    ("setup:\n  steps:\n    - common: x\n  timeout: 0\n", "setup.timeout: expected seconds > 0"),
+    ("setup:\n  steps:\n    - default: ''\n", "each command must be text"),
+    ("setup:\n  steps:\n    - default: x\n  timeout: 0\n", "setup.timeout: expected seconds > 0"),
     ("setup: {steps: [", "cannot be read"),
 ])
 def test_a_malformed_file_is_an_error(tmp_path, text, message):
     with pytest.raises(pool_setup.SetupError, match=None) as caught:
         _plan(tmp_path, {".claunch/pool.yaml": text})
     assert message in str(caught.value)
+
+
+def test_this_repositorys_pool_file_prepares_with_uv_sync_on_every_platform():
+    """The claunch checkout declares its setup (user request th-b6f710 m-a656fb17)."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    for os_name, shell in (("linux", ["sh", "-c"]), ("macos", ["sh", "-c"]),
+                           ("windows", ["cmd", "/c"])):
+        plan = pool_setup.read_file(root, os_name, 900.0)
+        assert plan is not None and plan.source == "file"
+        assert [(s.text, s.argv) for s in plan.steps] == [
+            ("uv sync --extra test", [*shell, "uv sync --extra test"])]

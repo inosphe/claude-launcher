@@ -1,0 +1,7 @@
+# How a test worker prepares a checkout of this repository before it runs a
+# lease (claunch-i5bqz.32; format: docs/test-worker-pool.md 11.3a). A worker's
+# own workspace `setup` setting takes precedence over this file.
+setup:
+  timeout: 1800          # seconds, per step
+  steps:
+    - default: uv sync --extra test

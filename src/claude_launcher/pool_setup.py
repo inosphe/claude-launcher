@@ -7,7 +7,7 @@ do that is chosen in this order (user decision setup-protocol 1):
    the operator's place to override what the repository says for this machine;
 2. ``file``: ``.claunch/pool.yaml`` in the checkout (the request's commit),
    whose ``setup`` declares the steps -- each a command per platform with a
-   common fallback -- and a timeout per step;
+   default for the others -- and a timeout per step;
 3. ``auto``: a rule of claunch's from the lockfile the checkout holds
    (``uv.lock``/``pyproject.toml`` -> uv sync, ``package-lock.json`` ->
    ``npm ci``, ``pnpm-lock.yaml`` -> ``pnpm install --frozen-lockfile``).
@@ -19,16 +19,16 @@ The file::
     setup:
       timeout: 1800                         # seconds, per step
       steps:
-        - common: npm ci                    # every platform
+        - default: npm ci                   # every platform
         - windows: cmake -B build -G Ninja  # this platform's command ...
-          common: cmake -B build            # ... else the common one
-        - common: cmake --build build -j
-        - linux: ./linux-only.sh            # no common: skipped elsewhere
+          default: cmake -B build           # ... else the default one
+        - default: cmake --build build -j
+        - linux: ./linux-only.sh            # no default: skipped elsewhere
 
 Every step has the same shape: any of ``windows``, ``linux``, ``macos``
-(each optional) and ``common``, the fallback for a platform the step names no
+(each optional) and ``default``, the fallback for a platform the step names no
 command for. A step's text is run by the platform's shell (``sh -c`` /
-``cmd /c``); a step with neither this platform's command nor ``common`` is
+``cmd /c``); a step with neither this platform's command nor ``default`` is
 skipped and recorded as skipped.
 """
 
@@ -41,8 +41,8 @@ from typing import Callable, List, Optional
 FILE = ".claunch/pool.yaml"
 #: The platforms a step may name, and the fallback for the others.
 PLATFORMS = ("windows", "linux", "macos")
-COMMON = "common"
-STEP_KEYS = (*PLATFORMS, COMMON)
+DEFAULT = "default"
+STEP_KEYS = (*PLATFORMS, DEFAULT)
 SOURCES = ("worker", "file", "auto")
 
 
@@ -74,7 +74,7 @@ def shell_argv(text: str, os_name: str) -> List[str]:
 def _step_text(step: dict, os_name: str) -> Optional[str]:
     if os_name in step:
         return step[os_name]
-    return step.get(COMMON)
+    return step.get(DEFAULT)
 
 
 def read_file(checkout: Path, os_name: str, default_timeout: float) -> Optional[Plan]:
