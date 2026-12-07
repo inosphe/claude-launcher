@@ -171,7 +171,7 @@ new Function(
   + slice("windowVerdictText") + slice("windowVerdictBlock")
   + slice("windowDeferBlock") + slice("windowVerdictButtons") + slice("windowJudge")
   + slice("windowVerdictAction")
-  + slice("windowEntry") + slice("windowSummary") + slice("windowLanesCard")
+  + slice("windowPoolRoute") + slice("windowEntry") + slice("windowSummary") + slice("windowLanesCard")
   + slice("windowUnwindowedSection") + slice("renderWindow") + slice("windowRenderParts") + slice("windowClockTick") + slice("renderWindowInto")
   + slice("windowLimitsSection") + slice("saveWindowLimits")
   + slice("windowSeconds") + slice("windowResultText") + slice("windowHistorySection")

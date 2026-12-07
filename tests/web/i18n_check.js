@@ -149,7 +149,22 @@ assert(app.includes("tx(`settings.deliveryPreset.name.${current}`"),
 const presetNames = [...PRESETS, "custom"].map((n) => `settings.deliveryPreset.name.${n}`);
 for (const key of presetNames) assert(key in CATALOG, `preset name without a catalog entry: ${key}`);
 
-const read = new Set([...literal, ...dynamic.keys(), ...presetNames]);
+// Pool reason phrases (claunch-gwc65): poolReasonText asks for
+// tx(`pool.reason.${item.code}`, ...) with the gate code of an unassignable
+// worker. The codes are the one-line POOL_WORKER_ROW_CODES set. Like the preset
+// names above, the call site falls back to the daemon's own words, so the keys
+// are counted as read and nothing more. Only those codes are credited.
+const reasonDecl = app.match(/^const POOL_WORKER_ROW_CODES = new Set\((\[[^\]\n]*\])\);\r?$/m);
+assert(reasonDecl, "app.js has no one-line POOL_WORKER_ROW_CODES set");
+const REASON_CODES = JSON.parse(reasonDecl[1]);
+assert(REASON_CODES.length >= 1 && REASON_CODES.every((n) => typeof n === "string" && n),
+  `POOL_WORKER_ROW_CODES: ${reasonDecl[1]}`);
+assert(app.includes("tx(`pool.reason.${item.code}`"),
+  "app.js no longer reads pool.reason.${item.code}");
+const reasonKeys = REASON_CODES.map((c) => `pool.reason.${c}`);
+for (const key of reasonKeys) assert(key in CATALOG, `pool reason without a catalog entry: ${key}`);
+
+const read = new Set([...literal, ...dynamic.keys(), ...presetNames, ...reasonKeys]);
 const unread = keys.filter((k) => !read.has(k));
 assert.deepEqual(unread, [], "catalog entries no call site reads");
 
