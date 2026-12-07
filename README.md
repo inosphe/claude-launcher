@@ -6301,6 +6301,11 @@ On the worker machine:
    checkout's `.claunch/pool.yaml` (`setup.steps`, each step any of `windows:`,
    `linux:`, `macos:` and the fallback `default:`), else the lockfile (`uv sync`, `npm ci`,
    `pnpm install --frozen-lockfile`); see `docs/test-worker-pool.md` 11.3a.
+   Files the command writes stay in the worker's checkout: only its output and
+   exit come back. A command whose arguments hold a path of the requesting
+   machine (`bash -c '... > /home/x/o.txt'`, `OUT=/abs`) or an environment
+   variable (`$CLAUNCH_SCRATCH`) is not sent and runs locally
+   (`docs/test-worker-pool.md` 10.1b).
 
 ### A worker takes jobs only after its baseline is ready
 
