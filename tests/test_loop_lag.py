@@ -762,12 +762,14 @@ def test_a_report_carries_the_three_pause_values(caplog):
 def test_a_sampled_stall_reports_sampler_lag_gc_overlap_and_fault_delta():
     import collections
 
+    from claude_launcher.daemon.loop_lag import GcEvent
+
     now = [100.0]
     sampler = StallSampler(threshold=1.0, interval=0.1, sample_interval=0.05,
                            clock=lambda: now[0], poke=lambda: None)
     stats = iter([(10, 500 * 1048576), (14, 520 * 1048576)])
     sampler._proc_stat = lambda: next(stats)
-    sampler.gc_log._events.append((100.5, 102.5, 2, 7))
+    sampler.gc_log._events.append(GcEvent(100.5, 102.5, 2, 7, 0))
     reports = []
     sampler.report = lambda *a, **kw: reports.append((a, kw))
     waits = iter([2.0, 0.05])
@@ -832,3 +834,131 @@ def test_a_pause_that_starts_between_samples_reports_the_sampler_late():
     assert stalled > 6.5
     assert kw["thread_lag"] >= stalled - 0.1
     assert kw["majflt"] == 3 and kw["rss_delta"] == 10 * 1048576
+
+
+# -- per-collection values and lifetime totals (claunch-lrt95.20) ----------- #
+
+
+def test_gc_log_records_counts_freed_gap_and_threshold_of_each_collection():
+    from claude_launcher.daemon.loop_lag import GcLog
+
+    clock = iter([10.0, 17.75, 40.0, 40.5])
+    log = GcLog(clock=lambda: next(clock))
+    counts = iter([(503296, 4, 0), (1, 5, 0), (900, 0, 0), (2, 0, 0)])
+    log._get_count = lambda: next(counts)
+    log._get_threshold = lambda: (2000, 10, 10)
+    log._callback("start", {"generation": 0})
+    log._callback("stop", {"generation": 0, "collected": 12, "uncollectable": 3})
+    log._callback("start", {"generation": 1})
+    log._callback("stop", {"generation": 1, "collected": 4, "uncollectable": 0})
+    first, second = log._events
+    assert first.before == (503296, 4, 0) and first.after == (1, 5, 0)
+    assert (first.collected, first.uncollectable) == (12, 3)
+    assert first.gap is None and first.threshold == (2000, 10, 10)
+    assert round(second.gap, 3) == round(40.0 - 17.75, 3)
+    assert first.describe() == (
+        "gen 0 7.750s, count 503296,4,0 -> 1,5,0, collected 12, "
+        "uncollectable 3, ? since previous, threshold 2000,10,10"
+    )
+    assert "22.2s since previous" in second.describe()
+
+    totals = log.totals()
+    assert totals["collections"] == 2
+    assert totals["seconds"] == 8.25
+    assert totals["by_generation"] == [1, 1, 0]
+    assert (totals["collected"], totals["uncollectable"]) == (16, 3)
+    assert totals["long"] == 1 and totals["long_threshold_s"] == 1.0
+    assert totals["max"]["s"] == 7.75 and totals["max"]["count_before"] == [503296, 4, 0]
+    assert totals["last_long"]["collected"] == 12
+    assert len(totals["threshold"]) == 3
+
+
+def test_long_ones_keeps_only_collections_of_a_second_or_more_whole():
+    from claude_launcher.daemon.loop_lag import GcEvent, GcLog
+
+    log = GcLog()
+    log._events.extend([
+        GcEvent(10.0, 10.4, 0, 1, 0),
+        GcEvent(11.0, 18.0, 0, 2, 0),
+        GcEvent(30.0, 32.0, 2, 3, 0),
+    ])
+    long = log.long_ones(12.0, 20.0)
+    assert [(e.t0, e.t1) for e in long] == [(11.0, 18.0)]  # not cut to the window
+    assert log.overlap(12.0, 20.0)[1] == 1
+
+
+def test_the_pause_line_itemises_each_long_collection_after_the_old_prefix(caplog):
+    import collections
+
+    from claude_launcher.daemon.loop_lag import GcEvent
+
+    sampler = StallSampler(threshold=1.0, interval=0.1)
+    ev = GcEvent(100.0, 107.743, 0, 12, 0, (503296, 4, 0), (1, 5, 0), 41.5,
+                 (2000, 10, 10))
+    with caplog.at_level("WARNING", logger="claunch.daemon.loop_lag"):
+        entry = sampler.report(
+            7.775, 1, collections.Counter({("a.py:1 x",): 1}),
+            gc=(7.743, 1, 0), thread_lag=7.7, gc_long=[ev],
+        )
+    assert (
+        "  pause: gc 7.743s in 1 collection(s), oldest gen 0 "
+        "[gen 0 7.743s, count 503296,4,0 -> 1,5,0, collected 12, "
+        "uncollectable 0, 41.5s since previous, threshold 2000,10,10]; "
+        "sampler thread late 7.700s"
+    ) in caplog.text
+    assert entry["gc_long"] == [{
+        "s": 7.743, "generation": 0, "collected": 12, "uncollectable": 0,
+        "count_before": [503296, 4, 0], "count_after": [1, 5, 0],
+        "since_previous_s": 41.5, "threshold": [2000, 10, 10],
+    }]
+
+
+def test_a_stall_without_long_collections_keeps_the_old_line(caplog):
+    import collections
+
+    sampler = StallSampler(threshold=1.0, interval=0.1)
+    with caplog.at_level("WARNING", logger="claunch.daemon.loop_lag"):
+        entry = sampler.report(2.0, 1, collections.Counter(), gc=(0.3, 2, 0),
+                               gc_long=[])
+    assert "pause: gc 0.300s in 2 collection(s), oldest gen 0\n" in caplog.text + "\n"
+    assert "[" not in caplog.text.split("pause: ", 1)[1].splitlines()[0]
+    assert "gc_long" not in entry
+
+
+def test_a_sampled_stall_passes_its_long_collections_to_the_report():
+    from claude_launcher.daemon.loop_lag import GcEvent
+
+    now = [100.0]
+    sampler = StallSampler(threshold=1.0, interval=0.1, sample_interval=0.05,
+                           clock=lambda: now[0], poke=lambda: None)
+    sampler._proc_stat = lambda: None
+    long_ev = GcEvent(100.2, 101.9, 0, 9, 0)
+    sampler.gc_log._events.extend([GcEvent(100.1, 100.15, 0, 1, 0), long_ev])
+    reports = []
+    sampler.report = lambda *a, **kw: reports.append(kw)
+    waits = iter([2.0, 0.05])
+
+    class Stop:
+        def is_set(self):
+            return False
+
+        def wait(self, t):
+            now[0] += next(waits)
+            if now[0] >= 102.0:
+                sampler._beat = now[0]
+
+    sampler._stop = Stop()
+    sampler._sample_stall(sampler._beat)
+    (kw,) = reports
+    assert kw["gc_long"] == [long_ev]
+    assert kw["gc"][1] == 2
+
+
+def test_gc_totals_are_the_samplers_and_none_without_one():
+    from claude_launcher.daemon.loop_lag import LoopLag
+
+    assert LoopLag(sample_stalls=False).gc_totals() is None
+    lag = LoopLag()
+    totals = lag.gc_totals()
+    assert totals["collections"] == 0 and totals["max"] is None
+    assert len(totals["count_now"]) == 3

@@ -4172,6 +4172,11 @@ async def h_daemon_executor(request: web.Request) -> web.Response:
     ``rail_owed`` is how many ended rows the rail still owes their registry
     comparison, and when that list last filled and drained
     (:func:`cflow2_web.rail_owed_status`, claunch-lrt95.14.1.2).
+
+    ``gc`` is the cyclic collector's lifetime totals since boot -- count,
+    summed and longest time, what it freed, collections of 1 s or more
+    (:meth:`loop_lag.GcLog.totals`, claunch-lrt95.20); null when the stall
+    sampler is off or the app has no loop-lag meter.
     """
     try:
         limit = int(request.query.get("limit", "50"))
@@ -4179,6 +4184,8 @@ async def h_daemon_executor(request: web.Request) -> web.Response:
         return json_response({"error": "limit must be an integer"}, status=400)
     body = await asyncio.to_thread(executor_meter.snapshot, None if limit <= 0 else limit)
     body["rail_owed"] = cflow2_web.rail_owed_status()
+    lag = request.app.get("loop_lag")
+    body["gc"] = None if lag is None else lag.gc_totals()
     return json_response(body)
 
 

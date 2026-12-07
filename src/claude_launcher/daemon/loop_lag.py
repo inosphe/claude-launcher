@@ -47,7 +47,7 @@ import os
 import signal
 import threading
 import time
-from typing import Any, Callable, Deque, List, Optional, Tuple
+from typing import Any, Callable, Deque, List, NamedTuple, Optional, Tuple
 
 #: Seconds between wake-ups. Short enough to catch a stall a person notices
 #: (100 ms), cheap enough to be nothing (ten timer callbacks a second).
@@ -139,40 +139,141 @@ def can_sample() -> Optional[str]:
     return None
 
 
-#: GC collections kept for matching against stalls (claunch-0ephi.24). Each
-#: is (start, end, generation, collected); a stall report sums the ones that
-#: overlap it, so the window only has to outlast one stall.
+#: GC collections kept for matching against stalls (claunch-0ephi.24). A
+#: stall report sums the ones that overlap it, so the window only has to
+#: outlast one stall.
 GC_EVENTS = 256
+#: Seconds at or above which one collection is itemised on the stall report's
+#: ``pause: gc`` line (claunch-lrt95.20): the same threshold as the stall log.
+LONG_GC = 1.0
+
+
+class GcEvent(NamedTuple):
+    """One cyclic collection as :class:`GcLog` saw it.
+
+    ``before``/``after`` are ``gc.get_count()`` at the start and stop
+    callbacks. On the free-threaded build the first item is the number of
+    objects allocated since the last collection and the other two stay
+    near 0, so ``before[0]`` is how much young allocation set the collection
+    off. That build does not collect by generation: a "generation 0"
+    collection traverses every tracked object (claunch-lrt95.20 MEASURE
+    gc-generations), so ``generation`` names what was asked for, not how
+    much was walked.
+    """
+
+    t0: float
+    t1: float
+    generation: int
+    collected: int
+    uncollectable: int
+    before: Tuple[int, ...] = ()
+    after: Tuple[int, ...] = ()
+    #: Seconds from the previous collection's end to this one's start (None
+    #: for the first one seen); with ``seconds`` it gives GC pause per hour.
+    gap: Optional[float] = None
+    #: ``gc.get_threshold()`` when this collection started.
+    threshold: Tuple[int, ...] = ()
+
+    @property
+    def seconds(self) -> float:
+        return self.t1 - self.t0
+
+    def describe(self) -> str:
+        return (
+            "gen %d %.3fs, count %s -> %s, collected %d, uncollectable %d, "
+            "%s since previous, threshold %s" % (
+                self.generation, self.seconds,
+                ",".join(map(str, self.before)) or "?",
+                ",".join(map(str, self.after)) or "?",
+                self.collected, self.uncollectable,
+                "?" if self.gap is None else "%.1fs" % self.gap,
+                ",".join(map(str, self.threshold)) or "?",
+            )
+        )
+
+    def as_dict(self) -> dict:
+        return {
+            "s": round(self.seconds, 3),
+            "generation": self.generation,
+            "collected": self.collected,
+            "uncollectable": self.uncollectable,
+            "count_before": list(self.before),
+            "count_after": list(self.after),
+            "since_previous_s": None if self.gap is None else round(self.gap, 3),
+            "threshold": list(self.threshold),
+        }
 
 
 class GcLog:
     """Times every cyclic GC collection through ``gc.callbacks``.
 
-    The callback only reads the clock and appends a tuple: a stall report
-    must not be paid for by the loop it measures. On a free-threaded build a
-    collection stops every thread, so a long one is a whole-process pause --
-    the shape a stall with one or two stack samples has (claunch-0ephi.24).
+    The callback reads the clock and ``gc.get_count()``, does integer
+    arithmetic and appends to a bounded deque -- nothing that walks the heap:
+    a stall report must not be paid for by the loop it measures. On a
+    free-threaded build a collection stops every thread, so a long one is a
+    whole-process pause -- the shape a stall with one or two stack samples
+    has (claunch-0ephi.24).
+
+    It also keeps lifetime totals (:meth:`totals`) so a collection that fell
+    outside any reported stall is still counted (claunch-lrt95.20).
+    Collections never overlap (the interpreter runs one at a time), so the
+    callback's own state needs no lock.
     """
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
-        self._events: Deque[Tuple[float, float, int, int]] = collections.deque(
-            maxlen=GC_EVENTS
-        )
+        #: The interpreter's counters, read in the callback; tests replace them.
+        self._get_count: Callable[[], Tuple[int, ...]] = gc.get_count
+        self._get_threshold: Callable[[], Tuple[int, ...]] = gc.get_threshold
+        self._events: Deque[GcEvent] = collections.deque(maxlen=GC_EVENTS)
         self._t0: Optional[float] = None
+        self._before: Tuple[int, ...] = ()
+        self._threshold: Tuple[int, ...] = ()
+        self._prev_end: Optional[float] = None
         self._installed = False
+        self._since = time.time()
+        self._n = 0
+        self._seconds = 0.0
+        self._collected = 0
+        self._uncollectable = 0
+        self._by_gen = [0, 0, 0]
+        self._long = 0
+        self._max: Optional[GcEvent] = None
+        self._max_at: Optional[float] = None
+        self._last_long: Optional[GcEvent] = None
+        self._last_long_at: Optional[float] = None
 
     def _callback(self, phase: str, info: dict) -> None:
         if phase == "start":
+            self._before = self._get_count()
+            self._threshold = self._get_threshold()
             self._t0 = self._clock()
             return
+        t1 = self._clock()
         t0, self._t0 = self._t0, None
         if t0 is None:
             return
-        self._events.append((
-            t0, self._clock(),
+        event = GcEvent(
+            t0, t1,
             int(info.get("generation", -1)), int(info.get("collected", 0)),
-        ))
+            int(info.get("uncollectable", 0)), self._before, self._get_count(),
+            None if self._prev_end is None else t0 - self._prev_end,
+            self._threshold,
+        )
+        self._prev_end = t1
+        self._events.append(event)
+        seconds = t1 - t0
+        self._n += 1
+        self._seconds += seconds
+        self._collected += event.collected
+        self._uncollectable += event.uncollectable
+        if 0 <= event.generation < len(self._by_gen):
+            self._by_gen[event.generation] += 1
+        if self._max is None or seconds > self._max.seconds:
+            self._max, self._max_at = event, time.time()
+        if seconds >= LONG_GC:
+            self._long += 1
+            self._last_long, self._last_long_at = event, time.time()
 
     def install(self) -> None:
         if not self._installed:
@@ -185,16 +286,54 @@ class GcLog:
             with contextlib.suppress(ValueError):
                 gc.callbacks.remove(self._callback)
 
+    def _overlapping(self, start: float, end: float):
+        for event in list(self._events):
+            lo, hi = max(event.t0, start), min(event.t1, end)
+            if hi > lo or (event.t0 >= start and event.t1 <= end):
+                yield event, max(0.0, hi - lo)
+
     def overlap(self, start: float, end: float) -> Tuple[float, int, int]:
         """(seconds, collections, oldest generation) of GC inside [start, end]."""
         seconds, count, oldest = 0.0, 0, -1
-        for t0, t1, generation, _ in list(self._events):
-            lo, hi = max(t0, start), min(t1, end)
-            if hi > lo or (t0 >= start and t1 <= end):
-                seconds += max(0.0, hi - lo)
-                count += 1
-                oldest = max(oldest, generation)
+        for event, inside in self._overlapping(start, end):
+            seconds += inside
+            count += 1
+            oldest = max(oldest, event.generation)
         return seconds, count, oldest
+
+    def long_ones(
+        self, start: float, end: float, at_least: float = LONG_GC
+    ) -> List[GcEvent]:
+        """The collections overlapping [start, end] that lasted ``at_least``
+        seconds or more, whole (not cut to the window), oldest first."""
+        return [e for e, _ in self._overlapping(start, end) if e.seconds >= at_least]
+
+    def totals(self) -> dict:
+        """Lifetime counts since :class:`GcLog` was made: collections, their
+        summed and longest time, what they freed, and the interpreter's
+        current ``gc.get_count()``/thresholds. Read from any thread; a
+        collection finishing during the read can leave one value a step
+        ahead of another."""
+        def stamp(at: Optional[float]) -> Optional[str]:
+            return None if at is None else time.strftime(
+                "%Y-%m-%d %H:%M:%S", time.localtime(at))
+
+        return {
+            "since": stamp(self._since),
+            "collections": self._n,
+            "seconds": round(self._seconds, 3),
+            "by_generation": list(self._by_gen),
+            "collected": self._collected,
+            "uncollectable": self._uncollectable,
+            "long_threshold_s": LONG_GC,
+            "long": self._long,
+            "max": None if self._max is None else dict(
+                self._max.as_dict(), at=stamp(self._max_at)),
+            "last_long": None if self._last_long is None else dict(
+                self._last_long.as_dict(), at=stamp(self._last_long_at)),
+            "count_now": list(gc.get_count()),
+            "threshold": list(gc.get_threshold()),
+        }
 
 
 def proc_stat() -> Optional[Tuple[int, int]]:
@@ -385,13 +524,14 @@ class StallSampler:
         if stalled < self.threshold:
             return  # sampled from half the threshold, ended short of it
         gc_s, gc_n, gc_gen = self.gc_log.overlap(beat + self.interval, self._beat)
+        gc_long = self.gc_log.long_ones(beat + self.interval, self._beat)
         faults = rss = None
         if stat0 is not None and stat1 is not None:
             faults, rss = stat1[0] - stat0[0], stat1[1] - stat0[1]
         self.report(
             stalled, samples, counts,
             gc=(gc_s, gc_n, gc_gen), thread_lag=thread_lag,
-            majflt=faults, rss_delta=rss,
+            majflt=faults, rss_delta=rss, gc_long=gc_long,
         )
 
     def report(
@@ -404,6 +544,7 @@ class StallSampler:
         thread_lag: Optional[float] = None,
         majflt: Optional[int] = None,
         rss_delta: Optional[int] = None,
+        gc_long: Optional[List[GcEvent]] = None,
     ) -> dict:
         top = counts.most_common(TOP_STACKS)
         entry = {
@@ -420,6 +561,11 @@ class StallSampler:
             entry["gc_s"] = round(gc[0], 3)
             entry["gc_collections"] = gc[1]
             entry["gc_oldest_gen"] = gc[2]
+        if gc_long:
+            # Each collection of LONG_GC or more, whole: what it was asked
+            # to collect, the young count that set it off and what is left
+            # after, and what it freed (claunch-lrt95.20).
+            entry["gc_long"] = [e.as_dict() for e in gc_long]
         if thread_lag is not None:
             entry["thread_lag_s"] = round(thread_lag, 3)
         if majflt is not None:
@@ -432,8 +578,11 @@ class StallSampler:
         ]
         extra = []
         if gc is not None:
-            extra.append("gc %.3fs in %d collection(s), oldest gen %d"
-                         % (gc[0], gc[1], gc[2]))
+            part = ("gc %.3fs in %d collection(s), oldest gen %d"
+                    % (gc[0], gc[1], gc[2]))
+            if gc_long:
+                part += " [" + "; ".join(e.describe() for e in gc_long) + "]"
+            extra.append(part)
         if thread_lag is not None:
             extra.append("sampler thread late %.3fs" % thread_lag)
         if majflt is not None:
@@ -605,6 +754,11 @@ class LoopLag:
         horizon = now - self.window
         while self._samples and self._samples[0][0] < horizon:
             self._samples.popleft()
+
+    def gc_totals(self) -> Optional[dict]:
+        """:meth:`GcLog.totals` of the stall sampler, or None when the
+        sampler is off (it owns the GC callback)."""
+        return None if self.sampler is None else self.sampler.gc_log.totals()
 
     def snapshot(self) -> dict:
         """``lag_ms``: the last wake-up's delay. ``max_ms``: the worst in the

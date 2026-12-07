@@ -214,6 +214,29 @@ def test_the_endpoint_answers_the_snapshot():
     # The rail's owed rows ride along (claunch-lrt95.14.1.2).
     assert body["rail_owed"]["owed"] == 0
     assert {"filled_at", "drained_at", "peak", "polls", "added"} <= set(body["rail_owed"])
+    # No loop-lag meter on this app: the GC totals read null (claunch-lrt95.20).
+    assert body["gc"] is None
+
+
+def test_the_executor_answer_carries_the_gc_lifetime_totals():
+    """``gc`` is the stall sampler's GcLog totals (claunch-lrt95.20)."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon import api
+    from claude_launcher.daemon.loop_lag import LoopLag
+
+    async def main():
+        app = web.Application()
+        app["loop_lag"] = LoopLag()
+        app.router.add_get("/api/daemon/executor", api.h_daemon_executor)
+        async with TestClient(TestServer(app)) as client:
+            return await (await client.get("/api/daemon/executor")).json()
+
+    gc_body = asyncio.run(main())["gc"]
+    assert gc_body["collections"] == 0 and gc_body["long_threshold_s"] == 1.0
+    assert {"since", "seconds", "by_generation", "collected", "uncollectable",
+            "long", "max", "last_long", "count_now", "threshold"} <= set(gc_body)
 
 
 
