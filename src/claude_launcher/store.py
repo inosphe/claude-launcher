@@ -564,6 +564,12 @@ DAEMON_DEFAULTS = {
     # ("event loop stall stacks", daemon/loop_lag.py StallSampler,
     # claunch-1o4bz). Off with loop_lag_log_s 0. Read when the daemon starts.
     "loop_lag_sample": True,
+    # Seconds above which an HTTP request gets one "slow request" line in
+    # daemon.log: method, path with query key names only, status, start time,
+    # duration and its loop/worker split (daemon/slow_requests.py,
+    # claunch-lrt95.4). Repeats of one route fold into a summary line per
+    # minute. 0 turns it off. Applied live by the Settings card.
+    "slow_request_log_s": 1.0,
     # Whether each periodic pass's cost is recorded (daemon/periodic_stats.py,
     # claunch-egz42): an entry and an exit timestamp per pass, summarized over
     # ten minutes at GET /api/periodic-tasks. On by default; the Settings card

@@ -13,7 +13,6 @@ import asyncio
 import base64
 import binascii
 import bisect
-import concurrent.futures
 import contextlib
 import functools
 import hashlib
@@ -87,6 +86,7 @@ from . import loop_lag as loop_lag_mod
 from . import loop_occupancy as loop_occupancy_mod
 from . import executor_meter
 from . import pools
+from . import slow_requests as slow_requests_mod
 from . import line_sync
 from . import notice as notice_mod
 from . import rag as rag_mod
@@ -976,6 +976,10 @@ def build_app(
     boot_id = secrets.token_hex(8)
     app = web.Application(
         middlewares=[
+            # Outermost, so a request's whole time is measured, refusals
+            # included; writes only requests over daemon.slow_request_log_s
+            # (daemon/slow_requests.py, claunch-lrt95.4).
+            slow_requests_mod.build_middleware(),
             revalidate_middleware,
             error_middleware,
             record_middleware,
@@ -1447,6 +1451,10 @@ def build_app(
     category_api.install(app)
     app.on_startup.append(_start_rag)
     app.on_shutdown.append(_stop_rag)
+    # One daemon.log line per request slower than daemon.slow_request_log_s
+    # (claunch-lrt95.4). The middleware reads the threshold from here, and
+    # PUT /api/slow-request-setting changes it in place: no restart needed.
+    app["slow_requests"] = slow_requests_mod.SlowRequests(_slow_request_threshold())
     # How late the loop runs its callbacks: the part of the page's round
     # trip that is the daemon being busy (claunch-y9ax9).
     try:
@@ -1773,6 +1781,8 @@ def build_app(
     r.add_put("/api/hold-until-setting", h_hold_until_setting_set)
     r.add_get("/api/loop-lag-setting", h_loop_lag_setting_get)
     r.add_put("/api/loop-lag-setting", h_loop_lag_setting_set)
+    r.add_get("/api/slow-request-setting", h_slow_request_setting_get)
+    r.add_put("/api/slow-request-setting", h_slow_request_setting_set)
     r.add_get("/api/background-render-setting", h_background_render_setting_get)
     r.add_put("/api/background-render-setting", h_background_render_setting_set)
     # How long a browser login lasts (daemon/web_login_lifetime_days,
@@ -7712,6 +7722,72 @@ async def h_loop_lag_setting_set(request: web.Request) -> web.Response:
     try:
         store.update(_mutate)
         return json_response(_loop_lag_setting_state(request.app))
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+def _slow_request_threshold() -> float:
+    """``daemon.slow_request_log_s`` as saved; the default when unset or not a number >= 0."""
+    default = float(store.DAEMON_DEFAULTS["slow_request_log_s"])
+    try:
+        value = float(store.daemon_config().get("slow_request_log_s", default))
+    except (TypeError, ValueError, store.StoreError):
+        return default
+    return value if math.isfinite(value) and value >= 0 else default
+
+
+def _slow_request_setting_state(app: web.Application) -> dict:
+    """``daemon.slow_request_log_s`` as saved, its default, and what this daemon uses now."""
+    slow = app.get("slow_requests")
+    return {
+        "log_s": _slow_request_threshold(),
+        "default": float(store.DAEMON_DEFAULTS["slow_request_log_s"]),
+        "running": None if slow is None else float(slow.threshold),
+        "summary_window_s": slow_requests_mod.SUMMARY_WINDOW,
+    }
+
+
+async def h_slow_request_setting_get(request: web.Request) -> web.Response:
+    """``daemon.slow_request_log_s`` (claunch-lrt95.4): the seconds above which a
+    request gets a "slow request" line in daemon.log (0 = off). ``running`` is
+    the threshold the middleware uses now."""
+    try:
+        return json_response(_slow_request_setting_state(request.app))
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_slow_request_setting_set(request: web.Request) -> web.Response:
+    """Set ``{"log_s": number >= 0}``: saved to the config and applied to the
+    running middleware at once (no restart)."""
+    body = await _json_body(request)
+    log_s = body.get("log_s")
+    if (
+        isinstance(log_s, bool)
+        or not isinstance(log_s, (int, float))
+        or not math.isfinite(log_s)
+        or log_s < 0
+    ):
+        return json_error(400, "'log_s' must be a number of seconds >= 0")
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get("daemon")
+        if not isinstance(block, dict):
+            block = {}
+            doc["daemon"] = block
+        block["slow_request_log_s"] = float(log_s)
+
+    try:
+        store.update(_mutate)
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+    slow = request.app.get("slow_requests")
+    if slow is not None:
+        slow.threshold = float(log_s)
+        if not slow.enabled:
+            slow.flush_all()
+    try:
+        return json_response(_slow_request_setting_state(request.app))
     except store.StoreError as exc:
         return json_error(500, str(exc))
 
@@ -16238,12 +16314,6 @@ def _preset_info(session, derived) -> Tuple[dict, str]:
     return info, branch_dir
 
 
-#: The one worker thread the session list's assembly runs on (claunch-0ephi.10).
-#: Not the default executor: this route is the daemon's hottest read, and a
-#: thread of its own keeps its hops in order and out of the pool every other
-#: request shares.
-_SESSIONS_BUILD = concurrent.futures.ThreadPoolExecutor(
-    max_workers=1, thread_name_prefix="sessions-assemble")
 
 #: What each ``?state=`` word means as partitions of
 #: :func:`~.session.session_category` (claunch-tyuio). Reading the words as
@@ -16667,7 +16737,7 @@ async def _sessions_list(request: web.Request) -> web.Response:
 
     winddowns = request.app["beads"].winddowns
     handoffs = request.app["handoff"].pending
-    # Everything below runs on ONE worker thread (_SESSIONS_BUILD): the
+    # Everything below runs on ONE worker thread (pools.sessions_assemble()): the
     # per-row reads already ran in a worker, but the profile facts, the
     # branch/provider decoration, the restore-queue marks and the rail encode
     # were still on the event loop -- the loop-side tail of this route that
@@ -17164,13 +17234,13 @@ async def _sessions_list(request: web.Request) -> web.Response:
 
     if prebuild:
         # Already off the daemon's loop: this call is the precompute builder
-        # thread. Running the assembly in place keeps _SESSIONS_BUILD free for
+        # thread. Running the assembly in place keeps pools.sessions_assemble() free for
         # the request path, so a 255 s cold prebuild cannot queue a page's
         # read behind it.
         text, rail_rows, need_storage, retry = assemble()
     else:
         text, rail_rows, need_storage, retry = await asyncio.get_running_loop().run_in_executor(
-            _SESSIONS_BUILD, assemble)
+            pools.sessions_assemble(), assemble)
     if need_storage and not prebuild:
         # Names whose measurement the poll queued (daemon/storage.py, one walk
         # at a time). A background prebuild skips this: its loop is not the

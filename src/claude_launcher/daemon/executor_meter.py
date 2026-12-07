@@ -27,8 +27,14 @@ name lookup and one lock.
 ``pool_thread_cpu_s`` is the CPU of the pool's own threads read from
 ``/proc/self/task/<tid>/stat``; ``coverage`` divides the attributed seconds by
 it. It is a share of *these pools' threads*, not of the process -- other
-threads (``sessions-assemble``, the shared-reads ``builder``, the MCP pools,
-the screen renderer) are outside both numbers.
+threads (the shared-reads ``builder``, the MCP pools, the screen renderer) are
+outside both numbers. ``sessions-assemble`` (the session list's one-thread
+pool, :func:`daemon.pools.sessions_assemble`) is a metered pool of its own.
+
+Per request: a job submitted while :data:`REQUEST_WORK` holds a
+:class:`RequestWork` (the slow-request middleware sets one per HTTP request,
+daemon/slow_requests.py) adds its run and queue-wait seconds to it, so a slow
+request's log line can say how much of it was spent in a pool.
 
 Turn it off with ``CLAUNCH_EXECUTOR_METER=0``: the pools are then plain
 ``ThreadPoolExecutor`` and nothing is counted.
@@ -52,6 +58,12 @@ _OFF_VALUES = {"0", "off", "false", "no"}
 #: frame is three or four up (``submit`` <- ``run_in_executor`` <-
 #: ``to_thread`` <- handler); eight leaves room for a wrapper or two.
 VIA_DEPTH = 8
+
+#: The HTTP request's :class:`RequestWork` while its handler runs, else None.
+#: Read on the submitting thread in :meth:`MeteredThreadPoolExecutor.submit`,
+#: so ``run_in_executor`` (which copies no context) is counted too.
+REQUEST_WORK: "contextvars.ContextVar[Optional[RequestWork]]" = contextvars.ContextVar(
+    "claunch_request_work", default=None)
 
 #: Rows a log window lists per pool.
 LOG_ROWS = 10
@@ -160,6 +172,31 @@ def target_name(fn: Callable, args: Tuple = ()) -> str:
     return name
 
 
+class RequestWork:
+    """Pool seconds one HTTP request caused: run, queue wait, job count.
+
+    Jobs of one request can finish on several workers at once, hence the lock.
+    """
+
+    __slots__ = ("_lock", "run_s", "queue_s", "jobs")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.run_s = 0.0
+        self.queue_s = 0.0
+        self.jobs = 0
+
+    def add(self, run_s: float, queue_s: float) -> None:
+        with self._lock:
+            self.run_s += run_s
+            self.queue_s += queue_s
+            self.jobs += 1
+
+    def totals(self) -> Tuple[float, float, int]:
+        with self._lock:
+            return self.run_s, self.queue_s, self.jobs
+
+
 class _Row:
     __slots__ = ("calls", "errors", "cpu", "wall", "wait", "max_wall")
 
@@ -221,8 +258,9 @@ class ExecutorMeter:
             if wall > row.max_wall:
                 row.max_wall = wall
 
-    def run(self, fn: Callable, args: Tuple, kwargs: dict, via: str, queued: float):
-        """Run one job on the worker thread and record it."""
+    def run(self, fn: Callable, args: Tuple, kwargs: dict, via: str, queued: float,
+            work: Optional[RequestWork] = None):
+        """Run one job on the worker thread and record it (and on ``work``, if given)."""
         w0 = time.perf_counter()
         me = threading.get_ident()
         with self._lock:
@@ -239,6 +277,8 @@ class ExecutorMeter:
             with self._lock:
                 self._in_flight.pop(me, None)
             self.record(target_name(fn, args), via, cpu, w1 - w0, w0 - queued, error)
+            if work is not None:
+                work.add(w1 - w0, w0 - queued)
 
     # -- reading --------------------------------------------------------
     def pool_thread_cpu(self) -> Optional[float]:
@@ -353,7 +393,8 @@ class MeteredThreadPoolExecutor(ThreadPoolExecutor):
     def submit(self, fn, /, *args, **kwargs):
         via = caller_site()
         queued = time.perf_counter()
-        return super().submit(self.meter.run, fn, args, kwargs, via, queued)
+        return super().submit(self.meter.run, fn, args, kwargs, via, queued,
+                              REQUEST_WORK.get())
 
 
 #: The meters of the pools in force, by pool name. ``pools.install`` fills it.
