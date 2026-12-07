@@ -471,3 +471,50 @@ def test_a_slow_shadows_encode_does_not_hold_the_loop(monkeypatch):
     lag, status = _lag_of_get(app, "/api/shadows")
     assert status == 200
     assert lag < LAG_LIMIT, f"loop lag {lag:.3f}s during a {SLOW}s shadows encode"
+
+
+def test_a_loop_add_and_close_wait_for_the_doc_lock_off_the_loop(home):
+    """The cflow-watch store thread holds a session's doc lock through a slow
+    watch save; the loop ledger's HTTP add/close wait for that lock, so they
+    must not wait on the loop (claunch-lrt95.6.1 review)."""
+    import threading
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon import api, loops
+
+    app = web.Application()
+    app["manager"] = SimpleNamespace(get=lambda name: object())
+    app.router.add_post("/s/{name}/loops", api.h_session_loop_add)
+    app.router.add_post("/s/{name}/loops/{loop}/close", api.h_session_loop_close)
+
+    def hold(held):
+        with loops._doc_lock("s"):
+            held.set()
+            time.sleep(SLOW)
+
+    async def go():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            async def call(method, path, body):
+                held = threading.Event()
+                threading.Thread(target=hold, args=(held,), daemon=True).start()
+                await asyncio.to_thread(held.wait, 5)
+                resp = await client.request(method, path, json=body)
+                return resp.status, await resp.json()
+
+            add_lag, (add_status, added) = await _max_lag(
+                call("POST", "/s/s/loops", {"what": "wait for ci"}))
+            loop_id = added["loop"]["id"]
+            close_lag, (close_status, _) = await _max_lag(
+                call("POST", f"/s/s/loops/{loop_id}/close", {}))
+            return add_lag, add_status, close_lag, close_status
+        finally:
+            await client.close()
+
+    add_lag, add_status, close_lag, close_status = asyncio.run(go())
+    assert add_status == 200 and close_status == 200
+    assert add_lag < LAG_LIMIT, f"loop lag {add_lag:.3f}s while add waited on the doc lock"
+    assert close_lag < LAG_LIMIT, f"loop lag {close_lag:.3f}s while close waited on the doc lock"
