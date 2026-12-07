@@ -160,10 +160,8 @@ def test_a_preset_without_derived_keys_reads_no_checkout(home, monkeypatch):
 
 @pytest.mark.parametrize("task,line", [
     (None, ""), ("", ""), ("  \n\n  one\ntwo", "one"), ("z" * 250, "z" * 200)])
-def test_task_line_is_the_timelines_first_line(task, line):
-    from claude_launcher.timeline.collect import first_line
-
-    assert session_listing.task_line(task) == line == first_line(task, 200)
+def test_task_line_is_the_tasks_first_line(task, line):
+    assert session_listing.task_line(task) == line
 
 
 # --------------------------------------------------------------------------- #

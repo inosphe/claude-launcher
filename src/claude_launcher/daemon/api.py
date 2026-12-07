@@ -75,7 +75,6 @@ from . import beads_views
 from . import board_dump
 from . import bd_serve
 from . import p2p
-from . import ledger_push
 from . import thread_push
 from . import opening_contexts, opening_images
 from . import uploads
@@ -1235,7 +1234,7 @@ def build_app(
     async def _uninstall_gates(_app: web.Application) -> None:
         if gate_registry.active() is gates:
             gate_registry.install(None)
-            gate_registry.on_change(None)  # the timeline service it kicked is gone
+            gate_registry.on_change(None)
 
     app.on_cleanup.append(_uninstall_gates)
     # The Settings ▸ Beads read models compute in their own tasks
@@ -1382,20 +1381,10 @@ def build_app(
     # After qa_api: the clock reads app["qa"] for the agent's own writes.
     from . import qa_nudge
     qa_nudge.install(app)
-    # Context summaries (daemon/ctxsum.py, claunch-5cijd.1): each session's
-    # conversation summarized as it grows, into its own ledger. Off by
-    # default (daemon.ctxsum); the routes answer either way.
-    from . import ctxsum
-    ctxsum.install(app)
-    # Reference graph (daemon/refgraph*.py, claunch-5cijd.15): which record
-    # points at which, read from the stores and from the segment summaries.
-    from . import refgraph_api
-    _refgraph = refgraph_api.install(app)
-    app["ctxsum"].refgraph = _refgraph.record_model
-    # The attention event log (daemon/attention_log.py, claunch-5cijd.11):
-    # where the person looked, appended in order, beside the ctxsum ledger.
-    from . import attention_log
-    attention_log.install(app)
+    # The work board (daemon/workboard.py, claunch-29dda): every task tree
+    # and what it waits on, read on demand from the records below.
+    from . import workboard
+    workboard.install(app)
     # Session threads (daemon/threads_api.py, claunch-doj98): sub-topic
     # conversations beside the terminal, typed into the session by id.
     from . import threads_api
@@ -2450,17 +2439,6 @@ def build_app(
     # the only reading of these that does not start from a session or an
     # issue the reader already has in hand.
     r.add_get("/api/reports", h_reports_index)
-    # The decision timeline (claunch-al7b9.3): its page at /timeline/, its
-    # reads and allow-listed writes under /api/timeline/*. Its collectors
-    # read this daemon over loopback and run only while the page is open.
-    from ..timeline import service as timeline_service
-    timeline_svc = timeline_service.install(app, token)
-    # A gate opening or closing is the one change the collector cannot hear
-    # about from a command: at the 30 s interval it would otherwise reach the
-    # ledger up to a whole interval late (claunch-0ephi.11). The registry
-    # calls this from whichever thread ran the sync; ``kick`` hands the event
-    # to the loop when it runs on another one.
-    gate_registry.on_change(lambda _opened, _closed: timeline_svc.kick())
     r.add_get("/", h_index)
     if _STATIC_DIR.is_dir():
         r.add_static("/static", _STATIC_DIR)
@@ -2999,9 +2977,6 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
 
     Frames, server to client, unasked:
 
-    - ``{"type":"ledger","seq":N,"parts":[...]}``: the context ledger
-      changed (:mod:`.ledger_push`, claunch-5cijd.19); the attention path
-      panel re-reads those parts.
     - ``{"type":"thread","id":...,"seq":N}``: a message was stored in that
       thread (:mod:`.thread_push`, claunch-b3038); the threads pane reads it
       now instead of at its next poll. Id and seq only, and only for the
@@ -3019,11 +2994,6 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
     conns = connections.install(request.app)
     record = conns.opened("control", "(control)", request, ws=ws)
     carrier = channel.Carrier(ws, request.app, request)
-    # the context ledger's change frames (claunch-5cijd.19, ledger_push)
-    pusher = ledger_push.current()
-    if pusher is None or pusher.loop is not asyncio.get_running_loop():
-        pusher = ledger_push.install()
-    pusher.register(carrier)
     # a thread's new seq (claunch-b3038, thread_push): only the threads this
     # socket may see -- every one for the person, a declared session's own
     threads_pusher = thread_push.current()
@@ -3096,10 +3066,6 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
             "started_at": request.app["started_wall"],
             "assets": request.app.get("assets", ""),
             "boot": boot_status(request.app),
-            # this daemon sends "ledger" frames (ledger_push,
-            # claunch-5cijd.19): a page that reads this keeps polling the
-            # attention path only against a daemon that does not
-            "ledger": True,
         }
         if hub is not None and p2p.available():
             init["p2p"] = hub.browser_info()
@@ -3180,7 +3146,6 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
             task.cancel()
         if hub is not None:
             await hub.socket_gone(owner)
-        pusher.unregister(carrier)
         threads_pusher.unregister(carrier)
         await carrier.shutdown(ws.exception())
         request.app["websockets"].discard(ws)

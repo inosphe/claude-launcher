@@ -341,7 +341,7 @@ CLAUDE.md는 이 파일에서 `tools/sync_claude_md.py`가 생성하는 사본�
   `critical`로 두고, `when_changed`로 그 적용을 게이트 코드(`tools/changed_tests.py`,
   `tools/merge_ready.py`, `src/claude_launcher/test_tree.py` 등)와 그 테스트 모듈을
   바꾼 실행으로 한정한다(claunch-hnv43). 다른 실행에서 이 모듈들은 `normal`로 표본을
-  뽑고 예산 선택에 들어간다. 노드 `timeline`은 조건 없이 `critical`이다.
+  뽑고 예산 선택에 들어간다.
 - 마커 목록과 `-m` 표현식의 정본: `src/claude_launcher/test_tiers.py`.
 - 표적 영수증의 `changed_paths`·`selection_rules`·`module_seconds`(claunch-va4j5)의
   뜻은 팩에 있다. 이 저장소의 크기 실측(최근 master 머지 중 선택 300–531모듈인 12건):

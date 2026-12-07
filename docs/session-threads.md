@@ -119,9 +119,8 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
   `thread_list`의 `agent_unread`는 그 뒤의 사용자·게스트 메시지 수다.
 - 사용자의 읽음 위치(`user_read`)는 데몬이 기록한다(th-e526d4). 대시보드의 thread 패널(`threads-pane.js`)과
   thread 기록 화면(`threads-history.js`)이 `GET /api/threads/{id}?mark_read=1`로 읽을 때 그 요청의 마지막 seq로
-  움직이고, 그 요청이 타임라인 수집기를 깨워 다음 주기를 기다리지 않는다. 타임라인은 그 위치에 닿은 thread 보고
-  결정을 「사용자가 thread를 읽음」으로 닫는다(`docs/timeline.md`). `mark_read` 없는 읽기 — 에이전트의 문맥 조회,
-  타임라인의 thread 페이지, 재전송 — 는 읽음이 아니고, 에이전트가 `mark_read=1`을 붙이면 403이다.
+  움직인다. `mark_read` 없는 읽기 — 에이전트의 문맥 조회, 재전송 — 는 읽음이 아니고, 에이전트가 `mark_read=1`을
+  붙이면 403이다.
 - 사용자가 아직 읽지 않은 것(`user_unread`, claunch-8aw16.6)은 그 저장된 `user_read`를 기준으로 센다:
   `messages` 가운데 `seq > user_read`이고 작성자가 `user`가 아닌 행의 수다. 저장된 값과의 비교뿐이라
   화면을 그릴 때 다시 계산하지 않고, 시각·렌더 순서는 보지 않는다. 그래서 두 브라우저가 같은 수를 본다.
@@ -765,8 +764,8 @@ feed 모드의 한 페이지는 스레드 20개를 싣는다. 각 카드가 스�
 
 ### MCP 응답 크기 (claunch-2ybw3.5)
 
-데몬의 쓰레드 뷰(`threads/store.py` `_view()`)는 매 응답에 `user_reads` 전체와 마지막 메시지 본문을 싣는다. 웹 패널과
-타임라인(`timeline/collect.py`)이 그 값을 쓰므로 데몬 응답은 그대로 두고, MCP 층(`threads_mcp.py`)이 에이전트에게 주는
+데몬의 쓰레드 뷰(`threads/store.py` `_view()`)는 매 응답에 `user_reads` 전체와 마지막 메시지 본문을 싣는다. 웹 패널이
+그 값을 쓰므로 데몬 응답은 그대로 두고, MCP 층(`threads_mcp.py`)이 에이전트에게 주는
 응답만 줄인다. 모든 쓰레드 도구는 `full: true`를 받으면 줄이기 전의 데몬 응답을 그대로 돌려준다.
 
 | 도구 | 기본 응답 |

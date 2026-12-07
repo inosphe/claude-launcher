@@ -6,10 +6,10 @@ threshold. This module keeps that second answer, in-process: two timestamps
 per pass -- entry and exit, nothing else -- and a window summary of count,
 total, p50 and p99.
 
-Recorded tasks are the four the issue names:
+Recorded tasks (the issue named four; ``ctxsum.tick`` left with the context
+summaries, claunch-29dda):
 
 - ``cflow_watch.tick`` (the watch board's delivery pass),
-- ``ctxsum.tick`` (the context-summary pass),
 - ``sysperf.tick`` (folding one machine reading into the sample),
 - ``screen._render`` (one pyte slice; on a free-threaded build this runs on
   the ``screen-render`` worker, on a GIL build on the loop itself --
@@ -55,11 +55,10 @@ from typing import Callable, Deque, Dict, List, Optional, Tuple
 #: Task names the recorder knows. Adding one here is what makes it appear in
 #: the summary even before its first pass.
 CFLOW_WATCH_TICK = "cflow_watch.tick"
-CTXSUM_TICK = "ctxsum.tick"
 SYSPERF_TICK = "sysperf.tick"
 SCREEN_RENDER = "screen._render"
 
-TASKS = (CFLOW_WATCH_TICK, CTXSUM_TICK, SYSPERF_TICK, SCREEN_RENDER)
+TASKS = (CFLOW_WATCH_TICK, SYSPERF_TICK, SCREEN_RENDER)
 
 #: The window the summary reports, in seconds. Ten minutes: long enough for a
 #: 30 s cycle to have twenty passes, short enough that a change made now is

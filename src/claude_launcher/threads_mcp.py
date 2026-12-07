@@ -79,8 +79,7 @@ messages behind carries ``next``, the id to page from. Every tool
 takes ``full: true`` for the daemon's whole answer. The four counts and
 whether an answer is brief by default are daemon settings read on every call
 (:data:`SETTINGS`, claunch-2ybw3.16); the constants are their defaults. The daemon's own routes
-are unchanged: the threads pane and the timeline (``timeline/collect.py``
-reads ``user_reads``) read them directly.
+are unchanged: the threads pane reads them directly.
 """
 
 from __future__ import annotations

@@ -329,69 +329,6 @@ def test_the_index_forgets_old_removals_and_then_answers_whole(monkeypatch):
     assert idx.removed_after(idx.rev - 2) == ["b", "c"]
 
 
-def test_the_timeline_reads_the_index_by_since_and_only_changed_rosters(
-    home, tmp_path, monkeypatch
-):
-    """The timeline's ``meshes`` collector, against the real routes: its
-    first run reads every roster; a run with nothing changed reads the index
-    only; a run after one mesh moved reads that mesh's roster only."""
-    from claude_launcher.timeline import collect
-    from claude_launcher.timeline.ledger import Ledger
-
-    asked = []
-
-    class Stub:
-        def __init__(self, client):
-            self.client = client
-
-        async def get(self, path, **params):
-            params = {k: v for k, v in params.items() if v is not None}
-            asked.append((path, params))
-            if path == "/api/projects":
-                return {"projects": []}
-            resp = await self.client.get(path, params=params, headers=BEARER)
-            assert resp.status == 200, await resp.text()
-            return await resp.json()
-
-    async def scenario(mm, client):
-        mm.create("a")
-        mm.create("b")
-        mm.get("a").members["x"] = Member("x", "x", machine="far", role="leader")
-        led = Ledger(tmp_path / "ledger.sqlite3")
-        col = collect.Collector(Stub(client), led)
-
-        def rosters():
-            return [p for p, _ in asked if p.endswith("/members")]
-
-        await col.meshes()
-        assert sorted(rosters()) == ["/api/mesh/a/members", "/api/mesh/b/members"]
-        assert asked[0] == ("/api/mesh", {})
-        refs = {m["name"]: m for m in led.ref("meshes", [])}
-        assert [x["session"] for x in refs["a"]["members"]] == ["x"]  # remote: current
-
-        asked.clear()
-        await col.meshes()
-        assert asked[0][0] == "/api/mesh" and "since" in asked[0][1]
-        assert rosters() == []
-        assert {m["name"] for m in led.ref("meshes", [])} == {"a", "b"}
-
-        asked.clear()
-        mm.get("b").members["y"] = Member("y", "y", machine="far", role="worker")
-        await col.meshes()
-        assert rosters() == ["/api/mesh/b/members"]
-        refs = {m["name"]: m for m in led.ref("meshes", [])}
-        assert [x["session"] for x in refs["b"]["members"]] == ["y"]
-        assert [x["session"] for x in refs["a"]["members"]] == ["x"]
-
-        asked.clear()
-        mm.delete("a")
-        await col.meshes()
-        assert rosters() == []
-        assert {m["name"] for m in led.ref("meshes", [])} == {"b"}
-
-    _serve_run(tmp_path, scenario)
-
-
 def test_the_wizard_finds_a_parents_mesh_from_its_spawn_report():
     """``mesh_of`` reads the daemon's ``parent_meshes`` for the session
     instead of scanning every roster, which the index no longer carries;

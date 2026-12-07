@@ -403,8 +403,8 @@ def llm_config(doc: Optional[dict] = None, *, preset: Optional[str] = None) -> d
     """The effective ``llm`` settings (missing keys filled with defaults).
 
     ``preset`` names a saved preset to resolve instead of the block's active
-    one: a feature that borrows this backend (``daemon/ctxsum.py``,
-    ``ctxsum_llm_preset``) may point at its own. An id that names no saved
+    one: a feature that borrows this backend may point at
+    its own. An id that names no saved
     preset falls back to the block's active choice, the way a stale
     ``llm.preset`` does; the returned ``preset`` then says which one served.
 
@@ -1003,8 +1003,7 @@ class LlmAnswer(NamedTuple):
     finish_reason: Optional[str]
     completion_tokens: Optional[int]
     #: The endpoint's ``usage`` object as it came, ``None`` when it sent none.
-    #: A caller that budgets its own spend reads the input side from it
-    #: (``daemon/ctxsum.py``, claunch-5cijd.4).
+    #: A caller that budgets its own spend reads the input side from it.
     usage: Optional[dict] = None
 
 
@@ -1065,14 +1064,14 @@ async def call_llm(cfg: dict, prompt: str, *, timeout: float = LLM_TIMEOUT,
 
     ``system``, when given, goes out as a ``system`` message ahead of the
     prompt. A caller whose instructions are the same on every call
-    (``daemon/ctxsum.py``) passes them here so the request begins with the
+    passes them here so the request begins with the
     same bytes each time, which is what a provider's prompt cache matches on
     (claunch-5cijd.8). Without it the request is the single user message it
     always was.
 
     ``feature`` is the usage-ledger feature the call is metered under
     (:data:`llm_usage.FEATURES`): another module that borrows this backend
-    (``daemon/ctxsum.py``) passes its own so its spend is not counted as
+    passes its own so its spend is not counted as
     briefing spend.
 
     Any transport or shape failure becomes :class:`BriefingError`; the message

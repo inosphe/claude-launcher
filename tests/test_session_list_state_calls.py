@@ -37,7 +37,6 @@ _WRITE = re.compile(r"\.post\(|\.delete\(|method\s*:\s*[\"'](?:POST|DELETE)[\"']
 
 #: caller (repo-relative) -> the state it names, and why that one.
 EXPECTED = {
-    "timeline/collect.py": ("all", "every session: the horizon picks, not a list filter"),
     "web/static/megathread-page.js": ("all", "the fleet picker draws archived rows too"),
     "cli_sessions.py": ("active", "_cmd_attach reads the running sessions"),
     "cli_worktree.py": ("all", "an archived record's checkout can still be on disk"),

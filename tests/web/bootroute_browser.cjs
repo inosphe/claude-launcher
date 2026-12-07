@@ -25,16 +25,14 @@
         open, and the tail then drew the page a second time
         (claunch-u2xut.1).
 
-     5. a reader who arrives at #/context or #/timeline with no hashchange
-        gets the page while boot() is still reading the dashboard: those
-        pages are iframes with their own reads, and on a registry of 4,459
-        records the tail they used to wait for came 26 s and more after
-        /api/daemon answered (claunch-5cijd.7.1). The tail then routes
-        nothing a second time, and a page that renders against the rail's
-        caches (#/sysperf here) still waits for the tail. Since
-        claunch-5cijd.19 #/context frames nothing: it opens the attention
-        path panel at once and the address goes to Home, which the tail
-        routes after the rail's reads.
+     5. a reader who arrives at #/work with no hashchange gets the page
+        while boot() is still reading the dashboard: the work board has its
+        own read (GET /api/workboard), and on a registry of 4,459 records the
+        tail a page used to wait for came 26 s and more after /api/daemon
+        answered (claunch-5cijd.7.1). The tail then routes nothing a second
+        time, and a page that renders against the rail's caches (#/sysperf
+        here) still waits for the tail. (#/work replaced #/timeline and
+        #/context, the two pages this case measured before, claunch-29dda.)
 
    The fixture holds /api/daemon, which is the answer boot() waits on, so the
    page is inside its boot window until the test releases it. It can also hold
@@ -124,6 +122,18 @@ const latest = { ...history[history.length - 1], cpu_pct: 93.4 };
 // open(); the badge's poll asks for the latest sample alone (`""`) and is not
 // counted.
 let reads = [];
+// Every /api/workboard read (case 5).
+let boardReads = 0;
+const BOARD = { generated_at: now, project: null, projects: ["p"], sources: {},
+  counts: { needs: 0, parked: 0, active_trees: 1, resting_trees: 0, live_sessions: 1,
+            busy_sessions: 0, dropped_decisions: 0 },
+  needs: [], parked: [], resting: [],
+  trees: [{ root: "s1", project: "p", issue: null, task_line: "fixture task", active: true,
+            sessions: 1, live: 1, busy: 0, ended: 0, needs: 0, parked: 0,
+            oldest_need_at: null, last_activity_at: now,
+            nodes: [{ name: "s1", parent: null, category: "running", status: "idle",
+                      live: true, project: "p", depth: 0, needs: 0, parked: 0,
+                      parent_waits: 0, child_count: 0 }] }] };
 
 const TYPES = { ".js": "text/javascript", ".css": "text/css", ".html": "text/html" };
 const server = http.createServer((req, res) => {
@@ -142,6 +152,10 @@ const server = http.createServer((req, res) => {
           });
         }
         return res.end(JSON.stringify(body));
+      }
+      if (url.pathname === "/api/workboard") {
+        boardReads += 1;
+        return res.end(JSON.stringify(BOARD));
       }
       if (url.pathname === "/api/daemon") {
         return res.end(JSON.stringify({ version: "fixture", boot_id: "test", uptime: 60 }));
@@ -167,12 +181,6 @@ const server = http.createServer((req, res) => {
       return;
     }
     return answer();
-  }
-  // The framed pages (#/context, #/timeline) are not what case 5 measures:
-  // a blank document stands in for each, so their own reads stay out of it.
-  if (url.pathname === "/static/ctxsum/index.html" || url.pathname === "/timeline/") {
-    res.setHeader("Content-Type", "text/html");
-    return res.end("<!doctype html><title>framed</title>");
   }
   const file = path.join(root, url.pathname === "/" ? "index.html"
     : url.pathname.replace(/^\/static\//, ""));
@@ -310,40 +318,23 @@ const server = http.createServer((req, res) => {
                  .classList.contains("hidden")), false,
                  "the page the direct pass opened is still the one on screen");
 
-    // 5. Entered directly at a framed page: the frame is up while boot() is
-    //    still reading the rail, and the tail adds nothing to it.
-    for (const [hash, view, frame] of [["#/timeline", "timeline-view", "iframe.timeline-frame"]]) {
-      await load(hash, { holdSessions: true });
-      releaseDaemon();
-      await until(() => sessionsWaiters.length >= 1, `the rail's sessions read (${hash})`);
-      await page.waitForSelector(`#${view} ${frame}`, { state: "attached", timeout: HARNESS_TIMEOUT });
-      assert.equal(await page.evaluate(() => booted), false,
-                   `${hash}: the frame stands while boot() is still reading`);
-      assert.equal(await page.evaluate((v) => document.getElementById(v)
-                   .classList.contains("hidden"), view), false, `${hash}: its view is on screen`);
-      releaseSessions();
-      await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
-      await page.waitForTimeout(500);
-      assert.equal(await page.evaluate((f) => document.querySelectorAll(f).length, frame), 1,
-                   `${hash}: the tail did not frame the page again`);
-      assert.equal(await page.evaluate((v) => document.getElementById(v)
-                   .classList.contains("hidden"), view), false,
-                   `${hash}: the page is still the one on screen after the tail`);
-    }
-    // #/context opens the attention path panel (claunch-5cijd.19) as boot()
-    // starts reading, and the address goes to Home, which the tail routes
-    // once the rail's reads are in.
-    await load("#/context", { holdSessions: true });
+    // 5. Entered directly at the work board: the board is drawn while boot()
+    //    is still reading the rail, and the tail does not read it again.
+    boardReads = 0;
+    await load("#/work", { holdSessions: true });
     releaseDaemon();
-    await until(() => sessionsWaiters.length >= 1, "the rail's sessions read (#/context)");
-    await page.waitForSelector("#attn-panel:not([hidden])", { timeout: HARNESS_TIMEOUT });
-    assert.equal(await page.evaluate(() => booted), false, "#/context: the panel stands while boot() is still reading");
-    assert.equal(await page.evaluate(() => location.hash), "#/", "#/context: the address went to Home");
+    await until(() => sessionsWaiters.length >= 1, "the rail's sessions read (#/work)");
+    await page.waitForSelector("#work-view .wb-tree", { timeout: HARNESS_TIMEOUT });
+    assert.equal(await page.evaluate(() => booted), false,
+                 "#/work: the board stands while boot() is still reading");
+    assert.equal(boardReads, 1, "#/work: one board read before the tail");
     releaseSessions();
     await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
-    await page.waitForFunction(() => !document.getElementById("home-view").classList.contains("hidden"), null, { timeout: HARNESS_TIMEOUT });
-    assert.equal(await page.evaluate(() => document.querySelectorAll("iframe.context-frame").length), 0, "#/context frames nothing");
-    assert.equal(await page.evaluate(() => document.getElementById("attn-panel").hidden), false, "the panel is still open after the tail");
+    await page.waitForTimeout(500);
+    assert.equal(boardReads, 1, "#/work: the tail did not read the board again");
+    assert.equal(await page.evaluate(() => document.getElementById("work-view")
+                 .classList.contains("hidden")), false,
+                 "#/work: the page is still the one on screen after the tail");
     // A page drawn from the rail's caches is not routed early: with the same
     // read held, #/sysperf is not opened until the tail.
     await load("#/sysperf", { holdSessions: true });

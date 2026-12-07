@@ -1,6 +1,6 @@
 """Per-pass cost of the periodic tasks (claunch-egz42).
 
-A1 the default is on, and the four named tasks are the ones the summary has
+A1 the default is on, and the three named tasks are the ones the summary has
    rows for
 A2 count, total and the nearest-rank p50/p99 are computed from the recorded
    durations
@@ -26,7 +26,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from claude_launcher import store
-from claude_launcher.daemon import cflow_watch, ctxsum, periodic_stats, screen, sysperf
+from claude_launcher.daemon import cflow_watch, periodic_stats, screen, sysperf
 from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.manager import SessionManager
 from claude_launcher.daemon.mesh import MeshManager
@@ -60,19 +60,18 @@ def _with_client(body):
     asyncio.run(run())
 
 
-def test_the_default_is_on_and_names_the_four_tasks(home):
+def test_the_default_is_on_and_names_the_three_tasks(home):
     assert store.DAEMON_DEFAULTS["periodic_stats"] is True
     assert periodic_stats.TASKS == (
-        "cflow_watch.tick", "ctxsum.tick", "sysperf.tick", "screen._render",
+        "cflow_watch.tick", "sysperf.tick", "screen._render",
     )
 
 
 def test_each_periodic_pass_is_the_decorated_one():
-    """The four call sites carry the decorator, so a rename or a rewritten
+    """The three call sites carry the decorator, so a rename or a rewritten
     body cannot silently drop a task from the table."""
     pairs = (
         (cflow_watch.WatchBoard.tick, periodic_stats.CFLOW_WATCH_TICK),
-        (ctxsum.ContextSummaryClock.tick, periodic_stats.CTXSUM_TICK),
         (sysperf.SysPerf.tick, periodic_stats.SYSPERF_TICK),
         (screen.ScreenFeeder._render, periodic_stats.SCREEN_RENDER),
     )
@@ -88,7 +87,7 @@ def test_summary_counts_total_and_nearest_rank_percentiles():
         started = rec.begin()
         clock.advance(millis / 1000.0)
         rec.end(periodic_stats.SYSPERF_TICK, started)
-    row = rec.summary(now=clock.now)[2]
+    row = rec.summary(now=clock.now)[1]
     assert row["task"] == periodic_stats.SYSPERF_TICK
     assert row["count"] == 10
     assert row["total_ms"] == pytest.approx(55.0, abs=1e-6)
@@ -103,11 +102,11 @@ def test_the_window_leaves_older_passes_out():
     rec = periodic_stats.Recorder(clock=clock)
     started = rec.begin()
     clock.advance(0.001)
-    rec.end(periodic_stats.CTXSUM_TICK, started)   # at t=1000.000
+    rec.end(periodic_stats.SYSPERF_TICK, started)   # at t=1000.000
     clock.advance(100.0)
     started = rec.begin()
     clock.advance(0.002)
-    rec.end(periodic_stats.CTXSUM_TICK, started)   # at t=1100.001
+    rec.end(periodic_stats.SYSPERF_TICK, started)   # at t=1100.001
     within = rec.summary(window_s=10.0, now=1105.0)[1]
     assert within["count"] == 1
     assert within["total_ms"] == pytest.approx(2.0, abs=1e-6)
@@ -124,7 +123,7 @@ def test_the_buffer_bounds_samples_but_the_window_counts_every_pass():
         started = rec.begin()
         clock.advance(millis / 1000.0)
         rec.end(periodic_stats.SCREEN_RENDER, started)
-    row = rec.summary(now=clock.now)[3]
+    row = rec.summary(now=clock.now)[2]
     # all five passes are in the window's buckets, though only three samples
     # survive for the percentiles
     assert row["count"] == 5
@@ -145,7 +144,7 @@ def test_a_fast_task_counts_the_whole_window_however_many_passes_it_makes():
         started = rec.begin()
         clock.advance(0.0002)
         rec.end(periodic_stats.SCREEN_RENDER, started)
-    row = rec.summary(window_s=600.0, now=clock.now)[3]
+    row = rec.summary(window_s=600.0, now=clock.now)[2]
     assert row["count"] == passes
     assert row["total_ms"] == pytest.approx(passes * 0.2, abs=1e-6)
     assert row["sample_seconds"] is not None
@@ -170,7 +169,7 @@ def test_a_pass_is_bucketed_by_the_second_it_started_in():
     started = rec.begin()          # 1000.9
     clock.advance(0.5)
     rec.end(periodic_stats.SYSPERF_TICK, started)   # ends 1001.4
-    row = rec.summary(window_s=1.0, now=1001.5)[2]
+    row = rec.summary(window_s=1.0, now=1001.5)[1]
     assert row["count"] == 2
     assert row["total_ms"] == pytest.approx(1400.0, abs=1e-6)
 
@@ -200,7 +199,7 @@ def test_measured_records_sync_and_async_passes_including_a_raising_one(monkeypa
         clock.advance(0.010)
         return "sync"
 
-    @periodic_stats.measured(periodic_stats.CTXSUM_TICK)
+    @periodic_stats.measured(periodic_stats.SCREEN_RENDER)
     async def async_pass():
         clock.advance(0.020)
         return "async"
@@ -217,9 +216,8 @@ def test_measured_records_sync_and_async_passes_including_a_raising_one(monkeypa
 
     rows = {row["task"]: row for row in rec.summary(now=clock.now)}
     assert rows[periodic_stats.CFLOW_WATCH_TICK]["count"] == 1
-    assert rows[periodic_stats.CTXSUM_TICK]["count"] == 1
+    assert rows[periodic_stats.SCREEN_RENDER]["count"] == 1
     assert rows[periodic_stats.SYSPERF_TICK]["count"] == 1
-    assert rows[periodic_stats.SCREEN_RENDER]["count"] == 0
 
 
 def test_payload_has_one_row_per_task_and_the_window():

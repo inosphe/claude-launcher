@@ -14,13 +14,12 @@ client names its own ``state`` -- the list's default is ``current`` now
 (claunch-0ephi.9), and ``tests/test_session_list_state_calls.py`` holds that
 no in-tree caller leaves it out. The two occupancy clients ask for
 ``current`` (an archived record can carry neither a place nor a process); the
-worktree, timeline and picker clients ask for ``all`` (each of them documents
+worktree and picker clients ask for ``all`` (each of them documents
 that it reads archived records too).
 """
 
 from __future__ import annotations
 
-import asyncio
 import os
 
 import pytest
@@ -28,8 +27,6 @@ import pytest
 from claude_launcher import cli_worktree, daemon_client, wizard, workspace_check
 from claude_launcher.cflow import checkout
 from claude_launcher.daemon.session_listing import FIELD_PRESETS, task_line
-from claude_launcher.timeline import collect
-from claude_launcher.timeline.ledger import Ledger
 from test_daemon_wedge import _stub_connect
 
 #: What a full row carries beside the keys any client reads.
@@ -199,43 +196,6 @@ def test_cli_worktree_reads_the_worktree_preset_and_files_the_same(places):
     assert asked == ["/api/sessions?fields=worktree&state=all"]
     assert {s["name"]: s["category"] for s in on_cut} == {
         "run": "running", "held": "hold", "done": "killed", "old": "archived"}
-
-
-# --------------------------------------------------------------------------- #
-# timeline/collect.py
-# --------------------------------------------------------------------------- #
-def test_the_timeline_documents_are_the_same_on_the_preset(tmp_path):
-    now = "2099-01-01T00:00:00Z"  # inside any horizon
-    rows = _full(
-        {"name": "a", "status": "busy", "cwd": "/w", "project": "p", "issue": "x-1",
-         "parent": None, "role": "worker", "created_at": now, "last_output_at": now,
-         "last_input_at": now, "last_activity_at": now, "branch": "a-br",
-         "harness": "claude", "task": "first line\nsecond"},
-        {"name": "b", "status": "exited", "cwd": "/v", "created_at": now,
-         "exited_at": now, "held_at": now, "delayed_at": now, "parent": "a"},
-    )
-
-    def collect_docs(answer, name):
-        asked = []
-
-        class Client:
-            async def get(self, path, **params):
-                asked.append(path)
-                if path.startswith("/api/sessions"):
-                    return {"sessions": answer}
-                return {"runs": []}
-
-        led = Ledger(tmp_path / f"{name}.sqlite3")
-        col = collect.Collector(Client(), led)
-        asyncio.run(col.sessions())
-        return led.refs("sessions"), asked
-
-    on_full, _ = collect_docs(rows, "full")
-    on_cut, asked = collect_docs(_cut(rows, "timeline"), "cut")
-    assert on_full == on_cut
-    assert asked[0] == "/api/sessions?fields=timeline&state=all"
-    assert on_cut["b"]["category"] == "delayed" and on_cut["a"]["branch"] == "a-br"
-    assert on_cut["a"]["task"] == "first line"
 
 
 # --------------------------------------------------------------------------- #

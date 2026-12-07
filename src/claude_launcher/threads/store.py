@@ -1906,6 +1906,40 @@ class ThreadStore:
             "agent_seq": int(agent_seq),
         }
 
+    def open_plain_asks(self, owners: Any) -> list[dict]:
+        """The unanswered, un-withdrawn asks of ``owners`` that carry no run
+        gate, oldest first, each with its ``session`` and thread title -- the
+        work board's thread questions (daemon/workboard.py, claunch-29dda).
+        A gate ask is left out: the gate registry already has that decision."""
+        names = [str(o) for o in owners or () if o]
+        if not names:
+            return []
+        out: list[dict] = []
+        with self._connect() as db:
+            for start in range(0, len(names), 500):
+                chunk = names[start:start + 500]
+                marks = ", ".join("?" for _ in chunk)
+                rows = db.execute(
+                    "SELECT m.seq, m.mid, m.thread, m.session, m.body, m.data, m.at,"
+                    " t.title AS title"
+                    " FROM messages m JOIN threads t ON t.id = m.thread"
+                    f" WHERE m.session IN ({marks}) AND m.kind = 'ask' AND m.author = 'agent'"
+                    " AND json_extract(m.data, '$.answer') IS NULL"
+                    " AND json_extract(m.data, '$.withdrawal') IS NULL"
+                    " AND json_extract(m.data, '$.gate') IS NULL"
+                    " ORDER BY m.at, m.seq", tuple(chunk)).fetchall()
+                for r in rows:
+                    data = json.loads(r["data"]) if r["data"] else {}
+                    out.append({
+                        "session": r["session"], "thread": r["thread"],
+                        "title": r["title"] or "", "id": r["mid"], "seq": r["seq"],
+                        "at": r["at"], "type": data.get("type") or "text",
+                        "choices": [c for c in (data.get("choices") or []) if isinstance(c, str)],
+                        "text": _excerpt(r["body"] or ""),
+                    })
+        out.sort(key=lambda a: (a["at"] or "", a["seq"]))
+        return out
+
     def open_gate_asks(self, *, session: Optional[str] = None) -> list[dict]:
         """``session``'s open asks that carry a run gate, with the gate's
         identity -- what :mod:`daemon.thread_gates` needs to decide which of
