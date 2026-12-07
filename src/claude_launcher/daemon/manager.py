@@ -741,8 +741,14 @@ class SessionManager:
         #: Per name: (refusals in a row, monotonic time before which no
         #: automatic wake tries again) -- see :meth:`_note_memory_refusal`.
         self._memory_backoff: Dict[str, Tuple[int, float]] = {}
-        #: Serialises :meth:`stage_child_async` (its checkout is cut off the loop).
-        self._child_stage_lock = asyncio.Lock()
+        #: The one lock an async create holds from naming to registration:
+        #: the API create route (as ``app["session_stage_lock"]``),
+        #: :meth:`stage_child_async` and :meth:`create_async` (respawn, the
+        #: simulation API). One object, so no two of them settle or reserve
+        #: the same name while another prepares off the loop
+        #: (claunch-0ephi.2, claunch-lrt95.16.1.3). Held on the loop only,
+        #: never acquired inside a worker thread.
+        self.stage_lock = asyncio.Lock()
         self._wake_tasks: Set[asyncio.Task] = set()
         # Notifications belong to a name while its replacement is staged.
         # A staged Session is registered before launch_async finishes.
@@ -887,7 +893,9 @@ class SessionManager:
             if name in self._sessions:
                 # Another path registered it while the preparation ran in its
                 # thread; the reservation on disk is spent, as discard's is.
-                self._release_prepared(sdef)
+                # A restore recorded no location, so it has nothing to give back.
+                if not restoring:
+                    self._release_prepared(sdef)
                 raise ManagerError(f"session {name!r} already exists")
         else:
             sdef = self.prepare_stage(sdef, restoring=restoring, auto=auto, parent=parent)
@@ -2020,8 +2028,14 @@ class SessionManager:
         self, sdef: SessionDef, *, restoring: bool = False, opening: str = "", **stamps
     ) -> Session:
         """:meth:`create` with the process spawn off the event loop;
-        ``stamps`` are :meth:`stage`'s keywords."""
-        session = self.stage(sdef, restoring=restoring, **stamps)
+        ``stamps`` are :meth:`stage`'s keywords. The name's reservation and
+        the location record run in a worker thread under :attr:`stage_lock`
+        (claunch-lrt95.16.1.3); the process spawn runs after the lock."""
+        async with self.stage_lock:
+            sdef = await asyncio.to_thread(
+                self.prepare_stage, sdef, restoring=restoring,
+                auto=stamps.pop("auto", None), parent=stamps.pop("parent", None))
+            session = self.stage(sdef, restoring=restoring, prepared=True, **stamps)
         try:
             return await self.launch_async(session, restoring=restoring, opening=opening)
         except Exception:
@@ -2116,14 +2130,19 @@ class SessionManager:
         8% of the event loop's stall samples. Async stagings run one at a
         time: a name settled for one child must not be settled again for
         another while the first checkout is being cut."""
-        async with self._child_stage_lock:
+        async with self.stage_lock:
             plan = self._plan_child(
                 parent, request, identity=identity, warnings=warnings,
                 exempt_depth=exempt_depth, person_fields=person_fields,
                 place_under=place_under, created_by=created_by,
                 parent_asleep=parent_asleep)
             await asyncio.to_thread(self._cut_child, plan)
-            return self._stage_planned_child(plan)
+            sdef, auto, holder = self._planned_child_def(plan)
+            # The name's reservation and the location record are disk writes
+            # and git runs; they go to a worker thread too (claunch-lrt95.16.1.3).
+            sdef = await asyncio.to_thread(
+                self.prepare_stage, sdef, auto=auto, parent=holder)
+            return self.stage(sdef, prepared=True)
 
     def _plan_child(
         self,
@@ -2241,10 +2260,19 @@ class SessionManager:
                                             parent=plan.session.sdef.to_dict())
 
     def _stage_planned_child(self, plan: "_ChildPlan") -> Session:
+        sdef, auto, holder = self._planned_child_def(plan)
+        return self.stage(sdef, auto=auto, parent=holder)
+
+    def _planned_child_def(
+        self, plan: "_ChildPlan"
+    ) -> Tuple[SessionDef, bool, str]:
+        """The child's definition, whether its name came from the counter,
+        and the session whose counter it spends -- what :meth:`prepare_stage`
+        takes."""
         session, child, request = plan.session, plan.child, plan.request
         name, placed, requested = plan.name, plan.placed, plan.requested
         parent, identity, created_by = plan.parent, plan.identity, plan.created_by
-        return self.stage(
+        return (
             SessionDef.from_dict(
                 {
                     **child,
@@ -2289,11 +2317,11 @@ class SessionManager:
             # A name the request did not give came from the counter, and this
             # is the only place that still knows it: by now ``name`` is on the
             # definition, where nothing distinguishes it from a person's.
-            auto=not requested.strip(),
+            not requested.strip(),
             # Which counter that name spends: the child one of the session it
             # was built from (``parent``, not ``place_under`` -- a quick-fork's
             # sibling is recorded elsewhere but named off the parent it copied).
-            parent=parent,
+            parent,
         )
 
     def spawn_capabilities(self, parent: str) -> dict:
