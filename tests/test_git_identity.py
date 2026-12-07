@@ -185,7 +185,11 @@ def test_the_probe_and_v1_command_builder_fills_it(tmp_path, monkeypatch):
 
 
 def test_a_daemons_verify_and_run_environment_fills_it(tmp_path, monkeypatch):
-    _bare(tmp_path, monkeypatch)
+    # runtime.engine_env reads this process's environment, not the dict
+    # _bare returns: its HOME must be the bare one too, or git finds the
+    # real ~/.gitconfig and resolves an identity there
+    monkeypatch.setenv("HOME", _bare(tmp_path, monkeypatch)["HOME"])
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     request_context.set_mode(request_context.DAEMON)
     env = runtime.engine_env()
     assert env["GIT_AUTHOR_NAME"] == git_identity.ENGINE_NAME

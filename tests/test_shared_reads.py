@@ -559,7 +559,7 @@ def test_the_prebuild_keys_are_the_dashboards_own_polls(home):
     assert all(
         v.max_age == shared_reads.VARIANT_MAX_AGE for v in variants)
     # What app.js actually polls, read from the client source.
-    source = (Path(api_mod.__file__).parent.parent / "web" / "static" / "app.js").read_text()
+    source = (Path(api_mod.__file__).parent.parent / "web" / "static" / "app.js").read_text(encoding="utf-8")
     assert "/api/sessions?view=rail&state=" in source
     assert '/api/beads/queues"' in source
 

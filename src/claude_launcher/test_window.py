@@ -451,6 +451,35 @@ def _end_own_tree(code: int = 143) -> None:
     os._exit(code)
 
 
+def _private_watch_fd(fd: int) -> int:
+    """Move the root's pipe off ``fd`` for the watch; ``fd`` reads devnull.
+
+    The watch blocks in a read of that pipe for the runner's whole life. On
+    Windows a pipe handle is synchronous: while that read is pending, a call
+    on the same file object from another process -- every child that
+    inherited it as stdin (``git add -A`` in ``tree_hash``, ``git diff``, a
+    test's own subprocess) -- waits behind it, at no CPU, until the root
+    writes. Each targeted run under the window stopped at its first git call
+    (claunch-tbsay.1.1.2). ``os.dup`` gives the watch a non-inheritable copy;
+    ``fd`` (the runner's stdin, which children inherit) then reads devnull.
+    The root's write end is untouched, so the handoff byte and the EOF still
+    reach the watch. Returns ``fd`` when the move fails: the watch matters
+    more than its children's stdin."""
+    try:
+        watch_fd = os.dup(fd)
+    except OSError:
+        return fd
+    try:
+        null = os.open(os.devnull, os.O_RDONLY)
+        try:
+            os.dup2(null, fd)
+        finally:
+            os.close(null)
+    except OSError:
+        pass
+    return watch_fd
+
+
 def _watch_root(fd: int) -> None:
     """Tie this runner's life to its root until the handoff.
 
@@ -466,13 +495,14 @@ def _watch_root(fd: int) -> None:
 
     handed = threading.Event()
     _runner_state["handed_event"] = handed
+    watch_fd = _private_watch_fd(fd)
 
     def watch() -> None:
         # os.read on the raw fd: a thread blocked in the buffered
         # sys.stdin.read holds its lock, and the interpreter aborts on it at
         # exit (SIGABRT) when the runner ends normally.
         try:
-            got = os.read(fd, 1)
+            got = os.read(watch_fd, 1)
         except Exception:
             got = b""
         if got == HANDOFF_BYTE:

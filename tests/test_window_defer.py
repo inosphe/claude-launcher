@@ -783,6 +783,40 @@ def test_after_the_handoff_the_runner_outlives_its_root(tmp_path):
         _cleanup(*pids.values())
 
 
+#: A runner's watch, then a child of the runner that reads the stdin it
+#: inherited. The child prints what it read and how long it took.
+WATCH_CHILD = (
+    "import subprocess, sys, time\n"
+    "from claude_launcher import test_window as tw\n"
+    "tw._watch_root(sys.stdin.fileno())\n"
+    "time.sleep(0.3)  # the watch thread is in its read by now\n"
+    "t = time.monotonic()\n"
+    "out = subprocess.run([sys.executable, '-c',"
+    " 'import sys; print(repr(sys.stdin.buffer.read()))'],"
+    " capture_output=True, text=True, timeout=20).stdout.strip()\n"
+    "print(out, round(time.monotonic() - t, 1), flush=True)\n"
+)
+
+
+def test_a_runners_children_do_not_inherit_the_watched_pipe(tmp_path):
+    """The watch reads the root's pipe for the runner's whole life. A child
+    that inherited that pipe as stdin read the root's bytes (or, on Windows,
+    waited behind the pending read at its first call on the handle: every
+    git call of a windowed targeted run stopped there, claunch-tbsay.1.1.2).
+    The runner's stdin reads devnull once the watch holds its own copy."""
+    runner = subprocess.Popen([sys.executable, "-c", WATCH_CHILD],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        line = runner.stdout.readline().split()
+        assert line and line[0] == "b''", line
+        assert float(line[1]) < 15, line
+        runner.stdin.write(test_window.HANDOFF_BYTE.decode())
+        runner.stdin.flush()
+        assert runner.wait(timeout=20) == 0
+    finally:
+        runner.kill()
+
+
 def test_the_state_dir_is_the_sessions_scratch_or_a_private_temp(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path))
     assert test_window.defer_state_dir() == tmp_path / "window-defer"

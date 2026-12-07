@@ -1452,7 +1452,9 @@ def test_borrow_route_refuses_a_session(tmp_path):
 
 @pytest.mark.parametrize("command, fragment", [
     (["pytest", "-p", "no:cacheprovider"], "-p"),
-    (["uv", "run", "--no-sync", "pytest", "--rootdir", "/x"], "not portable"),
+    # "{outside}" is an absolute path outside the checkout: "/x" is not
+    # absolute on Windows, where it reads as the generic --rootdir refusal
+    (["uv", "run", "--no-sync", "pytest", "--rootdir", "{outside}"], "not portable"),
     (["pytest", "--rootdir=sub"], "--rootdir"),
     (["python", "-m", "pytest", "-c", "other.ini"], "-c"),
 ])
@@ -1461,6 +1463,7 @@ def test_command_borrow_info_keeps_a_pytest_the_worker_would_refuse_local(tmp_pa
     repo.mkdir()
     _git(repo, "init", "-q")
     _commit(repo, "a.txt", "a")
+    command = [str(tmp_path / "x") if a == "{outside}" else a for a in command]
     info = test_window.command_borrow_info(command, cwd=str(repo))
     assert info["pytest_args"] is None and info["command"] is None
     assert info["command_why"].startswith("pytest cannot run on a pool worker: ")
