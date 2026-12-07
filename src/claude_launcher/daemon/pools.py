@@ -45,6 +45,8 @@ _cflow2_start: Optional[ThreadPoolExecutor] = None
 _cflow2_start_lock = threading.Lock()
 _cflow_watch_store: Optional[ThreadPoolExecutor] = None
 _cflow_watch_store_lock = threading.Lock()
+_loops_ledger: Optional[ThreadPoolExecutor] = None
+_loops_ledger_lock = threading.Lock()
 
 
 def gil_state() -> dict:
@@ -186,6 +188,34 @@ def cflow_watch_store() -> ThreadPoolExecutor:
         return _cflow_watch_store
 
 
+#: The thread name prefix and meter name of :func:`loops_ledger`.
+LOOPS_LEDGER = "loops-ledger"
+
+
+def loops_ledger() -> ThreadPoolExecutor:
+    """The one thread the mesh's loop-ledger writes run on (claunch-lrt95.6.1.1).
+
+    A send that bounces for a full inbox records a re-send loop on its
+    sender's ``loops.json``, and the next send that lands closes it: a read,
+    a change and a write of that file, under the session's doc lock. Run on
+    the loop (inside the synchronous ``MeshManager._send_core``) a slow disk,
+    or a cflow watch save holding the same lock, stalled every request. One
+    thread keeps the writes in the order the sends made them, so a close
+    never runs before the add it closes. :func:`install` makes it metered
+    (``/api/daemon/executor``); without it it is a plain one-thread pool made
+    on first use.
+    """
+    global _loops_ledger
+    pool = _loops_ledger
+    if pool is not None:
+        return pool
+    with _loops_ledger_lock:
+        if _loops_ledger is None:
+            _loops_ledger = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix=LOOPS_LEDGER)
+        return _loops_ledger
+
+
 def install(loop: asyncio.AbstractEventLoop, cfg: dict) -> dict:
     """Size the loop's default executor and create the background pool.
 
@@ -212,6 +242,12 @@ def install(loop: asyncio.AbstractEventLoop, cfg: dict) -> dict:
     with _cflow_watch_store_lock:
         old, _cflow_watch_store = (
             _cflow_watch_store, executor_meter.make_pool(CFLOW_WATCH_STORE, 1))
+    if old is not None:
+        old.shutdown(wait=False)
+    global _loops_ledger
+    with _loops_ledger_lock:
+        old, _loops_ledger = (
+            _loops_ledger, executor_meter.make_pool(LOOPS_LEDGER, 1))
     if old is not None:
         old.shutdown(wait=False)
     with _sessions_assemble_lock:

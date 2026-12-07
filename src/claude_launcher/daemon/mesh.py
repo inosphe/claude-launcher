@@ -5269,11 +5269,17 @@ class MeshManager:
                 sender_is_handle=sender_is_handle,
             )
         else:
-            result = self._send_core(
-                mesh, sender, to, body, external=external, type=type,
-                reply_to=reply_to, sections=sections, ref=ref,
-                sender_is_handle=sender_is_handle,
-            )
+            try:
+                result = self._send_core(
+                    mesh, sender, to, body, external=external, type=type,
+                    reply_to=reply_to, sections=sections, ref=ref,
+                    sender_is_handle=sender_is_handle,
+                )
+            finally:
+                # The send queued its loop-ledger writes on the ledger thread
+                # (claunch-lrt95.6.1.1); answer once they are on file, waiting
+                # off the loop, so a caller that reads the ledger next sees them.
+                await loops.ledger_barrier()
             self._flush_guests_soon(mesh)
         if unreached:
             note = (
@@ -5799,7 +5805,7 @@ class MeshManager:
                 # means to reach these members -- goes on the sender's own
                 # loop ledger, where a re-briefing can hand it back.
                 if member is not None and self._is_local(mesh, member):
-                    loops.note_refused_send(
+                    loops.queue_refused_send(
                         member.session, mesh.name, deferred, body
                     )
                 open_to = [r for r in recipients
@@ -5859,7 +5865,7 @@ class MeshManager:
             mesh.activity.setdefault(member.handle, {"anchor": now})[
                 "last_sent"
             ] = now
-            loops.note_delivered_send(member.session, mesh.name, recipients)
+            loops.queue_delivered_send(member.session, mesh.name, recipients)
         for handle in recipients:
             rcpt = mesh.members.get(handle)
             if rcpt is not None and self._is_local(mesh, rcpt):
