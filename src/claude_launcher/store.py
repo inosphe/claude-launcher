@@ -575,6 +575,11 @@ DAEMON_DEFAULTS = {
     # ten minutes at GET /api/periodic-tasks. On by default; the Settings card
     # and PUT /api/periodic-tasks-setting turn it off live, without a restart.
     "periodic_stats": True,
+    # Whether the daemon logs which of its structures hold the heap
+    # (daemon/heap_census.py, claunch-lrt95.5): one 'heap census:' line every
+    # ten minutes from a thread of its own. On by default; the Settings card
+    # and PUT /api/heap-census-setting turn it off live, without a restart.
+    "heap_census": True,
     # Seconds between the machine samples behind the rail header's CPU / MEM
     # / IO badge and the System performance page; each sample is also a line
     # of <daemon dir>/logs/sysperf.log, rotated at 2 MB x 5 (daemon/sysperf.py,

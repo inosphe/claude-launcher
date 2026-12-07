@@ -804,6 +804,17 @@ async def _serve(
     if spawn_gate_clock is not None:
         spawn_gate_clock.install(memory_guard_clock)
     memory_guard_clock.start()
+    # Logs which of the daemon's structures hold the heap, from a thread of
+    # its own (claunch-lrt95.5).
+    from . import heap_census
+
+    heap_census.set_enabled(bool(cfg.get("heap_census", True)))
+    heap_census_clock = heap_census.HeapCensusClock(
+        lambda: [("app", app), ("manager", manager), ("mesh", mesh_manager),
+                 *heap_census.module_roots()]
+    )
+    app["heap_census_clock"] = heap_census_clock
+    heap_census_clock.start()
     # Ends a judged run's root that kept the window past the grace
     # (claunch-az237.8).
     from . import window_verdict
@@ -1155,6 +1166,7 @@ async def _serve(
         await teardown.step("ping_clock", ping_clock.shutdown())
         await teardown.step("window_reminder_clock", window_reminder_clock.shutdown())
         await teardown.step("memory_guard_clock", memory_guard_clock.shutdown())
+        await teardown.step("heap_census_clock", heap_census_clock.shutdown())
         await teardown.step("verdict_clock", verdict_clock.shutdown())
         if unwindowed_clock is not None and hasattr(unwindowed_clock, "shutdown"):
             await teardown.step("window_unwindowed_clock", unwindowed_clock.shutdown())
