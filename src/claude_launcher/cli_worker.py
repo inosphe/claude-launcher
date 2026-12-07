@@ -326,7 +326,7 @@ def _cmd_run(args) -> int:
     import logging
     import signal
 
-    from . import worker_process
+    from . import worker_process, worker_stop_reason
 
     logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO),
                         format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -345,12 +345,19 @@ def _cmd_run(args) -> int:
         print("error: no daemons configured; 'claunch worker add-daemon <url>' first", file=sys.stderr)
         return 2
     proc = worker_process.WorkerProcess(name)
+    reasons = worker_stop_reason.StopReasons()
+    # Kept referenced: ctypes frees a callback that nothing holds.
+    console_handler = worker_stop_reason.install_console_handler(reasons)
+
+    def stop_on(sig) -> None:
+        reasons.signal(sig)
+        proc.stop()
 
     async def main() -> None:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
-                loop.add_signal_handler(sig, proc.stop)
+                loop.add_signal_handler(sig, stop_on, sig)
             except (NotImplementedError, RuntimeError, ValueError):
                 pass  # Windows: KeyboardInterrupt below
         await proc.run()
@@ -359,7 +366,10 @@ def _cmd_run(args) -> int:
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        pass
+        reasons.keyboard_interrupt()
+    del console_handler
+    logging.getLogger("claude_launcher.worker.stop").warning(
+        "worker %s exiting: %s", name, reasons.summary())
     return 0
 
 
