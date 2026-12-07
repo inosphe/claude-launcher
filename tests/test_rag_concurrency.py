@@ -52,14 +52,11 @@ def test_readers_and_a_writer_share_one_index(tmp_path):
         index.ids()
         index.items()
 
-    def read_diff():
-        index.diff([rag.Doc("seed", "h", ["seed"], {}), rag.Doc("zzz", "z", ["z"], {})])
-
     def read_neighbors():
         index.neighbors("seed", 3)
 
     readers = [threading.Thread(target=guarded(f), daemon=True)
-               for f in (read_rank, read_rank, read_lexical, read_lexical, read_diff, read_neighbors)]
+               for f in (read_rank, read_rank, read_lexical, read_lexical, read_neighbors)]
     for t in readers:
         t.start()
     try:

@@ -595,9 +595,10 @@ def test_vector_index_round_trips_and_diffs(tmp_path):
     ranked = again.rank(rag.unit([0, 1, 0]), 5)
     assert ranked[0][0] == "a" and ranked[0][1] == pytest.approx(1.0)
     assert again.neighbors("b", 5)[0][0] == "a"
-    # diff: a changed hash re-embeds, a missing id drops
-    stale, gone = again.diff([rag.Doc("a", "h1x", ["a"], {}), rag.Doc("c", "h3", ["c"], {})])
+    # reconcile: a changed hash re-embeds, a missing id drops
+    stale, gone = again.reconcile([rag.Doc("a", "h1x", ["a"], {}), rag.Doc("c", "h3", ["c"], {})])
     assert [d.id for d in stale] == ["a", "c"] and gone == ["b"]
+    assert set(again.entries) == {"a"}
     # metadata refresh without re-embedding
     again.refresh_meta(rag.Doc("a", "h1", ["a"], {"title": "A2"}))
     assert again.entries["a"].meta["title"] == "A2"
@@ -865,6 +866,7 @@ def test_the_status_row_carries_the_read_stage(tmp_path):
         dims = 8
         updated_at = None
         path = tmp_path / "x.zvec"
+        last_reconcile: dict = {}
 
     svc._indexes["sessions"] = Index()
     prog = svc._progress_of("sessions")
@@ -1558,14 +1560,14 @@ def test_sessions_producers_follow_the_registry_and_briefing_cache(tmp_path):
             mgr = Manager()
             svc = rag.RagService(manager=mgr, config=lambda: cfg, root_dir=tmp_path / "rag",
                                  briefing_for=lambda name: None)
-            briefing.persist_hooks.append(svc.on_sessions_changed)
+            briefing.persist_hooks.append(svc.on_briefing_persisted)
             try:
                 svc.on_sessions_changed()          # the registry's change hook
                 await svc.drain()
                 assert svc._progress_of("sessions").runs == 1
                 assert "s1" in (await svc._index("sessions", None, cfg)).entries
                 mgr.sessions.append(Sess("s2"))
-                svc.on_sessions_changed(mgr.sessions[-1])  # the exit hook's signature
+                svc.on_session_exit(mgr.sessions[-1])  # the exit hook's signature
                 await svc.drain()
                 assert "s2" in (await svc._index("sessions", None, cfg)).entries
                 before = svc._progress_of("sessions").runs
@@ -1573,8 +1575,10 @@ def test_sessions_producers_follow_the_registry_and_briefing_cache(tmp_path):
                 await svc.drain()
                 assert svc._progress_of("sessions").runs == before + 1
                 assert len(_embedded_docs(ep)) == 2  # s1, s2 — the last pass embedded nothing
+                # Each hook counts under its own name in the queue's view.
+                assert set(svc.queue_view()["sources"]) == {"registry", "session-exit", "briefing"}
             finally:
-                briefing.persist_hooks.remove(svc.on_sessions_changed)
+                briefing.persist_hooks.remove(svc.on_briefing_persisted)
         finally:
             await svc.shutdown()
             await server.close()
@@ -1603,8 +1607,8 @@ def test_app_wires_the_producers_and_shutdown_cancels_the_tasks(tmp_path, repo, 
         try:
             assert service.on_board_write in board.write_hooks
             assert service.on_sessions_changed in mgr.change_hooks
-            assert service.on_sessions_changed in mgr.exit_hooks
-            assert service.on_sessions_changed in briefing.persist_hooks
+            assert service.on_session_exit in mgr.exit_hooks
+            assert service.on_briefing_persisted in briefing.persist_hooks
             # on_startup started the watcher; its first tick queued the fleet
             await asyncio.sleep(0.1)
             await service.drain()
@@ -1629,7 +1633,7 @@ def test_app_wires_the_producers_and_shutdown_cancels_the_tasks(tmp_path, repo, 
             await server.close()
         assert consumer.done() and watcher.done()
         assert service._consumer is None and service._watcher is None
-        assert service.on_sessions_changed not in briefing.persist_hooks
+        assert service.on_briefing_persisted not in briefing.persist_hooks
         assert service.queue_view()["consumer"] is False and service.queue_view()["watcher"] is False
 
     asyncio.run(run())
@@ -2722,3 +2726,188 @@ def _cfg_for_selftest() -> dict:
     cfg = dict(store.RAG_DEFAULTS)
     cfg.update({"base_url": "http://unused/v1", "api_key": "k", "embedding_model": "e"})
     return cfg
+
+
+# --------------------------------------------------------------------------- #
+# reconcile: per-document work in proportion to what changed (claunch-lrt95.19)
+def _full_compare(entries: dict, docs):
+    """The full compare ``VectorIndex.diff`` and ``_reconcile`` did before
+    claunch-lrt95.19: every document's hash against its row, every row whose
+    id no document names dropped, and every row's meta taken from its doc."""
+    wanted = {d.id: d for d in docs if d.id}
+    stale = [d for d in wanted.values() if d.id not in entries or entries[d.id][0] != d.hash]
+    gone = [doc_id for doc_id in entries if doc_id not in wanted]
+    after = {k: v for k, v in entries.items() if k in wanted}
+    after = {k: (h, wanted[k].meta) for k, (h, _m) in after.items()}
+    return [d.id for d in stale], gone, after
+
+
+def _rows(index) -> dict:
+    return {k: (e.hash, dict(e.meta)) for k, e in index.entries.items()}
+
+
+def _indexed(tmp_path, docs):
+    index = rag.VectorIndex(tmp_path / "idx.zvec", model="m", dims=3)
+    index.load()
+    for d in docs:
+        index.put(d, [rag.unit([1, 0, 0])] * len(d.chunks))
+    return index
+
+
+def test_an_unchanged_pass_compares_nothing_and_refreshes_no_row(tmp_path, monkeypatch):
+    """The second pass over the same Doc objects does no per-document work:
+    no hash compare (``checked``) and no ``refresh_meta`` call. Before
+    claunch-lrt95.19 every pass called ``refresh_meta`` once per document --
+    259,305 calls and 0.87 s on the live corpus with nothing changed."""
+    docs = [rag.Doc(f"d{i}", f"h{i}", [f"text {i}"], {"title": f"T{i}"}) for i in range(40)]
+    index = _indexed(tmp_path, docs)
+    calls = []
+    real = rag.VectorIndex.refresh_meta
+    monkeypatch.setattr(rag.VectorIndex, "refresh_meta",
+                        lambda self, doc: (calls.append(doc.id), real(self, doc))[1])
+    try:
+        assert rag.RagService._reconcile(index, docs, False, 0) == []
+        assert index.last_reconcile["checked"] == 40   # first look verifies them
+        calls.clear()
+        assert rag.RagService._reconcile(index, docs, False, 0) == []
+        assert calls == []
+        assert index.last_reconcile == {"docs": 40, "checked": 0, "refreshed": 0,
+                                        "stale": 0, "gone": 0}
+        # One document changes (a new object, as the corpora build it): only
+        # that one is looked at, and its new meta reaches the row.
+        moved = docs[7]._replace(meta={"title": "T7 changed"})
+        again = docs[:7] + [moved] + docs[8:]
+        assert rag.RagService._reconcile(index, again, False, 0) == []
+        assert calls == ["d7"]
+        assert index.last_reconcile["checked"] == 1
+        assert index.entries["d7"].meta == {"title": "T7 changed"}
+    finally:
+        index.close()
+
+
+def test_reconcile_answers_what_the_full_compare_answered(tmp_path):
+    """Pass after pass over a corpus that changes the ways the live ones do --
+    a new hash, new meta, an id that leaves, one that arrives, a duplicate id,
+    an empty id, an embedding that never landed, a forced rebuild -- the
+    stale list, the dropped ids and the rows equal the full compare's."""
+    base = [rag.Doc(f"d{i}", f"h{i}", [f"t{i}"], {"title": f"T{i}"}) for i in range(8)]
+    index = _indexed(tmp_path, base)
+
+    def check(docs, *, embed=True):
+        want_stale, want_gone, want_rows = _full_compare(_rows(index), docs)
+        stale, gone = index.reconcile(docs)
+        assert [d.id for d in stale] == want_stale
+        assert gone == want_gone
+        assert {k: v for k, v in _rows(index).items() if k not in want_stale} == \
+            {k: v for k, v in want_rows.items() if k not in want_stale}
+        if embed:
+            for d in stale:
+                index.put(d, [rag.unit([0, 1, 0])])
+        return stale
+
+    try:
+        check(base)
+        check(base)                                               # nothing moved
+        docs = list(base)
+        docs[1] = docs[1]._replace(hash="h1x")                    # text changed
+        docs[2] = docs[2]._replace(meta={"title": "T2", "status": "closed"})  # meta only
+        docs[3] = rag.Doc("d3", "h3", ["t3"], {"title": "T3"})    # equal, new object
+        del docs[4]                                               # left the corpus
+        docs.append(rag.Doc("d9", "h9", ["t9"], {"title": "T9"}))  # arrived
+        docs.append(rag.Doc("d5", "h5y", ["t5"], {"title": "T5"}))  # duplicate id: last wins
+        docs.append(rag.Doc("", "he", ["e"], {}))                 # no id: ignored
+        check(docs)
+        check(docs)
+        # The very object that left comes back: its row is gone, so it is
+        # stale, whatever this index verified about it before.
+        assert "d4" in [d.id for d in check(docs + [base[4]])]
+        check(docs + [base[4]])
+        # An embedding that failed leaves the document stale on the next pass.
+        failed = docs[:-1] + [rag.Doc("d10", "h10", ["t10"], {})]
+        assert [d.id for d in check(failed, embed=False)] == ["d10"]
+        assert [d.id for d in check(failed)] == ["d10"]
+        check(failed)
+        # A forced rebuild clears every row, so everything is stale again.
+        stale = rag.RagService._reconcile(index, failed, True, 3)
+        assert sorted(d.id for d in stale) == sorted({d.id for d in failed if d.id})
+    finally:
+        index.close()
+
+
+def test_a_sync_and_a_search_leave_the_corpus_documents_as_they_were(tmp_path):
+    """The verified-object skip is sound only while nothing changes a Doc in
+    place (claunch-lrt95.19, invariant inv-no-inplace): its ``meta`` and
+    ``chunks`` are a dict and a list. Two passes and a search -- which puts the
+    fleet's live state on the result rows -- leave every document the
+    corpus handed in equal to a deep copy taken before, and the second pass
+    looks at none of them."""
+    import copy
+    ep = Endpoint()
+
+    class Sess:
+        def __init__(self, name):
+            class Sdef:
+                pass
+            self.sdef = Sdef()
+            self.sdef.name, self.sdef.task, self.sdef.identity = name, "kanban lanes", "who"
+            self.sdef.note = "a note"
+            self.sdef.role = self.sdef.issue = None
+            self.sdef.cwd = "/r"
+
+        def status(self):
+            return "idle"
+
+    class Manager:
+        def __init__(self):
+            self.sessions = [Sess("s1"), Sess("s2")]
+
+        def list(self):
+            return list(self.sessions)
+
+    async def run():
+        server = await _start_endpoint(ep)
+        try:
+            cfg = _cfg(server)
+            svc = rag.RagService(manager=Manager(), config=lambda: cfg, root_dir=tmp_path / "rag",
+                                 briefing_for=lambda name: None)
+            try:
+                docs = await svc._docs("sessions", None)
+                before = copy.deepcopy(docs)
+                svc.on_sessions_changed()
+                await svc.drain()
+                await svc.search("sessions", "kanban", wait=2.0)
+                svc.on_sessions_changed()
+                await svc.drain()
+                index = await svc._index("sessions", None, cfg)
+                assert index.last_reconcile["checked"] == 0
+                assert await svc._docs("sessions", None) == before
+                assert [d for d in docs] == before
+            finally:
+                await svc.shutdown()
+        finally:
+            await server.close()
+
+    asyncio.run(run())
+
+
+def test_the_queue_counts_each_producer_and_the_requests_that_joined(tmp_path, repo):
+    """``queue.sources`` names who asked for passes: a request whose key is
+    already waiting counts as joined, not queued (claunch-lrt95.19)."""
+    async def run():
+        svc = rag.RagService(board=None, manager=None, config=lambda: {
+            "base_url": "http://x", "embedding_model": "e", "api_key": "k"},
+            root_dir=tmp_path / "rag")
+        svc.all_docs = lambda *_a: []
+        svc.pause_backfill()
+        try:
+            svc.on_board_write(repo)
+            svc.on_sessions_changed()
+            svc._board_moved(repo)
+            sources = svc.queue_view()["sources"]
+            assert sources["board-write"] == {"queued": 2, "joined": 0}
+            assert sources["registry"] == {"queued": 1, "joined": 1}
+            assert sources["board-watch"] == {"queued": 0, "joined": 2}
+        finally:
+            await svc.shutdown()
+
+    asyncio.run(run())

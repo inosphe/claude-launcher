@@ -1308,8 +1308,8 @@ def build_app(
     change_hooks = getattr(manager, "change_hooks", None)
     if change_hooks is not None:
         change_hooks.append(rag_service.on_sessions_changed)
-    manager.exit_hooks.append(rag_service.on_sessions_changed)
-    briefing.persist_hooks.append(rag_service.on_sessions_changed)
+    manager.exit_hooks.append(rag_service.on_session_exit)
+    briefing.persist_hooks.append(rag_service.on_briefing_persisted)
     from . import search_anything
     search_anything.install(app)
     from . import glossary_api
@@ -2595,7 +2595,7 @@ async def _stop_rag(app: web.Application) -> None:
     module-level briefing hook back."""
     service = app["rag"]
     with contextlib.suppress(ValueError):
-        briefing.persist_hooks.remove(service.on_sessions_changed)
+        briefing.persist_hooks.remove(service.on_briefing_persisted)
     await service.shutdown()
 
 

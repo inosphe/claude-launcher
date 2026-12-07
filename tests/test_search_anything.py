@@ -620,7 +620,7 @@ def test_board_and_record_changes_queue_unified_search(tmp_path):
     service = rag.RagService()
     service.all_docs = object()
     queued = []
-    service.enqueue = lambda kind, root=None: queued.append(kind)
+    service.enqueue = lambda kind, root=None, **_kw: queued.append(kind)
     service.on_board_write(tmp_path)
     assert queued == ["beads", "unified"]
     queued.clear()
@@ -3043,7 +3043,7 @@ def test_a_corpus_pass_asks_each_board_root_once_whatever_the_session_count(tmp_
 
     async def run():
         import unittest.mock as m
-        with m.patch.object(search_anything, "_build", lambda b, s, e=None, i=None: (
+        with m.patch.object(search_anything, "_build", lambda b, s, e=None, i=None, d=None: (
                 seen.__setitem__("roots", [x.root for x in s]) or ([], {}))):
             await corpus.docs()
 
@@ -3171,3 +3171,35 @@ def test_issue_documents_are_reused_until_the_issue_or_its_owners_move(monkeypat
     docs, _ = check([(root, [a2])], [])
     assert {d.meta["issue"] for d in docs} == {"x-a"}
     assert all(k[1] != "x-b" for k in cache._kept), "an issue that left takes its documents"
+
+
+def test_session_documents_are_reused_until_any_snapshot_field_moves():
+    """A session's documents are the same objects pass after pass while
+    nothing they read changed -- the index's sync skips a document whose
+    object it verified (claunch-lrt95.19) -- and after a change to ANY field
+    of the snapshot, one at a time, the cached pass equals a fresh build: no
+    input reaches the document without reaching the cache key."""
+    def snap(**over):
+        fields = dict(name="s1", root=None, issue="x-1", events=[], extra=None, task="t",
+                      created_at="c", identity="who", note="n", summary="sum", write=False)
+        fields.update(over)
+        return search_anything._Snap(**fields)
+
+    def sessions(docs):
+        return [d for d in docs if d.meta.get("kind") == "session"]
+
+    cache = search_anything._SessionDocs()
+    first = sessions(search_anything._build([], [snap()], None, None, cache)[0])
+    again = sessions(search_anything._build([], [snap()], None, None, cache)[0])
+    assert first and all(a is b for a, b in zip(first, again)), "an unchanged pass reuses"
+    changed = {"name": "s2", "root": "/r", "issue": "x-2", "events": [{"id": "e"}],
+               "extra": [], "task": "t2", "created_at": "c2", "identity": "other",
+               "note": "n2", "summary": "sum2", "write": True}
+    assert set(changed) == set(search_anything._Snap.__slots__), "a new field needs a case"
+    for field, value in changed.items():
+        moved = snap(**{field: value})
+        cached = sessions(search_anything._build([], [moved], None, None, cache)[0])
+        fresh = sessions(search_anything._build([], [moved], None, None,
+                                                search_anything._SessionDocs())[0])
+        assert cached == fresh, field
+        search_anything._build([], [snap()], None, None, cache)
