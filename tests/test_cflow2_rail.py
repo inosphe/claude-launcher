@@ -1964,3 +1964,22 @@ def test_the_owed_rows_are_counted_until_the_list_drains(proj, tmp_path, monkeyp
         assert cflow2_web.rail_owed_status() == done
     finally:
         executors.register(None)
+
+
+def test_a_refilled_owed_list_counts_only_its_own_rows(monkeypatch):
+    """Every stat describes the list since it last filled: after it drained and
+    filled again, ``added`` counts the new fill's rows, as ``peak`` and
+    ``polls`` do (claunch-lrt95.14.1.2.1)."""
+    monkeypatch.setattr(cflow2_web, "_RAIL_OWED", {})
+    monkeypatch.setattr(cflow2_web, "_RAIL_OWED_STATS",
+                        {"filled_at": None, "drained_at": None,
+                         "peak": 0, "polls": 0, "added": 0})
+    for n in range(3):
+        cflow2_web._owe(("cwd", f"first-{n}"), f"first-{n}")
+    assert cflow2_web.rail_owed_status()["added"] == 3
+    cflow2_web._RAIL_OWED.clear()
+    cflow2_web._note_owed_drained()
+    cflow2_web._owe(("cwd", "second"), "second")
+    again = cflow2_web.rail_owed_status()
+    assert again["owed"] == 1 and again["peak"] == 1
+    assert again["added"] == 1 and again["drained_at"] is None
