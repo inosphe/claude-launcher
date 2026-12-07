@@ -996,6 +996,58 @@ def test_the_ref_read_keeps_the_ownership_filter(tmp_path, monkeypatch):
     assert work_checkout.by_branch(str(parent), "s2-r") == str(child)
 
 
+def _own_branch_by_walking(branch, session, sessions):
+    """The ownership rule as it read before claunch-lrt95.14.1: every known
+    name walked for a longer one that owns the branch."""
+    if not branch or not session or branch in work_checkout.TRUNKS:
+        return False
+    if not (branch == session or branch.startswith(session + "-")):
+        return False
+    return not any(len(o) > len(session) and o.startswith(session + "-") and
+                   (branch == o or branch.startswith(o + "-")) for o in sessions)
+
+
+@pytest.mark.parametrize("branch", [
+    "s2", "s2-r", "s2-r-round", "s2-round", "s2-fix/part", "s2-r/x", "s2--x",
+    "s20-x", "master", "s6451-qf5-10-gist", "s6451-qf5-gist", ""])
+@pytest.mark.parametrize("session", ["s2", "s2-r", "s6451-qf5", "s6451-qf5-10"])
+@pytest.mark.parametrize("names", [
+    frozenset(), frozenset({"s2"}), frozenset({"s2", "s2-r"}),
+    frozenset({"s2-r-round", "s2"}), frozenset({"s6451-qf5", "s6451-qf5-10"}),
+    frozenset({"s2-", "s2-fix/part"})])
+def test_ownership_by_set_lookup_matches_the_walk_over_every_name(branch, session, names):
+    """claunch-lrt95.14.1: the longer owner is looked up in the name set at
+    each ``-`` of the branch instead of walking ~3,000 names per row; the
+    answer is the walk's for every pairing here."""
+    assert (work_checkout._own_branch(branch, session, names) ==
+            _own_branch_by_walking(branch, session, names))
+    assert (work_checkout._own_branch(branch, session, list(names)) ==
+            _own_branch_by_walking(branch, session, names))
+
+
+def test_rows_of_one_repository_share_one_index_of_its_checkouts(tmp_path, monkeypatch):
+    """claunch-lrt95.14.1: ``by_branch`` runs once per live row, and each run
+    normalized every path of the worktree list (2,371 here) -- 70% of the
+    rail build's ``row.live.work``. Once the list is indexed, a second
+    session's lookup on the unchanged repository normalizes a few paths of
+    its own, not one per checkout, and reads no git list again."""
+    root, parent, old, new = _two_round_checkouts(tmp_path, monkeypatch)
+    for n in range(8):
+        _git(root, "worktree", "add", "-q", "-b", f"s9-{n}", str(tmp_path / f"s9-{n}"))
+    work_checkout._checkout_cache.clear()
+    assert work_checkout.by_branch(str(parent), "s2") == str(new)
+    seen = []
+    real_norm = work_checkout._norm
+    monkeypatch.setattr(work_checkout, "_norm",
+                        lambda p: seen.append(p) or real_norm(p))
+    calls = _counted_git(monkeypatch)
+    assert work_checkout.by_branch(str(parent), "s2") == str(new)
+    assert not [c for c in calls if c[1][:1] in (("worktree",), ("for-each-ref",))]
+    # 12 checkouts (main, parent, two rounds, eight others); the s2 lookup
+    # normalizes only its home and its own two candidates.
+    assert {os.path.basename(p) for p in seen} <= {parent.name, old.name, new.name}, seen
+
+
 def _later_round(tmp_path, branch, when="2026-04-01T00:00:00+0000"):
     """A checkout of ``branch`` for ``s2``, committed after both rounds of
     :func:`_two_round_checkouts`, so it is the one the answer must name."""

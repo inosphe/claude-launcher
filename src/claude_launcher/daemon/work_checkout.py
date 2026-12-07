@@ -89,6 +89,27 @@ class _RepoRead:
     when: float
     checkouts: Optional[List[Tuple[str, Optional[str]]]] = None
     heads: Optional[Dict[str, float]] = None
+    #: ``checkouts`` indexed once for :func:`by_branch` (claunch-lrt95.14.1):
+    #: see :func:`_checkout_index`.
+    index: Optional["_CheckoutIndex"] = None
+
+
+@dataclass
+class _CheckoutIndex:
+    """One repository's worktree list arranged for the per-row question
+    "which checkouts hold a branch this session may own".
+
+    ``main`` is the main checkout's normalized path. ``by_prefix`` maps every
+    name a branch could belong to -- the branch itself and each part before a
+    ``-`` -- to the checkouts carrying that branch, in list order, as
+    ``(path, branch, normalized path)``. :func:`by_branch` asked this once per
+    session row by normalizing all 2,371 paths of this machine's list and
+    testing each branch against every known session name: 70% of the rail
+    build's ``row.live.work`` in a replay of the 56 live rows (claunch-lrt95.14.1).
+    """
+
+    main: str
+    by_prefix: Dict[str, List[Tuple[str, str, str]]]
 
 
 #: common dir -> :class:`_RepoRead`. A repository's worktree list changes when
@@ -287,6 +308,34 @@ def _checkouts(home: str, *, include_main: bool = False) -> List[Tuple[str, Opti
     return [(p, b) for p, b in listed if _norm(p) != _norm(home)]
 
 
+def _checkout_index(home: str) -> Optional[_CheckoutIndex]:
+    """:class:`_CheckoutIndex` of ``home``'s repository, kept with its
+    worktree list (:func:`_repo_read`), or None when there is no list."""
+    mine = _repo(home)
+    if mine is None:
+        return None
+    hit = _repo_read(mine)
+    if hit.index is not None:
+        return hit.index
+    listed = hit.checkouts
+    if listed is None:
+        listed = _read_checkouts(home)
+        hit.checkouts = listed
+    if not listed:
+        return None
+    by_prefix: Dict[str, List[Tuple[str, str, str]]] = {}
+    for path, branch in listed:
+        if not branch:
+            continue
+        entry = (path, branch, _norm(path))
+        names = {branch}
+        names.update(branch[:i] for i, ch in enumerate(branch) if ch == "-")
+        for name in names:
+            by_prefix.setdefault(name, []).append(entry)
+    hit.index = _CheckoutIndex(main=_norm(listed[0][0]), by_prefix=by_prefix)
+    return hit.index
+
+
 def _heads(home: str) -> Optional[Dict[str, float]]:
     """Every local branch of ``home``'s repository -> its committer time, or
     None when git does not answer.
@@ -421,9 +470,16 @@ def _own_branch(branch: Optional[str], session: str,
         return False
     if not (branch == session or branch.startswith(session + "-")):
         return False
-    for other in sessions:
-        if (len(other) > len(session) and other.startswith(session + "-") and
-                (branch == other or branch.startswith(other + "-"))):
+    # A longer name that owns the branch is the branch itself or a part of it
+    # ending before a ``-``, past ``session + "-"``: looked up in the set
+    # instead of walking every known name (claunch-lrt95.14.1).
+    known = sessions if isinstance(sessions, (set, frozenset)) else set(sessions)
+    if not known:
+        return True
+    if branch != session and branch in known:
+        return False
+    for i in range(len(session) + 1, len(branch)):
+        if branch[i] == "-" and branch[:i] in known:
             return False
     return True
 
@@ -504,14 +560,14 @@ def by_branch(home: str, session: str) -> Optional[str]:
     # someone else's branch. The inherited case is the one with no answer
     # otherwise: the parent's checkout is not a trunk, so `resolve` refuses it
     # and the caller would measure the parent's round.
-    listed = _checkouts(home, include_main=True)
-    if not listed:
+    index = _checkout_index(home)
+    if index is None:
         return None
-    main_checkout = listed[0][0]
-    if _norm(home) == _norm(main_checkout):
+    here = _norm(home)
+    if here == index.main:
         return None
-    candidates = [(path, branch) for path, branch in _checkouts(home)
-                  if _own_branch(branch, session, names)]
+    candidates = [(path, branch) for path, branch, norm in index.by_prefix.get(session, ())
+                  if norm != here and _own_branch(branch, session, names)]
     if not candidates:
         return None
     # One read for every candidate's commit time (claunch-gfm8r): the call
