@@ -1528,7 +1528,7 @@ def test_a_descriptor_exhaustion_reason_says_which_limit(setup, monkeypatch):
     service, root, _, _ = setup
     completed(root / "s1c1012000000")
 
-    def starve(path, deadline=None):
+    def starve(path, deadline=None, reuse=False):
         raise OSError(24, "Too many open files")
 
     monkeypatch.setattr(ac, "_snapshot", starve)
@@ -1548,7 +1548,7 @@ def test_a_reason_that_is_not_descriptor_exhaustion_is_left_alone(setup, monkeyp
     service, root, _, _ = setup
     completed(root / "s1c1012000000")
 
-    def denied(path, deadline=None):
+    def denied(path, deadline=None, reuse=False):
         raise PermissionError(13, "Permission denied")
 
     monkeypatch.setattr(ac, "_snapshot", denied)
@@ -1652,3 +1652,107 @@ def test_a_tree_read_within_the_serial_window_is_not_given_to_threads(tmp_path, 
     monkeypatch.setattr(ac, "SERIAL_FIRST", 3600.0)
     ac._snapshot(tree)
     assert seen == {threading.get_ident()}
+
+
+# ---- claunch-lrt95.15.1: listings reused between plans, reads cancelled on failure ----
+
+def _counting_scandir(monkeypatch):
+    calls = []
+    real = os.scandir
+
+    def counting(path):
+        calls.append(path if isinstance(path, int) else os.fspath(path))
+        return real(path)
+
+    monkeypatch.setattr(ac.os, "scandir", counting)
+    return calls
+
+
+@pytest.fixture
+def listing_cache(monkeypatch):
+    """A cache that trusts a listing at once, and starts empty."""
+    monkeypatch.setattr(ac, "_LISTINGS", {})
+    monkeypatch.setattr(ac, "_listing_entries", 0)
+    monkeypatch.setattr(ac, "LISTING_SETTLE_NS", -1)
+
+
+def test_a_reused_listing_gives_the_fingerprint_of_a_full_read_after_every_kind_of_change(
+        tmp_path, monkeypatch, listing_cache):
+    tree = _tree(tmp_path / "tree")
+    full = lambda: ac._snapshot(tree)
+    reused = lambda: ac._snapshot(tree, reuse=True)
+    assert reused()["fingerprint"] == full()["fingerprint"]
+    calls = _counting_scandir(monkeypatch)
+    again = reused()
+    assert calls == []  # no directory is listed again
+    assert again["fingerprint"] == full()["fingerprint"]
+    inner = tree / "d1" / "inner"
+    steps = {
+        "size change in place": lambda: (inner / "f0.txt").write_text("a longer text than before"),
+        "file added": lambda: (inner / "new.txt").write_text("n"),
+        "file removed": lambda: (inner / "f1.txt").unlink(),
+        "file renamed": lambda: (inner / "f2.txt").rename(inner / "g2.txt"),
+        "directory added": lambda: (tree / "d3" / "extra").mkdir(),
+        "directory removed": lambda: (tree / "d0" / "inner" / "f0.txt").unlink(),
+    }
+    for label, change in steps.items():
+        change()
+        cached, fresh = reused(), full()
+        keys = ("fingerprint", "bytes", "files", "dirs")
+        assert {k: cached[k] for k in keys} == {k: fresh[k] for k in keys}, label
+
+def test_a_listing_read_close_to_the_directory_mtime_is_not_reused(tmp_path, monkeypatch):
+    """The clock tick of the mtime may still hold a later change: list again."""
+    monkeypatch.setattr(ac, "_LISTINGS", {})
+    monkeypatch.setattr(ac, "_listing_entries", 0)
+    tree = _tree(tmp_path / "tree")  # just made: its mtime is within the settle time
+    ac._snapshot(tree, reuse=True)
+    calls = _counting_scandir(monkeypatch)
+    ac._snapshot(tree, reuse=True)
+    assert len(calls) >= 5
+
+
+def test_plan_reuses_listings_and_apply_reads_the_disk(setup, monkeypatch, listing_cache):
+    service, root, _, _ = setup
+    mine = completed(root / "s1c1012000000")
+    (mine / "sub").mkdir()
+    (mine / "sub" / "more").write_text("abc")
+    first = service.plan("s1")
+    calls = _counting_scandir(monkeypatch)
+    second = service.plan("s1")
+    assert [c for c in calls if isinstance(c, str) and c.startswith(os.fspath(mine))] == []
+    assert first["items"][0]["fingerprint"] == second["items"][0]["fingerprint"]
+    calls.clear()
+    reads = []
+    real_list = ac._list_dir
+    monkeypatch.setattr(ac, "_list_dir", lambda path, st, reuse: (reads.append(reuse), real_list(path, st, reuse))[1])
+    service.apply("s1", second["plan_id"])
+    assert reads and not any(reads)  # apply listed directories from the disk, never the cache
+
+
+def test_a_failed_subtree_stops_the_reads_that_have_not_started(tmp_path, monkeypatch):
+    tree = _tree(tmp_path / "tree", subdirs=12)
+    os.mkfifo(tree / "d0" / "inner" / "pipe")  # a special file fails its subtree
+    started = []
+    real = ac._walk_part
+
+    def spy(base, start, *args, **kwargs):
+        started.append(start)
+        time.sleep(0.05)
+        return real(base, start, *args, **kwargs)
+
+    monkeypatch.setattr(ac, "_walk_part", spy)
+    monkeypatch.setattr(ac, "SERIAL_FIRST", 0.0)
+    monkeypatch.setattr(ac, "WALK_WORKERS", 1)
+    with pytest.raises(ac.CleanupError, match="special file"):
+        ac._snapshot(tree)
+    assert len(started) < 12
+
+
+def test_a_read_in_progress_stops_when_the_tree_is_cancelled(tmp_path):
+    tree = _tree(tmp_path / "tree")
+    cancel = threading.Event()
+    cancel.set()
+    base = os.fspath(tree)
+    with pytest.raises(ac.CleanupError, match="another subtree"):
+        ac._walk_part(base, base, False, tree, False, None, False, cancel)

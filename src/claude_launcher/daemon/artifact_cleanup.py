@@ -169,35 +169,85 @@ WALK_WORKERS = 8
 SERIAL_FIRST = 1.0
 
 
+#: Directory listings kept between plans, by path: ``(dev, inode, mtime_ns,
+#: read_at_ns, sorted entry names, names of the entries that are directories)``.
+#: A directory's mtime changes when an entry is added, removed or renamed in it,
+#: so an unchanged directory is not listed again; every entry is still
+#: ``lstat``-ed on each plan, so a size or mtime change of a file shows at
+#: once (claunch-lrt95.15.1). The cache is for plan only: apply reads the disk.
+_LISTINGS: dict = {}
+#: Entries (names) kept at most; past it the cache is emptied.
+LISTING_CACHE_ENTRIES = 400_000
+#: A listing read within this many ns of the directory's mtime is not reused:
+#: the clock tick of the mtime may still have held a later change.
+LISTING_SETTLE_NS = 2_000_000_000
+_listing_entries = 0
+
+
+def _list_dir(path: str, st, reuse: bool):
+    """Sorted names in ``path`` and the sorted subset that are directories."""
+    global _listing_entries
+    if reuse:
+        hit = _LISTINGS.get(path)
+        if hit and hit[:3] == (st.st_dev, st.st_ino, st.st_mtime_ns):
+            return hit[4], hit[5]
+    read_at = time.time_ns()
+    dirs, names = [], []
+    with os.scandir(path) as entries:
+        for entry in entries:
+            names.append(entry.name)
+            if entry.is_dir():
+                dirs.append(entry.name)
+    names.sort()
+    dirs.sort()
+    if not reuse:
+        return names, dirs
+    if read_at - st.st_mtime_ns > LISTING_SETTLE_NS:
+        if _listing_entries > LISTING_CACHE_ENTRIES:
+            _LISTINGS.clear()
+            _listing_entries = 0
+        _listing_entries += len(names)
+        _LISTINGS[path] = (st.st_dev, st.st_ino, st.st_mtime_ns, read_at, names, dirs)
+    else:
+        _LISTINGS.pop(path, None)
+    return names, dirs
+
+
 def _walk_part(base: str, start: str, shallow: bool, path: Path, worktree: bool,
-               deadline: float | None):
+               deadline: float | None, reuse: bool = False,
+               cancel: threading.Event | None = None):
     """Digest the entries below ``start``; names stay relative to ``base``.
 
     ``shallow`` reads only ``start``'s own entries and also returns the
     subdirectories to read next. The parts are joined in a fixed order by
     :func:`_snapshot`, so the fingerprint does not depend on thread timing.
+    The walk is depth first with sorted names, as ``os.walk`` was, so the
+    digest of a tree is the same whether or not a listing came from the cache.
     """
     digest = hashlib.sha256()
     size = files = dirs_seen = 0
     children = []
-    for root, dirs, names in os.walk(start, followlinks=False, onerror=_walk_error):
+    stack = [(start, os.lstat(start))]
+    while stack:
+        root, root_st = stack.pop()
         if deadline is not None and time.monotonic() > deadline:
             raise CleanupError("not measured within the plan's time budget; request a new plan")
+        if cancel is not None and cancel.is_set():
+            raise CleanupError("not measured: another subtree of this tree failed")
         # Relative names by slicing: Path.relative_to per entry was most of
         # the plan's CPU time on large basetemps (claunch-30rkn).
         prefix = "" if root == base else root[len(base) + 1:] + os.sep
-        dirs.sort()
-        for name in sorted(dirs + names):
+        names, listed_dirs = _list_dir(root, root_st, reuse)
+        listed = set(listed_dirs)
+        descend = []
+        for name in names:
             item = os.path.join(root, name)
             relative = prefix + name
             st = os.lstat(item)
             if _is_link(st):
                 # A link inside the tree is unlinked, never followed: only the
                 # link and its target string are evidence, so a retargeted link
-                # changes the fingerprint. os.walk enters a Windows junction
-                # unless it is pruned here.
-                if name in dirs:
-                    dirs.remove(name)
+                # changes the fingerprint. A Windows junction is not entered.
                 digest.update(repr((relative, "link", st.st_ino,
                                     st.st_mtime_ns, os.readlink(item))).encode())
                 continue
@@ -220,13 +270,22 @@ def _walk_part(base: str, start: str, shallow: bool, path: Path, worktree: bool,
                 size += st.st_size
             else:
                 dirs_seen += 1
+                if name in listed:
+                    descend.append((item, st))
         if shallow:
-            children = [os.path.join(root, name) for name in dirs]
+            children = [item for item, _ in descend]
             break
+        stack.extend(reversed(descend))
     return digest.hexdigest(), size, files, dirs_seen, children
 
 
-def _snapshot(path: Path, deadline: float | None = None) -> dict:
+def _snapshot(path: Path, deadline: float | None = None, reuse: bool = False) -> dict:
+    """Fingerprint and size of the tree at ``path``.
+
+    ``reuse`` lets a directory whose mtime is unchanged since its last listing
+    skip the listing; the fingerprint is the same as a full read (a test holds
+    that). Apply passes ``False``: what it deletes is judged on the disk.
+    """
     _plain(path)
     # A preview worktree (a top-level .git file) keeps the strict rule: its
     # removal goes through git, and nested worktrees inside it are not ours.
@@ -234,12 +293,13 @@ def _snapshot(path: Path, deadline: float | None = None) -> dict:
     worktree = os.path.lexists(top) and _regular(top)
     base = os.fspath(path)
     started = time.monotonic()
-    first, size, files, dirs_seen, children = _walk_part(base, base, True, path, worktree, deadline)
+    first, size, files, dirs_seen, children = _walk_part(
+        base, base, True, path, worktree, deadline, reuse)
     parts = [first]
     index = 0
     while index < len(children) and time.monotonic() - started < SERIAL_FIRST:
         part, part_size, part_files, part_dirs, _ = _walk_part(
-            base, children[index], False, path, worktree, deadline)
+            base, children[index], False, path, worktree, deadline, reuse)
         parts.append(part)
         size += part_size
         files += part_files
@@ -247,8 +307,11 @@ def _snapshot(path: Path, deadline: float | None = None) -> dict:
         index += 1
     rest = children[index:]
     if rest:
-        with ThreadPoolExecutor(max_workers=min(WALK_WORKERS, len(rest))) as pool:
-            futures = [pool.submit(_walk_part, base, child, False, path, worktree, deadline)
+        cancel = threading.Event()
+        pool = ThreadPoolExecutor(max_workers=min(WALK_WORKERS, len(rest)))
+        try:
+            futures = [pool.submit(_walk_part, base, child, False, path, worktree,
+                                   deadline, reuse, cancel)
                        for child in rest]
             # Joined in directory order, so a failure reports the first
             # subtree in that order and the digest never depends on timing.
@@ -258,6 +321,14 @@ def _snapshot(path: Path, deadline: float | None = None) -> dict:
                 size += part_size
                 files += part_files
                 dirs_seen += part_dirs
+        except BaseException:
+            # Reads not started are dropped and a running one stops at its
+            # next directory, so the failure is reported without waiting for
+            # the rest of the tree (claunch-lrt95.15.1).
+            cancel.set()
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
     digest = hashlib.sha256()
     digest.update("".join(parts).encode())
     st = path.stat()
@@ -428,12 +499,12 @@ class Cleanup:
                 result.append((path, reason))
         return result
 
-    def _item(self, path, repo, reserved="", deadline=None, stats=None):
+    def _item(self, path, repo, reserved="", deadline=None, stats=None, reuse=False):
         row = {"path": str(path), "status": "cleanup_pending"}
         try:
             if reserved:
                 raise CleanupError(reserved)
-            snapshot = _snapshot(path, deadline)
+            snapshot = _snapshot(path, deadline, reuse)
             # Walk statistics go to the plan's log line, not into the row.
             dirs, seconds = snapshot.pop("dirs"), snapshot.pop("seconds")
             if stats is not None:
@@ -493,7 +564,7 @@ class Cleanup:
         deadline = started + budget
         token = secrets.token_hex(16)
         stats = {"dirs": 0, "files": 0, "bytes": 0, "walk": 0.0}
-        items = [self._item(p, repo, why, deadline, stats)
+        items = [self._item(p, repo, why, deadline, stats, reuse=True)
                  for p, why in self._candidates(session, scratch, root, repo)]
         # One INFO line per plan, so a slow /api/artifact-cleanup request can be
         # attributed to a session and to what its walk had to read
