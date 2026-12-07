@@ -8993,8 +8993,10 @@ SETTLED_DELEGATIONS = ("returned", "failed", "cancelled", "timeout", "rerouted")
 def quiescent(r: Run) -> bool:
     """Whether the clock has nothing to do for ``r`` until something writes it.
 
-    The daemon's clock skips a held driver's slot while this holds and the
-    slot's files are unchanged (:class:`..daemon.cflow2_clock.CflowV2Clock`):
+    The daemon's clock skips a held or live driver's slot while this holds,
+    the slot's files are unchanged and the clock owes the slot no re-nudge or
+    MCP liveness check (:class:`..daemon.cflow2_clock.CflowV2Clock`,
+    claunch-lrt95.8):
     a held session's run waits on a person's answer, an agent that is not
     there, or nothing at all. Everything that moves such a run is a write -- an answer
     from the CLI or the dashboard, the driver's own call once it is woken --
