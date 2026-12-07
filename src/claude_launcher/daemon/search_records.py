@@ -5,6 +5,7 @@ make repeated imports idempotent; updated reports retain their original ID.
 """
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
 import sqlite3
@@ -16,20 +17,48 @@ change_hooks = []
 
 _mark_lock = threading.Lock()
 _mark_last = 0
+#: ``(mark, session name)`` for the latest stamps, oldest first, so a reader
+#: holding a mark can ask which sessions were stamped after it
+#: (:func:`marked_since`). Bounded: a reader that fell further behind than
+#: this is told so and looks at every session.
+MARK_LOG = 1 << 16
+_mark_log = collections.deque(maxlen=MARK_LOG)
 
 
-def next_mark() -> int:
-    """A number no earlier call returned, for a record writer to stamp a
-    session's records with whenever it saves them (claunch-lrt95.8.2).
+def next_mark(name: str) -> int:
+    """A number no earlier call returned, for a record writer to stamp
+    ``name``'s records with whenever it saves them (claunch-lrt95.8.2).
 
     The corpus pass keeps the stamps it wrote under and skips a session whose
     stamps are the same on the next pass. One process-wide counter, so a
     cache entry that is dropped and read back gets a stamp its earlier life
-    never had, and a lock because the daemon runs free-threaded."""
+    never had, and a lock because the daemon runs free-threaded. The stamp is
+    logged with the session's name, so the pass asks only the sessions
+    stamped since its last pass (claunch-lrt95.23.1)."""
     global _mark_last
     with _mark_lock:
         _mark_last += 1
+        _mark_log.append((_mark_last, name))
         return _mark_last
+
+
+def marked_since(cursor: int):
+    """``(names, last)``: the sessions stamped after mark ``cursor``, and the
+    newest mark to pass as ``cursor`` next time. ``names`` is None when the
+    log no longer reaches back to ``cursor``. Reads only the stamps taken
+    since ``cursor``."""
+    with _mark_lock:
+        last = _mark_last
+        if cursor >= last:
+            return set(), last
+        if not _mark_log or _mark_log[0][0] > cursor + 1:
+            return None, last
+        names = set()
+        for mark, name in reversed(_mark_log):
+            if mark <= cursor:
+                break
+            names.add(name)
+        return names, last
 
 
 @contextmanager

@@ -473,7 +473,7 @@ class Observer:
             row = self._read_session_file(name)
             if row is not None:
                 self.data["sessions"][name] = row
-                self.marks[name] = search_records.next_mark()
+                self.marks[name] = search_records.next_mark(name)
                 _index(name, row.get("events", []))
         return self.data["sessions"].get(name, {})
 
@@ -513,7 +513,7 @@ class Observer:
             self.loaded.add(name)
             if row is not None:
                 self.data["sessions"][name] = row
-                self.marks[name] = search_records.next_mark()
+                self.marks[name] = search_records.next_mark(name)
 
     def session_path(self, name):
         return self.path.parent / "observer" / (hashlib.sha256(name.encode()).hexdigest() + ".json")
@@ -521,7 +521,7 @@ class Observer:
     def save(self, name=None):
         for n, row in self.data["sessions"].items():
             if name is None or n == name:
-                self.marks[n] = search_records.next_mark()
+                self.marks[n] = search_records.next_mark(n)
                 _index(n, row.get("events", []))
                 if row.get("summary"):
                     _capture(n, "summary", {"summary": row["summary"], "state": row.get("state")}, row.get("generated_at", ""))

@@ -23,9 +23,9 @@ log = logging.getLogger(__name__)
 LIMIT = 200
 
 
-def _next_mark():
+def _next_mark(name):
     from . import search_records
-    return search_records.next_mark()
+    return search_records.next_mark(name)
 
 
 def timestamp(value):
@@ -132,7 +132,7 @@ class Events:
         with self._lock:
             if key not in self.cache:
                 self.cache[key] = self._read(key)
-                self.marks[key] = _next_mark()
+                self.marks[key] = _next_mark(key[0])
             return self.cache[key]
 
     def mark(self, session):
@@ -150,7 +150,7 @@ class Events:
             rows = self.rows(session)
             rows.append(event)
             del rows[:-LIMIT]
-            self.marks[key] = _next_mark()
+            self.marks[key] = _next_mark(key[0])
             # The cache is current from here, so a reader sees the row at once.
             # The file and the index are written by the writer thread.
             first = key not in self._dirty
