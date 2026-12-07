@@ -6393,3 +6393,46 @@ def test_the_family_is_read_on_the_board_the_issue_was_found_on(home, tmp_path, 
             await client.close()
 
     asyncio.run(run())
+
+
+# --------------------------------------------------------------------------- #
+# bd export is a read (claunch-lrt95.11)
+# --------------------------------------------------------------------------- #
+def test_an_export_through_board_br_is_a_read(repo, tmp_path):
+    """The search corpus reads a whole board with ``export -o <file>``. Through
+    the real :meth:`Board.br` that must take the read path: no board lock (an
+    export runs 12-18 s on the live board and a write behind it would wait),
+    no ``invalidate`` (it would drop the listing cache, and with it the
+    store-marker cache of claunch-lrt95.7, so the next poll forks a fresh
+    ``list``) and no write hook (the RAG queue and the backup debounce would
+    see a write that never happened). An ``update`` beside it is the control:
+    the same board, the same hooks, the write path."""
+    calls: list = []
+
+    async def fake_run(argv, cwd):
+        calls.append(list(argv))
+        return 0, "", ""
+
+    board = beads_mod.Board(fake_run, root_for=lambda cwd: repo if cwd else None)
+    invalidated: list = []
+    real_invalidate = board.invalidate
+
+    def spy(root):
+        invalidated.append(root)
+        return real_invalidate(root)
+
+    board.invalidate = spy
+    hooked: list = []
+    board.write_hooks.append(hooked.append)
+    out = tmp_path / "rag" / "export" / "corpus-1.jsonl"
+
+    async def run():
+        await board.br(repo, ["export", "-o", str(out)])
+        assert any("export" in argv for argv in calls), calls
+        assert invalidated == [] and hooked == []
+        assert str(repo) not in board._locks
+        await board.br(repo, ["update", "x-1", "--status", "closed"], actor="s1")
+        assert invalidated == [repo] and hooked == [repo]
+        assert str(repo) in board._locks
+
+    asyncio.run(run())

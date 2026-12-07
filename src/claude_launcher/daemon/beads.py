@@ -615,9 +615,16 @@ def _reads_only(args: Sequence[str]) -> bool:
     own polling would throw away what it just paid for. ``dep`` is the verb that
     is both -- ``dep list`` is how the hierarchy is read and ``dep add`` is how
     it is written -- so it is settled on the subcommand rather than the verb.
+
+    ``export`` writes a file of the caller's choosing and nothing on the
+    board: on a bd 1.3.4 board its ``vc status`` commit and ``vc log`` count
+    are the same before and after (claunch-lrt95.11). The search corpus runs
+    it to read a whole board at once; as a write it held the board lock for
+    the 12-18 s export, dropped the board's listing cache and ran the write
+    hooks for a write that never happened.
     """
     verb = args[0]
-    if verb in ("list", "show", "search"):
+    if verb in ("list", "show", "search", "export"):
         return True
     sub = args[1] if len(args) > 1 else ""
     if verb == "comments":
