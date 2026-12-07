@@ -300,7 +300,7 @@ def test_text_assets_are_gzipped_when_the_client_accepts_them(home, tmp_path):
 
 def test_the_compression_gate(home):
     """What qualifies, decided before a body is spent on it: only 200
-    answers to GET/HEAD of a text content type, only with gzip offered."""
+    answers to GET of a text content type, only with gzip offered."""
 
     from types import SimpleNamespace
 
@@ -327,6 +327,9 @@ def test_the_compression_gate(home):
     assert _wants_gzip(req(path="/static/logo.png"), resp()) is False
     assert _wants_gzip(req(), resp(status=304)) is False
     assert _wants_gzip(req(method="POST"), resp()) is False
+    # HEAD has no body to encode, and an encoded HEAD leaks the compressor's
+    # flush onto the connection (claunch-lrt95.9.1).
+    assert _wants_gzip(req(method="HEAD"), resp()) is False
     # A revalidating load answers 304 with no body; it must not carry a
     # Content-Encoding promise either (the 304 stamps whatever coding is
     # enabled, body or no body).
@@ -529,3 +532,43 @@ def test_the_idle_judgement_needs_no_version_specific_attribute(home, tmp_path):
     assert _busy(
         _Aiohttp3100Protocol(waiting_for_request=True, cancelled=True)
     ) is True, "a consumed waiter is not idle"
+
+
+def test_a_head_answer_carries_no_body_when_gzip_is_offered(home, tmp_path):
+    """A HEAD answer is headers alone, gzip offered or not
+    (claunch-lrt95.9.1).
+
+    With compression enabled, aiohttp finishes a HEAD answer by flushing its
+    compressor: an empty gzip stream, 20 bytes, goes out after the headers.
+    A client that reuses the connection then reads ``1f 8b ...`` where the
+    next status line should be ("Bad status line"). Two HEADs on one socket
+    show it: everything after the first head must be the second head.
+    """
+
+    async def run():
+        client = await _serve(build_app(_manager(), "sekrit", started_at=time.monotonic()))
+        try:
+            port = client.server.port
+            for path in ("/static/style.css", "/static/app.js", "/"):
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                try:
+                    one = (f"HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                           f"Accept-Encoding: gzip\r\n")
+                    writer.write((one + "\r\n" + one + "Connection: close\r\n\r\n").encode())
+                    await writer.drain()
+                    data = await asyncio.wait_for(reader.read(), 5)
+                finally:
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except (ConnectionResetError, OSError):
+                        pass
+                first, sep, rest = data.partition(b"\r\n\r\n")
+                assert sep and first.startswith(b"HTTP/1.1 200"), (path, data[:200])
+                assert rest.startswith(b"HTTP/1.1 200"), (path, rest[:40])
+                assert rest.endswith(b"\r\n\r\n") and rest.count(b"\r\n\r\n") == 1, (
+                    path, rest[-40:])
+        finally:
+            await client.close()
+
+    asyncio.run(run())

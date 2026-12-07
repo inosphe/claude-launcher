@@ -637,8 +637,18 @@ def _wants_gzip(request: web.Request, response: web.StreamResponse) -> bool:
     copy skips compression: the 304 needs nothing, and a changed file's 200
     is the rare, self-healing case (the next load holds the fresh copy and
     revalidates normally).
+
+    A HEAD answer is never encoded. aiohttp finishes an encoded answer by
+    flushing its compressor, and for HEAD that flush still goes out: an
+    empty gzip stream, 20 bytes, after the headers. A client that reuses
+    the connection reads them where the next status line should be ("Bad
+    status line", claunch-lrt95.9.1). HEAD answers with the identity
+    headers instead; it carries no body for the coding to describe. Its
+    headers then differ from GET's (no Content-Encoding, the file's own
+    Content-Length), which RFC 9110 allows (a SHOULD): announcing gzip
+    would need the encoded length, and only compressing the file gives it.
     """
-    if request.method not in ("GET", "HEAD"):
+    if request.method != "GET":
         return False
     if response.status != 200:
         return False
