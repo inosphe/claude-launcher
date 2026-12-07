@@ -17621,6 +17621,21 @@ async def _create_session_held(request: web.Request, body: dict,
             sdef = SessionDef.from_dict(definition)
         except (KeyError, ValueError, TypeError) as exc:
             return 400, {"error": f"bad session definition: {exc}"}
+        if settled_auto is None and not str(sdef.name or "").strip():
+            # An automatic name is settled here, off the loop and still under
+            # the stage lock, as the worktree branch above does: the counter
+            # file, the candidate's directory and -- for a parent's first
+            # child -- every sessions root's mtime are disk reads that stage()
+            # would otherwise make on the loop (claunch-lrt95.16.1). stage()
+            # then only checks the filled-in name, and ``auto`` keeps it a
+            # counter's name. A hand-given name reads no disk to settle.
+            try:
+                settled = await asyncio.to_thread(
+                    manager.settle_name, "", parent=sdef.parent or None)
+            except ManagerError as exc:
+                return 409 if "already exists" in str(exc) else 400, {"error": str(exc)}
+            sdef = SessionDef.from_dict({**sdef.to_dict(), "name": settled})
+            settled_auto = True
         try:
             session = manager.stage(sdef, auto=settled_auto)
         except ManagerError as exc:

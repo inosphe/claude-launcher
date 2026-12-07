@@ -16,7 +16,9 @@ What holds here:
 * a directory made by someone else (another instance, the CLI, a person) is
   counted on the next question, and an unchanged root is not read again;
 * 10,000 directories with a slow ``stat`` answer in under 100 ms;
-* both routes that settle a name keep the loop ticking while it is slow.
+* every route that settles a name -- the check, a worktree create and an
+  ordinary create (claunch-lrt95.16.1) -- keeps the loop ticking while it is
+  slow.
 """
 
 from __future__ import annotations
@@ -273,4 +275,55 @@ def test_the_create_route_settles_a_worktree_name_off_the_loop(
         "/api/sessions",
         {"beads": False, "worktree": "", "cwd": str(plain)})
     assert status >= 400, doc
+    assert lag < LAG_LIMIT, f"loop lag {lag:.3f}s during a {SLOW}s name settle"
+
+
+
+def _slow_auto_names(monkeypatch):
+    """Slow the half of a settle that reads the disk -- the counter's next
+    name -- and leave the check of a filled-in name as it is, since stage()
+    still makes that check on the loop and it reads nothing."""
+    for attr in ("auto_name", "auto_child_name"):
+        real = getattr(SessionManager, attr)
+
+        def slow(self, *args, _real=real, **kwargs):
+            time.sleep(SLOW)
+            return _real(self, *args, **kwargs)
+
+        monkeypatch.setattr(SessionManager, attr, slow)
+
+
+_PY_CHILD = "import sys\nfor line in sys.stdin:\n    print(line.strip())\n"
+
+
+def _register_py_profile() -> None:
+    """A profile whose harness is a plain python loop, so a create gets past
+    the profile check to stage() (``tests/test_session_check_workspace.py``)."""
+    import sys
+
+    from claude_launcher import lineage, profile, store
+
+    store.update(lambda doc: doc.update(
+        {"harnesses": {"py": {"command": [sys.executable, "-u", "-c", _PY_CHILD]}}}))
+    if not profile.resolve("py").exists():
+        lineage.set_harness(profile.create("py"), "py")
+
+
+@pytest.mark.parametrize("extra, name", [
+    ({}, "s0"),
+    ({"parent": "boss"}, "boss-a"),
+], ids=["root", "child"])
+def test_the_create_route_settles_an_automatic_name_off_the_loop(
+    home, monkeypatch, tmp_path, extra, name,
+):
+    """A create with no worktree and no name -- the form's and the CLI's
+    ordinary one -- settles the counter's next name before stage() reserves
+    it (claunch-lrt95.16.1). It used to settle inside stage(), on the loop:
+    0.497 s of lag for this 0.5 s settle."""
+    _register_py_profile()
+    _slow_auto_names(monkeypatch)
+    lag, (status, doc) = _post_lag("/api/sessions", {
+        "beads": False, "profile": "py", "cwd": str(tmp_path), **extra})
+    assert status < 300, doc
+    assert doc["name"] == name, doc
     assert lag < LAG_LIMIT, f"loop lag {lag:.3f}s during a {SLOW}s name settle"
