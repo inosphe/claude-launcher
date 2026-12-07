@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 from claude_launcher import projects, store, workspaces
 from claude_launcher.daemon.harness import SessionDef
@@ -159,11 +160,25 @@ def test_a_session_is_filed_under_its_project_and_starts_in_its_default(home, tm
 
     async def run():
         mgr = _manager()
+        # A create answers before its launch and registry write are done
+        # unless it asks to wait (claunch-6qhv4), and flush_persist cannot see
+        # a write that has not been handed to the persist worker yet: the
+        # records read below come from creates that wait. The write is slowed
+        # so a create that does not wait loses that race every time, instead
+        # of under a sweep's load only (claunch-7eoj4, claunch-ahzed).
+        launch_disk_writes = mgr._launch_disk_writes
+
+        def slow_launch_disk_writes(session):
+            time.sleep(0.3)
+            launch_disk_writes(session)
+
+        mgr._launch_disk_writes = slow_launch_disk_writes
         mm = MeshManager(mgr, root=tmp_path / "mesh")
         client = await _serve(mgr, mm)
         try:
             resp = await client.post("/api/sessions", headers=BEARER, json={
                 "name": "filed", "profile": "py", "project": "launcher", "beads": False,
+                "wait": True,
             })
             doc = await resp.json()
             assert resp.status == 201, doc
@@ -173,7 +188,7 @@ def test_a_session_is_filed_under_its_project_and_starts_in_its_default(home, tm
             # an explicit directory wins: the default is a default
             resp = await client.post("/api/sessions", headers=BEARER, json={
                 "name": "placed", "profile": "py", "project": "launcher",
-                "cwd": str(tmp_path), "beads": False,
+                "cwd": str(tmp_path), "beads": False, "wait": True,
             })
             doc = await resp.json()
             assert resp.status == 201, doc
