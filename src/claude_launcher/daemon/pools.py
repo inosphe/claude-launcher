@@ -119,62 +119,6 @@ def background_size(configured: int = 0) -> int:
     return max(2, min(8, (os.cpu_count() or 1) // 4))
 
 
-def install(loop: asyncio.AbstractEventLoop, cfg: dict) -> dict:
-    """Size the loop's default executor and create the background pool.
-
-    Returns the sizes in force. Called once from ``_serve``; a second call
-    replaces the background pool and leaves the old one to drain.
-    """
-    global _background, _sessions_assemble
-    n_inter = interactive_size(int(cfg.get("thread_pool_interactive") or 0))
-    n_back = background_size(int(cfg.get("thread_pool_background") or 0))
-    # Both pools count each job's CPU by what ran and who submitted it
-    # (claunch-t7d3w, daemon/executor_meter.py); CLAUNCH_EXECUTOR_METER=0 makes
-    # them plain ThreadPoolExecutors.
-    loop.set_default_executor(executor_meter.make_pool("interactive", n_inter))
-    old, _background = _background, executor_meter.make_pool("background", n_back)
-    if old is not None:
-        old.shutdown(wait=False)
-    with _sessions_assemble_lock:
-        old, _sessions_assemble = (
-            _sessions_assemble, executor_meter.make_pool(SESSIONS_ASSEMBLE, 1))
-    if old is not None:
-        old.shutdown(wait=False)
-    global _cflow2_start
-    with _cflow2_start_lock:
-        old, _cflow2_start = (
-            _cflow2_start, executor_meter.make_pool(CFLOW2_START, CFLOW2_START_WORKERS))
-    if old is not None:
-        old.shutdown(wait=False)
-    return {"interactive": n_inter, "background": n_back}
-
-
-#: The thread name prefix and meter name of :func:`sessions_assemble`.
-SESSIONS_ASSEMBLE = "sessions-assemble"
-
-
-def sessions_assemble() -> ThreadPoolExecutor:
-    """The one worker thread the session list's assembly runs on.
-
-    Not the default executor: ``GET /api/sessions`` is the daemon's hottest
-    read, and a thread of its own keeps its hops in order and out of the pool
-    every other request shares (claunch-0ephi.10). :func:`install` makes it a
-    metered pool of its own -- still one thread, still its own queue -- so its
-    seconds show in ``/api/daemon/executor`` and in a slow request's log line
-    (claunch-lrt95.4). Without :func:`install` (tests that drive a handler
-    without ``_serve``) it is a plain one-thread pool made on first use.
-    """
-    global _sessions_assemble
-    pool = _sessions_assemble
-    if pool is not None:
-        return pool
-    with _sessions_assemble_lock:
-        if _sessions_assemble is None:
-            _sessions_assemble = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix=SESSIONS_ASSEMBLE)
-        return _sessions_assemble
-
-
 #: The thread name prefix and meter name of :func:`cflow2_start`.
 CFLOW2_START = "cflow2-start"
 #: Its workers. A start is rare and two on one scope serialize on its slot
@@ -211,6 +155,62 @@ async def on(pool: ThreadPoolExecutor, func: Callable[..., T], /, *args: Any,
     ctx = contextvars.copy_context()
     call = functools.partial(ctx.run, func, *args, **kwargs)
     return await asyncio.get_running_loop().run_in_executor(pool, call)
+
+
+def install(loop: asyncio.AbstractEventLoop, cfg: dict) -> dict:
+    """Size the loop's default executor and create the background pool.
+
+    Returns the sizes in force. Called once from ``_serve``; a second call
+    replaces the background pool and leaves the old one to drain.
+    """
+    global _background, _sessions_assemble
+    n_inter = interactive_size(int(cfg.get("thread_pool_interactive") or 0))
+    n_back = background_size(int(cfg.get("thread_pool_background") or 0))
+    # Both pools count each job's CPU by what ran and who submitted it
+    # (claunch-t7d3w, daemon/executor_meter.py); CLAUNCH_EXECUTOR_METER=0 makes
+    # them plain ThreadPoolExecutors.
+    loop.set_default_executor(executor_meter.make_pool("interactive", n_inter))
+    old, _background = _background, executor_meter.make_pool("background", n_back)
+    if old is not None:
+        old.shutdown(wait=False)
+    global _cflow2_start
+    with _cflow2_start_lock:
+        old, _cflow2_start = (
+            _cflow2_start, executor_meter.make_pool(CFLOW2_START, CFLOW2_START_WORKERS))
+    if old is not None:
+        old.shutdown(wait=False)
+    with _sessions_assemble_lock:
+        old, _sessions_assemble = (
+            _sessions_assemble, executor_meter.make_pool(SESSIONS_ASSEMBLE, 1))
+    if old is not None:
+        old.shutdown(wait=False)
+    return {"interactive": n_inter, "background": n_back}
+
+
+#: The thread name prefix and meter name of :func:`sessions_assemble`.
+SESSIONS_ASSEMBLE = "sessions-assemble"
+
+
+def sessions_assemble() -> ThreadPoolExecutor:
+    """The one worker thread the session list's assembly runs on.
+
+    Not the default executor: ``GET /api/sessions`` is the daemon's hottest
+    read, and a thread of its own keeps its hops in order and out of the pool
+    every other request shares (claunch-0ephi.10). :func:`install` makes it a
+    metered pool of its own -- still one thread, still its own queue -- so its
+    seconds show in ``/api/daemon/executor`` and in a slow request's log line
+    (claunch-lrt95.4). Without :func:`install` (tests that drive a handler
+    without ``_serve``) it is a plain one-thread pool made on first use.
+    """
+    global _sessions_assemble
+    pool = _sessions_assemble
+    if pool is not None:
+        return pool
+    with _sessions_assemble_lock:
+        if _sessions_assemble is None:
+            _sessions_assemble = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix=SESSIONS_ASSEMBLE)
+        return _sessions_assemble
 
 
 def shutdown() -> None:
