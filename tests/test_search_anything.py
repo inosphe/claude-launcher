@@ -2764,8 +2764,11 @@ def test_a_two_board_corpus_keeps_each_board_cached_across_passes(tmp_path):
     same time. The relay board never takes ``--include-comments``, so the two
     boards carry records of different shapes in one pass -- the cache keys its
     shape per board (claunch-cfvwg.5 review). A shape held for the whole
-    corpus emptied every board's cache on every pass, and the relay board's
-    4,464 issues were re-read as ~112 ``bd show`` batches each time."""
+    corpus emptied every board's cache on every pass, so the second pass read
+    both boards again. The counts quoted when the fix landed (a relay board's
+    ~4.5k issues re-read as ~112 ``bd show`` batches) came from a reviewer's
+    two-board run in their own ``.venv``; this test's fixture holds one issue
+    per board and does not measure them."""
     corpus, Board, _, _ = _two_board_corpus(tmp_path)
 
     asyncio.run(corpus.docs())
