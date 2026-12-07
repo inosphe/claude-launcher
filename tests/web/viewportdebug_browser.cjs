@@ -5,9 +5,11 @@
      1. without `?debug=viewport` no overlay exists and nothing is stored;
      2. with `?debug=viewport` the overlay lists the nine readings, takes no
         pointer input, and its innerHeight reading follows a resize;
-     3. the request is kept in localStorage, so a later load without the
-        parameter still shows it, and `?debug=off` removes it again;
-     4. the overlay changes no layout: #layout has the same height with it
+     3. the request is not stored: a later load without the parameter has no
+        overlay, and nothing is written to localStorage;
+     4. a value an earlier version stored in localStorage does not turn the
+        overlay on and is removed on load;
+     5. the overlay changes no layout: #layout has the same height with it
         on as with it off. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -78,7 +80,7 @@ const layoutHeight = (page) => page.evaluate(
       await context.close();
     }
 
-    // 2 and 4. on with the parameter
+    // 2 and 5. on with the parameter
     {
       const context = await fresh();
       const { page, errors } = await open(context, "?debug=viewport");
@@ -102,18 +104,23 @@ const layoutHeight = (page) => page.evaluate(
       }, null, { timeout: HARNESS_TIMEOUT });
       assert.deepEqual(errors, []);
 
-      // 3. kept for the next load, removed by ?debug=off
+      // 3. nothing is kept: the parameter was on this load only
+      assert.equal(await page.evaluate(() => localStorage.getItem("claunch.debugViewport")), null,
+        "the request is not stored");
       const again = await open(context, "");
-      assert.ok(await readings(again.page), "a later load without the parameter still shows it");
+      assert.equal(await readings(again.page), null, "a later load without the parameter has no overlay");
       assert.deepEqual(again.errors, []);
-      const off = await open(context, "?debug=off");
-      assert.equal(await readings(off.page), null, "?debug=off hides it");
-      assert.equal(await off.page.evaluate(() => localStorage.getItem("claunch.debugViewport")), null,
-        "?debug=off clears the stored request");
-      assert.deepEqual(off.errors, []);
+
+      // 4. a value an earlier version stored neither turns it on nor stays
+      await again.page.evaluate(() => localStorage.setItem("claunch.debugViewport", "1"));
+      const old = await open(context, "");
+      assert.equal(await readings(old.page), null, "an old stored request does not turn it on");
+      assert.equal(await old.page.evaluate(() => localStorage.getItem("claunch.debugViewport")), null,
+        "an old stored request is removed");
+      assert.deepEqual(old.errors, []);
       await context.close();
     }
-    console.log("viewportdebug: off by default, nine readings on, kept and cleared, layout unchanged");
+    console.log("viewportdebug: off by default, nine readings on, not stored, old value cleared, layout unchanged");
   } finally {
     await browser.close();
     server.close();
