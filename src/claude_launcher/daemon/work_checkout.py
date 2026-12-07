@@ -49,6 +49,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
 
+from .. import worktree as worktree_mod
 from ..cflow import landing as cflow_landing
 from . import ctxsize, paths
 from .harness import CLAUDE_HARNESS
@@ -423,15 +424,12 @@ def _heads(home: str) -> Optional[Dict[str, float]]:
 
 def _head_branch(path: str) -> Optional[str]:
     """The branch a ``HEAD`` file names, as ``git worktree list`` prints it
-    (``refs/heads/`` dropped), or None for a detached or unreadable one."""
-    try:
-        with open(path, encoding="utf-8", errors="replace") as stream:
-            text = stream.read().strip()
-    except OSError:
-        return None
-    if not text.startswith("ref:"):
-        return None
-    return text[len("ref:"):].strip().removeprefix("refs/heads/") or None
+    (``refs/heads/`` dropped; an unborn branch is still named), or None for
+    a detached or unreadable one. The file is read by
+    :func:`claude_launcher.worktree.head_ref`, the reading
+    ``worktree.current_branch`` uses."""
+    ref = worktree_mod.head_ref(Path(path))
+    return ref.removeprefix("refs/heads/") or None if ref else None
 
 
 def _listed(mine: str, home: str, hit: _RepoRead) -> List[Tuple[str, Optional[str]]]:
