@@ -43,6 +43,8 @@ _sessions_assemble: Optional[ThreadPoolExecutor] = None
 _sessions_assemble_lock = threading.Lock()
 _cflow2_start: Optional[ThreadPoolExecutor] = None
 _cflow2_start_lock = threading.Lock()
+_cflow_watch_store: Optional[ThreadPoolExecutor] = None
+_cflow_watch_store_lock = threading.Lock()
 
 
 def gil_state() -> dict:
@@ -157,6 +159,33 @@ async def on(pool: ThreadPoolExecutor, func: Callable[..., T], /, *args: Any,
     return await asyncio.get_running_loop().run_in_executor(pool, call)
 
 
+#: The thread name prefix and meter name of :func:`cflow_watch_store`.
+CFLOW_WATCH_STORE = "cflow-watch-store"
+
+
+def cflow_watch_store() -> ThreadPoolExecutor:
+    """The one thread every cflow watch subscription write runs on.
+
+    A watcher's rows live in its ``loops.json`` and every change is a read,
+    a change and a write of that file. Run on the loop, a slow disk stalled
+    every request; run on a shared pool, a tick's write of rows it read
+    before a subscribe landed after it and dropped the new row
+    (claunch-lrt95.6.1). One thread runs the changes in the order they were
+    asked for, so none of them reads rows another is about to replace.
+    :func:`install` makes it metered (``/api/daemon/executor``); without it it
+    is a plain one-thread pool made on first use.
+    """
+    global _cflow_watch_store
+    pool = _cflow_watch_store
+    if pool is not None:
+        return pool
+    with _cflow_watch_store_lock:
+        if _cflow_watch_store is None:
+            _cflow_watch_store = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix=CFLOW_WATCH_STORE)
+        return _cflow_watch_store
+
+
 def install(loop: asyncio.AbstractEventLoop, cfg: dict) -> dict:
     """Size the loop's default executor and create the background pool.
 
@@ -177,6 +206,12 @@ def install(loop: asyncio.AbstractEventLoop, cfg: dict) -> dict:
     with _cflow2_start_lock:
         old, _cflow2_start = (
             _cflow2_start, executor_meter.make_pool(CFLOW2_START, CFLOW2_START_WORKERS))
+    if old is not None:
+        old.shutdown(wait=False)
+    global _cflow_watch_store
+    with _cflow_watch_store_lock:
+        old, _cflow_watch_store = (
+            _cflow_watch_store, executor_meter.make_pool(CFLOW_WATCH_STORE, 1))
     if old is not None:
         old.shutdown(wait=False)
     with _sessions_assemble_lock:

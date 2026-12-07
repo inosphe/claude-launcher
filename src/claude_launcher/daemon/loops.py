@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -110,6 +111,22 @@ def _load(session: str) -> List[dict]:
     return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
 
 
+#: One lock per session's ledger: ``loops`` and ``watch`` share the file and
+#: each write is a read, a change and a write of the whole document, so two
+#: writers on different threads (the cflow watch store thread and a loop
+#: entry written from a request) would otherwise drop each other's key.
+_doc_locks: Dict[str, threading.Lock] = {}
+_doc_locks_guard = threading.Lock()
+
+
+def _doc_lock(session: str) -> threading.Lock:
+    with _doc_locks_guard:
+        lock = _doc_locks.get(session)
+        if lock is None:
+            lock = _doc_locks[session] = threading.Lock()
+        return lock
+
+
 def _write_doc(session: str, doc: dict) -> None:
     path = ledger_file(session)
     text = json.dumps(doc, ensure_ascii=False, indent=1)
@@ -119,9 +136,10 @@ def _write_doc(session: str, doc: dict) -> None:
 
 
 def _save(session: str, rows: List[dict]) -> None:
-    doc = _read_doc(session)
-    doc["loops"] = rows
-    _write_doc(session, doc)
+    with _doc_lock(session):
+        doc = _read_doc(session)
+        doc["loops"] = rows
+        _write_doc(session, doc)
 
 
 def watch_rows(session: str) -> List[dict]:
@@ -131,9 +149,10 @@ def watch_rows(session: str) -> List[dict]:
 
 
 def save_watch(session: str, rows: List[dict]) -> None:
-    doc = _read_doc(session)
-    doc["watch"] = rows
-    _write_doc(session, doc)
+    with _doc_lock(session):
+        doc = _read_doc(session)
+        doc["watch"] = rows
+        _write_doc(session, doc)
 
 
 def is_open(entry: dict) -> bool:
