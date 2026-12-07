@@ -688,6 +688,8 @@ async function flushPrefersSocketThenFallsBack() {
       showAuth: () => {},
       fetch: async (u, opts = {}) => {
         calls.push({ url: u, body: opts.body ? JSON.parse(opts.body) : null });
+        // A write (the action checks below): answered, and recorded above.
+        if (u !== "/api/batch") return { ok: true, status: 200, json: async () => ({}) };
         const paths = JSON.parse(opts.body).paths;
         let answers = {};
         if (httpAnswers) answers = httpAnswers(paths);
@@ -716,6 +718,9 @@ async function flushPrefersSocketThenFallsBack() {
     maybeSlice("urgentReadable"),
     maybeSlice("urgentRead"),
     "let openingReadDepth = 0;",
+    "const ACTED_READ_MS = 300;",
+    "let actedUntil = 0;",
+    maybeSlice("noteActed") || "function noteActed() {}",
     maybeSlice("openingReads") || "function openingReads(fn) { return fn(); }",
       "const BATCH_MAX = 24;",
       "const BATCH_WINDOW_MS = 0;",
@@ -723,7 +728,8 @@ async function flushPrefersSocketThenFallsBack() {
       "let httpInFlight = 0;",
       "const httpWaiting = [];",
       "let batchPending = null;",
-      "return { api, batchFlush, openingReads };",
+      "return { api, batchFlush, openingReads, noteActed,",
+      "         closeActed: () => { actedUntil = 0; } };",
     ].join("\n");
     const make = new Function(
       "url", "fetch", "relogin", "showAuth", "setTimeout", "clearTimeout",
@@ -788,6 +794,40 @@ async function flushPrefersSocketThenFallsBack() {
   assert.deepStrictEqual(solo, [["/api/roles"], ["/api/projects"]], "the later read waited for the batch");
   gates.forEach((g) => g.open());
   await Promise.all([opened, later]);
+  // A person's action (claunch-az31y.2.1.2): a click, a submit or a change
+  // opens a short window in which reads leave at once, without any caller
+  // saying so -- the redraw a press asked for does not wait for the batch.
+  solo.length = 0;
+  gates.length = 0;
+  onSolo.noteActed();
+  const clicked = onSolo.api("/api/sessions/s1/meta");
+  assert.deepStrictEqual(solo, [["/api/sessions/s1/meta"]], "the read after a click left at once");
+  gates.forEach((g) => g.open());
+  await clicked;
+  // A write the action sent reopens the window when its answer comes, however
+  // long it took: the reads its caller makes next are the same press.
+  solo.length = 0;
+  gates.length = 0;
+  onSolo.noteActed();
+  const write = onSolo.api("/api/sessions/s1/kill", { method: "POST", body: "{}" });
+  onSolo.closeActed();          // the write outlived the click's window
+  await write;
+  const redraw = onSolo.api("/api/sessions/s1/meta");
+  assert.deepStrictEqual(solo, [["/api/sessions/s1/meta"]], "the redraw after the write's answer left at once");
+  gates.forEach((g) => g.open());
+  await redraw;
+  // Outside the window, and after a write nobody pressed for, reads batch.
+  solo.length = 0;
+  gates.length = 0;
+  onSolo.closeActed();
+  await onSolo.api("/api/notices/sync", { method: "POST", body: "{}" });
+  const polled = onSolo.api("/api/sessions");
+  assert.deepStrictEqual(solo, [], "a poll read waits for the batch window");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepStrictEqual(solo, [["/api/sessions"]], "and goes out in the batch");
+  gates.forEach((g) => g.open());
+  await polled;
+  assert.ok(onSolo.calls.every((c) => c.url !== "/api/batch"), "the writes went alone, no batch POST");
   // Socket down: the urgent read takes the HTTP batch route, alone.
   const urgentOff = buildFlush(async () => { throw new Error("control socket down"); });
   const fallback = await urgentOff.api("/api/projects", { noBatch: true, urgent: true });

@@ -40,7 +40,7 @@ function check(name, cond, extra) {
 
 const code =
   sliceTo("const SESSLAYOUT_KEY =", "/* Bind the terminal to a session") + "\n" +
-  ["hashQuery", "hashDetail", "hashWithDetail", "parseHash", "route"]
+  ["hashQuery", "hashDetail", "hashWithDetail", "parseHash", "route", "routeOpen"]
     .map(sliceFn).join("\n") + "\n" +
   "exports.route = route; exports.sessLayoutFor = sessLayoutFor;";
 
@@ -73,6 +73,9 @@ function build(o = {}) {
     sessName: null,
     attach(name) { calls.attach.push(name); state.currentName = name; state.term = {}; },
     openTranscript(name, machine) { calls.transcript.push([name, machine || null]); },
+    // route() opens what the address names inside openingReads; the proxy
+    // below would answer it with a no-op that never runs the opening.
+    openingReads(fn) { calls.opening = (calls.opening || 0) + 1; return fn(); },
   };
   const noop = () => undefined;
   const scope = new Proxy(state, {
@@ -117,6 +120,12 @@ function build(o = {}) {
         JSON.stringify(w.calls.transcript) === JSON.stringify([["s16", null]]),
         w.calls.transcript);
   check("the choice is left as it was", w.view("s16") === "html");
+  // What a followed link opens, it opens as a screen's opening: the reads it
+  // starts leave at once instead of waiting for the read batch
+  // (claunch-az31y.2.1.2). One routing pass, one opening.
+  check("the routing pass opens inside openingReads", w.calls.opening === 1, w.calls.opening);
+  w.back("#/s/s15");
+  check("...and so does Back", w.calls.opening === 2, w.calls.opening);
 }
 {
   const w = build({ attached: "s15", stored: { s16: { view: "html" } } });

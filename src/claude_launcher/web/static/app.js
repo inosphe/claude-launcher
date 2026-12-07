@@ -146,7 +146,10 @@ function apiFetch(path, opts) {
 }
 
 async function api(path, opts = {}) {
-  if (openingReadDepth > 0 && !opts.noBatch) opts = { ...opts, noBatch: true, urgent: true };
+  const acted = Date.now() < actedUntil;
+  if (!opts.noBatch && (openingReadDepth > 0 || acted)) {
+    opts = { ...opts, noBatch: true, urgent: true };
+  }
   if (urgentReadable(path, opts)) return urgentRead(path, opts);
   const batched = batchQueue(path, opts);
   if (batched) return batched;
@@ -159,6 +162,12 @@ async function api(path, opts = {}) {
     showAuth();
     throw new Error("unauthorized");
   }
+  // The answer of a write a person's action sent is what the screen redraws
+  // from: the reads its caller makes next are that action coming back (see
+  // `actedUntil`). A write nobody pressed for -- a background sync, the read
+  // batch's own POST -- opens nothing.
+  if (acted && (opts.method || "GET").toUpperCase() !== "GET" &&
+      !path.startsWith("/api/batch")) noteActed();
   return resp;
 }
 
@@ -2075,6 +2084,29 @@ function openingReads(fn) {
     return fn();
   } finally {
     openingReadDepth -= 1;
+  }
+}
+
+/* The reads a person's own action brings, made urgent the same way
+   (claunch-az31y.2.1.2): a click, a form's submit or a select's change, and
+   the answer of a write that action sent -- the press that changed
+   something, whose caller then reads the screen again. For ACTED_READ_MS
+   after either, every read goes out as an urgent read, so the redraw a click
+   asked for does not wait out the batch window and the paths of whatever
+   poll shares its batch.
+   Nothing is listed: a button added later is covered without naming it.
+   Keystrokes are not an action here -- typing in a terminal is a stream of
+   them, and every poll in that stream would leave the batch. A poll tick
+   that happens to fall inside the window goes out urgent too; that costs
+   one frame per path, once. */
+const ACTED_READ_MS = 300;
+let actedUntil = 0;
+function noteActed() {
+  actedUntil = Date.now() + ACTED_READ_MS;
+}
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  for (const kind of ["click", "submit", "change"]) {
+    document.addEventListener(kind, noteActed, true);
   }
 }
 
@@ -36487,6 +36519,18 @@ function route() {
   // Guarded like syncRouteProject: reduced harnesses slice route() alone.
   if (r.page !== "shadow" && typeof closeShadow === "function") closeShadow();
 
+  // Everything below opens what the address names -- a page, a session, the
+  // details panel -- so the reads it starts are a screen's opening reads and
+  // go out at once (openingReads, claunch-az31y.2.1.2). A link followed, Back
+  // and Forward all arrive here. Guarded like syncRouteProject: reduced
+  // harnesses slice route() alone.
+  if (typeof openingReads === "function") openingReads(() => routeOpen(r, fresh));
+  else routeOpen(r, fresh);
+}
+
+/* The half of route() that opens what the address names; route() runs it
+   inside openingReads. */
+function routeOpen(r, fresh) {
   switch (r.page) {
     case "terminal": {
       // Opening a session the narrowed rail does not list moves the rail to
