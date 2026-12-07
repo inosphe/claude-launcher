@@ -54,9 +54,13 @@ class Corpus:
         self._issue_docs = _IssueDocs()
         #: The previous pass's session documents; see :class:`_SessionDocs`.
         self._session_docs = _SessionDocs()
-        #: session name -> the record writers' stamps the previous pass wrote
-        #: that session's records under; see :func:`_record_marks`.
-        self._record_marks = {}
+        #: session name -> the previous pass's :class:`_Kept` for it: the
+        #: snapshot it handed the build and the stamps it wrote the session's
+        #: records under; see :class:`_MarkReader`.
+        self._kept = {}
+        #: The previous pass's registry as :meth:`_reuse` compares it; see
+        #: :class:`_Pass`. None until a pass has finished.
+        self._last = None
 
     async def docs(self, progress=None):
         """Every board's corpus documents, plus every session's records.
@@ -76,14 +80,21 @@ class Corpus:
                 roots[str(root)] = root
                 if hasattr(service, "watch"):
                     service.watch(root)
-        # Each session's board, resolved once: the owner matching below used
-        # to resolve every session again for every board.
+        # Each session's board, resolved once per directory: the owner
+        # matching below used to resolve every session again for every board,
+        # and resolving every session awaited 11,711 times a pass for 1,663
+        # directories (claunch-lrt95.23.1).
         session_roots = []
+        by_cwd = {}
         for session in sessions:
-            root = await service.resolve_root(session.sdef.cwd, verdicts)
+            cwd = session.sdef.cwd
+            if cwd in by_cwd:
+                root = by_cwd[cwd]
+            else:
+                root = by_cwd[cwd] = await service.resolve_root(cwd, verdicts)
+                if root:
+                    roots[str(root)] = root
             session_roots.append(root)
-            if root:
-                roots[str(root)] = root
         boards = []
         if progress is not None:
             progress.boards_total = len(roots)
@@ -116,24 +127,26 @@ class Corpus:
         # process's rather than this object's, so a second Corpus in the same
         # process does not repeat it.
         await asyncio.to_thread(search_records.import_current_once)
+        snaps, stale, fresh, current = self._reuse(sessions, session_roots)
         # What the rest of the pass needs from live objects, copied here on
         # the loop: the observer's caches and the sessions' definitions are
         # the loop's, and the build below runs on a worker thread. Each event
         # is copied one level deep so a record the loop updates in place is
-        # not serialised half-changed.
+        # not serialised half-changed. Only the sessions :meth:`_reuse` could
+        # not answer from the previous pass are read (claunch-lrt95.23.1).
         session_events = getattr(self.observer, "session_events", None)
-        if session_events is not None:
+        if session_events is not None and stale:
             # Read the event files a cold cache does not hold yet on a worker
             # first (claunch-1o4bz.1): after a restart the cache is empty, and
             # the loop below read one file per session -- 2742 of them, an
             # 18.5s stall of the event loop. ``rows`` caches under its own
             # lock, so the loop's reads below are then cache hits.
             await asyncio.to_thread(
-                lambda: [session_events.rows(s) for s in sessions]
+                lambda: [session_events.rows(s) for _, s, _ in stale]
             )
-        snaps = []
-        marks = {}
-        for session, root in zip(sessions, session_roots):
+        kept = self._kept
+        reader = _MarkReader(self.observer)
+        for index, session, root in stale:
             name = session.sdef.name
             row = self.observer.load_session(name)
             reports = self.observer.reports.rows(name)
@@ -145,19 +158,21 @@ class Corpus:
             # they load) and before the copies below: a write landing between
             # the two is in the copy but not in the stamp kept, so the next
             # pass writes the session again rather than missing it.
-            mark = _record_marks(self.observer, session, session.sdef.task, created_at)
-            write = mark is None or self._record_marks.get(name) != mark
-            if mark is not None:
-                marks[name] = mark
+            mark = reader.read(session, name, session.sdef.task, created_at)
+            hit = kept.get(name)
+            write = mark is None or hit is None or hit.mark != mark
             events = extra = None
             if write:
                 events = [dict(e) for e in row.get("events", []) + reports]
                 if rows is not None:
                     extra = [dict(e) for e in rows]
-            snaps.append(_Snap(name, root, session.sdef.issue, events, extra, session.sdef.task,
-                               created_at,
-                               getattr(session.sdef, "identity", ""),
-                               getattr(session.sdef, "note", ""), row.get("summary"), write))
+            snap = _Snap(name, root, session.sdef.issue, events, extra, session.sdef.task,
+                         created_at,
+                         getattr(session.sdef, "identity", ""),
+                         getattr(session.sdef, "note", ""), row.get("summary"), write)
+            snaps[index] = snap
+            if mark is not None:
+                fresh[name] = _Kept(session, session.sdef, created_at, mark, snap)
         # Everything from here on is CPU and disk -- matching every session
         # against every issue, a sha1 per chunk of every issue, comment and
         # record, and a SQLite write per session -- and the event loop is the
@@ -168,8 +183,85 @@ class Corpus:
                                                          self._issue_docs, self._session_docs)
         # Kept only once the records are written: a pass that raised before
         # then leaves the old stamps, so the next one writes those sessions.
-        self._record_marks = marks
+        # A kept snapshot is handed to the next pass as it is, so it drops the
+        # copies it carried: its records are in the archive now.
+        for index, _, _ in stale:
+            snap = snaps[index]
+            snap.write = False
+            snap.events = snap.extra = None
+        self._kept = fresh
+        self._last = current.done(snaps, stale, fresh)
         return docs
+
+    def _reuse(self, sessions, session_roots):
+        """The previous pass's snapshot for every session nothing has moved
+        since, and ``(index, session, root)`` for the rest.
+
+        A snapshot is built from the session's definition (its name, task,
+        issue, identity and note), its creation stamp, its board root, and
+        what its three record writers hold (the observer row's events and
+        summary, the reports, the session events). Every edit of a definition
+        replaces the object (``dataclasses.replace``; the registry's persist
+        cache relies on the same, see ``manager._same_registry_stamp``), and
+        every writer stamps a session whenever it loads or saves its list
+        (:class:`_MarkReader`). So the same session object holding the same
+        definition object, the same creation stamp, the same root and the
+        same stamps reads the same as last pass, and its snapshot is reused
+        without the reads, the copies and the object.
+
+        Building every snapshot again cost the event loop 44 ms a pass over
+        11,700 sessions when nothing had changed, and asking every session for
+        its stamps alone still cost 14 ms (claunch-lrt95.23.1). So when the
+        registry holds the same session objects in the same order as last
+        pass, only these sessions are looked at: the ones whose definition,
+        creation stamp or root differs from last pass's (compared by identity
+        in one sweep of the lists), the ones the stamp log names
+        (:func:`search_records.marked_since`), and the ones last pass could
+        not keep. Any other registry, or a stamp log that no longer reaches
+        back, looks at every session.
+
+        A session whose writers keep no stamp is never reused, the same way
+        :class:`_MarkReader` makes it written every pass. Also returns the
+        :class:`_Kept` map the pass carries forward (the stale sessions'
+        entries still to be added) and the :class:`_Pass` to finish with
+        :meth:`_Pass.done` once the build has written the records."""
+        last = self._last
+        names, cursor = search_records.marked_since(last.cursor if last else 0)
+        current = _Pass(sessions, [s.sdef for s in sessions],
+                        [getattr(s, "created_at", "") or "" for s in sessions],
+                        session_roots, cursor)
+        kept = self._kept
+        if names is None or last is None or last.sessions != sessions:
+            check = range(len(sessions))
+            fresh = {}
+            snaps = [None] * len(sessions)
+        else:
+            check = {i for i, (a, b, c, d, e, f) in enumerate(zip(
+                current.sdefs, last.sdefs, current.created, last.created,
+                session_roots, last.roots)) if a is not b or c != d or e != f}
+            check.update(last.unkept)
+            check.update(last.position[n] for n in names if n in last.position)
+            current.position = last.position
+            current.unkept = last.unkept
+            fresh = dict(kept)
+            snaps = list(last.snaps)
+        stale = []
+        reader = _MarkReader(self.observer)
+        for i in check:
+            session, sdef, root = sessions[i], current.sdefs[i], session_roots[i]
+            name = sdef.name
+            hit = kept.get(name)
+            if (hit is not None and hit.session is session and hit.sdef is sdef
+                    and hit.snap.root == root and hit.created_at == current.created[i]
+                    and hit.mark == reader.read(session, name, sdef.task, hit.created_at)):
+                fresh[name] = hit
+                snaps[i] = hit.snap
+                continue
+            fresh.pop(name, None)
+            stale.append((i, session, root))
+            snaps[i] = None
+        current.checked = check
+        return snaps, stale, fresh, current
 
     async def _details_for(self, root, issues, want_comments=True):
         """One board's ``bd show`` records, read only where the listing moved.
@@ -324,12 +416,14 @@ def _unlink_quietly(name):
         log.warning("search: could not remove %s", name, exc_info=True)
 
 
-def _record_marks(observer, session, task, created_at):
+class _MarkReader:
     """What says a session's records are the ones the last pass wrote: the
     stamps its three record writers took when they last loaded or saved them
     (observer rows, observer reports, session events), with the opening task
-    the pass archives beside them. None when a writer keeps no stamp, which
-    makes the pass write that session every time, as it always did.
+    the pass archives beside them. :meth:`read` answers None when a writer
+    keeps no stamp, which makes the pass write that session every time, as it
+    always did. The writers are looked up once, when the reader is made, so a
+    pass asks each session only for its own stamps.
 
     Rewriting every registered session's records each pass serialised every
     event to JSON only for SQLite to find the payload unchanged: 2.5 s for
@@ -338,19 +432,61 @@ def _record_marks(observer, session, task, created_at):
     each of them saves after every change it makes to a list, and no other
     process writes these lists: the daemon reads their files once and keeps
     them (the observer's rows, the reports, the session events)."""
-    name = session.sdef.name
-    obs = getattr(observer, "marks", None)
-    rep = getattr(getattr(observer, "reports", None), "marks", None)
-    if not isinstance(obs, dict) or not isinstance(rep, dict):
-        return None
-    events = getattr(observer, "session_events", None)
-    ev = None
-    if events is not None:
-        mark = getattr(events, "mark", None)
-        if mark is None:
+
+    __slots__ = ("obs", "rep", "events", "usable")
+
+    def __init__(self, observer):
+        self.obs = getattr(observer, "marks", None)
+        self.rep = getattr(getattr(observer, "reports", None), "marks", None)
+        events = getattr(observer, "session_events", None)
+        self.events = None if events is None else getattr(events, "mark", None)
+        self.usable = (isinstance(self.obs, dict) and isinstance(self.rep, dict)
+                       and (events is None or self.events is not None))
+
+    def read(self, session, name, task, created_at):
+        if not self.usable:
             return None
-        ev = mark(session)
-    return (obs.get(name), rep.get(name), ev, str(task or ""), created_at)
+        ev = None if self.events is None else self.events(session)
+        return (self.obs.get(name), self.rep.get(name), ev, str(task or ""), created_at)
+
+
+class _Pass:
+    """One pass's registry as :meth:`Corpus._reuse` compares the next one with
+    it: the session, definition and creation-stamp lists, the roots, the
+    snapshots handed to the build, each name's position, the positions of the
+    sessions not kept (their writers keep no stamp), and the stamp-log cursor
+    taken before any stamp was read."""
+
+    __slots__ = ("sessions", "sdefs", "created", "roots", "cursor", "snaps", "position",
+                 "unkept", "checked")
+
+    def __init__(self, sessions, sdefs, created, roots, cursor):
+        self.sessions, self.sdefs, self.created = sessions, sdefs, created
+        self.roots, self.cursor = roots, cursor
+        self.snaps = self.position = self.unkept = self.checked = None
+
+    def done(self, snaps, stale, fresh):
+        """This pass, finished: what the next one compares with."""
+        self.snaps = snaps
+        if self.position is None:
+            self.position = {sdef.name: i for i, sdef in enumerate(self.sdefs)}
+            self.unkept = {i for i, sdef in enumerate(self.sdefs) if sdef.name not in fresh}
+        else:
+            self.unkept = {i for i in self.unkept | set(self.checked)
+                           if self.sdefs[i].name not in fresh}
+        return self
+
+
+class _Kept:
+    """A session's snapshot as one pass built it, with what it was built
+    from: the session and definition objects, the creation stamp and the
+    writers' stamps (see :meth:`Corpus._reuse`)."""
+
+    __slots__ = ("session", "sdef", "created_at", "mark", "snap")
+
+    def __init__(self, session, sdef, created_at, mark, snap):
+        self.session, self.sdef, self.created_at = session, sdef, created_at
+        self.mark, self.snap = mark, snap
 
 
 class _Snap:

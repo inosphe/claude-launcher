@@ -17,9 +17,9 @@ MAX_IMAGE = 5 * 1024 * 1024
 log = logging.getLogger(__name__)
 
 
-def _next_mark():
+def _next_mark(name):
     from . import search_records
-    return search_records.next_mark()
+    return search_records.next_mark(name)
 
 
 def now():
@@ -45,7 +45,7 @@ class Reports:
                 self.cache[name] = rows if isinstance(rows, list) else []
             except (OSError, ValueError):
                 self.cache[name] = []
-            self.marks[name] = _next_mark()
+            self.marks[name] = _next_mark(name)
         return self.cache[name]
 
     def preload(self, name):
@@ -63,11 +63,11 @@ class Reports:
             rows = []
         rows = rows if isinstance(rows, list) else []
         if self.cache.setdefault(name, rows) is rows:
-            self.marks[name] = _next_mark()
+            self.marks[name] = _next_mark(name)
 
     def save(self, name):
         from . import search_records
-        self.marks[name] = search_records.next_mark()
+        self.marks[name] = search_records.next_mark(name)
         try:
             search_records.remember(name, self.rows(name))
         except (OSError, sqlite3.Error):

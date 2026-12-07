@@ -127,7 +127,8 @@ def test_after_each_change_the_archive_equals_a_full_rewrite(world, monkeypatch)
         world.events.record(s2, "resume", "resumed s2")
 
     def change_task():
-        s0.sdef.task = "task 0, restated"
+        # SessionDef is frozen: an edit replaces the object.
+        s0.sdef = SimpleNamespace(**{**vars(s0.sdef), "task": "task 0, restated"})
 
     def recreate_session():
         s1.created_at = "2026-12-07T01:00:00+00:00"
