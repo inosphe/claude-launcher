@@ -4160,13 +4160,18 @@ async def h_daemon_executor(request: web.Request) -> web.Response:
     held. ``?limit=N`` caps the rows per pool (default 50, 0 = all). Reading
     is a dict copy under each meter's lock plus one ``/proc`` read per pool
     thread, done off the loop.
+
+    ``rail_owed`` is how many ended rows the rail still owes their registry
+    comparison, and when that list last filled and drained
+    (:func:`cflow2_web.rail_owed_status`, claunch-lrt95.14.1.2).
     """
     try:
         limit = int(request.query.get("limit", "50"))
     except ValueError:
         return json_response({"error": "limit must be an integer"}, status=400)
-    return json_response(
-        await asyncio.to_thread(executor_meter.snapshot, None if limit <= 0 else limit))
+    body = await asyncio.to_thread(executor_meter.snapshot, None if limit <= 0 else limit)
+    body["rail_owed"] = cflow2_web.rail_owed_status()
+    return json_response(body)
 
 
 async def h_daemon_info(request: web.Request) -> web.Response:

@@ -216,6 +216,9 @@ def proj(home, tmp_path, monkeypatch):
     monkeypatch.setattr(cflow2_web, "_RAIL", {})
     monkeypatch.setattr(cflow2_web, "_RAIL_LIGHT", set())
     monkeypatch.setattr(cflow2_web, "_RAIL_OWED", {})
+    monkeypatch.setattr(cflow2_web, "_RAIL_OWED_STATS",
+                        {"filled_at": None, "drained_at": None, "peak": 0,
+                         "polls": 0, "added": 0})
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     monkeypatch.chdir(d)
     return d
@@ -1921,5 +1924,43 @@ def test_the_poll_stub_is_the_same_from_a_pointer_and_from_a_full_entry(
             assert set(row) == set(api_mod.RAIL_EXITED_FIELDS)
             assert row["status"] == "waiting_approval"
         assert not cflow2_web._RAIL_OWED
+    finally:
+        executors.register(None)
+
+
+def test_the_owed_rows_are_counted_until_the_list_drains(proj, tmp_path, monkeypatch, caplog):
+    """After a restart the registry comparison of every ended row is owed and
+    worked off over several polls. How many are still owed, and when the list
+    filled and drained, is readable (claunch-lrt95.14.1.2): the live check of
+    how long gates stay out of the registry after a restart reads it."""
+    import logging
+
+    executors.register(None)
+    cwd = str(proj)
+    try:
+        names = _ended_askers(cwd, 3)
+        registry = gate_registry.GateRegistry(tmp_path / "gates.db")
+        monkeypatch.setattr(cflow2_web, "RAIL_UPGRADE_BUDGET_S", 0.0)  # one row a poll
+        pointers = [(n, cwd) for n in names]
+        assert cflow2_web.rail_owed_status()["owed"] == 0
+        cflow2_web.rail_entries([], registry=registry, pointers=pointers)
+        first = cflow2_web.rail_owed_status()
+        assert first["owed"] == 2 and first["peak"] == 3 and first["added"] == 3
+        assert first["polls"] == 1 and first["filled_at"] is not None
+        assert first["drained_at"] is None
+        with caplog.at_level(logging.INFO, logger=cflow2_web.log.name):
+            cflow2_web.rail_entries([], registry=registry, pointers=pointers)
+            assert cflow2_web.rail_owed_status()["drained_at"] is None
+            cflow2_web.rail_entries([], registry=registry, pointers=pointers)
+        done = cflow2_web.rail_owed_status()
+        assert done["owed"] == 0 and done["polls"] == 3 and done["peak"] == 3
+        assert done["drained_at"] >= done["filled_at"]
+        assert "rail owed: drained 3 row(s) in 3 poll(s)" in caplog.text
+        # Steady polls owe nothing and log nothing more.
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=cflow2_web.log.name):
+            cflow2_web.rail_entries([], registry=registry, pointers=pointers)
+        assert "rail owed" not in caplog.text
+        assert cflow2_web.rail_owed_status() == done
     finally:
         executors.register(None)

@@ -1966,6 +1966,43 @@ _RAIL_OWED: Dict[Tuple[str, str], str] = {}
 #: 7.3 s of CPU, 67 s of wall time on the loaded machine (claunch-lrt95.14).
 RAIL_UPGRADE_BUDGET_S = 0.05
 
+#: What the owed list did since it last filled (claunch-lrt95.14.1.2). After a
+#: restart the first default poll owes every ended row's registry comparison
+#: (297 in the isolated replay) and works them off over many polls; until a row
+#: is worked off, a gate it holds that moved while the daemon was down is not
+#: in the registry. ``filled_at`` is when the list went from empty to owing,
+#: ``peak`` the most it owed since, ``polls`` the polls that worked it off,
+#: ``drained_at`` when it was empty again (``None`` while it still owes).
+_RAIL_OWED_STATS: Dict[str, Any] = {"filled_at": None, "drained_at": None,
+                                    "peak": 0, "polls": 0, "added": 0}
+
+
+def _owe(key: Tuple[str, str], name: str) -> None:
+    """Owe ``key`` its full entry, and count it."""
+    if key in _RAIL_OWED:
+        return
+    stats = _RAIL_OWED_STATS
+    if not _RAIL_OWED:
+        stats.update(filled_at=time.time(), drained_at=None, peak=0, polls=0)
+    _RAIL_OWED[key] = name
+    stats["added"] += 1
+    stats["peak"] = max(stats["peak"], len(_RAIL_OWED))
+
+
+def _note_owed_drained() -> None:
+    stats = _RAIL_OWED_STATS
+    if _RAIL_OWED or stats["filled_at"] is None or stats["drained_at"] is not None:
+        return
+    stats["drained_at"] = time.time()
+    log.info("rail owed: drained %d row(s) in %d poll(s), %.1f s after it filled",
+             stats["peak"], stats["polls"], stats["drained_at"] - stats["filled_at"])
+
+
+def rail_owed_status() -> Dict[str, Any]:
+    """How many ended rows still owe their full entry and registry comparison
+    (``owed``), and what the list did since it last filled."""
+    return {"owed": len(_RAIL_OWED), **_RAIL_OWED_STATS}
+
 
 def _rail_stamp(cwd: str, scope: str) -> Any:
     st = store2.RunStore(cwd, scope)
@@ -2084,7 +2121,7 @@ def rail_entries(sessions: Sequence[Tuple[str, str]], *, registry: Any = None,
             else:
                 _RAIL[key] = (stamp, entry)
                 _RAIL_LIGHT.add(key)
-                _RAIL_OWED.setdefault(key, name)
+                _owe(key, name)
         else:
             entry = full(name, cwd, key, stamp)
         if entry is not None:
@@ -2219,6 +2256,8 @@ def _work_off_owed(full: Callable[..., Optional[dict]],
     already read: such an entry is computed at that stamp, without a second
     ``stat``."""
     began = time.thread_time()
+    if _RAIL_OWED:
+        _RAIL_OWED_STATS["polls"] += 1
     while _RAIL_OWED:
         try:
             key = next(iter(_RAIL_OWED))
@@ -2235,6 +2274,7 @@ def _work_off_owed(full: Callable[..., Optional[dict]],
         full(name, cwd, key, stamp)
         if time.thread_time() - began >= RAIL_UPGRADE_BUDGET_S:
             break
+    _note_owed_drained()
 
 
 def _epoch(value: Any) -> Optional[float]:
