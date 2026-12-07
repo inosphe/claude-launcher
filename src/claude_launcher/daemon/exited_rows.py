@@ -325,7 +325,7 @@ def _kept_from_disk(session: Any, name: str, ident: Tuple, skip: frozenset,
         skipped=kept_skip, due=_due())
 
 
-def prime_rails(sessions: Iterable[Any]) -> int:
+def prime_rails(sessions: Iterable[Any], prof: Any = None) -> int:
     """Settle the page's kept rail records once per repository (claunch-9d4ll).
 
     Returns the number of kept records handed to the batch settle -- the
@@ -347,7 +347,18 @@ def prime_rails(sessions: Iterable[Any]) -> int:
     whose repository the batched read could not answer is likewise left to
     that path (:func:`session_commits.settle_batch` never advances a stamp it
     did not mark against).
+
+    ``prof`` (the list's :mod:`list_profile` profiler) gets the prime's own
+    parts: ``prime.lock`` (waiting for the module lock), ``prime.load`` with
+    ``prime.loaded`` (records read off the disk), ``prime.settle`` (the batch
+    settle) with ``prime.git``/``prime.git.calls`` (the git inside it) and
+    ``prime.save`` (records written back). A prime of 3.3-3.9 s recurred on
+    the live daemon while every part measured offline in milliseconds
+    (claunch-lrt95.27); these name the part the next one spends its time in.
     """
+    clock = time.perf_counter
+    waited = loading = 0.0
+    loaded = 0
     pending: List[Tuple[str, dict]] = []
     for s in sessions:
         if not getattr(s, "exited", False):
@@ -357,7 +368,9 @@ def prime_rails(sessions: Iterable[Any]) -> int:
         name = str(getattr(getattr(s, "sdef", None), "name", "") or "")
         if not name:
             continue
+        started = clock()
         with _lock:
+            waited += clock() - started
             known = name in _rails
             record = _rails.get(name)
         if not known:
@@ -365,8 +378,13 @@ def prime_rails(sessions: Iterable[Any]) -> int:
             # restart loads every record, and holding the module lock across
             # those reads serialised the polls queued behind the build
             # (claunch-9d4ll). ``_attach_rail`` reads the same way below.
+            started = clock()
             record = _load_rail(name)
+            loading += clock() - started
+            loaded += 1
+            started = clock()
             with _lock:
+                waited += clock() - started
                 # Kept, so the same build's ``_attach_rail`` does not read the
                 # file a second time (claunch-zb4uy) -- unless another thread
                 # stored a newer record while this one was reading.
@@ -377,12 +395,27 @@ def prime_rails(sessions: Iterable[Any]) -> int:
                 getattr(s, "exited_at", None)):
             continue
         pending.append((name, record))
+    if prof is not None:
+        prof.add("prime.lock", waited)
+        prof.add("prime.load", loading)
+        prof.count("prime.loaded", loaded)
     if not pending:
         return 0
-    for name, record in session_commits.settle_batch(pending).items():
+    calls, git_seconds = session_commits.poll_git()
+    started = clock()
+    changed = session_commits.settle_batch(pending)
+    settled = clock() - started
+    started = clock()
+    for name, record in changed.items():
         _save_rail(name, record)
         with _lock:
             _rails.keep(name, record)
+    if prof is not None:
+        after_calls, after_seconds = session_commits.poll_git()
+        prof.add("prime.settle", settled)
+        prof.add("prime.git", after_seconds - git_seconds)
+        prof.count("prime.git.calls", after_calls - calls)
+        prof.add("prime.save", clock() - started)
     return len(pending)
 
 

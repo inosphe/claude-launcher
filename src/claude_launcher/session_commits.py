@@ -291,6 +291,18 @@ _rail_snaps: Dict[str, Dict[str, object]] = {}
 
 
 def _git(cwd: str, *args: str, stdin: Optional[str] = None) -> Optional[str]:
+    tally = getattr(_poll_git, "tally", None)
+    started = time.perf_counter() if tally is not None else 0.0
+    try:
+        return _run_git(cwd, args, stdin)
+    finally:
+        if tally is not None:
+            tally[0] += 1
+            tally[1] += time.perf_counter() - started
+
+
+def _run_git(cwd: str, args: Tuple[str, ...],
+             stdin: Optional[str]) -> Optional[str]:
     try:
         proc = subprocess.run(
             ["git", "-C", cwd, *args],
@@ -975,6 +987,12 @@ _poll_stamps = threading.local()
 #: it can share the commits each PR carries instead of walking them again.
 _poll_members = threading.local()
 
+#: The git calls this thread made since :func:`begin_poll`: ``[calls,
+#: seconds]``, read by :func:`poll_git`. The session list times its prime
+#: apart from the rest of a build, and a prime that took seconds has to say
+#: whether git was where they went (claunch-lrt95.27).
+_poll_git = threading.local()
+
 #: PR walks whose answer cannot change again, for the process's lifetime.
 #:
 #: A head that is already on its base stays there, and the set of commits its
@@ -1004,12 +1022,21 @@ def begin_poll() -> None:
     _poll_refs.refs = {}
     _poll_stamps.stamps = {}
     _poll_members.members = {}
+    _poll_git.tally = [0, 0.0]
 
 
 def end_poll() -> None:
     _poll_refs.refs = None
     _poll_stamps.stamps = None
     _poll_members.members = None
+    _poll_git.tally = None
+
+
+def poll_git() -> Tuple[int, float]:
+    """``(calls, seconds)`` of the git this thread ran since :func:`begin_poll`;
+    ``(0, 0.0)`` outside a build."""
+    tally = getattr(_poll_git, "tally", None)
+    return (tally[0], tally[1]) if tally is not None else (0, 0.0)
 
 
 def _poll_refs_of(common: str) -> Optional[Dict[str, str]]:
