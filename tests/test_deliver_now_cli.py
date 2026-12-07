@@ -168,6 +168,7 @@ def test_the_routes_the_cli_posts_to_are_the_routes_the_daemon_serves():
     class _Manager:
         """Only what build_app touches while wiring the router."""
         exit_hooks: list = []
+        stage_lock = asyncio.Lock()
 
         def take_retired_for_sweep(self):
             """build_app sweeps what restore_all retired — none here."""

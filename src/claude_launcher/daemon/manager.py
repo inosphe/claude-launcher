@@ -743,8 +743,8 @@ class SessionManager:
         self._memory_backoff: Dict[str, Tuple[int, float]] = {}
         #: The one lock an async create holds from naming to registration:
         #: the API create route (as ``app["session_stage_lock"]``),
-        #: :meth:`stage_child_async` and :meth:`create_async` (respawn, the
-        #: simulation API). One object, so no two of them settle or reserve
+        #: :meth:`stage_child_async` and :meth:`create_async` for a new
+        #: session (the simulation API; a restore takes no lock). One object, so no two of them settle or reserve
         #: the same name while another prepares off the loop
         #: (claunch-0ephi.2, claunch-lrt95.16.1.3). Held on the loop only,
         #: never acquired inside a worker thread.
@@ -2028,14 +2028,25 @@ class SessionManager:
         self, sdef: SessionDef, *, restoring: bool = False, opening: str = "", **stamps
     ) -> Session:
         """:meth:`create` with the process spawn off the event loop;
-        ``stamps`` are :meth:`stage`'s keywords. The name's reservation and
-        the location record run in a worker thread under :attr:`stage_lock`
-        (claunch-lrt95.16.1.3); the process spawn runs after the lock."""
-        async with self.stage_lock:
-            sdef = await asyncio.to_thread(
-                self.prepare_stage, sdef, restoring=restoring,
-                auto=stamps.pop("auto", None), parent=stamps.pop("parent", None))
-            session = self.stage(sdef, restoring=restoring, prepared=True, **stamps)
+        ``stamps`` are :meth:`stage`'s keywords. A new session's name
+        reservation and location record run in a worker thread under
+        :attr:`stage_lock` (claunch-lrt95.16.1.3); the process spawn runs
+        after the lock.
+
+        A restore stages on the loop, without the lock: its preparation
+        writes nothing (the name is its own, no number is reserved and no
+        location is recorded), and :meth:`respawn_async` has taken the old
+        record off the list before calling here, so any await before
+        :meth:`stage` would leave the name missing to every reader
+        meanwhile."""
+        if restoring:
+            session = self.stage(sdef, restoring=True, **stamps)
+        else:
+            async with self.stage_lock:
+                sdef = await asyncio.to_thread(
+                    self.prepare_stage, sdef,
+                    auto=stamps.pop("auto", None), parent=stamps.pop("parent", None))
+                session = self.stage(sdef, prepared=True, **stamps)
         try:
             return await self.launch_async(session, restoring=restoring, opening=opening)
         except Exception:

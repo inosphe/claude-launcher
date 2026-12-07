@@ -503,7 +503,7 @@ def _no_launch(monkeypatch):
 def test_the_other_creates_prepare_the_session_off_the_loop(
     home, monkeypatch, tmp_path, path, slowed,
 ):
-    """create_async (respawn, the simulation API) and stage_child_async (every
+    """create_async (the simulation API) and stage_child_async (every
     spawn route) reserved the name and recorded the location on the loop.
     Both now prepare in a worker thread under the manager's stage lock."""
     from claude_launcher.daemon import tree_access
@@ -580,6 +580,35 @@ def test_a_respawn_keeps_its_name_and_does_not_move_the_counter(home, monkeypatc
         return first.sdef.name, revived.sdef.name, nxt.sdef.name
 
     assert asyncio.run(go()) == ("s0", "old", "s1")
+
+
+def test_a_respawn_never_leaves_its_name_missing(home, monkeypatch):
+    """respawn_async takes the exited record off the list and stages the new
+    one in its place. An await between the two (waiting for the stage lock,
+    or a worker thread) let a reader in between to find no session of that
+    name: a held session's wake answered 'no session named' to the dashboard
+    poll. A restore has nothing to prepare off the loop, so it does not wait
+    for the lock another create holds."""
+    from claude_launcher.daemon.harness import SessionDef
+
+    _register_py_profile()
+    _no_launch(monkeypatch)
+
+    async def go():
+        mgr = _manager()
+        mgr._retire(SessionDef(name="old", profile="py"),
+                    {"created_at": "2026-08-24T08:30:00+00:00"})
+        seen = []
+        async with mgr.stage_lock:          # another create is preparing
+            task = asyncio.create_task(mgr.respawn_async("old"))
+            for _ in range(5):
+                await asyncio.sleep(0)
+                seen.append(mgr.get("old").sdef.name)
+            revived = await asyncio.wait_for(task, 5.0)
+        return seen, revived.sdef.name
+
+    seen, name = asyncio.run(go())
+    assert seen == ["old"] * 5 and name == "old"
 
 
 @pytest.mark.worktree
