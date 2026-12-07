@@ -38,7 +38,15 @@ CLOSURE_SITE = "settle/closure-choice.call"
 ROUND_KIND_SITE = "round/round-kind-ask.call"
 # Still raised on the dashboard. The two end sites are not: they went quiet
 # on 2026-11-12 (user), and that is what END_SITES is checked against below.
-NUDGING_SITES = (CLOSURE_SITE, ROUND_KIND_SITE)
+# workspace-restore-attempts (claunch-0hxoc) is inlined once per call site; its
+# question waits on the parent or a person after three failed restores, so it
+# raises itself the same way the round-kind question does.
+RESTORE_SITES = (
+    "round/round-start.if0.0/restore-ask.call",
+    "round/round-start.else.8/restore-ask.call",
+    "round/work-setup.else.4.if0.1/restore-ask.call",
+)
+NUDGING_SITES = (CLOSURE_SITE, ROUND_KIND_SITE) + RESTORE_SITES
 
 
 def _chart():
