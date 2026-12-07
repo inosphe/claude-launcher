@@ -3043,7 +3043,7 @@ def test_a_corpus_pass_asks_each_board_root_once_whatever_the_session_count(tmp_
 
     async def run():
         import unittest.mock as m
-        with m.patch.object(search_anything, "_build", lambda b, s, e=None: (
+        with m.patch.object(search_anything, "_build", lambda b, s, e=None, i=None: (
                 seen.__setitem__("roots", [x.root for x in s]) or ([], {}))):
             await corpus.docs()
 
@@ -3125,3 +3125,49 @@ def test_a_reader_behind_another_readers_trim_reads_in_full():
     search_records.remember_many([("s2", [_record("b", "two", "2")])])
     assert late.refresh() == search_anything._RecordDocs().refresh()
     assert any("edited" in d.chunks[0] for d in late.docs[("s1", "a")])
+
+
+def _issue(iid, text, at="1", comments=(), assignee=None):
+    return {"id": iid, "title": iid.upper(), "description": text, "updated_at": at,
+            "comment_count": len(comments), "assignee": assignee,
+            "comments": [{"id": cid, "text": ctext, "created_at": at} for cid, ctext in comments]}
+
+
+def _snap(name, root, issue):
+    return search_anything._Snap(name, root, issue, [], None, "", "", "", "", None)
+
+
+def test_issue_documents_are_reused_until_the_issue_or_its_owners_move(monkeypatch):
+    """An issue's and its comments' documents are built again only when the
+    issue's stamps, its comment ids, its board or its owners changed
+    (claunch-lrt95.8.1); after every kind of change the cached pass equals a
+    fresh build."""
+    built = []
+    real = search_anything._issue_documents
+    cache = search_anything._IssueDocs()
+
+    def check(boards, snaps):
+        """The cached pass's documents and the issues it built, checked
+        against a fresh build."""
+        built.clear()
+        monkeypatch.setattr(search_anything, "_issue_documents",
+                            lambda k, r, i, o: built.append(i["id"]) or real(k, r, i, o))
+        docs, _ = search_anything._build(boards, snaps, None, cache)
+        monkeypatch.setattr(search_anything, "_issue_documents", real)
+        fresh, _ = search_anything._build(boards, snaps, None, search_anything._IssueDocs())
+        assert docs == fresh
+        return docs, sorted(built)
+
+    root = "/w/board"
+    a, b = _issue("x-a", "alpha", comments=[("1", "first")]), _issue("x-b", "beta")
+    assert check([(root, [a, b])], [])[1] == ["x-a", "x-b"]
+    assert check([(root, [a, b])], [])[1] == [], "an unchanged pass builds nothing"
+    a2 = _issue("x-a", "alpha edited", at="2", comments=[("1", "first"), ("2", "second")])
+    assert check([(root, [a2, b])], [])[1] == ["x-a"]
+    docs, built_now = check([(root, [a2, b])], [_snap("s9", root, "x-b")])
+    assert built_now == ["x-b"], "a new owner rebuilds that issue alone"
+    assert [d.meta["sessions"] for d in docs if d.meta.get("issue") == "x-b"][0][0]["name"] == "s9"
+    assert check([(root.replace("board", "other"), [a2])], [])[1] == ["x-a"], "another board"
+    docs, _ = check([(root, [a2])], [])
+    assert {d.meta["issue"] for d in docs} == {"x-a"}
+    assert all(k[1] != "x-b" for k in cache._kept), "an issue that left takes its documents"
