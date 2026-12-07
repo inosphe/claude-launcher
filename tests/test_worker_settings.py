@@ -218,3 +218,18 @@ def test_the_page_saves_uv_system_certs_and_refuses_a_number(server):
     status, body = call(base, "/api/config", method="PUT", body={"uv_system_certs": 1})
     assert status == 422 and json.loads(body)["errors"]
     assert wc.load()["uv_system_certs"] is True
+
+
+def test_the_page_saves_command_workspaces_and_refuses_a_bad_name(server):
+    """claunch-i5bqz.32: the person ticks which workspaces run commands."""
+    base, _ = server
+    html = call(base, "/")[1].decode()
+    assert 'id="command_workspaces"' in html and 'data-help="command_workspaces"' in html
+    state = json.loads(call(base, "/api/state")[1])
+    assert state["config"]["command_workspaces"] == []
+    assert "pool.yaml" in state["help"]["command_workspaces"]
+    status, _ = call(base, "/api/config", method="PUT", body={"command_workspaces": ["gds6"]})
+    assert status == 200 and wc.load()["command_workspaces"] == ["gds6"]
+    status, body = call(base, "/api/config", method="PUT", body={"command_workspaces": ["a b"]})
+    assert status == 422 and json.loads(body)["errors"]
+    assert wc.load()["command_workspaces"] == ["gds6"]

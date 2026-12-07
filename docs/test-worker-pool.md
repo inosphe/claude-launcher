@@ -276,7 +276,10 @@ job 필드:
   `python`은 `major.minor`로 비교한다(`"3.12"`는 `3.12.4`와 맞다). `wsl`을 주지
   않으면 WSL 여부를 보지 않는다.
 - 워크스페이스별 준비 명령(claunch 저장소는 `uv sync --extra test`)은 job에 싣지
-  않는다. worker 쪽 워크스페이스 설정에 두며 claunch-i5bqz.2의 몫이다.
+  않는다. worker가 준비 프로토콜(11.3a)로 정한다.
+- `command`(claunch-i5bqz.32): pytest가 아닌 요청(`claunch window run -- <명령>`)의
+  단어 목록. 있으면 `args`·`files`는 비고, worker는 pytest 대신 이 명령을 실행한다.
+  Python 인터프리터 자리는 `{python}` 토큰이다(10.1b).
 
 job 상태: `queued` → `leased` → `done` (또는 회수·반납 시 `queued`로 돌아감,
 `withdraw` 시 `withdrawn`).
@@ -590,6 +593,7 @@ claunch window pool job <job_id> skip [--reason TEXT] [--json]
 | `budget.sweep_width` | int ≥ 1 | (.3이 정함) | 가능 |
 | `budget.targeted_width` | int ≥ 1 | (.3이 정함) | 가능 |
 | `uv_system_certs` | bool (`true` \| `false`, 숫자 0·1은 거절) | false | 가능 |
+| `command_workspaces` | 워크스페이스 이름 목록(텍스트 `"a,b"`는 목록으로 읽음) | `[]` | 가능 |
 | `daemons[<데몬 이름>].remote_edit` | bool | true | **불가** (localhost에서만) |
 | `last_change` | `{by: <데몬 이름> \| "local", at: ISO8601 UTC}` | — | worker가 기록 |
 
@@ -603,6 +607,22 @@ request) -> (새 config, 거절 사유 목록)`이 한다(claunch-i5bqz.3).
 `UV_SYSTEM_CERTS`가 이미 있으면 그 값이 설정보다 우선한다(설정이 false여도 지우지
 않고, true여도 덮어쓰지 않는다). lease는 시작할 때 이 값을 읽으므로 변경은 다음
 lease부터 적용되고 실행 중인 lease에는 영향이 없다.
+
+`command_workspaces`(claunch-i5bqz.32)는 pytest가 아닌 요청(`claunch window run`의
+명령)을 실행해도 되는 워크스페이스 목록이다. 데몬은 명령 job을 이 목록에 그
+워크스페이스가 있는 worker에만 배정하고(`worker_pool._match`, heartbeat의
+`config.command_workspaces`), worker는 목록에 없는 워크스페이스의 명령 job을 실행
+전에 거절한다(result `outcome: error`, 요청은 로컬로 돈다). 명령은 요청자가 보낸
+코드를 그대로 실행하므로, 그 워크스페이스에 커밋을 보낼 수 있는 사람을 모두 믿을
+때만 켠다. 기본은 비어 있고, 이 필드를 모르는 옛 worker도 비어 있는 것으로 읽힌다.
+
+켜는 경로는 셋이다: worker 머신의 설정 페이지(Commands 절), `claunch worker config
+set command_workspaces gds6`, 데몬 화면의 pool 폼(5.2, 사용자 결정 allow-edit-path).
+원격 변경은 그 데몬의 `remote_edit`이 켜져 있을 때만 적용된다
+(`worker_config.apply_remote_change`). **한계**: 데몬은 원격 변경을 요청한 주체를
+구분하지 못한다. 요청의 주체는 데몬 토큰을 가진 호출자가 스스로 선언한 actor 헤더이고,
+에이전트 세션도 같은 토큰을 쓴다. 그래서 「에이전트 세션은 이 필드를 켜지 않는다」는
+규칙은 기술적으로 강제되지 않는다 — 막는 장치는 worker의 `remote_edit` 스위치뿐이다.
 
 ### 5.2 변경 요청과 전달
 
@@ -819,6 +839,27 @@ change:  pending -> applied | rejected | superseded
   `pool_require_platform`에 맞고 그 플랫폼의 기준이 ready인(10.6) worker의
   `budget.total`에서 진행 중 lease와 대기 중 job을 뺀 값. 0이면 넘기지 않는다.
   OS는 조건이 아니다.
+
+### 10.1b 명령 요청 (claunch-i5bqz.32)
+
+`claunch window run -- <명령>`은 대기할 때 `borrow_command`로 명령을 싣는다
+(`test_window.command_borrow_info`). pytest가 아닌 실행기(예: gds6의 테스트 실행기)가
+창을 요청하는 경로다.
+
+- 이식: 첫 단어가 Python 인터프리터이면 `{python}` 토큰으로 바꾼다(worker가 자기
+  인터프리터로 되돌린다). 저장소 밖의 절대 경로 프로그램이나 저장소 밖 경로를 가리키는
+  인자가 있으면 `command`가 비고 `command_why`가 사유를 적으며, 그 요청은 로컬에서만
+  돈다(`pool.why`: `its command cannot run on another machine: …`). 측정 ref는 pytest
+  요청과 같다(10.2).
+- 배정: 그 워크스페이스를 `command_workspaces`(5.1)에 둔 worker만 자리가 된다. 없으면
+  `pool.why`가 `it is a command, not pytest, and no worker allows commands for
+  workspace <이름>`이다. 기준 실행(10.6)의 준비 여부는 보지 않고, 결과를 judge하지
+  않는다(사용자 결정 a-baseline: 기준 실행을 요구하지 않는다).
+- peer borrow(`window_borrow.recipe`)는 명령 요청을 받지 않는다(`it is not a pytest run`).
+- 결과: worker가 명령의 출력과 exit를 돌려주고, 요청자 `window run`은 출력을 stdout에
+  쓴 뒤 stderr에 `window run: REMOTE RESULT exit <n> on <machine> (<platform>, tree
+  <12자>)`를 남기고 그 exit로 끝난다. 명령의 exit 0은 `passed`, 그 밖은 `failed`다.
+  `error`는 요청을 로컬로 되돌리므로 준비 실패와 거절에만 쓴다.
 
 ### 10.1a 배정 순서 (claunch-i5bqz.24)
 
@@ -1155,11 +1196,15 @@ d-args). 목록은 제외에만 쓰이므로 기준에서 실패하지 않은 �
    SHA를 fetch한다.
 2. `checkout`: `<런처 홈>/worker/runs/<lease_id>/checkout`에 detached worktree를
    만들고 tree hash를 비교한다.
-3. `setup`: 워크스페이스의 `setup`, 없으면 `uv sync`(`test` extra가 있으면
-   `--extra test`). `uv.lock`이 없는 프로젝트도 같다.
+3. `setup`: 준비 프로토콜(11.3a)이 정한 단계를 차례로 실행한다. 진행 보고의
+   `detail`이 `<i>/<n> <명령>`이고, 실행한 단계는 결과의 `setup`
+   (`{source, origin, steps: [{command, exit, seconds} | {command, skipped: true}]}`)에 남는다.
 4. `testing`: `python -m pytest <args> [@argsfile] --basetemp=… --junit-xml=…`.
    `files`는 체크아웃 밖 `args.txt`에 한 줄씩 쓴다. 환경은 borrow의
-   `suite_env`(격리된 런처 홈, window 클래스와 폭 = lease 폭)다.
+   `suite_env`(격리된 런처 홈, window 클래스와 폭 = lease 폭)다. 명령 job(10.1b)은
+   pytest 대신 그 명령을 같은 환경·체크아웃에서 실행한다: `{python}`은 워크스페이스의
+   인터프리터로 바꾸고, 첫 단어가 이름뿐인 프로그램이면 PATH에서 찾는다(없으면 거절).
+   junit은 없다.
 5. `reporting`: 결과(4.4). `outcome`은 exit 0 `passed`, 1 `failed`, 그 밖
    `error`, 시간 초과 `timeout`.
 6. 체크아웃, 작업 디렉터리, 그 lease의 pytest basetemp(`pool-<lease_id>w`)를
@@ -1173,6 +1218,8 @@ d-args). 목록은 제외에만 쓰이므로 기준에서 실패하지 않은 �
 | SHA를 fetch하지 못함 | release `commit not available: …` |
 | tree hash 불일치 | release `tree mismatch: …` |
 | 인자·`files`가 거절됨, setup 실패, 인터프리터 없음 | result `outcome: error` |
+| 명령 job인데 그 워크스페이스가 `command_workspaces`에 없음, 명령 형식 오류, 프로그램이 PATH에 없음 | result `outcome: error` (fetch 전 또는 testing 전) |
+| 준비 방법이 없음(11.3a의 셋 모두 해당 없음), `.claunch/pool.yaml` 형식 오류 | result `outcome: error` |
 | heartbeat `cancel`·진행 보고 `cancel`/`410` | 프로세스 트리를 종료하고 결과를 보내지 않는다 |
 | `worker run` 종료 | 실행 중 lease를 멈추고 release |
 | 같은 데몬이 이 worker가 `RELEASE_COOLDOWN`(300 s) 안에 반납한 job을 다시 줌 | fetch 없이 바로 release `this worker released this job a moment ago …` |
@@ -1185,6 +1232,40 @@ fetch·체크아웃 없이 반납만 한다. 반납 간격은 lease 루프의 �
 
 프로세스 트리 종료는 `test_exec.kill_tree`다: POSIX는 세션 그룹 SIGKILL, Windows는
 `taskkill /T /F /PID` 뒤 `proc.kill()`. borrow의 `_kill`은 바꾸지 않았다.
+
+### 11.3a 준비 프로토콜 (claunch-i5bqz.32, 사용자 결정 setup-protocol)
+
+체크아웃을 준비하는 명령은 다음 순서로 처음 해당하는 것 하나로 정한다
+(`pool_setup.plan_for`):
+
+1. `worker`: worker 워크스페이스 설정의 `setup`(명령 한 줄) — 그 머신에서 저장소의
+   선언을 덮어쓰는 자리.
+2. `file`: 요청 커밋 체크아웃의 `.claunch/pool.yaml`에 있는 `setup`.
+3. `auto`: claunch의 lockfile 규칙 — `pyproject.toml`이면 `uv sync`(`test` extra가
+   있으면 `--extra test`), `package-lock.json`이면 `npm ci`, `pnpm-lock.yaml`이면
+   `pnpm install --frozen-lockfile`. npm·pnpm은 셸(`cmd /c`·`sh -c`)로 실행한다
+   (Windows에서 둘은 `.cmd` 파일이다).
+
+셋 다 없으면 lease를 거절한다(종전과 같다). 단계 하나가 0이 아닌 exit로 끝나면
+남은 단계를 실행하지 않고 거절한다.
+
+`.claunch/pool.yaml`의 형식:
+
+```yaml
+setup:
+  steps:
+    - run: npm ci                       # 모든 플랫폼 (단독으로만)
+    - windows: cmake -B build -G Ninja  # 플랫폼별: windows, linux, macos
+      linux: cmake -B build
+      macos: cmake -B build -G Xcode
+    - run: cmake --build build -j
+  timeout: 1800                         # 초, 단계마다 (기본 SETUP_TIMEOUT)
+```
+
+단계의 키는 `run`·`windows`·`linux`·`macos`뿐이다. 각 명령은 그 플랫폼의 셸로
+실행한다. 이 worker 플랫폼의 명령이 없는 단계는 건너뛰고 `skipped`로 기록한다.
+파일이 있지만 `setup`이 없으면 3으로 넘어간다. 형식이 틀린 파일은 거절이다.
+`uv_system_certs`(5.1)는 준비 단계 전부의 환경에 적용된다.
 
 ### 11.4 상태 파일
 

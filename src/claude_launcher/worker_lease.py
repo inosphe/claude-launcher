@@ -50,7 +50,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional
 
-from . import config, log_redact, pytest_basetemp, test_exec, test_window, worker_logs
+from . import config, log_redact, pool_setup, pytest_basetemp, test_exec, test_window, worker_logs
 
 log = logging.getLogger(__name__)
 
@@ -104,6 +104,39 @@ def check_files(files: Any) -> Optional[str]:
         if test_exec._escapes(f.split("::", 1)[0]):
             return f"file {f!r} is outside the checkout"
     return None
+
+
+#: The word of a command job the worker replaces with its Python
+#: (``test_window.PYTHON_TOKEN``, written by the requester).
+PYTHON_TOKEN = test_window.PYTHON_TOKEN
+
+
+def check_command(command: Any):
+    """A lease's ``command``: None (a pytest job), the word list, or the
+    text of why the worker refuses it."""
+    if command is None:
+        return None
+    if (not isinstance(command, list) or not command
+            or not all(isinstance(w, str) and w for w in command)):
+        return "command must be a non-empty list of words"
+    return list(command)
+
+
+def resolve_command(command: List[str], python: Optional[Path],
+                    path: Optional[str]):
+    """The argv of a command job: the Python token becomes ``python``; the
+    first word, a bare program name, is found on ``path``. Returns the text
+    of the refusal when the program is not on this machine."""
+    argv = [str(python) if word == PYTHON_TOKEN and python is not None else word
+            for word in command]
+    first = argv[0]
+    if command[0] != PYTHON_TOKEN and not os.path.isabs(first) and os.sep not in first \
+            and "/" not in first:
+        found = shutil.which(first, path=path)
+        if found is None:
+            return f"the command's program {first!r} is not on this worker's PATH"
+        argv[0] = found
+    return argv
 
 
 def junit_counts(text: Optional[str]) -> Optional[Dict[str, int]]:
@@ -194,7 +227,8 @@ class LeaseRun:
                  workspace: Optional[dict], width: int, platform: dict,
                  root: Optional[Path] = None, kill=test_exec.kill_tree,
                  result_deadline: float = 60.0, uv_system_certs: bool = False,
-                 secrets: Iterable[str] = (), flush_every: float = worker_logs.FLUSH_EVERY) -> None:
+                 secrets: Iterable[str] = (), flush_every: float = worker_logs.FLUSH_EVERY,
+                 command_workspaces: Iterable[str] = ()) -> None:
         self.lease = lease
         self.lease_id = str(lease["lease_id"])
         self.job = dict(lease.get("job") or {})
@@ -217,6 +251,9 @@ class LeaseRun:
         self.command: Optional[str] = None  # the phase's last command, masked
         self.pytest = PytestProgress()
         self._flush_every = flush_every
+        # The workspaces whose leases may run a command other than pytest
+        # (worker setting ``command_workspaces``, claunch-i5bqz.32).
+        self._command_workspaces = frozenset(str(n) for n in command_workspaces)
 
     # ---- the process tree, for the usage meter ------------------------- #
 
@@ -422,7 +459,50 @@ class LeaseRun:
             "output_tail": output[-test_exec.OUTPUT_TAIL:],
             "junit": junit,
             "origin": self.job.get("origin") or {},
+            "setup": self.state.get("setup"),
         }
+
+    async def _setup(self, checkout: Path, ws: dict) -> None:
+        """Prepare the checkout by the setup protocol (``pool_setup``):
+        the workspace setting, else the checkout's ``.claunch/pool.yaml``,
+        else claunch's lockfile rule; none of them, or a step that fails,
+        refuses the lease (the request runs locally). What ran is kept in
+        ``state["setup"]`` and goes out with the result."""
+        try:
+            plan = pool_setup.plan_for(
+                checkout, workspace_setup=ws.get("setup"),
+                os_name=str(self._platform.get("os") or "linux"),
+                uv_rule=self.setup_of, default_timeout=test_exec.SETUP_TIMEOUT)
+        except pool_setup.SetupError as exc:
+            raise Refuse(f"setup: {exc}") from None
+        if plan is None:
+            raise Refuse("no setup for this checkout: the workspace sets no setup command, "
+                         f"the checkout has no {pool_setup.FILE} and no lockfile claunch knows "
+                         "(uv.lock/pyproject.toml, package-lock.json, pnpm-lock.yaml)")
+        record: dict = {"source": plan.source, "origin": plan.origin, "steps": []}
+        self.state["setup"] = record
+        env = dict(os.environ)
+        for name in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "CLAUNCH_SESSION"):
+            env.pop(name, None)
+        if self._uv_system_certs:
+            # Only the setup commands: a test run must not depend on the proxy's CA.
+            # A value the worker's own environment already holds stays.
+            env.setdefault("UV_SYSTEM_CERTS", "1")
+        total = len(plan.steps)
+        for index, step in enumerate(plan.steps, 1):
+            if step.argv is None:
+                self._line("setup", f"[step {index}/{total} skipped: {step.text}]")
+                record["steps"].append({"command": step.text, "skipped": True})
+                continue
+            await self._progress("setup", f"{index}/{total} {step.text}")
+            started = time.monotonic()
+            code, out = await self._run_logged("setup", step.argv, cwd=checkout, env=env,
+                                               timeout=step.timeout)
+            record["steps"].append({"command": step.text, "exit": code,
+                                    "seconds": round(time.monotonic() - started, 1)})
+            if code != 0:
+                raise Refuse(f"setup step {index}/{total} ({plan.source}) {step.text} "
+                             f"exit {code}: {out[-400:]}")
 
     async def _execute(self, workdir: Path, clock: float) -> dict:
         job = self.job
@@ -432,6 +512,12 @@ class LeaseRun:
         repo = str(Path(ws["path"]))
         if not (Path(repo) / ".git").exists():
             raise Release(f"workspace {job.get('workspace')!r}: {repo} is not a git clone")
+        command_job = check_command(job.get("command"))
+        if isinstance(command_job, str):
+            raise Refuse(f"the worker refused the job: {command_job}")
+        if command_job is not None and str(job.get("workspace")) not in self._command_workspaces:
+            raise Refuse(f"the worker does not allow commands for workspace "
+                         f"{job.get('workspace')!r} (setting command_workspaces)")
         args = [str(a) for a in job.get("args") or []]
         refused = test_exec.vet_borrow({"pytest_args": args, "rel_cwd": ""})
         if refused:
@@ -475,23 +561,12 @@ class LeaseRun:
         await asyncio.to_thread(test_exec._lent_cwd, checkout, info)
 
         await self._progress("setup")
-        command = ws.get("setup") or self.setup_of(checkout)
-        if command is None:
-            raise Refuse("the checkout is not a uv project and the workspace sets no setup command")
-        env = dict(os.environ)
-        for name in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "CLAUNCH_SESSION"):
-            env.pop(name, None)
-        if self._uv_system_certs:
-            # Only the setup command: a test run must not depend on the proxy's CA.
-            # A value the worker's own environment already holds stays.
-            env.setdefault("UV_SYSTEM_CERTS", "1")
-        code, out = await self._run_logged("setup", command, cwd=checkout, env=env,
-                                           timeout=test_exec.SETUP_TIMEOUT)
-        if code != 0:
-            raise Refuse(f"{' '.join(command)} exit {code}: {out[-400:]}")
-        python = Path(ws["python"]) if ws.get("python") else self.python_of(checkout)
-        if not python.exists():
-            raise Refuse(f"no Python interpreter at {python}")
+        await self._setup(checkout, ws)
+        python: Optional[Path] = None
+        if command_job is None or PYTHON_TOKEN in command_job:
+            python = Path(ws["python"]) if ws.get("python") else self.python_of(checkout)
+            if not python.exists():
+                raise Refuse(f"no Python interpreter at {python}")
         # Setup ran code in the checkout and could have moved a link.
         await asyncio.to_thread(test_exec._lent_cwd, checkout, info)
 
@@ -502,17 +577,27 @@ class LeaseRun:
         junit = workdir / "junit.xml"
         basetemp = pytest_basetemp.ensure(pytest_basetemp.root()) / f"pool-{self.lease_id}w"
         self.state["basetemp"] = basetemp
+        env = test_exec.suite_env(home, grant_id=f"pool-{self.lease_id}",
+                                  cls=window_class(self.kind), width=self.width,
+                                  result_file=result_file)
+        timeout = job.get("timeout")
+        if command_job is not None:
+            argv = resolve_command(command_job, python, env.get("PATH"))
+            if isinstance(argv, str):
+                raise Refuse(argv)
+            code, output = await self._run_logged(
+                "testing", argv, cwd=checkout,
+                timeout=float(timeout) if timeout else None, env=env)
+            # The exit code is the command's own answer, replayed to the
+            # requester; ``error`` would send the request back to run locally.
+            return self._result("passed" if code == 0 else "failed", code, output, clock, None)
         argv = [str(python), "-m", "pytest", *args]
         if files:
             argv.append("@" + str(write_argsfile(workdir / "args.txt", files)))
         argv += [f"--basetemp={basetemp}", f"--junit-xml={junit}", "-o", "junit_family=xunit1"]
-        timeout = job.get("timeout")
         code, output = await self._run_logged(
             "testing", argv, cwd=checkout,
-            timeout=float(timeout) if timeout else None,
-            env=test_exec.suite_env(home, grant_id=f"pool-{self.lease_id}",
-                                    cls=window_class(self.kind), width=self.width,
-                                    result_file=result_file))
+            timeout=float(timeout) if timeout else None, env=env)
         junit_text = None
         with contextlib.suppress(OSError):
             if junit.stat().st_size <= test_exec.JUNIT_MAX:

@@ -1,0 +1,154 @@
+"""The setup protocol of a pool lease (claunch-i5bqz.32).
+
+Before a worker runs a lease's tests it prepares the checkout. Which commands
+do that is chosen in this order (user decision setup-protocol 1):
+
+1. ``worker``: the worker's workspace setting ``setup`` (one command list) --
+   the operator's place to override what the repository says for this machine;
+2. ``file``: ``.claunch/pool.yaml`` in the checkout (the request's commit),
+   whose ``setup`` declares the steps, each for every platform or per
+   platform, and a timeout per step;
+3. ``auto``: a rule of claunch's from the lockfile the checkout holds
+   (``uv.lock``/``pyproject.toml`` -> uv sync, ``package-lock.json`` ->
+   ``npm ci``, ``pnpm-lock.yaml`` -> ``pnpm install --frozen-lockfile``).
+
+None of them: the lease is refused, as before.
+
+The file::
+
+    setup:
+      steps:
+        - run: npm ci                       # every platform
+        - windows: cmake -B build -G Ninja  # a command per platform:
+          linux: cmake -B build             # windows, linux, macos
+          macos: cmake -B build -G Xcode
+        - run: cmake --build build -j
+      timeout: 1800                         # seconds, per step
+
+A step's text is run by the platform's shell (``sh -c`` / ``cmd /c``); a step
+with no command for this platform is skipped and recorded as skipped.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, List, Optional
+
+FILE = ".claunch/pool.yaml"
+#: The keys a step may carry: one for every platform, or per platform.
+STEP_KEYS = ("run", "windows", "linux", "macos")
+SOURCES = ("worker", "file", "auto")
+
+
+class SetupError(ValueError):
+    """The declaration cannot be used (a malformed file)."""
+
+
+@dataclass
+class Step:
+    """One command: ``argv`` to run, ``text`` to show, ``timeout`` seconds;
+    ``argv`` None when the step has no command for this platform."""
+    text: str
+    argv: Optional[List[str]]
+    timeout: float
+
+
+@dataclass
+class Plan:
+    source: str
+    steps: List[Step] = field(default_factory=list)
+    #: what the source was read from: the file's path, the lockfile, "workspace setting"
+    origin: str = ""
+
+
+def shell_argv(text: str, os_name: str) -> List[str]:
+    return ["cmd", "/c", text] if os_name == "windows" else ["sh", "-c", text]
+
+
+def _step_text(step: dict, os_name: str) -> Optional[str]:
+    if os_name in step:
+        return step[os_name]
+    return step.get("run")
+
+
+def read_file(checkout: Path, os_name: str, default_timeout: float) -> Optional[Plan]:
+    """The file's plan, None when the checkout has no file or the file has no
+    ``setup``. Raises SetupError for a file that cannot be read as declared."""
+    path = checkout / FILE
+    if not path.is_file():
+        return None
+    import yaml
+
+    try:
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise SetupError(f"{FILE}: cannot be read: {exc}") from None
+    if doc is None:
+        return None
+    if not isinstance(doc, dict):
+        raise SetupError(f"{FILE}: expected a mapping at the top")
+    setup = doc.get("setup")
+    if setup is None:
+        return None
+    if not isinstance(setup, dict):
+        raise SetupError(f"{FILE}: setup: expected a mapping with steps")
+    timeout = setup.get("timeout", default_timeout)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise SetupError(f"{FILE}: setup.timeout: expected seconds > 0, got {timeout!r}")
+    steps = setup.get("steps")
+    if not isinstance(steps, list) or not steps:
+        raise SetupError(f"{FILE}: setup.steps: expected a non-empty list")
+    plan = Plan("file", origin=FILE)
+    for index, step in enumerate(steps, 1):
+        if not isinstance(step, dict) or not step:
+            raise SetupError(f"{FILE}: setup.steps[{index}]: expected a mapping")
+        unknown = sorted(set(step) - set(STEP_KEYS))
+        if unknown:
+            raise SetupError(f"{FILE}: setup.steps[{index}]: unknown key(s) {', '.join(unknown)} "
+                             f"(one of {', '.join(STEP_KEYS)})")
+        if "run" in step and len(step) > 1:
+            raise SetupError(f"{FILE}: setup.steps[{index}]: run is for every platform; "
+                             "give it alone or use platform keys")
+        if not all(isinstance(v, str) and v.strip() for v in step.values()):
+            raise SetupError(f"{FILE}: setup.steps[{index}]: each command must be text")
+        text = _step_text(step, os_name)
+        if text is None:
+            shown = ", ".join(f"{k}: {v}" for k, v in step.items())
+            plan.steps.append(Step(f"(not on {os_name}) {shown}", None, float(timeout)))
+        else:
+            plan.steps.append(Step(text, shell_argv(text, os_name), float(timeout)))
+    return plan
+
+
+def auto(checkout: Path, uv_rule: Callable[[Path], Optional[List[str]]],
+         default_timeout: float, os_name: str) -> Optional[Plan]:
+    """claunch's lockfile rule; ``uv_rule`` is the worker's uv sync rule
+    (``worker_lease.default_setup``), so a uv project prepares as before.
+    npm and pnpm go through the shell: on Windows they are ``.cmd`` files,
+    which a process cannot be started from directly."""
+    command = uv_rule(checkout)
+    if command is not None:
+        return Plan("auto", [Step(" ".join(command), list(command), default_timeout)],
+                    origin="pyproject.toml")
+    if (checkout / "package-lock.json").is_file():
+        text, origin = "npm ci", "package-lock.json"
+    elif (checkout / "pnpm-lock.yaml").is_file():
+        text, origin = "pnpm install --frozen-lockfile", "pnpm-lock.yaml"
+    else:
+        return None
+    return Plan("auto", [Step(text, shell_argv(text, os_name), default_timeout)], origin=origin)
+
+
+def plan_for(checkout: Path, *, workspace_setup: Optional[List[str]], os_name: str,
+             uv_rule: Callable[[Path], Optional[List[str]]],
+             default_timeout: float) -> Optional[Plan]:
+    """The setup of ``checkout`` in the protocol's order, or None (refuse)."""
+    if workspace_setup:
+        command = list(workspace_setup)
+        return Plan("worker", [Step(" ".join(command), command, default_timeout)],
+                    origin="workspace setting")
+    found = read_file(checkout, os_name, default_timeout)
+    if found is not None:
+        return found
+    return auto(checkout, uv_rule, default_timeout, os_name)

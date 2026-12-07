@@ -162,3 +162,128 @@ def test_progress_facts_report_output_idle_and_liveness_only_while_a_command_run
     assert run.progress_facts() == {"proc_alive": True, "output_idle": 30.0}
     Proc.returncode = 0
     assert run.progress_facts()["proc_alive"] is False
+
+
+# ------------------------------------- command jobs and the setup protocol (claunch-i5bqz.32)
+
+
+def _run_lease(tmp_path, files, *, job=None, ws_of=None, allow=("ws",)):
+    """One lease over a repo of ``files``; the result body and every post.
+    ``ws_of(repo)`` is the worker's workspace entry (default: one with a
+    setup setting that does nothing)."""
+    repo, sha, tree = make_repo(tmp_path, files)
+    lease = lease_for(repo, sha, tree, [])
+    lease["job"].update(job or {})
+    posted = []
+
+    async def post(path, body):
+        posted.append((path, body))
+        return 200, {"accepted": True}
+
+    run = wl.LeaseRun(lease, post=post, workspace=(ws_of or workspace)(repo),
+                      width=1, platform=PLATFORM, root=tmp_path / "runs",
+                      command_workspaces=allow)
+    asyncio.run(run.run())
+    return next(b for p, b in posted if p.endswith("/result")), posted
+
+
+def _no_setting(repo):
+    return {"path": str(repo), "python": sys.executable}
+
+
+PROBE = {"probe.py": "import sys\nprint('ARGS', sys.argv[1:])\nsys.exit(int(sys.argv[1]))\n"}
+
+
+def test_a_command_job_runs_its_command_with_the_python_token_replaced(tmp_path):
+    result, _ = _run_lease(tmp_path, PROBE, job={"command": ["{python}", "probe.py", "3", "x y"]})
+    assert (result["outcome"], result["exit_code"]) == ("failed", 3)
+    assert "ARGS ['3', 'x y']" in result["output_tail"]
+    assert result["junit"] is None and result["counts"] is None
+    assert result["setup"]["source"] == "worker"
+
+
+def test_a_command_job_finds_a_bare_program_on_path(tmp_path):
+    result, _ = _run_lease(tmp_path, PROBE,
+                           job={"command": ["git", "rev-parse", "--is-inside-work-tree"]})
+    assert (result["outcome"], result["exit_code"]) == ("passed", 0)
+    assert "true" in result["output_tail"]
+
+
+def test_a_command_job_for_a_program_the_worker_lacks_is_refused(tmp_path):
+    result, _ = _run_lease(tmp_path, PROBE, job={"command": ["no-such-program-i5bqz32"]})
+    assert result["outcome"] == "error"
+    assert "not on this worker's PATH" in result["output_tail"]
+
+
+def test_a_command_job_in_a_workspace_that_does_not_allow_commands_is_refused(tmp_path):
+    result, posted = _run_lease(tmp_path, PROBE, allow=("other",),
+                                job={"command": ["{python}", "probe.py", "0"]})
+    assert result["outcome"] == "error"
+    assert "does not allow commands for workspace 'ws'" in result["output_tail"]
+    # Refused before anything ran: no fetch, no setup.
+    assert not any(b.get("phase") in ("fetching", "setup") for p, b in posted
+                   if p.endswith("/progress"))
+
+
+def test_a_malformed_command_is_refused(tmp_path):
+    result, _ = _run_lease(tmp_path, PROBE, job={"command": ["ok", 3]})
+    assert result["outcome"] == "error"
+    assert "non-empty list of words" in result["output_tail"]
+
+
+POOL_YAML = """setup:
+  steps:
+    - run: echo one > one.txt
+    - windows: echo win > os.txt
+      linux: echo linux > os.txt
+      macos: echo macos > os.txt
+    - windows: echo only-windows
+  timeout: 60
+"""
+
+
+def test_the_checkouts_pool_file_declares_the_setup_steps(tmp_path):
+    files = {".claunch/pool.yaml": POOL_YAML,
+             "check.py": "import pathlib, sys\n"
+                         "sys.exit(0 if pathlib.Path('one.txt').exists() and "
+                         "pathlib.Path('os.txt').read_text().strip() == 'linux' else 9)\n"}
+    result, posted = _run_lease(tmp_path, files, ws_of=_no_setting,
+                                job={"command": ["{python}", "check.py"]})
+    assert (result["outcome"], result["exit_code"]) == ("passed", 0)
+    setup = result["setup"]
+    assert (setup["source"], setup["origin"]) == ("file", ".claunch/pool.yaml")
+    assert [s.get("exit") for s in setup["steps"]] == [0, 0, None]
+    assert setup["steps"][2]["skipped"] is True
+    details = [b["detail"] for p, b in posted
+               if p.endswith("/progress") and b.get("phase") == "setup" and b.get("detail")]
+    assert details == ["1/3 echo one > one.txt", "2/3 echo linux > os.txt"]
+
+
+def test_the_workspace_setting_wins_over_the_pool_file(tmp_path):
+    files = {**PROBE, ".claunch/pool.yaml": "setup:\n  steps:\n    - run: exit 4\n"}
+    result, _ = _run_lease(tmp_path, files, job={"command": ["{python}", "probe.py", "0"]})
+    assert (result["outcome"], result["setup"]["source"]) == ("passed", "worker")
+
+
+def test_a_failing_setup_step_refuses_the_lease(tmp_path):
+    files = {**PROBE, ".claunch/pool.yaml": "setup:\n  steps:\n    - run: exit 4\n"}
+    result, _ = _run_lease(tmp_path, files, ws_of=_no_setting,
+                           job={"command": ["{python}", "probe.py", "0"]})
+    assert result["outcome"] == "error"
+    assert "setup step 1/1 (file) exit 4 exit 4" in result["output_tail"]
+    assert [(s["command"], s["exit"]) for s in result["setup"]["steps"]] == [("exit 4", 4)]
+
+
+def test_a_malformed_pool_file_refuses_the_lease(tmp_path):
+    files = {**PROBE, ".claunch/pool.yaml": "setup:\n  steps: []\n"}
+    result, _ = _run_lease(tmp_path, files, ws_of=_no_setting,
+                           job={"command": ["{python}", "probe.py", "0"]})
+    assert result["outcome"] == "error"
+    assert "setup.steps: expected a non-empty list" in result["output_tail"]
+
+
+def test_a_checkout_with_no_setup_at_all_is_refused(tmp_path):
+    result, _ = _run_lease(tmp_path, PROBE, ws_of=_no_setting,
+                           job={"command": ["{python}", "probe.py", "0"]})
+    assert result["outcome"] == "error"
+    assert "no setup for this checkout" in result["output_tail"]
