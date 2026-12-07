@@ -94,6 +94,8 @@ import time
 from array import array
 from collections import OrderedDict
 from datetime import datetime, timezone
+from itertools import compress
+from operator import attrgetter, is_not
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
@@ -639,6 +641,9 @@ def _build_session_docs(items):
 # --------------------------------------------------------------------------- #
 # the index
 # --------------------------------------------------------------------------- #
+_DOC_ID = attrgetter("id")
+
+
 class Entry(NamedTuple):
     hash: str
     chunks: int
@@ -795,6 +800,21 @@ class VectorIndex:
         #: storage engine answer with its own error (claunch-rzepk.1).
         self.stale_reason = ""
         self.entries: Dict[str, Entry] = {}
+        #: Document id -> the very :class:`Doc` object the last
+        #: :meth:`reconcile` found its row in line with (same hash, same
+        #: meta). The corpora hand the same object back for a document that
+        #: did not change (``search_anything._IssueDocs``/``_RecordDocs``, the
+        #: session caches), so a pass compares only the documents whose
+        #: object moved -- on 259,305 documents with none changed, the full
+        #: compare and one ``refresh_meta`` per document cost 0.87 s a pass
+        #: (claunch-lrt95.19). Sound only because a Doc is never changed in
+        #: place: a changed document is a new object. Every writer of a row
+        #: forgets that row's entry here; written under ``_write``.
+        self._verified: Dict[str, Doc] = {}
+        #: What the last :meth:`reconcile` did, for status and tests:
+        #: ``docs`` handed in, ``checked`` compared (the ones whose object
+        #: moved), ``refreshed`` meta rewrites, ``stale`` and ``gone``.
+        self.last_reconcile: Dict[str, int] = {}
         self.keywords = search_keywords.KeywordIndex()
         self.updated_at: Optional[str] = None
         self._loaded = False
@@ -978,6 +998,7 @@ class VectorIndex:
                                  output_fields=["doc_id", "hash", "chunk", "meta"])
         except Exception:  # pragma: no cover - a collection we cannot read
             return
+        self._verified.clear()
         seen: Dict[str, int] = {}
         for row in rows:
             fields = row.fields or {}
@@ -1110,12 +1131,56 @@ class VectorIndex:
                  self.path.name, before, after, time.monotonic() - began)
         return True
 
-    def diff(self, docs: List[Doc]) -> Tuple[List[Doc], List[str]]:
-        """What a sync must do: documents to (re)embed, ids to drop."""
-        wanted = {d.id: d for d in docs if d.id}
-        have = {doc_id: entry.hash for doc_id, entry in self.items()}
-        stale = [d for d in wanted.values() if have.get(d.id) != d.hash]
-        gone = [doc_id for doc_id in have if doc_id not in wanted]
+    @_writing
+    def reconcile(self, docs: List[Doc]) -> Tuple[List[Doc], List[str]]:
+        """Bring the rows in line with ``docs`` short of embedding: drop the
+        ids no document names, carry changed display fields onto rows whose
+        text did not change, and answer ``(stale, gone)`` -- the documents to
+        (re)embed, in ``docs`` order, and the ids dropped.
+
+        A document that is the very object this index verified last pass is
+        skipped without a look (see ``_verified``); the per-document work is
+        for the rest. The scans over all of ``docs`` are ``map``/``compress``
+        in C. ``gone`` needs a walk of the rows only when there are more rows
+        than wanted ids found among them.
+        """
+        wanted = dict(zip(map(_DOC_ID, docs), docs))
+        wanted.pop("", None)
+        wanted.pop(None, None)
+        verified = self._verified
+        moved = list(compress(wanted.values(),
+                              map(is_not, wanted.values(), map(verified.get, wanted.keys()))))
+        stale: List[Doc] = []
+        refreshed = 0
+        # Every verified id has a row (each writer of a row forgets its
+        # entry), so the wanted ids with a row are the unmoved ones plus the
+        # moved ones found below.
+        held = len(wanted) - len(moved)
+        for doc in moved:
+            entry = self.entries.get(doc.id)
+            if entry is None:
+                stale.append(doc)
+                continue
+            held += 1
+            # A stale document with a row still takes its new display fields
+            # now, as the full compare did: an embedding that fails leaves
+            # the row's meta current, only its vectors old.
+            if entry.meta != doc.meta:
+                self.refresh_meta(doc)
+                refreshed += 1
+            if entry.hash != doc.hash:
+                stale.append(doc)
+                continue
+            verified[doc.id] = doc
+        gone: List[str] = []
+        if len(self.entries) > held:
+            with self._mutex:
+                rows = list(self.entries)
+            gone = [doc_id for doc_id in rows if doc_id not in wanted]
+            for doc_id in gone:
+                self.drop(doc_id)
+        self.last_reconcile = {"docs": len(wanted), "checked": len(moved), "refreshed": refreshed,
+                               "stale": len(stale), "gone": len(gone)}
         return stale, gone
 
     @_writing
@@ -1127,6 +1192,7 @@ class VectorIndex:
                 self._col = None
             with contextlib.suppress(Exception):
                 col.destroy()
+        self._verified.clear()
         with self._mutex:
             self.entries.clear()
             self.keywords = search_keywords.KeywordIndex()
@@ -1178,6 +1244,7 @@ class VectorIndex:
                 col.delete([vector_id(doc.id, i) for i in range(len(vecs), previous.chunks)])
         for start in range(0, len(rows), WRITE_BATCH):
             col.upsert(rows[start:start + WRITE_BATCH])
+        self._verified.pop(doc.id, None)
         with self._mutex:
             self.entries[doc.id] = Entry(doc.hash, len(vecs), meta)
             self.updated_at = _now_iso()
@@ -1198,6 +1265,7 @@ class VectorIndex:
                     _zvec().Doc(id=vector_id(doc.id, i), fields={"meta": text})
                     for i in range(entry.chunks)
                 ])
+        self._verified.pop(doc.id, None)
         with self._mutex:
             self.entries[doc.id] = Entry(entry.hash, entry.chunks, dict(doc.meta))
         self.keywords.put(doc.id, doc.meta)
@@ -1211,6 +1279,7 @@ class VectorIndex:
         if col is not None:
             with contextlib.suppress(Exception):
                 col.delete([vector_id(doc_id, i) for i in range(entry.chunks)])
+        self._verified.pop(doc_id, None)
         with self._mutex:
             self.entries.pop(doc_id, None)
             self.updated_at = _now_iso()
@@ -1643,6 +1712,9 @@ class RagService:
         #: write) must not start a consumer on a loop that is closing.
         self._closed = False
         self.consumed = 0
+        #: Per producer: keys it queued and requests that joined a waiting
+        #: key (see :meth:`enqueue`).
+        self.enqueue_sources: Dict[str, Dict[str, int]] = {}
         self.last_consumed_at: Optional[str] = None
         self.last_consumed_key: Optional[str] = None
 
@@ -2233,11 +2305,7 @@ class RagService:
         if force:
             index.clear()
             index.dims = dims
-        stale, gone = index.diff(docs)
-        for doc_id in gone:
-            index.drop(doc_id)
-        for doc in docs:
-            index.refresh_meta(doc)
+        stale, _gone = index.reconcile(docs)
         return stale
 
     @staticmethod
@@ -2273,7 +2341,7 @@ class RagService:
             return
 
     # -- the queue: producers ------------------------------------------- #
-    def enqueue(self, kind: str, root: Optional[Path] = None) -> bool:
+    def enqueue(self, kind: str, root: Optional[Path] = None, *, source: str = "other") -> bool:
         """Ask for a sync of one corpus; ``True`` when it was queued.
 
         ``False`` means nothing happened: the feature is off (the queue must
@@ -2296,12 +2364,18 @@ class RagService:
         if self._closed or not self.configured():
             return False
         key = self._key(kind, root)
-        if key in self._pending:
-            return False
         try:
             asyncio.get_running_loop()
         except RuntimeError:
             return False
+        # Who asks for passes, and how often a request finds its key already
+        # waiting: a pass ran every 3-13 s and the producers could only be
+        # told apart by inference (claunch-lrt95.19).
+        counts = self.enqueue_sources.setdefault(source, {"queued": 0, "joined": 0})
+        if key in self._pending:
+            counts["joined"] += 1
+            return False
+        counts["queued"] += 1
         self._pending[key] = (kind, root)
         self._queue.put_nowait(key)
         self._ensure_consumer()
@@ -2315,15 +2389,26 @@ class RagService:
             self._stamps[str(root)] = board_stamp(root)
         except Exception:
             pass
-        self.enqueue("beads", root)
+        self.enqueue("beads", root, source="board-write")
         if self.all_docs:
-            self.enqueue("unified")
+            self.enqueue("unified", source="board-write")
 
     def on_sessions_changed(self, *_args) -> None:
-        """The registry's and the briefing cache's hook (either signature)."""
-        self.enqueue("sessions")
+        """The registry's change hook."""
+        self._sessions_changed("registry")
+
+    def on_session_exit(self, *_args) -> None:
+        """The registry's exit hook (called with the session)."""
+        self._sessions_changed("session-exit")
+
+    def on_briefing_persisted(self, *_args) -> None:
+        """The briefing cache's persist hook."""
+        self._sessions_changed("briefing")
+
+    def _sessions_changed(self, source: str) -> None:
+        self.enqueue("sessions", source=source)
         if self.all_docs:
-            self.enqueue("unified")
+            self.enqueue("unified", source=source)
 
     def watch(self, root: Optional[Path]) -> None:
         """Have the watcher stat ``root``'s board from now on."""
@@ -2368,11 +2453,11 @@ class RagService:
         queued = 0
         for root in self.known_roots():
             self._stamps.setdefault(str(root), board_stamp(root))
-            if self.enqueue("beads", root):
+            if self.enqueue("beads", root, source="catch-up"):
                 queued += 1
-        if self.enqueue("sessions"):
+        if self.enqueue("sessions", source="catch-up"):
             queued += 1
-        if self.all_docs and self.enqueue("unified"):
+        if self.all_docs and self.enqueue("unified", source="catch-up"):
             queued += 1
         return queued
 
@@ -2588,9 +2673,9 @@ class RagService:
             invalidate = getattr(self.board, "invalidate", None)
             if invalidate is not None:
                 invalidate(root)
-        self.enqueue("beads", root)
+        self.enqueue("beads", root, source="board-watch")
         if self.all_docs:
-            self.enqueue("unified")
+            self.enqueue("unified", source="board-watch")
 
     def queue_view(self) -> dict:
         return {
@@ -2603,6 +2688,9 @@ class RagService:
             "consumed": self.consumed,
             "last_consumed_at": self.last_consumed_at,
             "last_consumed_key": self.last_consumed_key or None,
+            # source -> {"queued": new keys, "joined": requests that found
+            # their key already waiting}, since this service started.
+            "sources": {name: dict(c) for name, c in sorted(self.enqueue_sources.items())},
         }
 
     # -- search --------------------------------------------------------- #
@@ -3096,6 +3184,8 @@ class RagService:
                 # that difference is the one the two screens disagreed about.
                 "db_configured": str(cfg.get("db") or ""),
                 "legacy": not _path_identity(index.path),
+                # The last pass's per-document work (claunch-lrt95.19).
+                "last_reconcile": dict(index.last_reconcile),
             }
             row.update(prog.view())
             indexes.append(row)

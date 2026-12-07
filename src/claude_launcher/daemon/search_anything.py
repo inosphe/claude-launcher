@@ -52,6 +52,8 @@ class Corpus:
         self._event_docs = _RecordDocs()
         #: The previous pass's issue and comment documents; see :class:`_IssueDocs`.
         self._issue_docs = _IssueDocs()
+        #: The previous pass's session documents; see :class:`_SessionDocs`.
+        self._session_docs = _SessionDocs()
         #: session name -> the record writers' stamps the previous pass wrote
         #: that session's records under; see :func:`_record_marks`.
         self._record_marks = {}
@@ -163,7 +165,7 @@ class Corpus:
         # 2000 issues and 735 sessions held it for 20 s without a break
         # (claunch-lol7h).
         docs, self._event_docs = await asyncio.to_thread(_build, boards, snaps, self._event_docs,
-                                                         self._issue_docs)
+                                                         self._issue_docs, self._session_docs)
         # Kept only once the records are written: a pass that raised before
         # then leaves the old stamps, so the next one writes those sessions.
         self._record_marks = marks
@@ -424,7 +426,47 @@ def _issue_documents(board_key, root, issue, owners):
     return out
 
 
-def _build(boards, snaps, event_docs=None, issue_docs=None):
+class _SessionDocs:
+    """One pass's session documents, kept for the next.
+
+    A session's document was built again on every pass -- some 11,700 new
+    objects a pass on this machine -- so the index's sync compared each of
+    them although almost none had changed (claunch-lrt95.19). The cache key
+    is the whole argument list of :func:`_session_documents`, so no input of
+    the document can change without missing it. Only the last pass's entries
+    are kept, so a session that left the registry leaves this too."""
+
+    def __init__(self):
+        self._kept = {}
+        self._fresh = {}
+
+    def documents(self, name, text):
+        key = (name, text)
+        hit = self._kept.get(name)
+        out = hit[1] if hit is not None and hit[0] == key else _session_documents(name, text)
+        self._fresh[name] = (key, out)
+        return out
+
+    def begin(self):
+        self._fresh = {}
+
+    def end(self):
+        self._kept, self._fresh = self._fresh, {}
+
+
+def _session_text(snap):
+    """A session document's text: who it is, the reader's note, the summary."""
+    return "\n".join(str(v or "") for v in (snap.identity, snap.note, snap.summary))
+
+
+def _session_documents(name, text):
+    """A session's documents, from its name and :func:`_session_text` alone."""
+    return documents("session:" + name, name, text,
+                     kind="session", name=name, sessions=[{"name": name}],
+                     href="#/s/" + quote(name, safe=""))
+
+
+def _build(boards, snaps, event_docs=None, issue_docs=None, session_docs=None):
     """The corpus from what :meth:`Corpus.docs` gathered, and the per-record
     documents to hand back as ``event_docs`` on the next pass. Runs on a
     worker thread: it touches no live object, only the copies it was handed
@@ -472,8 +514,9 @@ def _build(boards, snaps, event_docs=None, issue_docs=None):
     # No change hook for these writes: they are read back just below, so this
     # pass already covers them (see search_records.remember_many).
     search_records.remember_many(batch, notify=False)
+    session_docs = session_docs if isinstance(session_docs, _SessionDocs) else _SessionDocs()
+    session_docs.begin()
     for snap in snaps:
-        name = snap.name
         # The note is the reader's own word for why this terminal exists,
         # so it belongs in the session's searchable text rather than only
         # on the row: it is how somebody finds the session they annotated
@@ -484,10 +527,8 @@ def _build(boards, snaps, event_docs=None, issue_docs=None):
         # *is* a session has to be able to say which one, so that the
         # answer can carry that session's state on the row itself rather
         # than only on a link beside it (see RagService._live_states).
-        docs.extend(documents("session:" + name, name, "\n".join(str(v or "") for v in
-                              (snap.identity, snap.note, snap.summary)),
-                              kind="session", name=name, sessions=[{"name": name}],
-                              href="#/s/" + quote(name, safe="")))
+        docs.extend(session_docs.documents(snap.name, _session_text(snap)))
+    session_docs.end()
     state = event_docs if isinstance(event_docs, _RecordDocs) else _RecordDocs()
     docs.extend(state.refresh())
     return docs, state
@@ -1015,7 +1056,7 @@ def public_settings():
 def install(app):
     service = app["rag"]
     service.all_docs = Corpus(service, app["observer"]).docs
-    changed = lambda: service.enqueue("unified")
+    changed = lambda: service.enqueue("unified", source="records")
     search_records.change_hooks.append(changed)
 
     async def cleanup(_app):
@@ -1053,7 +1094,7 @@ def install(app):
             service._progress.clear()
             service.start()
             await service.catch_up()
-            service.enqueue("unified")
+            service.enqueue("unified", source="settings")
             return web.json_response(public_settings())
         except (ValueError, store.StoreError) as exc:
             service.start()
