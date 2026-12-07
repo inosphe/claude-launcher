@@ -70,13 +70,16 @@ def changed_rows(since):
     """What moved in the archive since cursor ``since``, for a reader that
     keeps the rest from its last read.
 
-    Answers ``(cursor, order, payloads, full)``: ``cursor`` is the position to
-    pass next time; ``order`` every record key ``(session, id)`` in
+    Answers ``(cursor, order, payloads, full, sort)``: ``cursor`` is the
+    position to pass next time; ``order`` every record key ``(session, id)`` in
     :func:`raw_rows`' order; ``payloads`` ``{key: stored payload}`` for the
     records that changed after ``since`` -- or for every record when ``full``
     is true, which is the answer when ``since`` is None or the log no longer
-    reaches back to it (trimmed by another reader, a replaced file). One read
-    transaction, so the order, the payloads and the cursor describe one state.
+    reaches back to it (trimmed by another reader, a replaced file); ``sort``
+    ``{key: (at, rowid)}``, what ``order`` is sorted by, so a reader can place
+    the records :func:`changes_since` names later without reading the order
+    again. One read transaction, so the order, the payloads and the cursor
+    describe one state.
 
     The log is trimmed up to the cursor afterwards: a second reader whose
     cursor falls behind the trim sees the gap and reads in full.
@@ -92,14 +95,17 @@ def changed_rows(since):
             full = (low is None and top > since) or (low is not None and low > since + 1)
         if full:
             rows = db.execute(
-                "SELECT session,id,payload FROM records ORDER BY at DESC,rowid DESC").fetchall()
+                "SELECT session,id,at,rowid,payload FROM records ORDER BY at DESC,rowid DESC").fetchall()
             rows.reverse()
-            order = [(name, rid) for name, rid, _ in rows]
-            payloads = {(name, rid): payload for name, rid, payload in rows}
+            order = [(name, rid) for name, rid, *_ in rows]
+            sort = {(name, rid): (at, rowid) for name, rid, at, rowid, _ in rows}
+            payloads = {(name, rid): payload for name, rid, _, _, payload in rows}
         else:
-            order = db.execute(
-                "SELECT session,id FROM records ORDER BY at DESC,rowid DESC").fetchall()
-            order.reverse()
+            rows = db.execute(
+                "SELECT session,id,at,rowid FROM records ORDER BY at DESC,rowid DESC").fetchall()
+            rows.reverse()
+            order = [(name, rid) for name, rid, _, _ in rows]
+            sort = {(name, rid): (at, rowid) for name, rid, at, rowid in rows}
             payloads = {}
             for name, rid in db.execute(
                     "SELECT DISTINCT session,id FROM record_changes WHERE seq > ?", (since,)).fetchall():
@@ -111,7 +117,51 @@ def changed_rows(since):
         if top:
             db.execute("DELETE FROM record_changes WHERE seq <= ?", (top,))
             db.commit()
-    return top, [tuple(key) for key in order], payloads, full
+    return top, order, payloads, full, sort
+
+
+def changes_since(since):
+    """The records logged since cursor ``since``, without the archive's order.
+
+    Answers ``(cursor, count, rows)``: ``count`` is how many records the
+    archive holds and ``rows`` is ``[(session, id, at, rowid, payload)]`` for
+    each record logged after ``since``. Answers None when the log no longer
+    reaches back to ``since`` (``since`` is None, past the log's top, or
+    trimmed by another reader) -- the caller reads in full then.
+
+    :func:`changed_rows` reads every record key in order on every call: 0.16 s
+    for 148,141 records when nothing moved (claunch-lrt95.23). A reader that
+    keeps the order itself needs only what moved and the count, which tells it
+    whether a record left without being logged. The log is trimmed up to the
+    cursor afterwards, as :func:`changed_rows` does.
+    """
+    if since is None:
+        return None
+    with database() as db:
+        db.execute("BEGIN")
+        row = db.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name='record_changes'").fetchone()
+        top = row[0] if row else 0
+        if since > top:
+            db.execute("COMMIT")
+            return None
+        low = db.execute("SELECT min(seq) FROM record_changes").fetchone()[0]
+        if (low is None and top > since) or (low is not None and low > since + 1):
+            db.execute("COMMIT")
+            return None
+        count = db.execute("SELECT count(*) FROM records").fetchone()[0]
+        rows = []
+        for name, rid in db.execute(
+                "SELECT DISTINCT session,id FROM record_changes WHERE seq > ?", (since,)).fetchall():
+            hit = db.execute("SELECT at, rowid, payload FROM records WHERE session=? AND id=?",
+                             (name, rid)).fetchone()
+            if hit is not None:
+                rows.append((name, rid, hit[0], hit[1], hit[2]))
+        db.execute("COMMIT")
+        if top > since:
+            db.execute("DELETE FROM record_changes WHERE seq <= ?", (top,))
+            db.commit()
+    return top, count, rows
 
 
 def remember(session, events, *, notify=True):

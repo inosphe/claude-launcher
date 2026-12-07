@@ -544,21 +544,43 @@ class _RecordDocs:
     the unchanged ones). Now it reads the record keys in order and only the
     payloads logged since its cursor. One generation is held: ``refresh``
     replaces the map rather than adding to it, so a record that left the
-    archive leaves the map."""
+    archive leaves the map.
 
-    __slots__ = ("cursor", "docs")
+    Reading every key in order still cost 0.16 s of the 0.21-0.25 s a pass
+    spent here when nothing had moved (148,141 records, claunch-lrt95.23). So
+    the map is kept in the archive's order with each record's sort key, and a
+    pass reads only the logged records and the count: a record that changed
+    in place keeps its slot, a new one that sorts after every kept one is
+    appended, and anything else -- a record that moved in the order, a new one
+    sorting earlier, a count the log does not explain -- reads the order
+    again as before. A pass where nothing moved answers the previous list."""
+
+    __slots__ = ("cursor", "docs", "sort", "out")
 
     def __init__(self):
         self.cursor = None
         self.docs = {}
+        self.sort = {}
+        self.out = []
 
     def refresh(self):
-        cursor, order, payloads, full = search_records.changed_rows(self.cursor)
+        since, logged = self.cursor, {}
+        moved = search_records.changes_since(since)
+        if moved is not None:
+            if self._patch(*moved):
+                return self.out
+            # The log up to its cursor is trimmed now: read the order from
+            # there, carrying the payloads it named.
+            since = moved[0]
+            logged = {(name, rid): payload for name, rid, _, _, payload in moved[2]}
+        cursor, order, payloads, full, sort = search_records.changed_rows(since)
+        if not full:
+            payloads = {**logged, **payloads}
         previous = {} if full else self.docs
         if not full and any(key not in payloads and key not in previous for key in order):
             # A key this reader never saw and the log does not name: the
             # cursor cannot be trusted, so read everything once.
-            cursor, order, payloads, full = search_records.changed_rows(None)
+            cursor, order, payloads, full, sort = search_records.changed_rows(None)
             previous = {}
         current, out = {}, []
         for key in order:
@@ -569,8 +591,42 @@ class _RecordDocs:
                 made = previous[key]
             current[key] = made
             out.extend(made)
-        self.cursor, self.docs = cursor, current
+        self.cursor, self.docs, self.sort, self.out = cursor, current, sort, out
         return out
+
+    def _patch(self, cursor, count, rows):
+        """Apply the logged ``rows`` to the kept map, keeping the archive's
+        order; False when they cannot be placed without reading the order."""
+        docs, sort = self.docs, self.sort
+        if not rows:
+            if count != len(docs):
+                return False
+            self.cursor = cursor
+            return True
+        last = sort[next(reversed(docs))] if docs else None
+        added = []
+        for name, rid, at, rowid, payload in rows:
+            key = (name, rid)
+            if key in docs:
+                if sort[key] != (at, rowid):
+                    return False
+            else:
+                added.append(((at, rowid), key, payload))
+        if count != len(docs) + len(added):
+            return False
+        added.sort()
+        if added and last is not None and not last < added[0][0]:
+            return False
+        for name, rid, at, rowid, payload in rows:
+            key = (name, rid)
+            if key in docs:
+                docs[key] = _event_documents({**json.loads(payload), "session": name})
+        for skey, key, payload in added:
+            docs[key] = _event_documents({**json.loads(payload), "session": key[0]})
+            sort[key] = skey
+        self.out = [doc for made in docs.values() for doc in made]
+        self.cursor = cursor
+        return True
 
 
 def _event_documents(event):
