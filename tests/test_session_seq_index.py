@@ -18,7 +18,10 @@ What holds here:
 * 10,000 directories with a slow ``stat`` answer in under 100 ms;
 * every route that settles a name -- the check, a worktree create and an
   ordinary create (claunch-lrt95.16.1) -- keeps the loop ticking while it is
-  slow.
+  slow;
+* the ordinary create also reserves the name and records the session's
+  location off the loop (claunch-lrt95.16.1.1), and a definition refused after
+  that gives its tree back.
 """
 
 from __future__ import annotations
@@ -327,3 +330,158 @@ def test_the_create_route_settles_an_automatic_name_off_the_loop(
     assert status < 300, doc
     assert doc["name"] == name, doc
     assert lag < LAG_LIMIT, f"loop lag {lag:.3f}s during a {SLOW}s name settle"
+
+
+def _linked_worktree(tmp_path: pathlib.Path) -> pathlib.Path:
+    """A linked worktree: the location record takes ownership of one, with
+    ``git`` runs and a trees.json write (claunch-fnu6g A)."""
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = ["git", "-c", "user.email=t@t", "-c", "user.name=t"]
+    subprocess.run([*git, "init", "-q", "-b", "master"], cwd=repo, check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], cwd=repo, check=True)
+    tree = tmp_path / "tree"
+    subprocess.run([*git, "worktree", "add", "-q", str(tree)], cwd=repo, check=True)
+    return tree
+
+
+def _slow(monkeypatch, module, *names):
+    for attr in names:
+        real = getattr(module, attr)
+
+        def slow(*args, _real=real, **kwargs):
+            time.sleep(SLOW)
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(module, attr, slow)
+
+
+@pytest.mark.parametrize("slowed", ["reserve", "location"])
+@pytest.mark.parametrize("extra, name", [
+    ({}, "s0"),
+    ({"parent": "boss"}, "boss-a"),
+], ids=["root", "child"])
+def test_the_create_route_prepares_the_session_off_the_loop(
+    home, monkeypatch, tmp_path, extra, name, slowed,
+):
+    """After the name is settled, stage() reserved it (the name's directory,
+    the counter) and recorded the session's location (``git`` runs, a
+    trees.json write) on the loop -- 3 ``git`` runs and 58-72 disk calls per
+    create from a linked worktree (claunch-lrt95.16.1.1). Both now run in a
+    worker thread under the stage lock. Only the inner disk calls are slowed:
+    slowing the methods that call them would slow what stays on the loop too."""
+    from claude_launcher.daemon import tree_access
+
+    _register_py_profile()
+    if slowed == "reserve":
+        _slow(monkeypatch, session_seq, "claim", "claim_child")
+    else:
+        _slow(monkeypatch, tree_access, "record_owner")
+    lag, (status, doc) = _post_lag("/api/sessions", {
+        "beads": False, "profile": "py", "cwd": str(_linked_worktree(tmp_path)),
+        **extra})
+    assert status < 300, doc
+    assert doc["name"] == name, doc
+    assert lag < LAG_LIMIT, f"loop lag {lag:.3f}s during a {SLOW}s {slowed}"
+
+
+def _manager() -> SessionManager:
+    return SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+
+
+def _def(**fields):
+    from claude_launcher.daemon.harness import SessionDef
+
+    return SessionDef.from_dict({"name": "", "profile": "py", **fields})
+
+
+def _owner(tree: pathlib.Path):
+    from claude_launcher.daemon import tree_access
+
+    rec = tree_access.load_trees().get(tree_access.tree_root(str(tree)))
+    return (rec or {}).get("owner")
+
+
+def test_a_definition_refused_after_preparation_gives_its_tree_back(home, tmp_path):
+    """The preparation took the worktree for the new name; the definition is
+    then refused (no such profile) and nothing is registered, so the tree's
+    ownership goes back, as discard() gives back a never-started session's.
+    The number stays spent: the counter never rewinds (manager.discard)."""
+    from claude_launcher.profile import ProfileError
+
+    tree = _linked_worktree(tmp_path)
+
+    async def go():
+        mgr = _manager()
+        prepared = mgr.prepare_stage(_def(profile="no-such", cwd=str(tree)), auto=True)
+        assert prepared.name == "s0"
+        assert _owner(tree) == "s0"
+        with pytest.raises(ProfileError):
+            mgr.stage(prepared, prepared=True)
+        assert "s0" not in mgr._sessions
+        assert _owner(tree) is None
+        with pytest.raises(ProfileError):
+            mgr.stage(_def(profile="no-such", cwd=str(tree)))
+        assert _owner(tree) is None
+
+    asyncio.run(go())
+
+
+def test_a_prepared_name_registered_meanwhile_is_refused(home, tmp_path):
+    """Between the preparation in its thread and the registration on the
+    loop another path registered the same name: the registration refuses it
+    and leaves the live session's tree record alone."""
+    from claude_launcher.daemon.manager import ManagerError
+
+    _register_py_profile()
+    tree = _linked_worktree(tmp_path)
+
+    async def go():
+        mgr = _manager()
+        prepared = mgr.prepare_stage(_def(cwd=str(tree)), auto=True)
+        first = mgr.stage(prepared, prepared=True)
+        with pytest.raises(ManagerError, match="already exists"):
+            mgr.stage(prepared, prepared=True)
+        assert mgr._sessions["s0"] is first
+        assert _owner(tree) == "s0"
+        mgr.discard("s0")
+
+    asyncio.run(go())
+
+
+def test_a_refused_resume_reserves_no_number(home, tmp_path):
+    """The resume check reads only the registry and can refuse, so it runs
+    before the reservation: a refused request spends no number."""
+    from claude_launcher.daemon.manager import ManagerError
+
+    _register_py_profile()
+
+    async def go():
+        mgr = _manager()
+        source = mgr.stage(_def(cwd=str(tmp_path)))
+        assert source.sdef.name == "s0" and not source.sdef.conversation_id
+        with pytest.raises(ManagerError, match="no pinned conversation"):
+            mgr.stage(_def(cwd=str(tmp_path), resume="s0"))
+        assert mgr.settle_name("") == "s1"
+        mgr.discard("s0")
+
+    asyncio.run(go())
+
+
+def test_staging_keeps_fields_the_record_does_not_carry(home, tmp_path):
+    """The reserved name goes onto the definition with ``replace``, so a field
+    the persisted record leaves out survives staging (claunch-lrt95.16.1.2):
+    the old ``from_dict({**to_dict(), "name": ...})`` copy dropped these."""
+    _register_py_profile()
+
+    async def go():
+        mgr = _manager()
+        session = mgr.stage(_def(cwd=str(tmp_path), user_reward=2, user_penalty=1,
+                                 forked_branch="b"))
+        assert (session.sdef.user_reward, session.sdef.user_penalty,
+                session.sdef.forked_branch) == (2, 1, "b")
+        mgr.discard(session.sdef.name)
+
+    asyncio.run(go())
