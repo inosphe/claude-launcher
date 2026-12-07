@@ -81,6 +81,7 @@ import contextlib
 import contextvars
 import copy
 import json
+import math
 import os
 import re
 import secrets
@@ -8990,8 +8991,11 @@ def wait_tick(now: Optional[float] = None, probe_runner: Optional[ProbeRunner] =
 SETTLED_DELEGATIONS = ("returned", "failed", "cancelled", "timeout", "rerouted")
 
 
-def quiescent(r: Run) -> bool:
-    """Whether the clock has nothing to do for ``r`` until something writes it.
+def quiet_until(r: Run) -> Optional[float]:
+    """Until when the clock has nothing to do for ``r`` unless something
+    writes it: ``math.inf`` for no time at all, a time for the next timer
+    deadline, timeout deadline or probe poll it owes, or None when a pass
+    would act now (or on something this does not recognise).
 
     The daemon's clock skips a held or live driver's slot while this holds,
     the slot's files are unchanged and the clock owes the slot no re-nudge or
@@ -9003,8 +9007,8 @@ def quiescent(r: Run) -> bool:
     and a write changes the slot's files.
 
     So it is a list of what a pass *would* do, each one ruled out, and it
-    answers no for anything it does not recognise: a time-based await
-    (wait, pause, a timeout's deadline, a held choice's window, a batched
+    answers None for anything it does not recognise: a time-based await it
+    cannot date (pause, a held choice's window, a batched
     option's window with records waiting, a verify that
     may be lost), an ask still being routed or with a deadline or a notice
     not yet given, a delegation not settled (a child's receipt arrives as a
@@ -9012,42 +9016,51 @@ def quiescent(r: Run) -> bool:
     seconds), a failed acceptance (rechecked), triggers, a restart a task
     node declares, a watched queue with a record still unsettled (its probe
     runs every ``watch.every`` seconds, :func:`watch_due`), ``spec.monitors``,
-    and a finished run whose next round starts by itself.
+    and a finished run whose next round starts by itself. A wait's timer or
+    poll and a ``timeout`` block's deadline only bound the answer; an open
+    call is quiet while its callee's files are unchanged (:func:`call_slots`,
+    claunch-lrt95.8.1).
     """
     state = r.state
     if state.get("triggers"):
-        return False
+        return None
     if state.get("release_pending"):
-        return False  # the clock retries it (docs 2.17.2), finished or not
+        return None  # the clock retries it (docs 2.17.2), finished or not
     if r.status not in LIVE_STATUSES:
-        return not (state.get("next_round") or {}).get("auto")
+        return None if (state.get("next_round") or {}).get("auto") else math.inf
     if (state.get("acceptance") or {}).get("status") == "failed":
-        return False
+        return None
     if any(rec.get("status") not in SETTLED_DELEGATIONS
            for rec in (state.get("delegations") or {}).values()):
-        return False
+        return None
     for rec in (state.get("asks") or {}).values():
         if rec.get("status") != "open":
             continue
         if rec.get("resolution") not in (RES_HUMAN, RES_SELF) \
                 or rec.get("deadline") is not None or rec.get("retry_at") is not None \
                 or rec.get("notified") != rec.get("resolution"):
-            return False
+            return None
     if (r.chart.spec or {}).get("monitors"):
-        return False
+        return None
     if fork_calls_pending(state) or masked_failures_unsent(state) \
             or fork_stop_requested(state):
-        return False
+        return None
     cols = state.get("collections") or {}
     if any(spec.get("watch") and spec.get("kind") == "queue"
            and col_mod.unsettled(cols.get(name), spec)
            for name, spec in _col_specs(r).items()):
-        return False
+        return None
+    due = math.inf
+    calls = state.get("calls") or {}
     for inst in r.inst.values():
+        frame = inst.get("frame") or {}
+        node = r.chart.node(inst["node"])
+        if node.type == ir.T_TIMEOUT and frame.get("phase") == "body" \
+                and frame.get("deadline") is not None:
+            due = min(due, float(frame["deadline"]))
         await_ = inst.get("await")
         if not await_:
             continue
-        frame = inst.get("frame") or {}
         if await_ == AW_APPROVAL:
             continue
         if await_ == AW_CHOOSE and not frame.get("held"):
@@ -9056,12 +9069,51 @@ def quiescent(r: Run) -> bool:
             # clock announces it (claunch-1brxe): not quiescent.
             if any(o.get("batch") and _batch_view(r, o)["count"]
                    for o in r.chart.node(inst["node"]).get("options") or []):
-                return False
+                return None
             continue
         if await_ == AW_TASK and not r.chart.node(inst["node"]).get("restart"):
             continue
-        return False
-    return True
+        if await_ == AW_WAIT and node.get("until") is None and not frame.get("woken"):
+            # A timer, or a probe asked every poll interval: nothing moves it
+            # before its next poll or its deadline but a write (a wake signal
+            # writes ``woken``).
+            when = frame.get("due")
+            wait_due = math.inf if when is None else float(when)
+            if _probing(node):
+                last = frame.get("last_poll")
+                if last is None:
+                    return None
+                wait_due = min(wait_due, float(last) + _poll_interval(node, frame))
+            elif when is None:
+                return None
+            due = min(due, wait_due)
+            continue
+        if await_ == AW_CALL and not frame.get("no_driver") \
+                and (calls.get(frame.get("call")) or {}).get("status") == CALL_OPEN:
+            # The callee is its own slot, ticked on its own; its end is handed
+            # to this run by a write (:func:`deliver_nested`). The clock also
+            # watches the callee's files (:func:`call_slots`), for the
+            # reconcile that hands over a result whose delivery was lost.
+            continue
+        return None
+    return due
+
+
+def call_slots(r: Run) -> List[Tuple[str, str]]:
+    """``(cwd, scope)`` of every nested run an open call of ``r`` waits on --
+    what :func:`quiet_until` leaves to a write the clock watches for."""
+    out = []
+    for rec in (r.state.get("calls") or {}).values():
+        nested = rec.get("nested") or {}
+        if rec.get("status") == CALL_OPEN and nested.get("scope"):
+            out.append((str(nested.get("cwd") or r.store.cwd), str(nested["scope"])))
+    return sorted(out)
+
+
+def quiescent(r: Run) -> bool:
+    """Whether the clock has nothing to do for ``r`` until something writes
+    it, at no time at all (:func:`quiet_until` is ``math.inf``)."""
+    return quiet_until(r) == math.inf
 
 
 # -- spec.monitors -------------------------------------------------------------

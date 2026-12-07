@@ -98,6 +98,7 @@ import threading
 import time
 import traceback
 import uuid
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -309,8 +310,19 @@ LOST_WATCH = 900.0
 RECEIPT_SETTLE = 30.0
 #: Seconds a held driver's quiescent slot goes without a full pass when its
 #: files have not changed (:meth:`Cflow2Clock._still_quiet`): a safety net
-#: for a move :func:`..cflow2.runtime.quiescent` does not know about.
+#: for a move :func:`..cflow2.runtime.quiet_until` does not know about. Each
+#: slot's interval falls in the upper half of this (:func:`_recheck_after`).
 HELD_RECHECK = 600.0
+
+
+def _recheck_after(cwd: str, scope: str) -> float:
+    """How long a quiet slot goes without a full pass: :data:`HELD_RECHECK`
+    scaled into its upper half by a hash of the slot. Every slot is noted
+    quiet on the same first pass, so one fixed interval made them all come
+    due on the same later pass -- a 6-8 s pass every ten minutes in the
+    live-tree replay (claunch-lrt95.8.1)."""
+    spread = zlib.crc32(f"{cwd}\0{scope}".encode("utf-8")) % 1000 / 2000.0
+    return HELD_RECHECK * (0.5 + spread)
 #: Seconds between revalidations of the machine's resource table
 #: (:meth:`Cflow2Clock.resources_pass`): a holder whose run no longer holds
 #: its key -- the slot removed, the run ended without a pass of its own --
@@ -569,12 +581,14 @@ class Cflow2Clock:
         #: (claunch-az237.20): that check reads the state file and runs before
         #: the quiet check, so it is spaced by :data:`LANDING_CHECK_EVERY`.
         self._landing_check_at: Dict[Tuple[str, str], float] = {}
-        #: ``(cwd, scope) -> (the slot's files, when the full pass ran)`` for
-        #: a held driver's slot that pass found quiescent; a pass skips it
-        #: while both still hold. In memory only, so a restart -- whose first
+        #: ``(cwd, scope) -> (the slot's files, when the full pass ran, held
+        #: or live, driver, until when it is quiet, its callees' files)`` for
+        #: a held or live driver's slot that pass found quiet
+        #: (:meth:`_note_quiet`); a pass skips it while all still hold
+        #: (:meth:`_still_quiet`). In memory only, so a restart -- whose first
         #: pass also settles restarts of the previous boot -- ticks every
         #: slot once.
-        self._quiet: Dict[Tuple[str, str], Tuple[Any, float, str, str]] = {}
+        self._quiet: Dict[Tuple[str, str], Tuple[Any, float, str, str, float, Any]] = {}
         #: ``cwd -> (runs/ stat, scopes, slots without state, scope -> slot
         #: directory)``: a directory's listing, kept while ``runs/`` keeps its
         #: stat (:meth:`_scopes`).
@@ -1827,8 +1841,10 @@ class Cflow2Clock:
 
     def _still_quiet(self, cwd: str, scope: str, now: Optional[float]) -> bool:
         """Whether this pass can skip a slot: the last full pass found it
-        quiescent, its files are as they were then, its driver is in the same
-        mode (held, or live), and :data:`HELD_RECHECK` has not run out.
+        quiet (:func:`runtime.quiet_until`) and the time it named has not
+        come, its files and the files of the callees its open calls wait on
+        are as they were then, its driver is in the same mode (held, or
+        live), and :func:`_recheck_after` has not run out.
 
         A held session has nobody to move its run, so only a write elsewhere
         (an answer, a receipt) or the clock's own time can, and the first one
@@ -1842,9 +1858,9 @@ class Cflow2Clock:
         seen = self._quiet.get(key)
         if seen is None:
             return False
-        files, at, mode, driver = seen
+        files, at, mode, driver, due, callees = seen
         clock_now = time.time() if now is None else float(now)
-        if clock_now - at >= HELD_RECHECK:
+        if clock_now - at >= _recheck_after(cwd, scope) or clock_now >= due:
             return False
         held = self._held(scope)
         if mode == "held":
@@ -1854,7 +1870,8 @@ class Cflow2Clock:
             return False
         elif self._quiet_due_passed(key, driver, clock_now):
             return False
-        return _slot_files(cwd, scope) == files
+        return (_slot_files(cwd, scope) == files
+                and all(_slot_files(c, s) == f for c, s, f in callees))
 
     def _renudge_floor(self) -> float:
         """The shortest wait any re-nudge can have under the current config
@@ -1899,7 +1916,9 @@ class Cflow2Clock:
 
     def _note_quiet(self, cwd: str, scope: str, now: Optional[float]) -> None:
         """After a full pass over a slot whose driver is held or live:
-        remember it when the run is :func:`runtime.quiescent`. The files are
+        remember it while :func:`runtime.quiet_until` dates its next move --
+        with that time and the files of the callees its open calls wait on
+        (:func:`runtime.call_slots`). The files are
         read before the run, so a write landing in between makes the next
         pass a full one. A live driver's slot is not remembered while the
         tick acts on something outside the run's files: a trigger, an unsent
@@ -1923,10 +1942,20 @@ class Cflow2Clock:
                          or _cancelled_child_unended(state)
                          or any(st.receipts_dir.glob("*.lost.json"))):
             return
-        if runtime.quiescent(runtime.Run.load(st, now)):
-            driver = str(state.get("driver") or "") or _name(scope)
-            self._quiet[(cwd, scope)] = (files, time.time() if now is None else float(now),
-                                         "held" if held else "live", driver)
+        run = runtime.Run.load(st, now)
+        due = runtime.quiet_until(run)
+        if due is None:
+            return
+        callees = []
+        for ccwd, cscope in runtime.call_slots(run):
+            cfiles = _slot_files(ccwd, cscope)
+            if cfiles is None:
+                return
+            callees.append((ccwd, cscope, cfiles))
+        driver = str(state.get("driver") or "") or _name(scope)
+        self._quiet[(cwd, scope)] = (files, time.time() if now is None else float(now),
+                                     "held" if held else "live", driver, due,
+                                     tuple(callees))
 
     def tick_slot(self, cwd: str, scope: str, now: Optional[float],
                   notices: List[Notice], probe_now: bool = False) -> None:

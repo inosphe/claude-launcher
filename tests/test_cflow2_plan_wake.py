@@ -18,6 +18,7 @@ saved -> the clock measures that one wait now:
 from __future__ import annotations
 
 import asyncio
+import math
 import textwrap
 import time
 from types import SimpleNamespace
@@ -234,15 +235,17 @@ def test_a_request_drops_a_quiet_note_so_a_held_slot_is_ticked(tmp_path):
     clock.extra_cwds.add(cwd)
     files = _slot_files(cwd, scope)
 
-    clock._quiet[(cwd, scope)] = (files, time.time(), "held", "own")
+    clock._quiet[(cwd, scope)] = (files, time.time(), "held", "own", math.inf, ())
     clock.scan(now=T0 + 1)
     assert asked == [], "the quiet note is what skips a held slot"
 
-    clock._quiet[(cwd, scope)] = (files, time.time(), "held", "own")
+    clock._quiet[(cwd, scope)] = (files, time.time(), "held", "own", math.inf, ())
     clock.request_pass("own")
     clock.scan(now=T0 + 2)
     assert asked == ["claunch gate plan-waiting --scope start"]
-    assert (cwd, scope) not in clock._quiet
+    # The pass noted the slot again, dated to the wait's next poll
+    # (claunch-lrt95.8.1) instead of the request's stale note.
+    assert clock._quiet[(cwd, scope)][4] == T0 + 2 + 30
 
 
 # -- coalescing: wakes during a pass leave one more pass ---------------------------
