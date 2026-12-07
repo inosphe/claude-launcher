@@ -37,7 +37,9 @@ def documents(key, title, text, **meta):
 class Corpus:
     def __init__(self, service, observer):
         self.service, self.observer = service, observer
-        #: board root -> (shape, {issue id: (updated_at, comment_count, record)}).
+        #: board root -> :class:`_Details`: (shape, {issue id: (updated_at,
+        #: comment_count, record)}, the listing they were read for, the records
+        #: answered for it).
         #: ``bd show`` costs about 0.09 s per issue and a pass re-read every
         #: issue of every board; the listing already carries what tells an
         #: unchanged row, so only those are read again (claunch-cfvwg.2).
@@ -301,7 +303,18 @@ class Corpus:
         local = transport is None or transport(root) == "local"
         comments = local and want_comments is not False
         key = str(root)
-        shape, cached = self._details.get(key, (comments, {}))
+        held = self._details.get(key)
+        if held is not None and held.listing is issues and held.shape == comments:
+            # The board answered the very listing object of the previous
+            # pass: :meth:`beads.Board.issues` hands back its cached rows
+            # only while nothing was written to the board since they were
+            # read (CACHE_TTL, or the store marker unchanged). Comparing
+            # every row's stamps again cost 5.7-6.8 ms of the loop a pass
+            # over 4,720 issues for the same answer (claunch-lrt95.23.1.1),
+            # and the build below takes the same ``full`` as its cue to
+            # reuse the board's documents whole.
+            return held.full
+        shape, cached = (held.shape, held.records) if held is not None else (comments, {})
         # The stamps alone cannot tell a record read with comments from one
         # read without (an unchanged issue carries the same stamps either
         # way), so a shape that moved drops THIS board's records before the
@@ -339,7 +352,11 @@ class Corpus:
             if hit is not None and (hit[0], hit[1]) == stamp:
                 fresh[iid] = hit
                 full.append(hit[2])
-        self._details[key] = (comments, fresh)
+        # A row the reads did not answer is asked for again next pass, so the
+        # shortcut above is kept only for a listing every row of which has a
+        # record here.
+        whole = all(issue.get("id") in fresh for issue in issues if issue.get("id"))
+        self._details[key] = _Details(comments, fresh, issues if whole else None, full)
         return full
 
     async def _export_rows(self, root, wanted, comments):
@@ -505,6 +522,31 @@ class _Snap:
         self.write = write
 
 
+class _Details:
+    """One board's ``show`` records as :meth:`Corpus._details_for` keeps them.
+
+    ``shape`` says whether they were read with comments; ``records`` is
+    ``{issue id: (updated_at, comment_count, record)}``; ``listing`` is the
+    listing object they answer (``None`` when some of its rows went
+    unanswered, so the next pass asks again) and ``full`` the records answered
+    for it, in listing order."""
+
+    __slots__ = ("shape", "records", "listing", "full")
+
+    def __init__(self, shape, records, listing, full):
+        self.shape, self.records, self.listing, self.full = shape, records, listing, full
+
+
+class _BoardDocs:
+    """One board's documents as one pass built them; see :class:`_IssueDocs`."""
+
+    __slots__ = ("root", "full", "index", "owners", "issues", "docs")
+
+    def __init__(self, root, full, index, owners, issues, docs):
+        self.root, self.full, self.index = root, full, index
+        self.owners, self.issues, self.docs = owners, issues, docs
+
+
 class _IssueDocs:
     """One pass's issue and comment documents, kept for the next.
 
@@ -514,28 +556,50 @@ class _IssueDocs:
     the board and the sessions that own the issue. Chunking and hashing every
     issue and comment again was 0.5-0.7 s of CPU a pass over 3,391 issues and
     40,007 comments for documents that had not changed (claunch-lrt95.8.1).
-    Only the last pass's entries are kept, so an issue that left every board
-    leaves this too."""
+
+    A board whose records are the very list the previous pass built from
+    (:meth:`Corpus._details_for` hands it back while the board's listing has
+    not been read again) and whose owners are the same answers the previous
+    pass's documents whole, and keeps the owner index it built over them: the
+    per-issue stamps above still cost one pass over every issue and comment
+    (claunch-lrt95.23.1.1). Only the last pass's boards are kept, so an issue
+    that left every board leaves this too."""
 
     def __init__(self):
         self._kept = {}
+        self._fresh = {}
 
-    def documents(self, board_key, root, issue, owners):
-        """``issue``'s documents and its comments', reused while the issue's
-        stamps, its comment ids, its board and its owners are unchanged."""
-        iid = issue["id"]
-        comments = issue.get("comments") or []
-        stamp = (str(root), issue.get("updated_at"), issue.get("comment_count"),
-                 tuple(c.get("id") for c in comments),
-                 tuple((o["name"], o["via"]) for o in owners))
-        key = (board_key, iid)
-        hit = self._kept.get(key)
-        if hit is not None and hit[0] == stamp:
-            self._fresh[key] = hit
-            return hit[1]
-        out = _issue_documents(board_key, root, issue, owners)
-        self._fresh[key] = (stamp, out)
-        return out
+    def board(self, board_key, root, full, snaps):
+        """The documents of every issue in ``full`` and of its comments, with
+        the sessions in ``snaps`` that own each issue."""
+        prev = self._kept.get(board_key)
+        same = prev is not None and prev.full is full and prev.root == str(root)
+        index = prev.index if same else beads.MatchIndex(full)
+        owners = {}
+        for snap in snaps:
+            if snap.root != root:
+                continue
+            for iid, via in index.owned(snap.name, issue=snap.issue, task=snap.task):
+                owners.setdefault(iid, []).append({"name": snap.name, "via": via})
+        if same and prev.owners == owners:
+            self._fresh[board_key] = prev
+            return prev.docs
+        kept = prev.issues if prev is not None else {}
+        issues, docs = {}, []
+        for issue in full:
+            iid = issue["id"]
+            mine = owners.get(iid, [])
+            comments = issue.get("comments") or []
+            stamp = (str(root), issue.get("updated_at"), issue.get("comment_count"),
+                     tuple(c.get("id") for c in comments),
+                     tuple((o["name"], o["via"]) for o in mine))
+            hit = kept.get(iid)
+            if hit is None or hit[0] != stamp:
+                hit = (stamp, _issue_documents(board_key, root, issue, mine))
+            issues[iid] = hit
+            docs.extend(hit[1])
+        self._fresh[board_key] = _BoardDocs(str(root), full, index, owners, issues, docs)
+        return docs
 
     def begin(self):
         self._fresh = {}
@@ -619,16 +683,8 @@ def _build(boards, snaps, event_docs=None, issue_docs=None, session_docs=None):
     issue_docs = issue_docs if isinstance(issue_docs, _IssueDocs) else _IssueDocs()
     issue_docs.begin()
     for root, full in boards:
-        owners = {}
-        index = beads.MatchIndex(full)
-        for snap in snaps:
-            if snap.root != root:
-                continue
-            for iid, via in index.owned(snap.name, issue=snap.issue, task=snap.task):
-                owners.setdefault(iid, []).append({"name": snap.name, "via": via})
         board_key = hashlib.sha256(str(root).encode()).hexdigest()[:16]
-        for issue in full:
-            docs.extend(issue_docs.documents(board_key, root, issue, owners.get(issue["id"], [])))
+        docs.extend(issue_docs.board(board_key, root, full, snaps))
     issue_docs.end()
     # Every session's records in one transaction, in the order the per-session
     # calls used to make them. The opening task is archived rather than
