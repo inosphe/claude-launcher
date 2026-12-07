@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -1739,12 +1740,13 @@ def test_the_worktree_list_read_off_the_files_is_gits(tmp_path, monkeypatch):
     _git(root, "worktree", "lock", str(locked))
     gone = tmp_path / "zz-gone"
     _git(root, "worktree", "add", "-q", "-b", "s5-g", str(gone))
-    subprocess.run(["rm", "-rf", str(gone)], check=True)
+    shutil.rmtree(gone)
     work_checkout._checkout_cache.clear()
     mine = work_checkout._repo(str(root))
     hit = work_checkout._repo_read(mine)
     assert work_checkout._listed(mine, str(root), hit) == work_checkout._read_checkouts(str(root))
-    assert work_checkout._listed(mine, str(root), hit)[0][0] == str(root.resolve())
+    assert os.path.normcase(work_checkout._listed(mine, str(root), hit)[0][0]) \
+        == os.path.normcase(str(root.resolve()).replace(os.sep, "/"))
 
 
 def test_a_branch_switch_rereads_only_that_checkout(tmp_path, monkeypatch):
@@ -1762,3 +1764,23 @@ def test_a_branch_switch_rereads_only_that_checkout(tmp_path, monkeypatch):
     assert listed == work_checkout._read_checkouts(str(root))
     changed = {name for name in after if after[name] is not before.get(name)}
     assert len(changed) == 1 and after[changed.pop()][2] is None
+
+
+def test_an_unborn_branch_is_listed_but_is_no_current_branch(tmp_path, monkeypatch):
+    """The two readers of a HEAD file share ``worktree.head_ref`` and differ
+    on one point by contract (claunch-lrt95.21): a checkout on a branch with
+    no commit yet is listed with that branch -- ``git worktree list`` prints
+    it -- while ``worktree.current_branch`` answers ``''`` as ``rev-parse``
+    does."""
+    from claude_launcher import worktree as worktree_mod
+
+    root, _parent, _old, _new = _two_round_checkouts(tmp_path, monkeypatch)
+    fresh = tmp_path / "s6-fresh"
+    _git(root, "worktree", "add", "-q", "--orphan", "-b", "s6-unborn", str(fresh))
+    work_checkout._checkout_cache.clear()
+    mine = work_checkout._repo(str(root))
+    hit = work_checkout._repo_read(mine)
+    listed = work_checkout._listed(mine, str(root), hit)
+    assert listed == work_checkout._read_checkouts(str(root))
+    assert "s6-unborn" in [branch for _path, branch in listed]
+    assert worktree_mod.current_branch(fresh) == ""

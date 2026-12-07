@@ -477,8 +477,12 @@ def _listed(mine: str, home: str, hit: _RepoRead) -> List[Tuple[str, Optional[st
         path = gitdir[:-len("/.git")] if gitdir.endswith("/.git") else gitdir
         entries[name] = (stamp, path, _head_branch(os.path.join(entry, "HEAD")))
     hit.entries = entries
-    main = (os.path.realpath(os.path.dirname(mine)),
-            _head_branch(os.path.join(mine, "HEAD")))
+    # git prints the main checkout as the real path of the directory holding
+    # the common ``.git``, with ``/`` on Windows too (``mine`` is normcased).
+    top = os.path.realpath(os.path.dirname(mine))
+    if os.sep != "/":
+        top = top.replace(os.sep, "/")
+    main = (top, _head_branch(os.path.join(mine, "HEAD")))
     return [main] + sorted(((path, branch) for _s, path, branch in entries.values()),
                            key=lambda item: item[0])
 
