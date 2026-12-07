@@ -347,3 +347,108 @@ def test_a_missing_program_is_still_a_spawn_error(fresh_probe, tmp_path):
             ["no-such-program-lrt95-17"], env=dict(os.environ),
             cwd=str(tmp_path), cols=80, rows=24,
         )
+
+
+def test_the_child_owns_its_session_the_moment_the_spawn_returns(
+    fresh_probe, tmp_path
+):
+    """``Popen`` returns when ``setsid`` is exec'd, before its setsid() and
+    TIOCSCTTY: a spawn that returned then left a child in the daemon's own
+    session and group, and a ``killpg`` meant for it (``resize``, a test's
+    cleanup) reached the daemon. The spawn returns only once the PTY is the
+    child's terminal."""
+    if pty_backend._setsid_ctty() is None:
+        pytest.skip("no setsid with -c here")
+    for _ in range(30):
+        pty = pty_backend.spawn_local(
+            ["sleep", "5"], env=dict(os.environ), cwd=str(tmp_path),
+            cols=80, rows=24,
+        )
+        try:
+            assert os.getsid(pty.pid) == pty.pid
+            assert os.getpgid(pty.pid) == pty.pid
+            assert os.tcgetpgrp(pty._master) == pty.pid  # noqa: SLF001
+        finally:
+            pty.terminate(force=True)
+            pty.reap(2.0)
+            pty.close()
+
+
+def _needs_setsid():
+    if pty_backend._setsid_ctty() is None:
+        pytest.skip("no setsid with -c here")
+
+
+def test_a_setsid_that_fails_before_the_terminal_returns_without_waiting_out_the_limit(
+    fresh_probe, tmp_path, monkeypatch
+):
+    """``setsid -c`` that exits before its TIOCSCTTY (here: exits 3 at once)
+    never makes the PTY anyone's terminal. The spawn must notice the exit and
+    return, not hold the thread for the whole limit, and the code it reports
+    is the one the child exited with."""
+    fake = tmp_path / "setsid"
+    fake.write_text("#!/bin/sh\nexit 3\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(pty_backend, "_setsid_ctty", lambda: str(fake))
+    monkeypatch.setattr(pty_backend, "CTTY_TIMEOUT", 5.0)
+    started = time.monotonic()
+    pty = pty_backend.spawn_local(
+        ["sleep", "30"], env=dict(os.environ), cwd=str(tmp_path),
+        cols=80, rows=24,
+    )
+    took = time.monotonic() - started
+    try:
+        assert pty.reap(2.0) == 3
+    finally:
+        pty.close()
+    assert took < 1.0, f"the spawn waited {took:.2f}s for a child that had exited"
+
+
+def test_a_child_that_never_takes_its_terminal_is_killed_and_the_spawn_fails(
+    fresh_probe, tmp_path, monkeypatch
+):
+    """Past the limit the spawn kills the child and raises, so no caller holds
+    a child that still sits in the daemon's own process group."""
+    _needs_setsid()
+    monkeypatch.setattr(pty_backend, "CTTY_TIMEOUT", 0.2)
+    spawned = []
+    real_popen = subprocess.Popen
+
+    def recording(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(pty_backend.subprocess, "Popen", recording)
+    monkeypatch.setattr(pty_backend.os, "tcgetpgrp", lambda fd: -1)
+    with pytest.raises(pty_backend.PtyError, match="no controlling terminal"):
+        pty_backend.spawn_local(
+            ["sleep", "30"], env=dict(os.environ), cwd=str(tmp_path),
+            cols=80, rows=24,
+        )
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None, "the child outlived the failed spawn"
+
+
+def test_resize_never_signals_the_daemons_own_process_group(
+    fresh_probe, tmp_path, monkeypatch
+):
+    """``resize`` puts SIGWINCH on the child's group; a child found in the
+    daemon's group gets the new size and no signal."""
+    pty = pty_backend.spawn_local(
+        ["sleep", "5"], env=dict(os.environ), cwd=str(tmp_path),
+        cols=80, rows=24,
+    )
+    sent = []
+    try:
+        monkeypatch.setattr(pty_backend.os, "killpg", lambda g, s: sent.append(g))
+        pty.resize(100, 30)
+        assert sent == [pty.pid]
+        monkeypatch.setattr(pty_backend.os, "getpgid", lambda pid: os.getpgrp())
+        pty.resize(120, 40)
+        assert sent == [pty.pid]
+    finally:
+        monkeypatch.undo()
+        pty.terminate(force=True)
+        pty.reap(2.0)
+        pty.close()

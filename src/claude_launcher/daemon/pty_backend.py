@@ -23,6 +23,12 @@ from typing import Dict, Optional, Sequence
 #: terminal to be collected.
 REAP_TIMEOUT = 0.5
 
+#: Seconds a POSIX spawn through ``setsid -c`` waits for the PTY to become
+#: the child's controlling terminal before it kills the child and fails.
+#: Measured wait over 200 spawns: median 0.60 ms, max 1.21 ms; it polls
+#: every 0.5 ms (claunch-lrt95.17).
+CTTY_TIMEOUT = 2.0
+
 class PtyError(Exception):
     """Raised when a PTY child cannot be spawned."""
 
@@ -419,6 +425,47 @@ class _UnixPty(PtyHandle):
             except OSError:
                 pass
         self.pid = self._proc.pid
+        if hook is None:
+            self._await_terminal()
+
+    def _await_terminal(self, timeout: Optional[float] = None) -> None:
+        """Wait for ``setsid -c`` to have made the PTY the child's terminal.
+
+        ``Popen`` returns once ``setsid`` is exec'd, before it has called
+        setsid() and TIOCSCTTY: until then the child is still in the
+        daemon's own session and process group, and a ``killpg`` meant for
+        it (``resize``'s SIGWINCH, a teardown) would reach the daemon. The
+        PTY's foreground group becomes the child's pid at the TIOCSCTTY,
+        which is the last step before the exec of ``argv``.
+        """
+        import time
+
+        if timeout is None:
+            timeout = CTTY_TIMEOUT
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if os.tcgetpgrp(self._master) == self.pid:
+                    return
+            except OSError:
+                pass
+            if self._proc.poll() is not None:
+                # It ended first (setsid failed, or ``argv`` exited at once):
+                # nothing to wait for. The reader sees EOF and the code.
+                return
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.0005)
+        try:
+            self._proc.kill()
+            self._proc.wait(1.0)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        os.close(self._master)
+        raise PtyError(
+            f"could not spawn {self._proc.args!r}: no controlling terminal "
+            f"within {timeout:.1f}s"
+        )
 
     def read(self) -> bytes:
         try:
@@ -440,7 +487,12 @@ class _UnixPty(PtyHandle):
 
         fcntl.ioctl(self._master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         try:
-            os.killpg(os.getpgid(self._proc.pid), signal.SIGWINCH)
+            group = os.getpgid(self._proc.pid)
+            # Never the daemon's own group: a child not (yet, or any longer)
+            # leading its own -- or a reaped pid taken by another process
+            # of ours -- would put the SIGWINCH on the daemon.
+            if group != os.getpgrp():
+                os.killpg(group, signal.SIGWINCH)
         except (OSError, ProcessLookupError):
             pass
 
