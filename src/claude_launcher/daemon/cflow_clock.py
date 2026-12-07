@@ -58,7 +58,8 @@ import subprocess
 import tempfile
 import time
 from collections import deque
-from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from .. import store
 from ..cflow import engine as cflow_engine, landing as cflow_landing, model as cflow_model, state as cflow_state
@@ -3149,6 +3150,21 @@ def _v2_identity(st) -> Optional[tuple]:
     with an old state and keep it until the run is written again."""
     path = st.checkpoint_path
     try:
+        s = os.stat(path)
+    except FileNotFoundError:
+        s = None
+    except OSError:
+        return None
+    if s is not None and time.time_ns() - s.st_mtime_ns > _RACY_NS:
+        # Every write transaction rewrites the file (journal_mode=DELETE), so
+        # it moves the mtime; a file last written longer ago than the racy
+        # margin is identified by its stat alone, without the open and header
+        # read 4,285 runs cost every pass (claunch-lrt95.8). A file written
+        # within the margin may hide a second write in the same timestamp
+        # tick and is read as before; the two identities differ in kind, so
+        # the move from one to the other re-reads the run once.
+        return ("ckpt-stat", s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns)
+    try:
         fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
     except FileNotFoundError:
         try:
@@ -3168,12 +3184,18 @@ def _v2_identity(st) -> Optional[tuple]:
     return ("ckpt", s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, header[24:28])
 
 
+#: How long after its last write a file's stat alone identifies it -- the
+#: "racily clean" margin git uses for its index: a write landing in the same
+#: timestamp tick as the stat could otherwise leave the stat unchanged.
+_RACY_NS = 2_000_000_000
+
+
 class _V2Slot:
     """The part of a v2 run's state the event clock's two v2 passes judge on,
     with the store to read the rest from when a pass needs it."""
 
     __slots__ = ("st", "scope", "run_id", "status", "parent", "next_round",
-                 "driver", "driver_parent", "settle", "workflow")
+                 "driver", "driver_parent", "settle", "workflow", "rail")
 
     def __init__(self, st, scope: str, state: dict) -> None:
         self.st = st
@@ -3186,6 +3208,13 @@ class _V2Slot:
         self.driver_parent = str(state.get(cflow2_runtime.DRIVER_PARENT) or "")
         self.settle = settle_signalled(state)
         self.workflow = str(state.get("workflow") or "?")
+        # ``(owed, answers)`` from the run's rail entry, read once per run
+        # identity: the index replaces the slot when the run is written, and
+        # both are read from the run's own state and chart. Re-reading them
+        # every pass parsed 68 charts a pass (1.8 s of a 2.0 s warm pass on
+        # 2026-12-07's snapshot, whose 4,379 runs hold 2,076 distinct chart
+        # texts -- past the 64-entry parsed-chart cache) (claunch-lrt95.8).
+        self.rail: Optional[Tuple[List[str], Any]] = None
 
 
 class _V2Index:
@@ -3203,15 +3232,22 @@ class _V2Index:
 
     def __init__(self) -> None:
         self._kept: Dict[Tuple[str, str], Tuple[tuple, _V2Slot]] = {}
+        #: ``resolved cwd -> (runs/ stat, scopes, slots without state yet,
+        #: {scope: RunStore})``: a directory's listing, kept while its
+        #: ``runs/`` directory is unchanged (claunch-lrt95.8).
+        self._dirs: Dict[str, Tuple[tuple, List[str], List[Any], Dict[str, Any]]] = {}
         #: Reads this pass actually made (the rest came from the cache);
         #: read by the tests and the cost measurement.
         self.loads = 0
+        #: Directories this pass listed afresh (the rest were kept).
+        self.listings = 0
 
     def by_driver(self, cwds) -> Dict[str, Dict[str, List[_V2Slot]]]:
         """``raw cwd -> driver -> main runs`` for each directory in ``cwds``;
         a directory that cannot be listed is absent. Side runs and nested
         runs are left out, as both passes leave them out."""
         self.loads = 0
+        self.listings = 0
         out: Dict[str, Dict[str, List[_V2Slot]]] = {}
         seen: Set[Tuple[str, str]] = set()
         listed: Dict[str, Optional[Dict[str, List[_V2Slot]]]] = {}
@@ -3228,19 +3264,57 @@ class _V2Index:
                 out[cwd] = listed[key]
         for key in [k for k in self._kept if k not in seen]:
             del self._kept[key]
+        for key in [k for k in self._dirs if k not in listed]:
+            del self._dirs[key]
         return out
+
+    def _scopes(self, cwd: str, key: str) -> Tuple[List[str], Dict[str, Any]]:
+        """``cwd``'s run scopes and the stores already built for them.
+
+        Kept while ``runs/`` keeps its stat: adding, removing or renaming a
+        slot moves it, and a slot that had no state at the last listing is
+        re-checked, since its first state file does not. A ``runs/`` written
+        within the racy margin is listed again. The listing stats two or
+        three files per slot -- 9,851 stats and 12,243 lstats a pass over 343
+        directories, 1.8-3.3 s of CPU, for listings that had not changed
+        (claunch-lrt95.8)."""
+        base = Path(key) / cflow2_store.BASE_DIR / "runs"
+        try:
+            d = os.stat(base)
+            stamp: Optional[tuple] = (d.st_dev, d.st_ino, d.st_mtime_ns)
+            if time.time_ns() - d.st_mtime_ns <= _RACY_NS:
+                stamp = None
+        except FileNotFoundError:
+            stamp = ("absent",)                 # creating runs/ makes the stat succeed
+        except OSError:
+            stamp = None
+        hit = self._dirs.get(key)
+        if (stamp is not None and hit is not None and hit[0] == stamp
+                and not any(cflow2_store.slot_holds_run(p) for p in hit[2])):
+            return hit[1], hit[3]
+        self.listings += 1
+        scopes, pending = cflow2_store.list_scopes_detail(cwd)
+        stores: Dict[str, Any] = {}
+        if stamp is not None:
+            self._dirs[key] = (stamp, scopes, pending, stores)
+        else:
+            self._dirs.pop(key, None)
+        return scopes, stores
 
     def _list(self, cwd: str, seen: Set[Tuple[str, str]]
               ) -> Optional[Dict[str, List[_V2Slot]]]:
         try:
-            scopes = cflow2_store.list_scopes(cwd)
+            key = str(cflow2_store.resolve_cwd(cwd))
+            scopes, stores = self._scopes(cwd, key)
         except Exception:
             return None
         drivers: Dict[str, List[_V2Slot]] = {}
         for scope in scopes:
             if cflow2_store.side_of(scope):
                 continue
-            st = cflow2_runtime.RunStore(cwd, scope)
+            st = stores.get(scope)
+            if st is None:
+                st = stores[scope] = cflow2_runtime.RunStore(cwd, scope)
             key = (str(st.cwd), scope)
             seen.add(key)
             ident = _v2_identity(st)
@@ -3720,13 +3794,17 @@ class RunEventClock:
                 self._sync_driver_parent(
                     st, {v2_runtime.DRIVER_PARENT: slot.driver_parent}, parent)
                 owed: List[str] = []
-                entry: dict = {}
+                answers = None
                 if parent and slot.status in v2_runtime.LIVE_STATUSES:
-                    try:
-                        entry = cflow2_web.rail_entry(str(st.cwd), scope) or {}
-                    except Exception:
-                        entry = {}
-                    owed = [str(x) for x in entry.get("owed") or []]
+                    if slot.rail is None:
+                        try:
+                            entry = cflow2_web.rail_entry(str(st.cwd), scope) or {}
+                            slot.rail = ([str(x) for x in entry.get("owed") or []],
+                                         entry.get("answers"))
+                        except Exception:
+                            pass  # unread: asked again next pass
+                    if slot.rail is not None:
+                        owed, answers = list(slot.rail[0]), slot.rail[1]
                 # The signature is recorded whether or not anything is owed:
                 # ``{} -> {gate}`` is exactly the transition worth a line, and
                 # popping the empty state would swallow the next gate as a
@@ -3741,7 +3819,7 @@ class RunEventClock:
                     "to": parent,
                     "block": child_gate_block(
                         scope, slot.workflow, slot.run_id or "-", owed,
-                        entry.get("answers")),
+                        answers),
                 })
         for key in list(self._v2_gates):
             if key not in live:

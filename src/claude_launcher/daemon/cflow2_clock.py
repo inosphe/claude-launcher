@@ -90,6 +90,7 @@ import contextlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -97,6 +98,7 @@ import threading
 import time
 import traceback
 import uuid
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -285,6 +287,10 @@ def _resolve(cwd: str) -> str:
 #: executors.HEARTBEAT_STALE is 90s; a pass blocked on a probe or a spawn
 #: call must not let it go stale).
 HEARTBEAT_EVERY = 20.0
+#: A directory written within this many nanoseconds of the stat may still be
+#: written in the same mtime tick, so its cached listing or marker is not
+#: trusted (:meth:`Cflow2Clock._scopes`, :meth:`Cflow2Clock._marker`).
+_RACY_NS = 2_000_000_000
 #: A pass that has made no progress (no slot, probe or spawn started) for
 #: this long is stuck: the heartbeat stops so delegations fall back.
 PROGRESS_MAX = 600.0
@@ -304,8 +310,19 @@ LOST_WATCH = 900.0
 RECEIPT_SETTLE = 30.0
 #: Seconds a held driver's quiescent slot goes without a full pass when its
 #: files have not changed (:meth:`Cflow2Clock._still_quiet`): a safety net
-#: for a move :func:`..cflow2.runtime.quiescent` does not know about.
+#: for a move :func:`..cflow2.runtime.quiet_until` does not know about. Each
+#: slot's interval falls in the upper half of this (:func:`_recheck_after`).
 HELD_RECHECK = 600.0
+
+
+def _recheck_after(cwd: str, scope: str) -> float:
+    """How long a quiet slot goes without a full pass: :data:`HELD_RECHECK`
+    scaled into its upper half by a hash of the slot. Every slot is noted
+    quiet on the same first pass, so one fixed interval made them all come
+    due on the same later pass -- a 6-8 s pass every ten minutes in the
+    live-tree replay (claunch-lrt95.8.1)."""
+    spread = zlib.crc32(f"{cwd}\0{scope}".encode("utf-8")) % 1000 / 2000.0
+    return HELD_RECHECK * (0.5 + spread)
 #: Seconds between revalidations of the machine's resource table
 #: (:meth:`Cflow2Clock.resources_pass`): a holder whose run no longer holds
 #: its key -- the slot removed, the run ended without a pass of its own --
@@ -564,12 +581,21 @@ class Cflow2Clock:
         #: (claunch-az237.20): that check reads the state file and runs before
         #: the quiet check, so it is spaced by :data:`LANDING_CHECK_EVERY`.
         self._landing_check_at: Dict[Tuple[str, str], float] = {}
-        #: ``(cwd, scope) -> (the slot's files, when the full pass ran)`` for
-        #: a held driver's slot that pass found quiescent; a pass skips it
-        #: while both still hold. In memory only, so a restart -- whose first
+        #: ``(cwd, scope) -> (the slot's files, when the full pass ran, held
+        #: or live, driver, until when it is quiet, its callees' files)`` for
+        #: a held or live driver's slot that pass found quiet
+        #: (:meth:`_note_quiet`); a pass skips it while all still hold
+        #: (:meth:`_still_quiet`). In memory only, so a restart -- whose first
         #: pass also settles restarts of the previous boot -- ticks every
         #: slot once.
-        self._quiet: Dict[Tuple[str, str], Tuple[Any, float]] = {}
+        self._quiet: Dict[Tuple[str, str], Tuple[Any, float, str, str, float, Any]] = {}
+        #: ``cwd -> (runs/ stat, scopes, slots without state, scope -> slot
+        #: directory)``: a directory's listing, kept while ``runs/`` keeps its
+        #: stat (:meth:`_scopes`).
+        self._listings: Dict[str, Tuple[tuple, List[str], List[Path], Dict[str, Path]]] = {}
+        #: ``slot directory -> (its stat, driver marker)``, kept while the
+        #: slot directory keeps its stat (:meth:`_marker`).
+        self._markers: Dict[Path, Tuple[tuple, Optional[Dict[str, Any]]]] = {}
         #: Sessions a write asked to be looked at now (:meth:`request_pass`):
         #: the next pass measures those sessions' plan waits whatever their
         #: poll interval says, and does not skip their slots as quiet. By
@@ -1396,6 +1422,85 @@ class Cflow2Clock:
             return True
         return bool(getattr(session, "held_at", None) or getattr(session, "paused_at", None))
 
+    def _scopes(self, cwd: str) -> List[str]:
+        """``cstore.list_scopes(cwd)``, kept while ``runs/`` keeps its stat.
+
+        Adding, removing or renaming a slot moves ``runs/``; a slot that held
+        no state at the last listing is re-checked, since writing its first
+        state file does not. A ``runs/`` written within the racy margin
+        (:data:`_RACY_NS`) is listed again. The listing stats two or three
+        files per slot, and the dashboard's rail poll walked every slot of 28
+        directories on every poll for the same answer (claunch-lrt95.8.1)."""
+        key = _resolve(cwd)
+        base = Path(key) / cstore.BASE_DIR / "runs"
+        try:
+            d = os.stat(base)
+            stamp: Optional[tuple] = (d.st_dev, d.st_ino, d.st_mtime_ns)
+            if time.time_ns() - d.st_mtime_ns <= _RACY_NS:
+                stamp = None
+        except FileNotFoundError:
+            stamp = ("absent",)                 # creating runs/ makes the stat succeed
+        except OSError:
+            stamp = None
+        hit = self._listings.get(key)
+        if (stamp is not None and hit is not None and hit[0] == stamp
+                and not any(cstore.slot_holds_run(p) for p in hit[2])):
+            return list(hit[1])
+        scopes, pending = cstore.list_scopes_detail(cwd)
+        if hit is not None:
+            # Slots removed since the last listing take their markers along.
+            gone = set(hit[3].values()) - {self._listings_dir(hit, s) for s in scopes}
+            for slot in gone:
+                self._markers.pop(slot, None)
+        if stamp is not None:
+            self._listings[key] = (stamp, scopes, pending, {})
+        else:
+            self._listings.pop(key, None)
+        return list(scopes)
+
+    @staticmethod
+    def _listings_dir(hit: tuple, scope: str) -> Optional[Path]:
+        return hit[3].get(scope)
+
+    def _slot_dir(self, cwd: str, scope: str) -> Path:
+        """``RunStore(cwd, scope).dir``, remembered with ``cwd``'s listing."""
+        # The scan's directories are resolved already (:meth:`cwds`): resolve
+        # only a path the listing does not know as written.
+        hit = self._listings.get(cwd)
+        if hit is None:
+            hit = self._listings.get(_resolve(cwd))
+        dirs = hit[3] if hit is not None else None
+        if dirs is not None:
+            found = dirs.get(scope)
+            if found is not None:
+                return found
+        found = cstore.RunStore(cwd, scope).dir
+        if dirs is not None:
+            dirs[scope] = found
+        return found
+
+    def _marker(self, cwd: str, scope: str) -> Optional[Dict[str, Any]]:
+        """``cstore.driver_marker`` of the slot, kept while the slot
+        directory keeps its stat: writing or removing the marker moves it.
+        A directory written within the racy margin is read again."""
+        slot = self._slot_dir(cwd, scope)
+        try:
+            d = os.stat(slot)
+            stamp: Optional[tuple] = (d.st_dev, d.st_ino, d.st_mtime_ns)
+            if time.time_ns() - d.st_mtime_ns <= _RACY_NS:
+                stamp = None
+        except OSError:
+            stamp = None
+        hit = self._markers.get(slot)
+        if stamp is not None and hit is not None and hit[0] == stamp:
+            return hit[1]
+        doc = cstore.driver_marker(slot)
+        if stamp is not None:
+            self._markers[slot] = (stamp, doc)
+        else:
+            self._markers.pop(slot, None)
+        return doc
+
     def _sessionless(self, cwd: str, scope: str) -> bool:
         """Whether a run started outside any session still stands in this slot
         (claunch-miiov).
@@ -1408,11 +1513,14 @@ class Cflow2Clock:
         the first pass that finds the run no longer live, so the directory
         leaves the scan set on the next pass."""
         try:
-            st = cstore.RunStore(cwd, scope)
-            doc = cstore.driver_marker(st.dir)
+            doc = self._marker(cwd, scope)
         except Exception:  # noqa: BLE001 - an unreadable slot is not one
             return False
         if not doc:
+            return False
+        try:
+            st = cstore.RunStore(cwd, scope)
+        except Exception:  # noqa: BLE001 - an unreadable slot is not one
             return False
         try:
             mine = cstore.current_daemon()
@@ -1451,7 +1559,7 @@ class Cflow2Clock:
     def _marked(self, cwd: str, scope: str) -> bool:
         """Whether the slot carries a driver marker, without judging it."""
         try:
-            return cstore.driver_marker(cstore.RunStore(cwd, scope).dir) is not None
+            return self._marker(cwd, scope) is not None
         except Exception:  # noqa: BLE001 - an unreadable slot carries none
             return False
 
@@ -1487,7 +1595,7 @@ class Cflow2Clock:
             extra = set(self.extra_cwds)
         dropped = False
         for cwd in extra:
-            scopes = cstore.list_scopes(cwd)
+            scopes = self._scopes(cwd)
             # A directory this daemon drives stays: a live session's slot, a
             # held or paused one, or a sessionless slot that still runs
             # (:meth:`_drives`). A directory whose only claim was a sessionless
@@ -1538,7 +1646,7 @@ class Cflow2Clock:
             self.wake_waits(cwds, now)
             self._mark()
             for cwd in cwds:
-                for scope in cstore.list_scopes(cwd):
+                for scope in self._scopes(cwd):
                     if self.stop.is_set():
                         return notices
                     if not self._drives(cwd, scope):
@@ -1660,7 +1768,7 @@ class Cflow2Clock:
         seen: Set[Tuple[str, str]] = set()
         for cwd in self.trigger_cwds():
             try:
-                scopes = cstore.list_scopes(cwd)
+                scopes = self._scopes(cwd)
             except Exception:  # noqa: BLE001 - one unreadable directory
                 continue
             for scope in scopes:
@@ -1732,34 +1840,122 @@ class Cflow2Clock:
         return False if getattr(s, "held_at", None) else True
 
     def _still_quiet(self, cwd: str, scope: str, now: Optional[float]) -> bool:
-        """Whether this pass can skip a held driver's slot: the last full
-        pass found it quiescent, its files are as they were then, the driver
-        is still held, and :data:`HELD_RECHECK` has not run out. A held
-        session has nobody to move its run, so only a write elsewhere (an
-        answer, a receipt) or the clock's own time can, and the first one
-        changes the files."""
-        seen = self._quiet.get((cwd, scope))
+        """Whether this pass can skip a slot: the last full pass found it
+        quiet (:func:`runtime.quiet_until`) and the time it named has not
+        come, its files and the files of the callees its open calls wait on
+        are as they were then, its driver is in the same mode (held, or
+        live), and :func:`_recheck_after` has not run out.
+
+        A held session has nobody to move its run, so only a write elsewhere
+        (an answer, a receipt) or the clock's own time can, and the first one
+        changes the files. A live driver's run moves the same way -- through
+        the files -- plus by what the clock keeps in memory for the slot: the
+        re-nudge owed after an interval and the MCP liveness check
+        (:meth:`_quiet_due_passed`). In 2026-12-07's replay every one of a
+        pass's 242 ticks changed nothing, 46 of them live runs costing 95% of
+        the tick time (claunch-1jy63.6, claunch-lrt95.8)."""
+        key = (cwd, scope)
+        seen = self._quiet.get(key)
         if seen is None:
             return False
-        files, at = seen
+        files, at, mode, driver, due, callees = seen
         clock_now = time.time() if now is None else float(now)
-        return (clock_now - at < HELD_RECHECK and self._held(scope)
-                and _slot_files(cwd, scope) == files)
+        if clock_now - at >= _recheck_after(cwd, scope) or clock_now >= due:
+            return False
+        held = self._held(scope)
+        if mode == "held":
+            if not held:
+                return False
+        elif held or self._live(scope) is None:
+            return False
+        elif self._quiet_due_passed(key, driver, clock_now):
+            return False
+        return (_slot_files(cwd, scope) == files
+                and all(_slot_files(c, s) == f for c, s, f in callees))
+
+    def _renudge_floor(self) -> float:
+        """The shortest wait any re-nudge can have under the current config
+        (:meth:`_renudge_wait_seconds` lengthens a repeat, never shortens the
+        first), so a skip never outlasts the one it owes."""
+        base = self._renudge_interval_seconds()
+        if base <= 0:
+            return math.inf
+        try:
+            from . import delivery_strategy
+
+            entry = delivery_strategy.notice_entry("cflow2_renudge") or {}
+            backoff = entry.get("backoff") if entry.get("mode") == "immediate" else None
+            if backoff:
+                return min(base, float(backoff["base"]), float(backoff["max"]))
+        except Exception:  # noqa: BLE001 - unreadable config: tick, never skip long
+            return 0.0
+        return base
+
+    def _quiet_due_passed(self, key: Tuple[str, str], driver: str,
+                          clock_now: float) -> bool:
+        """Whether the clock's own memory owes a live driver's slot a tick by
+        now: a re-nudge whose interval ran out (:meth:`_renudge_once`), or an
+        MCP liveness check past :data:`MCP_LIVENESS_AFTER` whose driver has
+        not called in since (:meth:`_mcp_liveness`). Read every pass, so a
+        config change applies at once."""
+        last = self._driver_nudged.get(key)
+        if last is not None and key not in self._driver_nudge_done:
+            if clock_now - last >= self._renudge_floor():
+                return True
+        seen = self._mcp_since.get(key)
+        if (self.mcp_idle is not None and seen is not None
+                and self._mcp_told.get(key) != seen[0]
+                and clock_now - seen[1] >= MCP_LIVENESS_AFTER):
+            try:
+                idle = self.mcp_idle(cstore.session_of(driver))
+            except Exception:  # noqa: BLE001 - unknown: let the tick judge
+                return True
+            if idle is None or float(idle) >= MCP_LIVENESS_AFTER:
+                return True
+        return False
 
     def _note_quiet(self, cwd: str, scope: str, now: Optional[float]) -> None:
-        """After a full pass over a held driver's slot: remember it when the
-        run is :func:`runtime.quiescent`. The files are read before the run,
-        so a write landing in between makes the next pass a full one."""
-        if not self._held(scope):
+        """After a full pass over a slot whose driver is held or live:
+        remember it while :func:`runtime.quiet_until` dates its next move --
+        with that time and the files of the callees its open calls wait on
+        (:func:`runtime.call_slots`). The files are
+        read before the run, so a write landing in between makes the next
+        pass a full one. A live driver's slot is not remembered while the
+        tick acts on something outside the run's files: a trigger, an unsent
+        masked failure or fork stop, a cancelled delegation whose child has
+        not been ended, or a lost child being watched."""
+        held = self._held(scope)
+        if not held and self._live(scope) is None:
             return
         files = _slot_files(cwd, scope)
         if files is None:
             return
         st = cstore.RunStore(cwd, scope)
-        if not st.exists() or cstore.recovery_held(st.load_state()):
+        if not st.exists():
             return
-        if runtime.quiescent(runtime.Run.load(st, now)):
-            self._quiet[(cwd, scope)] = (files, time.time() if now is None else float(now))
+        state = st.load_state()
+        if cstore.recovery_held(state):
+            return
+        if not held and (state.get("triggers")
+                         or runtime.masked_failures_unsent(state)
+                         or runtime.fork_stop_requested(state)
+                         or _cancelled_child_unended(state)
+                         or any(st.receipts_dir.glob("*.lost.json"))):
+            return
+        run = runtime.Run.load(st, now)
+        due = runtime.quiet_until(run)
+        if due is None:
+            return
+        callees = []
+        for ccwd, cscope in runtime.call_slots(run):
+            cfiles = _slot_files(ccwd, cscope)
+            if cfiles is None:
+                return
+            callees.append((ccwd, cscope, cfiles))
+        driver = str(state.get("driver") or "") or _name(scope)
+        self._quiet[(cwd, scope)] = (files, time.time() if now is None else float(now),
+                                     "held" if held else "live", driver, due,
+                                     tuple(callees))
 
     def tick_slot(self, cwd: str, scope: str, now: Optional[float],
                   notices: List[Notice], probe_now: bool = False) -> None:
@@ -3177,6 +3373,14 @@ def _open_delegations(state: Dict[str, Any]) -> Set[str]:
 
 
 #: Why the clock says a run moved (the protocol line of :func:`moved_block`).
+def _cancelled_child_unended(state: Dict[str, Any]) -> bool:
+    """Whether a cancelled session delegation still has a child the clock has
+    not ended (:meth:`Cflow2Clock._end_cancelled_children` acts on it)."""
+    return any(rec.get("status") == "cancelled" and not rec.get("child_ended")
+               and rec.get("executor") in ir.SESSION_EXECUTORS and rec.get("child")
+               for rec in (state.get("delegations") or {}).values())
+
+
 def _slot_files(cwd: str, scope: str) -> Optional[Tuple[Any, ...]]:
     """What a write to a slot changes: the stat of its checkpoint, its JSON
     state (a run with no checkpoint yet) and its receipts directory (a

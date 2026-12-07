@@ -47,9 +47,11 @@ class Corpus:
         #: flag). A board whose shape changed drops its own records and
         #: re-reads; the other boards keep theirs (claunch-cfvwg.5).
         self._details = {}
-        #: ``(session, digest of the stored payload) -> documents`` of the
-        #: previous pass's records; see :func:`_build`.
-        self._event_docs = {}
+        #: The previous pass's archived-record documents and the archive's
+        #: change cursor at that read; see :func:`_build`.
+        self._event_docs = _RecordDocs()
+        #: The previous pass's issue and comment documents; see :class:`_IssueDocs`.
+        self._issue_docs = _IssueDocs()
 
     async def docs(self, progress=None):
         """Every board's corpus documents, plus every session's records.
@@ -61,8 +63,10 @@ class Corpus:
         service = self.service
         sessions = service.manager.list() if service.manager else []
         roots = {str(p): p for p in service.known_roots()}
+        # One board verdict per root for the whole pass (claunch-lrt95.8).
+        verdicts = {}
         for cwd in [os.getcwd(), *[w.path for w in workspaces.list_all()]]:
-            root = await service.resolve_root(cwd)
+            root = await service.resolve_root(cwd, verdicts)
             if root:
                 roots[str(root)] = root
                 if hasattr(service, "watch"):
@@ -71,7 +75,7 @@ class Corpus:
         # to resolve every session again for every board.
         session_roots = []
         for session in sessions:
-            root = await service.resolve_root(session.sdef.cwd)
+            root = await service.resolve_root(session.sdef.cwd, verdicts)
             session_roots.append(root)
             if root:
                 roots[str(root)] = root
@@ -140,7 +144,8 @@ class Corpus:
         # one every terminal's keystrokes wait on. On the loop, one pass over
         # 2000 issues and 735 sessions held it for 20 s without a break
         # (claunch-lol7h).
-        docs, self._event_docs = await asyncio.to_thread(_build, boards, snaps, self._event_docs)
+        docs, self._event_docs = await asyncio.to_thread(_build, boards, snaps, self._event_docs,
+                                                         self._issue_docs)
         return docs
 
     async def _details_for(self, root, issues, want_comments=True):
@@ -308,7 +313,64 @@ class _Snap:
         self.created_at, self.identity, self.note, self.summary = created_at, identity, note, summary
 
 
-def _build(boards, snaps, event_docs=None):
+class _IssueDocs:
+    """One pass's issue and comment documents, kept for the next.
+
+    A board row is read again only when its listing stamps move
+    (``updated_at``, ``comment_count`` -- :meth:`Corpus._details_for`), so a
+    row with the same stamps carries the same text; its documents also carry
+    the board and the sessions that own the issue. Chunking and hashing every
+    issue and comment again was 0.5-0.7 s of CPU a pass over 3,391 issues and
+    40,007 comments for documents that had not changed (claunch-lrt95.8.1).
+    Only the last pass's entries are kept, so an issue that left every board
+    leaves this too."""
+
+    def __init__(self):
+        self._kept = {}
+
+    def documents(self, board_key, root, issue, owners):
+        """``issue``'s documents and its comments', reused while the issue's
+        stamps, its comment ids, its board and its owners are unchanged."""
+        iid = issue["id"]
+        comments = issue.get("comments") or []
+        stamp = (str(root), issue.get("updated_at"), issue.get("comment_count"),
+                 tuple(c.get("id") for c in comments),
+                 tuple((o["name"], o["via"]) for o in owners))
+        key = (board_key, iid)
+        hit = self._kept.get(key)
+        if hit is not None and hit[0] == stamp:
+            self._fresh[key] = hit
+            return hit[1]
+        out = _issue_documents(board_key, root, issue, owners)
+        self._fresh[key] = (stamp, out)
+        return out
+
+    def begin(self):
+        self._fresh = {}
+
+    def end(self):
+        self._kept, self._fresh = self._fresh, {}
+
+
+def _issue_documents(board_key, root, issue, owners):
+    """An issue's document and one per comment, as the corpus carries them."""
+    iid = issue["id"]
+    common = {"kind": "beads", "issue": iid, "root": str(root),
+              "assignee": issue.get("assignee"), "created_by": issue.get("created_by"),
+              "sessions": owners, "at": issue.get("updated_at"),
+              "href": "#/beads/" + quote(iid, safe=""),
+              "source_url": "api/beads/" + quote(iid, safe="") + "?cwd=" + quote(str(root), safe="")}
+    title = iid + " · " + issue.get("title", "")
+    text = "\n".join(str(issue.get(k) or "") for k in ("description", "design", "acceptance_criteria", "notes"))
+    text += "\n" + " ".join(issue.get("labels") or [])
+    out = documents(f"beads:{board_key}:{iid}", title, text, **common)
+    for comment in issue.get("comments", []):
+        out.extend(documents(f"comment:{board_key}:{iid}:{comment['id']}", title + " · comment",
+                             comment.get("text", ""), **{**common, "kind": "comment", "at": comment.get("created_at")}))
+    return out
+
+
+def _build(boards, snaps, event_docs=None, issue_docs=None):
     """The corpus from what :meth:`Corpus.docs` gathered, and the per-record
     documents to hand back as ``event_docs`` on the next pass. Runs on a
     worker thread: it touches no live object, only the copies it was handed
@@ -322,6 +384,8 @@ def _build(boards, snaps, event_docs=None):
     25-31 s replayed), and a record whose stored payload is unchanged reuses
     its documents instead of being decoded and chunked again."""
     docs = []
+    issue_docs = issue_docs if isinstance(issue_docs, _IssueDocs) else _IssueDocs()
+    issue_docs.begin()
     for root, full in boards:
         owners = {}
         index = beads.MatchIndex(full)
@@ -332,19 +396,8 @@ def _build(boards, snaps, event_docs=None):
                 owners.setdefault(iid, []).append({"name": snap.name, "via": via})
         board_key = hashlib.sha256(str(root).encode()).hexdigest()[:16]
         for issue in full:
-            iid = issue["id"]
-            common = {"kind": "beads", "issue": iid, "root": str(root),
-                      "assignee": issue.get("assignee"), "created_by": issue.get("created_by"),
-                      "sessions": owners.get(iid, []), "at": issue.get("updated_at"),
-                      "href": "#/beads/" + quote(iid, safe=""),
-                      "source_url": "api/beads/" + quote(iid, safe="") + "?cwd=" + quote(str(root), safe="")}
-            title = iid + " · " + issue.get("title", "")
-            text = "\n".join(str(issue.get(k) or "") for k in ("description", "design", "acceptance_criteria", "notes"))
-            text += "\n" + " ".join(issue.get("labels") or [])
-            docs.extend(documents(f"beads:{board_key}:{iid}", title, text, **common))
-            for comment in issue.get("comments", []):
-                docs.extend(documents(f"comment:{board_key}:{iid}:{comment['id']}", title + " · comment",
-                                      comment.get("text", ""), **{**common, "kind": "comment", "at": comment.get("created_at")}))
+            docs.extend(issue_docs.documents(board_key, root, issue, owners.get(issue["id"], [])))
+    issue_docs.end()
     # Every session's records in one transaction, in the order the per-session
     # calls used to make them. The opening task is archived rather than
     # inlined below. Archived, it survives the session leaving the registry,
@@ -379,18 +432,48 @@ def _build(boards, snaps, event_docs=None):
                               (snap.identity, snap.note, snap.summary)),
                               kind="session", name=name, sessions=[{"name": name}],
                               href="#/s/" + quote(name, safe="")))
-    previous = event_docs or {}
-    current = {}
-    for name, payload in search_records.raw_rows():
-        # A digest rather than the payload itself: the stored text of every
-        # record kept between passes would be 176 MB on this machine's archive.
-        key = (name, hashlib.blake2b(payload.encode(), digest_size=16).digest())
-        made = previous.get(key)
-        if made is None:
-            made = _event_documents({**json.loads(payload), "session": name})
-        current[key] = made
-        docs.extend(made)
-    return docs, current
+    state = event_docs if isinstance(event_docs, _RecordDocs) else _RecordDocs()
+    docs.extend(state.refresh())
+    return docs, state
+
+
+class _RecordDocs:
+    """The archived records' documents, kept between passes and refreshed from
+    the archive's change log (:func:`search_records.changed_rows`).
+
+    A pass used to fetch every stored payload -- 142,268 records, 103 MB --
+    and hash each one to find the few that moved: 1.7-3.2 s of CPU a pass
+    (claunch-lrt95.8, after claunch-1jy63.4 had already stopped re-decoding
+    the unchanged ones). Now it reads the record keys in order and only the
+    payloads logged since its cursor. One generation is held: ``refresh``
+    replaces the map rather than adding to it, so a record that left the
+    archive leaves the map."""
+
+    __slots__ = ("cursor", "docs")
+
+    def __init__(self):
+        self.cursor = None
+        self.docs = {}
+
+    def refresh(self):
+        cursor, order, payloads, full = search_records.changed_rows(self.cursor)
+        previous = {} if full else self.docs
+        if not full and any(key not in payloads and key not in previous for key in order):
+            # A key this reader never saw and the log does not name: the
+            # cursor cannot be trusted, so read everything once.
+            cursor, order, payloads, full = search_records.changed_rows(None)
+            previous = {}
+        current, out = {}, []
+        for key in order:
+            payload = payloads.get(key)
+            if payload is not None:
+                made = _event_documents({**json.loads(payload), "session": key[0]})
+            else:
+                made = previous[key]
+            current[key] = made
+            out.extend(made)
+        self.cursor, self.docs = cursor, current
+        return out
 
 
 def _event_documents(event):

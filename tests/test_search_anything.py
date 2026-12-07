@@ -39,7 +39,7 @@ def _world(tmp_path, n_sessions=3):
                                 created_at="2026-09-23T00:00:00+00:00")
                 for i in range(n_sessions)]
 
-    async def resolve(cwd): return root
+    async def resolve(cwd, verdicts=None): return root
 
     service = SimpleNamespace(manager=SimpleNamespace(list=lambda: list(sessions)), board=Board(),
                               known_roots=lambda: [root], resolve_root=resolve,
@@ -298,7 +298,7 @@ def test_unified_corpus_includes_comments_events_and_session_links(tmp_path):
                 row.pop("comments", None)
             return [row]
     session = SimpleNamespace(sdef=SimpleNamespace(name="s1", cwd=str(root), task="task", issue="x-1"))
-    async def resolve(cwd): return root
+    async def resolve(cwd, verdicts=None): return root
     service = SimpleNamespace(manager=SimpleNamespace(list=lambda: [session]), board=Board(),
                               known_roots=lambda: [root], resolve_root=resolve,
                               config=lambda: {"index_comments": True})
@@ -329,7 +329,7 @@ def test_opening_task_is_its_own_source_and_outlives_the_registry(tmp_path):
                            issue=None, identity="worker w1", note="")
     live = [SimpleNamespace(sdef=sdef, created_at="2026-09-21T00:00:00+00:00")]
 
-    async def resolve(cwd): return root
+    async def resolve(cwd, verdicts=None): return root
 
     service = SimpleNamespace(manager=SimpleNamespace(list=lambda: list(live)), board=Board(),
                               known_roots=lambda: [], resolve_root=resolve,
@@ -1666,7 +1666,7 @@ async def _corpus_argv_flag(tmp_path):
             Board.calls.append(list(args))
             return [{"id": "x-1", "title": "t"}]
 
-    async def resolve(cwd):
+    async def resolve(cwd, verdicts=None):
         return root
 
     service = SimpleNamespace(manager=None, board=Board(), known_roots=lambda: [root],
@@ -2562,7 +2562,7 @@ def _counting_corpus(tmp_path, rows, *, index_comments=True):
                 out.append(row)
             return out
 
-    async def resolve(cwd):
+    async def resolve(cwd, verdicts=None):
         return root
 
     cfg = {"index_comments": index_comments}
@@ -2615,7 +2615,7 @@ def _two_board_corpus(tmp_path, *, index_comments=True):
                 out.append(row)
             return out
 
-    async def resolve(cwd):
+    async def resolve(cwd, verdicts=None):
         return cwd if cwd in (local_root, relay_root) else None
 
     known = {"roots": [local_root, relay_root]}
@@ -2711,7 +2711,7 @@ def test_a_board_behind_the_relay_keeps_the_plain_show_argv(tmp_path):
             Board.calls.append(list(args))
             return [{"id": "x-1", "title": "t", "comment_count": 1}]
 
-    async def resolve(cwd):
+    async def resolve(cwd, verdicts=None):
         return root
 
     service = SimpleNamespace(manager=None, board=Board(), known_roots=lambda: [root],
@@ -2895,7 +2895,7 @@ def _export_corpus(tmp_path, rows, *, transport="local", export_ok=True,
                 out.append(row)
             return out
 
-    async def resolve(cwd):
+    async def resolve(cwd, verdicts=None):
         return root
 
     cfg = {"index_comments": index_comments}
@@ -2999,3 +2999,175 @@ def test_an_export_read_without_comments_keeps_that_shape(tmp_path):
     docs = asyncio.run(corpus.docs())
     assert [argv[0] for argv in Board.calls] == ["export"]
     assert not [d for d in docs if d.meta["kind"] == "comment"]
+
+
+def test_a_corpus_pass_asks_each_board_root_once_whatever_the_session_count(tmp_path):
+    """The pass resolved every registered session's board and asked
+    ``Board.has_board`` (a settings load and up to three stats) for each one:
+    3,325 sessions in 553 directories, 73,222 calls and 38 s of CPU in ten
+    minutes on the live daemon (claunch-lrt95.8). The verdict belongs to the
+    root, so a pass asks it once per root -- and resolves to the same roots
+    as asking every time would."""
+    root_a, root_b, bare = tmp_path / "ra", tmp_path / "rb", tmp_path / "nb"
+    asked = []
+
+    class Board:
+        async def root_for(self, cwd):
+            return root_a if cwd.startswith(str(root_a) + "/") else (
+                root_b if cwd.startswith(str(root_b) + "/") else bare)
+
+        async def has_board_async(self, root, doc=None):
+            asked.append(str(root))
+            return root != bare
+
+        async def issues(self, root): return []
+        async def br(self, root, args): return []
+
+    holder = SimpleNamespace(board=Board())
+
+    async def resolve(cwd, verdicts=None):
+        return await rag.RagService.resolve_root(holder, cwd, verdicts)
+
+    cwds = [str(root_a / f"w{i}") for i in range(40)] + \
+           [str(root_b / f"w{i}") for i in range(30)] + \
+           [str(bare / f"w{i}") for i in range(20)]
+    sessions = [SimpleNamespace(sdef=SimpleNamespace(name=f"s{i}", cwd=c, task="", issue=None,
+                                                     identity="", note=""), created_at="")
+                for i, c in enumerate(cwds)]
+    service = SimpleNamespace(manager=SimpleNamespace(list=lambda: list(sessions)), board=holder.board,
+                              known_roots=lambda: [], resolve_root=resolve, config=lambda: {})
+    obs = SimpleNamespace(load_session=lambda n: {"events": []},
+                          reports=SimpleNamespace(rows=lambda n: []))
+    corpus = search_anything.Corpus(service, obs)
+    seen = {}
+
+    async def run():
+        import unittest.mock as m
+        with m.patch.object(search_anything, "_build", lambda b, s, e=None, i=None: (
+                seen.__setitem__("roots", [x.root for x in s]) or ([], {}))):
+            await corpus.docs()
+
+    asyncio.run(run())
+    assert sorted(asked) == sorted({str(root_a), str(root_b), str(bare)}), asked
+    # The same answer asking every time would give: per session, its own root
+    # where that root has a board, else none.
+    assert seen["roots"] == [root_a] * 40 + [root_b] * 30 + [None] * 20
+
+
+def test_resolve_root_without_a_memo_asks_every_time(tmp_path):
+    """A single request (a rag sync or cancel route) passes no memo and gets a
+    fresh verdict: a board created a moment ago is seen."""
+    calls = []
+
+    class Board:
+        async def root_for(self, cwd): return tmp_path
+        async def has_board_async(self, root, doc=None):
+            calls.append(root)
+            return len(calls) > 1
+
+    holder = SimpleNamespace(board=Board())
+
+    async def run():
+        first = await rag.RagService.resolve_root(holder, str(tmp_path))
+        second = await rag.RagService.resolve_root(holder, str(tmp_path))
+        return first, second
+
+    assert asyncio.run(run()) == (None, tmp_path)
+    assert len(calls) == 2
+
+
+def _record(rid, text, at="1", kind="observer"):
+    return {"id": rid, "kind": kind, "text": text, "at": at}
+
+
+def test_record_documents_follow_the_change_log_and_match_a_full_read(monkeypatch):
+    """The archived records' documents are refreshed from the archive's change
+    log: a pass reads the payloads logged since its cursor, not all 103 MB of
+    them (claunch-lrt95.8). Whatever was written in between -- a new record, a
+    changed one, an unchanged upsert -- the result equals a fresh full read,
+    in the same order."""
+    search_records.remember_many([("s1", [_record("a", "one"), _record("b", "two", "2")]),
+                                  ("s2", [_record("c", "three", "3")])])
+    decoded = []
+    real = search_anything._event_documents
+
+    def spy(event):
+        decoded.append((event["session"], event["id"]))
+        return real(event)
+
+    monkeypatch.setattr(search_anything, "_event_documents", spy)
+    state = search_anything._RecordDocs()
+    assert state.refresh() == search_anything._RecordDocs().refresh()
+    decoded.clear()
+    search_records.remember_many([
+        ("s1", [_record("a", "one, edited"), _record("b", "two", "2")]),  # one changed, one same
+        ("s2", [_record("c", "three", "3")]),                              # unchanged
+        ("s3", [_record("d", "four", "0")]),                               # new, sorts first
+    ])
+    incremental = state.refresh()
+    assert sorted(decoded) == [("s1", "a"), ("s3", "d")]
+    assert incremental == search_anything._RecordDocs().refresh()
+    assert [d.id.split(":")[1:3] for d in incremental][0] == ["s3", "d"]
+    decoded.clear()
+    assert state.refresh() == incremental and decoded == []
+
+
+def test_a_reader_behind_another_readers_trim_reads_in_full():
+    """Each refresh trims the log up to its cursor. A second reader whose
+    cursor fell behind that trim cannot tell what it missed and reads in
+    full, so it still answers what a fresh read answers."""
+    search_records.remember_many([("s1", [_record("a", "one")])])
+    early, late = search_anything._RecordDocs(), search_anything._RecordDocs()
+    early.refresh()
+    late.refresh()
+    search_records.remember_many([("s1", [_record("a", "one, edited")])])
+    early.refresh()  # trims past late's cursor
+    search_records.remember_many([("s2", [_record("b", "two", "2")])])
+    assert late.refresh() == search_anything._RecordDocs().refresh()
+    assert any("edited" in d.chunks[0] for d in late.docs[("s1", "a")])
+
+
+def _issue(iid, text, at="1", comments=(), assignee=None):
+    return {"id": iid, "title": iid.upper(), "description": text, "updated_at": at,
+            "comment_count": len(comments), "assignee": assignee,
+            "comments": [{"id": cid, "text": ctext, "created_at": at} for cid, ctext in comments]}
+
+
+def _snap(name, root, issue):
+    return search_anything._Snap(name, root, issue, [], None, "", "", "", "", None)
+
+
+def test_issue_documents_are_reused_until_the_issue_or_its_owners_move(monkeypatch):
+    """An issue's and its comments' documents are built again only when the
+    issue's stamps, its comment ids, its board or its owners changed
+    (claunch-lrt95.8.1); after every kind of change the cached pass equals a
+    fresh build."""
+    built = []
+    real = search_anything._issue_documents
+    cache = search_anything._IssueDocs()
+
+    def check(boards, snaps):
+        """The cached pass's documents and the issues it built, checked
+        against a fresh build."""
+        built.clear()
+        monkeypatch.setattr(search_anything, "_issue_documents",
+                            lambda k, r, i, o: built.append(i["id"]) or real(k, r, i, o))
+        docs, _ = search_anything._build(boards, snaps, None, cache)
+        monkeypatch.setattr(search_anything, "_issue_documents", real)
+        fresh, _ = search_anything._build(boards, snaps, None, search_anything._IssueDocs())
+        assert docs == fresh
+        return docs, sorted(built)
+
+    root = "/w/board"
+    a, b = _issue("x-a", "alpha", comments=[("1", "first")]), _issue("x-b", "beta")
+    assert check([(root, [a, b])], [])[1] == ["x-a", "x-b"]
+    assert check([(root, [a, b])], [])[1] == [], "an unchanged pass builds nothing"
+    a2 = _issue("x-a", "alpha edited", at="2", comments=[("1", "first"), ("2", "second")])
+    assert check([(root, [a2, b])], [])[1] == ["x-a"]
+    docs, built_now = check([(root, [a2, b])], [_snap("s9", root, "x-b")])
+    assert built_now == ["x-b"], "a new owner rebuilds that issue alone"
+    assert [d.meta["sessions"] for d in docs if d.meta.get("issue") == "x-b"][0][0]["name"] == "s9"
+    assert check([(root.replace("board", "other"), [a2])], [])[1] == ["x-a"], "another board"
+    docs, _ = check([(root, [a2])], [])
+    assert {d.meta["issue"] for d in docs} == {"x-a"}
+    assert all(k[1] != "x-b" for k in cache._kept), "an issue that left takes its documents"

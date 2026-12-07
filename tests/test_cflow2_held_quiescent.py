@@ -169,16 +169,124 @@ def test_a_skipped_slot_gets_a_full_pass_after_the_recheck(tmp_path):
     clock = _clock(HeldManager(_held("s15", tmp_path), _neighbour(tmp_path)))
     ticks = _counting(clock)
     clock.scan(now=T0 + 1)
-    clock.scan(now=T0 + cflow2_clock.HELD_RECHECK)
+    (cwd, scope), = clock._quiet
+    after = cflow2_clock._recheck_after(cwd, scope)
+    assert cflow2_clock.HELD_RECHECK / 2 <= after <= cflow2_clock.HELD_RECHECK
+    clock.scan(now=T0 + after)
     assert ticks == ["s15"]
-    clock.scan(now=T0 + 1 + cflow2_clock.HELD_RECHECK)
+    clock.scan(now=T0 + 2 + after)
     assert ticks == ["s15", "s15"]
 
 
-def test_a_live_driver_is_ticked_on_every_pass(tmp_path):
+def test_the_recheck_interval_differs_between_slots():
+    """Slots noted quiet on one pass do not all come due on the same later
+    pass (claunch-lrt95.8.1)."""
+    afters = {cflow2_clock._recheck_after("/w", f"s{i}@main") for i in range(50)}
+    assert len(afters) > 40
+    assert all(cflow2_clock.HELD_RECHECK / 2 <= a <= cflow2_clock.HELD_RECHECK
+               for a in afters)
+
+
+def test_a_live_drivers_quiescent_slot_is_skipped_until_it_changes(tmp_path):
+    """A live driver's run at a task moves only through its files or the
+    clock's own timers (claunch-1jy63.6, claunch-lrt95.8)."""
     _start(tmp_path, TASK)
     clock = _clock(FakeManager(FakeSession("s15", str(tmp_path))))
     ticks = _counting(clock)
+    clock.scan(now=T0 + 1)
+    clock.scan(now=T0 + 11)
+    assert ticks == ["s15"]
+    st = RunStore(str(tmp_path), "s15")
+    with st.lock():
+        st.commit(dict(st.load_state(), marker=1), [])
+    clock.scan(now=T0 + 21)
+    assert ticks == ["s15", "s15"]
+
+
+def test_a_driver_that_is_held_after_a_live_skip_is_ticked_again(tmp_path):
+    _start(tmp_path, TASK)
+    driver = FakeSession("s15", str(tmp_path))
+    clock = _clock(HeldManager(driver, _neighbour(tmp_path)))
+    ticks = _counting(clock)
+    clock.scan(now=T0 + 1)
+    driver.exited, driver.held_at = True, "2026-12-07T00:00:00Z"
+    clock.scan(now=T0 + 11)
+    assert ticks == ["s15", "s15"]
+
+
+class _Idle(FakeSession):
+    def __init__(self, name, cwd):
+        super().__init__(name, cwd)
+        self.state = "idle"
+        self.notified = []
+
+    def status(self, threshold=None):
+        return self.state
+
+    def notify(self, *a, **k):
+        self.notified.append(a)
+        return True
+
+
+CHOOSE = """
+    nodes:
+      a: {prompt: A}
+    body:
+      seq:
+        - choose:
+            chooser: agent
+            options:
+              x: {then: a}
+              y: {then: []}
+"""
+
+
+def _drive(tmp_path, monkeypatch, skip, mcp):
+    """One clock over a fixed timeline -- a renudge interval, a driver busy
+    then idle, an MCP endpoint that goes quiet -- with the quiet skip on or
+    off. Returns each pass's notices and cards."""
+    monkeypatch.setattr(cflow2_clock, "MCP_LIVENESS_AFTER", 300.0)
+    cwd = tmp_path / ("on" if skip else "off")
+    cwd.mkdir()
+    _start(cwd, CHOOSE)
+    driver = _Idle("s15", str(cwd))
+    driver.state = "busy"
+    clock = _clock(FakeManager(driver), renudge_interval=600.0, mcp_idle=lambda n: mcp[0])
+    if not skip:
+        clock._still_quiet = lambda *a: False
+    ticks = _counting(clock)
+    seen = []
+    for t in range(0, 2400, 45):
+        if t >= 900:
+            driver.state = "idle"
+        if t >= 1500:
+            mcp[0] = 3600.0
+        notices = clock.scan(now=T0 + t)
+        seen.append((t, [(n[1], n[2].split("\n")[0]) for n in notices], len(driver.notified)))
+    return seen, ticks
+
+
+def test_a_skipping_clock_tells_what_a_ticking_clock_tells_on_the_same_pass(
+        tmp_path, monkeypatch):
+    """The skip must never move a notice by a pass: the renudge that waited
+    for a busy driver, and the MCP card once the endpoint went quiet, land on
+    the same pass with the skip as without it -- with fewer ticks."""
+    on, on_ticks = _drive(tmp_path, monkeypatch, True, [5.0])
+    off, off_ticks = _drive(tmp_path, monkeypatch, False, [5.0])
+    assert on == off
+    assert any(n for _, n, _ in on)             # a renudge went out
+    assert on[-1][2] == 1                       # and one MCP card
+    assert len(on_ticks) < len(off_ticks) / 2
+
+
+def test_a_live_slot_watching_a_lost_child_is_not_skipped(tmp_path):
+    _start(tmp_path, TASK)
+    clock = _clock(FakeManager(FakeSession("s15", str(tmp_path))))
+    ticks = _counting(clock)
+    st = RunStore(str(tmp_path), "s15")
+    st.receipts_dir.mkdir(parents=True, exist_ok=True)
+    import json, time
+    (st.receipts_dir / "d1.lost.json").write_text(json.dumps({"since": time.time()}))
     clock.scan(now=T0 + 1)
     clock.scan(now=T0 + 11)
     assert ticks == ["s15", "s15"]
@@ -208,9 +316,127 @@ def test_a_held_wait_still_fires_and_wakes_its_driver(tmp_path):
     clock = _clock(mgr)
     ticks = _counting(clock)
     assert clock.scan(now=T0 + 1) == [] and clock.scan(now=T0 + 11) == []
-    assert ticks == ["s15", "s15"]
+    assert ticks == ["s15"], "a timer wait is quiet until its deadline"
     notices = clock.scan(now=T0 + 31)
     assert [name for _, name, _ in notices] == ["s15"]
     for cwd, name, text in notices:
         clock._deliver(cwd, name, text)
     assert [name for name, _ in mgr.woken] == ["s15"]
+
+
+# -- dated quiet: timers, probes, timeout deadlines, calls (claunch-lrt95.8.1) --
+
+def _until(cwd, src):
+    _start(cwd, src)
+    return runtime.quiet_until(runtime.Run.load(RunStore(str(cwd), "s15"), T0 + 1))
+
+
+def test_a_timer_wait_is_quiet_until_its_deadline(tmp_path):
+    assert _until(tmp_path, "nodes:\n  a: {prompt: A}\n"
+                  "body:\n  seq:\n    - wait: {seconds: 30}\n    - a\n") == T0 + 30
+
+
+def test_a_timeout_block_bounds_a_quiet_task(tmp_path):
+    src = """
+        nodes:
+          a: {prompt: A}
+        body:
+          timeout: {seconds: 60, do: a}
+    """
+    assert _until(tmp_path, src) == T0 + 60
+    assert not runtime.quiescent(runtime.Run.load(RunStore(str(tmp_path), "s15"), T0 + 1))
+
+
+def test_a_probed_wait_not_yet_asked_is_not_quiet(tmp_path):
+    assert _until(tmp_path, "nodes:\n  a: {prompt: A}\n"
+                  "body:\n  seq:\n    - wait: {probe: check, poll: 10}\n    - a\n") is None
+
+
+TIMED = {
+    "timer": "nodes:\n  a: {prompt: A}\nbody:\n  seq:\n    - wait: {seconds: 300}\n    - a\n",
+    "probe": ("nodes:\n  a: {prompt: A}\nbody:\n  seq:\n"
+              "    - wait: {probe: check, poll: 120, seconds: 3000}\n    - a\n"),
+    "timeout": "nodes:\n  a: {prompt: A}\n  b: {prompt: B}\nbody:\n  timeout: {seconds: 400, do: a, else: b}\n",
+}
+
+
+def _drive_timed(tmp_path, src, skip):
+    cwd = tmp_path / ("on" if skip else "off")
+    cwd.mkdir()
+    _start(cwd, src)
+    holds = [False]
+    asked = []
+
+    def probe(p, c):
+        asked.append(p)
+        return (0, "ok") if holds[0] else (1, "not yet")
+
+    clock = _clock(FakeManager(FakeSession("s15", str(cwd))), probe_runner=probe)
+    if not skip:
+        clock._still_quiet = lambda *a: False
+    ticks = _counting(clock)
+    seen = []
+    for t in range(1, 900, 15):
+        holds[0] = t >= 500
+        notices = clock.scan(now=T0 + t)
+        state = RunStore(str(cwd), "s15").load_state()
+        active = sorted(i.get("node") for i in (state.get("inst") or {}).values()
+                        if i.get("await"))
+        seen.append((t, [n[2].split("\n")[0] for n in notices], active, len(asked)))
+    return seen, ticks
+
+
+@pytest.mark.parametrize("kind", sorted(TIMED))
+def test_a_skipping_clock_moves_a_dated_run_on_the_same_pass(tmp_path, kind):
+    """A timer, a probe's poll and a timeout's deadline fire on the same pass
+    with the skip as without it, with fewer ticks."""
+    on, on_ticks = _drive_timed(tmp_path, TIMED[kind], True)
+    off, off_ticks = _drive_timed(tmp_path, TIMED[kind], False)
+    assert on == off
+    assert on[0][2] != on[-1][2], "the run moved"
+    assert len(on_ticks) < len(off_ticks) / 2
+
+
+PROC = """
+cflow: 2
+name: probe
+kind: procedure
+params:
+  target: {type: str, required: true}
+returns:
+  ok: {}
+nodes:
+  look: {prompt: "look at ${params.target}"}
+body:
+  - look
+  - {return: ok, value: {}}
+"""
+
+
+def test_a_calling_parent_is_quiet_until_its_callee_changes(tmp_path):
+    v2 = tmp_path / ".claunch" / "workflows" / "v2"
+    v2.mkdir(parents=True)
+    (v2 / "probe.yaml").write_text(PROC, encoding="utf-8")
+    _start(tmp_path, """
+        nodes:
+          work: {prompt: W, calls: [probe]}
+        body: work
+    """)
+    runtime.call("probe", "work", {"target": "x"}, cwd=str(tmp_path), scope="s15", now=T0)
+    clock = _clock(FakeManager(FakeSession("s15", str(tmp_path))))
+    ticks = []
+    original = clock.tick_slot
+
+    def tick_slot(cwd, scope, now, notices, probe_now=False):
+        ticks.append("callee" if "~" in scope else "parent")
+        return original(cwd, scope, now, notices, probe_now=probe_now)
+
+    clock.tick_slot = tick_slot
+    clock.scan(now=T0 + 1)
+    clock.scan(now=T0 + 11)
+    assert ticks.count("parent") == 1
+    callee = RunStore(str(tmp_path), "s15~c1")
+    with callee.lock():
+        callee.commit(dict(callee.load_state(), marker=1), [])
+    clock.scan(now=T0 + 21)
+    assert ticks.count("parent") == 2, "a write to the callee gives the parent a full pass"
