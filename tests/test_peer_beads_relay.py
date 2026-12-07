@@ -1138,6 +1138,7 @@ def test_the_outbound_probe_tells_could_not_ask_from_refused():
     assert answer["reachable"] is False
     assert answer["reason"] == "no_link"
     assert answer["boards"] == []
+    assert answer["rows"] == []
 
     async def good(*a, **k):
         return {"relay": "beads", "boards": [
@@ -1151,6 +1152,11 @@ def test_the_outbound_probe_tells_could_not_ask_from_refused():
     assert answer["boards"] == ["one"]          # ready right now
     assert answer["served"] == ["one", "two"]    # has a route, ready or not
     assert answer["serves"] == {"one": True, "two": False}
+    # The host's rows, for the settings screen (claunch-tbsay.1).
+    assert answer["rows"] == [
+        {"board": "one", "ready": True, "reason": "", "detail": ""},
+        {"board": "two", "ready": False, "reason": "not_ready", "detail": ""},
+    ]
 
 
 # --------------------------------------------------------------------------- #

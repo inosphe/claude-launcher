@@ -451,3 +451,27 @@ assert.equal(inboxWrite.disabled, true,
 assert.equal(alphaRead.disabled, false,
   "the control board lost its box — this is the local-only rule, not the card");
 console.log("beadsconnection_check: local-only ok");
+
+/* ---- 6. the Check connection line reads the probe's rows --------------- */
+/* `/api/beads/connection/probe` answers `boards` as the host's rows
+   ({board, ready, reason, detail}). A list of names under that key made
+   every board read "does not serve" (claunch-tbsay.1); these three cases are
+   the three lines the row can draw for a host that answered. */
+const probeAnswer = {
+  machine: "wsl-host", reachable: true, reason: "", detail: "",
+  boards: [
+    { board: "alpha", ready: true, reason: "", detail: "" },
+    { board: "beta", ready: false, reason: "not_ready", detail: "" },
+  ],
+};
+const readyLine = ctx.beadsProbeLine(probeAnswer, "alpha");
+assert.equal(readyLine.text, "wsl-host serves 'alpha' — ready");
+assert.ok(!readyLine.cls.includes("error"), "a ready board drew an error line");
+const notReadyLine = ctx.beadsProbeLine(probeAnswer, "beta");
+assert.equal(notReadyLine.text,
+  "wsl-host has 'beta' but it is not ready: not_ready");
+assert.ok(notReadyLine.cls.includes("error"));
+const missingLine = ctx.beadsProbeLine(probeAnswer, "gamma");
+assert.equal(missingLine.text, "wsl-host does not serve 'gamma' right now");
+assert.ok(missingLine.cls.includes("error"));
+console.log("beadsconnection_check: probe line ok");

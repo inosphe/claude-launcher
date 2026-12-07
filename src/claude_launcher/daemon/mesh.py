@@ -10186,7 +10186,9 @@ class MeshManager:
         with no board, so nothing on the far side is written. Returns the
         shape the setter judges — ``reachable`` says whether an answer came
         back at all (only that may refuse a save), ``serves`` is the per-board
-        readiness map, and ``boards`` is the names that are ready.
+        readiness map, ``boards`` is the names that are ready, and ``rows``
+        is the host's own per-board answer (``{board, ready, reason,
+        detail}``) for the screen that draws it (claunch-tbsay.1).
 
         ``reachable: False`` carries a ``beads_relay.REASONS`` word so the
         caller can tell "no link" from "the call failed": the same vocabulary
@@ -10200,10 +10202,12 @@ class MeshManager:
             if self.peer_transport is None:
                 reason = "no_link"
             return {"reachable": False, "reason": reason, "boards": [],
-                    "serves": {}, "served": [], "detail": _beads_strip(text)}
+                    "rows": [], "serves": {}, "served": [],
+                    "detail": _beads_strip(text)}
         except Exception as exc:      # noqa: BLE001 -- "could not ask"
             return {"reachable": False, "reason": "unreachable", "boards": [],
-                    "serves": {}, "served": [], "detail": _beads_strip(str(exc))}
+                    "rows": [], "serves": {}, "served": [],
+                    "detail": _beads_strip(str(exc))}
         rows = answer.get("boards") if isinstance(answer, dict) else None
         serves: Optional[dict] = {}
         ready: List[str] = []
@@ -10213,6 +10217,9 @@ class MeshManager:
         #: ``boards`` (ready-only) would make a transient bd outage look like
         #: the wrong board name.
         served: List[str] = []
+        #: The host's rows as the settings screen reads them. Copied field by
+        #: field so a peer cannot put other keys into this daemon's answer.
+        out: List[dict] = []
         if isinstance(rows, list):
             for row in rows:
                 if not isinstance(row, dict):
@@ -10222,14 +10229,20 @@ class MeshManager:
                     continue
                 serves[board] = bool(row.get("ready"))
                 served.append(board)
+                out.append({
+                    "board": board,
+                    "ready": bool(row.get("ready")),
+                    "reason": str(row.get("reason") or ""),
+                    "detail": _beads_strip(str(row.get("detail") or "")),
+                })
                 if row.get("ready"):
                     ready.append(board)
         else:
             # An answer with no boards list is not an answer this can judge.
             return {"reachable": False, "reason": "unreachable", "boards": [],
-                    "serves": {}, "served": [],
+                    "rows": [], "serves": {}, "served": [],
                     "detail": "the peer's probe answer had no 'boards' list"}
-        return {"reachable": True, "reason": "", "boards": ready,
+        return {"reachable": True, "reason": "", "boards": ready, "rows": out,
                 "serves": serves, "served": served, "detail": ""}
 
     async def peer_beads_probe(

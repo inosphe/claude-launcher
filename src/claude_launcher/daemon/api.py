@@ -25887,12 +25887,19 @@ async def h_beads_connection_probe(request: web.Request) -> web.Response:
 
     Nothing here writes: the probe on the far side reads, and this route does
     not touch the settings.
+
+    ``boards`` here is the host's ROWS (``{board, ready, reason, detail}``),
+    which the screen's ``beadsProbeLine`` looks a board up in. The setter's
+    ready-name list (the probe's own ``boards``) is not sent: a list of names
+    under this key made every row read "does not serve" (claunch-tbsay.1).
     """
     body = await _json_body(request)
     machine = str(body.get("machine") or "").strip()
     if not machine:
         return json_error(400, "'machine' is required")
-    answer = await _beads_probe_machine(request, machine)
+    answer = dict(await _beads_probe_machine(request, machine))
+    rows = answer.pop("rows", None)
+    answer["boards"] = rows if isinstance(rows, list) else []
     return json_response({"machine": machine, **answer})
 
 
@@ -26354,11 +26361,11 @@ async def _beads_probe_machine(request: web.Request, machine: str) -> dict:
             return await probe(machine)
         except Exception as exc:      # noqa: BLE001 -- "could not ask"
             return {"reachable": False, "reason": "unreachable",
-                    "boards": [], "serves": {}, "detail": str(exc)}
+                    "boards": [], "rows": [], "serves": {}, "detail": str(exc)}
     # An older manager (or a test double) has no probe: report "could not ask"
     # rather than refusing a save on an answer nobody made.
     return {"reachable": False, "reason": "unreachable", "boards": [],
-            "serves": {}, "detail": "this daemon has no board probe"}
+            "rows": [], "serves": {}, "detail": "this daemon has no board probe"}
 
 
 
