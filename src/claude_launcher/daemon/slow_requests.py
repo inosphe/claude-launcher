@@ -29,10 +29,20 @@ each:
   (``served``/``joined``/``computed``), ``-`` when it carries none (an unshared
   route, or a delta/304 the route cut from a shared body).
 
+* a request whose handler set ``request["slow_note"]`` (``POST /mcp`` does,
+  :func:`~.mcp_endpoint.slow_note`, claunch-lrt95.12) has that text appended
+  to its line -- the JSON-RPC method, a ``tools/call``'s tool name (never its
+  arguments) and the calling claunch session -- so a slow ``/mcp`` request can
+  be attributed to a tool:
+
+    slow request: POST /mcp 200 15.061s started=... shared=- mcp=tools/call:wait[long] session=s7458
+
 Repeats: per route (aiohttp's canonical path, e.g. ``/api/sessions/{name}/meta``)
 the first slow request in a :data:`SUMMARY_WINDOW` writes its line at once;
 the rest of that window are only counted, and one summary line (count, max,
-total, the slowest path) is written when the window ends. A route that is slow
+total, the slowest path) is written when the window ends; when the repeats
+carry notes it adds ``by tool:`` with the :data:`SUMMARY_TOOLS` slowest tools'
+counts and maxima. A route that is slow
 on every poll therefore costs at most two lines a minute.
 
 Not measured, by construction:
@@ -53,7 +63,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Dict, Optional
 
 from aiohttp import web
@@ -78,6 +88,12 @@ LONG_POLL_ROUTES = frozenset({
     "/api/sessions/{name}/wait",  # waits for a session state (MCP wait)
     "/pool/lease",               # a pool worker's lease long-poll
 })
+
+#: Tools (note ``mcp=`` entries) a window summary lists, slowest first.
+SUMMARY_TOOLS = 3
+
+#: Distinct tools one window keeps counts for; a further one is folded into ``other``.
+MAX_TOOLS = 64
 
 #: Routes with open summary windows kept at most; the oldest is flushed first.
 MAX_ROUTES = 256
@@ -122,6 +138,8 @@ class _Window:
     total_s: float = 0.0
     max_path: str = ""
     scheduled: bool = False
+    #: tool key -> [count, max seconds], from the notes of the window's requests
+    tools: Dict[str, list] = field(default_factory=dict)
 
 
 class SlowRequests:
@@ -145,7 +163,7 @@ class SlowRequests:
     def observe(self, *, method: str, route: str, path: str, query: str, status: int,
                 started_wall: float, seconds: float,
                 work: Optional[executor_meter.RequestWork], metered: bool,
-                shared: str) -> None:
+                shared: str, note: str = "") -> None:
         """Write the line for one finished request if it was slow."""
         if not self.enabled or seconds < self.threshold:
             return
@@ -157,6 +175,7 @@ class SlowRequests:
             win.total_s += seconds
             if seconds > win.max_s:
                 win.max_s, win.max_path = seconds, path
+            self._count_tool(win, note, seconds)
             if not win.scheduled:
                 win.scheduled = self._schedule(key, win.started + self.window - now)
             return
@@ -168,11 +187,11 @@ class SlowRequests:
         self._log.warning("%s", self.line(
             method=method, path=path, query=query, status=status,
             started_wall=started_wall, seconds=seconds, work=work, metered=metered,
-            shared=shared))
+            shared=shared, note=note))
 
     def line(self, *, method: str, path: str, query: str, status: int, started_wall: float,
              seconds: float, work: Optional[executor_meter.RequestWork], metered: bool,
-             shared: str) -> str:
+             shared: str, note: str = "") -> str:
         target = f"{path}?{query}" if query else path
         if metered:
             run_s, queue_s, jobs = work.totals() if work is not None else (0.0, 0.0, 0)
@@ -182,9 +201,33 @@ class SlowRequests:
                 run_s, jobs, queue_s, max(0.0, seconds - pooled))
         else:
             thread, split = "unknown", "worker=unmetered"
-        return "slow request: %s %s %d %.3fs started=%s thread=%s %s shared=%s" % (
+        text = "slow request: %s %s %d %.3fs started=%s thread=%s %s shared=%s" % (
             method, target, status, seconds, _clock_text(started_wall), thread, split,
             shared or "-")
+        return f"{text} {note}" if note else text
+
+    # -- per-tool counts of a window (claunch-lrt95.12) --------------------
+    @staticmethod
+    def _tool_key(note: str) -> str:
+        """The ``mcp=`` entry of a note without its session: the window's per-tool key."""
+        return next((w for w in note.split() if w.startswith("mcp=")), "")[4:]
+
+    def _count_tool(self, win: _Window, note: str, seconds: float) -> None:
+        tool = self._tool_key(note)
+        if not tool:
+            return
+        if tool not in win.tools and len(win.tools) >= MAX_TOOLS:
+            tool = "other"
+        entry = win.tools.setdefault(tool, [0, 0.0])
+        entry[0] += 1
+        entry[1] = max(entry[1], seconds)
+
+    @staticmethod
+    def _by_tool(win: _Window) -> str:
+        if not win.tools:
+            return ""
+        top = sorted(win.tools.items(), key=lambda kv: kv[1][1], reverse=True)[:SUMMARY_TOOLS]
+        return " by tool: " + ", ".join("%s x%d max %.3fs" % (name, n, m) for name, (n, m) in top)
 
     # -- summaries --------------------------------------------------------
     def _schedule(self, key: str, delay: float) -> bool:
@@ -202,7 +245,8 @@ class SlowRequests:
             return
         self._log.warning(
             "slow requests: %s %d more in %.0fs after the line above, max %.3fs (%s), "
-            "total %.3fs", key, win.count, self.window, win.max_s, win.max_path, win.total_s)
+            "total %.3fs%s", key, win.count, self.window, win.max_s, win.max_path, win.total_s,
+            self._by_tool(win))
 
     def flush_all(self) -> None:
         for key in list(self._windows):
@@ -244,7 +288,8 @@ def build_middleware():
                         method=request.method, route=route, path=request.path,
                         query=query_keys(request), status=status,
                         started_wall=started_wall, seconds=seconds, work=work,
-                        metered=bool(executor_meter.meters()), shared=shared)
+                        metered=bool(executor_meter.meters()), shared=shared,
+                        note=str(request.get("slow_note") or ""))
             except Exception:  # noqa: BLE001 -- diagnosis must not fail a request
                 LOG.debug("could not log a slow request", exc_info=True)
 

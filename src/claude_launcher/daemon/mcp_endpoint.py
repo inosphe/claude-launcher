@@ -157,6 +157,53 @@ LONG_TOOLS = frozenset({"wait", "await_connect", "timer", "await_daemon_restart"
 LONG_POOL_SIZE = 64
 #: Long waits of one session that run at once; a further one waits for a slot.
 PER_SESSION_LONG = 2
+#: Longest tool name, claunch session and whole note a slow-request line carries
+#: from one ``/mcp`` request (claunch-lrt95.12); a longer value is cut.
+NOTE_NAME_MAX = 64
+NOTE_MAX = 256
+#: Messages of one batch the note names; the rest are counted (``+n``).
+NOTE_MESSAGES_MAX = 8
+
+
+def slow_note(headers: Mapping[str, str], body) -> str:
+    """What the slow-request line says about one ``POST /mcp`` (claunch-lrt95.12).
+
+    ``mcp=<method>[:<tool>][[long]]`` for every message of the body (a batch is
+    ``batch(n)[...]`` with at most :data:`NOTE_MESSAGES_MAX` named, then ``+n``) and
+    ``session=<the X-Claunch-Session header>``. Only the method and a
+    ``tools/call``'s ``params.name`` are read: never ``arguments``. The session
+    is the header as sent, read before the token is checked, so it names who
+    claimed the call. ``[long]`` marks a tool in :data:`LONG_TOOLS`, whose slow
+    request is a wait the client asked for. Every value is cut to
+    :data:`NOTE_NAME_MAX` characters and the whole note to :data:`NOTE_MAX`.
+    """
+    def cut(value, limit=NOTE_NAME_MAX) -> str:
+        text = "".join(str(value).split())
+        return text if len(text) <= limit else text[:limit - 1] + "~"
+
+    messages = body if isinstance(body, list) else [body]
+    parts = []
+    for msg in messages[:NOTE_MESSAGES_MAX]:
+        if not isinstance(msg, Mapping):
+            parts.append("?")
+            continue
+        method = cut(msg.get("method") or "?")
+        if msg.get("method") == "tools/call":
+            params = msg.get("params")
+            name = params.get("name") if isinstance(params, Mapping) else None
+            tool = cut(name or "?")
+            method += ":" + tool + ("[long]" if str(name) in LONG_TOOLS else "")
+        parts.append(method)
+    if len(messages) > NOTE_MESSAGES_MAX:
+        parts.append("+%d" % (len(messages) - NOTE_MESSAGES_MAX))
+    listed = ",".join(parts)
+    if isinstance(body, list):
+        listed = "batch(%d)[%s]" % (len(messages), listed)
+    session = cut(headers.get(SESSION_HEADER) or "-")
+    note = "mcp=%s session=%s" % (listed, session)
+    return note if len(note) <= NOTE_MAX else note[:NOTE_MAX - 1] + "~"
+
+
 #: The 403 a ``/mcp`` request without a valid session and token gets.
 HTTP_REFUSAL = ("claunch가 띄운 세션에서만 연결된다(CLAUNCH_SESSION·CLAUNCH_MCP_TOKEN 필요): "
                 "the request must carry X-Claunch-Session and Authorization: Bearer "
@@ -751,6 +798,7 @@ def install(app, endpoint: Optional[Endpoint] = None, *,
     async def mcp_post(request):
         try:
             body = await _body(request)
+            request["slow_note"] = slow_note(request.headers, body)
             status, answer, extra = await endpoint.http_post(request.headers, body)
         except EndpointError as exc:
             return _error(exc)
