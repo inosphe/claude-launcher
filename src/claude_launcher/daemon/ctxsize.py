@@ -57,7 +57,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .. import harnesses as harness_registry
 from .. import auto_compact as auto_compact_mod
-from .. import lineage, providers
+from .. import lineage, providers, transcripts
 from .. import profile as profile_mod
 from . import codex_sessions
 from .briefing import locate_transcript
@@ -171,6 +171,7 @@ def forget() -> None:
     _windows.clear()
     _declared.clear()
     codex_sessions.forget()
+    transcripts.forget()
 
 
 def _int(value) -> int:
@@ -834,7 +835,12 @@ def transcript_of(sdef) -> Optional[Path]:
         if path is None and now - when < MISS_TTL:
             return None
     if harness == CLAUDE_HARNESS:
-        path = locate_transcript(sdef)
+        # Every live session is asked for at each persist, on the event loop
+        # (reconcile_models). The id search answers from one revalidation of
+        # the profile's project dirs per MISS_TTL -- the staleness a miss
+        # already has here -- instead of a listing per session
+        # (claunch-lrt95.18: 2.79 s for one quick-fork's persist).
+        path = locate_transcript(sdef, max_age=MISS_TTL)
     else:
         try:
             prof = profile_mod.require_selector(profile)

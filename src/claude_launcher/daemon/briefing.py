@@ -613,7 +613,9 @@ def _config_dir(sdef) -> Optional[Path]:
     return Path(env) if env else Path.home() / ".claude"
 
 
-def locate_transcript(sdef, *, deep: bool = True) -> Optional[Path]:
+def locate_transcript(
+    sdef, *, deep: bool = True, max_age: float = 0.0
+) -> Optional[Path]:
     """The session's transcript file, or ``None`` (no conversation, no file).
 
     ``deep`` is the search that runs when the direct address misses: claude's
@@ -635,6 +637,10 @@ def locate_transcript(sdef, *, deep: bool = True) -> Optional[Path]:
     resume. Spelling it twice is how the two drifted, with the copy here
     answering "there is a transcript" where the canonical one answered "there
     is not" (claunch-fork-family-recheck-amnqg.1).
+
+    ``max_age`` lets claude's id search answer from an index that old
+    (:func:`claude_launcher.transcripts.find`), for a caller resolving the
+    fleet that would otherwise pay that search once per session.
     """
     cid = getattr(sdef, "conversation_id", None)
     if not cid:
@@ -658,8 +664,8 @@ def locate_transcript(sdef, *, deep: bool = True) -> Optional[Path]:
     if cdir is None:
         return None
     if sdef.cwd:
-        return transcripts.locate(cdir, cid, sdef.cwd, deep=deep)
-    return transcripts.find(cdir, cid) if deep else None
+        return transcripts.locate(cdir, cid, sdef.cwd, deep=deep, max_age=max_age)
+    return transcripts.find(cdir, cid, max_age=max_age) if deep else None
 
 
 def _clip(text: str, limit: int) -> str:

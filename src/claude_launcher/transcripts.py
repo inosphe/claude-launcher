@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import os
 import re
+import threading
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Dict, NamedTuple, Optional, Tuple
 
 from . import atomic
 
@@ -41,7 +43,9 @@ def project_dir(config_dir: Path, cwd: str) -> Path:
     return Path(config_dir) / "projects" / project_slug(cwd)
 
 
-def find(config_dir: Path, conversation_id: str) -> Optional[Path]:
+def find(
+    config_dir: Path, conversation_id: str, *, max_age: float = 0.0
+) -> Optional[Path]:
     """The transcript of ``conversation_id``, wherever it is filed.
 
     A fallback for when the expected slug and claude's disagree (a path
@@ -54,11 +58,24 @@ def find(config_dir: Path, conversation_id: str) -> Optional[Path]:
     or a write that failed; ``--resume`` of it fails the same way ``--resume``
     of a missing file does. Callers ask this to find out whether there is
     something to reopen, and "a name with nothing behind it" is not.
+
+    ``max_age`` > 0 answers from :func:`_index`, revalidated at most that
+    many seconds ago, for a caller that resolves many sessions at once and
+    already holds a miss that long. Scanning per session was the cost there:
+    587 project dirs, 6.4 ms a lookup, and one persist on the event loop asked
+    it for every live session without a transcript -- a 2.79 s stall
+    (claunch-lrt95.18). The answer is the scan's, picked by the same rule.
     """
     root = Path(config_dir) / "projects"
+    name = f"{conversation_id}.jsonl"
+    if max_age > 0:
+        for dirname in _index(root, max_age).get(name, ()):
+            candidate = root / dirname / name
+            if _has_content(candidate):
+                return candidate
+        return None
     if not root.is_dir():
         return None
-    name = f"{conversation_id}.jsonl"
     try:
         for child in root.iterdir():
             candidate = child / name
@@ -67,6 +84,107 @@ def find(config_dir: Path, conversation_id: str) -> Optional[Path]:
     except OSError:
         return None
     return None
+
+
+#: A directory whose mtime is this close to the moment it was listed is
+#: listed again next time: an entry made later within the same mtime tick
+#: would leave the mtime as it was (the "racy" case git's index has too).
+_RACY_SECONDS = 2.0
+
+
+class _Listing(NamedTuple):
+    #: ``st_mtime_ns`` taken *before* the listing, or ``None`` to list again.
+    mtime: Optional[int]
+    #: In the order the directory listing yielded them.
+    names: Tuple[str, ...]
+
+
+class _Index(NamedTuple):
+    checked: float
+    #: The project dirs, in the order :func:`find`'s scan walks them (the
+    #: root's own listing), so both pick the same file when one name is
+    #: filed twice.
+    root: _Listing
+    dirs: Dict[str, _Listing]
+    #: file name -> the project dirs holding it, in the root's order.
+    by_name: Dict[str, Tuple[str, ...]]
+
+
+#: str(projects root) -> its index. One per config dir: two profiles never
+#: answer from each other's reading.
+_indexes: Dict[str, _Index] = {}
+_index_lock = threading.Lock()
+
+
+def _list(path: str, old: Optional[_Listing], dirs_only: bool) -> Optional[_Listing]:
+    """``path``'s entry names, re-read only when its mtime moved; ``None``
+    when it is not a readable directory."""
+    try:
+        mtime = os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+    if old is not None and old.mtime is not None and old.mtime == mtime:
+        return old
+    try:
+        with os.scandir(path) as entries:
+            names = tuple(
+                e.name for e in entries
+                if not dirs_only or e.is_dir()
+            )
+    except OSError:
+        return None
+    if time.time_ns() - mtime < _RACY_SECONDS * 1e9:
+        mtime = None
+    return _Listing(mtime, names)
+
+
+def _index(root: Path, max_age: float) -> Dict[str, Tuple[str, ...]]:
+    """Every file name under ``root``'s project dirs, one level deep as
+    :func:`find` looks, revalidated at most ``max_age`` seconds ago.
+
+    Revalidating stats the root and each project dir and lists only those
+    whose mtime moved (an entry made or removed directly inside), so a pass
+    costs one stat per project dir instead of one per session. Built under a
+    lock and replaced whole, so a reader never sees half of a refresh.
+    """
+    key = str(root)
+    with _index_lock:
+        old = _indexes.get(key)
+        now = time.monotonic()
+        if old is not None and now - old.checked < max_age:
+            return old.by_name
+        root_listing = _list(key, old.root if old else None, dirs_only=True)
+        if root_listing is None:
+            _indexes.pop(key, None)
+            return {}
+        order = root_listing.names
+        dirs: Dict[str, _Listing] = {}
+        changed = old is None or order != old.root.names
+        for dirname in order:
+            before = old.dirs.get(dirname) if old else None
+            listing = _list(os.path.join(key, dirname), before, dirs_only=False)
+            if listing is None:
+                changed = True
+                continue
+            changed = changed or listing is not before
+            dirs[dirname] = listing
+        if changed:
+            by_name: Dict[str, Tuple[str, ...]] = {}
+            for dirname in order:
+                listing = dirs.get(dirname)
+                for name in listing.names if listing else ():
+                    by_name[name] = by_name.get(name, ()) + (dirname,)
+        else:
+            by_name = old.by_name
+        _indexes[key] = _Index(now, root_listing, dirs, by_name)
+        return by_name
+
+
+def forget() -> None:
+    """Drop the project-dir indexes. For tests, and for a caller that moved
+    a transcript and needs the next indexed lookup to see it at once."""
+    with _index_lock:
+        _indexes.clear()
 
 
 def _has_content(path: Path) -> bool:
@@ -88,7 +206,8 @@ def _has_content(path: Path) -> bool:
 
 
 def locate(
-    config_dir: Path, conversation_id: str, cwd: str, *, deep: bool = True
+    config_dir: Path, conversation_id: str, cwd: str, *, deep: bool = True,
+    max_age: float = 0.0,
 ) -> Optional[Path]:
     """Where ``conversation_id``'s transcript is, or ``None``.
 
@@ -102,6 +221,8 @@ def locate(
     scan reads every project directory, which one lookup pays gladly and a
     fleet-wide sweep cannot. With it off, a conversation filed under an
     unexpected slug reads as absent to that caller.
+    ``max_age`` is passed to :func:`find`: a fleet-wide caller that can take
+    an answer that old gets the id search from the project-dir index.
 
     This is the one place the question "is that conversation on disk" is
     answered for claude. :func:`exists` is this with the path thrown away,
@@ -112,7 +233,7 @@ def locate(
     direct = project_dir(config_dir, cwd) / f"{conversation_id}.jsonl"
     if _has_content(direct):
         return direct
-    return find(config_dir, conversation_id) if deep else None
+    return find(config_dir, conversation_id, max_age=max_age) if deep else None
 
 
 def exists(config_dir: Path, conversation_id: str, cwd: str) -> bool:
