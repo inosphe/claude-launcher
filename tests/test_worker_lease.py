@@ -287,3 +287,16 @@ def test_a_checkout_with_no_setup_at_all_is_refused(tmp_path):
                            job={"command": ["{python}", "probe.py", "0"]})
     assert result["outcome"] == "error"
     assert "no setup for this checkout" in result["output_tail"]
+
+
+def test_a_command_job_in_a_checkout_without_an_environment_uses_the_workers_python(tmp_path):
+    """gds6 is an npm project: no .venv, and its runner is a stdlib script."""
+    files = {**PROBE, "package-lock.json": "{}"}
+
+    def npm_workspace(repo):
+        return {"path": str(repo), "setup": [sys.executable, "-c", "pass"]}
+
+    result, _ = _run_lease(tmp_path, files, ws_of=npm_workspace,
+                           job={"command": ["{python}", "probe.py", "0"]})
+    assert (result["outcome"], result["exit_code"]) == ("passed", 0)
+    assert "ARGS ['0']" in result["output_tail"]

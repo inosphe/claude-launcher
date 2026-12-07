@@ -45,6 +45,7 @@ import os
 import platform as platform_mod
 import re
 import shutil
+import sys
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -565,6 +566,11 @@ class LeaseRun:
         python: Optional[Path] = None
         if command_job is None or PYTHON_TOKEN in command_job:
             python = Path(ws["python"]) if ws.get("python") else self.python_of(checkout)
+            if command_job is not None and not ws.get("python") and not python.exists():
+                # A checkout that is not a uv project has no environment of
+                # its own (gds6 is an npm project whose runner is a stdlib
+                # script): the worker's own interpreter runs it.
+                python = Path(sys.executable)
             if not python.exists():
                 raise Refuse(f"no Python interpreter at {python}")
         # Setup ran code in the checkout and could have moved a link.
