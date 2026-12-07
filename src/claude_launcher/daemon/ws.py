@@ -695,15 +695,17 @@ async def _shell_ws(
     # a Bearer header (CLI/scripts) or the session cookie (the SPA).
     shared = bool(name)
 
+    # First viewer of this daemon incarnation brings the shell up; afterwards
+    # it lives on its own until it exits (see ShellPty.start_once). The
+    # spawn runs off the loop (claunch-lrt95.17), and before the upgrade, so
+    # a viewer that leaves while it runs leaves no socket or record behind.
+    await shell.start_once()
+
     ws = web.WebSocketResponse(heartbeat=HEARTBEAT)
     await ws.prepare(request)
     request.app["websockets"].add(ws)
     conns = conn_mod.install(request.app)
     record = conns.opened("cli", name or "(cli shell)", request, ws=ws)
-
-    # First viewer of this daemon incarnation brings the shell up; afterwards
-    # it lives on its own until it exits (see ShellPty.start_once).
-    shell.start_once()
     queue, replay = shell.attach()
 
     async def prologue() -> None:
@@ -839,15 +841,15 @@ async def _cli_control(
         except (KeyError, ValueError, TypeError):
             pass
     elif kind == "restart":
-        if not shell.exited:
+        # Decided under the shell's start lock: a frame that raced another
+        # finds the child the first one started alive, and is refused.
+        if await shell.restart(only_if_exited=True) is None:
             await ws.send_str(
                 json.dumps(
                     {"type": "restart", "ok": False, "reason": "live",
                      "pid": shell.pid}
                 )
             )
-            return
-        shell.restart()
 
 
 async def _pump_from_client(

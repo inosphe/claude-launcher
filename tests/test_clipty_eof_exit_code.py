@@ -131,7 +131,7 @@ def test_a_restart_during_the_wait_leaves_the_new_child_alone():
         shell._on_eof(old)
         # restart() replaces the child while the old one's code is pending:
         # it retires the old child, then spawns the successor.
-        shell._retire_child()
+        shell._retire_child(*shell._detach_child())
         new = FakePty(code=7, unknown_reads=0)
         shell._pty = new
         shell.exited = False

@@ -55,7 +55,7 @@ def test_shutdown_ends_an_interactive_shell_and_its_running_command(tmp_path):
         shell = clipty.ShellPty(
             argv=["bash", "--norc", "--noprofile", "-i"], cwd=str(tmp_path)
         )
-        assert shell.restart()
+        assert await shell.restart()
         sid = os.getsid(shell.pid)
         shell._pty.write(b"sleep 300\n")  # noqa: SLF001 -- the user's keystrokes
         assert await _until(lambda: len(_session_pids(sid)) >= 2), (

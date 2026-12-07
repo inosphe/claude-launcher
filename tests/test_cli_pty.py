@@ -119,7 +119,7 @@ def test_cli_shell_does_not_inherit_the_daemons_no_colour_answers(
 
     async def run():
         shell = clipty.ShellPty(argv=REPL, cwd=str(tmp_path))
-        assert shell.restart()
+        assert await shell.restart()
 
     asyncio.run(run())
 
@@ -159,7 +159,7 @@ def test_the_cli_shell_is_marked_so_a_restart_can_leave_it(
 
     async def run():
         shell = clipty.ShellPty(argv=REPL, cwd=str(tmp_path))
-        assert shell.restart()
+        assert await shell.restart()
 
     asyncio.run(run())
 
@@ -200,7 +200,7 @@ def test_the_cli_shell_does_not_inherit_the_daemons_interpreter_settings(
 
     async def run():
         shell = clipty.ShellPty(argv=REPL, cwd=str(tmp_path))
-        assert shell.restart()
+        assert await shell.restart()
 
     asyncio.run(run())
 
@@ -247,7 +247,7 @@ def test_session_shell_applies_the_templates_common_env(home, monkeypatch, tmp_p
 
     async def run():
         shell = clipty.SessionShell(argv=REPL, cwd=str(tmp_path))
-        assert shell.restart()
+        assert await shell.restart()
 
     asyncio.run(run())
 
@@ -268,7 +268,7 @@ def test_the_cli_tab_shell_layers_nothing_over_the_daemons_env(
 
     async def run():
         shell = clipty.ShellPty(argv=REPL, cwd=str(tmp_path))
-        assert shell.restart()
+        assert await shell.restart()
 
     asyncio.run(run())
 
@@ -294,7 +294,7 @@ def test_session_shell_env_lets_git_commit(home, monkeypatch, tmp_path):
 
     async def run():
         shell = clipty.SessionShell(argv=REPL, cwd=str(tmp_path))
-        assert shell.restart()
+        assert await shell.restart()
 
     asyncio.run(run())
 
@@ -590,7 +590,7 @@ def test_cli_exit_then_restart(home, tmp_path):
             # A viewer attaching to the dead shell is told it is dead:
             # start_once only ever starts a shell that never existed, so an
             # exited shell stays exited until a viewer asks for restart.
-            assert shell.start_once() is False
+            assert await shell.start_once() is False
             ws2 = await client.ws_connect("/api/cli/ws", headers=BEARER)
             init2 = await _next_json(ws2)
             assert init2["type"] == "init" and init2["exited"] is True
@@ -598,7 +598,7 @@ def test_cli_exit_then_restart(home, tmp_path):
             await ws2.close()
             # (a brand-new daemon incarnation would start one fresh)
             shell2 = ShellPty(argv=REPL, cwd=str(tmp_path))
-            assert shell2.start_once() is True
+            assert await shell2.start_once() is True
             assert not shell2.exited
             await shell2.shutdown()
 

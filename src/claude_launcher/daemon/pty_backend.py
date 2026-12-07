@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import codecs
 from collections import OrderedDict
+import functools
 import os
+import shutil
 import subprocess
 import sys
 from typing import Dict, Optional, Sequence
@@ -335,6 +337,34 @@ class _WinPty(PtyHandle):
             self._job.close()
 
 
+@functools.cache
+def _setsid_ctty() -> Optional[str]:
+    """``setsid`` if it can take a controlling terminal (``-c``), else None.
+
+    Asked of the binary once, on a PTY of its own: a ``setsid`` without
+    ``-c`` (or without the TIOCSCTTY it makes) fails the probe, and the
+    spawn keeps its ``preexec_fn``.
+    """
+    import pty
+
+    path = shutil.which("setsid")
+    if path is None:
+        return None
+    master, slave = pty.openpty()
+    try:
+        done = subprocess.run(
+            [path, "-c", "true"],
+            stdin=slave, stdout=slave, stderr=slave,
+            close_fds=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        os.close(slave)
+        os.close(master)
+    return path if done.returncode == 0 else None
+
+
 class _UnixPty(PtyHandle):
     """A ``pty.openpty`` pair with the child re-parented onto it as its
     controlling terminal (so ``C-c`` and friends work through the line
@@ -353,16 +383,31 @@ class _UnixPty(PtyHandle):
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
+        # The child must lead a new session with the PTY as its controlling
+        # terminal. Doing that in ``preexec_fn`` costs CPython its vfork path:
+        # the plain fork copies the parent's page tables, 380 ms at 8 GB RSS
+        # and 2.77 s on the live daemon (claunch-lrt95.17), against 0.3 ms
+        # without it. ``setsid -c`` does the same two calls in the child after
+        # the exec; without it the hook stays.
+        setsid = _setsid_ctty()
+        if setsid is not None:
+            if shutil.which(argv[0], path=env.get("PATH", os.defpath)) is None:
+                os.close(self._master)
+                os.close(slave)
+                raise PtyError(f"could not spawn {argv[0]!r}: not found")
+            cmd, hook = [setsid, "-c", *argv], None
+        else:
+            cmd, hook = list(argv), _become_session_leader
         try:
             self._proc = subprocess.Popen(
-                list(argv),
+                cmd,
                 stdin=slave,
                 stdout=slave,
                 stderr=slave,
                 env=env,
                 cwd=cwd,
                 close_fds=True,
-                preexec_fn=_become_session_leader,
+                preexec_fn=hook,
             )
         except OSError as exc:
             os.close(self._master)

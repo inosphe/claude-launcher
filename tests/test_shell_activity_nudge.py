@@ -168,7 +168,7 @@ def test_the_shell_reports_input_and_output_but_not_its_start_up(tmp_path):
         shell = clipty.SessionShell(argv=REPL, cwd=str(tmp_path))
         seen = []
         shell.on_activity = seen.append
-        shell.start_once()
+        await shell.start_once()
         await _until(lambda: ">>>" in shell.read_output(0)["text"])
         assert seen == []  # the prompt is start-up, not activity
         await shell.write_bytes(b"print('ab' + 'cd')\r")
@@ -187,7 +187,7 @@ def test_the_registry_queues_a_block_at_the_sessions_terminal(tmp_path):
             manager, factory=lambda name: clipty.SessionShell(argv=REPL, cwd=str(tmp_path))
         )
         shell = registry.get_or_create("s1")
-        shell.start_once()
+        await shell.start_once()
         await _until(lambda: shell.total > 0)
         await shell.write_bytes(b"1+1\r")
         await _until(lambda: manager.queued)
@@ -206,7 +206,7 @@ def test_the_registry_queues_a_block_at_the_sessions_terminal(tmp_path):
 def test_output_the_session_already_read_sends_nothing(tmp_path):
     async def go():
         shell = clipty.SessionShell(argv=REPL, cwd=str(tmp_path))
-        shell.start_once()
+        await shell.start_once()
         await _until(lambda: shell.total > 0)
         shell.read_from_last()
         assert shell.activity_nudge_text({"input": 0, "output": 2}) == ""
