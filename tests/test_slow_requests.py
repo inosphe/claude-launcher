@@ -10,6 +10,10 @@ S5 the pool share is counted per request when the pools are metered, and the
 S6 WebSockets/streams and the long-poll routes are not measured; the long-poll
    list is pinned and names only routes the daemon has
 S7 a shared-reads prebuild calls the handler without the middleware
+S9 a slow POST /mcp line names the JSON-RPC method, the tool and the session
+   (claunch-lrt95.12): never the arguments; a batch names every message; a
+   wait tool is marked [long]; long values are cut; a window summary lists
+   the slowest tools; [long] comes from the one LONG_TOOLS list
 S8 GET/PUT /api/slow-request-setting saves daemon.slow_request_log_s and
    applies it to the running middleware; 0 turns the log off; bad input is 400
 """
@@ -17,6 +21,7 @@ S8 GET/PUT /api/slow-request-setting saves daemon.slow_request_log_s and
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 import types
@@ -24,8 +29,9 @@ import types
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from claude_launcher import store
-from claude_launcher.daemon import executor_meter, pools, shared_reads, slow_requests
+from claude_launcher import mcp_forward, mcp_rpc, store
+from claude_launcher import request_context as rc
+from claude_launcher.daemon import executor_meter, mcp_endpoint, pools, shared_reads, slow_requests
 from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.manager import SessionManager
 from claude_launcher.daemon.mesh import MeshManager
@@ -364,3 +370,156 @@ def test_build_app_reads_the_saved_threshold(home):
         assert app["slow_requests"].threshold == 2.5
 
     _with_client(body)
+
+
+# ---------------------------------------------------------------- S9: /mcp (claunch-lrt95.12)
+
+MCP_KEY = "slow-note-key"
+
+
+class _McpErrors(Exception):
+    pass
+
+
+def _mcp_tool(name, args):
+    time.sleep(0.12)
+    return {"ok": name}
+
+
+def _mcp_server():
+    names = ("whoami", "wait", "flow_report")
+    return mcp_rpc.Server(
+        name="test", tools=tuple({"name": n, "description": "", "inputSchema": {"type": "object"}}
+                                 for n in names),
+        dispatch=_mcp_tool, errors=(_McpErrors,), instructions="static")
+
+
+def _mcp_headers(session="s-a", mcp_id=None):
+    h = {mcp_endpoint.SESSION_HEADER: session,
+         "Authorization": f"Bearer {mcp_forward.session_token(MCP_KEY, session)}"}
+    if mcp_id:
+        h[mcp_endpoint.MCP_SESSION_HEADER] = mcp_id
+    return h
+
+
+def _mcp_client(body, *, threshold=0.05, window=60.0):
+    async def run():
+        rc.set_mode(rc.DAEMON)
+        try:
+            app = web.Application(middlewares=[slow_requests.build_middleware()])
+            app["token"] = MCP_KEY
+            app["slow_requests"] = slow_requests.SlowRequests(threshold, window=window)
+            endpoint = mcp_endpoint.Endpoint(
+                MCP_KEY, server=_mcp_server, workers=4,
+                session_source=lambda s: ({"CLAUNCH_SESSION": s}, "/w"))
+            mcp_endpoint.install(app, endpoint)
+            async with TestClient(TestServer(app)) as client:
+                resp = await client.post(
+                    "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                  "params": {"protocolVersion": "2025-06-18"}},
+                    headers=_mcp_headers())
+                mcp_id = resp.headers[mcp_endpoint.MCP_SESSION_HEADER]
+                await body(client, mcp_id, app)
+        finally:
+            rc.set_mode(rc.PROCESS)
+
+    asyncio.run(run())
+
+
+def _tool_call(name, msg_id=2, arguments=None):
+    return {"jsonrpc": "2.0", "id": msg_id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments or {}}}
+
+
+def _mcp_lines(caplog):
+    return [l for l in _lines(caplog) if " /mcp " in l]
+
+
+def test_a_slow_mcp_tool_call_names_the_tool_and_session_not_the_arguments(caplog):
+    async def body(client, mcp_id, app):
+        resp = await client.post(
+            "/mcp", json=_tool_call("whoami", arguments={"secret": "argument-value"}),
+            headers=_mcp_headers(mcp_id=mcp_id))
+        assert resp.status == 200
+        (line,) = _mcp_lines(caplog)
+        assert line.startswith("slow request: POST /mcp 200 ")
+        assert line.endswith(" mcp=tools/call:whoami session=s-a")
+        for leaked in ("argument-value", "secret", MCP_KEY):
+            assert leaked not in line
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        _mcp_client(body)
+
+
+def test_a_slow_mcp_wait_tool_is_marked_long_and_other_methods_are_named(caplog):
+    async def body(client, mcp_id, app):
+        await client.post("/mcp", json=_tool_call("wait"), headers=_mcp_headers(mcp_id=mcp_id))
+        (line,) = _mcp_lines(caplog)
+        assert line.endswith(" mcp=tools/call:wait[long] session=s-a")
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        _mcp_client(body)
+
+
+def test_a_batch_names_every_message_and_the_rest_are_counted(caplog):
+    async def body(client, mcp_id, app):
+        batch = [_tool_call("whoami", i) for i in range(1, 11)] + [
+            {"jsonrpc": "2.0", "id": 99, "method": "tools/list"}]
+        await client.post("/mcp", json=batch, headers=_mcp_headers(mcp_id=mcp_id))
+        (line,) = _mcp_lines(caplog)
+        assert " mcp=batch(11)[" + ",".join(["tools/call:whoami"] * 8) + ",+3] session=s-a" in line
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        _mcp_client(body)
+
+
+def test_slow_note_reads_only_method_and_tool_name_and_cuts_long_values():
+    long_name = "t" * 500
+    note = mcp_endpoint.slow_note(
+        {mcp_endpoint.SESSION_HEADER: "s" * 500},
+        {"method": "tools/call", "params": {"name": long_name, "arguments": {"k": "v"}}})
+    assert len(note) <= mcp_endpoint.NOTE_MAX
+    assert "t" * (mcp_endpoint.NOTE_NAME_MAX - 1) + "~" in note and "t" * mcp_endpoint.NOTE_NAME_MAX not in note
+    assert "s" * (mcp_endpoint.NOTE_NAME_MAX - 1) + "~" in note
+    assert "arguments" not in note and "{" not in note
+    wide = mcp_endpoint.slow_note({}, [{"method": "m" * 64}] * 50)
+    assert len(wide) <= mcp_endpoint.NOTE_MAX
+    odd = mcp_endpoint.slow_note({}, {"method": "tools/call", "params": "not-a-mapping"})
+    assert odd == "mcp=tools/call:? session=-"
+    assert mcp_endpoint.slow_note({}, ["x"]) == "mcp=batch(1)[?] session=-"
+
+
+def test_long_tools_are_registered_tools():
+    from claude_launcher import mcp_server
+
+    registered = {t["name"] for t in mcp_server.SERVER.tools}
+    assert mcp_endpoint.LONG_TOOLS <= registered, sorted(mcp_endpoint.LONG_TOOLS - registered)
+
+
+def test_window_summary_lists_the_slowest_tools():
+    now = [100.0]
+    log = _Log()
+    slow = slow_requests.SlowRequests(1.0, window=60.0, clock=lambda: now[0], log=log)
+
+    def post(seconds, note):
+        slow.observe(method="POST", route="/mcp", path="/mcp", query="", status=200,
+                     started_wall=time.time(), seconds=seconds, work=None, metered=False,
+                     shared="", note=note)
+
+    post(2.0, "mcp=tools/call:wait[long] session=s1")  # the line itself, not counted
+    for seconds, tool in ((5.0, "wait[long]"), (9.5, "flow_report"), (3.0, "wait[long]"),
+                          (1.5, "members"), (2.5, "send")):
+        now[0] += 1
+        post(seconds, f"mcp=tools/call:{tool} session=s1")
+    slow.flush_all()
+    summary = log.lines[1]
+    assert summary.startswith("slow requests: POST /mcp 5 more in 60s")
+    assert summary.endswith(" by tool: tools/call:flow_report x1 max 9.500s, "
+                            "tools/call:wait[long] x2 max 5.000s, tools/call:send x1 max 2.500s")
+
+
+def test_lines_without_a_note_keep_their_format():
+    log = _Log()
+    slow = slow_requests.SlowRequests(1.0, log=log)
+    _observe(slow, 2.0)
+    assert log.lines[0].endswith(" shared=-")
