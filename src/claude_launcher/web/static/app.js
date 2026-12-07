@@ -45477,7 +45477,8 @@ function poolActionItems(pool) {
     items.push({ kind: "pending", target: w.worker_id, text: tx("pool.actions.pending", { name: w.name }) });
   }
   for (const w of approved.filter((x) => x.liveness === "online" && poolWorkerStuck(x, pool))) {
-    const first = poolBlockerItems(w).find((item) => item.code !== "budget" && !poolNoRecord(item, w, pool));
+    const first = poolBlockerItems(w).find((item) => item.code !== "budget" && !poolNoRecord(item, w, pool)
+      && !poolBaselineAsked(item, w, pool));
     items.push({ kind: "stuck", target: w.worker_id,
       text: tx("pool.actions.stuck", { name: w.name, why: poolReasonText(first) }) });
   }

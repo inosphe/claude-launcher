@@ -606,7 +606,9 @@ class PoolScheduler:
         Eligible: ``where`` is ``worker`` (``worker`` names it: the borrower,
         or the slot :meth:`place` last chose) or ``local``; a request that has
         neither says in ``reason`` why it waits (:meth:`waiting_reason`'s
-        ``entry["pool"]["why"]``). Reads what the scheduler already keeps; no git."""
+        ``entry["pool"]["why"]``). Reads what the scheduler already keeps; the workspace
+        attribution in :meth:`ineligible` may run ``git`` once for a checkout
+        outside the registered paths (cached after), so call it off the loop."""
         why = self.ineligible(entry)
         if why is not None:
             return {"eligible": False, "reason": why}

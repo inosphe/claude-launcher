@@ -1697,7 +1697,7 @@ def test_an_eligible_queued_request_names_the_worker_it_goes_to(tmp_path, repo):
         return rig.sched.route(_entry(rig, gid))
 
     route = asyncio.run(run())
-    assert route == {"eligible": True, "where": "worker", "worker": "pool"} or route["where"] == "worker"
+    assert route == {"eligible": True, "where": "worker", "worker": "pool"}
     assert route["eligible"] is True
 
 

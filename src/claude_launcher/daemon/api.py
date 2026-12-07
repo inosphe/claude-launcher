@@ -3578,7 +3578,7 @@ async def h_window_status(request: web.Request) -> web.Response:
     sched = request.app.get("pool_scheduler")
     if sched is not None:
         try:
-            status = sched.annotate(status)
+            status = await asyncio.to_thread(sched.annotate, status)
         except Exception:  # noqa: BLE001 - a note must not fail the window read
             log.exception("window status: pool route unreadable")
     return json_response(status)
