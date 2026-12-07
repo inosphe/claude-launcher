@@ -39,6 +39,7 @@ one named board, composed from typed fields.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -48,7 +49,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 from .. import beads_db, cli_beads, store, workspaces
 
@@ -305,17 +306,57 @@ def strip_wire(text: str) -> str:
     return "".join(out).strip()
 
 
-def serve_addr() -> tuple:
-    """``(host, port)`` where ``bd serve`` listens on this host.
+def serve_addr(board: Optional[str] = None) -> tuple:
+    """``(host, port)`` where ``board``'s ``bd serve`` listens on this host.
 
-    Read per call rather than at import: the operator sets it in the
-    environment, and a test overrides it in the same process.
+    The daemon starts one ``bd serve`` per board on an ephemeral port
+    (``daemon.bd_serve``) and stores the address it dialled under
+    ``beads.bd_serve.<board>`` -- :func:`beads_db.bd_serve_url`, the same
+    setting every other reader of a local serve goes by. That address wins.
+    The ``<board>/.beads/bd-serve.addr`` record is not read here: the setting
+    mirrors it, and the record's reader dials before it answers.
+
+    Only a board with no stored address falls back to :data:`ADDR_ENV`, then
+    :data:`DEFAULT_ADDR`. Before this, every board went to the env/default
+    address, which no daemon-started serve listens on (claunch-4t84b.1: a
+    peer's read of shelter-zero-2 got "Connection refused" on 47305 while its
+    serve answered on 45153).
+
+    Read per call rather than at import: the setting and the environment both
+    change while the daemon runs, and a test overrides them in the same process.
     """
+    if board:
+        url = beads_db.bd_serve_url(board)
+        if url:
+            return _loopback_addr(board, url)
     raw = (os.environ.get(ADDR_ENV) or DEFAULT_ADDR).strip()
     host, _, port = raw.rpartition(":")
     if not host or not port.isdigit():
         raise RelayError("unreachable", f"{ADDR_ENV}={raw!r} is not '<host>:<port>'")
     return host, int(port)
+
+
+_LOOPBACK_NAMES = {"localhost", "127.0.0.1", "::1"}
+
+
+def _loopback_addr(board: str, url: str) -> tuple:
+    """``(host, port)`` of a stored ``bd serve`` URL, refused unless it is
+    plain http to a loopback address -- this hop carries no TLS and must not
+    leave the machine (the same rule ``daemon.beads._loopback_base`` applies
+    to the daemon's own reads)."""
+    try:
+        parts = urlsplit(url.strip())
+        host = (parts.hostname or "").lower()
+        port = parts.port
+        loopback = host in _LOOPBACK_NAMES or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback, port = False, None
+    if (not loopback or parts.scheme != "http" or port is None
+            or parts.username or parts.password):
+        raise RelayError(
+            "unreachable",
+            f"beads.bd_serve.{board}={url!r} is not loopback http '<host>:<port>'")
+    return host, port
 
 
 def token_value() -> Optional[str]:
@@ -602,7 +643,9 @@ class BoardRoute:
         # declare, so the caller would get bd's 400 for a key this module
         # itself had already decided not to send.
         method, path, body = _compose(operation, payload)
-        host, port = serve_addr()
+        host, port = serve_addr(self.board)
+        if ":" in host:
+            host = f"[{host}]"
         url = f"http://{host}:{port}{path}"
         data = None
         headers = {
