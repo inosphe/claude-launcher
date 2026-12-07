@@ -309,6 +309,20 @@ class BaselineStore:
             self.put(doc)
         return marked
 
+    def note_partial_report(self, workspace: str, key: str, *, commit: Optional[str],
+                            worker: Optional[str]) -> None:
+        """A result of this platform carried failed testcases only
+        (``junit_mode: failed-only``): ``now_passing`` could not be updated by
+        it. Keep the last such result on the ready record, so ``GET
+        /api/pool/baselines`` shows why the list stands still."""
+        doc = self.get(workspace, key)
+        ready = (doc or {}).get("ready")
+        if not ready:
+            return
+        ready["now_passing_stalled"] = {"commit": commit, "at": _iso(self.clock()),
+                                        "worker": worker}
+        self.put(doc)
+
     @staticmethod
     def _remember(doc: dict, entry: dict) -> None:
         history = doc.setdefault("history", [])
@@ -339,6 +353,9 @@ def view(doc: dict, behind: Optional[dict] = None) -> dict:
         "retry_after": _iso((run or {}).get("retry_after")),
         "failures": [{"nodeid": n, "kind": k} for n, k in sorted(failures.items())],
         "now_passing": [{"nodeid": n, **v} for n, v in sorted(passing.items())],
+        # Set when a result came with failed testcases only: now_passing is not
+        # being updated (claunch-i5bqz.44).
+        "now_passing_stalled": (ready or {}).get("now_passing_stalled"),
         "behind": behind,
         "rerun": None if not (ready and run) else {
             "state": run.get("state"), "requested_at": run.get("requested_at"),

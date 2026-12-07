@@ -414,10 +414,33 @@ worker 쪽 동작(`worker_logs.py`):
   "counts": {"passed": 1120, "failed": 0, "skipped": 3, "errors": 0},
   "output_tail": "<마지막 256 KiB>",
   "junit": "<junit XML, 4 MiB 이하>?",
+  "junit_mode": "full | minimal | failed-only | dropped | none",
+  "junit_bytes": 4476123,
   "origin": {"...": "job.origin 그대로"}
 }
 ```
 
+- `junit_mode`·`junit_bytes`(claunch-i5bqz.44): `junit`이 무엇인지와 pytest가 쓴 junit 파일의
+  원래 크기(바이트, 파일이 없으면 null)다. junit 파일이 `JUNIT_MAX`(4 MiB)를 넘으면 worker는
+  파일을 버리지 않고 `minimal`로 다시 쓴다: testcase마다 `classname`·`name`·`file`·`time`을 남기고
+  결과는 빈 `<failure/>`·`<error/>` 자식으로, skip은 `type`·`message`(와 collection skip의 사유
+  텍스트)를 가진 `<skipped>`로 적는다. 데몬이 junit에서 읽는 것(`pool_baseline.parse_junit`)은
+  속성과 자식 태그 이름뿐이라 failed·passed 목록이 원본과 같고, 같은 결과를 받는 요청자
+  (`tools/sweep.py`의 `parse_module_seconds`·`parse_skips`, `tools/changed_tests.py`의
+  `junit_cases`)도 원본과 같은 시간·skip 사유를 읽는다(xfail은 `type`으로 구별한다).
+  `minimal`에서 사라지는 것은 실패 메시지·트레이스백·`system-out`·`line` 등 그 밖의 속성과
+  자식이다. `minimal`도 한도를 넘으면 통과·skip testcase를 빼고 failed·error만 담는
+  `failed-only`로 보낸다(이 결과로는 `now_passing`이 갱신되지 않고, 요청자에게 간 결과의
+  `junit_mode`가 `failed-only`이면 `tools/changed_tests.py`는 영수증의 `module_seconds`·`skips`·
+  `slow_new_tests`를, `tools/sweep.py`는 `skips`를 0이 아니라 null(모름)로 둔다. 빌린 실행 기록
+  `window.borrowed`에도 `junit_mode`가 적힌다). 파일이 없거나 XML로
+  파싱되지 않으면 `dropped`이고 `junit`은 null이다. 명령 job은 `none`이다. 크기가 넘어 `full`이
+  아니게 된 lease는 그 lease 로그에 `[junit <크기> bytes, over the <한도> limit: sent as <mode>, <전송 크기> bytes]`
+  한 줄을 남긴다 — baseline이 junit 없이 재시도되는 원인이 크기인지 확인하는 방법이다
+  (웹 풀 화면의 lease 로그, 또는 worker의 `reporting` 단계 로그). `counts`는 `minimal`·`failed-only`에서도
+  원본 전체의 testcase에서 센 값이다. 이 두 필드가 없는 옛 worker의 결과는 4 MiB를 넘는
+  junit을 기록 없이 버리므로, 옛 데몬과 새 worker 조합은 축약 junit을 보통의 junit으로 읽고,
+  새 데몬과 옛 worker 조합은 필드가 없는 결과를 아래 baseline 문구로 가른다.
 - `outcome`: `passed` | `failed` | `error`(실행 준비 실패: fetch·tree 불일치·uv
   실패 등) | `timeout`.
 - 본문 상한은 8 MiB다(borrow의 `RESULT_BODY_MAX`와 같다). 데몬 앱 전체의
@@ -1156,6 +1179,22 @@ d-args). 목록은 제외에만 쓰이므로 기준에서 실패하지 않은 �
   job을 받지 못한다. ready 목록이 있는 상태에서 재요청이 `failed`로 끝나면 그 목록을
   계속 쓴다.
 
+junit이 없어 재시도할 때의 사유(`reason`)는 worker가 보낸 `junit_mode`로 가른다
+(`pool_scheduler.no_junit_reason`): `dropped`면 「worker <이름> could not send its junit report
+(<크기> bytes; the limit is 4194304): see the lease log」, `full`·`minimal`·`failed-only`인데
+읽히지 않으면 「sent a junit report (<mode>) that does not parse」, 필드가 없고 junit이 null이면
+「sent no junit report (it does not say why: a worker that predates junit_mode drops a report
+over 4194304 bytes unrecorded)」다. 같은 4 MiB 초과 junit이 전체 실행(22.5k testcase)에서
+나는지는 실측했다: 이 저장소의 `pytest --collect-only` nodeid 22,549건(측정 입력: 실제 nodeid, xunit1 형식,
+testcase마다 `time` 속성, skip 약 1천건, 실패 약 150건)으로 junit을
+만들면 4.27 MiB이고 `time`·skip `type`/`message`를 실은 최소본은 3.72 MiB다(한도 4 MiB의 93%,
+`time`을 싣기 전 3.38 MiB에서 약 0.34 MiB 늘었다).
+최소본은 testcase마다 약 173바이트라 testcase가 약 24,200건을 넘으면 최소본도 한도에 닿고,
+그때부터 worker는 `failed-only`로 보낸다 — baseline 판정은 그대로 서지만 sweep·shard 결과로
+`now_passing`이 갱신되지 않고, 그 사실이 데몬 로그와 `GET /api/pool/baselines`의 `now_passing_stalled`
+(마지막으로 그런 결과가 온 commit·시각·worker)에 남는다. 한도(`test_exec.JUNIT_MAX`)를 올릴지는
+이 수치와 결과 본문 상한(8 MiB, 4.4)을 보고 정한다.
+
 **기준이 ready가 되기 전.** 그 플랫폼의 worker는 그 workspace의 일반 job을 받지
 않는다: 용량(10.1)에서 빠지고, 스케줄러가 offer하는 job의 `exclude_workers`에 들어간다.
 기준 job만 받는다. 그 동안 요청은 다른 플랫폼 worker나 로컬에서 돈다(사용자 결정 d-pre).
@@ -1275,7 +1314,8 @@ d-args). 목록은 제외에만 쓰이므로 기준에서 실패하지 않은 �
    `suite_env`(격리된 런처 홈, window 클래스와 폭 = lease 폭)다. 명령 job(10.1b)은
    pytest 대신 그 명령을 같은 환경·체크아웃에서 실행한다: `{python}`은 워크스페이스의
    인터프리터로 바꾸고, 첫 단어가 이름뿐인 프로그램이면 PATH에서 찾는다(없으면 거절).
-   junit은 없다.
+   junit은 없다(`junit_mode: none`). pytest job의 junit은 4 MiB를 넘으면 축약해
+   보낸다(4.4의 `junit_mode`).
 5. `reporting`: 결과(4.4). `outcome`은 exit 0 `passed`, 1 `failed`, 그 밖
    `error`, 시간 초과 `timeout`.
 6. 작업 디렉터리, 그 lease의 pytest basetemp(`pool-<lease_id>w`)를 지운다(성공·실패·취소 모두).

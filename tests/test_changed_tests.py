@@ -4626,6 +4626,41 @@ def test_a_new_test_over_the_threshold_is_listed_and_the_run_stays_green(
     assert "tests/test_new.py::test_fresh" in out.split("SLOW NEW TESTS", 1)[1]
 
 
+@pytest.mark.parametrize("mode,known", [("minimal", True), ("failed-only", False)])
+def test_a_failed_only_remote_report_files_times_and_skips_as_unknown(
+    repo, tmp_path, monkeypatch, mode, known
+):
+    """claunch-i5bqz.44: a pool worker that sent only the failed testcases
+    gave no times and no skips; the receipt says so with null, not with 0 or
+    an empty list. A ``minimal`` report carries both."""
+    monkeypatch.delenv(changed_tests.SLOW_TEST_ENV, raising=False)
+    junit = tmp_path / "junit.xml"
+    junit.write_text(
+        '<testsuite><testcase classname="tests.test_mesh" file="tests/test_mesh.py" '
+        'name="test_a" time="0.5"/><testcase classname="tests.test_mesh" '
+        'file="tests/test_mesh.py" name="test_b" time="0.25"><skipped type="pytest.skip" '
+        'message="no network"/></testcase></testsuite>', encoding="utf-8")
+    remote = {"exit_code": 0, "output": "2 passed\n", "machine": "pool:w", "platform": "linux",
+              "tree": "r" * 40, "junit_mode": mode, "duration": 1.0,
+              "window_result": {"outcome": "passed", "exit_code": 0}}
+    receipts = tmp_path / "receipts"
+    files = ["tests/test_mesh.py"]
+    code = changed_tests.run_and_record(
+        repo, files, [sys.executable, "-m", "pytest", "tests/test_mesh.py"], "r" * 40,
+        "master", receipts, remote=remote, remote_junit=junit)
+    assert code == 0
+    receipt = json.loads(changed_tests.receipt_path(
+        repo, "r" * 40, files, receipts).read_text(encoding="utf-8"))
+    assert receipt["remote"]["junit_mode"] == mode
+    if known:
+        assert receipt["module_seconds"] == {"tests/test_mesh.py": 0.75}
+        assert receipt["skips"] == [
+            {"nodeid": "tests/test_mesh.py::test_b", "reason": "no network"}]
+    else:
+        assert receipt["module_seconds"] is None and receipt["skips"] is None
+        assert receipt["slow_new_tests"] is None
+
+
 def test_a_run_without_a_basetemp_files_skips_as_unknown(repo, tmp_path):
     cmd = [sys.executable, "-c", "print('1 passed')"]
     receipts = tmp_path / "receipts"
@@ -6571,7 +6606,7 @@ def test_a_worker_run_files_a_receipt_that_names_the_worker(repo, tmp_path, monk
     assert receipt["remote"] == {
         "machine": "pool:win-1", "platform": "Windows", "worker": "win-1",
         "worker_id": "w-1", "job_id": "g-7.1", "python": "3.12", "tree": tree,
-        "duration": 3.0, "output_truncated": None}
+        "duration": 3.0, "output_truncated": None, "junit_mode": None}
     assert receipt["window"]["source"] == "borrowed"
     assert receipt["known_failures"] == {
         "excluded": 2, "nodeids": _POOL_KNOWN, "key": "claunch/windows",

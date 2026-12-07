@@ -1226,7 +1226,9 @@ def _remote_run(remote: dict):
     proc = SimpleNamespace(returncode=test_window.RemoteResult(remote).exit_code,
                            stdout=remote.get("output") or "", stderr="")
     skips = None
-    if remote.get("junit"):
+    # A worker that sent the failed testcases only (``junit_mode`` failed-only,
+    # claunch-i5bqz.44) says nothing about what was skipped: None, not [].
+    if remote.get("junit") and remote.get("junit_mode") != "failed-only":
         junit_dir = Path(tempfile.mkdtemp(prefix="sweep-borrowed-",
                                           dir=os.environ.get("CLAUNCH_SCRATCH") or None))
         try:
@@ -1245,7 +1247,7 @@ def _remote_run(remote: dict):
         "source": "borrowed",
         "borrowed": {k: remote.get(k) for k in
                      ("machine", "platform", "python", "recipe", "tree", "output_truncated",
-                      "worker", "worker_id", "pool")},
+                      "worker", "worker_id", "pool", "junit_mode")},
     }
     return command, proc, skips, started, window
 

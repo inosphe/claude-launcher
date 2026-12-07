@@ -1031,7 +1031,7 @@ class WorkerPool:
             raise PoolError(400, "bad_request", f"outcome must be one of {', '.join(OUTCOMES)}")
         full = {k: body.get(k) for k in ("outcome", "exit_code", "platform", "commit", "tree",
                                          "duration", "counts", "output_tail", "junit", "origin",
-                                         "setup")}
+                                         "setup", "junit_mode", "junit_bytes")}
         full["worker_id"] = rec["worker_id"]
         full["worker"] = rec.get("name")
         full["submitted_at"] = _iso(self.clock())
