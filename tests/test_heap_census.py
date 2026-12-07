@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 
 from claude_launcher.daemon import heap_census
 
@@ -47,7 +48,7 @@ def test_many_small_children_outrank_one_flat_list():
     assert top["bytes"] > 2 * flat_row["bytes"]
 
 
-def test_a_huge_container_costs_one_len_and_a_sample():
+def test_a_huge_container_of_leaves_is_one_visit():
     big = list(range(1_000_000))
     result = heap_census.census([("big", big)], max_visits=10_000)
     row = next(r for r in result["rows"] if r["path"] == "big")
@@ -55,6 +56,53 @@ def test_a_huge_container_costs_one_len_and_a_sample():
     # Ints are leaves: the walk visits the list itself and nothing else.
     assert result["visits"] == 1
     assert row["bytes"] > 1_000_000 * 20
+
+
+def _shallow(container) -> int:
+    values = container.values() if isinstance(container, dict) else container
+    return sys.getsizeof(container) + sum(sys.getsizeof(v) for v in values)
+
+
+def test_insertion_order_does_not_inflate_a_large_container():
+    """The live daemon's keyword postings put the most frequent terms first,
+    and a census that sized the first 64 entries read the index as 1.17 TB
+    against a 10 GB process (claunch-lrt95.5.1). A large container's own row
+    is the exact sum of its elements' sizes, whatever their order."""
+    skewed = {i: list(range(10_000)) if i < 64 else [] for i in range(100_000)}
+    rows = heap_census.census([("postings", skewed)])["rows"]
+    row = next(r for r in rows if r["path"] == "postings")
+    truth = _shallow(skewed)
+    assert truth * 0.9 <= row["bytes"] <= truth * 1.1
+    # Its children are sampled evenly across the container, not from its
+    # head: the 64 big lists at the front are not scaled up to 100,000.
+    child = next(r for r in rows if r["path"] == "postings[*]")
+    assert child["count"] == 100_000
+    children_truth = sum(_shallow(v) for v in skewed.values())
+    assert child["bytes"] <= children_truth * 4
+    # The log line tells the measured row from the scaled one.
+    assert row["estimated"] is False and child["estimated"] is True
+    line = heap_census.format_line({"rows": rows, "visits": 0, "truncated": False,
+                                    "seconds": 0.0}, {})
+    assert "postings dict n=100000 x1 " in line
+    assert "postings[*] list " in line and " est 1/1562" in line
+    assert line.count(" est 1/") == 1
+
+
+def test_a_dict_of_distinct_services_is_not_scaled():
+    """``app._state`` holds ~130 distinct services. Sampling 64 of them and
+    scaling by 130/64 doubled every service's row ("x2") in the live census;
+    a container this short is walked element by element."""
+
+    class Service:
+        def __init__(self, big: bool) -> None:
+            self.index = [{"k": i} for i in range(1000)] if big else []
+
+    state = {f"svc{i}": Service(i == 100) for i in range(130)}
+    rows = heap_census.census([("app", state)])["rows"]
+    index = next(r for r in rows if r["path"] == "app[*].index[*]")
+    assert index["count"] == 1000
+    lists = next(r for r in rows if r["path"] == "app[*].index")
+    assert lists["count"] == 130
 
 
 def test_the_walk_stops_at_max_visits_and_says_so():

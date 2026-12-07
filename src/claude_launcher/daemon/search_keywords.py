@@ -29,6 +29,11 @@ class KeywordIndex:
     def __init__(self):
         self.postings = defaultdict(dict)
         self.documents = {}
+        #: One string object per term, shared by every document's term tuple
+        #: and its posting's key. ``terms()`` makes a new string per document,
+        #: so without this the live corpus (252k documents) held 17.9M copies
+        #: of 556k terms -- about 1 GB of a 2.1 GB index (claunch-lrt95.5.1).
+        self._terms = {}
         self.total_length = 0
         self.lock = threading.RLock()
 
@@ -46,10 +51,12 @@ class KeywordIndex:
         self.drop(doc_id)
         counts = Counter(terms(text))
         length = sum(counts.values())
-        self.documents[doc_id] = (digest, tuple(counts), length)
+        shared = self._terms
+        names = tuple(shared.setdefault(term, term) for term in counts)
+        self.documents[doc_id] = (digest, names, length)
         self.total_length += length
-        for term, count in counts.items():
-            self.postings[term][doc_id] = count
+        for term in names:
+            self.postings[term][doc_id] = counts[term]
 
     def drop(self, doc_id):
         with self.lock:
@@ -66,6 +73,7 @@ class KeywordIndex:
             posting.pop(doc_id, None)
             if not posting:
                 del self.postings[term]
+                self._terms.pop(term, None)
 
     def rank(self, query, k, *, exclude=()):
         with self.lock:

@@ -44,3 +44,47 @@ def test_distinct_events_on_one_session_are_not_combined():
     meta = {"kind": "report", "sessions": [{"name": "s1"}]}
     assert keywords.group_key("event:s1:a:0", meta) == keywords.group_key("event:s1:a:1", meta)
     assert keywords.group_key("event:s1:a:0", meta) != keywords.group_key("event:s1:b:0", meta)
+
+
+def test_documents_share_one_string_per_term():
+    """terms() makes a new string per document; the index keeps one per term,
+    shared by every document's term tuple and the posting key. On the live
+    corpus the copies were ~1 GB of a 2.1 GB index (claunch-lrt95.5.1)."""
+    index = keywords.KeywordIndex()
+    index.put("a", {"title": "heap census daemon"})
+    index.put("b", {"title": "daemon heap growth"})
+    names_a = dict((t, t) for t in index.documents["a"][1])
+    names_b = dict((t, t) for t in index.documents["b"][1])
+    for term in ("heap", "daemon"):
+        key = next(k for k in index.postings if k == term)
+        assert names_a[term] is key and names_b[term] is key
+    # A term leaves the shared table with its last document.
+    index.drop("a")
+    assert "census" not in index._terms and "census" not in index.postings
+    assert "heap" in index._terms
+    index.drop("b")
+    assert index._terms == {} and dict(index.postings) == {}
+
+
+def test_sharing_terms_leaves_the_ranking_unchanged():
+    """Ranks and scores are the same as an index that keeps every document's
+    own strings, through puts, an update and drops."""
+
+    class Unshared(keywords.KeywordIndex):
+        def _put(self, doc_id, meta):
+            super()._put(doc_id, meta)
+            self._terms.clear()
+
+    docs = {f"d{i}": {"title": f"session {i % 7} heap", "excerpt": f"term{i % 13} census {i}"}
+            for i in range(300)}
+    shared, plain = keywords.KeywordIndex(), Unshared()
+    for doc_id, meta in docs.items():
+        shared.put(doc_id, meta)
+        plain.put(doc_id, meta)
+    for index in (shared, plain):
+        index.put("d5", {"title": "rewritten heap title"})
+        for i in range(0, 300, 3):
+            index.drop(f"d{i}")
+    for query in ("heap", "session 3 census", "term4", "rewritten", "census 250 term3"):
+        assert shared.rank(query, 50) == plain.rank(query, 50)
+        assert shared.rank(query, 50)
