@@ -35,7 +35,9 @@ import bisect
 import os
 import stat
 import sys
+import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -164,6 +166,122 @@ def _is_ancestor(root: str, sha: str, base: str) -> Optional[bool]:
     return None
 
 
+#: The longest a :class:`_GitRead` is kept even while its signature holds, in
+#: seconds: the bound on what the signature cannot see (a ``gitdir`` file
+#: rewritten in place with an unchanged time, a clock stepped back).
+GIT_READ_TTL = 60.0
+
+#: A signature whose newest time is younger than this, in seconds, is not
+#: kept: a file's modification time is taken from a coarse clock, so a second
+#: change within the same tick leaves the time where the first one put it,
+#: and a reading kept under that time would hide the second change.
+_RACY_SECONDS = 2.0
+
+
+@dataclass(frozen=True)
+class _GitRead:
+    """What git answered about one repository, and the state it answered for.
+
+    The Worktrees page asked git the same four questions on every load --
+    the trunk, every branch's ahead/behind count, ``git worktree list``, and
+    ``merge-base --is-ancestor`` for each detached checkout -- and nothing
+    was kept, so a second load cost what the first did (claunch-lrt95.25:
+    four of four stack samples of a live ``GET /api/worktrees`` were waiting
+    on one of those children, 2.1 s a call with 1,550 checkouts). They change
+    only when a local branch moves or a checkout is cut, removed, locked,
+    moved or switched, and each of those moves a modification time
+    :func:`_signature` reads; measured on the live repository, the local refs
+    moved once in a minute and the worktree entries not at all.
+    """
+
+    sig: tuple
+    when: float
+    trunk: str
+    counts: Dict[str, Tuple[int, int]]
+    merged: Optional[frozenset]
+    entries: Tuple[dict, ...]
+    #: ``merge-base --is-ancestor`` per detached HEAD, asked the first time a
+    #: listed row needs it: most detached entries of a repository are
+    #: checkouts no listing shows (session scratch trees), and asking for all
+    #: of them cost 13 s against 0.8 s for the listed ones.
+    ancestors: Dict[str, Optional[bool]]
+    #: Whether each entry's ``<checkout>/.git`` existed, in ``entries``
+    #: order: ``git worktree list`` calls a checkout whose ``.git`` is gone
+    #: prunable, and deleting a directory moves no time in the git directory.
+    present: Tuple[bool, ...]
+
+
+#: main checkout key -> :class:`_GitRead`.
+_GIT_READS: Dict[str, _GitRead] = {}
+_GIT_READS_LOCK = threading.Lock()
+
+
+def _signature(root: str) -> Optional[tuple]:
+    """The times that move when :class:`_GitRead` of ``root`` would answer
+    differently, or None when ``root`` has no ``.git`` directory to read
+    them from (nothing is kept then)."""
+    from . import work_checkout
+
+    common = os.path.join(root, ".git")
+    if not os.path.isdir(common):
+        return None
+    return work_checkout.repo_signature(
+        common, entry_files=("HEAD", "locked", "gitdir"), ref_tops=("heads",))
+
+
+def _newest(sig: tuple) -> int:
+    """The largest modification time anywhere in ``sig``, in nanoseconds."""
+    best = -1
+    for item in sig:
+        if isinstance(item, tuple):
+            best = max(best, _newest(item))
+        elif isinstance(item, int):
+            best = max(best, item)
+    return best
+
+
+def _present(entries: Iterable[dict]) -> Tuple[bool, ...]:
+    return tuple(
+        os.path.exists(os.path.join(str(e.get("worktree", "")), ".git"))
+        for e in entries
+    )
+
+
+def _read_git(root: str) -> _GitRead:
+    """The git answers for ``root``, kept while :func:`_signature` holds."""
+    sig = _signature(root)
+    now = time.monotonic()
+    key = _key(root)
+    if sig is not None:
+        with _GIT_READS_LOCK:
+            hit = _GIT_READS.get(key)
+        if (hit is not None and hit.sig == sig and now - hit.when < GIT_READ_TTL
+                and _present(hit.entries) == hit.present):
+            return hit
+    base = trunk(root)
+    counts = _ahead_behind(root, base) if base else {}
+    merged = None if counts or not base else _merged_set(root, base)
+    entries = tuple(_porcelain(root))
+    read = _GitRead(sig=sig or (), when=now, trunk=base, counts=counts,
+                    merged=frozenset(merged) if merged is not None else None,
+                    entries=entries, ancestors={}, present=_present(entries))
+    if sig is not None and _newest(sig) < time.time_ns() - int(_RACY_SECONDS * 1e9):
+        with _GIT_READS_LOCK:
+            _GIT_READS[key] = read
+    return read
+
+
+def _ancestor(root: str, git: _GitRead, head: str) -> Optional[bool]:
+    """Whether the detached ``head`` is in the trunk, kept in ``git``."""
+    with _GIT_READS_LOCK:
+        if head in git.ancestors:
+            return git.ancestors[head]
+    answer = _is_ancestor(root, head, git.trunk)
+    with _GIT_READS_LOCK:
+        git.ancestors[head] = answer
+    return answer
+
+
 def created_at(path: str) -> Optional[str]:
     """When the checkout was made, as ISO-8601 UTC.
 
@@ -270,12 +388,11 @@ def list_repo(root: str, sessions: List[dict],
     """
     wanted = list(bases) if bases is not None else default_bases(root)
     base_dir = str(worktree_mod.worktrees_dir(Path(root)))
-    base = trunk(root)
-    counts = _ahead_behind(root, base) if base else {}
-    merged = None if counts or not base else _merged_set(root, base)
+    git = _read_git(root)
+    base, counts, merged = git.trunk, git.counts, git.merged
     by_path = _SessionsByPath(sessions)
     items: List[dict] = []
-    for entry in _porcelain(root):
+    for entry in git.entries:
         path = os.path.abspath(str(entry.get("worktree", "")))
         if not path or _key(path) == _key(base_dir):
             continue
@@ -294,7 +411,7 @@ def list_repo(root: str, sessions: List[dict],
         elif base and branch and merged is not None:
             is_merged = branch in merged
         elif base and head and not branch:
-            is_merged = _is_ancestor(root, head, base)
+            is_merged = _ancestor(root, git, head)
         joined = by_path.inside(path)
         joined.sort(key=lambda s: s.get("created_at") or "")
         items.append({
