@@ -52,6 +52,9 @@ class Corpus:
         self._event_docs = _RecordDocs()
         #: The previous pass's issue and comment documents; see :class:`_IssueDocs`.
         self._issue_docs = _IssueDocs()
+        #: session name -> the record writers' stamps the previous pass wrote
+        #: that session's records under; see :func:`_record_marks`.
+        self._record_marks = {}
 
     async def docs(self, progress=None):
         """Every board's corpus documents, plus every session's records.
@@ -127,17 +130,32 @@ class Corpus:
                 lambda: [session_events.rows(s) for s in sessions]
             )
         snaps = []
+        marks = {}
         for session, root in zip(sessions, session_roots):
             name = session.sdef.name
             row = self.observer.load_session(name)
-            events = [dict(e) for e in row.get("events", []) + self.observer.reports.rows(name)]
-            extra = None
+            reports = self.observer.reports.rows(name)
+            rows = None
             if hasattr(self.observer, "session_events"):
-                extra = [dict(e) for e in self.observer.session_events.rows(session)]
+                rows = self.observer.session_events.rows(session)
+            created_at = getattr(session, "created_at", "") or ""
+            # The stamps are read after the reads above (which stamp a list
+            # they load) and before the copies below: a write landing between
+            # the two is in the copy but not in the stamp kept, so the next
+            # pass writes the session again rather than missing it.
+            mark = _record_marks(self.observer, session, session.sdef.task, created_at)
+            write = mark is None or self._record_marks.get(name) != mark
+            if mark is not None:
+                marks[name] = mark
+            events = extra = None
+            if write:
+                events = [dict(e) for e in row.get("events", []) + reports]
+                if rows is not None:
+                    extra = [dict(e) for e in rows]
             snaps.append(_Snap(name, root, session.sdef.issue, events, extra, session.sdef.task,
-                               getattr(session, "created_at", "") or "",
+                               created_at,
                                getattr(session.sdef, "identity", ""),
-                               getattr(session.sdef, "note", ""), row.get("summary")))
+                               getattr(session.sdef, "note", ""), row.get("summary"), write))
         # Everything from here on is CPU and disk -- matching every session
         # against every issue, a sha1 per chunk of every issue, comment and
         # record, and a SQLite write per session -- and the event loop is the
@@ -146,6 +164,9 @@ class Corpus:
         # (claunch-lol7h).
         docs, self._event_docs = await asyncio.to_thread(_build, boards, snaps, self._event_docs,
                                                          self._issue_docs)
+        # Kept only once the records are written: a pass that raised before
+        # then leaves the old stamps, so the next one writes those sessions.
+        self._record_marks = marks
         return docs
 
     async def _details_for(self, root, issues, want_comments=True):
@@ -301,16 +322,49 @@ def _unlink_quietly(name):
         log.warning("search: could not remove %s", name, exc_info=True)
 
 
+def _record_marks(observer, session, task, created_at):
+    """What says a session's records are the ones the last pass wrote: the
+    stamps its three record writers took when they last loaded or saved them
+    (observer rows, observer reports, session events), with the opening task
+    the pass archives beside them. None when a writer keeps no stamp, which
+    makes the pass write that session every time, as it always did.
+
+    Rewriting every registered session's records each pass serialised every
+    event to JSON only for SQLite to find the payload unchanged: 2.5 s for
+    the 143,417 records of the replayed archive, 68% of it ``json.dumps``
+    (claunch-lrt95.8.2). The writers stamp at their save points because
+    each of them saves after every change it makes to a list, and no other
+    process writes these lists: the daemon reads their files once and keeps
+    them (the observer's rows, the reports, the session events)."""
+    name = session.sdef.name
+    obs = getattr(observer, "marks", None)
+    rep = getattr(getattr(observer, "reports", None), "marks", None)
+    if not isinstance(obs, dict) or not isinstance(rep, dict):
+        return None
+    events = getattr(observer, "session_events", None)
+    ev = None
+    if events is not None:
+        mark = getattr(events, "mark", None)
+        if mark is None:
+            return None
+        ev = mark(session)
+    return (obs.get(name), rep.get(name), ev, str(task or ""), created_at)
+
+
 class _Snap:
-    """One registered session as the corpus build reads it."""
+    """One registered session as the corpus build reads it. ``write`` is
+    false for a session whose records the previous pass already wrote under
+    the same stamps; ``events`` and ``extra`` are then not copied."""
 
     __slots__ = ("name", "root", "issue", "events", "extra", "task", "created_at",
-                 "identity", "note", "summary")
+                 "identity", "note", "summary", "write")
 
-    def __init__(self, name, root, issue, events, extra, task, created_at, identity, note, summary):
+    def __init__(self, name, root, issue, events, extra, task, created_at, identity, note, summary,
+                 write=True):
         self.name, self.root, self.issue = name, root, issue
         self.events, self.extra, self.task = events, extra, task
         self.created_at, self.identity, self.note, self.summary = created_at, identity, note, summary
+        self.write = write
 
 
 class _IssueDocs:
@@ -407,6 +461,8 @@ def _build(boards, snaps, event_docs=None, issue_docs=None):
     # text on screen twice for one match.
     batch = []
     for snap in snaps:
+        if not snap.write:
+            continue
         batch.append((snap.name, snap.events))
         if snap.extra is not None:
             batch.append((snap.name, snap.extra))

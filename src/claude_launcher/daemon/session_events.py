@@ -23,6 +23,11 @@ log = logging.getLogger(__name__)
 LIMIT = 200
 
 
+def _next_mark():
+    from . import search_records
+    return search_records.next_mark()
+
+
 def timestamp(value):
     """Compare ISO timestamps by instant, including differing UTC offsets."""
     try:
@@ -92,6 +97,10 @@ class Events:
     def __init__(self, root):
         self.root = root / "session-events"
         self.cache = {}
+        #: Each key's stamp, taken under ``_lock`` when its rows are read in or
+        #: a row is recorded (:meth:`record` is the only writer), so the corpus
+        #: pass can skip a session whose rows did not move (claunch-lrt95.8.2).
+        self.marks = {}
         self._lock = threading.RLock()
         # One writer thread owns every disk and SQLite write this class makes
         # (claunch-0ephi.3): ``record`` may run on the event loop, so the file
@@ -123,7 +132,13 @@ class Events:
         with self._lock:
             if key not in self.cache:
                 self.cache[key] = self._read(key)
+                self.marks[key] = _next_mark()
             return self.cache[key]
+
+    def mark(self, session):
+        """The stamp of ``session``'s rows as they are now (see ``marks``)."""
+        with self._lock:
+            return self.marks.get(self._key(session))
 
     def record(self, session, action, text, **details):
         event = {"id": uuid.uuid4().hex, "origin": "daemon", "kind": action,
@@ -135,6 +150,7 @@ class Events:
             rows = self.rows(session)
             rows.append(event)
             del rows[:-LIMIT]
+            self.marks[key] = _next_mark()
             # The cache is current from here, so a reader sees the row at once.
             # The file and the index are written by the writer thread.
             first = key not in self._dirty

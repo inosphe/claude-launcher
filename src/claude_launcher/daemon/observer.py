@@ -408,6 +408,11 @@ class Observer:
         except (OSError, ValueError, AttributeError):
             self.data = {"enabled": False}
         self.data["sessions"] = {}
+        #: Each session's stamp from :func:`search_records.next_mark`, taken
+        #: when its row is loaded or saved. Every change to a row is followed
+        #: by :meth:`save`, so an unchanged stamp means an unchanged row; the
+        #: corpus pass reads it to skip rewriting the row (claunch-lrt95.8.2).
+        self.marks = {}
         self.data.setdefault("enabled", False)
         #: Which sessions the loop covers: ``all`` (the default, and what every
         #: record written before this key means) or ``pinned``, where only the
@@ -468,6 +473,7 @@ class Observer:
             row = self._read_session_file(name)
             if row is not None:
                 self.data["sessions"][name] = row
+                self.marks[name] = search_records.next_mark()
                 _index(name, row.get("events", []))
         return self.data["sessions"].get(name, {})
 
@@ -507,6 +513,7 @@ class Observer:
             self.loaded.add(name)
             if row is not None:
                 self.data["sessions"][name] = row
+                self.marks[name] = search_records.next_mark()
 
     def session_path(self, name):
         return self.path.parent / "observer" / (hashlib.sha256(name.encode()).hexdigest() + ".json")
@@ -514,6 +521,7 @@ class Observer:
     def save(self, name=None):
         for n, row in self.data["sessions"].items():
             if name is None or n == name:
+                self.marks[n] = search_records.next_mark()
                 _index(n, row.get("events", []))
                 if row.get("summary"):
                     _capture(n, "summary", {"summary": row["summary"], "state": row.get("state")}, row.get("generated_at", ""))
