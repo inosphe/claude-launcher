@@ -115,15 +115,18 @@ def _load(session: str) -> List[dict]:
 #: each write is a read, a change and a write of the whole document, so two
 #: writers on different threads (the cflow watch store thread and a loop
 #: entry written from a request) would otherwise drop each other's key.
-_doc_locks: Dict[str, threading.Lock] = {}
+#: Every read-modify-write of ``loops`` (add, close, close_where) holds it
+#: from its read to its write, since those run both on the loop and on
+#: worker threads; re-entrant so their inner :func:`_save` takes it again.
+_doc_locks: Dict[str, threading.RLock] = {}
 _doc_locks_guard = threading.Lock()
 
 
-def _doc_lock(session: str) -> threading.Lock:
+def _doc_lock(session: str) -> threading.RLock:
     with _doc_locks_guard:
         lock = _doc_locks.get(session)
         if lock is None:
-            lock = _doc_locks[session] = threading.Lock()
+            lock = _doc_locks[session] = threading.RLock()
         return lock
 
 
@@ -194,6 +197,14 @@ def add(
     ttl = float(expires_in) if expires_in is not None else DEFAULT_TTL_SECS
     if ttl <= 0:
         raise ValueError("'expires_in' must be a positive number of seconds")
+    with _doc_lock(session):
+        return _add_locked(session, what, now, ttl, resume_when, then, refs,
+                           kind, key)
+
+
+def _add_locked(session: str, what: str, now: datetime, ttl: float,
+                resume_when: str, then: str, refs: Optional[dict], kind: str,
+                key: Optional[str]) -> dict:
     rows = _load(session)
     entry: Optional[dict] = None
     if key:
@@ -225,13 +236,14 @@ def add(
 
 def close(session: str, loop_id: str, note: str = "") -> Optional[dict]:
     """Close one entry by id. ``None`` when there is no such open entry."""
-    rows = _load(session)
-    for entry in rows:
-        if entry.get("id") == loop_id and is_open(entry):
-            entry["closed_at"] = _iso(utcnow())
-            entry["closed_note"] = " ".join(str(note or "").split())
-            _save(session, rows)
-            return dict(entry)
+    with _doc_lock(session):
+        rows = _load(session)
+        for entry in rows:
+            if entry.get("id") == loop_id and is_open(entry):
+                entry["closed_at"] = _iso(utcnow())
+                entry["closed_note"] = " ".join(str(note or "").split())
+                _save(session, rows)
+                return dict(entry)
     return None
 
 
@@ -239,16 +251,17 @@ def close_where(
     session: str, predicate: Callable[[dict], bool], note: str = ""
 ) -> List[dict]:
     """Close every open entry ``predicate`` accepts; returns what was closed."""
-    rows = _load(session)
-    closed: List[dict] = []
-    stamp = _iso(utcnow())
-    for entry in rows:
-        if is_open(entry) and predicate(entry):
-            entry["closed_at"] = stamp
-            entry["closed_note"] = " ".join(str(note or "").split())
-            closed.append(dict(entry))
-    if closed:
-        _save(session, rows)
+    with _doc_lock(session):
+        rows = _load(session)
+        closed: List[dict] = []
+        stamp = _iso(utcnow())
+        for entry in rows:
+            if is_open(entry) and predicate(entry):
+                entry["closed_at"] = stamp
+                entry["closed_note"] = " ".join(str(note or "").split())
+                closed.append(dict(entry))
+        if closed:
+            _save(session, rows)
     return closed
 
 

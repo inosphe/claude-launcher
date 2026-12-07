@@ -406,6 +406,35 @@ def test_the_loop_ledger_and_the_watch_rows_do_not_drop_each_other(home, monkeyp
     assert [r["target"] for r in loops.watch_rows("boss")] == ["kid"]
 
 
+
+def test_two_loop_writers_on_threads_keep_both_changes(home, monkeypatch):
+    """The HTTP add/close run on worker threads while the mesh writes the
+    same ledger from the loop: each read-modify-write of ``loops`` holds the
+    session lock from its read to its write, so neither drops the other."""
+    from claude_launcher.daemon import loops
+
+    kept = loops.add("boss", "resend to kid", key="resend:m:kid")
+    real = loops._read_doc
+
+    def slow_read(session):
+        doc = real(session)
+        time.sleep(0.2)  # both writers have read before either writes
+        return doc
+
+    monkeypatch.setattr(loops, "_read_doc", slow_read)
+    a = threading.Thread(target=loops.add, args=("boss", "wait for ci"))
+    b = threading.Thread(target=loops.close_key, args=("boss", "resend:m:kid"))
+    a.start()
+    b.start()
+    a.join(5)
+    b.join(5)
+    rows = {r["what"]: r for r in loops._load("boss")}
+    assert set(rows) == {"resend to kid", "wait for ci"}
+    assert rows["resend to kid"]["id"] == kept["id"]
+    assert rows["resend to kid"]["closed_at"]
+    assert not rows["wait for ci"]["closed_at"]
+
+
 # -- encodes moved off the loop in claunch-lrt95.6 ---------------------------
 
 def _slow_dumps(monkeypatch):
