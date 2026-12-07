@@ -6278,7 +6278,8 @@ On the worker machine:
    ```
 
    An existing clone is fine. The worker only fetches into it and runs each
-   lease in a separate detached worktree under `<launcher home>/worker/runs/`.
+   lease in a detached worktree it keeps for the workspace (a checkout slot,
+   see "Checkout reuse" below).
    `--setup`, `--python` and `--remote` override the prepare command, the
    interpreter and the fetch remote.
 3. Connect it to a daemon, then start it:
@@ -6331,6 +6332,28 @@ On the worker machine:
    variable (`$CLAUNCH_SCRATCH`) is not sent and runs locally
    (`docs/test-worker-pool.md` 10.1b). If the `npm ci` prepare step fails on a
    certificate error, see [Network and certificates](#network-and-certificates).
+
+**Checkout reuse.** A worker keeps a checkout slot per concurrent lease and
+workspace under `<launcher home>/worker/slots/<workspace>/<n>/`. A lease takes
+a free slot, sets it to the leased commit (`git checkout --detach -f`, then
+`git clean -fdx` that keeps every `.venv` and `node_modules`), compares the
+tree hash as before, and runs the prepare steps only when the stamp the last
+prepare left no longer holds: the hashes of `.claunch/pool.yaml`, `uv.lock`,
+`pyproject.toml`, `package-lock.json` and `pnpm-lock.yaml`, the platform, the
+prepare steps (so a changed `--setup` counts) and the `.venv`/`node_modules`
+directories that existed afterwards, at any depth. The result's `setup` records
+`skipped`, `reason` (`stamp holds`, or why it ran: `no stamp`,
+`input files changed`, `plan changed`, `platform changed`,
+`environment directory missing`) and `slot`. A lease that was cancelled, timed
+out or had its processes killed removes its slot, so the next lease builds it
+from nothing; a slot that cannot be reset or removed (on Windows, a file a
+finished process still maps) is marked discarded, the lease goes on in the next
+slot, and the next `claunch worker run` removes it. The baseline run of a
+platform does not use a slot: it runs in a new checkout and prepares it from
+nothing. `claunch worker workspace remove NAME` removes the workspace's slots.
+The stamp does not see a file inside an environment directory that a test
+changed; a worker whose environments drift can delete `<launcher home>/worker/slots`
+while it is stopped.
 
 ### A worker takes jobs only after its baseline is ready
 

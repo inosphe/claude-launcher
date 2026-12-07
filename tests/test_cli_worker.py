@@ -108,6 +108,26 @@ def test_cli_workspace_add_list_remove(capsys, tmp_path):
     assert wc.load()["workspaces"] == {}
 
 
+def test_cli_workspace_remove_removes_its_checkout_slots(capsys, tmp_path):
+    """claunch-i5bqz.41: the slots of a forgotten workspace go with it."""
+    import subprocess
+
+    from claude_launcher import worker_slots
+
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(clone)], check=True)
+    subprocess.run(["git", "-C", str(clone), "-c", "user.email=t@e.invalid", "-c", "user.name=t",
+                    "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    sha = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"], check=True,
+                         capture_output=True, text=True).stdout.strip()
+    assert run(capsys, "workspace", "add", "claunch", str(clone))[0] == 0
+    worker_slots.release(worker_slots.acquire("claunch", str(clone), sha, print), print)
+    assert (worker_slots.slots_root() / "claunch" / "1").is_dir()
+    rc, out, _ = run(capsys, "workspace", "remove", "claunch")
+    assert rc == 0 and "removed 1 checkout slot(s)" in out
+    assert not (worker_slots.slots_root() / "claunch").exists()
+
+
 def test_cli_workspace_add_clones_when_asked(capsys, tmp_path):
     import subprocess
 

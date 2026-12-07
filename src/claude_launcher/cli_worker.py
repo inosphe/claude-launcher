@@ -315,6 +315,12 @@ def _cmd_workspace_remove(args) -> int:
         print(f"error: workspace {args.name!r} is not configured", file=sys.stderr)
         return 2
     print(f"removed workspace {args.name}")
+    from . import worker_slots
+
+    count = worker_slots.remove_workspace(
+        args.name, lambda line: print(f"warning: {line}", file=sys.stderr))
+    if count:
+        print(f"removed {count} checkout slot(s) of workspace {args.name}")
     return 0
 
 

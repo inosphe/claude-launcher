@@ -153,9 +153,11 @@ def stale(stamp: Optional[dict], fp: dict, tree: Path) -> Optional[str]:
     return None
 
 
-def write_stamp(path: Path, fp: dict, tree: Path, plan: pool_setup.Plan) -> None:
+def write_stamp(path: Path, fp: dict, tree: Path, plan: pool_setup.Plan,
+                extra: Optional[dict] = None) -> None:
     doc = dict(fp, env_dirs=[d for d in ENV_DIRS if (tree / d).is_dir()],
-               plan={"source": plan.source, "steps": [s.text for s in plan.steps]})
+               plan={"source": plan.source, "steps": [s.text for s in plan.steps]},
+               **(extra or {}))
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(doc, indent=1, sort_keys=True), encoding="utf-8")
     os.replace(tmp, path)
