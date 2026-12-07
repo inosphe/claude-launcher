@@ -8396,6 +8396,8 @@ def test_a_task_node_with_do_run_still_waits_for_the_agent(tmp_path, monkeypatch
     d.mkdir()
     script = d / "v.py"
     script.write_text("print('{}')\n", encoding="utf-8")
+    # the paths go into a quoted expression literal, where a Windows "\t"
+    # (basetemp C:\t\...) reads as a tab: they are handed over with "/"
     doc = _tracked_yaml(V2)
     doc.pop("spec", None)
     node = doc["nodes"]["pending-verdict"] if "pending-verdict" in doc["nodes"] else None
@@ -8403,7 +8405,7 @@ def test_a_task_node_with_do_run_still_waits_for_the_agent(tmp_path, monkeypatch
     doc["nodes"]["probe"] = {
         "title": "probe",
         "effects": ["process.run"],
-        "do": [{"run": {"cmd": [f"'{sys.executable}'", f"'{script}'"], "into": "v",
+        "do": [{"run": {"cmd": [f"'{Path(sys.executable).as_posix()}'", f"'{script.as_posix()}'"], "into": "v",
                          "parse": "json"}, "at": "enter"}],
         "returns": {"ok": {}},
     }
@@ -8444,7 +8446,7 @@ def test_an_engine_task_runs_its_steps_and_finishes_without_a_report(tmp_path, m
                      "do": [{"push": {"to": "rows", "item": {"k": "'b'"}}, "at": "enter"}]},
             "verdict": {"title": "verdict", "executor": ["engine"],
                         "effects": ["process.run", "state.write"],
-                        "do": [{"run": {"cmd": [f"'{sys.executable}'", f"'{script}'"],
+                        "do": [{"run": {"cmd": [f"'{Path(sys.executable).as_posix()}'", f"'{script.as_posix()}'"],
                                         "into": "v", "parse": "json"}, "at": "enter"},
                                {"set": {"in": "rows", "key": "'b'",
                                         "fields": {"status": "'green'"}}, "at": "enter"}]},

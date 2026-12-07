@@ -185,7 +185,7 @@ def test_the_cli_and_the_page_offer_the_module_s_names():
     dsub = [a for a in daemon._actions if isinstance(a, argparse._SubParsersAction)][0]
     nd = dsub.choices["notice-delivery"]
     assert tuple(next(a for a in nd._actions if a.dest == "preset").choices) == ds.PRESET_NAMES
-    match = re.search(r"^const DELIVERY_PRESETS = \[([^\]]*)\];", APP_JS.read_text(), re.M)
+    match = re.search(r"^const DELIVERY_PRESETS = \[([^\]]*)\];", APP_JS.read_text(encoding="utf-8"), re.M)
     assert match, "app.js no longer declares DELIVERY_PRESETS"
     assert tuple(re.findall(r'"([a-z]+)"', match.group(1))) == ds.PRESET_NAMES
 

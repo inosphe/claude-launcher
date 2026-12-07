@@ -47,6 +47,15 @@ const EXPORT_HEAD = 'if (typeof module !== "undefined" && module.exports) ';
 
 class Refusal extends Error {}
 
+/* Text is handled with LF line ends. A Windows checkout (core.autocrlf) has
+   CRLF in the working tree while `git show` gives the LF blob, and every
+   offset and pattern below counts "\n"; a file written back keeps the line
+   ends it was read with. */
+const lf = (text) => text.replace(/\r\n/g, "\n");
+function readText(file) { return lf(fs.readFileSync(file, "utf8")); }
+function isCrlf(file) { return fs.existsSync(file) && fs.readFileSync(file, "utf8").includes("\r\n"); }
+function writeText(file, text, crlf) { fs.writeFileSync(file, crlf ? text.replace(/\n/g, "\r\n") : text); }
+
 function parse(src, file) {
   const comments = [];
   try {
@@ -185,13 +194,13 @@ function staticDir(opts) { return opts.static || path.join(REPO, "src", "claude_
 
 function moduleFiles(dir) {
   return fs.readdirSync(dir).filter((f) => f.endsWith(".js") && f !== "app.js")
-    .filter((f) => fs.readFileSync(path.join(dir, f), "utf8").includes(MODULE_MARK)).sort();
+    .filter((f) => readText(path.join(dir, f)).includes(MODULE_MARK)).sort();
 }
 
 /* the html pages in `dir` that load static/app.js, with their script list */
 function pages(dir) {
   return fs.readdirSync(dir).filter((f) => f.endsWith(".html")).map((f) => {
-    const html = fs.readFileSync(path.join(dir, f), "utf8");
+    const html = readText(path.join(dir, f));
     const scripts = [...html.matchAll(/<script\b[^>]*\bsrc="([^"]+)"/g)].map((m) => m[1]);
     return { file: f, scripts };
   }).filter((p) => p.scripts.includes("static/app.js"));
@@ -223,9 +232,10 @@ function move(opts, names) {
   const dir = staticDir(opts);
   if (!opts.to || !/^[\w.-]+\.js$/.test(opts.to) || opts.to === "app.js") throw new Refusal("--to <name>.js is required");
   const appPath = path.join(dir, "app.js"), modPath = path.join(dir, opts.to);
-  let app = fs.readFileSync(appPath, "utf8");
+  const appCrlf = isCrlf(appPath), modCrlf = isCrlf(modPath);
+  let app = readText(appPath);
   const exists = fs.existsSync(modPath);
-  let mod = exists ? fs.readFileSync(modPath, "utf8") : moduleHeader();
+  let mod = exists ? readText(modPath) : moduleHeader();
   if (exists && !mod.includes(MODULE_MARK)) throw new Refusal(`${opts.to} exists and is not a module (no "${MODULE_MARK}")`);
   const modDecl = new Set(exists ? topLevel(parse(mod, opts.to).ast).map((d) => d.name) : []);
 
@@ -270,8 +280,8 @@ function move(opts, names) {
   const fnNames = topLevel(parse(mod, opts.to).ast).filter((d) => d.kind === "function").map((d) => d.name);
   mod += exportLine(fnNames);
 
-  fs.writeFileSync(modPath, mod);
-  fs.writeFileSync(appPath, app);
+  writeText(modPath, mod, exists ? modCrlf : appCrlf);
+  writeText(appPath, app, appCrlf);
   console.log(`moved ${todo.length} declaration(s), ${moved.split("\n").length - 1} lines, to ${opts.to}`);
 }
 
@@ -279,7 +289,7 @@ function move(opts, names) {
 function check(opts) {
   const dir = staticDir(opts);
   const problems = [];
-  const app = fs.readFileSync(path.join(dir, "app.js"), "utf8");
+  const app = readText(path.join(dir, "app.js"));
   const appTop = topLevel(parse(app, "app.js").ast);
   const modules = moduleFiles(dir);
   const loaders = pages(dir);
@@ -293,12 +303,12 @@ function check(opts) {
     if (rel === "app.js" || modules.includes(rel) || others.has(rel)) continue;
     const file = path.join(dir, rel);
     if (!fs.existsSync(file)) continue;
-    const text = fs.readFileSync(file, "utf8");
+    const text = readText(file);
     others.set(rel, { text, top: topLevel(parse(text, rel).ast) });
   }
   const parsed = new Map();  // module -> {text, ast, top}
   for (const rel of modules) {
-    const text = fs.readFileSync(path.join(dir, rel), "utf8");
+    const text = readText(path.join(dir, rel));
     try {
       const { ast } = parse(text, rel);
       parsed.set(rel, { text, ast, top: topLevel(ast) });
@@ -372,7 +382,7 @@ function check(opts) {
 /* the file at REV, or null when REV has no such file */
 function gitShow(rev, file) {
   const opts = { cwd: path.dirname(file), encoding: "utf8", maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "ignore"] };
-  try { return execFileSync("git", ["show", `${rev}:./${path.basename(file)}`], opts); }
+  try { return lf(execFileSync("git", ["show", `${rev}:./${path.basename(file)}`], opts)); }
   catch { return null; }
 }
 
@@ -393,7 +403,7 @@ function against(rev, dir, app, modules) {
     if (base !== null && base.includes(MODULE_MARK)) for (const d of topLevel(parse(base, `${rev}:${f}`).ast)) count(before, d.name);
   }
   for (const rel of modules) {
-    const text = fs.readFileSync(path.join(dir, rel), "utf8");
+    const text = readText(path.join(dir, rel));
     for (const d of topLevel(parse(text, rel).ast)) {
       count(after, d.name);
       const was = baseText.get(d.name);
