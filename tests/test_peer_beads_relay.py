@@ -50,6 +50,8 @@ class _BDHandler(BaseHTTPRequestHandler):
                 "method": self.command,
                 "path": self.path,
                 "host": self.headers.get("Host"),
+                # Which server answered: two fakes share ``seen``.
+                "server_port": self.server.server_address[1],
                 "authorization": self.headers.get("Authorization"),
                 "body": json.loads(body.decode()) if body else None,
             }
@@ -501,6 +503,112 @@ def test_the_loopback_bound_assumption_is_the_default(monkeypatch):
     host, port = beads_relay.serve_addr()
     assert host == "127.0.0.1"
     assert isinstance(port, int) and port > 0
+
+
+# --------------------------------------------------------------------------- #
+# the address is per board: the daemon's own serve for that board
+# (claunch-4t84b.1)
+# --------------------------------------------------------------------------- #
+@pytest.fixture()
+def bd_token(monkeypatch, tmp_path):
+    token = tmp_path / "token.txt"
+    token.write_text("secret-token\n", encoding="utf-8")
+    monkeypatch.setenv(beads_relay.TOKEN_ENV, str(token))
+
+
+def test_each_board_dials_its_own_stored_serve(bd_token, monkeypatch, tmp_path):
+    """Two boards on two ports each reach their own serve.
+
+    The daemon starts one ``bd serve`` per board on an ephemeral port and
+    stores it under ``beads.bd_serve.<board>``. The relay used to dial the one
+    env/default address for every board, so a peer's read of shelter-zero-2
+    was refused on 47305 while its serve listened on 45153.
+    """
+    monkeypatch.delenv(beads_relay.ADDR_ENV, raising=False)
+    with FakeBDServe() as one, FakeBDServe() as two:
+        assert one.port != two.port
+        beads_db.set_bd_serve("claunch", f"http://127.0.0.1:{one.port}")
+        beads_db.set_bd_serve("shelter-zero-2", f"http://127.0.0.1:{two.port}")
+        a = beads_relay.BoardRoute(board="claunch", db=str(tmp_path / "a.db"))
+        b = beads_relay.BoardRoute(board="shelter-zero-2",
+                                   db=str(tmp_path / "b.db"))
+
+        assert b.ready() is True
+        assert a.request("list", {"limit": 1})["items"][0]["id"] == "x-1"
+        assert b.request("ready", {"limit": 1}) == {"has_more": False,
+                                                   "items": []}
+
+        ports = [row["server_port"] for row in one.seen]
+        assert ports == [two.port, one.port, two.port]
+        hosts = [row["host"] for row in one.seen]
+        assert hosts == [f"127.0.0.1:{two.port}", f"127.0.0.1:{one.port}",
+                         f"127.0.0.1:{two.port}"]
+
+
+def test_the_stored_address_wins_over_the_environment(bd_token, monkeypatch,
+                                                      tmp_path):
+    with FakeBDServe() as serve:
+        monkeypatch.setenv(beads_relay.ADDR_ENV, "127.0.0.1:1")
+        beads_db.set_bd_serve("shelter-zero-2", f"http://127.0.0.1:{serve.port}/")
+        assert beads_relay.serve_addr("shelter-zero-2") == ("127.0.0.1", serve.port)
+        route = beads_relay.BoardRoute(board="shelter-zero-2",
+                                       db=str(tmp_path / "b.db"))
+        assert route.ready() is True
+        assert serve.seen[-1]["server_port"] == serve.port
+
+
+def test_a_board_with_no_stored_address_falls_back(monkeypatch):
+    """No entry: the environment, then the default -- what every board got
+    before the setting was read."""
+    beads_db.set_bd_serve("claunch", "http://127.0.0.1:46079")
+    monkeypatch.setenv(beads_relay.ADDR_ENV, "127.0.0.1:47999")
+    assert beads_relay.serve_addr("shelter-zero-2") == ("127.0.0.1", 47999)
+    assert beads_relay.serve_addr() == ("127.0.0.1", 47999)
+    monkeypatch.delenv(beads_relay.ADDR_ENV)
+    assert beads_relay.serve_addr("shelter-zero-2") == ("127.0.0.1", 47305)
+
+
+@pytest.mark.parametrize("stored, env", [
+    ("http://[::1]:{port}", None),
+    (None, "[::1]:{port}"),
+])
+def test_an_ipv6_loopback_address_is_bracketed_once(bd_token, monkeypatch,
+                                                    tmp_path, stored, env):
+    """Both spellings reach the dial with exactly one pair of brackets."""
+    import urllib.request as ur
+
+    dialled = []
+
+    def fake_urlopen(req, timeout=None):
+        dialled.append(req.full_url)
+        raise ur.URLError("not dialled")
+
+    monkeypatch.setattr(beads_relay.urllib.request, "urlopen", fake_urlopen)
+    if stored:
+        beads_db.set_bd_serve("b6", stored.format(port=45153))
+    if env:
+        monkeypatch.setenv(beads_relay.ADDR_ENV, env.format(port=45153))
+    route = beads_relay.BoardRoute(board="b6", db=str(tmp_path / "b.db"))
+    assert route.ready() is False
+    assert dialled and dialled[0].startswith("http://[::1]:45153/")
+
+
+@pytest.mark.parametrize("url", [
+    "http://10.0.0.5:45153",
+    "https://127.0.0.1:45153",
+    "http://127.0.0.1",
+    "http://user:pw@127.0.0.1:45153",
+])
+def test_a_stored_address_off_loopback_is_refused(monkeypatch, tmp_path, url):
+    """The hop has no TLS: a stored address that would leave the machine is
+    refused, and ``ready`` reads that as not ready."""
+    beads_db.set_bd_serve("shelter-zero-2", url)
+    with pytest.raises(beads_relay.RelayError) as caught:
+        beads_relay.serve_addr("shelter-zero-2")
+    assert caught.value.reason == "unreachable"
+    route = beads_relay.BoardRoute(board="shelter-zero-2",
+                                   db=str(tmp_path / "b.db"))
+    assert route.ready() is False
 
 
 # --------------------------------------------------------------------------- #
