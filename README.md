@@ -6465,10 +6465,13 @@ lease (`audit`) and listed by `claunch window pool leases --json`. Docs:
   Node and npm do not read. Fix it in the operating-system account that runs the
   worker, with one of these:
   - Use the operating system's certificate store: `NODE_OPTIONS=--use-system-ca`
-    (Windows: `setx NODE_OPTIONS "--use-system-ca"`). Node documents the flag as
-    added in v23.8.0 and supported on Linux from v23.9.0. The environment variable
-    `NODE_USE_SYSTEM_CA=1` is documented as added in v22.19.0 and v24.6.0, so use
-    it on those lines. An existing `NODE_OPTIONS` value stays: append the flag to it.
+    (Windows: `setx NODE_OPTIONS "<existing value> --use-system-ca"`, because
+    `setx` overwrites the variable). Node documents the flag as added in v23.8.0
+    and v22.15.0. The v23 line lists Linux support from v23.9.0, and the v22.15.0
+    release notes include non-Windows support. The environment variable
+    `NODE_USE_SYSTEM_CA=1` is documented as added in v22.19.0 and v24.6.0, so on
+    the v22.15 to v22.18 lines use the flag, not the variable. An existing
+    `NODE_OPTIONS` value stays: append the flag to it.
   - Point Node at the company CA file: `NODE_EXTRA_CA_CERTS=<path to the PEM file>`,
     or `npm config set cafile <path to the PEM file>` for npm only.
   - Point npm at the company registry: `npm config set registry <URL>`. If the
