@@ -223,6 +223,57 @@ def test_calls_outside_a_live_group_are_kept(tmp_path):
     assert "member" not in r.state()["calls"]["c1"]
 
 
+ASYNC_MEMBER = """
+cflow: 2
+name: t
+nodes:
+  a: {prompt: A}
+procedures:
+  sub:
+    params: {n: {}}
+    body:
+      - timeout:
+          seconds: 30
+          do:
+            - {invoke: {procedure: probe, with: {target: x}, async: h}}
+            - {await: {of: [h]}}
+body:
+  group: {name: g, run: sub, limit: 2, limit_counts: live, do: a}
+"""
+
+
+def test_an_async_call_left_open_by_a_finished_member_is_kept_and_stopped(tmp_path, monkeypatch):
+    """A live member that ends while its async invoke still runs in a fork
+    (its timeout left the block, which cancels the handle) is folded, but the
+    call record stays: the clock reads it to stop the fork copy, and its
+    aborted callee leaves it as it is (claunch-z6uif, review i3)."""
+    from test_cflow2_invoke import PROBE, _clock, _scan
+
+    v2 = tmp_path / "proj" / ".claunch" / "workflows" / "v2"
+    (v2 / "probe.yaml").write_text(textwrap.dedent(PROBE), encoding="utf-8")
+    k = _clock(tmp_path, monkeypatch)
+    k.clock.scan(now=T0)
+    r = Run(tmp_path, ASYNC_MEMBER, scope="w1")
+    r.fork(1)
+    _scan(k, 3, T0 + 1)
+    rec = r.state()["calls"]["c1"]
+    assert (rec["handle"], rec["fork"]["status"], bool(rec["member"])) == ("h", "running", True)
+    runtime.status(cwd=r.cwd, scope=r.scope, now=T0 + 40)  # the member's timeout ends it
+    assert r.frame()["tally"]["outcomes"] == {"timeout": 1} and r.frame()["members"] == []
+    rec = r.state()["calls"]["c1"]
+    assert (rec["status"], rec["fork"]["stop"]) == ("cancelled", "requested")
+    assert r.events("calls_pruned") == []
+    _scan(k, 1, T0 + 41)
+    assert k.killed == [("w1", "w1-qf1")]
+    # the callee run was aborted with it: a late report is refused there, and
+    # the next tick of the calling run reads the kept record without error
+    nested = rec["nested"]["scope"]
+    with pytest.raises(runtime.FlowError, match="aborted"):
+        runtime.report("look", "ok", {"found": "late"}, cwd=r.cwd, scope=nested, now=T0 + 42)
+    runtime.status(cwd=r.cwd, scope=r.scope, now=T0 + 43)
+    assert r.state()["calls"]["c1"]["status"] == "cancelled"
+
+
 def test_call_ids_continue_after_the_highest_in_a_state_without_a_counter():
     state = {"calls": {f"c{n}": {} for n in (1, 2, 17)}}
     assert runtime._next_call_id(state) == "c18"
