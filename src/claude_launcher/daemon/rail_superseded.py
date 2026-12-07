@@ -16,25 +16,29 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
-from typing import Callable, Dict, Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 from .. import atomic
-from . import paths
+from . import kept_table, paths
 
 #: The name of the file the record lives in, in the session's directory.
 FILE = "rail-superseded.json"
 
-#: More sessions than this and the table starts over.
+#: The table's starting bound; past it the table sheds the records no read
+#: asked for since it last filled and grows (:class:`kept_table.KeptTable`,
+#: claunch-zb4uy).
 MAX_ROWS = 4096
 
 _lock = threading.Lock()
 #: name -> record (or None), read off disk once.
-_held: Dict[str, Optional[dict]] = {}
+_held = kept_table.KeptTable(MAX_ROWS)
 
 
 def forget() -> None:
-    """Drop every held record. For tests."""
+    """Drop every held record. For tests: a :data:`MAX_ROWS` the test set is
+    the table's bound from here on."""
     with _lock:
+        _held.floor = MAX_ROWS
         _held.clear()
 
 
@@ -80,6 +84,4 @@ def mark(name: str,
     if changed and record is not None:
         _save(name, record)
     with _lock:
-        if len(_held) >= MAX_ROWS:
-            _held.clear()
-        _held[name] = record
+        _held.keep(name, record)

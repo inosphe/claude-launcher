@@ -746,3 +746,85 @@ def test_rows_with_nothing_to_read_do_not_spend_the_first_reading_budget(
     for session in gone:
         assert "rail_commits" not in _kept(session, str(tmp_path / "gone"))
     assert _kept(real, str(chips_repo)).get("rail_commits")
+
+
+# --------------------------------------------------------------------------- #
+# more ended rows than the tables' bound (claunch-zb4uy)
+# --------------------------------------------------------------------------- #
+def _many(tmp_path, count):
+    cwd, path = _transcript(tmp_path)
+    path.write_text(_turn("m1", time.time() - 30, read=1_000, out=5) + "\n",
+                    encoding="utf-8")
+    return [_Session(SessionDef(name=f"s{i}", harness="claude", cwd=str(cwd),
+                                conversation_id=CID))
+            for i in range(count)], str(cwd)
+
+
+def test_a_list_with_more_ended_rows_than_the_bound_reads_no_row_file_twice(
+        home, tmp_path, monkeypatch):
+    """The live table was emptied whenever it reached ``MAX_ROWS``: with
+    4,340 ended rows against 4,096, every ``GET /api/sessions`` build read
+    each row's file off the disk again (1-2 s of ``row.exited``). A build
+    over more rows than the bound now answers the next build from memory."""
+    monkeypatch.setattr(exited_rows, "MAX_ROWS", 3)
+    exited_rows.forget()
+    sessions, cwd = _many(tmp_path, 5)
+    first = [_kept(s, cwd) for s in sessions]
+    loads = []
+    real = exited_rows._load_row
+    monkeypatch.setattr(exited_rows, "_load_row",
+                        lambda name: loads.append(name) or real(name))
+    again = [_kept(s, cwd) for s in sessions]
+    assert loads == []
+    assert again == first
+
+
+def test_a_row_no_build_asks_for_is_shed_when_the_table_fills(home, tmp_path, monkeypatch):
+    """The bound's purpose stays: a removed record's row goes the next time
+    the table fills, while the rows the builds keep asking for stay."""
+    monkeypatch.setattr(exited_rows, "MAX_ROWS", 3)
+    exited_rows.forget()
+    sessions, cwd = _many(tmp_path, 7)
+    for s in sessions[:4]:
+        _kept(s, cwd)  # fills past 3: nothing unread yet, the bound grows to 6
+    for s in sessions[1:4]:
+        _kept(s, cwd)  # s0 is no longer asked for (its record was removed)
+    for s in sessions[4:]:
+        _kept(s, cwd)  # s6 finds the table full again
+    assert "s0" not in exited_rows._rows
+    assert {f"s{i}" for i in range(1, 7)} == set(exited_rows._rows)
+
+
+def _merged_rail(name, created_at, exited_at):
+    from claude_launcher import session_commits
+
+    return {"v": session_commits.KEPT_VERSION, "session": name,
+            "created_at": created_at, "exited_at": exited_at, "common": None,
+            "stamp": "x", "prs": "[]",
+            "rows": [{"sha": "a" * 40, "short": "aaaaaaa", "state": "merged"}]}
+
+
+def test_priming_more_ended_rows_than_the_bound_reads_each_record_once(
+        home, tmp_path, monkeypatch):
+    """``prime_rails`` read every unchanged record off the disk and kept
+    none of them, so each build's ``_attach_rail`` read the file again, and
+    the next build primed from the disk once more (claunch-zb4uy)."""
+    monkeypatch.setattr(exited_rows, "MAX_ROWS", 3)
+    exited_rows.forget()
+    sessions = []
+    for i in range(5):
+        s = _Session(SessionDef(name=f"r{i}", harness="claude", cwd=str(tmp_path)))
+        s.created_at = "2026-10-14T05:00:00+00:00"
+        exited_rows._save_rail(s.sdef.name,
+                               _merged_rail(s.sdef.name, s.created_at, s.exited_at))
+        sessions.append(s)
+    loads = []
+    real = exited_rows._load_rail
+    monkeypatch.setattr(exited_rows, "_load_rail",
+                        lambda name: loads.append(name) or real(name))
+    assert exited_rows.prime_rails(sessions) == 5
+    assert sorted(loads) == [f"r{i}" for i in range(5)]
+    for s in sessions:
+        exited_rows._attach_rail(s, {"name": s.sdef.name}, str(tmp_path))
+    assert exited_rows.prime_rails(sessions) == 5
+    assert len(loads) == 5  # neither the attach nor the second build read a file
