@@ -139,3 +139,14 @@ def test_run_proc_stamps_the_time_of_the_last_output(tmp_path):
         cwd=tmp_path, env=None, state=state))
     assert code == 0 and out.split() == ["a", "b"]
     assert isinstance(state["last_output"], float)
+
+
+def test_the_suite_runs_in_its_own_process_group_on_both_platforms():
+    """On Windows a suite that shares the worker's console passes a console
+    control event on to the worker (claunch-ud8ih)."""
+    import subprocess
+
+    assert test_exec._proc_group_kwargs("posix") == {"start_new_session": True}
+    nt = test_exec._proc_group_kwargs("nt")
+    assert nt == {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)}
+    assert nt["creationflags"] & 0x200

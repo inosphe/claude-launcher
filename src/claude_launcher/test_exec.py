@@ -423,6 +423,20 @@ def _link_scan(top: Path) -> "tuple[Optional[str], list[Path]]":
     return None, venvs
 
 
+def _proc_group_kwargs(os_name: Optional[str] = None) -> dict:
+    """``Popen`` arguments that put the child in a process group of its own.
+
+    POSIX: its own session, so :func:`_kill` can end the group. Windows: its
+    own process group (``CREATE_NEW_PROCESS_GROUP``). Without it the child
+    shares the worker's console, and a console control event the suite raises
+    (``os.kill(pid, 0)`` is ``CTRL_C_EVENT`` on Windows) reaches the worker
+    too and stops it with "the worker is stopping" (claunch-ud8ih). The group
+    is ended by :func:`kill_tree` (``taskkill /T``), not by Ctrl-C."""
+    if (os_name or os.name) != "nt":
+        return {"start_new_session": True}
+    return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)}
+
+
 async def _run_proc(argv, *, cwd, env, state: dict, timeout: Optional[float] = None,
                     kill=None, on_output: Optional[Callable[[str], None]] = None):
     """Run ``argv`` with stdout and stderr together; the process is kept in
@@ -431,7 +445,7 @@ async def _run_proc(argv, *, cwd, env, state: dict, timeout: Optional[float] = N
     ``on_output`` is given the output as it comes, decoded (a test worker's
     live log, claunch-i5bqz.26); the whole output is returned either way."""
     kill = kill or _kill
-    kwargs = {"start_new_session": True} if os.name != "nt" else {}
+    kwargs = _proc_group_kwargs()
     proc = await asyncio.create_subprocess_exec(
         *[str(a) for a in argv], cwd=str(cwd), env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, **kwargs)
