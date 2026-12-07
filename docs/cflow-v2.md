@@ -1008,7 +1008,7 @@ body:
 | `try` | `try: T, catch: {OUTCOME: T}, finally: T` | 결과 종류로 예외 경로를 처리하고, 마지막에 정리 트리를 실행 |
 | `call` | `call: PROC, with: {…}, bind: VAR` | 프로시저 호출. 컴파일 시 펼친다 |
 | `wait` | `wait: {probe: CMD, poll: S 또는 {seconds, strategy, max}, seconds: N 또는 {seconds, strategy, max}, undecided_max: K, wake: {from, types, signals}, describe: …}`, `wait: {checks: [{id, describe, probe}], …}` 또는 `wait: {seconds: N}` | 외부 신호 대기(아래 「wait」) |
-| `group` | `group: {name, run: PROC, limit, settle, member_executor, allow, do: T}` | 동적 분기. `do` 실행 중 에이전트가 `fork`로 멤버를 추가하고, `do`를 떠나기 전에 합류. `member_executor`(실행 주체 목록)가 있으면 멤버마다 위임 지점이 된다(6.4의 `fork`). `allow`(식)가 거짓이면 `flow_fork`를 거절하고 `can_fork`가 false다 — `do`는 그대로 돌고 멤버 없이 합류한다 |
+| `group` | `group: {name, run: PROC, limit, limit_counts, settle, member_executor, allow, do: T}` | 동적 분기. `do` 실행 중 에이전트가 `fork`로 멤버를 추가하고, `do`를 떠나기 전에 합류. `member_executor`(실행 주체 목록)가 있으면 멤버마다 위임 지점이 된다(6.4의 `fork`). `allow`(식)가 거짓이면 `flow_fork`를 거절하고 `can_fork`가 false다 — `do`는 그대로 돌고 멤버 없이 합류한다. `limit_counts`(claunch-z6uif)는 `limit`이 세는 것이다: `all`(기본, 키가 없을 때와 같다)은 지금까지 fork한 멤버 전부, `live`는 결과가 없는(진행 중) 멤버만이다. `live` 그룹은 끝난 멤버의 `with`·결과와 그 멤버가 만든 끝난 호출 기록(`calls`; 열린 호출·비동기 핸들·masked_fail이 있는 호출은 남는다)을 런 state에서 빼고 저널(`group_member_done`, `calls_pruned`)에만 남기며, 합류는 끝난 결과의 집계(`tally`: 개수·결과 종류별 수·첫 결과·첫 실패)로 판정한다 — 합류 값은 `{do, members: [], settled: <집계>}`다. 상태의 groups 항목에 `limit_counts`·`live`·`finished`가 붙는다. 합류 값의 멤버 목록을 읽는 그룹에는 쓰지 않는다 |
 
 모든 조합자 매핑에 붙일 수 있는 공통 키:
 
@@ -4533,7 +4533,7 @@ wait 노드에는 `undecided_max`가 붙는다.
 | `timeout` | 시간 전이를 가진 복합 상태 | `child`, `seconds`, `else` |
 | `try` | 복합 상태 + 결과 전이 | `child`, `catch: {outcome: child}`, `finally` |
 | `wait` | 외부 이벤트 대기 원자 상태 | `probe`, `poll`(`poll_pace`), `seconds`(`seconds_pace`), `undecided_max`, `wake`, `describe`; `wait until`이면 `until`, `consume`; 타이머면 `backoff`(`same`, `factor`, `max`), `park` |
-| `group` | 동적 병렬 영역 | `child`, `member`(펼친 프로시저의 루트), `limit`, `settle`, `name` |
+| `group` | 동적 병렬 영역 | `child`, `member`(펼친 프로시저의 루트), `limit`, `limit_counts`(쓴 때만), `settle`, `name` |
 | `control` | 전이 | `op`(continue/break/raise/return/end), `target`, `outcome`, `value` |
 | `scope` | `call`을 펼친 복합 상태 | `proc`, `child`, `with`, `bind`, `params`(블록 param 제외), `returns` |
 

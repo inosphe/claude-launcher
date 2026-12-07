@@ -2152,8 +2152,87 @@ def _group_child_done(r: Run, iid: str, child: str, role: str, outcome: str, val
     _group_try_settle(r, iid)
 
 
+def _group_counts_live(node: ir.Node) -> bool:
+    """The group's ``limit`` counts its running members (claunch-z6uif)."""
+    return node.get("limit_counts") == ir.LIMIT_COUNTS_LIVE
+
+
+def group_counted(frame: Dict[str, Any], node: ir.Node) -> int:
+    """How many members a group's ``limit`` sees now: every member forked
+    (``limit_counts`` absent or ``all``), or only those without a result
+    (``live``). A ``live`` group's frame may still hold finished members --
+    a run whose definition gained the key, before :func:`_group_fold` --
+    and they are not counted."""
+    members = frame.get("members") or []
+    if not _group_counts_live(node):
+        return len(members)
+    results = frame.get("results") or {}
+    return sum(1 for m in members if m["instance"] not in results)
+
+
+def _group_full(frame: Dict[str, Any], node: ir.Node) -> bool:
+    limit = int(node.get("limit") or 0)
+    return bool(limit) and group_counted(frame, node) >= limit
+
+
+def _group_fold(r: Run, gid: str) -> None:
+    """A ``live`` group keeps only its running members: each finished one
+    leaves ``members``/``results``/``order`` for the frame's ``tally``, which
+    is all :func:`_group_try_settle` needs, and the journal keeps its
+    ``with`` and result (``group_member_done``). The finished calls it made
+    leave ``calls`` with it (:func:`_prune_member_calls`). Folds every
+    finished member at once, so a frame written before the group gained
+    ``limit_counts: live`` is folded by its first fork or member end."""
+    node = r.node_of(gid)
+    if not _group_counts_live(node):
+        return
+    frame = r.inst[gid]["frame"]
+    results = frame.get("results") or {}
+    done = [m for m in frame.get("order") or [] if m in results]
+    if not done:
+        return
+    tally = frame.setdefault("tally", {"count": 0, "ok": 0, "outcomes": {},
+                                       "first": None, "first_bad": None})
+    withs = {m["instance"]: m.get("with") for m in frame.get("members") or []}
+    for m in done:
+        res = results.pop(m)
+        out = str(res.get("outcome"))
+        tally["count"] += 1
+        tally["outcomes"][out] = tally["outcomes"].get(out, 0) + 1
+        if out == ir.OUTCOME_OK:
+            tally["ok"] += 1
+        elif tally["first_bad"] is None:
+            tally["first_bad"] = out
+        if tally["first"] is None:
+            tally["first"] = out
+        r.emit("group_member_done", node=node.id, instance=gid, member=m,
+               args=withs.get(m), outcome=out, value=res.get("value"))
+        _prune_member_calls(r, m)
+    gone = set(done)
+    frame["members"] = [m for m in frame.get("members") or [] if m["instance"] not in gone]
+    frame["order"] = [m for m in frame.get("order") or [] if m not in gone]
+
+
+def _tally_final(mode: str, tally: Dict[str, Any]) -> str:
+    """:func:`_settle_final` read off a ``live`` group's tally (the members
+    folded in finishing order)."""
+    if not tally.get("count"):
+        return ir.OUTCOME_OK
+    base, _, k = (mode or ir.SETTLE_ALL_SETTLED).partition(":")
+    if base == ir.SETTLE_ALL:
+        return tally.get("first_bad") or ir.OUTCOME_OK
+    if base == ir.SETTLE_RACE:
+        return tally.get("first") or ir.OUTCOME_OK
+    if base == ir.SETTLE_ANY:
+        return ir.OUTCOME_OK if tally.get("ok") else ir.OUTCOME_FAIL
+    if base == ir.SETTLE_QUORUM:
+        return ir.OUTCOME_OK if int(tally.get("ok") or 0) >= int(k or 1) else ir.OUTCOME_FAIL
+    return ir.OUTCOME_OK
+
+
 def _group_try_settle(r: Run, iid: str) -> None:
     node = r.node_of(iid)
+    _group_fold(r, iid)
     frame = r.inst[iid]["frame"]
     if frame.get("do") is None:
         return
@@ -2161,14 +2240,23 @@ def _group_try_settle(r: Run, iid: str) -> None:
     if any(m not in frame["results"] for m in members):
         return
     settle = str(node.get("settle") or ir.SETTLE_ALL_SETTLED)
-    outcome = _settle_final(settle, members, frame["results"], frame["order"])
-    value = {
-        "do": frame["do"]["value"],
-        "members": [{"instance": m["instance"], "with": m["with"],
-                     **frame["results"][m["instance"]]} for m in frame["members"]],
-    }
+    if _group_counts_live(node):
+        # folded above: every member that finished is in the tally
+        tally = frame.get("tally") or {"count": 0, "ok": 0, "outcomes": {},
+                                       "first": None, "first_bad": None}
+        outcome = _tally_final(settle, tally)
+        value = {"do": frame["do"]["value"], "members": [], "settled": tally}
+        count = int(tally.get("count") or 0)
+    else:
+        outcome = _settle_final(settle, members, frame["results"], frame["order"])
+        value = {
+            "do": frame["do"]["value"],
+            "members": [{"instance": m["instance"], "with": m["with"],
+                         **frame["results"][m["instance"]]} for m in frame["members"]],
+        }
+        count = len(members)
     r.emit("group_settled", node=node.id, instance=iid, outcome=outcome,
-           members=len(members), settle=settle)
+           members=count, settle=settle)
     _complete(r, iid, outcome, value)
 
 
@@ -5272,9 +5360,11 @@ def fork(group: Optional[str], with_: Optional[Dict[str, Any]] = None, *,
         if frame.get("phase") != "do":
             raise FlowError(f"group {n.get('name')} is joining; members can be added only while "
                             f"its do-part runs")
-        limit = int(n.get("limit") or 0)
-        if limit and len(frame["members"]) >= limit:
-            raise FlowError(f"group {n.get('name')} is at its limit of {limit} members")
+        _group_fold(r, gid)
+        if _group_full(frame, n):
+            what = "running members" if _group_counts_live(n) else "members"
+            raise FlowError(f"group {n.get('name')} is at its limit of "
+                            f"{int(n.get('limit'))} {what}")
         if not _group_allows(r, gid, n):
             raise FlowError(f"group {n.get('name')} does not take members in this run "
                             f"(allow: {n.get('allow')} is false)")
@@ -5563,7 +5653,7 @@ def _open_call(r: Run, iid: str, tnode: ir.Node, procedure: str, chart: ir.Chart
                         f"so nobody could drive the callee")
     chain = _call_chain(r.state)
     calls = r.state.setdefault("calls", {})
-    cid = f"c{len(calls) + 1}"
+    cid = _next_call_id(r.state)
     sub = call_scope(r.store.scope, cid)
     returns = json.loads(json.dumps(chart.returns or {ir.OUTCOME_OK: {}}))
     rec: Dict[str, Any] = {
@@ -5586,6 +5676,9 @@ def _open_call(r: Run, iid: str, tnode: ir.Node, procedure: str, chart: ir.Chart
         # drives it twice. ``queued_ts`` is the FIFO key of the fork pool.
         rec["fork"] = {"status": FORK_QUEUED, "queued_at": store_mod.utcnow(),
                        "queued_ts": r.now}
+    member = _live_member_of(r, iid)
+    if member:
+        rec["member"] = member
     calls[cid] = rec
     frame = r.inst[iid]["frame"]
     frame.pop("call_result", None)
@@ -5708,6 +5801,56 @@ def call(procedure: str, node: Optional[str] = None, with_: Optional[Dict[str, A
     payload = status(cwd=cwd, scope=scope, now=now, tick=False)
     payload["called"] = out
     return payload
+
+
+def _next_call_id(state: Dict[str, Any]) -> str:
+    """The next dynamic call's id. Numbered by ``calls_seq``, not by how many
+    records ``calls`` holds: a ``live`` group drops its finished members'
+    calls (claunch-z6uif), and a count would hand out an id again -- and with
+    it the callee's run slot ``<scope>~c<n>``. A state written before the
+    counter starts after the highest ``c<n>`` it holds."""
+    seq = state.get("calls_seq")
+    if not isinstance(seq, int) or isinstance(seq, bool):
+        seq = max((int(k[1:]) for k in (state.get("calls") or {})
+                   if isinstance(k, str) and k[:1] == "c" and k[1:].isdigit()), default=0)
+    seq += 1
+    state["calls_seq"] = seq
+    return f"c{seq}"
+
+
+def _live_member_of(r: Run, iid: str) -> Optional[str]:
+    """The innermost member of a ``live`` group that ``iid`` runs in, if any:
+    a call made there is dropped from ``calls`` once that member finished."""
+    cur = iid
+    while cur and cur in r.inst:
+        inst = r.inst[cur]
+        parent = inst.get("parent")
+        if inst.get("role") == "member" and parent in r.inst \
+                and _group_counts_live(r.node_of(parent)):
+            return cur
+        cur = parent
+    return None
+
+
+def _prune_member_calls(r: Run, member: str) -> None:
+    """Drop the finished calls a folded ``live`` group member made (the
+    journal keeps ``call_started``/``call_returned``). Kept: an open call, an
+    async one (its handle may still be awaited) and one with a masked failure
+    -- the engine, the daemon clock (its notification) and the session rail
+    (daemon/cflow2_web.py's masked list) still read each of them."""
+    calls = r.state.get("calls") or {}
+    gone = []
+    for cid, rec in list(calls.items()):
+        if not isinstance(rec, dict) or rec.get("member") != member:
+            continue
+        if rec.get("status") == CALL_OPEN or rec.get("handle"):
+            continue
+        if rec.get("masked_fail"):
+            continue
+        del calls[cid]
+        gone.append(cid)
+    if gone:
+        r.emit("calls_pruned", member=member, calls=gone)
 
 
 def _call_result(r: Run, rec: Dict[str, Any], status_: Optional[str], outcome: Any,
@@ -9748,9 +9891,15 @@ def describe(r: Run) -> Dict[str, Any]:
             groups.append({
                 "instance": iid, "node": node.id, "name": node.get("name"),
                 "limit": node.get("limit"), "members": len(frame.get("members") or []),
-                "can_fork": frame.get("phase") == "do" and len(frame.get("members") or [])
-                < int(node.get("limit") or 1 << 30) and _group_allows(r, iid, node),
+                "can_fork": frame.get("phase") == "do" and not _group_full(frame, node)
+                and _group_allows(r, iid, node),
             })
+            if _group_counts_live(node):
+                # claunch-z6uif: the limit counts these; finished ones are tallied
+                groups[-1]["limit_counts"] = ir.LIMIT_COUNTS_LIVE
+                groups[-1]["live"] = group_counted(frame, node)
+                groups[-1]["finished"] = int((frame.get("tally") or {}).get("count") or 0) \
+                    + len(frame.get("members") or []) - groups[-1]["live"]
             if r.chart.node(node.get("member")).executor:
                 groups[-1]["member_executor"] = list(r.chart.node(node.get("member")).executor)
     dels = []

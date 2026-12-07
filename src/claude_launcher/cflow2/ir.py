@@ -126,6 +126,16 @@ SETTLE_ANY = "any"                # first ok decides; all non-ok -> fail
 SETTLE_QUORUM = "quorum"          # spelled quorum:K -- K ok decide
 SETTLE_MODES = (SETTLE_ALL, SETTLE_ALL_SETTLED, SETTLE_RACE, SETTLE_ANY, SETTLE_QUORUM)
 
+# A group's ``limit_counts`` (claunch-z6uif): what its ``limit`` counts.
+# ``all`` (the default, also the meaning when the key is absent): every member
+# forked so far. ``live``: the members still running -- a finished member
+# frees its place, and its ``with``/result leave the run state (the journal
+# keeps them) with the finished calls it made; the group's settle reads a
+# tally of the finished outcomes instead of the member list.
+LIMIT_COUNTS_ALL = "all"
+LIMIT_COUNTS_LIVE = "live"
+LIMIT_COUNTS = (LIMIT_COUNTS_ALL, LIMIT_COUNTS_LIVE)
+
 CTL_CONTINUE = "continue"
 CTL_BREAK = "break"
 CTL_RAISE = "raise"
