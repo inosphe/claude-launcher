@@ -10370,6 +10370,7 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
         page_names = {s.sdef.name for s in sessions}
     held = (await asyncio.to_thread(gates.open_sessions)) if gates is not None else None
     pairs = []
+    pointers = []
     settled = []
     filed = []
     lifecycle = {}
@@ -10394,6 +10395,13 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
                 filed.append((name, cwd))
             elif held is not None and ended and name not in held:
                 settled.append((name, cwd))
+            elif ended and not everything:
+                # The default answer draws this row as a stub (scope, status,
+                # lifecycle), so its first read in this process is the state
+                # file alone; the full entry and the registry comparison
+                # follow on later polls (``rail_entries`` ``pointers``,
+                # claunch-lrt95.14).
+                pointers.append((name, cwd))
             else:
                 pairs.append((name, cwd))
             lifecycle[name] = {
@@ -10414,7 +10422,7 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
         clock = request.app.get("cflow2_clock")
         if clock is not None:
             filed_names = {name for name, _ in filed} | left_out
-            here = {(name, cflow_state.resolve_cwd(cwd)) for name, cwd in pairs}
+            here = {(name, cflow_state.resolve_cwd(cwd)) for name, cwd in pairs + pointers}
             for name, cwd in clock.slot_pairs(None):
                 if name in filed_names or (name, cflow_state.resolve_cwd(cwd)) in here:
                     continue
@@ -10424,7 +10432,7 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
                     continue  # another page's session (or none's)
                 pairs.append((name, cwd))
         rows = cflow2_web.rail_entries(pairs, registry=gates, settled=settled,
-                                       filed=filed)
+                                       filed=filed, pointers=pointers)
         if gates is not None:
             gate_registry.annotate(rows, gates)
         # The leader's sweep-script bar (claunch-jkrxm): per repository, a

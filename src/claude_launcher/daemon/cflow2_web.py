@@ -22,8 +22,9 @@ import logging
 import os
 import re
 import threading
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote
 
 from ..cflow import state as cflow_state
@@ -1940,6 +1941,23 @@ _RAIL: Dict[Tuple[str, str], Tuple[Any, Optional[dict]]] = {}
 #: compared read (a respawn) recomputes it and syncs.
 _UNCOMPARED = object()
 
+#: Keys of ``_RAIL`` whose entry is a pointer read (:func:`_rail_pointer`):
+#: the state file alone, no chart and no gate registry comparison
+#: (claunch-lrt95.14). Only the default rail poll serves such an entry, as the
+#: stub it draws for an ended session; every other read treats it as a miss.
+_RAIL_LIGHT: set = set()
+
+#: Pointer reads still owed their full entry and registry comparison,
+#: ``(cwd, scope) -> session``, oldest first. The default rail poll works them
+#: off within :data:`RAIL_UPGRADE_BUDGET_S` per call.
+_RAIL_OWED: Dict[Tuple[str, str], str] = {}
+
+#: Thread CPU seconds one rail call spends on owed full entries (at least one
+#: entry per call). A full entry costs 13-22 ms of CPU, most of it parsing a
+#: chart of 250 KB to 3 MB; 300 of them on the first poll after a restart were
+#: 7.3 s of CPU, 67 s of wall time on the loaded machine (claunch-lrt95.14).
+RAIL_UPGRADE_BUDGET_S = 0.05
+
 
 def _rail_stamp(cwd: str, scope: str) -> Any:
     st = store2.RunStore(cwd, scope)
@@ -1957,7 +1975,8 @@ def _rail_stamp(cwd: str, scope: str) -> Any:
 def rail_entries(sessions: Sequence[Tuple[str, str]], *, registry: Any = None,
                  force: bool = False, now: Optional[float] = None,
                  settled: Sequence[Tuple[str, str]] = (),
-                 filed: Sequence[Tuple[str, str]] = ()) -> Dict[str, dict]:
+                 filed: Sequence[Tuple[str, str]] = (),
+                 pointers: Sequence[Tuple[str, str]] = ()) -> Dict[str, dict]:
     """``GET /api/cflow2/rail``: ``{session: rail_entry}`` for each
     ``(session, cwd)`` that drives a v2 run; sessions without one are left
     out.
@@ -1982,13 +2001,47 @@ def rail_entries(sessions: Sequence[Tuple[str, str]], *, registry: Any = None,
     their gates were closed when they were filed away, and reading their run
     must not open them again. Their cache entry is marked uncompared, so a
     respawn's first read recomputes it and the registry opens what the run
-    still owes."""
+    still owes.
+
+    ``pointers`` are ``(session, cwd)`` of ended sessions whose row the caller
+    answers as a stub (the default rail poll's ``_rail_exited_stub``:
+    scope, status, lifecycle). They are read like ``sessions`` -- a stamp
+    each, recomputed and compared when their files change -- except the
+    first read in this process: that one reads the state file alone
+    (:func:`_rail_pointer`) and leaves the full entry and its registry
+    comparison owed (claunch-lrt95.14). A full entry parses the run's chart
+    (250 KB to 3 MB, a different one for nearly every run), and the 300 ended
+    sessions the poll carries after a restart cost 7.3 s of CPU -- 67 s on the
+    loaded machine -- in one request, for four fields each. The owed entries
+    are worked off by later calls that pass ``pointers``, within
+    :data:`RAIL_UPGRADE_BUDGET_S` each, so the comparison a first read did
+    before still happens, a few polls later. Any other read of such a
+    session (``sessions``, ``settled``, ``filed``, the clock's comparison)
+    finds no usable entry and computes the full one."""
     from . import gate_registry
 
     if registry is None:
         registry = gate_registry.active()
     out: Dict[str, dict] = {}
-    for name, cwd in sessions:
+
+    def full(name: str, cwd: str, key: Tuple[str, str], stamp: Any) -> Optional[dict]:
+        entry = rail_entry(cwd, name)
+        _RAIL[key] = (stamp, entry)
+        _RAIL_LIGHT.discard(key)
+        _RAIL_OWED.pop(key, None)
+        if registry is not None:
+            try:
+                registry.sync(name, cwd, name, entry, now=now)
+            except Exception:  # noqa: BLE001 - the rail still answers
+                log.exception("gate registry sync of %s/%s failed", cwd, name)
+                # Read again next time: the comparison is owed.
+                _RAIL.pop(key, None)
+        return entry
+
+    stamps: Dict[Tuple[str, str], Any] = {}
+    marked = [(name, cwd, False) for name, cwd in sessions]
+    marked += [(name, cwd, True) for name, cwd in pointers]
+    for name, cwd, pointer in marked:
         if not name or not cwd:
             continue
         key = (cwd, name)
@@ -1996,29 +2049,38 @@ def rail_entries(sessions: Sequence[Tuple[str, str]], *, registry: Any = None,
             stamp = _rail_stamp(cwd, name)
         except (OSError, ValueError):
             continue
+        stamps[key] = stamp
         hit = _RAIL.get(key)
         if stamp[0] is None:
             _RAIL.pop(key, None)
+            _RAIL_LIGHT.discard(key)
+            _RAIL_OWED.pop(key, None)
             if registry is not None and (hit is not None or force):
                 try:
                     registry.sync(name, cwd, name, None, now=now)
                 except Exception:  # noqa: BLE001 - the rail still answers
                     log.exception("gate registry sync of %s/%s failed", cwd, name)
             continue
-        if hit is not None and hit[0] == stamp and not force:
+        light = key in _RAIL_LIGHT
+        if hit is not None and hit[0] == stamp and not force and (pointer or not light):
             entry = hit[1]
+        elif pointer and not force and (hit is None or light):
+            # Never read in this process (or read only as a pointer): the
+            # stub needs the state file alone. The full entry and its
+            # registry comparison are owed, worked off below.
+            entry = _rail_pointer(cwd, name)
+            if entry is None:
+                entry = full(name, cwd, key, stamp)
+            else:
+                _RAIL[key] = (stamp, entry)
+                _RAIL_LIGHT.add(key)
+                _RAIL_OWED.setdefault(key, name)
         else:
-            entry = rail_entry(cwd, name)
-            _RAIL[key] = (stamp, entry)
-            if registry is not None:
-                try:
-                    registry.sync(name, cwd, name, entry, now=now)
-                except Exception:  # noqa: BLE001 - the rail still answers
-                    log.exception("gate registry sync of %s/%s failed", cwd, name)
-                    # Read again next time: the comparison is owed.
-                    _RAIL.pop(key, None)
+            entry = full(name, cwd, key, stamp)
         if entry is not None:
             _merge_rail_row(out, name, entry)
+    if pointers:
+        _work_off_owed(full, stamps)
     once = [(name, cwd, True) for name, cwd in settled]
     once += [(name, cwd, False) for name, cwd in filed]
     for name, cwd, compare in once:
@@ -2026,6 +2088,8 @@ def rail_entries(sessions: Sequence[Tuple[str, str]], *, registry: Any = None,
             continue
         key = (cwd, name)
         hit = _RAIL.get(key)
+        if key in _RAIL_LIGHT:
+            hit = None  # a pointer read holds none of the row's body
         if hit is None or (compare and hit[0] is _UNCOMPARED):
             try:
                 stamp = _rail_stamp(cwd, name)
@@ -2033,6 +2097,8 @@ def rail_entries(sessions: Sequence[Tuple[str, str]], *, registry: Any = None,
                 continue
             hit = (stamp, rail_entry(cwd, name) if stamp[0] is not None else None)
             _RAIL[key] = hit if compare else (_UNCOMPARED, hit[1])
+            _RAIL_LIGHT.discard(key)
+            _RAIL_OWED.pop(key, None)
             if compare and registry is not None and hit[1] is not None:
                 # Read for the first time in this process: a gate it still
                 # owes is recorded (and the next poll reads it as held).
@@ -2110,6 +2176,55 @@ def forget_rail(name: str) -> None:
     lifecycle hook closed its gates without its run file changing."""
     for key in [k for k in list(_RAIL) if k[1] == name]:
         _RAIL.pop(key, None)
+        _RAIL_LIGHT.discard(key)
+        _RAIL_OWED.pop(key, None)
+
+
+def _rail_pointer(cwd: str, scope: str) -> Optional[dict]:
+    """An ended session's rail entry from its state file alone: what the
+    default poll's stub draws (``scope``, ``status``) and what the rest of
+    the answer reads off a row (``run``, ``workflow``, ``cwd``), with the
+    person-facing lists empty. None when the state cannot be read -- the
+    caller then computes the full entry, error row included."""
+    try:
+        st = store2.RunStore(cwd, scope)
+        if not st.exists():
+            return None
+        state = st.load_state()
+    except Exception:  # noqa: BLE001 - the full read reports it
+        return None
+    return {"cwd": str(st.cwd), "scope": st.scope, "run": state.get("run_id"),
+            "workflow": state.get("workflow"), "status": state.get("status"),
+            "current": [], "owed": [], "optional": [], "gated": False,
+            "blocking": False, "answers": [], "urgent_asks": [], "subprocs": []}
+
+
+def _work_off_owed(full: Callable[..., Optional[dict]],
+                   stamps: Dict[Tuple[str, str], Any]) -> None:
+    """Compute owed full entries (pointer reads, oldest first) until this
+    call has spent :data:`RAIL_UPGRADE_BUDGET_S` of thread CPU, at least one.
+    An entry whose files changed since its pointer read is computed at its
+    current stamp; one whose run is gone is dropped (the next read of it
+    sees no run and closes its gates). ``stamps`` are the ones this call
+    already read: such an entry is computed at that stamp, without a second
+    ``stat``."""
+    began = time.thread_time()
+    while _RAIL_OWED:
+        try:
+            key = next(iter(_RAIL_OWED))
+            name = _RAIL_OWED.pop(key)
+        except (StopIteration, KeyError, RuntimeError):
+            break  # another poll took it
+        cwd = key[0]
+        try:
+            stamp = stamps[key] if key in stamps else _rail_stamp(cwd, name)
+        except (OSError, ValueError):
+            continue
+        if stamp[0] is None:
+            continue
+        full(name, cwd, key, stamp)
+        if time.thread_time() - began >= RAIL_UPGRADE_BUDGET_S:
+            break
 
 
 def _epoch(value: Any) -> Optional[float]:

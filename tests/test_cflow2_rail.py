@@ -214,6 +214,8 @@ def proj(home, tmp_path, monkeypatch):
     (v2 / "raceopt.yaml").write_text(RACEOPT, encoding="utf-8")
     monkeypatch.setattr(layers, "package_dir", lambda: tmp_path / "no-package-v2")
     monkeypatch.setattr(cflow2_web, "_RAIL", {})
+    monkeypatch.setattr(cflow2_web, "_RAIL_LIGHT", set())
+    monkeypatch.setattr(cflow2_web, "_RAIL_OWED", {})
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     monkeypatch.chdir(d)
     return d
@@ -1763,3 +1765,121 @@ def test_rail_entry_carries_the_session_run_number(proj):
     runtime.start(layers.load("loopy", cwd), cwd=cwd, scope="s1", caps={})
     r = _rail(cwd, "s1")["s1"]
     assert (r["workflow"], r["session_run"]) == ("loopy", 2)
+
+
+def _ended_askers(cwd, n):
+    """``n`` runs that each still owe an ask a person must answer."""
+    names = [f"ended{i}" for i in range(n)]
+    for name in names:
+        runtime.start(layers.load("askme", cwd), cwd=cwd, scope=name, caps={})
+    return names
+
+
+def test_an_ended_pointer_is_read_from_its_state_first_and_in_full_later(
+        proj, tmp_path, monkeypatch):
+    """claunch-lrt95.14: the default poll draws an ended session as a stub, so
+    its first read in this process is the state file alone -- no chart, no
+    registry comparison. The full entries are owed and computed by later
+    polls, at least one per poll within ``RAIL_UPGRADE_BUDGET_S``, each
+    compared with the registry as the first read was before: after enough
+    polls every owed ask is recorded."""
+    executors.register(None)
+    cwd = str(proj)
+    try:
+        names = _ended_askers(cwd, 3)
+        registry = gate_registry.GateRegistry(tmp_path / "gates.db")
+        full_reads = []
+        real_entry = cflow2_web.rail_entry
+        monkeypatch.setattr(cflow2_web, "rail_entry",
+                            lambda c, s: full_reads.append(s) or real_entry(c, s))
+        monkeypatch.setattr(cflow2_web, "RAIL_UPGRADE_BUDGET_S", 0.0)
+        pointers = [(n, cwd) for n in names]
+
+        first = cflow2_web.rail_entries([], registry=registry, pointers=pointers)
+        # Every row answered, one full entry computed (the budget's floor).
+        assert set(first) == set(names)
+        assert len(full_reads) == 1
+        assert {r["status"] for r in first.values()} == {"waiting_approval"}
+        for row in first.values():
+            assert row["scope"].split("@")[0] in names and row["workflow"] == "askme"
+        assert len(registry.open_gates()) == 1
+
+        for _ in range(2):
+            cflow2_web.rail_entries([], registry=registry, pointers=pointers)
+        assert sorted(full_reads) == sorted(names)
+        assert set(registry.open_sessions()) == set(names)
+        # Nothing owed any more: an unchanged poll reads no run in full.
+        cflow2_web.rail_entries([], registry=registry, pointers=pointers)
+        assert len(full_reads) == 3
+    finally:
+        executors.register(None)
+
+
+def test_a_pointer_read_is_never_served_to_a_full_read(proj, tmp_path, monkeypatch):
+    """A pointer entry holds none of the row's body. A read that answers whole
+    rows (``sessions``, ``settled``) right after a pointer read computes the
+    full entry -- ``answers`` included -- rather than serve the cached
+    pointer."""
+    executors.register(None)
+    cwd = str(proj)
+    try:
+        (name,) = _ended_askers(cwd, 1)
+        registry = gate_registry.GateRegistry(tmp_path / "gates.db")
+        monkeypatch.setattr(cflow2_web, "RAIL_UPGRADE_BUDGET_S", 0.0)
+        monkeypatch.setattr(cflow2_web, "_work_off_owed", lambda full, stamps: None)
+        light = cflow2_web.rail_entries([], registry=registry, pointers=[(name, cwd)])
+        assert light[name]["answers"] == [] and light[name]["owed"] == []
+        whole = cflow2_web.rail_entries([(name, cwd)], registry=registry)
+        assert [a["kind"] for a in whole[name]["answers"]] == ["ask"]
+        assert not cflow2_web._RAIL_OWED, "the full read settled what was owed"
+        cflow2_web._RAIL.clear()
+        cflow2_web.rail_entries([], registry=registry, pointers=[(name, cwd)])
+        settled = cflow2_web.rail_entries([], registry=registry, settled=[(name, cwd)])
+        assert settled[name]["workflow"] == "askme" and settled[name]["current"]
+    finally:
+        executors.register(None)
+
+
+def test_the_poll_stub_is_the_same_from_a_pointer_and_from_a_full_entry(
+        proj, monkeypatch):
+    """The default answer's stub for an ended session does not change when
+    its owed full entry lands: a screen polling the rail cannot see which
+    one it was drawn from."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    executors.register(None)
+    cwd = str(proj)
+    try:
+        names = _ended_askers(cwd, 3)
+        sessions = [SimpleNamespace(sdef=SimpleNamespace(name=n, cwd=cwd),
+                                    status=lambda: "idle", exited=True)
+                    for n in names]
+        monkeypatch.setattr(cflow2_web, "RAIL_UPGRADE_BUDGET_S", 0.0)
+
+        async def run():
+            mgr = SessionManager(idle_threshold=0.5, scrollback=50, restore_default=True)
+            monkeypatch.setattr(mgr, "list", lambda *a, **k: sessions)
+            app = api_mod.build_app(mgr, "sekrit", started_at=time.monotonic())
+            gate_registry.backfill(app["gates"], sessions)
+            cflow2_web._RAIL.clear()
+            client = TestClient(TestServer(app))
+            await client.start_server()
+            try:
+                out = []
+                for _ in range(4):
+                    resp = await client.get("/api/cflow2/rail",
+                                            headers={"Authorization": "Bearer sekrit"})
+                    out.append((await resp.json())["rows"])
+                return out
+            finally:
+                await client.close()
+
+        polls = asyncio.run(run())
+        assert polls[0] and all(p == polls[0] for p in polls)
+        assert set(polls[0]) == set(names)
+        for row in polls[0].values():
+            assert set(row) == set(api_mod.RAIL_EXITED_FIELDS)
+            assert row["status"] == "waiting_approval"
+        assert not cflow2_web._RAIL_OWED
+    finally:
+        executors.register(None)
