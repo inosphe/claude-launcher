@@ -515,6 +515,41 @@ def _named_line() -> str:
             "how many you have not read.")
 
 
+def recipients_line(thread: dict, targets, reader: str, author: Optional[str] = None) -> str:
+    """Who one message was routed to, for the block typed into ``reader``
+    (claunch-jr04t): the participants it is typed into and those it is not,
+    each with its seat, so the reader can tell who already has it before
+    deciding to forward or broadcast it. ``targets`` is the route's
+    ``targets`` (:func:`install`'s ``session_mentions``); ``author`` -- the
+    writing session, None for the user -- is left out of both lists, since a
+    message is never typed back into its writer. The line states the route,
+    not each terminal's acceptance: a target that is asleep or ended still
+    gets it later (thread_notices, the wake queue)."""
+    owner = thread["session"]
+    guests = [g["session"] for g in thread.get("guests") or [] if isinstance(g, dict) and g.get("session")]
+    chosen = set(targets or [])
+
+    def seat(name: str) -> str:
+        role = "owner" if name == owner else "guest"
+        return f"{name} ({role}, you)" if name == reader else f"{name} ({role})"
+
+    order = [owner, *[g for g in guests if g != owner]]
+    typed = [seat(n) for n in order if n in chosen and n != author]
+    rest = [seat(n) for n in order if n not in chosen and n != author]
+    line = "  (recipients: typed into " + (", ".join(typed) or "nobody")
+    if rest:
+        line += "; not typed into " + ", ".join(rest) + " -- they see it only by reading the thread"
+    return line + "; the user reads every message in the pane)"
+
+
+def with_recipients(text: str, line: str) -> str:
+    """``text`` with the recipients line right under its head line, where a
+    reader meets it before the quoted body; the head line itself is left as
+    it is (daemon/chat_stream.py reads it)."""
+    head, sep, rest = text.partition("\n")
+    return head + "\n" + line + (sep + rest if sep else "")
+
+
 def guest_invited_text(thread: dict, by: str, guest: str = "") -> str:
     tid, owner = thread["id"], thread["session"]
     inviter = "the user" if by == thread_store.USER else f"session {by}"
@@ -1059,13 +1094,16 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         notice = notice or notice_id(thread, res.get("message"))
         if thread["session"] in targets:
             tell(res, thread["session"],
-                 user_wrote_text(thread, res["message"], reopened=res.get("reopened", False),
-                                 ask_qa=ask_qa, mentions=qa_mentions, note=note),
+                 with_recipients(user_wrote_text(thread, res["message"], reopened=res.get("reopened", False),
+                                                 ask_qa=ask_qa, mentions=qa_mentions, note=note),
+                                 recipients_line(thread, targets, thread["session"])),
                  notice=notice, thread=thread["id"])
         images = (res.get("message") or {}).get("images")
-        delivered = {g["session"]: deliver(g["session"], guest_user_wrote_text(thread, res["message"],
-                                                                              reopened=res.get("reopened", False),
-                                                                              note=note, guest=g["session"]),
+        delivered = {g["session"]: deliver(g["session"],
+                                           with_recipients(guest_user_wrote_text(thread, res["message"],
+                                                                                 reopened=res.get("reopened", False),
+                                                                                 note=note, guest=g["session"]),
+                                                           recipients_line(thread, targets, g["session"])),
                                            images, notice=notice, thread=thread["id"])
                      for g in thread.get("guests") or [] if g["session"] in targets}
         if delivered:
@@ -1087,6 +1125,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                 continue
             text = (guest_mentioned_text(thread, res["message"], actor, g["session"]) if guest
                     else owner_mentioned_text(thread, res["message"], actor, g["session"]))
+            text = with_recipients(text, recipients_line(thread, route["targets"], g["session"], actor))
             out[g["session"]] = deliver(g["session"], text, images, thread=thread["id"])
         if out:
             res["guests_delivered"] = out
@@ -2094,7 +2133,9 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         elif res.get("as") == thread_store.GUEST:
             route = await asyncio.to_thread(session_mentions, t, res["message"], actor)
             if t["session"] in route["targets"]:
-                tell(res, t["session"], guest_wrote_text(t, res["message"], actor))
+                tell(res, t["session"],
+                     with_recipients(guest_wrote_text(t, res["message"], actor),
+                                     recipients_line(t, route["targets"], t["session"], actor)))
             await asyncio.to_thread(mention_delivery, res, t, actor, guest=True, route=route)
         else:
             await asyncio.to_thread(mention_delivery, res, t, actor, guest=False)

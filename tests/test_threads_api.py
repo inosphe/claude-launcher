@@ -1073,6 +1073,72 @@ def test_mentions_route_a_message_to_the_sessions_it_names(tmp_path):
     run(tmp_path, scenario, names=("s1", "s2", "s3"))
 
 
+def test_a_delivered_block_names_who_the_message_was_typed_into(tmp_path):
+    """claunch-jr04t: every block a thread message is typed in as carries
+    one line naming the participants it was typed into and those it was not,
+    each with its seat, so the reader can decide whether to forward it. The
+    line sits right under the head (the head stays one line for chat_stream)
+    and follows the route: no mention -> the owner, @<guest> -> that guest,
+    @all -> everyone but the writer."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Design"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": "s2"})
+        await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": "s3"})
+
+        def line(name):
+            block = mgr.sessions[name].delivered[-1].splitlines()
+            assert block[0].startswith("[claunch thread ")
+            assert block[1].startswith("  (recipients: ")
+            return block[1]
+
+        # the user, no mention: the owner alone; both guests are left out
+        await req("POST", f"/api/threads/{tid}/messages", {"text": "which way?"})
+        assert line("s1") == ("  (recipients: typed into s1 (owner, you); not typed into s2 (guest), "
+                              "s3 (guest) -- they see it only by reading the thread; "
+                              "the user reads every message in the pane)")
+
+        # the user names one guest: that guest is told it alone has it
+        await req("POST", f"/api/threads/{tid}/messages", {"text": "@s2 어느 쪽?"})
+        assert line("s2").startswith("  (recipients: typed into s2 (guest, you); "
+                                     "not typed into s1 (owner), s3 (guest)")
+
+        # @all from the user: everyone has it, nobody is left out
+        await req("POST", f"/api/threads/{tid}/messages", {"text": "@all 모두"})
+        for name, me in (("s1", "s1 (owner, you)"), ("s2", "s2 (guest, you)"), ("s3", "s3 (guest, you)")):
+            ln = line(name)
+            assert me in ln and "not typed into" not in ln
+            assert ln.startswith("  (recipients: typed into s1 (owner")
+
+        # a guest writes to the owner: the writer is in neither list
+        await req("POST", f"/api/threads/{tid}/messages", {"session": "s2", "text": "option B"})
+        ln = line("s1")
+        assert ln.startswith("  (recipients: typed into s1 (owner, you); not typed into s3 (guest)")
+        assert "s2" not in ln
+
+        # a guest names the other guest: the owner is listed as not typed into
+        await req("POST", f"/api/threads/{tid}/messages", {"session": "s2", "text": "@s3 의견?"})
+        ln = line("s3")
+        assert ln.startswith("  (recipients: typed into s3 (guest, you); not typed into s1 (owner)")
+        assert "s2" not in ln
+
+        # the owner names both guests with @all: both lists skip the owner
+        await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "@all 정리"})
+        for name in ("s2", "s3"):
+            ln = line(name)
+            assert "typed into s2 (guest" in ln and "s3 (guest" in ln
+            assert "s1" not in ln and "not typed into" not in ln
+    run(tmp_path, scenario, names=("s1", "s2", "s3"))
+
+
+def test_recipients_line_without_guests_names_only_the_reader():
+    from claude_launcher.daemon import threads_api
+    thread = {"id": "th-x", "title": "t", "session": "s1", "guests": []}
+    assert threads_api.recipients_line(thread, ["s1"], "s1") == (
+        "  (recipients: typed into s1 (owner, you); the user reads every message in the pane)")
+    assert threads_api.with_recipients("head", "L") == "head\nL"
+    assert threads_api.with_recipients("head\nbody", "L") == "head\nL\nbody"
+
+
 def test_user_mention_keeps_a_guest_message_out_of_the_owner_terminal(tmp_path):
     """claunch-ikcvw: ``@user`` names the person reading the thread and no
     session. A guest writes it to answer the user alone -- with no mention the
