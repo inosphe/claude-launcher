@@ -39323,6 +39323,7 @@ function openSettings(section) {
   refreshSlowRequestSetting();
   refreshBgRenderSetting();
   refreshPeriodicStatsSetting();
+  refreshHeapCensusSetting();
   refreshHoldUntilSetting();
   refreshLoginLifetime();
   refreshSweepBatchSetting();
@@ -49844,6 +49845,7 @@ function renderWorkspaces() {
   view.appendChild(slowRequestSettingCard());
   view.appendChild(bgRenderSettingCard());
   view.appendChild(periodicStatsCard());
+  view.appendChild(heapCensusCard());
   view.appendChild(holdUntilCard());
   view.appendChild(loginLifetimeCard());
   view.appendChild(sweepBatchSettingCard());
@@ -53443,6 +53445,88 @@ function periodicStatsCard() {
   card.appendChild(row);
   if (st.isDefault) card.appendChild(el("p", "wf-note", "Default: on."));
   card.appendChild(el("p", "wf-note", periodicStatsNowLine(st.running)));
+  return card;
+}
+
+/* Heap census (claunch-lrt95.5) -- daemon.heap_census, read and written with
+   GET/PUT /api/heap-census-setting. On, the daemon walks its own structures
+   every ten minutes on a thread of its own and logs one 'heap census:' line
+   (RSS and the largest structures by attribute path) to daemon.log. Applies
+   from the next pass. */
+let heapCensusSetting = {
+  enabled: true, isDefault: true, running: null, last: null,
+  loaded: false, error: "", busy: false,
+};
+
+function takeHeapCensusSetting(data) {
+  Object.assign(heapCensusSetting, {
+    enabled: !!data.enabled, isDefault: !!data.default,
+    running: data.running === undefined || data.running === null ? null : !!data.running,
+    last: typeof data.last === "string" ? data.last : null,
+    loaded: true, error: "",
+  });
+}
+
+async function refreshHeapCensusSetting() {
+  try {
+    const resp = await api("/api/heap-census-setting");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeHeapCensusSetting(data);
+  } catch (err) {
+    heapCensusSetting.error = String(err);
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+async function saveHeapCensusSetting(enabled) {
+  heapCensusSetting.busy = true;
+  renderWorkspaces();
+  try {
+    const resp = await api("/api/heap-census-setting", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeHeapCensusSetting(data);
+  } catch (err) {
+    heapCensusSetting.error = String(err);
+  }
+  heapCensusSetting.busy = false;
+  renderWorkspaces();
+}
+
+function heapCensusCard() {
+  const st = heapCensusSetting;
+  const card = el("section", "ws-add heap-census-settings");
+  card.appendChild(el("h3", null, "Heap census"));
+  card.appendChild(el("p", "wf-note",
+    "Every ten minutes the daemon walks its own structures on a thread of its own and logs " +
+    "one 'heap census:' line to daemon.log: RSS, the objects visited, the seconds the pass " +
+    "took, and the largest structures by attribute path with their length and estimated size. " +
+    "Comparing those lines over the hours after a restart names the structure that grows with " +
+    "RSS. Applies from the next pass, no restart. Same as daemon.heap_census."));
+  if (st.error) card.appendChild(el("p", "error", st.error));
+  if (!st.loaded) {
+    card.appendChild(el("p", "wf-note", "Reading…"));
+    return card;
+  }
+  const row = el("div", "ws-add-row");
+  const label = el("label", null, "Log the heap census ");
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.id = "heap-census-enabled";
+  input.checked = !!st.enabled;
+  input.disabled = st.busy;
+  input.addEventListener("change", () => saveHeapCensusSetting(input.checked));
+  label.appendChild(input);
+  row.appendChild(label);
+  card.appendChild(row);
+  if (st.isDefault) card.appendChild(el("p", "wf-note", "Default: on."));
+  if (st.running === false) card.appendChild(el("p", "wf-note", "Now: off."));
+  if (st.last) card.appendChild(el("p", "wf-note", "Last pass: " + st.last));
   return card;
 }
 

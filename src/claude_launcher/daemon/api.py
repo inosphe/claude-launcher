@@ -1777,6 +1777,8 @@ def build_app(
     r.add_get("/api/periodic-tasks", h_periodic_tasks)
     r.add_get("/api/periodic-tasks-setting", h_periodic_tasks_setting_get)
     r.add_put("/api/periodic-tasks-setting", h_periodic_tasks_setting_set)
+    r.add_get("/api/heap-census-setting", h_heap_census_setting_get)
+    r.add_put("/api/heap-census-setting", h_heap_census_setting_set)
     r.add_get("/api/hold-until-setting", h_hold_until_setting_get)
     r.add_put("/api/hold-until-setting", h_hold_until_setting_set)
     r.add_get("/api/loop-lag-setting", h_loop_lag_setting_get)
@@ -3393,6 +3395,56 @@ async def h_periodic_tasks_setting_set(request: web.Request) -> web.Response:
     periodic_stats.set_enabled(enabled)
     try:
         return json_response(_periodic_tasks_setting_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+def _heap_census_setting_state(app) -> dict:
+    """``daemon.heap_census`` as saved, its default, what runs, the last line."""
+    from . import heap_census
+
+    cfg = store.daemon_config()
+    clock = app.get("heap_census_clock")
+    return {
+        "enabled": bool(cfg.get("heap_census", True)),
+        "default": bool(store.DAEMON_DEFAULTS["heap_census"]),
+        "running": heap_census.enabled(),
+        "interval": heap_census.INTERVAL,
+        "last": getattr(clock, "last", None),
+    }
+
+
+async def h_heap_census_setting_get(request: web.Request) -> web.Response:
+    """Whether the heap census logs, as saved and as running (claunch-lrt95.5)."""
+    try:
+        return json_response(_heap_census_setting_state(request.app))
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_heap_census_setting_set(request: web.Request) -> web.Response:
+    """Set ``{"enabled": boolean}``; saved and applied from the next pass."""
+    from . import heap_census
+
+    body = await _json_body(request)
+    enabled = body.get("enabled")
+    if not isinstance(enabled, bool):
+        return json_error(400, "'enabled' must be a boolean")
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get("daemon")
+        if not isinstance(block, dict):
+            block = {}
+            doc["daemon"] = block
+        block["heap_census"] = enabled
+
+    try:
+        store.update(_mutate)
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+    heap_census.set_enabled(enabled)
+    try:
+        return json_response(_heap_census_setting_state(request.app))
     except store.StoreError as exc:
         return json_error(500, str(exc))
 

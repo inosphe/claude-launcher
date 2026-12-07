@@ -808,10 +808,12 @@ async def _serve(
     # its own (claunch-lrt95.5).
     from . import heap_census
 
+    heap_census.set_enabled(bool(cfg.get("heap_census", True)))
     heap_census_clock = heap_census.HeapCensusClock(
         lambda: [("app", app), ("manager", manager), ("mesh", mesh_manager),
                  *heap_census.module_roots()]
     )
+    app["heap_census_clock"] = heap_census_clock
     heap_census_clock.start()
     # Ends a judged run's root that kept the window past the grace
     # (claunch-az237.8).

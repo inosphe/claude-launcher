@@ -90,3 +90,92 @@ def test_the_clock_measures_off_the_loop_and_logs_one_line(caplog):
     assert seen["thread"] == "heap-census"
     assert line and "manager._sessions[*].history" in line
     assert any("heap census:" in r.getMessage() for r in caplog.records)
+
+
+class _ResizedWhileRead(dict):
+    """A dict another thread resizes while the walk reads it."""
+
+    def items(self):
+        raise RuntimeError("dictionary changed size during iteration")
+
+
+def test_a_container_resized_mid_walk_is_skipped_and_counted():
+    roots = [("ok", {"a": [1, 2, 3]}), ("moving", _ResizedWhileRead(x=1))]
+    result = heap_census.census(roots)
+    assert result["skipped"] == 1
+    assert any(r["path"] == "ok[a]" for r in result["rows"])
+    assert not any(r["path"].startswith("moving") for r in result["rows"])
+    line = heap_census.format_line(result, {})
+    assert " skipped=1 " in line and " secs=" in line and " visits=" in line
+
+
+def test_a_class_getattr_never_runs_from_the_walk():
+    calls = []
+
+    class Lazy:
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    heap_census.census([("lazy", Lazy())])
+    assert calls == []
+
+
+def test_the_clock_skips_its_pass_while_turned_off():
+    passes = []
+
+    async def run():
+        clock = heap_census.HeapCensusClock(lambda: passes.append(1) or [],
+                                            interval=0.01, first_delay=0)
+        heap_census.set_enabled(False)
+        try:
+            clock.start()
+            await asyncio.sleep(0.2)
+        finally:
+            await clock.shutdown()
+            heap_census.set_enabled(True)
+
+    asyncio.run(run())
+    assert passes == []
+
+
+def test_the_setting_is_saved_and_applied_live(home):
+    import time
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher import store
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+    from claude_launcher.daemon.mesh import MeshManager
+
+    bearer = {"Authorization": "Bearer sekrit"}
+    assert store.DAEMON_DEFAULTS["heap_census"] is True
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        app = build_app(mgr, "sekrit", started_at=time.monotonic(), mesh=MeshManager(mgr))
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            resp = await client.get("/api/heap-census-setting", headers=bearer)
+            data = await resp.json()
+            assert data["enabled"] is True and data["default"] is True
+            resp = await client.put("/api/heap-census-setting",
+                                    json={"enabled": False}, headers=bearer)
+            assert resp.status == 200
+            data = await resp.json()
+            assert data["enabled"] is False and data["running"] is False
+            assert (store.load().get("daemon") or {}).get("heap_census") is False
+            assert heap_census.enabled() is False
+            resp = await client.put("/api/heap-census-setting",
+                                    json={"enabled": "no"}, headers=bearer)
+            assert resp.status == 400
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+
+    try:
+        asyncio.run(run())
+    finally:
+        heap_census.set_enabled(True)

@@ -54,6 +54,20 @@ TOP = 12
 #: path so ten thousand sessions fold into one row.
 KEYED = 64
 
+_enabled = True
+
+
+def enabled() -> bool:
+    """Whether the clock measures (``daemon.heap_census``)."""
+    return _enabled
+
+
+def set_enabled(on: bool) -> None:
+    """Turn the clock's passes on or off; read before every pass."""
+    global _enabled
+    _enabled = bool(on)
+
+
 _LEAF = (str, bytes, bytearray, int, float, bool, complex, type(None), memoryview)
 _OPAQUE = (type, types.ModuleType, types.FunctionType, types.BuiltinFunctionType,
            types.MethodType, types.CodeType, types.FrameType)
@@ -87,6 +101,7 @@ def census(roots: Iterable[Tuple[str, object]], *, max_visits: int = MAX_VISITS,
     for path, obj in roots:
         queue.append((path, obj, True))
     visits = 0
+    skipped = 0
     while queue and visits < max_visits:
         path, obj, is_root = queue.popleft()
         if isinstance(obj, _LEAF) or id(obj) in seen:
@@ -114,14 +129,19 @@ def census(roots: Iterable[Tuple[str, object]], *, max_visits: int = MAX_VISITS,
                 kids = [(f"{path}[*]", v) for v in head]
                 elems = head
             else:
-                attrs = getattr(obj, "__dict__", None)
+                # object.__getattribute__: a class's own __getattr__ /
+                # __getattribute__ (lazy proxies) never runs from the walk.
+                try:
+                    attrs = object.__getattribute__(obj, "__dict__")
+                except AttributeError:
+                    attrs = None
                 if isinstance(attrs, dict):
                     for k, v in list(attrs.items()):
                         kids.append((f"{path}.{k}", v))
                 for name in getattr(type(obj), "__slots__", ()) or ():
                     if isinstance(name, str):
                         try:
-                            kids.append((f"{path}.{name}", getattr(obj, name)))
+                            kids.append((f"{path}.{name}", object.__getattribute__(obj, name)))
                         except AttributeError:
                             pass
             if n is not None:
@@ -135,12 +155,17 @@ def census(roots: Iterable[Tuple[str, object]], *, max_visits: int = MAX_VISITS,
                 if id(kid[1]) not in seen:
                     queue.append((kid[0], kid[1], False))
         except Exception:
+            # Another thread resized the container while it was read
+            # (RuntimeError on a free-threaded build), or a property raised:
+            # this one container is left out, counted, and the walk goes on.
+            skipped += 1
             continue
     ranked = sorted(rows.items(), key=lambda kv: kv[1][2], reverse=True)
     return {
         "seconds": time.monotonic() - t0,
         "visits": visits,
         "truncated": bool(queue),
+        "skipped": skipped,
         "rows": [
             {"path": p, "type": t, "count": int(c), "len": int(n), "bytes": int(b)}
             for (p, t), (c, n, b) in ranked
@@ -170,7 +195,7 @@ def format_line(result: dict, rss: Mapping[str, int], top: int = TOP) -> str:
     return (
         f"heap census: {mem} visits={result['visits']}"
         f"{' (truncated)' if result['truncated'] else ''}"
-        f" secs={result['seconds']:.1f} top: {head}"
+        f" skipped={result.get('skipped', 0)} secs={result['seconds']:.1f} top: {head}"
     )
 
 
@@ -216,6 +241,8 @@ class HeapCensusClock:
         while True:
             await asyncio.sleep(delay)
             delay = self.interval
+            if not enabled():
+                continue
             done = asyncio.get_running_loop().create_future()
 
             def work() -> None:
