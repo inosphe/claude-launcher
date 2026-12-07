@@ -1378,7 +1378,13 @@ class SessionManager:
         """:meth:`launch` with the process spawn off the event loop (see
         :meth:`Session.start_async`); what the HTTP handlers call."""
         self._admit_launch(session, restoring, memory_override)
-        prepared = self._prepare_launch(session, restoring=restoring, opening=opening)
+        # On a worker: the preparation writes the MCP entry and the VM-only
+        # hook mark, and a routed session's shim start probes and binds its
+        # loopback ports (routing.ensure_shim, _port_free) -- 4 of the samples
+        # in 28 loop stalls of 5 s or more on a saturated disk
+        # (claunch-lrt95.6). Still before the spawn, as on the loop.
+        prepared = await asyncio.to_thread(
+            self._prepare_launch, session, restoring=restoring, opening=opening)
         if restoring:
             # The replay off the loop (claunch-7l7b7), still before the spawn.
             await session.seed_screen_from_log_async()
@@ -1731,9 +1737,11 @@ class SessionManager:
         failure this excludes. Exited records count: their conversation is
         still the one a respawn reopens.
         """
+        # A snapshot: ``launch_async`` prepares on a worker thread while the
+        # loop may add or drop a session (claunch-lrt95.6).
         return {
             other.sdef.conversation_id
-            for name, other in self._sessions.items()
+            for name, other in list(self._sessions.items())
             if name != except_for and other.sdef.conversation_id
         }
 
