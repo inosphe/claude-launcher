@@ -339,6 +339,11 @@ def _default_kill(pids: List[int]) -> None:
 
 
 def _alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        # Signal 0 is CTRL_C_EVENT on Windows (claunch-ud8ih): not a probe.
+        from ..daemon_client import process_alive
+
+        return bool(process_alive(pid))
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
