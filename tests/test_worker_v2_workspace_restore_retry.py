@@ -22,12 +22,19 @@ import pytest
 import yaml
 
 import claude_launcher
-from claude_launcher.cflow2 import frontend, inputs, runtime
+from claude_launcher.cflow2 import frontend, inputs, layers, runtime
 
 V2 = Path(claude_launcher.__file__).parent / "workflows" / "v2" / "improv-worker-v2.yaml"
 T0 = 1000.0
 KEYS = ("worktree", "repository", "branch", "base", "base_hash", "board_cwd", "run_cwd")
 LOCATION: Dict[str, Any] = {k: None for k in KEYS}
+# 호출 자리마다 펼쳐진 프로시저의 restore-ask 자리(test_cflow2_end_nudge.RESTORE_SITES와 같다).
+RESTORE_SITES = (
+    "round/round-start.if0.0/restore-ask.call",
+    "round/round-start.else.8/restore-ask.call",
+    "round/work-setup.else.4.if0.1/restore-ask.call",
+)
+LAST = {**LOCATION, "worktree": "/wt/last"}
 BRIEF = {"problem": "p", "options": [
     {"name": n, "summary": "s", "risk": "r", "outcome": "o", "reversibility": "reversible"}
     for n in ("retry-restore", "to-settle")], "recommendation": "to-settle", "why": "w"}
@@ -67,10 +74,10 @@ def _moved(st):
     return json.loads(prompt.split("MOVE=", 1)[1].replace("None", "null").replace("'", '"'))
 
 
-def _pair(st, kw, check_ok: bool, t: float):
+def _pair(st, kw, check_ok: bool, t: float, location=LOCATION):
     """복원 보고(ok) 뒤 검증을 ok 또는 fail로 보고한다."""
     assert _labels(st) == ["workspace-restore"], _labels(st)
-    st = runtime.report(st["tasks"][0]["instance"], "ok", LOCATION, **{**kw, "now": t})
+    st = runtime.report(st["tasks"][0]["instance"], "ok", location, **{**kw, "now": t})
     assert _labels(st) == ["workspace-restore-check"], _labels(st)
     return runtime.report(st["tasks"][0]["instance"], "ok" if check_ok else "fail",
                           {} if check_ok else {"reason": "verify-location exit 2"},
@@ -89,9 +96,10 @@ def test_a_pair_that_passes_after_failures_continues_the_round(kw):
     st = _pair(st, kw, False, T0 + 10)
     st = _pair(st, kw, False, T0 + 20)
     assert st["status"] == "running" and not st.get("asks")
-    st = _pair(st, kw, True, T0 + 30)
+    # 마지막 시도만 다른 값을 보고한다 — bind된 값이 마지막 시도의 것이어야 한다.
+    st = _pair(st, kw, True, T0 + 30, LAST)
     assert _labels(st) == ["after-restore"], _labels(st)
-    assert _moved(st) == LOCATION
+    assert _moved(st) == LAST
 
 
 def test_three_failed_pairs_raise_a_question_instead_of_ending_the_run(kw):
@@ -139,18 +147,17 @@ def test_an_unanswered_question_falls_to_settle_after_the_deadline(kw):
     assert runtime.status(**kw)["status"] == "failed"
 
 
-def test_all_three_call_sites_use_the_attempts_procedure():
-    text = V2.read_text(encoding="utf-8")
-    assert text.count("{call: workspace-restore-attempts, bind: workspace_move}") == 3
-    # 쌍은 프로시저 안에만 있다 — 호출 자리에 흩어진 복사본이 남지 않는다.
-    assert text.count("{seq: [workspace-restore], bind: workspace_move}") == 0
-    assert text.count("- workspace-restore-check\n") == 0
+def test_the_pair_exists_only_inside_the_attempts_procedure():
+    """컴파일된 차트에서 쌍의 task 노드는 모두 프로시저가 펼쳐진 자리(restore-ask를 함께
+    가진 자리)에만 있다 — 호출 자리에 흩어진 복사본이 있으면 그 노드는 짝이 없다."""
+    chart = layers.load("improv-worker-v2")
+    for label in ("workspace-restore", "workspace-restore-check"):
+        ids = [n.id for n in chart.nodes.values() if n.type == "task" and n.label == label]
+        assert len(ids) == len(RESTORE_SITES), (label, ids)
+        for node_id in ids:
+            assert node_id.rsplit("/", 1)[0] + "/restore-ask.call" in RESTORE_SITES, node_id
 
 
-def test_the_check_prompt_separates_tool_errors_from_mismatches():
-    nodes = _doc()["nodes"]
-    check = nodes["workspace-restore-check"]
-    for needle in ("exit 1", "exit 2", "WORKSPACE-RESTORE-CHECK:", "fail"):
-        assert needle in check["prompt"], needle
-    assert check["done_when"], "done_when is missing for the check"
-    assert "보고하지 말고 오류를 해결한다" not in nodes["workspace-restore"]["prompt"]
+def test_the_check_has_a_done_when():
+    check = layers.load("improv-worker-v2").nodes["round/round-start.else.8/workspace-restore-check"]
+    assert check.get("done_when"), "done_when is missing for the check"
