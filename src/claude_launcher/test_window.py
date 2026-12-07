@@ -24,7 +24,7 @@ import urllib.parse
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, Iterator, Mapping, Optional, Sequence
+from typing import BinaryIO, Iterator, Mapping, Optional, Sequence, Tuple
 
 from . import daemon_client, pool_ref, window_enforce
 from .daemon import paths
@@ -748,6 +748,7 @@ def _acquire(
     borrow_shard: Optional[Mapping] = None,
     borrow_judge: bool = False,
     borrow_tree: Optional[str] = None,
+    borrow_command: Optional[Sequence[str]] = None,
     verdict_signal: bool = False,
     verdict_aware: bool = False,
     defer_aware: bool = False,
@@ -774,6 +775,12 @@ def _acquire(
     files its own receipt (``tools/changed_tests.py``): the pool takes the
     worker platform's known failures out of that run's verdict, which it does
     not for a hand-run pytest that has no receipt to name them in.
+
+    ``borrow_command`` (claunch-i5bqz.32) is a command that is not pytest
+    (``claunch window run``): the request carries it, made portable by
+    :func:`portable_command`, under ``command`` instead of ``pytest_args``,
+    and a pool worker whose operator allowed such commands for the workspace
+    runs it as it is. A peer borrow never takes it (``window_borrow.recipe``).
 
     ``borrow_tree`` (claunch-i5bqz.19) is the tree the caller measured: a
     request with changes is reported to the pool as a snapshot commit of the
@@ -881,8 +888,12 @@ def _acquire(
         requested_by = os.environ.get(WINDOW_REQUESTED_BY_ENV, "").strip()
         if requested_by and not owner:
             body["requested_by"] = requested_by
-        if borrow_args is not None and wait > 0 and _borrow_on():
-            info = borrow_info(borrow_args, cwd=borrow_cwd)
+        if (borrow_args is not None or borrow_command is not None) \
+                and wait > 0 and _borrow_on():
+            if borrow_args is not None:
+                info = borrow_info(borrow_args, cwd=borrow_cwd)
+            else:
+                info = command_borrow_info(borrow_command, cwd=borrow_cwd)
             if info is not None:
                 if borrow_files is not None:
                     # A sweep shard (claunch-i5bqz.4): the files a pool
@@ -894,7 +905,7 @@ def _acquire(
                     info["judge"] = True
                 if not _pool_on():
                     info["pool"] = False
-                elif _ref_on() and info.get("toplevel"):
+                elif _ref_on() and info.get("toplevel") and not info.get("command_why"):
                     # The commit a pool worker runs (claunch-i5bqz.19): HEAD
                     # of a clean tree, else a snapshot. Without it the
                     # request runs here.
@@ -1076,7 +1087,8 @@ def _git_out(cwd: Path, *args: str) -> Optional[str]:
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 
-def portable_args(args: Sequence[str], cwd: Path, top: Path) -> Optional[list]:
+def portable_args(args: Sequence[str], cwd: Path, top: Path, *,
+                  pytest: bool = True) -> Optional[list]:
     """``args`` as another checkout of the repository can run them, or None.
 
     The machine's own outputs (basetemp, a junit path) are dropped; an
@@ -1090,7 +1102,7 @@ def portable_args(args: Sequence[str], cwd: Path, top: Path) -> Optional[list]:
             skip = False
             continue
         name, eq, value = raw.partition("=")
-        if name in _MACHINE_OPTIONS:
+        if pytest and name in _MACHINE_OPTIONS:
             skip = not eq
             continue
         target = value if (eq and raw.startswith("-")) else raw
@@ -1141,6 +1153,64 @@ def borrow_info(args: Sequence[str], cwd: Optional[str] = None) -> Optional[dict
         "branch": branch,
         "pytest_args": portable_args(args, here, top),
     }
+
+
+#: The word a command carries for the interpreter that runs it on a pool
+#: worker (claunch-i5bqz.32): the workspace's python there, not this one.
+PYTHON_TOKEN = "{python}"
+
+_PYTHON_NAME = re.compile(r"^python(\d+(\.\d+)*)?(\.exe)?$", re.IGNORECASE)
+
+
+def portable_command(command: Sequence[str], cwd: Path, top: Path) -> Tuple[Optional[list], str]:
+    """``command`` as another checkout of the repository can run it:
+    ``(words, "")``, or ``(None, why)`` when it cannot be reproduced elsewhere.
+
+    A Python interpreter as the first word becomes :data:`PYTHON_TOKEN` (the
+    worker runs the workspace's own python); an absolute path inside the
+    repository becomes relative to ``cwd``; one outside it is this machine's
+    and the command stays here. Unlike :func:`portable_args` no option is
+    dropped: a command's options are not pytest's.
+    """
+    words = [str(w) for w in command]
+    if not words:
+        return None, "the command is empty"
+    first = words[0]
+    if _PYTHON_NAME.match(Path(first).name):
+        words[0] = PYTHON_TOKEN
+    elif os.path.isabs(first) and not _inside(first, top):
+        return None, f"its program {first} is outside the repository"
+    out = portable_args(words[1:], cwd, top, pytest=False)
+    if out is None:
+        return None, "its arguments name paths outside the repository"
+    head = words[0]
+    if head != PYTHON_TOKEN and os.path.isabs(head):
+        head = os.path.relpath(Path(head).resolve(), cwd).replace(os.sep, "/")
+    return [head, *out], ""
+
+
+def _inside(path: str, top: Path) -> bool:
+    try:
+        Path(path).resolve().relative_to(top)
+    except ValueError:
+        return False
+    return True
+
+
+def command_borrow_info(command: Sequence[str], cwd: Optional[str] = None) -> Optional[dict]:
+    """:func:`borrow_info` for a command that is not pytest (claunch-i5bqz.32):
+    ``pytest_args`` is None (a peer and a pytest recipe refuse it) and the
+    portable command is under ``command``, or None with ``command_why``."""
+    info = borrow_info([], cwd=cwd)
+    if info is None:
+        return None
+    here = Path(cwd or os.getcwd()).resolve()
+    words, why = portable_command(command, here, Path(info["toplevel"]))
+    info["pytest_args"] = None
+    info["command"] = words
+    if words is None:
+        info["command_why"] = why
+    return info
 
 
 def pytest_args_of(command: str) -> Optional[list]:

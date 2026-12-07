@@ -533,7 +533,12 @@ def _cmd_run(args) -> int:
             # This root reads a person's verdict when its child ends.
             verdict_aware=True,
             defer_aware=defer_aware,
+            # A pool worker whose workspace allows commands may run it there
+            # (claunch-i5bqz.32); the answer is then a RemoteResult.
+            borrow_command=command,
         )
+    except test_window.RemoteResult as exc:
+        return _replay_remote(exc)
     except test_window.QueuedDefer as exc:
         # Deferred while it waited (claunch-az237.8.3): the runner takes the
         # place in the queue and runs the command; this root exits 75.
@@ -577,6 +582,27 @@ def _cmd_run(args) -> int:
     finally:
         grant.release()
     return test_window.runner_exit(code)
+
+
+def _replay_remote(exc) -> int:
+    """End ``window run`` as the command ended on a pool worker
+    (claunch-i5bqz.32): its output on stdout, then one line a caller can read
+    on stderr -- ``window run: REMOTE RESULT exit N on <worker>`` -- and the
+    command's exit code. A caller that waits for a file the command writes
+    locally (a result file) finds none: the line is how it learns the run
+    happened elsewhere."""
+    remote = exc.remote or {}
+    machine = remote.get("machine") or "another machine"
+    text = remote.get("output") or ""
+    if remote.get("output_truncated"):
+        text = "[... earlier output cut; the tail follows]\n" + text
+    if text:
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+        sys.stdout.flush()
+    print(f"window run: REMOTE RESULT exit {exc.exit_code} on {machine} "
+          f"({remote.get('platform') or '?'}, tree {str(remote.get('tree') or '')[:12]})",
+          file=sys.stderr, flush=True)
+    return exc.exit_code
 
 
 def _cmd_guard(args) -> int:

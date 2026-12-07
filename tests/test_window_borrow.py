@@ -223,6 +223,40 @@ def test_portable_args_drop_machine_paths_and_relativise_repo_paths(tmp_path):
     assert test_window.portable_args([str(tmp_path / "elsewhere.py")], top, top) is None
 
 
+def test_portable_command_tokenises_python_and_relativises_repo_paths(tmp_path):
+    # claunch-i5bqz.32: the interpreter is the worker's, a path inside the
+    # repository is relative, and no option is dropped (it is not pytest's).
+    top = tmp_path / "repo"
+    (top / "tools").mkdir(parents=True)
+    words, why = test_window.portable_command(
+        [sys.executable, str(top / "tools" / "changed_tests.py"), "--junit-xml", "x.xml",
+         f"--out={top}/o.txt"], top, top)
+    assert why == "" and words == [
+        test_window.PYTHON_TOKEN, "tools/changed_tests.py", "--junit-xml", "x.xml", "--out=o.txt"]
+    words, why = test_window.portable_command(["python3.14", "-m", "x"], top, top)
+    assert words == [test_window.PYTHON_TOKEN, "-m", "x"]
+    assert test_window.portable_command(["npm", "test"], top, top) == (["npm", "test"], "")
+    words, why = test_window.portable_command(["node", str(tmp_path / "x.js")], top, top)
+    assert words is None and "outside" in why
+    words, why = test_window.portable_command([str(tmp_path / "bin" / "tool")], top, top)
+    assert words is None and "program" in why
+    assert test_window.portable_command([str(top / "tools" / "run.sh")], top / "tools", top) \
+        == (["run.sh"], "")
+
+
+def test_command_borrow_info_carries_the_command_not_pytest_args(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _commit(repo, "a.txt", "a")
+    info = test_window.command_borrow_info([sys.executable, str(repo / "a.txt")], cwd=str(repo))
+    assert info["pytest_args"] is None
+    assert info["command"] == [test_window.PYTHON_TOKEN, "a.txt"]
+    assert "command_why" not in info and info["dirty"] is False
+    info = test_window.command_borrow_info(["node", str(tmp_path / "x.js")], cwd=str(repo))
+    assert info["command"] is None and "outside" in info["command_why"]
+
+
 def test_pytest_args_of_and_requested_width():
     if os.name == "nt":
         # pytest_args_of splits in non-POSIX mode on Windows so that backslash
@@ -404,6 +438,17 @@ def test_recipe_refuses_what_the_borrower_would_refuse(lender_clone):
     assert not made["ok"] and "rel_cwd" in made["reason"]
     made = window_borrow.recipe(_info(clone, pytest_args=["-p", "x", "tests"]))
     assert not made["ok"] and "plugins" in made["reason"]
+
+def test_recipe_refuses_a_command_that_is_not_pytest(lender_clone):
+    # claunch-i5bqz.32: a peer runs pytest with the waiter's arguments; a
+    # window run's command (pytest_args None, command set) would run the
+    # whole suite there instead. Refused before anything else is looked at.
+    clone, _bare, _url = lender_clone
+    window_borrow._recipes.clear()
+    info = test_window.command_borrow_info(["node", "--test"], cwd=str(clone))
+    made = window_borrow.recipe(info)
+    assert not made["ok"] and "not a pytest run" in made["reason"]
+
 
 # ---- the whole borrow, lender app + borrower runner ----------------------------- #
 

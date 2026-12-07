@@ -2465,3 +2465,81 @@ def test_the_dispatch_endpoint_lists_the_order_the_slots_and_the_placements(tmp_
     assert [s["slot"] for s in body["slots"]] == [wid, "local"]
     assert body["slots"][0]["name"] == "w1" and body["slots"][0]["unassignable"][0]["code"] == "policy"
     assert body["decisions"][0]["slot"] == "local"
+
+
+# ---- a command that is not pytest (claunch-i5bqz.32) ------------------------ #
+
+def _command_info(rig: Rig, command=("npm", "test")) -> dict:
+    """What ``claunch window run`` reports with a request: the portable
+    command under ``command``, no pytest arguments, and a measuring ref."""
+    info = test_window.command_borrow_info(list(command), cwd=rig.top)
+    info["ref"] = pool_ref.make(rig.top, pool_ref.new_token())
+    return info
+
+
+def _allow_commands(rig: Rig, rec, workspaces=("claunch",)) -> None:
+    """The operator's policy field, as the worker's heartbeat reports it."""
+    rig.pool.heartbeat(rec, {"protocol": 1,
+                             "config": {"command_workspaces": list(workspaces)}})
+
+
+def test_a_command_goes_only_to_a_worker_that_allows_commands(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker(platform=WINDOWS, baseline=False)
+        entry = {"grant_id": "g-cmd", "cls": "targeted", "instance": rig.sched.instance,
+                 "borrow_info": _command_info(rig)}
+        assert rig.sched.ineligible(entry) is None
+        placed = rig.sched.place(entry)
+        row = next(r for r in placed["slots"] if r["slot"] == rec["worker_id"])
+        assert placed["slot"] is None and row["code"] == "command"
+        assert rig.sched.waiting_reason(entry, 0.0) == (
+            "it is a command, not pytest, and no worker allows commands for workspace claunch")
+        # No pytest baseline is asked of a command.
+        rig.sched._note_demand(entry)
+        assert rig.sched._demand == {}
+        _allow_commands(rig, rec)
+        # Allowed: it goes there without a baseline of the platform.
+        assert rig.sched.place(entry)["slot"] == rec["worker_id"]
+        assert rig.sched.waiting_reason(entry, 0.0) is None
+
+    asyncio.run(run())
+
+
+def test_a_command_runs_on_the_worker_and_its_exit_comes_back(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        other = rig.worker("w0", platform=WINDOWS, baseline=False)
+        rec = rig.worker(platform=WINDOWS, baseline=False)
+        _allow_commands(rig, rec)
+        answer = await rig.window.acquire("targeted", session=None, pid=os.getpid(), wait=30,
+                                          borrow=_command_info(rig, ("node", "--test")))
+        assert answer["borrowed"]["machine"] == "pool"
+        await rig.sched.run_once()
+        # The worker that does not allow commands is never handed the job.
+        assert await _claim(rig, other) is None
+        lease = await _claim(rig, rec)
+        job = lease["job"]
+        assert job["command"] == ["node", "--test"] and job["args"] == []
+        assert _result(rig, rec, lease, outcome="failed", code=3, junit=None)["accepted"]
+        done = await rig.window.await_entry(answer["grant_id"], wait=1)
+        return done["remote"]
+
+    remote = asyncio.run(run())
+    assert remote["exit_code"] == 3 and remote["argv"] == ["node", "--test"]
+    assert remote["machine"] == "pool:w1"
+
+
+def test_a_command_that_names_this_machine_stays_here(tmp_path, repo):
+    clone, _ = repo
+    rig = Rig(tmp_path, clone)
+    info = _command_info(rig, ("node", str(tmp_path / "elsewhere.js")))
+    entry = {"grant_id": "g-x", "cls": "targeted", "instance": rig.sched.instance,
+             "borrow_info": info}
+    why = rig.sched.ineligible(entry)
+    assert why.startswith("its command cannot run on another machine: ")
+    assert "outside the repository" in why

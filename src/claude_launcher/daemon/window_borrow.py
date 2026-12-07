@@ -136,6 +136,12 @@ def recipe(info: dict) -> dict:
     top = str(info.get("toplevel") or "")
     head = str(info.get("head") or "")
     tree = str(info.get("tree") or "")
+    if "command" in info:
+        # A command that is not pytest (claunch-i5bqz.32): a peer runs pytest
+        # with the waiter's arguments, so it would run something else -- with
+        # no arguments, the whole suite. Only a pool worker that allows
+        # commands for the workspace runs it.
+        return {"ok": False, "reason": "it is not a pytest run (a peer runs only pytest)"}
     if info.get("dirty"):
         return {"ok": False, "reason": "the waiter's tree has uncommitted changes"}
     if not top or not head or not tree:

@@ -325,6 +325,13 @@ class PoolScheduler:
         return bool(cfg["enabled"] and cfg["schedule"])
 
     @staticmethod
+    def is_command(entry: dict) -> bool:
+        """A ``claunch window run`` request (claunch-i5bqz.32): it carries a
+        command that is not pytest, under ``command``, instead of
+        ``pytest_args``."""
+        return "command" in (entry.get("borrow_info") or {})
+
+    @staticmethod
     def kind_of(entry: dict) -> str:
         info = entry.get("borrow_info") or {}
         if info.get("files"):
@@ -356,6 +363,15 @@ class PoolScheduler:
                     "pool_snapshot_untracked is off")
         if info.get("rel_cwd"):
             return "it runs from a subdirectory of the checkout"
+        if "command" in info:
+            # claunch-i5bqz.32: whether a worker allows commands for the
+            # workspace is the worker's gate (workspace_gate), not this one.
+            if info["command"] is None:
+                return ("its command cannot run on another machine: "
+                        f"{info.get('command_why') or 'it is not portable'}")
+            if self.workspace_of(str(info["toplevel"])) is None:
+                return "its repository is no registered workspace"
+            return None
         args = info.get("pytest_args")
         if args is None:
             return "its arguments name paths outside the repository"
@@ -365,7 +381,8 @@ class PoolScheduler:
             return "its repository is no registered workspace"
         return None
 
-    def capacity(self, workspace: str, exclude: "Sequence[str]" = ()) -> int:
+    def capacity(self, workspace: str, exclude: "Sequence[str]" = (), *,
+                 command: bool = False) -> int:
         """Leases the pool could start now for ``workspace``, less the jobs
         already offered and not yet taken, and the requests lent in this pass
         and not offered yet (``lent``): without them one pass lends every
@@ -374,7 +391,8 @@ class PoolScheduler:
         for rec in self.pool.workers.values():
             if rec["worker_id"] in exclude:
                 continue  # it released this request (claunch-i5bqz.8)
-            if self.worker_gate(rec) is not None or self.workspace_gate(workspace, rec) is not None:
+            if self.worker_gate(rec) is not None \
+                    or self.workspace_gate(workspace, rec, command=command) is not None:
                 continue
             total = int(((rec.get("budget") or {}).get("total")) or 1)
             busy = sum(1 for lease in self.pool.leases.values()
@@ -445,7 +463,8 @@ class PoolScheduler:
                 "why": f"it cannot go to a worker: {why}"}]}
         workspace = self.workspace_of(str(entry["borrow_info"]["toplevel"]))
         exclude = self.released_by.get(gid) or ()
-        shared = self.capacity(workspace, exclude)
+        command = self.is_command(entry)
+        shared = self.capacity(workspace, exclude, command=command)
         rows: List[dict] = []
         chosen: Optional[str] = None
         for slot in self.slot_order():
@@ -466,7 +485,7 @@ class PoolScheduler:
                 row.update(code="unregistered", why="no worker with this id is registered")
                 continue
             row["name"] = rec.get("name") or slot
-            gate = self.worker_gate(rec) or self.workspace_gate(workspace, rec)
+            gate = self.worker_gate(rec) or self.workspace_gate(workspace, rec, command=command)
             if gate is not None:
                 row.update(code=gate["code"], why=gate["text"])
             elif slot in exclude:
@@ -517,12 +536,25 @@ class PoolScheduler:
             return {"code": "platform", "text": "its platform does not match pool_require_platform"}
         return None
 
-    def workspace_gate(self, workspace: str, rec: dict) -> "Optional[dict]":
+    def workspace_gate(self, workspace: str, rec: dict, *,
+                       command: bool = False) -> "Optional[dict]":
         """Why ``rec`` takes no job of ``workspace``, or None: the workspace
-        is not one it allows, or its platform's baseline is not ready."""
+        is not one it allows, or its platform's baseline is not ready.
+
+        ``command`` (claunch-i5bqz.32): for a command that is not pytest, the
+        operator must also allow commands for the workspace
+        (``worker_pool.command_workspaces``). The pytest baseline is not
+        asked of it: a command's result is its exit code, with no test ids to
+        take a platform's known failures out of."""
         if workspace not in (rec.get("workspaces") or []):
             return {"code": "workspace", "text": f"the worker does not allow workspace {workspace}",
                     "workspace": workspace}
+        if command:
+            if workspace not in worker_pool.command_workspaces(rec):
+                return {"code": "command",
+                        "text": f"the worker does not allow commands for workspace {workspace}",
+                        "workspace": workspace}
+            return None
         if not self._baseline_ready(workspace, rec):
             return {"code": "baseline", "text": self._baseline_why(workspace, rec),
                     "workspace": workspace}
@@ -580,6 +612,13 @@ class PoolScheduler:
                     and rec["worker_id"] not in exclude]
         if not allowing:
             return f"no approved worker allows workspace {workspace}"
+        command = self.is_command(entry)
+        if command:
+            allowing = [rec for rec in allowing
+                        if workspace in worker_pool.command_workspaces(rec)]
+            if not allowing:
+                return (f"it is a command, not pytest, and no worker allows commands "
+                        f"for workspace {workspace}")
         online = [rec for rec in allowing if self.pool.liveness(rec) == "online"]
         if not online:
             return "no allowed worker is online"
@@ -591,10 +630,11 @@ class PoolScheduler:
                   if worker_pool.platform_matches(rec.get("platform") or {}, required)]
         if not usable:
             return "no online worker matches pool_require_platform"
-        unready = sorted({self._key(rec) for rec in usable if not self._baseline_ready(workspace, rec)})
-        if len(unready) == len(set(self._key(rec) for rec in usable)):
+        unready = [] if command else \
+            sorted({self._key(rec) for rec in usable if not self._baseline_ready(workspace, rec)})
+        if unready and len(unready) == len(set(self._key(rec) for rec in usable)):
             return "waiting for the baseline of " + ", ".join(unready)
-        if self.capacity(workspace, exclude) <= 0:
+        if self.capacity(workspace, exclude, command=command) <= 0:
             return "every worker slot is busy"
         return None
 
@@ -814,7 +854,8 @@ class PoolScheduler:
             "duration": body.get("duration"),
             "recipe": "commit",
             "tree": body.get("tree") or job.get("tree"),
-            "argv": ["python", "-m", "pytest", *(job.get("args") or [])],
+            "argv": list(job["command"]) if job.get("command") is not None
+            else ["python", "-m", "pytest", *(job.get("args") or [])],
             "worker": worker,
             "worker_id": body.get("worker_id"),
             "pool": {"job_id": job["job_id"], "kind": job.get("kind"),
@@ -1133,6 +1174,12 @@ class PoolScheduler:
             "origin": {"by": ORIGIN_BY, "grant_id": entry["grant_id"], "attempt": attempt,
                        "label": entry.get("label") or ""},
         }
+        command = self.is_command(entry)
+        if command:
+            # claunch-i5bqz.32: the worker runs this instead of pytest; it
+            # carries no pytest arguments (``args`` stays empty) and is
+            # matched only to a worker that allows commands (worker_pool._match).
+            job["command"] = [str(w) for w in info["command"]]
         if info.get("judge"):
             job["origin"]["judge"] = True
         if info.get("files"):
@@ -1144,10 +1191,11 @@ class PoolScheduler:
         exclude = list(self.released_by.get(entry["grant_id"]) or [])
         # A worker whose platform has no ready baseline for this workspace
         # takes no job of it (claunch-i5bqz.5, d-pre).
-        exclude += [wid for wid, rec in self.pool.workers.items()
-                    if rec.get("status") == "approved" and wid not in exclude
-                    and job["workspace"] in (rec.get("workspaces") or [])
-                    and not self._baseline_ready(job["workspace"], rec)]
+        if not command:
+            exclude += [wid for wid, rec in self.pool.workers.items()
+                        if rec.get("status") == "approved" and wid not in exclude
+                        and job["workspace"] in (rec.get("workspaces") or [])
+                        and not self._baseline_ready(job["workspace"], rec)]
         if exclude:
             job["exclude_workers"] = exclude
         if slot and slot != LOCAL:
@@ -1177,8 +1225,8 @@ class PoolScheduler:
         ``-m`` without a path argument, which leaves the paths to the
         workspace's own pytest ``testpaths`` (a workspace with no ``tests/``
         directory would fail a baseline that named it)."""
-        if self.ineligible(entry) is not None:
-            return
+        if self.ineligible(entry) is not None or self.is_command(entry):
+            return  # a command asks no pytest baseline (claunch-i5bqz.32)
         info = entry["borrow_info"]
         workspace = self.workspace_of(str(info["toplevel"]))
         if workspace is None:
@@ -1357,6 +1405,8 @@ class PoolScheduler:
 
     def _judge(self, job: dict, body: dict, remote: dict) -> None:
         """Take the platform's known failures out of a result (docs 10.6)."""
+        if job.get("command") is not None:
+            return  # a command's exit stands as it is (claunch-i5bqz.32): no junit, no baseline
         workspace = str(job.get("workspace") or "")
         platform = body.get("platform") or (self.pool.workers.get(
             str(body.get("worker_id") or "")) or {}).get("platform") or {}
