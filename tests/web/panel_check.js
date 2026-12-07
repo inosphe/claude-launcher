@@ -212,7 +212,7 @@ new Function(
    slice("parseHash"), slice("hashQuery"), slice("hashDetail"),
    slice("hashWithDetail"), slice("syncDetailPanel"), slice("markDetailRow"),
    slice("dropDetail"), slice("openDetail"), slice("repointDetail"),
-   slice("closeDetail"), slice("route"),
+   slice("closeDetail"), slice("route"), slice("routeOpen"),
    // The head now carries the session's directory line (railcwd_check's
    // subject); here these are only calls that have to resolve.
    slice("shortenPath"), slice("cwdSplit"), slice("cwdShort"), slice("cwdLine"),

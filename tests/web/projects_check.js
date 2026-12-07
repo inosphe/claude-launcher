@@ -114,7 +114,7 @@ check("the mesh poll keeps its last answer for the same redraw",
 check("the router hands the address's project over first",
       /syncRouteProject\(\);/.test(slice("route")), true);
 check("...and a session opened from anywhere follows its project",
-      /followSessionProject\(r\.name\)/.test(slice("route")), true);
+      /followSessionProject\(r\.name\)/.test(slice("routeOpen")), true);
 check("a mesh created from the page is filed where the rail is looking",
       /currentProject \? \{ name, project: currentProject \} : \{ name \}/.test(src), true);
 check("the create form sends the project on both shapes",

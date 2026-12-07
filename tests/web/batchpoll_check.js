@@ -95,6 +95,9 @@ function build(handler, extra = {}) {
     slice("urgentReadable"),
     slice("urgentRead"),
     "let openingReadDepth = 0;",
+    "const ACTED_READ_MS = 300;",
+    "let actedUntil = 0;",
+    slice("noteActed"),
     // The control socket is down for every check in this file, which is what
     // makes them the HTTP fallback's tests: the reads below are the ones the
     // page issues when the socket it prefers is not available.
@@ -475,7 +478,28 @@ async function sessionActionsOutliveTheReadDeadline() {
   }
 }
 
+/* ---- what counts as a person's action ---------------------------------- */
+/* The page marks a click, a submit and a change -- in the capture phase, so a
+   handler that stops the event still marks it -- and not a keystroke: typing
+   in a terminal is a stream of keydowns, and every poll in it would leave the
+   batch (claunch-az31y.2.1.2). Run against the shipped registration, with a
+   document that records what is listened for. */
+function actionsAreMarked() {
+  const start = src.indexOf("if (typeof document !== \"undefined\" && typeof document.addEventListener === \"function\") {\n  for (const kind of");
+  if (start < 0) throw new Error("cannot locate the action listeners");
+  const end = src.indexOf("\n}\n", start) + 2;
+  const heard = [];
+  const document = { addEventListener: (kind, fn, capture) => heard.push([kind, fn, capture]) };
+  let marked = 0;
+  new Function("document", "noteActed", src.slice(start, end))(document, () => { marked += 1; });
+  assert.deepStrictEqual(heard.map(([k, , c]) => [k, c]).sort(),
+    [["change", true], ["click", true], ["submit", true]]);
+  heard.forEach(([, fn]) => fn());
+  assert.strictEqual(marked, 3, "each of them marks the action");
+}
+
 (async () => {
+  actionsAreMarked();
   await cadenceStaysWithTheCaller();
   await requestsPastTheBudgetWaitInThePage();
   await writesAndProbesGoOutAlone();
