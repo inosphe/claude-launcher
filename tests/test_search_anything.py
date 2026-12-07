@@ -3127,6 +3127,98 @@ def test_a_reader_behind_another_readers_trim_reads_in_full():
     assert any("edited" in d.chunks[0] for d in late.docs[("s1", "a")])
 
 
+def _count_order_reads(monkeypatch):
+    reads = []
+    real = search_records.changed_rows
+
+    def spy(since):
+        reads.append(since)
+        return real(since)
+
+    monkeypatch.setattr(search_records, "changed_rows", spy)
+    return reads
+
+
+def test_a_pass_where_no_record_moved_answers_the_kept_list_without_reading_the_order(monkeypatch):
+    """Reading every record key in order was 0.16 s of a pass where nothing
+    moved (148,141 records, claunch-lrt95.23). With the order kept, such a
+    pass reads only the log and the count, and answers the very list it
+    answered before."""
+    search_records.remember_many([("s1", [_record("a", "one"), _record("b", "two", "2")])])
+    state = search_anything._RecordDocs()
+    first = state.refresh()
+    reads = _count_order_reads(monkeypatch)
+    assert state.refresh() is first
+    assert reads == []
+
+
+def test_records_changed_in_place_or_appended_are_patched_without_reading_the_order(monkeypatch):
+    """A record edited without moving in the order keeps its slot, and new
+    records that sort after every kept one are appended: neither reads the
+    order, and the answer equals a fresh read."""
+    search_records.remember_many([("s1", [_record("a", "one"), _record("b", "two", "2")])])
+    state = search_anything._RecordDocs()
+    state.refresh()
+    reads = _count_order_reads(monkeypatch)
+    search_records.remember_many([("s1", [_record("a", "one, edited")]),
+                                  ("s2", [_record("d", "four", "4"), _record("c", "three", "3")])])
+    patched = state.refresh()
+    assert reads == []
+    assert patched == search_anything._RecordDocs().refresh()
+    assert [d.id.split(":")[1:3] for d in patched][-2:] == [["s2", "c"], ["s2", "d"]]
+
+
+def test_a_record_that_moves_in_the_order_reads_the_order_again(monkeypatch):
+    """An edit that changes a record's time moves it in the order; the kept
+    slot is wrong then, so the pass reads the order (from the log's cursor,
+    carrying what the log named) and still equals a fresh read."""
+    search_records.remember_many([("s1", [_record("a", "one", "1"), _record("b", "two", "2")])])
+    state = search_anything._RecordDocs()
+    state.refresh()
+    reads = _count_order_reads(monkeypatch)
+    search_records.remember_many([("s1", [_record("a", "one, later", "3")])])
+    moved = state.refresh()
+    assert len(reads) == 1 and reads[0] is not None
+    assert moved == search_anything._RecordDocs().refresh()
+    assert [d.id.split(":")[1:3] for d in moved][-1] == ["s1", "a"]
+    assert any("later" in d.chunks[0] for d in moved if d.id.split(":")[2] == "a")
+
+
+def test_a_record_that_left_without_a_log_entry_is_caught_by_the_count(monkeypatch):
+    """No code path deletes records, but a file edited by hand can lose one
+    without the log saying so. The count no longer matches the kept map, so
+    the pass reads the order and the record leaves the answer."""
+    search_records.remember_many([("s1", [_record("a", "one"), _record("b", "two", "2")])])
+    state = search_anything._RecordDocs()
+    state.refresh()
+    with search_records.database() as db:
+        db.execute("DELETE FROM records WHERE id='a'")
+        db.commit()
+    reads = _count_order_reads(monkeypatch)
+    gone = state.refresh()
+    assert len(reads) == 1
+    assert gone == search_anything._RecordDocs().refresh()
+    assert ("s1", "a") not in state.docs
+
+
+def test_an_unlogged_loss_in_a_pass_that_also_logged_changes_is_caught_by_the_count(monkeypatch):
+    """The same loss in a pass whose log names an edit in place: the edit
+    alone could be patched, but the count is one short of the kept map, so
+    the pass reads the order."""
+    search_records.remember_many([("s1", [_record("a", "one"), _record("b", "two", "2")])])
+    state = search_anything._RecordDocs()
+    state.refresh()
+    with search_records.database() as db:
+        db.execute("DELETE FROM records WHERE id='a'")
+        db.commit()
+    search_records.remember_many([("s1", [_record("b", "two, edited", "2")])])
+    reads = _count_order_reads(monkeypatch)
+    gone = state.refresh()
+    assert len(reads) == 1
+    assert gone == search_anything._RecordDocs().refresh()
+    assert ("s1", "a") not in state.docs
+
+
 def _issue(iid, text, at="1", comments=(), assignee=None):
     return {"id": iid, "title": iid.upper(), "description": text, "updated_at": at,
             "comment_count": len(comments), "assignee": assignee,
