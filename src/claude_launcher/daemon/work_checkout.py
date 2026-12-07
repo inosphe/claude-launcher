@@ -44,10 +44,12 @@ from __future__ import annotations
 import os
 import threading
 import time
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
 
+from .. import worktree as worktree_mod
 from ..cflow import landing as cflow_landing
 from . import ctxsize, paths
 from .harness import CLAUDE_HARNESS
@@ -81,8 +83,16 @@ class _RepoRead:
     ``checkouts`` is ``git worktree list`` as ``(path, branch)``, main first;
     ``heads`` is every local branch's committer time from one
     ``for-each-ref refs/heads/``. Each is read the first time something asks
-    and kept while :func:`_signature` of the repository is unchanged, up to
+    and kept while its half of :func:`_signature` is unchanged, up to
     :data:`CHECKOUTS_TTL`.
+
+    The two halves are kept apart (claunch-lrt95.21): ``sig`` is the
+    worktree half and ``when`` its time, ``ref_sig``/``ref_when`` the ref
+    half. A ref moves every few seconds on a machine with dozens of
+    sessions committing and fetching, and a ref move does not change which
+    branch a checkout has out -- yet it threw the worktree list away with
+    the branch times, and the next row paid ``git worktree list`` again
+    (0.12 s for 2,379 entries quiet, seconds under load).
     """
 
     sig: Optional[tuple]
@@ -92,6 +102,13 @@ class _RepoRead:
     #: ``checkouts`` indexed once for :func:`by_branch` (claunch-lrt95.14.1):
     #: see :func:`_checkout_index`.
     index: Optional["_CheckoutIndex"] = None
+    ref_sig: Optional[tuple] = None
+    ref_when: float = 0.0
+    #: Linked checkout entry name -> ``(HEAD mtime, path, branch)``, what
+    #: :func:`_listed` read off that entry's files; handed to the next entry
+    #: when only the worktree half moved, so a new checkout or one branch
+    #: switch reads one entry's two files instead of listing every checkout.
+    entries: Optional[Dict[str, Tuple[int, str, Optional[str]]]] = None
 
 
 @dataclass
@@ -110,6 +127,12 @@ class _CheckoutIndex:
 
     main: str
     by_prefix: Dict[str, List[Tuple[str, str, str]]]
+    #: normalized checkout path -> the branch it has out (None: detached).
+    #: The worktree half of the signature carries every checkout's ``HEAD``,
+    #: so this is current whenever the index is, and :func:`_branch_at`
+    #: answers a listed checkout from it instead of forking git once per
+    #: row every :data:`BRANCH_TTL` (claunch-lrt95.21).
+    branch_of: Dict[str, Optional[str]] = field(default_factory=dict)
 
 
 #: common dir -> :class:`_RepoRead`. A repository's worktree list changes when
@@ -183,7 +206,8 @@ def _repo(path: str) -> Optional[str]:
     now = time.monotonic()
     if hit is not None and (hit[0] is not None or now - hit[1] < REPO_MISS_TTL):
         return hit[0]
-    found = cflow_landing.common_dir(path)
+    with _span("repo"):
+        found = cflow_landing.common_dir(path)
     _repos[key] = (found, now)
     return found
 
@@ -221,6 +245,10 @@ def _signature(common: str) -> Optional[tuple]:
     repository whose common git directory is ``common`` would answer
     differently, or None when the directory cannot be read.
 
+    Two halves, ``(worktrees, refs)``: the first moves when the worktree
+    list would answer differently, the second when the branch times would
+    (claunch-lrt95.21 -- see :class:`_RepoRead`).
+
     * ``worktrees/`` gains or loses an entry when a checkout is cut or
       removed, and ``worktrees/<x>/HEAD`` is rewritten when that checkout
       switches branch; ``HEAD`` is the main checkout's.
@@ -241,16 +269,16 @@ def _signature(common: str) -> Optional[tuple]:
         entries = []
     except OSError:
         return None
-    parts: List[object] = [
+    tree: List[object] = [
         _mtime(os.path.join(common, "HEAD")),
-        _mtime(os.path.join(common, "packed-refs")),
         _mtime(os.path.join(common, "worktrees")),
     ]
-    parts.extend((e.name, _mtime(os.path.join(e.path, "HEAD"))) for e in entries)
+    tree.extend((e.name, _mtime(os.path.join(e.path, "HEAD"))) for e in entries)
+    refs: List[object] = [_mtime(os.path.join(common, "packed-refs"))]
     for top in ("heads", "remotes"):
         for root, _dirs, _files in os.walk(os.path.join(common, "refs", top)):
-            parts.append((root, _mtime(root)))
-    return tuple(parts)
+            refs.append((root, _mtime(root)))
+    return (tuple(tree), tuple(refs))
 
 
 def _repo_read(mine: str) -> _RepoRead:
@@ -269,11 +297,28 @@ def _repo_read(mine: str) -> _RepoRead:
         hit = scope.get(mine)
         if hit is not None:
             return hit
-    sig = _signature(mine)
+    with _span("sig"):
+        sig = _signature(mine)
+    tree, refs = sig if sig is not None else (None, None)
     now = time.monotonic()
     hit = _checkout_cache.get(mine)
-    if hit is None or sig is None or hit.sig != sig or now - hit.when >= CHECKOUTS_TTL:
-        hit = _RepoRead(sig=sig, when=now)
+    if hit is None or tree is None or hit.sig != tree or now - hit.when >= CHECKOUTS_TTL:
+        # Past the cap nothing is carried: what a signature cannot see (a
+        # ``gitdir`` rewritten by ``git worktree move``) is read again whole.
+        carried = (hit.entries if hit is not None and tree is not None
+                   and now - hit.when < CHECKOUTS_TTL else None)
+        hit = _RepoRead(sig=tree, when=now, entries=carried,
+                        ref_sig=hit.ref_sig if hit is not None else None,
+                        ref_when=hit.ref_when if hit is not None else 0.0,
+                        heads=hit.heads if hit is not None else None)
+        _checkout_cache[mine] = hit
+    if refs is None or hit.ref_sig != refs or now - hit.ref_when >= CHECKOUTS_TTL:
+        # A new entry, never the kept one changed in place: another thread's
+        # build may be holding the kept one in its scope, and the rows of one
+        # build see one answer. The worktree half comes across as it was.
+        hit = _RepoRead(sig=hit.sig, when=hit.when, checkouts=hit.checkouts,
+                        index=hit.index, entries=hit.entries,
+                        ref_sig=refs, ref_when=now)
         _checkout_cache[mine] = hit
     if scope is not None:
         scope[mine] = hit
@@ -301,7 +346,8 @@ def _checkouts(home: str, *, include_main: bool = False) -> List[Tuple[str, Opti
     hit = _repo_read(mine)
     listed = hit.checkouts
     if listed is None:
-        listed = _read_checkouts(home)
+        with _span("checkouts"):
+            listed = _listed(mine, home, hit)
         hit.checkouts = listed
     if include_main:
         return list(listed)
@@ -319,20 +365,25 @@ def _checkout_index(home: str) -> Optional[_CheckoutIndex]:
         return hit.index
     listed = hit.checkouts
     if listed is None:
-        listed = _read_checkouts(home)
+        with _span("checkouts"):
+            listed = _listed(mine, home, hit)
         hit.checkouts = listed
     if not listed:
         return None
     by_prefix: Dict[str, List[Tuple[str, str, str]]] = {}
+    branch_of: Dict[str, Optional[str]] = {}
     for path, branch in listed:
+        norm = _norm(path)
+        branch_of.setdefault(norm, branch)
         if not branch:
             continue
-        entry = (path, branch, _norm(path))
+        entry = (path, branch, norm)
         names = {branch}
         names.update(branch[:i] for i, ch in enumerate(branch) if ch == "-")
         for name in names:
             by_prefix.setdefault(name, []).append(entry)
-    hit.index = _CheckoutIndex(main=_norm(listed[0][0]), by_prefix=by_prefix)
+    hit.index = _CheckoutIndex(main=_norm(listed[0][0]), by_prefix=by_prefix,
+                               branch_of=branch_of)
     return hit.index
 
 
@@ -350,9 +401,10 @@ def _heads(home: str) -> Optional[Dict[str, float]]:
     hit = _repo_read(mine)
     if hit.heads is not None:
         return hit.heads
-    done = _git(home, "for-each-ref",
-                "--format=%(refname) %(committerdate:unix)",
-                "refs/heads/")
+    with _span("heads"):
+        done = _git(home, "for-each-ref",
+                    "--format=%(refname) %(committerdate:unix)",
+                    "refs/heads/")
     if done is None or done.returncode != 0:
         return None
     prefix = "refs/heads/"
@@ -368,6 +420,71 @@ def _heads(home: str) -> Optional[Dict[str, float]]:
             out[name[len(prefix):]] = 0.0
     hit.heads = out
     return out
+
+
+def _head_branch(path: str) -> Optional[str]:
+    """The branch a ``HEAD`` file names, as ``git worktree list`` prints it
+    (``refs/heads/`` dropped; an unborn branch is still named), or None for
+    a detached or unreadable one. The file is read by
+    :func:`claude_launcher.worktree.head_ref`, the reading
+    ``worktree.current_branch`` uses."""
+    ref = worktree_mod.head_ref(Path(path))
+    return ref.removeprefix("refs/heads/") or None if ref else None
+
+
+def _listed(mine: str, home: str, hit: _RepoRead) -> List[Tuple[str, Optional[str]]]:
+    """The answer of :func:`_read_checkouts` read off the repository's own
+    files, entry by entry (claunch-lrt95.21).
+
+    ``git worktree list`` prints the main checkout (the directory holding
+    the common ``.git``, real path) and then every ``worktrees/<x>`` entry
+    whose ``gitdir`` is readable -- its path is that file without the
+    trailing ``/.git`` -- sorted by path, each with the branch its ``HEAD``
+    names. This reads those files. It reads an entry again only when its
+    ``HEAD`` modification time differs from the one the previous answer
+    kept (``hit.entries``), so the build after a new checkout or one branch
+    switch reads that entry's two files and not 2,379 checkouts: the git
+    call took 0.12-0.17 s here, a full read of the files 0.06 s, both equal
+    on all 2,380 entries of this machine's repository.
+
+    A repository whose common directory is not ``<main>/.git`` (bare, a
+    separate git dir) or whose signature could not be read is listed by git
+    as before.
+    """
+    tree = hit.sig
+    if tree is None or os.path.basename(mine) != ".git":
+        return _read_checkouts(home)
+    previous = hit.entries or {}
+    entries: Dict[str, Tuple[int, str, Optional[str]]] = {}
+    base = os.path.join(mine, "worktrees")
+    for part in tree[2:]:
+        name, stamp = part
+        kept = previous.get(name)
+        if kept is not None and kept[0] == stamp and stamp != -1:
+            entries[name] = kept
+            continue
+        entry = os.path.join(base, name)
+        try:
+            with open(os.path.join(entry, "gitdir"), encoding="utf-8",
+                      errors="replace") as stream:
+                gitdir = stream.read().strip()
+        except OSError:
+            continue
+        if not gitdir:
+            continue
+        if not os.path.isabs(gitdir):
+            gitdir = os.path.normpath(os.path.join(entry, gitdir))
+        path = gitdir[:-len("/.git")] if gitdir.endswith("/.git") else gitdir
+        entries[name] = (stamp, path, _head_branch(os.path.join(entry, "HEAD")))
+    hit.entries = entries
+    # git prints the main checkout as the real path of the directory holding
+    # the common ``.git``, with ``/`` on Windows too (``mine`` is normcased).
+    top = os.path.realpath(os.path.dirname(mine))
+    if os.sep != "/":
+        top = top.replace(os.sep, "/")
+    main = (top, _head_branch(os.path.join(mine, "HEAD")))
+    return [main] + sorted(((path, branch) for _s, path, branch in entries.values()),
+                           key=lambda item: item[0])
 
 
 def _read_checkouts(home: str) -> List[Tuple[str, Optional[str]]]:
@@ -389,6 +506,34 @@ def _read_checkouts(home: str) -> List[Tuple[str, Optional[str]]]:
                 # refs/heads/<name> -> <name>
                 branch = value.strip().removeprefix("refs/heads/") or None
     return out
+
+
+@contextmanager
+def _span(name: str):
+    """Time a part of :func:`attach` into the profiler it was handed, as
+    ``row.live.work.<name>`` (claunch-lrt95.21). Without one (every call
+    outside a profiled session-list build) it costs an attribute read."""
+    prof = getattr(_poll, "prof", None)
+    if prof is None or getattr(_poll, "depth", 0):
+        # Off, or inside another part: the outer part already counts it, and
+        # the parts must not overlap for ``rest`` to be what none covers.
+        yield
+        return
+    _poll.depth = 1
+    started = time.perf_counter_ns()
+    try:
+        yield
+    finally:
+        _poll.depth = 0
+        seconds = (time.perf_counter_ns() - started) / 1e9
+        prof.add(f"{PROFILE_SECTION}.{name}", seconds)
+        _poll.spent = getattr(_poll, "spent", 0.0) + seconds
+
+
+#: The session list's section for :func:`attach` (``list_profile``); the
+#: parts are ``<section>.<part>`` and what no part covers is
+#: ``<section>.rest``.
+PROFILE_SECTION = "row.live.work"
 
 
 #: One list build's repository reads (claunch-gfm8r): repository common dir
@@ -420,16 +565,26 @@ BRANCH_TTL = 30.0
 _branches: Dict[str, Tuple[Optional[str], float]] = {}
 
 
-def _branch_at(path: str) -> Optional[str]:
+def _branch_at(path: str, index: Optional["_CheckoutIndex"] = None) -> Optional[str]:
     """The branch checked out at ``path``, read at most once per build.
 
-    Inside a build (:func:`begin_poll`) the reading is kept for the whole
-    build, however many rows ask -- the branches a build sees cannot move
-    under it without a git write, and one was never observed mid-build.
-    Outside one the :data:`BRANCH_TTL` cache answers; a miss forks git, as
-    before.
+    A checkout the repository's worktree list names is answered from that
+    list (``index.branch_of``) with no git call: the list is kept current by
+    the worktree half of :func:`_signature`, which carries every checkout's
+    ``HEAD``, so a branch switch replaces it (claunch-lrt95.21). The fork
+    below cost 5 ms quiet per row and was taken by every row of a build
+    once :data:`BRANCH_TTL` ran out.
+
+    Any other directory (a subdirectory of a checkout, a path the list
+    spells differently): inside a build (:func:`begin_poll`) the reading is
+    kept for the whole build, however many rows ask -- the branches a build
+    sees cannot move under it without a git write, and one was never
+    observed mid-build. Outside one the :data:`BRANCH_TTL` cache answers; a
+    miss forks git, as before.
     """
     key = _norm(path)
+    if index is not None and key in index.branch_of:
+        return index.branch_of[key]
     poll = getattr(_poll, "branches", None)
     if poll is not None and key in poll:
         return poll[key]
@@ -438,7 +593,8 @@ def _branch_at(path: str) -> Optional[str]:
     if hit is not None and now - hit[1] < BRANCH_TTL:
         value = hit[0]
     else:
-        value = cflow_landing.branch(path)
+        with _span("branch_at"):
+            value = cflow_landing.branch(path)
         _branches[key] = (value, now)
     if poll is not None:
         poll[key] = value
@@ -548,8 +704,10 @@ def by_branch(home: str, session: str) -> Optional[str]:
     # one of its own round branches, IS where it works -- searching further
     # would answer with an older round's checkout left behind by a previous
     # round of this same session.
-    names = _session_names()
-    if _own_branch(_branch_at(home), session, names):
+    with _span("names"):
+        names = _session_names()
+    index = _checkout_index(home)
+    if _own_branch(_branch_at(home, index), session, names):
         return None
     # Only a session that inherited ANOTHER checkout is searched for. A session
     # started at the repository's main checkout works there until a recorded
@@ -560,7 +718,6 @@ def by_branch(home: str, session: str) -> Optional[str]:
     # someone else's branch. The inherited case is the one with no answer
     # otherwise: the parent's checkout is not a trunk, so `resolve` refuses it
     # and the caller would measure the parent's round.
-    index = _checkout_index(home)
     if index is None:
         return None
     here = _norm(home)
@@ -759,18 +916,21 @@ def of(sdef: Any, *, infer: bool = True) -> Optional[str]:
     if sdef is None:
         return None
     from . import work_location
-    saved = work_location.validated(str(getattr(sdef, "name", "") or ""),
-                                    str(getattr(sdef, "cwd", "") or ""))
+    with _span("saved"):
+        saved = work_location.validated(str(getattr(sdef, "name", "") or ""),
+                                        str(getattr(sdef, "cwd", "") or ""))
     if saved:
         return saved
     if str(getattr(sdef, "harness", None) or CLAUDE_HARNESS) != CLAUDE_HARNESS:
         return None
     home = str(getattr(sdef, "cwd", "") or "")
     try:
-        where = last_cwd(ctxsize.transcript_of(sdef))
+        with _span("transcript"):
+            where = last_cwd(ctxsize.transcript_of(sdef))
     except Exception:  # noqa: BLE001 - a lookup never fails its caller
         return None
-    moved = resolve(home, where)
+    with _span("resolve"):
+        moved = resolve(home, where)
     if moved or not infer:
         return moved
     return by_branch(home, str(getattr(sdef, "name", "") or ""))
@@ -788,16 +948,37 @@ def of_session(manager: Any, name: Optional[str]) -> Optional[str]:
     return of(getattr(session, "sdef", None))
 
 
-def attach(info: dict, sdef: Any) -> dict:
-    """Add :data:`FIELD` to a session row when the session works elsewhere."""
+def attach(info: dict, sdef: Any, prof: Any = None) -> dict:
+    """Add :data:`FIELD` to a session row when the session works elsewhere.
+
+    ``prof`` is the session list's profiler (``list_profile``) when it is on:
+    the parts of this call are added to it as ``row.live.work.<part>`` and
+    what they do not cover as ``row.live.work.rest`` (claunch-lrt95.21), so
+    a slow ``row.live.work`` names the step that spent it.
+    """
+    if prof is None or not getattr(prof, "enabled", False):
+        return _attach(info, sdef)
+    _poll.prof, _poll.spent = prof, 0.0
+    started = time.perf_counter_ns()
+    try:
+        return _attach(info, sdef)
+    finally:
+        total = (time.perf_counter_ns() - started) / 1e9
+        prof.add(f"{PROFILE_SECTION}.rest", max(0.0, total - _poll.spent))
+        _poll.prof = None
+
+
+def _attach(info: dict, sdef: Any) -> dict:
     from . import work_location
     try:
         where = of(sdef)
-        record = work_location.read(str(getattr(sdef, "name", "") or "")) if where else None
+        with _span("record"):
+            record = work_location.read(str(getattr(sdef, "name", "") or "")) if where else None
         if record:
             from .. import cli_beads
             try:
-                ref = cli_beads.resolve(record["board_cwd"])
+                with _span("board"):
+                    ref = cli_beads.resolve(record["board_cwd"])
             except (OSError, ValueError) as exc:
                 raise work_location.WorkLocationError(f"cannot resolve original board: {exc}") from exc
             current = os.path.normcase(os.path.abspath(ref.db)) if ref else ""

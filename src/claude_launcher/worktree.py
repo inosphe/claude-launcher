@@ -412,13 +412,9 @@ def current_branch(cwd: Path) -> str:
     path = _head_path(cwd)
     if path is None:
         return ""
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
+    ref = head_ref(path)
+    if ref is None:
         return ""
-    if not text.startswith("ref:"):
-        return ""
-    ref = text[len("ref:"):].strip()
     prefix = "refs/heads/"
     if not ref.startswith(prefix):
         return ""
@@ -431,6 +427,26 @@ def current_branch(cwd: Path) -> str:
     if not _ref_exists(path.parent, ref):
         return ""
     return ref[len(prefix):]
+
+
+def head_ref(path: Path) -> Optional[str]:
+    """The ref a ``HEAD`` file at ``path`` points at (``refs/heads/<name>``),
+    or None for a detached ``HEAD`` (a raw object id) or an unreadable file.
+
+    The one reading of a ``HEAD`` file's text: :func:`current_branch` takes
+    it for a checkout it found by walking up, and the daemon's worktree list
+    (``work_checkout._listed``) for every ``worktrees/<x>/HEAD`` it reads in
+    place of ``git worktree list`` (claunch-lrt95.21). What each makes of an
+    unborn branch differs on purpose: ``git worktree list`` prints it, a
+    ``rev-parse`` does not.
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not text.startswith("ref:"):
+        return None
+    return text[len("ref:"):].strip() or None
 
 
 def _common_gitdir(gitdir: Path) -> Path:

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -943,14 +944,25 @@ def _two_round_checkouts(tmp_path, monkeypatch):
 
 
 def _counted_git(monkeypatch):
+    """Every git call, and every read of a repository's worktree list --
+    which since claunch-lrt95.21 is made off the repository's files
+    (``_listed``) rather than by ``git worktree list`` -- recorded as
+    ``(cwd, args)``; a list read records ``("worktree", "list")`` whichever
+    way it was made."""
     calls = []
     real = work_checkout._git
+    real_listed = work_checkout._listed
 
     def counted(cwd, *args):
         calls.append((str(cwd), args))
         return real(cwd, *args)
 
+    def listed(mine, home, hit):
+        calls.append((str(home), ("worktree", "list", "<files>")))
+        return real_listed(mine, home, hit)
+
     monkeypatch.setattr(work_checkout, "_git", counted)
+    monkeypatch.setattr(work_checkout, "_listed", listed)
     return calls
 
 
@@ -1383,18 +1395,24 @@ def test_a_build_reads_each_directory_branch_once(tmp_path, monkeypatch):
         work_checkout.cflow_landing, "branch",
         lambda where: (reads.append(str(where)), real(where))[1])
 
+    # A directory the worktree list names is answered from that list, with
+    # no fork at all (claunch-lrt95.21); a subdirectory of it is not in the
+    # list and keeps the once-per-build read below.
+    sub = root / "sub"
+    sub.mkdir()
     work_checkout.begin_poll()
     try:
         for _ in range(5):
             work_checkout.by_branch(str(root), "s2")
+            work_checkout.by_branch(str(sub), "s2")
     finally:
         work_checkout.end_poll()
-    assert len(reads) == 1, reads
+    assert reads == [str(sub)], reads
 
     # Outside a build the TTL cache answers; the fork happens once.
     for _ in range(3):
-        work_checkout.by_branch(str(root), "s2")
-    assert len(reads) == 1, reads
+        work_checkout.by_branch(str(sub), "s2")
+    assert reads == [str(sub)], reads
 
 
 def test_activate_work_location_refuses_without_a_gate_decision(tmp_path):
@@ -1541,7 +1559,7 @@ def test_the_cap_rereads_a_repository_whose_signature_did_not_move(repo, monkeyp
     signature is identical (th-c1b963). Here the signature is pinned, as a
     nested ref rewritten inside one tick would leave it."""
     _root, tree = repo
-    monkeypatch.setattr(work_checkout, "_signature", lambda common: ("pinned",))
+    monkeypatch.setattr(work_checkout, "_signature", lambda common: (("pinned",), ("pinned",)))
     work_checkout._checkout_cache.clear()
     calls = _counted_git(monkeypatch)
     _builds(lambda: work_checkout._checkouts(str(tree)), n=2)
@@ -1641,3 +1659,128 @@ def test_an_unchanged_mtime_is_trusted_only_up_to_the_max_age(monkeypatch):
     assert CHILD not in work_checkout._session_names()
     clock.now += work_checkout.NAMES_MAX_AGE
     assert CHILD in work_checkout._session_names()
+
+
+def test_a_ref_move_keeps_the_worktree_list(tmp_path, monkeypatch):
+    """claunch-lrt95.21: a ref moves every few seconds on a machine with
+    dozens of sessions, and it threw the worktree list away with the branch
+    times -- the next build ran ``git worktree list`` again (0.12 s for
+    2,379 entries quiet, up to 2.6 s of ``row.live.work`` live). The list is
+    kept on the worktree half of the signature; only the branch times are
+    read again, and the answer still follows the move."""
+    _root, parent, old, new = _two_round_checkouts(tmp_path, monkeypatch)
+    assert _builds(lambda: work_checkout.by_branch(str(parent), "s2"))[0] == str(new)
+    calls = _counted_git(monkeypatch)
+    _commit_on(old, "late.txt", when="2026-06-01T00:00:00+0000")
+    assert _builds(lambda: work_checkout.by_branch(str(parent), "s2"))[0] == str(old)
+    kinds = [c[1][0] for c in calls if c[1]]
+    assert kinds.count("for-each-ref") == 1, kinds
+    assert kinds.count("worktree") == 0, kinds
+
+
+def test_a_listed_checkouts_branch_is_read_off_the_list(tmp_path, monkeypatch):
+    """claunch-lrt95.21: ``by_branch`` asked git for the row's own branch
+    (``symbolic-ref``) once per row whenever BRANCH_TTL had run out -- 5 ms
+    a fork, every row of a build at once. A checkout the worktree list names
+    is answered from the list, and a switch in that checkout rewrites its
+    ``HEAD``, which moves the worktree half of the signature."""
+    _root, parent, old, new = _two_round_checkouts(tmp_path, monkeypatch)
+    reads = []
+    real = work_checkout.cflow_landing.branch
+    monkeypatch.setattr(work_checkout.cflow_landing, "branch",
+                        lambda where: (reads.append(str(where)), real(where))[1])
+    work_checkout._branches.clear()
+    # The parent's checkout is on a branch of another session: s2 searches.
+    assert _builds(lambda: work_checkout.by_branch(str(parent), "s2"))[0] == str(new)
+    # The parent's checkout switches onto s2's round branch: s2 now stands on
+    # its own round there and is not searched for any more.
+    _git(new, "switch", "-q", "--detach")
+    _git(parent, "switch", "-q", "s2-new")
+    assert _builds(lambda: work_checkout.by_branch(str(parent), "s2"))[0] is None
+    assert reads == [], reads
+
+
+def test_attach_names_its_parts_in_the_session_list_profile(tmp_path, monkeypatch):
+    """claunch-lrt95.21: ``row.live.work`` reached 2.6 s and nothing said which
+    step spent it. With the list's profiler on, ``attach`` adds its parts as
+    ``row.live.work.<part>`` and what no part covers as
+    ``row.live.work.rest``; the parts do not overlap, so they and ``rest`` add
+    up to the call. Off, nothing is added and no profiler is needed."""
+    from claude_launcher.daemon import list_profile
+
+    _root, parent, _old, new = _two_round_checkouts(tmp_path, monkeypatch)
+    monkeypatch.setattr(ctxsize, "transcript_of", lambda sdef: None)
+    sdef = SimpleNamespace(name="s2", cwd=str(parent), harness="claude")
+    prof = list_profile.Profiler()
+    started = time.perf_counter()
+    info = work_checkout.attach({}, sdef, prof)
+    spent = time.perf_counter() - started
+    assert info[work_checkout.FIELD] == str(new)
+    parts = {k: v for k, v in prof._seconds.items() if k.startswith("row.live.work.")}
+    assert {"row.live.work.checkouts", "row.live.work.heads", "row.live.work.sig",
+            "row.live.work.rest"} <= set(parts), parts
+    assert sum(parts.values()) <= spent + 1e-3
+    assert sum(parts.values()) >= spent * 0.5
+    # Off: the same call with the no-op profiler records nothing.
+    off = list_profile._OFF
+    assert work_checkout.attach({}, sdef, off)[work_checkout.FIELD] == str(new)
+    assert work_checkout.attach({}, sdef)[work_checkout.FIELD] == str(new)
+
+
+def test_the_worktree_list_read_off_the_files_is_gits(tmp_path, monkeypatch):
+    """claunch-lrt95.21: the worktree list is read off ``worktrees/<x>/gitdir``
+    and ``HEAD`` instead of ``git worktree list`` (0.12-0.17 s for this
+    machine's 2,379 checkouts). It must be the same list in the same order:
+    main first, then the linked ones by path, a detached one with no branch,
+    a locked one, and one whose directory is gone (prunable) still listed."""
+    root, parent, old, new = _two_round_checkouts(tmp_path, monkeypatch)
+    _git(old, "switch", "-q", "--detach")
+    locked = tmp_path / "a-locked"
+    _git(root, "worktree", "add", "-q", "-b", "s4-l", str(locked))
+    _git(root, "worktree", "lock", str(locked))
+    gone = tmp_path / "zz-gone"
+    _git(root, "worktree", "add", "-q", "-b", "s5-g", str(gone))
+    shutil.rmtree(gone)
+    work_checkout._checkout_cache.clear()
+    mine = work_checkout._repo(str(root))
+    hit = work_checkout._repo_read(mine)
+    assert work_checkout._listed(mine, str(root), hit) == work_checkout._read_checkouts(str(root))
+    assert os.path.normcase(work_checkout._listed(mine, str(root), hit)[0][0]) \
+        == os.path.normcase(str(root.resolve()).replace(os.sep, "/"))
+
+
+def test_a_branch_switch_rereads_only_that_checkout(tmp_path, monkeypatch):
+    """The list keeps each entry's reading by its ``HEAD`` modification time:
+    after one checkout switches branch, the next build reads that entry
+    again and carries every other one over as it was."""
+    root, parent, old, new = _two_round_checkouts(tmp_path, monkeypatch)
+    mine = work_checkout._repo(str(root))
+    _builds(lambda: work_checkout._checkouts(str(root)))
+    before = dict(work_checkout._checkout_cache[mine].entries)
+    time.sleep(0.02)
+    _git(old, "switch", "-q", "--detach")
+    listed = _builds(lambda: work_checkout._checkouts(str(root), include_main=True))[0]
+    after = work_checkout._checkout_cache[mine].entries
+    assert listed == work_checkout._read_checkouts(str(root))
+    changed = {name for name in after if after[name] is not before.get(name)}
+    assert len(changed) == 1 and after[changed.pop()][2] is None
+
+
+def test_an_unborn_branch_is_listed_but_is_no_current_branch(tmp_path, monkeypatch):
+    """The two readers of a HEAD file share ``worktree.head_ref`` and differ
+    on one point by contract (claunch-lrt95.21): a checkout on a branch with
+    no commit yet is listed with that branch -- ``git worktree list`` prints
+    it -- while ``worktree.current_branch`` answers ``''`` as ``rev-parse``
+    does."""
+    from claude_launcher import worktree as worktree_mod
+
+    root, _parent, _old, _new = _two_round_checkouts(tmp_path, monkeypatch)
+    fresh = tmp_path / "s6-fresh"
+    _git(root, "worktree", "add", "-q", "--orphan", "-b", "s6-unborn", str(fresh))
+    work_checkout._checkout_cache.clear()
+    mine = work_checkout._repo(str(root))
+    hit = work_checkout._repo_read(mine)
+    listed = work_checkout._listed(mine, str(root), hit)
+    assert listed == work_checkout._read_checkouts(str(root))
+    assert "s6-unborn" in [branch for _path, branch in listed]
+    assert worktree_mod.current_branch(fresh) == ""
