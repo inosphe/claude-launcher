@@ -141,9 +141,33 @@ def test_verify_location_reads_a_missing_field_as_null(tmp_path, monkeypatch):
         assert verify() == 0, reported
     monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", json.dumps({"worktree": str(tmp_path / "other")}))
     assert verify() == 2
-    for bad in ("null", "[]", "\"x\"", ""):
+    for bad in ("null", "[]", "\"x\"", "{"):
         monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", bad)
         assert verify() == 2, bad
+
+
+def test_verify_location_reads_an_empty_or_unset_move_as_no_data(tmp_path, monkeypatch):
+    """claunch-ktkja: a run taken over through end-decision new-task never
+    binds workspace_move, so the variable is empty or absent. With no saved
+    location that is the same as `{}`; with one it is a mismatch."""
+    monkeypatch.setenv("CLAUNCH_SESSION", "s1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(paths, "session_dir", lambda session: tmp_path / session)
+    (tmp_path / "s1").mkdir()
+    verify = lambda: cli_workspace._cmd_verify_location(argparse.Namespace())  # noqa: E731
+    monkeypatch.delenv("CFLOW_DATA_WORKSPACE_MOVE", raising=False)
+    assert verify() == 0
+    for blank in ("", "  ", "\n"):
+        monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", blank)
+        assert verify() == 0, repr(blank)
+    record = _record(tmp_path)
+    work_location.write("s1", {**record, "issue": ""})
+    monkeypatch.setattr(work_location, "validated", lambda session, cwd: record["worktree"])
+    monkeypatch.setattr(cli_beads, "resolve", lambda cwd: SimpleNamespace(db=record["board_db"]))
+    monkeypatch.delenv("CFLOW_DATA_WORKSPACE_MOVE", raising=False)
+    assert verify() == 2
+    monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", "")
+    assert verify() == 2
 
 
 def test_verify_location_with_a_saved_location_still_refuses_a_partial_report(tmp_path, monkeypatch):

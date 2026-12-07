@@ -218,7 +218,12 @@ def _cmd_verify_location(_args: argparse.Namespace) -> int:
     from .daemon import work_location
     try:
         actual = _location(os.environ.get("CLAUNCH_SESSION", ""), os.path.abspath(os.getcwd()))
-        reported = json.loads(os.environ.get("CFLOW_DATA_WORKSPACE_MOVE", ""))
+        # A run that never bound workspace_move (taken over through the
+        # end-decision new-task) exports it empty or not at all: that is
+        # no move data, the same as `{}` (claunch-ktkja). Anything else that
+        # fails to parse stays an error.
+        raw = os.environ.get("CFLOW_DATA_WORKSPACE_MOVE", "")
+        reported = json.loads(raw) if raw.strip() else {}
         if not isinstance(reported, dict):
             raise work_location.WorkLocationError("run data workspace_move is not an object")
         # The report's returns declare every field optional ("str?"), so a
