@@ -75,7 +75,10 @@ from pathlib import Path
 from typing import Any, Iterable, List, Optional, Tuple
 
 from .. import atomic, session_commits
-from . import ctxsize, paths, rail_superseded, session_prs, tokenusage, work_checkout
+from . import (
+    ctxsize, kept_table, paths, rail_superseded, session_prs, tokenusage,
+    work_checkout,
+)
 from .harness import CLAUDE_HARNESS
 
 #: The row keys this module keeps as they were read. ``context`` is kept as
@@ -83,8 +86,11 @@ from .harness import CLAUDE_HARNESS
 #: counted at every poll.
 FIELDS = (tokenusage.INFO_KEY, work_checkout.FIELD, "prs")
 
-#: More rows than this and the table starts over (records removed from the
-#: daemon leave theirs behind).
+#: The tables' starting bound. Past it a table sheds the rows no build asked
+#: for since it last filled (records removed from the daemon leave theirs
+#: behind) and grows to twice what remained (:class:`kept_table.KeptTable`):
+#: emptying it instead made every build re-read each ended row's file once
+#: the ended rows outnumbered it (claunch-zb4uy).
 MAX_ROWS = 4096
 
 #: Seconds a kept row is handed back before its files are looked at again,
@@ -134,16 +140,18 @@ class _Row:
     due: float = 0.0
 
 
-_rows: dict = {}
+_rows = kept_table.KeptTable(MAX_ROWS)
 _lock = threading.Lock()
 #: name -> kept commit record (or None), read off disk once.
-_rails: dict = {}
+_rails = kept_table.KeptTable(MAX_ROWS)
 _fills: List[float] = []
 
 
 def forget() -> None:
-    """Drop every kept row. For tests."""
+    """Drop every kept row. For tests: a :data:`MAX_ROWS` the test set is the
+    tables' bound from here on."""
     with _lock:
+        _rows.floor = _rails.floor = MAX_ROWS
         _rows.clear()
         _rails.clear()
         _fills.clear()
@@ -358,6 +366,12 @@ def prime_rails(sessions: Iterable[Any]) -> int:
             # those reads serialised the polls queued behind the build
             # (claunch-9d4ll). ``_attach_rail`` reads the same way below.
             record = _load_rail(name)
+            with _lock:
+                # Kept, so the same build's ``_attach_rail`` does not read the
+                # file a second time (claunch-zb4uy) -- unless another thread
+                # stored a newer record while this one was reading.
+                if name not in _rails:
+                    _rails.keep(name, record)
         if not session_commits.kept_current(
                 record, name, getattr(s, "created_at", None),
                 getattr(s, "exited_at", None)):
@@ -368,9 +382,7 @@ def prime_rails(sessions: Iterable[Any]) -> int:
     for name, record in session_commits.settle_batch(pending).items():
         _save_rail(name, record)
         with _lock:
-            if len(_rails) >= MAX_ROWS:
-                _rails.clear()
-            _rails[name] = record
+            _rails.keep(name, record)
     return len(pending)
 
 
@@ -398,9 +410,7 @@ def _attach_rail(session: Any, info: dict, cwd: str) -> None:
     if changed:
         _save_rail(name, record)
     with _lock:
-        if len(_rails) >= MAX_ROWS:
-            _rails.clear()
-        _rails[name] = record
+        _rails.keep(name, record)
     chips = session_commits.kept_view(record)
     if chips and record:
         # The strike a live card had stays after the exit: the same
@@ -477,9 +487,7 @@ def attach(session: Any, spend: tokenusage.Budget, cwd: str,
                              before)
     if cached is not None:
         with _lock:
-            if len(_rows) >= MAX_ROWS:
-                _rows.clear()
-            _rows[name] = cached
+            _rows.keep(name, cached)
         return _answer(session, cached, cwd)
     want_reading = "context" not in skip
     if want_reading:
@@ -514,9 +522,7 @@ def attach(session: Any, spend: tokenusage.Budget, cwd: str,
         due=_due(),
     )
     with _lock:
-        if len(_rows) >= MAX_ROWS:
-            _rows.clear()
-        _rows[name] = kept
+        _rows.keep(name, kept)
     if name:
         _save_row(name, {
             "v": ROW_VERSION,
