@@ -44,7 +44,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from .. import atomic
 from . import checkpoint, ir
@@ -867,12 +867,29 @@ def list_scopes(cwd: Optional[str] = None) -> List[str]:
     recorded, else this process's daemon -- the name :class:`RunStore` reads
     it back by (:func:`legacy_dir`). The link a move leaves behind is not
     listed."""
+    return list_scopes_detail(cwd)[0]
+
+
+def slot_holds_run(slot: Path) -> bool:
+    """Whether the slot directory ``slot`` holds a run's state yet."""
+    return (slot / STATE_FILE).is_file() or (slot / checkpoint.FILE).exists()
+
+
+def list_scopes_detail(cwd: Optional[str] = None) -> Tuple[List[str], List[Path]]:
+    """:func:`list_scopes`, and the slot directories it left out only because
+    they hold no state yet. A reader that keeps a listing while ``runs/`` is
+    unchanged re-checks just those (:func:`slot_holds_run`): writing a run's
+    first state file inside an existing slot does not move ``runs/``."""
     base = resolve_cwd(cwd) / BASE_DIR / "runs"
     if not base.is_dir():
-        return []
+        return [], []
     out = set()
+    pending: List[Path] = []
     for p in base.iterdir():
-        if p.is_symlink() or not ((p / STATE_FILE).is_file() or (p / checkpoint.FILE).exists()):
+        if p.is_symlink():
+            continue
+        if not slot_holds_run(p):
+            pending.append(p)
             continue
         name = p.name
         if daemon_of(name) is None and main_scope(name) != DEFAULT_SCOPE:
@@ -881,4 +898,4 @@ def list_scopes(cwd: Optional[str] = None) -> List[str]:
             except StoreError:
                 continue
         out.add(name)
-    return sorted(out)
+    return sorted(out), pending
