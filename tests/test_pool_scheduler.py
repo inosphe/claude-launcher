@@ -2582,6 +2582,51 @@ def test_a_command_runs_on_the_worker_and_its_exit_comes_back(tmp_path, repo):
     assert remote["machine"] == "pool:w1"
 
 
+def test_a_pytest_window_run_is_a_pytest_job_that_needs_the_baseline(tmp_path, repo):
+    """``claunch window run -- uv run --no-sync pytest ...`` (claunch-i5bqz.38):
+    the request is a pytest job, not a command. A worker of a platform whose
+    baseline is not ready takes none of it, whether or not the worker allows
+    commands; a worker whose baseline is ready takes it with the pytest
+    arguments and no ``command``."""
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker(platform=WINDOWS, baseline=False)
+        info = test_window.command_borrow_info(
+            ["uv", "run", "--no-sync", "pytest", "tests/test_ok.py", "-q"], cwd=rig.top)
+        info["ref"] = pool_ref.make(rig.top, pool_ref.new_token())
+        assert "command" not in info and info["pytest_args"] == ["tests/test_ok.py", "-q"]
+        entry = {"grant_id": "g-pytest", "cls": "targeted", "instance": rig.sched.instance,
+                 "borrow_info": info}
+        assert not rig.sched.is_command(entry)
+        assert rig.sched.ineligible(entry) is None
+        placed = rig.sched.place(entry)
+        row = next(r for r in placed["slots"] if r["slot"] == rec["worker_id"])
+        assert placed["slot"] is None and row["code"] == "baseline"
+        # The same request as a command would have gone there, baseline or not.
+        _allow_commands(rig, rec)
+        assert rig.sched.place(entry)["slot"] is None
+        rig.seed_baseline(WINDOWS)
+        assert rig.sched.place(entry)["slot"] == rec["worker_id"]
+        job = rig.sched.job_for(entry, 1, "refs/pool/x", slot=rec["worker_id"])
+        assert "command" not in job and job["args"] == ["tests/test_ok.py", "-q"]
+        assert not (job.get("origin") or {}).get("judge")  # d-targeted-gate
+
+    asyncio.run(run())
+
+
+def test_a_pytest_window_run_under_an_environment_uv_option_stays_here(tmp_path, repo):
+    clone, _ = repo
+    rig = Rig(tmp_path, clone)
+    info = _command_info(rig, ("uv", "run", "--extra", "test", "pytest", "-q"))
+    entry = {"grant_id": "g-env", "cls": "targeted", "instance": rig.sched.instance,
+             "borrow_info": info}
+    why = rig.sched.ineligible(entry)
+    assert why.startswith("its command cannot run on another machine: pytest with uv option --extra")
+    assert "runs locally" in why
+
+
 def test_the_daemon_takes_an_empty_argument_and_refuses_an_empty_program(tmp_path, repo):
     # The same shape the worker checks (claunch-i5bqz.37): ``pytest -m ''``
     # is an ordinary command, and a command with no program name is not.
