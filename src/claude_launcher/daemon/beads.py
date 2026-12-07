@@ -73,6 +73,7 @@ import concurrent.futures
 import ipaddress
 import json
 import logging
+import os
 import re
 import shutil
 import socket
@@ -200,6 +201,14 @@ CACHE_TTL = 2.0
 #: daemon (claunch-fa1xk). A write through this daemon drops the listing
 #: (:meth:`Board.invalidate`), so a drag is never answered from before itself.
 STALE_TTL = 30.0
+
+#: How long a listing may be kept past :data:`CACHE_TTL` on the strength of
+#: its board's stored data being unchanged (:func:`store_marker`) before it is
+#: read again anyway. The stamp is what saves the ``bd list --all`` fork --
+#: measured 20 forks and 14.6 s of CPU per 30 s over six boards on a live
+#: daemon whose boards mostly had not changed (claunch-lrt95.7) -- and this cap
+#: bounds how long a write the stamp did not see could stay invisible.
+MARKER_MAX_AGE = 300.0
 
 #: How long one read may wait on another reader's in-flight ``br`` fork
 #: (:meth:`Board.issues`, ``_single``) before it stops treating that read as
@@ -556,6 +565,47 @@ def _shared_server_board(ref: beads_db.BoardRef) -> bool:
             Path(ref.root) / cli_beads.BEADS_DIR) == beads_service.BOARD_SERVER
     except Exception:                               # noqa: BLE001
         return False
+
+
+def store_marker(ref: beads_db.BoardRef) -> Optional[tuple]:
+    """A stamp of ``ref``'s stored data that changes on every write, or
+    ``None`` when this board has none this daemon can read.
+
+    The stamp is ``(name, size, mtime_ns)`` of every file in the board's
+    Dolt ``noms`` directory on the machine's shared server
+    (``<shared dir>/dolt/<dolt_database>/.dolt/noms``). Measured on the live
+    claunch board (claunch-lrt95.7): ``update --notes``, ``update
+    --add-label``/``--remove-label`` and ``comments add`` each moved the
+    journal file's mtime, while ``show`` and ``list --all`` -- the daemon
+    listing the boards every few seconds for 40 s -- moved nothing.
+
+    Only a SHARED-SERVER board gets one. An embedded board's own reads
+    rewrite its ``noms`` files (measured: ``list`` and ``show`` moved
+    ``manifest``, ``journal.idx`` and the journal on bd 1.3.4), so a stamp
+    there would change under the daemon's own listing and save nothing.
+    """
+    from .. import beads_service
+
+    beads_dir = Path(ref.root) / cli_beads.BEADS_DIR
+    try:
+        if beads_service.board_board_mode(beads_dir) != beads_service.BOARD_SERVER:
+            return None
+        meta = json.loads((beads_dir / "metadata.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    name = meta.get("dolt_database") if isinstance(meta, dict) else None
+    if not isinstance(name, str) or not name or name != Path(name).name:
+        return None
+    noms = beads_service.shared_dir() / "dolt" / name / ".dolt" / "noms"
+    try:
+        with os.scandir(noms) as entries:
+            stamp = []
+            for entry in entries:
+                st = entry.stat(follow_symlinks=False)
+                stamp.append((entry.name, st.st_size, st.st_mtime_ns))
+    except OSError:
+        return None
+    return tuple(sorted(stamp)) or None
 
 
 def _reads_only(args: Sequence[str]) -> bool:
@@ -3332,6 +3382,15 @@ class Board:
         #: every ``/api/beads`` route answered 500 from it, claunch-iwx08).
         self._locks: Dict[str, threading.Lock] = {}
         self._cache: Dict[str, Tuple[float, List[dict]]] = {}
+        #: Per board, ``(when it was read, store stamp before the read)`` of
+        #: the listing in :attr:`_cache` -- the stamp :meth:`issues` compares
+        #: to keep that listing past :data:`CACHE_TTL` without a fork
+        #: (:func:`store_marker`). Absent for a board without a stamp.
+        self._marks: Dict[str, Tuple[float, tuple]] = {}
+        #: Per board, how many times :meth:`invalidate` dropped its readings.
+        #: A listing read across one is not given a stamp: the write that
+        #: invalidated it may have landed after the fork read the board.
+        self._generation: Dict[str, int] = {}
         #: Short-lived pages for the board's incremental reader.  This is
         #: separate from ``_cache`` because a full listing is useful to the
         #: daemon's lifecycle work, while the dashboard must not ask a large
@@ -3646,6 +3705,7 @@ class Board:
         self._roots.clear()
         self._refs.clear()
         self._cache.clear()
+        self._marks.clear()
         self._page_cache.clear()
         self._deps.clear()
         self._page_deps.clear()
@@ -4318,6 +4378,8 @@ class Board:
         (``claunch beads …`` runs ``br`` itself) needs done for it."""
         key = str(root)
         self._cache.pop(key, None)
+        self._marks.pop(key, None)
+        self._generation[key] = self._generation.get(key, 0) + 1
         self._page_cache = {
             page: cached for page, cached in self._page_cache.items()
             if page[0] != key
@@ -4349,6 +4411,14 @@ class Board:
         now = self._clock()
         if hit and now - hit[0] < CACHE_TTL:
             return hit[1]
+        if hit and await self._unchanged_since(root, key, now):
+            # The board's stored data is as it was when this listing was
+            # read: keep the listing for another CACHE_TTL instead of forking
+            # ``bd list --all`` for the same rows (claunch-lrt95.7). Re-read
+            # the entry -- an invalidate during the stat dropped it.
+            if self._cache.get(key) is hit:
+                self._cache[key] = (self._clock(), hit[1])
+                return hit[1]
         pending = self._single.get(key)
         if pending is not None:
             # Someone is already reading this board. Wait for THEIR answer
@@ -4425,13 +4495,45 @@ class Board:
         entry, so it neither waits on nor replaces anybody: a caller that
         arrives meanwhile forks its own, which is the trade the cap makes.
         """
+        # The stamp is taken BEFORE the fork: a write landing during the read
+        # then moves the stamp past this one, and the next caller reads again.
+        generation = self._generation.get(key, 0)
+        mark = await asyncio.to_thread(self._store_marker, root)
         data = await self.br(root, ["list", "--all", "--limit", "0"])
         # All three envelopes: a bare array (local bd/br), ``{"issues": ...}``
         # or bd serve's ``{"items": ...}``. Reading only ``issues`` here
         # answered an empty board over HTTP, which is the shape ③ fixes.
         rows = _envelope_rows(data)
-        self._cache[key] = (self._clock(), rows)
+        now = self._clock()
+        self._cache[key] = (now, rows)
+        if mark is not None and self._generation.get(key, 0) == generation:
+            self._marks[key] = (now, mark)
+        else:
+            self._marks.pop(key, None)
         return rows
+
+    def _store_marker(self, root: Path) -> Optional[tuple]:
+        """:func:`store_marker` for ``root``'s board; ``None`` for a board on
+        another host (its data is not on this disk) or one that has no
+        stamp. Called on a worker thread: it stats and reads files."""
+        ref = self.ref_for(root)
+        if ref is None or self._remote_for(ref.name):
+            return None
+        try:
+            return store_marker(ref)
+        except Exception:                           # noqa: BLE001
+            # A stamp that cannot be read only costs the fork it would save.
+            log.debug("beads: no store stamp for %s", root, exc_info=True)
+            return None
+
+    async def _unchanged_since(self, root: Path, key: str, now: float) -> bool:
+        """Whether ``root``'s board has a stamp, taken within
+        :data:`MARKER_MAX_AGE`, that its stored data still matches."""
+        held = self._marks.get(key)
+        if held is None or now - held[0] >= MARKER_MAX_AGE:
+            return False
+        mark = await asyncio.to_thread(self._store_marker, root)
+        return mark is not None and mark == held[1] and self._marks.get(key) is held
 
     async def _shared_listing(self, root: Path, key: str) -> List[dict]:
         """The read whose answer every caller arriving meanwhile waits on.

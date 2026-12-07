@@ -20,6 +20,7 @@ import asyncio
 import concurrent.futures
 import json
 import logging
+import os
 import sys
 import threading
 import time
@@ -27,7 +28,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_launcher import beads_meta, cli_beads, lineage, profile, store
+from claude_launcher import beads_db, beads_meta, cli_beads, lineage, profile, store
 from claude_launcher.daemon import beads as beads_mod
 from claude_launcher.daemon import db, paths
 from claude_launcher.daemon.api import build_app
@@ -1873,6 +1874,13 @@ def test_concurrent_listings_share_one_fork(repo):
 
         board.br = held
         callers = [asyncio.ensure_future(board.issues(repo)) for _ in range(8)]
+        # The leader takes the board's store stamp on a worker thread before
+        # it forks (claunch-lrt95.7), so wait for its fork rather than for a
+        # fixed number of loop turns; then give the others the same turns.
+        for _ in range(500):
+            if started:
+                break
+            await asyncio.sleep(0.01)
         for _ in range(6):
             await asyncio.sleep(0)
         leader_forks = len(started)
@@ -1885,6 +1893,172 @@ def test_concurrent_listings_share_one_fork(repo):
         assert len(started) == 1
 
     asyncio.run(run())
+
+
+@pytest.fixture
+def shared_repo(tmp_path, monkeypatch):
+    """A board on the machine's shared Dolt server, with that server's data
+    directory under ``tmp_path``: ``(root, journal file)``.
+
+    The layout is what bd 1.3.4 leaves (measured on this machine): the board's
+    ``.beads`` holds only the mode files, and the data lives at
+    ``<shared dir>/dolt/<dolt_database>/.dolt/noms``.
+    """
+    from claude_launcher import beads_service
+
+    root = tmp_path / "repo"
+    beads_dir = root / ".beads"
+    beads_dir.mkdir(parents=True)
+    (beads_dir / "metadata.json").write_text(json.dumps(
+        {"database": "dolt", "backend": "dolt", "dolt_mode": "server",
+         "dolt_database": "tb"}), encoding="utf-8")
+    (beads_dir / "config.yaml").write_text(
+        "dolt:\n  shared-server: true\n", encoding="utf-8")
+    shared = tmp_path / "shared-server"
+    noms = shared / "dolt" / "tb" / ".dolt" / "noms"
+    noms.mkdir(parents=True)
+    (noms / "manifest").write_bytes(b"m")
+    journal = noms / ("v" * 32)
+    journal.write_bytes(b"j")
+    monkeypatch.setattr(beads_service, "shared_dir", lambda: shared)
+    return root, journal
+
+
+def _listings(br: FakeBr) -> int:
+    return sum(1 for argv in br.calls if "list" in argv and "--all" in argv)
+
+
+def _write_to_store(journal: Path) -> None:
+    """What a write does to the shared server's files: the journal moves
+    (measured: ``update``, ``comments add`` on the live board)."""
+    st = journal.stat()
+    with journal.open("ab") as fh:
+        fh.write(b"w")
+    os.utime(journal, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+
+def test_an_unchanged_shared_board_is_listed_once_past_the_ttl(shared_repo):
+    """A board whose stored data has not changed is not listed again.
+
+    Measured on the live daemon (claunch-lrt95.7): 20 ``bd list --all``
+    forks and 14.6 s of CPU per 30 s across six boards, because the listing
+    was kept for CACHE_TTL (2 s) whatever had happened to the board. Past the
+    TTL the daemon now compares the board's store stamp and keeps the rows.
+    """
+    root, _journal = shared_repo
+    br = FakeBr()
+    br.add(id="a")
+    now = [100.0]
+    board = beads_mod.Board(br, root_for=lambda cwd: root, clock=lambda: now[0])
+
+    async def run():
+        first = await board.issues(root)
+        for _ in range(5):
+            now[0] += beads_mod.CACHE_TTL + 1.0
+            assert await board.issues(root) == first
+        return first
+
+    rows = asyncio.run(run())
+    assert [r["id"] for r in rows] == ["a"]
+    assert _listings(br) == 1
+
+
+def test_a_write_to_the_store_lists_the_board_again(shared_repo):
+    """A write made outside the daemon (another session's ``claunch beads``)
+    moves the store stamp, and the next read past the TTL forks again."""
+    root, journal = shared_repo
+    br = FakeBr()
+    br.add(id="a")
+    now = [100.0]
+    board = beads_mod.Board(br, root_for=lambda cwd: root, clock=lambda: now[0])
+
+    async def run():
+        await board.issues(root)
+        br.add(id="b")
+        _write_to_store(journal)
+        now[0] += beads_mod.CACHE_TTL + 1.0
+        return await board.issues(root)
+
+    rows = asyncio.run(run())
+    assert sorted(r["id"] for r in rows) == ["a", "b"]
+    assert _listings(br) == 2
+
+
+def test_the_daemons_own_write_drops_the_listing_whatever_the_stamp(shared_repo):
+    """A write through this daemon invalidates at once: the stamp may not have
+    moved yet (same mtime tick), and the Beads tab must not answer a drag from
+    before itself."""
+    root, _journal = shared_repo
+    br = FakeBr()
+    br.add(id="a")
+    now = [100.0]
+    board = beads_mod.Board(br, root_for=lambda cwd: root, clock=lambda: now[0])
+
+    async def run():
+        await board.issues(root)
+        await board.br(root, ["update", "a", "--status", "in_progress"])
+        return await board.issues(root)
+
+    rows = asyncio.run(run())
+    assert rows[0]["status"] == "in_progress"
+    assert _listings(br) == 2
+
+
+def test_a_stamp_older_than_the_cap_lists_the_board_again(shared_repo):
+    """An unchanged stamp keeps a listing for MARKER_MAX_AGE at most, so a
+    write the stamp could not see is not hidden for good."""
+    root, _journal = shared_repo
+    br = FakeBr()
+    br.add(id="a")
+    now = [100.0]
+    board = beads_mod.Board(br, root_for=lambda cwd: root, clock=lambda: now[0])
+
+    async def run():
+        await board.issues(root)
+        now[0] += beads_mod.MARKER_MAX_AGE + 1.0
+        await board.issues(root)
+
+    asyncio.run(run())
+    assert _listings(br) == 2
+
+
+def test_a_board_without_a_stamp_keeps_the_plain_ttl(repo):
+    """An embedded board has no stamp -- its own reads rewrite its ``noms``
+    files (measured on bd 1.3.4) -- so it is listed again past CACHE_TTL as
+    before."""
+    br = FakeBr()
+    br.add(id="a")
+    now = [100.0]
+    board = beads_mod.Board(br, root_for=lambda cwd: repo, clock=lambda: now[0])
+
+    async def run():
+        await board.issues(repo)
+        now[0] += beads_mod.CACHE_TTL + 1.0
+        await board.issues(repo)
+
+    asyncio.run(run())
+    assert _listings(br) == 2
+
+
+def test_store_marker_reads_the_shared_servers_files_only(shared_repo, tmp_path):
+    """The stamp is the shared server's ``noms`` files; an embedded board and
+    a board whose database name would leave that directory have none."""
+    root, journal = shared_repo
+    ref = beads_db.plain_ref(root)
+    first = beads_mod.store_marker(ref)
+    assert first is not None
+    assert beads_mod.store_marker(ref) == first
+    _write_to_store(journal)
+    assert beads_mod.store_marker(ref) != first
+    embedded = tmp_path / "embedded"
+    (embedded / ".beads").mkdir(parents=True)
+    (embedded / ".beads" / "beads.db").write_bytes(b"")
+    assert beads_mod.store_marker(beads_db.plain_ref(embedded)) is None
+    meta = root / ".beads" / "metadata.json"
+    doc = json.loads(meta.read_text(encoding="utf-8"))
+    doc["dolt_database"] = "../tb"
+    meta.write_text(json.dumps(doc), encoding="utf-8")
+    assert beads_mod.store_marker(ref) is None
 
 
 def test_a_failed_shared_read_does_not_fail_every_waiter(repo):
