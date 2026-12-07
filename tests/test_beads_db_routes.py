@@ -758,3 +758,73 @@ def test_the_connection_view_joins_boards_serve_and_gates(tmp_path, ws, repo):
             await client.close()
 
     _run(run)
+
+
+def test_check_connection_answers_the_hosts_rows(tmp_path, ws, repo, monkeypatch):
+    """``/api/beads/connection/probe`` sends ``boards`` as the host's rows.
+
+    The screen's ``beadsProbeLine`` looks a board up with ``r.board`` in
+    ``boards``; a list of ready names made every board read "does not serve"
+    even when the host served it (claunch-tbsay.1). The probe goes through
+    the real ``MeshManager.probe_remote_boards``; only the link call is
+    stubbed, with the shape ``peer_beads_probe`` sends.
+    """
+    board = _board(FakeBr(), repo)
+
+    async def peer(self, machine, path, payload):
+        assert (machine, path, payload) == ("wsl-host", "/peer/beads", {})
+        return {"relay": "beads", "boards": [
+            {"board": "alpha", "ready": True, "reason": ""},
+            {"board": "beta", "ready": False, "reason": "not_ready",
+             "detail": "bd serve did not answer"},
+        ]}
+
+    monkeypatch.setattr(MeshManager, "peer_http_json", peer)
+
+    async def run():
+        client = await _serve(tmp_path, board)
+        try:
+            resp = await client.post(
+                "/api/beads/connection/probe",
+                json={"machine": "wsl-host"}, headers=BEARER,
+            )
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert doc["machine"] == "wsl-host"
+            assert doc["reachable"] is True
+            assert doc["boards"] == [
+                {"board": "alpha", "ready": True, "reason": "", "detail": ""},
+                {"board": "beta", "ready": False, "reason": "not_ready",
+                 "detail": "bd serve did not answer"},
+            ]
+            assert "rows" not in doc
+            # The setter's keys are unchanged.
+            assert doc["served"] == ["alpha", "beta"]
+            assert doc["serves"] == {"alpha": True, "beta": False}
+        finally:
+            await client.close()
+
+    _run(run)
+
+
+def test_check_connection_that_cannot_ask_answers_no_rows(tmp_path, ws, repo):
+    """No link: ``reachable: False`` and ``boards`` is an empty row list."""
+    board = _board(FakeBr(), repo)
+
+    async def run():
+        client = await _serve(tmp_path, board)
+        try:
+            resp = await client.post(
+                "/api/beads/connection/probe",
+                json={"machine": "wsl-host"}, headers=BEARER,
+            )
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert doc["reachable"] is False
+            assert doc["reason"] == "no_link"
+            assert doc["boards"] == []
+            assert "rows" not in doc
+        finally:
+            await client.close()
+
+    _run(run)
