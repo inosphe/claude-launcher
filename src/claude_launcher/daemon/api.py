@@ -415,6 +415,10 @@ async def revalidate_middleware(request: web.Request, handler):
     did not ship". ``no-cache`` does not mean "do not store": the ETag and
     Last-Modified the static handler already sends turn each load into a
     conditional GET that answers 304 in a couple of hundred bytes.
+    The page itself names each asset with its version
+    (:func:`versioned_index`), and a request under the current version is
+    answered :data:`IMMUTABLE_ASSET` instead: over a relay every one of
+    those conditional GETs was a round trip (claunch-lrt95.9).
 
     *Compression.* ``app.js`` is a 2.9 MB single bundle served over relays
     as well as localhost, and the relay path pays the full weight on every
@@ -466,6 +470,8 @@ async def revalidate_middleware(request: web.Request, handler):
         _drop_idle_close(request)  # no timer will be armed for this answer
         raise
     if static:
+        if response.status in (200, 304) and _asset_version_current(request):
+            response.headers["Cache-Control"] = IMMUTABLE_ASSET
         response.headers.setdefault("Cache-Control", "no-cache")
         if _wants_gzip(request, response):
             response.enable_compression(web.ContentCoding.gzip)
@@ -25023,11 +25029,84 @@ async def h_session_resize(request: web.Request) -> web.Response:
     return json_response({"ok": True})
 
 
+#: Cache policy of a ``/static/`` answer asked for under the version the
+#: page names for it (claunch-lrt95.9). The URL changes whenever the file
+#: does, so the browser keeps the copy without asking again.
+IMMUTABLE_ASSET = "private, max-age=31536000, immutable"
+
+#: The query key that carries an asset's version in ``index.html``.
+ASSET_VERSION_KEY = "v"
+
+#: A ``src``/``href`` of ``index.html`` that names one of our static files.
+_ASSET_REF = re.compile(r'((?:src|href)=")(static/[^"?#]+)(")')
+
+
+def asset_version(rel: str, root: Optional[Path] = None) -> Optional[str]:
+    """The version of static file ``rel`` (a path under ``web/static``): its
+    mtime and size in hex, the same pair aiohttp's static handler puts in the
+    file's ETag. None when the file cannot be read or lies outside the root."""
+    root = (root or _STATIC_DIR).resolve()
+    try:
+        path = (root / rel).resolve()
+        path.relative_to(root)
+        st = path.stat()
+    except (OSError, ValueError):
+        return None
+    return f"{st.st_mtime_ns:x}-{st.st_size:x}"
+
+
+def versioned_index(text: str, root: Optional[Path] = None) -> str:
+    """``index.html`` with each of its ``static/...`` references carrying
+    ``?v=<version>`` (claunch-lrt95.9).
+
+    Every asset answer is ``no-cache`` (:func:`revalidate_middleware`), so a
+    page load re-asked for each of the page's ~80 files and got a 304 for
+    each. Over a relay each of those is a round trip: with six browser
+    connections a load that changed nothing cost about fourteen of them --
+    3.8 s of a 3.8 s load at a 211 ms round trip. Named by version, an asset
+    is answered :data:`IMMUTABLE_ASSET` and the next load does not ask.
+
+    The page itself stays ``no-cache``, so a daemon that ships a changed file
+    is seen at the next load: the new page names the new version. A
+    reference whose file cannot be read is left as it was."""
+
+    def sub(m: "re.Match[str]") -> str:
+        tag = asset_version(m.group(2)[len("static/"):], root)
+        if tag is None:
+            return m.group(0)
+        return f"{m.group(1)}{m.group(2)}?{ASSET_VERSION_KEY}={tag}{m.group(3)}"
+
+    return _ASSET_REF.sub(sub, text)
+
+
+def _asset_version_current(request: web.Request) -> bool:
+    """Whether this ``/static/`` request names the version its file has now.
+
+    Only then is the answer immutable: a page loaded from an older daemon
+    asks for an old version and gets today's bytes, which must not be kept
+    under the old name."""
+    wanted = request.query.get(ASSET_VERSION_KEY)
+    if not wanted or not request.path.startswith("/static/"):
+        return False
+    return asset_version(request.path[len("/static/"):]) == wanted
+
+
+def _read_index(index: Path) -> str:
+    return versioned_index(index.read_text(encoding="utf-8"))
+
+
 async def h_index(request: web.Request) -> web.Response:
     index = _STATIC_DIR / "index.html"
     if not index.is_file():
         return web.Response(text="claunch daemon is running (web UI assets missing)")
-    return web.FileResponse(index)
+    # ~80 stat calls and a 150 KB read: off the loop.
+    text = await asyncio.to_thread(_read_index, index)
+    etag = '"index-' + hashlib.blake2b(
+        text.encode("utf-8"), digest_size=10
+    ).hexdigest() + '"'
+    if (request.headers.get("If-None-Match") or "").strip() == etag:
+        return web.Response(status=304, headers={"ETag": etag})
+    return web.Response(text=text, content_type="text/html", headers={"ETag": etag})
 
 
 def _beads_extra_roots(request: web.Request) -> list:

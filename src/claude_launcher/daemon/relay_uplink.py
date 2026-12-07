@@ -19,6 +19,7 @@ import asyncio
 import logging
 import os
 import secrets
+import socket
 import time
 from collections import deque
 from typing import Deque, Dict, Optional, Tuple
@@ -43,7 +44,20 @@ RECV_WATCHDOG = 60.0
 CONNECT_TIMEOUT = 10.0
 BACKOFF_BASE = 2.0
 BACKOFF_MAX = 30.0
+#: Ceiling for a relay whose host name does not resolve (claunch-lrt95.9).
+#: A name that is not in DNS stays that way for longer than a network blip:
+#: a configured but dead relay (``work.example``) was retried every ~30 s,
+#: each attempt a 0.4-0.8 s resolver thread and two log lines (48,375 such
+#: lines in one daemon.log). It is still retried, only less often.
+DNS_BACKOFF_MAX = 300.0
 _STABLE_AFTER = 30.0  # a connection alive this long resets backoff
+
+
+def _unresolved(exc: BaseException) -> bool:
+    """Whether a connect failed because the relay's host name did not resolve."""
+    return isinstance(exc, aiohttp.ClientConnectorError) and isinstance(
+        getattr(exc, "os_error", None), socket.gaierror
+    )
 
 
 def browser_origin(url: str) -> str:
@@ -221,25 +235,28 @@ class RelayUplink:
         backoff = BACKOFF_BASE
         while not self._stop.is_set():
             started = time.monotonic()
+            ceiling = BACKOFF_MAX
             try:
                 await self._session()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 — any failure → reconnect
                 log.info("relay uplink disconnected: %s", exc)
+                if _unresolved(exc):
+                    ceiling = DNS_BACKOFF_MAX
             if self._stop.is_set():
                 break
             # Reset backoff if the last connection held long enough.
             if time.monotonic() - started >= _STABLE_AFTER:
                 backoff = BACKOFF_BASE
-            delay = min(backoff, BACKOFF_MAX)
+            delay = min(backoff, ceiling)
             delay *= 1.0 + (secrets.randbelow(500) - 250) / 1000.0  # ±25% jitter
             log.info("reconnecting to relay in %.1fs", delay)
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=max(0.1, delay))
             except asyncio.TimeoutError:
                 pass
-            backoff = min(backoff * 2, BACKOFF_MAX)
+            backoff = min(backoff * 2, ceiling)
 
     def stop(self) -> None:
         self._stop.set()

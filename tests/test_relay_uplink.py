@@ -349,3 +349,56 @@ def test_config_token_from_env(monkeypatch):
     )
     assert up is not None
     assert up.token == "envtok" and up.name == "pc"
+
+
+def _dns_error():
+    import socket
+    from types import SimpleNamespace
+
+    import aiohttp
+
+    key = SimpleNamespace(host="work.example", port=443, ssl=True)
+    return aiohttp.ClientConnectorError(key, socket.gaierror(-2, "Name or service not known"))
+
+
+def _waits_of(monkeypatch, failure, attempts=8):
+    """The reconnect waits of an uplink whose every session fails with ``failure``."""
+    from claude_launcher.daemon import relay_uplink as ru
+
+    up = RelayUplink(url="wss://work.example", token="t", name="pc",
+                     local_host="127.0.0.1", local_port=1)
+    waits = []
+
+    async def session():
+        raise failure
+
+    async def fake_wait_for(aw, timeout):
+        aw.close()
+        waits.append(timeout)
+        if len(waits) >= attempts:
+            up.stop()
+        raise asyncio.TimeoutError
+
+    up._session = session
+    monkeypatch.setattr(ru.secrets, "randbelow", lambda n: 250)  # no jitter
+    monkeypatch.setattr(ru.asyncio, "wait_for", fake_wait_for)
+    asyncio.run(up.run())
+    return waits
+
+
+def test_a_relay_whose_name_does_not_resolve_is_retried_less_often(monkeypatch):
+    """claunch-lrt95.9: a dead relay (``work.example``) was retried every
+    ~30 s; a name that does not resolve now backs off to five minutes."""
+    from claude_launcher.daemon import relay_uplink as ru
+
+    waits = _waits_of(monkeypatch, _dns_error(), attempts=10)
+    assert waits[:5] == [2.0, 4.0, 8.0, 16.0, 32.0]
+    assert waits[-1] == ru.DNS_BACKOFF_MAX
+    assert max(waits) == ru.DNS_BACKOFF_MAX
+
+
+def test_any_other_failure_still_retries_within_thirty_seconds(monkeypatch):
+    from claude_launcher.daemon import relay_uplink as ru
+
+    waits = _waits_of(monkeypatch, ConnectionResetError("reset"))
+    assert max(waits) == ru.BACKOFF_MAX
