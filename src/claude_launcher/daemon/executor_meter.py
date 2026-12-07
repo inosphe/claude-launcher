@@ -21,8 +21,16 @@ A row's key is ``(target, via)``:
 
 Cost per job: on the submitting thread (the event loop, mostly) one
 ``perf_counter`` and a walk of a few frames whose verdict is cached per code
-object; on the worker two ``thread_time`` and two ``perf_counter`` reads, the
-name lookup and one lock.
+object; on the worker two reads of its CPU clock and two ``perf_counter``
+reads, the name lookup and two locks.
+
+Jobs still running (claunch-eqqo5): every read of the rows (a snapshot, a log
+window) first reads each running job's thread CPU clock
+(``pthread_getcpuclockid``, the clock ``time.thread_time`` reads on that
+thread) and adds what it spent since the last read to the job's row. When the
+job ends only the rest is added, so a job's CPU is spread over the windows it
+ran in and the windows sum to its whole CPU. Where that clock cannot be read
+from another thread the job is counted at its end as before.
 
 ``pool_thread_cpu_s`` is the CPU of the pool's own threads read from
 ``/proc/self/task/<tid>/stat``; ``coverage`` divides the attributed seconds by
@@ -212,6 +220,30 @@ class _Row:
         return (self.calls, self.errors, self.cpu, self.wall, self.wait, self.max_wall)
 
 
+def read_job_cpu(ident: int) -> Optional[float]:
+    """CPU seconds of the thread ``ident`` (``threading.get_ident()``), read from
+    any thread: the clock ``time.thread_time()`` reads on that thread. None
+    when the platform has no per-thread clock. Only for a live thread: the
+    meter reads a job's thread under its lock, which that thread must take
+    to leave ``run``."""
+    try:
+        return time.clock_gettime(time.pthread_getcpuclockid(ident))
+    except (AttributeError, OSError, OverflowError):
+        return None
+
+
+class _Job:
+    """One running job: its row, its start and the CPU already put in the row."""
+
+    __slots__ = ("start", "key", "cpu0", "credited")
+
+    def __init__(self, start: float, key: Tuple[str, str], cpu0: Optional[float]) -> None:
+        self.start = start
+        self.key = key
+        self.cpu0 = cpu0  # None: no cross-thread clock, counted at the end only
+        self.credited = 0.0
+
+
 def read_thread_cpu(native_id: int) -> Optional[float]:
     """utime+stime seconds of one thread of this process, None when unreadable."""
     from .loop_occupancy import parse_loop_cpu
@@ -228,20 +260,22 @@ class ExecutorMeter:
 
     def __init__(self, name: str, *,
                  thread_cpu: Callable[[int], Optional[float]] = read_thread_cpu,
+                 job_cpu: Callable[[int], Optional[float]] = read_job_cpu,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self.name = name
         self._lock = threading.Lock()
         self._rows: Dict[Tuple[str, str], _Row] = {}
         self._thread_cpu = thread_cpu
+        self._job_cpu = job_cpu
         self._clock = clock
         self.started_at = time.time()
         self._started = clock()
         self._threads: Callable[[], Iterable[threading.Thread]] = lambda: ()
         self._window: Optional[dict] = None
         self._last_window: Optional[dict] = None
-        # Jobs running now, by worker thread (a worker runs one job at a time):
-        # their CPU is in the pool threads' CPU but not yet in any row.
-        self._in_flight: Dict[int, float] = {}
+        # Jobs running now, by worker thread (a worker runs one job at a time).
+        # Each read of the rows puts their CPU so far in their rows.
+        self._in_flight: Dict[int, _Job] = {}
         # The longest queue wait of one job: since the meter was made, and
         # since the last window (claunch-lrt95.6). The sums in the rows say
         # how much a pool queued, not whether one job waited long.
@@ -249,43 +283,57 @@ class ExecutorMeter:
         self._window_max_wait = 0.0
 
     # -- recording ------------------------------------------------------
+    def _row(self, key: Tuple[str, str]) -> _Row:
+        row = self._rows.get(key)
+        if row is None:
+            row = self._rows[key] = _Row()
+        return row
+
     def record(self, target: str, via: str, cpu: float, wall: float,
                wait: float, error: bool) -> None:
         with self._lock:
-            row = self._rows.get((target, via))
-            if row is None:
-                row = self._rows[(target, via)] = _Row()
-            row.calls += 1
-            row.errors += error
-            row.cpu += cpu
-            row.wall += wall
-            row.wait += wait
-            if wall > row.max_wall:
-                row.max_wall = wall
-            if wait > self._max_wait:
-                self._max_wait = wait
-            if wait > self._window_max_wait:
-                self._window_max_wait = wait
+            self._record(self._row((target, via)), cpu, wall, wait, error)
+
+    def _record(self, row: _Row, cpu: float, wall: float, wait: float, error: bool) -> None:
+        row.calls += 1
+        row.errors += error
+        row.cpu += cpu
+        row.wall += wall
+        row.wait += wait
+        if wall > row.max_wall:
+            row.max_wall = wall
+        if wait > self._max_wait:
+            self._max_wait = wait
+        if wait > self._window_max_wait:
+            self._window_max_wait = wait
 
     def run(self, fn: Callable, args: Tuple, kwargs: dict, via: str, queued: float,
             work: Optional[RequestWork] = None):
         """Run one job on the worker thread and record it (and on ``work``, if given)."""
         w0 = time.perf_counter()
         me = threading.get_ident()
-        with self._lock:
-            self._in_flight[me] = w0
+        job = _Job(w0, (target_name(fn, args), via), self._job_cpu(me))
         c0 = time.thread_time()
+        with self._lock:
+            self._in_flight[me] = job
         error = True
         try:
             result = fn(*args, **kwargs)
             error = False
             return result
         finally:
-            cpu = time.thread_time() - c0
             w1 = time.perf_counter()
             with self._lock:
+                # Under the lock, so no read of the rows credits this job
+                # between its last clock read and its removal.
+                if job.cpu0 is None:
+                    cpu = time.thread_time() - c0
+                else:
+                    c1 = self._job_cpu(me)
+                    cpu = job.credited if c1 is None else c1 - job.cpu0
                 self._in_flight.pop(me, None)
-            self.record(target_name(fn, args), via, cpu, w1 - w0, w0 - queued, error)
+                self._record(self._row(job.key), cpu - job.credited, w1 - w0,
+                             w0 - queued, error)
             if work is not None:
                 work.add(w1 - w0, w0 - queued)
 
@@ -315,13 +363,32 @@ class ExecutorMeter:
                 seen = True
         return total if seen else None
 
+    def _credit_in_flight(self) -> None:
+        """Put each running job's CPU since the last read in its row (lock held)."""
+        for ident, job in self._in_flight.items():
+            if job.cpu0 is None:
+                continue
+            now = self._job_cpu(ident)
+            if now is None:
+                continue
+            spent = now - job.cpu0 - job.credited
+            if spent > 0.0:
+                self._row(job.key).cpu += spent
+                job.credited += spent
+
     def _counts(self) -> Tuple[Dict[Tuple[str, str], Tuple], dict]:
         with self._lock:
+            self._credit_in_flight()
             rows = {k: r.as_tuple() for k, r in self._rows.items()}
-            starts = list(self._in_flight.values())
-        oldest = None if not starts else time.perf_counter() - min(starts)
-        return rows, {"in_flight": len(starts),
-                      "oldest_in_flight_s": None if oldest is None else round(oldest, 3)}
+            jobs = [(j.start, j.key) for j in self._in_flight.values()]
+        at = time.perf_counter()
+        jobs.sort()
+        return rows, {
+            "in_flight": len(jobs),
+            "oldest_in_flight_s": round(at - jobs[0][0], 3) if jobs else None,
+            "in_flight_jobs": [{"target": t, "via": v, "elapsed_s": round(at - start, 3)}
+                               for start, (t, v) in jobs],
+        }
 
     def _state(self) -> dict:
         rows, flight = self._counts()
@@ -349,7 +416,7 @@ class ExecutorMeter:
             old = prev["rows"].get(key)
             if old is None:
                 rows[key] = cur
-            elif cur[0] != old[0]:
+            elif cur[0] != old[0] or cur[2] != old[2]:
                 rows[key] = (cur[0] - old[0], cur[1] - old[1], cur[2] - old[2],
                              cur[3] - old[3], cur[4] - old[4], cur[5])
         pool_cpu = (None if now["pool_cpu"] is None or prev["pool_cpu"] is None
@@ -380,12 +447,15 @@ def _describe(rows: Dict[Tuple[str, str], Tuple], pool_cpu: Optional[float],
         "calls": sum(v[0] for _, v in ordered),
         "attributed_cpu_s": round(attributed, 3),
         "pool_thread_cpu_s": None if pool_cpu is None else round(pool_cpu, 3),
-        # Not capped at 1: a job's CPU is counted when it ends, so a window
-        # holding the end of a long job can show more than its threads spent.
+        # Not capped at 1: a job whose CPU cannot be read while it runs is
+        # counted when it ends, and the two CPU readings are not taken at the
+        # same instant.
         "coverage_of_pool_threads": (
             None if not pool_cpu else round(attributed / pool_cpu, 3)),
         "in_flight": flight["in_flight"],
         "oldest_in_flight_s": flight["oldest_in_flight_s"],
+        # The running jobs, oldest first; their CPU so far is in their rows.
+        "in_flight_jobs": flight["in_flight_jobs"],
         # The longest one job waited in the queue, over the same span.
         "max_wait_s": round(max_wait, 4),
         "rows": [
@@ -436,9 +506,12 @@ def meters() -> Dict[str, ExecutorMeter]:
 
 NOTE = ("coverage_of_pool_threads = attributed_cpu_s / pool_thread_cpu_s, where the "
         "denominator is the CPU of that pool's own threads only (interactive / "
-        "background), not of the process. A job's CPU is counted when the job ends, "
-        "so one window can read above 1 and the one before it below; in_flight and "
-        "oldest_in_flight_s show the jobs still running. To judge attribution over a "
+        "background), not of the process. A running job's CPU so far is put in its "
+        "row at every read (snapshot or log window) and the rest when it ends, so "
+        "the windows a job spans sum to its CPU; a row with calls 0 is a job still "
+        "running. in_flight_jobs lists the running jobs (target, via, elapsed_s). "
+        "Where a thread's CPU clock cannot be read from another thread a job is "
+        "counted when it ends and one window can read above 1. To judge attribution over a "
         "span, take two snapshots of this endpoint that far apart and divide the "
         "difference of attributed_cpu_s by the difference of pool_thread_cpu_s, "
         "noting in_flight at both ends")
@@ -474,7 +547,7 @@ def window_lines(windows: Optional[dict], rows: int = LOG_ROWS) -> List[str]:
         lines.append(
             "executor %s: calls=%d attributed_cpu=%.2fs pool_thread_cpu=%s coverage=%s "
             "in_flight=%d max_wait=%.2fs (share of the %s pool's own threads, not the "
-            "process; CPU counted at job end)" % (
+            "process; running jobs counted so far)" % (
                 name, w["calls"], w["attributed_cpu_s"],
                 "?" if pool_cpu is None else "%.2fs" % pool_cpu,
                 "?" if cov is None else "%.1f%%" % (100.0 * cov), w["in_flight"],

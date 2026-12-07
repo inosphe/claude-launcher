@@ -240,10 +240,180 @@ def test_the_executor_answer_carries_the_gc_lifetime_totals():
 
 
 
-def test_a_job_across_a_window_edge_reads_above_one_and_is_counted_in_flight():
-    """A job's CPU lands in the window it ends in, so that window may read > 1."""
+class _Worker:
+    """One pool-like thread that runs ``meter.run`` jobs handed to it, so a test
+    can hold a job open and move that thread's CPU clock by hand."""
+
+    def __init__(self, meter):
+        import queue
+        self.meter, self.jobs = meter, queue.Queue()
+        self.ident = None
+        ready = threading.Event()
+
+        def loop():
+            self.ident = threading.get_ident()
+            ready.set()
+            while (job := self.jobs.get()) is not None:
+                job()
+
+        self.thread = threading.Thread(target=loop, daemon=True)
+        self.thread.start()
+        assert ready.wait(5)
+
+    def start(self, fn, via="v"):
+        """Run ``fn`` as a metered job; returns an event set when it has ended."""
+        ended = threading.Event()
+        self.jobs.put(lambda: (self.meter.run(fn, (), {}, via, time.perf_counter()), ended.set()))
+        return ended
+
+    def stop(self):
+        self.jobs.put(None)
+        self.thread.join(5)
+
+
+def _held_job():
+    started, release = threading.Event(), threading.Event()
+
+    def job():
+        started.set()
+        release.wait(5)
+
+    return job, started, release
+
+
+def _row(window, target):
+    return next((r for r in window["rows"] if r["target"].endswith(target)), None)
+
+
+def test_a_job_longer_than_its_window_is_counted_in_the_windows_it_ran_in():
+    """claunch-eqqo5: a running job's CPU so far lands in the window being read,
+    and the windows it spans sum to its whole CPU (no double count)."""
+    cpu = {}
+    meter = executor_meter.ExecutorMeter("p", thread_cpu=lambda tid: None,
+                                         job_cpu=lambda ident: cpu.get(ident))
+    w = _Worker(meter)
+    cpu[w.ident] = 10.0
+    job, started, release = _held_job()
+    ended = w.start(job, via="h")
+    assert started.wait(5)
+
+    cpu[w.ident] = 10.6
+    first = meter.take_window()
+    row = _row(first, "_held_job.<locals>.job")
+    assert row is not None and row["calls"] == 0 and row["cpu_s"] == 0.6
+    assert first["attributed_cpu_s"] == 0.6
+    assert first["in_flight"] == 1
+    [listed] = first["in_flight_jobs"]
+    assert listed["target"].endswith("_held_job.<locals>.job") and listed["via"] == "h"
+    assert listed["elapsed_s"] >= 0.0
+
+    cpu[w.ident] = 10.7
+    middle = meter.take_window()
+    assert _row(middle, "job")["cpu_s"] == 0.1 and _row(middle, "job")["calls"] == 0
+
+    cpu[w.ident] = 11.0
+    release.set()
+    assert ended.wait(5)
+    last = meter.take_window()
+    assert _row(last, "job")["calls"] == 1 and _row(last, "job")["cpu_s"] == 0.3
+    assert last["in_flight"] == 0 and last["in_flight_jobs"] == []
+    total = sum(_row(win, "job")["cpu_s"] for win in (first, middle, last))
+    assert round(total, 6) == 1.0
+    [whole] = meter.summary()["rows"]
+    assert whole["calls"] == 1 and round(whole["cpu_s"], 6) == 1.0
+    w.stop()
+
+
+def test_a_reused_worker_credits_each_job_from_its_own_start():
+    """The parent's condition: the next job on the same thread starts its own
+    count, and the previous job's row keeps exactly that job's CPU."""
+    cpu = {}
+    meter = executor_meter.ExecutorMeter("p", thread_cpu=lambda tid: None,
+                                         job_cpu=lambda ident: cpu.get(ident))
+    w = _Worker(meter)
+    cpu[w.ident] = 0.0
+    job_a, started_a, release_a = _held_job()
+    ended_a = w.start(job_a, via="a")
+    assert started_a.wait(5)
+    cpu[w.ident] = 0.4
+    meter.take_window()
+    cpu[w.ident] = 0.5
+    release_a.set()
+    assert ended_a.wait(5)
+
+    cpu[w.ident] = 2.0  # idle CPU of the worker between jobs belongs to no job
+    job_b, started_b, release_b = _held_job()
+    ended_b = w.start(job_b, via="b")
+    assert started_b.wait(5)
+    cpu[w.ident] = 2.25
+    mid = meter.take_window()
+    rows = {r["via"]: r for r in mid["rows"]}
+    assert rows["b"]["cpu_s"] == 0.25 and rows["b"]["calls"] == 0
+    assert rows["a"]["calls"] == 1 and round(rows["a"]["cpu_s"], 6) == 0.1
+    cpu[w.ident] = 3.0
+    release_b.set()
+    assert ended_b.wait(5)
+    whole = {r["via"]: r for r in meter.summary()["rows"]}
+    assert round(whole["a"]["cpu_s"], 6) == 0.5 and round(whole["b"]["cpu_s"], 6) == 1.0
+    w.stop()
+
+
+def test_an_unreadable_thread_clock_counts_the_job_when_it_ends():
+    """No per-thread clock (or the read fails mid-job): nothing is credited
+    while it runs and the job is counted whole at its end."""
+    cpu = {}
+    meter = executor_meter.ExecutorMeter("p", thread_cpu=lambda tid: None,
+                                         job_cpu=lambda ident: cpu.get(ident))
+    w = _Worker(meter)
+    cpu[w.ident] = 5.0
+    job, started, release = _held_job()
+    ended = w.start(job)
+    assert started.wait(5)
+    del cpu[w.ident]  # the clock cannot be read during this snapshot
+    first = meter.take_window()
+    assert first["attributed_cpu_s"] == 0.0 and first["in_flight"] == 1
+    cpu[w.ident] = 5.8
+    release.set()
+    assert ended.wait(5)
+    assert round(meter.take_window()["attributed_cpu_s"], 6) == 0.8
+    w.stop()
+
+    # Where the platform has no clock at all the job falls back to thread_time.
+    off = executor_meter.ExecutorMeter("q", thread_cpu=lambda tid: None,
+                                       job_cpu=lambda ident: None)
+    off.run(_burn, (0.01,), {}, "v", time.perf_counter())
+    assert off.summary()["attributed_cpu_s"] >= 0.005
+
+
+def test_the_real_thread_clock_matches_thread_time():
+    """``read_job_cpu`` reads, from another thread, the clock a worker's own
+    ``time.thread_time`` reads."""
+    if executor_meter.read_job_cpu(threading.get_ident()) is None:
+        pytest.skip("no per-thread CPU clock on this platform")
+    got = {}
+    done, release = threading.Event(), threading.Event()
+
+    def burn():
+        _burn(0.05)
+        got["own"] = time.thread_time()
+        done.set()
+        release.wait(5)
+
+    t = threading.Thread(target=burn)
+    t.start()
+    assert done.wait(5)
+    other = executor_meter.read_job_cpu(t.ident)
+    release.set()
+    t.join(5)
+    assert abs(other - got["own"]) < 0.01
+
+
+def test_a_job_across_a_window_edge_without_a_thread_clock_reads_above_one():
+    """Counted at its end only (no per-thread clock), a long job's CPU lands
+    in the window it ends in, so that window may read > 1."""
     cpu = {"t": 0.0}
-    meter = executor_meter.ExecutorMeter("p", thread_cpu=lambda tid: cpu["t"])
+    meter = executor_meter.ExecutorMeter("p", thread_cpu=lambda tid: cpu["t"],
+                                         job_cpu=lambda ident: None)
     worker = threading.Thread(target=lambda: None)
     worker.start()
     worker.join()
