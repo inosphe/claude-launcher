@@ -1935,13 +1935,30 @@ class RagService:
             return docs
         raise ValueError(f"unknown corpus {kind!r}")
 
-    async def resolve_root(self, cwd: Optional[str]) -> Optional[Path]:
+    async def resolve_root(self, cwd: Optional[str],
+                           verdicts: Optional[Dict[str, bool]] = None) -> Optional[Path]:
+        """The board root ``cwd`` belongs to, or ``None`` when it has none.
+
+        ``verdicts`` is a caller's per-pass memo of :meth:`Board.has_board` by
+        root. The corpus pass resolves every registered session -- 3,325 on
+        this machine, in 553 directories under a handful of roots -- and asked
+        ``has_board`` (a settings load and a stat or three) for each one:
+        73,222 calls and 38 s of CPU in ten minutes (claunch-lrt95.8). The
+        answer is the root's, so one pass asks it once per root.
+        """
         if self.board is None or not cwd:
             return None
         root = await self.board.root_for(cwd)
-        if root is None or not await self.board.has_board_async(root):
+        if root is None:
             return None
-        return root
+        key = str(root)
+        if verdicts is not None and key in verdicts:
+            ok = verdicts[key]
+        else:
+            ok = await self.board.has_board_async(root)
+            if verdicts is not None:
+                verdicts[key] = ok
+        return root if ok else None
 
     # -- syncing -------------------------------------------------------- #
     def ensure_sync(self, kind: str, root: Optional[Path], *, force: bool = False) -> Progress:

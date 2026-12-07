@@ -61,8 +61,10 @@ class Corpus:
         service = self.service
         sessions = service.manager.list() if service.manager else []
         roots = {str(p): p for p in service.known_roots()}
+        # One board verdict per root for the whole pass (claunch-lrt95.8).
+        verdicts = {}
         for cwd in [os.getcwd(), *[w.path for w in workspaces.list_all()]]:
-            root = await service.resolve_root(cwd)
+            root = await service.resolve_root(cwd, verdicts)
             if root:
                 roots[str(root)] = root
                 if hasattr(service, "watch"):
@@ -71,7 +73,7 @@ class Corpus:
         # to resolve every session again for every board.
         session_roots = []
         for session in sessions:
-            root = await service.resolve_root(session.sdef.cwd)
+            root = await service.resolve_root(session.sdef.cwd, verdicts)
             session_roots.append(root)
             if root:
                 roots[str(root)] = root

@@ -198,7 +198,7 @@ def test_a_note_is_in_the_search_corpus(tmp_path):
         note="waiting on the vendor reply",
     ))
 
-    async def resolve(cwd):
+    async def resolve(cwd, verdicts=None):
         return root
 
     service = SimpleNamespace(
