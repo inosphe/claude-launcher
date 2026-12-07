@@ -16883,7 +16883,7 @@ async def _sessions_list(request: web.Request) -> web.Response:
         # also reads those records off the disk, and the two answers have to
         # be read separately (``prime`` vs ``collect.rows``).
         prime_started = prof.start()
-        primed = exited_rows.prime_rails(sessions)
+        primed = exited_rows.prime_rails(sessions, prof)
         prof.add("prime", prof.stop(prime_started))
         prof.count("prime.rows", primed)
         need_storage: list = []

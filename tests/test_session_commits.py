@@ -1400,6 +1400,62 @@ def test_prime_rails_reads_a_record_without_holding_the_module_lock(
     assert held and not any(held)
 
 
+def test_prime_rails_profiles_its_own_parts(repo, fresh_kept):
+    """The list profile splits ``prime`` into the lock wait, the disk reads,
+    the batch settle and the git inside it, and the saves (claunch-lrt95.27):
+    a 3.3-3.9 s prime recurred live while each part measured in milliseconds
+    offline, and only the live line can say which part took the time."""
+    from types import SimpleNamespace
+
+    from claude_launcher.daemon import exited_rows, list_profile
+
+    commit(repo, "chore: base")
+    git("checkout", "-qb", "s1-feature", cwd=repo)
+    commit(repo, "feat: a", session="s1")
+    record = _kept_record(repo, "s1")
+    exited_rows._save_rail("s1", dict(record, stamp="stale"))
+    session = SimpleNamespace(
+        exited=True, archived_at=None, created_at="c-s1", exited_at="e-s1",
+        sdef=SimpleNamespace(name="s1"))
+    exited_rows._rails.pop("s1", None)
+    prof = list_profile.Profiler()
+    session_commits.begin_poll()
+    try:
+        assert exited_rows.prime_rails([session], prof) == 1
+    finally:
+        session_commits.end_poll()
+    line = prof.line()
+    for part in ("prime.lock=", "prime.load=", "prime.settle=",
+                 "prime.git=", "prime.save="):
+        assert part in line, (part, line)
+    # One record off the disk; the settle read the refs and walked the
+    # unmarked commit, so git ran inside it and was counted there.
+    assert "prime.loaded=1" in line
+    calls = int(line.split("prime.git.calls=")[1].split()[0])
+    assert calls >= 2
+    # A second prime finds the record kept: nothing is read off the disk.
+    again = list_profile.Profiler()
+    exited_rows.prime_rails([session], again)
+    assert "prime.loaded=0" in again.line()
+
+
+def test_poll_git_counts_only_inside_a_build(repo, fresh_kept):
+    """``poll_git`` tallies the git a build ran on its own thread and nothing
+    outside one, so the prime's ``prime.git`` is that build's alone."""
+    commit(repo, "chore: base")
+    session_commits._git(str(repo), "rev-parse", "HEAD")
+    assert session_commits.poll_git() == (0, 0.0)
+    session_commits.begin_poll()
+    try:
+        session_commits._git(str(repo), "rev-parse", "HEAD")
+        session_commits._git(str(repo), "rev-parse", "HEAD")
+        calls, seconds = session_commits.poll_git()
+    finally:
+        session_commits.end_poll()
+    assert calls == 2 and seconds > 0
+    assert session_commits.poll_git() == (0, 0.0)
+
+
 # --------------------------------------------------------------------------- #
 # a rebased-away commit is superseded (claunch-rqtpe)
 # --------------------------------------------------------------------------- #
