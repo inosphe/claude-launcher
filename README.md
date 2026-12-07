@@ -6321,7 +6321,8 @@ On the worker machine:
    exit come back. A command whose arguments hold a path of the requesting
    machine (`bash -c '... > /home/x/o.txt'`, `OUT=/abs`) or an environment
    variable (`$CLAUNCH_SCRATCH`) is not sent and runs locally
-   (`docs/test-worker-pool.md` 10.1b).
+   (`docs/test-worker-pool.md` 10.1b). If the `npm ci` prepare step fails on a
+   certificate error, see [Network and certificates](#network-and-certificates).
 
 ### A worker takes jobs only after its baseline is ready
 
@@ -6457,6 +6458,31 @@ lease (`audit`) and listed by `claunch window pool leases --json`. Docs:
   baseline again from the web UI afterwards. The setting reaches only the setup
   command, never the test run. A `UV_SYSTEM_CERTS` already in the worker's
   environment takes precedence over the setting.
+- The `npm ci` prepare step (a workspace whose lockfile is `package-lock.json`, or
+  a `default: npm ci` step in `.claunch/pool.yaml`) can fail the same way with
+  `UNABLE_TO_GET_ISSUER_CERT_LOCALLY` or `SELF_SIGNED_CERT_IN_CHAIN`. The
+  `uv_system_certs` setting does not help there: it sets `UV_SYSTEM_CERTS`, which
+  Node and npm do not read. Fix it in the operating-system account that runs the
+  worker, with one of these:
+  - Use the operating system's certificate store: `NODE_OPTIONS=--use-system-ca`
+    (Windows: `setx NODE_OPTIONS "--use-system-ca"`). Node documents the flag as
+    added in v23.8.0 and supported on Linux from v23.9.0. The environment variable
+    `NODE_USE_SYSTEM_CA=1` is documented as added in v22.19.0 and v24.6.0, so use
+    it on those lines. An existing `NODE_OPTIONS` value stays: append the flag to it.
+  - Point Node at the company CA file: `NODE_EXTRA_CA_CERTS=<path to the PEM file>`,
+    or `npm config set cafile <path to the PEM file>` for npm only.
+  - Point npm at the company registry: `npm config set registry <URL>`. If the
+    registry needs a login, run `npm login --registry <URL>`.
+  - Turn off certificate checks, as a last resort because it accepts traffic from
+    any intermediary: `npm config set strict-ssl false` for npm only, or
+    `NODE_TLS_REJECT_UNAUTHORIZED=0` for every Node program (Node prints a warning,
+    and the warning reaches test output).
+
+  `npm config set` writes the account's `.npmrc`, so the next `npm` run uses it
+  without a worker restart. A variable set in the environment reaches the setup
+  command only when the worker process starts, so start the worker again from a
+  new console after setting it. To check the result, clone the repository into a
+  temporary directory from the same account and run `npm ci` there.
 
 ## Usage reporting
 
