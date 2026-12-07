@@ -323,6 +323,11 @@ def test_command_borrow_info_carries_the_command_not_pytest_args(tmp_path):
     (["uv", "sync"], (None, "")),
     (["uv", "run"], (None, "")),
     ([], (None, "")),
+    # a word named pytest after another program is an argument, with or
+    # without an environment uv option (reviewer s7463-g-1, claunch-i5bqz.38)
+    (["uv", "run", "--extra", "test", "python", "tools/run.py", "pytest"], (None, "")),
+    (["uv", "run", "--extra", "test", "npm", "test", "pytest"], (None, "")),
+    (["uv", "run", "--no-sync", "python", "tools/run.py", "pytest"], (None, "")),
 ])
 def test_pytest_command_table(command, expected):
     assert test_window.pytest_command(command) == expected

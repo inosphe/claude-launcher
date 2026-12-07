@@ -1244,6 +1244,13 @@ _UV_SYNC_OPTIONS = frozenset({
     "--no-sync", "--frozen", "--locked", "--offline", "--no-progress",
     "-q", "--quiet", "-v", "--verbose",
 })
+#: ``uv run`` options that take the next word as their value (``--extra
+#: test``): that word is not the program.
+_UV_VALUE_OPTIONS = frozenset({
+    "--extra", "--with", "--with-requirements", "--with-editable", "--python",
+    "-p", "--group", "--only-group", "--env-file", "--project", "--directory",
+    "--package", "--index", "--index-url", "--refresh-package",
+})
 _PYTEST_PROGRAMS = frozenset({"pytest", "pytest.exe", "py.test"})
 
 
@@ -1275,27 +1282,29 @@ def pytest_command(command: Sequence[str]) -> Tuple[Optional[list], str]:
                 index += 1
                 break
             uv_options.append(words[index])
+            if words[index] in _UV_VALUE_OPTIONS and index + 1 < len(words):
+                index += 1
             index += 1
         rest = words[index:]
     else:
         rest = words
     changing = [o for o in uv_options if o not in _UV_SYNC_OPTIONS]
-    # An environment option may take a value (``--extra test``) that is not
-    # the program, so the program is looked for past it.
-    for start in range(len(rest) if changing else min(1, len(rest))):
-        word = rest[start]
-        if Path(word.strip('"')).name.lower() in _PYTEST_PROGRAMS:
-            args = rest[start + 1:]
-        elif _is_python(word) and rest[start + 1:start + 3] == ["-m", "pytest"]:
-            args = rest[start + 3:]
-        else:
-            continue
-        if changing:
-            name = changing[0].split("=", 1)[0]
-            return None, (f"pytest with uv option {name} changes the environment "
-                          "a pool worker would not reproduce; runs locally")
-        return list(args), ""
-    return None, ""
+    # The program is the first word after the options (a known option's value
+    # is skipped above); a later word named pytest is an argument.
+    if not rest:
+        return None, ""
+    word = rest[0]
+    if Path(word.strip('"')).name.lower() in _PYTEST_PROGRAMS:
+        args = rest[1:]
+    elif _is_python(word) and rest[1:3] == ["-m", "pytest"]:
+        args = rest[3:]
+    else:
+        return None, ""
+    if changing:
+        name = changing[0].split("=", 1)[0]
+        return None, (f"pytest with uv option {name} changes the environment "
+                      "a pool worker would not reproduce; runs locally")
+    return list(args), ""
 
 
 def command_borrow_info(command: Sequence[str], cwd: Optional[str] = None) -> Optional[dict]:
