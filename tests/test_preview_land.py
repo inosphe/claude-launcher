@@ -342,7 +342,7 @@ def test_the_workflow_that_measures_reads_the_line_the_gate_prints():
                 assert "쓰지 않는다" in line, f"{name}: {line.strip()}"
     helped = subprocess.run([sys.executable, str(PREVIEW), "--help"], capture_output=True, text=True)
     assert "--auto-narrow" in helped.stdout
-    assert "narrow-modules: " in (ROOT / "tools" / "merge_ready.py").read_text(encoding="utf-8")
+    assert "narrow-modules: " in (ROOT / "src" / "claude_launcher" / "gates" / "merge_ready.py").read_text(encoding="utf-8")
 
 
 def run_worktree(repo, scratch, measure=PASS, base="master", *extra):

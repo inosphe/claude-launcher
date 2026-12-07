@@ -272,8 +272,8 @@ def test_an_explicit_base_wins(repo, capsys):
 
 def test_merge_ready_reads_the_same_rule():
     # one rule, two gates: merge_ready's _target is the shared function
-    spec = importlib.util.spec_from_file_location("merge_ready_tool",
-                                                  ROOT / "tools" / "merge_ready.py")
+    spec = importlib.util.spec_from_file_location(
+        "merge_ready_tool", ROOT / "src" / "claude_launcher" / "gates" / "merge_ready.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     from claude_launcher.gates import integration_target
@@ -283,8 +283,8 @@ def test_merge_ready_reads_the_same_rule():
 
 
 def test_merge_ready_target_without_an_upstream(repo):
-    spec = importlib.util.spec_from_file_location("merge_ready_tool",
-                                                  ROOT / "tools" / "merge_ready.py")
+    spec = importlib.util.spec_from_file_location(
+        "merge_ready_tool", ROOT / "src" / "claude_launcher" / "gates" / "merge_ready.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert mod._target(repo, "work") == ("master", "default")

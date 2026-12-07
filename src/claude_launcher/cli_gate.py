@@ -51,7 +51,9 @@ from typing import List, Optional
 #: * targeted-done    installed: a done-file and the pid beside it.
 #: * abandoned-pr     installed: git refs against the closed PRs of the remote.
 #: * merge-ready      tree: runs this repository's test tiers, gate files and
-#:                    receipts (CHECKOUT_ONLY, no packaged copy).
+#:                    receipts (CHECKOUT_ONLY: the module is packaged, but it
+#:                    loads tools/sweep.py and tools/changed_tests.py by path,
+#:                    so it runs only through a checkout's tools/ entry point).
 GATES = {
     "landed-check": "landed_check",
     # Is there a session that would take this worker's landing request?
@@ -102,10 +104,13 @@ GATES = {
     "merge-ready": "merge_ready",
 }
 
-#: Gates that exist only as a claude-launcher checkout's ``tools/`` script,
-#: with no packaged module. ``tools/merge_ready.py`` measures this
-#: repository's own landing preconditions (its test tiers, its gate files,
-#: its receipts) and has no meaning elsewhere. Outside a checkout the
+#: Gates that run only through a claude-launcher checkout's ``tools/`` script.
+#: The module is packaged (``gates/merge_ready.py`` holds the verdict,
+#: claunch-ll42g), and ``tools/merge_ready.py`` is the entry point that runs
+#: it from the checkout's own ``src``. It measures this repository's own
+#: landing preconditions (its test tiers, its gate files, its receipts, and
+#: ``tools/sweep.py`` / ``tools/changed_tests.py`` loaded by path) and has no
+#: meaning elsewhere. Outside a checkout the
 #: dispatcher answers 2, "cannot tell", with the reason -- never a verdict:
 #: a workflow's probe on it then falls back to its agent step, which measures
 #: the repository by its own means (claunch-1uvx5.5).

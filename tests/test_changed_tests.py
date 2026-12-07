@@ -1451,7 +1451,8 @@ def test_the_new_fields_do_not_move_the_receipt_key_or_its_reuse(
     assert gate() == 0 and gate.runs() == 1, "an older receipt is still reused"
 
     spec = importlib.util.spec_from_file_location(
-        "merge_ready_for_va4j5", Path(__file__).resolve().parents[1] / "tools" / "merge_ready.py")
+        "merge_ready_for_va4j5",
+        Path(__file__).resolve().parents[1] / "src" / "claude_launcher" / "gates" / "merge_ready.py")
     merge_ready = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(merge_ready)
     tree = changed_tests.worktree_tree(repo)

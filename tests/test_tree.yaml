@@ -18,6 +18,7 @@ nodes:
       - tools/changed_tests.py
       - tools/sweep.py
       - tools/merge_ready.py
+      - src/claude_launcher/gates/merge_ready.py
       - tools/browser_job.py
       - src/claude_launcher/test_tree.py
       - src/claude_launcher/test_tiers.py

@@ -39,7 +39,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-GATE = ROOT / "tools" / "merge_ready.py"
+GATE = ROOT / "src" / "claude_launcher" / "gates" / "merge_ready.py"
 
 
 def _load():
