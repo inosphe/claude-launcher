@@ -1718,7 +1718,28 @@ def chart_is_passive(chart) -> bool:
     return cflow2_ir.chart_is_passive(chart)
 
 
-def open_with(session, block: str, *, before=None) -> None:
+def _typed_in(session, block, before) -> bool:
+    """Whether :func:`open_with` types ``block`` in (the command line did not
+    carry it, or a pre-paste step goes with it)."""
+    return before is not None or bool(block) and not harness_mod.carries_opening(
+        session.argv, block)
+
+
+async def open_with_async(session, block: str, *, before=None) -> None:
+    """:func:`open_with` for a coroutine: the owed mark is written on a worker
+    and is on disk before this returns, as the sync mark was before.
+
+    The mark is a file write (scratch + fsynced replace); on the loop it was
+    in the samples of the loop stalls of 5 s or more (claunch-lrt95.6).
+    """
+    if _typed_in(session, block, before):
+        await asyncio.to_thread(session_opening.mark_owed, session.sdef.name)
+        open_with(session, block, before=before, owed_marked=True)
+    else:
+        open_with(session, block, before=before)
+
+
+def open_with(session, block: str, *, before=None, owed_marked: bool = False) -> None:
     """Get ``block`` in front of the agent, whichever way this harness allows.
 
     A no-op when the harness already took the block on its command line — the
@@ -1737,17 +1758,11 @@ def open_with(session, block: str, *, before=None) -> None:
     in the composer (claunch-jmrmc); such an opening is always typed in -- the
     caller kept it off the command line -- and goes out even with no text.
     """
-    if before is None and (
-        not block or harness_mod.carries_opening(session.argv, block)
-    ):
+    if not _typed_in(session, block, before):
         # Nothing to type: whatever a background create held back for the
         # opening (session.hold_for_opening) may go now.
         release_opening(session)
         return
-    # Typed in, so it can be missed: the record says so until a delivery is
-    # confirmed, and a resume of a session it never reached hands it over
-    # then (deliver_owed_opening, claunch-5e0uv).
-    session_opening.mark_owed(session.sdef.name)
     # The delivery loop always runs a pre-paste step of its own (it notes
     # the attempt, _noting_attempt); ``before`` is chained after it.
     kw = {"before": before} if before is not None else {}
@@ -1757,9 +1772,29 @@ def open_with(session, block: str, *, before=None) -> None:
         else mcp_ready.Plan()
     )
     if plan.waits:
-        asyncio.ensure_future(_deliver_after_mcp(session, block, plan, **kw))
+        delivery = _deliver_after_mcp(session, block, plan, **kw)
     else:
-        asyncio.ensure_future(_deliver_until_it_lands(session, block, **kw))
+        delivery = _deliver_until_it_lands(session, block, **kw)
+    if owed_marked:
+        asyncio.ensure_future(delivery)
+    else:
+        asyncio.ensure_future(_owed_then(session.sdef.name, delivery))
+
+
+async def _owed_then(name: str, delivery) -> None:
+    """Mark ``name``'s opening owed, then run ``delivery``.
+
+    Typed in, so it can be missed: the record says so until a delivery is
+    confirmed, and a resume of a session it never reached hands it over then
+    (deliver_owed_opening, claunch-5e0uv). The mark is a file write (scratch
+    + replace), so it runs on a worker -- on the loop it was in the samples
+    of the loop stalls of 5 s or more (claunch-lrt95.6) -- and is awaited
+    before the delivery starts, so the landed mark can never come first. A
+    coroutine caller uses :func:`open_with_async`, which has the mark on disk
+    before it returns.
+    """
+    await asyncio.to_thread(session_opening.mark_owed, name)
+    await delivery
 
 
 async def _deliver_after_mcp(session, block, plan, **kw) -> None:
@@ -1865,7 +1900,7 @@ async def _deliver_unless_seen(session, found: dict) -> None:
     if seen:
         log.info("the opening of %r is in its conversation; not typed again",
                  name)
-        session_opening.mark_landed(name)
+        await asyncio.to_thread(session_opening.mark_landed, name)
         return
     if session.exited or _typing_openings.get(name):
         return
@@ -2010,7 +2045,7 @@ def _noting_attempt(name: str, before=None):
     runs it once the terminal is ready and the composer clear, right ahead
     of the paste; a delivery that never got that far leaves no note."""
     async def step() -> None:
-        session_opening.mark_attempted(name)
+        await asyncio.to_thread(session_opening.mark_attempted, name)
         if before is not None:
             await before()
     return step
@@ -2041,7 +2076,7 @@ async def _deliver_until_it_lands(session, block, *, before=None) -> None:
                 delivered = await session.deliver(
                     block, before=_noting_attempt(name, before))
             if delivered:
-                session_opening.mark_landed(name)
+                await asyncio.to_thread(session_opening.mark_landed, name)
                 return
             await asyncio.sleep(1.0)
         log.warning(

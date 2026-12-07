@@ -66,6 +66,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 
 from .. import atomic, pool_ref, store, test_tiers, workspaces
 from . import pool_baseline, worker_pool
+from . import window as window_mod
 
 log = logging.getLogger("claunch.daemon.pool_scheduler")
 
@@ -1408,7 +1409,10 @@ class PoolScheduler:
             self._cleaning = asyncio.Lock()
         async with self._cleaning:
             await self._collect()
-            await self._drop_local(self._entries())
+            # Off the loop: the window's state lock and file read held it on
+            # a saturated disk (claunch-lrt95.6).
+            entries = await asyncio.to_thread(window_mod.off_loop, self._entries)
+            await self._drop_local(entries)
             now = self.clock()
             if now - self._swept_at >= self.config()["ref_sweep"]:
                 self._swept_at = now

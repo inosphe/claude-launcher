@@ -174,7 +174,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .. import atomic, store
 from . import paths, pools, window_unwindowed
@@ -656,6 +656,33 @@ def _on_event_loop() -> bool:
     return True
 
 
+#: Set on a worker thread that runs window work on the loop's behalf
+#: (:func:`off_loop`): the loop's callers wait on ``_thread_lock`` while such a
+#: worker holds it, so the worker keeps the loop's short state-lock wait.
+_SHORT_WAIT = threading.local()
+
+
+def _short_wait() -> bool:
+    return _on_event_loop() or getattr(_SHORT_WAIT, "on", False)
+
+
+def off_loop(fn: Callable[..., Any], *args: Any) -> Any:
+    """Run ``fn(*args)`` with the loop's state-lock wait (``LOOP_LOCK_WAIT``).
+
+    For window work the daemon moves from its event loop to a worker
+    (claunch-lrt95.6): the state lock's open, its flock wait and the state
+    file read were in the samples of the loop stalls of 5 s or more. The
+    worker holds ``_thread_lock`` while it waits, and the loop's own window
+    calls queue on that lock, so the wait stays as short as it was on the loop.
+    """
+    prev = getattr(_SHORT_WAIT, "on", False)
+    _SHORT_WAIT.on = True
+    try:
+        return fn(*args)
+    finally:
+        _SHORT_WAIT.on = prev
+
+
 def _try_flock(handle) -> bool:
     try:
         if sys.platform == "win32":
@@ -1076,7 +1103,7 @@ class WindowManager:
         try:
             self._lock_path.parent.mkdir(parents=True, exist_ok=True)
             handle = open(self._lock_path, "a+b")
-            wait = LOOP_LOCK_WAIT if _on_event_loop() else LOCK_WAIT
+            wait = LOOP_LOCK_WAIT if _short_wait() else LOCK_WAIT
             deadline = time.monotonic() + wait
             while not _try_flock(handle):
                 if time.monotonic() >= deadline:
@@ -3795,7 +3822,12 @@ class WindowReminderClock:
         while True:
             try:
                 await asyncio.sleep(self.poll)
-                for holder in self.scan(time.time()):
+                # The scan takes the state lock and reads the state file: on
+                # a saturated disk that held the loop (claunch-lrt95.6). The
+                # books it keeps are this task's own, and the deliveries wait
+                # for it, so nothing else touches them meanwhile.
+                due = await pools.background(off_loop, self.scan, time.time())
+                for holder in due:
                     await self._deliver(holder)
             except asyncio.CancelledError:
                 raise

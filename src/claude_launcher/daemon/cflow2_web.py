@@ -476,8 +476,8 @@ def check_inputs(chart: ir.Chart, raw: Any, profile: Optional[str] = None,
 
 
 def _start_ready(chart: ir.Chart, inputs: Optional[dict], kwargs: dict) -> tuple:
-    """:func:`start_run`'s preparation, shared with :func:`start_run_async`:
-    the driver from the scope, and the start inputs."""
+    """:func:`start_run`'s preparation: the driver from the scope, and the
+    start inputs."""
     import inspect
 
     from ..cflow2 import inputs as inputs_mod, runtime, store as store_mod
@@ -513,14 +513,22 @@ def start_run(chart: ir.Chart, *, inputs: Optional[dict] = None, **kwargs: Any) 
 
 async def start_run_async(chart: ir.Chart, *, inputs: Optional[dict] = None,
                           **kwargs: Any) -> dict:
-    """``start_run`` on the runtime's async start: the chart snapshot is
-    written on a worker thread instead of the caller's, which for a session
-    being created is the daemon's event loop (claunch-5jwx2). Same arguments,
-    same result."""
-    from ..cflow2 import runtime
+    """:func:`start_run` on the daemon's start executor: the whole start --
+    the chart snapshot, the run state, the save (an SQLite commit and an
+    fsynced checkpoint replace) and what the run queues for after the lock --
+    runs off the event loop. Same arguments, same result.
 
-    chart, kwargs = _start_ready(chart, inputs, kwargs)
-    return await runtime.start_async(chart, **kwargs)
+    claunch-5jwx2 moved only the snapshot to a worker; the save stayed on the
+    loop and was 16 of the samples in 28 loop stalls of 5 s or more on a
+    saturated disk (claunch-lrt95.6). The start holds the slot's flock from
+    its first read to the save, so a second start or a report on the same
+    scope waits for it on its own thread, and a reader without the lock sees
+    only whole files (the run before, or none). The executor is the start's
+    own (:func:`pools.cflow2_start`): on the background pool a start waited
+    for a worker whenever the clocks' scans held all of them."""
+    from . import pools
+
+    return await pools.on(pools.cflow2_start(), start_run, chart, inputs=inputs, **kwargs)
 
 
 def params_for(chart: ir.Chart, params: Any, context: Optional[str]) -> dict:

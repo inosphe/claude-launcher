@@ -10632,7 +10632,9 @@ async def h_gates(request: web.Request) -> web.Response:
         return {"gates": gates.rows(state=state, session=session, limit=max(1, limit)),
                 "backfill": gates.meta(gate_registry.META_BACKFILLED)}
 
-    return json_response(await asyncio.to_thread(read))
+    # Up to 500 gate rows: the encode was 4 of the samples in 28 loop stalls
+    # of 5 s or more (claunch-lrt95.6).
+    return await json_response_offloop(await asyncio.to_thread(read))
 
 
 async def h_cflow2_definition(request: web.Request) -> web.Response:
@@ -15483,7 +15485,7 @@ async def h_shadows_list(request: web.Request) -> web.Response:
     if directory is None or holder.get("mesh") is not mm:
         directory = holder["directory"] = shadow_mod.Directory(mm)
         holder["mesh"] = mm
-    return json_response({
+    return await json_response_offloop({
         "machine": mm.machine or None,
         "relay_connected": bool(mm.relay_connected()),
         "shadows": await directory.list(),
@@ -18505,9 +18507,9 @@ async def _onboard_after_launch(request, session, ob: _Onboarding) -> dict:
     if ob.images:
         report["opening_images"] = [str(img.path) for img in ob.images]
         step, text = _opening_image_step(session, ob.images, ob.opening)
-        onboard.open_with(session, text, before=step)
+        await onboard.open_with_async(session, text, before=step)
     else:
-        onboard.open_with(session, ob.opening)
+        await onboard.open_with_async(session, ob.opening)
     linked = ob.linked
     if linked and linked.get("mode") == beads_mod.JOIN:
         # Last, because it names a session that now exists: the holder is told

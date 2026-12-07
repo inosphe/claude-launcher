@@ -41,6 +41,8 @@ _background: Optional[ThreadPoolExecutor] = None
 #: own name once :func:`install` ran (claunch-lrt95.4); see :func:`sessions_assemble`.
 _sessions_assemble: Optional[ThreadPoolExecutor] = None
 _sessions_assemble_lock = threading.Lock()
+_cflow2_start: Optional[ThreadPoolExecutor] = None
+_cflow2_start_lock = threading.Lock()
 
 
 def gil_state() -> dict:
@@ -117,6 +119,44 @@ def background_size(configured: int = 0) -> int:
     return max(2, min(8, (os.cpu_count() or 1) // 4))
 
 
+#: The thread name prefix and meter name of :func:`cflow2_start`.
+CFLOW2_START = "cflow2-start"
+#: Its workers. A start is rare and two on one scope serialize on its slot
+#: lock anyway; two keep one start that waits on a peer's lock from holding
+#: up a start on another scope.
+CFLOW2_START_WORKERS = 2
+
+
+def cflow2_start() -> ThreadPoolExecutor:
+    """The threads a cflow2 run's start runs on (``cflow2_web.start_run_async``).
+
+    Not the background pool: the clocks' scans share that pool, and with all
+    of its workers in scans a start waited for the first to end -- 2.8 s in
+    a synthetic run with every worker busy, and single scans ran up to 118 s
+    (claunch-lrt95.6). Not the interactive pool either, whose queue waits
+    summed to 547 s in the same daemon's 17 minutes. :func:`install` makes it
+    metered (``/api/daemon/executor``); without it (tests that drive the
+    start without ``_serve``) it is a plain pool made on first use.
+    """
+    global _cflow2_start
+    pool = _cflow2_start
+    if pool is not None:
+        return pool
+    with _cflow2_start_lock:
+        if _cflow2_start is None:
+            _cflow2_start = ThreadPoolExecutor(
+                max_workers=CFLOW2_START_WORKERS, thread_name_prefix=CFLOW2_START)
+        return _cflow2_start
+
+
+async def on(pool: ThreadPoolExecutor, func: Callable[..., T], /, *args: Any,
+             **kwargs: Any) -> T:
+    """``asyncio.to_thread`` on ``pool``, with the caller's context."""
+    ctx = contextvars.copy_context()
+    call = functools.partial(ctx.run, func, *args, **kwargs)
+    return await asyncio.get_running_loop().run_in_executor(pool, call)
+
+
 def install(loop: asyncio.AbstractEventLoop, cfg: dict) -> dict:
     """Size the loop's default executor and create the background pool.
 
@@ -131,6 +171,12 @@ def install(loop: asyncio.AbstractEventLoop, cfg: dict) -> dict:
     # them plain ThreadPoolExecutors.
     loop.set_default_executor(executor_meter.make_pool("interactive", n_inter))
     old, _background = _background, executor_meter.make_pool("background", n_back)
+    if old is not None:
+        old.shutdown(wait=False)
+    global _cflow2_start
+    with _cflow2_start_lock:
+        old, _cflow2_start = (
+            _cflow2_start, executor_meter.make_pool(CFLOW2_START, CFLOW2_START_WORKERS))
     if old is not None:
         old.shutdown(wait=False)
     with _sessions_assemble_lock:

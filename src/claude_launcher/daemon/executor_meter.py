@@ -242,6 +242,11 @@ class ExecutorMeter:
         # Jobs running now, by worker thread (a worker runs one job at a time):
         # their CPU is in the pool threads' CPU but not yet in any row.
         self._in_flight: Dict[int, float] = {}
+        # The longest queue wait of one job: since the meter was made, and
+        # since the last window (claunch-lrt95.6). The sums in the rows say
+        # how much a pool queued, not whether one job waited long.
+        self._max_wait = 0.0
+        self._window_max_wait = 0.0
 
     # -- recording ------------------------------------------------------
     def record(self, target: str, via: str, cpu: float, wall: float,
@@ -257,6 +262,10 @@ class ExecutorMeter:
             row.wait += wait
             if wall > row.max_wall:
                 row.max_wall = wall
+            if wait > self._max_wait:
+                self._max_wait = wait
+            if wait > self._window_max_wait:
+                self._window_max_wait = wait
 
     def run(self, fn: Callable, args: Tuple, kwargs: dict, via: str, queued: float,
             work: Optional[RequestWork] = None):
@@ -322,8 +331,11 @@ class ExecutorMeter:
     def summary(self, limit: Optional[int] = None) -> dict:
         """Cumulative rows since the meter was made."""
         now = self._state()
+        with self._lock:
+            max_wait = self._max_wait
         return _describe(now["rows"], now["pool_cpu"], self.started_at,
-                         now["at"] - self._started, limit, now["flight"], "max_wall_s")
+                         now["at"] - self._started, limit, now["flight"], "max_wall_s",
+                         max_wait)
 
     def take_window(self, limit: Optional[int] = None) -> dict:
         """Rows since the previous call (or since the meter was made)."""
@@ -343,10 +355,12 @@ class ExecutorMeter:
         pool_cpu = (None if now["pool_cpu"] is None or prev["pool_cpu"] is None
                     else now["pool_cpu"] - prev["pool_cpu"])
         self._window = now
+        with self._lock:
+            max_wait, self._window_max_wait = self._window_max_wait, 0.0
         # The longest single job is not a difference of two snapshots, so a
         # window row carries the maximum since the meter was made, named so.
         window = _describe(rows, pool_cpu, prev["wall_at"], now["at"] - prev["at"], limit,
-                           now["flight"], "max_wall_s_since_start")
+                           now["flight"], "max_wall_s_since_start", max_wait)
         self._last_window = window
         return window
 
@@ -356,7 +370,7 @@ class ExecutorMeter:
 
 def _describe(rows: Dict[Tuple[str, str], Tuple], pool_cpu: Optional[float],
               started_at: float, window_s: float, limit: Optional[int],
-              flight: dict, max_key: str) -> dict:
+              flight: dict, max_key: str, max_wait: float = 0.0) -> dict:
     ordered = sorted(rows.items(), key=lambda kv: kv[1][2], reverse=True)
     attributed = sum(v[2] for _, v in ordered)
     shown = ordered if limit is None else ordered[:limit]
@@ -372,6 +386,8 @@ def _describe(rows: Dict[Tuple[str, str], Tuple], pool_cpu: Optional[float],
             None if not pool_cpu else round(attributed / pool_cpu, 3)),
         "in_flight": flight["in_flight"],
         "oldest_in_flight_s": flight["oldest_in_flight_s"],
+        # The longest one job waited in the queue, over the same span.
+        "max_wait_s": round(max_wait, 4),
         "rows": [
             {"target": t, "via": v, "calls": c, "errors": e,
              "cpu_s": round(cpu, 4), "wall_s": round(wall, 4),
@@ -457,11 +473,12 @@ def window_lines(windows: Optional[dict], rows: int = LOG_ROWS) -> List[str]:
         cov = w["coverage_of_pool_threads"]
         lines.append(
             "executor %s: calls=%d attributed_cpu=%.2fs pool_thread_cpu=%s coverage=%s "
-            "in_flight=%d (share of the %s pool's own threads, not the process; "
-            "CPU counted at job end)" % (
+            "in_flight=%d max_wait=%.2fs (share of the %s pool's own threads, not the "
+            "process; CPU counted at job end)" % (
                 name, w["calls"], w["attributed_cpu_s"],
                 "?" if pool_cpu is None else "%.2fs" % pool_cpu,
-                "?" if cov is None else "%.1f%%" % (100.0 * cov), w["in_flight"], name))
+                "?" if cov is None else "%.1f%%" % (100.0 * cov), w["in_flight"],
+                w.get("max_wait_s", 0.0), name))
         for r in w["rows"][:rows]:
             lines.append("  %.2fs cpu %.2fs wall %5d calls  %s  via %s" % (
                 r["cpu_s"], r["wall_s"], r["calls"], r["target"], r["via"]))
