@@ -117,8 +117,11 @@ def check_command(command: Any):
     text of why the worker refuses it."""
     if command is None:
         return None
+    # The first word is the program and must name one; a later word is an
+    # argument and may be empty (``pytest -m ''`` is an ordinary argv).
     if (not isinstance(command, list) or not command
-            or not all(isinstance(w, str) and w for w in command)):
+            or not isinstance(command[0], str) or not command[0]
+            or not all(isinstance(w, str) for w in command)):
         return "command must be a non-empty list of words"
     return list(command)
 

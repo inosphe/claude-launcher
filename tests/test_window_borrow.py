@@ -244,6 +244,16 @@ def test_portable_command_tokenises_python_and_relativises_repo_paths(tmp_path):
         == (["run.sh"], "")
 
 
+def test_portable_command_refuses_an_empty_program_and_keeps_an_empty_argument(tmp_path):
+    # claunch-i5bqz.37: only the program word must name one; a later empty
+    # word (``pytest -m ''``) is an ordinary argument and ships unchanged.
+    top = tmp_path / "repo"
+    top.mkdir()
+    words, why = test_window.portable_command([""], top, top)
+    assert words is None and "program" in why
+    assert test_window.portable_command(["pytest", "-m", ""], top, top) == (["pytest", "-m", ""], "")
+
+
 @pytest.mark.parametrize("command", [
     ["bash", "-c", "pytest -q > /home/x/scratch/out.txt"],
     ["make", "test", "OUT=/home/x/o.json"],
