@@ -192,7 +192,7 @@ def test_a_shallow_lookup_does_not_walk_the_config_dir(tmp_path, monkeypatch):
 
     walked = []
     monkeypatch.setattr(briefing.transcripts, "find",
-                        lambda cdir, cid: walked.append(cid))
+                        lambda cdir, cid, **_kw: walked.append(cid))
     monkeypatch.setattr(briefing, "_config_dir", lambda sdef: tmp_path)
 
     assert briefing.locate_transcript(FakeDef(), deep=False) is None
