@@ -248,19 +248,18 @@ owner는 둘 다 쓸 수 있다.
 (D4′: co-writer가 있으면 누구 것인지 구분할 수 없다). `git.worktree` 작업은 진입
 검사가 면제되고, 원래 트리의 세 값이 그대로여야 한다(C).
 
-#### 시작의 차트 스냅샷과 이벤트 루프 (claunch-5jwx2)
+#### 시작의 차트 스냅샷과 이벤트 루프 (claunch-5jwx2, claunch-lrt95.6)
 
 `runtime.start`는 슬롯 락을 잡은 채 런의 `chart.json` 스냅샷을 먼저 쓰고 그다음
-상태를 만든다(한 트랜잭션, `_start_txn`). 그 스냅샷(`RunStore.write_chart` — IR
-직렬화와 fsync가 붙은 원자 교체)은 차트가 클수록 비싸고, 세션 생성 경로
-(`daemon/onboard`)는 데몬의 이벤트 루프에서 이 시작을 부른다. 그래서 시작에는
-두 드라이버가 있다: `start`(지금까지처럼 부른 스레드에서 스냅샷을 쓴다)와
-`start_async`(스냅샷만 워커 스레드에서 쓰고, 상태 dict·`started` 이벤트·루트
-진입·저장은 부른 스레드에서 한다). 세션 생성 경로와 `daemon/cflow2_web.start_run_async`
-는 비동기 드라이버를 쓴다. `write_chart`는 자체 락을 잡지 않으므로 슬롯 락을 쥔
-채 워커에서 불러도 교착이 없다. 차트 객체는 스냅샷 뒤에 변하지 않는다(시작 입력은
-`inputs.apply`가 복사본에 적용한다). 그 밖의 호출자(CLI, stdio MCP, 데몬의 착지·재기동
-클록 스레드)는 동기 `start`를 그대로 쓴다.
+상태를 만들고 저장한다(한 트랜잭션, `_start_txn`). 스냅샷(`RunStore.write_chart` — IR
+직렬화와 fsync가 붙은 원자 교체)과 저장(SQLite 커밋과 체크포인트 원자 교체)은 디스크가
+밀리면 초 단위가 된다. 세션 생성 경로(`daemon/onboard`)는 데몬의 이벤트 루프에서 시작을
+부르므로, `daemon/cflow2_web.start_run_async`가 시작 전체를 데몬의 background 풀
+(`daemon/pools.background`)에서 실행한다. 같은 scope의 두 번째 시작·보고는 슬롯 flock에서
+자기 스레드로 기다리고, 락 없이 읽는 쪽은 원자 교체된 파일만 본다(이전 런 또는 런 없음).
+interactive 풀이 아닌 이유는 flock 대기가 요청용 작업자를 붙잡지 않게 하기 위함이다.
+`daemon/api._cflow2_start`는 같은 시작을 `asyncio.to_thread`로 부른다. 그 밖의 호출자(CLI,
+stdio MCP, 데몬의 착지·재기동 클록 스레드)는 동기 `start`를 자기 스레드에서 부른다.
 
 #### verify
 
