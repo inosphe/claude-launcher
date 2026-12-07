@@ -409,7 +409,7 @@ def test_the_loop_ledger_and_the_watch_rows_do_not_drop_each_other(home, monkeyp
 
 def test_two_loop_writers_on_threads_keep_both_changes(home, monkeypatch):
     """The HTTP add/close run on worker threads while the mesh writes the
-    same ledger from the loop: each read-modify-write of ``loops`` holds the
+    same ledger from its ledger thread: each read-modify-write of ``loops`` holds the
     session lock from its read to its write, so neither drops the other."""
     from claude_launcher.daemon import loops
 
@@ -547,3 +547,98 @@ def test_a_loop_add_and_close_wait_for_the_doc_lock_off_the_loop(home):
     assert add_status == 200 and close_status == 200
     assert add_lag < LAG_LIMIT, f"loop lag {add_lag:.3f}s while add waited on the doc lock"
     assert close_lag < LAG_LIMIT, f"loop lag {close_lag:.3f}s while close waited on the doc lock"
+
+
+# -- the mesh's loop-ledger writes (claunch-lrt95.6.1.1) ---------------------
+
+async def _team(tmp_path):
+    """A mesh ``team`` of lead (s1) and w1 (s2) whose lead takes one message."""
+    import sys
+
+    from claude_launcher import store
+    from claude_launcher.daemon.mesh import MeshManager
+
+    store.update(lambda doc: doc.update(
+        {"harnesses": {"py": {"command": [sys.executable, "-c", "pass"]}}}))
+    mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+    mm = MeshManager(mgr, root=tmp_path / "mesh")
+    mm.create("team")
+    for name in ("s1", "s2"):
+        mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path)))
+    await mm.join("team", "s1", handle="lead")
+    await mm.join("team", "s2", handle="w1")
+    mm.set_policy("team", {"backpressure": {"inbox_max": 1, "retry_after": 45.0}})
+    await mm.send("team", "w1", "lead", "report 0")  # lead's inbox is now full
+    return mm
+
+
+async def _refused_then_delivered(mm, before=None):
+    """Lag of a refused send (a re-send loop is added on s2's ledger) and of
+    the send that lands after the door opens (that loop is closed); ``before``
+    runs ahead of each send."""
+    from claude_launcher.daemon import loops
+    from claude_launcher.daemon.mesh import MeshBusy
+
+    async def refused():
+        if before:
+            await before()
+        with pytest.raises(MeshBusy):
+            await mm.send("team", "w1", "lead", "assignment: claunch-x.1")
+
+    refused_lag, _ = await _max_lag(refused())
+    rows = loops.open_entries("s2")  # the send answered after its write
+    assert [r["key"] for r in rows] == [loops.resend_key("team", "lead")]
+
+    mm.set_policy("team", {"backpressure": {"inbox_max": 0}})
+
+    async def delivered():
+        if before:
+            await before()
+        await mm.send("team", "w1", "lead", "assignment, delivered")
+
+    delivered_lag, _ = await _max_lag(delivered())
+    assert loops.open_entries("s2") == []
+    assert loops.all_entries("s2")[0]["closed_at"]
+    return refused_lag, delivered_lag
+
+
+def test_a_slow_ledger_file_does_not_hold_the_mesh_send(home, tmp_path, monkeypatch):
+    """The re-send loop a bounced send records, and the close of it by the
+    send that lands, read and write the sender's ``loops.json``; on a slow
+    disk that must not stall the loop the send runs on."""
+    from claude_launcher.daemon import loops
+
+    async def go():
+        mm = await _team(tmp_path)
+        monkeypatch.setattr(loops, "_read_doc", _slowed(loops._read_doc))
+        monkeypatch.setattr(loops, "_write_doc", _slowed(loops._write_doc))
+        return await _refused_then_delivered(mm)
+
+    refused_lag, delivered_lag = asyncio.run(go())
+    assert refused_lag < LAG_LIMIT, f"loop lag {refused_lag:.3f}s, refused send"
+    assert delivered_lag < LAG_LIMIT, f"loop lag {delivered_lag:.3f}s, delivered send"
+
+
+def test_a_held_ledger_lock_does_not_hold_the_mesh_send(home, tmp_path):
+    """The cflow-watch store thread holds a session's doc lock through a slow
+    watch save; the mesh's ledger writes for that session wait for the lock
+    off the loop."""
+    from claude_launcher.daemon import loops
+
+    def hold(held):
+        with loops._doc_lock("s2"):
+            held.set()
+            time.sleep(SLOW)
+
+    async def before():
+        held = threading.Event()
+        threading.Thread(target=hold, args=(held,), daemon=True).start()
+        await asyncio.to_thread(held.wait, 5)
+
+    async def go():
+        mm = await _team(tmp_path)
+        return await _refused_then_delivered(mm, before)
+
+    refused_lag, delivered_lag = asyncio.run(go())
+    assert refused_lag < LAG_LIMIT, f"loop lag {refused_lag:.3f}s, refused send"
+    assert delivered_lag < LAG_LIMIT, f"loop lag {delivered_lag:.3f}s, delivered send"

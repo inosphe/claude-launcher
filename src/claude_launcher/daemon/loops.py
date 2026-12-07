@@ -341,6 +341,66 @@ def note_delivered_send(session: str, mesh: str, recipients: List[str]) -> None:
             log.warning("loops: cannot close resend loop for %r: %s", session, exc)
 
 
+# The mesh calls the two writers above from ``MeshManager._send_core``, which
+# is synchronous and runs on the event loop. Each is a read, a change and a
+# write of the sender's ledger under its doc lock, so a slow disk -- or a cflow
+# watch save holding that lock -- stalled the loop for as long
+# (claunch-lrt95.6.1.1). The mesh queues them instead, on one thread
+# (:func:`pools.loops_ledger`) that runs them in the order the sends made them,
+# and an async send waits for them off the loop (:func:`ledger_barrier`) before
+# it answers.
+_queue_lock = threading.Lock()
+#: Ledger writes queued and not yet finished.
+_queued = 0
+
+
+def _queue(func: Callable[..., None], *args) -> None:
+    global _queued
+    from . import pools
+
+    def job() -> None:
+        global _queued
+        try:
+            func(*args)
+        finally:
+            with _queue_lock:
+                _queued -= 1
+
+    with _queue_lock:
+        _queued += 1
+    try:
+        pools.loops_ledger().submit(job)
+    except RuntimeError:  # the pool is shut down: the daemon is stopping
+        job()
+
+
+def queue_refused_send(
+    session: str, mesh: str, deferred: List[dict], body: str
+) -> None:
+    """:func:`note_refused_send` on the ledger thread, without waiting."""
+    _queue(note_refused_send, session, mesh, [dict(e) for e in deferred], body)
+
+
+def queue_delivered_send(session: str, mesh: str, recipients: List[str]) -> None:
+    """:func:`note_delivered_send` on the ledger thread, without waiting."""
+    _queue(note_delivered_send, session, mesh, list(recipients))
+
+
+async def ledger_barrier() -> None:
+    """Return once every ledger write queued before this call has run.
+
+    The ledger thread runs its jobs in order, so an empty job queued behind
+    them finishes after them. Waits off the loop; returns at once when
+    nothing is queued.
+    """
+    with _queue_lock:
+        if _queued == 0:
+            return
+    from . import pools
+
+    await pools.on(pools.loops_ledger(), lambda: None)
+
+
 def reply_waits(session: str, mesh_mgr) -> List[dict]:
     """Replies this session is owed, read off the mesh's response watches.
 

@@ -296,3 +296,17 @@ def test_the_cflow_watch_store_thread_is_metered_under_its_name():
     assert name.startswith(pools.CFLOW_WATCH_STORE)
     pool = executor_meter.snapshot(limit=None)["pools"][pools.CFLOW_WATCH_STORE]
     assert pool["calls"] == 1 and "max_wait_s" in pool
+
+
+def test_the_loops_ledger_thread_is_metered_under_its_name():
+    """The mesh's ledger writes wait here; their queue waits show in
+    ``/api/daemon/executor`` (claunch-lrt95.6.1.1)."""
+    async def main():
+        pools.install(asyncio.get_running_loop(), {})
+        return await pools.on(pools.loops_ledger(),
+                              lambda: threading.current_thread().name)
+
+    name = asyncio.run(main())
+    assert name.startswith(pools.LOOPS_LEDGER)
+    pool = executor_meter.snapshot(limit=None)["pools"][pools.LOOPS_LEDGER]
+    assert pool["calls"] == 1 and "max_wait_s" in pool
