@@ -1,19 +1,23 @@
 """Running one lease on the test worker (docs/test-worker-pool.md section 4).
 
 A lease names a workspace, a commit and the tree hash the daemon expects. The
-worker runs it in a throwaway checkout of its own local clone of that
-workspace:
+worker runs it in a checkout of its own local clone of that workspace:
 
     fetching   the commit from the clone's remote (``ref``, then the SHA)
-    checkout   a detached worktree under <launcher home>/worker/runs/<lease>,
-               its tree hash compared with the lease's
+    checkout   a slot (``worker_slots``: a detached worktree the workspace
+               keeps under <launcher home>/worker/slots, set to the commit),
+               or for a baseline job a throwaway worktree under
+               <launcher home>/worker/runs/<lease>; the tree hash is compared
+               with the lease's
     setup      the workspace's setup command (default ``uv sync``, with
-               ``--extra test`` when the project declares that extra)
+               ``--extra test`` when the project declares that extra);
+               left out when the slot's stamp still holds
     testing    pytest with a junit report, in an isolated launcher home; the
                job's ``files`` go in an argsfile outside the checkout
     reporting  the result posted back
 
-and the checkout is removed whatever happened. The run pieces are the
+and a throwaway checkout is removed whatever happened (a slot stays, unless the
+run was cut short). The run pieces are the
 borrower's (``test_exec``).
 
 Each phase's output -- the commands run, what they print, how they ended --
@@ -51,7 +55,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional
 
-from . import config, log_redact, pool_setup, pytest_basetemp, test_exec, test_window, worker_logs
+from . import (config, log_redact, pool_setup, pytest_basetemp, test_exec, test_window,
+               tree_setup, worker_logs, worker_slots)
 
 log = logging.getLogger(__name__)
 
@@ -410,12 +415,15 @@ class LeaseRun:
                 self.log.line(self.phase, f"[refused: {exc}]")
                 body = self._result("error", None, f"{exc}\n", clock)
             except test_exec.RunTimeout as exc:
+                self._cut_short()
                 self.log.line(self.phase, f"[timeout: {exc}]")
                 body = self._result("timeout", None, f"{exc}\n", clock)
             except asyncio.CancelledError:
+                self._cut_short()
                 self.outcome = "cancelled"
                 raise
             except Exception as exc:  # noqa: BLE001 -- any failure is an error result
+                self._cut_short()
                 log.warning("lease %s failed: %s", self.lease_id, exc)
                 self.log.line(self.phase, f"[error: {exc}]")
                 body = self._result("error", None, f"{exc}\n", clock)
@@ -435,9 +443,23 @@ class LeaseRun:
                 await asyncio.gather(pump, return_exceptions=True)
             proc = self.state.get("proc")
             if proc is not None and proc.returncode is None:
+                self._cut_short()
                 self._kill(proc)
             await test_exec._uncancelled(asyncio.to_thread(
                 self._cleanup, self.state.get("repo"), workdir, self.state.get("basetemp")))
+            await test_exec._uncancelled(asyncio.to_thread(self._release_slot))
+
+    def _cut_short(self) -> None:
+        """The run ended without its processes finishing: what they left in
+        the slot's environment directories is not known, so the slot goes."""
+        slot = self.state.get("slot")
+        if slot is not None:
+            slot.dirty = True
+
+    def _release_slot(self) -> None:
+        slot = self.state.pop("slot", None)
+        if slot is not None:
+            worker_slots.release(slot, lambda line: log.info("lease %s: %s", self.lease_id, line))
 
     @staticmethod
     def _cleanup(repo: Optional[str], workdir: Path, basetemp: Optional[Path]) -> None:
@@ -483,8 +505,31 @@ class LeaseRun:
             raise Refuse("no setup for this checkout: the workspace sets no setup command, "
                          f"the checkout has no {pool_setup.FILE} and no lockfile claunch knows "
                          "(uv.lock/pyproject.toml, package-lock.json, pnpm-lock.yaml)")
-        record: dict = {"source": plan.source, "origin": plan.origin, "steps": []}
+        record: dict = {"source": plan.source, "origin": plan.origin, "steps": [],
+                        "skipped": False, "reason": "fresh checkout", "slot": None}
         self.state["setup"] = record
+        slot = self.state.get("slot")
+        stamp_file = fp = None
+        if slot is not None:
+            # The stamp the last setup in this slot left decides whether this
+            # one runs. The input files are hashed now, before the steps: a
+            # ``uv sync`` that writes an uncommitted ``uv.lock`` leaves a file
+            # the next lease's ``git clean`` removes.
+            record["slot"] = slot.number
+            stamp_file = worker_slots.stamp_path(checkout)
+            fp = tree_setup.fingerprint(checkout, str(self._platform.get("os") or "linux"))
+            stamp = tree_setup.read_stamp(stamp_file) if stamp_file else None
+            why = worker_slots.why_setup(stamp, fp, plan, checkout)
+            if why is None:
+                record["skipped"], record["reason"] = True, "stamp holds"
+                self._line("setup", f"[setup skipped: slot {slot.number} holds the stamp of "
+                                    f"{plan.source} setup]")
+                return
+            record["reason"] = why
+            self._line("setup", f"[setup runs: {why}]")
+            if stamp_file is not None:
+                with contextlib.suppress(OSError):
+                    stamp_file.unlink()
         env = dict(os.environ)
         for name in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "CLAUNCH_SESSION"):
             env.pop(name, None)
@@ -507,6 +552,12 @@ class LeaseRun:
             if code != 0:
                 raise Refuse(f"setup step {index}/{total} ({plan.source}) {step.text} "
                              f"exit {code}: {out[-400:]}")
+        if stamp_file is not None and fp is not None:
+            try:
+                tree_setup.write_stamp(stamp_file, fp, checkout, plan,
+                                       extra={"env_paths": worker_slots.env_paths(checkout)})
+            except OSError as exc:
+                self._line("setup", f"[stamp not written: {exc}]")
 
     async def _execute(self, workdir: Path, clock: float) -> dict:
         job = self.job
@@ -552,10 +603,24 @@ class LeaseRun:
 
         await self._progress("checkout")
         workdir.mkdir(parents=True, exist_ok=True)
-        checkout = workdir / "checkout"
         self.state["repo"] = repo
-        self._line("checkout", f"$ git -C {repo} worktree add --detach {checkout} {commit}")
-        await asyncio.to_thread(test_exec.add_detached, repo, checkout, commit)
+        if worker_slots.is_baseline(job):
+            # A baseline's failures excuse every later verdict on the
+            # platform: it runs in a checkout nothing has touched.
+            checkout = workdir / "checkout"
+            self._line("checkout", f"$ git -C {repo} worktree add --detach {checkout} {commit}")
+            await asyncio.to_thread(test_exec.add_detached, repo, checkout, commit)
+        else:
+            def say_checkout(line: str) -> None:
+                loop.call_soon_threadsafe(self._line, "checkout", line)
+
+            try:
+                slot = await asyncio.to_thread(worker_slots.acquire, str(job.get("workspace")),
+                                               repo, commit, say_checkout)
+            except worker_slots.SlotError as exc:
+                raise Refuse(str(exc)) from None
+            self.state["slot"] = slot
+            checkout = slot.checkout
         tree = await asyncio.to_thread(test_exec.tree_of, checkout)
         self.state["tree"] = tree
         self.log.line("checkout", f"tree {tree}, lease {expected}")

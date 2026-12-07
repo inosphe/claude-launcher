@@ -1259,11 +1259,17 @@ d-args). 목록은 제외에만 쓰이므로 기준에서 실패하지 않은 �
 
 1. `fetching`: 워크스페이스 clone의 `remote`(기본 `origin`)에서 `ref`를, 없으면
    SHA를 fetch한다.
-2. `checkout`: `<런처 홈>/worker/runs/<lease_id>/checkout`에 detached worktree를
-   만들고 tree hash를 비교한다.
-3. `setup`: 준비 프로토콜(11.3a)이 정한 단계를 차례로 실행한다. 진행 보고의
+2. `checkout`: 워크스페이스의 체크아웃 슬롯(11.3b, `<런처 홈>/worker/slots/<워크스페이스>/<번호>/checkout`)을
+   lease의 커밋에 맞추고 tree hash를 비교한다. 기준 실행(10.6의 `pool-baseline` job)은
+   슬롯을 쓰지 않고 `<런처 홈>/worker/runs/<lease_id>/checkout`에 새 detached worktree를 만든다.
+3. `setup`: 준비 프로토콜(11.3a)이 정한 단계를 차례로 실행한다. 슬롯의 스탬프가 그대로
+   유지되면(11.3b) 단계를 실행하지 않는다. 진행 보고의
    `detail`이 `<i>/<n> <명령>`이고, 실행한 단계는 결과의 `setup`
-   (`{source, origin, steps: [{command, exit, seconds} | {command, skipped: true}]}`)에 남는다.
+   (`{source, origin, steps: [{command, exit, seconds} | {command, skipped: true}], skipped, reason, slot}`)에 남는다.
+   `skipped`(bool)는 스탬프가 유지돼 단계를 모두 생략했는가, `reason`은 생략이면 `stamp holds`,
+   아니면 실행한 이유(`no stamp`·`input files changed`·`plan changed`·`platform changed`·
+   `environment directory missing`, 슬롯을 쓰지 않으면 `fresh checkout`), `slot`은 슬롯 번호(슬롯을 쓰지 않으면 null)다.
+   생략한 lease의 `steps`는 빈 목록이다.
 4. `testing`: `python -m pytest <args> [@argsfile] --basetemp=… --junit-xml=…`.
    `files`는 체크아웃 밖 `args.txt`에 한 줄씩 쓴다. 환경은 borrow의
    `suite_env`(격리된 런처 홈, window 클래스와 폭 = lease 폭)다. 명령 job(10.1b)은
@@ -1272,8 +1278,9 @@ d-args). 목록은 제외에만 쓰이므로 기준에서 실패하지 않은 �
    junit은 없다.
 5. `reporting`: 결과(4.4). `outcome`은 exit 0 `passed`, 1 `failed`, 그 밖
    `error`, 시간 초과 `timeout`.
-6. 체크아웃, 작업 디렉터리, 그 lease의 pytest basetemp(`pool-<lease_id>w`)를
-   지운다(성공·실패·취소 모두).
+6. 작업 디렉터리, 그 lease의 pytest basetemp(`pool-<lease_id>w`)를 지운다(성공·실패·취소 모두).
+   기준 실행의 체크아웃도 지운다. 슬롯은 남기고 잠금만 푼다(11.3b). 취소·시간 초과·프로세스 강제
+   종료로 끝난 lease의 슬롯은 지운다.
 
 반납(4.5)과 오류 결과의 구분:
 
@@ -1333,6 +1340,46 @@ setup:
 `skipped`로 기록한다.
 파일이 있지만 `setup`이 없으면 3으로 넘어간다. 형식이 틀린 파일은 거절이다.
 `uv_system_certs`(5.1)는 준비 단계 전부의 환경에 적용된다.
+
+### 11.3b 체크아웃 슬롯 (claunch-i5bqz.41)
+
+lease마다 worktree를 만들고 setup을 처음부터 실행하면 설치와 네이티브 빌드가 매번 반복된다
+(gds6의 setup 실패까지 177초). 워커는 워크스페이스마다 슬롯을 두고 재사용한다(`worker_slots.py`).
+
+- **위치와 수**: `<런처 홈>/worker/slots/<워크스페이스>/<번호>/{checkout,lock}`. 번호는 1부터이고
+  lease는 비어 있는 가장 낮은 번호를 쓴다. 동시 lease 수만큼 늘고 줄이지 않는다(상한 64).
+- **동시 사용 방지**: lease가 `lock` 파일을 배타 잠금으로 쥔다. 잠금 함수는 `tree_setup`의 것이다
+  (POSIX `flock`, Windows `LockFileEx`)라 같은 프로세스의 두 lease와 다른 worker 프로세스를 모두 막는다.
+  체크아웃의 git 디렉터리에 있는 `tree_setup.LOCK`을 쓰지 않는 이유는, 그 디렉터리가 worktree를
+  만들기 전에는 없고 worktree를 지우면 함께 사라지기 때문이다. 잠긴 슬롯은 건너뛴다.
+- **맞추기**: `git checkout --detach -f <sha>` 뒤 `git clean -fdx -e .venv -e node_modules`
+  (`tree_setup.ENV_DIRS`; `-e` 패턴에 `/`가 없어 모든 깊이의 디렉터리가 남는다). 이어서 tree hash를
+  lease의 값과 비교하는 것은 종전과 같다. 슬롯의 체크아웃이 이 워크스페이스 clone의 worktree가
+  아니면(워크스페이스 경로가 바뀜) 지우고 다시 만든다.
+- **스탬프**: git 디렉터리의 `claunch-setup-stamp.json`(`tree_setup`과 같은 이름·형식)에 입력 파일
+  해시(`INPUT_FILES`), 플랫폼, 계획(출처와 단계 문구), 환경 디렉터리 존재, 그리고 워커가 더하는
+  `env_paths`(setup 직후 있던 모든 `.venv`·`node_modules`, 깊이 무관)를 적는다. `tree_setup.stale`은
+  최상위 환경 디렉터리만 보므로 하위 `node_modules`(npm 워크스페이스)가 사라져도 감지하지 못했다.
+  워커는 `env_paths` 전체를 확인한다. 비교 순서와 `reason`: 스탬프 없음 `no stamp` → 플랫폼
+  `platform changed` → 입력 파일 `input files changed` → 계획 `plan changed`(워커 설정의 `setup`을
+  바꾸면 이쪽이다) → 환경 디렉터리 `environment directory missing`. 입력 파일은 setup을 실행하기
+  *전*에 해시한다: `uv sync`가 커밋되지 않은 `uv.lock`을 쓰면 다음 lease의 `git clean`이 지우므로
+  setup 뒤에 해시하면 매번 불일치한다. setup 시작 전에 스탬프를 지우고 모든 단계가 성공한 뒤에만 쓴다.
+- **잔여 상태**: 환경 디렉터리는 `git clean`이 남기므로 이전 lease의 시험이 거기에 쓴 것이 다음 lease에
+  보일 수 있다. 취소·시간 초과·프로세스 강제 종료로 끝난 lease의 슬롯은 환경 디렉터리까지 지운다.
+  setup이 실패한 슬롯은 스탬프가 없으므로 다음 lease가 setup부터 한다. 한계: 정상 종료한 시험이 환경
+  디렉터리 안 파일을 바꿔도 스탬프는 감지하지 못한다. 환경이 어긋난 worker는 멈춘 뒤
+  `<런처 홈>/worker/slots`를 지우면 된다.
+- **기준 실행**: `origin.by`가 `pool-baseline`인 job은 슬롯을 쓰지 않고 새 체크아웃에서 setup을 처음부터
+  실행한다. 기준 실행의 실패 목록은 이후 그 플랫폼의 모든 판정에서 실패를 면제하는 데 쓰이므로, 재사용
+  환경의 잔여 상태가 섞이면 틀린 목록이 오래 남는다. 기준 실행은 플랫폼 첫 등록과 수동 재실행 때만
+  생겨 setup 시간이 드는 빈도가 낮다.
+- **삭제 실패**: Windows에서는 끝난 프로세스가 `node_modules`의 `.node` 파일을 잡고 있어 삭제나
+  `git checkout -f`가 접근 거부로 실패할 수 있다. lease를 오류로 끝내지 않고 슬롯 폴더에 `discarded`
+  파일을 쓴 뒤 다음 번호의 슬롯으로 진행한다. 지울 수 없었던 슬롯은 건너뛰고, 다음 `claunch worker run`
+  시작 때 다시 지운다.
+- **정리**: `claunch worker workspace remove NAME`이 그 워크스페이스의 슬롯을 지운다(사용 중인 슬롯은
+  남는다). `worker run` 시작 때 설정에 없는 워크스페이스의 슬롯과 `discarded` 슬롯을 지운다.
 
 ### 11.4 상태 파일
 

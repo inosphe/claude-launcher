@@ -53,7 +53,7 @@ from typing import Any, Callable, Dict, List, Optional
 from . import __version__
 from . import worker_config as wc
 from . import worker_lease as wl
-from . import worker_logs
+from . import worker_logs, worker_slots
 from . import worker_measure as wm
 from . import worker_policy as wp
 from . import worker_status as ws
@@ -677,6 +677,10 @@ class WorkerProcess:
 
     async def _run(self) -> None:
         self.reload(force=True)
+        # Slots of workspaces the worker no longer has, and slots an earlier
+        # run could not remove (claunch-i5bqz.41).
+        await asyncio.to_thread(worker_slots.prune, list(self.cfg["workspaces"]),
+                                lambda line: log.info("checkout slots: %s", line))
         for conn in self.conns.values():
             if conn.task is None:
                 conn.task = asyncio.ensure_future(self._connection(conn))

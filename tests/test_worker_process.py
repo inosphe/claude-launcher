@@ -143,9 +143,11 @@ def test_register_approve_lease_result_in_process(tmp_path):
     assert result["commit"] == sha and result["tree"] == tree
     assert result["platform"] == PLATFORM
     assert "test_bad" in result["output_tail"]
-    # The checkout was removed and the worktree pruned.
-    assert "checkout" not in subprocess.run(["git", "-C", str(repo), "worktree", "list"],
-                                            capture_output=True, text=True).stdout
+    # The lease's own work directory is gone; its checkout stays as the
+    # workspace's slot (claunch-i5bqz.41) and is the only worktree left.
+    listing = subprocess.run(["git", "-C", str(repo), "worktree", "list"],
+                             capture_output=True, text=True).stdout
+    assert "runs" not in listing and "slots/ws/1/checkout" in listing
     # The worker's token and state went into its own settings file.
     saved = wc.load(tmp_path / "wcfg" / "config.json")["daemons"]["d1"]
     assert saved["status"] == "approved" and saved["token"] and saved["worker_id"]
@@ -392,14 +394,15 @@ def test_a_missing_commit_is_released_and_not_handed_back(tmp_path):
     assert state["state"] == "queued" and state["exclude_workers"] == [worker_id]
 
 
-def test_a_tree_mismatch_is_released_and_the_checkout_removed(tmp_path):
+def test_a_tree_mismatch_is_released_and_the_slot_is_kept_for_the_next_lease(tmp_path):
     ended, _, _, repo, state, worker_id = _released_with(
         tmp_path, lambda sha, tree: job(sha, "e" * 40))
     assert len(ended) == 1 and ended[0]["reason"].startswith("tree mismatch")
     assert state["exclude_workers"] == [worker_id]
     listed = subprocess.run(["git", "-C", str(repo), "worktree", "list"],
                             capture_output=True, text=True).stdout
-    assert len(listed.strip().splitlines()) == 1
+    # The repository and the workspace's slot; no throwaway checkout is left.
+    assert len(listed.strip().splitlines()) == 2 and "runs" not in listed
 
 
 def test_a_daemon_before_the_exclusion_gets_the_job_back_without_a_fetch(tmp_path):
