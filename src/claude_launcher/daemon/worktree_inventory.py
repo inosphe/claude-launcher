@@ -31,6 +31,7 @@ branch is history, and whether it can go is a separate decision.
 
 from __future__ import annotations
 
+import bisect
 import os
 import stat
 import sys
@@ -197,6 +198,38 @@ def _inside(child: str, parent: str) -> bool:
     return c == p or c.startswith(p.rstrip(os.sep) + os.sep)
 
 
+class _SessionsByPath:
+    """The sessions of one inventory read, sorted by their directory's key.
+
+    A checkout's sessions are those whose directory is the checkout or below
+    it -- the :func:`_inside` test. Asking it of every session for every
+    checkout is checkouts x sessions comparisons: 1,544 x 11,697 = 18 million
+    on the live fleet, 25.6 s of a 42 s read (claunch-lrt95.24). Every key
+    below a directory shares the prefix ``<dir key><sep>``, so with the keys
+    sorted once those sessions are one contiguous run, found by bisection.
+    """
+
+    def __init__(self, sessions: List[dict]):
+        keyed = sorted(
+            (_key(s["cwd"]), at) for at, s in enumerate(sessions) if s.get("cwd")
+        )
+        self._keys = [k for k, _ in keyed]
+        self._at = [at for _, at in keyed]
+        self._sessions = sessions
+
+    def _run(self, low: str, high: str) -> List[int]:
+        return self._at[bisect.bisect_left(self._keys, low):
+                        bisect.bisect_left(self._keys, high)]
+
+    def inside(self, path: str) -> List[dict]:
+        """The sessions :func:`_inside` ``path``, in the order given."""
+        key = _key(path)
+        below = key.rstrip(os.sep) + os.sep
+        found = set(self._run(key, key + "\0"))
+        found.update(self._run(below, below[:-1] + chr(ord(os.sep) + 1)))
+        return [self._sessions[at] for at in sorted(found)]
+
+
 def _state(sessions: List[dict]) -> str:
     if any(s.get("category") != "archived" for s in sessions):
         return STATE_ACTIVE
@@ -240,6 +273,7 @@ def list_repo(root: str, sessions: List[dict],
     base = trunk(root)
     counts = _ahead_behind(root, base) if base else {}
     merged = None if counts or not base else _merged_set(root, base)
+    by_path = _SessionsByPath(sessions)
     items: List[dict] = []
     for entry in _porcelain(root):
         path = os.path.abspath(str(entry.get("worktree", "")))
@@ -261,7 +295,7 @@ def list_repo(root: str, sessions: List[dict],
             is_merged = branch in merged
         elif base and head and not branch:
             is_merged = _is_ancestor(root, head, base)
-        joined = [s for s in sessions if s.get("cwd") and _inside(s["cwd"], path)]
+        joined = by_path.inside(path)
         joined.sort(key=lambda s: s.get("created_at") or "")
         items.append({
             "name": name,
