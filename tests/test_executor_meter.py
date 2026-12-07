@@ -211,6 +211,9 @@ def test_the_endpoint_answers_the_snapshot():
     assert pool["rows_total"] == 3 and pool["calls"] == 3
     assert {"started_at", "window_s", "pool_thread_cpu_s", "coverage_of_pool_threads"} <= set(pool)
     assert body["last_window"] == {"background": None}
+    # The rail's owed rows ride along (claunch-lrt95.14.1.2).
+    assert body["rail_owed"]["owed"] == 0
+    assert {"filled_at", "drained_at", "peak", "polls", "added"} <= set(body["rail_owed"])
 
 
 

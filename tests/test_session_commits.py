@@ -1948,3 +1948,123 @@ def test_the_cap_gives_up_misses_before_it_gives_up_answers(
     assert session_commits._common_dir(str(one)) == "/some/where/.git"
     assert session_commits._common_dir(str(two)) == "/two/where/.git"
     assert forks == []  # both answers survived the eviction
+
+
+# --- the refs index (claunch-lrt95.14.1.1) -----------------------------------
+#
+# A session list asks every row's PRs for the refs their head and base go by.
+# Each ask used to walk the repository's whole refs list; the index answers
+# from one walk per refs reading. These pin that the answers did not move.
+
+
+def _branch_refs_by_walking(refs, branch):
+    """The rule ``_branch_refs`` had before the index, kept as the reference."""
+    if not branch:
+        return []
+    return sorted(
+        r for r in refs
+        if r == f"refs/heads/{branch}"
+        or (r.startswith("refs/remotes/") and r.split("/", 3)[-1] == branch
+            and r.count("/") >= 3)
+    )
+
+
+def _base_refs_by_walking(refs):
+    for base in ("master", "main"):
+        found = [
+            r for r in refs
+            if r == f"refs/heads/{base}"
+            or (r.startswith("refs/remotes/") and r.endswith(f"/{base}")
+                and r.count("/") == 3)
+        ]
+        if found:
+            return sorted(found)
+    return []
+
+
+_TRICKY_REFS = [
+    "refs/heads/master", "refs/heads/main", "refs/heads/s1-feature",
+    "refs/heads/s1-fix/part", "refs/heads/origin/master",
+    "refs/heads/feature/master", "refs/remotes/origin/master",
+    "refs/remotes/upstream/master", "refs/remotes/origin/HEAD",
+    "refs/remotes/origin/s1-feature", "refs/remotes/fork/s1-feature",
+    "refs/remotes/origin/s1-fix/part", "refs/remotes/origin/feature/master",
+    "refs/remotes/stray", "refs/tags/master", "refs/tags/s1-feature",
+    "refs/claunch/preview/s1-feature", "refs/stash",
+]
+
+
+def _refs_variants():
+    full = {r: f"{i:040x}" for i, r in enumerate(_TRICKY_REFS)}
+    yield full
+    yield {r: s for r, s in full.items() if not r.endswith("/master")}
+    yield {r: s for r, s in full.items()
+           if not r.endswith("/master") and not r.endswith("/main")}
+    yield {r: s for r, s in full.items() if r.startswith("refs/remotes/")}
+    yield {}
+
+
+@pytest.mark.parametrize("variant", range(5))
+def test_the_index_answers_what_the_walk_answered_for_every_name(variant):
+    refs = list(_refs_variants())[variant]
+    names = {""} | {r.split("/", 2)[-1] for r in _TRICKY_REFS} | {
+        r.split("/", 3)[-1] for r in _TRICKY_REFS} | {
+        "master", "main", "s1", "feature", "HEAD", "stray", "nope"}
+    for name in sorted(names):
+        assert session_commits._branch_refs(refs, name) == \
+            _branch_refs_by_walking(refs, name), name
+    assert session_commits._base_refs(refs) == _base_refs_by_walking(refs)
+    assert session_commits._remote_refs(refs) == sorted(
+        r for r in refs if r.startswith("refs/remotes/"))
+    for head in ("s1-feature", "s1-fix/part", "nope", ""):
+        for base in ("master", "main", "feature/master", ""):
+            heads, bases = session_commits._pr_refs(refs, head, base)
+            assert heads == _branch_refs_by_walking(refs, head)
+            want = _branch_refs_by_walking(refs, base) if base else []
+            assert bases == (want or _base_refs_by_walking(refs))
+
+
+class _CountingRefs(dict):
+    walks = 0
+
+    def __iter__(self):
+        type(self).walks += 1
+        return super().__iter__()
+
+
+def test_one_refs_reading_is_walked_once_however_many_rows_ask(monkeypatch):
+    """Every row's PR head and base is a lookup in one index, not a walk of
+    the refs list: two hundred asks of one reading walk it once."""
+    monkeypatch.setattr(_CountingRefs, "walks", 0)
+    refs = _CountingRefs({r: f"{i:040x}" for i, r in enumerate(_TRICKY_REFS)})
+    for _ in range(100):
+        session_commits._pr_refs(refs, "s1-feature", "master")
+    assert _CountingRefs.walks == 1
+    # The answers handed out are copies: a caller that edits one does not
+    # change the next caller's answer.
+    session_commits._branch_refs(refs, "s1-feature").append("refs/heads/x")
+    assert "refs/heads/x" not in session_commits._branch_refs(refs, "s1-feature")
+
+
+def test_a_new_refs_reading_is_indexed_again_after_refs_move(repo):
+    """The index belongs to one refs reading. The next build reads the refs
+    again, so a branch created between two builds is seen on the second --
+    an index kept past its reading would answer the first build's refs."""
+    commit(repo, "chore: base")
+    common = session_commits._common_dir(str(repo))
+    session_commits.begin_poll()
+    try:
+        first = session_commits._poll_refs_of(common)
+        assert session_commits._branch_refs(first, "s1-new") == []
+    finally:
+        session_commits.end_poll()
+    git("branch", "s1-new", cwd=repo)
+    session_commits.begin_poll()
+    try:
+        second = session_commits._poll_refs_of(common)
+        assert session_commits._branch_refs(second, "s1-new") == [
+            "refs/heads/s1-new"]
+    finally:
+        session_commits.end_poll()
+    # The first reading still answers what it held.
+    assert session_commits._branch_refs(first, "s1-new") == []
