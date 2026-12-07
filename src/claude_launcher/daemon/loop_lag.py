@@ -152,10 +152,12 @@ class GcEvent(NamedTuple):
     """One cyclic collection as :class:`GcLog` saw it.
 
     ``before``/``after`` are ``gc.get_count()`` at the start and stop
-    callbacks. On the free-threaded build the first item is the number of
-    objects allocated since the last collection and the other two stay
-    near 0, so ``before[0]`` is how much young allocation set the collection
-    off. That build does not collect by generation: a "generation 0"
+    callbacks, as the interpreter reports them. On the free-threaded build
+    ``before[0]`` is not the number of allocations since the last
+    collection (measured: 3,585 reported against 86,329 allocated) --
+    ``collected`` is the exact count of what the collection freed
+    (claunch-lrt95.20 MEASURE gc-mitigation). That build does not collect
+    by generation: a "generation 0"
     collection traverses every tracked object (claunch-lrt95.20 MEASURE
     gc-generations), so ``generation`` names what was asked for, not how
     much was walked.
