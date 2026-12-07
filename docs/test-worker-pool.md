@@ -432,7 +432,8 @@ worker 쪽 동작(`worker_logs.py`):
   자식이다. `minimal`도 한도를 넘으면 통과·skip testcase를 빼고 failed·error만 담는
   `failed-only`로 보낸다(이 결과로는 `now_passing`이 갱신되지 않고, 요청자에게 간 결과의
   `junit_mode`가 `failed-only`이면 `tools/changed_tests.py`는 영수증의 `module_seconds`·`skips`·
-  `slow_new_tests`를 0이 아니라 null(모름)로 둔다). 파일이 없거나 XML로
+  `slow_new_tests`를, `tools/sweep.py`는 `skips`를 0이 아니라 null(모름)로 둔다. 빌린 실행 기록
+  `window.borrowed`에도 `junit_mode`가 적힌다). 파일이 없거나 XML로
   파싱되지 않으면 `dropped`이고 `junit`은 null이다. 명령 job은 `none`이다. 크기가 넘어 `full`이
   아니게 된 lease는 그 lease 로그에 `[junit <크기> bytes, over the <한도> limit: sent as <mode>, <전송 크기> bytes]`
   한 줄을 남긴다 — baseline이 junit 없이 재시도되는 원인이 크기인지 확인하는 방법이다
@@ -1184,7 +1185,8 @@ junit이 없어 재시도할 때의 사유(`reason`)는 worker가 보낸 `junit_
 읽히지 않으면 「sent a junit report (<mode>) that does not parse」, 필드가 없고 junit이 null이면
 「sent no junit report (it does not say why: a worker that predates junit_mode drops a report
 over 4194304 bytes unrecorded)」다. 같은 4 MiB 초과 junit이 전체 실행(22.5k testcase)에서
-나는지는 실측했다: 이 저장소의 `pytest --collect-only` nodeid 22,549건으로 xunit1 형식 junit을
+나는지는 실측했다: 이 저장소의 `pytest --collect-only` nodeid 22,549건(측정 입력: 실제 nodeid, xunit1 형식,
+testcase마다 `time` 속성, skip 약 1천건, 실패 약 150건)으로 junit을
 만들면 4.27 MiB이고 `time`·skip `type`/`message`를 실은 최소본은 3.72 MiB다(한도 4 MiB의 93%,
 `time`을 싣기 전 3.38 MiB에서 약 0.34 MiB 늘었다).
 최소본은 testcase마다 약 173바이트라 testcase가 약 24,200건을 넘으면 최소본도 한도에 닿고,

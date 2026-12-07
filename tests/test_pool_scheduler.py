@@ -284,6 +284,30 @@ def test_the_requesters_receipt_names_the_worker_and_its_platform(tmp_path, repo
     assert window["borrowed"]["worker"] == "w1"
 
 
+def test_a_failed_only_report_leaves_the_sweep_skips_unknown(tmp_path, repo):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "sweep_tool", Path(__file__).resolve().parents[1] / "tools" / "sweep.py")
+    sweep = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sweep)
+    junit = ('<testsuites><testsuite name="p" tests="2"><testcase classname="tests.test_a" '
+             'name="test_x" time="0.1"><skipped type="pytest.skip" message="no"/></testcase>'
+             '<testcase classname="tests.test_a" name="test_y" time="0.1"/></testsuite></testsuites>')
+    base = {"job_id": "g.1", "kind": "sweep", "args": ["tests"], "tree": "t"}
+    body = {"outcome": "passed", "exit_code": 0, "platform": WINDOWS, "worker": "w1",
+            "worker_id": "w-1", "output_tail": "ok\n", "duration": 2.0,
+            "counts": {"passed": 1}, "junit": junit}
+    got = {}
+    for mode in ("minimal", "failed-only"):
+        remote = PoolScheduler.remote_result(base, dict(body, junit_mode=mode))
+        _, _, skips, _, window = sweep._remote_run(remote)
+        assert window["borrowed"]["junit_mode"] == mode
+        got[mode] = skips
+    assert got["failed-only"] is None
+    assert got["minimal"] not in (None, [])
+
+
 def test_a_sweep_queued_before_a_worker_was_free_goes_at_the_next_pass(tmp_path, repo):
     clone, _ = repo
 
