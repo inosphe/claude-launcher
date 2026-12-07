@@ -17002,7 +17002,7 @@ async def _sessions_list(request: web.Request) -> web.Response:
                     # worktree it moved into rather than the main checkout
                     # (claunch-4zc51.1.2).
                     part = prof.start()
-                    work_checkout.attach(info, s.sdef)
+                    work_checkout.attach(info, s.sdef, prof)
                     prof.add("row.live.work", prof.stop(part))
                 # One section per row kind, so a build of 4,800 archived rows
                 # and a build of 44 live ones do not read as the same number.
