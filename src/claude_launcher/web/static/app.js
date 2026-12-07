@@ -43627,6 +43627,33 @@ function windowAge(entry, now = Date.now()) {
   return `${fmtAge(Math.max(0, (now - at) / 1000))} ago`;
 }
 
+/* The pool tag of a row: {eligible, text, title}, or null when the row has
+   nothing to say (a request that is already on a worker says so by its
+   borrow tag). ``entry.pool_route`` is the daemon's answer. */
+function windowPoolRoute(entry, queued) {
+  const route = entry.pool_route;
+  if (!route) {
+    const why = queued && !entry.borrow && entry.pool && (entry.pool.refused || entry.pool.why);
+    return why ? { eligible: false, text: `pool: ${why}`,
+      title: "The test worker pool's reason this request runs here instead of on a worker." } : null;
+  }
+  if (!route.eligible) {
+    return { eligible: false, text: `pool: not eligible (${route.reason || "no reason given"})`,
+      title: "The test worker pool cannot take this request, so it runs on this machine." };
+  }
+  if (route.where === "worker") {
+    if (entry.borrow) return null;
+    return { eligible: true, text: `pool: ${route.worker || "a worker"}`,
+      title: "The test worker pool placed this request on this worker." };
+  }
+  if (route.where === "local") {
+    return { eligible: true, text: "pool: eligible, runs here",
+      title: "The pool may take this request; the local window is first in the dispatch order or took it." };
+  }
+  return { eligible: true, text: `pool: eligible, waiting${route.reason ? ` (${route.reason})` : ""}`,
+    title: "The pool may take this request; no worker has taken it yet." };
+}
+
 function windowEntry(entry, position = null, queued = false) {
   const row = el("div", "window-row " + (entry.cls || "unknown"));
   row.appendChild(el(
@@ -43648,11 +43675,14 @@ function windowEntry(entry, position = null, queued = false) {
   }
   if (entry.forced) label.appendChild(el("span", "window-tag window-forced", "forced"));
   if (queued && entry.borrow) label.appendChild(windowBorrowTag(entry.borrow));
-  // Why a waiting request is not on a pool worker (claunch-i5bqz.18).
-  const poolWhy = queued && !entry.borrow && entry.pool && (entry.pool.refused || entry.pool.why);
-  if (poolWhy) {
-    const tag = label.appendChild(el("span", "window-tag window-pool-why", `pool: ${poolWhy}`));
-    tag.title = "The test worker pool's reason this request runs here instead of on a worker.";
+  // Whether the test worker pool may take this request and, if not, why
+  // (claunch-i5bqz.18, .31). The daemon's words are shown as they are.
+  const route = windowPoolRoute(entry, queued);
+  if (route) {
+    const tag = label.appendChild(el("span", `window-tag window-pool-why${route.eligible ? " eligible" : ""}`,
+      route.text));
+    tag.dataset.poolRoute = route.eligible ? "eligible" : "ineligible";
+    tag.title = route.title;
   }
   // What the request measures: a snapshot of a working directory carries
   // uncommitted changes and untracked files to a worker (claunch-i5bqz.19).
@@ -44801,14 +44831,24 @@ function poolWorkerRow(rec, pool) {
     const reasons = el("div", "pool-unassignable");
     reasons.appendChild(el("span", "wf-note", tx("pool.worker.not-taking")));
     for (const item of unassignable) {
-      const line = el("p", "pool-refusing", item.text || item.code || "?");
-      line.dataset.unassignable = item.code || "";
-      reasons.appendChild(line);
-      // What to do about it and where: one sentence per reason.
+      // A baseline reason is said by the workspace line under the worker (its
+      // state and the reason its run failed), so the daemon's sentence is not
+      // printed a second time: it stays as the hint's tooltip.
+      const own = item.code === "baseline";
       const hint = poolBlockerHint(item, rec, pool);
+      if (!own || !hint) {
+        const line = el("p", "pool-refusing", item.text || item.code || "?");
+        line.dataset.unassignable = item.code || "";
+        reasons.appendChild(line);
+      }
+      // What to do about it and where: one sentence per reason.
       if (hint) {
         const next = el("p", "pool-action-hint", hint);
         next.dataset.actionHint = item.code || "";
+        if (own) {
+          next.dataset.unassignable = item.code || "";
+          next.title = item.text || "";
+        }
         reasons.appendChild(next);
       }
     }
@@ -45244,7 +45284,7 @@ function poolBaselineRow(b, nested) {
     row.appendChild(el("p", "wf-note pool-restart-note", tx("pool.baselines.restart-note")));
     if (b.reason) row.appendChild(el("p", "pool-baseline-reason", `${tx("pool.baselines.reason")}: ${b.reason}`));
   }
-  if ((b.state === "requested" || b.state === "running") && (b.attempts || b.reason)) {
+  if ((b.state === "requested" || b.state === "running") && (b.reason || b.retry_after)) {
     // An attempt that ended without a result: what ended it and when the next one is offered.
     row.appendChild(el("p", "wf-note", tx("pool.baselines.attempt", {
       n: b.attempts || 0, reason: b.reason || "-",
@@ -45294,6 +45334,12 @@ const POOL_BLOCKER_HINT = {
   budget: () => tx("pool.blocker.budget"),
 };
 
+/* The reason of one unassignable item as a phrase. A code this page does not
+   know shows the daemon's own words, so a code the daemon adds stays readable. */
+function poolReasonText(item) {
+  return tx(`pool.reason.${item.code}`, { workspace: item.workspace || "?" }, item.text || item.code || "?");
+}
+
 function poolBlockerItems(rec) {
   return rec.status === "approved" && Array.isArray(rec.unassignable) ? rec.unassignable : [];
 }
@@ -45301,7 +45347,33 @@ function poolBlockerItems(rec) {
 /* A worker a person has something to do for: it takes no work for a reason
    other than a full budget (a busy worker is doing what it is for). */
 function poolWorkerStuck(rec, pool) {
-  return poolBlockerItems(rec).some((item) => item.code !== "budget" && !poolNoRecord(item, rec, pool));
+  return poolBlockerItems(rec).some((item) => item.code !== "budget"
+    && !poolNoRecord(item, rec, pool) && !poolBaselineAsked(item, rec, pool));
+}
+
+/* A baseline reason for a run that is asked for or running: the worker takes
+   work when it ends and the person has nothing to press. A run that has no
+   worker to end it is a different thing, see poolStalledBaselines. */
+function poolBaselineAsked(item, rec, pool) {
+  if (item.code !== "baseline") return false;
+  const b = poolBaselineOf(pool, rec, item.workspace);
+  return !!b && (b.state === "requested" || b.state === "running");
+}
+
+/* Baselines asked for or running that nothing can carry on: no online
+   approved worker of the platform allows the workspace and no lease of it is
+   active. The daemon keeps such a record as running; the page says so. */
+function poolStalledBaselines(pool) {
+  const workers = pool.workers.filter((w) => w.status === "approved");
+  const leases = ((pool.leases && pool.leases.leases) || []).filter((l) => l.state === "active");
+  return (pool.baselines || []).filter((b) => {
+    if (b.state !== "requested" && b.state !== "running") return false;
+    const served = workers.some((w) => w.platform_key === b.platform && w.liveness === "online"
+      && (w.workspaces || []).includes(b.workspace));
+    const leased = leases.some((l) => (l.job || {}).workspace === b.workspace
+      && (workers.find((w) => w.worker_id === l.worker_id) || {}).platform_key === b.platform);
+    return !served && !leased;
+  });
 }
 
 /* A baseline reason for a pair the daemon has no record of: nothing to press
@@ -45407,7 +45479,13 @@ function poolActionItems(pool) {
   for (const w of approved.filter((x) => x.liveness === "online" && poolWorkerStuck(x, pool))) {
     const first = poolBlockerItems(w).find((item) => item.code !== "budget" && !poolNoRecord(item, w, pool));
     items.push({ kind: "stuck", target: w.worker_id,
-      text: tx("pool.actions.stuck", { name: w.name, why: first.code || "?" }) });
+      text: tx("pool.actions.stuck", { name: w.name, why: poolReasonText(first) }) });
+  }
+  for (const b of poolStalledBaselines(pool)) {
+    const owner = approved.find((w) => w.platform_key === b.platform && poolWorkspaceNames(w).includes(b.workspace));
+    items.push({ kind: "stalled", target: owner ? owner.worker_id : "unbound",
+      text: tx("pool.actions.stalled", { workspace: b.workspace, platform: b.platform,
+        state: (POOL_BASELINE_STATE_TEXT[b.state] || (() => b.state))() }) });
   }
   for (const b of (pool.baselines || []).filter((x) => x.state === "failed")) {
     const owner = approved.find((w) => w.platform_key === b.platform && poolWorkspaceNames(w).includes(b.workspace));

@@ -2140,6 +2140,34 @@
       en: "Online worker not taking work: {name} ({why})",
       ko: "배정에서 빠진 온라인 worker: {name} ({why})",
     },
+    "pool.reason.offline": {
+      en: "offline",
+      ko: "연결이 끊김",
+    },
+    "pool.reason.not_approved": {
+      en: "not approved",
+      ko: "승인되지 않음",
+    },
+    "pool.reason.policy": {
+      en: "its machine policy refuses work",
+      ko: "머신 정책이 작업을 받지 않음",
+    },
+    "pool.reason.platform": {
+      en: "platform does not match pool_require_platform",
+      ko: "요구 플랫폼과 맞지 않음",
+    },
+    "pool.reason.workspace": {
+      en: "workspace {workspace} is not allowed",
+      ko: "작업공간 {workspace}이(가) 허용되지 않음",
+    },
+    "pool.reason.baseline": {
+      en: "baseline of {workspace} is not ready",
+      ko: "{workspace} 기준 실행이 준비되지 않음",
+    },
+    "pool.actions.stalled": {
+      en: "Baseline {state} but nothing can carry it on: {workspace} on {platform} (no online worker allows it, no active lease)",
+      ko: "기준 실행이 {state} 상태이나 진행할 worker 없음: {workspace} ({platform}) — 이를 허용한 온라인 worker와 활성 lease가 없습니다",
+    },
     "pool.actions.failed": {
       en: "Failed baseline: {workspace} on {platform}",
       ko: "실패한 기준 실행: {workspace} ({platform})",

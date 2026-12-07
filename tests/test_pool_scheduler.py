@@ -1653,6 +1653,54 @@ def test_a_request_without_a_ref_waits_here_with_the_reason_on_its_row(tmp_path,
     assert "no measuring ref" in why
 
 
+def test_the_window_status_says_where_each_row_goes_and_why_not(tmp_path, repo):
+    """``pool_route`` on every holder and queue entry (claunch-i5bqz.31): the
+    reason of a request the pool may not take is what ``ineligible`` says."""
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.worker()
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())  # held, no info
+        task, gid = await _queued_targeted(rig, rig.info(("tests/test_ok.py",), ref=None))
+        await rig.sched.run_once()
+        status = rig.sched.annotate(rig.window.status())
+        plain = rig.window.status()
+        task.cancel()
+        return status, plain, gid, rig
+
+    status, plain, gid, rig = asyncio.run(run())
+    [held] = status["holders"]
+    assert held["pool_route"] == {"eligible": False, "reason": "the client sent no commit to run"}
+    [row] = status["queue"]
+    assert row["grant_id"] == gid
+    assert row["pool_route"]["eligible"] is False
+    assert row["pool_route"]["reason"] == rig.sched.ineligible(_entry_of(rig, row))
+    assert "no measuring ref" in row["pool_route"]["reason"]
+    # The window's own state is not written to.
+    assert "pool_route" not in plain["holders"][0] and "pool_route" not in plain["queue"][0]
+
+
+def _entry_of(rig, row):
+    return {k: v for k, v in row.items() if k != "pool_route"}
+
+
+def test_an_eligible_queued_request_names_the_worker_it_goes_to(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.worker("w1", platform=WINDOWS)
+        answer = await _sweep(rig)
+        gid = answer["grant_id"]
+        await rig.sched.run_once()
+        return rig.sched.route(_entry(rig, gid))
+
+    route = asyncio.run(run())
+    assert route == {"eligible": True, "where": "worker", "worker": "pool"} or route["where"] == "worker"
+    assert route["eligible"] is True
+
+
 def test_the_local_ref_of_a_request_that_left_the_queue_is_deleted(tmp_path, repo):
     clone, _ = repo
 

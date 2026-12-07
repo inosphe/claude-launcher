@@ -177,7 +177,13 @@ const registry = {
       rerun: null },
     { workspace: "claunch", platform: "macos-py3.12", state: "failed", commit: null,
       reason: "invalid peer certificate: UnknownIssuer", failures: [], now_passing: [], behind: null, rerun: null },
+    // Running, one attempt, no reason and no next attempt: nothing ended, so no attempt sentence.
     { workspace: "gds5", platform: "linux-wsl-py3.12", state: "running", commit: "abcdef1234567890",
+      attempts: 1, reason: null, retry_after: null,
+      failures: [], now_passing: [], behind: null, rerun: null },
+    // Running on a platform whose only worker is not online: nothing carries it on.
+    { workspace: "claunch", platform: "windows-py3.13", state: "running", commit: null,
+      attempts: 1, reason: null, retry_after: null,
       failures: [], now_passing: [], behind: null, rerun: null },
     { workspace: "claunch", platform: "windows-py3.14", state: "failed", commit: null,
       reason: "stalled in fetching: no phase report or output for 1805s (limit 1800s), 2 attempt(s)",
@@ -209,7 +215,7 @@ const chunkOf = (text, offset) => {
   const start = offset === null ? 0 : Math.min(offset, end);
   return { text: buf.subarray(start, end).toString(), start, end, size: end, dropped: 0 };
 };
-const windowState = { holders: [] };
+const windowState = { holders: [], queue: [] };
 const calls = [];
 let rerunHold = null; // {promise, release}: the next rerun answer waits for release()
 const worker = (id) => registry.workers.find((w) => w.worker_id === id);
@@ -238,7 +244,7 @@ const server = http.createServer((req, res) => {
         || p === "/api/window/history") return send({}, 404);
     if (p === "/api/daemon") return send({ version: "fixture", boot_id: "pool" });
     if (p === "/api/sessions") return send({ sessions: [] });
-    if (p === "/api/window") return send({ holders: windowState.holders, queue: [], caps: { targeted: 2, sweep: 1 }, cores: 8 });
+    if (p === "/api/window") return send({ holders: windowState.holders, queue: windowState.queue, caps: { targeted: 2, sweep: 1 }, cores: 8 });
     if (p === "/api/window/borrows") return send({ runs: [] });
     if (p === "/api/pool/workers") return send({ workers: registry.workers, settings: { enabled: true } });
     if (p === "/api/pool/leases") return send({ jobs: registry.waiting, leases: registry.leases });
@@ -453,9 +459,21 @@ const server = http.createServer((req, res) => {
     const summary = page.locator("[data-pool-actions]");
     const kinds = await summary.locator("[data-pool-action-kind]").evaluateAll(
       (n) => n.map((x) => x.dataset.poolActionKind).sort());
-    assert.deepEqual(kinds, ["failed", "failed", "failed", "pending", "stuck", "stuck", "stuck"],
-      "the summary counts a registration, three online workers kept out of assignment and three failed baselines");
-    assert.equal(await summary.locator(".window-count").innerText(), "7");
+    assert.deepEqual(kinds, ["failed", "failed", "failed", "pending", "stalled", "stuck", "stuck", "stuck"],
+      "the summary counts a registration, three online workers kept out of assignment, three failed baselines and a running one nothing carries on");
+    assert.equal(await summary.locator(".window-count").innerText(), "8");
+    // The reason is a phrase, not the daemon's code, and a running baseline with a worker is not an item.
+    const stuckTexts = await summary.locator('[data-pool-action-kind="stuck"]').evaluateAll((n) => n.map((x) => x.innerText));
+    assert.ok(stuckTexts.every((t) => !/\((offline|policy|platform|workspace|baseline)\)/.test(t)),
+      "no summary item prints a bare reason code: " + stuckTexts.join(" | "));
+    assert.ok(stuckTexts.some((t) => t.includes("horde-win")), "the item of the worker of the report is there");
+    assert.equal(await summary.locator('[data-pool-action-kind="stalled"]').innerText().then((t) => t.includes("windows-py3.13")), true,
+      "the running baseline of the platform with no online worker stays an item");
+    assert.equal(await summary.locator('[data-pool-action-kind="stalled"]').count(), 1,
+      "the running baseline that an online worker carries on (gds5 on linux-wsl) is not one");
+    const attemptSentence = await T("pool.baselines.attempt", { n: 1, reason: "-", next: "-" });
+    assert.equal((await row("w-a1").innerText()).includes(attemptSentence), false,
+      "a running baseline with no reason and no next attempt has no attempt sentence");
     assert.deepEqual(
       await summary.locator('[data-pool-action-kind="failed"]').evaluateAll((n) => n.map((x) => x.dataset.poolJump).sort()),
       ["unbound", "w-a2", "w-a3"], "a failed baseline opens the row of the worker that serves it, else the unbound group");
@@ -463,7 +481,7 @@ const server = http.createServer((req, res) => {
       & Node.DOCUMENT_POSITION_FOLLOWING)), true, "the summary stands above the worker rows");
     assert.equal(await page.locator(".pool-unbound .pool-baseline[data-baseline=\"claunch/windows-py3.12\"]").count(), 1,
       "a baseline no approved worker serves is kept in its own group");
-    await summary.locator('[data-pool-jump="unbound"]').click();
+    await summary.locator('[data-pool-action-kind="failed"][data-pool-jump="unbound"]').click();
     assert.equal(await page.locator(".pool-unbound.pool-jumped").count(), 1, "the unbound item moves to its group");
     // Which rows start open: a worker that takes no work does, one that does is folded to its summary line.
     const tree = (id) => row(id).locator(".pool-tree");
@@ -508,7 +526,7 @@ const server = http.createServer((req, res) => {
     await refresh();
     assert.deepEqual(
       await summary.locator("[data-pool-action-kind]").evaluateAll((n) => n.map((x) => x.dataset.poolActionKind).sort()),
-      ["failed", "failed", "failed", "pending", "stuck", "stuck"],
+      ["failed", "failed", "failed", "pending", "stalled", "stuck", "stuck"],
       "a worker whose only reason is a pair with no record is not in the summary");
     assert.equal(await row("w-a3").locator('.pool-baseline.none[data-baseline="gds6/windows-py3.14"] .wf-warning').count(), 0,
       "a pair with no record is not a warning");
@@ -554,7 +572,8 @@ const server = http.createServer((req, res) => {
     await row("w-p1").locator('[data-pool-action="approve"]').click();
     await page.waitForSelector('.pool-worker[data-worker="w-p1"].approved');
     assert.deepEqual(calls.filter((c) => c[0] === "approve").map((c) => c[1]), ["w-p1"]);
-    assert.equal(await page.locator(".pool-unbound").count(), 0, "an approved worker takes its baseline out of the unbound group");
+    assert.equal(await page.locator('.pool-unbound .pool-baseline[data-baseline="claunch/windows-py3.12"]').count(), 0,
+      "an approved worker takes its baseline out of the unbound group");
     assert.equal(await row("w-p1").locator('.pool-baseline.failed[data-baseline="claunch/windows-py3.12"]').count(), 1,
       "the failed baseline of its platform is on its row, folded or not");
     await page.evaluate(async () => { await refreshPoolRegistrations(); });
@@ -661,6 +680,39 @@ const server = http.createServer((req, res) => {
     assert.deepEqual(calls.filter((c) => c[0] === "setting"), [], "a poll while typing saves nothing");
     // What the pool registry says meanwhile waits for the field to be left;
     // the rest of the page keeps drawing.
+    /* 12b. the pool's word on every row of the Holders and Queue lists (claunch-i5bqz.31) */
+    windowState.holders = [{ grant_id: "g-h", cls: "targeted", label: "held-no-commit", started: NOW / 1000,
+      pool_route: { eligible: false, reason: "the client sent no commit to run" } }];
+    windowState.queue = [
+      { grant_id: "g-q1", cls: "sweep", label: "queued-to-worker", enqueued_at: iso(5),
+        pool_route: { eligible: true, where: "worker", worker: "horde-win" } },
+      { grant_id: "g-q2", cls: "targeted", label: "queued-waiting", enqueued_at: iso(5),
+        pool_route: { eligible: true, where: null, reason: "waiting for the baseline of windows-py3.14" } },
+      { grant_id: "g-q3", cls: "targeted", label: "queued-unknown-reason", enqueued_at: iso(5),
+        pool_route: { eligible: false, reason: "a reason a later daemon adds" } },
+    ];
+    await refresh();
+    const tagOf = (label) => page.locator(".window-row", { hasText: label }).locator("[data-pool-route]");
+    assert.equal(await tagOf("held-no-commit").getAttribute("data-pool-route"), "ineligible");
+    assert.ok((await tagOf("held-no-commit").innerText()).includes("the client sent no commit to run"),
+      "a held request that never was the pool's says why");
+    assert.ok((await tagOf("queued-to-worker").innerText()).includes("horde-win"), "a queued request names its worker");
+    assert.equal(await tagOf("queued-to-worker").getAttribute("data-pool-route"), "eligible");
+    assert.ok((await tagOf("queued-waiting").innerText()).includes("waiting for the baseline"),
+      "an eligible request that waits says what it waits for");
+    assert.ok((await tagOf("queued-unknown-reason").innerText()).includes("a reason a later daemon adds"),
+      "a reason this page does not know is shown as the daemon wrote it");
+    // CLAUNCH_POOL_SHOTS=<dir>: keep what the page looked like (a review's evidence, not a check).
+    const shot = async (name, selector) => {
+      if (!process.env.CLAUNCH_POOL_SHOTS) return;
+      await page.locator(selector).first().screenshot({ path: path.join(process.env.CLAUNCH_POOL_SHOTS, name) });
+    };
+    await shot("window-holders-queue.png", "#window-view .window-section:nth-of-type(1)");
+    await shot("window-queue.png", "#window-view .window-section:nth-of-type(2)");
+    await shot("pool-actions-and-workers.png", ".window-pool");
+    windowState.holders = [];
+    windowState.queue = [];
+    await refresh();
     worker("w-a2").name = "mac-renamed";
     assert.ok(!(await page.locator("#window-view").innerText()).includes("kept-focus-grant"), "no grant is held yet");
     windowState.holders = [{ grant_id: "g-1", cls: "targeted", label: "kept-focus-grant", started: NOW / 1000 }];
@@ -745,9 +797,9 @@ const server = http.createServer((req, res) => {
     const brow = (key) => page.locator(`.pool-baseline[data-baseline="${key}"]`);
     // One line per pair under its worker, the revoked worker's pairs in the unbound group, the
     // folded worker's ready pair out of sight, and the pair with no record as a line of its own.
-    assert.equal(await page.locator(".window-pool .pool-baseline").count(), 8, "one line per workspace/platform shown");
-    assert.equal(await page.locator(".window-pool .pool-unbound .pool-baseline").count(), 4,
-      "the revoked worker's four pairs are in the unbound group");
+    assert.equal(await page.locator(".window-pool .pool-baseline").count(), 9, "one line per workspace/platform shown");
+    assert.equal(await page.locator(".window-pool .pool-unbound .pool-baseline").count(), 5,
+      "the revoked worker's four pairs and the running one no worker serves are in the unbound group");
     const ready = await brow("claunch/linux-wsl-py3.12").innerText();
     assert.ok(ready.includes(await T("pool.baselines.state.ready")) && ready.includes("12345678"),
       "a ready baseline shows its state and short commit");
@@ -964,7 +1016,10 @@ const server = http.createServer((req, res) => {
     await refresh();
     const reasons = row("w-a2").locator(".pool-unassignable [data-unassignable]");
     assert.equal(await reasons.count(), 1, "a worker the scheduler skips lists its reason");
-    assert.ok((await reasons.first().innerText()).includes("UnknownIssuer"), "the reason is the daemon's own");
+    assert.ok((await reasons.first().getAttribute("title")).includes("UnknownIssuer"),
+      "a baseline reason keeps the daemon's own words as the hint's tooltip");
+    assert.equal(await reasons.first().evaluate((n) => n.classList.contains("pool-refusing")), false,
+      "and is not printed a second time as a warning line");
     assert.equal(await reasons.first().getAttribute("data-unassignable"), "baseline");
     assert.ok((await row("w-a2").innerText()).includes(await T("pool.worker.not-taking")));
     for (const key of ["stall_timeout", "stall_timeout_testing", "baseline_retry_interval"]) {

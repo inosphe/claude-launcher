@@ -3573,7 +3573,15 @@ async def h_window_status(request: web.Request) -> web.Response:
     comes from the arbiter, so it has no blind spot and no staleness, and it
     reaches sessions that no mesh message would (board claunch-fnhu).
     """
-    return json_response(request.app["window"].status())
+    status = request.app["window"].status()
+    # Which rows the test worker pool may take, and why not (claunch-i5bqz.31).
+    sched = request.app.get("pool_scheduler")
+    if sched is not None:
+        try:
+            status = sched.annotate(status)
+        except Exception:  # noqa: BLE001 - a note must not fail the window read
+            log.exception("window status: pool route unreadable")
+    return json_response(status)
 
 
 async def h_window_acquire(request: web.Request) -> web.Response:

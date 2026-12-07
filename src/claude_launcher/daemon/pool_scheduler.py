@@ -598,6 +598,42 @@ class PoolScheduler:
             return "every worker slot is busy"
         return None
 
+    def route(self, entry: dict, held: bool = False) -> dict:
+        """Where ``entry`` goes, for the window page's Holders and Queue rows
+        (claunch-i5bqz.31): ``{"eligible": bool, ...}``.
+
+        Not eligible: ``reason`` is what :meth:`ineligible` returned, as it is.
+        Eligible: ``where`` is ``worker`` (``worker`` names it: the borrower,
+        or the slot :meth:`place` last chose) or ``local``; a request that has
+        neither says in ``reason`` why it waits (:meth:`waiting_reason`'s
+        ``entry["pool"]["why"]``). Reads what the scheduler already keeps; no git."""
+        why = self.ineligible(entry)
+        if why is not None:
+            return {"eligible": False, "reason": why}
+        if held:
+            return {"eligible": True, "where": "local"}
+        borrow = entry.get("borrow") or {}
+        if borrow:
+            return {"eligible": True, "where": "worker", "worker": borrow.get("machine") or ""}
+        note = entry.get("pool") or {}
+        for row in note.get("order") or []:
+            if row.get("taken"):
+                if row.get("slot") == LOCAL:
+                    return {"eligible": True, "where": "local"}
+                return {"eligible": True, "where": "worker", "worker": row.get("name") or row.get("slot") or ""}
+        route: dict = {"eligible": True, "where": None}
+        if note.get("why"):
+            route["reason"] = note["why"]
+        return route
+
+    def annotate(self, status: dict) -> dict:
+        """``status`` (the window's ``status()``) with ``pool_route`` on every
+        holder and queue entry; the entries themselves are copied."""
+        out = dict(status)
+        out["holders"] = [dict(e, pool_route=self.route(e, held=True)) for e in status.get("holders") or []]
+        out["queue"] = [dict(e, pool_route=self.route(e)) for e in status.get("queue") or []]
+        return out
+
     #: untracked names a request's row and a receipt list
     NOTED_UNTRACKED = 20
 
