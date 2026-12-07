@@ -158,7 +158,10 @@ def test_ttl_serves_the_cached_copy_without_a_stat(home, tmp_path, monkeypatch):
     first = session_prs.for_session(str(tmp_path), "s1")
     calls = _stat_spy(monkeypatch)
     rows = session_prs.for_session(str(tmp_path), "s1", ttl=60.0)
-    assert calls == [] and rows == first
+    # Only the shared title cache is looked at (once per row, by pr_stamps);
+    # none of this session's own record files is.
+    shared = str(session_prs.pr_stamps.path())
+    assert [c for c in calls if c != shared] == [] and rows == first
     rows[0]["title"] = "corrupted by caller"
     assert session_prs.for_session(str(tmp_path), "s1", ttl=60.0) == first
 
@@ -191,3 +194,76 @@ def test_recording_a_pr_drops_the_kept_copy(home, tmp_path):
     session_prs.record("s1", {"ok": True, "pr": {"url": URL + "8"}, "branch": "b", "base": "m"},
                        {"title": "t2"})
     assert len(session_prs.for_session(str(tmp_path), "s1", ttl=60.0)) == 2
+
+
+def _sessions(tmp_path, count):
+    """``count`` sessions, each with one recorded PR in its ``prs.json``."""
+    import json
+    names = []
+    for i in range(count):
+        name = f"s{i}"
+        path = session_prs.paths.session_dir(name) / "prs.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps([{"url": f"{URL[:-1]}{i + 1}"}]), encoding="utf-8")
+        names.append(name)
+    return names
+
+
+def _load_spy(monkeypatch):
+    """The sessions whose record was read (a cache miss reads ``prs.json``)."""
+    reads = []
+    real = session_prs._read
+
+    def spy(path):
+        reads.append(path.parent.name)
+        return real(path)
+
+    monkeypatch.setattr(session_prs, "_read", spy)
+    return reads
+
+
+def test_a_full_pass_over_more_sessions_than_the_old_bound_reads_each_record_once(
+        home, tmp_path, monkeypatch):
+    """A state=all list reads every session in the registry in a row
+    (11,719 on 2026-12-07). The cache used to clear itself at 1,024 entries,
+    so the second pass read almost every record again (claunch-xc4af)."""
+    names = _sessions(tmp_path, 1100)
+    first = {n: session_prs.for_session(str(tmp_path), n) for n in names}
+    reads = _load_spy(monkeypatch)
+    for ttl in (60.0, 0.0):
+        again = {n: session_prs.for_session(str(tmp_path), n, ttl=ttl) for n in names}
+        assert again == first
+    assert reads == []
+
+
+def test_a_full_cache_drops_the_least_recently_read_session_only(
+        home, tmp_path, monkeypatch):
+    monkeypatch.setattr(session_prs, "CACHE_MAX", 2)
+    a, b, c = _sessions(tmp_path, 3)
+    session_prs.for_session(str(tmp_path), a)
+    session_prs.for_session(str(tmp_path), b)
+    session_prs.for_session(str(tmp_path), a)  # b is now the oldest read
+    session_prs.for_session(str(tmp_path), c)
+    reads = _load_spy(monkeypatch)
+    session_prs.for_session(str(tmp_path), a)
+    session_prs.for_session(str(tmp_path), c)
+    assert reads == []
+    session_prs.for_session(str(tmp_path), b)
+    assert reads == [b]
+
+
+def test_a_title_cache_write_shows_up_without_re_reading_any_session(
+        home, tmp_path, monkeypatch):
+    """The title cache is shared by every session. Signing each session's
+    cached answer with it made one background title write re-read every
+    session's run state on the next list (claunch-xc4af)."""
+    names = _sessions(tmp_path, 3)
+    for n in names:
+        assert "title" not in session_prs.for_session(str(tmp_path), n)[0]
+    url = session_prs.for_session(str(tmp_path), names[1])[0]["url"]
+    session_prs.pr_stamps.record(url, title="learned later")
+    reads = _load_spy(monkeypatch)
+    rows = {n: session_prs.for_session(str(tmp_path), n) for n in names}
+    assert reads == []
+    assert rows[names[1]][0]["title"] == "learned later"
+    assert "title" not in rows[names[0]][0]

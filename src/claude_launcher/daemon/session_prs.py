@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import re
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
@@ -14,8 +14,16 @@ from .. import atomic
 from ..cflow2.store import RunStore, StoreError, utcnow
 from . import paths, pr_stamps
 
-_cache: dict = {}
+#: Merged rows per ``(prs.json, cwd, name)``, least recently used first.
+_cache: OrderedDict = OrderedDict()
 _lock = threading.RLock()
+#: The most sessions :data:`_cache` keeps. A full list pass reads every
+#: session in the registry (11,719 on 2026-12-07), so the bound sits above
+#: that, and a full cache drops one entry, never all of them: the old
+#: ``clear()`` at 1,024 emptied the cache over and over inside one
+#: ``state=all`` pass, and every archived row re-read its run state
+#: (``prs.archived`` 21.6 of 26.3 s, claunch-xc4af).
+CACHE_MAX = 32768
 
 
 def clean(value) -> dict | None:
@@ -107,12 +115,41 @@ def record(name: str, result: dict, request: dict) -> None:
 def sources(cwd: str, name: str, st: RunStore | None = None) -> list:
     """The files :func:`for_session` reads: a change to any of them is a
     change to its answer."""
+    # The title cache is a source too: the background fill writes titles that
+    # these rows show. :func:`for_session` applies it on every read instead
+    # of signing its cache with it, so a write there re-reads no session.
+    own = _record_files(cwd, name, st)
+    return own[:1] + [pr_stamps.path()] + own[1:]
+
+
+def _record_files(cwd: str, name: str, st: RunStore | None = None) -> list:
+    """This session's own record files: the signature of a cached answer."""
     if st is None and cwd:
         st = RunStore(cwd, name)
     path = paths.session_dir(name) / "prs.json"
-    # The title cache is a source too: the background fill writes titles that
-    # these rows show, and a stale copy would keep hiding them.
-    return [path, pr_stamps.path()] + ([st.state_path, st.checkpoint_path] if st else [])
+    return [path] + ([st.state_path, st.checkpoint_path] if st else [])
+
+
+def _stamped(rows: list) -> list[dict]:
+    """A fresh copy of ``rows`` with the title cache's values filled in,
+    newest recorded first.
+
+    Rows that carry an ``at`` sort by it, and rows written before the stamp
+    existed keep their recorded order after them (the PR page puts those
+    under "date unknown"). Local read only: polling never waits on the forge.
+    """
+    out = []
+    for row in rows:
+        row = dict(row)
+        if "issues" in row:
+            row["issues"] = list(row["issues"])
+        for field, value in pr_stamps.stamp(row["url"]).items():
+            row.setdefault(field, value)
+        out.append(row)
+    dated = [r for r in out if r.get("at")]
+    undated = [r for r in out if not r.get("at")]
+    dated.sort(key=lambda r: r["at"], reverse=True)
+    return dated + undated
 
 
 def for_session(cwd: str, name: str, ttl: float = 0.0) -> list[dict]:
@@ -131,22 +168,29 @@ def for_session(cwd: str, name: str, ttl: float = 0.0) -> list[dict]:
     if ttl > 0:
         with _lock:
             hit = _cache.get(key)
-            if hit and time.monotonic() - hit[2] < ttl:
-                return copy.deepcopy(hit[1])
+            fresh = hit and time.monotonic() - hit[2] < ttl
+            if fresh:
+                _cache.move_to_end(key)
+        if fresh:
+            return _stamped(hit[1])
     st = RunStore(cwd, name) if cwd else None
-    files = sources(cwd, name, st)
+    # The files are fixed by the key, so the signature keeps only what moves.
     stamps = []
-    for file in files:
+    for file in _record_files(cwd, name, st):
         try:
             stat = file.stat()
-            stamps.append((str(file), stat.st_mtime_ns, stat.st_size))
+            stamps.append((stat.st_mtime_ns, stat.st_size))
         except OSError:
-            stamps.append((str(file), None, None))
+            stamps.append(None)
     with _lock:
         hit = _cache.get(key)
-        if hit and hit[0] == stamps:
+        same = hit and hit[0] == stamps
+        if same:
             _cache[key] = (hit[0], hit[1], time.monotonic())
-            return copy.deepcopy(hit[1])
+            _cache.move_to_end(key)
+    if same:
+        # A cached list is never changed in place; _stamped copies it.
+        return _stamped(hit[1])
     saved = _read(path)
     candidates = saved if isinstance(saved, list) else []
     try:
@@ -166,23 +210,13 @@ def for_session(cwd: str, name: str, ttl: float = 0.0) -> list[dict]:
         row = clean(candidate)
         if row:
             merged[row["url"]] = {**merged.get(row["url"], {}), **row}
-    # Fill what the record does not carry from the local sidecar cache: the
-    # date a journal backfill recovered, and a title a background ``gh`` pass
-    # learned. Local read only — polling never waits on the forge for this.
-    for row in merged.values():
-        for field, value in pr_stamps.stamp(row["url"]).items():
-            row.setdefault(field, value)
-    # Newest recorded first: rows that carry a collection `at` sort by it,
-    # and rows written before the stamp existed keep the old reversed order
-    # after them (the PR page puts those under "date unknown").
+    # Recorded order, latest first; :func:`_stamped` fills what the record
+    # does not carry (a backfilled date, a title a ``gh`` pass learned) and
+    # sorts, on every read, so the cache holds only this session's own rows.
     rows = list(reversed(list(merged.values())))
-    dated = [r for r in rows if r.get("at")]
-    undated = [r for r in rows if not r.get("at")]
-    dated.sort(key=lambda r: r["at"], reverse=True)
-    rows = dated + undated
     with _lock:
-        # Bound the cache when sessions are removed from the daemon.
-        if len(_cache) >= 1024:
-            _cache.clear()
         _cache[key] = (stamps, rows, time.monotonic())
-    return copy.deepcopy(rows)
+        _cache.move_to_end(key)
+        while len(_cache) > CACHE_MAX:
+            _cache.popitem(last=False)
+    return _stamped(rows)
