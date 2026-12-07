@@ -9015,9 +9015,11 @@ def quiet_until(r: Run) -> Optional[float]:
     file the clock settles over :data:`..daemon.cflow2_clock.RECEIPT_SETTLE`
     seconds), a failed acceptance (rechecked), triggers, a restart a task
     node declares, a watched queue with a record still unsettled (its probe
-    runs every ``watch.every`` seconds, :func:`watch_due`), ``spec.monitors``,
+    is checked every ``watch.every`` seconds, :func:`watch_due`) that was
+    never checked, ``spec.monitors``,
     and a finished run whose next round starts by itself. A wait's timer or
-    poll and a ``timeout`` block's deadline only bound the answer; an open
+    poll, a ``timeout`` block's deadline and a watched record's next check
+    (:func:`watch_next_due`, claunch-lrt95.8.2.1) only bound the answer; an open
     call is quiet while its callee's files are unchanged (:func:`call_slots`,
     claunch-lrt95.8.1).
     """
@@ -9045,12 +9047,9 @@ def quiet_until(r: Run) -> Optional[float]:
     if fork_calls_pending(state) or masked_failures_unsent(state) \
             or fork_stop_requested(state):
         return None
-    cols = state.get("collections") or {}
-    if any(spec.get("watch") and spec.get("kind") == "queue"
-           and col_mod.unsettled(cols.get(name), spec)
-           for name, spec in _col_specs(r).items()):
+    due = watch_next_due(r)
+    if due is None:
         return None
-    due = math.inf
     calls = state.get("calls") or {}
     for inst in r.inst.values():
         frame = inst.get("frame") or {}
@@ -13231,6 +13230,36 @@ def _env_value(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def _watch_every(watch: Dict[str, Any]) -> int:
+    """Seconds between two checks of one record of a watched queue."""
+    return max(int(watch.get("every") or col_mod.WATCH_DEFAULT_EVERY),
+               col_mod.WATCH_MIN_EVERY)
+
+
+def watch_next_due(r: Run) -> Optional[float]:
+    """When :func:`watch_due` next hands out a probe for ``r``: the earliest
+    ``last check + every`` over the unsettled records of its watched queues,
+    ``math.inf`` when there is none, None when a record was never checked
+    (its probe is due on the next pass). :func:`quiet_until` takes it as a
+    bound, so the clock skips a run waiting on a watched queue only until its
+    next check (claunch-lrt95.8.2.1)."""
+    due = math.inf
+    cols = r.state.get("collections") or {}
+    checked = r.state.get("watch_checked") or {}
+    for name, spec in _col_specs(r).items():
+        watch = spec.get("watch")
+        if not watch or spec.get("kind") != "queue":
+            continue
+        every = _watch_every(watch)
+        seen = checked.get(name) or {}
+        for rec in col_mod.unsettled(cols.get(name), spec):
+            last = seen.get(str(rec.get(spec["key"])))
+            if last is None:
+                return None
+            due = min(due, float(last) + every)
+    return due
+
+
 def watch_due(cwd: Optional[str] = None, scope: Optional[str] = None,
               now: Optional[float] = None) -> List[Dict[str, Any]]:
     """The watch probes to run now: one per unsettled record of each watched
@@ -13252,8 +13281,7 @@ def watch_due(cwd: Optional[str] = None, scope: Optional[str] = None,
             watch = spec.get("watch")
             if not watch or spec["kind"] != "queue":
                 continue
-            every = max(int(watch.get("every") or col_mod.WATCH_DEFAULT_EVERY),
-                        col_mod.WATCH_MIN_EVERY)
+            every = _watch_every(watch)
             seen = checked.setdefault(name, {})
             cs = (r.state.get("collections") or {}).get(name)
             live_keys = set()

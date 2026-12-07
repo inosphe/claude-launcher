@@ -138,6 +138,85 @@ def test_a_watched_queue_keeps_the_run_off_only_while_a_record_is_unsettled(tmp_
     assert runtime.quiescent(runtime.Run.load(st, T0 + 4))
 
 
+# -- a watched queue dates its next check (claunch-lrt95.8.2.1) ---------------
+
+def _push(cwd, issue, now):
+    runtime.collection_op("push", "landing", principal="person", item={"issue": issue},
+                          cwd=str(cwd), scope="s15", now=now)
+
+
+def test_a_checked_watched_record_is_quiet_until_its_next_check(tmp_path):
+    _start(tmp_path, WATCHED)
+    st = RunStore(str(tmp_path), "s15")
+    _push(tmp_path, "x", T0 + 2)
+    assert runtime.quiet_until(runtime.Run.load(st, T0 + 3)) is None  # never checked
+    assert [e["key"] for e in runtime.watch_due(str(tmp_path), "s15", T0 + 10)] == ["x"]
+    assert runtime.quiet_until(runtime.Run.load(st, T0 + 11)) == T0 + 10 + 60
+    # A second record, checked later: the earlier check is still the bound.
+    _push(tmp_path, "y", T0 + 20)
+    assert runtime.quiet_until(runtime.Run.load(st, T0 + 21)) is None
+    assert [e["key"] for e in runtime.watch_due(str(tmp_path), "s15", T0 + 30)] == ["y"]
+    assert runtime.quiet_until(runtime.Run.load(st, T0 + 31)) == T0 + 70
+    # Once the earlier record settles, only the later one dates the run.
+    runtime.collection_op("set", "landing", principal="person", key="x",
+                          fields={"status": "landed"}, cwd=str(tmp_path), scope="s15",
+                          now=T0 + 40)
+    assert runtime.quiet_until(runtime.Run.load(st, T0 + 41)) == T0 + 90
+
+
+def test_the_next_check_is_when_watch_due_hands_the_probe_out(tmp_path):
+    """The date is the first moment :func:`runtime.watch_due` gives the probe
+    again: nothing before it, the probe at it."""
+    _start(tmp_path, WATCHED)
+    _push(tmp_path, "x", T0 + 2)
+    runtime.watch_due(str(tmp_path), "s15", T0 + 10)
+    due = runtime.quiet_until(runtime.Run.load(RunStore(str(tmp_path), "s15"), T0 + 11))
+    assert runtime.watch_due(str(tmp_path), "s15", due - 0.001) == []
+    assert [e["key"] for e in runtime.watch_due(str(tmp_path), "s15", due)] == ["x"]
+
+
+def _drive_watched(tmp_path, held, skip):
+    cwd = tmp_path / ("on" if skip else "off")
+    cwd.mkdir()
+    _start(cwd, WATCHED)
+    _push(cwd, "x", T0 + 0.5)
+    asked = []
+
+    def probe(p, c, *a, **kw):
+        asked.append(p)
+        return (0, "ok") if len(asked) >= 6 else (1, "not yet")
+
+    if held:
+        mgr = HeldManager(_held("s15", cwd), _neighbour(cwd))
+    else:
+        mgr = FakeManager(FakeSession("s15", str(cwd)))
+    clock = _clock(mgr, probe_runner=probe)
+    if not skip:
+        clock._still_quiet = lambda *a: False
+    ticks = _counting(clock)
+    seen = []
+    for t in range(1, 600, 5):
+        notices = clock.scan(now=T0 + t)
+        state = RunStore(str(cwd), "s15").load_state()
+        recs = (state.get("collections") or {}).get("landing", {}).get("items") or []
+        seen.append((t, [n[2].split("\n")[0] for n in notices],
+                     [(r.get("issue"), r.get("status")) for r in recs], len(asked)))
+    return seen, [s for s in ticks if s == "s15"]
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["live", "held"])
+def test_a_skipping_clock_probes_a_watched_queue_on_the_same_pass(tmp_path, held):
+    """Skipping a run that waits on a watched queue until its next check
+    probes on the same passes as ticking it every pass -- no probe late, none
+    extra -- and settles the record on the same pass, with fewer ticks."""
+    on, on_ticks = _drive_watched(tmp_path, held, True)
+    off, off_ticks = _drive_watched(tmp_path, held, False)
+    assert on == off
+    assert on[-1][2] == [("x", "landed")], "the record settled"
+    assert on[-1][3] == 6
+    assert len(on_ticks) < len(off_ticks) / 2
+
+
 def test_an_open_delegation_is_not(tmp_path):
     _start(tmp_path, TASK)
     r = runtime.Run.load(RunStore(str(tmp_path), "s15"), T0 + 1)
