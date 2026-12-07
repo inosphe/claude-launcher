@@ -167,7 +167,7 @@ def test_progress_facts_report_output_idle_and_liveness_only_while_a_command_run
 # ------------------------------------- command jobs and the setup protocol (claunch-i5bqz.32)
 
 
-def _run_lease(tmp_path, files, *, job=None, ws_of=None, allow=("ws",)):
+def _run_lease(tmp_path, files, *, job=None, ws_of=None, allow=True):
     """One lease over a repo of ``files``; the result body and every post.
     ``ws_of(repo)`` is the worker's workspace entry (default: one with a
     setup setting that does nothing)."""
@@ -182,7 +182,7 @@ def _run_lease(tmp_path, files, *, job=None, ws_of=None, allow=("ws",)):
 
     run = wl.LeaseRun(lease, post=post, workspace=(ws_of or workspace)(repo),
                       width=1, platform=PLATFORM, root=tmp_path / "runs",
-                      command_workspaces=allow)
+                      allow_commands=allow)
     asyncio.run(run.run())
     return next(b for p, b in posted if p.endswith("/result")), posted
 
@@ -215,11 +215,11 @@ def test_a_command_job_for_a_program_the_worker_lacks_is_refused(tmp_path):
     assert "not on this worker's PATH" in result["output_tail"]
 
 
-def test_a_command_job_in_a_workspace_that_does_not_allow_commands_is_refused(tmp_path):
-    result, posted = _run_lease(tmp_path, PROBE, allow=("other",),
+def test_a_command_job_on_a_worker_that_does_not_allow_commands_is_refused(tmp_path):
+    result, posted = _run_lease(tmp_path, PROBE, allow=False,
                                 job={"command": ["{python}", "probe.py", "0"]})
     assert result["outcome"] == "error"
-    assert "does not allow commands for workspace 'ws'" in result["output_tail"]
+    assert "does not allow commands (workspace 'ws', setting allow_commands)" in result["output_tail"]
     # Refused before anything ran: no fetch, no setup.
     assert not any(b.get("phase") in ("fetching", "setup") for p, b in posted
                    if p.endswith("/progress"))

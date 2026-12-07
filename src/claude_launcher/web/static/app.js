@@ -44315,13 +44315,14 @@ let poolRefs = { rows: [], grace: 0, remote: "", loaded: false, error: "", busy:
 
 const POOL_MODES = ["dedicated", "workstation", "disabled"];
 /* [field, kind]: int and num are typed numbers; budget fields live under
-   config.budget and may be cleared (null = derived from the machine). names
-   is a list of the worker's workspaces, one box each (claunch-i5bqz.32). */
+   config.budget and may be cleared (null = derived from the machine). bool is
+   a checkbox; allow_commands (claunch-i5bqz.32, .38) is the worker-wide switch
+   for commands that are not pytest. */
 const POOL_POLICY_FIELDS = [
   ["min_idle_seconds", "int"], ["min_free_memory_mb", "int"],
   ["min_free_cpu_pct", "num"], ["cpu_count", "int?"], ["cpu_multiplier", "num"],
   ["budget.total", "int?"], ["budget.sweep_width", "int?"], ["budget.targeted_width", "int?"],
-  ["uv_system_certs", "bool"], ["command_workspaces", "names"],
+  ["uv_system_certs", "bool"], ["allow_commands", "bool"],
 ];
 
 function poolFieldValue(cfg, field) {
@@ -44342,7 +44343,7 @@ const POOL_FIELD_TEXT = {
   "budget.sweep_width": () => tx("pool.field.budget-sweep"),
   "budget.targeted_width": () => tx("pool.field.budget-targeted"),
   "uv_system_certs": () => tx("pool.field.uv-certs"),
-  "command_workspaces": () => tx("pool.field.command-workspaces"),
+  "allow_commands": () => tx("pool.field.allow-commands"),
 };
 const POOL_MODE_TEXT = {
   dedicated: () => tx("pool.mode.dedicated"),
@@ -44585,11 +44586,6 @@ function poolChanges(rec) {
   if (mode !== undefined && mode !== String(cfg.mode || "")) set.mode = mode;
   for (const [field, kind] of POOL_POLICY_FIELDS) {
     const text = poolDraft[`${rec.worker_id}|${field}`];
-    if (kind === "names") {
-      // Drafts and reported values are both sorted names joined by commas.
-      if (text !== undefined && text !== poolFieldValue(cfg, field)) set[field] = text ? text.split(",") : [];
-      continue;
-    }
     if (kind === "bool") {
       // A worker that predates the field reports nothing: that reads as off.
       if (text !== undefined && (text === "true") !== (poolFieldValue(cfg, field) === "true")) set[field] = text === "true";
@@ -44675,10 +44671,6 @@ function poolPolicyForm(rec) {
   form.appendChild(modeRow);
   for (const [field, kind] of POOL_POLICY_FIELDS) {
     const row = el("label", "pool-field", `${poolFieldLabel(field)} `);
-    if (kind === "names") {
-      form.appendChild(poolNamesField(rec, field, draftOf(field, poolFieldValue(cfg, field))));
-      continue;
-    }
     const input = document.createElement("input");
     if (kind === "bool") {
       input.type = "checkbox";
@@ -44721,32 +44713,6 @@ function poolPolicyForm(rec) {
   return form;
 }
 
-/* One box per workspace the worker has (and any name the setting still holds
-   for a workspace since removed, so a save does not drop it unseen). */
-function poolNamesField(rec, field, current) {
-  const id = rec.worker_id;
-  const chosen = new Set(current ? current.split(",") : []);
-  const names = [...new Set([...(rec.workspaces || []), ...chosen])].sort();
-  const row = el("div", "pool-field pool-names");
-  row.dataset.poolNames = `${id}|${field}`;
-  row.appendChild(el("span", null, `${poolFieldLabel(field)} `));
-  if (!names.length) row.appendChild(el("span", "wf-note", tx("pool.config.none")));
-  for (const name of names) {
-    const lab = el("label", "pool-name-choice");
-    const box = document.createElement("input");
-    box.type = "checkbox";
-    box.dataset.pool = `${id}|${field}|${name}`;
-    box.checked = chosen.has(name);
-    box.addEventListener("change", () => {
-      if (box.checked) chosen.add(name); else chosen.delete(name);
-      poolDraft[`${id}|${field}`] = [...chosen].sort().join(",");
-    });
-    lab.append(box, ` ${name}`);
-    row.appendChild(lab);
-  }
-  return row;
-}
-
 /* The worker's reported policy values, read-only (remote editing off, or the
    worker is not approved). */
 function poolConfigSummary(rec) {
@@ -44756,7 +44722,6 @@ function poolConfigSummary(rec) {
   for (const [field, kind] of POOL_POLICY_FIELDS) {
     const v = poolFieldValue(cfg, field);
     if (kind === "bool") { parts.push(`${poolFieldLabel(field)}: ${v === "true" ? tx("pool.config.on") : tx("pool.config.off")}`); continue; }
-    if (kind === "names") { parts.push(`${poolFieldLabel(field)}: ${v === "" ? tx("pool.config.none") : v.split(",").join(", ")}`); continue; }
     parts.push(`${poolFieldLabel(field)}: ${v === "" ? tx("pool.config.derived") : v}`);
   }
   return el("p", "pool-config", parts.join(" · "));

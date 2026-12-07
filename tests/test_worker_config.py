@@ -308,42 +308,55 @@ def test_uv_system_certs_remote_round_trip_and_the_daemon_switch():
     assert errors[0]["code"] == "remote_edit_disabled" and same == off
 
 
-# ------------------------------------------- command_workspaces (claunch-i5bqz.32)
+# ------------------------------------------- allow_commands (claunch-i5bqz.32, .38)
 
 
-def test_command_workspaces_defaults_to_none_and_an_old_file_loads_without_it():
-    assert wc.defaults()["command_workspaces"] == []
+def test_allow_commands_defaults_to_true_and_an_old_file_loads_without_it():
+    assert wc.defaults()["allow_commands"] is True
     wc.path().parent.mkdir(parents=True, exist_ok=True)
     wc.path().write_text(json.dumps({"mode": "dedicated"}), encoding="utf-8")
-    assert wc.load()["command_workspaces"] == []
+    assert wc.load()["allow_commands"] is True
 
 
-@pytest.mark.parametrize("value, expected", [
-    (["gds6"], ["gds6"]), (["b", "a", "b"], ["a", "b"]), ("gds6, claunch", ["claunch", "gds6"]),
-    ([], []), ("", []),
-])
-def test_command_workspaces_takes_names(value, expected):
-    assert wc.validate_field("command_workspaces", value) == expected
+@pytest.mark.parametrize("old", [[], ["gds6"], ["a", "b"], "gds6", None])
+def test_an_old_command_workspaces_value_is_ignored_and_not_written_again(old):
+    """The old list (an empty one was the default, so it says nothing the
+    person chose) never turns the new switch off, and is gone after a save."""
+    wc.path().parent.mkdir(parents=True, exist_ok=True)
+    wc.path().write_text(json.dumps({"mode": "dedicated", "command_workspaces": old}),
+                         encoding="utf-8")
+    cfg = wc.load()
+    assert cfg["allow_commands"] is True and "command_workspaces" not in cfg
+    wc.save(cfg)
+    assert "command_workspaces" not in json.loads(wc.path().read_text(encoding="utf-8"))
 
 
-@pytest.mark.parametrize("value", [None, True, ["a b"], [3], {"gds6": True}, ["x" * 65]])
-def test_command_workspaces_refuses_what_is_not_a_list_of_names(value):
-    with pytest.raises(ValueError, match="command_workspaces"):
-        wc.validate_field("command_workspaces", value)
+@pytest.mark.parametrize("value", [True, False])
+def test_allow_commands_takes_a_bool(value):
+    assert wc.validate_field("allow_commands", value) is value
 
 
-def test_command_workspaces_remote_round_trip_and_the_daemon_switch():
-    """The setting can be turned on remotely (user decision allow-edit-path),
+@pytest.mark.parametrize("value", [None, 1, 0, "true", ["gds6"], {}])
+def test_allow_commands_refuses_what_is_not_a_bool(value):
+    with pytest.raises(ValueError, match="allow_commands"):
+        wc.validate_field("allow_commands", value)
+
+
+def test_allow_commands_remote_round_trip_and_the_daemon_switch():
+    """The setting can be changed remotely (user decision allow-edit-path),
     and only while the worker lets that daemon edit (remote_edit)."""
     cfg = with_daemon(wc.defaults())
     new, errors = wc.apply_remote_change(
-        cfg, {"daemon": "d1", "set": {"command_workspaces": ["gds6"]}}, now="2026-12-07T00:00:00Z")
-    assert errors == [] and new["command_workspaces"] == ["gds6"]
+        cfg, {"daemon": "d1", "set": {"allow_commands": False}}, now="2026-12-07T00:00:00Z")
+    assert errors == [] and new["allow_commands"] is False
     assert new["last_change"] == {"by": "d1", "at": "2026-12-07T00:00:00Z"}
-    assert wc.remote_view(new)["command_workspaces"] == ["gds6"]
+    assert wc.remote_view(new)["allow_commands"] is False
     wc.save(new)
-    assert wc.load()["command_workspaces"] == ["gds6"]
+    assert wc.load()["allow_commands"] is False
     off = with_daemon(wc.defaults(), remote_edit=False)
     same, errors = wc.apply_remote_change(
-        off, {"daemon": "d1", "set": {"command_workspaces": ["gds6"]}})
+        off, {"daemon": "d1", "set": {"allow_commands": False}})
     assert errors[0]["code"] == "remote_edit_disabled" and same == off
+    # The old name is not a setting any more.
+    _, errors = wc.apply_remote_change(cfg, {"daemon": "d1", "set": {"command_workspaces": ["gds6"]}})
+    assert errors[0]["code"] == "unknown_field"

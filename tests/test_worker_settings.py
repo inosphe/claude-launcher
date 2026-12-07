@@ -220,16 +220,17 @@ def test_the_page_saves_uv_system_certs_and_refuses_a_number(server):
     assert wc.load()["uv_system_certs"] is True
 
 
-def test_the_page_saves_command_workspaces_and_refuses_a_bad_name(server):
-    """claunch-i5bqz.32: the person ticks which workspaces run commands."""
+def test_the_page_saves_allow_commands_and_refuses_a_non_bool(server):
+    """claunch-i5bqz.32, .38: one worker-wide box, on by default."""
     base, _ = server
     html = call(base, "/")[1].decode()
-    assert 'id="command_workspaces"' in html and 'data-help="command_workspaces"' in html
+    assert 'id="allow_commands"' in html and 'data-help="allow_commands"' in html
+    assert "command_workspaces" not in html
     state = json.loads(call(base, "/api/state")[1])
-    assert state["config"]["command_workspaces"] == []
-    assert "pool.yaml" in state["help"]["command_workspaces"]
-    status, _ = call(base, "/api/config", method="PUT", body={"command_workspaces": ["gds6"]})
-    assert status == 200 and wc.load()["command_workspaces"] == ["gds6"]
-    status, body = call(base, "/api/config", method="PUT", body={"command_workspaces": ["a b"]})
+    assert state["config"]["allow_commands"] is True
+    assert "pool.yaml" in state["help"]["allow_commands"]
+    status, _ = call(base, "/api/config", method="PUT", body={"allow_commands": False})
+    assert status == 200 and wc.load()["allow_commands"] is False
+    status, body = call(base, "/api/config", method="PUT", body={"allow_commands": ["gds6"]})
     assert status == 422 and json.loads(body)["errors"]
-    assert wc.load()["command_workspaces"] == ["gds6"]
+    assert wc.load()["allow_commands"] is False

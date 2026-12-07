@@ -2525,10 +2525,9 @@ def _command_info(rig: Rig, command=("npm", "test")) -> dict:
     return info
 
 
-def _allow_commands(rig: Rig, rec, workspaces=("claunch",)) -> None:
+def _allow_commands(rig: Rig, rec, allow=True) -> None:
     """The operator's policy field, as the worker's heartbeat reports it."""
-    rig.pool.heartbeat(rec, {"protocol": 1,
-                             "config": {"command_workspaces": list(workspaces)}})
+    rig.pool.heartbeat(rec, {"protocol": 1, "config": {"allow_commands": allow}})
 
 
 def test_a_command_goes_only_to_a_worker_that_allows_commands(tmp_path, repo):
@@ -2604,9 +2603,12 @@ def test_a_pytest_window_run_is_a_pytest_job_that_needs_the_baseline(tmp_path, r
         placed = rig.sched.place(entry)
         row = next(r for r in placed["slots"] if r["slot"] == rec["worker_id"])
         assert placed["slot"] is None and row["code"] == "baseline"
-        # The same request as a command would have gone there, baseline or not.
+        # Allowing commands changes nothing for it (as a command it would
+        # have gone there without a baseline); once the baseline is ready a
+        # worker that does not allow commands takes it too.
         _allow_commands(rig, rec)
         assert rig.sched.place(entry)["slot"] is None
+        _allow_commands(rig, rec, allow=False)
         rig.seed_baseline(WINDOWS)
         assert rig.sched.place(entry)["slot"] == rec["worker_id"]
         job = rig.sched.job_for(entry, 1, "refs/pool/x", slot=rec["worker_id"])

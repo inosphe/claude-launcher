@@ -544,14 +544,14 @@ class PoolScheduler:
 
         ``command`` (claunch-i5bqz.32): for a command that is not pytest, the
         operator must also allow commands for the workspace
-        (``worker_pool.command_workspaces``). The pytest baseline is not
+        (``worker_pool.commands_allowed``). The pytest baseline is not
         asked of it: a command's result is its exit code, with no test ids to
         take a platform's known failures out of."""
         if workspace not in (rec.get("workspaces") or []):
             return {"code": "workspace", "text": f"the worker does not allow workspace {workspace}",
                     "workspace": workspace}
         if command:
-            if workspace not in worker_pool.command_workspaces(rec):
+            if not worker_pool.commands_allowed(rec, workspace):
                 return {"code": "command",
                         "text": f"the worker does not allow commands for workspace {workspace}",
                         "workspace": workspace}
@@ -616,7 +616,7 @@ class PoolScheduler:
         command = self.is_command(entry)
         if command:
             allowing = [rec for rec in allowing
-                        if workspace in worker_pool.command_workspaces(rec)]
+                        if worker_pool.commands_allowed(rec, workspace)]
             if not allowing:
                 return (f"it is a command, not pytest, and no worker allows commands "
                         f"for workspace {workspace}")

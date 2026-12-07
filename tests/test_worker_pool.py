@@ -594,13 +594,41 @@ def test_the_daemon_accepts_uv_system_certs_in_a_remote_config_request(tmp_path)
     assert pool.request_config(wid, {"set": {"uv_system_certs": True}})["change_id"]
 
 
-def test_the_daemon_accepts_command_workspaces_in_a_remote_config_request(tmp_path):
+def test_the_daemon_accepts_allow_commands_in_a_remote_config_request(tmp_path):
     # claunch-i5bqz.32 (user decision allow-edit-path): the setting can be
     # requested remotely; the worker validates and applies it under remote_edit.
-    assert "command_workspaces" in worker_pool.REMOTE_FIELDS
+    # claunch-i5bqz.38: it is one worker-wide switch now; the old list is not a
+    # field any more.
+    assert "allow_commands" in worker_pool.REMOTE_FIELDS
+    assert "command_workspaces" not in worker_pool.REMOTE_FIELDS
     pool = _pool(tmp_path)
     wid, token, rec = _approved(pool)
-    assert pool.request_config(wid, {"set": {"command_workspaces": ["claunch"]}})["change_id"]
+    assert pool.request_config(wid, {"set": {"allow_commands": True}})["change_id"]
+
+
+@pytest.mark.parametrize("config, allowed", [
+    # The new switch, as a worker of this version reports it.
+    ({"allow_commands": True}, True),
+    ({"allow_commands": False}, False),
+    # A worker older than the switch reports the old list: its own meaning
+    # (it refuses a command outside the list itself).
+    ({"command_workspaces": ["claunch"]}, True),
+    ({"command_workspaces": ["other"]}, False),
+    ({"command_workspaces": []}, False),
+    # The switch wins when both are there.
+    ({"allow_commands": False, "command_workspaces": ["claunch"]}, False),
+    ({"allow_commands": True, "command_workspaces": []}, True),
+    # A worker that reports neither predates commands: refused.
+    ({}, False),
+    (None, False),
+    # Not a bool: not the switch.
+    ({"allow_commands": "yes"}, False),
+])
+def test_how_the_daemon_reads_whether_a_worker_allows_commands(config, allowed):
+    rec = {"workspaces": ["claunch"], "config": config}
+    assert worker_pool.commands_allowed(rec, "claunch") is allowed
+    # A workspace the worker does not serve is never allowed.
+    assert worker_pool.commands_allowed(rec, "gds6") is False
 
 
 # ---- a person stopping a lease (claunch-i5bqz.22, docs 4.5a) --------------- #

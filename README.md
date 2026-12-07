@@ -6304,15 +6304,23 @@ On the worker machine:
    thresholds and the `budget.total|sweep_width|targeted_width` limits.
    `claunch worker config daemon-edit <daemon> on|off` allows or refuses edits
    requested from that daemon's web UI.
-6. To let the worker run test commands that are not pytest
-   (`claunch window run -- <command>`, for example an npm repository's test
-   runner) for a workspace, add the workspace to `command_workspaces`:
-   `claunch worker config set command_workspaces gds6`, the Commands boxes on
-   the settings page, or the same boxes in the daemon's policy form (needs
-   remote editing allowed). It is empty by default; the daemon sends such a
-   request only to a worker that lists its workspace, and the worker refuses one
-   it does not list. The command is the requester's own code: tick a workspace
-   only if you trust every commit that may be sent to it. Before the command the
+6. `claunch window run -- <command>` sends a command that runs pytest
+   (`pytest …`, `python -m pytest …`, `uv run [uv options] pytest …`) to the pool
+   as a pytest job, whatever the next setting says: it goes only to a worker
+   whose baseline run for that platform is ready, and keeps every failure. A
+   `uv run` option that changes the environment (`--extra`, `--with`,
+   `--python`, `--group`, `--env-file`) keeps the run local; a pytest wrapped in
+   a script or `bash -c` is not recognised and is sent as a command. A worker
+   runs any other command (for example an npm repository's test runner) while
+   its `allow_commands` setting is true, which is the default:
+   `claunch worker config set allow_commands false`, the Commands box on
+   the settings page, or the same box in the daemon's policy form (needs
+   remote editing allowed) turns it off. The daemon sends such a request only to
+   a worker that allows commands, and the worker refuses one when it does not.
+   An older worker's `command_workspaces` list keeps its meaning for that
+   worker; a worker that reports neither is not sent commands. The command is
+   the requester's own code: turn the setting off if you do not trust every
+   commit that may be sent to this worker. Before the command the
    worker prepares the checkout: the workspace's `setup` setting, else the
    checkout's `.claunch/pool.yaml` (`setup.steps`, each step any of `windows:`,
    `linux:`, `macos:` and the fallback `default:`), else the lockfile (`uv sync`, `npm ci`,
