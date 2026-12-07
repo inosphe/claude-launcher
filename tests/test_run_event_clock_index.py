@@ -290,3 +290,29 @@ def test_a_directory_without_runs_is_listed_again_once_its_first_run_starts(tmp_
     assert index.listings == 0                  # the absence is kept too
     _start(cwd, "w1")
     assert _slots(index, cwd) == _slots(cflow_clock._V2Index(), cwd) != {}
+
+
+def test_a_pass_with_no_write_reads_no_rail_entry_and_a_write_is_judged_afresh(
+        tmp_path, monkeypatch):
+    """The owed gates are read once per run identity (claunch-lrt95.8): a
+    pass that finds nothing written asks ``rail_entry`` nothing, and a run
+    written between passes is judged exactly as a fresh clock judges it."""
+    from claude_launcher.daemon import cflow2_web
+
+    calls = []
+    real = cflow2_web.rail_entry
+    monkeypatch.setattr(cflow2_web, "rail_entry",
+                        lambda cwd, scope: calls.append(scope) or real(cwd, scope))
+    cwd, runs, clock = _shared_checkout(tmp_path, 3)
+    clock.scan()
+    clock.scan()
+    calls.clear()
+    clock.scan()
+    assert calls == []
+    _to_end_decision(cwd, "w1", runs["w1"])
+    events = clock.scan()
+    assert [session_of(c) for c in calls] == ["w1"]
+    fresh = cflow_clock.RunEventClock(clock.manager)
+    fresh.scan()
+    assert clock._v2_gates == fresh._v2_gates     # the same owed gates per run
+    assert [(e["kind"], session_of(e["scope"])) for e in events] == [("child-gate", "w1")]

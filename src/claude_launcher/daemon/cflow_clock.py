@@ -3195,7 +3195,7 @@ class _V2Slot:
     with the store to read the rest from when a pass needs it."""
 
     __slots__ = ("st", "scope", "run_id", "status", "parent", "next_round",
-                 "driver", "driver_parent", "settle", "workflow")
+                 "driver", "driver_parent", "settle", "workflow", "rail")
 
     def __init__(self, st, scope: str, state: dict) -> None:
         self.st = st
@@ -3208,6 +3208,13 @@ class _V2Slot:
         self.driver_parent = str(state.get(cflow2_runtime.DRIVER_PARENT) or "")
         self.settle = settle_signalled(state)
         self.workflow = str(state.get("workflow") or "?")
+        # ``(owed, answers)`` from the run's rail entry, read once per run
+        # identity: the index replaces the slot when the run is written, and
+        # both are read from the run's own state and chart. Re-reading them
+        # every pass parsed 68 charts a pass (1.8 s of a 2.0 s warm pass on
+        # 2026-12-07's snapshot, whose 4,379 runs hold 2,076 distinct chart
+        # texts -- past the 64-entry parsed-chart cache) (claunch-lrt95.8).
+        self.rail: Optional[Tuple[List[str], Any]] = None
 
 
 class _V2Index:
@@ -3787,13 +3794,17 @@ class RunEventClock:
                 self._sync_driver_parent(
                     st, {v2_runtime.DRIVER_PARENT: slot.driver_parent}, parent)
                 owed: List[str] = []
-                entry: dict = {}
+                answers = None
                 if parent and slot.status in v2_runtime.LIVE_STATUSES:
-                    try:
-                        entry = cflow2_web.rail_entry(str(st.cwd), scope) or {}
-                    except Exception:
-                        entry = {}
-                    owed = [str(x) for x in entry.get("owed") or []]
+                    if slot.rail is None:
+                        try:
+                            entry = cflow2_web.rail_entry(str(st.cwd), scope) or {}
+                            slot.rail = ([str(x) for x in entry.get("owed") or []],
+                                         entry.get("answers"))
+                        except Exception:
+                            pass  # unread: asked again next pass
+                    if slot.rail is not None:
+                        owed, answers = list(slot.rail[0]), slot.rail[1]
                 # The signature is recorded whether or not anything is owed:
                 # ``{} -> {gate}`` is exactly the transition worth a line, and
                 # popping the empty state would swallow the next gate as a
@@ -3808,7 +3819,7 @@ class RunEventClock:
                     "to": parent,
                     "block": child_gate_block(
                         scope, slot.workflow, slot.run_id or "-", owed,
-                        entry.get("answers")),
+                        answers),
                 })
         for key in list(self._v2_gates):
             if key not in live:
