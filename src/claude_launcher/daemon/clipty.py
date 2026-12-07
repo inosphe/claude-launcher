@@ -189,6 +189,9 @@ class ShellPty:
         self._loop = asyncio.get_running_loop()
         #: One writer into the PTY at a time; see :meth:`write_bytes`.
         self._write_lock = asyncio.Lock()
+        #: One start, restart or shutdown at a time (see :meth:`_serial`).
+        #: Made on first use, on the loop that uses it (claunch-iwx08).
+        self._start_lock: Optional[asyncio.Lock] = None
 
     @property
     def cols(self) -> int:
@@ -215,28 +218,73 @@ class ShellPty:
         """
         return {}
 
-    def start_once(self) -> bool:
+    async def _serial(self, work):
+        """Run ``work()`` under the start lock, as a task of this shell.
+
+        Spawning blocks (the fork, the reader join), so it runs on a worker
+        thread (:meth:`_restart_locked`) and the loop awaits it; the lock
+        keeps two viewers that arrive together from both starting a child.
+        The task is shielded: a caller cancelled mid-spawn (its socket went)
+        does not cancel the spawn, whose child would then belong to no one.
+        """
+        if self._start_lock is None:
+            self._start_lock = asyncio.Lock()
+        lock = self._start_lock
+
+        async def locked():
+            async with lock:
+                return await work()
+
+        return await asyncio.shield(asyncio.ensure_future(locked()))
+
+    async def start_once(self) -> bool:
         """Spawn the child if this daemon never had one; report whether it
         is running now."""
-        if not self.exited:
-            return True
-        if self._ever_started:
-            return False   # an exited shell stays exited until restart
-        return self.restart()
 
-    def _retire_child(self) -> None:
-        """Kill and close the current child, then wait for its reader.
+        async def work():
+            if not self.exited:
+                return True
+            if self._ever_started:
+                return False   # an exited shell stays exited until restart
+            return await self._restart_locked()
+
+        return await self._serial(work)
+
+    async def restart(self, *, only_if_exited: bool = False) -> Optional[bool]:
+        """Replace the child with a fresh shell (see :meth:`_restart_locked`).
+
+        ``only_if_exited`` is the pane's restart control: decided under the
+        lock, so a second frame that raced the first finds the shell the
+        first one started alive and returns None instead of killing it.
+        """
+
+        async def work():
+            if only_if_exited and not self.exited:
+                return None
+            return await self._restart_locked()
+
+        return await self._serial(work)
+
+    def _detach_child(self):
+        """Take the current child and its reader off this shell.
 
         Clearing ``self._pty`` before the spawn is what makes the two
         callbacks an old reader posts harmless: they compare the pty they
         carry against ``self._pty``, and a retired one matches nothing.
-        Called on the event loop, so the join is bounded
-        (:data:`READER_RETIRE_TIMEOUT`) — the pty is closed first, which is
-        what ends the ``read()`` it is waiting in.
         """
         pty, reader = self._pty, self._reader
         self._pty = None
         self._reader = None
+        return pty, reader
+
+    @staticmethod
+    def _retire_child(pty, reader) -> None:
+        """Kill and close a detached child, then wait for its reader.
+
+        Runs on a worker thread. The join is bounded
+        (:data:`READER_RETIRE_TIMEOUT`) — the pty is closed first, which is
+        what ends the ``read()`` it is waiting in.
+        """
         if pty is None:
             return
         try:
@@ -252,8 +300,12 @@ class ShellPty:
             if reader.is_alive():
                 log.warning("the retired shell's reader is still reading")
 
-    def restart(self) -> bool:
+    async def _restart_locked(self) -> bool:
         """Replace the child with a fresh shell, clearing its ring buffer.
+
+        Called under the start lock. The predecessor's teardown and the
+        spawn run on a worker thread, in that order: neither may hold the
+        loop (the spawn stopped it for 2.77 s, claunch-lrt95.17).
 
         The predecessor goes first, reader included (:meth:`_retire_child`):
         its reader would otherwise post an EOF after the successor is up, and
@@ -265,7 +317,7 @@ class ShellPty:
         New viewers are told and so are attached ones: a ``init`` broadcast
         announces the new pid, and the fresh child's first bytes follow it.
         """
-        self._retire_child()
+        old_pty, old_reader = self._detach_child()
         self._buffer.clear()
         self._buffered = 0
         self._total = 0
@@ -291,17 +343,20 @@ class ShellPty:
         # has to know it was started there (see CLI_TAB_ENV).
         if self._cli_tab:
             env[CLI_TAB_ENV] = "1"
-        try:
+        argv, cwd = self._argv, self._cwd or os.getcwd()
+        cols, rows = self._cols, self._rows
+
+        def replace():
+            self._retire_child(old_pty, old_reader)
             # In this process even with the PTY host on (claunch-xnnct.1):
             # the shell has no record for a successor to adopt it by, so it
             # ends with the daemon, as the module docstring says.
-            self._pty = pty_backend.spawn_local(
-                self._argv,
-                env=env,
-                cwd=self._cwd or os.getcwd(),
-                cols=self._cols,
-                rows=self._rows,
+            return pty_backend.spawn_local(
+                argv, env=env, cwd=cwd, cols=cols, rows=rows,
             )
+
+        try:
+            self._pty = await self._loop.run_in_executor(None, replace)
         except pty_backend.PtyError as exc:
             log.warning("cannot spawn the CLI shell %r: %s", self._argv, exc)
             self.exited = True
@@ -320,7 +375,13 @@ class ShellPty:
         return True
 
     async def shutdown(self, grace: float = 2.0) -> None:
-        """Hang up the child and wait briefly; force-kill stragglers."""
+        """Hang up the child and wait briefly; force-kill stragglers.
+
+        Under the start lock, so a spawn in flight lands first and is the
+        child this hangs up."""
+        await self._serial(lambda: self._shutdown_locked(grace))
+
+    async def _shutdown_locked(self, grace: float) -> None:
         if self.exited or self._pty is None:
             return
         try:

@@ -1320,7 +1320,7 @@ def test_cli_shell_never_runs_in_the_host(host, tmp_path):
     async def run():
         shell = clipty.ShellPty(argv=[sys.executable, "-c", "import time; time.sleep(30)"],
                                 cwd=str(tmp_path))
-        assert shell.restart()
+        assert await shell.restart()
         try:
             assert not isinstance(shell._pty, hc.RemotePty)
             assert host.list() == []

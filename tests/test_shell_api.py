@@ -127,7 +127,7 @@ def run(tmp_path, scenario, names=("s1", "s2")):
 
             async def live(name):
                 shell = registry.get_or_create(name)
-                shell.start_once()
+                await shell.start_once()
                 await _wait_for(shell, ">>>")
                 return shell
 
@@ -472,7 +472,7 @@ def test_a_restarted_shell_is_read_from_its_first_byte(tmp_path):
 
     async def go():
         shell = clipty.SessionShell(argv=REPL, cwd=str(tmp_path))
-        shell.start_once()
+        await shell.start_once()
         await _wait_for(shell, ">>>")
         assert shell.read_cursor == shell.total > 0
 
@@ -480,7 +480,7 @@ def test_a_restarted_shell_is_read_from_its_first_byte(tmp_path):
         # first and its reader finishes before the successor is spawned.
         await shell.shutdown()
         assert shell.exited is True
-        assert shell.restart() is True
+        assert await shell.restart() is True
         # Numbering began again: none of the new child has been read.
         assert shell.read_cursor == 0
         assert shell.unread_bytes == shell.total
@@ -509,12 +509,12 @@ def test_a_live_shell_survives_its_own_restart(tmp_path):
 
     async def go():
         shell = clipty.SessionShell(argv=REPL, cwd=str(tmp_path))
-        shell.start_once()
+        await shell.start_once()
         await _wait_for(shell, ">>>")
         first = shell.pid
         assert shell.exited is False
 
-        assert shell.restart() is True
+        assert await shell.restart() is True
         assert shell.pid != first
         assert shell.exited is False
 
@@ -538,7 +538,7 @@ def test_a_cursor_from_an_earlier_incarnation_is_flagged(tmp_path):
 
     async def go():
         shell = clipty.SessionShell(argv=REPL, cwd=str(tmp_path))
-        shell.start_once()
+        await shell.start_once()
         await _wait_for(shell, ">>>")
         got = shell.read_output(after=10 ** 9)
         assert got["reset"] is True
@@ -677,7 +677,7 @@ def test_suggestions_broadcast_to_attached_viewers(tmp_path):
 
     async def run_attached():
         shell = clipty.SessionShell(argv=REPL, cwd=str(tmp_path))
-        shell.start_once()
+        await shell.start_once()
         queue, _replay = shell.attach()
         row = shell.suggest("s1", "echo hi", "check")
         kind, payload = await asyncio.wait_for(queue.get(), 5)
