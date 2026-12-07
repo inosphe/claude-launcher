@@ -6334,6 +6334,45 @@ meanwhile. If it ends `failed`, the platform stays blocked until a person
 requests it again (rerun, in the web UI's pool baselines list). Read the failure
 reason there before rerunning.
 
+The wait applies to pytest runs only. A command job (`claunch window run --
+<command>`, see step 6 of the setup above) does not wait for the baseline: the
+worker runs it without comparing its result with a baseline, and the daemon
+does not judge it against one (`docs/test-worker-pool.md` 10.1b). Such a job
+can therefore reach a worker before the platform's baseline is `ready`.
+
+### When a change reaches a worker
+
+A worker runs code from two places, and each takes effect at a different time.
+
+- **Test code and repository code** (the tests, the project's source): the
+  worker fetches the commit of each lease and runs it in a new detached
+  worktree (`git worktree add --detach`, `src/claude_launcher/worker_lease.py`).
+  A change merged to master reaches the next lease. No restart or update is
+  needed.
+- **Worker program code** (`claunch worker` and the modules it runs, such as
+  `worker_process.py`, `worker_lease.py` and `test_exec.py`, in the worker
+  machine's own `claunch` install): the worker keeps the modules it loaded at
+  start. Update the `claunch` checkout on the worker machine, then restart
+  `claunch worker run`.
+- **Policy settings** (`claunch worker config set`, the settings page, or a
+  daemon's request applied on the worker): the worker reads the settings file
+  on each scheduling decision (`worker_process.py`, "Settings changed by another
+  process ... are picked up without a restart"). The change applies to the next
+  lease. A running lease is not cancelled.
+- **Environment variables**: a lease's environment is a copy of the worker
+  process's environment when the lease starts (`worker_lease.py`, `env =
+  dict(os.environ)`). A changed variable reaches leases only after the worker
+  process restarts.
+
+The daemon does not learn which commit a worker runs its program code from.
+The registration and heartbeat payloads carry `version`, which is the constant
+`__version__` (`0.1.0`, `src/claude_launcher/__init__.py`) and does not change
+between commits. To check the commit on a worker machine, run
+`git log -1 --format=%h` in the `claunch` checkout that the worker runs from.
+If the worker was installed from a package rather than a checkout, this command
+does not apply; compare the installed version with the release that contains
+the change instead.
+
 ### What goes to a worker
 
 Every kind of run (sweeps and their shards, targeted runs, preview tests,
