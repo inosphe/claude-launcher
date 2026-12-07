@@ -232,7 +232,7 @@ class LeaseRun:
                  root: Optional[Path] = None, kill=test_exec.kill_tree,
                  result_deadline: float = 60.0, uv_system_certs: bool = False,
                  secrets: Iterable[str] = (), flush_every: float = worker_logs.FLUSH_EVERY,
-                 command_workspaces: Iterable[str] = ()) -> None:
+                 allow_commands: bool = True) -> None:
         self.lease = lease
         self.lease_id = str(lease["lease_id"])
         self.job = dict(lease.get("job") or {})
@@ -255,9 +255,9 @@ class LeaseRun:
         self.command: Optional[str] = None  # the phase's last command, masked
         self.pytest = PytestProgress()
         self._flush_every = flush_every
-        # The workspaces whose leases may run a command other than pytest
-        # (worker setting ``command_workspaces``, claunch-i5bqz.32).
-        self._command_workspaces = frozenset(str(n) for n in command_workspaces)
+        # Whether a lease may run a command other than pytest (worker setting
+        # ``allow_commands``, claunch-i5bqz.32, .38).
+        self._allow_commands = bool(allow_commands)
 
     # ---- the process tree, for the usage meter ------------------------- #
 
@@ -519,9 +519,9 @@ class LeaseRun:
         command_job = check_command(job.get("command"))
         if isinstance(command_job, str):
             raise Refuse(f"the worker refused the job: {command_job}")
-        if command_job is not None and str(job.get("workspace")) not in self._command_workspaces:
-            raise Refuse(f"the worker does not allow commands for workspace "
-                         f"{job.get('workspace')!r} (setting command_workspaces)")
+        if command_job is not None and not self._allow_commands:
+            raise Refuse(f"the worker does not allow commands "
+                         f"(workspace {job.get('workspace')!r}, setting allow_commands)")
         args = [str(a) for a in job.get("args") or []]
         refused = test_exec.vet_borrow({"pytest_args": args, "rel_cwd": ""})
         if refused:

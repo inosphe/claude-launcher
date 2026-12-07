@@ -82,7 +82,7 @@ OS_NAMES = ("windows", "linux", "macos")
 #: claunch-i5bqz.3 CONTRACT). Range checks are the worker's.
 REMOTE_FIELDS = ("mode", "min_idle_seconds", "min_free_memory_mb", "min_free_cpu_pct",
                  "cpu_count", "cpu_multiplier", "budget", "uv_system_certs",
-                 "command_workspaces")
+                 "allow_commands")
 BUDGET_FIELDS = ("total", "sweep_width", "targeted_width")
 REASON_CODES = ("unknown_field", "out_of_range", "not_remote_editable", "remote_edit_disabled",
                 "daemon_not_registered", "bad_request")
@@ -379,15 +379,26 @@ def platform_key(platform: dict) -> str:
     return f"{platform.get('os') or 'unknown'}{wsl}-py{_minor(platform.get('python') or '')}"
 
 
-def command_workspaces(rec: dict) -> List[str]:
-    """The workspaces whose commands that are not pytest ``rec``'s operator
-    allows it to run (claunch-i5bqz.32): the worker's policy field
-    ``command_workspaces`` as its heartbeat reported it, kept to the
-    workspaces it allows at all. Empty for a worker that reports none (the
-    default, and every worker older than the field)."""
-    allowed = set(rec.get("workspaces") or [])
-    return [w for w in _str_list((rec.get("config") or {}).get("command_workspaces"))
-            if w in allowed]
+def commands_allowed(rec: dict, workspace: str) -> bool:
+    """Whether ``rec``'s operator lets it run a request that is not pytest
+    for ``workspace`` (claunch-i5bqz.32, .38), as its heartbeat reported it:
+
+    * ``config.allow_commands`` (a bool, default true on the worker): that
+      value, for the workspaces the worker allows at all;
+    * else ``config.command_workspaces`` (a list, what a worker older than
+      ``allow_commands`` sends): only the workspaces it lists. That worker
+      refuses a command outside its list itself, so a job outside it is not
+      handed to it;
+    * else (no config, or neither key): no. A worker that reports neither
+      predates commands altogether and cannot run one.
+    """
+    if workspace not in (rec.get("workspaces") or []):
+        return False
+    config = rec.get("config") or {}
+    allow = config.get("allow_commands")
+    if isinstance(allow, bool):
+        return allow
+    return workspace in _str_list(config.get("command_workspaces"))
 
 
 def platform_matches(platform: dict, required: Optional[dict]) -> bool:
@@ -925,7 +936,7 @@ class WorkerPool:
             if rec["worker_id"] in (job.get("exclude_workers") or ()):
                 continue  # it released this job (claunch-i5bqz.8)
             if job.get("command") is not None \
-                    and job["workspace"] not in command_workspaces(rec):
+                    and not commands_allowed(rec, job["workspace"]):
                 # A command that is not pytest (claunch-i5bqz.32) goes only to
                 # a worker whose operator allowed commands for the workspace;
                 # checked here, at the hand-over, so a worker that registered

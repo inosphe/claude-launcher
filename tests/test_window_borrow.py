@@ -299,6 +299,75 @@ def test_command_borrow_info_carries_the_command_not_pytest_args(tmp_path):
     assert info["command"] is None and "outside" in info["command_why"]
 
 
+@pytest.mark.parametrize("command, expected", [
+    (["pytest"], ([], "")),
+    (["pytest", "tests/a.py", "-q"], (["tests/a.py", "-q"], "")),
+    (["/v/bin/pytest", "-x"], (["-x"], "")),
+    (["py.test", "-x"], (["-x"], "")),
+    (["python", "-m", "pytest", "-q"], (["-q"], "")),
+    (["python3.14", "-m", "pytest", "tests"], (["tests"], "")),
+    ([test_window.PYTHON_TOKEN, "-m", "pytest", "tests"], (["tests"], "")),
+    (["uv", "run", "pytest", "-q"], (["-q"], "")),
+    (["uv", "run", "--no-sync", "pytest", "tests/a.py"], (["tests/a.py"], "")),
+    (["uv", "run", "--frozen", "--offline", "-q", "python", "-m", "pytest", "-x"], (["-x"], "")),
+    (["uv", "run", "--no-sync", "--", "pytest", "-x"], (["-x"], "")),
+    # pytest's own -m is an argument, not the module switch.
+    (["pytest", "-m", "slow"], (["-m", "slow"], "")),
+    # Not pytest: stays a command.
+    (["npm", "test"], (None, "")),
+    (["bash", "-c", "pytest -q"], (None, "")),
+    (["FOO=1", "pytest"], (None, "")),
+    (["python", "-u", "-m", "pytest"], (None, "")),
+    (["python", "script.py"], (None, "")),
+    (["uv", "run", "tools/x.py"], (None, "")),
+    (["uv", "sync"], (None, "")),
+    (["uv", "run"], (None, "")),
+    ([], (None, "")),
+    # a word named pytest after another program is an argument, with or
+    # without an environment uv option (reviewer s7463-g-1, claunch-i5bqz.38)
+    (["uv", "run", "--extra", "test", "python", "tools/run.py", "pytest"], (None, "")),
+    (["uv", "run", "--extra", "test", "npm", "test", "pytest"], (None, "")),
+    (["uv", "run", "--no-sync", "python", "tools/run.py", "pytest"], (None, "")),
+])
+def test_pytest_command_table(command, expected):
+    assert test_window.pytest_command(command) == expected
+
+
+@pytest.mark.parametrize("command, option", [
+    (["uv", "run", "--extra", "test", "pytest"], "--extra"),
+    (["uv", "run", "--with", "x", "pytest"], "--with"),
+    (["uv", "run", "--python", "3.12", "python", "-m", "pytest"], "--python"),
+    (["uv", "run", "--group", "dev", "pytest"], "--group"),
+    (["uv", "run", "--env-file", ".env", "pytest"], "--env-file"),
+    (["uv", "run", "--extra=test", "pytest"], "--extra"),
+    (["uv", "run", "--no-sync", "--some-new-flag", "pytest"], "--some-new-flag"),
+])
+def test_pytest_under_an_environment_uv_option_is_refused_with_the_option_named(command, option):
+    args, why = test_window.pytest_command(command)
+    assert args is None
+    assert why == (f"pytest with uv option {option} changes the environment "
+                   "a pool worker would not reproduce; runs locally")
+
+
+def test_command_borrow_info_describes_a_pytest_command_as_pytest(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _commit(repo, "a.txt", "a")
+    info = test_window.command_borrow_info(
+        ["uv", "run", "--no-sync", "pytest", "tests/a.py", "-q"], cwd=str(repo))
+    assert info["pytest_args"] == ["tests/a.py", "-q"]
+    assert "command" not in info and "command_why" not in info
+    # An environment option keeps it here, with the reason the page shows.
+    info = test_window.command_borrow_info(
+        ["uv", "run", "--extra", "test", "pytest"], cwd=str(repo))
+    assert info["pytest_args"] is None and info["command"] is None
+    assert "uv option --extra" in info["command_why"]
+    # Not pytest: unchanged.
+    info = test_window.command_borrow_info(["npm", "test"], cwd=str(repo))
+    assert info["command"] == ["npm", "test"] and info["pytest_args"] is None
+
+
 def test_pytest_args_of_and_requested_width():
     if os.name == "nt":
         # pytest_args_of splits in non-POSIX mode on Windows so that backslash
@@ -1379,3 +1448,20 @@ def test_borrow_route_refuses_a_session(tmp_path):
             await manager.shutdown_all()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("command, fragment", [
+    (["pytest", "-p", "no:cacheprovider"], "-p"),
+    (["uv", "run", "--no-sync", "pytest", "--rootdir", "/x"], "not portable"),
+    (["pytest", "--rootdir=sub"], "--rootdir"),
+    (["python", "-m", "pytest", "-c", "other.ini"], "-c"),
+])
+def test_command_borrow_info_keeps_a_pytest_the_worker_would_refuse_local(tmp_path, command, fragment):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _commit(repo, "a.txt", "a")
+    info = test_window.command_borrow_info(command, cwd=str(repo))
+    assert info["pytest_args"] is None and info["command"] is None
+    assert info["command_why"].startswith("pytest cannot run on a pool worker: ")
+    assert fragment in info["command_why"]

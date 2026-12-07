@@ -587,7 +587,7 @@ class WorkerProcess:
                                   width=width, platform=self._platform_doc(),
                                   uv_system_certs=bool(self.cfg.get("uv_system_certs")),
                                   secrets=[c.token for c in self.conns.values() if c.token],
-                                  command_workspaces=self.cfg.get("command_workspaces") or ())
+                                  allow_commands=self.cfg.get("allow_commands") is not False)
         entry = Running(conn, run, width)
         lid = str(lease["lease_id"])
         log.info("lease %s: %s job %s of %s from %s", lid, kind, job.get("job_id"),

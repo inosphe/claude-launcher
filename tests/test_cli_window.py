@@ -262,6 +262,29 @@ def test_window_run_sends_the_command_and_replays_a_remote_result(monkeypatch, c
     assert "window run: REMOTE RESULT exit 4 on horde-uba-1" in out.err
 
 
+def test_window_run_replays_a_pytest_jobs_result_in_the_same_shape(monkeypatch, capsys):
+    # claunch-i5bqz.38: a pytest command is a pytest job in the pool. Its
+    # result carries what a pytest job's does (junit, the window result, the
+    # pool's baseline note); the caller still gets the output on stdout, one
+    # REMOTE RESULT line on stderr and the exit, exactly as for a command.
+    from claude_launcher import test_window
+
+    def acquire(cls, **kw):
+        assert kw["borrow_command"] == ["uv", "run", "--no-sync", "pytest", "-q"]
+        raise test_window.RemoteResult({
+            "exit_code": 1, "machine": "pool:horde-uba-1", "platform": "windows",
+            "tree": "b" * 40, "output": "1 failed, 5 passed", "junit": "<testsuites/>",
+            "window_result": {"outcome": "failed"},
+            "pool": {"baseline": {"skipped": "a targeted run keeps every failure"}}})
+
+    monkeypatch.setattr(test_window, "acquire", acquire)
+    assert cli_window._cmd_run(_run_args("uv", "run", "--no-sync", "pytest", "-q")) == 1
+    out = capsys.readouterr()
+    assert out.out == "1 failed, 5 passed\n"
+    assert out.err.strip() == ("window run: REMOTE RESULT exit 1 on pool:horde-uba-1 "
+                               "(windows, tree " + "b" * 12 + ")")
+
+
 def test_window_run_refusal_and_missing_command(monkeypatch, capsys):
     from claude_launcher import test_window
 

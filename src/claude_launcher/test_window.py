@@ -24,7 +24,7 @@ import urllib.parse
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, Iterator, Mapping, Optional, Sequence, Tuple
+from typing import BinaryIO, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from . import daemon_client, pool_ref, window_enforce
 from .daemon import paths
@@ -776,11 +776,14 @@ def _acquire(
     worker platform's known failures out of that run's verdict, which it does
     not for a hand-run pytest that has no receipt to name them in.
 
-    ``borrow_command`` (claunch-i5bqz.32) is a command that is not pytest
-    (``claunch window run``): the request carries it, made portable by
+    ``borrow_command`` (claunch-i5bqz.32) is the command of ``claunch window
+    run``. When it runs pytest (:func:`pytest_command`) the request is a
+    pytest request, as if ``borrow_args`` were given (claunch-i5bqz.38); a
+    pytest under an environment-changing ``uv run`` option stays on this
+    machine. Any other command is carried, made portable by
     :func:`portable_command`, under ``command`` instead of ``pytest_args``,
-    and a pool worker whose operator allowed such commands for the workspace
-    runs it as it is. A peer borrow never takes it (``window_borrow.recipe``).
+    and a pool worker whose operator allowed such commands runs it as it
+    is. A peer borrow never takes a command (``window_borrow.recipe``).
 
     ``borrow_tree`` (claunch-i5bqz.19) is the tree the caller measured: a
     request with changes is reported to the pool as a snapshot commit of the
@@ -1230,13 +1233,114 @@ def _inside(path: str, top: Path) -> bool:
     return True
 
 
+#: ``uv run`` options that only change how the requester's machine syncs or
+#: reports. A pool worker prepares its own environment (``uv sync --extra
+#: test``, or the repository's ``.claunch/pool.yaml``) and runs pytest itself,
+#: so these are dropped from a pytest ``window run`` (claunch-i5bqz.38). Any
+#: other option before the program (``--extra``, ``--with``, ``--python``,
+#: ``--group``, ``--env-file``, an option this list does not know) shapes the
+#: environment pytest runs in, which the worker does not reproduce.
+_UV_SYNC_OPTIONS = frozenset({
+    "--no-sync", "--frozen", "--locked", "--offline", "--no-progress",
+    "-q", "--quiet", "-v", "--verbose",
+})
+#: ``uv run`` options that take the next word as their value (``--extra
+#: test``): that word is not the program.
+_UV_VALUE_OPTIONS = frozenset({
+    "--extra", "--with", "--with-requirements", "--with-editable", "--python",
+    "-p", "--group", "--only-group", "--env-file", "--project", "--directory",
+    "--package", "--index", "--index-url", "--refresh-package",
+})
+_PYTEST_PROGRAMS = frozenset({"pytest", "pytest.exe", "py.test"})
+
+
+def _is_python(word: str) -> bool:
+    return word == PYTHON_TOKEN or bool(_PYTHON_NAME.match(Path(word.strip('"')).name))
+
+
+def pytest_command(command: Sequence[str]) -> Tuple[Optional[list], str]:
+    """Whether ``command`` (the words after ``claunch window run --``) runs
+    pytest: ``(pytest_args, "")`` when it does and a pool worker can run it
+    as a pytest job; ``(None, why)`` when it is pytest but under a ``uv run``
+    option that changes the environment, so it must stay on this machine;
+    ``(None, "")`` for any other command (claunch-i5bqz.38).
+
+    Recognised: ``pytest ...``, ``<python> -m pytest ...`` (an interpreter
+    path or :data:`PYTHON_TOKEN`), and either of them after ``uv run`` with
+    :data:`_UV_SYNC_OPTIONS` only. A shell string, a script, ``KEY=1 pytest``
+    or ``python -u -m pytest`` is not recognised and stays a command.
+    """
+    words = [str(w) for w in command]
+    if not words:
+        return None, ""
+    uv_options: List[str] = []
+    if Path(words[0].strip('"')).name.lower() in ("uv", "uv.exe") \
+            and len(words) > 1 and words[1] == "run":
+        index = 2
+        while index < len(words) and words[index].startswith("-"):
+            if words[index] == "--":
+                index += 1
+                break
+            uv_options.append(words[index])
+            if words[index] in _UV_VALUE_OPTIONS and index + 1 < len(words):
+                index += 1
+            index += 1
+        rest = words[index:]
+    else:
+        rest = words
+    changing = [o for o in uv_options if o not in _UV_SYNC_OPTIONS]
+    # The program is the first word after the options (a known option's value
+    # is skipped above); a later word named pytest is an argument.
+    if not rest:
+        return None, ""
+    word = rest[0]
+    if Path(word.strip('"')).name.lower() in _PYTEST_PROGRAMS:
+        args = rest[1:]
+    elif _is_python(word) and rest[1:3] == ["-m", "pytest"]:
+        args = rest[3:]
+    else:
+        return None, ""
+    if changing:
+        name = changing[0].split("=", 1)[0]
+        return None, (f"pytest with uv option {name} changes the environment "
+                      "a pool worker would not reproduce; runs locally")
+    return list(args), ""
+
+
 def command_borrow_info(command: Sequence[str], cwd: Optional[str] = None) -> Optional[dict]:
-    """:func:`borrow_info` for a command that is not pytest (claunch-i5bqz.32):
+    """:func:`borrow_info` for ``claunch window run``'s command
+    (claunch-i5bqz.32, .38).
+
+    A pytest command (:func:`pytest_command`) is described as a pytest run:
+    its arguments under ``pytest_args`` and no ``command``, so the pool
+    treats it like the pytest the window guard sends (baseline ready, the
+    pytest verdict rules). A pytest command under an environment-changing
+    ``uv run`` option carries ``command`` None and a ``command_why``: it
+    stays on this machine. Any other command is not pytest:
     ``pytest_args`` is None (a peer and a pytest recipe refuse it) and the
     portable command is under ``command``, or None with ``command_why``."""
+    args, local_why = pytest_command(command)
+    if args is not None:
+        info = borrow_info(args, cwd=cwd)
+        if info is not None:
+            # The same check the worker applies (it refuses -p, --rootdir ...
+            # with an error): a request it would refuse stays on this machine.
+            from .test_exec import vet_borrow
+            refused = (vet_borrow(info) if info.get("pytest_args") is not None
+                       else "an argument is not portable to another checkout")
+            if refused:
+                info["pytest_args"] = None
+                info["command"] = None
+                info["command_why"] = f"pytest cannot run on a pool worker: {refused}"
+        return info
     info = borrow_info([], cwd=cwd)
     if info is None:
         return None
+    if local_why:
+        info["pytest_args"] = None
+        info["command"] = None
+        info["command_why"] = local_why
+        return info
     here = Path(cwd or os.getcwd()).resolve()
     words, why = portable_command(command, here, Path(info["toplevel"]))
     info["pytest_args"] = None

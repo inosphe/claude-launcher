@@ -593,7 +593,7 @@ claunch window pool job <job_id> skip [--reason TEXT] [--json]
 | `budget.sweep_width` | int ≥ 1 | (.3이 정함) | 가능 |
 | `budget.targeted_width` | int ≥ 1 | (.3이 정함) | 가능 |
 | `uv_system_certs` | bool (`true` \| `false`, 숫자 0·1은 거절) | false | 가능 |
-| `command_workspaces` | 워크스페이스 이름 목록(텍스트 `"a,b"`는 목록으로 읽음) | `[]` | 가능 |
+| `allow_commands` | bool (`true` \| `false`, 숫자 0·1은 거절) | true | 가능 |
 | `daemons[<데몬 이름>].remote_edit` | bool | true | **불가** (localhost에서만) |
 | `last_change` | `{by: <데몬 이름> \| "local", at: ISO8601 UTC}` | — | worker가 기록 |
 
@@ -608,16 +608,35 @@ request) -> (새 config, 거절 사유 목록)`이 한다(claunch-i5bqz.3).
 않고, true여도 덮어쓰지 않는다). lease는 시작할 때 이 값을 읽으므로 변경은 다음
 lease부터 적용되고 실행 중인 lease에는 영향이 없다.
 
-`command_workspaces`(claunch-i5bqz.32)는 pytest가 아닌 요청(`claunch window run`의
-명령)을 실행해도 되는 워크스페이스 목록이다. 데몬은 명령 job을 이 목록에 그
-워크스페이스가 있는 worker에만 배정하고(`worker_pool._match`, heartbeat의
-`config.command_workspaces`), worker는 목록에 없는 워크스페이스의 명령 job을 실행
-전에 거절한다(result `outcome: error`, 요청은 로컬로 돈다). 명령은 요청자가 보낸
-코드를 그대로 실행하므로, 그 워크스페이스에 커밋을 보낼 수 있는 사람을 모두 믿을
-때만 켠다. 기본은 비어 있고, 이 필드를 모르는 옛 worker도 비어 있는 것으로 읽힌다.
+`allow_commands`(claunch-i5bqz.32, .38)는 worker 전체에 하나인 bool이고 기본은 true다.
+true이면 worker는 자기가 허용한 워크스페이스에 대해 pytest가 아닌 요청(`claunch window
+run`의 명령)을 실행한다. 데몬은 명령 job을 이 값이 true인 worker에만 배정하고
+(`worker_pool.commands_allowed`, `_match`, heartbeat의 `config.allow_commands`), false인
+worker는 명령 job을 실행 전에 거절한다(result `outcome: error`, 요청은 로컬로 돈다).
+pytest 명령은 이 값과 무관하게 pytest job으로 간다(10.1b). 명령은 요청자가 보낸 코드를
+그대로 실행하므로, 이 worker로 커밋을 보낼 수 있는 사람을 모두 믿을 수 없으면 false로
+둔다.
 
-켜는 경로는 셋이다: worker 머신의 설정 페이지(Commands 절), `claunch worker config
-set command_workspaces gds6`, 데몬 화면의 pool 폼(5.2, 사용자 결정 allow-edit-path).
+데몬이 heartbeat의 `config`를 읽는 규칙(`worker_pool.commands_allowed`):
+
+| heartbeat의 `config` | 데몬의 판정 |
+|---|---|
+| `allow_commands`가 bool | 그 값 (worker가 허용한 워크스페이스에 한해) |
+| `allow_commands`가 없고 `command_workspaces`가 목록 (이 변경 전 worker) | 옛 의미 그대로, 목록에 든 워크스페이스만 허용 |
+| 둘 다 없음 (명령을 모르는 옛 worker) | 거부 |
+| `allow_commands`가 bool이 아님 | 목록이 있으면 목록, 없으면 거부 |
+
+이 변경 전의 worker는 자기 목록 밖의 워크스페이스 명령을 스스로 거절하므로, 데몬이 목록을
+옛 의미로 읽어야 그 worker가 실행하지 못할 job을 배정하지 않는다. 값이 없는 worker는
+명령 job을 알지 못하므로 거부로 읽는다(이 변경 전과 같음).
+
+worker 설정 파일에 있는 옛 `command_workspaces` 값은 목록의 내용과 빈 목록 여부와
+무관하게 읽지 않는다. `allow_commands`는 기본 true로 시작하고, 다음 저장 때 옛 필드는
+파일에서 없어진다. 옛 기본값이 빈 목록이어서 빈 목록은 사용자가 고른 값과 구별되지
+않고, 사용자 결정(th-d65bab m-9704f1a6)이 기본 true이기 때문이다.
+
+바꾸는 경로는 셋이다: worker 머신의 설정 페이지(Commands 절), `claunch worker config
+set allow_commands false`, 데몬 화면의 pool 폼(5.2, 사용자 결정 allow-edit-path).
 원격 변경은 그 데몬의 `remote_edit`이 켜져 있을 때만 적용된다
 (`worker_config.apply_remote_change`). **한계**: 데몬은 원격 변경을 요청한 주체를
 구분하지 못한다. 요청의 주체는 데몬 토큰을 가진 호출자가 스스로 선언한 actor 헤더이고,
@@ -843,8 +862,44 @@ change:  pending -> applied | rejected | superseded
 ### 10.1b 명령 요청 (claunch-i5bqz.32)
 
 `claunch window run -- <명령>`은 대기할 때 `borrow_command`로 명령을 싣는다
-(`test_window.command_borrow_info`). pytest가 아닌 실행기(예: gds6의 테스트 실행기)가
-창을 요청하는 경로다.
+(`test_window.command_borrow_info`). 명령이 pytest 실행이면 pytest job으로, 아니면
+명령 job으로 분류한다(claunch-i5bqz.38).
+
+- pytest 명령 감지(`test_window.pytest_command`, 표 시험은 `tests/test_window_borrow.py`).
+  다음 형태는 pytest 실행으로 분류하고, 인자는 `pytest_args`로 싣고 `command`는 싣지 않는다.
+  그러면 이 요청은 conftest의 창 가드가 보내는 손으로 친 표적 pytest와 같은 경로다: 그 플랫폼의 기준
+  실행(10.6)이 ready인 worker에만 배정되고, `allow_commands`와 무관하며,
+  모든 실패를 남긴다(사용자 결정 d-targeted-gate: `changed_tests` 영수증의 judge 표시가
+  있을 때만 기준과 대조).
+  - `pytest …`, `py.test …` (경로가 붙어도 됨)
+  - `<python> -m pytest …` (인터프리터 경로, `{python}` 토큰)
+  - 위 둘 앞에 `uv run [uv 옵션]`이 붙은 형태. 요청자 머신의 동기화 동작만 바꾸는 옵션
+    (`--no-sync`, `--frozen`, `--locked`, `--offline`, `--no-progress`, `-q`·`--quiet`,
+    `-v`·`--verbose`)은 버린다. worker는 자기 준비 단계(`uv sync --extra test`, 또는
+    저장소의 `.claunch/pool.yaml`)로 환경을 만든 뒤 `python -m pytest <인자>`를 직접
+    실행하므로(`worker_lease`) 이 옵션을 버려도 실행 결과가 같다.
+  - `uv run`의 그 밖의 옵션(`--extra`, `--with`, `--python`, `--group`, `--env-file`, 이
+    목록에 없는 옵션)이 붙은 pytest는 실행 환경의 내용을 바꾸는데 worker의 준비 단계가
+    같은 환경을 만든다는 보장이 없다. 이 요청은 풀에 내지 않고 로컬에서만 돈다
+    (`pool.why`: `its command cannot run on another machine: pytest with uv option
+    --extra changes the environment a pool worker would not reproduce; runs locally`).
+  - 프로그램은 옵션 뒤 첫 낱말이다(`--extra`처럼 값을 갖는 uv 옵션의 값은 건너뛴다). 그 뒤의
+    `pytest` 낱말은 인자이므로 `uv run --extra test python tools/run.py pytest`는
+    pytest 실행이 아니고 명령 job이다.
+  - pytest로 분류됐어도 worker가 거절할 인자(`-p`, `-c`, `-o`, `--rootdir`처럼 설정·플러그인을
+    바꾸는 옵션, 체크아웃 밖 경로, 이식할 수 없는 인자; `test_exec.vet_borrow`와 같은 검사)가
+    있으면 풀에 내지 않고 로컬에서만 돈다(`pool.why`: `pytest cannot run on a pool worker: <사유>`).
+    `--` 이후의 낱말은 그대로 `pytest_args`로 간다.
+  - 인식하지 못하는 형태는 pytest 실행으로 분류하지 않는다: 셸 문자열(`bash -c "pytest"`),
+    스크립트 안의 pytest, 환경변수 접두(`FOO=1 pytest`), 인터프리터 옵션이 붙은
+    `python -u -m pytest`. 이 요청은 아래 명령 job으로 남는다.
+  - 로컬에서 도는 경우 `window run`은 원래 명령 전체(`uv run --no-sync pytest …`)를 그대로
+    실행한다. 풀이 돌려준 결과는 명령 job과 같은 모양으로 재생한다: 출력은 stdout,
+    `window run: REMOTE RESULT exit <n> on <machine> (<platform>, tree <12자>)`는
+    stderr, 종료 코드는 pytest의 exit다. 한 가지 차이로, peer borrow
+    (`window_borrow.recipe`)는 pytest 요청으로 분류된 `window run`도 받을 수 있다.
+
+pytest가 아닌 실행기(예: gds6의 테스트 실행기)가 창을 요청하는 경로는 다음과 같다.
 
 - 이식: 첫 단어가 Python 인터프리터이면 `{python}` 토큰으로 바꾼다(worker가 자기
   인터프리터로 되돌린다). 인자 전체가 저장소 안의 절대 경로이면(`--opt=` 값 포함) 저장소
@@ -861,7 +916,7 @@ change:  pending -> applied | rejected | superseded
 - 명령이 쓰는 파일은 worker의 체크아웃에 생기고 요청 머신으로 돌아오지 않는다. 돌아오는
   것은 stdout·stderr와 exit뿐이다. 결과를 파일로 남기는 실행기는 원격 실행에서 그 파일
   대신 `REMOTE RESULT` 줄(아래 결과 항목)의 exit를 판정으로 읽어야 한다(gds6는 gds6-goul).
-- 배정: 그 워크스페이스를 `command_workspaces`(5.1)에 둔 worker만 자리가 된다. 없으면
+- 배정: `allow_commands`(5.1)가 true인 worker만 자리가 된다. 없으면
   `pool.why`가 `it is a command, not pytest, and no worker allows commands for
   workspace <이름>`이다. 기준 실행(10.6)의 준비 여부는 보지 않고, 결과를 judge하지
   않는다(사용자 결정 a-baseline: 기준 실행을 요구하지 않는다).
@@ -1228,7 +1283,7 @@ d-args). 목록은 제외에만 쓰이므로 기준에서 실패하지 않은 �
 | SHA를 fetch하지 못함 | release `commit not available: …` |
 | tree hash 불일치 | release `tree mismatch: …` |
 | 인자·`files`가 거절됨, setup 실패, 인터프리터 없음 | result `outcome: error` |
-| 명령 job인데 그 워크스페이스가 `command_workspaces`에 없음, 명령 형식 오류, 프로그램이 PATH에 없음 | result `outcome: error` (fetch 전 또는 testing 전) |
+| 명령 job인데 worker의 `allow_commands`가 false, 명령 형식 오류, 프로그램이 PATH에 없음 | result `outcome: error` (fetch 전 또는 testing 전) |
 | 준비 방법이 없음(11.3a의 셋 모두 해당 없음), `.claunch/pool.yaml` 형식 오류 | result `outcome: error` |
 | heartbeat `cancel`·진행 보고 `cancel`/`410` | 프로세스 트리를 종료하고 결과를 보내지 않는다 |
 | `worker run` 종료 | 실행 중 lease를 멈추고 release |
