@@ -1815,6 +1815,46 @@ def test_an_ended_pointer_is_read_from_its_state_first_and_in_full_later(
         executors.register(None)
 
 
+def test_a_pointer_whose_run_moved_is_read_in_full_on_that_poll_alone(
+        proj, tmp_path, monkeypatch):
+    """A gate of an ended session answered (from the web) while its full entry
+    is still owed: the next poll reads that run in full and compares it with
+    the registry at once, so neither the rail nor the registry keeps the old
+    ask. Only the run that moved is read; the rest stay owed."""
+    executors.register(None)
+    cwd = str(proj)
+    try:
+        names = _ended_askers(cwd, 3)
+        registry = gate_registry.GateRegistry(tmp_path / "gates.db")
+        moved = cflow2_web.rail_entry(cwd, "ended1")
+        (ask,) = moved["answers"]
+        full_reads = []
+        real_entry = cflow2_web.rail_entry
+        monkeypatch.setattr(cflow2_web, "rail_entry",
+                            lambda c, s: full_reads.append(s) or real_entry(c, s))
+        monkeypatch.setattr(cflow2_web, "_work_off_owed", lambda full, stamps: None)
+        pointers = [(n, cwd) for n in names]
+        cflow2_web.rail_entries([], registry=registry, pointers=pointers)
+        assert full_reads == [] and set(cflow2_web._RAIL_OWED) == {(cwd, n) for n in names}
+
+        cflow2_approve.approve(cwd, moved["scope"],
+                               {"node": ask["instance"], "decision": runtime.ASK_APPROVE,
+                                "reason": ""},
+                               nudge_fn=lambda *x: None)
+        after = cflow2_web.rail_entries([], registry=registry, pointers=pointers)
+        assert full_reads == ["ended1"], "only the run that moved is read in full"
+        assert after["ended1"]["status"] == "running"
+        assert after["ended1"]["answers"] == []
+        assert "ended1" not in registry.open_sessions()
+        assert set(cflow2_web._RAIL_OWED) == {(cwd, "ended0"), (cwd, "ended2")}
+        assert {after[n]["status"] for n in ("ended0", "ended2")} == {"waiting_approval"}
+        # Unchanged runs stay pointers on the next poll as well.
+        cflow2_web.rail_entries([], registry=registry, pointers=pointers)
+        assert full_reads == ["ended1"]
+    finally:
+        executors.register(None)
+
+
 def test_a_pointer_read_is_never_served_to_a_full_read(proj, tmp_path, monkeypatch):
     """A pointer entry holds none of the row's body. A read that answers whole
     rows (``sessions``, ``settled``) right after a pointer read computes the

@@ -2064,10 +2064,12 @@ def rail_entries(sessions: Sequence[Tuple[str, str]], *, registry: Any = None,
         light = key in _RAIL_LIGHT
         if hit is not None and hit[0] == stamp and not force and (pointer or not light):
             entry = hit[1]
-        elif pointer and not force and (hit is None or light):
-            # Never read in this process (or read only as a pointer): the
-            # stub needs the state file alone. The full entry and its
-            # registry comparison are owed, worked off below.
+        elif pointer and not force and hit is None:
+            # Never read in this process: the stub needs the state file
+            # alone. The full entry and its registry comparison are owed,
+            # worked off below. A pointer whose run moved since (a gate
+            # answered from the web) falls to the full read below, so the
+            # registry sees the change on this poll -- that row only.
             entry = _rail_pointer(cwd, name)
             if entry is None:
                 entry = full(name, cwd, key, stamp)
