@@ -6,8 +6,8 @@ do that is chosen in this order (user decision setup-protocol 1):
 1. ``worker``: the worker's workspace setting ``setup`` (one command list) --
    the operator's place to override what the repository says for this machine;
 2. ``file``: ``.claunch/pool.yaml`` in the checkout (the request's commit),
-   whose ``setup`` declares the steps, each for every platform or per
-   platform, and a timeout per step;
+   whose ``setup`` declares the steps -- each a command per platform with a
+   common fallback -- and a timeout per step;
 3. ``auto``: a rule of claunch's from the lockfile the checkout holds
    (``uv.lock``/``pyproject.toml`` -> uv sync, ``package-lock.json`` ->
    ``npm ci``, ``pnpm-lock.yaml`` -> ``pnpm install --frozen-lockfile``).
@@ -17,16 +17,19 @@ None of them: the lease is refused, as before.
 The file::
 
     setup:
-      steps:
-        - run: npm ci                       # every platform
-        - windows: cmake -B build -G Ninja  # a command per platform:
-          linux: cmake -B build             # windows, linux, macos
-          macos: cmake -B build -G Xcode
-        - run: cmake --build build -j
       timeout: 1800                         # seconds, per step
+      steps:
+        - common: npm ci                    # every platform
+        - windows: cmake -B build -G Ninja  # this platform's command ...
+          common: cmake -B build            # ... else the common one
+        - common: cmake --build build -j
+        - linux: ./linux-only.sh            # no common: skipped elsewhere
 
-A step's text is run by the platform's shell (``sh -c`` / ``cmd /c``); a step
-with no command for this platform is skipped and recorded as skipped.
+Every step has the same shape: any of ``windows``, ``linux``, ``macos``
+(each optional) and ``common``, the fallback for a platform the step names no
+command for. A step's text is run by the platform's shell (``sh -c`` /
+``cmd /c``); a step with neither this platform's command nor ``common`` is
+skipped and recorded as skipped.
 """
 
 from __future__ import annotations
@@ -36,8 +39,10 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 FILE = ".claunch/pool.yaml"
-#: The keys a step may carry: one for every platform, or per platform.
-STEP_KEYS = ("run", "windows", "linux", "macos")
+#: The platforms a step may name, and the fallback for the others.
+PLATFORMS = ("windows", "linux", "macos")
+COMMON = "common"
+STEP_KEYS = (*PLATFORMS, COMMON)
 SOURCES = ("worker", "file", "auto")
 
 
@@ -69,7 +74,7 @@ def shell_argv(text: str, os_name: str) -> List[str]:
 def _step_text(step: dict, os_name: str) -> Optional[str]:
     if os_name in step:
         return step[os_name]
-    return step.get("run")
+    return step.get(COMMON)
 
 
 def read_file(checkout: Path, os_name: str, default_timeout: float) -> Optional[Plan]:
@@ -107,9 +112,6 @@ def read_file(checkout: Path, os_name: str, default_timeout: float) -> Optional[
         if unknown:
             raise SetupError(f"{FILE}: setup.steps[{index}]: unknown key(s) {', '.join(unknown)} "
                              f"(one of {', '.join(STEP_KEYS)})")
-        if "run" in step and len(step) > 1:
-            raise SetupError(f"{FILE}: setup.steps[{index}]: run is for every platform; "
-                             "give it alone or use platform keys")
         if not all(isinstance(v, str) and v.strip() for v in step.values()):
             raise SetupError(f"{FILE}: setup.steps[{index}]: each command must be text")
         text = _step_text(step, os_name)

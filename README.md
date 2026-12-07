@@ -6298,8 +6298,8 @@ On the worker machine:
    it does not list. The command is the requester's own code: tick a workspace
    only if you trust every commit that may be sent to it. Before the command the
    worker prepares the checkout: the workspace's `setup` setting, else the
-   checkout's `.claunch/pool.yaml` (`setup.steps`, each `run:` for every platform
-   or `windows:`/`linux:`/`macos:`), else the lockfile (`uv sync`, `npm ci`,
+   checkout's `.claunch/pool.yaml` (`setup.steps`, each step any of `windows:`,
+   `linux:`, `macos:` and the fallback `common:`), else the lockfile (`uv sync`, `npm ci`,
    `pnpm install --frozen-lockfile`); see `docs/test-worker-pool.md` 11.3a.
 
 ### A worker takes jobs only after its baseline is ready

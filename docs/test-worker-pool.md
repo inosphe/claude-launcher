@@ -1253,17 +1253,19 @@ fetch·체크아웃 없이 반납만 한다. 반납 간격은 lease 루프의 �
 
 ```yaml
 setup:
-  steps:
-    - run: npm ci                       # 모든 플랫폼 (단독으로만)
-    - windows: cmake -B build -G Ninja  # 플랫폼별: windows, linux, macos
-      linux: cmake -B build
-      macos: cmake -B build -G Xcode
-    - run: cmake --build build -j
   timeout: 1800                         # 초, 단계마다 (기본 SETUP_TIMEOUT)
+  steps:
+    - common: npm ci                    # 모든 플랫폼
+    - windows: cmake -B build -G Ninja  # 이 플랫폼의 명령, 없으면 common
+      common: cmake -B build
+    - common: cmake --build build -j
+    - linux: ./linux-only.sh            # common이 없으면 다른 플랫폼에서 건너뜀
 ```
 
-단계의 키는 `run`·`windows`·`linux`·`macos`뿐이다. 각 명령은 그 플랫폼의 셸로
-실행한다. 이 worker 플랫폼의 명령이 없는 단계는 건너뛰고 `skipped`로 기록한다.
+모든 단계는 같은 모양이다: `windows`·`linux`·`macos`(각각 선택)와, 단계가 명령을
+적지 않은 플랫폼에 쓰는 `common`. 이 네 키 밖의 키는 거절한다. 각 명령은 그
+플랫폼의 셸로 실행한다. 이 worker 플랫폼의 명령도 `common`도 없는 단계는 건너뛰고
+`skipped`로 기록한다.
 파일이 있지만 `setup`이 없으면 3으로 넘어간다. 형식이 틀린 파일은 거절이다.
 `uv_system_certs`(5.1)는 준비 단계 전부의 환경에 적용된다.
 

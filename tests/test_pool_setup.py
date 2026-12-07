@@ -31,13 +31,13 @@ def _steps(plan):
 
 
 FILE = """setup:
-  steps:
-    - run: npm ci
-    - windows: cmake -B build -G Ninja
-      linux: cmake -B build
-      macos: cmake -B build -G Xcode
-    - linux: ./linux-only.sh
   timeout: 1800
+  steps:
+    - common: npm ci
+    - windows: cmake -B build -G Ninja
+      macos: cmake -B build -G Xcode
+      common: cmake -B build
+    - linux: ./linux-only.sh
 """
 
 
@@ -93,9 +93,9 @@ def test_a_file_without_setup_falls_through_to_the_lockfile(tmp_path):
     ("setup:\n  steps: []\n", "setup.steps: expected a non-empty list"),
     ("setup:\n  steps:\n    - bash: x\n", "unknown key(s) bash"),
     ("setup:\n  steps:\n    - posix: x\n", "unknown key(s) posix"),
-    ("setup:\n  steps:\n    - run: x\n      linux: y\n", "run is for every platform"),
-    ("setup:\n  steps:\n    - run: ''\n", "each command must be text"),
-    ("setup:\n  steps:\n    - run: x\n  timeout: 0\n", "setup.timeout: expected seconds > 0"),
+    ("setup:\n  steps:\n    - run: x\n", "unknown key(s) run"),
+    ("setup:\n  steps:\n    - common: ''\n", "each command must be text"),
+    ("setup:\n  steps:\n    - common: x\n  timeout: 0\n", "setup.timeout: expected seconds > 0"),
     ("setup: {steps: [", "cannot be read"),
 ])
 def test_a_malformed_file_is_an_error(tmp_path, text, message):

@@ -233,10 +233,9 @@ def test_a_malformed_command_is_refused(tmp_path):
 
 POOL_YAML = """setup:
   steps:
-    - run: echo one > one.txt
+    - common: echo one > one.txt
     - windows: echo win > os.txt
-      linux: echo linux > os.txt
-      macos: echo macos > os.txt
+      common: echo linux > os.txt
     - windows: echo only-windows
   timeout: 60
 """
@@ -260,13 +259,13 @@ def test_the_checkouts_pool_file_declares_the_setup_steps(tmp_path):
 
 
 def test_the_workspace_setting_wins_over_the_pool_file(tmp_path):
-    files = {**PROBE, ".claunch/pool.yaml": "setup:\n  steps:\n    - run: exit 4\n"}
+    files = {**PROBE, ".claunch/pool.yaml": "setup:\n  steps:\n    - common: exit 4\n"}
     result, _ = _run_lease(tmp_path, files, job={"command": ["{python}", "probe.py", "0"]})
     assert (result["outcome"], result["setup"]["source"]) == ("passed", "worker")
 
 
 def test_a_failing_setup_step_refuses_the_lease(tmp_path):
-    files = {**PROBE, ".claunch/pool.yaml": "setup:\n  steps:\n    - run: exit 4\n"}
+    files = {**PROBE, ".claunch/pool.yaml": "setup:\n  steps:\n    - common: exit 4\n"}
     result, _ = _run_lease(tmp_path, files, ws_of=_no_setting,
                            job={"command": ["{python}", "probe.py", "0"]})
     assert result["outcome"] == "error"
