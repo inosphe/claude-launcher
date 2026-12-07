@@ -1190,6 +1190,47 @@ def test_the_probe_says_deferred_for_a_leader_between_rounds(tmp_path):
     assert "'done'" in doc["deferred"]
 
 
+def test_the_probe_reads_each_slot_once_for_a_deferred_answer(tmp_path, monkeypatch):
+    """``slots`` answers off the scan ``holders`` took (claunch-g34h9): it
+    read every slot of every directory again, once per ancestor it was asked
+    about, and that second scan was the size of the first."""
+    from claude_launcher.cflow2 import store as cstore
+    from claude_launcher.daemon import api
+
+    lead, work, _, mgr = _between_rounds(tmp_path)
+    monkeypatch.setattr(cflow2_triggers, "PROBE_SCAN_CACHE", cflow2_triggers._ScanCache())
+    reads = []
+    real = cstore.RunStore.load_state
+    monkeypatch.setattr(cstore.RunStore, "load_state",
+                        lambda self: reads.append(self.scope) or real(self))
+    doc = api._landing_target(mgr, None, [str(lead), str(work)], str(work), "w1@main",
+                              "stacked")
+    assert "not live now" in doc["deferred"], doc
+    assert sorted(reads) == ["lead@main", "w1@main"]
+
+
+def test_a_deferred_answer_reads_the_scan_taken_for_it(tmp_path, monkeypatch):
+    """A cached scan from before the leader's run existed says "nobody";
+    ``holders`` re-reads before it believes that, and ``slots`` must read
+    the re-read scan, not the cached one -- else a leader between rounds
+    reads as a session that holds no queue (claunch-g34h9)."""
+    from claude_launcher.daemon import api
+
+    lead, work = _dirs(tmp_path)
+    _start(work, WORKER, "w1")
+    mgr = Manager(Session("lead", lead), Session("w1", work, parent="lead"))
+    monkeypatch.setattr(cflow2_triggers, "PROBE_SCAN_CACHE", cflow2_triggers._ScanCache())
+    cwds = [str(lead), str(work)]
+    first = api._landing_target(mgr, None, cwds, str(work), "w1@main", "stacked")
+    assert first["holder"] is None and not first["deferred"], first
+    # inside the TTL the leader's round stands up and ends
+    _start(lead, LEAD, "lead")
+    runtime.report("a", cwd=str(lead), scope="lead", now=T0 + 1)
+    second = api._landing_target(mgr, None, cwds, str(work), "w1@main", "stacked")
+    assert cflow2_triggers.PROBE_SCAN_CACHE.hits >= 1
+    assert "not live now" in second["deferred"], second
+
+
 def test_a_push_to_a_leader_between_rounds_is_retried_until_its_next_run(tmp_path, monkeypatch):
     lead, work, w1, mgr = _between_rounds(tmp_path)
     clock = _clock(mgr)

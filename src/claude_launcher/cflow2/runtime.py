@@ -13544,6 +13544,82 @@ def holders(name: str, session: str, cwds: List[str]) -> List[Tuple[str, str]]:
     return HolderIndex(name).holders(session, cwds)
 
 
+#: ``(parent?, driver, status)`` of each run slot a :class:`HolderIndex` read,
+#: by directory then scope, with the signature of the file it was read from
+#: (claunch-g34h9). A landing probe scans every slot of every live session's
+#: directory -- 3,080 slots in 21 directories on 2026-12-08 -- and a probe
+#: comes minutes after the last, so the short probe cache never hit and each
+#: probe parsed every run's whole state (0.59-0.63 s in-process, 1.0-2.4 s on
+#: the daemon). Only the slots whose file changed are read now. A scan of a
+#: directory replaces its entry, so a slot that is gone is dropped with it;
+#: at most :data:`SUMMARY_DIRS` directories are kept, least recently scanned
+#: dropped first.
+SUMMARY_DIRS = 256
+_SUMMARIES: Dict[str, Dict[str, Tuple[Any, Tuple[bool, str, str]]]] = {}
+_summaries_lock = threading.Lock()
+
+
+def _slot_signature(st: RunStore) -> Optional[Tuple[Any, ...]]:
+    """What changes whenever the state :meth:`RunStore.load_state` reads can:
+    the checkpoint's stat and SQLite's file change counter (header bytes
+    24-27, bumped by every write transaction, as :mod:`.checkpoint` keys its
+    own cache) -- plus the ``-wal`` file's stat for a database in WAL mode --
+    or the stat of ``state.json`` when there is no checkpoint.
+    None when neither file can be read -- the caller then reads the state."""
+    try:
+        fd = os.open(str(st.checkpoint_path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        try:
+            info = os.stat(st.state_path)
+        except OSError:
+            return None
+        return ("state", info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        header = os.read(fd, 28)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    wal = None
+    if header[18:19] == b"\x02":
+        # WAL mode (header byte 18): a commit is written to ``-wal`` and the
+        # main file -- its stat and change counter -- moves only at a WAL
+        # checkpoint. Checkpoints are created in rollback mode
+        # (:func:`.checkpoint.connect`), so this is a file switched by hand.
+        try:
+            w = os.stat(str(st.checkpoint_path) + "-wal")
+            wal = (w.st_ino, w.st_size, w.st_mtime_ns)
+        except FileNotFoundError:
+            wal = ()
+        except OSError:
+            return None
+    return ("checkpoint", info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            header[24:28], wal)
+
+
+def _slot_summary(st: RunStore, known: Optional[Tuple[Any, Tuple[bool, str, str]]] = None
+                ) -> Tuple[Optional[Tuple[bool, str, str]], Any]:
+    """``(has a parent, driver, status)`` of the run in ``st`` -- None when its
+    state cannot be read -- and the file signature it stands for (None: do
+    not keep it). ``known`` is the ``(signature, summary)`` an earlier scan
+    kept; it answers while the signature is unchanged.
+
+    The signature is taken *before* the state is read, so a write landing
+    between the two leaves a summary at least as new as its signature, and
+    the next look reads again."""
+    sig = _slot_signature(st)
+    if sig is not None and known is not None and known[0] == sig:
+        return known[1], sig
+    try:
+        state = st.load_state()
+    except StoreError:
+        return None, None
+    return (bool(state.get("parent")), driver_of(state), str(state.get("status") or "")), sig
+
+
 class HolderIndex:
     """:func:`holders` for many sessions over one reading of the slots.
 
@@ -13560,8 +13636,10 @@ class HolderIndex:
 
     def __init__(self, name: str):
         self.name = name
-        #: base directory -> [(scope, driver)] of its live top-level runs
-        self._bases: Dict[str, List[Tuple[str, str]]] = {}
+        #: base directory -> [(scope, driver, status)] of its top-level runs,
+        #: live or not: :meth:`holders` filters the live ones, and the landing
+        #: probe's ``slots`` reads the rest off the same scan (claunch-g34h9)
+        self._bases: Dict[str, List[Tuple[str, str, str]]] = {}
         #: (base, scope) -> whether its chart declares ``name``; read only for
         #: a run some caller asked about, as :func:`holders` always did
         self._declares: Dict[Tuple[str, str], bool] = {}
@@ -13580,31 +13658,42 @@ class HolderIndex:
             if base in seen:
                 continue
             seen.add(base)
-            for scope, driver in self._live(base):
-                if driver == session and self._declared(base, scope):
+            for scope, driver, status in self.runs(base):
+                if (status in LIVE_STATUSES and driver == session
+                        and self.declared(base, scope)):
                     out.append((base, scope))
         return out
 
-    def _live(self, base: str) -> List[Tuple[str, str]]:
+    def runs(self, base: str) -> List[Tuple[str, str, str]]:
+        """``(scope, driver, status)`` of every top-level run of this daemon
+        in ``base`` whose state reads, as of this instance's first look."""
         found = self._bases.get(base)
         if found is not None:
             return found
         found = []
+        with _summaries_lock:
+            prior = _SUMMARIES.get(base) or {}
+        kept: Dict[str, Tuple[Any, Tuple[bool, str, str]]] = {}
         for scope in store_mod.list_scopes(base):
             if not store_mod.is_own(scope):
                 continue  # another daemon's session of the same name
-            try:
-                state = RunStore(base, scope).load_state()
-            except StoreError:
+            summary, sig = _slot_summary(RunStore(base, scope), prior.get(scope))
+            if summary is None:
                 continue
-            if state.get("parent"):
+            if sig is not None:
+                kept[scope] = (sig, summary)
+            if summary[0]:
                 continue  # a nested delegation run holds no collections
-            if state.get("status") in LIVE_STATUSES:
-                found.append((scope, driver_of(state)))
+            found.append((scope, summary[1], summary[2]))
+        with _summaries_lock:
+            _SUMMARIES.pop(base, None)
+            _SUMMARIES[base] = kept
+            while len(_SUMMARIES) > SUMMARY_DIRS:
+                del _SUMMARIES[next(iter(_SUMMARIES))]
         self._bases[base] = found
         return found
 
-    def _declared(self, base: str, scope: str) -> bool:
+    def declared(self, base: str, scope: str) -> bool:
         key = (base, scope)
         if key not in self._declares:
             try:

@@ -11745,10 +11745,13 @@ def _landing_target(manager: Any, mesh: Any, cwds: Sequence[str], cwd: str,
     # slots (~4 s). The cache is the probe's alone -- ``push_landing`` still
     # routes off a scan taken for its own push -- and a "nobody" answer is
     # never returned from a scan the cache handed over (see _ScanCache).
-    router = Router(manager, mesh,
-                    cflow2_triggers.landing_holders(manager, cwds,
-                                                    scan_cache=cflow2_triggers.PROBE_SCAN_CACHE),
-                    slots=cflow2_triggers.landing_slots(manager, cwds))
+    #
+    # ``slots`` reads the same scan (claunch-g34h9): it re-read every slot of
+    # every directory per ancestor asked, 0.5-0.9 s a call on 11-30.
+    holders = cflow2_triggers.landing_holders(
+        manager, cwds, scan_cache=cflow2_triggers.PROBE_SCAN_CACHE)
+    router = Router(manager, mesh, holders,
+                    slots=cflow2_triggers.landing_slots(manager, cwds, holders=holders))
     # ``scope`` is the run's slot (``s7051@main``); the Router reads mesh
     # membership by session name, as ``push_landing`` passes it, so a slot
     # name would find no mesh ("this session is in no mesh").
