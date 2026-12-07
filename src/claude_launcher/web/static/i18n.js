@@ -287,6 +287,10 @@
       en: "The sampler runs only while the stall log is on (threshold above 0).",
       ko: "sampler는 stall 로그가 켜져 있을 때(임곗값이 0보다 클 때)만 실행됩니다.",
     },
+    "settings.slowRequestSettingCard.the-daemon-writes-one": {
+      en: "The daemon writes one \"slow request\" line to daemon.log for each HTTP request that took longer than this many seconds; 0 turns the log off. The line names the method, the path with the query's key names only (never a value, a header or a token), the status, the time the request started, its duration, how much of it ran in a thread pool or waited for one, and whether a shared read served it. WebSockets, streams and long-polls are not measured. Same setting as daemon.slow_request_log_s; a saved value applies to the running daemon at once.",
+      ko: "HTTP 요청 처리 시간이 이 초 수를 넘으면 데몬이 daemon.log에 \"slow request\" 줄을 한 줄 기록합니다. 0이면 이 로그를 끕니다. 줄에는 메서드, 경로(쿼리는 키 이름만 남기고 값·헤더·토큰은 기록하지 않음), 상태 코드, 요청 시작 시각, 소요 시간, 그중 스레드 풀에서 실행되거나 풀을 기다린 시간, 공유 읽기 캐시 응답 여부가 들어갑니다. WebSocket, 스트림, long-poll은 측정하지 않습니다. daemon.slow_request_log_s와 같은 설정이며, 저장한 값은 실행 중인 데몬에 바로 적용됩니다.",
+    },
     "settings.megaThreadCard.a-mega-thread-is": {
       en: "A mega thread is one input box over several (session, thread) pairs. For each message Jev is asked whether it is for that thread (mine / not_mine); a single member above the threshold takes it alone, two or more go to the user to pick. Each member costs one Jev call.",
       ko: "mega thread는 여러 (세션, 스레드) 쌍을 하나의 입력 상자로 묶은 것입니다. 메시지마다 Jev에게 그 메시지가 해당 스레드에 대한 것인지(mine / not_mine) 묻습니다. 임계값을 넘는 멤버가 하나이면 그 멤버가 메시지를 단독으로 받고, 둘 이상이면 사용자가 선택합니다. 멤버마다 Jev 호출이 한 번씩 발생합니다.",

@@ -39326,6 +39326,7 @@ function openSettings(section) {
   refreshTestOutputDir();
   refreshPlannerToken();
   refreshLoopLagSetting();
+  refreshSlowRequestSetting();
   refreshBgRenderSetting();
   refreshPeriodicStatsSetting();
   refreshHoldUntilSetting();
@@ -49846,6 +49847,7 @@ function renderWorkspaces() {
   view.appendChild(testOutputDirCard());
   view.appendChild(plannerTokenCard());
   view.appendChild(loopLagSettingCard());
+  view.appendChild(slowRequestSettingCard());
   view.appendChild(bgRenderSettingCard());
   view.appendChild(periodicStatsCard());
   view.appendChild(holdUntilCard());
@@ -53692,6 +53694,105 @@ function loopLagSettingCard() {
   return card;
 }
 
+
+/* Slow request log (claunch-lrt95.4) -- daemon.slow_request_log_s, read and
+   written with GET/PUT /api/slow-request-setting. The daemon writes one
+   "slow request" line to daemon.log for each HTTP request that took longer
+   than this many seconds (0 = off); repeats of one route fold into a summary
+   line per minute. A saved value applies to the running daemon at once. */
+let slowRequestSetting = {
+  logS: 1, defaultS: 1, running: null, windowS: 60,
+  draft: null, loaded: false, error: "", busy: false,
+};
+
+function takeSlowRequestSetting(data) {
+  Object.assign(slowRequestSetting, {
+    logS: Number(data.log_s), defaultS: Number(data.default),
+    running: data.running === null || data.running === undefined ? null : Number(data.running),
+    windowS: Number(data.summary_window_s) || 60,
+    draft: null, loaded: true, error: "",
+  });
+}
+
+async function refreshSlowRequestSetting() {
+  try {
+    const resp = await api("/api/slow-request-setting");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeSlowRequestSetting(data);
+  } catch (err) {
+    slowRequestSetting.error = String(err);
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+async function saveSlowRequestSetting(body) {
+  slowRequestSetting.busy = true;
+  renderWorkspaces();
+  try {
+    const resp = await api("/api/slow-request-setting", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeSlowRequestSetting(data);
+  } catch (err) {
+    slowRequestSetting.error = String(err);
+  }
+  slowRequestSetting.busy = false;
+  renderWorkspaces();
+}
+
+function slowRequestNowLine(running) {
+  if (running === null) return "Now: unknown.";
+  if (!(running > 0)) return "Now: slow request log off (threshold 0).";
+  return `Now: requests slower than ${running}s are logged.`;
+}
+
+function slowRequestSettingCard() {
+  const st = slowRequestSetting;
+  const card = el("section", "ws-add slow-request-settings");
+  card.appendChild(el("h3", null, "Slow request log"));
+  card.appendChild(el("p", "wf-note", tx("settings.slowRequestSettingCard.the-daemon-writes-one")));
+  if (st.error) card.appendChild(el("p", "error", st.error));
+  if (!st.loaded) {
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
+    return card;
+  }
+  const row = el("div", "ws-add-row");
+  const label = el("label", null, "Log requests slower than (seconds) ");
+  const input = document.createElement("input");
+  input.type = "number";
+  input.id = "slow-request-log-s";
+  input.min = "0";
+  input.step = "0.1";
+  input.value = st.draft !== null ? st.draft : String(st.logS);
+  input.disabled = st.busy;
+  input.addEventListener("input", () => { st.draft = input.value; });
+  label.appendChild(input);
+  row.appendChild(label);
+  const save = el("button", null, "Save");
+  save.type = "button";
+  save.disabled = st.busy;
+  save.addEventListener("click", () => {
+    const n = loopLagParse(input.value);
+    if (n === null) {
+      st.error = "The threshold must be a number of seconds >= 0.";
+      renderWorkspaces();
+      return;
+    }
+    st.error = "";
+    saveSlowRequestSetting({ log_s: n });
+  });
+  row.appendChild(save);
+  card.appendChild(row);
+  card.appendChild(el("p", "wf-note",
+    `Default: ${st.defaultS}s. Repeats of one route: one summary line per ${st.windowS}s.`));
+  card.appendChild(el("p", "wf-note", slowRequestNowLine(st.running)));
+  return card;
+}
 
 /* Browser login lifetime (claunch-vagw7) -- daemon.web_login_lifetime_days,
    read and written with GET/PUT /api/login-lifetime. The daemon reads it

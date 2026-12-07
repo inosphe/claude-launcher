@@ -37,6 +37,11 @@ T = TypeVar("T")
 
 _background: Optional[ThreadPoolExecutor] = None
 
+#: The session list's one assembly thread (claunch-0ephi.10), metered under its
+#: own name once :func:`install` ran (claunch-lrt95.4); see :func:`sessions_assemble`.
+_sessions_assemble: Optional[ThreadPoolExecutor] = None
+_sessions_assemble_lock = threading.Lock()
+
 
 def gil_state() -> dict:
     """Which interpreter build this daemon runs on and whether its GIL is on.
@@ -118,7 +123,7 @@ def install(loop: asyncio.AbstractEventLoop, cfg: dict) -> dict:
     Returns the sizes in force. Called once from ``_serve``; a second call
     replaces the background pool and leaves the old one to drain.
     """
-    global _background
+    global _background, _sessions_assemble
     n_inter = interactive_size(int(cfg.get("thread_pool_interactive") or 0))
     n_back = background_size(int(cfg.get("thread_pool_background") or 0))
     # Both pools count each job's CPU by what ran and who submitted it
@@ -128,7 +133,38 @@ def install(loop: asyncio.AbstractEventLoop, cfg: dict) -> dict:
     old, _background = _background, executor_meter.make_pool("background", n_back)
     if old is not None:
         old.shutdown(wait=False)
+    with _sessions_assemble_lock:
+        old, _sessions_assemble = (
+            _sessions_assemble, executor_meter.make_pool(SESSIONS_ASSEMBLE, 1))
+    if old is not None:
+        old.shutdown(wait=False)
     return {"interactive": n_inter, "background": n_back}
+
+
+#: The thread name prefix and meter name of :func:`sessions_assemble`.
+SESSIONS_ASSEMBLE = "sessions-assemble"
+
+
+def sessions_assemble() -> ThreadPoolExecutor:
+    """The one worker thread the session list's assembly runs on.
+
+    Not the default executor: ``GET /api/sessions`` is the daemon's hottest
+    read, and a thread of its own keeps its hops in order and out of the pool
+    every other request shares (claunch-0ephi.10). :func:`install` makes it a
+    metered pool of its own -- still one thread, still its own queue -- so its
+    seconds show in ``/api/daemon/executor`` and in a slow request's log line
+    (claunch-lrt95.4). Without :func:`install` (tests that drive a handler
+    without ``_serve``) it is a plain one-thread pool made on first use.
+    """
+    global _sessions_assemble
+    pool = _sessions_assemble
+    if pool is not None:
+        return pool
+    with _sessions_assemble_lock:
+        if _sessions_assemble is None:
+            _sessions_assemble = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix=SESSIONS_ASSEMBLE)
+        return _sessions_assemble
 
 
 def shutdown() -> None:
