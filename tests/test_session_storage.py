@@ -285,6 +285,238 @@ def test_a_walk_that_hits_its_depth_budget_says_truncated(tree, monkeypatch):
     assert [row["path"] for row in doc["entries"]] == ["top.bin"]
 
 
+# -- the walk again: listings that still hold are reused (claunch-lrt95.26) --
+#
+# The background walker measures every running session again each TTL; most
+# trees have not changed. A directory whose (inode, mtime) still match its
+# last listing has the same names in it, so the walk takes its files from the
+# listing and lstats only its subdirectories. These tests pin what that saves,
+# what it must still see, and what it can miss (a file resized in place) and
+# for how long.
+
+FIELDS = ("bytes", "files", "dirs", "entries", "truncated", "error")
+
+
+def settle(root: Path, age: float = 100.0) -> None:
+    """Date every directory under ``root`` ``age`` seconds back.
+
+    A listing is trusted only when the directory was last changed well before
+    it was listed (``RACY_NS``); a tree written a moment ago is listed again
+    on every walk. Real scratch trees are mostly old, and these tests need
+    them that way.
+    """
+    old = time.time_ns() - int(age * 1e9)
+    for current, _dirs, _files in os.walk(root):
+        os.utime(current, ns=(old, old))
+
+
+def fresh(name: str) -> dict:
+    """The answer a walk with no prior listing gives (what master's walk gave)."""
+    with storage_mod._TREES_LOCK:
+        storage_mod._TREES.pop(name, None)
+    doc = storage_mod.scan(name)
+    with storage_mod._TREES_LOCK:
+        storage_mod._TREES.pop(name, None)
+    return doc
+
+
+def sample_tree(scratch: Path) -> None:
+    write(scratch / "a.txt", 10)
+    write(scratch / "big" / "one.bin", 1000)
+    write(scratch / "big" / "nested" / "two.bin", 500)
+    write(scratch / "big" / "nested" / "deeper" / "three.bin", 30)
+    write(scratch / "small" / "three.bin", 7)
+    settle(scratch)
+
+
+def count_lstats(monkeypatch) -> list[str]:
+    seen: list[str] = []
+    real = os.lstat
+
+    def counting(path, *args, **kwargs):
+        seen.append(os.fspath(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(storage_mod.os, "lstat", counting)
+    return seen
+
+
+def test_a_second_walk_of_an_unchanged_tree_lstats_only_directories(tree, monkeypatch):
+    scratch = tree / "s1" / "scratch"
+    sample_tree(scratch)
+    first = storage_mod.scan("s1")
+    lstats = count_lstats(monkeypatch)
+
+    second = storage_mod.scan("s1")
+
+    assert {k: second[k] for k in FIELDS} == {k: first[k] for k in FIELDS}
+    touched = sorted(Path(p).relative_to(scratch).as_posix() for p in lstats if p != str(scratch))
+    assert touched == ["big", "big/nested", "big/nested/deeper", "small"], (
+        "the files of an unchanged directory were read again")
+
+
+def test_the_reused_walk_answers_what_a_fresh_walk_answers(tree):
+    scratch = tree / "s1" / "scratch"
+    sample_tree(scratch)
+    storage_mod.scan("s1")
+
+    again = storage_mod.scan("s1")
+
+    assert {k: again[k] for k in FIELDS} == {k: fresh("s1")[k] for k in FIELDS}
+
+
+@pytest.mark.parametrize("change", [
+    "add-deep-file", "remove-deep-file", "add-subdir", "rename-file", "add-root-file",
+])
+def test_a_change_inside_any_directory_is_seen_on_the_next_walk(tree, change):
+    """A change moves only the mtime of the directory it happened in -- never
+    its parents' -- so every directory carries its own signature."""
+    scratch = tree / "s1" / "scratch"
+    sample_tree(scratch)
+    before = storage_mod.scan("s1")
+    deeper = scratch / "big" / "nested" / "deeper"
+    if change == "add-deep-file":
+        write(deeper / "new.bin", 4)
+    elif change == "remove-deep-file":
+        (deeper / "three.bin").unlink()
+    elif change == "add-subdir":
+        write(deeper / "sub" / "x.bin", 9)
+    elif change == "rename-file":
+        (deeper / "three.bin").rename(scratch / "small" / "moved.bin")
+    elif change == "add-root-file":
+        write(scratch / "z.txt", 2)
+
+    after = storage_mod.scan("s1")
+
+    want = fresh("s1")
+    assert {k: after[k] for k in FIELDS} == {k: want[k] for k in FIELDS}
+    assert after != before or change == "rename-file"
+
+
+def test_a_file_resized_in_place_is_seen_once_the_listing_is_past_full_ttl(tree, monkeypatch):
+    """The one change the signature cannot see: appending to a file leaves
+    its directory's mtime alone. FULL_TTL bounds how long that stays hidden."""
+    scratch = tree / "s1" / "scratch"
+    sample_tree(scratch)
+    storage_mod.scan("s1")
+    with open(scratch / "big" / "nested" / "two.bin", "ab") as fh:
+        fh.write(b"y" * 25)   # moves the file's mtime, not its directory's
+
+    assert storage_mod.scan("s1")["bytes"] == 1547, "inside FULL_TTL the listing stands"
+    monkeypatch.setattr(storage_mod, "FULL_TTL", 0.0)
+    assert storage_mod.scan("s1")["bytes"] == 1572, "past FULL_TTL the directory is read again"
+
+
+def test_a_directory_changed_just_before_its_listing_is_listed_again(tree, monkeypatch):
+    """A change in the same mtime tick as the listing would leave the mtime
+    equal; a directory that recent is not trusted (RACY_NS)."""
+    scratch = tree / "s1" / "scratch"
+    write(scratch / "a.bin", 3)          # mtime: now -- within RACY_NS
+    storage_mod.scan("s1")
+    lstats = count_lstats(monkeypatch)
+
+    storage_mod.scan("s1")
+
+    assert str(scratch / "a.bin") in lstats
+
+
+def test_a_walk_cut_by_its_time_budget_is_finished_by_the_next_walks(tree, monkeypatch):
+    """A tree too large for one budget used to be cut at the same place every
+    walk (s29: 270k directories, truncated on every pass). The next walk
+    reuses what the last one read and goes further, until it is complete."""
+    scratch = tree / "s1" / "scratch"
+    for i in range(6):
+        write(scratch / f"d{i}" / "inner" / "f.bin", 10 + i)
+    settle(scratch)
+    want = fresh("s1")
+    assert want["truncated"] is False
+
+    # A clock that moves only when a directory is read: reusing a listing is
+    # free, reading one costs a tick, and the budget is four ticks.
+    clock = {"now": 0.0}
+    real_list = storage_mod._list
+
+    def ticking(*args, **kwargs):
+        clock["now"] += 1.0
+        return real_list(*args, **kwargs)
+
+    monkeypatch.setattr(storage_mod, "_list", ticking)
+    monkeypatch.setattr(storage_mod.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(storage_mod, "MAX_SECONDS", 3.0)
+
+    passes = []
+    for _ in range(8):
+        doc = storage_mod.scan("s1")
+        passes.append(doc["truncated"])
+        if not doc["truncated"]:
+            break
+
+    assert passes[0] is True, "the budget was meant to cut the first walk"
+    assert passes[-1] is False, f"the walk never finished: {passes}"
+    assert {k: doc[k] for k in FIELDS} == {k: want[k] for k in FIELDS}
+
+
+def test_a_cut_walk_keeps_the_listings_it_did_not_reach(tree, monkeypatch):
+    """A walk the budget cuts must not forget the directories after the cut:
+    their listings still hold, and dropping them would make the next walk
+    read them again -- the cost this cache exists to avoid."""
+    scratch = tree / "s1" / "scratch"
+    for i in range(6):
+        write(scratch / f"d{i}" / "inner" / "f.bin", 10 + i)
+    settle(scratch)
+    storage_mod.scan("s1")                       # every listing in place
+    for i in range(3):                           # three directories change
+        os.utime(scratch / f"d{i}")
+
+    clock = {"now": 0.0}
+    listed: list[str] = []
+    real_list = storage_mod._list
+
+    def ticking(path, *args, **kwargs):
+        clock["now"] += 1.0
+        listed.append(Path(path).relative_to(scratch).as_posix())
+        return real_list(path, *args, **kwargs)
+
+    monkeypatch.setattr(storage_mod, "_list", ticking)
+    monkeypatch.setattr(storage_mod.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(storage_mod, "MAX_SECONDS", 1.5)
+    assert storage_mod.scan("s1")["truncated"] is True, "the budget was meant to cut this walk"
+    listed.clear()
+    monkeypatch.setattr(storage_mod, "MAX_SECONDS", 100.0)
+
+    assert storage_mod.scan("s1")["truncated"] is False
+    assert not {"d3", "d4", "d5"} & set(listed), (
+        f"listings past the cut were dropped and read again: {listed}")
+
+
+def test_listings_of_a_session_not_walked_for_tree_idle_are_dropped(tree, monkeypatch):
+    write(tree / "s1" / "scratch" / "a.bin", 1)
+    write(tree / "s2" / "scratch" / "b.bin", 1)
+    storage_mod.scan("s1")
+    assert "s1" in storage_mod._TREES
+    monkeypatch.setattr(storage_mod, "TREE_IDLE", 0.0)
+    time.sleep(0.01)
+
+    storage_mod.scan("s2")
+
+    assert "s1" not in storage_mod._TREES, "an exited session's listings were kept"
+    assert "s2" in storage_mod._TREES
+
+
+def test_the_reused_walk_still_does_not_follow_links(tree, tmp_path):
+    outside = tmp_path / "elsewhere"
+    write(outside / "huge.bin", 5000)
+    scratch = tree / "s1" / "scratch"
+    write(scratch / "inside" / "x.bin", 3)
+    _symlink(outside, scratch / "inside" / "linked-dir")
+    settle(scratch)
+    storage_mod.scan("s1")
+
+    doc = storage_mod.scan("s1")
+
+    assert (doc["bytes"], doc["files"], doc["dirs"]) == (3, 1, 1)
+
+
 # -- the rail's short form --------------------------------------------------
 
 def test_storage_size_renders_1024_units():
