@@ -2707,3 +2707,7 @@ def test_a_failed_only_sweep_result_leaves_now_passing_as_it_was(tmp_path, repo,
     ready = rig.sched.baselines.ready("claunch", "linux-wsl-py3.12")
     assert list(ready["now_passing"]) == [known] and ready["now_passing"][known]["worker"] == "w0"
     assert "failed testcases only: now_passing not updated" in caplog.text
+    # A person reading GET /api/pool/baselines sees that the list stands still.
+    stalled = pool_baseline.view(rig.sched.baselines.get("claunch", "linux-wsl-py3.12"))[
+        "now_passing_stalled"]
+    assert stalled is not None and stalled["at"] and "worker" in stalled

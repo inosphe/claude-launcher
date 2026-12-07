@@ -6606,7 +6606,7 @@ def test_a_worker_run_files_a_receipt_that_names_the_worker(repo, tmp_path, monk
     assert receipt["remote"] == {
         "machine": "pool:win-1", "platform": "Windows", "worker": "win-1",
         "worker_id": "w-1", "job_id": "g-7.1", "python": "3.12", "tree": tree,
-        "duration": 3.0, "output_truncated": None}
+        "duration": 3.0, "output_truncated": None, "junit_mode": None}
     assert receipt["window"]["source"] == "borrowed"
     assert receipt["known_failures"] == {
         "excluded": 2, "nodeids": _POOL_KNOWN, "key": "claunch/windows",

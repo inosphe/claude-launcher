@@ -1493,6 +1493,8 @@ class PoolScheduler:
                 # even reduced): nothing here says which known failures now pass.
                 log.info("pool scheduler: %s/%s result of job %s carries failed testcases "
                          "only: now_passing not updated", workspace, key, job.get("job_id"))
+                self.baselines.note_partial_report(workspace, key, commit=job.get("commit"),
+                                                   worker=body.get("worker"))
             elif parsed is not None:
                 self.baselines.mark_passing(workspace, key, parsed["passed"],
                                             commit=job.get("commit"),

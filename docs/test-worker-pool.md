@@ -1189,7 +1189,8 @@ over 4194304 bytes unrecorded)」다. 같은 4 MiB 초과 junit이 전체 실행
 `time`을 싣기 전 3.38 MiB에서 약 0.34 MiB 늘었다).
 최소본은 testcase마다 약 173바이트라 testcase가 약 24,200건을 넘으면 최소본도 한도에 닿고,
 그때부터 worker는 `failed-only`로 보낸다 — baseline 판정은 그대로 서지만 sweep·shard 결과로
-`now_passing`이 갱신되지 않고 데몬 로그에 그 사실이 남는다. 한도(`test_exec.JUNIT_MAX`)를 올릴지는
+`now_passing`이 갱신되지 않고, 그 사실이 데몬 로그와 `GET /api/pool/baselines`의 `now_passing_stalled`
+(마지막으로 그런 결과가 온 commit·시각·worker)에 남는다. 한도(`test_exec.JUNIT_MAX`)를 올릴지는
 이 수치와 결과 본문 상한(8 MiB, 4.4)을 보고 정한다.
 
 **기준이 ready가 되기 전.** 그 플랫폼의 worker는 그 workspace의 일반 job을 받지
