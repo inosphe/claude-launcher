@@ -4331,6 +4331,10 @@ def run_and_record(
     junit = Path(basetemp, JUNIT_REPORT) if basetemp else None
     cut = killed = False
     begun = time.monotonic()
+    # A worker that sent only the failed testcases (``junit_mode`` failed-only,
+    # claunch-i5bqz.44): the report is no basis for the times or the skips, and
+    # "not known" is not "none" (claunch-va4j5).
+    partial_junit = bool(remote) and remote.get("junit_mode") == "failed-only"
     if remote is not None:
         junit = remote_junit
         code = test_window.RemoteResult(remote).exit_code
@@ -4445,7 +4449,7 @@ def run_and_record(
     finished = datetime.now(timezone.utc)
     output = "".join(lines)
     slow = None
-    if not human:
+    if not human and not partial_junit:
         try:
             slow = slow_new_tests(
                 repo, junit, base,
@@ -4518,7 +4522,7 @@ def run_and_record(
         "included": sorted(set(included)),
         "known_failures": known_failures,
         # Which tests did not run, and why; ``counts`` only says how many.
-        "skips": sweep.parse_skips(junit) if junit else None,
+        "skips": None if partial_junit else (sweep.parse_skips(junit) if junit else None),
         # What the file name does not say; see ``reuse_mismatch``.
         REUSE_FIELD: reuse,
         # The run mode when it is not partial; part of the key (selection_key).
@@ -4550,7 +4554,8 @@ def run_and_record(
         # Each module's junit time in this run, ``{path: seconds}``. Measured
         # under whatever else the machine ran, and summed per test across
         # workers, so it is not wall time. None when there is no report.
-        "module_seconds": sweep.parse_module_seconds(junit) if junit else None,
+        "module_seconds": (None if partial_junit
+                           else sweep.parse_module_seconds(junit) if junit else None),
         # Tests this change added or edited that took longer than the
         # per-test threshold (claunch-dy7ze). Display only; None is unknown
         # (no report, no merge base, or a person ended the run).
@@ -4569,6 +4574,7 @@ def run_and_record(
             "python": remote.get("python"), "tree": remote.get("tree"),
             "duration": remote.get("duration"),
             "output_truncated": remote.get("output_truncated"),
+            "junit_mode": remote.get("junit_mode"),
         }
         known = sweep.known_failures_of(window)
         if known is not None:

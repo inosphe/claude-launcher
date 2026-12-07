@@ -8,7 +8,9 @@ with "no junit report that parses".
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import sys
+from pathlib import Path
 from xml.sax.saxutils import quoteattr
 
 import pytest
@@ -170,3 +172,62 @@ def test_a_lease_over_the_limit_sends_the_rewritten_report_and_logs_it(tmp_path,
     # The lease's log says it, with the size.
     logged = " ".join(str(b) for p, b in posted if "/result" not in p)
     assert "sent as" in logged and f"{result['junit_bytes']} bytes, over the 600 limit" in logged
+
+
+def _tool(name):
+    path = Path(__file__).resolve().parents[1] / "tools" / f"{name}.py"
+    sys.path.insert(0, str(path.parent))
+    try:
+        spec = importlib.util.spec_from_file_location(f"{name}_under_test", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(path.parent))
+    return module
+
+
+def _consumer_report(tmp_path):
+    """A report as pytest writes it: timed cases, a skip with its reason, an
+    xfail (written as skipped), a module skipped at collection."""
+    cases = [
+        '<testcase classname="tests.test_mix" file="tests/test_mix.py" name="test_ok" time="0.04"/>',
+        '<testcase classname="tests.test_mix" file="tests/test_mix.py" name="test_net" time="0.00">'
+        '<skipped type="pytest.skip" message="needs the network">/x.py:3: needs the network</skipped></testcase>',
+        '<testcase classname="tests.test_mix" file="tests/test_mix.py" name="test_xf" time="0.01">'
+        '<skipped type="pytest.xfail" message="known"/></testcase>',
+        '<testcase classname="" file="tests/test_gone.py" name="tests/test_gone.py" time="0.0">'
+        '<skipped type="pytest.skip" message="collection skipped">'
+        "('/x/tests/test_gone.py', 1, 'Skipped: no driver')</skipped></testcase>",
+        '<testcase classname="tests.test_mix" file="tests/test_mix.py" name="test_bad" time="0.30">'
+        '<failure message="x">tb</failure></testcase>',
+    ] + [_case("tests/test_a.py", ["test_plain"], "pass", i) for i in range(30)]
+    path = tmp_path / "consumer.xml"
+    path.write_text('<testsuites><testsuite name="pytest">' + "".join(cases)
+                    + "</testsuite></testsuites>", encoding="utf-8")
+    return path
+
+
+def test_the_requester_reads_the_same_times_and_skips_from_a_rewritten_report(tmp_path):
+    sweep, changed = _tool("sweep"), _tool("changed_tests")
+    path = _consumer_report(tmp_path)
+    got = wl.shrink_junit(path, path.stat().st_size - 1)
+    assert got["mode"] == "minimal"
+    kept = tmp_path / "kept.xml"
+    kept.write_text(got["text"], encoding="utf-8")
+    assert sweep.parse_module_seconds(kept) == sweep.parse_module_seconds(path)
+    assert sweep.parse_module_seconds(kept)["tests/test_mix.py"] == pytest.approx(0.35)
+    skips = sweep.parse_skips(kept)
+    assert skips == sweep.parse_skips(path)
+    assert [s["reason"] for s in skips] == ["no driver", "needs the network"]  # xfail is not a skip
+    import xml.etree.ElementTree as ET
+    assert (changed.junit_cases(ET.fromstring(got["text"]))
+            == changed.junit_cases(ET.fromstring(path.read_text(encoding="utf-8"))))
+
+
+def test_the_requester_is_told_which_form_of_the_report_it_got():
+    from claude_launcher.daemon.pool_scheduler import PoolScheduler
+    body = {"outcome": "failed", "exit_code": 1, "worker": "w", "junit_mode": "failed-only",
+            "junit": "<testsuite/>", "counts": {}}
+    job = {"job_id": "j", "kind": "pytest"}
+    assert PoolScheduler.remote_result(job, body)["junit_mode"] == "failed-only"
+    assert PoolScheduler.remote_result(job, {**body, "junit_mode": None})["junit_mode"] is None

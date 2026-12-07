@@ -905,6 +905,7 @@ class PoolScheduler:
             "output": output[-OUTPUT_TAIL:],
             "output_truncated": len(output) >= OUTPUT_TAIL,
             "junit": body.get("junit"),
+            "junit_mode": body.get("junit_mode"),
             "window_result": window_result,
             "machine": f"pool:{worker}",
             "platform": worker_pool.platform_key(platform),

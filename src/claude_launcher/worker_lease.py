@@ -53,7 +53,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from xml.sax.saxutils import quoteattr
+from xml.sax.saxutils import escape, quoteattr
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional
 
 from . import (config, log_redact, pool_setup, pytest_basetemp, test_exec, test_window,
@@ -180,11 +180,23 @@ def junit_counts(text: Optional[str]) -> Optional[Dict[str, int]]:
 JUNIT_MODES = ("full", "minimal", "failed-only", "dropped", "none")
 
 
-def _case_xml(classname: str, file: str, name: str, verdict: str) -> str:
+def _case_xml(classname: str, file: str, name: str, verdict: str, time: str = "") -> str:
     attrs = f"classname={quoteattr(classname)} name={quoteattr(name)}"
     if file:
         attrs += f" file={quoteattr(file)}"
+    if time:
+        attrs += f" time={quoteattr(time)}"
     return f"<testcase {attrs}>{verdict}</testcase>"
+
+
+def _skipped_xml(mark: ET.Element) -> str:
+    """A ``<skipped>`` with what ``sweep.parse_skips`` reads: ``type`` (an
+    ``xfail`` is told from a skip by it), ``message``, and for a module skipped
+    at collection the text that holds the reason."""
+    attrs = "".join(f" {k}={quoteattr(mark.get(k) or '')}" for k in ("type", "message")
+                    if mark.get(k) is not None)
+    text = mark.text if mark.get("message") == "collection skipped" else None
+    return f"<skipped{attrs}>{escape(text.strip())}</skipped>" if text else f"<skipped{attrs}/>"
 
 
 def shrink_junit(path: Path, limit: int) -> Dict[str, Any]:
@@ -221,8 +233,11 @@ def shrink_junit(path: Path, limit: int) -> Dict[str, Any]:
             kinds = {child.tag for child in elem}
             kind = ("error" if "error" in kinds else "failed" if "failure" in kinds
                     else "skipped" if "skipped" in kinds else "passed")
+            mark = elem.find("skipped") if kind == "skipped" else None
             xml = _case_xml(elem.get("classname") or "", elem.get("file") or "",
-                            elem.get("name") or "", verdict_tag[kind])
+                            elem.get("name") or "",
+                            _skipped_xml(mark) if mark is not None else verdict_tag[kind],
+                            elem.get("time") or "")
             counts["errors" if kind == "error" else kind] += 1
             (bad if kind in ("failed", "error") else rest).append(xml)
             elem.clear()
