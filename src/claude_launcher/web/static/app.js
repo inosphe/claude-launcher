@@ -39309,6 +39309,7 @@ function openSettings(section) {
   refreshPeriodicStatsSetting();
   refreshHeapCensusSetting();
   refreshHoldUntilSetting();
+  refreshWindowSetupSetting();
   refreshLoginLifetime();
   refreshSweepBatchSetting();
   refreshPoolSetting();
@@ -49869,6 +49870,7 @@ function renderWorkspaces() {
   view.appendChild(periodicStatsCard());
   view.appendChild(heapCensusCard());
   view.appendChild(holdUntilCard());
+  view.appendChild(windowSetupCard());
   view.appendChild(loginLifetimeCard());
   view.appendChild(sweepBatchSettingCard());
   view.appendChild(poolSettingCard());
@@ -53549,6 +53551,84 @@ function heapCensusCard() {
   if (st.isDefault) card.appendChild(el("p", "wf-note", "Default: on."));
   if (st.running === false) card.appendChild(el("p", "wf-note", "Now: off."));
   if (st.last) card.appendChild(el("p", "wf-note", "Last pass: " + st.last));
+  return card;
+}
+
+/* Tree setup before a test run (claunch-fdb2r) -- daemon.window_setup, read
+   and written with GET/PUT /api/window-setup-setting. On, a session's own
+   test run (claunch window run, tools/changed_tests.py) compares its work
+   tree with the stamp the last setup left in the tree's git directory and,
+   when they differ, runs the tree's .claunch/pool.yaml setup (else the
+   lockfile rule) before it asks for the window. Every run reads the setting,
+   so a change applies to the next run. */
+let windowSetupSetting = { enabled: false, defaultEnabled: false, loaded: false, error: "", busy: false };
+
+function takeWindowSetupSetting(data) {
+  Object.assign(windowSetupSetting, {
+    enabled: !!data.enabled, defaultEnabled: !!data.default, loaded: true, error: "",
+  });
+}
+
+async function refreshWindowSetupSetting() {
+  try {
+    const resp = await api("/api/window-setup-setting");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeWindowSetupSetting(data);
+  } catch (err) {
+    windowSetupSetting.error = String(err);
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+async function saveWindowSetupSetting(enabled) {
+  windowSetupSetting.busy = true;
+  renderWorkspaces();
+  try {
+    const resp = await api("/api/window-setup-setting", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeWindowSetupSetting(data);
+  } catch (err) {
+    windowSetupSetting.error = String(err);
+  }
+  windowSetupSetting.busy = false;
+  renderWorkspaces();
+}
+
+function windowSetupCard() {
+  const st = windowSetupSetting;
+  const card = el("section", "ws-add window-setup-settings");
+  card.appendChild(el("h3", null, "Prepare the tree before a test run"));
+  card.appendChild(el("p", "wf-note",
+    "Before a session's own test run (claunch window run, tools/changed_tests.py) asks for " +
+    "the window, it compares the work tree with its last setup: the files .claunch/pool.yaml " +
+    "and the lockfiles, and whether .venv / node_modules are still there. When they differ " +
+    "it runs the tree's setup (.claunch/pool.yaml, else uv sync / npm ci / pnpm install) and " +
+    "records it in the tree's git directory. A failed setup stops the run before the window. " +
+    "A run with --no-setup, and the checkout the running daemon was started from, are not " +
+    "prepared. The next run follows a change. Same as daemon.window_setup."));
+  if (st.error) card.appendChild(el("p", "error", st.error));
+  if (!st.loaded) {
+    card.appendChild(el("p", "wf-note", "Reading…"));
+    return card;
+  }
+  const row = el("div", "ws-add-row");
+  const label = el("label", null, "Prepare before each run ");
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.id = "window-setup-enabled";
+  input.checked = st.enabled;
+  input.disabled = st.busy;
+  input.addEventListener("change", () => saveWindowSetupSetting(input.checked));
+  label.appendChild(input);
+  row.appendChild(label);
+  card.appendChild(row);
+  card.appendChild(el("p", "wf-note", `Default: ${st.defaultEnabled ? "on" : "off"}.`));
   return card;
 }
 

@@ -5265,6 +5265,12 @@ def main(argv: Optional[list] = None) -> int:
         action="store_true",
         help=argparse.SUPPRESS,
     )
+    ap.add_argument(
+        "--no-setup",
+        action="store_true",
+        help="do not check or prepare the tree before the run (daemon.window_setup, "
+        "claunch-fdb2r)",
+    )
     # What runs once the measurement has ended, in the process that measured
     # (claunch-az237.8.4): the one that ran the tests, so a deferred run's
     # runner, which outlives the root that exited 75. preview_land.py gives it
@@ -5832,6 +5838,19 @@ def main(argv: Optional[list] = None) -> int:
     # --basetemp names its own parent, so only the default root is made here.
     if args.basetemp is None:
         pytest_basetemp.ensure(basetemp_root())
+
+    # The tree's environment first (claunch-fdb2r, daemon.window_setup): a
+    # fresh worktree's empty .venv is filled here instead of being refused just
+    # below. Through the installed claunch: this process may be running in
+    # that empty .venv, without the yaml the setting and pool.yaml need.
+    from claude_launcher import tree_setup
+
+    try:
+        tree_setup.ensure_external(repo, no_setup=args.no_setup)
+    except tree_setup.SetupFailed as exc:
+        print(f"the tree could not be prepared, so nothing ran (--no-setup runs the "
+              f"tree as it is): {exc}", file=sys.stderr)
+        return CANNOT_TELL
 
     # Before the window, not after: a refusal here starts no run, so it must
     # not hold a slot other sessions are queueing for.

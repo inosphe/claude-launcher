@@ -1786,6 +1786,8 @@ def build_app(
     r.add_put("/api/heap-census-setting", h_heap_census_setting_set)
     r.add_get("/api/hold-until-setting", h_hold_until_setting_get)
     r.add_put("/api/hold-until-setting", h_hold_until_setting_set)
+    r.add_get("/api/window-setup-setting", h_window_setup_setting_get)
+    r.add_put("/api/window-setup-setting", h_window_setup_setting_set)
     r.add_get("/api/loop-lag-setting", h_loop_lag_setting_get)
     r.add_put("/api/loop-lag-setting", h_loop_lag_setting_set)
     r.add_get("/api/slow-request-setting", h_slow_request_setting_get)
@@ -3487,6 +3489,44 @@ async def h_hold_until_setting_set(request: web.Request) -> web.Response:
     try:
         store.update(_mutate)
         return json_response(_hold_until_setting_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+def _window_setup_setting_state() -> dict:
+    """``daemon.window_setup`` as saved, with its default (claunch-fdb2r)."""
+    return {
+        "enabled": bool(store.daemon_config().get("window_setup")),
+        "default": bool(store.DAEMON_DEFAULTS["window_setup"]),
+    }
+
+
+async def h_window_setup_setting_get(request: web.Request) -> web.Response:
+    """Whether a session's test run prepares its tree first."""
+    try:
+        return json_response(_window_setup_setting_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_window_setup_setting_set(request: web.Request) -> web.Response:
+    """Set ``enabled`` (boolean). Each run reads the setting, so the next run
+    follows it; nothing restarts."""
+    body = await _json_body(request)
+    if not isinstance(body.get("enabled"), bool):
+        return json_error(400, "give 'enabled' (boolean)")
+    value = body["enabled"]
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get("daemon")
+        if not isinstance(block, dict):
+            block = {}
+            doc["daemon"] = block
+        block["window_setup"] = value
+
+    try:
+        store.update(_mutate)
+        return json_response(_window_setup_setting_state())
     except store.StoreError as exc:
         return json_error(500, str(exc))
 
