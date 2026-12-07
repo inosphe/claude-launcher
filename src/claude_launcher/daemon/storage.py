@@ -25,6 +25,15 @@ question than the cleanup's fingerprint -- bytes, files, dirs, and the total
 per top-level entry -- under a time and depth budget (:data:`MAX_SECONDS`,
 :data:`MAX_DEPTH`) that sets ``truncated`` rather than presenting a partial
 walk as a total.
+
+Most trees have not changed since their last walk, and the walker revisits
+every running session each :data:`TTL`. So each walk keeps its listing of
+every directory (:class:`_Dir`) for the next one: a directory whose
+``(inode, mtime)`` still match is not read again, and only its subdirectories
+are ``lstat``-ed to check their own signatures. On the trees these sessions
+hold, that is 2.6 s -> 0.27 s for 435k files in 47k directories
+(claunch-lrt95.26). The one change the signature cannot see -- a file resized
+in place -- is bounded by :data:`FULL_TTL`.
 """
 from __future__ import annotations
 
@@ -34,6 +43,7 @@ import logging
 import os
 from pathlib import Path
 import stat
+import threading
 import time
 
 from . import paths
@@ -52,6 +62,30 @@ MAX_SECONDS = 8.0
 #: worktrees that live under a scratch, shallow enough that a pathological
 #: tree cannot keep a thread busy.
 MAX_DEPTH = 24
+
+#: How long a directory's listing is reused before the directory is read again.
+#: A listing is reused while the directory's ``(inode, mtime)`` are unchanged,
+#: which catches every name created, deleted or renamed in it. A file that
+#: changes size in place does not move its directory's mtime, so its bytes can
+#: be this many seconds stale -- the bound on what the reuse can miss.
+FULL_TTL = 600.0
+
+#: A directory changed within this many nanoseconds before it was listed is
+#: listed again next time: a change landing in the same mtime tick as the
+#: listing would leave the mtime equal and be missed (git's "racy" index
+#: entries, for the same reason). Two seconds covers the coarsest common
+#: timestamp resolution.
+RACY_NS = 2_000_000_000
+
+#: Per session: (root listing, when it was last walked, root path). The next
+#: walk of that session reuses the listings that still hold.
+_TREES: dict[str, tuple] = {}
+_TREES_LOCK = threading.Lock()
+
+#: A session whose tree has not been walked for this long drops its listings:
+#: the background walker revisits a running session every :data:`TTL`, and a
+#: session that has exited is never walked again.
+TREE_IDLE = 600.0
 
 
 def _is_link(st) -> bool:
@@ -104,65 +138,207 @@ def scan(name: str) -> dict:
         doc["error"] = "scratch path is not a directory"
         return doc
 
-    deadline = time.monotonic() + MAX_SECONDS
     base = os.fspath(root)
     totals: dict[str, dict] = {}
     errors: list[str] = []
-
-    def on_error(exc: OSError) -> None:
-        # A subdirectory the walk cannot enter still has to be visible: the
-        # caller's number is a lower bound from here on.
-        errors.append(f"{type(exc).__name__}: {exc}")
-
-    for current, dirnames, filenames in os.walk(base, followlinks=False, onerror=on_error):
-        if time.monotonic() > deadline:
-            doc["truncated"] = True
-            break
-        depth = 0 if current == base else current[len(base) + 1:].count(os.sep) + 1
-        if depth >= MAX_DEPTH:
-            dirnames[:] = []
-            doc["truncated"] = True
-        # Sorted so two walks of the same tree answer in the same order; the
-        # entry list is sorted by size below anyway, but the walk's own order
-        # decides which entries the time budget reaches.
-        dirnames.sort()
-        prefix = "" if current == base else current[len(base) + 1:] + os.sep
-        top = prefix.split(os.sep)[0] if prefix else ""
-        for name_ in sorted(dirnames + filenames):
-            item = os.path.join(current, name_)
-            try:
-                item_st = os.lstat(item)
-            except OSError as exc:
-                errors.append(f"{type(exc).__name__}: {exc}")
-                if name_ in dirnames:
-                    dirnames.remove(name_)
-                doc["truncated"] = True
-                continue
-            if _is_link(item_st):
-                # Not followed and not descended into; os.walk enters a
-                # Windows junction unless it is pruned here.
-                if name_ in dirnames:
-                    dirnames.remove(name_)
-                continue
-            if stat.S_ISDIR(item_st.st_mode):
-                doc["dirs"] += 1
-            elif stat.S_ISREG(item_st.st_mode):
-                doc["files"] += 1
-                doc["bytes"] += item_st.st_size
-                key = top or name_
-                row = totals.get(key)
-                if row is None:
-                    row = totals[key] = {"path": key, "bytes": 0, "files": 0}
-                row["bytes"] += item_st.st_size
-                row["files"] += 1
-            # Special files contribute nothing but are not an error here: a
-            # socket in a scratch tree has no size to report.
+    with _TREES_LOCK:
+        held = _TREES.get(name)
+    prior = held[0] if held is not None and held[2] == base else None
+    tree = _walk(base, st, prior, doc, totals, errors)
+    now = time.monotonic()
+    with _TREES_LOCK:
+        if tree is not None:
+            _TREES[name] = (tree, now, base)
+        for other in [k for k, v in _TREES.items() if now - v[1] > TREE_IDLE]:
+            del _TREES[other]
 
     doc["entries"] = sorted(totals.values(), key=lambda r: (-r["bytes"], r["path"]))
     if errors:
         doc["error"] = errors[0]
         doc["truncated"] = True
     return doc
+
+
+def _walk(base: str, root_st, prior: "_Dir | None", doc: dict,
+          totals: dict[str, dict], errors: list[str]) -> "_Dir | None":
+    """Walk the tree under ``base`` into ``doc``/``totals``; return its listings.
+
+    A directory whose listing in ``prior`` still holds (:meth:`_Dir.holds`)
+    is not read: its file counts are taken from the listing and only its
+    subdirectories are ``lstat``-ed, to check their own signatures. Every
+    directory is still visited -- a change deep in the tree moves only the
+    mtime of the directory it happened in, never its parents', so no
+    directory can vouch for what is below it.
+
+    The walk is depth-first in name order, the order ``os.walk`` took, so the
+    time budget reaches the same directories it used to. When the budget runs
+    out, the listings of directories the walk did not reach are carried over
+    unchanged: the next walk reuses what this one read and goes further, so a
+    tree too large for one budget is finished over a few walks instead of
+    being cut at the same place every time.
+    """
+    deadline = time.monotonic() + MAX_SECONDS
+    now = time.time_ns()
+    root: _Dir | None = None
+    # (path, top-level entry, depth, lstat, prior listing, parent, index in parent)
+    stack: list[tuple] = [(base, "", 0, root_st, prior, None, 0)]
+    while stack:
+        path, top, depth, st, old, parent, idx = stack.pop()
+        if time.monotonic() > deadline:
+            doc["truncated"] = True
+            for *_, kept, owner, at in [(path, top, depth, st, old, parent, idx), *stack]:
+                if owner is not None:
+                    owner.children[at] = kept
+            break
+        stats = old.holds(path, st, now) if old is not None else None
+        if stats is not None:
+            node = old.again()
+            olds = old.children
+        else:
+            listed = _list(path, st, depth == 0, errors)
+            if listed is None:
+                continue
+            node, stats = listed
+            by_name = dict(zip(old.names, old.children)) if old is not None else {}
+            olds = [by_name.get(n) for n in node.names]
+        if parent is None:
+            root = node
+        else:
+            parent.children[idx] = node
+
+        doc["files"] += node.files
+        doc["bytes"] += node.bytes
+        if depth == 0:
+            for name_, size in node.rows:
+                totals[name_] = {"path": name_, "bytes": size, "files": 1}
+        elif node.files:
+            row = totals.get(top)
+            if row is None:
+                row = totals[top] = {"path": top, "bytes": 0, "files": 0}
+            row["bytes"] += node.bytes
+            row["files"] += node.files
+
+        if depth >= MAX_DEPTH:
+            # Same cut os.walk made: the directory's files count, its
+            # subdirectories are neither counted nor entered.
+            doc["truncated"] = True
+            continue
+        doc["dirs"] += len(node.names)
+        for i in range(len(node.names) - 1, -1, -1):
+            child = node.names[i]
+            stack.append((os.path.join(path, child), top or child, depth + 1,
+                          stats[i], olds[i], node, i))
+    return root
+
+
+class _Dir:
+    """One directory as a walk listed it, kept for the next walk.
+
+    ``ino``/``mtime`` are the directory's own ``lstat`` when it was listed.
+    Creating, deleting or renaming anything directly inside a directory moves
+    its mtime, so a directory whose ``(ino, mtime)`` still match has the same
+    names in it and its listing can be reused without reading it or
+    ``lstat``-ing its files. What the signature cannot see is a file that
+    grows or shrinks in place (an appended log leaves its directory's mtime
+    alone): :data:`FULL_TTL` bounds how long a listing is reused before the
+    directory is read again, and so how stale such a file's bytes can be.
+
+    ``files``/``bytes`` count the regular files directly inside. ``rows`` is
+    their ``(name, size)`` pairs, kept only for the root, where each file is
+    its own top-level entry. ``names`` are the real subdirectories in name
+    order (links are not followed, so they are not here) and ``children`` the
+    listing of each, ``None`` where no walk has reached it.
+    """
+
+    __slots__ = ("ino", "mtime", "listed", "trusted", "files", "bytes", "rows",
+                 "names", "children")
+
+    def __init__(self, ino, mtime, listed, trusted, files, nbytes, rows, names):
+        self.ino = ino
+        self.mtime = mtime
+        self.listed = listed
+        self.trusted = trusted
+        self.files = files
+        self.bytes = nbytes
+        self.rows = rows
+        self.names = names
+        self.children: list[_Dir | None] = [None] * len(names)
+
+    def holds(self, path: str, st, now: int) -> list | None:
+        """The ``lstat`` of each subdirectory if this listing may be reused.
+
+        ``None`` means read the directory again: its signature moved, the
+        listing is past :data:`FULL_TTL`, it was taken too close to the
+        directory's last change to be trusted, or a subdirectory is no longer
+        the directory it was (which its parent's mtime would normally have
+        shown; a listing that cannot be checked is not reused).
+        """
+        if (not self.trusted or st.st_ino != self.ino or st.st_mtime_ns != self.mtime
+                or now - self.listed > FULL_TTL * 1e9):
+            return None
+        stats = []
+        for name_ in self.names:
+            try:
+                child = os.lstat(os.path.join(path, name_))
+            except OSError:
+                return None
+            if _is_link(child) or not stat.S_ISDIR(child.st_mode):
+                return None
+            stats.append(child)
+        return stats
+
+    def again(self) -> "_Dir":
+        """The same listing for a new walk, with its children still to visit."""
+        return _Dir(self.ino, self.mtime, self.listed, self.trusted,
+                    self.files, self.bytes, self.rows, self.names)
+
+
+def _list(path: str, st, root: bool, errors: list[str]):
+    """Read one directory: ``lstat`` every name in it.
+
+    Returns ``(listing, subdirectory lstats)``, or ``None`` when the directory
+    cannot be read at all (the error is in ``errors``). A name that cannot be
+    ``lstat``-ed is recorded in ``errors`` and leaves the listing untrusted,
+    so the next walk reads the directory again.
+    """
+    listed = time.time_ns()
+    try:
+        names = sorted(os.listdir(path))
+    except OSError as exc:
+        # A subdirectory the walk cannot enter still has to be visible: the
+        # caller's number is a lower bound from here on.
+        errors.append(f"{type(exc).__name__}: {exc}")
+        return None
+    trusted = st.st_mtime_ns < listed - RACY_NS
+    files = 0
+    nbytes = 0
+    rows: list | None = [] if root else None
+    subdirs: list[str] = []
+    stats: list = []
+    for name_ in names:
+        try:
+            item_st = os.lstat(os.path.join(path, name_))
+        except OSError as exc:
+            errors.append(f"{type(exc).__name__}: {exc}")
+            trusted = False
+            continue
+        if _is_link(item_st):
+            # Not followed and not descended into; a Windows junction is a
+            # directory to os.walk unless it is pruned here.
+            continue
+        if stat.S_ISDIR(item_st.st_mode):
+            subdirs.append(name_)
+            stats.append(item_st)
+        elif stat.S_ISREG(item_st.st_mode):
+            files += 1
+            nbytes += item_st.st_size
+            if rows is not None:
+                rows.append((name_, item_st.st_size))
+        # Special files contribute nothing but are not an error here: a
+        # socket in a scratch tree has no size to report.
+    listing = _Dir(st.st_ino, st.st_mtime_ns, listed, trusted, files, nbytes,
+                   tuple(rows) if rows is not None else None, tuple(subdirs))
+    return listing, stats
 
 
 class Storage:
@@ -202,6 +378,8 @@ class Storage:
         """Forget every measurement. Tests and nothing else."""
         self._rows.clear()
         self._at.clear()
+        with _TREES_LOCK:
+            _TREES.clear()
         self._locks.clear()
         self._queue.clear()
 
