@@ -886,8 +886,9 @@ change:  pending -> applied | rejected | superseded
   - 프로그램은 옵션 뒤 첫 낱말이다(`--extra`처럼 값을 갖는 uv 옵션의 값은 건너뛴다). 그 뒤의
     `pytest` 낱말은 인자이므로 `uv run --extra test python tools/run.py pytest`는
     pytest 실행이 아니고 명령 job이다.
-  - pytest로 분류된 요청의 pytest 옵션은 pytest 작업과 같은 검사(`vet_borrow`)를 받는다.
-    `-p`, `--rootdir` 같은 옵션은 거절되어 원격 error가 되고 `window run`은 로컬에서 다시 실행한다.
+  - pytest로 분류됐어도 worker가 거절할 인자(`-p`, `-c`, `-o`, `--rootdir`처럼 설정·플러그인을
+    바꾸는 옵션, 체크아웃 밖 경로, 이식할 수 없는 인자; `test_exec.vet_borrow`와 같은 검사)가
+    있으면 풀에 내지 않고 로컬에서만 돈다(`pool.why`: `pytest cannot run on a pool worker: <사유>`).
     `--` 이후의 낱말은 그대로 `pytest_args`로 간다.
   - 인식하지 못하는 형태는 pytest 실행으로 분류하지 않는다: 셸 문자열(`bash -c "pytest"`),
     스크립트 안의 pytest, 환경변수 접두(`FOO=1 pytest`), 인터프리터 옵션이 붙은

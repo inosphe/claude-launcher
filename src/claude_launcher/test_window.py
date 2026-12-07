@@ -1321,7 +1321,18 @@ def command_borrow_info(command: Sequence[str], cwd: Optional[str] = None) -> Op
     portable command is under ``command``, or None with ``command_why``."""
     args, local_why = pytest_command(command)
     if args is not None:
-        return borrow_info(args, cwd=cwd)
+        info = borrow_info(args, cwd=cwd)
+        if info is not None:
+            # The same check the worker applies (it refuses -p, --rootdir ...
+            # with an error): a request it would refuse stays on this machine.
+            from .test_exec import vet_borrow
+            refused = (vet_borrow(info) if info.get("pytest_args") is not None
+                       else "an argument is not portable to another checkout")
+            if refused:
+                info["pytest_args"] = None
+                info["command"] = None
+                info["command_why"] = f"pytest cannot run on a pool worker: {refused}"
+        return info
     info = borrow_info([], cwd=cwd)
     if info is None:
         return None

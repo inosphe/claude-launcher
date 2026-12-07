@@ -1448,3 +1448,20 @@ def test_borrow_route_refuses_a_session(tmp_path):
             await manager.shutdown_all()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("command, fragment", [
+    (["pytest", "-p", "no:cacheprovider"], "-p"),
+    (["uv", "run", "--no-sync", "pytest", "--rootdir", "/x"], "not portable"),
+    (["pytest", "--rootdir=sub"], "--rootdir"),
+    (["python", "-m", "pytest", "-c", "other.ini"], "-c"),
+])
+def test_command_borrow_info_keeps_a_pytest_the_worker_would_refuse_local(tmp_path, command, fragment):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _commit(repo, "a.txt", "a")
+    info = test_window.command_borrow_info(command, cwd=str(repo))
+    assert info["pytest_args"] is None and info["command"] is None
+    assert info["command_why"].startswith("pytest cannot run on a pool worker: ")
+    assert fragment in info["command_why"]
