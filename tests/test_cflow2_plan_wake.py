@@ -234,11 +234,11 @@ def test_a_request_drops_a_quiet_note_so_a_held_slot_is_ticked(tmp_path):
     clock.extra_cwds.add(cwd)
     files = _slot_files(cwd, scope)
 
-    clock._quiet[(cwd, scope)] = (files, time.time())
+    clock._quiet[(cwd, scope)] = (files, time.time(), "held", "own")
     clock.scan(now=T0 + 1)
     assert asked == [], "the quiet note is what skips a held slot"
 
-    clock._quiet[(cwd, scope)] = (files, time.time())
+    clock._quiet[(cwd, scope)] = (files, time.time(), "held", "own")
     clock.request_pass("own")
     clock.scan(now=T0 + 2)
     assert asked == ["claunch gate plan-waiting --scope start"]
