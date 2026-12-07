@@ -2141,9 +2141,11 @@ nodes:
       그대로 보고한다. 보고값은 일곱 키(worktree, repository, branch, base,
       base_hash, board_cwd, run_cwd)를 모두 가진 객체다. 저장된 작업 위치가
       없으면 일곱 키 모두 null인 객체를 보고한다 — `{}`로 줄이지 않는다.
-      명령이 실패하면 보고하지 말고 오류를 해결한다. 다음 검증
-      (`claunch workspace verify-location`)은 보고값과 세션 기록을 비교하며,
-      보고에서 빠진 키는 null로 읽는다.
+      명령이 실패하면 원인을 확인해 고칠 수 있으면 고치고 다시 실행한 뒤 보고한다.
+      고칠 수 없으면 fail로 보고한다 — 이 단계와 다음 검증은 한 쌍으로 최대 3회
+      다시 돌고(workspace-restore-attempts), 세 번 모두 실패하면 회차를 정산으로
+      보내지 않고 질문이 선다. 다음 검증(`claunch workspace verify-location`)은
+      보고값과 세션 기록을 비교하며, 보고에서 빠진 키는 null로 읽는다.
     returns:
       ok: {worktree: "str?", repository: "str?", branch: "str?", base: "str?",
            base_hash: "str?", board_cwd: "str?", run_cwd: "str?"}
@@ -2151,7 +2153,22 @@ nodes:
 
   workspace-restore-check:
     title: 복원한 작업 위치 검증
-    prompt: 세션 기록과 복원된 런 데이터의 일치를 검증한다.
+    prompt: |
+      세션 기록과 복원된 런 데이터의 일치를 검증한다. 검증 명령
+      (`claunch workspace verify-location`)의 종료 코드를 구분해 읽는다.
+      · exit 1 — 불일치. 복원한 값과 세션 기록이 다르다.
+      · exit 2 — 도구 오류(출력 파싱 실패, `Expecting value` 등). 값의 일치와
+        무관한 명령 자체의 실패다.
+      어느 쪽이든 종료 코드와 출력 요지를 회차 이슈에 코멘트로 남긴다:
+      `claunch beads comments add <이슈> "WORKSPACE-RESTORE-CHECK: exit <코드> —
+      <불일치 | 도구 오류> — <출력 요지>"`. 원인을 고칠 수 있으면 고친 뒤 다시
+      검증한다. 고칠 수 없는 도구 오류도 회차를 정산으로 넘기려고 판단하지
+      않는다 — fail로 보고하면 이 쌍이 최대 3회 다시 돌고(workspace-restore-attempts),
+      세 번 모두 실패하면 부모(없으면 사용자)에게 가는 질문이 선다. 정산 여부는
+      그 질문이 정한다.
+    done_when: |
+      검증 명령이 exit 0으로 끝났거나, 실패한 종료 코드(1 불일치 / 2 도구 오류)와
+      출력 요지가 이슈 코멘트(`WORKSPACE-RESTORE-CHECK:`)에 있고 fail로 보고했다.
     verify: [claunch, workspace, verify-location]
     effects: [fs.read]
 
@@ -12167,6 +12184,89 @@ procedures:
               return: ok
               value: {next: done, mode: full}
 
+  workspace-restore-attempts:
+    description: >-
+      세션의 저장된 작업 위치를 복원하고 검증한다(workspace-restore +
+      workspace-restore-check, claunch-0hxoc). 한 쌍이 실패하면(도구 오류·불일치
+      어느 쪽이든 단계가 fail로 끝난다) 최대 3회까지 쌍을 다시 돈다. 세 번 모두
+      실패하면 회차를 정산으로 떨어뜨리지 않고 질문을 세운다 — 부모 세션이 있으면
+      부모가 먼저 답할 수 있고(retry-restore | to-settle), 1800초 안에 답이 없거나
+      부모가 없으면 사람이 답한다. retry-restore는 쌍을 다시 3회 돈다(질문은 10번까지).
+      to-settle은 종전 동작이다: fail이 올라가 회차가 정산으로 간다. 성공하면 복원한
+      일곱 키 객체를 돌려준다(호출부가 workspace_move로 bind한다).
+    returns:
+      ok: {worktree: "str?", repository: "str?", branch: "str?", base: "str?",
+           base_hash: "str?", board_cwd: "str?", run_cwd: "str?"}
+    body:
+      - id: restore-rounds
+        loop:
+          while: "true"
+          max: 10
+          do:
+            try:
+              - id: restore-attempts
+                try:
+                  - id: restore-retry
+                    retry:
+                      max: 3
+                      do: {seq: [workspace-restore, workspace-restore-check]}
+                  - return: ok
+                    value:
+                      worktree: "$result['workspace-restore'].value.worktree"
+                      repository: "$result['workspace-restore'].value.repository"
+                      branch: "$result['workspace-restore'].value.branch"
+                      base: "$result['workspace-restore'].value.base"
+                      base_hash: "$result['workspace-restore'].value.base_hash"
+                      board_cwd: "$result['workspace-restore'].value.board_cwd"
+                      run_cwd: "$result['workspace-restore'].value.run_cwd"
+                catch:
+                  fail:
+                    id: restore-deadline
+                    # 무응답으로 런이 영구히 서지 않는다: 부모 1800초 + 사람 1800초가 지나도
+                    # 답이 없으면 종전 동작(to-settle)으로 간다 — fail이 올라가 정산으로 간다.
+                    timeout:
+                      seconds: 3600
+                      do:
+                        - id: restore-ask-try
+                          try:
+                            - id: restore-ask
+                              call: ask-user
+                              with:
+                                require_reason: true
+                                # 부모 세션이 먼저 답한다. 두 선택지 모두 부모가 고를 수 있다 —
+                                # 재시도는 도구 결함이 고쳐졌을 때, to-settle은 회차를 접을 때.
+                                # 1800초 안에 답이 없거나 부모가 없으면 사람이 답한다.
+                                from: [{role: parent}]
+                                timeout: 1800
+                                delegate: {allow: [retry-restore, to-settle]}
+                                nudge: |
+                                  이 질문은 답이 올 때까지 회차가 멈춘다. 질문 brief를 쓴 뒤 턴을
+                                  끝내기 전에 MCP `flow_nudge(message)`를 **한 번** 부른다. 메시지는
+                                  한두 줄로 작업 위치 복원·검증이 세 번 실패했다는 것, 이슈 id,
+                                  답하는 명령(`claunch cflow2 approve <instance> --option <선택지>`)을
+                                  담는다. 답이 오지 않으면 다시 부르지 않는다.
+                                topic: |
+                                  작업 위치 복원(`claunch workspace location`)과 검증
+                                  (`claunch workspace verify-location`)이 세 번 연속 실패했다. 이
+                                  회차를 정산으로 보낼지(to-settle), 같은 복원·검증을 다시 시도할지
+                                  (retry-restore) 정한다. 정산으로 가면 이 회차는 착지 없이 끝난다.
+                                  검증의 exit 2(도구 오류)와 exit 1(불일치)은 이슈 코멘트
+                                  `WORKSPACE-RESTORE-CHECK:`에 구분해서 남아 있다 — 두 값을 구분해
+                                  선택지의 위험을 쓴다. 도구 오류가 고쳐졌다면 retry-restore가
+                                  권장이고, 불일치가 반복되면 to-settle이 권장이다.
+                                context: |
+                                  이슈 코멘트 `WORKSPACE-RESTORE-CHECK:`(`claunch beads comments
+                                  <회차 이슈>`), `claunch workspace location`과 `claunch workspace
+                                  verify-location`의 출력, 이 런의 저널(`claunch cflow2 journal`).
+                              cases:
+                                retry-restore: [{raise: restore-again}]
+                                to-settle: [{raise: fail}]
+                          catch:
+                            reframe: [{raise: fail}]
+                      else: [{raise: fail}]
+            catch:
+              restore-again: {continue: restore-rounds}
+
   worker-round:
     description: >-
       회차 하나: 목표 수립 -> 일감 귀속(resolve-issue) -> 코딩 전 사용자
@@ -12242,8 +12342,7 @@ procedures:
         cond:
           - if: "$params.mode == 'stack-only'"
             then:
-            - {seq: [workspace-restore], bind: workspace_move}
-            - workspace-restore-check
+            - {call: workspace-restore-attempts, bind: workspace_move}
             - {call: round-kind-set, with: {kind: coding, by: default}, bind: round_kind}
             - id: stack-round
               choose:
@@ -12479,8 +12578,7 @@ procedures:
                                   bind: round_kind
               # 저장된 작업 경로는 설계·조사에서도 읽는다. 위치 게이트와
               # 브랜치·착지 준비는 코딩 회차에만 적용한다.
-              - {seq: [workspace-restore], bind: workspace_move}
-              - workspace-restore-check
+              - {call: workspace-restore-attempts, bind: workspace_move}
               - id: work-setup
                 cond:
                   - if: "$data.round_kind.kind == 'design' or $data.round_kind.kind == 'investigation'"
@@ -12516,8 +12614,7 @@ procedures:
                           - if: "$data.workspace_move.worktree != null"
                             then:
                               - workspace-refresh
-                              - {seq: [workspace-restore], bind: workspace_move}
-                              - workspace-restore-check
+                              - {call: workspace-restore-attempts, bind: workspace_move}
                           # 작업 위치를 고르지 않은 회차(worktree null)는 그대로 지나간다.
                           # else가 없으면 cond가 실패해 회차가 settle로 떨어진다(claunch-95a64).
                           - else: []

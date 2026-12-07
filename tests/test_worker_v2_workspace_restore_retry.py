@@ -1,0 +1,156 @@
+"""작업 위치 복원 검증의 실패가 회차를 바로 정산으로 떨어뜨리지 않는다 (claunch-0hxoc).
+
+사례: gds6 런 20261207-064257-5e2c5d에서 `workspace-restore-check`의 verify가 도구
+오류(exit 2) 한 번으로 실패했고, 세션이 그 단계를 fail로 보고하자 회차가 착지 없이
+정산으로 갔다. 정의가 지키는 것을 실제 `workspace-restore-attempts` 프로시저를
+돌려 고정한다(verify 명령만 스텁: 보고 결과가 검증 통과·실패를 대신한다).
+
+1. 한 쌍이 실패하면 쌍이 다시 돈다(최대 3회). 재시도 뒤 성공하면 일곱 키 객체가 돌아온다.
+2. 세 번 모두 실패하면 런이 실패로 끝나지 않고 질문이 선다(retry-restore | to-settle).
+3. to-settle은 종전 동작(fail)이다. retry-restore는 쌍을 다시 3회 돌고 성공하면 이어진다.
+4. 3600초 안에 답이 없으면 to-settle로 간다 — 무응답에 런이 영구히 서지 않는다.
+5. 회차 흐름의 세 호출 자리가 모두 이 프로시저를 쓴다.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Dict
+
+import pytest
+import yaml
+
+import claude_launcher
+from claude_launcher.cflow2 import frontend, inputs, runtime
+
+V2 = Path(claude_launcher.__file__).parent / "workflows" / "v2" / "improv-worker-v2.yaml"
+T0 = 1000.0
+KEYS = ("worktree", "repository", "branch", "base", "base_hash", "board_cwd", "run_cwd")
+LOCATION: Dict[str, Any] = {k: None for k in KEYS}
+BRIEF = {"problem": "p", "options": [
+    {"name": n, "summary": "s", "risk": "r", "outcome": "o", "reversibility": "reversible"}
+    for n in ("retry-restore", "to-settle")], "recommendation": "to-settle", "why": "w"}
+
+
+def _doc() -> Dict[str, Any]:
+    return yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+
+
+@pytest.fixture
+def kw(tmp_path, monkeypatch):
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    return {"cwd": str(tmp_path), "scope": "wsrestore", "now": T0}
+
+
+def _start(kw):
+    doc = _doc()
+    doc.pop("spec", None)
+    # verify 명령은 스텁: 검증 결과는 단계 보고(ok | fail)가 대신한다.
+    doc["nodes"]["workspace-restore-check"].pop("verify", None)
+    # 프로시저 다음에 서는 스텁 작업이 bind된 값을 프롬프트로 보여 준다.
+    doc["nodes"]["after-restore"] = {"title": "after", "prompt": "MOVE=${data.workspace_move}",
+                                     "done_when": "x", "returns": {"ok": {}}, "effects": []}
+    doc["body"] = [{"call": "workspace-restore-attempts", "bind": "workspace_move"},
+                   "after-restore"]
+    chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False), resolve_include=None)
+    chart = inputs.apply(chart, {})
+    return runtime.start(chart, caps={}, **kw)
+
+
+def _labels(st):
+    return [t["label"] for t in st.get("tasks") or []]
+
+
+def _moved(st):
+    prompt = st["tasks"][0]["prompt"]
+    return json.loads(prompt.split("MOVE=", 1)[1].replace("None", "null").replace("'", '"'))
+
+
+def _pair(st, kw, check_ok: bool, t: float):
+    """복원 보고(ok) 뒤 검증을 ok 또는 fail로 보고한다."""
+    assert _labels(st) == ["workspace-restore"], _labels(st)
+    st = runtime.report(st["tasks"][0]["instance"], "ok", LOCATION, **{**kw, "now": t})
+    assert _labels(st) == ["workspace-restore-check"], _labels(st)
+    return runtime.report(st["tasks"][0]["instance"], "ok" if check_ok else "fail",
+                          {} if check_ok else {"reason": "verify-location exit 2"},
+                          **{**kw, "now": t + 1})
+
+
+def _three_failed_pairs(kw):
+    st = _start(kw)
+    for i in range(3):
+        st = _pair(st, kw, False, T0 + 10 * (i + 1))
+    return st
+
+
+def test_a_pair_that_passes_after_failures_continues_the_round(kw):
+    st = _start(kw)
+    st = _pair(st, kw, False, T0 + 10)
+    st = _pair(st, kw, False, T0 + 20)
+    assert st["status"] == "running" and not st.get("asks")
+    st = _pair(st, kw, True, T0 + 30)
+    assert _labels(st) == ["after-restore"], _labels(st)
+    assert _moved(st) == LOCATION
+
+
+def test_three_failed_pairs_raise_a_question_instead_of_ending_the_run(kw):
+    st = _three_failed_pairs(kw)
+    assert st["status"] == "running", "the run ended without asking"
+    assert _labels(st) == ["ask-frame"]
+    st = runtime.report(st["tasks"][0]["instance"], "ok", {"brief": BRIEF}, **kw)
+    (ask,) = st["asks"]
+    assert [o["name"] for o in ask["options"]][:2] == ["retry-restore", "to-settle"]
+    assert "flow_nudge" in ask["task_prompt"]
+
+
+def test_to_settle_is_the_old_behaviour(kw):
+    st = _three_failed_pairs(kw)
+    runtime.report(st["tasks"][0]["instance"], "ok", {"brief": BRIEF}, **kw)
+    runtime.approve(None, decision="to-settle", reason="접는다", **kw)
+    assert runtime.status(**kw)["status"] == "failed"
+
+
+def test_retry_restore_runs_the_pair_again_and_continues_when_it_passes(kw):
+    st = _three_failed_pairs(kw)
+    runtime.report(st["tasks"][0]["instance"], "ok", {"brief": BRIEF}, **kw)
+    runtime.approve(None, decision="retry-restore", reason="도구를 고쳤다", **kw)
+    st = runtime.status(**kw)
+    assert st["status"] == "running" and _labels(st) == ["workspace-restore"]
+    st = _pair(st, kw, True, T0 + 100)
+    assert _labels(st) == ["after-restore"] and _moved(st) == LOCATION
+
+
+def test_retry_restore_gets_three_more_attempts_then_asks_again(kw):
+    st = _three_failed_pairs(kw)
+    runtime.report(st["tasks"][0]["instance"], "ok", {"brief": BRIEF}, **kw)
+    runtime.approve(None, decision="retry-restore", reason="한 번 더", **kw)
+    st = runtime.status(**kw)
+    for i in range(3):
+        st = _pair(st, kw, False, T0 + 100 + 10 * i)
+    assert st["status"] == "running" and _labels(st) == ["ask-frame"]
+
+
+def test_an_unanswered_question_falls_to_settle_after_the_deadline(kw):
+    st = _three_failed_pairs(kw)
+    runtime.report(st["tasks"][0]["instance"], "ok", {"brief": BRIEF}, **kw)
+    assert runtime.status(**kw)["status"] == "waiting_approval"
+    runtime.wait_tick(T0 + 40 + 3601, cwd=kw["cwd"], scope=kw["scope"])
+    assert runtime.status(**kw)["status"] == "failed"
+
+
+def test_all_three_call_sites_use_the_attempts_procedure():
+    text = V2.read_text(encoding="utf-8")
+    assert text.count("{call: workspace-restore-attempts, bind: workspace_move}") == 3
+    # 쌍은 프로시저 안에만 있다 — 호출 자리에 흩어진 복사본이 남지 않는다.
+    assert text.count("{seq: [workspace-restore], bind: workspace_move}") == 0
+    assert text.count("- workspace-restore-check\n") == 0
+
+
+def test_the_check_prompt_separates_tool_errors_from_mismatches():
+    nodes = _doc()["nodes"]
+    check = nodes["workspace-restore-check"]
+    for needle in ("exit 1", "exit 2", "WORKSPACE-RESTORE-CHECK:", "fail"):
+        assert needle in check["prompt"], needle
+    assert check["done_when"], "done_when is missing for the check"
+    assert "보고하지 말고 오류를 해결한다" not in nodes["workspace-restore"]["prompt"]
