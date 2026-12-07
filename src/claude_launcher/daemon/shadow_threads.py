@@ -374,7 +374,7 @@ def install(app, core: dict) -> None:
     """Register the peer routes. ``core`` is threads_api's set of helpers
     (``threads``, ``call``, ``link``, ``deliver``, ``tell``,
     ``tell_user_message``, ``mention_delivery``, ``session_mentions``,
-    ``guest_wrote_text``)."""
+    ``guest_wrote_text``, ``recipients_line``, ``with_recipients``)."""
     threads: thread_store.ThreadStore = core["threads"]
 
     async def body_of(request) -> dict:
@@ -525,8 +525,10 @@ def install(app, core: dict) -> None:
         await asyncio.to_thread(core["link"], [t], t["session"])
         route = await asyncio.to_thread(core["session_mentions"], t, res["message"], qualified)
         if t["session"] in route["targets"]:
-            await asyncio.to_thread(core["tell"], res, t["session"],
-                                    core["guest_wrote_text"](t, res["message"], qualified))
+            text = core["with_recipients"](
+                core["guest_wrote_text"](t, res["message"], qualified),
+                core["recipients_line"](t, route["targets"], t["session"], qualified))
+            await asyncio.to_thread(core["tell"], res, t["session"], text)
         await asyncio.to_thread(core["mention_delivery"], res, t, qualified, guest=True, route=route)
         return web.json_response(shadow_mod.thread_cut(res))
 

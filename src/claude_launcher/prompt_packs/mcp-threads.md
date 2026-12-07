@@ -289,6 +289,11 @@ thread and no session.
   `@<name>@<daemon>` is a mention only when it is a guest of the thread or
   names a daemon this one knows on a mesh; an e-mail address such as
   `@bob@example.com` is no mention (claunch-e3j7m).
+- A message's block says who has it: the line under its head,
+  `(recipients: typed into ...; not typed into ...)`, names the
+  participants it was typed into and those it was not (claunch-jr04t).
+  When one that was not typed into needs it, name them in your reply
+  rather than asking the user to pass it on.
 
 - As the owner: a guest's message is typed into your terminal as a thread
   block. You decide what to act on, and the thread stays yours -- a

@@ -575,8 +575,14 @@ ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해
   `delivered`·`hold`, 게스트면 `guests_delivered`(게스트별 수락 여부)와 `guests_hold`(게스트가 받았지만 아직
   타자되지 않은 이유 — 소유 세션의 `hold`와 같은 값)다. 참여자가 아닌 이름만 적은 본문은 아무에게도 전달되지
   않는다(`targets`가 빈 목록).
+- 전달 블록의 머리글 바로 아래 줄은 그 메시지의 수신자다(claunch-jr04t, `threads_api.recipients_line`):
+  `  (recipients: typed into s1 (owner, you); not typed into s2 (guest) -- they see it only by reading the
+  thread; the user reads every message in the pane)`. `typed into`는 위 라우팅의 `targets`, `not typed into`는
+  그 밖의 참여자이고, 작성 세션은 두 목록 모두에서 빠진다. 받은 세션은 이 줄로 받지 못한 참여자를 알고 멘션으로
+  다시 전달할지 정한다. 이 줄은 라우팅 결과를 적으며 타자 수락 여부(`delivered`·`hold`)는 적지 않는다.
+  사용자 메시지(재전송 포함), 소유 세션·게스트의 멘션 전달, 게스트 메시지의 소유 세션 전달이 이 줄을 싣는다.
 - 쓰레드를 여는 첫 메시지(`POST /api/threads`)는 멘션을 보지 않고 소유 세션에 전달한다. 새 쓰레드에는 게스트가
-  없어서 라우팅할 대상이 소유 세션뿐이다.
+  없어서 라우팅할 대상이 소유 세션뿐이다. 이 블록에는 수신자 줄이 없다.
 - 메가 쓰레드(`daemon/megathread_api.py`)가 부르는 `app["threads_post_user"]`도 같은 라우팅을 쓴다.
 
 ## 다른 데몬과의 쓰레드 (claunch-zh0l8)
