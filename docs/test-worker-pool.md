@@ -1354,8 +1354,9 @@ claunch worker workspace add claunch C:\src\claunch --setup "cmd /c npm ci --ign
 - 우선순위는 이 설정 → 체크아웃의 `.claunch/pool.yaml` → lockfile 규칙이다. 덮어쓰기는
   그 워커의 그 워크스페이스에만 적용된다. 다른 워커나 다른 워크스페이스는 바뀌지
   않는다.
-- `pool.yaml`의 단계와 lockfile 규칙은 셸(`cmd /c`·`sh -c`)로 실행한다. 설정은 셸을
-  거치지 않으므로 `&&`·리디렉션·환경 변수 확장이 동작하지 않는다.
+- `pool.yaml`의 단계와 npm·pnpm lockfile 규칙은 셸(`cmd /c`·`sh -c`)로 실행한다.
+  `pyproject.toml`의 uv 규칙은 셸을 거치지 않고 인자 목록을 바로 실행한다(`pool_setup.auto`).
+  설정도 셸을 거치지 않으므로 `&&`·리디렉션·환경 변수 확장이 동작하지 않는다.
 - `--ignore-scripts`는 npm이 모든 패키지의 install 스크립트를 실행하지 않게 한다.
   빌드가 필요한 패키지가 install 스크립트에 기대는지 `package-lock.json`의
   `hasInstallScript`로 먼저 확인한다. 네이티브 모듈이 빌드된 바이너리를 동봉한다면
