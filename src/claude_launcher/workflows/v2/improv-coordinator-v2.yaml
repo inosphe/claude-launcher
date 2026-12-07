@@ -241,8 +241,10 @@ nodes:
       다른 자식의 보고 본문을 옮겨 적지 않는다.
       종료는 사용자가 claunch cflow2 abort로 한다 — 이 작업은 스스로 런을 끝내지 않는다.
       큐가 잠시 비어도 끝내지 않는다.
-      접수 중 일감은 최대 128개다(완료 멤버 포함). 상한에 가까워지면 사용자에게 알린다 —
-      이어갈 런을 새로 시작할지는 사용자가 정하고, 그때 이 런을 abort한다. 런을 강제로
+      동시에 진행 중인 일감은 최대 128개다. 끝난 일감(complete·defer로 멤버가 끝난 것)은
+      이 수에 들지 않고 자리를 비운다 — 그 결과는 런 저널과 보드에 남는다. 진행 중 일감이
+      상한에 가까워지면(`flow_status`의 groups에서 jobs의 `live`) 사용자에게 알린다 —
+      새 일감 접수를 미룰지, 진행 중 일감을 정리할지는 사용자가 정한다. 런을 강제로
       교체해 진행 중 멤버를 버리지 않는다.
     done_when: 모든 요청의 이슈·멤버 대응이 기록되어 있고, 사용자에게 보고할 사건이 처리되어 있다.
     effects: [fs.read, board.write, mesh.send]
@@ -437,6 +439,10 @@ body:
       name: jobs
       run: coordinate-issue
       limit: 128
+      # 상한은 진행 중 멤버 수로 센다(claunch-z6uif): 끝난 멤버는 자리를 비우고 그
+      # with·결과와 끝난 호출 기록은 런 state에서 빠져 저널에만 남는다. 이 그룹의
+      # 합류 값을 읽는 자는 없다(do에 정상 종료가 없다).
+      limit_counts: live
       settle: allSettled
       do:
         # 정상 종료 문은 없다 — 이 런은 사용자의 `claunch cflow2 abort`나 max(500)에

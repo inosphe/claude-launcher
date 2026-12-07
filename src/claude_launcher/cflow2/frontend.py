@@ -3115,7 +3115,7 @@ def _consume_entry(ctx: _Ctx, file: str, value: Any, what: str, line: int) -> An
 def _b_group(ctx, sc, node, value, m, line):
     node.type = ir.T_GROUP
     spec = _need_map(ctx, sc.file, value, "group", line)
-    _check_keys(ctx, sc.file, spec, ("name", "run", "limit", "settle", "do",
+    _check_keys(ctx, sc.file, spec, ("name", "run", "limit", "limit_counts", "settle", "do",
                                       "member_executor", "allow"), "group")
     run = _require(ctx, sc, spec, "run", "group", line)
     if not isinstance(run, str):
@@ -3131,6 +3131,14 @@ def _b_group(ctx, sc, node, value, m, line):
         "allow": (_expr_text(ctx, sc.file, spec["allow"], "group.allow", line)
                   if spec.get("allow") is not None else None),
     }
+    # ``limit_counts`` (claunch-z6uif): stored only when written, so a group
+    # without it compiles to the same chart as before
+    counts = spec.get("limit_counts")
+    if counts is not None:
+        if counts not in ir.LIMIT_COUNTS:
+            raise ctx.err(sc.file, line, f"group.limit_counts {counts!r}: use "
+                          f"{' or '.join(ir.LIMIT_COUNTS)}")
+        node.props["limit_counts"] = counts
     node.props["child"] = _sub(ctx, sc, node, _require(ctx, sc, spec, "do", "group", line), "do", line)
     mid = _alloc(ctx, f"{node.id}.member")
     member = _add(ctx, ir.Node(id=mid, type=ir.T_SCOPE, parent=node.id, src=_where(sc.file, line)))
