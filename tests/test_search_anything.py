@@ -1,6 +1,7 @@
 import asyncio
 import json
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -2846,3 +2847,155 @@ def test_an_issue_that_left_the_listing_leaves_the_corpus(tmp_path):
     rows.pop(1)
     docs = asyncio.run(corpus.docs())
     assert sum("comment needle" in d.chunks[0] for d in docs) == 1
+
+
+def _export_corpus(tmp_path, rows, *, transport="local", export_ok=True,
+                   export_skips=(), index_comments=True):
+    """A corpus over one board whose ``br`` also answers ``export -o <file>``
+    the way ``bd export`` does: one JSON line per issue, comments always
+    included, ``_type`` on every line (claunch-lrt95.11).
+
+    ``export_skips`` names rows the export leaves out (bd export drops
+    infrastructure records that ``list --all`` can still name).
+    """
+    root = tmp_path / "repo"
+    rag_root = tmp_path / "rag"
+
+    class Board:
+        calls = []
+        exported_to = []
+
+        async def issues(self, root):
+            return [dict(r) for r in rows]
+
+        def transport_for(self, root):
+            return transport
+
+        async def br(self, root, args):
+            Board.calls.append(list(args))
+            if args[:1] == ["export"]:
+                name = args[args.index("-o") + 1]
+                Board.exported_to.append(name)
+                if not export_ok:
+                    raise RuntimeError("bd export failed (1): boom")
+                with open(name, "w", encoding="utf-8") as fh:
+                    for row in rows:
+                        if row["id"] in export_skips:
+                            continue
+                        fh.write(json.dumps({**row, "_type": "issue"}) + "\n")
+                return None
+            asks = [a for a in args[1:] if not a.startswith("--")]
+            out = []
+            for row in rows:
+                if row["id"] not in asks:
+                    continue
+                row = dict(row)
+                if "--include-comments" not in args:
+                    row.pop("comments", None)
+                out.append(row)
+            return out
+
+    async def resolve(cwd):
+        return root
+
+    cfg = {"index_comments": index_comments}
+    service = SimpleNamespace(manager=None, board=Board(), known_roots=lambda: [root],
+                              resolve_root=resolve, config=lambda: dict(cfg),
+                              _root_dir=rag_root)
+    obs = SimpleNamespace(load_session=lambda n: {"events": [], "summary": ""},
+                          reports=SimpleNamespace(rows=lambda n: []),
+                          session_events=SimpleNamespace(rows=lambda s: []))
+    return search_anything.Corpus(service, obs), Board, rag_root
+
+
+def _many_rows(n):
+    return [_row(id=f"x-{i}", title=f"issue {i}",
+                 comments=[{"id": i, "text": f"comment needle {i}"}])
+            for i in range(n)]
+
+
+def _doc_view(docs):
+    return sorted((d.id, d.hash, tuple(d.chunks), json.dumps(d.meta, sort_keys=True, default=str))
+                  for d in docs)
+
+
+def test_a_large_changed_set_is_read_with_one_export(tmp_path):
+    """A first pass over a big local board forked ``show <40 ids>
+    --include-comments`` 117 times on the live claunch board (about 280 s of
+    bd CPU); one ``bd export`` reads the same rows (claunch-lrt95.11)."""
+    rows = _many_rows(search_anything.EXPORT_MIN)
+    corpus, Board, rag_root = _export_corpus(tmp_path, rows)
+
+    docs = asyncio.run(corpus.docs())
+
+    assert [argv[0] for argv in Board.calls] == ["export"]
+    assert len([d for d in docs if d.meta["kind"] == "comment"]) == len(rows)
+    # The file sat under the service's index directory and is gone now.
+    (name,) = Board.exported_to
+    assert Path(name).parent == rag_root / "export"
+    assert not Path(name).exists()
+
+    # The next pass is incremental as before: nothing moved, nothing read.
+    asyncio.run(corpus.docs())
+    assert len(Board.calls) == 1
+
+
+def test_export_and_show_build_the_same_documents(tmp_path, monkeypatch):
+    """The export path changes how rows are read, never what the corpus holds."""
+    rows = _many_rows(search_anything.EXPORT_MIN)
+    by_export, ExportBoard, _ = _export_corpus(tmp_path, rows)
+    exported = asyncio.run(by_export.docs())
+    assert [argv[0] for argv in ExportBoard.calls] == ["export"]
+
+    monkeypatch.setattr(search_anything, "EXPORT_MIN", 10 ** 9)
+    by_show, ShowBoard, _ = _export_corpus(tmp_path, rows)
+    shown = asyncio.run(by_show.docs())
+    assert {argv[0] for argv in ShowBoard.calls} == {"show"}
+
+    assert _doc_view(exported) == _doc_view(shown)
+
+
+def test_a_small_changed_set_keeps_the_show_batches(tmp_path):
+    rows = _many_rows(search_anything.EXPORT_MIN - 1)
+    corpus, Board, _ = _export_corpus(tmp_path, rows)
+    asyncio.run(corpus.docs())
+    assert Board.calls and all(argv[0] == "show" for argv in Board.calls)
+    assert all(len([a for a in argv if not a.startswith("-")]) <= 41 for argv in Board.calls)
+
+
+def test_rows_the_export_leaves_out_are_read_with_show(tmp_path):
+    rows = _many_rows(search_anything.EXPORT_MIN)
+    corpus, Board, _ = _export_corpus(tmp_path, rows, export_skips={"x-3", "x-7"})
+    docs = asyncio.run(corpus.docs())
+    assert Board.calls[0][0] == "export"
+    assert Board.calls[1:] == [["show", "x-3", "x-7", "--include-comments"]]
+    texts = " ".join(d.chunks[0] for d in docs)
+    assert "comment needle 3" in texts and "comment needle 7" in texts
+
+
+def test_a_failed_export_falls_back_to_show_and_leaves_no_file(tmp_path):
+    rows = _many_rows(search_anything.EXPORT_MIN)
+    corpus, Board, rag_root = _export_corpus(tmp_path, rows, export_ok=False)
+    docs = asyncio.run(corpus.docs())
+    assert Board.calls[0][0] == "export"
+    assert all(argv[0] == "show" for argv in Board.calls[1:])
+    assert len([d for d in docs if d.meta["kind"] == "comment"]) == len(rows)
+    assert not list((rag_root / "export").iterdir())
+
+
+def test_a_board_behind_the_relay_never_exports(tmp_path):
+    """The remote backend has no ``export``; such a board reads as before."""
+    rows = _many_rows(search_anything.EXPORT_MIN)
+    corpus, Board, _ = _export_corpus(tmp_path, rows, transport="remote")
+    asyncio.run(corpus.docs())
+    assert Board.calls and all(argv[0] == "show" for argv in Board.calls)
+
+
+def test_an_export_read_without_comments_keeps_that_shape(tmp_path):
+    """``rag.index_comments`` off: the export carries comments anyway, and the
+    corpus drops them so the board's records stay of one shape."""
+    rows = _many_rows(search_anything.EXPORT_MIN)
+    corpus, Board, _ = _export_corpus(tmp_path, rows, index_comments=False)
+    docs = asyncio.run(corpus.docs())
+    assert [argv[0] for argv in Board.calls] == ["export"]
+    assert not [d for d in docs if d.meta["kind"] == "comment"]

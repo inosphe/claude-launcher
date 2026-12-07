@@ -992,3 +992,14 @@ def test_the_shell_path_expands_before_the_policy(monkeypatch, tmp_path):
     with pytest.raises(Stop):
         cli_beads.run(["comment", "cl-1", "hello"], cwd=str(tmp_path))
     assert seen == [["comments", "add", "cl-1", "hello"]]
+
+
+def test_export_is_allowed_only_as_the_corpus_writes_it():
+    """``export -o <file>`` is the search corpus's read (claunch-lrt95.11);
+    the flags that add memories or infrastructure records are not."""
+    assert cli_beads.call_policy_reason(["export", "-o", "/d/corpus.jsonl"]) is None
+    assert cli_beads.call_policy_reason(
+        ["export", "-o", "/d/corpus.jsonl", "--json"]) is None
+    for flag in ("--all", "--include-memories", "--include-infra", "--scrub"):
+        reason = cli_beads.call_policy_reason(["export", flag, "-o", "/d/x.jsonl"])
+        assert reason is not None and flag in reason, flag
