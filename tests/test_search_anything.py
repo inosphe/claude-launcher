@@ -3074,3 +3074,54 @@ def test_resolve_root_without_a_memo_asks_every_time(tmp_path):
 
     assert asyncio.run(run()) == (None, tmp_path)
     assert len(calls) == 2
+
+
+def _record(rid, text, at="1", kind="observer"):
+    return {"id": rid, "kind": kind, "text": text, "at": at}
+
+
+def test_record_documents_follow_the_change_log_and_match_a_full_read(monkeypatch):
+    """The archived records' documents are refreshed from the archive's change
+    log: a pass reads the payloads logged since its cursor, not all 103 MB of
+    them (claunch-lrt95.8). Whatever was written in between -- a new record, a
+    changed one, an unchanged upsert -- the result equals a fresh full read,
+    in the same order."""
+    search_records.remember_many([("s1", [_record("a", "one"), _record("b", "two", "2")]),
+                                  ("s2", [_record("c", "three", "3")])])
+    decoded = []
+    real = search_anything._event_documents
+
+    def spy(event):
+        decoded.append((event["session"], event["id"]))
+        return real(event)
+
+    monkeypatch.setattr(search_anything, "_event_documents", spy)
+    state = search_anything._RecordDocs()
+    assert state.refresh() == search_anything._RecordDocs().refresh()
+    decoded.clear()
+    search_records.remember_many([
+        ("s1", [_record("a", "one, edited"), _record("b", "two", "2")]),  # one changed, one same
+        ("s2", [_record("c", "three", "3")]),                              # unchanged
+        ("s3", [_record("d", "four", "0")]),                               # new, sorts first
+    ])
+    incremental = state.refresh()
+    assert sorted(decoded) == [("s1", "a"), ("s3", "d")]
+    assert incremental == search_anything._RecordDocs().refresh()
+    assert [d.id.split(":")[1:3] for d in incremental][0] == ["s3", "d"]
+    decoded.clear()
+    assert state.refresh() == incremental and decoded == []
+
+
+def test_a_reader_behind_another_readers_trim_reads_in_full():
+    """Each refresh trims the log up to its cursor. A second reader whose
+    cursor fell behind that trim cannot tell what it missed and reads in
+    full, so it still answers what a fresh read answers."""
+    search_records.remember_many([("s1", [_record("a", "one")])])
+    early, late = search_anything._RecordDocs(), search_anything._RecordDocs()
+    early.refresh()
+    late.refresh()
+    search_records.remember_many([("s1", [_record("a", "one, edited")])])
+    early.refresh()  # trims past late's cursor
+    search_records.remember_many([("s2", [_record("b", "two", "2")])])
+    assert late.refresh() == search_anything._RecordDocs().refresh()
+    assert any("edited" in d.chunks[0] for d in late.docs[("s1", "a")])

@@ -47,9 +47,9 @@ class Corpus:
         #: flag). A board whose shape changed drops its own records and
         #: re-reads; the other boards keep theirs (claunch-cfvwg.5).
         self._details = {}
-        #: ``(session, digest of the stored payload) -> documents`` of the
-        #: previous pass's records; see :func:`_build`.
-        self._event_docs = {}
+        #: The previous pass's archived-record documents and the archive's
+        #: change cursor at that read; see :func:`_build`.
+        self._event_docs = _RecordDocs()
 
     async def docs(self, progress=None):
         """Every board's corpus documents, plus every session's records.
@@ -381,18 +381,48 @@ def _build(boards, snaps, event_docs=None):
                               (snap.identity, snap.note, snap.summary)),
                               kind="session", name=name, sessions=[{"name": name}],
                               href="#/s/" + quote(name, safe="")))
-    previous = event_docs or {}
-    current = {}
-    for name, payload in search_records.raw_rows():
-        # A digest rather than the payload itself: the stored text of every
-        # record kept between passes would be 176 MB on this machine's archive.
-        key = (name, hashlib.blake2b(payload.encode(), digest_size=16).digest())
-        made = previous.get(key)
-        if made is None:
-            made = _event_documents({**json.loads(payload), "session": name})
-        current[key] = made
-        docs.extend(made)
-    return docs, current
+    state = event_docs if isinstance(event_docs, _RecordDocs) else _RecordDocs()
+    docs.extend(state.refresh())
+    return docs, state
+
+
+class _RecordDocs:
+    """The archived records' documents, kept between passes and refreshed from
+    the archive's change log (:func:`search_records.changed_rows`).
+
+    A pass used to fetch every stored payload -- 142,268 records, 103 MB --
+    and hash each one to find the few that moved: 1.7-3.2 s of CPU a pass
+    (claunch-lrt95.8, after claunch-1jy63.4 had already stopped re-decoding
+    the unchanged ones). Now it reads the record keys in order and only the
+    payloads logged since its cursor. One generation is held: ``refresh``
+    replaces the map rather than adding to it, so a record that left the
+    archive leaves the map."""
+
+    __slots__ = ("cursor", "docs")
+
+    def __init__(self):
+        self.cursor = None
+        self.docs = {}
+
+    def refresh(self):
+        cursor, order, payloads, full = search_records.changed_rows(self.cursor)
+        previous = {} if full else self.docs
+        if not full and any(key not in payloads and key not in previous for key in order):
+            # A key this reader never saw and the log does not name: the
+            # cursor cannot be trusted, so read everything once.
+            cursor, order, payloads, full = search_records.changed_rows(None)
+            previous = {}
+        current, out = {}, []
+        for key in order:
+            payload = payloads.get(key)
+            if payload is not None:
+                made = _event_documents({**json.loads(payload), "session": key[0]})
+            else:
+                made = previous[key]
+            current[key] = made
+            out.extend(made)
+        self.cursor, self.docs = cursor, current
+        return out
 
 
 def _event_documents(event):

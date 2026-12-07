@@ -22,9 +22,79 @@ def database():
     db = sqlite3.connect(path, timeout=10)
     try:
         db.execute("CREATE TABLE IF NOT EXISTS records (session TEXT, id TEXT, at TEXT, payload TEXT, PRIMARY KEY(session,id))")
+        _ensure_change_log(db)
         yield db
     finally:
         db.close()
+
+
+#: Every insert and every real update of ``records`` appends its key here, by
+#: trigger, so whatever writes the archive (this module, an older daemon's
+#: code) is logged. The corpus pass reads the keys past its cursor instead of
+#: every stored payload: 142,268 records and 103 MB fetched and hashed each
+#: pass cost 1.7-3.2 s of CPU to find the 0-8 that moved (claunch-lrt95.8).
+#: An upsert whose payload is unchanged updates nothing and logs nothing.
+_CHANGE_LOG = (
+    "CREATE TABLE IF NOT EXISTS record_changes "
+    "(seq INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT, id TEXT)",
+    "CREATE TRIGGER IF NOT EXISTS records_logged_insert AFTER INSERT ON records "
+    "BEGIN INSERT INTO record_changes(session, id) VALUES (new.session, new.id); END",
+    "CREATE TRIGGER IF NOT EXISTS records_logged_update AFTER UPDATE ON records "
+    "BEGIN INSERT INTO record_changes(session, id) VALUES (new.session, new.id); END",
+)
+
+
+def _ensure_change_log(db):
+    for statement in _CHANGE_LOG:
+        db.execute(statement)
+
+
+def changed_rows(since):
+    """What moved in the archive since cursor ``since``, for a reader that
+    keeps the rest from its last read.
+
+    Answers ``(cursor, order, payloads, full)``: ``cursor`` is the position to
+    pass next time; ``order`` every record key ``(session, id)`` in
+    :func:`raw_rows`' order; ``payloads`` ``{key: stored payload}`` for the
+    records that changed after ``since`` -- or for every record when ``full``
+    is true, which is the answer when ``since`` is None or the log no longer
+    reaches back to it (trimmed by another reader, a replaced file). One read
+    transaction, so the order, the payloads and the cursor describe one state.
+
+    The log is trimmed up to the cursor afterwards: a second reader whose
+    cursor falls behind the trim sees the gap and reads in full.
+    """
+    with database() as db:
+        db.execute("BEGIN")
+        row = db.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name='record_changes'").fetchone()
+        top = row[0] if row else 0
+        full = since is None or since > top
+        if not full:
+            low = db.execute("SELECT min(seq) FROM record_changes").fetchone()[0]
+            full = (low is None and top > since) or (low is not None and low > since + 1)
+        if full:
+            rows = db.execute(
+                "SELECT session,id,payload FROM records ORDER BY at DESC,rowid DESC").fetchall()
+            rows.reverse()
+            order = [(name, rid) for name, rid, _ in rows]
+            payloads = {(name, rid): payload for name, rid, payload in rows}
+        else:
+            order = db.execute(
+                "SELECT session,id FROM records ORDER BY at DESC,rowid DESC").fetchall()
+            order.reverse()
+            payloads = {}
+            for name, rid in db.execute(
+                    "SELECT DISTINCT session,id FROM record_changes WHERE seq > ?", (since,)).fetchall():
+                hit = db.execute("SELECT payload FROM records WHERE session=? AND id=?",
+                                 (name, rid)).fetchone()
+                if hit is not None:
+                    payloads[(name, rid)] = hit[0]
+        db.execute("COMMIT")
+        if top:
+            db.execute("DELETE FROM record_changes WHERE seq <= ?", (top,))
+            db.commit()
+    return top, [tuple(key) for key in order], payloads, full
 
 
 def remember(session, events, *, notify=True):
