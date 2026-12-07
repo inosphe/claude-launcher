@@ -955,7 +955,7 @@ def _junit(failed=(), errors=(), passed=()) -> str:
 
 
 def _failing_result(rig, rec, lease, failed=(), errors=(), passed=("tests/test_ok.py::test_ok",),
-                    platform=LINUX, code=1, outcome=None, output=None, junit=True, counts=None):
+                    platform=LINUX, code=1, outcome=None, output=None, junit=True, counts=None, **extra):
     n_bad = len(failed) + len(errors)
     outcome = outcome or ("failed" if n_bad else "passed")
     parts = [f"{len(failed)} failed" if failed else "", f"{len(passed)} passed",
@@ -968,7 +968,7 @@ def _failing_result(rig, rec, lease, failed=(), errors=(), passed=("tests/test_o
             "output_tail": output if output is not None else
             "".join(f"FAILED {n} - x\n" for n in failed) + summary + "\n",
             "junit": _junit(failed, errors, passed) if junit else None,
-            "origin": lease["job"]["origin"]}
+            "origin": lease["job"]["origin"], **extra}
     return rig.pool.result(rec, lease["lease_id"], body)
 
 
@@ -2652,3 +2652,58 @@ def test_a_command_that_names_this_machine_stays_here(tmp_path, repo):
     why = rig.sched.ineligible(entry)
     assert why.startswith("its command cannot run on another machine: ")
     assert "outside the repository" in why
+
+
+@pytest.mark.parametrize("extra, junit, words", [
+    ({"junit_mode": "dropped", "junit_bytes": 5_000_000}, False,
+     ["could not send its junit report", "5000000 bytes", "lease log"]),
+    ({}, False, ["sent no junit report", "predates junit_mode"]),
+    ({"junit_mode": "minimal", "junit_bytes": 5_000_000}, False,
+     ["junit report (minimal) that does not parse"]),
+])
+def test_a_baseline_without_a_junit_says_why_by_what_the_worker_reported(
+        tmp_path, repo, extra, junit, words):
+    """claunch-i5bqz.44: the retry reason tells a report the worker could not
+    send (with its size) from one that does not parse, and a worker from
+    before the ``junit_mode`` field is named as such."""
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone, max_attempts=1)
+        rec = rig.worker(platform=LINUX, baseline=False)
+        await _sweep(rig)
+        await rig.sched.run_once()
+        lease = await _claim(rig, rec)
+        _failing_result(rig, rec, lease, failed=["tests/test_ok.py::test_x"], junit=junit, **extra)
+        await rig.sched.run_once()
+        return rig
+
+    rig = asyncio.run(run())
+    reason = rig.sched.baselines.get("claunch", "linux-wsl-py3.12")["run"]["reason"]
+    for word in words:
+        assert word in reason
+
+
+def test_a_failed_only_sweep_result_leaves_now_passing_as_it_was(tmp_path, repo, caplog):
+    """The passed testcases are not in a ``failed-only`` report, so no listed
+    test can be marked passing from it; what was marked stays marked."""
+    clone, _ = repo
+    known, other = "tests/test_ok.py::test_ok", "tests/test_ok.py::test_unix"
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.seed_baseline(LINUX, {known: "failure", other: "failure"})
+        rig.sched.baselines.mark_passing("claunch", "linux-wsl-py3.12", [known],
+                                         commit="c" * 40, worker="w0")
+        rec = rig.worker(platform=LINUX)
+        gid, lease = await _lent_sweep(rig, rec)
+        _failing_result(rig, rec, lease, failed=[other], passed=[], junit_mode="failed-only",
+                        junit_bytes=5_000_000)
+        await rig.sched.run_once()
+        return rig
+
+    with caplog.at_level("INFO", logger="claunch.daemon.pool_scheduler"):
+        rig = asyncio.run(run())
+    ready = rig.sched.baselines.ready("claunch", "linux-wsl-py3.12")
+    assert list(ready["now_passing"]) == [known] and ready["now_passing"][known]["worker"] == "w0"
+    assert "failed testcases only: now_passing not updated" in caplog.text

@@ -53,6 +53,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from xml.sax.saxutils import quoteattr
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional
 
 from . import (config, log_redact, pool_setup, pytest_basetemp, test_exec, test_window,
@@ -168,6 +169,81 @@ def junit_counts(text: Optional[str]) -> Optional[Dict[str, int]]:
             return None
     return {"passed": max(0, total - failed - errors - skipped), "failed": failed,
             "skipped": skipped, "errors": errors}
+
+
+#: ``junit_mode`` values of a result: what the ``junit`` field holds.
+#: ``full`` the file as pytest wrote it; ``minimal`` every testcase with only
+#: its ``classname``, ``file`` and ``name`` and an empty marker of its verdict
+#: (the file was over ``JUNIT_MAX``); ``failed-only`` just the failed and
+#: errored testcases (even the minimal report was over the limit); ``dropped``
+#: nothing (no file, or one that does not parse); ``none`` a job with no junit.
+JUNIT_MODES = ("full", "minimal", "failed-only", "dropped", "none")
+
+
+def _case_xml(classname: str, file: str, name: str, verdict: str) -> str:
+    attrs = f"classname={quoteattr(classname)} name={quoteattr(name)}"
+    if file:
+        attrs += f" file={quoteattr(file)}"
+    return f"<testcase {attrs}>{verdict}</testcase>"
+
+
+def shrink_junit(path: Path, limit: int) -> Dict[str, Any]:
+    """Read the junit report at ``path`` for a result: ``{text, mode, bytes,
+    counts, reason}``. A report within ``limit`` goes whole. A bigger one is
+    read as a stream and rewritten with only what the daemon reads from it
+    (``pool_baseline.parse_junit``: each testcase's id and whether it failed,
+    errored, was skipped or passed), so its verdict survives; if even that is
+    over ``limit`` the passed and skipped testcases go and the failed and
+    errored ones stay. ``counts`` come from every testcase of the file."""
+    out: Dict[str, Any] = {"text": None, "mode": "dropped", "bytes": None,
+                           "counts": None, "reason": None}
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        out["reason"] = f"no junit file ({exc.__class__.__name__})"
+        return out
+    out["bytes"] = size
+    if size <= limit:
+        try:
+            out.update(text=path.read_text(encoding="utf-8", errors="replace"), mode="full")
+        except OSError as exc:
+            out["reason"] = f"junit file unreadable ({exc.__class__.__name__})"
+        return out
+    verdict_tag = {"failed": "<failure/>", "error": "<error/>", "skipped": "<skipped/>",
+                   "passed": ""}
+    bad: List[str] = []
+    rest: List[str] = []
+    counts = {"passed": 0, "failed": 0, "skipped": 0, "errors": 0}
+    try:
+        for _, elem in ET.iterparse(str(path), events=("end",)):
+            if elem.tag != "testcase":
+                continue
+            kinds = {child.tag for child in elem}
+            kind = ("error" if "error" in kinds else "failed" if "failure" in kinds
+                    else "skipped" if "skipped" in kinds else "passed")
+            xml = _case_xml(elem.get("classname") or "", elem.get("file") or "",
+                            elem.get("name") or "", verdict_tag[kind])
+            counts["errors" if kind == "error" else kind] += 1
+            (bad if kind in ("failed", "error") else rest).append(xml)
+            elem.clear()
+    except (ET.ParseError, OSError) as exc:
+        out["reason"] = (f"{size} bytes, over the {limit} limit, and it does not parse "
+                         f"({exc.__class__.__name__})")
+        return out
+
+    def render(cases: List[str]) -> str:
+        total = sum(counts.values())
+        return ('<testsuite name="claunch-reduced" '
+                f'tests="{total}" failures="{counts["failed"]}" errors="{counts["errors"]}" '
+                f'skipped="{counts["skipped"]}">' + "".join(cases) + "</testsuite>")
+
+    text = render(bad + rest)
+    mode = "minimal"
+    if len(text.encode("utf-8")) > limit:
+        text, mode = render(bad), "failed-only"
+    out.update(text=text, mode=mode, counts=counts,
+               reason=f"{size} bytes, over the {limit} limit")
+    return out
 
 
 def outcome_of(exit_code: int) -> str:
@@ -472,7 +548,9 @@ class LeaseRun:
             shutil.rmtree(basetemp, ignore_errors=True)
 
     def _result(self, outcome: str, exit_code: Optional[int], output: str,
-                clock: float, junit: Optional[str] = None) -> dict:
+                clock: float, junit: Optional[str] = None,
+                report: Optional[Dict[str, Any]] = None) -> dict:
+        report = report or {}
         return {
             "protocol": 1,
             "outcome": outcome,
@@ -481,9 +559,14 @@ class LeaseRun:
             "commit": self.job.get("commit"),
             "tree": self.state.get("tree"),
             "duration": round(time.monotonic() - clock, 1),
-            "counts": junit_counts(junit),
+            "counts": report.get("counts") or junit_counts(junit),
             "output_tail": output[-test_exec.OUTPUT_TAIL:],
             "junit": junit,
+            # What ``junit`` is and how big the file was (claunch-i5bqz.44): a
+            # daemon of the version before them reads neither and is not
+            # told anything it would misread.
+            "junit_mode": report.get("mode") or ("full" if junit else "none"),
+            "junit_bytes": report.get("bytes"),
             "origin": self.job.get("origin") or {},
             "setup": self.state.get("setup"),
         }
@@ -672,11 +755,15 @@ class LeaseRun:
         code, output = await self._run_logged(
             "testing", argv, cwd=checkout,
             timeout=float(timeout) if timeout else None, env=env)
-        junit_text = None
-        with contextlib.suppress(OSError):
-            if junit.stat().st_size <= test_exec.JUNIT_MAX:
-                junit_text = junit.read_text(encoding="utf-8", errors="replace")
-        return self._result(outcome_of(code), code, output, clock, junit_text)
+        report = await asyncio.to_thread(shrink_junit, junit, test_exec.JUNIT_MAX)
+        if report["mode"] != "full":
+            # A report that could not go whole is told here, with its size: the
+            # lease's log is where a person looks for why the daemon saw less.
+            self.log.line("reporting", f"[junit {report['reason'] or 'not sent'}: "
+                                       f"sent as {report['mode']}"
+                                       + (f", {len(report['text'])} bytes" if report["text"] else "")
+                                       + "]")
+        return self._result(outcome_of(code), code, output, clock, report["text"], report)
 
 
 def platform_info(*, system: Optional[str] = None, release: Optional[str] = None,

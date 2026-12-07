@@ -64,7 +64,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
-from .. import atomic, pool_ref, store, test_tiers, workspaces
+from .. import atomic, pool_ref, store, test_exec, test_tiers, workspaces
 from . import pool_baseline, worker_pool
 from . import window as window_mod
 
@@ -233,6 +233,25 @@ def _out(top: str, *args: str) -> Optional[str]:
     except (OSError, subprocess.TimeoutExpired):
         return None
     return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def no_junit_reason(worker: str, body: dict) -> str:
+    """Why a baseline result has no junit to read, by what the worker said of
+    it (``junit_mode``, ``junit_bytes``; claunch-i5bqz.44). A worker from
+    before those fields says nothing: its report is absent or unparsable, and
+    one over the 4 MiB limit was one it dropped without a word."""
+    mode, size = body.get("junit_mode"), body.get("junit_bytes")
+    if mode == "dropped":
+        return (f"worker {worker} could not send its junit report"
+                + (f" ({size} bytes; the limit is {test_exec.JUNIT_MAX})" if size else "")
+                + ": see the lease log")
+    if mode in ("full", "minimal", "failed-only"):
+        return f"worker {worker} sent a junit report ({mode}) that does not parse"
+    if body.get("junit") is None:
+        return (f"worker {worker} sent no junit report (it does not say why: a worker "
+                f"that predates junit_mode drops a report over {test_exec.JUNIT_MAX} bytes "
+                "unrecorded)")
+    return f"worker {worker} sent a junit report that does not parse"
 
 
 class PoolScheduler:
@@ -1435,7 +1454,7 @@ class PoolScheduler:
                                       f"{(body or {}).get('outcome')!r}, exit {code}"
                                       + (f": {tail}" if tail else ""))
         elif parsed is None:
-            self._baseline_retry(job, f"worker {worker} sent no junit report that parses")
+            self._baseline_retry(job, no_junit_reason(worker, body or {}))
         else:
             self.baselines.finish(workspace, key, failures=parsed["failed"], worker=worker)
             log.info("pool scheduler: baseline of %s on %s ready, %d known failure(s)",
@@ -1468,7 +1487,12 @@ class PoolScheduler:
         pool_baseline.judge(remote, body, ready, f"{workspace}/{key}")
         if ready and job.get("kind") != "targeted":
             parsed = pool_baseline.parse_junit(body.get("junit"))
-            if parsed is not None:
+            if body.get("junit_mode") == "failed-only":
+                # The worker left the passed testcases out (the report was too big
+                # even reduced): nothing here says which known failures now pass.
+                log.info("pool scheduler: %s/%s result of job %s carries failed testcases "
+                         "only: now_passing not updated", workspace, key, job.get("job_id"))
+            elif parsed is not None:
                 self.baselines.mark_passing(workspace, key, parsed["passed"],
                                             commit=job.get("commit"),
                                             worker=body.get("worker"))
