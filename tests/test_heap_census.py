@@ -25,11 +25,26 @@ def test_the_largest_structure_is_named_by_its_path():
     result = heap_census.census([("manager", _Manager())])
     top = result["rows"][0]
     # 200 sessions' histories fold into one row: keys of a dict longer than
-    # KEYED become '*', and the walk samples SAMPLE of them.
+    # KEYED become '*'. The walk samples SAMPLE of them and scales the row
+    # back up to all 200.
     assert top["path"] == "manager._sessions[*].history"
     assert top["type"] == "list"
-    assert top["count"] == heap_census.SAMPLE
-    assert top["len"] == heap_census.SAMPLE * 500
+    assert top["count"] == 200
+    assert top["len"] == 200 * 500
+
+
+def test_many_small_children_outrank_one_flat_list():
+    """A keyed collection that grows by entries is not hidden behind its
+    sample: 2,000 sessions x 300 lines (600k strings) outrank a flat list of
+    200k strings."""
+    many = {f"s{i}": _Session(300) for i in range(2000)}
+    flat = [f"line {i}" * 4 for i in range(200_000)]
+    rows = heap_census.census([("mgr", many), ("flat", flat)])["rows"]
+    top = rows[0]
+    assert top["path"] == "mgr[*].history"
+    assert top["count"] == 2000
+    flat_row = next(r for r in rows if r["path"] == "flat")
+    assert top["bytes"] > 2 * flat_row["bytes"]
 
 
 def test_a_huge_container_costs_one_len_and_a_sample():
@@ -49,6 +64,15 @@ def test_the_walk_stops_at_max_visits_and_says_so():
     assert result["truncated"] is True
 
 
+def test_leaves_are_never_queued():
+    """Elements that are leaves cost no visit and no path string: a dict of
+    100k str -> str and a list of ints are one visit each."""
+    result = heap_census.census([("d", {f"k{i}": "v" for i in range(100_000)}),
+                                 ("l", list(range(100_000)))])
+    assert result["visits"] == 2
+    assert result["truncated"] is False
+
+
 def test_modules_reached_through_attributes_are_not_walked():
     class Holder:
         pass
@@ -61,8 +85,9 @@ def test_modules_reached_through_attributes_are_not_walked():
 
 def test_the_log_line_carries_rss_and_the_top_rows():
     result = heap_census.census([("manager", _Manager())])
-    line = heap_census.format_line(result, {"VmRSS": 2048 * 1024})
-    assert line.startswith("heap census: VmRSS=2048MB visits=")
+    line = heap_census.format_line(result, {"VmRSS": 2048 * 1024},
+                                   rss_after={"VmRSS": 2100 * 1024})
+    assert line.startswith("heap census: VmRSS=2048MB rss_after=2100MB visits=")
     assert "manager._sessions[*].history list" in line
 
 

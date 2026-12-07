@@ -90,44 +90,61 @@ def census(roots: Iterable[Tuple[str, object]], *, max_visits: int = MAX_VISITS,
            sample: int = SAMPLE) -> dict:
     """Walk ``roots`` and fold every container met into rows.
 
-    A row is keyed by (path, type) and holds how many such containers were
-    met, the sum of their lengths, and their estimated bytes (own size plus
-    length times the mean size of a sample of elements). Read-only.
+    A row is keyed by (path, type) and holds how many such containers there
+    are, the sum of their lengths, and their estimated bytes (own size plus
+    length times the mean size of a sample of elements). The walk descends
+    into only ``sample`` elements of a container, so each child carries a
+    weight -- its parent's weight times ``len / sampled`` -- and its row is
+    scaled by it: 10,000 sessions sampled 64 at a time still count as
+    10,000. Read-only.
+
+    Leaves, opaque objects and objects already met are dropped before they
+    are queued, and a path string is built only when a container is
+    visited, so the walk's own allocation is bounded by the containers it
+    visits, not by every element it looks at.
     """
     t0 = time.monotonic()
     seen: set = set()
     rows: Dict[Tuple[str, str], List[float]] = {}
-    queue = collections.deque()
+    # (parent path, suffix, object, weight, is_root)
+    queue: collections.deque = collections.deque()
+
+    def push(parent: str, suffix: str, obj: object, weight: float) -> None:
+        if isinstance(obj, _LEAF) or isinstance(obj, _OPAQUE) or id(obj) in seen:
+            return
+        queue.append((parent, suffix, obj, weight, False))
+
     for path, obj in roots:
-        queue.append((path, obj, True))
+        queue.append((path, "", obj, 1.0, True))
     visits = 0
     skipped = 0
     while queue and visits < max_visits:
-        path, obj, is_root = queue.popleft()
-        if isinstance(obj, _LEAF) or id(obj) in seen:
-            continue
-        if not is_root and isinstance(obj, _OPAQUE):
+        parent, suffix, obj, weight, is_root = queue.popleft()
+        if id(obj) in seen or (is_root and isinstance(obj, _LEAF)):
             continue
         seen.add(id(obj))
         visits += 1
+        path = parent + suffix
         try:
-            kids: List[Tuple[str, object]] = []
             n: Optional[int] = None
             elems: List[object] = []
             if isinstance(obj, dict):
                 n = len(obj)
                 head = list(itertools.islice(iter(obj.items()), sample))
                 keyed = n > KEYED
+                w = weight * n / len(head) if head else weight
                 for k, v in head:
-                    name = "*" if keyed or not isinstance(k, str) else k
-                    kids.append((f"{path}[{name}]", v))
-                    elems.append(k)
                     elems.append(v)
+                    if keyed or not isinstance(k, str):
+                        push(path, "[*]", v, w)
+                    elif not (isinstance(v, _LEAF) or isinstance(v, _OPAQUE)):
+                        push(path, f"[{k}]", v, w)
             elif isinstance(obj, _SEQ):
                 n = len(obj)
-                head = list(itertools.islice(iter(obj), sample))
-                kids = [(f"{path}[*]", v) for v in head]
-                elems = head
+                elems = list(itertools.islice(iter(obj), sample))
+                w = weight * n / len(elems) if elems else weight
+                for v in elems:
+                    push(path, "[*]", v, w)
             else:
                 # object.__getattribute__: a class's own __getattr__ /
                 # __getattribute__ (lazy proxies) never runs from the walk.
@@ -137,23 +154,21 @@ def census(roots: Iterable[Tuple[str, object]], *, max_visits: int = MAX_VISITS,
                     attrs = None
                 if isinstance(attrs, dict):
                     for k, v in list(attrs.items()):
-                        kids.append((f"{path}.{k}", v))
+                        if not (isinstance(v, _LEAF) or isinstance(v, _OPAQUE)):
+                            push(path, f".{k}", v, weight)
                 for name in getattr(type(obj), "__slots__", ()) or ():
                     if isinstance(name, str):
                         try:
-                            kids.append((f"{path}.{name}", object.__getattribute__(obj, name)))
+                            v = object.__getattribute__(obj, name)
                         except AttributeError:
-                            pass
+                            continue
+                        push(path, f".{name}", v, weight)
             if n is not None:
-                est = sys.getsizeof(obj) + n * _sample_size(elems if not isinstance(obj, dict)
-                                                            else elems[1::2])
-                row = rows.setdefault((path, type(obj).__name__), [0, 0, 0.0])
-                row[0] += 1
-                row[1] += n
-                row[2] += est
-            for kid in kids:
-                if id(kid[1]) not in seen:
-                    queue.append((kid[0], kid[1], False))
+                est = sys.getsizeof(obj) + n * _sample_size(elems)
+                row = rows.setdefault((path, type(obj).__name__), [0.0, 0.0, 0.0])
+                row[0] += weight
+                row[1] += weight * n
+                row[2] += weight * est
         except Exception:
             # Another thread resized the container while it was read
             # (RuntimeError on a free-threaded build), or a property raised:
@@ -167,7 +182,8 @@ def census(roots: Iterable[Tuple[str, object]], *, max_visits: int = MAX_VISITS,
         "truncated": bool(queue),
         "skipped": skipped,
         "rows": [
-            {"path": p, "type": t, "count": int(c), "len": int(n), "bytes": int(b)}
+            {"path": p, "type": t, "count": int(round(c)), "len": int(round(n)),
+             "bytes": int(b)}
             for (p, t), (c, n, b) in ranked
         ],
     }
@@ -186,8 +202,13 @@ def _rss_kb() -> Dict[str, int]:
     return out
 
 
-def format_line(result: dict, rss: Mapping[str, int], top: int = TOP) -> str:
+def format_line(result: dict, rss: Mapping[str, int], top: int = TOP,
+                rss_after: Optional[Mapping[str, int]] = None) -> str:
+    """One log line. ``rss`` is read before the pass and ``rss_after`` after
+    it, so the pass's own allocation shows apart from the daemon's curve."""
     mem = " ".join(f"{k}={v // 1024}MB" for k, v in rss.items())
+    if rss_after and "VmRSS" in rss_after:
+        mem += f" rss_after={rss_after['VmRSS'] // 1024}MB"
     head = "; ".join(
         f"{r['path']} {r['type']} n={r['len']} x{r['count']} ~{r['bytes'] // (1 << 20)}MB"
         for r in result["rows"][:top]
@@ -231,7 +252,9 @@ class HeapCensusClock:
                 await task
 
     def pass_once(self) -> str:
-        line = format_line(census(list(self.roots())), _rss_kb())
+        before = _rss_kb()
+        result = census(list(self.roots()))
+        line = format_line(result, before, rss_after=_rss_kb())
         self.last = line
         log.info("%s", line)
         return line
