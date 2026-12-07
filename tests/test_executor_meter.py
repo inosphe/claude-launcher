@@ -283,3 +283,16 @@ def test_the_longest_queue_wait_is_kept_for_the_pool_and_the_window():
     assert second["max_wait_s"] == 0.5
     assert meter.summary()["max_wait_s"] == 2.5
     assert "max_wait=0.50s" in executor_meter.window_lines({"p": second})[0]
+
+
+def test_the_cflow_watch_store_thread_is_metered_under_its_name():
+    """Its queue waits show in ``/api/daemon/executor`` (claunch-lrt95.6.1)."""
+    async def main():
+        pools.install(asyncio.get_running_loop(), {})
+        return await pools.on(pools.cflow_watch_store(),
+                              lambda: threading.current_thread().name)
+
+    name = asyncio.run(main())
+    assert name.startswith(pools.CFLOW_WATCH_STORE)
+    pool = executor_meter.snapshot(limit=None)["pools"][pools.CFLOW_WATCH_STORE]
+    assert pool["calls"] == 1 and "max_wait_s" in pool

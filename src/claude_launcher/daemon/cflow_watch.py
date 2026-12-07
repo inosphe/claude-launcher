@@ -73,6 +73,9 @@ log = logging.getLogger(__name__)
 #: pace a person can read; the per-watcher block carries everything that
 #: moved in between, so a slower cadence costs latency, not events.
 INTERVAL = 10.0
+#: How long the daemon's shutdown waits for the subscription writes still
+#: queued on the store thread (:func:`pools.cflow_watch_store`).
+FLUSH_TIMEOUT = 5.0
 
 #: Subscriptions per watcher, and watched rows per delivery. Both exist so one
 #: watcher cannot turn the daemon into a broadcast amplifier.
@@ -204,6 +207,48 @@ class WatchBoard:
         #: moving rows than :data:`MAX_TARGETS_PER_TICK` reads all of them in
         #: turn instead of the first eight for ever.
         self._start: Dict[str, int] = {}
+        #: Whether the subscription writes run on the store thread. Off until
+        #: :meth:`start` (the daemon's startup): a test that drives the board
+        #: directly still sees the file right after the call that changed it.
+        self._serial = False
+
+    # -- store -------------------------------------------------------------
+    # Every change of a watcher's rows is a read, a change and a write of its
+    # ledger. They all run on one thread (pools.cflow_watch_store), in the
+    # order they were asked for: off the loop, so a slow disk does not stall
+    # it, and on one thread, so a tick never writes back rows it read before
+    # a subscribe or a settled delivery changed them (claunch-lrt95.6.1).
+    async def _store(self, func, *args, **kwargs):
+        if not self._serial:
+            return func(*args, **kwargs)
+        return await pools.on(pools.cflow_watch_store(), func, *args, **kwargs)
+
+    def _store_later(self, func, *args) -> None:
+        """Queue ``func`` on the store thread without waiting for it."""
+        if not self._serial:
+            func(*args)
+            return
+
+        def job() -> None:
+            try:
+                func(*args)
+            except Exception:  # noqa: BLE001 - a failed save is a retry
+                log.exception("cflow watch: store job %s failed",
+                              getattr(func, "__name__", func))
+
+        pools.cflow_watch_store().submit(job)
+
+    async def flush(self, timeout: float = FLUSH_TIMEOUT) -> bool:
+        """Wait until every write queued before this call is on disk."""
+        if not self._serial:
+            return True
+        try:
+            await asyncio.wait_for(
+                pools.on(pools.cflow_watch_store(), lambda: None), timeout)
+        except asyncio.TimeoutError:
+            log.warning("cflow watch: store flush timed out after %.1fs", timeout)
+            return False
+        return True
 
     # -- auto rows ---------------------------------------------------------
     def _child_rows_enabled(self) -> bool:
@@ -568,6 +613,10 @@ class WatchBoard:
         advanced it while this block was waiting for a terminal.
         """
         self._inflight.get(watcher, set()).difference_update(sent)
+        self._store_later(self._settle_rows, watcher, updated, sent, delivered)
+
+    def _settle_rows(self, watcher: str, updated: List[dict], sent: Set[str],
+                     delivered: bool) -> None:
         fresh = {r.get("target"): r for r in updated}
         kept = []
         for row in self.subscriptions(watcher):
@@ -594,6 +643,23 @@ class WatchBoard:
         changed = {u.get("target"): u for r, u in zip(rows, updated) if u != r}
         return [changed.get(r.get("target"), r) for r in self.subscriptions(watcher)]
 
+    def _save_changed(self, watcher: str, rows: List[dict],
+                      updated: List[dict]) -> None:
+        self._save(watcher, self._merge_changed(watcher, rows, updated))
+
+    def _refresh(self, watcher: str, enabled: bool) -> List[dict]:
+        """The stored rows with the auto rows in line with the tree, saved
+        when that changed them. One store job, so nothing lands in between."""
+        stored = self.subscriptions(watcher)
+        try:
+            rows = self.sync_auto(watcher, stored, enabled=enabled)
+        except Exception:  # noqa: BLE001 - explicit rows still deliver
+            log.exception("cflow watch: auto rows for %r failed", watcher)
+            rows = stored
+        if rows != stored:
+            self._save(watcher, rows)
+        return rows
+
     @periodic_stats.measured(periodic_stats.CFLOW_WATCH_TICK)
     async def tick(self) -> None:
         """One pass: deliver what moved, advance the cursors that landed.
@@ -607,20 +673,13 @@ class WatchBoard:
             watcher = session.sdef.name
             if getattr(session, "exited", False):
                 continue
-            stored = self.subscriptions(watcher)
-            try:
-                rows = self.sync_auto(watcher, stored, enabled=enabled)
-            except Exception:  # noqa: BLE001 - explicit rows still deliver
-                log.exception("cflow watch: auto rows for %r failed", watcher)
-                rows = stored
-            if rows != stored:
-                self._save(watcher, rows)
+            rows = await self._store(self._refresh, watcher, enabled)
             if not rows:
                 continue
             lines, updated, sent = await pools.background(self._lines, watcher, rows)
             if not lines:
                 if updated != rows:
-                    self._save(watcher, self._merge_changed(watcher, rows, updated))
+                    await self._store(self._save_changed, watcher, rows, updated)
                 continue
             block = watch_core.compose_block(watcher, lines)
             # What the lines are, for a ``cflow_watch`` entry of mode attach
@@ -641,7 +700,7 @@ class WatchBoard:
                     log.exception("cflow watch delivery to %r failed", watcher)
                     accepted = False
                 if accepted:
-                    self._save(watcher, self._merge_changed(watcher, rows, updated))
+                    await self._store(self._save_changed, watcher, rows, updated)
                 else:
                     log.info("cflow watch: wake queue refused %r; cursor kept", watcher)
                 await asyncio.sleep(0)
@@ -677,6 +736,7 @@ class WatchBoard:
             await asyncio.sleep(0)
 
     def start(self) -> None:
+        self._serial = True
         if self._task is None:
             self._task = asyncio.get_running_loop().create_task(self._run())
 
@@ -686,6 +746,7 @@ class WatchBoard:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
+        await self.flush()
 
     async def _run(self) -> None:
         while True:
@@ -735,7 +796,7 @@ class WatchBoard:
         if kinds is not None and not isinstance(kinds, list):
             return _error(400, "kinds must be a list of event names")
         try:
-            row = await asyncio.to_thread(self.subscribe, watcher, target, kinds)
+            row = await self._store(self.subscribe, watcher, target, kinds)
         except WatchError as exc:
             return _error(exc.status, str(exc))
         except Exception as exc:  # noqa: BLE001
@@ -748,7 +809,7 @@ class WatchBoard:
         target = str(body.get("target") or "")
         if not watcher or not target:
             return _error(400, "session and target are required")
-        removed = await asyncio.to_thread(self.unsubscribe, watcher, target)
+        removed = await self._store(self.unsubscribe, watcher, target)
         return web.json_response({"removed": removed})
 
 

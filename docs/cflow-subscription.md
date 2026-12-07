@@ -199,5 +199,6 @@ P6의 발생 조건은 확인했다: `session_exited` 훅은 자식 종료를 �
 | 런 종료 | 상태가 `done`/`aborted`/`failed`로 바뀌면 한 번 알린다(`run ended`). 보고 없이 끝난 런이 관제 세션이 놓치던 자리다 | P6·P11 |
 | 세션 소멸 | 대상 세션이 사라지면 한 번 알린다(`is gone`). 구독은 남겨 두어 세션이 돌아오면 다시 붙는다 | P11 |
 | 읽기 비용 | 파일 변경 토큰(`cflow_watch.token`)이 같으면 그 tick은 슬롯을 읽지 않는다. 걸러진 tick도 커서를 저장하므로 조용한 런이 매 tick 체크포인트를 다시 읽지 않는다 | 관측: 커서가 `:3`에 머물던 결함 |
+| 기록 쓰기 | 구독 추가·해제, tick의 저장, 배달 정산은 읽기·수정·쓰기 한 묶음씩 스레드 1개짜리 실행기(`cflow-watch-store`)에서 요청 순서대로 돈다. 이벤트 루프는 결과를 기다리기만 하고, 한 작업이 다른 작업의 읽기와 쓰기 사이에 끼지 않아 tick이 구독 추가 전에 읽은 행으로 새 구독을 덮지 않는다. `loops.json`의 `loops`·`watch` 두 키는 세션별 잠금으로 직렬화된다. 데몬 종료 때 대기 중인 쓰기를 최대 5 s 기다린다(`FLUSH_TIMEOUT`) | claunch-lrt95.6.1(갱신 손실 경합, 디스크 지연 시 루프 정지) |
 | 상한 | 구독자당 구독 16, tick당 대상 8, 배달당 이벤트 40 | `MAX_SUBSCRIPTIONS`·`MAX_TARGETS_PER_TICK`·`BATCH_LIMIT` |
 | 배달 경로 | `Session.queue_delivery`(터미널이 빌 때까지 대기). held·복원 중인 세션은 durability 있는 wake 큐가 받으므로 접수로 확정한다 | mesh `owed` 회계를 우회하지 않기 위해 |

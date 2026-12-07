@@ -24673,7 +24673,11 @@ async def h_session_loop_add(request: web.Request) -> web.Response:
             return json_error(400, "'expires_in' must be a number of seconds")
     refs = body.get("refs")
     try:
-        entry = loops.add(
+        # Off the loop: the write waits on the session's doc lock, which the
+        # cflow-watch store thread holds through a slow watch save
+        # (claunch-lrt95.6.1).
+        entry = await asyncio.to_thread(
+            loops.add,
             name,
             what,
             resume_when=str(body.get("resume_when") or ""),
@@ -24694,7 +24698,7 @@ async def h_session_loop_close(request: web.Request) -> web.Response:
     body = await _json_body(request)
     loop_id = request.match_info["loop"]
     note = str(body.get("note") or "")
-    entry = loops.close(name, loop_id, note=note)
+    entry = await asyncio.to_thread(loops.close, name, loop_id, note=note)
     if entry is None:
         # ``reply:`` waits are derived from the mesh's response watches, so
         # they have no stored row for ``close`` to find -- the wait ends by

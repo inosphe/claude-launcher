@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -110,6 +111,25 @@ def _load(session: str) -> List[dict]:
     return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
 
 
+#: One lock per session's ledger: ``loops`` and ``watch`` share the file and
+#: each write is a read, a change and a write of the whole document, so two
+#: writers on different threads (the cflow watch store thread and a loop
+#: entry written from a request) would otherwise drop each other's key.
+#: Every read-modify-write of ``loops`` (add, close, close_where) holds it
+#: from its read to its write, since those run both on the loop and on
+#: worker threads; re-entrant so their inner :func:`_save` takes it again.
+_doc_locks: Dict[str, threading.RLock] = {}
+_doc_locks_guard = threading.Lock()
+
+
+def _doc_lock(session: str) -> threading.RLock:
+    with _doc_locks_guard:
+        lock = _doc_locks.get(session)
+        if lock is None:
+            lock = _doc_locks[session] = threading.RLock()
+        return lock
+
+
 def _write_doc(session: str, doc: dict) -> None:
     path = ledger_file(session)
     text = json.dumps(doc, ensure_ascii=False, indent=1)
@@ -119,9 +139,10 @@ def _write_doc(session: str, doc: dict) -> None:
 
 
 def _save(session: str, rows: List[dict]) -> None:
-    doc = _read_doc(session)
-    doc["loops"] = rows
-    _write_doc(session, doc)
+    with _doc_lock(session):
+        doc = _read_doc(session)
+        doc["loops"] = rows
+        _write_doc(session, doc)
 
 
 def watch_rows(session: str) -> List[dict]:
@@ -131,9 +152,10 @@ def watch_rows(session: str) -> List[dict]:
 
 
 def save_watch(session: str, rows: List[dict]) -> None:
-    doc = _read_doc(session)
-    doc["watch"] = rows
-    _write_doc(session, doc)
+    with _doc_lock(session):
+        doc = _read_doc(session)
+        doc["watch"] = rows
+        _write_doc(session, doc)
 
 
 def is_open(entry: dict) -> bool:
@@ -175,6 +197,14 @@ def add(
     ttl = float(expires_in) if expires_in is not None else DEFAULT_TTL_SECS
     if ttl <= 0:
         raise ValueError("'expires_in' must be a positive number of seconds")
+    with _doc_lock(session):
+        return _add_locked(session, what, now, ttl, resume_when, then, refs,
+                           kind, key)
+
+
+def _add_locked(session: str, what: str, now: datetime, ttl: float,
+                resume_when: str, then: str, refs: Optional[dict], kind: str,
+                key: Optional[str]) -> dict:
     rows = _load(session)
     entry: Optional[dict] = None
     if key:
@@ -206,13 +236,14 @@ def add(
 
 def close(session: str, loop_id: str, note: str = "") -> Optional[dict]:
     """Close one entry by id. ``None`` when there is no such open entry."""
-    rows = _load(session)
-    for entry in rows:
-        if entry.get("id") == loop_id and is_open(entry):
-            entry["closed_at"] = _iso(utcnow())
-            entry["closed_note"] = " ".join(str(note or "").split())
-            _save(session, rows)
-            return dict(entry)
+    with _doc_lock(session):
+        rows = _load(session)
+        for entry in rows:
+            if entry.get("id") == loop_id and is_open(entry):
+                entry["closed_at"] = _iso(utcnow())
+                entry["closed_note"] = " ".join(str(note or "").split())
+                _save(session, rows)
+                return dict(entry)
     return None
 
 
@@ -220,16 +251,17 @@ def close_where(
     session: str, predicate: Callable[[dict], bool], note: str = ""
 ) -> List[dict]:
     """Close every open entry ``predicate`` accepts; returns what was closed."""
-    rows = _load(session)
-    closed: List[dict] = []
-    stamp = _iso(utcnow())
-    for entry in rows:
-        if is_open(entry) and predicate(entry):
-            entry["closed_at"] = stamp
-            entry["closed_note"] = " ".join(str(note or "").split())
-            closed.append(dict(entry))
-    if closed:
-        _save(session, rows)
+    with _doc_lock(session):
+        rows = _load(session)
+        closed: List[dict] = []
+        stamp = _iso(utcnow())
+        for entry in rows:
+            if is_open(entry) and predicate(entry):
+                entry["closed_at"] = stamp
+                entry["closed_note"] = " ".join(str(note or "").split())
+                closed.append(dict(entry))
+        if closed:
+            _save(session, rows)
     return closed
 
 
