@@ -53,7 +53,7 @@ refs 디렉터리의 수정 시각)을 쓴다. 저장소의 `git worktree list`�
 |---|---|
 | `worktree` | `claunch worktree`(`cli_worktree._sessions`) |
 | `occupancy` | cflow 점유 판정(`cflow/checkout.py`의 `inspect`·`occupant`), `claunch workspace check`의 occupancy 축 |
-| `timeline` | 타임라인 수집기(`timeline/collect.py`) |
+| `timeline` | 읽는 쪽 없음. 타임라인 수집기(`timeline/collect.py`)가 쓰던 프리셋이고, 그 기능은 claunch-29dda에서 제거됐다. 프리셋 정리는 후속 이슈다 |
 | `picker` | 스폰 위저드의 세션 목록. 부모 한 세션의 전체 정의는 `GET /api/sessions/{name}`으로 읽는다 |
 
 `work_cwd`·`work_cwd_error`·`branch`는 `info()`에 없는 키라 라우트가 전체 행과 같은

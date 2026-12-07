@@ -853,14 +853,7 @@ globalThis.CanvasPage = (() => {
     frame.body.append(t.screen, t.termHost, t.log, t.procs);
     frame.grip.addEventListener("pointerdown", (ev) => startDrag(ev, t, "size"));
     frame.head.addEventListener("pointerdown", (ev) => startDrag(ev, t, "move"));
-    node.addEventListener("pointerdown", () => {
-      attn("tile.click", name);
-      focusTile(name);
-    }, true);
-    // Keyboard focus into the tile (its grid's textarea, a header control):
-    // the attention log's `tile.focus`. A tile that is only visible files
-    // nothing (claunch-5cijd.11).
-    node.addEventListener("focusin", () => attn("tile.focus", name));
+    node.addEventListener("pointerdown", () => focusTile(name), true);
     // Every way the grid's box can change — the grip, ⤢, a header that grows
     // or folds above it, the window, the capture giving way to the grid —
     // refits it, the way the session window's `#terminal` does (the same
@@ -1581,24 +1574,9 @@ globalThis.CanvasPage = (() => {
     savePreset();
   }
 
-  /* One attention event about a tile (attention.js); nothing when the
-     module is not on the page. */
-  function attn(kind, name, pane) {
-    const a = globalThis.ClaunchAttention;
-    if (a && typeof a.note === "function") {
-      // A tile is the session itself (`pane: "canvas"`); a panel window names
-      // its pane, with the same ref shape the session screen's panes file
-      // (`<kind>:<session>`).
-      a.note(kind, pane
-        ? { session: name, pane, ref: pane + ":" + name }
-        : { session: name, pane: "canvas", ref: "s:" + name });
-    }
-  }
-
   function toggleMax(t) {
     if (!t) return;
     if (!t.maxed) {
-      attn("tile.maximize", t.session);
       t.before = { ...t.box };
       const rect = boardRect();
       t.box = { w: Math.max(pool.MIN_W, Math.round(rect.width - 24)),
@@ -1766,13 +1744,11 @@ globalThis.CanvasPage = (() => {
     // like a press on a tile is (focusTile): a reload restores the order the
     // reader left, panels included.
     node.addEventListener("pointerdown", () => focusPanel(w), true);
-    node.addEventListener("focusin", () => attn("panel.focus", session, w.kind));
     // A window that opens is the pane the reader asked for, so it comes up
     // the way a press on it does; a restore re-orders everything afterwards.
     frontPanel(w);
     paintPanelBox(w);
     drawPanel(w);
-    attn("panel.open", session, w.kind);
     paintPaneButtons(session);
     savePreset();
     return w;

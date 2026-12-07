@@ -61,8 +61,9 @@ PARENT_STATES = ("removed", "archived", "exited", "other-project", "filtered")
 #: session stands and whether it is alive. The location record and
 #: ``quick_fork_of`` are on it because workspace_check judges standing from
 #: records, not from ``work_cwd``, and short-circuits a quick-fork to ``ro``
-#: without asking the daemon (claunch-fnu6g F). ``timeline`` is the timeline
-#: collector's session document (timeline/collect.py ``sessions``);
+#: without asking the daemon (claunch-fnu6g F). ``timeline`` was the timeline
+#: collector's session document; that collector left with the timeline
+#: (claunch-29dda) and the preset has no in-tree reader;
 #: ``picker`` is the spawn wizard's session list (wizard.py
 #: ``DaemonSources.sessions``) -- a parent's full definition is read with
 #: ``GET /api/sessions/{name}``. Added for claunch-pxir7.4.

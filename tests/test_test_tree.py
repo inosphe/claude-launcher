@@ -332,9 +332,9 @@ def test_when_changed_is_a_non_empty_list_on_a_critical_node(node):
 ])
 def test_the_repository_gate_node_is_critical_only_for_a_gate_change(changed, gates):
     """claunch-hnv43: the gate's tests run in full when the change touches the
-    gate, and are sampled otherwise. The timeline node stays unconditional."""
+    gate, and are sampled otherwise."""
     tree = test_tree.load_tree(ROOT, changed)
-    assert tree.critical == {"test-gates": gates, "timeline": True}
+    assert tree.critical == {"test-gates": gates}
 
 
 # -- receipts -------------------------------------------------------------

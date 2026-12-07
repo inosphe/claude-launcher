@@ -10,7 +10,6 @@
 <link rel="stylesheet" href="static/operator_fab.css">
 <link rel="stylesheet" href="static/chat.css">
 <link rel="stylesheet" href="static/chat-mode.css">
-<link rel="stylesheet" href="static/ctxsum/path.css" data-theme-own>
 <!-- After the sheets: it rewrites their colours for the light theme before
      the first paint (theme.js). -->
 <script src="static/theme.js"></script>
@@ -402,8 +401,7 @@
       <a href="#/new" data-page="new"><span>+</span>New</a>
       <a href="#/fleet" data-page="fleet"><span>⋔</span>Fleet</a>
       <a href="#/canvas" data-page="canvas"><span>▩</span>Canvas</a>
-      <a href="#/context" data-page="context"><span>⌥</span>Context</a>
-      <a href="#/timeline" data-page="timeline"><span>⟿</span>Timeline</a>
+      <a href="#/work" data-page="work"><span>⧉</span>Work</a>
       <a href="#/mesh" data-page="meshes"><span>◉</span>Mesh</a>
       <a href="#/chat" data-page="chat"><span>✉</span>Chat<span id="chat-nav-badge" class="chat-badge-count" hidden></span></a>
       <a href="#/threads" data-page="threads"><span>☰</span>Threads</a>
@@ -2138,7 +2136,10 @@
          FIFO queue waiting behind them. Queue entries may be cancelled here;
          acquire/release stay with the processes whose test runs own grants. -->
     <div id="window-view" class="hidden"></div>
-    <div id="timeline-view" class="hidden"></div>
+    <!-- The work board (claunch-29dda): every task tree -- a root session
+         and the sessions spawned under it -- and the one queue of what waits
+         on the person; drawn by workboard-page.js from GET /api/workboard. -->
+    <div id="work-view" class="hidden"></div>
     <div id="stats-view" class="hidden"></div>
     <!-- Every session on one time axis: creation to exit, state, lifetime
          and cflow state, narrowed by project and mesh/workspace; drawn by
@@ -2317,7 +2318,6 @@
 <script src="static/sweep-warn.js"></script>
 <script src="static/quietdom.js"></script>
 <script src="static/morph.js"></script>
-<script src="static/attention.js"></script>
 <script src="static/vendor/xterm.js"></script>
 <script src="static/vendor/addon-fit.js"></script>
 <script src="static/vendor/addon-webgl.js"></script>
@@ -2371,8 +2371,7 @@
 <script src="static/render-meter.js"></script>
 <script src="static/p2p.js"></script>
 <script src="static/float-pool.js"></script>
-<script src="static/ctxsum/path.js"></script>
-<script src="static/attnpanel.js"></script>
+<script src="static/workboard-page.js"></script>
 <script src="static/session-header.js"></script>
 <script src="static/term-view.js"></script>
 <script src="static/term-fit.js"></script>

@@ -950,6 +950,7 @@ CHECKS = [
         "chat_check.js",
         "worktreespage_check.js",
         "artifacts_check.js",
+        "workboard_check.js",
         "commitpage_check.js",
         "chartpage_check.js",
         "hivepage_check.js",
@@ -1070,7 +1071,6 @@ BROWSER_CHECKS = [
         "canvastile_browser.cjs",
         "canvaspanel_browser.cjs",
         "canvasstack_browser.cjs",
-    "attention_browser.cjs",
         "toolbaroverflow_browser.cjs",
         "toolbarrefit_browser.cjs",
         "observer_browser.cjs",
@@ -1165,13 +1165,8 @@ BROWSER_CHECKS = [
         "sessiontooltip_browser.cjs",
         "skipconfirm_browser.cjs",
         "meshpayload_browser.cjs",
-        "timelinecursor_browser.cjs",
         "bootroute_browser.cjs",
-        "ctxsumpage_browser.cjs",
-        "ctxsumwin_browser.cjs",
-        "attnpath_browser.cjs",
-        "attnpanel_browser.cjs",
-        "attntip_browser.cjs",
+        "workboard_browser.cjs",
         "forkmerge_browser.cjs",
 ]
 
@@ -2678,49 +2673,30 @@ def test_no_search_anything_function_takes_a_parameter_named_tr():
     assert not hits, "a parameter named tr hides the translation function:\n" + "\n".join(hits)
 
 
-def test_context_tree_page_is_registered():
-    """claunch-5cijd.5: the context tree is its own page under static/ctxsum/.
-    Since claunch-5cijd.19 the dashboard shows the attention path in a panel
-    of its own document (attnpanel.js mounts ctxsum/path.js, no iframe) and
-    #/context opens it. What the page and the panel do is measured by
-    ctxsumpage_browser.cjs, attnpath_browser.cjs and attnpanel_browser.cjs;
-    this pins the registration."""
+def test_work_board_page_is_registered():
+    """claunch-29dda: #/work is the work board (workboard-page.js over
+    GET /api/workboard). It replaced #/timeline and #/context: both nav
+    entries, their pages and their scripts are gone, and the two old
+    addresses open the work board."""
     static = Path(__file__).resolve().parents[1] / "src" / "claude_launcher" / "web" / "static"
-    # claunch-5cijd.12: index.html is the attention path page (path.js,
-    # path.css, measured by attnpath_browser.cjs); the tree moved to tree.html
-    # and stays, linked from the new page, until .14 removes it
-    for name in ("index.html", "path.js", "path.css", "tree.html", "app.js", "style.css"):
-        assert (static / "ctxsum" / name).is_file(), name
-    entry = (static / "ctxsum" / "index.html").read_text(encoding="utf-8")
-    assert '<script src="path.js"></script>' in entry
-    assert "<body data-attnpath-standalone>" in entry
-    # the page's header (and its link to the tree) is path.js's SKELETON
-    path_js = (static / "ctxsum" / "path.js").read_text(encoding="utf-8")
-    assert 'SKELETON(opts.treeHref || "tree.html")' in path_js
-    tree = (static / "ctxsum" / "tree.html").read_text(encoding="utf-8")
-    assert '<script src="app.js"></script>' in tree
+    for gone in ("ctxsum", "timeline"):
+        assert not (static / gone).exists(), gone
+    for gone in ("attention.js", "attnpanel.js"):
+        assert not (static / gone).exists(), gone
     html = (static / "index.html").read_text(encoding="utf-8")
     nav = re.findall(r'<a href="(#/[^"]*)" data-page="([^"]+)"', html)
-    assert ("#/context", "context") in nav
-    assert 'id="context-view"' not in html
-    # data-theme-own: the sheet carries its own light and dark palettes and
-    # theme.js leaves it out of the inversion (claunch-5cijd.20)
-    assert '<link rel="stylesheet" href="static/ctxsum/path.css" data-theme-own>' in html
-    theme_js = (static / "theme.js").read_text(encoding="utf-8")
-    assert '"themeOwn" in node.dataset' in theme_js
+    assert ("#/work", "work") in nav
+    assert not [n for n in nav if n[1] in ("context", "timeline")]
+    assert 'id="work-view"' in html and 'id="timeline-view"' not in html
     scripts = re.findall(r'<script src="([^"]+)"></script>', html)
-    # the panel's module before the panel, both before app.js
-    assert scripts.index("static/ctxsum/path.js") < scripts.index("static/attnpanel.js") < scripts.index("static/app.js")
+    assert "static/workboard-page.js" in scripts
+    assert not [s for s in scripts if "ctxsum" in s or "attn" in s or "attention" in s]
     js = (static / "app.js").read_text(encoding="utf-8")
-    assert 'if (parts[0] === "context") return { page: "context" };' in js
-    assert 'case "context": openContextPage(); break;' in js
-    assert 'context: "context-view",' not in js
-    assert 'globalThis.AttnPanel.open();' in js
-    assert 'frame.src = "static/ctxsum/index.html";' not in js
-    page = (static / "ctxsum" / "app.js").read_text(encoding="utf-8")
-    # the two touch kinds the ASSIGN names: the window is "open", the panel "panel"
-    assert 'touch(session, "open")' in page or 'kind: "open"' in page
-    assert '"panel"' in page
+    assert 'case "work": showView("work"); globalThis.WorkboardPage.open(); break;' in js
+    assert 'work: "work-view",' in js
+    assert 'globalThis.WorkboardPage?.stop();' in js
+    for gone in ("openTimelinePage", "openContextPage", "AttnPanel", "ClaunchAttention", "attnNote"):
+        assert gone not in js, gone
 
 
 def test_both_thread_pages_mark_a_jump_with_a_rule():

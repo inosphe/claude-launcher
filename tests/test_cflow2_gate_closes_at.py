@@ -9,21 +9,18 @@ as one that waits forever (claunch-pgsuo).
 
 ``closes_at`` carries that value out on all three surfaces the issue names:
 ``runtime.status`` (asks and choices), the daemon's rail answer (and with
-it ``gates.db``'s card and ``/api/gates``), and the timeline's gate row.
+it ``gates.db``'s card and ``/api/gates``), and the work board's gate row.
 It is a *different* field from ``deadline`` on purpose: one is when the
 responder group gives up, the other is when the window shuts.
 """
 
 from __future__ import annotations
 
-import asyncio
-import json
 import textwrap
 
 import pytest
 
 from claude_launcher.cflow2 import executors, frontend, runtime
-from claude_launcher.timeline import collect as collect_mod, projection
 
 T0 = 1_000_000.0
 SCOPE = "w1"
@@ -207,54 +204,28 @@ def test_a_rail_answer_without_a_window_has_no_closes_at_key(tmp_path):
     assert entry["opened_at"] == T0
 
 
-# ── the timeline ──────────────────────────────────────────────────────────
+# ── the work board ────────────────────────────────────────────────────────
 
 
-class _StubClient:
-    def __init__(self):
-        self.answers = {}
-        self.calls = []
+def test_a_gate_row_carries_closes_at_onto_the_work_board():
+    """The work board (daemon/workboard.py) shows when a person's gate
+    closes; it reads the registry card's ``closes_at`` (claunch-29dda)."""
+    from claude_launcher.daemon import workboard
 
-    async def get(self, path, **params):
-        self.calls.append((path, params))
-        return self.answers.get(path, {})
-
-
-def test_a_gate_row_carries_the_deadline_the_projection_reads(tmp_path):
-    """``projection.decision_words`` raises ``expiring`` from
-    ``payload.deadline``; a v2 person gate never had that key, so it could
-    never read as about to close (claunch-pgsuo.1)."""
-    from claude_launcher.timeline.ledger import Ledger
-
-    led = Ledger(tmp_path / "ledger.sqlite3")
-    stub = _StubClient()
     closes = T0 + 300
-    stub.answers["/api/gates"] = {"gates": [{
+    (d,) = workboard.gate_decisions([{
         "key": "w1:r1:ask:ask2-x", "session": "w1", "kind": "ask", "cwd": "/w",
         "scope": "w1@main", "item": "ask2-x", "opened_at": T0,
-        "card": {"instance": "gate@2", "label": "gate", "closes_at": closes}}]}
-    asyncio.run(collect_mod.Collector(stub, led).gates())
-    row = led.event("gate:w1:r1:ask:ask2-x")
-    payload = json.loads(row["payload"])
-    assert payload["deadline"] == _iso(closes)
-
-    from datetime import datetime, timezone
-    now = datetime.fromtimestamp(closes - 60, tz=timezone.utc)
-    ev = {"source": row["source"], "title": row["title"], "payload": payload}
-    assert "expiring" in projection.decision_words(ev, now)["words"]
-    later = datetime.fromtimestamp(closes - 3600, tz=timezone.utc)
-    assert "expiring" not in projection.decision_words(ev, later)["words"]
+        "card": {"instance": "gate@2", "label": "gate", "closes_at": closes}}])
+    assert d["closes_at"] == closes
+    assert d["opened_at"] == T0
 
 
-def test_a_gate_row_without_closes_at_has_no_deadline_key(tmp_path):
-    from claude_launcher.timeline.ledger import Ledger
+def test_a_gate_row_without_closes_at_has_none_on_the_work_board():
+    from claude_launcher.daemon import workboard
 
-    led = Ledger(tmp_path / "ledger.sqlite3")
-    stub = _StubClient()
-    stub.answers["/api/gates"] = {"gates": [{
+    (d,) = workboard.gate_decisions([{
         "key": "w1:r1:ask:ask2-y", "session": "w1", "kind": "ask", "cwd": "/w",
         "scope": "w1@main", "item": "ask2-y", "opened_at": T0,
-        "card": {"instance": "gate@3", "label": "gate"}}]}
-    asyncio.run(collect_mod.Collector(stub, led).gates())
-    row = led.event("gate:w1:r1:ask:ask2-y")
-    assert "deadline" not in json.loads(row["payload"])
+        "card": {"instance": "gate@3", "label": "gate"}}])
+    assert d["closes_at"] is None

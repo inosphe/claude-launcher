@@ -13905,77 +13905,6 @@ a.category-ref:hover { text-decoration: underline; }
    the flex item's height as definite, which left the panel in a short strip. */
 #vm-view { flex: 1; display: flex; min-height: 0; padding: 0; position: relative; overflow: hidden; }
 #vm-view > iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: transparent; display: block; }
-/* The decision timeline is its own page framed whole (claunch-al7b9.3),
-   laid out like #vm-view's frame. */
-#timeline-view { flex: 1; display: flex; min-height: 0; padding: 0; position: relative; overflow: hidden; }
-#timeline-view > iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: block; }
-/* The attention path panel (claunch-5cijd.19, static/attnpanel.js): one
-   window of the dashboard's own, outside float-pool, over every page. Its
-   body is the picture's scroll box and the popover's host, so it is
-   position: relative; the picture's own rules are ctxsum/path.css under
-   .attnpath. Maximized it covers the window less a margin (the wide view of
-   d19-page). Minimized (claunch-5cijd.30) the panel is kept where it was,
-   invisible and out of the pointer's way, and #attn-panel-fab stands in
-   for it. */
-.attn-panel {
-  position: fixed; z-index: 900; display: flex; flex-direction: column;
-  min-width: 0; min-height: 0; overflow: hidden;
-  background: #0d1117; border: 1px solid #30363d; border-radius: 8px;
-  box-shadow: 0 14px 40px rgba(0, 0, 0, .6);
-}
-.attn-panel[hidden] { display: none; }
-.attn-panel.attn-panel-max { inset: 8px; width: auto; height: auto; }
-.attn-panel-head {
-  flex: none; display: flex; align-items: center; gap: 6px; padding: 3px 6px 3px 10px;
-  border-bottom: 1px solid #21262d; background: #11151b; color: #c9d1d9;
-  cursor: grab; user-select: none; font-size: 12px;
-}
-.attn-panel.attn-panel-max .attn-panel-head { cursor: default; }
-.attn-panel.attn-panel-dragging .attn-panel-head { cursor: grabbing; }
-.attn-panel-title { flex: 1 1 auto; font-weight: 600; }
-.attn-panel-live { font-size: 11px; color: #8b949e; }
-.attn-panel-live[data-live="push"]::before { content: "● 실시간"; color: #3fb950; }
-.attn-panel-live[data-live="poll"]::before { content: "○ 폴링"; }
-.attn-panel-head button {
-  flex: none; width: 24px; height: 22px; padding: 0; border: 1px solid transparent; border-radius: 4px;
-  background: transparent; color: #c9d1d9; cursor: pointer; font: inherit; line-height: 1;
-}
-.attn-panel-head button:hover, .attn-panel-head button:focus-visible { border-color: #30363d; background: #21262d; }
-.attn-panel-body { flex: 1 1 0; min-height: 0; overflow: auto; position: relative; overscroll-behavior: contain; }
-.attn-panel-body[hidden] { display: none; }
-.attn-panel-grip {
-  position: absolute; right: 0; bottom: 0; width: 14px; height: 14px; cursor: nwse-resize;
-  background: linear-gradient(135deg, transparent 50%, #30363d 50%);
-}
-.attn-panel.attn-panel-max .attn-panel-grip { display: none; }
-.attn-panel.attn-panel-min { visibility: hidden; pointer-events: none; }
-.attn-panel-fab {
-  position: fixed; z-index: 900; display: inline-flex; align-items: center; gap: 6px;
-  height: 32px; padding: 0 12px; border: 1px solid #30363d; border-radius: 16px;
-  background: #11151b; color: #c9d1d9; font-family: inherit; font-size: 12px; font-weight: 600; line-height: 1; cursor: pointer;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, .5); user-select: none; touch-action: none;
-}
-.attn-panel-fab[hidden] { display: none; }
-.attn-panel-fab:hover, .attn-panel-fab:focus-visible { border-color: #58a6ff; background: #161b22; }
-.attn-panel-fab.attn-panel-fab-dragging { cursor: grabbing; }
-.attn-panel-fab-icon { font-size: 14px; }
-/* the open waits' count, the list's 「열린 기다림 N」 (claunch-5cijd.30 SCOPE CHANGE); none at 0 */
-.attn-panel-fab-badge {
-  min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; box-sizing: border-box;
-  background: #d29922; color: #0d1117; font-size: 11px; font-weight: 700; line-height: 18px; text-align: center;
-}
-.attn-panel-fab-badge[hidden] { display: none; }
-@keyframes attn-panel-appear { from { opacity: 0; transform: translateY(8px) scale(.98); } to { opacity: 1; transform: none; } }
-.attn-panel.attn-panel-appear { animation: attn-panel-appear 200ms ease-out; }
-@media (prefers-reduced-motion: reduce) {
-  .attn-panel.attn-panel-appear { animation: none; }
-}
-/* The floating notice cards are the decisions the timeline already lists,
-   and on this page they covered its detail panel and took its clicks
-   (measured on the live daemon, th-4c735a 2026-11-10). */
-body[data-page="timeline"] #notices { display: none; }
-/* The strip's header goes with the strip it anchors on the same page. */
-body[data-page="timeline"] #notice-head { display: none; }
 #hive-view { flex: 1; display: flex; flex-direction: column; overflow: hidden; padding: 18px 22px 12px; min-height: 0; }
 #hive-view .wf-head { display: flex; align-items: baseline; gap: 12px; flex: none; }
 .hive-muted { color: #8b949e; font-size: 12px; }
@@ -15094,3 +15023,67 @@ a.th-work-issue:hover, a.th-work-session:hover { text-decoration: underline; }
 .term-header.landingq-open [data-sh="term-landingq"] {position: absolute; left: 14px; right: var(--tb-reserve, 96px); bottom: 8px;
   max-width: none; height: var(--lq-row); align-items: center;}
 .term-header.landingq-open [data-sh="term-details"] {top: calc(50% - (var(--lq-row) + 8px) / 2);}
+
+/* The work board (#/work, claunch-29dda, workboard-page.js). */
+#work-view { flex: 1; overflow: auto; padding: 14px 20px 24px; min-height: 0; color: #c9d1d9; font-size: 13px; }
+.wb-top { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px 14px; margin-bottom: 10px; }
+.wb-title { margin: 0; font-size: 18px; }
+.wb-summary { color: #8b949e; }
+.wb-project-pick, .wb-refresh, .wb-fold {
+  background: #161b22; color: #c9d1d9; border: 1px solid #30363d; border-radius: 6px;
+  padding: 2px 8px; font: inherit; cursor: pointer;
+}
+.wb-refresh:disabled { opacity: .6; cursor: default; }
+.wb-error { margin: 6px 0; padding: 6px 10px; border: 1px solid #f85149; border-radius: 6px; color: #ffa198; }
+.wb-empty { color: #8b949e; padding: 6px 2px; }
+.wb-section { margin: 14px 0; }
+.wb-section-head { display: flex; align-items: baseline; gap: 8px; margin: 0 0 6px; font-size: 14px; font-weight: 600; cursor: default; }
+details.wb-section > summary { cursor: pointer; }
+.wb-section-count { min-width: 20px; padding: 0 6px; border-radius: 9px; background: #21262d; text-align: center; font-size: 12px; }
+.wb-hint { color: #8b949e; font-weight: 400; font-size: 12px; }
+.wb-list { display: flex; flex-direction: column; gap: 6px; }
+.wb-decision { border: 1px solid #30363d; border-left: 3px solid #d29922; border-radius: 6px; padding: 6px 10px; background: #0d1117; }
+.wb-decision.urgent { border-left-color: #f85149; }
+.wb-decision-head, .wb-decision-where, .wb-tree-head, .wb-node, .wb-resting { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; }
+.wb-decision-title { font-weight: 600; }
+.wb-decision-where { margin-top: 2px; }
+.wb-detail { margin-top: 3px; color: #8b949e; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.wb-kind { font-size: 11px; padding: 0 6px; border-radius: 4px; background: #21262d; color: #e3b341; }
+.wb-kind.k-gate { color: #3fb950; }
+.wb-kind.k-qa, .wb-kind.k-ask { color: #58a6ff; }
+.wb-kind.k-kill, .wb-kind.k-restart { color: #ff7b72; }
+.wb-when { color: #8b949e; font-size: 12px; }
+.wb-deadline { color: #ff7b72; font-size: 12px; }
+.wb-options { color: #8b949e; font-size: 12px; }
+.wb-sep { color: #484f58; }
+.wb-session { color: #58a6ff; text-decoration: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.wb-session:hover { text-decoration: underline; }
+.wb-target, .wb-root { font-weight: 600; }
+.wb-trees { display: flex; flex-direction: column; gap: 8px; }
+.wb-tree { border: 1px solid #30363d; border-radius: 8px; padding: 8px 10px; background: #0d1117; }
+.wb-tree.has-needs { border-color: #9e6a03; }
+.wb-task, .wb-node-task { color: #8b949e; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 60ch; }
+.wb-task { margin-top: 2px; max-width: none; }
+.wb-project, .wb-role { font-size: 11px; padding: 0 6px; border-radius: 4px; border: 1px solid #30363d; color: #8b949e; }
+.wb-counts { color: #8b949e; font-size: 12px; }
+.wb-issue { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
+.wb-issue-id { color: #d2a8ff; text-decoration: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.wb-issue-title { color: #c9d1d9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 52ch; }
+.wb-issue-status { font-size: 11px; color: #8b949e; }
+.wb-issue-status.s-closed { color: #3fb950; }
+.wb-issue-status.s-in_review { color: #e3b341; }
+.wb-nodes { margin-top: 6px; border-top: 1px solid #21262d; padding-top: 4px; display: flex; flex-direction: column; gap: 2px; }
+.wb-node { padding: 2px 6px; border-radius: 4px; }
+.wb-node:hover { background: #161b22; }
+.wb-node.st-ended { opacity: .6; }
+.wb-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; align-self: center; background: #484f58; }
+.wb-dot.st-busy { background: #d29922; }
+.wb-dot.st-idle { background: #3fb950; }
+.wb-dot.st-starting { background: #58a6ff; }
+.wb-state { font-size: 12px; color: #8b949e; }
+.wb-badge { font-size: 11px; padding: 0 6px; border-radius: 9px; }
+.wb-badge.needs { background: #d29922; color: #0d1117; font-weight: 700; }
+.wb-badge.parent { background: #21262d; color: #c9d1d9; }
+.wb-badge.parked { background: #21262d; color: #8b949e; }
+.wb-fold { margin-top: 6px; font-size: 12px; }
+.wb-resting { padding: 4px 8px; border: 1px solid #21262d; border-radius: 6px; }

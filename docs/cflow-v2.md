@@ -662,12 +662,10 @@ ask 레코드의 `expired`에 남긴다. 다음 질문의 라우팅은 같은 �
   쓴다(중첩이면 먼저 닫히는 창이 답이다. 이미 `else`로 간 창은 더 이상 경계가
   아니다). 값을 내는 곳은 `runtime.enclosing_deadline`이고, 레일 답변에서는
   `cflow2_web._rail_closes`가 epoch 초로 바꿔 싣는다. 감싸는 창이 없는 런은 키를
-  아예 넣지 않는다(이 필드가 생기기 전의 payload와 같은 모양). 타임라인의 게이트
-  행은 카드의 `closes_at`을 payload 최상위 `deadline`(ISO)으로 옮겨 실어
-  `projection.decision_words`의 `expiring`(30분 이내)이 v2 사람 게이트에도 서게
-  한다(`timeline/collect._gate_deadline`). 알림 카드는 이 값을 `gate timer` 줄로
-  그린다(`app.js`의 `runGateClockLine`, claunch-kjh99.1). 타임라인 패널에 남은
-  시간을 그리는 일은 `claunch-al7b9.6`이 맡는다.
+  아예 넣지 않는다(이 필드가 생기기 전의 payload와 같은 모양). 작업 보드
+  (`daemon/workboard.py`, claunch-29dda)는 카드의 `closes_at`을 결정 행의
+  `closes_at`으로 실어 「N분 후 마감」을 그린다. 알림 카드는 이 값을 `gate timer` 줄로
+  그린다(`app.js`의 `runGateClockLine`, claunch-kjh99.1).
 - plan 대기의 구분과 기한(claunch-kjh99, claunch-kjh99.1): probe가 `claunch gate
   plan-waiting`인 `wait`의 answer는 kind가 `plan-wait`이고, `gate`가 두 게이트를
   구분한다. probe에 `--scope start`가 있으면 `start`(label `plan`), 없으면

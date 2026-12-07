@@ -651,7 +651,6 @@ def session_category(session) -> str:
     The partition is also re-derived from the fields in places that never
     call this function. This list is not closed — a change to the partition
     has to be carried to them by hand:
-    ``timeline/collect.py`` (its own ``session_category``, for API rows),
     ``cli_sessions`` (its ``_session_row_state``, for rows of an older
     daemon) and ``rag`` (its ``_session_state``, which writes the
     paused/hold/archived markers out as flags for the search rows). The web
@@ -2989,10 +2988,6 @@ class Session(_StateNotified):
         # typed here 20 seconds ago" because a script did would be worse
         # than saying nothing.
         self.last_input_at = _utcnow()
-        # One attention row per burst of typing (claunch-5cijd.11); the
-        # hook does nothing when no daemon installed the log.
-        from . import attention_log
-        attention_log.note_terminal_input(str(self.sdef.name))
         if composing:
             # A mark only *opens* a draft as uncommitted: one arriving after
             # the commit's own bytes must not downgrade text that is

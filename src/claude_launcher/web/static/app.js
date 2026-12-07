@@ -743,9 +743,6 @@ function openControlSocket() {
     // A terminal that reconnected while this socket was down did so on a
     // socket of its own; move it onto a channel now there is one again.
     if (typeof linkPreferChannel === "function") linkPreferChannel();
-    // the attention path panel reads by the ledger's frames again, and once
-    // now for what changed while the socket was down
-    if (globalThis.AttnPanel) globalThis.AttnPanel.link(true);
     // And the canvas reattaches the tiles that hold a budget slot, once, here
     // (contract `claunch-canvas-view-mode-e6w1s` 2.2 「1006」): the control
     // socket's own onopen is the one place a canvas comes back, so a tile
@@ -784,15 +781,7 @@ function controlMessage(sock, ev) {
     // Only the phase is read here, never replayed: it is the field that
     // changes under this socket (claunch-r35k1).
     controlBootRestoring = !!(msg.boot && msg.boot.phase === "restoring");
-    // whether this daemon says when the context ledger changes
-    if (globalThis.AttnPanel) globalThis.AttnPanel.link(true, msg.ledger === true);
     p2pInit(sock, msg);
-    return;
-  }
-  // The context ledger changed (daemon/ledger_push.py, claunch-5cijd.19):
-  // the attention path panel re-reads the parts it names.
-  if (msg.type === "ledger") {
-    if (globalThis.AttnPanel) globalThis.AttnPanel.ledger(msg);
     return;
   }
   // A thread has a new message (daemon/thread_push.py, claunch-b3038): the
@@ -831,8 +820,6 @@ function controlClosed(sock, ev) {
   controlBoot = null;
   controlBootRestoring = false;
   lastBootSeen = null;
-  // the attention path panel polls until the socket is back
-  if (globalThis.AttnPanel) globalThis.AttnPanel.link(false);
   controlAbort("control socket closed");
   latencyStop();
   channelsCarrierGone();
@@ -4372,9 +4359,8 @@ function rememberSessionPins() {
   try { localStorage.setItem(SESSION_PIN_KEY, JSON.stringify(sessionPins)); } catch {}
 }
 
-/* Another document of this browser wrote the pins: another tab, or the
-   session window of the context page (static/ctxsum/), which is this
-   dashboard framed inside this one (claunch-5cijd.10). Take its list, so the
+/* Another document of this browser wrote the pins: another tab, or this
+   dashboard framed inside another document. Take its list, so the
    tab bar shows the pin now and the next pin written here does not write the
    other document's pin away with a list read at load. Guarded: reduced
    harnesses slice this stretch without a window. */
@@ -33624,8 +33610,7 @@ function mobileTitle() {
       ? "workflows · orphans" : flowsSection === "definitions"
       ? "workflows · definitions" : "workflows";
     case "window": return "measurement window";
-    case "timeline": return "decision timeline";
-    case "context": return "맥락 트리";
+    case "work": return "work board";
     case "stats": return "session statistics";
     case "chart": return "session chart";
     case "hive": return "hive";
@@ -34109,7 +34094,7 @@ const VIEWS = {
   meshes: "meshes-view",
   flows: "flows-view",
   window: "window-view",
-  timeline: "timeline-view",
+  work: "work-view",
   stats: "stats-view",
   chart: "chart-view",
   hive: "hive-view",
@@ -34448,16 +34433,6 @@ function openSplit(name, kind = "run", opts) {
   rec.frame = frame;
   rec.body = frame.body;
   splitPanes.set(kind, rec);
-  // The attention log (claunch-5cijd.11): this pane opened, and a focus that
-  // lands in it later is the reader coming back to it. `rec.kind`, not
-  // `kind`: the conversation pane's tabs rename it in place.
-  // Guarded: reduced harnesses slice openSplit() without the helper.
-  const noteAttn = typeof attnNote === "function" ? attnNote : null;
-  if (noteAttn) noteAttn("panel.open", { session: name, pane: kind, ref: kind + ":" + name });
-  if (noteAttn && rec.body && rec.body.addEventListener) {
-    rec.body.addEventListener("focusin", () => noteAttn("panel.focus",
-      { session: rec.name, pane: rec.kind, ref: rec.kind + ":" + rec.name }));
-  }
   const body = rec.body;
   // The briefing card (claunch-arhf5.5): the surface the header's ▸ draws as
   // a strip in the column is a pane here, so floating gives it a window. Its
@@ -36303,8 +36278,11 @@ function parseHash(h) {
       ? parts[1] : "" };
   }
   if (parts[0] === "window") return { page: "window" };
-  if (parts[0] === "timeline") return { page: "timeline" };
-  if (parts[0] === "context") return { page: "context" };
+  // #/work: every task tree and what it waits on (workboard-page.js,
+  // claunch-29dda). #/timeline and #/context were the two pages it replaced.
+  if (parts[0] === "work" || parts[0] === "timeline" || parts[0] === "context") {
+    return { page: "work" };
+  }
   if (parts[0] === "chart") return { page: "chart" };
   if (parts[0] === "hive") return { page: "hive" };
   if (parts[0] === "vm") return { page: "vm" };
@@ -36409,12 +36387,11 @@ function parseHash(h) {
 let routedWhileBooting = false;
 
 /* The pages boot() routes before its reads instead of after them: each has
-   its own reads (openContextPage opens the attention path panel,
-   openTimelinePage frames its page), so nothing on it waits for the rail's
-   caches. Every other page renders against those
+   its own reads (the work board reads GET /api/workboard), so nothing on it
+   waits for the rail's caches. Every other page renders against those
    caches and is routed at the tail. An address with a `?detail=` names a
    session's rail, which does need them. */
-const BOOT_EARLY_PAGES = new Set(["context", "timeline"]);
+const BOOT_EARLY_PAGES = new Set(["work"]);
 function bootEarlyRoute(hash) {
   return BOOT_EARLY_PAGES.has(parseHash(hash).page) && !hashDetail(hash);
 }
@@ -36423,8 +36400,6 @@ function route() {
   routedWhileBooting = true;
   const r = parseHash(location.hash);
   r.detail = hashDetail(location.hash);
-  // where #/context goes back to (openContextPage)
-  if (r.page !== "context") lastPageHash = location.hash || "#/";
   // Guarded: reduced harnesses slice route() without the project state.
   if (typeof syncRouteProject === "function") syncRouteProject();
   // Guarded: reduced harnesses slice route() without the group tab state.
@@ -36475,6 +36450,7 @@ function route() {
   if (r.page !== "beads") { stopBeadsPoll(); stopReportsPoll(); }
   if (r.page !== "worktrees") globalThis.WorktreesPage?.stop();
   if (r.page !== "artifacts") globalThis.ArtifactsPage?.stop();
+  if (r.page !== "work") globalThis.WorkboardPage?.stop();
   if (r.page !== "commit") globalThis.CommitPage?.stop();
   if (r.page !== "threads") globalThis.ThreadsHistoryPage?.stop();
   if (r.page !== "megathreads") globalThis.MegaThreadPage?.stop();
@@ -36511,10 +36487,6 @@ function route() {
         // relied on — that is the link's job now.
         reconnectNow();
       } else attach(r.name);
-      // Guarded: reduced harnesses slice route() without the attention helper.
-      if (typeof attnNote === "function") {
-        attnNote("session.open", { session: r.name, pane: "terminal", ref: "s:" + r.name });
-      }
       // Every link to a session says #/s/<name>; which of its two views
       // opens is the session's own remembered choice (sessLayoutFor().view).
       // Only for a link just followed from another session: walking from
@@ -36553,9 +36525,6 @@ function route() {
       const sessView = !r.machine && !!(history.state && history.state.sessView);
       if (sessView && r.name !== currentName && typeof attach === "function") attach(r.name);
       openTranscript(r.name, r.machine);
-      if (!r.machine && typeof attnNote === "function") {
-        attnNote("session.open", { session: r.name, pane: "log", ref: "s:" + r.name });
-      }
       // The attached session's own conversation is its HTML view; another
       // session's or a shadow's transcript is a page of its own and says
       // nothing about how the reader likes that session.
@@ -36573,8 +36542,7 @@ function route() {
     case "new": showView("new"); openNewSession(r.mesh); break;
     case "flows": openFlows(r.section); break;
     case "window": openWindowPage(); break;
-    case "timeline": openTimelinePage(); break;
-    case "context": openContextPage(); break;
+    case "work": showView("work"); globalThis.WorkboardPage.open(); break;
     case "stats": openStatsPage(r.name, r.compare); break;
     case "chart": showView("chart"); globalThis.ChartPage.open(); break;
     case "hive": showView("hive"); globalThis.HivePage.open(); break;
@@ -36623,7 +36591,6 @@ function route() {
 window.addEventListener("hashchange", () => route());
 // The one place a session link's own `href` is caught (see the function).
 bindSessionLinkClicks();
-bindAttention();
 
 /* Navigate, even when the URL already says where we are: assigning the hash
    the browser already has is discarded as a no-op, and the callers here mean
@@ -36695,33 +36662,6 @@ function takePaneFromAddress(name) {
    canvas. It is a no-op outside the canvas: there the browser's own hash
    navigation is already the right answer, and a page that is not the canvas
    must not have its clicks intercepted at all. */
-/* The attention event log (attention.js, claunch-5cijd.11): one call per
-   place the person's attention moved. A no-op when the module is not on the
-   page (reduced harnesses slice this file without it). */
-function attnNote(kind, fields) {
-  const a = globalThis.ClaunchAttention;
-  if (a && typeof a.note === "function") a.note(kind, fields || {});
-}
-
-/* Posts go through the page's own fetch (its base path and login cookie),
-   and a focus that lands in the session's terminal is `session.focus`. */
-function bindAttention() {
-  const a = globalThis.ClaunchAttention;
-  if (!a || typeof a.configure !== "function") return;
-  a.configure({ send: (events) => apiFetch("/api/attention/events", {
-    method: "POST", keepalive: true,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ events }),
-  }) });
-  document.addEventListener("focusin", (ev) => {
-    const host = $("terminal");
-    if (host && currentName && ev.target && host.contains(ev.target)) {
-      attnNote("session.focus", { session: currentName, pane: "terminal",
-                                  ref: "s:" + currentName });
-    }
-  });
-}
-
 function bindSessionLinkClicks() {
   document.addEventListener("click", (ev) => {
     if (ev.defaultPrevented || ev.button !== 0) return;
@@ -53364,7 +53304,7 @@ function bgRenderSettingCard() {
 
 /* Per-pass cost of the periodic tasks (claunch-egz42) -- daemon.periodic_stats,
    read and written with GET/PUT /api/periodic-tasks-setting. On, each pass of
-   cflow_watch.tick, ctxsum.tick, sysperf.tick and screen._render records an
+   cflow_watch.tick, sysperf.tick and screen._render records an
    entry and an exit timestamp; GET /api/periodic-tasks summarizes the last ten
    minutes (count, total, p50, p99). A pass that is always a little slow never
    trips the stall log, which is what this answers. Applies at once. */
@@ -53424,7 +53364,7 @@ function periodicStatsCard() {
   const card = el("section", "ws-add periodic-stats-settings");
   card.appendChild(el("h3", null, "Periodic task cost"));
   card.appendChild(el("p", "wf-note",
-    "Records how long one pass of each periodic task takes — cflow_watch.tick, ctxsum.tick, " +
+    "Records how long one pass of each periodic task takes — cflow_watch.tick, " +
     "sysperf.tick and screen._render — by keeping an entry and an exit timestamp per pass. " +
     "The ten-minute table (count, total, p50, p99) answers what a tick costs, which the stall " +
     "log cannot: a pass that is always a little slow never trips it. Read it at " +
@@ -79221,9 +79161,6 @@ function notify(title, sub, opts) {
     close.title = "dismiss (the history keeps it)";
     close.addEventListener("click", (ev) => {
       if (ev && ev.stopPropagation) ev.stopPropagation();
-      if (typeof attnNote === "function") {
-        attnNote("notice.dismiss", { session: o.session || "", pane: source, ref: o.sync || key });
-      }
       noticeSyncDismiss(key);
       dismissNotice(key);
     });
@@ -79236,9 +79173,6 @@ function notify(title, sub, opts) {
   node.title = o.session ? sessionInfoTooltip(o.session, `open ${o.session}`)
     : dismissable ? "click to dismiss" : "stays until the alert clears";
   node.addEventListener("click", () => {
-    if (typeof attnNote === "function") {
-      attnNote("notice.click", { session: o.session || "", pane: source, ref: o.sync || key });
-    }
     if (dismissable) {
       noticeSyncDismiss(key);
       dismissNotice(key);
@@ -87562,40 +87496,4 @@ function wsLocalSyncControls(name) {
   }
   box.addEventListener("toggle", () => { if (box.open && !loaded) { loaded = true; refresh(); } });
   return box;
-}
-
-
-/* ---------------------------------------------------------------- */
-/* decision timeline (#/timeline, claunch-al7b9.3)                     */
-/* ---------------------------------------------------------------- */
-/* Every session's decisions on one serialized main line. The page is the
-   daemon's own /timeline/ (timeline/service.py), framed here so it keeps the
-   rail and the address bar of the dashboard; the frame is created on the
-   first visit and kept, so going back to it does not rebuild the canvas or
-   re-boot the dashboard frame it opens session windows in. */
-function openTimelinePage() {
-  showView("timeline");
-  const host = document.getElementById("timeline-view");
-  if (!host || host.querySelector("iframe.timeline-frame")) return;
-  const frame = document.createElement("iframe");
-  frame.className = "timeline-frame";
-  frame.title = "decision timeline";
-  frame.src = "timeline/";
-  host.appendChild(frame);
-}
-
-/* #/context (claunch-5cijd.19 d19-page): the attention path is a panel of
-   the dashboard (static/attnpanel.js) that stays open across pages, so the
-   address opens the panel and goes back to the page it came from -- replaced,
-   not pushed, so Back still means the page before. Entered directly, there
-   is no page before: it goes to Home. During boot the address is only
-   rewritten: the tail routes it (routedWhileBooting is cleared for that),
-   since Home draws from the caches boot is still reading. */
-let lastPageHash = "";
-function openContextPage() {
-  if (globalThis.AttnPanel) globalThis.AttnPanel.open();
-  const back = lastPageHash || "#/";
-  try { history.replaceState(null, "", back); } catch { location.hash = back; return; }
-  if (!booted) { routedWhileBooting = false; return; }
-  route();
 }

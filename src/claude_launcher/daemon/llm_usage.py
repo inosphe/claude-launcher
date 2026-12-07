@@ -42,7 +42,9 @@ from . import paths
 
 log = logging.getLogger(__name__)
 
-#: The features that write here, in the order the page lists them.
+#: The features that write here, in the order the page lists them. ``ctxsum``
+#: (the context summaries) was removed in claunch-29dda; it stays so the
+#: ledger rows it wrote are still listed under their own name.
 FEATURES = ("briefing", "observer", "embedding", "rerank", "jev", "ctxsum")
 
 #: The windows the page offers, the same as :data:`statsboard.WINDOWS`.

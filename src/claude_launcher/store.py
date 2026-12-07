@@ -811,72 +811,8 @@ DAEMON_DEFAULTS = {
     # (claunch-v5nhp).
     "jev_model_qa_nudge": "",
     "jev_model_megathread": "jev-latest",
-    "jev_model_ctxsum": "",
     "jev_base_url": "https://api.typesafe.ai",
     "jev_api_key_env": "TYPESAFE_API_KEY",
-    # Context summaries (daemon/ctxsum.py, claunch-5cijd.1, docs/context-
-    # summary.md): at each turn end the session's new chat messages are
-    # filed as exchanges; consecutive exchanges form a segment, and a closed
-    # segment is summarized and folded into the session's cumulative summary
-    # by the llm: backend. Off by default. A segment closes at a cap --
-    # digest characters, exchange count, seconds since it opened, or
-    # ctxsum_segment_idle seconds without a new exchange once it holds
-    # ctxsum_segment_idle_min_chars (300 s is the usual prompt-cache
-    # lifetime: past it the session's next turn is a cold read) -- and, below
-    # the caps, where one Jev Choice per turn end says so with at least
-    # ctxsum_jev_min_confidence. ctxsum_jev_boundary picks what "close"
-    # means: before (the latest exchange starts another subject), after (it
-    # concludes the subject) or both. With no Jev key or a failed call the
-    # caps alone close segments. Read live.
-    "ctxsum": False,
-    "ctxsum_segment_max_chars": 20000,
-    "ctxsum_segment_max_exchanges": 12,
-    "ctxsum_segment_max_age": 7200.0,
-    "ctxsum_segment_idle": 300.0,
-    "ctxsum_segment_idle_min_chars": 3000,
-    "ctxsum_exchange_max_chars": 4000,
-    "ctxsum_jev_min_confidence": 0.6,
-    "ctxsum_jev_max_chars": 8000,
-    "ctxsum_jev_boundary": "before",
-    "ctxsum_summary_length": "default",
-    # What the feature may spend (claunch-5cijd.4, docs/context-summary.md
-    # "비용"). ctxsum_scope: which sessions the clock summarizes -- all,
-    # listed (the names in ctxsum_scope_sessions) or user_origin (a person
-    # wrote to it). ctxsum_jev_openers: which exchanges get a Jev segment
-    # judgment -- person (typed, or delivered through thread/qa/plan), user
-    # (typed only) or all; the others are filed unjudged and the caps close
-    # their segment. ctxsum_budget_tokens: tokens every ctxsum call together
-    # may use in a rolling 24h (0: no limit); at ctxsum_budget_jev_share of
-    # it the Jev judgments stop, at all of it the summaries wait.
-    "ctxsum_scope": "all",
-    "ctxsum_scope_sessions": [],
-    "ctxsum_jev_openers": "person",
-    "ctxsum_budget_tokens": 5_000_000,
-    "ctxsum_budget_jev_share": 0.8,
-    # Seconds one summary call (segment, session, bundle) may take before it
-    # is filed as failed (claunch-5cijd.6); held to 10..1800. Separate from
-    # the briefing's 60 s: a cumulative summary is a longer completion.
-    "ctxsum_llm_timeout": 180.0,
-    # claunch-5cijd.8 (docs/context-summary.md "비용"): ctxsum_llm_preset
-    # names a saved llm.presets id the summary calls use ("" follows the
-    # briefing backend). ctxsum_backfill: where the first read of a session
-    # starts -- none (only what was written after the feature was turned on)
-    # or tail (its last 300 records, what every first read did before).
-    "ctxsum_llm_preset": "",
-    "ctxsum_backfill": "none",
-    # Stage 3 (daemon/ctxsum_tree.py, claunch-5cijd.3): the session tree,
-    # the touches and the attention stack. A branch nobody touched for
-    # ctxsum_tree_prune_after seconds is folded when a view is read (0: never);
-    # the stack holds at most ctxsum_stack_max entries; a group's summary is
-    # tried at most once per ctxsum_tree_bundle_min_interval seconds; Jev
-    # puts a session in a stored group when p(mine)/p(not_mine) is at least
-    # ctxsum_tree_topic_ratio, asking about ctxsum_tree_topic_candidates
-    # groups at most.
-    "ctxsum_tree_prune_after": 43200.0,
-    "ctxsum_stack_max": 12,
-    "ctxsum_tree_bundle_min_interval": 600.0,
-    "ctxsum_tree_topic_ratio": 9.0,
-    "ctxsum_tree_topic_candidates": 12,
     # Mega threads (daemon/megathread_route.py, claunch-v5nhp): one Jev call
     # per member per user message. The budget is a rolling spend ceiling in
     # input tokens over the last 24 hours -- 10M tokens is about $0.42 at

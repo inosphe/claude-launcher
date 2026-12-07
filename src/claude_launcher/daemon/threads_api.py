@@ -1810,14 +1810,6 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             if unread:
                 out["unread"] = True
             return await shadow_threads.relay_guest(app, q["reader"], pointer, "/peer/shadow/guest/read", out)
-        if mark:
-            # the ledger's decision closes on the collector's next pass; a read
-            # asked for it now, so the pass is brought forward rather than
-            # waiting out the 60s cycle
-            from ..timeline.service import APP_KEY
-            svc = request.app.get(APP_KEY)
-            if svc is not None:
-                svc.kick()
         return web.json_response(res)
 
     async def h_ask(request):
