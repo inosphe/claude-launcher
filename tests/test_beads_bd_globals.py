@@ -266,5 +266,11 @@ def test_bd_comments_on_an_id_is_a_read():
     assert beads_mod._reads_only(["comments", "list", "claunch-nw6b1"]) is True
 
 
+def test_export_is_a_read():
+    """The corpus export writes a file and nothing on the board (claunch-lrt95.11)."""
+    assert beads_mod._reads_only(["export", "-o", "/x/corpus.jsonl"]) is True
+    assert beads_mod._reads_only(["export"]) is True
+
+
 def test_comments_add_is_a_write_in_either_spelling():
     assert beads_mod._reads_only(["comments", "add", "x-1", "-m", "hi"]) is False

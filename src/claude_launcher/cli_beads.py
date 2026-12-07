@@ -322,6 +322,17 @@ BOARD_CALL_ALLOWED: Tuple[dict, ...] = (
                "step to the wrong board",
     },
     {
+        "verb": "export",
+        "call_sites": "code",
+        "where": "daemon/search_anything.py:Corpus._export_rows "
+                 "(['export', '-o', <file under the rag dir>])",
+        "why": "the search corpus's first pass reads a whole board with "
+               "comments: one export instead of ~117 `show <40 ids> "
+               "--include-comments` forks on the claunch board "
+               "(claunch-lrt95.11). Only the shape that writes a file is "
+               "allowed -- see BOARD_CALL_ALLOWED_FLAGS",
+    },
+    {
         "verb": "init",
         "call_sites": "migration",
         "where": "cli_beads.py:init_plan, plan()'s rebuild; the "
@@ -433,12 +444,24 @@ BOARD_CALL_ALLOWED_FLAGS: dict = {
     # now refuses to create a board without it.
     "init": ("--prefix", "-p", "--non-interactive", "-q", "--quiet",
              "--json", "--shared-server"),
+    # ``export``: the corpus writes ``export -o <file>`` and nothing else.
+    # ``--all``/``--include-memories``/``--include-infra`` would add the
+    # memories ``bd remember`` keeps (bd's own help: they "may contain
+    # sensitive agent context") and infrastructure records to a file the
+    # caller chose, so they are left out of the shape.
+    "export": ("-o", "--output", "--json"),
 }
 
 #: The reason text for a refused flag of an allowed verb, by verb. Separate
 #: from the tuples above so the two refusals (a flag that is not in the
 #: shape, and a flag named as destructive) do not read as one.
 BOARD_CALL_FLAG_REFUSAL: dict = {
+    "export": (
+        "export is allowed only as `export -o <file>`, the shape the search "
+        "corpus writes (daemon/search_anything.py). --all, "
+        "--include-memories and --include-infra add records (memories may "
+        "hold sensitive agent context) that no caller here reads"
+    ),
     "init": (
         "init is allowed only in the shape claunch itself writes "
         "(init_plan's [BINARY, --db <path>, init, --prefix <p>], plus "

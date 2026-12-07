@@ -4,14 +4,27 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import os
 import shutil
+import tempfile
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 from aiohttp import web
 from .. import store, workspaces
 from . import beads, rag, search_records
+
+log = logging.getLogger(__name__)
+
+#: A changed set at least this large on a local board is read with one
+#: ``bd export`` instead of 40-id ``bd show`` batches (claunch-lrt95.11).
+#: Measured on the live claunch board after a restart (4,659 issues, 54,731
+#: comments): the first pass forked ``show <40 ids> --include-comments`` 117
+#: times for about 280 s of bd CPU and ran over 20 minutes, while one
+#: ``bd export`` read the same rows in 3.8 s of CPU. Under this many the
+#: batches stay: five ``show`` calls cost about what one export does.
+EXPORT_MIN = 200
 
 
 def documents(key, title, text, **meta):
@@ -184,8 +197,11 @@ class Corpus:
                 changed.append(iid)
         tail = ["--include-comments"] if comments else []
         fetched = {}
-        for offset in range(0, len(changed), 40):
-            ids = changed[offset:offset + 40]
+        if local and len(changed) >= EXPORT_MIN:
+            fetched = await self._export_rows(root, set(changed), comments)
+        rest = [iid for iid in changed if iid not in fetched]
+        for offset in range(0, len(rest), 40):
+            ids = rest[offset:offset + 40]
             data = await self.service.board.br(root, ["show", *ids, *tail])
             for row in data if isinstance(data, list) else [data]:
                 if isinstance(row, dict) and row.get("id"):
@@ -205,6 +221,79 @@ class Corpus:
                 full.append(hit[2])
         self._details[key] = (comments, fresh)
         return full
+
+    async def _export_rows(self, root, wanted, comments):
+        """The rows of ``wanted`` from one ``bd export`` of ``root``'s board,
+        keyed by id; ``{}`` when the export could not be read.
+
+        ``bd export`` writes every issue with its labels, dependencies and
+        comments as one JSON line each -- the fields ``show --include-comments``
+        answers, less ``revision``, which the corpus does not read. The file
+        goes under this service's index directory (never a fixed ``/tmp``
+        name), is read a line at a time on a worker thread so only the wanted
+        rows are held, and is removed whatever happened. The fork itself is an
+        ordinary :meth:`Board.br` call, so it runs where the ``show`` batches
+        ran. A row the export does not carry (``bd export`` leaves out
+        infrastructure records that ``list --all`` may name) is read by the
+        batches after it, and a failed export falls back to them entirely.
+        """
+        folder = Path(_rag_base(self.service)) / "export"
+
+        def make() -> str:
+            folder.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(prefix="corpus-", suffix=".jsonl", dir=str(folder))
+            os.close(fd)
+            return name
+
+        try:
+            name = await asyncio.to_thread(make)
+        except OSError:
+            log.warning("search: no place to export %s to; reading it with show", root,
+                        exc_info=True)
+            return {}
+        try:
+            await self.service.board.br(root, ["export", "-o", name])
+            return await asyncio.to_thread(_read_export, name, wanted, comments)
+        except Exception:  # noqa: BLE001 -- the batches still read every row
+            log.warning("search: bd export of %s failed; reading it with show", root,
+                        exc_info=True)
+            return {}
+        finally:
+            await asyncio.to_thread(_unlink_quietly, name)
+
+
+def _read_export(name, wanted, comments):
+    """The rows of ``wanted`` in the ``bd export`` file ``name``, streamed.
+
+    A board read without comments (``rag.index_comments`` off) keeps that
+    shape: the export always carries them, so they are dropped here."""
+    out = {}
+    with open(name, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            iid = row.get("id") if isinstance(row, dict) else None
+            if iid not in wanted:
+                continue
+            row.pop("_type", None)
+            if not comments:
+                row.pop("comments", None)
+            out[iid] = row
+    return out
+
+
+def _unlink_quietly(name):
+    try:
+        os.unlink(name)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        log.warning("search: could not remove %s", name, exc_info=True)
 
 
 class _Snap:
