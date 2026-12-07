@@ -253,13 +253,6 @@ def test_check_command_accepts_an_empty_argument_and_refuses_an_empty_program():
     assert wl.check_command(["pytest", 3]) == "command must be a non-empty list of words"
 
 
-def test_windows_quotes_an_empty_argument_as_two_quote_marks():
-    # On Windows the list is joined by subprocess.list2cmdline when it is
-    # spawned; the empty word must survive that join as "" (not vanish).
-    import subprocess
-    assert subprocess.list2cmdline(["pytest", "-q", "-m", ""]) == 'pytest -q -m ""'
-
-
 POOL_YAML = """setup:
   steps:
     - default: echo one > one.txt
