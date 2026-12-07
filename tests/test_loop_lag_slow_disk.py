@@ -16,7 +16,7 @@ test fail.
 from __future__ import annotations
 
 import asyncio
-import fcntl
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -253,10 +253,13 @@ def test_a_slow_launch_preparation_does_not_hold_the_loop():
     assert lag < LAG_LIMIT, f"loop lag {lag:.3f}s during a {SLOW}s launch preparation"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="fcntl.flock is POSIX-only")
 def test_window_work_moved_off_the_loop_keeps_the_loops_short_lock_wait(tmp_path):
     """A worker running window work for the loop (``window.off_loop``) holds
     the thread lock the loop's window calls queue on, so a peer holding the
     state lock costs it ``LOOP_LOCK_WAIT``, as it would on the loop."""
+    import fcntl
+
     w = window_mod.WindowManager(None, state_path=tmp_path / "window.json", cores=32)
     w.status()  # the lock file exists
     peer = open(tmp_path / "window.lock", "a+b")
