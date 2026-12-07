@@ -2972,6 +2972,22 @@ repository's `tests/conftest.py`). Any other test command runs under
 `--test-concurrency`, cargo `--test-threads`, ...). When the daemon cannot be
 reached the acquisition fails; there is no file-lock fallback.
 
+A run can prepare its tree before it asks for the window (claunch-fdb2r,
+`daemon.window_setup`, off by default; the Settings page has the switch,
+`GET/PUT /api/window-setup-setting`). `claunch window run` and
+`tools/changed_tests.py` then compare a stamp in the checkout's git dir
+(`claunch-setup-stamp.json`) with the hashes of `.claunch/pool.yaml`,
+`uv.lock`, `pyproject.toml`, `package-lock.json` and `pnpm-lock.yaml` and with
+the presence of `.venv`/`node_modules`. When they differ, the run executes the
+pool's setup plan for that tree (the file's `setup`, else the lockfile rule;
+`pool_setup.plan_for`) and writes a new stamp. Setup holds an exclusive lock
+(`claunch-setup.lock`) and a test run holds a shared one for its whole life,
+so one tree's setup never runs under another session's tests. The daemon's own
+checkout is skipped. `--no-setup` or `CLAUNCH_WINDOW_SETUP=0` skips the check
+for one run; `claunch window setup [tree] [--json]` runs only the check.
+`changed_tests.py` calls the installed `claunch window setup`, so it needs
+a claunch that has the subcommand. Without one, it skips setup.
+
 A grant's width is fixed when it is made and does not grow when workers free
 up later. A request may therefore name a floor (`min_workers`) and how long
 the floor holds (`min_wait`, seconds): the request waits for that width until

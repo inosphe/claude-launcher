@@ -61,7 +61,7 @@ const CARDS = [
   "sessionUsageMovedCard",
   "ptyHostSettingCard",
   "testOutputDirCard", "plannerTokenCard", "loopLagSettingCard", "slowRequestSettingCard", "bgRenderSettingCard",
-  "periodicStatsCard", "heapCensusCard", "holdUntilCard",
+  "periodicStatsCard", "heapCensusCard", "holdUntilCard", "windowSetupCard",
   "loginLifetimeCard", "sweepBatchSettingCard", "poolSettingCard",
   "keySwitchSettingCard",
   "webdebugSettingCard", "modelTiersCard", "routingSlotsCard",
@@ -181,7 +181,7 @@ const REFRESHERS = [
   "refreshVscode", "refreshWsGitSummary", "refreshWsUsage",
   "refreshRoleWorkflowSettings", "refreshWslRegStub", "refreshMcpTransport", "refreshPtyHostSetting",
   "refreshTestOutputDir", "refreshPlannerToken", "refreshLoopLagSetting", "refreshSlowRequestSetting", "refreshBgRenderSetting",
-  "refreshPeriodicStatsSetting", "refreshHeapCensusSetting", "refreshHoldUntilSetting",
+  "refreshPeriodicStatsSetting", "refreshHeapCensusSetting", "refreshHoldUntilSetting", "refreshWindowSetupSetting",
   "refreshLoginLifetime", "refreshSweepBatchSetting", "refreshPoolSetting", "refreshWindowEnforcement",
   "refreshReduceSettings",
   "refreshMeshStrategySettings",
@@ -263,6 +263,8 @@ assert.equal(called.includes("refreshHeapCensusSetting"), true,
              "General fetches the heap census card's state (claunch-lrt95.5)");
 assert.equal(called.includes("refreshHoldUntilSetting"), true,
              "General fetches the HOLD-UNTIL clock card's settings (claunch-wq4z6.1)");
+assert.equal(called.includes("refreshWindowSetupSetting"), true,
+             "General fetches the window run setup card's switch (claunch-fdb2r)");
 assert.equal(called.includes("refreshKeySwitchSetting"), true,
              "General fetches the automatic key switch card's retry cap (claunch-d2t79)");
 assert.equal(called.includes("refreshRagDisk"), true,
