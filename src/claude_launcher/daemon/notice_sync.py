@@ -59,6 +59,7 @@ no longer on any card.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import secrets
@@ -341,7 +342,10 @@ def install(app, store: Optional[NoticeSyncStore] = None) -> NoticeSyncStore:
         except Exception:  # noqa: BLE001 -- not JSON
             return web.json_response({"error": "body must be JSON"}, status=400)
         try:
-            return web.json_response(notices.sync(body))
+            # The file write (scratch + fsynced replace) runs on a worker: on
+            # the loop it was 3 of the samples in 28 loop stalls of 5 s or
+            # more (claunch-lrt95.6). The store's own lock orders the writes.
+            return web.json_response(await asyncio.to_thread(notices.sync, body))
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
 
