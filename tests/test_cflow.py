@@ -864,6 +864,48 @@ def test_verify_blocks_then_passes(flow_dir):
     assert "verify_passed" in events
 
 
+def test_verify_runs_in_the_runs_directory_not_the_callers(flow_dir, tmp_path, monkeypatch):
+    """A verify runs in the run's directory even when the caller passes no ``cwd``.
+
+    The in-session MCP server calls ``next_step`` with no ``cwd``: the run's
+    slot is found from the caller context (``state.resolve_cwd(None)``), and
+    the command used to get that ``None`` verbatim. ``subprocess.run`` reads
+    ``cwd=None`` as "inherit mine", so under the daemon (``/mcp``;
+    ``daemon/mcp_endpoint.caller`` binds the session's directory but the
+    process stands where the daemon was started) the child ran in the daemon's
+    own working directory -- the user's home on the machine s1433-j measured:
+    ``can't open file 'C:\\Users\\yusanghyun\\tools\\changed_tests.py'`` while
+    the same command in its worktree exited 0 (claunch-0flua).
+
+    The bound context is the session's directory; the process stands
+    elsewhere, exactly as the daemon does. The verify asks for a file only the
+    run's directory holds: with the defect the gate is red, with the fix green.
+    """
+    import os
+
+    import yaml
+
+    from claude_launcher import request_context
+
+    elsewhere = tmp_path / "daemon-home"
+    elsewhere.mkdir()
+    # The run's own tree is the one the caller context names.
+    (flow_dir / "marker.txt").write_text("in the run's tree", encoding="utf-8")
+    check = (
+        f'"{sys.executable}" -c '
+        '"import pathlib,sys; sys.exit(0 if pathlib.Path(\'marker.txt\').exists() else 1)"'
+    )
+    _write(flow_dir, "located", yaml.safe_dump(
+        {"steps": {"build": {"instructions": "make it pass", "verify": check}}}
+    ))
+    ctx = request_context.RequestContext(session="", cwd=str(flow_dir), env=os.environ)
+    with request_context.bind(ctx):
+        engine.start("located")
+        monkeypatch.chdir(elsewhere)
+        payload = _advance("the marker is in the run's directory")
+    assert payload["status"] == "done", payload.get("output")
+
+
 # --------------------------------------------------------------------------- #
 # engine: forced state (goto)
 # --------------------------------------------------------------------------- #
