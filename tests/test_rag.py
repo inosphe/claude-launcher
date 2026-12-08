@@ -1464,7 +1464,9 @@ def test_board_write_hook_enqueues_and_restamps(tmp_path, repo):
             assert seen == [repo]
             assert svc.queue_view()["pending"] == [svc._key("beads", repo)]
             # the stamp taken after the write equals the file now, so the
-            # watcher's next tick sees nothing to queue
+            # watcher's next tick sees nothing to queue. The hook hands the
+            # document to board_stamp so beads_db.ref_for_root does not load the
+            # settings again (claunch-k655s); the stamp it writes is the same.
             assert svc._stamps[str(repo)] == rag.board_stamp(repo)
             assert svc._watch_tick() == []
             await svc.drain()

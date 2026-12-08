@@ -2468,14 +2468,21 @@ class RagService:
         queue the same write a second time on its next tick.
 
         The board runs its write hooks on whatever thread performed the write,
-        and on this daemon that is the event loop — so :func:`board_stamp` is
-        handed the document from the store's cache instead of loading it here
-        (claunch-k655s; the same read as the watcher's, one per write). A
-        ``None`` cache is fine for this call: the stamp only has to be the same
-        one the next tick computes, and that tick reads the file in a worker.
+        and on this daemon that is the event loop. So the settings load that
+        ``beads_db.ref_for_root`` makes when it is handed no document has to be
+        replaced by one document handed in from here (claunch-k655s).
+
+        ``store.cached()`` is not that document: an empty cache is ``None``,
+        and ``ref_for_root`` reads ``None`` as "no document was handed to me"
+        and loads the file itself — the loop read this hook exists to avoid
+        (review of ca3f05cdf). ``store.load()`` is: inside ``_DISK_TTL`` it
+        answers from the parse ``cached()`` just missed, so a daemon whose
+        settings are already parsed reads no file here at all. The first write
+        after a boot still parses once, on the loop, and that residue is stated
+        rather than hidden.
         """
         try:
-            self._stamps[str(root)] = board_stamp(root, store.cached())
+            self._stamps[str(root)] = board_stamp(root, store.load())
         except Exception:
             pass
         self.enqueue("beads", root, source="board-write")

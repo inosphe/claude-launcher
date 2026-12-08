@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -416,15 +417,42 @@ def test_the_consumer_reads_the_settings_off_the_loop(settings_reads, tmp_path):
     assert on_loop == [], f"{len(on_loop)} loop-thread store.load call(s) in the consumer"
 
 
-def test_the_board_write_hook_reads_the_settings_off_the_loop(settings_reads, tmp_path):
+def test_the_board_write_hook_reads_the_settings_off_the_loop(settings_reads, tmp_path, monkeypatch):
     """``Board`` runs its write hooks on whatever thread did the write.
 
     That is the loop for a request-driven write, and the hook re-stamps the
     board through :func:`board_stamp` → ``beads_db.ref_for_root``, which loads
-    the settings unless it is handed a document. One read per write, on the
-    loop (claunch-k655s).
+    the settings unless it is handed a document. That load used to land on the
+    loop, once per write (claunch-k655s).
+
+    The hook still needs a document, and only two sources give one: the cache
+    or the file. What this test pins is the file: the hook reads it on the loop
+    exactly once per write, and it never reads more than that. The module's
+    autouse fixture sets ``_DISK_TTL = 0.0`` so that every lookup reaches the
+    disk — here that makes "read once" mean "the hook did not read twice".
+
+    The stamp is asserted too. Counting reads alone cannot tell a working hook
+    from one that died on a bad argument and whose ``except Exception``
+    swallowed it — that is how the first attempt at this fix passed while the
+    hook did nothing (review of ca3f05cdf).
     """
     on_loop, _off_loop = settings_reads
+    disk: list = []
+    real_read_text = Path.read_text
+
+    def counting_read_text(self, *a, **kw):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            import traceback
+            disk.append(" <- ".join(
+                f"{f.filename.replace(chr(92), '/').split('/')[-1]}:{f.lineno} {f.name}"
+                for f in traceback.extract_stack()[:-1][-5:][::-1]))
+        return real_read_text(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
     store.update(lambda doc: doc.update({
         "rag": {"source": "custom", "base_url": "http://127.0.0.1:9/v1",
                 "api_key": "k", "embedding_model": "m"},
@@ -435,14 +463,38 @@ def test_the_board_write_hook_reads_the_settings_off_the_loop(settings_reads, tm
     async def run():
         service = rag.RagService(root_dir=tmp_path / "index")
         try:
+            # Cold cache: a daemon that has just booted has not parsed the
+            # settings, so the hook fetches them — once.
+            monkeypatch.setattr(store, "_fresh", None)
             service.on_board_write(board)
             await asyncio.sleep(0)
+            cold = list(disk)
+            cold_stamp = service._stamps.get(str(board))
+
+            # And it stays at one per write: a second write does not loom the
+            # read into two (the ``ref_for_root`` load and the hook's own).
+            disk.clear()
+            service.on_board_write(board)
+            await asyncio.sleep(0)
+            warm = list(disk)
+            warm_stamp = service._stamps.get(str(board))
         finally:
             await service.shutdown()
+        return cold, cold_stamp, warm, warm_stamp
 
-    asyncio.run(run())
+    cold, cold_stamp, warm, warm_stamp = asyncio.run(run())
 
-    assert on_loop == [], f"{len(on_loop)} loop-thread store.load call(s) in the write hook"
+    expected = rag.board_stamp(board, store.load())
+    assert len(cold) == 1, (
+        f"{len(cold)} loop-thread file read(s) for one write — exactly one is "
+        f"the document the stamp needs: {cold}")
+    assert cold_stamp == expected, (
+        f"the hook re-stamped nothing: {cold_stamp!r} != {expected!r}")
+    assert len(warm) == 1, (
+        f"{len(warm)} loop-thread file read(s) for the second write, expected "
+        f"one (the ref_for_root load the passed document prevents): {warm}")
+    assert warm_stamp == expected, (
+        f"the hook re-stamped nothing: {warm_stamp!r} != {expected!r}")
 
 
 def test_a_cold_cache_drops_the_request_and_catch_up_covers_it(settings_reads, tmp_path, monkeypatch):
