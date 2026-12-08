@@ -106,7 +106,14 @@ def validated(session: str, run_cwd: str) -> Optional[str]:
 
 
 def validate_record(record: dict[str, Any], run_cwd: str) -> str:
-    """Check a record against the current Git checkout without changing it."""
+    """Check a record against the current Git checkout without changing it.
+
+    ``run_cwd`` may be the directory the record's run was started in or the
+    record's own ``worktree``. The daemon's move carries a session and its run
+    slots but does not rewrite this record, so a round that keeps working
+    after an approved ``workspace-gate`` move asks from the new directory with
+    the same record (claunch-rmzpr); ``work_checkout.approved_move`` accepts
+    the same pair for a verify retry."""
     tree, repo = record["worktree"], record["repository"]
 
     def git(cwd: str, *args: str) -> Optional[str]:
@@ -129,8 +136,9 @@ def validate_record(record: dict[str, Any], run_cwd: str) -> str:
 
     def norm(value: str) -> str:
         return os.path.normcase(os.path.realpath(value))
-    if (norm(record["run_cwd"]) != norm(run_cwd) or not os.path.isdir(tree) or
-            not os.path.isdir(repo) or not os.path.isdir(record["board_cwd"]) or
+    if ((norm(record["run_cwd"]) != norm(run_cwd) and norm(tree) != norm(run_cwd)) or
+            not os.path.isdir(tree) or not os.path.isdir(repo) or
+            not os.path.isdir(record["board_cwd"]) or
             not os.path.isfile(os.path.join(tree, ".git")) or
             not (root := git(tree, "rev-parse", "--show-toplevel")) or
             norm(root) != norm(tree) or git(tree, "symbolic-ref", "--quiet", "--short", "HEAD") != record["branch"] or
