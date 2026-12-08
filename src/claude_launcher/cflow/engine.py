@@ -4072,13 +4072,24 @@ def _run_verify(
     ``scope`` has no default for the same reason :func:`run_probe`'s has none:
     a default is a door for somebody else's environment to walk back through,
     and it would do it silently. See :func:`verify_scope`.
+
+    The directory is resolved the way the run's slot was: ``cwd`` is ``None``
+    whenever the in-session MCP server calls in, and the run is then found
+    from the caller context (:func:`state.resolve_cwd`). Handing that ``None``
+    to ``subprocess.run`` means "inherit mine", so under the daemon
+    (``/mcp``) the command ran in whatever directory the daemon was started
+    in -- the user's home on the machine that measured it, where
+    ``tools/changed_tests.py`` does not exist (claunch-0flua). Resolving here
+    makes the command stand where its run is, which is where
+    :func:`checkout.check` already says the result is read from.
     """
     verify = step.verify
+    home = state_mod.resolve_cwd(cwd)
     try:
         completed = subprocess.run(
             verify.command,
             shell=True,
-            cwd=cwd,
+            cwd=home,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -4931,6 +4942,13 @@ def check_checklist(*, cwd: Optional[str] = None) -> Optional[dict]:
         visit = _visits(state, step.id)
         checklist = step.checklist
         values = _state_env(workflow, state) if workflow.editable else None
+        # The directory the items run in, resolved here for the same reason
+        # `_run_verify` resolves it: a ``None`` reaches ``subprocess.Popen`` as
+        # "inherit mine", and the process that calls this is not always
+        # standing in the run. The clock and the CLI pass a real directory
+        # today, so this changes nothing for them -- it closes the door before
+        # a third caller opens it (claunch-0flua).
+        home = state_mod.resolve_cwd(cwd)
 
     measured: Dict[str, dict] = {}
     for item in checklist.items:
@@ -4944,7 +4962,7 @@ def check_checklist(*, cwd: Optional[str] = None) -> Optional[dict]:
         # function, not about probes.
         probe = run_probe(
             item.check,
-            cwd,
+            home,
             checklist.timeout,
             scope=state_mod.current_scope(),
             inputs=state.get("inputs"),
