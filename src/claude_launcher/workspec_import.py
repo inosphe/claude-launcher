@@ -57,6 +57,10 @@ FINGERPRINT_HEADING = "## 명세 지문"
 PLANNER_HEADING = "## 계획 도구 연결"
 RECONCILE_MARK = "RECONCILE NEEDED"
 
+#: Plan actions :meth:`Importer.run` writes together, in one
+#: ``bd create --graph`` and one ``bd batch`` (claunch-g980s).
+BULK_ACTIONS = frozenset({"issue", "dep"})
+
 
 class SpecImportError(Exception):
     """An import stopped. Actions before it are kept (a rerun continues)."""
@@ -90,6 +94,46 @@ class Backend:
 
     def add_dep(self, issue: str, blocked_by: str) -> None:
         raise NotImplementedError
+
+    def create_graph(self, nodes: List[dict],
+                     edges: List[dict]) -> Dict[str, str]:
+        """Create ``nodes`` and the ``blocks`` ``edges`` between them (and to
+        issues already on the board) and return node key -> board id.
+
+        A node is ``{"key", "title", "type", "priority", "labels",
+        "description", "external_ref"}`` plus ``parent_key`` (a node of this
+        call) or ``parent_id`` (an issue on the board). An edge is
+        ``{"from_key"|"from_id", "to_key"|"to_id"}``: *from* waits on *to*.
+        Nodes come parents-first.
+
+        :class:`DaemonBackend` writes all of it with one ``bd create --graph``
+        -- one transaction, so a failure leaves nothing behind. This default
+        writes one at a time through :meth:`create_issue` and :meth:`add_dep`
+        (what an import did before, claunch-g980s), so a stop part-way keeps
+        what came before it."""
+        ids: Dict[str, str] = {}
+
+        def ref(edge: dict, side: str) -> str:
+            return ids[edge[side + "_key"]] if edge.get(side + "_key") \
+                else str(edge[side + "_id"])
+
+        for n in nodes:
+            parent = ids[n["parent_key"]] if n.get("parent_key") \
+                else n.get("parent_id")
+            ids[n["key"]] = self.create_issue(
+                title=n["title"], type=n["type"], priority=n["priority"],
+                labels=list(n["labels"]), description=n["description"],
+                external_ref=n["external_ref"], parent=parent)
+        for e in edges:
+            self.add_dep(ref(e, "from"), ref(e, "to"))
+        return ids
+
+    def add_deps(self, pairs: List[tuple]) -> None:
+        """Write ``(issue, blocked_by)`` edges between issues already on the
+        board. :class:`DaemonBackend` writes them with one ``bd batch`` (one
+        transaction); this default one :meth:`add_dep` at a time."""
+        for issue, blocked_by in pairs:
+            self.add_dep(issue, blocked_by)
 
     def comment(self, issue: str, text: str) -> None:
         raise NotImplementedError
@@ -197,6 +241,57 @@ class DaemonBackend(Backend):
 
     def add_dep(self, issue, blocked_by):
         self._beads(["dep", "add", issue, blocked_by, "-t", "blocks"])
+
+    def _with_file(self, prefix: str, suffix: str, text: str, args):
+        """Run ``claunch beads`` with ``text`` in a file of its own: ``args``
+        is called with the file's path. The file is per call (``mkstemp``)
+        and under the session's scratch directory when there is one."""
+        import tempfile
+        fd, path = tempfile.mkstemp(
+            prefix=prefix, suffix=suffix,
+            dir=os.environ.get("CLAUNCH_SCRATCH") or None)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+            return self._beads(args(path))
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    def create_graph(self, nodes, edges):
+        # ``bd create --graph`` (bd 1.3.4) creates every node and edge in one
+        # transaction and answers ``{"ids": {key: id}}``. Edges name a node
+        # of the plan by ``*_key`` and a board issue by ``*_id``; ``from``
+        # waits on ``to`` (the same direction as ``dep add from to``).
+        plan = {
+            "commit_message": f"claunch spec import: {len(nodes)} issue(s), "
+                              f"{len(edges)} dependency edge(s)",
+            "nodes": [{k: v for k, v in n.items() if v not in (None, "")}
+                      for n in nodes],
+            "edges": [{**e, "type": "blocks"} for e in edges],
+        }
+        data = self._with_file(
+            "spec-graph-", ".json", json.dumps(plan, ensure_ascii=False),
+            lambda path: ["create", "--graph", path])
+        ids = (data or {}).get("ids") if isinstance(data, dict) else None
+        ids = {str(k): str(v) for k, v in (ids or {}).items()}
+        missing = [n["key"] for n in nodes if n["key"] not in ids]
+        if missing:
+            raise SpecImportError(
+                "bd create --graph answered without an id for "
+                + ", ".join(missing[:5]) + (" ..." if len(missing) > 5 else ""))
+        return ids
+
+    def add_deps(self, pairs):
+        if not pairs:
+            return
+        # ``bd batch``: one transaction and one dolt commit for every line;
+        # any failing line rolls the whole batch back (bd batch --help).
+        lines = "".join(f"dep add {a} {b} blocks\n" for a, b in pairs)
+        self._with_file("spec-deps-", ".txt", lines,
+                        lambda path: ["batch", "-f", path])
 
     def comment(self, issue, text):
         self._beads(["comments", "add", issue, text])
@@ -450,6 +545,11 @@ class Importer:
         #: (issue key, blocked_by key) -> (result word, detail) for the dep
         #: actions the rerun checks decided not to write.
         self._held: Dict[tuple, tuple] = {}
+        #: Board ids this run created: they have no comments and no edges
+        #: yet, so the checks that read the board for those are skipped.
+        self._fresh: set = set()
+        #: Board id -> its blockers, as preflight read them.
+        self._board_blockers: Dict[str, set] = {}
 
     # -- helpers --------------------------------------------------------- #
 
@@ -528,14 +628,31 @@ class Importer:
             if progress is not None:
                 progress(done, total, current, self.log)
 
-        self.preflight(actions)
-        tell(0, None)
-        for done, act in enumerate(actions):
+        def stop_if_cancelled(done: int) -> None:
             if cancelled is not None and cancelled():
                 raise SpecCancelled(
                     f"import cancelled after {done} of {total} action(s)")
+
+        self.preflight(actions)
+        tell(0, None)
+        # The issue and dep actions are written together, at the first of
+        # them (claunch-g980s): one ``bd create --graph`` and one ``bd
+        # batch`` instead of a board call per issue and per edge.
+        board = [a for a in actions if a["do"] in BULK_ACTIONS]
+        done = 0
+        for act in actions:
+            if act["do"] in BULK_ACTIONS:
+                if board:
+                    stop_if_cancelled(done)
+                    self._write_board(board, lambda step: tell(done, step),
+                                      lambda: stop_if_cancelled(done))
+                    done += len(board)
+                    board = []
+                continue
+            stop_if_cancelled(done)
             tell(done, act)
             getattr(self, "_do_" + act["do"].replace("-", "_"))(act)
+            done += 1
         tell(total, None)
         return self.log
 
@@ -630,10 +747,14 @@ class Importer:
                 id_key[str(it["beads"])] = k
         board_edges: Dict[str, set] = {}
         for key, row in rows.items():
-            try:
-                on_board = self.b.blockers(str(row["id"]))
-            except NotImplementedError:
-                on_board = set()
+            on_board = row_blockers(row)
+            if on_board is None:
+                try:
+                    on_board = self.b.blockers(str(row["id"]))
+                except NotImplementedError:
+                    on_board = set()
+            # Read once: the dep step checks its edges against this.
+            self._board_blockers[str(row["id"])] = set(on_board)
             board_edges[key] = {id_key[i] for i in on_board if i in id_key}
         spec_edges = {(a["issue"], a["blocked_by"]) for a in actions
                       if a["do"] == "dep"}
@@ -711,40 +832,195 @@ class Importer:
         return self._existing
 
     def _do_issue(self, act):
-        if act.get("beads"):
-            # The plan already carries the id an adopted issue is (the spec
-            # said so); there is nothing to look up or create.
-            self._adopt(act, self.issues[act["key"]], str(act["beads"]))
-            return
-        found = self._existing_issues().get(act["external_ref"])
-        if found:
-            self.ids[act["key"]] = str(found["id"])
-            self._note(act, EXISTS, str(found["id"]))
-            return
+        """One issue action on its own (:meth:`_write_board` for one)."""
+        self._write_board([act])
+
+    def _do_dep(self, act):
+        """One dep action on its own (:meth:`_write_board` for one)."""
+        self._write_board([act])
+
+    def _new_node(self, act: dict, fresh: Dict[str, dict]) -> dict:
+        """The graph node of an issue this import creates. Its body is
+        composed now, so the contracts it names must already have ids."""
+        node = {"key": act["key"], "type": act["type"],
+                "external_ref": act["external_ref"]}
         if act["key"].startswith("contract:"):
             c = next(c for c in workspec._list(self.doc, "contracts")
                      if c["id"] == act["key"].split(":", 1)[1])
-            title = f"[계약] {c.get('title') or c['id']}"
-            body = contract_body(self.doc, c)
-            prio, labels, parent = 3, [self.tag, "contract"], None
+            return {**node, "title": f"[계약] {c.get('title') or c['id']}",
+                    "priority": 3, "labels": [self.tag, "contract"],
+                    "description": contract_body(self.doc, c)}
+        it = self.issues[act["key"]]
+        node.update(title=it["title"], priority=act["priority"],
+                    labels=list(act["labels"]),
+                    description=issue_body(self.doc, it, self.ids))
+        parent = act.get("parent")
+        if parent:
+            if parent in fresh:
+                node["parent_key"] = parent
+            elif parent in self.ids:
+                node["parent_id"] = self.ids[parent]
+            else:
+                # preflight() refuses this order; reaching here means a
+                # caller ran actions it did not check. Never an orphan.
+                raise SpecImportError(
+                    f"issue {act['key']}: parent {parent!r} has "
+                    "no board id yet — not created without its parent")
+        return node
+
+    def _write_board(self, acts: List[dict],
+                     tell: Optional[Callable[[dict], None]] = None,
+                     check: Optional[Callable[[], None]] = None) -> None:
+        """Write the plan's issue and dep actions in as few board calls as
+        the board allows (claunch-g980s).
+
+        An import used to make one ``claunch beads`` call per issue and two
+        per edge (``dep list`` to check, ``dep add`` to write): ~1,100 calls,
+        22 minutes, for a 229-issue milestone spec. Now:
+
+        1. The issues this import creates, and every edge *from* one of them,
+           go into one :meth:`Backend.create_graph` -- one ``bd create
+           --graph``, one transaction: it fails whole, and leaves nothing.
+           New contract issues go into a graph of their own first, because
+           an issue body names its contracts' ids.
+        2. Edges *from* an issue already on the board (a rerun) keep the
+           rerun checks -- adopted: skipped; held by preflight: KEPT/WARNED/
+           RECONCILE as before; already on the board: ``exists`` -- and
+           what is left goes into one :meth:`Backend.add_deps` (``bd
+           batch``, one transaction).
+
+        The two steps are separate transactions: a stop between them keeps
+        the issues, and a rerun finds them and writes the missing edges.
+        ``tell(step)`` reports each step (a ``board-write`` pseudo action for
+        the progress line); ``check()`` raises to cancel between steps.
+        """
+        tell = tell or (lambda step: None)
+        check = check or (lambda: None)
+        issue_acts = [a for a in acts if a["do"] == "issue"]
+        dep_acts = [a for a in acts if a["do"] == "dep"]
+        existing = (self._existing_issues()
+                    if any(not a.get("beads") for a in issue_acts) else {})
+        fresh: Dict[str, dict] = {}  # key -> act, for issues created here
+        for act in issue_acts:
+            if act.get("beads"):
+                continue
+            found = existing.get(act["external_ref"])
+            if found:
+                self.ids[act["key"]] = str(found["id"])
+            else:
+                fresh[act["key"]] = act
+
+        contracts = [a for k, a in fresh.items() if k.startswith("contract:")]
+        others = [a for k, a in fresh.items() if not k.startswith("contract:")]
+        if contracts and others:
+            nodes = [self._new_node(a, fresh) for a in contracts]
+            tell({"do": "board-write", "step": "graph", "issues": len(nodes),
+                  "deps": 0})
+            self._created(self.b.create_graph(nodes, []))
+            # Logged now: a cancel before the next step reports them.
+            for act in issue_acts:
+                if act["key"].startswith("contract:"):
+                    self._note_issue(act)
+            noted = True
+            check()
+            fresh = {k: a for k, a in fresh.items()
+                     if not k.startswith("contract:")}
+            graph_acts = others
         else:
-            it = self.issues[act["key"]]
-            title, body = it["title"], issue_body(self.doc, it, self.ids)
-            prio, labels = act["priority"], act["labels"]
-            parent = None
-            if act.get("parent"):
-                parent = self.ids.get(act["parent"])
-                if parent is None:
-                    # preflight() refuses this order; reaching here means a
-                    # caller ran actions it did not check. Never an orphan.
-                    raise SpecImportError(
-                        f"issue {act['key']}: parent {act['parent']!r} has "
-                        "no board id yet — not created without its parent")
-        iid = self.b.create_issue(
-            title=title, type=act["type"], priority=prio, labels=labels,
-            description=body, external_ref=act["external_ref"], parent=parent)
-        self.ids[act["key"]] = iid
-        self._note(act, CREATED, iid)
+            graph_acts = contracts + others
+            noted = False
+        for act in issue_acts:
+            if act.get("beads"):
+                # The plan already carries the id an adopted issue is.
+                self.ids[act["key"]] = str(act["beads"])
+                self._adopted.add(act["key"])
+
+        # Edges: from a new issue -> the graph; from an existing one -> later.
+        edges: List[dict] = []
+        dep_result: Dict[int, tuple] = {}
+        later: List[int] = []
+        for i, act in enumerate(dep_acts):
+            key, on = act["issue"], act["blocked_by"]
+            if key in self._adopted:
+                # The dependency graph of an adopted issue is its owner's
+                # (gds6's issue-gen, in the case this exists for). Writing an
+                # edge here would add one the owner does not know about, on
+                # an issue whose ledger lookup the import must not disturb.
+                dep_result[i] = (SKIPPED,
+                                 "adopted issue: its deps are its owner's")
+            elif (key, on) in self._held:
+                dep_result[i] = ("held",)
+            elif key in fresh:
+                edge = {"from_key": key}
+                edge.update({"to_key": on} if on in fresh
+                            else {"to_id": self.ids[on]})
+                edges.append(edge)
+                dep_result[i] = (DONE, "")
+            else:
+                later.append(i)
+
+        nodes = [self._new_node(a, fresh) for a in graph_acts]
+        if nodes:
+            tell({"do": "board-write", "step": "graph", "issues": len(nodes),
+                  "deps": len(edges)})
+            self._created(self.b.create_graph(nodes, edges))
+        for act in issue_acts:
+            if not (noted and act["key"].startswith("contract:")):
+                self._note_issue(act)
+        if dep_acts:
+            check()
+
+        pairs: List[tuple] = []
+        on_board: Dict[str, set] = {}
+        for i in later:
+            act = dep_acts[i]
+            iid, dep = self.ids[act["issue"]], self.ids[act["blocked_by"]]
+            if dep not in self._fresh:
+                if iid not in on_board:
+                    on_board[iid] = (self._board_blockers[iid]
+                                     if iid in self._board_blockers
+                                     else self.b.blockers(iid))
+                if dep in on_board[iid]:
+                    dep_result[i] = (EXISTS, "")
+                    continue
+            pairs.append((iid, dep))
+            dep_result[i] = (DONE, "")
+        if pairs:
+            tell({"do": "board-write", "step": "batch", "deps": len(pairs)})
+            self.b.add_deps(pairs)
+
+        for i, act in enumerate(dep_acts):
+            result = dep_result[i]
+            if result[0] == "held":
+                self._write_held(act)
+            else:
+                self._note(act, *result)
+
+    def _note_issue(self, act: dict) -> None:
+        if act["key"] in self._adopted:
+            self._adopt(act, self.issues[act["key"]], str(act["beads"]))
+        elif self.ids[act["key"]] in self._fresh:
+            self._note(act, CREATED, self.ids[act["key"]])
+        else:
+            self._note(act, EXISTS, self.ids[act["key"]])
+
+    def _created(self, ids: Dict[str, str]) -> None:
+        self.ids.update(ids)
+        self._fresh.update(ids.values())
+
+    def _write_held(self, act: dict) -> None:
+        """A dep preflight decided not to write: report it, and for a scope
+        under way leave the ``RECONCILE NEEDED`` comment once."""
+        iid, dep = self.ids[act["issue"]], self.ids[act["blocked_by"]]
+        word, detail = self._held[(act["issue"], act["blocked_by"])]
+        if word == RECONCILE:
+            text = (f"{RECONCILE_MARK}: blocked_by {dep} "
+                    f"(work spec {self.doc['name']} key "
+                    f"{act['blocked_by']}) — not written while this "
+                    "scope is under way")
+            if text not in self.b.comments(iid):
+                self.b.comment(iid, text)
+        self._note(act, word, detail)
 
     def _adopt(self, act: dict, it: dict, bead: str) -> None:
         """Take an existing board issue instead of creating one.
@@ -781,37 +1057,10 @@ class Importer:
                 return
         self._note(act, ADOPTED, bead)
 
-    def _do_dep(self, act):
-        iid, dep = self.ids[act["issue"]], self.ids[act["blocked_by"]]
-        if act["issue"] in self._adopted:
-            # The dependency graph of an adopted issue is its owner's
-            # (gds6's issue-gen, in the case this exists for). Writing a
-            # `br dep add` here would add an edge the owner does not know
-            # about, on an issue whose ledger lookup the import must not
-            # disturb at all.
-            self._note(act, SKIPPED, "adopted issue: its deps are its owner's")
-            return
-        held = self._held.get((act["issue"], act["blocked_by"]))
-        if held:
-            word, detail = held
-            if word == RECONCILE:
-                text = (f"{RECONCILE_MARK}: blocked_by {dep} "
-                        f"(work spec {self.doc['name']} key "
-                        f"{act['blocked_by']}) — not written while this "
-                        "scope is under way")
-                if text not in self.b.comments(iid):
-                    self.b.comment(iid, text)
-            self._note(act, word, detail)
-            return
-        if dep in self.b.blockers(iid):
-            self._note(act, EXISTS)
-            return
-        self.b.add_dep(iid, dep)
-        self._note(act, DONE)
-
     def _do_comment(self, act):
         iid = self.ids[act["issue"]]
-        if act["text"] in self.b.comments(iid):
+        # An issue created by this run has no comments yet: no read.
+        if iid not in self._fresh and act["text"] in self.b.comments(iid):
             self._note(act, EXISTS)
             return
         self.b.comment(iid, act["text"])
@@ -1103,6 +1352,46 @@ class Importer:
             return
         self.b.connect(act["mesh"], a, b)
         self._note(act, DONE)
+
+
+def row_blockers(row: dict) -> Optional[set]:
+    """The ``blocks`` targets a board listing row already carries, or None
+    when the row cannot say.
+
+    ``bd list --json`` (1.3.4) puts every stored edge of an issue on its row
+    -- ``dependencies`` in the stored shape (``issue_id``/``depends_on_id``/
+    ``type``), parent-child included -- and ``dependency_count``, which
+    counts the edges that are NOT parent-child (measured on the sz-m1
+    scratch board: 229 rows, 446 blocks and 228 parent-child edges, every
+    row's count equal to its non-parent-child edges). Read from the
+    row, a rerun's preflight needs no ``dep list`` per issue (claunch-g980s:
+    229 calls, ~4.5 minutes, on the sz-m1 rerun). The row is believed only
+    when the two agree; a row without them (br, or a listing that leaves
+    them out) answers None and the caller asks the board."""
+    deps = row.get("dependencies")
+    count = row.get("dependency_count")
+    if deps is None:
+        if count in (0, "0"):
+            return set()
+        return None
+    if not isinstance(deps, list):
+        return None
+    if any(not isinstance(d, dict) for d in deps):
+        return None
+    own = [d for d in deps
+           if (d.get("type") or d.get("dependency_type")) != "parent-child"]
+    try:
+        if count is not None and int(count) != len(own):
+            return None
+    except (TypeError, ValueError):
+        return None
+    out = set()
+    for d in own:
+        kind = d.get("type") or d.get("dependency_type") or ""
+        target = d.get("depends_on_id")
+        if kind == "blocks" and target:
+            out.add(str(target))
+    return out
 
 
 def _what(act: dict) -> str:

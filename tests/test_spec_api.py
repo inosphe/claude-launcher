@@ -287,8 +287,10 @@ def test_cancel_stops_before_the_next_action_and_the_rerun_continues(home, tmp_p
         ended = await _until_ended(client, job["id"])
         assert ended["state"] == "cancelled" and ended["resumable"] is True
         assert ended["status"] == 409 and "cancelled after" in ended["error"]
-        # The write in flight finished; nothing after it ran.
-        assert len(fb.issues) == 1
+        # The write in flight finished; nothing after it ran. The board is
+        # written a step at a time (claunch-g980s): the step held here is
+        # the example's two contracts, and the issues' step never began.
+        assert len(fb.issues) == 2
         assert ended["log"] and ended["log"][-1]["do"] == "issue"
         assert ended["done"] < ended["total"]
         assert "fleet_proposal" not in ended
