@@ -424,6 +424,22 @@ API 오류 뒤 클라이언트가 재시도하는 동안 그리는 스피너 줄
   않게 한다. 이후 새로 pause되는 세션과 `pending`→`due` 단계 전환은 종전대로
   카드를 올린다.
 
+### 529 과부하 세션의 자동 continue (claunch-qot08)
+
+`overloaded` fault(provider의 529)가 해제(`cleared`)되지 않았고 세션이 idle이면
+(window 300초가 지나도 멈춘 화면은 다시 그려지지 않아 판독이 `active: false`로
+남는다. 화면이 바뀌어 529 줄이 사라지면 해제된다)
+데몬이 `daemon/overload_continue.py`의 clock으로 세션에
+`<N>th continue (API Error 529: provider overloaded, retrying)` 한 줄을 입력한다
+(`1st`, `2nd`, `3rd`, `4th` …). N번째 메시지는 `overload_continue_initial *
+overload_continue_factor ** (N-1)`초 뒤이고 `overload_continue_cap`을 넘지 않는다
+(기본 30초, 2배, 상한 1800초). 한 run에 `overload_continue_max`개(기본 20, 0이면
+제한 없음)까지 보낸다. 600초 동안 overloaded 판독이 없으면 횟수가 1부터 다시
+시작한다. 횟수와 다음 시각은 세션 디렉터리의 `overload-continue.json`에 남는다. 스캐너의
+판독 기록은 메모리에만 있어, 재기동 뒤에는 화면이 다시 바뀌어 529 줄이 보일 때
+세션이 대상으로 돌아오고 그때 남은 횟수에서 이어진다. 끄는 키는 `daemon.overload_continue`다. busy·held·종료된
+세션과 다른 kind의 fault는 건드리지 않는다.
+
 ## 리더 fault 알림 (fatal)
 
 리더 역할 세션이 멈추면 그 세션 하나의 문제가 아니다. 착지 요청·통합·심사가

@@ -1203,6 +1203,16 @@ DAEMON_DEFAULTS = {
     # line still painted from before the resume does not pause it again at
     # once. Drawn on the session's timer line. 0 turns it off. Read live.
     "fault_resume_grace": 30.0,
+    # Overload continue (daemon/overload_continue.py, claunch-qot08): an idle
+    # session the provider answered with 529 Overloaded is typed
+    # "<N>th continue (<reason>)" on an exponential backoff: the n-th message
+    # waits initial * factor**(n-1) seconds, capped at ``cap``. ``max``
+    # messages per run (0 = no limit). Read live on every pass.
+    "overload_continue": True,
+    "overload_continue_initial": 30.0,
+    "overload_continue_factor": 2.0,
+    "overload_continue_cap": 1800.0,
+    "overload_continue_max": 20,
     # Automatic key switch (daemon/key_switch.py, claunch-d2t79): a session
     # whose own definition asks for it (``SessionDef.auto_key_switch``) and
     # that hit a usage limit is restarted on another usable key of its
