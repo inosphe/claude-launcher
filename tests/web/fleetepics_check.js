@@ -4,7 +4,9 @@
    관리 lists the chosen workspace's open milestone epics
    (GET /api/fleet/epics), sends only the planner fields that changed
    (POST .../planner) and shows set_planner's refusal, closes an epic only
-   after a confirmation (POST .../close), and a proposal opened from the
+   after a confirmation (POST .../close), deletes a spec's issues only
+   after its preview and the typed spec name (POST .../delete-preview,
+   .../delete, claunch-0h6d4), and a proposal opened from the
    import result replaces the modal. */
 const assert = require('assert');
 const fs = require('fs');
@@ -39,6 +41,14 @@ const answers = {
   'GET /api/fleet/epics?workspace=other': () => [400, {error: 'workspace other: no board', workspace_error: true}],
   'POST /api/fleet/epics/sz-M1/planner': b => plannerAnswer(b),
   'POST /api/fleet/epics/sz-M1/close': () => { EPICS = EPICS.filter(e => e.spec !== 'sz-M1'); return [200, {ok: true, epic: 'e1'}]; },
+  'POST /api/fleet/epics/sz-M2/delete-preview': b => [200, {workspace: 'ws', preview: {spec: 'sz-M2', epic: 'e2', count: 4,
+    by_status: {open: 3, in_progress: 0, closed: 1}, dependencies: 5, dry_run: null,
+    outside: [{id: 'o9', title: 'waits', status: 'open', assignee: '', on: ['e2.1']}],
+    refusals: b.allow_outside ? [] : [{code: 'outside_dependents', why: '세트 밖 이슈 1개가 이 이슈들에 의존한다: o9'}],
+    ok: !!b.allow_outside, fleet: {proposals: [{id: 'fp-7', status: 'pending'}], queue: [], blocking: []}}}],
+  'POST /api/fleet/epics/sz-M2/delete': () => { EPICS = EPICS.filter(e => e.spec !== 'sz-M2');
+    return [200, {ok: true, spec: 'sz-M2', epic: 'e2', count: 4, deleted: ['e2'], remaining: [], record: '/d/spec-deletions/ws-sz-M2.json',
+      fleet: {declined: ['fp-7'], queue_ended: []}}]; },
   'GET /api/fleet/proposals/fp-1': () => [404, {error: 'no fleet proposal fp-1'}],
 };
 async function api(raw, opts = {}) {
@@ -125,10 +135,32 @@ async function settle() { for (let i = 0; i < 8; i++) await new Promise(resolve 
   assert(calls.some(c => c.key === 'POST /api/fleet/epics/sz-M1/close'));
   assert(!labelled('에픽 sz-M1'), 'a closed epic leaves the list');
   assert(texts('p').includes('에픽 e1(sz-M1)을 닫았다'));
+  // Delete (claunch-0h6d4): the preview first; an outside dependent refuses
+  // until confirmed; the run button needs the spec name typed back.
+  button('에픽 삭제', card('sz-M2')).onclick(); await settle();
+  assert.deepStrictEqual(calls.at(-1), {key: 'POST /api/fleet/epics/sz-M2/delete-preview', body: {workspace: 'ws', allow_outside: false}});
+  const panel = () => all(labelled('sz-M2 삭제 미리보기'));
+  assert(panel().some(n => n.tag === 'p' && n.textContent.includes('이슈 4개') && n.textContent.includes('closed 1') && n.textContent.includes('의존성 5개')));
+  assert(panel().some(n => n.tag === 'li' && n.textContent.startsWith('o9 (open) waits → e2.1')));
+  assert(panel().some(n => n.tag === 'p' && n.textContent.includes('세트 밖 이슈 1개')));
+  assert(button('삭제 실행', panel()).disabled, 'refused: no run');
+  assert(!labelled('sz-M2 삭제 확인'), 'no confirmation field while refused');
+  labelled('sz-M2 세트 밖 의존 끊기').checked = true; labelled('sz-M2 세트 밖 의존 끊기').onchange(); await settle();
+  assert.deepStrictEqual(calls.at(-1).body, {workspace: 'ws', allow_outside: true});
+  assert(panel().some(n => n.tag === 'p' && n.textContent.includes('fp-7')), 'the pending proposal is named');
+  assert(button('삭제 실행', panel()).disabled, 'nothing typed yet');
+  labelled('sz-M2 삭제 확인').value = 'sz-M'; labelled('sz-M2 삭제 확인').oninput();
+  assert(button('삭제 실행', panel()).disabled, 'a wrong name keeps it off');
+  labelled('sz-M2 삭제 확인').value = 'sz-M2'; labelled('sz-M2 삭제 확인').oninput();
+  assert(!button('삭제 실행', panel()).disabled);
+  button('삭제 실행', panel()).onclick(); await settle();
+  const del = calls.find(c => c.key === 'POST /api/fleet/epics/sz-M2/delete');
+  assert.deepStrictEqual(del.body, {workspace: 'ws', confirm: 'sz-M2', allow_outside: true});
+  assert(!labelled('에픽 sz-M2'), 'a deleted epic leaves the list');
+  assert(texts('p').some(t => t.includes('sz-M2: 이슈 4개를 삭제했다') && t.includes('ws-sz-M2.json') && t.includes('fp-7')));
   // A board that cannot be read: its error, no list.
   labelled('에픽 workspace').value = 'other'; labelled('에픽 workspace').onchange(); await settle();
   assert(texts('p').includes('workspace other: no board'));
-  assert(!labelled('에픽 sz-M2'));
   // Back to the import pane: SpecPage is handed the same box again.
   button('명세 import').onclick();
   assert.deepStrictEqual(specCalls.at(-1), ['open', host], 'the editor box is kept across panes');

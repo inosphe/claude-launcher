@@ -3,7 +3,9 @@
 ``check``, ``preview`` and ``plan`` have no side effects: they print the
 validator's errors (with the YAML line each is about), the sessions and work
 the spec describes, or the ordered actions an import would take. ``import`` runs them
-(:mod:`claude_launcher.workspec_import`). The format is ``docs/work-spec.md``.
+(:mod:`claude_launcher.workspec_import`). ``delete`` removes an imported
+spec's issues from the board through the daemon's epic manager route
+(:mod:`claude_launcher.spec_delete`). The format is ``docs/work-spec.md``.
 """
 
 from __future__ import annotations
@@ -167,6 +169,72 @@ def _import_proposal(backend, doc: dict, profile: str) -> Optional[dict]:
     return (reply or {}).get("fleet_proposal") if isinstance(reply, dict) else None
 
 
+#: Seconds ``spec delete`` waits for the daemon: the deletion reads the whole
+#: board twice, exports the set and deletes it, each a ``claunch beads`` fork.
+DELETE_TIMEOUT = 600.0
+
+
+def _cmd_delete(args: argparse.Namespace) -> int:
+    """``claunch spec delete <name> --workspace <ws>``: the Fleet epic
+    manager's 「에픽 삭제」 (claunch-0h6d4) from a shell. Without ``--yes``
+    it prints the preview and changes nothing; with it the daemon deletes
+    (the same route, so the same refusals, record and Fleet cleanup)."""
+    from . import permissions
+    from .daemon_client import DaemonClientError, ensure_running
+    if args.yes:
+        allowed, why = permissions.allows("spec.import", _actor())
+        if not allowed:
+            print(f"error: {why}", file=sys.stderr)
+            return 3
+    from urllib.parse import quote
+    route = f"/api/fleet/epics/{quote(args.name, safe='')}/"
+    body = {"workspace": args.workspace, "allow_outside": bool(args.allow_outside)}
+    client = ensure_running()
+    try:
+        if args.yes:
+            reply = client.post(route + "delete", {**body, "confirm": args.name},
+                                timeout=DELETE_TIMEOUT)
+        else:
+            reply = client.post(route + "delete-preview", body, timeout=DELETE_TIMEOUT)
+    except DaemonClientError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(reply, ensure_ascii=False, indent=2))
+        return 0
+    if args.yes:
+        print(f"deleted {reply.get('count')} issue(s) of spec {args.name}; "
+              f"record: {reply.get('record')}")
+        if reply.get("remaining"):
+            print(f"still on the board: {', '.join(reply['remaining'])}")
+            return 1
+        fl = reply.get("fleet") or {}
+        if fl.get("declined"):
+            print(f"declined proposals: {', '.join(fl['declined'])}")
+        if fl.get("queue_ended"):
+            print(f"queue rows failed: {', '.join(fl['queue_ended'])}")
+        return 0
+    p = reply.get("preview") or {}
+    st = p.get("by_status") or {}
+    print(f"spec {args.name}: {p.get('count', 0)} issue(s), epic {p.get('epic') or '-'}")
+    print("  " + ", ".join(f"{k} {v}" for k, v in st.items()))
+    print(f"  dependencies: {p.get('dependencies', 0)}")
+    for o in p.get("outside") or []:
+        print(f"  outside dependent: {o['id']} ({o['status']}) {o['title']} -> "
+              f"{', '.join(o['on'])}")
+    fl = p.get("fleet") or {}
+    for prop in fl.get("proposals") or []:
+        print(f"  fleet proposal {prop['id']} ({prop['status']}) is declined on deletion")
+    reasons = [r["why"] for r in p.get("refusals") or []] + list(fl.get("blocking") or [])
+    for why in reasons:
+        print(f"  refused: {why}")
+    if p.get("ok"):
+        print(f"nothing deleted. Run again with --yes to delete "
+              f"({'--allow-outside given' if args.allow_outside else 'irreversible'})")
+        return 0
+    return 1
+
+
 def register(sub) -> None:
     p = sub.add_parser(
         "spec",
@@ -201,3 +269,18 @@ def register(sub) -> None:
                 "--profile", default="",
                 help="profile for an own leader (a new top-level session)")
         s.set_defaults(func=func)
+
+    d = ssub.add_parser(
+        "delete",
+        help="delete a spec's issues (external_ref spec:<name>:*) from its "
+             "board so the name imports again; previews unless --yes")
+    d.add_argument("name", help="the spec name (the epic manager's row)")
+    d.add_argument("--workspace", required=True,
+                   help="the registered workspace whose board holds the spec")
+    d.add_argument("--yes", action="store_true",
+                   help="delete (irreversible); without it only the preview runs")
+    d.add_argument("--allow-outside", action="store_true",
+                   help="delete even though issues outside the set depend on it "
+                        "(their dependency is removed)")
+    d.add_argument("--json", action="store_true")
+    d.set_defaults(func=_cmd_delete)
