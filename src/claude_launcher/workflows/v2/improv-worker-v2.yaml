@@ -12215,7 +12215,14 @@ procedures:
                   - id: restore-retry
                     retry:
                       max: 3
-                      do: {seq: [workspace-restore, workspace-restore-check]}
+                      # 검증 명령은 런 데이터(CFLOW_DATA_WORKSPACE_MOVE)만 읽는다. 이 시도의
+                      # 복원값을 검증 전에 workspace_move로 묶어야 검증이 그 값을 본다 —
+                      # 호출부의 bind는 프로시저가 끝난 뒤라서, 저장 위치가 있는 세션의
+                      # new-task 런은 초기값(일곱 키 null)과 비교해 매번 실패했다(claunch-jj0ts).
+                      do:
+                        seq:
+                          - {seq: [workspace-restore], bind: workspace_move}
+                          - workspace-restore-check
                   - return: ok
                     value:
                       worktree: "$result['workspace-restore'].value.worktree"

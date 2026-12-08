@@ -230,12 +230,17 @@ def _cmd_verify_location(_args: argparse.Namespace) -> int:
         # report that leaves a field out binds without it: a missing key is
         # null here, the same as `claunch workspace location` prints
         # (claunch-r96ba: `{}` with no saved location failed forever).
-        if {key: reported.get(key) for key in _LOCATION_FIELDS} != actual:
-            raise work_location.WorkLocationError("run data does not match the saved work location")
-        return 0
+        reported = {key: reported.get(key) for key in _LOCATION_FIELDS}
     except (work_location.WorkLocationError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    # A mismatch is an answer, not a tool failure: exit 1, the code the
+    # workspace-restore-check step reads as 「불일치」 (claunch-jj0ts). Exit 2
+    # stays for what kept the command from comparing at all.
+    if reported != actual:
+        print("error: run data does not match the saved work location", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _cmd_refresh_location(_args: argparse.Namespace) -> int:

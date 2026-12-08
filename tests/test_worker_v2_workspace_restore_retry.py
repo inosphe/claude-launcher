@@ -161,3 +161,42 @@ def test_the_pair_exists_only_inside_the_attempts_procedure():
 def test_the_check_has_a_done_when():
     check = layers.load("improv-worker-v2").nodes["round/round-start.else.8/workspace-restore-check"]
     assert check.get("done_when"), "done_when is missing for the check"
+
+
+def test_the_check_reads_the_location_this_attempt_restored(kw):
+    """검증 명령은 방금 복원한 값을 런 데이터 workspace_move로 읽는다 (claunch-jj0ts).
+
+    new-task로 이어받은 런은 workspace_move가 일곱 키 모두 null로 시작한다. 그 세션에
+    저장된 작업 위치가 있으면 복원은 그 위치를 보고하는데, 검증이 호출 뒤의 bind를
+    기다리면 null과 저장 위치를 비교해 세 번 모두 실패한다."""
+    doc = _doc()
+    doc.pop("spec", None)
+    doc["nodes"]["after-restore"] = {"title": "after", "prompt": "MOVE=${data.workspace_move}",
+                                     "done_when": "x", "returns": {"ok": {}}, "effects": []}
+    doc["body"] = [{"call": "workspace-restore-attempts", "bind": "workspace_move"},
+                   "after-restore"]
+    chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False), resolve_include=None)
+    st = runtime.start(inputs.apply(chart, {}), caps={}, **kw)
+    seen = []
+    first = {**LOCATION, "worktree": "/wt/first"}
+
+    def runner(command, cwd, env, timeout):
+        move = json.loads(env["CFLOW_DATA_WORKSPACE_MOVE"])
+        seen.append((list(command), move))
+        # 첫 시도의 검증은 불일치(exit 1)로 실패하고, 둘째 시도는 통과한다.
+        return (1 if move == first else 0), "", False
+
+    # 둘째 시도가 앞 시도의 bind 값이 아니라 자기 복원값을 읽는지도 본다.
+    for reported in (first, LAST):
+        st = runtime.report(st["tasks"][0]["instance"], "ok", reported, **kw)
+        assert _labels(st) == ["workspace-restore-check"], _labels(st)
+        check = st["tasks"][0]["instance"]
+        runtime.report(check, "ok", {}, verify_runner=runner, **kw)
+        st = runtime.status(**kw)
+        if reported is first:
+            # 검증이 실패하면 단계는 남는다 — 프롬프트대로 fail로 보고해 쌍을 다시 돈다.
+            assert _labels(st) == ["workspace-restore-check"], _labels(st)
+            st = runtime.report(check, "fail", {"reason": "verify-location exit 1"}, **kw)
+    command = ["claunch", "workspace", "verify-location"]
+    assert seen == [(command, first), (command, LAST)], seen
+    assert _labels(st) == ["after-restore"] and _moved(st) == LAST
