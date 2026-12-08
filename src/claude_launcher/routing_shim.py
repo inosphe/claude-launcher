@@ -192,6 +192,45 @@ def _apply_provider_headers(app: web.Application, headers: CIMultiDict,
                 app[key] = str(exc)
 
 
+#: The status an Anthropic-shaped backend answers "overloaded, retry later"
+#: with (``overloaded_error``); see :data:`routing.OVERLOADED_RETRY_AFTER_KEY`.
+OVERLOADED_STATUS = 529
+
+
+def _overloaded_retry_after(app: web.Application, status: int,
+                            upstream_headers) -> "str | None":
+    """The ``Retry-After`` to add to this answer, or ``None`` to add nothing.
+
+    Only a 529 that came without one of its own: an upstream's header is
+    forwarded as it is. The seconds are read live (provider entry, or the
+    dynamic route's), a malformed value is logged once and read as the
+    default -- the same error policy as the request-header rules.
+
+    The first header-less 529 a shim sees has its upstream headers logged
+    once: the metering record keeps none, and whether the backend ever sends
+    a retry hint of its own (under another name) is what tells the default
+    apart from a guess. ``set-cookie`` values are not written.
+    """
+    if status != OVERLOADED_STATUS or "retry-after" in upstream_headers:
+        return None
+    if not app.get("overloaded_logged"):
+        app["overloaded_logged"] = True
+        shown = {k: ("<hidden>" if k.lower() == "set-cookie" else v)
+                 for k, v in upstream_headers.items()}
+        print(f"upstream 529 without retry-after; headers: {shown}",
+              file=sys.stderr)
+    cfg = app["cfg"]
+    try:
+        seconds = routing.overloaded_retry_after(
+            cfg.get("provider"), route=cfg.get("route"))
+    except routing.RoutingError as exc:
+        if app.get("retry_after_error") != str(exc):
+            print(f"overloaded_retry_after config error: {exc}", file=sys.stderr)
+            app["retry_after_error"] = str(exc)
+        seconds = routing.DEFAULT_OVERLOADED_RETRY_AFTER
+    return str(seconds) if seconds > 0 else None
+
+
 def _metered_path(path: str) -> bool:
     """Only completions carry usage; a models listing or a count is noise.
 
@@ -417,8 +456,13 @@ async def _forward(request, cfg, upstream, path, body, headers, meter) -> web.St
             meter.headers(upstream_resp.status, upstream_resp.headers)
         # Streaming, not buffering: an SSE completion must reach the client
         # token by token, exactly as it arrives.
+        out_headers = _forwarded(upstream_resp.headers)
+        retry_after = _overloaded_retry_after(
+            request.app, upstream_resp.status, upstream_resp.headers)
+        if retry_after is not None:
+            out_headers["retry-after"] = retry_after
         response = web.StreamResponse(
-            status=upstream_resp.status, headers=_forwarded(upstream_resp.headers)
+            status=upstream_resp.status, headers=out_headers
         )
         await response.prepare(request)
         try:
@@ -467,9 +511,19 @@ async def _forward_translated(request, upstream, path, body, headers,
                 meter.chunk(raw)
                 _record(request.app, meter, upstream)
             if upstream_resp.status >= 400:
+                # The Messages-shaped answer is built anew, so a 529's own
+                # Retry-After is carried over by hand (other statuses keep
+                # today's behaviour: none is forwarded).
+                retry_after = None
+                if upstream_resp.status == OVERLOADED_STATUS:
+                    retry_after = upstream_resp.headers.get(
+                        "retry-after") or _overloaded_retry_after(
+                        request.app, upstream_resp.status,
+                        upstream_resp.headers)
                 return web.json_response(
                     anthropic_openai.error(upstream_resp.status, raw),
                     status=upstream_resp.status,
+                    headers={"retry-after": retry_after} if retry_after else None,
                 )
             try:
                 doc = json.loads(raw)

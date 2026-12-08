@@ -1605,6 +1605,35 @@ shim's identity: one shim serves a provider in both states. A malformed
 (non-boolean) flag is a config error the shim logs and treats as off, so a
 typo degrades to no header instead of breaking traffic.
 
+### Retry-After on an overloaded upstream (529)
+
+Some upstreams answer a busy backend with `529 overloaded_error` and no
+`Retry-After` header (open-design's
+`"The service is temporarily busy. Please retry later."` is the case this
+exists for). The shim adds one to such an answer, on the pass-through path and
+on the OpenAI-translation path, before Claude Code reads it:
+
+```yaml
+providers:
+  opendesign:
+    overloaded_retry_after: 10   # seconds; 0 turns it off for this provider
+```
+
+The rule is narrow: only status 529, and only when the upstream sent no
+`Retry-After` of its own — an upstream's header is forwarded unchanged. Absent
+key, and a shim started without a provider, use the default of **10 seconds**
+(`routing.DEFAULT_OVERLOADED_RETRY_AFTER`). No measurement backs that number:
+it is under the 60 seconds the Anthropic SDK honours a `Retry-After` up to,
+and it is meant to be tuned from live data. For that, each shim logs the
+upstream headers of the first header-less 529 it sees once to its log file
+(`set-cookie` values hidden) — the metering record keeps no response headers.
+Whether Claude Code then retries is not verified by the tests. The key is read
+live like `session_affinity` — a dynamic route shim (`provider:<name>` /
+`profile:<name>`) reads it from the provider its route resolves to — is on the
+web Settings provider form, and a
+malformed value (not a whole number ≥ 0) is logged once and read as the
+default.
+
 ### Upstreams with their own header rules (OpenCode Go)
 
 Some upstreams accept a request only with a header neither harness sends, or

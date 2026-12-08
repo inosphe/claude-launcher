@@ -62,6 +62,7 @@ FORM_FIELDS: Tuple[str, ...] = (
     "anthropic_auth_header",
     "session_header",
     "session_affinity",
+    "overloaded_retry_after",
     "allowed_harnesses",
     "service",
     "harness",
@@ -122,6 +123,7 @@ def _extra_problems(name: str, doc: dict) -> List[str]:
         routing.session_affinity,
         routing.session_header,
         routing.anthropic_auth_header,
+        routing.overloaded_retry_after,
     ):
         try:
             reader(name, doc)
