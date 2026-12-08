@@ -1005,7 +1005,7 @@ body:
 | `loop` | `loop: {while: EXPR \| until: EXPR, max: N, do: T, rounds: true, self_answer: {probe, describe}}` | 조건 루프. `max` 필수. `rounds: true`는 이 루프의 반복이 워크플로의 회차라는 선언이다(표시용 `round_now`가 이 값만 회차로 읽는다, 2.1). `self_answer`는 상한에 선 이 반복을 세션 에이전트가 `flow_extend`로 열 수 있게 하는 명령이다(4.2 — 통과할 때만 열린다). `visit_hold: {extend, timeout, release}`는 본문에 걸린 방문 상한의 답(연장 폭, 입력을 끄고 정상 종료, 시간 초과 시 그 종료)이다(4.2) |
 | `par` | `par: {branches: {a: T, b: T}, settle: all}` | 병렬 실행. `settle`은 `all`, `allSettled`, `race`, `any`, `quorum:K` |
 | `retry` | `retry: {do: T, max: N, every: SECONDS, until: EXPR, between: T}` | 재시도. `between`은 시도 사이에 실행하는 트리 |
-| `timeout` | `timeout: {do: T, seconds: N, else: T}` | 기한 초과 시 `else`로 감 |
+| `timeout` | `timeout: {do: T, seconds: N, else: T}` | 기한 초과 시 `else`로 감. `seconds`는 시작 입력 참조도 받는다(아래 「seconds의 시작 입력 참조」) |
 | `try` | `try: T, catch: {OUTCOME: T}, finally: T` | 결과 종류로 예외 경로를 처리하고, 마지막에 정리 트리를 실행 |
 | `call` | `call: PROC, with: {…}, bind: VAR` | 프로시저 호출. 컴파일 시 펼친다 |
 | `wait` | `wait: {probe: CMD, poll: S 또는 {seconds, strategy, max}, seconds: N 또는 {seconds, strategy, max}, undecided_max: K, wake: {from, types, signals}, describe: …}`, `wait: {checks: [{id, describe, probe}], …}` 또는 `wait: {seconds: N}` | 외부 신호 대기(아래 「wait」) |
@@ -1067,6 +1067,34 @@ body:
   들어온 깨우기는 하나로 접혀 그 패스가 끝난 뒤 한 번만 더 돈다. 같은 런의 다른
   probe와 다른 런의 probe는 종전대로 `poll` 간격을 지킨다 — 결정이 답하는 것은 이
   게이트뿐이다.
+
+#### seconds의 시작 입력 참조
+
+`timeout.seconds`와 `wait.seconds`는 숫자 대신 런의 시작 입력 하나를 가리키는 식을
+받는다(claunch-jzqu7.2). 예: `wait: {seconds: "$data.inputs.approval_window_s"}`.
+
+- 형식은 `with:`의 식과 같은 `$`가 든 문자열이고, 허용하는 식은
+  `"$data.inputs.<이름>"` 참조 하나다. 다른 런 데이터(`$data.<키>`), 노드 결과,
+  산술·비교가 섞인 식은 컴파일 오류다.
+- 컴파일 검사: 그 정의가 `inputs:`에 선언하지 않은 입력, `type: int`가 아닌 입력,
+  음수이거나 숫자가 아닌 `default`를 가진 입력은 컴파일 오류다. `wait.seconds`의
+  `{seconds, strategy: fibonacci, max}` 형태와 `wait.backoff`는 숫자 `seconds`만
+  받는다 — 둘 다 컴파일 때 `max`를 `seconds`와 견준다.
+- 평가 시점은 노드 진입 때 한 번이다. 읽은 값은 인스턴스 frame의
+  `seconds_at_entry`에 남고, 기한(`deadline`·`due`), 재기동 뒤 다시 읽은 런,
+  `flow_status`의 `waits[].seconds`, 결과 값의 `seconds`가 모두 그 값을 쓴다. 진입
+  뒤에 입력이 바뀌어도 이미 시작된 기한은 바뀌지 않고, 다음 진입이 새 값을 읽는다.
+  강제 이동(2.11)이 `timeout`을 새로 세우는 것도 진입이다.
+- 진입 때 값이 음이 아닌 수가 아니면(비었다, 음수다, bool이다, 문자열이다) 선언된
+  `default`를 쓰고 저널에 `seconds_fallback {node, instance, input, got, used}`를
+  남긴다. `default`도 없으면 그 노드는 결과 `fail`로 끝난다 — 값의 `reason`에 입력
+  이름과 받은 값이 있다. `timeout`은 본문을 시작하지 않고 `wait`는 대기를 시작하지
+  않는다. 잘못된 값을 0초로 바꾸지 않는다: 0초 대기는 즉시 끝나므로, 승인 창의
+  타이머라면 아무도 답하지 않은 승인이 된다. 강제 이동이 그런 `timeout`을 새로
+  세우려 하면 이동을 거절한다.
+- 명시적 0은 숫자로 쓴 `seconds: 0`과 같은 유효값이다. 0이 무응답 승인이 되는
+  자리의 하한 검사는 그 워크플로가 맡는다.
+- `check`의 `set-by-unread`(2.6)는 이 참조를 그 입력의 읽기로 센다.
 
 #### wait backoff · park
 
@@ -3126,7 +3154,7 @@ body:
 | `choose` | 옵션의 `then` | `option`이 그 옵션 이름이 된다. 조건식(`when`)은 평가하지 않는다 |
 | `loop`(while·until·retry) | `do` | 살아 있으면 현재 회차를 유지하고, 새로 세우면 1회차다. retry면 `attempt`가 회차 번호다 |
 | `try` | 본문 | `phase = body` |
-| `timeout` | `do` | `phase = body`. 살아 있으면 기존 기한을 유지하고, 새로 세우면 지금부터 `seconds`다 |
+| `timeout` | `do` | `phase = body`. 살아 있으면 기존 기한을 유지하고, 새로 세우면 지금부터 `seconds`다(시작 입력 참조면 그 자리에서 읽고, 쓸 수 없는 값이면 이동을 거절한다) |
 | 프로시저 호출(`scope`) | 본문 | `params`를 호출 지점의 `with`로 다시 계산한다 |
 
 거절하는 자리: `par` 가지, `group`의 `do`·멤버(형제·멤버의 상태를 만들 수 없음),

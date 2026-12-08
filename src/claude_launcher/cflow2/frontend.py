@@ -460,6 +460,62 @@ def _number(ctx: _Ctx, file: str, value: Any, what: str, line: int) -> float:
     return value
 
 
+#: ``timeout.seconds`` / ``wait.seconds`` may name a start input instead of a
+#: number (claunch-jzqu7.2): ``"$data.inputs.<name>"``, the ``with:`` form of
+#: an expression, limited to that one reference.
+SECONDS_INPUT_RE = re.compile(r"^\s*\$data\.inputs\.([A-Za-z_][A-Za-z0-9_]*)\s*$")
+
+
+def _seconds_or_input(ctx: _Ctx, file: str, value: Any, what: str,
+                      line: int) -> Tuple[Optional[float], Optional[str]]:
+    """A seconds value: a non-negative number, or a start input reference
+    ``"$data.inputs.<name>"`` (claunch-jzqu7.2). Returns ``(number, None)`` or
+    ``(None, name)``; the input's declaration is checked once the chart's
+    inputs are known (:func:`_check_seconds_inputs`)."""
+    if isinstance(value, str) and "$" in value:
+        m = SECONDS_INPUT_RE.match(value)
+        if not m:
+            raise ctx.err(file, line, f"{what} must be a non-negative number or a start "
+                                      f"input reference '$data.inputs.<name>', got {value!r}")
+        return None, m.group(1)
+    return _number(ctx, file, value, what, line), None
+
+
+def _check_seconds_inputs(chart: "ir.Chart") -> None:
+    """A ``seconds`` that names a start input (claunch-jzqu7.2) names one the
+    chart declares, of type ``int``, whose default -- when it has one -- is a
+    non-negative number: the run reads the value at the node's entry and
+    falls back to that default."""
+    from . import inputs as _inputs
+
+    decls = (chart.meta or {}).get("inputs") or {}
+    for n in chart.nodes.values():
+        name = n.get("seconds_input")
+        if not name:
+            continue
+        what = "timeout.seconds" if n.type == ir.T_TIMEOUT else "wait.seconds"
+        decl = decls.get(name)
+        if decl is None:
+            raise FrontendError(f"{n.src}: {what} reads start input {name!r}, which this "
+                                f"workflow does not declare under inputs:")
+        if decl.get("type", _inputs.T_STRING) != _inputs.T_INT:
+            raise FrontendError(f"{n.src}: {what} reads start input {name!r} of type "
+                                f"{decl.get('type', _inputs.T_STRING)!r}; it must be "
+                                f"{_inputs.T_INT!r}")
+        default = decl.get("default")
+        if default is not None and not seconds_value_ok(default):
+            raise FrontendError(f"{n.src}: {what} reads start input {name!r}, whose default "
+                                f"{default!r} is not a non-negative number")
+
+
+def seconds_value_ok(value: Any) -> bool:
+    """A value a ``seconds`` input may take: a finite number >= 0, never a
+    bool (claunch-jzqu7.2; ``True`` is an ``int`` to Python)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return value >= 0 and value == value and value != float("inf")
+
+
 PACE_UNIFORM = "uniform"
 PACE_FIBONACCI = "fibonacci"
 PACE_STRATEGIES = (PACE_UNIFORM, PACE_FIBONACCI)
@@ -2739,8 +2795,15 @@ def _b_timeout(ctx, sc, node, value, m, line):
     node.type = ir.T_TIMEOUT
     spec = _need_map(ctx, sc.file, value, "timeout", line)
     _check_keys(ctx, sc.file, spec, ("do", "seconds", "else"), "timeout")
-    secs = _number(ctx, sc.file, _require(ctx, sc, spec, "seconds", "timeout", line), "timeout.seconds", line)
+    secs, secs_input = _seconds_or_input(ctx, sc.file,
+                                         _require(ctx, sc, spec, "seconds", "timeout", line),
+                                         "timeout.seconds", line)
     node.props = {"child": None, "seconds": secs, "else_child": None}
+    if secs_input is not None:
+        # read at entry (runtime._entry_seconds); the expression text stays
+        # in the props so inputs.dependencies counts the node as a reader
+        node.props["seconds_input"] = secs_input
+        node.props["seconds_expr"] = f"$data.inputs.{secs_input}"
     node.props["child"] = _sub(ctx, sc, node, _require(ctx, sc, spec, "do", "timeout", line), "do", line)
     if spec.get("else") is not None:
         node.props["else_child"] = _sub(ctx, sc, node, spec["else"], "else", line)
@@ -2997,6 +3060,10 @@ def _wait_pause_props(ctx: _Ctx, file: str, spec: Dict[str, Any], node: Any,
         if factor <= 1:
             raise ctx.err(file, bline, "wait.backoff.factor must be greater than 1")
         top = _number(ctx, file, b["max"], "wait.backoff.max", bline)
+        if node.props.get("seconds_input"):
+            # max is held against seconds here; an input is read at entry
+            raise ctx.err(file, bline, "wait.backoff needs a number in seconds, not a start "
+                                       "input reference")
         if top < node.props["seconds"]:
             raise ctx.err(file, bline, "wait.backoff.max must not be below seconds")
         node.props["backoff"] = {
@@ -3092,8 +3159,19 @@ def _b_wait(ctx, sc, node, value, m, line):
     if poll_pace is not None and not probing:
         raise ctx.err(sc.file, _key_line(spec, "poll", line),
                       "wait.poll strategy: fibonacci applies to a probe or checks")
-    seconds, seconds_pace = (None, None)
-    if spec.get("seconds") is not None:
+    seconds, seconds_pace, seconds_input = (None, None, None)
+    if isinstance(spec.get("seconds"), str):
+        # a start input reference (claunch-jzqu7.2): the plain form only --
+        # a fibonacci pace checks its base against max at compile time
+        seconds, seconds_input = _seconds_or_input(ctx, sc.file, spec["seconds"],
+                                                   "wait.seconds",
+                                                   _key_line(spec, "seconds", line))
+    elif isinstance(spec.get("seconds"), dict) and isinstance(spec["seconds"].get("seconds"),
+                                                              str):
+        raise ctx.err(sc.file, _key_line(spec, "seconds", line),
+                      "wait.seconds: a start input reference is a plain seconds value; "
+                      "strategy: fibonacci needs a number")
+    elif spec.get("seconds") is not None:
         seconds, seconds_pace = _paced_seconds(ctx, sc.file, spec["seconds"], "wait.seconds",
                                                _key_line(spec, "seconds", line))
         if seconds_pace is not None and not probing:
@@ -3109,6 +3187,10 @@ def _b_wait(ctx, sc, node, value, m, line):
     }
     if seconds_pace is not None:
         node.props["seconds_pace"] = seconds_pace
+    if seconds_input is not None:
+        # read at entry (runtime._entry_seconds); see _b_timeout
+        node.props["seconds_input"] = seconds_input
+        node.props["seconds_expr"] = f"$data.inputs.{seconds_input}"
     if spec.get("wake") is not None:
         if not probing:
             raise ctx.err(sc.file, _key_line(spec, "wake", line),
@@ -3919,6 +4001,7 @@ def compile_text(text: str, *, source: str = "",
             if par is None or par.type != ir.T_SEQ:
                 raise FrontendError(f"{n.src}: invoke async {n.get('async')!r} must be a "
                                     f"step of a seq block, whose later 'await' closes it")
+    _check_seconds_inputs(chart)
     try:
         ir.validate(chart)
     except ir.IRError as exc:  # a frontend bug, but say where

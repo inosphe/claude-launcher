@@ -646,9 +646,17 @@ def node_view(node: ir.Node, prompts: bool = False) -> dict:
         out["describe"] = node.get("describe") or node.get("probe") or (
             "checks: " + ", ".join(c.get("id") or "" for c in node.get("checks"))
             if node.get("checks") else None) or (
-            f"{node.get('seconds')}s" if node.get("seconds") else None)
+            f"{node.get('seconds')}s" if node.get("seconds") else None) or (
+            # a start input reference, read at the node's entry (claunch-jzqu7.2)
+            node.get("seconds_expr"))
+        if node.get("seconds_input"):
+            out["seconds_input"] = node.get("seconds_input")
     elif t == ir.T_TIMEOUT:
         out["seconds"] = node.get("seconds")
+        if node.get("seconds_input"):
+            # the number is decided at entry; the chart shows the reference
+            out["seconds"] = node.get("seconds_expr")
+            out["seconds_input"] = node.get("seconds_input")
     elif t == ir.T_MUTEX:
         out["name"] = node.get("name")
         out["scope"] = node.get("scope")

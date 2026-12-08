@@ -8,7 +8,9 @@
    (cflow2GraphOpen) and where every box and edge goes (cflow2GraphLayout).
    app.js keeps the SVG markup and the view's controls. */
 
-/* One node's line in the tree, without the role prefix. */
+/* One node's line in the tree, without the role prefix. A timeout whose
+   seconds names a start input (seconds_input, claunch-jzqu7.2) shows that
+   reference, read at the node's entry, without a unit. */
 function cflow2NodeText(n) {
   const t = n.type;
   let text;
@@ -26,7 +28,7 @@ function cflow2NodeText(n) {
   else if (t === "invoke") text = `invoke ${n.procedure || "?"}${n.async ? " async " + n.async : ""}`;
   else if (t === "await") text = `await ${(n.of || []).join(", ")} settle=${n.settle || "allSettled"}`;
   else if (t === "wait") text = `wait ${n.describe || ""}`.trim();
-  else if (t === "timeout") text = `timeout ${n.seconds}s`;
+  else if (t === "timeout") text = `timeout ${n.seconds_input ? n.seconds : n.seconds + "s"}`;
   else if (t === "control") text = `${n.op || "control"}${n.outcome ? " " + n.outcome : ""}`;
   else text = t;
   if (t !== "task" && n.label) text += ` [${n.label}]`;
@@ -60,7 +62,7 @@ function cflow2NodeBits(n) {
     sub = `${(n.of || []).join(", ")} · settle ${n.settle || "allSettled"}`;
   }
   else if (t === "wait") sub = n.describe || "";
-  else if (t === "timeout") sub = `${n.seconds}s`;
+  else if (t === "timeout") sub = `${n.seconds_input ? n.seconds : n.seconds + "s"}`;
   else if (t === "control") head = `${n.op || "control"}${n.outcome ? " " + n.outcome : ""}`;
   const ex = n.executor || [];
   return { head, sub,
@@ -139,7 +141,7 @@ function cflow2GraphChip(n) {
   if (t === "choose") return `◇ choose · by ${n.chooser || "agent"}`;
   if (t === "cond") return "? cond · one branch runs";
   if (t === "try") return "⚑ try · a catch joins after the body";
-  if (t === "timeout") return `⏱ timeout ${n.seconds}s · else after the wait`;
+  if (t === "timeout") return `⏱ timeout ${n.seconds_input ? n.seconds : n.seconds + "s"} · else after the wait`;
   return t;
 }
 
