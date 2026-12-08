@@ -222,7 +222,7 @@ def _overloaded_retry_after(app: web.Application, status: int,
     cfg = app["cfg"]
     try:
         seconds = routing.overloaded_retry_after(
-            cfg.get("provider") or cfg.get("route"))
+            cfg.get("provider"), route=cfg.get("route"))
     except routing.RoutingError as exc:
         if app.get("retry_after_error") != str(exc):
             print(f"overloaded_retry_after config error: {exc}", file=sys.stderr)

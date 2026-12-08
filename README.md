@@ -1628,7 +1628,9 @@ and it is meant to be tuned from live data. For that, each shim logs the
 upstream headers of the first header-less 529 it sees once to its log file
 (`set-cookie` values hidden) — the metering record keeps no response headers.
 Whether Claude Code then retries is not verified by the tests. The key is read
-live like `session_affinity`, is on the web Settings provider form, and a
+live like `session_affinity` — a dynamic route shim (`provider:<name>` /
+`profile:<name>`) reads it from the provider its route resolves to — is on the
+web Settings provider form, and a
 malformed value (not a whole number ≥ 0) is logged once and read as the
 default.
 

@@ -258,26 +258,33 @@ def session_affinity(provider_name: str, doc: Optional[dict] = None) -> bool:
 
 
 def overloaded_retry_after(provider_name: Optional[str],
-                           doc: Optional[dict] = None) -> int:
+                           doc: Optional[dict] = None,
+                           route: Optional[str] = None) -> int:
     """Seconds of ``Retry-After`` to add to a header-less 529, ``0`` for none.
 
-    Absent key (or no provider at all) is
-    :data:`DEFAULT_OVERLOADED_RETRY_AFTER`. A present value that is not a
-    non-negative integer is a config error, same policy as
-    :func:`session_affinity`.
+    A dynamic ``route`` (``provider:<name>`` / ``profile:<name>``) resolves
+    its provider the way :func:`translation_options` does; an unknown route
+    raises :class:`RoutingError` like every other route reader. Absent key
+    (or no provider at all) is :data:`DEFAULT_OVERLOADED_RETRY_AFTER`. A
+    present value that is not a non-negative integer is a config error, same
+    policy as :func:`session_affinity`.
     """
-    if not provider_name:
+    if not provider_name and not route:
         return DEFAULT_OVERLOADED_RETRY_AFTER
     doc = store.load() if doc is None else doc
-    section = doc.get("providers")
-    entry = section.get(provider_name) if isinstance(section, dict) else None
+    if route:
+        entry, _, _ = _split_route(route, doc)
+        where = f"{OVERLOADED_RETRY_AFTER_KEY} of the provider behind route {route!r}"
+    else:
+        section = doc.get("providers")
+        entry = section.get(provider_name) if isinstance(section, dict) else None
+        where = f"providers.{provider_name}.{OVERLOADED_RETRY_AFTER_KEY}"
     if not isinstance(entry, dict) or OVERLOADED_RETRY_AFTER_KEY not in entry:
         return DEFAULT_OVERLOADED_RETRY_AFTER
     value = entry[OVERLOADED_RETRY_AFTER_KEY]
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise RoutingError(
-            f"providers.{provider_name}.{OVERLOADED_RETRY_AFTER_KEY} must be a "
-            f"whole number of seconds, 0 or more (got {value!r})"
+            f"{where} must be a whole number of seconds, 0 or more (got {value!r})"
         )
     return value
 
