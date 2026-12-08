@@ -38,7 +38,7 @@ import sys
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from ..cflow2 import executors, ir, runtime
-from ..cflow2.store import RunStore, unqualified
+from ..cflow2.store import RunStore, session_of, unqualified
 from . import actors, spawn_events
 
 log = logging.getLogger("claunch.daemon.cflow2")
@@ -302,6 +302,38 @@ def session_workflow_inputs(workflow: str, cwd: str, values: Dict[str, Any]) -> 
     return {k: v for k, v in values.items() if k in declared}
 
 
+def session_task_inputs(r: Any, rec: Dict[str, Any], node: Dict[str, Any], workflow: str,
+                        cwd: str) -> Tuple[Dict[str, Any], Optional[str]]:
+    """The start inputs a ``session`` task's ``session_inputs`` gives its
+    child's ``session_workflow`` run (claunch-yunqs), evaluated now in the
+    delegated task's scope, and ``None`` -- or ``({}, why)`` when one cannot
+    be given: a name the workflow does not declare (a start would refuse it,
+    and dropping it would start the child on a value nobody chose), a
+    workflow that does not compile, or a value that does not evaluate. The
+    caller reroutes the delegation on ``why``, as for a routing slot."""
+    spec = node.get("session_inputs") or {}
+    if not spec:
+        return {}, None
+    from . import cflow2_web
+
+    try:
+        chart = cflow2_web.load(workflow, cwd)
+    except Exception as exc:  # noqa: BLE001 - a broken workflow reroutes, never raises
+        return {}, f"session_inputs: workflow {workflow!r} does not load: {exc}"
+    declared = (chart.meta or {}).get("inputs") or {}
+    undeclared = sorted(k for k in spec if k not in declared)
+    if undeclared:
+        return {}, (f"session_inputs {', '.join(map(repr, undeclared))} "
+                    f"{'is' if len(undeclared) == 1 else 'are'} not declared by "
+                    f"{workflow}'s inputs (declared: {', '.join(sorted(declared)) or 'none'})")
+    iid = rec.get("instance")
+    try:
+        values = runtime.eval_values(r, iid if iid in r.inst else None, spec)
+    except Exception as exc:  # noqa: BLE001 - a value that fails reroutes, never raises
+        return {}, f"session_inputs: {exc}"
+    return values, None
+
+
 def session_workflow_role(workflow: str, cwd: str) -> Optional[str]:
     """The mesh role ``workflow`` volunteers for a child started on it, or
     ``None`` when it volunteers none.
@@ -420,21 +452,31 @@ def spawn_session(cwd: str, scope: str, did: str, *,
         # Persisted before the spawn, like the claim: a child adopted after
         # a restart still has a key to be checked against.
         runtime.delegate_update(did, cwd=cwd, scope=scope, runner=runner)
-    workflow = None if brief.get("nested") else r.chart.node(rec["node"]).get("session_workflow")
+    node = r.chart.node(rec["node"])
+    workflow = None if brief.get("nested") else node.get("session_workflow")
     inputs = None
     role = None
+    inputs_error = None
     if workflow:
         inputs = session_workflow_inputs(workflow, str(st.cwd), {
             "delegation": did, "delegation_scope": st.scope, "delegation_cwd": str(st.cwd)})
+        given, inputs_error = session_task_inputs(r, rec, node, workflow, str(st.cwd))
+        inputs.update(given)
         role = session_workflow_role(workflow, str(st.cwd))
     body = spawn_body(brief, cwd=str(st.cwd), scope=st.scope,
                       receipt_path=str(st.receipt_path(did, ".child.json")), mcp=mcp,
                       marker=marker, receipt_token=token, workflow=workflow, inputs=inputs,
                       role=role)
-    # the parent is named as the session manager names it: the slot without
-    # its daemon (``s15`` for ``s15@main``, claunch-9jmdz)
-    parent = unqualified(st.scope)
-    route, route_error = slot_route(r, r.chart.node(rec["node"]))
+    # the parent is named as the session manager names it: the session of
+    # the slot, without its daemon (``s15`` for ``s15@main``, claunch-9jmdz),
+    # its side run (``s15`` for ``s15@main+sync``) or its nested run (``s15``
+    # for ``s15@main~c2``). ``unqualified`` kept the ``+side``/``~c<n>`` tail,
+    # so a delegation in a side run or a called procedure asked
+    # ``/api/sessions/s15+sync/children``, got a 404 and rerouted
+    # (claunch-yunqs impl-0).
+    parent = session_of(st.scope)
+    route, route_error = slot_route(r, node)
+    route_error = inputs_error or route_error
     if route_error:
         # Nothing was spawned, so there is no child to adopt or reap: the
         # delegation goes to the node's next executor, and the person hears
