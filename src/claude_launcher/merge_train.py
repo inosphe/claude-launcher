@@ -66,6 +66,14 @@ WAITING = ("queued", "stale", "invalid")
 #: A landing row in one of these is not a candidate (improv-common.yaml
 #: ``landing-queue``: settled values).
 SETTLED_ROWS = ("landed", "rejected")
+#: States whose verdict is already in: :meth:`Store.ready` may step over these
+#: to reach a green behind them (claunch-memfz). A train never takes them
+#: (:data:`WAITING` does not name them and :meth:`Store.next_members` selects
+#: only queued/stale/invalid/green), so no later row's ``tree`` was measured on
+#: a prefix that carried them -- merging past them produces the tree the row
+#: behind them was measured on. Every other non-green state is a row still
+#: waiting for a verdict and stops the walk.
+SKIPPED_STATES = ("red", "conflict")
 
 #: How many candidates one train measures, when the daemon's
 #: ``merge_train_length`` setting says nothing. One, because a prefix costs the
@@ -976,16 +984,51 @@ class Store:
     def ready(self, repo: Optional[str] = None,
               current_base: Optional[Callable[[str, str], Optional[str]]] = None
               ) -> List[Dict[str, Any]]:
-        """The green prefix of each repository's queue on the target's current tip:
-        the candidates in queue order up to the first one that is not green,
-        each carrying the base it is green on.
+        """The green run of each repository's queue on the target's current tip,
+        in queue order: greens on that base from the front, stepping over rows
+        whose verdict is already in (:data:`SKIPPED_STATES` -- red and
+        conflict; claunch-memfz) and stopping at the first row that is neither
+        green nor skippable -- a ``queued``/``stale``/``invalid``/``measuring``
+        row has no verdict yet, and a green behind it was never measured on the
+        prefix that row will contribute.
 
-        Rows keep their queue order -- the prefix is what the leader merges row
-        by row. A green carried to the current tip (``valid_base``) is listed
-        with the base it was really measured on, so the leader's comparison of
-        ``p == 1`` against the train's ``base`` stops on it until it has been
-        measured on the tip -- which is what ``next_members`` schedules
-        (claunch-vbict, claunch-5yike)."""
+        **At most one green is offered once a row has been stepped over.** A
+        row's ``tree`` is the tree of the train prefix it was measured as, and
+        a leader merging a batch compares each row's tree after its merge
+        (integrate-train-compare 4) and the previous row's tree before it (3).
+        Those hold for a batch only while the rows were measured as one
+        cumulative prefix. A row the train left out breaks that chain, and the
+        greens behind it were measured against ``base`` alone (the default
+        bundle is one candidate), so two of them do not compose: merging both
+        lands on ``base + first + second``, which is neither row's ``tree``
+        (measured with git: separate tips merge to a tree that differs from
+        either single merge). The first such green is offered; the rest wait
+        for the next round, where the moved base makes them ``stale`` and they
+        are measured again on it.
+
+        Each row also carries ``skipped_prefix``: the rows stepped over to reach
+        it, ``{issue, state}`` each, in queue order (empty when nothing was
+        stepped over) -- machine readable, so the leader can see that its batch
+        omits rows the queue still holds rather than reading it as the whole
+        queue.
+
+        ``current_base(checkout, target)`` reads the tip (git by default); a
+        A green carried to the current tip (``valid_base``) is listed with the
+        base it was really measured on, so the leader's comparison of ``p == 1``
+        against the train's ``base`` stops on it until it has been measured on
+        the tip -- which is what ``next_members`` schedules (claunch-vbict,
+        claunch-5yike).
+
+        A row in the train now is not green, so the run stops above it -- the
+        same stop a queued row makes, and the reason this needs no case of its
+        own: the leader merges the prefix from row 1 and only from row 1
+        (improv-leader-v2's contiguity rule, claunch-ary2g.1.3.1), so a green
+        below a measuring row must not be listed as row 1. The greens above it
+        are still listed and are the prefix the leader can merge now (s469's
+        ruling, 2026-12-08).
+
+        ``current_base(checkout, target)`` reads the tip (git by default); a
+        repository whose tip cannot be read answers no rows."""
         current_base = current_base or rev
         out = []
         status = self.status(repo)
@@ -996,22 +1039,24 @@ class Store:
             base = current_base(cands[0]["checkout"], cands[0]["target"])
             if not base:
                 continue
+            skipped: List[Dict[str, str]] = []
             prefix = []
             for c in cands:
-                # A row in the train now is not green, so the prefix stops
-                # above it -- the same stop a queued row makes, and the reason
-                # this needs no case of its own: the leader merges the prefix
-                # from row 1 and only from row 1 (improv-leader-v2's contiguity
-                # rule, claunch-ary2g.1.3.1), so a green below a measuring row
-                # must not be listed as row 1. The greens above it are still
-                # listed and are the prefix the leader can merge now
-                # (s469's ruling, 2026-12-08).
+                if c["state"] in SKIPPED_STATES:
+                    # Its verdict is in, so the tree behind it was built
+                    # without it (a train never takes these states) -- the walk
+                    # goes on. The row is carried on the rows it steps over to.
+                    skipped.append({"issue": c["issue"], "state": c["state"]})
+                    continue
                 if c["state"] != "green" or base not in (c["base"], c["valid_base"]):
                     break
                 prefix.append(c)
             for c in prefix:
                 out.append({"repo": common, "issue": c["issue"], "tip": c["tip"],
-                            "train_ref": c["ref"], "tree": c["tree"], "base": c["base"]})
+                            "train_ref": c["ref"], "tree": c["tree"], "base": c["base"],
+                            "skipped_prefix": [dict(s) for s in skipped]})
+                if skipped:
+                    break
         return out
 
 

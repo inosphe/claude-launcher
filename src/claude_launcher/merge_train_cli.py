@@ -2,12 +2,14 @@
 
 ``status`` lists each repository's candidates in queue order (issue, tip,
 pos, state, base, measured_tree, receipt, note) and its recent trains;
-``ready`` lists the green prefix on the target's current tip -- the list the
-leader's integrate reads instead of integrate-preflight from P2 on
-(claunch-ary2g.1 DESIGN §3.4); ``events`` is the transition record the V3
-aggregation reads. ``run-one`` is the daemon's runner for one train
-(``python -m claude_launcher.merge_train_cli run-one ...``), not a command a
-person types.
+``ready`` lists the green run of the queue on the target's current tip -- the
+list the leader's integrate reads instead of integrate-preflight from P2 on
+(claunch-ary2g.1 DESIGN §3.4). Rows whose verdict is already in (red,
+conflict) are stepped over and named in each row's ``skipped_prefix``; a row
+still waiting for a verdict stops the list (claunch-memfz). ``events`` is the
+transition record the V3 aggregation reads. ``run-one`` is the daemon's runner
+for one train (``python -m claude_launcher.merge_train_cli run-one ...``), not
+a command a person types.
 
 Shadow mode (claunch-ary2g.1.2): nothing here merges or tells a worker
 anything.
@@ -100,7 +102,9 @@ def _ready(args) -> int:
     if not rows:
         print("merge train: no green prefix on the current target tip")
     for r in rows:
-        print(f"{r['issue']} {r['tip']} {r['train_ref']} tree {r['tree']} base {r['base']}")
+        skipped = ", ".join(f"{s['issue']} {s['state']}" for s in r.get("skipped_prefix") or [])
+        print(f"{r['issue']} {r['tip']} {r['train_ref']} tree {r['tree']} base {r['base']}"
+              + (f"  (past {skipped})" if skipped else ""))
     return 0
 
 
@@ -146,7 +150,8 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("status", help="candidates in queue order and recent trains")
     common(s)
     s.set_defaults(func=_status)
-    r = sub.add_parser("ready", help="the green prefix on the target's current tip")
+    r = sub.add_parser("ready", help="the green run of the queue on the target's "
+                                     "current tip, past red/conflict rows")
     common(r)
     r.set_defaults(func=_ready)
     e = sub.add_parser("events", help="the transition record (newest first)")

@@ -23,8 +23,10 @@ def register(sub) -> None:
         help="read the merge train's shadow verdicts (status, ready, events)",
         description=(
             "Read the daemon's merge train store: 'status [--json] [--repo R]' lists the "
-            "candidates in queue order and recent trains, 'ready [--json]' the green prefix "
-            "on the target's current tip, 'events' the transition record. Shadow mode: "
+            "candidates in queue order and recent trains, 'ready [--json]' the green run "
+            "of the queue on the target's current tip (red/conflict rows stepped over, a "
+            "row still waiting for a verdict stops it), 'events' the transition record. "
+            "Shadow mode: "
             "verdicts are recorded only; nothing merges or notifies. Put the action first; "
             "its options follow."
         ),
