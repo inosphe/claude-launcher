@@ -3314,7 +3314,7 @@ def _remote_error(exc: BaseException, machine: str, board: str) -> cli_beads.Bea
             reason = "unauthorized"
         elif "no mesh named" in text or "not connected" in lowered:
             reason = "no_link"
-        # ``_mesh_linking`` and ``peer_http_json`` refuse LOCALLY on the
+        # ``_meshes_linking`` and ``peer_http_json`` refuse LOCALLY on the
         # caller's daemon, before any relay is crossed, so their messages can
         # never carry a token. They are read here by their own words -- the
         # review measured this: "no relay link to <machine>" used to fall

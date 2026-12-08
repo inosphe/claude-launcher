@@ -2573,6 +2573,27 @@ def _beads_strip(text: str) -> str:
     return beads_relay.strip_wire(text)
 
 
+#: What a host says when it refuses the LINK a machine-addressed call came in
+#: on, before any board work: ``_inbound`` does not know the mesh, or
+#: ``_check_link_token`` does not accept that edge's token. The call arrives
+#: back as ``peer '<m>' rejected <path>: <this>`` (``_wire_federation``).
+LINK_REFUSALS = ("bad mesh peer token", "no mesh named")
+
+
+def _is_link_refusal(text: str) -> bool:
+    """Whether a peer's refusal is about the link, so another link may pass.
+
+    A refusal carrying a board relay's wire reason was raised after the
+    link was admitted (``peer_beads_accept``'s board layer), so it is the
+    host's answer for every link and is never read as a link refusal.
+    """
+    from . import beads_relay
+
+    if beads_relay.reason_of(text) is not None:
+        return False
+    return any(phrase in text for phrase in LINK_REFUSALS)
+
+
 def _duplicate_finder(lister) -> Optional[object]:
     """The object that can answer "is this name on more than one relay".
 
@@ -8343,27 +8364,29 @@ class MeshManager:
         """One authenticated request from this peer up to the authority."""
         return await self._peer_call(mesh, mesh.authority, path, body)
 
-    def _mesh_linking(self, machine: str) -> Mesh:
-        """The one local mesh holding a link to ``machine``.
+    def _meshes_linking(self, machine: str) -> List[Mesh]:
+        """Every local mesh holding a link to ``machine``, in name order.
 
         The outbound counterpart of :meth:`_inbound`: a call whose target is
         a MACHINE rather than a member has no handle to resolve first, so the
-        link table is what says which mesh's token to present. Two meshes
-        linking the same machine is ambiguous — they would present different
-        tokens to the same daemon — so it is refused rather than guessed.
+        link table is what says which mesh's token to present. More than one
+        mesh linking the same machine is normal (claunch-tbsay.2): the host
+        uses the mesh only to authenticate the call (``_inbound`` +
+        ``_check_link_token``) and decides what it hands out per machine
+        (``beads_relay.routes()``), so any valid link gives the same answer.
+        The order is the mesh name, so the first link tried does not depend
+        on dict insertion order.
         """
-        linked = [m for m in self._meshes.values() if machine in m.links]
+        linked = sorted(
+            (m for m in self._meshes.values() if machine in m.links),
+            key=lambda m: m.name,
+        )
         if not linked:
             raise MeshError(
                 f"no relay link to {machine!r} — this daemon holds no mesh "
                 f"edge to that machine"
             )
-        if len(linked) > 1:
-            raise MeshError(
-                f"{len(linked)} meshes link {machine!r} "
-                f"({', '.join(sorted(m.name for m in linked))}) — say which"
-            )
-        return linked[0]
+        return linked
 
     async def peer_http_json(self, machine: str, path: str, body: dict) -> dict:
         """One peer JSON call addressed to a MACHINE, not to a member.
@@ -8422,8 +8445,23 @@ class MeshManager:
                     f"name on exactly one relay, because which relay answers "
                     f"first decides the route"
                 )
-        mesh = self._mesh_linking(machine)
-        return await self._peer_call(mesh, machine, path, body)
+        # Each link is tried in name order; only a refusal of the LINK itself
+        # (the host does not know that mesh, or that edge's token) moves on
+        # to the next one. Anything else -- a board-layer refusal carrying a
+        # wire reason, an unreachable relay -- is the host's answer for every
+        # link alike and is raised as it is.
+        last: Optional[MeshError] = None
+        for mesh in self._meshes_linking(machine):
+            try:
+                return await self._peer_call(mesh, machine, path, body)
+            except PeerUnreachable:
+                raise
+            except MeshError as exc:
+                if not _is_link_refusal(str(exc)):
+                    raise
+                last = exc
+        assert last is not None
+        raise last
 
     def invite(self, name: str) -> dict:
         """Mint a pre-approval invite ticket (primary-only).
