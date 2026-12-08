@@ -1595,6 +1595,18 @@ LEGACY_STORAGE_NAME = "all"
 #: exactly this tick, but it stats nothing until then.
 WATCH_IDLE = 30.0
 
+
+def _watch_interval_of(cfg: dict) -> float:
+    """The watcher's sleep for a settings document already in hand.
+
+    Split out so the loop's tick uses the document its worker read rather than
+    calling :meth:`RagService.config` a second time (claunch-k655s).
+    """
+    try:
+        return max(0.0, float(cfg.get("watch_interval") or 0.0))
+    except (TypeError, ValueError):
+        return float(store.RAG_DEFAULTS["watch_interval"])
+
 #: How long a pass that has to enumerate sessions waits for the boot restore
 #: before it gives up and finishes honestly empty. The watcher's first tick
 #: can run while the fleet is still being adopted; a pass that read the
@@ -1606,7 +1618,7 @@ WATCH_IDLE = 30.0
 SESSION_BOOT_RETRY_MAX = 15
 SESSION_BOOT_RETRY_DELAY = 2.0
 
-def board_stamp(root: Path) -> Tuple:
+def board_stamp(root: Path, doc: Optional[dict] = None) -> Tuple:
     """``(mtime_ns, size)`` per board file for ``root`` — ``None`` for a file
     that is not there. Equal stamps mean nothing wrote the board.
 
@@ -1616,8 +1628,13 @@ def board_stamp(root: Path) -> Tuple:
     nothing there and report the board as never written — the index would
     then stay at whatever it held when the path was changed. The exported
     JSONL stays beside the root, which is where ``br`` writes it.
+
+    ``doc`` is the settings document when the caller already holds one read in
+    a worker: ``ref_for_root`` otherwise loads it itself, which is a settings
+    read on whatever thread called this. The watcher's catch-up calls here on
+    the loop (claunch-k655s).
     """
-    ref = beads_db.ref_for_root(root)
+    ref = beads_db.ref_for_root(root, doc)
     paths = [
         Path(ref.db) if ref is not None else root / cli_beads.BEADS_DIR / cli_beads.DB_NAME,
         root / cli_beads.BEADS_DIR / cli_beads.JSONL_NAME,
@@ -1721,16 +1738,39 @@ class RagService:
         except store.StoreError:
             return dict(store.RAG_DEFAULTS)
 
+    async def _config_off_loop(self) -> dict:
+        """``config()``, with the settings read in a worker (claunch-k655s).
+
+        ``_watch_loop``, ``catch_up`` and ``_consume`` run on the event loop
+        and every one of them asked ``config()`` first, so the boot path opened
+        the settings file on the loop: eleven calls on a fresh daemon, all of
+        them this line (the review measured ``_watch_loop/configured`` 5,
+        ``_watch_loop/watch_interval`` 5, ``_consume/ensure_sync`` 1). The
+        loop's read stalls every request the daemon is serving, so these three
+        callers read it through here instead.
+
+        The read is the whole of what moves: the values then travel down as
+        arguments (``cfg`` into ``ensure_sync``, ``configured`` and the
+        interval into the tick). Nothing here decides anything from the store's
+        cache, so there is no "``None`` means unknown" branch to fold — the
+        answer is the file's own, as current as any mutating command's.
+        """
+        return await asyncio.to_thread(self.config)
+
     def configured(self) -> bool:
         return store.rag_configured(self.config())
 
     def _loop_safe_configured(self) -> bool:
         """``configured()`` for a caller that may be on the event loop.
 
-        ``enqueue`` is one: the search-records change hooks fire it straight
-        from a request handler, so ``POST /api/sessions/<name>/status-checks/
-        reports`` reached ``store.load`` — a stat and a read of the settings
-        file — on the loop (claunch-67um8; the same class as claunch-0ephi).
+        ``enqueue`` is the one caller left: the search-records change hooks fire
+        it straight from a request handler, so ``POST /api/sessions/<name>/
+        status-checks/reports`` reached ``store.load`` — a stat and a read of
+        the settings file — on the loop (claunch-67um8; the same class as
+        claunch-0ephi). It cannot hop to a worker because its answer decides
+        whether to queue *now*; a stale one only costs a pass, and the watcher's
+        catch-up queues every known board when the ``rag:`` block turns up
+        filled in.
 
         Three cases, in this order:
 
@@ -1741,13 +1781,19 @@ class RagService:
           hands out the last parse any thread made without reading. A cache
           with nothing in it, or one read under another home, answers "not
           configured" — ``None`` here means *unknown*, not *off*, and this
-          branch treats it the same way. The request it drops is recovered by
-          the watcher's catch-up, which queues every known board when the
-          ``rag:`` block turns up filled in; it does not read the file on the
-          loop to get there (claunch-tcbh5 review measured the boot tick:
-          eleven loop-thread ``store.load`` calls, all from
-          ``_watch_loop/configured``, ``_watch_loop/watch_interval`` and
-          ``_consume/ensure_sync``).
+          branch folds it into that answer. **That fold is the decision
+          claunch-k655s asked for, and it is taken deliberately**: the branch
+          keeps ``False`` rather than reverting to an off-loop ``store.load()``
+          (which would put the read back on the request path), because the
+          request this drops is recovered by the catch-up named above. The
+          test ``test_a_cold_cache_drops_the_request_and_catch_up_covers_it``
+          pins both halves of that claim.
+
+        The boot path no longer comes through here: ``_watch_loop``,
+        ``catch_up`` and ``_consume`` read the document in a worker
+        (``_config_off_loop``) and pass it down, which is what removed the
+        eleven loop-thread ``store.load`` calls claunch-tcbh5's review
+        measured.
         """
         if self._config is not store.rag_config or not store._on_loop_thread():
             return self.configured()
@@ -2059,15 +2105,24 @@ class RagService:
         return root if ok else None
 
     # -- syncing -------------------------------------------------------- #
-    def ensure_sync(self, kind: str, root: Optional[Path], *, force: bool = False) -> Progress:
+    def ensure_sync(
+        self, kind: str, root: Optional[Path], *, force: bool = False,
+        cfg: Optional[dict] = None,
+    ) -> Progress:
         """Start a sync for the corpus unless one is running; return its progress.
+
+        ``cfg`` is the settings document when the caller is on the event loop
+        and has read it in a worker already (``_watch_loop`` and ``_consume``
+        do, through ``_config_off_loop``); without it this reads the file
+        itself, which is what an off-loop caller can do.
 
         A forced request that arrives while a pass is running is remembered on
         the progress (``force_pending``) and runs as one more pass when the
         current one ends — returning the running progress unchanged was how a
         Rebuild clicked mid-sync disappeared without a trace (claunch-i2i95).
         """
-        cfg = self.config()
+        if cfg is None:
+            cfg = self.config()
         key = self._key(kind, root)
         prog = self._progress_of(key)
         if prog.task is not None and not prog.task.done():
@@ -2410,9 +2465,17 @@ class RagService:
     def on_board_write(self, root: Path) -> None:
         """The board's write hook: the daemon just wrote ``root``'s board
         through ``br``. Re-stamp the files first so the watcher does not
-        queue the same write a second time on its next tick."""
+        queue the same write a second time on its next tick.
+
+        The board runs its write hooks on whatever thread performed the write,
+        and on this daemon that is the event loop — so :func:`board_stamp` is
+        handed the document from the store's cache instead of loading it here
+        (claunch-k655s; the same read as the watcher's, one per write). A
+        ``None`` cache is fine for this call: the stamp only has to be the same
+        one the next tick computes, and that tick reads the file in a worker.
+        """
         try:
-            self._stamps[str(root)] = board_stamp(root)
+            self._stamps[str(root)] = board_stamp(root, store.cached())
         except Exception:
             pass
         self.enqueue("beads", root, source="board-write")
@@ -2458,10 +2521,16 @@ class RagService:
                 roots.setdefault(str(root), root)
         return list(roots.values())
 
-    async def catch_up(self) -> int:
+    async def catch_up(self, cfg: Optional[dict] = None) -> int:
         """Queue every known board and the fleet — at boot, and when the
-        ``rag:`` block turns up filled in. The number of keys queued."""
-        if not self._loop_safe_configured():
+        ``rag:`` block turns up filled in. The number of keys queued.
+
+        ``cfg`` is the settings document read in a worker by a loop caller
+        (``_watch_loop``); without it this reads the file itself.
+        """
+        if cfg is None:
+            cfg = await self._config_off_loop()
+        if not store.rag_configured(cfg):
             return 0
         if self.board is not None and self.manager is not None:
             cwds = []
@@ -2478,7 +2547,7 @@ class RagService:
                     pass
         queued = 0
         for root in self.known_roots():
-            self._stamps.setdefault(str(root), board_stamp(root))
+            self._stamps.setdefault(str(root), board_stamp(root, cfg))
             if self.enqueue("beads", root, source="catch-up"):
                 queued += 1
         if self.enqueue("sessions", source="catch-up"):
@@ -2628,9 +2697,10 @@ class RagService:
         if task is not None and not task.done():
             with contextlib.suppress(Exception):
                 await asyncio.shield(task)
-        if not self._loop_safe_configured():
+        cfg = await self._config_off_loop()
+        if not store.rag_configured(cfg):
             return
-        prog = self.ensure_sync(kind, root)
+        prog = self.ensure_sync(kind, root, cfg=cfg)
         task = prog.task
         if task is not None:
             with contextlib.suppress(Exception):
@@ -2649,11 +2719,7 @@ class RagService:
             await asyncio.sleep(0.01)
 
     def watch_interval(self) -> float:
-        cfg = self.config()
-        try:
-            return max(0.0, float(cfg.get("watch_interval") or 0.0))
-        except (TypeError, ValueError):
-            return float(store.RAG_DEFAULTS["watch_interval"])
+        return _watch_interval_of(self.config())
 
     async def _watch_loop(self) -> None:
         # The boot catch-up rides the watcher's first tick so a daemon that
@@ -2661,14 +2727,17 @@ class RagService:
         first = True
         while True:
             try:
-                interval = self.watch_interval()
-                configured = self.configured()
+                # One worker read per tick, and the values travel down from it:
+                # the loop used to ask ``config()`` twice here (claunch-k655s).
+                cfg = await self._config_off_loop()
+                interval = _watch_interval_of(cfg)
+                configured = store.rag_configured(cfg)
                 if configured and (first or not self._armed):
-                    await self.catch_up()
+                    await self.catch_up(cfg)
                 self._armed = configured
                 first = False
                 if configured and interval > 0:
-                    for root in await asyncio.to_thread(self._watch_tick):
+                    for root in await asyncio.to_thread(self._watch_tick, cfg):
                         self._board_moved(root)
                     await asyncio.sleep(interval)
                 else:
@@ -2679,14 +2748,18 @@ class RagService:
                 log.exception("rag: board watcher tick failed")
                 await asyncio.sleep(WATCH_IDLE)
 
-    def _watch_tick(self) -> List[Path]:
+    def _watch_tick(self, cfg: Optional[dict] = None) -> List[Path]:
         """One pass over the watched boards; the roots whose files moved.
         Blocking on stat only — call it in a thread. A root seen for the
-        first time is stamped, not reported: the boot catch-up queued it."""
+        first time is stamped, not reported: the boot catch-up queued it.
+
+        ``cfg`` is the document the loop's tick read in a worker; without it
+        every :func:`board_stamp` loads the settings itself, in whatever thread
+        this runs (handy off the loop, wasteful on it)."""
         moved: List[Path] = []
         for root in self.known_roots():
             key = str(root)
-            stamp = board_stamp(root)
+            stamp = board_stamp(root, cfg)
             before = self._stamps.get(key)
             self._stamps[key] = stamp
             if before is not None and stamp != before:
