@@ -57,7 +57,7 @@ import urllib.request
 from datetime import datetime
 from typing import Dict, List, Optional
 
-from . import commit_ref, planner_http, workspec, workspec_import
+from . import commit_ref, planner_http, pool_setup, workspec, workspec_import
 
 #: A scope whose design waits on a question only a person answers.
 LABEL_DECISION = "decision-wait"
@@ -2140,6 +2140,48 @@ def _run_test(cmd: str, cwd: str, timeout: int) -> subprocess.CompletedProcess:
             (err + "\n" if err else "") + f"timed out after {timeout}s")
 
 
+NO_CANDIDATE_TEST = (
+    "no candidate test: {epic}'s planner records no candidate_test and the candidate's "
+    ".claunch/pool.yaml has no `test` block; declare the repository's test there "
+    "(test: steps: - linux: ... windows: ... default: ...), or set a one-off command "
+    "with 'claunch milestone planner --spec <spec> --set candidate_test=<command> --by <you>'")
+
+
+def _run_candidate_tests(test_cmd: str, checkout: str, timeout: int):
+    """Run the candidate's test. ``test_cmd`` is the epic's ``candidate_test``
+    and wins; empty, the checkout's ``.claunch/pool.yaml`` ``test`` block is
+    run for this machine's platform (claunch-nb3vu), step by step, stopping at
+    the first failure. Answers None when everything passed, else
+    ``(command, CompletedProcess)`` of the failing one. A block with no
+    command for this platform (every step skipped) raises: a candidate nothing
+    was run on must not merge."""
+    if test_cmd:
+        run = _run_test(test_cmd, checkout, timeout)
+        return None if run.returncode == 0 else (test_cmd, run)
+    from pathlib import Path
+
+    from . import tree_setup
+
+    os_name = tree_setup.os_name()
+    try:
+        plan = pool_setup.read_test(Path(checkout), os_name, float(timeout))
+    except pool_setup.SetupError as exc:
+        raise MilestoneError(f"candidate test cannot be read: {exc}") from None
+    if plan is None:
+        raise MilestoneError(NO_CANDIDATE_TEST.format(epic="the epic"))
+    steps = [st for st in plan.steps if st.argv is not None]
+    if not steps:
+        raise MilestoneError(
+            f"no candidate test on {os_name}: every step of the candidate's "
+            f"{pool_setup.FILE} `test` names no command for {os_name} and no default; "
+            "nothing was run, so the candidate is not merged")
+    for st in steps:
+        run = _run_test(st.text, checkout, int(st.timeout))
+        if run.returncode != 0:
+            return st.text, run
+    return None
+
+
 def _tail(text: str, n: int = 20) -> str:
     return "\n".join((text or "").strip().splitlines()[-n:])
 
@@ -2271,10 +2313,11 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
                     "head": head, **record_failure(board, name, scope, "candidate",
                                                    detail, limit=limit)}
         candidate = _git(tmp, "rev-parse", "HEAD").stdout.strip()
-        test = _run_test(test_cmd, tmp, timeout)
-        if test.returncode != 0:
+        failed = _run_candidate_tests(test_cmd, tmp, timeout)
+        if failed is not None:
+            command, test = failed
             detail = (f"@ {head[:12]} + {worker_full[:12]} = {candidate[:12]}: "
-                      f"`{test_cmd}` exit {test.returncode}\n"
+                      f"`{command}` exit {test.returncode}\n"
                       + _tail(test.stdout + "\n" + test.stderr))
             return {"scope": scope, "result": "failed", "stage": "test",
                     "head": head, "candidate": candidate,

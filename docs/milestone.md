@@ -68,7 +68,7 @@ argparse 오류는 2.
 | `state [--concurrency N]` | `next` 와 범위 분류(closed, deferred, decision, reconcile, held, active, ready, blocked)과 `direct`(요청에서 만든 gds6 프레임 없는 범위, 11절), `digest`(분류·배정의 해시 — 같으면 변화 없음), `parked`(next 가 wait 이고 active·ready·reconcile 이 0 건이며 열린 범위가 decision·held 뿐) |
 | `ready` | 고정 조회의 결과 |
 | `assign <범위> --to <워커> [--host <호스트>]` | ready 인 범위 하나에 assignee 와 배정 코멘트. 동시 수를 넘으면 거절. `--host` 면 `--to` 는 그 호스트의 sub-lead 이고 코멘트가 `MILESTONE ASSIGNED: <sub-lead> @ <호스트>` 다(10절) |
-| `integrate <범위> --worktree <dir> --worker-sha <sha> [--worker-ref <브랜치> [--remote <r>]] --base-sha <sha> [--partial] [--unverified <확인 못 한 것>] [--limit N]` | 병합 후보 시험과 병합(3절). 시험 명령은 에픽의 planner `candidate_test` 하나에서 읽는다. `--partial` 은 기능 미완, `--unverified` 는 검증 환경 제한(9절). `--worker-ref` 면 그 브랜치를 fetch 해 끝이 `--worker-sha`(전체 SHA)와 같을 때만 진행한다(10절) |
+| `integrate <범위> --worktree <dir> --worker-sha <sha> [--worker-ref <브랜치> [--remote <r>]] --base-sha <sha> [--partial] [--unverified <확인 못 한 것>] [--limit N]` | 병합 후보 시험과 병합(3절). 시험 명령은 에픽의 planner `candidate_test`(있으면 우선), 없으면 후보의 `.claunch/pool.yaml` `test` 에서 읽는다. `--partial` 은 기능 미완, `--unverified` 는 검증 환경 제한(9절). `--worker-ref` 면 그 브랜치를 fetch 해 끝이 `--worker-sha`(전체 SHA)와 같을 때만 진행한다(10절) |
 | `publish --workdir <dir> --branch <브랜치> [--sha <sha>] [--remote <r>] [--integration]` | 커밋 하나를 원격 브랜치에 올리고 `git ls-remote` 로 확인한다(10절). master·`main`·base_branch 는 거절, 통합 브랜치는 `--integration` 일 때만(fast-forward) |
 | `fail <범위> --kind worker\|candidate\|unreachable --detail ...` | 실패 하나 기록, 한도면 미룸 |
 | `decision <범위> --url <주소> [--reason ...]` / `--clear` | 결정 대기 표시와 해제. 해제가 라벨을 바꾸면 데몬을 거쳐 스케줄러를 깨운다(깨운 세션이 없으면 `warning:` 한 줄) |
@@ -189,8 +189,12 @@ addendum 3).
    그 SHA 들). 배정 코멘트에 시각이 없으면 이 검사는 서지 않는다.
 3. 통합 HEAD 에서 임시 detached 워크트리(`$CLAUNCH_SCRATCH` 아래)를 만들고 워커 결과를
    `--no-ff` 로 병합한다. 이 병합 커밋이 병합 후보다.
-4. 후보에서 시험 명령을 실행한다. 명령은 에픽 planner 블록의 `candidate_test` 키다. 없으면
-   거절하고, 거절 문장이 `claunch milestone planner --set candidate_test=...` 명령을 적는다.
+4. 후보에서 시험 명령을 실행한다. 명령은 먼저 에픽 planner 블록의 `candidate_test` 키(있으면
+   그 값이 우선하는 한 번만 다른 명령)이고, 비어 있으면 후보 체크아웃의 `.claunch/pool.yaml`
+   `test` 블록(`docs/test-worker-pool.md` 11.3a, 단계마다 `windows`·`linux`·`macos`·`default`)에서
+   integrate 를 돌리는 머신의 플랫폼 명령을 골라 차례로 실행하고 첫 실패에서 멈춘다. 둘 다 없거나
+   `test` 블록이 형식 오류이면 거절하고(범위 실패로 세지 않는다), 이 플랫폼의 명령도 `default`도 없어
+   모든 단계가 건너뛰어져도 거절한다 — 아무것도 돌리지 않은 후보는 병합되지 않는다.
 5. 병합 충돌이나 시험 실패: 범위에 `MERGE CANDIDATE FAILED` 코멘트를 남기고 `failed`.
    통합 브랜치 ref 와 범위 상태(open, assignee)는 그대로다. 실패 수가 한도에 닿으면 미룬다.
 6. 통과: 시험 중 통합 HEAD 가 움직였으면 `stale`(아무것도 쓰지 않음, 다시 부른다). 아니면
@@ -297,9 +301,14 @@ sched (coordinator, milestone-scheduler-v2)   ← 이슈 없음, 시작 입력 s
   planner 블록에서 읽어 실행 폼에 표시만 한다. 바꾸려면 2절의 `claunch milestone planner --set`
   으로 보드의 에픽을 고친다.
 - 마일스톤 명세를 import 하면 그 에픽의 실행 제안이 자동으로 만들어진다(`docs/fleet.md` 7a절).
-- 시작 전 사전 점검: 에픽이 하나 찾아지는가, `planner.server` 가 응답하는가, `planner.repo` 가 있는가, 워커가 `planner.candidate_test` 를
-  `planner.repo` 에서 실행할 수 있는가. 에픽에 `candidate_test` 가 없으면 실패 문장이 고칠 에픽
-  본문 줄과 `planner --set` 명령을 적는다. 하나라도 실패하면 시작 버튼이 비활성이고 데몬도 거절한다.
+- 시작 전 사전 점검: 에픽이 하나 찾아지는가, `planner.server` 가 응답하는가, `planner.repo` 가 있는가,
+  병합 후보 시험 명령이 있는가(점검 종류 `candidate-test`). 에픽의 `planner.candidate_test` 가 있으면
+  그 명령을 `planner.repo` 에서 실행할 수 있는지 보고, 비어 있으면 `planner.repo` 의 통합 브랜치(없으면
+  기준 브랜치, `HEAD`)에 있는 `.claunch/pool.yaml` 의 `test` 블록이 어느 플랫폼이든 명령이나
+  `default` 를 하나라도 갖는지 본다 — 점검하는 머신과 integrate 를 돌리는 머신의 플랫폼이 다를 수
+  있어 플랫폼 선택은 integrate 때 한다. 둘 다 없으면 실패 문장이 저장소 `pool.yaml` 의 `test` 를 먼저,
+  에픽 `planner --set candidate_test=...` 를 한 번만 다른 명령으로 안내한다. 하나라도 실패하면
+  시작 버튼이 비활성이고 데몬도 거절한다.
 - 루트는 `issue: none` 이라 에픽을 만들지 않는다. 같은 명세 이름으로 다시 실행해도 보드에
   새 이슈가 생기지 않고 스케줄러는 같은 마일스톤 에픽을 찾는다
   (`test_a_fleet_launch_again_with_the_same_spec_name_works_the_same_epic`).

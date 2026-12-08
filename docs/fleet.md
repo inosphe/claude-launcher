@@ -45,6 +45,8 @@ import 한 마일스톤 명세 하나를 진행하는 스케줄러 1 + 워커 n(
   (`rule_count`, 범위들이 구현하는 규칙의 합집합 수). 두 값은 gds6 가 import 때 셈해
   planner 블록에 적는다(gds6-szil.24.18). 두 키가 생기기 전에 가져온 에픽에는 키가 없어
   「기록 없음」으로 나오고, 범위가 0개인 마일스톤은 0 으로 나온다(claunch-ih80s).
+- 병합 후보 시험 명령의 기본은 저장소 `.claunch/pool.yaml` 의 `test` 블록이다(`docs/milestone.md`
+  3절). 에픽의 `candidate_test` 는 그것을 덮어쓰는 값이다.
 - 이번 한 번만 다른 시험 명령을 쓰는 Fleet 쪽 덮어쓰기는 없다. 다른 명령이 필요하면 보드의
   에픽을 고친다: `claunch milestone planner --spec <명세> --set candidate_test='<명령>'`.
   이 명령은 에픽 본문의 planner 블록을 바꾸고 에픽에 `PLANNER CHANGED by <세션>: ...` 코멘트를
@@ -188,8 +190,9 @@ preflight:
 
 - 치환할 값이 비면(에픽이 없어 planner 가 없음 등) 그 점검은 무엇이 비었는지와 함께 실패한다.
   빈 값으로 통과하는 점검은 없다. 에픽은 찾았는데 planner 블록에 그 키가 없으면 실패 문장에
-  점검의 `help` 를 붙인다. `milestone` 의 시험 명령 점검은 그 자리에서 고칠 에픽 본문 줄과
-  명령(`claunch milestone planner --spec <명세> --set candidate_test='<명령>'`)을 적는다.
+  점검의 `help` 를 붙인다. `milestone` 의 시험 명령 점검(`candidate-test`)은 에픽의 `candidate_test` 도 저장소
+  `.claunch/pool.yaml` 의 `test` 블록도 없을 때만 실패하고, 실패 문장이 `pool.yaml` 을 먼저,
+  이어서 에픽 명령(`claunch milestone planner --spec <명세> --set candidate_test='<명령>'`)을 적는다.
 - `as` 를 준 입력은 실행 본문에서 그 이름으로 와도 받는다(`fleet.normalize_inputs`). 값은 입력
   이름으로 옮겨 검사하고, 루트 런에는 `as` 이름으로 넘긴다(`fleet.run_input`).
 - `milestone-epics` 후보는 planner 블록의 표시용 값 `summary`(`[{key, label, value}]`,

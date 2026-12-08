@@ -108,7 +108,12 @@ PLANNER_SHOWN = (
 #: is on the board exactly once. ``which``: the executable that starts
 #: ``value`` (a command line) resolves -- on PATH, or relative to ``cwd``.
 #: ``http``: ``value`` (a URL) answers at all. ``path``: ``value`` exists.
-CHECKS = ("epic", "which", "http", "path")
+#: ``candidate-test`` (claunch-nb3vu): the milestone has a candidate test --
+#: the epic's ``planner.candidate_test`` (then ``which`` on it) or, when that
+#: is empty, a ``test`` block in the repository's ``.claunch/pool.yaml`` at the
+#: integration/base branch of ``planner.repo`` that names a command or a
+#: default for some platform (the platform is chosen where integrate runs).
+CHECKS = ("epic", "which", "http", "path", "candidate-test")
 _CHECK_KEYS = {"id", "label", "check", "input", "value", "cwd", "help"}
 #: ``status`` blocks and ``actions`` (claunch-n5fvj draws them). Like the
 #: preflight checks they are kinds the daemon carries out itself, not shell
@@ -216,14 +221,8 @@ preflight:
     check: path
     value: "{planner.repo}"
   - id: candidate-test
-    label: 에픽의 병합 후보 시험 명령을 실행할 수 있다
-    check: which
-    value: "{planner.candidate_test}"
-    cwd: "{planner.repo}"
-    help: >-
-      시험 명령은 에픽 본문 「## 계획 도구 연결」 블록의 candidate_test 줄이다.
-      claunch milestone planner --spec {inputs.epic} --set candidate_test='<명령>'
-      으로 고치면 보드에 코멘트가 남는다
+    label: 병합 후보 시험 명령이 있다 (저장소 .claunch/pool.yaml 의 test, 또는 에픽의 candidate_test)
+    check: candidate-test
 status:
   - id: scopes
     label: 범위 현황
@@ -548,6 +547,8 @@ def _declaration_errors(doc: dict) -> List[str]:
         elif kind == "epic":
             if c.get("input") not in names:
                 errs.append(f"{where}.input: the declared input that holds the spec name")
+        elif kind == "candidate-test":
+            pass  # reads the planner block itself: no value
         elif not isinstance(c.get("value"), str) or not c["value"].strip():
             errs.append(f"{where}.value: required for a {kind} check")
         placeholders(f"{where}.value", c.get("value"))

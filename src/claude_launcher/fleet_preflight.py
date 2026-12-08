@@ -22,11 +22,12 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import urllib.error
 import urllib.request
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import fleet, milestone, workspec
+from . import fleet, milestone, pool_setup, workspec
 
 _EPIC_REF = re.compile(r"^spec:(.+):" + re.escape(workspec.MILESTONE_KEY) + r"$")
 #: Seconds the ``http`` check waits for an answer.
@@ -210,6 +211,52 @@ def _which(command: str, cwd: str) -> Tuple[bool, str]:
     return (True, found) if found else (False, f"{exe}: not found on PATH")
 
 
+def _pool_test_text(repo: str, refs: List[str]) -> Tuple[str, str]:
+    """``(ref, text)`` of the first ref of ``repo`` that holds the pool file."""
+    for ref in refs:
+        got = subprocess.run(["git", "-C", repo, "show", f"{ref}:{pool_setup.FILE}"],
+                             capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", check=False)
+        if got.returncode == 0:
+            return ref, got.stdout
+    return "", ""
+
+
+def _candidate_test(planner: Optional[dict], planner_error: str, *, spec: str,
+                    base_dir: str) -> Tuple[bool, str]:
+    """The ``candidate-test`` check (claunch-nb3vu). The epic's
+    ``candidate_test`` wins and must start; without it the repository's
+    ``.claunch/pool.yaml`` ``test`` block must name a command (or a default)
+    for some platform. This host may not be the machine integrate runs on, so
+    its own platform is not the criterion."""
+    planner = planner or {}
+    epic_test = str(planner.get("candidate_test") or "").strip()
+    repo = os.path.expanduser(str(planner.get("repo") or ""))
+    if epic_test:
+        return _which(epic_test, repo or base_dir)
+    if not repo:
+        why = "no value for planner.repo"
+        return False, why + (f" ({planner_error})" if planner_error else "")
+    refs = [r for r in (str(planner.get("integration_branch") or ""),
+                        str(planner.get("base_branch") or ""), "HEAD") if r]
+    ref, text = _pool_test_text(repo, refs)
+    guide = (f"저장소의 {pool_setup.FILE} 에 test 블록을 두는 것이 기본이다"
+             "(test: steps: - linux: <명령> windows: <명령> / default: <명령>). 한 번만 다른 "
+             f"명령을 쓰려면 claunch milestone planner --spec {spec or '<명세>'} "
+             "--set candidate_test='<명령>' 으로 에픽을 고친다(보드에 코멘트가 남는다)")
+    if not ref:
+        return False, (f"병합 후보 시험 명령이 없다: 에픽의 planner.candidate_test 도 비었고 "
+                       f"{repo} 의 {', '.join(refs)} 에 {pool_setup.FILE} 도 없다. {guide}")
+    try:
+        plan = pool_setup.read_test_text(text, "linux", 1.0)
+    except pool_setup.SetupError as exc:
+        return False, f"{exc} ({repo} @ {ref})"
+    if plan is None:
+        return False, (f"병합 후보 시험 명령이 없다: 에픽의 planner.candidate_test 가 비었고 "
+                       f"{repo} @ {ref} 의 {pool_setup.FILE} 에 test 블록이 없다. {guide}")
+    return True, f"{pool_setup.FILE} test: {len(plan.steps)} step(s) @ {ref}"
+
+
 def http_probe(url: str) -> Tuple[bool, str]:
     """Any HTTP answer counts (a 401 or 404 is a server that answers);
     refused, unresolvable or timed out does not."""
@@ -248,6 +295,11 @@ def preflight(doc: dict, launch: dict, board, *, http: Optional[HttpProbe] = Non
                     row.update(ok=True, detail=f"{epic['id']} {epic.get('title') or ''}".strip())
                 except milestone.MilestoneError as exc:
                     row["detail"] = str(exc)
+            out.append(row)
+            continue
+        if kind == "candidate-test":
+            row["ok"], row["detail"] = _candidate_test(planner, planner_error, spec=inputs.get("epic", ""),
+                                                       base_dir=base_dir)
             out.append(row)
             continue
         value, missing = _render(str(c.get("value") or ""), inputs, planner)

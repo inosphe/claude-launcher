@@ -1381,6 +1381,21 @@ setup:
 파일이 있지만 `setup`이 없으면 3으로 넘어간다. 형식이 틀린 파일은 거절이다.
 `uv_system_certs`(5.1)는 준비 단계 전부의 환경에 적용된다.
 
+같은 파일의 `test` 블록(claunch-nb3vu)은 `setup`과 같은 모양(`timeout`, `steps`, 단계마다
+`windows`·`linux`·`macos`·`default`)이다. 마일스톤 스케줄러가 병합 후보를 시험할 명령이고
+(`docs/milestone.md` 3절), 에픽의 `planner.candidate_test`가 비어 있을 때만 읽는다.
+읽는 쪽은 `pool_setup.read_test`이며 형식 검사와 플랫폼 해석(`windows`·`linux`·`macos`,
+없으면 `default`)은 `setup`과 같은 코드다. 단계를 차례로 실행하고 첫 실패에서 멈춘다.
+이 플랫폼에서 돌 단계가 하나도 없으면(모든 단계가 건너뛰어짐) 시험이 없는 것으로 보고
+병합을 거절한다. lease의 준비 프로토콜(`setup`)은 `test` 블록을 읽지 않는다.
+
+```yaml
+test:
+  steps:
+    - linux: bash Tests/build_and_run.sh
+      windows: Tests\build_and_run.bat
+```
+
 **`worker` 단계 설정 — `worker workspace add --setup`.** 워커 머신에서 워크스페이스
 이름마다 준비 명령을 정한다(`cli_worker._cmd_workspace_add`). 명령은 `shlex.split`으로
 인자 목록이 되고 셸을 거치지 않은 채 바로 실행된다(`pool_setup.plan_for`의 `worker`
