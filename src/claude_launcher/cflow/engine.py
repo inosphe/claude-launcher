@@ -4942,6 +4942,13 @@ def check_checklist(*, cwd: Optional[str] = None) -> Optional[dict]:
         visit = _visits(state, step.id)
         checklist = step.checklist
         values = _state_env(workflow, state) if workflow.editable else None
+        # The directory the items run in, resolved here for the same reason
+        # `_run_verify` resolves it: a ``None`` reaches ``subprocess.Popen`` as
+        # "inherit mine", and the process that calls this is not always
+        # standing in the run. The clock and the CLI pass a real directory
+        # today, so this changes nothing for them -- it closes the door before
+        # a third caller opens it (claunch-0flua).
+        home = state_mod.resolve_cwd(cwd)
 
     measured: Dict[str, dict] = {}
     for item in checklist.items:
@@ -4955,7 +4962,7 @@ def check_checklist(*, cwd: Optional[str] = None) -> Optional[dict]:
         # function, not about probes.
         probe = run_probe(
             item.check,
-            cwd,
+            home,
             checklist.timeout,
             scope=state_mod.current_scope(),
             inputs=state.get("inputs"),

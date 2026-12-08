@@ -196,6 +196,40 @@ def test_a_false_item_holds_the_gate_shut(proj):
     assert _events(event="checklist_changed", step="landed")
 
 
+def test_the_items_run_in_the_runs_directory_not_the_callers(proj, tmp_path, monkeypatch):
+    """An item runs in the run's directory even when the caller passes no ``cwd``.
+
+    ``check_checklist`` finds the run from ``cwd`` -- and ``state`` resolves a
+    ``None`` to the caller context -- but handed that same raw ``None`` to
+    :func:`cflow.engine.run_probe`, whose ``subprocess.Popen(cwd=None)`` means
+    "inherit mine". The two can point at different places: a daemon call binds
+    the session's directory in the context while the process stands where the
+    daemon was started. The gate would then be measured somewhere the run is
+    not. The same defect as ``_run_verify`` (claunch-0flua).
+
+    The caller context names the run's directory and the process stands
+    elsewhere, which is the only shape that shows the split: moving the
+    process alone moves both, because both resolve through the context.
+    """
+    import os
+
+    from claude_launcher import request_context
+
+    elsewhere = tmp_path / "daemon-home"
+    elsewhere.mkdir()
+    _at_landed()
+    engine.report("froze the branch")
+    (proj / "frozen.flag").touch()
+    (proj / "merged.flag").touch()
+    ctx = request_context.RequestContext(session="", cwd=str(proj), env=os.environ)
+    with request_context.bind(ctx):
+        monkeypatch.chdir(elsewhere)
+        result = engine.check_checklist(cwd=None)
+    assert result is not None, "the run was not found from the caller context"
+    assert result["all_true"] is True, result
+    assert result["moved_to"] == "wrapup"
+
+
 def test_an_unmeasurable_item_is_unknown_and_never_true(proj):
     """A command that cannot answer is no answer — and no answer holds."""
     text = FLOW.replace(
