@@ -2118,15 +2118,32 @@ def environment_identity(repo: Path) -> Optional[dict]:
     another venv would otherwise key the run by an environment pytest never
     sees. None when it cannot be read -- the caller then neither reuses nor
     claims a key, which costs one run and never the gate.
+
+    ``encoding="utf-8"`` with no ``errors=`` is load-bearing (claunch-sw8kg).
+    With ``text=True`` and no ``encoding`` the child's output is decoded with
+    the process locale -- cp949 on this machine -- so a child printing UTF-8
+    killed the reader thread and left ``stdout`` None, and the ``.strip()``
+    below raised AttributeError past the ``except`` above it. ``errors="replace"``
+    would have kept the call alive but turned the bytes into U+FFFD: the probe
+    answer is small and machine-made, so a corrupted one still parses and the
+    reuse key then records a different environment as this one. The two
+    failures are not symmetric -- None costs one more run, a corrupted identity
+    makes another environment's green read as this environment's.
     """
     try:
         done = subprocess.run(
             ["uv", "run", "--no-sync", "python", "-I", "-c", _ENVIRONMENT_PROBE],
-            cwd=str(repo), capture_output=True, text=True, timeout=120,
+            cwd=str(repo), capture_output=True, text=True, encoding="utf-8",
+            timeout=120,
         )
     except (OSError, subprocess.SubprocessError):
         return None
     if done.returncode != 0:
+        return None
+    if done.stdout is None:
+        # The reader thread died decoding the child's output, so its exception
+        # is gone with it; the exit code and the child's own stderr are the
+        # only traces left.
         return None
     try:
         identity = json.loads(done.stdout.strip().splitlines()[-1])
