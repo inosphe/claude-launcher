@@ -143,6 +143,23 @@ def test_settings_page_sets_and_shows_the_value(tmp_path):
     assert "verify_tls" in view["config"]["daemons"]["lan"]
 
 
+def test_two_daemons_on_one_relay_token_must_agree_on_verify_tls():
+    """Relay daemons sharing (url, token) share one uplink keyed by verify_tls;
+    different values would replace each other's uplink on every call."""
+    relay = {"url": "wss://r/", "token": "t"}
+    apart = {"daemons": {"a": {"relay": dict(relay, backend="a", verify_tls=False)},
+                         "b": {"relay": dict(relay, backend="b", verify_tls=True)}}}
+    with pytest.raises(wc.ConfigError, match="same relay and token"):
+        wc.normalize(apart)
+    agree = {"daemons": {"a": {"relay": dict(relay, backend="a", verify_tls=False)},
+                         "b": {"relay": dict(relay, backend="b", verify_tls=False)}}}
+    assert wc.normalize(agree)["daemons"]["b"]["relay"]["verify_tls"] is False
+    cfg = wc.normalize({"daemons": {"a": {"relay": dict(relay, backend="a")},
+                                    "b": {"relay": dict(relay, backend="b")}}})
+    with pytest.raises(wc.ConfigError, match="same relay and token"):
+        wc.set_verify_tls(cfg, "a", False)
+
+
 # ---- (d) uplink rebuild and certificate failure text --------------------- #
 
 class FakeUplink:

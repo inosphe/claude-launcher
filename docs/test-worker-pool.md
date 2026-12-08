@@ -90,6 +90,9 @@ backend 이름으로 `PEER_OPEN`을 열어 HTTP/1.1 요청 하나를 보낸다. 
   두 위치도 바꿀 수 없다. 값은 worker 머신에서만 바꾼다.
 - 적용: 값을 바꾸면 그 relay의 옛 uplink를 닫고(task 취소와 종료 대기 뒤)
   새 값으로 다시 연결한다. 같은 워커 이름으로 relay에 두 번 등록되지 않는다.
+- 같은 relay를 쓰는 데몬: 같은 relay `url`과 `token`을 쓰는 데몬들은 한 uplink를
+  나눠 쓰므로 `verify_tls` 값이 모두 같아야 한다. 하나라도 다르면 설정 적재와
+  `daemon-verify-tls`가 `ConfigError`로 거절한다(`worker_config.relay_verify_clash`).
 - 실패 문구: 인증서 검증이 실패하면 `claunch worker daemons`의 error에
   「TLS certificate verification failed」와 `--no-verify-tls` 안내가 남는다
   (`daemon/relay_uplink.describe_failure`).
