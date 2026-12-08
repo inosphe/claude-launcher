@@ -480,6 +480,71 @@ def test_a_held_session_is_woken_from_a_worker_thread(home, tmp_path):
         monkeypatch.undo()
 
 
+def test_a_mention_over_the_real_post_route_wakes_a_held_guest(home, tmp_path):
+    """claunch-98u4y, the whole chain: a post's mention reaches a held guest.
+
+    ``POST /api/threads/<id>/messages`` hands its delivery to
+    ``asyncio.to_thread`` (``h_post`` -> ``mention_delivery``), which calls
+    ``deliver`` -> ``Session.queue_delivery`` -> ``queue_on_message`` ->
+    ``SessionManager.queue_message``. That last hop runs on a worker
+    thread, where "the running loop" raises; before
+    :meth:`SessionManager.bind_loop` the wake was refused there, so a held
+    guest was named in a thread and never came back to read the block.
+
+    The earlier unit test asks ``queue_message`` from ``to_thread`` directly;
+    this one goes through the route the daemon actually serves, so a change
+    that moves the wake back onto the loop (or off the delivery path) shows
+    here."""
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        mgr.resumable = lambda _s: True
+        app = build_app(mgr, "sekrit", started_at=0.0)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        owner = {"Authorization": "Bearer sekrit", "X-Claunch-Actor": "agent:s1"}
+        try:
+            s1 = mgr.create(SessionDef(name="s1", harness="py", cwd=str(tmp_path)))
+            s2 = mgr.create(SessionDef(name="s2", harness="py", cwd=str(tmp_path)))
+            await _wait_screen(s1, "READY")
+            await _wait_screen(s2, "READY")
+            threads = app["threads"]
+            tid = threads.open("s1", "s1", "review", "the plan")["thread"]["id"]
+            resp = await client.post(f"/api/threads/{tid}/guests",
+                                     json={"guest": "s2"}, headers=owner)
+            assert resp.status == 200, await resp.text()
+
+            mgr.hold("s2", reason="test")
+            await mgr.get("s2").wait_for("exited", timeout=10.0, threshold=0.5)
+            assert mgr.get("s2").held_at
+
+            resp = await client.post(f"/api/threads/{tid}/messages",
+                                     json={"text": "please look @s2"}, headers=owner)
+            assert resp.status == 200, await resp.text()
+            body = await resp.json()
+            assert body.get("guests_delivered") == {"s2": True}, body
+
+            woken = None
+            for _ in range(200):
+                try:
+                    cur = mgr.get("s2")
+                except ManagerError:
+                    cur = None                   # mid-respawn, out of the registry
+                if cur is not None and not cur.exited and not cur.held_at:
+                    woken = cur
+                    break
+                await asyncio.sleep(0.1)
+            assert woken is not None, "the held guest was never woken by the mention"
+            await _wait_screen(woken, "please look @s2")
+        finally:
+            for s in list(mgr.list()):
+                await s.shutdown()
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_a_wake_asked_for_without_a_bound_loop_is_still_refused(home):
     """The other half of the same rule: a manager no app has started (a CLI,
     a unit test) has no loop to hand the wake to, and says so instead of
