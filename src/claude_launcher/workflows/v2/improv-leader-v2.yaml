@@ -1196,26 +1196,24 @@ nodes:
 
       0. 로컬 base를 원격에 맞춘다(회전 시작에 한 번). `git fetch <PR 원격> <base>` 뒤
          `git merge --ff-only <PR 원격>/<base>`를 시도한다.
-         **`origin`을 쓰지 않는다** — 이 저장소의 `origin`은 github.com/inosphe/claude-launcher
-         이고 착지 원격이 아니다. PR 원격은 `git config claunch.pr.remote`에서 읽는다
-         (이 저장소는 `github.ncsoft.com`). 그 키가 없거나 비어 있으면
-         `git remote`에서 `github.ncsoft.com`을 찾고, 그것도 없으면 원격을 해석하지
-         못한 것으로 보고 아래 셋째 경우로 간다.
+         **`origin`이 착지 원격이라고 가정하지 않는다.** PR 원격은
+         `git config claunch.pr.remote`에서 읽는다. 그 키가 없거나 비어 있으면
+         `git remote`의 원격 가운데 **호스트가 있는 URL이 하나뿐일 때만** 그 원격을
+         쓰고, 둘 이상이거나 하나도 없으면 원격을 해석하지 못한 것으로 보고 아래
+         셋째 경우로 간다(어느 것이 착지 원격인지 추측하지 않는다).
          · 성공하면 로컬 base가 원격과 같아진다. 그 사실을 보고의 note에 한 줄 적는다.
          · ff-only가 거절되면(로컬에만 있는 커밋이 있다) **`git reset`이나 강제 갱신으로
-           맞추지 않는다.** 로컬에만 있는 커밋은 사용자의 작업일 수 있다(2026-12-08: 사용자
-           커밋 926e185b3이 그 자리에 있었고, reset이면 사라졌다). 거절 사실과 그
+           맞추지 않는다.** 로컬에만 있는 커밋은 사용자의 작업일 수 있다. 거절 사실과 그
            커밋 목록(`git log --oneline <PR 원격>/<base>..<base>`)을 보고의 note에 적고
            1로 넘어간다. 그때는 4의 `--push-only` 한 줄과 6의 landed 확인이 함께
            막힌다는 것도 note에 적는다. 병합은 계속한다 — PR 병합은 원격에서 일어나므로
-           이 상태 때문에 막히지 않는다. 사용자에게 그 사실을 알리려면
+           이 상태 때문에 막히지 않는다. 사용자에게 그 사실을 알릴 것이 있으면
            `emergency_nudge`를 한 번 부른다.
-         · 원격을 해석할 수 없으면(키 없음, 원격 없음, 네트워크 실패) 그 사유를 note에
+         · 원격을 해석할 수 없으면(키 없음, 원격 여럿, 네트워크 실패) 그 사유를 note에
            적고 1로 넘어간다. 이 단계는 어떤 경우에도 회전을 fail로 끝내지 않는다.
          왜 필요한가: 6의 landed 확인은 데몬 watch가 **로컬 base**를 재서 쓰고,
-         트레인·스윕의 base 판정도 로컬을 읽는다. 로컬이 뒤처진 채로 병합하면
-         병합 자체(`gh pr view`·`git merge-tree`)는 정확하지만 정산이 막힌다
-         (2026-12-08 회차: 로컬이 18 뒤처져 다섯 행이 requested로 남았다).
+         트레인·스윕의 base 판정도 로컬을 읽는다. 뒤처진 로컬 base는 landed 정산을
+         막는다 — 병합 자체(`gh pr view`·`git merge-tree`)는 원격을 읽으므로 정확하다.
       1. 후보 대조. `flow_collection` list로 landing의 requested·deferred 행을 읽고,
          `gh pr list -R <host>/<owner>/<repo> --state open --base master --json
          number,headRefName,headRefOid --limit 200`에서 번호 1700 이상인 PR과 행의
@@ -1236,7 +1234,7 @@ nodes:
            SHA를 반드시 명시한다. 새 tip을 `flow_collection` set으로 행의 tip에 쓰고
            요청자에게 `landing: say rebased <새 tip> on <PR 원격>/master @ <sha>`를 보낸 뒤
            다음 회전에서 2부터 다시 잰다. (b) 아니면 deferred로 두고 요청자에게
-           `landing: rebase <<PR 원격>/master sha>`를 보낸다.
+           `landing: rebase <PR 원격>/master의 sha`를 보낸다.
       3. 병합. 직전에 2의 조회를 한 번 더 하고 `gh pr merge <n> --merge
          --match-head-commit <tip>`. gh가 `Head branch was modified`로 거절하면 2로
          돌아간다(두 번까지, 세 번째면 deferred와 요청자 통지).
