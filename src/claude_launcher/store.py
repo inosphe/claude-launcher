@@ -296,8 +296,12 @@ def cached() -> Optional[dict]:
     opens and reads the settings file, and doing that on the loop stalls every
     request the daemon is serving. This hands out the last parse any thread
     made and never reads, so it may be older than :data:`_DISK_TTL` — the
-    caller must be one that can live with that, and the RAG queue's producers
-    are (the watcher re-reads the file every tick in a worker).
+    caller must be one that can live with a stale parse. The RAG queue's
+    producers are, because everything they decide from it is a "queue this
+    now" hint: a caller of :func:`cached` that needs the file's current bytes
+    has to be off the loop, and on this daemon that is not yet everywhere
+    (``RagService`` still calls :func:`load` from the loop at boot; that is
+    claunch-k655s, not a property of this function).
 
     ``None`` means this answer is **unknown**, not "off": no thread has read
     the file in this process yet, or the parse on hand belongs to a different
