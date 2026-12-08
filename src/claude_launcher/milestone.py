@@ -57,7 +57,7 @@ import urllib.request
 from datetime import datetime
 from typing import Dict, List, Optional
 
-from . import commit_ref, planner_http, pool_setup, workspec, workspec_import
+from . import commit_ref, planner_http, pool_setup, tls, workspec, workspec_import
 
 #: A scope whose design waits on a question only a person answers.
 LABEL_DECISION = "decision-wait"
@@ -2783,7 +2783,9 @@ def _post(url: str, body: dict, timeout: float):
                                  headers={"content-type": "application/json",
                                           "accept": "application/json",
                                           **planner_http.auth_headers()})
-    return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310 -- http(s), checked
+    context, _skipped = tls.context_for(url)  # logs a skipped verification
+    return urllib.request.urlopen(req, timeout=timeout,  # noqa: S310 -- http(s), checked
+                                  context=context)
 
 
 def freeze(board, name: str, *, by: str, poster=None, timeout: float = 30.0) -> dict:

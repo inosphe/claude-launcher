@@ -69,6 +69,8 @@ Schema::
       verify_tls: true          # false for a self-signed or mis-chained certificate
       dimensions: 0             # 0 = the model's own width; a smaller value truncates (Matryoshka)
       rate_limit: 120           # embedding requests per 5 minutes; 0 = unlimited
+    tls_skip_verify_hosts:      # https host:port whose certificate and hostname are NOT
+      - <host>:<port>           # verified (self-signed servers); empty by default. See :mod:`tls`
     workspaces:                 # machine-local; see :mod:`workspaces`
       <name>: <absolute path>
     projects:                   # the tier above meshes/sessions; see :mod:`projects`
@@ -1773,6 +1775,30 @@ def allow_boards(relay: str, doc: Optional[dict] = None) -> List[str]:
             return [n for n in (row.get(ALLOW_BOARDS_KEY) or [])
                     if n not in beads_db.LOCAL_ONLY_BOARDS]
     return []
+
+
+TLS_SKIP_VERIFY_KEY = "tls_skip_verify_hosts"
+
+
+def tls_skip_verify_hosts(doc: Optional[dict] = None) -> List[str]:
+    """The ``host:port`` entries (lowercased) the user listed under
+    ``tls_skip_verify_hosts``: https requests to exactly these addresses skip
+    certificate and hostname verification (claunch-nuxyf). Empty by default.
+    An entry without an explicit port, or not a string, is dropped -- the
+    list names addresses, never bare hosts."""
+    doc = load() if doc is None else doc
+    raw = doc.get(TLS_SKIP_VERIFY_KEY) if isinstance(doc, dict) else None
+    out: List[str] = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, str):
+            continue
+        entry = item.strip().lower()
+        host, sep, port = entry.rpartition(":")
+        if not sep or not host or not port.isdigit():
+            continue
+        if entry not in out:
+            out.append(entry)
+    return out
 
 
 def allowed_boards(doc: Optional[dict] = None) -> List[str]:

@@ -68,11 +68,7 @@ from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 import aiohttp
 
-try:
-    import ssl as _ssl
-    import truststore as _truststore
-except ImportError:  # Python < 3.10, or truststore not installed
-    _truststore = None
+from .. import tls as _tls
 
 log = logging.getLogger("claunch.daemon.briefing")
 
@@ -160,7 +156,7 @@ CONNECTION_PROMPT = "ping"
 #: feature is dark on such a machine, and the only sign is a 502 on the card.
 #: ``None`` when ``truststore`` is unavailable, and the caller then falls back
 #: to aiohttp's default context rather than failing.
-_OS_TRUST_CONTEXT = _truststore.SSLContext(_ssl.PROTOCOL_TLS_CLIENT) if _truststore else None
+_OS_TRUST_CONTEXT = _tls.truststore_context()
 
 #: Part of the cache key: bump it when :func:`build_prompt`'s instructions
 #: change, so a briefing written under the old wording is composed again on
