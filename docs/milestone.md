@@ -220,7 +220,6 @@ addendum 3).
 |---|---|
 | `locate` | `claunch milestone epic`. 에픽이 없으면 fail 과 thread 알림. gds6 명령 판과 서버 응답을 한 번 확인 |
 | `prepare` | `claunch milestone worktree` 로 통합 브랜치 워크트리를 만든다(스케줄러 소유). gds6 가 같은 호스트인지 판정한다(planner.server 가 loopback 일 때만 `same_host`) |
-
 | 첫 scan | `same_host` 면 `scan-local`(v2 `--root`). 아니면 `first-scan` 루프의 사람 게이트 `push-gate`(claunch-cai4o): `push`(권장 — 통합 브랜치만 `publish --integration` 뒤 v3 `--remote --sha` 로 scan, 에픽에 `INTEGRATION PUSH APPROVED @ <remote>/<통합 브랜치> — run <런 id>`) / `base-only`(push 없이 원격 base 끝으로 첫 scan 만) / `wait`(사람이 gds6 쪽을 고친 뒤 `--root` 재시도, 실패하면 게이트가 다시 열린다). 승인은 같은 런에서만 유효하고 그 런의 이후 통합 브랜치 push(병합 뒤 재실측, hosts publish, build)는 다시 묻지 않는다. base(master) push 는 이 승인에 들지 않는다 |
 | `dispatch` | 쌓인 사건 처리(워커 보고 → integrate·fail·decision), 배정(assign + 워커에게 메시), `state` 의 next 보고 |
 | `wake` | `par race`: 재조회 타이머(600초에서 시작해 state `digest`가 같은 바퀴마다 두 배, 최대 3000초. 열린 범위가 결정 대기·hold 뿐이면(`parked`) 타이머 없음 — `decision --clear`·`hold --release`가 데몬 `POST /api/milestone/wake`로 이 세션을 깨우고, 데몬 재기동 뒤 한 번 저절로 끝난다, claunch-2ybw3.3), `woke`(워커 메시 보고·사용자 지시·`[claunch milestone]` 해제 줄), 사람·부모의 정지 선택(`criteria: [silent]` — 대시보드 알림을 만들지 않고 런 페이지·터미널 스트립에서 고른다, claunch-9s0qb) |
