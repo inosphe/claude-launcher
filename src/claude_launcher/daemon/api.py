@@ -1211,6 +1211,28 @@ def build_app(
             loop=loop)
 
     board._pauser_factory = _pauser_factory
+
+    # A board's ``bd serve`` that ran past its read limit is restarted by the
+    # daemon, after a thread dump (claunch-5709m). The reader that found it
+    # stuck is a worker thread waiting on a socket, so the recovery runs on a
+    # thread of its own and the reader goes on to ``br`` at once.
+    def _serve_recover(ref, url):
+        def run():
+            try:
+                outcome = _beads_serve_manager(app).recover_wedged(
+                    ref.name, ref, url)
+            except Exception:  # noqa: BLE001 -- logged, never raised into a read
+                log.exception("bd serve: recovering board %s failed", ref.name)
+                return
+            log.info("bd serve: board %s stuck-serve recovery: %s",
+                     ref.name, outcome)
+
+        import threading
+
+        threading.Thread(target=run, name=f"bd-serve-recover-{ref.name}",
+                         daemon=True).start()
+
+    board._serve_recover = _serve_recover
     # Boards another daemon hosts (claunch-mfovj). The link lives on the mesh
     # manager, which is built above, so the board is handed its transport now
     # that both exist. A mesh double that is only a message sink has no link,

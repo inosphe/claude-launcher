@@ -1,0 +1,346 @@
+"""A stuck ``bd serve`` is remembered, read around, and restarted (claunch-5709m).
+
+The defect: a board's serve that accepted connections and never answered made
+every ``/api/beads/<id>`` take the serve read limit twice in a row (the detail
+pane reads an issue's parent edges, then its children edges, one after the
+other) and answer an EMPTY family, held for ``DEPS_TTL``. Nothing remembered
+that the serve was stuck, so the next request paid it again.
+
+The first half drives the real :class:`LocalBackend` against a socket that
+accepts into its backlog and never replies -- the state the live board showed
+(``ss -ltn`` Recv-Q 720). The second half drives :class:`ServeManager` with a
+fake spawn and a fake SIGQUIT: no process is signalled or killed.
+"""
+import asyncio
+import json
+import socket
+import time
+from pathlib import Path
+
+import pytest
+
+from claude_launcher import beads_db, cli_beads
+from claude_launcher.daemon import bd_serve
+from claude_launcher.daemon import beads as beads_mod
+
+from test_beads_bd_serve import FakeServe, _manager, _ref, _write
+
+LIMIT = 0.3
+
+
+class _Hang:
+    """Listens and never accepts: connect() succeeds into the backlog, and a
+    read waits for an answer that never comes."""
+
+    def __init__(self):
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(64)
+        self.url = f"http://127.0.0.1:{self.sock.getsockname()[1]}"
+
+    def close(self):
+        self.sock.close()
+
+
+@pytest.fixture
+def hang():
+    srv = _Hang()
+    yield srv
+    srv.close()
+
+
+@pytest.fixture(autouse=True)
+def short_limit(monkeypatch):
+    monkeypatch.setattr(beads_mod, "SERVE_LONG_WAIT", LIMIT)
+
+
+def _board(tmp_path, monkeypatch, url):
+    """A Board on its real LocalBackend; ``br`` answers a one-child family."""
+    board = beads_mod.Board(None, root_for=lambda cwd: tmp_path,
+                            bd_serve_for=lambda name: url)
+    asked = []
+
+    async def fake_br(root, args, **kw):
+        asked.append(args)
+        if args[:2] == ["dep", "list"] and "--direction" in args:
+            if args[args.index("--direction") + 1] == "up":
+                return [{"issue_id": "kid-1", "depends_on_id": args[2],
+                         "type": "parent-child"}]
+        return []
+
+    monkeypatch.setattr(board, "br", fake_br)
+    return board, asked
+
+
+def test_a_stuck_serve_costs_one_wait_and_the_family_still_comes_back(
+        tmp_path, monkeypatch, hang):
+    """First request: the limit once (not twice), and the family read through
+    br instead of the empty one. Second request: no wait at all."""
+    board, asked = _board(tmp_path, monkeypatch, hang.url)
+
+    t0 = time.monotonic()
+    first = asyncio.run(board.family(tmp_path, "p-1"))
+    first_took = time.monotonic() - t0
+
+    assert [c["id"] for c in first["children"]] == ["kid-1"], first
+    assert LIMIT * 0.8 <= first_took < LIMIT * 1.8, first_took
+
+    asked.clear()
+    t0 = time.monotonic()
+    second = asyncio.run(board.family(tmp_path, "p-2"))
+    second_took = time.monotonic() - t0
+
+    assert second_took < 0.1, second_took
+    assert asked, "the second request reads through br"
+    assert not board.backend_for(tmp_path).serves(tmp_path)
+
+
+def test_the_parent_read_that_times_out_is_answered_by_br_not_an_empty_list(
+        tmp_path, monkeypatch, hang):
+    """``family`` reads the parent direction first, and that is the read that
+    meets the stuck serve. Its answer must come from ``br`` (here: ``c-1``
+    has the parent ``p-0``), not be the empty list a failed read used to
+    become -- the previous test's ``br`` gave nothing for that direction and
+    so could not tell the two apart."""
+    board = beads_mod.Board(None, root_for=lambda cwd: tmp_path,
+                            bd_serve_for=lambda name: hang.url)
+
+    async def fake_br(root, args, **kw):
+        if args[:2] == ["dep", "list"] and "--direction" in args:
+            direction = args[args.index("--direction") + 1]
+            if direction == "down" and args[2] == "c-1":
+                return [{"issue_id": "c-1", "depends_on_id": "p-0",
+                         "type": "parent-child"}]
+        return []
+
+    monkeypatch.setattr(board, "br", fake_br)
+    family = asyncio.run(board.family(tmp_path, "c-1"))
+    assert [a["id"] for a in family["ancestors"]] == ["p-0"], family
+
+
+def test_the_stuck_mark_is_reported_once_with_the_serve_url(
+        tmp_path, monkeypatch, hang):
+    board, _ = _board(tmp_path, monkeypatch, hang.url)
+    seen = []
+    board.backend_for(tmp_path).on_serve_wedged = lambda root, url: seen.append(url)
+    asyncio.run(board.family(tmp_path, "p-1"))
+    asyncio.run(board.family(tmp_path, "p-2"))
+    assert seen == [hang.url]
+
+
+def test_a_stuck_bulk_edge_read_falls_back_to_br_and_pays_one_wait(
+        tmp_path, monkeypatch, hang):
+    board, asked = _board(tmp_path, monkeypatch, hang.url)
+    rows = [{"id": f"x-{i}", "dependency_count": 1} for i in range(250)]
+    t0 = time.monotonic()
+    asyncio.run(board.edges(tmp_path, rows))
+    took = time.monotonic() - t0
+    # three chunks of 100: only the first waits, the rest fail at once
+    assert took < LIMIT * 2.5, took
+    assert any(a[:2] == ["dep", "list"] for a in asked)
+
+
+def test_the_mark_ends_with_its_ttl_and_with_a_new_serve_address():
+    now = [0.0]
+    backend = beads_mod.LocalBackend(clock=lambda: now[0])
+    urls = {"u": "http://127.0.0.1:41000"}
+    backend.serve_url_for = lambda root: urls["u"]
+    root = Path("/x")
+    backend._mark_wedged(root, urls["u"])
+    assert not backend.serves(root)
+    # a restarted serve listens on a new port: trusted at once
+    urls["u"] = "http://127.0.0.1:41001"
+    assert backend.serves(root)
+    urls["u"] = "http://127.0.0.1:41000"
+    assert not backend.serves(root)
+    # and the mark runs out
+    now[0] += beads_mod.SERVE_WEDGE_TTL + 1
+    assert backend.serves(root)
+
+
+def test_a_failing_hook_does_not_fail_the_read():
+    backend = beads_mod.LocalBackend()
+    backend.serve_url_for = lambda root: "http://127.0.0.1:41000"
+
+    def boom(root, url):
+        raise RuntimeError("nope")
+
+    backend.on_serve_wedged = boom
+    backend._mark_wedged(Path("/x"), "http://127.0.0.1:41000")
+    assert not backend.serves(Path("/x"))
+
+
+# --------------------------------------------------------------------------- #
+# the daemon's recovery: dump, then restart
+# --------------------------------------------------------------------------- #
+def _running(tmp_path, *, send_quit, spawned_serve, clock=None):
+    """A manager that adopted board ``alpha``'s serve (pid 999) and will
+    spawn ``spawned_serve`` on a restart."""
+    ref = _ref(tmp_path)
+    beads = Path(ref.db).parent
+    _write(beads, pid=999, pgid=999, url="http://127.0.0.1:45200")
+    spawned, killed = [], []
+
+    def spawn(argv, cwd, env):
+        spawned.append(argv)
+        return spawned_serve() if callable(spawned_serve) else spawned_serve
+
+    kwargs = dict(spawn=spawn, dial=lambda u: True, binary="bd",
+                  kill_group=lambda pgid: (killed.append(pgid), True)[1],
+                  send_quit=send_quit, sleep=lambda s: None)
+    if clock is not None:
+        kwargs["clock"] = clock
+    manager = bd_serve.ServeManager(**kwargs)
+    state = manager.start("alpha", ref)
+    assert state.state == "running" and state.pid == 999, state
+    return manager, ref, beads, spawned, killed
+
+
+def _quit_writing(beads, text="SIGQUIT: quit\ngoroutine 1 [running]:\nmain.accept()\n"):
+    sent = []
+
+    def send_quit(pid):
+        sent.append(pid)
+        with open(bd_serve.log_path(beads), "a", encoding="utf-8") as fh:
+            fh.write(text)
+        return True
+
+    return send_quit, sent
+
+
+def test_recovery_keeps_the_thread_dump_then_restarts(tmp_path, monkeypatch):
+    monkeypatch.setattr(beads_db, "set_bd_serve", lambda *a, **k: None)
+    fresh = FakeServe(lines=["bd serve: listening on http://127.0.0.1:45300\n"])
+    beads = Path(_ref(tmp_path).db).parent
+    quit_fn, sent = _quit_writing(beads)
+    manager, ref, beads, spawned, killed = _running(
+        tmp_path, send_quit=quit_fn, spawned_serve=fresh)
+
+    outcome = manager.recover_wedged("alpha", ref, "http://127.0.0.1:45200")
+
+    assert outcome == "restarted"
+    assert sent == [999]
+    dumps = sorted(beads.glob(bd_serve.WEDGE_DUMP_PREFIX + "*.txt"))
+    assert len(dumps) == 1
+    assert "goroutine 1 [running]" in dumps[0].read_text()
+    assert spawned, "a new serve was started"
+    assert manager.state("alpha").url == "http://127.0.0.1:45300"
+    assert killed == [999], "the old group was cleared by the restart"
+
+
+def test_a_serve_that_exits_on_sigquit_is_restarted_like_any_stopped_one(
+        tmp_path, monkeypatch):
+    """Go writes the stacks and exits on SIGQUIT: the restart then finds a
+    dead process and a group that is already gone."""
+    monkeypatch.setattr(beads_db, "set_bd_serve", lambda *a, **k: None)
+    fresh = FakeServe(lines=["bd serve: listening on http://127.0.0.1:45301\n"])
+    beads = Path(_ref(tmp_path).db).parent
+    quit_fn, _ = _quit_writing(beads)
+    manager, ref, beads, spawned, _ = _running(
+        tmp_path, send_quit=quit_fn, spawned_serve=fresh)
+    manager._killpg = lambda pgid: True          # the group is already gone
+    assert manager.recover_wedged("alpha", ref, "") == "restarted"
+    assert manager.state("alpha").state == "running"
+
+
+def test_the_dump_waits_for_the_log_to_stop_growing(tmp_path, monkeypatch):
+    """Go writes the stacks in several chunks; the file must hold all of
+    them, not the first one that mentions a goroutine."""
+    monkeypatch.setattr(beads_db, "set_bd_serve", lambda *a, **k: None)
+    fresh = FakeServe(lines=["bd serve: listening on http://127.0.0.1:45303\n"])
+    beads = Path(_ref(tmp_path).db).parent
+    log_file = bd_serve.log_path(beads)
+    chunks = ["goroutine 1 [running]:\nmain.accept()\n",
+              "goroutine 2 [select]:\nmain.serve()\n",
+              "goroutine 3 [IO wait]:\nnet.read()\n"]
+    sent = []
+
+    def send_quit(pid):
+        sent.append(pid)
+        with open(log_file, "a", encoding="utf-8") as fh:
+            fh.write(chunks[0])
+        return True
+
+    pending = list(chunks[1:])
+    ticks = [0.0]
+
+    def sleep(_s):
+        ticks[0] += 0.1
+        if pending:
+            with open(log_file, "a", encoding="utf-8") as fh:
+                fh.write(pending.pop(0))
+
+    manager, ref, beads, _, _ = _running(
+        tmp_path, send_quit=send_quit, spawned_serve=fresh,
+        clock=lambda: ticks[0])
+    manager._sleep = sleep
+    assert manager.recover_wedged("alpha", ref, "") == "restarted"
+    dump = sorted(beads.glob(bd_serve.WEDGE_DUMP_PREFIX + "*.txt"))[0].read_text()
+    for chunk in chunks:
+        assert chunk in dump, dump
+
+
+def test_a_failed_signal_still_restarts_without_a_dump(tmp_path, monkeypatch):
+    monkeypatch.setattr(beads_db, "set_bd_serve", lambda *a, **k: None)
+    fresh = FakeServe(lines=["bd serve: listening on http://127.0.0.1:45302\n"])
+    manager, ref, beads, _, _ = _running(
+        tmp_path, send_quit=lambda pid: False, spawned_serve=fresh)
+    assert manager.recover_wedged("alpha", ref, "") == "restarted"
+    assert not list(beads.glob(bd_serve.WEDGE_DUMP_PREFIX + "*.txt"))
+
+
+def test_restarts_of_one_board_are_spaced_apart(tmp_path, monkeypatch):
+    monkeypatch.setattr(beads_db, "set_bd_serve", lambda *a, **k: None)
+    now = [1000.0]
+    def fresh():
+        return FakeServe(lines=["bd serve: listening on http://127.0.0.1:45303\n"])
+
+    manager, ref, _, spawned, _ = _running(
+        tmp_path, send_quit=lambda pid: False, spawned_serve=fresh,
+        clock=lambda: now[0])
+    assert manager.recover_wedged("alpha", ref, "") == "restarted"
+    n = len(spawned)
+    assert manager.recover_wedged("alpha", ref, "") == "too-soon"
+    assert len(spawned) == n
+    now[0] += bd_serve.WEDGE_RESTART_MIN_INTERVAL + 1
+    assert manager.recover_wedged("alpha", ref, "") == "restarted"
+
+
+def test_a_report_about_an_address_that_is_no_longer_current_is_stale(
+        tmp_path, monkeypatch):
+    fresh = FakeServe(lines=[])
+    manager, ref, _, spawned, _ = _running(
+        tmp_path, send_quit=lambda pid: False, spawned_serve=fresh)
+    out = manager.recover_wedged("alpha", ref, "http://127.0.0.1:41999")
+    assert out == "stale"
+    assert not spawned
+
+
+def test_a_board_this_manager_does_not_serve_is_left_alone(tmp_path):
+    manager, _ = _manager(tmp_path, serve=None)
+    assert manager.recover_wedged("alpha", _ref(tmp_path), "") == "stale"
+
+
+def test_dumps_are_pruned_to_the_newest_few(tmp_path, monkeypatch):
+    monkeypatch.setattr(beads_db, "set_bd_serve", lambda *a, **k: None)
+    fresh = FakeServe(lines=["bd serve: listening on http://127.0.0.1:45304\n"])
+    beads = Path(_ref(tmp_path).db).parent
+    for i in range(bd_serve.WEDGE_DUMP_KEEP + 3):
+        (beads / f"{bd_serve.WEDGE_DUMP_PREFIX}2020010{i}T000000Z.txt").write_text("old")
+    quit_fn, _ = _quit_writing(beads)
+    manager, ref, beads, _, _ = _running(
+        tmp_path, send_quit=quit_fn, spawned_serve=fresh)
+    manager.recover_wedged("alpha", ref, "")
+    kept = sorted(beads.glob(bd_serve.WEDGE_DUMP_PREFIX + "*.txt"))
+    assert len(kept) == bd_serve.WEDGE_DUMP_KEEP
+    assert any("goroutine" in p.read_text() for p in kept)
+
+
+def test_sigquit_is_sent_only_to_a_bd_serve_process(monkeypatch):
+    sent = []
+    monkeypatch.setattr(bd_serve.os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    monkeypatch.setattr(bd_serve, "_proc_cmdline", lambda pid: ["/usr/bin/vim", "x"])
+    assert bd_serve._send_quit_to_serve(4242, "bd") is False
+    monkeypatch.setattr(bd_serve, "_proc_cmdline", lambda pid: ["bd", "serve", "--addr", "x"])
+    assert bd_serve._send_quit_to_serve(4242, "bd") is True
+    assert [p for p, _ in sent] == [4242]
