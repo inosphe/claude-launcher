@@ -5,6 +5,7 @@ and the rule that a wake on an unchanged state does not wake again."""
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
@@ -525,3 +526,104 @@ def test_no_record_neither_reads_nor_moves_the_daemons_last_reading(tmp_path, mo
     assert sr.main(argv + ["--no-record"]) == sr.ACT
     assert record.read_text(encoding="utf-8") == before
     assert sr.main(argv) == sr.NOBODY
+
+
+# --- a child whose output cannot be decoded (claunch-07ob8) ---------------------
+#
+# `text=True` without `encoding=` decodes with the platform's preferred encoding
+# (cp949 on this machine). A byte the gate cannot decode kills the reader thread
+# and leaves `p.stdout` as None; `json.loads(None)` then raises TypeError, which
+# the old `except ValueError` did not catch. The traceback exited 1 -- the same
+# value as WAITING -- so the settle probe read a crash as "still waiting" and
+# burned its whole 1800 s cap (claunch-07ob8).
+#
+# The exception never reaches the main thread: these tests pin what does -- the
+# read fails, the gate says so, and nothing exits as 1.
+
+
+def _child_writing(payload):
+    """A child process that writes exactly these bytes to stdout."""
+    return [sys.executable, "-c",
+            "import sys; sys.stdout.buffer.write(bytes(%r))" % list(payload)]
+
+
+def test_a_child_writing_utf8_json_is_read():
+    got, err = sr._run_json(_child_writing('{"id": "한글"}'.encode("utf-8")))
+    assert err == ""
+    assert got == {"id": "한글"}
+
+
+def test_a_child_the_gate_cannot_decode_is_a_failed_read_not_a_crash():
+    """Bytes that are not UTF-8 are a read that failed, reported as such."""
+    got, err = sr._run_json(_child_writing(b'{"id": "\xff\xfe"}'))
+    assert got is None
+    assert err, "읽지 못한 이유가 비어 있으면 다음 사람이 왜인지 알 수 없다"
+
+
+def test_cp949_bytes_become_an_undecidable_read_not_a_corrupted_value():
+    """The cost of naming utf-8, pinned so it stays visible.
+
+    Measured 2026-12-08 on this machine: before this change `text=True` decoded
+    with cp949, so a child answering *cp949* was read correctly and a child
+    answering UTF-8 was the one that crashed. Naming utf-8 reverses that: cp949
+    bytes now fail to decode, which is CANNOT_TELL rather than a value.
+
+    This pins how such bytes are handled -- a failed read, never a parsed object
+    carrying the replacement character. It does **not** claim a child emits
+    them: none was found on this machine (unmeasured), and the child this gate
+    runs (`claunch beads list --all --json`) writes UTF-8."""
+    payload = '{"id": "한글"}'.encode("cp949")
+    got, err = sr._run_json(_child_writing(payload))
+    assert got is None, "값이 깨진 채 통과했다 — U+FFFD가 든 JSON을 판정에 쓰면 안 된다"
+    assert err
+    assert "\ufffd" not in err
+
+
+def test_an_unreadable_board_does_not_exit_as_waiting(tmp_path, monkeypatch, capsys):
+    """The whole point of claunch-07ob8: a crash must not look like a wait.
+
+    WAITING means "another live session still moves this" and makes the settle
+    probe wait. A read failure is CANNOT_TELL and wakes the session. This drives
+    `main()` with a `subprocess.run` that returns stdout=None -- exactly what a
+    dead reader thread leaves -- so the assertion is on the value the probe
+    reads, not on the presence of an exception."""
+    import subprocess as sp
+
+    from claude_launcher import daemon_client
+
+    monkeypatch.setattr(daemon_client, "connect", lambda *a, **k: None)
+    monkeypatch.setattr(sr.subprocess, "run",
+                        lambda argv, **kw: sp.CompletedProcess(argv, 0, stdout=None, stderr=""))
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path))
+    argv = ["--session", ME, "--run", "r1", "--cwd", str(tmp_path)]
+    code = sr.main(argv)
+    assert code == sr.CANNOT_TELL
+    assert code != sr.WAITING, "읽지 못한 것이 '대기 중'으로 새면 프로브가 상한까지 기다린다"
+
+
+def test_the_failed_read_says_which_two_failures_it_was(tmp_path, monkeypatch, capsys):
+    """`stdout is None` (decoding killed the read) and `stdout is not JSON` (the
+    child answered something else) are different failures and must stay
+    distinguishable in the gate's output."""
+    import subprocess as sp
+
+    from claude_launcher import daemon_client
+
+    monkeypatch.setattr(daemon_client, "connect", lambda *a, **k: None)
+
+    def run(argv, **kw):
+        return sp.CompletedProcess(argv, 0, stdout=None, stderr="")
+
+    monkeypatch.setattr(sr.subprocess, "run", run)
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path))
+    sr.main(["--session", ME, "--run", "r1", "--cwd", str(tmp_path), "--no-record"])
+    undecodable = capsys.readouterr().out
+
+    monkeypatch.setattr(sr.subprocess, "run",
+                        lambda argv, **kw: sp.CompletedProcess(argv, 0, stdout="not json", stderr=""))
+    sr.main(["--session", ME, "--run", "r1", "--cwd", str(tmp_path), "--no-record"])
+    unparseable = capsys.readouterr().out
+
+    assert undecodable != unparseable
+    assert "not JSON" in unparseable
+    assert "not JSON" not in undecodable

@@ -419,16 +419,44 @@ def suppress_repeat(code: int, output: str, last: Optional[Dict[str, Any]]) -> T
 
 
 def _run_json(argv: List[str], cwd: Optional[str] = None) -> Tuple[Any, str]:
+    """A child's JSON answer, or ``(None, why not)``.
+
+    The encoding is named (claunch-07ob8): without it ``text=True`` decodes with
+    the platform's preferred encoding -- cp949 on this machine -- so a child
+    answering UTF-8 (``claunch beads list --all --json`` does) kills the reader
+    thread. ``p.stdout`` is then ``None``, and ``json.loads(None)`` raised
+    TypeError, which ``except ValueError`` did not catch: the gate died with a
+    traceback and exit 1, the same value as WAITING, so the settle probe read a
+    crash as "still waiting" and burned its whole cap.
+
+    ``errors`` stays strict on purpose. ``errors="replace"`` would turn the bad
+    bytes into U+FFFD and let a *parsed but wrong* object through -- a verdict
+    built on corrupted ids is worse than no verdict (claunch-gds6-...-ja5ih:
+    "a verdict that disappears is safer than one that is red for the wrong
+    reason"). Undecodable output is a read that failed, and the gate has a word
+    for that: CANNOT_TELL."""
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=60, cwd=cwd)
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=60, cwd=cwd,
+                           encoding="utf-8")
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, str(exc)
+    if p.stdout is None:
+        # The reader thread died decoding the child's output; its exception is
+        # gone with it, so the reason has to be assembled here. The child's own
+        # stderr and its exit code are the only traces left.
+        why = p.stderr.strip().splitlines()[-1:][0] if p.stderr and p.stderr.strip() else ""
+        head = "stdout을 utf-8로 디코드하지 못했다"
+        if p.returncode != 0:
+            head += f" (exit {p.returncode})"
+        return None, f"{head}: {why}" if why else head
     if p.returncode != 0:
         return None, (p.stderr or p.stdout).strip()[:300] or f"exit {p.returncode}"
     try:
         return json.loads(p.stdout), ""
     except ValueError as exc:
         return None, f"not JSON: {exc}"
+    except TypeError as exc:  # defence in depth: stdout is not None here
+        return None, f"no text to parse: {exc}"
 
 
 def _get(client, path: str) -> Any:
