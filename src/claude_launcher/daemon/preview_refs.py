@@ -81,12 +81,21 @@ GIT_TIMEOUT = 20.0
 
 def _git(top: str, *args: str, input_text: Optional[str] = None,
          timeout: float = GIT_TIMEOUT) -> Optional[subprocess.CompletedProcess]:
+    # stdin goes as bytes: a text-mode pipe on Windows writes every "\n" as
+    # "\r\n", and ``update-ref --stdin`` then reads "start\r" -- "fatal:
+    # unknown command: start?" -- so transactions_supported() said no and
+    # every delete fell back to per-ref. On POSIX the bytes are the same as
+    # the text pipe wrote.
+    data = None if input_text is None else input_text.encode("utf-8")
     try:
-        return subprocess.run(["git", "-C", top, *args], input=input_text,
-                              capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=timeout)
+        proc = subprocess.run(["git", "-C", top, *args], input=data,
+                              capture_output=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return None
+    return subprocess.CompletedProcess(
+        proc.args, proc.returncode,
+        proc.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n"),
+        proc.stderr.decode("utf-8", errors="replace").replace("\r\n", "\n"))
 
 
 def _out(top: str, *args: str) -> Optional[str]:
