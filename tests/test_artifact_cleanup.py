@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import itertools
 import json
 import logging
 import os
@@ -1677,8 +1678,30 @@ def listing_cache(monkeypatch):
 
 
 def test_a_reused_listing_gives_the_fingerprint_of_a_full_read_after_every_kind_of_change(
-        tmp_path, monkeypatch, listing_cache):
+        tmp_path, monkeypatch):
+    # The real LISTING_SETTLE_NS stays: it is what makes a reused listing safe.
+    monkeypatch.setattr(ac, "_LISTINGS", {})
+    monkeypatch.setattr(ac, "_listing_entries", 0)
     tree = _tree(tmp_path / "tree")
+    past = time.time_ns() - 3600 * 10**9  # well outside the settle window
+    ticks = itertools.count()
+
+    def tick(directory):
+        """Give ``directory`` an mtime no earlier change has had.
+
+        A change made after a listing was cached falls on a later clock tick
+        than the cached mtime: the listing was cached only once its mtime was
+        LISTING_SETTLE_NS old. Here the changes come back to back, and on
+        Windows a directory mtime moves in steps of about 0.5 ms, so two of
+        them can leave one mtime (130 of 200 add-then-remove pairs did,
+        claunch-o4m2x). A distinct past mtime per change stands in for the
+        clock moving on, on every platform.
+        """
+        stamp = past + next(ticks) * 10**9
+        os.utime(directory, ns=(stamp, stamp))
+
+    for directory in sorted({p for p in tree.rglob("*") if p.is_dir()} | {tree}):
+        tick(directory)
     full = lambda: ac._snapshot(tree)
     reused = lambda: ac._snapshot(tree, reuse=True)
     assert reused()["fingerprint"] == full()["fingerprint"]
@@ -1687,17 +1710,26 @@ def test_a_reused_listing_gives_the_fingerprint_of_a_full_read_after_every_kind_
     assert calls == []  # no directory is listed again
     assert again["fingerprint"] == full()["fingerprint"]
     inner = tree / "d1" / "inner"
+    # A change of file content leaves the directory's entries, and so its mtime,
+    # as they were: the size change is the one step that reuses the cached
+    # listing and must still see the new size. Its directory is None: no tick.
     steps = {
-        "size change in place": lambda: (inner / "f0.txt").write_text("a longer text than before"),
-        "file added": lambda: (inner / "new.txt").write_text("n"),
-        "file removed": lambda: (inner / "f1.txt").unlink(),
-        "file renamed": lambda: (inner / "f2.txt").rename(inner / "g2.txt"),
-        "directory added": lambda: (tree / "d3" / "extra").mkdir(),
-        "directory removed": lambda: (tree / "d0" / "inner" / "f0.txt").unlink(),
+        "size change in place": (None, lambda: (inner / "f0.txt").write_text("a longer text than before")),
+        "file added": (inner, lambda: (inner / "new.txt").write_text("n")),
+        "file removed": (inner, lambda: (inner / "f1.txt").unlink()),
+        "file renamed": (inner, lambda: (inner / "f2.txt").rename(inner / "g2.txt")),
+        "directory added": (tree / "d3", lambda: (tree / "d3" / "extra").mkdir()),
+        "directory removed": (tree / "d0" / "inner", lambda: (tree / "d0" / "inner" / "f0.txt").unlink()),
     }
-    for label, change in steps.items():
+    for label, (directory, change) in steps.items():
         change()
-        cached, fresh = reused(), full()
+        if directory is not None:
+            tick(directory)
+        calls.clear()
+        cached = reused()
+        if directory is None:
+            assert os.fspath(inner) not in calls, label  # the cached listing served
+        fresh = full()
         keys = ("fingerprint", "bytes", "files", "dirs")
         assert {k: cached[k] for k in keys} == {k: fresh[k] for k in keys}, label
 
