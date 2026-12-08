@@ -481,3 +481,55 @@ def test_channel_implies_connect_and_changes_only_its_own_exit(monkeypatch, caps
     # without --channel the same answer is the plain routing verdict
     assert gate.main(argv) == gate.TARGET
     assert seen["connect"] is False
+
+
+# --------------------------------------------------------------------------- #
+# a git read the locale cannot decode (claunch-sw8kg)
+# --------------------------------------------------------------------------- #
+#
+# `subprocess.run(text=True)` decodes with the process locale -- cp949 here.
+# A UTF-8 child kills the reader thread and leaves `stdout` None, so
+# `out.stdout.strip()` raised AttributeError *inside* `_git`, which is past the
+# OSError catch below it. Nothing caught it, and `base_record`'s own `except
+# Exception` turned it into "the tree records could not be read" -- a base that
+# is dropped without saying the checkout's git was unreadable at all.
+
+def test_a_git_read_the_locale_cannot_decode_is_cannot_tell(monkeypatch):
+    """`_git` returns a code, never raises: it is the only reader in the walk
+    that a broken stream can kill."""
+    import subprocess as sp
+
+    dead = sp.CompletedProcess(["git"], 0, stdout=None, stderr="")
+    monkeypatch.setattr(sp, "run", lambda argv, **kw: dead)
+    code, message = gate._git("/repo", "rev-parse", "HEAD")
+    assert code != 0, "읽지 못한 것이 '읽었다'로 접혔다"
+    assert message, "읽지 못한 이유가 비었다"
+
+
+def test_the_git_read_asks_for_utf8(monkeypatch):
+    import subprocess as sp
+
+    seen = []
+
+    def record(argv, **kw):
+        seen.append(kw)
+        return sp.CompletedProcess(argv, 0, stdout="abc\n", stderr="")
+
+    monkeypatch.setattr(sp, "run", record)
+    assert gate._git("/repo", "rev-parse", "HEAD") == (0, "abc")
+    assert seen[0].get("encoding") == "utf-8"
+
+
+def test_an_unreadable_git_is_a_reason_not_an_exception(monkeypatch):
+    """The whole point of `_git`'s contract: it *returns* ``(code, message)``
+    so a caller can fold a failure into its own answer. An AttributeError on
+    the way out defeats that contract -- `base_record`'s `except Exception`
+    then reports "the tree records could not be read", which points at the
+    records file rather than at a git that could not be decoded."""
+    import subprocess as sp
+
+    dead = sp.CompletedProcess(["git"], 0, stdout=None, stderr="")
+    monkeypatch.setattr(sp, "run", lambda argv, **kw: dead)
+    code, message = gate._git("/repo", "merge-base", "--is-ancestor", "a", "b")
+    assert code == 127, "읽지 못한 자식이 '성공'으로 접히면 안 된다"
+    assert isinstance(message, str) and message
