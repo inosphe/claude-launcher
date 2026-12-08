@@ -19,7 +19,10 @@ the import will land before it is pressed.
 check also answers what the page shows while the text is edited: the YAML
 line of each error (``lines``, parallel to ``errors``; null where no line is
 known) and, for a valid spec, the sessions and work it describes
-(``preview``, :func:`claude_launcher.workspec.preview`). ``GET
+(``preview``, :func:`claude_launcher.workspec.preview`). For a milestone
+spec it also answers ``planner``: the spec's planner block, and the block the
+board's milestone epic of the same name records, so the page can show where
+they differ before an import is refused for it (claunch-nau1i). ``GET
 /api/spec/template`` hands out :data:`claude_launcher.workspec.TEMPLATE`.
 
 An import runs off the event loop: its board writes are ``claunch beads``
@@ -93,6 +96,50 @@ def _summary(doc: dict) -> dict:
         **_board(doc),
         "workspaces": _registered(),
     }
+
+
+def _default_board(board_dir: str):
+    from .. import milestone
+    return milestone.CliBoard(board_dir)
+
+
+def planner_view(doc: dict, board_dir: str, open_board: Callable) -> Optional[dict]:
+    """The spec's planner block and the one the board's milestone epic
+    records, for the preview (claunch-nau1i). None for a spec without
+    ``planner``.
+
+    ``board`` is None when there is no board to read (no workspace), or the
+    board holds no epic for this spec (a first import); ``board_error`` says
+    why the board could not be read. It never fails the check: the import
+    compares the same two blocks itself and refuses a difference."""
+    planner = doc.get("planner")
+    if not isinstance(planner, dict):
+        return None
+    out = {"spec": workspec.planner_record(planner), "epic": "",
+           "board": None, "board_error": ""}
+    if not board_dir:
+        return out
+    from .. import milestone
+    name = str(doc.get("name") or "")
+    ref = milestone.epic_ref(name)
+    try:
+        board = open_board(board_dir)
+        rows = [r for r in board.list_label(f"spec:{name}")
+                if r.get("external_ref") == ref]
+        if len(rows) > 1:
+            out["board_error"] = (f"{len(rows)} issues carry external ref {ref!r} "
+                                  f"({', '.join(str(r['id']) for r in rows)})")
+        elif rows:
+            out["epic"] = str(rows[0]["id"])
+            rec = workspec_import.recorded_planner(
+                board.show(out["epic"]).get("description") or "")
+            if isinstance(rec, dict):
+                out["board"] = rec
+            else:
+                out["board_error"] = f"{out['epic']}: the epic records no readable planner block"
+    except Exception as exc:  # the comparison is a hint; the import checks again
+        out["board_error"] = str(exc) or type(exc).__name__
+    return out
 
 
 def _default_backend(doc: dict, board: str, person: Optional[dict] = None) -> workspec_import.Backend:
@@ -247,11 +294,15 @@ class ImportJobs:
 
 
 def install(app, backend: Optional[
-        Callable[[dict, str], workspec_import.Backend]] = None):
+        Callable[[dict, str], workspec_import.Backend]] = None,
+            board: Optional[Callable[[str], object]] = None):
     """Add the routes. ``backend(doc, board_dir)`` builds the executor's
     backend for a spec (tests pass a fake; the default writes through
-    ``claunch beads`` in ``board_dir`` and this daemon's API)."""
+    ``claunch beads`` in ``board_dir`` and this daemon's API).
+    ``board(board_dir)`` opens the board check reads the milestone epic's
+    planner block from (default :class:`claude_launcher.milestone.CliBoard`)."""
     make_backend = backend or _default_backend
+    open_board = board or _default_board
     # The approval card an unregistered workspace waits behind. Installed
     # here because the spec page is where that question is asked; a test that
     # passes its own gate can look one up on the app afterwards.
@@ -304,8 +355,12 @@ def install(app, backend: Optional[
         doc, bad = parse(await body_of(request))
         if bad:
             return bad
-        return web.json_response({"errors": [], "spec": _summary(doc),
-                                  "preview": workspec.preview(doc)})
+        summary = _summary(doc)
+        planner = await asyncio.to_thread(
+            planner_view, doc, summary["board_dir"], open_board)
+        return web.json_response({"errors": [], "spec": summary,
+                                  "preview": workspec.preview(doc),
+                                  "planner": planner})
 
     def planned(doc: dict, body: dict):
         leader = body.get("leader") or ""

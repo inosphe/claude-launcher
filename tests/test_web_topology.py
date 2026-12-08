@@ -1171,6 +1171,7 @@ BROWSER_CHECKS = [
         "bootroute_browser.cjs",
         "workboard_browser.cjs",
         "forkmerge_browser.cjs",
+        "specpreview_browser.cjs",
 ]
 
 

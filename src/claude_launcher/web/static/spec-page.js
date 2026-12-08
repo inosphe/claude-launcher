@@ -37,8 +37,11 @@ globalThis.SpecPage = (() => {
 
   // text: the spec; spec: /check's summary of it (null until it passes);
   // errors: the validator's lines, lines: the YAML line of each (or null);
-  // shown: /check's preview of a valid spec; plan/log: the last answers.
+  // shown: /check's preview of a valid spec; planner: /check's planner view
+  // (the spec's block and the board epic's, null without one); plan/log: the
+  // last answers.
   let text = "", spec = null, errors = [], lines = [], shown = null, plan = null, log = null;
+  let planner = null;
   let leaderKind = "", leaderSession = "", profile = "", workspace = "";
   let notice = "", error = "", leaderError = "", busy = false;
   // pending: the approval the import is waiting behind. A spec whose
@@ -113,6 +116,7 @@ globalThis.SpecPage = (() => {
       lines = body.lines || [];
       spec = ok ? body.spec : null;
       shown = ok ? body.preview || null : null;
+      planner = ok ? body.planner || null : null;
       if (!ok && !errors.length) error = body.error || "검증 실패";
       if (!ok && body.workspace_error) workspace = "";
       if (spec) {
@@ -351,7 +355,7 @@ globalThis.SpecPage = (() => {
     // more, the workspace chosen for the old text included -- nor does an
     // answer still on its way about the old text.
     sequence++; busy = false;
-    workspace = ""; spec = null; errors = []; lines = []; shown = null;
+    workspace = ""; spec = null; errors = []; lines = []; shown = null; planner = null;
     plan = null; log = null; notice = ""; error = "";
     pending = null; job = null;
     schedule();
@@ -476,17 +480,80 @@ globalThis.SpecPage = (() => {
     return box;
   }
 
-  function table(head, rows) {
+  /* cols: a class per column (claunch-nau1i), on its header and cells:
+     spec-c-short keeps a short value on one line, spec-c-key also cuts a
+     long key with an ellipsis and keeps it whole in the tooltip,
+     spec-c-wide takes the width the others leave, spec-c-list wraps only
+     between the items of a list. rowClass(cells, i) adds a class to a row. */
+  function table(head, rows, cols = [], rowClass = null) {
     const t = node("table", "spec-table");
     const tr = node("tr");
-    for (const h of head) tr.appendChild(node("th", null, h));
+    head.forEach((h, i) => tr.appendChild(node("th", cols[i] || null, h)));
     t.appendChild(tr);
-    for (const cells of rows) {
-      const r = node("tr");
-      for (const c of cells) r.appendChild(node("td", null, c));
+    rows.forEach((cells, i) => {
+      const r = node("tr", rowClass ? rowClass(cells, i) || null : null);
+      cells.forEach((c, j) => {
+        const td = node("td", cols[j] || null, c);
+        if (cols[j] === "spec-c-key" && c) td.title = c;
+        r.appendChild(td);
+      });
       t.appendChild(r);
-    }
+    });
     return t;
+  }
+
+  // A long table scrolls inside the modal, both ways, with its header kept.
+  function scroller(t) {
+    const box = node("div", "spec-scroll");
+    box.appendChild(t);
+    return box;
+  }
+
+  /* The planner fields a milestone spec carries (workspec.PLANNER_REQUIRED,
+     then milestone.PLANNER_EDITABLE), always listed; other keys the spec or
+     the board epic records follow. */
+  const PLANNER_FIELDS = ["format", "kind", "server", "workspace", "project", "milestone", "repo",
+    "base_branch", "integration_branch", "command", "candidate_test", "landing", "build_command",
+    "remote", "excluded_globs"];
+  const NONE = "기록 없음";
+  function plannerValue(v) {
+    if (v === undefined || v === null || v === "") return NONE;
+    if (Array.isArray(v)) return v.length ? v.map(x => typeof x === "object" ? JSON.stringify(x) : String(x)).join(", ") : NONE;
+    if (typeof v === "object") return JSON.stringify(v);
+    return String(v);
+  }
+
+  function plannerBlock() {
+    const box = node("div", "spec-planner");
+    if (!planner) {
+      box.appendChild(node("h3", null, "planner"));
+      box.appendChild(node("p", "wt-muted", `${NONE}: 이 명세에는 planner 블록이 없다(일반 작업 명세).`));
+      return box;
+    }
+    const mine = planner.spec || {}, theirs = planner.board;
+    const keys = [...PLANNER_FIELDS];
+    for (const k of [...Object.keys(mine), ...Object.keys(theirs || {})]) if (!keys.includes(k)) keys.push(k);
+    const differ = k => theirs && JSON.stringify(mine[k] ?? null) !== JSON.stringify(theirs[k] ?? null);
+    const changed = keys.filter(differ);
+    box.appendChild(node("h3", null, theirs
+      ? `planner — 보드 에픽 ${planner.epic}과 다른 값 ${changed.length}개` : "planner"));
+    if (!theirs) {
+      box.appendChild(node("p", planner.board_error ? "wt-error" : "wt-muted",
+        planner.board_error ? `보드 에픽과 대조하지 못했다: ${planner.board_error}`
+          : spec && spec.board_dir ? "보드에 이 명세의 마일스톤 에픽이 없다(첫 import)."
+            : "보드가 정해지지 않아 보드 에픽과 대조하지 않았다."));
+    } else if (changed.length) {
+      box.appendChild(node("p", "wt-error",
+        `값이 다른 항목: ${changed.join(", ")}. 한 마일스톤 에픽은 planner 연결 하나를 유지하므로 이대로 import하면 거절된다.`));
+    }
+    const head = theirs ? ["항목", "명세", `보드 에픽 ${planner.epic}`, "비교"] : ["항목", "명세"];
+    const cols = theirs ? ["spec-c-short", "spec-c-wide", "spec-c-wide", "spec-c-short"] : ["spec-c-short", "spec-c-wide"];
+    box.appendChild(scroller(table(head,
+      keys.map(k => theirs
+        ? [k, plannerValue(mine[k]), plannerValue(theirs[k]), differ(k) ? "다름" : "같음"]
+        : [k, plannerValue(mine[k])]),
+      cols, cells => theirs && cells[3] === "다름" ? "spec-diff" : null)));
+    return box;
   }
 
   function errorList() {
@@ -512,8 +579,9 @@ globalThis.SpecPage = (() => {
   function previewBlock() {
     const box = node("div", "spec-preview");
     const sessions = shown.sessions || [];
+    box.appendChild(plannerBlock());
     box.appendChild(node("h3", null, `세션 미리보기 — ${sessions.length}개`));
-    box.appendChild(table(["에이전트", "kind", "역할", "워크플로", "큐(첫 이슈로 spawn)", "리뷰", "연결"],
+    box.appendChild(scroller(table(["에이전트", "kind", "역할", "워크플로", "큐(첫 이슈로 spawn)", "리뷰", "연결"],
       sessions.map(s => [
         "  ".repeat(Math.max(0, s.depth - 1)) + (s.depth ? "└ " : "") + s.id +
           (s.kind === "leader" ? ` (${s.mode})` : ""),
@@ -523,25 +591,30 @@ globalThis.SpecPage = (() => {
         (s.queue || []).join(", "),
         (s.reviews || []).join(", "),
         (s.connect || []).join(", "),
-      ])));
+      ]),
+      ["spec-c-tree", "spec-c-short", "spec-c-short", "spec-c-short", "spec-c-wide", "spec-c-list", "spec-c-list"])));
     const tasks = [...(shown.tasks || [])].sort((a, b) => a.wave - b.wave || a.priority - b.priority);
     box.appendChild(node("h3", null, `작업 미리보기 — 이슈 ${tasks.length}개`));
     box.appendChild(node("p", "wt-muted",
       "단계: 선행 이슈(blocked_by)로 계산한 착수 순서(0부터). 결정 대기가 있는 이슈는 그 결정에 답이 날 때까지 착수하지 않는다."));
-    box.appendChild(table(["단계", "key", "type", "P", "제목", "부모", "선행", "담당", "리뷰", "결정 대기"],
+    box.appendChild(scroller(table(["단계", "key", "type", "P", "제목", "부모", "선행", "담당", "리뷰", "결정 대기"],
       tasks.map(t => [String(t.wave), t.key, t.type, String(t.priority), t.title, t.parent || "",
-        t.blocked_by.join(", "), t.assignee, t.review, t.gated_by.join(", ")])));
+        t.blocked_by.join(", "), t.assignee, t.review, t.gated_by.join(", ")]),
+      ["spec-c-short", "spec-c-key", "spec-c-short", "spec-c-short", "spec-c-wide", "spec-c-key",
+        "spec-c-list", "spec-c-short", "spec-c-short", "spec-c-list"])));
     const contracts = shown.contracts || [];
     if (contracts.length) {
       box.appendChild(node("h3", null, `계약 — doc 이슈 ${contracts.length}개`));
-      box.appendChild(table(["id", "kind", "제목", "당사자"],
-        contracts.map(c => [c.id, c.kind || "", c.title, c.parties.join(", ")])));
+      box.appendChild(scroller(table(["id", "kind", "제목", "당사자"],
+        contracts.map(c => [c.id, c.kind || "", c.title, c.parties.join(", ")]),
+        ["spec-c-key", "spec-c-short", "spec-c-wide", "spec-c-list"])));
     }
     const decisions = shown.decisions || [];
     if (decisions.length) {
       box.appendChild(node("h3", null, `미결 결정 ${decisions.length}건`));
-      box.appendChild(table(["key", "질문", "권장", "막는 이슈"],
-        decisions.map(d => [d.key, d.question, d.recommended, d.gates.join(", ")])));
+      box.appendChild(scroller(table(["key", "질문", "권장", "막는 이슈"],
+        decisions.map(d => [d.key, d.question, d.recommended, d.gates.join(", ")]),
+        ["spec-c-key", "spec-c-wide", "spec-c-wide", "spec-c-list"])));
     }
     return box;
   }

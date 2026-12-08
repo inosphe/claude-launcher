@@ -23,7 +23,7 @@ def _register(tmp_path, name="shelter-zero"):
     return workspaces.add(str(d), name=name).path
 
 
-def _run(scenario, backend=None, built=None):
+def _run(scenario, backend=None, built=None, board=None):
     def make(doc, board):
         if built is not None:
             built.append((doc.get("workspace"), board))
@@ -31,7 +31,7 @@ def _run(scenario, backend=None, built=None):
 
     async def go():
         app = web.Application()
-        spec_api.install(app, backend=make)
+        spec_api.install(app, backend=make, board=board)
         async with TestClient(TestServer(app)) as client:
             async def post(path, body, status=200):
                 response = await client.post("/api/spec/" + path, json=body)
@@ -337,3 +337,72 @@ def test_a_job_that_cannot_start_answers_as_the_import_route_does(home, tmp_path
         assert ended["state"] == "failed" and ended["status"] == 409
         assert "--profile" in ended["error"] and ended["resumable"] is True
     _run(scenario)
+
+
+class _EpicBoard:
+    """A board holding one milestone epic whose body records ``planner``."""
+
+    def __init__(self, name, planner, epic="b-1"):
+        self.rows = [{"id": epic, "external_ref": f"spec:{name}:milestone"}]
+        self.body = ("## 계획 도구 연결\n\n" + wi.planner_block(planner)
+                     if planner is not None else "no planner here")
+        self.opened = []
+
+    def list_label(self, label):
+        return list(self.rows)
+
+    def show(self, issue):
+        return {"id": issue, "description": self.body}
+
+
+def test_check_answers_the_planner_beside_the_board_epics(home, tmp_path):
+    """claunch-nau1i: a milestone spec's check carries its planner block and
+    the one the board's epic of the same name records, so the preview can
+    mark where they differ; a plain spec answers none."""
+    from test_workspec_milestone import PLANNER, milestone_spec
+    path = _register(tmp_path, "w")
+    doc = milestone_spec()
+    on_board = {**PLANNER, "server": "http://old:1"}
+    opened = []
+
+    def board(board_dir):
+        opened.append(board_dir)
+        return _EpicBoard(doc["name"], on_board)
+
+    async def scenario(post, _client):
+        out = await post("check", {"yaml": yaml.safe_dump(doc, allow_unicode=True)})
+        p = out["planner"]
+        assert p["spec"]["server"] == PLANNER["server"]
+        assert p["epic"] == "b-1" and p["board"]["server"] == "http://old:1"
+        assert p["board_error"] == ""
+        assert opened == [path]
+        out = await post("check", {"yaml": TEXT})
+        assert out["planner"] is None
+    _run(scenario, board=board)
+
+
+def test_the_planner_view_says_why_the_board_was_not_compared():
+    """No epic yet (a first import), an epic without a planner block, and a
+    board that cannot be read: each answers the spec's block and no board
+    block, and only the last two say why. No board directory reads nothing."""
+    from test_workspec_milestone import PLANNER, milestone_spec
+    doc = milestone_spec()
+
+    empty = _EpicBoard(doc["name"], PLANNER)
+    empty.rows = []
+    out = spec_api.planner_view(doc, "/b", lambda d: empty)
+    assert (out["board"], out["epic"], out["board_error"]) == (None, "", "")
+
+    out = spec_api.planner_view(doc, "/b", lambda d: _EpicBoard(doc["name"], None))
+    assert out["board"] is None and out["epic"] == "b-1"
+    assert "no readable planner block" in out["board_error"]
+
+    def broken(d):
+        raise RuntimeError("claunch beads list failed: no board")
+    out = spec_api.planner_view(doc, "/b", broken)
+    assert out["board"] is None and "no board" in out["board_error"]
+    assert out["spec"] == spec_api.workspec.planner_record(PLANNER)
+
+    def unread(d):
+        raise AssertionError("no board directory: nothing is opened")
+    assert spec_api.planner_view(doc, "", unread)["board"] is None

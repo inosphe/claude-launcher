@@ -97,6 +97,36 @@ const PREVIEW = {
   assert(cells.includes('auth'), 'the gating decision is shown');
   assert(texts('h3').includes('계약 — doc 이슈 1개') && texts('h3').includes('미결 결정 1건'));
   assert.strictEqual(ctx.SpecPage.leaderChoice(), '', 'no leader was chosen for the preview');
+  // The columns carry their width class (claunch-nau1i): short values stay on
+  // one line, a key is cut and whole in its tooltip, the title takes the width.
+  const heads = all().filter(n => n.tag === 'th');
+  const cls = name => heads.find(n => n.textContent === name).className;
+  assert.strictEqual(cls('제목'), 'spec-c-wide');
+  assert.strictEqual(cls('선행'), 'spec-c-list');
+  assert.strictEqual(cls('type'), 'spec-c-short');
+  const keyCell = all().find(n => n.tag === 'td' && n.className === 'spec-c-key' && n.textContent === 'epic');
+  assert.strictEqual(keyCell.title, 'epic', 'a key keeps its whole text in the tooltip');
+  assert(all().filter(n => n.className === 'spec-scroll').length >= 2, 'each preview table scrolls in its box');
+  // A plain spec has no planner block, and says so.
+  assert(texts('p').some(t => t.startsWith('기록 없음: 이 명세에는 planner 블록이 없다')));
+  // A milestone spec: its planner values beside the board epic's, a difference marked.
+  const PLANNER = {spec: {kind: 'gds6', server: 'http://new:1', excluded_globs: ['a/**', 'b']},
+    epic: 'ep-1', board: {kind: 'gds6', server: 'http://old:1', excluded_globs: ['a/**', 'b']}, board_error: ''};
+  answers.check = () => [200, {errors: [], spec: SPEC, preview: PREVIEW, planner: PLANNER}];
+  type('spec: 1\nname: demo-m\n'); fire(); await settle();
+  assert(texts('h3').includes('planner — 보드 에픽 ep-1과 다른 값 1개'));
+  const prow = key => all().find(n => n.tag === 'tr' && n.children[0] && n.children[0].textContent === key)
+    .children.map(c => c.textContent);
+  assert.deepStrictEqual(prow('server'), ['server', 'http://new:1', 'http://old:1', '다름']);
+  assert.deepStrictEqual(prow('candidate_test'), ['candidate_test', '기록 없음', '기록 없음', '같음']);
+  assert.deepStrictEqual(prow('excluded_globs'), ['excluded_globs', 'a/**, b', 'a/**, b', '같음']);
+  assert(all().some(n => n.tag === 'tr' && n.className === 'spec-diff' && n.children[0].textContent === 'server'));
+  // No epic on the board yet: the spec's values alone, and why.
+  answers.check = () => [200, {errors: [], spec: {...SPEC, board_dir: '/w/demo'}, preview: PREVIEW,
+    planner: {spec: PLANNER.spec, epic: '', board: null, board_error: ''}}];
+  type('spec: 1\nname: demo-m2\n'); fire(); await settle();
+  assert(texts('p').includes('보드에 이 명세의 마일스톤 에픽이 없다(첫 import).'));
+  assert.deepStrictEqual(prow('server'), ['server', 'http://new:1']);
   // Auto-check off: typing schedules nothing; the button still checks.
   const toggle = labelled('입력 중 자동 검증');
   toggle.checked = false; toggle.onchange();
