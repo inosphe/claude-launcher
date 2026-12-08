@@ -4,3 +4,14 @@
 # CLAUDE.md is generated with LF and tools/sync_claude_md.py --check compares it
 # byte for byte; an autocrlf checkout's CRLF copy would read as drift.
 CLAUDE.md text eol=lf
+# The *_check.js harnesses read the product sources (web/static/*.js, *.css,
+# *.html) as text and match them with `\n`-anchored patterns. An autocrlf
+# checkout hands them CRLF and every such match fails, so the same commit is
+# green or red by checkout setting alone (claunch-5gl0b).
+#
+# `*.cjs` is deliberately not here: the harness files themselves are the
+# *reading* side, so their own line endings never enter a pattern. Only the
+# files a harness reads need a fixed ending.
+*.js text eol=lf
+*.css text eol=lf
+*.html text eol=lf
