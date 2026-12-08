@@ -429,6 +429,23 @@ def test_ready_stops_at_a_skip_that_would_follow_a_listed_green(store, repo):
     store2.finish(train_c["id"], 0, line(1, f"refs/claunch/train/{BASE}/1", "tree-C", 0))
     assert [r["issue"] for r in store2.ready(current_base=lambda co, t: BASE,
                                              alone=_alone)] == ["C"]
+    # two skips after a listed green behave the same as one (s469's request):
+    # A green, B red, C red, D green -> [A], because B and C are skipped only
+    # if they start the list
+    store3 = merge_train.Store(store.database.parent / "greens.sqlite3")
+    store3.reconcile(REPO, "/co", "master", BASE,
+                     rows(("A", TIP_A, "requested"), ("B", TIP_B, "requested"),
+                          ("C", TIP_C, "requested"), ("D", TIP_D, "requested")))
+    for issue, tip in (("A", TIP_A), ("D", TIP_D)):
+        train = store3.begin(REPO, BASE, [_member(store3, issue)])
+        store3.finish(train["id"], 0,
+                      line(1, f"refs/claunch/train/{BASE}/1", f"tree-{issue}", 0))
+    _red(store3, "B", TIP_B)
+    _red(store3, "C", TIP_C)
+    assert states(store3) == {"A": "green", "B": "red", "C": "red", "D": "green"}
+    ready3 = store3.ready(current_base=lambda co, t: BASE, alone=_alone)
+    assert [r["issue"] for r in ready3] == ["A"]
+    assert ready3[0]["skipped_prefix"] == []
     # the composition the refused shape would need, refused by git
     base = git(repo, "rev-parse", "master")
     for name in ("a", "c"):
