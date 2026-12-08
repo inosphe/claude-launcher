@@ -1213,11 +1213,67 @@ def _en_task(r: Run, iid: str, node: ir.Node) -> None:
     r.inst[iid]["await"] = AW_TASK
 
 
+#: frame key holding the seconds an instance read from a start input at its
+#: entry (claunch-jzqu7.2); every later reader takes this value
+SECONDS_AT_ENTRY = "seconds_at_entry"
+
+
+def _entry_seconds(r: Run, iid: str, node: ir.Node) -> Tuple[Optional[float], Optional[str]]:
+    """The ``seconds`` of a timeout or wait instance, decided at its entry.
+
+    A number in the definition is that number. A start input reference
+    (``seconds: "$data.inputs.<name>"``, claunch-jzqu7.2) reads the input
+    once and keeps the value on the frame: a later change of the input does
+    not move a deadline already running. A value that is not a non-negative
+    number (empty, negative, a bool, text) takes the input's declared
+    default, journaled ``seconds_fallback``; with no usable default the
+    answer is ``(None, reason)`` and the caller ends the node ``fail`` --
+    an unusable value never becomes 0 seconds, which would end the wait at
+    once. Returns ``(seconds, None)`` or ``(None, reason)``."""
+    from .frontend import seconds_value_ok
+
+    name = node.get("seconds_input")
+    if not name:
+        seconds = node.get("seconds")
+        return (None if seconds is None else float(seconds)), None
+    frame = r.inst[iid]["frame"]
+    if frame.get(SECONDS_AT_ENTRY) is not None:
+        return float(frame[SECONDS_AT_ENTRY]), None
+    got = ((r.state.get("data") or {}).get("inputs") or {}).get(name)
+    if seconds_value_ok(got):
+        used = float(got)
+    else:
+        decl = ((r.chart.meta or {}).get("inputs") or {}).get(name) or {}
+        default = decl.get("default")
+        what = "timeout.seconds" if node.type == ir.T_TIMEOUT else "wait.seconds"
+        if not seconds_value_ok(default):
+            return None, (f"{what}: input {name!r} is {got!r}, not a non-negative number, "
+                          f"and it declares no default to use instead")
+        used = float(default)
+        r.emit("seconds_fallback", node=node.id, instance=iid, input=name, used=used)
+        r.events[-1]["got"] = got  # kept when empty: what the input held
+    frame[SECONDS_AT_ENTRY] = used
+    return used, None
+
+
+def _frame_seconds(r: Run, iid: str, node: ir.Node) -> Any:
+    """The ``seconds`` instance ``iid`` runs with, after its entry: what it
+    read from a start input (:func:`_entry_seconds`), else the definition's
+    number."""
+    frame = (r.inst.get(iid) or {}).get("frame") or {}
+    if node.get("seconds_input") and frame.get(SECONDS_AT_ENTRY) is not None:
+        return frame[SECONDS_AT_ENTRY]
+    return node.get("seconds")
+
+
 def _en_wait(r: Run, iid: str, node: ir.Node) -> None:
     inst = r.inst[iid]
+    seconds, bad = _entry_seconds(r, iid, node)
+    if bad:
+        _complete(r, iid, ir.OUTCOME_FAIL, {"reason": bad})
+        return
     inst["await"] = AW_WAIT
     frame = inst["frame"]
-    seconds = node.get("seconds")
     extra: Dict[str, Any] = {}
     if seconds is not None:
         seconds = float(seconds)
@@ -1241,9 +1297,11 @@ def _en_wait(r: Run, iid: str, node: ir.Node) -> None:
             frame["due"] = r.now + seconds
             frame["pause"] = seconds
     frame["last_poll"] = None
+    if node.get("seconds_input"):
+        extra["seconds_input"] = node.get("seconds_input")
     r.emit("waiting", node=node.id, instance=iid, kind="wait",
            describe=node.get("describe"), probe=node.get("probe"),
-           seconds=node.get("seconds"), **extra)
+           seconds=_frame_seconds(r, iid, node), **extra)
     if node.get("wake"):
         _wake_on_entry(r, iid, node)
 
@@ -1387,7 +1445,12 @@ def _en_par(r: Run, iid: str, node: ir.Node) -> None:
 
 def _en_timeout(r: Run, iid: str, node: ir.Node) -> None:
     frame = r.inst[iid]["frame"]
-    frame["deadline"] = r.now + float(node.get("seconds") or 0)
+    seconds, bad = _entry_seconds(r, iid, node)
+    if bad:
+        # the body does not start: no deadline that ends it at once
+        _complete(r, iid, ir.OUTCOME_FAIL, {"reason": bad})
+        return
+    frame["deadline"] = r.now + float(seconds or 0)
     frame["phase"] = "body"
     _enter_child(r, iid, node.get("child"), "body")
 
@@ -7307,7 +7370,14 @@ def _seat(r: Run, iid: str, node: ir.Node, slot: Dict[str, Any],
             frame.pop(key, None)
     elif t == ir.T_TIMEOUT:
         frame["phase"] = "body"
-        frame.setdefault("deadline", r.now + float(node.get("seconds") or 0))
+        if frame.get("deadline") is None:
+            # a seat is the timeout's entry: a start input is read now
+            # (claunch-jzqu7.2), and an unusable one refuses the move rather
+            # than seat a body with a deadline already past
+            seconds, bad = _entry_seconds(r, iid, node)
+            if bad:
+                raise FlowError(f"{shown_label(r.chart, node) or node.id}: {bad}")
+            frame["deadline"] = r.now + float(seconds or 0)
     return env
 
 
@@ -8593,13 +8663,15 @@ def _due_probes(r: Run, force: Optional[Any] = None) -> Dict[str, Any]:
     return {iid: r.node_of(iid) for iid in r.inst if _probe_due(r, iid, force)}
 
 
-def _one_shot_probe(node: ir.Node) -> bool:
+def _one_shot_probe(node: ir.Node, seconds: Any = None) -> bool:
     """Whether a probed wait can poll only once before its deadline: plain
     numbers with ``poll`` (default 60) no shorter than ``seconds``. A paced
     poll or deadline is never one-shot (claunch-1uvx5.5)."""
     if node.get("poll_pace") or node.get("seconds_pace"):
         return False
-    poll, seconds = node.get("poll"), node.get("seconds")
+    poll = node.get("poll")
+    if seconds is None:
+        seconds = node.get("seconds")
     poll = 60 if poll is None else poll
     if not isinstance(poll, (int, float)) or not isinstance(seconds, (int, float)):
         return False
@@ -8636,7 +8708,7 @@ def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
                 if node.get("else_child"):
                     _enter_child(r, iid, node.get("else_child"), "else")
                 else:
-                    _complete(r, iid, ir.OUTCOME_TIMEOUT, {"seconds": node.get("seconds")})
+                    _complete(r, iid, ir.OUTCOME_TIMEOUT, {"seconds": _frame_seconds(r, iid, node)})
                 fired = True
                 break
             if inst.get("await") == AW_LIMIT and frame.get("visit_limit") \
@@ -8688,7 +8760,7 @@ def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
                 # its deadline as it was: a late pass ends it as timeout.
                 first_poll = (due is not None and r.now >= due and _probing(node)
                               and not node.get("checks")
-                              and _one_shot_probe(node)
+                              and _one_shot_probe(node, _frame_seconds(r, iid, node))
                               and not int(frame.get("polls") or 0)
                               and ((probe_results is not None and iid in probe_results)
                                    or (probe_runner is not None and probe_results is None))
@@ -8696,7 +8768,7 @@ def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
                 if due is not None and r.now >= due and not first_poll:
                     if _probing(node):
                         # with a probe, seconds is the upper bound (doc 2.3, wait)
-                        value = {"seconds": node.get("seconds"),
+                        value = {"seconds": _frame_seconds(r, iid, node),
                                  "polls": int(frame.get("polls") or 0)}
                         # The last "not yet" answer (exit 1) and its output
                         # tail, so a one-shot probe whose 1 is a verdict
@@ -8711,7 +8783,7 @@ def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
                                    checks=frame.get("checks"))
                         _complete(r, iid, ir.OUTCOME_TIMEOUT, value)
                     else:
-                        waited = frame.get("pause", node.get("seconds"))
+                        waited = frame.get("pause", _frame_seconds(r, iid, node))
                         _backoff_fired(r, iid, node)
                         value = {"waited": waited}
                         if frame.get("parked"):
@@ -9852,7 +9924,7 @@ def describe(r: Run) -> Dict[str, Any]:
             waits.append({
                 "instance": iid, "node": node.id, "kind": "wait",
                 "describe": node.get("describe"), "probe": node.get("probe"),
-                "poll": node.get("poll"), "seconds": node.get("seconds"),
+                "poll": node.get("poll"), "seconds": _frame_seconds(r, iid, node),
                 "due": inst["frame"].get("due"), "polls": inst["frame"].get("polls", 0),
                 # what the probe last answered while the wait went on
                 # (gds6-4f38): a wait that has been polled for hours says why
@@ -13226,7 +13298,7 @@ def _until_step(r: "Run", iid: str, node: ir.Node) -> bool:
         return True
     due = r.inst[iid]["frame"].get("due")
     if due is not None and r.now >= due:
-        _complete(r, iid, ir.OUTCOME_TIMEOUT, {"seconds": node.get("seconds")})
+        _complete(r, iid, ir.OUTCOME_TIMEOUT, {"seconds": _frame_seconds(r, iid, node)})
         return True
     return False
 
