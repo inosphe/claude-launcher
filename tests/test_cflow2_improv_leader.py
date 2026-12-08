@@ -990,6 +990,18 @@ def test_a_longer_prefix_compares_each_candidate_with_the_previous_rows_tree():
     assert "접두가 2 이상인" in text and "한 번에 하나씩만 머지된다" in text
 
 
+def test_the_first_rows_base_check_reads_the_trains_merge_base():
+    # claunch-5yike: a train measures its waiting candidates on top of a green
+    # that is already valid on the target, so the commit it merged onto is that
+    # green's ref and not the repository base. Comparing master with the base
+    # deferred a row that was ready.
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    text = _flat(by_label["integrate"].get("prompt"))
+    assert "`merge_base`" in text and "merge_base`와 비교한다" in text
+    assert "아직 master에 없는 트레인 ref" in text
+    assert "ref가 해석되지 않는 것도" in text
+
+
 def test_a_batch_whose_first_row_is_not_prefix_row_one_merges_nothing():
     # reviewer of claunch-ary2g.1.3.1 (s7431-m): preflight can drop the prefix's
     # first row, which makes prefix row 2 the batch's first candidate. With the

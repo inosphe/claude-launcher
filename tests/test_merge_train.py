@@ -203,8 +203,11 @@ def test_ready_is_the_green_prefix_on_the_current_tip(store):
     _measure(store, "\n".join([line(1, "r1", "t1", 0), line(2, None, None, 3)]), 3)
     assert [r["issue"] for r in store.ready(current_base=lambda co, t: BASE)] == ["A"]
     assert store.ready(current_base=lambda co, t: BASE2) == []
+    # ``merge_base`` is what the leader's row 1 compares master against: with
+    # nothing carried in front of the prefix it is the tip itself
     assert store.ready(current_base=lambda co, t: BASE)[0] == {
-        "repo": REPO, "issue": "A", "tip": TIP_A, "train_ref": "r1", "tree": "t1", "base": BASE}
+        "repo": REPO, "issue": "A", "tip": TIP_A, "train_ref": "r1", "tree": "t1",
+        "base": BASE, "merge_base": BASE}
 
 
 # --- one tip, one prefix (claunch-ary2g.1.5) --------------------------------
@@ -233,7 +236,113 @@ def test_the_length_counts_tips_not_issues(store):
     assert [m["tip"] for m in store.next_members(REPO, BASE, 2)] == [TIP_A, TIP_B]
 
 
-# --- a moved base undoes only what the advance reaches (claunch-ary2g.1.5) --
+# --- a green valid on the base does not hold a prefix slot (claunch-vbict) --
+
+def _carry(store, issues_tips, base):
+    """Measure one train on ``BASE`` green, then carry its greens to ``base``.
+
+    The advance check said the move reaches nothing the train read, so each
+    green keeps its ``ref``/``tree`` and gains ``valid_base == base``."""
+    store.reconcile(REPO, "/co", "master", BASE,
+                    rows(*[(i, t, "requested") for i, t in issues_tips]))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE, BUNDLE))
+    store.finish(train["id"], 0, "\n".join(
+        line(n, f"refs/claunch/train/{BASE}/{n}", f"t{n}", 0)
+        for n in range(1, len(train["members"]) + 1)))
+    store.reconcile(REPO, "/co", "master", base,
+                    rows(*[(i, t, "requested") for i, t in issues_tips]), defer_moved=True)
+    for job in store.advance_jobs(REPO, base):
+        store.advance_result(REPO, job, base, 0, note="advance: skip")
+    return train
+
+
+def test_a_green_valid_on_the_base_does_not_hold_the_one_slot(store):
+    """merge_train_length=1 (the default): the queue is [A green valid on BASE2,
+    B queued]. Picking ``length`` tips first and asking afterwards made the
+    green take the only slot, and ``return []`` left B unmeasured forever --
+    the measured state of claunch-tbsay.2 on 2026-12-08."""
+    _carry(store, [("A", TIP_A)], BASE2)
+    store.reconcile(REPO, "/co", "master", BASE2,
+                    rows(("A", TIP_A, "requested"), ("B", TIP_B, "requested")))
+    assert states(store) == {"A": "green", "B": "queued"}
+    # the ref the green left is what the train merges onto; the fake checkout
+    # in this test has no such ref, so its existence is answered here
+    ans = store.next_members(REPO, BASE2, resolve=lambda spec: spec)
+    assert [m["issue"] for m in ans] == ["B"]
+    assert ans[0]["merge_base"] == f"refs/claunch/train/{BASE}/1"
+
+
+def test_a_green_valid_on_the_base_costs_no_slot_in_a_longer_bundle(store):
+    _carry(store, [("A", TIP_A)], BASE2)
+    store.reconcile(REPO, "/co", "master", BASE2, rows(
+        ("A", TIP_A, "requested"), ("B", TIP_B, "requested"), ("C", TIP_C, "requested")))
+    assert [m["issue"] for m in store.next_members(REPO, BASE2, 2,
+                                                   resolve=lambda spec: spec)] == ["B", "C"]
+
+
+def test_the_carried_green_is_the_merge_base_and_the_queue_still_reads_green(store):
+    """The candidates left in the train are numbered from 1 by ``judge()``, so
+    the merge base has to carry what the green left behind: the tool's prefix 1
+    would otherwise be the candidate alone on ``BASE2``, and merge_ready's train
+    ref for it (first parent = the target's tree) would no longer describe the
+    tree the leader merges. ``ready()`` keeps listing the green as row 1."""
+    train = _carry(store, [("A", TIP_A)], BASE2)
+    store.reconcile(REPO, "/co", "master", BASE2,
+                    rows(("A", TIP_A, "requested"), ("B", TIP_B, "requested")))
+    green = store.status(REPO)["candidates"][0]
+    assert (green["state"], green["base"], green["valid_base"]) == ("green", BASE, BASE2)
+    [member] = store.next_members(REPO, BASE2, resolve=lambda spec: spec)
+    assert member["issue"] == "B" and member["merge_base"] == green["ref"]
+    queued = store.begin(REPO, BASE2, [member])
+    # the store's own base stays the repository base: the candidate's base and
+    # valid_base judgements hang on it
+    assert queued["base"] == BASE2 and queued["merge_base"] == green["ref"]
+    assert [m["issue"] for m in queued["members"]] == ["B"]
+    # the leader still integrates from row 1: the green is still a ready row
+    assert [r["issue"] for r in store.ready(current_base=lambda co, t: BASE2)] == ["A"]
+
+
+def test_a_carried_green_behind_a_waiting_one_is_left_out(store):
+    """Only the front of the queue can carry the merge base: a carried green
+    behind an admitted member was not merged before it, so its ref is not what
+    that member stands on -- it is left out rather than shifting another row's
+    base (claunch-vbict scope)."""
+    _carry(store, [("A", TIP_A)], BASE2)
+    store.reconcile(REPO, "/co", "master", BASE2, rows(
+        ("B", TIP_B, "requested"), ("A", TIP_A, "requested")))
+    ans = store.next_members(REPO, BASE2, resolve=lambda spec: spec)
+    assert [m["issue"] for m in ans] == ["B"] and ans[0]["merge_base"] == BASE2
+
+
+def test_ready_names_the_carried_greens_ref_as_the_merge_base(store):
+    """The leader's row 1 compares master with ``merge_base``; behind a carried
+    green that is the green's ref, so the row that is ready is not deferred for
+    "base moved" (claunch-5yike). The rows keep their queue order -- A is row 1
+    and B row 2, and A's own ``base`` stays the base it was measured on."""
+    _carry(store, [("A", TIP_A)], BASE2)
+    store.reconcile(REPO, "/co", "master", BASE2,
+                    rows(("A", TIP_A, "requested"), ("B", TIP_B, "requested")))
+    with store.connect() as db:  # B green on BASE2, as a real second train leaves it
+        db.execute("UPDATE candidates SET state='green', base=?, tree='t2', "
+                   "ref='refs/claunch/train/" + BASE2 + "/1' WHERE repo=? AND issue=?",
+                   (BASE2, REPO, "B"))
+    rows_out = store.ready(current_base=lambda co, t: BASE2)
+    assert [(r["issue"], r["base"], r["merge_base"]) for r in rows_out] == [
+        ("A", BASE, f"refs/claunch/train/{BASE}/1"),
+        ("B", BASE2, f"refs/claunch/train/{BASE}/1")]
+
+
+def test_a_ref_that_no_longer_resolves_gives_no_train(store):
+    """The carried green's ref is what the tool merges onto. A ref the checkout
+    cannot resolve is not silently replaced by the base: the train waits."""
+    _carry(store, [("A", TIP_A)], BASE2)
+    store.reconcile(REPO, "/co", "master", BASE2,
+                    rows(("A", TIP_A, "requested"), ("B", TIP_B, "requested")))
+    assert store.next_members(REPO, BASE2, resolve=lambda spec: None) == []
+    # the ref it names is the green's own, not the repository base
+    assert store.next_members(REPO, BASE2, resolve=lambda spec: spec)[0]["merge_base"] == \
+        f"refs/claunch/train/{BASE}/1"
+
 
 def test_deferred_base_move_keeps_the_train_and_its_greens_for_the_advance_check(store):
     store.reconcile(REPO, "/co", "master", BASE, rows(("A", TIP_A, "requested")))
@@ -388,6 +497,30 @@ def test_run_train_takes_one_targeted_grant_and_calls_the_tool_once(store, tmp_p
     assert receipt["exit"] == 0 and Path(merge_train.receipt_path(str(tmp_path / "s"),
                                                                   train["id"])).is_file()
     assert states(store) == {"A": "green", "B": "green"}
+
+
+def test_the_tool_is_given_the_carried_greens_ref_and_the_receipt_says_so(store, tmp_path):
+    """The receipt has to name the base the verdicts belong to: behind a carried
+    green the tool merges onto that green's ref, and a reader comparing a row's
+    ``tree`` with master needs to know which commit stood underneath it
+    (claunch-vbict)."""
+    store.reconcile(REPO, str(tmp_path), "master", BASE, rows(("A", TIP_A, "requested")))
+    carried = f"refs/claunch/train/{BASE}/1"
+    train = store.begin(REPO, BASE, [dict(store.next_members(REPO, BASE)[0],
+                                          merge_base=carried)])
+    # the store's own base is untouched; what the tool merges onto is the ref
+    assert (train["base"], train["merge_base"]) == (BASE, carried)
+    calls = []
+    receipt = merge_train.run_train(
+        store, train["id"], str(tmp_path / "s"), command=["tool"],
+        tool_runner=lambda argv, **kw: (calls.append(argv), SimpleNamespace(
+            returncode=0, stdout=line(1, "r1", "t1", 0), stderr=""))[1],
+        acquire=lambda cls, **kw: FakeGrant(), ensure=lambda *a: True)
+    assert calls[0][:4] == ["tool", "--train", "--base", carried]
+    assert receipt["merge_base"] == carried and receipt["base"] == BASE
+    stored = json.loads(Path(merge_train.receipt_path(str(tmp_path / "s"),
+                                                      train["id"])).read_text(encoding="utf-8"))
+    assert stored["merge_base"] == carried
 
 
 def test_tool_env_carries_the_trains_identity_and_no_stale_one():

@@ -426,6 +426,15 @@ fragments:
        <base 12자> -> <master 12자> @ master <master 12자>`로 적은 뒤 결과
        empty로 관제 대기로 돌아간다. 개별 merge_ready나 개별 미리보기로
        폴백하지 않는다.
+       ── 트레인의 `base`가 아니라 `merge_base`와 비교한다 (claunch-5yike) ──
+       트레인 행이 `merge_base`를 실으면 그것과 비교한다. 트레인은 접두의 앞쪽에
+       서 있는 green을 members에서 빼고 그 green의 `ref`를 머지 기준으로 올린다
+       (claunch-vbict) — 그래서 `base`(후보의 상태를 판정한 저장소 base)와
+       `merge_base`(tool이 실제로 그 위에 접두를 쌓은 커밋)가 다를 수 있다.
+       `merge_base`가 base와 다르면 그 값은 **아직 master에 없는 트레인 ref**다:
+       그 ref의 tree가 지금 master의 tree와 같을 때만 통과하고, 다르면 지금처럼
+       멈춘다(사유에 두 tree의 짧은 해시를 적는다). ref가 해석되지 않는 것도
+       멈춘다 — green이 얹혀 있다던 트리를 확인하지 못한 채 머지하지 않는다.
     3. `p > 1`인 후보 직전: `git -C <대상 저장소> rev-parse master^{tree}`가
        **`p-1`번째 행의 `tree`**(그 행의 `train_ref`,
        `refs/claunch/train/<base>/<p-1>`이 가리키는 트리)와 같은지 본다. 다르면

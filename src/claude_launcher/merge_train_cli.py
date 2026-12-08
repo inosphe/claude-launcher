@@ -100,7 +100,8 @@ def _ready(args) -> int:
     if not rows:
         print("merge train: no green prefix on the current target tip")
     for r in rows:
-        print(f"{r['issue']} {r['tip']} {r['train_ref']} tree {r['tree']} base {r['base']}")
+        print(f"{r['issue']} {r['tip']} {r['train_ref']} tree {r['tree']} base {r['base']} "
+              f"merge_base {r['merge_base']}")
     return 0
 
 

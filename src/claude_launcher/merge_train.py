@@ -422,7 +422,8 @@ class Store:
                     created REAL NOT NULL, started REAL NOT NULL DEFAULT 0,
                     finished REAL NOT NULL DEFAULT 0, exit INTEGER,
                     output TEXT NOT NULL DEFAULT '', receipt TEXT,
-                    detail TEXT NOT NULL DEFAULT ''
+                    detail TEXT NOT NULL DEFAULT '',
+                    merge_base TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL,
@@ -438,7 +439,11 @@ class Store:
                 );
             """)
             # claunch-ary2g.1.5: a store from before it lacks these columns.
-            for table, column in (("candidates", "valid_base"), ("trains", "checked_base")):
+            # ``merge_base`` (claunch-vbict) is what the tool merges onto: the
+            # repository base, or a carried green's ref. ``base`` keeps its old
+            # meaning so the candidate judgements are unchanged.
+            for table, column in (("candidates", "valid_base"), ("trains", "checked_base"),
+                                  ("trains", "merge_base")):
                 have = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
                 if column not in have:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL "
@@ -585,7 +590,8 @@ class Store:
 
     # -- trains --
 
-    def next_members(self, repo: str, base: str, length: int = DEFAULT_LENGTH
+    def next_members(self, repo: str, base: str, length: int = DEFAULT_LENGTH,
+                     resolve: Optional[Callable[[str], Optional[str]]] = None
                      ) -> List[Dict[str, Any]]:
         """The next train of ``repo``: the first ``length`` tips in queue order
         whose candidates are waiting or green, or [] when none of them is
@@ -593,43 +599,96 @@ class Store:
 
         One member per tip: the candidates sharing a tip are listed in its
         ``issues`` (in queue order) and measured once. Red and conflict
-        candidates are out of the train until their tip changes. A green
-        candidate in front of a waiting one is measured again as part of the
-        prefix (the train starts from ``base``) unless it is valid on it."""
+        candidates are out of the train until their tip changes.
+
+        A green candidate **carried to ``base``** (measured on another base and
+        judged valid on this one by the advance check) is not re-measured, so it
+        takes no slot: it is a prefix the train already holds, and the waiting
+        tips behind it get the slots. Counting it did spend the whole bundle --
+        with the default length of 1 the queue's first waiting candidate was
+        never measured (claunch-vbict: ``1 green claunch-3gcvz`` in front of
+        ``2 queued claunch-tbsay.2``, and ``next_members`` answered []).
+
+        The carried prefix has to reach the tool as well, or the train's
+        prefixes stop being the leader's: ``judge()`` numbers the members from
+        1, the tool builds prefix *n* on prefix *n-1*, and ``merge_ready``'s
+        ``_train_covers`` accepts a ref only when its first parent has the
+        target's tree. So each member carries the commit to merge onto as
+        ``merge_base``: ``base`` itself, or, behind a carried green, the green's
+        ``ref`` -- the tree already measured on ``base``. Measuring the
+        candidate alone on ``base`` instead would put the green outside the
+        prefix while the leader merges it first, and neither ``_train_covers``
+        nor integrate's ``p-1`` tree comparison (claunch-5yike) would accept
+        that row.
+
+        A green measured on ``base`` itself is *not* carried: the train still
+        builds its prefix from it, so it stays a member -- that measurement is
+        what leaves the train ref for the leader's row 1.
+
+        ``resolve`` answers whether a ref exists in the checkout (git by
+        default). A ref it cannot resolve makes the answer [] -- the train
+        waits for the next tick rather than silently measuring on another tree,
+        and the base is never substituted for it."""
+        resolve = resolve or (lambda spec: rev(self._checkout(repo), spec))
         with self.connect() as db:
             rows = db.execute("SELECT * FROM candidates WHERE repo=? AND state IN "
                               "('queued','stale','invalid','green') ORDER BY pos",
                               (repo,)).fetchall()
         by_tip: Dict[str, Dict[str, Any]] = {}
+        merge_base = base
         for r in rows:
             r = dict(r)
-            member = by_tip.get(r["tip"])
-            if member is None:
-                if len(by_tip) >= max(1, int(length)):
-                    continue
-                member = by_tip[r["tip"]] = dict(r, issues=[], rows=[])
-            member["issues"].append(r["issue"])
-            member["rows"].append(r)
+            if r["tip"] in by_tip:
+                # the other rows of a tip already picked are measured with it
+                by_tip[r["tip"]]["issues"].append(r["issue"])
+                by_tip[r["tip"]]["rows"].append(r)
+                continue
+            if (r["state"] == "green" and r["base"] != base and r["valid_base"] == base
+                    and not by_tip):
+                # carried: a prefix the train already holds, not a measurement.
+                # Only at the front -- behind an admitted member its ref is not
+                # what that member merges onto, so it is simply left out.
+                if not r["ref"]:
+                    return []  # nothing to merge onto; wait for the next tick
+                merge_base = r["ref"]
+                continue
+            if len(by_tip) >= max(1, int(length)):
+                continue
+            by_tip[r["tip"]] = dict(r, issues=[r["issue"]], rows=[r], merge_base=merge_base)
         members = list(by_tip.values())
         if not any(c["state"] in WAITING or base not in (c["base"], c["valid_base"])
                    for m in members for c in m["rows"]):
             return []
+        if merge_base != base and not resolve(merge_base):
+            return []
         for m in members:
             m.pop("rows")
         return members
+
+    def _checkout(self, repo: str) -> str:
+        with self.connect() as db:
+            row = db.execute("SELECT checkout FROM repos WHERE repo=?", (repo,)).fetchone()
+        return str(row["checkout"]) if row else ""
 
     def begin(self, repo: str, base: str, members: Sequence[Dict[str, Any]],
               now: Optional[float] = None) -> Dict[str, Any]:
         now = now or time.time()
         tid = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now)) + "-" + secrets.token_hex(3)
         first = members[0]
+        # The stored ``base`` stays the repository base: a candidate's
+        # ``base``/``valid_base`` judgements are read against it. What the tool
+        # merges onto is separate -- behind a carried green it is that green's
+        # ref (next_members), and the receipt must say which base the verdicts
+        # belong to (claunch-vbict).
+        merge_base = str(first.get("merge_base") or base)
         body = [{"issue": m["issue"], "tip": m["tip"], "branch": m.get("branch") or "",
                  "issues": list(m.get("issues") or [m["issue"]])} for m in members]
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("INSERT INTO trains (id,repo,checkout,target,base,members,status,created) "
-                       "VALUES (?,?,?,?,?,?,'running',?)",
-                       (tid, repo, first["checkout"], first["target"], base, json.dumps(body), now))
+            db.execute("INSERT INTO trains (id,repo,checkout,target,base,members,status,created,"
+                       "merge_base) VALUES (?,?,?,?,?,?,'running',?,?)",
+                       (tid, repo, first["checkout"], first["target"], base, json.dumps(body),
+                        now, merge_base))
             for n, m in enumerate(body, 1):
                 for issue in m["issues"]:
                     cand = db.execute("SELECT * FROM candidates WHERE repo=? AND issue=?",
@@ -852,7 +911,15 @@ class Store:
         """The green prefix of each repository's queue on the target's current tip:
         the candidates in queue order up to the first one that is not green on
         that base. ``current_base(checkout, target)`` reads the tip (git by
-        default)."""
+        default).
+
+        Rows keep their queue order -- the prefix is what the leader merges row
+        by row -- and carry one more value, ``merge_base``: the commit the
+        leader's row ``p == 1`` compares master against. It is the tip itself,
+        except when a carried green (``valid_base`` on the tip) stands in the
+        prefix above it: then the lowest such green's ``ref`` is what the train
+        merged onto, and comparing master with the tip would defer a row that is
+        ready (claunch-5yike, claunch-vbict)."""
         current_base = current_base or rev
         out = []
         status = self.status(repo)
@@ -861,12 +928,20 @@ class Store:
             by_repo.setdefault(c["repo"], []).append(c)
         for common, cands in by_repo.items():
             base = current_base(cands[0]["checkout"], cands[0]["target"])
+            if not base:
+                continue
+            prefix = []
             for c in cands:
-                if c["state"] != "green" or not base or base not in (c["base"],
-                                                                     c["valid_base"]):
+                if c["state"] != "green" or base not in (c["base"], c["valid_base"]):
                     break
+                prefix.append(c)
+            carried = next((c["ref"] for c in prefix
+                            if c["base"] != base and c["valid_base"] == base and c["ref"]),
+                           None)
+            for c in prefix:
                 out.append({"repo": common, "issue": c["issue"], "tip": c["tip"],
-                            "train_ref": c["ref"], "tree": c["tree"], "base": c["base"]})
+                            "train_ref": c["ref"], "tree": c["tree"], "base": c["base"],
+                            "merge_base": carried or base})
         return out
 
 
@@ -959,8 +1034,14 @@ def run_train(store: Store, tid: str, scratch: str, *,
         raise ValueError(f"unknown train {tid}")
     Path(scratch).mkdir(parents=True, exist_ok=True)
     started = time.time()
+    # What the tool merges onto. Behind a carried green it is that green's ref,
+    # not the repository base the candidates were judged against; the receipt
+    # names it so a verdict can be read against the base it belongs to
+    # (claunch-vbict).
+    merge_base = train.get("merge_base") or train["base"]
     receipt: Dict[str, Any] = {"train": tid, "repo": train["repo"], "checkout": train["checkout"],
-                               "base": train["base"], "members": train["members"],
+                               "base": train["base"], "merge_base": merge_base,
+                               "members": train["members"],
                                "started": started,
                                # claunch-pe24z criterion 3: the receipt says how
                                # many trains measured at once, so a later red can
@@ -983,7 +1064,7 @@ def run_train(store: Store, tid: str, scratch: str, *,
         tips = [m["tip"] for m in train["members"]]
         if supports_prepare(train["checkout"]):
             prep_started = time.time()
-            prep = run_tool(prepare_argv(command, train["base"], tips, scratch=train_scratch),
+            prep = run_tool(prepare_argv(command, merge_base, tips, scratch=train_scratch),
                             cwd=train["checkout"], env=prepare_env(session=train_session(tid)),
                             timeout=timeout, runner=tool_runner)
             receipt["prepare"] = {"exit": prep["exit"],
@@ -1015,7 +1096,7 @@ def run_train(store: Store, tid: str, scratch: str, *,
                 env[test_window.WINDOW_MAX_WORKERS_ENV] = str(max(1, int(workers)))
                 receipt["grants"] = {"mode": "per-prefix", "priority": PRIORITY,
                                      "workers": max(1, int(workers)), "wait": wait}
-                argv = train_argv(command, train["base"], tips, scratch=train_scratch)
+                argv = train_argv(command, merge_base, tips, scratch=train_scratch)
                 receipt["argv"] = argv
                 tool_started = time.time()
                 result = run_tool(argv, cwd=train["checkout"], env=env,
@@ -1035,7 +1116,7 @@ def run_train(store: Store, tid: str, scratch: str, *,
                     receipt["grant"] = {"id": grant.grant_id, "advisory_n": grant.advisory_n,
                                         "wait_seconds": grant.wait_seconds}
                     receipt["grants"] = {"mode": "train-wide"}
-                    argv = train_argv(command, train["base"], tips, scratch=train_scratch)
+                    argv = train_argv(command, merge_base, tips, scratch=train_scratch)
                     receipt["argv"] = argv
                     tool_started = time.time()
                     try:
