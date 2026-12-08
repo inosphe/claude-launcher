@@ -16,9 +16,10 @@ const server = http.createServer((req, res) => {
   if (req.url === '/') {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     return res.end('<link rel="stylesheet" href="/style.css">'
-      + '<div class="fl-modal fl-spec-modal" style="width:1100px"><div class="spec-host" id="host"></div></div>');
+      + '<div class="fl-modal-back fl-spec-back"><div class="fl-modal fl-spec-modal" style="width:1100px">'
+      + '<div class="spec-host" id="host"></div></div></div>');
   }
-  if (!['/style.css', '/spec-page.js'].includes(req.url)) { res.statusCode = 404; return res.end(); }
+  if (!['/style.css', '/spec-page.js', '/theme.js'].includes(req.url)) { res.statusCode = 404; return res.end(); }
   res.setHeader('Content-Type', req.url.endsWith('.js') ? 'application/javascript; charset=utf-8' : 'text/css; charset=utf-8');
   res.end(fs.readFileSync(path.join(root, req.url)));
 });
@@ -59,6 +60,7 @@ const answer = {
       window.api = async () => ({ ok: true, status: 200, json: async () => a });
       window.confirm = () => false;
     }, answer);
+    await page.addScriptTag({ url: '/theme.js' });
     await page.addScriptTag({ url: '/spec-page.js' });
     await page.evaluate(() => {
       SpecPage.open(document.getElementById('host'));
@@ -107,6 +109,33 @@ const answer = {
     assert.deepEqual(row('server'), ['server', 'http://planner.local:8080', 'http://old-planner:8080', '다름']);
     assert.deepEqual(row('candidate_test'), ['candidate_test', '기록 없음', '기록 없음', '같음']);
     assert.deepEqual(row('excluded_globs'), ['excluded_globs', 'docs/**, *.md', 'docs/**, *.md', '같음']);
-    console.log('browser spec preview: one-line headers and short cells, key ellipsis+tooltip, title widest, 선행 bounded, scroll box, planner diff passed');
+    // The sticky header paints the modal's own background in both themes
+    // (the light theme is derived from the dark one by theme.js), and its
+    // text stays readable on it.
+    const header = async () => tasksTable.evaluate(t => {
+      const lum = c => {
+        const [r, g, b] = c.match(/[\d.]+/g).slice(0, 3).map(v => {
+          v = Number(v) / 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      };
+      const th = getComputedStyle(t.rows[0].cells[4]);
+      const modal = getComputedStyle(t.closest('.fl-modal')).backgroundColor;
+      const [hi, lo] = [lum(th.backgroundColor), lum(th.color)].sort((a, b) => b - a);
+      return { bg: th.backgroundColor, modal, contrast: (hi + 0.05) / (lo + 0.05), bgLum: lum(th.backgroundColor) };
+    });
+    for (const theme of ['dark', 'light']) {
+      await page.evaluate(th => window.claunchTheme.set(th), theme);
+      const h = await header();
+      assert.equal(h.bg, h.modal, `${theme}: the sticky header has the modal's background`);
+      assert(h.contrast >= 4.5, `${theme}: header text contrast ${h.contrast.toFixed(2)}`);
+      assert(theme === 'light' ? h.bgLum > 0.5 : h.bgLum < 0.1, `${theme}: header background ${h.bg}`);
+      if (process.env.SPEC_PREVIEW_SHOT) {
+        await tasksTable.evaluate(t => { t.parentNode.scrollTop = 600; });
+        await page.locator('.spec-preview .spec-scroll').nth(2)
+          .screenshot({ path: `${process.env.SPEC_PREVIEW_SHOT}-${theme}.png` });
+      }
+    }
+    console.log('browser spec preview: one-line headers and short cells, key ellipsis+tooltip, title widest, 선행 bounded, scroll box, planner diff, sticky header in dark and light passed');
   } finally { await browser.close(); server.close(); }
 })().catch(error => { console.error(error); server.close(); process.exitCode = 1; });

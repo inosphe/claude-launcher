@@ -406,3 +406,59 @@ def test_the_planner_view_says_why_the_board_was_not_compared():
     def unread(d):
         raise AssertionError("no board directory: nothing is opened")
     assert spec_api.planner_view(doc, "", unread)["board"] is None
+
+
+def test_check_reuses_the_board_reading_until_an_import_writes_the_board(home, tmp_path):
+    """claunch-nau1i review: the page checks after every pause in typing and
+    the board reading is two ``claunch beads`` subprocesses, so a second
+    check of the same spec on the same board reuses it; an import of that
+    board drops it, so the next check reads what the import wrote."""
+    from test_workspec_milestone import PLANNER, milestone_spec
+    _register(tmp_path)  # shelter-zero: the board TEXT's import writes
+    doc = {**milestone_spec(), "workspace": "shelter-zero"}
+    opened = []
+
+    def board(board_dir):
+        opened.append(board_dir)
+        return _EpicBoard(doc["name"], PLANNER)
+
+    async def scenario(post, client):
+        text = yaml.safe_dump(doc, allow_unicode=True)
+        first = await post("check", {"yaml": text})
+        again = await post("check", {"yaml": text + "# edited\n"})
+        assert len(opened) == 1, "an edit of the same spec reuses the reading"
+        assert again["planner"] == first["planner"]
+        job = (await post("import-jobs", {"yaml": TEXT, "leader": "shared:s29"}, 202))["job"]
+        assert (await _until_ended(client, job["id"]))["state"] == "done"
+        await post("check", {"yaml": text})
+        assert len(opened) == 2, "the import dropped the reading of its board"
+    _run(scenario, board=board)
+
+
+def test_the_epic_planner_cache_expires_and_keys_by_board_and_spec():
+    now = [100.0]
+    cache = spec_api.EpicPlannerCache(ttl=30, clock=lambda: now[0])
+    reads = []
+
+    def reader(tag):
+        def read():
+            reads.append(tag)
+            return {"epic": tag, "board": None, "board_error": ""}
+        return read
+
+    assert cache.get("/a", "m1", reader("a1"))["epic"] == "a1"
+    assert cache.get("/a", "m1", reader("again"))["epic"] == "a1"
+    cache.get("/b", "m1", reader("b1"))
+    cache.get("/a", "m2", reader("a2"))
+    assert reads == ["a1", "b1", "a2"]
+    # Dropping a board forgets its readings only.
+    cache.drop("/a")
+    cache.get("/a", "m2", reader("a2-dropped"))
+    cache.get("/b", "m1", reader("b1-kept"))
+    assert reads == ["a1", "b1", "a2", "a2-dropped"]
+    # A reading ttl seconds old is read again.
+    now[0] += 29.9
+    cache.get("/b", "m1", reader("b1-fresh"))
+    now[0] += 0.1
+    assert cache.get("/b", "m1", reader("b1-late"))["epic"] == "b1-late"
+    assert reads == ["a1", "b1", "a2", "a2-dropped", "b1-late"]

@@ -47,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import threading
+import time
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional
 
@@ -103,24 +104,12 @@ def _default_board(board_dir: str):
     return milestone.CliBoard(board_dir)
 
 
-def planner_view(doc: dict, board_dir: str, open_board: Callable) -> Optional[dict]:
-    """The spec's planner block and the one the board's milestone epic
-    records, for the preview (claunch-nau1i). None for a spec without
-    ``planner``.
-
-    ``board`` is None when there is no board to read (no workspace), or the
-    board holds no epic for this spec (a first import); ``board_error`` says
-    why the board could not be read. It never fails the check: the import
-    compares the same two blocks itself and refuses a difference."""
-    planner = doc.get("planner")
-    if not isinstance(planner, dict):
-        return None
-    out = {"spec": workspec.planner_record(planner), "epic": "",
-           "board": None, "board_error": ""}
-    if not board_dir:
-        return out
+def _epic_planner(board_dir: str, name: str, open_board: Callable) -> dict:
+    """What the board's milestone epic of spec ``name`` records: its id, its
+    planner block (None when there is no epic, a first import), and why the
+    board could not be read. Read-only: ``claunch beads list`` and ``show``."""
     from .. import milestone
-    name = str(doc.get("name") or "")
+    out = {"epic": "", "board": None, "board_error": ""}
     ref = milestone.epic_ref(name)
     try:
         board = open_board(board_dir)
@@ -139,6 +128,67 @@ def planner_view(doc: dict, board_dir: str, open_board: Callable) -> Optional[di
                 out["board_error"] = f"{out['epic']}: the epic records no readable planner block"
     except Exception as exc:  # the comparison is a hint; the import checks again
         out["board_error"] = str(exc) or type(exc).__name__
+    return out
+
+
+#: How long check reuses a board's epic reading (claunch-nau1i). The page
+#: checks after every pause in typing, and the reading is two ``claunch
+#: beads`` subprocesses (measured 1.4-1.8 s for list and 2.4 s for show on
+#: this machine), so without reuse every check of a milestone spec waited
+#: up to ~4 s for a value that does not change while the text is edited.
+#: An import of the board drops its entries; a planner edit made elsewhere
+#: (the 에픽 관리 pane) shows after at most this long.
+PLANNER_TTL = 30.0
+
+
+class EpicPlannerCache:
+    """:func:`_epic_planner` readings by (board directory, spec name), each
+    reused for ``ttl`` seconds. Thread-safe: check reads it off the loop."""
+
+    def __init__(self, ttl: float = PLANNER_TTL,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self.ttl, self.clock = ttl, clock
+        self._lock = threading.Lock()
+        self._rows: Dict[tuple, tuple] = {}
+
+    def get(self, board_dir: str, name: str, read: Callable[[], dict]) -> dict:
+        key = (board_dir, name)
+        with self._lock:
+            hit = self._rows.get(key)
+            if hit is not None and self.clock() - hit[0] < self.ttl:
+                return dict(hit[1])
+        value = read()
+        with self._lock:
+            self._rows[key] = (self.clock(), value)
+        return dict(value)
+
+    def drop(self, board_dir: str) -> None:
+        with self._lock:
+            for key in [k for k in self._rows if k[0] == board_dir]:
+                del self._rows[key]
+
+
+def planner_view(doc: dict, board_dir: str, open_board: Callable,
+                 cache: Optional[EpicPlannerCache] = None) -> Optional[dict]:
+    """The spec's planner block and the one the board's milestone epic
+    records, for the preview (claunch-nau1i). None for a spec without
+    ``planner``.
+
+    ``board`` is None when there is no board to read (no workspace), or the
+    board holds no epic for this spec (a first import); ``board_error`` says
+    why the board could not be read. It never fails the check: the import
+    compares the same two blocks itself and refuses a difference. With
+    ``cache`` the board part is a reading at most ``cache.ttl`` old."""
+    planner = doc.get("planner")
+    if not isinstance(planner, dict):
+        return None
+    out = {"spec": workspec.planner_record(planner), "epic": "",
+           "board": None, "board_error": ""}
+    if not board_dir:
+        return out
+    name = str(doc.get("name") or "")
+    read = lambda: _epic_planner(board_dir, name, open_board)  # noqa: E731
+    out.update(cache.get(board_dir, name, read) if cache is not None else read())
     return out
 
 
@@ -303,6 +353,7 @@ def install(app, backend: Optional[
     planner block from (default :class:`claude_launcher.milestone.CliBoard`)."""
     make_backend = backend or _default_backend
     open_board = board or _default_board
+    epic_planners = EpicPlannerCache()
     # The approval card an unregistered workspace waits behind. Installed
     # here because the spec page is where that question is asked; a test that
     # passes its own gate can look one up on the app afterwards.
@@ -357,7 +408,7 @@ def install(app, backend: Optional[
             return bad
         summary = _summary(doc)
         planner = await asyncio.to_thread(
-            planner_view, doc, summary["board_dir"], open_board)
+            planner_view, doc, summary["board_dir"], open_board, epic_planners)
         return web.json_response({"errors": [], "spec": summary,
                                   "preview": workspec.preview(doc),
                                   "planner": planner})
@@ -509,8 +560,17 @@ def install(app, backend: Optional[
                 job.has_proposal = True
             job.finish(DONE, 200, log=log)
 
+        async def drive_board():
+            # The import writes this board: a reading taken before or
+            # during it no longer says what the epic records.
+            epic_planners.drop(board["board_dir"])
+            try:
+                await drive()
+            finally:
+                epic_planners.drop(board["board_dir"])
+
         jobs.add(job)
-        job.task = asyncio.ensure_future(drive())
+        job.task = asyncio.ensure_future(drive_board())
         return job, None
 
     async def run_import(request):
