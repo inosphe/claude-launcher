@@ -19,7 +19,9 @@ path (``embed``/``_post``, the ``llm_usage`` ledger append, ``rag._sync``'s
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -319,3 +321,227 @@ def test_cached_answers_nothing_for_another_home(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_LAUNCHER_HOME", str(other))
 
     assert store.cached() is None, "home B answered with home A's rag settings"
+
+
+# --------------------------------------------------------------------------- #
+# the boot path: the watcher, its catch-up and the queue consumer (claunch-k655s)
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def settings_reads(monkeypatch):
+    """Every ``store.load`` call, split by whether the caller sat on the loop.
+
+    The loop-io guard cannot see this one. Its default targets are
+    ``pathlib.Path`` reads; ``store._current`` reaches the file through
+    ``Path.read_text`` on a path ``config.sync_file()`` built with
+    ``os.path.abspath``, so the guard never sees the call (claunch-k655s,
+    "## 영향"). That is why the offloop tests above passed while the boot path
+    opened the settings file eleven times on the loop: counting ``store.load``
+    is the instrument that sees it.
+    """
+    on_loop: list = []
+    off_loop: list = []
+    real = store.load
+
+    def counting():
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            off_loop.append(1)
+        else:
+            import traceback
+            stack = [f"{f.filename.split(chr(92))[-1].split('/')[-1]}:{f.lineno} {f.name}"
+                     for f in traceback.extract_stack()[:-1][-6:]]
+            on_loop.append(" <- ".join(reversed(stack)))
+        return real()
+
+    monkeypatch.setattr(store, "load", counting)
+    return on_loop, off_loop
+
+
+def _rag_on(tmp_path, *, interval=0.01):
+    """A configured ``rag:`` block, and a service whose watcher ticks fast."""
+    store.update(lambda doc: doc.update({
+        "rag": {"source": "custom", "base_url": "http://127.0.0.1:9/v1",
+                "api_key": "k", "embedding_model": "m",
+                "watch_interval": interval},
+    }))
+    return rag.RagService(root_dir=tmp_path / "index")
+
+
+def test_the_watcher_tick_reads_the_settings_off_the_loop(settings_reads, tmp_path):
+    """The boot tick used to ask ``config()`` twice — once for the interval and
+    once for ``configured()`` — so a fresh daemon opened the settings file on
+    the loop repeatedly (the review measured eleven calls across the boot
+    path: ``_watch_loop/configured`` 5, ``_watch_loop/watch_interval`` 5,
+    ``_consume/ensure_sync`` 1).
+
+    The tick now reads the document once, in a worker, and passes it down.
+    Several ticks run here so one stray read is not mistaken for the pattern.
+    """
+    on_loop, off_loop = settings_reads
+    service = _rag_on(tmp_path)
+
+    async def run():
+        task = asyncio.create_task(service._watch_loop())
+        try:
+            await asyncio.sleep(0.05)      # several ticks at this interval
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            await service.shutdown()
+
+    asyncio.run(run())
+
+    assert off_loop, "no worker read the settings at all — the tick lost its source"
+    assert on_loop == [], f"{len(on_loop)} loop-thread store.load call(s) in the boot tick"
+
+
+def test_the_consumer_reads_the_settings_off_the_loop(settings_reads, tmp_path):
+    """``_consume`` asked ``config()`` before every pass (the
+    ``_consume/ensure_sync`` leg of the same measurement). A queued key now
+    drains without opening the file on the loop."""
+    on_loop, _off_loop = settings_reads
+    service = _rag_on(tmp_path, interval=0)
+
+    async def run():
+        try:
+            # Starts the consumer, which reads the settings in a worker.
+            assert service.enqueue("unified", source="test") is True
+            await asyncio.sleep(0.05)
+        finally:
+            await service.shutdown()
+
+    asyncio.run(run())
+
+    assert on_loop == [], f"{len(on_loop)} loop-thread store.load call(s) in the consumer"
+
+
+def test_the_board_write_hook_reads_the_settings_off_the_loop(settings_reads, tmp_path, monkeypatch):
+    """``Board`` runs its write hooks on whatever thread did the write.
+
+    That is the loop for a request-driven write, and the hook re-stamps the
+    board through :func:`board_stamp` → ``beads_db.ref_for_root``, which loads
+    the settings unless it is handed a document. That load used to land on the
+    loop, once per write (claunch-k655s).
+
+    The hook still needs a document, and only two sources give one: the cache
+    or the file. What this test pins is the file: the hook reads it on the loop
+    exactly once per write, and it never reads more than that. The module's
+    autouse fixture sets ``_DISK_TTL = 0.0`` so that every lookup reaches the
+    disk — here that makes "read once" mean "the hook did not read twice".
+
+    The stamp is asserted too. Counting reads alone cannot tell a working hook
+    from one that died on a bad argument and whose ``except Exception``
+    swallowed it — that is how the first attempt at this fix passed while the
+    hook did nothing (review of ca3f05cdf).
+    """
+    on_loop, _off_loop = settings_reads
+    disk: list = []
+    real_read_text = Path.read_text
+
+    def counting_read_text(self, *a, **kw):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            import traceback
+            disk.append(" <- ".join(
+                f"{f.filename.replace(chr(92), '/').split('/')[-1]}:{f.lineno} {f.name}"
+                for f in traceback.extract_stack()[:-1][-5:][::-1]))
+        return real_read_text(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    store.update(lambda doc: doc.update({
+        "rag": {"source": "custom", "base_url": "http://127.0.0.1:9/v1",
+                "api_key": "k", "embedding_model": "m"},
+    }))
+    board = tmp_path / "board"
+    (board / ".beads").mkdir(parents=True)
+
+    async def run():
+        service = rag.RagService(root_dir=tmp_path / "index")
+        try:
+            # Cold cache: a daemon that has just booted has not parsed the
+            # settings, so the hook fetches them — once.
+            monkeypatch.setattr(store, "_fresh", None)
+            service.on_board_write(board)
+            await asyncio.sleep(0)
+            cold = list(disk)
+            cold_stamp = service._stamps.get(str(board))
+
+            # And it stays at one per write: a second write does not loom the
+            # read into two (the ``ref_for_root`` load and the hook's own).
+            disk.clear()
+            service.on_board_write(board)
+            await asyncio.sleep(0)
+            warm = list(disk)
+            warm_stamp = service._stamps.get(str(board))
+        finally:
+            await service.shutdown()
+        return cold, cold_stamp, warm, warm_stamp
+
+    cold, cold_stamp, warm, warm_stamp = asyncio.run(run())
+
+    expected = rag.board_stamp(board, store.load())
+    assert len(cold) == 1, (
+        f"{len(cold)} loop-thread file read(s) for one write — exactly one is "
+        f"the document the stamp needs: {cold}")
+    assert cold_stamp == expected, (
+        f"the hook re-stamped nothing: {cold_stamp!r} != {expected!r}")
+    assert len(warm) == 1, (
+        f"{len(warm)} loop-thread file read(s) for the second write, expected "
+        f"one (the ref_for_root load the passed document prevents): {warm}")
+    assert warm_stamp == expected, (
+        f"the hook re-stamped nothing: {warm_stamp!r} != {expected!r}")
+
+
+def test_a_cold_cache_drops_the_request_and_catch_up_covers_it(settings_reads, tmp_path, monkeypatch):
+    """The decision claunch-k655s asked for, pinned in both halves.
+
+    The store's cache may be empty when a request handler calls ``enqueue`` on
+    the loop: no thread has parsed the file yet, or the parse on hand belongs
+    to another home. :meth:`RagService._loop_safe_configured` folds that
+    ``None`` into "not configured" and ``enqueue`` answers ``False`` — the
+    request is dropped rather than the file being read on the loop. The branch
+    keeps that fold on purpose; the alternative, an off-loop ``store.load()``,
+    puts the read back on the request path. This half is the one the review's
+    note left open.
+
+    Half two: what the dropped request was for is recovered by ``catch_up``,
+    which queues every known board once the block is visible — read off the
+    loop, so the cold cache no longer matters.
+    """
+    on_loop, _off_loop = settings_reads
+    store.update(lambda doc: doc.update({
+        "rag": {"source": "custom", "base_url": "http://127.0.0.1:9/v1",
+                "api_key": "k", "embedding_model": "m"},
+    }))
+    board = tmp_path / "board"
+    board.mkdir()
+
+    async def run():
+        service = rag.RagService(root_dir=tmp_path / "index")
+        try:
+            # Cold cache: nothing in this process has parsed the settings.
+            monkeypatch.setattr(store, "_fresh", None)
+            assert service._loop_safe_configured() is False
+            # The key is remembered even while the answer is "not configured",
+            # so the catch-up has something to cover.
+            assert service.enqueue("beads", board, source="test") is False
+            assert str(board) in service._watched
+
+            # Half two: the catch-up sees the block filled in and queues that
+            # board. Reset the counter first — the reads half one made are the
+            # fold this test is pinning, not the ones half two is about.
+            on_loop.clear()
+            queued = await service.catch_up()
+            assert queued >= 1
+            assert service._key("beads", board) in service._pending
+        finally:
+            await service.shutdown()
+
+    asyncio.run(run())
+
+    assert on_loop == [], f"{len(on_loop)} loop-thread store.load call(s) in catch-up"
