@@ -282,11 +282,12 @@ def test_ready_is_the_green_prefix_on_the_current_tip(store):
     store.reconcile(REPO, "/co", "master", BASE, rows(
         ("A", TIP_A, "requested"), ("B", TIP_B, "requested"), ("C", TIP_C, "requested")))
     _measure(store, "\n".join([line(1, "r1", "t1", 0), line(2, None, None, 3)]), 3)
-    assert [r["issue"] for r in store.ready(current_base=lambda co, t: BASE)] == ["A"]
+    assert [r["issue"] for r in store.ready(current_base=lambda co, t: BASE, alone=_alone)] == ["A"]
     assert store.ready(current_base=lambda co, t: BASE2) == []
-    # a row carries the base it was measured on and nothing else: that one
-    # value is what the leader's comparison 2 reads (claunch-5yike)
-    assert store.ready(current_base=lambda co, t: BASE)[0] == {
+    # a row carries the base it was measured on: that one value is what the
+    # leader's comparison 2 reads (claunch-5yike); skipped_prefix is the other
+    # field the leader reads (claunch-memfz)
+    assert store.ready(current_base=lambda co, t: BASE, alone=_alone)[0] == {
         "repo": REPO, "issue": "A", "tip": TIP_A, "train_ref": "r1", "tree": "t1",
         "base": BASE, "skipped_prefix": []}
 
@@ -294,6 +295,14 @@ def test_ready_is_the_green_prefix_on_the_current_tip(store):
 # --- a red or conflict row does not hold back the green behind it (claunch-memfz)
 
 TIP_D, TIP_E = "a4" * 20, "a5" * 20
+
+
+def _alone(*_args):
+    """``ready``'s "measured alone" probe, answered yes: these queues carry
+    synthetic tips that git cannot merge, and the probe itself is measured
+    against a real repository in ``test_ready_withholds_a_green_measured_on_a_
+    longer_prefix`` and ``test_a_green_measured_alone_is_offered_past_a_red_row``."""
+    return True
 
 
 def _member(store, issue):
@@ -339,7 +348,8 @@ def test_ready_steps_over_rows_with_a_verdict_and_stops_at_a_row_still_waiting(s
     assert states(store) == {"A": "red", "B": "red", "C": "green", "D": "queued",
                              "E": "green"}
     # D (queued, no verdict) is where the walk stops: C comes out, E does not.
-    assert [r["issue"] for r in store.ready(current_base=lambda co, t: BASE)] == ["C"]
+    assert [r["issue"] for r in store.ready(current_base=lambda co, t: BASE,
+                                            alone=_alone)] == ["C"]
 
 
 def test_ready_reaches_a_green_behind_two_red_rows_r19(store):
@@ -352,7 +362,7 @@ def test_ready_reaches_a_green_behind_two_red_rows_r19(store):
     _green(store, "C", TIP_C)
     assert states(store) == {"A": "red", "B": "red", "C": "green"}
     assert [c["remeasures"] for c in store.status(REPO)["candidates"]] == [1, 1, 0]
-    ready = store.ready(current_base=lambda co, t: BASE)
+    ready = store.ready(current_base=lambda co, t: BASE, alone=_alone)
     assert [r["issue"] for r in ready] == ["C"]
     assert ready[0]["tree"] == "tree-C" and ready[0]["train_ref"] == \
         f"refs/claunch/train/{BASE}/1"
@@ -375,7 +385,7 @@ def test_ready_offers_one_green_past_a_skipped_row_because_two_do_not_compose(st
     store.reconcile(REPO, "/co", "master", BASE, rows(
         ("A", TIP_A, "requested"), ("C", TIP_C, "requested"), ("D", TIP_D, "requested")))
     assert [c["issue"] for c in store.status(REPO)["candidates"]] == ["A", "C", "D"]
-    ready = store.ready(current_base=lambda co, t: BASE)
+    ready = store.ready(current_base=lambda co, t: BASE, alone=_alone)
     assert [r["issue"] for r in ready] == ["C"]
     assert ready[0]["skipped_prefix"] == [{"issue": "A", "state": "red"}]
     # the composition the second green would need, refused by git
@@ -401,7 +411,7 @@ def test_ready_continues_a_contiguous_run_of_greens_after_the_first(store):
     _red(store, "B", TIP_B)
     _green(store, "C", TIP_C)
     _green(store, "D", TIP_D)
-    ready = store.ready(current_base=lambda co, t: BASE)
+    ready = store.ready(current_base=lambda co, t: BASE, alone=_alone)
     # A and B are red, so C is behind skipped rows: only C is offered
     assert [r["issue"] for r in ready] == ["C"]
     assert ready[0]["skipped_prefix"] == [{"issue": "A", "state": "red"},
@@ -413,7 +423,7 @@ def test_ready_continues_a_contiguous_run_of_greens_after_the_first(store):
     for issue in ("C", "D"):
         store2.finish(store2.begin(REPO, BASE, [_member(store2, issue)])["id"], 0,
                       line(1, "r", f"tree-{issue}", 0))
-    out = store2.ready(current_base=lambda co, t: BASE)
+    out = store2.ready(current_base=lambda co, t: BASE, alone=_alone)
     assert [r["issue"] for r in out] == ["C", "D"]
     assert all(r["skipped_prefix"] == [] for r in out)
 
@@ -428,7 +438,7 @@ def test_ready_names_the_rows_it_stepped_over(store):
     store.finish(store.begin(REPO, BASE, [_member(store, "C")])["id"], 3,
                  line(1, None, None, 3))       # C conflicts: skippable too
     _green(store, "D", TIP_D)
-    ready = store.ready(current_base=lambda co, t: BASE)
+    ready = store.ready(current_base=lambda co, t: BASE, alone=_alone)
     assert [(r["issue"], r["skipped_prefix"]) for r in ready] == [
         ("D", [{"issue": "A", "state": "red"}, {"issue": "B", "state": "red"},
                {"issue": "C", "state": "conflict"}])]
@@ -442,6 +452,96 @@ def test_ready_answers_nothing_when_the_tip_cannot_be_read(store):
     store.finish(store.begin(REPO, BASE, [_member(store, "C")])["id"], 0,
                  line(1, "r1", "t1", 0))
     assert store.ready(current_base=lambda co, t: None) == []
+
+
+def test_alone_on_base_reads_the_tree_a_single_merge_leaves(repo):
+    """The probe ``ready`` uses: true exactly when the measured tree is
+    ``base`` merged with that tip alone. A green measured on a longer prefix
+    carries a cumulative tree, and that is the value this refuses -- the
+    reviewer's shape on claunch-memfz, where ``C``'s tree was ``base + A + C``
+    while ``ready`` called it the green past ``A``."""
+    def commit(branch, name):
+        git(repo, "checkout", "-q", "-b", branch, "master")
+        (repo / name).write_text(name)
+        git(repo, "add", name)
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", name)
+        return git(repo, "rev-parse", "HEAD")
+
+    base = git(repo, "rev-parse", "master")
+    alone = commit("alone", "alone.txt")
+    first = commit("first", "first.txt")
+    # C built on top of A: the tree a length-2 train leaves for it
+    second = commit("second", "second.txt")
+
+    tree_a = git(repo, "merge-tree", "--write-tree", base, alone).split()[0]
+    assert merge_train.alone_on_base(str(repo), base, alone, tree_a) is True
+    prefix = git(repo, "merge-tree", "--write-tree", base, first).split()[0]
+    merged = git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree",
+                 prefix, "-p", base, "-p", first, "-m", "train 1")
+    cumulative = git(repo, "merge-tree", "--write-tree", merged, second).split()[0]
+    # C's own tree alone is a different value: the measured one is cumulative
+    assert merge_train.alone_on_base(str(repo), base, second, cumulative) is False
+    # unreadable answers are not "measured alone"
+    assert merge_train.alone_on_base(str(repo), base, second, None) is False
+    assert merge_train.alone_on_base(str(repo), base, "f" * 40, tree_a) is False
+
+
+def test_ready_withholds_a_green_measured_on_a_longer_prefix(repo, tmp_path):
+    """The blocker the reviewer found on claunch-memfz: with
+    ``merge_train_length`` above one, a green's tree is the cumulative prefix.
+    A row of that prefix turning red leaves a green that is green but was not
+    measured alone, and offering it past the red row makes the leader's
+    compare 4 miss *after* master advanced. ``ready`` must not offer it."""
+    def commit(branch, name):
+        git(repo, "checkout", "-q", "-b", branch, "master")
+        (repo / name).write_text(name)
+        git(repo, "add", name)
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", name)
+        return git(repo, "rev-parse", "HEAD")
+
+    base = git(repo, "rev-parse", "master")
+    a = commit("a", "a.txt")
+    # C is its own candidate off master (not stacked on A): inside the [A, C]
+    # train its tree carries A's change too, which is the reviewer's shape
+    c = commit("c", "c.txt")
+    # the train that measured [A, C]: prefix 1 = A, prefix 2 = A + C
+    tree_a = git(repo, "merge-tree", "--write-tree", base, a).split()[0]
+    first = git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree",
+                tree_a, "-p", base, "-p", a, "-m", "train 1")
+    tree_ac = git(repo, "merge-tree", "--write-tree", first, c).split()[0]
+
+    store = merge_train.Store(tmp_path / "mt.sqlite3")
+    repo_path = str(repo)
+    store.reconcile(repo_path, repo_path, "master", base, rows(
+        ("A", a, "requested"), ("C", c, "requested")))
+    members = store.next_members(repo_path, base, 2)
+    assert [m["issue"] for m in members] == ["A", "C"]
+    train = store.begin(repo_path, base, members)
+    store.finish(train["id"], 0, "\n".join([
+        line(1, f"refs/claunch/train/{base}/1", tree_a, 0),
+        line(2, f"refs/claunch/train/{base}/2", tree_ac, 0)]))
+    assert {c["issue"]: c["state"] for c in store.status(repo_path)["candidates"]} == \
+        {"A": "green", "C": "green"}
+    # A is measured again on its own and turns red (its auto remeasure spent):
+    # C keeps the tree of the [A, C] prefix it was measured as
+    cand_a = next(c for c in store.status(repo_path)["candidates"] if c["issue"] == "A")
+    for _ in range(merge_train.AUTO_REMEASURE_LIMIT + 1):
+        store.finish(store.begin(repo_path, base, [dict(cand_a, issues=["A"])])["id"], 1,
+                     line(1, None, tree_a, 1))
+        cand_a = next(c for c in store.status(repo_path)["candidates"] if c["issue"] == "A")
+    assert {c["issue"]: (c["state"], c["tree"])
+            for c in store.status(repo_path)["candidates"]} == \
+        {"A": ("red", tree_a), "C": ("green", tree_ac)}
+    # measured with git: C's tree is not base + C, so it was not measured alone
+    assert merge_train.alone_on_base(repo_path, base, c, tree_ac) is False
+    # ... and ready refuses to offer it as "the green past A"
+    assert store.ready(current_base=lambda co, t: base) == []
+    # the guard is what withholds it: with the probe answered yes, ready would
+    # hand this row over as the green past A -- the blocker this test pins
+    assert [r["issue"] for r in store.ready(current_base=lambda co, t: base,
+                                            alone=lambda *a: True)] == ["C"]
+    # the probe is not a blanket refusal: A alone would be offered
+    assert merge_train.alone_on_base(repo_path, base, a, tree_a) is True
 
 
 def test_a_batch_that_omits_the_red_rows_has_the_measured_tree(repo):

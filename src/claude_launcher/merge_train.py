@@ -403,6 +403,35 @@ def rev(repo: str, spec: str) -> Optional[str]:
     return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
 
 
+def alone_on_base(repo: str, base: str, tip: str, tree: Optional[str]) -> bool:
+    """Whether ``tree`` is exactly ``base`` merged with ``tip`` -- the shape a
+    measurement of that candidate by itself leaves (claunch-memfz).
+
+    :meth:`Store.ready` steps over rows whose verdict is in, and that is only
+    safe for a green whose train was that candidate alone: the leader merges the
+    batch onto ``base`` and expects this tree back (integrate-train-compare 4).
+    A green measured on a longer prefix -- ``merge_train_length`` above the
+    default, or a train that carried a row later turned red -- has a cumulative
+    tree, and offering it as "the green past a skipped row" would land the batch
+    on a different tree *after* master advanced, which the leader does not undo.
+    Measured here rather than read from ``train_ref``: the ref is keyed by base
+    and prefix position only, so two separately measured trains overwrite each
+    other's refs and a ``/1`` ref does not prove the train had one member.
+
+    ``True`` means "measured alone"; anything unreadable (no such tip, a
+    conflict, no git) is ``False`` -- ready answers no row rather than a row the
+    leader cannot verify.
+    """
+    if not tree:
+        return False
+    try:
+        proc = _git(repo, "merge-tree", "--write-tree", base, tip)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    parts = (proc.stdout or "").split()
+    return proc.returncode == 0 and bool(parts) and parts[0] == tree
+
+
 def ensure_commit(repo: str, tip: str, branch: str = "", remote: str = "origin") -> bool:
     """Whether ``tip`` names a commit in the checkout's object store, fetching
     ``branch`` from ``remote`` when it does not (a PR row's tip may live on the
@@ -982,7 +1011,8 @@ class Store:
                 f"SELECT * FROM events {where} ORDER BY id DESC LIMIT ?", (*args, int(limit)))]
 
     def ready(self, repo: Optional[str] = None,
-              current_base: Optional[Callable[[str, str], Optional[str]]] = None
+              current_base: Optional[Callable[[str, str], Optional[str]]] = None,
+              alone: Optional[Callable[[str, str, str, Optional[str]], bool]] = None
               ) -> List[Dict[str, Any]]:
         """The green run of each repository's queue on the target's current tip,
         in queue order: greens on that base from the front, stepping over rows
@@ -1006,13 +1036,26 @@ class Store:
         for the next round, where the moved base makes them ``stale`` and they
         are measured again on it.
 
+        **That one green is offered only when its own train was that candidate
+        alone** (``alone_on_base``: ``base`` merged with its tip equals its
+        ``tree``). "Measured against ``base`` alone" is a property of the
+        measurement, not of the queue: with ``merge_train_length`` above one --
+        a setting the daemon reads -- a green's tree is the cumulative prefix,
+        and a row of that prefix turning red later leaves a green that is green
+        but was *not* measured alone (the reviewer's probe on this change: train
+        ``[A, C]``, ``A`` red, ``C``'s tree is ``base + A + C``). Offering it
+        past ``A`` would make the leader's compare 4 miss after master advanced.
+        Such a green is not offered -- the walk stops there, and the moved base
+        makes it ``stale`` for a measurement alone. This also keeps the leader's
+        "the batch starts at prefix row 1" rule satisfied: an offered row's
+        ``train_ref`` is the one a single-candidate train leaves.
+
         Each row also carries ``skipped_prefix``: the rows stepped over to reach
         it, ``{issue, state}`` each, in queue order (empty when nothing was
         stepped over) -- machine readable, so the leader can see that its batch
         omits rows the queue still holds rather than reading it as the whole
         queue.
 
-        ``current_base(checkout, target)`` reads the tip (git by default); a
         A green carried to the current tip (``valid_base``) is listed with the
         base it was really measured on, so the leader's comparison of ``p == 1``
         against the train's ``base`` stops on it until it has been measured on
@@ -1027,9 +1070,12 @@ class Store:
         are still listed and are the prefix the leader can merge now (s469's
         ruling, 2026-12-08).
 
-        ``current_base(checkout, target)`` reads the tip (git by default); a
+        ``current_base(checkout, target)`` reads the tip (git by default);
+        ``alone(checkout, base, tip, tree)`` answers whether a tree is that
+        candidate merged onto ``base`` by itself (``alone_on_base`` here). A
         repository whose tip cannot be read answers no rows."""
         current_base = current_base or rev
+        alone = alone or alone_on_base
         out = []
         status = self.status(repo)
         by_repo: Dict[str, List[Dict[str, Any]]] = {}
@@ -1049,6 +1095,11 @@ class Store:
                     skipped.append({"issue": c["issue"], "state": c["state"]})
                     continue
                 if c["state"] != "green" or base not in (c["base"], c["valid_base"]):
+                    break
+                if skipped and not alone(c["checkout"], base, c["tip"], c["tree"]):
+                    # Green, but measured on a prefix that carried a row this
+                    # walk steps over: its tree is not ``base`` + itself, so the
+                    # leader's compare 4 would miss after master advanced.
                     break
                 prefix.append(c)
             for c in prefix:
