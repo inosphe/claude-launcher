@@ -440,6 +440,12 @@ def _run_json(argv: List[str], cwd: Optional[str] = None) -> Tuple[Any, str]:
                            encoding="utf-8")
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, str(exc)
+    except UnicodeDecodeError as exc:
+        # POSIX: communicate() decodes on the calling thread, so the error
+        # surfaces here. Windows: a reader thread dies instead and p.stdout is
+        # None (handled below). Both fold to the same failed read
+        # (claunch-9n4lq).
+        return None, f"stdout을 utf-8로 디코드하지 못했다: {exc}"
     if p.stdout is None:
         # The reader thread died decoding the child's output; its exception is
         # gone with it, so the reason has to be assembled here. The child's own
