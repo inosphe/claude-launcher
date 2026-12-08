@@ -11054,10 +11054,14 @@ async def h_cflow2_input(request: web.Request) -> web.Response:
     if not name:
         return json_error(400, "'name' required in the JSON body")
     # A managed session's request names itself in X-Claunch-Actor
-    # (daemon_client sends agent:<$CLAUNCH_SESSION>); set_input refuses it an
-    # input only a person sets (claunch-yunqs). A declaration, not a proof:
-    # a request without the header is taken for the person (actors.py).
-    actor = actors.from_request(request)
+    # (daemon_client sends agent:<$CLAUNCH_SESSION>) or in X-Claunch-Session
+    # (an agent's direct-HTTP fallback), and set_input refuses it an input
+    # only a person sets (claunch-yunqs). actors.for_request reads both, the
+    # actor header winning when they disagree (claunch-lgpaw). The body is not
+    # passed: this route's body names no writer, and a 'session' field in it
+    # must not turn a person's request into an agent's. A declaration, not a
+    # proof: a request with neither header is taken for the person (actors.py).
+    actor = actors.for_request(request)
     agent = str(actor.get("name") or "") if actor.get("kind") == actors.AGENT else ""
     payload = await asyncio.to_thread(
         cflow2_runtime.set_input, name, body.get("value"),

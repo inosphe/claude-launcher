@@ -6815,7 +6815,8 @@ def set_input(name: str, value: Any, *, session: str = "", caller: str = CALLER_
     one it is checked as a plain string.
 
     ``agent`` is the managed session a ``user`` write declares it comes from
-    (the ``X-Claunch-Actor`` header of ``POST /api/cflow2/input``, the
+    (the ``X-Claunch-Actor`` or ``X-Claunch-Session`` header of
+    ``POST /api/cflow2/input``, read by ``actors.for_request``; the
     ``CLAUNCH_SESSION`` of the shell running ``claunch cflow2 input --user``).
     An input whose ``set_by`` names ``user`` alone is refused to it unless it
     is the driver's parent, the one session that may answer this run's person

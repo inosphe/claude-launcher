@@ -340,24 +340,43 @@ def test_api_refuses_a_person_only_input_to_a_managed_session(home, tmp_path):
     async def go(client, bearer):
         out = {}
 
-        async def post(name, value, actor=None):
+        async def post(name, value, actor=None, session=None, body_session=None):
             headers = dict(bearer)
             if actor:
                 headers["X-Claunch-Actor"] = actor
-            resp = await client.post("/api/cflow2/input", headers=headers,
-                                     json={"cwd": cwd, "scope": "t", "name": name,
-                                           "value": value})
+            if session:
+                headers["X-Claunch-Session"] = session
+            body = {"cwd": cwd, "scope": "t", "name": name, "value": value}
+            if body_session:
+                body["session"] = body_session
+            resp = await client.post("/api/cflow2/input", headers=headers, json=body)
             return resp.status, await resp.json()
 
         out["agent"] = await post("approve", True, "agent:other")
+        # An agent's direct-HTTP fallback names itself in X-Claunch-Session
+        # alone; it is the same declaration (actors.for_request, claunch-lgpaw).
+        out["session_only"] = await post("approve", True, session="other")
         out["both"] = await post("both", "y", "agent:other")
         out["parent"] = await post("approve", True, "agent:boss")
+        # Both headers and disagreeing: X-Claunch-Actor wins, as everywhere.
+        out["actor_wins"] = await post("approve", False, "agent:boss", session="other")
+        out["parent_by_session"] = await post("approve", True, session="boss")
+        # The body is not read for the writer: a person's request that carries
+        # a 'session' field stays the person's.
+        out["person_body"] = await post("approve", True, body_session="other")
         out["person"] = await post("approve", False)
         return out
 
     out = _http(go)
     assert out["agent"][0] == 400 and "set by a person only" in out["agent"][1]["error"]
+    assert out["session_only"][0] == 400
+    assert "set by a person only" in out["session_only"][1]["error"]
     assert out["both"][0] == 200
     assert out["parent"][0] == 200 and out["parent"][1]["inputs"]["approve"] is True
+    assert out["actor_wins"][0] == 200
+    assert out["actor_wins"][1]["inputs"]["approve"] is False
+    assert out["parent_by_session"][0] == 200
+    assert out["person_body"][0] == 200
+    assert out["person_body"][1]["inputs"]["approve"] is True
     assert out["person"][0] == 200
     assert _values(tmp_path) == {"approve": False, "both": "y"}

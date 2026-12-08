@@ -1672,10 +1672,13 @@ inputs:
   - `set_by: [user]`만 선언한 입력(`inputs.user_only`)은 관리 세션이 `user` 경로로
     바꾸지 못한다(claunch-yunqs). 판정 근거는 요청이 스스로 밝힌 세션이다:
     `POST /api/cflow2/input`은 헤더 `X-Claunch-Actor`의 `agent:<세션>`(관리 세션
-    셸의 `daemon_client`가 보낸다), CLI `--user`는 셸의 `CLAUNCH_SESSION`이다. 그
+    셸의 `daemon_client`가 보낸다) 또는 헤더 `X-Claunch-Session`의 세션(MCP를 잃은
+    에이전트의 직접 HTTP 호출이 보낸다)이고, 두 헤더가 함께 와서 다르면
+    `X-Claunch-Actor`를 따른다(`actors.for_request`, claunch-lgpaw). 바디는 판정에
+    쓰지 않는다. CLI `--user`는 셸의 `CLAUNCH_SESSION`이다. 그
     세션이 런 드라이버의 부모(`runtime.gate_authority`가 `parent`)면 허용한다.
     `set_by`에 `agent`도 있는 입력은 지금처럼 어느 호출자에게나 `user` 경로가
-    열려 있다. 이 검사는 선언을 읽을 뿐 증명하지 않는다: 헤더 없이 보낸 요청과
+    열려 있다. 이 검사는 선언을 읽을 뿐 증명하지 않는다: 두 헤더 없이 보낸 요청과
     `CLAUNCH_SESSION`을 지운 셸은 사람으로 판정된다(데몬 재기동 게이트와 같은
     한계, AGENTS.md).
   - 셋 모두 엔진 함수 `runtime.set_input` 하나를 부른다(`caller` agent/user, 관리
