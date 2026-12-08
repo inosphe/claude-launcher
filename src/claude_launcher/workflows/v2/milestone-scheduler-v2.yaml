@@ -38,6 +38,19 @@ description: >-
 #   보고된 전체 SHA 와 정확히 같을 때만 합친다(docs/remote-commit-protocol.md). 같은 클론의
 #   로컬 경로는 쓰지 않는다.
 # · 허용 파일 겹침 판정(claunch milestone outside)은 호스트를 넘어 같은 보드에서 한다.
+# 첫 실측과 push 게이트 (claunch-cai4o, 출처 th-b024c8 m-be2886bb, 사용자 th-cfea91)
+# · gds6 가 다른 호스트에 있으면 스케줄러의 로컬 경로를 --root(계약 v2)로 받지 않는다(HTTP 400
+#   「root 는 절대 경로다」). 그래서 첫 scan 은 통합 브랜치를 원격에 올린 뒤 --remote --sha
+#   (계약 v3)로 부른다. --root 는 gds6 가 같은 호스트일 때만이다.
+# · 통합 브랜치를 원격에 처음 올리는 것은 외부에 쓰는 일이라 사람이 고르는 게이트 push-gate 를
+#   둔다. 한 런에서 한 번 push 를 고르면 같은 통합 브랜치의 이후 push(병합 뒤 재실측, hosts
+#   배정 전 publish, build 전 publish)는 다시 묻지 않는다 — 승인은 에픽의
+#   `INTEGRATION PUSH APPROVED @ <remote>/<통합 브랜치> — run <런 id>` 코멘트로 남고, dispatch 는
+#   run 이 자기 런 id 와 같을 때만 그것을 승인으로 읽는다(다른 런의 코멘트는 승인이 아니다).
+# · 이 승인은 통합 브랜치(planner 의 integration_branch)에만 걸린다. land 의 local 모드에서
+#   base(master)를 원격에 올리는 것은 이 승인에 들지 않고 지금처럼 사람의 일이다.
+# · same_host 는 보수적으로 판정한다: planner.server 호스트가 loopback 일 때만이다. relay
+#   주소나 호스트 이름 비교로 추정하지 않는다(첫 사례는 D09 → relay → D06).
 default_role: worker
 # 사용자의 마일스톤 추가 요청(claunch-pirmt): dispatch 가 요청을 에픽에 열고 이 side 런을
 # 띄운다. side 런이라 이 런(dispatch·wake)은 그것을 기다리지 않는다(docs/cflow-v2.md 2.9).
@@ -91,12 +104,10 @@ nodes:
       · 있으면 출력의 planner 블록을 읽는다(server, repo, base_branch,
         integration_branch, workspace, milestone, candidate_test). 이 블록이 연결
         정보의 정본이다.
-      · gds6 서버 응답을 한 번 확인한다. gds6 호출은 `claunch milestone gds6 --spec
-        ${data.inputs.spec} <op>` 하나다(planner 계약 v2, claunch-n73rk — planner.command
-        는 쓰지 않는다). 아래 prepare 의 scan 한 번의 종료 코드가 그 확인이다. 2(연결
-        불가)면 thread 로 알리고 연결이 돌아올 때까지 기다린 뒤 보고한다 — 범위 실패로
-        세지 않는다. 보고의 command 칸에는 그 호출 형태(`claunch milestone gds6 --spec
-        ${data.inputs.spec}`)를 적는다.
+      · gds6 호출은 `claunch milestone gds6 --spec ${data.inputs.spec} <op>` 하나다(planner
+        계약 v2·v3, claunch-n73rk·claunch-u5ql1 — planner.command 는 쓰지 않는다). 서버
+        응답은 뒤의 첫 scan 한 번의 종료 코드로 확인한다. 보고의 command 칸에는 그 호출
+        형태(`claunch milestone gds6 --spec ${data.inputs.spec}`)를 적는다.
       인증 정보는 명세에 없다. 워커와 스케줄러는 자기 환경에서 얻는다.
     done_when: 에픽 id 와 planner 블록을 읽었다.
     verify: claunch milestone epic --spec "$CFLOW_IN_SPEC"
@@ -106,21 +117,99 @@ nodes:
     effects: [fs.read, mesh.send]
 
   prepare:
-    title: 통합 브랜치 작업 디렉터리 준비와 첫 실측
+    title: 통합 브랜치 작업 디렉터리 준비와 gds6 호스트 판정
     prompt: |
       작업 디렉터리는 「${data.inputs.worktree}」(비었으면 `$CLAUNCH_SCRATCH/integration`)다.
       `claunch milestone worktree --spec ${data.inputs.spec} --dir <그 경로> --json` 으로
       planner 의 repo 에서 통합 브랜치의 워크트리를 만든다(브랜치가 없으면
       base_branch 에서 시작한다). 이 디렉터리는 스케줄러가 소유한다: 병합 후보는
       integrate 가 이 디렉터리 옆의 임시 워크트리에서 만들고, 사람·워커는 여기에서
-      커밋하지 않는다.
-      gds6 실측(scan)은 이 경로를 넘겨 부른다: `claunch milestone gds6 --spec
-      ${data.inputs.spec} scan --root <그 경로> --branch <integration_branch>`.
-      2(연결 불가)면 thread 로 알리고 연결이 돌아올 때까지 기다린 뒤 다시 부른다. 결과(exit, 요지)를 에픽에 코멘트 하나로 남긴다.
-    done_when: 통합 브랜치 워크트리 경로와 HEAD 가 에픽 코멘트에 있고 첫 scan 이 끝났다.
+      커밋하지 않는다. 이 작업은 scan 을 부르지 않는다 — 첫 scan 은 다음 노드가 한다.
+      gds6 가 이 머신에 있는지 판정한다: planner.server 의 호스트가 loopback(localhost,
+      127.0.0.1, ::1)일 때만 same_host 가 true 다. relay 주소나 이 머신의 호스트 이름과의
+      비교로 같은 호스트라고 추정하지 않는다 — 첫 사례(D09 의 스케줄러가 relay 를 거쳐 D06 의
+      gds6 를 불렀다)가 그 자리에서 HTTP 400 을 받았다. 판정할 수 없으면 false 다(push-gate 로
+      간다) — v3 는 어느 호스트에서도 쓸 수 있지만 v2 는 gds6 가 이 경로를 볼 때만 쓸 수 있다.
+      통합 브랜치 워크트리 경로·HEAD(전체 SHA)·same_host 와 그 근거(server 호스트)를 에픽에
+      코멘트 하나로 남긴다.
+    done_when: 통합 브랜치 워크트리 경로·HEAD·same_host 판정이 에픽 코멘트에 있다.
     returns:
-      ok: {worktree: str, head: str}
+      ok: {worktree: str, head: str, same_host: bool}
     effects: [fs.write, board.write]
+
+  scan-local:
+    title: 첫 실측 — 같은 호스트(계약 v2)
+    prompt: |
+      gds6 가 이 머신에 있다(prepare 의 same_host). 통합 브랜치 워크트리 경로를 넘겨 부른다:
+      `claunch milestone gds6 --spec ${data.inputs.spec} scan --root <통합 디렉터리>
+      --branch <integration_branch>`. 2(연결 불가)면 thread 로 알리고 연결이 돌아올 때까지
+      기다린 뒤 다시 부른다. 1 이고 응답이 「root 는 절대 경로다」 같은 경로 거절이면
+      same_host 판정이 틀린 것이다 — 이 작업을 fail 로 보고하고 그 출력을 사용자에게
+      thread 로 알린다. 결과(exit, 요지)를 에픽에 코멘트 하나로 남긴다.
+    done_when: 첫 scan 이 끝났고 결과가 에픽 코멘트에 있다.
+    returns:
+      ok: {exit: int}
+      fail: {reason: str}
+    effects: [fs.read, board.write, mesh.send]
+
+  scan-push:
+    title: 첫 실측 — 통합 브랜치 push 뒤 계약 v3
+    prompt: |
+      사람이 push-gate 에서 push 를 골랐다. 통합 브랜치를 원격에 올린다:
+      `claunch milestone publish --spec ${data.inputs.spec} --workdir <통합 디렉터리>
+      --branch <integration_branch> --integration --json`(원격은 planner 의 remote, 없으면
+      origin. fast-forward 만, master 에는 올리지 않는다). 출력의 OK 줄이 없으면 scan 을
+      부르지 않고 이 작업을 fail 로 보고하며 그 출력을 사용자에게 thread 로 알린다.
+      올렸으면 에픽에 `INTEGRATION PUSH APPROVED @ <remote>/<integration_branch> — run
+      <이 런 id>` 코멘트를 남긴다(런 id 는 flow_status 의 run). 이 승인은 이 런 동안 같은
+      원격의 같은 통합 브랜치의 이후 push 에만 그대로 쓰인다(dispatch 의 병합 뒤 재실측,
+      hosts 배정 전 publish, build 전 publish). base 브랜치(master)의 push — land 의 local
+      모드에서 남는 push pending — 는 이 승인에 들지 않고 지금처럼 사람의 일이다.
+      그다음 publish 출력의 remote 와 sha(40자 소문자)로 부른다: `claunch milestone gds6
+      --spec ${data.inputs.spec} scan --remote <remote> --sha <sha> --branch
+      <integration_branch>`. 2(연결 불가, 503 포함)면 thread 로 알리고 연결이 돌아올 때까지
+      기다린 뒤 다시 부른다. 결과(exit, 요지)를 에픽에 코멘트 하나로 남긴다.
+    done_when: 원격 통합 브랜치 끝이 HEAD 와 같고, INTEGRATION PUSH APPROVED 코멘트와 첫 scan
+      결과 코멘트가 에픽에 있다.
+    returns:
+      ok: {remote: str, sha: str, exit: int}
+      fail: {reason: str}
+    effects: [git.push, board.write, mesh.send]
+
+  scan-base:
+    title: 첫 실측 — push 없이 base 브랜치로
+    prompt: |
+      사람이 push-gate 에서 base-only 를 골랐다. 통합 브랜치를 올리지 않는다. 원격 base
+      브랜치(planner 의 base_branch)의 끝으로 첫 scan 만 부른다: `git -C <통합 디렉터리>
+      fetch <remote> <base_branch>` 뒤 `git -C <통합 디렉터리> rev-parse <remote>/<base_branch>`
+      의 전체 SHA 로 `claunch milestone gds6 --spec ${data.inputs.spec} scan --remote <remote>
+      --sha <그 SHA> --branch <base_branch>`(remote 는 planner 의 remote, 없으면 origin).
+      통합 브랜치에 base 밖의 커밋이 있으면(`git rev-list --count <remote>/<base_branch>..HEAD`
+      가 0 이 아니면) 그 scan 은 통합 브랜치를 잰 것이 아니다 — 그 수를 결과 코멘트에 적는다.
+      2(연결 불가)면 thread 로 알리고 연결이 돌아올 때까지 기다린 뒤 다시 부른다. 결과(exit,
+      요지)를 에픽에 코멘트 하나로 남긴다. 이 런에는 push 승인이 없다 — dispatch 는 병합 뒤
+      재실측을 하지 않는다.
+    done_when: base 브랜치 끝의 첫 scan 이 끝났고 결과가 에픽 코멘트에 있다.
+    returns:
+      ok: {sha: str, exit: int}
+    effects: [fs.read, board.write, mesh.send]
+
+  scan-wait:
+    title: 첫 실측 대기 — 사람이 gds6 쪽을 고친다
+    # 사람의 알림을 기다리는 수신 대기 작업이다(claunch-trh9f.5) — 데몬은 이 작업 때문에
+    # 재 nudge·session reminder 를 보내지 않는다.
+    standby: true
+    prompt: |
+      사람이 push-gate 에서 wait 를 골랐다 — gds6 쪽 설정을 사람이 고친다. 통합 브랜치를
+      올리지 않는다. 사람이 이 터미널이나 thread 로 「됐다」고 알리기 전에는 턴을 끝내고
+      기다린다. 알림이 오면 `claunch milestone gds6 --spec ${data.inputs.spec} scan --root
+      <통합 디렉터리> --branch <integration_branch>` 을 한 번 부른다. exit 0 이면 결과를
+      에픽에 코멘트로 남기고 scanned true 로 보고한다. 아니면 출력을 사용자에게 thread 로
+      알리고 scanned false 로 보고한다 — push-gate 가 다시 열린다.
+    done_when: 사람의 알림 뒤 scan 을 한 번 불렀고 그 결과를 보고했다.
+    returns:
+      ok: {scanned: bool, exit: int}
+    effects: [fs.read, board.write, mesh.send]
 
   dispatch:
     title: 범위 배정·병합 한 바퀴
@@ -153,9 +242,22 @@ nodes:
            줄)다 — 통합 끝이나 워커의 작업 출발점으로 바꿔 넣지 않는다. 워커가
            비워 보냈으면 integrate 를 부르지 않고 사용자에게 묻는다(아래 hold).
            - merged: 통합 브랜치가 옮겨졌고 범위가 닫혔다(SHA 3개 코멘트는 명령이
-             남긴다). 통합 브랜치를 다시 실측하고(scan, 이 디렉터리), 그 워커에게
-             「merged <병합 SHA>」를 보내 다음 배정을 기다리게 한다. hosts 가 비어 있지
-             않으면 같은 publish --integration 으로 새 통합 HEAD 를 올린다.
+             남긴다). 통합 브랜치를 다시 실측하고, 그 워커에게 「merged <병합 SHA>」를
+             보내 다음 배정을 기다리게 한다. 재실측은 첫 scan 과 같은 계약으로 한다
+             (prepare 의 same_host: ${result.prepare.value.same_host}):
+             same_host 면 `scan --root <통합 디렉터리> --branch <integration_branch>`.
+             아니면 에픽에 `INTEGRATION PUSH APPROVED @ <remote>/<integration_branch> — run
+             <런 id>` 코멘트가 있고 그 run 이 이 런의 id(flow_status 의 run)와 같을 때만
+             `claunch milestone publish --spec ${data.inputs.spec} --workdir <통합 디렉터리>
+             --branch <integration_branch> --integration --json` 으로 새 HEAD 를 올리고 그
+             출력의 remote·sha 로 `scan --remote <remote> --sha <sha> --branch
+             <integration_branch>` 를 부른다 — 이 push 는 다시 묻지 않는다(한 런에 한 번
+             승인, claunch-cai4o). 다른 런이 남긴 코멘트는 승인이 아니다. 이 런의 코멘트가
+             없으면(같은 호스트가 아니고 push-gate 에서 base-only·wait 를 골랐다)
+             재실측하지 않고 보고의 summary 에
+             「scan skipped: integration push not approved」를 적는다 — 이 자리에서 즉석 질문으로 push 를 묻지 않는다.
+             hosts 가 비어 있지 않으면 같은 publish --integration 으로 새 통합 HEAD 를 올린다
+             (재실측에서 이미 올렸으면 다시 올리지 않는다).
            - failed: ref·범위 상태는 그대로다. 워커에게 실패 요지와 코멘트 위치를
              보낸다. deferred 가 true 면 범위가 미뤄졌다 — 사용자에게 thread 로 알린다.
            - held: 기능 미완(partial)이거나 재조정 요청·결정 대기·hold 이거나, 워커
@@ -396,6 +498,49 @@ nodes:
 body:
   - locate
   - prepare
+  # 첫 실측(claunch-cai4o): 같은 호스트면 v2 --root, 아니면 사람이 push 를 고르는 게이트.
+  - cond:
+      - if: "$result.prepare.value.same_host == true"
+        then: scan-local
+      - else:
+          id: first-scan
+          loop:
+            while: "true"
+            max: 50
+            do:
+              - id: push-gate
+                choose:
+                  # 통합 브랜치를 원격에 처음 올리는 것은 외부 쓰기다 — 사람만 고른다.
+                  chooser: user
+                  prompt: >-
+                    gds6 가 다른 호스트에 있어 통합 브랜치의 로컬 경로(--root, 계약 v2)로는
+                    scan 할 수 없다. 통합 브랜치를 원격에 올리고 --remote --sha(계약 v3)로
+                    scan 할지 고른다. 이 승인은 통합 브랜치(planner 의 integration_branch)에만
+                    걸리고, push 를 고르면 이 런 동안 같은 통합 브랜치의 이후 push(병합 뒤
+                    재실측, hosts publish, build)는 다시 묻지 않는다. base 브랜치(master)의
+                    push 는 이 승인에 들지 않는다 — land 의 local 모드에서 그것은 계속 사람의 일이다.
+                  options:
+                    push:
+                      description: >-
+                        (권장) 스케줄러가 통합 브랜치(milestone/<이름>)만 planner 의 remote(없으면
+                        origin)에 publish --integration 으로 올리고 --remote --sha 로 scan 한다.
+                        master 는 올리지 않는다. 사람: 고르기만 한다
+                      then: [scan-push, {break: first-scan}]
+                    base-only:
+                      description: >-
+                        스케줄러가 push 없이 원격 base 브랜치 끝으로 첫 scan 만 한다. 병합 뒤
+                        재실측은 하지 않는다. 사람: 고르기만 한다
+                      then: [scan-base, {break: first-scan}]
+                    wait:
+                      description: >-
+                        사람이 gds6 쪽 설정을 고친다. 스케줄러는 알림을 기다렸다가 --root 로
+                        한 번 다시 scan 하고, 실패하면 이 선택이 다시 열린다
+                      then:
+                        - scan-wait
+                        - cond:
+                            - if: "$result['scan-wait'].value.scanned == true"
+                              then: {break: first-scan}
+                            - else: []
   - id: schedule
     loop:
       while: "true"
