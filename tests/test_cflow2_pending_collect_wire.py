@@ -23,6 +23,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import pathlib
+import sys
 import textwrap
 
 import pytest
@@ -131,6 +134,18 @@ def _judge_chart(tmp_path, verdict: str):
     # Forward slashes: the path goes inside a double-quoted YAML scalar, where
     # a Windows backslash (``C:\t\...``) is read as an escape and refused.
     path = payload.as_posix().replace("'", "")
+    # The reader: ``cat`` on POSIX. On Windows ``cat`` is Git's usr/bin
+    # binary, on the PATH of a Git Bash shell but not on the daemon's that runs
+    # the sweep, where ``run`` failed with ``cannot execute 'cat'`` and the run
+    # ended failed (claunch-tbsay.1.1.4.2.1.1.2); this interpreter reads the
+    # file there instead.
+    reader = "'cat'"
+    if os.name == "nt":
+        script = tmp_path / "cat.py"
+        script.write_text("import sys\nsys.stdout.write(open(sys.argv[1], encoding='utf-8').read())\n",
+                          encoding="utf-8")
+        exe = pathlib.Path(sys.executable).as_posix().replace("'", "")
+        reader = "'%s'\", \"'%s'" % (exe, script.as_posix().replace("'", ""))
     body = """
     nodes:
       seed:
@@ -148,7 +163,7 @@ def _judge_chart(tmp_path, verdict: str):
         effects: [process.run, state.write]
         do:
           - run:
-              cmd: ["'cat'", "'__PATH__'"]
+              cmd: ["__READER__", "'__PATH__'"]
               into: pending_verdict
               parse: json
               allow_exit: [0]
@@ -161,7 +176,8 @@ def _judge_chart(tmp_path, verdict: str):
             at: enter
     body: {seq: [seed, judge]}
     """
-    text = body.replace("__PATH__", path).replace("__GUARD__", _guard())
+    text = (body.replace("__READER__", reader).replace("__PATH__", path)
+            .replace("__GUARD__", _guard()))
     return _chart(text, "")
 
 
