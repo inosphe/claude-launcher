@@ -238,3 +238,46 @@ def test_config_defaults_keep_row_insertion_off():
     settings = clk.config({})
     assert settings == {"enabled": True, "enqueue": False, "base": "master",
                         "interval": clk.TICK}
+
+
+def test_the_clock_audit_names_the_landing_remote_from_a_linked_worktree(
+        tmp_path, monkeypatch):
+    # claunch-rw7hy: the clock passes the leader's checkout to the real audit,
+    # and every gh call it makes carries -R read from that checkout's
+    # claunch.pr.remote -- also when the checkout is a linked worktree, whose
+    # git config is the main repository's.
+    import subprocess
+
+    from claude_launcher import landing_audit
+
+    main = tmp_path / "main"
+
+    def git(*args, cwd=main):
+        subprocess.run(["git", "-C", str(cwd), *args], check=True,
+                       capture_output=True, text=True)
+
+    subprocess.run(["git", "init", "-q", str(main)], check=True)
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+        "--allow-empty", "-m", "root")
+    git("remote", "add", "origin", "https://github.com/inosphe/claude-launcher.git")
+    git("remote", "add", "github.ncsoft.com",
+        "https://github.ncsoft.com/RnIAgentDev/claunch.git")
+    git("config", "claunch.pr.remote", "github.ncsoft.com")
+    linked = tmp_path / "linked"
+    git("worktree", "add", "-q", "--detach", str(linked))
+
+    seen = []
+
+    def run(argv, cwd, runner, timeout):
+        seen.append(argv)
+        return SimpleNamespace(returncode=0, stdout="[]", stderr=""), None
+
+    monkeypatch.setattr(landing_audit, "_run", run)
+    queues = {str(main / ".git"): {"checkout": str(linked), "runs": []}}
+    clock = clk.Clock(None, cfg={"landing_audit_clock": True}, queues=lambda: queues,
+                      apply=lambda *a, **k: None)
+    record = clock.pass_once()
+    assert record["repos"][str(main / ".git")]["status"] == "clean"
+    assert seen and all(
+        argv[argv.index("-R") + 1] == "github.ncsoft.com/RnIAgentDev/claunch"
+        for argv in seen)
