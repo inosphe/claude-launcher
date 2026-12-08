@@ -36,7 +36,8 @@ import 한 마일스톤 명세 하나를 진행하는 스케줄러 1 + 워커 n(
 - Fleet 에서 정하는 값은 에픽, 워커 수(`workers`), 프로필 세 가지다. 에픽은 선언된 입력
   `epic` 으로 받는다 — 고른 workspace 보드의 열린 마일스톤 에픽이 후보다. 값은 명세 이름이고
   에픽 id(예: `sz-371`)를 주면 그 후보의 이름으로 바뀐다(7절).
-- 병합 후보 시험 명령(`candidate_test`), planner 연결(`command`·`server`·`repo`), 시작
+- 병합 후보 시험 명령(`candidate_test`), planner 연결(`command`·`server`), 저장소(`repo` 행: 고른
+  workspace 의 등록 경로이며 명세 값이 아니다, claunch-2qae0), 시작
   브랜치(`base_branch`)와 통합 브랜치(`integration_branch`), master 반영 모드(`landing`)와
   엔진 빌드 명령(`build_command`)은 에픽의 planner 블록에서 읽어
   **표시만 한다.** 실행 폼에 이 값을 고치는 칸이 없다. 에픽을 고르면 그 아래 「에픽에서 읽은
@@ -165,7 +166,8 @@ inputs:
 preflight:
   - id: <slug>
     label: <표시 문장>
-    check: epic | which | http | path
+    check: epic | which | http | path | candidate-test
+    severity: error | warning    # 선택. 기본 error. warning 은 실패해도 시작을 막지 않는다
     input: <입력 이름>           # epic 만. 명세 이름을 가진 입력
     value: "<값>"                # which·http·path. {inputs.X}, {planner.K} 치환
     cwd: "<디렉터리>"            # which 만. 상대 경로 명령의 기준
@@ -179,7 +181,7 @@ preflight:
   `spec:<이름>:milestone` 인 것이다. 각 후보는 에픽 본문의 planner 블록을 읽어
   `{from: planner, key}` 기본값을 싣고(`defaults`), 화면은 후보를 고를 때 빈 칸과 이전 후보가
   채운 칸만 그 값으로 채운다. 사람이 입력한 값은 덮지 않는다.
-- 점검 종류는 네 가지이고 모두 데몬이 직접 잰다. 프리셋에 쓴 셸 명령을 실행하는 점검은 없다 —
+- 점검 종류는 다섯 가지이고 모두 데몬이 직접 잰다. 프리셋에 쓴 셸 명령을 실행하는 점검은 없다 —
   프리셋 파일은 누구나 쓸 수 있고, 데몬은 그 명령을 사람의 권한으로 실행하게 되기 때문이다.
 
 | check | 통과 조건 |
@@ -188,18 +190,24 @@ preflight:
 | `which` | `value` 의 첫 낱말이 실행 파일이다. 경로 구분자가 있으면 `cwd`(없으면 보드 디렉터리) 기준의 실행 가능한 파일, 없으면 `PATH` 에서 찾는다 |
 | `http` | `value` URL 이 3초 안에 HTTP 응답을 준다. 401·404 도 응답으로 친다 |
 | `path` | `value` 경로가 있다 |
+| `candidate-test` | 마일스톤의 병합 후보 시험 명령이 있다(아래) |
 
 - 치환할 값이 비면(에픽이 없어 planner 가 없음 등) 그 점검은 무엇이 비었는지와 함께 실패한다.
   빈 값으로 통과하는 점검은 없다. 에픽은 찾았는데 planner 블록에 그 키가 없으면 실패 문장에
   점검의 `help` 를 붙인다. `milestone` 의 시험 명령 점검(`candidate-test`)은 에픽의 `candidate_test` 도 저장소
   `.claunch/pool.yaml` 의 `test` 블록도 없을 때만 실패하고, 실패 문장이 `pool.yaml` 을 먼저,
   이어서 에픽 명령(`claunch milestone planner --spec <명세> --set candidate_test='<명령>'`)을 적는다.
+  저장소는 고른 workspace 의 등록 경로(보드 디렉터리)다. 에픽에 기록된 `planner.repo` 는 읽지 않는다
+  (claunch-2qae0). 내장 `milestone` 프리셋은 이 점검을 `severity: warning` 으로 선언한다: 실패하면
+  화면이 그 행을 경고(`!`)로 그리고 「경고 n건 — 시작할 수 있다」를 보이며, 시작은 막지 않는다. 시험
+  명령은 첫 병합 후보에서야 필요하기 때문이다.
 - `as` 를 준 입력은 실행 본문에서 그 이름으로 와도 받는다(`fleet.normalize_inputs`). 값은 입력
   이름으로 옮겨 검사하고, 루트 런에는 `as` 이름으로 넘긴다(`fleet.run_input`).
 - `milestone-epics` 후보는 planner 블록의 표시용 값 `summary`(`[{key, label, value}]`,
   `fleet_preflight.summary_of`)를 싣는다. 화면은 이 값을 고른 후보 아래에 읽기 전용으로 보인다.
-- `POST /api/fleet/launch` 는 같은 점검을 다시 돌리고, 하나라도 실패하면 아무것도 만들지 않고
-  400 `{preflight_error: true, preflight: [...]}` 로 답한다.
+- `POST /api/fleet/launch` 는 같은 점검을 다시 돌리고, `warning` 이 아닌 점검이 하나라도 실패하면
+  아무것도 만들지 않고 400 `{preflight_error: true, preflight: [...]}` 로 답한다
+  (`fleet_preflight.blocking`). 응답의 `ok` 는 「막는 행이 없다」이고, 각 행은 `severity` 를 싣는다.
 
 ## 4b. 실행 기록
 

@@ -687,17 +687,22 @@ globalThis.FleetPage = (() => {
     box.setAttribute("aria-label", "사전 점검");
     const head = node("div", "fl-pf-head");
     head.appendChild(node("strong", null, "사전 점검"));
-    const bad = pf ? (pf.checks || []).filter(c => !c.ok).length : 0;
+    // A failed warning row (claunch-2qae0) is shown and does not stop the launch.
+    const warnOf = c => !c.ok && c.severity === "warning";
+    const bad = pf ? (pf.checks || []).filter(c => !c.ok && !warnOf(c)).length : 0;
+    const warned = pf ? (pf.checks || []).filter(warnOf).length : 0;
     head.appendChild(node("span", "fl-muted", !pf ? "점검 중…"
-      : pf.ok ? "모두 통과" : `${bad ? bad + "건 " : ""}실패 — 고치기 전에는 시작할 수 없다`));
+      : !pf.ok ? `${bad ? bad + "건 " : ""}실패 — 고치기 전에는 시작할 수 없다`
+      : warned ? `경고 ${warned}건 — 시작할 수 있다` : "모두 통과"));
     box.appendChild(head);
     if (pf?.error) box.appendChild(node("div", "wt-error", pf.error));
     const ul = node("ul", "fl-pf-list");
     for (const c of pf ? pf.checks || [] : checksOf()) {
-      const li = node("li", `fl-pf-row ${!pf ? "" : c.ok ? "fl-pf-ok" : "fl-pf-bad"}`);
+      const li = node("li", `fl-pf-row ${!pf ? "" : c.ok ? "fl-pf-ok" : warnOf(c) ? "fl-pf-warn" : "fl-pf-bad"}`);
       li.setAttribute("aria-label", `점검 ${c.label}`);
       li.dataset.ok = !pf ? "" : String(!!c.ok);
-      li.appendChild(node("span", "fl-pf-mark", !pf ? "…" : c.ok ? "✓" : "✗"));
+      if (pf && warnOf(c)) li.dataset.severity = "warning";
+      li.appendChild(node("span", "fl-pf-mark", !pf ? "…" : c.ok ? "✓" : warnOf(c) ? "!" : "✗"));
       li.appendChild(node("span", "fl-pf-label", c.label));
       if (c.detail) li.appendChild(node("span", "fl-pf-detail", c.detail));
       ul.appendChild(li);

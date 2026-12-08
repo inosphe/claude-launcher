@@ -89,7 +89,8 @@ PLANNER_SHOWN = (
     ("candidate_test", "병합 후보 시험 명령"),
     ("workspace", "계획 도구 워크스페이스"),
     ("server", "계획 도구 서버"),
-    ("repo", "저장소"),
+    # claunch-2qae0: the workspace's registered directory, not a spec value.
+    ("repo", "저장소 (workspace 경로)"),
     ("base_branch", "시작 브랜치"),
     ("integration_branch", "통합 브랜치"),
     # claunch-mrfkg: how the integration branch reaches master, and the
@@ -111,10 +112,16 @@ PLANNER_SHOWN = (
 #: ``candidate-test`` (claunch-nb3vu): the milestone has a candidate test --
 #: the epic's ``planner.candidate_test`` (then ``which`` on it) or, when that
 #: is empty, a ``test`` block in the repository's ``.claunch/pool.yaml`` at the
-#: integration/base branch of ``planner.repo`` that names a command or a
-#: default for some platform (the platform is chosen where integrate runs).
+#: integration/base branch of the chosen workspace's repository (its
+#: registered directory, claunch-2qae0) that names a command or a default for
+#: some platform (the platform is chosen where integrate runs).
 CHECKS = ("epic", "which", "http", "path", "candidate-test")
-_CHECK_KEYS = {"id", "label", "check", "input", "value", "cwd", "help"}
+#: What a failed check does to the launch (claunch-2qae0). ``error`` (the
+#: default): the launch cannot start. ``warning``: the row is shown failed and
+#: the launch starts anyway -- for a value the run can do without at start
+#: (the milestone's candidate test is first needed at the first merge).
+SEVERITIES = ("error", "warning")
+_CHECK_KEYS = {"id", "label", "check", "input", "value", "cwd", "help", "severity"}
 #: ``status`` blocks and ``actions`` (claunch-n5fvj draws them). Like the
 #: preflight checks they are kinds the daemon carries out itself, not shell
 #: commands (85vet d1). A status ``run`` is one of :data:`STATUS_KINDS`:
@@ -216,13 +223,10 @@ preflight:
     label: planner.server 가 응답한다
     check: http
     value: "{planner.server}"
-  - id: planner-repo
-    label: planner.repo 가 있다
-    check: path
-    value: "{planner.repo}"
   - id: candidate-test
     label: 병합 후보 시험 명령이 있다 (저장소 .claunch/pool.yaml 의 test, 또는 에픽의 candidate_test)
     check: candidate-test
+    severity: warning
 status:
   - id: scopes
     label: 범위 현황
@@ -556,6 +560,8 @@ def _declaration_errors(doc: dict) -> List[str]:
         for key in ("label", "help"):
             if c.get(key) is not None and not isinstance(c[key], str):
                 errs.append(f"{where}.{key}: must be a string")
+        if c.get("severity") is not None and c["severity"] not in SEVERITIES:
+            errs.append(f"{where}.severity: one of {', '.join(SEVERITIES)}")
 
     for block in ("status", "actions"):
         rows = doc.get(block)

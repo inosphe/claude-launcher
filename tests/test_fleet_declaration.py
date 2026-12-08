@@ -90,8 +90,11 @@ def test_the_builtin_presets_carry_a_valid_declaration():
     assert fleet.validate(DEFAULT) == []
     assert [i["name"] for i in fleet.declared_inputs(MILESTONE)] == ["epic"]
     assert fleet.run_input(fleet.declared_inputs(MILESTONE)[0]) == "spec"
+    # claunch-2qae0: no planner.repo row (the repository is the workspace's
+    # directory), and the candidate test is a warning that does not block.
     assert [c["id"] for c in MILESTONE["preflight"]] == [
-        "epic", "planner-server", "planner-repo", "candidate-test"]
+        "epic", "planner-server", "candidate-test"]
+    assert {c["id"]: c.get("severity") for c in MILESTONE["preflight"]}["candidate-test"] == "warning"
     assert "task_input" not in MILESTONE["root"]
 
 
@@ -236,16 +239,17 @@ def test_every_check_passes_on_a_ready_milestone(tmp_path):
     board = Board([_epic("sz-M1", _planner(tmp_path))])
     rows = fleet_preflight.preflight(MILESTONE, _launch(), board, http=_ok_http)
     assert [(r["id"], r["ok"]) for r in rows] == [
-        ("epic", True), ("planner-server", True),
-        ("planner-repo", True), ("candidate-test", True)], rows
+        ("epic", True), ("planner-server", True), ("candidate-test", True)], rows
 
 
 def test_a_missing_epic_fails_the_epic_check_and_what_needs_its_planner(tmp_path):
     rows = {r["id"]: r for r in fleet_preflight.preflight(
         MILESTONE, _launch(spec="nope"), Board([]), http=_ok_http)}
     assert rows["epic"]["ok"] is False and "no milestone epic" in rows["epic"]["detail"]
-    for cid in ("planner-server", "planner-repo", "candidate-test"):
-        assert rows[cid]["ok"] is False and "no value for planner." in rows[cid]["detail"]
+    assert rows["planner-server"]["ok"] is False
+    assert "no value for planner." in rows["planner-server"]["detail"]
+    assert rows["candidate-test"]["ok"] is False
+    assert "no milestone epic" in rows["candidate-test"]["detail"]
 
 
 def _repo_with(tmp_path, pool=None, branch="m1", name="repo"):
@@ -324,21 +328,51 @@ def test_an_epic_without_a_planner_command_launches(tmp_path):
         rows = fleet_preflight.preflight(MILESTONE, _launch(), Board([_epic("sz-M1", planner)]),
                                          http=_ok_http)
         assert [(r["id"], r["ok"]) for r in rows] == [
-            ("epic", True), ("planner-server", True), ("planner-repo", True),
-            ("candidate-test", True)], rows
+            ("epic", True), ("planner-server", True), ("candidate-test", True)], rows
 
 
-def test_the_server_repo_and_test_checks_each_fail_on_their_own(tmp_path):
-    board = Board([_epic("sz-M1", _planner(tmp_path, repo=str(tmp_path / "gone"),
-                                           candidate_test="./gradlew test"))])
+def test_the_server_and_test_checks_each_fail_on_their_own(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    board = Board([_epic("sz-M1", _planner(tmp_path, candidate_test="./gradlew test"))])
     rows = {r["id"]: r for r in fleet_preflight.preflight(
-        MILESTONE, _launch(), board, http=lambda u: (False, f"{u}: refused"))}
+        MILESTONE, _launch(), board, http=lambda u: (False, f"{u}: refused"), base_dir=str(ws))}
     assert rows["planner-server"] == {**rows["planner-server"], "ok": False,
                                       "detail": "http://planner.test: refused"}
-    assert rows["planner-repo"]["ok"] is False and "does not exist" in rows["planner-repo"]["detail"]
-    # ./gradlew is looked for in the planner's repo, the worker's checkout.
+    # ./gradlew is looked for in the workspace's directory, not the planner's repo.
     assert rows["candidate-test"]["ok"] is False
-    assert str(tmp_path / "gone" / "gradlew") in rows["candidate-test"]["detail"]
+    assert str(ws / "gradlew") in rows["candidate-test"]["detail"]
+    # The server row blocks the launch; the candidate-test row is a warning.
+    assert [r["id"] for r in fleet_preflight.blocking(list(rows.values()))] == ["planner-server"]
+
+
+def test_the_repository_is_the_workspace_and_a_recorded_repo_is_not_read(tmp_path):
+    """claunch-2qae0: an epic imported with ``repo:`` naming a path on another
+    machine (/home/... on D06) launches here: no row checks that path, and the
+    candidate test reads .claunch/pool.yaml from the chosen workspace."""
+    ws = _repo_with(tmp_path, "test:\n  steps:\n    - windows: Tests\\run.bat ci\n",
+                    name="ws")
+    planner = _planner(tmp_path, repo="/home/someone/works/elsewhere", candidate_test="")
+    rows = fleet_preflight.preflight(MILESTONE, _launch(), Board([_epic("sz-M1", planner)]),
+                                     http=_ok_http, base_dir=str(ws))
+    assert [(r["id"], r["ok"]) for r in rows] == [
+        ("epic", True), ("planner-server", True), ("candidate-test", True)], rows
+    assert "/home/someone" not in " ".join(r["detail"] for r in rows)
+
+
+def test_a_failed_warning_row_does_not_block(tmp_path):
+    ws = _repo_with(tmp_path, name="ws")  # no pool.yaml
+    planner = _planner(tmp_path, candidate_test="")
+    rows = fleet_preflight.preflight(MILESTONE, _launch(), Board([_epic("sz-M1", planner)]),
+                                     http=_ok_http, base_dir=str(ws))
+    row = {r["id"]: r for r in rows}["candidate-test"]
+    assert (row["ok"], row["severity"]) == (False, "warning")
+    assert fleet_preflight.blocking(rows) == []
+
+
+def test_a_severity_is_error_or_warning():
+    doc = {**MILESTONE, "preflight": [{"id": "a", "check": "candidate-test", "severity": "fatal"}]}
+    assert "preflight[0].severity: one of error, warning" in fleet.validate(doc)
 
 
 def test_a_relative_test_command_is_found_in_the_planner_repo(tmp_path):
@@ -444,7 +478,8 @@ def test_a_launch_that_runs_is_recorded_with_its_sessions(home, tmp_path):
         assert rec["ok"] is True and rec["spec"] == "fleet-ms"
         assert rec["workspace"] == "ws" and rec["board"] == ws
         assert rec["sessions"] and rec["mesh"] == out["mesh"]
-        assert [c["ok"] for c in rec["preflight"]] == [True] * 4  # planner-command row gone (claunch-n73rk)
+        # planner-command row gone (claunch-n73rk), planner-repo row gone (claunch-2qae0)
+        assert [c["ok"] for c in rec["preflight"]] == [True] * 3
     _run(scenario, board)
     lines = fleet_launches.path().read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1 and json.loads(lines[0])["preset"] == "milestone"
@@ -509,7 +544,8 @@ def test_a_proposal_given_an_epic_id_is_stored_with_the_spec_name(home, tmp_path
 def test_a_proposal_that_cannot_start_is_refused_when_it_is_made(home, tmp_path):
     _workspace(tmp_path)
     board = Board([_epic("sz-M1", _planner(tmp_path), iid="e7"),
-                   _epic("sz-M2", _planner(tmp_path, candidate_test="./gone/run"), iid="e8")])
+                   _epic("sz-M2", _planner(tmp_path, server="http://down.test"), iid="e8"),
+                   _epic("sz-M3", _planner(tmp_path, candidate_test="./gone/run"), iid="e9")])
 
     async def scenario(call):
         # not a candidate: refused, the candidates named
@@ -518,7 +554,7 @@ def test_a_proposal_that_cannot_start_is_refused_when_it_is_made(home, tmp_path)
         # a candidate whose preset check fails: refused with the check rows
         out = await call("POST", "proposals", _propose("sz-M2"), 400)
         assert out["preflight_error"] is True
-        assert [c["id"] for c in out["preflight"] if not c["ok"]] == ["candidate-test"]
+        assert [c["id"] for c in out["preflight"] if not c["ok"]] == ["planner-server"]
         # a required input left empty, and one the preset does not declare
         body = _propose("sz-M1")
         body["launch"]["inputs"] = {"epic": "", "ghost": "x"}
@@ -532,4 +568,6 @@ def test_a_proposal_that_cannot_start_is_refused_when_it_is_made(home, tmp_path)
         assert (await call("GET", "proposals"))["proposals"] == []
         # and a ready one is filed
         assert (await call("POST", "proposals", _propose("sz-M1")))["ok"] is True
-    _run(scenario, board)
+        # a failed warning check (the candidate test, claunch-2qae0) does not refuse it
+        assert (await call("POST", "proposals", _propose("sz-M3")))["ok"] is True
+    _run(scenario, board, http=lambda u: (u != "http://down.test", u))

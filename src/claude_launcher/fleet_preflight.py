@@ -278,14 +278,18 @@ def _candidate_test(planner: Optional[dict], planner_error: str, *, spec: str,
     ``candidate_test`` wins and must start; without it the repository's
     ``.claunch/pool.yaml`` ``test`` block must name a command (or a default)
     for some platform. This host may not be the machine integrate runs on, so
-    its own platform is not the criterion."""
+    its own platform is not the criterion.
+
+    The repository is ``base_dir``, the chosen workspace's registered
+    directory (claunch-2qae0); ``planner.repo`` is read only when there is
+    none."""
     planner = planner or {}
     epic_test = str(planner.get("candidate_test") or "").strip()
-    repo = os.path.expanduser(str(planner.get("repo") or ""))
+    repo = base_dir or os.path.expanduser(str(planner.get("repo") or ""))
     if epic_test:
-        return _which(epic_test, repo or base_dir)
+        return _which(epic_test, repo)
     if not repo:
-        why = "no value for planner.repo"
+        why = "no workspace directory to read .claunch/pool.yaml from"
         return False, why + (f" ({planner_error})" if planner_error else "")
     refs = [r for r in (str(planner.get("integration_branch") or ""),
                         str(planner.get("base_branch") or ""), "HEAD") if r]
@@ -327,11 +331,18 @@ def http_probe(url: str) -> Tuple[bool, str]:
         return False, f"{url}: {reason}{note}"
 
 
+def blocking(rows: List[dict]) -> List[dict]:
+    """The rows that keep a launch from starting: failed and not a
+    ``warning`` (claunch-2qae0)."""
+    return [r for r in rows if not r.get("ok") and r.get("severity") != "warning"]
+
+
 def preflight(doc: dict, launch: dict, board, *, http: Optional[HttpProbe] = None,
               base_dir: str = "") -> List[dict]:
-    """Each declared check, measured: ``{id, label, check, ok, detail}``.
-    A value whose placeholder has nothing to fill (no epic, so no planner)
-    fails with what was missing -- a check never passes on an empty value."""
+    """Each declared check, measured: ``{id, label, check, severity, ok,
+    detail}``. A value whose placeholder has nothing to fill (no epic, so no
+    planner) fails with what was missing -- a check never passes on an empty
+    value. A failed ``warning`` row does not stop the launch (:func:`blocking`)."""
     http = http or http_probe
     launch = fleet.normalize_inputs(doc, launch)
     inputs = {k: str(v) for k, v in (launch.get("inputs") or {}).items()}
@@ -339,7 +350,8 @@ def preflight(doc: dict, launch: dict, board, *, http: Optional[HttpProbe] = Non
     out: List[dict] = []
     for c in doc.get("preflight") or []:
         row = {"id": c.get("id"), "label": c.get("label") or c.get("id"),
-               "check": c.get("check"), "ok": False, "detail": ""}
+               "check": c.get("check"), "severity": c.get("severity") or "error",
+               "ok": False, "detail": ""}
         kind = c.get("check")
         if kind == "epic":
             spec = inputs.get(str(c.get("input") or ""), "").strip()

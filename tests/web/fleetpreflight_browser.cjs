@@ -10,10 +10,11 @@
         connection, branches), expands with the epic alone, and the
         preflight panel is all green;
      3. the epic emptied is marked 필수 입력 and blocks the button;
-     4. an epic whose candidate test the machine cannot run (and whose
-        planner server does not answer) turns those checks red and blocks
-        the button; an epic that records no test shows 「기록 없음」 and
-        the check says which line of the epic to fix;
+     4. an epic whose planner server does not answer turns that check red
+        and blocks the button; its candidate test that cannot run is a
+        warning row (claunch-2qae0). An epic that records no test shows
+        「기록 없음」, the warning row says which line of the epic to fix, and
+        the launch can start;
      5. a launch the daemon refuses on its own preflight draws the red rows
         it answered and nothing starts; once green, the launch sends the
         epic with an empty task;
@@ -42,8 +43,7 @@ const CHECKS = [
   { id: "epic", label: "workspace 보드에서 마일스톤 에픽이 1개 찾아진다", check: "epic" },
   { id: "planner-command", label: "planner.command 를 실행할 수 있다", check: "which" },
   { id: "planner-server", label: "planner.server 가 응답한다", check: "http" },
-  { id: "planner-repo", label: "planner.repo 가 있다", check: "path" },
-  { id: "candidate-test", label: "워커가 병합 후보 시험 명령을 실행할 수 있다", check: "which" },
+  { id: "candidate-test", label: "워커가 병합 후보 시험 명령을 실행할 수 있다", check: "candidate-test", severity: "warning" },
 ];
 const INPUTS = [
   { key: "project", kind: "choice", label: "Project" },
@@ -77,7 +77,7 @@ function measure(launch, { serverDown = false } = {}) {
   const inputs = launch.inputs || {};
   const epic = EPICS[inputs.epic];
   const test = epic ? epic.test : "";
-  const row = (c, ok, detail) => ({ id: c.id, label: c.label, check: c.check, ok, detail });
+  const row = (c, ok, detail) => ({ id: c.id, label: c.label, check: c.check, severity: c.severity || "error", ok, detail });
   const checks = CHECKS.map((c) => {
     if (c.id === "epic") return epic ? row(c, true, `${epic.issue} ${epic.label}`) : row(c, false, `no milestone epic for spec ${inputs.epic}`);
     if (!epic) return row(c, false, "no value for planner.x (no milestone epic)");
@@ -87,7 +87,8 @@ function measure(launch, { serverDown = false } = {}) {
       : row(c, false, `${test}: not found on PATH`);
     return row(c, true, "ok");
   });
-  return { checks, ok: checks.every((c) => c.ok), board_dir: "/w/ws", board_error: "" };
+  // A failed warning row does not block (fleet_preflight.blocking).
+  return { checks, ok: checks.every((c) => c.ok || c.severity === "warning"), board_dir: "/w/ws", board_error: "" };
 }
 
 const json = (res, body, status = 200) => {
@@ -232,15 +233,20 @@ const server = http.createServer((req, res) => {
     // 4. an epic whose test cannot run, and one that records none
     await labelled(SPEC).selectOption("sz-r2");
     await waitShown("candidate_test", "missing-cmd");
-    await waitPanel(`!m["${CHECKS[2].label}"] && !m["${CHECKS[4].label}"] && m["${CHECKS[0].label}"]`);
+    await waitPanel(`!m["${CHECKS[2].label}"] && !m["${CHECKS[3].label}"] && m["${CHECKS[0].label}"]`);
     assert.match(await view.innerText(), /missing-cmd: not found on PATH/);
     assert.equal(await startDisabled(), true, "a red check blocks the launch");
     await labelled(SPEC).selectOption("sz-r3");
     await waitShown("candidate_test", "기록 없음");
     assert.match(await view.locator('.fl-epic-summary dd[data-key="candidate_test"]').getAttribute("class"), /fl-epic-empty/);
-    await waitPanel(`!m["${CHECKS[4].label}"] && m["${CHECKS[2].label}"]`);
+    await waitPanel(`!m["${CHECKS[3].label}"] && m["${CHECKS[2].label}"]`);
     assert.match(await view.innerText(), /claunch milestone planner --spec sz-r3 --set candidate_test=/);
-    assert.equal(await startDisabled(), true, "an epic without a test cannot start");
+    const warnRow = view.locator(`.fl-pf-row[aria-label="점검 ${CHECKS[3].label}"]`);
+    assert.equal(await warnRow.getAttribute("data-severity"), "warning");
+    assert.match(await warnRow.getAttribute("class"), /fl-pf-warn/);
+    assert.equal(await warnRow.locator(".fl-pf-mark").textContent(), "!");
+    assert.match(await view.locator(".fl-pf-head").innerText(), /경고 1건 — 시작할 수 있다/);
+    await waitStart(true);
 
     // 5. the daemon refuses on its own preflight, then a green launch sends the epic
     await labelled(SPEC).selectOption("sz-r1");
@@ -254,7 +260,7 @@ const server = http.createServer((req, res) => {
     assert.equal(await startDisabled(), true, "nothing starts after a refusal");
     assert.doesNotMatch(await view.innerText(), /시작한 fleet/);
     await labelled(SPEC).selectOption("sz-r3");
-    await waitPanel(`!m["${CHECKS[4].label}"]`);
+    await waitPanel(`!m["${CHECKS[3].label}"]`);
     await labelled(SPEC).selectOption("sz-r1");
     await waitPanel("Object.values(m).every(Boolean)");
     await waitStart(true);

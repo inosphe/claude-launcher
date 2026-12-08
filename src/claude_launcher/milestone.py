@@ -191,6 +191,18 @@ class CliBoard:
 
     def __init__(self, cwd: Optional[str] = None) -> None:
         self.cwd = cwd or os.getcwd()
+        self._repo: Optional[str] = None
+
+    def repo_dir(self) -> str:
+        """The code repository of the milestone (claunch-2qae0): the root
+        checkout of the repository that holds this board -- the workspace's
+        registered directory, also from inside one of its worktrees. The
+        directory itself when it is in no repository."""
+        if self._repo is None:
+            from .worktree import repo_root
+            root = repo_root(self.cwd)
+            self._repo = str(root) if root is not None else self.cwd
+        return self._repo
 
     def run(self, args: List[str]):
         proc = subprocess.run(
@@ -281,10 +293,18 @@ def find_epic(board, name: str) -> dict:
 
 def planner_of(board, epic: str) -> dict:
     """The planner block the epic's body records (the import's canonical
-    copy, ``## 계획 도구 연결``)."""
+    copy, ``## 계획 도구 연결``), with ``repo`` set to the board's own
+    repository (claunch-2qae0): the code repository is the workspace the
+    milestone's board lives in, not a path the spec names. A recorded
+    ``repo`` (a spec from before the change) is not read. A board that
+    names no repository (``repo_dir``) keeps the recorded value."""
     rec = workspec_import.recorded_planner(board.show(epic).get("description") or "")
     if not isinstance(rec, dict):
         raise MilestoneError(f"{epic}: the epic records no readable planner block")
+    where = getattr(board, "repo_dir", None)
+    repo = where() if callable(where) else ""
+    if repo:
+        rec["repo"] = repo
     return rec
 
 
@@ -292,7 +312,7 @@ def planner_of(board, epic: str) -> dict:
 #: work values a Fleet launch shows and never takes as input. The connection
 #: identity (``format``, ``kind``, ``workspace``, ``project``, ``milestone``)
 #: is the import's and is not edited here.
-PLANNER_EDITABLE = ("candidate_test", "command", "server", "repo",
+PLANNER_EDITABLE = ("candidate_test", "command", "server",
                     "base_branch", "integration_branch", "landing", "build_command",
                     "remote", "excluded_globs")
 PLANNER_CHANGED = "PLANNER CHANGED"

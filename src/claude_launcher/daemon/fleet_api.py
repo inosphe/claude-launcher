@@ -254,11 +254,13 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
         b, where, err = board_of(str(launch.get("workspace") or "").strip())
         if b is None:
             rows = [{"id": c.get("id"), "label": c.get("label") or c.get("id"),
-                     "check": c.get("check"), "ok": False, "detail": err}
+                     "check": c.get("check"), "severity": "error", "ok": False, "detail": err}
                     for c in doc.get("preflight") or []]
         else:
             rows = fleet_preflight.preflight(doc, launch, b, http=http_probe, base_dir=where)
-        return {"checks": rows, "ok": all(r["ok"] for r in rows),
+        # A failed warning row is shown and does not stop the launch
+        # (claunch-2qae0); ``ok`` is "nothing blocks".
+        return {"checks": rows, "ok": not fleet_preflight.blocking(rows),
                 "board_dir": where, "board_error": err}
 
     async def inputs(request):
@@ -436,9 +438,9 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
             # before anything is made (claunch-85vet).
             keep(**record, sessions=[], ok=False, preflight=checked["checks"],
                  error="preflight failed: " + ", ".join(
-                     str(r["id"]) for r in checked["checks"] if not r["ok"]))
+                     str(r["id"]) for r in fleet_preflight.blocking(checked["checks"])))
             return fail(400, "preflight failed: " + "; ".join(
-                f"{r['label']}: {r['detail']}" for r in checked["checks"] if not r["ok"]),
+                f"{r['label']}: {r['detail']}" for r in fleet_preflight.blocking(checked["checks"])),
                 preflight_error=True, preflight=checked["checks"])
         if rid:
             # Held before anything is made: a second Launch on the same
@@ -507,7 +509,7 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
             resolved = []
         checked = run_preflight(doc, launch)
         if not checked["ok"]:
-            red = [c for c in checked["checks"] if not c["ok"]]
+            red = fleet_preflight.blocking(checked["checks"])
             return launch, resolved, "preflight failed: " + "; ".join(
                 f"{c['label']}: {c['detail']}" for c in red), \
                 {"preflight_error": True, "preflight": checked["checks"]}

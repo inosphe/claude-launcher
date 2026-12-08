@@ -123,14 +123,14 @@ def test_spec_check_cli_refuses_a_missing_planner_field(tmp_path, capsys):
 
     import yaml
     doc = milestone_spec()
-    del doc["planner"]["repo"]
+    del doc["planner"]["base_branch"]
     doc["planner"]["token"] = "abc"
     path = tmp_path / "m.yaml"
     path.write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
     assert cli_spec._cmd_check(argparse.Namespace(file=str(path))) == 1
     out = capsys.readouterr()
     text = out.out + out.err
-    assert "planner.repo" in text and "planner.token" in text
+    assert "planner.base_branch" in text and "planner.token" in text
 
 
 def test_a_planner_spec_needs_its_milestone_epic():
@@ -166,7 +166,9 @@ def test_import_records_the_planner_on_the_milestone_epic_and_fingerprints():
     refs = by_ref(fb)
     epic = refs["spec:shelter-m1:milestone"]
     assert epic["type"] == "epic" and epic["parent"] is None
-    assert wi.recorded_planner(epic["description"]) == PLANNER
+    # ``repo`` is not recorded (claunch-2qae0): the repository is the workspace's.
+    assert wi.recorded_planner(epic["description"]) == {
+        k: v for k, v in PLANNER.items() if k != "repo"}
     f1 = refs["spec:shelter-m1:F1"]
     assert f1["parent"] == epic["id"]
     assert wi.recorded_fingerprint(f1["description"]) == "rules:a,b@v1"

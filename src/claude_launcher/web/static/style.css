@@ -14372,7 +14372,7 @@ a.category-ref:hover { text-decoration: underline; }
   --fl-background: #0f1318; --fl-panel-background: #161b22; --fl-raise-background: #1c232d; --fl-border: #2a323d;
   --fl-text: #e3e9f0; --fl-muted: #93a0b0; --fl-line: #3a4553; --fl-accent: #6aa6ff;
   --fl-coordinator: #b48cff; --fl-sub-lead: #58a6ff; --fl-worker: #3fb950; --fl-reviewer: #e3b341;
-  --fl-independent: #39c5cf; --fl-stacked: #d2a8ff; --fl-bad: #f85149;
+  --fl-independent: #39c5cf; --fl-stacked: #d2a8ff; --fl-bad: #f85149; --fl-warn: #d29922;
   flex: 1; overflow-y: auto; min-height: 0; padding: 28px clamp(14px, 2.6vw, 40px);
   background: var(--fl-background); color: var(--fl-text); container-type: inline-size;
 }
@@ -14510,6 +14510,8 @@ a.category-ref:hover { text-decoration: underline; }
 .fl-pf-ok .fl-pf-mark { color: color-mix(in srgb, var(--fl-worker) 75%, var(--fl-text)); }
 .fl-pf-bad .fl-pf-mark, .fl-pf-bad .fl-pf-detail { color: color-mix(in srgb, var(--fl-bad) 70%, var(--fl-text)); }
 .fl-pf-detail { color: var(--fl-muted); }
+/* A failed warning check (claunch-2qae0): shown, does not stop the launch. */
+.fl-pf-warn .fl-pf-mark, .fl-pf-warn .fl-pf-detail { color: color-mix(in srgb, var(--fl-warn) 75%, var(--fl-text)); }
 .fl-epic-summary { border: 1px solid var(--fl-line); border-radius: 6px; padding: 8px 10px; }
 .fl-epic-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; margin-bottom: 6px; }
 .fl-epic-list { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0; }

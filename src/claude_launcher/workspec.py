@@ -119,9 +119,17 @@ _ISSUE = {
 #: workflow calls the planner's HTTP endpoints itself, so a spec without it
 #: is whole.
 PLANNER_REQUIRED = (
-    "format", "kind", "server", "workspace", "project", "milestone", "repo",
+    "format", "kind", "server", "workspace", "project", "milestone",
     "base_branch", "integration_branch",
 )
+#: Keys an older spec carried that claunch no longer reads (claunch-2qae0).
+#: ``repo`` named the code repository by a path on the planner's machine; the
+#: repository is now the registered path of the spec's own ``workspace:``
+#: (the directory whose board holds the milestone), so a path that exists
+#: only on another machine cannot fail a launch here. A spec that still
+#: carries it is accepted; the key is dropped from what the epic records and
+#: from the planner comparison between imports.
+PLANNER_IGNORED = ("repo",)
 #: The key of a milestone spec's epic: its external ref is
 #: ``spec:<name>:milestone`` and its body records the ``planner`` block.
 MILESTONE_KEY = "milestone"
@@ -423,8 +431,10 @@ def _planner_errors(planner: dict) -> List[str]:
 
 def planner_record(planner: dict) -> dict:
     """``planner`` as it is compared between imports: a YAML round trip, so
-    the comparison is between the values a body records, not Python types."""
-    return yaml.safe_load(yaml.safe_dump(planner, allow_unicode=True,
+    the comparison is between the values a body records, not Python types.
+    The :data:`PLANNER_IGNORED` keys are left out."""
+    kept = {k: v for k, v in (planner or {}).items() if k not in PLANNER_IGNORED}
+    return yaml.safe_load(yaml.safe_dump(kept, allow_unicode=True,
                                          sort_keys=True)) or {}
 
 

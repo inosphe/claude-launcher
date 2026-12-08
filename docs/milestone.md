@@ -77,8 +77,8 @@ argparse 오류는 2.
 | `outside <범위> --paths <파일...> --reason <이유> [--excluded <glob>]` | 허용 파일 밖 수정의 판정과 기록(9절). `recorded` 면 `OUTSIDE ALLOWLIST` 코멘트를 남기고 exit 0, `excluded`·`overlap`·`pending`·`unknown` 이면 아무것도 쓰지 않고 exit 1 |
 | `outside <범위> --check` | design 뒤 반대 방향 확인(9절). 이 범위의 허용 파일이 다른 진행 중 범위의 `OUTSIDE ALLOWLIST` 경로와 겹치면 `overlap`, 설계 전이면 `undesigned`(둘 다 exit 1), 아니면 `clear`(exit 0). 아무것도 쓰지 않는다 |
 | `confirm [--head <sha>]` | 모든 범위가 닫혔을 때만 「한 판 확인」 요청. 요청 코멘트에 `- build:` 줄(통과 또는 build not run). 에픽에 build_command 가 있으면 같은 HEAD 의 빌드가 통과해야 한다 |
-| `worktree --dir <dir>` | planner 의 repo 에서 통합 브랜치 워크트리를 만들거나 재사용. 묶음의 `LANDING MODE` 를 처음 한 번 남긴다. 새 통합 브랜치는 그 모드의 기준 master 에서 자른다(pr 이면 fetch 뒤 원격 기준 브랜치) |
-| `planner [--set KEY=VALUE ...] [--by <세션>]` | 에픽의 planner 값을 보인다. `--set` 은 `candidate_test`·`command`·`server`·`repo`·`base_branch`·`integration_branch`·`landing`·`build_command`·`remote`·`excluded_globs` 를 고치고 `PLANNER CHANGED` 코멘트를 남긴다. `landing` 은 `local`·`pr` 만 받는다. `--by` 기본값은 `CLAUNCH_SESSION` 이고 비면 거절한다 |
+| `worktree --dir <dir>` | 마일스톤 저장소(보드가 있는 workspace 의 저장소)에서 통합 브랜치 워크트리를 만들거나 재사용. 묶음의 `LANDING MODE` 를 처음 한 번 남긴다. 새 통합 브랜치는 그 모드의 기준 master 에서 자른다(pr 이면 fetch 뒤 원격 기준 브랜치) |
+| `planner [--set KEY=VALUE ...] [--by <세션>]` | 에픽의 planner 값을 보인다. `--set` 은 `candidate_test`·`command`·`server`·`base_branch`·`integration_branch`·`landing`·`build_command`·`remote`·`excluded_globs` 를 고치고 `PLANNER CHANGED` 코멘트를 남긴다. `landing` 은 `local`·`pr` 만 받는다. `--by` 기본값은 `CLAUNCH_SESSION` 이고 비면 거절한다 |
 | `build --worktree <dir>` | 엔진 빌드(8절). 에픽에 build_command 가 없으면 돌지 않는다(not-run). 실패면 exit 1 |
 | `land --worktree <dir> [--new-pr]` | master 반영(8절). 지금 HEAD 에 묶인 사람의 승인(`CONFIRM APPROVED`)이 있어야 돈다. chore 를 닫는 것만으로는 돌지 않는다. exit 0 은 landed·pr-open |
 | `freeze [--by <세션>]` | `MILESTONE ON MASTER` 뒤 gds6 에 결과 동결 요청 |
@@ -245,7 +245,7 @@ addendum 3).
 
 | 노드 | 하는 일 |
 |---|---|
-| `rebase` | 워커 몫의 planner `repo` 워크트리(`$CLAUNCH_SCRATCH/scope-<범위>`)에 통합 브랜치 끝에서 작업 브랜치를 새로 만든다. 그 SHA 가 설계 기준. 세션 cwd(같은 명세의 워커들이 함께 쓰는 workspace)에서는 브랜치를 바꾸지 않는다(claunch-1yeul) |
+| `rebase` | 워커 몫의 마일스톤 저장소 워크트리(`$CLAUNCH_SCRATCH/scope-<범위>`)에 통합 브랜치 끝에서 작업 브랜치를 새로 만든다. 그 SHA 가 설계 기준. 세션 cwd(같은 명세의 워커들이 함께 쓰는 workspace)에서는 브랜치를 바꾸지 않는다(claunch-1yeul) |
 | `design` | `G design` → `G wait`(`G` = `claunch milestone gds6 --spec <명세>`). 3(결정 대기)이면 설계 진행 화면 주소를 스케줄러에게 보내고 다시 기다린다. 2(연결 불가)는 스케줄러에게 따로 알린다. 6(열린 옛 실행)이나 409 거절이면 옛 실행을 이어 쓰지 않고 출력 그대로 스케줄러에게 「설계 거절」로 올린 뒤 사용자의 답(새 설계 / 재사용 `<run id>`)을 기다린다. 0 이면 `G status` 의 설계 기준 줄을 읽고, 실측·브랜치·프레임 판이 이번 값과 다르면 같은 식으로 올린다. 그다음 `G packet`. 범위 일감에 `DESIGN <run id> @ <설계 기준 커밋>` 과 설계 기준 줄, 패킷의 「허용 파일: …」 줄 코멘트 하나 |
 | `build` | 구현·시험. 결과 커밋은 이 런에서 새로 만든다. 이미 있는 커밋을 넣으려면 스케줄러를 거쳐 사용자 승인을 받는다. 범위 밖 전제를 발견하면 선행 이슈를 만들어 범위를 막고 `blocked` 로 돌아간다. 허용 파일 밖 파일은 고치기 전에 `outside` 로 판정받는다. 기능 미완은 `partial`, 검증 환경 제한은 `unverified` 로 보고한다(9절) |
 
@@ -300,18 +300,24 @@ sched (coordinator, milestone-scheduler-v2)   ← 이슈 없음, 시작 입력 s
 - Fleet 에서 정하는 값은 에픽, 워커 수, 프로필이다. 에픽은 선언된 입력 `epic` 으로 고른다.
   후보는 고른 workspace 보드의 열린 마일스톤 에픽이고, 값(명세 이름)은 `as: spec` 으로 루트 런의
   시작 입력 `spec` 이 된다(`docs/fleet.md` 1a·4a절). 오프닝 태스크는 선택 사항이다.
-- `candidate_test`·`server`·`workspace`·`repo`·`base_branch`·`integration_branch` 는 에픽의
+- `candidate_test`·`server`·`workspace`·`base_branch`·`integration_branch` 는 에픽의
   planner 블록에서 읽어 실행 폼에 표시만 한다. 바꾸려면 2절의 `claunch milestone planner --set`
   으로 보드의 에픽을 고친다.
 - 마일스톤 명세를 import 하면 그 에픽의 실행 제안이 자동으로 만들어진다(`docs/fleet.md` 7a절).
-- 시작 전 사전 점검: 에픽이 하나 찾아지는가, `planner.server` 가 응답하는가, `planner.repo` 가 있는가,
+- 마일스톤 저장소는 에픽이 있는 보드의 workspace 등록 경로다(claunch-2qae0, `milestone.planner_of` 가
+  보드의 `repo_dir` 로 `repo` 를 채운다). 실행 폼의 「저장소 (workspace 경로)」 행이 그 값이다. 에픽의
+  `planner.workspace` 는 계획 도구(gds6) 쪽 이름이라 이 매칭에 쓰지 않는다(실측: 에픽 `shelter-zero-2-5tq`
+  의 `planner.workspace` 는 `shelter-zero`, claunch workspace 는 `shelter-zero-2`). 예전 명세가 기록한
+  `planner.repo` 는 읽지 않는다.
+- 시작 전 사전 점검: 에픽이 하나 찾아지는가, `planner.server` 가 응답하는가,
   병합 후보 시험 명령이 있는가(점검 종류 `candidate-test`). 에픽의 `planner.candidate_test` 가 있으면
-  그 명령을 `planner.repo` 에서 실행할 수 있는지 보고, 비어 있으면 `planner.repo` 의 통합 브랜치(없으면
+  그 명령을 마일스톤 저장소에서 실행할 수 있는지 보고, 비어 있으면 마일스톤 저장소의 통합 브랜치(없으면
   기준 브랜치, `HEAD`)에 있는 `.claunch/pool.yaml` 의 `test` 블록이 어느 플랫폼이든 명령이나
   `default` 를 하나라도 갖는지 본다 — 점검하는 머신과 integrate 를 돌리는 머신의 플랫폼이 다를 수
   있어 플랫폼 선택은 integrate 때 한다. 둘 다 없으면 실패 문장이 저장소 `pool.yaml` 의 `test` 를 먼저,
-  에픽 `planner --set candidate_test=...` 를 한 번만 다른 명령으로 안내한다. 하나라도 실패하면
-  시작 버튼이 비활성이고 데몬도 거절한다.
+  에픽 `planner --set candidate_test=...` 를 한 번만 다른 명령으로 안내한다. 이 점검은 경고
+  (`severity: warning`)라서 실패해도 시작을 막지 않는다(claunch-2qae0). 다른 점검이 하나라도
+  실패하면 시작 버튼이 비활성이고 데몬도 거절한다.
 - 루트는 `issue: none` 이라 에픽을 만들지 않는다. 같은 명세 이름으로 다시 실행해도 보드에
   새 이슈가 생기지 않고 스케줄러는 같은 마일스톤 에픽을 찾는다
   (`test_a_fleet_launch_again_with_the_same_spec_name_works_the_same_epic`).

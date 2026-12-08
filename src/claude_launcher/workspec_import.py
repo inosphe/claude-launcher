@@ -731,7 +731,10 @@ class Importer:
                     "reconcile the board issue first")
             if key == workspec.MILESTONE_KEY and planner is not None:
                 rec = recorded_planner(body)
-                if rec != workspec.planner_record(planner):
+                # Compared as records: an epic imported before
+                # claunch-2qae0 records ``repo``, which neither side reads.
+                if not isinstance(rec, dict) or (workspec.planner_record(rec)
+                                                 != workspec.planner_record(planner)):
                     errs.append(
                         f"planner: the milestone epic {row['id']} records "
                         + ("no planner block" if rec is None
