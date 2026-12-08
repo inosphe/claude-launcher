@@ -1710,8 +1710,11 @@ def test_a_reused_listing_gives_the_fingerprint_of_a_full_read_after_every_kind_
     assert calls == []  # no directory is listed again
     assert again["fingerprint"] == full()["fingerprint"]
     inner = tree / "d1" / "inner"
+    # A change of file content leaves the directory's entries, and so its mtime,
+    # as they were: the size change is the one step that reuses the cached
+    # listing and must still see the new size. Its directory is None: no tick.
     steps = {
-        "size change in place": (inner, lambda: (inner / "f0.txt").write_text("a longer text than before")),
+        "size change in place": (None, lambda: (inner / "f0.txt").write_text("a longer text than before")),
         "file added": (inner, lambda: (inner / "new.txt").write_text("n")),
         "file removed": (inner, lambda: (inner / "f1.txt").unlink()),
         "file renamed": (inner, lambda: (inner / "f2.txt").rename(inner / "g2.txt")),
@@ -1720,8 +1723,13 @@ def test_a_reused_listing_gives_the_fingerprint_of_a_full_read_after_every_kind_
     }
     for label, (directory, change) in steps.items():
         change()
-        tick(directory)
-        cached, fresh = reused(), full()
+        if directory is not None:
+            tick(directory)
+        calls.clear()
+        cached = reused()
+        if directory is None:
+            assert os.fspath(inner) not in calls, label  # the cached listing served
+        fresh = full()
         keys = ("fingerprint", "bytes", "files", "dirs")
         assert {k: cached[k] for k in keys} == {k: fresh[k] for k in keys}, label
 
