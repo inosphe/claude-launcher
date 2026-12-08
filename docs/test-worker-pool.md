@@ -71,6 +71,29 @@ backend 이름으로 `PEER_OPEN`을 열어 HTTP/1.1 요청 하나를 보낸다. 
   여부는 사용자 결정 사항이다(s7463의 plan 결정). 결정이 바뀌기 전까지 이 문서와
   구현은 backend 등록 방식을 따른다.
 
+### 1.3 TLS 인증서 검증 (`verify_tls`, claunch-i5bqz.47)
+
+기본값은 검증이다. 자체 서명 인증서를 쓰는 relay(`wss://`)나 https LAN 주소에
+붙어야 할 때만 검증을 끈다.
+
+- 끄기: `claunch worker add-daemon --no-verify-tls <url>` 또는
+  `claunch worker add-daemon --relay <ws-url> ... --no-verify-tls`. 켜기 또는
+  끄기는 `claunch worker config daemon-verify-tls <이름> on|off`, 또는 worker 설정
+  페이지(`claunch worker settings`)의 「verify the TLS certificate」 칸으로 한다.
+- 저장 위치: relay 엔트리는 `daemons[<이름>].relay.verify_tls`, LAN 엔트리는
+  `daemons[<이름>].verify_tls`다. 값이 없으면 true다. 두 위치를 읽는 함수는
+  `worker_config.effective_verify_tls` 하나다.
+- 위험: 검증을 끄면 worker와 데몬 사이에 끼어든 쪽(중간자 공격)이 데몬을 사칭할
+  수 있다. worker가 보내는 등록 토큰과 작업 요청이 그 쪽으로 간다.
+- 원격 변경 불가: 데몬의 원격 설정 변경(`apply_remote_change`)은 `verify_tls`를
+  거절한다(`unknown_field`). `daemons`가 `NON_REMOTE_FIELDS`에 있어 그 아래의
+  두 위치도 바꿀 수 없다. 값은 worker 머신에서만 바꾼다.
+- 적용: 값을 바꾸면 그 relay의 옛 uplink를 닫고(task 취소와 종료 대기 뒤)
+  새 값으로 다시 연결한다. 같은 워커 이름으로 relay에 두 번 등록되지 않는다.
+- 실패 문구: 인증서 검증이 실패하면 `claunch worker daemons`의 error에
+  「TLS certificate verification failed」와 `--no-verify-tls` 안내가 남는다
+  (`daemon/relay_uplink.describe_failure`).
+
 ## 2. 등록·승인·토큰
 
 ### 2.1 worker 레코드 상태
@@ -618,6 +641,8 @@ claunch window pool job <job_id> skip [--reason TEXT] [--json]
 | `uv_system_certs` | bool (`true` \| `false`, 숫자 0·1은 거절) | false | 가능 |
 | `allow_commands` | bool (`true` \| `false`, 숫자 0·1은 거절) | true | 가능 |
 | `daemons[<데몬 이름>].remote_edit` | bool | true | **불가** (localhost에서만) |
+| `daemons[<데몬 이름>].verify_tls` (LAN) | bool | true | **불가** (localhost에서만, `--no-verify-tls`) |
+| `daemons[<데몬 이름>].relay.verify_tls` (relay) | bool | true | **불가** (localhost에서만, `--no-verify-tls`) |
 | `last_change` | `{by: <데몬 이름> \| "local", at: ISO8601 UTC}` | — | worker가 기록 |
 
 값 범위 검사와 적용은 worker 쪽 `worker_config.apply_remote_change(config,

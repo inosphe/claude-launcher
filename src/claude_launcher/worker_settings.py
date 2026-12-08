@@ -96,6 +96,8 @@ class State:
         budget = wp.resolve_budget(policy, reading.cpus)
         return {
             "config": wc.public(cfg),
+            # The TLS setting each daemon uses, read the one way the uplink reads it.
+            "tls": {name: wc.effective_verify_tls(entry) for name, entry in cfg["daemons"].items()},
             "worker": _worker_view(running),
             "effective": {
                 "cpu_allowance": wp.cpu_allowance(policy, reading.cpus),
@@ -121,6 +123,23 @@ class State:
         def edit(cfg):
             try:
                 return wc.set_remote_edit(cfg, name, allowed)
+            except KeyError:
+                missing.append(name)
+                return None
+
+        wc.update(edit, self.file)
+        if missing:
+            return {"ok": False, "errors": [f"unknown daemon {name!r}"]}
+        return {"ok": True}
+
+    def set_daemon_verify(self, name: str, verify: Any) -> Dict[str, Any]:
+        if not isinstance(verify, bool):
+            return {"ok": False, "errors": ["verify_tls must be true or false"]}
+        missing = []
+
+        def edit(cfg):
+            try:
+                return wc.set_verify_tls(cfg, name, verify)
             except KeyError:
                 missing.append(name)
                 return None
@@ -221,8 +240,13 @@ def make_handler(state: State):
                 return
             route = self.path.split("?", 1)[0]
             daemon = None
+            verify_route = False
             if route.startswith("/api/daemons/"):
-                daemon = urllib.parse.unquote(route[len("/api/daemons/"):])
+                rest = route[len("/api/daemons/"):]
+                verify_route = rest.endswith("/verify_tls")
+                if verify_route:
+                    rest = rest[:-len("/verify_tls")]
+                daemon = urllib.parse.unquote(rest)
             elif route != "/api/config":
                 self._json(404, {"ok": False, "errors": ["not found"]})
                 return
@@ -244,6 +268,15 @@ def make_handler(state: State):
                 values = json.loads(self.rfile.read(length))
             except ValueError:
                 self._json(400, {"ok": False, "errors": ["body is not valid JSON"]})
+                return
+            if daemon is not None and verify_route:
+                verify = values.get("verify_tls") if isinstance(values, dict) else None
+                try:
+                    result = state.set_daemon_verify(daemon, verify)
+                except wc.ConfigError as exc:
+                    self._json(500, {"ok": False, "errors": [str(exc)]})
+                    return
+                self._json(200 if result["ok"] else 422, result)
                 return
             if daemon is not None:
                 allowed = values.get("remote_edit") if isinstance(values, dict) else None

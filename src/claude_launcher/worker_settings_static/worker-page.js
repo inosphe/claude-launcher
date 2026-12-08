@@ -46,8 +46,30 @@
       var lab = document.createElement("label");
       lab.appendChild(box); lab.appendChild(document.createTextNode(" " + n + ": allow remote editing"));
       li.appendChild(lab);
+      var tlsBox = document.createElement("input"); tlsBox.type = "checkbox"; tlsBox.className = "daemon-tls";
+      tlsBox.dataset.daemon = n; tlsBox.checked = !!(state.tls && state.tls[n]);
+      tlsBox.addEventListener("change", function () { setVerify(n, tlsBox); });
+      var tlsLab = document.createElement("label");
+      tlsLab.appendChild(tlsBox);
+      tlsLab.appendChild(document.createTextNode(" " + n + ": verify the TLS certificate (local only; off = man-in-the-middle exposure)"));
+      li.appendChild(document.createElement("br"));
+      li.appendChild(tlsLab);
       ul.appendChild(li);
     });
+  }
+
+  function setVerify(name, box) {
+    var want = box.checked;
+    if (!want && !window.confirm("Turn off TLS certificate verification for " + name + "? A man-in-the-middle can then impersonate the daemon.")) {
+      box.checked = true; return;
+    }
+    fetch("/api/daemons/" + encodeURIComponent(name) + "/verify_tls", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ verify_tls: want }) })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res.ok) { setText($("message"), "TLS certificate verification " + (want ? "on" : "OFF") + " for " + name + ". The connection is rebuilt.", want ? "good" : "bad"); }
+        else { box.checked = !want; setText($("message"), res.errors.join("; "), "bad"); }
+      })
+      .catch(function (e) { box.checked = !want; setText($("message"), "Save failed: " + e, "bad"); });
   }
 
   function setEdit(name, box) {

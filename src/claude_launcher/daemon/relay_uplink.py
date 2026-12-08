@@ -20,6 +20,7 @@ import logging
 import os
 import secrets
 import socket
+import ssl
 import time
 from collections import deque
 from typing import Deque, Dict, Optional, Tuple
@@ -174,6 +175,16 @@ class PeerBridge:
         await self._uplink._end_peer_stream(self._ps.sid)
 
 
+def describe_failure(exc: BaseException) -> str:
+    """The reason a relay connection failed, for the daemon list. A TLS
+    certificate failure says what to do: the certificate did not verify, and
+    ``verify_tls`` decides whether it is checked at all."""
+    if isinstance(exc, (ssl.SSLCertVerificationError, aiohttp.ClientConnectorCertificateError)):
+        return ("TLS certificate verification failed (verify_tls is on; for a self-signed "
+                f"relay, re-add the daemon with --no-verify-tls): {exc}")
+    return str(exc) or type(exc).__name__
+
+
 class RelayUplink:
     """Manages the lifetime of the uplink: (re)connect loop + stream plumbing."""
 
@@ -216,6 +227,10 @@ class RelayUplink:
         #: the API/CLI/web so users always see whether the mesh can span
         #: machines right now).
         self.connected = False
+        #: Why the last connection attempt failed, as a sentence for the
+        #: worker's daemon list ("" after a successful REGISTER). A certificate
+        #: failure names the cause (claunch-i5bqz.47).
+        self.last_error = ""
         #: True when the relay advertised CAP_PEERING in REGISTER_OK — checked
         #: before every PEER_OPEN (an old relay drops unknown types silently).
         self.peering = False
@@ -242,6 +257,7 @@ class RelayUplink:
                 raise
             except Exception as exc:  # noqa: BLE001 — any failure → reconnect
                 log.info("relay uplink disconnected: %s", exc)
+                self.last_error = describe_failure(exc)
                 if _unresolved(exc):
                     ceiling = DNS_BACKOFF_MAX
             if self._stop.is_set():
@@ -287,6 +303,7 @@ class RelayUplink:
                     return
                 log.info("registered with relay as %r at %s", self.name, self.url)
                 self.connected = True
+                self.last_error = ""
 
                 ping = asyncio.ensure_future(self._keepalive())
                 watchdog = asyncio.ensure_future(self._watchdog())
