@@ -3,10 +3,12 @@
     claunch worker config                     show the settings and the decision
     claunch worker config set KEY VALUE ...   change settings (validated)
     claunch worker config daemon-edit NAME on|off
+    claunch worker config daemon-verify-tls NAME on|off
     claunch worker settings [--port N]        localhost settings page
     claunch worker run [--name NAME]          serve the configured daemons
     claunch worker add-daemon URL [--name KEY]
     claunch worker add-daemon --relay WS_URL --relay-token T --backend B [--name KEY]
+    (add --no-verify-tls to either form to skip TLS certificate verification)
     claunch worker daemons [--json]           the daemons and their state
     claunch worker remove-daemon KEY
     claunch worker workspace add NAME PATH [--clone URL] [--setup CMD] [--python P]
@@ -151,6 +153,28 @@ def _cmd_daemon_edit(args) -> int:
     return 0
 
 
+def _cmd_daemon_verify_tls(args) -> int:
+    missing: list = []
+
+    def change(cfg):
+        try:
+            return wc.set_verify_tls(cfg, args.name, args.state == "on")
+        except KeyError:
+            missing.append(args.name)
+            return None
+
+    try:
+        wc.update(change)
+    except wc.ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if missing:
+        print(f"error: daemon {args.name!r} is not registered with this worker", file=sys.stderr)
+        return 2
+    print(f"TLS certificate verification for {args.name}: {args.state}")
+    return 0
+
+
 # ------------------------------------------------------------ daemons
 
 
@@ -188,15 +212,30 @@ def _cmd_add_daemon(args) -> int:
             entry["url"] = args.url.rstrip("/")
         else:
             entry["relay"] = {"url": args.relay, "token": args.relay_token, "backend": args.backend}
+        if args.no_verify_tls:
+            # The field the transport reads: relay.verify_tls on a relay entry,
+            # verify_tls on a LAN entry (worker_config.effective_verify_tls).
+            if args.url:
+                entry["verify_tls"] = False
+            else:
+                entry["relay"]["verify_tls"] = False
         cfg["daemons"][key] = entry
         return cfg
 
-    wc.update(change)
+    try:
+        wc.update(change)
+    except wc.ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if exists:
         print(f"error: daemon {key!r} is already configured (--replace to start over)", file=sys.stderr)
         return 2
     print(f"added daemon {key}; 'claunch worker run' registers with it and waits "
           "for a person to approve this worker on that daemon")
+    if args.no_verify_tls:
+        print(f"warning: TLS certificate verification is OFF for daemon {key}; "
+              "a man-in-the-middle can impersonate the daemon "
+              f"(re-enable: claunch worker config daemon-verify-tls {key} on)", file=sys.stderr)
     return 0
 
 
@@ -231,7 +270,8 @@ def _cmd_daemons(args) -> int:
         rows.append({"name": key, "address": where,
                      "status": state.get("status") or entry.get("status") or "new",
                      "error": state.get("error"), "worker_id": entry.get("worker_id"),
-                     "remote_edit": entry.get("remote_edit", True)})
+                     "remote_edit": entry.get("remote_edit", True),
+                     "verify_tls": wc.effective_verify_tls(entry)})
     if args.json:
         print(json.dumps({"running": bool(running), "daemons": rows}, indent=2))
         return 0
@@ -239,6 +279,8 @@ def _cmd_daemons(args) -> int:
         print("no daemons; add one with 'claunch worker add-daemon <url>'")
     for row in rows:
         line = f"{row['name']}: {row['address']}  {row['status']}"
+        if not row["verify_tls"]:
+            line += "  TLS NOT VERIFIED"
         if row["error"]:
             line += f"  ({row['error']})"
         print(line)
@@ -416,6 +458,10 @@ def register(sub) -> None:
     edit.add_argument("name")
     edit.add_argument("state", choices=("on", "off"))
     edit.set_defaults(func=_cmd_daemon_edit)
+    tls = cfg_sub.add_parser("daemon-verify-tls", help="verify or skip a daemon's TLS certificate (local only)")
+    tls.add_argument("name")
+    tls.add_argument("state", choices=("on", "off"))
+    tls.set_defaults(func=_cmd_daemon_verify_tls)
 
     settings = inner.add_parser("settings", help="open the localhost settings page")
     settings.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: any free port)")
@@ -433,6 +479,9 @@ def register(sub) -> None:
     add.add_argument("--relay", help="relay WebSocket URL (instead of a LAN URL)")
     add.add_argument("--relay-token", help="the relay's backend token")
     add.add_argument("--backend", help="the daemon's backend name on the relay")
+    add.add_argument("--no-verify-tls", action="store_true",
+                     help="do not verify the daemon's TLS certificate (self-signed relay or LAN https); "
+                          "a man-in-the-middle can then impersonate the daemon")
     add.add_argument("--replace", action="store_true", help="replace an existing entry (registers again)")
     add.set_defaults(func=_cmd_add_daemon)
 

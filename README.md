@@ -6291,6 +6291,13 @@ On the worker machine:
    claunch worker run [--name build-pc-3]
    ```
 
+   TLS certificate verification is on by default. For a self-signed relay
+   (`wss://`) or an `https://` LAN daemon, add `--no-verify-tls` to the
+   `add-daemon` command. That turns verification off for that daemon, so a
+   man-in-the-middle can impersonate the daemon; turn it back on with
+   `claunch worker config daemon-verify-tls <name> on`. A daemon cannot change
+   this setting remotely. See `docs/test-worker-pool.md` section 1.3.
+
    The daemon listens on `127.0.0.1` by default. For a worker on another machine
    set `daemon.host` in `~/.claude-launcher/.claunch.yaml` to a LAN address (or
    use a relay) and restart the daemon. `claunch worker daemons` lists the

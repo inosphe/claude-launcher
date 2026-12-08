@@ -237,7 +237,15 @@ def normalize(raw: Any) -> Dict[str, Any]:
             raise ConfigError(f"daemons.{dname}: expected an object")
         entry = dict(entry)
         entry["remote_edit"] = bool(entry.get("remote_edit", True))
+        if "verify_tls" in entry and not isinstance(entry["verify_tls"], bool):
+            raise ConfigError(f"daemons.{dname}.verify_tls: expected true or false")
+        relay = entry.get("relay")
+        if isinstance(relay, dict) and "verify_tls" in relay and not isinstance(relay["verify_tls"], bool):
+            raise ConfigError(f"daemons.{dname}.relay.verify_tls: expected true or false")
         out["daemons"][str(dname)] = entry
+    clash = relay_verify_clash(out["daemons"])
+    if clash:
+        raise ConfigError(clash)
     if raw.get("name") is not None:
         if not isinstance(raw["name"], str) or not NAME_RE.match(raw["name"]):
             raise ConfigError("name: 1-64 of [A-Za-z0-9._-]")
@@ -454,6 +462,57 @@ def apply_remote_change(cfg: Dict[str, Any], request: Any, *,
     if errors:
         return cfg, errors
     return _apply(cfg, clean, daemon, now), []
+
+
+def effective_verify_tls(entry: Dict[str, Any]) -> bool:
+    """Whether a daemon entry verifies its TLS certificate. The one reader:
+    a relay entry's ``relay.verify_tls`` when it is set, else the entry's own
+    ``verify_tls`` (the LAN address), else true. The uplink, ``worker daemons``
+    and the settings page all read it through here."""
+    relay = entry.get("relay")
+    if isinstance(relay, dict) and "verify_tls" in relay:
+        return bool(relay["verify_tls"])
+    return bool(entry.get("verify_tls", True))
+
+
+def relay_verify_clash(daemons: Dict[str, Any]) -> Optional[str]:
+    """Why these daemons cannot coexist, or None. Relay daemons that share one
+    (url, token) share one uplink, and the uplink is keyed by that pair plus
+    verify_tls; two different verify_tls values on the pair would replace each
+    other's uplink on every call. So they must agree."""
+    seen: Dict[tuple, tuple] = {}
+    for dname, entry in daemons.items():
+        relay = entry.get("relay")
+        if not isinstance(relay, dict) or not relay.get("url"):
+            continue
+        key = (relay.get("url"), relay.get("token"))
+        verify = effective_verify_tls(entry)
+        if key in seen and seen[key][1] != verify:
+            return (f"daemons.{dname} and daemons.{seen[key][0]} use the same relay "
+                    f"and token with different verify_tls; set the same value on both "
+                    f"(claunch worker config daemon-verify-tls {dname} on|off, or "
+                    f"add-daemon --no-verify-tls for a new entry)")
+        seen.setdefault(key, (dname, verify))
+    return None
+
+
+def set_verify_tls(cfg: Dict[str, Any], daemon: str, verify: bool) -> Dict[str, Any]:
+    """Local setting: whether ``daemon``'s certificate is verified. It is
+    written where :func:`effective_verify_tls` reads it. Not a remote field:
+    ``apply_remote_change`` rejects it (``daemons`` is in NON_REMOTE_FIELDS and
+    ``verify_tls`` is not a policy field)."""
+    if daemon not in cfg["daemons"]:
+        raise KeyError(daemon)
+    new = copy.deepcopy(cfg)
+    entry = new["daemons"][daemon]
+    if isinstance(entry.get("relay"), dict):
+        entry["relay"]["verify_tls"] = bool(verify)
+    else:
+        entry["verify_tls"] = bool(verify)
+    clash = relay_verify_clash(new["daemons"])
+    if clash:
+        raise ConfigError(clash)
+    return new
 
 
 def set_remote_edit(cfg: Dict[str, Any], daemon: str, allowed: bool) -> Dict[str, Any]:

@@ -56,16 +56,24 @@ class LanTransport:
 
     kind = "lan"
 
-    def __init__(self, url: str, *, session_factory=None) -> None:
+    def __init__(self, url: str, *, session_factory=None, verify_tls: bool = True) -> None:
         self.url = url.rstrip("/")
         self._factory = session_factory
+        self.verify_tls = verify_tls
         self._session = None
 
     async def _client(self):
         if self._session is None or self._session.closed:
             import aiohttp
 
-            self._session = (self._factory or aiohttp.ClientSession)()
+            if self._factory is not None:
+                self._session = self._factory()
+            elif self.verify_tls:
+                self._session = aiohttp.ClientSession()
+            else:
+                # verify_tls false: an https LAN daemon with a self-signed certificate.
+                self._session = aiohttp.ClientSession(
+                    connector=aiohttp.TCPConnector(ssl=False))
         return self._session
 
     async def call(self, path: str, body: dict, *, token: Optional[str] = None,
@@ -165,19 +173,30 @@ class RelayHub:
     async def uplink(self, relay: dict):
         from .daemon.relay_uplink import RelayUplink
 
-        key = (relay.get("url"), relay.get("token"))
+        verify = bool(relay.get("verify_tls", True))
+        key = (relay.get("url"), relay.get("token"), verify)
+        # The same relay with the other verify_tls setting is an old connection:
+        # close it (and wait for its task to end) before the new one registers,
+        # so the worker never holds two registrations under one name.
+        stale = [k for k in self._uplinks if k[:2] == key[:2] and k != key]
+        for old in stale:
+            self._uplinks.pop(old).stop()
+            task = self._tasks.pop(old)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         up = self._uplinks.get(key)
         if up is None:
             port = await self._local()
             up = RelayUplink(url=relay["url"], token=relay["token"], name=self.backend_name,
                              local_host="127.0.0.1", local_port=port,
-                             verify_tls=bool(relay.get("verify_tls", True)))
+                             verify_tls=verify)
             self._uplinks[key] = up
             self._tasks[key] = asyncio.ensure_future(up.run())
         deadline = asyncio.get_running_loop().time() + self.CONNECT_WAIT
         while not up.connected:
             if asyncio.get_running_loop().time() >= deadline:
-                raise Unreachable(f"relay {relay.get('url')}: not registered")
+                reason = up.last_error or "not registered"
+                raise Unreachable(f"relay {relay.get('url')}: {reason}")
             await asyncio.sleep(0.1)
         return up
 
@@ -207,13 +226,16 @@ class _suppress:
 def transport_for(entry: dict, hub_factory) -> Any:
     """The transport a daemon entry asks for: ``url`` -> LAN, ``relay`` ->
     relay (``hub_factory()`` builds the shared hub on first use)."""
+    from .worker_config import effective_verify_tls
+
+    verify = effective_verify_tls(entry)
     relay = entry.get("relay")
     if isinstance(relay, dict) and relay.get("url"):
         backend = relay.get("backend") or ""
         if not backend:
             raise ValueError("a relay daemon needs its backend name (relay.backend)")
-        return RelayTransport(hub_factory(), relay, backend)
+        return RelayTransport(hub_factory(), dict(relay, verify_tls=verify), backend)
     url = entry.get("url")
     if not url:
         raise ValueError("a daemon needs a url or a relay")
-    return LanTransport(url)
+    return LanTransport(url, verify_tls=verify)
