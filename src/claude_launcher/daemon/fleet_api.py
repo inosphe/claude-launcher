@@ -154,6 +154,7 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
             proposals: Optional[fleet_proposals.FleetProposals] = None,
             board: Optional[Callable[[str], object]] = None,
             http_probe: Optional[fleet_preflight.HttpProbe] = None,
+            planner_probe: Optional[fleet_preflight.PlannerProbe] = None,
             queue: Optional[milestone_queue.MilestoneQueue] = None,
             queue_timer: bool = True):
     """Add the routes. ``backend(doc, board_dir, app=, loop=, actor=)``
@@ -161,7 +162,8 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
     proposal store (default: one in memory, without a terminal to tell); its
     thread mirror is wired here when it has none. ``board(board_dir)`` is the
     board a preset's candidates and checks read (default: ``claunch beads``
-    there), ``http_probe(url)`` the ``http`` check's request. ``queue`` is
+    there), ``http_probe(url)`` the ``http`` check's request,
+    ``planner_probe(planner)`` the ``planner`` check's (claunch-571cs). ``queue`` is
     the milestone queue (default: one in memory); ``queue_timer`` False keeps
     the daemon's periodic look at it off (tests call
     ``app["milestone_queue_tick"]`` themselves)."""
@@ -257,7 +259,8 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
                      "check": c.get("check"), "severity": "error", "ok": False, "detail": err}
                     for c in doc.get("preflight") or []]
         else:
-            rows = fleet_preflight.preflight(doc, launch, b, http=http_probe, base_dir=where)
+            rows = fleet_preflight.preflight(doc, launch, b, http=http_probe,
+                                             planner_check=planner_probe, base_dir=where)
         # A failed warning row is shown and does not stop the launch
         # (claunch-2qae0); ``ok`` is "nothing blocks".
         return {"checks": rows, "ok": not fleet_preflight.blocking(rows),

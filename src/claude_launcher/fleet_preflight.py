@@ -18,6 +18,7 @@ The board is anything with :class:`milestone.CliBoard`'s ``run`` /
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -29,13 +30,17 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import yaml
 
-from . import fleet, milestone, pool_setup, tls, workspec, workspec_import
+from . import (fleet, milestone, planner_http, planner_token, pool_setup, tls, workspec,
+               workspec_import)
 
 _EPIC_REF = re.compile(r"^spec:(.+):" + re.escape(workspec.MILESTONE_KEY) + r"$")
 #: Seconds the ``http`` check waits for an answer.
 HTTP_TIMEOUT = 3.0
 
 HttpProbe = Callable[[str], Tuple[bool, str]]
+#: The ``planner`` check's request: the epic's planner block in, ``(ok,
+#: detail)`` out (:func:`planner_probe`; tests pass a fake).
+PlannerProbe = Callable[[dict], Tuple[bool, str]]
 
 
 def _rows(data) -> List[dict]:
@@ -331,6 +336,101 @@ def http_probe(url: str) -> Tuple[bool, str]:
         return False, f"{url}: {reason}{note}"
 
 
+#: The read the ``planner`` check makes: a GET of the planner contract that
+#: needs the machine token like every other call (gds6-8mndu
+#: milestone-progress v1, the Fleet status panel's own read).
+PLANNER_PROBE_PATH = planner_http.PROGRESS_PATH
+#: Where a person puts the token (claunch-vmll8: the dashboard's Settings page
+#: stores it in the daemon's directory; the variable wins over it).
+TOKEN_GUIDE = (f"claunch Settings 의 planner 토큰에 gds6 기계 토큰(GDS6_MACHINE_TOKEN)을 "
+               f"넣는다 (또는 {planner_token.TOKEN_ENV})")
+
+
+def _json_of(body: bytes):
+    try:
+        return json.loads(body.decode("utf-8", "replace"))
+    except ValueError:
+        return None
+
+
+def planner_probe(planner: dict, *, opener: Optional[planner_http.Opener] = None,
+                  environ=None, timeout: float = HTTP_TIMEOUT) -> Tuple[bool, str]:
+    """Whether the scheduler's first planner call will get an answer
+    (claunch-571cs): ``GET <server>/w/<workspace>`` :data:`PLANNER_PROBE_PATH`
+    with the machine token the scheduler sends (:func:`planner_token.resolve`),
+    passed only on a JSON 2xx.
+
+    A relay in front of gds6 answers a call without a token with its login
+    page -- HTTP 200 ``text/html`` -- which the old ``http`` check counted as
+    an answer, and the scheduler then failed at its first scan with "the
+    answer is not JSON". The detail starts with the reason, one of:
+    ``planner 토큰 미설정`` (no token source; the call was made anyway, so a
+    same-host gds6 that lets loopback through without one still passes),
+    ``planner 토큰을 읽을 수 없다`` (a source is set but unusable),
+    ``relay 로그인 관문`` (an HTML page or ``X-Relay-Auth`` with a token),
+    ``gds6 가 planner 토큰을 거절했다`` (401 without ``X-Relay-Auth``),
+    ``연결 불가`` (refused, timed out, a relay 502/504), ``TLS`` (the
+    certificate is not trusted) -- or the HTTP status of any other refusal.
+    The token itself is never in a detail."""
+    server = str((planner or {}).get("server") or "")
+    workspace = str((planner or {}).get("workspace") or "")
+    try:
+        url = planner_http._base(server, workspace) + PLANNER_PROBE_PATH
+    except ValueError as exc:
+        return False, str(exc)
+    try:
+        token, source = planner_token.resolve(environ)
+    except planner_token.TokenError as exc:
+        return False, f"planner 토큰을 읽을 수 없다: {exc} — {TOKEN_GUIDE}"
+    _context, skipped = tls.context_for(url)
+    note = f" ({tls.SKIPPED_NOTE})" if skipped else ""
+    req = urllib.request.Request(url, method="GET", headers={"Accept": "application/json"})
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with (opener or planner_http._open)(req, timeout) as res:  # type: ignore[attr-defined]
+            status, headers, body = getattr(res, "status", 200), res.headers, res.read()
+    except urllib.error.HTTPError as exc:
+        status, headers = exc.code, exc.headers
+        body = exc.read() if exc.fp else b""
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        reason = getattr(exc, "reason", exc)
+        if tls.is_cert_failure(exc):
+            return False, (f"TLS: {url} 의 인증서를 신뢰할 수 없다: {reason} — 사내 자체 서명이면 "
+                           f".claunch.yaml 의 tls_skip_verify_hosts 에 주소를 넣는다")
+        return False, f"연결 불가: {url}: {reason}{note}"
+    get = (headers.get if headers is not None else (lambda _k, _d=None: None))
+    ctype = str(get("Content-Type") or "").split(";")[0].strip().lower()
+    relay = get("X-Relay-Auth")
+    data = _json_of(body)
+    markup = body.decode("utf-8", "replace").lstrip().startswith("<")
+    html = ctype == "text/html" or (data is None and markup)
+    sent = f"planner 토큰: {source}" if token else "planner 토큰 없음"
+    if 200 <= status < 300 and data is not None and not relay:
+        how = sent if token else "planner 토큰 없이 통과(같은 호스트)"
+        return True, f"HTTP {status} JSON ({how}){note}"
+    msg = data.get("error") if isinstance(data, dict) else ""
+    msg = f": {msg}" if msg else ""
+    if not token and (relay or html or status == 401):
+        what = ("relay 로그인 관문이 답했다" if relay or html
+                else "gds6 가 토큰 없는 요청을 거절했다")
+        return False, (f"planner 토큰 미설정: {what} (HTTP {status} {ctype or '?'}{msg}). "
+                       f"다른 호스트의 gds6 는 기계 토큰이 있어야 답한다 — {TOKEN_GUIDE}{note}")
+    if relay or html:
+        return False, (f"relay 로그인 관문: 토큰을 실은 요청도 relay 의 로그인 페이지로 돌아왔다 "
+                       f"(HTTP {status} {ctype or '?'}{', X-Relay-Auth' if relay else ''}). "
+                       f"relay 가 Bearer 요청을 gds6 로 넘기는지(bearer_passthrough) 확인한다{note}")
+    if status == 401:
+        return False, (f"gds6 가 planner 토큰을 거절했다 (HTTP 401{msg}, {sent}). "
+                       f"Settings 의 planner 토큰을 gds6 의 GDS6_MACHINE_TOKEN 과 맞춘다{note}")
+    if status in (502, 504) and not msg:
+        return False, f"연결 불가: relay 가 gds6 에 닿지 못했다 (HTTP {status}){note}"
+    if 200 <= status < 300:
+        return False, (f"JSON 이 아닌 응답 (HTTP {status} {ctype or '?'}): planner.server 가 "
+                       f"gds6 주소인지 확인한다{note}")
+    return False, f"HTTP {status}{msg} ({url}, {sent}){note}"
+
+
 def blocking(rows: List[dict]) -> List[dict]:
     """The rows that keep a launch from starting: failed and not a
     ``warning`` (claunch-2qae0)."""
@@ -338,12 +438,14 @@ def blocking(rows: List[dict]) -> List[dict]:
 
 
 def preflight(doc: dict, launch: dict, board, *, http: Optional[HttpProbe] = None,
+              planner_check: Optional[PlannerProbe] = None,
               base_dir: str = "") -> List[dict]:
     """Each declared check, measured: ``{id, label, check, severity, ok,
     detail}``. A value whose placeholder has nothing to fill (no epic, so no
     planner) fails with what was missing -- a check never passes on an empty
     value. A failed ``warning`` row does not stop the launch (:func:`blocking`)."""
     http = http or http_probe
+    planner_check = planner_check or planner_probe
     launch = fleet.normalize_inputs(doc, launch)
     inputs = {k: str(v) for k, v in (launch.get("inputs") or {}).items()}
     planner, planner_error = planner_for(doc, launch, board)
@@ -368,6 +470,14 @@ def preflight(doc: dict, launch: dict, board, *, http: Optional[HttpProbe] = Non
         if kind == "candidate-test":
             row["ok"], row["detail"] = _candidate_test(planner, planner_error, spec=inputs.get("epic", ""),
                                                        base_dir=base_dir)
+            out.append(row)
+            continue
+        if kind == "planner":
+            if planner is None:
+                why = "no value for planner.server, planner.workspace"
+                row["detail"] = f"{why} ({planner_error})" if planner_error else why
+            else:
+                row["ok"], row["detail"] = planner_check(planner)
             out.append(row)
             continue
         value, missing = _render(str(c.get("value") or ""), inputs, planner)

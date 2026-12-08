@@ -115,7 +115,12 @@ PLANNER_SHOWN = (
 #: integration/base branch of the chosen workspace's repository (its
 #: registered directory, claunch-2qae0) that names a command or a default for
 #: some platform (the platform is chosen where integrate runs).
-CHECKS = ("epic", "which", "http", "path", "candidate-test")
+#: ``planner`` (claunch-571cs): the epic's planner server answers a contract
+#: GET with the machine token the scheduler will send -- a JSON 2xx, not any
+#: answer: a relay's login page (HTTP 200 HTML) or gds6 refusing the token
+#: (401) fails, and the detail says which, so a missing token stops the launch
+#: instead of the scheduler's first scan (``fleet_preflight.planner_probe``).
+CHECKS = ("epic", "which", "http", "path", "candidate-test", "planner")
 #: What a failed check does to the launch (claunch-2qae0). ``error`` (the
 #: default): the launch cannot start. ``warning``: the row is shown failed and
 #: the launch starts anyway -- for a value the run can do without at start
@@ -220,9 +225,8 @@ preflight:
     check: epic
     input: epic
   - id: planner-server
-    label: planner.server 가 응답한다
-    check: http
-    value: "{planner.server}"
+    label: planner.server 가 planner 토큰으로 응답한다(JSON)
+    check: planner
   - id: candidate-test
     label: 병합 후보 시험 명령이 있다 (저장소 .claunch/pool.yaml 의 test, 또는 에픽의 candidate_test)
     check: candidate-test
@@ -551,7 +555,7 @@ def _declaration_errors(doc: dict) -> List[str]:
         elif kind == "epic":
             if c.get("input") not in names:
                 errs.append(f"{where}.input: the declared input that holds the spec name")
-        elif kind == "candidate-test":
+        elif kind in ("candidate-test", "planner"):
             pass  # reads the planner block itself: no value
         elif not isinstance(c.get("value"), str) or not c["value"].strip():
             errs.append(f"{where}.value: required for a {kind} check")

@@ -19,7 +19,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from claude_launcher import cli_spec, fleet, workspec_import
 from claude_launcher.daemon import fleet_api, fleet_launches, fleet_proposals, spec_api
-from test_fleet_declaration import _ok_http, _planner, _workspace
+from test_fleet_declaration import _ok_http, _ok_planner, _planner, _planner_up_but, _workspace
 from test_milestone import FakeBoard
 from test_workspec_import import FakeBackend
 from test_workspec_milestone import milestone_spec
@@ -67,12 +67,13 @@ class Manager:
         return self.sessions[name]
 
 
-def _app(board, *, store=None, manager=None, spec=False, backend=None, http=_ok_http):
+def _app(board, *, store=None, manager=None, spec=False, backend=None, http=_ok_http,
+         planner=_ok_planner):
     app = web.Application()
     if manager is not None:
         app["manager"] = manager
     fleet_api.install(app, backend=lambda *a, **k: FakeBackend(), proposals=store,
-                      board=lambda _d: board, http_probe=http)
+                      board=lambda _d: board, http_probe=http, planner_probe=planner)
     if spec:
         spec_api.install(app, backend=backend or (lambda doc, b: FakeBackend()))
     return app
@@ -181,8 +182,8 @@ def test_a_proposal_that_could_not_start_is_refused_and_the_import_stands(home, 
     b.rows["E"]["description"] = (f"{workspec_import.PLANNER_HEADING}\n"
                                   + workspec_import.planner_block(planner))
     store = fleet_proposals.FleetProposals()
-    down = lambda u: (u != "http://down.test", u)  # noqa: E731
-    out = _app(b, store=store, http=down)["fleet_import_proposal"](_doc())
+    out = _app(b, store=store, planner=_planner_up_but("http://down.test"))[
+        "fleet_import_proposal"](_doc())
     assert out["status"] == "refused" and out["why"].startswith("preflight failed")
     assert [c["id"] for c in out["preflight"] if not c["ok"]] == ["planner-server"]
     assert store.list() == []
