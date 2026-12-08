@@ -135,18 +135,26 @@ class State:
     def set_daemon_verify(self, name: str, verify: Any) -> Dict[str, Any]:
         if not isinstance(verify, bool):
             return {"ok": False, "errors": ["verify_tls must be true or false"]}
-        missing = []
+        missing: list = []
+        refused: list = []
 
         def edit(cfg):
+            # A clash with another daemon's verify_tls is the user's input, so
+            # it is refused here (422 at the caller), not raised as a 500.
             try:
                 return wc.set_verify_tls(cfg, name, verify)
             except KeyError:
                 missing.append(name)
                 return None
+            except wc.ConfigError as exc:
+                refused.append(str(exc))
+                return None
 
         wc.update(edit, self.file)
         if missing:
             return {"ok": False, "errors": [f"unknown daemon {name!r}"]}
+        if refused:
+            return {"ok": False, "errors": refused}
         return {"ok": True}
 
     def change(self, values: Any) -> Dict[str, Any]:

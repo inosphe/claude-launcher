@@ -160,6 +160,37 @@ def test_two_daemons_on_one_relay_token_must_agree_on_verify_tls():
         wc.set_verify_tls(cfg, "a", False)
 
 
+def test_a_clash_at_add_daemon_is_an_error_line_and_writes_nothing(capsys):
+    run(capsys, "add-daemon", "--relay", "wss://r/", "--relay-token", "t", "--backend", "a",
+        "--no-verify-tls")
+    before = wc.path().read_text()
+    rc, out, err = run(capsys, "add-daemon", "--relay", "wss://r/", "--relay-token", "t", "--backend", "b")
+    assert rc == 2
+    assert err.startswith("error: ") and "same relay and token" in err
+    assert "Traceback" not in err and out == ""
+    assert wc.path().read_text() == before
+    assert "b" not in wc.load()["daemons"]
+
+
+def test_a_clash_at_daemon_verify_tls_is_an_error_line_and_keeps_the_value(capsys):
+    run(capsys, "add-daemon", "--relay", "wss://r/", "--relay-token", "t", "--backend", "a")
+    run(capsys, "add-daemon", "--relay", "wss://r/", "--relay-token", "t", "--backend", "b")
+    rc, _, err = run(capsys, "config", "daemon-verify-tls", "a", "off")
+    assert rc == 2
+    assert err.startswith("error: ") and "same relay and token" in err and "Traceback" not in err
+    assert wc.effective_verify_tls(wc.load()["daemons"]["a"]) is True
+
+
+def test_a_settings_page_clash_is_refused_as_input_not_raised(tmp_path):
+    file = tmp_path / "config.json"
+    wc.save(wc.normalize({"daemons": {"a": {"relay": {"url": "u", "token": "t", "backend": "a"}},
+                                      "b": {"relay": {"url": "u", "token": "t", "backend": "b"}}}}), file)
+    reading = wp.Reading(cpu_pct=10, mem_available_mb=16000, idle_seconds=900, cpus=8)
+    state = wset.State(file=file, measure=lambda: reading, status=lambda: None)
+    result = state.set_daemon_verify("a", False)
+    assert result["ok"] is False and "same relay and token" in result["errors"][0]
+
+
 # ---- (d) uplink rebuild and certificate failure text --------------------- #
 
 class FakeUplink:

@@ -489,7 +489,9 @@ def relay_verify_clash(daemons: Dict[str, Any]) -> Optional[str]:
         verify = effective_verify_tls(entry)
         if key in seen and seen[key][1] != verify:
             return (f"daemons.{dname} and daemons.{seen[key][0]} use the same relay "
-                    f"and token with different verify_tls; set the same value on both")
+                    f"and token with different verify_tls; set the same value on both "
+                    f"(claunch worker config daemon-verify-tls {dname} on|off, or "
+                    f"add-daemon --no-verify-tls for a new entry)")
         seen.setdefault(key, (dname, verify))
     return None
 

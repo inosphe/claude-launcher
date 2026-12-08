@@ -163,7 +163,11 @@ def _cmd_daemon_verify_tls(args) -> int:
             missing.append(args.name)
             return None
 
-    wc.update(change)
+    try:
+        wc.update(change)
+    except wc.ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if missing:
         print(f"error: daemon {args.name!r} is not registered with this worker", file=sys.stderr)
         return 2
@@ -218,7 +222,11 @@ def _cmd_add_daemon(args) -> int:
         cfg["daemons"][key] = entry
         return cfg
 
-    wc.update(change)
+    try:
+        wc.update(change)
+    except wc.ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if exists:
         print(f"error: daemon {key!r} is already configured (--replace to start over)", file=sys.stderr)
         return 2
