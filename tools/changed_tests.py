@@ -1886,10 +1886,45 @@ def worktree_tree(repo: Path) -> str:
     Side effect worth knowing: ``add -A`` writes blobs for uncommitted files
     into the object database, the way ``git stash create`` does. They are
     loose objects nothing references, and gc collects them.
+
+    The scratch index is seeded from ``HEAD`` before ``add -A`` (claunch-9k0nf
+    follow-up). An index with no entries at all has no modes to carry, so
+    ``add`` supplies ``100644`` for every path -- including the ones a commit
+    records as ``100755``. On a checkout with ``core.fileMode=false`` (set
+    repo-wide here) git never consults the disk's executable bit, so the two
+    trees differ in the mode column and nothing else. Measured on this
+    repository: :func:`worktree_tree` returned ``43de1a48`` where
+    ``git merge-tree --write-tree`` -- the tree
+    :mod:`claude_launcher.gates.merge_ready` requires a receipt to name --
+    returned ``20699571``, and ``git ls-tree -r`` on the pair differed in
+    exactly three entries, all mode-only: ``misc/profile_daemon.sh``,
+    ``tools/capture_daemon_stall.sh`` and ``tools/install_freethreaded.sh``,
+    ``100755`` in the commits against ``100644`` from ``add -A``, identical
+    blobs. ``git -c core.fileMode=true add -A`` writes the same ``100644``,
+    so the setting is not a usable workaround; ``git update-index
+    --chmod=+x`` is the only thing that sets the bit here. That is why the
+    axis moved to where the commit already keeps it rather than being
+    normalised on the other side.
+
+    Seeding is ``read-tree HEAD``, not a copy of the real index: it carries
+    the recorded modes (and nothing about the stat cache, which is what the
+    paragraphs above refuse), so the racy-timestamp failure they document
+    stays out. Verified on the same fixture: a same-size rewrite with its
+    mtime put back is still hashed from disk, and ``add -A`` still drops a
+    deleted path and adds an untracked one. A path that is new here and not
+    in ``HEAD`` gets ``100644`` in both trees, which is the value the commit
+    will record.
     """
     with tempfile.TemporaryDirectory() as tmp:
         index = Path(tmp) / "index"      # absent on purpose: see above
         env = dict(os.environ, GIT_INDEX_FILE=str(index))
+        # A repository with no commit yet has nothing to read; the empty
+        # start is then the whole of what there is, and that is what the
+        # commit will record too.
+        try:
+            _git(repo, "read-tree", "HEAD", env=env)
+        except LookupError:
+            pass
         _git(repo, "add", "-A", env=env)
         return _git(repo, "write-tree", env=env)
 

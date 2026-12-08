@@ -447,6 +447,113 @@ def test_a_module_with_a_twin_also_pulls_in_its_other_importers(repo):
     assert _select(repo) == ["tests/test_mesh.py", "tests/test_mesh_wire.py"]
 
 
+def _tree_listing(repo: Path, tree: str) -> dict:
+    """``{path: (mode, blob)}`` for a tree hash."""
+    listing = {}
+    for line in _git(repo, "ls-tree", "-r", tree).splitlines():
+        meta, path = line.split("\t", 1)
+        mode, _kind, blob = meta.split()
+        listing[path] = (mode, blob)
+    return listing
+
+
+def test_the_receipt_tree_is_the_tree_the_merge_writes(repo):
+    """The receipt's ``tree`` and the gate's landing tree are one axis.
+
+    ``claude_launcher.gates.merge_ready`` requires a targeted receipt whose
+    ``tree`` equals ``git merge-tree --write-tree <base> <tip>`` exactly, so
+    a receipt computed any other way owes that value the same hash. They did
+    not agree here (claunch-9k0nf follow-up): the receipt started from an
+    EMPTY scratch index, and an index with no entries has no modes to carry,
+    so ``add -A`` wrote ``100644`` for paths a commit records as ``100755``.
+    On this checkout ``core.fileMode`` is ``false``, so git never consults
+    the disk's executable bit at all and the two trees differ in the mode
+    column and nothing else. Measured on the repository this case copies:
+    ``worktree_tree`` ``43de1a48`` against the gate's ``20699571``, three
+    entries apart, all mode-only with identical blobs.
+
+    The comparison is made on a *clean* worktree, where the answer is
+    knowable in advance: the merge of the base with this branch writes this
+    branch's tree, and that is the value the receipt must name. It is a
+    whole-tree comparison rather than a spot check of the mode column,
+    because an axis is only the same axis if every entry agrees.
+    """
+    exec_path = "tools/install_freethreaded.sh"
+    _write(repo, exec_path, "#!/bin/sh\necho hi\n")
+    _git(repo, "add", "-A")
+    # ``update-index --chmod`` is the only way to set the bit on a machine
+    # whose checkout cannot report it; ``-c core.fileMode=true`` does not,
+    # measured, and without this the case would model no mode at all.
+    _git(repo, "update-index", "--chmod=+x", exec_path)
+    _git(repo, "commit", "-q", "-m", "a script that is executable")
+
+    receipt_tree = changed_tests.worktree_tree(repo)
+    merged = subprocess.run(
+        ["git", "-C", str(repo), "merge-tree", "--write-tree", "master", "HEAD"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    assert merged.returncode == 0, merged.stderr
+    assert receipt_tree == merged.stdout.splitlines()[0].strip()
+    assert _tree_listing(repo, receipt_tree)[exec_path][0] == "100755"
+
+
+def test_a_path_deleted_from_the_worktree_leaves_the_seeded_index(repo):
+    """Seeding from ``HEAD`` must not leave a ghost of a deleted path.
+
+    The seed describes what ``HEAD`` contains; a file removed from the
+    worktree is still in that description until ``add -A`` records the
+    removal. If the removal did not reach the index, ``write-tree`` would
+    name a tree carrying a file that is no longer there -- one the merge
+    would not write, so the receipt would answer for the wrong axis again
+    and for content nobody has.
+    """
+    _write(repo, "tools/vanishing.py", "gone = 1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "a file that will go")
+    (repo / "tools/vanishing.py").unlink()
+
+    receipt_tree = changed_tests.worktree_tree(repo)
+    assert "tools/vanishing.py" not in _tree_listing(repo, receipt_tree)
+
+    # The merge-tree side of the axis is deliberately not compared here: the
+    # file is still in ``HEAD``, so a merge of commits still carries it, and
+    # the two are only meant to agree once the deletion is committed. That
+    # agreement is what ``test_the_receipt_tree_is_the_tree_the_merge_writes``
+    # states on a clean worktree.
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "the file is gone")
+    merged = subprocess.run(
+        ["git", "-C", str(repo), "merge-tree", "--write-tree", "master", "HEAD"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    assert merged.returncode == 0, merged.stderr
+    assert changed_tests.worktree_tree(repo) == merged.stdout.splitlines()[0].strip()
+
+
+def test_a_path_new_in_the_worktree_is_100644_in_the_receipt_tree(repo):
+    """Seeding the scratch index must not reach a path the seed cannot know.
+
+    A ``read-tree HEAD`` start describes the tracked files; a path that is
+    only in the worktree is not among them, so ``add -A`` supplies its mode.
+    ``100644`` is the right answer: it is what a commit of this file records,
+    and the gate's landing tree carries the same value. A test that only
+    looked at the mode-carrying path would not notice this branch at all.
+    """
+    _write(repo, "tools/brand_new.py", "z = 3\n")
+
+    receipt_tree = changed_tests.worktree_tree(repo)
+    assert _tree_listing(repo, receipt_tree)["tools/brand_new.py"][0] == "100644"
+
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "a new file")
+    merged = subprocess.run(
+        ["git", "-C", str(repo), "merge-tree", "--write-tree", "master", "HEAD"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    assert merged.returncode == 0, merged.stderr
+    assert receipt_tree == merged.stdout.splitlines()[0].strip()
+
+
 @pytest.mark.parametrize(
     "statement",
     [

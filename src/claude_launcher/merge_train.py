@@ -396,16 +396,27 @@ def rev(repo: str, spec: str) -> Optional[str]:
 
 
 def ensure_commit(repo: str, tip: str, branch: str = "", remote: str = "origin") -> bool:
-    """Whether ``tip`` is in the checkout's object store, fetching ``branch``
-    from ``remote`` when it is not (a PR row's tip may live on the remote only)."""
-    if rev(repo, tip) == tip:
+    """Whether ``tip`` names a commit in the checkout's object store, fetching
+    ``branch`` from ``remote`` when it does not (a PR row's tip may live on the
+    remote only).
+
+    The test is whether :func:`rev` resolves the spec at all, not whether what
+    it returns equals the string it was given: ``rev-parse`` always answers
+    with the full 40 characters, so comparing that answer to the row's own
+    string is false for every abbreviated tip however many times it is
+    retried. claunch-9k0nf measured a landing row stored as ``819ad0886045``
+    and six trains that exited 2 on it, the fetch-then-recheck path included.
+    Normalising the tip where a row is enqueued was the alternative and was
+    not taken: it leaves every row already stored short unresolved, and the
+    other paths that write a row would each have to remember to do it."""
+    if rev(repo, tip) is not None:
         return True
     if branch:
         try:
             _git(repo, "fetch", "--quiet", remote, f"refs/heads/{branch}", timeout=300)
         except (OSError, subprocess.SubprocessError):
             return False
-    return rev(repo, tip) == tip
+    return rev(repo, tip) is not None
 
 
 def prune_train_refs(repo: str, keep: Iterable[str]) -> List[str]:
