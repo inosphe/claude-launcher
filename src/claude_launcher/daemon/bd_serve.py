@@ -146,6 +146,10 @@ WEDGE_RESTART_MIN_INTERVAL = 300.0
 #: How long the thread dump may take to reach the serve's log after SIGQUIT.
 WEDGE_DUMP_WAIT = 2.0
 
+#: A Go dump arrives in several writes. The dump is complete once the log has
+#: not grown for this long after the first goroutine line appeared.
+WEDGE_DUMP_QUIET = 0.3
+
 #: A thread dump written beside the board, named by UTC time; the newest
 #: :data:`WEDGE_DUMP_KEEP` are kept and one dump is cut at
 #: :data:`WEDGE_DUMP_MAX_BYTES`.
@@ -1118,6 +1122,9 @@ class ServeManager:
         The dump is taken first because the restart destroys what it shows:
         SIGQUIT makes ``bd`` (Go) write every goroutine's stack to stderr,
         which the drain already keeps in the serve log, and it then exits --
+        (a serve adopted after a daemon restart has no drain: it is still
+        signalled, because the restart that follows replaces it either way,
+        and the dump is then reported as not taken.)
         so :meth:`restart` finds a dead process, which it handles like any
         other stopped one. The dump is the evidence for a report to ``bd``
         about why it stopped accepting connections.
@@ -1165,10 +1172,18 @@ class ServeManager:
             log.warning("bd serve: cannot signal pid %s for a dump: %s", pid, exc)
             return None
         text = ""
-        deadline = self._clock() + WEDGE_DUMP_WAIT
+        now = self._clock()
+        deadline = now + WEDGE_DUMP_WAIT
+        changed_at = now
         while True:
-            text = _log_tail_since(logfile, before)
-            if "goroutine" in text or self._clock() >= deadline:
+            seen = _log_tail_since(logfile, before)
+            now = self._clock()
+            if seen != text:
+                text, changed_at = seen, now
+            # Done when the dump has started and then stopped growing (Go
+            # exits after writing it), or when the wait is used up.
+            if ("goroutine" in text and now - changed_at >= WEDGE_DUMP_QUIET) \
+                    or now >= deadline:
                 break
             self._sleep(0.05)
         if not text.strip():

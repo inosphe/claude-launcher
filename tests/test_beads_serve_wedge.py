@@ -95,6 +95,29 @@ def test_a_stuck_serve_costs_one_wait_and_the_family_still_comes_back(
     assert not board.backend_for(tmp_path).serves(tmp_path)
 
 
+def test_the_parent_read_that_times_out_is_answered_by_br_not_an_empty_list(
+        tmp_path, monkeypatch, hang):
+    """``family`` reads the parent direction first, and that is the read that
+    meets the stuck serve. Its answer must come from ``br`` (here: ``c-1``
+    has the parent ``p-0``), not be the empty list a failed read used to
+    become -- the previous test's ``br`` gave nothing for that direction and
+    so could not tell the two apart."""
+    board = beads_mod.Board(None, root_for=lambda cwd: tmp_path,
+                            bd_serve_for=lambda name: hang.url)
+
+    async def fake_br(root, args, **kw):
+        if args[:2] == ["dep", "list"] and "--direction" in args:
+            direction = args[args.index("--direction") + 1]
+            if direction == "down" and args[2] == "c-1":
+                return [{"issue_id": "c-1", "depends_on_id": "p-0",
+                         "type": "parent-child"}]
+        return []
+
+    monkeypatch.setattr(board, "br", fake_br)
+    family = asyncio.run(board.family(tmp_path, "c-1"))
+    assert [a["id"] for a in family["ancestors"]] == ["p-0"], family
+
+
 def test_the_stuck_mark_is_reported_once_with_the_serve_url(
         tmp_path, monkeypatch, hang):
     board, _ = _board(tmp_path, monkeypatch, hang.url)
@@ -218,6 +241,43 @@ def test_a_serve_that_exits_on_sigquit_is_restarted_like_any_stopped_one(
     manager._killpg = lambda pgid: True          # the group is already gone
     assert manager.recover_wedged("alpha", ref, "") == "restarted"
     assert manager.state("alpha").state == "running"
+
+
+def test_the_dump_waits_for_the_log_to_stop_growing(tmp_path, monkeypatch):
+    """Go writes the stacks in several chunks; the file must hold all of
+    them, not the first one that mentions a goroutine."""
+    monkeypatch.setattr(beads_db, "set_bd_serve", lambda *a, **k: None)
+    fresh = FakeServe(lines=["bd serve: listening on http://127.0.0.1:45303\n"])
+    beads = Path(_ref(tmp_path).db).parent
+    log_file = bd_serve.log_path(beads)
+    chunks = ["goroutine 1 [running]:\nmain.accept()\n",
+              "goroutine 2 [select]:\nmain.serve()\n",
+              "goroutine 3 [IO wait]:\nnet.read()\n"]
+    sent = []
+
+    def send_quit(pid):
+        sent.append(pid)
+        with open(log_file, "a", encoding="utf-8") as fh:
+            fh.write(chunks[0])
+        return True
+
+    pending = list(chunks[1:])
+    ticks = [0.0]
+
+    def sleep(_s):
+        ticks[0] += 0.1
+        if pending:
+            with open(log_file, "a", encoding="utf-8") as fh:
+                fh.write(pending.pop(0))
+
+    manager, ref, beads, _, _ = _running(
+        tmp_path, send_quit=send_quit, spawned_serve=fresh,
+        clock=lambda: ticks[0])
+    manager._sleep = sleep
+    assert manager.recover_wedged("alpha", ref, "") == "restarted"
+    dump = sorted(beads.glob(bd_serve.WEDGE_DUMP_PREFIX + "*.txt"))[0].read_text()
+    for chunk in chunks:
+        assert chunk in dump, dump
 
 
 def test_a_failed_signal_still_restarts_without_a_dump(tmp_path, monkeypatch):
