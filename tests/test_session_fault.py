@@ -306,23 +306,23 @@ def test_no_window_of_the_catalogue_or_its_docs_reads_as_a_prompt():
     whole prompt screen reads as a prompt because it is one, and that is the
     reading docs/session-faults.md states as the accepted residue.
 
-    Scoped to the two approval patterns. The modal footer ("Enter to
-    confirm · Esc to cancel") is matched by its own pattern when a window
-    holds it -- a pre-existing reading this change does not touch, since a
-    window that IS that footer is indistinguishable from the prompt it came
-    from. Including every pattern would fail on the doc's own modal screen."""
+    Scoped to EVERY `awaiting_input` pattern, not just the two approval ones.
+    An earlier version filtered to the approvals and left the modal footer
+    pattern out, so the doc line that quotes that footer read as a prompt
+    while this test stayed green (fourth review round, claunch-xzaza.1).
+    Filtering by pattern was the same class of mistake as filtering by line:
+    the measurement has to cover what the kind actually reads."""
     import re
 
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[1]
     catalog = session_fault.default()
-    approval = [
+    guarded = [
         pattern for pattern in catalog.patterns_for("claude")
         if pattern.kind == "awaiting_input"
-        and ("Do you want to" in pattern.source or "3\\." in pattern.source)
     ]
-    assert len(approval) == 2, [p.source for p in approval]
+    assert len(guarded) == 3, [p.source for p in guarded]
 
     def quoted(lines):
         """True per line that sits inside a fence or a block scalar."""
@@ -357,7 +357,7 @@ def test_no_window_of_the_catalogue_or_its_docs_reads_as_a_prompt():
             if any(skip[index] for index, _ in chunk):
                 continue
             text = " ".join(line for _, line in chunk)
-            for pattern in approval:
+            for pattern in guarded:
                 if pattern.regex.search(text):
                     first = chunk[0][0] + 1
                     offenders.append(f"{name}:{first}: {chunk[0][1].strip()[:60]}")
