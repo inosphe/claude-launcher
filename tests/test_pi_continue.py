@@ -79,21 +79,47 @@ def _pi_home() -> Path:
     return harness_registry.get("pi").profile_home(prof.config_dir)
 
 
-def _short_cwd(tmp_path) -> Path:
-    """A cwd whose *path* is short enough for pi's per-cwd session directory.
+@pytest.fixture
+def short_root(tmp_path):
+    """A directory whose *path* is short, for pi's per-cwd session directories.
 
     ``pi_session_file`` names a directory after the whole cwd, with ``\\``,
     ``/`` and ``:`` folded to ``-`` (``--C--t--...--``). Under a long
     ``--basetemp`` that encoded copy, on top of ``<profile home>/sessions/``
     and the 36-character conversation id, goes past Windows' 260-character
     limit and every create dies with ``FileNotFoundError [WinError 206]``
-    (measured 2026-12-08 at a 77-character basetemp, claunch-9rjap.1). The
-    drive root is the shortest path that exists on the host, so the encoded
-    copy costs five characters; ``tests/test_ctxsize.py`` pins the same cwd
-    for the same reason. Nothing is written into it -- a session's
-    conversation file lives under the profile home, which stays ``tmp_path``.
+    (measured 2026-12-08 at a 77-character basetemp, claunch-9rjap.1). On a
+    Windows host the drive root is the shortest place such a directory can
+    live, so this fixture makes one there and removes it afterwards; the drive
+    root itself is never used as a cwd.
+
+    On POSIX ``tmp_path.drive`` is empty, so the same expression would mean
+    ``/`` -- the filesystem root. A test must not adopt a machine-global
+    location as a session cwd (the reason this repository forbids fixed
+    ``/tmp`` names), and a non-root run cannot write there at all. There is no
+    260-character limit to work around off Windows, so ``tmp_path`` is already
+    short enough and is handed back unchanged.
     """
-    return Path(tmp_path.drive + os.sep)
+    if not tmp_path.drive:
+        yield tmp_path
+        return
+    made = Path(tempfile.mkdtemp(prefix="clp-", dir=Path(tmp_path.drive + os.sep)))
+    try:
+        yield made
+    finally:
+        shutil.rmtree(made, ignore_errors=True)
+
+
+@pytest.fixture
+def short_cwd(short_root):
+    """The cwd the session tests create their sessions in (see ``short_root``).
+
+    A session's conversation file lives under the profile home, which stays
+    ``tmp_path``; the only thing that has to be short is this encoded cwd.
+    """
+    made = short_root / "cwd"
+    made.mkdir(exist_ok=True)
+    return made
 
 
 def _pi_binary() -> str:
@@ -119,17 +145,34 @@ def _pi_flags(pi: str) -> list:
     Reading ``--help`` keeps this test honest across pi releases: a flag the
     build does not list is left out, and the stub-model comparison still runs
     with everything else pinned.
+
+    Losing ``--no-mcp`` is not harmless: without it pi starts its own MCP
+    servers, which can spawn processes, print into the run, or fail the run
+    for reasons this test does not control. So the isolating flags are not
+    simply dropped -- the two that isolate *input* (``--no-context-files`` and
+    ``--no-skills``) are required, and a build that offers none of the
+    allowed ways to keep MCP out is refused here rather than run noisy.
     """
     result = subprocess.run([pi, "--help"], capture_output=True, text=True,
                             timeout=120)
     # pi writes its help to stderr (measured against 0.73.1), so both streams
     # are searched rather than assuming a stream this build does not use.
     help_text = (result.stdout or "") + (result.stderr or "")
-    wanted = ["--no-extensions", "--no-skills", "--no-context-files", "--no-mcp"]
-    flags = [flag for flag in wanted if flag in help_text]
-    dropped = [flag for flag in wanted if flag not in help_text]
+    isolation = ["--no-extensions", "--no-skills", "--no-context-files", "--no-mcp"]
+    flags = [flag for flag in isolation if flag in help_text]
+    dropped = [flag for flag in isolation if flag not in help_text]
     if dropped:
         print(f"pi {pi} does not offer {', '.join(dropped)}; running without them")
+    assert "--no-context-files" in flags or "--no-skills" in flags, (
+        "pi offers no way to keep its own context files and skills out of this "
+        f"run: {help_text[:400]!r}")
+    if "--no-mcp" not in flags:
+        # About to run with pi's MCP servers enabled. This test gives pi a
+        # private PI_CODING_AGENT_DIR, so nothing is configured for it to
+        # start, but say so in the log: if a later build starts servers from
+        # somewhere else, this line is what makes that visible.
+        print(f"pi {pi} has no --no-mcp; running without it (private "
+              f"PI_CODING_AGENT_DIR, so no MCP servers are configured)")
     return [pi, "-p", *flags, "--provider", "stub", "--model", "stub-1",
             "--thinking", "off"]
 
@@ -153,8 +196,8 @@ def _write_source(path: Path) -> bytes:
     return data
 
 
-def test_a_source_conversation_is_copied_to_the_pinned_path_and_left_untouched(home, tmp_path):
-    cwd = _short_cwd(tmp_path)
+def test_a_source_conversation_is_copied_to_the_pinned_path_and_left_untouched(home, short_cwd):
+    cwd = short_cwd
 
     async def body(client, mgr):
         assert (await _create(client, "src", cwd)).status == 201
@@ -181,8 +224,8 @@ def test_a_source_conversation_is_copied_to_the_pinned_path_and_left_untouched(h
     _run(body)
 
 
-def test_a_restart_opens_the_copy_not_the_source(home, tmp_path):
-    cwd = _short_cwd(tmp_path)
+def test_a_restart_opens_the_copy_not_the_source(home, short_cwd):
+    cwd = short_cwd
 
     async def body(client, mgr):
         assert (await _create(client, "src", cwd)).status == 201
@@ -201,8 +244,8 @@ def test_a_restart_opens_the_copy_not_the_source(home, tmp_path):
     _run(body)
 
 
-def test_an_unknown_source_session_opens_a_fresh_conversation_and_says_why(home, tmp_path):
-    cwd = _short_cwd(tmp_path)
+def test_an_unknown_source_session_opens_a_fresh_conversation_and_says_why(home, short_cwd):
+    cwd = short_cwd
 
     async def body(client, mgr):
         resp = await _create(client, "next", cwd, continue_from="nobody")
@@ -216,8 +259,8 @@ def test_an_unknown_source_session_opens_a_fresh_conversation_and_says_why(home,
     _run(body)
 
 
-def test_a_deleted_conversation_file_opens_a_fresh_conversation_and_says_why(home, tmp_path):
-    cwd = _short_cwd(tmp_path)
+def test_a_deleted_conversation_file_opens_a_fresh_conversation_and_says_why(home, short_cwd):
+    cwd = short_cwd
 
     async def body(client, mgr):
         assert (await _create(client, "src", cwd)).status == 201
@@ -233,8 +276,8 @@ def test_a_deleted_conversation_file_opens_a_fresh_conversation_and_says_why(hom
     _run(body)
 
 
-def test_a_failed_write_opens_a_fresh_conversation_and_leaves_no_file(home, tmp_path, monkeypatch):
-    cwd = _short_cwd(tmp_path)
+def test_a_failed_write_opens_a_fresh_conversation_and_leaves_no_file(home, short_cwd, monkeypatch):
+    cwd = short_cwd
 
     async def body(client, mgr):
         assert (await _create(client, "src", cwd)).status == 201
@@ -253,8 +296,8 @@ def test_a_failed_write_opens_a_fresh_conversation_and_leaves_no_file(home, tmp_
     _run(body)
 
 
-def test_a_create_that_fails_after_the_copy_removes_the_copy(home, tmp_path):
-    cwd = _short_cwd(tmp_path)
+def test_a_create_that_fails_after_the_copy_removes_the_copy(home, short_cwd):
+    cwd = short_cwd
 
     async def body(client, mgr):
         assert (await _create(client, "src", cwd)).status == 201
@@ -270,8 +313,8 @@ def test_a_create_that_fails_after_the_copy_removes_the_copy(home, tmp_path):
     _run(body)
 
 
-def test_a_source_still_being_written_is_copied_up_to_its_last_complete_line(home, tmp_path):
-    cwd = _short_cwd(tmp_path)
+def test_a_source_still_being_written_is_copied_up_to_its_last_complete_line(home, short_cwd):
+    cwd = short_cwd
 
     async def body(client, mgr):
         assert (await _create(client, "src", cwd)).status == 201
@@ -292,8 +335,8 @@ def test_a_source_still_being_written_is_copied_up_to_its_last_complete_line(hom
     _run(body)
 
 
-def test_a_source_with_no_complete_line_opens_a_fresh_conversation_and_says_why(home, tmp_path):
-    cwd = _short_cwd(tmp_path)
+def test_a_source_with_no_complete_line_opens_a_fresh_conversation_and_says_why(home, short_cwd):
+    cwd = short_cwd
 
     async def body(client, mgr):
         assert (await _create(client, "src", cwd)).status == 201
@@ -309,8 +352,8 @@ def test_a_source_with_no_complete_line_opens_a_fresh_conversation_and_says_why(
     _run(body)
 
 
-def test_a_profile_that_is_not_pi_is_refused(home, tmp_path):
-    cwd = _short_cwd(tmp_path)
+def test_a_profile_that_is_not_pi_is_refused(home, short_cwd):
+    cwd = short_cwd
 
     async def body(client, mgr):
         resp = await client.post("/api/sessions", headers=BEARER, json={
@@ -324,8 +367,8 @@ def test_a_profile_that_is_not_pi_is_refused(home, tmp_path):
     _run(body)
 
 
-def test_a_create_without_the_key_answers_without_it(home, tmp_path):
-    cwd = _short_cwd(tmp_path)
+def test_a_create_without_the_key_answers_without_it(home, short_cwd):
+    cwd = short_cwd
 
     async def body(client, mgr):
         resp = await _create(client, "plain", cwd)
@@ -360,7 +403,7 @@ class _StubModel(BaseHTTPRequestHandler):
 
 
 @pytest.mark.skipif(shutil.which("pi") is None, reason="pi is not installed: nothing to compare the copy against")
-def test_the_copy_has_the_shape_of_pis_own_fork(tmp_path):
+def test_the_copy_has_the_shape_of_pis_own_fork(short_root, tmp_path):
     pi = _pi_binary()
     server = ThreadingHTTPServer(("127.0.0.1", 0), _StubModel)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -370,13 +413,13 @@ def test_the_copy_has_the_shape_of_pis_own_fork(tmp_path):
     # pushed the forked file past Windows' 260-character limit and reading it
     # died with ``FileNotFoundError`` even though the run itself succeeded
     # (measured 2026-12-08, claunch-9rjap.1). Both directories therefore live
-    # under the drive root, the shortest path the host has; ``tmp_path`` still
-    # holds the copy this test writes and compares. Removed in ``finally`` so
-    # nothing outlives the test.
-    root = Path(tempfile.mkdtemp(dir=Path(tmp_path.drive + os.sep), prefix="clp-"))
+    # under ``short_root`` -- a drive-root directory on Windows, ``tmp_path``
+    # elsewhere (see the fixture for why the drive root itself is not used);
+    # ``tmp_path`` still holds the copy this test writes and compares.
+    root = short_root / "fork"
     pi_home, work = root / "pi-home", root / "work"
     try:
-        pi_home.mkdir()
+        pi_home.mkdir(parents=True)
         work.mkdir()
         (pi_home / "models.json").write_text(json.dumps({"providers": {"stub": {
             "baseUrl": f"http://127.0.0.1:{server.server_address[1]}/v1",
