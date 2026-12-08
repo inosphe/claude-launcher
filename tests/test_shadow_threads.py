@@ -875,3 +875,105 @@ def test_a_closed_remote_thread_counts_the_posts_after_the_close(home, tmp_path)
             await mm_b.shutdown()
 
     _run(run())
+
+
+def test_a_remote_guest_reaches_the_host_past_a_mesh_the_host_cannot_load(home, tmp_path):
+    """claunch-3gcvz: sb is also a local member of a mesh ``aa`` on pcB that
+    holds a link to pcA, while pcA's own ``aa`` holds no link to pcB (the
+    host lost its copy of that mesh). ``aa`` sorts before ``m@pcA``; the guest
+    still reads and answers through ``m@pcA``, and a host refusal names which
+    half of the link check failed."""
+    import pytest
+
+    from claude_launcher.daemon.mesh import MeshError
+
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, [])
+        app_a, _app_b, client_a, client_b = await _apps(mgr, mm_a, mm_b, tmp_path)
+        try:
+            sa, sb = mgr.get("sa"), mgr.get("sb")
+            assert await _wait_for(lambda: "READY" in _screen(sa) and "READY" in _screen(sb))
+            mm_a.create("aa")
+            mm_b.create("aa")
+            await mm_b.join("aa", "sb", handle="bee")
+            stale = mm_b.get("aa")
+            stale.links["pcA"] = {"token_in": "lost-in", "token_out": "lost-out", "enabled": True}
+            assert [m.name for m in mm_b.list()][:2] == ["aa", "m@pcA"]
+            assert [m.name for m in mm_b.guest_routes("pcA", "sb")] == ["m@pcA", "aa"]
+
+            threads_a = app_a["threads"]
+            tid = threads_a.open("sa", "sa", "past the lost mesh", "m0")["thread"]["id"]
+            resp = await client_a.post(f"/api/threads/{tid}/guests", json={"guest": "sb@pcB"}, headers=BEARER_A)
+            assert resp.status == 200, await resp.text()
+            resp = await client_b.get(f"/api/threads/{tid}?reader=sb", headers=BEARER_B)
+            assert resp.status == 200, await resp.text()
+            assert (await resp.json())["remote"] == "pcA"
+            resp = await client_b.post(f"/api/threads/{tid}/messages", json={"text": "from sb"},
+                                       headers={**BEARER_B, "X-Claunch-Actor": "agent:sb"})
+            assert resp.status == 200, await resp.text()
+            assert "from sb" in [m["body"] for m in threads_a.read(tid)["messages"]]
+
+            # the order alone is not the fix: a refused mesh falls through
+            good = mm_b.get("m@pcA")
+            mm_b.guest_routes = lambda machine, session: [stale, good]
+            res = await mm_b.guest_call("pcA", "sb", "/peer/shadow/guest/read", {"thread": tid})
+            assert res["thread"]["id"] == tid
+            # ...and with nothing else to try the host's reason comes back
+            mm_b.guest_routes = lambda machine, session: [stale]
+            with pytest.raises(MeshError) as caught:
+                await mm_b.guest_call("pcA", "sb", "/peer/shadow/guest/read", {"thread": tid})
+            assert "bad mesh peer token: mesh 'aa' here holds no link to daemon 'pcB'" in str(caught.value)
+            # a refusal past the link check is returned at once
+            calls = []
+            real = mm_b._peer_call
+
+            async def counting(mesh, machine, path, body):
+                calls.append(mesh.name)
+                return await real(mesh, machine, path, body)
+
+            mm_b._peer_call = counting
+            mm_b.guest_routes = lambda machine, session: [good, stale]
+            bare = threads_a.open("sa", "sa", "no guests", "y")["thread"]["id"]
+            with pytest.raises(MeshError, match="is not a guest of thread"):
+                await mm_b.guest_call("pcA", "sb", "/peer/shadow/guest/read", {"thread": bare})
+            assert calls == ["m@pcA"]
+        finally:
+            await client_a.close()
+            await client_b.close()
+            await mm_a.shutdown()
+            await mm_b.shutdown()
+
+    _run(run())
+
+
+def test_the_link_check_says_which_half_failed(home, tmp_path):
+    """claunch-3gcvz: one prefix for every link refusal, then which check."""
+    import pytest
+
+    from claude_launcher.daemon.mesh import MeshError
+
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, [])
+        try:
+            mesh = mm_a.get("m")
+            with pytest.raises(MeshError, match="^bad mesh peer token: mesh 'm' here holds no link to daemon 'pcZ'$"):
+                mm_a._check_link_token(mesh, "pcZ", "x")
+            with pytest.raises(MeshError) as caught:
+                mm_a._check_link_token(mesh, "pcB", "wrong-token")
+            text = str(caught.value)
+            assert text == ("bad mesh peer token: the token does not match the link to "
+                            "daemon 'pcB' in mesh 'm' here")
+            assert "wrong-token" not in text
+            with pytest.raises(MeshError, match="^bad mesh peer token: daemon 'pcB' is not the authority"):
+                mm_a._check_primary_token(mesh, "pcB", "x")
+        finally:
+            await mm_a.shutdown()
+            await mm_b.shutdown()
+
+    _run(run())
