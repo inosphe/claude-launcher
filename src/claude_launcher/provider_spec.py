@@ -206,6 +206,7 @@ PROVIDER_EXTRA_FIELDS: Tuple[str, ...] = (
     "anthropic_translation",
     "session_header",
     "session_affinity",
+    "overloaded_retry_after",
     "routing",
     "dynamic",
 )

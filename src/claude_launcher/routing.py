@@ -121,6 +121,22 @@ ANTHROPIC_AUTH_KEY = "anthropic_auth_header"
 #: default (the bearer goes out as sent) and only exists to be written down.
 ANTHROPIC_AUTH_HEADERS = ("authorization", "x-api-key")
 
+#: Per-provider config key: the ``Retry-After`` seconds the shim adds to an
+#: upstream ``529`` (overloaded) answer that carries no ``Retry-After`` of its
+#: own (``providers.<name>.overloaded_retry_after``). open-design answers a
+#: busy backend with 529 ``overloaded_error`` and no such header, and Claude
+#: Code was observed not to retry it (cause unknown, claunch-awd75); the header
+#: is the one hint the shim can add. An upstream's own header always wins.
+#: ``0`` turns it off for that provider.
+OVERLOADED_RETRY_AFTER_KEY = "overloaded_retry_after"
+
+#: The value used when :data:`OVERLOADED_RETRY_AFTER_KEY` is absent, and by a
+#: shim started without a provider name. No measurement backs it: it is short
+#: enough that the Anthropic SDK honours it (it reads ``Retry-After`` up to 60
+#: seconds) and long enough not to hammer an overloaded backend. Tune it from
+#: the first live 529 the shim logs.
+DEFAULT_OVERLOADED_RETRY_AFTER = 10
+
 #: Per-provider config key that makes the shim translate Claude Code's
 #: Anthropic Messages requests into another protocol
 #: (``providers.<name>.anthropic_translation``). Its one value, ``openai``,
@@ -237,6 +253,31 @@ def session_affinity(provider_name: str, doc: Optional[dict] = None) -> bool:
         raise RoutingError(
             f"providers.{provider_name}.{AFFINITY_KEY} must be a boolean "
             f"(got {type(value).__name__})"
+        )
+    return value
+
+
+def overloaded_retry_after(provider_name: Optional[str],
+                           doc: Optional[dict] = None) -> int:
+    """Seconds of ``Retry-After`` to add to a header-less 529, ``0`` for none.
+
+    Absent key (or no provider at all) is
+    :data:`DEFAULT_OVERLOADED_RETRY_AFTER`. A present value that is not a
+    non-negative integer is a config error, same policy as
+    :func:`session_affinity`.
+    """
+    if not provider_name:
+        return DEFAULT_OVERLOADED_RETRY_AFTER
+    doc = store.load() if doc is None else doc
+    section = doc.get("providers")
+    entry = section.get(provider_name) if isinstance(section, dict) else None
+    if not isinstance(entry, dict) or OVERLOADED_RETRY_AFTER_KEY not in entry:
+        return DEFAULT_OVERLOADED_RETRY_AFTER
+    value = entry[OVERLOADED_RETRY_AFTER_KEY]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise RoutingError(
+            f"providers.{provider_name}.{OVERLOADED_RETRY_AFTER_KEY} must be a "
+            f"whole number of seconds, 0 or more (got {value!r})"
         )
     return value
 

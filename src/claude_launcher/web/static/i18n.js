@@ -755,6 +755,10 @@
       en: "how the level is encoded: alone (openai) or with a thinking envelope (deepseek); none means reasoning_effort is not sent at all",
       ko: "수준의 인코딩 방식: 단독(openai) 또는 thinking envelope와 함께(deepseek); none이면 reasoning_effort를 전혀 보내지 않음",
     },
+    "settings.providerForm.note.overloaded_retry_after": {
+      en: "Retry-After seconds added to a 529 that has none; empty: 10, 0: off",
+      ko: "Retry-After 헤더가 없는 529 응답에 더할 초; 비우면 10, 0이면 끔",
+    },
     "settings.providerForm.note.reasoning_effort": {
       en: "the level a launch asks for; a Pi launch also needs the format below to send it",
       ko: "실행 시 요청하는 수준; Pi 실행은 이를 전송하려면 아래 형식도 필요",

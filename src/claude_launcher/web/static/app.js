@@ -55781,6 +55781,8 @@ const PROVIDER_FORM_FIELDS = [
     note: "a header name a backend requires a session id under" },
   { key: "session_affinity", label: "session_affinity", kind: "checkbox",
     note: "forward the session name as x-session-affinity (one-replica prompt caches)" },
+  { key: "overloaded_retry_after", label: "overloaded_retry_after", kind: "number",
+    note: "Retry-After seconds added to a 529 that has none; empty: 10, 0: off" },
   { key: "allowed_harnesses", label: "allowed_harnesses", kind: "list",
     note: "comma-separated; empty admits every harness" },
   { key: "service", label: "service", note: "anthropic, custom, or a backend's own name" },
@@ -55871,6 +55873,7 @@ function providerDraftFromEntry(entry, options) {
   draft.anthropic_auth_header = text(entry.anthropic_auth_header);
   draft.session_header = text(entry.session_header);
   draft.session_affinity = entry.session_affinity === true;
+  draft.overloaded_retry_after = text(entry.overloaded_retry_after);
   draft.allowed_harnesses = Array.isArray(entry.allowed_harnesses)
     ? entry.allowed_harnesses.join(", ")
     : "";
