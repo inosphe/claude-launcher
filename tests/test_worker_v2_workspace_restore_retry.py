@@ -201,6 +201,7 @@ def test_the_check_reads_the_location_this_attempt_restored(kw):
         assert _labels(st) == ["workspace-restore-check"], _labels(st)
         check = st["tasks"][0]["instance"]
         runtime.report(check, "ok", {}, verify_runner=runner, **kw)
+        runtime.verify_join(30)  # verify는 백그라운드 스레드에서 돈다
         st = runtime.status(**kw)
         if reported is first:
             # 검증이 실패하면 단계는 남는다 — 프롬프트대로 fail로 보고해 쌍을 다시 돈다.
@@ -230,6 +231,7 @@ def test_a_restore_that_never_passes_leaves_workspace_move_as_it_was(kw):
         st = runtime.report(st["tasks"][0]["instance"], "ok", bad, **kw)
         check = st["tasks"][0]["instance"]
         runtime.report(check, "ok", {}, verify_runner=runner, **kw)
+        runtime.verify_join(30)  # verify는 백그라운드 스레드에서 돈다
         assert _labels(runtime.status(**kw)) == ["workspace-restore-check"]
         st = runtime.report(check, "fail", {"reason": "verify-location exit 1"}, **kw)
     assert _labels(st) == ["ask-frame"], _labels(st)
