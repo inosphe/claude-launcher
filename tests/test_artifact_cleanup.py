@@ -1730,6 +1730,7 @@ def test_plan_reuses_listings_and_apply_reads_the_disk(setup, monkeypatch, listi
     assert reads and not any(reads)  # apply listed directories from the disk, never the cache
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo (POSIX)")
 def test_a_failed_subtree_stops_the_reads_that_have_not_started(tmp_path, monkeypatch):
     tree = _tree(tmp_path / "tree", subdirs=12)
     os.mkfifo(tree / "d0" / "inner" / "pipe")  # a special file fails its subtree

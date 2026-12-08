@@ -1,3 +1,6 @@
 # Shell scripts run under bash even on Windows checkouts (core.autocrlf=true would
 # give them CRLF, and bash then fails on every line); keep them LF.
 *.sh text eol=lf
+# CLAUDE.md is generated with LF and tools/sync_claude_md.py --check compares it
+# byte for byte; an autocrlf checkout's CRLF copy would read as drift.
+CLAUDE.md text eol=lf
