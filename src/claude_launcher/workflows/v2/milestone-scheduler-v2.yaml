@@ -87,7 +87,7 @@ nodes:
       저장소)에서 `claunch milestone epic --spec ${data.inputs.spec} --json` 을 실행한다.
       · 에픽이 없거나 둘 이상이면(exit 1) 이 작업을 fail 로 보고하고, 같은 문장을
         thread_ask 로 사용자에게 알린다 — 에픽을 새로 만들지 않는다. 명세 import 는
-        사람의 일이다(claunch spec import, #/spec).
+        사람의 일이다(claunch spec import, Fleet 의 「명세 import」).
       · 있으면 출력의 planner 블록을 읽는다(server, repo, base_branch,
         integration_branch, workspace, milestone, candidate_test). 이 블록이 연결
         정보의 정본이다.

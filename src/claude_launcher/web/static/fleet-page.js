@@ -5,9 +5,17 @@
    mesh), the mesh, the root's opening task and the counts; each level -- and
    each member, if wanted -- gets a profile. The tree on the right is the
    daemon's expansion (POST /api/fleet/expand): the very work spec the
-   import runs, so what is drawn is what starts. "Spec에서 열기" hands that
-   spec to the Spec page (#/spec) to edit by hand. Launch is
+   import runs, so what is drawn is what starts. 「명세 import로 열기」 hands
+   that spec to the 명세 import modal to edit by hand. Launch is
    POST /api/fleet/launch -- the spec's import, run as the person.
+
+   Beside the tabs, two buttons open one modal with two panes
+   (claunch-ej2vw): 「명세 import」 -- the work spec import (spec-page.js,
+   POST /api/spec/*), which was the page #/spec; that address opens it now --
+   and 「에픽 관리」: a workspace board's open milestone epics, their planner
+   values changed (POST /api/fleet/epics/<spec>/planner, the same
+   milestone.set_planner `claunch milestone planner --set` runs) and an epic
+   closed after a confirmation (POST /api/fleet/epics/<spec>/close).
 
    Presets: the list, and a structured editor of the selected preset -- its
    groups as a tree (kind, count, handle, workflow, relation, board issue,
@@ -456,8 +464,8 @@ globalThis.FleetPage = (() => {
   function openInSpec() {
     const x = L.expanded;
     if (!x || !globalThis.SpecPage?.load) return;
+    openSpec("import");
     globalThis.SpecPage.load(x.yaml, { workspace: L.workspace, profile: L.defaultProfile });
-    if (typeof location !== "undefined") location.hash = "#/spec";
   }
 
   // ------------------------------------------------------ launch render
@@ -592,7 +600,7 @@ globalThis.FleetPage = (() => {
     if (L.error) side.appendChild(node("pre", "wt-error fl-err", L.error));
     if (L.notice) side.appendChild(node("p", "wt-notice", L.notice));
     const act = node("div", "fl-actions");
-    if (!proposal) act.appendChild(button("Spec에서 열기", openInSpec, "", !x));
+    if (!proposal) act.appendChild(button("명세 import로 열기", openInSpec, "", !x));
     const settled = proposal && proposal.status !== "pending";
     if (proposal && opts.actions) for (const b of opts.actions(L)) act.appendChild(b);
     if (settled) {
@@ -1161,7 +1169,11 @@ globalThis.FleetPage = (() => {
     tabs.appendChild(button("Launch", () => { tab = "launch"; render(); }, tab === "launch" ? "fl-on" : ""));
     tabs.appendChild(button("Presets", () => { tab = "edit"; render(); }, tab === "edit" ? "fl-on" : ""));
     tabs.appendChild(button("현황", () => { tab = "status"; ST.launches = null; render(); }, tab === "status" ? "fl-on" : ""));
-    head.appendChild(tabs);
+    const tools = node("div", "fl-head-tools");
+    tools.appendChild(button("명세 import", () => openSpec("import")));
+    tools.appendChild(button("에픽 관리", () => openSpec("epics")));
+    tools.appendChild(tabs);
+    head.appendChild(tools);
     shell.appendChild(head);
     if (loadError) shell.appendChild(node("p", "wt-error", loadError));
     else if (!meta) shell.appendChild(node("p", "fl-muted", "읽는 중…"));
@@ -1964,7 +1976,8 @@ globalThis.FleetPage = (() => {
 
   function closeProposal() {
     if (!modal) return;
-    modal.form.stop();
+    // A proposal that could not be read has no form.
+    if (modal.form) modal.form.stop();
     if (modal.back.parentNode) modal.back.parentNode.removeChild(modal.back);
     modal = null;
   }
@@ -2027,6 +2040,9 @@ globalThis.FleetPage = (() => {
   /* Open proposal `rid` in the modal. Resolves once it is drawn. */
   async function openProposal(rid) {
     closeProposal();
+    // One modal at a time: the import result's 「제안 열기」 replaces the
+    // spec modal (its job is picked up again when that modal reopens).
+    closeSpec();
     const back = node("div", "fl-modal-back");
     back.onclick = ev => { if (ev.target === back) closeProposal(); };
     modal = { S: freshState(), back, rec: { id: rid, status: "", preset: "" }, proposal: null, form: null };
@@ -2055,6 +2071,182 @@ globalThis.FleetPage = (() => {
     if (rec.status === "pending") await mine.form.refresh();
   }
 
+  // ------------------------------------------------ spec & epic modal
+  /* 「명세 import」 and 「에픽 관리」 (claunch-ej2vw): one modal, two panes.
+     The import pane is spec-page.js drawn into a box kept for the modal's
+     life (its editor keeps the caret across redraws); the epic pane reads
+     GET /api/fleet/epics for the chosen workspace. */
+  const EP = { workspace: "", rows: null, editable: [], boardDir: "", error: "", notice: "",
+    busy: "", edits: {}, seq: 0 };
+  let specModal = null;   // { back, pane, host }
+
+  function openSpec(pane = "import") {
+    closeProposal();
+    if (!specModal) {
+      const back = node("div", "fl-modal-back fl-spec-back");
+      back.onclick = ev => { if (ev.target === back) closeSpec(); };
+      specModal = { back, pane, host: node("div", "spec-host") };
+      (document.body || document.documentElement).appendChild(back);
+      if (!meta) load({ quiet: true }).then(() => drawSpec());
+    }
+    specModal.pane = pane === "epics" ? "epics" : "import";
+    if (specModal.pane === "epics") {
+      if (!EP.workspace && L.workspace) EP.workspace = L.workspace;
+      if (EP.workspace && !EP.rows && !EP.busy) { loadEpics(); return; }
+    }
+    drawSpec();
+  }
+
+  function closeSpec() {
+    if (!specModal) return;
+    globalThis.SpecPage?.stop();
+    if (specModal.back.parentNode) specModal.back.parentNode.removeChild(specModal.back);
+    specModal = null;
+  }
+
+  function drawSpec() {
+    if (!specModal) return;
+    const { back, pane, host } = specModal;
+    const box = node("div", "fl-modal fl-spec-modal");
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-label", "명세 import · 에픽 관리");
+    const head = node("header", "fl-modal-head");
+    const titles = node("div");
+    titles.appendChild(node("span", "fl-eyebrow", "WORK SPEC"));
+    titles.appendChild(node("h2", null, pane === "epics" ? "에픽 관리" : "명세 import"));
+    titles.appendChild(node("p", "fl-muted", pane === "epics"
+      ? "고른 workspace 보드의 열린 마일스톤 에픽이다. planner 값을 고치거나(보드에 PLANNER CHANGED 코멘트가 남는다) 에픽을 닫는다."
+      : "마일스톤 명세를 import하면 Fleet 실행 제안이 올라온다. 일반 작업 명세(spec: 1)의 import는 명세의 세션을 바로 만든다."));
+    head.appendChild(titles);
+    const tools = node("div", "fl-head-tools");
+    const seg = node("div", "fl-seg");
+    seg.appendChild(button("명세 import", () => openSpec("import"), pane === "import" ? "fl-on" : ""));
+    seg.appendChild(button("에픽 관리", () => openSpec("epics"), pane === "epics" ? "fl-on" : ""));
+    tools.appendChild(seg);
+    tools.appendChild(button("닫기", closeSpec, "fl-modal-close"));
+    head.appendChild(tools);
+    box.appendChild(head);
+    box.appendChild(pane === "epics" ? epicPane() : host);
+    const f = focused(back);
+    back.replaceChildren(box);
+    refocus(back, f);
+    if (pane === "import") globalThis.SpecPage?.open(host);
+    else globalThis.SpecPage?.stop();
+  }
+
+  async function loadEpics(keepNotice = false) {
+    const seq = ++EP.seq;
+    EP.rows = null; EP.boardDir = ""; EP.error = "";
+    if (!keepNotice) EP.notice = "";
+    if (!EP.workspace) { EP.busy = ""; drawSpec(); return; }
+    EP.busy = "list";
+    drawSpec();
+    const got = await call(`/api/fleet/epics?workspace=${encodeURIComponent(EP.workspace)}`);
+    if (seq !== EP.seq) return;
+    EP.busy = "";
+    if (!got.ok) EP.error = got.body.error || `HTTP ${got.status}`;
+    else {
+      EP.rows = got.body.epics || [];
+      EP.editable = got.body.editable || [];
+      EP.boardDir = got.body.board_dir || "";
+    }
+    drawSpec();
+  }
+
+  function epicPane() {
+    const box = node("div", "fl-epics");
+    const row = node("div", "fl-epics-head");
+    row.appendChild(field("Workspace", select("에픽 workspace",
+      [["", "선택…"], ...catalog.workspaces.map(w => [w, w])], EP.workspace,
+      v => { EP.workspace = v; EP.edits = {}; loadEpics(); })));
+    row.appendChild(button(EP.busy === "list" ? "읽는 중…" : "다시 읽기", () => loadEpics(), "",
+      !EP.workspace || !!EP.busy));
+    box.appendChild(row);
+    if (EP.boardDir) box.appendChild(node("p", "fl-muted", `보드: ${EP.boardDir}`));
+    if (EP.error) box.appendChild(node("p", "wt-error", EP.error));
+    if (EP.notice) box.appendChild(node("p", "wt-notice", EP.notice));
+    if (!EP.workspace) {
+      box.appendChild(node("p", "fl-muted", "workspace를 고르면 그 보드의 열린 마일스톤 에픽을 읽는다."));
+    } else if (!EP.rows) {
+      if (!EP.error) box.appendChild(node("p", "fl-muted", "읽는 중…"));
+    } else if (!EP.rows.length) {
+      box.appendChild(node("p", "fl-muted",
+        "이 workspace의 보드에 열린 마일스톤 에픽이 없다. 「명세 import」에서 마일스톤 명세를 import하면 에픽이 생긴다."));
+    } else {
+      for (const r of EP.rows) box.appendChild(epicCard(r));
+    }
+    return box;
+  }
+
+  function epicCard(r) {
+    const card = node("section", "fl-panel fl-epic-card");
+    card.setAttribute("aria-label", `에픽 ${r.spec}`);
+    const head = node("div", "fl-epic-head");
+    head.appendChild(node("strong", null, r.spec));
+    head.appendChild(node("span", "fl-muted", `${r.issue} · ${r.status} · 하위 이슈 ${r.children}개(열림 ${r.open_children}개)`
+      + (r.title ? ` · ${r.title}` : "")));
+    card.appendChild(head);
+    if (r.planner_error) {
+      card.appendChild(node("p", "wt-error", r.planner_error));
+    } else {
+      const edits = EP.edits[r.spec] || (EP.edits[r.spec] = {});
+      const grid = node("div", "fl-epic-fields");
+      for (const key of EP.editable) {
+        const now = String(r.planner?.[key] ?? "");
+        grid.appendChild(field(key, input(`${r.spec} ${key}`, key in edits ? edits[key] : now,
+          v => { edits[key] = v; }, "기록 없음")));
+      }
+      card.appendChild(grid);
+    }
+    const act = node("div", "fl-actions");
+    if (!r.planner_error) {
+      act.appendChild(button(EP.busy === `planner:${r.spec}` ? "저장 중…" : "planner 저장",
+        () => savePlanner(r), "fl-primary", !!EP.busy));
+    }
+    act.appendChild(button(EP.busy === `close:${r.spec}` ? "닫는 중…" : "에픽 닫기",
+      () => closeEpic(r), "fl-danger", !!EP.busy));
+    card.appendChild(act);
+    return card;
+  }
+
+  /* The fields whose text differs from the epic's value go to
+     milestone.set_planner; it refuses an empty value and a key it does not
+     edit, and its refusal is shown as it says it. */
+  async function savePlanner(r) {
+    const set = {};
+    for (const [k, v] of Object.entries(EP.edits[r.spec] || {}))
+      if (v !== String(r.planner?.[k] ?? "")) set[k] = v;
+    EP.error = "";
+    if (!Object.keys(set).length) { EP.notice = `${r.spec}: 바뀐 값이 없다`; drawSpec(); return; }
+    EP.busy = `planner:${r.spec}`; EP.notice = "";
+    drawSpec();
+    const got = await call(`/api/fleet/epics/${encodeURIComponent(r.spec)}/planner`, "POST",
+      { workspace: EP.workspace, set });
+    EP.busy = "";
+    if (!got.ok) { EP.error = `${r.spec}: ${got.body.error || `HTTP ${got.status}`}`; drawSpec(); return; }
+    delete EP.edits[r.spec];
+    const changed = got.body.changed || [];
+    EP.notice = changed.length
+      ? `${r.spec}: ${changed.map(c => c.key).join(", ")} 값을 바꿨다(${got.body.epic}에 PLANNER CHANGED 코멘트)`
+      : `${r.spec}: 바뀐 값이 없다`;
+    await loadEpics(true);
+  }
+
+  async function closeEpic(r) {
+    const open = r.open_children
+      ? `\n열린 하위 이슈 ${r.open_children}개는 닫히지 않고 그대로 남는다.` : "";
+    if (!confirm(`에픽 ${r.issue}(${r.spec})을 닫는다.${open}\n닫은 에픽은 이 목록과 Fleet 실행 탭의 에픽 후보에서 빠진다.`)) return;
+    EP.busy = `close:${r.spec}`; EP.error = ""; EP.notice = "";
+    drawSpec();
+    const got = await call(`/api/fleet/epics/${encodeURIComponent(r.spec)}/close`, "POST",
+      { workspace: EP.workspace });
+    EP.busy = "";
+    if (!got.ok) { EP.error = `${r.spec}: ${got.body.error || `HTTP ${got.status}`}`; drawSpec(); return; }
+    delete EP.edits[r.spec];
+    EP.notice = `에픽 ${got.body.epic}(${r.spec})을 닫았다`;
+    await loadEpics(true);
+  }
+
   function open(which) {
     if (which === "presets") tab = "edit";
     else if (which === "launch") tab = "launch";
@@ -2072,6 +2264,6 @@ globalThis.FleetPage = (() => {
     timer = null;
   }
 
-  return { open, stop, openProposal, statusView, pressAction, _state: () => ({ L, E, tab, M: modal && modal.S, ST }), _refresh: () => tabForm.refresh(),
+  return { open, stop, openProposal, openSpec, closeSpec, statusView, pressAction, _state: () => ({ L, E, tab, M: modal && modal.S, ST, EP, specPane: specModal && specModal.pane }), _refresh: () => tabForm.refresh(),
     _status: () => loadStatus({ quiet: true }) };
 })();

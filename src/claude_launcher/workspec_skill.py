@@ -8,7 +8,7 @@ which rules the validator enforces, the commands that check and preview it
 without writing anything, and the fact that the import is the person's to
 run. This module owns that text; ``claunch install`` writes it beside the
 other skills. Its template is :data:`workspec.TEMPLATE`, the same one the
-``#/spec`` page inserts, so the skill never quotes a spec that does not pass.
+명세 import modal inserts, so the skill never quotes a spec that does not pass.
 """
 
 from __future__ import annotations
@@ -28,8 +28,8 @@ description: >-
   reviewers, subroles), beads issues with dependencies, contracts and open
   decisions. Use when asked to draft a work spec, turn a plan or an issue-gen
   output into one, or fix a spec that `claunch spec check` or the dashboard's
-  Spec page (#/spec) rejects. NOT for running the import: that is the
-  person's (`claunch spec import` or the page's import button).
+  명세 import (the Fleet page's modal) rejects. NOT for running the import:
+  that is the person's (`claunch spec import` or the modal's import button).
 ---
 
 # work-spec -- write a spec that checks, previews and imports
@@ -58,7 +58,7 @@ and the rules the validator enforces.
    person's to run, with the leader choice that is theirs to make. Do not run
    `claunch spec import` unless they told you to.
 
-The Spec page (#/spec) does the same: it checks while you type, every error
+The dashboard's 명세 import (the Fleet page's modal) does the same: it checks while you type, every error
 has a 줄 N button that selects its line, and a valid spec shows the session
 and work preview before any leader is chosen.
 

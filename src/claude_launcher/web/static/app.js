@@ -33813,7 +33813,6 @@ function mobileTitle() {
     case "retrospection": return "retrospection";
     case "category": return "category";
     case "sims": return "simulations";
-    case "spec": return "work spec";
     case "fleet": return "fleet";
     case "mesh": return `mesh · ${meshName}`;
     case "flow": return `flows · ${flowMesh}`;
@@ -34292,7 +34291,6 @@ const VIEWS = {
   knowledge: "knowledge-view",
   retrospection: "retrospection-view",
   sims: "sims-view",
-  spec: "spec-view",
   fleet: "fleet-view",
   // The multi-session canvas (canvas-page.js): a view mode of its own over
   // one project's sessions, addressed as #/canvas?project=<name>.
@@ -36511,7 +36509,9 @@ function parseHash(h) {
     return { page: "category", workspace: parts[1] ? decodeURIComponent(parts[1]) : "" };
   }
   if (parts[0] === "sims") return { page: "sims", id: parts[1] || "", section: parts[2] || "" };
-  if (parts[0] === "spec") return { page: "spec" };
+  // #/spec was the work spec page; the import is now the Fleet page's
+  // 「명세 import」 modal (claunch-ej2vw) and the old address opens it.
+  if (parts[0] === "spec") return { page: "fleet", tab: "", spec: true };
   // #/fleet launches from a preset; #/fleet/presets opens the editor.
   if (parts[0] === "fleet") return { page: "fleet", tab: parts[1] || "" };
   // #/settings is the machine's own settings; #/settings/profiles the profile
@@ -36636,7 +36636,6 @@ function route() {
   if (r.page !== "retrospection") globalThis.RetrospectionPage?.stop();
   if (r.page !== "category") globalThis.CategoryPage?.stop();
   if (r.page !== "sims") globalThis.SimPage?.stop();
-  if (r.page !== "spec") globalThis.SpecPage?.stop();
   if (r.page !== "fleet") globalThis.FleetPage?.stop();
   // The canvas is a surface: leaving it hands the pool back, so no tile keeps
   // spending a slot for a page nobody is looking at (contract 2.1).
@@ -36758,8 +36757,15 @@ function routeOpen(r, fresh) {
     case "retrospection": showView("retrospection"); globalThis.RetrospectionPage.open(r.id); break;
     case "category": showView("category"); globalThis.CategoryPage.open(r.workspace); break;
     case "sims": showView("sims"); globalThis.SimPage.open(r.id, r.section); break;
-    case "spec": showView("spec"); globalThis.SpecPage.open(); break;
-    case "fleet": showView("fleet"); globalThis.FleetPage.open(r.tab); break;
+    case "fleet":
+      showView("fleet"); globalThis.FleetPage.open(r.tab);
+      // The old #/spec: the address becomes #/fleet and the modal opens, so a
+      // reload or Back does not open it again.
+      if (r.spec) {
+        history.replaceState(history.state, "", "#/fleet");
+        globalThis.FleetPage.openSpec("import");
+      }
+      break;
     case "canvas": showView("canvas"); globalThis.CanvasPage.open(r.project); break;
     default: openHome();
   }

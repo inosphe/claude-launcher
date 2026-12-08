@@ -419,7 +419,7 @@ shared 를 고를 때 감수하는 충돌은 다음과 같다.
 
 마일스톤 명세는 생성기가 다시 내보낼 때마다 다시 올라온다. 그래서 실행기는 첫 action 을
 실행하기 전에 보드를 읽어 이 명세가 보드에 있는 것과 어긋나지 않는지 확인한다
-(`Importer.preflight`, 모든 import 경로 — CLI·`#/spec`·Fleet — 가 거친다). 아래 「거절」은
+(`Importer.preflight`, 모든 import 경로 — CLI·Fleet 의 「명세 import」 모달·Fleet 실행 — 가 거친다). 아래 「거절」은
 `SpecRefused` 이고 **보드에 아무것도 쓰지 않는다**. 같은 명세를 다시 올려도 다시 거절된다
 (CLI 는 `nothing was written`, API 는 409 와 `resumable: false`).
 
@@ -445,7 +445,7 @@ claunch spec plan   <file> --leader shared:s29     # action 목록(쓰기 없음
 claunch spec import <file> --leader own --profile <p>
 ```
 
-대시보드의 Spec 페이지(`#/spec`)는 같은 세 동작을 `POST /api/spec/check`·`plan`·`import` 로
+대시보드 Fleet 페이지의 「명세 import」 모달(`docs/fleet.md` 7c절, 옛 주소 `#/spec` 은 이 모달을 연다)은 같은 세 동작을 `POST /api/spec/check`·`plan`·`import` 로
 부른다. 바디는 `{"yaml": <명세 본문>, "leader": "own|shared:<세션>", "profile": "<p>",
 "workspace": "<등록 워크스페이스 이름>"}` 이다. `workspace` 는 명세에 `workspace` 가 없을 때만
 쓰고, 명세의 값과 다르면 거절한다. check·plan 의 `spec` 에는 import 가 쓸 보드 디렉터리
@@ -607,7 +607,7 @@ agent 판정을 한다. 웹만 막히고 CLI 로 새는 길을 남기지 않는�
 | 리더 없는 트리(`leader: none`, `parent: none`, `coordinator`, `inputs`, `start_issue`, `project`) | 구현됨, `tests/test_workspec.py` G 절, `tests/test_fleet.py` |
 | 마일스톤 명세(`planner`, 마일스톤 에픽, `fingerprint`, 쓰기 전 재import 검사, 부모 미해결 거절) | 구현됨, `tests/test_workspec_milestone.py` (claunch-workspec-ready-dispatcher-uegb4.1) |
 | 마일스톤 스케줄러·워커 워크플로, Fleet `milestone` 프리셋 | 구현됨, `docs/milestone.md`, `tests/test_milestone.py`·`test_milestone_workflows.py` (claunch-workspec-ready-dispatcher-uegb4.2) |
-| 웹 UI 에서 명세 검증·plan·import | 구현됨. 대시보드 `#/spec`(`web/static/spec-page.js`), API `POST /api/spec/check·plan·import`(`daemon/spec_api.py`), `tests/test_spec_api.py`, `tests/web/specpage_check.js` |
+| 웹 UI 에서 명세 검증·plan·import | 구현됨. 대시보드 Fleet 의 「명세 import」 모달(`web/static/spec-page.js`, `fleet-page.js`), API `POST /api/spec/check·plan·import`(`daemon/spec_api.py`), `tests/test_spec_api.py`, `tests/web/specpage_check.js` |
 | import 진행 표시·취소 | 구현됨(claunch-9rjap). API `/api/spec/import-jobs`(`daemon/spec_api.py`), `workspec_import.execute` 의 `progress`·`cancelled`, `tests/test_spec_api.py`, `tests/test_workspec_import.py`, `tests/web/specpage_check.js`. CLI 와 마일스톤 대기열의 진행 표시는 없다 |
 | 서브롤 stance 를 브리핑에 싣기(현재는 태스크 앞 prompt 로 대신함) | 후속 작업. 관련: `claunch-a6azt` |
 | gds6 issue-gen 이 이 명세를 직접 내보내는 출력기 | gds6 브랜치 `s90-gds6-workspec-export` 에 있음, gds6 master 미머지(`claunch-j8hhs`) |

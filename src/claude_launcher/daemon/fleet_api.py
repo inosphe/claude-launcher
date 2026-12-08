@@ -1,9 +1,9 @@
 """Dashboard routes for fleet presets (``#/fleet``): list, save, delete,
-check, expand and launch.
+check, expand and launch; and the epic manager (``/api/fleet/epics``).
 
 A preset (:mod:`claude_launcher.fleet`) is a reusable tree of agent groups.
 A launch expands it into a work spec and imports that spec with the same
-executor ``#/spec`` and ``claunch spec import`` use
+executor the 명세 import modal and ``claunch spec import`` use
 (:mod:`claude_launcher.workspec_import`), so what the Fleet page previews is
 what the import plans.
 
@@ -625,7 +625,7 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
         return False, f"{row['name']} 진행 중 — 범위 {closed}/{st.get('scopes', 0)} 닫힘, next {st.get('next')}"
 
     def queue_start(row: dict, loop) -> dict:
-        """Import the row's spec (the #/spec executor) and file its Fleet
+        """Import the row's spec (the 명세 import executor) and file its Fleet
         proposal. The import is the daemon's, so the actor says so."""
         doc, errs = milestone_queue.parse(row.get("yaml") or "", row.get("workspace") or "")
         if doc is None:
@@ -677,6 +677,82 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
 
     async def queue_list(_request):
         return queue_view()
+
+    # ------------------------------------------------ the epic manager
+    # The Fleet page's 「에픽 관리」 (claunch-ej2vw): the open milestone epics
+    # of a workspace's board, their planner values changed the way
+    # ``claunch milestone planner --set`` changes them (milestone.set_planner,
+    # PLANNER CHANGED comment and all), and an epic closed. Writes are a
+    # person's, decided by the same ``spec.import`` row as the queue.
+
+    def epics_view(workspace: str):
+        """(response body, error response) for ``workspace``'s open epics."""
+        b, where, err = board_of(workspace)
+        if b is None:
+            return None, fail(400, err, workspace_error=True)
+        return (b, {"workspace": workspace, "board_dir": where,
+                    "editable": list(milestone.PLANNER_EDITABLE)}), None
+
+    async def epics_list(request):
+        got, bad = epics_view(str(request.query.get("workspace") or "").strip())
+        if bad:
+            return bad
+        b, out = got
+        try:
+            out["epics"] = await asyncio.to_thread(fleet_preflight.epic_rows, b)
+        except (milestone.MilestoneError, OSError) as exc:
+            return fail(502, str(exc), board_error=True)
+        return web.json_response(out)
+
+    async def epic_planner(request):
+        bad = person_only(request, "changing an epic's planner values")
+        if bad:
+            return bad
+        body = await body_of(request)
+        got, bad = epics_view(str(body.get("workspace") or "").strip())
+        if bad:
+            return bad
+        b, _out = got
+        changes = body.get("set")
+        if not isinstance(changes, dict) or not changes:
+            return fail(400, "'set' must be an object of planner key -> value")
+        who = actors.label(actors.from_request(request))
+        try:
+            out = await asyncio.to_thread(milestone.set_planner, b, request.match_info["spec"],
+                                          {str(k): str(v) for k, v in changes.items()}, by=who)
+        except milestone.MilestoneError as exc:
+            return fail(400, str(exc))
+        return web.json_response({"ok": True, **out})
+
+    async def epic_close(request):
+        bad = person_only(request, "closing a milestone epic")
+        if bad:
+            return bad
+        body = await body_of(request)
+        got, bad = epics_view(str(body.get("workspace") or "").strip())
+        if bad:
+            return bad
+        b, _out = got
+        name = request.match_info["spec"]
+        live = running_for(name)
+        if live:
+            return fail(409, f"명세 {name} 의 스케줄러 {live['root']} 가 실행 중이다"
+                             f"(실행 기록 {live['launch']}) — 스케줄러를 끝낸 뒤 닫는다", running=live)
+        who = actors.label(actors.from_request(request))
+        reason = str(body.get("reason") or "").strip()
+
+        def close() -> str:
+            epic = milestone.find_epic(b, name)
+            if epic.get("status") == "closed":
+                raise milestone.MilestoneError(f"{epic['id']} is already closed")
+            b.close(epic["id"], f"closed on the Fleet page by {who}"
+                    + (f": {reason}" if reason else ""))
+            return epic["id"]
+        try:
+            iid = await asyncio.to_thread(close)
+        except milestone.MilestoneError as exc:
+            return fail(400, str(exc))
+        return web.json_response({"ok": True, "epic": iid})
 
     async def queue_enqueue(request):
         bad = person_only(request, "queueing a milestone spec imports it later")
@@ -755,7 +831,7 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
 
     async def post_import_proposal(request):
         """``POST /api/fleet/import-proposal`` -- the CLI's ``claunch spec
-        import`` asks for the same proposal the #/spec import files in
+        import`` asks for the same proposal the 명세 import modal's import files in
         process: ``{name, workspace, project?, profile?}``."""
         actor = actors.from_request(request)
         body = await body_of(request)
@@ -863,6 +939,9 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
     app.router.add_post("/api/fleet/proposals/{rid}/decline", decline)
     app.router.add_post("/api/fleet/proposals/{rid}/withdraw", withdraw)
     # The milestone queue (claunch-ptgkg).
+    app.router.add_get("/api/fleet/epics", epics_list)
+    app.router.add_post("/api/fleet/epics/{spec}/planner", epic_planner)
+    app.router.add_post("/api/fleet/epics/{spec}/close", epic_close)
     app.router.add_get("/api/fleet/milestone-queue", queue_list)
     app.router.add_post("/api/fleet/milestone-queue", queue_enqueue)
     app.router.add_post("/api/fleet/milestone-queue/next", queue_next)

@@ -1,4 +1,7 @@
-/* The Work spec page (#/spec): paste or load a work spec YAML, check it,
+/* The work spec import (the Fleet page's 「명세 import」 modal, claunch-ej2vw;
+   until then its own page #/spec, whose address now opens that modal):
+   paste or load a work spec YAML -- a milestone spec or a plain work spec
+   (spec: 1) alike -- check it,
    choose the leader, preview the plan and run the import. The three verbs
    are POST /api/spec/check · plan · import (daemon/spec_api.py) — the same
    code `claunch spec` runs. The format is docs/work-spec.md.
@@ -16,7 +19,9 @@
    action running and the new result rows, offers a cancel (POST .../cancel:
    the action running finishes, the next one does not start, what ran stays),
    and on open finds a job still running (?state=active), so a reload or a
-   return to the route shows it again. */
+   reopened modal shows it again.
+   open(host) draws into `host` (the modal's box) and keeps it; nothing is
+   drawn before the first open(host). */
 globalThis.SpecPage = (() => {
   const node = (tag, cls, text) => {
     const n = document.createElement(tag);
@@ -61,7 +66,9 @@ globalThis.SpecPage = (() => {
   // box everything else is redrawn into.
   let frame = null;
 
-  function view() { return document.getElementById("spec-view"); }
+  // host: the element open() was given (the Fleet modal's box).
+  let host = null;
+  function view() { return host; }
 
   /* The --leader value the choice spells, as `claunch spec` takes it. */
   function leaderChoice() {
@@ -542,10 +549,8 @@ globalThis.SpecPage = (() => {
   /* The editor and its controls, built once per root and kept across
      redraws so typing keeps its caret. */
   function build(root) {
-    const head = node("div", "wf-head");
-    head.appendChild(node("h2", null, "Work spec"));
     const intro = node("p", "wt-muted",
-      "명세 YAML을 붙여넣거나 파일로 읽고, 검증 → 미리보기 → 리더 선택 → plan → import 순서로 진행한다. 형식은 docs/work-spec.md, 작성 안내는 work-spec skill.");
+      "명세 YAML을 붙여넣거나 파일로 읽고, 검증 → 미리보기 → 리더 선택 → plan → import 순서로 진행한다. 마일스톤 명세와 일반 작업 명세(spec: 1)를 모두 받는다. 일반 작업 명세의 import는 명세의 세션을 바로 만든다. 형식은 docs/work-spec.md, 작성 안내는 work-spec skill.");
 
     const source = node("div", "spec-row");
     const file = node("input");
@@ -580,7 +585,7 @@ globalThis.SpecPage = (() => {
     actions.appendChild(status);
 
     const body = node("div", "spec-body");
-    root.replaceChildren(head, intro, source, editor, actions, body);
+    root.replaceChildren(intro, source, editor, actions, body);
     return { root, file, templateButton, editor, checkButton, status, body };
   }
 
@@ -659,13 +664,14 @@ globalThis.SpecPage = (() => {
     frame.body.replaceChildren(...parts);
   }
 
-  function open() {
+  function open(el) {
+    if (el) host = el;
     render();
     if (job && importing) refresh();
     else if (!job) findRunning();
   }
 
-  /* Another page hands a spec over (the Fleet page's "Spec에서 열기"):
+  /* Another view hands a spec over (the Fleet launch tab's 「명세 import로 열기」):
      it replaces the text, keeps the workspace and profile it was made for,
      and is checked at once. */
   function load(yamlText, opts = {}) {
@@ -677,7 +683,7 @@ globalThis.SpecPage = (() => {
     return true;
   }
 
-  /* Leaving the route: an answer still in flight no longer draws, and the
+  /* Closing the modal: an answer still in flight no longer draws, and the
      job is no longer polled (open() picks it up again). */
   function stop() {
     sequence++; jobSeq++; busy = false;

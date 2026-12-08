@@ -3,9 +3,9 @@
 A person uploads a milestone spec (the file gds6 exports) on the Fleet page's
 status tab and puts it in the queue. The queue holds the spec's text, not a
 board write: enqueue only checks it (the same ``workspec.load`` /
-``workspec.validate`` as ``#/spec``'s check) and refuses a second row for a
+``workspec.validate`` as the 명세 import's check) and refuses a second row for a
 spec name that is still waiting or running. When a row's turn comes the
-daemon imports it -- the same executor ``#/spec`` uses -- and the import ends
+daemon imports it -- the same executor the Fleet page's 명세 import uses -- and the import ends
 with the Fleet launch proposal it always files for a milestone spec
 (``fleet_api.import_proposal``). Launching stays the person's: the queue
 never presses Launch (``fleet.launch`` is a person's action, docs/fleet.md 6).
@@ -115,7 +115,7 @@ def parse(text, workspace: str = "") -> Tuple[Optional[dict], List[str]]:
         return None, errs
     if not doc.get("planner"):
         return None, ["only a milestone spec (with a 'planner' block) can be queued; "
-                      "import other specs on #/spec"]
+                      "import other specs from the Fleet page's 명세 import"]
     # The queue starts a turn without a person (d-auto: it imports and files a
     # proposal, it never launches). A spec that would start sessions on import
     # -- agents, or a leader it spawns or joins -- would do exactly that, under

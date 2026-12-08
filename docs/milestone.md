@@ -102,6 +102,9 @@ claunch milestone planner --spec shelter-M1 --set candidate_test='uv run pytest 
 - 다음 `integrate` 부터 새 명령을 쓴다. 이미 돌고 있는 스케줄러도 integrate 마다 planner 를 다시
   읽으므로 재시작이 필요 없다.
 - 원래 명령으로 되돌릴 때도 같은 명령으로 고친다. 코멘트가 하나 더 남는다.
+- 대시보드에서는 Fleet 페이지의 「에픽 관리」(`docs/fleet.md` 7c절)가 같은 함수
+  (`milestone.set_planner`, `POST /api/fleet/epics/<명세>/planner`)로 고친다. 코멘트의 `by` 는
+  요청한 사람(`actors.label`)이다. 같은 자리에서 에픽을 닫을 수도 있다.
 - 같은 명세를 다시 import 하면 기록된 planner 와 명세의 planner 가 달라 import 가 거절한다.
   보드에서 고친 값을 유지하려면 명세 파일의 planner 블록도 같은 값으로 고친다.
 

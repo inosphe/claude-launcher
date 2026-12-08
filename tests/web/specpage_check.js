@@ -1,4 +1,5 @@
-/* Real page module (spec-page.js): paste → check errors, check → board
+/* Real page module (spec-page.js), drawn into the box open() is handed
+   (the Fleet page's 명세 import modal, claunch-ej2vw): paste → check errors, check → board
    workspace choice → leader choice → plan table, import confirm and result, a stop that resumes, and
    an answer that arrives after the route was left. The import is a job
    (claunch-9rjap): its count, current action and rows are polled (refresh()
@@ -30,9 +31,11 @@ async function api(raw, opts = {}) {
 }
 const SOURCE = fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/web/static/spec-page.js'), 'utf8');
 function page(el) {
-  const c = vm.createContext({document: {createElement: tag => new Element(tag), getElementById: () => el},
+  // No #spec-view: the module draws only into the box open() is given.
+  const c = vm.createContext({document: {createElement: tag => new Element(tag), getElementById: () => null},
     api, confirm: () => confirmed, console, encodeURIComponent});
   vm.runInContext(SOURCE, c);
+  c.root = el;
   return c;
 }
 const ctx = page(root);
@@ -47,7 +50,7 @@ const SPEC = {name: 'night-sense', title: '', mesh: 'spec-night-sense', mesh_mod
 const checked = body => body.workspace
   ? {...SPEC, workspace: body.workspace, board_dir: '/w/night', board_error: ''} : SPEC;
 (async () => {
-  ctx.SpecPage.open();
+  ctx.SpecPage.open(root);
   assert(button('검증').disabled, 'nothing to check yet');
   // Paste a broken spec: the validator's lines are shown, nothing else.
   answers.check = () => [400, {error: '2 problem(s) in the spec', errors: ['agents[1].kind: must be a string', '<b>x</b>']}];
@@ -155,7 +158,7 @@ const checked = body => body.workspace
   poll = raw => raw.endsWith('?state=active')
     ? [200, {jobs: [{id: 'sij-9', spec: 'night-sense', state: 'running', done: 1, total: 2}]}]
     : [200, {job: {id: 'sij-9', spec: 'night-sense', state: 'done', done: 2, total: 2, log: [row('frame', 't-9'), row('w1', 't-10')], log_from: 0}}];
-  reopened.SpecPage.open(); await settle();
+  reopened.SpecPage.open(other); await settle();
   const seen = (n => [n, ...n.children.flatMap(c => typeof c === 'object' ? seen(c) : [])]);
   const otherTexts = tag => seen(other).filter(n => n.tag === tag).map(n => n.textContent);
   assert(otherTexts('td').includes('t-10'), 'the job found on open is read and drawn');
@@ -198,7 +201,7 @@ const checked = body => body.workspace
   answers.check = () => [200, {errors: [], spec: {...SPEC, workspace: 'shelter-zero', board_dir: '/w/shelter', board_error: ''}}];
   button('검증').onclick(); await settle();
   assert(!labelled('워크스페이스') && texts('p').includes('import가 쓰는 보드: /w/shelter'));
-  // Leaving the route invalidates an outstanding answer.
+  // Closing the modal invalidates an outstanding answer.
   let release; delay = new Promise(resolve => { release = resolve; });
   button('검증').onclick(); ctx.SpecPage.stop();
   const frozen = root.children;
