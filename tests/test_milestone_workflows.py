@@ -184,3 +184,127 @@ def test_the_scope_run_skips_gds6_only_for_a_direct_scope():
     nodes = chart("milestone-scope-v2").nodes
     assert "direct" in str(nodes["rebase"].props.get("returns"))
     assert "  - rebase\n  - design\n  - id: build-step\n" in text("milestone-scope-v2")
+
+
+# ── first scan and the integration push gate (claunch-cai4o) ──
+#
+# The first run (th-b024c8 m-be2886bb) called scan with the scheduler's local
+# path (--root, contract v2) against a gds6 on another host and got HTTP 400.
+# The first scan is now v3 after a person approves pushing the integration
+# branch, and --root is kept for a loopback gds6 only.
+
+T0 = 1_700_000_000.0
+LOCATED = {"epic": "e-1", "integration_branch": "milestone/m1", "command": "claunch milestone gds6"}
+
+
+class _Scheduler:
+    """Drive milestone-scheduler-v2 by hand up to the schedule loop."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        from claude_launcher.cflow2 import layers, runtime
+        monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+        monkeypatch.setattr(runtime, "_launch", lambda fn, *args: fn(*args))
+        self.rt = runtime
+        self.kw = {"cwd": str(tmp_path), "scope": "sched-test"}
+        self.st = runtime.start(layers.load("milestone-scheduler-v2"), caps={},
+                                inputs={"spec": "m1"}, now=T0, **self.kw)
+
+    def labels(self):
+        return [t["label"].rsplit("/", 1)[-1] for t in self.st.get("tasks", [])]
+
+    def choices(self):
+        return {c["node"].rsplit("/", 1)[-1]: c for c in self.st.get("choices", [])}
+
+    def report(self, label, outcome="ok", value=None):
+        hit = [t for t in self.st["tasks"] if t["label"].rsplit("/", 1)[-1] == label]
+        assert len(hit) == 1, (label, self.labels())
+        self.st = self.rt.report(hit[0]["instance"], outcome, value or {}, now=T0,
+                                 verify_runner=lambda *a: (0, "green", False), **self.kw)
+
+    def select(self, option, caller="user"):
+        self.st = self.rt.select("push-gate", option, "r", caller=caller, now=T0, **self.kw)
+
+    def prepared(self, same_host):
+        self.report("locate", value=LOCATED)
+        self.report("prepare", value={"worktree": "w", "head": "a" * 40, "same_host": same_host})
+
+
+def test_a_loopback_gds6_is_scanned_by_root_without_a_gate(tmp_path, monkeypatch):
+    d = _Scheduler(tmp_path, monkeypatch)
+    d.prepared(same_host=True)
+    assert d.labels() == ["scan-local"] and "push-gate" not in d.choices()
+    d.report("scan-local", value={"exit": 0})
+    assert d.labels() == ["dispatch"]
+
+
+def test_another_host_waits_on_a_person_for_the_integration_push(tmp_path, monkeypatch):
+    d = _Scheduler(tmp_path, monkeypatch)
+    d.prepared(same_host=False)
+    gate = d.choices()["push-gate"]
+    assert d.labels() == [] and gate["chooser"] in ("user", ["user"])
+    assert [o["name"] for o in gate["options"]] == ["push", "base-only", "wait"]
+    assert gate["options"][0]["description"].startswith("(권장)")
+    d.select("push")
+    assert d.labels() == ["scan-push"]
+    d.report("scan-push", value={"remote": "origin", "sha": "b" * 40, "exit": 0})
+    assert d.labels() == ["dispatch"] and "push-gate" not in d.choices()
+
+
+def test_the_driver_cannot_approve_the_push(tmp_path, monkeypatch):
+    d = _Scheduler(tmp_path, monkeypatch)
+    d.prepared(same_host=False)
+    with pytest.raises(Exception):
+        d.select("push", caller="agent")
+    assert d.labels() == [] and "push-gate" in d.choices()
+
+
+def test_base_only_scans_without_a_push(tmp_path, monkeypatch):
+    d = _Scheduler(tmp_path, monkeypatch)
+    d.prepared(same_host=False)
+    d.select("base-only")
+    assert d.labels() == ["scan-base"]
+    d.report("scan-base", value={"sha": "c" * 40, "exit": 0})
+    assert d.labels() == ["dispatch"]
+
+
+def test_wait_reopens_the_gate_until_a_scan_lands(tmp_path, monkeypatch):
+    d = _Scheduler(tmp_path, monkeypatch)
+    d.prepared(same_host=False)
+    d.select("wait")
+    assert d.labels() == ["scan-wait"]
+    d.report("scan-wait", value={"scanned": False, "exit": 1})
+    assert d.labels() == [] and "push-gate" in d.choices()
+    d.select("wait")
+    d.report("scan-wait", value={"scanned": True, "exit": 0})
+    assert d.labels() == ["dispatch"]
+
+
+def test_same_host_is_loopback_only():
+    """Not a host-name or relay comparison: the first run was D09 -> relay -> D06."""
+    prompt = chart("milestone-scheduler-v2").nodes["prepare"].props["prompt"]
+    assert "loopback" in prompt and "127.0.0.1" in prompt and "::1" in prompt
+    assert "추정하지 않는다" in prompt
+
+
+def test_the_push_approval_is_this_runs_and_the_integration_branchs_only():
+    nodes = chart("milestone-scheduler-v2").nodes
+    push = nodes["scan-push"].props["prompt"]
+    marker = "INTEGRATION PUSH APPROVED @ <remote>/<integration_branch> — run"
+    assert marker in push and "publish --spec" in push and "--integration" in push
+    assert "--remote <remote> --sha <sha>" in push
+    dispatch = nodes["dispatch"].props["prompt"]
+    assert marker in dispatch and "이 런의 id" in dispatch
+    assert "다른 런이 남긴 코멘트는 승인이 아니다" in dispatch
+    assert "scan skipped: integration push not approved" in dispatch
+    gate = nodes["push-gate"].props
+    assert "integration_branch" in gate["prompt"] and "master" in gate["prompt"]
+    assert "master 는 올리지 않는다" in gate["options"][0]["description"]
+    assert "scan --root" not in nodes["scan-push"].props["prompt"]
+
+
+def test_publish_never_pushes_the_base_branch_even_for_the_scheduler():
+    """The gate's scope (integration branch only) is enforced by the command too."""
+    planner = {"base_branch": "master", "integration_branch": "milestone/m1"}
+    for branch in ("master", "main"):
+        with pytest.raises(milestone.MilestoneError):
+            milestone.publish(planner, ".", branch, integration=True)
