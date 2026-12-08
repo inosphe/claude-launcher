@@ -18,9 +18,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 from pathlib import Path
 
 from claude_launcher import landing_audit as la
+
+FORGE = "github.com/o/r"
 
 TOOL = Path(__file__).resolve().parents[1] / "tools" / "landing_audit.py"
 
@@ -207,7 +210,7 @@ def test_open_prs_command_never_asks_mergeable():
         seen.append(argv)
         return Proc(0, json.dumps([_pr(7)]))
 
-    prs, error = la.open_pull_requests("/repo", runner=runner)
+    prs, error = la.open_pull_requests("/repo", runner=runner, forge=FORGE)
     assert error is None
     assert prs[7]["baseRefName"] == "master"
     joined = " ".join(seen[0])
@@ -218,18 +221,98 @@ def test_open_prs_command_never_asks_mergeable():
 
 def test_open_prs_nonzero_exit_is_a_reason():
     prs, error = la.open_pull_requests(
-        "/repo", runner=lambda argv, **kw: Proc(1, "", "no auth"))
+        "/repo", runner=lambda argv, **kw: Proc(1, "", "no auth"), forge=FORGE)
     assert prs is None
     assert "no auth" in error
 
 
 def test_pr_state_reads_merged_and_closed():
     merged, error = la.pr_state(
-        "/repo", 70, runner=lambda argv, **kw: Proc(0, '{"state":"MERGED"}'))
+        "/repo", 70, runner=lambda argv, **kw: Proc(0, '{"state":"MERGED"}'), forge=FORGE)
     assert (merged, error) == ("merged", None)
     closed, _ = la.pr_state(
-        "/repo", 71, runner=lambda argv, **kw: Proc(0, '{"state":"CLOSED"}'))
+        "/repo", 71, runner=lambda argv, **kw: Proc(0, '{"state":"CLOSED"}'), forge=FORGE)
     assert closed == "closed"
+
+
+# --------------------------------------------------------------------------- #
+# the forge every gh call names (claunch-rw7hy)
+# --------------------------------------------------------------------------- #
+def _git_repo(root: Path, remotes: dict, chosen: str | None = None) -> str:
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    for name, url in remotes.items():
+        subprocess.run(["git", "-C", str(root), "remote", "add", name, url], check=True)
+    if chosen:
+        subprocess.run(["git", "-C", str(root), "config", "claunch.pr.remote", chosen],
+                       check=True)
+    return str(root)
+
+
+def _recording(out: str):
+    seen = []
+
+    def runner(argv, **kwargs):
+        seen.append(argv)
+        return Proc(0, out)
+
+    return seen, runner
+
+
+def _r_value(argv):
+    return argv[argv.index("-R") + 1]
+
+
+def test_enterprise_landing_remote_is_named_with_its_host(tmp_path):
+    # the checkout this was measured in: origin on github.com, the landing
+    # remote on an enterprise host and named by claunch.pr.remote
+    repo = _git_repo(tmp_path, {
+        "origin": "https://github.com/inosphe/claude-launcher.git",
+        "github.ncsoft.com": "https://github.ncsoft.com/RnIAgentDev/claunch.git",
+    }, chosen="github.ncsoft.com")
+    assert la.forge_repo(repo) == ("github.ncsoft.com/RnIAgentDev/claunch", None)
+    seen, runner = _recording('{"state":"MERGED","mergedAt":"2026-12-08T11:30:23Z"}')
+    assert la.pr_state(repo, 2217, runner=runner) == ("merged", None)
+    seen_list, list_runner = _recording("[]")
+    assert la.open_pull_requests(repo, runner=list_runner) == ({}, None)
+    for argv in seen + seen_list:
+        assert _r_value(argv) == "github.ncsoft.com/RnIAgentDev/claunch"
+
+
+def test_github_com_landing_remote_is_named_with_its_host(tmp_path):
+    repo = _git_repo(tmp_path, {"origin": "git@github.com:inosphe/claude-launcher.git"})
+    assert la.forge_repo(repo) == ("github.com/inosphe/claude-launcher", None)
+    seen, runner = _recording('{"state":"CLOSED"}')
+    assert la.pr_state(repo, 5, runner=runner) == ("closed", None)
+    assert _r_value(seen[0]) == "github.com/inosphe/claude-launcher"
+
+
+def test_unreadable_landing_remote_is_cannot_tell_and_asks_no_forge(tmp_path):
+    # two hosted remotes and no claunch.pr.remote: guessing one would ask
+    # another forge, so nothing is asked and the audit cannot tell
+    repo = _git_repo(tmp_path, {
+        "origin": "https://github.com/inosphe/claude-launcher.git",
+        "ghe": "https://github.ncsoft.com/RnIAgentDev/claunch.git",
+    })
+    forge, reason = la.forge_repo(repo)
+    assert forge is None and "claunch.pr.remote" in reason
+    seen, runner = _recording("[]")
+    report = la.audit(repo, rows_of=_rows_of([_row("s1@main", 70)]), runner=runner)
+    assert seen == []
+    assert report["status"] == la.CANNOT_TELL
+    assert "landing remote unreadable" in report["cannot_tell"]["gh"]
+    label, error = la.pr_state(repo, 70, runner=runner)
+    assert label is None and "landing remote unreadable" in error
+    assert seen == []
+
+
+def test_no_hosted_remote_and_a_missing_named_remote_are_reasons(tmp_path):
+    bare = _git_repo(tmp_path / "bare", {})
+    assert la.forge_repo(bare)[0] is None
+    named = _git_repo(tmp_path / "named", {"origin": "https://github.com/o/r.git"},
+                      chosen="gone")
+    forge, reason = la.forge_repo(named)
+    assert forge is None and "gone" in reason
+    assert la.forge_repo(str(tmp_path / "not-a-repo"))[0] is None
 
 
 # --------------------------------------------------------------------------- #

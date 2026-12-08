@@ -44,6 +44,14 @@ repository has measured them returning ``UNKNOWN`` often enough that a verdict
 built on them would move on its own. Only ``state``, ``headRefOid`` and
 ``baseRefName`` are read.
 
+Every ``gh`` call names its repository with ``-R <host>/<owner>/<repo>``
+(:func:`forge_repo`), read from the checkout's landing remote
+(``claunch.pr.remote``, else its only GitHub remote). Without it ``gh`` asks
+its default host, which for a checkout landing on a GitHub Enterprise host is
+another forge: every ``gh pr view`` failed, every stale row stayed
+``unknown`` and no landed row settled (claunch-rw7hy). A remote that cannot be
+read is ``cannot_tell`` -- the audit does not fall back to ``github.com``.
+
 The readers are arguments of :func:`audit` so the tests can feed a forge and a
 set of run slots without a network or a daemon.
 """
@@ -167,6 +175,39 @@ def landing_rows(repo: str) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
 # --------------------------------------------------------------------------- #
 # the forge
 # --------------------------------------------------------------------------- #
+def forge_repo(repo: str) -> Tuple[Optional[str], Optional[str]]:
+    """``("<host>/<owner>/<repo>", None)`` -- the ``-R`` value of the checkout's
+    landing remote -- or ``(None, reason)``.
+
+    The landing remote is the one ``claunch.pr.remote`` names (the remote the
+    PR flow opens pull requests on, ``ghcli.repository_hosts``); without that
+    key, the checkout's only remote on a host. Several hosted remotes and no
+    key, a key naming a missing remote, or no hosted remote at all is a reason:
+    guessing would ask another forge, which is the failure this exists for."""
+    from . import ghcli
+
+    try:
+        rows = ghcli.repository_hosts(repo)
+    except Exception as exc:  # noqa: BLE001 -- a reason, never a raise
+        return None, f"landing remote unreadable: {type(exc).__name__}: {exc}"
+    usable = [r for r in rows if r.get("host") and r.get("slug")]
+    errors = [r["error"] for r in rows if r.get("error")]
+    if errors:
+        return None, f"landing remote unreadable: {errors[0]}"
+    if not usable:
+        return None, f"landing remote unreadable: {repo} has no remote on a GitHub host"
+    if len(usable) > 1:
+        names = ", ".join(f"{r['remote']} ({r['host']})" for r in usable)
+        return None, (f"landing remote unreadable: several GitHub remotes ({names}) "
+                      f"and {ghcli.REMOTE_KEY} is not set")
+    row = usable[0]
+    return f"{row['host']}/{row['slug']}", None
+
+
+def _forge(repo: str, forge: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    return (forge, None) if forge else forge_repo(repo)
+
+
 def _run(
     argv: List[str], cwd: str, runner: Optional[Callable[..., Any]], timeout: float
 ) -> Tuple[Optional[Any], Optional[str]]:
@@ -189,12 +230,16 @@ def _run(
 
 
 def open_pull_requests(
-    repo: str, *, runner: Optional[Callable[..., Any]] = None, timeout: float = OPEN_TIMEOUT
+    repo: str, *, runner: Optional[Callable[..., Any]] = None, timeout: float = OPEN_TIMEOUT,
+    forge: Optional[str] = None,
 ) -> Tuple[Optional[Dict[int, Dict[str, Any]]], Optional[str]]:
     """``({number: {number, headRefName, headRefOid, baseRefName}}, None)`` for
     the open pull requests, or ``(None, reason)`` when ``gh`` could not be
-    read."""
-    argv = [GH, "pr", "list", "--state", "open", "--json", OPEN_FIELDS,
+    read. ``forge`` is the ``-R`` value; None reads it from ``repo``."""
+    forge, error = _forge(repo, forge)
+    if error:
+        return None, error
+    argv = [GH, "pr", "list", "-R", forge, "--state", "open", "--json", OPEN_FIELDS,
             "--limit", str(OPEN_LIMIT)]
     proc, error = _run(argv, repo, runner, timeout)
     if error:
@@ -224,12 +269,16 @@ def open_pull_requests(
 
 def pr_state(
     repo: str, number: int, *, runner: Optional[Callable[..., Any]] = None,
-    timeout: float = VIEW_TIMEOUT,
+    timeout: float = VIEW_TIMEOUT, forge: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
     """``(label, None)`` where label is ``merged`` / ``closed`` / ``unknown``,
     or ``(None, reason)`` when ``gh pr view`` failed. A failure labels only
-    that row ``unknown``; it never fails the audit."""
-    argv = [GH, "pr", "view", str(number), "--json", VIEW_FIELDS]
+    that row ``unknown``; it never fails the audit. ``forge`` is the ``-R``
+    value; None reads it from ``repo``."""
+    forge, error = _forge(repo, forge)
+    if error:
+        return None, error
+    argv = [GH, "pr", "view", str(number), "-R", forge, "--json", VIEW_FIELDS]
     proc, error = _run(argv, repo, runner, timeout)
     if error:
         return None, error
