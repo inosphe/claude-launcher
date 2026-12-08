@@ -359,3 +359,38 @@ def test_a_forced_move_refuses_a_timeout_without_a_usable_value(tmp_path):
     with pytest.raises(runtime.FlowError, match="input 'win' is None"):
         runtime.force_move("a", "skip c", **r.kw())
     assert r.status()["tasks"][0]["label"] == "c"
+
+
+# -- display -----------------------------------------------------------------
+
+
+def test_the_chart_views_show_the_reference(tmp_path):
+    from claude_launcher import cli_cflow2
+    from claude_launcher.daemon import cflow2_web
+
+    chart = _chart(TIMEOUT)
+    node = [n for n in chart.nodes.values() if n.type == "timeout"][0]
+    view = cflow2_web.node_view(node)
+    assert view["seconds"] == "$data.inputs.win" and view["seconds_input"] == "win"
+    lines = "\n".join(cli_cflow2._tree_lines(chart, chart.root))
+    assert "timeout $data.inputs.win" in lines and "Nones" not in lines
+    chart = _chart(WAIT)
+    node = [n for n in chart.nodes.values() if n.type == "wait"][0]
+    view = cflow2_web.node_view(node)
+    assert view["describe"] == "$data.inputs.win" and view["seconds_input"] == "win"
+    assert "wait $data.inputs.win" in "\n".join(cli_cflow2._tree_lines(chart, chart.root))
+
+
+def test_literal_seconds_display_as_before():
+    from claude_launcher.daemon import cflow2_web
+
+    chart = _chart("""
+        nodes: {a: {prompt: A}}
+        body:
+          seq:
+            - timeout: {do: a, seconds: 30}
+            - wait: {seconds: 5}
+    """)
+    views = {n.type: cflow2_web.node_view(n) for n in chart.nodes.values()}
+    assert views["timeout"]["seconds"] == 30 and "seconds_input" not in views["timeout"]
+    assert views["wait"]["describe"] == "5s"

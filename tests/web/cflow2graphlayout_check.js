@@ -57,6 +57,10 @@ assert.equal(g.cflow2GraphLoopText({ max: null, items: "x".repeat(40), parallel:
              `↻ loop in ${g.cflow2GraphClip("x".repeat(40), 28)} ×par`);
 assert.equal(g.cflow2GraphChip({ type: "par" }), "∥ par · settle all");
 assert.equal(g.cflow2GraphChip({ type: "timeout", seconds: 30 }), "⏱ timeout 30s · else after the wait");
+/* seconds naming a start input (claunch-jzqu7.2): the reference, no unit */
+const ref = { type: "timeout", seconds: "$data.inputs.win", seconds_input: "win" };
+assert.equal(g.cflow2GraphChip(ref), "⏱ timeout $data.inputs.win · else after the wait");
+assert.equal(g.cflow2NodeText(ref), "timeout $data.inputs.win");
 assert.equal(g.cflow2GraphChip({ type: "seq" }), "seq");
 
 /* ---- cflow2GraphSig / cflow2GraphSite -> cflow2GraphProcs: shared bodies -- */

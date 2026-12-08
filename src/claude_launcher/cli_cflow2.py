@@ -109,9 +109,13 @@ def _tree_lines(chart: ir.Chart, nid: str, depth: int = 0, role: str = "") -> Li
     elif node.type == ir.T_AWAIT:
         desc = f"await {', '.join(node.get('of') or [])} settle={node.get('settle')}"
     elif node.type == ir.T_WAIT:
-        desc = f"wait {node.get('describe') or node.get('probe') or node.get('seconds')}"
+        shown = (node.get("describe") or node.get("probe") or node.get("seconds_expr")
+                 or node.get("seconds"))
+        desc = f"wait {shown}"
     elif node.type == ir.T_TIMEOUT:
-        desc = f"timeout {node.get('seconds')}s"
+        # a start input reference is read at entry (claunch-jzqu7.2)
+        desc = (f"timeout {node.get('seconds_expr')}" if node.get("seconds_input")
+                else f"timeout {node.get('seconds')}s")
     elif node.type == ir.T_MUTEX:
         desc = f"mutex {node.get('name')} scope={node.get('scope')} wait={node.get('wait')}s"
     else:
