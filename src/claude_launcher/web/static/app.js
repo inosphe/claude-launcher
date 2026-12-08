@@ -12201,10 +12201,9 @@ function tpsSpan(secs) {
    (daemon/session.py `_compute_status`: the footer's "esc to interrupt"
    marker is absent while a prompt waits, and only the marker overrides the
    heuristic -- tests/test_session_status_marker.py pins the awaiting-input
-   case as idle). Overlay's `working` and `idle` therefore still share one
-   word for "parked on a prompt" and "nothing to do"; telling those apart
-   needs the daemon's status contract widened, which is separate work
-   (claunch-xzaza's LIMIT comment).
+   case as idle). The daemon's status stays `idle`; what tells the two apart
+   is `tpsAwaiting` below, which reads the fault record the terminal scan
+   already produced (claunch-xzaza.1).
    Under ten seconds the turn is starting, not parked, and the overlay
    repaints twice a second; below that the word stands alone rather than
    counting seconds at a reader who does not need them. A record with no such
@@ -13306,10 +13305,13 @@ function renderTermTps() {
         liveBox.appendChild(el("span", "term-tps-big", parts.big));
         liveBox.appendChild(tpsSparkline(parts.series));
         overlay.replaceChildren(...[liveBox, lastBox, usageBox, chart].filter(Boolean));
-        /* The live branch used to set no tooltip at all; a prompt's hover is
-           the case that needs one, and it is set only then so every other
-           live reading keeps the DOM it had (claunch-xzaza.1). */
-        if (parts.title) overlay.title = parts.title;
+        /* The live branch used to set no tooltip at all. It is now set from
+           `parts.title` every pass, empty included: a prompt that was
+           answered leaves this branch with no title, and a stale one would
+           keep saying "waiting for a keystroke" beside an `idle` big line
+           (peer review, claunch-xzaza.1). The else branch below already
+           cleared its own the same way. */
+        overlay.title = parts.title || "";
       } else {
         overlay.replaceChildren(...[lastBox, usageBox, chart].filter(Boolean));
         overlay.title = parts.title

@@ -812,6 +812,22 @@ check("...on the flat branch too, where the rate would otherwise take the line",
       [overlayAreas()[0][1][0], dom["term-tps-overlay"].title.split("\n")[0]],
       [["term-tps-big", "waiting for input"], "waiting for a keystroke — waiting for input"]);
 
+/* The prompt gets answered, and the next render must take the hover with it.
+   The live branch draws no title of its own, so it has to write the empty one
+   too -- otherwise the big line reads idle under a tooltip that still says a
+   keystroke is wanted (peer review, claunch-xzaza.1). */
+ctx.setSessions([{ name: "awaiting", harness: "claude", status: "busy",
+                   tps: CACHED_LIVE, fault: AWAITING }]);
+ctx.setCurrent("awaiting");
+ctx.render();
+const answered = overlayAreas()[0][1][0];
+ctx.setSessions([{ name: "awaiting", harness: "claude", status: "busy",
+                   tps: CACHED_LIVE }]);
+ctx.render();
+check("answering the prompt takes the hover with it, on the live branch",
+      [answered, dom["term-tps-overlay"].title],
+      [["term-tps-big", "waiting for input"], ""]);
+
 if (failures) {
   console.error(`${failures} check(s) failed`);
   process.exit(1);

@@ -346,21 +346,37 @@ harnesses:
     # The tool-approval prompt (claunch-xzaza.1): the same kind of stop as
     # the modal above, but a different footer. "Do you want to proceed?" on a
     # Bash command and "Do you want to make this edit to notebook.ts?" on a
-    # file edit both end in "Esc to cancel · Tab to amend" (s36, s10, and two
-    # more sessions, 2026-12-08) -- and the modal patterns above do not match
-    # it, so an approval prompt was not read at all until this entry.
-    # Two patterns, because the footer loses its right half to a narrow
-    # terminal: the question line is what then still says a prompt is up.
+    # file edit both end in "Esc to cancel · Tab to amend" (s36, s10, s12,
+    # s2 -- 2026-12-08), and the modal patterns above do not match it, so an
+    # approval prompt was not read at all until this entry.
+    #
+    # Both patterns require the first option row (`❯ 1. Yes`). That is what
+    # keeps the two phrases from matching prose: this catalogue's own
+    # comments quote "Do you want to proceed?" and "Esc to cancel · Tab to
+    # amend" verbatim, and a session reading this file would otherwise read
+    # its own screen as a fault (found by peer review, claunch-xzaza.1). The
+    # option row is the prompt's own furniture and prose does not draw it.
+    # The cost, which the tests and docs carry: a screen caught before its
+    # option rows are painted, or one whose option rows sit outside the
+    # 16-row scan window, is not read as a prompt. A keystroke prompt stays
+    # up until it is answered, so the next scan reads it.
     - kind: awaiting_input
       pattern: |-
-        Esc to cancel[^\n]{0,40}Tab to amend
+        ❯\s*1\.\s*Yes[\s\S]{0,400}?Esc to cancel
       sample: |-
+        ❯ 1. Yes
+        2. Yes, and switch to auto mode
+        3. No
+
         Esc to cancel · Tab to amend
     - kind: awaiting_input
       pattern: |-
-        Do you want to (?:proceed|make (?:this|these) edits?)[^\n]{0,120}
+        Do you want to (?:proceed|make (?:this|these) edits?)[\s\S]{0,240}?❯\s*1\.\s*Yes
       sample: |-
-        Do you want to proceed?
+        Do you want to make this edit to notebook.ts?
+        ❯ 1. Yes
+        2. Yes, and switch to accept edits (shift+tab)
+        3. No
     - kind: auth
       pattern: |-
         API Error: 401[^\n]{0,160}

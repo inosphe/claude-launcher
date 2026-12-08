@@ -1969,8 +1969,11 @@ def test_a_keystroke_prompt_is_the_fault_record_and_not_a_screen_parse():
     # Both overlay branches name it before either of the other readings.
     assert js.count("awaitingText ? awaitingText.text :") == 2
     # The live branch had no tooltip at all; the prompt's hover is what
-    # needed one, and it is set only then.
-    assert "if (parts.title) overlay.title = parts.title;" in js
+    # needed one. It is assigned every pass with the empty string included:
+    # a prompt that was answered must take its hover with it, and the earlier
+    # `if (parts.title) ...` form left the last one standing (peer review,
+    # claunch-xzaza.1).
+    assert 'overlay.title = parts.title || "";' in js
 
 
 def _two_sessions_streaming(clock, fp="fp", other_fp=None):

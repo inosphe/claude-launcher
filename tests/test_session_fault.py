@@ -206,33 +206,68 @@ def test_an_observed_tool_approval_reads_as_awaiting_input(rows):
     assert "esc to cancel" in view["message"].lower()
 
 
-def test_the_approval_question_alone_is_enough_when_the_footer_is_gone():
-    """A screen caught mid-repaint can show the question before the footer is
-    drawn. The question line is a pattern of its own for that window, so the
-    stop is read a moment sooner rather than not at all."""
+def test_the_approval_question_is_read_once_its_options_are_drawn():
+    """A screen caught mid-repaint can show the question and its option rows
+    before the footer is drawn; the question pattern carries that window.
+    The option row is required -- see the prose test above for why the bare
+    question line is not enough on its own."""
     det, now = _detector("claude")
-    scan(det, _Screen(AWAITING_APPROVAL_EDIT[0]), now=now["t"])
+    scan(det, _Screen(AWAITING_APPROVAL_EDIT[0], AWAITING_APPROVAL_EDIT[1]),
+         now=now["t"])
     view = det.view(now=now["t"])
     assert view["kind"] == "awaiting_input", view
     assert "make this edit" in view["message"].lower()
 
 
-@pytest.mark.parametrize("rows, shown", [
-    # The footer keeps its right half on a narrow terminal; the question line
-    # is what still says a prompt is up.
-    ((AWAITING_APPROVAL_BASH[4],), "Do you want to proceed?"),
-    (("  Esc to cancel · Tab to amend",), "Esc to cancel"),
-    # The footer's own two halves with the separator drawn differently.
-    (("  Esc to cancel  Tab to amend",), "Esc to cancel"),
+@pytest.mark.parametrize("rows", [
+    # The whole prompt as drawn.
+    AWAITING_APPROVAL_BASH,
+    AWAITING_APPROVAL_EDIT,
+    # A narrow terminal drops the footer's right half. The option row and the
+    # question are still there, so the prompt is still read.
+    ("  Do you want to proceed?", "  ❯ 1. Yes", "    2. No", "",
+     "  Esc to cancel"),
+    # A screen caught mid-repaint: the option rows are up, the footer is not
+    # drawn yet, and the footer pattern carries it.
+    ("  ❯ 1. Yes", "    2. No", "    3. No", "", "  Esc to cancel · Tab to amend"),
 ])
-def test_a_tool_approval_is_read_from_either_half_of_its_footer(rows, shown):
-    """A terminal too narrow for the whole footer drops one of its halves, so
-    each half is a pattern of its own -- and the folder still stops. Three
-    footer variants were observed on this machine: `Tab to amend`,
-    `Tab to amend · ctrl+e to explain`, and a bare `Tab` after a resize."""
+def test_a_tool_approval_is_read_while_any_part_of_it_is_drawn(rows):
+    """A prompt stays up until somebody answers it, so a screen is caught at
+    whatever point it has been painted to. What every one of these has is the
+    first option row; that is the anchor both patterns use.
+
+    An earlier version of this test said a bare `Esc to cancel` or a bare
+    `Tab to amend` was enough. It was not -- neither pattern matched them --
+    and the name and docstring claimed otherwise (peer review,
+    claunch-xzaza.1). The claim is now the code's: without the option row a
+    footer alone is not read, deliberately, because the catalogue's own
+    comments quote that footer verbatim (see the prose test below).
+    """
     det, now = _detector("claude")
     scan(det, _Screen(*rows), now=now["t"])
-    assert det.view()["kind"] == "awaiting_input", shown
+    view = det.view(now=now["t"])
+    assert view["kind"] == "awaiting_input", view
+
+
+@pytest.mark.parametrize("rows", [
+    # This catalogue's own comments and docs quote both phrases. A session
+    # reading this file, or a session writing about it, must not read its own
+    # screen as a fault -- found by peer review (claunch-xzaza.1), where the
+    # first version matched both.
+    ("  the prompt reads", "  Do you want to proceed?", "  That is the row."),
+    ("  ends in", "  Esc to cancel · Tab to amend", "  which the modal misses."),
+    # A different keystroke prompt (`Enter to select …`), not an approval.
+    ("  6. Chat about this",
+     "  Enter to select · Tab/Arrow keys to navigate · Esc to cancel"),
+])
+def test_prose_about_an_approval_prompt_is_not_one(rows):
+    """The two approval patterns anchor on the first option row (`❯ 1. Yes`),
+    which prose does not draw. Without that anchor the catalogue matched its
+    own documentation and every session that quoted it."""
+    det, now = _detector("claude")
+    scan(det, _Screen(*rows), now=now["t"])
+    view = det.view(now=now["t"])
+    assert view is None or view["kind"] != "awaiting_input", view
 
 
 @pytest.mark.parametrize("footer", [
