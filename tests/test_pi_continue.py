@@ -134,7 +134,8 @@ def _pi_flags(pi: str) -> list:
             "--thinking", "off"]
 
 
-async def _create(client, name, cwd, **extra):    return await client.post("/api/sessions", headers=BEARER, json={
+async def _create(client, name, cwd, **extra):
+    return await client.post("/api/sessions", headers=BEARER, json={
         "name": name, "profile": "pi", "cwd": str(cwd), "task": "go",
         "beads": False, **extra,
     })
