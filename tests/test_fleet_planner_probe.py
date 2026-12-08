@@ -17,11 +17,11 @@ from email.message import Message
 
 import pytest
 
-from claude_launcher import fleet, fleet_preflight, planner_token
+from claude_launcher import fleet, fleet_preflight, planner_http, planner_token
 
 PLANNER = {"server": "https://relay.test:8443/t/gds6", "workspace": "shelter-zero",
            "kind": "gds6"}
-URL = "https://relay.test:8443/t/gds6/w/shelter-zero/api/milestone-progress"
+URL = "https://relay.test:8443/t/gds6/w/shelter-zero/api/health"
 TOKEN = "machine-token-571cs-abcdef"
 WITH_TOKEN = {planner_token.TOKEN_ENV: TOKEN}
 NO_TOKEN: dict = {}
@@ -206,3 +206,9 @@ def test_the_milestone_presets_server_row_is_the_planner_check_and_blocks():
     assert row.get("severity", "error") == "error"
     assert "planner 토큰" in row["label"]
     assert fleet.validate(milestone) == []
+
+
+def test_the_probe_reads_health_not_the_slow_progress_summary():
+    """claunch-ck617: milestone-progress answered a cold call in 25-90 s."""
+    assert fleet_preflight.PLANNER_PROBE_PATH == "/api/health"
+    assert fleet_preflight.PLANNER_PROBE_PATH != planner_http.PROGRESS_PATH

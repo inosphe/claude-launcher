@@ -319,6 +319,11 @@ def gds6_panel(planner: dict, rows: List[dict], *, public: str = "",
 #: server is not asked once per redraw either.
 PROGRESS_TTL = 30.0
 PROGRESS_PATH = "/api/milestone-progress"
+#: gds6's liveness read. machineGuard sits in front of routing, so a Bearer
+#: token answers 200 JSON (right token) or 401 (wrong token) in ~0.1 s, with
+#: none of the cold-start delay of PROGRESS_PATH (claunch-ck617). Not in
+#: :data:`ENDPOINTS`: only the Fleet preflight reads it, directly.
+HEALTH_PATH = "/api/health"
 
 _progress_cache: Dict[Tuple[str, str], Tuple[float, dict]] = {}
 _progress_locks: Dict[Tuple[str, str], threading.Lock] = {}
