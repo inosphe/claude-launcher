@@ -308,23 +308,26 @@ def test_length_counts_measurements_not_members(store):
     assert len(members) == 6                          # all five greens + B
 
 
-def test_a_carried_green_keeps_its_train_ref_while_the_train_measures(store):
-    """s469's ruling 2026-12-08, reviewer axis 2: ``ready()`` used to break on
-    the first row that was not green, so a carried green in the train emptied
-    the leader's prefix for the whole run. The greens above a measuring row are
-    still the prefix the leader merges."""
-    _carry(store, [("A", TIP_A)], BASE2)              # A green on BASE, carried
+def test_ready_lists_the_greens_above_a_measuring_row_and_stops_there(store):
+    """s469's ruling 2026-12-08, reviewer axis 2. The prefix is what the leader
+    merges row by row and it must be contiguous from row 1 (improv-leader-v2's
+    contiguity rule, claunch-ary2g.1.3.1). A row in the train ends it: offering
+    a green that sits below a measuring row would make it row 1 of a prefix it
+    is really row 3 of, and the leader would merge it onto a base the train
+    never measured. The greens above it are still listed -- they are a prefix
+    the leader can merge now."""
     store.reconcile(REPO, "/co", "master", BASE2,
-                    rows(("A", TIP_A, "requested"), ("B", TIP_B, "requested")))
-    train = store.begin(REPO, BASE2, store.next_members(REPO, BASE2))
-    assert store.train(train["id"])["status"] == "running"
-    # only the carried row is in this train (the default length is 1 and a
-    # carried green spends the slot); B is still waiting
-    assert states(store) == {"A": "measuring", "B": "queued"}
-    # the measuring rows are left out (their trees are not final), and nothing
-    # below them is listed either -- but the call no longer answers [] and does
-    # not lose a prefix that is already green above them
-    assert store.ready(current_base=lambda co, t: BASE2) == []
+                    rows(("A", TIP_A, "requested"), ("B", TIP_B, "requested"),
+                         ("C", TIP_C, "requested")))
+    with store.connect() as db:  # row 1 green, row 2 in the train, row 3 green
+        db.execute("UPDATE candidates SET state='green', base=?, tree='t', "
+                   "ref='refs/claunch/train/" + BASE2 + "/1' "
+                   "WHERE repo=? AND issue IN ('A','C')", (BASE2, REPO))
+        db.execute("UPDATE candidates SET state='measuring', base=? "
+                   "WHERE repo=? AND issue='B'", (BASE2, REPO))
+    # the greens above the measuring row are listed; the green below it is not,
+    # or the leader would merge C as row 1 of a prefix it is row 3 of
+    assert [r["issue"] for r in store.ready(current_base=lambda co, t: BASE2)] == ["A"]
 
 
 def test_a_cancelled_train_leaves_the_carried_green_green(store):

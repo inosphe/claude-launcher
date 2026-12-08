@@ -939,16 +939,14 @@ class Store:
                 continue
             prefix = []
             for c in cands:
-                if c["state"] == "measuring":
-                    # In the train now: everything above it is still the prefix
-                    # the leader merges (a measuring row was green or waiting on
-                    # this base when the train was built), and nothing below it
-                    # can be merged before it is measured. Listing the greens
-                    # above it keeps the comparison of ``p == 1`` against
-                    # master answerable while a train runs -- the row itself is
-                    # left out because its tree is not final yet
-                    # (s469's ruling, 2026-12-08).
-                    continue
+                # A row in the train now is not green, so the prefix stops
+                # above it -- the same stop a queued row makes, and the reason
+                # this needs no case of its own: the leader merges the prefix
+                # from row 1 and only from row 1 (improv-leader-v2's contiguity
+                # rule, claunch-ary2g.1.3.1), so a green below a measuring row
+                # must not be listed as row 1. The greens above it are still
+                # listed and are the prefix the leader can merge now
+                # (s469's ruling, 2026-12-08).
                 if c["state"] != "green" or base not in (c["base"], c["valid_base"]):
                     break
                 prefix.append(c)
