@@ -2990,6 +2990,67 @@ const bubbleFire = (node, type = "click") => {
     P.unmount();
   }
 
+  /* claunch-98u4y: a remote guest thread opened from the session's own
+     threads pane. The row is a pointer in this daemon's `remote_guests`, so
+     the store has no row for it: a read that names no reader falls back to
+     the person and answers `no thread`, and the pane sat at 「불러오는 중…」.
+     The pane reads such a row as the guest session, which lets the route
+     resolve the pointer and relay to the host -- and every other row keeps
+     reading as the person. */
+  {
+    const remoteRow = {id: "th-rg", session: "s9", title: "invited", status: "open",
+                       last_seq: 2, remote: "pcA", favorite: false,
+                       guest: {remote: true, unread: null, owner_unread: null},
+                       guests: [], last: {author: "agent", body: "hello"}};
+    const ownRow = {id: "th-own", session: "s1", title: "mine", status: "open",
+                    last_seq: 1, favorite: false, guests: [],
+                    last: {author: "agent", body: "note"}};
+    const reads = [];
+    const gapi = async (p) => {
+      reads.push(p);
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) {
+        doc = {session: "s1", threads: [ownRow], guest_threads: [remoteRow], open: 2, agent_seq: 0};
+      } else if (p.startsWith("/api/threads/th-own?")) {
+        doc = {thread: ownRow, messages: [{seq: 1, author: "agent", body: "note",
+                                           at: "2026-12-08T00:00:00+00:00"}]};
+      } else if (p.startsWith("/api/threads/th-rg?")) {
+        // The route resolves `reader=<session>` into the remote pointer and
+        // relays; without it the store answers `no thread`.
+        if (!/[?&]reader=.s1&?/.test(p) && !/[?&]reader=s1(&|$)/.test(p)) {
+          return {ok: false, status: 404, json: async () => ({error: "no thread 'th-rg'"})};
+        }
+        doc = {thread: remoteRow, messages: [{seq: 2, author: "agent", body: "hello",
+                                              at: "2026-12-08T00:00:01+00:00"}]};
+      }
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const gh = document.createElement("div");
+    P.mount(gh, "s1", {api: gapi, storageKey: "gk"});
+    await settle();
+    // the pane opens the session's own thread first; nothing of the remote
+    // guest row is drawn in its conversation
+    assert.ok(reads.some((p) => p.startsWith("/api/threads/th-own?")), "the own thread is read");
+    assert.ok(reads.every((p) => !p.includes("reader=")),
+              "the session's own threads read as the person");
+    // open the guest row: this is the read that used to 404
+    const items = gh.querySelectorAll(".th-item");
+    const guest = items.find((i) => i.dataset.id === "th-rg");
+    assert.ok(guest, "the invited thread is listed");
+    guest.fire("click");
+    await settle();
+    const rgReads = reads.filter((p) => p.startsWith("/api/threads/th-rg?"));
+    assert.ok(rgReads.length, "opening the guest row reads it");
+    assert.ok(rgReads.every((p) => /[?&]reader=s1(&|$)/.test(p)),
+              `a remote guest row is read as the guest session (got ${JSON.stringify(rgReads)})`);
+    assert.ok(!gh.querySelector(".th-convo-loading"), "the conversation is drawn, not left loading");
+    const drawn = gh.querySelectorAll(".th-msg").map((m) => [m.className, m.textContent]);
+    assert.ok(gh.querySelector(".th-convo-title") &&
+              gh.querySelector(".th-convo-title").textContent === "invited",
+              `the guest thread's conversation is on screen (drew ${JSON.stringify(drawn)})`);
+    P.unmount();
+  }
+
   /* claunch-b4myo, the screen the issue names: a remote (another daemon's)
      closed thread drawn in the guest section. The row carries the host's count
      now, so its chip says how many arrived after the close; a host that sent

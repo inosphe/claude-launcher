@@ -130,6 +130,60 @@ def _on_running_loop() -> bool:
     return True
 
 
+def _daemon_loop(manager) -> Optional[asyncio.AbstractEventLoop]:
+    """The loop the daemon runs on, read from a caller that may be elsewhere.
+
+    ``threads_api`` and ``megathread_api`` reach the delivery paths through
+    ``asyncio.to_thread``, so a held session's wake is asked for on a worker
+    thread, where ``asyncio.get_running_loop()`` raises. Without this the
+    wake was dropped there and a message to a *held* session -- a remote
+    guest's block above all (daemon/shadow_threads.py runs ``deliver`` in a
+    thread) -- never brought it back (claunch-98u4y). The loop is bound when
+    the app starts (:meth:`SessionManager.bind_loop`); a manager no app has
+    started answers None and the callers keep their old "cannot schedule"
+    answer."""
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    loop = getattr(manager, "_app_loop", None)
+    return loop if loop is not None and not loop.is_closed() else None
+
+
+def _start_on(loop: asyncio.AbstractEventLoop, run, keep=None) -> bool:
+    """Start the coroutine ``run()`` on ``loop``, from its thread or a worker.
+
+    A thread route asks for a held session's wake from a worker thread
+    (``threads_api`` delivers under ``asyncio.to_thread`` when a thread has a
+    remote guest), where ``get_running_loop`` raises and ``create_task`` is
+    not the caller's to take. There the task is made by ``call_soon_threadsafe``
+    instead -- and because that answer is not synchronous, ``keep`` (the
+    manager's ``_wake_tasks`` bookkeeping) runs where the task is made rather
+    than at the call. False when the loop closed between the check and the
+    hand-over (claunch-98u4y)."""
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+
+    def start() -> None:
+        try:
+            task = loop.create_task(run())
+        except RuntimeError:          # the loop closed under us
+            return
+        if keep is not None:
+            keep(task)
+
+    if running is loop:
+        start()
+        return True
+    try:
+        loop.call_soon_threadsafe(start)
+    except RuntimeError:
+        return False
+    return True
+
+
 def _same_registry_stamp(cached: tuple, stamp: tuple) -> bool:
     """Whether the cached record's stamp describes the record ``stamp`` does.
 
@@ -750,6 +804,12 @@ class SessionManager:
         #: never acquired inside a worker thread.
         self.stage_lock = asyncio.Lock()
         self._wake_tasks: Set[asyncio.Task] = set()
+        #: The daemon's own loop, bound by :meth:`bind_loop` when the app
+        #: starts. ``threads_api``/``megathread_api`` reach the delivery paths
+        #: from worker threads (``asyncio.to_thread``), where asking for "the
+        #: running loop" raises; a held session's wake asked for there used to
+        #: be dropped and the message never typed in (claunch-98u4y).
+        self._app_loop: Optional[asyncio.AbstractEventLoop] = None
         # Notifications belong to a name while its replacement is staged.
         # A staged Session is registered before launch_async finishes.
         self._wake_messages: Dict[str, List[str]] = {}
@@ -3293,6 +3353,14 @@ class SessionManager:
         """Keep staged recipients on the same FIFO as the first wake message."""
         return self.is_waking(name) or name in self._wake_messages
 
+    def bind_loop(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
+        """Remember the loop this daemon runs on (see ``_daemon_loop``).
+
+        Called from the app's startup hooks, once. A manager built for a test
+        or a CLI answers None until then, and the delivery paths keep the
+        old answer: nothing can schedule a wake."""
+        self._app_loop = loop or asyncio.get_running_loop()
+
     def queue_message(self, name: str, text: str, *, by: str = "message") -> bool:
         """Keep notifications in arrival order across replacement staging."""
         session = self.get(name)
@@ -3305,9 +3373,8 @@ class SessionManager:
                 return False
             with delivery_wake(by):
                 return session.queue_delivery(text)
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
+        loop = _daemon_loop(self)
+        if loop is None:
             return False
         self._wake_messages.setdefault(name, []).append(text)
         if name in self._wake_message_tasks:
@@ -3338,10 +3405,14 @@ class SessionManager:
                 self._wake_message_tasks.pop(name, None)
                 self._wake_message_people.discard(name)
 
-        task = loop.create_task(run())
-        self._wake_message_tasks[name] = task
-        self._wake_tasks.add(task)
-        task.add_done_callback(self._wake_tasks.discard)
+        def keep(task: asyncio.Task) -> None:
+            self._wake_message_tasks[name] = task
+            self._wake_tasks.add(task)
+            task.add_done_callback(self._wake_tasks.discard)
+
+        if not _start_on(loop, run, keep):
+            self._wake_messages.pop(name, None)
+            return False
         return True
 
     async def _wake_through_backoff(self, name: str, by: str) -> AnySession:
@@ -3384,9 +3455,8 @@ class SessionManager:
             return False
         if not getattr(session, "held_at", None):
             return False
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
+        loop = _daemon_loop(self)
+        if loop is None:
             return False
 
         async def run() -> None:
@@ -3396,10 +3466,11 @@ class SessionManager:
                 log.exception("wake of held session %r failed", name)
                 return
 
-        task = loop.create_task(run())
-        self._wake_tasks.add(task)
-        task.add_done_callback(self._wake_tasks.discard)
-        return True
+        def keep(task: asyncio.Task) -> None:
+            self._wake_tasks.add(task)
+            task.add_done_callback(self._wake_tasks.discard)
+
+        return _start_on(loop, run, keep)
 
     def resume_soon(self, name: str, *, by: str = "", deliver: str = "") -> bool:
         """Schedule :meth:`respawn_async` for an exited record, and queue
@@ -3424,9 +3495,8 @@ class SessionManager:
             return False
         if name in self._waking:
             return False
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
+        loop = _daemon_loop(self)
+        if loop is None:
             return False
 
         async def run() -> None:
@@ -3438,10 +3508,11 @@ class SessionManager:
             if deliver:
                 back.queue_delivery(deliver)
 
-        task = loop.create_task(run())
-        self._wake_tasks.add(task)
-        task.add_done_callback(self._wake_tasks.discard)
-        return True
+        def keep(task: asyncio.Task) -> None:
+            self._wake_tasks.add(task)
+            task.add_done_callback(self._wake_tasks.discard)
+
+        return _start_on(loop, run, keep)
 
     def adoptable_children(self, name: str, to: str) -> List[str]:
         """The live children of ``name`` that :meth:`escalate_children` with
