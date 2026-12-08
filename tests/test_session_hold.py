@@ -424,6 +424,82 @@ def test_hold_of_a_missing_session_raises(home):
         raise AssertionError("hold of a missing session did not raise")
 
 
+def test_a_held_session_is_woken_from_a_worker_thread(home, tmp_path):
+    """claunch-98u4y: a thread message to a held session wakes it.
+
+    A thread with a remote guest routes its delivery through
+    ``asyncio.to_thread`` (the block crosses to the guest's daemon on the
+    loop it holds open), so the wake is asked for from a worker thread.
+    ``queue_message`` there asked for "the running loop", which raises on a
+    worker thread: the message was dropped and the held session stayed
+    asleep -- the pane kept saying it was waking it and nothing came back.
+
+    The daemon's loop is bound to the manager at app startup
+    (:meth:`SessionManager.bind_loop`), and the wake is handed to it, so the
+    same call from a thread is the same wake as from the loop."""
+    _register_py_harness()
+    delivered = []
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(Session, "queue_delivery",
+                        lambda self, text: delivered.append((self.sdef.name, text)) or True)
+    try:
+        async def run():
+            mgr = _manager()
+            app = build_app(mgr, "sekrit", started_at=0.0)
+            client = TestClient(TestServer(app))
+            await client.start_server()
+            try:
+                s = mgr.create(SessionDef(name="h0", harness="py", cwd=str(tmp_path)))
+                await _wait_screen(s, "READY")
+                mgr.resumable = lambda _s: True
+                mgr.hold("h0", reason="test")
+                await mgr.get("h0").wait_for("exited", timeout=10.0, threshold=0.5)
+                held = mgr.get("h0")
+                assert held.held_at
+                # The startup hook that binds the loop runs with the app; a
+                # TestClient server runs it on its own loop.
+                assert mgr._app_loop is not None
+                # Exactly what threads_api's delivery does for a thread with a
+                # remote guest: the wake is asked for off the loop.
+                accepted = await asyncio.to_thread(
+                    mgr.queue_message, "h0", "[claunch thread th-x \"t\"] hello", by="thread")
+                assert accepted is True, "a wake asked for from a worker thread was refused"
+                for _ in range(100):
+                    if delivered:
+                        break
+                    await asyncio.sleep(0.1)
+                assert delivered == [("h0", "[claunch thread th-x \"t\"] hello")]
+                assert not mgr.get("h0").exited, "the held session did not come back"
+            finally:
+                for s in list(mgr.list()):
+                    await s.shutdown()
+                await client.close()
+
+        asyncio.run(run())
+    finally:
+        monkeypatch.undo()
+
+
+def test_a_wake_asked_for_without_a_bound_loop_is_still_refused(home):
+    """The other half of the same rule: a manager no app has started (a CLI,
+    a unit test) has no loop to hand the wake to, and says so instead of
+    pretending the message was accepted."""
+    mgr = _manager()
+    add_dead(mgr, "h1", held_at=HELD_AT)
+    assert mgr._app_loop is None
+    assert mgr.queue_message("h1", "hello", by="thread") is False
+    assert mgr.wake_soon("h1", by="thread") is False
+
+
+def test_bind_loop_takes_the_running_loop_by_default(home):
+    async def run():
+        mgr = _manager()
+        mgr.bind_loop()
+        assert mgr._app_loop is asyncio.get_running_loop()
+
+    asyncio.run(run())
+
+
 def test_shipped_page_ids_are_unique():
     """The idle-hold button once reused the delivery chip's id (#term-hold):
     $("term-hold") found the chip, so the hold click and the exited toggle

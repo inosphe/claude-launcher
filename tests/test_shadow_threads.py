@@ -977,3 +977,125 @@ def test_the_link_check_says_which_half_failed(home, tmp_path):
             await mm_b.shutdown()
 
     _run(run())
+
+
+def test_a_remote_guest_row_reads_with_its_session_named(home, tmp_path):
+    """claunch-98u4y, the daemon side: a remote guest thread is a pointer in
+    ``remote_guests`` and has no row in this daemon's store.
+
+    ``GET /api/threads/<id>`` without a reader falls back to the person,
+    whose read asks the store for the row and gets ``no thread`` -- the pane
+    that opened the row from the session's own list sat at 「불러오는 중…」.
+    Naming the session as the reader is what resolves the pointer and relays
+    the read to the host, and that is what the pane now sends."""
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, [])
+        app_a, app_b, client_a, client_b = await _apps(mgr, mm_a, mm_b, tmp_path)
+        try:
+            sa, sb = mgr.get("sa"), mgr.get("sb")
+            assert await _wait_for(lambda: "READY" in _screen(sa) and "READY" in _screen(sb))
+            threads_a, threads_b = app_a["threads"], app_b["threads"]
+            tid = threads_a.open("sa", "sa", "invited", "hello")["thread"]["id"]
+
+            resp = await client_a.post(f"/api/threads/{tid}/guests",
+                                       json={"guest": "sb@pcB"}, headers=BEARER_A)
+            assert resp.status == 200, await resp.text()
+            assert await _wait_for(lambda: threads_b.remote_guest_get("sb", tid) is not None)
+
+            # the row the pane lists carries `remote`, which is how it knows
+            # to name the session as the reader
+            rows = (await (await client_b.get("/api/threads?session=sb", headers=BEARER_B)
+                           ).json())["guest_threads"]
+            assert [(r["id"], r["remote"]) for r in rows] == [(tid, "pcA")]
+
+            # nobody named: the person's read has no row here to find
+            resp = await client_b.get(f"/api/threads/{tid}", headers=BEARER_B)
+            assert resp.status == 404, await resp.text()
+            assert "no thread" in (await resp.json())["error"]
+
+            # the session named: the pointer resolves and the host answers
+            resp = await client_b.get(f"/api/threads/{tid}?reader=sb", headers=BEARER_B)
+            assert resp.status == 200, await resp.text()
+            doc = await resp.json()
+            assert doc["thread"]["id"] == tid and doc["thread"]["session"] == "sa"
+            assert [m["body"] for m in doc["messages"]] == ["hello"]
+        finally:
+            await client_a.close()
+            await client_b.close()
+            await mm_a.shutdown()
+            await mm_b.shutdown()
+
+    _run(run())
+
+
+def test_a_held_guest_is_woken_by_the_hosts_delivery(home, tmp_path):
+    """claunch-98u4y, the remote guest's last hop: ``/peer/shadow/guest/deliver``
+    wakes a HELD guest and types the block once it is back.
+
+    The host daemon's ``deliver_remote`` sends a block for ``sb@pcB`` to pcB's
+    peer route, which hands it to ``core["deliver"]`` under
+    ``asyncio.to_thread``. That path -- ``deliver`` -> ``Session.queue_delivery``
+    -> ``queue_on_message`` -> ``queue_message`` -- therefore asks for the
+    guest's wake from a worker thread. Before :meth:`SessionManager.bind_loop`
+    the held record refused there: the block was accepted by the host and
+    never typed into the guest, and the guest stayed asleep.
+
+    Every other remote-guest test leaves the guest awake, so none of them
+    crossed this boundary."""
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        mgr.resumable = lambda _s: True
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, [])
+        app_a, app_b, client_a, client_b = await _apps(mgr, mm_a, mm_b, tmp_path)
+        try:
+            sa, sb = mgr.get("sa"), mgr.get("sb")
+            assert await _wait_for(lambda: "READY" in _screen(sa) and "READY" in _screen(sb))
+            threads_a, threads_b = app_a["threads"], app_b["threads"]
+            tid = threads_a.open("sa", "sa", "asleep guest", "the plan")["thread"]["id"]
+
+            resp = await client_a.post(f"/api/threads/{tid}/guests",
+                                       json={"guest": "sb@pcB"}, headers=BEARER_A)
+            assert resp.status == 200, await resp.text()
+            assert await _wait_for(lambda: tid in _screen(sb))
+            assert threads_b.remote_guest_get("sb", tid) is not None
+
+            mgr.hold("sb", reason="test")
+            await mgr.get("sb").wait_for("exited", timeout=10.0, threshold=0.5)
+            assert mgr.get("sb").held_at
+
+            # sa names the held guest: pcA's post goes to pcB's peer route,
+            # which delivers under to_thread
+            resp = await client_a.post(f"/api/threads/{tid}/messages",
+                                       json={"session": "sa", "text": "wake up @sb@pcB"},
+                                       headers=BEARER_A)
+            assert resp.status == 200, await resp.text()
+            body = await resp.json()
+            assert body.get("guests_delivered") == {"sb@pcB": True}, body
+
+            woken = None
+            for _ in range(200):
+                try:
+                    cur = mgr.get("sb")
+                except Exception:                # noqa: BLE001 -- mid-respawn
+                    cur = None
+                if cur is not None and not cur.exited and not cur.held_at:
+                    woken = cur
+                    break
+                await asyncio.sleep(0.1)
+            assert woken is not None, "the held remote guest was never woken"
+            # the frame pcB types is its own head line, with the host's words
+            # quoted under it (shadow_threads.framed_block)
+            assert await _wait_for(lambda: "pcA" in _screen(woken)
+                                   and "wake up @sb@pcB" in _screen(woken))
+        finally:
+            await client_a.close()
+            await client_b.close()
+            await mm_a.shutdown()
+            await mm_b.shutdown()
+
+    _run(run())

@@ -411,6 +411,31 @@ function ThreadsPaneModule(deps) {
     return ((doc && doc.threads) || []).concat((doc && doc.guest_threads) || []);
   }
 
+  /* Who the daemon must read a thread as, for the rows that need it
+     (claunch-98u4y).
+
+     A remote guest thread -- one of another daemon's, held here only as a
+     ``remote_guests`` pointer -- has no row in this daemon's store, so a read
+     that names no reader falls back to the person and the store answers
+     ``no thread``: the pane sat at 「불러오는 중…」 for a thread it was
+     looking straight at. Naming the session makes the route resolve the
+     pointer and relay to the host, where the session is the guest.
+
+     Every other row reads as the person: the session's own threads and its
+     local guest threads both live in this store, and the person's read mark
+     is what their unread counts are counted from. */
+  function readerOf(tid) {
+    const row = allThreads(list).find((t) => t.id === tid);
+    return row && row.remote ? name : "";
+  }
+
+  /* ``&reader=<session>`` for a row that needs one, ``""`` otherwise
+     (:func:`readerOf`). */
+  function readerQuery(tid) {
+    const who = readerOf(tid);
+    return who ? `&reader=${encodeURIComponent(who)}` : "";
+  }
+
   /* Enter sends, Shift+Enter is a new line; an IME composition is never
      a send. */
   function sendKey(e) {
@@ -1077,14 +1102,14 @@ function ThreadsPaneModule(deps) {
     // `before=0` is explicit, not implied: the route without it reads
     // forward from the start, which is the whole answer this replaces.
     const query = `before=${before || 0}&limit=${PAGE_MSGS}`;
-    const promise = request(`/api/threads/${encodeURIComponent(tid)}?${query}&mark_read=1`, undefined, urgent);
+    const promise = request(`/api/threads/${encodeURIComponent(tid)}?${query}&mark_read=1${readerQuery(tid)}`, undefined, urgent);
     promise.catch(() => {});   // an early read the list made moot is not an error
     return {tid, before, promise};
   }
 
   /* The messages after the last one held: a poll's read. */
   function readThread(tid, after, urgent = false) {
-    const promise = request(`/api/threads/${encodeURIComponent(tid)}?after=${after}&mark_read=1`, undefined, urgent);
+    const promise = request(`/api/threads/${encodeURIComponent(tid)}?after=${after}&mark_read=1${readerQuery(tid)}`, undefined, urgent);
     promise.catch(() => {});
     return {tid, after, promise};
   }

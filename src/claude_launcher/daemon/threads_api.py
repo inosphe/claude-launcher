@@ -799,6 +799,15 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         # A block for a remote guest is sent on this loop; a worker thread
         # waits for it there (shadow_threads.deliver_remote).
         app["threads_loop"] = asyncio.get_running_loop()
+        # The manager's own wake scheduling reads this too: a delivery that
+        # runs off the loop (a thread with a remote guest routes it through
+        # ``asyncio.to_thread``) asks for a held session's wake from a worker
+        # thread, where "the running loop" is not the daemon's
+        # (claunch-98u4y). A stand-in manager without the verb keeps its own
+        # timing -- the tests' doubles schedule nothing.
+        bind = getattr(manager, "bind_loop", None)
+        if callable(bind):
+            bind(app["threads_loop"])
 
     app.on_startup.append(keep_loop)
 
