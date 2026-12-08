@@ -763,6 +763,106 @@ def test_ensure_worktree_reuses_and_refuses_another_branch(repo, tmp_path):
 
 
 # --------------------------------------------------------------------------- #
+# the candidate test (claunch-nb3vu)
+# --------------------------------------------------------------------------- #
+
+def _pool_test(repo, steps, **block):
+    """Commit ``.claunch/pool.yaml`` with a ``test`` block on the integration branch."""
+    import yaml
+
+    path = Path(repo["wt"]) / ".claunch" / "pool.yaml"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(yaml.safe_dump({"test": {"steps": steps, **block}}), encoding="utf-8")
+    git(repo["wt"], "add", ".claunch/pool.yaml")
+    git(repo["wt"], "commit", "-q", "-m", "pool test")
+
+
+def _platform(monkeypatch, name):
+    from claude_launcher import tree_setup
+
+    monkeypatch.setattr(tree_setup, "os_name", lambda: name)
+
+
+FAIL = _py("import sys; sys.exit(1)")
+
+
+def test_the_epics_candidate_test_wins_over_pool_yaml(repo):
+    _pool_test(repo, [{"default": FAIL}])
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    assert _integrate(b, repo, BOTH_PASS)["result"] == "merged"
+
+
+def test_an_empty_epic_value_runs_the_pool_yaml_test_of_this_platform(repo, monkeypatch):
+    _pool_test(repo, [{"linux": BOTH_PASS, "windows": FAIL, "macos": FAIL}])
+    for name, result in (("linux", "merged"), ("windows", "failed")):
+        b = milestone_board()
+        milestone.assign(b, NAME, "s1", "w1")
+        _platform(monkeypatch, name)
+        out = _integrate(b, repo, "")
+        assert out["result"] == result, name
+        if result == "failed":
+            assert out["stage"] == "test"
+            assert FAIL in b.rows["s1"]["comments"][-1]
+            git(repo["wt"], "reset", "-q", "--hard", out["head"])
+
+
+def test_a_pool_yaml_default_runs_where_the_platform_names_nothing(repo, monkeypatch):
+    _pool_test(repo, [{"windows": FAIL, "default": BOTH_PASS}])
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    _platform(monkeypatch, "macos")
+    assert _integrate(b, repo, "")["result"] == "merged"
+
+
+def test_a_candidate_nothing_ran_on_is_refused_not_merged(repo, monkeypatch):
+    _pool_test(repo, [{"windows": BOTH_PASS}, {"windows": BOTH_PASS}])
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    _platform(monkeypatch, "linux")
+    with pytest.raises(milestone.MilestoneError, match="no candidate test on linux"):
+        _integrate(b, repo, "")
+    assert git(repo["wt"], "rev-parse", "refs/heads/milestone/shelter-M1") == head
+    assert b.rows["s1"]["status"] == "open"
+    assert not any(c[0] == "close" for c in b.calls)
+    assert list(repo["scratch"].iterdir()) == []
+
+
+def test_no_epic_value_and_no_pool_test_is_refused_naming_both_places(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    with pytest.raises(milestone.MilestoneError) as exc:
+        _integrate(b, repo, "")
+    assert exc.value.args[0].index("pool.yaml") < exc.value.args[0].index("candidate_test=")
+    assert b.rows["s1"]["status"] == "open"
+
+
+def test_a_malformed_pool_test_is_refused_with_the_reason(repo):
+    _pool_test(repo, [{"solaris": "x"}])
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    with pytest.raises(milestone.MilestoneError, match=r"test\.steps\[1\]: unknown key\(s\) solaris"):
+        _integrate(b, repo, "")
+    assert b.rows["s1"]["status"] == "open"
+
+
+def test_pool_yaml_steps_run_in_order_and_stop_at_the_first_failure(repo, tmp_path):
+    marker = tmp_path / "second-ran"
+    touch = _py(f"open(r'{marker}', 'w').close()")
+    _pool_test(repo, [{"default": FAIL}, {"default": touch}])
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    out = _integrate(b, repo, "")
+    assert out["result"] == "failed" and out["stage"] == "test"
+    assert not marker.exists()
+    git(repo["wt"], "reset", "-q", "--hard", out["head"])
+    _pool_test(repo, [{"default": BOTH_PASS}, {"default": touch}])
+    assert _integrate(b, repo, "")["result"] == "merged"
+    assert marker.exists()
+
+
+# --------------------------------------------------------------------------- #
 # ③ a Fleet launch run again with the same spec name: the same epic
 # --------------------------------------------------------------------------- #
 
@@ -983,19 +1083,11 @@ def test_the_planner_verb_shows_and_changes_the_epic(monkeypatch, capsys):
     assert "write key=value" in capsys.readouterr().err
 
 
-def test_integrate_takes_no_test_flag_and_names_the_planner_edit(monkeypatch, capsys):
+def test_integrate_takes_no_test_flag(monkeypatch, capsys):
     with pytest.raises(SystemExit):
         _cli(monkeypatch, milestone_board(), "integrate", "s1", "--spec", NAME,
              "--worktree", "/w", "--worker-sha", "a", "--base-sha", "b", "--test", "make t")
     capsys.readouterr()
-    b = milestone_board()   # PLANNER records no candidate_test
-    assert _cli(monkeypatch, b, "integrate", "s1", "--spec", NAME, "--worktree", "/w",
-                "--worker-sha", "a", "--base-sha", "b") == 1
-    err = capsys.readouterr().err
-    assert "E records no candidate_test" in err
-    assert f"claunch milestone planner --spec {NAME} --set candidate_test=" in err
-    assert b.writes() == []
-
 
 
 # --------------------------------------------------------------------------- #

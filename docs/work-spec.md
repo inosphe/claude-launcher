@@ -259,8 +259,9 @@ planner:
 ```
 
 스케줄러가 쓰는 선택 키 하나가 있다: `candidate_test` — 병합 후보에서 돌릴 시험 명령
-(`docs/milestone.md` 3절). 위 아홉 칸과 달리 검사하지 않는다. 이 값은 에픽 본문에 기록된 것
-하나만 쓰인다. Fleet 실행 폼은 이 값을 표시만 하고, 다른 명령이 필요하면
+(`docs/milestone.md` 3절). 위 아홉 칸과 달리 검사하지 않는다. 비우는 것이 기본이다: 비면 저장소
+`.claunch/pool.yaml` 의 플랫폼별 `test` 블록을 쓰고(`docs/test-worker-pool.md` 11.3a), 값이 있으면
+에픽 본문에 기록된 그 값이 우선한다. Fleet 실행 폼은 이 값을 표시만 하고, 다른 명령이 필요하면
 `claunch milestone planner --spec <이름> --set candidate_test='<명령>'` 으로 보드의 에픽을
 고친다(`docs/milestone.md` 2절 「한 번만 다른 시험 명령」). 고친 뒤 같은 명세를 다시 import
 하면 아래 재import 검사가 planner 차이로 거절하므로 명세 파일도 함께 고친다.

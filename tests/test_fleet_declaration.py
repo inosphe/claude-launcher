@@ -110,7 +110,7 @@ def test_a_bad_declaration_is_refused_entry_by_entry():
     assert "inputs[1].name: duplicate input 'x'" in text
     assert "inputs[2].candidates: one of milestone-epics" in text
     assert "inputs[2].default" in text
-    assert "preflight[0].check: one of epic, which, http, path" in text
+    assert "preflight[0].check: one of epic, which, http, path, candidate-test" in text
     assert "not a command" in text
     assert "preflight[1].input" in text
     assert "preflight[2].value: required" in text
@@ -248,19 +248,71 @@ def test_a_missing_epic_fails_the_epic_check_and_what_needs_its_planner(tmp_path
         assert rows[cid]["ok"] is False and "no value for planner." in rows[cid]["detail"]
 
 
-def test_an_epic_without_a_candidate_test_says_what_to_record(tmp_path):
-    """claunch-dwwyx supplement 1: the failure names the epic body line to
-    fix and the command that fixes it."""
-    planner = _planner(tmp_path)
-    del planner["candidate_test"]
+def _repo_with(tmp_path, pool=None, branch="m1"):
+    """The planner's repo as a git repo whose ``branch`` holds ``pool`` as .claunch/pool.yaml."""
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir(exist_ok=True)
+    run = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                    check=True, capture_output=True)
+    run("init", "-q", "-b", branch)
+    (repo / "f").write_text("f")
+    if pool is not None:
+        (repo / ".claunch").mkdir()
+        (repo / ".claunch" / "pool.yaml").write_text(pool, encoding="utf-8")
+    run("add", "-A")
+    run("commit", "-q", "-m", "c")
+    return repo
+
+
+def _candidate_row(tmp_path, **over):
+    planner = _planner(tmp_path, **over)
+    planner = {k: v for k, v in planner.items() if v is not None}
     rows = {r["id"]: r for r in fleet_preflight.preflight(
         MILESTONE, _launch(), Board([_epic("sz-M1", planner)]), http=_ok_http)}
-    detail = rows["candidate-test"]["detail"]
-    assert rows["candidate-test"]["ok"] is False
-    assert detail.startswith("no value for planner.candidate_test")
-    assert "## 계획 도구 연결" in detail and "candidate_test 줄" in detail
+    return rows["candidate-test"]
+
+
+def test_without_an_epic_value_or_pool_yaml_the_failure_names_both_places(tmp_path):
+    """claunch-nb3vu: the repository's pool.yaml test is the usual place and is
+    named first; the epic's candidate_test is the one-off override."""
+    _repo_with(tmp_path)
+    row = _candidate_row(tmp_path, candidate_test="")
+    detail = row["detail"]
+    assert row["ok"] is False and detail.startswith("병합 후보 시험 명령이 없다")
+    assert detail.index(".claunch/pool.yaml") < detail.index("candidate_test=")
     assert "claunch milestone planner --spec sz-M1 --set candidate_test=" in detail
-    assert all(rows[c]["ok"] for c in ("epic", "planner-repo"))
+
+
+def test_a_pool_yaml_test_block_satisfies_the_check_on_any_platform(tmp_path):
+    """The host that checks need not be the machine integrate runs on, so a
+    command for any one platform (or a default) is enough."""
+    for step in ("- windows: Tests\\run.bat", "- default: make t", "- macos: ./t.sh"):
+        _repo_with(tmp_path, f"test:\n  steps:\n    {step}\n")
+        row = _candidate_row(tmp_path, candidate_test="")
+        assert row["ok"] is True, (step, row["detail"])
+        assert ".claunch/pool.yaml test: 1 step(s) @ m1" in row["detail"]
+        import shutil
+        shutil.rmtree(tmp_path / "repo")
+
+
+def test_a_pool_yaml_without_a_test_block_or_malformed_fails_with_the_reason(tmp_path):
+    _repo_with(tmp_path, "setup:\n  steps:\n    - default: x\n")
+    row = _candidate_row(tmp_path, candidate_test="")
+    assert row["ok"] is False and "test 블록이 없다" in row["detail"]
+    import shutil
+    shutil.rmtree(tmp_path / "repo")
+    _repo_with(tmp_path, "test:\n  steps:\n    - solaris: x\n")
+    row = _candidate_row(tmp_path, candidate_test="")
+    assert row["ok"] is False and "test.steps[1]: unknown key(s) solaris" in row["detail"]
+
+
+def test_the_epics_candidate_test_is_checked_first_and_needs_no_pool_yaml(tmp_path):
+    _repo_with(tmp_path)
+    assert _candidate_row(tmp_path)["ok"] is True
+    row = _candidate_row(tmp_path, candidate_test="no-such-tool-nb3vu -q")
+    assert row["ok"] is False and "not found on PATH" in row["detail"]
 
 
 def test_an_epic_without_a_planner_command_launches(tmp_path):

@@ -86,14 +86,10 @@ def _cmd_integrate(args) -> int:
     board = _board(args)
     epic = milestone.find_epic(board, args.spec)
     planner = milestone.planner_of(board, epic["id"])
-    # The candidate test is the epic's (claunch-dwwyx): there is no per-call
-    # override. A different command is an edit of the epic (``planner``).
+    # The epic's candidate_test, when it records one, wins (claunch-nb3vu); an
+    # empty value leaves integrate to run the candidate's .claunch/pool.yaml
+    # ``test`` block for this machine's platform.
     test = str(planner.get("candidate_test") or "")
-    if not test:
-        raise milestone.MilestoneError(
-            f"no candidate test: {epic['id']} records no candidate_test in its planner "
-            f"block; record one with 'claunch milestone planner --spec {args.spec} "
-            "--set candidate_test=<command> --by <you>' (a board comment says so)")
     out = milestone.integrate(
         board, args.spec, args.scope, worktree=args.worktree,
         branch=args.branch or str(planner.get("integration_branch") or ""),

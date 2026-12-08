@@ -145,8 +145,9 @@ nodes:
            통합한다. 그 줄은 MILESTONE MERGED 코멘트에 남고 엔진 빌드 단계(build)가
            확인한다(claunch-84jf1). 워커가 환경 제한을 partial 로 보냈으면 그 범위를
            묻지 않고 partial 을 빼고 `--unverified` 로 부른다. 시험 명령은 integrate 가 에픽의
-           planner.candidate_test 에서 읽는다(claunch-dwwyx — 일감 값은 에픽에만 있다).
-           다른 명령이 필요하면 사람이 `claunch milestone planner --set` 으로 에픽을 고친다.
+           planner.candidate_test 가 있으면 그것을, 비어 있으면 후보의 .claunch/pool.yaml test 를
+           읽는다(claunch-nb3vu). 다른 명령이 필요하면 사람이 `claunch milestone planner --set` 으로
+           에픽을 고친다.
            SHA 는 워커가 보낸 문자열을 integrate 가 fetch 뒤 그 저장소에서 확인한 값이다
            (명령이 MILESTONE MERGED 에 `- fetched: OK …` 로 남긴다). 설계 기준 SHA 는 워커가 보낸 base_sha(패킷의 설계 기준
            줄)다 — 통합 끝이나 워커의 작업 출발점으로 바꿔 넣지 않는다. 워커가
