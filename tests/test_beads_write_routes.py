@@ -488,7 +488,7 @@ def test_a_policy_refusal_is_a_400_on_the_route(tmp_path, repo, monkeypatch):
     br = _two_issues()
     monkeypatch.setattr(
         beads_mod, "call_policy_reason",
-        lambda args, transport="local": "issues.sweep has no call site in this repository")
+        lambda args, transport="local", door="daemon": "issues.sweep has no call site in this repository")
 
     async def run():
         client = await _serve(tmp_path, _board(br, repo))
