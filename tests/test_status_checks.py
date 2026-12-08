@@ -270,6 +270,65 @@ def test_concurrent_reports_keep_every_session(home, monkeypatch):
     assert set(status_checks._read()["reports"]) == {"sA", "sB"}
 
 
+def test_a_read_racing_a_replace_retries_instead_of_failing(home, monkeypatch):
+    """``_read`` must open the file the way ``_write`` replaces it (claunch-67um8.1).
+
+    ``_write`` swaps ``status-checks.json`` in with ``atomic.scratch`` plus
+    ``atomic.replace``. On Windows a reader that opens the destination inside
+    that rename's window gets ``PermissionError`` (WinError 5/32, or bare
+    ``EACCES`` through the C runtime) -- the old file is delete-pending and the
+    new one is not under the name yet. ``atomic.read_text`` exists for exactly
+    this and every other module that reads a file it also replaces uses it;
+    ``status_checks._read`` was the one that did not, so one writer's replace
+    surfaced to another caller as ``StatusCheckError: cannot read status
+    checks ... Permission denied``.
+
+    Measured before the fix with three writers and three readers on one home:
+    11 reader failures in eight seconds, and 0 with ``atomic.read_text``. The
+    whole module repeats it here with two writers and two readers for ~2s,
+    which is enough on this machine (the failure shows up in the first tenth of
+    a second) and costs a second when it does not.
+
+    Mutation: change ``atomic.read_text(path)`` back to ``path.read_text()``
+    and this test raises ``StatusCheckError`` naming the rename window.
+    """
+    from claude_launcher.daemon import paths
+
+    status_checks.set_entries([{"name": "Tests", "question": "Tests passed?"}])
+    stop = threading.Event()
+    read_failures, write_failures = [], []
+
+    def write_loop():
+        while not stop.is_set():
+            try:
+                status_checks._write({"presets": [], "reports": {}})
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                write_failures.append(exc)
+
+    def read_loop():
+        while not stop.is_set():
+            try:
+                status_checks._read()
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                read_failures.append(exc)
+
+    threads = [threading.Thread(target=write_loop, daemon=True) for _ in range(2)]
+    threads += [threading.Thread(target=read_loop, daemon=True) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    stop.wait(2.0)
+    stop.set()
+    for thread in threads:
+        thread.join(10.0)
+
+    # The writers contend with each other too; ``atomic.replace`` absorbs the
+    # transient half of that, so a writer error is whatever survived its budget
+    # (on POSIX, none of this happens at all). The read side is the defect.
+    assert not read_failures, read_failures
+    assert not write_failures or sys.platform == "win32", write_failures
+    assert paths.status_checks_json().is_file()
+
+
 def test_status_checks_mcp_reads_and_reports_only_its_session(monkeypatch):
     class Client:
         def __init__(self):

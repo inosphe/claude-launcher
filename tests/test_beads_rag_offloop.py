@@ -250,3 +250,72 @@ def test_concurrent_ledger_appends_keep_whole_lines():
     for i in range(6):
         assert sum(1 for l in lines if l["session"] == f"s{i}") == 50
     assert sum(l["total"] for l in lines) == 600
+
+
+# --------------------------------------------------------------------------- #
+# the producers that fire from a request handler (claunch-67um8)
+# --------------------------------------------------------------------------- #
+def test_enqueue_from_the_loop_reads_no_settings_file(loop_io_guard, tmp_path):
+    """``search_records.run_change_hooks`` calls ``rag.enqueue`` on the loop.
+
+    That is the path a report request takes: ``POST
+    /api/sessions/<name>/status-checks/reports`` writes in a worker, then
+    fires the change hooks on the loop (claunch-0ephi.16). ``enqueue`` used to
+    ask ``configured()``, which opens the settings file — the loop-stall
+    sample that named ``store.read_text`` inside this route (claunch-67um8).
+    The answer now comes from the store's cache, which the daemon's workers
+    keep current.
+    """
+    store.update(lambda doc: doc.update({
+        "rag": {"source": "custom", "base_url": "http://127.0.0.1:9/v1",
+                "api_key": "k", "embedding_model": "m"},
+    }))
+
+    async def run():
+        # A worker reads it once, as the watcher's tick does; from then on the
+        # loop's producers answer from that parse.
+        service = rag.RagService(root_dir=tmp_path / "index")
+        try:
+            async def warm():
+                return await asyncio.to_thread(store.load)
+
+            await warm()
+            assert service.enqueue("unified", source="records") is True
+        finally:
+            await service.shutdown()
+
+    with loop_io_guard(*EXTRA):
+        asyncio.run(run())
+
+
+def test_the_store_cache_hands_out_a_copy_and_never_reads(tmp_path, monkeypatch):
+    """``store.cached`` is what a loop-side caller may use.
+
+    It answers from the last parse any thread made (``None`` before one), and
+    a caller that changes what it got must not reach the next reader.
+    """
+    store.update(lambda doc: doc.update({"rag": {"base_url": "http://a/v1"}}))
+    first = store.cached()
+    assert first is not None and first["rag"]["base_url"] == "http://a/v1"
+    first["rag"]["base_url"] = "http://changed/v1"
+    assert store.cached()["rag"]["base_url"] == "http://a/v1"
+
+
+def test_cached_answers_nothing_for_another_home(tmp_path, monkeypatch):
+    """A parse read under one home is not served under another.
+
+    :func:`store._current` re-reads when ``snap[1] != path()``; ``cached``
+    answers from the cache without reading, so it has to make the same check
+    itself. Without it a process whose launcher home changed hands the
+    previous home's document to a loop-side caller — and in this repository
+    every test changes home in the same process, with no fixture that empties
+    ``_fresh`` (claunch-tcbh5 review, reproduced before the fix).
+    """
+    store.update(lambda doc: doc.update({"rag": {"api_key": "FROM-TEST-A"}}))
+    assert store.cached()["rag"]["api_key"] == "FROM-TEST-A"
+
+    other = tmp_path / ".other-home"
+    other.mkdir()
+    monkeypatch.setenv("CLAUDE_LAUNCHER_HOME", str(other))
+
+    assert store.cached() is None, "home B answered with home A's rag settings"

@@ -1724,6 +1724,36 @@ class RagService:
     def configured(self) -> bool:
         return store.rag_configured(self.config())
 
+    def _loop_safe_configured(self) -> bool:
+        """``configured()`` for a caller that may be on the event loop.
+
+        ``enqueue`` is one: the search-records change hooks fire it straight
+        from a request handler, so ``POST /api/sessions/<name>/status-checks/
+        reports`` reached ``store.load`` — a stat and a read of the settings
+        file — on the loop (claunch-67um8; the same class as claunch-0ephi).
+
+        Three cases, in this order:
+
+        · the config does not come from the settings file (a caller passed its
+          own ``config``) — the ordinary read is already loop-safe;
+        · off the loop — the ordinary read, unchanged;
+        · on the loop with the file-backed config — the store's cache, which
+          hands out the last parse any thread made without reading. A cache
+          with nothing in it, or one read under another home, answers "not
+          configured" — ``None`` here means *unknown*, not *off*, and this
+          branch treats it the same way. The request it drops is recovered by
+          the watcher's catch-up, which queues every known board when the
+          ``rag:`` block turns up filled in; it does not read the file on the
+          loop to get there (claunch-tcbh5 review measured the boot tick:
+          eleven loop-thread ``store.load`` calls, all from
+          ``_watch_loop/configured``, ``_watch_loop/watch_interval`` and
+          ``_consume/ensure_sync``).
+        """
+        if self._config is not store.rag_config or not store._on_loop_thread():
+            return self.configured()
+        cached = store.cached()
+        return cached is not None and store.rag_configured(store.rag_config(cached))
+
     def _client(self, cfg: dict) -> RagClient:
         return self._client_factory(cfg)
 
@@ -2357,7 +2387,7 @@ class RagService:
             # Remembered even while the feature is off: the catch-up that
             # runs when the block is filled in should cover this board too.
             self._watched[str(root)] = root
-        if self._closed or not self.configured():
+        if self._closed or not self._loop_safe_configured():
             return False
         key = self._key(kind, root)
         try:
@@ -2431,7 +2461,7 @@ class RagService:
     async def catch_up(self) -> int:
         """Queue every known board and the fleet — at boot, and when the
         ``rag:`` block turns up filled in. The number of keys queued."""
-        if not self.configured():
+        if not self._loop_safe_configured():
             return 0
         if self.board is not None and self.manager is not None:
             cwds = []
@@ -2598,7 +2628,7 @@ class RagService:
         if task is not None and not task.done():
             with contextlib.suppress(Exception):
                 await asyncio.shield(task)
-        if not self.configured():
+        if not self._loop_safe_configured():
             return
         prog = self.ensure_sync(kind, root)
         task = prog.task

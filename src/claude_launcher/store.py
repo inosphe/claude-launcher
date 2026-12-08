@@ -85,6 +85,7 @@ nothing else stores these settings, so there is no separate "export" step.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import datetime
 import logging
@@ -286,6 +287,57 @@ def section(key: str):
     """
     doc, _generation = _current()
     return _copy_doc(doc.get(key)) if doc is not None else None
+
+
+def cached() -> Optional[dict]:
+    """The document the cache already holds, without touching the file.
+
+    **For a caller on the daemon's event loop** (claunch-67um8): :func:`load`
+    opens and reads the settings file, and doing that on the loop stalls every
+    request the daemon is serving. This hands out the last parse any thread
+    made and never reads, so it may be older than :data:`_DISK_TTL` — the
+    caller must be one that can live with a stale parse. The RAG queue's
+    producers are, because everything they decide from it is a "queue this
+    now" hint: a caller of :func:`cached` that needs the file's current bytes
+    has to be off the loop, and on this daemon that is not yet everywhere
+    (``RagService`` still calls :func:`load` from the loop at boot; that is
+    claunch-k655s, not a property of this function).
+
+    ``None`` means this answer is **unknown**, not "off": no thread has read
+    the file in this process yet, or the parse on hand belongs to a different
+    settings file. Callers fold ``None`` into their own "cannot tell" branch,
+    so a caller that must not act on a guess keeps its ordinary path.
+
+    The path check is :func:`_current`'s (``snap[1] == p``): without it a
+    process whose launcher home changed would hand a loop-side caller the
+    previous home's document. A test process changes home once per test, so
+    the stale parse would outlive the home it was read from
+    (claunch-tcbh5 review).
+    """
+    snap = _fresh
+    if snap is None:
+        return None
+    hit = snap[2]
+    if hit is None:
+        return None
+    if snap[1] != path():
+        return None
+    return _copy_doc(hit[1])
+
+
+def _on_loop_thread() -> bool:
+    """Whether the caller is the thread of the RUNNING asyncio event loop.
+
+    ``asyncio.get_running_loop()`` is the public way to ask and it is what
+    :func:`cached`'s callers key on; it raises rather than answering ``None``
+    when there is no loop, so callers outside one get ``False`` and keep the
+    ordinary reading path.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 def _current() -> Tuple[Optional[dict], int]:

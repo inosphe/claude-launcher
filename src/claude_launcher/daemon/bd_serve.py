@@ -1191,7 +1191,13 @@ class ServeManager:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         target = Path(beads_dir) / f"{WEDGE_DUMP_PREFIX}{stamp}.txt"
         try:
-            target.write_text(text[:WEDGE_DUMP_MAX_BYTES], encoding="utf-8")
+            # ``newline=""``: the text came from ``_log_tail_since`` as the
+            # log's own bytes decoded, so it already carries the log's line
+            # endings. ``write_text``'s default translation would turn every
+            # ``\n`` of an existing ``\r\n`` into another ``\r\n`` on Windows
+            # and the dump would hold ``\r\r\n`` (claunch-67um8).
+            target.write_text(text[:WEDGE_DUMP_MAX_BYTES], encoding="utf-8",
+                              newline="")
             old = sorted(Path(beads_dir).glob(WEDGE_DUMP_PREFIX + "*.txt"))
             for stale in old[:-WEDGE_DUMP_KEEP]:
                 with contextlib.suppress(OSError):
