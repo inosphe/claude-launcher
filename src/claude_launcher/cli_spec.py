@@ -156,7 +156,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
 def _import_proposal(backend, doc: dict, profile: str) -> Optional[dict]:
     """The Fleet proposal a milestone spec's import ends with
     (claunch-dwwyx): the daemon files it, as it does for an import on
-    #/spec. A daemon that cannot answer leaves the import as it is."""
+    the 명세 import modal. A daemon that cannot answer leaves the import as it is."""
     from .daemon_client import DaemonClientError
     try:
         reply = backend.client.post("/api/fleet/import-proposal", {

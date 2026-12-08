@@ -66,7 +66,7 @@ KEEP_SETTLED = 60
 MAX_PENDING_PER_SESSION = 5
 REASON_MAX = 2000
 #: The proposer of a proposal a spec import files on its own (claunch-dwwyx)
-#: when no session imported it -- a person on #/spec or in their own shell.
+#: when no session imported it -- a person in the 명세 import modal or in their own shell.
 #: No terminal is told and no thread is opened for it: the notification card
 #: is the person's way to it, and the import's answer names its id.
 SPEC_IMPORT = "spec-import"

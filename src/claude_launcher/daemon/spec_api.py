@@ -1,4 +1,5 @@
-"""Dashboard routes for work specs: check, plan and import (``#/spec``).
+"""Dashboard routes for work specs: check, plan and import (the Fleet page's
+명세 import modal, which was the page ``#/spec``).
 
 The same three verbs as ``claunch spec`` (:mod:`claude_launcher.cli_spec`),
 over the same code: :mod:`claude_launcher.workspec` validates and plans,

@@ -1,8 +1,8 @@
 /* Real page module (fleet-page.js) on a fake DOM: the preset list loads,
    a project fills its workspace and mesh, the opening task expands the
    tree through the daemon, per-level and per-member profiles are sent,
-   launch pins the previewed name and prefix, "Spec에서 열기" hands the
-   spec to SpecPage, the editor adds a group, checks it and saves the
+   launch pins the previewed name and prefix, 「명세 import로 열기」 hands the
+   spec to SpecPage in the 명세 import modal, the editor adds a group, checks it and saves the
    document, and an answer that arrives after the route was left is
    dropped. */
 const assert = require('assert');
@@ -81,12 +81,14 @@ async function api(raw, opts = {}) {
   const [status, result] = answer(body);
   return {ok: status < 300, status, json: async () => result};
 }
-const handed = [];
+const handed = [], specHosts = [];
+const body = new Element('body');
 const ctx = vm.createContext({
-  document: {createElement: tag => new Element(tag), getElementById: () => root},
+  document: {createElement: tag => new Element(tag), getElementById: () => root, body},
   api, confirm: () => confirmed, console,
   setTimeout: fn => { timers.push(fn); return timers.length; }, clearTimeout: () => {},
-  SpecPage: {load: (text, opts) => handed.push({text, opts})}, location: {hash: '#/fleet'},
+  SpecPage: {load: (text, opts) => handed.push({text, opts}), open: el => specHosts.push(el), stop: () => {}},
+  location: {hash: '#/fleet'},
 });
 vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/web/static/fleet-page.js'), 'utf8'), ctx);
 const all = (node = root) => [node, ...node.children.flatMap(c => typeof c === 'object' ? all(c) : [])];
@@ -124,7 +126,7 @@ async function tick() { const due = timers; timers = []; due.forEach(fn => fn())
   assert.deepStrictEqual({...L.params}, {leads: 2, workers: 2}, 'its params start at their defaults');
   // The preset's shape is drawn before there is a task; no launch yet.
   assert(texts('strong').includes('lead1-w1'));
-  assert(button('Fleet 시작').disabled && button('Spec에서 열기').disabled);
+  assert(button('Fleet 시작').disabled && button('명세 import로 열기').disabled);
   await tick();
   assert.strictEqual(calls.at(-1).key, 'POST /api/fleet/check', 'no task: the counts are checked, not expanded');
   // A project fills its default workspace and mesh; the mesh is known: attach.
@@ -195,10 +197,15 @@ async function tick() { const due = timers; timers = []; due.forEach(fn => fn())
   assert(texts('div').includes('세션 1개 — 새로 만듦 1'), 'what ran before the stop is listed');
   assert.strictEqual(L.prefix, 'p1');
   assert(button('이어서 실행'), 'the same button resumes the stopped launch');
-  // The expansion opens in the Spec page.
-  button('Spec에서 열기').onclick();
+  // The expansion opens in the 명세 import modal (claunch-ej2vw): no page change.
+  button('명세 import로 열기').onclick();
   assert.deepStrictEqual(JSON.parse(JSON.stringify(handed)), [{text: 'spec: 1\n', opts: {workspace: 'claunch-ws', profile: 'sr'}}]);
-  assert.strictEqual(ctx.location.hash, '#/spec');
+  assert.strictEqual(ctx.location.hash, '#/fleet');
+  assert.strictEqual(body.children.length, 1, 'the modal is open');
+  assert.strictEqual(specHosts.length, 1, 'SpecPage draws into the modal');
+  assert.strictEqual(ctx.FleetPage._state().specPane, 'import');
+  ctx.FleetPage.closeSpec();
+  assert.strictEqual(ctx.FleetPage._state().specPane, null);
   // The editor: add a group under the lead, check, save the document.
   button('Presets').onclick();
   await settle();

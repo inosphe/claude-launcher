@@ -15,7 +15,7 @@ coordinator's opening task, the counts and each member's profile -- and
 :func:`expand` turns preset + launch into a **work spec** document
 (:mod:`claude_launcher.workspec`). Launching is that spec's import, so a fleet
 is checked, previewed and planned by the code that runs ``claunch spec``, and
-the same document can be opened on the Spec page (``#/spec``) to edit by hand.
+the same document can be opened in the Fleet page's 명세 import modal to edit by hand.
 
 Board alignment (``issue`` of a group): the root gets an epic from the
 opening task (or nothing, with ``issue: none`` on the root: the milestone
@@ -206,7 +206,7 @@ inputs:
     label: 마일스톤 에픽
     required: true
     candidates: milestone-epics
-    help: 고른 workspace 보드의 마일스톤 에픽. 없으면 명세를 먼저 import 한다(#/spec)
+    help: 고른 workspace 보드의 마일스톤 에픽. 없으면 명세를 먼저 import 한다(Fleet 의 「명세 import」)
 preflight:
   - id: epic
     label: workspace 보드에서 마일스톤 에픽이 1개 찾아진다

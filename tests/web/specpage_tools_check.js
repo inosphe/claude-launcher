@@ -33,7 +33,7 @@ const timers = [];
 const setTimeout = (fn, ms) => { timers.push({fn, ms, live: true}); return timers.length; };
 const clearTimeout = id => { if (timers[id - 1]) timers[id - 1].live = false; };
 const fire = () => { const due = timers.filter(t => t.live); due.forEach(t => { t.live = false; t.fn(); }); return due.length; };
-const ctx = vm.createContext({document: {createElement: tag => new Element(tag), getElementById: () => root},
+const ctx = vm.createContext({document: {createElement: tag => new Element(tag), getElementById: () => null},
   api, confirm: () => confirmed, console, setTimeout, clearTimeout});
 vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/web/static/spec-page.js'), 'utf8'), ctx);
 const all = (node = root) => [node, ...node.children.flatMap(c => typeof c === 'object' ? all(c) : [])];
@@ -61,7 +61,7 @@ const PREVIEW = {
 (async () => {
   // Opening asks once whether an import job is running (claunch-9rjap); none is.
   answers['import-jobs?state=active'] = () => [200, {jobs: []}];
-  ctx.SpecPage.open(); await settle();
+  ctx.SpecPage.open(root); await settle();
   assert.deepStrictEqual(calls.map(c => c.verb), ['import-jobs?state=active']);
   calls.length = 0;
   const editor = labelled('명세 YAML');
@@ -147,7 +147,7 @@ const PREVIEW = {
   assert(!editor.readOnly && !button('검증').disabled);
   assert.strictEqual(fire(), 0, 'an ended job is not polled');
   assert.strictEqual(calls.filter(c => c.verb === 'import-jobs').length, 1);
-  // Leaving the route cancels the pending pause.
+  // Closing the modal cancels the pending pause.
   ctx.SpecPage.stop();
   assert.strictEqual(fire(), 0);
   console.log('ok');

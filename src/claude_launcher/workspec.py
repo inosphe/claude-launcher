@@ -18,7 +18,7 @@ front half of that importer and has no side effects:
   returns the ordered list of actions an executor would perform;
 * :func:`locate` maps each :func:`validate` line back to the YAML line it is
   about, and :func:`preview` lays out the sessions and the work a valid spec
-  describes — what the ``#/spec`` page shows before any leader is chosen.
+  describes — what the 명세 import modal shows before any leader is chosen.
 
 The format, the mapping onto claunch's mesh/spawn/beads/cflow, and the
 conflicts a shared leader accepts are documented in ``docs/work-spec.md``.
@@ -814,7 +814,7 @@ def resolve_leader(doc: dict, choice: str = "") -> dict:
 
 #: The smallest spec worth starting from: one sub-lead holding an epic, two
 #: workers under it, a reviewer, a contract and a decision. ``validate`` passes
-#: it (tests/test_workspec.py); the ``#/spec`` page inserts it and the
+#: it (tests/test_workspec.py); the 명세 import modal inserts it and the
 #: ``work-spec`` skill quotes it.
 TEMPLATE = """\
 spec: 1

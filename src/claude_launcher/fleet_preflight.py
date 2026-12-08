@@ -27,7 +27,9 @@ import urllib.error
 import urllib.request
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import fleet, milestone, pool_setup, tls, workspec
+import yaml
+
+from . import fleet, milestone, pool_setup, tls, workspec, workspec_import
 
 _EPIC_REF = re.compile(r"^spec:(.+):" + re.escape(workspec.MILESTONE_KEY) + r"$")
 #: Seconds the ``http`` check waits for an answer.
@@ -61,6 +63,54 @@ def milestone_epics(board) -> List[dict]:
 
 
 SOURCES = {"milestone-epics": milestone_epics}
+
+
+def _shown_value(value) -> str:
+    """A planner value as the epic manager's field shows it: ``""`` for
+    none, the text for a scalar, flow YAML for a list or mapping (a value
+    left as shown is not sent back, so this is read-only formatting)."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, dict)):
+        return yaml.safe_dump(value, default_flow_style=True, allow_unicode=True).strip()
+    return str(value)
+
+
+def epic_rows(board) -> List[dict]:
+    """The open milestone epics on ``board`` for the Fleet page's epic
+    manager (claunch-ej2vw), sorted by spec name. Per epic: ``spec`` (the
+    spec name ``claunch milestone planner`` takes), ``issue``, ``title``,
+    ``status``, ``planner`` -- one value per :data:`milestone.PLANNER_EDITABLE`
+    key, ``""`` when the epic records none -- ``planner_error`` (the epic
+    records no readable planner block, so nothing can be changed), and the
+    counts of its children (``children``, ``open_children``) the close
+    confirmation names. One epic that cannot be read is that row's
+    ``planner_error``, not the list's."""
+    out: List[dict] = []
+    for row in _rows(board.run(["list", "--type", "epic", "--limit", "0"])):
+        m = _EPIC_REF.match(str(row.get("external_ref") or ""))
+        if not m or row.get("status") == "closed":
+            continue
+        error = ""
+        try:
+            shown = board.show(row["id"])
+        except milestone.MilestoneError as exc:
+            shown, error = {}, str(exc)
+        rec = workspec_import.recorded_planner(shown.get("description") or "")
+        if not error and not isinstance(rec, dict):
+            error = f"{row['id']}: the epic records no readable planner block"
+        planner = rec if isinstance(rec, dict) else {}
+        kids = [d for d in shown.get("dependents") or []
+                if d.get("dependency_type") == "parent-child"]
+        out.append({
+            "spec": m.group(1), "issue": row.get("id"),
+            "title": str(row.get("title") or ""), "status": str(row.get("status") or ""),
+            "planner": {k: _shown_value(planner.get(k)) for k in milestone.PLANNER_EDITABLE},
+            "planner_error": error,
+            "children": len(kids),
+            "open_children": sum(1 for d in kids if d.get("status") != "closed"),
+        })
+    return sorted(out, key=lambda r: r["spec"])
 
 
 def defaults_of(doc: dict, planner: dict) -> Dict[str, str]:

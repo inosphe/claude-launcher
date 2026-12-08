@@ -1131,7 +1131,7 @@ def board_dir(doc: dict, default: str = "") -> str:
         raise workspec.SpecError(
             "this spec names no workspace: register one with "
             "'claunch workspace add DIR' (name it in the spec's "
-            "'workspace:') or import it from the dashboard's #/spec page, "
+            "'workspace:') or import it from the dashboard (Fleet page, 명세 import), "
             "where an unregistered name can be approved and registered")
     from .spawn import SpawnDenied, resolve_workspace
     try:

@@ -59,7 +59,7 @@ const PAGES = [
   "#/s/s101", "#/s/s101?detail=s101", "#/new", "#/beads", "#/chart", "#/threads",
   "#/observer", "#/chat", "#/mesh", "#/flows", "#/window", "#/stats", "#/worktrees",
   "#/artifacts", "#/pr", "#/hive", "#/plan", "#/settings", "#/glossary",
-  "#/knowledge", "#/fleet", "#/spec", "#/sims", "#/vm",
+  "#/knowledge", "#/fleet", "#/sims", "#/vm",
 ];
 
 const barBoxes = (page) => page.evaluate(() => {

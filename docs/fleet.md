@@ -2,7 +2,8 @@
 
 Fleet 은 에이전트 트리 하나를 프리셋으로 정의해 두고, 대시보드 `#/fleet` 에서 몇 가지 입력만
 받아 한 번에 띄우는 기능이다. 프리셋은 실행 시점에 work spec(`docs/work-spec.md`)으로 전개되고,
-`#/spec`·`claunch spec import` 와 같은 실행기(`workspec_import.execute`)로 import 된다.
+Fleet 의 「명세 import」 모달(7c절)·`claunch spec import` 와 같은 실행기(`workspec_import.execute`)로
+import 된다.
 그래서 Fleet 페이지가 그리는 트리와 plan 은 실제 import 가 실행하는 action 과 같다.
 
 | 구성 요소 | 위치 |
@@ -79,7 +80,7 @@ import 한 마일스톤 명세 하나를 진행하는 스케줄러 1 + 워커 n(
 재사용하기 때문이다. 시작 버튼은 미리보기에서 정해진 이름과 접두사를 그대로 보내므로, 중간에
 멈춘 import 를 같은 버튼으로 이어서 실행할 수 있다.
 
-「Spec에서 열기」는 전개된 work spec 을 `#/spec` 편집기로 넘긴다(`SpecPage.load`).
+「명세 import로 열기」는 전개된 work spec 을 「명세 import」 모달(7c절)의 편집기로 넘긴다(`SpecPage.load`).
 
 사전 점검을 선언한 프리셋은 전개가 끝날 때마다 `POST /api/fleet/preflight` 로 점검하고, 트리 옆
 「사전 점검」 패널에 항목별 통과(✓)·실패(✗)와 세부 내용을 적는다. 한 항목이라도 실패하면 시작
@@ -353,6 +354,9 @@ docs/milestone.md 「서기 확인 기록이 배정을 막는다」), Fleet 은 
 | `POST /api/fleet/milestone-queue/{id}/move` | `{to: up\|down\|<index>}` 대기 중인 행끼리 순서를 바꾼다. 시작한 행은 409 |
 | `DELETE /api/fleet/milestone-queue/{id}` | 행을 뺀다. `starting`·`running` 은 409. 보드에는 아무것도 쓰지 않는다 |
 | `POST /api/fleet/milestone-queue/next` | 「다음 시작」: 실행 중인 행을 끝남으로 두고 다음 행을 시작한다 |
+| `GET /api/fleet/epics?workspace=<이름>` | 에픽 관리(7c절): 그 workspace 보드의 열린 마일스톤 에픽 `{epics: [{spec, issue, title, status, planner, planner_error, children, open_children}], editable, board_dir}`. workspace 가 없거나 등록되지 않았으면 400 |
+| `POST /api/fleet/epics/{spec}/planner` | `{workspace, set: {<키>: <값>}}` → `milestone.set_planner`(`claunch milestone planner --set` 과 같은 함수). `{ok, epic, changed}`. 고칠 수 없는 키·빈 값·없는 에픽은 400, 에이전트는 403(`permissions.spec.import`) |
+| `POST /api/fleet/epics/{spec}/close` | `{workspace, reason?}` → 에픽을 닫는다. 그 에픽의 스케줄러가 살아 있으면 409(`running`), 이미 닫혔거나 없는 에픽은 400, 에이전트는 403 |
 
 launch 는 사람의 동작이다. 자식은 데몬 안에서 `api.spawn_child_as_person` 으로 만들어지고,
 `spawn.check(person_fields=True)` 로 사람이 고른 profile·model·effort 가 `spawn.allow_profile`
@@ -443,12 +447,12 @@ name·prefix·params·profiles·models·default_profile), 이유(`reason`)로 �
 - 받는 명세: `planner` 블록이 있고 `leader.mode: none` 이며 `agents` 가 없는 명세만 받는다
   (그 밖은 400). 차례는 사람 없이 시작되므로, import 가 세션을 만들거나(agents, `own` 리더)
   리더를 고르게 하는(`ask`, `shared`) 명세는 사람이 고르지 않은 시각에 사람의 권한으로 세션을
-  세우게 된다. 그런 명세는 `#/spec` 에서 직접 import 한다.
+  세우게 된다. 그런 명세는 「명세 import」 모달(7c절)에서 직접 import 한다.
 - 차례: 데몬이 60초마다(그리고 넣기·「다음 시작」 직후) 맨 앞을 본다. 실행 중인 행의 마일스톤이
   `milestone.state` 의 `next == done`(모든 범위와 「한 판 확인」 닫힘)이면 그 행을 `done` 으로
   두고 다음 `queued` 행을 시작한다. 대기열 밖에서 시작한 마일스톤 스케줄러가 살아 있으면 맨 앞은
   기다리고, 블록의 「대기:」 줄이 그 이유를 적는다.
-- 시작: 그 명세를 `#/spec` 의 import 와 같은 실행기로 import 하고, 7a절의 실행 제안을 올린다.
+- 시작: 그 명세를 「명세 import」 모달의 import 와 같은 실행기로 import 하고, 7a절의 실행 제안을 올린다.
   **launch 는 하지 않는다** — 사람이 제안 카드에서 워커 수·프로필을 확인하고 시작한다.
   import 나 제안이 거절되면 그 행은 `failed` 와 이유를 남기고 다음 행으로 넘어간다. 제안이
   거절(declined)·철회되면 실행 중이던 행도 `failed` 가 된다.
@@ -461,11 +465,11 @@ planner 블록을 가진 마일스톤 명세를 import 하면 끝에 그 에픽�
 만들어진다. 사람은 알림 카드(알림 종류 `fleet`)의 **열기**로 워커 수와 프로필을 확인하고
 시작한다. import 자신은 스케줄러나 워커를 만들지 않는다.
 
-- 경로는 둘이고 같은 함수(`fleet_api.import_proposal`)를 부른다. `#/spec` 의 import 버튼은
+- 경로는 둘이고 같은 함수(`fleet_api.import_proposal`)를 부른다. 「명세 import」 모달의 import 버튼은
   `POST /api/spec/import` 응답의 `fleet_proposal` 에, `claunch spec import` 는
   `POST /api/fleet/import-proposal` 을 불러 `fleet proposal: <status> — <이유>` 한 줄로 결과를
   받는다. 결과 `status` 는 `filed`·`skipped`·`refused` 셋이다.
-- `#/spec` 의 import 는 job 으로 실행된다(`POST /api/spec/import-jobs`, `docs/work-spec.md`).
+- 모달의 import 는 job 으로 실행된다(`POST /api/spec/import-jobs`, `docs/work-spec.md`).
   제안은 job 이 모든 action 을 마친 뒤에 내고 job 의 `fleet_proposal` 에 싣는다. 사람이 취소한
   job 은 마지막 action 까지 실행되었더라도 제안을 내지 않는다. 같은 명세를 다시 import 하면 그
   import 가 제안을 낸다(claunch-9rjap). 페이지는 그 결과(`status`·`why`·`preflight` 행)를 job
@@ -486,3 +490,29 @@ planner 블록을 가진 마일스톤 명세를 import 하면 끝에 그 에픽�
 - 일반 작업 명세(`spec: 1`)의 `mesh`·`leader`·`agents` 는 Fleet 실행 제안의 기본값으로 해석한다
   (`docs/work-spec.md`). 세션을 만드는 경로는 Fleet 하나로 정한다. 지금 import 가 그 명세의
   세션을 직접 띄우는 동작은 후속 이슈 claunch-3qj6c 가 Fleet 제안으로 옮긴다.
+
+## 7c. 「명세 import」·「에픽 관리」 모달 (claunch-ej2vw)
+
+Fleet 머리의 탭 옆 두 버튼이 모달 하나를 연다. 모달 안의 두 칸(「명세 import」·「에픽 관리」)은
+같은 모달에서 오간다. 사용자 결정은 th-a2a9ab(m-b7f27ea0 제안, m-d0106325 범위, m-0b3a4334 승인)이다.
+
+- 「명세 import」: 예전의 `#/spec` 페이지(`web/static/spec-page.js`)를 모달에 그린다. 편집기·자동
+  검증·미리보기·보드와 리더 선택·plan·import job 진행·결과(7a절의 Fleet 실행 제안 블록 포함)가
+  그대로이고, 서버 경로(`/api/spec/*`, `docs/work-spec.md`)도 같다. 마일스톤 명세와 일반 작업
+  명세(`spec: 1`)를 모두 받는다. 일반 작업 명세의 import 는 지금처럼 명세의 세션을 바로 만든다.
+  모달을 닫으면 job 을 더 읽지 않고, 다시 열면 실행 중인 job 을 찾아 이어서 보여 준다.
+  결과의 「제안 열기」는 이 모달을 닫고 제안 모달을 연다(모달은 한 번에 하나).
+- 옛 주소 `#/spec` 은 `#/fleet` 으로 바뀌면서 이 모달을 연다(`app.js`). 사이드바의 Spec 링크는 없다.
+- 「에픽 관리」: workspace 를 고르면 그 보드의 열린 마일스톤 에픽(외부 참조 `spec:<이름>:milestone`)을
+  카드로 보여 준다(`GET /api/fleet/epics`). 카드에는 이슈 id·상태·하위 이슈 수와 planner 의 고칠 수
+  있는 값(`milestone.PLANNER_EDITABLE`)이 입력 칸으로 있다.
+  - 「planner 저장」은 바뀐 칸만 `POST /api/fleet/epics/<명세>/planner` 로 보낸다. 서버는
+    `claunch milestone planner --set` 과 같은 `milestone.set_planner` 를 부르므로 에픽 본문의 planner
+    블록이 다시 쓰이고 `PLANNER CHANGED by <사람>` 코멘트가 남는다(`docs/milestone.md` 2절). 빈 값과
+    고칠 수 없는 키는 그 함수가 거절하고, 페이지는 그 이유를 적는다.
+  - 「에픽 닫기」는 확인 창(열린 하위 이슈 수를 적는다)을 거쳐 `POST .../close` 로 에픽만 닫는다.
+    하위 이슈는 닫지 않는다. 그 에픽의 스케줄러가 살아 있으면 서버가 409 로 거절한다. 닫힌 에픽은
+    목록과 실행 탭의 에픽 후보에서 빠진다.
+  - 쓰기 두 경로의 권한은 대기열과 같은 `permissions.spec.import` 행이 정한다.
+- 테스트: `tests/test_fleet_epics.py`(경로), `tests/web/fleetepics_check.js`(모달),
+  `tests/web/specpage_check.js`·`specpage_tools_check.js`(모달에 그려지는 import 화면).
