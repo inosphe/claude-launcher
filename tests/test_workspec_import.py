@@ -238,6 +238,41 @@ def test_rerun_after_a_stop_continues():
     assert len(fb.issues) == 6
 
 
+def test_progress_reports_every_action_and_the_growing_log():
+    """The dashboard job's count: (done, total, current) around every
+    action, with the log as it stands (claunch-9rjap)."""
+    seen = []
+    log = wi.execute(example(), FakeBackend(), leader_choice="shared:s29",
+                     base_dir="/ws",
+                     progress=lambda d, t, cur, lg: seen.append(
+                         (d, t, cur and cur["do"], len(lg))))
+    total = len(workspec.plan(example(), "shared:s29"))
+    assert seen[0] == (0, total, None, 0)
+    assert seen[-1] == (total, total, None, len(log))
+    starts = [s for s in seen if s[2] is not None]
+    assert [s[0] for s in starts] == list(range(total))
+    assert all(a[3] <= b[3] for a, b in zip(seen, seen[1:]))
+
+
+def test_cancel_stops_before_the_next_action_and_a_rerun_continues():
+    fb = FakeBackend()
+    asked = []
+
+    def cancelled():
+        asked.append(1)
+        return len(asked) > 3      # three actions run, the fourth is not
+
+    with pytest.raises(wi.SpecCancelled, match="after 3 of") as stop:
+        wi.execute(example(), fb, leader_choice="shared:s29", base_dir="/ws",
+                   cancelled=cancelled)
+    assert isinstance(stop.value, wi.SpecImportError)
+    assert len(stop.value.log) == 3
+    full = wi.execute(example(), fb, leader_choice="shared:s29", base_dir="/ws")
+    # What the cancelled run made is found, not made again.
+    assert len(fb.issues) == 6
+    assert all(r["result"] != wi.CREATED for r in full[:3])
+
+
 def test_own_leader_is_a_top_level_session_and_needs_a_profile():
     with pytest.raises(wi.SpecImportError, match="--profile"):
         wi.execute(example(), FakeBackend(), leader_choice="own", base_dir="/ws")

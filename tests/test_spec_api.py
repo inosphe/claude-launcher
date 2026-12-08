@@ -2,6 +2,7 @@
 executor backend: check, plan and import, and the 400s a page shows."""
 
 import asyncio
+import threading
 
 import yaml
 from aiohttp import web
@@ -206,3 +207,133 @@ def test_a_rerun_refusal_is_a_409_that_does_not_resume(home, tmp_path):
         assert "issues.W1.fingerprint" in out["error"]
         assert len(fb.calls) == calls
     _run(scenario, backend=fb)
+
+
+# ------------------------------------------------------- import jobs (9rjap)
+
+
+class SlowBackend(FakeBackend):
+    """Holds the first issue write until the test releases it, so a job is
+    caught mid-run: the action in flight, the next one not begun."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def create_issue(self, **kw):
+        self.entered.set()
+        assert self.release.wait(10), "the test never released the write"
+        return super().create_issue(**kw)
+
+
+async def _until_ended(client, job_id):
+    for _ in range(500):
+        r = await client.get(f"/api/spec/import-jobs/{job_id}")
+        assert r.status == 200, await r.text()
+        job = (await r.json())["job"]
+        if job["state"] not in ("running", "cancelling"):
+            return job
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"job {job_id} did not end")
+
+
+def test_an_import_job_starts_at_once_and_reports_its_log(home, tmp_path):
+    _register(tmp_path)
+    fb = FakeBackend()
+
+    async def scenario(post, client):
+        started = await post("import-jobs", {"yaml": TEXT, "leader": "shared:s29"}, 202)
+        job = started["job"]
+        assert job["id"].startswith("sij-") and job["spec"] == "night-sense"
+        assert job["state"] in ("running", "done")
+        done = await _until_ended(client, job["id"])
+        assert done["state"] == "done" and done["status"] == 200
+        assert done["done"] == done["total"] > 0 and done["current"] == ""
+        assert done["log_count"] == len(done["log"]) and done["log_from"] == 0
+        assert len(fb.issues) == 6
+        # ?since=N hands the rows from N on: the page appends only those.
+        tail = (await (await client.get(
+            f"/api/spec/import-jobs/{job['id']}?since=3")).json())["job"]
+        assert tail["log"] == done["log"][3:] and tail["log_from"] == 3
+        bad = await client.get(f"/api/spec/import-jobs/{job['id']}?since=x")
+        assert bad.status == 400
+        listed = (await (await client.get("/api/spec/import-jobs")).json())["jobs"]
+        assert [j["id"] for j in listed] == [job["id"]] and "log" not in listed[0]
+        assert (await (await client.get(
+            "/api/spec/import-jobs?state=active")).json())["jobs"] == []
+        assert (await client.get("/api/spec/import-jobs/sij-none")).status == 404
+        # An ended job cannot be cancelled.
+        late = await client.post(f"/api/spec/import-jobs/{job['id']}/cancel")
+        assert late.status == 409
+    _run(scenario, backend=fb)
+
+
+def test_cancel_stops_before_the_next_action_and_the_rerun_continues(home, tmp_path):
+    _register(tmp_path)
+    fb = SlowBackend()
+
+    async def scenario(post, client):
+        job = (await post("import-jobs", {"yaml": TEXT, "leader": "shared:s29"}, 202))["job"]
+        assert await asyncio.to_thread(fb.entered.wait, 10)
+        # Found again by a page that was reloaded while it ran.
+        active = (await (await client.get(
+            "/api/spec/import-jobs?state=active")).json())["jobs"]
+        assert [j["id"] for j in active] == [job["id"]]
+        r = await client.post(f"/api/spec/import-jobs/{job['id']}/cancel")
+        assert r.status == 200
+        assert (await r.json())["job"]["state"] == "cancelling"
+        fb.release.set()
+        ended = await _until_ended(client, job["id"])
+        assert ended["state"] == "cancelled" and ended["resumable"] is True
+        assert ended["status"] == 409 and "cancelled after" in ended["error"]
+        # The write in flight finished; nothing after it ran.
+        assert len(fb.issues) == 1
+        assert ended["log"] and ended["log"][-1]["do"] == "issue"
+        assert ended["done"] < ended["total"]
+        assert "fleet_proposal" not in ended
+        # The same spec again: what the cancelled job made is reused.
+        again = await post("import", {"yaml": TEXT, "leader": "shared:s29"})
+        assert again["ok"] is True and len(fb.issues) == 6
+        first = next(row for row in again["log"] if row["do"] == "issue")
+        assert first["result"] == wi.EXISTS
+    _run(scenario, backend=fb)
+
+
+def test_a_second_import_of_a_running_spec_is_refused_with_the_running_job(home, tmp_path):
+    _register(tmp_path)
+    fb = SlowBackend()
+
+    async def scenario(post, client):
+        job = (await post("import-jobs", {"yaml": TEXT, "leader": "shared:s29"}, 202))["job"]
+        assert await asyncio.to_thread(fb.entered.wait, 10)
+        twice = await post("import-jobs", {"yaml": TEXT, "leader": "shared:s29"}, 409)
+        assert twice["already_running"] is True and twice["job"]["id"] == job["id"]
+        # The one-request route waits on the same registry.
+        sync = await post("import", {"yaml": TEXT, "leader": "shared:s29"}, 409)
+        assert sync["already_running"] is True
+        fb.release.set()
+        assert (await _until_ended(client, job["id"]))["state"] == "done"
+        assert len(fb.issues) == 6
+        # Ended: the spec can be imported again.
+        await post("import-jobs", {"yaml": TEXT, "leader": "shared:s29"}, 202)
+    _run(scenario, backend=fb)
+
+
+def test_a_job_that_cannot_start_answers_as_the_import_route_does(home, tmp_path):
+    """Refusals come before any job: a broken spec, a missing leader choice
+    and a stop are the same answers on both routes."""
+    _register(tmp_path)
+
+    async def scenario(post, client):
+        await post("import-jobs", {"yaml": "a: [unclosed"}, 400)
+        missing = await post("import-jobs", {"yaml": TEXT}, 400)
+        assert missing["leader_error"] is True
+        assert (await (await client.get("/api/spec/import-jobs")).json())["jobs"] == []
+        # own without a profile stops inside the run: the job fails and
+        # keeps what ran, resumable, as the one-request route's 409 does.
+        job = (await post("import-jobs", {"yaml": TEXT, "leader": "own"}, 202))["job"]
+        ended = await _until_ended(client, job["id"])
+        assert ended["state"] == "failed" and ended["status"] == 409
+        assert "--profile" in ended["error"] and ended["resumable"] is True
+    _run(scenario)

@@ -59,7 +59,11 @@ const PREVIEW = {
   decisions: [{key: 'auth', question: 'auth?', recommended: 'token', gates: ['b']}],
 };
 (async () => {
-  ctx.SpecPage.open();
+  // Opening asks once whether an import job is running (claunch-9rjap); none is.
+  answers['import-jobs?state=active'] = () => [200, {jobs: []}];
+  ctx.SpecPage.open(); await settle();
+  assert.deepStrictEqual(calls.map(c => c.verb), ['import-jobs?state=active']);
+  calls.length = 0;
   const editor = labelled('명세 YAML');
   assert(labelled('입력 중 자동 검증').checked, 'auto-check is on by default');
   // Typing: no request per keystroke, one check after the pause.
@@ -115,10 +119,13 @@ const PREVIEW = {
   assert.strictEqual(editor.value, 'spec: 1\nname: my-feature\n');
   assert.strictEqual(calls.at(-1).verb, 'template');
   // An import in flight is not cancelled by typing: the editor is read-only,
-  // the buttons stay off until it answers, and its log is drawn.
+  // the buttons stay off until its job ends, and its log is drawn. The job
+  // is polled on the page's timer (claunch-9rjap).
   answers.check = () => [200, {errors: [], spec: SPEC, preview: PREVIEW}];
   answers.plan = () => [200, {actions: [{do: 'issue'}], lines: ['issue epic']}];
-  answers.import = () => [200, {log: [{do: 'issue', what: 'epic', result: 'created', detail: 'claunch-x1'}]}];
+  const JOB = {id: 'sij-1', spec: 'demo', state: 'running', done: 0, total: 1, current: 'issue epic', log: [], log_from: 0};
+  answers['import-jobs'] = () => [202, {ok: true, job: JOB}];
+  answers['sij-1?since=0'] = () => [200, {job: JOB}];
   type('spec: 1\nname: demo4\n'); fire(); await settle();
   button('plan 미리보기').onclick(); await settle();
   let finish; delay = new Promise(resolve => { finish = resolve; });
@@ -130,9 +137,16 @@ const PREVIEW = {
   assert(button('처리 중…').disabled && button('import 실행').disabled, 'no second import while the first runs');
   assert(button('예시 템플릿').disabled);
   finish(); await settle();
+  assert(editor.readOnly && button('import 실행').disabled, 'still read-only while the job runs');
+  assert.strictEqual(calls.at(-1).verb, 'sij-1?since=0');
+  answers['sij-1?since=0'] = () => [200, {job: {...JOB, state: 'done', done: 1, current: '',
+    log: [{do: 'issue', what: 'epic', result: 'created', detail: 'claunch-x1'}]}}];
+  assert.strictEqual(fire(), 1, 'the next poll waits on the timer');
+  await settle();
   assert(texts('h3').includes('import 결과') && texts('td').includes('claunch-x1'), 'the import log is drawn');
   assert(!editor.readOnly && !button('검증').disabled);
-  assert.strictEqual(calls.filter(c => c.verb === 'import').length, 1);
+  assert.strictEqual(fire(), 0, 'an ended job is not polled');
+  assert.strictEqual(calls.filter(c => c.verb === 'import-jobs').length, 1);
   // Leaving the route cancels the pending pause.
   ctx.SpecPage.stop();
   assert.strictEqual(fire(), 0);

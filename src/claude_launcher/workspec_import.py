@@ -28,7 +28,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 import yaml
 
@@ -66,6 +66,12 @@ class SpecRefused(SpecImportError):
     """The rerun checks refused the spec before anything was written: the
     board already holds a different version of it. Rerunning the same spec
     refuses again — the spec (or the board) has to change."""
+
+
+class SpecCancelled(SpecImportError):
+    """The import was cancelled between two actions (``execute``'s
+    ``cancelled``). The action that was running finished; what ran is kept and
+    a rerun of the same spec continues from it."""
 
 
 class Backend:
@@ -504,10 +510,33 @@ class Importer:
 
     # -- actions --------------------------------------------------------- #
 
-    def run(self, actions: List[dict]) -> List[dict]:
+    def run(self, actions: List[dict], *,
+            progress: Optional[Callable[[int, int, Optional[dict], List[dict]], None]] = None,
+            cancelled: Optional[Callable[[], bool]] = None) -> List[dict]:
+        """Run ``actions`` in order.
+
+        ``progress(done, total, current, log)`` is called after the rerun
+        checks and around every action (``current`` is the action about to
+        run, or None between actions and at the end). ``cancelled()`` is asked
+        before each action: when it answers true the run stops with
+        :class:`SpecCancelled`, so the action already started always finishes
+        and what ran stays on the board (a rerun continues).
+        """
+        total = len(actions)
+
+        def tell(done: int, current: Optional[dict]) -> None:
+            if progress is not None:
+                progress(done, total, current, self.log)
+
         self.preflight(actions)
-        for act in actions:
+        tell(0, None)
+        for done, act in enumerate(actions):
+            if cancelled is not None and cancelled():
+                raise SpecCancelled(
+                    f"import cancelled after {done} of {total} action(s)")
+            tell(done, act)
             getattr(self, "_do_" + act["do"].replace("-", "_"))(act)
+        tell(total, None)
         return self.log
 
     # -- rerun checks ---------------------------------------------------- #
@@ -1119,14 +1148,21 @@ def describe(act: dict) -> str:
 
 
 def execute(doc: dict, backend: Backend, *, leader_choice: str = "",
-            profile: str = "", base_dir: str = "") -> List[dict]:
+            profile: str = "", base_dir: str = "",
+            progress: Optional[Callable[[int, int, Optional[dict], List[dict]], None]] = None,
+            cancelled: Optional[Callable[[], bool]] = None) -> List[dict]:
     """Validate, plan and run. Raises :class:`workspec.SpecError` for an
     invalid spec (nothing written) and :class:`SpecImportError` when a step
-    stops the run (what came before it stays, and a rerun continues)."""
+    stops the run (what came before it stays, and a rerun continues).
+
+    ``progress`` and ``cancelled`` are :meth:`Importer.run`'s: the dashboard's
+    import job (``daemon/spec_api.py``) shows the count and current action and
+    stops between actions with :class:`SpecCancelled`. Left out, the run is
+    the same as before they existed (the CLI, the milestone queue)."""
     actions = workspec.plan(doc, leader_choice)
     imp = Importer(doc, backend, profile=profile, base_dir=base_dir)
     try:
-        imp.run(actions)
+        imp.run(actions, progress=progress, cancelled=cancelled)
     except SpecImportError as exc:
         exc.log = imp.log  # type: ignore[attr-defined]
         raise
