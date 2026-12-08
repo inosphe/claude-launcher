@@ -276,6 +276,43 @@ globalThis.SpecPage = (() => {
     if (running) attach(running);
   }
 
+  /* The Fleet launch proposal a milestone spec's import ends with
+     (fleet_api.import_proposal, docs/fleet.md 7a): filed, skipped or
+     refused, why, and the preflight rows a refusal carries. Before this the
+     page drew none of it, and an import whose proposal was refused read as
+     an import with no result. A filed proposal (or the pending one a skip
+     points at) opens in the Fleet page's modal, as the milestone queue's
+     「제안 열기」 does. */
+  function proposalBlock(fp) {
+    const box = node("div", `spec-leader spec-proposal spec-proposal-${fp.status || "unknown"}`);
+    box.appendChild(node("h3", null, "Fleet 실행 제안"));
+    const words = { filed: "제안을 올렸다", skipped: "제안하지 않았다(건너뜀)", refused: "제안이 거절되었다" };
+    const rows = [["결과", words[fp.status] || String(fp.status || "?")]];
+    if (fp.why) rows.push(["사유", String(fp.why)]);
+    if (fp.epic) rows.push(["에픽", String(fp.epic)]);
+    if (fp.running && fp.running.root) rows.push(["실행 중인 스케줄러", String(fp.running.root)]);
+    box.appendChild(table(["항목", "값"], rows));
+    const checks = Array.isArray(fp.preflight) ? fp.preflight : [];
+    if (checks.length) {
+      box.appendChild(node("h3", null, `사전 점검 — 실패 ${checks.filter(c => !c.ok).length}건 / ${checks.length}건`));
+      box.appendChild(table(["점검", "결과", "내용"],
+        checks.map(c => [String(c.label || c.id || "?"), c.ok ? "통과" : "실패", String(c.detail || "")])));
+    }
+    const rid = fp.proposal && fp.proposal.id;
+    if (rid && (fp.status === "filed" || fp.status === "skipped")) {
+      const row = node("div", "spec-row");
+      const open = button("제안 열기", () => {
+        if (globalThis.FleetPage && typeof globalThis.FleetPage.openProposal === "function") globalThis.FleetPage.openProposal(rid);
+        else if (typeof location !== "undefined") location.hash = "#/fleet";
+      });
+      open.setAttribute("aria-label", `제안 ${rid} 열기`);
+      row.appendChild(open);
+      row.appendChild(node("span", "wt-muted", `제안 ${rid}`));
+      box.appendChild(row);
+    }
+    return box;
+  }
+
   function jobBlock() {
     const box = node("div", "spec-leader spec-job");
     const total = job.total || 0, done = job.done || 0;
@@ -612,6 +649,7 @@ globalThis.SpecPage = (() => {
       parts.push(table(["#", "action"], plan.map((p, i) => [String(i + 1), p.line])));
     }
     if (job) parts.push(jobBlock());
+    if (job && job.fleet_proposal) parts.push(proposalBlock(job.fleet_proposal));
     if (notice) parts.push(node("p", "wt-notice", notice));
     if (log && log.length) {
       parts.push(node("h3", null, "import 결과"));

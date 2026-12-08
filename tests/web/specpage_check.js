@@ -164,6 +164,29 @@ const checked = body => body.workspace
   await ctx.SpecPage.refresh(); await settle();
   assert(texts('p').includes('import 완료 — 2개 action'));
   answers.get = () => [200, {jobs: []}];
+  // A milestone spec's Fleet proposal is drawn: a refusal with its reason
+  // and preflight rows, and a filed one with a button that opens it.
+  answers['import-jobs'] = () => [202, {ok: true, job: {...JOB, id: 'sij-p'}}];
+  poll = () => [200, {job: {...JOB, id: 'sij-p', state: 'done', done: 1, total: 1, log: [row('M', 't-m')], log_from: 0,
+    fleet_proposal: {status: 'refused', epic: 'sz-1', why: 'preflight failed: planner.server: SSL',
+      preflight: [{id: 'server', label: 'planner.server', ok: false, detail: 'self-signed certificate'},
+                  {id: 'repo', label: 'planner.repo', ok: true, detail: ''}]}}}];
+  answers.get = raw => poll(raw);
+  button('import 실행').onclick(); await settle();
+  assert(texts('h3').includes('Fleet 실행 제안'));
+  assert(texts('td').includes('제안이 거절되었다') && texts('td').includes('preflight failed: planner.server: SSL'));
+  assert(texts('h3').includes('사전 점검 — 실패 1건 / 2건'));
+  assert(texts('td').includes('self-signed certificate') && texts('td').includes('통과'));
+  assert(!button('제안 열기'), 'a refusal has nothing to open');
+  const opened = [];
+  ctx.FleetPage = {openProposal: id => opened.push(id)};
+  poll = () => [200, {job: {...JOB, id: 'sij-p', state: 'done', done: 1, total: 1, log: [], log_from: 0,
+    fleet_proposal: {status: 'filed', epic: 'sz-1', why: 'Fleet 실행 제안 fp-1 을 올렸다', proposal: {id: 'fp-1'}}}}];
+  button('import 실행').onclick(); await settle();
+  assert(texts('td').includes('제안을 올렸다'));
+  button('제안 열기').onclick();
+  assert.deepStrictEqual(opened, ['fp-1']);
+  answers.get = () => [200, {jobs: []}];
   // Editing the text drops everything that described the old text.
   labelled('명세 YAML').value = 'spec: 1\nname: other\n'; labelled('명세 YAML').oninput();
   assert(!button('plan 미리보기') && !texts('td').length);

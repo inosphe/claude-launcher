@@ -490,6 +490,12 @@ import 는 데몬 안의 job 으로 실행된다(claunch-9rjap). 큰 명세는 �
 - 페이지는 1초 간격으로 job 을 조회해 진행 막대(`done / total`), 실행 중인 action, 결과 행을
   갱신하고 「import 취소」 버튼을 보여 준다. 페이지를 열 때 `?state=active` 로 실행 중인 job 을
   찾아 연결하므로, 새로 고치거나 다른 화면에서 돌아와도 진행 상황이 다시 표시된다.
+- 마일스톤 명세의 job 이 끝나면 페이지는 job 의 `fleet_proposal` 을 「Fleet 실행 제안」 블록으로
+  보여 준다: 결과(`filed`·`skipped`·`refused`), 사유(`why`), 에픽, 거절에 실린 사전 점검 행
+  (`preflight`, 점검·통과/실패·내용)이다. `filed` 이거나 대기 중인 제안을 가리키는 `skipped` 이면
+  「제안 열기」 버튼이 Fleet 페이지의 제안 창(`FleetPage.openProposal`)을 연다. 이 블록이 없을 때는
+  제안이 거절된 import 가 결과 없는 import 로 보였다(2026-12-08, `sz-m1` 실측: import 는 200 으로
+  끝났고 제안은 사전 점검 실패로 refused 였다).
 check 는 오류마다 그 오류가 가리키는 YAML 줄(`lines`, `errors` 와 같은 순서, 모르면 null,
 `workspec.locate`)을, 통과한 명세에는 세션·작업 미리보기(`preview`, `workspec.preview`)를
 함께 싣는다. 페이지는 입력이 멈추면 check 를 스스로 부르고, 오류의 「줄 N」 버튼으로 그 줄을
