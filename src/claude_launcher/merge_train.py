@@ -211,7 +211,6 @@ def judge(members: Sequence[Dict[str, Any]], lines: Sequence[Dict[str, Any]],
     for i, member in enumerate(members, 1):
         line = by_n.get(i)
         row = {"issue": member["issue"], "tip": member["tip"], "ref": None, "tree": None,
-               "n": i,
                "issues": list(member.get("issues") or [member["issue"]])}
         if stopped is not None or line is None:
             if exit_code == 2 and not lines:

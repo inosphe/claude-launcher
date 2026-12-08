@@ -292,8 +292,10 @@ def test_length_counts_measurements_not_members(store):
     """s469's ruling 2026-12-08: a carried green spends no slot of ``length``
     because it needs no measurement of its own, and it still rides in the chain
     because the tool stacks the prefixes the leader merges. Five greens on the
-    base in front of one waiting row are 2 members at the default length of 1 --
-    the one green the chain needs and the one row to measure -- not 6."""
+    base in front of one waiting row are 6 members at the default length of 1 --
+    the five greens the chain is built on plus the one row to measure. What
+    ``length`` bounds is how many rows get a measurement, not the size of the
+    chain the tool is handed."""
     tips = ["g%d" % n for n in range(1, 6)]
     store.reconcile(REPO, "/co", "master", BASE,
                     rows(*[(t, t * 20, "requested") for t in tips + ["B"]]))
