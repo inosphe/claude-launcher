@@ -96,13 +96,17 @@ new Function(
   "exports", "el", "$", "sessionsCache", "currentName", "railOpen", "tpsSparkline",
   ["fmtAge", "modelShort", "terminalOnScreen", "tpsFmt", "tpsAgeSecs", "ttftFmt",
    "tpsLatencyText", "tpsAvgLatencyText", "tpsSecs", "tpsLiveText", "tpsCacheText", "tpsText", "tpsTooltip", "tpsStaleClass", "tpsRailLine",
-   "tpsErrorText", "tpsErrorClass", "tpsChip", "renderTermTps"].map(slice).join("\n") + `
+   "tpsErrorText", "tpsErrorClass", "tpsChip", "renderTermTps",
+   "tpsTtftBaseline", "tpsWaitBaselineText", "tpsSpan", "tpsWorkingText"].map(slice).join("\n") + `
 exports.text = tpsText;
 exports.errorText = tpsErrorText;
 exports.tooltip = tpsTooltip;
 exports.rail = tpsRailLine;
 exports.chip = tpsChip;
 exports.render = renderTermTps;
+exports.live = tpsLiveText;
+exports.working = tpsWorkingText;
+exports.span = tpsSpan;
 exports.setSessions = (s) => { sessionsCache = s; };
 exports.setCurrent = (n) => { currentName = n; };
 exports.setRailOpen = (v) => { railOpen = v; };
@@ -623,6 +627,132 @@ check("a retry in flight keeps the failure in the finished call's area",
          [["term-tps-big", "waiting 1.2s"], ["term-tps-chart", ""]]],
         ["term-tps-last",
          [["term-tps-small term-tps-when", "HTTP 429 · 45s ago"]]]]]);
+
+/* ---- a wait measured against this session's own first token (claunch-xzaza)
+
+   "waiting 3.2s" reads the same for an ordinary sub-second start and for a
+   provider that has stopped answering. The daemon already sends the
+   session's rolling median time to first token (`ttft_ms_median` with
+   `ttft_ms_n` calls behind it), so the wait is drawn against that: the
+   multiple, and the baseline it was taken against. Below 1.5x the wait is
+   the session being itself and nothing is added -- a line that said "1.1x
+   usual" on every call is noise a reader learns to skip. A session with
+   fewer than two timed calls has no median, and its line stays exactly as it
+   was (no-fake-number). */
+const BASE = { ...FAST, ttft_ms: 800, ttft_ms_median: 800, ttft_ms_n: 5 };
+const waitLive = (since) => ({ window_s: 2, bin_s: 0.5, inflight: 1,
+                               state: "waiting", rate: 0, since_s: since });
+
+check("a wait at the session's own first token says nothing extra",
+      ctx.live(waitLive(0.8), BASE), "waiting 0.8s");
+check("...nor just under the line where a wait stops being ordinary",
+      ctx.live(waitLive(1.1), BASE), "waiting 1.1s");
+check("a wait twice the session's usual first token carries the multiple",
+      ctx.live(waitLive(1.6), BASE), "waiting 1.6s · 2.0× usual 800ms");
+check("...and it climbs with the wait",
+      ctx.live(waitLive(4), BASE), "waiting 4.0s · 5.0× usual 800ms");
+check("a long stall drops the decimal: 37x is an alarm, not a measurement",
+      ctx.live(waitLive(29.6), BASE), "waiting 30s · 37× usual 800ms");
+check("...and below 10x the tenth of a point is kept",
+      ctx.live(waitLive(0.9), { ...BASE, ttft_ms_median: 400 }),
+      "waiting 0.9s · 2.3× usual 400ms");
+
+/* One call is not a baseline, and neither is a session that never timed a
+   first token (every answer arrived whole). Both keep the plain wait. */
+check("a session with one timed call has no median to be measured against",
+      ctx.live(waitLive(12), { ...BASE, ttft_ms_n: 1 }), "waiting 12s");
+check("a session with no timed calls at all keeps the plain wait",
+      ctx.live(waitLive(12), { ...BASE, ttft_ms_median: null, ttft_ms_n: 0 }),
+      "waiting 12s");
+check("a block that is not a tps summary at all draws the wait alone",
+      ctx.live(waitLive(12), null), "waiting 12s");
+
+/* The rail and the card chip have 260px: the multiple without the words. */
+check("the compact form keeps the multiple and drops the baseline",
+      ctx.text({ ...BASE, live: waitLive(3.2) }, true), "waiting 3.2s · 4.0×");
+check("the full form names what the multiple is a multiple of",
+      ctx.text({ ...BASE, live: waitLive(3.2) }), "waiting 3.2s · 4.0× usual 800ms");
+
+/* The tooltip says where the baseline came from, so it can be checked. */
+check("the tooltip names the baseline and its sample count",
+      ctx.tooltip({ ...BASE, live: waitLive(3.2) })
+        .split("\n").slice(0, 2).join("\n"),
+      "waiting for the first token (1 call in flight)\n" +
+      "this session's usual first token 800ms (median of 5 calls); this wait is 4.0x that");
+check("...and says nothing about a baseline it does not have",
+      ctx.tooltip({ ...BASE, ttft_ms_n: 1, live: waitLive(3.2) })
+        .split("\n")[1].startsWith("this session's usual"), false);
+
+/* A live file from before `since` was carried can say "waiting" with no
+   start instant. The glance already guards that (`tpsWaitBaselineText` returns
+   "" without a finite `since_s`), and the tooltip must give the same answer:
+   a ratio over an unknown wait would print "NaNx". claunch-xzaza review,
+   s7520-a. */
+check("a waiting file with no start instant draws no baseline line",
+      ctx.tooltip({ ...BASE, live: { window_s: 2, bin_s: 0.5, inflight: 1,
+                                     state: "waiting", rate: 0 } })
+        .split("\n").slice(0, 2).join("\n"),
+      "waiting for the first token (1 call in flight)\n" +
+      "last call 45s ago on deepseek-flash (HTTP 200)");
+check("...and the glance beside it says the same, in words rather than NaN",
+      ctx.text({ ...BASE, live: { window_s: 2, bin_s: 0.5, inflight: 1,
+                                  state: "waiting", rate: 0 } }),
+      "waiting");
+check("neither one ever produces NaN in the tooltip",
+      ctx.tooltip({ ...BASE, live: { window_s: 2, bin_s: 0.5, inflight: 1,
+                                     state: "waiting", rate: 0 } })
+        .includes("NaN"), false);
+
+/* ---- local work shown with how long it has run (claunch-xzaza)
+
+   `working` alone cannot say whether a session is mid-build or parked. The
+   clock is `last_activity_at`, the last non-animated screen change: it ages
+   while a quiet command runs, which is the reading wanted here even though
+   it is not the command's own runtime. A record with no stamp, or one whose
+   turn started seconds ago, says "working" and nothing else. */
+const busyAgo = (secs) => ({ status: "busy",
+  last_activity_at: new Date(Date.now() - secs * 1000).toISOString() });
+
+check("a turn that started moments ago says working, not seconds",
+      ctx.working(busyAgo(3)), "working");
+check("...and the first counted second reads as a span",
+      ctx.working(busyAgo(11)), "working 11s");
+check("a parked turn carries how long it has been parked",
+      ctx.working(busyAgo(134)), "working 2m14s");
+check("...and a long park reads in hours",
+      ctx.working(busyAgo(3900)), "working 1h05m");
+check("a record with no activity stamp says working and nothing more",
+      ctx.working({ status: "busy" }), "working");
+check("...and neither does a stamp that will not parse",
+      ctx.working({ status: "busy", last_activity_at: "not a date" }), "working");
+check("the span format keeps the seconds that tell a build from a stall",
+      [ctx.span(8), ctx.span(59), ctx.span(60), ctx.span(134), ctx.span(3900)],
+      ["8s", "59s", "1m00s", "2m14s", "1h05m"]);
+
+/* Over the overlay: a busy session with no call out draws the elapsed local
+   work where it used to draw the bare word. */
+ctx.setSessions([{ name: "busyspan", harness: "claude", tps: LIVE_IDLE,
+                   ...busyAgo(134) }]);
+ctx.setCurrent("busyspan");
+ctx.render();
+check("the overlay's local-work line says how long the work has run",
+      overlayAreas(),
+      [["term-tps-live",
+        [["term-tps-big", "working 2m14s"], ["term-tps-chart", ""]]],
+       ["term-tps-last",
+        [["term-tps-small term-tps-when", "deepseek flash · last 38.1 tok/s · 45s ago"],
+         ["term-tps-small term-tps-metrics", "ttft 715ms · cache 97%"]]]]);
+
+/* A call in flight is the endpoint's wait, and the status being busy does
+   not change that -- the wait is drawn, with its baseline. */
+ctx.setSessions([{ name: "busywaitbase", harness: "claude", ...busyAgo(134),
+                   tps: { ...BASE, live: waitLive(3.2) } }]);
+ctx.setCurrent("busywaitbase");
+ctx.render();
+check("a call out is drawn as the wait, measured against the session's own first token",
+      overlayAreas()[0],
+      ["term-tps-live",
+       [["term-tps-big", "waiting 3.2s · 4.0× usual 800ms"], ["term-tps-chart", ""]]]);
 
 if (failures) {
   console.error(`${failures} check(s) failed`);

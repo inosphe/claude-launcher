@@ -12065,7 +12065,7 @@ function tpsCacheText(t, compact) {
 function tpsText(t, compact) {
   if (!t) return "";
   const err = typeof tpsErrorText === "function" ? tpsErrorText(t) : "";
-  const live = typeof tpsLiveText === "function" ? tpsLiveText(t.live) : "";
+  const live = typeof tpsLiveText === "function" ? tpsLiveText(t.live, t, compact) : "";
   /* Only this session's own reading (claunch-waakh): the shim's other
      sessions are not drawn here. Their totals made this line -- the rail's
      and the card chip's -- as wide as the number of peers on the shim
@@ -12117,15 +12117,106 @@ function tpsErrorClass(t) {
 /* The live glance: "≈42 tok/s" while content arrives, "waiting 3.2s" while
    a call is out with nothing back yet, "idle" when nothing is in flight. The
    rate is estimated from the characters streamed so far (the token count
-   comes with the end of the call), hence the "≈". */
-function tpsLiveText(l) {
+   comes with the end of the call), hence the "≈".
+
+   Waiting carries a baseline (claunch-xzaza): "waiting 3.2s" alone reads the
+   same whether the session is having an ordinary sub-second start or a
+   provider that has stopped answering, and the two are what a reader has to
+   tell apart. The baseline is this session's own median time to first token
+   -- not an absolute threshold, because a normal first token runs from 0.7s
+   to several seconds across sessions and models, so any single bound would
+   be permanently crossed for some sessions and never for others. A session
+   with fewer than two timed calls has no median to be compared with, and
+   the line then stays exactly as it was: one call is not a baseline. */
+function tpsLiveText(l, t, compact) {
   if (!l) return "";
   if (l.state === "streaming") return `≈${tpsFmt(l.rate)} tok/s`;
   if (l.state === "waiting") {
-    return Number.isFinite(l.since_s) ? `waiting ${tpsSecs(l.since_s)}` : "waiting";
+    const head = Number.isFinite(l.since_s) ? `waiting ${tpsSecs(l.since_s)}` : "waiting";
+    return head + (typeof tpsWaitBaselineText === "function"
+      ? tpsWaitBaselineText(l, t, compact) : "");
   }
   if (l.state === "idle") return "idle";
   return "";
+}
+
+/* The multiple of this session's usual first token that the wait has
+   reached, or "" while it is inside that usual range. Below
+   TPS_WAIT_SLOW_RATIO the wait is the session being itself, and a line that
+   said "1.1× usual" on every call would be noise a reader learns to skip.
+   Under 1.5 there is nothing to report; at and above it the number is the
+   finding. Compact callers (the 260px rail, the card chip) keep the bare
+   multiple and drop the word and the baseline. */
+const TPS_WAIT_SLOW_RATIO = 1.5;
+
+function tpsWaitBaselineText(l, t, compact) {
+  /* Guarded for the node harnesses, which slice these functions by name:
+     `typeof` on a name they did not slice is "undefined", not a throw. */
+  if (typeof tpsTtftBaseline !== "function") return "";
+  const min = typeof TPS_WAIT_SLOW_RATIO === "number" ? TPS_WAIT_SLOW_RATIO : 1.5;
+  const base = tpsTtftBaseline(t);
+  if (!Number.isFinite(l.since_s) || base === null) return "";
+  const ratio = (l.since_s * 1000) / base;
+  if (!(ratio >= min)) return "";
+  /* One decimal up to 10, then the whole number: "4.0×" is a measurement a
+     reader compares against 1.5, "37×" is an alarm, and the tenth of a point
+     stops meaning anything at that size. */
+  const times = ratio >= 10 ? String(Math.round(ratio)) : ratio.toFixed(1);
+  const baseText = typeof ttftFmt === "function" ? ttftFmt(base) : `${Math.round(base)}ms`;
+  return compact ? ` · ${times}×` : ` · ${times}× usual ${baseText}`;
+}
+
+/* This session's usual time to first token, from the daemon's rolling
+   median, or null when it has not timed two calls yet (`ttft_ms_n` counts
+   them; the median's own presence is not enough -- a one-call median is that
+   call). */
+function tpsTtftBaseline(t) {
+  if (!t || !Number.isFinite(t.ttft_ms_median) || !(t.ttft_ms_n > 1)) return null;
+  return t.ttft_ms_median > 0 ? t.ttft_ms_median : null;
+}
+
+/* Elapsed as "8s", "43s", "2m14s", "1h05m": how long a stretch of local work
+   has run. `fmtAge` drops the seconds above a minute (it ages a reading,
+   where the minute is enough); these seconds are the measurement, because
+   the difference between 2m and 2m14s is what tells a long build from a
+   stalled one. */
+function tpsSpan(secs) {
+  const s = Math.max(0, Math.floor(secs));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m${String(s % 60).padStart(2, "0")}s`;
+  return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}m`;
+}
+
+/* Local work in progress: "working 2m14s". The live board sees only the
+   shim's calls, so a harness running a tool (a build, a test run, a long
+   shell command) has no call out and would otherwise read as idle
+   (claunch-i6xl2.1); this names that state, and the elapsed time says how
+   long it has lasted, which is the part a reader acts on. The clock is
+   `last_activity_at` -- the last moment the screen changed in a way that was
+   not an animation -- so it ages while a quiet command runs, which is the
+   reading wanted here even though it is not the command's own runtime.
+   What this does NOT cover: a turn parked on a permission prompt. That is
+   the session waiting for a person, so the daemon reads it idle
+   (daemon/session.py `_compute_status`: the footer's "esc to interrupt"
+   marker is absent while a prompt waits, and only the marker overrides the
+   heuristic -- tests/test_session_status_marker.py pins the awaiting-input
+   case as idle). Overlay's `working` and `idle` therefore still share one
+   word for "parked on a prompt" and "nothing to do"; telling those apart
+   needs the daemon's status contract widened, which is separate work
+   (claunch-xzaza's LIMIT comment).
+   Under ten seconds the turn is starting, not parked, and the overlay
+   repaints twice a second; below that the word stands alone rather than
+   counting seconds at a reader who does not need them. A record with no such
+   stamp (a daemon that has not sampled this session, or one just
+   restarted) says "working" and nothing more: an elapsed time from an
+   unknown start would be a made-up number. */
+function tpsWorkingText(s) {
+  const ms = Date.parse((s && s.last_activity_at) || "");
+  if (!Number.isFinite(ms)) return "working";
+  const secs = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (secs < 10) return "working";
+  return `working ${tpsSpan(secs)}`;
 }
 
 /* `live.parallel` (the shim's other sessions, claunch-b28pp) is not drawn
@@ -12149,6 +12240,20 @@ function tpsTooltip(t) {
       : l.state === "waiting" ? `waiting for the first token (${l.inflight} call${l.inflight === 1 ? "" : "s"} in flight)`
       : `streaming: ≈${tpsFmt(l.rate)} tokens/s over the last ${l.window_s}s` +
         ` (${l.inflight} call${l.inflight === 1 ? "" : "s"} in flight; estimated from the characters streamed)`);
+    /* What the wait is being measured against (claunch-xzaza): the same
+       multiple the glance shows, and the median and its sample count behind
+       it, so a reader can check the claim instead of trusting it. */
+    const base = typeof tpsTtftBaseline === "function" ? tpsTtftBaseline(t) : null;
+    /* Same guard as the glance: a live file from before `since` was carried
+       can say it is waiting with no start instant, and a ratio divided by an
+       unknown wait would print "NaNx". The baseline is named only when both
+       numbers are there (no-fake-number). */
+    if (l.state === "waiting" && base !== null && Number.isFinite(l.since_s)) {
+      const ratio = (l.since_s * 1000) / base;
+      const baseText = typeof ttftFmt === "function" ? ttftFmt(base) : `${Math.round(base)}ms`;
+      lines.push(`this session's usual first token ${baseText}` +
+        ` (median of ${t.ttft_ms_n} calls); this wait is ${ratio.toFixed(1)}x that`);
+    }
   }
   const age = tpsAgeSecs(t);
   if (t.ts) {
@@ -13065,6 +13170,12 @@ function renderTermTps() {
     const liveCall = !!(t && t.live &&
       (t.live.state === "waiting" || t.live.state === "streaming"));
     const working = !liveCall && !!(s && s.status === "busy");
+    /* How long that local work has run (claunch-xzaza), from the session's
+       last non-animated screen change: "working" alone cannot say whether a
+       session is mid-build or parked, and the length of the park is the part
+       a reader acts on. Guarded like the rest of this builder -- the node
+       harnesses slice it without the helper. */
+    const workingText = typeof tpsWorkingText === "function" ? tpsWorkingText(s) : "working";
     let parts = null;
     if (show && !t) {
       parts = { live: false, usageOnly: true, cls: "term-tps-overlay" };
@@ -13076,7 +13187,7 @@ function renderTermTps() {
       parts = {
         live: true,
         cls: "term-tps-overlay" + tpsStaleClass(t) + errCls,
-        big: working ? "working" : tpsLiveText(l),
+        big: working ? workingText : tpsLiveText(l, t),
         series: Array.isArray(l.series) ? l.series : [],
         when: [model ? modelShort(model) : "",
           rateShown ? `last ${tpsFmt(t.tps)} tok/s` : "",
@@ -13087,7 +13198,7 @@ function renderTermTps() {
       parts = {
         live: false,
         cls: "term-tps-overlay" + tpsStaleClass(t) + errCls,
-        big: working ? "working" : (rateShown ? `${tpsFmt(t.tps)} tok/s` : tpsText(t)),
+        big: working ? workingText : (rateShown ? `${tpsFmt(t.tps)} tok/s` : tpsText(t)),
         when: [t.model ? modelShort(t.model) : "",
           working && rateShown ? `last ${tpsFmt(t.tps)} tok/s` : "",
           rateShown ? err : "", age]
