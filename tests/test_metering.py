@@ -1950,6 +1950,29 @@ def test_the_hostile_wait_is_the_last_object_the_overlay_is_drawing():
     assert js.count("working ? workingText :") == 2
 
 
+def test_a_keystroke_prompt_is_the_fault_record_and_not_a_screen_parse():
+    """A session parked on a tool approval draws `idle` otherwise
+    (claunch-xzaza.1): the prompt drops the turn marker the daemon reads, and
+    the overlay had no other way to see the stop. It reads the fault record,
+    whose grade says what clears it -- the same source the rail's pill uses,
+    so the two cannot disagree about one screen.
+
+    The overlay's line is scoped to `resolved_by: "input"`: an account or
+    provider fault is the rail's, and drawing it here would put two words
+    where the pill already says more."""
+    from pathlib import Path
+
+    static = Path(metering.__file__).with_name("web") / "static"
+    js = (static / "app.js").read_text(encoding="utf-8")
+    assert "function tpsAwaiting(s) {" in js
+    assert 'if (!f || !f.active || f.resolved_by !== "input") return null;' in js
+    # Both overlay branches name it before either of the other readings.
+    assert js.count("awaitingText ? awaitingText.text :") == 2
+    # The live branch had no tooltip at all; the prompt's hover is what
+    # needed one, and it is set only then.
+    assert "if (parts.title) overlay.title = parts.title;" in js
+
+
 def _two_sessions_streaming(clock, fp="fp", other_fp=None):
     """s1 and s2 streaming 40 and 80 chars every 0.25s (40 and 80 tok/s)."""
     a = metering.LiveBoard(fp, clock=clock)

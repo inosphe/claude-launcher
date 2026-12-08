@@ -61,6 +61,35 @@ AWAITING_NOTICE = (
     AWAITING_CONTINUE,
 )
 
+# The tool-approval prompt (claunch-xzaza.1), collected 2026-12-08 from four
+# sessions whose terminals were parked on one: s36 (a Bash command) and s10
+# (a file edit). It is the same kind of stop as the modal above and draws a
+# different footer -- "Esc to cancel · Tab to amend" -- which neither modal
+# pattern matches, so this screen read as nothing at all until the two
+# patterns below were added. The option labels carry the `❯` cursor row and
+# the `(shift+tab)` hint, so the screen is copied as the terminal drew it.
+AWAITING_APPROVAL_BASH = (
+    "  Bash command",
+    "  echo $CLAUNCH_SESSION; claunch mesh members claunch",
+    "  Check session, mesh membership, stance, history",
+    "",
+    "  Do you want to proceed?",
+    "  ❯ 1. Yes",
+    "    2. Yes, and switch to auto mode · auto mode handles these prompts for you",
+    "    3. No",
+    "",
+    "  Esc to cancel · Tab to amend",
+)
+AWAITING_APPROVAL_EDIT = (
+    "  Do you want to make this edit to notebook.ts?",
+    "  ❯ 1. Yes",
+    "    2. Yes, and switch to accept edits (auto-approve file edits and common"
+    " file commands) for this session (shift+tab)",
+    "    3. No",
+    "",
+    "  Esc to cancel · Tab to amend",
+)
+
 
 class _Screen:
     """The slice of ScreenState the detector reads."""
@@ -155,6 +184,55 @@ def test_an_observed_prompt_screen_reads_as_awaiting_input(rows):
     assert view["kind"] == "awaiting_input", view["message"]
     assert view["label"] == "waiting for input"
     assert view["resolved_by"] == "input"
+
+
+@pytest.mark.parametrize("rows", [AWAITING_APPROVAL_BASH, AWAITING_APPROVAL_EDIT],
+                         ids=["approve-bash", "approve-edit"])
+def test_an_observed_tool_approval_reads_as_awaiting_input(rows):
+    """The tool-approval prompt is the same stop as the modal above and draws
+    a footer neither modal pattern matches (claunch-xzaza.1). The tool request
+    it is asking about is in flight while it waits, so without this reading
+    the session is drawn as a provider wait or as idle -- both wrong: nothing
+    but its person's keystroke moves it."""
+    det, now = _detector("claude")
+    scan(det, _Screen(*rows), now=now["t"])
+    view = det.view(now=now["t"])
+    assert view["kind"] == "awaiting_input", view["message"]
+    assert view["resolved_by"] == "input"
+    # The message kept for the tooltip is the row the match started on, and
+    # the footer is the lowest of the two patterns, so it is the footer --
+    # the same rule every other entry follows. The question line above it is
+    # what supplies the context when the footer's halves are split apart.
+    assert "esc to cancel" in view["message"].lower()
+
+
+def test_the_approval_question_alone_is_enough_when_the_footer_is_gone():
+    """A screen caught mid-repaint can show the question before the footer is
+    drawn. The question line is a pattern of its own for that window, so the
+    stop is read a moment sooner rather than not at all."""
+    det, now = _detector("claude")
+    scan(det, _Screen(AWAITING_APPROVAL_EDIT[0]), now=now["t"])
+    view = det.view(now=now["t"])
+    assert view["kind"] == "awaiting_input", view
+    assert "make this edit" in view["message"].lower()
+
+
+@pytest.mark.parametrize("rows, shown", [
+    # The footer keeps its right half on a narrow terminal; the question line
+    # is what still says a prompt is up.
+    ((AWAITING_APPROVAL_BASH[4],), "Do you want to proceed?"),
+    (("  Esc to cancel · Tab to amend",), "Esc to cancel"),
+    # The footer's own two halves with the separator drawn differently.
+    (("  Esc to cancel  Tab to amend",), "Esc to cancel"),
+])
+def test_a_tool_approval_is_read_from_either_half_of_its_footer(rows, shown):
+    """A terminal too narrow for the whole footer drops one of its halves, so
+    each half is a pattern of its own -- and the folder still stops. Three
+    footer variants were observed on this machine: `Tab to amend`,
+    `Tab to amend · ctrl+e to explain`, and a bare `Tab` after a resize."""
+    det, now = _detector("claude")
+    scan(det, _Screen(*rows), now=now["t"])
+    assert det.view()["kind"] == "awaiting_input", shown
 
 
 @pytest.mark.parametrize("footer", [

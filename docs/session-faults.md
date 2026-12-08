@@ -175,6 +175,40 @@ kind가 진단이라면 `resolved_by`는 **무엇이 이 정지를 풀어 주는
 
 패턴은 두 푸터의 공통 부분(`Enter to confirm|continue … Esc to cancel`)을 잡는다. 두 낱말 사이의 구분자는 화면폭에 따라 달라지므로 패턴이 그것에 의존하지 않는다. 푸터는 `harnesses.claude`에 있다 — 관측이 이 하네스 하나뿐이다.
 
+### 도구 승인 프롬프트 (같은 kind, 다른 푸터)
+
+같은 정지가 한 가지 더 있다: 하네스가 도구를 실행하기 전에 묻는 승인 화면이다. 성격은 위와 같고 — 키를 누르는 사람만 푼다 — 푸터가 다르다.
+
+관측된 화면 둘(2026-12-08, 세션 로그 넷에서 같은 푸터를 확인):
+
+```
+  Bash command
+  echo $CLAUNCH_SESSION; claunch mesh members claunch
+  Check session, mesh membership, stance, history
+
+  Do you want to proceed?
+  ❯ 1. Yes
+    2. Yes, and switch to auto mode · auto mode handles these prompts for you
+    3. No
+
+  Esc to cancel · Tab to amend
+```
+
+```
+  Do you want to make this edit to notebook.ts?
+  ❯ 1. Yes
+    2. Yes, and switch to accept edits (…) for this session (shift+tab)
+    3. No
+
+  Esc to cancel · Tab to amend
+```
+
+위의 모달 패턴(`Enter to confirm|continue … Esc to cancel`)은 이 화면을 잡지 못한다. 그래서 이 화면은 카탈로그에 이 항목이 더해지기 전까지 어느 kind로도 읽히지 않았다 — 도구 요청이 in flight인 채로 서 있으므로 세션은 provider 대기나 유휴로 그려졌고, 둘 다 틀린 판독이다.
+
+패턴은 둘이다. 하나는 `Esc to cancel … Tab to amend`, 다른 하나는 질문 줄(`Do you want to proceed?` / `Do you want to make this edit to …?`)이다. 둘로 나눈 이유는 좁은 터미널이 푸터의 오른쪽 절반을 잘라내기 때문이다. 실측한 변이 셋: `Tab to amend`, `Tab to amend · ctrl+e to explain`, 리사이즈 뒤의 맨 `Tab`. 질문 줄 패턴은 푸터가 그려지기 전의 한 프레임도 잡는다. 말미의 푸터 규칙대로 더 아래 행이 이기므로, 메시지로 남는 것은 대개 푸터다.
+
+이 화면에도 자동 동작은 없다 — 위의 모달과 같은 이유로 기록과 표시까지다.
+
 이 kind에는 자동 동작이 없다. 검출은 기록과 표시까지이고, 키를 대신 보내거나 세션을 끝내지 않는다. 키를 기다리는 화면은 이 둘 외에도 있다(도구 승인 프롬프트가 같은 푸터를 그린다). 반대로 이 목록에 넣지 않는 정지가 있다: 리더·상위의 답을 기다리는 mesh ask, compaction, 작업 실패 재시도 루프 — 셋 다 키 입력을 기다리지 않고 사람이 풀 일도 없다.
 
 ### API 응답을 기다리는 줄: `network`

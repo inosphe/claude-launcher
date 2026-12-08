@@ -97,7 +97,8 @@ new Function(
   ["fmtAge", "modelShort", "terminalOnScreen", "tpsFmt", "tpsAgeSecs", "ttftFmt",
    "tpsLatencyText", "tpsAvgLatencyText", "tpsSecs", "tpsLiveText", "tpsCacheText", "tpsText", "tpsTooltip", "tpsStaleClass", "tpsRailLine",
    "tpsErrorText", "tpsErrorClass", "tpsChip", "renderTermTps",
-   "tpsTtftBaseline", "tpsWaitBaselineText", "tpsSpan", "tpsWorkingText"].map(slice).join("\n") + `
+   "tpsTtftBaseline", "tpsWaitBaselineText", "tpsSpan", "tpsWorkingText",
+   "tpsAwaiting"].map(slice).join("\n") + `
 exports.text = tpsText;
 exports.errorText = tpsErrorText;
 exports.tooltip = tpsTooltip;
@@ -107,6 +108,7 @@ exports.render = renderTermTps;
 exports.live = tpsLiveText;
 exports.working = tpsWorkingText;
 exports.span = tpsSpan;
+exports.awaiting = tpsAwaiting;
 exports.setSessions = (s) => { sessionsCache = s; };
 exports.setCurrent = (n) => { currentName = n; };
 exports.setRailOpen = (v) => { railOpen = v; };
@@ -753,6 +755,62 @@ check("a call out is drawn as the wait, measured against the session's own first
       overlayAreas()[0],
       ["term-tps-live",
        [["term-tps-big", "waiting 3.2s · 4.0× usual 800ms"], ["term-tps-chart", ""]]]);
+
+/* A session parked on a prompt that waits for a keystroke
+   (claunch-xzaza.1). The daemon's status says idle -- the prompt drops the
+   turn marker -- so the overlay reads the fault record instead. The fault's
+   grade decides: only `resolved_by: "input"` is drawn here, because the
+   overlay's question is "is this session waiting for a person or for the
+   provider", and an account or provider fault answers "neither". */
+const AWAITING = {
+  active: true, kind: "awaiting_input", label: "waiting for input",
+  resolved_by: "input", message: "Enter to confirm · Esc to cancel",
+  action: "answer the prompt on the session's terminal",
+};
+check("an active input fault reads as the awaiting line",
+      ctx.awaiting({ fault: AWAITING }),
+      { text: "waiting for input",
+        title: "waiting for a keystroke — waiting for input\n" +
+               "Enter to confirm · Esc to cancel\n" +
+               "what to do: answer the prompt on the session's terminal" });
+check("a fault that ended is not drawn",
+      ctx.awaiting({ fault: { ...AWAITING, active: false } }), null);
+check("an account or provider fault is the rail's reading, not the overlay's",
+      [ctx.awaiting({ fault: { ...AWAITING, resolved_by: "account" } }),
+       ctx.awaiting({ fault: { ...AWAITING, resolved_by: "provider" } }),
+       ctx.awaiting({ fault: { ...AWAITING, resolved_by: "policy" } })],
+      [null, null, null]);
+check("a session with no fault, or with none at all, draws nothing",
+      [ctx.awaiting({}), ctx.awaiting(null), ctx.awaiting(undefined)],
+      [null, null, null]);
+check("a record with no label still says what the state is",
+      ctx.awaiting({ fault: { active: true, resolved_by: "input" } }).text,
+      "waiting for input");
+
+/* Over the overlay, on both branches: an awaiting session with a call in
+   flight (the tool request it is asking about) and one without. */
+ctx.setSessions([{ name: "awaiting", harness: "claude", status: "idle",
+                   tps: LIVE_IDLE, fault: AWAITING }]);
+ctx.setCurrent("awaiting");
+ctx.render();
+check("the overlay's big line names the prompt instead of idle",
+      [overlayAreas()[0][1][0], dom["term-tps-overlay"].title.split("\n")[0]],
+      [["term-tps-big", "waiting for input"], "waiting for a keystroke — waiting for input"]);
+
+ctx.setSessions([{ name: "awaitingbusy", harness: "claude", status: "busy",
+                   ...busyAgo(134), tps: LIVE_IDLE, fault: AWAITING }]);
+ctx.setCurrent("awaitingbusy");
+ctx.render();
+check("...and it outranks the local-work reading, which would call it working",
+      overlayAreas()[0][1][0], ["term-tps-big", "waiting for input"]);
+
+ctx.setSessions([{ name: "awaitingflat", harness: "claude", status: "idle",
+                   tps: CACHED, fault: AWAITING }]);
+ctx.setCurrent("awaitingflat");
+ctx.render();
+check("...on the flat branch too, where the rate would otherwise take the line",
+      [overlayAreas()[0][1][0], dom["term-tps-overlay"].title.split("\n")[0]],
+      [["term-tps-big", "waiting for input"], "waiting for a keystroke — waiting for input"]);
 
 if (failures) {
   console.error(`${failures} check(s) failed`);

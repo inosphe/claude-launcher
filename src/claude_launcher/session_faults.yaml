@@ -343,6 +343,24 @@ harnesses:
         Enter to (?:confirm|continue)[^\n]{0,40}Esc to cancel
       sample: |-
         Enter to confirm · Esc to cancel
+    # The tool-approval prompt (claunch-xzaza.1): the same kind of stop as
+    # the modal above, but a different footer. "Do you want to proceed?" on a
+    # Bash command and "Do you want to make this edit to notebook.ts?" on a
+    # file edit both end in "Esc to cancel · Tab to amend" (s36, s10, and two
+    # more sessions, 2026-12-08) -- and the modal patterns above do not match
+    # it, so an approval prompt was not read at all until this entry.
+    # Two patterns, because the footer loses its right half to a narrow
+    # terminal: the question line is what then still says a prompt is up.
+    - kind: awaiting_input
+      pattern: |-
+        Esc to cancel[^\n]{0,40}Tab to amend
+      sample: |-
+        Esc to cancel · Tab to amend
+    - kind: awaiting_input
+      pattern: |-
+        Do you want to (?:proceed|make (?:this|these) edits?)[^\n]{0,120}
+      sample: |-
+        Do you want to proceed?
     - kind: auth
       pattern: |-
         API Error: 401[^\n]{0,160}
