@@ -778,6 +778,13 @@ data:
   claim: {issue: null, how: null}
   workspace_move: {worktree: null, repository: null, branch: null, base: null,
                    base_hash: null, board_cwd: null, run_cwd: null}
+  # 복원 시도 하나의 값(claunch-jj0ts): workspace-restore-attempts의 재시도 쌍이
+  # 검증 전에 이 키로 묶고, workspace-restore-check의 검증
+  # (`verify-location --data workspace_restore`)이 이 값을 읽는다. 검증을 통과한
+  # 값만 호출부가 workspace_move로 옮기므로, 세 번 실패하고 정산으로 간 회차의
+  # workspace_move에는 검증에 실패한 위치가 남지 않는다.
+  workspace_restore: {worktree: null, repository: null, branch: null, base: null,
+                      base_hash: null, board_cwd: null, run_cwd: null}
   # 정렬 게이트(tools/merge_ready.py)의 마지막 측정(claunch-1uvx5.5). merge-measure가
   # 잴 때마다 덮어쓴다 — 엔진의 프로브가 쟀으면 by: probe, 에이전트 작업
   # (merge-ready)이 쟀으면 by: agent. align·integration-gate-route와 rebase·
@@ -2169,7 +2176,7 @@ nodes:
     done_when: |
       검증 명령이 exit 0으로 끝났거나, 실패한 종료 코드(1 불일치 / 2 도구 오류)와
       출력 요지가 이슈 코멘트(`WORKSPACE-RESTORE-CHECK:`)에 있고 fail로 보고했다.
-    verify: [claunch, workspace, verify-location]
+    verify: [claunch, workspace, verify-location, --data, workspace_restore]
     effects: [fs.read]
 
   workspace-refresh:
@@ -12215,13 +12222,15 @@ procedures:
                   - id: restore-retry
                     retry:
                       max: 3
-                      # 검증 명령은 런 데이터(CFLOW_DATA_WORKSPACE_MOVE)만 읽는다. 이 시도의
-                      # 복원값을 검증 전에 workspace_move로 묶어야 검증이 그 값을 본다 —
-                      # 호출부의 bind는 프로시저가 끝난 뒤라서, 저장 위치가 있는 세션의
-                      # new-task 런은 초기값(일곱 키 null)과 비교해 매번 실패했다(claunch-jj0ts).
+                      # 검증 명령은 런 데이터만 읽는다(CFLOW_DATA_<키>). 이 시도의 복원값을
+                      # 검증 전에 workspace_restore로 묶어야 검증이 그 값을 본다 — 호출부의
+                      # bind는 프로시저가 끝난 뒤라서, 저장 위치가 있는 세션의 new-task 런은
+                      # 초기값(일곱 키 null)과 비교해 매번 실패했다(claunch-jj0ts).
+                      # workspace_move에 바로 묶지 않는다: 세 번 실패해 정산으로 간 회차의
+                      # wrapup·landed가 selected-worktree 규칙으로 그 값을 읽는다.
                       do:
                         seq:
-                          - {seq: [workspace-restore], bind: workspace_move}
+                          - {seq: [workspace-restore], bind: workspace_restore}
                           - workspace-restore-check
                   - return: ok
                     value:

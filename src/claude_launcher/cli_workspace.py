@@ -214,15 +214,23 @@ def _cmd_location(_args: argparse.Namespace) -> int:
         return 2
 
 
-def _cmd_verify_location(_args: argparse.Namespace) -> int:
+def _data_env_name(name: str) -> str:
+    """The variable a cflow2 verify gets a top-level run data key in
+    (``cflow2.runtime._data_env_name``)."""
+    return "CFLOW_DATA_" + re.sub(r"[^A-Za-z0-9]", "_", str(name)).upper()
+
+
+def _cmd_verify_location(args: argparse.Namespace) -> int:
     from .daemon import work_location
     try:
         actual = _location(os.environ.get("CLAUNCH_SESSION", ""), os.path.abspath(os.getcwd()))
-        # A run that never bound workspace_move (taken over through the
-        # end-decision new-task) exports it empty or not at all: that is
-        # no move data, the same as `{}` (claunch-ktkja). Anything else that
-        # fails to parse stays an error.
-        raw = os.environ.get("CFLOW_DATA_WORKSPACE_MOVE", "")
+        # A run that never bound the key (taken over through the end-decision
+        # new-task) exports it empty or not at all: that is no move data, the
+        # same as `{}` (claunch-ktkja). Anything else that fails to parse stays
+        # an error. The key is workspace_move unless the step names another:
+        # improv-worker-v2 checks each restore attempt in workspace_restore so a
+        # failed attempt never reaches workspace_move (claunch-jj0ts).
+        raw = os.environ.get(_data_env_name(getattr(args, "data", None) or "workspace_move"), "")
         reported = json.loads(raw) if raw.strip() else {}
         if not isinstance(reported, dict):
             raise work_location.WorkLocationError("run data workspace_move is not an object")
@@ -376,6 +384,9 @@ def register(sub) -> None:
     p_location = wsub.add_parser("location", help="show this session's saved work location")
     p_location.set_defaults(func=_cmd_location)
     p_verify_location = wsub.add_parser("verify-location", help="verify run data against the saved work location")
+    p_verify_location.add_argument(
+        "--data", default="workspace_move", metavar="KEY",
+        help="the run data key holding the reported location (default: workspace_move)")
     p_verify_location.set_defaults(func=_cmd_verify_location)
     p_refresh_location = wsub.add_parser("refresh-location", help="record this round's selected branch")
     p_refresh_location.set_defaults(func=_cmd_refresh_location)

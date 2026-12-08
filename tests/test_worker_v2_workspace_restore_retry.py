@@ -163,12 +163,8 @@ def test_the_check_has_a_done_when():
     assert check.get("done_when"), "done_when is missing for the check"
 
 
-def test_the_check_reads_the_location_this_attempt_restored(kw):
-    """검증 명령은 방금 복원한 값을 런 데이터 workspace_move로 읽는다 (claunch-jj0ts).
-
-    new-task로 이어받은 런은 workspace_move가 일곱 키 모두 null로 시작한다. 그 세션에
-    저장된 작업 위치가 있으면 복원은 그 위치를 보고하는데, 검증이 호출 뒤의 bind를
-    기다리면 null과 저장 위치를 비교해 세 번 모두 실패한다."""
+def _start_with_check(kw):
+    """_start와 같되 검증 노드의 verify를 남긴다 — 검증이 받는 env를 잰다."""
     doc = _doc()
     doc.pop("spec", None)
     doc["nodes"]["after-restore"] = {"title": "after", "prompt": "MOVE=${data.workspace_move}",
@@ -176,15 +172,28 @@ def test_the_check_reads_the_location_this_attempt_restored(kw):
     doc["body"] = [{"call": "workspace-restore-attempts", "bind": "workspace_move"},
                    "after-restore"]
     chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False), resolve_include=None)
-    st = runtime.start(inputs.apply(chart, {}), caps={}, **kw)
+    return runtime.start(inputs.apply(chart, {}), caps={}, **kw)
+
+
+VERIFY = ["claunch", "workspace", "verify-location", "--data", "workspace_restore"]
+
+
+def test_the_check_reads_the_location_this_attempt_restored(kw):
+    """검증 명령은 방금 복원한 값을 런 데이터 workspace_restore로 읽는다 (claunch-jj0ts).
+
+    new-task로 이어받은 런은 workspace_move가 일곱 키 모두 null로 시작한다. 그 세션에
+    저장된 작업 위치가 있으면 복원은 그 위치를 보고하는데, 검증이 호출 뒤의 bind를
+    기다리면 null과 저장 위치를 비교해 세 번 모두 실패한다. 검증하는 동안
+    workspace_move는 아직 바뀌지 않는다 — 통과한 값만 호출부가 옮긴다."""
+    st = _start_with_check(kw)
     seen = []
     first = {**LOCATION, "worktree": "/wt/first"}
 
     def runner(command, cwd, env, timeout):
-        move = json.loads(env["CFLOW_DATA_WORKSPACE_MOVE"])
-        seen.append((list(command), move))
+        attempt = json.loads(env["CFLOW_DATA_WORKSPACE_RESTORE"])
+        seen.append((list(command), attempt, json.loads(env["CFLOW_DATA_WORKSPACE_MOVE"])))
         # 첫 시도의 검증은 불일치(exit 1)로 실패하고, 둘째 시도는 통과한다.
-        return (1 if move == first else 0), "", False
+        return (1 if attempt == first else 0), "", False
 
     # 둘째 시도가 앞 시도의 bind 값이 아니라 자기 복원값을 읽는지도 본다.
     for reported in (first, LAST):
@@ -197,6 +206,36 @@ def test_the_check_reads_the_location_this_attempt_restored(kw):
             # 검증이 실패하면 단계는 남는다 — 프롬프트대로 fail로 보고해 쌍을 다시 돈다.
             assert _labels(st) == ["workspace-restore-check"], _labels(st)
             st = runtime.report(check, "fail", {"reason": "verify-location exit 1"}, **kw)
-    command = ["claunch", "workspace", "verify-location"]
-    assert seen == [(command, first), (command, LAST)], seen
+    assert seen == [(VERIFY, first, LOCATION), (VERIFY, LAST, LOCATION)], seen
     assert _labels(st) == ["after-restore"] and _moved(st) == LAST
+
+
+def test_a_restore_that_never_passes_leaves_workspace_move_as_it_was(kw):
+    """세 번 모두 검증에 실패한 시도값은 workspace_move에 들어가지 않는다 (claunch-jj0ts 리뷰).
+
+    시도값은 workspace_restore에만 묶인다. 질문이 열려 있는 동안(최대 3600초)
+    workspace_move는 시작 값 그대로이고, to-settle 뒤에는 호출부의 bind가 프로시저의
+    fail 결과를 쓴다 — 어느 쪽에서도 검증에 실패한 위치가 작업 위치로 읽히지 않는다."""
+    from claude_launcher.cflow2.store import RunStore
+    st = _start_with_check(kw)
+    bad = {**LOCATION, "worktree": "/wt/unverified"}
+
+    def data():
+        return json.loads(RunStore(kw["cwd"], kw["scope"]).state_path.read_text(encoding="utf-8"))["data"]
+
+    def runner(command, cwd, env, timeout):
+        return 1, "error: run data does not match the saved work location", False
+
+    for _ in range(3):
+        st = runtime.report(st["tasks"][0]["instance"], "ok", bad, **kw)
+        check = st["tasks"][0]["instance"]
+        runtime.report(check, "ok", {}, verify_runner=runner, **kw)
+        assert _labels(runtime.status(**kw)) == ["workspace-restore-check"]
+        st = runtime.report(check, "fail", {"reason": "verify-location exit 1"}, **kw)
+    assert _labels(st) == ["ask-frame"], _labels(st)
+    assert data()["workspace_move"] == LOCATION
+    assert data()["workspace_restore"] == bad
+    runtime.report(st["tasks"][0]["instance"], "ok", {"brief": BRIEF}, **kw)
+    runtime.approve(None, decision="to-settle", reason="접는다", **kw)
+    assert runtime.status(**kw)["status"] == "failed"
+    assert (data()["workspace_move"] or {}).get("worktree") != bad["worktree"]
