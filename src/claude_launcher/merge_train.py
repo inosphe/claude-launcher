@@ -515,7 +515,13 @@ class Store:
 
     def _set(self, db, row, state, *, now, note="", **fields):
         cols = {"state": state, "note": note, "updated": now, **fields}
-        if state != "green":
+        if state not in ("green", "measuring"):
+            # The advance check's ``valid_base`` is a standing the row holds
+            # until something disproves it. Going into a train does not: a row
+            # measured again is still green on the base it was carried to, and
+            # ``_cancel`` reads this value to put it back there instead of into
+            # the queue (s469's ruling, 2026-12-08). Leaving green for good --
+            # queued, stale, invalid, red, conflict -- does drop it.
             cols.setdefault("valid_base", "")
         db.execute(f"UPDATE candidates SET {','.join(k + '=?' for k in cols)} "
                    "WHERE repo=? AND issue=?", (*cols.values(), row["repo"], row["issue"]))
@@ -630,37 +636,95 @@ class Store:
                    (now, detail, tid))
         for cand in db.execute("SELECT * FROM candidates WHERE train=? AND state='measuring'",
                                (tid,)).fetchall():
+            # A green the advance check already carried stands on the new base:
+            # undoing this train is not evidence against it, so it goes back to
+            # ``green`` (with the ``valid_base`` it holds) rather than to the
+            # queue (s469's ruling, 2026-12-08). Every other measuring row is
+            # undone as before.
+            if cand["valid_base"]:
+                self._set(db, cand, "green", now=now, train=None,
+                          note=f"train {tid} {detail}; kept: valid on "
+                               f"{cand['valid_base'][:12]}")
+                continue
             self._set(db, cand, state, now=now, train=None, note=f"train {tid} {detail}")
 
     # -- trains --
 
-    def next_members(self, repo: str, base: str, length: int = DEFAULT_LENGTH
-                     ) -> List[Dict[str, Any]]:
+    def next_members(self, repo: str, base: str,
+                     length: int = DEFAULT_LENGTH) -> List[Dict[str, Any]]:
         """The next train of ``repo``: the first ``length`` tips in queue order
-        whose candidates are waiting or green, or [] when none of them is
-        waiting.
+        that still have to be measured on ``base``, or [] when there are none.
 
         One member per tip: the candidates sharing a tip are listed in its
         ``issues`` (in queue order) and measured once. Red and conflict
-        candidates are out of the train until their tip changes. A green
-        candidate in front of a waiting one is measured again as part of the
-        prefix (the train starts from ``base``) unless it is valid on it."""
+        candidates are out of the train until their tip changes.
+
+        **A green measured on ``base`` itself holds no slot** -- there is
+        nothing left for the train to measure, so choosing ``length`` rows before
+        asking left the queue's first waiting candidate unmeasured (claunch-vbict:
+        ``1 green claunch-3gcvz`` in front of ``2 queued claunch-tbsay.2``, and
+        ``next_members`` answered []). It still belongs to the train: the tool
+        stacks the members in order, and a row left out of the chain would be
+        measured with a prefix the leader does not merge.
+
+        **A green measured on an older base is measured again here.** The
+        advance check carries such a green with ``valid_base`` set, and that
+        value means only that the move reached no code path the train read
+        (``_advance_from``) -- it does not make the two bases' trees equal, so a
+        prefix built on the old base is not the tree the leader merges. Measured
+        2026-12-08: an old-base prefix ``6641d4741f`` against the leader's
+        ``13cce27e73`` (claunch-vbict, claunch-5yike). ``merge_ready``'s
+        ``_train_covers`` accepts a ref only when its first parent has the
+        target's tree, so such a ref can never stand for a row landing on the
+        new base; re-measuring is what makes the prefix tree the leader's tree
+        by construction.
+
+        ``valid_base`` is therefore read as a reason *to* measure, never as a
+        reason to skip. A condition on it that lets a row pass unmeasured brings
+        the defect back in the other direction.
+
+        A green on ``base`` is carried in the chain *and measured again* when
+        something behind it has to run: the tool starts from ``base``, so the
+        prefix the leader merges for the rows behind it is built by merging this
+        row again. It spends no slot of ``length`` because the row needs no
+        measurement of its own -- but it is written as ``measuring`` like every
+        other member, which is what keeps ``advance_jobs``' ``green`` kind off
+        it while the train runs (s469's ruling, 2026-12-08: moving a carried row
+        out of ``measuring`` hands its advance question to a second job that
+        measures the same tree twice and leaves the row without ``valid_base``).
+
+        A tip whose candidates are all green on ``base`` yields no train."""
         with self.connect() as db:
             rows = db.execute("SELECT * FROM candidates WHERE repo=? AND state IN "
                               "('queued','stale','invalid','green') ORDER BY pos",
                               (repo,)).fetchall()
         by_tip: Dict[str, Dict[str, Any]] = {}
+        slots = 0
         for r in rows:
             r = dict(r)
-            member = by_tip.get(r["tip"])
-            if member is None:
-                if len(by_tip) >= max(1, int(length)):
+            if r["tip"] in by_tip:
+                # the other rows of a tip already picked are measured with it
+                by_tip[r["tip"]]["issues"].append(r["issue"])
+                by_tip[r["tip"]]["rows"].append(r)
+                continue
+            if r["state"] == "green" and r["base"] == base:
+                # measured on this base: a link in the chain, but not a slot --
+                # there is nothing left to measure for it. A carried green (its
+                # base is an older one) falls through and takes a slot.
+                if slots >= max(1, int(length)):
                     continue
-                member = by_tip[r["tip"]] = dict(r, issues=[], rows=[])
-            member["issues"].append(r["issue"])
-            member["rows"].append(r)
+                by_tip[r["tip"]] = dict(r, issues=[r["issue"]], rows=[r])
+                continue
+            if slots >= max(1, int(length)):
+                continue
+            by_tip[r["tip"]] = dict(r, issues=[r["issue"]], rows=[r])
+            slots += 1
         members = list(by_tip.values())
-        if not any(c["state"] in WAITING or base not in (c["base"], c["valid_base"])
+        # Something has to be measured, and what counts is the base the row was
+        # really measured on: a carried green (``valid_base`` set, ``base`` an
+        # older one) is green and still has to be measured here. ``valid_base``
+        # never answers this question.
+        if not any(c["state"] in WAITING or c["base"] != base
                    for m in members for c in m["rows"]):
             return []
         for m in members:
@@ -672,13 +736,16 @@ class Store:
         now = now or time.time()
         tid = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now)) + "-" + secrets.token_hex(3)
         first = members[0]
+        # One base, one tree: the tool merges onto the same base the candidates
+        # were judged against, and the receipt names no other (claunch-vbict).
         body = [{"issue": m["issue"], "tip": m["tip"], "branch": m.get("branch") or "",
                  "issues": list(m.get("issues") or [m["issue"]])} for m in members]
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("INSERT INTO trains (id,repo,checkout,target,base,members,status,created) "
-                       "VALUES (?,?,?,?,?,?,'running',?)",
-                       (tid, repo, first["checkout"], first["target"], base, json.dumps(body), now))
+            db.execute("INSERT INTO trains (id,repo,checkout,target,base,members,status,created)"
+                       " VALUES (?,?,?,?,?,?,'running',?)",
+                       (tid, repo, first["checkout"], first["target"], base, json.dumps(body),
+                        now))
             for n, m in enumerate(body, 1):
                 for issue in m["issues"]:
                     cand = db.execute("SELECT * FROM candidates WHERE repo=? AND issue=?",
@@ -899,9 +966,15 @@ class Store:
               current_base: Optional[Callable[[str, str], Optional[str]]] = None
               ) -> List[Dict[str, Any]]:
         """The green prefix of each repository's queue on the target's current tip:
-        the candidates in queue order up to the first one that is not green on
-        that base. ``current_base(checkout, target)`` reads the tip (git by
-        default)."""
+        the candidates in queue order up to the first one that is not green,
+        each carrying the base it is green on.
+
+        Rows keep their queue order -- the prefix is what the leader merges row
+        by row. A green carried to the current tip (``valid_base``) is listed
+        with the base it was really measured on, so the leader's comparison of
+        ``p == 1`` against the train's ``base`` stops on it until it has been
+        measured on the tip -- which is what ``next_members`` schedules
+        (claunch-vbict, claunch-5yike)."""
         current_base = current_base or rev
         out = []
         status = self.status(repo)
@@ -910,10 +983,22 @@ class Store:
             by_repo.setdefault(c["repo"], []).append(c)
         for common, cands in by_repo.items():
             base = current_base(cands[0]["checkout"], cands[0]["target"])
+            if not base:
+                continue
+            prefix = []
             for c in cands:
-                if c["state"] != "green" or not base or base not in (c["base"],
-                                                                     c["valid_base"]):
+                # A row in the train now is not green, so the prefix stops
+                # above it -- the same stop a queued row makes, and the reason
+                # this needs no case of its own: the leader merges the prefix
+                # from row 1 and only from row 1 (improv-leader-v2's contiguity
+                # rule, claunch-ary2g.1.3.1), so a green below a measuring row
+                # must not be listed as row 1. The greens above it are still
+                # listed and are the prefix the leader can merge now
+                # (s469's ruling, 2026-12-08).
+                if c["state"] != "green" or base not in (c["base"], c["valid_base"]):
                     break
+                prefix.append(c)
+            for c in prefix:
                 out.append({"repo": common, "issue": c["issue"], "tip": c["tip"],
                             "train_ref": c["ref"], "tree": c["tree"], "base": c["base"]})
         return out
@@ -1008,8 +1093,11 @@ def run_train(store: Store, tid: str, scratch: str, *,
         raise ValueError(f"unknown train {tid}")
     Path(scratch).mkdir(parents=True, exist_ok=True)
     started = time.time()
+    # The tool merges onto ``base``: the same base the candidates were judged
+    # against, and the one the receipt names with each verdict (claunch-vbict).
     receipt: Dict[str, Any] = {"train": tid, "repo": train["repo"], "checkout": train["checkout"],
-                               "base": train["base"], "members": train["members"],
+                               "base": train["base"],
+                               "members": train["members"],
                                "started": started,
                                # claunch-pe24z criterion 3: the receipt says how
                                # many trains measured at once, so a later red can
