@@ -15,6 +15,7 @@ import pytest
 from claude_launcher import cli, worker_config as wc, worker_settings as wset
 from claude_launcher import worker_policy as wp
 from claude_launcher import worker_transport as wt
+from claude_launcher import worker_process as wproc
 from claude_launcher.daemon import relay_uplink
 
 
@@ -165,6 +166,9 @@ class FakeUplink:
         self.stopped = True
         self._stop.set()
 
+    async def peer_http(self, peer, request, *, timeout=30.0):
+        return b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+
 
 def _hub(monkeypatch):
     FakeUplink.made = []
@@ -189,6 +193,43 @@ def test_a_changed_verify_tls_closes_the_old_uplink_and_makes_a_new_one(monkeypa
         assert len(hub._uplinks) == 1 and len(hub._tasks) == 1
         assert [u.verify_tls for u in FakeUplink.made] == [True, False]
         await hub.close()
+    asyncio.run(scenario())
+
+
+def test_a_settings_change_reaches_the_next_call_and_keeps_the_connection(tmp_path, monkeypatch):
+    """config.json change -> reload -> the next call uses the new verify_tls.
+    The connection object (and what it holds) is kept, and the old uplink is stopped."""
+    FakeUplink.made = []
+    monkeypatch.setattr(relay_uplink, "RelayUplink", FakeUplink)
+
+    async def local(self):
+        return 1
+
+    monkeypatch.setattr(wt.RelayHub, "_local", local)
+    file = tmp_path / "config.json"
+    relay = {"url": "wss://r/", "token": "t", "backend": "b"}
+    wc.save(wc.normalize({"daemons": {"rel": {"relay": dict(relay)}}}), file)
+    reading = wp.Reading(cpu_pct=10, mem_available_mb=16000, idle_seconds=900, cpus=8)
+    proc = wproc.WorkerProcess("w1", config_file=file, status_file=tmp_path / "status.json",
+                               measure=lambda: reading)
+    proc.reload(force=True)
+
+    async def scenario():
+        conn = proc.conns["rel"]
+        conn.status = "connected"
+        await conn.transport.call("/pool/ping", {})
+        assert [u.verify_tls for u in FakeUplink.made] == [True]
+
+        wc.save(wc.normalize({"daemons": {"rel": {"relay": dict(relay, verify_tls=False)}}}), file)
+        assert proc.reload(force=True) is True
+        await asyncio.sleep(0)  # let the closing of the old transport run
+
+        assert proc.conns["rel"] is conn and conn.status == "connected"
+        assert wc.effective_verify_tls(conn.entry) is False
+        await conn.transport.call("/pool/ping", {})
+        assert [u.verify_tls for u in FakeUplink.made] == [True, False]
+        assert FakeUplink.made[0].stopped and not FakeUplink.made[1].stopped
+        await conn.transport._hub.close()
     asyncio.run(scenario())
 
 

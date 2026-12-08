@@ -97,6 +97,15 @@ def affordable_kinds(budget: wp.Budget, used: int) -> List[str]:
     return [k for k in wl.KINDS if lease_width(k, budget) <= free]
 
 
+def _transport_key(entry: dict) -> tuple:
+    """The settings that decide which transport a daemon entry needs. A change
+    to any other field (remote_edit, name, token of a LAN daemon) keeps the
+    connection and its transport."""
+    relay = entry.get("relay") if isinstance(entry.get("relay"), dict) else {}
+    return (wc.effective_verify_tls(entry), entry.get("url"),
+            relay.get("url"), relay.get("token"), relay.get("backend"))
+
+
 class Connection:
     """One daemon of the settings file and what the process knows of it."""
 
@@ -104,6 +113,7 @@ class Connection:
         self.key = key
         self.entry = entry
         self.transport = transport
+        self.transport_key: tuple = ()
         self.status = entry.get("status") or "new"
         self.error = ""
         self.interval = DEFAULT_INTERVAL
@@ -217,6 +227,8 @@ class WorkerProcess:
         for key, entry in wanted.items():
             conn = self.conns.get(key)
             if conn is not None:
+                if _transport_key(entry) != conn.transport_key:
+                    self._rebuild_transport(conn, entry)
                 conn.entry = entry
                 continue
             if not (entry.get("url") or entry.get("relay")):
@@ -227,10 +239,27 @@ class WorkerProcess:
                 log.warning("daemon %s: %s", key, exc)
                 continue
             conn = Connection(key, entry, transport)
+            conn.transport_key = _transport_key(entry)
             self.conns[key] = conn
             self._turn.append(key)
             if self._loop_running():
                 conn.task = asyncio.ensure_future(self._connection(conn))
+
+    def _rebuild_transport(self, conn: "Connection", entry: dict) -> None:
+        """Swap the connection's transport for one built from ``entry``. The
+        connection itself stays: its registration, status and running leases
+        are kept. The old LAN session is closed; an old relay uplink is
+        replaced by the next call (RelayHub.uplink stops the stale one)."""
+        try:
+            transport = self._transport_for(conn.key, entry)
+        except ValueError as exc:
+            log.warning("daemon %s: %s", conn.key, exc)
+            return
+        old, conn.transport = conn.transport, transport
+        conn.transport_key = _transport_key(entry)
+        close = getattr(old, "close", None)
+        if close is not None and self._loop_running():
+            asyncio.ensure_future(close())
 
     @staticmethod
     def _loop_running() -> bool:
