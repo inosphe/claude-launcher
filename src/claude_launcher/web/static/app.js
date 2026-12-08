@@ -110,14 +110,18 @@ function relogin() {
 const API_TIMEOUT_MS = 30000;
 // Session creation and termination can wait for board operations (whose own
 // deadline is 60 s) and onboarding. Aborting their response at the poll-read
-// deadline loses the result even when the daemon completes the action.
+// deadline loses the result even when the daemon completes the action. A
+// Fleet launch (POST /api/fleet/launch) creates several sessions in one
+// request and is held to the same deadline (claunch-c4xrk: 30.9 s, 200, the
+// page showed "signal is aborted without reason").
 const API_ACTION_TIMEOUT_MS = 180000;
 
 function apiFetch(path, opts) {
   const o = opts || {};
   const method = String(o.method || "GET").toUpperCase();
   const sessionAction = method === "POST" &&
-    /^\/api\/sessions(?:\/[^/?]+\/(?:children|kill))?(?:\?.*)?$/.test(path);
+    (/^\/api\/sessions(?:\/[^/?]+\/(?:children|kill))?(?:\?.*)?$/.test(path) ||
+     /^\/api\/fleet\/launch(?:\?.*)?$/.test(path));
   const defaultLimit = sessionAction ? API_ACTION_TIMEOUT_MS : API_TIMEOUT_MS;
   // `timeout: 0` turns the deadline off; a value that is not a number keeps
   // the default rather than silently meaning "no limit".
