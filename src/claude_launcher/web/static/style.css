@@ -11017,6 +11017,20 @@ tr.cd-row:has(.cd-add) .cd-num, tr.cd-row:has(.cd-del) .cd-num { color: #8b949e;
 .spec-auto { display: inline-flex; gap: 4px; align-items: center; font-size: 12px; }
 .spec-preview h3 { margin: 14px 0 6px; }
 .spec-preview .spec-table td:first-child { white-space: pre; }
+/* Preview column widths (claunch-nau1i): a column of short values and every
+   header stay on one line, a key is cut with an ellipsis (whole in its
+   tooltip), the title-like column takes what is left, and a list wraps only
+   between its items. A long table scrolls inside the modal, header kept. */
+.spec-scroll { overflow: auto; max-height: 60vh; border: 1px solid #30363d; }
+.spec-scroll > .spec-table { width: max-content; min-width: 100%; }
+.spec-scroll > .spec-table tr:first-child th { position: sticky; top: 0; z-index: 1; background: var(--fl-background, #0d1117); }
+.spec-table th { white-space: nowrap; overflow-wrap: normal; word-break: keep-all; }
+.spec-table .spec-c-short, .spec-table .spec-c-tree { white-space: nowrap; overflow-wrap: normal; }
+.spec-table .spec-c-tree { white-space: pre; }
+.spec-table td.spec-c-key { white-space: nowrap; overflow-wrap: normal; max-width: 16em; overflow: hidden; text-overflow: ellipsis; }
+.spec-table .spec-c-wide { width: 100%; min-width: 18em; max-width: 48em; overflow-wrap: anywhere; }
+.spec-table .spec-c-list { min-width: 8em; max-width: 22em; overflow-wrap: normal; word-break: keep-all; }
+.spec-table tr.spec-diff td { background: rgba(248, 81, 73, .12); }
 /* Glossary: scoped design tokens keep controls consistent with the dark shell. */
 #glossary-view, #knowledge-view, #retrospection-view {
   --gl-border: #303843; --gl-muted: #a4afbd; --gl-panel: #1b2028;
