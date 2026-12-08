@@ -20,6 +20,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -78,8 +79,62 @@ def _pi_home() -> Path:
     return harness_registry.get("pi").profile_home(prof.config_dir)
 
 
-async def _create(client, name, cwd, **extra):
-    return await client.post("/api/sessions", headers=BEARER, json={
+def _short_cwd(tmp_path) -> Path:
+    """A cwd whose *path* is short enough for pi's per-cwd session directory.
+
+    ``pi_session_file`` names a directory after the whole cwd, with ``\\``,
+    ``/`` and ``:`` folded to ``-`` (``--C--t--...--``). Under a long
+    ``--basetemp`` that encoded copy, on top of ``<profile home>/sessions/``
+    and the 36-character conversation id, goes past Windows' 260-character
+    limit and every create dies with ``FileNotFoundError [WinError 206]``
+    (measured 2026-12-08 at a 77-character basetemp, claunch-9rjap.1). The
+    drive root is the shortest path that exists on the host, so the encoded
+    copy costs five characters; ``tests/test_ctxsize.py`` pins the same cwd
+    for the same reason. Nothing is written into it -- a session's
+    conversation file lives under the profile home, which stays ``tmp_path``.
+    """
+    return Path(tmp_path.drive + os.sep)
+
+
+def _pi_binary() -> str:
+    """The pi executable, resolved the way ``subprocess`` will need it.
+
+    ``shutil.which("pi")`` answers ``pi.CMD`` on Windows: ``subprocess.run``
+    with a bare ``"pi"`` does not consult PATHEXT the same way and dies with
+    ``FileNotFoundError [WinError 2]`` (measured 2026-12-08, claunch-9rjap.1).
+    """
+    found = shutil.which("pi")
+    assert found is not None, "pi is not installed: nothing to compare the copy against"
+    return found
+
+
+def _pi_flags(pi: str) -> list:
+    """``pi``'s command line with only the flags this installed build knows.
+
+    The comparison below is against a real binary, so the flags have to be
+    asked of that binary rather than assumed. ``--no-mcp`` was dropped by pi
+    0.73.1 and passing it makes every run exit 1 with ``Unknown option:
+    --no-mcp`` -- which, once the file resolution above was fixed, was the
+    next thing this test had to learn (measured 2026-12-08, claunch-9rjap.1).
+    Reading ``--help`` keeps this test honest across pi releases: a flag the
+    build does not list is left out, and the stub-model comparison still runs
+    with everything else pinned.
+    """
+    result = subprocess.run([pi, "--help"], capture_output=True, text=True,
+                            timeout=120)
+    # pi writes its help to stderr (measured against 0.73.1), so both streams
+    # are searched rather than assuming a stream this build does not use.
+    help_text = (result.stdout or "") + (result.stderr or "")
+    wanted = ["--no-extensions", "--no-skills", "--no-context-files", "--no-mcp"]
+    flags = [flag for flag in wanted if flag in help_text]
+    dropped = [flag for flag in wanted if flag not in help_text]
+    if dropped:
+        print(f"pi {pi} does not offer {', '.join(dropped)}; running without them")
+    return [pi, "-p", *flags, "--provider", "stub", "--model", "stub-1",
+            "--thinking", "off"]
+
+
+async def _create(client, name, cwd, **extra):    return await client.post("/api/sessions", headers=BEARER, json={
         "name": name, "profile": "pi", "cwd": str(cwd), "task": "go",
         "beads": False, **extra,
     })
@@ -98,12 +153,14 @@ def _write_source(path: Path) -> bytes:
 
 
 def test_a_source_conversation_is_copied_to_the_pinned_path_and_left_untouched(home, tmp_path):
+    cwd = _short_cwd(tmp_path)
+
     async def body(client, mgr):
-        assert (await _create(client, "src", tmp_path)).status == 201
-        src = _source_path(mgr, "src", tmp_path)
+        assert (await _create(client, "src", cwd)).status == 201
+        src = _source_path(mgr, "src", cwd)
         original = _write_source(src)
 
-        resp = await _create(client, "next", tmp_path, continue_from="src")
+        resp = await _create(client, "next", cwd, continue_from="src")
         doc = await resp.json()
         assert resp.status == 201, doc
         cont = doc["continue_from"]
@@ -111,11 +168,11 @@ def test_a_source_conversation_is_copied_to_the_pinned_path_and_left_untouched(h
 
         new_id = mgr.get("next").sdef.conversation_id
         assert new_id == cont["conversation_id"]
-        dst = Path(harness_mod.pi_session_file(str(_pi_home()), str(tmp_path), new_id))
+        dst = Path(harness_mod.pi_session_file(str(_pi_home()), str(cwd), new_id))
         lines = dst.read_bytes().split(b"\n")
         header = json.loads(lines[0])
         assert header["id"] == new_id and header["parentSession"] == str(src)
-        assert header["cwd"] == str(tmp_path)
+        assert header["cwd"] == str(cwd)
         assert b"\n".join(lines[1:]) == original.split(b"\n", 1)[1]
         assert src.read_bytes() == original
         assert not list(dst.parent.glob("*.tmp"))
@@ -124,44 +181,50 @@ def test_a_source_conversation_is_copied_to_the_pinned_path_and_left_untouched(h
 
 
 def test_a_restart_opens_the_copy_not_the_source(home, tmp_path):
+    cwd = _short_cwd(tmp_path)
+
     async def body(client, mgr):
-        assert (await _create(client, "src", tmp_path)).status == 201
-        src = _source_path(mgr, "src", tmp_path)
+        assert (await _create(client, "src", cwd)).status == 201
+        src = _source_path(mgr, "src", cwd)
         _write_source(src)
-        assert (await _create(client, "next", tmp_path, continue_from="src")).status == 201
+        assert (await _create(client, "next", cwd, continue_from="src")).status == 201
 
         sdef = mgr.get("next").sdef
         restored = harness_mod.normalize(type(sdef).from_dict(sdef.to_dict()), restoring=True)
         argv, env, _ = harness_mod.build_command(restored, restoring=True)
         opened = argv[argv.index("--session") + 1]
         assert opened == harness_mod.pi_session_file(
-            env["PI_CODING_AGENT_DIR"], str(tmp_path), sdef.conversation_id)
+            env["PI_CODING_AGENT_DIR"], str(cwd), sdef.conversation_id)
         assert opened != str(src) and Path(opened).is_file()
 
     _run(body)
 
 
 def test_an_unknown_source_session_opens_a_fresh_conversation_and_says_why(home, tmp_path):
+    cwd = _short_cwd(tmp_path)
+
     async def body(client, mgr):
-        resp = await _create(client, "next", tmp_path, continue_from="nobody")
+        resp = await _create(client, "next", cwd, continue_from="nobody")
         doc = await resp.json()
         assert resp.status == 201, doc
         assert doc["continue_from"]["status"] == "fresh"
         assert "no session" in doc["continue_from"]["reason"]
         conv = mgr.get("next").sdef.conversation_id
-        assert not Path(harness_mod.pi_session_file(str(_pi_home()), str(tmp_path), conv)).exists()
+        assert not Path(harness_mod.pi_session_file(str(_pi_home()), str(cwd), conv)).exists()
 
     _run(body)
 
 
 def test_a_deleted_conversation_file_opens_a_fresh_conversation_and_says_why(home, tmp_path):
+    cwd = _short_cwd(tmp_path)
+
     async def body(client, mgr):
-        assert (await _create(client, "src", tmp_path)).status == 201
-        src = _source_path(mgr, "src", tmp_path)
+        assert (await _create(client, "src", cwd)).status == 201
+        src = _source_path(mgr, "src", cwd)
         _write_source(src)
         src.unlink()
 
-        doc = await (await _create(client, "next", tmp_path, continue_from="src")).json()
+        doc = await (await _create(client, "next", cwd, continue_from="src")).json()
         assert doc["continue_from"]["status"] == "fresh"
         assert "missing" in doc["continue_from"]["reason"]
         assert "conversation_id" not in doc["continue_from"]
@@ -170,16 +233,18 @@ def test_a_deleted_conversation_file_opens_a_fresh_conversation_and_says_why(hom
 
 
 def test_a_failed_write_opens_a_fresh_conversation_and_leaves_no_file(home, tmp_path, monkeypatch):
+    cwd = _short_cwd(tmp_path)
+
     async def body(client, mgr):
-        assert (await _create(client, "src", tmp_path)).status == 201
-        src = _source_path(mgr, "src", tmp_path)
+        assert (await _create(client, "src", cwd)).status == 201
+        src = _source_path(mgr, "src", cwd)
         _write_source(src)
 
         def broken(*_a, **_k):
             raise OSError("disk full")
 
         monkeypatch.setattr(pi_continue.os, "replace", broken)
-        doc = await (await _create(client, "next", tmp_path, continue_from="src")).json()
+        doc = await (await _create(client, "next", cwd, continue_from="src")).json()
         assert doc["continue_from"]["status"] == "fresh"
         assert "disk full" in doc["continue_from"]["reason"]
         assert sorted(p.name for p in src.parent.iterdir()) == [src.name]
@@ -188,13 +253,15 @@ def test_a_failed_write_opens_a_fresh_conversation_and_leaves_no_file(home, tmp_
 
 
 def test_a_create_that_fails_after_the_copy_removes_the_copy(home, tmp_path):
-    async def body(client, mgr):
-        assert (await _create(client, "src", tmp_path)).status == 201
-        src = _source_path(mgr, "src", tmp_path)
-        original = _write_source(src)
-        assert (await _create(client, "dup", tmp_path)).status == 201
+    cwd = _short_cwd(tmp_path)
 
-        resp = await _create(client, "dup", tmp_path, continue_from="src")
+    async def body(client, mgr):
+        assert (await _create(client, "src", cwd)).status == 201
+        src = _source_path(mgr, "src", cwd)
+        original = _write_source(src)
+        assert (await _create(client, "dup", cwd)).status == 201
+
+        resp = await _create(client, "dup", cwd, continue_from="src")
         assert resp.status == 409, await resp.text()
         assert sorted(p.name for p in src.parent.iterdir()) == [src.name]
         assert src.read_bytes() == original
@@ -203,17 +270,19 @@ def test_a_create_that_fails_after_the_copy_removes_the_copy(home, tmp_path):
 
 
 def test_a_source_still_being_written_is_copied_up_to_its_last_complete_line(home, tmp_path):
+    cwd = _short_cwd(tmp_path)
+
     async def body(client, mgr):
-        assert (await _create(client, "src", tmp_path)).status == 201
-        src = _source_path(mgr, "src", tmp_path)
+        assert (await _create(client, "src", cwd)).status == 201
+        src = _source_path(mgr, "src", cwd)
         original = _write_source(src)
         half = b'{"type":"message","id":"m3","message":{"role":"assis'
         src.write_bytes(original + half)
 
-        doc = await (await _create(client, "next", tmp_path, continue_from="src")).json()
+        doc = await (await _create(client, "next", cwd, continue_from="src")).json()
         assert doc["continue_from"]["status"] == "forked", doc
         dst = Path(harness_mod.pi_session_file(
-            str(_pi_home()), str(tmp_path), doc["continue_from"]["conversation_id"]))
+            str(_pi_home()), str(cwd), doc["continue_from"]["conversation_id"]))
         copied = dst.read_bytes()
         assert copied.split(b"\n", 1)[1] == original.split(b"\n", 1)[1]
         assert copied.endswith(b"\n") and half not in copied
@@ -223,13 +292,15 @@ def test_a_source_still_being_written_is_copied_up_to_its_last_complete_line(hom
 
 
 def test_a_source_with_no_complete_line_opens_a_fresh_conversation_and_says_why(home, tmp_path):
+    cwd = _short_cwd(tmp_path)
+
     async def body(client, mgr):
-        assert (await _create(client, "src", tmp_path)).status == 201
-        src = _source_path(mgr, "src", tmp_path)
+        assert (await _create(client, "src", cwd)).status == 201
+        src = _source_path(mgr, "src", cwd)
         src.parent.mkdir(parents=True, exist_ok=True)
         src.write_bytes(json.dumps(SOURCE_LINES[0]).encode())  # header, not yet newline-terminated
 
-        doc = await (await _create(client, "next", tmp_path, continue_from="src")).json()
+        doc = await (await _create(client, "next", cwd, continue_from="src")).json()
         assert doc["continue_from"]["status"] == "fresh", doc
         assert "no complete line" in doc["continue_from"]["reason"]
         assert sorted(p.name for p in src.parent.iterdir()) == [src.name]
@@ -238,9 +309,11 @@ def test_a_source_with_no_complete_line_opens_a_fresh_conversation_and_says_why(
 
 
 def test_a_profile_that_is_not_pi_is_refused(home, tmp_path):
+    cwd = _short_cwd(tmp_path)
+
     async def body(client, mgr):
         resp = await client.post("/api/sessions", headers=BEARER, json={
-            "name": "next", "profile": "cl", "cwd": str(tmp_path), "task": "go",
+            "name": "next", "profile": "cl", "cwd": str(cwd), "task": "go",
             "beads": False, "continue_from": "src",
         })
         assert resp.status == 400, await resp.text()
@@ -251,8 +324,10 @@ def test_a_profile_that_is_not_pi_is_refused(home, tmp_path):
 
 
 def test_a_create_without_the_key_answers_without_it(home, tmp_path):
+    cwd = _short_cwd(tmp_path)
+
     async def body(client, mgr):
-        resp = await _create(client, "plain", tmp_path)
+        resp = await _create(client, "plain", cwd)
         doc = await resp.json()
         assert resp.status == 201, doc
         assert "continue_from" not in doc
@@ -285,34 +360,47 @@ class _StubModel(BaseHTTPRequestHandler):
 
 @pytest.mark.skipif(shutil.which("pi") is None, reason="pi is not installed: nothing to compare the copy against")
 def test_the_copy_has_the_shape_of_pis_own_fork(tmp_path):
+    pi = _pi_binary()
     server = ThreadingHTTPServer(("127.0.0.1", 0), _StubModel)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    pi_home, work = tmp_path / "pi-home", tmp_path / "work"
-    pi_home.mkdir()
-    work.mkdir()
-    (pi_home / "models.json").write_text(json.dumps({"providers": {"stub": {
-        "baseUrl": f"http://127.0.0.1:{server.server_address[1]}/v1",
-        "api": "openai-completions", "apiKey": "x", "models": [{"id": "stub-1"}],
-    }}}))
-    env = {**os.environ, "PI_CODING_AGENT_DIR": str(pi_home)}
-    base = ["pi", "-p", "--no-extensions", "--no-skills", "--no-context-files", "--no-mcp",
-            "--provider", "stub", "--model", "stub-1", "--thinking", "off"]
-    source = pi_home / "sessions" / "src.jsonl"
+    # pi writes its session under ``<home>/sessions/<encoded cwd>/``, so the
+    # *lengths* of both directories, not just the basetemp, decide whether the
+    # file it makes is reachable: under a long ``--basetemp`` the encoded cwd
+    # pushed the forked file past Windows' 260-character limit and reading it
+    # died with ``FileNotFoundError`` even though the run itself succeeded
+    # (measured 2026-12-08, claunch-9rjap.1). Both directories therefore live
+    # under the drive root, the shortest path the host has; ``tmp_path`` still
+    # holds the copy this test writes and compares. Removed in ``finally`` so
+    # nothing outlives the test.
+    root = Path(tempfile.mkdtemp(dir=Path(tmp_path.drive + os.sep), prefix="clp-"))
+    pi_home, work = root / "pi-home", root / "work"
     try:
-        subprocess.run([*base, "--session", str(source), "first turn"], cwd=work, env=env,
-                       check=True, capture_output=True, timeout=120)
-        subprocess.run([*base, "--fork", str(source), "second turn"], cwd=work, env=env,
-                       check=True, capture_output=True, timeout=120)
+        pi_home.mkdir()
+        work.mkdir()
+        (pi_home / "models.json").write_text(json.dumps({"providers": {"stub": {
+            "baseUrl": f"http://127.0.0.1:{server.server_address[1]}/v1",
+            "api": "openai-completions", "apiKey": "x", "models": [{"id": "stub-1"}],
+        }}}))
+        env = {**os.environ, "PI_CODING_AGENT_DIR": str(pi_home)}
+        base = _pi_flags(pi)
+        source = pi_home / "sessions" / "src.jsonl"
+        try:
+            subprocess.run([*base, "--session", str(source), "first turn"], cwd=work, env=env,
+                           check=True, capture_output=True, timeout=120)
+            subprocess.run([*base, "--fork", str(source), "second turn"], cwd=work, env=env,
+                           check=True, capture_output=True, timeout=120)
+        finally:
+            server.shutdown()
+        forked = next(p for p in (pi_home / "sessions").glob("--*/*.jsonl"))
+
+        mine = tmp_path / "mine.jsonl"
+        pi_continue.write_copy(str(source), str(mine), new_id="new-id", cwd=str(work))
+
+        pi_lines = forked.read_text().splitlines()
+        my_lines = mine.read_text().splitlines()
+        source_lines = source.read_text().splitlines()
+        assert list(json.loads(my_lines[0])) == list(json.loads(pi_lines[0]))
+        assert my_lines[1:] == pi_lines[1:len(source_lines)] == source_lines[1:]
+        assert json.loads(pi_lines[0])["parentSession"] == str(source)
     finally:
-        server.shutdown()
-    forked = next(p for p in (pi_home / "sessions").glob("--*/*.jsonl"))
-
-    mine = tmp_path / "mine.jsonl"
-    pi_continue.write_copy(str(source), str(mine), new_id="new-id", cwd=str(work))
-
-    pi_lines = forked.read_text().splitlines()
-    my_lines = mine.read_text().splitlines()
-    source_lines = source.read_text().splitlines()
-    assert list(json.loads(my_lines[0])) == list(json.loads(pi_lines[0]))
-    assert my_lines[1:] == pi_lines[1:len(source_lines)] == source_lines[1:]
-    assert json.loads(pi_lines[0])["parentSession"] == str(source)
+        shutil.rmtree(root, ignore_errors=True)
