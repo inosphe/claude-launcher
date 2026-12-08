@@ -1051,6 +1051,33 @@ def test_ensure_commit_fetches_a_tip_only_the_remote_has(tmp_path, repo):
     assert not merge_train.ensure_commit(str(clone), "d" * 40, "")
 
 
+# claunch-9k0nf: a landing row may store an abbreviated tip. `rev` answers with
+# the full 40 characters, so the old `rev(repo, tip) == tip` test was false for
+# every short tip and six trains exited 2 on the row that reported this.
+#
+# The regression is a ternary lock in one test rather than three because the
+# three answers are what tells the fix apart from the two wrong ones: always
+# True passes the short-tip case alone, and the old comparison passes the other
+# two alone.
+
+def test_ensure_commit_resolves_an_abbreviated_tip(repo):
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty",
+        "-m", "a")
+    tip = git(repo, "rev-parse", "HEAD")
+    short = tip[:12]
+    # the abbreviation is a spec rev-parse expands, not the string it returns
+    assert merge_train.rev(str(repo), short) == tip != short
+    assert merge_train.ensure_commit(str(repo), short)
+    assert merge_train.ensure_commit(str(repo), tip)
+    # a spec the store does not have stays false, abbreviated or not: "d" * 12
+    # is all-d and "deadbeef" is a plausible-looking abbreviation, so neither
+    # can be resolved by shape alone
+    assert merge_train.rev(str(repo), "deadbeef") is None
+    assert not merge_train.ensure_commit(str(repo), "deadbeef")
+    assert not merge_train.ensure_commit(str(repo), "d" * 12)
+    assert not merge_train.ensure_commit(str(repo), "d" * 40)
+
+
 # --- the two bounds a train runs under (claunch-cg39l) --------------------
 
 def test_config_carries_the_bounds_and_keeps_the_defaults():
