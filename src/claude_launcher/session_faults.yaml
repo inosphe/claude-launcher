@@ -343,6 +343,53 @@ harnesses:
         Enter to (?:confirm|continue)[^\n]{0,40}Esc to cancel
       sample: |-
         Enter to confirm · Esc to cancel
+    # The tool-approval prompt (claunch-xzaza.1): the same kind of stop as
+    # the modal above, but a different footer. "Do you want to proceed?" on a
+    # Bash command and "Do you want to make this edit to notebook.ts?" on a
+    # file edit both end in "Esc to cancel · Tab to amend" (s36, s10, s12,
+    # s2 -- 2026-12-08), and the modal patterns above do not match it, so an
+    # approval prompt was not read at all until this entry.
+    #
+    # Both patterns require all THREE option rows of the prompt -- its first
+    # row, then the second, then the third -- and not one or two. That is what
+    # keeps the two phrases from matching prose: this catalogue's own comments
+    # and docs/session-faults.md quote the question, the footer and the rows
+    # themselves, so a session reading either file read its own screen as a
+    # fault (peer review, claunch-xzaza.1, three rounds).
+    #
+    # The unit that matters is the WINDOW, not the line. `daemon/session_fault.py`
+    # `_window` joins the scan's rows with single spaces and hands that one
+    # string to the pattern, so a prose paragraph that quotes two rows still
+    # sits inside ONE window and a line-at-a-time test cannot see it. Measured
+    # on the prose-only windows of both files: a two-row anchor matched 4
+    # (docs) + 8 (yaml) of them; this three-row anchor matches 0 and 0. Real
+    # screens -- the Bash prompt, the file-edit prompt, the cursor moved to the
+    # second row, a narrow terminal -- match both.
+    #
+    # The cost, which the tests and docs carry: a screen caught before its
+    # third option row is painted is not read, and a prompt whose option rows
+    # sit outside the 16-row scan window is not read either. A keystroke
+    # prompt stays up until it is answered, so the next scan reads it. What
+    # remains and cannot be removed: a window that reproduces a whole prompt
+    # screen -- this file's own `sample` block, or a fenced block in the doc
+    # -- reads as a prompt, because it is one.
+    - kind: awaiting_input
+      pattern: |-
+        1\.\s*Yes[\s\S]{0,120}?2\.[\s\S]{0,160}?3\.[\s\S]{0,300}?Esc to cancel
+      sample: |-
+        ❯ 1. Yes
+        2. Yes, and switch to auto mode
+        3. No
+
+        Esc to cancel · Tab to amend
+    - kind: awaiting_input
+      pattern: |-
+        Do you want to (?:proceed|make (?:this|these) edits?)[\s\S]{0,240}?1\.\s*Yes[\s\S]{0,120}?2\.[\s\S]{0,160}?3\.
+      sample: |-
+        Do you want to make this edit to notebook.ts?
+        ❯ 1. Yes
+        2. Yes, and switch to accept edits (shift+tab)
+        3. No
     - kind: auth
       pattern: |-
         API Error: 401[^\n]{0,160}

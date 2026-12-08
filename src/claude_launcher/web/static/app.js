@@ -12201,10 +12201,9 @@ function tpsSpan(secs) {
    (daemon/session.py `_compute_status`: the footer's "esc to interrupt"
    marker is absent while a prompt waits, and only the marker overrides the
    heuristic -- tests/test_session_status_marker.py pins the awaiting-input
-   case as idle). Overlay's `working` and `idle` therefore still share one
-   word for "parked on a prompt" and "nothing to do"; telling those apart
-   needs the daemon's status contract widened, which is separate work
-   (claunch-xzaza's LIMIT comment).
+   case as idle). The daemon's status stays `idle`; what tells the two apart
+   is `tpsAwaiting` below, which reads the fault record the terminal scan
+   already produced (claunch-xzaza.1).
    Under ten seconds the turn is starting, not parked, and the overlay
    repaints twice a second; below that the word stands alone rather than
    counting seconds at a reader who does not need them. A record with no such
@@ -12217,6 +12216,31 @@ function tpsWorkingText(s) {
   const secs = Math.max(0, Math.floor((Date.now() - ms) / 1000));
   if (secs < 10) return "working";
   return `working ${tpsSpan(secs)}`;
+}
+
+/* A session parked on a prompt that waits for a keystroke: a tool approval,
+   a modal. The daemon reads its status as `idle` -- a prompt drops the
+   footer's "esc to interrupt" marker, which is the only thing that overrides
+   the idle heuristic (daemon/session.py `_compute_status`) -- so without this
+   the overlay draws `idle` for a session that is stopped on a person
+   (claunch-xzaza.1).
+   The fact is already in the fault record, with the grade of what clears it
+   (`session_faults.yaml` `awaiting_input`, `resolved_by: input`). Reading it
+   from there keeps one source for it: the overlay does not parse the screen
+   itself, which would be a second judgement that could disagree with the
+   rail's pill (one-fault-channel, no-fake-state).
+   Null for every other reading, so the caller falls through to its own
+   words: an account or provider fault is the rail pill's business, and it
+   says more there than a two-word overlay line could. */
+function tpsAwaiting(s) {
+  const f = s && s.fault;
+  if (!f || !f.active || f.resolved_by !== "input") return null;
+  return {
+    text: f.label || "waiting for input",
+    title: `waiting for a keystroke — ${f.label || f.kind || "input prompt"}` +
+      (f.message ? `\n${f.message}` : "") +
+      (f.action ? `\nwhat to do: ${f.action}` : ""),
+  };
 }
 
 /* `live.parallel` (the shim's other sessions, claunch-b28pp) is not drawn
@@ -13176,6 +13200,11 @@ function renderTermTps() {
        a reader acts on. Guarded like the rest of this builder -- the node
        harnesses slice it without the helper. */
     const workingText = typeof tpsWorkingText === "function" ? tpsWorkingText(s) : "working";
+    /* A prompt waiting for a keystroke outranks both readings above: the
+       session has a call out (the tool request it is asking about) and reads
+       busy by the turn signal, yet it moves for nobody but its person. Named
+       first so the tool-request wait is not drawn as a provider stall. */
+    const awaitingText = typeof tpsAwaiting === "function" ? tpsAwaiting(s) : null;
     let parts = null;
     if (show && !t) {
       parts = { live: false, usageOnly: true, cls: "term-tps-overlay" };
@@ -13187,24 +13216,25 @@ function renderTermTps() {
       parts = {
         live: true,
         cls: "term-tps-overlay" + tpsStaleClass(t) + errCls,
-        big: working ? workingText : tpsLiveText(l, t),
+        big: awaitingText ? awaitingText.text : (working ? workingText : tpsLiveText(l, t)),
         series: Array.isArray(l.series) ? l.series : [],
         when: [model ? modelShort(model) : "",
           rateShown ? `last ${tpsFmt(t.tps)} tok/s` : "",
           err, age].filter(Boolean).join(" · "),
         metrics: [lastLat, avgLat, cache].filter(Boolean).join(" · "),
+        title: awaitingText ? awaitingText.title : "",
       };
     } else if (show) {
       parts = {
         live: false,
         cls: "term-tps-overlay" + tpsStaleClass(t) + errCls,
-        big: working ? workingText : (rateShown ? `${tpsFmt(t.tps)} tok/s` : tpsText(t)),
+        big: awaitingText ? awaitingText.text : (working ? workingText : (rateShown ? `${tpsFmt(t.tps)} tok/s` : tpsText(t))),
         when: [t.model ? modelShort(t.model) : "",
           working && rateShown ? `last ${tpsFmt(t.tps)} tok/s` : "",
           rateShown ? err : "", age]
           .filter(Boolean).join(" · "),
         metrics: [lastLat, avgLat, cache].filter(Boolean).join(" · "),
-        title: tpsTooltip(t),
+        title: awaitingText ? awaitingText.title : tpsTooltip(t),
       };
     }
     if (parts && usage) parts.usage = usage;
@@ -13275,9 +13305,18 @@ function renderTermTps() {
         liveBox.appendChild(el("span", "term-tps-big", parts.big));
         liveBox.appendChild(tpsSparkline(parts.series));
         overlay.replaceChildren(...[liveBox, lastBox, usageBox, chart].filter(Boolean));
+        /* The live branch used to set no tooltip at all. It is now set from
+           `parts.title` every pass, empty included: a prompt that was
+           answered leaves this branch with no title, and a stale one would
+           keep saying "waiting for a keystroke" beside an `idle` big line
+           (peer review, claunch-xzaza.1). The else branch below already
+           cleared its own the same way. */
+        overlay.title = parts.title || "";
       } else {
         overlay.replaceChildren(...[lastBox, usageBox, chart].filter(Boolean));
-        overlay.title = parts.usage ? `${parts.title}\n\n${parts.usage.title}` : parts.title;
+        overlay.title = parts.title
+          ? (parts.usage ? `${parts.title}\n\n${parts.usage.title}` : parts.title)
+          : "";
       }
     }
   }

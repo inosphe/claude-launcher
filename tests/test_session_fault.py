@@ -61,6 +61,35 @@ AWAITING_NOTICE = (
     AWAITING_CONTINUE,
 )
 
+# The tool-approval prompt (claunch-xzaza.1), collected 2026-12-08 from four
+# sessions whose terminals were parked on one: s36 (a Bash command) and s10
+# (a file edit). It is the same kind of stop as the modal above and draws a
+# different footer -- "Esc to cancel · Tab to amend" -- which neither modal
+# pattern matches, so this screen read as nothing at all until the two
+# patterns below were added. The option labels carry the `❯` cursor row and
+# the `(shift+tab)` hint, so the screen is copied as the terminal drew it.
+AWAITING_APPROVAL_BASH = (
+    "  Bash command",
+    "  echo $CLAUNCH_SESSION; claunch mesh members claunch",
+    "  Check session, mesh membership, stance, history",
+    "",
+    "  Do you want to proceed?",
+    "  ❯ 1. Yes",
+    "    2. Yes, and switch to auto mode · auto mode handles these prompts for you",
+    "    3. No",
+    "",
+    "  Esc to cancel · Tab to amend",
+)
+AWAITING_APPROVAL_EDIT = (
+    "  Do you want to make this edit to notebook.ts?",
+    "  ❯ 1. Yes",
+    "    2. Yes, and switch to accept edits (auto-approve file edits and common"
+    " file commands) for this session (shift+tab)",
+    "    3. No",
+    "",
+    "  Esc to cancel · Tab to amend",
+)
+
 
 class _Screen:
     """The slice of ScreenState the detector reads."""
@@ -155,6 +184,185 @@ def test_an_observed_prompt_screen_reads_as_awaiting_input(rows):
     assert view["kind"] == "awaiting_input", view["message"]
     assert view["label"] == "waiting for input"
     assert view["resolved_by"] == "input"
+
+
+@pytest.mark.parametrize("rows", [AWAITING_APPROVAL_BASH, AWAITING_APPROVAL_EDIT],
+                         ids=["approve-bash", "approve-edit"])
+def test_an_observed_tool_approval_reads_as_awaiting_input(rows):
+    """The tool-approval prompt is the same stop as the modal above and draws
+    a footer neither modal pattern matches (claunch-xzaza.1). The tool request
+    it is asking about is in flight while it waits, so without this reading
+    the session is drawn as a provider wait or as idle -- both wrong: nothing
+    but its person's keystroke moves it."""
+    det, now = _detector("claude")
+    scan(det, _Screen(*rows), now=now["t"])
+    view = det.view(now=now["t"])
+    assert view["kind"] == "awaiting_input", view["message"]
+    assert view["resolved_by"] == "input"
+    # The message kept for the tooltip is the row the match started on, and
+    # the footer is the lowest of the two patterns, so it is the footer --
+    # the same rule every other entry follows. The question line above it is
+    # what supplies the context when the footer's halves are split apart.
+    assert "esc to cancel" in view["message"].lower()
+
+
+def test_the_approval_question_is_read_once_its_options_are_drawn():
+    """A screen caught mid-paint can show the question before the footer is
+    drawn; the question pattern carries that window.
+
+    It ends on the THIRD option row, which is the deliberate cost of the
+    three-row anchor (see the catalogue comment): a screen caught before all
+    three are drawn is not read. A prompt stays up until it is answered, so
+    the next scan reads it. What this test pins is the window the second
+    pattern exists for -- question drawn first, footer not yet painted."""
+    det, now = _detector("claude")
+    scan(det, _Screen(AWAITING_APPROVAL_EDIT[0], AWAITING_APPROVAL_EDIT[1],
+                      AWAITING_APPROVAL_EDIT[2], AWAITING_APPROVAL_EDIT[3]),
+         now=now["t"])
+    view = det.view(now=now["t"])
+    assert view["kind"] == "awaiting_input", view
+    assert "make this edit" in view["message"].lower()
+
+
+@pytest.mark.parametrize("rows", [
+    # The whole prompt as drawn.
+    AWAITING_APPROVAL_BASH,
+    AWAITING_APPROVAL_EDIT,
+    # A narrow terminal drops the footer's right half. All three option rows
+    # and the footer's left half are still there, so the prompt is still read.
+    ("  Do you want to proceed?", "  ❯ 1. Yes", "    2. No", "    3. No", "",
+     "  Esc to cancel"),
+    # The question and its options, caught before the footer is painted; the
+    # question pattern ends on the third option row, which carries that window.
+    ("  Do you want to make this edit to notebook.ts?",
+     "  ❯ 1. Yes",
+     "    2. Yes, and switch to accept edits (shift+tab)",
+     "    3. No"),
+    # The option rows and the footer, caught before the question is painted.
+    ("  ❯ 1. Yes", "    2. No", "    3. No", "", "  Esc to cancel · Tab to amend"),
+])
+def test_a_tool_approval_is_read_while_any_part_of_it_is_drawn(rows):
+    """A prompt stays up until somebody answers it, so a screen is caught at
+    whatever point it has been painted to. What every one of these has is all
+    three option rows; that is the anchor both patterns use.
+
+    An earlier version of this test said a bare `Esc to cancel` or a bare
+    `Tab to amend` was enough. It was not -- neither pattern matched them --
+    and the name and docstring claimed otherwise (peer review,
+    claunch-xzaza.1). The claim is now the code's: without the option row a
+    footer alone is not read, deliberately, because the catalogue's own
+    comments quote that footer verbatim (see the prose test below).
+    """
+    det, now = _detector("claude")
+    scan(det, _Screen(*rows), now=now["t"])
+    view = det.view(now=now["t"])
+    assert view["kind"] == "awaiting_input", view
+
+
+@pytest.mark.parametrize("rows", [
+    # This catalogue's own comments and docs quote both phrases. A session
+    # reading this file, or a session writing about it, must not read its own
+    # screen as a fault -- found by peer review (claunch-xzaza.1), where the
+    # first version matched both.
+    ("  the prompt reads", "  Do you want to proceed?", "  That is the row."),
+    ("  ends in", "  Esc to cancel · Tab to amend", "  which the modal misses."),
+    # A line that quotes the anchor AND a footer inside a sentence. This is
+    # the case the first anchor missed: `❯ 1. Yes` anywhere was enough, so
+    # the sentence that explains the anchor read as a prompt. Both patterns
+    # now require the anchor to start a row (peer review, second round).
+    ("  The anchor is `❯ 1. Yes` and the footer is `Esc to cancel`.",),
+    ("  그중 첫 선택지가 `❯ 1. Yes`인 선택지 화면(`Enter to select … "
+     "Esc to cancel` 푸터)은 첫 패턴에 걸린다.",),
+    # A different keystroke prompt (`Enter to select …`), not an approval.
+    ("  6. Chat about this",
+     "  Enter to select · Tab/Arrow keys to navigate · Esc to cancel"),
+])
+def test_prose_about_an_approval_prompt_is_not_one(rows):
+    """The two approval patterns anchor on the first option row (`❯ 1. Yes`)
+    starting a row, which prose does not draw. Without that anchor the
+    catalogue matched its own documentation and every session that quoted it;
+    with an anchor that matched anywhere, the sentence explaining the anchor
+    did the same (peer review, claunch-xzaza.1)."""
+    det, now = _detector("claude")
+    scan(det, _Screen(*rows), now=now["t"])
+    view = det.view(now=now["t"])
+    assert view is None or view["kind"] != "awaiting_input", view
+
+
+def test_no_window_of_the_catalogue_or_its_docs_reads_as_a_prompt():
+    """The two files this change edits quote the prompt's own rows. A session
+    whose screen happens to show either file -- reading it, grepping it,
+    writing about it -- must not read itself as parked on a prompt.
+
+    The unit is the DETECTOR's: `_window` joins 16 rows with single spaces
+    and hands that one string to the patterns. A test that scans one line at
+    a time measures a unit the code never uses -- three review rounds found
+    the same class of defect, and the third one was this test itself, green
+    while the detector read a prose paragraph as a prompt (peer review,
+    claunch-xzaza.1). So this walks every 16-row window of both files.
+
+    Windows that touch a fenced block (the doc's observed screens) or a
+    `sample:` body (the catalogue's) are skipped: a window that reproduces a
+    whole prompt screen reads as a prompt because it is one, and that is the
+    reading docs/session-faults.md states as the accepted residue.
+
+    Scoped to EVERY `awaiting_input` pattern, not just the two approval ones.
+    An earlier version filtered to the approvals and left the modal footer
+    pattern out, so the doc line that quotes that footer read as a prompt
+    while this test stayed green (fourth review round, claunch-xzaza.1).
+    Filtering by pattern was the same class of mistake as filtering by line:
+    the measurement has to cover what the kind actually reads."""
+    import re
+
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    catalog = session_fault.default()
+    guarded = [
+        pattern for pattern in catalog.patterns_for("claude")
+        if pattern.kind == "awaiting_input"
+    ]
+    assert len(guarded) == 3, [p.source for p in guarded]
+
+    def quoted(lines):
+        """True per line that sits inside a fence or a block scalar."""
+        flags = [False] * len(lines)
+        if lines is None:
+            return flags
+        inside = False
+        for index, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                inside = not inside
+                flags[index] = True
+            elif inside:
+                flags[index] = True
+            elif re.match(r"^(pattern|sample):\s*\|-?\s*$", stripped):
+                flags[index] = True
+                for ahead in range(index + 1, len(lines)):
+                    body = lines[ahead]
+                    if body.strip() and not body.startswith("        "):
+                        break
+                    flags[ahead] = True
+        return flags
+
+    offenders = []
+    for name in ("docs/session-faults.md", "src/claude_launcher/session_faults.yaml"):
+        lines = (root / name).read_text(encoding="utf-8").splitlines()
+        skip = quoted(lines)
+        rows = [(index, line) for index, line in enumerate(lines) if line.strip()]
+        size = session_fault.SCAN_ROWS
+        for start in range(max(1, len(rows) - size + 1)):
+            chunk = rows[start:start + size]
+            if any(skip[index] for index, _ in chunk):
+                continue
+            text = " ".join(line for _, line in chunk)
+            for pattern in guarded:
+                if pattern.regex.search(text):
+                    first = chunk[0][0] + 1
+                    offenders.append(f"{name}:{first}: {chunk[0][1].strip()[:60]}")
+                    break
+    assert not offenders, "a prose window read as a prompt:\n" + "\n".join(offenders)
 
 
 @pytest.mark.parametrize("footer", [
