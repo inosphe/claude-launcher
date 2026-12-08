@@ -42,7 +42,7 @@ const SPEC = "마일스톤 에픽";
 const CHECKS = [
   { id: "epic", label: "workspace 보드에서 마일스톤 에픽이 1개 찾아진다", check: "epic" },
   { id: "planner-command", label: "planner.command 를 실행할 수 있다", check: "which" },
-  { id: "planner-server", label: "planner.server 가 응답한다", check: "http" },
+  { id: "planner-server", label: "planner.server 가 planner 토큰으로 응답한다(JSON)", check: "planner" },
   { id: "candidate-test", label: "워커가 병합 후보 시험 명령을 실행할 수 있다", check: "candidate-test", severity: "warning" },
 ];
 const INPUTS = [
@@ -81,7 +81,7 @@ function measure(launch, { serverDown = false } = {}) {
   const checks = CHECKS.map((c) => {
     if (c.id === "epic") return epic ? row(c, true, `${epic.issue} ${epic.label}`) : row(c, false, `no milestone epic for spec ${inputs.epic}`);
     if (!epic) return row(c, false, "no value for planner.x (no milestone epic)");
-    if (c.id === "planner-server") return epic.server && !serverDown ? row(c, true, "HTTP 200") : row(c, false, "http://127.0.0.1:9/: Connection refused");
+    if (c.id === "planner-server") return epic.server && !serverDown ? row(c, true, "HTTP 200 JSON (planner 토큰: stored)") : row(c, false, "연결 불가: http://127.0.0.1:9/w/ws/api/milestone-progress: Connection refused");
     if (c.id === "candidate-test") return RUNNABLE.has(test) ? row(c, true, "/repo/gradlew")
       : !test ? row(c, false, `no value for planner.candidate_test — 시험 명령은 에픽 본문 「## 계획 도구 연결」 블록의 candidate_test 줄이다. claunch milestone planner --spec ${inputs.epic} --set candidate_test='<명령>'`)
       : row(c, false, `${test}: not found on PATH`);
@@ -137,7 +137,7 @@ const server = http.createServer((req, res) => {
     if (p === "/api/fleet/launch") {
       const pf = measure(body.launch, { serverDown: refuseNextLaunch });
       refuseNextLaunch = false;
-      if (!pf.ok) return json(res, { error: "preflight failed: planner.server 가 응답한다", preflight_error: true, preflight: pf.checks }, 400);
+      if (!pf.ok) return json(res, { error: "preflight failed: planner.server 가 planner 토큰으로 응답한다(JSON)", preflight_error: true, preflight: pf.checks }, 400);
       return json(res, { ok: true, name: "fleet-milestone-1", prefix: "", mesh: "spec-fleet-milestone-1",
         log: [{ do: "spawn", what: "sched", result: "created", detail: "s-sched" }] });
     }

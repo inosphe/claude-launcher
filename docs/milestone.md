@@ -310,7 +310,8 @@ sched (coordinator, milestone-scheduler-v2)   ← 이슈 없음, 시작 입력 s
   `planner.workspace` 는 계획 도구(gds6) 쪽 이름이라 이 매칭에 쓰지 않는다(실측: 에픽 `shelter-zero-2-5tq`
   의 `planner.workspace` 는 `shelter-zero`, claunch workspace 는 `shelter-zero-2`). 예전 명세가 기록한
   `planner.repo` 는 읽지 않는다.
-- 시작 전 사전 점검: 에픽이 하나 찾아지는가, `planner.server` 가 응답하는가,
+- 시작 전 사전 점검: 에픽이 하나 찾아지는가, `planner.server` 가 planner 토큰을 실은 GET 에 JSON 으로
+  답하는가(점검 종류 `planner`, 토큰이 없어 relay 로그인 페이지가 오면 시작을 막는다, claunch-571cs),
   병합 후보 시험 명령이 있는가(점검 종류 `candidate-test`). 에픽의 `planner.candidate_test` 가 있으면
   그 명령을 마일스톤 저장소에서 실행할 수 있는지 보고, 비어 있으면 마일스톤 저장소의 통합 브랜치(없으면
   기준 브랜치, `HEAD`)에 있는 `.claunch/pool.yaml` 의 `test` 블록이 어느 플랫폼이든 명령이나

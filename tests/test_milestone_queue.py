@@ -17,7 +17,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from claude_launcher.daemon import fleet_api, fleet_proposals, milestone_queue
-from test_fleet_declaration import _ok_http, _workspace
+from test_fleet_declaration import _ok_http, _ok_planner, _workspace
 from test_fleet_import_proposal import NAME, _board
 from test_workspec_import import FakeBackend
 from test_workspec_milestone import milestone_spec
@@ -204,7 +204,7 @@ def test_a_daemon_stopped_mid_import_puts_the_row_back(home, tmp_path):
 def _app(board, store):
     app = web.Application()
     fleet_api.install(app, backend=lambda *a, **k: FakeBackend(), proposals=store,
-                      board=lambda _d: board, http_probe=_ok_http, queue_timer=False)
+                      board=lambda _d: board, http_probe=_ok_http, planner_probe=_ok_planner, queue_timer=False)
     return app
 
 
@@ -297,7 +297,7 @@ def test_the_enqueue_route_refuses_a_spec_that_would_spawn(home, tmp_path):
     app = web.Application()
     fleet_api.install(app, backend=lambda *a, **k: backend,
                       proposals=fleet_proposals.FleetProposals(),
-                      board=lambda _d: _board(tmp_path), http_probe=_ok_http,
+                      board=lambda _d: _board(tmp_path), http_probe=_ok_http, planner_probe=_ok_planner,
                       queue_timer=False)
     with_agent = yaml.safe_load(_text())
     with_agent["agents"] = [{"id": "w1", "role": "worker", "task": "x", "parent": "none"}]
