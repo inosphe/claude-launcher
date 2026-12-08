@@ -911,14 +911,16 @@ def test_a_cut_off_opening_framed_like_other_blocks_is_typed_again_when_only_the
             "a conversation holding only another framed block hid the opening"
         await asyncio.sleep(1.5)
         screen = await _screen(back, "echo:opening of x25")
-        # Counted without the "echo:" prefix: the task has a blank line
-        # before the opening, the harness answers it with a bare "echo:",
-        # and where the terminal interleaves its echo of the paste line by
-        # line (Windows) the flat screen reads that "echo:" straight into
-        # the pasted "opening of x25". One typing shows the words twice --
-        # the paste's echo and the harness's -- and a second typing would
-        # show them four times.
-        assert screen.count(_flat("opening of x25")) <= 2, screen
+        # Typed once: counted on the harness's echo of the briefing's head
+        # line. "echo:opening of x25" does not count typings -- the task has
+        # a blank line before the opening, the harness answers it with a
+        # bare "echo:", and where the terminal interleaves its echo of the
+        # paste line by line (Windows) the flat screen reads that "echo:"
+        # straight into the pasted "opening of x25", twice for one typing.
+        # The head line follows "---", never a blank line, so its "echo:"
+        # is the harness's own and appears once per typing.
+        assert screen.count(_flat("echo:# claunch mesh: join briefing")) == 1, screen
+        assert screen.count(_flat("opening of x25")) >= 1, screen
 
     _serving(scenario, tmp_path)
 
