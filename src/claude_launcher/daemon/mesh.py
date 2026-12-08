@@ -8592,15 +8592,29 @@ class MeshManager:
         """
         link = mesh.links.get(machine)
         expected = link.get("token_in") if link else None
-        if expected is None or not secrets.compare_digest(
+        if expected is None:
+            # The caller named this mesh and this machine itself, so saying
+            # which half failed tells it nothing it did not send; the token
+            # value is never echoed (claunch-3gcvz).
+            raise MeshError(
+                f"bad mesh peer token: mesh {mesh.name!r} here holds no link "
+                f"to daemon {machine!r}"
+            )
+        if not secrets.compare_digest(
             str(token).encode("utf-8"), str(expected).encode("utf-8")
         ):
-            raise MeshError("bad mesh peer token")
+            raise MeshError(
+                f"bad mesh peer token: the token does not match the link to "
+                f"daemon {machine!r} in mesh {mesh.name!r} here"
+            )
 
     def _check_primary_token(self, mesh: Mesh, machine: str, token: str) -> None:
         """As above, but the caller must also *be* our authority."""
         if not mesh.primary or machine != mesh.primary:
-            raise MeshError("bad mesh peer token")
+            raise MeshError(
+                f"bad mesh peer token: daemon {machine!r} is not the authority "
+                f"of mesh {mesh.name!r} here"
+            )
         self._check_link_token(mesh, machine, token)
 
     # -- primary-side: join requests, grants, guest lifecycle ------------ #
@@ -10391,30 +10405,81 @@ class MeshManager:
             f"mesh {mesh.name!r} here"
         )
 
-    def guest_route(self, machine: str, session: str) -> Mesh:
-        """The mesh through which THIS daemon's ``session`` reaches the daemon
-        ``machine`` -- one where the session is a local member and a link to
-        ``machine`` is held. Used to read and answer a thread of ``machine``
-        the session is a remote guest of (claunch-zh0l8)."""
+    def guest_routes(self, machine: str, session: str) -> List[Mesh]:
+        """Every mesh through which THIS daemon's ``session`` may reach the
+        daemon ``machine`` -- each one where the session is a local member and
+        a link to ``machine`` is held -- best first. Used to read and answer a
+        thread of ``machine`` the session is a remote guest of (claunch-zh0l8).
+
+        A mesh that also holds a member hosted on ``machine`` goes first: the
+        host admits the call only by a mesh it has loaded with this session in
+        it, and such a mesh is the one the thread's owner shares with the
+        guest. The rest keep name order (claunch-3gcvz: the first mesh by name
+        was one the host could not load, and every call was refused)."""
         unlinked = False
+        shared: List[Mesh] = []
+        rest: List[Mesh] = []
         for mesh in self.list():
             if self.member_for_session(mesh, session) is None:
                 continue
-            if machine in mesh.links:
-                return mesh
-            unlinked = True
+            if machine not in mesh.links:
+                unlinked = True
+                continue
+            hosts = any(
+                self.host_machine(mesh, m) == machine for m in mesh.members.values()
+            )
+            (shared if hosts else rest).append(mesh)
+        if shared or rest:
+            return shared + rest
         if unlinked:
             raise MeshError(
                 f"no link to daemon {machine!r} in any mesh {session!r} is in"
             )
         raise MeshError(f"session {session!r} is not a member of any mesh here")
 
+    def guest_route(self, machine: str, session: str) -> Mesh:
+        """The first of :meth:`guest_routes`."""
+        return self.guest_routes(machine, session)[0]
+
+    #: Rejections a host gives while it authenticates the link or finds the
+    #: guest in the mesh the call named -- the answers another mesh may not
+    #: give. Anything past that (the thread, the text) is the same through
+    #: every mesh, so it is returned at once.
+    GUEST_ROUTE_REFUSALS = (
+        "bad mesh peer token",
+        "is not a member of mesh",
+        "no mesh named",
+    )
+
     async def guest_call(self, machine: str, session: str, path: str,
                          body: dict) -> dict:
         """One ``/peer/shadow/guest/*`` request to ``machine`` on behalf of
-        this daemon's ``session``."""
-        mesh = self.guest_route(machine, session)
-        return await self._peer_call(mesh, machine, path, {"session": session, **body})
+        this daemon's ``session``.
+
+        Tries the meshes of :meth:`guest_routes` in order and moves on when the
+        host refuses the link or the membership in one (claunch-3gcvz). When
+        every mesh is refused, the error names each mesh and its refusal."""
+        refused: List[str] = []
+        last: Optional[MeshError] = None
+        for mesh in self.guest_routes(machine, session):
+            try:
+                return await self._peer_call(
+                    mesh, machine, path, {"session": session, **body}
+                )
+            except PeerUnreachable:
+                raise
+            except MeshError as exc:
+                text = str(exc)
+                if not any(k in text for k in self.GUEST_ROUTE_REFUSALS):
+                    raise
+                last = exc
+                refused.append(f"mesh {mesh.name!r}: {text}")
+        if len(refused) == 1 and last is not None:
+            raise last
+        raise MeshError(
+            f"daemon {machine!r} refused every mesh {session!r} reaches it by -- "
+            + "; ".join(refused)
+        )
 
     def host_machine(self, mesh: Mesh, member: Member) -> str:
         """The daemon ``member``'s session runs on — "" when it is this one.
