@@ -13,15 +13,21 @@ Who gets a message, measured on the live object every pass:
 * ``overload_continue`` is on in the daemon config;
 * not exited, not held, not being ended;
 * idle -- a busy screen is a session already working;
-* its fault reading is of kind ``overloaded`` and still active (or held).
+* its fault reading is of kind ``overloaded`` and not cleared. The kind's
+  window (300 s) ends long before the later messages are due, and a stopped
+  harness repaints nothing, so the scanner never re-reads the screen; the
+  reading stays ``overloaded`` with ``active`` false. It is cleared only when a
+  changed screen no longer shows the 529 line -- the session moved on.
 
 The n-th message waits ``initial * factor ** (n - 1)`` seconds, capped at
 ``overload_continue_cap``. Counting starts when the session is first seen
 under the fault and ends when no overloaded reading has been seen for
 :data:`RESET_QUIET` seconds, so a provider that recovered and degrades again
 hours later starts at the 1st message. The counter and the next due time are
-kept in :data:`RECORD` in the session directory, so a daemon restart neither
-starts the count over nor sends at once.
+kept in :data:`RECORD` in the session directory, so a restart neither starts
+the count over nor sends at once -- but the scanner's own record lives in
+memory, so after a restart a session is picked up again only when its screen
+next changes and shows the 529 line.
 
 ``overload_continue_max`` messages (0 = no limit) are sent for one run; after
 that the clock leaves the session for a person.
@@ -131,7 +137,7 @@ def _reading(session) -> Optional[dict]:
         return None
     if not record or record.get("kind") != KIND:
         return None
-    if not (record.get("active") or record.get("held")):
+    if record.get("cleared"):
         return None
     return record
 

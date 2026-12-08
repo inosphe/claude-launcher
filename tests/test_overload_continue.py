@@ -103,7 +103,7 @@ def test_busy_held_exited_and_other_kinds_are_left_alone():
     sessions = [
         FakeSession("busy", _overloaded(), status=STATUS_BUSY),
         FakeSession("net", {"kind": "network", "active": True}),
-        FakeSession("old", _overloaded(active=False)),
+        FakeSession("old", _overloaded(cleared="2026-12-08T00:00:00+00:00")),
         FakeSession("none", None),
     ]
     held = FakeSession("held", _overloaded())
@@ -116,8 +116,8 @@ def test_busy_held_exited_and_other_kinds_are_left_alone():
     assert all(not s.typed for s in manager.sessions)
 
 
-def test_a_held_reading_past_the_window_still_counts():
-    s = FakeSession("a", _overloaded(active=False, held=True))
+def test_a_reading_past_its_window_still_counts_until_it_is_cleared():
+    s = FakeSession("a", _overloaded(active=False, held=False))
     states = {}
     assert _run(FakeManager(s), states, 0, 30) == [[], ["a"]]
 
@@ -189,3 +189,35 @@ def test_bad_config_values_fall_back_to_usable_ones():
            "overload_continue_cap": float("nan")}
     assert oc.delay_before(1, cfg) == 30.0
     assert oc.delay_before(3, cfg) == 30.0
+
+
+def test_default_backoff_reaches_the_4th_message_through_the_real_detector():
+    """The kind's 300 s window ends before the 4th message (t0+450 s) is due and a
+    stopped harness repaints nothing, so only the not-cleared rule keeps it going."""
+    import asyncio
+
+    from claude_launcher.daemon import session_fault
+
+    clock = {"t": 100.0}
+    det = session_fault.Detector("claude", clock=lambda: clock["t"])
+
+    class Screen:
+        rows = ["  API Error: 529 Overloaded", ""]
+
+        def tail_lines(self, count):
+            return self.rows
+
+    s = FakeSession("a")
+    s.fault = lambda: det.view(clock["t"])
+    asyncio.run(det.scan(Screen(), now=clock["t"]))
+    cfg = {**oc.DEFAULTS}
+    states = {}
+    sent = []
+    for t in range(100, 4100, 5):
+        clock["t"] = float(t)
+        if oc.sweep(FakeManager(s), states, cfg, now=float(t)):
+            sent.append(t)
+            # the harness got the message and stalled again; the same screen is repainted
+            asyncio.run(det.scan(Screen(), now=float(t)))
+    assert [m.split(" ")[0] for m in s.typed][:4] == ["1st", "2nd", "3rd", "4th"]
+    assert det.view(4090.0)["active"] is False
