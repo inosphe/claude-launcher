@@ -1268,6 +1268,126 @@ def test_the_outbound_probe_tells_could_not_ask_from_refused():
 
 
 # --------------------------------------------------------------------------- #
+# claunch-tbsay.2: a machine linked by more than one local mesh
+# --------------------------------------------------------------------------- #
+def _multi_link_manager(names, transport):
+    """A manager whose meshes ``names`` (in this insertion order) all link
+    ``box``, each with its own outbound token ``out-<name>``."""
+    manager = mesh_mod.MeshManager.__new__(mesh_mod.MeshManager)
+    manager.peer_lister = None
+    manager.peer_transport = transport
+    manager._meshes = {
+        name: _FakeMesh(name=name, links={"box": {"token_in": "t",
+                                                  "token_out": f"out-{name}"}})
+        for name in names
+    }
+    manager._machine = "me"
+    return manager
+
+
+def _refusal(path, detail):
+    # The exact shape ``_wire_federation``'s transport raises on HTTP >= 400.
+    return mesh_mod.MeshError(f"peer 'box' rejected {path}: {detail}")
+
+
+@pytest.mark.parametrize("names", [["specmesh", "gds6"],
+                                   ["specmesh", "mesh-0826", "gds6"]])
+def test_several_meshes_linking_one_machine_still_make_the_board_call(names):
+    """Two or three meshes on one machine used to refuse every board call
+    ("N meshes link 'box' -- say which"). The host authenticates with the mesh
+    and nothing else, so the call goes out on the first link in NAME order --
+    not insertion order, which the meshes above deliberately do not follow."""
+    import asyncio
+    calls = []
+
+    async def transport(machine, path, body):
+        calls.append((machine, body["mesh"], body["token"]))
+        return {"items": []}
+
+    manager = _multi_link_manager(names, transport)
+    answer = asyncio.run(manager.peer_http_json("box", "/peer/beads/b", {}))
+    assert answer == {"items": []}
+    assert calls == [("box", "gds6", "out-gds6")]
+
+
+def test_a_link_the_host_refuses_falls_through_to_the_next_link():
+    """First link refused (stale token), second admitted: the call succeeds
+    on the second, and the links were tried in name order."""
+    import asyncio
+    calls = []
+
+    async def transport(machine, path, body):
+        calls.append(body["mesh"])
+        if body["mesh"] == "gds6":
+            raise _refusal(path, "bad mesh peer token")
+        if body["mesh"] == "mesh-0826":
+            raise _refusal(path, "no mesh named 'mesh-0826'")
+        return {"ok": True}
+
+    manager = _multi_link_manager(["specmesh", "mesh-0826", "gds6"], transport)
+    answer = asyncio.run(manager.peer_http_json("box", "/peer/beads/b", {}))
+    assert answer == {"ok": True}
+    assert calls == ["gds6", "mesh-0826", "specmesh"]
+
+
+def test_every_link_refused_reports_the_refusal_as_unauthorized():
+    import asyncio
+    calls = []
+
+    async def transport(machine, path, body):
+        calls.append(body["mesh"])
+        raise _refusal(path, "bad mesh peer token")
+
+    manager = _multi_link_manager(["b-mesh", "a-mesh"], transport)
+    with pytest.raises(mesh_mod.MeshError) as caught:
+        asyncio.run(manager.peer_http_json("box", "/peer/beads/b", {}))
+    assert calls == ["a-mesh", "b-mesh"]
+    error = beads_mod._remote_error(caught.value, "box", "b")
+    assert str(error).startswith(
+        beads_relay.reason_text("unauthorized", machine="box", board="b")), str(error)
+
+
+def test_a_refusal_after_the_link_was_admitted_is_not_retried():
+    """A board-layer refusal (it carries a wire reason) and an unreachable
+    relay are the host's answer for every link alike: raised on the first
+    link, the other links are not tried."""
+    import asyncio
+    board_refusal = _refusal("/peer/beads/b", beads_relay.wire_reason(
+        beads_relay.RelayError("unauthorized", "bd serve answered 401")))
+    for exc in (board_refusal, mesh_mod.PeerUnreachable("relay down")):
+        calls = []
+
+        async def transport(machine, path, body, exc=exc):
+            calls.append(body["mesh"])
+            raise exc
+
+        manager = _multi_link_manager(["b-mesh", "a-mesh"], transport)
+        with pytest.raises(mesh_mod.MeshError) as caught:
+            asyncio.run(manager.peer_http_json("box", "/peer/beads/b", {}))
+        assert caught.value is exc
+        assert calls == ["a-mesh"]
+
+
+def test_no_mesh_linking_the_machine_is_still_no_relay_link():
+    import asyncio
+    called = []
+
+    async def transport(machine, path, body):
+        called.append(machine)
+        return {}
+
+    manager = _multi_link_manager([], transport)
+    manager._meshes = {"gds6": _FakeMesh(
+        name="gds6", links={"other": {"token_in": "t", "token_out": "o"}})}
+    with pytest.raises(mesh_mod.MeshError) as caught:
+        asyncio.run(manager.peer_http_json("box", "/peer/beads/b", {}))
+    assert "no relay link to 'box'" in str(caught.value)
+    assert not called
+    assert str(beads_mod._remote_error(caught.value, "box", "b")).startswith(
+        "remote: no relay link to box")
+
+
+# --------------------------------------------------------------------------- #
 # contract (마) five failure reasons, kept apart
 # --------------------------------------------------------------------------- #
 def test_the_five_reasons_do_not_collapse_into_one_false():
@@ -1763,7 +1883,7 @@ def test_the_reason_survives_the_text_only_hop_home():
 def test_a_refusal_without_the_token_still_falls_back_to_prose():
     """An older board host sends no token; the prose path still answers.
 
-    ``_mesh_linking`` and ``peer_http_json`` refuse on the CALLER's daemon,
+    ``_meshes_linking`` and ``peer_http_json`` refuse on the CALLER's daemon,
     before a relay is crossed, so their messages can never carry the token.
     The review measured this one: "no relay link to <machine>" fell through
     the default and the view blamed a board route that was never asked for.
