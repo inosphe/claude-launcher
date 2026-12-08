@@ -1808,6 +1808,8 @@ def build_app(
     r.add_put("/api/heap-census-setting", h_heap_census_setting_set)
     r.add_get("/api/hold-until-setting", h_hold_until_setting_get)
     r.add_put("/api/hold-until-setting", h_hold_until_setting_set)
+    r.add_get("/api/memory-admit-setting", h_memory_admit_setting_get)
+    r.add_put("/api/memory-admit-setting", h_memory_admit_setting_set)
     r.add_get("/api/window-setup-setting", h_window_setup_setting_get)
     r.add_put("/api/window-setup-setting", h_window_setup_setting_set)
     r.add_get("/api/loop-lag-setting", h_loop_lag_setting_get)
@@ -3511,6 +3513,57 @@ async def h_hold_until_setting_set(request: web.Request) -> web.Response:
     try:
         store.update(_mutate)
         return json_response(_hold_until_setting_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+def _memory_admit_setting_state() -> dict:
+    """``daemon.memory_admit_pct`` in effect, with its default, range and the
+    current reading."""
+    from . import memory_guard
+
+    return {
+        "pct": memory_guard.admit_pct(),
+        "default": float(store.DAEMON_DEFAULTS["memory_admit_pct"]),
+        "min": memory_guard.MIN_ADMIT_PCT,
+        "max": memory_guard.MAX_ADMIT_PCT,
+        "kill_pct": memory_guard.KILL_PCT,
+        "used_pct": memory_guard.used_pct(),
+    }
+
+
+async def h_memory_admit_setting_get(request: web.Request) -> web.Response:
+    """The memory share at which new sessions are refused."""
+    try:
+        return json_response(_memory_admit_setting_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_memory_admit_setting_set(request: web.Request) -> web.Response:
+    """Set ``pct`` (percent of physical memory); no restart needed: the guard
+    reads the setting on every admission check and clock tick."""
+    from . import memory_guard
+
+    body = await _json_body(request)
+    pct = body.get("pct")
+    if isinstance(pct, bool) or not isinstance(pct, (int, float)) or not math.isfinite(pct):
+        return json_error(400, "'pct' must be a finite number (percent)")
+    if not memory_guard.MIN_ADMIT_PCT <= pct <= memory_guard.MAX_ADMIT_PCT:
+        return json_error(
+            400, f"'pct' must be between {memory_guard.MIN_ADMIT_PCT:g} "
+                 f"and {memory_guard.MAX_ADMIT_PCT:g}")
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get("daemon")
+        if not isinstance(block, dict):
+            block = {}
+            doc["daemon"] = block
+        block["memory_admit_pct"] = float(pct)
+
+    try:
+        store.update(_mutate)
+        return json_response(_memory_admit_setting_state())
     except store.StoreError as exc:
         return json_error(500, str(exc))
 
@@ -19218,7 +19271,7 @@ async def _file_memory_wait(request: web.Request, parent: str, body: dict, *,
     note = (
         f"waiting for memory -- not failed: {refusal} The request is queued as "
         f"{record['id']} and is created on its own as soon as a memory reading is "
-        f"below {memory_guard.ADMIT_PCT:.0f}% (nothing to retry), or now if the "
+        f"below {memory_guard.admit_pct():.0f}% (nothing to retry), or now if the "
         "person approves it from the card. Its outcome is typed into your "
         "terminal as a [claunch spawn-request] block -- do not spawn again for "
         "the same work while it waits."
