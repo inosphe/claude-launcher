@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,6 +39,7 @@ from claude_launcher.daemon.manager import SessionManager
 pytestmark = pytest.mark.usefixtures("create_waits")
 
 BEARER = {"Authorization": "Bearer sekrit"}
+TESTS = Path(__file__).resolve().parent
 CHILD = "import sys\nprint('READY')\nfor line in sys.stdin:\n    print('echo:' + line.strip())\n"
 SOURCE_LINES = [
     {"type": "session", "version": 3, "id": "src-id", "timestamp": "2026-12-04T00:00:00.000Z", "cwd": "/w"},
@@ -99,6 +101,20 @@ def short_root(tmp_path):
     ``/tmp`` names), and a non-root run cannot write there at all. There is no
     260-character limit to work around off Windows, so ``tmp_path`` is already
     short enough and is handed back unchanged.
+
+    Cleanup is the ``finally`` below, and it is the whole of it. A hard kill
+    (``SIGKILL``, ``TerminateProcess``) leaves the directory behind: no
+    ``finally`` and no ``atexit`` callback runs then. A normal interpreter
+    exit, including a failing test, does reach the ``finally``.
+
+    That second half is measured, not assumed (claunch-0uxb1): the fixture is
+    driven from a child interpreter, and after the child exits normally the
+    directory is gone. Adding an ``atexit`` registration on top leaves that
+    result unchanged, because it covers the same exits the ``finally`` already
+    covers. It was tried and removed; see
+    ``test_the_directory_is_gone_after_a_normal_exit`` for the measurement and
+    for what it does not establish. Do not add a hook here expecting it to
+    catch hard-kill leftovers -- it will not, and it will read as if it does.
     """
     if not tmp_path.drive:
         yield tmp_path
@@ -132,6 +148,81 @@ def _pi_binary() -> str:
     found = shutil.which("pi")
     assert found is not None, "pi is not installed: nothing to compare the copy against"
     return found
+
+
+#: Builds ``short_root``'s directory in a child interpreter and exits normally
+#: without ever resuming the fixture generator -- what pytest does when a run
+#: ends between the yield and the teardown. The fixture is reached through
+#: ``__wrapped__`` because a fixture object is not callable; driving the
+#: underlying generator is how pytest drives it.
+CLEANUP_WORKER = textwrap.dedent(
+    """
+    import sys
+    from pathlib import Path
+
+    import test_pi_continue as mod
+
+    base = Path(sys.argv[1])
+    gen = mod.short_root.__wrapped__(base)
+    print(str(next(gen)), flush=True)
+    # No resume, no gen.close(): the interpreter's own shutdown is what has to
+    # run the fixture's ``finally``, and that is what this measures.
+    """
+)
+
+
+def _run_cleanup_worker(base: Path) -> subprocess.CompletedProcess:
+    env = {**os.environ}
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(TESTS)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
+    return subprocess.run(
+        [sys.executable, "-c", CLEANUP_WORKER, str(base)],
+        env=env, capture_output=True, text=True, timeout=120,
+    )
+
+
+def test_the_directory_is_gone_after_a_normal_exit(tmp_path):
+    """``short_root``'s ``finally`` runs when the interpreter exits normally.
+
+    Pins the cleanup that exists today. The child never resumes the fixture
+    generator, so if the ``finally`` stops running at shutdown -- deleted, or
+    made to depend on an import that shutdown-order forbids -- the directory
+    survives and this goes red. Green today (measured 2026-12-08,
+    claunch-0uxb1).
+
+    What this does not establish, and must not be read as establishing: an
+    ``atexit`` registration added on top of the ``finally`` does not change
+    this outcome, because it covers the same exits. That was tried in this
+    round and removed -- the test still passed with the hook deleted. A hard
+    kill (``SIGKILL``, ``TerminateProcess``, ``os._exit``) runs neither the
+    ``finally`` nor any ``atexit`` callback, so a hard-killed run leaves the
+    directory behind and this test can say nothing about it.
+
+    The directory is read from the child's own stdout, not computed here, and
+    the child is given only a base path -- so a directory this test removed
+    itself cannot pass for one the fixture cleaned up. The test removes the
+    directory in ``finally`` as well: a test that measures cleanup must not
+    leak when it fails.
+    """
+    if not tmp_path.drive:
+        pytest.skip("POSIX: short_root hands back tmp_path and cleans up nothing")
+    base = tmp_path / "base"
+    base.mkdir()
+    made: Path | None = None
+    try:
+        proc = _run_cleanup_worker(base)
+        assert proc.returncode == 0, proc.stderr
+        made = Path(proc.stdout.strip().splitlines()[-1])
+        # The fixture always makes the directory at the *drive root* of the
+        # path it is given, not inside it -- that is the point of the fixture,
+        # and it is why this test has to be told the path rather than compute
+        # it. ``base`` is on the same drive, so this pins the place.
+        assert made.parent == Path(base.drive + os.sep), made
+        assert made.name.startswith("clp-"), made
+        assert not made.exists(), f"{made} survived a normal exit"
+    finally:
+        if made is not None:
+            shutil.rmtree(made, ignore_errors=True)
 
 
 def _pi_flags(pi: str) -> list:
