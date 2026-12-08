@@ -85,6 +85,7 @@ nothing else stores these settings, so there is no separate "export" step.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import datetime
 import logging
@@ -286,6 +287,43 @@ def section(key: str):
     """
     doc, _generation = _current()
     return _copy_doc(doc.get(key)) if doc is not None else None
+
+
+def cached() -> Optional[dict]:
+    """The document the cache already holds, without touching the file.
+
+    **For a caller on the daemon's event loop** (claunch-67um8): :func:`load`
+    opens and reads the settings file, and doing that on the loop stalls every
+    request the daemon is serving. This hands out the last parse any thread
+    made and never reads, so it may be older than :data:`_DISK_TTL` — the
+    caller must be one that can live with that, and the RAG queue's producers
+    are (the watcher re-reads the file every tick in a worker).
+
+    ``None`` means no thread has read the file in this process yet. It is a
+    copy, like :func:`load`.
+    """
+    snap = _fresh
+    if snap is None:
+        return None
+    hit = snap[2]
+    if hit is None:
+        return None
+    return _copy_doc(hit[1])
+
+
+def _on_loop_thread() -> bool:
+    """Whether the caller is the thread of the RUNNING asyncio event loop.
+
+    ``asyncio.get_running_loop()`` is the public way to ask and it is what
+    :func:`cached`'s callers key on; it raises rather than answering ``None``
+    when there is no loop, so callers outside one get ``False`` and keep the
+    ordinary reading path.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 def _current() -> Tuple[Optional[dict], int]:

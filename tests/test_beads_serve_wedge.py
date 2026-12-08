@@ -13,6 +13,7 @@ fake spawn and a fake SIGQUIT: no process is signalled or killed.
 """
 import asyncio
 import json
+import signal
 import socket
 import time
 from pathlib import Path
@@ -257,7 +258,7 @@ def test_the_dump_waits_for_the_log_to_stop_growing(tmp_path, monkeypatch):
 
     def send_quit(pid):
         sent.append(pid)
-        with open(log_file, "a", encoding="utf-8") as fh:
+        with open(log_file, "a", encoding="utf-8", newline="\n") as fh:
             fh.write(chunks[0])
         return True
 
@@ -267,7 +268,7 @@ def test_the_dump_waits_for_the_log_to_stop_growing(tmp_path, monkeypatch):
     def sleep(_s):
         ticks[0] += 0.1
         if pending:
-            with open(log_file, "a", encoding="utf-8") as fh:
+            with open(log_file, "a", encoding="utf-8", newline="\n") as fh:
                 fh.write(pending.pop(0))
 
     manager, ref, beads, _, _ = _running(
@@ -278,6 +279,36 @@ def test_the_dump_waits_for_the_log_to_stop_growing(tmp_path, monkeypatch):
     dump = sorted(beads.glob(bd_serve.WEDGE_DUMP_PREFIX + "*.txt"))[0].read_text()
     for chunk in chunks:
         assert chunk in dump, dump
+
+
+def test_a_log_with_crlf_reaches_the_dump_with_one_line_ending(tmp_path, monkeypatch):
+    """The dump is a copy of the serve's log, not a rewrite of it.
+
+    claunch-67um8: the log's text was read as bytes and decoded, so it already
+    carried ``\\r\\n``; ``write_text`` then translated each ``\\n`` again on a
+    platform whose text mode does that, and the dump held ``\\r\\r\\n``. Only a
+    log written the way a Windows child writes it shows this, so the log here
+    holds real CRLF bytes.
+    """
+    monkeypatch.setattr(beads_db, "set_bd_serve", lambda *a, **k: None)
+    fresh = FakeServe(lines=["bd serve: listening on http://127.0.0.1:45305\n"])
+    beads = Path(_ref(tmp_path).db).parent
+    log_file = bd_serve.log_path(beads)
+    stacks = b"goroutine 1 [running]:\r\nmain.accept()\r\n"
+
+    def send_quit(pid):
+        with open(log_file, "ab") as fh:
+            fh.write(stacks)
+        return True
+
+    manager, ref, beads, _, _ = _running(
+        tmp_path, send_quit=send_quit, spawned_serve=fresh)
+    manager._sleep = lambda _s: None
+    assert manager.recover_wedged("alpha", ref, "") == "restarted"
+    dump = sorted(beads.glob(bd_serve.WEDGE_DUMP_PREFIX + "*.txt"))[0]
+    raw = dump.read_bytes()
+    assert b"\r\r\n" not in raw, raw
+    assert b"goroutine 1 [running]:\r\nmain.accept()\r\n" in raw, raw
 
 
 def test_a_failed_signal_still_restarts_without_a_dump(tmp_path, monkeypatch):
@@ -336,6 +367,23 @@ def test_dumps_are_pruned_to_the_newest_few(tmp_path, monkeypatch):
     assert any("goroutine" in p.read_text() for p in kept)
 
 
+def test_a_process_that_is_not_bd_serve_is_never_signalled(monkeypatch):
+    """The safety half of the dump: a reused pid must not be signalled.
+
+    It runs on every platform, because the refusal it checks comes before the
+    signal is chosen — the platform never enters into it.
+    """
+    sent = []
+    monkeypatch.setattr(bd_serve.os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    monkeypatch.setattr(bd_serve, "_proc_cmdline", lambda pid: ["/usr/bin/vim", "x"])
+    assert bd_serve._send_quit_to_serve(4242, "bd") is False
+    assert sent == []
+
+
+@pytest.mark.skipif(
+    getattr(signal, "SIGQUIT", None) is None,
+    reason="the Go thread dump is SIGQUIT's; win32 has no SIGQUIT and no "
+           "equivalent that dumps instead of terminating (claunch-67um8)")
 def test_sigquit_is_sent_only_to_a_bd_serve_process(monkeypatch):
     sent = []
     monkeypatch.setattr(bd_serve.os, "kill", lambda pid, sig: sent.append((pid, sig)))
@@ -344,3 +392,24 @@ def test_sigquit_is_sent_only_to_a_bd_serve_process(monkeypatch):
     monkeypatch.setattr(bd_serve, "_proc_cmdline", lambda pid: ["bd", "serve", "--addr", "x"])
     assert bd_serve._send_quit_to_serve(4242, "bd") is True
     assert [p for p, _ in sent] == [4242]
+
+
+def test_without_sigquit_nothing_is_signalled_and_the_board_still_restarts(
+        tmp_path, monkeypatch):
+    """win32: the dump is skipped, the restart is not.
+
+    ``_send_quit_to_serve`` answers ``False`` rather than raising, so
+    ``recover_wedged`` still restarts the serve — it just takes no dump. This
+    is the branch a Windows daemon runs, so it is checked on every platform by
+    making the signal absent.
+    """
+    monkeypatch.setattr(beads_db, "set_bd_serve", lambda *a, **k: None)
+    monkeypatch.delattr(bd_serve.signal, "SIGQUIT", raising=False)
+    fresh = FakeServe(lines=["bd serve: listening on http://127.0.0.1:45306\n"])
+    manager, ref, beads, spawned, _ = _running(
+        tmp_path, send_quit=lambda pid: bd_serve._send_quit_to_serve(pid, "bd"),
+        spawned_serve=fresh)
+    assert bd_serve._send_quit_to_serve(999, "bd") is False
+    assert manager.recover_wedged("alpha", ref, "") == "restarted"
+    assert spawned, "the restart does not depend on the dump"
+    assert not list(beads.glob(bd_serve.WEDGE_DUMP_PREFIX + "*.txt"))
