@@ -110,6 +110,14 @@ ADVANCE_TIMEOUT = 600.0
 PRIORITY = -1
 WORKERS = 1
 
+#: The tool's exit for "the gate's time budget cut this prefix off before any
+#: failure" (``tools/preview_land.py``'s ``BUDGET_CANNOT_TELL``). Kept as a
+#: number here because this module may run where the tool is not importable; a
+#: test holds the two to the same value. It is neither a pass nor a failure:
+#: the run saw nothing, and a red verdict would blame a candidate nobody
+#: measured (claunch-715fj).
+BUDGET_CANNOT_TELL = 6
+
 _WINDOW_LINE = re.compile(r"^train-window:\s+(\d+)\s+(\S+)\s+excluded\s+(\d+)\s*$")
 _LINE = re.compile(r"^train:\s+(\d+)\s+(\S+)\s+->\s+(\S+)\s+exit\s+(-?\d+)\s*$")
 
@@ -121,7 +129,9 @@ def parse_lines(text: str) -> List[Dict[str, Any]]:
 
     ``-`` in the ref or tree place is None (a failed prefix has no ref; a
     conflicted one has neither -- the .1.2 INTERFACE CONTRACT and CONTRACT
-    ADD comments). Other lines are ignored."""
+    ADD comments). Other lines are ignored. The ``code`` is whatever the tool
+    printed, so a code this store does not know arrives here unchanged and
+    :func:`classify_line` decides what it means."""
     out = []
     for line in (text or "").splitlines():
         m = _LINE.match(line.strip())
@@ -131,6 +141,34 @@ def parse_lines(text: str) -> List[Dict[str, Any]]:
         out.append({"n": int(n), "ref": None if ref == "-" else ref,
                     "tree": None if tree == "-" else tree, "exit": int(code)})
     return out
+
+
+#: What one train line means. ``green`` passed, ``red`` saw a failure,
+#: ``conflict`` could not be built, ``budget_cannot_tell`` was cut off by the
+#: gate's time budget, ``cannot_tell`` is any other code this store has no rule
+#: for. The two that are not answers stop the train and leave the candidate
+#: waiting (``queued``) -- only ``green``, ``red`` and ``conflict`` are written
+#: to a candidate.
+GREEN, RED, CONFLICT_VERDICT = "green", "red", "conflict"
+
+
+def classify_line(line: Dict[str, Any]) -> str:
+    """The meaning of one ``train:`` line from its exit code.
+
+    One function, read by :func:`judge` and by the receipt's ``red_prefixes``,
+    so a code can never be a failure for one of them and something else for the
+    other (claunch-715fj). Only ``1`` is a failure: it is what the tool exits
+    when the measurement saw a failing test."""
+    code = int(line["exit"])
+    if code == 0:
+        return GREEN
+    if code == 1:
+        return RED
+    if code == 3:
+        return CONFLICT_VERDICT
+    if code == BUDGET_CANNOT_TELL:
+        return "budget_cannot_tell"
+    return "cannot_tell"
 
 
 def parse_window_lines(text: str) -> List[Dict[str, Any]]:
@@ -220,15 +258,26 @@ def judge(members: Sequence[Dict[str, Any]], lines: Sequence[Dict[str, Any]],
             else:
                 note = f"no line for prefix {i} (tool exit {exit_code})"
             row.update(verdict="queued", note=note)
-        elif line["exit"] == 0:
+            out.append(row)
+            continue
+        what = classify_line(line)
+        if what == GREEN:
             row.update(verdict="green", ref=line["ref"], tree=line["tree"],
                        note=f"prefix {i} passed")
-        elif line["exit"] == 1:
+        elif what == RED:
             row.update(verdict="red", tree=line["tree"],
                        note=f"prefix {i} failed; prefix {i - 1} passed")
             stopped = i
-        elif line["exit"] == 3:
+        elif what == CONFLICT_VERDICT:
             row.update(verdict="conflict", note=f"prefix {i} conflicts")
+            stopped = i
+        elif what == "budget_cannot_tell":
+            # Not green and not red (claunch-hnv43): the budget ended the run
+            # before a failure was seen, so the candidate waits instead of
+            # carrying a verdict nobody measured (claunch-715fj).
+            row.update(verdict="queued",
+                       note=f"prefix {i} budget cannot tell: the time budget ended "
+                            f"the run before a failure; not green, not red")
             stopped = i
         else:
             row.update(verdict="queued", note=f"prefix {i} exit {line['exit']}")
@@ -1068,7 +1117,8 @@ def run_train(store: Store, tid: str, scratch: str, *,
                    output_tail=(result["output"] or "")[-RECEIPT_TAIL:],
                    output_kept=kept_meta,
                    failed=failing_lines(result["output"]),
-                   red_prefixes=[line["n"] for line in parsed if line["exit"] == 1],
+                   red_prefixes=[line["n"] for line in parsed
+                                 if classify_line(line) == RED],
                    finished=time.time())
     path = receipt_path(scratch, tid)
     path.write_text(json.dumps(receipt, indent=1), encoding="utf-8")

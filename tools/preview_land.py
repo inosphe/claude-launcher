@@ -164,6 +164,12 @@ BASE_MOVED_CONFLICT = 4
 #: ref the measurement would have left names a merge nobody asks for any more
 #: (claunch-az237.8.4). No ref is written; the caller measures again.
 TIPS_MOVED = 5
+#: The gate's time budget cut the measurement off before it saw a failure
+#: (claunch-hnv43): not green and not red, so a reader must be able to tell it
+#: from both. It has its own code because the train's receipt keeps the number
+#: it prints, and folding it into ``MEASURE_FAILED`` made every budget cut-off
+#: read as a red the train never saw (claunch-715fj).
+BUDGET_CANNOT_TELL = 6
 #: ``test_window.DEFER_EXIT``: a person deferred the measurement and its runner
 #: goes on without the process that started it.
 DEFER_EXIT = 75
@@ -209,6 +215,12 @@ def _measure(wt: str, base_tip: str, custom: Optional[str],
     person. Without it (a bundle, a train) the measured tree is deleted by the
     caller after the run, so a runner would have nothing to measure and the gate
     is asked not to defer (``--no-defer``).
+
+    Returns 0 for a measurement that passed and :data:`BUDGET_CANNOT_TELL` when
+    the gate's time budget cut it off before any failure. That is the one place
+    the budget question is asked without ``then``; the callers that leave a
+    preview ref treat the code as a pass, and the train prints it on its own
+    line so a reader can tell it from a failure (claunch-715fj).
     """
     if custom:
         return subprocess.run(custom, shell=True, cwd=wt).returncode
@@ -237,7 +249,7 @@ def _measure(wt: str, base_tip: str, custom: Optional[str],
         # With ``then`` the step has judged the budget itself (``_conclude``).
         if code == GATE_CANNOT_TELL and step is gate and then is None \
                 and _budget_undecided(wt):
-            return 0
+            return BUDGET_CANNOT_TELL
         if code != 0:
             return code
     return 0
@@ -531,7 +543,13 @@ def _conclude(repo: str, wt: str, name: str, tip: str, base_tip: str, base_name:
     preview ``merge_ready`` would refuse. Returns the exit of the command.
     """
     narrowed = f" [narrowed to {len(only)} module(s)]" if only else ""
-    if code == GATE_CANNOT_TELL and _budget_undecided(wt):
+    if code == BUDGET_CANNOT_TELL:
+        # ``_measure`` judged the budget, so the question is not asked twice.
+        code = 0
+    elif code == GATE_CANNOT_TELL and _budget_undecided(wt):
+        # A deferred runner's own exit 2: nothing judged it, and a budget
+        # cut-off stands as a person's ``skip`` does -- the ref is left and
+        # ``_say_verdict`` names the receipt's verdict (claunch-hnv43).
         code = 0
     if code != 0:
         print(f"measure failed: exit {code} on the merge of {name} onto "
@@ -702,7 +720,7 @@ def _bundle(repo: str, scratch: str, cands: List[tuple], base_tip: str, base_nam
         if all(o is not None for o in narrowed):
             only = sorted({m for o in narrowed for m in o})
         measured = _measure(wt, base_tip, custom, test_mode, only)
-        if measured == 0:
+        if measured in (0, BUDGET_CANNOT_TELL):
             for name, tip, ref in merged:
                 pair = _pair_commit(repo, name, base_tip, tip)
                 if pair is None or _git(repo, "update-ref", ref, pair).returncode != 0:
@@ -782,6 +800,16 @@ def _train(repo: str, scratch: str, cands: List[tuple], base_tip: str, base_name
                 return CANNOT_RUN
             code = _measure(wt, below, custom, test_mode, prepared=prepared)
             _say_window(n, wt, custom)
+            if code == BUDGET_CANNOT_TELL:
+                # claunch-715fj: the gate's budget cut this prefix off before it
+                # saw a failure. It is not green and not red, so the line keeps
+                # its own code -- the merge train's receipt reads the number
+                # here and a red one would blame a prefix nobody failed. No ref
+                # is left, as for a failure, and the train stops.
+                print(f"train: {n} - -> {tree} exit {BUDGET_CANNOT_TELL}")
+                print(f"budget: cannot tell on prefix {n} ({name}); not green, "
+                      f"not red; the train stops here")
+                return BUDGET_CANNOT_TELL
             if code != 0:
                 print(f"train: {n} - -> {tree} exit {MEASURE_FAILED}")
                 print(f"measure failed: exit {code} on prefix {n} ({name}); "
