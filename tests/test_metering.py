@@ -1911,6 +1911,45 @@ def test_web_page_draws_the_live_view_over_the_pty():
     assert "#term-tps-overlay.live" in css and ".term-tps-chart polyline" in css
 
 
+def test_the_hostile_wait_is_the_last_object_the_overlay_is_drawing():
+    """A `waiting Ns` line is measured against this session's own first token
+    (claunch-xzaza), and a busy session's local work carries how long it has
+    run. Both facts ride the data the daemon already sends -- the rolling
+    median time to first token (`ttft_ms_median`, `ttft_ms_n`) and the
+    session's `last_activity_at` -- so nothing here reads a new endpoint.
+
+    The baseline is this session's median and not an absolute threshold: a
+    normal first token runs from 0.7 s to several seconds across sessions and
+    models, so any single bound would be permanently crossed for some
+    sessions and never for others. A session with fewer than two timed calls
+    has no median, and its line stays exactly as it was -- one call is not a
+    baseline (the same rule `tpsAvgLatencyText` already follows).
+    """
+    from pathlib import Path
+
+    static = Path(metering.__file__).with_name("web") / "static"
+    js = (static / "app.js").read_text(encoding="utf-8")
+    for fn in ("tpsTtftBaseline", "tpsWaitBaselineText", "tpsSpan", "tpsWorkingText"):
+        assert f"function {fn}(" in js
+    # The baseline is the median, and it needs more than one call behind it.
+    assert "!Number.isFinite(t.ttft_ms_median) || !(t.ttft_ms_n > 1)" in js
+    # Below the line the wait is the session being itself; at it the multiple
+    # is the finding. Compact callers keep the multiple and drop the words.
+    assert "const TPS_WAIT_SLOW_RATIO = 1.5;" in js
+    assert '` · ${times}× usual ${baseText}`' in js and "compact ? ` · ${times}×`" in js
+    # The wait is drawn with the baseline; the live glance is not the only
+    # reader, so the tooltip names the baseline and its sample count.
+    assert "head + (typeof tpsWaitBaselineText === \"function\"" in js
+    assert "this session's usual first token ${baseText}" in js
+    # Local work carries its elapsed time, from the record's activity stamp,
+    # and says nothing when there is no stamp to measure from.
+    assert 'const ms = Date.parse((s && s.last_activity_at) || "");' in js
+    assert 'if (secs < 10) return "working";' in js
+    assert "return `working ${tpsSpan(secs)}`;" in js
+    # The overlay's two branches both draw it.
+    assert js.count("working ? workingText :") == 2
+
+
 def _two_sessions_streaming(clock, fp="fp", other_fp=None):
     """s1 and s2 streaming 40 and 80 chars every 0.25s (40 and 80 tok/s)."""
     a = metering.LiveBoard(fp, clock=clock)
