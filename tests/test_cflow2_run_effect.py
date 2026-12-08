@@ -16,7 +16,10 @@ The contract this file pins:
   and the collection checker addresses those entries only -- a chart that
   declares collections accepts run entries (claunch-s6559.1);
 * the child runs with its own interpreter configuration, not the daemon's
-  (``instance_manifest.INTERPRETER_ONLY_ENV``; claunch-q60zb).
+  (``instance_manifest.INTERPRETER_ONLY_ENV``; claunch-q60zb);
+* every step runs ``sys.executable`` and never an external binary, so the
+  file passes with Git's ``usr/bin`` off PATH -- the shape the sweep runs it
+  in (claunch-ydx1e).
 """
 
 from __future__ import annotations
@@ -57,6 +60,28 @@ def _events(tmp_path):
     return [e for e in RunStore(str(tmp_path), "t").journal() if e["event"] == "do_run"]
 
 
+def _cmd(*parts):
+    """Render an argv as a cflow2 expression list.
+
+    Each argv item of a ``do: run`` step is a cflow2 expression, so a string
+    constant is quoted twice: JSON quotes for the YAML scalar, then the
+    expression's own quoting inside it. ``repr`` picks the inner quoting
+    (single or double) and ``json.dumps`` escapes it for the YAML
+    double-quoted scalar, so the parsed value is ``repr(part)`` exactly.
+
+    The parts are the running interpreter, never an external binary
+    (claunch-ydx1e): ``printf`` and ``sh`` live in Git's ``usr/bin``, which
+    the sweep process does not put on PATH, so the steps failed there with
+    ``cannot execute 'printf': [WinError 2]``.
+    """
+    return ", ".join(json.dumps(repr(part)) for part in parts)
+
+
+#: The child interpreter: ``sys.executable`` is whatever runs pytest, so the
+#: step no longer depends on the host PATH. ``sys.stdout.write`` keeps the
+#: output free of the trailing ``\r\n`` that ``print`` would add on Windows.
+_PY = sys.executable
+_HELLO = (_PY, "-c", "import sys; sys.stdout.write('hello')")
 
 RUN = """
 nodes:
@@ -65,12 +90,12 @@ nodes:
     effects: [process.run]
     do:
       - run:
-          cmd: ["'printf'", "'hello'"]
+          cmd: [%s]
           into: seen
           parse: line
         at: enter
 body: {seq: [probe]}
-"""
+""" % _cmd(*_HELLO)
 
 
 def test_a_run_step_compiles_with_its_record():
@@ -80,7 +105,7 @@ def test_a_run_step_compiles_with_its_record():
     assert entry["op"] == "run"
     assert entry["into"] == "seen"
     assert entry["parse"] == "line"
-    assert entry["cmd"] == ["'printf'", "'hello'"]
+    assert entry["cmd"] == [repr(part) for part in _HELLO]
 
 
 def test_a_run_step_needs_the_process_run_effect():
@@ -131,6 +156,8 @@ def test_a_successful_run_binds_the_record_and_journals_it(tmp_path):
 
 
 def test_allow_exit_makes_a_verdict_a_value(tmp_path):
+    cmd = _cmd(_PY, "-c",
+               "import sys; sys.stderr.write('nope\\n'); raise SystemExit(3)")
     body = """
     nodes:
       judge:
@@ -138,12 +165,12 @@ def test_allow_exit_makes_a_verdict_a_value(tmp_path):
         effects: [process.run]
         do:
           - run:
-              cmd: ["'sh'", "'-c'", "'echo nope >&2; exit 3'"]
+              cmd: [%s]
               into: verdict
               allow_exit: [0, 3]
             at: enter
     body: {seq: [judge]}
-    """
+    """ % cmd
     _start(tmp_path, body)
     state = _state(tmp_path)
     assert state["data"]["verdict"]["code"] == 3
@@ -153,6 +180,8 @@ def test_allow_exit_makes_a_verdict_a_value(tmp_path):
 
 
 def test_a_non_zero_exit_outside_allow_exit_fails_the_node(tmp_path):
+    cmd = _cmd(_PY, "-c",
+               "import sys; sys.stderr.write('boom\\n'); raise SystemExit(4)")
     body = """
     nodes:
       judge:
@@ -160,11 +189,11 @@ def test_a_non_zero_exit_outside_allow_exit_fails_the_node(tmp_path):
         effects: [process.run]
         do:
           - run:
-              cmd: ["'sh'", "'-c'", "'echo boom >&2; exit 4'"]
+              cmd: [%s]
               into: verdict
             at: enter
     body: {seq: [judge]}
-    """
+    """ % cmd
     _start(tmp_path, body)
     state = _state(tmp_path)
     failed = state["result"]["judge"]
@@ -176,6 +205,7 @@ def test_a_non_zero_exit_outside_allow_exit_fails_the_node(tmp_path):
 
 
 def test_a_parse_failure_fails_the_node_and_keeps_the_raw_output(tmp_path):
+    cmd = _cmd(_PY, "-c", "import sys; sys.stdout.write('not json')")
     body = """
     nodes:
       judge:
@@ -183,12 +213,12 @@ def test_a_parse_failure_fails_the_node_and_keeps_the_raw_output(tmp_path):
         effects: [process.run]
         do:
           - run:
-              cmd: ["'printf'", "'not json'"]
+              cmd: [%s]
               into: verdict
               parse: json
             at: enter
     body: {seq: [judge]}
-    """
+    """ % cmd
     _start(tmp_path, body)
     state = _state(tmp_path)
     failed = state["result"]["judge"]
@@ -198,6 +228,7 @@ def test_a_parse_failure_fails_the_node_and_keeps_the_raw_output(tmp_path):
 
 
 def test_an_absent_select_path_fails_unless_a_default_is_given(tmp_path):
+    cmd = _cmd(_PY, "-c", "import sys; sys.stdout.write('{}')")
     ok = """
     nodes:
       pick:
@@ -205,13 +236,13 @@ def test_an_absent_select_path_fails_unless_a_default_is_given(tmp_path):
         effects: [process.run]
         do:
           - run:
-              cmd: ["'printf'", "'{}'"]
+              cmd: [%s]
               into: answer
               parse: json
               select: {path: base.branch, default: "'master'"}
             at: enter
     body: {seq: [pick]}
-    """
+    """ % cmd
     _start(tmp_path, ok)
     state = _state(tmp_path)
     assert state["data"]["answer"]["selected"] == "master"
@@ -245,7 +276,7 @@ def test_a_run_does_not_inherit_the_daemons_interpreter_setting(tmp_path, monkey
     # expression, so a string constant is quoted twice: JSON quotes for the
     # YAML scalar, then the expression's own quotes inside it.
     printer = "import json,os;print(json.dumps(dict(os.environ)))"
-    cmd = ", ".join(json.dumps(repr(part)) for part in (sys.executable, "-c", printer))
+    cmd = _cmd(_PY, "-c", printer)
     body = """
     nodes:
       show:
@@ -327,12 +358,12 @@ def test_a_run_step_inside_a_delegated_subtree_is_still_flagged():
         prompt: inner
         effects: [process.run]
         do:
-          - run: {cmd: ["'true'"], into: seen, parse: line}
+          - run: {cmd: [%s], into: seen, parse: line}
             at: enter
     body:
       id: d
       executor: [subagent]
       seq: [inner]
-    """
+    """ % _cmd(_PY, "-c", "pass")
     codes = [f.code for f in check.check(_chart(body, COLLECTIONS)) if f.level == "error"]
     assert codes.count("effect-in-delegation") == 1, codes
