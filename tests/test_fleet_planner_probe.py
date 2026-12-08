@@ -10,6 +10,7 @@ JSON 2xx only; each way it can fail is pinned here with a fake opener.
 from __future__ import annotations
 
 import io
+import socket
 import ssl
 import urllib.error
 from email.message import Message
@@ -58,9 +59,11 @@ class Opener:
         self.headers = _headers() if headers is None else headers
         self.raise_ = raise_
         self.seen = []
+        self.timeouts = []
 
     def __call__(self, req, timeout):
         self.seen.append(req)
+        self.timeouts.append(timeout)
         if self.raise_ is not None:
             raise self.raise_
         if self.status >= 400:
@@ -135,6 +138,26 @@ def test_the_relay_gate_with_a_token_is_the_relay_not_the_token(opener):
 def test_a_refused_connection_is_unreachable():
     ok, detail = _probe(Opener(raise_=urllib.error.URLError("refused")), WITH_TOKEN)
     assert (ok, detail) == (False, f"연결 불가: {URL}: refused")
+
+
+def test_the_check_waits_longer_than_the_http_check():
+    """s1433 measured D09 -> D06 through the relay: 4.16 s on a cold call,
+    over HTTP_TIMEOUT (3 s). The planner check has its own, longer wait."""
+    op = Opener()
+    assert _probe(op, WITH_TOKEN)[0] is True
+    assert op.timeouts == [fleet_preflight.PLANNER_TIMEOUT]
+    assert fleet_preflight.PLANNER_TIMEOUT >= 15 > fleet_preflight.HTTP_TIMEOUT
+
+
+@pytest.mark.parametrize("exc", [
+    urllib.error.URLError(socket.timeout("timed out")),
+    TimeoutError("The read operation timed out"),
+    urllib.error.URLError("The read operation timed out"),
+], ids=["connect-timeout", "read-timeout", "urlerror-text"])
+def test_running_out_of_time_is_a_delay_not_unreachable(exc):
+    ok, detail = _probe(Opener(raise_=exc), WITH_TOKEN)
+    assert ok is False
+    assert detail == f"응답 지연(시간 초과 {fleet_preflight.PLANNER_TIMEOUT:g}s): {URL}"
 
 
 def test_a_relay_502_without_a_planner_body_is_unreachable():

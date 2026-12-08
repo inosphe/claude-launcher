@@ -23,6 +23,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import urllib.error
 import urllib.request
@@ -342,6 +343,13 @@ def http_probe(url: str) -> Tuple[bool, str]:
 PLANNER_PROBE_PATH = planner_http.PROGRESS_PATH
 #: Where a person puts the token (claunch-vmll8: the dashboard's Settings page
 #: stores it in the daemon's directory; the variable wins over it).
+#: Seconds the ``planner`` check waits for the planner's answer -- its own,
+#: not :data:`HTTP_TIMEOUT`: the relay hop to a gds6 on another host answers
+#: a cold call slower than 3 s (measured D09 -> D06 through the relay: 4.16 s
+#: on the first call, 0.66 s on the next), and a probe that gives up first
+#: stops a launch whose setup is right. Running out is reported as a delay
+#: (``응답 지연``), apart from a server that cannot be reached.
+PLANNER_TIMEOUT = 15.0
 TOKEN_GUIDE = (f"claunch Settings 의 planner 토큰에 gds6 기계 토큰(GDS6_MACHINE_TOKEN)을 "
                f"넣는다 (또는 {planner_token.TOKEN_ENV})")
 
@@ -353,8 +361,16 @@ def _json_of(body: bytes):
         return None
 
 
+def _timed_out(exc: BaseException) -> bool:
+    """True when ``exc`` (or the ``reason`` a ``URLError`` wraps) is the
+    socket giving up waiting -- on connect or on read."""
+    reason = getattr(exc, "reason", None)
+    return any(isinstance(e, (TimeoutError, socket.timeout)) for e in (exc, reason)) or (
+        "timed out" in str(reason if reason is not None else exc).lower())
+
+
 def planner_probe(planner: dict, *, opener: Optional[planner_http.Opener] = None,
-                  environ=None, timeout: float = HTTP_TIMEOUT) -> Tuple[bool, str]:
+                  environ=None, timeout: float = PLANNER_TIMEOUT) -> Tuple[bool, str]:
     """Whether the scheduler's first planner call will get an answer
     (claunch-571cs): ``GET <server>/w/<workspace>`` :data:`PLANNER_PROBE_PATH`
     with the machine token the scheduler sends (:func:`planner_token.resolve`),
@@ -369,7 +385,8 @@ def planner_probe(planner: dict, *, opener: Optional[planner_http.Opener] = None
     ``planner 토큰을 읽을 수 없다`` (a source is set but unusable),
     ``relay 로그인 관문`` (an HTML page or ``X-Relay-Auth`` with a token),
     ``gds6 가 planner 토큰을 거절했다`` (401 without ``X-Relay-Auth``),
-    ``연결 불가`` (refused, timed out, a relay 502/504), ``TLS`` (the
+    ``응답 지연`` (no answer within ``timeout``, :data:`PLANNER_TIMEOUT`),
+    ``연결 불가`` (refused, unresolvable, a relay 502/504), ``TLS`` (the
     certificate is not trusted) -- or the HTTP status of any other refusal.
     The token itself is never in a detail."""
     server = str((planner or {}).get("server") or "")
@@ -398,6 +415,8 @@ def planner_probe(planner: dict, *, opener: Optional[planner_http.Opener] = None
         if tls.is_cert_failure(exc):
             return False, (f"TLS: {url} 의 인증서를 신뢰할 수 없다: {reason} — 사내 자체 서명이면 "
                            f".claunch.yaml 의 tls_skip_verify_hosts 에 주소를 넣는다")
+        if _timed_out(exc):
+            return False, f"응답 지연(시간 초과 {timeout:g}s): {url}{note}"
         return False, f"연결 불가: {url}: {reason}{note}"
     get = (headers.get if headers is not None else (lambda _k, _d=None: None))
     ctype = str(get("Content-Type") or "").split(";")[0].strip().lower()
