@@ -311,6 +311,55 @@ def test_activate_persists_a_real_user_selected_checkout(repo, tmp_path, monkeyp
     assert work_location.read("w1")["worktree"] == str(tree)
 
 
+def test_refresh_location_from_the_tree_the_session_was_moved_into(repo, tmp_path, monkeypatch):
+    """claunch-rmzpr: the daemon's move carries the run slots but leaves the
+    record's ``run_cwd`` at the directory the gate was asked in. The round's
+    next ``refresh-location`` runs from the new tree, with that same record."""
+    from argparse import Namespace
+    from claude_launcher import cli_beads, cli_workspace, daemon_client, workspace_check
+    from claude_launcher.cflow2 import store
+    from claude_launcher.daemon import paths, work_location
+
+    selected, tree = repo
+    origin = tmp_path / "run"
+    origin.mkdir()
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    monkeypatch.setenv("CLAUNCH_SESSION", "w1")
+    monkeypatch.setattr(paths, "session_dir", lambda _name: session_dir)
+    monkeypatch.setattr(cli_beads, "resolve", lambda _cwd: SimpleNamespace(db=str(tmp_path / "board.db")))
+    monkeypatch.setattr(daemon_client, "connect", lambda: object())
+    monkeypatch.setattr(workspace_check, "occupancy_axis", lambda *args, **kwargs: workspace_check.Axis("occupancy", True, "clear"))
+    move = {"repository": str(selected), "worktree": str(tree), "branch": "w1-feature",
+            "base": "w1-feature", "base_hash": _git(tree, "rev-parse", "HEAD"),
+            "run_cwd": str(origin), "board_cwd": str(origin)}
+    state = {"status": "running", "data": {"workspace_move": move},
+             "result": {"branch-setup": {"outcome": "ok", "value": {**move, "mode": "reuse"}}}}
+
+    class Run:
+        def __init__(self, cwd, scope):
+            # the slots travelled with the session: the run is read from the new tree
+            assert cwd == str(tree) and scope == "w1"
+
+        def load_state(self):
+            return state
+
+    monkeypatch.setattr(store, "RunStore", Run)
+    work_location.write("w1", {**move, "issue": "", "board_db": str(tmp_path / "board.db")})
+    monkeypatch.chdir(tree)
+    assert work_location.read("w1")["run_cwd"] == str(origin)
+    assert cli_workspace._cmd_refresh_location(Namespace()) == 0
+    # the record is not rewritten: run_cwd stays where the run was started
+    assert work_location.read("w1")["run_cwd"] == str(origin)
+    assert work_location.validated("w1", str(tree)) == str(tree)
+    assert work_location.validated("w1", str(origin)) == str(tree)
+    # a directory that is neither is still refused
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    with pytest.raises(work_location.WorkLocationError):
+        work_location.validated("w1", str(elsewhere))
+
+
 def test_cross_repository_location_is_checked_against_original_issue(repo, tmp_path, monkeypatch):
     from argparse import Namespace
     from claude_launcher import cli_beads, cli_workspace, daemon_client, workspace_check
