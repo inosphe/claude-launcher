@@ -772,9 +772,11 @@ def test_ready_lists_a_carried_green_with_the_base_it_was_measured_on(store):
                    (BASE2, REPO, "B"))
     assert store.ready(current_base=lambda co, t: BASE2) == [
         {"repo": REPO, "issue": "A", "tip": TIP_A,
-         "train_ref": "refs/claunch/train/%s/1" % BASE, "tree": "t1", "base": BASE},
+         "train_ref": "refs/claunch/train/%s/1" % BASE, "tree": "t1", "base": BASE,
+         "skipped_prefix": []},
         {"repo": REPO, "issue": "B", "tip": TIP_B,
-         "train_ref": "refs/claunch/train/%s/1" % BASE2, "tree": "t2", "base": BASE2}]
+         "train_ref": "refs/claunch/train/%s/1" % BASE2, "tree": "t2", "base": BASE2,
+         "skipped_prefix": []}]
 
 
 def test_deferred_base_move_keeps_the_train_and_its_greens_for_the_advance_check(store):

@@ -1086,12 +1086,12 @@ class Store:
             if not base:
                 continue
             skipped: List[Dict[str, str]] = []
-            prefix = []
+            prefix: List[Tuple[Dict[str, Any], List[Dict[str, str]]]] = []
             for c in cands:
                 if c["state"] in SKIPPED_STATES:
                     # Its verdict is in, so the tree behind it was built
                     # without it (a train never takes these states) -- the walk
-                    # goes on. The row is carried on the rows it steps over to.
+                    # goes on. Only the rows *after* it carry it as skipped.
                     skipped.append({"issue": c["issue"], "state": c["state"]})
                     continue
                 if c["state"] != "green" or base not in (c["base"], c["valid_base"]):
@@ -1101,13 +1101,15 @@ class Store:
                     # walk steps over: its tree is not ``base`` + itself, so the
                     # leader's compare 4 would miss after master advanced.
                     break
-                prefix.append(c)
-            for c in prefix:
+                prefix.append((c, [dict(s) for s in skipped]))
+                if skipped:
+                    # One green after a step-over is the whole list: a second
+                    # was measured on ``base`` too, and the two do not compose.
+                    break
+            for c, carried in prefix:
                 out.append({"repo": common, "issue": c["issue"], "tip": c["tip"],
                             "train_ref": c["ref"], "tree": c["tree"], "base": c["base"],
-                            "skipped_prefix": [dict(s) for s in skipped]})
-                if skipped:
-                    break
+                            "skipped_prefix": carried})
         return out
 
 
