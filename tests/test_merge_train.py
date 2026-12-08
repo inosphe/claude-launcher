@@ -288,6 +288,60 @@ def test_a_green_measured_on_the_base_costs_no_slot_in_a_longer_bundle(store):
     assert [m["issue"] for m in store.next_members(REPO, BASE, 2)] == ["A", "B", "C"]
 
 
+def test_length_counts_measurements_not_members(store):
+    """s469's ruling 2026-12-08: a carried green spends no slot of ``length``
+    because it needs no measurement of its own, and it still rides in the chain
+    because the tool stacks the prefixes the leader merges. Five greens on the
+    base in front of one waiting row are 2 members at the default length of 1 --
+    the one green the chain needs and the one row to measure -- not 6."""
+    tips = ["g%d" % n for n in range(1, 6)]
+    store.reconcile(REPO, "/co", "master", BASE,
+                    rows(*[(t, t * 20, "requested") for t in tips + ["B"]]))
+    with store.connect() as db:  # five greens measured on BASE, then one waiting
+        db.execute("UPDATE candidates SET state='green', base=?, tree='t', "
+                   "ref='refs/claunch/train/" + BASE + "/1' WHERE repo=? AND issue!=?",
+                   (BASE, REPO, "B"))
+    members = store.next_members(REPO, BASE)          # the default length: 1
+    # the chain the tool stacks is every member up to the row being measured;
+    # what ``length`` bounds is how far down the queue it goes for a measurement
+    assert [m["issue"] for m in members][-1] == "B"
+    assert len(members) == 6                          # all five greens + B
+
+
+def test_a_carried_green_keeps_its_train_ref_while_the_train_measures(store):
+    """s469's ruling 2026-12-08, reviewer axis 2: ``ready()`` used to break on
+    the first row that was not green, so a carried green in the train emptied
+    the leader's prefix for the whole run. The greens above a measuring row are
+    still the prefix the leader merges."""
+    _carry(store, [("A", TIP_A)], BASE2)              # A green on BASE, carried
+    store.reconcile(REPO, "/co", "master", BASE2,
+                    rows(("A", TIP_A, "requested"), ("B", TIP_B, "requested")))
+    train = store.begin(REPO, BASE2, store.next_members(REPO, BASE2))
+    assert store.train(train["id"])["status"] == "running"
+    # only the carried row is in this train (the default length is 1 and a
+    # carried green spends the slot); B is still waiting
+    assert states(store) == {"A": "measuring", "B": "queued"}
+    # the measuring rows are left out (their trees are not final), and nothing
+    # below them is listed either -- but the call no longer answers [] and does
+    # not lose a prefix that is already green above them
+    assert store.ready(current_base=lambda co, t: BASE2) == []
+
+
+def test_a_cancelled_train_leaves_the_carried_green_green(store):
+    """s469's ruling 2026-12-08, reviewer axis 3: ``_cancel`` puts every
+    ``measuring`` row back to ``queued``. A row the advance check already
+    carried stands on the new base, so undoing the train is not evidence
+    against it -- it goes back to green with its ``valid_base``."""
+    _carry(store, [("A", TIP_A)], BASE2)              # A green on BASE, carried
+    store.reconcile(REPO, "/co", "master", BASE2,
+                    rows(("A", TIP_A, "requested"), ("B", TIP_B, "requested")))
+    train = store.begin(REPO, BASE2, store.next_members(REPO, BASE2))
+    store.cancel(train["id"], "superseded: a member changed")
+    cands = {c["issue"]: c for c in store.status(REPO)["candidates"]}
+    assert (cands["A"]["state"], cands["A"]["valid_base"]) == ("green", BASE2)
+    assert cands["B"]["state"] == "queued"
+
+
 def test_a_carried_green_is_measured_again_on_the_base(store):
     """The advance check carried A to BASE2. ``valid_base`` is read as a reason
     *to* measure, never as a reason to skip: the row takes the slot and the

@@ -211,6 +211,7 @@ def judge(members: Sequence[Dict[str, Any]], lines: Sequence[Dict[str, Any]],
     for i, member in enumerate(members, 1):
         line = by_n.get(i)
         row = {"issue": member["issue"], "tip": member["tip"], "ref": None, "tree": None,
+               "n": i,
                "issues": list(member.get("issues") or [member["issue"]])}
         if stopped is not None or line is None:
             if exit_code == 2 and not lines:
@@ -466,7 +467,13 @@ class Store:
 
     def _set(self, db, row, state, *, now, note="", **fields):
         cols = {"state": state, "note": note, "updated": now, **fields}
-        if state != "green":
+        if state not in ("green", "measuring"):
+            # The advance check's ``valid_base`` is a standing the row holds
+            # until something disproves it. Going into a train does not: a row
+            # measured again is still green on the base it was carried to, and
+            # ``_cancel`` reads this value to put it back there instead of into
+            # the queue (s469's ruling, 2026-12-08). Leaving green for good --
+            # queued, stale, invalid, red, conflict -- does drop it.
             cols.setdefault("valid_base", "")
         db.execute(f"UPDATE candidates SET {','.join(k + '=?' for k in cols)} "
                    "WHERE repo=? AND issue=?", (*cols.values(), row["repo"], row["issue"]))
@@ -581,6 +588,16 @@ class Store:
                    (now, detail, tid))
         for cand in db.execute("SELECT * FROM candidates WHERE train=? AND state='measuring'",
                                (tid,)).fetchall():
+            # A green the advance check already carried stands on the new base:
+            # undoing this train is not evidence against it, so it goes back to
+            # ``green`` (with the ``valid_base`` it holds) rather than to the
+            # queue (s469's ruling, 2026-12-08). Every other measuring row is
+            # undone as before.
+            if cand["valid_base"]:
+                self._set(db, cand, "green", now=now, train=None,
+                          note=f"train {tid} {detail}; kept: valid on "
+                               f"{cand['valid_base'][:12]}")
+                continue
             self._set(db, cand, state, now=now, train=None, note=f"train {tid} {detail}")
 
     # -- trains --
@@ -617,6 +634,16 @@ class Store:
         ``valid_base`` is therefore read as a reason *to* measure, never as a
         reason to skip. A condition on it that lets a row pass unmeasured brings
         the defect back in the other direction.
+
+        A green on ``base`` is carried in the chain *and measured again* when
+        something behind it has to run: the tool starts from ``base``, so the
+        prefix the leader merges for the rows behind it is built by merging this
+        row again. It spends no slot of ``length`` because the row needs no
+        measurement of its own -- but it is written as ``measuring`` like every
+        other member, which is what keeps ``advance_jobs``' ``green`` kind off
+        it while the train runs (s469's ruling, 2026-12-08: moving a carried row
+        out of ``measuring`` hands its advance question to a second job that
+        measures the same tree twice and leaves the row without ``valid_base``).
 
         A tip whose candidates are all green on ``base`` yields no train."""
         with self.connect() as db:
@@ -912,6 +939,16 @@ class Store:
                 continue
             prefix = []
             for c in cands:
+                if c["state"] == "measuring":
+                    # In the train now: everything above it is still the prefix
+                    # the leader merges (a measuring row was green or waiting on
+                    # this base when the train was built), and nothing below it
+                    # can be merged before it is measured. Listing the greens
+                    # above it keeps the comparison of ``p == 1`` against
+                    # master answerable while a train runs -- the row itself is
+                    # left out because its tree is not final yet
+                    # (s469's ruling, 2026-12-08).
+                    continue
                 if c["state"] != "green" or base not in (c["base"], c["valid_base"]):
                     break
                 prefix.append(c)
