@@ -128,7 +128,9 @@ def _judge_chart(tmp_path, verdict: str):
     file (what ``pending_verdict.py`` prints), and the guarded set."""
     payload = tmp_path / "verdict.json"
     payload.write_text(json.dumps({"verdict": verdict, "why": "test"}), encoding="utf-8")
-    path = str(payload).replace("'", "")
+    # Forward slashes: the path goes inside a double-quoted YAML scalar, where
+    # a Windows backslash (``C:\t\...``) is read as an escape and refused.
+    path = payload.as_posix().replace("'", "")
     body = """
     nodes:
       seed:

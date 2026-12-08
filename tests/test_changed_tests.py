@@ -1111,7 +1111,9 @@ def test_a_train_names_the_basetemp_in_the_command(monkeypatch):
     flags = [a for a in cmd if a.startswith("--basetemp=")]
     assert len(flags) == 1, cmd
     path = flags[0].split("=", 1)[1]
-    root = str(changed_tests.basetemp_root())
+    # ``session_basetemp`` writes the root with forward slashes (``C:/t``);
+    # ``str()`` of the root is ``C:\t`` on Windows.
+    root = changed_tests.basetemp_root().as_posix()
     assert path.startswith(f"{root}/train-abc123c"), path
     # The same name the prune will glob: `<session>c*`.
     assert path.rsplit("/", 1)[1].startswith("train-abc123c")
@@ -2816,10 +2818,12 @@ def test_an_edited_src_file_is_the_only_one_parsed_again_and_is_never_stale(repo
 
     target = repo / "src" / "pkg" / "facade.py"
     stat = target.stat()
-    text = target.read_text()
+    # Bytes, not text: ``write_text`` turns LF into CRLF on Windows,
+    # which changes the size and the content the parser is handed.
+    text = target.read_bytes().decode("utf-8")
     swapped = text.replace("deep", "mesh")            # same length, other import
     assert len(swapped) == len(text) and swapped != text
-    target.write_text(swapped)
+    target.write_bytes(swapped.encode("utf-8"))
     os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     _forget_src_importers()
     parsed = _parse_counter(monkeypatch)
@@ -6299,8 +6303,13 @@ def test_with_tail_and_full_run_without_a_budget(repo, gate, capsys):
 #: A pass that outlives a budget of a few seconds. ``FAILED`` names what it
 #: prints when SIGINT stops it, the way pytest prints its summary then.
 _SLOW_PASS = """\
-import signal, sys, time
+import os, signal, sys, time
 failed = sys.argv[1:2]
+if os.name == "nt":
+    # stop_tree sends no SIGINT on Windows (it kills at once), so the
+    # failure has to be on the output before the cutoff to be seen.
+    for n in failed:
+        print("FAILED " + n + " - AssertionError: boom", flush=True)
 def stop(*_):
     for n in failed:
         print("FAILED " + n + " - AssertionError: boom")
