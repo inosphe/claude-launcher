@@ -299,14 +299,24 @@ def cached() -> Optional[dict]:
     caller must be one that can live with that, and the RAG queue's producers
     are (the watcher re-reads the file every tick in a worker).
 
-    ``None`` means no thread has read the file in this process yet. It is a
-    copy, like :func:`load`.
+    ``None`` means this answer is **unknown**, not "off": no thread has read
+    the file in this process yet, or the parse on hand belongs to a different
+    settings file. Callers fold ``None`` into their own "cannot tell" branch,
+    so a caller that must not act on a guess keeps its ordinary path.
+
+    The path check is :func:`_current`'s (``snap[1] == p``): without it a
+    process whose launcher home changed would hand a loop-side caller the
+    previous home's document. A test process changes home once per test, so
+    the stale parse would outlive the home it was read from
+    (claunch-tcbh5 review).
     """
     snap = _fresh
     if snap is None:
         return None
     hit = snap[2]
     if hit is None:
+        return None
+    if snap[1] != path():
         return None
     return _copy_doc(hit[1])
 

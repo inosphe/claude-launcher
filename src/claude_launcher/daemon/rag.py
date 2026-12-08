@@ -1738,10 +1738,16 @@ class RagService:
           own ``config``) — the ordinary read is already loop-safe;
         · off the loop — the ordinary read, unchanged;
         · on the loop with the file-backed config — the store's cache, which
-          every worker read refreshes, so no file is opened here. A cache with
-          nothing in it answers "not configured": the watcher's first tick
-          reads the file in its worker and its catch-up queues the corpora,
-          so the request this drops is covered.
+          hands out the last parse any thread made without reading. A cache
+          with nothing in it, or one read under another home, answers "not
+          configured" — ``None`` here means *unknown*, not *off*, and this
+          branch treats it the same way. The request it drops is recovered by
+          the watcher's catch-up, which queues every known board when the
+          ``rag:`` block turns up filled in; it does not read the file on the
+          loop to get there (claunch-tcbh5 review measured the boot tick:
+          eleven loop-thread ``store.load`` calls, all from
+          ``_watch_loop/configured``, ``_watch_loop/watch_interval`` and
+          ``_consume/ensure_sync``).
         """
         if self._config is not store.rag_config or not store._on_loop_thread():
             return self.configured()

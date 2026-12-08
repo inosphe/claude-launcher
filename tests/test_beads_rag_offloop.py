@@ -299,3 +299,23 @@ def test_the_store_cache_hands_out_a_copy_and_never_reads(tmp_path, monkeypatch)
     assert first is not None and first["rag"]["base_url"] == "http://a/v1"
     first["rag"]["base_url"] = "http://changed/v1"
     assert store.cached()["rag"]["base_url"] == "http://a/v1"
+
+
+def test_cached_answers_nothing_for_another_home(tmp_path, monkeypatch):
+    """A parse read under one home is not served under another.
+
+    :func:`store._current` re-reads when ``snap[1] != path()``; ``cached``
+    answers from the cache without reading, so it has to make the same check
+    itself. Without it a process whose launcher home changed hands the
+    previous home's document to a loop-side caller — and in this repository
+    every test changes home in the same process, with no fixture that empties
+    ``_fresh`` (claunch-tcbh5 review, reproduced before the fix).
+    """
+    store.update(lambda doc: doc.update({"rag": {"api_key": "FROM-TEST-A"}}))
+    assert store.cached()["rag"]["api_key"] == "FROM-TEST-A"
+
+    other = tmp_path / ".other-home"
+    other.mkdir()
+    monkeypatch.setenv("CLAUDE_LAUNCHER_HOME", str(other))
+
+    assert store.cached() is None, "home B answered with home A's rag settings"
