@@ -49,11 +49,16 @@ def _harmless_forms():
     ]
 
 
+#: ``delete`` is on the allow list since claunch-0h6d4, in the shapes
+#: spec_delete writes (``delete <ids> --dry-run`` / ``--force``). The argv
+#: these tests carry past a global is the shape that stays refused --
+#: ``--cascade`` -- so they still measure that the policy reads the verb
+#: and its flags behind every global, not that ``delete`` is refused.
 @pytest.mark.parametrize("transport", TRANSPORTS)
 def test_a_bd_global_in_front_does_not_carry_delete_past_the_policy(transport):
     leaked = [
         form for form in _forms()
-        if cli_beads.call_policy_reason(form + ["delete", "x-1", "--force"],
+        if cli_beads.call_policy_reason(form + ["delete", "x-1", "--cascade", "--force"],
                                         transport) is None
     ]
     assert leaked == [], f"{transport}: delete allowed behind {leaked}"
@@ -180,7 +185,7 @@ ATTACHED_FORMS = (
 def test_an_attached_short_global_does_not_carry_delete_past_the_policy(
         transport, form):
     assert cli_beads.call_policy_reason(
-        form + ["delete", "x-1", "--force"], transport) is not None
+        form + ["delete", "x-1", "--cascade", "--force"], transport) is not None
 
 
 @pytest.mark.parametrize("transport", TRANSPORTS)

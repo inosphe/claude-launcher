@@ -333,6 +333,21 @@ BOARD_CALL_ALLOWED: Tuple[dict, ...] = (
                "allowed -- see BOARD_CALL_ALLOWED_FLAGS",
     },
     {
+        "verb": "delete",
+        "call_sites": "code",
+        "where": "spec_delete.py:preview (['delete', <ids>, '--dry-run']) "
+                 "and :execute (['delete', <ids>, '--force']), reached from "
+                 "the Fleet epic manager's 「에픽 삭제」 "
+                 "(daemon/fleet_api.py epic_delete) and `claunch spec delete`",
+        "why": "a workspec's issues (external_ref spec:<name>:*) are removed "
+               "so the same spec name can be imported again: a closed issue "
+               "still matches workspec_import's lookup (list --all), so "
+               "closing does not free the name (claunch-0h6d4). Only the "
+               "shape with an explicit id list and --dry-run or --force is "
+               "allowed -- see BOARD_CALL_ALLOWED_FLAGS and "
+               "BOARD_CALL_REQUIRED_FLAGS",
+    },
+    {
         "verb": "init",
         "call_sites": "migration",
         "where": "cli_beads.py:init_plan, plan()'s rebuild; the "
@@ -450,12 +465,34 @@ BOARD_CALL_ALLOWED_FLAGS: dict = {
     # sensitive agent context") and infrastructure records to a file the
     # caller chose, so they are left out of the shape.
     "export": ("-o", "--output", "--json"),
+    # ``delete``: spec_delete writes ``delete <id>... --dry-run`` (the
+    # preview) and ``delete <id>... --force`` (the deletion), both with
+    # ``--json``. ``--cascade`` deletes whatever depends on the named ids,
+    # recursively -- issues nobody listed -- and ``--from-file`` takes the
+    # id list out of the argv a reader (and this check) can see, so both are
+    # outside the shape.
+    "delete": ("--dry-run", "--force", "-f", "--json"),
+}
+
+#: Options at least one of which a verb's call must carry, by verb. Read
+#: after :data:`BOARD_CALL_ALLOWED_FLAGS`: that table says which options may
+#: appear, this one which must. ``delete`` without either flag is bd's
+#: undecided form (it previews, or fails on an outside dependent, depending
+#: on the board) and no caller here writes it, so it stays refused.
+BOARD_CALL_REQUIRED_FLAGS: dict = {
+    "delete": ("--dry-run", "--force", "-f"),
 }
 
 #: The reason text for a refused flag of an allowed verb, by verb. Separate
 #: from the tuples above so the two refusals (a flag that is not in the
 #: shape, and a flag named as destructive) do not read as one.
 BOARD_CALL_FLAG_REFUSAL: dict = {
+    "delete": (
+        "'delete' is allowed only as `delete <id>... --dry-run` or "
+        "`delete <id>... --force`, the shapes spec_delete writes (the Fleet "
+        "epic manager's 에픽 삭제 and `claunch spec delete`). --cascade would "
+        "delete issues nobody named and --from-file hides the id list"
+    ),
     "export": (
         "export is allowed only as `export -o <file>`, the shape the search "
         "corpus writes (daemon/search_anything.py). --all, "
@@ -910,6 +947,14 @@ def call_policy_reason(args: Sequence[str],
             return f"{stray} is not the shape claunch runs. " + (
                 str(BOARD_CALL_FLAG_REFUSAL[verb])
             )
+    required = BOARD_CALL_REQUIRED_FLAGS.get(verb)
+    if required is not None:
+        given = {w.split("=", 1)[0] for w in rest if w.startswith("-")}
+        if not given & set(required):
+            return (f"{verb!r} carries none of {', '.join(required)}. "
+                    + str(BOARD_CALL_FLAG_REFUSAL[verb]))
+        if not [w for w in rest if not w.startswith("-")]:
+            return f"{verb!r} names no issue id. " + str(BOARD_CALL_FLAG_REFUSAL[verb])
     return None
 
 

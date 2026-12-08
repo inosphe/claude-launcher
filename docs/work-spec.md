@@ -436,6 +436,26 @@ shared 를 고를 때 감수하는 충돌은 다음과 같다.
 | 닫힌 범위에 미완료 선행이 새로 생김 | 의존을 쓰지 않고 `warned` 행만 남긴다 |
 | 새 선행이 이미 닫혀 있음 | 평소처럼 쓴다 |
 
+### 같은 이름으로 다시 import — 명세의 이슈 삭제
+
+재import 검사는 같은 외부 참조의 이슈를 닫힌 것까지 찾아 재사용하거나 지문이 다르면 거절한다.
+그래서 import 한 명세를 버리고 같은 이름으로 처음부터 다시 올리려면 보드에서 그 명세의 이슈를
+지워야 한다. Fleet 「에픽 관리」의 「에픽 삭제」와 `claunch spec delete` 가 그 경로다
+(claunch-0h6d4, `src/claude_launcher/spec_delete.py`, 상세는 `docs/fleet.md` 7c절).
+
+- 대상: 외부 참조가 `spec:<name>:` 으로 시작하는 이슈 전부(에픽 포함). 이름이 접두사로 겹치는
+  다른 명세(`sz-m1` 과 `sz-m10`)는 `:` 까지 비교하므로 섞이지 않는다.
+- 거절: `in_progress` 이슈, 살아 있는 세션이 assignee 인 열린 이슈, 세트 밖 의존 이슈
+  (`--allow-outside` 로 명시하면 의존을 끊고 진행), 그 에픽의 살아 있는 스케줄러.
+- 확인: 명세 이름을 그대로 입력해야 실행된다(되돌릴 수 없다). CLI 는 `--yes` 가 그 입력이다.
+- 기록: 삭제 직전 대상 이슈의 전체 JSON(코멘트 포함)을
+  `<데몬 디렉터리>/spec-deletions/<workspace>-<name>-<UTC 시각>.json` 에 남긴다.
+
+```
+claunch spec delete sz-m1 --workspace shelter-zero-2          # 미리보기만(쓰기 없음)
+claunch spec delete sz-m1 --workspace shelter-zero-2 --yes    # 삭제
+```
+
 ### 실행기와 CLI
 
 ```
@@ -609,6 +629,7 @@ agent 판정을 한다. 웹만 막히고 CLI 로 새는 길을 남기지 않는�
 | 마일스톤 스케줄러·워커 워크플로, Fleet `milestone` 프리셋 | 구현됨, `docs/milestone.md`, `tests/test_milestone.py`·`test_milestone_workflows.py` (claunch-workspec-ready-dispatcher-uegb4.2) |
 | 웹 UI 에서 명세 검증·plan·import | 구현됨. 대시보드 Fleet 의 「명세 import」 모달(`web/static/spec-page.js`, `fleet-page.js`), API `POST /api/spec/check·plan·import`(`daemon/spec_api.py`), `tests/test_spec_api.py`, `tests/web/specpage_check.js` |
 | import 진행 표시·취소 | 구현됨(claunch-9rjap). API `/api/spec/import-jobs`(`daemon/spec_api.py`), `workspec_import.execute` 의 `progress`·`cancelled`, `tests/test_spec_api.py`, `tests/test_workspec_import.py`, `tests/web/specpage_check.js`. CLI 와 마일스톤 대기열의 진행 표시는 없다 |
+| 명세의 이슈 삭제(같은 이름 재import), `claunch spec delete` | 구현됨(claunch-0h6d4). `src/claude_launcher/spec_delete.py`, API `/api/fleet/epics/<spec>/delete-preview·delete`(`daemon/fleet_api.py`), `tests/test_spec_delete.py` |
 | 서브롤 stance 를 브리핑에 싣기(현재는 태스크 앞 prompt 로 대신함) | 후속 작업. 관련: `claunch-a6azt` |
 | gds6 issue-gen 이 이 명세를 직접 내보내는 출력기 | gds6 브랜치 `s90-gds6-workspec-export` 에 있음, gds6 master 미머지(`claunch-j8hhs`) |
 | 참고 자료 파일을 세션 워크트리에 복사하는 방식 | 미정 |
