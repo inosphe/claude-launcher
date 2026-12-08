@@ -112,8 +112,23 @@ def judge(tip: str, commits: Set[str], prs: Iterable[Dict[str, Any]]) -> Dict[st
 
 
 def _git(cwd: str, *args: str) -> str:
+    """One read-only git call, decoded as utf-8 (claunch-sw8kg).
+
+    ``text=True`` without ``encoding`` decodes with the process locale -- cp949
+    on this machine -- so a commit subject in UTF-8 killed the reader thread and
+    left ``stdout`` None, and the ``.strip()`` below raised AttributeError
+    instead of the ``CalledProcessError``/``ValueError`` main() knows how to read.
+    """
     out = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True,
-                         check=True)
+                         encoding="utf-8", check=True)
+    if out.stdout is None:
+        # The reader thread died decoding; its exception went with it, so the
+        # reason is assembled here. This is "could not read", which main()
+        # turns into CANNOT_TELL -- never an empty string, which would read as
+        # "git said nothing" to every caller below.
+        why = (out.stderr or "").strip().splitlines()[-1:] or [""]
+        raise ValueError(f"git output could not be decoded as utf-8 "
+                         f"(exit {out.returncode}): {why[0]}")
     return out.stdout.strip()
 
 
@@ -138,12 +153,28 @@ def resolve_base(cwd: str, branch: str, given: Optional[str]) -> Tuple[str, str]
 
 
 def _gh_prs(cwd: str, branch: str, repo: Optional[str]) -> List[Dict[str, Any]]:
+    """The branch's pull requests, as ``gh`` prints them (claunch-sw8kg).
+
+    ``encoding="utf-8"`` is on the call because the branch name and the PR
+    titles go through the child's stdout, and cp949 is this machine's locale.
+
+    The ``or "[]"`` this used to carry was the worst fold in the gate: a reader
+    thread that died left ``stdout`` None, None became an empty list, and
+    ``judge`` read "no pull request of a closed-unmerged head is in the range"
+    as ``land``. An unread answer that turns into a definite verdict is the
+    failure this gate exists to prevent, so None raises here and main() reports
+    CANNOT_TELL.
+    """
     cmd = ["gh", "pr", "list", "--head", branch, "--state", "all", "--limit", "100",
            "--json", PR_FIELDS]
     if repo:
         cmd += ["-R", repo]
-    out = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=True,
-                         timeout=60)
+    out = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                         encoding="utf-8", check=True, timeout=60)
+    if out.stdout is None:
+        why = (out.stderr or "").strip().splitlines()[-1:] or [""]
+        raise ValueError(f"gh output could not be decoded as utf-8 "
+                         f"(exit {out.returncode}): {why[0]}")
     data = json.loads(out.stdout or "[]")
     if not isinstance(data, list):
         raise ValueError(f"gh pr list printed {type(data).__name__}, not a list")

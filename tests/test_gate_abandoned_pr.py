@@ -305,3 +305,74 @@ def test_merge_ready_imports_the_shared_module_from_its_own_checkout(tmp_path):
     assert out.returncode == 0, out.stderr
     assert Path(out.stdout.strip()) == (ROOT / "src" / "claude_launcher" / "gates"
                                         / "integration_target.py")
+
+
+# ── a child whose output cp949 cannot decode (claunch-sw8kg) ────────────────
+#
+# `subprocess.run(text=True)` with no `encoding=` decodes with the process
+# locale -- cp949 on this machine. When the child prints UTF-8 the reader
+# thread dies and `stdout` is None; the caller sees `AttributeError`, not
+# `ValueError`. It is harmless where the exception escapes into main()'s
+# `cannot tell` catch; it is a wrong *verdict* where a None is folded into an
+# empty answer and judged. `_gh_prs` was that second kind: `json.loads(out.stdout
+# or "[]")` read None as "no pull requests", which is the input `judge` turns
+# into a definite `land`.
+
+
+def test_a_git_read_that_decoded_to_nothing_is_cannot_tell(repo, monkeypatch, capsys):
+    """`_git` must not raise `AttributeError` at a reader that gives up."""
+    real = subprocess.run
+
+    def half_dead(argv, **kw):
+        done = real(argv, **kw)
+        if "rev-list" in argv:
+            done.stdout = None
+        return done
+
+    monkeypatch.setattr(gate.subprocess, "run", half_dead)
+    code, out, err = _run_default(repo, [], capsys)
+    assert code == gate.CANNOT_TELL
+    assert "cannot tell" in err
+    assert out.strip() == "", "판정을 읽지 못했는데 판정문이 나갔다"
+
+
+def test_the_git_read_asks_for_utf8(repo, monkeypatch):
+    """The reason has to be spent where the read happens, not only where the
+    exception surfaces: an `encoding` on the call is what the defect is."""
+    seen = []
+
+    def record(argv, **kw):
+        seen.append(kw)
+        return subprocess.CompletedProcess(argv, 0, stdout="x\n", stderr="")
+
+    monkeypatch.setattr(gate.subprocess, "run", record)
+    gate._git(str(repo), "rev-parse", "HEAD")
+    assert seen[0].get("encoding") == "utf-8"
+
+
+def test_an_unreadable_pr_list_is_cannot_tell_not_land(repo, monkeypatch, capsys):
+    """The dangerous fold: None -> "[]" -> `judge` sees no pull requests at all,
+    and "no pull request of a closed-unmerged head is in the range" is `land`.
+
+    A round that lands on an unread answer is the failure this gate exists to
+    prevent, spelled backwards."""
+    head = _commit(repo, "1\n")
+    dead = subprocess.CompletedProcess(["gh"], 0, stdout=None, stderr="")
+    monkeypatch.setattr(gate.subprocess, "run", lambda argv, **kw: dead)
+    code = gate.main(["--repo", str(repo), "--base", "master", "--branch", "work"])
+    captured = capsys.readouterr()
+    assert code == gate.CANNOT_TELL, captured.out
+    assert "verdict:" not in captured.out, captured.out
+    assert head  # the commit exists; the answer is simply unreadable
+
+
+def test_the_pr_read_asks_for_utf8(repo, monkeypatch):
+    seen = []
+
+    def record(argv, **kw):
+        seen.append(kw)
+        return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+    monkeypatch.setattr(gate.subprocess, "run", record)
+    gate._gh_prs(str(repo), "work", None)
+    assert seen[0].get("encoding") == "utf-8"
