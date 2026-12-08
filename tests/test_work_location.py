@@ -76,7 +76,7 @@ def test_activate_requires_user_choice_and_keeps_run_board(tmp_path, monkeypatch
     monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", json.dumps(move))
     assert cli_workspace._cmd_verify_location(argparse.Namespace()) == 0
     monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", json.dumps({**move, "branch": "wrong"}))
-    assert cli_workspace._cmd_verify_location(argparse.Namespace()) == 2
+    assert cli_workspace._cmd_verify_location(argparse.Namespace()) == 1
 
 
 def test_invalid_saved_location_refuses_landing_gates(tmp_path, monkeypatch):
@@ -140,7 +140,7 @@ def test_verify_location_reads_a_missing_field_as_null(tmp_path, monkeypatch):
         monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", json.dumps(reported))
         assert verify() == 0, reported
     monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", json.dumps({"worktree": str(tmp_path / "other")}))
-    assert verify() == 2
+    assert verify() == 1
     for bad in ("null", "[]", "\"x\"", "{"):
         monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", bad)
         assert verify() == 2, bad
@@ -165,9 +165,9 @@ def test_verify_location_reads_an_empty_or_unset_move_as_no_data(tmp_path, monke
     monkeypatch.setattr(work_location, "validated", lambda session, cwd: record["worktree"])
     monkeypatch.setattr(cli_beads, "resolve", lambda cwd: SimpleNamespace(db=record["board_db"]))
     monkeypatch.delenv("CFLOW_DATA_WORKSPACE_MOVE", raising=False)
-    assert verify() == 2
+    assert verify() == 1
     monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", "")
-    assert verify() == 2
+    assert verify() == 1
 
 
 def test_verify_location_with_a_saved_location_still_refuses_a_partial_report(tmp_path, monkeypatch):
@@ -184,9 +184,35 @@ def test_verify_location_with_a_saved_location_still_refuses_a_partial_report(tm
     monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", json.dumps(move))
     assert verify() == 0
     monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", json.dumps({}))
-    assert verify() == 2
+    assert verify() == 1
     monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", json.dumps({**move, "worktree": str(tmp_path / "other")}))
-    assert verify() == 2
+    assert verify() == 1
     partial = {key: value for key, value in move.items() if key != "run_cwd"}
     monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", json.dumps(partial))
-    assert verify() == 2
+    assert verify() == 1
+
+
+def test_verify_location_reads_the_key_the_step_names(tmp_path, monkeypatch):
+    """claunch-jj0ts: improv-worker-v2 checks each restore attempt in
+    workspace_restore (``--data workspace_restore``) and leaves workspace_move
+    alone until the check passes."""
+    monkeypatch.setenv("CLAUNCH_SESSION", "s1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(paths, "session_dir", lambda session: tmp_path / session)
+    (tmp_path / "s1").mkdir()
+    record = _record(tmp_path)
+    work_location.write("s1", {**record, "issue": ""})
+    monkeypatch.setattr(work_location, "validated", lambda session, cwd: record["worktree"])
+    monkeypatch.setattr(cli_beads, "resolve", lambda cwd: SimpleNamespace(db=record["board_db"]))
+    move = {key: record[key] for key in cli_workspace._LOCATION_FIELDS}
+    nulls = {key: None for key in cli_workspace._LOCATION_FIELDS}
+    monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", json.dumps(nulls))
+    monkeypatch.setenv("CFLOW_DATA_WORKSPACE_RESTORE", json.dumps(move))
+    parser = argparse.ArgumentParser()
+    cli_workspace.register(parser.add_subparsers())
+    args = parser.parse_args(["workspace", "verify-location", "--data", "workspace_restore"])
+    assert args.func(args) == 0
+    assert parser.parse_args(["workspace", "verify-location"]).data == "workspace_move"
+    # the default key is still workspace_move: its nulls do not match the saved location
+    assert cli_workspace._cmd_verify_location(argparse.Namespace()) == 1
+    assert cli_workspace._cmd_verify_location(argparse.Namespace(data="workspace_move")) == 1
