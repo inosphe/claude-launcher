@@ -309,7 +309,8 @@ def test_a_lease_sends_each_phase_with_commands_and_masked_output(tmp_path, monk
     assert asyncio.run(run.run()) == "accepted"
     phases = [p["phase"] for p in store.lease_phases("l-log")]
     assert phases == ["fetching", "checkout", "setup", "testing", "reporting"]
-    setup = store.read_lease("l-log", "setup", 0)["text"]
+    # The command's own output keeps its line ends: "\r\n" on Windows.
+    setup = store.read_lease("l-log", "setup", 0)["text"].replace("\r\n", "\n")
     # A slot checkout logs why setup runs ahead of the command (claunch-i5bqz.41).
     first, second = setup.split("\n", 2)[:2]
     assert first.startswith("[setup runs: ") and first.endswith("]") and second.startswith("$ ")
@@ -366,13 +367,14 @@ def test_a_running_commands_output_reaches_the_daemon_before_it_ends(tmp_path):
     store = _store(tmp_path)
 
     def on_piece(phase, text):
-        if phase == "setup" and "setup started\n" in text:
+        if phase == "setup" and "setup started" in text:
             signal.touch()
 
     run = _waiting_lease(tmp_path, store, on_piece, setup=[sys.executable, "-c", script])
     assert asyncio.run(run.run()) == "accepted"
     assert run.outcome == "passed"
-    setup = store.read_lease("l-live", "setup", 0)["text"]
+    # The command's own output keeps its line ends: "\r\n" on Windows.
+    setup = store.read_lease("l-live", "setup", 0)["text"].replace("\r\n", "\n")
     assert "setup started\n" in setup and "[exit 0 after " in setup
     assert "1 passed" in store.read_lease("l-live", "testing", 0)["text"]
 

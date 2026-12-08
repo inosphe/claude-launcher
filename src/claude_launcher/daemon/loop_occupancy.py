@@ -142,16 +142,19 @@ def _where(filename: str) -> str:
     Cached by filename: this runs inside the signal handler, and the set of
     files the loop executes is small, so the relpath is paid once per file.
     """
+    # The answer is always '/'-separated: the categorisers below split on
+    # '/', and on Windows a frame's file may carry either separator.
     if filename.startswith(_PKG_ROOT):
-        return os.path.relpath(filename, os.path.dirname(_PKG_ROOT))
-    mark = "site-packages" + os.sep
-    if mark in filename:
-        return filename.split(mark, 1)[1]
+        return os.path.relpath(filename, os.path.dirname(_PKG_ROOT)).replace(os.sep, "/")
+    path = filename.replace(os.sep, "/")
+    mark = "site-packages/"
+    if mark in path:
+        return path.split(mark, 1)[1]
     # A relative checkout path (``src/claude_launcher/...``) still names the
     # package; keep the part from ``claude_launcher/`` on.
-    idx = filename.find("claude_launcher" + os.sep)
+    idx = path.find("claude_launcher/")
     if idx >= 0:
-        return filename[idx:]
+        return path[idx:]
     return os.path.basename(filename)
 
 

@@ -22,6 +22,24 @@ def _fresh_pools(monkeypatch):
     executor_meter._METERS.clear()
 
 
+def _thread_clock_step(budget: float = 0.2) -> float:
+    """The smallest step ``time.thread_time()`` was seen to take.
+
+    ``get_clock_info`` does not say it: on Windows it reports 1e-07 for
+    ``GetThreadTimes()``, which moves in 15.625 ms ticks. A job's CPU read
+    off that clock can then exceed its wall time by up to one tick.
+    """
+    steps = []
+    prev = time.thread_time()
+    end = time.perf_counter() + budget
+    while time.perf_counter() < end and len(steps) < 3:
+        now = time.thread_time()
+        if now != prev:
+            steps.append(now - prev)
+            prev = now
+    return min(steps) if steps else 0.0
+
+
 def _burn(seconds: float) -> int:
     """Spend about ``seconds`` of this thread's CPU."""
     end = time.thread_time() + seconds
@@ -68,7 +86,9 @@ def test_jobs_are_counted_by_what_ran_and_who_submitted_it():
     assert a["calls"] == 3 and a["errors"] == 0
     # Three jobs of ~20 ms CPU each: the thread's own CPU, not wall time.
     assert 0.05 <= a["cpu_s"] <= 0.5
-    assert a["wall_s"] >= a["cpu_s"] * 0.9
+    # A coarse CPU clock (Windows) may credit each job up to one tick more
+    # than the wall time it took.
+    assert a["wall_s"] >= a["cpu_s"] * 0.9 - a["calls"] * _thread_clock_step()
     assert a["wait_s"] >= 0.0
 
     b = back[("test_executor_meter.shared_helper", "test_executor_meter.handler_b")]
