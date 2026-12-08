@@ -1127,7 +1127,9 @@ def test_emergency_merge_loops_until_the_person_turns_it_off(tmp_path):
     assert "--match-head-commit <tip>" in prompt and "headRefOid" in prompt
     assert "--force-with-lease=<branch>:<행의 tip>" in prompt
     # requirement 3/4: verification, ff-only sync, delayed sweep, LANDED comment
-    for word in ("git merge --ff-only origin/master", "claunch delayed-sweep enqueue",
+    # the PR remote is read from config, never assumed to be `origin` (#2230)
+    for word in ("git merge --ff-only <PR 원격>/<base>", "git config claunch.pr.remote",
+                 "claunch delayed-sweep enqueue",
                  "LANDED: emergency-merge", "landing: landed"):
         assert word in prompt
     # how to end it is told to the driver (requirement 7)
