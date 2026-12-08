@@ -1002,6 +1002,10 @@ def test_a_preview_ref_fails_as_a_cannot_tell_without_a_git_identity(
     _file_landing_receipt(repo, tip)
     for key in ("user.name", "user.email"):
         _git(repo, "config", "--unset", key)
+    # Git for Windows derives a name and address from the Windows account
+    # when no config gives one, so removing the config is not enough there;
+    # ``useConfigOnly`` turns that guess off on every platform.
+    _git(repo, "config", "user.useConfigOnly", "true")
     home = tmp_path / "bare-home"
     home.mkdir()
     for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_AUTHOR_NAME",
