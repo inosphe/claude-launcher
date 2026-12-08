@@ -12189,13 +12189,22 @@ function tpsSpan(secs) {
 }
 
 /* Local work in progress: "working 2m14s". The live board sees only the
-   shim's calls, so a harness running a tool (a build, a test run, a
-   permission prompt) has no call out and would otherwise read as idle
+   shim's calls, so a harness running a tool (a build, a test run, a long
+   shell command) has no call out and would otherwise read as idle
    (claunch-i6xl2.1); this names that state, and the elapsed time says how
    long it has lasted, which is the part a reader acts on. The clock is
    `last_activity_at` -- the last moment the screen changed in a way that was
    not an animation -- so it ages while a quiet command runs, which is the
    reading wanted here even though it is not the command's own runtime.
+   What this does NOT cover: a turn parked on a permission prompt. That is
+   the session waiting for a person, so the daemon reads it idle
+   (daemon/session.py `_compute_status`: the footer's "esc to interrupt"
+   marker is absent while a prompt waits, and only the marker overrides the
+   heuristic -- tests/test_session_status_marker.py pins the awaiting-input
+   case as idle). Overlay's `working` and `idle` therefore still share one
+   word for "parked on a prompt" and "nothing to do"; telling those apart
+   needs the daemon's status contract widened, which is separate work
+   (claunch-xzaza's LIMIT comment).
    Under ten seconds the turn is starting, not parked, and the overlay
    repaints twice a second; below that the word stands alone rather than
    counting seconds at a reader who does not need them. A record with no such
@@ -12235,7 +12244,11 @@ function tpsTooltip(t) {
        multiple the glance shows, and the median and its sample count behind
        it, so a reader can check the claim instead of trusting it. */
     const base = typeof tpsTtftBaseline === "function" ? tpsTtftBaseline(t) : null;
-    if (l.state === "waiting" && base !== null) {
+    /* Same guard as the glance: a live file from before `since` was carried
+       can say it is waiting with no start instant, and a ratio divided by an
+       unknown wait would print "NaNx". The baseline is named only when both
+       numbers are there (no-fake-number). */
+    if (l.state === "waiting" && base !== null && Number.isFinite(l.since_s)) {
       const ratio = (l.since_s * 1000) / base;
       const baseText = typeof ttftFmt === "function" ? ttftFmt(base) : `${Math.round(base)}ms`;
       lines.push(`this session's usual first token ${baseText}` +

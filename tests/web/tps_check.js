@@ -683,6 +683,26 @@ check("...and says nothing about a baseline it does not have",
       ctx.tooltip({ ...BASE, ttft_ms_n: 1, live: waitLive(3.2) })
         .split("\n")[1].startsWith("this session's usual"), false);
 
+/* A live file from before `since` was carried can say "waiting" with no
+   start instant. The glance already guards that (`tpsWaitBaselineText` returns
+   "" without a finite `since_s`), and the tooltip must give the same answer:
+   a ratio over an unknown wait would print "NaNx". claunch-xzaza review,
+   s7520-a. */
+check("a waiting file with no start instant draws no baseline line",
+      ctx.tooltip({ ...BASE, live: { window_s: 2, bin_s: 0.5, inflight: 1,
+                                     state: "waiting", rate: 0 } })
+        .split("\n").slice(0, 2).join("\n"),
+      "waiting for the first token (1 call in flight)\n" +
+      "last call 45s ago on deepseek-flash (HTTP 200)");
+check("...and the glance beside it says the same, in words rather than NaN",
+      ctx.text({ ...BASE, live: { window_s: 2, bin_s: 0.5, inflight: 1,
+                                  state: "waiting", rate: 0 } }),
+      "waiting");
+check("neither one ever produces NaN in the tooltip",
+      ctx.tooltip({ ...BASE, live: { window_s: 2, bin_s: 0.5, inflight: 1,
+                                     state: "waiting", rate: 0 } })
+        .includes("NaN"), false);
+
 /* ---- local work shown with how long it has run (claunch-xzaza)
 
    `working` alone cannot say whether a session is mid-build or parked. The
