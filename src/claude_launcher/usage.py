@@ -487,15 +487,12 @@ def _api_error_message(body: bytes) -> str:
 
 
 def _kimi_ssl_context() -> ssl.SSLContext:
-    context = ssl.create_default_context()
     # Python 3.13 enabled X509_STRICT by default. Kimi's current public chain
     # is trusted and hostname-validated, but its CA Basic Constraints extension
     # is rejected by that additional RFC-5280 conformance check. Python's 3.13
     # compatibility guidance is to clear this flag while retaining CERT_REQUIRED.
-    strict = getattr(ssl, "VERIFY_X509_STRICT", 0)
-    if strict:
-        context.verify_flags &= ~strict
-    return context
+    from . import tls
+    return tls.non_strict_context()
 
 
 def _kimi_request(url: str, token: str) -> dict:

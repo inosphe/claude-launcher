@@ -37,7 +37,7 @@ import urllib.parse
 import urllib.request
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import planner_token
+from . import planner_token, tls
 
 #: The only paths a request may name (under ``/w/<workspace>``), all GET.
 ENDPOINTS = (re.compile(r"^/api/delivery/[^/?#]+$"), re.compile(r"^/api/delivery$"),
@@ -116,7 +116,12 @@ Opener = Callable[[urllib.request.Request, float], object]
 
 
 def _open(req: urllib.request.Request, timeout: float):
-    return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310 -- http(s) only, checked in _base
+    # The planner server may be reached through a TLS-inspection proxy:
+    # verify with the OS trust store, unless the user listed the address in
+    # tls_skip_verify_hosts (claunch-nuxyf; tls.context_for logs that).
+    context, _skipped = tls.context_for(req.full_url)
+    return urllib.request.urlopen(req, timeout=timeout,  # noqa: S310 -- http(s) only, checked in _base
+                                  context=context)
 
 
 def _request(req: urllib.request.Request, timeout: float, opener: Opener) -> dict:

@@ -104,11 +104,7 @@ import aiohttp
 from .. import atomic, beads_db, cli_beads, routing, store
 from . import llm_usage, paths, pools, search_keywords
 
-try:
-    import ssl as _ssl
-    import truststore as _truststore
-except ImportError:  # Python < 3.10, or truststore not installed
-    _truststore = None
+from .. import tls as _tls
 
 #: An SSL context that verifies against the OS's own trust store (Windows
 #: SChannel, macOS Security framework, OpenSSL's default store on Linux)
@@ -119,7 +115,7 @@ except ImportError:  # Python < 3.10, or truststore not installed
 #: store — loading the cert is not the same as using the OS's own validator.
 #: ``None`` when ``truststore`` is unavailable, in which case callers fall
 #: back to aiohttp's default (``ssl.create_default_context()``).
-_OS_TRUST_CONTEXT = _truststore.SSLContext(_ssl.PROTOCOL_TLS_CLIENT) if _truststore else None
+_OS_TRUST_CONTEXT = _tls.truststore_context()
 
 log = logging.getLogger("claunch.daemon.rag")
 

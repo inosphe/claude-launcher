@@ -27,7 +27,7 @@ import urllib.error
 import urllib.request
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import fleet, milestone, pool_setup, workspec
+from . import fleet, milestone, pool_setup, tls, workspec
 
 _EPIC_REF = re.compile(r"^spec:(.+):" + re.escape(workspec.MILESTONE_KEY) + r"$")
 #: Seconds the ``http`` check waits for an answer.
@@ -259,16 +259,22 @@ def _candidate_test(planner: Optional[dict], planner_error: str, *, spec: str,
 
 def http_probe(url: str) -> Tuple[bool, str]:
     """Any HTTP answer counts (a 401 or 404 is a server that answers);
-    refused, unresolvable or timed out does not."""
+    refused, unresolvable or timed out does not. An https address the user
+    listed in ``tls_skip_verify_hosts`` is probed without certificate
+    verification and the detail says so."""
+    context, skipped = tls.context_for(url)
+    note = f" ({tls.SKIPPED_NOTE})" if skipped else ""
     try:
         with urllib.request.urlopen(urllib.request.Request(url, method="GET"),
-                                    timeout=HTTP_TIMEOUT) as r:
-            return True, f"HTTP {r.status}"
+                                    timeout=HTTP_TIMEOUT, context=context) as r:
+            return True, f"HTTP {r.status}{note}"
     except urllib.error.HTTPError as exc:
-        return True, f"HTTP {exc.code}"
+        return True, f"HTTP {exc.code}{note}"
     except (urllib.error.URLError, OSError, ValueError) as exc:
         reason = getattr(exc, "reason", exc)
-        return False, f"{url}: {reason}"
+        if tls.is_cert_failure(exc):
+            return False, f"{url}: TLS certificate not trusted: {reason}"
+        return False, f"{url}: {reason}{note}"
 
 
 def preflight(doc: dict, launch: dict, board, *, http: Optional[HttpProbe] = None,
