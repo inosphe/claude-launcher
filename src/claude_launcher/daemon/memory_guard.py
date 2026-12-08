@@ -10,7 +10,8 @@ kernel paged. Nothing in the daemon looked at memory before starting more.
 Two thresholds, read off the machine's used share of physical memory
 (``(total - available) / total``):
 
-* :data:`ADMIT_PCT` (80%) -- the daemon refuses to start more: a new session,
+* :func:`admit_pct` (``daemon.memory_admit_pct``, default :data:`ADMIT_PCT`
+  95%, set on the web Settings page) -- the daemon refuses to start more: a new session,
   a restore of a paused, held or killed one (every path goes through
   ``SessionManager.launch``), and a new sweep grant of the measurement window
   (``WindowManager.acquire``; the delayed-sweep clock does not claim a job).
@@ -20,7 +21,8 @@ Two thresholds, read off the machine's used share of physical memory
   (``MemoryGuardClock.on_free``, claunch-gdy6i).
 * :data:`KILL_PCT` (90%) -- :class:`MemoryGuardClock` ends every run that
   holds the measurement window (its whole process tree) and takes its grant
-  back.
+  back. A new sweep grant is refused at the lower of the two limits, so a
+  grant is never made at a reading the clock would end it at.
 
 The reading is cached for :data:`CACHE_TTL` seconds: a boot that restores a
 fleet asks once per session. A platform where memory cannot be read is never
@@ -44,8 +46,12 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
-#: At or above this used share (percent) nothing new is started.
-ADMIT_PCT = 80.0
+#: Default of ``daemon.memory_admit_pct``: at or above this used share
+#: (percent) nothing new is started.
+ADMIT_PCT = 95.0
+#: The range the setting accepts (the web Settings page and its PUT).
+MIN_ADMIT_PCT = 50.0
+MAX_ADMIT_PCT = 100.0
 #: At or above this used share the window holders are ended.
 KILL_PCT = 90.0
 #: Seconds one reading is reused.
@@ -119,7 +125,24 @@ def used_pct(*, fresh: bool = False) -> Optional[float]:
     return pct
 
 
-def admission_refusal(action: str, *, fresh: bool = False) -> Optional[str]:
+def admit_pct() -> float:
+    """The admission limit in percent: ``daemon.memory_admit_pct`` as saved
+    (read on every call, so a change applies without a restart), else
+    :data:`ADMIT_PCT`. A value outside the accepted range is clamped into it."""
+    try:
+        from .. import store
+
+        raw = store.daemon_config().get("memory_admit_pct", ADMIT_PCT)
+        value = float(raw)
+    except Exception:  # noqa: BLE001 - an unreadable setting keeps the default
+        return ADMIT_PCT
+    if value != value:  # NaN
+        return ADMIT_PCT
+    return max(MIN_ADMIT_PCT, min(MAX_ADMIT_PCT, value))
+
+
+def admission_refusal(action: str, *, fresh: bool = False,
+                      sweep: bool = False) -> Optional[str]:
     """Why ``action`` (a new session, a restore, a new sweep) is refused
     under memory pressure, or None when it may go ahead.
 
@@ -127,13 +150,19 @@ def admission_refusal(action: str, *, fresh: bool = False) -> Optional[str]:
     :data:`CACHE_TTL` seconds old. The launch takes the reading that way
     (:meth:`manager.SessionManager._admit_launch`): a wait released on a low
     reading must not start its session on that same reading if the pressure
-    came back before the spawn (claunch-gdy6i.1)."""
+    came back before the spawn (claunch-gdy6i.1).
+
+    ``sweep`` caps the limit at :data:`KILL_PCT`: a sweep granted above it
+    would be ended by the clock on its next tick."""
     pct = used_pct(fresh=fresh)
-    if pct is None or pct < ADMIT_PCT:
+    limit = admit_pct()
+    if sweep:
+        limit = min(limit, KILL_PCT)
+    if pct is None or pct < limit:
         return None
     return (
         f"memory pressure: {pct:.0f}% of physical memory is in use "
-        f"(the limit for starting {action} is {ADMIT_PCT:.0f}%) -- not started. "
+        f"(the limit for starting {action} is {limit:.0f}%) -- not started. "
         "Free memory (end idle sessions or test runs) and try again."
     )
 
@@ -249,7 +278,7 @@ def holder_notice(holder: dict, pct: float) -> str:
         "The daemon ended this run's process tree and took the window back. "
         "Its result is not a verdict. Do not rerun it until memory is free "
         "again; new sweeps are refused above "
-        f"{ADMIT_PCT:.0f}%.",
+        f"{min(admit_pct(), KILL_PCT):.0f}%.",
         "---",
     ])
 
@@ -257,7 +286,7 @@ def holder_notice(holder: dict, pct: float) -> str:
 class MemoryGuardClock:
     """At or above :data:`KILL_PCT`, end every run holding the window.
 
-    Below :data:`ADMIT_PCT` it also calls the hooks registered with
+    Below :func:`admit_pct` it also calls the hooks registered with
     :meth:`on_free`: creations the guard refused and filed as waiting are
     made then, without waiting for the person who was asked to allow them
     (claunch-gdy6i).
@@ -278,7 +307,7 @@ class MemoryGuardClock:
 
     def on_free(self, hook: Callable[[float], object]) -> None:
         """Call ``hook(pct)`` on every tick whose reading is below
-        :data:`ADMIT_PCT`. It may be a coroutine function; one that raises
+        :func:`admit_pct`. It may be a coroutine function; one that raises
         is logged and does not stop the next."""
         self._free_hooks.append(hook)
 
@@ -315,7 +344,7 @@ class MemoryGuardClock:
     async def tick(self) -> List[dict]:
         """One reading; returns the holders ended (empty below the limit)."""
         pct = used_pct(fresh=True)
-        if pct is not None and pct < ADMIT_PCT:
+        if pct is not None and pct < admit_pct():
             await self._memory_freed(pct)
         if pct is None or pct < KILL_PCT:
             return []

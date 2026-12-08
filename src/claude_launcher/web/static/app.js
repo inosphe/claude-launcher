@@ -39465,6 +39465,7 @@ function openSettings(section) {
   refreshPeriodicStatsSetting();
   refreshHeapCensusSetting();
   refreshHoldUntilSetting();
+  refreshMemoryAdmitSetting();
   refreshWindowSetupSetting();
   refreshLoginLifetime();
   refreshSweepBatchSetting();
@@ -50070,6 +50071,7 @@ function renderWorkspaces() {
   view.appendChild(periodicStatsCard());
   view.appendChild(heapCensusCard());
   view.appendChild(holdUntilCard());
+  view.appendChild(memoryAdmitCard());
   view.appendChild(windowSetupCard());
   view.appendChild(loginLifetimeCard());
   view.appendChild(sweepBatchSettingCard());
@@ -53880,6 +53882,100 @@ async function saveHoldUntilSetting(body) {
   }
   holdUntilSetting.busy = false;
   renderWorkspaces();
+}
+
+/* Memory admission limit -- daemon.memory_admit_pct, read and written with
+   GET/PUT /api/memory-admit-setting. At or above this share of physical
+   memory in use the daemon starts no new session, restore or sweep. The
+   guard reads the setting on every check, so a change applies without a
+   restart. */
+let memoryAdmitSetting = {
+  pct: 95, defaultPct: 95, min: 50, max: 100, killPct: 90, usedPct: null,
+  loaded: false, error: "", busy: false,
+};
+
+function takeMemoryAdmitSetting(data) {
+  Object.assign(memoryAdmitSetting, {
+    pct: Number(data.pct), defaultPct: Number(data.default),
+    min: Number(data.min), max: Number(data.max), killPct: Number(data.kill_pct),
+    usedPct: data.used_pct == null ? null : Number(data.used_pct),
+    loaded: true, error: "",
+  });
+}
+
+async function refreshMemoryAdmitSetting() {
+  try {
+    const resp = await api("/api/memory-admit-setting");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeMemoryAdmitSetting(data);
+  } catch (err) {
+    memoryAdmitSetting.error = String(err);
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+async function saveMemoryAdmitSetting(pct) {
+  memoryAdmitSetting.busy = true;
+  renderWorkspaces();
+  try {
+    const resp = await api("/api/memory-admit-setting", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pct }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeMemoryAdmitSetting(data);
+  } catch (err) {
+    memoryAdmitSetting.error = String(err);
+  }
+  memoryAdmitSetting.busy = false;
+  renderWorkspaces();
+}
+
+function memoryAdmitCard() {
+  const st = memoryAdmitSetting;
+  const card = el("section", "ws-add memory-admit-settings");
+  card.appendChild(el("h3", null, "Memory limit for new sessions"));
+  card.appendChild(el("p", "wf-note",
+    "At or above this share of physical memory in use, the daemon starts no new session " +
+    "or restore (an agent's spawn waits and is created once memory is below the limit). " +
+    `A new sweep also stops at the ${st.killPct}% limit where running sweeps are ended. ` +
+    "A change applies without a restart. Same as daemon.memory_admit_pct."));
+  if (st.error) card.appendChild(el("p", "error", st.error));
+  if (!st.loaded) {
+    card.appendChild(el("p", "wf-note", "Reading…"));
+    return card;
+  }
+  const row = el("div", "ws-add-row");
+  row.appendChild(el("label", null, "Limit (% of memory) "));
+  const input = document.createElement("input");
+  input.type = "number";
+  input.id = "memory-admit-pct";
+  input.min = String(st.min);
+  input.max = String(st.max);
+  input.step = "1";
+  input.value = String(st.pct);
+  input.disabled = st.busy;
+  row.appendChild(input);
+  const save = el("button", null, "Save");
+  save.disabled = st.busy;
+  save.addEventListener("click", () => {
+    const n = Number(input.value);
+    if (!Number.isFinite(n) || n < st.min || n > st.max) {
+      st.error = `The limit must be a number from ${st.min} to ${st.max}.`;
+      renderWorkspaces();
+      return;
+    }
+    st.error = "";
+    saveMemoryAdmitSetting(n);
+  });
+  row.appendChild(save);
+  card.appendChild(row);
+  const now = st.usedPct == null ? "unknown" : `${st.usedPct.toFixed(1)}%`;
+  card.appendChild(el("p", "wf-note", `Default: ${st.defaultPct}%. In use now: ${now}.`));
+  return card;
 }
 
 function holdUntilCard() {

@@ -1112,6 +1112,12 @@ DAEMON_DEFAULTS = {
     # turns the pass off. A plain `HOLD:` is never released.
     "hold_until_clock": True,
     "hold_until_interval": 60.0,
+    # Memory admission limit (daemon/memory_guard.py, claunch-eqhdk): at or
+    # above this share (percent) of physical memory in use the daemon starts
+    # no new session, restore or sweep (a sweep also stops at the guard's
+    # 90% kill limit). Read on every check; set on the Settings page
+    # (PUT /api/memory-admit-setting), 50-100.
+    "memory_admit_pct": 95.0,
     # World-model simulations (sim/store.py, claunch-efnbt): the pi profiles
     # a new simulation's interpreter (B) and judge (C) run on, and the model
     # of each (one its profile offers; the judge's belongs to the

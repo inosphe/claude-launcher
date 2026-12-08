@@ -2505,7 +2505,7 @@ class WindowManager:
             # WindowUnavailable and does not fall back to the file locks.
             from . import memory_guard
 
-            refusal = memory_guard.admission_refusal("a new sweep")
+            refusal = memory_guard.admission_refusal("a new sweep", sweep=True)
             if refusal:
                 return {"granted": False, "error": refusal, "reason": "memory"}
         entry = {

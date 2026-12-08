@@ -3065,7 +3065,7 @@ def test_a_memory_refused_tick_still_trims_the_queue(repo, tmp_path, monkeypatch
                                  "delayed_sweep_max_age": 0})
     from claude_launcher.daemon import memory_guard
     monkeypatch.setattr(memory_guard, "admission_refusal",
-                        lambda what: "the machine is over its memory limit")
+                        lambda what, **kw: "the machine is over its memory limit")
     started = []
 
     async def launch(*args, **kwargs):

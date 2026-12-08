@@ -450,7 +450,7 @@ class Clock:
         # queued and is claimed on a later tick, once memory is free again.
         from . import memory_guard
 
-        refusal = memory_guard.admission_refusal("a new sweep")
+        refusal = memory_guard.admission_refusal("a new sweep", sweep=True)
         if refusal:
             if not getattr(self, "_memory_refused", False):
                 log.warning("delayed sweep: not claiming a job: %s", refusal)
