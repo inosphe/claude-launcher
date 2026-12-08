@@ -4220,7 +4220,7 @@ class Board:
         # of THIS board's backend, read per call: a fleet can reach one board
         # locally and another across a network, and the policy's question is
         # about the board the command is for.
-        refused = call_policy_reason(args, backend.transport)
+        refused = call_policy_reason(args, backend.transport, door="daemon")
         if refused is not None:
             raise call_policy_refusal(refused)
         # The shared-server init gate (claunch-7wrri): a board read against a
@@ -4340,7 +4340,7 @@ class Board:
             raise call_policy_refusal(
                 f"{' '.join(args[:2])!r}: the local copy of a board is read "
                 f"here, never written")
-        refused = call_policy_reason(args, self._backend.transport)
+        refused = call_policy_reason(args, self._backend.transport, door="daemon")
         if refused is not None:
             raise call_policy_refusal(refused)
         if not self._backend.available():

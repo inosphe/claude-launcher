@@ -123,6 +123,33 @@ def _default_board(board_dir: str):
     return milestone.CliBoard(board_dir)
 
 
+class DaemonDoorBoard:
+    """A board for :mod:`claude_launcher.spec_delete` inside the daemon:
+    reads go to ``reads`` (the epic manager's ``claunch beads`` board),
+    ``delete`` to the daemon's own :meth:`daemon.beads.Board.br` -- the one
+    door the board call policy opens ``delete`` at (``BOARD_CALL_ALLOWED``'s
+    ``doors``; ``claunch beads delete`` from a shell is refused). ``run`` is
+    called from a worker thread, so the coroutine is handed to ``loop``."""
+
+    def __init__(self, reads, beads, root: str, loop) -> None:
+        self.reads, self.beads, self.root, self.loop = reads, beads, root, loop
+
+    def run(self, args):
+        if not args or args[0] != "delete":
+            return self.reads.run(args)
+        if self.beads is None:
+            raise milestone.MilestoneError("the daemon's board is not available here")
+        from pathlib import Path
+        from ..cli_beads import BeadsError
+        from .beads import BeadsUnavailable
+        fut = asyncio.run_coroutine_threadsafe(
+            self.beads.br(Path(self.root), list(args)), self.loop)
+        try:
+            return fut.result()
+        except (BeadsError, BeadsUnavailable) as exc:
+            raise milestone.MilestoneError(f"claunch beads delete failed: {exc}") from exc
+
+
 def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = None,
             proposals: Optional[fleet_proposals.FleetProposals] = None,
             board: Optional[Callable[[str], object]] = None,
@@ -806,6 +833,7 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
         if bad:
             return bad
         b, out = got
+        b = DaemonDoorBoard(b, app.get("beads"), out["board_dir"], asyncio.get_running_loop())
         name = request.match_info["spec"]
         try:
             plan = await asyncio.to_thread(
@@ -830,6 +858,7 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
         if bad:
             return bad
         b, out = got
+        b = DaemonDoorBoard(b, app.get("beads"), out["board_dir"], asyncio.get_running_loop())
         name = request.match_info["spec"]
         state = fleet_state_of(name)
         if state["blocking"]:

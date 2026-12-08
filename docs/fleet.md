@@ -539,6 +539,13 @@ Fleet 머리의 탭 옆 두 버튼이 모달 하나를 연다. 모달 안의 두
       모양은 `delete <id>... --dry-run` 과 `delete <id>... --force`(+`--json`)뿐이고, `--cascade`·
       `--from-file`·id 없는 호출·두 플래그가 모두 없는 호출은 거절된다
       (`BOARD_CALL_ALLOWED_FLAGS`, `BOARD_CALL_REQUIRED_FLAGS`).
+    - 허용되는 입구는 데몬의 `Board.br` 하나다(행의 `doors: ("daemon",)`, `cli_beads.DOORS`). 셸의
+      `claunch beads delete ...` 는 모양이 맞아도 거절된다 — 확인 입력·기록·거절 사유·Fleet 정리는
+      argv 가 아니라 `spec_delete`/`fleet_api` 에 있으므로, 셸에서 bd 를 바로 부르면 그것들을 모두
+      건너뛴다. 데몬에는 요청이 준 argv 를 `Board.br` 로 그대로 넘기는 경로가 없어서, 그 입구의
+      `delete` argv 는 `spec_delete` 가 만든 것뿐이다. 그래서 두 경로(삭제 미리보기의 dry-run, 삭제)는
+      읽기는 `claunch beads` 로, `delete` 만 `fleet_api.DaemonDoorBoard` 를 거쳐 `Board.br` 로 보낸다.
+      원격(`bd serve`) 보드는 relay 의 연산 목록에 delete 가 없으므로 지원하지 않는다.
     - CLI: `claunch spec delete <명세> --workspace <ws> [--allow-outside] [--yes] [--json]` 이 같은 두
       경로를 부른다. `--yes` 가 없으면 미리보기만 출력한다(`docs/work-spec.md` 6절).
   - 쓰기 경로(planner·닫기·삭제)의 권한은 대기열과 같은 `permissions.spec.import` 행이 정한다.

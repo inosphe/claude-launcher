@@ -46,7 +46,7 @@ class Board:
             return [{**self.rows[i], "comments": [{"text": f"c-{i}"}]} for i in ids if i in self.rows]
         if args[0] == "delete":
             ids = [a for a in args[1:] if not a.startswith("-")]
-            assert cli_beads.call_policy_reason(args) is None, args
+            assert cli_beads.call_policy_reason(args, door="daemon") is None, args
             if "--dry-run" in args:
                 return {"would_delete": len(ids), "would_remove_dependencies": 2}
             for i in ids:
@@ -187,7 +187,21 @@ def test_the_record_path_names_board_spec_and_time(tmp_path):
     ["delete", "a-1", "-f"],
 ])
 def test_the_delete_shapes_spec_delete_writes_are_allowed(argv):
-    assert cli_beads.call_policy_reason(argv) is None
+    assert cli_beads.call_policy_reason(argv, door="daemon") is None
+
+
+@pytest.mark.parametrize("argv", [
+    ["delete", "a-1", "a-2", "--dry-run"],
+    ["delete", "a-1", "--force"],
+])
+def test_delete_is_refused_from_a_shell(argv, tmp_path):
+    """``claunch beads delete`` would skip the confirmation, the record and
+    the refusals, which live in spec_delete -- so the shell door refuses even
+    the shapes the daemon's door allows, before any board is touched."""
+    reason = cli_beads.call_policy_reason(argv)
+    assert reason is not None and "daemon door" in reason and "claunch spec delete" in reason
+    with pytest.raises(cli_beads.BeadsError, match="daemon door"):
+        cli_beads.check_call_policy(argv)
 
 
 @pytest.mark.parametrize("argv,phrase", [
@@ -198,21 +212,42 @@ def test_the_delete_shapes_spec_delete_writes_are_allowed(argv):
     (["--sandbox", "delete", "a-1", "--force"], "--sandbox"),
 ])
 def test_every_other_delete_shape_is_refused(argv, phrase):
-    reason = cli_beads.call_policy_reason(argv)
+    reason = cli_beads.call_policy_reason(argv, door="daemon")
     assert reason is not None and phrase in reason, reason
 
 
 def test_delete_names_its_call_site():
     row = next(r for r in cli_beads.BOARD_CALL_ALLOWED if r["verb"] == "delete")
     assert "spec_delete.py" in row["where"] and row["call_sites"] == "code"
+    assert row["doors"] == ("daemon",)
+    others = [r["verb"] for r in cli_beads.BOARD_CALL_ALLOWED if "doors" in r]
+    assert others == ["delete"], "every other verb is open at both doors"
 
 
 # ------------------------------------------------------------ the routes
 
 
+class DaemonBeads:
+    """The daemon's ``Board.br`` door over a fake board: the policy is read
+    as the daemon reads it, and only ``delete`` is expected here (reads go
+    through the epic manager's ``claunch beads`` board)."""
+
+    def __init__(self, board):
+        self.board, self.calls = board, []
+
+    async def br(self, root, args, **_kw):
+        self.calls.append(list(args))
+        assert args[0] == "delete", args
+        reason = cli_beads.call_policy_reason(args, door="daemon")
+        if reason is not None:
+            raise cli_beads.call_policy_refusal(reason)
+        return self.board.run(args)
+
+
 def _run(scenario, board, **install):
     async def go():
         app = web.Application()
+        app["beads"] = DaemonBeads(board)
         fleet_api.install(app, backend=lambda *a, **k: FakeBackend(), board=lambda _d: board,
                           queue_timer=False, **install)
         async with TestClient(TestServer(app)) as client:
@@ -261,6 +296,9 @@ def test_the_route_previews_deletes_and_settles_the_fleet(home, tmp_path):
         assert rec.startswith(str(paths.daemon_dir() / "spec-deletions" / "ws-sz-m1-"))
         assert json.loads(open(rec, encoding="utf-8").read())["spec"] == "sz-m1"
         assert set(board.rows) == {"o1", "o2"}
+        door = app["beads"].calls
+        assert [c[0] for c in door] == ["delete", "delete"], "dry run and deletion, both at the daemon door"
+        assert "--dry-run" in door[0] and "--force" in door[1]
     _run(scenario, board, proposals=proposals, queue=queue)
 
 

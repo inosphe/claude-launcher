@@ -336,9 +336,19 @@ BOARD_CALL_ALLOWED: Tuple[dict, ...] = (
         "verb": "delete",
         "call_sites": "code",
         "where": "spec_delete.py:preview (['delete', <ids>, '--dry-run']) "
-                 "and :execute (['delete', <ids>, '--force']), reached from "
-                 "the Fleet epic manager's 「에픽 삭제」 "
-                 "(daemon/fleet_api.py epic_delete) and `claunch spec delete`",
+                 "and :execute (['delete', <ids>, '--force']), run through "
+                 "the daemon's Board.br by daemon/fleet_api.py "
+                 "(epic_delete_preview, epic_delete) -- the Fleet epic "
+                 "manager's 「에픽 삭제」 and `claunch spec delete`, which "
+                 "calls those routes",
+        # Only the daemon's door: ``claunch beads delete`` from a shell would
+        # skip what makes a deletion safe -- the typed confirmation, the
+        # record written first, the refusals (in_progress, live assignee,
+        # outside dependents, live scheduler) and the Fleet cleanup -- all of
+        # which live in spec_delete/fleet_api, not in the argv. No daemon
+        # route passes a caller's argv to Board.br, so at that door the only
+        # argv is the one spec_delete builds.
+        "doors": ("daemon",),
         "why": "a workspec's issues (external_ref spec:<name>:*) are removed "
                "so the same spec name can be imported again: a closed issue "
                "still matches workspec_import's lookup (list --all), so "
@@ -872,8 +882,17 @@ def call_subcommand(args: Sequence[str]) -> Tuple[str, ...]:
     return tuple(words[i:])
 
 
+#: The doors a board command enters by: ``shell`` is :func:`run` (``claunch
+#: beads <args>``, anyone's shell), ``daemon`` is
+#: :meth:`claude_launcher.daemon.beads.Board.br`, whose argv the daemon's own
+#: code builds. A :data:`BOARD_CALL_ALLOWED` row with a ``doors`` entry is
+#: allowed at those doors only; a row without one is allowed at both.
+DOORS = ("shell", "daemon")
+
+
 def call_policy_reason(args: Sequence[str],
-                       transport: str = "local") -> Optional[str]:
+                       transport: str = "local",
+                       door: str = "shell") -> Optional[str]:
     """Why this argv is refused, or ``None`` when it is allowed.
 
     The default is REFUSED: a verb that is not in
@@ -932,6 +951,18 @@ def call_policy_reason(args: Sequence[str],
             f"{verb!r} has no call site in this repository, so it is not on "
             f"the board call allow list (bd has 117 top-level commands; "
             f"claunch uses {len(allowed)})" + _shorthand_hint(verb)
+        )
+
+    doors = allowed[verb].get("doors")
+    if doors is not None and door not in doors:
+        return (
+            f"{verb!r} is allowed only at the {'/'.join(doors)} door, not "
+            f"from {door} ({allowed[verb]['where']}). A deletion of a spec's "
+            f"issues is the Fleet epic manager's 에픽 삭제 or `claunch spec "
+            f"delete <name> --workspace <ws>`"
+            if verb == "delete" else
+            f"{verb!r} is allowed only at the {'/'.join(doors)} door, not "
+            f"from {door}"
         )
 
     allowed_flags = BOARD_CALL_ALLOWED_FLAGS.get(verb)
