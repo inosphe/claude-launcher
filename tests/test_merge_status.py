@@ -220,6 +220,14 @@ def test_session_candidates_reads_roles_and_state():
     assert ms.session_candidates(manager, None)[0]["roles"] == []
 
 
+def _key(root) -> str:
+    """The fake board's key for a root: POSIX form, so the Path the handler
+    passes reads "/board" on Windows too (str() would give "\\board")."""
+    from pathlib import Path
+
+    return Path(root).as_posix()
+
+
 class _Board:
     """The two doors the handler may use. ``peek_issues`` answers from the
     listing already held; ``issues_or_stale`` is the fork the request path
@@ -237,11 +245,11 @@ class _Board:
         return None if cwd == "/nowhere" else Path("/board")
 
     def peek_issues(self, root):
-        self.peeked.append(str(root))
-        return self.held.get(str(root))
+        self.peeked.append(_key(root))
+        return self.held.get(_key(root))
 
     def warm_issues(self, root):
-        self.warmed.append(str(root))
+        self.warmed.append(_key(root))
 
     async def issues_or_stale(self, root):
         self.awaited += 1

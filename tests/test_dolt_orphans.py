@@ -51,7 +51,10 @@ def _add(proc: Path, pid: int, argv, *, age: float = 2 * dolt_orphans.MIN_AGE,
     env = b"PATH=/bin\0" + (f"CLAUNCH_SESSION={session}\0".encode() if session else b"")
     (d / "environ").write_bytes(env)
     if cwd is not None:
-        os.symlink(cwd, d / "cwd")
+        try:
+            os.symlink(cwd, d / "cwd")
+        except OSError:  # Windows without the symlink privilege (WinError 1314)
+            pytest.skip("symlink privilege unavailable")
 
 
 def _shared(tmp_path: Path, pid=None) -> Path:
@@ -127,7 +130,9 @@ def test_another_users_process_is_not_listed(tmp_path):
     cfg = shared / dolt_orphans.CONFIG_NAME
     _add(proc, 100, _server(cfg))
     _add(proc, 200, _server(cfg), uid=UID + 1)
-    assert dolt_orphans.scan(shared, proc_root=proc) == []
+    # Name the owner: without os.getuid (Windows) scan() has no default uid
+    # and would not filter on the owner at all.
+    assert dolt_orphans.scan(shared, proc_root=proc, uid=UID) == []
 
 
 def test_a_zombie_is_not_listed(tmp_path):
