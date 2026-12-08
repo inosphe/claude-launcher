@@ -246,12 +246,21 @@ def test_progress_reports_every_action_and_the_growing_log():
                      base_dir="/ws",
                      progress=lambda d, t, cur, lg: seen.append(
                          (d, t, cur and cur["do"], len(lg))))
-    total = len(workspec.plan(example(), "shared:s29"))
+    acts = workspec.plan(example(), "shared:s29")
+    total = len(acts)
     assert seen[0] == (0, total, None, 0)
     assert seen[-1] == (total, total, None, len(log))
     starts = [s for s in seen if s[2] is not None]
-    assert [s[0] for s in starts] == list(range(total))
-    assert all(a[3] <= b[3] for a, b in zip(seen, seen[1:]))
+    # The issue and dep actions are one board step (claunch-g980s): it is
+    # reported per board write -- a graph for the contracts, one for the
+    # issues and their edges -- at the count of the first of them, and the
+    # count then moves past all of them.
+    first = next(i for i, a in enumerate(acts) if a["do"] in wi.BULK_ACTIONS)
+    board = [s for s in starts if s[2] == "board-write"]
+    assert [s[0] for s in board] == [first, first]
+    assert [s[0] for s in starts if s[2] != "board-write"] == [
+        i for i, a in enumerate(acts) if a["do"] not in wi.BULK_ACTIONS]
+    assert all(a[0] <= b[0] and a[3] <= b[3] for a, b in zip(seen, seen[1:]))
 
 
 def test_cancel_stops_before_the_next_action_and_a_rerun_continues():
@@ -543,3 +552,266 @@ def test_a_top_level_agents_worktree_is_spelled_for_the_create_route(tmp_path, t
         assert "worktree" not in body
     else:
         assert body["worktree"] == sent
+
+
+# --------------------------------------------------------------------------- #
+# the board written in bulk (claunch-g980s)
+# --------------------------------------------------------------------------- #
+
+class GraphBackend(FakeBackend):
+    """The fake board with the bulk writes ``bd`` has: ``create_graph`` and
+    ``add_deps`` are each one call, and all-or-nothing, as ``bd create
+    --graph`` and ``bd batch`` are (one dolt transaction each)."""
+
+    fail_graph = False
+    fail_batch = False
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reads: list = []
+
+    def create_graph(self, nodes, edges):
+        self._w("create_graph", [n["key"] for n in nodes],
+                copy.deepcopy(edges))
+        if self.fail_graph:
+            self.fail_graph = False
+            raise wi.SpecImportError("graph refused")
+        ids = {}
+        for n in nodes:
+            self.n += 1
+            iid = f"t-{self.n}"
+            ids[n["key"]] = iid
+            parent = ids.get(n.get("parent_key")) or n.get("parent_id")
+            self.issues[iid] = {
+                "id": iid, "assignee": None, "deps": [], "comments": [],
+                "parent": parent,
+                **{k: n[k] for k in ("title", "type", "priority", "labels",
+                                     "description", "external_ref")}}
+        for e in edges:
+            src = ids[e["from_key"]] if "from_key" in e else e["from_id"]
+            dst = ids[e["to_key"]] if "to_key" in e else e["to_id"]
+            self.issues[src]["deps"].append(dst)
+        return ids
+
+    def add_deps(self, pairs):
+        self._w("add_deps", list(pairs))
+        if self.fail_batch:
+            self.fail_batch = False
+            raise wi.SpecImportError("batch refused")
+        for a, b in pairs:
+            self.issues[a]["deps"].append(b)
+
+    def create_issue(self, **kw):  # pragma: no cover - must not be reached
+        raise AssertionError("a one-at-a-time create on the bulk path")
+
+    def add_dep(self, issue, blocked_by):  # pragma: no cover
+        raise AssertionError("a one-at-a-time dep add on the bulk path")
+
+    def blockers(self, issue):
+        self.reads.append(("blockers", issue))
+        return super().blockers(issue)
+
+    def comments(self, issue):
+        self.reads.append(("comments", issue))
+        return super().comments(issue)
+
+
+def test_a_first_import_writes_the_board_in_two_graph_calls():
+    """Contracts first (an issue body names their ids), then every issue
+    with its parent and its blocks edges: no per-issue create, no per-edge
+    dep add, and no read of edges or comments on issues just made."""
+    fb = GraphBackend()
+    log = wi.execute(example(), fb, leader_choice="shared:s29", base_dir="/ws")
+    graphs = [c for c in fb.calls if c[0] == "create_graph"]
+    assert [c[1] for c in graphs] == [
+        ["contract:C.store.night-multiplier", "contract:C.seam.sense-update"],
+        ["frame", "W1", "W2", "human"]]
+    assert graphs[0][2] == []
+    assert graphs[1][2] == [{"from_key": "W2", "to_key": "W1"},
+                            {"from_key": "human", "to_key": "W1"}]
+    assert not [c for c in fb.calls if c[0] == "add_deps"]
+    assert fb.reads == []
+    by_ref = {i["external_ref"]: i for i in fb.issues.values()}
+    frame = by_ref["spec:night-sense:frame"]["id"]
+    w1 = by_ref["spec:night-sense:W1"]
+    assert w1["parent"] == frame
+    assert by_ref["spec:night-sense:W2"]["deps"] == [w1["id"]]
+    # The body was composed after the contracts had ids.
+    c_id = by_ref["spec:night-sense:contract:C.store.night-multiplier"]["id"]
+    assert any(f": {c_id}" in i["description"] for i in fb.issues.values()
+               if not i["external_ref"].split(":")[-2] == "contract")
+    # The log still has one line per plan action, in plan order.
+    board = [r for r in log if r["do"] in ("issue", "dep")]
+    assert [r["result"] for r in board] == [wi.CREATED] * 6 + [wi.DONE] * 2
+    # The decision comment on a fresh issue is written without a read.
+    assert by_ref["spec:night-sense:W2"]["comments"] == [
+        "BLOCKED: decision impl.night-source"]
+    before = len(fb.calls)
+    wi.execute(example(), fb, leader_choice="shared:s29", base_dir="/ws")
+    assert fb.calls[before:] == []
+
+
+def test_a_refused_graph_leaves_nothing_and_a_rerun_makes_it_all():
+    """``bd create --graph`` is one transaction: a refusal writes no issue,
+    so the error comes with nothing half-made and the rerun starts over."""
+    fb = GraphBackend()
+    fb.fail_graph = True
+    with pytest.raises(wi.SpecImportError, match="graph refused"):
+        wi.execute(example(), fb, leader_choice="shared:s29", base_dir="/ws")
+    assert fb.issues == {}
+    wi.execute(example(), fb, leader_choice="shared:s29", base_dir="/ws")
+    assert len(fb.issues) == 6
+
+
+def test_a_new_edge_on_an_existing_issue_goes_in_one_batch():
+    """A rerun whose spec gained blockers on issues already on the board:
+    the edges are checked against the board once per issue and written
+    together in one ``bd batch``."""
+    fb = GraphBackend()
+    doc = example()
+    wi.execute(doc, fb, leader_choice="shared:s29", base_dir="/ws")
+    for it in doc["issues"]:
+        if it["key"] == "human":
+            it["blocked_by"] = ["W1", "W2"]
+        if it["key"] == "W2":
+            it["blocked_by"] = ["W1", "frame"]
+    fb.reads.clear()
+    before = len(fb.calls)
+    log = wi.execute(doc, fb, leader_choice="shared:s29", base_dir="/ws")
+    by_ref = {i["external_ref"]: i["id"] for i in fb.issues.values()}
+    ref = lambda k: by_ref[f"spec:night-sense:{k}"]  # noqa: E731
+    writes = [c for c in fb.calls[before:]
+              if c[0] in ("create_graph", "add_deps")]
+    assert writes == [("add_deps", [(ref("W2"), ref("frame")),
+                                    (ref("human"), ref("W2"))])]
+    deps = {(r["what"], r["result"]) for r in log if r["do"] == "dep"}
+    assert ("W2", wi.EXISTS) in deps and ("W2", wi.DONE) in deps
+    # Preflight reads each existing issue's edges once; the dep step uses
+    # that reading instead of asking again.
+    blocker_reads = [r for r in fb.reads if r[0] == "blockers"]
+    assert len(blocker_reads) == len(set(blocker_reads)) == 6
+
+
+def test_a_refused_batch_keeps_the_issues_and_a_rerun_adds_the_edges():
+    fb = GraphBackend()
+    doc = example()
+    wi.execute(doc, fb, leader_choice="shared:s29", base_dir="/ws")
+    for it in doc["issues"]:
+        if it["key"] == "human":
+            it["blocked_by"] = ["W1", "W2"]
+    fb.fail_batch = True
+    with pytest.raises(wi.SpecImportError, match="batch refused"):
+        wi.execute(doc, fb, leader_choice="shared:s29", base_dir="/ws")
+    wi.execute(doc, fb, leader_choice="shared:s29", base_dir="/ws")
+    by_ref = {i["external_ref"]: i for i in fb.issues.values()}
+    assert sorted(by_ref["spec:night-sense:human"]["deps"]) == sorted(
+        [by_ref["spec:night-sense:W1"]["id"],
+         by_ref["spec:night-sense:W2"]["id"]])
+
+
+def test_the_daemon_backend_sends_one_graph_and_one_batch(tmp_path,
+                                                          monkeypatch):
+    """The argv and file contents ``claunch beads`` receives: ``create
+    --graph <plan.json>`` with ``*_key``/``*_id`` edges of type blocks, and
+    ``batch -f <ops>`` with one ``dep add`` line per edge. Each file is the
+    call's own, under the session scratch directory, and gone after."""
+    tmp_path = tmp_path / "scratch"
+    tmp_path.mkdir()
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path))
+    backend = wi.DaemonBackend.__new__(wi.DaemonBackend)
+    seen = []
+
+    def _beads(args):
+        path = Path(args[-1])
+        assert path.parent == tmp_path
+        seen.append((args[:-1], path.read_text(encoding="utf-8")))
+        if args[0] == "create":
+            return {"ids": {"a": "x-1", "b": "x-2"}, "schema_version": 1}
+        return {"status": "ok"}
+    backend._beads = _beads
+    ids = backend.create_graph(
+        [{"key": "a", "title": "A", "type": "epic", "priority": 1,
+          "labels": ["spec:s"], "description": "본문", "external_ref": "spec:s:a"},
+         {"key": "b", "title": "B", "type": "task", "priority": 2,
+          "labels": ["spec:s"], "description": "", "external_ref": "spec:s:b",
+          "parent_key": "a"}],
+        [{"from_key": "b", "to_key": "a"}, {"from_key": "b", "to_id": "x-0"}])
+    assert ids == {"a": "x-1", "b": "x-2"}
+    backend.add_deps([("x-2", "x-0"), ("x-1", "x-0")])
+    (g_args, g_text), (b_args, b_text) = seen
+    assert g_args == ["create", "--graph"]
+    plan = __import__("json").loads(g_text)
+    assert plan["nodes"][0]["description"] == "본문"
+    assert "description" not in plan["nodes"][1]  # bd: empty is no field
+    assert plan["nodes"][1]["parent_key"] == "a"
+    assert plan["edges"] == [
+        {"from_key": "b", "to_key": "a", "type": "blocks"},
+        {"from_key": "b", "to_id": "x-0", "type": "blocks"}]
+    assert b_args == ["batch", "-f"]
+    assert b_text == "dep add x-2 x-0 blocks\ndep add x-1 x-0 blocks\n"
+    assert list(tmp_path.iterdir()) == []
+    backend.add_deps([])
+    assert len(seen) == 2  # nothing to write is no call
+
+
+def test_a_graph_answer_missing_an_id_is_an_error(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path))
+    backend = wi.DaemonBackend.__new__(wi.DaemonBackend)
+    backend._beads = lambda args: {"ids": {"a": "x-1"}}
+    with pytest.raises(wi.SpecImportError, match="without an id for b"):
+        backend.create_graph(
+            [{"key": k, "title": k, "type": "task", "priority": 2,
+              "labels": [], "description": "d", "external_ref": f"r:{k}"}
+             for k in ("a", "b")], [])
+
+
+# The row ``bd list --json`` (1.3.4) prints for an issue with edges: the
+# stored edges ride on it, and ``dependency_count`` leaves the parent-child
+# edge out (measured on a scratch board, claunch-g980s).
+BD_LIST_ROW = {
+    "id": "m-2j0", "external_ref": "spec:s:a", "status": "open",
+    "dependency_count": 1,
+    "dependencies": [
+        {"issue_id": "m-2j0", "depends_on_id": "m-6pe", "type": "blocks"},
+        {"issue_id": "m-2j0", "depends_on_id": "m-6d1",
+         "type": "parent-child"}]}
+
+
+def test_a_listing_row_that_carries_its_edges_answers_for_them():
+    assert wi.row_blockers(BD_LIST_ROW) == {"m-6pe"}
+    assert wi.row_blockers({"id": "x", "dependency_count": 0}) == set()
+    # A child with no blockers: its only edge is the parent's, uncounted.
+    assert wi.row_blockers({"id": "x", "dependency_count": 0, "dependencies": [
+        BD_LIST_ROW["dependencies"][1]]}) == set()
+
+
+@pytest.mark.parametrize("row", [
+    {"id": "x"},                                     # br: says nothing
+    {"id": "x", "dependency_count": 2,
+     "dependencies": BD_LIST_ROW["dependencies"]},   # disagrees: not believed
+    {"id": "x", "dependencies": "?"},
+])
+def test_a_row_that_cannot_say_sends_the_caller_to_the_board(row):
+    assert wi.row_blockers(row) is None
+
+
+def test_a_rerun_reads_existing_edges_off_the_listing_not_per_issue():
+    """Preflight takes the edges ``bd list`` already printed: a rerun of a
+    229-issue spec made 229 ``dep list`` calls before (claunch-g980s)."""
+    class Listing(GraphBackend):
+        def find_issues(self, label):
+            rows = super().find_issues(label)
+            return {ref: {**r, "dependency_count": len(r["deps"]),
+                          "dependencies": [
+                              {"issue_id": r["id"], "depends_on_id": d,
+                               "type": "blocks"} for d in r["deps"]]}
+                    for ref, r in rows.items()}
+
+    fb = Listing()
+    wi.execute(example(), fb, leader_choice="shared:s29", base_dir="/ws")
+    fb.reads.clear()
+    before = len(fb.calls)
+    log = wi.execute(example(), fb, leader_choice="shared:s29", base_dir="/ws")
+    assert [r for r in fb.reads if r[0] == "blockers"] == []
+    assert fb.calls[before:] == []
+    assert {r["result"] for r in log if r["do"] == "dep"} == {wi.EXISTS}

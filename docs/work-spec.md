@@ -394,8 +394,10 @@ shared 를 고를 때 감수하는 충돌은 다음과 같다.
 4. **이슈** — epic 이 먼저 생성되고(부모 epic 이 자식 epic 보다 먼저), 그 뒤 나머지 이슈가 생성된다. 각 이슈는
    `--external-ref spec:<name>:<key>` 를 갖는다. `beads: <id>` 가 있는 이슈는 이 단계를
    건너뛰고 그 id 를 채택한다(위 「이슈 채택」).
-5. **의존** — `blocked_by` 마다 `br dep add`. claunch API 에 의존 생성이 없으므로
-   `claunch beads dep add` 로 실행한다.
+5. **의존** — `blocked_by` 마다 blocks 의존 하나. claunch API 에 의존 생성이 없으므로
+   `claunch beads` 로 실행한다.
+
+   3~5단계는 한 단계로 묶어서 쓴다(claunch-g980s, 아래 「보드 일괄 쓰기」).
 6. **메시** — `mode: new` 면 `POST /api/mesh`. 이어서 `roles` 와 서브롤 역할을
    `PUT /api/mesh/{m}/roles` 로 업로드한다.
 7. **리더** — own: spawn(`role: leader`, `workflow: improv-leader`) / shared: `mesh join` /
@@ -413,7 +415,49 @@ shared 를 고를 때 감수하는 충돌은 다음과 같다.
 재실행: 이슈의 외부 참조, 메시 이름, 메시 안의 에이전트 handle 이 고정되어 있으므로
 실행기(`workspec_import.execute`)는 이미 존재하는 항목을 재사용하고 새로 만들지 않는다.
 의존과 결정 코멘트는 쓰기 전에 보드에서 같은 의존·같은 문구의 코멘트가 있는지 확인한다. 그래서 중간에 멈춘 import 는 같은
-명령을 다시 실행하면 이어서 진행된다.
+명령을 다시 실행하면 이어서 진행된다. 이번 실행이 만든 이슈에는 의존도 코멘트도 아직 없으므로
+그 확인을 위해 보드를 읽지 않는다.
+
+### 보드 일괄 쓰기 — `bd create --graph` 와 `bd batch`
+
+예전 실행기는 이슈마다 `claunch beads create`, 의존마다 `dep list`(확인)와 `dep add`(쓰기)를
+각각 하위 프로세스로 실행했다. `sz-m1`(이슈 229, blocks 의존 446)에서는 이 호출이 약 1,100회였고
+import 에 약 22분이 걸렸다. 쓰기마다 dolt commit 이 하나씩 생기며, `bd batch --help` 도 이런
+반복 호출이 sql-server 에서 쓰기 증폭을 일으킨다고 적는다. 지금은 plan 의 `issue`·`dep` action 을
+첫 `issue` action 자리에서 한꺼번에 쓴다(`Importer._write_board`).
+
+| 단계 | 쓰는 것 | 보드 호출 |
+|---|---|---|
+| 1. 기존 이슈 확인 | 라벨 `spec:<name>` 목록 한 번. 행에 실린 `dependencies` 로 기존 의존도 읽는다 | `list` 1회 |
+| 2. 계약 graph | 새 계약 doc 이슈. 이슈 본문이 계약 이슈 id 를 적으므로 따로 먼저 만든다. 새 계약과 새 이슈가 함께 있을 때만 별도 호출이다 | `create --graph` 1회 |
+| 3. 이슈 graph | 새 이슈 전부(제목·type·priority·labels·본문·external_ref·부모)와 새 이슈에서 출발하는 blocks 의존 전부 | `create --graph` 1회 |
+| 4. 의존 batch | 기존 이슈에서 출발하는 새 blocks 의존(재import). 채택·보류(`kept`·`warned`·`reconcile`)·이미 있음 판정은 예전과 같다 | `batch -f` 1회 |
+
+- graph plan 형식(bd 1.3.4, scratch 보드에서 확인): `{"nodes": [{"key", "title", "type",
+  "priority", "labels", "description", "external_ref", "parent_key"|"parent_id"}], "edges":
+  [{"from_key"|"from_id", "to_key"|"to_id", "type": "blocks"}]}`. `from` 이 `to` 를 기다린다
+  (`dep add from to` 와 같은 방향). 응답의 `ids` 가 key 마다 만든 id 를 돌려준다. 모르는 필드는
+  경고와 함께 버려지므로(예: `from`/`to`) 필드 이름은 이 형식 그대로 쓴다.
+- 원자성: `create --graph` 와 `batch` 는 각각 한 트랜잭션이다. graph 가 실패하면 이슈가 하나도
+  남지 않고(존재하지 않는 id 를 가리키는 edge 로 확인), batch 의 한 줄이 실패하면 앞 줄까지
+  롤백된다(확인). 두 단계는 서로 다른 트랜잭션이므로 graph 뒤 batch 에서 멈추면 이슈는 남고,
+  재실행이 그 이슈를 찾아 빠진 의존을 쓴다.
+- 기존 의존 읽기: `bd list --json` 행의 `dependencies` 는 parent-child 를 포함한 저장 edge 전부이고
+  `dependency_count` 는 parent-child 를 뺀 수다(`sz-m1` scratch 보드 229행 모두 일치). 두 값이
+  맞는 행만 믿고(`workspec_import.row_blockers`), 맞지 않거나 그 필드가 없는 행(br)은 예전처럼
+  `dep list` 로 읽는다.
+- 계획 파일과 batch 파일은 호출마다 `mkstemp` 로 만든 파일(`$CLAUNCH_SCRATCH` 가 있으면 그 아래)이고
+  호출 뒤 지운다.
+- `Backend.create_graph`·`add_deps` 의 기본 구현은 예전처럼 하나씩 쓴다. 테스트의 가짜 보드와
+  다른 Backend 는 이 기본 구현을 그대로 쓴다.
+- 보드 호출 정책(`cli_beads.BOARD_CALL_ALLOWED`)은 `batch` 를 `batch -f <file>` 형태로만 허용하고,
+  파일의 모든 줄이 `dep add <id> <id> [blocks]` 일 때만 실행한다(`cli_beads.batch_file_reason`).
+  `bd batch` 는 `close`·`update ... force=true`·`create` 도 받지만, 이 쓰기들은 개별 동사의 형태
+  검사(예: 셸에서 `close --force` 거절)를 받으므로 batch 파일로 그 검사를 건너뛰지 못하게 한다.
+  내용을 읽을 수 없는 stdin 형태와 읽을 수 없는 파일도 거절한다. import 는 `claunch beads` 하위
+  프로세스로 부르므로 shell door 로 들어온다.
+- 결정 코멘트(`comment` action)와 `RECONCILE NEEDED` 코멘트는 `bd batch` 문법에 없으므로 예전처럼
+  하나씩 쓴다.
 
 ### 재import 검사 — 쓰기 전에
 
@@ -491,10 +535,12 @@ import 는 데몬 안의 job 으로 실행된다(claunch-9rjap). 큰 명세는 �
 - job 의 필드: `id`(`sij-…`), `spec`(명세 이름), `summary`(check 의 `spec` 과 같은 요약), `actor`,
   `state`(`running`·`cancelling`·`done`·`failed`·`cancelled`), `done`·`total`(실행을 마친 action 수와
   plan 의 action 수, 재import 검사가 끝나기 전에는 `total` 이 0), `current`(실행 중인 action 의
-  plan 한 줄), `log`, `error`, `status`(같은 결과를 `POST /api/spec/import` 가 냈을 HTTP 코드),
+  plan 한 줄. 보드 일괄 쓰기 동안에는 `board-write step=graph issues=<n> deps=<m>` 이나
+  `board-write step=batch deps=<m>` 처럼 단계 한 줄이다), `log`, `error`, `status`(같은 결과를 `POST /api/spec/import` 가 냈을 HTTP 코드),
   `resumable`, `fleet_proposal`(마일스톤 명세가 제안을 냈을 때만), `started_at`·`finished_at`.
-- 취소는 action 사이에서 확인한다. 실행 중인 action 하나는 끝까지 실행되고, 이미 실행된 것은
-  보드에 남는다. 같은 명세를 다시 import 하면 그것을 재사용하고 이어서 진행한다. 취소된 job 은
+- 취소는 action 사이에서 확인하고, 보드 일괄 쓰기 안에서는 단계(graph·batch) 사이에서 확인한다.
+  보드 일괄 쓰기는 `done` 을 그 단계 전체의 action 수만큼 한 번에 올린다. 실행 중인 action 이나
+  단계 하나는 끝까지 실행되고, 이미 실행된 것은 보드에 남는다. 같은 명세를 다시 import 하면 그것을 재사용하고 이어서 진행한다. 취소된 job 은
   Fleet 실행 제안(`docs/fleet.md` 7a절)을 내지 않는다. 마지막 action 이 실행되는 중에 취소를
   요청해도 마찬가지다.
 - 같은 명세 이름의 job 이 실행 중이면 두 번째 시작은 409 `already_running: true` 와 실행 중인
@@ -531,7 +577,7 @@ spawn 정책을 따른다.
 | 항목 | 동작 |
 |---|---|
 | 보드 위치 | 명세의 `workspace`(등록 워크스페이스 이름)가 가리키는 디렉터리. **둘 다 없으면 CLI 도 거절한다** — 예전에는 CLI 가 `os.getcwd()` 로 떨어졌고, 웹만 400 으로 막혀 CLI 가 새는 길이었다(claunch-e6iew 4절). `file` 참고 자료도 이 디렉터리 기준이다. 웹 경로에서 고른 `workspace` 는 spawn 되는 세션의 워크스페이스로도 쓰인다 |
-| 보드 쓰기 | `claunch beads create/dep add/comments add/update` 를 하위 프로세스로 실행한다 |
+| 보드 쓰기 | `claunch beads` 를 하위 프로세스로 실행한다. 이슈와 의존은 `create --graph`·`batch -f`(위 「보드 일괄 쓰기」), 코멘트는 `comments add`, 배정은 `update --assignee` 다 |
 | 이슈 본문 | `## 목표 / ## 범위 / ## 완료 증거 기준` 뒤에 참고 자료(epic 은 전부), 계약 doc 이슈 id, gds6 필드(`rule_ids`·`size`·`changes`·`contract`), `## 명세 지문`, 마일스톤 에픽이면 `## 계획 도구 연결`, 사람 몫, 미결 결정, `## 출처` 를 붙인다 |
 | own 리더 | `POST /api/sessions` 로 만드는 최상위 세션이다. 세션에는 profile 이 필요하므로 `--profile` 이 없으면 거절한다. 리더 세션에는 이슈를 만들지 않는다(`beads: false`) |
 | 에이전트 spawn | `POST /api/sessions/{부모}/children`. reviewer 가 아닌 에이전트는 각자 worktree `spec-<name>-<id>` 를 받는다(`worktree` 로 바꿀 수 있다: `auto` 는 데몬이 짓는 새 이름, `none` 은 worktree 없음, 그 밖의 문자열은 그 이름이다. `""`·`true`·`false` 는 spec check 가 거절한다, claunch-ouvjx). 예외: spec 의 `workspace` 가 git 저장소 루트가 아니면(다른 저장소의 하위 디렉터리, git 밖) 자동 worktree 를 붙이지 않고 그 workspace 에서 실행한다 — worktree 는 감싼 저장소의 루트에서 잘리고, 그 checkout 에서는 workspace 의 보드가 보이지 않는다(claunch-1yeul). 부모가 없는 에이전트는 `POST /api/sessions` 로 가고, 그 라우트는 `workspace` 키를 읽지 않으므로 바디에 `cwd` 로 workspace 경로를 싣는다. 워크플로가 비어 있는 에이전트(reviewer)는 `-` 로 보내 부모 런의 기본 자식 워크플로를 받지 않게 한다. 큐가 빈 에이전트는 바디 `beads: false` 로 보내 이슈를 만들지 않는다(MCP spawn 툴의 `no_issue` 는 API 에 닿기 전에 이 값으로 바뀐다, `mesh_mcp._SPAWN_RENAMED`) |

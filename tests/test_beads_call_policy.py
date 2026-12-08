@@ -153,7 +153,7 @@ def test_the_allow_list_refuses_by_default():
     """
     for verb in ("delete", "prune", "purge", "gc", "compact", "flatten",
                  "rename-prefix", "sql", "admin", "backup", "forget",
-                 "restore", "sync", "import", "batch", "mol"):
+                 "restore", "sync", "import", "mol"):
         assert cli_beads.call_policy_reason([verb]) is not None, verb
 
 
@@ -1005,3 +1005,76 @@ def test_export_is_allowed_only_as_the_corpus_writes_it():
     for flag in ("--all", "--include-memories", "--include-infra", "--scrub"):
         reason = cli_beads.call_policy_reason(["export", flag, "-o", "/d/x.jsonl"])
         assert reason is not None and flag in reason, flag
+
+
+def test_batch_is_allowed_only_as_the_spec_import_writes_it(tmp_path):
+    """``batch -f <file>`` whose lines are blocks edges is the spec import's
+    edge write (claunch-g980s); another option of ``bd batch`` is outside
+    that shape, and so is stdin, whose lines the check cannot read."""
+    ops = tmp_path / "ops.txt"
+    ops.write_text("# spec import\ndep add x-1 x-2 blocks\n\n"
+                   "dep add x-3 x-2\n", encoding="utf-8")
+    assert cli_beads.call_policy_reason(["batch", "-f", str(ops)]) is None
+    assert cli_beads.call_policy_reason(
+        ["batch", f"--file={ops}", "--json"]) is None
+    reason = cli_beads.call_policy_reason(["batch", "--bogus", "-f", str(ops)])
+    assert reason is not None and "--bogus" in reason
+    assert cli_beads.call_policy_reason(["batch"]) is not None
+    assert cli_beads.call_policy_reason(["batch", "--json"]) is not None
+
+
+@pytest.mark.parametrize("line", [
+    "close x-1 done",
+    "update x-1 status=closed force=true",
+    "update x-1 assignee=someone",
+    "create task 2 a new issue",
+    "dep remove x-1 x-2",
+    "dep add x-1 x-2 related",
+    "dep add x-1 x-2 blocks extra",
+    'dep add "x-1" x-2',
+])
+def test_a_batch_line_other_than_a_blocks_edge_is_refused(tmp_path, line):
+    """The writes ``bd batch`` takes besides ``dep add`` are ones the
+    one-at-a-time verbs judge by their own shape (``close --force`` is
+    refused at the shell): through a batch file they would skip that.
+    The whole call is refused, naming the line."""
+    ops = tmp_path / "ops.txt"
+    ops.write_text(f"dep add x-1 x-2 blocks\n{line}\n", encoding="utf-8")
+    reason = cli_beads.call_policy_reason(["batch", "-f", str(ops)])
+    assert reason is not None and "line 2" in reason, reason
+
+
+def test_a_batch_file_that_cannot_be_read_is_refused(tmp_path):
+    reason = cli_beads.call_policy_reason(
+        ["batch", "-f", str(tmp_path / "missing.txt")])
+    assert reason is not None and "cannot be read" in reason
+
+
+def test_a_relative_batch_file_is_read_from_the_callers_directory(
+        tmp_path, monkeypatch):
+    (tmp_path / "ops.txt").write_text("close x-1\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    reason = cli_beads.call_policy_reason(["batch", "-f", "ops.txt"])
+    assert reason is not None and "line 1" in reason
+
+
+def test_the_import_backends_batch_passes_the_policy(tmp_path, monkeypatch):
+    """What ``DaemonBackend.add_deps`` writes is what the shell door lets
+    through: the import reaches ``claunch beads`` from a subprocess, so it
+    comes in at the shell door, not the daemon's."""
+    from claude_launcher import workspec_import as wi
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path))
+    backend = wi.DaemonBackend.__new__(wi.DaemonBackend)
+    reasons = []
+    backend._beads = lambda args: reasons.append(
+        cli_beads.call_policy_reason(args, door="shell"))
+    backend.add_deps([("cl-a1.2", "cl-b3"), ("cl-c", "cl-a1.2")])
+    assert reasons == [None]
+
+
+def test_create_graph_passes_the_policy_and_the_title_rewrite():
+    """``create --graph <file>`` carries no title: the policy lets it
+    through and the positional-title rewrite leaves it as written."""
+    args = ["create", "--graph", "/d/plan.json", "--json"]
+    assert cli_beads.call_policy_reason(args) is None
+    assert cli_beads.flag_text_positionals(list(args)) == args

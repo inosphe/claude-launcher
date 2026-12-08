@@ -252,8 +252,11 @@ BOARD_CALL_ALLOWED: Tuple[dict, ...] = (
     {
         "verb": "create",
         "call_sites": "code",
-        "where": "daemon/beads.py:4404,:4531,:4608",
-        "why": "how an issue comes to exist",
+        "where": "daemon/beads.py:4404,:4531,:4608; "
+                 "workspec_import.py:277 (create --graph <plan.json>)",
+        "why": "how an issue comes to exist. A spec import makes all of its "
+               "issues and their blocks edges with one ``create --graph`` "
+               "(one transaction, claunch-g980s)",
     },
     {
         "verb": "update",
@@ -285,6 +288,18 @@ BOARD_CALL_ALLOWED: Tuple[dict, ...] = (
         "where": "daemon/beads.py:2997,:3225; workspec_import.py:191,197",
         "why": "parent-child and blocks edges -- read as ``dep list``, "
                "written as ``dep add``",
+    },
+    {
+        "verb": "batch",
+        "call_sites": "code",
+        "where": "workspec_import.py:294 (DaemonBackend.add_deps -> "
+                 "['batch', '-f', <ops file>])",
+        "why": "a spec rerun adds the blocks edges of issues already on the "
+               "board in one transaction and one dolt commit instead of a "
+               "`dep add` per edge (claunch-g980s: ~1,100 calls and 22 "
+               "minutes for a 229-issue spec). Only the file form whose "
+               "lines are all `dep add <id> <id> [blocks]` is allowed -- see "
+               "BOARD_CALL_ALLOWED_FLAGS and batch_file_reason",
     },
     {
         "verb": "ready",
@@ -482,6 +497,13 @@ BOARD_CALL_ALLOWED_FLAGS: dict = {
     # id list out of the argv a reader (and this check) can see, so both are
     # outside the shape.
     "delete": ("--dry-run", "--force", "-f", "--json"),
+    # ``batch``: the spec import writes ``batch -f <file>`` and nothing else.
+    # ``-m`` names the dolt commit message and ``--dry-run`` parses without
+    # writing. The file's lines are checked too (:func:`batch_file_reason`):
+    # only ``dep add <id> <id> [blocks]``, so ``close``/``update ...
+    # force=true``/``create`` cannot ride through it past the shapes their
+    # own verbs are judged by.
+    "batch": ("-f", "--file", "--json", "-m", "--message", "--dry-run"),
 }
 
 #: Options at least one of which a verb's call must carry, by verb. Read
@@ -491,6 +513,9 @@ BOARD_CALL_ALLOWED_FLAGS: dict = {
 #: on the board) and no caller here writes it, so it stays refused.
 BOARD_CALL_REQUIRED_FLAGS: dict = {
     "delete": ("--dry-run", "--force", "-f"),
+    # ``batch`` from stdin carries lines the check cannot read, so the file
+    # is required and its lines are read (:func:`batch_file_reason`).
+    "batch": ("-f", "--file"),
 }
 
 #: The reason text for a refused flag of an allowed verb, by verb. Separate
@@ -502,6 +527,11 @@ BOARD_CALL_FLAG_REFUSAL: dict = {
         "`delete <id>... --force`, the shapes spec_delete writes (the Fleet "
         "epic manager's 에픽 삭제 and `claunch spec delete`). --cascade would "
         "delete issues nobody named and --from-file hides the id list"
+    ),
+    "batch": (
+        "batch is allowed only as `batch -f <file>` whose lines are all "
+        "`dep add <id> <id> [blocks]`, the shape the spec import writes "
+        "(workspec_import.DaemonBackend.add_deps)"
     ),
     "export": (
         "export is allowed only as `export -o <file>`, the shape the search "
@@ -984,8 +1014,63 @@ def call_policy_reason(args: Sequence[str],
         if not given & set(required):
             return (f"{verb!r} carries none of {', '.join(required)}. "
                     + str(BOARD_CALL_FLAG_REFUSAL[verb]))
-        if not [w for w in rest if not w.startswith("-")]:
+        if verb == "delete" and not [w for w in rest if not w.startswith("-")]:
             return f"{verb!r} names no issue id. " + str(BOARD_CALL_FLAG_REFUSAL[verb])
+    if verb == "batch":
+        return batch_file_reason(rest)
+    return None
+
+
+#: The one line a ``batch`` file may hold: a blocks edge between two ids.
+#: ``bd batch`` also takes ``close``, ``update <id> ... force=true`` and
+#: ``create``, and each of those is a write the one-at-a-time verbs judge
+#: by their own shape (``close --force`` is refused at the shell). A batch
+#: file is argv the check cannot see unless it reads it, so it reads it
+#: and allows only what the spec import writes (claunch-g980s review).
+BATCH_LINE = re.compile(
+    r"^dep add [A-Za-z0-9][A-Za-z0-9._-]* [A-Za-z0-9][A-Za-z0-9._-]*"
+    r"(?: blocks)?$")
+
+
+def batch_file_reason(rest: Sequence[str]) -> Optional[str]:
+    """Why the file a ``batch -f <file>`` call names is refused, or None.
+
+    Every line must be ``dep add <id> <id> [blocks]``; blank lines and
+    ``#`` comments are what ``bd batch`` itself skips. A file that cannot be
+    read is refused: the check would otherwise pass what it never saw. A
+    relative path is read from the caller's directory, which is where
+    ``bd`` reads it too.
+
+    This reads the file before ``bd`` does, so a writer racing the call
+    could change it in between. The policy is not a security boundary (a
+    shell that can write the file can run ``bd`` itself); what it stops is
+    a caller reaching
+    ``close``/``update``/``create`` writes through ``batch`` that the
+    one-at-a-time verbs would refuse."""
+    words = list(rest)
+    path = None
+    for i, word in enumerate(words):
+        name, sep, value = word.partition("=")
+        if name in ("-f", "--file"):
+            path = value if sep else (words[i + 1] if i + 1 < len(words)
+                                      else None)
+    refusal = str(BOARD_CALL_FLAG_REFUSAL["batch"])
+    if not path:
+        return "batch names no file. " + refusal
+    file = Path(path)
+    if not file.is_absolute():
+        file = Path(request_context.cwd()) / file
+    try:
+        text = file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"batch file {path} cannot be read ({exc}). " + refusal
+    for n, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not BATCH_LINE.match(line):
+            return (f"batch file {path} line {n} is not "
+                    f"`dep add <id> <id> [blocks]`: {line[:80]!r}. " + refusal)
     return None
 
 
