@@ -137,6 +137,22 @@ LOG_FILE = "bd-serve.log"
 #: but bounded. One rotation keeps ``bd-serve.log.1``.
 LOG_MAX_BYTES = 1024 * 1024
 
+#: The least time between two automatic restarts of one board's serve. A serve
+#: that comes back stuck is not made better by restarting it again every few
+#: seconds, and each restart reopens the store; the Settings button stays
+#: available for an operator who wants one sooner (claunch-5709m).
+WEDGE_RESTART_MIN_INTERVAL = 300.0
+
+#: How long the thread dump may take to reach the serve's log after SIGQUIT.
+WEDGE_DUMP_WAIT = 2.0
+
+#: A thread dump written beside the board, named by UTC time; the newest
+#: :data:`WEDGE_DUMP_KEEP` are kept and one dump is cut at
+#: :data:`WEDGE_DUMP_MAX_BYTES`.
+WEDGE_DUMP_PREFIX = "bd-serve-wedge-"
+WEDGE_DUMP_KEEP = 5
+WEDGE_DUMP_MAX_BYTES = 256 * 1024
+
 #: What one stderr line may contribute before it is cut. A child that prints a
 #: single enormous line must not turn into an enormous write.
 LOG_LINE_MAX = 4096
@@ -662,8 +678,18 @@ class ServeManager:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         ready_timeout: float = READY_TIMEOUT,
+        send_quit: Optional[Callable[[int], bool]] = None,
     ) -> None:
         self._spawn = spawn or _popen_serve
+        #: ``pid -> whether SIGQUIT was sent``. Injected for tests; the
+        #: shipped value signals only a process whose command line is
+        #: ``bd serve``, so a reused pid is never signalled.
+        self._send_quit = send_quit or (lambda pid: _send_quit_to_serve(
+            pid, self._binary))
+        #: boards whose stuck serve is being recovered right now, and when each
+        #: board's last recovery began (both under ``self._lock``).
+        self._recovering: set = set()
+        self._recovered_at: Dict[str, float] = {}
         self._dial = dial or dial_ready
         #: Injected for tests: signalling a REAL group from a test would kill
         #: whatever the record's pid happens to name on the machine running
@@ -1076,6 +1102,90 @@ class ServeManager:
         log.info("bd serve: board %s restarting (was %s)", board, state.state)
         return self.resume(board, ref)
 
+    def recover_wedged(
+        self, board: str, ref: beads_db.BoardRef, url: str = "",
+    ) -> str:
+        """Dump the threads of ``board``'s stuck serve, then restart it.
+
+        Called when a reader found the serve past its read limit (the daemon
+        wires :attr:`Board._serve_recover` to this). Answers what it did:
+        ``restarted`` / ``failed`` (the restart did not bring a serve up) /
+        ``busy`` (a recovery of this board is running) / ``too-soon`` (the
+        last one began less than :data:`WEDGE_RESTART_MIN_INTERVAL` ago) /
+        ``stale`` (the serve the reader gave up on is no longer this board's
+        serve, or this manager runs none for it).
+
+        The dump is taken first because the restart destroys what it shows:
+        SIGQUIT makes ``bd`` (Go) write every goroutine's stack to stderr,
+        which the drain already keeps in the serve log, and it then exits --
+        so :meth:`restart` finds a dead process, which it handles like any
+        other stopped one. The dump is the evidence for a report to ``bd``
+        about why it stopped accepting connections.
+        """
+        with self._lock:
+            state = self._states.get(board)
+            if state is None or state.state != "running" or not state.pid:
+                return "stale"
+            if url and state.url and url.rstrip("/") != state.url.rstrip("/"):
+                return "stale"
+            if board in self._recovering:
+                return "busy"
+            last = self._recovered_at.get(board)
+            now = self._clock()
+            if last is not None and now - last < WEDGE_RESTART_MIN_INTERVAL:
+                return "too-soon"
+            self._recovering.add(board)
+            self._recovered_at[board] = now
+            pid = state.pid
+        try:
+            beads_dir = self._dirs.get(board) or Path(ref.db).parent
+            dump = self._dump_threads(beads_dir, pid)
+            log.warning(
+                "bd serve: board %s did not answer within its read limit; "
+                "thread dump %s; restarting it", board,
+                dump if dump else "not taken")
+            state = self.restart(board, ref)
+            return "restarted" if state.state == "running" else "failed"
+        finally:
+            with self._lock:
+                self._recovering.discard(board)
+
+    def _dump_threads(self, beads_dir: Path, pid: int) -> Optional[Path]:
+        """SIGQUIT ``pid``, collect what reached the serve log, write it to a
+        file beside the board; ``None`` when no dump was taken."""
+        logfile = log_path(beads_dir)
+        try:
+            before = logfile.stat().st_size
+        except OSError:
+            before = 0
+        try:
+            if not self._send_quit(pid):
+                return None
+        except OSError as exc:
+            log.warning("bd serve: cannot signal pid %s for a dump: %s", pid, exc)
+            return None
+        text = ""
+        deadline = self._clock() + WEDGE_DUMP_WAIT
+        while True:
+            text = _log_tail_since(logfile, before)
+            if "goroutine" in text or self._clock() >= deadline:
+                break
+            self._sleep(0.05)
+        if not text.strip():
+            return None
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        target = Path(beads_dir) / f"{WEDGE_DUMP_PREFIX}{stamp}.txt"
+        try:
+            target.write_text(text[:WEDGE_DUMP_MAX_BYTES], encoding="utf-8")
+            old = sorted(Path(beads_dir).glob(WEDGE_DUMP_PREFIX + "*.txt"))
+            for stale in old[:-WEDGE_DUMP_KEEP]:
+                with contextlib.suppress(OSError):
+                    stale.unlink()
+        except OSError as exc:
+            log.warning("bd serve: cannot write the thread dump %s: %s", target, exc)
+            return None
+        return target
+
     def adopt(
         self, board: str, ref: beads_db.BoardRef, url: Optional[str] = None,
     ) -> ServeState:
@@ -1332,6 +1442,35 @@ def kill_process_group(
                 return True
             sleep(0.05)
     return not _group_alive(pgid)
+
+
+def _send_quit_to_serve(pid: int, binary: str) -> bool:
+    """SIGQUIT ``pid`` when it is ``<binary> serve``; ``False`` when it is not
+    (or cannot be read, or the platform has no SIGQUIT), so nothing else's pid
+    is ever signalled."""
+    sig = getattr(signal, "SIGQUIT", None)
+    if sig is None or pid <= 0:
+        return False
+    argv = _proc_cmdline(pid)
+    if not argv or not _is_bd_serve(argv, binary):
+        return False
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _log_tail_since(path: Path, offset: int) -> str:
+    """The text of ``path`` from byte ``offset`` on; the whole file when it is
+    shorter than ``offset`` (the drain rotated it meanwhile)."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as fh:
+            fh.seek(offset if size >= offset else 0)
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
 
 
 def _group_alive(pgid: int) -> bool:

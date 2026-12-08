@@ -262,6 +262,15 @@ BR_DEADLINE = 60.0
 #: (claunch-v9bpb.3, claunch-k4trz).
 SERVE_LONG_WAIT = 10.0
 
+#: How long a serve that ran past :data:`SERVE_LONG_WAIT` is treated as stuck.
+#: Within this window every read of that board goes to ``br`` at once instead
+#: of waiting the limit again: a stuck serve cost every request the whole
+#: limit (one issue's detail read twice, 10 s + 10 s, and answered an empty
+#: family -- claunch-5709m). The mark is per serve address, so a restarted
+#: serve (a new ephemeral port) is trusted again without waiting; the expiry
+#: is the safety net for a serve that recovers on its own.
+SERVE_WEDGE_TTL = 120.0
+
 #: How long a board's dependency edges are trusted before they are read
 #: again. Edges change far less often than listings and cost far more to
 #: read -- one ``br dep list`` fork per issue that has any, even read
@@ -2363,6 +2372,12 @@ class LocalBackend:
         #: ``br`` was found on PATH (sticky), and when PATH was last walked.
         self._which_found = False
         self._which_checked = 0.0
+        #: ``serve base URL -> monotonic time its stuck mark expires``.
+        self._wedged: Dict[str, float] = {}
+        #: ``(root, url) -> None``, called once when a serve is first marked
+        #: stuck. :class:`Board` sets it so the daemon can restart that serve.
+        #: Called from the reading thread, so it must return at once.
+        self.on_serve_wedged: Optional[Callable[[Path, str], None]] = None
 
     async def run(self, argv: List[str], cwd: str) -> Tuple[int, str, str]:
         """Run ``argv`` and answer ``(code, stdout, stderr)``, or raise
@@ -2433,8 +2448,31 @@ class LocalBackend:
     serve_url_for: Optional[Callable[[Path], Optional[str]]] = None
 
     def serves(self, root: Path) -> bool:
-        """Whether ``root``'s board has a ``bd serve`` configured."""
-        return bool(self.serve_url_for and self.serve_url_for(root))
+        """Whether ``root``'s board has a ``bd serve`` configured AND that
+        serve is not marked stuck, so a stuck serve sends its readers to
+        ``br`` instead of keeping them waiting (claunch-5709m)."""
+        url = self.serve_url_for(root) if self.serve_url_for else None
+        return bool(url) and not self._is_wedged(url)
+
+    def _is_wedged(self, url: str) -> bool:
+        key = _wedge_key(url)
+        until = self._wedged.get(key)
+        if until is None:
+            return False
+        if self._clock() < until:
+            return True
+        self._wedged.pop(key, None)
+        return False
+
+    def _mark_wedged(self, root: Path, url: str) -> None:
+        first = not self._is_wedged(url)
+        self._wedged[_wedge_key(url)] = self._clock() + SERVE_WEDGE_TTL
+        hook = self.on_serve_wedged
+        if first and hook is not None:
+            try:
+                hook(root, url)
+            except Exception:  # noqa: BLE001 -- a reader must not fail on it
+                log.exception("beads: the stuck-serve hook failed for %s", url)
 
     async def dependencies(self, root: Path, ids: Sequence[str]) -> dict:
         """``GET /v0/beads/dependencies`` for ``ids`` (at most
@@ -2470,6 +2508,10 @@ class LocalBackend:
         if not url:
             raise cli_beads.BeadsError(f"no bd serve configured for {root}")
         base = _loopback_base(url)
+        if self._is_wedged(url):
+            raise cli_beads.BeadsError(
+                f"board API slow: bd serve {path} skipped, the serve at {base} "
+                f"did not answer within {SERVE_LONG_WAIT:g}s and is marked stuck")
         full = f"{base}{path}?{urllib.parse.urlencode(query, doseq=True)}"
         # A serve read gets its OWN, short limit. ``self._deadline`` is the
         # ``br`` deadline (60 s) and waiting that out on a wedged serve is
@@ -2492,6 +2534,7 @@ class LocalBackend:
             except (urllib.error.URLError, OSError, ValueError) as exc:
                 cause = getattr(exc, "reason", exc)
                 if isinstance(cause, (TimeoutError, socket.timeout)):
+                    self._mark_wedged(root, url)
                     # A HUNG SERVE IS GIVEN UP ON, SAID AS WHAT IT IS. The
                     # worth of a serve is that it answers fast; one that has
                     # not answered in ``SERVE_LONG_WAIT`` will not answer
@@ -2510,6 +2553,12 @@ class LocalBackend:
 
 
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _wedge_key(url: str) -> str:
+    """The key a serve's stuck mark is kept under: its URL without a trailing
+    slash, so the same serve spelled two ways is one mark."""
+    return url.strip().rstrip("/")
 
 
 def _loopback_base(url: str) -> str:
@@ -3340,8 +3389,13 @@ class Board:
         #: MECHANISM ONLY in this round -- the migration runner that sets it
         #: on failure is phase P3, and setting it there is P3's done test.
         self._unusable: Dict[str, Tuple[str, str]] = {}
+        #: ``(BoardRef, serve url) -> None``, set by ``api.build_app`` to the
+        #: daemon's restart of a stuck serve (:meth:`ServeManager.recover_wedged`).
+        #: Without it a stuck serve is only read around, never restarted.
+        self._serve_recover: Optional[Callable[[beads_db.BoardRef, str], None]] = None
         if isinstance(self._backend, LocalBackend):
             self._backend.serve_url_for = self._serve_url_of
+            self._backend.on_serve_wedged = self._on_serve_wedged
         #: ``board name -> the relay machine hosting it``, or ``None`` when
         #: this daemon hosts every board it knows. A board with no entry is
         #: LOCAL: that is what every board was before remote access existed,
@@ -4901,7 +4955,12 @@ class Board:
             out, complete = await self._bulk_edges(key, root, rows, bulk)
             if complete:
                 cache[key] = (now, out)
-            return out
+                return out
+            # The bulk read failed. When that left the serve marked stuck,
+            # ``_local_bulk_read`` now answers None and ``br`` reads the
+            # edges below, instead of an incomplete set (claunch-5709m).
+            if self._local_bulk_read(root, "dependencies") is not None:
+                return out
         # Read through br, never out of the database file: br 0.7's engine
         # (frankensqlite) keeps its own WAL index, and a SQLite reader that
         # opened the file made br's next call set that index aside as
@@ -5020,6 +5079,13 @@ class Board:
         """The ``bd serve`` URL configured for ``root``'s board, or ``None``."""
         ref = self.ref_for(root)
         return self._bd_serve_for(ref.name) if ref is not None else None
+
+    def _on_serve_wedged(self, root: Path, url: str) -> None:
+        """A board's serve ran past its limit: hand it to the daemon's recovery."""
+        recover = self._serve_recover
+        ref = self.ref_for(root)
+        if recover is not None and ref is not None:
+            recover(ref, url)
 
     def _local_bulk_read(self, root: Path, name: str) -> Optional[Callable]:
         """The backend's bulk read ``name`` for ``root``, or ``None``.
@@ -5146,23 +5212,29 @@ class Board:
             try:
                 doc = await family_row(root, issue_id)
             except cli_beads.BeadsError as exc:
-                log.debug("beads: no %s family edges for %r: %s",
-                          direction, issue_id, exc)
-                return []
-            doc = doc if isinstance(doc, dict) else {}
-            side = "dependencies" if direction == "down" else "dependents"
-            out: List[tuple] = []
-            for row in doc.get(side) or []:
-                if not isinstance(row, dict):
-                    continue
-                other = row.get("id")
-                if not other or other == issue_id:
-                    continue
-                kind = row.get("dependency_type") or row.get("type") or ""
-                if kind != "parent-child":
-                    continue
-                out.append((other, row))
-            return out
+                # A serve that cannot answer is not "this issue has no
+                # family": ``br`` reads it, so the pane draws the real one
+                # (it drew an empty family, and held it for DEPS_TTL, while
+                # the serve was stuck -- claunch-5709m).
+                log.warning("beads: bd serve could not read the %s family "
+                            "of %r, reading it through br: %s",
+                            direction, issue_id, exc)
+                family_row = None
+            if family_row is not None:
+                doc = doc if isinstance(doc, dict) else {}
+                side = "dependencies" if direction == "down" else "dependents"
+                out: List[tuple] = []
+                for row in doc.get(side) or []:
+                    if not isinstance(row, dict):
+                        continue
+                    other = row.get("id")
+                    if not other or other == issue_id:
+                        continue
+                    kind = row.get("dependency_type") or row.get("type") or ""
+                    if kind != "parent-child":
+                        continue
+                    out.append((other, row))
+                return out
         try:
             data = await self.br(
                 root, ["dep", "list", issue_id, "--direction", direction,
