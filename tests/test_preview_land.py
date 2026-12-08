@@ -630,9 +630,13 @@ def _gate_exits_two(repo, capsys, budget):
 def test_a_gate_the_budget_cut_off_counts_as_measured_with_its_note(repo, capsys):
     """claunch-hnv43: the targeted run exits 2 when its time budget ends it
     before any failure. That does not hold the preview back, as a person's
-    ``skip`` does not; the output says it is not green."""
+    ``skip`` does not; the output says it is not green.
+
+    ``_measure`` answers with its own code for it (claunch-715fj): the train
+    prints that code and its receipt keeps a number that is neither a pass nor
+    a failure. Every caller that leaves a preview ref treats it as a pass."""
     code, out = _gate_exits_two(repo, capsys, {"seconds": 300.0, "verdict": "cannot_tell"})
-    assert code == 0
+    assert code == _preview_land().BUDGET_CANNOT_TELL
     assert "budget: cannot tell -- cut off at 300.0s" in out
 
 
@@ -640,6 +644,45 @@ def test_any_other_exit_two_of_the_gate_still_fails(repo, capsys):
     code, out = _gate_exits_two(repo, capsys, None)
     assert code == 2
     assert "budget" not in out
+
+
+def test_a_train_prints_the_budget_cut_off_on_its_own_code(repo, tmp_path, capsys):
+    """claunch-715fj: the prefix's line keeps a code a reader can tell from a
+    failure, so the merge train's receipt does not file a red nobody saw. The
+    train stops there and leaves no ref for that prefix."""
+    pl = _preview_land()
+    ct = pl._load_merge_ready()._load_changed_tests()
+    real = subprocess.run
+
+    def run(step, *a, **k):
+        if isinstance(step, list) and "tools/changed_tests.py" in step:
+            # The gate's own tree is the train worktree it was handed.
+            where = Path(step[step.index("--directory") + 1])
+            tree = ct.worktree_tree(where)
+            path = ct.receipt_path(where, tree, ["tests/test_x.py"], variant="budget")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"tree": tree, "selection": ["tests/test_x.py"],
+                                        "exit_code": 2, "counts": {},
+                                        "budget": {"seconds": 300.0,
+                                                   "verdict": "cannot_tell"}}),
+                            encoding="utf-8")
+            return subprocess.CompletedProcess(step, 2)
+        if isinstance(step, list) and step[:1] == ["uv"] and "sync" in step:
+            return subprocess.CompletedProcess(step, 0)
+        return real(step, *a, **k)
+
+    pl.subprocess.run = run
+    try:
+        code = pl.main(["--repo", str(repo), "--base", "master", "--train",
+                        "--branch", "a", "--branch", "b",
+                        "--scratch", str(tmp_path / "scratch")])
+    finally:
+        pl.subprocess.run = real
+    out = capsys.readouterr().out
+    assert code == pl.BUDGET_CANNOT_TELL
+    assert " exit 6" in out and "measure failed" not in out
+    assert "not green, not red" in out
+    assert not has_ref(repo, train_ref(repo, 1))
 
 
 def test_a_measurement_a_person_skipped_leaves_the_ref_and_names_the_verdict(repo, tmp_path):

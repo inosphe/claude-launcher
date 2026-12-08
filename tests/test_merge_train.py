@@ -77,9 +77,90 @@ def test_judge_conflict_and_cannot_run():
     assert v[0]["note"] == "tool could not run (exit 2)"
 
 
+def test_judge_a_budget_cut_off_prefix_is_not_red_and_the_train_stops_there():
+    """claunch-715fj: a prefix the gate's time budget cut off before any
+    failure is not a red. The tool prints its own code for that
+    (``preview_land.BUDGET_CANNOT_TELL``), which is neither a pass (0) nor a
+    failure (1); an earlier build printed ``MEASURE_FAILED`` (1) instead and
+    the receipt's ``exit`` read as a failure nobody saw."""
+    v = merge_train.judge(MEMBERS, merge_train.parse_lines(
+        "\n".join([line(1, "r1", "t1", 0), line(2, None, "t2", 6)])), 6)
+    assert [x["verdict"] for x in v] == ["green", "queued", "queued"]
+    assert "budget" in v[1]["note"] and "not green" in v[1]["note"]
+    assert "stopped at prefix 2" in v[2]["note"]
+
+
+def test_a_budget_cut_off_prefix_still_stops_the_train_behind_it():
+    """The cut-off prefix was not measured, so the prefixes behind it were not
+    either (claunch-715fj)."""
+    v = merge_train.judge(MEMBERS, merge_train.parse_lines(line(1, None, "t1", 6)), 6)
+    assert [x["verdict"] for x in v] == ["queued", "queued", "queued"]
+    assert "stopped at prefix 1" in v[1]["note"]
+
+
+def test_a_budget_cut_off_stays_queued_and_never_becomes_red(store):
+    """The state the store writes is the one a leader acts on: a budget
+    cut-off must leave the candidate waiting, not take it out of the queue the
+    way red does, and must not spend the one auto-remeasure ``red`` gets
+    (claunch-715fj)."""
+    store.reconcile(REPO, "/co", "master", BASE, rows(("A", TIP_A, "requested")))
+    _measure(store, line(1, None, "t1", 6), 6)
+    assert states(store) == {"A": "queued"}
+    assert [m["issue"] for m in store.next_members(REPO, BASE)] == ["A"]
+    cand = store.status(REPO)["candidates"][0]
+    assert cand["remeasures"] == 0 and "budget" in cand["note"]
+
+
+def test_the_receipt_lists_no_red_prefix_for_a_budget_cut_off(store, tmp_path):
+    """``red_prefixes`` is what a reader scans for a failure; a budget cut-off
+    belongs to no prefix's failure (claunch-715fj)."""
+    store.reconcile(REPO, str(tmp_path), "master", BASE, rows(("A", TIP_A, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    receipt = merge_train.run_train(store, train["id"], str(tmp_path / "s"), command=["tool"],
+                                    tool_runner=lambda *a, **k: SimpleNamespace(
+                                        returncode=6, stdout=line(1, None, "t1", 6), stderr=""),
+                                    acquire=lambda cls, **kw: FakeGrant(),
+                                    ensure=lambda *a: True)
+    assert receipt["red_prefixes"] == []
+    assert receipt["lines"] == [{"n": 1, "ref": None, "tree": "t1", "exit": 6}]
+
+
+def test_judge_an_exit_one_is_still_the_red_verdict():
+    """The other half of claunch-715fj: separating the budget cut-off must not
+    weaken red. ``exit 1`` is the tool's "a failure was seen" and stays fatal
+    to the candidate -- a receipt with a real red on it keeps that red even
+    when a budget line was printed elsewhere in the run's output."""
+    text = "\n".join([line(1, "r1", "t1", 0), line(2, None, "t2", 1)])
+    v = merge_train.judge(MEMBERS, merge_train.parse_lines(text), 1)
+    assert [x["verdict"] for x in v] == ["green", "red", "queued"]
+    assert v[1]["note"] == "prefix 2 failed; prefix 1 passed"
+
+
 def test_train_argv_follows_the_contract():
     assert merge_train.train_argv(["tool"], BASE, [TIP_A, TIP_B], "/s") == [
         "tool", "--train", "--base", BASE, "--branch", TIP_A, "--branch", TIP_B, "--scratch", "/s"]
+
+
+def test_a_budget_cut_off_exit_means_the_same_across_the_two_modules():
+    """The code is the tool's, the reading is the store's: one constant, both
+    sides import it (claunch-715fj)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "preview_land", Path(__file__).resolve().parent.parent / "tools" / "preview_land.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    assert merge_train.BUDGET_CANNOT_TELL == tool.BUDGET_CANNOT_TELL
+    assert merge_train.classify_line({"n": 1, "ref": None, "tree": "t", "exit": 6}) == (
+        "budget_cannot_tell")
+
+
+def test_an_unknown_exit_is_queued_where_the_tool_printed_nothing_it_knows():
+    """A code this store has no rule for stops the train and keeps the
+    candidate waiting (the else branch that was already there)."""
+    assert merge_train.classify_line({"n": 1, "ref": None, "tree": "t", "exit": 9}) == (
+        "cannot_tell")
+    v = merge_train.judge(MEMBERS, merge_train.parse_lines(line(1, None, "t1", 9)), 9)
+    assert v[0]["verdict"] == "queued" and "exit 9" in v[0]["note"]
 
 
 # --- reconcile: queued, invalid, stale, left ------------------------------
