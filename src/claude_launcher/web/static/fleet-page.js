@@ -15,7 +15,11 @@
    and 「에픽 관리」: a workspace board's open milestone epics, their planner
    values changed (POST /api/fleet/epics/<spec>/planner, the same
    milestone.set_planner `claunch milestone planner --set` runs) and an epic
-   closed after a confirmation (POST /api/fleet/epics/<spec>/close).
+   closed after a confirmation (POST /api/fleet/epics/<spec>/close), or
+   deleted with every issue of its spec (claunch-0h6d4): 「에픽 삭제」 asks
+   POST /api/fleet/epics/<spec>/delete-preview, shows the counts, the
+   issues outside the set that depend on it and the refusals, and runs
+   POST .../delete only after the spec name is typed back.
 
    Presets: the list, and a structured editor of the selected preset -- its
    groups as a tree (kind, count, handle, workflow, relation, board issue,
@@ -2077,7 +2081,7 @@ globalThis.FleetPage = (() => {
      life (its editor keeps the caret across redraws); the epic pane reads
      GET /api/fleet/epics for the chosen workspace. */
   const EP = { workspace: "", rows: null, editable: [], boardDir: "", error: "", notice: "",
-    busy: "", edits: {}, seq: 0 };
+    busy: "", edits: {}, seq: 0, del: {} };
   let specModal = null;   // { back, pane, host }
 
   function openSpec(pane = "import") {
@@ -2115,7 +2119,7 @@ globalThis.FleetPage = (() => {
     titles.appendChild(node("span", "fl-eyebrow", "WORK SPEC"));
     titles.appendChild(node("h2", null, pane === "epics" ? "에픽 관리" : "명세 import"));
     titles.appendChild(node("p", "fl-muted", pane === "epics"
-      ? "고른 workspace 보드의 열린 마일스톤 에픽이다. planner 값을 고치거나(보드에 PLANNER CHANGED 코멘트가 남는다) 에픽을 닫는다."
+      ? "고른 workspace 보드의 열린 마일스톤 에픽이다. planner 값을 고치거나(보드에 PLANNER CHANGED 코멘트가 남는다) 에픽을 닫거나, 에픽과 하위 이슈를 삭제해 같은 이름으로 다시 import할 수 있게 한다."
       : "마일스톤 명세를 import하면 Fleet 실행 제안이 올라온다. 일반 작업 명세(spec: 1)의 import는 명세의 세션을 바로 만든다."));
     head.appendChild(titles);
     const tools = node("div", "fl-head-tools");
@@ -2205,8 +2209,88 @@ globalThis.FleetPage = (() => {
     }
     act.appendChild(button(EP.busy === `close:${r.spec}` ? "닫는 중…" : "에픽 닫기",
       () => closeEpic(r), "fl-danger", !!EP.busy));
+    act.appendChild(button(EP.busy === `preview:${r.spec}` ? "읽는 중…" : "에픽 삭제",
+      () => previewDelete(r), "fl-danger", !!EP.busy));
     card.appendChild(act);
+    if (EP.del[r.spec]) card.appendChild(deletePanel(r, EP.del[r.spec]));
     return card;
+  }
+
+  /* 「에픽 삭제」: the preview the daemon answers (spec_delete.preview plus
+     the Fleet state), then the typed confirmation. The page decides
+     nothing: a refusal is shown as the daemon words it, and the deletion
+     route checks the same reasons again. */
+  async function previewDelete(r, allowOutside = false) {
+    EP.busy = `preview:${r.spec}`; EP.error = ""; EP.notice = "";
+    drawSpec();
+    const got = await call(`/api/fleet/epics/${encodeURIComponent(r.spec)}/delete-preview`, "POST",
+      { workspace: EP.workspace, allow_outside: allowOutside });
+    EP.busy = "";
+    if (!got.ok) { EP.error = `${r.spec}: ${got.body.error || `HTTP ${got.status}`}`; drawSpec(); return; }
+    EP.del[r.spec] = { preview: got.body.preview, allowOutside, confirm: "" };
+    drawSpec();
+  }
+
+  function deletePanel(r, D) {
+    const p = D.preview || {};
+    const box = node("div", "fl-epic-delete");
+    box.setAttribute("aria-label", `${r.spec} 삭제 미리보기`);
+    const st = p.by_status || {};
+    box.appendChild(node("p", null,
+      `external_ref가 spec:${r.spec}: 로 시작하는 이슈 ${p.count}개(에픽 포함)를 보드에서 영구 삭제한다 — `
+      + `open ${st.open || 0} · in_progress ${st.in_progress || 0} · closed ${st.closed || 0}, `
+      + `의존성 ${p.dependencies}개`
+      + (p.dry_run && p.dry_run.would_delete != null ? ` (bd dry-run: 삭제 ${p.dry_run.would_delete}, 의존성 ${p.dry_run.would_remove_dependencies})` : "")));
+    if ((p.outside || []).length) {
+      box.appendChild(node("p", null, `세트 밖에서 이 이슈들에 의존하는 이슈 ${p.outside.length}개:`));
+      const ul = node("ul", "fl-epic-outside");
+      for (const o of p.outside) ul.appendChild(node("li", null, `${o.id} (${o.status}) ${o.title} → ${o.on.join(", ")}`));
+      box.appendChild(ul);
+      const lab = node("label", "fl-check");
+      const cb = node("input"); cb.type = "checkbox"; cb.checked = !!D.allowOutside;
+      cb.setAttribute("aria-label", `${r.spec} 세트 밖 의존 끊기`);
+      cb.onchange = () => previewDelete(r, !!cb.checked);
+      lab.appendChild(cb); lab.appendChild(node("span", null, "세트 밖 이슈의 의존을 끊고 삭제한다"));
+      box.appendChild(lab);
+    }
+    const fl = p.fleet || {};
+    if ((fl.proposals || []).length)
+      box.appendChild(node("p", "fl-muted", `대기 중인 실행 제안 ${fl.proposals.map(x => x.id).join(", ")}은 삭제 후 거절(declined)로 정리된다.`));
+    for (const why of [...(p.refusals || []).map(x => x.why), ...(fl.blocking || [])])
+      box.appendChild(node("p", "wt-error", why));
+    const act = node("div", "fl-actions");
+    const go = button(EP.busy === `delete:${r.spec}` ? "삭제 중…" : "삭제 실행",
+      () => runDelete(r), "fl-danger", true);
+    const ready = () => !!p.ok && !EP.busy && D.confirm === r.spec;
+    go.disabled = !ready();
+    if (p.ok) {
+      box.appendChild(field("확인", input(`${r.spec} 삭제 확인`, D.confirm,
+        v => { D.confirm = v; go.disabled = !ready(); }, r.spec),
+        `되돌릴 수 없다. 실행하려면 명세 이름 ${r.spec}을 그대로 입력한다.`));
+    }
+    act.appendChild(go);
+    act.appendChild(button("취소", () => { delete EP.del[r.spec]; drawSpec(); }, "", !!EP.busy));
+    box.appendChild(act);
+    return box;
+  }
+
+  async function runDelete(r) {
+    const D = EP.del[r.spec];
+    if (!D || D.confirm !== r.spec) return;
+    EP.busy = `delete:${r.spec}`; EP.error = ""; EP.notice = "";
+    drawSpec();
+    const got = await call(`/api/fleet/epics/${encodeURIComponent(r.spec)}/delete`, "POST",
+      { workspace: EP.workspace, confirm: D.confirm, allow_outside: !!D.allowOutside });
+    EP.busy = "";
+    if (!got.ok) { EP.error = `${r.spec}: ${got.body.error || `HTTP ${got.status}`}`; drawSpec(); return; }
+    delete EP.del[r.spec];
+    delete EP.edits[r.spec];
+    const b = got.body;
+    EP.notice = `${r.spec}: 이슈 ${b.count}개를 삭제했다(기록 ${b.record})`
+      + ((b.remaining || []).length ? ` — 남은 이슈 ${b.remaining.length}개: ${b.remaining.join(", ")}` : "")
+      + ((b.fleet?.declined || []).length ? ` · 실행 제안 ${b.fleet.declined.join(", ")} 거절` : "")
+      + ((b.fleet?.queue_ended || []).length ? ` · 대기열 ${b.fleet.queue_ended.join(", ")} 실패 처리` : "");
+    await loadEpics(true);
   }
 
   /* The fields whose text differs from the epic's value go to

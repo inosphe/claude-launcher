@@ -344,6 +344,26 @@ class MilestoneQueue:
             self.wait = ""
             return {"moved": "failed", "wait": ""}
 
+    def starting(self, name: str) -> Optional[dict]:
+        """The row importing spec ``name`` right now, or None."""
+        with self._lock:
+            row = next((r for r in self.rows
+                        if r["status"] == STARTING and r.get("name") == name), None)
+            return self._view(row) if row else None
+
+    def end_deleted(self, name: str, why: str) -> List[dict]:
+        """Spec ``name``'s issues were deleted from the board (claunch-0h6d4):
+        its running row cannot finish -- its epic is gone -- so it fails with
+        ``why``. A queued row is left queued: its turn imports the spec
+        again, which is what a deletion is for. Answers the rows ended."""
+        with self._lock:
+            ended = []
+            for row in self.rows:
+                if row["status"] == RUNNING and row.get("name") == name:
+                    self._set(row, status=FAILED, finished_at=_stamp(), error=why)
+                    ended.append(self._view(row))
+            return ended
+
     def advance(self, *, by: str) -> Optional[dict]:
         """A person's 「다음 시작」: the running row is marked done by hand
         (its scheduler stopped without closing its epic, or the person

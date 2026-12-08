@@ -333,6 +333,31 @@ BOARD_CALL_ALLOWED: Tuple[dict, ...] = (
                "allowed -- see BOARD_CALL_ALLOWED_FLAGS",
     },
     {
+        "verb": "delete",
+        "call_sites": "code",
+        "where": "spec_delete.py:preview (['delete', <ids>, '--dry-run']) "
+                 "and :execute (['delete', <ids>, '--force']), run through "
+                 "the daemon's Board.br by daemon/fleet_api.py "
+                 "(epic_delete_preview, epic_delete) -- the Fleet epic "
+                 "manager's 「에픽 삭제」 and `claunch spec delete`, which "
+                 "calls those routes",
+        # Only the daemon's door: ``claunch beads delete`` from a shell would
+        # skip what makes a deletion safe -- the typed confirmation, the
+        # record written first, the refusals (in_progress, live assignee,
+        # outside dependents, live scheduler) and the Fleet cleanup -- all of
+        # which live in spec_delete/fleet_api, not in the argv. No daemon
+        # route passes a caller's argv to Board.br, so at that door the only
+        # argv is the one spec_delete builds.
+        "doors": ("daemon",),
+        "why": "a workspec's issues (external_ref spec:<name>:*) are removed "
+               "so the same spec name can be imported again: a closed issue "
+               "still matches workspec_import's lookup (list --all), so "
+               "closing does not free the name (claunch-0h6d4). Only the "
+               "shape with an explicit id list and --dry-run or --force is "
+               "allowed -- see BOARD_CALL_ALLOWED_FLAGS and "
+               "BOARD_CALL_REQUIRED_FLAGS",
+    },
+    {
         "verb": "init",
         "call_sites": "migration",
         "where": "cli_beads.py:init_plan, plan()'s rebuild; the "
@@ -450,12 +475,34 @@ BOARD_CALL_ALLOWED_FLAGS: dict = {
     # sensitive agent context") and infrastructure records to a file the
     # caller chose, so they are left out of the shape.
     "export": ("-o", "--output", "--json"),
+    # ``delete``: spec_delete writes ``delete <id>... --dry-run`` (the
+    # preview) and ``delete <id>... --force`` (the deletion), both with
+    # ``--json``. ``--cascade`` deletes whatever depends on the named ids,
+    # recursively -- issues nobody listed -- and ``--from-file`` takes the
+    # id list out of the argv a reader (and this check) can see, so both are
+    # outside the shape.
+    "delete": ("--dry-run", "--force", "-f", "--json"),
+}
+
+#: Options at least one of which a verb's call must carry, by verb. Read
+#: after :data:`BOARD_CALL_ALLOWED_FLAGS`: that table says which options may
+#: appear, this one which must. ``delete`` without either flag is bd's
+#: undecided form (it previews, or fails on an outside dependent, depending
+#: on the board) and no caller here writes it, so it stays refused.
+BOARD_CALL_REQUIRED_FLAGS: dict = {
+    "delete": ("--dry-run", "--force", "-f"),
 }
 
 #: The reason text for a refused flag of an allowed verb, by verb. Separate
 #: from the tuples above so the two refusals (a flag that is not in the
 #: shape, and a flag named as destructive) do not read as one.
 BOARD_CALL_FLAG_REFUSAL: dict = {
+    "delete": (
+        "'delete' is allowed only as `delete <id>... --dry-run` or "
+        "`delete <id>... --force`, the shapes spec_delete writes (the Fleet "
+        "epic manager's 에픽 삭제 and `claunch spec delete`). --cascade would "
+        "delete issues nobody named and --from-file hides the id list"
+    ),
     "export": (
         "export is allowed only as `export -o <file>`, the shape the search "
         "corpus writes (daemon/search_anything.py). --all, "
@@ -835,8 +882,17 @@ def call_subcommand(args: Sequence[str]) -> Tuple[str, ...]:
     return tuple(words[i:])
 
 
+#: The doors a board command enters by: ``shell`` is :func:`run` (``claunch
+#: beads <args>``, anyone's shell), ``daemon`` is
+#: :meth:`claude_launcher.daemon.beads.Board.br`, whose argv the daemon's own
+#: code builds. A :data:`BOARD_CALL_ALLOWED` row with a ``doors`` entry is
+#: allowed at those doors only; a row without one is allowed at both.
+DOORS = ("shell", "daemon")
+
+
 def call_policy_reason(args: Sequence[str],
-                       transport: str = "local") -> Optional[str]:
+                       transport: str = "local",
+                       door: str = "shell") -> Optional[str]:
     """Why this argv is refused, or ``None`` when it is allowed.
 
     The default is REFUSED: a verb that is not in
@@ -897,6 +953,18 @@ def call_policy_reason(args: Sequence[str],
             f"claunch uses {len(allowed)})" + _shorthand_hint(verb)
         )
 
+    doors = allowed[verb].get("doors")
+    if doors is not None and door not in doors:
+        return (
+            f"{verb!r} is allowed only at the {'/'.join(doors)} door, not "
+            f"from {door} ({allowed[verb]['where']}). A deletion of a spec's "
+            f"issues is the Fleet epic manager's 에픽 삭제 or `claunch spec "
+            f"delete <name> --workspace <ws>`"
+            if verb == "delete" else
+            f"{verb!r} is allowed only at the {'/'.join(doors)} door, not "
+            f"from {door}"
+        )
+
     allowed_flags = BOARD_CALL_ALLOWED_FLAGS.get(verb)
     if allowed_flags is not None:
         # An ALLOW list of flags, for the verbs whose danger is a shape
@@ -910,6 +978,14 @@ def call_policy_reason(args: Sequence[str],
             return f"{stray} is not the shape claunch runs. " + (
                 str(BOARD_CALL_FLAG_REFUSAL[verb])
             )
+    required = BOARD_CALL_REQUIRED_FLAGS.get(verb)
+    if required is not None:
+        given = {w.split("=", 1)[0] for w in rest if w.startswith("-")}
+        if not given & set(required):
+            return (f"{verb!r} carries none of {', '.join(required)}. "
+                    + str(BOARD_CALL_FLAG_REFUSAL[verb]))
+        if not [w for w in rest if not w.startswith("-")]:
+            return f"{verb!r} names no issue id. " + str(BOARD_CALL_FLAG_REFUSAL[verb])
     return None
 
 

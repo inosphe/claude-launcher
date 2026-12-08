@@ -147,7 +147,9 @@ def test_the_allow_list_refuses_by_default():
     This is the inversion itself, measured on names ``bd`` really has rather
     than on invented ones: ``delete``, ``prune``, ``purge``, ``gc``,
     ``rename-prefix`` and ``sql`` are all top-level ``bd`` commands, and each
-    of them erases or rewrites something a board keeps.
+    of them erases or rewrites something a board keeps. ``delete`` is listed
+    since claunch-0h6d4 but only with ids and ``--dry-run``/``--force``
+    (``BOARD_CALL_REQUIRED_FLAGS``), so the bare word is still refused.
     """
     for verb in ("delete", "prune", "purge", "gc", "compact", "flatten",
                  "rename-prefix", "sql", "admin", "backup", "forget",

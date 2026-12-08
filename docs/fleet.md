@@ -357,6 +357,8 @@ docs/milestone.md 「서기 확인 기록이 배정을 막는다」), Fleet 은 
 | `GET /api/fleet/epics?workspace=<이름>` | 에픽 관리(7c절): 그 workspace 보드의 열린 마일스톤 에픽 `{epics: [{spec, issue, title, status, planner, planner_error, children, open_children}], editable, board_dir}`. workspace 가 없거나 등록되지 않았으면 400 |
 | `POST /api/fleet/epics/{spec}/planner` | `{workspace, set: {<키>: <값>}}` → `milestone.set_planner`(`claunch milestone planner --set` 과 같은 함수). `{ok, epic, changed}`. 고칠 수 없는 키·빈 값·없는 에픽은 400, 에이전트는 403(`permissions.spec.import`) |
 | `POST /api/fleet/epics/{spec}/close` | `{workspace, reason?}` → 에픽을 닫는다. 그 에픽의 스케줄러가 살아 있으면 409(`running`), 이미 닫혔거나 없는 에픽은 400, 에이전트는 403 |
+| `POST /api/fleet/epics/{spec}/delete-preview` | `{workspace, allow_outside?}` → 에픽 삭제(7c절)의 미리보기 `{preview: {spec, epic, count, ids, by_status, dependencies, outside, issues, refusals, ok, dry_run, fleet}}`. 보드에 쓰지 않는다 |
+| `POST /api/fleet/epics/{spec}/delete` | `{workspace, confirm, allow_outside?}` → `confirm` 이 명세 이름과 같을 때만 그 명세의 이슈를 삭제한다. `{ok, spec, epic, deleted, count, record, remaining, fleet: {declined, queue_ended}}`. 확인 불일치·거절 사유·빈 세트는 400(`preview` 동봉), 스케줄러 실행 중·제안 실행 중·대기열 import 중은 409(`fleet`), 에이전트는 403 |
 
 launch 는 사람의 동작이다. 자식은 데몬 안에서 `api.spawn_child_as_person` 으로 만들어지고,
 `spawn.check(person_fields=True)` 로 사람이 고른 profile·model·effort 가 `spawn.allow_profile`
@@ -513,6 +515,39 @@ Fleet 머리의 탭 옆 두 버튼이 모달 하나를 연다. 모달 안의 두
   - 「에픽 닫기」는 확인 창(열린 하위 이슈 수를 적는다)을 거쳐 `POST .../close` 로 에픽만 닫는다.
     하위 이슈는 닫지 않는다. 그 에픽의 스케줄러가 살아 있으면 서버가 409 로 거절한다. 닫힌 에픽은
     목록과 실행 탭의 에픽 후보에서 빠진다.
-  - 쓰기 두 경로의 권한은 대기열과 같은 `permissions.spec.import` 행이 정한다.
-- 테스트: `tests/test_fleet_epics.py`(경로), `tests/web/fleetepics_check.js`(모달),
+  - 「에픽 삭제」(claunch-0h6d4)는 외부 참조가 `spec:<이름>:` 으로 시작하는 이슈 전부(에픽 포함)를
+    보드에서 영구 삭제한다. 닫기만으로는 같은 이름을 다시 import 할 수 없다: import 실행기는
+    `list --all` 로 닫힌 이슈까지 외부 참조로 찾아 재사용한다(`workspec_import.DaemonBackend.find_issues`).
+    절차는 `src/claude_launcher/spec_delete.py` 에 있다.
+    - 버튼을 누르면 먼저 `POST .../delete-preview` 를 부른다. 카드 아래에 삭제될 이슈 수, 상태별 수
+      (open·in_progress·closed), 의존성 수, 세트 밖에서 이 이슈들에 의존하는 이슈 목록, bd 의
+      `delete --dry-run` 결과(세트 밖 의존이 없고 id 목록이 명령 줄 하나에 들어갈 때만 묻는다)가 나온다.
+    - 거절 사유: 세트에 `in_progress` 이슈가 있음, 살아 있는 세션이 assignee 인 열린 이슈가 있음,
+      세트 밖 이슈가 세트 안 이슈에 의존함. 마지막 사유는 「세트 밖 이슈의 의존을 끊고 삭제한다」를
+      체크하면(`allow_outside`) 풀린다 — bd 가 그 의존을 지우고 그 이슈 본문의 참조를 `[deleted:<id>]` 로
+      바꾼다. 그 에픽의 스케줄러가 살아 있거나, 그 에픽의 실행 제안이 실행되는 중이거나, 대기열이 그
+      명세를 import 하는 중이면 서버가 409 로 거절한다.
+    - 확인: 명세 이름을 입력 칸에 그대로 쳐야 「삭제 실행」이 켜지고, 서버도 `confirm` 을 다시 비교한다.
+    - 실행: 서버가 미리보기를 다시 계산해 같은 사유로 거절하고, 삭제할 이슈 전부의 전체 기록
+      (`show <ids> --include-comments`)을 `<데몬 디렉터리>/spec-deletions/<workspace>-<명세>-<UTC 시각>.json`
+      에 쓴 뒤 `delete <ids> --force` 로 지운다. 기록을 쓰지 못하면 지우지 않는다. `--cascade` 는 쓰지
+      않는다 — 지우는 것은 id 목록뿐이다. 끝나면 보드를 다시 읽어 남은 이슈(`remaining`)를 알린다.
+    - Fleet 정리: 그 에픽을 가리키는 대기 중(pending) 실행 제안은 거절(declined) 처리되고, 그 명세의
+      대기열 행 중 running 인 것은 failed(사유: 에픽 삭제)로 끝난다. queued 행은 그대로 두어 차례가
+      오면 같은 명세를 새로 import 한다.
+    - 보드 호출 정책(`cli_beads.BOARD_CALL_ALLOWED`)은 `delete` 를 이 호출 자리로 등록한다. 허용
+      모양은 `delete <id>... --dry-run` 과 `delete <id>... --force`(+`--json`)뿐이고, `--cascade`·
+      `--from-file`·id 없는 호출·두 플래그가 모두 없는 호출은 거절된다
+      (`BOARD_CALL_ALLOWED_FLAGS`, `BOARD_CALL_REQUIRED_FLAGS`).
+    - 허용되는 입구는 데몬의 `Board.br` 하나다(행의 `doors: ("daemon",)`, `cli_beads.DOORS`). 셸의
+      `claunch beads delete ...` 는 모양이 맞아도 거절된다 — 확인 입력·기록·거절 사유·Fleet 정리는
+      argv 가 아니라 `spec_delete`/`fleet_api` 에 있으므로, 셸에서 bd 를 바로 부르면 그것들을 모두
+      건너뛴다. 데몬에는 요청이 준 argv 를 `Board.br` 로 그대로 넘기는 경로가 없어서, 그 입구의
+      `delete` argv 는 `spec_delete` 가 만든 것뿐이다. 그래서 두 경로(삭제 미리보기의 dry-run, 삭제)는
+      읽기는 `claunch beads` 로, `delete` 만 `fleet_api.DaemonDoorBoard` 를 거쳐 `Board.br` 로 보낸다.
+      원격(`bd serve`) 보드는 relay 의 연산 목록에 delete 가 없으므로 지원하지 않는다.
+    - CLI: `claunch spec delete <명세> --workspace <ws> [--allow-outside] [--yes] [--json]` 이 같은 두
+      경로를 부른다. `--yes` 가 없으면 미리보기만 출력한다(`docs/work-spec.md` 6절).
+  - 쓰기 경로(planner·닫기·삭제)의 권한은 대기열과 같은 `permissions.spec.import` 행이 정한다.
+- 테스트: `tests/test_fleet_epics.py`(경로), `tests/test_spec_delete.py`(에픽 삭제: 미리보기·거절·기록·정책·경로), `tests/web/fleetepics_check.js`(모달),
   `tests/web/specpage_check.js`·`specpage_tools_check.js`(모달에 그려지는 import 화면).

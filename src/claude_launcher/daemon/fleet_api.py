@@ -1,5 +1,8 @@
 """Dashboard routes for fleet presets (``#/fleet``): list, save, delete,
-check, expand and launch; and the epic manager (``/api/fleet/epics``).
+check, expand and launch; and the epic manager (``/api/fleet/epics``),
+whose 「에픽 삭제」 removes a spec's issues from the board
+(``/api/fleet/epics/<spec>/delete-preview`` and ``/delete``,
+:mod:`claude_launcher.spec_delete`).
 
 A preset (:mod:`claude_launcher.fleet`) is a reusable tree of agent groups.
 A launch expands it into a work spec and imports that spec with the same
@@ -44,8 +47,9 @@ from typing import Callable, Optional
 import yaml
 from aiohttp import web
 
-from .. import fleet, fleet_preflight, milestone, permissions, workspec, workspec_import
-from . import actors, fleet_launches, fleet_proposals, fleet_status, milestone_queue
+from .. import (fleet, fleet_preflight, milestone, permissions, spec_delete, workspec,
+               workspec_import)
+from . import actors, fleet_launches, fleet_proposals, fleet_status, milestone_queue, paths
 
 
 def dump(doc: dict) -> str:
@@ -117,6 +121,33 @@ GONE = ("exited", "unknown", "")
 
 def _default_board(board_dir: str):
     return milestone.CliBoard(board_dir)
+
+
+class DaemonDoorBoard:
+    """A board for :mod:`claude_launcher.spec_delete` inside the daemon:
+    reads go to ``reads`` (the epic manager's ``claunch beads`` board),
+    ``delete`` to the daemon's own :meth:`daemon.beads.Board.br` -- the one
+    door the board call policy opens ``delete`` at (``BOARD_CALL_ALLOWED``'s
+    ``doors``; ``claunch beads delete`` from a shell is refused). ``run`` is
+    called from a worker thread, so the coroutine is handed to ``loop``."""
+
+    def __init__(self, reads, beads, root: str, loop) -> None:
+        self.reads, self.beads, self.root, self.loop = reads, beads, root, loop
+
+    def run(self, args):
+        if not args or args[0] != "delete":
+            return self.reads.run(args)
+        if self.beads is None:
+            raise milestone.MilestoneError("the daemon's board is not available here")
+        from pathlib import Path
+        from ..cli_beads import BeadsError
+        from .beads import BeadsUnavailable
+        fut = asyncio.run_coroutine_threadsafe(
+            self.beads.br(Path(self.root), list(args)), self.loop)
+        try:
+            return fut.result()
+        except (BeadsError, BeadsUnavailable) as exc:
+            raise milestone.MilestoneError(f"claunch beads delete failed: {exc}") from exc
 
 
 def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = None,
@@ -754,6 +785,108 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
             return fail(400, str(exc))
         return web.json_response({"ok": True, "epic": iid})
 
+    # 「에픽 삭제」 (claunch-0h6d4, spec_delete.py): every issue whose
+    # external_ref starts with spec:<name>: leaves the board, so the same
+    # spec name imports again. A preview first; the deletion needs the spec
+    # name typed back, is refused on the preview's reasons and on the Fleet
+    # state below, and writes its record before bd deletes anything.
+
+    def session_alive(name: str) -> bool:
+        info = fleet_status._default_lookup(app)(name)
+        return bool(info) and str(info.get("status") or "") not in GONE
+
+    def fleet_state_of(name: str) -> dict:
+        """What the Fleet holds for spec ``name``: its open milestone
+        proposals, its queue rows, its live scheduler, and ``blocking`` --
+        the reasons the deletion waits (a live scheduler, a proposal being
+        launched, an import in flight)."""
+        props = []
+        try:
+            preset = fleet.get_preset(fleet.MILESTONE_NAME)[0]
+        except fleet.FleetError:
+            preset = None
+        for row in proposals.list():
+            if row.get("status") not in fleet_proposals.OPEN \
+                    or row.get("preset") != fleet.MILESTONE_NAME or preset is None:
+                continue
+            given = fleet.normalize_inputs(preset, row.get("launch") or {})
+            if str((given.get("inputs") or {}).get("epic") or "") == name:
+                props.append({"id": row["id"], "status": row["status"]})
+        rows = [{"id": r["id"], "status": r["status"]} for r in queue.list()
+                if r.get("name") == name and r.get("status") in milestone_queue.ACTIVE]
+        live = running_for(name)
+        blocking = []
+        if live:
+            blocking.append(f"명세 {name} 의 스케줄러 {live['root']} 가 실행 중이다"
+                            f"(실행 기록 {live['launch']}) — 스케줄러를 끝낸 뒤 삭제한다")
+        for p in props:
+            if p["status"] == fleet_proposals.LAUNCHING:
+                blocking.append(f"실행 제안 {p['id']} 이 실행되는 중이다")
+        starting = queue.starting(name)
+        if starting:
+            blocking.append(f"마일스톤 대기열 {starting['id']} 이 이 명세를 import 하는 중이다")
+        return {"proposals": props, "queue": rows, "running": live, "blocking": blocking}
+
+    async def epic_delete_preview(request):
+        body = await body_of(request)
+        got, bad = epics_view(str(body.get("workspace") or "").strip())
+        if bad:
+            return bad
+        b, out = got
+        b = DaemonDoorBoard(b, app.get("beads"), out["board_dir"], asyncio.get_running_loop())
+        name = request.match_info["spec"]
+        try:
+            plan = await asyncio.to_thread(
+                spec_delete.preview, b, name, alive=session_alive,
+                allow_outside=bool(body.get("allow_outside")))
+        except spec_delete.SpecDeleteError as exc:
+            return fail(400, str(exc))
+        except (milestone.MilestoneError, OSError) as exc:
+            return fail(502, str(exc), board_error=True)
+        state = fleet_state_of(name)
+        plan["fleet"] = state
+        plan["ok"] = plan["ok"] and not state["blocking"]
+        return web.json_response({**out, "preview": plan})
+
+    async def epic_delete(request):
+        bad = person_only(request, "deleting a spec's issues from the board")
+        if bad:
+            return bad
+        body = await body_of(request)
+        workspace = str(body.get("workspace") or "").strip()
+        got, bad = epics_view(workspace)
+        if bad:
+            return bad
+        b, out = got
+        b = DaemonDoorBoard(b, app.get("beads"), out["board_dir"], asyncio.get_running_loop())
+        name = request.match_info["spec"]
+        state = fleet_state_of(name)
+        if state["blocking"]:
+            return fail(409, "; ".join(state["blocking"]), fleet=state)
+        who = actors.label(actors.from_request(request))
+        record = spec_delete.record_path(paths.daemon_dir(), workspace, name)
+        try:
+            result = await asyncio.to_thread(
+                spec_delete.execute, b, name, confirm=str(body.get("confirm") or ""),
+                record=record, alive=session_alive,
+                allow_outside=bool(body.get("allow_outside")), by=who,
+                board_dir=out["board_dir"])
+        except spec_delete.SpecDeleteError as exc:
+            return fail(400, str(exc), **({"preview": exc.preview} if exc.preview else {}))
+        except (milestone.MilestoneError, OSError) as exc:
+            return fail(502, str(exc), board_error=True)
+        why = f"에픽 {result['epic'] or name} 의 이슈가 보드에서 삭제되었다({who})"
+        declined = []
+        for p in state["proposals"]:
+            try:
+                declined.append(proposals.decline(p["id"], decided_by=who, reason=why)["id"])
+            except fleet_proposals.ProposalRefused:
+                pass
+        ended = [r["id"] for r in queue.end_deleted(name, why)]
+        result.pop("preview", None)
+        return web.json_response({"ok": not result["remaining"], **result,
+                                  "fleet": {"declined": declined, "queue_ended": ended}})
+
     async def queue_enqueue(request):
         bad = person_only(request, "queueing a milestone spec imports it later")
         if bad:
@@ -942,6 +1075,8 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
     app.router.add_get("/api/fleet/epics", epics_list)
     app.router.add_post("/api/fleet/epics/{spec}/planner", epic_planner)
     app.router.add_post("/api/fleet/epics/{spec}/close", epic_close)
+    app.router.add_post("/api/fleet/epics/{spec}/delete-preview", epic_delete_preview)
+    app.router.add_post("/api/fleet/epics/{spec}/delete", epic_delete)
     app.router.add_get("/api/fleet/milestone-queue", queue_list)
     app.router.add_post("/api/fleet/milestone-queue", queue_enqueue)
     app.router.add_post("/api/fleet/milestone-queue/next", queue_next)
