@@ -337,10 +337,12 @@ def http_probe(url: str) -> Tuple[bool, str]:
         return False, f"{url}: {reason}{note}"
 
 
-#: The read the ``planner`` check makes: a GET of the planner contract that
-#: needs the machine token like every other call (gds6-8mndu
-#: milestone-progress v1, the Fleet status panel's own read).
-PLANNER_PROBE_PATH = planner_http.PROGRESS_PATH
+#: The read the ``planner`` check makes: ``/api/health``, which needs the
+#: machine token like every other call (gds6 machineGuard runs before routing
+#: and judges the Bearer header alone: right token 200, wrong token 401). The
+#: milestone-progress read was used before (claunch-571cs) and took 25-90 s on
+#: a cold call, which stopped launches whose setup was right (claunch-ck617).
+PLANNER_PROBE_PATH = planner_http.HEALTH_PATH
 #: Where a person puts the token (claunch-vmll8: the dashboard's Settings page
 #: stores it in the daemon's directory; the variable wins over it).
 #: Seconds the ``planner`` check waits for the planner's answer -- its own,

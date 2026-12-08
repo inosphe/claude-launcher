@@ -191,7 +191,7 @@ preflight:
 | `http` | `value` URL 이 3초 안에 HTTP 응답을 준다. 401·404 도 응답으로 친다 |
 | `path` | `value` 경로가 있다 |
 | `candidate-test` | 마일스톤의 병합 후보 시험 명령이 있다(아래) |
-| `planner` | 에픽 planner 의 `server`·`workspace` 로 `GET /w/<workspace>/api/milestone-progress` 를 planner 토큰(`planner_token.resolve`, 스케줄러가 보내는 것과 같은 값)을 실어 부르고, 15초(`PLANNER_TIMEOUT`) 안에 JSON 2xx 를 받는다(claunch-571cs). 토큰 없이 JSON 을 받으면(같은 호스트의 gds6) 통과한다 |
+| `planner` | 에픽 planner 의 `server`·`workspace` 로 `GET /w/<workspace>/api/health` 를 planner 토큰(`planner_token.resolve`, 스케줄러가 보내는 것과 같은 값)을 실어 부르고, 15초(`PLANNER_TIMEOUT`) 안에 JSON 2xx 를 받는다(claunch-571cs). milestone-progress 는 첫 호출이 25–90초 걸려 검사 경로로 쓰지 않는다(claunch-ck617). 토큰 없이 JSON 을 받으면(같은 호스트의 gds6) 통과한다 |
 
 - 치환할 값이 비면(에픽이 없어 planner 가 없음 등) 그 점검은 무엇이 비었는지와 함께 실패한다.
   빈 값으로 통과하는 점검은 없다. 에픽은 찾았는데 planner 블록에 그 키가 없으면 실패 문장에
