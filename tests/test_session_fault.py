@@ -207,13 +207,17 @@ def test_an_observed_tool_approval_reads_as_awaiting_input(rows):
 
 
 def test_the_approval_question_is_read_once_its_options_are_drawn():
-    """A screen caught mid-repaint can show the question and its option rows
-    before the footer is drawn; the question pattern carries that window.
-    The option row is required -- see the prose test above for why the bare
-    question line is not enough on its own."""
+    """A screen caught mid-paint can show the question before the footer is
+    drawn; the question pattern carries that window.
+
+    It ends on the SECOND option row, which is the deliberate cost of the
+    two-row anchor (see the catalogue comment): a screen caught between the
+    first and second option rows is not read. A prompt stays up until it is
+    answered, so the next scan reads it. What this test pins is the window
+    the second pattern exists for -- question and both options, no footer."""
     det, now = _detector("claude")
-    scan(det, _Screen(AWAITING_APPROVAL_EDIT[0], AWAITING_APPROVAL_EDIT[1]),
-         now=now["t"])
+    scan(det, _Screen(AWAITING_APPROVAL_EDIT[0], AWAITING_APPROVAL_EDIT[1],
+                      AWAITING_APPROVAL_EDIT[2]), now=now["t"])
     view = det.view(now=now["t"])
     assert view["kind"] == "awaiting_input", view
     assert "make this edit" in view["message"].lower()
@@ -224,17 +228,22 @@ def test_the_approval_question_is_read_once_its_options_are_drawn():
     AWAITING_APPROVAL_BASH,
     AWAITING_APPROVAL_EDIT,
     # A narrow terminal drops the footer's right half. The option row and the
-    # question are still there, so the prompt is still read.
+    # footer's left half are still there, so the prompt is still read.
     ("  Do you want to proceed?", "  ❯ 1. Yes", "    2. No", "",
      "  Esc to cancel"),
-    # A screen caught mid-repaint: the option rows are up, the footer is not
-    # drawn yet, and the footer pattern carries it.
+    # The question and its options, caught before the footer is painted; the
+    # question pattern ends on the option row, which carries that window.
+    ("  Do you want to make this edit to notebook.ts?",
+     "  ❯ 1. Yes",
+     "    2. Yes, and switch to accept edits (shift+tab)",
+     "    3. No"),
+    # The option rows and the footer, caught before the question is painted.
     ("  ❯ 1. Yes", "    2. No", "    3. No", "", "  Esc to cancel · Tab to amend"),
 ])
 def test_a_tool_approval_is_read_while_any_part_of_it_is_drawn(rows):
     """A prompt stays up until somebody answers it, so a screen is caught at
     whatever point it has been painted to. What every one of these has is the
-    first option row; that is the anchor both patterns use.
+    first option row on a row of its own; that is the anchor both patterns use.
 
     An earlier version of this test said a bare `Esc to cancel` or a bare
     `Tab to amend` was enough. It was not -- neither pattern matched them --
@@ -256,18 +265,64 @@ def test_a_tool_approval_is_read_while_any_part_of_it_is_drawn(rows):
     # first version matched both.
     ("  the prompt reads", "  Do you want to proceed?", "  That is the row."),
     ("  ends in", "  Esc to cancel · Tab to amend", "  which the modal misses."),
+    # A line that quotes the anchor AND a footer inside a sentence. This is
+    # the case the first anchor missed: `❯ 1. Yes` anywhere was enough, so
+    # the sentence that explains the anchor read as a prompt. Both patterns
+    # now require the anchor to start a row (peer review, second round).
+    ("  The anchor is `❯ 1. Yes` and the footer is `Esc to cancel`.",),
+    ("  그중 첫 선택지가 `❯ 1. Yes`인 선택지 화면(`Enter to select … "
+     "Esc to cancel` 푸터)은 첫 패턴에 걸린다.",),
     # A different keystroke prompt (`Enter to select …`), not an approval.
     ("  6. Chat about this",
      "  Enter to select · Tab/Arrow keys to navigate · Esc to cancel"),
 ])
 def test_prose_about_an_approval_prompt_is_not_one(rows):
-    """The two approval patterns anchor on the first option row (`❯ 1. Yes`),
-    which prose does not draw. Without that anchor the catalogue matched its
-    own documentation and every session that quoted it."""
+    """The two approval patterns anchor on the first option row (`❯ 1. Yes`)
+    starting a row, which prose does not draw. Without that anchor the
+    catalogue matched its own documentation and every session that quoted it;
+    with an anchor that matched anywhere, the sentence explaining the anchor
+    did the same (peer review, claunch-xzaza.1)."""
     det, now = _detector("claude")
     scan(det, _Screen(*rows), now=now["t"])
     view = det.view(now=now["t"])
     assert view is None or view["kind"] != "awaiting_input", view
+
+
+def test_every_line_of_the_catalogue_and_its_docs_reads_as_no_fault():
+    """The two files this change edits quote the prompt's own rows. A session
+    whose screen happens to show either file -- reading it, grepping it,
+    writing about it -- must not read itself as parked on a prompt.
+
+    Per-line scanning is what a screen does: the detector joins the rows of a
+    window, and a window holding one line of prose must read as nothing. The
+    first fix passed the two lines that quote a footer; the second round found
+    the two lines that quote the anchor beside a footer (peer review,
+    claunch-xzaza.1). This walks every line so the next sentence added to
+    either file is covered without anybody remembering to add a case.
+
+    Scoped to the two approval patterns. The modal footer ("Enter to
+    confirm · Esc to cancel") is matched by its own pattern when quoted as a
+    whole line -- a pre-existing reading this change does not touch, since a
+    line that IS that footer is indistinguishable from the prompt it came
+    from. Widening the walk to every pattern would fail on those lines."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    catalog = session_fault.default()
+    approval = [
+        pattern for pattern in catalog.patterns_for("claude")
+        if pattern.kind == "awaiting_input" and "Do you want to" in pattern.source
+        or pattern.kind == "awaiting_input" and "2\\." in pattern.source
+    ]
+    assert len(approval) == 2, [p.source for p in approval]
+    offenders = []
+    for name in ("docs/session-faults.md", "src/claude_launcher/session_faults.yaml"):
+        for number, line in enumerate((root / name).read_text(encoding="utf-8").splitlines(), 1):
+            for pattern in approval:
+                if pattern.regex.search(line):
+                    offenders.append(f"{name}:{number}: {line.strip()[:70]}")
+                    break
+    assert not offenders, "prose read as a prompt:\n" + "\n".join(offenders)
 
 
 @pytest.mark.parametrize("footer", [

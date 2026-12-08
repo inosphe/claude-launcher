@@ -350,19 +350,32 @@ harnesses:
     # s2 -- 2026-12-08), and the modal patterns above do not match it, so an
     # approval prompt was not read at all until this entry.
     #
-    # Both patterns require the first option row (`❯ 1. Yes`). That is what
-    # keeps the two phrases from matching prose: this catalogue's own
-    # comments quote "Do you want to proceed?" and "Esc to cancel · Tab to
-    # amend" verbatim, and a session reading this file would otherwise read
-    # its own screen as a fault (found by peer review, claunch-xzaza.1). The
-    # option row is the prompt's own furniture and prose does not draw it.
+    # Both patterns require TWO option rows -- `1. Yes` followed by `2.` -- and
+    # not just the first. That is what keeps the two phrases from matching
+    # prose: this catalogue's own comments and docs/session-faults.md quote
+    # "Do you want to proceed?", "Esc to cancel · Tab to amend" and even
+    # `❯ 1. Yes` verbatim, so a session reading either file read its own
+    # screen as a fault (found by peer review, claunch-xzaza.1). A sentence
+    # quotes one row; it does not quote two in a row.
+    #
+    # The anchor cannot be a row boundary: the detector joins the window's
+    # rows with single spaces (daemon/session_fault.py `_window`), so `^` and
+    # `\n` never see a row start and an anchor built on them never matches a
+    # live screen. A draft of this file said "start a row" and was wrong about
+    # the text it reads (second review round). Two option rows in sequence
+    # need no boundary, so the pattern works on the space-joined window and
+    # on the newline-separated `sample` alike.
+    #
     # The cost, which the tests and docs carry: a screen caught before its
-    # option rows are painted, or one whose option rows sit outside the
-    # 16-row scan window, is not read as a prompt. A keystroke prompt stays
-    # up until it is answered, so the next scan reads it.
+    # second option row is painted is not read, and a prompt whose option
+    # rows sit outside the 16-row scan window is not read either. A keystroke
+    # prompt stays up until it is answered, so the next scan reads it. What
+    # remains and cannot be removed: a window that reproduces a whole prompt
+    # screen -- this file's own `sample` block, or the same screen quoted in
+    # the doc -- reads as a prompt, because it is one.
     - kind: awaiting_input
       pattern: |-
-        ❯\s*1\.\s*Yes[\s\S]{0,400}?Esc to cancel
+        1\.\s*Yes[\s\S]{0,120}?2\.[\s\S]{0,300}?Esc to cancel
       sample: |-
         ❯ 1. Yes
         2. Yes, and switch to auto mode
@@ -371,7 +384,7 @@ harnesses:
         Esc to cancel · Tab to amend
     - kind: awaiting_input
       pattern: |-
-        Do you want to (?:proceed|make (?:this|these) edits?)[\s\S]{0,240}?❯\s*1\.\s*Yes
+        Do you want to (?:proceed|make (?:this|these) edits?)[\s\S]{0,240}?1\.\s*Yes[\s\S]{0,120}?2\.
       sample: |-
         Do you want to make this edit to notebook.ts?
         ❯ 1. Yes
