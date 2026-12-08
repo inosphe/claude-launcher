@@ -9,6 +9,7 @@ one under test whether it runs here or on master after landing.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -182,11 +183,18 @@ def _run_probe(tmp_path, listing: str) -> int:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     stub = bin_dir / "claunch"
-    stub.write_text("#!/bin/sh\nprintf '%s\\n' '" + listing + "'\n", encoding="utf-8")
+    # On Windows three things differ, and on POSIX each value below is what it
+    # was (newline "\n", os.pathsep ":", the bash on PATH): text mode writes
+    # CRLF, so the shebang would read "/bin/sh\r"; PATH entries are joined by
+    # ";"; and a bare "bash" resolves to System32's WSL launcher before PATH,
+    # which never sees this stub.
+    stub.write_text("#!/bin/sh\nprintf '%s\\n' '" + listing + "'\n",
+                    encoding="utf-8", newline="\n")
     stub.chmod(0o755)
     env = dict(os.environ)
-    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
-    proc = subprocess.run(["bash", "-c", _probe_text()], cwd=str(tmp_path),
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    bash = shutil.which("bash") or "bash"
+    proc = subprocess.run([bash, "-c", _probe_text()], cwd=str(tmp_path),
                           capture_output=True, text=True, env=env)
     return proc.returncode
 

@@ -25,6 +25,7 @@ import json
 import threading
 import time
 
+from claude_launcher import atomic
 from claude_launcher.daemon import mesh_defs
 from claude_launcher.daemon.mesh import MeshManager
 from claude_launcher.daemon.manager import SessionManager
@@ -116,7 +117,10 @@ def test_a_reader_never_sees_a_partial_file(tmp_path):
     def read_forever() -> None:
         while not stop.is_set():
             try:
-                json.loads(target.read_text("utf-8"))
+                # atomic.read_text retries the refusal Windows gives a reader
+                # while os.replace swaps the file (claunch-labxh.1); a torn
+                # document would still fail json.loads and be recorded.
+                json.loads(atomic.read_text(target))
             except FileNotFoundError:
                 pass
             except Exception as exc:  # noqa: BLE001 -- what the test looks for

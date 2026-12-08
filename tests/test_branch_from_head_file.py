@@ -105,9 +105,23 @@ def test_a_directory_that_is_no_checkout_answers_empty(tmp_path):
     assert oracle(plain) == ""
 
 
-def test_an_unreadable_head_answers_empty_rather_than_raising(repo):
+def test_an_unreadable_head_answers_empty_rather_than_raising(repo, monkeypatch):
     head = repo / ".git" / "HEAD"
     head.write_text("ref: refs/heads/trunk\n", encoding="utf-8")
+    if os.name == "nt":
+        # chmod(0o000) only sets the read-only bit on Windows and the file
+        # stays readable, so the read is refused the way an unreadable file
+        # refuses it. POSIX keeps the real permission below.
+        real_read = Path.read_text
+
+        def refuse(self, *args, **kwargs):
+            if self == head:
+                raise PermissionError(13, "Permission denied", str(self))
+            return real_read(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", refuse)
+        assert worktree.current_branch(repo) == ""
+        return
     head.chmod(0o000)
     try:
         assert worktree.current_branch(repo) == ""
