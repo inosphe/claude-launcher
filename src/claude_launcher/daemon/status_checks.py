@@ -100,11 +100,31 @@ _write_lock = threading.Lock()
 
 
 def _read() -> dict:
+    """Read the document the way :func:`_write` replaces it.
+
+    ``_write`` swaps the whole file in with ``atomic.replace``, and on Windows
+    a reader opening the destination inside that rename's window is refused --
+    ``WinError 5``/``32``, or a bare ``EACCES`` when the C runtime reports it.
+    ``atomic.read_text`` retries exactly that refusal; every other module here
+    that reads a file it also replaces already went through it
+    (``profile_keys``, ``worker_pool``, ``pool_scheduler``, ``tree_access``,
+    ``hold_until_clock``, ``credentials`` and more). This one did not, so a
+    writer's replace reached a concurrent caller as
+    ``StatusCheckError: cannot read status checks ... Permission denied``
+    (claunch-67um8.1): three writers and three readers on one home produced 11
+    such failures in eight seconds, and none once this call was routed through
+    ``atomic.read_text``. A writer and a reader of one document have to agree
+    on the same primitive, or the writer's atomicity is the reader's error.
+
+    ``PermissionError`` from a real ACL refusal is still raised after the
+    bounded retry, so nothing about a genuine refusal is hidden -- only the
+    fraction of a second a rename holds the name.
+    """
     path = paths.status_checks_json()
     try:
         if not path.is_file():
             return {"presets": [], "reports": {}}
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(atomic.read_text(path))
         if not isinstance(data, dict):
             raise ValueError("the status-check file must contain an object")
         return {
