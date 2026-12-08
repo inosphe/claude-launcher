@@ -282,13 +282,363 @@ def test_ready_is_the_green_prefix_on_the_current_tip(store):
     store.reconcile(REPO, "/co", "master", BASE, rows(
         ("A", TIP_A, "requested"), ("B", TIP_B, "requested"), ("C", TIP_C, "requested")))
     _measure(store, "\n".join([line(1, "r1", "t1", 0), line(2, None, None, 3)]), 3)
-    assert [r["issue"] for r in store.ready(current_base=lambda co, t: BASE)] == ["A"]
+    assert [r["issue"] for r in store.ready(current_base=lambda co, t: BASE, alone=_alone)] == ["A"]
     assert store.ready(current_base=lambda co, t: BASE2) == []
-    # a row carries the base it was measured on and nothing else: that one
-    # value is what the leader's comparison 2 reads (claunch-5yike)
-    assert store.ready(current_base=lambda co, t: BASE)[0] == {
+    # a row carries the base it was measured on: that one value is what the
+    # leader's comparison 2 reads (claunch-5yike); skipped_prefix is the other
+    # field the leader reads (claunch-memfz)
+    assert store.ready(current_base=lambda co, t: BASE, alone=_alone)[0] == {
         "repo": REPO, "issue": "A", "tip": TIP_A, "train_ref": "r1", "tree": "t1",
-        "base": BASE}
+        "base": BASE, "skipped_prefix": []}
+
+
+# --- a red or conflict row does not hold back the green behind it (claunch-memfz)
+
+TIP_D, TIP_E = "a4" * 20, "a5" * 20
+
+
+def _alone(*_args):
+    """``ready``'s "measured alone" probe, answered yes: these queues carry
+    synthetic tips that git cannot merge, and the probe itself is measured
+    against a real repository in ``test_ready_withholds_a_green_measured_on_a_
+    longer_prefix`` and ``test_a_green_measured_alone_is_offered_past_a_red_row``."""
+    return True
+
+
+def _member(store, issue):
+    """One candidate as a train member, without asking next_members for it
+    (next_members leaves red/conflict out, and these tests need to measure a
+    chosen row on its own)."""
+    cand = next(c for c in store.status(REPO)["candidates"] if c["issue"] == issue)
+    return dict(cand, issues=[issue])
+
+
+def _red(store, issue, tip):
+    """Measure one candidate alone until red sticks (the auto remeasure used)."""
+    for _ in range(merge_train.AUTO_REMEASURE_LIMIT + 1):
+        train = store.begin(REPO, BASE, [_member(store, issue)])
+        store.finish(train["id"], 1, line(1, None, f"tree-{issue}", 1))
+
+
+def _green(store, issue, tip):
+    train = store.begin(REPO, BASE, [_member(store, issue)])
+    store.finish(train["id"], 0, line(1, f"refs/claunch/train/{BASE}/1", f"tree-{issue}", 0))
+
+
+def _r19_queue(store, *, with_waiting=()):
+    """The measured queue: A red, B red, C green, optionally D/E waiting/green."""
+    items = [("A", TIP_A, "requested"), ("B", TIP_B, "requested"), ("C", TIP_C, "requested")]
+    items += [(i, t, "requested") for i, t in with_waiting]
+    store.reconcile(REPO, "/co", "master", BASE, rows(*items))
+    return items
+
+
+def test_ready_steps_over_rows_with_a_verdict_and_stops_at_a_row_still_waiting(store):
+    """claunch-memfz: red and conflict rows already have a verdict, so a green
+    behind them is measured against ``base`` without them and its ``tree`` is
+    the batch a leader merges past them. A queued row has no verdict yet: a
+    green behind it was never measured on the prefix that row will contribute,
+    so the walk stops there and that green is not offered."""
+    _r19_queue(store, with_waiting=[("D", TIP_D), ("E", TIP_E)])
+    _red(store, "A", TIP_A)
+    _red(store, "B", TIP_B)
+    _green(store, "C", TIP_C)
+    _green(store, "E", TIP_E)          # measured directly; D was never measured
+    assert [c["issue"] for c in store.status(REPO)["candidates"]] == ["A", "B", "C", "D", "E"]
+    assert states(store) == {"A": "red", "B": "red", "C": "green", "D": "queued",
+                             "E": "green"}
+    # D (queued, no verdict) is where the walk stops: C comes out, E does not.
+    assert [r["issue"] for r in store.ready(current_base=lambda co, t: BASE,
+                                            alone=_alone)] == ["C"]
+
+
+def test_ready_reaches_a_green_behind_two_red_rows_r19(store):
+    """The r19 shape that started claunch-memfz: pos 1 and pos 2 red with their
+    auto remeasure spent, pos 3 green on the same base. Before the fix this
+    answered [] and the green could never be merged."""
+    _r19_queue(store)
+    _red(store, "A", TIP_A)
+    _red(store, "B", TIP_B)
+    _green(store, "C", TIP_C)
+    assert states(store) == {"A": "red", "B": "red", "C": "green"}
+    assert [c["remeasures"] for c in store.status(REPO)["candidates"]] == [1, 1, 0]
+    ready = store.ready(current_base=lambda co, t: BASE, alone=_alone)
+    assert [r["issue"] for r in ready] == ["C"]
+    assert ready[0]["tree"] == "tree-C" and ready[0]["train_ref"] == \
+        f"refs/claunch/train/{BASE}/1"
+
+
+def test_ready_offers_one_green_past_a_skipped_row_because_two_do_not_compose(store, repo):
+    """Two greens measured behind the same skipped row were each measured on
+    ``base`` alone (bundle length 1), so their trees are separate merges and a
+    leader that merged both would miss compare 4 on the second: merging
+    ``base + first + second`` does not produce ``base + second`` (measured with
+    git below). The first is offered; the second waits for the moved base to
+    make it stale and re-measured."""
+    _r19_queue(store, with_waiting=[("D", TIP_D)])
+    _red(store, "A", TIP_A)
+    _green(store, "C", TIP_C)
+    _green(store, "D", TIP_D)
+    assert states(store) == {"A": "red", "B": "queued", "C": "green", "D": "green"}
+    # B (queued) stops the walk before C; drop B from the landing rows so C and
+    # D are the greens behind the red A
+    store.reconcile(REPO, "/co", "master", BASE, rows(
+        ("A", TIP_A, "requested"), ("C", TIP_C, "requested"), ("D", TIP_D, "requested")))
+    assert [c["issue"] for c in store.status(REPO)["candidates"]] == ["A", "C", "D"]
+    ready = store.ready(current_base=lambda co, t: BASE, alone=_alone)
+    assert [r["issue"] for r in ready] == ["C"]
+    assert ready[0]["skipped_prefix"] == [{"issue": "A", "state": "red"}]
+    # the composition the second green would need, refused by git
+    base = git(repo, "rev-parse", "master")
+    for name in ("c", "d"):
+        git(repo, "checkout", "-q", "-b", name, "master")
+        (repo / f"{name}.txt").write_text(name)
+        git(repo, "add", f"{name}.txt")
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", name)
+    c, d = git(repo, "rev-parse", "c"), git(repo, "rev-parse", "d")
+    tree_c = git(repo, "merge-tree", "--write-tree", base, c).split()[0]
+    tree_d = git(repo, "merge-tree", "--write-tree", base, d).split()[0]
+    first = git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree",
+                tree_c, "-p", base, "-p", c, "-m", "train 1")
+    assert git(repo, "merge-tree", "--write-tree", first, d).split()[0] != tree_d
+
+
+def test_ready_stops_at_a_skip_that_would_follow_a_listed_green(store, repo):
+    """The reviewer's second blocker on claunch-memfz: a skip may start the
+    list and may not continue one. In ``A green, B red, C green`` both greens
+    were measured alone on ``base``, so listing C after A would have the leader
+    merge A first and then C on top of it -- ``base + A + C``, which is not C's
+    ``tree`` and fails compare 4 (measured with git below). The walk stops at
+    B, so the batch is A alone and C waits for the moved base."""
+    _r19_queue(store)
+    _green(store, "A", TIP_A)
+    _red(store, "B", TIP_B)
+    _green(store, "C", TIP_C)
+    assert states(store) == {"A": "green", "B": "red", "C": "green"}
+    ready = store.ready(current_base=lambda co, t: BASE, alone=_alone)
+    assert [r["issue"] for r in ready] == ["A"]
+    assert ready[0]["skipped_prefix"] == []
+    # the r19 shape is untouched: skips that start the queue still reach C
+    store2 = merge_train.Store(store.database.parent / "r19.sqlite3")
+    store2.reconcile(REPO, "/co", "master", BASE,
+                     rows(("A", TIP_A, "requested"), ("B", TIP_B, "requested"),
+                          ("C", TIP_C, "requested")))
+    _red(store2, "A", TIP_A)
+    _red(store2, "B", TIP_B)
+    train_c = store2.begin(REPO, BASE, [_member(store2, "C")])
+    store2.finish(train_c["id"], 0, line(1, f"refs/claunch/train/{BASE}/1", "tree-C", 0))
+    assert [r["issue"] for r in store2.ready(current_base=lambda co, t: BASE,
+                                             alone=_alone)] == ["C"]
+    # two skips after a listed green behave the same as one (s469's request):
+    # A green, B red, C red, D green -> [A], because B and C are skipped only
+    # if they start the list
+    store3 = merge_train.Store(store.database.parent / "greens.sqlite3")
+    store3.reconcile(REPO, "/co", "master", BASE,
+                     rows(("A", TIP_A, "requested"), ("B", TIP_B, "requested"),
+                          ("C", TIP_C, "requested"), ("D", TIP_D, "requested")))
+    for issue, tip in (("A", TIP_A), ("D", TIP_D)):
+        train = store3.begin(REPO, BASE, [_member(store3, issue)])
+        store3.finish(train["id"], 0,
+                      line(1, f"refs/claunch/train/{BASE}/1", f"tree-{issue}", 0))
+    _red(store3, "B", TIP_B)
+    _red(store3, "C", TIP_C)
+    assert states(store3) == {"A": "green", "B": "red", "C": "red", "D": "green"}
+    ready3 = store3.ready(current_base=lambda co, t: BASE, alone=_alone)
+    assert [r["issue"] for r in ready3] == ["A"]
+    assert ready3[0]["skipped_prefix"] == []
+    # the composition the refused shape would need, refused by git
+    base = git(repo, "rev-parse", "master")
+    for name in ("a", "c"):
+        git(repo, "checkout", "-q", "-b", name, "master")
+        (repo / f"{name}.txt").write_text(name)
+        git(repo, "add", f"{name}.txt")
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", name)
+    a, c = git(repo, "rev-parse", "a"), git(repo, "rev-parse", "c")
+    tree_a = git(repo, "merge-tree", "--write-tree", base, a).split()[0]
+    tree_c = git(repo, "merge-tree", "--write-tree", base, c).split()[0]
+    first = git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree",
+                tree_a, "-p", base, "-p", a, "-m", "train 1")
+    assert git(repo, "merge-tree", "--write-tree", first, c).split()[0] != tree_c
+
+
+def test_ready_continues_a_contiguous_run_of_greens_after_the_first(store):
+    """Nothing skipped: a green run from the front is offered whole (the old
+    behaviour is unchanged), and each row's ``skipped_prefix`` is empty."""
+    _r19_queue(store, with_waiting=[("D", TIP_D)])
+    _red(store, "A", TIP_A)
+    _red(store, "B", TIP_B)
+    _green(store, "C", TIP_C)
+    _green(store, "D", TIP_D)
+    ready = store.ready(current_base=lambda co, t: BASE, alone=_alone)
+    # A and B are red, so C is behind skipped rows: only C is offered
+    assert [r["issue"] for r in ready] == ["C"]
+    assert ready[0]["skipped_prefix"] == [{"issue": "A", "state": "red"},
+                                          {"issue": "B", "state": "red"}]
+    # with nothing skipped, an unbroken green run comes out whole
+    store2 = merge_train.Store(store.database.parent / "plain.sqlite3")
+    store2.reconcile(REPO, "/co", "master", BASE, rows(("C", TIP_C, "requested"),
+                                                       ("D", TIP_D, "requested")))
+    for issue in ("C", "D"):
+        store2.finish(store2.begin(REPO, BASE, [_member(store2, issue)])["id"], 0,
+                      line(1, "r", f"tree-{issue}", 0))
+    out = store2.ready(current_base=lambda co, t: BASE, alone=_alone)
+    assert [r["issue"] for r in out] == ["C", "D"]
+    assert all(r["skipped_prefix"] == [] for r in out)
+
+
+def test_ready_names_the_rows_it_stepped_over(store):
+    """The leader merges a batch that omits rows the queue still holds, so each
+    row says which rows it stepped over -- ``skipped_prefix`` is machine
+    readable (note text is not), in queue order, with the row's state."""
+    _r19_queue(store, with_waiting=[("D", TIP_D)])
+    _red(store, "A", TIP_A)
+    _red(store, "B", TIP_B)
+    store.finish(store.begin(REPO, BASE, [_member(store, "C")])["id"], 3,
+                 line(1, None, None, 3))       # C conflicts: skippable too
+    _green(store, "D", TIP_D)
+    ready = store.ready(current_base=lambda co, t: BASE, alone=_alone)
+    assert [(r["issue"], r["skipped_prefix"]) for r in ready] == [
+        ("D", [{"issue": "A", "state": "red"}, {"issue": "B", "state": "red"},
+               {"issue": "C", "state": "conflict"}])]
+
+
+def test_ready_answers_nothing_when_the_tip_cannot_be_read(store):
+    """A null tip answered no rows before and still does (nothing to compare a
+    measured tree against)."""
+    _r19_queue(store)
+    _red(store, "A", TIP_A)
+    store.finish(store.begin(REPO, BASE, [_member(store, "C")])["id"], 0,
+                 line(1, "r1", "t1", 0))
+    assert store.ready(current_base=lambda co, t: None) == []
+
+
+def test_alone_on_base_reads_the_tree_a_single_merge_leaves(repo):
+    """The probe ``ready`` uses: true exactly when the measured tree is
+    ``base`` merged with that tip alone. A green measured on a longer prefix
+    carries a cumulative tree, and that is the value this refuses -- the
+    reviewer's shape on claunch-memfz, where ``C``'s tree was ``base + A + C``
+    while ``ready`` called it the green past ``A``."""
+    def commit(branch, name):
+        git(repo, "checkout", "-q", "-b", branch, "master")
+        (repo / name).write_text(name)
+        git(repo, "add", name)
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", name)
+        return git(repo, "rev-parse", "HEAD")
+
+    base = git(repo, "rev-parse", "master")
+    alone = commit("alone", "alone.txt")
+    first = commit("first", "first.txt")
+    # C built on top of A: the tree a length-2 train leaves for it
+    second = commit("second", "second.txt")
+
+    tree_a = git(repo, "merge-tree", "--write-tree", base, alone).split()[0]
+    assert merge_train.alone_on_base(str(repo), base, alone, tree_a) is True
+    prefix = git(repo, "merge-tree", "--write-tree", base, first).split()[0]
+    merged = git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree",
+                 prefix, "-p", base, "-p", first, "-m", "train 1")
+    cumulative = git(repo, "merge-tree", "--write-tree", merged, second).split()[0]
+    # C's own tree alone is a different value: the measured one is cumulative
+    assert merge_train.alone_on_base(str(repo), base, second, cumulative) is False
+    # unreadable answers are not "measured alone"
+    assert merge_train.alone_on_base(str(repo), base, second, None) is False
+    assert merge_train.alone_on_base(str(repo), base, "f" * 40, tree_a) is False
+
+
+def test_ready_withholds_a_green_measured_on_a_longer_prefix(repo, tmp_path):
+    """The blocker the reviewer found on claunch-memfz: with
+    ``merge_train_length`` above one, a green's tree is the cumulative prefix.
+    A row of that prefix turning red leaves a green that is green but was not
+    measured alone, and offering it past the red row makes the leader's
+    compare 4 miss *after* master advanced. ``ready`` must not offer it."""
+    def commit(branch, name):
+        git(repo, "checkout", "-q", "-b", branch, "master")
+        (repo / name).write_text(name)
+        git(repo, "add", name)
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", name)
+        return git(repo, "rev-parse", "HEAD")
+
+    base = git(repo, "rev-parse", "master")
+    a = commit("a", "a.txt")
+    # C is its own candidate off master (not stacked on A): inside the [A, C]
+    # train its tree carries A's change too, which is the reviewer's shape
+    c = commit("c", "c.txt")
+    # the train that measured [A, C]: prefix 1 = A, prefix 2 = A + C
+    tree_a = git(repo, "merge-tree", "--write-tree", base, a).split()[0]
+    first = git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree",
+                tree_a, "-p", base, "-p", a, "-m", "train 1")
+    tree_ac = git(repo, "merge-tree", "--write-tree", first, c).split()[0]
+
+    store = merge_train.Store(tmp_path / "mt.sqlite3")
+    repo_path = str(repo)
+    store.reconcile(repo_path, repo_path, "master", base, rows(
+        ("A", a, "requested"), ("C", c, "requested")))
+    members = store.next_members(repo_path, base, 2)
+    assert [m["issue"] for m in members] == ["A", "C"]
+    train = store.begin(repo_path, base, members)
+    store.finish(train["id"], 0, "\n".join([
+        line(1, f"refs/claunch/train/{base}/1", tree_a, 0),
+        line(2, f"refs/claunch/train/{base}/2", tree_ac, 0)]))
+    assert {c["issue"]: c["state"] for c in store.status(repo_path)["candidates"]} == \
+        {"A": "green", "C": "green"}
+    # A is measured again on its own and turns red (its auto remeasure spent):
+    # C keeps the tree of the [A, C] prefix it was measured as
+    cand_a = next(c for c in store.status(repo_path)["candidates"] if c["issue"] == "A")
+    for _ in range(merge_train.AUTO_REMEASURE_LIMIT + 1):
+        store.finish(store.begin(repo_path, base, [dict(cand_a, issues=["A"])])["id"], 1,
+                     line(1, None, tree_a, 1))
+        cand_a = next(c for c in store.status(repo_path)["candidates"] if c["issue"] == "A")
+    assert {c["issue"]: (c["state"], c["tree"])
+            for c in store.status(repo_path)["candidates"]} == \
+        {"A": ("red", tree_a), "C": ("green", tree_ac)}
+    # measured with git: C's tree is not base + C, so it was not measured alone
+    assert merge_train.alone_on_base(repo_path, base, c, tree_ac) is False
+    # ... and ready refuses to offer it as "the green past A"
+    assert store.ready(current_base=lambda co, t: base) == []
+    # the guard is what withholds it: with the probe answered yes, ready would
+    # hand this row over as the green past A -- the blocker this test pins
+    assert [r["issue"] for r in store.ready(current_base=lambda co, t: base,
+                                            alone=lambda *a: True)] == ["C"]
+    # the probe is not a blanket refusal: A alone would be offered
+    assert merge_train.alone_on_base(repo_path, base, a, tree_a) is True
+
+
+def test_a_batch_that_omits_the_red_rows_has_the_measured_tree(repo):
+    """Why stepping over a red row is safe, measured with git: each candidate's
+    tree is ``base`` plus that candidate alone (one candidate per train), so a
+    leader that merges the green onto ``base`` lands on exactly that tree
+    (compare 4), and a batch that also merged a red row in front lands on a
+    different one. The red row's failure is in the test result, not in the tree
+    the green was measured on."""
+    def commit(branch, name, text):
+        git(repo, "checkout", "-q", "-b", branch, "master")
+        (repo / name).write_text(text)
+        git(repo, "add", name)
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", name)
+        return git(repo, "rev-parse", "HEAD")
+
+    base = git(repo, "rev-parse", "master")
+    red1 = commit("red1", "red1.txt", "x")
+    green = commit("green", "green.txt", "y")
+
+    def tree_of(a, b):
+        return git(repo, "merge-tree", "--write-tree", a, b).split()[0]
+
+    def merge_commit(tree, first, second, msg):
+        return git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree",
+                   tree, "-p", first, "-p", second, "-m", msg)
+
+    green_tree = tree_of(base, green)
+    red_tree = tree_of(base, red1)
+    assert green_tree != red_tree
+    # the train's "prefix 1" for the green alone is base + green, and its tree
+    # is what a leader's `rev-parse master^{tree}` must equal after the merge
+    git(repo, "update-ref", f"refs/claunch/train/{base}/1", merge_commit(
+        green_tree, base, green, "train 1"))
+    assert git(repo, "rev-parse", f"refs/claunch/train/{base}/1^{{tree}}") == green_tree
+    # a batch that merged the red row first builds on a different tree, so the
+    # compare would fail there -- the red rows must stay out of the batch
+    assert tree_of(merge_commit(red_tree, base, red1, "r1"), green) != green_tree
+
 
 
 # --- one tip, one prefix (claunch-ary2g.1.5) --------------------------------
@@ -480,9 +830,11 @@ def test_ready_lists_a_carried_green_with_the_base_it_was_measured_on(store):
                    (BASE2, REPO, "B"))
     assert store.ready(current_base=lambda co, t: BASE2) == [
         {"repo": REPO, "issue": "A", "tip": TIP_A,
-         "train_ref": "refs/claunch/train/%s/1" % BASE, "tree": "t1", "base": BASE},
+         "train_ref": "refs/claunch/train/%s/1" % BASE, "tree": "t1", "base": BASE,
+         "skipped_prefix": []},
         {"repo": REPO, "issue": "B", "tip": TIP_B,
-         "train_ref": "refs/claunch/train/%s/1" % BASE2, "tree": "t2", "base": BASE2}]
+         "train_ref": "refs/claunch/train/%s/1" % BASE2, "tree": "t2", "base": BASE2,
+         "skipped_prefix": []}]
 
 
 def test_deferred_base_move_keeps_the_train_and_its_greens_for_the_advance_check(store):

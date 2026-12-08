@@ -66,6 +66,14 @@ WAITING = ("queued", "stale", "invalid")
 #: A landing row in one of these is not a candidate (improv-common.yaml
 #: ``landing-queue``: settled values).
 SETTLED_ROWS = ("landed", "rejected")
+#: States whose verdict is already in: :meth:`Store.ready` may step over these
+#: to reach a green behind them (claunch-memfz). A train never takes them
+#: (:data:`WAITING` does not name them and :meth:`Store.next_members` selects
+#: only queued/stale/invalid/green), so no later row's ``tree`` was measured on
+#: a prefix that carried them -- merging past them produces the tree the row
+#: behind them was measured on. Every other non-green state is a row still
+#: waiting for a verdict and stops the walk.
+SKIPPED_STATES = ("red", "conflict")
 
 #: How many candidates one train measures, when the daemon's
 #: ``merge_train_length`` setting says nothing. One, because a prefix costs the
@@ -393,6 +401,35 @@ def rev(repo: str, spec: str) -> Optional[str]:
     except (OSError, subprocess.SubprocessError):
         return None
     return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
+
+
+def alone_on_base(repo: str, base: str, tip: str, tree: Optional[str]) -> bool:
+    """Whether ``tree`` is exactly ``base`` merged with ``tip`` -- the shape a
+    measurement of that candidate by itself leaves (claunch-memfz).
+
+    :meth:`Store.ready` steps over rows whose verdict is in, and that is only
+    safe for a green whose train was that candidate alone: the leader merges the
+    batch onto ``base`` and expects this tree back (integrate-train-compare 4).
+    A green measured on a longer prefix -- ``merge_train_length`` above the
+    default, or a train that carried a row later turned red -- has a cumulative
+    tree, and offering it as "the green past a skipped row" would land the batch
+    on a different tree *after* master advanced, which the leader does not undo.
+    Measured here rather than read from ``train_ref``: the ref is keyed by base
+    and prefix position only, so two separately measured trains overwrite each
+    other's refs and a ``/1`` ref does not prove the train had one member.
+
+    ``True`` means "measured alone"; anything unreadable (no such tip, a
+    conflict, no git) is ``False`` -- ready answers no row rather than a row the
+    leader cannot verify.
+    """
+    if not tree:
+        return False
+    try:
+        proc = _git(repo, "merge-tree", "--write-tree", base, tip)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    parts = (proc.stdout or "").split()
+    return proc.returncode == 0 and bool(parts) and parts[0] == tree
 
 
 def ensure_commit(repo: str, tip: str, branch: str = "", remote: str = "origin") -> bool:
@@ -974,19 +1011,82 @@ class Store:
                 f"SELECT * FROM events {where} ORDER BY id DESC LIMIT ?", (*args, int(limit)))]
 
     def ready(self, repo: Optional[str] = None,
-              current_base: Optional[Callable[[str, str], Optional[str]]] = None
+              current_base: Optional[Callable[[str, str], Optional[str]]] = None,
+              alone: Optional[Callable[[str, str, str, Optional[str]], bool]] = None
               ) -> List[Dict[str, Any]]:
-        """The green prefix of each repository's queue on the target's current tip:
-        the candidates in queue order up to the first one that is not green,
-        each carrying the base it is green on.
+        """The green run of each repository's queue on the target's current tip,
+        in queue order: greens on that base from the front, stepping over rows
+        whose verdict is already in (:data:`SKIPPED_STATES` -- red and
+        conflict; claunch-memfz) while no row has been listed yet, and stopping
+        at the first row that is neither green nor skippable -- a
+        ``queued``/``stale``/``invalid``/``measuring``
+        row has no verdict yet, and a green behind it was never measured on the
+        prefix that row will contribute.
 
-        Rows keep their queue order -- the prefix is what the leader merges row
-        by row. A green carried to the current tip (``valid_base``) is listed
-        with the base it was really measured on, so the leader's comparison of
-        ``p == 1`` against the train's ``base`` stops on it until it has been
-        measured on the tip -- which is what ``next_members`` schedules
-        (claunch-vbict, claunch-5yike)."""
+        **A skip may start the list and may not continue one** (the reviewer's
+        second blocker on this change). Once a green has been listed, a row
+        stepped over after it would leave that green as the leader's first
+        merge and put the next green on top of it -- ``base + A + C``, which is
+        neither C's ``tree`` nor a value the train measured. So the walk stops
+        at the first skippable row that follows a listed one: the queue ``A
+        green, B red, C green`` answers ``[A]``, and C waits for the next round
+        on the moved base. The r19 shape is unchanged -- there the skipped rows
+        start the queue, so ``[C]`` is still offered.
+
+        **At most one green is offered once a row has been stepped over.** A
+        row's ``tree`` is the tree of the train prefix it was measured as, and
+        a leader merging a batch compares each row's tree after its merge
+        (integrate-train-compare 4) and the previous row's tree before it (3).
+        Those hold for a batch only while the rows were measured as one
+        cumulative prefix. A row the train left out breaks that chain, and the
+        greens behind it were measured against ``base`` alone (the default
+        bundle is one candidate), so two of them do not compose: merging both
+        lands on ``base + first + second``, which is neither row's ``tree``
+        (measured with git: separate tips merge to a tree that differs from
+        either single merge). The first such green is offered; the rest wait
+        for the next round, where the moved base makes them ``stale`` and they
+        are measured again on it.
+
+        **That one green is offered only when its own train was that candidate
+        alone** (``alone_on_base``: ``base`` merged with its tip equals its
+        ``tree``). "Measured against ``base`` alone" is a property of the
+        measurement, not of the queue: with ``merge_train_length`` above one --
+        a setting the daemon reads -- a green's tree is the cumulative prefix,
+        and a row of that prefix turning red later leaves a green that is green
+        but was *not* measured alone (the reviewer's probe on this change: train
+        ``[A, C]``, ``A`` red, ``C``'s tree is ``base + A + C``). Offering it
+        past ``A`` would make the leader's compare 4 miss after master advanced.
+        Such a green is not offered -- the walk stops there, and the moved base
+        makes it ``stale`` for a measurement alone. This also keeps the leader's
+        "the batch starts at prefix row 1" rule satisfied: an offered row's
+        ``train_ref`` is the one a single-candidate train leaves.
+
+        Each row also carries ``skipped_prefix``: the rows stepped over to reach
+        it, ``{issue, state}`` each, in queue order (empty when nothing was
+        stepped over) -- machine readable, so the leader can see that its batch
+        omits rows the queue still holds rather than reading it as the whole
+        queue.
+
+        A green carried to the current tip (``valid_base``) is listed with the
+        base it was really measured on, so the leader's comparison of ``p == 1``
+        against the train's ``base`` stops on it until it has been measured on
+        the tip -- which is what ``next_members`` schedules (claunch-vbict,
+        claunch-5yike).
+
+        A row in the train now is not green, so the run stops above it -- the
+        same stop a queued row makes, and the reason this needs no case of its
+        own: the leader merges the prefix from row 1 and only from row 1
+        (improv-leader-v2's contiguity rule, claunch-ary2g.1.3.1), so a green
+        below a measuring row must not be listed as row 1. The greens above it
+        are still listed and are the prefix the leader can merge now (s469's
+        ruling, 2026-12-08).
+
+        ``current_base(checkout, target)`` reads the tip (git by default);
+        ``alone(checkout, base, tip, tree)`` answers whether a tree is that
+        candidate merged onto ``base`` by itself (``alone_on_base`` here). A
+        repository whose tip cannot be read answers no rows."""
         current_base = current_base or rev
+        alone = alone or alone_on_base
         out = []
         status = self.status(repo)
         by_repo: Dict[str, List[Dict[str, Any]]] = {}
@@ -996,22 +1096,40 @@ class Store:
             base = current_base(cands[0]["checkout"], cands[0]["target"])
             if not base:
                 continue
-            prefix = []
+            skipped: List[Dict[str, str]] = []
+            prefix: List[Tuple[Dict[str, Any], List[Dict[str, str]]]] = []
             for c in cands:
-                # A row in the train now is not green, so the prefix stops
-                # above it -- the same stop a queued row makes, and the reason
-                # this needs no case of its own: the leader merges the prefix
-                # from row 1 and only from row 1 (improv-leader-v2's contiguity
-                # rule, claunch-ary2g.1.3.1), so a green below a measuring row
-                # must not be listed as row 1. The greens above it are still
-                # listed and are the prefix the leader can merge now
-                # (s469's ruling, 2026-12-08).
+                if c["state"] in SKIPPED_STATES:
+                    if prefix:
+                        # A skip may only start the list, never continue one
+                        # (the reviewer's second blocker): a green already
+                        # listed is what the leader merged first, so a row
+                        # stepped over *after* it would put the next green on
+                        # top of that merge -- ``base + A + C``, which is not
+                        # C's tree (its failed compare 4). Stopping here keeps
+                        # the batch A alone and leaves C in the queue.
+                        break
+                    # Its verdict is in, so the tree behind it was built
+                    # without it (a train never takes these states) -- the walk
+                    # goes on. Only the rows *after* it carry it as skipped.
+                    skipped.append({"issue": c["issue"], "state": c["state"]})
+                    continue
                 if c["state"] != "green" or base not in (c["base"], c["valid_base"]):
                     break
-                prefix.append(c)
-            for c in prefix:
+                if skipped and not alone(c["checkout"], base, c["tip"], c["tree"]):
+                    # Green, but measured on a prefix that carried a row this
+                    # walk steps over: its tree is not ``base`` + itself, so the
+                    # leader's compare 4 would miss after master advanced.
+                    break
+                prefix.append((c, [dict(s) for s in skipped]))
+                if skipped:
+                    # One green after a step-over is the whole list: a second
+                    # was measured on ``base`` too, and the two do not compose.
+                    break
+            for c, carried in prefix:
                 out.append({"repo": common, "issue": c["issue"], "tip": c["tip"],
-                            "train_ref": c["ref"], "tree": c["tree"], "base": c["base"]})
+                            "train_ref": c["ref"], "tree": c["tree"], "base": c["base"],
+                            "skipped_prefix": carried})
         return out
 
 
