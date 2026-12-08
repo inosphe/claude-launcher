@@ -166,7 +166,7 @@ inputs:
 preflight:
   - id: <slug>
     label: <표시 문장>
-    check: epic | which | http | path | candidate-test
+    check: epic | which | http | path | candidate-test | planner
     severity: error | warning    # 선택. 기본 error. warning 은 실패해도 시작을 막지 않는다
     input: <입력 이름>           # epic 만. 명세 이름을 가진 입력
     value: "<값>"                # which·http·path. {inputs.X}, {planner.K} 치환
@@ -181,7 +181,7 @@ preflight:
   `spec:<이름>:milestone` 인 것이다. 각 후보는 에픽 본문의 planner 블록을 읽어
   `{from: planner, key}` 기본값을 싣고(`defaults`), 화면은 후보를 고를 때 빈 칸과 이전 후보가
   채운 칸만 그 값으로 채운다. 사람이 입력한 값은 덮지 않는다.
-- 점검 종류는 다섯 가지이고 모두 데몬이 직접 잰다. 프리셋에 쓴 셸 명령을 실행하는 점검은 없다 —
+- 점검 종류는 여섯 가지이고 모두 데몬이 직접 잰다. 프리셋에 쓴 셸 명령을 실행하는 점검은 없다 —
   프리셋 파일은 누구나 쓸 수 있고, 데몬은 그 명령을 사람의 권한으로 실행하게 되기 때문이다.
 
 | check | 통과 조건 |
@@ -191,6 +191,7 @@ preflight:
 | `http` | `value` URL 이 3초 안에 HTTP 응답을 준다. 401·404 도 응답으로 친다 |
 | `path` | `value` 경로가 있다 |
 | `candidate-test` | 마일스톤의 병합 후보 시험 명령이 있다(아래) |
+| `planner` | 에픽 planner 의 `server`·`workspace` 로 `GET /w/<workspace>/api/milestone-progress` 를 planner 토큰(`planner_token.resolve`, 스케줄러가 보내는 것과 같은 값)을 실어 부르고, 15초(`PLANNER_TIMEOUT`) 안에 JSON 2xx 를 받는다(claunch-571cs). 토큰 없이 JSON 을 받으면(같은 호스트의 gds6) 통과한다 |
 
 - 치환할 값이 비면(에픽이 없어 planner 가 없음 등) 그 점검은 무엇이 비었는지와 함께 실패한다.
   빈 값으로 통과하는 점검은 없다. 에픽은 찾았는데 planner 블록에 그 키가 없으면 실패 문장에
@@ -201,6 +202,12 @@ preflight:
   (claunch-2qae0). 내장 `milestone` 프리셋은 이 점검을 `severity: warning` 으로 선언한다: 실패하면
   화면이 그 행을 경고(`!`)로 그리고 「경고 n건 — 시작할 수 있다」를 보이며, 시작은 막지 않는다. 시험
   명령은 첫 병합 후보에서야 필요하기 때문이다.
+- `planner` 점검의 실패 문장은 사유로 시작한다(claunch-571cs): `planner 토큰 미설정`(토큰 없이 relay
+  로그인 페이지나 401 이 돌아옴. claunch Settings 의 planner 토큰을 안내), `planner 토큰을 읽을 수 없다`,
+  `relay 로그인 관문`(토큰을 실었는데도 HTML 또는 `X-Relay-Auth`), `gds6 가 planner 토큰을 거절했다`
+  (401 JSON), `응답 지연(시간 초과 15s)`, `연결 불가`, `TLS`, `JSON 이 아닌 응답`, 그 밖의 `HTTP <코드>`.
+  토큰 값은 문장에 넣지 않는다. 내장 `milestone` 프리셋의 `planner-server` 행이 이 점검이고 `severity` 는
+  기본값(`error`)이라 실패하면 시작을 막는다.
 - `as` 를 준 입력은 실행 본문에서 그 이름으로 와도 받는다(`fleet.normalize_inputs`). 값은 입력
   이름으로 옮겨 검사하고, 루트 런에는 `as` 이름으로 넘긴다(`fleet.run_input`).
 - `milestone-epics` 후보는 planner 블록의 표시용 값 `summary`(`[{key, label, value}]`,
