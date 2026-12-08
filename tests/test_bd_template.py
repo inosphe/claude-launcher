@@ -284,10 +284,21 @@ class _Vfs:
 
 @pytest.fixture
 def shm(tmp_path, monkeypatch):
-    """A stand-in for /dev/shm with plenty of room."""
+    """A stand-in for /dev/shm with plenty of room.
+
+    ``raising=False`` is load-bearing: Windows' frozen ``os`` module has no
+    ``statvfs`` at all (measured: ``AttributeError: <module 'os' (frozen)>
+    has no attribute 'statvfs'``), and ``shm_usable`` reaches it through
+    ``os.statvfs``. A strict ``setattr`` therefore dies in the fixture on
+    every test that asks for this directory, which is what the 2026-12-08
+    sweep saw as 16 errors (claunch-9rjap.1). Injecting with ``raising=False``
+    keeps the platform parameterisation below meaningful on every host -- the
+    tests pass an explicit ``platform`` argument, so Windows is a value under
+    test here, not a host that cannot run it.
+    """
     d = tmp_path / "shm"
     d.mkdir()
-    monkeypatch.setattr(bt.os, "statvfs", lambda p: _Vfs(8 << 30))
+    monkeypatch.setattr(bt.os, "statvfs", lambda p: _Vfs(8 << 30), raising=False)
     return d
 
 
@@ -324,7 +335,8 @@ def test_a_read_only_shm_falls_back(shm):
 
 
 def test_a_full_shm_falls_back(shm, monkeypatch):
-    monkeypatch.setattr(bt.os, "statvfs", lambda p: _Vfs(bt.SHM_MIN_FREE - 1))
+    monkeypatch.setattr(bt.os, "statvfs", lambda p: _Vfs(bt.SHM_MIN_FREE - 1),
+                        raising=False)
     assert "bytes free" in bt.shm_usable("linux", {}, shm)
 
 
