@@ -10,7 +10,13 @@
    once the spec is valid, previews the sessions it starts and the work it
    files (/check's `preview`) before any leader is chosen. The editor is
    built once and kept: redrawing it on every keystroke would drop the
-   caret. */
+   caret.
+   An import is a job on the daemon (POST /api/spec/import-jobs, claunch-9rjap):
+   the page polls GET /api/spec/import-jobs/{id}?since=N for the count, the
+   action running and the new result rows, offers a cancel (POST .../cancel:
+   the action running finishes, the next one does not start, what ran stays),
+   and on open finds a job still running (?state=active), so a reload or a
+   return to the route shows it again. */
 globalThis.SpecPage = (() => {
   const node = (tag, cls, text) => {
     const n = document.createElement(tag);
@@ -41,6 +47,13 @@ globalThis.SpecPage = (() => {
   // way a check or plan is: its answer is the log of what it already did,
   // and dropping it would also free the button for a second import.
   let importing = false;
+  // job: the daemon's view of the import job shown (null when none);
+  // jobSeq invalidates a poll answer after the route was left; pollTimer is
+  // the next poll. Without timers (the node harness) nothing polls by itself
+  // and refresh() is called instead.
+  let job = null, jobSeq = 0, pollTimer = null;
+  const POLL_DELAY = 1000;
+  const ACTIVE = ["running", "cancelling"];
   // auto: check after a pause in typing; timer: the pending one.
   let auto = true, timer = null;
   const AUTO_DELAY = 600;
@@ -73,7 +86,6 @@ globalThis.SpecPage = (() => {
   async function run(verb, extra, apply) {
     if (busy) return;
     const seq = ++sequence;
-    importing = verb === "import";
     busy = true; error = ""; leaderError = ""; notice = ""; pending = null; render();
     try {
       const answer = await post(verb, extra);
@@ -82,13 +94,14 @@ globalThis.SpecPage = (() => {
     } catch (exc) {
       if (seq === sequence) error = String(exc.message || exc);
     } finally {
-      if (seq === sequence) { busy = false; importing = false; render(); }
+      if (seq === sequence) { busy = false; render(); }
     }
   }
 
   function check() {
     return run("check", {}, ({ ok, body }) => {
       plan = null; log = null;
+      if (!importing) job = null;
       errors = body.errors || [];
       lines = body.lines || [];
       spec = ok ? body.spec : null;
@@ -112,30 +125,214 @@ globalThis.SpecPage = (() => {
     });
   }
 
-  function runImport() {
+  async function runImport() {
+    if (busy || importing) return;
     const choice = leaderChoice();
     const what = `${spec.name} → 메시 ${spec.mesh}, 리더 ${choice || "(메시의 현 리더)"}, 보드 ${spec.board_dir}`;
     if (!confirm(`import 를 실행한다: ${what}\n이슈를 만들고 세션을 띄운다.`)) return;
-    return run("import", { leader: choice, profile: profile.trim() }, ({ ok, status, body }) => {
-      log = body.log || [];
-      if (ok) { notice = `import 완료 — ${log.length}개 action`; return; }
-      if (body.leader_error) { leaderError = body.error; return; }
-      // 202 `pending: true` is not a failure: the import stopped to ask a
-      // person whether to register the spec's workspace. It carries the
-      // request the server filed, whose `check` is the server's own reading
-      // of the directory — that is what the card shows, not the YAML.
-      if (status === 202 && body.pending && body.request) {
-        pending = body.request;
-        // The import-permission refusal is also a `workspace_error` and must
-        // keep reading as an error; only the card case takes this branch.
-        notice = "";
-        error = "";
-        return;
-      }
-      if (body.workspace_error) { error = body.error; return; }
-      error = body.error || `HTTP ${status}`;
-      if (body.resumable) notice = "그 전에 실행된 action은 남아 있다. 원인을 고친 뒤 같은 버튼으로 다시 실행하면 이어서 진행된다.";
-    });
+    const seq = ++sequence;
+    busy = true; importing = true;
+    error = ""; leaderError = ""; notice = ""; pending = null; log = null; job = null;
+    render();
+    let answer;
+    try {
+      answer = await post("import-jobs", { leader: choice, profile: profile.trim() });
+    } catch (exc) {
+      if (seq === sequence) { error = String(exc.message || exc); busy = false; importing = false; render(); }
+      return;
+    }
+    if (seq !== sequence) return;
+    busy = false; importing = false;
+    const { status, body } = answer;
+    if (status === 202 && body.job) { attach(body.job); return; }
+    // The same spec is already being imported (this page before a reload,
+    // another tab, the one-request route): show that job instead.
+    if (status === 409 && body.already_running && body.job) {
+      attach(body.job);
+      notice = "이 명세의 import가 이미 실행 중이어서 그 실행에 연결했다.";
+      render();
+      return;
+    }
+    importRefused(answer);
+    render();
+  }
+
+  /* An import start that did not start a job: refused, stopped before it
+     began, or waiting on the workspace approval card. */
+  function importRefused({ status, body }) {
+    log = body.log || null;
+    if (body.leader_error) { leaderError = body.error; return; }
+    // 202 `pending: true` is not a failure: the import stopped to ask a
+    // person whether to register the spec's workspace. It carries the
+    // request the server filed, whose `check` is the server's own reading
+    // of the directory — that is what the card shows, not the YAML.
+    if (status === 202 && body.pending && body.request) {
+      pending = body.request;
+      // The import-permission refusal is also a `workspace_error` and must
+      // keep reading as an error; only the card case takes this branch.
+      notice = "";
+      error = "";
+      return;
+    }
+    if (body.workspace_error) { error = body.error; return; }
+    error = body.error || `HTTP ${status}`;
+    if (body.resumable) notice = "그 전에 실행된 action은 남아 있다. 원인을 고친 뒤 같은 버튼으로 다시 실행하면 이어서 진행된다.";
+  }
+
+  /* Show `j` and follow it while it runs. A job from the list carries no
+     log: its rows are read from the first one. */
+  function attach(j) {
+    job = j;
+    log = j.log_from === 0 && Array.isArray(j.log) ? [...j.log] : [];
+    importing = ACTIVE.includes(j.state);
+    if (importing) refresh(); else ended();
+    render();
+  }
+
+  function later() {
+    if (pollTimer !== null && typeof clearTimeout === "function") clearTimeout(pollTimer);
+    pollTimer = null;
+    if (typeof setTimeout === "function") pollTimer = setTimeout(() => { pollTimer = null; refresh(); }, POLL_DELAY);
+  }
+
+  /* One poll: the job's state and the log rows after the ones shown. */
+  async function refresh() {
+    if (!job) return;
+    const seq = jobSeq, id = job.id;
+    let response, body = {};
+    try {
+      response = await api(`/api/spec/import-jobs/${encodeURIComponent(id)}?since=${(log || []).length}`);
+      try { body = await response.json(); } catch { body = {}; }
+    } catch (exc) {
+      if (seq !== jobSeq) return;
+      notice = `진행 상황을 읽지 못했다(${String(exc.message || exc)}). 다시 시도한다.`;
+      later(); render();
+      return;
+    }
+    if (seq !== jobSeq || !job || job.id !== id) return;
+    if (!response.ok || !body.job) {
+      importing = false;
+      error = body.error || `HTTP ${response.status}`;
+      render();
+      return;
+    }
+    const j = body.job;
+    log = (log || []).slice(0, j.log_from || 0).concat(j.log || []);
+    job = j;
+    importing = ACTIVE.includes(j.state);
+    if (importing) later(); else ended();
+    render();
+  }
+
+  /* The job ended: say how, as the one-request import did. */
+  function ended() {
+    importing = false;
+    if (!job) return;
+    const ran = (log || []).length;
+    if (job.state === "done") { notice = `import 완료 — ${ran}개 action`; error = ""; return; }
+    if (job.state === "cancelled") {
+      error = "";
+      notice = `import를 취소했다 — 실행된 action ${ran}개는 남아 있다. 같은 명세로 다시 실행하면 이어서 진행된다.`;
+      return;
+    }
+    error = job.error || "import 실패";
+    notice = job.resumable ? "그 전에 실행된 action은 남아 있다. 원인을 고친 뒤 같은 버튼으로 다시 실행하면 이어서 진행된다." : "";
+  }
+
+  async function cancelImport() {
+    if (!job || job.state !== "running") return;
+    if (!confirm("실행 중인 import를 취소한다. 지금 실행 중인 action 하나는 끝까지 실행되고, 이미 실행된 것은 남는다.")) return;
+    const id = job.id;
+    try {
+      const response = await api(`/api/spec/import-jobs/${encodeURIComponent(id)}/cancel`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+      });
+      let body = {};
+      try { body = await response.json(); } catch { body = {}; }
+      if (!job || job.id !== id) return;
+      if (!response.ok) error = body.error || `HTTP ${response.status}`;
+      else if (body.job) job = { ...job, state: body.job.state };
+    } catch (exc) {
+      error = String(exc.message || exc);
+    }
+    render();
+    // Without timers nothing else would read the end of the job.
+    if (typeof setTimeout !== "function") return;
+    later();
+  }
+
+  /* A job still running when the page opens (a reload, a return to the
+     route, another tab): show it. */
+  async function findRunning() {
+    const seq = jobSeq;
+    let body = {};
+    try {
+      const response = await api("/api/spec/import-jobs?state=active");
+      if (!response.ok) return;
+      body = await response.json();
+    } catch { return; }
+    if (seq !== jobSeq || job) return;
+    const running = (body.jobs || [])[0];
+    if (running) attach(running);
+  }
+
+  /* The Fleet launch proposal a milestone spec's import ends with
+     (fleet_api.import_proposal, docs/fleet.md 7a): filed, skipped or
+     refused, why, and the preflight rows a refusal carries. Before this the
+     page drew none of it, and an import whose proposal was refused read as
+     an import with no result. A filed proposal (or the pending one a skip
+     points at) opens in the Fleet page's modal, as the milestone queue's
+     「제안 열기」 does. */
+  function proposalBlock(fp) {
+    const box = node("div", `spec-leader spec-proposal spec-proposal-${fp.status || "unknown"}`);
+    box.appendChild(node("h3", null, "Fleet 실행 제안"));
+    const words = { filed: "제안을 올렸다", skipped: "제안하지 않았다(건너뜀)", refused: "제안이 거절되었다" };
+    const rows = [["결과", words[fp.status] || String(fp.status || "?")]];
+    if (fp.why) rows.push(["사유", String(fp.why)]);
+    if (fp.epic) rows.push(["에픽", String(fp.epic)]);
+    if (fp.running && fp.running.root) rows.push(["실행 중인 스케줄러", String(fp.running.root)]);
+    box.appendChild(table(["항목", "값"], rows));
+    const checks = Array.isArray(fp.preflight) ? fp.preflight : [];
+    if (checks.length) {
+      box.appendChild(node("h3", null, `사전 점검 — 실패 ${checks.filter(c => !c.ok).length}건 / ${checks.length}건`));
+      box.appendChild(table(["점검", "결과", "내용"],
+        checks.map(c => [String(c.label || c.id || "?"), c.ok ? "통과" : "실패", String(c.detail || "")])));
+    }
+    const rid = fp.proposal && fp.proposal.id;
+    if (rid && (fp.status === "filed" || fp.status === "skipped")) {
+      const row = node("div", "spec-row");
+      const open = button("제안 열기", () => {
+        if (globalThis.FleetPage && typeof globalThis.FleetPage.openProposal === "function") globalThis.FleetPage.openProposal(rid);
+        else if (typeof location !== "undefined") location.hash = "#/fleet";
+      });
+      open.setAttribute("aria-label", `제안 ${rid} 열기`);
+      row.appendChild(open);
+      row.appendChild(node("span", "wt-muted", `제안 ${rid}`));
+      box.appendChild(row);
+    }
+    return box;
+  }
+
+  function jobBlock() {
+    const box = node("div", "spec-leader spec-job");
+    const total = job.total || 0, done = job.done || 0;
+    const words = { running: "실행 중", cancelling: "취소 요청됨 — 실행 중인 action이 끝나면 멈춘다",
+      done: "완료", cancelled: "취소됨", failed: "중단됨" };
+    box.appendChild(node("h3", null, `import 진행 — ${job.spec}`));
+    const row = node("div", "spec-row");
+    const bar = node("progress");
+    bar.max = Math.max(total, 1); bar.value = done;
+    bar.setAttribute("aria-label", "import 진행");
+    row.appendChild(bar);
+    row.appendChild(node("span", "spec-job-count", total ? `${done} / ${total} action` : "준비 중(보드 확인)"));
+    row.appendChild(node("span", "wt-muted", words[job.state] || job.state));
+    if (ACTIVE.includes(job.state)) {
+      row.appendChild(button(job.state === "cancelling" ? "취소 요청됨" : "import 취소",
+        cancelImport, job.state !== "running"));
+    }
+    box.appendChild(row);
+    if (job.current) box.appendChild(node("p", "spec-summary", `실행 중: ${job.current}`));
+    return box;
   }
 
   function onText(value) {
@@ -149,7 +346,7 @@ globalThis.SpecPage = (() => {
     sequence++; busy = false;
     workspace = ""; spec = null; errors = []; lines = []; shown = null;
     plan = null; log = null; notice = ""; error = "";
-    pending = null;
+    pending = null; job = null;
     schedule();
     render();
   }
@@ -423,7 +620,7 @@ globalThis.SpecPage = (() => {
     frame.file.disabled = importing;
     frame.templateButton.disabled = importing;
     frame.checkButton.textContent = busy ? "처리 중…" : "검증";
-    frame.checkButton.disabled = busy || !text.trim();
+    frame.checkButton.disabled = busy || importing || !text.trim();
     frame.status.textContent = !text.trim() ? "" : importing ? "import 실행 중…" : busy ? "검증 중…"
       : spec ? "형식 오류 없음" : errors.length ? `오류 ${errors.length}건` : "";
 
@@ -444,13 +641,15 @@ globalThis.SpecPage = (() => {
       parts.push(leaderBlock());
       const next = node("div", "spec-row");
       next.appendChild(button("plan 미리보기", preview, busy));
-      next.appendChild(button("import 실행", runImport, busy || !plan || !!spec.board_error));
+      next.appendChild(button("import 실행", runImport, busy || importing || !plan || !!spec.board_error));
       parts.push(next);
     }
     if (plan) {
       parts.push(node("h3", null, `plan — action ${plan.length}개`));
       parts.push(table(["#", "action"], plan.map((p, i) => [String(i + 1), p.line])));
     }
+    if (job) parts.push(jobBlock());
+    if (job && job.fleet_proposal) parts.push(proposalBlock(job.fleet_proposal));
     if (notice) parts.push(node("p", "wt-notice", notice));
     if (log && log.length) {
       parts.push(node("h3", null, "import 결과"));
@@ -460,7 +659,11 @@ globalThis.SpecPage = (() => {
     frame.body.replaceChildren(...parts);
   }
 
-  function open() { render(); }
+  function open() {
+    render();
+    if (job && importing) refresh();
+    else if (!job) findRunning();
+  }
 
   /* Another page hands a spec over (the Fleet page's "Spec에서 열기"):
      it replaces the text, keeps the workspace and profile it was made for,
@@ -474,12 +677,15 @@ globalThis.SpecPage = (() => {
     return true;
   }
 
-  /* Leaving the route: an answer still in flight no longer draws. */
+  /* Leaving the route: an answer still in flight no longer draws, and the
+     job is no longer polled (open() picks it up again). */
   function stop() {
-    sequence++; busy = false; importing = false;
+    sequence++; jobSeq++; busy = false;
     if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
     timer = null;
+    if (pollTimer !== null && typeof clearTimeout === "function") clearTimeout(pollTimer);
+    pollTimer = null;
   }
 
-  return { open, stop, leaderChoice, load };
+  return { open, stop, leaderChoice, load, refresh };
 })();

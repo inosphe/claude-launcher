@@ -25,11 +25,26 @@ An import runs off the event loop: its board writes are ``claunch beads``
 subprocesses and its mesh/session writes go back through this daemon's own
 API (the executor's :class:`~claude_launcher.workspec_import.DaemonBackend`),
 so the loop has to stay free to answer them.
+
+Every import is a job (claunch-9rjap). A large spec takes minutes (229 issues
+at ~1.5 s per board write), so ``POST /api/spec/import-jobs`` answers 202 with
+the job at once, ``GET /api/spec/import-jobs/{id}?since=N`` reports the count,
+the action running and the log rows from N on, and ``POST
+/api/spec/import-jobs/{id}/cancel`` stops it before the next action (the one
+running finishes; what ran is kept and a rerun continues; a cancelled job
+files no Fleet proposal). ``POST /api/spec/import`` keeps its answer: it
+starts the same job and waits for it, so a second import of a spec whose job
+is still running is refused on both routes (409 ``already_running``). Jobs
+live in this daemon's memory only: a restart forgets them, and the board
+keeps what they wrote.
 """
 from __future__ import annotations
 
 import asyncio
-from typing import Callable, Optional
+import secrets
+import threading
+from datetime import datetime, timezone
+from typing import Callable, Dict, List, Optional
 
 from aiohttp import web
 
@@ -89,6 +104,145 @@ def _default_backend(doc: dict, board: str, person: Optional[dict] = None) -> wo
         from .fleet_api import FleetBackend
         return FleetBackend(ensure_running(auto_start=False), board, **person)
     return workspec_import.DaemonBackend(ensure_running(auto_start=False), board)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+#: Job states. ``cancelling`` is a running job whose cancel was asked: it
+#: stops before the next action.
+RUNNING, CANCELLING, DONE, FAILED, CANCELLED = (
+    "running", "cancelling", "done", "failed", "cancelled")
+ACTIVE = (RUNNING, CANCELLING)
+#: Finished jobs kept for the page to read back; older ones are dropped.
+KEEP_FINISHED = 20
+
+
+class ImportJob:
+    """One import in flight or finished. The executor's thread writes the
+    progress fields under ``_lock``; the routes read them through
+    :meth:`view`."""
+
+    def __init__(self, spec: str, summary: dict, actor: str) -> None:
+        self.id = "sij-" + secrets.token_hex(4)
+        self.spec = spec
+        self.summary = summary
+        self.actor = actor
+        self.state = RUNNING
+        self.done = 0
+        self.total = 0
+        self.current = ""
+        self.log: List[dict] = []
+        self.error = ""
+        #: The HTTP status ``POST /api/spec/import`` answers for this job.
+        self.status: Optional[int] = None
+        self.resumable = False
+        #: Set only when the import filed one (a milestone spec).
+        self.proposal: Optional[dict] = None
+        self.has_proposal = False
+        self.started_at = _now()
+        self.finished_at = ""
+        self._cancel = threading.Event()
+        self._lock = threading.Lock()
+        self.task: Optional[asyncio.Task] = None
+
+    # -- written from the executor's thread ----------------------------- #
+
+    def progress(self, done: int, total: int, current: Optional[dict],
+                 log: List[dict]) -> None:
+        with self._lock:
+            self.done, self.total = done, total
+            self.current = workspec_import.describe(current) if current else ""
+            self.log = list(log)
+
+    def cancelled(self) -> bool:
+        return self._cancel.is_set()
+
+    # -- written on the loop --------------------------------------------- #
+
+    def cancel(self) -> None:
+        self._cancel.set()
+        with self._lock:
+            if self.state == RUNNING:
+                self.state = CANCELLING
+
+    def finish(self, state: str, status: int, *, error: str = "",
+               log: Optional[List[dict]] = None, resumable: bool = False) -> None:
+        with self._lock:
+            self.state = state
+            self.status = status
+            self.error = error
+            if log is not None:
+                self.log = list(log)
+            self.resumable = resumable
+            self.current = ""
+            if state == DONE:
+                self.done = self.total
+            self.finished_at = _now()
+
+    @property
+    def active(self) -> bool:
+        return self.state in ACTIVE
+
+    def view(self, *, since: Optional[int] = None, with_log: bool = True) -> dict:
+        with self._lock:
+            out = {
+                "id": self.id, "spec": self.spec, "summary": self.summary,
+                "actor": self.actor, "state": self.state,
+                "done": self.done, "total": self.total,
+                "current": self.current, "log_count": len(self.log),
+                "error": self.error, "status": self.status,
+                "resumable": self.resumable,
+                "started_at": self.started_at, "finished_at": self.finished_at,
+            }
+            if self.has_proposal:
+                out["fleet_proposal"] = self.proposal
+            if with_log:
+                start = max(0, since or 0)
+                out["log"] = self.log[start:]
+                out["log_from"] = start
+        return out
+
+    def reply(self) -> web.Response:
+        """The answer ``POST /api/spec/import`` gave before jobs existed."""
+        if self.state == DONE:
+            body = {"ok": True, "log": self.log, "spec": self.summary}
+            if self.has_proposal:
+                body["fleet_proposal"] = self.proposal
+            return web.json_response(body)
+        if self.status == 400:
+            return web.json_response({"error": self.error}, status=400)
+        body = {"error": self.error, "log": self.log,
+                "resumable": self.resumable, "job": self.id}
+        if self.state == CANCELLED:
+            body["cancelled"] = True
+        return web.json_response(body, status=self.status or 500)
+
+
+class ImportJobs:
+    """The daemon's import jobs, newest last. Touched on the loop only."""
+
+    def __init__(self) -> None:
+        self._jobs: Dict[str, ImportJob] = {}
+
+    def get(self, job_id: str) -> Optional[ImportJob]:
+        return self._jobs.get(job_id)
+
+    def running(self, spec: str) -> Optional[ImportJob]:
+        for job in self._jobs.values():
+            if job.spec == spec and job.active:
+                return job
+        return None
+
+    def add(self, job: ImportJob) -> None:
+        self._jobs[job.id] = job
+        finished = [j for j in self._jobs.values() if not j.active]
+        for old in finished[:-KEEP_FINISHED] if len(finished) > KEEP_FINISHED else []:
+            del self._jobs[old.id]
+
+    def all(self) -> List[ImportJob]:
+        return list(reversed(list(self._jobs.values())))
 
 
 def install(app, backend: Optional[
@@ -182,23 +336,38 @@ def install(app, backend: Optional[
             "lines": [workspec_import.describe(a) for a in actions],
         })
 
-    async def run_import(request):
-        from . import actors
-        actor = actors.from_request(request)
+    jobs = ImportJobs()
+    app["spec_import_jobs"] = jobs
+
+    def import_denied(actor: dict) -> Optional[web.Response]:
         allowed, why = permissions.allows("spec.import", actor)
         if not allowed:
             return fail(403, why, permission_error=True,
                         permission_action="spec.import")
+        return None
+
+    async def start_job(request):
+        """Check an import request and start its job.
+
+        Returns ``(job, None)``, or ``(None, response)`` for every answer
+        that is not a started job: the 4xx refusals, the 202 approval card of
+        an unregistered workspace, and the 409 of a spec whose job is still
+        running (the response carries that job, so the page can show it)."""
+        from . import actors
+        actor = actors.from_request(request)
+        denied = import_denied(actor)
+        if denied is not None:
+            return None, denied
         body = await body_of(request)
         doc, bad = parse(body)
         if bad:
-            return bad
+            return None, bad
         _, bad = planned(doc, body)
         if bad:
-            return bad
+            return None, bad
         profile = body.get("profile") or ""
         if not isinstance(profile, str):
-            return fail(400, "'profile' must be a profile name")
+            return None, fail(400, "'profile' must be a profile name")
         board = _board(doc)
         if board["board_error"]:
             # An unregistered workspace is the one place the import stops
@@ -208,13 +377,27 @@ def install(app, backend: Optional[
             # what a person is asked, so it is simply refused.
             approval = await _unknown_workspace(request, doc, actor)
             if approval is not None:
-                return approval
-            return fail(400, board["board_error"], workspace_error=True)
+                return None, approval
+            return None, fail(400, board["board_error"], workspace_error=True)
+
+        name = str(doc.get("name") or "")
+        busy = jobs.running(name)
+        if busy is not None:
+            # Two imports of one spec would race on the same board and mesh
+            # (each finds the other's half-made items missing and writes
+            # them again). The running one is answered, not replaced: the
+            # text that started it may differ from this one.
+            return None, fail(
+                409, f"an import of spec {name!r} is already running "
+                     f"(job {busy.id}); wait for it or cancel it",
+                already_running=True, job=busy.view(with_log=False))
 
         person = None
         if backend is None and actor.get("kind") != actors.AGENT:
             person = {"app": request.app, "loop": asyncio.get_running_loop(),
                       "actor": actor}
+        job = ImportJob(name, _summary(doc),
+                        str(actor.get("name") or actor.get("kind") or ""))
 
         def work():
             built = (make_backend(doc, board["board_dir"], person) if person
@@ -222,29 +405,112 @@ def install(app, backend: Optional[
             return workspec_import.execute(
                 doc, built,
                 leader_choice=body.get("leader") or "",
-                profile=profile, base_dir=board["board_dir"])
+                profile=profile, base_dir=board["board_dir"],
+                progress=job.progress, cancelled=job.cancelled)
 
+        async def drive():
+            try:
+                log = await asyncio.to_thread(work)
+            except workspec.SpecError as exc:
+                job.finish(FAILED, 400, error=str(exc))
+                return
+            except workspec_import.SpecCancelled as exc:
+                job.finish(CANCELLED, 409, error=str(exc),
+                           log=getattr(exc, "log", []), resumable=True)
+                return
+            except Exception as exc:  # stopped mid-way: what ran is kept
+                # A refusal by the rerun checks wrote nothing, and the same
+                # spec refuses again: not resumable.
+                job.finish(FAILED, 409, error=str(exc),
+                           log=getattr(exc, "log", []),
+                           resumable=not isinstance(
+                               exc, workspec_import.SpecRefused))
+                return
+            if job.cancelled():
+                # Asked after the last action began: every action ran, but
+                # the person said stop, so no proposal is filed. A rerun
+                # finds everything and files it.
+                job.finish(CANCELLED, 409, log=log, resumable=True,
+                           error="import cancelled after its last action; "
+                                 "no Fleet proposal was filed")
+                return
+            # A milestone spec's import ends with a Fleet proposal for its
+            # epic (claunch-dwwyx): the person checks the worker count and
+            # starts it. The CLI asks for the same through
+            # /api/fleet/import-proposal.
+            propose = request.app.get("fleet_import_proposal")
+            if propose is not None and doc.get("planner"):
+                session = str(actor.get("name") or "") \
+                    if actor.get("kind") == actors.AGENT else ""
+                try:
+                    job.proposal = await asyncio.to_thread(
+                        propose, doc, profile=profile, session=session)
+                except Exception as exc:
+                    job.finish(FAILED, 500, log=log,
+                               error=f"the import ran; filing its Fleet "
+                                     f"proposal failed: {exc}")
+                    return
+                job.has_proposal = True
+            job.finish(DONE, 200, log=log)
+
+        jobs.add(job)
+        job.task = asyncio.ensure_future(drive())
+        return job, None
+
+    async def run_import(request):
+        """The import as one request: the job, waited for. The answer is
+        the one this route gave before jobs existed."""
+        job, answer = await start_job(request)
+        if answer is not None:
+            return answer
+        # A dropped connection must not cancel the job: shielded, it runs
+        # on and the page can still find it.
+        await asyncio.shield(job.task)
+        return job.reply()
+
+    async def job_start(request):
+        job, answer = await start_job(request)
+        if answer is not None:
+            return answer
+        return web.json_response({"ok": True, "job": job.view()}, status=202)
+
+    def find(request) -> ImportJob:
+        job = jobs.get(request.match_info["job"])
+        if job is None:
+            raise web.HTTPNotFound(
+                text='{"error": "no such import job (a daemon restart '
+                     'forgets them)"}', content_type="application/json")
+        return job
+
+    async def job_list(request):
+        spec = request.query.get("spec") or ""
+        state = request.query.get("state") or ""
+        rows = [j.view(with_log=False) for j in jobs.all()
+                if (not spec or j.spec == spec)
+                and (not state or j.state == state
+                     or (state == "active" and j.active))]
+        return web.json_response({"jobs": rows})
+
+    async def job_get(request):
+        job = find(request)
+        raw = request.query.get("since") or "0"
         try:
-            log = await asyncio.to_thread(work)
-        except workspec.SpecError as exc:
-            return fail(400, str(exc))
-        except Exception as exc:  # stopped mid-way: what ran is kept
-            # A refusal by the rerun checks wrote nothing, and the same spec
-            # refuses again: not resumable.
-            return fail(409, str(exc), log=getattr(exc, "log", []),
-                        resumable=not isinstance(
-                            exc, workspec_import.SpecRefused))
-        reply = {"ok": True, "log": log, "spec": _summary(doc)}
-        # A milestone spec's import ends with a Fleet proposal for its epic
-        # (claunch-dwwyx): the person checks the worker count and starts it.
-        # The CLI asks for the same through /api/fleet/import-proposal.
-        propose = request.app.get("fleet_import_proposal")
-        if propose is not None and doc.get("planner"):
-            session = str(actor.get("name") or "") \
-                if actor.get("kind") == actors.AGENT else ""
-            reply["fleet_proposal"] = await asyncio.to_thread(
-                propose, doc, profile=profile, session=session)
-        return web.json_response(reply)
+            since = int(raw)
+        except ValueError:
+            return fail(400, "'since' must be a log row number")
+        return web.json_response({"job": job.view(since=since)})
+
+    async def job_cancel(request):
+        from . import actors
+        denied = import_denied(actors.from_request(request))
+        if denied is not None:
+            return denied
+        job = find(request)
+        if not job.active:
+            return fail(409, f"import job {job.id} already ended "
+                             f"({job.state})", job=job.view(with_log=False))
+        job.cancel()
+        return web.json_response({"ok": True, "job": job.view(with_log=False)})
 
     async def _unknown_workspace(request, doc: dict, actor: dict):
         """The approval card for a ``workspace:`` this machine does not know.
@@ -305,3 +571,7 @@ def install(app, backend: Optional[
     app.router.add_post("/api/spec/check", check)
     app.router.add_post("/api/spec/plan", plan)
     app.router.add_post("/api/spec/import", run_import)
+    app.router.add_post("/api/spec/import-jobs", job_start)
+    app.router.add_get("/api/spec/import-jobs", job_list)
+    app.router.add_get("/api/spec/import-jobs/{job}", job_get)
+    app.router.add_post("/api/spec/import-jobs/{job}/cancel", job_cancel)

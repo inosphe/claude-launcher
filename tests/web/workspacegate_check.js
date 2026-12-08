@@ -374,32 +374,30 @@ const uncheckedText = unchecked.text ? unchecked.text() : "";
 check("a record the server could not check says why",
       uncheckedText.includes("no such directory"), uncheckedText.slice(0, 300));
 
-/* The `apply` callback runImport hands to the page's run(). Sliced out of the
-   real source so the checks above drive the shipped branch rather than a
-   paraphrase of it. `scope` is the object whose `pending`/`error`/`notice`
-   the callback assigns — the page's own state, reduced to the three fields
-   this file reads. */
+/* The function runImport hands an answer to when no job started
+   (importRefused; before claunch-9rjap it was the callback runImport passed to
+   the page's run()). Sliced out of the real source so the checks above drive
+   the shipped branch rather than a paraphrase of it. `scope` is the object
+   whose `pending`/`error`/`notice` the function assigns — the page's own
+   state, reduced to the three fields this file reads. */
 const scope = { pending: null, error: "", notice: "" };
 function importCallback() {
-  const lead = 'run("import", { leader: choice, profile: profile.trim() }, ';
-  const at = specSrc.indexOf(lead);
-  if (at < 0) return null;
-  const cbStart = at + lead.length;
-  // Walk the callback in three pieces rather than counting braces from the
-  // start: the parameter list's own parens would close the depth counter
-  // before the arrow, so `({x}) => {...}` sliced to `({x})` — lost.
-  if (specSrc[cbStart] !== "(") return null;
-  let j = cbStart, depth = 0;
+  const lead = "function importRefused";
+  const cbStart = specSrc.indexOf(lead);
+  if (cbStart < 0) return null;
+  // Walk it in two pieces rather than counting braces from the start: the
+  // parameter list destructures (`({ status, body })`), so its own braces
+  // would close the depth counter before the body.
+  let j = specSrc.indexOf("(", cbStart), depth = 0;
+  if (j < 0) return null;
   for (; j < specSrc.length; j++) {            // 1. the parameter list
     if (specSrc[j] === "(") depth++;
     else if (specSrc[j] === ")") { depth--; if (!depth) { j++; break; } }
   }
-  const arrow = specSrc.slice(j);
-  if (!arrow.startsWith(" => ")) return null;
-  j += 4;                                       // 2. the arrow
+  while (specSrc[j] === " ") j++;
   if (specSrc[j] !== "{") return null;
   let d2 = 0;
-  for (; j < specSrc.length; j++) {            // 3. the block
+  for (; j < specSrc.length; j++) {            // 2. the block
     if (specSrc[j] === "{") d2++;
     else if (specSrc[j] === "}") { d2--; if (!d2) { j++; break; } }
   }
@@ -599,7 +597,7 @@ else {
        is intact and stays green when the branch is reordered around it. The
        three real payloads are fed to the real callback below. */
     const apply = importCallback();
-    check("runImport's answer callback can be lifted out of spec-page.js",
+    check("runImport's refusal handler can be lifted out of spec-page.js",
           typeof apply === "function");
 
     if (typeof apply === "function") {

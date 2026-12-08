@@ -465,6 +465,11 @@ planner 블록을 가진 마일스톤 명세를 import 하면 끝에 그 에픽�
   `POST /api/spec/import` 응답의 `fleet_proposal` 에, `claunch spec import` 는
   `POST /api/fleet/import-proposal` 을 불러 `fleet proposal: <status> — <이유>` 한 줄로 결과를
   받는다. 결과 `status` 는 `filed`·`skipped`·`refused` 셋이다.
+- `#/spec` 의 import 는 job 으로 실행된다(`POST /api/spec/import-jobs`, `docs/work-spec.md`).
+  제안은 job 이 모든 action 을 마친 뒤에 내고 job 의 `fleet_proposal` 에 싣는다. 사람이 취소한
+  job 은 마지막 action 까지 실행되었더라도 제안을 내지 않는다. 같은 명세를 다시 import 하면 그
+  import 가 제안을 낸다(claunch-9rjap). 페이지는 그 결과(`status`·`why`·`preflight` 행)를 job
+  결과 화면에 보여 주고, `filed` 이면 「제안 열기」로 제안 창을 연다.
 - 제안의 `launch` 는 `{workspace, inputs: {epic: <명세 이름>}, project?, default_profile?}` 이다.
   import 에 프로필을 주었으면 그 값이 루트 프로필 기본값이 된다. 제안 시점의 판정(7절의
   `check_launch`·후보 대조·사전 점검)이 그대로 돌고, 실패하면 `refused` 와 점검 행을 돌려준다.

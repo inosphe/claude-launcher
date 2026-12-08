@@ -233,6 +233,36 @@ def test_the_spec_page_import_answers_with_the_proposal(home, tmp_path):
     assert len(store.list()) == 1
 
 
+def test_a_cancelled_import_job_files_no_proposal(home, tmp_path):
+    """claunch-9rjap: the person said stop, so the epic is not offered for
+    launch; the rerun that finishes the import files it."""
+    from test_spec_api import SlowBackend, _until_ended
+    _workspace(tmp_path)
+    store = fleet_proposals.FleetProposals()
+    fb = SlowBackend()
+    app = _app(_board(tmp_path), store=store, spec=True,
+               backend=lambda doc, b: fb)
+
+    async def scenario(client):
+        r = await client.post("/api/spec/import-jobs",
+                              json={"yaml": _spec_text(), "profile": "sr"})
+        assert r.status == 202, await r.text()
+        job = (await r.json())["job"]
+        assert await asyncio.to_thread(fb.entered.wait, 10)
+        assert (await client.post(
+            f"/api/spec/import-jobs/{job['id']}/cancel")).status == 200
+        fb.release.set()
+        ended = await _until_ended(client, job["id"])
+        assert ended["state"] == "cancelled" and "fleet_proposal" not in ended
+        assert store.list() == []
+        r = await client.post("/api/spec/import",
+                              json={"yaml": _spec_text(), "profile": "sr"})
+        assert r.status == 200, await r.text()
+        assert (await r.json())["fleet_proposal"]["status"] == "filed"
+    _go(app, scenario)
+    assert len(store.list()) == 1
+
+
 def test_the_import_proposal_route_is_the_clis_way_to_the_same_proposal(home, tmp_path):
     _workspace(tmp_path)
     store = fleet_proposals.FleetProposals()

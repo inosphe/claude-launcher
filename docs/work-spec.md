@@ -456,6 +456,47 @@ claunch spec import <file> --leader own --profile <p>
 쓰지 않는다.
 import 가 중간에 멈추면 409 에 그때까지의 `log` 와 `resumable: true` 를 싣는다. 재import 검사의
 거절은 같은 409 에 `resumable: false` 다.
+
+import 는 데몬 안의 job 으로 실행된다(claunch-9rjap). 큰 명세는 보드 쓰기 1건에 약 1.5초가
+걸려 이슈 229건짜리 명세의 이슈 생성에만 약 5분이 걸렸으므로, 페이지는 job 을 시작하고 진행
+상황을 조회한다.
+
+| 경로 | 동작 |
+|---|---|
+| `POST /api/spec/import-jobs` | 바디·검사·거절은 `POST /api/spec/import` 와 같다(권한 `spec.import`, 400, 미등록 워크스페이스의 202 승인 카드). 통과하면 job 을 시작하고 202 `{"ok": true, "job": {...}}` 를 바로 돌려준다 |
+| `GET /api/spec/import-jobs` | job 목록, 최근 것부터. 행에 `log` 는 없고 `log_count` 만 있다. `?spec=<이름>`, `?state=<상태>`(`active` 는 `running`·`cancelling` 둘 다) 로 거른다 |
+| `GET /api/spec/import-jobs/{id}?since=N` | job 하나. `log` 는 N번째 행부터 싣고 `log_from` 이 그 N 이다. 페이지는 받은 행 수를 N 으로 보내 새 행만 붙인다 |
+| `POST /api/spec/import-jobs/{id}/cancel` | 권한 `spec.import`. 다음 action 앞에서 멈추라고 표시하고 `state: cancelling` 을 돌려준다. 이미 끝난 job 은 409 |
+
+- job 의 필드: `id`(`sij-…`), `spec`(명세 이름), `summary`(check 의 `spec` 과 같은 요약), `actor`,
+  `state`(`running`·`cancelling`·`done`·`failed`·`cancelled`), `done`·`total`(실행을 마친 action 수와
+  plan 의 action 수, 재import 검사가 끝나기 전에는 `total` 이 0), `current`(실행 중인 action 의
+  plan 한 줄), `log`, `error`, `status`(같은 결과를 `POST /api/spec/import` 가 냈을 HTTP 코드),
+  `resumable`, `fleet_proposal`(마일스톤 명세가 제안을 냈을 때만), `started_at`·`finished_at`.
+- 취소는 action 사이에서 확인한다. 실행 중인 action 하나는 끝까지 실행되고, 이미 실행된 것은
+  보드에 남는다. 같은 명세를 다시 import 하면 그것을 재사용하고 이어서 진행한다. 취소된 job 은
+  Fleet 실행 제안(`docs/fleet.md` 7a절)을 내지 않는다. 마지막 action 이 실행되는 중에 취소를
+  요청해도 마찬가지다.
+- 같은 명세 이름의 job 이 실행 중이면 두 번째 시작은 409 `already_running: true` 와 실행 중인
+  job 으로 거절한다. 두 import 가 같은 보드에 동시에 쓰면 서로가 아직 만들지 않은 항목을 각자
+  만들어 중복이 생기기 때문이다. 고친 YAML 이 기존 job 에 조용히 붙지 않도록 기존 job 을
+  돌려주는 대신 거절한다. 페이지는 그 job 에 연결해 진행 상황을 보여 준다.
+- `POST /api/spec/import` 는 응답 형식을 그대로 유지한다. 내부에서 같은 job 을 시작하고 끝날
+  때까지 기다리므로 중복 시작 거절도 같이 받는다. 연결이 끊겨도 job 은 계속 실행된다.
+  CLI(`claunch spec import`)와 마일스톤 대기열은 HTTP 경로를 거치지 않고
+  `workspec_import.execute` 를 직접 부르며, 새 인자 `progress`·`cancelled` 의 기본값이 이전
+  동작과 같으므로 바뀌지 않는다.
+- job 은 데몬 메모리에만 있다. 끝난 job 은 최근 20개까지 남고, 데몬을 재기동하면 사라진다.
+  보드에 쓴 것은 남으므로 같은 명세를 다시 import 하면 이어서 진행한다.
+- 페이지는 1초 간격으로 job 을 조회해 진행 막대(`done / total`), 실행 중인 action, 결과 행을
+  갱신하고 「import 취소」 버튼을 보여 준다. 페이지를 열 때 `?state=active` 로 실행 중인 job 을
+  찾아 연결하므로, 새로 고치거나 다른 화면에서 돌아와도 진행 상황이 다시 표시된다.
+- 마일스톤 명세의 job 이 끝나면 페이지는 job 의 `fleet_proposal` 을 「Fleet 실행 제안」 블록으로
+  보여 준다: 결과(`filed`·`skipped`·`refused`), 사유(`why`), 에픽, 거절에 실린 사전 점검 행
+  (`preflight`, 점검·통과/실패·내용)이다. `filed` 이거나 대기 중인 제안을 가리키는 `skipped` 이면
+  「제안 열기」 버튼이 Fleet 페이지의 제안 창(`FleetPage.openProposal`)을 연다. 이 블록이 없을 때는
+  제안이 거절된 import 가 결과 없는 import 로 보였다(2026-12-08, `sz-m1` 실측: import 는 200 으로
+  끝났고 제안은 사전 점검 실패로 refused 였다).
 check 는 오류마다 그 오류가 가리키는 YAML 줄(`lines`, `errors` 와 같은 순서, 모르면 null,
 `workspec.locate`)을, 통과한 명세에는 세션·작업 미리보기(`preview`, `workspec.preview`)를
 함께 싣는다. 페이지는 입력이 멈추면 check 를 스스로 부르고, 오류의 「줄 N」 버튼으로 그 줄을
@@ -567,6 +608,7 @@ agent 판정을 한다. 웹만 막히고 CLI 로 새는 길을 남기지 않는�
 | 마일스톤 명세(`planner`, 마일스톤 에픽, `fingerprint`, 쓰기 전 재import 검사, 부모 미해결 거절) | 구현됨, `tests/test_workspec_milestone.py` (claunch-workspec-ready-dispatcher-uegb4.1) |
 | 마일스톤 스케줄러·워커 워크플로, Fleet `milestone` 프리셋 | 구현됨, `docs/milestone.md`, `tests/test_milestone.py`·`test_milestone_workflows.py` (claunch-workspec-ready-dispatcher-uegb4.2) |
 | 웹 UI 에서 명세 검증·plan·import | 구현됨. 대시보드 `#/spec`(`web/static/spec-page.js`), API `POST /api/spec/check·plan·import`(`daemon/spec_api.py`), `tests/test_spec_api.py`, `tests/web/specpage_check.js` |
+| import 진행 표시·취소 | 구현됨(claunch-9rjap). API `/api/spec/import-jobs`(`daemon/spec_api.py`), `workspec_import.execute` 의 `progress`·`cancelled`, `tests/test_spec_api.py`, `tests/test_workspec_import.py`, `tests/web/specpage_check.js`. CLI 와 마일스톤 대기열의 진행 표시는 없다 |
 | 서브롤 stance 를 브리핑에 싣기(현재는 태스크 앞 prompt 로 대신함) | 후속 작업. 관련: `claunch-a6azt` |
 | gds6 issue-gen 이 이 명세를 직접 내보내는 출력기 | gds6 브랜치 `s90-gds6-workspec-export` 에 있음, gds6 master 미머지(`claunch-j8hhs`) |
 | 참고 자료 파일을 세션 워크트리에 복사하는 방식 | 미정 |
