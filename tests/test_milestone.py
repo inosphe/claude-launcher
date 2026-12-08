@@ -38,6 +38,12 @@ class FakeBoard:
         #: (the real board stamps every comment; most tests need no time).
         self.clock = None
         self.times = {}
+        #: The repository this board lives in (``CliBoard.repo_dir``): the
+        #: milestone's code repository since claunch-2qae0.
+        self.repo = ""
+
+    def repo_dir(self):
+        return self.repo
 
     def add(self, iid, *, type="task", parent=None, status="open", labels=(),
             assignee=None, ref=None, blocked_by=(), priority=2, description=""):
@@ -142,7 +148,9 @@ READS = ("list", "show", "ready")
 
 def milestone_board(scopes=("s1", "s2", "s3"), planner=PLANNER, board=None):
     b = board if board is not None else FakeBoard()
-    body = (f"## 목표\nM1\n\n{workspec_import.PLANNER_HEADING}\n"
+    # The repository is the board's (claunch-2qae0); the epic does not record it.
+    b.repo = str(planner.get("repo") or "")
+    body =(f"## 목표\nM1\n\n{workspec_import.PLANNER_HEADING}\n"
             + workspec_import.planner_block(planner))
     b.add("E", type="epic", ref=milestone.epic_ref(NAME), description=body)
     for i, s in enumerate(scopes):

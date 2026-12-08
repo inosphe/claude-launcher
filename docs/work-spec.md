@@ -253,13 +253,12 @@ planner:
   workspace: shelter-zero           # 계획 도구 쪽 워크스페이스
   project: shelter
   milestone: M1
-  repo: /work/shelter               # 코드 저장소
   base_branch: master               # 기준 브랜치
   integration_branch: milestone/shelter-M1   # 통합 브랜치
 ```
 
 스케줄러가 쓰는 선택 키 하나가 있다: `candidate_test` — 병합 후보에서 돌릴 시험 명령
-(`docs/milestone.md` 3절). 위 아홉 칸과 달리 검사하지 않는다. 비우는 것이 기본이다: 비면 저장소
+(`docs/milestone.md` 3절). 위 여덟 칸과 달리 검사하지 않는다. 비우는 것이 기본이다: 비면 저장소
 `.claunch/pool.yaml` 의 플랫폼별 `test` 블록을 쓰고(`docs/test-worker-pool.md` 11.3a), 값이 있으면
 에픽 본문에 기록된 그 값이 우선한다. Fleet 실행 폼은 이 값을 표시만 하고, 다른 명령이 필요하면
 `claunch milestone planner --spec <이름> --set candidate_test='<명령>'` 으로 보드의 에픽을
@@ -282,7 +281,11 @@ planner:
 에픽이 닫혔거나 열린 범위가 없거나, 같은 에픽의 제안이 대기 중이거나 스케줄러가 이미 돌고
 있으면 제안을 내지 않고 그 이유를 돌려준다.
 
-claunch 는 이 절을 **해석하지 않는다.** 위 아홉 칸이 있는지(`format` 은 정수, 나머지는 빈칸
+코드 저장소는 명세에 적지 않는다(claunch-2qae0): 명세의 `workspace:` 로 등록된 디렉터리, 곧 마일스톤
+보드가 있는 저장소가 코드 저장소다. 예전 명세의 `repo` 는 오류 없이 받고, 읽지 않으며, 에픽에 기록하지
+않고, 재import 의 planner 비교에서도 뺀다(`workspec.PLANNER_IGNORED`).
+
+claunch 는 이 절을 **해석하지 않는다.** 위 여덟 칸이 있는지(`format` 은 정수, 나머지는 빈칸
 아닌 문자열)만 검사하고, 다른 키는 그대로 실어 나른다. **인증 정보는 받지 않는다**: 키 이름의
 마디(`_ - .`·대소문자 경계로 자른 것)가 `token`·`secret`·`secrets`·`password`·`passwd`·`pwd`·
 `credential`·`credentials`·`auth`·`authorization`·`cookie`·`cookies`·`bearer`·`apikey` 이거나

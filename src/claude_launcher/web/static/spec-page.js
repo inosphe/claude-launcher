@@ -305,9 +305,11 @@ globalThis.SpecPage = (() => {
     box.appendChild(table(["항목", "값"], rows));
     const checks = Array.isArray(fp.preflight) ? fp.preflight : [];
     if (checks.length) {
-      box.appendChild(node("h3", null, `사전 점검 — 실패 ${checks.filter(c => !c.ok).length}건 / ${checks.length}건`));
+      const warned = c => !c.ok && c.severity === "warning";
+      box.appendChild(node("h3", null, `사전 점검 — 실패 ${checks.filter(c => !c.ok && !warned(c)).length}건`
+        + (checks.some(warned) ? `, 경고 ${checks.filter(warned).length}건` : "") + ` / ${checks.length}건`));
       box.appendChild(table(["점검", "결과", "내용"],
-        checks.map(c => [String(c.label || c.id || "?"), c.ok ? "통과" : "실패", String(c.detail || "")])));
+        checks.map(c => [String(c.label || c.id || "?"), c.ok ? "통과" : warned(c) ? "경고" : "실패", String(c.detail || "")])));
     }
     const rid = fp.proposal && fp.proposal.id;
     if (rid && (fp.status === "filed" || fp.status === "skipped")) {

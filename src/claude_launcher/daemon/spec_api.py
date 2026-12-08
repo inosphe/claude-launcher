@@ -123,7 +123,7 @@ def _epic_planner(board_dir: str, name: str, open_board: Callable) -> dict:
             rec = workspec_import.recorded_planner(
                 board.show(out["epic"]).get("description") or "")
             if isinstance(rec, dict):
-                out["board"] = rec
+                out["board"] = workspec.planner_record(rec)
             else:
                 out["board_error"] = f"{out['epic']}: the epic records no readable planner block"
     except Exception as exc:  # the comparison is a hint; the import checks again
