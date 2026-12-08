@@ -216,3 +216,18 @@ def test_verify_location_reads_the_key_the_step_names(tmp_path, monkeypatch):
     # the default key is still workspace_move: its nulls do not match the saved location
     assert cli_workspace._cmd_verify_location(argparse.Namespace()) == 1
     assert cli_workspace._cmd_verify_location(argparse.Namespace(data="workspace_move")) == 1
+
+
+def test_verify_location_names_the_key_it_read_in_a_format_error(tmp_path, monkeypatch, capsys):
+    """claunch-jj0ts.1: the format error names the --data key, not always
+    workspace_move; the exit code stays 2."""
+    monkeypatch.setenv("CLAUNCH_SESSION", "s1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(paths, "session_dir", lambda session: tmp_path / session)
+    (tmp_path / "s1").mkdir()
+    monkeypatch.setenv("CFLOW_DATA_WORKSPACE_RESTORE", "[]")
+    assert cli_workspace._cmd_verify_location(argparse.Namespace(data="workspace_restore")) == 2
+    assert "run data workspace_restore is not an object" in capsys.readouterr().err
+    monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", "[]")
+    assert cli_workspace._cmd_verify_location(argparse.Namespace()) == 2
+    assert "run data workspace_move is not an object" in capsys.readouterr().err

@@ -230,10 +230,11 @@ def _cmd_verify_location(args: argparse.Namespace) -> int:
         # an error. The key is workspace_move unless the step names another:
         # improv-worker-v2 checks each restore attempt in workspace_restore so a
         # failed attempt never reaches workspace_move (claunch-jj0ts).
-        raw = os.environ.get(_data_env_name(getattr(args, "data", None) or "workspace_move"), "")
+        key = getattr(args, "data", None) or "workspace_move"
+        raw = os.environ.get(_data_env_name(key), "")
         reported = json.loads(raw) if raw.strip() else {}
         if not isinstance(reported, dict):
-            raise work_location.WorkLocationError("run data workspace_move is not an object")
+            raise work_location.WorkLocationError(f"run data {key} is not an object")
         # The report's returns declare every field optional ("str?"), so a
         # report that leaves a field out binds without it: a missing key is
         # null here, the same as `claunch workspace location` prints
