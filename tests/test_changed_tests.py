@@ -478,6 +478,10 @@ def test_the_receipt_tree_is_the_tree_the_merge_writes(repo):
     whole-tree comparison rather than a spot check of the mode column,
     because an axis is only the same axis if every entry agrees.
     """
+    # The checkout this case models has ``core.fileMode=false``; ``git init``
+    # picks ``true`` on POSIX, where the disk's missing bit is a real mode
+    # change and the worktree is not clean (claunch-a4r8m).
+    _git(repo, "config", "core.fileMode", "false")
     exec_path = "tools/install_freethreaded.sh"
     _write(repo, exec_path, "#!/bin/sh\necho hi\n")
     _git(repo, "add", "-A")
