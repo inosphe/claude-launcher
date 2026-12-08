@@ -1017,10 +1017,21 @@ class Store:
         """The green run of each repository's queue on the target's current tip,
         in queue order: greens on that base from the front, stepping over rows
         whose verdict is already in (:data:`SKIPPED_STATES` -- red and
-        conflict; claunch-memfz) and stopping at the first row that is neither
-        green nor skippable -- a ``queued``/``stale``/``invalid``/``measuring``
+        conflict; claunch-memfz) while no row has been listed yet, and stopping
+        at the first row that is neither green nor skippable -- a
+        ``queued``/``stale``/``invalid``/``measuring``
         row has no verdict yet, and a green behind it was never measured on the
         prefix that row will contribute.
+
+        **A skip may start the list and may not continue one** (the reviewer's
+        second blocker on this change). Once a green has been listed, a row
+        stepped over after it would leave that green as the leader's first
+        merge and put the next green on top of it -- ``base + A + C``, which is
+        neither C's ``tree`` nor a value the train measured. So the walk stops
+        at the first skippable row that follows a listed one: the queue ``A
+        green, B red, C green`` answers ``[A]``, and C waits for the next round
+        on the moved base. The r19 shape is unchanged -- there the skipped rows
+        start the queue, so ``[C]`` is still offered.
 
         **At most one green is offered once a row has been stepped over.** A
         row's ``tree`` is the tree of the train prefix it was measured as, and
@@ -1089,6 +1100,15 @@ class Store:
             prefix: List[Tuple[Dict[str, Any], List[Dict[str, str]]]] = []
             for c in cands:
                 if c["state"] in SKIPPED_STATES:
+                    if prefix:
+                        # A skip may only start the list, never continue one
+                        # (the reviewer's second blocker): a green already
+                        # listed is what the leader merged first, so a row
+                        # stepped over *after* it would put the next green on
+                        # top of that merge -- ``base + A + C``, which is not
+                        # C's tree (its failed compare 4). Stopping here keeps
+                        # the batch A alone and leaves C in the queue.
+                        break
                     # Its verdict is in, so the tree behind it was built
                     # without it (a train never takes these states) -- the walk
                     # goes on. Only the rows *after* it carry it as skipped.

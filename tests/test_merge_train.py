@@ -403,6 +403,47 @@ def test_ready_offers_one_green_past_a_skipped_row_because_two_do_not_compose(st
     assert git(repo, "merge-tree", "--write-tree", first, d).split()[0] != tree_d
 
 
+def test_ready_stops_at_a_skip_that_would_follow_a_listed_green(store, repo):
+    """The reviewer's second blocker on claunch-memfz: a skip may start the
+    list and may not continue one. In ``A green, B red, C green`` both greens
+    were measured alone on ``base``, so listing C after A would have the leader
+    merge A first and then C on top of it -- ``base + A + C``, which is not C's
+    ``tree`` and fails compare 4 (measured with git below). The walk stops at
+    B, so the batch is A alone and C waits for the moved base."""
+    _r19_queue(store)
+    _green(store, "A", TIP_A)
+    _red(store, "B", TIP_B)
+    _green(store, "C", TIP_C)
+    assert states(store) == {"A": "green", "B": "red", "C": "green"}
+    ready = store.ready(current_base=lambda co, t: BASE, alone=_alone)
+    assert [r["issue"] for r in ready] == ["A"]
+    assert ready[0]["skipped_prefix"] == []
+    # the r19 shape is untouched: skips that start the queue still reach C
+    store2 = merge_train.Store(store.database.parent / "r19.sqlite3")
+    store2.reconcile(REPO, "/co", "master", BASE,
+                     rows(("A", TIP_A, "requested"), ("B", TIP_B, "requested"),
+                          ("C", TIP_C, "requested")))
+    _red(store2, "A", TIP_A)
+    _red(store2, "B", TIP_B)
+    train_c = store2.begin(REPO, BASE, [_member(store2, "C")])
+    store2.finish(train_c["id"], 0, line(1, f"refs/claunch/train/{BASE}/1", "tree-C", 0))
+    assert [r["issue"] for r in store2.ready(current_base=lambda co, t: BASE,
+                                             alone=_alone)] == ["C"]
+    # the composition the refused shape would need, refused by git
+    base = git(repo, "rev-parse", "master")
+    for name in ("a", "c"):
+        git(repo, "checkout", "-q", "-b", name, "master")
+        (repo / f"{name}.txt").write_text(name)
+        git(repo, "add", f"{name}.txt")
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", name)
+    a, c = git(repo, "rev-parse", "a"), git(repo, "rev-parse", "c")
+    tree_a = git(repo, "merge-tree", "--write-tree", base, a).split()[0]
+    tree_c = git(repo, "merge-tree", "--write-tree", base, c).split()[0]
+    first = git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree",
+                tree_a, "-p", base, "-p", a, "-m", "train 1")
+    assert git(repo, "merge-tree", "--write-tree", first, c).split()[0] != tree_c
+
+
 def test_ready_continues_a_contiguous_run_of_greens_after_the_first(store):
     """Nothing skipped: a green run from the front is offered whole (the old
     behaviour is unchanged), and each row's ``skipped_prefix`` is empty."""
