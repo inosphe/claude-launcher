@@ -419,16 +419,44 @@ def suppress_repeat(code: int, output: str, last: Optional[Dict[str, Any]]) -> T
 
 
 def _run_json(argv: List[str], cwd: Optional[str] = None) -> Tuple[Any, str]:
+    """A child's JSON answer, or ``(None, why not)``.
+
+    The encoding is named (claunch-07ob8): without it ``text=True`` decodes with
+    the platform's preferred encoding -- cp949 on this machine -- so a child
+    answering UTF-8 (``claunch beads list --all --json`` does) kills the reader
+    thread. ``p.stdout`` is then ``None``, and ``json.loads(None)`` raised
+    TypeError, which ``except ValueError`` did not catch: the gate died with a
+    traceback and exit 1, the same value as WAITING, so the settle probe read a
+    crash as "still waiting" and burned its whole cap.
+
+    ``errors`` stays strict on purpose. ``errors="replace"`` would turn the bad
+    bytes into U+FFFD and let a *parsed but wrong* object through -- a verdict
+    built on corrupted ids is worse than no verdict (claunch-gds6-...-ja5ih:
+    "a verdict that disappears is safer than one that is red for the wrong
+    reason"). Undecodable output is a read that failed, and the gate has a word
+    for that: CANNOT_TELL."""
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=60, cwd=cwd)
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=60, cwd=cwd,
+                           encoding="utf-8")
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, str(exc)
+    if p.stdout is None:
+        # The reader thread died decoding the child's output; its exception is
+        # gone with it, so the reason has to be assembled here. The child's own
+        # stderr and its exit code are the only traces left.
+        why = p.stderr.strip().splitlines()[-1:][0] if p.stderr and p.stderr.strip() else ""
+        head = "stdout을 utf-8로 디코드하지 못했다"
+        if p.returncode != 0:
+            head += f" (exit {p.returncode})"
+        return None, f"{head}: {why}" if why else head
     if p.returncode != 0:
         return None, (p.stderr or p.stdout).strip()[:300] or f"exit {p.returncode}"
     try:
         return json.loads(p.stdout), ""
     except ValueError as exc:
         return None, f"not JSON: {exc}"
+    except TypeError as exc:  # defence in depth: stdout is not None here
+        return None, f"no text to parse: {exc}"
 
 
 def _get(client, path: str) -> Any:
@@ -605,6 +633,52 @@ def _save_last(path: Optional[Path], code: int, output: str) -> None:
         pass
 
 
+def _emit(text: str, code: int, run: str = "") -> None:
+    """Write the verdict so a console that cannot encode it does not turn the
+    verdict into exit 1 (claunch-07ob8).
+
+    Measured on this machine: the verdict carries an em dash (:111
+    ``Item.render``) and the console is cp949, so ``print`` raised
+    UnicodeEncodeError and the process exited 1 -- the value of WAITING, which
+    the settle probe reads as "still waiting". A crash on the way *out* of the
+    gate costs the same 1800 s cap as a crash on the way in.
+
+    The exit code is the gate's verdict and is never changed here. What changes
+    is only how that verdict is delivered: the console is switched to utf-8 for
+    this process if it can be, then stderr is tried, and if no stream can carry
+    the text an ASCII line says so -- losing the verdict is worse than losing
+    its prose. The full text goes to the record directory when there is one."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            print(text, file=stream)
+            return
+        except UnicodeEncodeError:
+            pass
+        try:
+            stream.reconfigure(encoding="utf-8")
+            print(text, file=stream)
+            return
+        except (AttributeError, ValueError, OSError, UnicodeEncodeError):
+            pass
+    where = ""
+    path = _record_path(run)
+    if path is not None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            saved = path.with_suffix(".output.txt")
+            saved.write_text(text, encoding="utf-8")
+            where = f"; full text at {saved}"
+        except OSError:
+            where = "; full text not preserved"
+    else:
+        where = "; full text not preserved"
+    line = f"verdict {code}: output encoding failed{where}"
+    try:
+        print(line, file=sys.stderr)
+    except (UnicodeEncodeError, ValueError):
+        pass
+
+
 def main(argv: Optional[List[str]] = None, *, client=None,
          run_json: Callable[..., Tuple[Any, str]] = _run_json) -> int:
     ap = argparse.ArgumentParser(prog="settle_ready", description=__doc__.split("\n", 1)[0])
@@ -623,14 +697,14 @@ def main(argv: Optional[List[str]] = None, *, client=None,
     code, items, notes = classify(facts)
     output = render(code, items, notes)
     if args.no_record:
-        print(output)
+        _emit(output, code, args.run)
         return code
     path = _record_path(args.run)
     final, shown = suppress_repeat(code, output, _load_last(path))
     _save_last(path, code, output)
     if path is None and final == ACT:
         shown = f"{shown}\n{NO_RECORD}"
-    print(shown)
+    _emit(shown, final, args.run)
     return final
 
 
