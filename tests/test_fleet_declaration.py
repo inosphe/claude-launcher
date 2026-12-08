@@ -248,11 +248,15 @@ def test_a_missing_epic_fails_the_epic_check_and_what_needs_its_planner(tmp_path
         assert rows[cid]["ok"] is False and "no value for planner." in rows[cid]["detail"]
 
 
-def _repo_with(tmp_path, pool=None, branch="m1"):
-    """The planner's repo as a git repo whose ``branch`` holds ``pool`` as .claunch/pool.yaml."""
+def _repo_with(tmp_path, pool=None, branch="m1", name="repo"):
+    """The planner's repo as a git repo whose ``branch`` holds ``pool`` as .claunch/pool.yaml.
+
+    ``name`` picks the folder, so a test that needs a second repository makes one
+    beside the first instead of deleting it (git's read-only objects make a delete fail on Windows).
+    """
     import subprocess
 
-    repo = tmp_path / "repo"
+    repo = tmp_path / name
     repo.mkdir(exist_ok=True)
     run = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *a],
                                     check=True, capture_output=True)
@@ -288,23 +292,19 @@ def test_without_an_epic_value_or_pool_yaml_the_failure_names_both_places(tmp_pa
 def test_a_pool_yaml_test_block_satisfies_the_check_on_any_platform(tmp_path):
     """The host that checks need not be the machine integrate runs on, so a
     command for any one platform (or a default) is enough."""
-    for step in ("- windows: Tests\\run.bat", "- default: make t", "- macos: ./t.sh"):
-        _repo_with(tmp_path, f"test:\n  steps:\n    {step}\n")
-        row = _candidate_row(tmp_path, candidate_test="")
+    for i, step in enumerate(("- windows: Tests\\run.bat", "- default: make t", "- macos: ./t.sh")):
+        repo = _repo_with(tmp_path, f"test:\n  steps:\n    {step}\n", name=f"repo{i}")
+        row = _candidate_row(tmp_path, repo=str(repo), candidate_test="")
         assert row["ok"] is True, (step, row["detail"])
         assert ".claunch/pool.yaml test: 1 step(s) @ m1" in row["detail"]
-        import shutil
-        shutil.rmtree(tmp_path / "repo")
 
 
 def test_a_pool_yaml_without_a_test_block_or_malformed_fails_with_the_reason(tmp_path):
-    _repo_with(tmp_path, "setup:\n  steps:\n    - default: x\n")
-    row = _candidate_row(tmp_path, candidate_test="")
+    repo = _repo_with(tmp_path, "setup:\n  steps:\n    - default: x\n")
+    row = _candidate_row(tmp_path, repo=str(repo), candidate_test="")
     assert row["ok"] is False and "test 블록이 없다" in row["detail"]
-    import shutil
-    shutil.rmtree(tmp_path / "repo")
-    _repo_with(tmp_path, "test:\n  steps:\n    - solaris: x\n")
-    row = _candidate_row(tmp_path, candidate_test="")
+    repo = _repo_with(tmp_path, "test:\n  steps:\n    - solaris: x\n", name="repo2")
+    row = _candidate_row(tmp_path, repo=str(repo), candidate_test="")
     assert row["ok"] is False and "test.steps[1]: unknown key(s) solaris" in row["detail"]
 
 
