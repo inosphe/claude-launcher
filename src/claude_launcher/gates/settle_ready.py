@@ -633,6 +633,52 @@ def _save_last(path: Optional[Path], code: int, output: str) -> None:
         pass
 
 
+def _emit(text: str, code: int, run: str = "") -> None:
+    """Write the verdict so a console that cannot encode it does not turn the
+    verdict into exit 1 (claunch-07ob8).
+
+    Measured on this machine: the verdict carries an em dash (:111
+    ``Item.render``) and the console is cp949, so ``print`` raised
+    UnicodeEncodeError and the process exited 1 -- the value of WAITING, which
+    the settle probe reads as "still waiting". A crash on the way *out* of the
+    gate costs the same 1800 s cap as a crash on the way in.
+
+    The exit code is the gate's verdict and is never changed here. What changes
+    is only how that verdict is delivered: the console is switched to utf-8 for
+    this process if it can be, then stderr is tried, and if no stream can carry
+    the text an ASCII line says so -- losing the verdict is worse than losing
+    its prose. The full text goes to the record directory when there is one."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            print(text, file=stream)
+            return
+        except UnicodeEncodeError:
+            pass
+        try:
+            stream.reconfigure(encoding="utf-8")
+            print(text, file=stream)
+            return
+        except (AttributeError, ValueError, OSError, UnicodeEncodeError):
+            pass
+    where = ""
+    path = _record_path(run)
+    if path is not None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            saved = path.with_suffix(".output.txt")
+            saved.write_text(text, encoding="utf-8")
+            where = f"; full text at {saved}"
+        except OSError:
+            where = "; full text not preserved"
+    else:
+        where = "; full text not preserved"
+    line = f"verdict {code}: output encoding failed{where}"
+    try:
+        print(line, file=sys.stderr)
+    except (UnicodeEncodeError, ValueError):
+        pass
+
+
 def main(argv: Optional[List[str]] = None, *, client=None,
          run_json: Callable[..., Tuple[Any, str]] = _run_json) -> int:
     ap = argparse.ArgumentParser(prog="settle_ready", description=__doc__.split("\n", 1)[0])
@@ -651,14 +697,14 @@ def main(argv: Optional[List[str]] = None, *, client=None,
     code, items, notes = classify(facts)
     output = render(code, items, notes)
     if args.no_record:
-        print(output)
+        _emit(output, code, args.run)
         return code
     path = _record_path(args.run)
     final, shown = suppress_repeat(code, output, _load_last(path))
     _save_last(path, code, output)
     if path is None and final == ACT:
         shown = f"{shown}\n{NO_RECORD}"
-    print(shown)
+    _emit(shown, final, args.run)
     return final
 
 

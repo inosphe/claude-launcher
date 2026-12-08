@@ -4,7 +4,9 @@ and the rule that a wake on an unchanged state does not wake again."""
 
 from __future__ import annotations
 
+import io
 import json
+import pathlib
 import sys
 
 import pytest
@@ -627,3 +629,74 @@ def test_the_failed_read_says_which_two_failures_it_was(tmp_path, monkeypatch, c
     assert undecodable != unparseable
     assert "not JSON" in unparseable
     assert "not JSON" not in undecodable
+
+
+# --- a console that cannot encode the verdict (claunch-07ob8) -------------------
+#
+# The other half of the same defect, on the way *out*. The verdict carries an em
+# dash (:111 Item.render) and this machine's console is cp949, so `print` raised
+# UnicodeEncodeError and the process exited 1 -- WAITING again, read as "still
+# waiting". Measured 2026-12-08: of main()'s three print sites, the no-session
+# line is cp949-safe and the two verdict lines are not.
+
+
+class _Cp949Stream(io.TextIOBase):
+    """A stream that behaves like this machine's console: it cannot encode the
+    verdict's em dash, and it keeps what it did receive."""
+
+    encoding = "cp949"
+
+    def __init__(self):
+        self.written = []
+        self.reconfigured = False
+
+    def write(self, text):
+        if not self.reconfigured:
+            text.encode("cp949")  # raises UnicodeEncodeError on the em dash
+        self.written.append(text)
+        return len(text)
+
+    def reconfigure(self, *, encoding=None, **kw):
+        self.reconfigured = True
+
+    def flush(self):
+        pass
+
+
+def test_the_verdict_reaches_a_console_that_cannot_encode_it(tmp_path, monkeypatch):
+    """A crash on the way out costs the same cap as a crash on the way in."""
+    stream = _Cp949Stream()
+    monkeypatch.setattr(sr.sys, "stdout", stream)
+    monkeypatch.setattr(sr.sys, "stderr", _Cp949Stream())
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path))
+    sr._emit("act: 이 세션이 할 일이 있다\n- a: 이 세션 — 이 세션에 배정된 open 일감", sr.ACT, "r1")
+    joined = "".join(stream.written)
+    assert "—" in joined, "판정문이 콘솔에 도달하지 않았다"
+
+
+def test_the_verdict_keeps_its_exit_code_when_the_console_cannot_take_it(tmp_path, monkeypatch):
+    """What the probe reads is the exit code. It must be the verdict, never 1."""
+    stream = _Cp949Stream()
+    monkeypatch.setattr(sr.sys, "stdout", stream)
+    monkeypatch.setattr(sr.sys, "stderr", _Cp949Stream())
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path))
+    from claude_launcher import daemon_client
+
+    monkeypatch.setattr(daemon_client, "connect", lambda *a, **k: None)
+    monkeypatch.setattr(sr, "gather",
+                        lambda *a, **k: facts(issues=[issue("a", assignee=ME)],
+                                              comments={"a": []}))
+    argv = ["--session", ME, "--run", "r1", "--cwd", str(tmp_path)]
+    code = sr.main(argv)
+    assert code == sr.ACT
+    assert code != sr.WAITING, "출력 인코딩 실패가 WAITING(1)으로 새면 프로브가 상한까지 기다린다"
+
+
+def test_the_no_session_line_is_not_wrapped():
+    """The three print sites are not interchangeable: the no-session line is
+    cp949-safe and stays a plain print, so a failure points at the right site."""
+    source = pathlib.Path(sr.__file__).read_text(encoding="utf-8")
+    main_body = source.split("def main(", 1)[1]
+    assert 'print("cannot tell: no session' in main_body
+    assert "print(output)" not in main_body
+    assert "print(shown)" not in main_body
