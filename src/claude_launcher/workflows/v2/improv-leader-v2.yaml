@@ -269,8 +269,10 @@ fragments:
        `uv run --no-sync python -m claude_launcher.merge_train_cli ready --repo <대상 저장소> --json`
        이고, `claunch merge-train ready --repo <대상 저장소> --json`도 같은 값을 낸다.
        이 명령은 지금 대상 tip 위에서 green인 접두만 대기열 순서로 낸다. 각 행은
-       {issue, tip, train_ref, tree, base}다 — `train_ref`가 그 접두의 머지 결과이고
-       `tree`가 측정된 트리다.
+       {issue, tip, train_ref, tree, base} 넷뿐이다 — `train_ref`가 그 접두의 머지
+       결과이고, `tree`가 그 base 위에서 측정된 트리이고, `base`가 그 접두를 쌓은
+       base다. 접두를 쌓은 base를 가리키는 다른 필드는 없으며, 대조 2가 읽는 것도
+       이 `base` 하나다(claunch-5yike).
        · 이 리더의 landing 컬렉션에 없는 행은 머지 목록에서 뺀다. 트레인은 한
         저장소의 **모든** 리더 행을 모으므로, 다른 리더에 배정된 요청을 대신
         머지하지 않는다. 뺀 행은 deferred로 두고 note에 그 사유를 적는다.
@@ -426,15 +428,19 @@ fragments:
        <base 12자> -> <master 12자> @ master <master 12자>`로 적은 뒤 결과
        empty로 관제 대기로 돌아간다. 개별 merge_ready나 개별 미리보기로
        폴백하지 않는다.
-       ── 트레인의 `base`가 아니라 `merge_base`와 비교한다 (claunch-5yike) ──
-       트레인 행이 `merge_base`를 실으면 그것과 비교한다. 트레인은 접두의 앞쪽에
-       서 있는 green을 members에서 빼고 그 green의 `ref`를 머지 기준으로 올린다
-       (claunch-vbict) — 그래서 `base`(후보의 상태를 판정한 저장소 base)와
-       `merge_base`(tool이 실제로 그 위에 접두를 쌓은 커밋)가 다를 수 있다.
-       `merge_base`가 base와 다르면 그 값은 **아직 master에 없는 트레인 ref**다:
-       그 ref의 tree가 지금 master의 tree와 같을 때만 통과하고, 다르면 지금처럼
-       멈춘다(사유에 두 tree의 짧은 해시를 적는다). ref가 해석되지 않는 것도
-       멈춘다 — green이 얹혀 있다던 트리를 확인하지 못한 채 머지하지 않는다.
+       ── 비교 기준은 `base` 하나다 — `valid_base`를 읽지 않는다 (claunch-5yike) ──
+       접두 1행에서 `git rev-parse master`가 **그 행이 실은 트레인의 `base`**와
+       같은지 본다. 다르면 위 규칙대로 멈춘다. 그 한 값이 곧 이 트레인이 접두를
+       쌓은 base이고, 그 base 위에서 측정된 tree만 이 행의 `tree`와 같을 수 있다.
+       행에 다른 이름의 base 필드가 있어도 읽지 않는다 — 접두 tree는 언제나 지금
+       base 위에서 만들어져야 하고, 다른 값과 비교하면 측정되지 않은 tree를
+       근거로 머지하게 된다(2026-12-08 실측: 옛 base 위 접두 tree `6641d4741f`
+       대 리더 머지 tree `13cce27e73`).
+       **`valid_base`를 여기서 읽지 않는다.** advance 판정이 남긴 그 값은 「그
+       이동이 트레인이 읽는 코드 경로를 건드리지 않았다」는 뜻이고, 두 base의
+       tree가 같다는 뜻이 아니다. base가 뒤처진 green은 재측정 대상으로 큐에
+       서고(`next_members`), 재측정이 끝나야 그 행의 `base`가 지금 master가 된다.
+       그 전에 멈추는 것이 이 대조의 목적이다.
     3. `p > 1`인 후보 직전: `git -C <대상 저장소> rev-parse master^{tree}`가
        **`p-1`번째 행의 `tree`**(그 행의 `train_ref`,
        `refs/claunch/train/<base>/<p-1>`이 가리키는 트리)와 같은지 본다. 다르면
@@ -815,7 +821,9 @@ nodes:
       empty: {reason: str}
     done_when: |
       머지 대상 저장소의 절대경로, 배치에 넣은 후보(issue, branch, tip, 매체,
-      train_ref, tree, base — 트레인 행의 세 값이 머지 직전 대조의 근거다. PR이면
+      train_ref, tree, base — 트레인 행의 세 값이 머지 직전 대조의 근거다. `base`는
+      그 트레인이 접두를 쌓은 base이고 접두 1행의 대조 2가 master와 비교하는 값
+      그 자체다(claunch-5yike). PR이면
       번호·headRefOid·mergeable도), 뺀 후보의 사유가 보고에 있다. 후보가 여럿이면
       batch의 행 순서가 트레인의 접두 순서다 — integrate는 그 순서로 머지한다.
       batch의 첫 행은 트레인 접두의 **1행**이다 — 앞쪽 행을 빼야 했으면 batch는

@@ -990,16 +990,34 @@ def test_a_longer_prefix_compares_each_candidate_with_the_previous_rows_tree():
     assert "접두가 2 이상인" in text and "한 번에 하나씩만 머지된다" in text
 
 
-def test_the_first_rows_base_check_reads_the_trains_merge_base():
-    # claunch-5yike: a train measures its waiting candidates on top of a green
-    # that is already valid on the target, so the commit it merged onto is that
-    # green's ref and not the repository base. Comparing master with the base
-    # deferred a row that was ready.
+def test_the_first_rows_base_check_reads_the_trains_base_and_never_valid_base():
+    # claunch-5yike: comparison 2 compares ``master`` with the train's ``base``
+    # and nothing else. ``valid_base`` is the advance check's record that the
+    # move reached no code path the train read -- it does not mean the two bases
+    # have equal trees, so reading it here would pass a row whose tree was built
+    # on a base master is not (measured 2026-12-08: old-base prefix
+    # 6641d4741f against the leader's merge 13cce27e73). A green the advance
+    # check carried is re-measured by next_members before it lands.
     by_label = {n.label: n for n in _chart().nodes.values() if n.label}
     text = _flat(by_label["integrate"].get("prompt"))
-    assert "`merge_base`" in text and "merge_base`와 비교한다" in text
-    assert "아직 master에 없는 트레인 ref" in text
-    assert "ref가 해석되지 않는 것도" in text
+    assert "비교 기준은 `base` 하나다" in text
+    assert "`valid_base`를 여기서 읽지 않는다" in text
+    assert "`merge_base`와 비교한다" not in text
+    assert "아직 master에 없는 트레인 ref" not in text
+
+
+def test_the_train_row_contract_names_the_base_comparison_two_reads():
+    # the contract in two places: preflight-train-list says which fields a row
+    # carries, and integrate's done_when says which of them the merge-time
+    # comparison reads. Leaving the field out of either let the check fall back
+    # to comparing something else without saying so (reviewer of claunch-5yike).
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    listing = _flat(by_label["integrate-preflight"].get("prompt"))
+    assert "{issue, tip, train_ref, tree, base} 넷뿐이다" in listing
+    assert "대조 2가 읽는 것도" in listing and "이 `base` 하나다" in listing
+    done = _flat(by_label["integrate-preflight"].get("done_when"))
+    assert "그 트레인이 접두를 쌓은 base이고" in done
+    assert "대조 2가 master와 비교하는 값" in done
 
 
 def test_a_batch_whose_first_row_is_not_prefix_row_one_merges_nothing():
