@@ -62,7 +62,7 @@ def _list_reads():
             if not (_CALL.search(line) or _ASSIGN.search(line)):
                 continue
             for match in _LIST_LITERAL.finditer(line):
-                found.append((str(path.relative_to(SRC)), match.group(1), number))
+                found.append((path.relative_to(SRC).as_posix(), match.group(1), number))
     return found
 
 
