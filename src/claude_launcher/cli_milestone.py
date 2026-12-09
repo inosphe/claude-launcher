@@ -789,10 +789,10 @@ def register(sub) -> None:
     s.add_argument("--no-fetch", action="store_true")
     s = verb("gds6", _cmd_gds6,
              "the scope workflow's planner calls over HTTP (planner contract v2): "
-             "scan, design, wait, status, packet; exit 0 ok, 1 refused, 2 unreachable, "
+             "scan, design, wait, status, packet, retry; exit 0 ok, 1 refused, 2 unreachable, "
              "3 decision wait, 4 outside the milestone, 5 wait timed out, 6 open old run, "
-             "64 usage. Nothing here answers a decision")
-    s.add_argument("op", choices=("scan", "design", "wait", "status", "packet"))
+             "7 retry needed (the last run turn failed), 64 usage. Nothing here answers a decision")
+    s.add_argument("op", choices=("scan", "design", "wait", "status", "packet", "retry"))
     s.add_argument("--frame", default="", help="design: the scope's frame id")
     s.add_argument("--branch", default="", help="scan, design: the work branch")
     s.add_argument("--root", default="",
@@ -804,7 +804,7 @@ def register(sub) -> None:
                    help="scan, design (contract v3): the full SHA pushed at --branch "
                         "(the branch's exact tip); with --remote, never with --root")
     s.add_argument("--stage", default="wiring", choices=("wiring", "design"))
-    s.add_argument("--run", default="", help="wait, status, packet: the design run id")
+    s.add_argument("--run", default="", help="wait, status, packet, retry: the design run id")
     s.add_argument("--timeout", type=float, default=1800,
                    help="wait: seconds before exit 5")
     s.add_argument("--poll", type=float, default=5.0, help="wait: seconds between reads")

@@ -8,11 +8,13 @@ epic's recorded planner block (``server``, ``workspace``, ``milestone``), so
 nothing has to be installed on the worker's PATH and the spec carries no
 machine-specific path.
 
-The five operations and their exit codes are gds6-worker's (the reference
-client, ``issue-gen/bin/gds6-worker.mjs``), so the workflow's rules for each
-code carry over unchanged: 0 ok, 1 refused, 2 unreachable, 3 decision wait,
-4 frame outside the milestone, 5 wait timed out, 6 an open old run on another
-base, 64 usage. The printed lines are gds6-worker's too -- the workflow reads
+The six operations and their exit codes are gds6-worker's (the reference
+client, ``issue-gen/bin/gds6-worker.mjs`` @ 5306d94a), so the workflow's rules
+for each code carry over unchanged: 0 ok, 1 refused, 2 unreachable, 3 decision
+wait, 4 frame outside the milestone, 5 wait timed out, 6 an open old run on
+another base, 7 retry needed (the design's last run turn failed; ``retry
+--run`` sets it up again), 64 usage. ``retry`` is the one write besides design
+and scan: it sends ``POST .../retry`` only when the run's phase is ``failed``. The printed lines are gds6-worker's too -- the workflow reads
 the 「설계 기준 — …」 line.
 
 One behaviour differs from gds6-worker on purpose: a design ``409`` without
@@ -56,6 +58,7 @@ CONTRACT = (
     ("GET", re.compile(r"^/api/delivery$")),
     ("GET", re.compile(r"^/api/delivery/[^/?#]+$")),
     ("GET", re.compile(r"^/api/delivery/[^/?#]+/packet$")),
+    ("POST", re.compile(r"^/api/delivery/[^/?#]+/retry$")),
 )
 
 
@@ -221,6 +224,17 @@ def design(conn: dict, frame: str, branch: str, root, out: Out, *, stage: str = 
             scan(conn, tree, branch, out, opener=opener, timeout=timeout)
             scanned = True
     run = r.get("run") if isinstance(r.get("run"), dict) else {}
+    # 이어 붙은 실행의 마지막 회차가 failed면 wait 는 옛 실패만 돌려준다 — 성공처럼 찍지 않고
+    # 재시도 명령을 첫 줄에 준다(gds6-worker design, gds6-0qw1.36.1).
+    if r.get("reused") and run.get("phase") == "failed":
+        error = f": {(run.get('job') or {}).get('error')}" if (run.get("job") or {}).get("error") else ""
+        out(f"claunch milestone gds6 retry --run {run.get('run_id')}")
+        out(f"재시도 필요 — 같은 기준의 열린 실행 {run.get('run_id')} 의 마지막 회차가 실패했다{error}")
+        out("이어 쓰기만 했고 새 회차는 세우지 않았다 — 위 명령 한 줄이 회차를 다시 세운다"
+            "(이번 입력·커밋으로). 그 뒤 wait.")
+        out(planner_http.base_line(r.get("base")))
+        out("설계 진행 화면: " + planner_http.delivery_screen(conn["server"], conn["workspace"], frame))
+        return EXIT["retry_needed"]
     out(f"{'이어 씀 — 같은 기준의 열린 실행' if r.get('reused') else '설계 시작 — 실행'} "
         f"{run.get('run_id')} · 실측 {run.get('scan_id')} · 브랜치 {run.get('branch')}")
     out(planner_http.base_line(r.get("base")))
@@ -265,6 +279,24 @@ def wait(conn: dict, run_id: str, out: Out, *, wait_timeout: float = WAIT_TIMEOU
         sleep(poll)
 
 
+def retry(conn: dict, run_id: str, out: Out, *, opener=planner_http._open,
+          timeout: float = CALL_TIMEOUT) -> int:
+    """Set up a failed run's last turn again (gds6-worker ``retry``). Only a
+    run whose phase is ``failed`` is retried; any other phase is refused
+    before the POST is sent."""
+    v = _call(conn, "GET", _run_path(run_id), opener=opener, timeout=timeout)
+    run = v.get("run") if isinstance(v.get("run"), dict) else {}
+    if run.get("phase") != "failed":
+        raise planner_http.Refused(
+            f"다시 세우지 않는다 — 실행 {run.get('run_id')} 는 {run.get('phase')} "
+            f"({run.get('status')}) 이고 마지막 회차가 실패가 아니다. 진행 중이면 wait, "
+            "끝났으면 packet.")
+    _call(conn, "POST", _run_path(run_id) + "/retry", opener=opener, timeout=timeout)
+    out(f"재시도 — 실행 {run.get('run_id')} 의 회차를 다시 세웠다")
+    out(f"기다림: claunch milestone gds6 wait --run {run.get('run_id')}")
+    return EXIT["ok"]
+
+
 def packet(conn: dict, run_id: str, out: Out, *, opener=planner_http._open,
            timeout: float = CALL_TIMEOUT) -> int:
     r = _call(conn, "GET", _run_path(run_id) + "/packet", opener=opener, timeout=timeout)
@@ -279,7 +311,8 @@ def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
     try:
         conn = connection(planner)
         need = {"scan": ("branch",), "design": ("frame", "branch"),
-                "wait": ("run",), "status": ("run",), "packet": ("run",)}[op]
+                "wait": ("run",), "status": ("run",), "packet": ("run",),
+                "retry": ("run",)}[op]
         missing = [k for k in need if not opts.get(k)]
         if missing:
             raise Usage(f"{op} needs " + ", ".join(f"--{k}" for k in missing))
@@ -295,6 +328,8 @@ def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
             return status(conn, opts["run"], out, opener=opener)
         if op == "packet":
             return packet(conn, opts["run"], out, opener=opener)
+        if op == "retry":
+            return retry(conn, opts["run"], out, opener=opener)
         # 0 is a value here (wait once), so only a missing option takes the default.
         timeout = opts.get("timeout")
         poll = opts.get("poll")

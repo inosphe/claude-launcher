@@ -461,3 +461,92 @@ def test_the_fleet_panel_reads_also_carry_the_token(monkeypatch):
     seen = _Seen()
     planner_http.get("http://gds6.invalid", "ws", "/api/delivery", opener=seen)
     assert seen.reqs[0].get_header("Authorization") == "Bearer tok-2"
+
+
+# --------------------------------------------------------------- retry (claunch-mameo)
+
+
+def test_design_that_reuses_a_failed_run_is_exit_7_with_the_retry_line_first(fake):
+    _milestone(fake, FRAME)
+    failed = _run(phase="failed", job={"error": "LLM quota"})
+    fake.on("POST", "/api/delivery",
+            (200, {"ok": True, "run": failed, "reused": True, "base": BASE}))
+    code, out, err = _go("design", _planner(fake.url), frame=FRAME, branch="b", root="/r")
+    assert code == 7 and err == []
+    assert out[0] == "claunch milestone gds6 retry --run run.a"
+    assert out[1] == "재시도 필요 — 같은 기준의 열린 실행 run.a 의 마지막 회차가 실패했다: LLM quota"
+    assert "설계 시작" not in "\n".join(out) and "이어 씀" not in "\n".join(out)
+    assert [p for p in fake.paths() if p[0] == "POST"] == [("POST", "/api/delivery")]
+
+
+def test_design_that_reuses_a_running_run_is_still_exit_0(fake):
+    _milestone(fake, FRAME)
+    fake.on("POST", "/api/delivery",
+            (200, {"ok": True, "run": _run(), "reused": True, "base": BASE}))
+    code, out, _ = _go("design", _planner(fake.url), frame=FRAME, branch="b", root="/r")
+    assert code == 0 and out[0].startswith("이어 씀 — 같은 기준의 열린 실행 run.a")
+
+
+def test_retry_posts_to_the_retry_path_for_a_failed_run(fake):
+    fake.on("GET", "/api/delivery/run.a", (200, {"ok": True, "run": _run(phase="failed"), "base": BASE}))
+    fake.on("POST", "/api/delivery/run.a/retry", (200, {"ok": True}))
+    code, out, err = _go("retry", _planner(fake.url), run="run.a")
+    assert (code, err) == (0, [])
+    assert out == ["재시도 — 실행 run.a 의 회차를 다시 세웠다",
+                   "기다림: claunch milestone gds6 wait --run run.a"]
+    assert [p for p in fake.paths() if p[0] == "POST"] == [("POST", "/api/delivery/run.a/retry")]
+
+
+@pytest.mark.parametrize("phase", ["designing", "reviewing", "done"])
+def test_retry_of_a_run_that_is_not_failed_is_refused_and_posts_nothing(fake, phase):
+    fake.on("GET", "/api/delivery/run.a", (200, {"ok": True, "run": _run(phase=phase), "base": BASE}))
+    code, out, err = _go("retry", _planner(fake.url), run="run.a")
+    assert code == 1 and out == [] and "다시 세우지 않는다" in err[0]
+    assert [p for p in fake.paths() if p[0] == "POST"] == []
+
+
+def test_retry_is_the_only_new_contract_path_and_only_post_is_allowed():
+    assert milestone_gds6.call  # the contract entry point
+    with pytest.raises(ValueError):
+        milestone_gds6.call("http://127.0.0.1:1", "w", "POST", "/api/delivery/run.a/retry/now")
+    with pytest.raises(ValueError):
+        milestone_gds6.call("http://127.0.0.1:1", "w", "DELETE", "/api/delivery/run.a/retry")
+    with pytest.raises(ValueError):
+        milestone_gds6.call("http://127.0.0.1:1", "w", "GET", "/api/delivery/run.a/retry")
+
+
+class _Res:
+    def __init__(self, url, status=200, body=b"<html>login</html>"):
+        self._url, self.status, self._body = url, status, body
+
+    def geturl(self):
+        return self._url
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_a_redirect_to_a_login_page_is_refused_with_the_login_guidance():
+    req_url = "http://gds6.invalid/w/ws/api/delivery/run.a"
+    req = planner_http.urllib.request.Request(req_url, method="GET")
+    with pytest.raises(planner_http.Refused) as exc:
+        planner_http._request(req, 1, lambda r, t: _Res("http://gds6.invalid/login"))
+    assert "로그인으로 돌려보냈다" in str(exc.value) and "bearer_passthrough" in str(exc.value)
+
+
+def test_a_bare_3xx_error_is_the_login_guidance_too():
+    import urllib.error
+    req = planner_http.urllib.request.Request("http://gds6.invalid/w/ws/api/delivery", method="GET")
+
+    def opener(r, t):
+        raise urllib.error.HTTPError(r.full_url, 302, "Found", {}, None)
+
+    with pytest.raises(planner_http.Refused) as exc:
+        planner_http._request(req, 1, opener)
+    assert exc.value.status == 302 and "로그인으로 돌려보냈다" in str(exc.value)
