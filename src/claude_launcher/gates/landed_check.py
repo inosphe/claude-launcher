@@ -175,10 +175,24 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     # git writes UTF-8 (Korean subjects on this board); the locale codec would
     # kill the reader thread and leave partial output behind an exit code of 0
     # (claunch-gds6-subprocess-decode-cp949-ja5ih).
-    return subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True,
-        encoding="utf-8", errors="replace",
-    )
+    # Strict UTF-8, no ``errors="replace"`` (claunch-sw8kg): U+FFFD in a ref
+    # or a path parses and then names something git never said. Output that
+    # cannot be decoded comes back as a failed call (127, the code a missing
+    # git gives) with the reason in stderr, so every caller's
+    # ``returncode`` check reads it as "could not ask" -- never as an answer.
+    argv = ["git", "-C", str(repo), *args]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True,
+                              encoding="utf-8")
+    except UnicodeDecodeError as exc:  # POSIX decodes in communicate()
+        return subprocess.CompletedProcess(
+            argv, 127, "", f"git output is not utf-8: {exc}")
+    if proc.stdout is None or proc.stderr is None:  # Windows: reader died
+        tail = (proc.stderr or "").strip().splitlines()[-1:] or [""]
+        return subprocess.CompletedProcess(
+            argv, 127, "",
+            f"git output is not utf-8 (exit {proc.returncode}): {tail[0]}")
+    return proc
 
 
 def _own_branch(repo: Path) -> Optional[str]:
