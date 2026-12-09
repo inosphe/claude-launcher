@@ -315,6 +315,13 @@ HTTP 를 부르지 않는다.
    실측: claim 된 범위의 다른 actor unassign 은 거절되고, holder 가 status 만 open 으로 바꾸면 다른
    actor 의 unassign·close 가 통과한다. assignee 가 비어 있으면 MERGED 의 `- worker:` 는 마지막
    `MILESTONE ASSIGNED` 에서 읽는다. 재호출 복구(6a)도 이 검사 뒤에 있다.
+5d. 열린 하위 일감(claunch-po8mi): 5c 를 통과한 범위 아래에 워커가 `--parent <범위>` 로 만든
+   하위 일감 가운데 닫히지 않은 것이 있으면 시험·병합 전에 `held`(stage `subissues`, `subissues`
+   = id·상태·제목, `commands` = `claunch beads close <id> …`, 세지 않음)로 답한다. 목록은 integrate 가
+   범위 코멘트를 읽는 `show` 한 번의 dependents(parent-child)에서 읽으므로 보드 호출이 늘지 않는다.
+   워커는 끝낸 하위 일감을 닫고, 남긴 일은 하위 일감을 닫은 뒤 partial 로 보고해 스케줄러의 후속
+   범위로 넘긴다(사용자 결정 th-acf77d m-6b4287c1: 범위 추가는 스케줄러, 하위 일감은 워커). 재호출
+   복구(6a)도 이 검사 뒤에 있다.
 6a. 재호출 복구: 통합 HEAD 가 이 범위의 머지(두 번째 부모가 워커 결과 전체 SHA 이고 제목이
    `milestone <이름>: merge <범위> (`)이면 시험을 다시 돌리지 않고 남은 보드 쓰기(닫기, MERGED)만
    하고 `merged`·`recovered: true` 로 답한다. MERGED 의 `(was …)` 는 그 머지의 첫 부모이고, assignee 가

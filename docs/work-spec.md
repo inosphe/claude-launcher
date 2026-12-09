@@ -146,6 +146,7 @@ planner: {...}          # 계획 도구 연결 — 마일스톤 명세에만 (�
 | `role` | kind 의 기본 역할을 바꿀 때만 쓴다. exclusive 역할(leader)은 거절된다 |
 | `workflow` | kind 의 기본 워크플로를 바꿀 때만 쓴다 |
 | `subroles` | `subroles` 블록에 정의된 이름 |
+| `prompt_packs` | 오프닝에 더할 팩 id 목록(spawn 바디 `prompt_packs`). fleet 프리셋 노드의 같은 키가 여기로 온다(claunch-po8mi) |
 | `connect` | 부모·자식 외에 직접 대화할 에이전트 id |
 
 #### 리더 없는 트리 — `leader: none` 과 `parent: none`
