@@ -2530,7 +2530,7 @@ shutil.copy(os.path.join(root, "ignored.txt"), os.path.join(path, "ignored.txt")
 NEEDS_IGNORED = _py("import os, sys; sys.exit(not os.path.isfile('ignored.txt'))")
 
 
-def _hooked(repo):
+def _hooked(repo, cow=False):
     """The main checkout has a gitignored ``ignored.txt`` and a create hook
     that copies it into every checkout it makes."""
     main = Path(repo["main"])
@@ -2541,7 +2541,8 @@ def _hooked(repo):
     (main / ".claunch").mkdir(exist_ok=True)
     (main / ".claunch" / "worktree.yaml").write_text(
         "create:\n  command: [" + json.dumps(sys.executable) + ", "
-        + json.dumps(str(main / "hook.py")) + "]\n  timeout: 60\n", encoding="utf-8")
+        + json.dumps(str(main / "hook.py")) + "]\n  timeout: 60\n"
+        + ("  cow: true\n" if cow else ""), encoding="utf-8")
     return main
 
 
@@ -2586,3 +2587,61 @@ def test_the_integration_worktree_is_made_by_the_create_hook(tmp_path):
     out = milestone.ensure_worktree({**PLANNER, "repo": str(main)}, str(tmp_path / "wt"))
     assert out["created"] and (tmp_path / "wt" / "ignored.txt").is_file()
     assert git(tmp_path / "wt", "symbolic-ref", "--short", "HEAD") == "milestone/shelter-M1"
+
+
+def test_a_block_cloning_hook_gets_checkouts_beside_the_repository(repo, monkeypatch):
+    """A cow hook works only on the repository's volume: the candidate and
+    base checkouts go under the repository's worktrees directory, not the
+    session scratch (claunch-7rmck)."""
+    from claude_launcher import worktree as worktree_mod
+
+    monkeypatch.delenv(worktree_mod.WORKTREE_DIR_ENV, raising=False)
+    main = _hooked(repo, cow=True)
+    seen = []
+    real = worktree_mod._run_create_hook
+
+    def spy(root, hook, path, name, **kw):
+        seen.append(Path(path))
+        return real(root, hook, path, name, **kw)
+
+    monkeypatch.setattr(worktree_mod, "_run_create_hook", spy)
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    out = _integrate(b, repo, FAIL)
+    assert out["stage"] == "test-base"
+    where = worktree_mod.worktrees_dir(main)
+    assert [p.parent for p in seen] == [where, where]
+    assert seen[0].name.startswith("cand-s1-") and seen[1].name.startswith("base-")
+    assert not any(p.exists() for p in seen)
+    assert list(repo["scratch"].iterdir()) == []
+
+
+def test_a_cow_hook_moves_an_integration_worktree_on_another_volume(tmp_path, monkeypatch):
+    from claude_launcher import worktree as worktree_mod
+
+    monkeypatch.delenv(worktree_mod.WORKTREE_DIR_ENV, raising=False)
+    main = tmp_path / "repo"
+    main.mkdir()
+    git(main, "init", "-q", "-b", "master")
+    commit(main, "a.txt", "a")
+    _hooked({"main": main}, cow=True)
+    asked = tmp_path / "other-volume" / "integration"
+    monkeypatch.setattr(milestone, "_volume",
+                        lambda p: 1 if str(p).startswith(str(main)) else 2)
+    out = milestone.ensure_worktree({**PLANNER, "repo": str(main)}, str(asked))
+    want = worktree_mod.worktrees_dir(main) / "integration-milestone-shelter-M1"
+    assert out["worktree"] == str(want) and out["moved_from"] == str(asked)
+    assert (want / "ignored.txt").is_file() and not asked.exists()
+    # Asked again with the same path: the worktree there is reused.
+    again = milestone.ensure_worktree({**PLANNER, "repo": str(main)}, str(asked))
+    assert again["worktree"] == str(want) and again["created"] is False
+
+
+def test_a_same_volume_path_or_a_plain_hook_keeps_the_asked_directory(tmp_path, monkeypatch):
+    main = tmp_path / "repo"
+    main.mkdir()
+    git(main, "init", "-q", "-b", "master")
+    commit(main, "a.txt", "a")
+    _hooked({"main": main}, cow=True)
+    out = milestone.ensure_worktree({**PLANNER, "repo": str(main)}, str(tmp_path / "wt"))
+    assert out["worktree"] == str(tmp_path / "wt") and "moved_from" not in out

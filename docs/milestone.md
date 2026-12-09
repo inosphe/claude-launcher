@@ -214,6 +214,12 @@ addendum 3).
    `CLAUNCH_WT_NEW_BRANCH=0` — `git worktree add <경로> <SHA>` 가 detached 로 선다). 훅이
    실패하면 `failed`(stage `setup`)이고 범위에 `CANDIDATE SETUP FAILED` 를 남기되 실패 수에 넣지
    않는다. 스케줄러의 통합 워크트리(`worktree`, 엔진 빌드가 도는 곳)도 같은 훅으로 만든다.
+   훅이 블록 복제(`cow: true`)이면 복제는 저장소와 같은 볼륨에서만 되므로(claunch-f0rjn) 임시
+   후보·base 워크트리는 `$CLAUNCH_SCRATCH` 대신 저장소의 claunch worktree 디렉터리
+   (`claunch worktree` 의 기본 위치) 아래 `cand-<범위>-…`·`base-…` 로 만들고, 통합 워크트리는
+   `--dir` 가 다른 볼륨이면 그 아래 `integration-<브랜치>` 로 만들어 출력의 `worktree`·`moved_from`
+   에 적는다. 훅이 없거나 cow 가 아니면 지금처럼 scratch 와 `--dir` 그대로다. 이것은 속도
+   개선이다 — ue-setup 의 다른 볼륨 fallback 이 들어오면 다른 볼륨에서도 훅은 실패하지 않는다.
 4. 후보에서 시험 명령을 실행한다. 명령은 먼저 에픽 planner 블록의 `candidate_test` 키(있으면
    그 값이 우선하는 한 번만 다른 명령)이고, 비어 있으면 후보 체크아웃의 `.claunch/pool.yaml`
    `test` 블록(`docs/test-worker-pool.md` 11.3a, 단계마다 `windows`·`linux`·`macos`·`default`)에서
