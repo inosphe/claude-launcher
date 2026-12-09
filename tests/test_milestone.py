@@ -107,7 +107,19 @@ class FakeBoard:
             self.times[(iid, len(self.rows[iid]["comments"]))] = self.clock
         self.rows[iid]["comments"].append(text)
 
+    #: bd refuses to close an issue assigned to someone other than the actor
+    #: (``cannot close X: assignee is W, actor is S; reclaim or use --force``,
+    #: claunch-bcbtp). The scheduler's actor is never a scope's worker, so
+    #: the fake refuses any assigned close; ``refuse_close`` refuses every one.
+    actor = "sched"
+    refuse_close = False
+
     def close(self, iid, reason):
+        assignee = self.rows[iid].get("assignee") or ""
+        if self.refuse_close or (assignee and assignee != self.actor):
+            raise milestone.MilestoneError(
+                f"claunch beads close failed: cannot close {iid}: assignee is "
+                f"{assignee or '-'}, actor is {self.actor}; reclaim or use --force")
         self.calls.append(("close", iid, reason))
         self.rows[iid]["status"] = "closed"
 
@@ -878,7 +890,9 @@ def test_an_empty_epic_value_runs_the_pool_yaml_test_of_this_platform(repo, monk
             # FAIL fails on the integration branch alone too (claunch-7rmck).
             assert out["stage"] == "test-base" and out["uncounted"] is True
             assert FAIL in b.rows["s1"]["comments"][-1]
-            git(repo["wt"], "reset", "-q", "--hard", out["head"])
+        # Each platform from the same HEAD: left merged, the branch would be
+        # this scope's merge already, which a re-call recovers (claunch-bcbtp).
+        git(repo["wt"], "reset", "-q", "--hard", out["head"])
 
 
 def test_a_pool_yaml_default_runs_where_the_platform_names_nothing(repo, monkeypatch):
@@ -2771,3 +2785,98 @@ def test_checkout_root_reads_the_setting(monkeypatch, tmp_path):
 def test_a_root_moves_to_the_repositorys_drive_for_a_cow_hook():
     assert milestone._on_drive("C:/cm", "F:") == "F:\\cm"
     assert milestone._on_drive("C:/cm", "") == "C:/cm"
+
+
+
+# --------------------------------------------------------------------------- #
+# closing an assigned scope, a refused close, a re-call (claunch-bcbtp)
+# --------------------------------------------------------------------------- #
+
+def test_a_merged_scope_is_unassigned_then_closed_and_merged_names_the_worker(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    out = _integrate(b, repo, BOTH_PASS)
+    assert out["result"] == "merged"
+    assert b.rows["s1"]["status"] == "closed" and b.rows["s1"]["assignee"] == ""
+    note = b.rows["s1"]["comments"][-1]
+    assert note.startswith("MILESTONE MERGED") and "- worker: w1" in note
+    # Unassigned before the close: the order bd needs.
+    order = [c[0] if c[0] == "close" else c[2] for c in b.calls
+             if c[1] == "s1" and c[0] in ("update", "close")]
+    assert order[-2:] == [("--assignee", ""), "close"]
+
+
+def test_a_refused_close_puts_the_branch_back_and_the_assignee_too(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    b.refuse_close = True
+    out = _integrate(b, repo, BOTH_PASS)
+    assert out["result"] == "failed" and out["stage"] == "board-close"
+    assert out["reverted"] is True and out["assignee_restored"] is True
+    assert "cannot close s1" in out["error"] and out["merge"] != head
+    assert "checkout" in out and out["uncounted"] is True
+    assert git(repo["wt"], "rev-parse", "HEAD") == head
+    assert git(repo["wt"], "status", "--porcelain") == ""
+    assert b.rows["s1"]["status"] == "open" and b.rows["s1"]["assignee"] == "w1"
+    assert milestone.failures(b, "s1")["counted"] == 0
+    # Accepted the next time: the whole integrate runs again and merges.
+    b.refuse_close = False
+    assert _integrate(b, repo, BOTH_PASS)["result"] == "merged"
+
+
+def _merge_left_unrecorded(b, repo):
+    """The live state of sz-m1 5tq.2: the branch holds the scope's merge,
+    the board does not (the close was refused after the fast-forward)."""
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    git(repo["wt"], "-c", "user.name=t", "-c", "user.email=t@t", "merge", "--no-ff",
+        "-q", "-m", f"milestone {NAME}: merge s1 ({repo['worker'][:12]})", repo["worker"])
+    return head, git(repo["wt"], "rev-parse", "HEAD")
+
+
+def test_a_re_call_after_a_merge_finishes_only_the_board(repo, tmp_path):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    was, merge = _merge_left_unrecorded(b, repo)
+    marker = tmp_path / "test-ran"
+    out = _integrate(b, repo, _py(f"open(r'{marker}', 'w').close()"))
+    assert out["result"] == "merged" and out["recovered"] is True
+    assert out["merge"] == merge and out["head"] == was
+    assert not marker.exists()                                   # no test run
+    assert git(repo["wt"], "rev-parse", "HEAD") == merge         # branch untouched
+    assert b.rows["s1"]["status"] == "closed" and b.rows["s1"]["assignee"] == ""
+    note = b.rows["s1"]["comments"][-1]
+    assert f"- merge: {merge}" in note and f"(was {was})" in note
+    assert "- worker: w1" in note and "- recovered:" in note
+    with pytest.raises(milestone.MilestoneError, match="already closed"):
+        _integrate(b, repo, BOTH_PASS)
+
+
+def test_a_closed_scope_without_merged_is_recovered_and_names_the_assigned_worker(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    _, merge = _merge_left_unrecorded(b, repo)
+    # Closed and unassigned, then the MERGED comment failed.
+    b.rows["s1"].update(status="closed", assignee="")
+    out = _integrate(b, repo, BOTH_PASS)
+    assert out["recovered"] is True
+    assert "- worker: w1" in b.rows["s1"]["comments"][-1]
+    assert [c for c in b.calls if c[0] == "close"] == []
+
+
+def test_another_scopes_merge_on_the_branch_is_not_recovered(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s2", "w1")
+    _merge_left_unrecorded(b, repo)   # a merge of s1, not s2
+    out = milestone.integrate(
+        b, NAME, "s2", worktree=str(repo["wt"]), branch="milestone/shelter-M1",
+        worker_sha=repo["worker"], base_sha=repo["base"], test_cmd=_py("pass"),
+        scratch=str(repo["scratch"]))
+    assert "recovered" not in out
+
+
+def test_the_land_close_of_an_assigned_check_unassigns_first():
+    b = milestone_board()
+    b.rows["check"]["assignee"] = "someone"
+    milestone._close_check(b, "check", "a1", "m" * 40)
+    assert b.rows["check"]["status"] == "closed" and b.rows["check"]["assignee"] == ""

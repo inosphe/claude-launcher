@@ -2982,6 +2982,75 @@ def _record_base_failure(board, name: str, scope: str, head: str, candidate: str
     return {"epic": epic, "epic_noted": not noted, **failures(board, scope)}
 
 
+def _close_unassigned(board, issue: str, reason: str, *, assignee: str = "") -> None:
+    """Close ``issue`` as the scheduler: ``bd close`` refuses an actor that is
+    not the assignee (claunch-bcbtp; ``--force`` is ruled out by decision 8),
+    so the assignee is cleared first. The caller records who it was."""
+    if assignee:
+        board.update(issue, "--assignee", "")
+    board.close(issue, reason)
+
+
+def _restore_assignee(board, issue: str, assignee: str) -> bool:
+    """Put ``assignee`` back after a refused close; best effort."""
+    if not assignee:
+        return True
+    try:
+        board.update(issue, "--assignee", assignee)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _merged_text(*, base: str, worker: str, merge: str, branch: str, was: str,
+                 assignee: str, fetched: str = "", unverified: str = "",
+                 recovered: bool = False) -> str:
+    return (f"{MERGED}\n- design base: {base}\n- worker result: {worker}\n"
+            f"- merge: {merge}\n- integration branch: {branch} (was {was})\n"
+            f"- worker: {assignee or '-'}"
+            + (f"\n- fetched: {fetched}" if fetched else "")
+            + (f"\n- unverified: {unverified.strip()}" if unverified.strip() else "")
+            + ("\n- recovered: the board writes were finished by a re-call; the "
+               "merge was tested when it was made" if recovered else ""))
+
+
+def _merged_here(worktree: str, name: str, scope: str, head: str, worker: str) -> bool:
+    """Whether ``head`` is this scope's milestone merge of ``worker``: a
+    merge commit whose second parent is ``worker`` and whose subject is the
+    one :func:`integrate` writes."""
+    got = _git(worktree, "log", "-1", "--format=%P%x00%s", head, check=False).stdout
+    parents, _, subject = got.strip().partition("\x00")
+    ps = parents.split()
+    return (len(ps) == 2 and ps[1] == worker
+            and subject.startswith(f"milestone {name}: merge {scope} ("))
+
+
+def _last_assigned(board, scope: str) -> str:
+    """The worker the scope's last ``MILESTONE ASSIGNED`` comment names."""
+    for t in reversed(_comments(board, scope)):
+        if t.startswith(ASSIGNED + ":"):
+            return (t[len(ASSIGNED) + 1:].split() or [""])[0]
+    return ""
+
+
+def _recover(board, scope: str, row: dict, *, worktree: str, branch: str, head: str,
+             base: str, worker: str, fetched: str, unverified: str) -> dict:
+    """Finish the board writes of a merge already on the branch."""
+    assignee = str(row.get("assignee") or "")
+    was = _git(worktree, "rev-parse", f"{head}^1").stdout.strip()
+    if row.get("status") != "closed":
+        _close_unassigned(board, scope, f"merged into {branch} at {head}",
+                          assignee=assignee)
+    board.comment(scope, _merged_text(base=base, worker=worker, merge=head,
+                                      branch=branch, was=was,
+                                      assignee=assignee or _last_assigned(board, scope),
+                                      fetched=fetched, unverified=unverified,
+                                      recovered=True))
+    return {"scope": scope, "result": "merged", "recovered": True, "head": was,
+            "base": base, "worker": worker, "merge": head,
+            **({"fetched": fetched} if fetched else {})}
+
+
 def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
               worker_sha: str, base_sha: str, test_cmd: str,
               scratch: Optional[str] = None, partial: bool = False,
@@ -3020,7 +3089,8 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
     of a worker on the scheduler's own machine."""
     row = _scope(board, name, scope)
     labels = _labels(row)
-    if row.get("status") == "closed":
+    has_merged = any(t.startswith(MERGED) for t in _comments(board, scope))
+    if row.get("status") == "closed" and has_merged:
         raise MilestoneError(f"{scope}: already closed")
     if partial or {LABEL_RECONCILE, LABEL_DECISION, LABEL_HOLD} & set(labels):
         why = ("a partial result is not merged" if partial else
@@ -3044,6 +3114,16 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
     head = _git(worktree, "rev-parse", "HEAD").stdout.strip()
     worker_full = _git(worktree, "rev-parse", worker_sha).stdout.strip()
     base_full = _git(worktree, "rev-parse", base_sha).stdout.strip()
+    if _merged_here(worktree, name, scope, head, worker_full):
+        # A call that merged and then failed writing the board (claunch-bcbtp):
+        # the branch already holds this scope's merge of this result, so the
+        # test is not run again -- only the board writes are finished.
+        return _recover(board, scope, row, worktree=worktree, branch=branch,
+                        head=head, base=base_full,
+                        worker=worker_full, fetched=fetched, unverified=unverified)
+    if row.get("status") == "closed":
+        raise MilestoneError(f"{scope}: already closed (no {MERGED} comment, and "
+                             f"{branch} is not its merge of {worker_full[:12]})")
     old = _older_than_assignment(board, scope, worktree, head, worker_full)
     if old:
         return {"scope": scope, "result": "held", "older": old,
@@ -3119,14 +3199,32 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
             return {"scope": scope, "result": "stale", "head": head,
                     "candidate": candidate}
         _git(worktree, "merge", "--ff-only", candidate)
-        board.close(scope, f"merged into {branch} at {candidate}")
-        board.comment(scope, f"{MERGED}\n- design base: {base_full}\n"
-                             f"- worker result: {worker_full}\n"
-                             f"- merge: {candidate}\n- integration branch: {branch} "
-                             f"(was {head})"
-                             + (f"\n- fetched: {fetched}" if fetched else "")
-                             + (f"\n- unverified: {unverified.strip()}"
-                                if unverified.strip() else ""))
+        # The board follows the branch (claunch-bcbtp). A close the board
+        # refuses puts the branch back where it was, so the two never part;
+        # a refused MERGED comment after the close leaves a re-call to finish.
+        worker = str(row.get("assignee") or "")
+        try:
+            _close_unassigned(board, scope, f"merged into {branch} at {candidate}",
+                              assignee=worker)
+        except Exception as exc:  # noqa: BLE001 -- any board failure, reported
+            reverted = _git(worktree, "rev-parse", "HEAD").stdout.strip() == candidate \
+                and _git(worktree, "reset", "--hard", "--quiet", head,
+                         check=False).returncode == 0
+            restored = _restore_assignee(board, scope, worker)
+            return {"scope": scope, "result": "failed", "stage": "board-close",
+                    "head": head, "merge": candidate, "error": str(exc),
+                    "reverted": reverted, "assignee_restored": restored,
+                    "uncounted": True}
+        try:
+            board.comment(scope, _merged_text(base=base_full, worker=worker_full,
+                                              merge=candidate, branch=branch, was=head,
+                                              assignee=worker, fetched=fetched,
+                                              unverified=unverified))
+        except Exception as exc:  # noqa: BLE001
+            return {"scope": scope, "result": "failed", "stage": "board-comment",
+                    "head": head, "merge": candidate, "error": str(exc),
+                    "uncounted": True,
+                    "why": "merged and closed; call integrate again to write MERGED"}
         return {"scope": scope, "result": "merged", "head": head,
                 "base": base_full, "worker": worker_full, "merge": candidate,
                 **({"fetched": fetched} if fetched else {}),
@@ -3569,8 +3667,12 @@ def _close_check(board, check: str, aid: str, master: str) -> None:
     """The completion write: ``CONFIRM LANDED <approval> <master>`` on the
     check, then the check closed (unless a person closed it already)."""
     board.comment(check, f"{CONFIRM_LANDED} {aid} {master}")
-    if board.show(check).get("status") != "closed":
-        board.close(check, f"landed {master} (approval {aid})")
+    row = board.show(check)
+    if row.get("status") != "closed":
+        # A person may have taken the check: bd refuses the scheduler's close
+        # of an assigned issue (claunch-bcbtp).
+        _close_unassigned(board, check, f"landed {master} (approval {aid})",
+                          assignee=str(row.get("assignee") or ""))
 
 
 def _post(url: str, body: dict, timeout: float):

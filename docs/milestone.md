@@ -283,8 +283,16 @@ HTTP 를 부르지 않는다.
 5b. 잘못 센 실패는 `claunch milestone fail <범위> --retract --why <근거> --by <누구>` 로 한 건
    철회한다(`FAILURE RETRACTED`). 셀 것이 없으면 거절하고, 미뤄진 범위는 그대로 둔다(`br undefer`).
 6. 통과: 시험 중 통합 HEAD 가 움직였으면 `stale`(아무것도 쓰지 않음, 다시 부른다). 아니면
-   통합 브랜치를 후보로 fast-forward 하고, 범위를 닫고(`merged into <브랜치> at <후보>`),
-   SHA 3개 코멘트를 남긴다.
+   통합 브랜치를 후보로 fast-forward 하고, 범위의 assignee 를 비운 뒤 닫고(`merged into <브랜치> at
+   <후보>`), SHA 3개와 `- worker: <이전 assignee>` 를 담은 `MILESTONE MERGED` 코멘트를 남긴다
+   (claunch-bcbtp: bd 는 assignee 가 아닌 actor 의 close 를 거절하고, `--force` 는 결정 8 로 쓰지 않는다).
+   assignee 비우기나 닫기를 보드가 거절하면 통합 브랜치를 옮기기 전 HEAD 로 되돌리고 assignee 를
+   복원한 뒤 `failed`(stage `board-close`, `merge`·`error`·`reverted`, 세지 않음)로 답한다. 닫기 뒤
+   MERGED 코멘트만 실패하면 stage `board-comment` 다.
+6a. 재호출 복구: 통합 HEAD 가 이 범위의 머지(두 번째 부모가 워커 결과 전체 SHA 이고 제목이
+   `milestone <이름>: merge <범위> (`)이면 시험을 다시 돌리지 않고 남은 보드 쓰기(닫기, MERGED)만
+   하고 `merged`·`recovered: true` 로 답한다. MERGED 의 `(was …)` 는 그 머지의 첫 부모이고, assignee 가
+   이미 비었으면 마지막 `MILESTONE ASSIGNED` 의 워커를 적는다. 닫혔는데 MERGED 가 없는 범위도 같다.
 7. 임시 워크트리는 결과와 상관없이 지운다.
 
 워커 단독 판정이 통과해도 후보 시험이 실패할 수 있다(통합 브랜치에 다른 범위가 먼저 들어간
