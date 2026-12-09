@@ -128,7 +128,10 @@ def test_the_leader_reads_the_gate_for_the_choice_and_the_target_list():
     chart = layers.load("improv-leader-v2")
     step = " ".join(str(chart.node("handle-regression").get("prompt")).split())
     assert "claunch gate regression-targets --repo" in step
-    assert "`targets`" in step and "`stale`" in step and "7일" in step
+    assert "`targets`" in step and "`stale`" in step
+    # The prose states the cutoff the gate applies; a change to the constant
+    # must move the leader's text with it.
+    assert f"{rt.MAX_AGE_DAYS:g}일" in step
     standby = chart.node("standby")
     prompt = " ".join(str(standby.get("prompt")).split())
     assert "claunch gate regression-targets" in prompt
