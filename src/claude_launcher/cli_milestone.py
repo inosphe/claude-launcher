@@ -413,6 +413,16 @@ def _cmd_unlock(args) -> int:
                      dry_only=args.dry_run, caller=caller)
     except mu.NeedsUser as exc:
         return fail("ask", str(exc), dry_run=exc.dry)
+    except mu.BoardIncomplete as exc:
+        # gds6 took the write: never call it again. Print what the board
+        # still needs, the audit comment text first (limits and revert read it).
+        if not args.json:
+            print(f"gds6 written {exc.action_id}, board not -- run these "
+                  f"'claunch beads' calls in order:")
+            print("\n".join(f"  {p}" for p in exc.pending))
+            print("audit comment text:\n" + exc.audit)
+        return fail("refused", str(exc), gds6_written=True, action_id=exc.action_id,
+                    pending=exc.pending, audit=exc.audit, answer=exc.answer)
     except Unreachable as exc:
         return fail("unreachable", str(exc) or "no answer")
     except Refused as exc:

@@ -345,6 +345,49 @@ def test_a_direct_scope_has_no_frame_to_move(setup):
         mu.act(b, NAME, "defer", "s2", reason="r", conn=conn, caller="c")
 
 
+class BrokenBoard(Board):
+    """A board whose ``fail_on`` method raises once gds6 has answered."""
+    fail_on = ""
+
+    def __getattribute__(self, name):
+        if name == object.__getattribute__(self, "fail_on"):
+            def broken(*a, **k):
+                raise milestone.MilestoneError(f"claunch beads {name} failed: db locked")
+            return broken
+        return object.__getattribute__(self, name)
+
+
+def test_a_board_failure_after_the_gds6_write_names_what_is_missing(fake):
+    planner = {**PLANNER, "server": fake.url, "workspace": "ws one"}
+    b = milestone_board(planner=planner, board=BrokenBoard())
+    conn = {"server": fake.url, "workspace": "ws one"}
+    fake.on("POST", "/api/scheduler/scopes/s3/defer",
+            (200, scope_answer("defer", "s3", in_ms=False, action="act-d")))
+    b.fail_on = "close"
+    with pytest.raises(mu.BoardIncomplete, match="gds6 written \\(act-d\\), board not") as e:
+        mu.act(b, NAME, "defer", "s3", reason="r", conn=conn, caller="c", approved_by="u")
+    # the audit comment went in; the close and what follows it did not
+    assert b.rows["s3"]["comments"][-1] == e.value.audit
+    assert e.value.pending == ['close s3 --reason "SCOPE LEFT MILESTONE → OUT (act-d)"',
+                               "dep remove check s3",
+                               'comments add E "SCOPE LEFT MILESTONE s3 → OUT (act-d)"']
+    assert len(posts(fake)) == 2   # never sent again
+
+
+def test_a_lost_audit_comment_is_the_first_thing_pending_and_the_cli_says_so(
+        fake, monkeypatch, capsys):
+    planner = {**PLANNER, "server": fake.url, "workspace": "ws one"}
+    b = milestone_board(planner=planner, board=BrokenBoard())
+    b.rows["s3"]["comments"].append("DESIGN run-9 @ " + "a" * 40)
+    fake.on("POST", "/api/scheduler/runs/run-9/close-abandoned", (200, run_answer()))
+    b.fail_on = "comment"
+    assert _cli(b, monkeypatch, "abandon", "s3", "--reason", "r", "--json") == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["gds6_written"] is True and out["action_id"] == "act-r"
+    assert out["pending"] == ["comments add s3 <audit>"]
+    assert out["audit"].startswith("SCHEDULER ACTION close-abandoned act-r — r\n")
+
+
 # --------------------------------------------------------------------------- #
 # limits
 # --------------------------------------------------------------------------- #

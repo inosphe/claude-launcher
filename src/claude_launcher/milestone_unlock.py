@@ -326,28 +326,61 @@ def act(board, name: str, op: str, scope: str, *, reason: str, conn: dict,
             other = tgt["frames"].get(f)
             if other and other != scope and other not in have:
                 effects.append(f"dep+{other}")
-    board.comment(scope, audit_text(real, reason=reason, caller=caller,
-                                    approved_by=approved_by, effects=effects))
+    audit = audit_text(real, reason=reason, caller=caller, approved_by=approved_by,
+                       effects=effects)
+    steps = [(f"comments add {scope} <audit>", lambda: board.comment(scope, audit))]
     for e in effects:
         if e.startswith("dep+"):
-            board.dep_add(scope, e[4:])
+            steps.append((f"dep add {scope} {e[4:]} -t blocks",
+                          lambda other=e[4:]: board.dep_add(scope, other)))
     if changed:
-        _leave(board, tgt, scope, real)
+        steps += _leave_steps(board, tgt, scope, real)
+    _apply(steps, real, audit)
     return {"scope": scope, "op": op, "answer": real, "milestone_changed": changed,
             "board": effects, "written": True}
 
 
-def _leave(board, tgt: dict, scope: str, answer: dict) -> None:
+class BoardIncomplete(MilestoneError):
+    """gds6 wrote the action and the board did not take every write after it:
+    the audit comment (which the limits and revert read) or an effect may be
+    missing. ``pending`` are the ``claunch beads`` calls not made, in order;
+    ``audit`` is the exact comment text to post again for ``action_id``."""
+
+    def __init__(self, error: str, *, action_id: str, answer: dict, audit: str,
+                 pending: List[str]):
+        super().__init__(f"gds6 written ({action_id}), board not: {error}")
+        self.action_id = action_id
+        self.answer = answer
+        self.audit = audit
+        self.pending = pending
+
+
+def _apply(steps: list, answer: dict, audit: str) -> None:
+    for i, (label, run) in enumerate(steps):
+        try:
+            run()
+        except MilestoneError as exc:
+            raise BoardIncomplete(str(exc), action_id=str(answer.get("action_id") or ""),
+                                  answer=answer, audit=audit,
+                                  pending=[lbl for lbl, _ in steps[i:]]) from None
+
+
+def _leave_steps(board, tgt: dict, scope: str, answer: dict) -> list:
     """The scope left the milestone: closed on the board, no longer waited on
     by the human check, and the epic says so."""
     aid = answer.get("action_id")
-    board.close(scope, f"{SCOPE_LEFT} → {_dest(answer)} ({aid})")
+    why = f"{SCOPE_LEFT} → {_dest(answer)} ({aid})"
+    steps = [(f"close {scope} --reason \"{why}\"", lambda: board.close(scope, why))]
     if tgt["check"]:
-        check = board.show(tgt["check"])
-        deps = _ids(check)
-        if not deps or scope in deps:
-            board.dep_remove(tgt["check"], scope)
-    board.comment(tgt["epic"], f"{SCOPE_LEFT} {scope} → {_dest(answer)} ({aid})")
+        def free() -> None:
+            deps = _ids(board.show(tgt["check"]))
+            if not deps or scope in deps:
+                board.dep_remove(tgt["check"], scope)
+        steps.append((f"dep remove {tgt['check']} {scope}", free))
+    note = f"{SCOPE_LEFT} {scope} → {_dest(answer)} ({aid})"
+    steps.append((f"comments add {tgt['epic']} \"{note}\"",
+                  lambda: board.comment(tgt["epic"], note)))
+    return steps
 
 
 def _find(board, name: str, action_id: str) -> tuple:

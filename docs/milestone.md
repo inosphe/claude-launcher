@@ -715,6 +715,14 @@ SCHEDULER ACTION <kind> <action_id> — <reason>
   되돌린다(dep 제거, 범위 다시 열기, 「한 판 확인」 dep 복원, 에픽에 `SCOPE BACK IN MILESTONE`).
   재량 action 은 스케줄러가 되돌릴 수 있고, 사용자가 승인한 action 은 `--approved-by` 가 필요하다.
 
+gds6 가 쓴 뒤 보드 쓰기가 실패하면 명령은 exit 1 로 「gds6 written <action_id>, board not」 과
+쓰지 못한 `claunch beads` 호출(`pending`)과 감사 코멘트 원문(`audit`)을 낸다. 같은 unlock 을 다시
+부르지 않고 그 호출을 순서대로 한다 — 감사 코멘트가 빠지면 상한 셈과 revert 가 그 action 을 보지
+못한다.
+
+사용자 답으로 방향이 이미 정해진 hold(예: 2ne 의 「선행 범위 뒤로 미룬다」)는 그 답을 근거로
+`hold --release` 한 뒤 부르거나, hold 를 둔 채 `--approved-by <답한 사람>` 으로 부른다.
+
 ### 종료 코드
 
 0 썼다(또는 `--dry-run` 이 허용됐다), 1 gds6 나 보드가 거절했다(`--json` 의 `code` 가 gds6 의 오류
