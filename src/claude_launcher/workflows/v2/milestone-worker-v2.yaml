@@ -105,11 +105,13 @@ nodes:
       blocked 였으면 선행 이슈 id 를, fail 이었으면 실패 요지를 보낸다. 같은 내용을
       범위 일감에 코멘트 하나로 남긴다(`SCOPE REPORT`).
       보내기 전에 자기 범위의 claim 을 푼다: `claunch beads update ${data.scope.issue} --status
-      open --assignee ""` 를 이 세션이 직접 부른다(claunch-5vnz8). 보고한 범위는 더 이상 이
-      워커의 일이 아니고, bd 는 claim(in_progress)된 범위의 assignee 를 holder 가 아닌 actor 가
-      바꾸지 못하게 막는다 — 스케줄러의 integrate 는 claim 이 남아 있으면 병합하지 않고 held
-      (stage claimed)로 답한다. `claunch beads unclaim` 은 쓰지 않는다(보드 호출 허용 목록 밖).
-      범위를 아직 claim 하지 않았다면 이 명령은 status 만 open 으로 둔다.
+      open` 을 이 세션이 직접 부른다(claunch-5vnz8). assignee 는 비우지 않는다 — 배정된 채로
+      SCOPE REPORT 가 있어야 스케줄러의 state 가 이 범위를 병합 후보(candidate)로 보고, 비우면
+      ready 쿼리(`--unassigned`)에 다시 잡혀 다른 워커에게 배정될 수 있다. bd 는 claim
+      (in_progress)된 범위의 assignee 를 holder 가 아닌 actor 가 바꾸지 못하게 막지만, status 가
+      open 이면 스케줄러가 닫기 전에 assignee 를 비울 수 있다. claim 이 남아 있으면 integrate 는
+      병합하지 않고 held(stage claimed)로 답한다. `claunch beads unclaim` 은 쓰지 않는다(보드 호출
+      허용 목록 밖).
       그다음 스케줄러의 답을 기다린다: merged(통합 브랜치에 들어갔고 범위가 닫혔다),
       failed(병합 후보 시험 실패 — ref·범위 상태는 그대로), held(일부만 끝남·재조정
       요청·결정 대기), deferred(한도에 닿아 미뤄짐). 받은 답을 보고한다. 범위를 직접

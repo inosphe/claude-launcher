@@ -301,7 +301,7 @@ nodes:
                때만, base.seconds 가 그 시간). base.result passed 면 범위 원인이다.
              · held 의 stage claimed: 워커가 범위를 아직 claim(in_progress)하고 있다(holder,
                claunch-5vnz8). 시험·병합을 하지 않았고 세지 않았다. holder 워커에게 「`claunch beads
-               update <범위> --status open --assignee ""` 로 claim 을 풀고 알려 달라」고 보내고, 답이
+               update <범위> --status open` 으로 claim 을 풀고(assignee 는 그대로) 알려 달라」고 보내고, 답이
                오면 같은 integrate 를 다시 부른다. 스케줄러가 assignee 를 바꾸거나 `--force`·
                `unclaim` 을 쓰지 않는다. holder 가 이미 끝난 세션이면 사용자에게 묻는다.
              · stage board-close: 시험이 통과하고 통합 브랜치를 옮긴 뒤 보드가 범위 닫기를

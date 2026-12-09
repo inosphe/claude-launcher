@@ -3123,7 +3123,7 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
                 "holder": claimed, "uncounted": True,
                 "why": (f"{claimed} still claims {scope} (in_progress): the worker "
                         f"releases it first -- claunch beads update {scope} --status "
-                        "open --assignee \"\"")}
+                        "open (the assignee stays)")}
     have = _git(worktree, "symbolic-ref", "--short", "HEAD", check=False).stdout.strip()
     if have != branch:
         raise MilestoneError(f"{worktree}: HEAD is {have or 'detached'}, not {branch}")
@@ -3232,8 +3232,9 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
         try:
             _close_unassigned(board, scope, f"merged into {branch} at {candidate}",
                               assignee=worker)
-            # A worker that released its claim cleared the assignee
-            # (claunch-5vnz8): MERGED names the one the scope was assigned to.
+            # The worker releases its claim by status only and keeps the
+            # assignee (claunch-5vnz8); an empty one falls back to the
+            # scope's last assignment.
             worker = worker or _last_assigned(board, scope)
         except Exception as exc:  # noqa: BLE001 -- any board failure, reported
             reverted = _git(worktree, "rev-parse", "HEAD").stdout.strip() == candidate \

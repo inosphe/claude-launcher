@@ -2901,10 +2901,25 @@ def _claim(b, scope, worker):
 
 
 def _release(b, scope, worker):
-    """The worker's own release (milestone-worker-v2 report step)."""
+    """The worker's own release (milestone-worker-v2 report step): status
+    only, the assignee stays."""
     sched, b.actor = b.actor, worker
-    b.update(scope, "--status", "open", "--assignee", "")
+    b.update(scope, "--status", "open")
     b.actor = sched
+
+
+def test_a_released_and_reported_scope_is_a_candidate_and_not_ready():
+    """(a) state sees a result to try; (b) the ready query does not offer the
+    scope to another worker (claunch-5vnz8)."""
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    _claim(b, "s1", "w1")
+    _release(b, "s1", "w1")
+    b.comment("s1", "SCOPE REPORT: abc @ origin/x")
+    row = {r["id"]: r for r in milestone.scope_rows(b, NAME)}["s1"]
+    assert row["state"] == "candidate" and row["worker"] == "w1"
+    assert "s1" not in [r["id"] for r in b.ready("E")]
+    assert "s1" not in milestone.state(b, NAME)["ready"]
 
 
 def test_the_fake_board_refuses_to_reassign_a_live_claim_as_bd_does():
@@ -2913,7 +2928,9 @@ def test_the_fake_board_refuses_to_reassign_a_live_claim_as_bd_does():
     with pytest.raises(milestone.MilestoneError, match="held by w1"):
         b.update("s1", "--assignee", "")
     b.actor = "w1"                          # the holder itself releases it
-    b.update("s1", "--status", "open", "--assignee", "")
+    b.update("s1", "--status", "open")
+    b.actor = "sched"                       # then the scheduler may unassign
+    b.update("s1", "--assignee", "")
     assert b.rows["s1"]["assignee"] == "" and b.rows["s1"]["status"] == "open"
 
 
@@ -2926,7 +2943,7 @@ def test_a_claimed_scope_is_held_untested_until_the_worker_releases_it(repo, tmp
     out = _integrate(b, repo, _py(f"open(r'{marker}', 'w').close()"))
     assert out["result"] == "held" and out["stage"] == "claimed"
     assert out["holder"] == "w1" and out["uncounted"] is True
-    assert '--status open --assignee ""' in out["why"]
+    assert "--status open (the assignee stays)" in out["why"]
     assert not marker.exists()
     assert git(repo["wt"], "rev-parse", "HEAD") == head
     assert b.rows["s1"]["status"] == "in_progress"
