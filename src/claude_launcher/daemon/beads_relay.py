@@ -451,7 +451,40 @@ OPERATIONS = {
 #: one fixed shape (``comments <id> --json``), nothing else from the caller.
 #: It is a READ: :func:`is_write` says no, so :func:`route_for` checks it
 #: against ``allow_boards`` and never against ``allow_writes``.
-CLI_OPERATIONS = frozenset({"comments.list"})
+CLI_OPERATIONS = frozenset({"comments.list", "show.many", "ready.parent", "dep.remove"})
+
+#: The rest of :data:`CLI_OPERATIONS` (claunch-9t9bt): the milestone commands'
+#: board calls, carried in a constant number of round trips.
+#:
+#: - ``show.many {ids}`` -- ``bd show <ids> --include-dependents --brief-deps
+#:   --include-comments --json``, the argv ``milestone.CliBoard`` reads every
+#:   scope with. One host process answers up to :data:`SHOW_MANY_MAX` issues
+#:   WITH their comments (measured on bd 1.3.4: each row carries
+#:   ``comments``; ``bd serve``'s get answers ``comments_omitted``), so a
+#:   227-scope epic is three round trips rather than two per issue. Ids are
+#:   checked one by one (no leading ``-``), repeated ids are folded (bd
+#:   answers a repeated id twice), and the cap is counted HERE, after the
+#:   fold, not trusted to the caller.
+#: - ``ready.parent {parent}`` -- ``milestone.ready_args``'s fixed query.
+#: - ``dep.remove {issue, depends_on}`` -- a WRITE (:data:`WRITE_OPERATIONS`),
+#:   so ``route_for`` checks it against ``allow_writes`` and
+#:   :func:`_with_actor` stamps its actor; the stamped value reaches bd as
+#:   ``--actor`` in the argv, where bd records it in the board's history.
+#:   ``bd serve`` 1.3.4 has no dependency-remove route.
+#:
+#: The argv is fixed here for each operation; the caller supplies ids only.
+SHOW_MANY_MAX = 100
+SHOW_MANY_FLAGS = ("--include-dependents", "--brief-deps", "--include-comments")
+
+#: The keys each CLI operation's payload may carry. Any other key is refused
+#: (see :meth:`BoardRoute._cli`). ``actor`` on ``dep.remove`` is the one
+#: :func:`_with_actor` put there, never the caller's.
+CLI_KEYS = {
+    "comments.list": ("id",),
+    "show.many": ("ids",),
+    "ready.parent": ("parent",),
+    "dep.remove": ("issue", "depends_on", "actor"),
+}
 
 #: ``(argv, cwd) -> (code, stdout, stderr)`` for :data:`CLI_OPERATIONS`.
 #: ``None`` forks the real binary; a test sets a fake here.
@@ -494,6 +527,8 @@ GET_PATH_QUERY = {
 #: a wrong shape fails here rather than at a customer's board.
 WRITE_OPERATIONS = frozenset({
     "create", "update", "close", "comment.add", "dep.add",
+    # answered by the host's CLI (CLI_OPERATIONS), not by a bd serve route
+    "dep.remove",
 })
 
 #: Where each write carries the actor.
@@ -514,6 +549,8 @@ ACTOR_FIELD = {
     "close": "actor",
     "comment.add": "author",
     "dep.add": "actor",
+    # a CLI write: BoardRoute._cli moves it into the argv as ``--actor``
+    "dep.remove": "actor",
 }
 
 
@@ -577,54 +614,94 @@ class BoardRoute:
         refused = cli_beads.call_policy_operation_reason(operation)
         if refused is not None:
             raise RelayError("refused", f"{operation}: {refused}")
+        # One place stamps the actor for every write, the CLI-answered ones
+        # included (dep.remove): a read comes back unchanged.
+        stamped = _with_actor(operation, payload or {}, actor)
         if operation in CLI_OPERATIONS:
-            # A read: nothing to attribute, so ``actor`` is not used.
-            return self._cli(operation, payload or {})
-        return self._send(operation, _with_actor(operation, payload or {}, actor))
+            return self._cli(operation, stamped)
+        return self._send(operation, stamped)
 
     def _cli(self, operation: str, payload: dict) -> dict:
-        """One :data:`CLI_OPERATIONS` read, run by this host's ``bd``.
+        """One :data:`CLI_OPERATIONS` call, run by this host's ``bd``.
 
-        The argv is fixed here: the caller names an issue id and nothing
-        else. Any other key is refused rather than dropped, for the same
-        reason :func:`_compose` refuses a stray query key -- a field the
-        caller believes was carried and was not is a narrower read than the
-        one it asked for.
+        The argv is fixed here: the caller names issue ids and nothing else.
+        Any other key is refused rather than dropped, for the same reason
+        :func:`_compose` refuses a stray query key -- a field the caller
+        believes was carried and was not is a narrower call than the one it
+        asked for.
         """
-        issue = str(payload.get("id") or "").strip()
-        stray = sorted(k for k in payload if k != "id")
+        allowed = CLI_KEYS[operation]
+        stray = sorted(k for k in payload if k not in allowed)
         if stray:
             raise RelayError(
                 "refused",
-                f"{operation} carries no key {', '.join(stray)} (it carries: id)",
+                f"{operation} carries no key {', '.join(stray)} "
+                f"(it carries: {', '.join(allowed)})",
             )
-        if not issue or issue.startswith("-"):
-            # An id that starts with a dash would reach bd as a flag.
-            raise RelayError("refused", f"{operation} needs an issue 'id'")
-        argv = [cli_beads.BINARY, "--db", self.db, "comments", issue, "--json"]
+        words = self._cli_words(operation, payload)
+        argv = [cli_beads.BINARY, "--db", self.db, *words, "--json"]
+        shown = words[2:] if words[:1] == ["--actor"] else words
+        verb = " ".join(shown[:2])
         runner = CLI_RUNNER or _run_cli
         try:
             code, out, err = runner(argv, str(self.workspace))
         except (OSError, subprocess.SubprocessError) as exc:
-            raise RelayError("unreachable", f"bd comments: {exc}") from None
+            raise RelayError("unreachable", f"bd {verb}: {exc}") from None
         if code != 0:
             said = strip_wire((err or out or "").strip())[:300]
-            raise RelayError(
-                "refused", f"bd comments {issue} answered {code}: {said}"
-            )
+            raise RelayError("refused", f"bd {verb} answered {code}: {said}")
         text = (out or "").strip()
         if not text:
-            return {"items": []}
+            return {} if operation == "dep.remove" else {"items": []}
         try:
             doc = json.loads(text)
         except ValueError:
-            raise RelayError(
-                "unreachable", f"bd comments {issue} answered non-JSON"
-            ) from None
+            raise RelayError("unreachable", f"bd {verb} answered non-JSON") from None
+        if operation == "dep.remove":
+            return doc if isinstance(doc, dict) else {"result": doc}
         rows = doc if isinstance(doc, list) else (
-            doc.get("comments") or doc.get("items") or []
+            doc.get("comments") or doc.get("items") or doc.get("issues") or []
             if isinstance(doc, dict) else [])
         return {"items": [r for r in rows if isinstance(r, dict)]}
+
+    @staticmethod
+    def _cli_words(operation: str, payload: dict) -> list:
+        """The fixed argv after ``bd --db <db>`` for one CLI operation."""
+        def one(key: str) -> str:
+            value = payload.get(key)
+            value = value.strip() if isinstance(value, str) else ""
+            if not value or value.startswith("-"):
+                # An id that starts with a dash would reach bd as a flag.
+                raise RelayError("refused", f"{operation} needs an issue {key!r}")
+            return value
+
+        if operation == "comments.list":
+            return ["comments", one("id")]
+        if operation == "ready.parent":
+            # milestone.ready_args, word for word (pinned by a test).
+            return ["ready", "--parent", one("parent"), "--unassigned",
+                    "--type", "task", "--sort", "priority"]
+        if operation == "dep.remove":
+            actor = payload.get("actor")
+            lead = ["--actor", str(actor)] if actor else []
+            return [*lead, "dep", "remove", one("issue"), one("depends_on")]
+        # show.many
+        ids = payload.get("ids")
+        if not isinstance(ids, list) or not ids:
+            raise RelayError("refused", "show.many needs a non-empty 'ids' list")
+        folded: list = []
+        for raw in ids:
+            issue = raw.strip() if isinstance(raw, str) else ""
+            if not issue or issue.startswith("-"):
+                raise RelayError("refused", f"show.many: {raw!r} is not an issue id")
+            if issue not in folded:
+                folded.append(issue)
+        if len(folded) > SHOW_MANY_MAX:
+            raise RelayError(
+                "refused",
+                f"show.many carries at most {SHOW_MANY_MAX} ids ({len(folded)} given)",
+            )
+        return ["show", *folded, *SHOW_MANY_FLAGS]
 
     def ready(self) -> bool:
         """Whether the board is actually readable right now."""

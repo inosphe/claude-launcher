@@ -177,7 +177,11 @@ def _rows(data) -> List[dict]:
     if isinstance(data, list):
         return [r for r in data if isinstance(r, dict)]
     if isinstance(data, dict):
-        return [r for r in data.get("issues") or [] if isinstance(r, dict)]
+        # ``issues`` is bd's envelope; ``items`` is the relay's, which a
+        # board beads.remote sends to another machine answers with
+        # (claunch-o6vb1/9t9bt).
+        rows = data.get("issues") or data.get("items") or []
+        return [r for r in rows if isinstance(r, dict)]
     return []
 
 

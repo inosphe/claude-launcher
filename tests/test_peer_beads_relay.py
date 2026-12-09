@@ -403,7 +403,10 @@ def test_every_write_body_carries_only_members_bd_declares(bd):
         "comment.add": {"author", "text"},
         "dep.add": {"actor", "edges"},
     }
-    assert set(declared) == set(beads_relay.WRITE_OPERATIONS), (
+    # dep.remove is a write the host's bd CLI answers (no bd serve body):
+    # tests/test_beads_relay_cli_ops.py pins its argv instead.
+    http_writes = beads_relay.WRITE_OPERATIONS - beads_relay.CLI_OPERATIONS
+    assert set(declared) == set(http_writes), (
         "this table and WRITE_OPERATIONS disagree about which writes exist"
     )
     store.set_allow_writes("relay1", ["shelter-zero"])

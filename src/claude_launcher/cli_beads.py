@@ -424,6 +424,11 @@ BOARD_CALL_ALLOWED_OPERATIONS: Tuple[str, ...] = (
     "comments.list",
     "dep.add",
     "dep.list",
+    # answered by the board host's own bd (beads_relay.CLI_OPERATIONS,
+    # claunch-9t9bt): the milestone commands' calls bd serve has no route for
+    "show.many",
+    "ready.parent",
+    "dep.remove",
     # the vocabulary bd serve advertises in its context endpoint. Only the
     # two this repository has evidence for are listed -- ``issues.list`` and
     # ``issues.sweep`` are what the relay's test server advertises, and

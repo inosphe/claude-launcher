@@ -2694,10 +2694,17 @@ class RemoteBackend:
         """
         words = self._words(argv)
         head, rest = (words[0], words[1:]) if words else ("", [])
-        if head == "show" and len([w for w in rest if not w.startswith("-")]) > 1:
+        if head == "show" and any(w.startswith("-") for w in rest):
+            doc = await self._show_bundle(rest)
+        elif head == "ready" and rest:
+            doc = await self._ready_parent(rest)
+        elif head == "show" and len([w for w in rest if not w.startswith("-")]) > 1:
             doc = await self._show_many(rest)
         elif head == "count":
             doc = await self._count(rest)
+        elif head == "list" and any(w == "--label" or w.startswith("--label=")
+                                    for w in rest):
+            doc = await self._list_labelled(rest)
         elif head == "list" and _list_needs_local_order(rest):
             doc = await self._list_local_order(rest)
         elif head == "dep" and rest[:1] == ["list"]:
@@ -2711,7 +2718,8 @@ class RemoteBackend:
             doc = _envelope_rows(await self._call(op, payload))
         else:
             op, payload = self._operation(argv)
-            doc = await self._call(op, payload)
+            doc = await (self._new_op(op, payload) if op in self.NEW_OPERATIONS
+                         else self._call(op, payload))
         return 0, json.dumps(doc, ensure_ascii=False), ""
 
     async def exists(self, ref: beads_db.BoardRef) -> bool:
@@ -2907,8 +2915,25 @@ class RemoteBackend:
                 raise self._refuse(cleaned, "comments reads exactly one id "
                                    "and no flags")
             return "comments.list", {"id": rest[0]}
+        if head == "dep" and rest[:1] == ["remove"]:
+            pos = rest[1:]
+            if len(pos) != 2 or any(w.startswith("-") for w in pos):
+                raise self._refuse(cleaned, "dep remove takes an issue and the "
+                                   "issue it depends on")
+            # bd serve has no dependency-remove route: the host's own bd
+            # answers it (beads_relay.CLI_OPERATIONS, a write).
+            return "dep.remove", {"issue": pos[0], "depends_on": pos[1]}
+        if head == "defer":
+            if len(rest) != 1 or rest[0].startswith("-"):
+                raise self._refuse(cleaned, "defer takes exactly one id and no "
+                                   "flags")
+            # ``bd defer <id>`` with no --until is the status change alone.
+            return "update", {"id": rest[0], "patch": {"status": "deferred"}}
         if head == "dep" and rest[:1] == ["add"]:
-            flags, pos = _flags(rest[1:], _DEP_ADD_FLAGS, self, cleaned)
+            # ``-t`` is bd's short spelling of ``--type`` (milestone.CliBoard
+            # sends it).
+            spelled = ["--type" if w == "-t" else w for w in rest[1:]]
+            flags, pos = _flags(spelled, _DEP_ADD_FLAGS, self, cleaned)
             if len(pos) != 2:
                 raise self._refuse(cleaned, "dep add takes an issue and the "
                                    "issue it depends on")
@@ -3011,6 +3036,95 @@ class RemoteBackend:
         caps = await self.capabilities()
         self._caps_hit = (now, caps)
         return caps
+
+    async def _show_bundle(self, rest: List[str]) -> list:
+        """``show <ids> --include-dependents --brief-deps --include-comments``.
+
+        The argv ``milestone.CliBoard`` reads every scope with. One
+        ``show.many`` per :data:`beads_relay.SHOW_MANY_MAX` ids, answered by
+        the host's own ``bd show`` with comments (claunch-9t9bt): the round
+        trips grow with the chunks, not with the issues. Any other flag set
+        is refused -- the host runs exactly these three.
+        """
+        flags = [w for w in rest if w.startswith("-")]
+        ids = [w for w in rest if not w.startswith("-")]
+        if sorted(flags) != sorted(beads_relay.SHOW_MANY_FLAGS) or not ids:
+            raise self._refuse(["show", *rest], "show's flags must be exactly "
+                               + " ".join(beads_relay.SHOW_MANY_FLAGS))
+        out: list = []
+        step = beads_relay.SHOW_MANY_MAX
+        for at in range(0, len(ids), step):
+            doc = await self._new_op("show.many", {"ids": ids[at:at + step]})
+            out.extend(_envelope_rows(doc))
+        return out
+
+    async def _ready_parent(self, rest: List[str]) -> list:
+        """``milestone.ready_args``'s fixed query, and only that one."""
+        parent = rest[1] if len(rest) > 1 else ""
+        if (parent.startswith("-") or not parent
+                or rest != ["--parent", parent, "--unassigned", "--type", "task",
+                            "--sort", "priority"]):
+            raise self._refuse(["ready", *rest], "the only remote ready is "
+                               "`ready --parent <epic> --unassigned --type task "
+                               "--sort priority`")
+        return _envelope_rows(await self._new_op("ready.parent", {"parent": parent}))
+
+    async def _list_labelled(self, rest: List[str]) -> dict:
+        """``list ... --label X``: the whole board, filtered here.
+
+        ``bd serve``'s list query has no label key this module can name with
+        evidence, and dropping ``--label`` answered the whole board as if it
+        were the labelled rows (claunch-9t9bt, found by the milestone
+        end-to-end test). The board is read in full (``limit=0``) and cut to
+        the rows that carry every asked label, then to the asked limit. A
+        row without a ``labels`` field is an error: filtering it out would
+        answer "no such rows" for a host that did not say.
+        """
+        labels: List[str] = []
+        others: List[str] = []
+        it = iter(rest)
+        for word in it:
+            if word == "--label":
+                labels.append(next(it, ""))
+            elif word.startswith("--label="):
+                labels.append(word.split("=", 1)[1])
+            else:
+                others.append(word)
+        payload = _list_payload(others)
+        limit = payload.get("limit") or 0
+        payload["limit"] = 0
+        rows = _envelope_rows(await self._call("list", payload))
+        if any("labels" not in r for r in rows):
+            raise RemoteUnavailable(
+                f"board {self.board!r}: the host's list answered rows without "
+                f"labels, so `--label {' '.join(labels)}` cannot be applied")
+        kept = [r for r in rows if all(x in (r.get("labels") or []) for x in labels)]
+        return {"items": kept[:limit] if limit else kept}
+
+    #: The operations claunch-9t9bt added on the board host. A host that runs
+    #: older code refuses them by name; that refusal is turned into "upgrade
+    #: the host" here rather than answered with a per-issue fallback.
+    NEW_OPERATIONS = ("show.many", "ready.parent", "dep.remove")
+
+    async def _new_op(self, op: str, payload: dict) -> dict:
+        try:
+            return await self._call(op, payload)
+        except cli_beads.BeadsError as exc:
+            raise self._old_host(op, exc) or exc
+
+    def _old_host(self, op: str, exc: BaseException) -> Optional[cli_beads.BeadsError]:
+        """The "upgrade the host" error, when ``exc`` is an old host's refusal
+        of ``op``; ``None`` otherwise."""
+        text = str(exc)
+        if f"{op!r}" not in text or not (
+                "is not one of the board operations" in text
+                or "does not carry the" in text):
+            return None
+        self._reason = (
+            f"board host {self.machine} does not know the {op} operation: the "
+            f"host must be upgraded to new claunch code (claunch-9t9bt) before "
+            f"board {self.board!r} can be read or written this way — {text}")
+        return RemoteUnavailable(self._reason)
 
     async def _show_many(self, rest: List[str]) -> list:
         ids = [w for w in rest if not w.startswith("-")]
