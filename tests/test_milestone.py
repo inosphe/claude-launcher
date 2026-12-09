@@ -9,6 +9,7 @@ and the fixed ready query returns no grandchild.
 from __future__ import annotations
 
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -670,6 +671,10 @@ def repo(tmp_path):
             "scratch": scratch}
 
 
+#: A temporary candidate/base checkout in ``git worktree list`` (claunch-5psuz).
+_TEMP_CHECKOUT = re.compile(r"[\\/][cb]-[0-9a-f]{6}\s")
+
+
 def _py(code: str) -> str:
     """A shell command running ``code`` under this interpreter.
 
@@ -718,7 +723,7 @@ def test_a_failing_candidate_leaves_the_ref_and_the_scope(repo):
     assert b.rows["s1"]["comments"][-1].startswith(f"MERGE CANDIDATE FAILED: @ {head[:12]}")
     # The temporary candidate worktree is gone.
     assert list(repo["scratch"].iterdir()) == []
-    assert "cand-" not in git(repo["wt"], "worktree", "list")
+    assert not _TEMP_CHECKOUT.search(git(repo["wt"], "worktree", "list"))
 
 
 def test_a_passing_candidate_moves_the_branch_closes_and_records_three_shas(repo):
@@ -2429,7 +2434,7 @@ def test_a_test_that_fails_on_the_branch_alone_is_not_the_scopes_failure(repo):
     assert b.rows["s1"]["status"] == "open"
     assert git(repo["wt"], "rev-parse", "HEAD") == head
     assert list(repo["scratch"].iterdir()) == []
-    assert "base-" not in git(repo["wt"], "worktree", "list")
+    assert not _TEMP_CHECKOUT.search(git(repo["wt"], "worktree", "list"))
 
 
 def test_a_failure_the_branch_alone_passes_is_counted_and_says_so(repo):
@@ -2575,7 +2580,7 @@ def test_a_failing_create_hook_is_stage_setup_and_not_counted(repo):
     assert "hook refused" in out["why"]
     assert b.rows["s1"]["comments"][-1].startswith(f"CANDIDATE SETUP FAILED: @ {head[:12]}")
     assert git(repo["wt"], "rev-parse", "HEAD") == head
-    assert "base-" not in git(repo["wt"], "worktree", "list")
+    assert not _TEMP_CHECKOUT.search(git(repo["wt"], "worktree", "list"))
 
 
 def test_the_integration_worktree_is_made_by_the_create_hook(tmp_path):
@@ -2611,7 +2616,8 @@ def test_a_block_cloning_hook_gets_checkouts_beside_the_repository(repo, monkeyp
     assert out["stage"] == "test-base"
     where = worktree_mod.worktrees_dir(main)
     assert [p.parent for p in seen] == [where, where]
-    assert seen[0].name.startswith("cand-s1-") and seen[1].name.startswith("base-")
+    assert re.fullmatch(r"c-[0-9a-f]{6}", seen[0].name)
+    assert re.fullmatch(r"b-[0-9a-f]{6}", seen[1].name)
     assert not any(p.exists() for p in seen)
     assert list(repo["scratch"].iterdir()) == []
 
@@ -2645,3 +2651,123 @@ def test_a_same_volume_path_or_a_plain_hook_keeps_the_asked_directory(tmp_path, 
     _hooked({"main": main}, cow=True)
     out = milestone.ensure_worktree({**PLANNER, "repo": str(main)}, str(tmp_path / "wt"))
     assert out["worktree"] == str(tmp_path / "wt") and "moved_from" not in out
+
+
+
+# --------------------------------------------------------------------------- #
+# short checkout root, owner records, stale cleanup (claunch-5psuz)
+# --------------------------------------------------------------------------- #
+
+def _spy_checkouts(monkeypatch):
+    seen = []
+    real = milestone._temp_checkout
+
+    def spy(cwd, path, at):
+        seen.append(Path(path))
+        assert Path(path + milestone.OWNER_SUFFIX).is_file()
+        return real(cwd, path, at)
+
+    monkeypatch.setattr(milestone, "_temp_checkout", spy)
+    return seen
+
+
+def test_checkouts_go_under_the_short_root_with_short_names(repo, tmp_path, monkeypatch):
+    seen = _spy_checkouts(monkeypatch)
+    root = tmp_path / "cm"
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    out = _integrate(b, repo, FAIL, checkout_root=str(root))
+    assert out["stage"] == "test-base"
+    assert [p.parent for p in seen] == [root, root]
+    assert re.fullmatch(r"c-[0-9a-f]{6}", seen[0].name)
+    assert re.fullmatch(r"b-[0-9a-f]{6}", seen[1].name)
+    assert out["checkout"] == {"root": str(root), "path": str(seen[0]),
+                               "path_len": len(str(seen[0]))}
+    assert out["base"]["checkout"]["path"] == str(seen[1])
+    # Both checkouts and their owner records are gone.
+    assert list(root.iterdir()) == []
+    assert list(repo["scratch"].iterdir()) == []
+
+
+def test_a_test_base_answer_carries_the_candidates_tail(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    fail = _py("import sys; print('candidate says why'); sys.exit(3)")
+    out = _integrate(b, repo, fail)
+    assert out["stage"] == "test-base" and out["exit"] == 3
+    assert out["command"] == fail and "candidate says why" in out["tail"]
+
+
+def test_a_root_that_cannot_be_made_falls_back_to_scratch_and_says_so(repo, tmp_path):
+    blocker = tmp_path / "a-file"
+    blocker.write_text("x", encoding="utf-8")
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    out = _integrate(b, repo, BOTH_PASS, checkout_root=str(blocker / "cm"))
+    assert out["result"] == "merged"
+    assert out["checkout"]["root"] == str(repo["scratch"])
+    assert out["checkout"]["fallback"].startswith(f"cannot use {blocker / 'cm'}")
+
+
+def _leftover(repo, root, name, *, pid, age, host=None):
+    """A checkout an interrupted integrate left: registered, with an owner
+    record ``age`` seconds old naming ``pid``."""
+    import socket
+    import time
+
+    path = root / name
+    git(repo["wt"], "worktree", "add", "--detach", str(path), "HEAD")
+    (root / (name + milestone.OWNER_SUFFIX)).write_text(json.dumps(
+        {"pid": pid, "host": host or socket.gethostname(), "session": "s0",
+         "started": time.time() - age}), encoding="utf-8")
+    return path
+
+
+def _dead_pid():
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    return proc.pid
+
+
+def test_a_dead_owners_old_checkout_is_cleaned_and_nothing_else(repo, tmp_path):
+    root = tmp_path / "cm"
+    root.mkdir()
+    old = 3600 + milestone.STALE_SLACK + 60
+    dead = _dead_pid()
+    gone = _leftover(repo, root, "c-aaaaaa", pid=dead, age=old)
+    live = _leftover(repo, root, "c-bbbbbb", pid=os.getpid(), age=old)
+    young = _leftover(repo, root, "b-cccccc", pid=dead, age=60)
+    elsewhere = _leftover(repo, root, "b-dddddd", pid=dead, age=old, host="another-host")
+    unowned = root / "c-eeeeee"
+    git(repo["wt"], "worktree", "add", "--detach", str(unowned), "HEAD")
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    out = _integrate(b, repo, BOTH_PASS, checkout_root=str(root))
+    assert out["result"] == "merged"
+    assert out["checkout"]["cleaned"] == [str(gone)]
+    assert not gone.exists() and not (root / ("c-aaaaaa" + milestone.OWNER_SUFFIX)).exists()
+    for kept in (live, young, elsewhere, unowned):
+        assert kept.is_dir(), kept
+    listed = git(repo["wt"], "worktree", "list")
+    assert "c-aaaaaa" not in listed and "c-bbbbbb" in listed
+
+
+def test_checkout_root_reads_the_setting(monkeypatch, tmp_path):
+    from claude_launcher import config, store
+
+    monkeypatch.setattr(store, "daemon_config", lambda: {"milestone_checkout_dir": ""})
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert milestone.checkout_root() == "C:/cm"
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert milestone.checkout_root() == ""
+    monkeypatch.setattr(store, "daemon_config", lambda: {"milestone_checkout_dir": "cm"})
+    assert milestone.checkout_root() == str(config.launcher_home() / "cm")
+    monkeypatch.setattr(store, "daemon_config",
+                        lambda: {"milestone_checkout_dir": str(tmp_path / "x")})
+    assert milestone.checkout_root() == str(tmp_path / "x")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="drive letters")
+def test_a_root_moves_to_the_repositorys_drive_for_a_cow_hook():
+    assert milestone._on_drive("C:/cm", "F:") == "F:\\cm"
+    assert milestone._on_drive("C:/cm", "") == "C:/cm"
