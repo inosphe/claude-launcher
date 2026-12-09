@@ -1,0 +1,398 @@
+"""``claunch milestone unlock ...`` -- resolving a locked scope (claunch-6m94o).
+
+A scope locks when its design is given up because a state it builds on is not
+in the code yet (shelter-zero-2-2ne: gds6 recorded the give-up as
+``blocker_kind = "missing_prerequisite"``). gds6-0qw1.13 lets the scheduler
+close that design run and move the scope after the scopes it needs, or out of
+the milestone (:mod:`planner_scheduler`). This module is claunch's side of
+it: when the scheduler may call those on its own, how often, and what the
+board records.
+
+The policy is code, not workflow prose: every write is first sent as a dry
+run, :func:`judge` reads that answer, and only an allowed call is sent for
+real. A call outside the discretion raises :class:`NeedsUser` with nothing
+written -- the scheduler then holds the scope, asks the user with a hold card
+and calls again with ``approved_by``.
+
+Discretion (no question to the user) needs all of:
+
+* the scope is not held and not waiting on a decision (a question is open);
+* ``abandon``: the dry run's ``before.give_up.blocker_kind`` is
+  :data:`ABANDON_BLOCKER` (s6451 th-cfea91 m-28036dbd);
+* ``move-after``: at most :data:`AFTER_MAX` ``after`` frames, each among the
+  first :data:`CANDIDATES_TOP` of gds6's prereq candidates; no ``milestone`` is named and the answer does not change the milestone
+  (:data:`MILESTONE_CHANGE_ON_DISCRETION`);
+* ``defer`` only when :data:`DEFER_ON_DISCRETION`;
+* the scope has had no discretionary action of that kind before
+  (:data:`PER_SCOPE`, reverted ones counted -- no back and forth) and at most
+  :data:`PER_MILESTONE` scopes of the milestone have had one.
+
+The order is gds6's: close the abandoned run first, then move or defer (a
+move or defer with a run open answers ``409 open_runs``).
+
+Nothing here answers a person's question: gds6 refuses ``close-abandoned``
+on a run waiting on one (``409 waiting_human``), and so does :func:`judge`
+on a scope with the decision-wait label.
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Dict, List, Optional
+
+from . import milestone, planner_scheduler
+from .milestone import MilestoneError
+
+#: The board comment of one recorded gds6 scheduler action.
+ACTION = "SCHEDULER ACTION"
+#: The board comment of a reverted one.
+REVERTED = "SCHEDULER ACTION REVERTED"
+#: The epic's comment when a scope leaves (or comes back to) the milestone.
+SCOPE_LEFT = "SCOPE LEFT MILESTONE"
+SCOPE_BACK = "SCOPE BACK IN MILESTONE"
+#: ``approved by`` of an action the scheduler took on its own.
+DISCRETION = "discretion"
+
+#: The give-up kind the scheduler may close a design run for on its own.
+ABANDON_BLOCKER = "missing_prerequisite"
+#: User decisions 1-a / 2-a (th-cfea91 m-aa15dc48), pending. Until the user
+#: answers, both go to the user: a move that changes the milestone and a
+#: defer. Each constant flips on its own (1-a, recommended by s1433 and
+#: s6451, would flip MILESTONE_CHANGE_ON_DISCRETION).
+DEFER_ON_DISCRETION = False
+MILESTONE_CHANGE_ON_DISCRETION = False
+#: A discretionary move-after goes after at most this many scopes, each one
+#: of the first this-many prereq candidates in gds6's order (most shared
+#: anchors first). Which ones -- the give-up's needed_action against the
+#: titles -- is the scheduler's choice; the command enforces only these two
+#: (s1433 th-cfea91 m-30bb1114: 2ne had 117 candidates, and going after all
+#: of them puts it at the end).
+CANDIDATES_TOP = 10
+AFTER_MAX = 3
+#: Discretionary actions of one kind (close-abandoned; move-after|defer) per scope.
+PER_SCOPE = 1
+#: Scopes of one milestone that may have a discretionary action.
+PER_MILESTONE = 5
+
+OPS = {"abandon": "close-abandoned", "move-after": "move-after", "defer": "defer"}
+#: The kinds gds6 can revert.
+REVERTIBLE = ("defer", "move-after")
+
+EXIT = {"ok": 0, "refused": 1, "unreachable": 2, "ask": 3, "usage": 64}
+
+_ACTION_LINE = re.compile(rf"^{ACTION} (\S+) (\S+)")
+_REVERTED_LINE = re.compile(rf"^{REVERTED} (\S+)")
+
+
+class NeedsUser(Exception):
+    """The call is outside the scheduler's discretion; nothing was written.
+    ``dry`` is gds6's dry-run answer (``None`` when the refusal came first)."""
+
+    def __init__(self, why: str, dry: Optional[dict] = None):
+        super().__init__(why)
+        self.dry = dry
+
+
+# --------------------------------------------------------------------------- #
+# reading the board
+# --------------------------------------------------------------------------- #
+
+def _ids(row: dict) -> List[str]:
+    """The issues ``row`` waits on, from whichever shape the board answered."""
+    out = [str(x) for x in row.get("blocked_by") or []]
+    for d in row.get("dependencies") or []:
+        if isinstance(d, dict) and d.get("dependency_type", "blocks") == "blocks":
+            out.append(str(d.get("id") or d.get("depends_on_id") or ""))
+    return [x for x in out if x]
+
+
+def target(board, name: str, scope: str) -> dict:
+    """``{row, frame, epic, check, frames}``: the scope, its planner frame,
+    the epic, the human check's id and every framed scope's ``{frame: id}``."""
+    row = milestone._scope(board, name, scope)
+    epic = milestone.find_epic(board, name)
+    kids = milestone.children(board, name, epic["id"])
+    checks = [r for r in kids if milestone.is_check(r)]
+    frames = {milestone._frame_of(r, name): r["id"] for r in kids
+              if milestone.is_scope(r) and milestone._frame_of(r, name)}
+    return {"row": row, "frame": milestone._frame_of(row, name), "epic": epic["id"],
+            "check": checks[0]["id"] if checks else "", "frames": frames}
+
+
+def design_run(board, scope: str) -> str:
+    """The scope's newest design run id (its last ``DESIGN <run> @ ...``)."""
+    run = ""
+    for t in milestone._comments(board, scope):
+        m = milestone._DESIGN_LINE.match(t)
+        if m and m.group(1) != "direct":
+            run = m.group(1)
+    return run
+
+
+def records(texts: List[str]) -> List[dict]:
+    """The recorded actions in a scope's comments, oldest first:
+    ``{kind, action_id, approved_by, board, reverted}``."""
+    out: List[dict] = []
+    reverted = set()
+    for t in texts:
+        m = _REVERTED_LINE.match(t)
+        if m:
+            reverted.add(m.group(1))
+            continue
+        m = _ACTION_LINE.match(t)
+        if m:
+            f = milestone._fields(t)
+            out.append({"kind": m.group(1), "action_id": m.group(2),
+                        "approved_by": f.get("approved by", ""),
+                        "board": [x for x in f.get("board", "").split("; ") if x and x != "-"]})
+    for r in out:
+        r["reverted"] = r["action_id"] in reverted
+    return out
+
+
+def _discretionary(rec: dict) -> bool:
+    return rec["approved_by"] == DISCRETION
+
+
+def _scopes_used(board, name: str, frames: Dict[str, str]) -> List[str]:
+    """Scopes of the milestone with a discretionary action on record."""
+    return [sid for sid in frames.values()
+            if any(_discretionary(r) for r in records(milestone._comments(board, sid)))]
+
+
+# --------------------------------------------------------------------------- #
+# the policy
+# --------------------------------------------------------------------------- #
+
+def milestone_changed(answer: dict) -> bool:
+    """Whether a defer or move-after answer takes the scope out of its
+    milestone: gds6's ``milestone_changed``, or a ``before``/``after`` pair
+    whose milestone or membership differ."""
+    if answer.get("milestone_changed"):
+        return True
+    b, a = answer.get("before"), answer.get("after")
+    if not isinstance(b, dict) or not isinstance(a, dict):
+        return False
+    if a.get("in_milestone") is False:
+        return True
+    return "milestone" in a and a.get("milestone") != b.get("milestone")
+
+
+def judge(op: str, *, row: dict, dry: dict, after: List[str], milestone_arg: str,
+          candidates: Optional[List[dict]], history: List[dict], scopes_used: List[str],
+          scope: str) -> str:
+    """``""`` when the scheduler may make this call on its own, else why it
+    may not (a person decides)."""
+    labels = milestone._labels(row)
+    if milestone.LABEL_HOLD in labels:
+        return "the scope is held: a question to the user about it is open"
+    if milestone.LABEL_DECISION in labels:
+        return "the scope waits on a decision: the answer is a person's"
+    kind = OPS[op]
+    if op == "abandon":
+        before = dry.get("before") if isinstance(dry.get("before"), dict) else {}
+        give_up = before.get("give_up") if isinstance(before.get("give_up"), dict) else {}
+        blocker = str(give_up.get("blocker_kind") or "")
+        if blocker != ABANDON_BLOCKER:
+            return (f"the design was given up for {blocker or 'no recorded reason'}, "
+                    f"not {ABANDON_BLOCKER}")
+    elif op == "defer":
+        if not DEFER_ON_DISCRETION:
+            return "a defer takes the scope out of the milestone: the user decides"
+    else:
+        if milestone_arg:
+            return "moving the scope to another milestone: the user decides"
+        if len(after) > AFTER_MAX:
+            return (f"{len(after)} scopes to go after (limit {AFTER_MAX}): "
+                    "the user decides")
+        top = [str(c.get("frame_id") or "") for c in (candidates or [])[:CANDIDATES_TOP]]
+        stray = [f for f in after if f not in top]
+        if stray:
+            return (f"not among the top {CANDIDATES_TOP} prereq candidates of this scope: "
+                    f"{', '.join(stray)}")
+    if op != "abandon" and milestone_changed(dry) and not MILESTONE_CHANGE_ON_DISCRETION:
+        return "the answer changes the milestone (milestone_changed): the user decides"
+    same = [r for r in history if _discretionary(r)
+            and (r["kind"] == kind if kind == "close-abandoned"
+                 else r["kind"] in ("move-after", "defer"))]
+    if len(same) >= PER_SCOPE:
+        return (f"the scope already had {len(same)} discretionary {kind} action(s) "
+                f"(limit {PER_SCOPE}): the user decides")
+    if scope not in scopes_used and len(scopes_used) >= PER_MILESTONE:
+        return (f"{len(scopes_used)} scopes of this milestone already had a discretionary "
+                f"action (limit {PER_MILESTONE}): the user decides")
+    return ""
+
+
+# --------------------------------------------------------------------------- #
+# acting
+# --------------------------------------------------------------------------- #
+
+def _line(value) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True) if value is not None else "-"
+
+
+def audit_text(answer: dict, *, reason: str, caller: str, approved_by: str,
+               effects: List[str]) -> str:
+    target_line = (f"run {answer['run_id']}" if answer.get("run_id")
+                   else f"frame {answer.get('frame_id') or '-'}")
+    return "\n".join([
+        f"{ACTION} {answer.get('kind')} {answer.get('action_id')} — {reason}",
+        f"- caller: {caller}",
+        f"- target: {target_line}",
+        f"- before: {_line(answer.get('before'))}",
+        f"- after: {_line(answer.get('after'))}",
+        f"- request: {answer.get('request_id') or '-'}",
+        f"- revertible: {'yes' if answer.get('revertible') else 'no'}",
+        f"- approved by: {approved_by or DISCRETION}",
+        f"- board: {'; '.join(effects) or '-'}",
+    ])
+
+
+def _dest(answer: dict) -> str:
+    a = answer.get("after") if isinstance(answer.get("after"), dict) else {}
+    if a.get("in_milestone") is False:
+        return "OUT"
+    return str(a.get("milestone") or "OUT")
+
+
+def _frames(tgt: dict, after: List[str]) -> List[str]:
+    """``after`` as frames: a scope id of this milestone is its frame."""
+    return [next((f for f, i in tgt["frames"].items() if i == x), x) for x in after]
+
+
+def act(board, name: str, op: str, scope: str, *, reason: str, conn: dict,
+        after: Optional[List[str]] = None, milestone_arg: str = "", run: str = "",
+        approved_by: str = "", request_id: str = "", dry_only: bool = False,
+        caller: str = "", client=planner_scheduler, opener=None) -> dict:
+    """One defer / move-after / abandon on ``scope``: dry run, :func:`judge`
+    (skipped when ``approved_by`` names who approved), the real call, the
+    board's audit comment and its board effects. Raises :class:`NeedsUser`
+    when the call is outside the discretion, with nothing written."""
+    if op not in OPS:
+        raise MilestoneError(f"unlock: unknown op {op!r} ({', '.join(OPS)})")
+    reason = planner_scheduler.check_reason(reason)
+    caller = caller or planner_scheduler.caller_name()
+    tgt = target(board, name, scope)
+    row = tgt["row"]
+    if row.get("status") == "closed":
+        raise MilestoneError(f"{scope}: closed")
+    kw = {"caller": caller, "reason": reason}
+    if opener is not None:
+        kw["opener"] = opener
+    after_frames: List[str] = []
+    if op == "abandon":
+        run = run or design_run(board, scope)
+        if not run:
+            raise MilestoneError(f"{scope}: no design run on record (DESIGN <run> @ …); "
+                                 "pass --run")
+        send = lambda **k: client.close_abandoned(conn, run, **k)  # noqa: E731
+    else:
+        if not tgt["frame"]:
+            raise MilestoneError(f"{scope}: a direct scope has no planner frame")
+        if op == "defer":
+            send = lambda **k: client.defer(conn, tgt["frame"], **k)  # noqa: E731
+        else:
+            after_frames = _frames(tgt, list(after or []))
+            if not after_frames:
+                raise MilestoneError("move-after: --after is required")
+            send = lambda **k: client.move_after(  # noqa: E731
+                conn, tgt["frame"], after_frames, milestone=milestone_arg, **k)
+    rid = request_id or planner_scheduler.new_request_id(caller)
+    # The dry run gets its own id: the real call must not be answered with
+    # the dry run's answer by gds6's idempotency.
+    dry = send(request_id=f"{rid}:dry", dry_run=True, **kw)
+    if not approved_by:
+        candidates = None
+        if op == "move-after":
+            ckw = {"opener": opener} if opener is not None else {}
+            candidates = client.prereq_candidates(conn, tgt["frame"], **ckw)
+        history = records(milestone._comments(board, scope))
+        why = judge(op, row=row, dry=dry, after=after_frames, milestone_arg=milestone_arg,
+                    candidates=candidates, history=history,
+                    scopes_used=_scopes_used(board, name, tgt["frames"]), scope=scope)
+        if why:
+            raise NeedsUser(why, dry)
+    if dry_only:
+        return {"scope": scope, "op": op, "dry_run": dry, "written": False}
+    real = send(request_id=rid, **kw)
+    changed = op != "abandon" and milestone_changed(real)
+    effects: List[str] = []
+    if changed:
+        effects.append(f"left {_dest(real)}")
+    elif op == "move-after":
+        have = set(_ids(row))
+        for f in after_frames:
+            other = tgt["frames"].get(f)
+            if other and other != scope and other not in have:
+                effects.append(f"dep+{other}")
+    board.comment(scope, audit_text(real, reason=reason, caller=caller,
+                                    approved_by=approved_by, effects=effects))
+    for e in effects:
+        if e.startswith("dep+"):
+            board.dep_add(scope, e[4:])
+    if changed:
+        _leave(board, tgt, scope, real)
+    return {"scope": scope, "op": op, "answer": real, "milestone_changed": changed,
+            "board": effects, "written": True}
+
+
+def _leave(board, tgt: dict, scope: str, answer: dict) -> None:
+    """The scope left the milestone: closed on the board, no longer waited on
+    by the human check, and the epic says so."""
+    aid = answer.get("action_id")
+    board.close(scope, f"{SCOPE_LEFT} → {_dest(answer)} ({aid})")
+    if tgt["check"]:
+        check = board.show(tgt["check"])
+        deps = _ids(check)
+        if not deps or scope in deps:
+            board.dep_remove(tgt["check"], scope)
+    board.comment(tgt["epic"], f"{SCOPE_LEFT} {scope} → {_dest(answer)} ({aid})")
+
+
+def _find(board, name: str, action_id: str) -> tuple:
+    epic = milestone.find_epic(board, name)
+    for r in milestone.children(board, name, epic["id"]):
+        if not milestone.is_scope(r):
+            continue
+        for rec in records(milestone._comments(board, r["id"])):
+            if rec["action_id"] == action_id:
+                return r["id"], rec
+    raise MilestoneError(f"{action_id}: no {ACTION} with that id on this milestone's scopes")
+
+
+def revert(board, name: str, action_id: str, *, reason: str, conn: dict,
+           approved_by: str = "", caller: str = "", client=planner_scheduler,
+           opener=None) -> dict:
+    """Revert a recorded defer or move-after and undo its board effects. The
+    scheduler may revert its own discretionary action; one a person approved
+    needs ``approved_by``."""
+    reason = planner_scheduler.check_reason(reason)
+    caller = caller or planner_scheduler.caller_name()
+    scope, rec = _find(board, name, action_id)
+    if rec["reverted"]:
+        raise MilestoneError(f"{action_id}: already reverted")
+    if rec["kind"] not in REVERTIBLE:
+        raise MilestoneError(f"{action_id}: a {rec['kind']} cannot be reverted "
+                             f"(gds6 reverts {', '.join(REVERTIBLE)})")
+    if not approved_by and not _discretionary(rec):
+        raise NeedsUser(f"{action_id} was approved by {rec['approved_by']}: "
+                        "reverting it is the user's decision")
+    kw = {"caller": caller, "reason": reason}
+    if opener is not None:
+        kw["opener"] = opener
+    out = client.revert(conn, action_id, **kw)
+    tgt = target(board, name, scope) if any(e.startswith("left") for e in rec["board"]) \
+        else None
+    board.comment(scope, f"{REVERTED} {action_id} by {out.get('action_id') or '-'} — {reason}"
+                         f"\n- caller: {caller}\n- approved by: {approved_by or DISCRETION}")
+    for e in rec["board"]:
+        if e.startswith("dep+"):
+            board.dep_remove(scope, e[4:])
+        elif e.startswith("left"):
+            board.reopen(scope)
+            if tgt and tgt["check"]:
+                board.dep_add(tgt["check"], scope)
+            if tgt:
+                board.comment(tgt["epic"], f"{SCOPE_BACK} {scope} ({action_id} reverted)")
+    return {"scope": scope, "action_id": action_id, "answer": out, "board": rec["board"]}

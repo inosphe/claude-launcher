@@ -285,9 +285,11 @@ BOARD_CALL_ALLOWED: Tuple[dict, ...] = (
     {
         "verb": "dep",
         "call_sites": "code",
-        "where": "daemon/beads.py:2997,:3225; workspec_import.py:191,197",
+        "where": "daemon/beads.py:2997,:3225; workspec_import.py:191,197; "
+                 "milestone.py CliBoard.dep_add/dep_remove",
         "why": "parent-child and blocks edges -- read as ``dep list``, "
-               "written as ``dep add``",
+               "written as ``dep add`` and, for a scope that left its "
+               "milestone (claunch-6m94o), ``dep remove``",
     },
     {
         "verb": "batch",

@@ -348,6 +348,90 @@ def _cmd_gds6(args) -> int:
                               lambda line: print(line, file=sys.stderr))
 
 
+def _cmd_unlock(args) -> int:
+    """gds6 scheduler actions on a locked scope (claunch-6m94o): exit 0 done,
+    1 refused (gds6 or the board), 2 unreachable, 3 outside the scheduler's
+    discretion (nothing written: hold the scope and ask the user), 64 usage."""
+    from . import milestone_gds6, milestone_unlock as mu, planner_scheduler as ps
+    from .planner_http import Refused, Unreachable
+    err = lambda line: print(line, file=sys.stderr)  # noqa: E731
+
+    def fail(result: str, msg: str, **extra) -> int:
+        if args.json:
+            print(json.dumps({"ok": False, "result": result, "error": msg, **extra},
+                             ensure_ascii=False, indent=2))
+        err(f"{result}: {msg}")
+        return mu.EXIT[result]
+    try:
+        board = _board(args)
+        planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
+        conn = milestone_gds6.connection(planner)
+    except (milestone.MilestoneError, milestone_gds6.Usage) as exc:
+        return fail("usage", str(exc))
+    op, caller = args.op, ps.caller_name()
+    try:
+        if op == "candidates":
+            tgt = mu.target(board, args.spec, args.scope)
+            if not tgt["frame"]:
+                return fail("usage", f"{args.scope}: a direct scope has no planner frame")
+            rows = ps.prereq_candidates(conn, tgt["frame"])
+            for r in rows:
+                r["scope"] = tgt["frames"].get(str(r.get("frame_id") or ""), "")
+            _emit(args, {"ok": True, "scope": args.scope, "frame": tgt["frame"],
+                         "candidates": rows},
+                  "\n".join(f"{r.get('frame_id')} {r.get('scope') or '-'} "
+                            f"{r.get('milestone')} #{r.get('position')} "
+                            f"anchors {r.get('shared_anchors')} {r.get('title') or ''}".rstrip()
+                            for r in rows)
+                  or "no prereq candidates")
+            return 0
+        if op == "actions":
+            frame = mu.target(board, args.spec, args.scope)["frame"] if args.scope else ""
+            out = ps.actions(conn, frame_id=frame, run_id=args.run, limit=args.limit,
+                             before=args.before)
+            rows = out.get("actions") if isinstance(out.get("actions"), list) else []
+            _emit(args, {"ok": True, **out},
+                  "\n".join(f"{r.get('action_id')} {r.get('kind')} "
+                            f"{r.get('frame_id') or r.get('run_id')} {r.get('caller')}"
+                            f"{' reverted' if r.get('reverted') else ''}"
+                            for r in rows if isinstance(r, dict))
+                  + (f"\nnext: {out['next']}" if out.get("next") else "")
+                  or "no actions")
+            return 0
+        if not args.reason:
+            return fail("usage", f"{op}: --reason is required")
+        if op == "revert":
+            out = mu.revert(board, args.spec, args.scope, reason=args.reason, conn=conn,
+                            approved_by=args.approved_by, caller=caller)
+            _emit(args, {"ok": True, **out},
+                  f"{out['scope']}: {args.scope} reverted"
+                  + (f" (board: {'; '.join(out['board'])})" if out["board"] else ""))
+            return 0
+        out = mu.act(board, args.spec, op, args.scope, reason=args.reason, conn=conn,
+                     after=args.after, milestone_arg=args.milestone, run=args.run,
+                     approved_by=args.approved_by, request_id=args.request_id,
+                     dry_only=args.dry_run, caller=caller)
+    except mu.NeedsUser as exc:
+        return fail("ask", str(exc), dry_run=exc.dry)
+    except Unreachable as exc:
+        return fail("unreachable", str(exc) or "no answer")
+    except Refused as exc:
+        return fail("refused", str(exc), code=ps.code_of(exc), body=exc.body)
+    except ValueError as exc:   # a reason gds6 would refuse, a path outside the contract
+        return fail("usage", str(exc))
+    except milestone.MilestoneError as exc:
+        return fail("refused", str(exc))
+    if not out["written"]:
+        _emit(args, {"ok": True, **out}, f"{args.scope}: {op} allowed (dry run, nothing written)")
+        return 0
+    ans = out["answer"]
+    _emit(args, {"ok": True, **out},
+          f"{args.scope}: {ans.get('kind')} {ans.get('action_id')}"
+          + (" — left the milestone" if out["milestone_changed"] else "")
+          + (f" (board: {'; '.join(out['board'])})" if out["board"] else ""))
+    return 0
+
+
 @_run
 def _cmd_request(args) -> int:
     """One user addition request (claunch-pirmt): ``open`` records it once,
@@ -587,3 +671,30 @@ def register(sub) -> None:
     s.add_argument("--timeout", type=float, default=1800,
                    help="wait: seconds before exit 5")
     s.add_argument("--poll", type=float, default=5.0, help="wait: seconds between reads")
+    s = verb("unlock", _cmd_unlock,
+             "resolve a locked scope through gds6's scheduler actions (claunch-6m94o): "
+             "abandon (close its given-up design run), move-after, defer, revert, and "
+             "the reads actions, candidates. A write is dry-run first and sent only "
+             "inside the scheduler's discretion or with --approved-by; exit 0 done, "
+             "1 refused, 2 unreachable, 3 the user decides (nothing written), 64 usage. "
+             "Nothing here answers a decision")
+    s.add_argument("op", choices=("abandon", "move-after", "defer", "revert", "actions",
+                                  "candidates"))
+    s.add_argument("scope", nargs="?", default="",
+                   help="the scope id (revert: the action id; actions: optional)")
+    s.add_argument("--reason", default="", help="writes: why (1..500 characters)")
+    s.add_argument("--after", nargs="+", default=[],
+                   help="move-after: the scopes (or frame ids) it goes after")
+    s.add_argument("--milestone", default="",
+                   help="move-after: another milestone (always the user's decision)")
+    s.add_argument("--run", default="",
+                   help="abandon: the design run (default: the scope's DESIGN run); "
+                        "actions: filter by run")
+    s.add_argument("--approved-by", default="",
+                   help="who approved a call outside the discretion (a hold card's answer)")
+    s.add_argument("--request-id", default="",
+                   help="idempotency key: the same value answers gds6's first answer")
+    s.add_argument("--dry-run", action="store_true",
+                   help="dry run and judge only; nothing is written")
+    s.add_argument("--limit", type=int, default=0, help="actions: how many")
+    s.add_argument("--before", default="", help="actions: the cursor (next) to page from")
