@@ -1401,14 +1401,14 @@ class ThreadStore:
                 tid = "th-" + secrets.token_hex(3)
             now = _now()
             db.execute(
-                "INSERT INTO threads (id, session, title, opened_by, qa, quote, muted, created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO threads (id, session, title, opened_by, qa, quote, muted, created_at, updated_at, typed_seq) "
+                "VALUES (?,?,?,?,?,?,?,?,?,0)",
                 (tid, session, title, _author(actor), qa, quote, as_flag(muted), now, now),
             )
             if guest is not None:
                 # ``invited_by`` as :meth:`invite` writes it: "user" for the
                 # dashboard, the opening session's name otherwise.
-                db.execute("INSERT INTO guests (thread, session, invited_by, invited_at) VALUES (?,?,?,?)",
+                db.execute("INSERT INTO guests (thread, session, invited_by, invited_at, typed_seq) VALUES (?,?,?,?,0)",
                            (tid, guest, actor, now))
             message = (self._append(db, self._row(db, tid), actor, body, images, files=files)
                        if body or images or files else None)
@@ -1487,11 +1487,11 @@ class ThreadStore:
                 while db.execute("SELECT 1 FROM threads WHERE id = ?", (tid,)).fetchone():
                     tid = "th-" + secrets.token_hex(3)
                 db.execute(
-                    "INSERT INTO threads (id, session, title, opened_by, muted, created_at, updated_at) "
-                    "VALUES (?,?,?,?,?,?,?)",
+                    "INSERT INTO threads (id, session, title, opened_by, muted, created_at, updated_at, typed_seq) "
+                    "VALUES (?,?,?,?,?,?,?,0)",
                     (tid, child, title, AGENT, as_flag(muted), now, now),
                 )
-                db.execute("INSERT INTO guests (thread, session, invited_by, invited_at) VALUES (?,?,?,?)",
+                db.execute("INSERT INTO guests (thread, session, invited_by, invited_at, typed_seq) VALUES (?,?,?,?,0)",
                            (tid, parent, parent, now))
                 created = True
             message = (self._append(db, self._row(db, tid), parent, body, author=GUEST, guest=parent)
@@ -2021,9 +2021,11 @@ class ThreadStore:
         Only moves forward, and only for a reader of this thread (the owner
         or one of its guests) -- a session that is neither has no delivery
         from it to record. Called after a block is accepted for typing, not
-        when the post is stored: a message that waits in an exited session's
-        wake queue is typeable later, and moving the position now would lose
-        it (claunch-lzqdw)."""
+        when the post is stored. A block that waits in an exited or held
+        session's queue counts as accepted: its text, carried rows included,
+        is already in that queue and is typed when the session is back, so the
+        position moves with it and the same rows are not carried a second
+        time. A delivery that was refused moves nothing (claunch-lzqdw)."""
         try:
             seq = int(seq)
         except (TypeError, ValueError):

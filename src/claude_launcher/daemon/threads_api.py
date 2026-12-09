@@ -1075,9 +1075,11 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         default stands."""
         return reply_author(thread, reply_origin(thread, message))
 
-    def reply_depth(thread: dict, message: Optional[dict], limit: int = REPLY_WIDEN_DEPTH) -> int:
-        """How long a chain of replies ``message`` stands in, capped at
-        ``limit`` (claunch-lzqdw).
+    def reply_depth(thread: dict, message: Optional[dict], limit: int = REPLY_WIDEN_DEPTH + 1) -> int:
+        """How long a chain of replies ``message`` stands in, counted up to
+        ``limit`` (claunch-lzqdw). The default limit is one past
+        ``REPLY_WIDEN_DEPTH`` so that "deeper than the bound" is a value the
+        count can reach; capped at the bound itself it could never exceed it.
 
         Reply-all widens a reply's audience by what the message it answers
         reached. Two agents answering each other would then wake each other
@@ -2412,7 +2414,8 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             if t["session"] in route["targets"]:
                 tell(res, t["session"],
                      with_recipients(guest_wrote_text(t, res["message"], actor),
-                                     recipients_line(t, route["targets"], t["session"], actor)))
+                                     recipients_line(t, route["targets"], t["session"], actor)),
+                     thread=t["id"])
             await asyncio.to_thread(mention_delivery, res, t, actor, guest=True, route=route)
         else:
             await asyncio.to_thread(mention_delivery, res, t, actor, guest=False)

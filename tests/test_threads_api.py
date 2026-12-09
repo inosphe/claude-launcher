@@ -4173,3 +4173,46 @@ def test_the_rail_since_a_stale_stamp_gets_the_whole_answer(tmp_path):
         res = await req("GET", "/api/threads/rail?since=not-a-stamp")
         assert res["partial"] is False and set(res["sessions"]) == {"s1"}
         assert isinstance(res["stamp"], str)
+
+
+def test_reply_all_stops_fanning_out_after_the_depth_bound(tmp_path):
+    """claunch-lzqdw: with three guests the bound is visible. A nameless
+    reply widens to the quoted message's whole audience for
+    REPLY_WIDEN_DEPTH replies and then reaches only the author it quotes."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Bound"}))["thread"]["id"]
+        for g in ("s2", "s3", "s4"):
+            await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": g})
+        seed = await req("POST", f"/api/threads/{tid}/messages", {"text": "@s2 @s3 @s4 start"})
+        cur = seed["message"]["id"]
+
+        def counts():
+            return {n: len(s.delivered) for n, s in mgr.sessions.items()}
+
+        who = ["s2", "s3"]
+        widened = []
+        for i in range(9):
+            base = counts()
+            res = await req("POST", f"/api/threads/{tid}/messages",
+                            {"session": who[i % 2], "text": f"왕복 {i}", "reply_to": cur})
+            cur = res["message"]["id"]
+            widened.append(bool((res.get("mentions") or {}).get("reply")))
+        assert widened[:3] == [True, True, True]
+        assert not any(widened[3:]), widened
+    run(tmp_path, scenario, names=("s1", "s2", "s3", "s4"))
+
+
+def test_the_owner_carries_what_it_was_not_typed(tmp_path):
+    """claunch-lzqdw: the owner's typed position is open from the thread's
+    creation, so a message routed past it between two guests is carried into
+    the next block it is typed -- not only a guest's."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Owner"}))["thread"]["id"]
+        for g in ("s2", "s3"):
+            await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": g})
+        await req("POST", f"/api/threads/{tid}/messages", {"session": "s2", "text": "@s3 하나"})
+        await req("POST", f"/api/threads/{tid}/messages", {"session": "s2", "text": "@s3 둘"})
+        res = await req("POST", f"/api/threads/{tid}/messages", {"session": "s3", "text": "@s1 셋"})
+        assert res["carried"] == {"messages": 2, "more": 0}
+        assert "하나" in mgr.sessions["s1"].delivered[-1] and "둘" in mgr.sessions["s1"].delivered[-1]
+    run(tmp_path, scenario, names=("s1", "s2", "s3"))
