@@ -176,7 +176,11 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
         try:
             if not spec:
                 raise milestone.MilestoneError("이 실행 기록에 명세 이름이 없다")
-            b = board(str(rec.get("board") or ""))
+            # One snapshot for the whole status read (claunch-44l5z): every
+            # reader below -- the epic, planner, scope rows, state, human
+            # steps -- is read-only, and asking each its own copy of the same
+            # issues was a board process per question.
+            b = milestone._snapshot(board(str(rec.get("board") or "")))
             epic = milestone.find_epic(b, spec)
             planner = milestone.planner_of(b, epic["id"])
             rows = milestone.scope_rows(b, spec)
@@ -610,6 +614,12 @@ def _steps_of(rec: dict, preset: Optional[dict], d: dict):
     return human_steps(rec, b, spec, heads=d.get("heads")), b, spec
 
 
+#: How long a launch's status answer is reused by the next read
+#: (claunch-wg1xf). Shorter than the Fleet card's poll, so one card still sees
+#: a new answer each poll; several cards and tabs share one build.
+STATUS_TTL = 10.0
+
+
 def install(app, *, board: Callable[[str], object]) -> None:
     """``GET /api/fleet/launches/{lid}/status``, ``POST
     /api/fleet/launches/{lid}/actions/{aid}`` and the human steps
@@ -636,12 +646,44 @@ def install(app, *, board: Callable[[str], object]) -> None:
         except fleet.FleetError:
             return None
 
-    async def payload(lid: str):
+    # lid -> the build in flight, and lid -> (monotonic time, the last answer)
+    # (claunch-wg1xf). The Fleet card polls this status every ~15 s; a build
+    # of a large milestone ran longer than that, and every poll started its
+    # own, until 29 of them held the interactive pool's 32 workers and every
+    # other request of the daemon waited in its queue.
+    in_flight: Dict[str, "asyncio.Future"] = {}
+    answers: Dict[str, Tuple[float, dict]] = {}
+
+    async def payload(lid: str, *, fresh: bool = False):
+        """The launch's status. ``fresh`` (an action's press) builds its own
+        answer; a read joins the build already running for ``lid`` or takes
+        an answer younger than :data:`STATUS_TTL`."""
         rec = await asyncio.to_thread(fleet_launches.get, lid)
         if rec is None:
             return None, web.json_response({"error": f"no fleet launch {lid!r}"}, status=404)
         d = deps()
-        out = await asyncio.to_thread(build, rec, preset=preset_of(rec), **d)
+        if fresh:
+            out = await asyncio.to_thread(build, rec, preset=preset_of(rec), **d)
+            return out, None
+        hit = answers.get(lid)
+        if hit is not None and time.monotonic() - hit[0] < STATUS_TTL:
+            return hit[1], None
+        fut = in_flight.get(lid)
+        if fut is None:
+            fut = asyncio.ensure_future(
+                asyncio.to_thread(build, rec, preset=preset_of(rec), **d))
+            in_flight[lid] = fut
+
+            def settle(done, lid=lid):
+                if in_flight.get(lid) is done:
+                    in_flight.pop(lid, None)
+                if not done.cancelled() and done.exception() is None:
+                    answers[lid] = (time.monotonic(), done.result())
+
+            fut.add_done_callback(settle)
+        # shield: a reader that goes away must not cancel the build the
+        # other readers are waiting on.
+        out = await asyncio.shield(fut)
         return out, None
 
     async def status(request):
@@ -654,7 +696,7 @@ def install(app, *, board: Callable[[str], object]) -> None:
             return web.json_response(
                 {"error": "a Fleet action is a person's; an agent session may not press it"},
                 status=403)
-        out, err = await payload(request.match_info["lid"])
+        out, err = await payload(request.match_info["lid"], fresh=True)
         if err:
             return err
         aid = request.match_info["aid"]
@@ -671,6 +713,8 @@ def install(app, *, board: Callable[[str], object]) -> None:
                                              by=str(actor.get("name") or "web"))
         except Exception as exc:  # noqa: BLE001 -- the engine's refusal, said back
             return web.json_response({"error": str(exc), "action": action}, status=409)
+        # the press changed the run: the next read builds anew
+        answers.pop(request.match_info["lid"], None)
         nudged: list = []
         manager = app.get("manager")
         if manager is not None:

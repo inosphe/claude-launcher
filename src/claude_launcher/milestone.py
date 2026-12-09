@@ -174,6 +174,30 @@ class _Snapshot:
     def ready(self, epic: str) -> List[dict]:
         return self._once(("ready", epic), self._board.ready, epic)
 
+    def prefetch(self, issues) -> None:
+        """Read the ``show`` of every issue in ``issues`` not yet asked, in as
+        few board calls as the board allows (``show_many``), so a loop that
+        then asks :meth:`show` per issue answers from the memo.
+
+        A per-issue ``show`` is a process and a board query; a milestone of
+        thirty scopes asked one by one held a daemon worker for over twenty
+        minutes (claunch-44l5z). A board without ``show_many``, or a bulk read
+        that fails, leaves the memo as it was: the loop's own ``show`` calls
+        then read each issue as before and raise what they raise."""
+        want = [i for i in dict.fromkeys(str(x) for x in issues if x)
+                if ("show", i) not in self._memo]
+        many = getattr(self._board, "show_many", None)
+        if len(want) < 2 or not callable(many):
+            return
+        try:
+            got = many(want)
+        except MilestoneError:
+            return
+        for i in want:
+            row = got.get(i) if isinstance(got, dict) else None
+            if isinstance(row, dict):
+                self._memo[("show", i)] = row
+
     def __getattr__(self, name):
         # Everything else -- the writes included -- is the board's own.
         return getattr(self._board, name)
@@ -183,6 +207,14 @@ def _snapshot(board):
     """``board`` with one call's reads memoized; a snapshot is reused as is,
     so an entry that calls another (``assign`` -> ``state``) shares one."""
     return board if isinstance(board, _Snapshot) else _Snapshot(board)
+
+
+def _prefetch(board, issues) -> None:
+    """:meth:`_Snapshot.prefetch` when ``board`` has it; nothing otherwise
+    (a plain board answers each ``show`` as it is asked)."""
+    fn = getattr(board, "prefetch", None)
+    if callable(fn):
+        fn(issues)
 
 
 class CliBoard:
@@ -237,6 +269,25 @@ class CliBoard:
         if not isinstance(data, dict):
             raise MilestoneError(f"{issue}: not on the board")
         return data
+
+    #: How many issues one bulk ``show`` names (:meth:`show_many`). Bounded
+    #: so the command line stays far under the Windows limit (32,767 chars).
+    SHOW_MANY_CHUNK = 100
+
+    def show_many(self, issues: List[str]) -> Dict[str, dict]:
+        """``{id: row}`` for ``issues``, the same rows :meth:`show` answers,
+        read with one ``show`` per :data:`SHOW_MANY_CHUNK` ids instead of one
+        per issue (claunch-44l5z). An id the board does not answer for is
+        absent from the result; a failed call raises :class:`MilestoneError`."""
+        ids = list(dict.fromkeys(str(i) for i in issues if i))
+        out: Dict[str, dict] = {}
+        for at in range(0, len(ids), self.SHOW_MANY_CHUNK):
+            data = self.run(["show", *ids[at:at + self.SHOW_MANY_CHUNK], *self.SHOW_FLAGS])
+            rows = [data] if isinstance(data, dict) and data.get("id") else _rows(data)
+            for row in rows:
+                if row.get("id"):
+                    out[str(row["id"])] = row
+        return out
 
     def ready(self, epic: str) -> List[dict]:
         return _rows(self.run(ready_args(epic)))
@@ -838,6 +889,7 @@ def scope_rows(board, name: str, clerk: Optional[dict] = None) -> List[dict]:
     scopes = sorted((r for r in children(board, name, epic["id"]) if is_scope(r)),
                     key=lambda r: (r.get("priority") if isinstance(r.get("priority"), int)
                                    else 99, str(r.get("id"))))
+    _prefetch(board, [r["id"] for r in scopes])
     prefix = f"spec:{name}:"
     rows: List[dict] = []
     for r in scopes:
@@ -2550,11 +2602,13 @@ def build_line(board, name: str, head: str) -> str:
 def _merged_scopes(board, name: str) -> List[dict]:
     """``[{scope, merge}]`` for every closed scope with a ``MILESTONE MERGED``
     record (its last ``- merge:`` line)."""
+    board = _snapshot(board)
     epic = find_epic(board, name)["id"]
+    closed = [r for r in children(board, name, epic)
+              if is_scope(r) and r.get("status") == "closed"]
+    _prefetch(board, [r["id"] for r in closed])
     out = []
-    for r in children(board, name, epic):
-        if not is_scope(r) or r.get("status") != "closed":
-            continue
+    for r in closed:
         merges = [m for t in _comments(board, r["id"]) if t.startswith(MERGED)
                   for m in _MERGE_LINE.findall(t)]
         if merges:

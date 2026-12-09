@@ -393,6 +393,35 @@ def test_the_routes_answer_the_status_and_let_only_a_person_press(home, gds6):
     assert all(m == "GET" for m, _ in srv.seen)
 
 
+def test_status_reads_share_one_build_and_a_press_builds_its_own(home, monkeypatch):
+    """claunch-wg1xf: the Fleet card polls the status every ~15 s; when a
+    build ran longer, every poll started its own and 29 builds held the
+    daemon's interactive pool."""
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    calls, gate = [], threading.Event()
+
+    def slow(rec_, *, preset, **_deps):
+        calls.append(rec_["id"])
+        gate.wait(10)
+        return {"n": len(calls), "actions": [], "root_run": None}
+
+    monkeypatch.setattr(fleet_status, "build", slow)
+
+    async def scenario(client):
+        url = f"/api/fleet/launches/{rec['id']}/status"
+        reads = [asyncio.ensure_future(client.get(url)) for _ in range(5)]
+        await asyncio.sleep(0.3)
+        gate.set()
+        assert [(await r.json())["n"] for r in await asyncio.gather(*reads)] == [1] * 5
+        assert (await (await client.get(url)).json())["n"] == 1, "a young answer is reused"
+        r = await client.post(f"/api/fleet/launches/{rec['id']}/actions/wake", json={})
+        assert r.status == 404
+        assert len(calls) == 2, "a press reads the status anew"
+        monkeypatch.setattr(fleet_status, "STATUS_TTL", 0.0)
+        assert (await (await client.get(url)).json())["n"] == 3, "an old answer is not"
+    _serve(scenario, _deps(_board_with(_down()), "x"), [])
+
+
 def test_an_action_whose_task_is_not_open_is_refused(home):
     rec = _record(launch={"inputs": {"spec": NAME}})
     pressed = []

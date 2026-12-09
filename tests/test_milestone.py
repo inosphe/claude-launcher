@@ -503,6 +503,58 @@ def test_one_scope_rows_read_asks_each_scope_once():
         ("show", "E"), ("show", "s1"), ("show", "s2"), ("show", "s3")]
 
 
+class BulkBoard(CountingBoard):
+    """CountingBoard with :meth:`milestone.CliBoard.show_many` (claunch-44l5z)."""
+
+    fail_bulk = False
+
+    def show_many(self, iids):
+        self.calls.append(("show_many", tuple(iids)))
+        if self.fail_bulk:
+            raise milestone.MilestoneError("bulk show failed")
+        return {i: FakeBoard.show(self, i) for i in iids if i in self.rows}
+
+
+def test_scope_rows_reads_every_scope_in_one_bulk_show():
+    """claunch-44l5z: a show per scope was a process per scope; a milestone of
+    thirty scopes held a daemon worker for over twenty minutes."""
+    b = milestone_board(board=BulkBoard())
+    rows = milestone.scope_rows(b, NAME)
+    assert [c for c in b.calls if c[0] in ("show", "show_many")] == [
+        ("show", "E"), ("show_many", ("s1", "s2", "s3"))]
+    assert rows == milestone.scope_rows(milestone_board(board=CountingBoard()), NAME)
+
+
+def test_a_failed_bulk_show_falls_back_to_one_show_per_scope():
+    b = milestone_board(board=BulkBoard())
+    b.fail_bulk = True
+    rows = milestone.scope_rows(b, NAME)
+    assert [c for c in b.calls if c[0] == "show"] == [
+        ("show", "E"), ("show", "s1"), ("show", "s2"), ("show", "s3")]
+    assert rows == milestone.scope_rows(milestone_board(board=CountingBoard()), NAME)
+
+
+def test_cli_board_show_many_names_the_ids_in_chunks(monkeypatch):
+    asked = []
+    board = milestone.CliBoard("/nowhere")
+    monkeypatch.setattr(board, "SHOW_MANY_CHUNK", 2)
+    monkeypatch.setattr(board, "run", lambda args: asked.append(args) or [
+        {"id": i} for i in args[1:] if not i.startswith("-") and i != "gone"])
+    assert board.show_many(["a", "b", "a", "gone"]) == {"a": {"id": "a"}, "b": {"id": "b"}}
+    flags = ["--include-dependents", "--brief-deps", "--include-comments"]
+    assert asked == [["show", "a", "b", *flags], ["show", "gone", *flags]]
+
+
+@needs_bd
+def test_show_many_answers_what_show_answers_on_a_real_bd_board(bd_board):
+    tmp_path, (epic, scope, grand) = bd_board
+    board = CountingBdBoard(str(tmp_path))
+    got = board.show_many([epic, scope, grand])
+    assert len(board.calls) == 1
+    for iid in (epic, scope, grand):
+        assert got[iid] == board.show(iid)
+
+
 def test_the_snapshot_answers_what_the_plain_reads_answer(monkeypatch):
     """The memoized path returns the same answer in full, not a summary of
     it. A mutation that hands the first answer to every question reds this
