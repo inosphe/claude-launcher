@@ -235,6 +235,10 @@ def test_state_parks_only_when_every_open_scope_waits_on_a_person():
     b.rows["s3"]["labels"].remove(milestone.LABEL_DECISION)
     b.rows["s3"]["labels"].append(milestone.LABEL_HOLD)
     assert milestone.state(b, NAME)["parked"] is True
+    # an assigned held scope waits on the person as well (claunch-uaham)
+    b.rows["s3"]["assignee"] = "w1"
+    assert milestone.state(b, NAME)["parked"] is True
+    b.rows["s3"]["assignee"] = ""
     # a deferred scope can come free without a person: backoff only
     b.rows["s3"]["labels"].remove(milestone.LABEL_HOLD)
     b.rows["s3"]["status"] = "deferred"
