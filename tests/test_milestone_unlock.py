@@ -22,6 +22,14 @@ WS = "/w/ws%20one"
 
 
 class Board(FakeBoard):
+    def show(self, iid):
+        self.calls.append(("show", iid))
+        return super().show(iid)
+
+    def show_many(self, ids):
+        self.calls.append(("show_many", tuple(ids)))
+        return {i: FakeBoard.show(self, i) for i in ids if i in self.rows}
+
     def dep_remove(self, issue, blocker):
         self.calls.append(("dep_remove", issue, blocker))
         self.rows[issue]["blocked_by"].remove(blocker)
@@ -61,7 +69,8 @@ def scope_answer(kind, frame, *, before_ms="M1", after_ms="M1", after=(), in_ms=
 
 
 def run_answer(blocker="missing_prerequisite", action="act-r"):
-    return {"ok": True, "action_id": action, "kind": "close-abandoned", "run_id": "run-9",
+    # gds6 spells the kind with an underscore (live 2026-12-09, claunch-li9qp F1)
+    return {"ok": True, "action_id": action, "kind": "close_abandoned", "run_id": "run-9",
             "before": {"run_id": "run-9", "stage": "wiring", "status": "failed",
                        "give_up": {"reason": "x", "blocker_kind": blocker,
                                    "needed_action": "y", "evidence": []}},
@@ -74,7 +83,7 @@ def posts(fake):
 
 
 def writes(b):
-    return [c for c in b.writes() if c[0] != "show"]
+    return [c for c in b.writes() if c[0] not in ("show", "show_many")]
 
 
 # --------------------------------------------------------------------------- #
@@ -507,3 +516,80 @@ def test_the_cli_reads_candidates_with_their_scopes(fake, setup, monkeypatch, ca
 def test_the_cli_needs_a_reason_for_a_write(setup, monkeypatch):
     b, _ = setup
     assert _cli(b, monkeypatch, "abandon", "s3") == 64
+
+
+# --------------------------------------------------------------------------- #
+# claunch-li9qp: what the live run found
+# --------------------------------------------------------------------------- #
+
+def test_kinds_read_the_same_with_an_underscore_or_a_hyphen():
+    assert mu.kind_of("close_abandoned") == mu.kind_of("close-abandoned") == "close-abandoned"
+    assert mu.kind_of("move_after") == "move-after" and mu.kind_of("Defer") == "defer"
+    recs = mu.records(["SCHEDULER ACTION close_abandoned a1 — r\n- approved by: discretion",
+                       "SCHEDULER ACTION move_after a2 — r\n- approved by: discretion"])
+    assert [r["kind"] for r in recs] == ["close-abandoned", "move-after"]
+
+
+def test_the_abandon_limit_holds_with_gds6s_underscore_kind(fake, setup):
+    b, conn = setup
+    fake.on("POST", "/api/scheduler/runs/run-9/close-abandoned", (200, run_answer()))
+    mu.act(b, NAME, "abandon", "s3", reason="r", conn=conn, caller="c")
+    assert b.rows["s3"]["comments"][-1].startswith("SCHEDULER ACTION close-abandoned act-r")
+    with pytest.raises(mu.NeedsUser, match="limit 1"):
+        mu.act(b, NAME, "abandon", "s3", reason="r", conn=conn, caller="c")
+
+
+def test_a_move_after_recorded_with_an_underscore_kind_is_revertible(fake, setup):
+    b, conn = setup
+    _candidates(fake, "s3", "s1")
+    ans = scope_answer("move-after", "s3", after=["s1"])
+    ans["kind"] = "move_after"
+    fake.on("POST", "/api/scheduler/scopes/s3/move-after", (200, ans))
+    fake.on("POST", "/api/scheduler/actions/act-1/revert", (200, {"ok": True, "action_id": "act-2"}))
+    mu.act(b, NAME, "move-after", "s3", after=["s1"], reason="r", conn=conn, caller="c")
+    mu.revert(b, NAME, "act-1", reason="r", conn=conn, caller="c")
+    assert "s1" not in b.rows["s3"]["blocked_by"]
+
+
+def test_a_refused_call_does_not_read_the_other_scopes(fake, setup):
+    b, conn = setup
+    b.rows["s3"]["labels"].append(milestone.LABEL_HOLD)
+    fake.on("POST", "/api/scheduler/runs/run-9/close-abandoned", (200, run_answer()))
+    with pytest.raises(mu.NeedsUser, match="held"):
+        mu.act(b, NAME, "abandon", "s3", reason="r", conn=conn, caller="c")
+    shown = [c for c in b.calls if c[0] in ("show", "show_many")]
+    assert not any(c[0] == "show" and c[1] in ("s1", "s2") for c in shown)
+    assert not any(c[0] == "show_many" for c in shown)
+
+
+def test_the_milestone_count_reads_the_scopes_in_one_bulk_show(fake, setup):
+    b, conn = setup
+    fake.on("POST", "/api/scheduler/runs/run-9/close-abandoned", (200, run_answer()))
+    mu.act(b, NAME, "abandon", "s3", reason="r", conn=conn, caller="c")
+    bulk = [c for c in b.calls if c[0] == "show_many"]
+    assert len(bulk) == 1 and set(bulk[0][1]) >= {"s1", "s2"}
+    assert not any(c[0] == "show" and c[1] in ("s1", "s2") for c in b.calls)
+
+
+def test_a_failed_design_is_found_on_gds6_by_the_scopes_branch(fake, setup):
+    b, conn = setup
+    b.rows["s2"]["comments"].append("SCOPE FAILED: gds6 run.0000aaaa1111 design failed")
+    fake.on("GET", "/api/delivery?frame_id=s2", (200, {"ok": True, "runs": [
+        {"run_id": "run.someone", "branch": "feature/x", "created_at": "2026-12-09T00:00:00Z"},
+        {"run_id": "run.618e3f681ff6", "branch": "scope/s2", "created_at": "2026-12-08T19:33Z"},
+        {"run_id": "run.older", "branch": "scope/s2", "created_at": "2026-12-01T00:00Z"}]}))
+    found = mu.design_run(b, "s2", conn=conn, row={"frame": "s2"})
+    assert found == {"run": "run.618e3f681ff6", "source": "gds6"}
+    fake.on("POST", "/api/scheduler/runs/run.618e3f681ff6/close-abandoned", (200, run_answer()))
+    mu.act(b, NAME, "abandon", "s2", reason="r", conn=conn, caller="c")
+    assert posts(fake)[0][0] == "/api/scheduler/runs/run.618e3f681ff6/close-abandoned"
+
+
+def test_without_gds6_the_failed_reports_run_is_used_and_a_design_comment_wins(setup):
+    b, _ = setup
+    b.rows["s2"]["comments"].append("SCOPE FAILED: gds6 run.0000aaaa1111 design failed")
+    down = {"server": "http://127.0.0.1:9", "workspace": "w"}
+    assert mu.design_run(b, "s2", conn=down, row={"frame": "s2"}) == {
+        "run": "run.0000aaaa1111", "source": "failed"}
+    assert mu.design_run(b, "s3") == {"run": "run-9", "source": "design"}
+    assert mu.design_run(b, "s1") == {"run": "", "source": ""}
