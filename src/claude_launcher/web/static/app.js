@@ -28636,6 +28636,7 @@ const TERM_TIMER_GLYPH = {
   ask: "?",
   timer: "⏱",    // a report timer the agent set for itself
   grace: "⛨",    // a resumed session the usage-limit pause leaves alone (claunch-x9agn)
+  continue: "↻",  // the next "Nth continue" typed into a session the provider answered with 529 (claunch-ldru5)
 };
 const TERM_TIMER_GLYPH_DEFAULT = "⏱";
 

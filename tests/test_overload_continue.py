@@ -85,8 +85,10 @@ def test_each_message_waits_longer_than_the_one_before():
     s = FakeSession("a", _overloaded())
     states = {}
     # first seen at 0; 1st at 30; 2nd due 60 s later (90); 3rd due 120 s later (210)
-    out = _run(FakeManager(s), states, 0, 30, 89, 90, 209, 210)
-    assert out == [[], ["a"], [], ["a"], [], ["a"]]
+    # the real clock passes every 15 s, and each pass that still reads the 529
+    # refreshes "seen", so the count survives a wait longer than the reset window
+    out = _run(FakeManager(s), states, *range(0, 211, 15))
+    assert [t for t, sent in zip(range(0, 211, 15), out) if sent] == [30, 90, 210]
     assert [t.split(" ")[0] for t in s.typed] == ["1st", "2nd", "3rd"]
 
 
@@ -221,3 +223,77 @@ def test_default_backoff_reaches_the_4th_message_through_the_real_detector():
             asyncio.run(det.scan(Screen(), now=float(t)))
     assert [m.split(" ")[0] for m in s.typed][:4] == ["1st", "2nd", "3rd", "4th"]
     assert det.view(4090.0)["active"] is False
+
+
+def test_the_count_starts_over_once_the_session_has_answered(home):
+    # a response clears the 529 reading; after overload_continue_reset
+    # seconds without one the next 529 is a new episode (claunch-ldru5)
+    s = FakeSession("a", _overloaded())
+    states = {}
+    _run(FakeManager(s), states, 0, 30, 90)
+    assert [t.split(" ")[0] for t in s.typed] == ["1st", "2nd"]
+    s._fault = None
+    oc.sweep(FakeManager(s), states, CFG, now=100)
+    assert "a" in states
+    oc.sweep(FakeManager(s), states, CFG, now=90 + oc.RESET_QUIET + 1)
+    assert "a" not in states and oc.read_record("a") is None
+    s._fault = _overloaded()
+    t = 200
+    assert _run(FakeManager(s), states, t, t + 30) == [[], ["a"]]
+    assert s.typed[-1].startswith("1st continue")
+
+
+def test_the_reset_window_is_a_daemon_setting():
+    assert store.DAEMON_DEFAULTS["overload_continue_reset"] == oc.RESET_QUIET
+    s = FakeSession("a", _overloaded())
+    states = {}
+    cfg = {**CFG, "overload_continue_reset": 5.0}
+    oc.sweep(FakeManager(s), states, cfg, now=0)
+    oc.sweep(FakeManager(s), states, cfg, now=30)
+    s._fault = None
+    oc.sweep(FakeManager(s), states, cfg, now=36)
+    assert "a" not in states
+
+
+def test_the_timer_chip_carries_the_count_and_the_next_due_time(home):
+    s = FakeSession("a", _overloaded())
+    states = {}
+    _run(FakeManager(s), states, 1000, 1030)
+    chip = oc.timer(s, CFG, now=1031)
+    assert chip["source"] == "fault" and chip["kind"] == "continue"
+    assert chip["label"] == "529 retry 1 sent"
+    assert chip["id"] == "overload-continue-1"
+    assert chip["due"] == pytest.approx(1090.0)
+    assert chip["since"] == pytest.approx(1030.0)
+    assert "2nd continue" in chip["detail"]
+
+
+def test_the_timer_chip_shows_the_limit_when_there_is_one(home):
+    s = FakeSession("a", _overloaded())
+    states = {}
+    cfg = {**CFG, "overload_continue_max": 4}
+    oc.sweep(FakeManager(s), states, cfg, now=0)
+    oc.sweep(FakeManager(s), states, cfg, now=30)
+    assert oc.timer(s, cfg)["label"] == "529 retry 1/4 sent"
+
+
+def test_there_is_no_chip_without_an_overload_a_record_or_the_switch(home):
+    s = FakeSession("a", _overloaded())
+    assert oc.timer(s, CFG) is None  # no counter yet
+    _run(FakeManager(s), {}, 0)
+    assert oc.timer(s, CFG) is not None
+    assert oc.timer(s, {**CFG, "overload_continue": False}) is None
+    s._fault = None
+    assert oc.timer(s, CFG) is None
+    s._fault = _overloaded(cleared="2026-12-09T00:00:00+00:00")
+    assert oc.timer(s, CFG) is None
+
+
+def test_the_timer_line_asks_this_clock_through_the_fault_source(home):
+    from claude_launcher.daemon import session_timers
+
+    s = FakeSession("a", _overloaded())
+    _run(FakeManager(s), {}, 0, 30)
+    manager = SimpleNamespace(get=lambda name: s)
+    out = session_timers.collect("a", "", now=31.0, app={"manager": manager})
+    assert [(t["source"], t["kind"]) for t in out["timers"]] == [("fault", "continue")]

@@ -58,7 +58,7 @@ import aiohttp
 from aiohttp import web
 
 from .. import atomic, lineage, profile, provider_spec, providers, routing, store
-from . import briefing, llm_usage, paths, transcript_view, observer_reports, session_events, search_records
+from . import briefing, llm_retry, llm_usage, paths, transcript_view, observer_reports, session_events, search_records
 from .observer_filter import communication_only, visible
 
 try:
@@ -315,15 +315,27 @@ async def complete(cfg, messages, session=""):
                          session=session, purpose="pass", usage=usage, ok=not error,
                          error=error, seconds=time.monotonic() - started)
 
-    try:
+    async def post():
+        # One POST. A status or connection failure another try may fix is
+        # Retryable (daemon/llm_retry.py, claunch-ldru5); a timeout is not.
         connector = aiohttp.TCPConnector(ssl=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)) if truststore else None
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60), connector=connector) as http:
-            async with http.post(cfg["endpoint"], json=body, headers=headers) as response:
-                if response.status != 200:
-                    # Provider bodies and exception URLs may echo credentials.
-                    meter(f"HTTP {response.status}")
-                    raise ValueError(f"관찰 API HTTP {response.status}")
-                data = await response.json()
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60), connector=connector) as http:
+                async with http.post(cfg["endpoint"], json=body, headers=headers) as response:
+                    if response.status != 200:
+                        # Provider bodies and exception URLs may echo credentials.
+                        meter(f"HTTP {response.status}")
+                        failure = ValueError(f"관찰 API HTTP {response.status}")
+                        if llm_retry.status_retryable(response.status):
+                            raise llm_retry.Retryable(
+                                failure, llm_retry.parse_retry_after(response.headers.get("Retry-After")))
+                        raise failure
+                    return await response.json()
+        except aiohttp.ClientError as exc:
+            raise llm_retry.Retryable(exc) from exc
+
+    try:
+        data = await llm_retry.run(post, label="llm observer")
         choice = data["choices"][0]
         if choice.get("finish_reason") == "length":
             raise ValueError("관찰 API 응답이 길이 제한으로 잘렸습니다.")

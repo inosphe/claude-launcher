@@ -1213,6 +1213,16 @@ DAEMON_DEFAULTS = {
     "overload_continue_factor": 2.0,
     "overload_continue_cap": 1800.0,
     "overload_continue_max": 20,
+    # Seconds without an overloaded reading after which the count starts over
+    # (the session got a response; the next 529 is a new episode).
+    "overload_continue_reset": 60.0,
+    # Retry of the daemon's own OpenAI-protocol calls (daemon/llm_retry.py,
+    # claunch-ldru5; briefing and observer): up to ``llm_retries`` retries on
+    # 429, 5xx, 529 or a connection error, waiting initial * 2**(n-1) seconds
+    # (capped; a longer Retry-After wins). 0 turns the retry off. Read live.
+    "llm_retries": 5,
+    "llm_retry_initial": 2.0,
+    "llm_retry_cap": 30.0,
     # Automatic key switch (daemon/key_switch.py, claunch-d2t79): a session
     # whose own definition asks for it (``SessionDef.auto_key_switch``) and
     # that hit a usage limit is restarted on another usable key of its

@@ -434,11 +434,27 @@ API 오류 뒤 클라이언트가 재시도하는 동안 그리는 스피너 줄
 (`1st`, `2nd`, `3rd`, `4th` …). N번째 메시지는 `overload_continue_initial *
 overload_continue_factor ** (N-1)`초 뒤이고 `overload_continue_cap`을 넘지 않는다
 (기본 30초, 2배, 상한 1800초). 한 run에 `overload_continue_max`개(기본 20, 0이면
-제한 없음)까지 보낸다. 600초 동안 overloaded 판독이 없으면 횟수가 1부터 다시
-시작한다. 횟수와 다음 시각은 세션 디렉터리의 `overload-continue.json`에 남는다. 스캐너의
+제한 없음)까지 보낸다. `overload_continue_reset`초(기본 60) 동안 overloaded 판독이 없으면
+세션이 응답을 받은 것으로 보고 횟수가 1부터 다시 시작한다(claunch-ldru5, 종전 600초). 횟수와 다음 시각은 세션 디렉터리의 `overload-continue.json`에 남는다. 스캐너의
 판독 기록은 메모리에만 있어, 재기동 뒤에는 화면이 다시 바뀌어 529 줄이 보일 때
 세션이 대상으로 돌아오고 그때 남은 횟수에서 이어진다. 끄는 키는 `daemon.overload_continue`다. busy·held·종료된
 세션과 다른 kind의 fault는 건드리지 않는다.
+
+세션 터미널 위 타이머 줄(`#term-timers`)에 `529 retry N sent` 칩이 서고 다음
+continue까지 카운트다운과 진행 막대를 그린다(`daemon.session_timers`의 `fault`
+source, kind `continue`, 제공자 `overload_continue.timer`). 529 판독이 해제되었거나
+카운터 기록이 없거나 `overload_continue`가 꺼져 있으면 칩이 없다.
+
+### daemon LLM 호출의 재시도 (claunch-ldru5)
+
+데몬이 OpenAI 프로토콜(`chat/completions`)로 보내는 호출 두 곳(`briefing.call_llm`,
+`observer.complete`)은 `daemon/llm_retry.py`로 재시도한다. 429·500·502·503·504·529와
+연결 오류가 대상이고, 타임아웃과 그 밖의 4xx는 재시도하지 않는다. 재시도 n번째는
+`llm_retry_initial * 2**(n-1)`초 뒤(기본 2, 4, 8, 16, 30초, 상한 `llm_retry_cap`)이고
+응답의 `Retry-After`(초)가 더 길면 그 값을 따른다(상한 이내). `llm_retries`(기본 5, 0이면 끔)번
+재시도한 뒤에는 재시도가 없었을 때와 같은 오류를 낸다. 시도마다 LLM 사용량 장부에
+한 줄이 남는다. Jev(`daemon/jev.py`)는 다른 프로토콜이라 이 경로에 들지 않는다. 세
+키 모두 매 호출에서 읽는다.
 
 ## 리더 fault 알림 (fatal)
 
