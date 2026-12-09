@@ -736,7 +736,8 @@ def register(sub) -> None:
     s.add_argument("--after", nargs="+", default=[],
                    help="move-after: the scopes (or frame ids) it goes after")
     s.add_argument("--milestone", default="",
-                   help="move-after: another milestone (always the user's decision)")
+                   help="move-after: also move it to this milestone (a milestone change: "
+                        "the scheduler's while MILESTONE_CHANGE_ON_DISCRETION)")
     s.add_argument("--run", default="",
                    help="abandon: the design run (default: the scope's DESIGN run); "
                         "actions: filter by run")

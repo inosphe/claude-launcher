@@ -674,8 +674,10 @@ GET 만 보내는 채로 둔다.
 - 범위가 hold·결정 대기가 아니다.
 - abandon: dry_run 응답의 `before.give_up.blocker_kind` 가 `missing_prerequisite` 다.
 - move-after: `--after` 가 3개 이하(`AFTER_MAX`)이고 모두 gds6 prereq 후보의 앞 10개(`CANDIDATES_TOP`,
-  gds6 가 공유 앵커 많은 순으로 준 순서) 안이며, `--milestone` 이 없다. 응답이 마일스톤을 바꾸는
-  이동도 재량이다(`MILESTONE_CHANGE_ON_DISCRETION = True`, 사용자 결정 th-cfea91 m-6fea052e 1-a).
+  gds6 가 공유 앵커 많은 순으로 준 순서) 안이다. 마일스톤을 바꾸는 이동 — `--milestone <이름>` 을
+  주거나 응답이 마일스톤 변경을 알리는 것 — 도 재량이다(`MILESTONE_CHANGE_ON_DISCRETION = True`,
+  사용자 결정 th-cfea91 m-6fea052e 1-a, claunch-1t24e). 후보가 뒤 마일스톤의 범위면 `--milestone`
+  을 그 후보의 milestone 으로 준다 — 없으면 gds6 가 400 `order` 로 거절한다.
   스케줄러는 옮긴 뒤 사용자 스레드에 알린다(되돌릴 수 있음: `unlock revert`).
 - defer: `DEFER_ON_DISCRETION` 일 때만이다(False, 같은 결정 2-a — 사용자 확인).
 - 범위당 같은 종류(abandon / move-after·defer)의 재량 action 은 1회다(되돌린 것도 센다). 마일스톤
