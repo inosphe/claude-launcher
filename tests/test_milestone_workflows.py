@@ -195,6 +195,17 @@ def test_the_host_sub_lead_spawns_its_own_workers_and_only_relays():
     assert nodes["wake.stop"].props["criteria"] == ["silent"]
 
 
+def test_the_host_sub_lead_spawns_workers_with_the_beads_pack():
+    """claunch-po8mi review (s1433-w-1): on a multi-host milestone the sub-lead
+    creates workers itself with MCP ``spawn`` -- no delegation row, so the
+    preset's ``prompt_packs`` never reach them. The relay instruction names the
+    pack in the spawn body itself, the same default as the preset's w node."""
+    relay = " ".join(chart("milestone-host-v2").nodes["relay"].props["prompt"].split())
+    spawn = relay[relay.index("MCP `spawn`"):relay.index("시작 입력 workspace")]
+    assert "`workflow: milestone-worker-v2`" in spawn
+    assert "`prompt_packs: [beads]`" in spawn
+
+
 def test_the_host_sub_lead_has_no_choice_but_its_silent_stop():
     nodes = chart("milestone-host-v2").nodes
     chooses = [k for k, n in nodes.items() if n.type == "choose"]
@@ -412,3 +423,93 @@ def test_wait_never_rescans_another_hosts_gds6_by_root():
     assert "scan 을 부르지 않는다" in wait and "scanned false" in wait
     desc = nodes["push-gate"].props["options"][2]["description"]
     assert "원격 끝이" in desc and "HEAD" in desc
+
+
+def _prompt(name, node):
+    return " ".join(chart(name).nodes[node].props["prompt"].split())
+
+
+DECISION_HEAD = "`DECISION: <스레드 id>/<답 메시지 id> — <한 줄 요지>`"
+DECISION_ITEMS = ("질문(스레드 id·질문 메시지 id)", "배경(무엇이 왜 막혔나)", "선택지 전부",
+                  "고른 답(원문 그대로 인용하고, 답을 해석했으면 그 해석을 나란히 적는다",
+                  "결정자(답한 사람", "이 결정이 바꾸는 것(파일·동작·후속 범위)")
+
+
+def test_the_worker_records_each_user_answer_as_a_decision_comment_before_acting():
+    """claunch-po8mi (user th-acf77d m-9f094239, case th-32be5d): an answer the
+    worker gets -- its own ask, a plain message in another thread, or one the
+    scheduler relays -- lands on the scope issue as a DECISION comment with a
+    fixed first line, before the work follows it; the report cites it."""
+    scope = _prompt("milestone-worker-v2", "scope")
+    i = scope.index("결정 기록:")
+    part = scope[i:i + 900]
+    assert "그 답대로 작업하기 전에" in part
+    assert "다른 스레드의 일반 메시지로 온 답" in part and "스케줄러가 전해 온 답" in part
+    assert "claunch beads comments add ${data.scope.issue}" in part
+    assert "첫 줄은 " + DECISION_HEAD + " 로 고정한다" in part
+    for want in DECISION_ITEMS:
+        assert want in part, want
+    assert "이미 있으면 다시 쓰지 않는다" in part
+    report = _prompt("milestone-worker-v2", "report")
+    assert "SCOPE REPORT 가 그 첫 줄(`DECISION: <스레드 id>/<메시지 id> — <요지>`)을 근거로 인용한다" in report
+    # the scope run's own ask procedure writes it before applying the answer
+    build = _prompt("milestone-scope-v2", "build")
+    j = build.index("5) 답이 오면")
+    assert "반영하기 전에 범위 일감에 DECISION 코멘트를 쓴다" in build[j:j + 300]
+    assert "`DECISION: <스레드 id>/<답 메시지 id> — <요지>`" in build[j:j + 300]
+
+
+def test_the_scheduler_records_its_user_answers_and_leaves_the_workers_alone():
+    dispatch = _prompt("milestone-scheduler-v2", "dispatch")
+    i = dispatch.index("결정 기록(claunch-po8mi")
+    part = dispatch[i:i + 1200]
+    assert "그 답대로 처리하기 **전에**" in part
+    assert "다른 스레드의 일반 메시지로 온 답" in part
+    assert "범위에 대한 질문이면 그 범위 일감에" in part and "에픽에" in part
+    assert "첫 줄은 " + DECISION_HEAD + " 로 고정한다" in part
+    for want in DECISION_ITEMS:
+        assert want in part, want
+    assert "워커가 직접 물은 질문(USER ASK)은 워커가 쓴다" in part
+    assert "DECISION 첫 줄을 근거로 인용한다" in part
+    # the record is written before what the answer sets off
+    assert i < dispatch.index("워커의 사용자 질문")
+
+
+def test_a_decision_comment_is_not_read_as_a_decision_wait():
+    """The fixed first line never parses as the decision-wait marker
+    ``DECISION WAIT`` the state reads."""
+    assert not "DECISION: th-1/m-2 — x".startswith(milestone.DECISION_WAIT)
+    assert not "DECISION: th-1/m-2 — x".startswith(milestone.DECISION_CLEARED)
+
+
+def test_who_may_add_issues_under_a_milestone():
+    """claunch-po8mi (user th-acf77d m-6b4287c1): the scheduler adds scopes under
+    the epic without asking and records each on the epic; the worker adds
+    sub-issues only under its own scope and asks the scheduler for the rest."""
+    for name in ("milestone-scheduler-v2", "milestone-worker-v2"):
+        assert "th-acf77d m-6b4287c1, 2026-12-09" in text(name), name
+    dispatch = _prompt("milestone-scheduler-v2", "dispatch")
+    i = dispatch.index("스케줄러 판단의 범위 추가")
+    part = dispatch[i:i + 700]
+    assert "사용자에게 묻지 않고" in part
+    assert "확인 chore 가 없으면(아직 만들지 않았거나 이미 닫혔다) blocks 를 건너뛴다" in part
+    assert '`claunch beads create "<제목>" --type task --parent <에픽>`' in part
+    assert "`MILESTONE SCOPE ADDED: <새 범위 id> — <사유>`" in part
+    assert "MILESTONE SCOPE ADDED: <새 id> — partial 후속: <원 범위>" in dispatch
+    scope = _prompt("milestone-worker-v2", "scope")
+    assert "--parent ${data.scope.issue}` 로 하위 일감을 개수 제한 없이 만든다" in scope
+    assert "에픽 직속 범위(다른 워커가 받을 일)가 필요하면 만들지 않고 스케줄러에게 요청한다" in scope
+
+
+def test_open_sub_issues_hold_the_merge_and_the_worker_closes_them_first():
+    dispatch = _prompt("milestone-scheduler-v2", "dispatch")
+    i = dispatch.index("held 의 stage subissues")
+    part = dispatch[i:i + 600]
+    for want in ("시험·병합을 하지 않았고 세지 않았다", "commands", "`claunch beads close <id>`",
+                 "partial 로 다시 보고", "같은 integrate 를 다시 부른다",
+                 "대신 닫거나 에픽 직속으로 옮기지 않는다"):
+        assert want in part, want
+    assert dispatch.index("held 의 stage claimed") < i
+    report = _prompt("milestone-worker-v2", "report")
+    assert "하위 일감(`--parent ${data.scope.issue}` 로 만든 것)이 모두 닫혔는지" in report
+    assert "held(stage subissues)" in report

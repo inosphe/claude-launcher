@@ -174,3 +174,34 @@ def test_a_launch_with_a_lazy_group_records_the_roots_delegation(home, tmp_path)
     _run(scenario, made)
     spawns = [c for c in made[0][3].calls if c[0] == "spawn"]
     assert len(spawns) == 1
+
+
+def test_a_launch_carries_each_nodes_packs_to_the_root_and_the_delegation(home, tmp_path):
+    """claunch-po8mi: the preset's node packs ride the launch -- the root's
+    spawn body carries them to the daemon's pack choice, and the lazy group's
+    delegation row keeps them for the children its holder makes later."""
+    from claude_launcher.daemon import spawn_delegation
+    _workspace(tmp_path)
+    made = []
+    doc = {"fleet": 1, "name": "packs", "params": {"workers": {"label": "워커 상한",
+                                                               "default": 2, "min": 1, "max": 4}},
+           "root": {"id": "coord", "kind": "coordinator", "workflow": "improv-coordinator-v2",
+                    "prompt_packs": ["beads"],
+                    "children": [{"id": "w", "kind": "worker", "spawn": "lazy",
+                                  "max": "workers", "workflow": "milestone-worker-v2",
+                                  "issue": "pending", "prompt_packs": ["beads"]}]}}
+
+    async def scenario(call):
+        launch = {**LAUNCH, "workspace": "ws", "profiles": {"w": "glm"}}
+        out = await call("POST", "launch", {"doc": doc, "launch": launch})
+        (d,) = out["delegations"]
+        row = spawn_delegation.get(d["id"])
+        assert row["prompt_packs"] == ["beads"]
+        child = spawn_delegation.child_body(row, {"workflow": "milestone-worker-v2"}, name="w1")
+        assert child["prompt_packs"] == ["beads"]
+        bad = {**doc, "root": {**doc["root"], "prompt_packs": ["nope"]}}
+        out = await call("POST", "launch", {"doc": bad, "launch": launch}, 400)
+        assert "unknown prompt pack(s) nope" in str(out)
+    _run(scenario, made)
+    (spawn,) = [c for c in made[0][3].calls if c[0] == "spawn"]
+    assert spawn[2]["prompt_packs"] == ["beads"]

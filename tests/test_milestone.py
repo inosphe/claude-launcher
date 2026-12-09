@@ -2969,3 +2969,88 @@ def test_a_claimed_scope_is_not_recovered_either(repo):
         milestone._recover(b, "s2", b.rows["s2"], worktree=str(repo["wt"]),
                            branch="milestone/shelter-M1", head="x", base="y",
                            worker="z", fetched="", unverified="")
+
+
+def _counting_shows(b):
+    """Wrap ``b.show`` to count calls per id."""
+    seen = []
+    real = b.show
+
+    def show(iid):
+        seen.append(iid)
+        return real(iid)
+    b.show = show
+    return seen
+
+
+def test_an_open_sub_issue_holds_the_scope_untested(repo, tmp_path):
+    """claunch-po8mi: a sub-issue the worker made under its scope and left
+    open holds the merge -- untested, uncounted, with the ids and the commands
+    that clear it -- and the merge goes on once it is closed."""
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    b.add("s1.1", parent="s1")
+    b.add("s1.2", parent="s1", status="in_progress")
+    b.add("s1.3", parent="s1", status="closed")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    marker = tmp_path / "test-ran"
+    out = _integrate(b, repo, _py(f"open(r'{marker}', 'w').close()"))
+    assert out["result"] == "held" and out["stage"] == "subissues"
+    assert out["uncounted"] is True
+    assert [(s["id"], s["status"]) for s in out["subissues"]] == [
+        ("s1.1", "open"), ("s1.2", "in_progress")]
+    assert out["commands"] == [f'claunch beads close {i} --reason "<what closed it>"'
+                               for i in ("s1.1", "s1.2")]
+    assert "s1.1 s1.2" in out["why"] and "partial" in out["why"]
+    assert not marker.exists()
+    assert git(repo["wt"], "rev-parse", "HEAD") == head
+    assert b.rows["s1"]["status"] == "open"
+    assert not [c for c in b.rows["s1"]["comments"] if c.startswith(milestone.CANDIDATE_FAILED)]
+    for i in ("s1.1", "s1.2"):
+        b.rows[i]["status"] = "closed"
+    out = _integrate(b, repo, BOTH_PASS)
+    assert out["result"] == "merged" and b.rows["s1"]["status"] == "closed"
+
+
+def test_the_claim_is_judged_before_the_sub_issues(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    _claim(b, "s1", "w1")
+    b.add("s1.1", parent="s1")
+    assert _integrate(b, repo, BOTH_PASS)["stage"] == "claimed"
+
+
+def test_the_held_sub_issue_answer_reads_the_scope_once(repo):
+    """The sub-issues come off the ``show`` row integrate already reads for the
+    scope's comments (claunch-po8mi review 2, ahead of claunch-9t9bt's relay):
+    one read of the scope, none per sub-issue."""
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    b.add("s1.1", parent="s1")
+    b.add("s1.2", parent="s1")
+    seen = _counting_shows(b)
+    assert _integrate(b, repo, BOTH_PASS)["stage"] == "subissues"
+    assert seen == ["E", "s1"]              # the epic check, then the scope once
+
+
+@pytest.mark.parametrize("subissue", [None, "closed"])
+def test_a_merge_reads_the_board_as_often_with_or_without_sub_issues(repo, subissue):
+    """A merge costs the same reads whether or not the scope has (closed)
+    sub-issues: the check adds no board call."""
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    if subissue:
+        b.add("s1.1", parent="s1", status=subissue)
+    seen = _counting_shows(b)
+    assert _integrate(b, repo, BOTH_PASS)["result"] == "merged"
+    assert seen == ["E", "s1", "s1"]
+
+
+def test_open_subissues_keeps_parent_child_rows_only():
+    shown = {"dependents": [
+        {"id": "a", "status": "open", "title": "A", "dependency_type": "parent-child"},
+        {"id": "b", "status": "closed", "dependency_type": "parent-child"},
+        {"id": "c", "status": "open", "dependency_type": "blocks"},
+        {"id": "d", "status": "blocked", "dependency_type": "parent-child"}]}
+    assert [s["id"] for s in milestone.open_subissues(shown)] == ["a", "d"]
+    assert milestone.open_subissues({}) == []

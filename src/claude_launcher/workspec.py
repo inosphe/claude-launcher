@@ -95,6 +95,9 @@ _AGENT = {
     "id", "kind", "parent", "handle", "role", "subroles", "workflow",
     "profile", "model", "harness", "worktree", "task", "connect",
     "inputs", "start_issue",
+    # ``prompt_packs``: pack ids the session's opening carries beside the
+    # workspace's and its role's (claunch-po8mi -- a Fleet preset node's).
+    "prompt_packs",
 }
 _ISSUE = {
     "key", "type", "title", "priority", "parent", "goal", "scope",
@@ -594,6 +597,10 @@ def validate(doc: dict) -> List[str]:
                 worktree_mod.spawn_choice(a["worktree"])
             except worktree_mod.WorktreeError as exc:
                 errs.append(f"{where}.worktree: {exc}")
+        packs = a.get("prompt_packs")
+        if packs is not None and (not isinstance(packs, list)
+                                  or not all(isinstance(p, str) for p in packs)):
+            errs.append(f"{where}.prompt_packs: a list of prompt pack ids")
         start = a.get("start_issue")
         if start is not None and start not in START_ISSUES:
             errs.append(f"{where}.start_issue: one of {', '.join(START_ISSUES)}")

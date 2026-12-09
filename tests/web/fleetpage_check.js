@@ -41,6 +41,9 @@ const answers = {
   'GET /api/projects': () => [200, {projects: [{name: 'claunch', default_workspace: 'claunch-ws', default_mesh: 'claunch'}]}],
   'GET /api/workspaces': () => [200, {workspaces: [{name: 'claunch-ws'}, {name: 'other'}]}],
   'GET /api/mesh?view=rail': () => [200, {meshes: [{name: 'claunch'}]}],
+  // claunch-po8mi: the pack candidates are the catalog less the on-demand ones.
+  'GET /api/prompt-packs': () => [200, {catalog: [{id: 'common', title: '공통'}, {id: 'beads', title: 'beads'},
+    {id: 'retrospective', title: '회고', delivery: 'on-demand'}], on_demand_packs: ['retrospective']}],
   'POST /api/fleet/check': body => [200, {doc: body.doc || DOC, yaml: 'fleet: 1\nname: x\n', errors: [], groups: GROUPS, shape: SHAPE}],
   'POST /api/fleet/expand': body => [200, {yaml: 'spec: 1\n', name: 'fleet-coordinator-leads-workers-11052100', prefix: 'f11052100',
     mesh: body.launch.mesh, mesh_mode: 'attach', board_dir: '/w/claunch', board_error: '',
@@ -226,6 +229,27 @@ async function tick() { const due = timers; timers = []; due.forEach(fn => fn())
   assert.strictEqual(saved.key, 'PUT /api/fleet/presets/coordinator-leads-workers');
   assert.strictEqual(saved.body.doc.root.children[0].children[0].id, 'w1');
   assert(texts('p').some(t => t.startsWith('저장됨 — coordinator-leads-workers')));
+  // Prompt packs per group (claunch-po8mi): the offerable packs are boxes,
+  // an on-demand one is not; ticking writes the node's list in catalog order,
+  // the check sees it, and clearing every box drops the key.
+  labelled('그룹 w1').onclick();
+  const w1 = () => E.doc.root.children[0].children[0];
+  assert(labelled('팩 common') && labelled('팩 beads'), 'each offerable pack is a box');
+  assert(!labelled('팩 retrospective'), 'an on-demand pack is not offered');
+  labelled('팩 beads').checked = true; labelled('팩 beads').onchange();
+  labelled('팩 common').checked = true; labelled('팩 common').onchange();
+  assert.deepStrictEqual([...w1().prompt_packs], ['common', 'beads'], 'the list keeps the catalog order');
+  await tick();
+  assert.deepStrictEqual([...calls.at(-1).body.doc.root.children[0].children[0].prompt_packs], ['common', 'beads']);
+  labelled('팩 common').checked = false; labelled('팩 common').onchange();
+  labelled('팩 beads').checked = false; labelled('팩 beads').onchange();
+  assert(!('prompt_packs' in w1()), 'no box ticked: no key');
+  // A pack the node names that is not on offer stays listed, ticked, so it can be cleared.
+  w1().prompt_packs = ['ghost']; labelled('그룹 lead').onclick(); labelled('그룹 w1').onclick();
+  assert(labelled('팩 ghost') && labelled('팩 ghost').checked, 'an unknown pack shows to be cleared');
+  labelled('팩 ghost').checked = false; labelled('팩 ghost').onchange();
+  assert(!('prompt_packs' in w1()));
+  await tick();
   // Errors from the check are listed as text and block the save.
   answers['POST /api/fleet/check'] = body => [200, {doc: body.doc, yaml: '', errors: ['root: <b>x</b>']}];
   labelled('프리셋 제목').value = '새 제목'; labelled('프리셋 제목').oninput(); await tick();

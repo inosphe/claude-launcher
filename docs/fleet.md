@@ -153,6 +153,7 @@ root:                     # 그룹 노드
   issue: lane | pending | none          # 루트는 lane(기본, epic) | none(이슈 없음)
   task_input: <입력 이름>               # 루트만. 오프닝 태스크 첫 줄을 루트 런의 시작 입력으로
   profile / tier / model: <값>
+  prompt_packs: [<팩 id>...]            # 오프닝에 더할 배포 팩(on-demand 제외, claunch-po8mi)
   task: <오프닝에 덧붙일 문장>
   children: [<그룹 노드>...]
 ```
@@ -160,7 +161,13 @@ root:                     # 그룹 노드
 검증 규칙: 루트는 reviewer 가 될 수 없다. 자식을 가지는 것은 루트, sub-lead, coordinator 다.
 깊이는 `spawn.max_depth`(3) 이하다. `lane` 은 부모가 이슈를 가질 때만 쓸 수 있다(`issue: none`
 인 루트의 자식은 `lane` 을 쓸 수 없다). `task_input` 은 루트에만 둔다. 인스턴스
-핸들이 겹치면 거절한다. 기본 개수로 전개한 멤버(lazy 그룹은 `max`)가 40개를 넘으면 거절한다.
+핸들이 겹치면 거절한다. `prompt_packs` 는 claunch 가 배포하는 팩 가운데 오프닝에 실을 수 있는
+것(`GET /api/prompt-packs` 의 catalog 에서 on_demand_packs 를 뺀 것)만 받고, 모르는 id·중복은
+거절한다. 그 목록은 멤버의 spawn 바디(`prompt_packs`)로 가고, lazy 그룹이면 위임 행에 남아
+루트가 나중에 만드는 자식의 바디로 간다(이 키가 생기기 전에 기록된 위임 행에는 없다). 내장
+`milestone` 프리셋의 스케줄러·워커 노드는 `[beads]` 다. 여러 호스트로 도는 마일스톤에서 다른 호스트의
+sub-lead(milestone-host-v2)가 만드는 워커는 위임 행을 거치지 않으므로, 그 정본의 relay 지시가 spawn
+바디에 `prompt_packs: [beads]` 를 직접 싣는다. 기본 개수로 전개한 멤버(lazy 그룹은 `max`)가 40개를 넘으면 거절한다.
 
 ### `spawn: lazy` 그룹 — 시작 승인에 든 spawn 위임 (claunch-rlta1)
 

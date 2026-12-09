@@ -3074,6 +3074,23 @@ def _record_base_failure(board, name: str, scope: str, head: str, candidate: str
     return {"epic": epic, "epic_noted": not noted, **failures(board, scope)}
 
 
+def open_subissues(shown: dict) -> List[dict]:
+    """The scope's sub-issues still open, from its ``show`` row: the
+    parent-child dependents not closed, ``{id, status, title}`` each
+    (claunch-po8mi). Read off the row the caller already holds -- no board
+    call of its own."""
+    out = []
+    for d in shown.get("dependents") or []:
+        if d.get("dependency_type") != "parent-child":
+            continue
+        status = str(d.get("status") or "")
+        if status == "closed":
+            continue
+        out.append({"id": str(d.get("id") or ""), "status": status,
+                    "title": str(d.get("title") or "")})
+    return out
+
+
 def _claimed_by(row: dict) -> str:
     """The holder of a live claim on ``row`` (status ``in_progress`` with an
     assignee), or ``""``. The scheduler never claims a scope: any holder is
@@ -3196,7 +3213,11 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
     of a worker on the scheduler's own machine."""
     row = _scope(board, name, scope)
     labels = _labels(row)
-    has_merged = any(t.startswith(MERGED) for t in _comments(board, scope))
+    # One ``show`` of the scope answers both its comments and its dependents
+    # (the sub-issues below): a relayed board pays one round trip per read.
+    shown = board.show(scope)
+    has_merged = any(str(c.get("text") or "").startswith(MERGED)
+                     for c in shown.get("comments") or [])
     if row.get("status") == "closed" and has_merged:
         raise MilestoneError(f"{scope}: already closed")
     if partial or {LABEL_RECONCILE, LABEL_DECISION, LABEL_HOLD} & set(labels):
@@ -3216,6 +3237,22 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
                 "why": (f"{claimed} still claims {scope} (in_progress): the worker "
                         f"releases it first -- claunch beads update {scope} --status "
                         "open (the assignee stays)")}
+    subs = open_subissues(shown)
+    if subs:
+        # A worker may make sub-issues under its scope without limit (the
+        # user's decision, th-acf77d m-6b4287c1, 2026-12-09); the scope closes
+        # only once they are closed, or they would stay open under a closed
+        # scope that nothing reads (state and ready see the epic's direct
+        # children only). Work the worker hands on is a partial result, and
+        # the scheduler makes the follow-up scope (claunch-po8mi).
+        ids = " ".join(s["id"] for s in subs)
+        return {"scope": scope, "result": "held", "stage": "subissues",
+                "subissues": subs, "uncounted": True,
+                "commands": [f"claunch beads close {s['id']} --reason \"<what closed it>\""
+                             for s in subs],
+                "why": (f"{len(subs)} sub-issue(s) of {scope} still open ({ids}): the "
+                        "worker closes each (claunch beads close <id>) or reports the "
+                        "rest as a partial result")}
     have = _git(worktree, "symbolic-ref", "--short", "HEAD", check=False).stdout.strip()
     if have != branch:
         raise MilestoneError(f"{worktree}: HEAD is {have or 'detached'}, not {branch}")
