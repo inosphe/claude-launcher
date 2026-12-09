@@ -43,6 +43,9 @@ from . import planner_token, tls
 ENDPOINTS = (re.compile(r"^/api/delivery/[^/?#]+$"), re.compile(r"^/api/delivery$"),
              # The milestone progress summary (gds6-8mndu CONTRACT v1, claunch-t9sda).
              re.compile(r"^/api/milestone-progress$"),
+             # Every milestone with its spec name and placed frames, read-only
+             # (claunch-zgrbz: milestone reconcile, a moved scope's new key).
+             re.compile(r"^/api/milestones$"),
              # The milestone clerk's per-scope check records, read-only
              # (gds6-o6zf.4 CONTRACT clerk-check-results v2 + NOTE layers,
              # claunch-bf53p). It answers from the gds6 DB alone: whether the

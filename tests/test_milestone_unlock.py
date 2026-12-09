@@ -22,9 +22,46 @@ WS = "/w/ws%20one"
 
 
 class Board(FakeBoard):
+    """The fake board with what bd 1.3.4 does that the unlock writes meet
+    (claunch-zgrbz): ``close`` refuses an issue someone else is assigned to
+    (``cannot close <id>: assignee is ...`` -- the exit 1 of
+    shelter-zero-2-2ne), ``update --status``, typed deps, and ``show``'s
+    dependents carry the blocks and supersedes edges too."""
+
     def show(self, iid):
         self.calls.append(("show", iid))
-        return super().show(iid)
+        row = super().show(iid)
+        row["dependents"] = row["dependents"] + [
+            {"id": r["id"], "status": r["status"], "dependency_type": "blocks"}
+            for r in self.rows.values() if iid in r["blocked_by"]] + [
+            {"id": r["id"], "status": r["status"], "dependency_type": "supersedes"}
+            for r in self.rows.values() if iid in r.get("supersedes", [])]
+        return row
+
+    def update(self, iid, *args):
+        rest = list(args)
+        if "--status" in rest:
+            i = rest.index("--status")
+            self.rows[iid]["status"] = rest[i + 1]
+            del rest[i:i + 2]
+        self.calls.append(("update", iid, tuple(args)))
+        FakeBoard.update(self, iid, *rest)
+        self.calls.pop()   # FakeBoard.update recorded the trimmed call
+
+    def close(self, iid, reason):
+        if self.rows[iid]["assignee"]:
+            raise milestone.MilestoneError(
+                f"claunch beads close failed: cannot close {iid}: assignee is "
+                f"\"{self.rows[iid]['assignee']}\", actor is \"sched\"; reclaim or use "
+                "--force to override")
+        super().close(iid, reason)
+        self.rows[iid]["close_reason"] = reason
+
+    def dep_add(self, issue, blocker, kind="blocks"):
+        if kind == "blocks":
+            return super().dep_add(issue, blocker)
+        self.calls.append(("dep_add", issue, blocker, kind))
+        self.rows[issue].setdefault(kind, []).append(blocker)
 
     def show_many(self, ids):
         self.calls.append(("show_many", tuple(ids)))
@@ -32,7 +69,10 @@ class Board(FakeBoard):
 
     def dep_remove(self, issue, blocker):
         self.calls.append(("dep_remove", issue, blocker))
-        self.rows[issue]["blocked_by"].remove(blocker)
+        if blocker in self.rows[issue]["blocked_by"]:
+            self.rows[issue]["blocked_by"].remove(blocker)
+        else:
+            self.rows[issue]["supersedes"].remove(blocker)
 
     def reopen(self, iid):
         self.calls.append(("reopen", iid))
@@ -247,7 +287,7 @@ def test_a_move_after_a_candidate_in_the_milestone_is_discretion_and_dep_follows
     out = mu.act(b, NAME, "move-after", "s3", after=["s1"], reason="2ne 선행", conn=conn,
                  caller="c")
     assert [body["after"] for _, body in posts(fake)] == [["s1"], ["s1"]]
-    assert out["board"] == ["dep+s1"]
+    assert out["board"]["effects"] == ["dep+s1"] and out["board"]["action"] == "none"
     assert ("dep_add", "s3", "s1") in b.calls
     assert "- board: dep+s1" in b.rows["s3"]["comments"][-1]
 
@@ -336,10 +376,10 @@ def test_naming_another_milestone_is_discretion_by_the_users_decision(fake, setu
             (200, scope_answer("move-after", "s3", after_ms="M2", after=["x"], action="act-m")))
     out = mu.act(b, NAME, "move-after", "s3", after=["x"], milestone_arg="M2", reason="r",
                  conn=conn, caller="c")
-    assert out["written"] and out["milestone_changed"] and out["board"] == ["left M2"]
+    assert out["written"] and out["milestone_changed"] and "left M2" in out["board"]["effects"]
     assert [body.get("milestone") for _, body in posts(fake)] == ["M2", "M2"]
     assert b.rows["s3"]["status"] == "closed"
-    assert "- approved by: discretion" in b.rows["s3"]["comments"][-1]
+    assert any("- approved by: discretion" in c for c in b.rows["s3"]["comments"])
 
 
 def test_the_other_rules_still_hold_for_a_named_milestone(fake, setup):
@@ -369,12 +409,16 @@ def test_an_approved_defer_closes_the_scope_and_frees_the_human_check(fake, setu
         mu.act(b, NAME, "defer", "s3", reason="r", conn=conn, caller="c")
     out = mu.act(b, NAME, "defer", "s3", reason="r", conn=conn, caller="c",
                  approved_by="user-a")
-    assert out["milestone_changed"] and out["board"] == ["left OUT"]
+    assert out["milestone_changed"] and out["board"]["effects"] == ["left OUT"]
+    assert out["board"]["action"] == "retire"
     assert b.rows["s3"]["status"] == "closed"
+    assert b.rows["s3"]["close_reason"] == "moved → OUT (act-d)"
+    assert milestone.LABEL_MOVED in b.rows["s3"]["labels"]
     assert "s3" not in b.rows["check"]["blocked_by"]
     assert b.rows["E"]["comments"][-1] == "SCOPE LEFT MILESTONE s3 → OUT (act-d)"
-    # the milestone no longer waits on s3
-    assert "s3" in milestone.state(b, NAME, clerk={"state": "unset"})["closed"]
+    # the milestone no longer waits on s3, and does not count it done either
+    st = milestone.state(b, NAME, clerk={"state": "unset"})
+    assert st["moved"] == ["s3"] and "s3" not in st["closed"] and st["scopes"] == 2
 
 
 def test_a_dry_run_only_call_writes_nothing(fake, setup):
@@ -417,10 +461,14 @@ def test_a_board_failure_after_the_gds6_write_names_what_is_missing(fake):
     with pytest.raises(mu.BoardIncomplete, match="gds6 written \\(act-d\\), board not") as e:
         mu.act(b, NAME, "defer", "s3", reason="r", conn=conn, caller="c", approved_by="u")
     # the audit comment went in; the close and what follows it did not
-    assert b.rows["s3"]["comments"][-1] == e.value.audit
-    assert e.value.pending == ['close s3 --reason "SCOPE LEFT MILESTONE → OUT (act-d)"',
+    assert b.rows["s3"]["comments"][-2] == e.value.audit
+    assert e.value.done == ["comments add s3 <audit>",
+                            f"update s3 --add-label {milestone.LABEL_MOVED}",
+                            'comments add s3 "SCOPE MOVED → OUT (act-d)"']
+    assert e.value.pending == ['close s3 --reason "moved → OUT (act-d)"',
                                "dep remove check s3",
                                'comments add E "SCOPE LEFT MILESTONE s3 → OUT (act-d)"']
+    assert e.value.board["effects"] == ["left OUT"]
     assert len(posts(fake)) == 2   # never sent again
 
 
@@ -631,3 +679,241 @@ def test_without_gds6_the_failed_reports_run_is_used_and_a_design_comment_wins(s
         "run": "run.0000aaaa1111", "source": "failed"}
     assert mu.design_run(b, "s3") == {"run": "run-9", "source": "design"}
     assert mu.design_run(b, "s1") == {"run": "", "source": ""}
+
+
+# --------------------------------------------------------------------------- #
+# a scope that moved to another milestone (claunch-zgrbz)
+# --------------------------------------------------------------------------- #
+
+def _milestones(fake, placement, specs=None):
+    """gds6's ``GET /api/milestones``: ``{milestone: [frames]}``."""
+    specs = specs or {m: f"sz-{m.lower()}" for m in placement}
+    fake.on("GET", "/api/milestones", (200, {"ok": True, "milestones": [
+        {"milestone": m, "spec_name": specs[m],
+         "scopes": [{"frame_id": f, "milestone": m, "position": i, "after": []}
+                    for i, f in enumerate(frames)]}
+        for m, frames in placement.items()]}))
+
+
+def _move_to_m2(fake, action="act-c", board=None):
+    ans = scope_answer("move-after", "s3", after_ms="M2", after=["fx"], action=action,
+                       changed=True)
+    if board is not None:
+        ans["board"] = board
+    fake.on("POST", "/api/scheduler/scopes/s3/move-after", (200, ans))
+
+
+def test_an_assigned_scope_moved_to_another_milestone_is_unassigned_and_closed(fake, setup):
+    # shelter-zero-2-2ne: open, assigned to w1, held; bd refused the close
+    # because the scheduler is not the assignee, after the audit comment.
+    b, conn = setup
+    b.rows["s3"]["assignee"] = "w1"
+    b.rows["s3"]["labels"].append(milestone.LABEL_HOLD)
+    b.rows["s2"]["blocked_by"].append("s3")          # hry waits on 2ne
+    _move_to_m2(fake)
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["fx", "s3"]})
+    told = []
+    out = mu.act(b, NAME, "move-after", "s3", after=["fx"], milestone_arg="M2", reason="r",
+                 conn=conn, caller="c", approved_by="user-a",
+                 notify=lambda w, t: told.append((w, t)) or f"sent to {w}")
+    s3 = b.rows["s3"]
+    assert s3["status"] == "closed" and s3["assignee"] == ""
+    assert milestone.LABEL_MOVED in s3["labels"] and milestone.LABEL_HOLD not in s3["labels"]
+    assert s3["close_reason"] == "moved → spec:sz-m2:s3 (act-c)"
+    assert "- key: spec:sz-m2:s3" in s3["comments"][-1]
+    bo = out["board"]
+    assert bo["action"] == "supersede" and bo["worker"] == "w1"
+    assert bo["to"] == {"milestone": "M2", "spec": "sz-m2", "key": "spec:sz-m2:s3", "issue": ""}
+    assert bo["effects"] == ["left M2", "moved spec:sz-m2:s3", "unassigned w1", "unheld",
+                             "held s2"]
+    assert bo["notified"] == "sent to w1" and told[0][0] == "w1" and "s3" in told[0][1]
+    # the scope that waited on it is listed and held, not freed
+    assert bo["dependents"] == [{"scope": "s2", "frame": "s2", "milestone": "", "key": "",
+                                 "order_broken": None, "held": True}]
+    assert milestone.LABEL_HOLD in b.rows["s2"]["labels"]
+    st = milestone.state(b, NAME, clerk={"state": "unset"})
+    assert st["moved"] == ["s3"] and "s3" not in st["closed"] + st["active"] + st["ready"]
+    assert "s2" in st["held"] and "s2" not in st["ready"]
+
+
+def test_the_gds6_board_block_wins_over_the_milestones_read(fake, setup):
+    b, conn = setup
+    _move_to_m2(fake, board={
+        "action": "supersede",
+        "from": {"milestone": "M1", "spec": NAME, "key": f"spec:{NAME}:s3"},
+        "to": {"milestone": "M2", "spec": "sz-m2", "key": "spec:sz-m2:s3"},
+        "after": [{"frame": "fx", "spec": "sz-m2", "key": "spec:sz-m2:fx"}],
+        "dependents": [{"frame": "s1", "milestone": "M1", "spec": NAME,
+                        "key": f"spec:{NAME}:s1", "order_broken": True}]})
+    out = mu.act(b, NAME, "move-after", "s3", after=["fx"], milestone_arg="M2", reason="r",
+                 conn=conn, caller="c", approved_by="u")
+    assert out["board"]["to"]["key"] == "spec:sz-m2:s3"
+    assert out["board"]["dependents"][0]["scope"] == "s1"
+    assert out["board"]["dependents"][0]["order_broken"] is True
+    assert ("GET", WS + "/api/milestones") not in [(m, p) for m, p, _ in fake.seen]
+    assert milestone.LABEL_HOLD in b.rows["s1"]["labels"]
+
+
+def test_the_new_milestones_issue_supersedes_the_old_one_when_it_is_on_the_board(fake, setup):
+    b, conn = setup
+    b.add("n3", ref="spec:sz-m2:s3")
+    b.rows["n3"]["labels"] = ["spec:sz-m2"]
+    _move_to_m2(fake)
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    out = mu.act(b, NAME, "move-after", "s3", after=["fx"], milestone_arg="M2", reason="r",
+                 conn=conn, caller="c", approved_by="u")
+    assert "superseded-by n3" in out["board"]["effects"]
+    assert out["board"]["to"]["issue"] == "n3" and b.rows["n3"]["supersedes"] == ["s3"]
+
+
+def test_without_the_milestones_read_the_move_is_recorded_without_a_key(fake, setup):
+    b, conn = setup
+    _move_to_m2(fake)
+    fake.on("GET", "/api/milestones", (503, {"error": "down"}))
+    out = mu.act(b, NAME, "move-after", "s3", after=["fx"], milestone_arg="M2", reason="r",
+                 conn=conn, caller="c", approved_by="u")
+    assert out["board"]["effects"][0] == "left M2" and out["board"]["to"]["key"] == ""
+    assert b.rows["s3"]["close_reason"] == "moved → M2 (act-c)"
+
+
+def test_reverting_a_move_reopens_the_scope_ready_and_undoes_the_holds_and_link(fake, setup):
+    b, conn = setup
+    b.rows["s3"]["assignee"] = "w1"
+    b.rows["s2"]["blocked_by"].append("s3")
+    b.add("n3", ref="spec:sz-m2:s3")
+    b.rows["n3"]["labels"] = ["spec:sz-m2"]
+    _move_to_m2(fake)
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    fake.on("POST", "/api/scheduler/actions/act-c/revert", (200, {"ok": True, "action_id": "act-z"}))
+    mu.act(b, NAME, "move-after", "s3", after=["fx"], milestone_arg="M2", reason="r",
+           conn=conn, caller="c", approved_by="u")
+    out = mu.revert(b, NAME, "act-c", reason="되돌림", conn=conn, caller="c", approved_by="u")
+    s3 = b.rows["s3"]
+    assert s3["status"] == "open" and milestone.LABEL_MOVED not in s3["labels"]
+    assert s3["assignee"] == ""                         # ready, the worker is not given back
+    assert "s3" in b.rows["check"]["blocked_by"] and b.rows["n3"]["supersedes"] == []
+    assert milestone.LABEL_HOLD not in b.rows["s2"]["labels"]
+    assert out["board"]["action"] == "restore" and out["board"]["restored"]
+    st = milestone.state(b, NAME, clerk={"state": "unset"})
+    assert st["moved"] == [] and "s3" in st["ready"]
+
+
+def test_a_moved_scope_does_not_make_confirm_think_every_scope_is_done(setup):
+    b, _ = setup
+    b.rows["s1"]["status"] = "closed"
+    b.rows["s2"]["status"] = "open"
+    b.rows["s3"]["status"] = "closed"
+    b.rows["s3"]["labels"].append(milestone.LABEL_MOVED)
+    st = milestone.state(b, NAME, clerk={"state": "unset"})
+    assert st["next"] != "confirm" and st["closed"] == ["s1"] and st["scopes"] == 2
+    b.rows["s2"]["status"] = "closed"
+    assert milestone.state(b, NAME, clerk={"state": "unset"})["next"] == "confirm"
+
+
+def test_a_held_in_progress_scope_names_its_holder_and_the_rest_is_pending(fake, setup):
+    b, conn = setup
+    b.rows["s3"]["assignee"] = "w1"
+
+    def held(iid, *args):
+        if iid == "s3" and "--assignee" in args:
+            raise milestone.MilestoneError(
+                'claunch beads update failed: cannot reassign s3: held by "w1" (in_progress)')
+        return Board.update(b, iid, *args)
+    b.update = held
+    _move_to_m2(fake)
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    with pytest.raises(mu.BoardIncomplete, match='held by "w1"') as e:
+        mu.act(b, NAME, "move-after", "s3", after=["fx"], milestone_arg="M2", reason="r",
+               conn=conn, caller="c", approved_by="u")
+    assert e.value.pending[0] == "update s3 --assignee ''"
+    assert e.value.board["worker"] == "w1" and b.rows["s3"]["status"] == "open"
+
+
+# --------------------------------------------------------------------------- #
+# reconcile (claunch-zgrbz)
+# --------------------------------------------------------------------------- #
+
+def test_reconcile_moves_what_gds6_placed_elsewhere_and_leaves_the_rest(fake, setup):
+    # gds6 milestone-recalc apply moved hry/v515/7uei to M2 without an unlock
+    b, conn = setup
+    b.rows["s3"]["assignee"] = "w1"
+    b.rows["s3"]["labels"].append(milestone.LABEL_HOLD)
+    _milestones(fake, {"M1": ["s1"], "M2": ["s3"], "M3": []})   # s2 is in no milestone
+    told = []
+    out = mu.reconcile(b, NAME, conn=conn, notify=lambda w, t: told.append(w) or "sent")
+    by = {e["scope"]: e for e in out["moved"]}
+    assert set(by) == {"s2", "s3"} and out["errors"] == []
+    assert by["s3"]["action"] == "supersede" and by["s3"]["to"]["key"] == "spec:sz-m2:s3"
+    assert by["s2"]["action"] == "retire" and by["s2"]["to"]["key"] == ""
+    assert b.rows["s3"]["close_reason"] == "moved → spec:sz-m2:s3 (reconcile)"
+    assert b.rows["s2"]["close_reason"] == "moved → OUT (reconcile)"
+    assert told == ["w1"] and by["s3"]["notified"] == "sent"
+    assert b.rows["s1"]["status"] == "open"
+    st = milestone.state(b, NAME, clerk={"state": "unset"})
+    assert st["moved"] == ["s2", "s3"] and st["scopes"] == 1
+    # a second pass has nothing left to do
+    again = mu.reconcile(b, NAME, conn=conn)
+    assert again["moved"] == [] and again["restored"] == []
+
+
+def test_reconcile_dry_run_writes_nothing(fake, setup):
+    b, conn = setup
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    out = mu.reconcile(b, NAME, conn=conn, dry_run=True)
+    assert [e["scope"] for e in out["moved"]] == ["s3"]
+    assert "close s3 --reason \"moved → spec:sz-m2:s3 (reconcile)\"" in out["moved"][0]["calls"]
+    assert writes(b) == []
+
+
+def test_reconcile_brings_back_a_scope_gds6_placed_back(fake, setup):
+    b, conn = setup
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    mu.reconcile(b, NAME, conn=conn)
+    _milestones(fake, {"M1": ["s1", "s2", "s3"], "M2": []})
+    out = mu.reconcile(b, NAME, conn=conn)
+    assert [e["scope"] for e in out["restored"]] == ["s3"]
+    assert b.rows["s3"]["status"] == "open" and milestone.LABEL_MOVED not in b.rows["s3"]["labels"]
+    assert "s3" in b.rows["check"]["blocked_by"]
+
+
+def test_reconcile_on_the_new_milestone_links_the_moved_issue(fake, setup):
+    # the M2 import made a new issue under the new key; the old one is closed
+    # moved. Reconciling the milestone the new issue is in links the two.
+    b, conn = setup
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    mu.reconcile(b, NAME, conn=conn)
+    b.add("n3", parent="E", ref=f"spec:{NAME}:n3")
+    b.rows["n3"]["external_ref"] = "spec:sz-m2:s3"     # stands for the M2 import's issue
+    _milestones(fake, {"M1": ["s1", "s2", "n3"], "M2": ["s3"]})
+    out = mu.reconcile(b, NAME, conn=conn)
+    assert out["linked"] == [{"scope": "n3", "supersedes": "s3", "key": "spec:sz-m2:s3"}]
+    assert b.rows["n3"]["supersedes"] == ["s3"]
+    assert mu.reconcile(b, NAME, conn=conn)["linked"] == []
+
+
+def test_reconcile_refuses_an_answer_without_this_milestone(fake, setup):
+    b, conn = setup
+    _milestones(fake, {"M2": ["s3"]})
+    with pytest.raises(milestone.MilestoneError, match="does not list this milestone"):
+        mu.reconcile(b, NAME, conn=conn)
+    assert writes(b) == []
+
+
+def test_the_reconcile_cli_answers_json_and_exit_1_on_a_failed_write(fake, setup, monkeypatch,
+                                                                     capsys):
+    b, _ = setup
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    monkeypatch.setattr(cli_milestone, "_board", lambda args: b)
+    p = argparse.ArgumentParser()
+    cli_milestone.register(p.add_subparsers())
+    args = p.parse_args(["milestone", "reconcile", "--spec", NAME, "--dry-run", "--json"])
+    assert args.func(args) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] and out["dry_run"] and out["moved"][0]["scope"] == "s3"
+    b.rows["s3"]["assignee"] = "w1"
+    b.update = lambda iid, *a: (_ for _ in ()).throw(
+        milestone.MilestoneError("claunch beads update failed: held"))
+    args = p.parse_args(["milestone", "reconcile", "--spec", NAME, "--json"])
+    assert args.func(args) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["errors"][0]["scope"] == "s3" and out["errors"][0]["pending"]

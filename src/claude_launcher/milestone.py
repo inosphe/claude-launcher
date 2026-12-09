@@ -68,6 +68,12 @@ LABEL_RECONCILE = "reconcile"
 LABEL_HOLD = "hold"
 #: The human check's label (the import gives ``assignee: human`` this label).
 LABEL_HUMAN = "human"
+#: A scope closed because gds6 moved its frame to another milestone (or out
+#: of every milestone) -- claunch-zgrbz. It is not done work: :func:`is_scope`
+#: leaves it out, so :func:`state`, :func:`check_request` and the Fleet rows
+#: neither count it closed nor wait on it, and ``unlock revert`` /
+#: ``reconcile`` reopen it. Its ``SCOPE MOVED`` comment records the new key.
+LABEL_MOVED = "moved"
 #: Failures of one scope (worker or merge candidate) before it is deferred.
 DEFAULT_FAIL_LIMIT = 3
 #: Scopes in progress at once on a first run.
@@ -316,9 +322,11 @@ class CliBoard:
             raise MilestoneError(f"claunch beads create {title!r}: no id in the answer")
         return iid
 
-    def dep_add(self, issue: str, blocker: str) -> None:
-        """``issue`` waits on ``blocker`` (a blocks dependency)."""
-        self.run(["dep", "add", issue, blocker, "-t", "blocks"])
+    def dep_add(self, issue: str, blocker: str, kind: str = "blocks") -> None:
+        """``issue`` waits on ``blocker`` (a blocks dependency); ``kind``
+        ``supersedes`` records that ``issue`` replaces ``blocker``
+        (claunch-zgrbz: a scope's issue in the milestone it moved to)."""
+        self.run(["dep", "add", issue, blocker, "-t", kind])
 
     def dep_remove(self, issue: str, blocker: str) -> None:
         """``issue`` no longer waits on ``blocker`` (claunch-6m94o: a scope
@@ -486,7 +494,17 @@ def is_check(row: dict) -> bool:
 
 
 def is_scope(row: dict) -> bool:
-    return row.get("issue_type") == "task" and LABEL_HUMAN not in _labels(row)
+    """A scope of the milestone: a task child, not the human check, and not
+    one that moved to another milestone (:func:`is_moved`)."""
+    return (row.get("issue_type") == "task" and LABEL_HUMAN not in _labels(row)
+            and LABEL_MOVED not in _labels(row))
+
+
+def is_moved(row: dict) -> bool:
+    """A task child closed because its frame moved to another milestone or
+    out (claunch-zgrbz): not counted as a scope, not done work."""
+    return (row.get("issue_type") == "task" and LABEL_HUMAN not in _labels(row)
+            and LABEL_MOVED in _labels(row))
 
 
 # --------------------------------------------------------------------------- #
@@ -727,7 +745,10 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
     assigned one stays in ``assignments`` under its worker.
     ``direct`` lists the scopes made from a request with no planner frame
     (:data:`LABEL_DIRECT`), whatever their state, so a person can tell them
-    from the imported ones.
+    from the imported ones. ``moved`` lists the children closed because gds6
+    moved their frame to another milestone (:data:`LABEL_MOVED`,
+    claunch-zgrbz); they are in no other group and not in ``scopes``, so they
+    neither take room nor make ``confirm`` think every scope is done.
 
     ``clerk_wait`` holds the ready scopes whose clerk record is not a pass at
     the plan revision and design there now (:func:`clerk_checks`); they leave
@@ -757,7 +778,9 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
     order = [r.get("id") for r in ready_rows]
     out: Dict[str, List[str]] = {k: [] for k in (
         "closed", "deferred", "decision", "reconcile", "held", "active", "ready",
-        "blocked", "direct", "clerk_wait")}
+        "blocked", "direct", "clerk_wait", "moved")}
+    # Moved away (claunch-zgrbz): listed apart, never closed, active or ready.
+    out["moved"] = [r["id"] for r in kids if is_moved(r)]
     for r in scopes:
         sid, status = r["id"], r.get("status")
         if is_direct(r):
@@ -1084,11 +1107,14 @@ def ready(board, name: str) -> List[dict]:
     return [r for r in board.ready(epic["id"]) if is_scope(r) and r.get("id") in direct]
 
 
-def _scope(board, name: str, scope: str) -> dict:
+def _scope(board, name: str, scope: str, *, moved: bool = False) -> dict:
+    """The scope ``scope`` of milestone ``name``. ``moved`` also answers a
+    scope that moved away (:func:`is_moved`) -- ``unlock revert`` and
+    ``reconcile`` bring those back."""
     epic = find_epic(board, name)
     for r in children(board, name, epic["id"]):
         if r.get("id") == scope:
-            if not is_scope(r):
+            if not (is_scope(r) or (moved and is_moved(r))):
                 raise MilestoneError(
                     f"{scope}: not a scope of milestone {name} (a "
                     f"{r.get('issue_type')}{', human' if is_check(r) else ''}) — "
