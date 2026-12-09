@@ -210,7 +210,9 @@ def test_the_milestone_preset_starts_the_scheduler_and_delegates_the_workers():
     assert [(d["group"], d["workflow"], d["max"], d["max_param"], d["root_workflow"])
             for d in dels] == [("w", "milestone-worker-v2", 3, "workers",
                                 "milestone-scheduler-v2")]
-    assert fleet.delegations(MILESTONE)[0]["max"] == 1, "the cap's default is the param's"
+    # D1 (th-cfea91 m-5cbb8540): concurrency's default 1 + 2, at most 6.
+    assert fleet.delegations(MILESTONE)[0]["max"] == 3, "the cap's default is the param's"
+    assert MILESTONE["params"]["workers"]["max"] == 6
     lazy = next(g for g in fleet.groups(MILESTONE) if g["id"] == "w")
     assert lazy["lazy"] is True and lazy["count"] == "workers"
 

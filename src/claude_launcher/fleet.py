@@ -202,7 +202,14 @@ root:
 """,
 #: The milestone preset (docs/milestone.md): one scheduler for one imported
 #: milestone epic, holding a delegation to make up to ``workers`` workers
-#: itself (claunch-rlta1: the launch starts the scheduler only). The boundary (claunch-dwwyx, the user's
+#: itself (claunch-rlta1: the launch starts the scheduler only). The cap is
+#: the ``workers`` param, kept apart from the scheduler's ``concurrency`` run
+#: input (the user's decision D1, th-cfea91 m-5cbb8540, option A): a worker
+#: parked on a decision-wait or held scope takes no room under concurrency but
+#: stays a session, so a cap equal to concurrency would let parked workers
+#: block a new one (sz-m1). Default concurrency + 2 -- a param default cannot
+#: be computed from a run input, so it is 3 (concurrency's default is 1);
+#: at most 6. The boundary (claunch-dwwyx, the user's
 #: sentence): a spec holds only the work definition written on the board, and
 #: a Fleet launch points at one epic on the board and sets only the running
 #: resources. So the one input is the epic (its value the spec name, given to
@@ -224,7 +231,7 @@ description: |
   launch 는 스케줄러만 만든다. 워커는 스케줄러가 배정할 범위가 있을 때 상한까지 직접
   만들고, 일을 쥐지 않은 워커는 정리한다 — 시작 승인이 이 위임을 포함한다(claunch-rlta1).
 params:
-  workers: {label: 워커 상한, default: 1, min: 1, max: 6}
+  workers: {label: 워커 상한, default: 3, min: 1, max: 6}
 inputs:
   - name: epic
     as: spec

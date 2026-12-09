@@ -28,12 +28,18 @@ coord (coordinator, improv-coordinator-v2)            ← 루트 epic: 오프닝
 ## 1a. 내장 프리셋 `milestone`
 
 import 한 마일스톤 명세 하나를 진행하는 스케줄러 1 과, 스케줄러가 필요할 때 만드는 워커
-(상한 `workers`, 기본 1, 1–6)다. launch 는 스케줄러만 만든다(claunch-rlta1). 워커 그룹은
+(상한 `workers`, 기본 3, 1–6)다. launch 는 스케줄러만 만든다(claunch-rlta1). 워커 그룹은
 `spawn: lazy` 그룹이라(4절) 시작 승인이 「스케줄러는 milestone-worker-v2 워커를 상한까지 승인
 카드 없이 자식으로 만들고, 일을 쥐지 않은 워커는 카드 없이 정리할 수 있다」는 위임을 포함한다.
 실행 폼의 미리보기와 확인 창이 그 문장을 보여 준다. 스케줄러는 배정할 범위가 있고 받을 수 있는
 워커(idle)가 없을 때 위임 안에서 워커를 만들고, 배정할 범위가 없으면 idle 워커를 정리한다
 (`docs/milestone.md` 6절). 워커를 손으로 더하는 버튼은 없다.
+
+워커 상한은 스케줄러의 `concurrency`(동시 진행 범위 수)와 따로 둔다(사용자 결정 D1, th-cfea91
+m-5cbb8540, A안). 결정 대기·hold 범위를 쥔 워커는 concurrency 자리를 차지하지 않지만 세션으로
+남으므로, 상한이 concurrency 와 같으면 그런 워커가 새 워커를 막는다(sz-m1). 기본값은
+concurrency + 2 이고, param 기본값은 런 입력에서 계산할 수 없어 3(concurrency 기본 1 + 2)으로
+둔다. 최대 6.
 
 경계(claunch-dwwyx): **spec 은 보드에 기록되는 일감 정의만 담고, Fleet 은 보드의 에픽 1개를
 가리켜 실행 자원만 정한다.** 일반 작업 명세의 import 가 아직 세션을 직접 만드는 경로는 후속
