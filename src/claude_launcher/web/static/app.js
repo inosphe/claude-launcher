@@ -39471,6 +39471,7 @@ function openSettings(section) {
   refreshHeapCensusSetting();
   refreshHoldUntilSetting();
   refreshMemoryAdmitSetting();
+  refreshLlmRetrySetting();
   refreshWindowSetupSetting();
   refreshLoginLifetime();
   refreshSweepBatchSetting();
@@ -50077,6 +50078,7 @@ function renderWorkspaces() {
   view.appendChild(heapCensusCard());
   view.appendChild(holdUntilCard());
   view.appendChild(memoryAdmitCard());
+  view.appendChild(llmRetryCard());
   view.appendChild(windowSetupCard());
   view.appendChild(loginLifetimeCard());
   view.appendChild(sweepBatchSettingCard());
@@ -53980,6 +53982,116 @@ function memoryAdmitCard() {
   card.appendChild(row);
   const now = st.usedPct == null ? "unknown" : `${st.usedPct.toFixed(1)}%`;
   card.appendChild(el("p", "wf-note", `Default: ${st.defaultPct}%. In use now: ${now}.`));
+  return card;
+}
+
+/* Retries of the daemon's own LLM calls and the 529 continue count reset
+   (claunch-ldru5) -- daemon.llm_retries, llm_retry_initial, llm_retry_cap and
+   overload_continue_reset, read and written with GET/PUT /api/llm-retry-setting.
+   Every call and clock pass reads them again, so a change applies without a
+   restart. */
+const LLM_RETRY_ROWS = [
+  ["retries", "Retries after the first attempt "],
+  ["initial", "First wait (s) "],
+  ["cap", "Longest wait (s) "],
+  ["continue_reset", "529 continue count restarts after (s) "],
+];
+let llmRetrySetting = { values: {}, defaults: {}, limits: {}, loaded: false, error: "", busy: false };
+
+function takeLlmRetrySetting(data) {
+  const values = {};
+  for (const [name] of LLM_RETRY_ROWS) values[name] = Number(data[name]);
+  Object.assign(llmRetrySetting, {
+    values, defaults: data.defaults || {}, limits: data.limits || {}, loaded: true, error: "",
+  });
+}
+
+async function refreshLlmRetrySetting() {
+  try {
+    const resp = await api("/api/llm-retry-setting");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeLlmRetrySetting(data);
+  } catch (err) {
+    llmRetrySetting.error = String(err);
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+async function saveLlmRetrySetting(body) {
+  llmRetrySetting.busy = true;
+  renderWorkspaces();
+  try {
+    const resp = await api("/api/llm-retry-setting", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeLlmRetrySetting(data);
+  } catch (err) {
+    llmRetrySetting.error = String(err);
+  }
+  llmRetrySetting.busy = false;
+  renderWorkspaces();
+}
+
+function llmRetryCard() {
+  const st = llmRetrySetting;
+  const card = el("section", "ws-add llm-retry-settings");
+  card.appendChild(el("h3", null, "LLM call retries"));
+  card.appendChild(el("p", "wf-note",
+    "The daemon's own LLM calls (briefing, observer) retry a busy answer (429, 500, 502, 503, " +
+    "504, 529) or a failed connection with a doubling wait, up to the retry count; a timeout is " +
+    "not retried. The 529 continue count of a stalled session starts over after the quiet time " +
+    "below without a 529. A change applies without a restart. Same as daemon.llm_retries, " +
+    "llm_retry_initial, llm_retry_cap and overload_continue_reset."));
+  if (st.error) card.appendChild(el("p", "error", st.error));
+  if (!st.loaded) {
+    card.appendChild(el("p", "wf-note", "Reading…"));
+    return card;
+  }
+  const inputs = {};
+  for (const [name, text] of LLM_RETRY_ROWS) {
+    const lim = st.limits[name] || {};
+    const row = el("div", "ws-add-row");
+    row.appendChild(el("label", null, text));
+    const input = document.createElement("input");
+    input.type = "number";
+    input.id = `llm-retry-${name.replace("_", "-")}`;
+    if (lim.min != null) input.min = String(lim.min);
+    if (lim.max != null) input.max = String(lim.max);
+    input.step = lim.integer ? "1" : "any";
+    input.value = String(st.values[name]);
+    input.disabled = st.busy;
+    inputs[name] = input;
+    row.appendChild(input);
+    card.appendChild(row);
+  }
+  const save = el("button", null, "Save");
+  save.disabled = st.busy;
+  save.addEventListener("click", () => {
+    const body = {};
+    for (const [name] of LLM_RETRY_ROWS) {
+      const n = Number(inputs[name].value);
+      const lim = st.limits[name] || {};
+      if (!Number.isFinite(n) || (lim.integer && !Number.isInteger(n)) ||
+          n < lim.min || n > lim.max) {
+        st.error = `${name} must be a${lim.integer ? " whole" : ""} number from ${lim.min} to ${lim.max}.`;
+        renderWorkspaces();
+        return;
+      }
+      body[name] = n;
+    }
+    st.error = "";
+    saveLlmRetrySetting(body);
+  });
+  card.appendChild(save);
+  const d = st.defaults;
+  card.appendChild(el("p", "wf-note",
+    `Defaults: ${d.retries} retries, ${d.initial} s first wait, ${d.cap} s longest wait, ` +
+    `${d.continue_reset} s quiet time.`));
   return card;
 }
 

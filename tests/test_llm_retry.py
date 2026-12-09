@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 
+import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -267,3 +268,75 @@ def test_observer_call_gives_up_after_five_retries(fast_retry):
     with pytest.raises(ValueError, match="HTTP 503"):
         _run(scenario())
     assert len(seen) == 6
+
+
+def _ledger_rows():
+    from claude_launcher.daemon import llm_usage
+
+    return [json.loads(x) for f in llm_usage.ledger_dir().glob("*.jsonl")
+            for x in f.read_text(encoding="utf-8").splitlines() if x]
+
+
+def _observer_cfg(server):
+    return {"endpoint": str(server.make_url("/chat/completions")), "model": "m",
+            "api_key": "k", "provider": ""}
+
+
+def test_observer_retries_are_each_metered(fast_retry):
+    seen = []
+    answer = json.dumps({"events": [], "summary": "s"})
+
+    async def scenario():
+        async def chat(request):
+            seen.append(1)
+            if len(seen) == 1:
+                return web.json_response({}, status=529)
+            return _ok(answer)
+
+        server = await _serve(chat)
+        try:
+            await observer.complete(_observer_cfg(server), [])
+        finally:
+            await server.close()
+
+    _run(scenario())
+    assert [(r["feature"], r["ok"]) for r in _ledger_rows()] == [("observer", False), ("observer", True)]
+
+
+def test_observer_connection_failures_are_each_metered_once(fast_retry):
+    async def scenario():
+        async def chat(request):
+            return _ok("unused")
+
+        server = await _serve(chat)
+        cfg = _observer_cfg(server)
+        await server.close()  # nothing listens any more: every attempt is refused
+        await observer.complete(cfg, [])
+
+    with pytest.raises(ValueError, match="연결 또는 응답 형식 오류"):
+        _run(scenario())
+    rows = _ledger_rows()
+    assert len(rows) == 6 and not any(r["ok"] for r in rows)
+
+
+def test_observer_does_not_retry_a_timeout(fast_retry, monkeypatch):
+    seen = []
+    real = aiohttp.ClientTimeout
+    monkeypatch.setattr(observer.aiohttp, "ClientTimeout", lambda total: real(total=0.2))
+
+    async def scenario():
+        async def chat(request):
+            seen.append(1)
+            await asyncio.sleep(5)
+            return _ok("late")
+
+        server = await _serve(chat)
+        try:
+            await observer.complete(_observer_cfg(server), [])
+        finally:
+            await server.close()
+
+    with pytest.raises(ValueError, match="연결 또는 응답 형식 오류"):
+        _run(scenario())
+    assert seen == [1]
+    assert [r["ok"] for r in _ledger_rows()] == [False]

@@ -453,8 +453,14 @@ source, kind `continue`, 제공자 `overload_continue.timer`). 529 판독이 해
 `llm_retry_initial * 2**(n-1)`초 뒤(기본 2, 4, 8, 16, 30초, 상한 `llm_retry_cap`)이고
 응답의 `Retry-After`(초)가 더 길면 그 값을 따른다(상한 이내). `llm_retries`(기본 5, 0이면 끔)번
 재시도한 뒤에는 재시도가 없었을 때와 같은 오류를 낸다. 시도마다 LLM 사용량 장부에
-한 줄이 남는다. Jev(`daemon/jev.py`)는 다른 프로토콜이라 이 경로에 들지 않는다. 세
-키 모두 매 호출에서 읽는다.
+한 줄이 남는다(연결 오류로 끝난 시도도 시도마다 한 줄이다). 타임아웃은 연결 단계의
+`ConnectionTimeoutError`도 재시도하지 않는다. Jev(`daemon/jev.py`)는 다른 프로토콜이라
+이 경로에 들지 않는다. 세 키 모두 매 호출에서 읽는다.
+
+웹 Settings 페이지의 「LLM call retries」 카드가 `llm_retries`(0~20),
+`llm_retry_initial`(0.1~600초), `llm_retry_cap`(1~3600초), `overload_continue_reset`
+(15~3600초)을 `GET`/`PUT /api/llm-retry-setting`으로 읽고 쓴다. 재기동 없이 다음
+호출부터 적용된다.
 
 ## 리더 fault 알림 (fatal)
 

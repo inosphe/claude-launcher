@@ -1829,6 +1829,8 @@ def build_app(
     r.add_put("/api/hold-until-setting", h_hold_until_setting_set)
     r.add_get("/api/memory-admit-setting", h_memory_admit_setting_get)
     r.add_put("/api/memory-admit-setting", h_memory_admit_setting_set)
+    r.add_get("/api/llm-retry-setting", h_llm_retry_setting_get)
+    r.add_put("/api/llm-retry-setting", h_llm_retry_setting_set)
     r.add_get("/api/window-setup-setting", h_window_setup_setting_get)
     r.add_put("/api/window-setup-setting", h_window_setup_setting_set)
     r.add_get("/api/loop-lag-setting", h_loop_lag_setting_get)
@@ -3583,6 +3585,78 @@ async def h_memory_admit_setting_set(request: web.Request) -> web.Response:
     try:
         store.update(_mutate)
         return json_response(_memory_admit_setting_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+#: The four retry settings the web Settings page edits (claunch-ldru5): the
+#: request field, the ``daemon.*`` key, its smallest and largest accepted value
+#: and whether it must be a whole number.
+_LLM_RETRY_FIELDS = (
+    ("retries", "llm_retries", 0, 20, True),
+    ("initial", "llm_retry_initial", 0.1, 600, False),
+    ("cap", "llm_retry_cap", 1, 3600, False),
+    ("continue_reset", "overload_continue_reset", 15, 3600, False),
+)
+
+
+def _llm_retry_setting_state() -> dict:
+    """The four settings in effect (a missing or junk value reads as its default)."""
+    from . import llm_retry, overload_continue
+
+    cfg = store.daemon_config()
+    state: dict = {
+        "retries": llm_retry.max_retries(cfg),
+        "initial": llm_retry._number(cfg, "llm_retry_initial"),
+        "cap": llm_retry._number(cfg, "llm_retry_cap"),
+        "continue_reset": overload_continue._number(cfg, "overload_continue_reset", 0.0),
+    }
+    state["defaults"] = {name: store.DAEMON_DEFAULTS[key] for name, key, *_ in _LLM_RETRY_FIELDS}
+    state["limits"] = {name: {"min": lo, "max": hi, "integer": whole}
+                       for name, _key, lo, hi, whole in _LLM_RETRY_FIELDS}
+    return state
+
+
+async def h_llm_retry_setting_get(request: web.Request) -> web.Response:
+    """Retries of the daemon's own LLM calls and the 529 continue count reset."""
+    try:
+        return json_response(_llm_retry_setting_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_llm_retry_setting_set(request: web.Request) -> web.Response:
+    """Set any of ``retries``, ``initial``, ``cap``, ``continue_reset``; no restart.
+
+    Every call and every clock pass reads the settings again, so a saved value
+    applies from the next attempt.
+    """
+    body = await _json_body(request)
+    updates: dict = {}
+    for name, key, lo, hi, whole in _LLM_RETRY_FIELDS:
+        if name not in body:
+            continue
+        value = body[name]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return json_error(400, f"'{name}' must be a finite number")
+        if whole and value != int(value):
+            return json_error(400, f"'{name}' must be a whole number")
+        if not lo <= value <= hi:
+            return json_error(400, f"'{name}' must be between {lo:g} and {hi:g}")
+        updates[key] = int(value) if whole else float(value)
+    if not updates:
+        return json_error(400, "give at least one of: " + ", ".join(f[0] for f in _LLM_RETRY_FIELDS))
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get("daemon")
+        if not isinstance(block, dict):
+            block = {}
+            doc["daemon"] = block
+        block.update(updates)
+
+    try:
+        store.update(_mutate)
+        return json_response(_llm_retry_setting_state())
     except store.StoreError as exc:
         return json_error(500, str(exc))
 

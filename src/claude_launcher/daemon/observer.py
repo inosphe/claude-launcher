@@ -316,8 +316,11 @@ async def complete(cfg, messages, session=""):
                          error=error, seconds=time.monotonic() - started)
 
     async def post():
-        # One POST. A status or connection failure another try may fix is
-        # Retryable (daemon/llm_retry.py, claunch-ldru5); a timeout is not.
+        # One POST, metered on its own. A status or connection failure another
+        # try may fix is Retryable (daemon/llm_retry.py, claunch-ldru5); a
+        # timeout is not (the attempt already waited its whole budget).
+        nonlocal started
+        started = time.monotonic()
         connector = aiohttp.TCPConnector(ssl=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)) if truststore else None
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60), connector=connector) as http:
@@ -331,8 +334,13 @@ async def complete(cfg, messages, session=""):
                                 failure, llm_retry.parse_retry_after(response.headers.get("Retry-After")))
                         raise failure
                     return await response.json()
+        except asyncio.TimeoutError as exc:
+            # Before ClientError: aiohttp's ConnectionTimeoutError is both.
+            meter(type(exc).__name__)
+            raise ValueError("관찰 API 연결 또는 응답 형식 오류") from exc
         except aiohttp.ClientError as exc:
-            raise llm_retry.Retryable(exc) from exc
+            meter(type(exc).__name__)
+            raise llm_retry.Retryable(ValueError("관찰 API 연결 또는 응답 형식 오류")) from exc
 
     try:
         data = await llm_retry.run(post, label="llm observer")
@@ -348,13 +356,12 @@ async def complete(cfg, messages, session=""):
         usage = data.get("usage") or {}
         meter()
         return answer, {k: usage.get(k) for k in USAGE_KEYS}
-    except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, IndexError, TypeError,
-            json.JSONDecodeError) as exc:
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
         meter(type(exc).__name__)
         raise ValueError("관찰 API 연결 또는 응답 형식 오류") from exc
     except ValueError as exc:
-        # The format refusals above; an HTTP refusal was metered where it
-        # was raised, before any body was read.
+        # The format refusals above; an HTTP, connection or timeout failure
+        # was metered by its own attempt (data is still None then).
         if data is not None:
             meter(str(exc)[:80])
         raise
