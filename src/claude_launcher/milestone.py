@@ -378,6 +378,8 @@ PLANNER_EDITABLE = ("candidate_test", "command", "server",
                     "base_branch", "integration_branch", "landing", "build_command",
                     "remote", "excluded_globs", "shared_globs")
 PLANNER_CHANGED = "PLANNER CHANGED"
+#: The planner keys that hold a glob list: ``--add`` appends to them.
+PLANNER_LISTS = ("excluded_globs", "shared_globs")
 
 
 def _replace_section(body: str, heading: str, text: str) -> str:
@@ -393,7 +395,9 @@ def _replace_section(body: str, heading: str, text: str) -> str:
     return (body or "").rstrip() + f"\n\n{heading}\n{text}\n"
 
 
-def set_planner(board, name: str, changes: Dict[str, str], *, by: str) -> dict:
+def set_planner(board, name: str, changes: Dict[str, str], *, by: str,
+                add: Optional[Dict[str, str]] = None, why: str = "",
+                discretion: bool = False) -> dict:
     """Change work values in the epic's recorded planner block and leave a
     board comment that says so (claunch-dwwyx, requirement 6: a one-off
     test command is an edit of the epic, not a Fleet input). Every key must
@@ -403,12 +407,30 @@ def set_planner(board, name: str, changes: Dict[str, str], *, by: str) -> dict:
 
     The import compares the planner block on a rerun and refuses one that
     differs (``workspec_import`` preflight), so an edit made here is seen,
-    named, by the next import of the same spec."""
+    named, by the next import of the same spec -- except an
+    ``excluded_globs``/``shared_globs`` the spec does not set
+    (``fleet_defaults.comparable``, claunch-id8j9).
+
+    ``add`` appends globs to a :data:`PLANNER_LISTS` key instead of
+    replacing it (claunch-id8j9: the scheduler adds one registration file to
+    ``shared_globs`` without retyping the list); a glob already there is not
+    added twice. ``why`` goes on the comment; ``discretion`` marks a change
+    the scheduler made on its own rule, which the comment says."""
+    add = {k: v for k, v in (add or {}).items()}
+    bad_add = sorted(set(add) - set(PLANNER_LISTS))
+    if bad_add:
+        raise MilestoneError(f"planner: --add takes {', '.join(PLANNER_LISTS)}; "
+                             f"not {', '.join(bad_add)}")
+    both = sorted(set(add) & set(changes))
+    if both:
+        raise MilestoneError(f"planner: {', '.join(both)} is both set and added")
+    if discretion and not str(why or "").strip():
+        raise MilestoneError("planner: a discretionary change names its grounds (--why)")
     bad = sorted(set(changes) - set(PLANNER_EDITABLE))
     if bad:
         raise MilestoneError(f"planner: {', '.join(bad)} cannot be changed here; "
                              f"one of {', '.join(PLANNER_EDITABLE)}")
-    empty = sorted(k for k, v in changes.items() if not str(v or "").strip())
+    empty = sorted(k for k, v in {**changes, **add}.items() if not str(v or "").strip())
     if empty:
         raise MilestoneError(f"planner: an empty value for {', '.join(empty)}")
     if "landing" in changes and str(changes["landing"]).strip() not in LANDING_MODES:
@@ -420,6 +442,12 @@ def set_planner(board, name: str, changes: Dict[str, str], *, by: str) -> dict:
     current = workspec_import.recorded_planner(body)
     if not isinstance(current, dict):
         raise MilestoneError(f"{epic['id']}: the epic records no readable planner block")
+    changes = dict(changes)
+    for key, value in add.items():
+        have = _planner_globs(current.get(key))
+        more = [g for g in _split(value) if g not in have]
+        if more:
+            changes[key] = ", ".join(have + more)
     changed = [{"key": k, "old": str(current.get(k) or ""), "new": str(v).strip()}
                for k, v in changes.items() if str(current.get(k) or "") != str(v).strip()]
     if not changed:
@@ -429,10 +457,15 @@ def set_planner(board, name: str, changes: Dict[str, str], *, by: str) -> dict:
         new[c["key"]] = c["new"]
     board.update(epic["id"], "--description", _replace_section(
         body, workspec_import.PLANNER_HEADING, workspec_import.planner_block(new)))
-    board.comment(epic["id"], f"{PLANNER_CHANGED} by {by.strip()}: " + "; ".join(
-        f"{c['key']}: {c['old']!r} -> {c['new']!r}" for c in changed)
-        + ". 같은 명세를 다시 import 하면 import 가 이 차이를 이유로 거절한다 — "
-          "명세 쪽을 같은 값으로 고치거나 이 값을 되돌린 뒤 import 한다.")
+    mark = " (discretion)" if discretion else ""
+    grounds = f" 근거: {why.strip()}." if str(why or "").strip() else ""
+    lists_only = all(c["key"] in PLANNER_LISTS for c in changed)
+    board.comment(epic["id"], f"{PLANNER_CHANGED} by {by.strip()}{mark}: " + "; ".join(
+        f"{c['key']}: {c['old']!r} -> {c['new']!r}" for c in changed) + "." + grounds
+        + (" 명세가 이 키를 정하지 않으면 다시 import 해도 거절되지 않는다(claunch-id8j9)."
+           if lists_only else
+           " 같은 명세를 다시 import 하면 import 가 이 차이를 이유로 거절한다 — "
+           "명세 쪽을 같은 값으로 고치거나 이 값을 되돌린 뒤 import 한다."))
     return {"epic": epic["id"], "changed": changed}
 
 

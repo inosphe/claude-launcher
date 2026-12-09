@@ -277,7 +277,7 @@ def _cmd_check(args) -> int:
 @_run
 def _cmd_planner(args) -> int:
     board = _board(args)
-    if not args.set:
+    if not args.set and not args.add:
         epic = milestone.find_epic(board, args.spec)
         planner = milestone.planner_of(board, epic["id"])
         _emit(args, {"ok": True, "epic": epic["id"], "planner": planner},
@@ -289,7 +289,14 @@ def _cmd_planner(args) -> int:
         if not sep:
             raise milestone.MilestoneError(f"--set {item!r}: write key=value")
         changes[key.strip()] = value
-    out = milestone.set_planner(board, args.spec, changes, by=args.by)
+    adds = {}
+    for item in args.add:
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise milestone.MilestoneError(f"--add {item!r}: write key=glob[,glob...]")
+        adds[key.strip()] = value
+    out = milestone.set_planner(board, args.spec, changes, by=args.by, add=adds,
+                                why=args.why, discretion=args.discretion)
     _emit(args, {"ok": True, **out},
           f"{out['epic']}: " + (", ".join(f"{c['key']} changed" for c in out["changed"])
                                 or "no change"))
@@ -673,6 +680,12 @@ def register(sub) -> None:
              "comment records the change); the only way to use another candidate test")
     s.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help=f"one of {', '.join(milestone.PLANNER_EDITABLE)}; repeatable")
+    s.add_argument("--add", action="append", default=[], metavar="KEY=GLOB[,GLOB...]",
+                   help=f"append globs to {' or '.join(milestone.PLANNER_LISTS)} "
+                        "(kept, not replaced); repeatable")
+    s.add_argument("--why", default="", help="the grounds, written on the comment")
+    s.add_argument("--discretion", action="store_true",
+                   help="a change the scheduler made on its own rule (needs --why)")
     s.add_argument("--by", default=os.environ.get("CLAUNCH_SESSION", ""),
                    help="who changed it (default: this session)")
     s = verb("worktree", _cmd_worktree,
