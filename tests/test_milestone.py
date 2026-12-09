@@ -93,7 +93,16 @@ class FakeBoard:
         for flag in it:
             val = next(it)
             if flag == "--assignee":
+                # bd: only the holder of a live claim (in_progress + assignee)
+                # changes its assignee (claunch-5vnz8; --force is ruled out).
+                held = row.get("assignee") or ""
+                if row.get("status") == "in_progress" and held and held != self.actor:
+                    raise milestone.MilestoneError(
+                        f"claunch beads update failed: cannot reassign {iid}: held by "
+                        f"{held} (in_progress); coordinate with the holder")
                 row["assignee"] = val
+            elif flag == "--status":
+                row["status"] = val
             elif flag == "--add-label":
                 row["labels"].append(val)
             elif flag == "--remove-label":
@@ -2880,3 +2889,66 @@ def test_the_land_close_of_an_assigned_check_unassigns_first():
     b.rows["check"]["assignee"] = "someone"
     milestone._close_check(b, "check", "a1", "m" * 40)
     assert b.rows["check"]["status"] == "closed" and b.rows["check"]["assignee"] == ""
+
+
+
+# --------------------------------------------------------------------------- #
+# a scope the worker still claims (claunch-5vnz8)
+# --------------------------------------------------------------------------- #
+
+def _claim(b, scope, worker):
+    b.rows[scope].update(status="in_progress", assignee=worker)
+
+
+def _release(b, scope, worker):
+    """The worker's own release (milestone-worker-v2 report step)."""
+    sched, b.actor = b.actor, worker
+    b.update(scope, "--status", "open", "--assignee", "")
+    b.actor = sched
+
+
+def test_the_fake_board_refuses_to_reassign_a_live_claim_as_bd_does():
+    b = milestone_board()
+    _claim(b, "s1", "w1")
+    with pytest.raises(milestone.MilestoneError, match="held by w1"):
+        b.update("s1", "--assignee", "")
+    b.actor = "w1"                          # the holder itself releases it
+    b.update("s1", "--status", "open", "--assignee", "")
+    assert b.rows["s1"]["assignee"] == "" and b.rows["s1"]["status"] == "open"
+
+
+def test_a_claimed_scope_is_held_untested_until_the_worker_releases_it(repo, tmp_path):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    _claim(b, "s1", "w1")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    marker = tmp_path / "test-ran"
+    out = _integrate(b, repo, _py(f"open(r'{marker}', 'w').close()"))
+    assert out["result"] == "held" and out["stage"] == "claimed"
+    assert out["holder"] == "w1" and out["uncounted"] is True
+    assert '--status open --assignee ""' in out["why"]
+    assert not marker.exists()
+    assert git(repo["wt"], "rev-parse", "HEAD") == head
+    assert b.rows["s1"]["status"] == "in_progress"
+    # The worker releases its claim the way milestone-worker-v2 says: merged,
+    # and MERGED names the worker from its assignment.
+    _release(b, "s1", "w1")
+    out = _integrate(b, repo, BOTH_PASS)
+    assert out["result"] == "merged" and b.rows["s1"]["status"] == "closed"
+    assert "- worker: w1" in b.rows["s1"]["comments"][-1]
+
+
+def test_a_claimed_scope_is_not_recovered_either(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    _merge_left_unrecorded(b, repo)
+    _claim(b, "s1", "w1")
+    out = _integrate(b, repo, BOTH_PASS)
+    assert out["stage"] == "claimed" and "recovered" not in out
+    _release(b, "s1", "w1")
+    assert _integrate(b, repo, BOTH_PASS)["recovered"] is True
+    with pytest.raises(milestone.MilestoneError, match="claimed by w1"):
+        _claim(b, "s2", "w1")
+        milestone._recover(b, "s2", b.rows["s2"], worktree=str(repo["wt"]),
+                           branch="milestone/shelter-M1", head="x", base="y",
+                           worker="z", fetched="", unverified="")

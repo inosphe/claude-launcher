@@ -2982,6 +2982,16 @@ def _record_base_failure(board, name: str, scope: str, head: str, candidate: str
     return {"epic": epic, "epic_noted": not noted, **failures(board, scope)}
 
 
+def _claimed_by(row: dict) -> str:
+    """The holder of a live claim on ``row`` (status ``in_progress`` with an
+    assignee), or ``""``. The scheduler never claims a scope: any holder is
+    another actor, whose claim bd keeps the scheduler from reassigning
+    (claunch-5vnz8)."""
+    if str(row.get("status") or "") != "in_progress":
+        return ""
+    return str(row.get("assignee") or "")
+
+
 def _close_unassigned(board, issue: str, reason: str, *, assignee: str = "") -> None:
     """Close ``issue`` as the scheduler: ``bd close`` refuses an actor that is
     not the assignee (claunch-bcbtp; ``--force`` is ruled out by decision 8),
@@ -3035,7 +3045,12 @@ def _last_assigned(board, scope: str) -> str:
 
 def _recover(board, scope: str, row: dict, *, worktree: str, branch: str, head: str,
              base: str, worker: str, fetched: str, unverified: str) -> dict:
-    """Finish the board writes of a merge already on the branch."""
+    """Finish the board writes of a merge already on the branch. A scope
+    still claimed is not touched (:func:`integrate` answers ``claimed``
+    before reaching here, claunch-5vnz8)."""
+    if _claimed_by(row):
+        raise MilestoneError(f"{scope}: claimed by {_claimed_by(row)}; the worker "
+                             "releases it before the board writes are finished")
     assignee = str(row.get("assignee") or "")
     was = _git(worktree, "rev-parse", f"{head}^1").stdout.strip()
     if row.get("status") != "closed":
@@ -3098,6 +3113,17 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
                "it waits on a decision" if LABEL_DECISION in labels else
                "the scheduler holds it: a question to the user is open")
         return {"scope": scope, "result": "held", "why": why}
+    claimed = _claimed_by(row)
+    if claimed:
+        # bd lets only the holder of a live claim (in_progress + assignee)
+        # change its assignee, and the close below clears it first
+        # (claunch-5vnz8): nothing is tested or merged until the worker
+        # releases it. The re-call recovery (_recover) is behind this too.
+        return {"scope": scope, "result": "held", "stage": "claimed",
+                "holder": claimed, "uncounted": True,
+                "why": (f"{claimed} still claims {scope} (in_progress): the worker "
+                        f"releases it first -- claunch beads update {scope} --status "
+                        "open --assignee \"\"")}
     have = _git(worktree, "symbolic-ref", "--short", "HEAD", check=False).stdout.strip()
     if have != branch:
         raise MilestoneError(f"{worktree}: HEAD is {have or 'detached'}, not {branch}")
@@ -3206,6 +3232,9 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
         try:
             _close_unassigned(board, scope, f"merged into {branch} at {candidate}",
                               assignee=worker)
+            # A worker that released its claim cleared the assignee
+            # (claunch-5vnz8): MERGED names the one the scope was assigned to.
+            worker = worker or _last_assigned(board, scope)
         except Exception as exc:  # noqa: BLE001 -- any board failure, reported
             reverted = _git(worktree, "rev-parse", "HEAD").stdout.strip() == candidate \
                 and _git(worktree, "reset", "--hard", "--quiet", head,
