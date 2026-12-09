@@ -197,6 +197,37 @@ addendum 3).
 남는다). 이 판정은 첫 마일스톤에서는 권고다: 통과는 배정을 앞당기지 않고, 비-통과만 막는다 —
 자동 배정은 gds6-o6zf.11 의 합치율 측정 뒤 사용자가 올린다.
 
+### 선행이 뒤 마일스톤에 있는 범위는 배정하지 않는다 (claunch-5lcol)
+
+gds6 의 자동 배치가 선행을 보지 않아, 선행보다 앞 마일스톤에 놓인 범위가 생겼다(sz-m1 의 2ne,
+hry). 그 범위는 설계 단계에서 `missing_prerequisite` 로 실패해야 드러났다. 이제
+`claunch milestone state` 는 gds6 의 `GET /api/milestones?preds=1`(gds6-0qw1.26)을 한 번 읽어
+그 판정을 미리 반영한다. 읽기는 워크스페이스 전체에 한 번이고 30초 TTL 로 재사용한다 — 범위마다
+HTTP 를 부르지 않는다.
+
+- 판정은 범위 행의 `order_broken === true` 를 그대로 쓴다. 마일스톤의 앞뒤는 서버가 정한다(배정
+  가능 마일스톤 순위와 별칭). claunch 는 마일스톤 순서표를 두지 않는다 — 응답 배열의 순서는
+  보장되지 않는다.
+- 그런 범위는 `ready` 에서 `blocked` 로 옮기고 `blocked_kinds[<범위>]` 에
+  `{kind: prereq_later_milestone, prereqs, text}` 를 싣는다. `prereqs` 는 `preds` 가운데
+  `milestone` 이 `null` 도 `OUT` 도 아니고 이 마일스톤과 다른 항목(`frame`, `milestone`,
+  `kind: manual|computed`)이다. `claunch milestone assign` 은 같은 문구로 거절한다.
+- 응답의 `prereq.state` 가 판정의 근거를 적는다. `ok` 가 아니면 아무것도 옮기지 않는다:
+
+| `prereq.state` | 뜻 | 동작 |
+|---|---|---|
+| `ok` | `order_broken` 을 읽었다 | `true` 인 ready 범위를 `blocked` 로 옮긴다 |
+| `unknown` | 응답에 `order_broken` 이 없다(gds6-0qw1.26 미착지) | 옮기지 않는다. 「계산 선행 모름」 |
+| `ledger_error` | gds6 가 원장을 읽지 못해 계산 선행이 빠진 판정이다 | 옮기지 않는다. 이유를 `prereq.ledger_error` 에 남긴다 |
+| `unreachable` · `auth` · `refused` | 읽기 실패 | 옮기지 않는다(지금처럼 동작한다) |
+| `unset` | 에픽에 gds6 planner 가 없다 | 읽지 않는다 |
+
+옮긴 범위를 푸는 것은 사람의 결정이다: gds6 배치를 고치거나 `unlock` 으로 범위나 선행을 옮긴다.
+이미 배정된 범위는 옮기지 않는다(`active` 에 남는다). `blocked_kinds` 가 생기면 `digest` 가 바뀐다.
+배정을 정하지 않는 판독(Fleet 패널, 마일스톤 큐의 열림·완료 확인)은 `state(prereq=PREREQ_NOT_READ)` 로
+이 읽기를 건너뛴다 — 시간 제한이 30초인 한 번의 읽기를 패널이 그리는 주기마다 부르지 않기 위해서다.
+`claunch milestone state` 의 사람용 출력은 옮긴 범위마다 `<범위>: <사유>` 줄을 붙인다.
+
 ## 3. 병합 (`integrate`)
 
 1. 범위의 기능이 일부만 끝났거나(`--partial`) `reconcile`·`decision-wait`·`hold` 라벨이 있으면

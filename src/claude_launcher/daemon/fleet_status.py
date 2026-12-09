@@ -184,7 +184,7 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
             epic = milestone.find_epic(b, spec)
             planner = milestone.planner_of(b, epic["id"])
             rows = milestone.scope_rows(b, spec)
-            st = milestone.state(b, spec)
+            st = milestone.state(b, spec, prereq=milestone.PREREQ_NOT_READ)
             ms.update(epic=epic["id"], rows=rows, state={k: st.get(k) for k in (
                 "next", "scopes", "concurrency", "assignments", "check", "check_status")},
                 integration_branch=planner.get("integration_branch") or "",

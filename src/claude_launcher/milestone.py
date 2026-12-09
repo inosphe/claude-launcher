@@ -764,6 +764,95 @@ def clerk_checks(board, name: str, *, read=None, now: Optional[float] = None) ->
     return out
 
 
+#: The blocked kind of a scope whose prerequisite gds6 placed in a later
+#: milestone (claunch-5lcol): the server says so (``order_broken``), and the
+#: scope leaves ``ready`` until a person moves the prerequisite or the scope.
+PREREQ_LATER = "prereq_later_milestone"
+#: gds6's marker for a prerequisite placed in no milestone.
+PREREQ_OUT = "OUT"
+
+
+#: ``state(prereq=...)`` for a reader that does not decide an assignment (the
+#: Fleet panel, the queue's open/done checks): the prerequisite read is one
+#: GET of the whole workspace with a 30 s timeout, and those readers redraw
+#: or tick on their own clock, so they leave it to the scheduler's pass.
+PREREQ_NOT_READ = {"state": "unset", "error": "이 판독은 선행을 읽지 않는다(배정 판정이 아니다)"}
+
+
+def _read_preds(planner: dict) -> dict:
+    """gds6's ``GET /api/milestones?preds=1`` (one answer, every milestone)."""
+    return planner_http.milestone_preds(planner)
+
+
+def prereq_checks(board, name: str, *, read=None) -> dict:
+    """Which scopes of milestone ``name`` gds6 says wait on a prerequisite
+    placed in a later milestone (claunch-5lcol, gds6-0qw1.26 CONTRACT
+    ``?preds=1``).
+
+    ``{state, error, ledger_error, scopes}``. ``state`` is ``ok``, ``unknown``
+    (the answer has no ``order_broken``: gds6 does not send prerequisites
+    yet), ``ledger_error`` (the computed prerequisites are missing from the
+    answer, so its judgement is partial and nothing is held on it), the
+    read's failure (``unreachable``, ``auth``, ``refused``) or ``unset`` (no
+    gds6 planner). ``scopes`` maps a frame id to the prerequisites to show,
+    only for the frames whose ``order_broken`` is ``true``: the ``preds``
+    entries placed in a milestone other than this one (neither ``null`` nor
+    ``OUT``). Which of the two milestones is the later one is the server's
+    judgement (its milestone ranking and aliases); claunch keeps no milestone
+    order. ``read(planner)`` replaces :func:`_read_preds` in tests."""
+    out: dict = {"state": "unset", "error": "", "ledger_error": "", "scopes": {}}
+    try:
+        planner = planner_of(board, find_epic(board, name)["id"])
+    except MilestoneError as exc:
+        out["error"] = str(exc)
+        return out
+    own = str(planner.get("milestone") or "")
+    if str(planner.get("kind") or "") != "gds6" or not planner.get("server") or not own:
+        out["error"] = "planner 가 gds6 이 아니거나 server · milestone 이 없다"
+        return out
+    got = (read or _read_preds)(planner)
+    out["state"], out["error"] = str(got.get("state") or ""), str(got.get("error") or "")
+    if out["state"] != "ok":
+        return out
+    body = got.get("body") or {}
+    rows = [s for m in body.get("milestones") or [] if isinstance(m, dict)
+            and str(m.get("milestone") or "") == own
+            for s in m.get("scopes") or [] if isinstance(s, dict)]
+    if not any("order_broken" in s for s in rows):
+        out["state"] = "unknown"
+        out["error"] = "gds6 가 선행(order_broken)을 보내지 않는다 — 계산 선행 모름"
+        return out
+    if body.get("ledger_error"):
+        out["state"] = "ledger_error"
+        out["ledger_error"] = str(body.get("ledger_error"))
+        out["error"] = "gds6 원장을 읽지 못해 계산 선행이 빠진 판정이다 — 보류하지 않는다"
+        return out
+    for s in rows:
+        frame = str(s.get("frame_id") or "")
+        if not frame or s.get("order_broken") is not True:
+            continue
+        shown = []
+        for p in s.get("preds") or []:
+            if not isinstance(p, dict):
+                continue
+            ms = p.get("milestone")
+            if ms is None or str(ms) in ("", PREREQ_OUT, own):
+                continue
+            shown.append({"frame": str(p.get("frame") or ""), "milestone": str(ms),
+                          "kind": str(p.get("kind") or "")})
+        out["scopes"][frame] = shown
+    return out
+
+
+def _prereq_text(prereqs: List[dict]) -> str:
+    """One line naming the prerequisites a held scope waits on."""
+    if not prereqs:
+        return "선행이 뒤 마일스톤에 있다(gds6 order_broken)"
+    return "선행이 뒤 마일스톤에 있다: " + ", ".join(
+        f"{p['frame']}@{p['milestone']}" + (f" ({p['kind']})" if p.get("kind") else "")
+        for p in prereqs)
+
+
 def _frame_of(row: dict, name: str) -> str:
     """The planner frame a scope was imported from (``spec:<name>:<frame>``);
     ``""`` for a scope made from a request with no frame."""
@@ -773,7 +862,7 @@ def _frame_of(row: dict, name: str) -> str:
 
 
 def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
-          clerk: Optional[dict] = None) -> dict:
+          clerk: Optional[dict] = None, prereq: Optional[dict] = None) -> dict:
     """Where the milestone stands and what the scheduler does next.
 
     ``next`` is ``assign`` (a ready scope and room under ``concurrency``),
@@ -799,6 +888,14 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
     gate opens: nothing moves to ``clerk_wait`` and :func:`assign` records
     the assignment as unchecked. ``clerk`` may be passed in (one read per
     pass; :func:`clerk_checks` answers).
+
+    A scope gds6 says waits on a prerequisite placed in a later milestone
+    (:func:`prereq_checks`, claunch-5lcol) leaves ``ready`` for ``blocked``,
+    and ``blocked_kinds`` names why: ``{scope: {kind: PREREQ_LATER,
+    prereqs: [{frame, milestone, kind}], text}}``. ``prereq`` carries the
+    read's ``state`` and ``error``; when it is not ``ok`` (no prerequisites
+    from gds6 yet, a ledger error, an outage) nothing moves and the reason
+    stays there. ``prereq`` may be passed in, as ``clerk`` is.
 
     The board is read through one :class:`_Snapshot`, so the questions this
     answer needs are asked once each however many helpers ask them."""
@@ -863,6 +960,21 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
                 str(row.get("created_at") or "~"), str(sid))
 
     out["ready"].sort(key=_rank)
+    # A prerequisite gds6 placed in a later milestone (claunch-5lcol): the
+    # scope cannot start until a person moves one of them, so it is not
+    # ready. The server judges the order; this reads its verdict.
+    pq = prereq if prereq is not None else prereq_checks(board, name)
+    blocked_kinds: Dict[str, dict] = {}
+    if str(pq.get("state") or "") == "ok" and pq.get("scopes"):
+        frames = {_frame_of(r, name): r["id"] for r in scopes if _frame_of(r, name)}
+        for frame, prereqs in (pq.get("scopes") or {}).items():
+            sid = frames.get(frame)
+            if sid is None or sid not in out["ready"]:
+                continue
+            blocked_kinds[sid] = {"kind": PREREQ_LATER, "prereqs": list(prereqs),
+                                  "text": _prereq_text(list(prereqs))}
+        out["ready"] = [i for i in out["ready"] if i not in blocked_kinds]
+        out["blocked"] += [i for i in blocked_kinds if i not in out["blocked"]]
     # The clerk's records gate assignment (claunch-bf53p): a ready scope whose
     # record is not a pass at the plan revision and design there now leaves
     # ``ready`` for ``clerk_wait``. A read that failed holds nothing.
@@ -927,8 +1039,14 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
             "check_status": check.get("status") if check else None,
             "scopes": len(scopes), "concurrency": max(1, concurrency),
             "assignments": assignments, "parked": parked, "clerk": clerk_out,
+            "blocked_kinds": blocked_kinds,
+            "prereq": {"state": str(pq.get("state") or ""), "error": str(pq.get("error") or ""),
+                       "ledger_error": str(pq.get("ledger_error") or "")},
             "digest": state_digest(nxt, out, assignments,
-                                   extra={"clerk": {s: i["kind"] for s, i in items.items()}}),
+                                   extra={"clerk": {s: i["kind"] for s, i in items.items()},
+                                          **({"prereq": {s: [p["frame"] for p in b["prereqs"]]
+                                                         for s, b in blocked_kinds.items()}}
+                                             if blocked_kinds else {})}),
             **out}
 
 
@@ -1225,6 +1343,11 @@ def assign(board, name: str, scope: str, worker: str, *,
         raise MilestoneError(
             f"{scope}: 서기 확인이 통과가 아니다 — {why}. 배정하지 않는다"
             "(서기가 현재 판·설계로 다시 기록해야 풀린다)")
+    why = (st.get("blocked_kinds") or {}).get(scope)
+    if why and why.get("kind") == PREREQ_LATER:
+        raise MilestoneError(
+            f"{scope}: {why['text']}. 배정하지 않는다(선행이나 이 범위를 옮기는 것은 "
+            "사람의 결정이다 — gds6 배치를 고치거나 unlock 으로 옮긴다)")
     if scope not in st["ready"]:
         raise MilestoneError(f"{scope}: not ready (status {row.get('status')}, "
                              f"assignee {row.get('assignee') or '-'})")

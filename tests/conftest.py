@@ -799,6 +799,11 @@ def no_planner_for_the_milestone_clerk(monkeypatch):
     monkeypatch.setattr(milestone, "_read_clerk", lambda planner: {
         "results": {"state": "unset", "error": "test: not read", "body": None},
         "session": {"state": "unset", "error": "test: not read", "body": None}})
+    # The prerequisite read (claunch-5lcol) is one more GET on the same
+    # planner, 30 s timeout: it answers unset here too; tests of it replace
+    # ``_read_preds`` after this fixture.
+    monkeypatch.setattr(milestone, "_read_preds", lambda planner: {
+        "state": "unset", "error": "test: not read", "body": None})
     planner_http.clerk_reset()
     yield
     planner_http.clerk_reset()
