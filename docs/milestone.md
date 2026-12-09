@@ -689,6 +689,18 @@ GET 만 보내는 채로 둔다.
 아무것도 쓰지 않고 exit 3 으로 이유와 dry_run 응답을 낸다. 스케줄러는 범위를 hold 하고 hold
 카드로 묻고, 승인되면 `--approved-by <답한 사람>` 으로 다시 부른다(이때 판정을 건너뛴다).
 
+abandon 의 회차는 `--run` 이 없으면 이 순서로 찾는다: 범위의 마지막 `DESIGN <run> @ …` 코멘트, gds6
+`GET /api/delivery?frame_id=<frame>` 에서 그 범위의 것(범위 워크트리 `scope-<id>` 또는 브랜치
+`scope/<id>`)인 가장 새 회차, 범위의 마지막 `SCOPE FAILED` 코멘트의 `run.<hex>`. 설계가 실패한
+범위에는 `DESIGN` 코멘트가 없다(claunch-li9qp, shelter-zero-2-2ne).
+
+gds6 는 action 종류를 `close_abandoned` 처럼 밑줄로 답한다. 명령은 종류를 하이픈 꼴(`close-abandoned`,
+`move-after`)로 정규화해 감사 코멘트에 쓰고 상한·revert 판정에도 그 꼴로 비교한다
+(`milestone_unlock.kind_of`).
+
+마일스톤 전체의 재량 범위 수는 다른 조건을 모두 통과한 호출에서만 세고, 범위들을 한 번의 묶음
+읽기(`CliBoard.show_many`)로 읽는다.
+
 순서는 abandon 먼저다. 열린 회차가 있으면 move-after·defer 가 409 `open_runs` 로 거절된다.
 사람의 질문을 기다리는 회차는 gds6 가 409 `waiting_human` 으로 거절한다 — 이 명령에는 질문에
 답하는 경로가 없다.
