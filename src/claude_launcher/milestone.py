@@ -2345,6 +2345,48 @@ def _checkout(cwd: str, path: str, branch: str, *, new_branch: bool,
         raise SetupFailed(str(exc)) from None
 
 
+def _cow_root(cwd: str):
+    """The repository root of ``cwd`` when its create hook block-clones
+    (``cow: true``), else None."""
+    from . import worktree as worktree_mod
+
+    root = worktree_mod.repo_root(cwd)
+    hook, _ = worktree_mod.load_create_hook(root) if root else (None, "")
+    return root if hook is not None and hook.cow else None
+
+
+def _volume(path: str):
+    """The device id of the volume ``path`` is (or would be) on: of its
+    nearest existing ancestor."""
+    p = os.path.abspath(path)
+    while not os.path.exists(p):
+        up = os.path.dirname(p)
+        if up == p:
+            break
+        p = up
+    return os.stat(p).st_dev
+
+
+def _temp_path(cwd: str, prefix: str, scratch: Optional[str]) -> str:
+    """Where a temporary checkout of the repository of ``cwd`` goes, not yet
+    created. Under ``scratch`` as a rule; beside the repository's own claunch
+    worktrees (:func:`worktree.worktrees_dir`) when its create hook block-clones
+    (``cow: true``), which works only on the repository's volume -- the
+    session scratch is on another (claunch-7rmck: F: ReFS, C: NTFS, 'Block
+    cloning is unavailable')."""
+    from . import worktree as worktree_mod
+
+    root = _cow_root(cwd)
+    if root is not None:
+        base = worktree_mod.worktrees_dir(root)
+        base.mkdir(parents=True, exist_ok=True)
+        worktree_mod.hide_worktrees(root)
+        return str(base / f"{prefix}{os.urandom(4).hex()}")
+    tmp = tempfile.mkdtemp(prefix=prefix, dir=scratch)
+    os.rmdir(tmp)  # git worktree add wants to create it
+    return tmp
+
+
 def _temp_checkout(cwd: str, path: str, at: str) -> None:
     """A temporary detached checkout of the full SHA ``at`` at ``path``
     (:func:`_checkout`)."""
@@ -2362,13 +2404,33 @@ def ensure_worktree(planner: dict, path: str, *, start: str = "") -> dict:
     from the planner's ``repo``. The branch starts at ``start`` (the batch's
     base master, :func:`base_master` -- the remote's in pr mode) or else at
     ``base_branch`` when it does not exist yet. An existing worktree there is
-    kept when it holds the branch."""
+    kept when it holds the branch.
+
+    When the repository's create hook block-clones (``cow: true``) and
+    ``path`` is on another volume, the worktree is made at
+    ``<worktrees_dir>/integration-<branch>`` instead -- the clone works only
+    on the repository's volume -- and the answer's ``worktree`` (with
+    ``moved_from``) says so (claunch-f0rjn)."""
     repo, branch, base = (str(planner.get(k) or "") for k in
                           ("repo", "integration_branch", "base_branch"))
     if not (repo and branch and base):
         raise MilestoneError("planner: repo, integration_branch and base_branch "
                              "are required")
     path = os.path.abspath(path)
+    moved_from = ""
+    root = _cow_root(repo)
+    if root is not None and not (os.path.isdir(path) and os.listdir(path)) \
+            and _volume(path) != _volume(str(root)):
+        # A block-cloning hook works only on the repository's volume
+        # (claunch-f0rjn): the worktree goes beside the repository's own
+        # claunch worktrees, and the answer names where.
+        from . import worktree as worktree_mod
+
+        wdir = worktree_mod.worktrees_dir(root)
+        wdir.mkdir(parents=True, exist_ok=True)
+        worktree_mod.hide_worktrees(root)
+        moved_from = path
+        path = str(wdir / ("integration-" + re.sub(r"[^A-Za-z0-9._-]+", "-", branch)))
     if os.path.isdir(path) and os.listdir(path):
         have = _git(path, "symbolic-ref", "--short", "HEAD", check=False).stdout.strip()
         if have != branch:
@@ -2384,7 +2446,8 @@ def ensure_worktree(planner: dict, path: str, *, start: str = "") -> dict:
                   start="" if exists else (start or base))
         created = True
     head = _git(path, "rev-parse", "HEAD").stdout.strip()
-    return {"worktree": path, "branch": branch, "head": head, "created": created}
+    return {"worktree": path, "branch": branch, "head": head, "created": created,
+            **({"moved_from": moved_from} if moved_from else {})}
 
 
 # --------------------------------------------------------------------------- #
@@ -2578,8 +2641,7 @@ def _base_control(worktree: str, head: str, test_cmd: str, timeout: int,
     passed|failed|unknown, command, exit, tail, why}``: ``unknown`` when it
     could not be run (no test for this platform on ``head``, a worktree that
     would not check out) -- the candidate's failure is then counted as before."""
-    tmp = tempfile.mkdtemp(prefix="base-", dir=scratch)
-    os.rmdir(tmp)
+    tmp = _temp_path(worktree, "base-", scratch)
     started = time.monotonic()
     try:
         try:
@@ -2728,8 +2790,7 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
                     "head": head, "outside": out,
                     **record_failure(board, name, scope, "candidate", detail, limit=limit)}
 
-    tmp = tempfile.mkdtemp(prefix=f"cand-{scope}-", dir=scratch)
-    os.rmdir(tmp)  # git worktree add wants to create it
+    tmp = _temp_path(worktree, f"cand-{scope}-", scratch)
     try:
         try:
             _temp_checkout(worktree, tmp, head)
