@@ -526,6 +526,51 @@ def _named_line() -> str:
             "how many you have not read.")
 
 
+#: How many skipped messages one delivery carries ahead of itself
+#: (claunch-lzqdw; the user's "at most about 10"). What is older than that
+#: is not pasted -- it would be paid for in the receiving agent's context on
+#: every later delivery -- and one line tells the reader to fetch the rest.
+#: A configuration could hold this later; the user gave a number and one
+#: number is what this build honours.
+CARRY_MAX = 10
+
+#: How many replies deep reply-all keeps widening an audience (claunch-lzqdw).
+#: Past this the reply is typed only into the names it carries: two agents
+#: answering each other must not wake each other forever (the loop
+#: claunch-p9wes.1.1 kept out by never typing a guest's reply into a guest).
+REPLY_WIDEN_DEPTH = 3
+
+
+def carried_text(thread: dict, carried: list[dict], more: int) -> str:
+    """The messages ``reader`` was not typed, ahead of the one being typed now
+    (claunch-lzqdw). Carried so a mention-routed thread does not leave holes:
+    a message that named one guest skipped the other, and without this the
+    other reads the thread only if it thinks to.
+
+    Each carried message is quoted with its id, who wrote it and when, so the
+    reader can answer it, quote it, or fetch the thread around it. They are
+    marked as earlier messages, not as the delivery that woke the session --
+    the block's head line keeps naming the one message this delivery is
+    about."""
+    if not carried:
+        return ""
+    lines = [f"(Earlier in this thread, typed to you now because the messages below named other sessions: "
+             f"{len(carried)} message(s) you were not sent when they were posted.)"]
+    for m in carried:
+        who = {"user": "the user", "agent": f"session {thread['session']}"}.get(
+            m.get("author"), f"guest {m.get('guest') or '?'}")
+        lines.append("")
+        lines.append(f"  --- message {m.get('id')} -- {who}, {m.get('at')} ---")
+        lines.append(_quote(m.get("body") or ""))
+    if more:
+        lines.append("")
+        lines.append(f"  ({more} earlier message(s) are not included. Read them with "
+                     f"thread_read(thread_id=\"{thread['id']}\") -- pass after=\"<the id above>\" to continue "
+                     "from there, bodies=\"full\" for their text.)")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def recipients_line(thread: dict, targets, reader: str, author: Optional[str] = None) -> str:
     """Who one message was routed to, for the block typed into ``reader``
     (claunch-jr04t): the participants it is typed into and those it is not,
@@ -551,6 +596,27 @@ def recipients_line(thread: dict, targets, reader: str, author: Optional[str] = 
     if rest:
         line += "; not typed into " + ", ".join(rest) + " -- they see it only by reading the thread"
     return line + "; the user reads every message in the pane)"
+
+
+def with_carry(text: str, carry: str) -> str:
+    """``carry`` inserted after the block's head and recipients lines, before
+    the body (claunch-lzqdw).
+
+    The head line stays the first line: it names the thread and the message
+    of this delivery, and both the transcript reader (daemon/chat_stream.py)
+    and the session's own reading of a block key on it. The carried messages
+    follow the routing line, so the reader meets "who this one is for" before
+    the earlier conversation it is being caught up on."""
+    if not carry:
+        return text
+    lines = text.split("\n", 2)
+    if len(lines) < 2:
+        return text + "\n" + carry
+    # head, then the recipients line when there is one
+    if lines[1].lstrip().startswith("(recipients:"):
+        rest = lines[2] if len(lines) > 2 else ""
+        return lines[0] + "\n" + lines[1] + "\n" + carry + rest
+    return lines[0] + "\n" + carry + lines[1] + ("\n" + lines[2] if len(lines) > 2 else "")
 
 
 def with_recipients(text: str, line: str) -> str:
@@ -972,22 +1038,29 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         return talk_links.mentioned(message["body"], qa_rows(thread["session"]),
                                     skip=[thread["qa"]] if thread.get("qa") else [])
 
-    def reply_target(thread: dict, message: Optional[dict]) -> Optional[str]:
+    def reply_origin(thread: dict, message: Optional[dict]) -> dict:
+        """The message ``message`` answers, or ``{}`` when it is no reply (or
+        its origin is gone). Carried on the message when the route resolved
+        it, read from the store otherwise."""
+        mid = (message or {}).get("reply_to")
+        if not mid:
+            return {}
+        origin = (message or {}).get("reply_to_message") or {}
+        if origin:
+            return origin
+        try:
+            return threads.by_mid(thread["id"], mid) or {}
+        except thread_store.ThreadError:
+            return {}
+
+    def reply_author(thread: dict, origin: dict) -> Optional[str]:
         """Who wrote the message ``message`` replies to, as a delivery
         target (claunch-vkkmp): the guest's name, the thread's owner for its
         own or the daemon's message, and ``"user"`` when the user wrote it --
         a reply to the user's message is typed into no session, exactly as
-        ``@user`` behaves. None when the message is no reply (or its origin
-        is gone), so the no-mention default stands."""
-        mid = (message or {}).get("reply_to")
-        if not mid:
-            return None
-        origin = message.get("reply_to_message") or {}
+        ``@user`` behaves. None when there is no origin."""
         if not origin:
-            try:
-                origin = threads.by_mid(thread["id"], mid) or {}
-            except thread_store.ThreadError:
-                return None
+            return None
         author = origin.get("author")
         if author == thread_store.USER:
             return thread_store.USER
@@ -995,6 +1068,40 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             return origin.get("guest") or None
         # The owner's message, or the daemon's notice about this thread.
         return thread["session"]
+
+    def reply_target(thread: dict, message: Optional[dict]) -> Optional[str]:
+        """``reply_author`` for the message ``message`` answers. None when
+        the message is no reply (or its origin is gone), so the no-mention
+        default stands."""
+        return reply_author(thread, reply_origin(thread, message))
+
+    def reply_depth(thread: dict, message: Optional[dict], limit: int = REPLY_WIDEN_DEPTH) -> int:
+        """How long a chain of replies ``message`` stands in, capped at
+        ``limit`` (claunch-lzqdw).
+
+        Reply-all widens a reply's audience by what the message it answers
+        reached. Two agents answering each other would then wake each other
+        forever, which is the loop claunch-p9wes.1.1 kept out by not typing
+        a guest's reply anywhere but the owner. The chain is the bound: past
+        ``REPLY_WIDEN_DEPTH`` replies the widening stops and only names
+        written in the reply itself are typed, so an exchange that went three
+        turns without anyone naming a session becomes explicit or stops."""
+        depth, seen = 0, set()
+        origin = reply_origin(thread, message)
+        while origin and depth < limit:
+            mid = origin.get("id")
+            if not mid or mid in seen:
+                break
+            seen.add(mid)
+            depth += 1
+            nxt = origin.get("reply_to")
+            if not nxt:
+                break
+            try:
+                origin = threads.by_mid(thread["id"], nxt) or {}
+            except thread_store.ThreadError:
+                break
+        return depth
 
     def session_mentions(thread: dict, message: Optional[dict], author: Optional[str]) -> dict:
         """Who a message's ``@``-mentions route it to (claunch-p9wes.1.1).
@@ -1015,6 +1122,23 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         not woken for a message meant for the user. Naming a session or
         ``@all`` alongside it still reaches those sessions (``@all`` names
         every participant, so it wins over the narrower ``@user``).
+
+        A **reply** keeps the conversation it answers whole (claunch-lzqdw,
+        the user's request: "a reply to a message several sessions were
+        mentioned in should reach them too, like reply-all"). Its targets are
+        the union of:
+
+        * the names the reply itself carries,
+        * the author of the message it answers (when that author is a
+          session -- a reply to the user's message adds none, exactly as
+          ``@user`` does), and
+        * the sessions the answered message's own body named.
+
+        With no mention and no reply the old default stands (the owner). A
+        reply that names nobody and answers nobody reachable is typed into
+        the message's author, as before. ``@all`` on either message still
+        means every participant, and the author of the reply never receives
+        it.
         """
         tokens = thread_store.parse_mentions((message or {}).get("body") or "")
         owner = thread["session"]
@@ -1037,10 +1161,32 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         # participant of the thread.
         named = [n for n in everyone
                  if n in tokens and n != thread_store.MENTION_USER]
-        if all_named:
+        # The conversation this message answers, when it answers one
+        # (claunch-lzqdw). Its author and the sessions its body named are
+        # part of the reply's audience: a reply that carries one name must
+        # not stop reaching the message it quotes.
+        origin = reply_origin(thread, message)
+        origin_author = reply_author(thread, origin)
+        # Past REPLY_WIDEN_DEPTH replies, the widening stops: the message's
+        # own names decide again, so an exchange of replies between two
+        # guests ends instead of waking each other forever (claunch-lzqdw).
+        widened = bool(origin) and reply_depth(thread, message) <= REPLY_WIDEN_DEPTH
+        origin_named: list[str] = []
+        if widened:
+            origin_tokens = thread_store.parse_mentions(origin.get("body") or "")
+            for n in everyone:
+                if n in origin_tokens and n != thread_store.MENTION_USER and n not in origin_named:
+                    origin_named.append(n)
+        reply_all = widened and bool(
+            thread_store.MENTION_ALL in tokens
+            or thread_store.MENTION_ALL in thread_store.parse_mentions(origin.get("body") or ""))
+        if all_named or reply_all:
             chosen = everyone
-        elif named:
-            chosen = named
+        elif named or (widened and (origin_author not in (None, thread_store.USER) or origin_named)):
+            # Reply-all: what this message names, the author of the message
+            # it answers, and what that message named -- each once, in
+            # address order so the recipients line reads the same every time.
+            chosen = [n for n in everyone if n in named or n == origin_author or n in origin_named]
         elif tokens:
             chosen = []          # names nobody here: reported, delivered to nobody
         else:
@@ -1050,19 +1196,19 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             # wrote it (the owner answers), and nobody when a session wrote
             # it (the user reads it in the pane). Any other message goes to
             # the owner, as if the thread had no guests.
-            origin = reply_target(thread, message)
-            if origin == thread_store.USER:
+            if origin_author == thread_store.USER:
                 chosen = [owner] if author is None else []
             else:
-                chosen = [origin] if origin else [owner]
+                chosen = [origin_author] if origin_author else [owner]
         # ``@user`` names the user, who reads the thread rather than a
         # terminal: it adds no target and is not an unknown name
         # (claunch-ikcvw).
         return {
-            "all": all_named,
+            "all": all_named or reply_all,
             "named": named,
             "tokens": tokens,
             "user": thread_store.MENTION_USER in tokens,
+            "reply_all": widened and bool([n for n in chosen if n != author]),
             "targets": [n for n in chosen if n != author],
             "unknown": [t for t in tokens
                         if t not in (thread_store.MENTION_ALL, thread_store.MENTION_USER)
@@ -1077,13 +1223,101 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             res["mentions"] = {"all": route["all"], "targets": route["targets"]}
             if route.get("user"):
                 res["mentions"]["user"] = True
+        elif route.get("reply_all"):
+            # A reply that names nobody still reaches more than its author
+            # when the message it answers named sessions (claunch-lzqdw);
+            # the answer says so without inventing a mention.
+            res["mentions"] = {"all": route["all"], "targets": route["targets"], "reply": True}
         if route["unknown"]:
             res["unknown_mentions"] = route["unknown"]
 
+    def carry_start(name: str, tid: str) -> None:
+        """Open a reader's typed position at the thread's newest message.
+
+        Called when a session becomes a reader (a guest joins), so the
+        conversation before it joined is not pasted in as "messages you
+        missed" -- it was never its to receive. Without this a new guest
+        would be handed up to ``CARRY_MAX`` messages it had no part in."""
+        try:
+            # 0 is a real position ("typed nothing, and that is correct"): a
+            # guest joining an empty thread must still start recorded, or the
+            # first messages posted while it watched would be carried back to
+            # it later as if it had missed them.
+            threads.set_typed_seq(tid, name, int(threads.get(tid).get("last_seq") or 0))
+        except Exception:  # noqa: BLE001 -- bookkeeping; delivery still works
+            log.exception("threads: typed position for %s in %s could not be opened", name, tid)
+
+    def carry_of(name: str, tid: str, message: Optional[dict]) -> tuple[str, list[dict], int]:
+        """The messages ``name`` was not typed, rendered ahead of the block
+        being typed now, and the rows behind that text (claunch-lzqdw).
+
+        Returns ``(text, rows, more)``; ``text`` is "" when there is nothing
+        to carry. The block in hand is excluded from the window: it names
+        itself in its head line, so quoting it here would say it twice.
+        Read failures are the caller's to degrade: a thread whose carry
+        cannot be read is still delivered (a lost carry costs context, a
+        refused delivery costs the message)."""
+        try:
+            seq = (message or {}).get("seq")
+            rows, more = threads.untyped_messages(tid, name, limit=CARRY_MAX,
+                                                  before=None if seq is None else int(seq))
+        except Exception:  # noqa: BLE001 -- a store read must not swallow the delivery
+            log.exception("threads: carry for %s in %s could not be read", name, tid)
+            return "", [], 0
+        try:
+            owner = threads.get(tid).get("session") or ""
+        except Exception:  # noqa: BLE001 -- the row is only a label in the text
+            owner = ""
+        return carried_text({"id": tid, "session": owner}, rows, more), rows, more
+
+    def carry_advance(name: str, tid: str, upto: Optional[int]) -> None:
+        """Record that the messages up to ``upto`` reached ``name``: its own
+        carried rows and the block it rides on all go together, so one write
+        covers them."""
+        if upto is None:
+            return
+        try:
+            threads.set_typed_seq(tid, name, int(upto))
+        except Exception:  # noqa: BLE001 -- bookkeeping, never the delivery
+            log.exception("threads: typed position for %s in %s could not be recorded", name, tid)
+
+    def delivery_note(res: dict, name: str, ok: bool, *, why: str = "") -> None:
+        """One entry of ``delivery``: whether ``name`` was typed this message,
+        and why not when it was not (claunch-lzqdw, the user's request on
+        th-ce0757: a session that could not be sent a message says so, and a
+        remote daemon is not a separate shape).
+
+        The owner, a local guest and a remote guest all land here, so a caller
+        reads one map and does not have to know which kind a name is. Why a
+        delivery that WAS accepted may still not be typed yet is in ``hold``
+        (the owner) and ``guests_hold`` (guests) as before; this map says
+        accepted or not, which is the fact the thread row reports."""
+        entry = {"ok": bool(ok)}
+        if not ok:
+            entry["why"] = why or "not delivered"
+        res.setdefault("delivery", {})[name] = entry
+
+    def delivery_why(name: str) -> str:
+        """The one line a failed delivery is reported with, for a name."""
+        if thread_store.split_remote(name):
+            return "remote daemon did not take it"
+        try:
+            manager.get(name)
+        except Exception:  # noqa: BLE001 -- the only reason a local one fails this way
+            return "no such session"
+        return "the terminal did not take it"
+
     def tell(res: dict, name: str, text: str, notice: str = "", thread: str = "") -> None:
-        res["delivered"] = deliver(name, text, (res.get("message") or {}).get("images"),
+        message = res.get("message") or {}
+        carry, carried, more = carry_of(name, thread, message) if thread else ("", [], 0)
+        res["delivered"] = deliver(name, with_carry(text, carry), message.get("images"),
                                    notice=notice, thread=thread)
         res["hold"] = hold_of(name) if res["delivered"] else None
+        delivery_note(res, name, res["delivered"], why=delivery_why(name))
+        if carry:
+            res["carried"] = {"messages": len(carried), "more": more}
+        if res["delivered"]:
+            carry_advance(name, thread, message.get("seq"))
 
     def guest_holds(res: dict, delivered: dict) -> None:
         """``guests_hold``: why a guest that accepted the message is not typed
@@ -1119,13 +1353,24 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                                  recipients_line(thread, targets, thread["session"])),
                  notice=notice, thread=thread["id"])
         images = (res.get("message") or {}).get("images")
-        delivered = {g["session"]: deliver(g["session"],
-                                           with_recipients(guest_user_wrote_text(thread, res["message"],
-                                                                                 reopened=res.get("reopened", False),
-                                                                                 note=note, guest=g["session"]),
-                                                           recipients_line(thread, targets, g["session"])),
-                                           images, notice=notice, thread=thread["id"])
-                     for g in thread.get("guests") or [] if g["session"] in targets}
+        delivered, carried = {}, {}
+        for g in thread.get("guests") or []:
+            if g["session"] not in targets:
+                continue
+            carry, rows, more = carry_of(g["session"], thread["id"], res.get("message"))
+            text = with_recipients(
+                guest_user_wrote_text(thread, res["message"], reopened=res.get("reopened", False),
+                                      note=note, guest=g["session"]),
+                recipients_line(thread, targets, g["session"]))
+            text = with_carry(text, carry)
+            delivered[g["session"]] = deliver(g["session"], text, images, notice=notice, thread=thread["id"])
+            delivery_note(res, g["session"], delivered[g["session"]], why=delivery_why(g["session"]))
+            if carry:
+                carried[g["session"]] = {"messages": len(rows), "more": more}
+            if delivered[g["session"]]:
+                carry_advance(g["session"], thread["id"], (res.get("message") or {}).get("seq"))
+        if carried:
+            res["carried"] = carried
         if delivered:
             res["guests_delivered"] = delivered
             guest_holds(res, delivered)
@@ -1140,13 +1385,25 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         mention_fields(res, route)
         images = (res.get("message") or {}).get("images")
         out = {}
+        carried = {}
         for g in thread.get("guests") or []:
             if g["session"] not in route["targets"]:
                 continue
             text = (guest_mentioned_text(thread, res["message"], actor, g["session"]) if guest
                     else owner_mentioned_text(thread, res["message"], actor, g["session"]))
             text = with_recipients(text, recipients_line(thread, route["targets"], g["session"], actor))
-            out[g["session"]] = deliver(g["session"], text, images, thread=thread["id"])
+            # What this guest was never sent since it last received anything
+            # (claunch-lzqdw): the mention that routed this block away from it
+            # earlier is exactly the hole this closes.
+            carry, rows, more = carry_of(g["session"], thread["id"], res.get("message"))
+            out[g["session"]] = deliver(g["session"], with_carry(text, carry), images, thread=thread["id"])
+            delivery_note(res, g["session"], out[g["session"]], why=delivery_why(g["session"]))
+            if carry:
+                carried[g["session"]] = {"messages": len(rows), "more": more}
+            if out[g["session"]]:
+                carry_advance(g["session"], thread["id"], (res.get("message") or {}).get("seq"))
+        if carried:
+            res["carried"] = carried
         if out:
             res["guests_delivered"] = out
             guest_holds(res, out)
@@ -2395,6 +2652,15 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         t = res["thread"]
         await asyncio.to_thread(link, [t], t["session"])
         if res["added"]:
+            # Its typed position opens at the newest message: the conversation
+            # from before it joined was never its to receive, so the first
+            # mention does not arrive with the whole thread in front of it
+            # (claunch-lzqdw). The position is kept HERE -- this daemon holds
+            # the thread, whether the guest is local or on another one -- so a
+            # remote guest is seated the same way (the user's request on
+            # th-ce0757: no separate rule for a remote daemon).
+            await asyncio.to_thread(carry_start, guest, t["id"])
+        if res["added"]:
             text = guest_invited_text(t, actor, guest)
             if thread_store.split_remote(guest):
                 text += "\n" + remote_guest_note(t)
@@ -2595,6 +2861,12 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         "tell_user_message": tell_user_message, "mention_delivery": mention_delivery,
         "session_mentions": session_mentions, "guest_wrote_text": guest_wrote_text,
         "recipients_line": recipients_line, "with_recipients": with_recipients,
+        # claunch-lzqdw: a remote guest is caught up by the same rule a local
+        # one is. The calling daemon hands the block over already composed
+        # (carry, recipients line and all), because the typed position lives
+        # in the store of the daemon that holds the thread -- this one.
+        "carry_of": carry_of, "with_carry": with_carry, "carry_advance": carry_advance,
+        "delivery_note": delivery_note, "delivery_why": delivery_why,
     })
 
     r = app.router

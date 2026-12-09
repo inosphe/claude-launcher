@@ -123,7 +123,7 @@ from . import guest_brief
 USER = "user"
 AGENT = "agent"
 GUEST = "guest"
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 MAX_TITLE = 200
 MAX_TOPIC = 500
@@ -232,13 +232,36 @@ def remote_name(session: str, machine: str) -> str:
     return f"{session}@{machine}"
 
 
+#: Fenced code blocks and inline code spans (claunch-lzqdw). A name written
+#: as an example -- ``@s3`` in an explanation, ``s2`` in a code sample -- is
+#: not the sender naming that session, and reading it as one routes a message
+#: nobody meant to send (a review reply quoting a mention reached the quoted
+#: name and reported it as ``unknown_mentions``). Only the code is blanked,
+#: keeping the line structure, so the mention positions of the prose around it
+#: are unchanged.
+_FENCE_RE = re.compile(r"^(```|~~~)[^\n]*\n.*?(?:^\1[^\n]*$|\Z)", re.MULTILINE | re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+
+
+def _prose_only(text: str) -> str:
+    """``text`` with fenced blocks and inline code spans blanked out."""
+    def blank(match):
+        return "\n" * match.group(0).count("\n")
+
+    text = _FENCE_RE.sub(blank, text)
+    return _INLINE_CODE_RE.sub(lambda m: " " * len(m.group(0)), text)
+
+
 def parse_mentions(text) -> list[str]:
     """The ``@name`` tokens of a message body, in order, each once.
 
     Only the tokens: whether a name is a participant of the thread, and what
-    an unknown one means, is the caller's call (daemon/threads_api.py)."""
+    an unknown one means, is the caller's call (daemon/threads_api.py).
+    Names inside fenced blocks and inline code are not mentions
+    (claunch-lzqdw): a body that explains ``@s3`` is talking about a mention,
+    not making one."""
     out: list[str] = []
-    for match in MENTION_RE.finditer(str(text or "")):
+    for match in MENTION_RE.finditer(_prose_only(str(text or ""))):
         token = match.group(1).rstrip(".-")
         if token and token not in out:
             out.append(token)
@@ -318,6 +341,14 @@ CREATE TABLE IF NOT EXISTS threads (
     agent_read INTEGER NOT NULL DEFAULT 0,
     user_read INTEGER NOT NULL DEFAULT 0,
     user_read_at TEXT,
+    -- claunch-lzqdw: how far the owner has been TYPED this thread's
+    -- messages -- not how far it has read them (agent_read). A message
+    -- routed away by its @-mentions is never typed here, so the position
+    -- lags behind agent_read and the next delivery carries the skipped
+    -- messages ahead of itself. NULL (not 0) on a row written before the
+    -- column existed: nothing was recorded, so nothing is carried -- 0
+    -- would mean everything was.
+    typed_seq INTEGER,
     qa TEXT,
     quote TEXT,
     muted INTEGER NOT NULL DEFAULT 0,
@@ -363,6 +394,9 @@ CREATE TABLE IF NOT EXISTS guests (
     invited_by TEXT NOT NULL,
     invited_at TEXT NOT NULL,
     read_seq INTEGER NOT NULL DEFAULT 0,
+    -- claunch-lzqdw: the guest's own typed position, the owner's
+    -- ``threads.typed_seq``. NULL when nothing was recorded.
+    typed_seq INTEGER,
     brief TEXT NOT NULL DEFAULT '',
     preset TEXT NOT NULL DEFAULT '',
     brief_by TEXT NOT NULL DEFAULT '',
@@ -1072,7 +1106,19 @@ class ThreadStore:
                 # old closed thread comes back with a count of old news.
                 db.execute("UPDATE threads SET closed_seq = last_seq WHERE status = 'closed'")
                 cols = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
+            if cols and "typed_seq" not in cols:
+                # v15 (claunch-lzqdw): how far this thread's messages have
+                # been TYPED into the owner, as distinct from how far it has
+                # read them. NULL and not 0 on existing rows: no position was
+                # ever recorded for them, so the first delivery after this
+                # upgrade carries nothing on their account.
+                db.execute("ALTER TABLE threads ADD COLUMN typed_seq INTEGER")
+                cols = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
             gcols = {r[1] for r in db.execute("PRAGMA table_info(guests)")}
+            if gcols and "typed_seq" not in gcols:
+                # v15 (claunch-lzqdw): the same position per guest.
+                db.execute("ALTER TABLE guests ADD COLUMN typed_seq INTEGER")
+                gcols = {r[1] for r in db.execute("PRAGMA table_info(guests)")}
             if gcols and "brief" not in gcols:
                 # v12 (claunch-c6uni): each guest's role brief, the preset it
                 # came from, and who last set it when. Empty is the reviewer
@@ -1884,6 +1930,115 @@ class ThreadStore:
                 "SELECT * FROM messages WHERE thread = ? ORDER BY seq DESC LIMIT ?", (tid, limit)
             ).fetchall()
         return [_message(r) for r in reversed(rows)]
+
+    def typed_seq(self, tid: str, reader: str) -> Optional[int]:
+        """How far ``reader`` has been TYPED this thread, or None.
+
+        The owner's ``threads.typed_seq`` and a guest's
+        ``guests.typed_seq`` (claunch-lzqdw). None means no position was ever
+        recorded -- a row read before the column existed, or a guest who has
+        been typed nothing yet -- and a caller must read it as "nothing to
+        carry", not as position 0 (which would mean every message was
+        typed)."""
+        with self._connect() as db:
+            row = self._row(db, tid)
+            if str(reader or "") == row["session"]:
+                return None if row["typed_seq"] is None else int(row["typed_seq"])
+            g = self._guest_row(db, tid, reader)
+            if g is None:
+                return None
+            return None if g["typed_seq"] is None else int(g["typed_seq"])
+
+    def untyped_messages(self, tid: str, reader: str, *, limit: int = 10,
+                         before: Optional[int] = None) -> tuple[list[dict], int]:
+        """The messages ``reader`` was not typed, oldest first, and a count
+        left unread past ``limit`` (claunch-lzqdw).
+
+        "Not typed" is measured from the reader's own ``typed_seq``, not from
+        its read position: a message routed to the other guest passed the
+        owner by entirely, and the read position cannot tell that apart from
+        a message the owner simply has not got to yet. Messages the reader
+        wrote itself are never carried -- it has them by construction.
+
+        ``(rows, more)``: the **newest** ``limit`` of them, oldest first --
+        what a reader needs to follow is what just came before the message
+        being delivered, not the oldest of a long backlog. ``more`` is how
+        many older untyped messages wait before that window, for the one line
+        that tells the reader to fetch them with ``thread_read``.
+
+        ``before`` stops the window at a message: the block being typed now
+        names itself as the message of this delivery, so it is quoted by the
+        block's own head rather than a second time here. None means no
+        ceiling (any caller that is not typing a message right now)."""
+        try:
+            limit = max(0, min(200, int(limit)))
+            before = None if before is None else int(before)
+        except (TypeError, ValueError):
+            raise ThreadError("limit and before are integers") from None
+        with self._connect() as db:
+            row = self._row(db, tid)
+            if str(reader or "") == row["session"]:
+                mark = row["typed_seq"]
+                author_of_reader = AGENT
+            else:
+                g = self._guest_row(db, tid, reader)
+                if g is None:
+                    return [], 0
+                mark = g["typed_seq"]
+                author_of_reader = GUEST
+            if mark is None:
+                return [], 0
+            ceiling = int(row["last_seq"]) + 1 if before is None else before
+            if ceiling <= int(mark):
+                return [], 0
+            # The NEWEST ``limit`` rows: read from the top down to the
+            # position, then turned back to oldest-first. A backlog of forty
+            # skipped messages is context the reader cannot use past about
+            # ten; the ten closest to now are the ones it needs.
+            rows = db.execute(
+                "SELECT * FROM messages WHERE thread = ? AND seq > ? AND seq < ?"
+                " AND NOT (author = ? AND (guest IS NULL OR guest = ?))"
+                " ORDER BY seq DESC LIMIT ?",
+                (tid, int(mark), ceiling, author_of_reader, str(reader or ""), limit + 1),
+            ).fetchall()
+            # How many older ones wait before the window, as a count of its
+            # own: the LIMIT above returns one row more than the window and
+            # nothing beyond it, so a length taken from it would say "1 more"
+            # however many are left.
+            more = 0
+            if len(rows) > limit:
+                window = rows[:limit]
+                more = int(db.execute(
+                    "SELECT COUNT(*) FROM messages WHERE thread = ? AND seq > ? AND seq < ?"
+                    " AND NOT (author = ? AND (guest IS NULL OR guest = ?))",
+                    (tid, int(mark), int(window[-1]["seq"]), author_of_reader, str(reader or "")),
+                ).fetchone()[0])
+        return [_message(r) for r in reversed(rows[:limit])], more
+
+    def set_typed_seq(self, tid: str, reader: str, seq: int) -> None:
+        """Record that messages up to ``seq`` were typed into ``reader``.
+
+        Only moves forward, and only for a reader of this thread (the owner
+        or one of its guests) -- a session that is neither has no delivery
+        from it to record. Called after a block is accepted for typing, not
+        when the post is stored: a message that waits in an exited session's
+        wake queue is typeable later, and moving the position now would lose
+        it (claunch-lzqdw)."""
+        try:
+            seq = int(seq)
+        except (TypeError, ValueError):
+            raise ThreadError("seq is an integer") from None
+        with self._write() as db:
+            row = self._row(db, tid)
+            if str(reader or "") == row["session"]:
+                db.execute("UPDATE threads SET typed_seq = MAX(COALESCE(typed_seq, 0), ?) WHERE id = ?",
+                           (seq, tid))
+                return
+            g = self._guest_row(db, tid, reader)
+            if g is None:
+                raise Forbidden(f"session {reader} is not a reader of thread {tid}")
+            db.execute("UPDATE guests SET typed_seq = MAX(COALESCE(typed_seq, 0), ?)"
+                       " WHERE thread = ? AND session = ?", (seq, tid, str(reader)))
 
     def list(self, session: str, *, closed: bool = True, exclude_asks: Any = ()) -> dict:
         with self._connect() as db:

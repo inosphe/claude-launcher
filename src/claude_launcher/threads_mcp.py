@@ -75,7 +75,19 @@ gets the same from its own read position (``read_seq``), at most
 read (claunch-2ybw3.10); ``after``, ``before`` and ``limit`` page the rest.
 Each message body comes back cut to ``BODY_PREVIEW`` characters unless the
 call asks for ``bodies="full"`` (claunch-trh9f.16), and an answer that left
-messages behind carries ``next``, the id to page from. Every tool
+messages behind carries ``next``, the id to page from.
+
+Carried messages (claunch-lzqdw). A guest is typed only the messages that
+name it, so a block may arrive with the messages it was not sent since it
+last received one pasted ahead of itself, marked ``Earlier in this thread``
+-- at most ten, each quoted with its id, author and time. Anything older is
+one line that names ``thread_read``; use it (``after=<the id above>``,
+``bodies="full"``) rather than asking for the thread again. The same block
+is what a remote guest gets: the rule does not change across daemons.
+
+Every block also carries ``delivery``: one entry per session it was meant
+for, ``{"ok": true}`` or ``{"ok": false, "why": "..."}``, the owner and
+remote guests alike. Every tool
 takes ``full: true`` for the daemon's whole answer. The four counts and
 whether an answer is brief by default are daemon settings read on every call
 (:data:`SETTINGS`, claunch-2ybw3.16); the constants are their defaults. The daemon's own routes
@@ -257,8 +269,12 @@ TOOLS = [
                     "delivered to nobody. "
                     "'reply_to' answers one message: pass the id every message carries ('id' in thread_read, "
                     "and 'message: m-xxxxxxxx' in the block typed into your terminal). The reply quotes that "
-                    "message, and when it names no session it goes to THAT message's author -- the guest who "
-                    "asked, not the thread's owner. Replying to a "
+                    "message and carries its audience: the author of the message it answers AND the sessions "
+                    "that message named are typed as well as any name this reply adds, so a reply to a "
+                    "message several sessions were mentioned in reaches all of them (reply-all). With no "
+                    "mention and no reply it goes to the owner. A name that is no participant is returned in "
+                    "'unknown_mentions'; names inside code fences are not mentions. "
+                    "Replying to a "
                     "closed thread does NOT reopen it (claunch-8aw16.16): the message is kept, the thread "
                     "stays closed and the answer says so ('stayed_closed'). Only the user's own reply "
                     "reopens a closed thread. Only for the thread's own topic: when the text is about "

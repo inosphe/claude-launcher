@@ -1105,6 +1105,31 @@ def test_mentions_route_a_message_to_the_sessions_it_names(tmp_path):
     run(tmp_path, scenario, names=("s1", "s2", "s3"))
 
 
+def test_a_failed_delivery_is_reported_in_one_map_for_every_kind_of_session(tmp_path):
+    """claunch-lzqdw (the user's request on th-ce0757): a session that could
+    not be sent a message says so in the answer, and the owner, a local guest
+    and a remote guest all land in the same map -- one shape, not three. The
+    owner here is a session the daemon does not have."""
+    async def scenario(req, mgr):
+        # s1 owns the thread; s0 and s2 are guests, and s0 is one the daemon
+        # does not have (a session that ended and was removed while it stayed
+        # a guest).
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "T"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": "s2"})
+        with S.ThreadStore(tmp_path / "threads.sqlite3")._write() as db:
+            db.execute("INSERT INTO guests (thread, session, invited_by, invited_at)"
+                       " VALUES (?, 's0', 's1', '2026-12-09T00:00:00Z')", (tid,))
+        res = await req("POST", f"/api/threads/{tid}/messages", {"text": "@all 모두"})
+        # s0 could not be reached; s2 could
+        assert res["delivery"]["s0"] == {"ok": False, "why": "no such session"}
+        assert res["delivery"]["s2"] == {"ok": True}
+        # the old key still answers per guest, now covering every guest the
+        # route named -- an unreachable one included, as False
+        assert res["guests_delivered"] == {"s0": False, "s2": True}
+    sessions = [FakeSession("s1"), FakeSession("s2")]
+    run(tmp_path, scenario, sessions=sessions)
+
+
 def test_a_delivered_block_names_who_the_message_was_typed_into(tmp_path):
     """claunch-jr04t: every block a thread message is typed in as carries
     one line naming the participants it was typed into and those it was not,
@@ -3314,13 +3339,22 @@ def test_every_message_carries_an_id_and_a_reply_reaches_its_author(tmp_path):
         assert counts() == {**base, "s1": base["s1"] + 1}
         assert "(a reply to message" in mgr.sessions["s1"].delivered[-1]
 
-        # A mention still decides: the reply names s3, so s3 hears it -- and
-        # the author of the quoted message does not.
+        # A reply carries the whole conversation it answers (claunch-lzqdw):
+        # s2 names s3 AND answers s1's message, so both hear it. The user
+        # asked for exactly this on th-ce0757 -- a reply that named one
+        # session used to drop the session whose message it quoted.
         base = counts()
         res = await req("POST", f"/api/threads/{tid}/messages",
                         {"session": "s2", "text": "@s3 봐 주세요", "reply_to": owner_msg["message"]["id"]})
-        assert res["mentions"] == {"all": False, "targets": ["s3"]}
-        assert counts() == {**base, "s3": base["s3"] + 1}
+        assert res["mentions"] == {"all": False, "targets": ["s1", "s3"]}
+        assert counts() == {**base, "s3": base["s3"] + 1, "s1": base["s1"] + 1}
+
+        # The author of the reply never receives its own message, even when
+        # it both wrote the reply and is named in the quoted one.
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s1", "text": "@s2 확인", "reply_to": owner_msg["message"]["id"]})
+        assert res["mentions"] == {"all": False, "targets": ["s2"]}
 
         # A reply to a message of another thread is refused, not silently kept.
         other = (await req("POST", "/api/threads", {"session": "s1", "title": "Other"}))["thread"]["id"]
@@ -3330,6 +3364,247 @@ def test_every_message_carries_an_id_and_a_reply_reaches_its_author(tmp_path):
         await req("POST", f"/api/threads/{tid}/messages",
                   {"text": "x", "reply_to": "m-00000000"}, status=404)
     run(tmp_path, scenario, names=("s1", "s2", "s3"))
+
+
+def test_a_reply_reaches_everyone_the_message_it_answers_reached(tmp_path):
+    """claunch-lzqdw (the user's reply-all request, th-ce0757): a reply keeps
+    the conversation it answers whole. Its audience is the names it carries,
+    the author of the message it answers, and the sessions that message's own
+    body named -- so a reply that names one session no longer silences the
+    other sessions the quoted message was sent to."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Design"}))["thread"]["id"]
+        for g in ("s2", "s3"):
+            await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": g})
+
+        def counts():
+            return {n: len(s.delivered) for n, s in mgr.sessions.items()}
+
+        # A user message naming both guests.
+        original = await req("POST", f"/api/threads/{tid}/messages",
+                             {"text": "@s2 @s3 어느 쪽이 나을까요"})
+        mid = original["message"]["id"]
+        assert original["mentions"]["targets"] == ["s2", "s3"]
+
+        # s2 answers it naming nobody: reply-all reaches the author of the
+        # quoted message (the user -- no session) AND s3, which the quoted
+        # message named. Before this, only the user's message's author
+        # mattered, so s3 would have been left out.
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s2", "text": "저는 A입니다", "reply_to": mid})
+        assert res["mentions"] == {"all": False, "targets": ["s3"], "reply": True}
+        assert counts() == {**base, "s3": base["s3"] + 1}
+
+        # The guest that now has it answers, naming nobody: its audience is
+        # the author of the message it answers (s2) plus what that message
+        # named (the user) -- one session.
+        base = counts()
+        s2_mid = res["message"]["id"]
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s3", "text": "동의합니다", "reply_to": s2_mid})
+        assert res["mentions"]["targets"] == ["s2"]
+        assert counts() == {**base, "s2": base["s2"] + 1}
+
+        # @all anywhere in the conversation still means everyone.
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s3", "text": "@all 정리합니다", "reply_to": mid})
+        assert res["mentions"]["all"] is True
+        assert set(res["mentions"]["targets"]) == {"s1", "s2"}
+        assert counts() == {**base, "s1": base["s1"] + 1, "s2": base["s2"] + 1}
+    run(tmp_path, scenario, names=("s1", "s2", "s3"))
+
+
+def test_a_reply_to_a_message_that_named_nobody_adds_nobody(tmp_path):
+    """claunch-lzqdw: reply-all widens the audience only by what the quoted
+    message actually reached. A quoted message that named no session (typed
+    into the owner alone) adds nothing beyond its author."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "T"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": "s2"})
+        await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": "s3"})
+        quiet = await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "생각해 볼까요"})
+
+        def counts():
+            return {n: len(s.delivered) for n, s in mgr.sessions.items()}
+
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s2", "text": "네", "reply_to": quiet["message"]["id"]})
+        # The quoted message was the owner's and named nobody: its author is
+        # s1 and nothing else joins, so the owner hears the answer and s3
+        # does not.
+        assert res["mentions"]["targets"] == ["s1"]
+        assert counts() == {**base, "s1": base["s1"] + 1}
+
+        # A reply to the user's message that named nobody reaches no session
+        # at all -- the user reads it in the pane, exactly as before.
+        asked = await req("POST", f"/api/threads/{tid}/messages", {"text": "한 줄만"})
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s3", "text": "알겠습니다", "reply_to": asked["message"]["id"]})
+        assert counts() == base
+        assert "mentions" not in res
+    run(tmp_path, scenario, names=("s1", "s2", "s3"))
+
+
+def test_messages_a_guest_was_not_sent_arrive_with_the_next_one(tmp_path):
+    """claunch-lzqdw: a guest is typed only the messages that name it, so a
+    thread where two guests talk past each other leaves holes. The next
+    delivery carries the skipped messages ahead of itself, marked as earlier
+    messages and quoting each with its id, author and time."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Carry"}))["thread"]["id"]
+        for g in ("s2", "s3"):
+            await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": g})
+
+        # The invite block is the only thing s3 was typed: the thread was
+        # empty when it joined, so nothing precedes it.
+        assert len(mgr.sessions["s3"].delivered) == 1
+        assert "invited" in mgr.sessions["s3"].delivered[0]
+
+        # One message for s2 only: s3 is not sent it.
+        await req("POST", f"/api/threads/{tid}/messages", {"text": "@s2 하나만 봐 주세요"})
+        assert len(mgr.sessions["s3"].delivered) == 1        # still only the invite
+
+        # Another for s2 only: still nothing new to s3.
+        await req("POST", f"/api/threads/{tid}/messages", {"text": "@s2 그리고 이것도"})
+        assert len(mgr.sessions["s3"].delivered) == 1
+
+        # Now one that names s3: the two it was not sent ride ahead of it.
+        res = await req("POST", f"/api/threads/{tid}/messages", {"text": "@s3 이제 봐 주세요"})
+        assert res["carried"] == {"s3": {"messages": 2, "more": 0}}
+        block = mgr.sessions["s3"].delivered[-1]
+        lines = block.splitlines()
+        # The head line still names the one message this delivery is about,
+        # and the recipients line still sits right under it.
+        assert lines[0].startswith("[claunch thread ")
+        assert "The user wrote in this thread:" in lines[0]
+        assert lines[1].lstrip().startswith("(recipients:")
+        joined = "\n".join(lines[1:])
+        assert "earlier messages" in joined or "Earlier in this thread" in joined
+        assert "하나만 봐 주세요" in joined and "그리고 이것도" in joined
+        assert "  > @s2 하나만 봐 주세요" in joined
+
+        # It has now been typed all three: the next message to it carries
+        # nothing.
+        res = await req("POST", f"/api/threads/{tid}/messages", {"text": "@s3 하나 더"})
+        assert "carried" not in res
+        block = mgr.sessions["s3"].delivered[-1]
+        assert "하나만 봐 주세요" not in block and "그리고 이것도" not in block
+    run(tmp_path, scenario, names=("s1", "s2", "s3"))
+
+
+def test_the_carry_stops_at_ten_and_says_where_to_read_the_rest(tmp_path):
+    """claunch-lzqdw: at most CARRY_MAX (10) earlier messages ride one
+    delivery; past that the block carries one line naming thread_read instead
+    of pasting the whole history into the receiving agent's context."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Cap"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": "s2"})
+        for i in range(15):
+            await req("POST", f"/api/threads/{tid}/messages", {"text": f"@s1 메시지 {i}"})
+        assert len(mgr.sessions["s2"].delivered) == 1         # the invite block alone
+
+        res = await req("POST", f"/api/threads/{tid}/messages", {"text": "@s2 모두 봐 주세요"})
+        assert res["carried"] == {"s2": {"messages": threads_api.CARRY_MAX, "more": 5}}
+        block = mgr.sessions["s2"].delivered[-1]
+        assert block.count("  --- message ") == threads_api.CARRY_MAX
+        assert "메시지 14" in block and "메시지 5" in block   # the window is the newest ten (5..14)
+        assert "메시지 4" not in block        # the five older ones are not pasted
+        assert "5 earlier message(s) are not included" in block
+        assert 'thread_read(thread_id="' in block and 'bodies="full"' in block
+    run(tmp_path, scenario, names=("s1", "s2"))
+
+
+def test_messages_typed_before_the_column_existed_are_not_carried(tmp_path):
+    """claunch-lzqdw: typed_seq is NULL on a row written before the column,
+    and NULL means "nothing recorded". Reading it as 0 would paste a whole
+    thread's history into the first delivery after an upgrade."""
+    st = S.ThreadStore(tmp_path / "threads.sqlite3")
+    tid = st.open("s1", "s1", "Old")["thread"]["id"]
+    for i in range(4):
+        st.post("s1", tid, f"m{i}")
+    st.invite("s1", tid, "s2")
+    # Simulate a database upgraded from before the column: clear the position
+    # the invite opened, which is what a pre-upgrade row holds.
+    with st._write() as db:
+        db.execute("UPDATE guests SET typed_seq = NULL WHERE thread = ? AND session = ?", (tid, "s2"))
+    assert st.typed_seq(tid, "s2") is None
+    assert st.untyped_messages(tid, "s2") == ([], 0)
+    # Recording one advances the position and everything after is carried.
+    newest = st.read(tid)["messages"][-1]
+    st.set_typed_seq(tid, "s2", newest["seq"])
+    st.post("s1", tid, "after")
+    rows, more = st.untyped_messages(tid, "s2")
+    assert [(m["body"], more) for m in rows] == [("after", 0)]
+
+
+def test_a_chain_of_replies_between_guests_stops_widening(tmp_path):
+    """claunch-lzqdw: reply-all widens an audience, and two guests answering
+    each other would widen it forever. Past REPLY_WIDEN_DEPTH replies the
+    widening stops -- the reply's own names decide again -- so the exchange
+    ends instead of waking each other without limit (the loop
+    claunch-p9wes.1.1 kept out by never typing a guest's reply into a guest)."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Chain"}))["thread"]["id"]
+        for g in ("s2", "s3"):
+            await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": g})
+        seed = await req("POST", f"/api/threads/{tid}/messages", {"text": "@s2 @s3 시작"})
+        cur = seed["message"]["id"]
+
+        def counts():
+            return {n: len(s.delivered) for n, s in mgr.sessions.items()}
+
+        # Reply back and forth, naming nobody: each turn reaches the other
+        # guest (reply-all) until the depth bound, then reaches nobody.
+        who = ["s2", "s3"]
+        reached = []
+        for i in range(5):
+            speaker = who[i % 2]
+            base = counts()
+            res = await req("POST", f"/api/threads/{tid}/messages",
+                            {"session": speaker, "text": f"왕복 {i}", "reply_to": cur})
+            cur = res["message"]["id"]
+            delta = {n: counts()[n] - base[n] for n in counts() if counts()[n] != base[n]}
+            reached.append(sorted(delta))
+        # The first three widening turns reach the other guest; after the
+        # bound the reply is not typed anywhere it did not name.
+        assert reached[0] == ["s3"]
+        assert reached[1] == ["s2"]
+        assert reached[2] == ["s3"]
+        # Past the bound the reply goes only where a reply went before
+        # reply-all existed: to the author of the message it quotes. It no
+        # longer fans out to the rest of the quoted message's audience.
+        assert reached[3] == ["s2"] and reached[4] == ["s3"]
+        before = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s2", "text": "@s3 직접 부름", "reply_to": cur})
+        assert res["mentions"]["targets"] == ["s3"]           # an explicit name still decides
+    run(tmp_path, scenario, names=("s1", "s2", "s3"))
+
+
+def test_a_user_mention_only_reply_still_reaches_no_session(tmp_path):
+    """claunch-lzqdw: an ``@user``-only reply is the guest answering the
+    person, and it stays out of every terminal even when the quoted message
+    named sessions -- the explicit mention outranks reply-all."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "T"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": "s2"})
+        asked = await req("POST", f"/api/threads/{tid}/messages", {"text": "@s2 같이 봐 주세요"})
+
+        def counts():
+            return {n: len(s.delivered) for n, s in mgr.sessions.items()}
+
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s2", "text": "@user 제 의견은 다릅니다",
+                         "reply_to": asked["message"]["id"]})
+        assert res["mentions"] == {"all": False, "targets": [], "user": True}
+        assert res["mentions"]["user"] is True
+        assert counts() == base
+    run(tmp_path, scenario, names=("s1", "s2"))
 
 
 def test_a_users_reply_to_its_own_message_reaches_the_owner(tmp_path):
