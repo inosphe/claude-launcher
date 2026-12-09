@@ -394,9 +394,13 @@ def main(argv=None):
             p.add_argument("--job", required=True)
         if action == "release":
             p.add_argument("--reason", required=True)
-    p = sub.add_parser("cancel", help="drop a job that will never reach a verdict")
+    p = sub.add_parser("cancel", help="drop a job that will never reach a verdict "
+                       "(--failed: withdraw a failed verdict)")
     p.add_argument("--job", required=True)
     p.add_argument("--reason", required=True)
+    p.add_argument("--failed", action="store_true",
+                   help="cancel a job whose verdict is failed; its receipt is kept and the "
+                        "verdict moves to the job's history. Any other status is refused")
     p = sub.add_parser("requeue", help="give a stuck or cancelled job fresh attempts")
     p.add_argument("--job", required=True)
     p = sub.add_parser("stop", help="end a running sweep (operator, any owner): kill its runner "
@@ -468,7 +472,7 @@ def main(argv=None):
             queue.release(args.repo, args.job, args.reason)
             result = {"released": args.job}
         elif args.action == "cancel":
-            queue.cancel(args.job, args.reason)
+            queue.cancel(args.job, args.reason, failed=args.failed)
             result = queue.get(args.job)
         elif args.action == "requeue":
             queue.requeue(args.job)
