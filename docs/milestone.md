@@ -113,6 +113,14 @@ claunch milestone planner --spec shelter-M1 --set candidate_test='uv run pytest 
 결정 질문에 답하는 명령은 없다. 답은 사람이 계획 도구의 설계 진행 화면에서 한다. `hold`·`adopt`
 는 스케줄러가 사용자에게 물은 것과 사용자가 승인한 것을 보드에 적을 뿐 무엇에도 답하지 않는다.
 
+범위의 구현 책임, 리소스 요청, 사용자와의 직접 논의는 그 범위의 워커가 진다(claunch-2h20a).
+범위 안에서 끝나는 사람 몫(패킷의 human_steps, 미확보 리소스 present=0, 범위 안 구현 결정)은
+워커가 `hold`(코멘트 `HOLD: user: <요지> (thread <th-id>) (by <워커>)`)를 건 뒤 thread_ask
+(또는 flow_nudge)로 직접 묻고, 답을 반영한 뒤 같은 스레드 id 를 인용해 `--release` 한다. 그 범위는
+자리를 차지하지 않고 재배정되지 않으며, 워커는 parked 라 새 범위를 받지 않는다. 스케줄러는 그 hold 를
+다시 묻거나 풀지 않는다. 허용 파일 밖, 채택, 설계 거절·결정 대기, 범위 밖 전제, partial 처분처럼
+다른 범위나 마일스톤 기록에 영향을 주는 질문은 스케줄러가 hold 를 걸고 묻는다.
+
 ### 고정 조회
 
 ```

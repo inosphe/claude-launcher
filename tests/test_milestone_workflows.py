@@ -122,6 +122,56 @@ def test_outside_allowlist_partial_and_the_hold_card_are_in_the_prose():
     assert 'unverified: "$result.build.value.unverified"' in text("milestone-scope-v2")
 
 
+def test_the_scope_worker_owns_the_scope_and_nudges_the_user_itself():
+    """claunch-2h20a: the worker holding a scope owns its implementation and
+    asks the user directly for the scope's own human work -- packet
+    human_steps, a missing resource, an implementation decision inside the
+    scope -- holding the scope (by itself) before it asks and releasing it
+    after; milestone-level questions still go to the scheduler."""
+    build = " ".join(chart("milestone-scope-v2").nodes["build"].props["prompt"].split())
+    for want in ("human_steps", "present=0", "thread_open", "thread_ask", "flow_nudge",
+                 "무엇이 필요한가", "어디서 누르는가", "권장안 한 줄",
+                 "claunch milestone hold ${params.issue}", "--release",
+                 "USER ASK ${params.issue}", "hold 대행 요청",
+                 "(thread <th-id>) (by <이 세션>)", "user answered: <답 요지> (thread <th-id>)",
+                 "parked"):
+        assert want in build, want
+    # hold before the ask, release before the report; never hand the scope back
+    assert build.index("milestone hold ${params.issue}") < build.index("thread_open")
+    assert "결과 보고는 release 뒤에만" in build
+    assert "범위를 반납하거나 blocked 로 보고하지 않는다" in build
+    # what still goes to the scheduler
+    for want in ("허용 파일 밖", "채택", "설계 거절", "범위 밖 전제", "gds6 연결 불가"):
+        assert want in build.split("이 항목에 들지 않는 질문")[1], want
+    worker = " ".join(chart("milestone-worker-v2").nodes["scope"].props["prompt"].split())
+    assert "human_steps" in worker and "USER ASK" in worker and "반납하지 않는다" in worker
+    assert "claunch-2h20a" in text("milestone-worker-v2")
+
+
+def test_the_scheduler_leaves_a_workers_own_user_ask_alone():
+    """claunch-2h20a: a hold the scope's worker put up for its own question is
+    not re-asked, released, merged or reassigned by the scheduler; the scope
+    takes no room and the other scopes go on to other workers."""
+    dispatch = " ".join(chart("milestone-scheduler-v2").nodes["dispatch"].props["prompt"].split())
+    i = dispatch.index("워커의 사용자 질문")
+    part = dispatch[i:i + 1600]
+    for want in ("USER ASK", "(by <그 범위의 assignee 워커>)", "다시 묻지 않고",
+                 "`--release` 하지 않으며", "재배정을 시도하지 않는다", "idle 워커",
+                 "parked", "hold 대행 요청", "(thread <th-id>) (by <그 범위의 assignee 워커>)",
+                 "idle 만 고르는"):
+        assert want in part, want
+
+
+def test_a_workers_hold_takes_no_room_and_keeps_its_scope():
+    """The behaviour the prose relies on (claunch-uaham, -rlta1): a held scope
+    still assigned to its worker is neither active nor ready, and the worker
+    is parked -- so a worker's own hold needs no new code."""
+    st = {"decision": [], "held": ["s1"], "assignments": {"w1": ["s1"]}}
+    out = milestone.workers(st, [{"name": "w1", "status": "running"},
+                                 {"name": "w2", "status": "running"}])
+    assert out["parked"] == ["w1"] and out["idle"] == ["w2"]
+
+
 # --------------------------------------------------------------------------- #
 # several hosts (claunch-u5ql1): delegation to a host's own sub-lead, results
 # in by push and exact fetch, never a path or a cross-daemon spawn
