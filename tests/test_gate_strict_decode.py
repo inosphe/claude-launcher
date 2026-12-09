@@ -200,3 +200,29 @@ def test_changed_tests_main_reports_cannot_tell_on_unreadable_upstream(
     rc = ct.main(["--repo", str(tmp_path), "--base", ct.BASE_AUTO])
     assert rc == ct.CANNOT_TELL
     assert "cannot tell" in capsys.readouterr().out
+
+
+def test_related_surfaces_reports_cannot_tell_on_unreadable_upstream(
+        monkeypatch, tmp_path, capsys):
+    """The other caller of resolve_base folds the same exception into its
+    own cannot tell instead of a traceback (claunch-kmseh)."""
+    import importlib.util
+    import sys
+    import types
+
+    path = Path(__file__).resolve().parents[1] / "tools" / "related_surfaces.py"
+    name = "related_surfaces_strict_decode"
+    spec = importlib.util.spec_from_file_location(name, path)
+    rs = importlib.util.module_from_spec(spec)
+    sys.modules[name] = rs
+    spec.loader.exec_module(rs)
+
+    def unreadable(repo, base):
+        raise integration_target.UnreadableUpstream("not utf-8")
+
+    stub = types.SimpleNamespace(resolve_base=unreadable)
+    monkeypatch.setattr(rs, "_load_changed_tests", lambda: stub)
+    monkeypatch.setattr(rs, "_git", lambda repo, *a: str(tmp_path))
+    rc = rs.main(["--repo", str(tmp_path), "--base", "auto"])
+    assert rc == rs.CANNOT_TELL
+    assert "cannot tell" in capsys.readouterr().out
