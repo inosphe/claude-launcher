@@ -39,7 +39,11 @@ claunch-workspec-ready-dispatcher-uegb4.2 다.
 | `reconcile` | 라벨 | 재조정 요청이 열려 있다. 해결될 때까지 병합·닫기 보류 |
 | `hold` | 라벨 | 그 범위에 대한 사용자 질문이 열려 있다. 코멘트 `HOLD: <묻는 것> (by <세션>)`, 해제는 `HOLD RELEASED: <답 요지>`. 해제될 때까지 병합·닫기·배정 보류 |
 | `ADOPT APPROVED: <SHA...> (by <사람>)` | 코멘트 | 배정 전에 만든 커밋을 결과에 넣는 것을 사용자가 승인했다 |
-| `MERGE CANDIDATE FAILED: @ <HEAD> + <워커> ...` | 코멘트 | 병합 후보의 병합 또는 시험이 실패했다. 실패 수에 든다 |
+| `MERGE CANDIDATE FAILED: @ <HEAD> + <워커> ...` | 코멘트 | 병합 후보의 병합 또는 시험이 실패했다. 실패 수에 든다. 같은 `<HEAD> + <워커>` 쌍은 몇 번 남아도 한 번만 센다(claunch-7rmck) |
+| `CANDIDATE BASE FAILED: @ <HEAD> = <후보> ...` | 코멘트 | 후보 시험이 통합 HEAD 단독에서도 실패했다(환경·통합 브랜치 원인). 실패 수에 들지 않는다 |
+| `CANDIDATE SETUP FAILED: @ <HEAD>: ...` | 코멘트 | 후보 checkout 의 worktree 생성 훅이 실패했다. 실패 수에 들지 않는다 |
+| `INTEGRATION BASE FAILED @ <HEAD>: ...` | 에픽 코멘트 | 그 HEAD 에서 시험이 통합 브랜치 단독으로 실패했다. HEAD 마다 한 번. 같은 HEAD 의 다음 integrate 는 대조를 다시 돌리지 않는다 |
+| `FAILURE RETRACTED by <누구>: <근거>` | 코멘트 | 센 실패 한 건을 철회했다. 실패 수에서 하나 뺀다(0 아래로 가지 않는다) |
 | `SCOPE FAILED: ...` | 코멘트 | 워커가 실패를 보고했다. 실패 수에 든다 |
 | `GDS6 UNREACHABLE: ...` | 코멘트 | 계획 도구에 연결할 수 없었다. 실패 수에 들지 않는다 |
 | `DEFERRED: ...` | 코멘트 + 상태 deferred | 실패 수가 한도에 닿았다 |
@@ -71,7 +75,7 @@ argparse 오류는 2.
 | `assign <범위> --to <워커> [--host <호스트>]` | ready 인 범위 하나에 assignee 와 배정 코멘트. 동시 수를 넘으면 거절. `--host` 면 `--to` 는 그 호스트의 sub-lead 이고 코멘트가 `MILESTONE ASSIGNED: <sub-lead> @ <호스트>` 다(10절) |
 | `integrate <범위> --worktree <dir> --worker-sha <sha> [--worker-ref <브랜치> [--remote <r>]] --base-sha <sha> [--partial] [--unverified <확인 못 한 것>] [--limit N]` | 병합 후보 시험과 병합(3절). 시험 명령은 에픽의 planner `candidate_test`(있으면 우선), 없으면 후보의 `.claunch/pool.yaml` `test` 에서 읽는다. `--partial` 은 기능 미완, `--unverified` 는 검증 환경 제한(9절). `--worker-ref` 면 그 브랜치를 fetch 해 끝이 `--worker-sha`(전체 SHA)와 같을 때만 진행한다(10절) |
 | `publish --workdir <dir> --branch <브랜치> [--sha <sha>] [--remote <r>] [--integration]` | 커밋 하나를 원격 브랜치에 올리고 `git ls-remote` 로 확인한다(10절). master·`main`·base_branch 는 거절, 통합 브랜치는 `--integration` 일 때만(fast-forward) |
-| `fail <범위> --kind worker\|candidate\|unreachable --detail ...` | 실패 하나 기록, 한도면 미룸 |
+| `fail <범위> --kind worker\|candidate\|unreachable --detail ...` / `fail <범위> --retract --why <근거> [--by <누구>]` | 실패 하나 기록, 한도면 미룸. `--retract` 는 잘못 센 실패 한 건 철회(3절 5b) |
 | `decision <범위> --url <주소> [--reason ...]` / `--clear` | 결정 대기 표시와 해제. 해제가 라벨을 바꾸면 데몬을 거쳐 스케줄러를 깨운다(깨운 세션이 없으면 `warning:` 한 줄) |
 | `hold <범위> --reason <묻는 것>` / `--release [--reason <답 요지>]` | 사용자 질문 동안의 보류와 해제(6절). 해제가 라벨을 바꾸면 데몬을 거쳐 스케줄러를 깨운다(스케줄러 자신이 부르면 건너뛴다, 깨운 세션이 없으면 `warning:` 한 줄) |
 | `adopt <범위> --commits <SHA...> --by <사람>` | 배정 전 커밋 채택의 사용자 승인 기록(6절) |
@@ -200,8 +204,14 @@ addendum 3).
    마지막 `MILESTONE ASSIGNED` 코멘트 시각보다 60초(`ASSIGN_SLACK`) 넘게 앞선 것이 있고
    `ADOPT APPROVED` 가 그 커밋을 덮지 않으면, 아무것도 쓰지 않고 `held` 로 끝난다(`older` 에
    그 SHA 들). 배정 코멘트에 시각이 없으면 이 검사는 서지 않는다.
-3. 통합 HEAD 에서 임시 detached 워크트리(`$CLAUNCH_SCRATCH` 아래)를 만들고 워커 결과를
-   `--no-ff` 로 병합한다. 이 병합 커밋이 병합 후보다.
+3. 통합 HEAD 에서 임시 detached 워크트리(`$CLAUNCH_SCRATCH` 아래)를 만들고
+   워커 결과를 `--no-ff` 로 병합한다. 이 병합 커밋이 병합 후보다. 임시 워크트리는 `claunch worktree`
+   와 같은 경로로 만든다 — 저장소에 생성 훅(`.claunch/worktree.yaml` 의 `create:`)이 있으면 그 훅이
+   만들어 git 이 추적하지 않는 빌드 소스(예: gitignore 된 플러그인)도 들어온다(claunch-7rmck). 훅
+   계약에는 detach 가 없으므로 HEAD 의 전체 SHA 를 기존 브랜치로 넘긴다(`CLAUNCH_WT_BRANCH=<SHA>`,
+   `CLAUNCH_WT_NEW_BRANCH=0` — `git worktree add <경로> <SHA>` 가 detached 로 선다). 훅이
+   실패하면 `failed`(stage `setup`)이고 범위에 `CANDIDATE SETUP FAILED` 를 남기되 실패 수에 넣지
+   않는다. 스케줄러의 통합 워크트리(`worktree`, 엔진 빌드가 도는 곳)도 같은 훅으로 만든다.
 4. 후보에서 시험 명령을 실행한다. 명령은 먼저 에픽 planner 블록의 `candidate_test` 키(있으면
    그 값이 우선하는 한 번만 다른 명령)이고, 비어 있으면 후보 체크아웃의 `.claunch/pool.yaml`
    `test` 블록(`docs/test-worker-pool.md` 11.3a, 단계마다 `windows`·`linux`·`macos`·`default`)에서
@@ -210,6 +220,17 @@ addendum 3).
    모든 단계가 건너뛰어져도 거절한다 — 아무것도 돌리지 않은 후보는 병합되지 않는다.
 5. 병합 충돌이나 시험 실패: 범위에 `MERGE CANDIDATE FAILED` 코멘트를 남기고 `failed`.
    통합 브랜치 ref 와 범위 상태(open, assignee)는 그대로다. 실패 수가 한도에 닿으면 미룬다.
+   같은 후보(`<HEAD> + <워커>`)의 재실행 실패는 코멘트만 남고 세지 않으며(`repeat: true`) 미루지도
+   않는다.
+5a. 시험 실패면 먼저 같은 시험을 같은 방식·같은 timeout 으로 통합 HEAD 단독(범위 없음)에서 한 번
+   더 돌린다(base 대조, claunch-7rmck). 출력의 `base` 가 `{result, command, exit, seconds}` 다.
+   base 도 실패하면 stage `test-base` 로 답하고 범위에는 `CANDIDATE BASE FAILED`(세지 않음),
+   에픽에는 HEAD 마다 한 번 `INTEGRATION BASE FAILED @ <HEAD>` 를 남긴다. 그 코멘트가 있는 HEAD
+   에서는 대조를 다시 돌리지 않는다(`base.cached: true`) — HEAD 가 바뀌면 다시 잰다. base 가 통과하면
+   지금처럼 범위 실패이고 코멘트에 `(base 대조: pass)` 가 붙는다. base 를 돌릴 수 없으면(HEAD 에
+   이 플랫폼 시험이 없다 등) `unknown` 으로 적고 범위 실패로 센다.
+5b. 잘못 센 실패는 `claunch milestone fail <범위> --retract --why <근거> --by <누구>` 로 한 건
+   철회한다(`FAILURE RETRACTED`). 셀 것이 없으면 거절하고, 미뤄진 범위는 그대로 둔다(`br undefer`).
 6. 통과: 시험 중 통합 HEAD 가 움직였으면 `stale`(아무것도 쓰지 않음, 다시 부른다). 아니면
    통합 브랜치를 후보로 fast-forward 하고, 범위를 닫고(`merged into <브랜치> at <후보>`),
    SHA 3개 코멘트를 남긴다.
