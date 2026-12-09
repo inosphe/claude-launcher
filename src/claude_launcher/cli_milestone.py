@@ -255,7 +255,8 @@ def _cmd_outside(args) -> int:
                             excluded=args.excluded, by=args.by)
     _emit(args, {"ok": out["result"] == "recorded", **out},
           f"{args.scope}: {out['result']}"
-          + (f" ({out['why']})" if out.get("why") else ""))
+          + (f" ({out['why']})" if out.get("why") else "")
+          + "".join(f"\nwarning: {w}" for w in out.get("warnings", [])))
     return 0 if out["result"] == "recorded" else 1
 
 
