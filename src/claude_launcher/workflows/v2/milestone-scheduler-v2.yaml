@@ -394,10 +394,15 @@ nodes:
            명령이 dry_run 으로 재량 여부를 먼저 판정한다:
            - exit 0: 썼다. 범위에 SCHEDULER ACTION 코멘트가 남았고, 같은 마일스톤 안의 선행
              범위는 보드 dep 로도 걸렸다. 마일스톤을 떠났으면(milestone_changed — 재량 이동이다,
-             사용자 결정 1-a) 범위가 닫히고 「한 판 확인」이 더는 그 범위를 기다리지 않는다 — 옮긴
-             뒤 사용자 스레드에 알린다: 범위 id, 옮긴 곳(출력의 board 줄 `left <마일스톤>`), 고른
-             선행 범위와 이유, action_id, 「되돌릴 수 있음: claunch milestone unlock revert
-             <action_id> --reason …」.
+             사용자 결정 1-a) 범위는 배정이 풀리고 `moved` 로 닫히며(완료로 세지 않는다 —
+             state 의 moved), 「한 판 확인」이 더는 그 범위를 기다리지 않는다(claunch-zgrbz).
+             출력의 board 칸(--json): to.key 가 새 마일스톤의 이슈 키, worker 가 풀린 워커,
+             notified 가 그 워커에게 메시가 갔는지다 — "not sent" 면 그 워커에게 직접 알린다.
+             dependents 는 이 범위를 기다리던 범위이고 명령이 hold 했다: 그 범위들(order_broken
+             이 참인 것)을 옮길지 하나의 hold 카드로 사용자에게 묻는다(자동으로 옮기지 않는다).
+             옮긴 뒤 사용자 스레드에 알린다: 범위 id, 옮긴 곳(board.to 또는 출력의 `left
+             <마일스톤>`), 고른 선행 범위와 이유, action_id, 「되돌릴 수 있음: claunch milestone
+             unlock revert <action_id> --reason …」(되돌리면 범위가 ready 로 다시 열린다).
            - exit 3: 재량 밖이다(defer, prereq 후보 앞 10개 밖이거나 3개 초과,
              hold·결정 대기, 상한). 아무것도 쓰지 않았다. hold 를 걸고 hold 카드로 묻는다 — 근거에 출력의
              dry_run(before·after)을 적고, 승인 선택지는 「스케줄러가 같은 명령을
@@ -412,6 +417,13 @@ nodes:
              revert 가 그 코멘트를 읽기 때문이다. 끝나면 사용자에게 thread 로 알린다.
            잘못 옮겼으면 `unlock revert <action_id> --reason …` 로 되돌린다(defer·move-after 만,
            보드 dep·닫힘도 함께 되돌린다). 사용자가 승인한 action 의 되돌림은 사용자에게 묻는다.
+         · gds6 배치가 unlock 밖에서 바뀌었다(milestone-recalc apply 결과, 사람이 gds6 화면에서
+           배치를 바꿨다는 알림, 새 마일스톤 명세를 import 했다 — claunch-zgrbz): `claunch milestone
+           reconcile --spec ${data.inputs.spec} --dry-run --json` 으로 바뀔 것을 보고, 그대로
+           `--dry-run` 없이 부른다. moved 의 각 줄은 unlock 의 board 칸과 같다(배정이 풀린 워커,
+           hold 한 dependents — 위와 같이 다룬다). exit 1 이면 errors 의 pending 을 순서대로
+           `claunch beads <그 줄>` 로 부르거나, 워커가 in_progress 로 쥔 범위면 그 워커와 먼저
+           맞춘다. 범위를 옮기는 판단은 하지 않는다 — gds6 배치가 정본이다.
          · 사용자의 추가 요청(「이것도 마일스톤에 넣어 달라」는 지시, claunch-pirmt):
            `claunch milestone request open --spec ${data.inputs.spec} --text "<요청 그대로>"
            --thread <요청이 온 thread> --by <요청한 사람> --json` 으로 에픽에 연다. opened 가

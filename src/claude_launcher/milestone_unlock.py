@@ -31,6 +31,13 @@ Discretion (no question to the user) needs all of:
 The order is gds6's: close the abandoned run first, then move or defer (a
 move or defer with a run open answers ``409 open_runs``).
 
+A move that changes the milestone closes the scope on the board as
+``moved`` -- unassigned first, since ``bd close`` refuses an actor that is
+not the assignee (claunch-zgrbz, the exit 1 of shelter-zero-2-2ne) -- and
+records the new milestone's key; :func:`reconcile` does the same for the
+moves gds6 makes without an unlock (``milestone-recalc apply``, a person's
+placement).
+
 Nothing here answers a person's question: gds6 refuses ``close-abandoned``
 on a run waiting on one (``409 waiting_human``), and so does :func:`judge`
 on a scope with the decision-wait label.
@@ -40,6 +47,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Dict, List, Optional
+from urllib.parse import quote
 
 from . import milestone, planner_http, planner_scheduler
 from .milestone import MilestoneError
@@ -51,6 +59,11 @@ REVERTED = "SCHEDULER ACTION REVERTED"
 #: The epic's comment when a scope leaves (or comes back to) the milestone.
 SCOPE_LEFT = "SCOPE LEFT MILESTONE"
 SCOPE_BACK = "SCOPE BACK IN MILESTONE"
+#: The scope's own comment when it moved to another milestone or out
+#: (claunch-zgrbz): the new key and the worker it was taken from.
+MOVED = "SCOPE MOVED"
+#: The board actions of gds6-0qw1.25's ``board`` block.
+SUPERSEDE, RETIRE, RESTORE, NONE = "supersede", "retire", "restore", "none"
 #: ``approved by`` of an action the scheduler took on its own.
 DISCRETION = "discretion"
 
@@ -114,15 +127,18 @@ def _ids(row: dict) -> List[str]:
     return [x for x in out if x]
 
 
-def target(board, name: str, scope: str) -> dict:
+def target(board, name: str, scope: str, *, moved: bool = False) -> dict:
     """``{row, frame, epic, check, frames}``: the scope, its planner frame,
-    the epic, the human check's id and every framed scope's ``{frame: id}``."""
-    row = milestone._scope(board, name, scope)
+    the epic, the human check's id and every framed scope's ``{frame: id}``
+    (moved-away scopes included, so a revert finds its frame). ``moved``
+    also answers a scope that moved away."""
+    row = milestone._scope(board, name, scope, moved=moved)
     epic = milestone.find_epic(board, name)
     kids = milestone.children(board, name, epic["id"])
     checks = [r for r in kids if milestone.is_check(r)]
     frames = {milestone._frame_of(r, name): r["id"] for r in kids
-              if milestone.is_scope(r) and milestone._frame_of(r, name)}
+              if (milestone.is_scope(r) or milestone.is_moved(r))
+              and milestone._frame_of(r, name)}
     return {"row": row, "frame": milestone._frame_of(row, name), "epic": epic["id"],
             "check": checks[0]["id"] if checks else "", "frames": frames}
 
@@ -318,7 +334,7 @@ def _frames(tgt: dict, after: List[str]) -> List[str]:
 def act(board, name: str, op: str, scope: str, *, reason: str, conn: dict,
         after: Optional[List[str]] = None, milestone_arg: str = "", run: str = "",
         approved_by: str = "", request_id: str = "", dry_only: bool = False,
-        caller: str = "", client=planner_scheduler, opener=None) -> dict:
+        caller: str = "", client=planner_scheduler, opener=None, notify=None) -> dict:
     """One defer / move-after / abandon on ``scope``: dry run, :func:`judge`
     (skipped when ``approved_by`` names who approved), the real call, the
     board's audit comment and its board effects. Raises :class:`NeedsUser`
@@ -378,74 +394,313 @@ def act(board, name: str, op: str, scope: str, *, reason: str, conn: dict,
     real = send(request_id=rid, **kw)
     changed = op != "abandon" and milestone_changed(real)
     effects: List[str] = []
+    steps: list = []
+    info: dict = {}
+    plan: dict = {"action": NONE}
     if changed:
-        effects.append(f"left {_dest(real)}")
+        plan = plan_move(real, tgt["frame"],
+                         spec_of=lambda m: milestone_specs(conn, opener=opener).get(m, ""))
+        effects, steps, info = _leave(board, name, tgt, scope, plan,
+                                      str(real.get("action_id") or ""))
     elif op == "move-after":
         have = set(_ids(row))
         for f in after_frames:
             other = tgt["frames"].get(f)
             if other and other != scope and other not in have:
                 effects.append(f"dep+{other}")
+                steps.append((f"dep add {scope} {other} -t blocks",
+                              lambda other=other: board.dep_add(scope, other)))
     audit = audit_text(real, reason=reason, caller=caller, approved_by=approved_by,
                        effects=effects)
-    steps = [(f"comments add {scope} <audit>", lambda: board.comment(scope, audit))]
-    for e in effects:
-        if e.startswith("dep+"):
-            steps.append((f"dep add {scope} {e[4:]} -t blocks",
-                          lambda other=e[4:]: board.dep_add(scope, other)))
-    if changed:
-        steps += _leave_steps(board, tgt, scope, real)
-    _apply(steps, real, audit)
+    steps.insert(0, (f"comments add {scope} <audit>", lambda: board.comment(scope, audit)))
+    out_board = _board_out(plan, effects, info)
+    _apply(steps, real, audit, out_board)
+    if info.get("worker"):
+        out_board["notified"] = _notify(notify, info["worker"], scope, plan,
+                                        str(real.get("action_id") or ""))
     return {"scope": scope, "op": op, "answer": real, "milestone_changed": changed,
-            "board": effects, "written": True}
+            "board": out_board, "written": True}
 
 
 class BoardIncomplete(MilestoneError):
     """gds6 wrote the action and the board did not take every write after it:
     the audit comment (which the limits and revert read) or an effect may be
     missing. ``pending`` are the ``claunch beads`` calls not made, in order;
-    ``audit`` is the exact comment text to post again for ``action_id``."""
+    ``done`` the ones made; ``audit`` is the exact comment text to post again
+    for ``action_id``; ``board`` the board block the call meant to write."""
 
     def __init__(self, error: str, *, action_id: str, answer: dict, audit: str,
-                 pending: List[str]):
+                 pending: List[str], done: Optional[List[str]] = None,
+                 board: Optional[dict] = None):
         super().__init__(f"gds6 written ({action_id}), board not: {error}")
         self.action_id = action_id
         self.answer = answer
         self.audit = audit
         self.pending = pending
+        self.done = list(done or [])
+        self.board = board or {}
 
 
-def _apply(steps: list, answer: dict, audit: str) -> None:
+def _apply(steps: list, answer: dict, audit: str, board: Optional[dict] = None) -> None:
     for i, (label, run) in enumerate(steps):
         try:
             run()
         except MilestoneError as exc:
             raise BoardIncomplete(str(exc), action_id=str(answer.get("action_id") or ""),
                                   answer=answer, audit=audit,
-                                  pending=[lbl for lbl, _ in steps[i:]]) from None
+                                  pending=[lbl for lbl, _ in steps[i:]],
+                                  done=[lbl for lbl, _ in steps[:i]],
+                                  board=board) from None
 
 
-def _leave_steps(board, tgt: dict, scope: str, answer: dict) -> list:
-    """The scope left the milestone: closed on the board, no longer waited on
-    by the human check, and the epic says so."""
-    aid = answer.get("action_id")
-    why = f"{SCOPE_LEFT} → {_dest(answer)} ({aid})"
-    steps = [(f"close {scope} --reason \"{why}\"", lambda: board.close(scope, why))]
+# --------------------------------------------------------------------------- #
+# a scope that moved to another milestone (claunch-zgrbz)
+# --------------------------------------------------------------------------- #
+
+def board_block(answer: dict) -> Optional[dict]:
+    """gds6-0qw1.25's ``board`` block of a move-after / defer / revert answer
+    (``{from, to|null, action, after, dependents}``), or None when the answer
+    has none (a gds6 from before it)."""
+    b = answer.get("board") if isinstance(answer, dict) else None
+    return b if isinstance(b, dict) and b.get("action") else None
+
+
+def key_of(spec: str, frame: str) -> str:
+    """The board key gds6's milestone spec gives a frame: ``spec:<spec>:<frame>``."""
+    return f"spec:{spec}:{frame}" if spec and frame else ""
+
+
+def milestone_specs(conn: dict, *, opener=None) -> Dict[str, str]:
+    """``{milestone: spec name}`` from gds6's ``GET /api/milestones``; ``{}``
+    when it cannot be read (the move is then recorded without the new key,
+    and ``reconcile`` on the new milestone links it later)."""
+    try:
+        data = read_milestones(conn, opener=opener)
+    except (planner_http.Unreachable, planner_http.Refused, ValueError, MilestoneError):
+        return {}
+    return {str(m.get("milestone")): str(m.get("spec_name") or "")
+            for m in data.get("milestones") or [] if isinstance(m, dict)}
+
+
+def read_milestones(conn: dict, *, opener=None) -> dict:
+    """gds6's ``GET /api/milestones``: every milestone with its spec name and
+    scopes (``frame_id``, ``position``, ``after``). Refused when the answer
+    has no milestone list."""
+    kw = {"opener": opener} if opener is not None else {}
+    data = planner_http.get(conn["server"], conn["workspace"], MILESTONES_PATH,
+                            timeout=MILESTONES_TIMEOUT, **kw)
+    if not isinstance(data, dict) or not isinstance(data.get("milestones"), list):
+        raise MilestoneError("gds6 GET /api/milestones: no milestone list in the answer")
+    return data
+
+
+#: gds6's milestone placement read (every milestone in one answer).
+MILESTONES_PATH = "/api/milestones"
+#: It lists every frame of the workspace (shelter-zero: 577); the panel's 3 s
+#: is too short for it.
+MILESTONES_TIMEOUT = 30.0
+
+
+def plan_move(answer: dict, frame: str, *, spec_of=None) -> dict:
+    """What the board does for a move-after or defer answer:
+    ``{action, dest, spec, key, dependents}``.
+
+    The ``board`` block wins when gds6 sent one (``action`` supersede |
+    retire | restore | none, ``to.key``; ``dependents`` its list). Without
+    it the answer's before/after milestone decides: unchanged is ``none``,
+    OUT is ``retire``, another milestone ``supersede`` with the key built
+    from ``spec_of(milestone)`` (empty when unknown). ``dependents`` is None
+    when gds6 sent none -- the board's own reverse blocks edges stand in."""
+    block = board_block(answer)
+    if block:
+        to = block.get("to") if isinstance(block.get("to"), dict) else None
+        deps = block.get("dependents") if isinstance(block.get("dependents"), list) else None
+        if to is None:
+            return {"action": str(block["action"]), "dest": "OUT", "spec": "", "key": "",
+                    "dependents": deps}
+        spec = str(to.get("spec") or "")
+        return {"action": str(block["action"]),
+                "dest": str(to.get("milestone") or spec or "OUT"), "spec": spec,
+                "key": str(to.get("key") or key_of(spec, frame)), "dependents": deps}
+    if not milestone_changed(answer):
+        return {"action": NONE, "dest": "", "spec": "", "key": "", "dependents": None}
+    dest = _dest(answer)
+    if dest == "OUT":
+        return {"action": RETIRE, "dest": "OUT", "spec": "", "key": "", "dependents": None}
+    spec = str(spec_of(dest) or "") if spec_of else ""
+    return {"action": SUPERSEDE, "dest": dest, "spec": spec, "key": key_of(spec, frame),
+            "dependents": None}
+
+
+def _issue_by_key(board, spec: str, key: str) -> str:
+    """The board issue imported under ``key`` (``spec:<spec>:<frame>``), or ""."""
+    if not spec or not key:
+        return ""
+    for r in board.list_label(f"spec:{spec}"):
+        if str(r.get("external_ref") or "") == key and r.get("id"):
+            return str(r["id"])
+    return ""
+
+
+def _dependents(board, name: str, tgt: dict, scope: str, plan: dict) -> List[dict]:
+    """The scopes of this milestone that wait on ``scope``: gds6's
+    ``board.dependents`` when it sent them, else the board's reverse blocks
+    edges. ``[{scope, frame, milestone, key, order_broken}]``; only open
+    scopes of this milestone are named (the others are not this board's)."""
+    by_frame = tgt["frames"]
+    rows: List[dict] = []
+    if plan.get("dependents") is not None:
+        for d in plan["dependents"]:
+            if not isinstance(d, dict):
+                continue
+            frame = str(d.get("frame") or "")
+            rows.append({"scope": by_frame.get(frame, ""), "frame": frame,
+                         "milestone": str(d.get("milestone") or ""),
+                         "key": str(d.get("key") or ""),
+                         "order_broken": d.get("order_broken")})
+    else:
+        frames = {i: f for f, i in by_frame.items()}
+        for d in board.show(scope).get("dependents") or []:
+            if not isinstance(d, dict) or d.get("dependency_type", "blocks") != "blocks":
+                continue
+            sid = str(d.get("id") or "")
+            if sid and sid in frames:
+                rows.append({"scope": sid, "frame": frames[sid], "milestone": "",
+                             "key": "", "order_broken": None})
+    return rows
+
+
+def _leave(board, name: str, tgt: dict, scope: str, plan: dict, aid: str) -> tuple:
+    """``(effects, steps, info)`` for a scope gds6 moved to another milestone
+    or out (claunch-zgrbz): unassigned (``bd close`` refuses an actor that
+    is not the assignee -- the exit 1 of shelter-zero-2-2ne), labelled
+    :data:`milestone.LABEL_MOVED` (and no longer held), a ``SCOPE MOVED``
+    comment with the new key, closed with that reason, freed from the human
+    check, linked ``supersedes`` from the new milestone's issue when the
+    board has it, and the epic told. The open scopes of this milestone that
+    waited on it are held (closing it would read as their prerequisite
+    done): the scheduler asks what to do with them; nothing moves them."""
+    row = tgt["row"]
+    worker = str(row.get("assignee") or "")
+    labels = milestone._labels(row)
+    target_txt = plan.get("key") or plan.get("dest") or "OUT"
+    effects = [f"left {plan.get('dest') or 'OUT'}"]
+    if plan.get("key"):
+        effects.append(f"moved {plan['key']}")
+    steps: list = []
+    if worker:
+        effects.append(f"unassigned {worker}")
+        steps.append((f"update {scope} --assignee ''",
+                      lambda: board.update(scope, "--assignee", "")))
+    flags = ["--add-label", milestone.LABEL_MOVED]
+    if milestone.LABEL_HOLD in labels:
+        effects.append("unheld")
+        flags += ["--remove-label", milestone.LABEL_HOLD]
+    steps.append((f"update {scope} {' '.join(flags)}", lambda: board.update(scope, *flags)))
+    note = "\n".join([f"{MOVED} → {target_txt} ({aid or '-'})",
+                      f"- milestone: {plan.get('dest') or 'OUT'}",
+                      f"- key: {plan.get('key') or '-'}",
+                      f"- worker: {worker or '-'}"])
+    steps.append((f"comments add {scope} \"{note.splitlines()[0]}\"",
+                  lambda: board.comment(scope, note)))
+    why = f"moved → {target_txt} ({aid or '-'})"
+    steps.append((f"close {scope} --reason \"{why}\"", lambda: board.close(scope, why)))
     if tgt["check"]:
         def free() -> None:
             deps = _ids(board.show(tgt["check"]))
             if not deps or scope in deps:
                 board.dep_remove(tgt["check"], scope)
         steps.append((f"dep remove {tgt['check']} {scope}", free))
-    note = f"{SCOPE_LEFT} {scope} → {_dest(answer)} ({aid})"
-    steps.append((f"comments add {tgt['epic']} \"{note}\"",
-                  lambda: board.comment(tgt["epic"], note)))
-    return steps
+    new = _issue_by_key(board, plan.get("spec", ""), plan.get("key", ""))
+    if new:
+        effects.append(f"superseded-by {new}")
+        steps.append((f"dep add {new} {scope} -t supersedes",
+                      lambda: board.dep_add(new, scope, "supersedes")))
+    epic_note = f"{SCOPE_LEFT} {scope} → {plan.get('dest') or 'OUT'} ({aid or '-'})"
+    steps.append((f"comments add {tgt['epic']} \"{epic_note}\"",
+                  lambda: board.comment(tgt["epic"], epic_note)))
+    deps = _dependents(board, name, tgt, scope, plan)
+    open_ids = {r["id"]: r for r in milestone.children(board, name, tgt["epic"])
+                if milestone.is_scope(r) and r.get("status") != "closed"}
+    for d in deps:
+        sid = d["scope"]
+        d["held"] = False
+        if not sid or sid not in open_ids or sid == scope:
+            continue
+        d["held"] = True
+        if milestone.LABEL_HOLD in milestone._labels(open_ids[sid]):
+            continue
+        effects.append(f"held {sid}")
+        reason = (f"선행 {scope} 가 {plan.get('dest') or 'OUT'} 로 옮겨졌다({aid or '-'}) — "
+                  "이 범위를 옮길지 스케줄러가 묻는다")
+        steps.append((f"update {sid} --add-label {milestone.LABEL_HOLD}",
+                      lambda sid=sid, reason=reason: milestone.hold(board, name, sid, reason,
+                                                                    by="claunch unlock")))
+    return effects, steps, {"worker": worker, "superseded_by": new, "dependents": deps}
+
+
+def _board_out(plan: dict, effects: List[str], info: dict) -> dict:
+    """The answer's ``board`` field: what the board did, who held the scope,
+    the scopes that waited on it."""
+    return {"action": plan.get("action") or NONE, "effects": list(effects),
+            "to": ({"milestone": plan.get("dest") or "", "spec": plan.get("spec") or "",
+                    "key": plan.get("key") or "", "issue": info.get("superseded_by") or ""}
+                   if plan.get("action") not in (None, NONE) else None),
+            "worker": info.get("worker") or "",
+            "dependents": info.get("dependents") or [],
+            "notified": ""}
+
+
+def _notify(notify, worker: str, scope: str, plan: dict, aid: str) -> str:
+    """Tell the worker that held ``scope`` it is no longer theirs. ``notify``
+    is ``(worker, text) -> str`` (what happened); none: not sent."""
+    if notify is None:
+        return "not sent: no notifier"
+    text = (f"claunch milestone: 범위 {scope} 가 {plan.get('key') or plan.get('dest') or 'OUT'} "
+            f"로 옮겨져({aid or 'reconcile'}) 배정이 풀렸다. 그 범위 작업을 멈춘다.")
+    try:
+        return str(notify(worker, text) or "")
+    except Exception as exc:  # noqa: BLE001 - a notice never fails the write
+        return f"not sent: {exc}"
+
+
+def mesh_notifier(session: str):
+    """``(worker, text) -> str`` that sends ``text`` as a mesh fyi from
+    ``session`` to ``worker`` in a mesh both are members of; the answer says
+    where it went or why it did not. Best-effort: the board is already
+    written."""
+    def send(worker: str, text: str) -> str:
+        from . import daemon_client
+        if not session:
+            return "not sent: not in a managed session"
+        client, why = daemon_client.connect_with_diagnosis()
+        if client is None:
+            return f"not sent: {daemon_client.unreachable_reason(why)}"
+        try:
+            doc = client.get(f"/api/mesh?view=picker&session={quote(session, safe='')}",
+                             timeout=10)
+        except daemon_client.DaemonClientError as exc:
+            return f"not sent: {exc}"
+        for m in (doc or {}).get("meshes") or []:
+            them = next((x for x in m.get("members") or []
+                         if x.get("session") == worker or x.get("handle") == worker), None)
+            if them is None:
+                continue
+            try:
+                client.post(f"/api/mesh/{m['name']}/messages",
+                            {"from": session, "to": [them["handle"]], "body": text,
+                             "type": "fyi"}, timeout=10)
+            except daemon_client.DaemonClientError as exc:
+                return f"not sent: {exc}"
+            return f"sent to {them['handle']} in mesh {m['name']}"
+        return f"not sent: no mesh with {worker}"
+    return send
 
 
 def _find(board, name: str, action_id: str) -> tuple:
     epic = milestone.find_epic(board, name)
-    scopes = [r for r in milestone.children(board, name, epic["id"]) if milestone.is_scope(r)]
+    scopes = [r for r in milestone.children(board, name, epic["id"])
+              if milestone.is_scope(r) or milestone.is_moved(r)]
     milestone._prefetch(board, [r["id"] for r in scopes])
     for r in scopes:
         for rec in records(milestone._comments(board, r["id"])):
@@ -454,12 +709,41 @@ def _find(board, name: str, action_id: str) -> tuple:
     raise MilestoneError(f"{action_id}: no {ACTION} with that id on this milestone's scopes")
 
 
+def _back(board, name: str, tgt: dict, scope: str, effects: List[str], why: str) -> list:
+    """Steps that bring back a scope that moved away: open again with no
+    assignee to restore (it is ready), :data:`milestone.LABEL_MOVED` off, the
+    human check waiting on it again, the ``supersedes`` link and the holds
+    the move put on its dependents undone, and the epic told."""
+    steps: list = [(f"update {scope} --status open --remove-label {milestone.LABEL_MOVED}",
+                    lambda: board.update(scope, "--status", "open",
+                                         "--remove-label", milestone.LABEL_MOVED))]
+    if tgt["check"]:
+        steps.append((f"dep add {tgt['check']} {scope}",
+                      lambda: board.dep_add(tgt["check"], scope)))
+    for e in effects:
+        if e.startswith("superseded-by "):
+            new = e.split(" ", 1)[1]
+            steps.append((f"dep remove {new} {scope}",
+                          lambda new=new: board.dep_remove(new, scope)))
+        elif e.startswith("held "):
+            sid = e.split(" ", 1)[1]
+            steps.append((f"hold {sid} --release",
+                          lambda sid=sid: milestone.hold(
+                              board, name, sid, f"선행 {scope} 가 돌아왔다({why})",
+                              release=True, by="claunch unlock")))
+    note = f"{SCOPE_BACK} {scope} ({why})"
+    steps.append((f"comments add {tgt['epic']} \"{note}\"",
+                  lambda: board.comment(tgt["epic"], note)))
+    return steps
+
+
 def revert(board, name: str, action_id: str, *, reason: str, conn: dict,
            approved_by: str = "", caller: str = "", client=planner_scheduler,
            opener=None) -> dict:
     """Revert a recorded defer or move-after and undo its board effects. The
     scheduler may revert its own discretionary action; one a person approved
-    needs ``approved_by``."""
+    needs ``approved_by``. A scope that left the milestone opens again ready
+    (no assignee restored) and its ``moved`` label comes off."""
     board = milestone._snapshot(board)
     reason = planner_scheduler.check_reason(reason)
     caller = caller or planner_scheduler.caller_name()
@@ -476,17 +760,159 @@ def revert(board, name: str, action_id: str, *, reason: str, conn: dict,
     if opener is not None:
         kw["opener"] = opener
     out = client.revert(conn, action_id, **kw)
-    tgt = target(board, name, scope) if any(e.startswith("left") for e in rec["board"]) \
-        else None
-    board.comment(scope, f"{REVERTED} {action_id} by {out.get('action_id') or '-'} — {reason}"
-                         f"\n- caller: {caller}\n- approved by: {approved_by or DISCRETION}")
+    left = any(e.startswith("left") for e in rec["board"])
+    tgt = target(board, name, scope, moved=True) if left else None
+    text = (f"{REVERTED} {action_id} by {out.get('action_id') or '-'} — {reason}"
+            f"\n- caller: {caller}\n- approved by: {approved_by or DISCRETION}")
+    steps: list = [(f"comments add {scope} <revert>", lambda: board.comment(scope, text))]
     for e in rec["board"]:
         if e.startswith("dep+"):
-            board.dep_remove(scope, e[4:])
-        elif e.startswith("left"):
-            board.reopen(scope)
-            if tgt and tgt["check"]:
-                board.dep_add(tgt["check"], scope)
-            if tgt:
-                board.comment(tgt["epic"], f"{SCOPE_BACK} {scope} ({action_id} reverted)")
-    return {"scope": scope, "action_id": action_id, "answer": out, "board": rec["board"]}
+            steps.append((f"dep remove {scope} {e[4:]}",
+                          lambda other=e[4:]: board.dep_remove(scope, other)))
+    if tgt:
+        steps += _back(board, name, tgt, scope, rec["board"], f"{action_id} reverted")
+    _apply(steps, out, text, {"action": RESTORE if left else NONE,
+                              "effects": rec["board"]})
+    return {"scope": scope, "action_id": action_id, "answer": out,
+            "board": {"action": RESTORE if left else NONE, "effects": rec["board"],
+                      "restored": bool(tgt)}}
+
+
+# --------------------------------------------------------------------------- #
+# reconcile: the board against gds6's milestone placement (claunch-zgrbz)
+# --------------------------------------------------------------------------- #
+
+#: The action id a reconcile writes where an unlock writes gds6's.
+RECONCILE = "reconcile"
+
+
+def reconcile(board, name: str, *, conn: dict, dry_run: bool = False, notify=None,
+              opener=None) -> dict:
+    """Make milestone ``name``'s board follow gds6's placement.
+
+    gds6 moves scopes between milestones by three roads -- ``unlock
+    move-after``/``defer``, ``milestone-recalc apply`` and a person's ``PUT
+    /api/milestones`` -- and only the first answers the board. This reads
+    ``GET /api/milestones`` once and, for each open scope of the board whose
+    frame gds6 now places elsewhere, does what an unlock that changed the
+    milestone does (:func:`_leave`: unassign, ``moved``, close, hold its
+    waiting scopes, link the new key's issue). A moved-away scope whose
+    frame is back in this milestone opens again (:func:`_back`). A scope of
+    this milestone whose key an issue moved away from names is linked
+    ``supersedes`` to it -- the import of the new milestone makes a new
+    issue under a new key, so this is where the two meet.
+
+    ``dry_run`` writes nothing and answers what it would do. A scope whose
+    writes fail is reported under ``errors`` with the calls not made; the
+    others go on."""
+    board = milestone._snapshot(board)
+    data = read_milestones(conn, opener=opener)
+    own = str(conn.get("milestone") or "")
+    where: Dict[str, tuple] = {}
+    listed = set()
+    for m in data["milestones"]:
+        if not isinstance(m, dict):
+            continue
+        listed.add(str(m.get("milestone") or ""))
+        for sc in m.get("scopes") or []:
+            if isinstance(sc, dict) and sc.get("frame_id"):
+                where[str(sc["frame_id"])] = (str(m.get("milestone") or ""),
+                                              str(m.get("spec_name") or ""))
+    if not own or own not in listed:
+        raise MilestoneError(f"gds6 GET /api/milestones does not list this milestone "
+                             f"({own or 'planner.milestone is empty'}): nothing compared")
+    epic = milestone.find_epic(board, name)
+    kids = milestone.children(board, name, epic["id"])
+    checks = [r for r in kids if milestone.is_check(r)]
+    frames = {milestone._frame_of(r, name): r["id"] for r in kids
+              if (milestone.is_scope(r) or milestone.is_moved(r))
+              and milestone._frame_of(r, name)}
+    base = {"epic": epic["id"], "check": checks[0]["id"] if checks else "",
+            "frames": frames}
+    out: dict = {"spec": name, "milestone": own, "dry_run": dry_run, "moved": [],
+                 "restored": [], "linked": [], "errors": []}
+
+    def run(entry: dict, steps: list) -> None:
+        entry["calls"] = [lbl for lbl, _ in steps]
+        if dry_run:
+            return
+        try:
+            _apply(steps, {"action_id": RECONCILE}, "", None)
+        except BoardIncomplete as exc:
+            out["errors"].append({"scope": entry["scope"], "error": str(exc),
+                                  "done": exc.done, "pending": exc.pending})
+            entry["written"] = False
+            return
+        entry["written"] = True
+
+    for r in kids:
+        frame = milestone._frame_of(r, name)
+        if not frame:
+            continue
+        place = where.get(frame)
+        if milestone.is_scope(r) and r.get("status") != "closed":
+            if place and place[0] == own:
+                continue
+            dest, spec = place if place else ("OUT", "")
+            plan = {"action": SUPERSEDE if place else RETIRE, "dest": dest, "spec": spec,
+                    "key": key_of(spec, frame), "dependents": None}
+            tgt = dict(base, row=r, frame=frame)
+            effects, steps, info = _leave(board, name, tgt, r["id"], plan, RECONCILE)
+            entry = {"scope": r["id"], "frame": frame, **_board_out(plan, effects, info)}
+            run(entry, steps)
+            if entry.get("written") and info.get("worker"):
+                entry["notified"] = _notify(notify, info["worker"], r["id"], plan, RECONCILE)
+            out["moved"].append(entry)
+        elif milestone.is_moved(r) and place and place[0] == own:
+            effects = _moved_effects(board, r)
+            tgt = dict(base, row=r, frame=frame)
+            entry = {"scope": r["id"], "frame": frame, "action": RESTORE}
+            run(entry, _back(board, name, tgt, r["id"], effects, RECONCILE))
+            out["restored"].append(entry)
+    out["linked"] = _link_moved(board, name, kids, dry_run=dry_run, errors=out["errors"])
+    return out
+
+
+def _moved_effects(board, row: dict) -> List[str]:
+    """``superseded-by <id>`` for each issue that supersedes ``row`` on the
+    board, so :func:`_back` takes the link off."""
+    return [f"superseded-by {d['id']}" for d in board.show(row["id"]).get("dependents") or []
+            if isinstance(d, dict) and d.get("dependency_type") == "supersedes" and d.get("id")]
+
+
+def _link_moved(board, name: str, kids: List[dict], *, dry_run: bool,
+                errors: list) -> List[dict]:
+    """Link each moved-away issue whose recorded new key is a scope of this
+    milestone: ``dep add <this scope> <moved issue> -t supersedes``, once."""
+    mine = {str(r.get("external_ref") or ""): r["id"] for r in kids
+            if milestone.is_scope(r) and r.get("external_ref")}
+    if not mine:
+        return []
+    moved = [r for r in board.list_label(milestone.LABEL_MOVED) if r.get("id")]
+    milestone._prefetch(board, [r["id"] for r in moved])
+    out: List[dict] = []
+    for r in moved:
+        keys = [_moved_key(t) for t in milestone._comments(board, r["id"]) if t.startswith(MOVED)]
+        key = next((k for k in reversed(keys) if k), "")
+        new = mine.get(key)
+        if not new:
+            continue
+        if any(d.get("id") == new and d.get("dependency_type") == "supersedes"
+               for d in board.show(r["id"]).get("dependents") or [] if isinstance(d, dict)):
+            continue
+        entry = {"scope": new, "supersedes": r["id"], "key": key}
+        if not dry_run:
+            try:
+                board.dep_add(new, r["id"], "supersedes")
+            except MilestoneError as exc:
+                errors.append({"scope": new, "error": str(exc), "done": [],
+                               "pending": [f"dep add {new} {r['id']} -t supersedes"]})
+                continue
+        out.append(entry)
+    return out
+
+
+def _moved_key(text: str) -> str:
+    """The ``- key:`` of a ``SCOPE MOVED`` comment ("" for ``-``)."""
+    m = re.search(r"^- key: (\S+)\s*$", text, re.M)
+    return m.group(1) if m and m.group(1) != "-" else ""

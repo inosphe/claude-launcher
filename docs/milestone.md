@@ -37,6 +37,7 @@ claunch-workspec-ready-dispatcher-uegb4.2 다.
 | `MILESTONE ASSIGNED: <워커>` | 코멘트 | 배정. assignee 도 그 워커로 바뀐다 |
 | `decision-wait` | 라벨 | 설계가 사람의 결정을 기다린다. 코멘트 `DECISION WAIT: <설계 진행 화면 주소>`, 계획 도구의 질문이 아니면 뒤에 ` — <이유>`(설계 시작 거절, 패킷 기준 불일치) |
 | `reconcile` | 라벨 | 재조정 요청이 열려 있다. 해결될 때까지 병합·닫기 보류 |
+| `moved` | 라벨 + 상태 closed | gds6 가 그 범위의 프레임을 다른 마일스톤이나 OUT 으로 옮겼다(claunch-zgrbz). 코멘트 `SCOPE MOVED → <새 키\|마일스톤> (<action_id\|reconcile>)` 에 `- milestone:`·`- key:`·`- worker:` 줄이 있고, 닫힘 사유는 `moved → <새 키\|마일스톤> (<id>)` 다. 범위로 세지 않는다(12절 「마일스톤이 바뀐 범위」) |
 | `hold` | 라벨 | 그 범위에 대한 사용자 질문이 열려 있다. 코멘트 `HOLD: <묻는 것> (by <세션>)`, 해제는 `HOLD RELEASED: <답 요지>`. 해제될 때까지 병합·닫기·배정 보류 |
 | `ADOPT APPROVED: <SHA...> (by <사람>)` | 코멘트 | 배정 전에 만든 커밋을 결과에 넣는 것을 사용자가 승인했다 |
 | `MERGE CANDIDATE FAILED: @ <HEAD> + <워커> ...` | 코멘트 | 병합 후보의 병합 또는 시험이 실패했다. 실패 수에 든다 |
@@ -65,7 +66,7 @@ argparse 오류는 2.
 | 명령 | 하는 일 |
 |---|---|
 | `epic` | 외부 참조로 에픽을 찾고 기록된 planner 블록을 돌려준다. 없거나 둘 이상이면 거절한다. 에픽을 만들지 않는다 |
-| `state [--concurrency N]` | `next` 와 범위 분류(closed, deferred, decision, reconcile, held, active, ready, blocked)과 `direct`(요청에서 만든 gds6 프레임 없는 범위, 11절), `digest`(분류·배정의 해시 — 같으면 변화 없음), `parked`(next 가 wait 이고 active·ready·reconcile 이 0 건이며 열린 범위가 decision·held 뿐) |
+| `state [--concurrency N]` | `next` 와 범위 분류(closed, deferred, decision, reconcile, held, active, ready, blocked)와 `moved`(다른 마일스톤으로 옮겨져 닫힌 범위 — 어느 분류에도, `scopes` 수에도 들지 않는다, 12절), `direct`(요청에서 만든 gds6 프레임 없는 범위, 11절), `digest`(분류·배정의 해시 — 같으면 변화 없음), `parked`(next 가 wait 이고 active·ready·reconcile 이 0 건이며 열린 범위가 decision·held 뿐) |
 | `ready` | 고정 조회의 결과 |
 | `workers [--session S] [--concurrency N]` | 스케줄러(기본 `CLAUNCH_SESSION`)의 살아 있는 자식 워커를 `idle`(열린 범위 없음)·`active`·`parked`(쥔 범위가 전부 decision·held)로 나누고, Fleet 위임이 카드 없이 더 허용하는 수 `room`(위임이 없으면 null)과 state 의 next·ready 를 함께 낸다(claunch-rlta1) |
 | `assign <범위> --to <워커> [--host <호스트>]` | ready 인 범위 하나에 assignee 와 배정 코멘트. 동시 수를 넘으면 거절. `--host` 면 `--to` 는 그 호스트의 sub-lead 이고 코멘트가 `MILESTONE ASSIGNED: <sub-lead> @ <호스트>` 다(10절) |
@@ -87,6 +88,7 @@ argparse 오류는 2.
 | `request open\|list\|confirm\|poll\|end` | 사용자 추가 요청의 기록과 판정(11절). `open` 은 키마다 한 번, `confirm --verdict in --paths <파일...>` 은 gds6 프레임 없는 직접 범위(`scope:direct`)를 만들고 「한 판 확인」이 그것을 기다리게 한다, `--verdict out` 은 알림만. `poll` 은 답 없는 요청을 기한에 expired 로 끝낸다. `end --how cancelled\|withdrawn --reason` |
 | `gds6 <op> [--frame --branch --root \| --remote --sha --stage --run --timeout --poll]` | 범위 워크플로의 gds6 호출(planner 계약 v2, 다른 호스트는 v3 의 `--remote --sha` — 10절). op 는 `scan`·`design`·`wait`·`status`·`packet`. 연결은 에픽 planner 블록의 `server`·`workspace`·`milestone`. 종료 코드는 5절 「gds6 호출의 종료 코드」다(이 표의 0/1/2 와 다르다) |
 | `unlock abandon\|move-after\|defer\|revert\|actions\|candidates` | 막힌 범위 해소(12절). gds6 스케줄러 API 를 부른다. 쓰기는 dry_run 을 먼저 보내 재량을 판정하고, 재량 밖이면 아무것도 쓰지 않고 exit 3 이다. 종료 코드는 12절이다 |
+| `reconcile [--dry-run]` | 보드를 gds6 의 마일스톤 배치(`GET /api/milestones`)에 맞춘다(12절 「reconcile」). unlock 을 거치지 않은 이동(recalc apply, 사람의 PUT)도 맞춘다. exit 0 맞췄다, 1 보드 쓰기 실패(`errors`), 2 gds6 연결 불가, 64 사용 오류 |
 
 ### 한 번만 다른 시험 명령 — 보드의 에픽을 고친다
 
@@ -743,17 +745,77 @@ SCHEDULER ACTION <kind> <action_id> — <reason>
 ```
 
 - move-after 가 같은 마일스톤의 범위 뒤로 옮기면 보드에도 그 범위를 blocks dep 로 건다(`dep+`).
-- 마일스톤을 떠나면(`milestone_changed`, `after.in_milestone` false, 또는 다른 milestone) 범위를
-  닫고 「한 판 확인」의 dep 에서 빼며, 에픽에 `SCOPE LEFT MILESTONE <범위> → <마일스톤|OUT>
-  (<action_id>)` 를 남긴다. 실패 상한의 `deferred` 상태는 마일스톤을 wait 에 두므로 쓰지 않는다.
+- 마일스톤을 떠나면(`milestone_changed`, `after.in_milestone` false, 또는 다른 milestone) 아래
+  「마일스톤이 바뀐 범위」대로 보드를 맞춘다. 실패 상한의 `deferred` 상태는 마일스톤을 wait 에 두므로
+  쓰지 않는다.
 - revert 는 `SCHEDULER ACTION REVERTED <action_id> by <새 action_id>` 를 남기고 `board:` 줄의 반영을
-  되돌린다(dep 제거, 범위 다시 열기, 「한 판 확인」 dep 복원, 에픽에 `SCOPE BACK IN MILESTONE`).
+  되돌린다(dep 제거, 범위 다시 열기와 `moved` 라벨 제거, 「한 판 확인」 dep 복원, `superseded-by`
+  연결 제거, 이 이동이 건 `held <범위>` 의 hold 해제, 에픽에 `SCOPE BACK IN MILESTONE`). 배정은
+  되돌리지 않는다 — 다시 열린 범위는 ready 다.
   재량 action 은 스케줄러가 되돌릴 수 있고, 사용자가 승인한 action 은 `--approved-by` 가 필요하다.
 
 gds6 가 쓴 뒤 보드 쓰기가 실패하면 명령은 exit 1 로 「gds6 written <action_id>, board not」 과
-쓰지 못한 `claunch beads` 호출(`pending`)과 감사 코멘트 원문(`audit`)을 낸다. 같은 unlock 을 다시
-부르지 않고 그 호출을 순서대로 한다 — 감사 코멘트가 빠지면 상한 셈과 revert 가 그 action 을 보지
-못한다.
+이미 한 호출(`done`), 쓰지 못한 `claunch beads` 호출(`pending`), 감사 코멘트 원문(`audit`), 하려던
+보드 반영(`board`)을 낸다. 같은 unlock 을 다시 부르지 않고 `pending` 을 순서대로 한다 — 감사
+코멘트가 빠지면 상한 셈과 revert 가 그 action 을 보지 못한다.
+
+### 마일스톤이 바뀐 범위 (claunch-zgrbz)
+
+보드 이슈의 키는 `spec:<명세>:<frame>` 이다. gds6 가 범위를 M1 에서 M2 로 옮기면 M2 명세의 import 는
+새 키(`spec:sz-m2:<frame>`)로 새 이슈를 만든다. 그래서 옛 이슈를 이 절대로 닫아 두지 않으면 같은
+범위가 보드에 둘이 된다. 첫 사례는 shelter-zero-2-2ne 다(M1 #55 → M2 #28, `act.c91e8d73c14a`).
+
+어디로 옮겼는지는 gds6 응답의 `board` 블록(gds6-0qw1.25: `from`/`to`/`action`
+`supersede|retire|restore|none`/`after`/`dependents`)이 있으면 그것으로 읽는다. 블록이 없는 응답이면
+before/after 의 milestone 으로 판정하고, 새 키의 명세 이름은 `GET /api/milestones` 의 `spec_name`
+으로 찾는다. 그 읽기가 실패하면 새 키 없이 마일스톤 이름만 기록하고, 연결은 뒤의 reconcile 이 한다.
+
+보드 반영(순서대로, 하나라도 실패하면 위의 `pending`):
+
+1. 배정을 푼다(`update --assignee ''`). `bd close` 는 assignee 가 아닌 actor 를 거절한다
+   (`cannot close <id>: assignee is "w1", actor is "<스케줄러>"`). 2ne 의 exit 1 이 이것이었다 — 감사
+   코멘트는 썼고 close 에서 멈췄다. 워커가 in_progress 로 쥔 범위는 풀기도 거절된다(`held by`).
+   이때 명령은 `--force` 를 쓰지 않고 그 거절과 `pending` 으로 멈춘다. 워커와 먼저 맞춘다.
+2. `moved` 라벨을 붙이고 `hold` 라벨을 뗀다.
+3. 범위에 `SCOPE MOVED → <새 키|마일스톤|OUT> (<id>)` 코멘트(`- milestone:`, `- key:`, `- worker:`).
+4. `moved → <새 키|마일스톤|OUT> (<id>)` 사유로 닫는다.
+5. 「한 판 확인」의 dep 에서 뺀다.
+6. 새 키의 이슈가 보드에 있으면 `dep add <새 이슈> <옛 이슈> -t supersedes` 로 잇는다.
+7. 에픽에 `SCOPE LEFT MILESTONE <범위> → <마일스톤|OUT> (<id>)`.
+8. 이 범위를 기다리던 이 마일스톤의 열린 범위(gds6 의 `board.dependents`, 없으면 보드의 blocks
+   역방향)를 hold 한다(`HOLD: 선행 <범위> 가 <마일스톤> 로 옮겨졌다 …`). 닫힌 선행은 풀린 선행처럼
+   보이기 때문이다. 그 범위를 옮길지는 스케줄러가 사용자에게 묻는다 — 명령은 옮기지 않는다.
+
+`moved` 범위는 완료가 아니다. `is_scope` 가 빼므로 `state` 의 closed·active·ready·blocked 어디에도,
+`scopes` 수에도 들지 않고 `state.moved` 에만 나온다. `confirm`·「한 판 확인」 카드의 「모든 범위 닫힘」과
+Fleet 범위 행도 그것을 세지 않는다.
+
+응답의 `board` 칸:
+
+```
+{"action": "supersede|retire|none|restore", "effects": ["left M2", "moved spec:sz-m2:<frame>",
+ "unassigned w1", "unheld", "superseded-by <id>", "held <범위>"],
+ "to": {"milestone", "spec", "key", "issue"} | null, "worker": "w1",
+ "dependents": [{"scope", "frame", "milestone", "key", "order_broken", "held"}],
+ "notified": "sent to w1 in mesh <mesh>" | "not sent: <이유>"}
+```
+
+배정돼 있던 워커에게는 명령을 부른 세션이 함께 든 메시로 fyi 를 보낸다(가능할 때만, 실패해도 보드
+쓰기는 그대로다). `effects` 는 감사 코멘트의 `- board:` 줄과 같고 revert 가 그 줄을 읽는다.
+
+### reconcile — 보드와 gds6 배치 대조
+
+`claunch milestone reconcile --spec <s> [--dry-run] [--json]`. gds6 의 배치는 세 길로 바뀐다:
+`unlock move-after`·`defer`, `milestone-recalc apply`, 사람의 `PUT /api/milestones`. 응답이 보드에
+닿는 것은 첫째뿐이라, 이 명령이 `GET /api/milestones` 한 번으로 셋을 다 맞춘다.
+
+- 이 마일스톤의 열린 범위(hold 포함) 가운데 gds6 가 다른 마일스톤에 둔 것은 위 1–8 을 한다(id 자리는
+  `reconcile`). 어느 마일스톤에도 없는 프레임은 OUT 으로 본다.
+- `moved` 범위인데 gds6 가 이 마일스톤에 다시 둔 것은 다시 연다(revert 와 같은 반영).
+- `moved` 이슈의 `- key:` 가 이 마일스톤의 범위 키와 같으면 `supersedes` 로 잇는다(한 번). 새 명세를
+  import 한 뒤 그 명세로 reconcile 을 부르면 된다.
+- 범위마다 따로 쓰고, 실패한 범위는 `errors`(`done`·`pending`)에 남기고 나머지를 계속한다.
+- 응답에 이 마일스톤(planner.milestone)이 없으면 아무것도 비교하지 않고 거절한다.
 
 사용자 답으로 방향이 이미 정해진 hold(예: 2ne 의 「선행 범위 뒤로 미룬다」)는 그 답을 근거로
 `hold --release` 한 뒤 부르거나, hold 를 둔 채 `--approved-by <답한 사람>` 으로 부른다.

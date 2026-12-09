@@ -444,14 +444,16 @@ def _cmd_unlock(args) -> int:
         if op == "revert":
             out = mu.revert(board, args.spec, args.scope, reason=args.reason, conn=conn,
                             approved_by=args.approved_by, caller=caller)
+            effects = out["board"]["effects"]
             _emit(args, {"ok": True, **out},
                   f"{out['scope']}: {args.scope} reverted"
-                  + (f" (board: {'; '.join(out['board'])})" if out["board"] else ""))
+                  + (f" (board: {'; '.join(effects)})" if effects else ""))
             return 0
         out = mu.act(board, args.spec, op, args.scope, reason=args.reason, conn=conn,
                      after=args.after, milestone_arg=args.milestone, run=args.run,
                      approved_by=args.approved_by, request_id=args.request_id,
-                     dry_only=args.dry_run, caller=caller)
+                     dry_only=args.dry_run, caller=caller,
+                     notify=mu.mesh_notifier(os.environ.get("CLAUNCH_SESSION", "")))
     except mu.NeedsUser as exc:
         return fail("ask", str(exc), dry_run=exc.dry)
     except mu.BoardIncomplete as exc:
@@ -463,7 +465,8 @@ def _cmd_unlock(args) -> int:
             print("\n".join(f"  {p}" for p in exc.pending))
             print("audit comment text:\n" + exc.audit)
         return fail("refused", str(exc), gds6_written=True, action_id=exc.action_id,
-                    pending=exc.pending, audit=exc.audit, answer=exc.answer)
+                    pending=exc.pending, done=exc.done, audit=exc.audit, answer=exc.answer,
+                    board=exc.board)
     except Unreachable as exc:
         return fail("unreachable", str(exc) or "no answer")
     except Refused as exc:
@@ -476,11 +479,59 @@ def _cmd_unlock(args) -> int:
         _emit(args, {"ok": True, **out}, f"{args.scope}: {op} allowed (dry run, nothing written)")
         return 0
     ans = out["answer"]
-    _emit(args, {"ok": True, **out},
-          f"{args.scope}: {ans.get('kind')} {ans.get('action_id')}"
-          + (" — left the milestone" if out["milestone_changed"] else "")
-          + (f" (board: {'; '.join(out['board'])})" if out["board"] else ""))
+    b = out["board"]
+    lines = [f"{args.scope}: {ans.get('kind')} {ans.get('action_id')}"
+             + (" — left the milestone" if out["milestone_changed"] else "")
+             + (f" (board: {'; '.join(b['effects'])})" if b["effects"] else "")]
+    if b.get("worker"):
+        lines.append(f"worker {b['worker']} unassigned: {b.get('notified') or '-'}")
+    for d in b.get("dependents") or []:
+        lines.append(f"waited on it: {d.get('scope') or d.get('frame')}"
+                     + (" (held)" if d.get("held") else ""))
+    _emit(args, {"ok": True, **out}, "\n".join(lines))
     return 0
+
+
+def _cmd_reconcile(args) -> int:
+    """The board against gds6's milestone placement (claunch-zgrbz): exit 0
+    every scope matches (or was made to), 1 a board write failed, 2 gds6
+    unreachable, 64 usage."""
+    from . import milestone_gds6, milestone_unlock as mu
+    from .planner_http import Refused, Unreachable
+
+    def fail(result: str, msg: str) -> int:
+        if args.json:
+            print(json.dumps({"ok": False, "result": result, "error": msg},
+                             ensure_ascii=False, indent=2))
+        print(f"{result}: {msg}", file=sys.stderr)
+        return mu.EXIT[result]
+    try:
+        board = _board(args)
+        planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
+        conn = milestone_gds6.connection(planner)
+    except (milestone.MilestoneError, milestone_gds6.Usage) as exc:
+        return fail("usage", str(exc))
+    try:
+        out = mu.reconcile(board, args.spec, conn=conn, dry_run=args.dry_run,
+                           notify=None if args.dry_run else
+                           mu.mesh_notifier(os.environ.get("CLAUNCH_SESSION", "")))
+    except Unreachable as exc:
+        return fail("unreachable", str(exc) or "no answer")
+    except (Refused, ValueError, milestone.MilestoneError) as exc:
+        return fail("refused", str(exc))
+    lines = []
+    for e in out["moved"]:
+        lines.append(f"{e['scope']} → {(e.get('to') or {}).get('key') or e['effects'][0]}"
+                     f": {'; '.join(e['effects'])}"
+                     + (f" — worker {e['worker']}: {e.get('notified') or '-'}"
+                        if e.get("worker") else ""))
+    lines += [f"{e['scope']}: back in {out['milestone']}" for e in out["restored"]]
+    lines += [f"{e['scope']} supersedes {e['supersedes']}" for e in out["linked"]]
+    lines += [f"error {e['scope']}: {e['error']}" for e in out["errors"]]
+    _emit(args, {"ok": not out["errors"], **out},
+          ("(dry run) " if args.dry_run else "")
+          + ("\n".join(lines) or f"board matches gds6 for {out['milestone']}"))
+    return 1 if out["errors"] else 0
 
 
 @_run
@@ -734,6 +785,15 @@ def register(sub) -> None:
     s.add_argument("--timeout", type=float, default=1800,
                    help="wait: seconds before exit 5")
     s.add_argument("--poll", type=float, default=5.0, help="wait: seconds between reads")
+    s = verb("reconcile", _cmd_reconcile,
+             "make the board follow gds6's milestone placement (claunch-zgrbz): a "
+             "scope gds6 placed in another milestone or out is unassigned, labelled "
+             "moved and closed (not counted as done), one placed back opens again, "
+             "and the new milestone's issue is linked supersedes. Covers moves made "
+             "outside unlock (milestone-recalc apply, a person's PUT). exit 0 done, "
+             "1 a board write failed, 2 gds6 unreachable, 64 usage")
+    s.add_argument("--dry-run", action="store_true",
+                   help="read and answer what would change; nothing is written")
     s = verb("unlock", _cmd_unlock,
              "resolve a locked scope through gds6's scheduler actions (claunch-6m94o): "
              "abandon (close its given-up design run), move-after, defer, revert, and "
