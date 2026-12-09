@@ -22,8 +22,9 @@ Who gets a message, measured on the live object every pass:
 The n-th message waits ``initial * factor ** (n - 1)`` seconds, capped at
 ``overload_continue_cap``. Counting starts when the session is first seen
 under the fault and ends when no overloaded reading has been seen for
-:data:`RESET_QUIET` seconds, so a provider that recovered and degrades again
-hours later starts at the 1st message. The counter and the next due time are
+``overload_continue_reset`` seconds (default :data:`RESET_QUIET`): the session
+got a response, so the next 529 is a new episode and starts at the 1st
+message. The counter and the next due time are
 kept in :data:`RECORD` in the session directory, so a restart neither starts
 the count over nor sends at once -- but the scanner's own record lives in
 memory, so after a restart a session is picked up again only when its screen
@@ -57,8 +58,9 @@ KIND = "overloaded"
 #: File in the session directory holding the counter across restarts.
 RECORD = "overload-continue.json"
 
-#: Seconds without an overloaded reading after which the count starts over.
-RESET_QUIET = 600.0
+#: Default of ``overload_continue_reset``: seconds without an overloaded
+#: reading after which the count starts over.
+RESET_QUIET = 60.0
 
 DEFAULTS = {
     "overload_continue": True,
@@ -66,6 +68,7 @@ DEFAULTS = {
     "overload_continue_factor": 2.0,
     "overload_continue_cap": 1800.0,
     "overload_continue_max": 20,
+    "overload_continue_reset": RESET_QUIET,
 }
 
 
@@ -170,6 +173,7 @@ def sweep(
     cfg = store.daemon_config() if cfg is None else cfg
     now = time.time() if now is None else now
     limit = int(_number(cfg, "overload_continue_max", 0))
+    reset = _number(cfg, "overload_continue_reset", 0.0)
     sent: List[str] = []
     for session in list(manager.list()):
         name = session.sdef.name
@@ -181,7 +185,7 @@ def sweep(
                     states[name] = state
             reading = _reading(session)
             if reading is None:
-                if state is not None and now - float(state.get("seen", now)) > RESET_QUIET:
+                if state is not None and now - float(state.get("seen", now)) > reset:
                     del states[name]
                     clear_record(name)
                 continue
@@ -189,7 +193,7 @@ def sweep(
                 if state is not None:
                     state["seen"] = now
                 continue
-            if state is None or float(state.get("seen", 0.0)) + RESET_QUIET < now:
+            if state is None or float(state.get("seen", 0.0)) + reset < now:
                 state = {"count": 0, "due": now + delay_before(1, cfg), "seen": now}
                 states[name] = state
                 write_record(name, state)
@@ -211,6 +215,47 @@ def sweep(
         except Exception:  # noqa: BLE001 -- one session must not stop the pass
             log.exception("overload continue for %r failed", name)
     return sent
+
+
+TIMER_SOURCE = "fault"
+TIMER_KIND = "continue"
+
+
+def timer(session, cfg: Optional[dict] = None, now: Optional[float] = None) -> Optional[dict]:
+    """The timer-line chip for ``session``'s next continue message, or None.
+
+    Shown while the session reads an overloaded fault that is not cleared and
+    the clock holds a counter for it (:data:`RECORD`): the label carries the
+    number of messages sent so far, the countdown runs to the next one.
+    """
+    from . import session_timers
+
+    cfg = store.daemon_config() if cfg is None else cfg
+    if not enabled(cfg):
+        return None
+    if _reading(session) is None:
+        return None
+    name = session.sdef.name
+    state = read_record(name)
+    if not state:
+        return None
+    try:
+        count = int(state.get("count", 0))
+        due = float(state["due"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    limit = int(_number(cfg, "overload_continue_max", 0))
+    sent = f"{count}/{limit}" if limit else str(count)
+    since = due - delay_before(count + 1, cfg)
+    return session_timers.timer(
+        TIMER_SOURCE, TIMER_KIND, f"overload-continue-{count}",
+        f"529 retry {sent} sent", due, since=since,
+        detail=(
+            f"provider overloaded (529): {ordinal(count + 1)} continue is typed "
+            f"when this runs out; {count} sent so far, the count starts over "
+            f"after {_number(cfg, 'overload_continue_reset', 0.0):g}s without a 529"
+        ),
+    )
 
 
 class OverloadContinueClock:

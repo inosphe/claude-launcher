@@ -164,5 +164,8 @@ def fault_provider(ctx: Context) -> List[dict]:
         session = manager.get(ctx.session)
     except Exception:  # noqa: BLE001 - an unknown name has no grace
         return []
-    chip = fault_pause.grace_timer(session, now=ctx.now)
-    return [chip] if chip else []
+    from . import overload_continue
+
+    chips = [fault_pause.grace_timer(session, now=ctx.now),
+             overload_continue.timer(session, now=ctx.now)]
+    return [chip for chip in chips if chip]

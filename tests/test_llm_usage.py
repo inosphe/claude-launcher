@@ -284,6 +284,10 @@ async def _serve(handler, path):
 
 
 def test_briefing_call_meters_success_and_failure():
+    # one failed row is the point here, so the 503 is not retried (llm_retries 0;
+    # the retry itself is tests/test_llm_retry.py)
+    store.set_daemon_field("llm_retries", 0)
+
     async def run():
         state = {"status": 200}
 

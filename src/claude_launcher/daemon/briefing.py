@@ -80,7 +80,7 @@ from ..cflow.engine import CflowError
 from ..cflow.model import WorkflowError
 from ..cflow.state import LockBusy, StateError
 from ..profile import ProfileError
-from . import codex_sessions, llm_usage, paths
+from . import codex_sessions, llm_retry, llm_usage, paths
 
 #: Defaults for the ``llm`` config block. ``max_tokens`` bounds the *whole*
 #: completion, and on a reasoning model the reasoning tokens are billed to it
@@ -1110,39 +1110,54 @@ async def call_llm(cfg: dict, prompt: str, *, timeout: float = LLM_TIMEOUT,
             session=session, purpose=purpose, usage=usage, ok=not error,
             error=error, seconds=time.monotonic() - started)
 
-    try:
-        client_timeout = aiohttp.ClientTimeout(total=timeout)
-        connector = (
-            aiohttp.TCPConnector(ssl=_OS_TRUST_CONTEXT)
-            if _OS_TRUST_CONTEXT is not None
-            else None
-        )
-        async with aiohttp.ClientSession(
-            timeout=client_timeout, connector=connector
-        ) as http:
-            async with http.post(cfg["endpoint"], json=body, headers=headers) as resp:
-                if resp.status != 200:
-                    snippet = (await resp.text())[:300]
-                    meter(error=f"HTTP {resp.status}")
-                    raise BriefingError(
-                        f"llm endpoint answered {resp.status}: {snippet}"
-                    )
-                try:
-                    data = await resp.json(content_type=None)
-                except ValueError as exc:
-                    # A 200 whose body is not JSON (a proxy's HTML page): the
-                    # request was still sent, so it is metered as failed.
-                    meter(error="response is not JSON")
-                    raise BriefingError(f"llm response is not JSON: {exc}") from exc
-    except asyncio.TimeoutError as exc:
-        # str(TimeoutError()) is empty: wrapped like the transport errors
-        # below it read "llm call failed: " and named no cause
-        # (claunch-5cijd.6).
-        meter(error=type(exc).__name__)
-        raise BriefingError(f"llm call timed out after {timeout:g}s") from exc
-    except aiohttp.ClientError as exc:
-        meter(error=type(exc).__name__)
-        raise BriefingError(f"llm call failed: {exc}") from exc
+    async def attempt():
+        # One POST. A status or connection failure that another try may fix
+        # is raised as Retryable (daemon/llm_retry.py, claunch-ldru5); every
+        # attempt is metered on its own.
+        nonlocal started
+        started = time.monotonic()
+        try:
+            client_timeout = aiohttp.ClientTimeout(total=timeout)
+            connector = (
+                aiohttp.TCPConnector(ssl=_OS_TRUST_CONTEXT)
+                if _OS_TRUST_CONTEXT is not None
+                else None
+            )
+            async with aiohttp.ClientSession(
+                timeout=client_timeout, connector=connector
+            ) as http:
+                async with http.post(cfg["endpoint"], json=body, headers=headers) as resp:
+                    if resp.status != 200:
+                        snippet = (await resp.text())[:300]
+                        meter(error=f"HTTP {resp.status}")
+                        failure = BriefingError(
+                            f"llm endpoint answered {resp.status}: {snippet}"
+                        )
+                        if llm_retry.status_retryable(resp.status):
+                            raise llm_retry.Retryable(
+                                failure,
+                                llm_retry.parse_retry_after(resp.headers.get("Retry-After")),
+                            )
+                        raise failure
+                    try:
+                        return await resp.json(content_type=None)
+                    except ValueError as exc:
+                        # A 200 whose body is not JSON (a proxy's HTML page): the
+                        # request was still sent, so it is metered as failed.
+                        meter(error="response is not JSON")
+                        raise BriefingError(f"llm response is not JSON: {exc}") from exc
+        except asyncio.TimeoutError as exc:
+            # str(TimeoutError()) is empty: wrapped like the transport errors
+            # below it read "llm call failed: " and named no cause
+            # (claunch-5cijd.6). A timeout is not retried: the attempt already
+            # waited its whole budget.
+            meter(error=type(exc).__name__)
+            raise BriefingError(f"llm call timed out after {timeout:g}s") from exc
+        except aiohttp.ClientError as exc:
+            meter(error=type(exc).__name__)
+            raise llm_retry.Retryable(BriefingError(f"llm call failed: {exc}")) from exc
+
+    data = await llm_retry.run(attempt, label=f"llm {feature}")
     usage = data.get("usage") if isinstance(data, dict) else None
     try:
         choice = data["choices"][0]
