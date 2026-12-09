@@ -627,7 +627,9 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
     clerk-wait or ready without room), ``confirm`` (every scope closed, the
     human check open) or ``done``. Decision-wait and deferred scopes take no
     room: the other scopes proceed past them. A held scope (``held``) is never
-    ready: an unassigned one waits in ``blocked`` until the hold is released.
+    ready and never ``active`` or ``reconcile``, so it takes no room either:
+    an unassigned one waits in ``blocked`` until the hold is released, an
+    assigned one stays in ``assignments`` under its worker.
     ``direct`` lists the scopes made from a request with no planner frame
     (:data:`LABEL_DIRECT`), whatever their state, so a person can tell them
     from the imported ones.
@@ -673,11 +675,18 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
             out["deferred"].append(sid)
         elif LABEL_DECISION in _labels(r):
             out["decision"].append(sid)
+        elif LABEL_HOLD in _labels(r):
+            # Held, assigned or not (claunch-uaham): it takes no room under
+            # ``concurrency`` and is not reconciling -- a person releases it
+            # first. An unassigned one also waits in ``blocked``; an assigned
+            # one stays in ``assignments`` under its worker.
+            if not r.get("assignee"):
+                out["blocked"].append(sid)
         elif r.get("assignee"):
             out["active"].append(sid)
             if LABEL_RECONCILE in _labels(r):
                 out["reconcile"].append(sid)
-        elif sid in order and LABEL_HOLD not in _labels(r):
+        elif sid in order:
             out["ready"].append(sid)
         else:
             out["blocked"].append(sid)

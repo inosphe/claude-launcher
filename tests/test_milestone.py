@@ -960,11 +960,33 @@ def test_a_held_scope_is_not_merged_or_closed_until_released(repo):
     assert len(b.writes()) == before and b.rows["s1"]["status"] == "open"
     assert git(repo["wt"], "rev-parse", "HEAD") == head
     st = milestone.state(b, NAME)
-    assert st["held"] == ["s1"] and "s1" in st["active"]
+    assert st["held"] == ["s1"] and "s1" not in st["active"]
+    assert st["assignments"] == {"w1": ["s1"]}
     milestone.hold(b, NAME, "s1", "fresh design", release=True, by="s7326")
     assert milestone.LABEL_HOLD not in b.rows["s1"]["labels"]
     assert b.rows["s1"]["comments"][-1] == "HOLD RELEASED: fresh design (by s7326)"
     assert _integrate(b, repo, BOTH_PASS)["result"] == "merged"
+
+
+def test_an_assigned_held_scope_takes_no_room_under_concurrency():
+    """claunch-uaham: holding an assigned scope refused the next assignment
+    with '1 scope(s) in progress already, concurrency 1'."""
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1", concurrency=1)
+    b.rows["s1"]["labels"].append(milestone.LABEL_RECONCILE)
+    milestone.hold(b, NAME, "s1", "split s1?")
+    st = milestone.state(b, NAME, concurrency=1)
+    assert st["next"] == "assign" and st["ready"][0] == "s2"
+    assert st["held"] == ["s1"] and st["active"] == [] and st["reconcile"] == []
+    assert "s1" not in st["blocked"] and "s1" not in st["ready"]
+    assert st["assignments"] == {"w1": ["s1"]}
+    milestone.assign(b, NAME, "s2", "w2", concurrency=1)
+    st = milestone.state(b, NAME, concurrency=1)
+    assert st["active"] == ["s2"] and st["next"] == "wait"
+    assert st["assignments"] == {"w1": ["s1"], "w2": ["s2"]}
+    # Released, it holds its room again.
+    milestone.hold(b, NAME, "s1", release=True)
+    assert sorted(milestone.state(b, NAME, concurrency=1)["active"]) == ["s1", "s2"]
 
 
 def test_a_held_unassigned_scope_is_not_ready_and_a_hold_needs_a_reason():
