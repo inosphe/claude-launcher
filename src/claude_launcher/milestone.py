@@ -2079,8 +2079,11 @@ def closed_unapproved(board, name: str, *, ledger=None) -> Optional[str]:
     because a person closed the check and nothing landed (no ``CONFIRM
     LANDED``, no ``MILESTONE ON MASTER``) -- with no approval, or with an
     approval that never landed (claunch-f92qg): such a milestone is not
-    finished. None otherwise. Reads the board only (no git)."""
-    st = state(board, name)
+    finished. None otherwise. Reads the board only (no git, and not gds6's
+    prerequisites: ``done`` means every scope is closed, which no
+    prerequisite verdict changes, and the daemon's queue calls this on its
+    tick -- claunch-gf8ex)."""
+    st = state(board, name, prereq=PREREQ_NOT_READ)
     if st["next"] != "done" or not st.get("check"):
         return None
     epic = find_epic(board, name)["id"]

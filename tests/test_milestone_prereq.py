@@ -228,3 +228,19 @@ def test_the_cli_line_names_the_held_scope_and_its_prerequisite(monkeypatch, cap
     rc = cli_milestone._cmd_state(argparse.Namespace(spec=NAME, concurrency=3, json=False))
     out = capsys.readouterr().out
     assert rc == 0 and "s1: 선행이 뒤 마일스톤에 있다: fx@M2 (computed)" in out
+
+
+def test_the_unapproved_close_check_does_not_read_prerequisites(monkeypatch):
+    # claunch-gf8ex: the daemon's queue asks closed_unapproved on its tick
+    # (fleet_api's done check); a gds6 that does not answer must not hold it
+    # for the 30 s read. ``done`` means every scope is closed, which no
+    # prerequisite verdict changes.
+    b = milestone_board()
+    calls = _serve(monkeypatch, {"state": "unreachable", "error": "x", "body": None})
+    for sid in ("s1", "s2", "s3", "check"):
+        b.rows[sid]["status"] = "closed"
+    assert milestone.closed_unapproved(b, NAME) == "check"
+    assert calls == []
+    b.rows["check"]["status"] = "open"
+    assert milestone.closed_unapproved(b, NAME) is None
+    assert calls == []
