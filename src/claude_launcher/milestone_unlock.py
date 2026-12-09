@@ -20,8 +20,9 @@ Discretion (no question to the user) needs all of:
 * ``abandon``: the dry run's ``before.give_up.blocker_kind`` is
   :data:`ABANDON_BLOCKER` (s6451 th-cfea91 m-28036dbd);
 * ``move-after``: at most :data:`AFTER_MAX` ``after`` frames, each among the
-  first :data:`CANDIDATES_TOP` of gds6's prereq candidates; no ``milestone`` is named and the answer does not change the milestone
-  (:data:`MILESTONE_CHANGE_ON_DISCRETION`);
+  first :data:`CANDIDATES_TOP` of gds6's prereq candidates; a move that changes
+  the milestone -- a ``milestone`` named, or an answer that says so -- only
+  while :data:`MILESTONE_CHANGE_ON_DISCRETION` (the user's 1-a, claunch-1t24e);
 * ``defer`` only when :data:`DEFER_ON_DISCRETION`;
 * the scope has had no discretionary action of that kind before
   (:data:`PER_SCOPE`, reverted ones counted -- no back and forth) and at most
@@ -245,7 +246,10 @@ def judge(op: str, *, row: dict, dry: dict, after: List[str], milestone_arg: str
         if not DEFER_ON_DISCRETION:
             return "a defer takes the scope out of the milestone: the user decides"
     else:
-        if milestone_arg:
+        # Naming a milestone is a milestone change: the same constant decides
+        # (claunch-1t24e). gds6 refuses a move after scopes of a later
+        # milestone without one (400 order), so with 1-a this is the call.
+        if milestone_arg and not MILESTONE_CHANGE_ON_DISCRETION:
             return "moving the scope to another milestone: the user decides"
         if len(after) > AFTER_MAX:
             return (f"{len(after)} scopes to go after (limit {AFTER_MAX}): "

@@ -59,7 +59,7 @@ description: >-
 #   abandon 은 give_up.blocker_kind 가 missing_prerequisite, move-after 는 gds6 prereq 후보의
 #   앞 10개 안에서 3개 이하일 때만 실제로 보낸다. 마일스톤이 바뀌는 이동도 재량이다(사용자 결정
 #   th-cfea91 m-6fea052e 1-a) — 옮긴 뒤 사용자 스레드에 알린다(되돌릴 수 있음: unlock revert).
-#   범위당 같은 종류 1회, 마일스톤당 5개 범위가 상한이다. 그 밖(defer, --milestone 지정, 상한
+#   범위당 같은 종류 1회, 마일스톤당 5개 범위가 상한이다. 그 밖(defer, 상한
 #   초과)은 exit 3 이고 아무것도 쓰지 않는다 — 사용자에게 hold 카드로 묻고 --approved-by 로 다시 부른다.
 # · 사람에게 온 질문에 대신 답하지 않는다: 질문을 기다리는 회차는 gds6 가 409 waiting_human 으로
 #   거절하고, 결정 대기 범위는 명령이 거절한다.
@@ -346,7 +346,9 @@ nodes:
            --spec ${data.inputs.spec} --json` 로 선행 범위 후보를 읽고, `unlock abandon <범위>
            --reason "<포기 사유 요지>" --json` 으로 그 설계 회차를 닫은 뒤, 후보 앞 10개 가운데 그 범위가
            기대는 것을(포기 기록의 needed_action 과 후보 제목을 맞춰 3개 이하로) 골라 `unlock move-after <범위> --after <범위 또는 frame>... --reason
-           "<왜 그 뒤인가>" --json` 을 부른다. 후보가 없으면 `unlock defer <범위> --reason …` 이다.
+           "<왜 그 뒤인가>" --json` 을 부른다. 고른 후보가 다른(뒤) 마일스톤이면 `--milestone <그 후보의
+           milestone>` 을 함께 준다 — 없으면 gds6 가 400 order 로 거절한다(마일스톤이 바뀌는 이동이며
+           재량이다, claunch-1t24e). 후보가 없으면 `unlock defer <범위> --reason …` 이다.
            범위가 hold 인데 그 hold 의 질문에 사용자가 이미 답해 방향이 정해졌으면(예: 「선행 범위
            뒤로 미룬다」), 그 답을 근거로 `claunch milestone hold <범위> --release --reason "<답 요지
            · 답한 곳>"` 을 먼저 부른 뒤 unlock 을 부른다 — 또는 hold 를 둔 채 unlock 에
@@ -358,7 +360,7 @@ nodes:
              뒤 사용자 스레드에 알린다: 범위 id, 옮긴 곳(출력의 board 줄 `left <마일스톤>`), 고른
              선행 범위와 이유, action_id, 「되돌릴 수 있음: claunch milestone unlock revert
              <action_id> --reason …」.
-           - exit 3: 재량 밖이다(defer, --milestone 지정, prereq 후보 앞 10개 밖이거나 3개 초과,
+           - exit 3: 재량 밖이다(defer, prereq 후보 앞 10개 밖이거나 3개 초과,
              hold·결정 대기, 상한). 아무것도 쓰지 않았다. hold 를 걸고 hold 카드로 묻는다 — 근거에 출력의
              dry_run(before·after)을 적고, 승인 선택지는 「스케줄러가 같은 명령을
              `--approved-by <답한 사람>` 으로 다시 부른다」이다. 답대로 처리한 뒤 `--release`.

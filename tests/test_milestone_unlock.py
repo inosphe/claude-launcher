@@ -311,9 +311,10 @@ def test_a_milestone_changing_move_is_discretion_by_the_users_decision(fake, set
         mu.act(b, NAME, "defer", "s2", reason="r", conn=conn, caller="c")
 
 
-def test_naming_another_milestone_is_always_the_users(fake, setup, monkeypatch):
+def test_naming_another_milestone_goes_to_the_user_with_the_constant_off(
+        fake, setup, monkeypatch):
     b, conn = setup
-    monkeypatch.setattr(mu, "MILESTONE_CHANGE_ON_DISCRETION", True)
+    monkeypatch.setattr(mu, "MILESTONE_CHANGE_ON_DISCRETION", False)
     _candidates(fake, "s3", "x")
     fake.on("POST", "/api/scheduler/scopes/s3/move-after",
             (200, scope_answer("move-after", "s3", after_ms="M2", after=["x"])))
@@ -321,6 +322,43 @@ def test_naming_another_milestone_is_always_the_users(fake, setup, monkeypatch):
         mu.act(b, NAME, "move-after", "s3", after=["x"], milestone_arg="M2", reason="r",
                conn=conn, caller="c")
     assert posts(fake)[0][1]["milestone"] == "M2"
+    assert writes(b) == []
+
+
+def test_naming_another_milestone_is_discretion_by_the_users_decision(fake, setup):
+    # claunch-1t24e (th-cfea91 m-6fea052e 1-a): 2ne's top candidates are all
+    # in M2/M3, gds6 answers 400 order without --milestone, and with it the
+    # call was refused although the constant is on.
+    assert mu.MILESTONE_CHANGE_ON_DISCRETION is True
+    b, conn = setup
+    _candidates(fake, "s3", "x")
+    fake.on("POST", "/api/scheduler/scopes/s3/move-after",
+            (200, scope_answer("move-after", "s3", after_ms="M2", after=["x"], action="act-m")))
+    out = mu.act(b, NAME, "move-after", "s3", after=["x"], milestone_arg="M2", reason="r",
+                 conn=conn, caller="c")
+    assert out["written"] and out["milestone_changed"] and out["board"] == ["left M2"]
+    assert [body.get("milestone") for _, body in posts(fake)] == ["M2", "M2"]
+    assert b.rows["s3"]["status"] == "closed"
+    assert "- approved by: discretion" in b.rows["s3"]["comments"][-1]
+
+
+def test_the_other_rules_still_hold_for_a_named_milestone(fake, setup):
+    b, conn = setup
+    frames = [f"f{i}" for i in range(12)]
+    _candidates(fake, "s3", *frames)
+    fake.on("POST", "/api/scheduler/scopes/s3/move-after",
+            (200, scope_answer("move-after", "s3", after_ms="M2", after=["f11"])))
+    with pytest.raises(mu.NeedsUser, match="top 10"):
+        mu.act(b, NAME, "move-after", "s3", after=["f11"], milestone_arg="M2", reason="r",
+               conn=conn, caller="c")
+    with pytest.raises(mu.NeedsUser, match="limit 3"):
+        mu.act(b, NAME, "move-after", "s3", after=frames[:4], milestone_arg="M2", reason="r",
+               conn=conn, caller="c")
+    b.rows["s3"]["labels"].append(milestone.LABEL_HOLD)
+    with pytest.raises(mu.NeedsUser, match="held"):
+        mu.act(b, NAME, "move-after", "s3", after=["f0"], milestone_arg="M2", reason="r",
+               conn=conn, caller="c")
+    assert writes(b) == []
 
 
 def test_an_approved_defer_closes_the_scope_and_frees_the_human_check(fake, setup):
