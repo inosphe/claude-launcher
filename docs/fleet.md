@@ -201,7 +201,7 @@ inputs:
 preflight:
   - id: <slug>
     label: <표시 문장>
-    check: epic | which | http | path | candidate-test | planner
+    check: epic | which | http | path | candidate-test | planner | scopes | excluded-globs
     severity: error | warning    # 선택. 기본 error. warning 은 실패해도 시작을 막지 않는다
     input: <입력 이름>           # epic 만. 명세 이름을 가진 입력
     value: "<값>"                # which·http·path. {inputs.X}, {planner.K} 치환
@@ -216,7 +216,7 @@ preflight:
   `spec:<이름>:milestone` 인 것이다. 각 후보는 에픽 본문의 planner 블록을 읽어
   `{from: planner, key}` 기본값을 싣고(`defaults`), 화면은 후보를 고를 때 빈 칸과 이전 후보가
   채운 칸만 그 값으로 채운다. 사람이 입력한 값은 덮지 않는다.
-- 점검 종류는 여섯 가지이고 모두 데몬이 직접 잰다. 프리셋에 쓴 셸 명령을 실행하는 점검은 없다 —
+- 점검 종류는 여덟 가지이고 모두 데몬이 직접 잰다. 프리셋에 쓴 셸 명령을 실행하는 점검은 없다 —
   프리셋 파일은 누구나 쓸 수 있고, 데몬은 그 명령을 사람의 권한으로 실행하게 되기 때문이다.
 
 | check | 통과 조건 |
@@ -226,6 +226,8 @@ preflight:
 | `http` | `value` URL 이 3초 안에 HTTP 응답을 준다. 401·404 도 응답으로 친다 |
 | `path` | `value` 경로가 있다 |
 | `candidate-test` | 마일스톤의 병합 후보 시험 명령이 있다(아래) |
+| `scopes` | 지금 배정할 수 있는 범위(`milestone.state` 의 ready)가 1건 이상이다. 상세에 ready 수, 서기 확인 대기 수와 그 사유별 수(4f절), 진행 중·결정 대기·hold·미룸·선행 대기 수를 적는다(claunch-rlta1) |
+| `excluded-globs` | 에픽 planner 에 `excluded_globs` 키가 있다(`none` 도 기록으로 친다). 없으면 허용 파일 밖 수정이 처음 필요한 범위에서 `milestone outside` 가 unknown 으로 멈추므로, 상세가 `claunch milestone planner --spec <명세> --set excluded_globs=<globs\|none> --by <사람>` 을 안내한다(claunch-rlta1, 사용자 사례 th-6d7a4d) |
 | `planner` | 에픽 planner 의 `server`·`workspace` 로 `GET /w/<workspace>/api/health` 를 planner 토큰(`planner_token.resolve`, 스케줄러가 보내는 것과 같은 값)을 실어 부르고, 15초(`PLANNER_TIMEOUT`) 안에 JSON 2xx 를 받는다(claunch-571cs). milestone-progress 는 첫 호출이 25–90초 걸려 검사 경로로 쓰지 않는다(claunch-ck617). 토큰 없이 JSON 을 받으면(같은 호스트의 gds6) 통과한다 |
 
 - 치환할 값이 비면(에픽이 없어 planner 가 없음 등) 그 점검은 무엇이 비었는지와 함께 실패한다.
@@ -243,6 +245,9 @@ preflight:
   (401 JSON), `응답 지연(시간 초과 15s)`, `연결 불가`, `TLS`, `JSON 이 아닌 응답`, 그 밖의 `HTTP <코드>`.
   토큰 값은 문장에 넣지 않는다. 내장 `milestone` 프리셋의 `planner-server` 행이 이 점검이고 `severity` 는
   기본값(`error`)이라 실패하면 시작을 막는다.
+- 내장 `milestone` 프리셋은 `scopes`·`excluded-globs` 를 `severity: warning` 으로 선언한다. ready 가
+  0 이어도 스케줄러는 시작해서 기다리고, `excluded_globs` 가 없어도 첫 범위는 시작할 수 있기 때문이다.
+  `scopes` 가 보드를 읽지 못하면 그 행만 실패로 그리고 이유를 적는다.
 - `as` 를 준 입력은 실행 본문에서 그 이름으로 와도 받는다(`fleet.normalize_inputs`). 값은 입력
   이름으로 옮겨 검사하고, 루트 런에는 `as` 이름으로 넘긴다(`fleet.run_input`).
 - `milestone-epics` 후보는 planner 블록의 표시용 값 `summary`(`[{key, label, value}]`,
@@ -270,19 +275,21 @@ Fleet 페이지의 **현황** 탭(`#/fleet/status`)은 왼쪽에 실행 기록(4
 status:
   - id: <slug>
     label: <표시 이름>
-    run: milestone | planner     # 데몬이 그리는 내장 보기의 이름
+    run: milestone | planner | workers   # 데몬이 그리는 내장 보기의 이름
     help: <한 줄>
 actions:
   - id: <slug>
     label: <버튼 이름>
-    run: "report <task>" | "select <option>"   # 루트 런의 열린 task·선택지
+    run: "report <task>" | "select <option>" | "input <런 입력>" | "reap <lazy 그룹>"
     help: <한 줄>
 ```
 
 - `run` 은 명령이 아니라 내장 종류의 이름이다. 4a절의 점검과 같은 이유로, 프리셋에 쓴 셸
   명령을 데몬이 실행하는 경로는 없다. `status.run` 은 `fleet.STATUS_KINDS` 중 하나이고
   `milestone`·`planner` 는 `candidates: milestone-epics` 입력이 있어야 한다(명세 이름을 그
-  입력에서 읽는다). `actions.run` 은 `report <task 이름>` 또는 `select <선택지 이름>` 이다.
+  입력에서 읽는다). `workers` 는 `spawn: lazy` 그룹이 있어야 한다. `actions.run` 은
+  `report <task 이름>`, `select <선택지 이름>`, `input <런 입력 이름>`, `reap <lazy 그룹 id>` 이고,
+  `reap` 이 가리키는 그룹은 루트 아래의 `spawn: lazy` 그룹이어야 한다(claunch-rlta1).
 - `milestone`: 범위별 상태 표(`milestone.scope_rows`). 상태는 대기·진행·결정 대기·병합 후보·
   통합됨·실패(미룸) 여섯이고, 담당 워커, 브랜치, 설계 기준 SHA, 설계 run 을 싣는다. 결정 대기
   범위가 있으면 표 위에 배너가 서고, 표 아래에 워커별 배정(`state` 의 `assignments`)이 나온다.
@@ -306,8 +313,30 @@ actions:
   를 보내고, 데몬은 루트 런(scope 에 `~`·`+` 가 없는 런)의 열린 task 를 사람으로 보고하거나
   열린 선택지를 사람으로 고른 뒤 그 세션을 깨운다. 열려 있지 않은 동작은 비활성 버튼과 이유로
   보인다. 에이전트 호출자는 403, 열려 있지 않으면 409.
-- 내장 `milestone` 프리셋은 `scopes`(milestone)·`planner` 현황과 `wake`(스케줄러 깨우기,
-  `report woke`)·`stop`(스케줄러 정지, `select stop`) 동작을 선언한다.
+- `workers`(claunch-rlta1): 이 launch 의 위임(`spawn_delegation.of_launch`, 해지되지 않은 것)이
+  만든 워커 가운데 아직 세션인 것마다 class(`milestone.workers`: idle·active·parked), 쥔 범위,
+  정리 가능 여부(`reapable`, idle 일 때만)와 이유를 싣고(`fleet_status.workers_status`), 위임마다
+  상한·살아 있는 수, 전체 여유(`room`)를 싣는다. 범위 현황을 읽지 못하면 어느 워커도 정리 가능으로
+  표시하지 않는다. 화면은 워커 표를 그리고, 범위를 쥔 워커의 정리 버튼은 비활성 + 이유
+  (「범위를 쥐고 있다: s2(진행 중)」)로 보인다. 워커를 더하는 버튼은 없다 — 워커는 스케줄러가 위임
+  상한까지 만든다(사용자 결정 th-cfea91).
+- `input <이름>`: 사람이 루트 런의 시작 입력을 바꾼다(`runtime.set_input`, caller user — 엔진이
+  `set_by`·형식을 검사한다). 본문은 `{value}` 이고, 화면은 지금 값을 채운 입력 창을 띄운다. 루트
+  런에 그 입력이 없으면 비활성이다. `concurrency`(`fleet_status.CAPPED_INPUT`)를 위임 상한보다 크게
+  바꾸면 409 `{needs_cap: {max, wanted, ceiling, delegation, group}}` 로 답하고 아무것도 쓰지 않는다.
+  화면이 「워커 상한도 함께 올릴까」를 물어 같은 요청을 `cap: true` 로 다시 보내면 입력을 쓴 뒤
+  위임 행의 `max` 를 올리고(`spawn_delegation.set_max`, 행의 `max_changes` 에 기록) 응답에
+  `cap: {delegation, max}` 를 싣는다. 상한은 프리셋 param 의 `max`(`ceiling`, 내장 `milestone` 은 6)를
+  넘지 못한다 — 넘는 값은 확인해도 409 다(사용자 결정 D1, th-cfea91 m-5cbb8540). 입력을 쓰면
+  루트 세션에 `NUDGE_CFLOW2_INPUT_SET` 을 보낸다.
+- `reap <그룹>`: 본문 `{session}`. 그 세션이 이 launch 의 그 그룹 워커이고 `workers` 가
+  `reapable` 로 표시한 경우에만 사람의 kill 로 끝낸다(활성 이슈를 쥔 세션은 데몬의 정리 요청 뒤
+  종료 — `_winding_down`). 아니면 409 와 이유. 에이전트가 스스로 워커를 끝내는 경로는 스케줄러의
+  `kill`(위임 안이면 카드 없음, 4절 `spawn: lazy`)이고 이 동작과 별개다.
+- 내장 `milestone` 프리셋은 `scopes`(milestone)·`planner`·`workers` 현황과 `wake`(스케줄러 깨우기,
+  `report woke`)·`stop`(스케줄러 정지, `select stop`)·`concurrency`(`input concurrency`)·
+  `fail-limit`(`input fail_limit`)·`reap`(`reap w`) 동작을 선언한다. `reap` 은 동작 줄이 아니라
+  워커 표의 행마다 그린다.
 
 ### 4d. 세션 화면의 Fleet 창 (claunch-zjbjs)
 
@@ -364,14 +393,23 @@ docs/milestone.md 「서기 확인 기록이 배정을 막는다」), Fleet 은 
   <무엇이 푸는가>」로 그린다. 보류 사유와 같은 자리다. 서버에 닿지 못한 실행은
   「GDS6 UNREACHABLE — 확인 기록을 읽지 못했다(범위 실패 아님)」, 그 창 안에서 배정된 범위는
   「확인 못 한 채 배정됨 — …」으로 시작한다(`CLERK UNCHECKED` 코멘트가 근거다).
+- **기다리는 사유**(claunch-rlta1, D2 s6451 m-3646f70f): 기록과 함께 서기 대기열
+  `GET /w/<ws>/api/clerk/pending?milestone=<M>` 을 읽어(`planner_http.clerk_pending`) 기다리는 범위마다
+  `reason` 을 단다. 프레임이 `blocked[]`(`{frame_id, error}`)에 있으면 `server_blocked`(서버 막힘,
+  `server_error` 에 그 오류), `harvest[]`·`recheck[]`(프레임 id 문자열 목록, 2026-12-09 shelter-zero M1
+  실측)에 있으면 `clerk_pending`(서기 대기), 둘 다 아니고 기록이 통과가 아니면 `design_stopped`(설계
+  단계에서 멈춤 — 설계가 움직여야 서기가 기록할 것이 생긴다), 대기열을 읽지 못하면 `unknown`(추정하지
+  않는다). `state` 의 `clerk` 가 `reasons`(범위별)·`reason_counts`·`errors`·`queue_state` 를 싣는다.
 - **막힌 이유 한 줄**(4e절): 기다리는 범위가 있으면 `clerk_wait` 이 서고, 메시지가 범위 id 와
-  종류를 싣는다(`s1(open_flags_now)`). 하루 넘게 재확인 없는 열린 짚기가 있거나 서기가
+  종류를 싣고(`s1(open_flags_now)`) 뒤에 「사유: 서버 막힘 n, 설계 단계에서 멈춤 n」과 첫 서버 오류를
+  붙인다. 사유에 `server_blocked`·`design_stopped` 가 있으면 차례는 사람이다. 사유가 그 둘뿐이면 문구는
+  「서기 확인 대기」 대신 「확인 기록 대기 — 서기가 기록할 차례가 아니다」다. 하루 넘게 재확인 없는 열린 짚기가 있거나 서기가
   stopped·absent·unknown 이라 스스로 다시 기록할 수 없으면 차례가 사람으로 바뀐다 — unknown 은
   행(세대)은 있는데 라이브 상태를 읽지 못한 경우라 문구가 「서기 상태를 읽지 못했다(사람이 확인)」다.
   확인 없이 배정된 범위만 남았으면 `clerk_unchecked`(사람 차례)다.
 - **「한 판 확인」 카드**: `check_request` 의 `clerk`(판 번호·서기 세션·닫힌 범위별 문구)를 카드가
   「서기 확인 기록」 목록으로 그리고, 기록을 읽지 못했으면 「기록 없이 승인하게 된다」를 적는다.
-- 읽기는 `planner_http` 의 두 GET(30초 캐시)이고, 창이 다시 그려질 때마다 gds6 를 부르지 않는다.
+- 읽기는 `planner_http` 의 세 GET(기록·세션·대기열, 30초 캐시)이고, 창이 다시 그려질 때마다 gds6 를 부르지 않는다.
 - 시험: `tests/test_milestone_clerk.py`.
 
 

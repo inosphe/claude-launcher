@@ -165,8 +165,9 @@ dependents)으로 거른다 — 워커가 범위 아래에 만든 손자 일감�
 gds6 서기(clerk)는 범위 하나를 설계안에 비추어 확인하고 결과를 gds6 DB 에 남긴다
 (gds6-o6zf.4, CONTRACT clerk-check-results v2). 스케줄러는 **그 기록만 읽는다** — 서기 세션에
 메시지·호출·깨우기를 하지 않고, gds6 DB 파일도 열지 않는다. 읽기는 `planner_http.ENDPOINTS`
-에 더한 GET 두 경로다: `/api/clerk/check-results?milestone=<id>`(기록)와
-`/api/clerk/session?milestone=<id>`(세대와 지금 상태). 30초 TTL 로 재사용한다.
+에 더한 GET 세 경로다: `/api/clerk/check-results?milestone=<id>`(기록),
+`/api/clerk/session?milestone=<id>`(세대와 지금 상태), `/api/clerk/pending?milestone=<id>`(대기열,
+아래 사유 표). 30초 TTL 로 재사용한다.
 
 `claunch milestone state` 가 ready 범위를 아래 종류로 나누어 `clerk_wait` 으로 옮긴다.
 옮겨진 범위는 `ready` 에 없으므로 `next` 가 `wait` 이 되고, `claunch milestone assign` 은 같은
@@ -191,6 +192,22 @@ gds6 서기(clerk)는 범위 하나를 설계안에 비추어 확인하고 결�
 적고 「다음 세대를 시작하라」고 하지 않는다. 열린 짚기가 24시간 넘게 재확인 없이 남거나, 서기가
 stopped·absent·unknown 이라 스스로 다시 기록할 수 없으면 막힌 이유의 차례가 사람으로 바뀐다(`stale_wait`, READER RULES
 addendum 3).
+
+기다리는 범위마다 **사유**도 단다(claunch-rlta1, D2 s6451 m-3646f70f). 기록과 함께 세 번째 GET
+`/api/clerk/pending?milestone=<id>`(서기 대기열)를 읽어 프레임이 어디 있는지 본다. 종류(위 표)와
+사유는 별개의 축이다.
+
+| 사유 | 대기열에서의 자리 | 무엇이 푸는가 |
+|---|---|---|
+| `server_blocked` (서버 막힘) | `blocked[]` 의 `{frame_id, error}` | 서버가 그 범위를 검사하지 못한다 — 사람이 `error` 를 본다 |
+| `clerk_pending` (서기 대기) | `harvest[]` 또는 `recheck[]` (프레임 id 문자열) | 서기의 다음 기록 |
+| `design_stopped` (설계 단계에서 멈춤) | 어디에도 없고 기록이 통과가 아님 | 그 범위의 설계가 움직여야 서기가 기록할 것이 생긴다 |
+| `unknown` (사유 모름) | 대기열을 읽지 못함 | 추정하지 않는다 |
+
+`state` 의 `clerk` 가 `reasons`(범위별), `reason_counts`, `errors`(서버 오류), `queue_state` 를
+싣는다. 스케줄러는 dispatch 의 summary 에 사유별 수를 적고 clerk_wait 를 서기 세션의 문제로
+단정하지 않는다. Fleet 의 막힌 이유 한 줄과 사전 점검 `scopes` 도 같은 수를 보인다(docs/fleet.md
+4a·4f절).
 
 서버에 닿지 못하면 그 범위는 기다리지 않는다 — `GDS6 UNREACHABLE` 이고 **범위 실패로 세지
 않는다**(그 창 안에서 나간 배정은 범위 코멘트와 Fleet 카드에 「확인 못 한 채 배정됨」으로

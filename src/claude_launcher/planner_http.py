@@ -54,7 +54,12 @@ ENDPOINTS = (re.compile(r"^/api/delivery/[^/?#]+$"), re.compile(r"^/api/delivery
              # The clerk session's row and live state (gds6-o6zf.4): the
              # generation and held/stopped/absent a wait card must name as its
              # unlocker (claunch-bf53p READER RULES addendum).
-             re.compile(r"^/api/clerk/session$"))
+             re.compile(r"^/api/clerk/session$"),
+             # The clerk's queue (claunch-rlta1, D2 s6451 m-3646f70f):
+             # ``harvest[]`` / ``recheck[]`` (frame ids the clerk will record)
+             # and ``blocked[]`` ({frame_id, error}: the server cannot check
+             # them). Read to say why a scope waits, never to judge a pass.
+             re.compile(r"^/api/clerk/pending$"))
 #: Seconds one GET may take before the server counts as unreachable.
 TIMEOUT = 3.0
 #: Planner kinds this panel can read.
@@ -413,6 +418,9 @@ def milestone_progress(planner: dict, *, opener: Opener = _open, timeout: float 
 CLERK_RESULTS_PATH = "/api/clerk/check-results"
 #: The clerk session's row and live state: generation, active|stopped, held.
 CLERK_SESSION_PATH = "/api/clerk/session"
+#: The clerk's queue of this milestone (claunch-rlta1): which frames it will
+#: harvest or recheck, and which the server holds as blocked.
+CLERK_PENDING_PATH = "/api/clerk/pending"
 #: Seconds one clerk answer is reused for. The Fleet pane redraws every 30 s
 #: and ``milestone state`` reads the records for the assignment gate, so the
 #: same two GETs are not put on every redraw; a failed answer is kept as long
@@ -463,6 +471,9 @@ def _clerk_fetch(server: str, ws: str, path: str, milestone: str, *,
         if not isinstance(body.get("scopes"), list) or not isinstance(body.get("milestone"), str):
             return {"state": "refused",
                     "error": "the answer is not clerk-check-results v2", "body": None}
+    elif path == CLERK_PENDING_PATH:
+        if not all(isinstance(body.get(k, []), list) for k in ("harvest", "recheck", "blocked")):
+            return {"state": "refused", "error": "the answer is not a clerk queue", "body": None}
     elif "row" not in body:
         return {"state": "refused", "error": "the answer is not a clerk session", "body": None}
     return {"state": "ok", "error": "", "body": body}
@@ -509,6 +520,16 @@ def clerk_session(planner: dict, *, opener: Opener = _open, timeout: float = TIM
     active|stopped) or ``None`` (no generation yet) and ``live`` (the daemon's
     ``status``/``held``/``paused``, or ``None`` when it could not be read)."""
     return _clerk_answer(planner, CLERK_SESSION_PATH, opener=opener, timeout=timeout,
+                         ttl=ttl, clock=clock)
+
+
+def clerk_pending(planner: dict, *, opener: Opener = _open, timeout: float = TIMEOUT,
+                  ttl: float = CLERK_TTL, clock: Callable[[], float] = time.monotonic) -> dict:
+    """The clerk's queue of ``planner.milestone``: ``{state, error, body,
+    cached}`` with the body's ``harvest`` and ``recheck`` (frame ids, read
+    2026-12-09 off shelter-zero M1 as plain strings) and ``blocked``
+    (``{frame_id, error}``)."""
+    return _clerk_answer(planner, CLERK_PENDING_PATH, opener=opener, timeout=timeout,
                          ttl=ttl, clock=clock)
 
 

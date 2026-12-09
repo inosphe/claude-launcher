@@ -65,6 +65,16 @@ def _epic(name, planner, iid="e1", status="open", title="M1"):
             "description": _body(planner)}
 
 
+@pytest.fixture(autouse=True)
+def _milestone_ready(monkeypatch):
+    """The ``scopes`` check reads ``milestone.state``; these fixture boards
+    carry an epic only, so the milestone answers one ready scope unless a
+    test says otherwise (claunch-rlta1)."""
+    monkeypatch.setattr(fleet_preflight.milestone, "state",
+                        lambda board, spec, **kw: {"ready": ["s1"], "clerk_wait": [],
+                                                   "clerk": {"reason_counts": {}}})
+
+
 def _planner(tmp_path, **over):
     repo = tmp_path / "repo"
     repo.mkdir(exist_ok=True)
@@ -73,7 +83,7 @@ def _planner(tmp_path, **over):
     p = {"format": 1, "kind": "gds6", "server": "http://planner.test", "workspace": "w",
          "project": "p", "milestone": "M1", "repo": str(repo), "base_branch": "main",
          "integration_branch": "m1", "command": f"{tool} design",
-         "candidate_test": f"{test} -q"}
+         "candidate_test": f"{test} -q", "excluded_globs": "none"}
     p.update(over)
     return p
 
@@ -101,8 +111,11 @@ def test_the_builtin_presets_carry_a_valid_declaration():
     assert fleet.run_input(fleet.declared_inputs(MILESTONE)[0]) == "spec"
     # claunch-2qae0: no planner.repo row (the repository is the workspace's
     # directory), and the candidate test is a warning that does not block.
+    # claunch-rlta1 adds the scopes and excluded-globs warnings.
     assert [c["id"] for c in MILESTONE["preflight"]] == [
-        "epic", "planner-server", "candidate-test"]
+        "epic", "planner-server", "candidate-test", "scopes", "excluded-globs"]
+    sev = {c["id"]: c.get("severity") for c in MILESTONE["preflight"]}
+    assert sev["scopes"] == sev["excluded-globs"] == "warning"
     assert {c["id"]: c.get("severity") for c in MILESTONE["preflight"]}["candidate-test"] == "warning"
     assert "task_input" not in MILESTONE["root"]
 
@@ -248,7 +261,56 @@ def test_every_check_passes_on_a_ready_milestone(tmp_path):
     board = Board([_epic("sz-M1", _planner(tmp_path))])
     rows = fleet_preflight.preflight(MILESTONE, _launch(), board, http=_ok_http, planner_check=_ok_planner)
     assert [(r["id"], r["ok"]) for r in rows] == [
-        ("epic", True), ("planner-server", True), ("candidate-test", True)], rows
+        ("epic", True), ("planner-server", True), ("candidate-test", True), ("scopes", True),
+        ("excluded-globs", True)], rows
+
+
+def test_zero_ready_scopes_is_a_warning_with_the_clerk_waits_by_reason(tmp_path, monkeypatch):
+    from claude_launcher import milestone
+    monkeypatch.setattr(fleet_preflight.milestone, "state", lambda board, spec, **kw: {
+        "ready": [], "clerk_wait": ["s1", "s2", "s3"], "decision": ["s4"],
+        "clerk": {"reason_counts": {milestone.CLERK_REASON_SERVER: 2,
+                                    milestone.CLERK_REASON_DESIGN: 1}}})
+    rows = {r["id"]: r for r in fleet_preflight.preflight(
+        MILESTONE, _launch(), Board([_epic("sz-M1", _planner(tmp_path))]),
+        http=_ok_http, planner_check=_ok_planner)}
+    row = rows["scopes"]
+    assert row["ok"] is False and row["severity"] == "warning"
+    assert "ready 0 · 서기 확인 대기 3(서버 막힘 2, 설계 단계에서 멈춤 1)" in row["detail"]
+    assert "결정 대기 1" in row["detail"] and "지금 배정할 범위가 없다" in row["detail"]
+    assert fleet_preflight.blocking(list(rows.values())) == []
+
+
+def test_a_board_the_scopes_check_cannot_read_fails_the_warning_only(tmp_path, monkeypatch):
+    def broken(board, spec, **kw):
+        raise RuntimeError("bd exited 1")
+    monkeypatch.setattr(fleet_preflight.milestone, "state", broken)
+    rows = {r["id"]: r for r in fleet_preflight.preflight(
+        MILESTONE, _launch(), Board([_epic("sz-M1", _planner(tmp_path))]),
+        http=_ok_http, planner_check=_ok_planner)}
+    assert rows["scopes"]["ok"] is False and "bd exited 1" in rows["scopes"]["detail"]
+
+
+def test_an_epic_without_excluded_globs_says_how_to_record_them(tmp_path):
+    planner = _planner(tmp_path)
+    del planner["excluded_globs"]
+    rows = {r["id"]: r for r in fleet_preflight.preflight(
+        MILESTONE, _launch(), Board([_epic("sz-M1", planner)]),
+        http=_ok_http, planner_check=_ok_planner)}
+    row = rows["excluded-globs"]
+    assert row["ok"] is False and row["severity"] == "warning"
+    assert "milestone outside 가 unknown 으로 멈춘다" in row["detail"]
+    assert ("claunch milestone planner --spec sz-M1 --set excluded_globs=<globs|none> "
+            "--by <사람>") in row["detail"]
+    assert fleet_preflight.blocking(list(rows.values())) == []
+
+
+def test_recorded_excluded_globs_pass_and_are_shown(tmp_path):
+    rows = {r["id"]: r for r in fleet_preflight.preflight(
+        MILESTONE, _launch(), Board([_epic("sz-M1", _planner(tmp_path, excluded_globs="docs/**"))]),
+        http=_ok_http, planner_check=_ok_planner)}
+    assert rows["excluded-globs"]["ok"] is True
+    assert "docs/**" in rows["excluded-globs"]["detail"]
 
 
 def test_a_missing_epic_fails_the_epic_check_and_what_needs_its_planner(tmp_path):
@@ -337,7 +399,8 @@ def test_an_epic_without_a_planner_command_launches(tmp_path):
         rows = fleet_preflight.preflight(MILESTONE, _launch(), Board([_epic("sz-M1", planner)]),
                                          http=_ok_http, planner_check=_ok_planner)
         assert [(r["id"], r["ok"]) for r in rows] == [
-            ("epic", True), ("planner-server", True), ("candidate-test", True)], rows
+            ("epic", True), ("planner-server", True), ("candidate-test", True), ("scopes", True),
+        ("excluded-globs", True)], rows
 
 
 def test_the_server_and_test_checks_each_fail_on_their_own(tmp_path):
@@ -365,7 +428,8 @@ def test_the_repository_is_the_workspace_and_a_recorded_repo_is_not_read(tmp_pat
     rows = fleet_preflight.preflight(MILESTONE, _launch(), Board([_epic("sz-M1", planner)]),
                                      http=_ok_http, planner_check=_ok_planner, base_dir=str(ws))
     assert [(r["id"], r["ok"]) for r in rows] == [
-        ("epic", True), ("planner-server", True), ("candidate-test", True)], rows
+        ("epic", True), ("planner-server", True), ("candidate-test", True), ("scopes", True),
+        ("excluded-globs", True)], rows
     assert "/home/someone" not in " ".join(r["detail"] for r in rows)
 
 
@@ -489,7 +553,7 @@ def test_a_launch_that_runs_is_recorded_with_its_sessions(home, tmp_path):
         assert rec["workspace"] == "ws" and rec["board"] == ws
         assert rec["sessions"] and rec["mesh"] == out["mesh"]
         # planner-command row gone (claunch-n73rk), planner-repo row gone (claunch-2qae0)
-        assert [c["ok"] for c in rec["preflight"]] == [True] * 3
+        assert [c["ok"] for c in rec["preflight"]] == [True] * 5
     _run(scenario, board)
     lines = fleet_launches.path().read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1 and json.loads(lines[0])["preset"] == "milestone"

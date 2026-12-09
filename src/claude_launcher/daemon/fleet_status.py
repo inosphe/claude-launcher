@@ -93,6 +93,18 @@ def _action_state(action: dict, run: Optional[dict]) -> dict:
             out["why"] = f"지금 {target} 작업이 열려 있지 않다"
         else:
             out.update(available=True, node=task.get("instance") or target)
+    elif verb == "input":
+        # claunch-rlta1: a person writes this start input of the root run
+        # (runtime.set_input, caller user: the engine checks set_by and type).
+        values = run.get("inputs") or {}
+        if target not in values:
+            out["why"] = f"루트 런에 {target} 입력이 없다"
+        else:
+            out.update(available=True, value=values.get(target))
+    elif verb == "reap":
+        # Per worker row (the ``workers`` status says which may go); the
+        # action itself is there while the run is.
+        out.update(available=True, group=target)
     elif verb == "select":
         choice = next((c for c in run.get("choices") or []
                        if any(o.get("name") == target for o in c.get("options") or [])), None)
@@ -167,7 +179,7 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
     planner: dict = {}
     rows: List[dict] = []
     st: dict = {}
-    if kinds & {"milestone", "planner"}:
+    if kinds & {"milestone", "planner", "workers"}:
         # A record from before claunch-dwwyx keeps the value under the run
         # input's name (``spec``); normalize_inputs moves it to ``epic``.
         given = fleet.normalize_inputs(preset or {}, {"inputs": dict(rec.get("inputs") or {})})
@@ -230,6 +242,8 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
             run = run_status(slot["cwd"], slot["scope"])
         except Exception:  # noqa: BLE001 -- an unreadable run is "no run", not a 500
             run = None
+    if "workers" in kinds:
+        out["workers"] = workers_status(rec, st, lookup)
     out["root"] = root["session"] if root else ""
     out["root_run"] = slot
     out["actions"] = [_action_state(a, run) for a in decl["actions"]]
@@ -365,18 +379,37 @@ def _blocker(got: dict, ws: str, public: str, rows: List[dict], step: Optional[d
         # still the person's to look at, but the word must say what happened.
         unread = any(str((r.get("clerk") or {}).get("clerk_state") or "") == "unknown"
                      for r in waiting)
-        turn = "human" if (stale or down or unread) else "agent"
-        word = "서기 확인 대기"
+        # Why each waits (claunch-rlta1, D2): a frame the server lists as
+        # blocked, or one stopped in the design stage, is not the clerk's to
+        # clear -- the wait is the person's whatever the clerk's state.
+        reasons: Dict[str, int] = {}
+        for r in waiting:
+            why = str((r.get("clerk") or {}).get("reason") or milestone.CLERK_REASON_UNKNOWN)
+            reasons[why] = reasons.get(why, 0) + 1
+        not_clerks = {milestone.CLERK_REASON_SERVER, milestone.CLERK_REASON_DESIGN}
+        persons = bool(set(reasons) & not_clerks)
+        turn = "human" if (stale or down or unread or persons) else "agent"
+        word = ("서기 확인 대기" if set(reasons) - not_clerks
+                else "확인 기록 대기 — 서기가 기록할 차례가 아니다")
         if stale:
             word += " — 하루 넘게 재확인 없음"
         elif unread:
             word += " — 서기 상태를 읽지 못했다(사람이 확인)"
         elif down:
             word += " — 서기가 멈춰 있거나 세대가 없다"
+        why_line = ", ".join(f"{milestone.CLERK_REASON_WORDS.get(k, k)} {reasons[k]}"
+                             for k in milestone.CLERK_REASONS if reasons.get(k))
+        errors = sorted({str((r.get("clerk") or {}).get("server_error") or "")
+                         for r in waiting} - {""})
+        message = f"{word}: " + ", ".join(
+            f"{r['id']}({(r.get('clerk') or {}).get('kind') or '?'})" for r in waiting)
+        if why_line:
+            message += f" · 사유: {why_line}"
+        if errors:
+            message += f" · 서버: {errors[0]}"
         return {"stage": "landing", "code": "clerk_wait", "turn": turn,
                 "who": "사람" if turn == "human" else "에이전트",
-                "message": f"{word}: " + ", ".join(
-                    f"{r['id']}({(r.get('clerk') or {}).get('kind') or '?'})" for r in waiting),
+                "message": message, "reasons": reasons,
                 "count": len(waiting), "link": ""}
     unchecked = [r for r in rows if (r.get("clerk") or {}).get("unchecked")]
     if unchecked:
@@ -538,12 +571,99 @@ def members(records: List[dict], *, preset_of: Callable[[dict], Optional[dict]],
     return out
 
 
-def apply_action(action: dict, run_slot: Dict[str, str], *, by: str = "") -> dict:
+#: The run input a delegation's cap bounds (claunch-rlta1, D1 th-cfea91
+#: m-5cbb8540): a concurrency set above the workers cap asks the person to
+#: raise the cap with it -- workers beyond the cap would be cards.
+CAPPED_INPUT = "concurrency"
+
+
+def workers_status(rec: dict, st: dict, lookup: Callable[[str], Optional[dict]]) -> dict:
+    """The ``workers`` status of launch ``rec`` (claunch-rlta1): every worker
+    its delegations made that is still a session, classed by
+    :func:`claude_launcher.milestone.workers` (idle / active / parked) against
+    the milestone state ``st``, and whether a person may end it now
+    (``reapable``: idle -- assignee of no open scope). ``delegations`` carries
+    each row's cap and live count; ``room`` the members still allowed with no
+    card. A state that could not be read makes no worker reapable."""
+    from . import spawn_delegation
+    dels = [d for d in spawn_delegation.of_launch(str(rec.get("id") or ""))
+            if not d.get("revoked")]
+    sessions: List[dict] = []
+    summary: List[dict] = []
+    for d in dels:
+        live = 0
+        for name in d.get("created") or []:
+            info = lookup(name) or {}
+            status = str(info.get("status") or "unknown")
+            if status not in ("exited", "unknown"):
+                live += 1
+            sessions.append({"name": name, "status": status, "workflow": d.get("workflow"),
+                             "group": d.get("group")})
+        summary.append({"id": d.get("id"), "group": d.get("group"), "label": d.get("label"),
+                        "holder": d.get("holder"), "max": int(d.get("max") or 0),
+                        "live": live, "workflow": d.get("workflow")})
+    got = milestone.workers(st or {}, sessions, summary)
+    group_of = {s["name"]: s["group"] for s in sessions}
+    waiting = set((st or {}).get("decision") or []) | set((st or {}).get("held") or [])
+    rows = []
+    for w in got["workers"]:
+        row = {**w, "group": group_of.get(w["session"], ""), "reapable": False, "why": ""}
+        if not st:
+            row["why"] = "범위 현황을 읽지 못해 정리할 수 있는지 판단하지 않는다"
+        elif w["class"] == milestone.WORKER_IDLE:
+            row["reapable"] = True
+        else:
+            row["why"] = "범위를 쥐고 있다: " + ", ".join(
+                f"{x}({'결정 대기·hold' if x in waiting else '진행 중'})" for x in w["scopes"])
+        rows.append(row)
+    return {"rows": rows, "delegations": summary, "room": got["room"],
+            "max": sum(d["max"] for d in summary), "live": sum(d["live"] for d in summary),
+            "concurrency": (st or {}).get("concurrency")}
+
+
+def cap_need(action: dict, value, out: dict) -> Optional[dict]:
+    """``{max, wanted, ceiling, delegation}`` when pressing ``action`` with
+    ``value`` would set :data:`CAPPED_INPUT` above the launch's workers cap;
+    ``None`` otherwise. ``ceiling`` is the preset param's ``max`` (6 for the
+    built-in milestone): the cap is never raised past it."""
+    if action.get("verb") != "input" or action.get("target") != CAPPED_INPUT:
+        return None
+    dels = ((out.get("workers") or {}).get("delegations") or [])
+    if not dels:
+        return None
+    try:
+        wanted = int(value)
+    except (TypeError, ValueError):
+        return None
+    d = dels[0]
+    if wanted <= int(d.get("max") or 0):
+        return None
+    return {"max": int(d.get("max") or 0), "wanted": wanted, "delegation": d.get("id"),
+            "group": d.get("group")}
+
+
+def cap_ceiling(preset: Optional[dict], group: str) -> Optional[int]:
+    """The preset param's ``max`` bounding lazy group ``group``'s cap."""
+    for node in ((preset or {}).get("root") or {}).get("children") or []:
+        if node.get("id") == group and isinstance(node.get("max"), str):
+            spec = ((preset or {}).get("params") or {}).get(node["max"]) or {}
+            return int(spec["max"]) if isinstance(spec.get("max"), int) else None
+        if node.get("id") == group:
+            return int(node.get("max") or 0) or None
+    return None
+
+
+def apply_action(action: dict, run_slot: Dict[str, str], *, by: str = "",
+                 value=None) -> dict:
     """Press ``action`` (an entry of :func:`build`'s ``actions`` that is
-    ``available``) on the root run ``run_slot`` ({cwd, scope}) as a person."""
+    ``available``) on the root run ``run_slot`` ({cwd, scope}) as a person.
+    ``value`` is an ``input`` action's new value."""
     from ..cflow2 import runtime as rt
     cwd, scope = run_slot["cwd"], run_slot["scope"]
     note = f"Fleet 현황 화면에서 사람이 눌렀다({action['id']})" + (f" — {by}" if by else "")
+    if action["verb"] == "input":
+        return rt.set_input(action["target"], value, caller=rt.CALLER_USER,
+                            cwd=cwd, scope=scope)
     if action["verb"] == "report":
         return rt.report(action["node"], "ok", {"event": note}, note,
                          cwd=cwd, scope=scope, by=rt.CALLER_USER)
@@ -707,12 +827,45 @@ def install(app, *, board: Callable[[str], object]) -> None:
         if not action["available"] or not out.get("root_run"):
             return web.json_response({"error": action["why"] or "not available now",
                                       "action": action}, status=409)
-        slot = out["root_run"]
         try:
-            result = await asyncio.to_thread(apply_action, action, slot,
-                                             by=str(actor.get("name") or "web"))
+            body = await request.json() if request.can_read_body else {}
+        except ValueError:
+            return web.json_response({"error": "the body is not JSON"}, status=400)
+        body = body if isinstance(body, dict) else {}
+        who = str(actor.get("name") or "web")
+        if action["verb"] == "reap":
+            return await reap(request, out, action, body, actor)
+        slot = out["root_run"]
+        need = None
+        if action["verb"] == "input":
+            if "value" not in body:
+                return web.json_response({"error": "an input action needs {value}",
+                                          "action": action}, status=400)
+            need = cap_need(action, body["value"], out)
+            if need is not None:
+                rec = await asyncio.to_thread(fleet_launches.get, request.match_info["lid"])
+                need["ceiling"] = cap_ceiling(preset_of(rec or {}), str(need.get("group") or ""))
+                if need["ceiling"] is not None and need["wanted"] > need["ceiling"]:
+                    return web.json_response(
+                        {"error": f"{CAPPED_INPUT} {need['wanted']} 은 워커 상한의 최대값 "
+                                  f"{need['ceiling']} 을 넘는다", "cap": need,
+                         "action": action}, status=409)
+                if body.get("cap") is not True:
+                    # D1: the screen asks, then sends the same press with cap: true.
+                    return web.json_response(
+                        {"error": f"{CAPPED_INPUT} {need['wanted']} 이 워커 상한 {need['max']} 을 "
+                                  "넘는다 — 상한도 함께 올릴지 확인이 필요하다",
+                         "needs_cap": need, "action": action}, status=409)
+        try:
+            result = await asyncio.to_thread(apply_action, action, slot, by=who,
+                                             value=body.get("value"))
         except Exception as exc:  # noqa: BLE001 -- the engine's refusal, said back
             return web.json_response({"error": str(exc), "action": action}, status=409)
+        raised = None
+        if need is not None:
+            from . import spawn_delegation
+            raised = await asyncio.to_thread(spawn_delegation.set_max, need["delegation"],
+                                             need["wanted"], by=who)
         # the press changed the run: the next read builds anew
         answers.pop(request.match_info["lid"], None)
         nudged: list = []
@@ -720,16 +873,57 @@ def install(app, *, board: Callable[[str], object]) -> None:
         if manager is not None:
             from . import api as _api
             from ..cflow2 import runtime as rt
-            msg = (_api.NUDGE_CFLOW2_REPORTED if action["verb"] == "report"
-                   else _api.NUDGE_CFLOW2_PICKED.format(
-                       option=action["target"],
-                       **rt.person_pick_words(result, action["target"])))
+            if action["verb"] == "input":
+                msg = _api.NUDGE_CFLOW2_INPUT_SET.format(
+                    name=action["target"],
+                    value=(result.get("inputs") or {}).get(action["target"], body.get("value")))
+            elif action["verb"] == "report":
+                msg = _api.NUDGE_CFLOW2_REPORTED
+            else:
+                msg = _api.NUDGE_CFLOW2_PICKED.format(
+                    option=action["target"],
+                    **rt.person_pick_words(result, action["target"]))
             try:
                 nudged = await _api._nudge_sessions(manager, slot["cwd"], slot["scope"], msg)
             except Exception:  # noqa: BLE001 -- the move stands; a missed nudge is the timer's
                 nudged = []
-        return web.json_response({"ok": True, "action": action, "status": result.get("status"),
-                                  "nudge_scheduled_sessions": nudged})
+        # set_input answers the run's status payload itself; report/select
+        # wrap it under ``status``.
+        reply = {"ok": True, "action": action,
+                 "status": result if action["verb"] == "input" else result.get("status"),
+                 "nudge_scheduled_sessions": nudged}
+        if raised is not None:
+            reply["cap"] = {"delegation": raised.get("id"), "max": raised.get("max")}
+        return web.json_response(reply)
+
+    async def reap(request, out: dict, action: dict, body: dict, actor: dict):
+        """A person ends one worker of the action's lazy group (claunch-rlta1):
+        only a row the ``workers`` status marks ``reapable`` (assignee of no
+        open scope), through the daemon's kill -- the wind-down of a session
+        holding an active issue included."""
+        name = str(body.get("session") or "")
+        rows = (out.get("workers") or {}).get("rows") or []
+        row = next((r for r in rows if r.get("session") == name), None)
+        if row is None or row.get("group") != action.get("target"):
+            return web.json_response(
+                {"error": f"{name or '(session 없음)'} 은 이 launch 의 "
+                          f"{action.get('target')} 워커가 아니다", "action": action}, status=409)
+        if not row.get("reapable"):
+            return web.json_response({"error": row.get("why") or "지금 정리할 수 없다",
+                                      "action": action, "worker": row}, status=409)
+        manager = app.get("manager")
+        if manager is None:
+            return web.json_response({"error": "no session manager"}, status=503)
+        from . import api as _api
+        session = manager.get(name)
+        if await _api._winding_down(request, session, force=False, by=actor):
+            answers.pop(request.match_info["lid"], None)
+            return web.json_response({"ok": True, "action": action, "session": name,
+                                      "winding_down": True})
+        manager.kill(name, force=False, by=actor)
+        answers.pop(request.match_info["lid"], None)
+        return web.json_response({"ok": True, "action": action, "session": name,
+                                  "killed": True})
 
     async def step_of(request):
         """The launch payload and its human step ``{check}`` (or an error)."""
