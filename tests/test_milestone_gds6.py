@@ -532,21 +532,43 @@ class _Res:
         return False
 
 
-def test_a_redirect_to_a_login_page_is_refused_with_the_login_guidance():
-    req_url = "http://gds6.invalid/w/ws/api/delivery/run.a"
-    req = planner_http.urllib.request.Request(req_url, method="GET")
+def test_a_redirect_to_a_login_page_is_refused_with_the_login_guidance(monkeypatch):
+    monkeypatch.setattr(planner_http, "auth_headers", lambda: {"Authorization": "Bearer t"})
     with pytest.raises(planner_http.Refused) as exc:
-        planner_http._request(req, 1, lambda r, t: _Res("http://gds6.invalid/login"))
+        milestone_gds6.call("http://gds6.invalid", "ws", "GET", "/api/delivery/run.a",
+                            opener=lambda r, t: _Res("http://gds6.invalid/login"))
     assert "로그인으로 돌려보냈다" in str(exc.value) and "bearer_passthrough" in str(exc.value)
 
 
-def test_a_bare_3xx_error_is_the_login_guidance_too():
+def test_a_bare_3xx_error_is_the_login_guidance_too(monkeypatch):
     import urllib.error
-    req = planner_http.urllib.request.Request("http://gds6.invalid/w/ws/api/delivery", method="GET")
+    monkeypatch.setattr(planner_http, "auth_headers", lambda: {"Authorization": "Bearer t"})
 
     def opener(r, t):
         raise urllib.error.HTTPError(r.full_url, 302, "Found", {}, None)
 
     with pytest.raises(planner_http.Refused) as exc:
-        planner_http._request(req, 1, opener)
+        milestone_gds6.call("http://gds6.invalid", "ws", "GET", "/api/delivery/run.a", opener=opener)
     assert exc.value.status == 302 and "로그인으로 돌려보냈다" in str(exc.value)
+
+
+def test_the_login_guidance_says_whether_a_token_was_configured(monkeypatch):
+    def refuse_login():
+        with pytest.raises(planner_http.Refused) as exc:
+            milestone_gds6.call("http://gds6.invalid", "ws", "GET", "/api/delivery/run.a",
+                                opener=lambda r, t: _Res("http://gds6.invalid/login"))
+        return str(exc.value)
+
+    monkeypatch.setattr(planner_http, "auth_headers", lambda: {})
+    assert "토큰이 설정되지 않았다" in refuse_login()
+    monkeypatch.setattr(planner_http, "auth_headers", lambda: {"Authorization": "Bearer t"})
+    assert "설정된 토큰이 relay·서버의 인증을 통과하지 못했다" in refuse_login()
+
+
+def test_the_shared_request_still_follows_a_redirect_outside_the_wrapper(monkeypatch):
+    # The daemon's fleet, scheduler and preflight paths call the shared
+    # request without the flag: a redirect is followed as before, not refused.
+    monkeypatch.setattr(planner_http, "auth_headers", lambda: {})
+    req = planner_http.urllib.request.Request("http://gds6.invalid/w/ws/api/delivery/run.a", method="GET")
+    body = planner_http._request(req, 1, lambda r, t: _Res("http://gds6.invalid/moved", body=b'{"ok": 1}'))
+    assert body == {"ok": 1}

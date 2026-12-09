@@ -78,7 +78,7 @@ def call(server: str, workspace: str, method: str, path: str, body: Optional[dic
     if data is not None:
         headers["content-type"] = "application/json"
     req = urllib.request.Request(url, method=method, data=data, headers=headers)
-    return planner_http._request(req, timeout, opener)
+    return planner_http._request(req, timeout, opener, refuse_redirect=True)
 
 
 
