@@ -148,6 +148,28 @@ def test_the_child_body_takes_its_placement_from_the_row(home):
     assert row["id"] in body["task"]
 
 
+def test_the_row_carries_the_groups_prompt_packs_to_the_child(home):
+    """claunch-po8mi: the packs the launch's preset chose for the group are
+    the row's, so a worker made later opens with them; the agent cannot add
+    its own -- ``prompt_packs`` in its body is outside the delegation."""
+    row = _row(prompt_packs=["beads"])
+    assert sd.get(row["id"])["prompt_packs"] == ["beads"]
+    body = sd.child_body(row, {"workflow": "milestone-worker-v2"}, name="spec-fleet-m-w1")
+    assert body["prompt_packs"] == ["beads"]
+    assert "prompt_packs" not in sd.child_body(_row(), {"workflow": "milestone-worker-v2"},
+                                               name="spec-fleet-m-w2")
+    assert "prompt_packs" in sd.body_refusal({"workflow": "milestone-worker-v2",
+                                              "prompt_packs": ["beads"]})
+
+
+def test_a_row_recorded_before_packs_gives_none(home):
+    """A row an older launch recorded has no ``prompt_packs``: its workers
+    open as before, and the row is not filled in after the fact."""
+    row = {k: v for k, v in _row().items() if k != "prompt_packs"}
+    assert "prompt_packs" not in sd.child_body(row, {"workflow": "milestone-worker-v2"},
+                                               name="spec-fleet-m-w1")
+
+
 def test_a_member_name_skips_taken_ones(home):
     row = _row()
     taken = {"spec-fleet-m-w1", "spec-fleet-m-w2"}

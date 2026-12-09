@@ -1214,6 +1214,10 @@ class Importer:
         a = self.agents[act["agent"]]
         if act.get("subroles"):
             body["subroles"] = act["subroles"]
+        if a.get("prompt_packs"):
+            # The packs a Fleet preset node names (claunch-po8mi), read by
+            # every creation path (api._session_prompt_packs).
+            body["prompt_packs"] = list(a["prompt_packs"])
         for key in ("profile", "model"):
             if a.get(key):
                 body[key] = a[key]

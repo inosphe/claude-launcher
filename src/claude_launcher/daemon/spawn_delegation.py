@@ -119,6 +119,9 @@ def record(*, launch: str, holder: str, group: dict, by: str,
            "workspace": str(group.get("workspace") or ""),
            "worktree": str(group.get("worktree") or ""),
            "profile": str(group.get("profile") or ""), "model": str(group.get("model") or ""),
+           # The packs the launch's node named (claunch-po8mi). A row written
+           # before the key existed has none, and is not filled in later.
+           "prompt_packs": [str(p) for p in group.get("prompt_packs") or []],
            "by": by, "by_actor": dict(by_actor or {}), "at": _now(),
            "created": [], "revoked": "", "revoked_at": ""}
     with _LOCK:
@@ -284,6 +287,10 @@ def child_body(row: dict, body: dict, *, name: str) -> dict:
     for key in ("profile", "model"):
         if row.get(key):
             out[key] = row[key]
+    if row.get("prompt_packs"):
+        # From the row the person approved, never from the agent's body
+        # (``prompt_packs`` is not in ALLOWED: asked for, it goes to the card).
+        out["prompt_packs"] = list(row["prompt_packs"])
     if not out.get("task"):
         out["task"] = (f"{row.get('label') or row.get('group')} — {row['holder']} 가 Fleet 위임"
                        f"({row['id']})으로 만든 {row['workflow']} 세션이다. 일은 부모가 배정한다.")

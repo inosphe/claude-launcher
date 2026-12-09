@@ -1052,3 +1052,44 @@ def test_routes_keep_on_demand_packs_out_of_openings_and_send_them_later(home, t
             await client.close()
 
     asyncio.run(run())
+
+
+def test_a_fleet_launched_child_opens_with_its_nodes_packs(home, tmp_path):
+    """claunch-po8mi: a member the fleet launch makes (``spawn_child_as_person``,
+    the body ``workspec_import._spawn_body`` writes from the preset node's
+    ``prompt_packs``) opens with those packs."""
+    from claude_launcher.daemon import api as api_mod
+
+    _register_py_harness()
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    workspaces.add(str(ws), "proj")
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        client = await _serve(mgr, MeshManager(mgr, root=tmp_path / "mesh"))
+        seen, restore = _spy_openings()
+        try:
+            resp = await client.post("/api/sessions", headers=BEARER, json={
+                "name": "root", "profile": "py", "cwd": str(ws), "task": "lead",
+                "beads": False, "prompt_packs": ["beads"]})
+            assert resp.status == 201, await resp.json()
+            assert "# claunch prompt pack: beads" in seen["root"]
+            status, doc = await api_mod.spawn_child_as_person(
+                client.server.app, "root",
+                {"name": "member", "task": "work", "beads": False, "prompt_packs": ["beads"]},
+                actor={"kind": "user", "via": "web"})
+            assert status == 201, doc
+            assert "beads" in doc["prompt_packs"]
+            assert "# claunch prompt pack: beads" in seen["member"]
+            status, doc = await api_mod.spawn_child_as_person(
+                client.server.app, "root", {"name": "plain", "task": "work", "beads": False},
+                actor={"kind": "user", "via": "web"})
+            assert status == 201, doc
+            assert "# claunch prompt pack: beads" not in seen["plain"]
+        finally:
+            restore()
+            await mgr.shutdown_all()
+            await client.close()
+
+    asyncio.run(run())

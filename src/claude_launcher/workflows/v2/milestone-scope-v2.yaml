@@ -206,7 +206,9 @@ nodes:
            사람 몫과 무관한 부분은 계속 구현·시험한다. 남은 일이 전부 답에 걸리면 턴을
            끝내고 기다린다. 범위를 반납하거나 blocked 로 보고하지 않는다 — 다른 범위는
            스케줄러가 다른 워커에 배정해 계속 돈다.
-        5) 답이 오면 반영하고 `claunch milestone hold ${params.issue} --spec ${params.spec}
+        5) 답이 오면 반영하기 전에 범위 일감에 DECISION 코멘트를 쓴다(milestone-worker-v2 의
+           「결정 기록」 — 첫 줄 `DECISION: <스레드 id>/<답 메시지 id> — <요지>`, 질문·배경·
+           선택지 전부·고른 답 원문과 해석·결정자·바뀌는 것, claunch-po8mi). 그다음 반영하고 `claunch milestone hold ${params.issue} --spec ${params.spec}
            --release --reason "user answered: <답 요지> (thread <th-id>)"` 를 부른다 — hold 를
            걸 때와 같은 스레드 id 를 인용한다(데몬이 스케줄러를 깨운다). 결과
            보고는 release 뒤에만 한다. 사람이 에디터에서 할 일이 보고 시점에 남아 있고 그

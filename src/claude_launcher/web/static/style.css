@@ -14490,6 +14490,9 @@ a.category-ref:hover { text-decoration: underline; }
 .fl-kind { margin-left: auto; font-size: 10.5px; color: color-mix(in srgb, var(--k) 70%, var(--fl-text)); font-weight: 650; }
 .fl-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
 .fl-chip { font-size: 10.5px; padding: 0 7px; border-radius: 999px; border: 1px solid var(--fl-border); color: var(--fl-muted); white-space: nowrap; }
+.fl-packs { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.fl-pack { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
+.fl-pack-unknown { color: var(--fl-danger, #c0392b); }
 .fl-rel-independent { color: color-mix(in srgb, var(--fl-independent) 70%, var(--fl-text)); border-color: color-mix(in srgb, var(--fl-independent) 45%, transparent); }
 .fl-rel-stacked { color: color-mix(in srgb, var(--fl-stacked) 70%, var(--fl-text)); border-color: color-mix(in srgb, var(--fl-stacked) 45%, transparent); }
 .fl-issue-lane { color: var(--fl-text); }

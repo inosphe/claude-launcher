@@ -35,6 +35,14 @@ description: >-
 #   재배정 없음, 워커 parked) 다른 범위는 다른 워커에게 배정해 계속한다. 이 세션이
 #   묻는 것은 마일스톤 수준의 판단(허용 파일 밖, 채택, 설계 거절·결정 대기, 범위 밖
 #   전제, partial 처분)이다.
+# · 일감 추가 권한(claunch-po8mi, 사용자 결정 th-acf77d m-6b4287c1, 2026-12-09): 이 세션은
+#   사용자 결정 없이 마일스톤 에픽 아래에 범위(에픽의 직계 task)를 만들고 배정할 수 있다.
+#   만들 때마다 에픽에 `MILESTONE SCOPE ADDED: <새 범위 id> — <사유>` 코멘트를 남긴다 —
+#   사용자가 보드에서 「왜 이 범위가 생겼나」를 찾는 자리다. 워커는 자기 범위 아래에만 하위
+#   일감을 만든다(손자라 배정되지 않는다). 열린 하위 일감이 있는 범위는 integrate 가 held
+#   (stage subissues)로 답한다.
+# · 결정 기록(claunch-po8mi, 사용자 th-acf77d m-9f094239, 근거 사례 th-32be5d): 사용자의 답을
+#   받으면 그 답대로 처리하기 전에 DECISION 코멘트를 쓴다(아래 hold 의 「결정 기록」).
 # 여러 호스트 (claunch-u5ql1, 사용자 th-1ee7a9 2026-11-17)
 # · 한 마일스톤의 scope 들을 여러 호스트(D06, D09, …)에서 동시에 돌린다. scope 마다 실행
 #   호스트를 정하고 그 호스트의 현지 sub-lead(milestone-host-v2)에 메시로 넘긴다. sub-lead 가
@@ -304,6 +312,12 @@ nodes:
                update <범위> --status open` 으로 claim 을 풀고(assignee 는 그대로) 알려 달라」고 보내고, 답이
                오면 같은 integrate 를 다시 부른다. 스케줄러가 assignee 를 바꾸거나 `--force`·
                `unclaim` 을 쓰지 않는다. holder 가 이미 끝난 세션이면 사용자에게 묻는다.
+             · held 의 stage subissues: 범위 아래에 워커가 만든 하위 일감이 열려 있다(subissues 에
+               id·상태, claunch-po8mi). 시험·병합을 하지 않았고 세지 않았다. 범위의 워커에게 그
+               목록과 출력의 commands 를 보낸다: 끝낸 하위 일감은 `claunch beads close <id>` 로 닫고,
+               남긴 일이 있으면 그 하위 일감을 닫은 뒤 partial 로 다시 보고하라고. 답이 오면 같은
+               integrate 를 다시 부른다. 스케줄러가 하위 일감을 대신 닫거나 에픽 직속으로 옮기지
+               않는다 — 남은 일은 partial 처분(아래 hold 카드)의 후속 범위로 받는다.
              · stage board-close: 시험이 통과하고 통합 브랜치를 옮긴 뒤 보드가 범위 닫기를
                거절했다(claunch-bcbtp). 명령이 통합 브랜치를 옮기기 전 HEAD 로 되돌렸고(reverted),
                assignee 도 되돌렸다. 범위 실패로 세지 않았다. error 를 사용자 thread 에 알리고,
@@ -360,6 +374,19 @@ nodes:
            답하고 state 가 배정하지 않는다. 답이 오고 그 답대로 처리했을 때 `--release
            --reason "<답 요지>"`. 사용자의 답을 기다리는 동안 그 범위의 integrate·닫기를
            다시 시도하지 않는다.
+         · 결정 기록(claunch-po8mi, 사용자 th-acf77d m-9f094239): 사용자의 답을 받으면(hold
+           카드의 thread_ask, 다른 스레드의 일반 메시지로 온 답 모두) 그 답대로 처리하기
+           **전에**(워커에게 전하기, adopt, --clear, --release, 후속 범위 만들기 전에) DECISION
+           코멘트 하나를 쓴다 — 범위에 대한 질문이면 그 범위 일감에, 에픽 설정·통합 브랜치·
+           마일스톤 기록에 대한 질문이면 에픽에: `claunch beads comments add <범위 또는 에픽>
+           "<본문>"`. 첫 줄은 `DECISION: <스레드 id>/<답 메시지 id> — <한 줄 요지>` 로 고정한다.
+           본문에는 여섯 항목을 적는다 — 질문(스레드 id·질문 메시지 id), 배경(무엇이 왜
+           막혔나), 선택지 전부(권장안 표시 포함), 고른 답(원문 그대로 인용하고, 답을 해석했으면
+           그 해석을 나란히 적는다 — 예: 「(가)로 해석」), 결정자(답한 사람), 이 결정이 바꾸는
+           것(파일·동작·후속 범위). 질문 하나에 코멘트 하나이고, 같은 `<스레드 id>/<답 메시지
+           id>` 의 DECISION 이 이미 있으면 다시 쓰지 않는다. 워커가 직접 물은 질문(USER ASK)은
+           워커가 쓴다 — 이 세션은 같은 결정을 다시 쓰지 않는다. integrate 결과 처리(partial·
+           older·deferred 처분)와 마일스톤 보고는 그 DECISION 첫 줄을 근거로 인용한다.
          · 워커의 사용자 질문(`USER ASK <범위> <th-id> — <요지>`, 또는 state 에 그 범위의
            HOLD 코멘트가 `HOLD: user: <요지> (thread <th-id>) (by <그 범위의 assignee 워커>)`
            로 서 있다 — by 와 스레드 id 로 이 세션의 hold 와 가른다, claunch-2h20a): 범위
@@ -385,7 +412,8 @@ nodes:
            사람에게 다시 일을 넘기지 않도록 스케줄러 몫은 스케줄러가 끝까지 한다.
            예 — 기능 미완(partial)의 「후속 이슈로 분리」: 스케줄러가 남은 일로
            `claunch beads create "<제목>" --type task --parent <에픽>` 으로 후속
-           범위를 만들고, 「한 판 확인」이 그것도 기다리도록 `claunch beads dep add
+           범위를 만들고(에픽에 `MILESTONE SCOPE ADDED: <새 id> — partial 후속: <원 범위>`
+           를 남긴다), 「한 판 확인」이 그것도 기다리도록 `claunch beads dep add
            <확인 chore> <새 id> -t blocks` 를 건 뒤, `--release` 하고 이 범위를
            `--partial` 없이 integrate 해서 닫는다(병합되면 범위 종료까지 스케줄러의
            몫이다). 후속 범위는 다음 배정 때 ready 에 든다. 다른 선택지 예: 「같은
@@ -473,6 +501,15 @@ nodes:
            로 닫지 않는다). 워커가 in_progress 로 쥔 범위면 그 워커와 먼저 맞추고 다시 부른다.
            dry-run 의 errors 에 predicted 가 있으면 실제 실행이 그 자리에서 멈출 것이다.
            범위를 옮기는 판단은 하지 않는다 — gds6 배치가 정본이다.
+         · 스케줄러 판단의 범위 추가(claunch-po8mi, 사용자 결정 th-acf77d m-6b4287c1): 마일스톤을
+           끝내는 데 필요한 일이 어느 범위에도 없으면(partial 의 남은 일, 워커가 요청한 에픽 직속
+           일 등) 사용자에게 묻지 않고 `claunch beads create "<제목>" --type task --parent <에픽>`
+           으로 범위를 만들고 배정한다. 만든 직후 에픽에 `MILESTONE SCOPE ADDED: <새 범위 id> —
+           <사유>` 코멘트 하나를 남긴다(사유에는 그 일이 나온 곳: 원 범위·워커 보고·DECISION
+           첫 줄). 「한 판 확인」 chore 가 이미 있으면 `claunch beads dep add <확인 chore> <새 id>
+           -t blocks` 를 건다. 확인 chore 가 없으면(아직 만들지 않았거나 이미 닫혔다) blocks 를
+           건너뛴다. 워커가 자기 범위 아래에 만든 하위 일감은 범위가 아니다 — 옮기지
+           않는다.
          · 사용자의 추가 요청(「이것도 마일스톤에 넣어 달라」는 지시, claunch-pirmt):
            `claunch milestone request open --spec ${data.inputs.spec} --text "<요청 그대로>"
            --thread <요청이 온 thread> --by <요청한 사람> --json` 으로 에픽에 연다. opened 가

@@ -59,7 +59,7 @@ _TOP = {"fleet", "name", "title", "description", "params", "root",
         "inputs", "preflight", "status", "actions"}
 _NODE = {"id", "kind", "label", "count", "handle", "workflow", "inputs",
          "issue", "profile", "tier", "model", "task", "task_input", "children",
-         "spawn", "max"}
+         "spawn", "max", "prompt_packs"}
 #: How a child group's members come to exist (claunch-rlta1). ``lazy``: the
 #: launch starts none of them. The group's parent -- the root -- holds a spawn
 #: delegation instead: it may make up to ``max`` members of the group's
@@ -315,6 +315,7 @@ root:
   handle: sched
   workflow: milestone-scheduler-v2
   issue: none
+  prompt_packs: [beads]
   children:
     - id: w
       kind: worker
@@ -324,6 +325,7 @@ root:
       handle: "w{n}"
       workflow: milestone-worker-v2
       issue: pending
+      prompt_packs: [beads]
 """}
 
 
@@ -388,6 +390,7 @@ def validate(doc: dict) -> List[str]:
         errs.append("root: the tree's root group is required")
         return errs
     ids: set = set()
+    known: List[str] = []
 
     def walk(node, path: str, depth: int, parent_kind: str,
              parent_issue: bool) -> None:
@@ -407,6 +410,10 @@ def validate(doc: dict) -> List[str]:
         for key in ("label", "handle", "workflow", "profile", "tier", "model", "task"):
             if node.get(key) is not None and not isinstance(node[key], str):
                 errs.append(f"{where}.{key}: must be a string")
+        if node.get("prompt_packs") is not None:
+            if not known:
+                known.extend(offerable_packs())
+            errs.extend(_pack_errors(node, where, known))
         kind = node.get("kind", "worker")
         if kind not in KINDS:
             errs.append(f"{where}.kind: one of {', '.join(KINDS)}")
@@ -480,6 +487,39 @@ def validate(doc: dict) -> List[str]:
     return errs
 
 
+def offerable_packs() -> List[str]:
+    """The pack ids a node's ``prompt_packs`` may name (claunch-po8mi): the
+    packs claunch ships that an opening may carry -- not the on-demand ones.
+    A preset belongs to no workspace, so a pack only a workspace holds is not
+    one; such a pack reaches its sessions by the workspace's own delivery."""
+    from . import prompt_packs
+    return [p.id for p in prompt_packs.catalog() if not p.on_demand]
+
+
+def _pack_errors(node: dict, where: str, known: List[str]) -> List[str]:
+    """The problems of a node's ``prompt_packs`` (claunch-po8mi)."""
+    packs = node.get("prompt_packs")
+    if packs is None:
+        return []
+    if not isinstance(packs, list) or not all(isinstance(p, str) for p in packs):
+        return [f"{where}.prompt_packs: a list of prompt pack ids"]
+    errs: List[str] = []
+    unknown = [p for p in packs if p not in known]
+    if unknown:
+        errs.append(f"{where}.prompt_packs: unknown prompt pack(s) {', '.join(unknown)} "
+                    "(the offerable ids are GET /api/prompt-packs' catalog less on_demand_packs)")
+    dup = sorted({p for p in packs if packs.count(p) > 1})
+    if dup:
+        errs.append(f"{where}.prompt_packs: {', '.join(dup)} named twice")
+    return errs
+
+
+def node_packs(node: dict) -> List[str]:
+    """A node's ``prompt_packs``, as a list (empty when it names none)."""
+    packs = node.get("prompt_packs")
+    return [str(p) for p in packs] if isinstance(packs, list) else []
+
+
 def _lazy_errors(node: dict, where: str, depth: int, params: dict) -> List[str]:
     """The problems of a ``spawn: lazy`` group (claunch-rlta1)."""
     errs: List[str] = []
@@ -530,6 +570,7 @@ def delegations(doc: dict, given: Optional[dict] = None) -> List[dict]:
                     "max": params[cap] if isinstance(cap, str) else int(cap or 0),
                     "max_param": cap if isinstance(cap, str) else "",
                     "handle": node.get("handle") or "{id}{n}",
+                    "prompt_packs": node_packs(node),
                     "root_workflow": str(root.get("workflow") or
                                          workspec.KINDS[root.get("kind", "worker")][1])})
     return out
@@ -828,6 +869,7 @@ def shape(doc: dict, given: Optional[dict] = None) -> List[dict]:
              "workflow": m["node"].get("workflow")
              or workspec.KINDS[m["node"].get("kind", "worker")][1],
              "relation": str((m["node"].get("inputs") or {}).get("relation") or ""),
+             "prompt_packs": node_packs(m["node"]),
              "issue": m["node"].get("issue", "lane") if m["depth"] == 0 else
              ("none" if m["node"].get("kind") == "reviewer"
               else m["node"].get("issue", "pending"))}
@@ -847,7 +889,8 @@ def groups(doc: dict) -> List[dict]:
                     if depth else 1,
                     "lazy": is_lazy(node),
                     "profile": node.get("profile") or "",
-                    "tier": node.get("tier") or "", "model": node.get("model") or ""})
+                    "tier": node.get("tier") or "", "model": node.get("model") or "",
+                    "prompt_packs": node_packs(node)})
         for child in node.get("children") or []:
             walk(child, depth + 1, node["id"])
 
@@ -1102,6 +1145,8 @@ def expand(doc: dict, launch: dict, *, tiers: Optional[TierLookup] = None) -> di
             agent["model"] = model
         if node.get("inputs"):
             agent["inputs"] = dict(node["inputs"])
+        if node_packs(node):
+            agent["prompt_packs"] = node_packs(node)
         if m["depth"] == 0 and node.get("task_input"):
             # The opening task's first line is a start input of the root's run
             # (the milestone preset: the spec name).
@@ -1150,6 +1195,7 @@ def expand(doc: dict, launch: dict, *, tiers: Optional[TierLookup] = None) -> di
                      "label": node.get("label") or m["group"],
                      "workflow": agent.get("workflow") or workspec.KINDS[kind][1],
                      "relation": str((node.get("inputs") or {}).get("relation") or ""),
+                     "prompt_packs": node_packs(node),
                      "profile": profile, "model": model,
                      "inherits": not profile and m["depth"] > 0,
                      "tier": tier, "issue": mode,

@@ -12,6 +12,15 @@ description: >-
 # 첫 범위가, spec 에 명세 이름이 실려 오고, 스케줄러는 만든 직후 그 범위를 이 세션에 assign 한다.
 # 범위를 쥐지 않은 채 남으면 스케줄러가 정리(kill)한다. 시작 입력이 비어 있으면(옛 launch 가
 # 띄운 워커, hosts 의 sub-lead 가 띄운 워커) 첫 범위는 배정 메시지로 온다.
+#
+# 일감 추가 권한 (claunch-po8mi, 사용자 결정 th-acf77d m-6b4287c1, 2026-12-09): 에픽 아래에
+# 범위를 더하는 것은 스케줄러의 권한이다. 워커는 자기에게 배정된 범위 아래에 하위 일감을
+# 제한 없이 만들 수 있다(`--parent <범위>`). 하위 일감은 에픽의 손자라 배정 대상(ready)에 들지
+# 않고, 열린 하위 일감이 있으면 integrate 가 held(stage subissues)로 답한다.
+#
+# 결정 기록 (claunch-po8mi, 사용자 th-acf77d m-9f094239, 근거 사례 th-32be5d): 사용자의 답을
+# 받으면 그 답대로 작업하기 전에 범위 일감에 DECISION 코멘트를 쓴다. 범위 이슈만 읽어도
+# 무엇을 왜 그렇게 정했는지 알 수 있어야 한다 — th-32be5d 에서는 답 두 개가 스레드에만 남았다.
 default_role: worker
 inputs:
   issue:
@@ -77,6 +86,21 @@ nodes:
          ASK` 한 줄 → 그 일감만 보류하고 범위의 나머지는 계속 → 답이 오면 반영하고
          release. 한 워커는 한 번에 한 범위만 쥔다. 기다리는 동안 다른 범위는 스케줄러가
          다른 워커에 배정한다 — 이 워커는 범위를 반납하지 않는다.
+         결정 기록: 사용자의 답을 받으면(이 워커의 thread_ask·flow_nudge, 다른 스레드의 일반
+         메시지로 온 답, 또는 스케줄러가 전해 온 답) 그 답대로 작업하기 전에 범위 일감에
+         DECISION 코멘트 하나를 쓴다: `claunch beads comments add ${data.scope.issue}
+         "<본문>"`. 첫 줄은 `DECISION: <스레드 id>/<답 메시지 id> — <한 줄 요지>` 로 고정한다.
+         본문에는 여섯 항목을 적는다 — 질문(스레드 id·질문 메시지 id), 배경(무엇이 왜
+         막혔나), 선택지 전부(권장안 표시 포함), 고른 답(원문 그대로 인용하고, 답을 해석했으면
+         그 해석을 나란히 적는다 — 예: 「(가)로 해석」), 결정자(답한 사람, 스케줄러가 전했으면
+         그 사실도), 이 결정이 바꾸는 것(파일·동작·후속 범위). 질문 하나에 코멘트 하나다.
+         같은 `<스레드 id>/<답 메시지 id>` 의 DECISION 이 이미 있으면 다시 쓰지 않는다. 답이
+         오기 전에는 쓰지 않는다(질문은 HOLD 코멘트가 이미 남긴다).
+         하위 일감: 범위를 나눠 일하려면 `claunch beads create "<제목>" --type task --parent
+         ${data.scope.issue}` 로 하위 일감을 개수 제한 없이 만든다. 끝낸 하위 일감은 그때
+         `claunch beads close <id> --reason "<무엇으로 닫았나>"` 로 닫는다. 에픽 직속 범위(다른
+         워커가 받을 일)가 필요하면 만들지 않고 스케줄러에게 요청한다 — 범위 추가는
+         스케줄러의 권한이다.
       3. 옮긴다: 돌아온 call_result 의 outcome 이 ok 면 value 를 그대로 이 작업의 ok
          보고로, blocked 면 blocked 보고로 낸다. fail 이면 스케줄러에게 실패 요지를
          보내고(`claunch milestone fail` 은 스케줄러가 부른다) fail 로 보고한다.
@@ -103,7 +127,12 @@ nodes:
       컨텍스트 사용량·세부 일감 수(직전 scope 보고). 설계 기준 SHA 를 통합 끝이나 작업 출발점으로
       채워 넣지 않는다.
       blocked 였으면 선행 이슈 id 를, fail 이었으면 실패 요지를 보낸다. 같은 내용을
-      범위 일감에 코멘트 하나로 남긴다(`SCOPE REPORT`).
+      범위 일감에 코멘트 하나로 남긴다(`SCOPE REPORT`). 이 범위에 DECISION 코멘트가 있으면
+      SCOPE REPORT 가 그 첫 줄(`DECISION: <스레드 id>/<메시지 id> — <요지>`)을 근거로 인용한다.
+      보내기 전에 이 범위의 하위 일감(`--parent ${data.scope.issue}` 로 만든 것)이 모두 닫혔는지
+      본다: 끝낸 것은 닫는다. 남긴 일이 있으면 그 하위 일감을 `--reason "partial: <남긴 일>"` 로
+      닫고 partial 로 보고해, 남은 일을 스케줄러의 처분(후속 범위)에 넘긴다. 열린 하위
+      일감이 남아 있으면 integrate 는 병합하지 않고 held(stage subissues)로 답한다.
       보내기 전에 자기 범위의 claim 을 푼다: `claunch beads update ${data.scope.issue} --status
       open` 을 이 세션이 직접 부른다(claunch-5vnz8). assignee 는 비우지 않는다 — 배정된 채로
       SCOPE REPORT 가 있어야 스케줄러의 state 가 이 범위를 병합 후보(candidate)로 보고, 비우면

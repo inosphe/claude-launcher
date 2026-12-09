@@ -102,7 +102,7 @@ globalThis.FleetPage = (() => {
 
   // ----------------------------------------------------------------- state
   let meta = null;             // /api/fleet/presets
-  let catalog = { profiles: [], projects: [], workspaces: [], meshes: [] };
+  let catalog = { profiles: [], projects: [], workspaces: [], meshes: [], packs: [] };
   let tab = "launch";
   let loadError = "";
   let sequence = 0, timer = null;
@@ -137,9 +137,9 @@ globalThis.FleetPage = (() => {
   async function load({ quiet = false } = {}) {
     loadError = "";
     try {
-      const [presets, profiles, projects, workspaces, meshes] = await Promise.all([
+      const [presets, profiles, projects, workspaces, meshes, packs] = await Promise.all([
         call("/api/fleet/presets"), call("/api/profiles"), call("/api/projects"),
-        call("/api/workspaces"), call("/api/mesh?view=rail"),
+        call("/api/workspaces"), call("/api/mesh?view=rail"), call("/api/prompt-packs"),
       ]);
       if (!presets.ok) throw new Error(presets.body.error || `HTTP ${presets.status}`);
       meta = presets.body;
@@ -148,6 +148,7 @@ globalThis.FleetPage = (() => {
         projects: (projects.body.projects || []).filter(p => !p.is_default || p.default_workspace),
         workspaces: (workspaces.body.workspaces || []).map(w => w.name),
         meshes: (meshes.body.meshes || []).map(m => m.name),
+        packs: offerablePacks(packs.ok ? packs.body : {}),
       };
       if (quiet) return;
       if (!presetRow(L.preset)) tabForm.pickPreset(presetRow(meta.default) ? meta.default : (meta.presets[0] || {}).name || "");
@@ -156,6 +157,47 @@ globalThis.FleetPage = (() => {
       loadError = String(exc.message || exc);
     }
     render();
+  }
+
+  /* The packs a preset node may name (claunch-po8mi): the shipped catalog
+     less the on-demand ones -- fleet.offerable_packs, which the check
+     enforces. */
+  function offerablePacks(doc) {
+    const later = new Set(doc.on_demand_packs || []);
+    return (doc.catalog || []).filter(p => p && p.id && !later.has(p.id))
+      .map(p => ({ id: p.id, title: p.title || "" }));
+  }
+
+  /* One checkbox per offerable pack; a pack the node names that is not on
+     offer stays listed (checked) so it can be cleared -- the check names it
+     as unknown. */
+  function packPicker(n, set) {
+    const box = node("div", "fl-packs");
+    box.setAttribute("role", "group");
+    box.setAttribute("aria-label", "prompt pack 선택");
+    const chosen = Array.isArray(n.prompt_packs) ? n.prompt_packs.slice() : [];
+    const offered = catalog.packs.map(p => p.id);
+    const rows = [...catalog.packs, ...chosen.filter(id => !offered.includes(id)).map(id => ({ id, title: "", unknown: true }))];
+    if (!rows.length) box.appendChild(node("span", "fl-hint", "팩 목록을 읽지 못했다"));
+    for (const p of rows) {
+      const label = node("label", `fl-pack${p.unknown ? " fl-pack-unknown" : ""}`);
+      const c = node("input");
+      c.type = "checkbox";
+      c.checked = chosen.includes(p.id);
+      c.setAttribute("aria-label", `팩 ${p.id}`);
+      c.onchange = () => {
+        const now = new Set(Array.isArray(n.prompt_packs) ? n.prompt_packs : []);
+        if (c.checked) now.add(p.id); else now.delete(p.id);
+        const order = [...offered, ...chosen.filter(id => !offered.includes(id))];
+        const list = order.filter(id => now.has(id));
+        set("prompt_packs", list.length ? list : "");
+      };
+      label.appendChild(c);
+      label.appendChild(node("span", null, p.id));
+      if (p.title) label.title = p.title;
+      box.appendChild(label);
+    }
+    return box;
   }
 
   // ----------------------------------------------------------- the tree
@@ -183,6 +225,7 @@ globalThis.FleetPage = (() => {
     chips.appendChild(chip(r.workflow || "워크플로 없음", "fl-wf"));
     if (r.relation) chips.appendChild(chip(r.relation, `fl-rel-${r.relation}`));
     chips.appendChild(chip(ISSUE_LABEL[r.issue] || r.issue, `fl-issue-${r.issue}`));
+    if ((r.prompt_packs || []).length) chips.appendChild(chip(`팩 ${r.prompt_packs.join(", ")}`, "fl-packs-chip"));
     c.appendChild(chips);
     if (editable) {
       const opts = [["", r.depth ? "레벨 값·상속" : "레벨 값·기본"], ...catalog.profiles.map(p => [p, p])];
@@ -1000,6 +1043,8 @@ globalThis.FleetPage = (() => {
     t.placeholder = depth ? "이 그룹 멤버의 오프닝 태스크에 덧붙일 문구" : "루트 오프닝 태스크 뒤에 덧붙일 문구";
     t.oninput = () => set("task", t.value);
     box.appendChild(field("오프닝 추가 문구", t));
+    box.appendChild(field("prompt pack", packPicker(n, set),
+      "이 그룹 세션의 오프닝에 실을 지침 팩 — workspace·역할이 주는 팩에 더해진다"));
     const ops = node("div", "fl-actions");
     const holds = (meta.holders || []).includes(n.kind || "worker");
     ops.appendChild(button("+ 하위 그룹", () => addChild(n.id), "", !holds || depth >= 3));

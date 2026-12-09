@@ -298,3 +298,81 @@ def test_root_issue_and_task_input_are_checked(mutate, needle):
     doc = copy.deepcopy(MILESTONE)
     mutate(doc)
     assert any(needle in e for e in fleet.validate(doc)), fleet.validate(doc)
+
+
+
+# --------------------------------------------------------------------------- #
+# prompt packs per node (claunch-po8mi)
+# --------------------------------------------------------------------------- #
+
+def test_the_milestone_preset_gives_the_scheduler_and_workers_beads():
+    assert MILESTONE["root"]["prompt_packs"] == ["beads"]
+    assert MILESTONE["root"]["children"][0]["prompt_packs"] == ["beads"]
+    out = fleet.expand(MILESTONE, {**LAUNCH, "task": "", "inputs": {"epic": "x"}})
+    (root,) = out["spec"]["agents"]
+    assert root["prompt_packs"] == ["beads"]
+    assert out["delegations"][0]["prompt_packs"] == ["beads"]
+    assert [g["prompt_packs"] for g in fleet.groups(MILESTONE)] == [["beads"], ["beads"]]
+    fake = FakeBackend()
+    wi.execute(out["spec"], fake)
+    (spawn,) = [c for c in fake.calls if c[0] == "spawn"]
+    assert spawn[2]["prompt_packs"] == ["beads"]
+
+
+def test_a_node_without_packs_spawns_as_before():
+    out = fleet.expand(BUILTIN, LAUNCH)
+    assert not any("prompt_packs" in a for a in out["spec"]["agents"])
+    fake = FakeBackend()
+    wi.execute(out["spec"], fake)
+    assert not any("prompt_packs" in b for c, _, b in
+                   [c for c in fake.calls if c[0] == "spawn"])
+
+
+def test_the_chosen_packs_reach_each_spawn_body():
+    doc = _preset()
+    doc["root"]["prompt_packs"] = ["beads", "role-worker"]
+    doc["root"]["children"][0]["children"][0]["prompt_packs"] = ["beads"]
+    assert fleet.validate(doc) == []
+    out = fleet.expand(doc, LAUNCH)
+    fake = FakeBackend()
+    wi.execute(out["spec"], fake)
+    spawns = [c for c in fake.calls if c[0] == "spawn"]
+    by = {_short(b["name"], p, b)[1]: b.get("prompt_packs") for _, p, b in spawns}
+    assert by["coord"] == ["beads", "role-worker"]
+    assert by["lead1-w1"] == by["lead1-w2"] == ["beads"]
+    assert by["lead1"] is None
+
+
+@pytest.mark.parametrize("packs, needle", [
+    (["nope"], "unknown prompt pack(s) nope"),
+    (["retrospective"], "unknown prompt pack(s) retrospective"),  # on-demand only
+    ("beads", "a list of prompt pack ids"),
+    ([1], "a list of prompt pack ids"),
+    (["beads", "beads"], "beads"),
+])
+def test_a_bad_pack_list_is_refused(packs, needle, home):
+    doc = _preset()
+    doc["root"]["prompt_packs"] = packs
+    errs = fleet.validate(doc)
+    assert any("root" in e and "prompt_packs" in e and needle in e for e in errs), errs
+    doc["name"] = "bad"
+    with pytest.raises(fleet.FleetError, match="invalid preset"):
+        fleet.save_preset(yaml.safe_dump(doc))
+
+
+def test_the_packs_survive_a_save_and_a_read(home):
+    doc = _preset()
+    doc["name"] = "packs"
+    doc["root"]["prompt_packs"] = ["beads"]
+    assert fleet.save_preset(yaml.safe_dump(doc, allow_unicode=True))["errors"] == []
+    back, text = fleet.get_preset("packs")
+    assert back["root"]["prompt_packs"] == ["beads"]
+    assert "prompt_packs" in text
+    assert fleet.shape(back, {})[0]["prompt_packs"] == ["beads"]
+
+
+def test_the_offerable_packs_are_the_catalog_less_on_demand():
+    from claude_launcher import prompt_packs
+    offer = fleet.offerable_packs()
+    assert "beads" in offer and "retrospective" not in offer
+    assert set(offer) <= {p.id for p in prompt_packs.catalog()}
