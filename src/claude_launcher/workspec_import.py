@@ -538,6 +538,9 @@ class Importer:
         self.issues = {i["key"]: i for i in workspec._list(doc, "issues")}
         self._existing: Optional[Dict[str, dict]] = None
         self._members: Dict[str, Dict[str, dict]] = {}
+        #: The repository's planner defaults (.claunch/fleet.yaml,
+        #: claunch-id8j9), read once, when the milestone epic is created.
+        self._defaults: Optional[dict] = None
         #: Spec keys the import adopted (``beads:``) rather than created.
         #: What may still be written on those is the assignee, and nothing
         #: else — bodies, refs and dependency edges stay their owner's.
@@ -702,6 +705,16 @@ class Importer:
                 rows[act["key"]] = row
         errs: List[str] = []
 
+        # 0. A milestone epic about to be created reads the repository's
+        # planner defaults; a broken .claunch/fleet.yaml refuses before any
+        # write (claunch-id8j9).
+        if (self.doc.get("planner") and workspec.MILESTONE_KEY not in rows
+                and any(a["key"] == workspec.MILESTONE_KEY for a in issue_acts)):
+            try:
+                self.planner_defaults(self.doc["planner"])
+            except SpecImportError as exc:
+                errs.append(str(exc))
+
         # 1. Every parent resolves before its child is created.
         known: set = set()
         for act in issue_acts:
@@ -733,8 +746,13 @@ class Importer:
                 rec = recorded_planner(body)
                 # Compared as records: an epic imported before
                 # claunch-2qae0 records ``repo``, which neither side reads.
-                if not isinstance(rec, dict) or (workspec.planner_record(rec)
-                                                 != workspec.planner_record(planner)):
+                # A repository default (excluded_globs, shared_globs) the
+                # spec does not set came from .claunch/fleet.yaml or an edit
+                # on the board: not the spec's to compare (claunch-id8j9).
+                from . import fleet_defaults
+                if not isinstance(rec, dict) or (
+                        workspec.planner_record(fleet_defaults.comparable(rec, planner))
+                        != workspec.planner_record(planner)):
                     errs.append(
                         f"planner: the milestone epic {row['id']} records "
                         + ("no planner block" if rec is None
@@ -842,6 +860,20 @@ class Importer:
         """One dep action on its own (:meth:`_write_board` for one)."""
         self._write_board([act])
 
+    def planner_defaults(self, planner: dict) -> dict:
+        """``planner`` with the defaults of ``<repo>/.claunch/fleet.yaml``
+        (the repository of :attr:`base_dir`) it does not set. A file that
+        cannot be read stops the import before the epic is created."""
+        from . import fleet_defaults
+        if self._defaults is None:
+            from .worktree import repo_root
+            root = repo_root(self.base_dir)
+            try:
+                self._defaults = fleet_defaults.read(str(root) if root else self.base_dir)
+            except fleet_defaults.DefaultsError as exc:
+                raise SpecImportError(f"planner defaults: {exc}") from None
+        return fleet_defaults.inherit(planner, self._defaults)
+
     def _new_node(self, act: dict, fresh: Dict[str, dict]) -> dict:
         """The graph node of an issue this import creates. Its body is
         composed now, so the contracts it names must already have ids."""
@@ -854,9 +886,14 @@ class Importer:
                     "priority": 3, "labels": [self.tag, "contract"],
                     "description": contract_body(self.doc, c)}
         it = self.issues[act["key"]]
+        doc = self.doc
+        if act["key"] == workspec.MILESTONE_KEY and doc.get("planner"):
+            # A new milestone epic starts with the repository's defaults for
+            # what the spec leaves out (claunch-id8j9).
+            doc = {**doc, "planner": self.planner_defaults(doc["planner"])}
         node.update(title=it["title"], priority=act["priority"],
                     labels=list(act["labels"]),
-                    description=issue_body(self.doc, it, self.ids))
+                    description=issue_body(doc, it, self.ids))
         parent = act.get("parent")
         if parent:
             if parent in fresh:

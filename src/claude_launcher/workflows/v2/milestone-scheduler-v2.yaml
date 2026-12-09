@@ -367,6 +367,16 @@ nodes:
            「겹친 범위의 워커가 그 수정을 맡는다(스케줄러가 그 워커에게 전달)」;
            unknown 이면 「사람이 `claunch milestone planner --set excluded_globs=…`
            로 기록한 뒤 워커가 같은 명령을 다시 부른다」.
+           overlap 의 재량(claunch-id8j9, 사용자 승인 shelter-zero-2 th-dfd89f m-385b60b4):
+           워커 보고가 그 경로를 `등록 줄 추가뿐` 으로 적었으면 hold·질문 없이 그 경로를 공용
+           등록 파일에 더한다 — `claunch milestone planner --spec ${data.inputs.spec} --add
+           shared_globs=<경로> --discretion --why "<범위>·<겹친 범위>: <더할 줄 요지>" --by
+           <이 세션>`(덮어쓰지 않고 덧붙인다, 에픽에 PLANNER CHANGED … (discretion) 코멘트와
+           근거가 남는다). 그 뒤 워커에게 같은 outside 를 다시 부르라고 보내고(이번에는
+           recorded), 사용자 thread 에 사후로 알린다: 범위·경로·근거, 되돌리려면 `planner --set
+           shared_globs=<이전 값>`. `기존 줄 수정` 이거나 근거 줄이 없거나 애매하면(삭제·이동이
+           섞였다, 한 경로에 둘 다) 재량이 아니다 — 지금처럼 hold 카드로 묻는다. excluded 에
+           걸린 경로는 더하지 않는다(excluded 가 먼저다).
          · 범위 밖 전제 보고(선행 이슈 id): 그 이슈가 범위의 blocked_by 로 걸렸는지
            보드에서 확인한다. 막힌 범위는 ready 에서 빠지고 state 의 blocked 에 남는다.
          · 설계 포기 보고(워커가 gds6 의 설계가 선행 상태 없음으로 포기됐다고 보냈다, 또는 Fleet
