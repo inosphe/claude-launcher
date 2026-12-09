@@ -1237,16 +1237,28 @@ class Queue:
                        (f"cancelled (was failed): {reason}", json.dumps(history), job))
 
     def requeue(self, job):
-        """Give a stuck or cancelled job a fresh set of attempts."""
+        """Give a stuck or cancelled job a fresh set of attempts.
+
+        The attempts start over; why the job stopped does not (claunch-q4u3h.1).
+        ``detail`` names the status it left and the head of its old detail, and
+        ``history`` keeps that detail whole with ``requeued: true``. The receipt
+        column stays: the verdict ``cancel --failed`` withdrew still names its
+        receipt there until the new run files one."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT status FROM jobs WHERE id=?", (job,)).fetchone()
+            row = db.execute("SELECT status,detail,receipt,history FROM jobs WHERE id=?",
+                             (job,)).fetchone()
             if row is None:
                 raise ValueError("unknown verification job")
             if row["status"] not in ("stuck", "cancelled"):
                 raise ValueError(f"only a stuck or cancelled job is requeued, not {row['status']}")
-            db.execute("UPDATE jobs SET status='queued',failures=0,available=0,notified=0,detail='' "
-                       "WHERE id=?", (job,))
+            before = row["detail"] or ""
+            history = json.loads(row["history"] or "[]") + [{
+                "status": row["status"], "receipt": row["receipt"], "detail": before,
+                "requeued": True, "at": time.time()}]
+            detail = f"requeued (was {row['status']})" + (f": {before[:300]}" if before else "")
+            db.execute("UPDATE jobs SET status='queued',failures=0,available=0,notified=0,detail=?,"
+                       "history=? WHERE id=?", (detail, json.dumps(history), job))
 
     def retry_watcher(self, job):
         """Let a permanently refused watcher be spawned again, verdict untouched.

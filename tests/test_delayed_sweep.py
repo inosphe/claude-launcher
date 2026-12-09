@@ -659,6 +659,80 @@ def test_cancel_failed_from_the_command_line(repo, tmp_path):
     assert row["receipt"] == "receipt"
 
 
+def test_requeue_of_a_stuck_job_keeps_why_it_stuck(repo, tmp_path):
+    """claunch-q4u3h.1: the attempts start over, the reason does not vanish."""
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET failures=? WHERE id=?", (mod.RETRY_LIMIT - 1, job["id"]))
+    q.finish(job["id"], "retry", detail="uv sync failed")
+    stuck = q.get(job["id"])
+    assert stuck["status"] == "stuck"
+    q.requeue(job["id"])
+    row = q.get(job["id"])
+    assert row["status"] == "queued" and row["failures"] == 0
+    assert row["detail"] == f"requeued (was stuck): {stuck['detail']}"
+    last = json.loads(row["history"])[-1]
+    assert last["status"] == "stuck" and last["requeued"] is True
+    assert last["detail"] == stuck["detail"]
+    assert q.claim()["id"] == job["id"]
+
+
+def test_requeue_of_a_cancelled_waiting_job_keeps_the_cancel_reason(repo, tmp_path):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.cancel(job["id"], "operator")
+    q.requeue(job["id"])
+    row = q.get(job["id"])
+    assert row["status"] == "queued" and row["failures"] == 0 and row["notified"] == 0
+    assert row["detail"] == "requeued (was cancelled): cancelled: operator"
+    assert row["receipt"] is None
+    history = json.loads(row["history"])
+    assert len(history) == 1
+    assert history[0]["status"] == "cancelled" and history[0]["requeued"] is True
+    assert history[0]["detail"] == "cancelled: operator" and history[0]["receipt"] is None
+    assert q.claim()["id"] == job["id"]
+
+
+def test_requeue_after_cancel_failed_keeps_the_receipt_and_both_records(repo, tmp_path):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.claim()
+    q.finish(job["id"], "failed", "receipt.json", json.dumps(["FAILED t"]))
+    q.cancel(job["id"], "broken conftest", failed=True)
+    q.requeue(job["id"])
+    row = q.get(job["id"])
+    assert row["status"] == "queued"
+    assert row["receipt"] == "receipt.json"
+    assert row["detail"] == "requeued (was cancelled): cancelled (was failed): broken conftest"
+    withdrawn, requeued = json.loads(row["history"])[-2:]
+    assert withdrawn["status"] == "failed" and withdrawn["cancel_reason"] == "broken conftest"
+    assert requeued == {**requeued, "status": "cancelled", "receipt": "receipt.json",
+                        "detail": "cancelled (was failed): broken conftest", "requeued": True}
+
+
+def test_requeue_cuts_a_long_detail_and_keeps_it_whole_in_history(repo, tmp_path):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.cancel(job["id"], "x" * 1000)
+    q.requeue(job["id"])
+    row = q.get(job["id"])
+    assert row["detail"] == "requeued (was cancelled): " + ("cancelled: " + "x" * 1000)[:300]
+    assert json.loads(row["history"])[-1]["detail"] == "cancelled: " + "x" * 1000
+
+
+def test_operator_stop_with_requeue_leaves_the_stop_reason(repo, tmp_path, monkeypatch):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.claim()
+    q.spawned(job["id"], 4242)
+    monkeypatch.setattr(mod, "stop_runner", lambda pid: pid)
+    q.operator_stop(job["id"], "later", requeue=True)
+    row = q.get(job["id"])
+    assert row["status"] == "queued"
+    assert row["detail"] == "requeued (was cancelled): cancelled: later"
+
+
 def test_a_queue_file_without_the_failures_column_is_upgraded(tmp_path):
     import sqlite3
     path = tmp_path / "old.sqlite3"
