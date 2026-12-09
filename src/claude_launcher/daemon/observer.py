@@ -338,6 +338,11 @@ async def complete(cfg, messages, session=""):
             # Before ClientError: aiohttp's ConnectionTimeoutError is both.
             meter(type(exc).__name__)
             raise ValueError("관찰 API 연결 또는 응답 형식 오류") from exc
+        except aiohttp.ClientResponseError as exc:
+            # Before ClientError: a 200 whose body is not JSON (ContentTypeError)
+            # reaches here; the same answer comes back on every try.
+            meter(type(exc).__name__)
+            raise ValueError("관찰 API 연결 또는 응답 형식 오류") from exc
         except aiohttp.ClientError as exc:
             meter(type(exc).__name__)
             raise llm_retry.Retryable(ValueError("관찰 API 연결 또는 응답 형식 오류")) from exc

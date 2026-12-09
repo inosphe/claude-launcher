@@ -340,3 +340,23 @@ def test_observer_does_not_retry_a_timeout(fast_retry, monkeypatch):
         _run(scenario())
     assert seen == [1]
     assert [r["ok"] for r in _ledger_rows()] == [False]
+
+
+def test_observer_does_not_retry_a_non_json_200(fast_retry):
+    seen = []
+
+    async def scenario():
+        async def chat(request):
+            seen.append(1)
+            return web.Response(text="<html>gateway</html>", content_type="text/html")
+
+        server = await _serve(chat)
+        try:
+            await observer.complete(_observer_cfg(server), [])
+        finally:
+            await server.close()
+
+    with pytest.raises(ValueError, match="연결 또는 응답 형식 오류"):
+        _run(scenario())
+    assert seen == [1]
+    assert [r["ok"] for r in _ledger_rows()] == [False]
