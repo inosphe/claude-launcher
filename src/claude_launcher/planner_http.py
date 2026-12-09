@@ -524,3 +524,54 @@ def public_path(public: str, path: str) -> str:
     if parts.scheme not in ("http", "https") or parts.username or parts.password:
         return ""
     return public + path
+
+
+#: gds6's milestone placement read with each scope's prerequisites
+#: (gds6-0qw1.26 CONTRACT ``?preds=1``, claunch-5lcol): per scope ``preds``
+#: ``[{frame, milestone, kind: manual|computed}]`` and ``order_broken`` (the
+#: server ranks the milestones; claunch keeps no order of its own), and
+#: ``ledger_error`` when the computed prerequisites could not be read.
+PREDS_QUERY = {"preds": "1"}
+#: It lists every frame of the workspace (shelter-zero: 577).
+PREDS_TIMEOUT = 30.0
+
+
+def milestone_preds(planner: dict, *, opener: Opener = _open, timeout: float = PREDS_TIMEOUT,
+                    ttl: float = CLERK_TTL,
+                    clock: Callable[[], float] = time.monotonic) -> dict:
+    """``GET /api/milestones?preds=1`` once for the whole workspace:
+    ``{state, error, body, cached}``, ``state`` as :func:`_clerk_fetch`'s
+    (``ok`` / ``unreachable`` / ``auth`` / ``refused`` / ``unset``). One
+    answer serves every scope of every milestone, so a state pass makes one
+    call however many scopes it reads (claunch-44l5z)."""
+    server = str(planner.get("server") or "")
+    ws = str(planner.get("workspace") or "")
+    key = (server, ws, "", "/api/milestones?preds=1")
+    with _clerk_lock(key):
+        hit = _clerk_cache.get(key)
+        cached = bool(hit and clock() - hit[0] < ttl)
+        if cached:
+            got = hit[1]
+        else:
+            got = _preds_fetch(server, ws, opener=opener, timeout=timeout)
+            _clerk_cache[key] = (clock(), got)
+    return {**got, "cached": cached}
+
+
+def _preds_fetch(server: str, ws: str, *, opener: Opener, timeout: float) -> dict:
+    if not server or not ws:
+        return {"state": "unset", "error": "planner: server · workspace 가 필요하다", "body": None}
+    try:
+        body = get(server, ws, "/api/milestones", PREDS_QUERY, timeout=timeout, opener=opener)
+    except TokenError as exc:
+        return {"state": "auth", "error": str(exc), "body": None}
+    except ValueError as exc:
+        return {"state": "refused", "error": str(exc), "body": None}
+    except Unreachable as exc:
+        return {"state": "unreachable", "error": str(exc) or "응답 없음", "body": None}
+    except Refused as exc:
+        return {"state": "auth" if exc.status == 401 else "refused", "error": str(exc),
+                "body": None}
+    if not isinstance(body, dict) or not isinstance(body.get("milestones"), list):
+        return {"state": "refused", "error": "the answer has no milestone list", "body": None}
+    return {"state": "ok", "error": "", "body": body}

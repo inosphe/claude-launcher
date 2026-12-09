@@ -403,6 +403,13 @@ nodes:
            걸린 경로는 더하지 않는다(excluded 가 먼저다).
          · 범위 밖 전제 보고(선행 이슈 id): 그 이슈가 범위의 blocked_by 로 걸렸는지
            보드에서 확인한다. 막힌 범위는 ready 에서 빠지고 state 의 blocked 에 남는다.
+         · 선행이 뒤 마일스톤에 있는 범위(state 의 blocked_kinds 에서 kind
+           prereq_later_milestone, claunch-5lcol): gds6 가 order_broken 으로 판정한 것이다.
+           배정하지 않는다(assign 도 거절한다). 범위마다 hold 카드로 사람에게 묻는다 —
+           text 와 prereqs(frame@milestone)를 그대로 싣고, 선택지는 「gds6 배치를 고친다」와
+           「unlock 으로 범위나 선행을 옮긴다」다. 같은 범위를 바퀴마다 다시 묻지 않는다.
+           state 의 prereq.state 가 ok 가 아니면(unknown · ledger_error · 읽기 실패) 이 판정이
+           없는 것이고, 그 이유를 summary 에 한 줄 적는다.
          · 설계 포기 보고(워커가 gds6 의 설계가 선행 상태 없음으로 포기됐다고 보냈다, 또는 Fleet
            창이 그렇게 보인다 — claunch-6m94o): `claunch milestone unlock candidates <범위>
            --spec ${data.inputs.spec} --json` 로 선행 범위 후보를 읽고, `unlock abandon <범위>
