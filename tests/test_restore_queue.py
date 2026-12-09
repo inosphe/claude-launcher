@@ -669,3 +669,48 @@ def test_a_queue_that_walked_its_list_leaves_the_view_when_another_joins():
         assert view.queues == [later]
 
     asyncio.run(go())
+
+
+class _SlowWakeManager(_QueueManager):
+    """A relaunch that takes ``took`` seconds; records when each began."""
+
+    def __init__(self, *names, took):
+        super().__init__(*names)
+        self.took = took
+        self.began = []
+
+    async def wake_async(self, name, by=None):
+        import time
+        self.began.append(time.monotonic())
+        await asyncio.sleep(self.took)
+        await super().wake_async(name, by=by)
+
+
+def test_the_interval_is_counted_from_the_previous_relaunchs_start():
+    """claunch-kkipf: the gap between two relaunches' starts is the interval,
+    not the interval plus the previous relaunch's own time (13 sessions took
+    54 s 3 s apart on 2026-12-09). The floor between starts stays."""
+    mgr = _SlowWakeManager("A", "B", "C", took=0.2)
+
+    async def go():
+        queue = restore_queue.RestoreQueue(mgr, interval=0.3)
+        queue.order = ["A", "B", "C"]
+        await queue._run()
+        return queue
+
+    queue = asyncio.run(go())
+    assert queue.started == ["A", "B", "C"]
+    gaps = [b - a for a, b in zip(mgr.began, mgr.began[1:])]
+    assert all(0.28 <= g < 0.45 for g in gaps), gaps
+
+
+def test_a_relaunch_longer_than_the_interval_is_followed_at_once():
+    mgr = _SlowWakeManager("A", "B", took=0.3)
+
+    async def go():
+        queue = restore_queue.RestoreQueue(mgr, interval=0.1)
+        queue.order = ["A", "B"]
+        await queue._run()
+
+    asyncio.run(go())
+    assert mgr.began[1] - mgr.began[0] < 0.4

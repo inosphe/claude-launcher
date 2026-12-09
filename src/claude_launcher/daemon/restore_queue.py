@@ -140,6 +140,10 @@ class RestoreQueue:
         #: 2026-10-14 84 sessions 3s apart took about 7 minutes.
         self._began: Optional[float] = None
         self._last_start: Optional[float] = None
+        #: Monotonic time the last relaunch BEGAN (:meth:`_try`): the
+        #: interval is counted from it, so a relaunch's own seconds are part
+        #: of the gap rather than added to it (claunch-kkipf).
+        self._tried_at: Optional[float] = None
         self._task: Optional[asyncio.Task] = None
 
     def start(self) -> None:
@@ -246,11 +250,9 @@ class RestoreQueue:
             if not _delayed(self.manager, name):
                 self._passed.add(name)
                 continue  # woken by use, killed or removed: not ours any more
-            if not first and self.interval:
-                await asyncio.sleep(self.interval)
-                if not _delayed(self.manager, name):
-                    self._passed.add(name)
-                    continue
+            if not first and await self._pace() and not _delayed(self.manager, name):
+                self._passed.add(name)
+                continue
             first = False
             if await self._try(name) == "retry":
                 retry.append(name)
@@ -267,13 +269,30 @@ class RestoreQueue:
                 if _backoff_wait(self.manager, name) > 0:
                     still.append(name)
                     continue
+                if await self._pace() and not self._still_ours(name):
+                    continue
                 if await self._try(name) == "retry":
                     still.append(name)
-                elif self.interval:
-                    await asyncio.sleep(self.interval)
             retry = still
         self.finished = True
         log.info("restore queue: done (%d started by the queue)", len(self.started))
+
+    async def _pace(self) -> bool:
+        """Wait until :attr:`interval` has passed since the last relaunch
+        began; whether it waited at all.
+
+        The interval is the floor between two relaunches' STARTS -- what keeps
+        a restart from being one burst of harness processes (claunch-0j6gb).
+        Counting it from the end of the previous relaunch added that
+        relaunch's own 0.3-5 s to every gap: 13 sessions took 54 s on
+        2026-12-09 (claunch-kkipf)."""
+        if not self.interval or self._tried_at is None:
+            return False
+        left = self.interval - (time.monotonic() - self._tried_at)
+        if left <= 0:
+            return False
+        await asyncio.sleep(left)
+        return True
 
     def _still_ours(self, name: str) -> bool:
         if _delayed(self.manager, name):
@@ -284,6 +303,7 @@ class RestoreQueue:
     async def _try(self, name: str) -> str:
         """One relaunch: ``"started"``, ``"failed"`` or ``"retry"`` (refused
         for memory, still delayed and waiting out its backoff)."""
+        self._tried_at = time.monotonic()
         try:
             await self.manager.wake_async(name, by=RESTORE_QUEUE)
         except asyncio.CancelledError:
