@@ -3401,6 +3401,10 @@ class Board:
         #: LOCAL: that is what every board was before remote access existed,
         #: so absence must keep meaning "this daemon runs br itself".
         self._remote_for = remote_for or beads_db.remote_host
+        #: Boards :meth:`warn_remote_shadow` has warned about (claunch-h4w6m).
+        self._shadow_warned: Set[str] = set()
+        #: Boards :meth:`backend_for` has asked that check for.
+        self._shadow_checked: Set[str] = set()
         #: Whether a reader was injected. The registry reader itself takes
         #: the settings document a caller already loaded (``doc=``); an
         #: injected one keeps its one-argument call. Decided by the
@@ -3551,6 +3555,10 @@ class Board:
         machine = self._remote_for(ref.name)
         if not machine:
             return self._backend
+        if ref.name not in self._shadow_checked:
+            # Once per board: a stat of ``.beads``, and at most one warning.
+            self._shadow_checked.add(ref.name)
+            self.warn_remote_shadow(root)
         backend = self._remotes.get(ref.name)
         if backend is None or backend.machine != machine:
             backend = RemoteBackend(
@@ -4547,6 +4555,114 @@ class Board:
                 self._single.pop(key, None)
             return await self._fork_listing(root, key)
         return await self._shared_listing(root, key)
+
+    async def _show_on(self, root: Path, iid: str, backend) -> Tuple[str, object]:
+        """One ``show`` of ``iid`` through ``backend``: ``("found", row)``,
+        ``("absent", None)`` when that board says it has no such issue, or
+        ``("unreadable", error)``."""
+        try:
+            if backend is self.backend_for(root):
+                data = await self.br(root, ["show", iid])
+            else:
+                ref = self.ref_for(root)
+                data = json.loads(await self._run_planned(
+                    ref, root, ["show", iid], None, backend) or "null")
+        except Exception as exc:  # noqa: BLE001 -- sorted here
+            return ("absent", None) if _not_found(exc) else ("unreadable", exc)
+        row = data[0] if isinstance(data, list) and data else data
+        if isinstance(row, dict) and str(row.get("id") or "") == iid:
+            return "found", row
+        if isinstance(row, dict) and _not_found(Exception(str(row.get("error") or ""))):
+            return "absent", None
+        return "unreadable", f"show answered no row ({str(data)[:200]})"
+
+    async def _show_missing(
+        self, root: Path, iid: str, rows: List[dict], *, session: str = "",
+    ) -> Tuple[Optional[dict], str]:
+        """``(row, "")`` when ``iid``, absent from the cached listing ``rows``,
+        is on ``root``'s board after all; ``(None, "")`` when the board says
+        it has no such issue (the caller refuses); ``(None, why)`` when that
+        cannot be settled -- the caller reports the issue as unsettled
+        instead of refusing (claunch-h4w6m).
+
+        A board read through the relay (``beads.remote``) is a separate
+        database on that machine. An id it does not hold is looked up on the
+        local board too when this machine has one: found there, the request
+        is not refused, and it is not adopted on the remote copy either --
+        the two boards disagree, which is the operator's to settle. A local
+        board that cannot be opened leaves the id unsettled.
+
+        A listing that lacked an issue its board holds is logged with what
+        the next look at the cause needs: the board's transport, the
+        listing's size, its age, and whether it was kept on the store stamp."""
+        key = str(root)
+        cached = self._cache.get(key)
+        age = (self._clock() - cached[0]) if cached else None
+        mark = self._marks.get(key)
+        backend = self.backend_for(root)
+        machine = getattr(backend, "machine", None)
+        via = str(getattr(backend, "transport", "") or "?") + (f" via {machine}" if machine else "")
+        state, got = await self._show_on(root, iid, backend)
+        if state == "found":
+            log.warning(
+                "beads: the cached listing of %s lacked issue %r that its show "
+                "answers (session %r; board read %s; listing %d rows, %s old, %s) "
+                "-- claunch-h4w6m",
+                key, iid, session, via, len(rows),
+                "age unknown" if age is None else f"{age:.1f}s",
+                f"kept on the store stamp taken {self._clock() - mark[0]:.1f}s ago"
+                if mark else "no store stamp")
+            return got, ""  # type: ignore[return-value]
+        if state == "unreadable":
+            log.warning("beads: session %r names issue %r: the listing of %s "
+                        "lacks it and its show (%s) failed: %s", session, iid, key, via, got)
+            return None, f"issue {iid!r} could not be read from the board at {root} ({via}): {got}"
+        if getattr(backend, "transport", "") != "remote":
+            return None, ""
+        ref = self.ref_for(root)
+        local = ref is not None and await asyncio.to_thread(ref.exists)
+        if not local:
+            return None, (f"issue {iid!r} is not on the copy of board {ref.name if ref else root!s} "
+                          f"that {machine} serves (beads.remote), and this machine has no "
+                          f"local board at {root} to check it on")
+        state, got = await self._show_on(root, iid, self._backend)
+        if state == "absent":
+            return None, ""
+        if state == "found":
+            log.warning(
+                "beads: issue %r is on the local board at %s but not on the copy "
+                "%s serves (beads.remote: %s -> %s); session %r is not assigned "
+                "to it -- claunch-h4w6m", iid, root, machine, ref.name, machine, session)
+            return None, (f"issue {iid!r} is on the local board at {root} but not on "
+                          f"the copy of board {ref.name} the daemon reads from {machine} "
+                          f"(beads.remote); not assigned -- the two boards disagree")
+        return None, (f"issue {iid!r} is not on the copy {machine} serves, and the local "
+                      f"board at {root} could not be read: {got}")
+
+    def warn_remote_shadow(self, root: Path) -> bool:
+        """Warn, once per board, when ``root`` holds a board of its own
+        (``.beads``) while ``beads.remote`` sends that board's reads and
+        writes to another machine: the daemon and a shell's ``claunch beads``
+        then read two different databases (claunch-h4w6m). Answers whether
+        this is such a board. Never changes the setting -- that is the
+        operator's call. Called off the loop: it stats files."""
+        try:
+            ref = self.ref_for(root)
+            machine = self._remote_for(ref.name) if ref is not None else None
+            if not machine or not (Path(root) / cli_beads.BEADS_DIR).is_dir():
+                return False
+        except Exception:  # noqa: BLE001 -- a warning must not fail a read
+            log.debug("beads: remote-shadow check failed for %s", root, exc_info=True)
+            return False
+        if ref.name not in self._shadow_warned:
+            self._shadow_warned.add(ref.name)
+            log.warning(
+                "beads: board %r has a local board at %s, but beads.remote sends its "
+                "reads and writes to %s -- the daemon uses that machine's copy and "
+                "a shell's `claunch beads` here uses the local one; they are separate "
+                "databases (claunch-h4w6m). Remove the beads.remote entry or the local "
+                "board to make them one.", ref.name, root, machine)
+        return True
 
     async def _fork_listing(self, root: Path, key: str) -> List[dict]:
         """One unshared ``br list`` for ``root``, cached for the next poll.
@@ -6728,6 +6844,16 @@ class Board:
                 iid = refs[0]
                 rows = await self.issues(root)
                 current = next((r for r in rows if r.get("id") == iid), None)
+                if current is None and iid == explicit:
+                    # The listing is a cache (CACHE_TTL, kept up to
+                    # MARKER_MAX_AGE on an unchanged store stamp). It once
+                    # lacked an issue made eighteen hours earlier and the
+                    # session was refused (claunch-h4w6m, cause unknown), so
+                    # a refusal is decided on the issue's own read.
+                    found, why = await self._show_missing(root, iid, rows, session=name)
+                    if why:
+                        return not_settled(why)
+                    current = found
                 if current is None:
                     log.info("session %r names issue %r that is not on the board", name, iid)
                     # Refused only when the id came in a field that names an

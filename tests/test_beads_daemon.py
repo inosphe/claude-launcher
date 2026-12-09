@@ -790,6 +790,175 @@ def test_a_request_naming_a_free_issue_takes_it_instead_of_minting(repo):
     asyncio.run(run())
 
 
+class _StaleListBr(FakeBr):
+    """A board whose listing lacks some issues its ``show`` answers
+    (claunch-h4w6m: the cached listing lacked an issue made eighteen hours
+    before), and whose ``show`` can fail with a non-"not found" error."""
+
+    def __init__(self, hidden=(), show_error=""):
+        super().__init__()
+        self.hidden = set(hidden)
+        self.show_error = show_error
+
+    async def __call__(self, argv, cwd):
+        words = [a for a in argv[1:] if a != "--json"]
+        while words and words[0] in ("--db", "--actor"):
+            words = words[2:]
+        if words[:1] == ["show"] and self.show_error:
+            return 1, "", self.show_error
+        code, out, err = await super().__call__(argv, cwd)
+        if words[:1] == ["list"] and code == 0 and self.hidden:
+            doc = json.loads(out)
+            keep = lambda rows: [r for r in rows if r.get("id") not in self.hidden]  # noqa: E731
+            if isinstance(doc, list):
+                doc = keep(doc)
+            else:
+                doc = {k: keep(v) if k in ("issues", "items") and isinstance(v, list) else v
+                       for k, v in doc.items()}
+            out = json.dumps(doc)
+        return code, out, err
+
+
+def test_an_issue_missing_from_the_cached_listing_is_read_before_a_refusal(repo, caplog):
+    """claunch-h4w6m: the refusal was decided on the cached listing alone."""
+    br = _StaleListBr(hidden={"sz-hgn"})
+    br.add(id="sz-hgn", title="made long ago")
+    board = _board(br, repo)
+
+    async def run():
+        made = await board.ensure_issue(
+            _Sess(_sdef("w1", repo)), body={"task": "go", "issue": "sz-hgn"}, parent=None)
+        assert made["issue"] == "sz-hgn" and made["mode"] == beads_mod.TAKE
+        assert br.issues["sz-hgn"]["assignee"] == "w1"
+
+    with caplog.at_level("WARNING", logger=beads_mod.log.name):
+        asyncio.run(run())
+    said = [r.getMessage() for r in caplog.records if "claunch-h4w6m" in r.getMessage()]
+    assert said and "lacked issue 'sz-hgn'" in said[0] and "listing 0 rows" in said[0]
+    assert "board read local" in said[0]
+
+
+def test_an_issue_neither_listed_nor_shown_is_still_refused(repo):
+    br = _StaleListBr(hidden={"sz-other"})
+    br.add(id="sz-other", title="another")
+    board = _board(br, repo)
+
+    async def run():
+        with pytest.raises(beads_mod.IssueNotOnBoard, match="'sz-nope' is not on the board"):
+            await board.ensure_issue(
+                _Sess(_sdef("w1", repo)), body={"task": "go", "issue": "sz-nope"},
+                parent=None)
+
+    asyncio.run(run())
+
+
+def test_an_unreadable_show_reports_the_issue_unsettled_instead_of_refusing(repo):
+    br = _StaleListBr(hidden={"sz-hgn"}, show_error="database is locked")
+    br.add(id="sz-hgn", title="made long ago")
+    board = _board(br, repo)
+
+    async def run():
+        unsettled: dict = {}
+        made = await board.ensure_issue(
+            _Sess(_sdef("w1", repo)), body={"task": "go", "issue": "sz-hgn"},
+            parent=None, unsettled=unsettled)
+        assert made is None
+        assert unsettled["issue"] == "sz-hgn" and "database is locked" in unsettled["why"]
+        assert br.issues["sz-hgn"].get("assignee") in (None, "")
+
+    asyncio.run(run())
+
+
+class _RemoteCopy:
+    """The relay to another machine's copy of a board (beads.remote): its
+    listing and its ``get`` hold only ``ids``; anything else is bd serve's
+    404 for an unknown issue, as the relay carries it home."""
+
+    def __init__(self, ids=()):
+        self.ids = set(ids)
+        self.calls: list = []
+
+    async def __call__(self, machine, path, body):
+        self.calls.append(body)
+        if body["op"] == "list":
+            return {"items": [{"id": i, "status": "open"} for i in sorted(self.ids)],
+                    "has_more": False}
+        if body["op"] == "get":
+            iid = body["payload"]["id"]
+            if iid in self.ids:
+                return {"id": iid, "status": "open"}
+            raise RuntimeError("bd serve answered 404: no issue or wisp with that id")
+        return {}
+
+
+def _remote_board(br, root, link):
+    return beads_mod.Board(br, root_for=lambda cwd: root if cwd else None,
+                           remote_for=lambda name: "other-host", remote_transport=link)
+
+
+def test_an_issue_only_on_the_local_board_is_not_refused_for_a_remote_copy(repo, caplog):
+    """claunch-h4w6m: beads.remote sent the daemon to another machine's copy,
+    a separate database that lacked the issue the local board holds."""
+    br = FakeBr()
+    br.add(id="sz-hgn", title="on the local board only")
+    link = _RemoteCopy()
+    board = _remote_board(br, repo, link)
+
+    async def run():
+        unsettled: dict = {}
+        made = await board.ensure_issue(
+            _Sess(_sdef("w1", repo)), body={"task": "go", "issue": "sz-hgn"},
+            parent=None, unsettled=unsettled)
+        assert made is None
+        assert unsettled["issue"] == "sz-hgn"
+        assert "local board" in unsettled["why"] and "other-host" in unsettled["why"]
+        assert br.issues["sz-hgn"].get("assignee") in (None, "")
+
+    with caplog.at_level("WARNING", logger=beads_mod.log.name):
+        asyncio.run(run())
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "has a local board at" in text and "beads.remote" in text
+
+
+def test_an_issue_on_neither_copy_is_refused(repo):
+    br = FakeBr()
+    board = _remote_board(br, repo, _RemoteCopy())
+
+    async def run():
+        with pytest.raises(beads_mod.IssueNotOnBoard):
+            await board.ensure_issue(
+                _Sess(_sdef("w1", repo)), body={"task": "go", "issue": "sz-nope"},
+                parent=None)
+
+    asyncio.run(run())
+
+
+def test_a_remote_miss_with_no_local_board_is_unsettled(tmp_path):
+    root = tmp_path / "bare"
+    root.mkdir()
+    board = _remote_board(FakeBr(), root, _RemoteCopy())
+
+    async def run():
+        unsettled: dict = {}
+        made = await board.ensure_issue(
+            _Sess(_sdef("w1", root)), body={"task": "go", "issue": "sz-hgn"},
+            parent=None, unsettled=unsettled)
+        assert made is None and "no local board" in unsettled["why"]
+
+    asyncio.run(run())
+
+
+def test_the_remote_shadow_warning_is_said_once_per_board(repo, caplog):
+    board = _remote_board(FakeBr(), repo, _RemoteCopy())
+    with caplog.at_level("WARNING", logger=beads_mod.log.name):
+        assert board.warn_remote_shadow(repo) is True
+        assert board.warn_remote_shadow(repo) is True
+        board.backend_for(repo)
+    said = [r for r in caplog.records if "has a local board at" in r.getMessage()]
+    assert len(said) == 1
+    assert _board(FakeBr(), repo).warn_remote_shadow(repo) is False
+
+
 class _Manager:
     """Only what ``adoption`` asks a manager: get(name) -> session, or raise."""
 

@@ -1213,6 +1213,24 @@ def build_app(
 
     board._pauser_factory = _pauser_factory
 
+    async def _warn_remote_shadows(app_) -> None:
+        # claunch-h4w6m: a workspace with a board of its own whose
+        # ``beads.remote`` entry sends the daemon to another machine's copy.
+        # One warning per board at start (Board.warn_remote_shadow); the
+        # setting is the operator's and is not changed.
+        def check() -> None:
+            dirs = store.load().get("workspaces") or {}
+            for path in (dirs.values() if isinstance(dirs, dict) else []):
+                if isinstance(path, str) and path:
+                    board.warn_remote_shadow(Path(path))
+        if callable(getattr(board, "warn_remote_shadow", None)):
+            try:
+                await asyncio.to_thread(check)
+            except Exception:  # noqa: BLE001 -- a warning must not stop the start
+                log.debug("beads: remote-shadow check at start failed", exc_info=True)
+
+    app.on_startup.append(_warn_remote_shadows)
+
     # A board's ``bd serve`` that ran past its read limit is restarted by the
     # daemon, after a thread dump (claunch-5709m). The reader that found it
     # stuck is a worker thread waiting on a socket, so the recovery runs on a
