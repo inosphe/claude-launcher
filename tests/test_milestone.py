@@ -1845,6 +1845,35 @@ def test_the_allowlist_is_the_design_comments_lines_and_the_recorded_outside_fil
         "Source/Game/MasterCharacter.cpp", "Source/Game/Dodge/*.h", "Config/Input.ini"]
 
 
+@pytest.mark.parametrize("line", [
+    "허용 파일: Source/Game/Hud.cpp, Source/Game/Hud.h",              # line head
+    "W1 HUD 설계 — 허용 파일: Source/Game/Hud.cpp, Source/Game/Hud.h",  # mid-line
+    "- 허용 파일: Source/Game/Hud.cpp, Source/Game/Hud.h",             # bullet
+    "> 허용 파일: Source/Game/Hud.cpp, Source/Game/Hud.h",             # quote
+])
+def test_the_allow_line_is_read_at_the_head_mid_line_bullet_or_quote(line):
+    b = milestone_board(planner=PLANNER)
+    milestone.assign(b, NAME, "s1", "w1", concurrency=2)
+    b.comment("s1", f"DESIGN run.1 @ abc1234\n설계 기준\n{line}")
+    assert milestone.allowlist_of(b, "s1") == ["Source/Game/Hud.cpp", "Source/Game/Hud.h"]
+
+
+def test_a_design_comment_with_no_allow_line_warns_when_the_outside_check_runs():
+    b = _outside_board(excluded_globs="none")
+    b.comment("s1", "DESIGN run.9 @ abc1234\n설계 기준만 있고 허용 파일 줄이 없다")
+    out = milestone.outside(b, NAME, "s1", ["Source/Game/Hud.cpp"], "HUD 바인딩", by="w1")
+    assert out["result"] == "recorded"
+    assert len(out["warnings"]) == 1
+    assert "s1" in out["warnings"][0] and "DESIGN run.9" in out["warnings"][0]
+
+
+def test_a_design_with_only_an_unspecified_allow_line_does_not_warn():
+    b = _outside_board(excluded_globs="none")
+    b.comment("s1", "DESIGN run.9 @ abc1234\n허용 파일: 미지정")
+    out = milestone.outside(b, NAME, "s1", ["Source/Game/Hud.cpp"], "HUD 바인딩", by="w1")
+    assert out["result"] == "recorded" and "warnings" not in out
+
+
 def test_an_outside_file_no_one_else_holds_is_recorded_and_allowed():
     b = _outside_board(excluded_globs="Source/Game/Generated/**")
     out = milestone.outside(b, NAME, "s1", [".\\Source\\Game\\Hud.cpp"], "HUD 바인딩",

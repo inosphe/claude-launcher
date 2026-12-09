@@ -100,7 +100,10 @@ OUTSIDE = "OUTSIDE ALLOWLIST"
 #: The scope run's design comment (``DESIGN <run> @ <base>``); its ``허용 파일:``
 #: lines, copied from the packet, are the scope's allowlist.
 DESIGN = "DESIGN "
-_ALLOW_LINE = re.compile(r"^[\s>*-]*허용 파일\s*:\s*(.*)$", re.M)
+#: The ``허용 파일:`` line anywhere in a line (claunch-qx50h): at the head, after
+#: a ``W1 … —`` prefix, or behind a bullet or quote mark. The group is the rest
+#: of that line.
+_ALLOW_LINE = re.compile(r"허용 파일\s*:\s*(.*)$", re.M)
 #: Seconds a worker commit may be authored before its scope's assignment and
 #: still count as made for it (the board's clock and git's are one machine's,
 #: rounded to the second).
@@ -1596,6 +1599,20 @@ def _design_allowlist(board, scope: str) -> List[str]:
             for m in _ALLOW_LINE.finditer(t) for p in _split(m.group(1)) if p != "미지정"]
 
 
+def _allow_warnings(board, scope: str) -> List[str]:
+    """One warning when ``scope`` has ``DESIGN`` comments, its allowlist reads
+    empty, and no ``DESIGN`` comment carries a ``허용 파일:`` line at all: the
+    line was not read (claunch-qx50h). A line that says ``미지정`` is an answer
+    and is not warned about."""
+    designs = [t for t in _comments(board, scope) if t.startswith(DESIGN)]
+    if not designs or _design_allowlist(board, scope):
+        return []
+    if any(_ALLOW_LINE.search(t) for t in designs):
+        return []
+    heads = "; ".join(t.splitlines()[0] for t in designs)
+    return [f"{scope}: 허용 파일 줄을 DESIGN 코멘트에서 읽지 못해 allowlist가 비었다 — {heads}"]
+
+
 def glob_re(glob: str) -> "re.Pattern[str]":
     """gds6's ``globToRe`` (issue-gen ``src/scan.ts``), the owner of
     ``excluded_globs``: ``**/`` is zero or more directories (the root
@@ -1775,6 +1792,9 @@ def outside(board, name: str, scope: str, paths: List[str], reason: str, *,
         globs = (_split(declared) if isinstance(declared, str)
                  else [_path(g) for g in declared]) + globs
     base = {"scope": scope, "paths": files, "excluded_globs": globs}
+    warnings = _allow_warnings(board, scope)
+    if warnings:
+        base["warnings"] = warnings
     if not known:
         return {**base, "result": "unknown",
                 "why": f"no excluded globs known: {epic['id']}'s planner has no "
