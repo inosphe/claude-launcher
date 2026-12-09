@@ -131,24 +131,41 @@ def _retry_line(run: dict) -> str:
 
 
 def _decision_lines(run: dict) -> list:
-    """The decision bodies of a reviewing run: key, question, each option's
-    id, label and consequence, the recommended option with its rationale, and
-    the uncovered items. A missing field prints as missing, never invented."""
+    """The decision bodies of a reviewing run, read from ``run.proposal``
+    (gds6 RunView: the body sits there, not at the top level). Only the
+    decisions the run still waits on are printed, when the run names them in
+    ``blocking``; a blocking id that the proposal has no body for prints as
+    one line, never dropped (gds6 ``impl.`` gate ids). A proposal without a
+    ``decisions`` key (the wiring shape) prints no decision lines. Each
+    uncovered item is ``{rule_id, reason}``. A missing field prints as missing,
+    never invented."""
+    proposal = run.get("proposal") if isinstance(run.get("proposal"), dict) else {}
     lines = []
-    for d in run.get("decisions") or []:
-        if not isinstance(d, dict):
-            continue
-        lines.append(f"결정 {d.get('key')} — {d.get('question')}")
-        for o in d.get("options") or []:
-            if isinstance(o, dict):
-                lines.append(f"  선택지 {o.get('id')} · {o.get('label')} — {o.get('consequence')}")
-        rec = d.get("recommended")
-        if rec:
-            why = f" — {d['rationale']}" if d.get("rationale") else ""
-            lines.append(f"  권장 {rec}{why}")
-    unc = run.get("uncovered")
-    if unc:
-        lines.append("미정 — " + ", ".join(str(x) for x in unc))
+    if "decisions" in proposal:
+        decisions = [d for d in proposal.get("decisions") or [] if isinstance(d, dict)]
+        blocking = run.get("blocking")
+        if isinstance(blocking, list):
+            keys = {d.get("key") for d in decisions}
+            decisions = [d for d in decisions if d.get("key") in blocking]
+            for gate_id in blocking:
+                if gate_id not in keys:
+                    what = ("계약 게이트가 기다리는 구현 결정" if str(gate_id).startswith("impl.")
+                            else "본문 없음 (proposal.decisions 에 없다)")
+                    lines.append(f"결정 {gate_id} · {what}")
+        for d in decisions:
+            lines.append(f"결정 {d.get('key')} — {d.get('question')}")
+            for o in d.get("options") or []:
+                if isinstance(o, dict):
+                    lines.append(f"  선택지 {o.get('id')} · {o.get('label')} — {o.get('consequence')}")
+            rec = d.get("recommended")
+            if rec:
+                why = f" — {d['rationale']}" if d.get("rationale") else ""
+                lines.append(f"  권장 {rec}{why}")
+    for u in proposal.get("uncovered") or []:
+        if isinstance(u, dict):
+            lines.append(f"미정 — {u.get('rule_id')} · {u.get('reason')}")
+        else:
+            lines.append(f"미정 — {u}")
     return lines
 
 

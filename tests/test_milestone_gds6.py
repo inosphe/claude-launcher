@@ -617,10 +617,12 @@ def test_status_of_a_reviewing_run_prints_each_decision_body(fake):
                   "options": [{"id": "a", "label": "F열", "consequence": "값이 F열만 든다"},
                               {"id": "b", "label": "G열", "consequence": "단위가 다르다"}],
                   "recommended": "a", "rationale": "기존 표가 F열이다"}]
+    proposal = {"works": [], "decisions": decisions,
+                "uncovered": [{"rule_id": "R-7", "reason": "E열 규칙이 없다"}]}
     fake.on("GET", "/api/delivery/run.a",
             (200, {"ok": True,
-                   "run": _run(phase="reviewing", questions=1, decisions=decisions,
-                               uncovered=["E열"]),
+                   "run": _run(phase="reviewing", questions=1, proposal=proposal,
+                               blocking=["D1"]),
                    "base": BASE}))
     code, out, _ = _go("status", _planner(fake.url), run="run.a")
     assert code == 3
@@ -628,7 +630,31 @@ def test_status_of_a_reviewing_run_prints_each_decision_body(fake):
     assert "  선택지 a · F열 — 값이 F열만 든다" in out
     assert "  선택지 b · G열 — 단위가 다르다" in out
     assert "  권장 a — 기존 표가 F열이다" in out
-    assert "미정 — E열" in out
+    assert "미정 — R-7 · E열 규칙이 없다" in out
+
+
+def test_status_of_a_reviewing_run_prints_a_blocking_impl_gate_that_has_no_body(fake):
+    proposal = {"works": [], "decisions": [], "uncovered": []}
+    fake.on("GET", "/api/delivery/run.a",
+            (200, {"ok": True,
+                   "run": _run(phase="reviewing", questions=1, proposal=proposal,
+                               blocking=["impl.cell-format"]),
+                   "base": BASE}))
+    code, out, _ = _go("status", _planner(fake.url), run="run.a")
+    assert code == 3
+    assert "결정 impl.cell-format · 계약 게이트가 기다리는 구현 결정" in out
+
+
+def test_status_of_a_wiring_proposal_prints_no_decision_lines(fake):
+    proposal = {"wires": [{"id": "W1"}], "unmatched": [{"rule_id": "R-2"}]}
+    fake.on("GET", "/api/delivery/run.a",
+            (200, {"ok": True,
+                   "run": _run(phase="reviewing", questions=1, proposal=proposal),
+                   "base": BASE}))
+    code, out, _ = _go("status", _planner(fake.url), run="run.a")
+    assert code == 3
+    assert not any((line.startswith("결정 ") and not line.startswith("결정 대기"))
+                   or line.startswith("미정") for line in out)
 
 
 def test_status_of_a_reviewing_run_with_no_decision_body_prints_no_decision_lines(fake):
