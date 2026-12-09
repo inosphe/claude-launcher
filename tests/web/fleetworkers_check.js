@@ -4,7 +4,8 @@
    reaps through POST .../actions/reap {session}, no "add worker" button
    exists, an input press sends {value}, and a value over the workers cap
    is asked about (409 needs_cap) and sent again with cap: true only when
-   the person agrees. */
+   the person agrees. A scope whose clerk record carries pass_markers
+   (gds6-0qw1.9.1) gets the 「설계 전 통과」 chip; one without does not. */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -41,7 +42,11 @@ const action = (id, verb, target, extra = {}) => ({id, label: id, help: '', run:
   available: true, why: '', node: '', ...extra});
 const S = {
   launch: {id: 'fl-1', preset: 'milestone', at: 't', mesh: 'm', workspace: 'w'}, preset_found: true, at: 't',
-  sessions: [], milestone: null, planner: null, human_steps: [], progress: null,
+  sessions: [], planner: null, human_steps: [], progress: null,
+  milestone: {spec: 'm', error: '', state: {assignments: {}}, rows: [
+    {id: 's1', title: '', state: 'waiting', clerk: {kind: 'pass', text: '설계 전 통과 (판 r2) — 산출물 없음', wait: false,
+      pass_markers: [{line: 'artifact_unprocessed', reason: '산출물 없음 — 설계 전 표식 통과'}]}},
+    {id: 's2', title: '', state: 'waiting', clerk: {kind: 'pass', text: '서기 통과 (판 r2)', wait: false, pass_markers: []}}]},
   workers: {rows: [
     {session: 'm-w1', class: 'active', scopes: ['s2'], group: 'w', reapable: false, why: '범위를 쥐고 있다: s2(진행 중)'},
     {session: 'm-w2', class: 'parked', scopes: ['s1'], group: 'w', reapable: false, why: '범위를 쥐고 있다: s1(결정 대기·hold)'},
@@ -67,6 +72,10 @@ const S = {
   assert(!labelled('동작 reap'), 'reap is not on the action bar');
   assert(!nodes.some(n => n.tag === 'button' && /추가/.test(n.textContent)), 'no add-worker button');
   assert(nodes.some(n => n.textContent.includes('위임 상한 3 · 살아 있음 3 · 여유 0')));
+  const mark = labelled('범위 s1 설계 전 통과');
+  assert(mark && mark.textContent === '설계 전 통과', 'a pass before any design is marked');
+  assert.strictEqual(mark.title, '산출물 없음 — 설계 전 표식 통과');
+  assert(!labelled('범위 s2 설계 전 통과'), 'a plain pass is not marked');
 
   // reap press: confirms, posts the session
   answer = () => [200, {ok: true, killed: true}];

@@ -327,7 +327,8 @@ actions:
   화면이 「워커 상한도 함께 올릴까」를 물어 같은 요청을 `cap: true` 로 다시 보내면 입력을 쓴 뒤
   위임 행의 `max` 를 올리고(`spawn_delegation.set_max`, 행의 `max_changes` 에 기록) 응답에
   `cap: {delegation, max}` 를 싣는다. 상한은 프리셋 param 의 `max`(`ceiling`, 내장 `milestone` 은 6)를
-  넘지 못한다 — 넘는 값은 확인해도 409 다(사용자 결정 D1, th-cfea91 m-5cbb8540). 입력을 쓰면
+  넘지 못한다 — 넘는 값은 확인해도 409 다(사용자 결정 D1, th-cfea91 m-5cbb8540). 프리셋이 그
+  최대값을 선언하지 않으면 상한을 올리지 않고 409 로 거절한다(#2265 리뷰). 입력을 쓰면
   루트 세션에 `NUDGE_CFLOW2_INPUT_SET` 을 보낸다.
 - `reap <그룹>`: 본문 `{session}`. 그 세션이 이 launch 의 그 그룹 워커이고 `workers` 가
   `reapable` 로 표시한 경우에만 사람의 kill 로 끝낸다(활성 이슈를 쥔 세션은 데몬의 정리 요청 뒤
@@ -407,6 +408,11 @@ docs/milestone.md 「서기 확인 기록이 배정을 막는다」), Fleet 은 
   stopped·absent·unknown 이라 스스로 다시 기록할 수 없으면 차례가 사람으로 바뀐다 — unknown 은
   행(세대)은 있는데 라이브 상태를 읽지 못한 경우라 문구가 「서기 상태를 읽지 못했다(사람이 확인)」다.
   확인 없이 배정된 범위만 남았으면 `clerk_unchecked`(사람 차례)다.
+- **설계 전 통과**(claunch-rlta1, gds6-0qw1.9.1): 설계 잡이 하나도 적용되지 않은 범위의 기록 행은
+  `pass_markers: [{line, reason}]` 를 싣는다(표식이 있을 때만 키가 있다. 2026-12-09 shelter-zero M1 실측
+  224행 중 218행, `artifact_unprocessed`). 판정은 그대로 통과이고 배정도 바뀌지 않는다. 범위 행의
+  `clerk.pass_markers` 가 그 목록이고, 사유 줄은 「설계 전 통과 (판 rN) — <reason>」, 표의 상태 칸에
+  「설계 전 통과」 칩(점선, 툴팁에 reason)이 붙는다.
 - **「한 판 확인」 카드**: `check_request` 의 `clerk`(판 번호·서기 세션·닫힌 범위별 문구)를 카드가
   「서기 확인 기록」 목록으로 그리고, 기록을 읽지 못했으면 「기록 없이 승인하게 된다」를 적는다.
 - 읽기는 `planner_http` 의 세 GET(기록·세션·대기열, 30초 캐시)이고, 창이 다시 그려질 때마다 gds6 를 부르지 않는다.

@@ -510,6 +510,30 @@ def test_an_input_press_writes_the_run_input_and_a_value_over_the_cap_asks_first
                        ("input", "", "concurrency", slot, 5)]
 
 
+def test_a_cap_with_no_declared_max_is_never_raised(home, monkeypatch):
+    # s469's review of #2265: a preset whose cap param declares no max left
+    # cap_ceiling None, and the confirmed press raised the cap without limit.
+    from claude_launcher.daemon import spawn_delegation
+    doc = json.loads(json.dumps(fleet.get_preset("milestone")[0]))
+    doc["params"]["workers"].pop("max")
+    assert fleet_status.cap_ceiling(doc, "w") is None
+    assert fleet_status.cap_ceiling(fleet.get_preset("milestone")[0], "w") == 6
+    rec, d, deps = _managed(home)
+    monkeypatch.setattr(fleet_status, "cap_ceiling", lambda preset, group: None)
+    pressed = []
+    url = f"/api/fleet/launches/{rec['id']}/actions/concurrency"
+
+    async def scenario(client):
+        r = await client.post(url, json={"value": 5, "cap": True})
+        body = await r.json()
+        assert r.status == 409 and "최대값을 선언하지 않아" in body["error"]
+        assert spawn_delegation.get(d["id"])["max"] == 3
+        r = await client.post(url, json={"value": 3})
+        assert r.status == 200, "a value within the cap is still written"
+    _serve(scenario, deps, pressed)
+    assert [p[-1] for p in pressed] == [3]
+
+
 def test_reap_ends_an_idle_worker_and_refuses_one_holding_a_scope(home, monkeypatch):
     from claude_launcher.daemon import api as daemon_api
     rec, d, deps = _managed(home)

@@ -719,6 +719,20 @@ def _clerk_kind(row: dict, plan_revision: int) -> str:
     return CLERK_PASS
 
 
+def _pass_markers(row: dict) -> List[dict]:
+    """The record's ``pass_markers`` (gds6-0qw1.9.1, claunch-rlta1): the lines
+    the clerk passed before any design job applied to the scope, each
+    ``{line, reason}``. The key is there only when a marker is; the verdict
+    stays a pass and assignment does not change -- the card marks it
+    「설계 전 통과」. Read 2026-12-09 off shelter-zero M1: 218 of 224 rows,
+    ``[{line: artifact_unprocessed, reason: 산출물 없음 — ...}]``."""
+    out: List[dict] = []
+    for m in row.get("pass_markers") or []:
+        if isinstance(m, dict) and (m.get("line") or m.get("reason")):
+            out.append({"line": str(m.get("line") or ""), "reason": str(m.get("reason") or "")})
+    return out
+
+
 def _clerk_item(kind: str, row: dict, plan_revision: int, clerk: dict,
                 *, now: float) -> dict:
     """One scope's card line: what the record says, what clears it, and who
@@ -755,6 +769,10 @@ def _clerk_item(kind: str, row: dict, plan_revision: int, clerk: dict,
     else:
         text = f"서기 통과 (판 r{plan_revision})"
         unlock = ""
+    markers = _pass_markers(row)
+    if kind == CLERK_PASS and markers:
+        text = f"설계 전 통과 (판 r{plan_revision}) — " + "; ".join(
+            m["reason"] or m["line"] for m in markers)
     session = clerk if isinstance(clerk, dict) else {}
     if kind != CLERK_PASS:
         who = CLERK_STATE_WORDS.get(str(session.get("state") or ""), str(session.get("state") or ""))
@@ -771,7 +789,7 @@ def _clerk_item(kind: str, row: dict, plan_revision: int, clerk: dict,
             "design_ref": row.get("design_ref") or "",
             "current_design_ref": row.get("current_design_ref") or "",
             "clerk_state": str(session.get("state") or ""),
-            "stale_wait": stale_wait}
+            "stale_wait": stale_wait, "pass_markers": markers}
 
 
 def clerk_checks(board, name: str, *, read=None, now: Optional[float] = None) -> dict:
@@ -1321,7 +1339,8 @@ def _clerk_row(row: dict, ck: dict, texts: List[str]) -> dict:
             "stale_wait": bool(item.get("stale_wait")),
             "clerk_state": str(item.get("clerk_state") or ""),
             "unlock": str(item.get("unlock") or ""),
-            "reason": reason, "server_error": err}
+            "reason": reason, "server_error": err,
+            "pass_markers": list(item.get("pass_markers") or [])}
 
 
 def ready(board, name: str) -> List[dict]:

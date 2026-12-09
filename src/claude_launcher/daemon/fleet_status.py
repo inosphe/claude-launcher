@@ -845,7 +845,15 @@ def install(app, *, board: Callable[[str], object]) -> None:
             if need is not None:
                 rec = await asyncio.to_thread(fleet_launches.get, request.match_info["lid"])
                 need["ceiling"] = cap_ceiling(preset_of(rec or {}), str(need.get("group") or ""))
-                if need["ceiling"] is not None and need["wanted"] > need["ceiling"]:
+                if need["ceiling"] is None:
+                    # No declared max to bound the raise (s469's review of
+                    # #2265): the cap is not raised at all, so the press is
+                    # refused rather than lifting it without a limit.
+                    return web.json_response(
+                        {"error": f"{CAPPED_INPUT} {need['wanted']} 이 워커 상한 {need['max']} 을 "
+                                  "넘는데, 프리셋이 상한의 최대값을 선언하지 않아 상한을 올리지 "
+                                  "않는다", "cap": need, "action": action}, status=409)
+                if need["wanted"] > need["ceiling"]:
                     return web.json_response(
                         {"error": f"{CAPPED_INPUT} {need['wanted']} 은 워커 상한의 최대값 "
                                   f"{need['ceiling']} 을 넘는다", "cap": need,
