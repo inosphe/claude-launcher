@@ -579,6 +579,10 @@ def resolve_base(repo: Path, base: str) -> tuple:
     ``branch.<X>.merge`` catches ``master`` alone and leaves all eleven
     stacked branches on their upstream.
 
+    An upstream git named in bytes that are not utf-8 is none of these: it
+    raises :class:`integration_target.UnreadableUpstream` and :func:`main`
+    answers cannot tell (claunch-kmseh).
+
     Four answers, and two of them have to be loud:
 
     ``given``
@@ -608,13 +612,21 @@ def resolve_base(repo: Path, base: str) -> tuple:
     if how == integration_target.UPSTREAM:
         # Same reason: a branch with no ``merge`` configured is an ordinary
         # answer, and reading it must not turn into a failure.
-        paired = subprocess.run(
-            ["git", "-C", str(repo), "config", f"branch.{branch}.merge"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        # Strict utf-8 (claunch-kmseh): a pairing git wrote in bytes nobody
+        # can read is not "no pairing" -- it raises like the upstream read
+        # above, and main() reports cannot tell.
+        argv = ["git", "-C", str(repo), "config", f"branch.{branch}.merge"]
+        try:
+            paired = subprocess.run(
+                argv, capture_output=True, text=True, encoding="utf-8")
+        except UnicodeDecodeError as exc:  # POSIX decodes in communicate()
+            raise integration_target.UnreadableUpstream(
+                f"git's branch.{branch}.merge is not utf-8: {exc}") from exc
+        if paired.stdout is None:  # Windows: the reader thread died
+            tail = (paired.stderr or "").strip().splitlines()[-1:] or [""]
+            raise integration_target.UnreadableUpstream(
+                f"git's branch.{branch}.merge is not utf-8 "
+                f"(exit {paired.returncode}): {tail[0]}")
         if paired.stdout.strip() == f"refs/heads/{branch}":
             return DEFAULT_BASE, "self-tracking"
         return target, "upstream"
@@ -5487,7 +5499,14 @@ def main(argv: Optional[list] = None) -> int:
             f"    uv run --directory {elsewhere} --no-sync python "
             f"tools/changed_tests.py --repo {elsewhere} --base <target>"
         )
-    base, how = resolve_base(repo, args.base)
+    try:
+        base, how = resolve_base(repo, args.base)
+    except integration_target.UnreadableUpstream as exc:
+        # git named an upstream (or its pairing) in bytes that are not utf-8.
+        # Folding that into master would measure against a base git did not
+        # name (claunch-kmseh), so no verdict.
+        print(f"cannot tell: {exc}")
+        return CANNOT_TELL
     if how == "self-tracking":
         print(
             f"WARNING: --base {BASE_AUTO} found this branch's own remote copy "

@@ -380,8 +380,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         changed = sorted({p.replace("\\", "/") for p in args.paths})
         base_note = "(given)"
     else:
-        base, how = ct.resolve_base(repo, args.base)
         try:
+            # resolve_base raises UnreadableUpstream (a LookupError) when git
+            # named an upstream in bytes that are not utf-8 (claunch-kmseh).
+            base, how = ct.resolve_base(repo, args.base)
             changed = ct.changed_paths(repo, base)
         except LookupError as exc:
             print(f"cannot tell: {exc}")
