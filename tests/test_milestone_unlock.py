@@ -275,8 +275,10 @@ def test_a_move_after_reaches_only_the_top_candidates_and_a_few_of_them(fake, se
     scope_answer("move-after", "s3", after=["x"], changed=True),
     scope_answer("move-after", "s3", after=["x"], in_ms=False),
 ])
-def test_a_move_that_changes_the_milestone_goes_to_the_user_by_default(fake, setup, answer):
+def test_a_move_that_changes_the_milestone_goes_to_the_user_with_the_constant_off(
+        fake, setup, answer, monkeypatch):
     b, conn = setup
+    monkeypatch.setattr(mu, "MILESTONE_CHANGE_ON_DISCRETION", False)
     _candidates(fake, "s3", "x")
     fake.on("POST", "/api/scheduler/scopes/s3/move-after", (200, answer))
     with pytest.raises(mu.NeedsUser, match="milestone_changed"):
@@ -284,9 +286,10 @@ def test_a_move_that_changes_the_milestone_goes_to_the_user_by_default(fake, set
     assert writes(b) == [] and len(posts(fake)) == 1
 
 
-def test_the_milestone_change_constant_alone_opens_that_move(fake, setup, monkeypatch):
+def test_a_milestone_changing_move_is_discretion_by_the_users_decision(fake, setup):
+    # th-cfea91 m-6fea052e: 1-a (milestone-changing move on discretion), 2-a (defer is the user's)
+    assert mu.MILESTONE_CHANGE_ON_DISCRETION is True and mu.DEFER_ON_DISCRETION is False
     b, conn = setup
-    monkeypatch.setattr(mu, "MILESTONE_CHANGE_ON_DISCRETION", True)
     _candidates(fake, "s3", "x")
     fake.on("POST", "/api/scheduler/scopes/s3/move-after",
             (200, scope_answer("move-after", "s3", after_ms="M2", after=["x"])))

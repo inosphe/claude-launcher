@@ -57,9 +57,10 @@ description: >-
 #   defer(마일스톤 밖으로). 순서는 언제나 abandon 먼저다(열린 회차가 있으면 409 open_runs).
 # · 재량 판정은 명령이 한다: 쓰기마다 dry_run 을 먼저 보내고, 범위가 hold·결정 대기가 아니며
 #   abandon 은 give_up.blocker_kind 가 missing_prerequisite, move-after 는 gds6 prereq 후보의
-#   앞 10개 안에서 3개 이하이고 마일스톤이 바뀌지 않을 때만 실제로 보낸다. 범위당 같은 종류 1회, 마일스톤당 5개
-#   범위가 상한이다. 그 밖(defer, 마일스톤이 바뀌는 이동, 상한 초과)은 exit 3 이고 아무것도
-#   쓰지 않는다 — 사용자에게 hold 카드로 묻고 --approved-by 로 다시 부른다.
+#   앞 10개 안에서 3개 이하일 때만 실제로 보낸다. 마일스톤이 바뀌는 이동도 재량이다(사용자 결정
+#   th-cfea91 m-6fea052e 1-a) — 옮긴 뒤 사용자 스레드에 알린다(되돌릴 수 있음: unlock revert).
+#   범위당 같은 종류 1회, 마일스톤당 5개 범위가 상한이다. 그 밖(defer, --milestone 지정, 상한
+#   초과)은 exit 3 이고 아무것도 쓰지 않는다 — 사용자에게 hold 카드로 묻고 --approved-by 로 다시 부른다.
 # · 사람에게 온 질문에 대신 답하지 않는다: 질문을 기다리는 회차는 gds6 가 409 waiting_human 으로
 #   거절하고, 결정 대기 범위는 명령이 거절한다.
 default_role: worker
@@ -340,10 +341,13 @@ nodes:
            `--approved-by <답한 사람>` 을 준다. 답이 없는 hold 에서는 unlock 을 부르지 않는다.
            명령이 dry_run 으로 재량 여부를 먼저 판정한다:
            - exit 0: 썼다. 범위에 SCHEDULER ACTION 코멘트가 남았고, 같은 마일스톤 안의 선행
-             범위는 보드 dep 로도 걸렸다. 마일스톤을 떠났으면(milestone_changed) 범위가 닫히고
-             「한 판 확인」이 더는 그 범위를 기다리지 않는다 — 사용자에게 thread 로 알린다.
-           - exit 3: 재량 밖이다(defer, 마일스톤이 바뀌는 이동, prereq 후보 밖, hold·결정 대기,
-             상한). 아무것도 쓰지 않았다. hold 를 걸고 hold 카드로 묻는다 — 근거에 출력의
+             범위는 보드 dep 로도 걸렸다. 마일스톤을 떠났으면(milestone_changed — 재량 이동이다,
+             사용자 결정 1-a) 범위가 닫히고 「한 판 확인」이 더는 그 범위를 기다리지 않는다 — 옮긴
+             뒤 사용자 스레드에 알린다: 범위 id, 옮긴 곳(출력의 board 줄 `left <마일스톤>`), 고른
+             선행 범위와 이유, action_id, 「되돌릴 수 있음: claunch milestone unlock revert
+             <action_id> --reason …」.
+           - exit 3: 재량 밖이다(defer, --milestone 지정, prereq 후보 앞 10개 밖이거나 3개 초과,
+             hold·결정 대기, 상한). 아무것도 쓰지 않았다. hold 를 걸고 hold 카드로 묻는다 — 근거에 출력의
              dry_run(before·after)을 적고, 승인 선택지는 「스케줄러가 같은 명령을
              `--approved-by <답한 사람>` 으로 다시 부른다」이다. 답대로 처리한 뒤 `--release`.
            - exit 1: gds6 나 보드가 거절했다(출력의 code: open_runs 면 abandon 먼저,

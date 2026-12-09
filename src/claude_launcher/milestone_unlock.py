@@ -55,12 +55,12 @@ DISCRETION = "discretion"
 
 #: The give-up kind the scheduler may close a design run for on its own.
 ABANDON_BLOCKER = "missing_prerequisite"
-#: User decisions 1-a / 2-a (th-cfea91 m-aa15dc48), pending. Until the user
-#: answers, both go to the user: a move that changes the milestone and a
-#: defer. Each constant flips on its own (1-a, recommended by s1433 and
-#: s6451, would flip MILESTONE_CHANGE_ON_DISCRETION).
+#: User decision th-cfea91 m-6fea052e (1-a, 2-a; asked in m-aa15dc48): a
+#: move that changes the milestone is the scheduler's to make (and to report
+#: to the user's thread afterwards -- revertible with ``unlock revert``); a
+#: defer stays the user's.
 DEFER_ON_DISCRETION = False
-MILESTONE_CHANGE_ON_DISCRETION = False
+MILESTONE_CHANGE_ON_DISCRETION = True
 #: A discretionary move-after goes after at most this many scopes, each one
 #: of the first this-many prereq candidates in gds6's order (most shared
 #: anchors first). Which ones -- the give-up's needed_action against the
