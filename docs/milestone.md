@@ -852,7 +852,9 @@ Fleet 범위 행도 그것을 세지 않는다.
   import 한 뒤 그 명세로 reconcile 을 부르면 된다.
 - 범위마다 따로 쓰고, 실패한 범위는 `errors`(`done`·`pending`, 밖 선행이면 `blocked_outside`)에 남기고
   나머지를 계속한다. `--dry-run` 도 걷을 edge(`dep remove …`)를 `calls` 에 싣고, 밖 선행이 막을 close 를
-  `errors` 에 `predicted: true` 로 미리 보고한다 — 라이브 dry-run 이 `errors: []` 였던 자리다.
+  `errors` 에 `predicted: true` 로 미리 보고한다 — 라이브 dry-run 이 `errors: []` 였던 자리다. 워커가
+  in_progress 로 쥔 범위도 같다: bd 가 다른 actor 의 배정 해제를 `held by` 로 거절하므로
+  `unassign would be refused: in_progress held by <워커>` 로 예측한다(open 이고 배정만 있는 범위는 통과).
 - 응답에 이 마일스톤(planner.milestone)이 없으면 아무것도 비교하지 않고 거절한다.
 
 사용자 답으로 방향이 이미 정해진 hold(예: 2ne 의 「선행 범위 뒤로 미룬다」)는 그 답을 근거로

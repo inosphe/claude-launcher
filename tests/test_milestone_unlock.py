@@ -1065,3 +1065,36 @@ def test_reconcile_back_puts_them_back_once(fake, setup):
     mu.reconcile(b, NAME, conn=conn)
     assert b.rows["s3"]["blocked_by"] == ["s1"]
     assert mu._removed_blocks(b, "s3") == []
+
+
+def test_the_dry_run_predicts_the_unassign_a_held_scope_refuses(fake, setup):
+    # zgrbz's root cause, second half: bd refuses another actor's unassign of
+    # an issue a worker holds in_progress. The dry run said errors: [].
+    b, conn = setup
+    b.rows["s3"]["assignee"] = "w1"
+    b.rows["s3"]["status"] = "in_progress"
+
+    def held(iid, *args):
+        if iid == "s3" and "--assignee" in args:
+            raise milestone.MilestoneError(
+                'claunch beads update failed: cannot reassign s3: held by "w1" (in_progress)')
+        return Board.update(b, iid, *args)
+    b.update = held
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    dry = mu.reconcile(b, NAME, conn=conn, dry_run=True)
+    assert writes(b) == []
+    assert [(e["scope"], e["predicted"]) for e in dry["errors"]] == [("s3", True)]
+    assert "in_progress held by w1" in dry["errors"][0]["error"]
+    out = mu.reconcile(b, NAME, conn=conn)
+    assert [e["scope"] for e in out["errors"]] == ["s3"]
+    assert out["errors"][0]["pending"][0] == "update s3 --assignee ''"
+    assert b.rows["s3"]["status"] == "in_progress"
+
+
+def test_an_open_assigned_scope_is_not_predicted_to_fail(fake, setup):
+    # open (not in_progress): the unassign goes through, nothing to predict
+    b, conn = setup
+    b.rows["s3"]["assignee"] = "w1"
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    assert mu.reconcile(b, NAME, conn=conn, dry_run=True)["errors"] == []
+    assert mu.reconcile(b, NAME, conn=conn)["errors"] == []

@@ -714,6 +714,8 @@ def _leave(board, name: str, tgt: dict, scope: str, plan: dict, aid: str) -> tup
                                                                     by="claunch unlock")))
     return effects, steps, {"worker": worker, "superseded_by": new, "dependents": deps,
                             "removed_blocks": inside, "blocked_outside": outside,
+                            "held_by": (worker if worker and row.get("status") == "in_progress"
+                                        else ""),
                             "resumed": resume}
 
 
@@ -956,14 +958,22 @@ def reconcile(board, name: str, *, conn: dict, dry_run: bool = False, notify=Non
             effects, steps, info = _leave(board, name, tgt, r["id"], plan, RECONCILE)
             entry = {"scope": r["id"], "frame": frame, **_board_out(plan, effects, info),
                      "resumed": bool(info.get("resumed"))}
-            if dry_run and info.get("blocked_outside"):
-                # what the close will meet (claunch-apctp): reported before
-                # anything is written, not found by the write
-                out["errors"].append({
-                    "scope": r["id"], "predicted": True,
-                    "error": ("close would be refused: open prerequisite(s) outside "
-                              f"this milestone: {', '.join(info['blocked_outside'])}"),
-                    "done": [], "pending": [lbl for lbl, _ in steps]})
+            if dry_run:
+                # what the writes will meet (claunch-apctp): reported before
+                # anything is written, not found by the write. bd refuses
+                # another actor's unassign of an issue a worker holds
+                # in_progress ("held by"), and a close an open blocker holds.
+                why = []
+                if info.get("held_by"):
+                    why.append(f"unassign would be refused: in_progress held by "
+                               f"{info['held_by']}")
+                if info.get("blocked_outside"):
+                    why.append("close would be refused: open prerequisite(s) outside "
+                               f"this milestone: {', '.join(info['blocked_outside'])}")
+                if why:
+                    out["errors"].append({"scope": r["id"], "predicted": True,
+                                          "error": "; ".join(why), "done": [],
+                                          "pending": [lbl for lbl, _ in steps]})
             run(entry, steps)
             if entry.get("written") and info.get("worker"):
                 entry["notified"] = _notify(notify, info["worker"], r["id"], plan, RECONCILE)
