@@ -389,11 +389,12 @@ def _cwd_toplevel() -> Optional[Path]:
             capture_output=True,
             text=True,
             encoding="utf-8",
-            errors="replace",
         )
     except Exception:  # noqa: BLE001 - no git on PATH, or it would not start
         return None
-    if proc.returncode != 0:
+    # A path that is not UTF-8 is not read as some other path (claunch-sw8kg,
+    # strict decoding): None is the "not a git tree" answer above.
+    if proc.returncode != 0 or proc.stdout is None:
         return None
     out = (proc.stdout or "").strip()
     return Path(out) if out else None
@@ -468,13 +469,24 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     # and on a Windows console the locale is cp949. Decoding with it killed
     # the reader thread on the first Korean byte and left stdout empty, with
     # the exit code still 0 (claunch-xuzcw, claunch-gds6-...-ja5ih).
-    return subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    # Strict UTF-8, no ``errors="replace"`` (claunch-sw8kg): U+FFFD in a ref
+    # or a path parses and then names something git never said. Output that
+    # cannot be decoded comes back as a failed call (127, the code a missing
+    # git gives) with the reason in stderr, so every caller's
+    # ``returncode`` check reads it as "could not ask" -- never as an answer.
+    argv = ["git", "-C", str(repo), *args]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True,
+                              encoding="utf-8")
+    except UnicodeDecodeError as exc:  # POSIX decodes in communicate()
+        return subprocess.CompletedProcess(
+            argv, 127, "", f"git output is not utf-8: {exc}")
+    if proc.stdout is None or proc.stderr is None:  # Windows: reader died
+        tail = (proc.stderr or "").strip().splitlines()[-1:] or [""]
+        return subprocess.CompletedProcess(
+            argv, 127, "",
+            f"git output is not utf-8 (exit {proc.returncode}): {tail[0]}")
+    return proc
 
 
 def _on_first_parent(repo: Path, tip: str, target_tip: str) -> bool:
@@ -2295,7 +2307,11 @@ def _answer(argv: Optional[List[str]] = None) -> int:
             branch_elsewhere = ""
 
     if args.fetch or args.fetch_if_remote:
-        target_name = args.target or _target(repo, args.branch)[0]
+        try:
+            target_name = args.target or _target(repo, args.branch)[0]
+        except integration_target.UnreadableUpstream as exc:
+            print(f"cannot tell: {exc}", file=sys.stderr)
+            return CANNOT_TELL
         remote, why = _fetch_target(repo, target_name,
                                     local_ok=args.fetch_if_remote and not args.fetch)
         if remote is None:
@@ -2314,7 +2330,11 @@ def _answer(argv: Optional[List[str]] = None) -> int:
         )
         return CANNOT_TELL
 
-    target, how = (args.target, "named") if args.target else _target(repo, args.branch)
+    try:
+        target, how = (args.target, "named") if args.target else _target(repo, args.branch)
+    except integration_target.UnreadableUpstream as exc:
+        print(f"cannot tell: {exc}", file=sys.stderr)
+        return CANNOT_TELL
     target_tip = _resolve(repo, target)
     if target_tip is None:
         print(

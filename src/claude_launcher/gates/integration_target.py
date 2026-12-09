@@ -56,6 +56,14 @@ from typing import Tuple, Union
 DEFAULT_TARGET = "master"
 
 UPSTREAM = "upstream"
+
+
+class UnreadableUpstream(LookupError):
+    """git answered the upstream question in bytes that are not UTF-8.
+
+    Not a missing upstream -- that is the ordinary :data:`DEFAULT` answer and
+    never an exception. This is "git said something and it could not be
+    read", which no caller may turn into a target (claunch-sw8kg)."""
 DEFAULT = "default"
 
 
@@ -64,12 +72,26 @@ def integration_target(repo: Union[str, Path], branch: str) -> Tuple[str, str]:
     set (``how == "upstream"``), else :data:`DEFAULT_TARGET` (``"default"``).
 
     A missing upstream is an ordinary answer here, never an exception -- that
-    is the whole point of the rule (claunch-05d2q)."""
-    proc = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--abbrev-ref",
-         "--symbolic-full-name", f"{branch}@{{upstream}}"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-    )
+    is the whole point of the rule (claunch-05d2q). An answer git gave in
+    bytes that are not UTF-8 raises :class:`UnreadableUpstream`."""
+    argv = ["git", "-C", str(repo), "rev-parse", "--abbrev-ref",
+            "--symbolic-full-name", f"{branch}@{{upstream}}"]
+    # Strict UTF-8, no ``errors="replace"`` (claunch-sw8kg): a name with
+    # U+FFFD in it parses as a target and names a branch nobody has. An answer
+    # that cannot be decoded is not "no upstream" either -- folding it into
+    # the default would measure against a branch git did not name -- so it is
+    # raised, and both callers turn it into "cannot tell".
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True,
+                              encoding="utf-8")
+    except UnicodeDecodeError as exc:  # POSIX decodes in communicate()
+        raise UnreadableUpstream(
+            f"git's answer for {branch}@{{upstream}} is not utf-8: {exc}") from exc
+    if proc.stdout is None:  # Windows: the reader thread died on the bytes
+        tail = (proc.stderr or "").strip().splitlines()[-1:] or [""]
+        raise UnreadableUpstream(
+            f"git's answer for {branch}@{{upstream}} is not utf-8 "
+            f"(exit {proc.returncode}): {tail[0]}")
     if proc.returncode == 0 and proc.stdout.strip():
         return proc.stdout.strip(), UPSTREAM
     return DEFAULT_TARGET, DEFAULT
