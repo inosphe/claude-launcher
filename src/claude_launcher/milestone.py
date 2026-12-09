@@ -1380,7 +1380,7 @@ def outside(board, name: str, scope: str, paths: List[str], reason: str, *,
     with the glob ``..``: workers never edit it), ``overlap`` (another
     assigned, unclosed scope's allowlist covers it), ``pending`` (such a
     scope has no ``DESIGN`` comment yet, so its allowlist is unknown -- an
-    empty list is not an answer) or ``unknown`` (no excluded globs are known:
+    empty list is not an answer; a held one is not counted, claunch-l2lv8) or ``unknown`` (no excluded globs are known:
     the epic's planner has no ``excluded_globs`` and none were given;
     ``excluded_globs: none`` declares an empty set). Globs follow gds6
     (:func:`glob_re`).
@@ -1420,7 +1420,12 @@ def outside(board, name: str, scope: str, paths: List[str], reason: str, *,
                 "why": "workers never edit " + ", ".join(h["path"] for h in hits)}
     overlaps, pending = [], []
     for other in _live_others(board, name, epic["id"], scope):
-        if not _designed(board, other["id"]):
+        # A held scope with no design is not pending (claunch-l2lv8): its
+        # design was given up or a question about it is open, and it starts
+        # only once a person releases it -- then its own design and
+        # allowlist_check see any overlap. Counting it held every other
+        # scope's edit outside its allowlist (sz-m1: 2ne held 44h and 2ok).
+        if not _designed(board, other["id"]) and LABEL_HOLD not in _labels(other):
             pending.append({"scope": other["id"], "assignee": other["assignee"]})
         for entry in allowlist_of(board, other["id"]):
             overlaps += [{"path": p, "scope": other["id"], "assignee": other["assignee"],

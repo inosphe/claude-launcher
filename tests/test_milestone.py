@@ -1942,6 +1942,29 @@ def test_the_outside_verb_exits_one_on_a_refusal(monkeypatch, capsys):
     assert b.rows["s1"]["comments"][-1] == "OUTSIDE ALLOWLIST: a.cpp, b.cpp — r (by w1)"
 
 
+def test_a_held_scope_with_no_design_is_not_pending_but_its_design_still_overlaps():
+    # claunch-l2lv8 (sz-m1): 2ne's design was given up, so it has no DESIGN
+    # comment, and it was held while assigned -- every other scope's outside
+    # answered pending on it until a person released it.
+    b = milestone_board(planner={**PLANNER, "excluded_globs": "none"})
+    milestone.assign(b, NAME, "s1", "w1", concurrency=2)
+    milestone.assign(b, NAME, "s2", "w2", concurrency=2)
+    milestone.hold(b, NAME, "s2", "design given up: missing prerequisite")
+    out = milestone.outside(b, NAME, "s1", ["Source/Game/MasterCharacter.cpp"], "dodge")
+    assert out["result"] == "recorded"
+    # A held scope that has a design keeps its allowlist: overlap as before.
+    b.comment("s2", DESIGN_S2)
+    out = milestone.outside(b, NAME, "s1", ["Source/Game/MasterCharacter.cpp"], "again")
+    assert out["result"] == "overlap" and out["overlaps"][0]["scope"] == "s2"
+    # Released and still undesigned: pending again.
+    b2 = milestone_board(planner={**PLANNER, "excluded_globs": "none"})
+    milestone.assign(b2, NAME, "s1", "w1", concurrency=2)
+    milestone.assign(b2, NAME, "s2", "w2", concurrency=2)
+    milestone.hold(b2, NAME, "s2", "q")
+    milestone.hold(b2, NAME, "s2", "a", release=True)
+    assert milestone.outside(b2, NAME, "s1", ["x.cpp"], "r")["result"] == "pending"
+
+
 def test_a_scope_with_no_design_yet_makes_the_answer_pending_not_recorded():
     # Review of 52bad21e3: s2 assigned, packet not yet in -- its allowlist is
     # unknown, and reading it as [] recorded MasterCharacter.cpp for s1 that
