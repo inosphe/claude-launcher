@@ -764,6 +764,52 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
             **out}
 
 
+#: A worker's place in the scheduler's dispatch (claunch-rlta1). ``idle``:
+#: assignee of no open scope -- the one kind a scope may be assigned to.
+#: ``active``: holds a scope that is running. ``parked``: every scope it holds
+#: waits on a decision or a hold. Those take no room under ``concurrency``,
+#: but a worker runs one scope at a time, so a parked worker cannot take
+#: another (sz-m1: two decision-wait workers, ready scopes, no assignment --
+#: s1433 m-924e8ad0).
+WORKER_IDLE, WORKER_ACTIVE, WORKER_PARKED = "idle", "active", "parked"
+
+
+def workers(st: dict, sessions: List[dict], delegations: Optional[List[dict]] = None) -> dict:
+    """Each live child session of the scheduler, classed for dispatch.
+
+    ``st`` is :func:`state`'s answer; ``sessions`` the children
+    (``{name, status, workflow?}``, as ``GET /api/sessions/<s>/children``
+    lists them); ``delegations`` the spawn delegations the scheduler holds
+    there. ``{workers, idle, active, parked, room}``: ``room`` is how many
+    more members the delegations allow with no card (``None``: no
+    delegation -- a spawn goes to the card)."""
+    waiting = set(st.get("decision") or []) | set(st.get("held") or [])
+    holding = st.get("assignments") or {}
+    rows: List[dict] = []
+    for s in sessions:
+        name = str(s.get("name") or "")
+        if not name or str(s.get("status") or "") in ("exited", "unknown", ""):
+            continue
+        scopes = list(holding.get(name) or [])
+        if not scopes:
+            kind = WORKER_IDLE
+        elif all(x in waiting for x in scopes):
+            kind = WORKER_PARKED
+        else:
+            kind = WORKER_ACTIVE
+        rows.append({"session": name, "class": kind, "scopes": scopes,
+                     "workflow": str(s.get("workflow") or "")})
+    room = None
+    if delegations:
+        room = sum(max(0, int(d.get("max") or 0) - int(d.get("live") or 0))
+                   for d in delegations)
+    return {"workers": rows,
+            "idle": [r["session"] for r in rows if r["class"] == WORKER_IDLE],
+            "active": [r["session"] for r in rows if r["class"] == WORKER_ACTIVE],
+            "parked": [r["session"] for r in rows if r["class"] == WORKER_PARKED],
+            "room": room}
+
+
 def state_digest(nxt: str, groups: Dict[str, List[str]],
                  assignments: Dict[str, List[str]],
                  extra: Optional[dict] = None) -> str:

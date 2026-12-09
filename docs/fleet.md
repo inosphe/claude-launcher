@@ -27,13 +27,19 @@ coord (coordinator, improv-coordinator-v2)            ← 루트 epic: 오프닝
 
 ## 1a. 내장 프리셋 `milestone`
 
-import 한 마일스톤 명세 하나를 진행하는 스케줄러 1 + 워커 n(`workers`, 기본 1, 1–6)이다.
+import 한 마일스톤 명세 하나를 진행하는 스케줄러 1 과, 스케줄러가 필요할 때 만드는 워커
+(상한 `workers`, 기본 1, 1–6)다. launch 는 스케줄러만 만든다(claunch-rlta1). 워커 그룹은
+`spawn: lazy` 그룹이라(4절) 시작 승인이 「스케줄러는 milestone-worker-v2 워커를 상한까지 승인
+카드 없이 자식으로 만들고, 일을 쥐지 않은 워커는 카드 없이 정리할 수 있다」는 위임을 포함한다.
+실행 폼의 미리보기와 확인 창이 그 문장을 보여 준다. 스케줄러는 배정할 범위가 있고 받을 수 있는
+워커(idle)가 없을 때 위임 안에서 워커를 만들고, 배정할 범위가 없으면 idle 워커를 정리한다
+(`docs/milestone.md` 6절). 워커를 손으로 더하는 버튼은 없다.
 
 경계(claunch-dwwyx): **spec 은 보드에 기록되는 일감 정의만 담고, Fleet 은 보드의 에픽 1개를
 가리켜 실행 자원만 정한다.** 일반 작업 명세의 import 가 아직 세션을 직접 만드는 경로는 후속
 이슈 claunch-3qj6c 가 옮긴다(7a절).
 
-- Fleet 에서 정하는 값은 에픽, 워커 수(`workers`), 프로필 세 가지다. 에픽은 선언된 입력
+- Fleet 에서 정하는 값은 에픽, 워커 상한(`workers`), 프로필 세 가지다. 에픽은 선언된 입력
   `epic` 으로 받는다 — 고른 workspace 보드의 열린 마일스톤 에픽이 후보다. 값은 명세 이름이고
   에픽 id(예: `sz-371`)를 주면 그 후보의 이름으로 바뀐다(7절).
 - 병합 후보 시험 명령(`candidate_test`), planner 연결(`command`·`server`), 저장소(`repo` 행: 고른
@@ -133,6 +139,8 @@ root:                     # 그룹 노드
   kind: coordinator | sub-lead | worker | reviewer
   label: <표시 이름>
   count: <정수 0-12> | <param 이름>      # 루트는 1
+  spawn: lazy                           # 루트 바로 아래 그룹만. count 대신 max
+  max: <정수 1-12> | <param 이름>        # lazy 그룹: 루트가 만들 수 있는 최대 수
   handle: "<템플릿>"      # {n} 인스턴스 번호, {parent} 부모 핸들, {id} 그룹 id
   workflow: <이름>
   inputs: {relation: independent | stacked, ...}   # v2 시작 입력
@@ -146,7 +154,28 @@ root:                     # 그룹 노드
 검증 규칙: 루트는 reviewer 가 될 수 없다. 자식을 가지는 것은 루트, sub-lead, coordinator 다.
 깊이는 `spawn.max_depth`(3) 이하다. `lane` 은 부모가 이슈를 가질 때만 쓸 수 있다(`issue: none`
 인 루트의 자식은 `lane` 을 쓸 수 없다). `task_input` 은 루트에만 둔다. 인스턴스
-핸들이 겹치면 거절한다. 기본 개수로 전개한 멤버가 40개를 넘으면 거절한다.
+핸들이 겹치면 거절한다. 기본 개수로 전개한 멤버(lazy 그룹은 `max`)가 40개를 넘으면 거절한다.
+
+### `spawn: lazy` 그룹 — 시작 승인에 든 spawn 위임 (claunch-rlta1)
+
+`spawn: lazy` 그룹은 launch 가 멤버를 하나도 만들지 않는다. 대신 루트 세션이 **spawn 위임**을
+갖는다: 그 그룹의 `workflow` 로, launch 가 고른 프로필·모델·메시·workspace 로 최대 `max` 개까지
+자식을 승인 카드 없이 만들 수 있다(사용자 결정 th-cfea91, 선택지 b). 시작 승인이 그 위임의
+승인이다. 규칙(`src/claude_launcher/daemon/spawn_delegation.py`):
+
+- 저장: launch 가 성공하면 그룹마다 `<런처 홈>/fleet/delegations.json` 에 한 행(launch 기록 id,
+  holder = 루트 세션, workflow, max, 배치 값, 만든 멤버 목록)이 남는다. `GET
+  /api/sessions/<루트>/children` 의 `delegations` 가 `max`·`live`(살아 있는 멤버 수)를 보여 준다.
+- spawn: 루트 에이전트의 child spawn 이 그 위임 안이면(같은 workflow, 상한 안, 루트 런이 살아
+  있음) 즉시 만들어지고 생성자는 launch 한 사람이다. 본문은 `workflow`·`cflow_inputs`·`name`·
+  `task`·`issue_pending` 만 받는다 — workspace·worktree·role·mesh·profile·model 은 위임 행이 채우고,
+  그 밖의 필드(`root`, `fork`, `connect`, `prompt_packs` …)가 오면 위임 밖이다. 위임 밖은 지금처럼
+  승인 카드로 간다.
+- kill: 루트가 위임으로 만든 멤버 가운데 열린 보드 이슈를 쥐지 않은 것(열린 범위의 assignee 가
+  아니고 진행 중 이슈도 없음)은 카드 없이 끝난다. 결정 대기·hold 범위를 쥔 멤버나 보드가 답하지
+  못하는 경우는 kill 카드로 간다.
+- 해지: holder 세션이 끝났거나 루트 런(루트 그룹의 workflow)이 done/aborted 면, 다음 spawn 확인
+  때 그 행이 `revoked` 가 되고 이후 spawn 은 카드로 간다.
 
 ## 4a. 프리셋이 선언하는 입력과 사전 점검 (claunch-85vet)
 

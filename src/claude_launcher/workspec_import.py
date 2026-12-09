@@ -1228,16 +1228,7 @@ class Importer:
         runs in the workspace itself. A spec without a workspace keeps the
         worktree: the board is the importing directory's.
         """
-        if not self.doc.get("workspace"):
-            return True
-        from . import worktree as worktree_mod
-        root = worktree_mod.repo_root(self.base_dir)
-        if root is None:
-            return False
-        try:
-            return Path(self.base_dir).resolve() == Path(root).resolve()
-        except OSError:
-            return False
+        return worktree_keeps_board(self.doc, self.base_dir)
 
     def task(self, act: dict) -> str:
         """The opening task: the assignment. A subrole's prompt is not
@@ -1437,6 +1428,23 @@ def describe(act: dict) -> str:
     do = act["do"]
     rest = {k: v for k, v in act.items() if k != "do" and v not in (None, [], "")}
     return f"{do:12} " + " ".join(f"{k}={v}" for k, v in rest.items())
+
+
+def worktree_keeps_board(doc: dict, base_dir: str) -> bool:
+    """:meth:`Importer._worktree_keeps_board` for spec ``doc`` imported in
+    ``base_dir`` -- also what a Fleet delegation's members are placed by
+    (claunch-rlta1), so a member the scheduler makes later sits where the
+    launch would have put it."""
+    if not doc.get("workspace"):
+        return True
+    from . import worktree as worktree_mod
+    root = worktree_mod.repo_root(base_dir)
+    if root is None:
+        return False
+    try:
+        return Path(base_dir).resolve() == Path(root).resolve()
+    except OSError:
+        return False
 
 
 def execute(doc: dict, backend: Backend, *, leader_choice: str = "",

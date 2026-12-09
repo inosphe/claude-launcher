@@ -374,7 +374,10 @@ globalThis.FleetPage = (() => {
     const x = L.expanded;
     if (!x || L.launching || missing().length || preflightRed()) return;
     const what = `${x.agents.length}개 세션 · 메시 ${x.mesh} (${x.mesh_mode === "attach" ? "기존 메시에 합류" : "새 메시"}) · 보드 ${x.board_dir}`;
-    if (!confirm(`fleet을 띄운다: ${what}\n이슈를 만들고 세션을 시작한다.`)) return;
+    // A lazy group's delegation is part of what the person approves here
+    // (claunch-rlta1): the daemon's sentence, word for word.
+    const delegated = (x.delegations || []).map(d => `\n위임: ${d.sentence}`).join("");
+    if (!confirm(`fleet을 띄운다: ${what}\n이슈를 만들고 세션을 시작한다.${delegated}`)) return;
     // Pin the clock-derived name and prefix to the ones previewed.
     const body = launchBody();
     if (proposal) body.proposal = proposal.id;
@@ -587,6 +590,7 @@ globalThis.FleetPage = (() => {
       facts.appendChild(node("div", x.board_error ? "wt-error" : null, x.board_error || `보드 ${x.board_dir}`));
       const tasks = (x.preview?.tasks || []);
       facts.appendChild(node("div", null, `보드 이슈 ${tasks.length}개: ${tasks.map(t => `${t.key}(${t.type})`).join(", ")}`));
+      for (const d of (x.delegations || [])) facts.appendChild(node("div", "fl-delegation", `위임: ${d.sentence}`));
       side.appendChild(facts);
       if (checksOf().length) side.appendChild(preflightPanel());
       const plan = fold("plan", `plan — action ${x.lines.length}개`);

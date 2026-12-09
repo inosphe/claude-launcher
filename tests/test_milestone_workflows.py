@@ -308,3 +308,46 @@ def test_publish_never_pushes_the_base_branch_even_for_the_scheduler():
     for branch in ("master", "main"):
         with pytest.raises(milestone.MilestoneError):
             milestone.publish(planner, ".", branch, integration=True)
+
+
+# --------------------------------------------------------------------------- #
+# lazy workers (claunch-rlta1)
+# --------------------------------------------------------------------------- #
+
+def test_workers_are_classed_idle_active_or_parked():
+    """A parked worker (every scope it holds waits on a decision or a hold)
+    takes no room under concurrency but cannot take another scope
+    (s1433 m-924e8ad0, sz-m1)."""
+    st = {"assignments": {"w1": ["s-1"], "w2": ["s-2"], "w3": ["s-3", "s-4"]},
+          "decision": ["s-2"], "held": ["s-3"]}
+    sessions = [{"name": "w1", "status": "busy"}, {"name": "w2", "status": "idle"},
+                {"name": "w3", "status": "idle"}, {"name": "w4", "status": "idle"},
+                {"name": "gone", "status": "exited"}]
+    out = milestone.workers(st, sessions, [{"max": 4, "live": 4}, {"max": 3, "live": 1}])
+    assert (out["idle"], out["active"], out["parked"]) == (["w4"], ["w1", "w3"], ["w2"])
+    assert out["room"] == 2
+    assert milestone.workers(st, sessions)["room"] is None
+
+
+def test_dispatch_spawns_into_the_delegation_and_reaps_idle_workers():
+    dispatch = chart("milestone-scheduler-v2").nodes["dispatch"].props["prompt"]
+    assert "claunch milestone workers" in dispatch
+    assert "parked 워커는" in dispatch and "배정 후보가 아니다" in dispatch
+    assert "workflow: milestone-worker-v2" in dispatch and "issue_pending: true" in dispatch
+    assert "다른 필드를 주면 위임 밖" in dispatch
+    assert "카드를 기다리지 않는다" in dispatch
+    assert "idle 워커를 `kill` 로 끝낸다" in " ".join(dispatch.split())
+    assert "active·parked 워커는 끝내지" in dispatch
+    worker = chart("milestone-worker-v2").nodes["await-scope"].props["prompt"]
+    assert "assignee 가 아직 이 세션이 아니면" in worker and "정리" in worker
+
+
+def test_wait_never_rescans_another_hosts_gds6_by_root():
+    """#2239 review: --root to a gds6 on another host is the same 400 again."""
+    nodes = chart("milestone-scheduler-v2").nodes
+    wait = nodes["scan-wait"].props["prompt"]
+    assert "loopback" in wait and "--remote <remote> --sha <그 SHA>" in wait
+    assert "INTEGRATION PUSH APPROVED 코멘트를 남기지 않는다" in wait
+    assert "scan 을 부르지 않는다" in wait and "scanned false" in wait
+    desc = nodes["push-gate"].props["options"][2]["description"]
+    assert "원격 끝이" in desc and "HEAD" in desc

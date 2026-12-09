@@ -200,13 +200,25 @@ nodes:
     # 재 nudge·session reminder 를 보내지 않는다.
     standby: true
     prompt: |
-      사람이 push-gate 에서 wait 를 골랐다 — gds6 쪽 설정을 사람이 고친다. 통합 브랜치를
-      올리지 않는다. 사람이 이 터미널이나 thread 로 「됐다」고 알리기 전에는 턴을 끝내고
-      기다린다. 알림이 오면 `claunch milestone gds6 --spec ${data.inputs.spec} scan --root
-      <통합 디렉터리> --branch <integration_branch>` 을 한 번 부른다. exit 0 이면 결과를
-      에픽에 코멘트로 남기고 scanned true 로 보고한다. 아니면 출력을 사용자에게 thread 로
-      알리고 scanned false 로 보고한다 — push-gate 가 다시 열린다.
-    done_when: 사람의 알림 뒤 scan 을 한 번 불렀고 그 결과를 보고했다.
+      사람이 push-gate 에서 wait 를 골랐다 — 사람이 연결 쪽을 고친다(에픽 planner 를 고치거나,
+      통합 브랜치를 사람이 직접 원격에 올린다). 스케줄러는 통합 브랜치를 올리지 않는다. 사람이 이
+      터미널이나 thread 로 「됐다」고 알리기 전에는 턴을 끝내고 기다린다. 알림이 오면 다음 순서로
+      한 번만 판정한다(claunch-rlta1 — 다른 호스트의 gds6 에 --root 를 다시 보내면 같은 400 이 난다):
+      1. `claunch milestone epic --spec ${data.inputs.spec} --json` 으로 planner 를 다시 읽는다.
+         server 호스트가 loopback(localhost, 127.0.0.1, ::1)이 됐으면 `claunch milestone gds6
+         --spec ${data.inputs.spec} scan --root <통합 디렉터리> --branch <integration_branch>`.
+      2. 아니면 `git -C <통합 디렉터리> fetch <remote> <integration_branch>` 뒤 원격 통합 브랜치
+         끝(`git -C <통합 디렉터리> rev-parse <remote>/<integration_branch>`)이 통합 HEAD 와 같으면
+         (사람이 올렸다) 그 전체 SHA 로 `claunch milestone gds6 --spec ${data.inputs.spec} scan
+         --remote <remote> --sha <그 SHA> --branch <integration_branch>`. 스케줄러가 push 한 것이
+         아니므로 INTEGRATION PUSH APPROVED 코멘트를 남기지 않는다 — 병합 뒤 재실측은 base-only 와
+         같이 하지 않는다.
+      3. 둘 다 아니면 scan 을 부르지 않는다. 무엇이 그대로인지(server 호스트, 원격 끝과 HEAD)를
+         사용자에게 thread 로 알리고 scanned false 로 보고한다 — push-gate 가 다시 열린다.
+      1·2 에서 exit 0 이면 결과를 에픽에 코멘트로 남기고 scanned true 로 보고한다. 아니면 출력을
+      사용자에게 thread 로 알리고 scanned false 로 보고한다. 2(연결 불가)는 연결이 돌아올 때까지
+      기다린 뒤 다시 부른다.
+    done_when: 사람의 알림 뒤 위 순서로 한 번 판정했고 그 결과를 보고했다.
     returns:
       ok: {scanned: bool, exit: int}
     effects: [fs.read, board.write, mesh.send]
@@ -329,11 +341,21 @@ nodes:
            요청은 그 런의 `request confirm` 이 gds6 프레임 없는 직접 범위(scope:direct)로 만들고,
            다음 state 가 다른 범위와 같이 배정한다. 이 dispatch 는 요청으로 범위를 만들지 않는다.
            state 의 direct 는 그런 범위의 목록이다 — gds6 마일스톤 기록과 동결에 들지 않는다.
-      2. 배정: `claunch milestone state --concurrency ${data.inputs.concurrency} --json`.
+      2. 배정: `claunch milestone workers --spec ${data.inputs.spec} --concurrency
+         ${data.inputs.concurrency} --json` 을 읽는다(state 의 next·ready 와 이 세션 자식 워커의
+         class, 위임 여유 room 이 함께 온다 — claunch-rlta1). class 는 셋이다: idle(열린 범위가
+         없다 — 배정할 수 있는 유일한 워커), active(진행 중 범위를 쥠), parked(쥔 범위가 전부 결정
+         대기·hold). parked 워커는 concurrency 자리를 차지하지 않지만 범위를 하나만 도므로 새
+         범위를 받지 못한다 — 배정 후보가 아니다.
          next 가 assign 이면 ready 의 앞에서부터 한 건씩 실행 자리를 고른다. 자리는 둘이다:
-         · 이 머신 — 일감이 없는 워커(이 세션의 자식, `children`) 하나:
-           `claunch milestone assign <범위> --to <워커 세션> --concurrency
-           ${data.inputs.concurrency}`.
+         · 이 머신 — idle 워커가 있으면 그 하나: `claunch milestone assign <범위> --to <워커 세션>
+           --concurrency ${data.inputs.concurrency}`. idle 워커가 없고 room 이 1 이상이면 워커를
+           새로 만든다: MCP `spawn` 에 `workflow: milestone-worker-v2`, `cflow_inputs: {issue:
+           <범위>, spec: ${data.inputs.spec}}`, `issue_pending: true` 만 준다(이름·프로필·모델·
+           메시·workspace·worktree 는 Fleet 위임이 채운다 — 다른 필드를 주면 위임 밖이 되어 승인
+           카드로 간다). 응답의 세션 이름으로 위의 assign 을 부른다. 응답이 pending(승인 카드,
+           202)이면 위임 밖이다 — 이 바퀴에는 그 범위를 배정하지 않고 summary 에 그 사유를 적는다.
+           카드를 기다리지 않는다. room 이 0 이거나 없으면(위임이 없는 런) 새로 만들지 않는다.
          · 다른 호스트 — 시작 입력 hosts(「${data.inputs.hosts}」)의 `<호스트>=<sub-lead>:<n>`
            가운데 진행 중 범위(state 의 active 가운데 MILESTONE ASSIGNED 가 `@ <그 호스트>`
            인 것)가 n 보다 적은 호스트: `claunch milestone assign <범위> --to <sub-lead>
@@ -347,7 +369,14 @@ nodes:
          자기 런의 시작 입력을 채운다. sub-lead 는 자기 워커에게 전하고, 그 워커의 보고·
          질문을 이 세션에 그대로 옮긴다 — 답도 sub-lead 에게 보낸다. 「한 판 확인」(chore,
          human)은 배정하지 않는다 — 명령이 거절한다.
-      3. 마지막으로 state 를 한 번 더 읽어 next 를 보고한다. wait 는 「끝」이 아니다:
+      3. 워커 정리: `claunch milestone workers` 를 다시 읽어 ready 가 비어 있으면 idle 워커를
+         `kill` 로 끝낸다(위임으로 만든 워커이고 열린 이슈가 없으면 승인 카드 없이 끝난다). 끝내기
+         전에 그 워커에게 「정리: 배정할 범위가 없다」를 메시로 보낸다. active·parked 워커는 끝내지
+         않는다 — 결정 대기·hold 범위를 쥔 워커도 그 범위가 풀릴 때까지 남는다. kill 이 카드로
+         가면(위임 밖) 기다리지 않고 summary 에 적는다. clerk_wait 만 남은 경우도 같다 — 범위가
+         다시 ready 가 되면 2 에서 새로 만든다. hosts 의 sub-lead 와 그 워커는 이 정리의 대상이
+         아니다.
+      4. 마지막으로 state 를 한 번 더 읽어 next 를 보고한다. wait 는 「끝」이 아니다:
          미룸·결정 대기·막힌·진행 중 범위가 남아 있다. 같은 출력의 digest 와 parked 도
          그대로 보고한다 — 엔진이 다음 대기 길이를 그 둘로 정한다(claunch-2ybw3.3):
          digest 가 직전 바퀴와 같고 그 사이에 사건이 없었으면 재조회 간격이 600 → 1200 →
@@ -491,7 +520,8 @@ nodes:
     prompt: |
       사용자가 스케줄러를 멈췄다. 에픽에 정지 시각, 진행 중 범위와 그 워커,
       결정 대기·미룸 범위를 코멘트 하나로 남기고 워커들에게 정지를 알린다.
-      범위를 닫거나 배정을 지우지 않는다.
+      범위를 닫거나 배정을 지우지 않는다. 범위를 쥐지 않은 워커(`claunch milestone workers`
+      의 idle)는 끝낸다 — 범위를 쥔 워커는 남긴다.
     done_when: 에픽에 정지 기록이 있다.
     effects: [board.write, mesh.send]
 
@@ -533,8 +563,10 @@ body:
                       then: [scan-base, {break: first-scan}]
                     wait:
                       description: >-
-                        사람이 gds6 쪽 설정을 고친다. 스케줄러는 알림을 기다렸다가 --root 로
-                        한 번 다시 scan 하고, 실패하면 이 선택이 다시 열린다
+                        사람이 연결 쪽을 고친다(에픽 planner 를 같은 호스트로 고치거나 통합 브랜치를
+                        직접 원격에 올린다). 스케줄러는 알림을 기다렸다가 같은 호스트면 --root, 원격 끝이
+                        HEAD 와 같으면 그 SHA 로 v3 scan 을 한 번 하고, 둘 다 아니거나 실패하면 이 선택이
+                        다시 열린다. 사람: 고친 뒤 알린다
                       then:
                         - scan-wait
                         - cond:

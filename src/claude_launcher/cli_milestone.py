@@ -64,6 +64,40 @@ def _cmd_state(args) -> int:
     return 0
 
 
+def _children_of(session: str) -> dict:
+    """``GET /api/sessions/<session>/children`` from the daemon, or
+    :class:`milestone.MilestoneError`."""
+    from . import daemon_client
+    if not session:
+        raise milestone.MilestoneError("--session: the scheduler session (CLAUNCH_SESSION is unset)")
+    try:
+        client = daemon_client.connect()
+        if client is None:
+            raise milestone.MilestoneError("the daemon is not running")
+        return client.get(f"/api/sessions/{session}/children") or {}
+    except milestone.MilestoneError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- one message for any client failure
+        raise milestone.MilestoneError(f"children of {session} unreadable: {exc}") from exc
+
+
+@_run
+def _cmd_workers(args) -> int:
+    st = milestone.state(_board(args), args.spec, concurrency=args.concurrency)
+    kids = _children_of(args.session)
+    rows = [{"name": c.get("name"), "status": c.get("status"),
+             "workflow": (c.get("cflow") or {}).get("workflow") or ""}
+            for c in kids.get("children") or []]
+    out = milestone.workers(st, rows, kids.get("delegations") or [])
+    out.update(next=st["next"], ready=st["ready"], concurrency=st["concurrency"],
+               delegations=kids.get("delegations") or [])
+    _emit(args, {"ok": True, **out},
+          f"idle {out['idle']} active {out['active']} parked {out['parked']} "
+          f"room {'-' if out['room'] is None else out['room']} · next {st['next']} "
+          f"ready {st['ready']}")
+    return 0
+
+
 @_run
 def _cmd_ready(args) -> int:
     rows = milestone.ready(_board(args), args.spec)
@@ -410,6 +444,12 @@ def register(sub) -> None:
     verb("epic", _cmd_epic, "the milestone epic and its recorded planner block")
     s = verb("state", _cmd_state, "what the scheduler does next: assign, wait, "
                                   "confirm or done")
+    s.add_argument("--concurrency", type=int, default=milestone.DEFAULT_CONCURRENCY)
+    s = verb("workers", _cmd_workers,
+             "the scheduler's live workers classed idle/active/parked, and how many "
+             "more its Fleet delegation allows with no card (claunch-rlta1)")
+    s.add_argument("--session", default=os.environ.get("CLAUNCH_SESSION", ""),
+                   help="the scheduler session (default: this one)")
     s.add_argument("--concurrency", type=int, default=milestone.DEFAULT_CONCURRENCY)
     verb("ready", _cmd_ready, "the fixed ready query (direct children only)")
     verb("check", _cmd_check, "the play check's request record: HEADs, build, scopes, "

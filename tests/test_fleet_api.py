@@ -143,3 +143,34 @@ def test_a_launch_stop_is_resumable_unless_the_rerun_checks_refused(
                                             "launch": {**LAUNCH, "workspace": "ws"}}, 409)
         assert out["resumable"] is resumable
     _run(scenario)
+
+
+def test_a_launch_with_a_lazy_group_records_the_roots_delegation(home, tmp_path):
+    """claunch-rlta1: the lazy group starts nobody; the root holds a
+    delegation for it, written against the launch record."""
+    from claude_launcher.daemon import fleet_launches, spawn_delegation
+    _workspace(tmp_path)
+    made = []
+    doc = {"fleet": 1, "name": "lazy", "params": {"workers": {"label": "워커 상한",
+                                                              "default": 2, "min": 1, "max": 4}},
+           "root": {"id": "coord", "kind": "coordinator", "workflow": "improv-coordinator-v2",
+                    "children": [{"id": "w", "kind": "worker", "spawn": "lazy",
+                                  "max": "workers", "workflow": "milestone-worker-v2",
+                                  "issue": "pending"}]}}
+
+    async def scenario(call):
+        launch = {**LAUNCH, "workspace": "ws", "params": {"workers": 3},
+                  "profiles": {"w": "glm"}}
+        out = await call("POST", "expand", {"doc": doc, "launch": launch})
+        assert [a["id"] for a in out["agents"]] == ["coord"]
+        assert out["delegations"][0]["max"] == 3 and "최대 3개" in out["delegations"][0]["sentence"]
+        out = await call("POST", "launch", {"doc": doc, "launch": launch})
+        (d,) = out["delegations"]
+        holder = f"{out['mesh']}-coord"
+        assert (d["holder"], d["max"], d["workflow"], d["profile"], d["root_workflow"]) == (
+            holder, 3, "milestone-worker-v2", "glm", "improv-coordinator-v2")
+        assert d["launch"] == fleet_launches.list_records()[0]["id"]
+        assert spawn_delegation.of_holder(holder)[0]["id"] == d["id"]
+    _run(scenario, made)
+    spawns = [c for c in made[0][3].calls if c[0] == "spawn"]
+    assert len(spawns) == 1

@@ -58,7 +58,17 @@ _PARAM = re.compile(r"^[a-z][a-z0-9_]{0,23}$")
 _TOP = {"fleet", "name", "title", "description", "params", "root",
         "inputs", "preflight", "status", "actions"}
 _NODE = {"id", "kind", "label", "count", "handle", "workflow", "inputs",
-         "issue", "profile", "tier", "model", "task", "task_input", "children"}
+         "issue", "profile", "tier", "model", "task", "task_input", "children",
+         "spawn", "max"}
+#: How a child group's members come to exist (claunch-rlta1). ``lazy``: the
+#: launch starts none of them. The group's parent -- the root -- holds a spawn
+#: delegation instead: it may make up to ``max`` members of the group's
+#: workflow itself, on the profile and model the launch picked, with no
+#: approval card each, and end the ones that hold no work
+#: (:mod:`claude_launcher.daemon.spawn_delegation`). The person's approval of
+#: the launch is the approval of that delegation; the launch preview and its
+#: confirmation say so in :func:`delegation_sentence`'s words.
+SPAWN_MODES = ("lazy",)
 #: How the root starts on the board: an epic from the opening task (``lane``,
 #: the default) or no issue (``none``) -- a root whose work already lives on
 #: the board, like the milestone scheduler's epic.
@@ -190,8 +200,9 @@ root:
           inputs: {relation: stacked}
           issue: pending
 """,
-#: The milestone preset (docs/milestone.md): one scheduler over n workers for
-#: one imported milestone epic. The boundary (claunch-dwwyx, the user's
+#: The milestone preset (docs/milestone.md): one scheduler for one imported
+#: milestone epic, holding a delegation to make up to ``workers`` workers
+#: itself (claunch-rlta1: the launch starts the scheduler only). The boundary (claunch-dwwyx, the user's
 #: sentence): a spec holds only the work definition written on the board, and
 #: a Fleet launch points at one epic on the board and sets only the running
 #: resources. So the one input is the epic (its value the spec name, given to
@@ -202,16 +213,18 @@ root:
 MILESTONE_NAME: """\
 fleet: 1
 name: milestone
-title: 마일스톤 스케줄러 → 워커 n
+title: 마일스톤 스케줄러 → 워커(필요할 때)
 description: |
   보드의 마일스톤 에픽 하나를 진행한다. 에픽은 고른 workspace 보드의 마일스톤
   에픽(spec:<이름>:milestone) 가운데 고른다. 스케줄러(milestone-scheduler-v2)가 그
   에픽의 범위를 선행 순서대로 워커(milestone-worker-v2)에게 주고, 병합 후보가
   에픽에 기록된 시험을 통과할 때만 통합 브랜치에 넣는다. Fleet 은 에픽과 실행
-  자원(워커 수·프로필)만 정한다. 시험 명령·계획 도구 연결·브랜치는 에픽의 값이고,
+  자원(워커 상한·프로필)만 정한다. 시험 명령·계획 도구 연결·브랜치는 에픽의 값이고,
   바꾸려면 보드의 에픽을 고친다(claunch milestone planner). 루트는 이슈를 만들지 않는다.
+  launch 는 스케줄러만 만든다. 워커는 스케줄러가 배정할 범위가 있을 때 상한까지 직접
+  만들고, 일을 쥐지 않은 워커는 정리한다 — 시작 승인이 이 위임을 포함한다(claunch-rlta1).
 params:
-  workers: {label: 워커 수, default: 1, min: 1, max: 6}
+  workers: {label: 워커 상한, default: 1, min: 1, max: 6}
 inputs:
   - name: epic
     as: spec
@@ -260,7 +273,8 @@ root:
     - id: w
       kind: worker
       label: 워커
-      count: workers
+      spawn: lazy
+      max: workers
       handle: "w{n}"
       workflow: milestone-worker-v2
       issue: pending
@@ -357,6 +371,8 @@ def validate(doc: dict) -> List[str]:
             elif not _PARAM.match(str(node["task_input"])):
                 errs.append(f"{where}.task_input: an input name [a-z][a-z0-9_]*")
         if depth == 0:
+            if node.get("spawn") is not None or node.get("max") is not None:
+                errs.append(f"{where}.spawn: the root is started by the launch itself")
             if node.get("issue", "lane") not in ROOT_ISSUE_MODES:
                 errs.append(f"{where}.issue: the root is one of "
                             f"{', '.join(ROOT_ISSUE_MODES)}")
@@ -368,12 +384,17 @@ def validate(doc: dict) -> List[str]:
             if parent_kind not in workspec.HOLDERS:
                 errs.append(f"{where}: a {parent_kind} holds no children "
                             f"(only {', '.join(k for k in workspec.HOLDERS if k != 'leader')})")
-            count = node.get("count", 1)
-            if isinstance(count, str):
-                if count not in params:
-                    errs.append(f"{where}.count: unknown param {count!r}")
-            elif not (_is_int(count) and 0 <= count <= MAX_COUNT):
-                errs.append(f"{where}.count: an integer 0-{MAX_COUNT} or a param name")
+            if node.get("spawn") is not None:
+                errs.extend(_lazy_errors(node, where, depth, params))
+            else:
+                if node.get("max") is not None:
+                    errs.append(f"{where}.max: only a spawn: lazy group has a max")
+                count = node.get("count", 1)
+                if isinstance(count, str):
+                    if count not in params:
+                        errs.append(f"{where}.count: unknown param {count!r}")
+                elif not (_is_int(count) and 0 <= count <= MAX_COUNT):
+                    errs.append(f"{where}.count: an integer 0-{MAX_COUNT} or a param name")
         if depth > MAX_DEPTH:
             errs.append(f"{where}: depth {depth} exceeds spawn.max_depth {MAX_DEPTH}")
         if node.get("inputs") is not None and not isinstance(node["inputs"], dict):
@@ -403,7 +424,7 @@ def validate(doc: dict) -> List[str]:
     walk(root, "root", 0, "", True)
     if not errs:
         try:
-            n = len(_instances(doc, {}))
+            n = len(_instances(doc, {})) + sum(d["max"] for d in delegations(doc, {}))
         except FleetError as exc:
             errs.append(str(exc))
         else:
@@ -411,6 +432,71 @@ def validate(doc: dict) -> List[str]:
                 errs.append(f"root: the defaults start {n} sessions, more than "
                             f"{MAX_AGENTS}")
     return errs
+
+
+def _lazy_errors(node: dict, where: str, depth: int, params: dict) -> List[str]:
+    """The problems of a ``spawn: lazy`` group (claunch-rlta1)."""
+    errs: List[str] = []
+    if node.get("spawn") not in SPAWN_MODES:
+        errs.append(f"{where}.spawn: one of {', '.join(SPAWN_MODES)}")
+    if depth != 1:
+        errs.append(f"{where}.spawn: a lazy group sits right under the root "
+                    "(the root holds the delegation)")
+    if "count" in node:
+        errs.append(f"{where}.count: a lazy group has no count -- its max is "
+                    "how many its parent may make")
+    cap = node.get("max")
+    if cap is None:
+        errs.append(f"{where}.max: required -- a param name or an integer 1-{MAX_COUNT}")
+    elif isinstance(cap, str):
+        if cap not in params:
+            errs.append(f"{where}.max: unknown param {cap!r}")
+    elif not (_is_int(cap) and 1 <= cap <= MAX_COUNT):
+        errs.append(f"{where}.max: a param name or an integer 1-{MAX_COUNT}")
+    if not str(node.get("workflow") or "").strip():
+        errs.append(f"{where}.workflow: a lazy group names the workflow it delegates")
+    if node.get("children"):
+        errs.append(f"{where}.children: a lazy group holds no children")
+    if node.get("kind", "worker") == "reviewer":
+        errs.append(f"{where}.kind: a reviewer is never delegated")
+    return errs
+
+
+def is_lazy(node: dict) -> bool:
+    return isinstance(node, dict) and node.get("spawn") in SPAWN_MODES
+
+
+def delegations(doc: dict, given: Optional[dict] = None) -> List[dict]:
+    """The spawn delegations a launch of ``doc`` carries: one per lazy group,
+    ``{group, label, kind, workflow, max, handle, root_workflow, max_param}``.
+    ``max`` is the param's value for these counts (the one place the cap is
+    read from: the group's ``max``)."""
+    params = params_of(doc, given)
+    root = doc.get("root") or {}
+    out: List[dict] = []
+    for node in root.get("children") or []:
+        if not is_lazy(node):
+            continue
+        cap = node.get("max")
+        out.append({"group": node["id"], "label": node.get("label") or node["id"],
+                    "kind": node.get("kind", "worker"),
+                    "workflow": str(node.get("workflow") or ""),
+                    "max": params[cap] if isinstance(cap, str) else int(cap or 0),
+                    "max_param": cap if isinstance(cap, str) else "",
+                    "handle": node.get("handle") or "{id}{n}",
+                    "root_workflow": str(root.get("workflow") or
+                                         workspec.KINDS[root.get("kind", "worker")][1])})
+    return out
+
+
+def delegation_sentence(row: dict, holder: str = "") -> str:
+    """The sentence the launch preview and its confirmation show for one
+    delegation: what the person's approval lets the holder do."""
+    who = holder or "루트"
+    return (f"{who} 는 {row['workflow']} {row.get('label') or row['group']}를 최대 "
+            f"{row['max']}개까지 승인 카드 없이 자식으로 만들고, 일을 쥐지 않은 것은 "
+            "카드 없이 정리할 수 있다(시작 승인이 이 위임을 포함한다). 다른 워크플로·상한 "
+            "초과는 기존 승인 규칙을 따른다.")
 
 
 def declared_inputs(doc: dict) -> List[dict]:
@@ -670,7 +756,8 @@ def _instances(doc: dict, given: dict) -> List[dict]:
                   "node": node, "parent": parent["handle"] if parent else None}
             out.append(me)
             for child in node.get("children") or []:
-                walk(child, depth + 1, me)
+                if not is_lazy(child):  # a lazy group starts no member here
+                    walk(child, depth + 1, me)
 
     walk(doc["root"], 0, None)
     return out
@@ -701,7 +788,9 @@ def groups(doc: dict) -> List[dict]:
         out.append({"id": node["id"], "depth": depth, "parent": parent,
                     "kind": node.get("kind", "worker"),
                     "label": node.get("label") or node["id"],
-                    "count": node.get("count", 1) if depth else 1,
+                    "count": (node.get("max") if is_lazy(node) else node.get("count", 1))
+                    if depth else 1,
+                    "lazy": is_lazy(node),
                     "profile": node.get("profile") or "",
                     "tier": node.get("tier") or "", "model": node.get("model") or ""})
         for child in node.get("children") or []:
@@ -1026,10 +1115,34 @@ def expand(doc: dict, launch: dict, *, tiers: Optional[TierLookup] = None) -> di
         raise FleetError("the expanded spec does not validate:\n- "
                          + "\n- ".join(problems))
     text = yaml.safe_dump(spec, allow_unicode=True, sort_keys=False, width=100)
+    # The lazy groups (claunch-rlta1): no agent in the spec, a delegation the
+    # root holds instead, with the placement the launch would have given the
+    # members it no longer starts (profile, model, mesh, role, workspace).
+    # The daemon records them once the root exists (``fleet_api.launch``).
+    dels: List[dict] = []
+    nodes = {n["id"]: n for n in doc["root"].get("children") or [] if is_lazy(n)}
+    root_handle = (rows[0]["handle"] if rows else "")
+    for d in delegations(doc, launch.get("params") or {}):
+        node = nodes[d["group"]]
+        tier = node.get("tier") or ""
+        tier_profile = tier_model = ""
+        if tier and tiers:
+            got = tiers(tier)
+            if got:
+                tier_profile, tier_model = got[0] or "", got[1] or ""
+        dels.append({**d,
+                     "handle": f"{prefix}-{d['handle']}" if prefix else d["handle"],
+                     "profile": profiles.get(d["group"]) or node.get("profile") or tier_profile,
+                     "model": models.get(d["group"]) or node.get("model") or tier_model,
+                     "mesh": workspec.mesh_name(spec),
+                     "role": workspec.KINDS[d["kind"]][0],
+                     "workspace": str(spec.get("workspace") or ""),
+                     "holder_handle": root_handle,
+                     "sentence": delegation_sentence(d, root_handle)})
     # name and prefix are echoed: both default from the clock, and a launch
     # that sends them back gets the very document it previewed.
     return {"spec": spec, "yaml": text, "agents": rows, "name": name,
-            "prefix": prefix}
+            "prefix": prefix, "delegations": dels}
 
 
 # --------------------------------------------------------------------------- #

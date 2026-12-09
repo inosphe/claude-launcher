@@ -199,32 +199,89 @@ def test_storage_saves_lists_overrides_and_deletes(home):
 MILESTONE = fleet.load(fleet.BUILTIN[fleet.MILESTONE_NAME])
 
 
-def test_the_milestone_preset_is_a_scheduler_over_pending_workers():
+def test_the_milestone_preset_starts_the_scheduler_and_delegates_the_workers():
+    """claunch-rlta1: the launch makes the scheduler only; the workers are a
+    lazy group -- a delegation of at most ``workers`` members."""
     assert fleet.validate(MILESTONE) == []
     rows = fleet.shape(MILESTONE, {"workers": 2})
     assert [(r["handle"], r["workflow"], r["issue"]) for r in rows] == [
-        ("sched", "milestone-scheduler-v2", "none"),
-        ("w1", "milestone-worker-v2", "pending"),
-        ("w2", "milestone-worker-v2", "pending")]
-    assert fleet.shape(MILESTONE)[1:] == rows[1:2], "the first run is one worker"
+        ("sched", "milestone-scheduler-v2", "none")]
+    dels = fleet.delegations(MILESTONE, {"workers": 3})
+    assert [(d["group"], d["workflow"], d["max"], d["max_param"], d["root_workflow"])
+            for d in dels] == [("w", "milestone-worker-v2", 3, "workers",
+                                "milestone-scheduler-v2")]
+    assert fleet.delegations(MILESTONE)[0]["max"] == 1, "the cap's default is the param's"
+    lazy = next(g for g in fleet.groups(MILESTONE) if g["id"] == "w")
+    assert lazy["lazy"] is True and lazy["count"] == "workers"
 
 
 def test_the_milestone_root_makes_no_epic_and_takes_the_spec_name():
     # The Fleet input is the epic; the run's start input keeps its name
     # ``spec`` (``as: spec``, claunch-dwwyx).
     inputs = {"spec": "shelter-M1"}
-    out = fleet.expand(MILESTONE, {**LAUNCH, "task": "", "inputs": {"epic": "shelter-M1"}})
+    out = fleet.expand(MILESTONE, {**LAUNCH, "task": "", "inputs": {"epic": "shelter-M1"},
+                                   "params": {"workers": 2},
+                                   "profiles": {"w": "glm-flash"}, "models": {"w": "small"}})
     assert out["spec"]["issues"] == []
-    root, w = out["spec"]["agents"]
+    (root,) = out["spec"]["agents"]
     assert root["inputs"] == inputs
     assert root["task"].splitlines()[0].endswith("shelter-M1")
-    assert w["start_issue"] == "pending" and "inputs" not in w
     fake = FakeBackend()
     wi.execute(out["spec"], fake)
     assert not any(c[0] == "create_issue" for c in fake.calls)
     spawns = [c for c in fake.calls if c[0] == "spawn"]
-    assert spawns[0][2]["cflow_inputs"] == inputs
-    assert spawns[1][2]["beads"] == "existing-pending"
+    assert len(spawns) == 1 and spawns[0][2]["cflow_inputs"] == inputs
+    (d,) = out["delegations"]
+    assert (d["max"], d["profile"], d["model"], d["role"], d["workspace"], d["mesh"],
+            d["holder_handle"]) == (2, "glm-flash", "small", "worker", "ws",
+                                    workspec.mesh_name(out["spec"]), "sched")
+    assert "최대 2개" in d["sentence"] and "승인 카드 없이" in d["sentence"]
+
+
+def test_a_delegation_handle_carries_the_launch_prefix():
+    out = fleet.expand(MILESTONE, {**LAUNCH, "task": "", "inputs": {"epic": "x"},
+                                   "mesh": "claunch", "mesh_exists": True, "prefix": "f1"})
+    assert out["delegations"][0]["handle"] == "f1-w{n}"
+    assert out["delegations"][0]["holder_handle"] == "f1-sched"
+
+
+@pytest.mark.parametrize("mutate, needle", [
+    (lambda d: d["root"]["children"][0].update(count="workers"), "a lazy group has no count"),
+    (lambda d: d["root"]["children"][0].pop("max"), ".max: required"),
+    (lambda d: d["root"]["children"][0].update(max="ghost"), "unknown param 'ghost'"),
+    (lambda d: d["root"]["children"][0].update(max=0), "integer 1-"),
+    (lambda d: d["root"]["children"][0].update(spawn="eager"), "spawn: one of lazy"),
+    (lambda d: d["root"]["children"][0].pop("workflow"), "names the workflow it delegates"),
+    (lambda d: d["root"]["children"][0].update(children=[{"id": "x"}]),
+     "a lazy group holds no children"),
+    (lambda d: d["root"].update(spawn="lazy"), "the root is started by the launch"),
+    (lambda d: d["root"]["children"][0].update(spawn=None, count=1, max=2),
+     "only a spawn: lazy group has a max"),
+])
+def test_a_lazy_group_is_checked(mutate, needle):
+    doc = copy.deepcopy(MILESTONE)
+    mutate(doc)
+    errs = fleet.validate(doc)
+    assert any(needle in e for e in errs), errs
+
+
+def test_a_lazy_group_below_the_first_level_is_refused():
+    doc = _preset()
+    doc["root"]["children"][0]["children"][0].update(spawn="lazy", max="workers")
+    doc["root"]["children"][0]["children"][0].pop("count", None)
+    assert any("sits right under the root" in e for e in fleet.validate(doc))
+
+
+def test_the_flood_bound_counts_a_delegation_cap():
+    doc = copy.deepcopy(MILESTONE)
+    doc["params"]["workers"].update(max=12, default=12)
+    doc["root"]["children"].append({"id": "v", "kind": "worker", "spawn": "lazy", "max": 12,
+                                    "workflow": "milestone-worker-v2"})
+    doc["root"]["children"].append({"id": "u", "kind": "worker", "spawn": "lazy", "max": 12,
+                                    "workflow": "milestone-worker-v2"})
+    doc["root"]["children"].append({"id": "t", "kind": "worker", "spawn": "lazy", "max": 12,
+                                    "workflow": "milestone-worker-v2"})
+    assert any("more than 40" in e for e in fleet.validate(doc))
 
 
 @pytest.mark.parametrize("mutate, needle", [

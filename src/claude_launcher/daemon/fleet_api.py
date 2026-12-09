@@ -42,6 +42,7 @@ recorded (:mod:`.fleet_launches`, ``GET /api/fleet/launches``).
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Callable, Optional
 
 import yaml
@@ -49,7 +50,10 @@ from aiohttp import web
 
 from .. import (fleet, fleet_preflight, milestone, permissions, spec_delete, workspec,
                workspec_import)
-from . import actors, fleet_launches, fleet_proposals, fleet_status, milestone_queue, paths
+from . import (actors, fleet_launches, fleet_proposals, fleet_status, milestone_queue, paths,
+               spawn_delegation)
+
+log_ = logging.getLogger(__name__)
 
 
 def dump(doc: dict) -> str:
@@ -305,11 +309,35 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
         return web.json_response({"launches": await asyncio.to_thread(
             fleet_launches.list_records, limit)})
 
-    def keep(**rec) -> None:
+    def keep(**rec) -> Optional[dict]:
         try:
-            fleet_launches.record(**rec)
+            return fleet_launches.record(**rec)
         except OSError:   # the record is a log; a full disk does not undo a launch
-            pass
+            return None
+
+    def delegate(spec: dict, out: dict, board: str, log, kept: Optional[dict],
+                 actor: dict, who: str) -> list:
+        """Record ``out["delegations"]`` for the launch's root session. The
+        root is the session the import made under ``<mesh>-<root handle>``;
+        a root the log does not show started holds nothing."""
+        rows = out.get("delegations") or []
+        if not rows:
+            return []
+        started = started_sessions(log)
+        keeps_board = workspec_import.worktree_keeps_board(spec, board)
+        made = []
+        for d in rows:
+            holder = f"{workspec.mesh_name(spec)}-{d['holder_handle']}"
+            if holder not in started:
+                continue
+            group = {**d, "worktree": f"spec-{spec['name']}-{{name}}" if keeps_board else ""}
+            try:
+                made.append(spawn_delegation.record(
+                    launch=(kept or {}).get("id") or "", holder=holder, group=group,
+                    by=who, by_actor=actor))
+            except OSError as exc:
+                log_.warning("fleet: delegation for %s not recorded: %s", holder, exc)
+        return made
 
     async def list_presets(_request):
         rows = await asyncio.to_thread(fleet.list_presets)
@@ -396,6 +424,7 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
             "prefix": out["prefix"], "mesh": workspec.mesh_name(spec),
             "mesh_mode": spec["mesh"]["mode"], "preview": workspec.preview(spec),
             "lines": [workspec_import.describe(a) for a in actions], **board,
+            "delegations": out.get("delegations") or [],
         })
 
     async def launch(request):
@@ -482,8 +511,11 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
         reply = {"ok": True, "log": log, "yaml": out["yaml"],
                  "name": out["name"], "prefix": out["prefix"],
                  "mesh": workspec.mesh_name(spec)}
-        keep(**record, sessions=started_sessions(log), ok=True,
-             preflight=checked["checks"] or None)
+        kept = keep(**record, sessions=started_sessions(log), ok=True,
+                    preflight=checked["checks"] or None)
+        # The spawn delegations the launch carried (claunch-rlta1): written
+        # once the root exists, against the launch record.
+        reply["delegations"] = delegate(spec, out, board, log, kept, actor, who)
         if rid:
             reply["proposal"] = proposals.finish_launch(
                 rid, launch=launch_body, decided_by=who, result={
