@@ -132,14 +132,35 @@ def _open(req: urllib.request.Request, timeout: float):
                                   context=context)
 
 
-def _request(req: urllib.request.Request, timeout: float, opener: Opener) -> dict:
+def _login_message(req: urllib.request.Request, status: int) -> str:
+    """The refusal for an answer that sent the call to a login page (3xx).
+    Says whether a token was configured at all, since that decides the fix."""
+    head = f"gds6 서버가 로그인으로 돌려보냈다: {req.get_method()} {req.full_url} → {status} — "
+    if not auth_headers():
+        return head + ("토큰이 설정되지 않았다 "
+                       "(CLAUNCH_PLANNER_TOKEN 또는 CLAUNCH_PLANNER_TOKEN_FILE을 설정한다)")
+    return head + ("설정된 토큰이 relay·서버의 인증을 통과하지 못했다 "
+                   "(relay의 bearer_passthrough를 확인한다)")
+
+
+def _request(req: urllib.request.Request, timeout: float, opener: Opener, *,
+             refuse_redirect: bool = False) -> dict:
+    """One GET or POST. urllib follows a redirect by itself. With
+    ``refuse_redirect`` (the milestone wrapper's calls only) a 3xx is the
+    planner's login page and is refused with the login guidance; every other
+    caller keeps the redirect as it always was."""
     for key, value in auth_headers().items():
         if not req.has_header(key.capitalize()):
             req.add_header(key.capitalize(), value)
     try:
         with opener(req, timeout) as res:  # type: ignore[attr-defined]
+            final = getattr(res, "geturl", lambda: req.full_url)()
+            if refuse_redirect and final != req.full_url:
+                raise Refused(_login_message(req, getattr(res, "status", 0)))
             text = res.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
+        if refuse_redirect and 300 <= exc.code < 400:
+            raise Refused(_login_message(req, exc.code), status=exc.code) from None
         body = exc.read().decode("utf-8", "replace") if exc.fp else ""
         try:
             data = json.loads(body)
@@ -182,7 +203,7 @@ def get(server: str, workspace: str, path: str, query: Optional[Dict[str, str]] 
 
 #: The v1 exit codes a contract v2 answer is read as (gds6-worker.mjs EXIT).
 EXIT = {"ok": 0, "refused": 1, "unreachable": 2, "decision": 3, "outside": 4,
-        "timeout": 5, "open_run": 6, "usage": 64}
+        "timeout": 5, "open_run": 6, "retry_needed": 7, "usage": 64}
 
 
 def judge(run: dict) -> Tuple[int, bool]:
