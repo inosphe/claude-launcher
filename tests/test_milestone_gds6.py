@@ -13,7 +13,7 @@ import threading
 
 import pytest
 
-from claude_launcher import milestone_gds6, planner_http
+from claude_launcher import milestone_gds6, planner_http, planner_scheduler
 
 FRAME = "fr-1"
 
@@ -572,3 +572,13 @@ def test_the_shared_request_still_follows_a_redirect_outside_the_wrapper(monkeyp
     req = planner_http.urllib.request.Request("http://gds6.invalid/w/ws/api/delivery/run.a", method="GET")
     body = planner_http._request(req, 1, lambda r, t: _Res("http://gds6.invalid/moved", body=b'{"ok": 1}'))
     assert body == {"ok": 1}
+
+
+def test_the_scheduler_request_path_follows_a_redirect_without_the_wrapper_flag(monkeypatch):
+    # planner_scheduler.call is the scheduler request path (the daemon
+    # scheduler reads go through the shared request with no
+    # flag): a redirect there is followed, as it was before the wrapper flag.
+    monkeypatch.setattr(planner_http, "auth_headers", lambda: {})
+    out = planner_scheduler.call("http://gds6.invalid", "ws", "GET", "/api/scheduler/actions",
+                                 opener=lambda r, t: _Res("http://gds6.invalid/moved", body=b'{"actions": []}'))
+    assert out == {"actions": []}
