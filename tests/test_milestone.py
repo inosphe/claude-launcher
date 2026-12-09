@@ -1942,6 +1942,71 @@ def test_the_outside_verb_exits_one_on_a_refusal(monkeypatch, capsys):
     assert b.rows["s1"]["comments"][-1] == "OUTSIDE ALLOWLIST: a.cpp, b.cpp — r (by w1)"
 
 
+# claunch-wzqg0: shared registration files (user decision shelter-zero-2
+# th-6d7a4d option A). sz-m1: 2ok overlapped 44h on AllComponents.h, 44h
+# overlapped 2ok on the Tests/CMakeLists.txt 2ok had recorded.
+SHARED = "Source/Game/MasterCharacter.cpp, Tests/CMakeLists.txt"
+
+
+def test_a_shared_path_is_recorded_past_another_scopes_allowlist():
+    b = _outside_board(excluded_globs="none", shared_globs=SHARED)
+    out = milestone.outside(b, NAME, "s1", ["Source/Game/MasterCharacter.cpp", "a.cpp"],
+                            "register the component", by="w1")
+    assert out["result"] == "recorded" and out["shared"] == ["Source/Game/MasterCharacter.cpp"]
+    assert b.rows["s1"]["comments"][-1] == (
+        "OUTSIDE ALLOWLIST: Source/Game/MasterCharacter.cpp, a.cpp — register the component"
+        " (shared: Source/Game/MasterCharacter.cpp) (by w1)")
+    # the comment still parses: the paths are the scope's recorded files
+    assert milestone._outside_paths(b, "s1") == ["Source/Game/MasterCharacter.cpp", "a.cpp"]
+
+
+def test_a_shared_path_with_an_unshared_one_still_overlaps_on_the_unshared_one():
+    b = _outside_board(excluded_globs="none", shared_globs="Tests/CMakeLists.txt")
+    out = milestone.outside(b, NAME, "s1", ["Tests/CMakeLists.txt",
+                                            "Source/Game/MasterCharacter.cpp"], "r")
+    assert out["result"] == "overlap"
+    assert [o["path"] for o in out["overlaps"]] == ["Source/Game/MasterCharacter.cpp"]
+
+
+def test_a_recorded_shared_path_of_another_scope_is_not_an_overlap_either_way():
+    b = _outside_board(excluded_globs="none", shared_globs=SHARED)
+    b.comment("s2", "OUTSIDE ALLOWLIST: Tests/CMakeLists.txt — 시험 등록 (by w2)")
+    assert milestone.outside(b, NAME, "s1", ["Tests/CMakeLists.txt"], "r")["result"] == "recorded"
+    # the reverse check after design: s1's allowlist covers s2's recorded shared file
+    b.comment("s1", DESIGN_S2.replace("Source/Game/MasterCharacter.cpp", "Tests/CMakeLists.txt"))
+    assert milestone.allowlist_check(b, NAME, "s1")["result"] == "clear"
+    b2 = _outside_board(excluded_globs="none")
+    b2.comment("s2", "OUTSIDE ALLOWLIST: Tests/CMakeLists.txt — 시험 등록 (by w2)")
+    b2.comment("s1", DESIGN_S2.replace("Source/Game/MasterCharacter.cpp", "Tests/CMakeLists.txt"))
+    assert milestone.allowlist_check(b2, NAME, "s1")["result"] == "overlap"
+
+
+def test_excluded_comes_before_shared():
+    b = _outside_board(excluded_globs="Tests/**", shared_globs="Tests/CMakeLists.txt")
+    out = milestone.outside(b, NAME, "s1", ["Tests/CMakeLists.txt"], "r")
+    assert out["result"] == "excluded"
+
+
+def test_only_shared_paths_are_not_pending_on_an_undesigned_scope():
+    b = milestone_board(planner={**PLANNER, "excluded_globs": "none",
+                                 "shared_globs": "Tests/CMakeLists.txt"})
+    milestone.assign(b, NAME, "s1", "w1", concurrency=2)
+    milestone.assign(b, NAME, "s2", "w2", concurrency=2)   # no DESIGN yet
+    assert milestone.outside(b, NAME, "s1", ["Tests/CMakeLists.txt"], "r")["result"] == "recorded"
+    assert milestone.outside(b, NAME, "s1", ["Tests/CMakeLists.txt", "x.cpp"],
+                             "r")["result"] == "pending"
+
+
+def test_shared_globs_is_edited_like_excluded_globs():
+    b = milestone_board()
+    out = milestone.set_planner(b, NAME, {"shared_globs": SHARED}, by="u")
+    assert out["changed"][0]["key"] == "shared_globs"
+    assert milestone.shared_globs(b, NAME) == ["Source/Game/MasterCharacter.cpp",
+                                               "Tests/CMakeLists.txt"]
+    assert "shared_globs" in milestone.PLANNER_EDITABLE
+    assert milestone.shared_globs(milestone_board(board=FakeBoard()), NAME) == []
+
+
 def test_a_held_scope_with_no_design_is_not_pending_but_its_design_still_overlaps():
     # claunch-l2lv8 (sz-m1): 2ne's design was given up, so it has no DESIGN
     # comment, and it was held while assigned -- every other scope's outside

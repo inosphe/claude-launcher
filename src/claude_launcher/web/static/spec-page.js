@@ -516,7 +516,7 @@ globalThis.SpecPage = (() => {
      the board epic records follow. */
   const PLANNER_FIELDS = ["format", "kind", "server", "workspace", "project", "milestone", "repo",
     "base_branch", "integration_branch", "command", "candidate_test", "landing", "build_command",
-    "remote", "excluded_globs"];
+    "remote", "excluded_globs", "shared_globs"];
   const NONE = "기록 없음";
   function plannerValue(v) {
     if (v === undefined || v === null || v === "") return NONE;
