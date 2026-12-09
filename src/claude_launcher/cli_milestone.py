@@ -539,7 +539,8 @@ def _cmd_reconcile(args) -> int:
                         if e.get("worker") else ""))
     lines += [f"{e['scope']}: back in {out['milestone']}" for e in out["restored"]]
     lines += [f"{e['scope']} supersedes {e['supersedes']}" for e in out["linked"]]
-    lines += [f"error {e['scope']}: {e['error']}" for e in out["errors"]]
+    lines += [f"error {e['scope']}: {e['error']}"
+              + (" (predicted)" if e.get("predicted") else "") for e in out["errors"]]
     _emit(args, {"ok": not out["errors"], **out},
           ("(dry run) " if args.dry_run else "")
           + ("\n".join(lines) or f"board matches gds6 for {out['milestone']}"))

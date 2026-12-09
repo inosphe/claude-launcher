@@ -798,12 +798,21 @@ before/after 의 milestone 으로 판정하고, 새 키의 명세 이름은 `GET
    코멘트는 썼고 close 에서 멈췄다. 워커가 in_progress 로 쥔 범위는 풀기도 거절된다(`held by`).
    이때 명령은 `--force` 를 쓰지 않고 그 거절과 `pending` 으로 멈춘다. 워커와 먼저 맞춘다.
 2. `moved` 라벨을 붙이고 `hold` 라벨을 뗀다.
-3. 범위에 `SCOPE MOVED → <새 키|마일스톤|OUT> (<id>)` 코멘트(`- milestone:`, `- key:`, `- worker:`).
-4. `moved → <새 키|마일스톤|OUT> (<id>)` 사유로 닫는다.
-5. 「한 판 확인」의 dep 에서 뺀다.
-6. 새 키의 이슈가 보드에 있으면 `dep add <새 이슈> <옛 이슈> -t supersedes` 로 잇는다.
-7. 에픽에 `SCOPE LEFT MILESTONE <범위> → <마일스톤|OUT> (<id>)`.
-8. 이 범위를 기다리던 이 마일스톤의 열린 범위(gds6 의 `board.dependents`, 없으면 보드의 blocks
+3. 범위에 `SCOPE MOVED → <새 키|마일스톤|OUT> (<id>)` 코멘트(`- milestone:`, `- key:`, `- worker:`,
+   `- removed blocks: <id,...|->`).
+4. 이 범위가 기다리던 이 마일스톤의 열린 범위(blocks 선행)를 `dep remove` 로 걷는다(claunch-apctp).
+   `bd close` 는 열린 선행이 있는 이슈를 거절한다(`cannot close blocked issue … (use --force to
+   override)`, 라이브 sz-m1 의 hry·v515·7uei). 옮겨진 범위는 이 마일스톤의 범위를 더 기다리지 않으므로
+   걷는 것이 뜻에도 맞다. 걷은 edge 는 3 의 `- removed blocks:` 줄에 남고, revert 와 reconcile 의 복원이
+   그 줄을 읽어 되살린다. `--force` 는 쓰지 않는다: 소유권 검사까지 건너뛰므로 사용자 결정 8
+   (`bd_settle.py`)이 막은 길이다. 이 마일스톤 밖(다른 에픽)의 열린 선행은 걷지 않는다 — 다음 close 가
+   거절되고 그 범위는 `pending` 과 `blocked_outside` 로 보고된다. 닫힌 선행 edge 는 그대로 둔다.
+   선행은 `show` 로 읽는다 — `bd list --json` 행에는 edge 가 없다(`dependency_count` 뿐).
+5. `moved → <새 키|마일스톤|OUT> (<id>)` 사유로 닫는다.
+6. 「한 판 확인」의 dep 에서 뺀다.
+7. 새 키의 이슈가 보드에 있으면 `dep add <새 이슈> <옛 이슈> -t supersedes` 로 잇는다.
+8. 에픽에 `SCOPE LEFT MILESTONE <범위> → <마일스톤|OUT> (<id>)`.
+9. 이 범위를 기다리던 이 마일스톤의 열린 범위(gds6 의 `board.dependents`, 없으면 보드의 blocks
    역방향)를 hold 한다(`HOLD: 선행 <범위> 가 <마일스톤> 로 옮겨졌다 …`). 닫힌 선행은 풀린 선행처럼
    보이기 때문이다. 그 범위를 옮길지는 스케줄러가 사용자에게 묻는다 — 명령은 옮기지 않는다.
 
@@ -815,9 +824,10 @@ Fleet 범위 행도 그것을 세지 않는다.
 
 ```
 {"action": "supersede|retire|none|restore", "effects": ["left M2", "moved spec:sz-m2:<frame>",
- "unassigned w1", "unheld", "superseded-by <id>", "held <범위>"],
+ "unassigned w1", "unheld", "unblocked <선행>", "superseded-by <id>", "held <범위>"],
  "to": {"milestone", "spec", "key", "issue"} | null, "worker": "w1",
  "dependents": [{"scope", "frame", "milestone", "key", "order_broken", "held"}],
+ "removed_blocks": ["<선행>"], "blocked_outside": ["<다른 에픽의 열린 선행>"],
  "notified": "sent to w1 in mesh <mesh>" | "not sent: <이유>"}
 ```
 
@@ -830,12 +840,19 @@ Fleet 범위 행도 그것을 세지 않는다.
 `unlock move-after`·`defer`, `milestone-recalc apply`, 사람의 `PUT /api/milestones`. 응답이 보드에
 닿는 것은 첫째뿐이라, 이 명령이 `GET /api/milestones` 한 번으로 셋을 다 맞춘다.
 
-- 이 마일스톤의 열린 범위(hold 포함) 가운데 gds6 가 다른 마일스톤에 둔 것은 위 1–8 을 한다(id 자리는
+- 이 마일스톤의 열린 범위(hold 포함) 가운데 gds6 가 다른 마일스톤에 둔 것은 위 1–9 를 한다(id 자리는
   `reconcile`). 어느 마일스톤에도 없는 프레임은 OUT 으로 본다.
-- `moved` 범위인데 gds6 가 이 마일스톤에 다시 둔 것은 다시 연다(revert 와 같은 반영).
+- `moved` 라벨이 붙었는데 아직 열린 범위(앞선 이동이 close 에서 멈춘 것)는 남은 단계를 이어서 한다
+  (`resumed: true`, 코멘트 머리에 `(resumed)`). 라벨은 다시 붙이지 않고, 이미 있는 supersedes 연결과
+  에픽의 `SCOPE LEFT MILESTONE` 코멘트는 다시 쓰지 않는다. 다른 에픽의 선행이 닫힌 뒤 다시 부르면
+  끝난다.
+- `moved` 범위인데 gds6 가 이 마일스톤에 다시 둔 것은 다시 연다(revert 와 같은 반영: `- removed blocks:` 의 선행
+  edge 를 되살리고, 범위와 에픽에 `SCOPE BACK IN MILESTONE` 을 남긴다 — 그 앞의 줄은 다시 읽지 않는다).
 - `moved` 이슈의 `- key:` 가 이 마일스톤의 범위 키와 같으면 `supersedes` 로 잇는다(한 번). 새 명세를
   import 한 뒤 그 명세로 reconcile 을 부르면 된다.
-- 범위마다 따로 쓰고, 실패한 범위는 `errors`(`done`·`pending`)에 남기고 나머지를 계속한다.
+- 범위마다 따로 쓰고, 실패한 범위는 `errors`(`done`·`pending`, 밖 선행이면 `blocked_outside`)에 남기고
+  나머지를 계속한다. `--dry-run` 도 걷을 edge(`dep remove …`)를 `calls` 에 싣고, 밖 선행이 막을 close 를
+  `errors` 에 `predicted: true` 로 미리 보고한다 — 라이브 dry-run 이 `errors: []` 였던 자리다.
 - 응답에 이 마일스톤(planner.milestone)이 없으면 아무것도 비교하지 않고 거절한다.
 
 사용자 답으로 방향이 이미 정해진 hold(예: 2ne 의 「선행 범위 뒤로 미룬다」)는 그 답을 근거로
