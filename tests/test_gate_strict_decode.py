@@ -130,3 +130,73 @@ def test_merge_ready_reports_an_unreadable_upstream_as_cannot_tell(monkeypatch, 
     code = merge_ready.main(["--branch", "HEAD"])
     assert code == merge_ready.CANNOT_TELL
     assert "cannot tell: not utf-8" in capsys.readouterr().err
+
+
+# ------------------------------------- changed_tests.resolve_base (kmseh)
+
+
+def _load_changed_tests():
+    import importlib.util
+    import sys
+
+    path = Path(__file__).resolve().parents[1] / "tools" / "changed_tests.py"
+    name = "changed_tests_strict_decode"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_resolve_base_lets_an_unreadable_upstream_through(monkeypatch, tmp_path):
+    """An upstream git named but nobody could read is not "no upstream":
+    resolve_base must not fold it into master (claunch-kmseh)."""
+    ct = _load_changed_tests()
+    monkeypatch.setattr(ct, "_git", lambda repo, *a: "worker")
+
+    def unreadable(repo, branch):
+        raise integration_target.UnreadableUpstream("not utf-8")
+
+    monkeypatch.setattr(ct.integration_target, "integration_target", unreadable)
+    with pytest.raises(integration_target.UnreadableUpstream):
+        ct.resolve_base(tmp_path, ct.BASE_AUTO)
+
+
+@pytest.mark.parametrize("shape", ["stdout-none", "raises"])
+def test_resolve_base_merge_config_is_strict(monkeypatch, tmp_path, shape):
+    """``branch.<X>.merge`` read in bytes that are not utf-8 is a question
+    that could not be asked: no ``errors="replace"``, no verdict."""
+    ct = _load_changed_tests()
+    monkeypatch.setattr(ct, "_git", lambda repo, *a: "worker")
+    monkeypatch.setattr(
+        ct.integration_target, "integration_target",
+        lambda repo, branch: ("origin/worker", ct.integration_target.UPSTREAM))
+    seen = {}
+
+    def fake_run(argv, **kw):
+        seen.update(kw)
+        if shape == "raises":
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        return sp.CompletedProcess(argv, 0, None, "")
+
+    monkeypatch.setattr(ct.subprocess, "run", fake_run)
+    with pytest.raises(integration_target.UnreadableUpstream):
+        ct.resolve_base(tmp_path, ct.BASE_AUTO)
+    if shape == "stdout-none":
+        assert seen.get("encoding") == "utf-8"
+        assert "errors" not in seen
+
+
+def test_changed_tests_main_reports_cannot_tell_on_unreadable_upstream(
+        monkeypatch, tmp_path, capsys):
+    ct = _load_changed_tests()
+
+    def unreadable(repo, base):
+        raise integration_target.UnreadableUpstream("not utf-8")
+
+    monkeypatch.setattr(ct, "resolve_base", unreadable)
+    rc = ct.main(["--repo", str(tmp_path), "--base", ct.BASE_AUTO])
+    assert rc == ct.CANNOT_TELL
+    assert "cannot tell" in capsys.readouterr().out
