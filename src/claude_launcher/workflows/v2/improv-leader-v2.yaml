@@ -1065,8 +1065,18 @@ nodes:
       `claunch delayed-sweep: browser regressed` 통지)는 이 경로를 타지 않는다
       — 아래 1b.
 
-      1. 대상 찾기: `claunch delayed-sweep status --repo <대상 저장소>`의 jobs 가운데
-         status가 failed인 작업을 읽는다. 각 작업에 대해 보드에서 job id로 검색해
+      1. 대상 찾기: `claunch gate regression-targets --repo <대상 저장소>`를 실행해
+         그 JSON의 `targets`를 읽는다 — 지연 스윕 큐의 failed 작업 가운데 생성
+         시각(`created`) 후 7일이 지나지 않은 작업이다. 7일이 지난 failed 작업은
+         `stale`에 따로 실리고 대상이 아니다 — 수정 이슈도 워커도 만들지 않고,
+         큐의 상태도 바꾸지 않는다. 회고 보고에 그 job id와 나이(`age_days`)를
+         적는 것까지가 이 작업의 몫이다(claunch-cqaij, 사용자 결정 th-d21c72 C2).
+         그 SHA는 master가 이미 지나간 트리이고, 큐는 판정이 난 작업을 스스로
+         내리지 않으므로 나이 기준이 없으면 같은 작업이 관제 대기마다 대상으로
+         남는다. 종료 코드는 0 대상 있음, 1 대상 없음, 2 판정 불가다. 2면
+         `claunch delayed-sweep status --repo <대상 저장소>`의 failed 작업을 같은
+         기준(생성 후 7일)으로 직접 가르고 그 사실을 회고 보고에 적는다.
+         `targets`의 각 작업에 대해 보드에서 job id로 검색해
          (`claunch beads search <job id>` — 아래 2가 제목에 job id를 넣는다) 이미 수정
          이슈가 있으면 건너뛴다 — 중복으로 만들지 않는다. 그 이슈의 워커가 살아
          있는지 `children`으로 확인하고, 이슈는 열려 있는데 워커가 없으면 아래 3의
@@ -1126,7 +1136,7 @@ nodes:
     returns:
       ok: {}
       blocked: {kind: str, thread: str, reason: str}
-    done_when: 수정 이슈가 없던 failed 작업마다 P1 수정 이슈(원래 머지 이슈의 자식)와 워커가 기록돼 있다. 사용자 결정이 필요한 막힘은 알림 thread id와 함께 blocked로 보고돼 있다
+    done_when: 수정 이슈가 없던 failed 작업(regression-targets의 targets — 생성 후 7일 이내)마다 P1 수정 이슈(원래 머지 이슈의 자식)와 워커가 기록돼 있다. 사용자 결정이 필요한 막힘은 알림 thread id와 함께 blocked로 보고돼 있다
     rules: [spawn-pending]
     effects: [board.write, session.spawn, fs.write]
 
@@ -1447,6 +1457,10 @@ body:
               옵션을 다시 골라 reason을 갱신한다. 교대 종료 지시가 오면 wind-down.
               수정 이슈가 아직 없는 failed 스윕 작업이 있으면 handle-regression을
               고른다(스윕 실패는 머지를 멈추지 않는다 — claunch-xavjh.4).
+              대상은 `claunch gate regression-targets --repo <대상 저장소>`의
+              `targets`(생성 후 7일이 지나지 않은 failed 작업)뿐이다. 그 명령이
+              exit 1(대상 없음 — 7일이 지난 failed 작업만 있는 경우를 포함한다)이면
+              handle-regression을 고르지 않는다(claunch-cqaij).
               `browser`가 `regressed`인 작업만으로는 고르지 않는다 — 그 결과는
               통지와 영수증에만 남는다(claunch-kyyyf). `persistent`도 같다
               (claunch-1u6u6.4).
@@ -1647,7 +1661,7 @@ body:
                 then:
                   call: reflect-live
               handle-regression:
-                description: 수정 이슈가 없는 스윕 실패와 착지 후 브라우저 회귀마다 P1 수정 이슈와 워커를 만든다 — 머지는 멈추지 않는다
+                description: 수정 이슈가 없는 스윕 실패(생성 후 7일 이내 — claunch gate regression-targets의 targets)마다 P1 수정 이슈와 워커를 만든다 — 머지는 멈추지 않는다
                 then:
                   seq:
                     - seq: [handle-regression]
