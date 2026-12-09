@@ -1513,6 +1513,15 @@ globalThis.FleetPage = (() => {
       state.appendChild(node("span", `fl-chip fl-st-${r.state}`, SCOPE_STATE[r.state] || r.state));
       if (r.held) state.appendChild(node("span", "fl-chip fl-st-held", "보류(hold)"));
       if (r.reconcile) state.appendChild(node("span", "fl-chip fl-st-held", "재조정"));
+      /* gds6-0qw1.9.1 (claunch-rlta1): the clerk passed lines before any
+         design job applied -- a pass all the same, marked so a person can
+         tell it from a pass on a design. */
+      const markers = (r.clerk && r.clerk.pass_markers) || [];
+      if (markers.length) {
+        const chip = state.appendChild(node("span", "fl-chip fl-st-predesign", "설계 전 통과"));
+        chip.title = markers.map(m => m.reason || m.line).join("\n");
+        chip.setAttribute("aria-label", `범위 ${r.id} 설계 전 통과`);
+      }
       if (r.failures && r.failures.counted) state.appendChild(node("span", "fl-muted", ` 실패 ${r.failures.counted}`));
       tr.appendChild(state);
       tr.appendChild(node("td", null, r.worker || "—"));

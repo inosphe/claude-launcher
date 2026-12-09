@@ -323,6 +323,32 @@ def test_a_queued_wait_stays_the_agents_while_the_clerk_is_up(monkeypatch):
     assert blocker["turn"] == "agent" and "서기 대기 1" in blocker["message"]
 
 
+_MARK = [{"line": "artifact_unprocessed",
+          "reason": "산출물 없음 — 설계 전 표식 통과(설계가 채워지면 다시 확인)"}]
+
+
+def test_a_pass_before_any_design_carries_its_markers_and_still_passes(monkeypatch):
+    # gds6-0qw1.9.1, read 2026-12-09 off shelter-zero M1: the key is there
+    # only when a marker is; the verdict stays a pass.
+    _serve(monkeypatch, [_row("s1", pass_markers=_MARK), _row("s2")])
+    st = milestone.state(_board(scopes=("s1", "s2")), NAME)
+    assert st["ready"] == ["s1", "s2"] and st["clerk_wait"] == [], "assignment is unchanged"
+    ck = milestone.clerk_checks(_board(scopes=("s1", "s2")), NAME)
+    assert ck["scopes"]["s1"]["pass_markers"] == _MARK
+    assert ck["scopes"]["s1"]["text"].startswith("설계 전 통과 (판 r2) — 산출물 없음")
+    assert ck["scopes"]["s2"]["pass_markers"] == [] and ck["scopes"]["s2"]["text"] == "서기 통과 (판 r2)"
+    rows = {r["id"]: r for r in milestone.scope_rows(_board(scopes=("s1", "s2")), NAME)}
+    assert rows["s1"]["clerk"]["pass_markers"] == _MARK and rows["s1"]["clerk"]["wait"] is False
+    assert rows["s2"]["clerk"]["pass_markers"] == []
+
+
+def test_malformed_markers_are_dropped_not_read_as_a_mark(monkeypatch):
+    _serve(monkeypatch, [_row("s1", pass_markers=["x", {}, {"line": "a"}, None])])
+    ck = milestone.clerk_checks(_board(), NAME)
+    assert ck["scopes"]["s1"]["pass_markers"] == [{"line": "a", "reason": ""}]
+    assert "설계 전 통과" in ck["scopes"]["s1"]["text"] and ck["scopes"]["s1"]["text"].endswith("— a")
+
+
 def test_a_clerk_wait_alone_is_wait_not_assign(monkeypatch):
     _serve(monkeypatch, [_row("s1", plan_revision=1)])   # stale
     st = milestone.state(_board(), NAME)
