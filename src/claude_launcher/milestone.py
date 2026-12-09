@@ -376,7 +376,7 @@ def planner_of(board, epic: str) -> dict:
 #: is the import's and is not edited here.
 PLANNER_EDITABLE = ("candidate_test", "command", "server",
                     "base_branch", "integration_branch", "landing", "build_command",
-                    "remote", "excluded_globs")
+                    "remote", "excluded_globs", "shared_globs")
 PLANNER_CHANGED = "PLANNER CHANGED"
 
 
@@ -1352,15 +1352,37 @@ def allowlist_check(board, name: str, scope: str) -> dict:
     if not _designed(board, scope):
         return {**base, "result": "undesigned",
                 "why": f"{scope} has no {DESIGN.strip()} comment yet"}
+    shared_set = _planner_globs(planner_of(board, epic["id"]).get("shared_globs"))
     overlaps = [{"path": p, "scope": o["id"], "assignee": o["assignee"], "entry": e}
                 for o in _live_others(board, name, epic["id"], scope)
                 for p in _outside_paths(board, o["id"]) for e in base["allowlist"]
-                if _covers(p, e)]
+                if _covers(p, e) and not _shared(p, shared_set)]
     if overlaps:
         return {**base, "result": "overlap", "overlaps": overlaps,
                 "why": "; ".join(f"{o['path']} was recorded outside the allowlist by "
                                  f"{o['scope']} ({o['assignee']})" for o in overlaps)}
     return {**base, "result": "clear"}
+
+
+def _planner_globs(value) -> List[str]:
+    """A planner glob list (``excluded_globs``, ``shared_globs``) as globs:
+    a comma/space separated string or a list; ``none`` or nothing is ``[]``."""
+    if value is None or (isinstance(value, str) and value.strip().lower() in ("", "none")):
+        return []
+    return _split(value) if isinstance(value, str) else [_path(g) for g in value if _path(g)]
+
+
+def shared_globs(board, name: str) -> List[str]:
+    """The epic planner's ``shared_globs`` (claunch-wzqg0): files several
+    scopes may change at once -- registration lines such as a component
+    list or a test CMakeLists. :func:`outside` and :func:`allowlist_check`
+    leave them out of overlap and pending; the scope that lands later
+    rebases onto the other's lines (integrate's usual conflict handling)."""
+    return _planner_globs(planner_of(board, find_epic(board, name)["id"]).get("shared_globs"))
+
+
+def _shared(path: str, globs: List[str]) -> bool:
+    return any(_matches(path, g) for g in globs)
 
 
 def outside(board, name: str, scope: str, paths: List[str], reason: str, *,
@@ -1389,7 +1411,13 @@ def outside(board, name: str, scope: str, paths: List[str], reason: str, *,
     ``unknown``, ``excluded``, ``overlap``, ``pending``. So a path outside
     the root is ``excluded`` only once excluded globs are known -- declared,
     ``none`` included, or given with ``excluded`` -- and ``unknown`` while
-    the planner has no ``excluded_globs`` key at all."""
+    the planner has no ``excluded_globs`` key at all.
+
+    A path matching the planner's ``shared_globs`` (claunch-wzqg0, user
+    decision shelter-zero-2 th-6d7a4d option A) is shared: it is left out of
+    ``overlap`` and ``pending`` and recorded with the others, marked
+    ``(shared: ...)`` in the comment. ``excluded`` comes first: a path both
+    excluded and shared is excluded."""
     row = _scope(board, name, scope)
     if row.get("status") == "closed":
         raise MilestoneError(f"{scope}: already closed")
@@ -1418,8 +1446,12 @@ def outside(board, name: str, scope: str, paths: List[str], reason: str, *,
     if hits:
         return {**base, "result": "excluded", "excluded": hits,
                 "why": "workers never edit " + ", ".join(h["path"] for h in hits)}
+    shared_set = _planner_globs(planner_of(board, epic["id"]).get("shared_globs"))
+    shared = [p for p in files if _shared(p, shared_set)]
+    own = [p for p in files if p not in shared]
+    base["shared"] = shared
     overlaps, pending = [], []
-    for other in _live_others(board, name, epic["id"], scope):
+    for other in (_live_others(board, name, epic["id"], scope) if own else []):
         # A held scope with no design is not pending (claunch-l2lv8): its
         # design was given up or a question about it is open, and it starts
         # only once a person releases it -- then its own design and
@@ -1429,7 +1461,7 @@ def outside(board, name: str, scope: str, paths: List[str], reason: str, *,
             pending.append({"scope": other["id"], "assignee": other["assignee"]})
         for entry in allowlist_of(board, other["id"]):
             overlaps += [{"path": p, "scope": other["id"], "assignee": other["assignee"],
-                          "entry": entry} for p in files if _covers(p, entry)]
+                          "entry": entry} for p in own if _covers(p, entry)]
     if overlaps:
         return {**base, "result": "overlap", "overlaps": overlaps,
                 "why": "; ".join(f"{o['path']} is in {o['scope']}'s allowlist "
@@ -1439,7 +1471,8 @@ def outside(board, name: str, scope: str, paths: List[str], reason: str, *,
                 "why": "allowlist not yet recorded (no DESIGN comment) for "
                        + ", ".join(f"{o['scope']} ({o['assignee']})" for o in pending)}
     who = f" (by {by})" if by else ""
-    board.comment(scope, f"{OUTSIDE}: {', '.join(files)} — {reason.strip()}{who}")
+    mark = f" (shared: {', '.join(shared)})" if shared else ""
+    board.comment(scope, f"{OUTSIDE}: {', '.join(files)} — {reason.strip()}{mark}{who}")
     return {**base, "result": "recorded"}
 
 

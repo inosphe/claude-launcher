@@ -288,6 +288,9 @@ nodes:
              결과에 배정 전에 만든 커밋이 있다(older). 닫지 않는다. 워커에게 이유를
              보낸다. older 면 채택 여부를 사용자에게 묻는다(아래 hold). partial 이면
              사용자에게 묻는다(아래 hold 카드) — 권장안은 대개 「후속 이슈로 분리」다.
+           - 공용 등록 파일(shared_globs)이 두 범위에서 함께 바뀌어 병합 후보가 충돌하면 지금의
+             failed 처리 그대로다 — 워커에게 통합 HEAD 위로 rebase 해 앞 범위의 등록 줄을 살린 뒤
+             다시 보고하라고 보낸다(claunch-wzqg0, 자동 병합 없음).
            - stale: 시험 중 HEAD 가 움직였다. 같은 명령을 다시 부른다.
          · 실패 보고: `claunch milestone fail <범위> --kind worker --detail "<요지>"
            --limit ${data.inputs.fail_limit}`.
@@ -330,7 +333,8 @@ nodes:
            recorded·clear 는 워커가 계속하므로 보고가 오지 않는다): excluded 는 워커가
            고치지 않는 파일이고, overlap 은 다른 진행 중 범위(그 워커)의 허용 파일이거나
            그 범위가 이미 허용 파일 밖으로 기록한 파일이며, pending 은 배정됐지만 아직
-           설계(DESIGN 코멘트)가 없는 범위가 있어 그 허용 파일을 모르는 것이고(hold 인 범위는 세지 않는다, claunch-l2lv8), unknown
+           설계(DESIGN 코멘트)가 없는 범위가 있어 그 허용 파일을 모르는 것이고(hold 인 범위는 세지 않는다, claunch-l2lv8; 에픽 planner 의
+           shared_globs 에 맞는 공용 등록 파일은 overlap·pending 에서 빠지고 recorded 다, claunch-wzqg0), unknown
            은 에픽 planner 에 excluded_globs 가 없다.
            hold 를 걸고 사용자에게 묻는다(아래 hold 카드). pending 의 선택지 예:
            「그 범위의 설계가 끝난 뒤 워커가 같은 명령을 다시 부른다(스케줄러가 설계 완료를
