@@ -38,7 +38,7 @@ WAIT = "import sys\nprint('READY')\nfor line in sys.stdin:\n    pass\n"
 GROUP = {"group": "w", "label": "워커", "workflow": "milestone-worker-v2",
          "root_workflow": "milestone-scheduler-v2", "max": 2, "handle": "w{n}",
          "mesh": "spec-fleet-m", "role": "worker", "workspace": "ws",
-         "worktree": "spec-fleet-m-{name}", "profile": "glm", "model": "small"}
+         "worktree": "spec-fleet-m-{handle}", "profile": "glm", "model": "small"}
 USER = {"kind": "user", "via": "web"}
 
 
@@ -143,7 +143,7 @@ def test_the_child_body_takes_its_placement_from_the_row(home):
     assert body == {"workflow": "milestone-worker-v2", "cflow_inputs": {"issue": "x-1"},
                     "name": "spec-fleet-m-w1", "beads": "existing-pending",
                     "mesh": "spec-fleet-m", "role": "worker", "workspace": "ws",
-                    "worktree": "spec-fleet-m-spec-fleet-m-w1", "profile": "glm",
+                    "worktree": "spec-fleet-m-w1", "profile": "glm",
                     "model": "small", "task": body["task"]}
     assert row["id"] in body["task"]
 

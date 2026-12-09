@@ -239,6 +239,20 @@ def member_name(row: dict, alive: Alive, taken: Callable[[str], bool]) -> str:
     raise ValueError("no free member name")
 
 
+def worktree_template(spec_name: str, keeps_board: bool) -> str:
+    """The worktree a member is placed in: the import's own rule for a spec
+    agent (``spec-<spec>-<handle>``, ``workspec_import._spawn_body``), or
+    none when an automatic worktree would leave the workspace's board
+    (``workspec_import.worktree_keeps_board``)."""
+    return f"spec-{spec_name}-{{handle}}" if keeps_board else ""
+
+
+def handle_of(row: dict, name: str) -> str:
+    """A member's handle: its session name without the ``<mesh>-`` prefix."""
+    prefix = f"{row['mesh']}-" if row.get("mesh") else ""
+    return name[len(prefix):] if prefix and name.startswith(prefix) else name
+
+
 def child_body(row: dict, body: dict, *, name: str) -> dict:
     """The children-route body a delegated spawn creates: the agent's
     allowed fields, everything else from the row."""
@@ -252,7 +266,7 @@ def child_body(row: dict, body: dict, *, name: str) -> dict:
     if row.get("workspace"):
         out["workspace"] = row["workspace"]
     if row.get("worktree"):
-        out["worktree"] = row["worktree"].replace("{name}", name)
+        out["worktree"] = row["worktree"].replace("{handle}", handle_of(row, name))
     for key in ("profile", "model"):
         if row.get(key):
             out[key] = row[key]

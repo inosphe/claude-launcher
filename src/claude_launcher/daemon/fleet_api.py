@@ -330,7 +330,8 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
             holder = f"{workspec.mesh_name(spec)}-{d['holder_handle']}"
             if holder not in started:
                 continue
-            group = {**d, "worktree": f"spec-{spec['name']}-{{name}}" if keeps_board else ""}
+            group = {**d, "worktree": spawn_delegation.worktree_template(spec["name"],
+                                                                           keeps_board)}
             try:
                 made.append(spawn_delegation.record(
                     launch=(kept or {}).get("id") or "", holder=holder, group=group,
