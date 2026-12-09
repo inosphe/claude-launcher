@@ -645,6 +645,21 @@ def test_status_of_a_reviewing_run_prints_a_blocking_impl_gate_that_has_no_body(
     assert "결정 impl.cell-format · 계약 게이트가 기다리는 구현 결정" in out
 
 
+def test_status_of_a_reviewing_run_prints_only_the_blocking_decisions(fake):
+    decisions = [{"key": "D1", "question": "답한 결정", "options": [], "recommended": None},
+                 {"key": "D2", "question": "아직 기다리는 결정", "options": [], "recommended": None}]
+    fake.on("GET", "/api/delivery/run.a",
+            (200, {"ok": True,
+                   "run": _run(phase="reviewing", questions=1,
+                               proposal={"works": [], "decisions": decisions, "uncovered": []},
+                               blocking=["D2"]),
+                   "base": BASE}))
+    code, out, _ = _go("status", _planner(fake.url), run="run.a")
+    assert code == 3
+    assert "결정 D2 — 아직 기다리는 결정" in out
+    assert not any(line.startswith("결정 D1 —") for line in out)
+
+
 def test_status_of_a_wiring_proposal_prints_no_decision_lines(fake):
     proposal = {"wires": [{"id": "W1"}], "unmatched": [{"rule_id": "R-2"}]}
     fake.on("GET", "/api/delivery/run.a",
