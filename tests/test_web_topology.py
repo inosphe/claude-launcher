@@ -1003,6 +1003,7 @@ CHECKS = [
         "specpage_tools_check.js",
         "fleetpage_check.js",
         "fleetepics_check.js",
+        "fleetworkers_check.js",
         "shadowcard_check.js",
         "railshadowmix_check.js",
         "cflow2view_check.js",

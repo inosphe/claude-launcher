@@ -1424,18 +1424,45 @@ globalThis.FleetPage = (() => {
      #/fleet status tab and the session's Fleet pane, claunch-zjbjs): a
      confirmation first, then the POST. `onBusy(id)` marks the button while
      it runs; the answer is the notice line to show, or null when the person
-     said no. */
-  async function pressAction(launchId, a, onBusy = () => {}) {
-    const q = `${a.label}\n${a.help || ""}\n\n지금 실행할까?`;
-    if (typeof confirm === "function" && !confirm(q)) return null;
+     said no.
+
+     claunch-rlta1: an `input` action asks for the new value instead (the
+     current one prefilled); a value over the workers cap comes back 409
+     `needs_cap`, and the person is asked whether to raise the cap with it
+     (the user's decision D1) before the same press goes again with
+     `cap: true`. A `reap` press carries `extra.session`, the worker row's. */
+  async function pressAction(launchId, a, onBusy = () => {}, extra = {}) {
+    const url = `/api/fleet/launches/${encodeURIComponent(launchId)}/actions/${encodeURIComponent(a.id)}`;
+    let body = { ...extra };
+    if (a.verb === "input") {
+      if (typeof prompt !== "function") return null;
+      const raw = prompt(`${a.label}\n${a.help || ""}\n\n지금 값: ${a.value ?? "-"}`, String(a.value ?? ""));
+      if (raw === null || raw.trim() === "") return null;
+      const text = raw.trim();
+      body.value = /^-?\d+$/.test(text) ? Number(text) : text;
+    } else {
+      const who = a.verb === "reap" ? ` (${extra.session || "-"})` : "";
+      const q = `${a.label}${who}\n${a.help || ""}\n\n지금 실행할까?`;
+      if (typeof confirm === "function" && !confirm(q)) return null;
+    }
     onBusy(a.id);
-    const got = await call(`/api/fleet/launches/${encodeURIComponent(launchId)}/actions/${encodeURIComponent(a.id)}`, "POST", {});
+    let got = await call(url, "POST", body);
+    const need = !got.ok && got.status === 409 && got.body.needs_cap;
+    if (need) {
+      const q = `${a.label} ${need.wanted} 은 워커 상한 ${need.max} 보다 크다.\n`
+        + `워커 상한도 ${need.wanted} 로 함께 올릴까? (최대 ${need.ceiling ?? "-"})`;
+      if (typeof confirm === "function" && confirm(q)) got = await call(url, "POST", { ...body, cap: true });
+      else { onBusy(""); return `${a.label}: 바꾸지 않음 — 워커 상한 ${need.max}`; }
+    }
     onBusy("");
-    return got.ok ? `${a.label}: 반영됨` : `${a.label}: ${got.body.error || `HTTP ${got.status}`}`;
+    if (!got.ok) return `${a.label}: ${got.body.error || `HTTP ${got.status}`}`;
+    if (got.body.cap) return `${a.label}: 반영됨 · 워커 상한 ${got.body.cap.max}`;
+    if (a.verb === "reap") return `${a.label}: ${extra.session} ${got.body.winding_down ? "정리 요청 뒤 종료" : "종료"}`;
+    return `${a.label}: 반영됨`;
   }
 
-  async function press(a) {
-    const notice = await pressAction(ST.selected, a, (id) => { ST.busy = id; if (id) { ST.notice = ""; render(); } });
+  async function press(a, extra = {}) {
+    const notice = await pressAction(ST.selected, a, (id) => { ST.busy = id; if (id) { ST.notice = ""; render(); } }, extra);
     if (notice === null) return;
     ST.notice = notice;
     await loadStatus({ quiet: true });
@@ -1595,12 +1622,51 @@ globalThis.FleetPage = (() => {
     return box;
   }
 
+  /* The delegated workers (claunch-rlta1): one row per worker the
+     scheduler's delegation made, its class, the scopes it holds, and the
+     reap press -- disabled with the reason when it holds an open scope. No
+     add button: workers are the scheduler's to make under the cap (the
+     user's decision th-cfea91). */
+  const WORKER_CLASS = { idle: "idle · 배정 가능", active: "진행 중", parked: "결정 대기·hold 범위를 쥠" };
+
+  function workersBlock(W, actions, ctx) {
+    const box = node("section", "fl-st-block");
+    box.setAttribute("aria-label", "워커");
+    box.appendChild(node("h3", "fl-step", "워커"));
+    const live = (W.delegations || []).length
+      ? `위임 상한 ${W.max} · 살아 있음 ${W.live} · 여유 ${W.room ?? "-"}`
+      : "위임 없음 — 워커는 승인 카드로만 생긴다";
+    box.appendChild(node("p", "fl-muted", `${live} · 동시 진행 ${W.concurrency ?? "-"}`));
+    const reaps = (actions || []).filter(a => a.verb === "reap");
+    for (const w of W.rows || []) {
+      const row = node("div", "fl-st-session");
+      row.setAttribute("aria-label", `워커 ${w.session}`);
+      row.appendChild(node("strong", null, w.session));
+      row.appendChild(node("span", `fl-chip fl-worker-${w["class"]}`, WORKER_CLASS[w["class"]] || w["class"]));
+      row.appendChild(node("span", "fl-muted", (w.scopes || []).length ? `범위 ${w.scopes.join(", ")}` : "범위 없음"));
+      const reap = reaps.find(a => a.target === w.group);
+      if (reap) {
+        const off = !reap.available || !w.reapable || !!ctx.busy;
+        const b = button(ctx.busy === reap.id ? `${reap.label}…` : reap.label,
+          () => ctx.press(reap, { session: w.session }), "fl-action", off);
+        b.setAttribute("aria-label", `정리 ${w.session}`);
+        b.title = w.reapable ? (reap.help || "") : (w.why || reap.why || "");
+        row.appendChild(b);
+        if (!w.reapable && w.why) row.appendChild(node("span", "fl-muted", w.why));
+      }
+      box.appendChild(row);
+    }
+    if (!(W.rows || []).length) box.appendChild(node("p", "fl-muted", "살아 있는 워커 없음"));
+    return box;
+  }
+
   function actionBar(actions, ctx) {
     const box = node("section", "fl-st-block");
     box.setAttribute("aria-label", "동작");
     box.appendChild(node("h3", "fl-step", "동작"));
     const bar = node("div", "fl-row");
     for (const a of actions || []) {
+      if (a.verb === "reap") continue;  // pressed from its worker row (workersBlock)
       const b = button(ctx.busy === a.id ? `${a.label}…` : a.label, () => ctx.press(a), "fl-action",
         !a.available || !!ctx.busy);
       b.setAttribute("aria-label", `동작 ${a.id}`);
@@ -1905,6 +1971,7 @@ globalThis.FleetPage = (() => {
       out.push(humanStepCard(step, L.id, { refresh: ctx.refresh, rerender: ctx.rerender || (() => {}) }));
     if (S.milestone) out.push(scopeTable(S.milestone, ctx.me || ""));
     if (S.planner) out.push(plannerPanel(S.planner));
+    if (S.workers) out.push(workersBlock(S.workers, S.actions, ctx));
     out.push(sessionList(S.sessions));
     if ((S.actions || []).length) out.push(actionBar(S.actions, ctx));
     return out;

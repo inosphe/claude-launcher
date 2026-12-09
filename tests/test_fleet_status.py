@@ -257,8 +257,9 @@ def test_status_and_actions_name_built_in_kinds_not_commands():
     doc, _ = fleet.get_preset("milestone")
     assert fleet.validate(doc) == []
     decl = fleet.status_declaration(doc)
-    assert [s["run"] for s in decl["status"]] == ["milestone", "planner"]
-    assert [a["run"] for a in decl["actions"]] == ["report woke", "select stop"]
+    assert [s["run"] for s in decl["status"]] == ["milestone", "planner", "workers"]
+    assert [a["run"] for a in decl["actions"]] == [
+        "report woke", "select stop", "input concurrency", "input fail_limit", "reap w"]
     bad = json.loads(json.dumps(doc))
     bad["status"][0]["run"] = "gds6-worker status"
     bad["actions"][0]["run"] = "sh -c 'rm -rf /'"
@@ -327,8 +328,8 @@ def test_build_draws_the_scopes_the_planner_the_sessions_and_the_actions(home, g
     assert [r["state"] for r in out["milestone"]["rows"]][:1] == ["decision"]
     assert out["planner"]["runs"][0]["questions"] == 5
     assert out["root"] == "sched" and out["root_run"] == {"cwd": "/ws", "scope": "sched@main"}
-    assert {a["id"]: (a["available"], a["node"]) for a in out["actions"]} == {
-        "wake": (True, "woke@87"), "stop": (True, "wake.stop@88")}
+    got = {a["id"]: (a["available"], a["node"]) for a in out["actions"]}
+    assert (got["wake"], got["stop"]) == ((True, "woke@87"), (True, "wake.stop@88"))
     s3 = next(r for r in out["milestone"]["rows"] if r["id"] == "s3")
     assert [t["id"] for t in s3["threads"]] == ["th-1"], "the root's thread on s3 is linked"
     w1 = next(s for s in out["sessions"] if s["session"] == "w1")
@@ -348,8 +349,9 @@ def test_actions_are_unavailable_when_their_task_or_choice_is_closed(home):
     out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
                              **_deps(_board_with(_down()), "x",
                                      run=_run_status(woke=False, stop=False)))
-    assert [a["available"] for a in out["actions"]] == [False, False]
-    assert all(a["why"] for a in out["actions"])
+    pressed = [a for a in out["actions"] if a["id"] in ("wake", "stop")]
+    assert [a["available"] for a in pressed] == [False, False]
+    assert all(a["why"] for a in pressed)
 
 
 def _serve(scenario, deps, pressed):
@@ -360,8 +362,10 @@ def _serve(scenario, deps, pressed):
         async with TestClient(TestServer(app)) as client:
             await scenario(client)
     orig = fleet_status.apply_action
-    fleet_status.apply_action = lambda action, slot, by="": (
-        pressed.append((action["verb"], action["node"], action["target"], slot)) or {"status": "running"})
+    fleet_status.apply_action = lambda action, slot, by="", value=None: (
+        pressed.append((action["verb"], action["node"], action["target"], slot)
+                       + ((value,) if action["verb"] == "input" else ()))
+        or {"status": "running", "inputs": {action["target"]: value}})
     try:
         asyncio.run(go())
     finally:
@@ -420,6 +424,137 @@ def test_status_reads_share_one_build_and_a_press_builds_its_own(home, monkeypat
         monkeypatch.setattr(fleet_status, "STATUS_TTL", 0.0)
         assert (await (await client.get(url)).json())["n"] == 3, "an old answer is not"
     _serve(scenario, _deps(_board_with(_down()), "x"), [])
+
+
+# --------------------------------------------------------------------------- #
+# the management screen (claunch-rlta1): input, reap and the workers status
+# --------------------------------------------------------------------------- #
+
+def _managed(home, *, looks=None):
+    """A launch with a delegation that made w2 (holds s2, running), w4 (idle)
+    and w9 (exited). On the r2 board s1 is a decision scope under w1."""
+    from claude_launcher.daemon import spawn_delegation
+    rec = _record(launch={"inputs": {"spec": NAME}}, sessions=["sched"])
+    d = spawn_delegation.record(launch=rec["id"], holder="sched", by="web", group={
+        "group": "w", "label": "워커", "workflow": "milestone-worker-v2", "max": 3})
+    for name in ("w2", "w4", "w9"):
+        spawn_delegation.add_created(d["id"], name)
+    run = dict(_run_status(), inputs={"spec": NAME, "concurrency": 1, "fail_limit": 3})
+    deps = _deps(_board_with(_down()), "x", run=run)
+    table = {"sched": {"status": "idle", "parent": "boss", "cwd": "/ws"},
+             "w2": {"status": "busy", "parent": "sched", "cwd": "/ws"},
+             "w4": {"status": "idle", "parent": "sched", "cwd": "/ws"},
+             "w9": {"status": "exited", "parent": "sched", "cwd": "/ws"}}
+    table.update(looks or {})
+    deps["lookup"] = table.get
+    return rec, d, deps
+
+
+def test_the_workers_status_classes_each_delegated_worker(home):
+    rec, d, deps = _managed(home)
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **deps)
+    w = out["workers"]
+    rows = {r["session"]: r for r in w["rows"]}
+    assert set(rows) == {"w2", "w4"}, "an exited member is not a worker row"
+    assert rows["w2"]["class"] == "active" and rows["w2"]["scopes"] == ["s2"]
+    assert rows["w2"]["reapable"] is False and "s2(진행 중)" in rows["w2"]["why"]
+    assert rows["w4"]["class"] == "idle" and rows["w4"]["reapable"] is True
+    assert w["delegations"][0]["max"] == 3 and w["live"] == 2 and w["room"] == 1
+    acts = {a["id"]: a for a in out["actions"]}
+    assert acts["concurrency"]["available"] is True and acts["concurrency"]["value"] == 1
+    assert acts["reap"]["available"] is True and acts["reap"]["group"] == "w"
+
+
+def test_a_worker_on_a_decision_scope_is_parked_and_not_reapable(home):
+    rec, d, deps = _managed(home)
+    b = _board_with(_down())
+    b.rows["s1"]["assignee"] = "w4"   # s1 is the board's decision scope
+    deps["board"] = lambda _d: b
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **deps)
+    w4 = next(r for r in out["workers"]["rows"] if r["session"] == "w4")
+    assert w4["class"] == "parked" and w4["reapable"] is False
+    assert "결정 대기·hold" in w4["why"]
+
+
+def test_an_input_press_writes_the_run_input_and_a_value_over_the_cap_asks_first(home):
+    from claude_launcher.daemon import spawn_delegation
+    rec, d, deps = _managed(home)
+    pressed = []
+    url = f"/api/fleet/launches/{rec['id']}/actions/concurrency"
+
+    async def scenario(client):
+        r = await client.post(url, json={"value": 2})
+        assert r.status == 200, await r.text()
+        assert "cap" not in await r.json()
+        assert (await client.post(url, json={})).status == 400
+        # over the cap (3): asks, writes nothing
+        r = await client.post(url, json={"value": 5})
+        body = await r.json()
+        assert r.status == 409 and body["needs_cap"] == {
+            "max": 3, "wanted": 5, "delegation": d["id"], "group": "w", "ceiling": 6}
+        assert spawn_delegation.get(d["id"])["max"] == 3
+        # confirmed: the input is written and the cap raised with it
+        r = await client.post(url, json={"value": 5, "cap": True})
+        assert r.status == 200, await r.text()
+        assert (await r.json())["cap"] == {"delegation": d["id"], "max": 5}
+        row = spawn_delegation.get(d["id"])
+        assert row["max"] == 5 and row["max_changes"][0]["from"] == 3
+        # past the param's max (6): refused even when confirmed
+        r = await client.post(url, json={"value": 7, "cap": True})
+        assert r.status == 409 and (await r.json())["cap"]["ceiling"] == 6
+        agent = {actors.HEADER: actors.header_value(actors.AGENT, "sched")}
+        assert (await client.post(url, json={"value": 2}, headers=agent)).status == 403
+    _serve(scenario, deps, pressed)
+    slot = {"cwd": "/ws", "scope": "sched@main"}
+    assert pressed == [("input", "", "concurrency", slot, 2),
+                       ("input", "", "concurrency", slot, 5)]
+
+
+def test_reap_ends_an_idle_worker_and_refuses_one_holding_a_scope(home, monkeypatch):
+    from claude_launcher.daemon import api as daemon_api
+    rec, d, deps = _managed(home)
+    killed = []
+
+    class Manager:
+        def get(self, name):
+            return name
+
+        def kill(self, name, force=False, by=None):
+            killed.append((name, (by or {}).get("kind")))
+
+    async def no_winddown(request, session, *, force, by=None):
+        return False
+    monkeypatch.setattr(daemon_api, "_winding_down", no_winddown)
+    url = f"/api/fleet/launches/{rec['id']}/actions/reap"
+
+    async def go():
+        app = web.Application()
+        app["fleet_status_deps"] = deps
+        app["manager"] = Manager()
+        fleet_api.install(app, board=deps["board"])
+        async with TestClient(TestServer(app)) as client:
+            r = await client.post(url, json={"session": "w2"})
+            assert r.status == 409 and "s2" in (await r.json())["error"]
+            r = await client.post(url, json={"session": "stranger"})
+            assert r.status == 409
+            agent = {actors.HEADER: actors.header_value(actors.AGENT, "sched")}
+            assert (await client.post(url, json={"session": "w4"}, headers=agent)).status == 403
+            r = await client.post(url, json={"session": "w4"})
+            assert r.status == 200 and (await r.json())["killed"] is True
+    asyncio.run(go())
+    assert [k[0] for k in killed] == ["w4"]
+
+
+def test_reap_must_name_a_lazy_group_and_workers_needs_one():
+    doc = json.loads(json.dumps(fleet.get_preset("milestone")[0]))
+    doc["actions"].append({"id": "reap-x", "label": "x", "run": "reap sched"})
+    assert any("reap names a spawn: lazy group" in e for e in fleet.validate(doc))
+    doc = json.loads(json.dumps(fleet.get_preset("milestone")[0]))
+    doc["root"]["children"][0].pop("spawn")
+    doc["root"]["children"][0].pop("max")
+    doc["root"]["children"][0]["count"] = 1
+    errs = fleet.validate(doc)
+    assert any("workers needs a spawn: lazy group" in e for e in errs)
 
 
 def test_an_action_whose_task_is_not_open_is_refused(home):

@@ -55,12 +55,27 @@ def _session(generation=3, state="active", held=False, paused=False, row=True):
         "error": None}}
 
 
-def _serve(monkeypatch, rows, *, plan_revision=2, session=None, results=None):
-    """Point every read at these records for the rest of the test."""
+def _pending(harvest=(), recheck=(), blocked=()):
+    """A ``/api/clerk/pending`` answer in the shape read off shelter-zero M1
+    on 2026-12-09: frame ids as strings, ``blocked`` as {frame_id, error}."""
+    return {"state": "ok", "error": "", "body": {
+        "ok": True, "milestone": "M1", "consults": 0, "harvest": list(harvest),
+        "recheck": list(recheck), "blocked": [{"frame_id": f, "error": e} for f, e in blocked],
+        "next": {"type": "harvest", "scope": harvest[0]} if harvest else None,
+        "work": bool(harvest or recheck)}}
+
+
+def _serve(monkeypatch, rows, *, plan_revision=2, session=None, results=None, pending=None):
+    """Point every read at these records for the rest of the test. Without
+    ``pending`` the queue read is absent, as a reader before claunch-rlta1."""
     answer = results if results is not None else _results(rows, plan_revision)
-    monkeypatch.setattr(milestone, "_read_clerk",
-                        lambda planner: {"results": answer,
-                                         "session": session if session is not None else _session()})
+
+    def read(planner):
+        got = {"results": answer, "session": session if session is not None else _session()}
+        if pending is not None:
+            got["pending"] = pending
+        return got
+    monkeypatch.setattr(milestone, "_read_clerk", read)
 
 
 def _board(scopes=("s1",)):
@@ -88,10 +103,11 @@ class _Seen:
         return R(json.dumps(self.body).encode())
 
 
-def test_the_two_clerk_paths_are_the_only_new_ones_and_are_get():
-    for path in (planner_http.CLERK_RESULTS_PATH, planner_http.CLERK_SESSION_PATH):
+def test_the_three_clerk_paths_are_the_only_new_ones_and_are_get():
+    for path in (planner_http.CLERK_RESULTS_PATH, planner_http.CLERK_SESSION_PATH,
+                 planner_http.CLERK_PENDING_PATH):
         assert any(p.match(path) for p in planner_http.ENDPOINTS)
-        for off in (path + "/x", path + "x", "/api/clerk/check", "/api/clerk/pending"):
+        for off in (path + "/x", path + "x", "/api/clerk/check", "/api/clerk/consult"):
             assert not any(p.match(off) for p in planner_http.ENDPOINTS), off
     seen = _Seen({"ok": True, "milestone": "M1", "plan_revision": 1, "scopes": []})
     planner_http.get("http://gds6.invalid", "w", planner_http.CLERK_RESULTS_PATH,
@@ -105,6 +121,19 @@ def test_an_answer_of_another_shape_is_refused_not_read_as_a_pass(monkeypatch):
     seen = _Seen({"ok": True, "milestone": "M1", "plan_revision": 1})   # no scopes
     got = planner_http.clerk_check_results(planner, opener=seen, ttl=0)
     assert got["state"] == "refused"
+    planner_http.clerk_reset()
+
+
+def test_the_queue_is_read_in_the_shape_the_server_answers():
+    planner = {"kind": "gds6", "server": "http://gds6.invalid", "workspace": "w", "milestone": "M1"}
+    seen = _Seen(_pending(harvest=["frame.a"], recheck=["frame.b"])["body"])
+    got = planner_http.clerk_pending(planner, opener=seen, ttl=0)
+    assert got["state"] == "ok" and got["body"]["harvest"] == ["frame.a"]
+    assert seen.reqs[0].get_method() == "GET"
+    assert seen.reqs[0].full_url.endswith("/api/clerk/pending?milestone=M1")
+    planner_http.clerk_reset()
+    seen = _Seen({"ok": True, "harvest": "frame.a"})            # not a list
+    assert planner_http.clerk_pending(planner, opener=seen, ttl=0)["state"] == "refused"
     planner_http.clerk_reset()
 
 
@@ -231,6 +260,67 @@ def test_a_record_that_is_not_a_pass_leaves_ready_for_clerk_wait(monkeypatch):
     assert st["ready"] == ["s2", "s3"] and st["clerk_wait"] == ["s1"]
     assert st["clerk"]["kinds"] == {"s1": milestone.CLERK_OPEN_FLAGS_NOW}
     assert "재확인 대기" in st["clerk"]["text"]["s1"]
+
+
+def test_each_wait_says_why_from_the_queue(monkeypatch):
+    # D2 (s6451 m-3646f70f): blocked[] -> the server's; harvest[]/recheck[] ->
+    # the clerk's; neither -> stopped in the design stage.
+    _serve(monkeypatch, [_row("s1", open_flags_now=1), _row("s2", plan_revision=1),
+                         _row("s3", state="open_flags", verdict="reject"), _row("s4", plan_revision=1)],
+           pending=_pending(harvest=["s1"], recheck=["s4"], blocked=[("s2", "frame has no design")]))
+    st = milestone.state(_board(scopes=("s1", "s2", "s3", "s4")), NAME)
+    assert st["clerk_wait"] == ["s1", "s2", "s3", "s4"]
+    assert st["clerk"]["reasons"] == {"s1": milestone.CLERK_REASON_CLERK,
+                                      "s2": milestone.CLERK_REASON_SERVER,
+                                      "s3": milestone.CLERK_REASON_DESIGN,
+                                      "s4": milestone.CLERK_REASON_CLERK}
+    assert st["clerk"]["reason_counts"] == {"server_blocked": 1, "clerk_pending": 2,
+                                            "design_stopped": 1}
+    assert st["clerk"]["queue_state"] == "ok"
+    assert st["clerk"]["errors"] == {"s2": "frame has no design"}
+    rows = {r["id"]: r for r in milestone.scope_rows(_board(scopes=("s1", "s2", "s3", "s4")), NAME)}
+    assert rows["s2"]["clerk"]["reason"] == "server_blocked"
+    assert rows["s2"]["clerk"]["server_error"] == "frame has no design"
+
+
+@pytest.mark.parametrize("pending", [None, {"state": "unreachable", "error": "x", "body": None},
+                                     {"state": "refused", "error": "shape", "body": None}])
+def test_a_queue_that_was_not_read_leaves_the_reason_unknown(monkeypatch, pending):
+    _serve(monkeypatch, [_row("s1", open_flags_now=1)], pending=pending)
+    st = milestone.state(_board(), NAME)
+    assert st["clerk"]["reasons"] == {"s1": milestone.CLERK_REASON_UNKNOWN}
+
+
+def test_a_wait_that_is_not_the_clerks_is_the_persons_on_the_card(monkeypatch):
+    from claude_launcher.daemon import fleet_status
+    _serve(monkeypatch, [_row("s1", state="open_flags", verdict="reject")], pending=_pending())
+    rows = milestone.scope_rows(_board(), NAME)
+    st = milestone.state(_board(), NAME)
+    blocker = fleet_status._blocker({"state": "ok"}, "w", "", rows, None, st)
+    assert blocker["code"] == "clerk_wait" and blocker["turn"] == "human"
+    assert "설계 단계에서 멈춤 1" in blocker["message"]
+    assert "서기 확인 대기" not in blocker["message"]
+    assert blocker["reasons"] == {"design_stopped": 1}
+
+
+def test_a_server_blocked_wait_names_the_servers_error(monkeypatch):
+    from claude_launcher.daemon import fleet_status
+    _serve(monkeypatch, [_row("s1", plan_revision=1)],
+           pending=_pending(blocked=[("s1", "no design run")]))
+    rows = milestone.scope_rows(_board(), NAME)
+    st = milestone.state(_board(), NAME)
+    blocker = fleet_status._blocker({"state": "ok"}, "w", "", rows, None, st)
+    assert blocker["turn"] == "human"
+    assert "서버 막힘 1" in blocker["message"] and "서버: no design run" in blocker["message"]
+
+
+def test_a_queued_wait_stays_the_agents_while_the_clerk_is_up(monkeypatch):
+    from claude_launcher.daemon import fleet_status
+    _serve(monkeypatch, [_row("s1", open_flags_now=1)], pending=_pending(recheck=["s1"]))
+    rows = milestone.scope_rows(_board(), NAME)
+    st = milestone.state(_board(), NAME)
+    blocker = fleet_status._blocker({"state": "ok"}, "w", "", rows, None, st)
+    assert blocker["turn"] == "agent" and "서기 대기 1" in blocker["message"]
 
 
 def test_a_clerk_wait_alone_is_wait_not_assign(monkeypatch):

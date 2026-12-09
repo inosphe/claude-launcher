@@ -578,6 +578,22 @@ CLERK_NO_RECORD = "no_record"
 #: The kinds that hold assignment, in the order the card reads them.
 CLERK_WAITS = (CLERK_OPEN_FLAGS_NOW, CLERK_REJECTED, CLERK_HELD,
                CLERK_NEVER_CHECKED, CLERK_STALE, CLERK_NO_RECORD)
+#: Why a scope waits on the clerk (claunch-rlta1, D2 s6451 m-3646f70f), read
+#: off ``/api/clerk/pending`` beside the record: the server lists the frame in
+#: ``blocked[]`` (it cannot check it -- the person's), the clerk has it queued
+#: in ``harvest[]``/``recheck[]`` (its next record clears it), or neither while
+#: the record is not a pass (the frame stopped in the design stage -- the
+#: clerk has nothing to record until the design moves). A queue that could not
+#: be read is ``unknown``: the reason is not guessed.
+CLERK_REASON_SERVER = "server_blocked"
+CLERK_REASON_CLERK = "clerk_pending"
+CLERK_REASON_DESIGN = "design_stopped"
+CLERK_REASON_UNKNOWN = "unknown"
+CLERK_REASONS = (CLERK_REASON_SERVER, CLERK_REASON_CLERK, CLERK_REASON_DESIGN,
+                 CLERK_REASON_UNKNOWN)
+CLERK_REASON_WORDS = {CLERK_REASON_SERVER: "서버 막힘", CLERK_REASON_CLERK: "서기 대기",
+                      CLERK_REASON_DESIGN: "설계 단계에서 멈춤",
+                      CLERK_REASON_UNKNOWN: "사유 모름(대기열을 읽지 못함)"}
 #: Seconds after which an open-flag wait with no newer record is raised to the
 #: person (READER RULES addendum 3: a silently parked block is the failure).
 CLERK_STALE_WAIT = 24 * 3600.0
@@ -629,9 +645,54 @@ def _clerk_session(answer: dict) -> dict:
 
 
 def _read_clerk(planner: dict) -> dict:
-    """Both reads of this milestone's clerk: the records and the session."""
+    """The reads of this milestone's clerk: the records, the session and the
+    queue (``pending``, claunch-rlta1)."""
     return {"results": planner_http.clerk_check_results(planner),
-            "session": planner_http.clerk_session(planner)}
+            "session": planner_http.clerk_session(planner),
+            "pending": planner_http.clerk_pending(planner)}
+
+
+def _frame_id(entry) -> str:
+    """A queue entry's frame: a plain string, or a dict's ``frame_id``."""
+    if isinstance(entry, dict):
+        return str(entry.get("frame_id") or entry.get("scope") or "")
+    return str(entry or "")
+
+
+def _clerk_queue(answer) -> dict:
+    """``{state, error, blocked: {frame: error}, queued: [frame]}`` of one
+    ``/api/clerk/pending`` read (``{}`` or a failed read: state not ok)."""
+    answer = answer if isinstance(answer, dict) else {}
+    state = str(answer.get("state") or "unset")
+    out = {"state": state, "error": str(answer.get("error") or ""), "blocked": {},
+           "queued": []}
+    body = answer.get("body") if state == "ok" else None
+    if not isinstance(body, dict):
+        if state == "ok":
+            out["state"] = "refused"
+        return out
+    for entry in body.get("blocked") or []:
+        frame = _frame_id(entry)
+        if frame:
+            out["blocked"][frame] = str(entry.get("error") or "") if isinstance(entry, dict) else ""
+    for key in ("harvest", "recheck"):
+        for entry in body.get(key) or []:
+            frame = _frame_id(entry)
+            if frame and frame not in out["queued"]:
+                out["queued"].append(frame)
+    return out
+
+
+def clerk_reason(frame: str, queue: Optional[dict]) -> Tuple[str, str]:
+    """``(reason, server error)`` of a waiting scope's frame (:data:`CLERK_REASONS`)."""
+    q = queue if isinstance(queue, dict) else {}
+    if str(q.get("state") or "") != "ok":
+        return CLERK_REASON_UNKNOWN, ""
+    if frame in (q.get("blocked") or {}):
+        return CLERK_REASON_SERVER, str(q["blocked"][frame] or "")
+    if frame in (q.get("queued") or []):
+        return CLERK_REASON_CLERK, ""
+    return CLERK_REASON_DESIGN, ""
 
 
 def _clerk_kind(row: dict, plan_revision: int) -> str:
@@ -741,6 +802,7 @@ def clerk_checks(board, name: str, *, read=None, now: Optional[float] = None) ->
     out: dict = {"state": str(results.get("state") or ""),
                  "error": str(results.get("error") or ""), "plan_revision": 0,
                  "clerk": _clerk_session(got.get("session") or {}),
+                 "queue": _clerk_queue(got.get("pending")),
                  "scopes": {}, "counts": {}}
     if out["state"] != "ok":
         return out
@@ -994,7 +1056,8 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
                 item = _clerk_item(CLERK_NO_RECORD, {}, ck.get("plan_revision") or 0,
                                    ck.get("clerk") or {}, now=time.time())
             if item.get("wait"):
-                items[sid] = item
+                reason, err = clerk_reason(frame, ck.get("queue"))
+                items[sid] = {**item, "reason": reason, "server_error": err}
         if items:
             out["clerk_wait"] = [sid for sid in out["ready"] if sid in items]
             out["ready"] = [sid for sid in out["ready"] if sid not in items]
@@ -1033,7 +1096,14 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
                  "unread": str(ck.get("state") or "") in ("unreachable", "auth", "refused"),
                  "kinds": {sid: it["kind"] for sid, it in items.items()},
                  "text": {sid: it["text"] for sid, it in items.items()},
-                 "counts": ck.get("counts") or {}}
+                 "counts": ck.get("counts") or {},
+                 "reasons": {sid: it["reason"] for sid, it in items.items()},
+                 "errors": {sid: it["server_error"] for sid, it in items.items()
+                            if it["server_error"]},
+                 "reason_counts": {r: n for r in CLERK_REASONS
+                                   if (n := sum(1 for it in items.values()
+                                                if it["reason"] == r))},
+                 "queue_state": str((ck.get("queue") or {}).get("state") or "unset")}
     return {"spec": name, "epic": epic["id"], "next": nxt,
             "check": check["id"] if check else None,
             "check_status": check.get("status") if check else None,
@@ -1244,11 +1314,14 @@ def _clerk_row(row: dict, ck: dict, texts: List[str]) -> dict:
             return {}
     if unchecked and not text.startswith("확인 못 한 채 배정됨"):
         text = "확인 못 한 채 배정됨 — " + text
+    reason, err = (clerk_reason(str(row.get("frame") or ""), ck.get("queue"))
+                   if item.get("wait") else ("", ""))
     return {"kind": str(item.get("kind") or ("unchecked" if unchecked else "")),
             "text": text, "wait": bool(item.get("wait")), "unchecked": unchecked,
             "stale_wait": bool(item.get("stale_wait")),
             "clerk_state": str(item.get("clerk_state") or ""),
-            "unlock": str(item.get("unlock") or "")}
+            "unlock": str(item.get("unlock") or ""),
+            "reason": reason, "server_error": err}
 
 
 def ready(board, name: str) -> List[dict]:

@@ -392,6 +392,17 @@ def test_dispatch_spawns_into_the_delegation_and_reaps_idle_workers():
     assert "assignee 가 아직 이 세션이 아니면" in worker and "정리" in worker
 
 
+def test_dispatch_reports_clerk_waits_by_reason_without_blaming_the_clerk():
+    # claunch-rlta1 D2: the summary counts each reason; only clerk_pending is
+    # the clerk's next record to clear.
+    dispatch = " ".join(chart("milestone-scheduler-v2").nodes["dispatch"].props["prompt"].split())
+    assert "clerk.reason_counts" in dispatch
+    for word in ("server_blocked", "clerk_pending", "design_stopped", "unknown"):
+        assert word in dispatch
+    assert "서기 세션의 문제로 단정하지 않는다" in dispatch
+    assert "clerk.errors" in dispatch
+
+
 def test_wait_never_rescans_another_hosts_gds6_by_root():
     """#2239 review: --root to a gds6 on another host is the same 400 again."""
     nodes = chart("milestone-scheduler-v2").nodes

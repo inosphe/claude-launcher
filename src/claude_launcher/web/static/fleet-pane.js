@@ -120,7 +120,7 @@ globalThis.FleetPane = (() => {
       draw();
     }
 
-    async function press(a) {
+    async function press(a, extra = {}) {
       const cur = P;
       if (!cur || !cur.member) return;
       const notice = await globalThis.FleetPage.pressAction(cur.member.launch, a, (id) => {
@@ -128,7 +128,7 @@ globalThis.FleetPane = (() => {
         cur.busy = id;
         if (id) cur.notice = "";
         draw();
-      });
+      }, extra);
       if (notice === null || P !== cur) return;
       cur.notice = notice;
       await loadStatus({ quiet: true });

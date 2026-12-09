@@ -146,6 +146,20 @@ def add_created(rid: str, session: str) -> Optional[dict]:
     return _update(rid, change)
 
 
+def set_max(rid: str, value: int, *, by: str) -> Optional[dict]:
+    """Raise (or lower) row ``rid``'s cap to ``value``: a person's press on the
+    Fleet screen when the concurrency they set is over the cap (the user's
+    decision D1, th-cfea91 m-5cbb8540). The caller checks ``value`` against
+    the preset param's ``max``; each change is kept in ``max_changes``."""
+    def change(row: dict) -> None:
+        was = int(row.get("max") or 0)
+        if was != int(value):
+            row["max"] = int(value)
+            row.setdefault("max_changes", []).append(
+                {"from": was, "to": int(value), "by": by, "at": _now()})
+    return _update(rid, change)
+
+
 def revoke(rid: str, why: str) -> Optional[dict]:
     def change(row: dict) -> None:
         if not row.get("revoked"):

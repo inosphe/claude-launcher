@@ -130,7 +130,17 @@ PLANNER_SHOWN = (
 #: answer: a relay's login page (HTTP 200 HTML) or gds6 refusing the token
 #: (401) fails, and the detail says which, so a missing token stops the launch
 #: instead of the scheduler's first scan (``fleet_preflight.planner_probe``).
-CHECKS = ("epic", "which", "http", "path", "candidate-test", "planner")
+#: ``scopes`` (claunch-rlta1): the milestone's ready scopes and its clerk
+#: waits by reason, read now -- a launch onto zero ready scopes starts a
+#: scheduler with nothing to hand out. ``excluded-globs`` (claunch-rlta1,
+#: s1433 msg-994369e0fa4b, the user's case th-6d7a4d m-5603cf8a): the epic's
+#: planner records ``excluded_globs`` (``none`` counts) -- without it the first
+#: scope that must touch a file outside its allowed set stops at ``milestone
+#: outside`` as unknown. Both read the board and the planner themselves.
+CHECKS = ("epic", "which", "http", "path", "candidate-test", "planner", "scopes",
+          "excluded-globs")
+#: The checks that read the epic (and its planner) themselves: no value.
+_SELF_CHECKS = ("candidate-test", "planner", "scopes", "excluded-globs")
 #: What a failed check does to the launch (claunch-2qae0). ``error`` (the
 #: default): the launch cannot start. ``warning``: the row is shown failed and
 #: the launch starts anyway -- for a value the run can do without at start
@@ -146,10 +156,15 @@ _CHECK_KEYS = {"id", "label", "check", "input", "value", "cwd", "help", "severit
 #: design runs, read with GETs only). An action ``run`` is ``report <task>``
 #: (a person reports that open task of the root session's run ``ok``) or
 #: ``select <option>`` (a person picks that option of an open choice there).
+#: claunch-rlta1 adds the Fleet management screen: a status ``workers`` (the
+#: root's delegated workers, idle/active/parked, and the delegation's room),
+#: an action ``input <run input>`` (a person writes that start input of the
+#: root run, one whose ``set_by`` names ``user``) and ``reap <lazy group>``
+#: (a person ends one worker of that group that holds no open scope).
 _COMMAND_KEYS = {"id", "label", "run", "help"}
-STATUS_KINDS = ("milestone", "planner")
-ACTION_VERBS = ("report", "select")
-_ACTION_RUN = re.compile(r"^(report|select) ([a-z0-9][a-z0-9_.-]{0,47})$")
+STATUS_KINDS = ("milestone", "planner", "workers")
+ACTION_VERBS = ("report", "select", "input", "reap")
+_ACTION_RUN = re.compile(r"^(report|select|input|reap) ([a-z0-9][a-z0-9_.-]{0,47})$")
 #: ``{inputs.<name>}`` and ``{planner.<key>}`` in a check's value or cwd.
 PLACEHOLDER = re.compile(r"\{(inputs|planner)\.([a-z][a-z0-9_]*)\}")
 
@@ -251,6 +266,14 @@ preflight:
     label: 병합 후보 시험 명령이 있다 (저장소 .claunch/pool.yaml 의 test, 또는 에픽의 candidate_test)
     check: candidate-test
     severity: warning
+  - id: scopes
+    label: 지금 배정할 수 있는 범위가 있다 (ready 수 · 서기 확인 대기 사유별)
+    check: scopes
+    severity: warning
+  - id: excluded-globs
+    label: 에픽 planner 에 excluded_globs(허용 파일 밖 판정 기준)가 기록돼 있다
+    check: excluded-globs
+    severity: warning
 status:
   - id: scopes
     label: 범위 현황
@@ -260,6 +283,10 @@ status:
     label: 계획 도구(gds6) 설계 진행
     run: planner
     help: 설계 run 의 단계·질문 수. 결정 대기면 설계 진행 화면 링크
+  - id: workers
+    label: 워커
+    run: workers
+    help: 스케줄러가 위임으로 만든 워커 — idle(배정 가능)·active(진행 중)·parked(결정 대기·hold 범위를 쥠)와 위임 여유
 actions:
   - id: wake
     label: 스케줄러 깨우기
@@ -269,6 +296,18 @@ actions:
     label: 스케줄러 정지
     run: select stop
     help: 배정과 병합을 멈추고 정지를 기록한다. 진행 중 범위와 배정은 그대로 남는다
+  - id: concurrency
+    label: 동시 진행 범위 수
+    run: input concurrency
+    help: 결정 대기·hold 범위는 이 수에 들지 않는다. 워커 상한을 넘기면 상한도 함께 올릴지 묻는다
+  - id: fail-limit
+    label: 범위당 실패 한도
+    run: input fail_limit
+    help: 워커 실패와 병합 후보 실패를 합친 수가 이 값에 닿으면 범위를 미룬다
+  - id: reap
+    label: 워커 정리
+    run: reap w
+    help: 열린 범위를 쥐지 않은 워커만 끝낸다. 결정 대기·hold 범위를 쥔 워커는 그 범위가 풀릴 때까지 남는다
 root:
   id: sched
   kind: coordinator
@@ -648,8 +687,8 @@ def _declaration_errors(doc: dict) -> List[str]:
         elif kind == "epic":
             if c.get("input") not in names:
                 errs.append(f"{where}.input: the declared input that holds the spec name")
-        elif kind in ("candidate-test", "planner"):
-            pass  # reads the planner block itself: no value
+        elif kind in _SELF_CHECKS:
+            pass  # reads the epic / planner block itself: no value
         elif not isinstance(c.get("value"), str) or not c["value"].strip():
             errs.append(f"{where}.value: required for a {kind} check")
         placeholders(f"{where}.value", c.get("value"))
@@ -660,6 +699,8 @@ def _declaration_errors(doc: dict) -> List[str]:
         if c.get("severity") is not None and c["severity"] not in SEVERITIES:
             errs.append(f"{where}.severity: one of {', '.join(SEVERITIES)}")
 
+    lazy_groups = {str(n.get("id")) for n in ((doc.get("root") or {}).get("children") or [])
+                   if is_lazy(n)}
     for block in ("status", "actions"):
         rows = doc.get(block)
         if rows is None:
@@ -686,7 +727,14 @@ def _declaration_errors(doc: dict) -> List[str]:
             if block == "status" and run not in STATUS_KINDS:
                 errs.append(f"{where}.run: one of {', '.join(STATUS_KINDS)}")
             elif block == "actions" and not (isinstance(run, str) and _ACTION_RUN.match(run)):
-                errs.append(f"{where}.run: 'report <task>' or 'select <option>'")
+                errs.append(f"{where}.run: 'report <task>', 'select <option>', "
+                            "'input <run input>' or 'reap <lazy group>'")
+            elif block == "actions" and action_verb(run)[0] == "reap" \
+                    and action_verb(run)[1] not in lazy_groups:
+                errs.append(f"{where}.run: reap names a spawn: lazy group of root "
+                            f"({', '.join(sorted(lazy_groups)) or 'none declared'})")
+            elif block == "status" and run == "workers" and not lazy_groups:
+                errs.append(f"{where}.run: workers needs a spawn: lazy group under root")
             elif block == "status" and not has_planner:
                 errs.append(f"{where}.run: {run} needs a milestone-epics input "
                             "to read the milestone from")

@@ -452,6 +452,57 @@ def planner_probe(planner: dict, *, opener: Optional[planner_http.Opener] = None
     return False, f"HTTP {status}{msg} ({url}, {sent}){note}"
 
 
+def scopes_check(board, spec: str, *, state_of=None) -> Tuple[bool, str]:
+    """``(ok, detail)`` of the ``scopes`` check (claunch-rlta1): the milestone's
+    ready scopes now and its clerk waits by reason. ``ok`` is false when no
+    scope is ready -- a warning: the scheduler starts and waits. ``state_of``
+    replaces :func:`claude_launcher.milestone.state` (tests)."""
+    if not spec:
+        return False, "epic is empty"
+    try:
+        st = (state_of or milestone.state)(board, spec)
+    except milestone.MilestoneError as exc:
+        return False, str(exc)
+    except Exception as exc:  # noqa: BLE001 -- a warning row says what it could not read
+        return False, f"범위를 읽지 못했다: {exc}"
+    ready = len(st.get("ready") or [])
+    waits = st.get("clerk_wait") or []
+    detail = f"ready {ready} · 서기 확인 대기 {len(waits)}"
+    counts = (st.get("clerk") or {}).get("reason_counts") or {}
+    why = ", ".join(f"{milestone.CLERK_REASON_WORDS.get(k, k)} {counts[k]}"
+                    for k in milestone.CLERK_REASONS if counts.get(k))
+    if why:
+        detail += f"({why})"
+    others = [f"{word} {len(st.get(key) or [])}" for key, word in (
+        ("active", "진행 중"), ("decision", "결정 대기"), ("held", "hold"),
+        ("deferred", "미룸"), ("blocked", "선행 대기")) if st.get(key)]
+    if others:
+        detail += " · " + " · ".join(others)
+    if not ready:
+        detail += " — 지금 배정할 범위가 없다: 스케줄러는 시작해서 기다린다"
+    return bool(ready), detail
+
+
+def excluded_globs_check(planner: Optional[dict], planner_error: str, *,
+                         spec: str) -> Tuple[bool, str]:
+    """``(ok, detail)`` of the ``excluded-globs`` check (claunch-rlta1, s1433
+    msg-994369e0fa4b): the epic's planner records ``excluded_globs``
+    (``none`` -- an empty set -- counts). Without it, the first scope that must
+    touch a file outside its allowed set stops at ``milestone outside`` as
+    unknown; the detail carries the command that records it."""
+    if planner is None:
+        why = "no planner block on the epic"
+        return False, f"{why} ({planner_error})" if planner_error else why
+    if "excluded_globs" in planner:
+        value = planner.get("excluded_globs")
+        shown = ", ".join(value) if isinstance(value, list) else str(value or "")
+        return True, f"excluded_globs: {shown or 'none'}"
+    return False, ("에픽 planner 에 excluded_globs 가 없다 — 허용 파일 밖 수정이 처음 필요한 "
+                   "범위에서 milestone outside 가 unknown 으로 멈춘다. 기록: "
+                   f"claunch milestone planner --spec {spec or '<spec>'} "
+                   "--set excluded_globs=<globs|none> --by <사람>")
+
+
 def blocking(rows: List[dict]) -> List[dict]:
     """The rows that keep a launch from starting: failed and not a
     ``warning`` (claunch-2qae0)."""
@@ -460,7 +511,7 @@ def blocking(rows: List[dict]) -> List[dict]:
 
 def preflight(doc: dict, launch: dict, board, *, http: Optional[HttpProbe] = None,
               planner_check: Optional[PlannerProbe] = None,
-              base_dir: str = "") -> List[dict]:
+              base_dir: str = "", state_of=None) -> List[dict]:
     """Each declared check, measured: ``{id, label, check, severity, ok,
     detail}``. A value whose placeholder has nothing to fill (no epic, so no
     planner) fails with what was missing -- a check never passes on an empty
@@ -491,6 +542,16 @@ def preflight(doc: dict, launch: dict, board, *, http: Optional[HttpProbe] = Non
         if kind == "candidate-test":
             row["ok"], row["detail"] = _candidate_test(planner, planner_error, spec=inputs.get("epic", ""),
                                                        base_dir=base_dir)
+            out.append(row)
+            continue
+        if kind == "scopes":
+            row["ok"], row["detail"] = scopes_check(board, inputs.get("epic", "").strip(),
+                                                    state_of=state_of)
+            out.append(row)
+            continue
+        if kind == "excluded-globs":
+            row["ok"], row["detail"] = excluded_globs_check(
+                planner, planner_error, spec=inputs.get("epic", "").strip())
             out.append(row)
             continue
         if kind == "planner":

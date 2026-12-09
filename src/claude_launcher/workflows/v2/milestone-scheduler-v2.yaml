@@ -520,7 +520,13 @@ nodes:
          가면(위임 밖) 기다리지 않고 summary 에 적는다. clerk_wait 만 남은 경우도 같다 — 범위가
          다시 ready 가 되면 2 에서 새로 만든다. hosts 의 sub-lead 와 그 워커는 이 정리의 대상이
          아니다.
-      4. 마지막으로 state 를 한 번 더 읽어 next 를 보고한다. wait 는 「끝」이 아니다:
+      4. clerk_wait 가 남아 있으면 summary 에 state 의 clerk.reason_counts 를 사유별 수로 적는다
+         (server_blocked 서버 막힘 · clerk_pending 서기 대기 · design_stopped 설계 단계에서 멈춤 ·
+         unknown 사유 모름 — claunch-rlta1). 서기 세션의 문제로 단정하지 않는다: 서기의 다음
+         기록이 푸는 것은 clerk_pending 뿐이고, server_blocked 는 서버가 그 범위를 검사하지
+         못하는 것(clerk.errors 의 서버 오류를 함께 적는다), design_stopped 는 그 범위의 설계가
+         움직여야 서기가 기록할 것이 생기는 것, unknown 은 대기열을 읽지 못한 것이다.
+         마지막으로 state 를 한 번 더 읽어 next 를 보고한다. wait 는 「끝」이 아니다:
          미룸·결정 대기·막힌·진행 중 범위가 남아 있다. 같은 출력의 digest 와 parked 도
          그대로 보고한다 — 엔진이 다음 대기 길이를 그 둘로 정한다(claunch-2ybw3.3):
          digest 가 직전 바퀴와 같고 그 사이에 사건이 없었으면 재조회 간격이 600 → 1200 →
