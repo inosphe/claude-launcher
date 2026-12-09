@@ -6806,3 +6806,43 @@ def test_a_local_run_keeps_its_receipt_shape(repo, tmp_path, monkeypatch):
     assert "remote" not in receipt and receipt["known_failures"] is None
     assert receipt["variant"] == ""
     assert changed_tests.remote_note(receipt) is None
+
+
+# --- the environment probe's own read (claunch-sw8kg) -------------------------
+#
+# `environment_identity` runs `uv run --no-sync python -I -c` and parses its
+# last line. With `text=True` and no `encoding` the child's output is decoded
+# with the process locale -- cp949 here -- and a UTF-8 child kills the reader
+# thread, leaving `stdout` None. Today that surfaces as
+# `done.stdout.strip()` -> AttributeError, outside the `except (OSError,
+# SubprocessError)` above it, and the whole selection dies there.
+#
+# The asymmetry that makes this a verdict site rather than a log reader: None
+# costs one more run (the caller reuses nothing and re-measures), while a
+# *corrupted* identity is read back as this environment's and another
+# environment's green becomes this one's. So the answer is utf-8 strict and a
+# None folded to "no identity" -- never `errors="replace"`, which turns the
+# bytes into U+FFFD and parses anyway.
+
+def test_an_identity_the_locale_cannot_decode_is_no_identity(repo, monkeypatch):
+    """A dead reader leaves None. That is "could not read", not a crash."""
+    def fake(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, stdout=None, stderr="")
+
+    monkeypatch.setattr(changed_tests.subprocess, "run", fake)
+    assert _REAL_ENVIRONMENT_IDENTITY(repo) is None
+
+
+def test_the_identity_read_asks_for_utf8(repo, monkeypatch):
+    """Strict utf-8 -- and not `errors=` at all: replace would corrupt a value
+    that the reuse key then believes."""
+    seen = {}
+
+    def fake(argv, **kwargs):
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, stdout='{"python": "3.14.0"}\n', stderr="")
+
+    monkeypatch.setattr(changed_tests.subprocess, "run", fake)
+    assert _REAL_ENVIRONMENT_IDENTITY(repo) == {"python": "3.14.0"}
+    assert seen.get("encoding") == "utf-8"
+    assert "errors" not in seen, "errors=는 값을 U+FFFD로 오염시킨다"

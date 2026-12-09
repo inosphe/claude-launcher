@@ -318,15 +318,32 @@ def base_record(cwd: str) -> Tuple[Optional[Dict[str, Any]], str]:
 
 def _git(cwd: str, *args: str) -> Tuple[int, str]:
     """``(returncode, message)`` of one read-only git call; ``127`` when git
-    or the checkout is not there at all."""
+    or the checkout is not there at all, or its output could not be decoded.
+
+    ``encoding="utf-8"`` with no ``errors=`` (claunch-sw8kg). ``text=True``
+    alone decodes with the process locale -- cp949 here -- and a UTF-8 child
+    killed the reader thread, leaving ``stdout`` None; ``out.stdout.strip()``
+    then raised AttributeError *outside* the catch below, so a caller that
+    trusts this contract ("returns a code, never raises") got an exception
+    instead. ``127`` is the same answer already given to a missing git, and it
+    keeps ``base_record`` from reading a failed call as a successful one.
+
+    No ``errors="replace"``: the messages this returns are compared against
+    branch and commit names further down, so U+FFFD would not crash -- it would
+    make an unreadable answer *parse*, which is worse than ``127``.
+    """
     import subprocess
 
     try:
         out = subprocess.run(["git", "-C", cwd, *args], capture_output=True,
-                             text=True, timeout=10)
+                             text=True, encoding="utf-8", timeout=10)
     except (OSError, subprocess.SubprocessError) as exc:
         return 127, str(exc)
-    message = (out.stdout.strip() or out.stderr.strip())
+    if out.stdout is None:
+        why = (out.stderr or "").strip().splitlines()[-1:] or [""]
+        return 127, (f"git output could not be decoded as utf-8 "
+                     f"(exit {out.returncode}): {why[0]}")
+    message = (out.stdout.strip() or (out.stderr or "").strip())
     return out.returncode, message
 
 
