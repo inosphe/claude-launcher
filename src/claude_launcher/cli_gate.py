@@ -47,6 +47,7 @@ from typing import List, Optional
 #: * landing-target   installed: daemon session slots and the tree record.
 #: * plan-waiting     installed: the daemon's plan state for a session.
 #: * review-marker    installed: board comments of an issue.
+#: * regression-targets installed: the delayed-sweep queue's failed jobs.
 #: * session-idle     installed: a session's process state.
 #: * targeted-done    installed: a done-file and the pid beside it.
 #: * abandoned-pr     installed: git refs against the closed PRs of the remote.
@@ -75,6 +76,11 @@ GATES = {
     # ok and merge itself (claunch-mhydc). 0 the last marker is a pass,
     # 1 it is not, 2 could not tell.
     "review-marker": "review_marker",
+    # Which failed delayed-sweep jobs are young enough for improv-leader-v2's
+    # handle-regression? Read by its standby choice and by the step's target
+    # list, so a job that failed more than 7 days ago (by its created time)
+    # stops being a target (claunch-cqaij). 0 some, 1 none, 2 cannot tell.
+    "regression-targets": "regression_targets",
     # Has the run's session been idle for --for seconds (or exited)? Polled
     # by gds-job-v2's one wait, the only thing that ends that task-less run
     # besides its deadline (claunch-fvbz0). 0 idle long enough, 1 not yet,
