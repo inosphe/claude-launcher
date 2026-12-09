@@ -2402,6 +2402,7 @@ def build_app(
     # Beads page's own form. Registered before the "{id}" routes for the
     # same reason the literal GETs below are.
     r.add_post("/api/beads", h_beads_create)
+    r.add_post("/api/beads/remote/run", h_beads_remote_run)
     # The boards a create may be filed on, and the workspaces it may record.
     r.add_get("/api/beads/boards", h_beads_boards)
     # Which database each board is, and the one place that is decided: the
@@ -26833,6 +26834,50 @@ async def h_beads_dump_apply(request: web.Request) -> web.Response:
         return json_error(409, str(exc))
     _beads_views_changed(request.app)
     return json_response({"board": name, "host": row["host"], **doc})
+
+
+async def h_beads_remote_run(request: web.Request) -> web.Response:
+    """Run one ``claunch beads`` call on a board ``beads.remote`` hosts on
+    another machine (claunch-o6vb1): the command line's door to the relay
+    the daemon already reads that board through.
+
+    Body: ``root`` (the board's directory, as the command line resolved it),
+    ``args`` (the bd argv after ``claunch beads``) and ``actor`` (the
+    caller's session, or its ``--actor``). Only a REMOTE board is answered
+    here -- a local one is the command line's own to run, and this route
+    must not become a way to run bd on this machine's boards. The call goes
+    through :meth:`Board.br`, so the board call policy
+    (``cli_beads.BOARD_CALL_ALLOWED``) and the remote backend's own refusals
+    apply as they do to the daemon's own calls. Token-authenticated like
+    every ``/api`` route.
+
+    200 ``{"ok": true, "data": <bd's JSON answer>}``; 400 for a malformed
+    request or a local board; 403 for a call the policy refuses; 502 when
+    the relay or the host refused or could not be reached."""
+    board = request.app["beads"]
+    body = await _json_body(request)
+    root_text = str(body.get("root") or "").strip()
+    args = body.get("args")
+    actor = str(body.get("actor") or "").strip() or None
+    if not root_text or not isinstance(args, list) or not args \
+            or not all(isinstance(a, str) for a in args):
+        return json_error(400, "remote run needs root and a non-empty args list")
+    root = Path(root_text)
+    ref = await asyncio.to_thread(board.ref_for, root)
+    machine = await asyncio.to_thread(board._remote_for, ref.name) if ref is not None else None
+    if not machine:
+        return json_error(400, f"the board at {root} is not remote (no beads.remote entry); "
+                               "run it on this machine")
+    # The command line's own door, on the remote transport: the same
+    # judgement a shell call gets, made before anything leaves this machine.
+    refused = cli_beads.call_policy_reason(list(args), transport="remote", door="shell")
+    if refused is not None:
+        return json_error(403, str(cli_beads.call_policy_refusal(refused)))
+    try:
+        data = await board.br(root, list(args), actor=actor)
+    except BeadsError as exc:
+        return json_error(502, str(exc))
+    return json_response({"ok": True, "board": ref.name, "machine": machine, "data": data})
 
 
 async def h_beads_create(request: web.Request) -> web.Response:

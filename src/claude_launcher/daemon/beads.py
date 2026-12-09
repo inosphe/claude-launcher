@@ -4759,26 +4759,23 @@ class Board:
     def warn_remote_shadow(self, root: Path) -> bool:
         """Warn, once per board, when ``root`` holds a board of its own
         (``.beads``) while ``beads.remote`` sends that board's reads and
-        writes to another machine: the daemon and a shell's ``claunch beads``
-        then read two different databases (claunch-h4w6m). Answers whether
-        this is such a board. Never changes the setting -- that is the
-        operator's call. Called off the loop: it stats files."""
+        writes to another machine (:func:`beads_db.remote_shadow`, the check
+        the command line makes too). Answers whether this is such a board.
+        Never changes the setting -- that is the operator's call. Called off
+        the loop: it stats files."""
         try:
             ref = self.ref_for(root)
-            machine = self._remote_for(ref.name) if ref is not None else None
-            if not machine or not (Path(root) / cli_beads.BEADS_DIR).is_dir():
-                return False
+            setting = self._remote_for(ref.name) if ref is not None else None
+            machine = (beads_db.remote_shadow(ref.name, root, machine=setting)
+                       if setting else None)
         except Exception:  # noqa: BLE001 -- a warning must not fail a read
             log.debug("beads: remote-shadow check failed for %s", root, exc_info=True)
             return False
+        if not machine:
+            return False
         if ref.name not in self._shadow_warned:
             self._shadow_warned.add(ref.name)
-            log.warning(
-                "beads: board %r has a local board at %s, but beads.remote sends its "
-                "reads and writes to %s -- the daemon uses that machine's copy and "
-                "a shell's `claunch beads` here uses the local one; they are separate "
-                "databases (claunch-h4w6m). Remove the beads.remote entry or the local "
-                "board to make them one.", ref.name, root, machine)
+            log.warning("beads: %s", beads_db.remote_shadow_text(ref.name, root, machine))
         return True
 
     async def _fork_listing(self, root: Path, key: str) -> List[dict]:
