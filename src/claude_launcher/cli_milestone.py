@@ -792,7 +792,8 @@ def register(sub) -> None:
              "the scope workflow's planner calls over HTTP (planner contract v2): "
              "scan, design, wait, status, packet, retry; exit 0 ok, 1 refused, 2 unreachable, "
              "3 decision wait, 4 outside the milestone, 5 wait timed out, 6 open old run, "
-             "7 retry needed (the last run turn failed), 64 usage. Nothing here answers a decision")
+             "7 retry needed (design, status, or wait: the run's last turn failed; the first line "
+             "is the retry command), 64 usage. Nothing here answers a decision")
     s.add_argument("op", choices=("scan", "design", "wait", "status", "packet", "retry"))
     s.add_argument("--frame", default="", help="design: the scope's frame id")
     s.add_argument("--branch", default="", help="scan, design: the work branch")

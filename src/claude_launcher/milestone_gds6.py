@@ -119,9 +119,44 @@ def _run_line(run: dict) -> str:
             + (f" · 브랜치 {run['branch']}" if run.get("branch") else ""))
 
 
+def _failed_turn(run: dict, code: int) -> bool:
+    """A run whose last turn failed: the judgment says refused and the phase
+    is ``failed``. ``done`` wins in :func:`planner_http.judge`, so a done run
+    is never this."""
+    return code == EXIT["refused"] and run.get("phase") == "failed"
+
+
+def _retry_line(run: dict) -> str:
+    return f"claunch milestone gds6 retry --run {run.get('run_id')}"
+
+
+def _decision_lines(run: dict) -> list:
+    """The decision bodies of a reviewing run: key, question, each option's
+    id, label and consequence, the recommended option with its rationale, and
+    the uncovered items. A missing field prints as missing, never invented."""
+    lines = []
+    for d in run.get("decisions") or []:
+        if not isinstance(d, dict):
+            continue
+        lines.append(f"결정 {d.get('key')} — {d.get('question')}")
+        for o in d.get("options") or []:
+            if isinstance(o, dict):
+                lines.append(f"  선택지 {o.get('id')} · {o.get('label')} — {o.get('consequence')}")
+        rec = d.get("recommended")
+        if rec:
+            why = f" — {d['rationale']}" if d.get("rationale") else ""
+            lines.append(f"  권장 {rec}{why}")
+    unc = run.get("uncovered")
+    if unc:
+        lines.append("미정 — " + ", ".join(str(x) for x in unc))
+    return lines
+
+
 def _verdict_lines(conn: dict, run: dict, code: int) -> list:
     screen = planner_http.delivery_screen(conn["server"], conn["workspace"],
                                           str(run.get("frame_id") or ""))
+    if code == EXIT["retry_needed"]:
+        return [f"재시도 필요 — 설계 진행 화면: {screen}"]
     if code == EXIT["ok"]:
         return [f"끝 — 패킷: claunch milestone gds6 packet --run {run.get('run_id')}"]
     if code == EXIT["refused"]:
@@ -247,8 +282,14 @@ def status(conn: dict, run_id: str, out: Out, *, opener=planner_http._open,
     v = _call(conn, "GET", _run_path(run_id), opener=opener, timeout=timeout)
     run = v.get("run") if isinstance(v.get("run"), dict) else {}
     code, final = planner_http.judge(run)
+    if _failed_turn(run, code):
+        code = EXIT["retry_needed"]
+        out(_retry_line(run))
     out(_run_line(run))
     out(planner_http.base_line(v.get("base")))
+    if run.get("phase") == "reviewing":
+        for line in _decision_lines(run):
+            out(line)
     if final:
         for line in _verdict_lines(conn, run, code):
             out(line)
@@ -270,6 +311,9 @@ def wait(conn: dict, run_id: str, out: Out, *, wait_timeout: float = WAIT_TIMEOU
             out(line)
             last = line
         if final:
+            if _failed_turn(run, code):
+                code = EXIT["retry_needed"]
+                out(_retry_line(run))
             for extra in _verdict_lines(conn, run, code):
                 out(extra)
             return code

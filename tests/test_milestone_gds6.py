@@ -582,3 +582,58 @@ def test_the_scheduler_request_path_follows_a_redirect_without_the_wrapper_flag(
     out = planner_scheduler.call("http://gds6.invalid", "ws", "GET", "/api/scheduler/actions",
                                  opener=lambda r, t: _Res("http://gds6.invalid/moved", body=b'{"actions": []}'))
     assert out == {"actions": []}
+
+
+# --------------------------------------------- status/wait: failed turn and decisions
+
+
+def test_status_of_a_failed_run_is_exit_7_with_the_retry_line_first(fake):
+    fake.on("GET", "/api/delivery/run.a",
+            (200, {"ok": True, "run": _run(phase="failed", job={"error": "LLM quota"}), "base": BASE}))
+    code, out, _ = _go("status", _planner(fake.url), run="run.a")
+    assert code == 7
+    assert out[0] == "claunch milestone gds6 retry --run run.a"
+    assert out[1].startswith("실행 run.a")
+
+
+def test_wait_of_a_failed_run_is_exit_7_with_the_retry_line_before_the_verdict(fake):
+    fake.on("GET", "/api/delivery/run.a",
+            (200, {"ok": True, "run": _run(phase="failed"), "base": BASE}))
+    code, out, _ = _go("wait", _planner(fake.url), run="run.a", poll=0.01)
+    assert code == 7
+    assert out[-2] == "claunch milestone gds6 retry --run run.a"
+    assert out[-1].startswith("재시도 필요 — 설계 진행 화면: ")
+
+
+def test_a_done_run_with_a_failed_phase_stays_exit_0_in_status(fake):
+    fake.on("GET", "/api/delivery/run.a",
+            (200, {"ok": True, "run": _run(status="done", phase="failed"), "base": BASE}))
+    code, out, _ = _go("status", _planner(fake.url), run="run.a")
+    assert code == 0 and not any("retry" in line for line in out)
+
+
+def test_status_of_a_reviewing_run_prints_each_decision_body(fake):
+    decisions = [{"key": "D1", "question": "어느 열을 읽나?",
+                  "options": [{"id": "a", "label": "F열", "consequence": "값이 F열만 든다"},
+                              {"id": "b", "label": "G열", "consequence": "단위가 다르다"}],
+                  "recommended": "a", "rationale": "기존 표가 F열이다"}]
+    fake.on("GET", "/api/delivery/run.a",
+            (200, {"ok": True,
+                   "run": _run(phase="reviewing", questions=1, decisions=decisions,
+                               uncovered=["E열"]),
+                   "base": BASE}))
+    code, out, _ = _go("status", _planner(fake.url), run="run.a")
+    assert code == 3
+    assert "결정 D1 — 어느 열을 읽나?" in out
+    assert "  선택지 a · F열 — 값이 F열만 든다" in out
+    assert "  선택지 b · G열 — 단위가 다르다" in out
+    assert "  권장 a — 기존 표가 F열이다" in out
+    assert "미정 — E열" in out
+
+
+def test_status_of_a_reviewing_run_with_no_decision_body_prints_no_decision_lines(fake):
+    fake.on("GET", "/api/delivery/run.a",
+            (200, {"ok": True, "run": _run(phase="reviewing", questions=1), "base": BASE}))
+    code, out, _ = _go("status", _planner(fake.url), run="run.a")
+    assert code == 3
+    assert not any(line.startswith("결정 ") and not line.startswith("결정 대기") for line in out)
