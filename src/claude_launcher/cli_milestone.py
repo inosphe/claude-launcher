@@ -60,7 +60,10 @@ def _cmd_state(args) -> int:
           f"{st['next']}: ready {st['ready']} active {st['active']} "
           f"decision {st['decision']} held {st['held']} deferred {st['deferred']} "
           f"clerk {st.get('clerk_wait') or []} "
-          f"blocked {st['blocked']} closed {len(st['closed'])}/{st['scopes']}")
+          f"blocked {st['blocked']} closed {len(st['closed'])}/{st['scopes']}"
+          + "".join(f"\n  {s}: {b.get('text')}" for s, b in (st.get("blocked_kinds") or {}).items())
+          + (f"\n  prereq {st['prereq']['state']}: {st['prereq']['error']}"
+             if (st.get("prereq") or {}).get("state") not in ("ok", "unset", None) else ""))
     return 0
 
 

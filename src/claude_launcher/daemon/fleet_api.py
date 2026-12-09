@@ -609,7 +609,7 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
             if epic.get("status") == "closed":
                 return {"status": "skipped", "epic": epic["id"],
                         "why": f"에픽 {epic['id']} 이 닫혀 있다"}
-            st = milestone.state(b, name)
+            st = milestone.state(b, name, prereq=milestone.PREREQ_NOT_READ)
             open_scopes = st["scopes"] - len(st["closed"])
             if open_scopes <= 0:
                 return {"status": "skipped", "epic": epic["id"],
@@ -682,7 +682,7 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
         b, _where, err = board_of(row.get("workspace") or "")
         if b is None:
             return False, err
-        st = milestone.state(b, row["name"])
+        st = milestone.state(b, row["name"], prereq=milestone.PREREQ_NOT_READ)
         if st.get("next") == "done":
             check = milestone.closed_unapproved(b, row["name"])
             if check:   # closing the check approves nothing (claunch-f92qg)

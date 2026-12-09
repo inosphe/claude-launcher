@@ -203,3 +203,28 @@ def test_no_server_is_unset_and_sends_nothing():
     seen = _Seen({})
     got = planner_http.milestone_preds({"kind": "gds6"}, opener=seen, ttl=0)
     assert got["state"] == "unset" and seen.reqs == []
+
+
+def test_the_fleet_panel_and_queue_readers_do_not_read_prerequisites(monkeypatch):
+    # The read is one 30 s GET of the whole workspace; readers that do not
+    # decide an assignment pass PREREQ_NOT_READ and send nothing.
+    b = milestone_board()
+    calls = _serve(monkeypatch, _answer([_scope("s1", broken=True, preds=[])]))
+    st = milestone.state(b, NAME, concurrency=3, prereq=milestone.PREREQ_NOT_READ)
+    assert calls == [] and "s1" in st["ready"]
+    import inspect
+    from claude_launcher.daemon import fleet_api, fleet_status
+    assert "prereq=milestone.PREREQ_NOT_READ" in inspect.getsource(fleet_status)
+    assert inspect.getsource(fleet_api).count("prereq=milestone.PREREQ_NOT_READ") == 2
+
+
+def test_the_cli_line_names_the_held_scope_and_its_prerequisite(monkeypatch, capsys):
+    from claude_launcher import cli_milestone
+    b = milestone_board()
+    _serve(monkeypatch, _answer([_scope("s1", broken=True, preds=[
+        {"frame": "fx", "milestone": "M2", "kind": "computed"}])]))
+    monkeypatch.setattr(cli_milestone, "_board", lambda args: b)
+    import argparse
+    rc = cli_milestone._cmd_state(argparse.Namespace(spec=NAME, concurrency=3, json=False))
+    out = capsys.readouterr().out
+    assert rc == 0 and "s1: 선행이 뒤 마일스톤에 있다: fx@M2 (computed)" in out

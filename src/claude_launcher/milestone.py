@@ -772,6 +772,13 @@ PREREQ_LATER = "prereq_later_milestone"
 PREREQ_OUT = "OUT"
 
 
+#: ``state(prereq=...)`` for a reader that does not decide an assignment (the
+#: Fleet panel, the queue's open/done checks): the prerequisite read is one
+#: GET of the whole workspace with a 30 s timeout, and those readers redraw
+#: or tick on their own clock, so they leave it to the scheduler's pass.
+PREREQ_NOT_READ = {"state": "unset", "error": "이 판독은 선행을 읽지 않는다(배정 판정이 아니다)"}
+
+
 def _read_preds(planner: dict) -> dict:
     """gds6's ``GET /api/milestones?preds=1`` (one answer, every milestone)."""
     return planner_http.milestone_preds(planner)
