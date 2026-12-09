@@ -29,6 +29,7 @@ import pytest
 from claude_launcher import cli_beads, fleet, spawn, workspaces
 from claude_launcher import worktree as worktree_mod
 from claude_launcher import workspec_import as wi
+from claude_launcher.daemon import spawn_delegation as sd
 from test_workspec_import import FakeBackend
 
 MILESTONE = fleet.load(fleet.BUILTIN[fleet.MILESTONE_NAME])
@@ -65,12 +66,25 @@ def _settle(body: dict, parent: str, name: str) -> str:
 
 
 def _sessions(ws_name: str) -> dict:
-    """handle -> (parent, body) for a Fleet milestone launch on ``ws_name``."""
-    spec = fleet.expand(MILESTONE, _launch(ws_name))["spec"]
+    """handle -> (parent, body) for a Fleet milestone launch on ``ws_name``.
+
+    The launch starts the scheduler only (claunch-rlta1). Its first worker,
+    ``w1``, is the body the scheduler's delegated spawn creates: the
+    delegation row ``fleet_api.launch`` writes, put through
+    ``spawn_delegation.child_body`` -- placed as the import would have."""
+    out = fleet.expand(MILESTONE, _launch(ws_name))
+    spec = out["spec"]
+    base = wi.board_dir(spec)
     fb = FakeBackend()
-    wi.execute(spec, fb, profile="sr", base_dir=wi.board_dir(spec))
-    return {c[2]["name"].removeprefix(c[2]["mesh"] + "-"): (c[1], c[2])
-            for c in fb.calls if c[0] == "spawn"}
+    wi.execute(spec, fb, profile="sr", base_dir=base)
+    found = {c[2]["name"].removeprefix(c[2]["mesh"] + "-"): (c[1], c[2])
+             for c in fb.calls if c[0] == "spawn"}
+    (d,) = out["delegations"]
+    row = {**d, "id": "dl-t", "holder": found["sched"][1]["name"],
+           "worktree": sd.worktree_template(spec["name"], wi.worktree_keeps_board(spec, base))}
+    name = f"{d['mesh']}-w1"
+    found["w1"] = (row["holder"], sd.child_body(row, {"workflow": d["workflow"]}, name=name))
+    return found
 
 
 def _board_of(cwd: str):

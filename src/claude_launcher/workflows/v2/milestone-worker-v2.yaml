@@ -6,8 +6,10 @@ description: >-
   결과 SHA 를 스케줄러에게 보고한 뒤 병합 결과를 기다린다. 결정 질문에 답하는
   경로는 없다. 문서는 docs/milestone.md.
 
-# Fleet 의 milestone 프리셋이 start_issue: pending 으로 띄운다. 시작 입력 issue 는
-# 비어 있고, 첫 범위는 스케줄러의 배정 메시지로 온다(claunch-workspec-ready-dispatcher-uegb4.2).
+# 스케줄러가 Fleet 위임으로 배정할 범위가 있을 때 만든다(claunch-rlta1): 시작 입력 issue 에
+# 첫 범위가, spec 에 명세 이름이 실려 오고, 스케줄러는 만든 직후 그 범위를 이 세션에 assign 한다.
+# 범위를 쥐지 않은 채 남으면 스케줄러가 정리(kill)한다. 시작 입력이 비어 있으면(옛 launch 가
+# 띄운 워커, hosts 의 sub-lead 가 띄운 워커) 첫 범위는 배정 메시지로 온다.
 default_role: worker
 inputs:
   issue:
@@ -38,12 +40,16 @@ nodes:
       호스트의 planner 저장소 클론 경로(repo)도 있다. 시작 입력은 issue
       「${data.inputs.issue}」, spec 「${data.inputs.spec}」이다. 첫 범위이고 그 값이
       비어 있으면 flow_input 으로 채운다(시작 입력은 한 번만 채워진다 — 둘째 범위부터는
-      배정 메시지의 값을 보고한다). 시작 입력의 issue 가 이미 있으면 그것이 첫 범위다. 보드에서 범위를 직접
+      배정 메시지의 값을 보고한다). 시작 입력의 issue 가 이미 있으면 그것이 첫 범위다(스케줄러가
+      이 세션을 그 범위로 만들었다 — claunch-rlta1). 스케줄러는 이 세션을 만든 뒤에 assign 하므로,
+      첫 확인에서 assignee 가 아직 이 세션이 아니면 배정 메시지를 기다렸다가 다시 확인한다. 통합
+      브랜치·HEAD 는 배정 메시지의 값이다. 보드에서 범위를 직접
       고르지 않는다 — 배정은 스케줄러가 `claunch milestone assign` 으로 한다.
       `claunch beads show <범위> --json` 의 assignee 가 이 세션(sub-lead 가 보냈으면 그
       sub-lead)인지 확인하고 보고한다. 이 호스트에서 보드를 읽을 수 없으면 배정 메시지의
       값으로 보고하고 그 사실을 함께 적는다.
-      스케줄러가 정지를 알리면 stop 으로 보고한다.
+      스케줄러가 정지를 알리거나 「정리: 배정할 범위가 없다」를 보내면 stop 으로 보고한다(정리는
+      스케줄러가 이 세션을 끝내는 것으로 마무리한다).
     done_when: 이 세션이 assignee 인 범위 하나의 id 와 통합 브랜치·HEAD 를 알고 있다(또는 정지 통지).
     returns:
       ok: {issue: str, spec: str, branch: str, head: str, repo: "str?"}

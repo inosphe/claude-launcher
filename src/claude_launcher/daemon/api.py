@@ -136,6 +136,7 @@ from . import parent_notice
 from . import broadcast_gate
 from . import flow_nudge
 from . import spawn_gate
+from . import spawn_delegation
 from . import reposync_agent, reposync_pause
 from . import host_code, list_profile, pi_continue, profiling, restart_gate
 from . import restart_notice
@@ -14436,6 +14437,10 @@ async def _gated_kill(request: web.Request, target, by: dict, *,
     name = target.sdef.name
     if not kill_gate.is_gated(by, name):
         return None
+    if not target.exited and await _delegated_reap(request.app, by, name):
+        # A member the asker made under its Fleet delegation, holding no
+        # open issue (claunch-rlta1): ended as the person's own kill would be.
+        return None
     if target.exited and not getattr(target, "held_at", None):
         return None
     if not force:
@@ -19008,6 +19013,16 @@ async def h_session_children(request: web.Request) -> web.Response:
             "session": name,
             "parent": manager.get(name).sdef.parent,
             "children": children,
+            # The spawn delegations this session holds (claunch-rlta1): what
+            # it may still make with no card. ``live`` counts the members it
+            # made there that have not exited.
+            "delegations": [
+                {"id": d["id"], "workflow": d.get("workflow"), "group": d.get("group"),
+                 "max": d.get("max"), "launch": d.get("launch"),
+                 "members": list(d.get("created") or []),
+                 "live": len(spawn_delegation.live_created(
+                     d, lambda n: _session_alive(manager, n)))}
+                for d in spawn_delegation.of_holder(name)],
             "descendants": manager.descendants(name),
             # The descendants still running: the MCP brief answer keeps
             # these names (a parent messages a live grandchild by name) and
@@ -19079,6 +19094,14 @@ async def h_session_spawn(request: web.Request) -> web.Response:
     # An agent's spawn waits behind the person's approval (claunch-iw5i8.16)
     # -- except a reviewer, which a workflow stands up at every landing and
     # the user chose to keep off the card.
+    if actor.get("kind") == actors.AGENT and not root:
+        # A spawn inside a Fleet launch's delegation (claunch-rlta1) is the
+        # person's already: created at once, no card. Outside it -- another
+        # workflow, past the cap, a field the delegation does not cover --
+        # the rules below apply as before.
+        delegated = await _delegated_spawn(request, parent, body)
+        if delegated is not None:
+            return delegated
     permission_reason = (_spawn_model_permission(manager, parent, body)
                          if actor.get("kind") == actors.AGENT else "")
     if actor.get("kind") == actors.AGENT and (root or permission_reason or not spawn_gate_exempt(body)):
@@ -19119,6 +19142,105 @@ async def spawn_child_as_person(app, parent: str, body: dict, *,
     before it gets here."""
     return await _spawn_child_reported(_PersonRequest(app, actor), parent, dict(body),
                                        created_by=actor, person_fields=True)
+
+
+def _session_alive(manager, name: str) -> bool:
+    try:
+        return not manager.get(name).exited
+    except ManagerError:
+        return False
+
+
+def _session_taken(manager, name: str) -> bool:
+    try:
+        manager.get(name)
+    except ManagerError:
+        return False
+    return True
+
+
+def _holder_run_state(app, holder: str, workflow: str) -> str:
+    """``running`` when ``holder`` has a live run of ``workflow``, ``ended``
+    when it has only finished ones, ``""`` when it has none yet."""
+    from . import fleet_status
+    info = fleet_status._default_lookup(app)(holder) or {}
+    cwd = str(info.get("cwd") or "")
+    if not cwd:
+        return ""
+    try:
+        runs = [r for r in fleet_status._default_runs_of(cwd, holder)
+                if r.get("workflow") == workflow]
+    except Exception as exc:  # noqa: BLE001 -- an unreadable run list matches nothing
+        log.debug("delegation: runs of %s unreadable: %s", holder, exc)
+        return ""
+    if any(r.get("status") not in spawn_delegation.ENDED for r in runs):
+        return "running"
+    return "ended" if runs else ""
+
+
+async def _delegated_spawn(request, parent: str, body: dict) -> Optional[web.Response]:
+    """Create ``body`` under ``parent``'s spawn delegation, or None when it
+    falls outside every delegation (the caller files the card)."""
+    if not spawn_delegation.of_holder(parent):
+        return None
+    app = request.app
+    manager: SessionManager = app["manager"]
+    lock = app.setdefault("spawn_delegation_lock", asyncio.Lock())
+    async with lock:   # two spawns must not both pass one free place
+        row, why = await asyncio.to_thread(
+            spawn_delegation.match, parent, body,
+            alive=lambda n: _session_alive(manager, n),
+            run_state=lambda h, w: _holder_run_state(app, h, w))
+        if row is None:
+            log.info("delegation: %s's spawn goes to the gate: %s", parent, why)
+            return None
+        name = str(body.get("name") or "").strip() or spawn_delegation.member_name(
+            row, lambda n: _session_alive(manager, n), lambda n: _session_taken(manager, n))
+        child = spawn_delegation.child_body(row, body, name=name)
+        by_actor = actors.coerce(row.get("by_actor")) or actors.make(actors.USER)
+        status, payload = await spawn_child_as_person(app, parent, child, actor=by_actor)
+        made = str((payload.get("session") or {}).get("name") or payload.get("name") or "")
+        if status < 300 and made:
+            spawn_delegation.add_created(row["id"], made)
+    payload = {**payload, "delegated": row["id"],
+               "delegation_note": (f"created under Fleet delegation {row['id']} (launch "
+                                   f"{row.get('launch') or '?'}, at most {row.get('max')} "
+                                   f"{row.get('workflow')}): no approval card")}
+    return json_response(payload, status=status)
+
+
+async def _delegated_reap(app, by: dict, target: str) -> bool:
+    """Whether agent ``by`` ends ``target`` under its delegation, no card
+    (claunch-rlta1): a member it made there that holds no open issue."""
+    asker = str((by or {}).get("name") or "")
+    if not asker or not spawn_delegation.of_holder(asker):
+        return False
+
+    async def holds_open_async() -> Optional[bool]:
+        board = app.get("beads")
+        if board is None:
+            return None
+        try:
+            view = await board.session_view(app["manager"].get(target))
+        except Exception as exc:  # noqa: BLE001 -- a board that cannot tell keeps the card
+            log.debug("delegation: board view of %s failed: %s", target, exc)
+            return None
+        if not view.get("available") or not view.get("root"):
+            return None
+        for issue in view.get("issues") or []:
+            status = str(issue.get("status") or "")
+            if status in ("closed", "deferred", "tombstone"):
+                continue
+            if str(issue.get("assignee") or "") == target or status == "in_progress":
+                return True
+        return False
+
+    held = await holds_open_async()
+    row, why = spawn_delegation.reapable(asker, target, holds_open=lambda _t: held)
+    if row is None:
+        log.info("delegation: %s's kill of %s goes to the gate: %s", asker, target, why)
+        return False
+    return True
 
 
 def spawn_gate_exempt(body: dict) -> bool:
