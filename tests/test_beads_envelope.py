@@ -286,8 +286,14 @@ def test_a_hand_written_get_in_operations_would_turn_a_write_into_a_read():
     and every path is one of bd serve's ``/v0/beads/`` routes.
     """
     assert beads_relay.OPERATIONS, "the table must not be empty"
-    assert beads_relay.WRITE_OPERATIONS <= set(beads_relay.OPERATIONS), (
+    # A write the host's own bd answers (beads_relay.CLI_OPERATIONS, e.g.
+    # dep.remove, claunch-9t9bt) composes an argv rather than a route.
+    http_writes = beads_relay.WRITE_OPERATIONS - beads_relay.CLI_OPERATIONS
+    assert http_writes <= set(beads_relay.OPERATIONS), (
         "every write the gate splits on must be a route the table composes"
+    )
+    assert beads_relay.WRITE_OPERATIONS <= set(beads_relay.ACTOR_FIELD), (
+        "every write must say where its actor is stamped"
     )
     for operation, (method, path) in beads_relay.OPERATIONS.items():
         if operation in beads_relay.WRITE_OPERATIONS:
