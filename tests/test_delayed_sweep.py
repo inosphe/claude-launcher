@@ -560,6 +560,105 @@ def test_cancel_and_requeue_from_the_command_line(repo, tmp_path):
     assert json.loads(out.stdout)["status"] == "queued"
 
 
+def test_cancel_failed_withdraws_a_failed_verdict_and_keeps_its_receipt(repo, tmp_path):
+    """claunch-q4u3h: a failed job moves to cancelled with the reason in its
+    detail; the receipt column and file stay, and the verdict is kept in
+    history with the receipt path, the failure list and how many it named."""
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    receipt = tmp_path / "receipt.json"
+    receipt.write_text('{"verdict": "failed"}', encoding="utf-8")
+    failures = json.dumps(["FAILED tests/test_a.py::t - x", "FAILED tests/test_b.py::u - y"])
+    assert q.claim()["id"] == job["id"]
+    q.finish(job["id"], "failed", str(receipt), failures)
+    with pytest.raises(ValueError, match="reason"):
+        q.cancel(job["id"], " ", failed=True)
+    q.cancel(job["id"], "measured on a broken conftest", failed=True)
+    row = q.get(job["id"])
+    assert row["status"] == "cancelled"
+    assert row["detail"] == "cancelled (was failed): measured on a broken conftest"
+    assert row["receipt"] == str(receipt)
+    assert receipt.read_text(encoding="utf-8") == '{"verdict": "failed"}'
+    last = json.loads(row["history"])[-1]
+    assert last["status"] == "failed"
+    assert last["receipt"] == str(receipt)
+    assert last["detail"] == failures
+    assert last["failed_tests"] == 2
+    assert last["cancel_reason"] == "measured on a broken conftest"
+    # Cancelled now: a second --failed is refused, and requeue still applies.
+    with pytest.raises(ValueError, match="only a failed job"):
+        q.cancel(job["id"], "again", failed=True)
+
+
+def test_cancel_failed_counts_no_failures_when_the_detail_is_not_a_list(repo, tmp_path):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.claim()
+    q.finish(job["id"], "failed", "receipt", "test_x failed")
+    q.cancel(job["id"], "operator", failed=True)
+    last = json.loads(q.get(job["id"])["history"])[-1]
+    assert last["failed_tests"] is None
+    assert last["detail"] == "test_x failed"
+
+
+def test_cancel_without_failed_names_the_option_for_a_failed_job(repo, tmp_path):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.claim()
+    q.finish(job["id"], "failed", "receipt", "x")
+    with pytest.raises(ValueError, match=r"^job already has a verdict: failed; add --failed"):
+        q.cancel(job["id"], "operator")
+    assert q.get(job["id"])["status"] == "failed"
+
+
+def test_cancel_failed_refuses_passed_covered_and_waiting_jobs(repo, tmp_path):
+    q = queue(tmp_path)
+    jobs = [enqueue(q, repo, n)[0] for n in "abc"]
+    tip = q.claim(batch=(3, 3600))
+    assert tip["id"] == jobs[-1]["id"]
+    for member in jobs[:-1]:
+        assert q.get(member["id"])["status"] == "covered"
+        with pytest.raises(ValueError, match="not covered"):
+            q.cancel(member["id"], "operator", failed=True)
+    with pytest.raises(ValueError, match="not running"):
+        q.cancel(tip["id"], "operator", failed=True)
+    q.finish(tip["id"], "passed", "receipt")
+    for j in jobs:
+        with pytest.raises(ValueError, match="not passed"):
+            q.cancel(j["id"], "operator", failed=True)
+        assert q.get(j["id"])["status"] == "passed"
+
+
+def test_cancel_failed_leaves_the_members_of_a_failed_tip_covered(repo, tmp_path):
+    q = queue(tmp_path)
+    jobs = [enqueue(q, repo, n)[0] for n in "ab"]
+    tip = q.claim(batch=(2, 3600))
+    q.finish(tip["id"], "failed", "receipt", "x")
+    q.cancel(tip["id"], "operator", failed=True)
+    assert q.get(jobs[0]["id"])["status"] == "covered"
+    assert q.get(jobs[0]["id"])["covered_by"] == tip["id"]
+
+
+def test_cancel_failed_from_the_command_line(repo, tmp_path):
+    db = tmp_path / "jobs.sqlite3"
+    q = mod.Queue(db)
+    job, _ = enqueue(q, repo, "a")
+    q.claim()
+    q.finish(job["id"], "failed", "receipt", "x")
+    tool = TOOL.with_name("delayed_sweep.py")
+    run = lambda *a: subprocess.run([sys.executable, str(tool), "--database", str(db), *a],
+                                    capture_output=True, text=True)
+    out = run("cancel", "--job", job["id"], "--reason", "operator")
+    assert out.returncode != 0
+    assert "--failed" in out.stdout + out.stderr
+    out = run("cancel", "--job", job["id"], "--reason", "operator", "--failed")
+    assert out.returncode == 0, out.stderr
+    row = json.loads(out.stdout)
+    assert row["status"] == "cancelled"
+    assert row["detail"] == "cancelled (was failed): operator"
+    assert row["receipt"] == "receipt"
+
+
 def test_a_queue_file_without_the_failures_column_is_upgraded(tmp_path):
     import sqlite3
     path = tmp_path / "old.sqlite3"

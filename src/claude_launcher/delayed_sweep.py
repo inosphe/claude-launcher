@@ -1184,18 +1184,31 @@ class Queue:
         return {"queue_max": keep, "max_age": max_age,
                 "waiting": waiting, "dropped": dropped}
 
-    def cancel(self, job, reason):
+    def cancel(self, job, reason, failed=False):
         """Operator escape hatch: drop a job that will never reach a verdict.
 
         A running runner is left to finish (it holds the test window and
-        cleans up its checkout); its result no longer changes the row."""
+        cleans up its checkout); its result no longer changes the row.
+
+        ``failed`` withdraws a ``failed`` verdict instead (claunch-q4u3h): only
+        a failed job is accepted, anything else is refused -- passed and
+        skipped answer for their merge, and a covered job's verdict is its
+        tip's. The receipt column and its file stay; the verdict moves to
+        ``history`` with the receipt path, the runner's failure list and its
+        length, so the failure can still be read from the queue. The merges a
+        failed tip covered are left as they are: ``unbatch`` sweeps them alone."""
         if not reason or not reason.strip():
             raise ValueError("cancel requires a reason")
+        if failed:
+            return self._cancel_failed(job, reason.strip())
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT status FROM jobs WHERE id=?", (job,)).fetchone()
             if row is None:
                 raise ValueError("unknown verification job")
+            if row["status"] == "failed":
+                raise ValueError("job already has a verdict: failed; "
+                                 "add --failed to cancel a failed job (its receipt is kept)")
             if row["status"] in VERDICT_STATUSES:
                 raise ValueError(f"job already has a verdict: {row['status']}")
             db.execute("UPDATE jobs SET status='cancelled',detail=?,available=0 WHERE id=?",
@@ -1203,6 +1216,25 @@ class Queue:
             # The merges it covered still need a verdict: back to the batching pool.
             db.execute("UPDATE jobs SET status='queued',covered_by=NULL,formed=0 "
                        "WHERE covered_by=? AND status='covered'", (job,))
+
+    def _cancel_failed(self, job, reason):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
+            if row is None:
+                raise ValueError("unknown verification job")
+            if row["status"] != "failed":
+                raise ValueError(f"only a failed job is cancelled with --failed, not {row['status']}")
+            try:
+                failures = json.loads(row["detail"] or "")
+            except (TypeError, ValueError):
+                failures = None
+            history = json.loads(row["history"] or "[]") + [{
+                "status": "failed", "receipt": row["receipt"], "detail": row["detail"],
+                "failed_tests": len(failures) if isinstance(failures, list) else None,
+                "cancel_reason": reason, "at": time.time()}]
+            db.execute("UPDATE jobs SET status='cancelled',detail=?,available=0,history=? WHERE id=?",
+                       (f"cancelled (was failed): {reason}", json.dumps(history), job))
 
     def requeue(self, job):
         """Give a stuck or cancelled job a fresh set of attempts."""
