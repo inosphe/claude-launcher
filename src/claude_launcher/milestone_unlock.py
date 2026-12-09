@@ -570,6 +570,52 @@ def _dependents(board, name: str, tgt: dict, scope: str, plan: dict) -> List[dic
     return rows
 
 
+def _prereqs(board, name: str, tgt: dict, scope: str) -> tuple:
+    """``(inside, outside)``: the open issues ``scope`` waits on (blocks
+    edges), split by whether they are scopes of this milestone (claunch-apctp).
+    ``bd close`` refuses an issue with an open blocker, and a scope that
+    leaves the milestone no longer waits on this milestone's scopes, so the
+    inside ones are the edges the move takes off. The outside ones (another
+    epic's issues) are not this milestone's to take off: they stay, and the
+    close they block is reported, not forced."""
+    # ``show``, not the list row: ``bd list --json`` carries no edges (only
+    # ``dependency_count``); ``show`` names each with its status.
+    shown = board.show(scope)
+    status = {str(d.get("id") or d.get("depends_on_id") or ""): d.get("status")
+              for d in shown.get("dependencies") or [] if isinstance(d, dict)}
+    kids = {r["id"]: r for r in milestone.children(board, name, tgt["epic"])}
+    inside: List[str] = []
+    outside: List[str] = []
+    for p in dict.fromkeys(_ids(shown)):
+        if p == scope or p == tgt["epic"]:
+            continue
+        st = kids[p].get("status") if p in kids else status.get(p)
+        if st is None:
+            try:
+                st = board.show(p).get("status")
+            except MilestoneError:
+                st = ""
+        if st == "closed":
+            continue
+        (inside if p in kids else outside).append(p)
+    return inside, outside
+
+
+def _removed_blocks(board, scope: str) -> List[str]:
+    """The prerequisite edges the moves since ``scope`` last came back took
+    off: the ``- removed blocks:`` lines of its ``SCOPE MOVED`` comments
+    after its last ``SCOPE BACK IN MILESTONE`` comment."""
+    out: List[str] = []
+    for text in milestone._comments(board, scope):
+        if text.startswith(SCOPE_BACK):
+            out = []
+        elif text.startswith(MOVED):
+            m = re.search(r"^- removed blocks: (.+?)\s*$", text, re.M)
+            if m and m.group(1).strip() != "-":
+                out += [x.strip() for x in m.group(1).split(",") if x.strip()]
+    return list(dict.fromkeys(out))
+
+
 def _leave(board, name: str, tgt: dict, scope: str, plan: dict, aid: str) -> tuple:
     """``(effects, steps, info)`` for a scope gds6 moved to another milestone
     or out (claunch-zgrbz): unassigned (``bd close`` refuses an actor that
@@ -579,10 +625,25 @@ def _leave(board, name: str, tgt: dict, scope: str, plan: dict, aid: str) -> tup
     check, linked ``supersedes`` from the new milestone's issue when the
     board has it, and the epic told. The open scopes of this milestone that
     waited on it are held (closing it would read as their prerequisite
-    done): the scheduler asks what to do with them; nothing moves them."""
+    done): the scheduler asks what to do with them; nothing moves them.
+
+    Its own open prerequisites in this milestone are taken off before the
+    close (``bd close`` refuses an issue with an open blocker, claunch-apctp)
+    and named on the ``SCOPE MOVED`` comment's ``- removed blocks:`` line,
+    which :func:`_back` reads to put them back. ``--force`` is not used: it
+    skips the assignee check too, which decision 8 rules out. An open
+    prerequisite outside this milestone stays and its close fails: the
+    caller reports it (``blocked_outside``).
+
+    A scope already labelled moved and still open is a move that stopped
+    part way (a refused close): the same steps run again, skipping the
+    label, a supersedes link that is there and the epic's note that is
+    there."""
     row = tgt["row"]
     worker = str(row.get("assignee") or "")
     labels = milestone._labels(row)
+    resume = milestone.LABEL_MOVED in labels
+    inside, outside = _prereqs(board, name, tgt, scope)
     target_txt = plan.get("key") or plan.get("dest") or "OUT"
     effects = [f"left {plan.get('dest') or 'OUT'}"]
     if plan.get("key"):
@@ -592,17 +653,24 @@ def _leave(board, name: str, tgt: dict, scope: str, plan: dict, aid: str) -> tup
         effects.append(f"unassigned {worker}")
         steps.append((f"update {scope} --assignee ''",
                       lambda: board.update(scope, "--assignee", "")))
-    flags = ["--add-label", milestone.LABEL_MOVED]
+    flags = [] if resume else ["--add-label", milestone.LABEL_MOVED]
     if milestone.LABEL_HOLD in labels:
         effects.append("unheld")
         flags += ["--remove-label", milestone.LABEL_HOLD]
-    steps.append((f"update {scope} {' '.join(flags)}", lambda: board.update(scope, *flags)))
-    note = "\n".join([f"{MOVED} → {target_txt} ({aid or '-'})",
+    if flags:
+        steps.append((f"update {scope} {' '.join(flags)}",
+                      lambda: board.update(scope, *flags)))
+    note = "\n".join([f"{MOVED} → {target_txt} ({aid or '-'})"
+                      + (" (resumed)" if resume else ""),
                       f"- milestone: {plan.get('dest') or 'OUT'}",
                       f"- key: {plan.get('key') or '-'}",
-                      f"- worker: {worker or '-'}"])
+                      f"- worker: {worker or '-'}",
+                      f"- removed blocks: {','.join(inside) or '-'}"])
     steps.append((f"comments add {scope} \"{note.splitlines()[0]}\"",
                   lambda: board.comment(scope, note)))
+    for p in inside:
+        effects.append(f"unblocked {p}")
+        steps.append((f"dep remove {scope} {p}", lambda p=p: board.dep_remove(scope, p)))
     why = f"moved → {target_txt} ({aid or '-'})"
     steps.append((f"close {scope} --reason \"{why}\"", lambda: board.close(scope, why)))
     if tgt["check"]:
@@ -614,11 +682,19 @@ def _leave(board, name: str, tgt: dict, scope: str, plan: dict, aid: str) -> tup
     new = _issue_by_key(board, plan.get("spec", ""), plan.get("key", ""))
     if new:
         effects.append(f"superseded-by {new}")
-        steps.append((f"dep add {new} {scope} -t supersedes",
-                      lambda: board.dep_add(new, scope, "supersedes")))
+        linked = resume and any(
+            isinstance(d, dict) and d.get("id") == new
+            and d.get("dependency_type") == "supersedes"
+            for d in board.show(scope).get("dependents") or [])
+        if not linked:
+            steps.append((f"dep add {new} {scope} -t supersedes",
+                          lambda: board.dep_add(new, scope, "supersedes")))
     epic_note = f"{SCOPE_LEFT} {scope} → {plan.get('dest') or 'OUT'} ({aid or '-'})"
-    steps.append((f"comments add {tgt['epic']} \"{epic_note}\"",
-                  lambda: board.comment(tgt["epic"], epic_note)))
+    told = resume and any(t.startswith(f"{SCOPE_LEFT} {scope} ")
+                          for t in milestone._comments(board, tgt["epic"]))
+    if not told:
+        steps.append((f"comments add {tgt['epic']} \"{epic_note}\"",
+                      lambda: board.comment(tgt["epic"], epic_note)))
     deps = _dependents(board, name, tgt, scope, plan)
     open_ids = {r["id"]: r for r in milestone.children(board, name, tgt["epic"])
                 if milestone.is_scope(r) and r.get("status") != "closed"}
@@ -636,7 +712,11 @@ def _leave(board, name: str, tgt: dict, scope: str, plan: dict, aid: str) -> tup
         steps.append((f"update {sid} --add-label {milestone.LABEL_HOLD}",
                       lambda sid=sid, reason=reason: milestone.hold(board, name, sid, reason,
                                                                     by="claunch unlock")))
-    return effects, steps, {"worker": worker, "superseded_by": new, "dependents": deps}
+    return effects, steps, {"worker": worker, "superseded_by": new, "dependents": deps,
+                            "removed_blocks": inside, "blocked_outside": outside,
+                            "held_by": (worker if worker and row.get("status") == "in_progress"
+                                        else ""),
+                            "resumed": resume}
 
 
 def _board_out(plan: dict, effects: List[str], info: dict) -> dict:
@@ -648,6 +728,8 @@ def _board_out(plan: dict, effects: List[str], info: dict) -> dict:
                    if plan.get("action") not in (None, NONE) else None),
             "worker": info.get("worker") or "",
             "dependents": info.get("dependents") or [],
+            "removed_blocks": info.get("removed_blocks") or [],
+            "blocked_outside": info.get("blocked_outside") or [],
             "notified": ""}
 
 
@@ -717,6 +799,11 @@ def _back(board, name: str, tgt: dict, scope: str, effects: List[str], why: str)
     steps: list = [(f"update {scope} --status open --remove-label {milestone.LABEL_MOVED}",
                     lambda: board.update(scope, "--status", "open",
                                          "--remove-label", milestone.LABEL_MOVED))]
+    have = set(_ids(board.show(scope)))
+    for p in _removed_blocks(board, scope):
+        if p not in have:
+            steps.append((f"dep add {scope} {p} -t blocks",
+                          lambda p=p: board.dep_add(scope, p)))
     if tgt["check"]:
         steps.append((f"dep add {tgt['check']} {scope}",
                       lambda: board.dep_add(tgt["check"], scope)))
@@ -734,6 +821,8 @@ def _back(board, name: str, tgt: dict, scope: str, effects: List[str], why: str)
     note = f"{SCOPE_BACK} {scope} ({why})"
     steps.append((f"comments add {tgt['epic']} \"{note}\"",
                   lambda: board.comment(tgt["epic"], note)))
+    # on the scope too: the removed-blocks lines before it are spent
+    steps.append((f"comments add {scope} \"{note}\"", lambda: board.comment(scope, note)))
     return steps
 
 
@@ -797,14 +886,18 @@ def reconcile(board, name: str, *, conn: dict, dry_run: bool = False, notify=Non
     frame gds6 now places elsewhere, does what an unlock that changed the
     milestone does (:func:`_leave`: unassign, ``moved``, close, hold its
     waiting scopes, link the new key's issue). A moved-away scope whose
-    frame is back in this milestone opens again (:func:`_back`). A scope of
+    frame is back in this milestone opens again (:func:`_back`); one labelled
+    moved and still open (a move that stopped part way) gets the rest of its
+    steps. A scope of
     this milestone whose key an issue moved away from names is linked
     ``supersedes`` to it -- the import of the new milestone makes a new
     issue under a new key, so this is where the two meet.
 
-    ``dry_run`` writes nothing and answers what it would do. A scope whose
-    writes fail is reported under ``errors`` with the calls not made; the
-    others go on."""
+    ``dry_run`` writes nothing and answers what it would do, including the
+    prerequisite edges it would take off and, under ``errors`` (``predicted``),
+    a close an open prerequisite outside this milestone would refuse. A scope
+    whose writes fail is reported under ``errors`` with the calls not made;
+    the others go on."""
     board = milestone._snapshot(board)
     data = read_milestones(conn, opener=opener)
     own = str(conn.get("milestone") or "")
@@ -839,8 +932,11 @@ def reconcile(board, name: str, *, conn: dict, dry_run: bool = False, notify=Non
         try:
             _apply(steps, {"action_id": RECONCILE}, "", None)
         except BoardIncomplete as exc:
-            out["errors"].append({"scope": entry["scope"], "error": str(exc),
-                                  "done": exc.done, "pending": exc.pending})
+            err = {"scope": entry["scope"], "error": str(exc),
+                   "done": exc.done, "pending": exc.pending}
+            if entry.get("blocked_outside"):
+                err["blocked_outside"] = entry["blocked_outside"]
+            out["errors"].append(err)
             entry["written"] = False
             return
         entry["written"] = True
@@ -850,7 +946,9 @@ def reconcile(board, name: str, *, conn: dict, dry_run: bool = False, notify=Non
         if not frame:
             continue
         place = where.get(frame)
-        if milestone.is_scope(r) and r.get("status") != "closed":
+        open_ = r.get("status") != "closed"
+        stopped = milestone.is_moved(r) and open_ and not (place and place[0] == own)
+        if (milestone.is_scope(r) and open_) or stopped:
             if place and place[0] == own:
                 continue
             dest, spec = place if place else ("OUT", "")
@@ -858,7 +956,24 @@ def reconcile(board, name: str, *, conn: dict, dry_run: bool = False, notify=Non
                     "key": key_of(spec, frame), "dependents": None}
             tgt = dict(base, row=r, frame=frame)
             effects, steps, info = _leave(board, name, tgt, r["id"], plan, RECONCILE)
-            entry = {"scope": r["id"], "frame": frame, **_board_out(plan, effects, info)}
+            entry = {"scope": r["id"], "frame": frame, **_board_out(plan, effects, info),
+                     "resumed": bool(info.get("resumed"))}
+            if dry_run:
+                # what the writes will meet (claunch-apctp): reported before
+                # anything is written, not found by the write. bd refuses
+                # another actor's unassign of an issue a worker holds
+                # in_progress ("held by"), and a close an open blocker holds.
+                why = []
+                if info.get("held_by"):
+                    why.append(f"unassign would be refused: in_progress held by "
+                               f"{info['held_by']}")
+                if info.get("blocked_outside"):
+                    why.append("close would be refused: open prerequisite(s) outside "
+                               f"this milestone: {', '.join(info['blocked_outside'])}")
+                if why:
+                    out["errors"].append({"scope": r["id"], "predicted": True,
+                                          "error": "; ".join(why), "done": [],
+                                          "pending": [lbl for lbl, _ in steps]})
             run(entry, steps)
             if entry.get("written") and info.get("worker"):
                 entry["notified"] = _notify(notify, info["worker"], r["id"], plan, RECONCILE)

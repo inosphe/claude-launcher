@@ -25,7 +25,8 @@ class Board(FakeBoard):
     """The fake board with what bd 1.3.4 does that the unlock writes meet
     (claunch-zgrbz): ``close`` refuses an issue someone else is assigned to
     (``cannot close <id>: assignee is ...`` -- the exit 1 of
-    shelter-zero-2-2ne), ``update --status``, typed deps, and ``show``'s
+    shelter-zero-2-2ne) and one with an open blocker (``cannot close blocked
+    issue``, claunch-apctp), ``update --status``, typed deps, and ``show``'s
     dependents carry the blocks and supersedes edges too."""
 
     def show(self, iid):
@@ -38,6 +39,12 @@ class Board(FakeBoard):
             for r in self.rows.values() if iid in r.get("supersedes", [])]
         return row
 
+    def list_label(self, label):
+        # bd 1.3.4's ``list --json`` rows carry no edges, only counts
+        # (claunch-apctp): what reads a row's prerequisites must ``show`` it.
+        return [{k: v for k, v in r.items() if k not in ("blocked_by", "dependencies")}
+                for r in super().list_label(label)]
+
     def update(self, iid, *args):
         rest = list(args)
         if "--status" in rest:
@@ -49,6 +56,12 @@ class Board(FakeBoard):
         self.calls.pop()   # FakeBoard.update recorded the trimmed call
 
     def close(self, iid, reason):
+        blockers = [x for x in self.rows[iid]["blocked_by"]
+                    if self.rows.get(x, {}).get("status") != "closed"]
+        if blockers:   # bd 1.3.4 (claunch-apctp, live sz-m1 hry/v515/7uei)
+            raise milestone.MilestoneError(
+                f"claunch beads close failed: cannot close blocked issue: {iid} is blocked "
+                f"by {blockers} (use --force to override)")
         if self.rows[iid]["assignee"]:
             raise milestone.MilestoneError(
                 f"claunch beads close failed: cannot close {iid}: assignee is "
@@ -530,8 +543,9 @@ def test_reverting_a_milestone_change_reopens_the_scope_and_the_check_waits_agai
     mu.revert(b, NAME, "act-d", reason="사용자 지시", conn=conn, caller="c",
               approved_by="user-a")
     assert b.rows["s3"]["status"] == "open" and "s3" in b.rows["check"]["blocked_by"]
-    assert b.rows["s3"]["comments"][-1].startswith(
+    assert b.rows["s3"]["comments"][-2].startswith(
         "SCHEDULER ACTION REVERTED act-d by act-e — 사용자 지시")
+    assert b.rows["s3"]["comments"][-1] == "SCOPE BACK IN MILESTONE s3 (act-d reverted)"
     assert b.rows["E"]["comments"][-1] == "SCOPE BACK IN MILESTONE s3 (act-d reverted)"
     with pytest.raises(milestone.MilestoneError, match="already reverted"):
         mu.revert(b, NAME, "act-d", reason="r", conn=conn, caller="c", approved_by="u")
@@ -917,3 +931,170 @@ def test_the_reconcile_cli_answers_json_and_exit_1_on_a_failed_write(fake, setup
     assert args.func(args) == 1
     out = json.loads(capsys.readouterr().out)
     assert out["errors"][0]["scope"] == "s3" and out["errors"][0]["pending"]
+
+
+# --------------------------------------------------------------------------- #
+# a moved scope's own prerequisites (claunch-apctp)
+# --------------------------------------------------------------------------- #
+
+def _moved_note(b, scope):
+    return [t for t in b.rows[scope]["comments"] if t.startswith(mu.MOVED)][-1]
+
+
+def test_reconcile_takes_off_the_prerequisites_in_this_milestone_and_closes(fake, setup):
+    # live sz-m1: hry/v515/7uei waited on open M1 scopes; bd refused the close
+    # ("cannot close blocked issue ... use --force"). --force is not used
+    # (decision 8: it skips the assignee check too).
+    b, conn = setup
+    b.rows["s3"]["blocked_by"] += ["s1", "s2"]
+    b.rows["s2"]["status"] = "closed"                   # a done prerequisite stays
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    out = mu.reconcile(b, NAME, conn=conn)
+    assert out["errors"] == []
+    e = out["moved"][0]
+    assert e["removed_blocks"] == ["s1"] and e["blocked_outside"] == []
+    assert "unblocked s1" in e["effects"]
+    assert b.rows["s3"]["status"] == "closed" and b.rows["s3"]["blocked_by"] == ["s2"]
+    assert "- removed blocks: s1" in _moved_note(b, "s3")
+    calls = [c for c in b.calls if c[0] in ("dep_remove", "close")]
+    assert calls.index(("dep_remove", "s3", "s1")) < next(
+        i for i, c in enumerate(calls) if c[0] == "close")
+    assert not any("--force" in str(c) for c in b.calls)
+
+
+def test_an_unlock_that_changes_the_milestone_takes_them_off_too(fake, setup):
+    b, conn = setup
+    b.rows["s3"]["blocked_by"].append("s1")
+    _move_to_m2(fake)
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    out = mu.act(b, NAME, "move-after", "s3", after=["fx"], milestone_arg="M2", reason="r",
+                 conn=conn, caller="c", approved_by="u")
+    assert out["board"]["removed_blocks"] == ["s1"]
+    assert b.rows["s3"]["status"] == "closed" and "s1" not in b.rows["s3"]["blocked_by"]
+
+
+def test_a_prerequisite_outside_the_milestone_is_left_and_reported(fake, setup):
+    b, conn = setup
+    b.add("X", ref="other:X")                           # another epic's issue, open
+    b.rows["s3"]["blocked_by"] += ["s1", "X"]
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    dry = mu.reconcile(b, NAME, conn=conn, dry_run=True)
+    assert writes(b) == []
+    assert dry["moved"][0]["blocked_outside"] == ["X"]
+    assert [(x["scope"], x.get("predicted")) for x in dry["errors"]] == [("s3", True)]
+    assert "X" in dry["errors"][0]["error"]
+    out = mu.reconcile(b, NAME, conn=conn)
+    err = out["errors"][0]
+    assert err["scope"] == "s3" and err["blocked_outside"] == ["X"]
+    assert err["pending"][0].startswith("close s3")
+    assert "X" in b.rows["s3"]["blocked_by"] and b.rows["s3"]["status"] == "open"
+    assert milestone.LABEL_MOVED in b.rows["s3"]["labels"]
+
+
+def test_the_dry_run_plans_the_prerequisite_removal(fake, setup):
+    # the live dry run answered errors: [] and planned no dep remove
+    b, conn = setup
+    b.rows["s3"]["blocked_by"].append("s1")
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    out = mu.reconcile(b, NAME, conn=conn, dry_run=True)
+    calls = out["moved"][0]["calls"]
+    assert "dep remove s3 s1" in calls
+    assert calls.index("dep remove s3 s1") < next(
+        i for i, c in enumerate(calls) if c.startswith("close s3"))
+    assert out["errors"] == [] and writes(b) == []
+
+
+def test_reconcile_finishes_a_move_that_stopped_at_the_close(fake, setup):
+    # what hry/v515/7uei are now: labelled moved, SCOPE MOVED written, open,
+    # the close, the check's edge and the epic's note pending
+    b, conn = setup
+    b.rows["s3"]["labels"].append(milestone.LABEL_MOVED)
+    b.rows["s3"]["comments"].append(
+        "SCOPE MOVED → spec:sz-m2:s3 (reconcile)\n- milestone: M2\n- key: spec:sz-m2:s3\n"
+        "- worker: -")
+    b.rows["s3"]["blocked_by"].append("s1")
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    out = mu.reconcile(b, NAME, conn=conn)
+    e = out["moved"][0]
+    assert out["errors"] == [] and e["scope"] == "s3" and e["resumed"] is True
+    assert b.rows["s3"]["status"] == "closed" and "s3" not in b.rows["check"]["blocked_by"]
+    assert not any(c[0] == "update" and c[1] == "s3" for c in b.calls)  # label not again
+    assert _moved_note(b, "s3").startswith("SCOPE MOVED → spec:sz-m2:s3 (reconcile) (resumed)")
+    assert sum(t.startswith("SCOPE LEFT MILESTONE s3 ") for t in b.rows["E"]["comments"]) == 1
+    assert mu.reconcile(b, NAME, conn=conn)["moved"] == []
+
+
+def test_a_resumed_move_does_not_tell_the_epic_twice(fake, setup):
+    b, conn = setup
+    b.add("X", ref="other:X")
+    b.rows["s3"]["blocked_by"].append("X")
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    assert mu.reconcile(b, NAME, conn=conn)["errors"]        # X blocks the close
+    b.rows["X"]["status"] = "closed"
+    out = mu.reconcile(b, NAME, conn=conn)
+    assert out["errors"] == [] and out["moved"][0]["resumed"] is True
+    assert b.rows["s3"]["status"] == "closed"
+    assert sum(t.startswith("SCOPE LEFT MILESTONE s3 ") for t in b.rows["E"]["comments"]) == 1
+
+
+def test_revert_puts_the_removed_prerequisites_back(fake, setup):
+    b, conn = setup
+    b.rows["s3"]["blocked_by"].append("s1")
+    _move_to_m2(fake, action="act-c")
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    fake.on("POST", "/api/scheduler/actions/act-c/revert", (200, {"ok": True, "action_id": "act-v"}))
+    mu.act(b, NAME, "move-after", "s3", after=["fx"], milestone_arg="M2", reason="r",
+           conn=conn, caller="c", approved_by="u")
+    assert "s1" not in b.rows["s3"]["blocked_by"]
+    mu.revert(b, NAME, "act-c", reason="r", conn=conn, caller="c", approved_by="u")
+    assert b.rows["s3"]["status"] == "open" and "s1" in b.rows["s3"]["blocked_by"]
+
+
+def test_reconcile_back_puts_them_back_once(fake, setup):
+    b, conn = setup
+    b.rows["s3"]["blocked_by"].append("s1")
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    mu.reconcile(b, NAME, conn=conn)
+    _milestones(fake, {"M1": ["s1", "s2", "s3"], "M2": []})
+    mu.reconcile(b, NAME, conn=conn)
+    assert b.rows["s3"]["status"] == "open" and b.rows["s3"]["blocked_by"] == ["s1"]
+    # moved again and back again: the spent line is not read twice
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    mu.reconcile(b, NAME, conn=conn)
+    _milestones(fake, {"M1": ["s1", "s2", "s3"], "M2": []})
+    mu.reconcile(b, NAME, conn=conn)
+    assert b.rows["s3"]["blocked_by"] == ["s1"]
+    assert mu._removed_blocks(b, "s3") == []
+
+
+def test_the_dry_run_predicts_the_unassign_a_held_scope_refuses(fake, setup):
+    # zgrbz's root cause, second half: bd refuses another actor's unassign of
+    # an issue a worker holds in_progress. The dry run said errors: [].
+    b, conn = setup
+    b.rows["s3"]["assignee"] = "w1"
+    b.rows["s3"]["status"] = "in_progress"
+
+    def held(iid, *args):
+        if iid == "s3" and "--assignee" in args:
+            raise milestone.MilestoneError(
+                'claunch beads update failed: cannot reassign s3: held by "w1" (in_progress)')
+        return Board.update(b, iid, *args)
+    b.update = held
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    dry = mu.reconcile(b, NAME, conn=conn, dry_run=True)
+    assert writes(b) == []
+    assert [(e["scope"], e["predicted"]) for e in dry["errors"]] == [("s3", True)]
+    assert "in_progress held by w1" in dry["errors"][0]["error"]
+    out = mu.reconcile(b, NAME, conn=conn)
+    assert [e["scope"] for e in out["errors"]] == ["s3"]
+    assert out["errors"][0]["pending"][0] == "update s3 --assignee ''"
+    assert b.rows["s3"]["status"] == "in_progress"
+
+
+def test_an_open_assigned_scope_is_not_predicted_to_fail(fake, setup):
+    # open (not in_progress): the unassign goes through, nothing to predict
+    b, conn = setup
+    b.rows["s3"]["assignee"] = "w1"
+    _milestones(fake, {"M1": ["s1", "s2"], "M2": ["s3"]})
+    assert mu.reconcile(b, NAME, conn=conn, dry_run=True)["errors"] == []
+    assert mu.reconcile(b, NAME, conn=conn)["errors"] == []

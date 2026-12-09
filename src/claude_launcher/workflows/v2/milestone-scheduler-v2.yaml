@@ -445,9 +445,13 @@ nodes:
            배치를 바꿨다는 알림, 새 마일스톤 명세를 import 했다 — claunch-zgrbz): `claunch milestone
            reconcile --spec ${data.inputs.spec} --dry-run --json` 으로 바뀔 것을 보고, 그대로
            `--dry-run` 없이 부른다. moved 의 각 줄은 unlock 의 board 칸과 같다(배정이 풀린 워커,
-           hold 한 dependents — 위와 같이 다룬다). exit 1 이면 errors 의 pending 을 순서대로
-           `claunch beads <그 줄>` 로 부르거나, 워커가 in_progress 로 쥔 범위면 그 워커와 먼저
-           맞춘다. 범위를 옮기는 판단은 하지 않는다 — gds6 배치가 정본이다.
+           hold 한 dependents — 위와 같이 다룬다). 이 마일스톤 안의 선행 edge 는 명령이 걷고
+           (removed_blocks, claunch-apctp) 되돌림이 되살린다. exit 1 이면 errors 를 본다:
+           blocked_outside 가 있으면 다른 에픽의 열린 선행이 close 를 막은 것이다 — 그 선행을
+           사용자에게 알리고, 닫힌 뒤 reconcile 을 다시 부르면 멈춘 이동을 이어서 끝낸다(`--force`
+           로 닫지 않는다). 워커가 in_progress 로 쥔 범위면 그 워커와 먼저 맞추고 다시 부른다.
+           dry-run 의 errors 에 predicted 가 있으면 실제 실행이 그 자리에서 멈출 것이다.
+           범위를 옮기는 판단은 하지 않는다 — gds6 배치가 정본이다.
          · 사용자의 추가 요청(「이것도 마일스톤에 넣어 달라」는 지시, claunch-pirmt):
            `claunch milestone request open --spec ${data.inputs.spec} --text "<요청 그대로>"
            --thread <요청이 온 thread> --by <요청한 사람> --json` 으로 에픽에 연다. opened 가
