@@ -781,8 +781,16 @@ def test_a_merge_conflict_is_a_candidate_failure_a_person_deferred_at_the_limit(
     assert git(repo["wt"], "rev-parse", "refs/heads/milestone/shelter-M1") == head
     assert b.rows["s1"]["status"] == "open"
 
-    _integrate(b, repo, _py("pass"))
-    third = _integrate(b, repo, _py("pass"))
+    # The same candidate again counts once (claunch-7rmck); each new worker
+    # result that still conflicts is a new candidate and counts.
+    assert _integrate(b, repo, _py("pass"))["counted"] == 1
+    for i in (2, 3):
+        git(repo["main"], "checkout", "-q", "worker")
+        (repo["main"] / "a.txt").write_text(f"worker {i}\n", encoding="utf-8")
+        git(repo["main"], "commit", "-q", "-am", f"worker rewrites a.txt again ({i})")
+        repo["worker"] = git(repo["main"], "rev-parse", "HEAD")
+        git(repo["main"], "checkout", "-q", "master")
+        third = _integrate(b, repo, _py("pass"))
     assert third["counted"] == 3 and third["deferred"] is True
     assert b.rows["s1"]["status"] == "deferred"
     assert b.rows["s1"]["comments"][-1].startswith("DEFERRED: 3 failure(s)")
@@ -862,7 +870,8 @@ def test_an_empty_epic_value_runs_the_pool_yaml_test_of_this_platform(repo, monk
         out = _integrate(b, repo, "")
         assert out["result"] == result, name
         if result == "failed":
-            assert out["stage"] == "test"
+            # FAIL fails on the integration branch alone too (claunch-7rmck).
+            assert out["stage"] == "test-base" and out["uncounted"] is True
             assert FAIL in b.rows["s1"]["comments"][-1]
             git(repo["wt"], "reset", "-q", "--hard", out["head"])
 
@@ -914,7 +923,7 @@ def test_pool_yaml_steps_run_in_order_and_stop_at_the_first_failure(repo, tmp_pa
     b = milestone_board()
     milestone.assign(b, NAME, "s1", "w1")
     out = _integrate(b, repo, "")
-    assert out["result"] == "failed" and out["stage"] == "test"
+    assert out["result"] == "failed" and out["stage"] == "test-base"
     assert not marker.exists()
     git(repo["wt"], "reset", "-q", "--hard", out["head"])
     _pool_test(repo, [{"default": BOTH_PASS}, {"default": touch}])
@@ -1295,7 +1304,8 @@ def test_an_environment_shortage_is_reported_apart_and_a_passing_build_is_named(
     out = milestone.build(b, NAME, worktree=str(repo["wt"]))
     assert out["kind"] == "environment"
     assert "범위 실패로 세지 않는다" in b.rows["E"]["comments"][-1]
-    assert milestone.failures(b, "s1") == {"counted": 0, "unreachable": 0}
+    assert milestone.failures(b, "s1") == {"counted": 0, "unreachable": 0,
+                                          "repeated": 0, "retracted": 0}
     milestone.set_planner(b, NAME, {"build_command": _py("pass")}, by="u")
     assert milestone.build(b, NAME, worktree=str(repo["wt"]))["result"] == "passed"
     milestone.request_confirm(b, NAME, head)
@@ -2389,3 +2399,190 @@ def test_a_scope_added_by_a_request_after_the_confirm_request_makes_it_stale(rep
     rec = milestone.check_request(b, NAME)
     assert rec["integration_head"] == h2 and rec["request_stale"] is True
     assert rec["state"] == "not-requested"
+
+
+# --------------------------------------------------------------------------- #
+# environment failures, repeats and retraction (claunch-7rmck)
+# --------------------------------------------------------------------------- #
+
+def test_a_test_that_fails_on_the_branch_alone_is_not_the_scopes_failure(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    out = _integrate(b, repo, FAIL)
+    assert out["result"] == "failed" and out["stage"] == "test-base"
+    assert out["uncounted"] is True and out["base"]["result"] == "failed"
+    assert out["base"]["command"] == FAIL and out["epic_noted"] is True
+    assert milestone.failures(b, "s1")["counted"] == 0
+    assert b.rows["s1"]["comments"][-1].startswith(f"CANDIDATE BASE FAILED: @ {head[:12]}")
+    epic = [c for c in b.rows["E"]["comments"] if c.startswith("INTEGRATION BASE FAILED")]
+    assert len(epic) == 1 and epic[0].startswith(f"INTEGRATION BASE FAILED @ {head[:12]}")
+    # Again on the same HEAD: the scope gets its line, the epic not a second one.
+    assert isinstance(out["base"]["seconds"], float) and "cached" not in out["base"]
+    # Again on the same HEAD: the comparison is not run again (the epic says
+    # so already); the scope gets its line, the epic not a second one.
+    again = _integrate(b, repo, FAIL)
+    assert again["stage"] == "test-base" and again["epic_noted"] is False
+    assert again["base"]["cached"] is True and again["base"]["command"] == FAIL
+    assert len([c for c in b.rows["E"]["comments"]
+                if c.startswith("INTEGRATION BASE FAILED")]) == 1
+    assert b.rows["s1"]["status"] == "open"
+    assert git(repo["wt"], "rev-parse", "HEAD") == head
+    assert list(repo["scratch"].iterdir()) == []
+    assert "base-" not in git(repo["wt"], "worktree", "list")
+
+
+def test_a_failure_the_branch_alone_passes_is_counted_and_says_so(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    out = _integrate(b, repo, BOTH_FAIL)
+    assert out["stage"] == "test" and out["base"]["result"] == "passed"
+    assert out["counted"] == 1
+    assert "(base 대조: pass)" in b.rows["s1"]["comments"][-1]
+
+
+def test_the_same_candidate_failing_again_counts_once_and_never_defers(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    first = _integrate(b, repo, BOTH_FAIL, limit=2)
+    second = _integrate(b, repo, BOTH_FAIL, limit=2)
+    assert (first["counted"], second["counted"]) == (1, 1)
+    assert second["repeat"] is True and second["deferred"] is False
+    assert milestone.failures(b, "s1")["repeated"] == 1
+    assert b.rows["s1"]["status"] == "open"
+    rows = {r["id"]: r for r in milestone.scope_rows(b, NAME)}
+    assert rows["s1"]["failures"] == {"counted": 1, "unreachable": 0}
+
+
+def test_count_failures_keys_on_head_and_worker_and_takes_retractions_off():
+    texts = ["MERGE CANDIDATE FAILED: @ aaaaaaaaaaaa + bbbbbbbbbbbb: merge conflict",
+             "MERGE CANDIDATE FAILED: @ aaaaaaaaaaaa + bbbbbbbbbbbb = cc: `t` exit 1",
+             "MERGE CANDIDATE FAILED: @ aaaaaaaaaaaa + dddddddddddd: merge conflict",
+             "SCOPE FAILED: worker gave up", "SCOPE FAILED: worker gave up",
+             "FAILURE RETRACTED by sched: env", "GDS6 UNREACHABLE: x"]
+    assert milestone.count_failures(texts) == {
+        "counted": 3, "unreachable": 1, "repeated": 1, "retracted": 1}
+    # A retraction with nothing counted before it takes nothing off.
+    assert milestone.count_failures(["FAILURE RETRACTED by x: y",
+                                     "SCOPE FAILED: z"])["counted"] == 1
+
+
+def test_retract_takes_one_back_with_grounds_and_leaves_a_deferral():
+    b = milestone_board()
+    with pytest.raises(milestone.MilestoneError, match="no counted failure"):
+        milestone.retract_failure(b, NAME, "s1", why="w", by="sched")
+    for _ in range(2):
+        milestone.record_failure(b, NAME, "s1", "worker", "x", limit=2)
+    assert b.rows["s1"]["status"] == "deferred"
+    for kw, why in (({"why": " ", "by": "s"}, "--why"), ({"why": "w", "by": ""}, "--by")):
+        with pytest.raises(milestone.MilestoneError, match=why):
+            milestone.retract_failure(b, NAME, "s1", **kw)
+    out = milestone.retract_failure(b, NAME, "s1", why="base 대조 실패: 환경 원인", by="sched",
+                                    limit=2)
+    assert out["counted"] == 1 and out["retracted"] == 1 and out["deferred"] is True
+    assert "br undefer" in out["note"]
+    assert b.rows["s1"]["comments"][-1] == "FAILURE RETRACTED by sched: base 대조 실패: 환경 원인"
+
+
+def test_the_cli_retracts(monkeypatch, capsys):
+    import argparse
+    from claude_launcher import cli_milestone
+    b = milestone_board()
+    milestone.record_failure(b, NAME, "s1", "worker", "x")
+    monkeypatch.setattr(cli_milestone, "_board", lambda args: b)
+    p = argparse.ArgumentParser()
+    cli_milestone.register(p.add_subparsers())
+    args = p.parse_args(["milestone", "fail", "s1", "--spec", NAME, "--retract",
+                         "--why", "env", "--by", "sched", "--json"])
+    assert args.func(args) == 0
+    assert json.loads(capsys.readouterr().out)["counted"] == 0
+    args = p.parse_args(["milestone", "fail", "s1", "--spec", NAME])
+    assert args.func(args) != 0
+
+
+def test_a_moved_head_measures_the_base_again(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    assert _integrate(b, repo, FAIL)["stage"] == "test-base"
+    commit(repo["wt"], "d.txt", "integration adds d")
+    # The epic records a base failure for the old HEAD only: BOTH_FAIL passes
+    # on the new HEAD alone, so the failure is the scope's and counted.
+    out = _integrate(b, repo, BOTH_FAIL)
+    assert out["stage"] == "test" and out["base"]["result"] == "passed"
+    assert "cached" not in out["base"] and out["counted"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# the repository's worktree create hook (claunch-7rmck 5)
+# --------------------------------------------------------------------------- #
+
+HOOK = '''\
+import os, shutil, subprocess, sys
+root, path, branch = (os.environ[k] for k in ("CLAUNCH_WT_ROOT", "CLAUNCH_WT_PATH", "CLAUNCH_WT_BRANCH"))
+if os.path.exists(os.path.join(root, "hook-fails")):
+    sys.exit("hook refused")
+args = (["worktree", "add", "-b", branch, path] + ([os.environ["CLAUNCH_WT_START"]] if os.environ.get("CLAUNCH_WT_START") else [])
+        if os.environ.get("CLAUNCH_WT_NEW_BRANCH") == "1" else ["worktree", "add", path, branch])
+subprocess.run(["git", "-C", root] + args, check=True)
+shutil.copy(os.path.join(root, "ignored.txt"), os.path.join(path, "ignored.txt"))
+'''
+
+NEEDS_IGNORED = _py("import os, sys; sys.exit(not os.path.isfile('ignored.txt'))")
+
+
+def _hooked(repo):
+    """The main checkout has a gitignored ``ignored.txt`` and a create hook
+    that copies it into every checkout it makes."""
+    main = Path(repo["main"])
+    (main / ".gitignore").write_text("ignored.txt\nhook.py\n.claunch/\nhook-fails\n",
+                                     encoding="utf-8")
+    (main / "ignored.txt").write_text("x", encoding="utf-8")
+    (main / "hook.py").write_text(HOOK, encoding="utf-8")
+    (main / ".claunch").mkdir(exist_ok=True)
+    (main / ".claunch" / "worktree.yaml").write_text(
+        "create:\n  command: [" + json.dumps(sys.executable) + ", "
+        + json.dumps(str(main / "hook.py")) + "]\n  timeout: 60\n", encoding="utf-8")
+    return main
+
+
+def test_the_candidate_checkout_is_made_by_the_repositorys_create_hook(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    # Without the hook the gitignored file is not in the candidate.
+    assert _integrate(b, repo, NEEDS_IGNORED)["stage"] == "test-base"
+    git(repo["wt"], "reset", "-q", "--hard", "HEAD")
+    _hooked(repo)
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    out = _integrate(b, repo, NEEDS_IGNORED)
+    assert out["result"] == "merged"
+    # The hook got the HEAD's SHA as an existing branch: detached, no branch made.
+    assert {ln.strip("*+ ") for ln in git(repo["wt"], "branch", "--list").splitlines()} == {
+        "master", "milestone/shelter-M1", "worker"}
+    assert list(repo["scratch"].iterdir()) == []
+
+
+def test_a_failing_create_hook_is_stage_setup_and_not_counted(repo):
+    main = _hooked(repo)
+    (main / "hook-fails").write_text("", encoding="utf-8")
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    out = _integrate(b, repo, _py("pass"))
+    assert out["result"] == "failed" and out["stage"] == "setup"
+    assert out["uncounted"] is True and out["counted"] == 0
+    assert "hook refused" in out["why"]
+    assert b.rows["s1"]["comments"][-1].startswith(f"CANDIDATE SETUP FAILED: @ {head[:12]}")
+    assert git(repo["wt"], "rev-parse", "HEAD") == head
+    assert "base-" not in git(repo["wt"], "worktree", "list")
+
+
+def test_the_integration_worktree_is_made_by_the_create_hook(tmp_path):
+    main = tmp_path / "repo"
+    main.mkdir()
+    git(main, "init", "-q", "-b", "master")
+    commit(main, "a.txt", "a")
+    _hooked({"main": main})
+    out = milestone.ensure_worktree({**PLANNER, "repo": str(main)}, str(tmp_path / "wt"))
+    assert out["created"] and (tmp_path / "wt" / "ignored.txt").is_file()
+    assert git(tmp_path / "wt", "symbolic-ref", "--short", "HEAD") == "milestone/shelter-M1"

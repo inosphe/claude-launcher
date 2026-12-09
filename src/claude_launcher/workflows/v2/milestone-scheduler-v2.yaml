@@ -289,8 +289,30 @@ nodes:
              「scan skipped: integration push not approved」를 적는다 — 이 자리에서 즉석 질문으로 push 를 묻지 않는다.
              hosts 가 비어 있지 않으면 같은 publish --integration 으로 새 통합 HEAD 를 올린다
              (재실측에서 이미 올렸으면 다시 올리지 않는다).
-           - failed: ref·범위 상태는 그대로다. 워커에게 실패 요지와 코멘트 위치를
-             보낸다. deferred 가 true 면 범위가 미뤄졌다 — 사용자에게 thread 로 알린다.
+           - failed: ref·범위 상태는 그대로다. stage 로 나눈다(claunch-7rmck):
+             · stage merge·test·allowlist: 범위 실패로 셌다. 워커에게 실패 요지와 코멘트
+               위치를 보낸다. deferred 가 true 면 범위가 미뤄졌다 — 사용자에게 thread 로
+               알린다. repeat 가 true 면 같은 후보(통합 HEAD·워커 SHA 동일)의 재실행이라 세지
+               않았다. 출력의 base 는 같은 시험을 통합 HEAD 단독으로 돌린 대조다(test 단계 실패
+               때만, base.seconds 가 그 시간). base.result passed 면 범위 원인이다.
+             · stage setup: 후보 checkout 을 만드는 저장소의 worktree 생성 훅
+               (.claunch/worktree.yaml)이 실패했다. 범위 실패로 세지 않았다(uncounted). 워커에게
+               고치라고 보내지 않는다 — 사용자에게 thread 로 훅 실패 요지(why)를 알리고, 고쳐졌다는
+               답이 오면 같은 integrate 를 다시 부른다.
+             · stage test-base: 같은 시험이 통합 HEAD 단독에서도 실패했다 — 저장소 환경이나 통합
+               브랜치 원인이다. 범위 실패로 세지 않았고(uncounted), 에픽에 `INTEGRATION BASE
+               FAILED @ <HEAD>` 가 한 번 남는다. 워커에게 고치라고 보내지 않고 기다리게 한다.
+               에픽 코멘트가 새로 섰으면(epic_noted true) 사용자에게 thread 로 묻는다: 실패 명령·
+               종료 코드·꼬리, 「환경을 고친 뒤 다시 integrate」(권장)와 「시험 명령을 바꾼다
+               (planner --set candidate_test)」. 범위는 hold 하지 않는다 — 같은 HEAD 의 다음
+               integrate 는 대조를 다시 돌리지 않고 test-base 로 답하므로(base.cached) 셈이 늘지
+               않는다. 그래도 답이 오거나 통합 HEAD 가 바뀌기 전에는 같은 HEAD 에서 다른 범위의
+               integrate 를 부르지 않는다(후보 시험 시간만 쓴다).
+             · 잘못 센 실패 철회: 이미 센 실패가 같은 HEAD 의 test-base 대조(에픽의 INTEGRATION
+               BASE FAILED @ <그 HEAD>)나 stage setup 으로 환경 원인임이 확인되면 스케줄러 재량으로
+               `claunch milestone fail <범위> --retract --why "<근거: 그 코멘트>" --by <이 세션>` 을
+               부르고 사용자 thread 에 사후로 알린다. 그 밖의 근거(사람이 말한 원인, 짐작)는 사용자
+               몫이다 — 묻고 답대로 한다. 철회해도 미뤄진 범위는 그대로다(출력의 note).
            - held: 기능 미완(partial)이거나 재조정 요청·결정 대기·hold 이거나, 워커
              결과에 배정 전에 만든 커밋이 있다(older). 닫지 않는다. 워커에게 이유를
              보낸다. older 면 채택 여부를 사용자에게 묻는다(아래 hold). partial 이면

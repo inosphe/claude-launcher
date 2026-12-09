@@ -151,11 +151,23 @@ def _cmd_publish(args) -> int:
 
 @_run
 def _cmd_fail(args) -> int:
+    if args.retract:
+        if args.kind:
+            raise milestone.MilestoneError("fail --retract takes no --kind")
+        out = milestone.retract_failure(_board(args), args.spec, args.scope,
+                                        why=args.why, by=args.by, limit=args.limit)
+        _emit(args, {"ok": True, **out},
+              f"{args.scope}: retracted, {out['counted']}/{out['limit']} counted"
+              + (f" ({out['note']})" if out.get("note") else ""))
+        return 0
+    if not args.kind:
+        raise milestone.MilestoneError("fail: --kind is required (or --retract)")
     out = milestone.record_failure(_board(args), args.spec, args.scope, args.kind,
                                    args.detail, limit=args.limit)
     _emit(args, {"ok": True, **out},
           f"{args.scope}: {out['counted']}/{out['limit']} counted, "
           f"{out['unreachable']} unreachable"
+          + (" (same candidate again: not counted)" if out.get("repeat") else "")
           + (" -> deferred" if out["deferred"] else ""))
     return 0
 
@@ -655,10 +667,16 @@ def register(sub) -> None:
     s.add_argument("--integration", action="store_true",
                    help="the scheduler's publish of the integration branch "
                         "(fast-forward only) for workers on other hosts")
-    s = verb("fail", _cmd_fail, "record one failure; defer at the limit")
+    s = verb("fail", _cmd_fail, "record one failure (defer at the limit), "
+             "or --retract one counted wrongly")
     s.add_argument("scope")
-    s.add_argument("--kind", required=True, choices=sorted(milestone.FAILURE_KINDS))
+    s.add_argument("--kind", default="", choices=[""] + sorted(milestone.FAILURE_KINDS))
     s.add_argument("--detail", default="")
+    s.add_argument("--retract", action="store_true",
+                   help="take one counted failure back (FAILURE RETRACTED; needs --why)")
+    s.add_argument("--why", default="", help="the grounds of --retract")
+    s.add_argument("--by", default=os.environ.get("CLAUNCH_SESSION", ""),
+                   help="who retracts it (default: this session)")
     s.add_argument("--limit", type=int, default=milestone.DEFAULT_FAIL_LIMIT)
     s = verb("decision", _cmd_decision,
              "mark a scope as waiting on a planner decision (or --clear it)")

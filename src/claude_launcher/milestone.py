@@ -110,6 +110,47 @@ ASSIGN_SLACK = 60
 COUNTED_FAILURES = (CANDIDATE_FAILED, SCOPE_FAILED)
 FAILURE_KINDS = {"candidate": CANDIDATE_FAILED, "worker": SCOPE_FAILED,
                  "unreachable": UNREACHABLE}
+#: One counted failure taken back (claunch-7rmck): ``FAILURE RETRACTED by
+#: <who>: <why>``. Each one takes one off the count, never below zero.
+FAILURE_RETRACTED = "FAILURE RETRACTED"
+#: A candidate test that failed on the integration branch's HEAD as well
+#: (claunch-7rmck): the cause is the repository's environment or the branch,
+#: not the scope, so it is recorded on the scope uncounted and once per HEAD
+#: on the epic.
+CANDIDATE_BASE_FAILED = "CANDIDATE BASE FAILED"
+INTEGRATION_BASE_FAILED = "INTEGRATION BASE FAILED"
+#: The candidate checkout could not be made: the repository's worktree create
+#: hook failed (claunch-7rmck). Recorded on the scope, uncounted.
+CANDIDATE_SETUP_FAILED = "CANDIDATE SETUP FAILED"
+#: ``MERGE CANDIDATE FAILED: @ <head> + <worker>`` -- the candidate a failure
+#: is about. The same candidate failing again counts once (claunch-7rmck).
+_CANDIDATE_KEY = re.compile(r"^" + re.escape(CANDIDATE_FAILED)
+                            + r":\s*@\s*([0-9a-f]{7,40})\s*\+\s*([0-9a-f]{7,40})")
+
+
+def count_failures(texts: List[str]) -> Dict[str, int]:
+    """A scope's failure counts from its comment texts: ``counted`` (toward
+    the defer limit), ``unreachable``, ``repeated`` (a candidate failure on a
+    head+worker pair already counted, not counted again) and ``retracted``
+    (FAILURE RETRACTED comments that took one off)."""
+    seen: set = set()
+    counted = repeated = retracted = 0
+    for t in texts:
+        if t.startswith(COUNTED_FAILURES):
+            m = _CANDIDATE_KEY.match(t)
+            if m:
+                key = (m.group(1)[:12], m.group(2)[:12])
+                if key in seen:
+                    repeated += 1
+                    continue
+                seen.add(key)
+            counted += 1
+        elif t.startswith(FAILURE_RETRACTED) and counted > 0:
+            counted -= 1
+            retracted += 1
+    return {"counted": counted,
+            "unreachable": sum(t.startswith(UNREACHABLE) for t in texts),
+            "repeated": repeated, "retracted": retracted}
 
 
 class MilestoneError(Exception):
@@ -1005,8 +1046,8 @@ def scope_rows(board, name: str, clerk: Optional[dict] = None) -> List[dict]:
                "decision_url": "", "decision_reason": "", "merge": "",
                "hold_reason": "", "hold_by": "",
                "assigned_at": "", "host": "", "failures": {
-                   "counted": sum(t.startswith(COUNTED_FAILURES) for t in texts),
-                   "unreachable": sum(t.startswith(UNREACHABLE) for t in texts)}}
+                   k: v for k, v in count_failures(texts).items()
+                   if k in ("counted", "unreachable")}}
         ref = str(r.get("external_ref") or "")
         if ref.startswith(prefix):
             row["frame"] = ref[len(prefix):]
@@ -1207,9 +1248,30 @@ def assign(board, name: str, scope: str, worker: str, *,
 
 
 def failures(board, scope: str) -> Dict[str, int]:
-    texts = _comments(board, scope)
-    return {"counted": sum(t.startswith(COUNTED_FAILURES) for t in texts),
-            "unreachable": sum(t.startswith(UNREACHABLE) for t in texts)}
+    return count_failures(_comments(board, scope))
+
+
+def retract_failure(board, name: str, scope: str, *, why: str, by: str,
+                    limit: int = DEFAULT_FAIL_LIMIT) -> dict:
+    """Take one counted failure of ``scope`` back (claunch-7rmck): a failure
+    whose cause was not the scope -- the repository's environment, shown by
+    the same test failing on the integration branch's HEAD. Writes ``FAILURE
+    RETRACTED by <by>: <why>``. A deferred scope stays deferred: a person
+    (or the scheduler, per milestone-scheduler-v2) picks it up again."""
+    if not str(why or "").strip():
+        raise MilestoneError("fail --retract: --why names the grounds (it goes on the board)")
+    if not str(by or "").strip():
+        raise MilestoneError("fail --retract: --by names who retracts it")
+    row = _scope(board, name, scope)
+    if failures(board, scope)["counted"] < 1:
+        raise MilestoneError(f"{scope}: no counted failure to retract")
+    board.comment(scope, f"{FAILURE_RETRACTED} by {by.strip()}: {why.strip()}")
+    counts = failures(board, scope)
+    deferred = row.get("status") == "deferred"
+    return {"scope": scope, "retracted": True, **counts, "limit": limit,
+            "deferred": deferred,
+            **({"note": "the scope stays deferred: br undefer to pick it up again"}
+               if deferred else {})}
 
 
 def record_failure(board, name: str, scope: str, kind: str, detail: str, *,
@@ -1220,16 +1282,21 @@ def record_failure(board, name: str, scope: str, kind: str, detail: str, *,
     if kind not in FAILURE_KINDS:
         raise MilestoneError(f"kind: one of {', '.join(FAILURE_KINDS)}")
     _scope(board, name, scope)
+    before = failures(board, scope)
     board.comment(scope, f"{FAILURE_KINDS[kind]}: {detail}".strip())
     counts = failures(board, scope)
-    deferred = kind != "unreachable" and counts["counted"] >= limit
+    # A repeat of a candidate already counted adds nothing, so it does not
+    # defer either (claunch-7rmck: the same candidate called again with --json).
+    deferred = (kind != "unreachable" and counts["counted"] >= limit
+                and counts["counted"] > before["counted"])
     if deferred:
         board.defer(scope)
         board.comment(scope, f"{DEFERRED}: {counts['counted']} failure(s), "
                              f"limit {limit} — a person picks it up again "
                              "(br undefer)")
     return {"scope": scope, "kind": kind, **counts, "limit": limit,
-            "deferred": deferred}
+            "deferred": deferred,
+            "repeat": counts["repeated"] > before["repeated"]}
 
 
 def mark_decision(board, name: str, scope: str, url: str = "", *,
@@ -2236,6 +2303,60 @@ def _git(cwd: str, *args: str, check: bool = True) -> subprocess.CompletedProces
     return proc
 
 
+class SetupFailed(MilestoneError):
+    """The repository's worktree create hook failed (or cannot be read) for a
+    checkout the scheduler makes: the environment, never a scope's failure
+    (claunch-7rmck)."""
+
+
+def _checkout(cwd: str, path: str, branch: str, *, new_branch: bool,
+              start: str = "", detach: bool = False) -> None:
+    """Make the checkout ``path`` of the repository of ``cwd`` the way
+    ``claunch worktree`` makes one (claunch-7rmck): through the repository's
+    create hook (``.claunch/worktree.yaml``, which brings in what a build
+    needs and git does not track) when it has one, ``git worktree add``
+    otherwise. A hook that cannot be read or fails raises
+    :class:`SetupFailed`.
+
+    ``detach`` checks ``branch`` -- a full commit SHA -- out detached. The
+    hook contract has no detach option; it is given the SHA as an existing
+    ``CLAUNCH_WT_BRANCH`` (``CLAUNCH_WT_NEW_BRANCH=0``), which a hook running
+    ``git worktree add <path> <branch>`` checks out detached."""
+    from pathlib import Path
+
+    from . import worktree as worktree_mod
+
+    root = worktree_mod.repo_root(cwd)
+    hook, error = worktree_mod.load_create_hook(root) if root else (None, "")
+    if error:
+        raise SetupFailed(error)
+    if hook is None:
+        if detach:
+            _git(cwd, "worktree", "add", "--detach", path, branch)
+        elif new_branch:
+            _git(cwd, "worktree", "add", "-b", branch, path, *([start] if start else []))
+        else:
+            _git(cwd, "worktree", "add", path, branch)
+        return
+    try:
+        worktree_mod._run_create_hook(root, hook, Path(path), branch,
+                                      new_branch=new_branch, start=start)
+    except worktree_mod.WorktreeError as exc:
+        raise SetupFailed(str(exc)) from None
+
+
+def _temp_checkout(cwd: str, path: str, at: str) -> None:
+    """A temporary detached checkout of the full SHA ``at`` at ``path``
+    (:func:`_checkout`)."""
+    _checkout(cwd, path, at, new_branch=False, detach=True)
+
+
+def _drop_checkout(cwd: str, path: str) -> None:
+    _git(cwd, "worktree", "remove", "--force", path, check=False)
+    shutil.rmtree(path, ignore_errors=True)
+    _git(cwd, "worktree", "prune", check=False)
+
+
 def ensure_worktree(planner: dict, path: str, *, start: str = "") -> dict:
     """The scheduler's own worktree of the integration branch, at ``path``,
     from the planner's ``repo``. The branch starts at ``start`` (the batch's
@@ -2257,10 +2378,10 @@ def ensure_worktree(planner: dict, path: str, *, start: str = "") -> dict:
     else:
         exists = _git(repo, "rev-parse", "--verify", "--quiet",
                       f"refs/heads/{branch}", check=False).returncode == 0
-        if exists:
-            _git(repo, "worktree", "add", path, branch)
-        else:
-            _git(repo, "worktree", "add", "-b", branch, path, start or base)
+        # The repository's create hook makes it, as for any claunch worktree:
+        # the engine build runs here (claunch-7rmck).
+        _checkout(repo, path, branch, new_branch=not exists,
+                  start="" if exists else (start or base))
         created = True
     head = _git(path, "rev-parse", "HEAD").stdout.strip()
     return {"worktree": path, "branch": branch, "head": head, "created": created}
@@ -2450,6 +2571,81 @@ def direct_outside(board, scope: str, repo: str, base: str, result: str) -> List
             and not any(_covers(p, e) for e in allow)]
 
 
+def _base_control(worktree: str, head: str, test_cmd: str, timeout: int,
+                  scratch: Optional[str]) -> dict:
+    """Run the candidate test the same way on ``head`` alone -- the
+    integration branch without the scope (claunch-7rmck). ``{result:
+    passed|failed|unknown, command, exit, tail, why}``: ``unknown`` when it
+    could not be run (no test for this platform on ``head``, a worktree that
+    would not check out) -- the candidate's failure is then counted as before."""
+    tmp = tempfile.mkdtemp(prefix="base-", dir=scratch)
+    os.rmdir(tmp)
+    started = time.monotonic()
+    try:
+        try:
+            _temp_checkout(worktree, tmp, head)
+        except MilestoneError as exc:
+            return {"result": "unknown", "why": _tail(str(exc), 3)}
+        try:
+            failed = _run_candidate_tests(test_cmd, tmp, timeout)
+        except MilestoneError as exc:
+            return {"result": "unknown", "why": str(exc)}
+        seconds = round(time.monotonic() - started, 1)
+        if failed is None:
+            return {"result": "passed", "seconds": seconds}
+        command, run = failed
+        return {"result": "failed", "command": command, "exit": run.returncode,
+                "seconds": seconds, "tail": _tail(run.stdout + "\n" + run.stderr)}
+    finally:
+        _drop_checkout(worktree, tmp)
+
+
+_BASE_MARK = re.compile(r"^" + re.escape(INTEGRATION_BASE_FAILED)
+                        + r" @ ([0-9a-f]{7,40}): `(.*?)` exit (-?\d+)")
+
+
+def _base_known_failed(board, name: str, head: str) -> Optional[dict]:
+    """The base result the epic already records for ``head`` (an
+    ``INTEGRATION BASE FAILED @ <head>`` comment), so the next candidate on
+    the same HEAD does not run the comparison again (claunch-7rmck). None
+    when the epic records none for this HEAD: a moved HEAD is measured anew."""
+    epic = find_epic(board, name)["id"]
+    for t in reversed(_comments(board, epic)):
+        m = _BASE_MARK.match(t)
+        if m and head.startswith(m.group(1)):
+            return {"result": "failed", "command": m.group(2), "exit": int(m.group(3)),
+                    "seconds": 0.0, "cached": True}
+    return None
+
+
+def _base_line(base: dict) -> str:
+    if base["result"] == "failed":
+        return f"`{base.get('command')}` exit {base.get('exit')}"
+    if base["result"] == "unknown":
+        return f"대조 불가 — {base.get('why') or '?'}"
+    return "pass"
+
+
+def _record_base_failure(board, name: str, scope: str, head: str, candidate: str,
+                         command: str, test, base: dict) -> dict:
+    """The candidate and the integration branch's HEAD alone both fail the
+    test: write it on the scope, uncounted, and once per HEAD on the epic, for
+    the scheduler to ask the user (claunch-7rmck)."""
+    board.comment(scope, f"{CANDIDATE_BASE_FAILED}: @ {head[:12]} = {candidate[:12]}: "
+                         f"`{command}` exit {test.returncode}; base {head[:12]} alone: "
+                         f"{_base_line(base)} — 환경 또는 통합 브랜치 원인, 범위 실패로 "
+                         "세지 않는다\n" + _tail(test.stdout + "\n" + test.stderr, 10))
+    epic = find_epic(board, name)["id"]
+    mark = f"{INTEGRATION_BASE_FAILED} @ {head[:12]}"
+    noted = any(t.startswith(mark) for t in _comments(board, epic))
+    if not noted:
+        board.comment(epic, f"{mark}: `{base.get('command')}` exit {base.get('exit')} "
+                            f"(첫 확인: {scope} 후보) — 통합 브랜치 끝에서도 시험이 "
+                            "실패한다. 저장소 환경이나 통합 브랜치를 고치기 전에는 어느 "
+                            "범위든 test 단계에서 실패한다\n" + _tail(base.get("tail") or "", 10))
+    return {"epic": epic, "epic_noted": not noted, **failures(board, scope)}
+
+
 def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
               worker_sha: str, base_sha: str, test_cmd: str,
               scratch: Optional[str] = None, partial: bool = False,
@@ -2535,7 +2731,17 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
     tmp = tempfile.mkdtemp(prefix=f"cand-{scope}-", dir=scratch)
     os.rmdir(tmp)  # git worktree add wants to create it
     try:
-        _git(worktree, "worktree", "add", "--detach", tmp, head)
+        try:
+            _temp_checkout(worktree, tmp, head)
+        except SetupFailed as exc:
+            # The repository's create hook failed: the environment, not the
+            # scope -- recorded uncounted (claunch-7rmck).
+            board.comment(scope, f"{CANDIDATE_SETUP_FAILED}: @ {head[:12]}: {exc} — "
+                                 "후보 checkout 의 worktree 생성 훅이 실패했다, 범위 실패로 "
+                                 "세지 않는다")
+            return {"scope": scope, "result": "failed", "stage": "setup",
+                    "uncounted": True, "head": head, "why": str(exc),
+                    **failures(board, scope)}
         merge = _git(tmp, "-c", "user.name=claunch milestone",
                      "-c", "user.email=milestone@claunch.invalid",
                      "merge", "--no-ff", "--no-edit", "-m",
@@ -2551,11 +2757,20 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
         failed = _run_candidate_tests(test_cmd, tmp, timeout)
         if failed is not None:
             command, test = failed
+            base = (_base_known_failed(board, name, head)
+                    or _base_control(worktree, head, test_cmd, timeout, scratch))
+            out = {"scope": scope, "result": "failed", "head": head,
+                   "candidate": candidate, "command": command,
+                   "exit": test.returncode, "base": base}
+            if base["result"] == "failed":
+                return {**out, "stage": "test-base", "uncounted": True,
+                        **_record_base_failure(board, name, scope, head, candidate,
+                                               command, test, base)}
             detail = (f"@ {head[:12]} + {worker_full[:12]} = {candidate[:12]}: "
-                      f"`{command}` exit {test.returncode}\n"
+                      f"`{command}` exit {test.returncode} "
+                      f"(base 대조: {_base_line(base)})\n"
                       + _tail(test.stdout + "\n" + test.stderr))
-            return {"scope": scope, "result": "failed", "stage": "test",
-                    "head": head, "candidate": candidate,
+            return {**out, "stage": "test",
                     **record_failure(board, name, scope, "candidate", detail,
                                      limit=limit)}
         if _git(worktree, "rev-parse", "HEAD").stdout.strip() != head:
@@ -2575,9 +2790,7 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
                 **({"fetched": fetched} if fetched else {}),
                 **({"unverified": unverified.strip()} if unverified.strip() else {})}
     finally:
-        _git(worktree, "worktree", "remove", "--force", tmp, check=False)
-        shutil.rmtree(tmp, ignore_errors=True)
-        _git(worktree, "worktree", "prune", check=False)
+        _drop_checkout(worktree, tmp)
 
 
 # --------------------------------------------------------------------------- #
