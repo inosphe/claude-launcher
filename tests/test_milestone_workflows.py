@@ -195,6 +195,17 @@ def test_the_host_sub_lead_spawns_its_own_workers_and_only_relays():
     assert nodes["wake.stop"].props["criteria"] == ["silent"]
 
 
+def test_the_host_sub_lead_spawns_workers_with_the_beads_pack():
+    """claunch-po8mi review (s1433-w-1): on a multi-host milestone the sub-lead
+    creates workers itself with MCP ``spawn`` -- no delegation row, so the
+    preset's ``prompt_packs`` never reach them. The relay instruction names the
+    pack in the spawn body itself, the same default as the preset's w node."""
+    relay = " ".join(chart("milestone-host-v2").nodes["relay"].props["prompt"].split())
+    spawn = relay[relay.index("MCP `spawn`"):relay.index("시작 입력 workspace")]
+    assert "`workflow: milestone-worker-v2`" in spawn
+    assert "`prompt_packs: [beads]`" in spawn
+
+
 def test_the_host_sub_lead_has_no_choice_but_its_silent_stop():
     nodes = chart("milestone-host-v2").nodes
     chooses = [k for k, n in nodes.items() if n.type == "choose"]

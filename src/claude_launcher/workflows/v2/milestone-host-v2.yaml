@@ -69,7 +69,9 @@ nodes:
       1. 스케줄러의 배정(범위 id, 에픽 id, 명세 이름, 통합 브랜치, 통합 HEAD):
          · 일감이 없는 자식 워커(`children`, milestone-worker-v2)가 있으면 그 워커에게,
            없고 자식 수가 ${data.inputs.workers} 보다 적으면 새로 띄운다 — MCP `spawn` 에
-           `workflow: milestone-worker-v2`, `issue_pending: true`, 그리고 시작 입력
+           `workflow: milestone-worker-v2`, `issue_pending: true`, `prompt_packs: [beads]`
+           (워커가 범위 아래 하위 일감을 보드에 만들 때 쓰는 지침 팩. fleet milestone 프리셋의
+           w 노드 기본값과 같다 — claunch-po8mi), 그리고 시작 입력
            workspace 「${data.inputs.workspace}」가 있으면 `workspace` 로 준다(워커는 그
            디렉터리에서 브랜치를 바꾸지 않는다 — 범위 런이 `$CLAUNCH_SCRATCH` 에 자기
            워크트리를 판다). spawn 은 승인 대기로 돌아올 수 있다: 블록이 와서
