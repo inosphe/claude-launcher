@@ -513,3 +513,100 @@ def test_open_sub_issues_hold_the_merge_and_the_worker_closes_them_first():
     report = _prompt("milestone-worker-v2", "report")
     assert "하위 일감(`--parent ${data.scope.issue}` 로 만든 것)이 모두 닫혔는지" in report
     assert "held(stage subissues)" in report
+
+
+# claunch-j6itv (user th-a7c270 m-43a67942, draft m-be588785): an approval or
+# decision asked of the user goes out as a thread message -- terminal output
+# and a mesh line to the scheduler alone do not reach the user.
+THREAD_RULE = ("결정할 것 한 줄", "답하는 곳(설계 진행 화면 주소, 에디터 경로, 명령)",
+               "한 줄 권장안", "권장안을 첫 번째에 「(권장)」으로 둔다",
+               "같은 스레드에 한 줄을 남긴다")
+
+
+def test_every_milestone_definition_states_the_thread_rule():
+    for name in ("milestone-scheduler-v2", "milestone-worker-v2", "milestone-scope-v2"):
+        body = text(name)
+        assert "claunch-j6itv" in body and "th-a7c270 m-43a67942" in body, name
+        assert "터미널 출력이나" in body and "스레드 메시지" in body, name
+
+
+def test_the_scope_run_asks_the_user_in_a_thread_with_three_items():
+    design = _prompt("milestone-scope-v2", "design")
+    i = design.index("사용자 요청은 스레드로(claunch-j6itv")
+    rule = design[i:i + 900]
+    for want in THREAD_RULE + ("열린 스레드가 있으면 그 스레드를 쓰고, 없으면 thread_open 으로 연다",
+                               "thread_ask, 또는 @user 를 붙인 thread_reply",
+                               "`USER ASK ${params.issue} <th-id> — <요지>`",
+                               "`결정 대기 ${params.issue} <주소> (thread <th-id>)`",
+                               "같은 질문은 한 번만 올린다"):
+        assert want in rule, want
+
+
+def test_a_decision_wait_is_posted_by_the_worker_with_the_thread_id_to_the_scheduler():
+    design = _prompt("milestone-scope-v2", "design")
+    i = design.index("· 3(결정 대기)")
+    part = design[i:design.index("· 2(연결 불가)")]
+    assert "이 워커가 사용자에게 스레드 메시지로 요청한다" in part
+    assert part.index("스레드 메시지로") < part.index("`결정 대기 ${params.issue} <주소> (thread <th-id>)`")
+    assert "다시 올리지 않는다" in part
+    assert "--clear` 를 부르고, 같은 스레드에 한 줄을 남긴다" in part
+
+
+def test_a_refused_design_is_asked_by_the_scheduler_and_by_the_worker_only_as_fallback():
+    design = _prompt("milestone-scope-v2", "design")
+    i = design.index("· 6(열린 옛 실행)")
+    part = design[i:design.index("· 4(마일스톤 밖)")]
+    assert "질문을 스레드에 올리는 것은 스케줄러다" in part
+    assert "이 워커는 그 질문을 스레드에 올리지 않는다" in part
+    assert "스케줄러에 닿지 않으면" in part and "`(thread <th-id>)`" in part
+
+
+def test_the_worker_asks_for_an_adoption_in_its_scope_thread():
+    build = _prompt("milestone-scope-v2", "build")
+    i = build.index("채택이고")
+    part = build[i:i + 900]
+    for want in ("hold(by 이 세션)", "스레드 메시지", "작성 시각", "「(권장)」",
+                 "`USER ASK ${params.issue} <th-id> — 채택 <SHA...>`",
+                 "`채택 승인 ${params.issue} <SHA...> (thread <th-id>/<답 메시지 id>)`",
+                 "같은 스레드에 한 줄"):
+        assert want in part, want
+    # human work names the same three items
+    for want in ("무엇이 필요한가(결정할 것 한 줄)", "어디서 누르는가(답하는 곳:",
+                 "이 범위의 열린 스레드가 있으면 그 스레드를 쓰고"):
+        assert want in build, want
+    worker = _prompt("milestone-worker-v2", "scope")
+    for want in ("`USER ASK <범위> <th-id> — <요지>`",
+                 "`결정 대기 <범위> <주소> (thread <th-id>)`",
+                 "기존 커밋 채택도 같은 순서로 이 워커가 묻는다",
+                 "터미널 출력이나 스케줄러 메시만으로 끝내지 않는다"):
+        assert want in worker, want
+
+
+def test_the_scheduler_does_not_ask_again_what_a_worker_posted():
+    dispatch = _prompt("milestone-scheduler-v2", "dispatch")
+    i = dispatch.index("사용자 요청은 스레드로(claunch-j6itv")
+    rule = dispatch[i:dispatch.index("· 결정 질문 보고")]
+    for want in THREAD_RULE + ("워커가 이미 올렸다 — 이 세션은 다시 올리지 않고 기록(decision·hold)과 필요한 전달만 한다",
+                               "integrate 의 held 가 낸 older 채택",
+                               "마일스톤 단위 질문(설계 거절 뒤 새 설계·재사용"):
+        assert want in rule, want
+    j = dispatch.index("· 결정 질문 보고")
+    decision = dispatch[j:dispatch.index("· 설계 거절 보고")]
+    assert "사용자에게 다시 올리지 않는다" in decision and "th-id 가 없으면" in decision
+    k = dispatch.index("· 설계 거절 보고")
+    refused = dispatch[k:dispatch.index("· 채택 요청")]
+    assert "마일스톤 단위 질문이라 이 세션이 올린다" in refused
+    assert "「(권장)」" in refused
+    adopt = dispatch[dispatch.index("· 채택 요청"):dispatch.index("· hold — ")]
+    assert "이 세션은 다시 묻지 않는다" in adopt
+    assert "integrate 의 held 가 older 를 냈으면 th-id 가 없는 질문이다" in adopt
+
+
+def test_a_retry_exit_reruns_the_failed_round_once():
+    """claunch-mameo (th-dfd89f m-801b1122): exit 7 -- the last round of the
+    chained run failed -- calls retry once and goes back to wait."""
+    design = _prompt("milestone-scope-v2", "design")
+    i = design.index("· 7(재시도 필요)")
+    part = design[i:i + 400]
+    assert "`claunch milestone gds6 --spec ${params.spec} retry --run <run id>` 를 한 번 부르고" in part
+    assert "`wait` 로 돌아간다" in part and "retry 가 1(거절)로 끝나면 fail 로 보고한다" in part
