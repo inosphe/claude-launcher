@@ -289,6 +289,15 @@ HTTP 를 부르지 않는다.
    assignee 비우기나 닫기를 보드가 거절하면 통합 브랜치를 옮기기 전 HEAD 로 되돌리고 assignee 를
    복원한 뒤 `failed`(stage `board-close`, `merge`·`error`·`reverted`, 세지 않음)로 답한다. 닫기 뒤
    MERGED 코멘트만 실패하면 stage `board-comment` 다.
+5c. claim 된 범위(claunch-5vnz8): status 가 `in_progress` 이고 assignee 가 있으면 시험·병합 전에
+   `held`(stage `claimed`, `holder`, 세지 않음)로 답한다. bd 는 holder 가 아닌 actor 가 claim 된
+   이슈의 assignee 를 바꾸지 못하게 하고(`--force` 는 결정 8 로 쓰지 않는다), 아래 6 의 닫기는
+   assignee 를 먼저 비운다. 워커는 보고 전에 자기 claim 을 푼다(`claunch beads update <범위> --status
+   open`, milestone-worker-v2 report). assignee 는 그대로 둔다: 배정된 채로 `SCOPE REPORT` 가 있어야
+   `state` 가 그 범위를 `candidate` 로 보고, 비우면 ready 쿼리(`--unassigned`)에 다시 잡힌다. bd 1.3.4
+   실측: claim 된 범위의 다른 actor unassign 은 거절되고, holder 가 status 만 open 으로 바꾸면 다른
+   actor 의 unassign·close 가 통과한다. assignee 가 비어 있으면 MERGED 의 `- worker:` 는 마지막
+   `MILESTONE ASSIGNED` 에서 읽는다. 재호출 복구(6a)도 이 검사 뒤에 있다.
 6a. 재호출 복구: 통합 HEAD 가 이 범위의 머지(두 번째 부모가 워커 결과 전체 SHA 이고 제목이
    `milestone <이름>: merge <범위> (`)이면 시험을 다시 돌리지 않고 남은 보드 쓰기(닫기, MERGED)만
    하고 `merged`·`recovered: true` 로 답한다. MERGED 의 `(was …)` 는 그 머지의 첫 부모이고, assignee 가
