@@ -134,7 +134,8 @@ def _cmd_integrate(args) -> int:
         scratch=os.environ.get("CLAUNCH_SCRATCH") or None, partial=args.partial,
         limit=args.limit, timeout=args.timeout, unverified=args.unverified,
         worker_ref=args.worker_ref,
-        remote=args.remote or milestone._remote(planner))
+        remote=args.remote or milestone._remote(planner),
+        checkout_root=milestone.checkout_root())
     _emit(args, {"ok": out["result"] == "merged", **out},
           f"{args.scope}: {out['result']}"
           + (f" {out.get('merge')}" if out.get("merge") else "")

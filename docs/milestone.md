@@ -251,6 +251,17 @@ HTTP 를 부르지 않는다.
    `--dir` 가 다른 볼륨이면 그 아래 `integration-<브랜치>` 로 만들어 출력의 `worktree`·`moved_from`
    에 적는다. 훅이 없거나 cow 가 아니면 지금처럼 scratch 와 `--dir` 그대로다. 이것은 속도
    개선이다 — ue-setup 의 다른 볼륨 fallback 이 들어오면 다른 볼륨에서도 훅은 실패하지 않는다.
+3b. 임시 후보·base 워크트리는 짧은 루트에 짧은 이름(`c-<6hex>`·`b-<6hex>`)으로 만든다(claunch-5psuz).
+   세션 scratch 경로만으로 약 120자라 후보 시험의 CMake try-compile 이 Windows MAX_PATH(LongPathsEnabled=0)를
+   넘었다. 루트는 설정 `daemon.milestone_checkout_dir` 이고, 비면 Windows `C:/cm`, POSIX 는 세션 scratch
+   다(상대 경로는 런처 홈 기준). 테스트 산출물 루트(`C:/t`) 아래에는 두지 않는다 — 그 아래는 basetemp
+   리퍼가 세션 산출물로 다룬다(claunch-rjy58). 생성 훅이 `cow: true` 이고 루트가 저장소와 다른 볼륨이면
+   저장소 드라이브의 같은 경로(`<드라이브>:/cm`)를 쓴다. 루트를 만들 수 없으면 scratch 를 쓰고 출력의
+   `checkout.fallback` 에 이유를 적는다. 출력 `checkout{root, path, path_len}` 의 `path_len` 은 참고값이다
+   (시험 명령이 그 아래에 만드는 경로 길이는 여기서 알 수 없다). 워크트리 옆에 소유 기록
+   `<이름>.owner.json`(pid·호스트·세션·시작 시각)을 두고, 다음 호출은 그 루트에서 소유 프로세스가 끝났다고
+   확인되고 timeout+10분보다 오래된 `c-`/`b-` 워크트리만 지운다(`checkout.cleaned`). 기록이 없거나 읽을 수
+   없거나, 다른 호스트이거나, 프로세스 생존을 판단할 수 없거나, 지우기에 실패하면 남긴다.
 4. 후보에서 시험 명령을 실행한다. 명령은 먼저 에픽 planner 블록의 `candidate_test` 키(있으면
    그 값이 우선하는 한 번만 다른 명령)이고, 비어 있으면 후보 체크아웃의 `.claunch/pool.yaml`
    `test` 블록(`docs/test-worker-pool.md` 11.3a, 단계마다 `windows`·`linux`·`macos`·`default`)에서
@@ -266,7 +277,8 @@ HTTP 를 부르지 않는다.
    base 도 실패하면 stage `test-base` 로 답하고 범위에는 `CANDIDATE BASE FAILED`(세지 않음),
    에픽에는 HEAD 마다 한 번 `INTEGRATION BASE FAILED @ <HEAD>` 를 남긴다. 그 코멘트가 있는 HEAD
    에서는 대조를 다시 돌리지 않는다(`base.cached: true`) — HEAD 가 바뀌면 다시 잰다. base 가 통과하면
-   지금처럼 범위 실패이고 코멘트에 `(base 대조: pass)` 가 붙는다. base 를 돌릴 수 없으면(HEAD 에
+   지금처럼 범위 실패이고 코멘트에 `(base 대조: pass)` 가 붙는다. 어느 쪽이든 출력의 `command`·`exit`·`tail` 은
+   후보 쪽 값이다(test-base 에서도, claunch-5psuz). base 를 돌릴 수 없으면(HEAD 에
    이 플랫폼 시험이 없다 등) `unknown` 으로 적고 범위 실패로 센다.
 5b. 잘못 센 실패는 `claunch milestone fail <범위> --retract --why <근거> --by <누구>` 로 한 건
    철회한다(`FAILURE RETRACTED`). 셀 것이 없으면 거절하고, 미뤄진 범위는 그대로 둔다(`br undefer`).

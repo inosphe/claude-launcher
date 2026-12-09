@@ -55,7 +55,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from . import commit_ref, planner_http, pool_setup, tls, workspec, workspec_import
 
@@ -2493,24 +2493,166 @@ def _volume(path: str):
     return os.stat(p).st_dev
 
 
-def _temp_path(cwd: str, prefix: str, scratch: Optional[str]) -> str:
-    """Where a temporary checkout of the repository of ``cwd`` goes, not yet
-    created. Under ``scratch`` as a rule; beside the repository's own claunch
-    worktrees (:func:`worktree.worktrees_dir`) when its create hook block-clones
-    (``cow: true``), which works only on the repository's volume -- the
-    session scratch is on another (claunch-7rmck: F: ReFS, C: NTFS, 'Block
-    cloning is unavailable')."""
+#: The built-in Windows root of the temporary checkouts (claunch-5psuz):
+#: short, and a sibling of the test output root ``C:/t``, never under it.
+WINDOWS_CHECKOUT_ROOT = "C:/cm"
+#: A temporary checkout's name: ``c-`` candidate, ``b-`` base, six hex.
+_CHECKOUT_NAME = re.compile(r"^[cb]-[0-9a-f]{6}$")
+#: Its owner record beside it: ``<root>/<name>.owner.json``.
+OWNER_SUFFIX = ".owner.json"
+#: Seconds past the integrate timeout before a dead owner's checkout is
+#: cleaned up.
+STALE_SLACK = 600
+
+
+def checkout_root() -> str:
+    """The configured root of the temporary checkouts
+    (``daemon.milestone_checkout_dir``): the value, a relative one anchored at
+    the launcher home; empty, :data:`WINDOWS_CHECKOUT_ROOT` on Windows and
+    ``""`` (the session scratch) elsewhere."""
+    from . import config, store
+
+    value = str(store.daemon_config().get("milestone_checkout_dir") or "").strip()
+    if not value:
+        return WINDOWS_CHECKOUT_ROOT if sys.platform == "win32" else ""
+    path = os.path.expanduser(value)
+    return path if os.path.isabs(path) else str(config.launcher_home() / path)
+
+
+def _on_drive(path: str, drive: str) -> str:
+    """``path`` moved to ``drive`` (``F:``) on Windows; unchanged elsewhere."""
+    if not drive:
+        return path
+    return drive + os.path.splitdrive(os.path.abspath(path))[1]
+
+
+def _place(cwd: str, root: str, scratch: Optional[str]) -> Tuple[str, str, bool]:
+    """``(directory, fallback reason, managed)`` for a temporary checkout of
+    the repository of ``cwd``: ``root`` when given, on the repository's volume
+    when its create hook block-clones (claunch-f0rjn), else ``scratch``.
+    ``managed`` is a directory the checkouts own (a root, not the scratch or
+    the system temp), the only kind stale checkouts are cleaned from."""
     from . import worktree as worktree_mod
 
-    root = _cow_root(cwd)
-    if root is not None:
-        base = worktree_mod.worktrees_dir(root)
-        base.mkdir(parents=True, exist_ok=True)
-        worktree_mod.hide_worktrees(root)
-        return str(base / f"{prefix}{os.urandom(4).hex()}")
-    tmp = tempfile.mkdtemp(prefix=prefix, dir=scratch)
-    os.rmdir(tmp)  # git worktree add wants to create it
-    return tmp
+    cow = _cow_root(cwd)
+    if root and cow is not None and _volume(root) != _volume(str(cow)):
+        drive = os.path.splitdrive(str(cow))[0]
+        root = _on_drive(root, drive) if drive else ""
+    if not root and cow is not None:
+        root = str(worktree_mod.worktrees_dir(cow))
+        worktree_mod.hide_worktrees(cow)
+    if not root:
+        return (scratch or tempfile.gettempdir()), "", False
+    try:
+        os.makedirs(root, exist_ok=True)
+    except OSError as exc:
+        return (scratch or tempfile.gettempdir()), f"cannot use {root}: {exc}", False
+    return root, "", True
+
+
+def _owner_alive(record: dict) -> Optional[bool]:
+    """Whether the process an owner record names still runs: None when it
+    cannot be told (another host, no pid, an unreadable pid)."""
+    import socket
+
+    from .daemon_client import process_alive
+
+    if record.get("host") != socket.gethostname():
+        return None
+    try:
+        pid = int(record.get("pid"))
+    except (TypeError, ValueError):
+        return None
+    return process_alive(pid)
+
+
+def _clean_stale(cwd: str, root: str, timeout: int) -> List[str]:
+    """Remove the temporary checkouts an interrupted integrate left in
+    ``root`` (claunch-5psuz): a ``c-``/``b-`` checkout whose owner record
+    says its process has ended, older than ``timeout`` + :data:`STALE_SLACK`.
+    No record, an unreadable one, a process that may still run, a checkout of
+    another repository or one that would not go: it stays. Answers the
+    paths removed."""
+    _git(cwd, "worktree", "prune", check=False)
+    mine = {os.path.normcase(os.path.abspath(ln[len("worktree "):]))
+            for ln in _git(cwd, "worktree", "list", "--porcelain",
+                           check=False).stdout.splitlines()
+            if ln.startswith("worktree ")}
+    now = time.time()
+    removed: List[str] = []
+    try:
+        entries = os.listdir(root)
+    except OSError:
+        return removed
+    for entry in entries:
+        if not entry.endswith(OWNER_SUFFIX):
+            continue
+        name = entry[:-len(OWNER_SUFFIX)]
+        if not _CHECKOUT_NAME.match(name):
+            continue
+        record_path = os.path.join(root, entry)
+        try:
+            with open(record_path, encoding="utf-8") as f:
+                record = json.load(f)
+            started = float(record.get("started"))
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        if now - started < timeout + STALE_SLACK or _owner_alive(record) is not False:
+            continue
+        path = os.path.join(root, name)
+        key = os.path.normcase(os.path.abspath(path))
+        if os.path.exists(path):
+            if key in mine:
+                _git(cwd, "worktree", "remove", "--force", path, check=False)
+            elif os.path.exists(os.path.join(path, ".git")):
+                continue  # another repository's checkout: its own call cleans it
+            shutil.rmtree(path, ignore_errors=True)
+            if os.path.exists(path):
+                continue  # an open handle: next time
+        try:
+            os.remove(record_path)
+        except OSError:
+            pass
+        removed.append(path)
+    if removed:
+        _git(cwd, "worktree", "prune", check=False)
+    return removed
+
+
+def _temp_path(cwd: str, kind: str, scratch: Optional[str], *, root: str = "",
+               timeout: int = 3600) -> Tuple[str, dict]:
+    """Where a temporary checkout (``kind`` ``c`` candidate, ``b`` base) of
+    the repository of ``cwd`` goes, not yet created, and what to report of it.
+
+    Under ``root`` (:func:`checkout_root`, short on Windows: a deep path
+    breaks MAX_PATH in a CMake try-compile, claunch-5psuz) with a short name
+    ``<kind>-<6 hex>``; on the repository's volume when its create hook
+    block-clones (claunch-f0rjn); in ``scratch`` when no root is given or it
+    cannot be made (``fallback`` says why). An owner record
+    (``<name>.owner.json``: pid, host, session, start) goes beside it, and
+    stale checkouts of dead owners in that directory are removed first
+    (``cleaned``). ``path_len`` is for reference only: what the test makes
+    below it is not known here."""
+    import socket
+
+    where, fallback, managed = _place(cwd, root, scratch)
+    cleaned = _clean_stale(cwd, where, timeout) if managed else []
+    while True:
+        name = f"{kind}-{os.urandom(3).hex()}"
+        path = os.path.join(where, name)
+        if not os.path.exists(path) and not os.path.exists(path + OWNER_SUFFIX):
+            break
+    try:
+        with open(path + OWNER_SUFFIX, "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(), "host": socket.gethostname(),
+                       "session": os.environ.get("CLAUNCH_SESSION", ""),
+                       "started": time.time()}, f)
+    except OSError:
+        pass  # no record: a leftover is never cleaned automatically, never wrongly
+    info = {"root": where, "path": path, "path_len": len(path),
+            **({"fallback": fallback} if fallback else {}),
+            **({"cleaned": cleaned} if cleaned else {})}
+    return path, info
 
 
 def _temp_checkout(cwd: str, path: str, at: str) -> None:
@@ -2523,6 +2665,11 @@ def _drop_checkout(cwd: str, path: str) -> None:
     _git(cwd, "worktree", "remove", "--force", path, check=False)
     shutil.rmtree(path, ignore_errors=True)
     _git(cwd, "worktree", "prune", check=False)
+    if not os.path.exists(path):
+        try:
+            os.remove(path + OWNER_SUFFIX)
+        except OSError:
+            pass
 
 
 def ensure_worktree(planner: dict, path: str, *, start: str = "") -> dict:
@@ -2761,29 +2908,30 @@ def direct_outside(board, scope: str, repo: str, base: str, result: str) -> List
 
 
 def _base_control(worktree: str, head: str, test_cmd: str, timeout: int,
-                  scratch: Optional[str]) -> dict:
+                  scratch: Optional[str], root: str = "") -> dict:
     """Run the candidate test the same way on ``head`` alone -- the
     integration branch without the scope (claunch-7rmck). ``{result:
     passed|failed|unknown, command, exit, tail, why}``: ``unknown`` when it
     could not be run (no test for this platform on ``head``, a worktree that
     would not check out) -- the candidate's failure is then counted as before."""
-    tmp = _temp_path(worktree, "base-", scratch)
+    tmp, ck = _temp_path(worktree, "b", scratch, root=root, timeout=timeout)
     started = time.monotonic()
     try:
         try:
             _temp_checkout(worktree, tmp, head)
         except MilestoneError as exc:
-            return {"result": "unknown", "why": _tail(str(exc), 3)}
+            return {"result": "unknown", "why": _tail(str(exc), 3), "checkout": ck}
         try:
             failed = _run_candidate_tests(test_cmd, tmp, timeout)
         except MilestoneError as exc:
-            return {"result": "unknown", "why": str(exc)}
+            return {"result": "unknown", "why": str(exc), "checkout": ck}
         seconds = round(time.monotonic() - started, 1)
         if failed is None:
-            return {"result": "passed", "seconds": seconds}
+            return {"result": "passed", "seconds": seconds, "checkout": ck}
         command, run = failed
         return {"result": "failed", "command": command, "exit": run.returncode,
-                "seconds": seconds, "tail": _tail(run.stdout + "\n" + run.stderr)}
+                "seconds": seconds, "tail": _tail(run.stdout + "\n" + run.stderr),
+                "checkout": ck}
     finally:
         _drop_checkout(worktree, tmp)
 
@@ -2838,7 +2986,8 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
               worker_sha: str, base_sha: str, test_cmd: str,
               scratch: Optional[str] = None, partial: bool = False,
               limit: int = DEFAULT_FAIL_LIMIT, timeout: int = 3600,
-              unverified: str = "", worker_ref: str = "", remote: str = "origin") -> dict:
+              unverified: str = "", worker_ref: str = "", remote: str = "origin",
+              checkout_root: str = "") -> dict:
     """Merge one worker result into the integration branch, or leave it.
 
     ``worktree`` is the scheduler's worktree of ``branch``. The candidate is
@@ -2916,8 +3065,9 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
                     "head": head, "outside": out,
                     **record_failure(board, name, scope, "candidate", detail, limit=limit)}
 
-    tmp = _temp_path(worktree, f"cand-{scope}-", scratch)
-    try:
+    tmp, ck = _temp_path(worktree, "c", scratch, root=checkout_root, timeout=timeout)
+
+    def run() -> dict:
         try:
             _temp_checkout(worktree, tmp, head)
         except SetupFailed as exc:
@@ -2945,10 +3095,15 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
         if failed is not None:
             command, test = failed
             base = (_base_known_failed(board, name, head)
-                    or _base_control(worktree, head, test_cmd, timeout, scratch))
+                    or _base_control(worktree, head, test_cmd, timeout, scratch,
+                                     checkout_root))
+            # The candidate's own command, exit and tail travel with the
+            # result whatever the base says (claunch-5psuz: a test-base answer
+            # carried only the base's tail).
             out = {"scope": scope, "result": "failed", "head": head,
                    "candidate": candidate, "command": command,
-                   "exit": test.returncode, "base": base}
+                   "exit": test.returncode,
+                   "tail": _tail(test.stdout + "\n" + test.stderr), "base": base}
             if base["result"] == "failed":
                 return {**out, "stage": "test-base", "uncounted": True,
                         **_record_base_failure(board, name, scope, head, candidate,
@@ -2976,8 +3131,12 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
                 "base": base_full, "worker": worker_full, "merge": candidate,
                 **({"fetched": fetched} if fetched else {}),
                 **({"unverified": unverified.strip()} if unverified.strip() else {})}
+
+    try:
+        out = run()
     finally:
         _drop_checkout(worktree, tmp)
+    return {**out, "checkout": ck}
 
 
 # --------------------------------------------------------------------------- #
