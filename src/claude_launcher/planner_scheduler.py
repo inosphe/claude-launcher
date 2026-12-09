@@ -1,0 +1,187 @@
+"""The gds6 scheduler actions client (claunch-6m94o, gds6-0qw1.13).
+
+A milestone scope can lock: its design was abandoned because a state it
+builds on is not in the code yet (shelter-zero-2-2ne). gds6 offers the
+scheduler a machine-token API to move such a scope out of the way -- defer
+it, put it after the scopes it needs, close the abandoned design run -- with
+every call recorded (reason, caller, the value before) and the first two
+revertible. The shape is the one agreed on th-cfea91 (m-ee065397, gds6 board
+gds6-0qw1.13 「API DRAFT v2」):
+
+* base URL and token: ``planner.server`` and the machine token
+  (:func:`planner_http.auth_headers`, the same machineGuard);
+* write body ``{caller, reason (1..500), request_id? (idempotent: the same
+  value answers the first answer), dry_run?}``;
+* answer ``{ok, action_id, kind, frame_id|run_id, before, after, revertible,
+  revert, milestone_changed?}``; a scope's ``before``/``after`` is
+  ``{milestone, position, after: [frame_id], in_milestone}``, a run's
+  ``{run_id, stage, status}``; an error ``{ok: false, error, code}``.
+
+Every method and path it may send is :data:`CONTRACT` and nothing else. The
+write client lives here, as ``milestone_gds6`` does, and not in
+:mod:`planner_http`, which the Fleet panel reads through and which stays
+GET-only (tests/test_fleet_status.py test_the_client_has_no_way_to_write).
+Nothing here answers a person's question: a run that waits on one is
+gds6's 409 ``waiting_human``, and the answer stays on the delivery screen.
+
+The policy -- when the scheduler may call these on its own, how often, and
+what goes to the board -- is :mod:`milestone_unlock`'s.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import urllib.parse
+import urllib.request
+import uuid
+from typing import Dict, List, Optional
+
+from . import planner_http
+from .planner_http import Refused, Unreachable
+
+#: Whether the scheduler paths sit under ``/w/<workspace>`` as planner
+#: contract v2 does. The agreed draft names only ``planner.server`` as the
+#: base; the one constant to flip if gds6 serves them at the server root.
+UNDER_WORKSPACE = True
+#: Seconds one call may take.
+TIMEOUT = 30.0
+#: The reason's length gds6 accepts.
+REASON_MAX = 500
+
+_SEG = r"[^/?#]+"
+#: The kinds of write, as gds6 names them in an answer's ``kind``.
+WRITES = ("defer", "move-after", "close-abandoned")
+#: Every method and path this client may send (under the base).
+CONTRACT = (
+    ("POST", re.compile(rf"^/api/scheduler/scopes/{_SEG}/defer$")),
+    ("POST", re.compile(rf"^/api/scheduler/scopes/{_SEG}/move-after$")),
+    ("POST", re.compile(rf"^/api/scheduler/runs/{_SEG}/close-abandoned$")),
+    ("POST", re.compile(rf"^/api/scheduler/actions/{_SEG}/revert$")),
+    ("GET", re.compile(r"^/api/scheduler/actions$")),
+    ("GET", re.compile(rf"^/api/scheduler/scopes/{_SEG}/prereq-candidates$")),
+)
+
+
+def _q(value: str) -> str:
+    return urllib.parse.quote(str(value), safe="")
+
+
+def base(server: str, workspace: str) -> str:
+    """Where the paths start: ``<server>/w/<ws>`` (:data:`UNDER_WORKSPACE`)
+    or the server root -- the same address checks either way."""
+    root = planner_http._base(server, workspace)
+    return root if UNDER_WORKSPACE else root.rsplit("/w/", 1)[0]
+
+
+def call(server: str, workspace: str, method: str, path: str, body: Optional[dict] = None,
+         query: Optional[Dict[str, str]] = None, *, timeout: float = TIMEOUT,
+         opener: planner_http.Opener = planner_http._open) -> dict:
+    """One scheduler call. A method and path outside :data:`CONTRACT` is
+    refused before anything is sent."""
+    if not any(m == method and p.match(path) for m, p in CONTRACT):
+        raise ValueError(f"not a gds6 scheduler call: {method} {path}")
+    url = base(server, workspace) + path
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    headers = {"accept": "application/json"}
+    if data is not None:
+        headers["content-type"] = "application/json"
+    req = urllib.request.Request(url, method=method, data=data, headers=headers)
+    return planner_http._request(req, timeout, opener)
+
+
+def caller_name(session: str = "") -> str:
+    """The ``caller`` gds6 records: ``claunch:<session>``."""
+    return f"claunch:{session or os.environ.get('CLAUNCH_SESSION', '') or 'unknown'}"
+
+
+def new_request_id(caller: str) -> str:
+    return f"{caller}:{uuid.uuid4().hex[:12]}"
+
+
+def check_reason(reason: str) -> str:
+    reason = str(reason or "").strip()
+    if not reason:
+        raise ValueError("reason is required (1..500 characters)")
+    if len(reason) > REASON_MAX:
+        raise ValueError(f"reason is {len(reason)} characters; gds6 takes at most {REASON_MAX}")
+    return reason
+
+
+def code_of(exc: Refused) -> str:
+    """The ``code`` of a gds6 error answer (``open_runs``, ``waiting_human``,
+    ...), or ``""``."""
+    body = exc.body if isinstance(exc.body, dict) else {}
+    return str(body.get("code") or "")
+
+
+def _write(conn: dict, path: str, extra: dict, *, caller: str, reason: str,
+           request_id: str = "", dry_run: bool = False, opener=planner_http._open,
+           timeout: float = TIMEOUT) -> dict:
+    body = {"caller": caller, "reason": check_reason(reason), **extra}
+    body["request_id"] = request_id or new_request_id(caller)
+    if dry_run:
+        body["dry_run"] = True
+    try:
+        out = call(conn["server"], conn["workspace"], "POST", path, body,
+                   timeout=timeout, opener=opener)
+    except Unreachable:
+        # The request id makes the write idempotent: asking again with it
+        # answers the first answer if the first call did land.
+        out = call(conn["server"], conn["workspace"], "POST", path, body,
+                   timeout=timeout, opener=opener)
+    return {**out, "request_id": body["request_id"]}
+
+
+def defer(conn: dict, frame: str, **kw) -> dict:
+    """Take ``frame`` out of its milestone (404, 400 already OUT, 409
+    open_runs, 409 ended)."""
+    return _write(conn, f"/api/scheduler/scopes/{_q(frame)}/defer", {}, **kw)
+
+
+def move_after(conn: dict, frame: str, after: List[str], *, milestone: str = "", **kw) -> dict:
+    """Put ``frame`` after the frames ``after`` (400 cycle, 400 order, 409
+    open_runs); ``milestone`` moves it to that milestone too."""
+    extra: dict = {"after": list(after)}
+    if milestone:
+        extra["milestone"] = milestone
+    return _write(conn, f"/api/scheduler/scopes/{_q(frame)}/move-after", extra, **kw)
+
+
+def close_abandoned(conn: dict, run_id: str, **kw) -> dict:
+    """Close an abandoned design run with the reason (409 run_alive, 409
+    waiting_human)."""
+    return _write(conn, f"/api/scheduler/runs/{_q(run_id)}/close-abandoned", {}, **kw)
+
+
+def revert(conn: dict, action_id: str, **kw) -> dict:
+    """Revert a defer or move-after (409 stale, already_reverted). gds6 takes
+    no dry run here."""
+    if kw.pop("dry_run", False):
+        raise ValueError("revert takes no dry run")
+    return _write(conn, f"/api/scheduler/actions/{_q(action_id)}/revert", {}, **kw)
+
+
+def actions(conn: dict, *, frame_id: str = "", run_id: str = "", caller: str = "",
+            limit: int = 0, before: str = "", opener=planner_http._open,
+            timeout: float = TIMEOUT) -> dict:
+    """The recorded actions, newest first; ``next`` is the cursor for
+    ``before``."""
+    query = {k: str(v) for k, v in (("frame_id", frame_id), ("run_id", run_id),
+                                     ("caller", caller), ("limit", limit),
+                                     ("before", before)) if v}
+    return call(conn["server"], conn["workspace"], "GET", "/api/scheduler/actions",
+                query=query or None, timeout=timeout, opener=opener)
+
+
+def prereq_candidates(conn: dict, frame: str, *, opener=planner_http._open,
+                      timeout: float = TIMEOUT) -> List[dict]:
+    """The scopes ``frame`` could follow: ``[{frame_id, milestone, position,
+    shared_anchors}]`` (gds6-0qw1.12)."""
+    out = call(conn["server"], conn["workspace"], "GET",
+               f"/api/scheduler/scopes/{_q(frame)}/prereq-candidates",
+               timeout=timeout, opener=opener)
+    rows = out.get("candidates")
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []

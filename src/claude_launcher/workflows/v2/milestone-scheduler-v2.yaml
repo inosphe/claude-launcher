@@ -51,6 +51,18 @@ description: >-
 #   base(master)를 원격에 올리는 것은 이 승인에 들지 않고 지금처럼 사람의 일이다.
 # · same_host 는 보수적으로 판정한다: planner.server 호스트가 loopback 일 때만이다. relay
 #   주소나 호스트 이름 비교로 추정하지 않는다(첫 사례는 D09 → relay → D06).
+# 막힌 범위 해소 (claunch-6m94o, gds6-0qw1.13, 사용자 결정 th-cfea91 m-bb933f8e)
+# · 선행 상태가 코드에 없어 설계가 포기된 범위는 `claunch milestone unlock` 으로 gds6 의
+#   스케줄러 API 를 불러 푼다: abandon(포기한 설계 회차 닫기) → move-after(선행 범위 뒤로) 또는
+#   defer(마일스톤 밖으로). 순서는 언제나 abandon 먼저다(열린 회차가 있으면 409 open_runs).
+# · 재량 판정은 명령이 한다: 쓰기마다 dry_run 을 먼저 보내고, 범위가 hold·결정 대기가 아니며
+#   abandon 은 give_up.blocker_kind 가 missing_prerequisite, move-after 는 gds6 prereq 후보의
+#   앞 10개 안에서 3개 이하일 때만 실제로 보낸다. 마일스톤이 바뀌는 이동도 재량이다(사용자 결정
+#   th-cfea91 m-6fea052e 1-a) — 옮긴 뒤 사용자 스레드에 알린다(되돌릴 수 있음: unlock revert).
+#   범위당 같은 종류 1회, 마일스톤당 5개 범위가 상한이다. 그 밖(defer, --milestone 지정, 상한
+#   초과)은 exit 3 이고 아무것도 쓰지 않는다 — 사용자에게 hold 카드로 묻고 --approved-by 로 다시 부른다.
+# · 사람에게 온 질문에 대신 답하지 않는다: 질문을 기다리는 회차는 gds6 가 409 waiting_human 으로
+#   거절하고, 결정 대기 범위는 명령이 거절한다.
 default_role: worker
 # 사용자의 마일스톤 추가 요청(claunch-pirmt): dispatch 가 요청을 에픽에 열고 이 side 런을
 # 띄운다. side 런이라 이 런(dispatch·wake)은 그것을 기다리지 않는다(docs/cflow-v2.md 2.9).
@@ -317,6 +329,37 @@ nodes:
            로 기록한 뒤 워커가 같은 명령을 다시 부른다」.
          · 범위 밖 전제 보고(선행 이슈 id): 그 이슈가 범위의 blocked_by 로 걸렸는지
            보드에서 확인한다. 막힌 범위는 ready 에서 빠지고 state 의 blocked 에 남는다.
+         · 설계 포기 보고(워커가 gds6 의 설계가 선행 상태 없음으로 포기됐다고 보냈다, 또는 Fleet
+           창이 그렇게 보인다 — claunch-6m94o): `claunch milestone unlock candidates <범위>
+           --spec ${data.inputs.spec} --json` 로 선행 범위 후보를 읽고, `unlock abandon <범위>
+           --reason "<포기 사유 요지>" --json` 으로 그 설계 회차를 닫은 뒤, 후보 앞 10개 가운데 그 범위가
+           기대는 것을(포기 기록의 needed_action 과 후보 제목을 맞춰 3개 이하로) 골라 `unlock move-after <범위> --after <범위 또는 frame>... --reason
+           "<왜 그 뒤인가>" --json` 을 부른다. 후보가 없으면 `unlock defer <범위> --reason …` 이다.
+           범위가 hold 인데 그 hold 의 질문에 사용자가 이미 답해 방향이 정해졌으면(예: 「선행 범위
+           뒤로 미룬다」), 그 답을 근거로 `claunch milestone hold <범위> --release --reason "<답 요지
+           · 답한 곳>"` 을 먼저 부른 뒤 unlock 을 부른다 — 또는 hold 를 둔 채 unlock 에
+           `--approved-by <답한 사람>` 을 준다. 답이 없는 hold 에서는 unlock 을 부르지 않는다.
+           명령이 dry_run 으로 재량 여부를 먼저 판정한다:
+           - exit 0: 썼다. 범위에 SCHEDULER ACTION 코멘트가 남았고, 같은 마일스톤 안의 선행
+             범위는 보드 dep 로도 걸렸다. 마일스톤을 떠났으면(milestone_changed — 재량 이동이다,
+             사용자 결정 1-a) 범위가 닫히고 「한 판 확인」이 더는 그 범위를 기다리지 않는다 — 옮긴
+             뒤 사용자 스레드에 알린다: 범위 id, 옮긴 곳(출력의 board 줄 `left <마일스톤>`), 고른
+             선행 범위와 이유, action_id, 「되돌릴 수 있음: claunch milestone unlock revert
+             <action_id> --reason …」.
+           - exit 3: 재량 밖이다(defer, --milestone 지정, prereq 후보 앞 10개 밖이거나 3개 초과,
+             hold·결정 대기, 상한). 아무것도 쓰지 않았다. hold 를 걸고 hold 카드로 묻는다 — 근거에 출력의
+             dry_run(before·after)을 적고, 승인 선택지는 「스케줄러가 같은 명령을
+             `--approved-by <답한 사람>` 으로 다시 부른다」이다. 답대로 처리한 뒤 `--release`.
+           - exit 1: gds6 나 보드가 거절했다(출력의 code: open_runs 면 abandon 먼저,
+             waiting_human 이면 사람의 질문이 열려 있어 결정 질문 보고와 같이 다룬다).
+           - exit 2: gds6 연결 불가 — 다음 바퀴에 다시 본다.
+           - exit 1 이고 출력에 「gds6 written <action_id>, board not」(--json 의 gds6_written: true)이
+             있으면 gds6 는 이미 썼고 보드만 덜 썼다. 같은 unlock 을 다시 부르지 않는다. 출력의
+             pending 을 순서대로 `claunch beads <그 줄>` 로 부른다 — 첫 줄이 `comments add <범위>
+             <audit>` 면 출력의 audit 텍스트를 그대로(같은 action_id) 코멘트로 남긴다. 상한 셈과
+             revert 가 그 코멘트를 읽기 때문이다. 끝나면 사용자에게 thread 로 알린다.
+           잘못 옮겼으면 `unlock revert <action_id> --reason …` 로 되돌린다(defer·move-after 만,
+           보드 dep·닫힘도 함께 되돌린다). 사용자가 승인한 action 의 되돌림은 사용자에게 묻는다.
          · 사용자의 추가 요청(「이것도 마일스톤에 넣어 달라」는 지시, claunch-pirmt):
            `claunch milestone request open --spec ${data.inputs.spec} --text "<요청 그대로>"
            --thread <요청이 온 thread> --by <요청한 사람> --json` 으로 에픽에 연다. opened 가

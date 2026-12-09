@@ -269,6 +269,17 @@ class CliBoard:
         """``issue`` waits on ``blocker`` (a blocks dependency)."""
         self.run(["dep", "add", issue, blocker, "-t", "blocks"])
 
+    def dep_remove(self, issue: str, blocker: str) -> None:
+        """``issue`` no longer waits on ``blocker`` (claunch-6m94o: a scope
+        that left the milestone, or a reverted move-after)."""
+        self.run(["dep", "remove", issue, blocker])
+
+    def reopen(self, issue: str) -> None:
+        """A closed issue open again (claunch-6m94o: a reverted defer).
+        ``update --status open``: ``reopen`` is not on the board call allow
+        list (cli_beads.BOARD_CALL_ALLOWED)."""
+        self.run(["update", issue, "--status", "open"])
+
 
 # --------------------------------------------------------------------------- #
 # reading the milestone

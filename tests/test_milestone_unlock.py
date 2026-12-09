@@ -1,0 +1,509 @@
+"""``claunch milestone unlock`` -- gds6 scheduler actions on a locked scope
+(claunch-6m94o, gds6-0qw1.13).
+
+A fake gds6 server answers the agreed shape (th-cfea91 m-ee065397); a fake
+board records what was written. The tests read the requests sent, the board
+writes and the policy's refusals. Nothing here reaches a real planner.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import urllib.error
+
+import pytest
+
+from claude_launcher import (cli_milestone, milestone, milestone_unlock as mu, planner_http,
+                             planner_scheduler as ps)
+from test_milestone import NAME, PLANNER, FakeBoard, milestone_board
+from test_milestone_gds6 import Fake
+
+WS = "/w/ws%20one"
+
+
+class Board(FakeBoard):
+    def dep_remove(self, issue, blocker):
+        self.calls.append(("dep_remove", issue, blocker))
+        self.rows[issue]["blocked_by"].remove(blocker)
+
+    def reopen(self, iid):
+        self.calls.append(("reopen", iid))
+        self.rows[iid]["status"] = "open"
+
+
+@pytest.fixture
+def fake():
+    f = Fake()
+    yield f
+    f.httpd.shutdown()
+
+
+@pytest.fixture
+def setup(fake):
+    planner = {**PLANNER, "server": fake.url, "workspace": "ws one"}
+    b = milestone_board(planner=planner, board=Board())
+    # s3 is the locked scope; its frame is the scope id (spec:<name>:s3).
+    b.rows["s3"]["comments"].append("DESIGN run-9 @ " + "a" * 40 + " 브랜치 scope/s3")
+    conn = {"server": fake.url, "workspace": "ws one", "milestone": "M1"}
+    return b, conn
+
+
+def scope_answer(kind, frame, *, before_ms="M1", after_ms="M1", after=(), in_ms=True,
+                 action="act-1", changed=None):
+    out = {"ok": True, "action_id": action, "kind": kind, "frame_id": frame,
+           "before": {"milestone": before_ms, "position": 3, "after": [], "in_milestone": True},
+           "after": {"milestone": after_ms, "position": 5, "after": list(after),
+                     "in_milestone": in_ms},
+           "revertible": True, "revert": f"/api/scheduler/actions/{action}/revert"}
+    if changed is not None:
+        out["milestone_changed"] = changed
+    return out
+
+
+def run_answer(blocker="missing_prerequisite", action="act-r"):
+    return {"ok": True, "action_id": action, "kind": "close-abandoned", "run_id": "run-9",
+            "before": {"run_id": "run-9", "stage": "wiring", "status": "failed",
+                       "give_up": {"reason": "x", "blocker_kind": blocker,
+                                   "needed_action": "y", "evidence": []}},
+            "after": {"run_id": "run-9", "stage": "wiring", "status": "abandoned"},
+            "revertible": False, "revert": None}
+
+
+def posts(fake):
+    return [(p.replace(WS, ""), body) for m, p, body in fake.seen if m == "POST"]
+
+
+def writes(b):
+    return [c for c in b.writes() if c[0] != "show"]
+
+
+# --------------------------------------------------------------------------- #
+# the client
+# --------------------------------------------------------------------------- #
+
+def test_a_call_outside_the_contract_is_refused_before_anything_is_sent(fake):
+    for method, path in (("POST", "/api/delivery/r1/answer"),
+                         ("GET", "/api/scheduler/scopes/f/defer"),
+                         ("POST", "/api/scheduler/actions"),
+                         ("DELETE", "/api/scheduler/actions/a1")):
+        with pytest.raises(ValueError, match="not a gds6 scheduler call"):
+            ps.call(fake.url, "ws one", method, path, {})
+    assert fake.seen == []
+
+
+def test_the_scheduler_client_lives_apart_from_the_get_only_panel_client():
+    # planner_http stays GET-only (tests/test_fleet_status.py); no scheduler
+    # path is on its read list.
+    assert not any(p.match("/api/scheduler/actions") for p in planner_http.ENDPOINTS)
+
+
+def test_a_write_carries_caller_reason_request_id_and_sits_under_the_workspace(fake):
+    fake.on("POST", "/api/scheduler/scopes/fr%201/defer", (200, scope_answer("defer", "fr 1")))
+    out = ps.defer({"server": fake.url, "workspace": "ws one"}, "fr 1", caller="claunch:t",
+                   reason="선행 상태 없음", request_id="rid-1", dry_run=True)
+    (method, path, body), = fake.seen
+    assert (method, path) == ("POST", WS + "/api/scheduler/scopes/fr%201/defer")
+    assert body == {"caller": "claunch:t", "reason": "선행 상태 없음", "request_id": "rid-1",
+                    "dry_run": True}
+    assert out["request_id"] == "rid-1" and out["action_id"] == "act-1"
+
+
+def test_the_path_prefix_is_one_constant(fake, monkeypatch):
+    monkeypatch.setattr(ps, "UNDER_WORKSPACE", False)
+    fake.routes[("GET", "/api/scheduler/scopes/f/prereq-candidates")] = [
+        (200, {"ok": True, "candidates": [{"frame_id": "g"}]})]
+    assert ps.prereq_candidates({"server": fake.url, "workspace": "ws one"}, "f") == [
+        {"frame_id": "g"}]
+
+
+def test_a_reason_gds6_would_refuse_is_refused_here():
+    conn = {"server": "http://x.test", "workspace": "w"}
+    with pytest.raises(ValueError, match="required"):
+        ps.defer(conn, "f", caller="c", reason="  ")
+    with pytest.raises(ValueError, match="at most 500"):
+        ps.defer(conn, "f", caller="c", reason="x" * 501)
+
+
+def test_an_unanswered_write_is_asked_once_more_with_the_same_request_id():
+    seen = []
+
+    class Res:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps(scope_answer("defer", "f")).encode()
+
+    def opener(req, timeout):
+        seen.append(json.loads(req.data))
+        if len(seen) == 1:
+            raise urllib.error.URLError("timed out")
+        return Res()
+    ps.defer({"server": "http://x.test", "workspace": "w"}, "f", caller="c", reason="r",
+             opener=opener)
+    assert len(seen) == 2 and seen[0]["request_id"] == seen[1]["request_id"]
+
+
+def test_a_gds6_error_code_is_read_off_the_refusal(fake):
+    fake.on("POST", "/api/scheduler/scopes/f/defer",
+            (409, {"ok": False, "error": "a design run is open", "code": "open_runs"}))
+    with pytest.raises(planner_http.Refused) as e:
+        ps.defer({"server": fake.url, "workspace": "ws one"}, "f", caller="c", reason="r")
+    assert e.value.status == 409 and ps.code_of(e.value) == "open_runs"
+
+
+def test_revert_takes_no_dry_run():
+    with pytest.raises(ValueError, match="no dry run"):
+        ps.revert({"server": "http://x.test", "workspace": "w"}, "a1", caller="c",
+                  reason="r", dry_run=True)
+
+
+# --------------------------------------------------------------------------- #
+# abandon
+# --------------------------------------------------------------------------- #
+
+def test_a_run_given_up_for_a_missing_prerequisite_is_closed_on_discretion(fake, setup):
+    b, conn = setup
+    fake.on("POST", "/api/scheduler/runs/run-9/close-abandoned", (200, run_answer()))
+    out = mu.act(b, NAME, "abandon", "s3", reason="선행 상태 없음", conn=conn,
+                 caller="claunch:t", request_id="rid")
+    (p1, dry), (p2, real) = posts(fake)
+    assert p1 == p2 == "/api/scheduler/runs/run-9/close-abandoned"
+    assert dry["dry_run"] is True and dry["request_id"] == "rid:dry"
+    assert "dry_run" not in real and real["request_id"] == "rid"
+    assert out["written"] and not out["milestone_changed"]
+    (_, scope, text), = writes(b)
+    assert scope == "s3"
+    assert text.startswith("SCHEDULER ACTION close-abandoned act-r — 선행 상태 없음\n")
+    assert "- target: run run-9" in text and "- approved by: discretion" in text
+    assert "- revertible: no" in text and '"blocker_kind": "missing_prerequisite"' in text
+
+
+def test_a_run_given_up_for_another_reason_goes_to_the_user_with_nothing_written(fake, setup):
+    b, conn = setup
+    fake.on("POST", "/api/scheduler/runs/run-9/close-abandoned",
+            (200, run_answer("design_conflict")))
+    with pytest.raises(mu.NeedsUser, match="design_conflict") as e:
+        mu.act(b, NAME, "abandon", "s3", reason="r", conn=conn, caller="c")
+    assert len(posts(fake)) == 1 and posts(fake)[0][1]["dry_run"] is True
+    assert e.value.dry["before"]["give_up"]["blocker_kind"] == "design_conflict"
+    assert writes(b) == []
+
+
+def test_a_held_or_decision_scope_is_never_acted_on_by_discretion(fake, setup):
+    b, conn = setup
+    fake.on("POST", "/api/scheduler/runs/run-9/close-abandoned", (200, run_answer()))
+    for label, why in ((milestone.LABEL_HOLD, "held"), (milestone.LABEL_DECISION, "decision")):
+        b.rows["s3"]["labels"].append(label)
+        with pytest.raises(mu.NeedsUser, match=why):
+            mu.act(b, NAME, "abandon", "s3", reason="r", conn=conn, caller="c")
+        b.rows["s3"]["labels"].remove(label)
+    assert writes(b) == []
+
+
+def test_an_approved_call_skips_the_policy_and_records_who_approved(fake, setup):
+    b, conn = setup
+    b.rows["s3"]["labels"].append(milestone.LABEL_HOLD)
+    fake.on("POST", "/api/scheduler/runs/run-9/close-abandoned",
+            (200, run_answer("design_conflict")))
+    mu.act(b, NAME, "abandon", "s3", reason="r", conn=conn, caller="c", approved_by="user-a")
+    assert "- approved by: user-a" in b.rows["s3"]["comments"][-1]
+
+
+def test_abandon_without_a_design_run_on_record_needs_one(setup):
+    b, conn = setup
+    with pytest.raises(milestone.MilestoneError, match="no design run"):
+        mu.act(b, NAME, "abandon", "s1", reason="r", conn=conn, caller="c")
+
+
+# --------------------------------------------------------------------------- #
+# move-after and defer
+# --------------------------------------------------------------------------- #
+
+def _candidates(fake, frame, *frames):
+    fake.on("GET", f"/api/scheduler/scopes/{frame}/prereq-candidates",
+            (200, {"ok": True, "candidates": [
+                {"frame_id": f, "milestone": "M1", "position": 1, "shared_anchors": ["a"]}
+                for f in frames]}))
+
+
+def test_a_move_after_a_candidate_in_the_milestone_is_discretion_and_dep_follows(fake, setup):
+    b, conn = setup
+    _candidates(fake, "s3", "s1")
+    fake.on("POST", "/api/scheduler/scopes/s3/move-after",
+            (200, scope_answer("move-after", "s3", after=["s1"])))
+    out = mu.act(b, NAME, "move-after", "s3", after=["s1"], reason="2ne 선행", conn=conn,
+                 caller="c")
+    assert [body["after"] for _, body in posts(fake)] == [["s1"], ["s1"]]
+    assert out["board"] == ["dep+s1"]
+    assert ("dep_add", "s3", "s1") in b.calls
+    assert "- board: dep+s1" in b.rows["s3"]["comments"][-1]
+
+
+def test_a_move_after_a_frame_gds6_did_not_offer_goes_to_the_user(fake, setup):
+    b, conn = setup
+    _candidates(fake, "s3", "s1")
+    fake.on("POST", "/api/scheduler/scopes/s3/move-after",
+            (200, scope_answer("move-after", "s3", after=["s2"])))
+    with pytest.raises(mu.NeedsUser, match="not among the top 10 prereq candidates.*s2"):
+        mu.act(b, NAME, "move-after", "s3", after=["s2"], reason="r", conn=conn, caller="c")
+    assert writes(b) == []
+
+
+def test_a_move_after_reaches_only_the_top_candidates_and_a_few_of_them(fake, setup):
+    b, conn = setup
+    frames = [f"f{i}" for i in range(12)]
+    _candidates(fake, "s3", *frames)
+    fake.on("POST", "/api/scheduler/scopes/s3/move-after",
+            (200, scope_answer("move-after", "s3", after=["x"])))
+    with pytest.raises(mu.NeedsUser, match="top 10 .*f10"):
+        mu.act(b, NAME, "move-after", "s3", after=["f0", "f10"], reason="r", conn=conn,
+               caller="c")
+    with pytest.raises(mu.NeedsUser, match="limit 3"):
+        mu.act(b, NAME, "move-after", "s3", after=frames[:4], reason="r", conn=conn,
+               caller="c")
+    out = mu.act(b, NAME, "move-after", "s3", after=frames[7:10], reason="r", conn=conn,
+                 caller="c")
+    assert out["written"]
+
+
+@pytest.mark.parametrize("answer", [
+    scope_answer("move-after", "s3", after_ms="M2", after=["x"]),
+    scope_answer("move-after", "s3", after=["x"], changed=True),
+    scope_answer("move-after", "s3", after=["x"], in_ms=False),
+])
+def test_a_move_that_changes_the_milestone_goes_to_the_user_with_the_constant_off(
+        fake, setup, answer, monkeypatch):
+    b, conn = setup
+    monkeypatch.setattr(mu, "MILESTONE_CHANGE_ON_DISCRETION", False)
+    _candidates(fake, "s3", "x")
+    fake.on("POST", "/api/scheduler/scopes/s3/move-after", (200, answer))
+    with pytest.raises(mu.NeedsUser, match="milestone_changed"):
+        mu.act(b, NAME, "move-after", "s3", after=["x"], reason="r", conn=conn, caller="c")
+    assert writes(b) == [] and len(posts(fake)) == 1
+
+
+def test_a_milestone_changing_move_is_discretion_by_the_users_decision(fake, setup):
+    # th-cfea91 m-6fea052e: 1-a (milestone-changing move on discretion), 2-a (defer is the user's)
+    assert mu.MILESTONE_CHANGE_ON_DISCRETION is True and mu.DEFER_ON_DISCRETION is False
+    b, conn = setup
+    _candidates(fake, "s3", "x")
+    fake.on("POST", "/api/scheduler/scopes/s3/move-after",
+            (200, scope_answer("move-after", "s3", after_ms="M2", after=["x"])))
+    out = mu.act(b, NAME, "move-after", "s3", after=["x"], reason="r", conn=conn, caller="c")
+    assert out["milestone_changed"] and b.rows["s3"]["status"] == "closed"
+    # defer is the other constant: still the user's.
+    fake.on("POST", "/api/scheduler/scopes/s2/defer",
+            (200, scope_answer("defer", "s2", in_ms=False)))
+    with pytest.raises(mu.NeedsUser, match="defer"):
+        mu.act(b, NAME, "defer", "s2", reason="r", conn=conn, caller="c")
+
+
+def test_naming_another_milestone_is_always_the_users(fake, setup, monkeypatch):
+    b, conn = setup
+    monkeypatch.setattr(mu, "MILESTONE_CHANGE_ON_DISCRETION", True)
+    _candidates(fake, "s3", "x")
+    fake.on("POST", "/api/scheduler/scopes/s3/move-after",
+            (200, scope_answer("move-after", "s3", after_ms="M2", after=["x"])))
+    with pytest.raises(mu.NeedsUser, match="another milestone"):
+        mu.act(b, NAME, "move-after", "s3", after=["x"], milestone_arg="M2", reason="r",
+               conn=conn, caller="c")
+    assert posts(fake)[0][1]["milestone"] == "M2"
+
+
+def test_an_approved_defer_closes_the_scope_and_frees_the_human_check(fake, setup):
+    b, conn = setup
+    fake.on("POST", "/api/scheduler/scopes/s3/defer",
+            (200, scope_answer("defer", "s3", in_ms=False, action="act-d")))
+    with pytest.raises(mu.NeedsUser):
+        mu.act(b, NAME, "defer", "s3", reason="r", conn=conn, caller="c")
+    out = mu.act(b, NAME, "defer", "s3", reason="r", conn=conn, caller="c",
+                 approved_by="user-a")
+    assert out["milestone_changed"] and out["board"] == ["left OUT"]
+    assert b.rows["s3"]["status"] == "closed"
+    assert "s3" not in b.rows["check"]["blocked_by"]
+    assert b.rows["E"]["comments"][-1] == "SCOPE LEFT MILESTONE s3 → OUT (act-d)"
+    # the milestone no longer waits on s3
+    assert "s3" in milestone.state(b, NAME, clerk={"state": "unset"})["closed"]
+
+
+def test_a_dry_run_only_call_writes_nothing(fake, setup):
+    b, conn = setup
+    _candidates(fake, "s3", "s1")
+    fake.on("POST", "/api/scheduler/scopes/s3/move-after",
+            (200, scope_answer("move-after", "s3", after=["s1"])))
+    out = mu.act(b, NAME, "move-after", "s3", after=["s1"], reason="r", conn=conn,
+                 caller="c", dry_only=True)
+    assert not out["written"] and len(posts(fake)) == 1 and writes(b) == []
+
+
+def test_a_direct_scope_has_no_frame_to_move(setup):
+    b, conn = setup
+    b.rows["s2"]["external_ref"] = None
+    b.rows["s2"]["labels"].append(milestone.LABEL_DIRECT)
+    with pytest.raises(milestone.MilestoneError, match="direct scope"):
+        mu.act(b, NAME, "defer", "s2", reason="r", conn=conn, caller="c")
+
+
+class BrokenBoard(Board):
+    """A board whose ``fail_on`` method raises once gds6 has answered."""
+    fail_on = ""
+
+    def __getattribute__(self, name):
+        if name == object.__getattribute__(self, "fail_on"):
+            def broken(*a, **k):
+                raise milestone.MilestoneError(f"claunch beads {name} failed: db locked")
+            return broken
+        return object.__getattribute__(self, name)
+
+
+def test_a_board_failure_after_the_gds6_write_names_what_is_missing(fake):
+    planner = {**PLANNER, "server": fake.url, "workspace": "ws one"}
+    b = milestone_board(planner=planner, board=BrokenBoard())
+    conn = {"server": fake.url, "workspace": "ws one"}
+    fake.on("POST", "/api/scheduler/scopes/s3/defer",
+            (200, scope_answer("defer", "s3", in_ms=False, action="act-d")))
+    b.fail_on = "close"
+    with pytest.raises(mu.BoardIncomplete, match="gds6 written \\(act-d\\), board not") as e:
+        mu.act(b, NAME, "defer", "s3", reason="r", conn=conn, caller="c", approved_by="u")
+    # the audit comment went in; the close and what follows it did not
+    assert b.rows["s3"]["comments"][-1] == e.value.audit
+    assert e.value.pending == ['close s3 --reason "SCOPE LEFT MILESTONE → OUT (act-d)"',
+                               "dep remove check s3",
+                               'comments add E "SCOPE LEFT MILESTONE s3 → OUT (act-d)"']
+    assert len(posts(fake)) == 2   # never sent again
+
+
+def test_a_lost_audit_comment_is_the_first_thing_pending_and_the_cli_says_so(
+        fake, monkeypatch, capsys):
+    planner = {**PLANNER, "server": fake.url, "workspace": "ws one"}
+    b = milestone_board(planner=planner, board=BrokenBoard())
+    b.rows["s3"]["comments"].append("DESIGN run-9 @ " + "a" * 40)
+    fake.on("POST", "/api/scheduler/runs/run-9/close-abandoned", (200, run_answer()))
+    b.fail_on = "comment"
+    assert _cli(b, monkeypatch, "abandon", "s3", "--reason", "r", "--json") == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["gds6_written"] is True and out["action_id"] == "act-r"
+    assert out["pending"] == ["comments add s3 <audit>"]
+    assert out["audit"].startswith("SCHEDULER ACTION close-abandoned act-r — r\n")
+
+
+# --------------------------------------------------------------------------- #
+# limits
+# --------------------------------------------------------------------------- #
+
+def test_one_discretionary_move_per_scope_even_after_a_revert(fake, setup):
+    b, conn = setup
+    _candidates(fake, "s3", "s1")
+    fake.on("POST", "/api/scheduler/scopes/s3/move-after",
+            (200, scope_answer("move-after", "s3", after=["s1"])))
+    fake.on("POST", "/api/scheduler/actions/act-1/revert", (200, {"ok": True, "action_id": "act-2"}))
+    mu.act(b, NAME, "move-after", "s3", after=["s1"], reason="r", conn=conn, caller="c")
+    mu.revert(b, NAME, "act-1", reason="되돌림", conn=conn, caller="c")
+    with pytest.raises(mu.NeedsUser, match="limit 1"):
+        mu.act(b, NAME, "move-after", "s3", after=["s1"], reason="r", conn=conn, caller="c")
+    # abandon is counted apart
+    fake.on("POST", "/api/scheduler/runs/run-9/close-abandoned", (200, run_answer()))
+    mu.act(b, NAME, "abandon", "s3", reason="r", conn=conn, caller="c")
+
+
+def test_scopes_with_a_discretionary_action_are_capped_per_milestone(fake, setup, monkeypatch):
+    b, conn = setup
+    monkeypatch.setattr(mu, "PER_MILESTONE", 1)
+    fake.on("POST", "/api/scheduler/runs/run-9/close-abandoned", (200, run_answer()))
+    mu.act(b, NAME, "abandon", "s3", reason="r", conn=conn, caller="c")
+    b.rows["s2"]["comments"].append("DESIGN run-9 @ " + "b" * 40)
+    with pytest.raises(mu.NeedsUser, match="limit 1"):
+        mu.act(b, NAME, "abandon", "s2", reason="r", conn=conn, caller="c")
+
+
+# --------------------------------------------------------------------------- #
+# revert
+# --------------------------------------------------------------------------- #
+
+def test_reverting_a_milestone_change_reopens_the_scope_and_the_check_waits_again(fake, setup):
+    b, conn = setup
+    fake.on("POST", "/api/scheduler/scopes/s3/defer",
+            (200, scope_answer("defer", "s3", in_ms=False, action="act-d")))
+    fake.on("POST", "/api/scheduler/actions/act-d/revert", (200, {"ok": True, "action_id": "act-e"}))
+    mu.act(b, NAME, "defer", "s3", reason="r", conn=conn, caller="c", approved_by="user-a")
+    with pytest.raises(mu.NeedsUser, match="approved by user-a"):
+        mu.revert(b, NAME, "act-d", reason="r", conn=conn, caller="c")
+    mu.revert(b, NAME, "act-d", reason="사용자 지시", conn=conn, caller="c",
+              approved_by="user-a")
+    assert b.rows["s3"]["status"] == "open" and "s3" in b.rows["check"]["blocked_by"]
+    assert b.rows["s3"]["comments"][-1].startswith(
+        "SCHEDULER ACTION REVERTED act-d by act-e — 사용자 지시")
+    assert b.rows["E"]["comments"][-1] == "SCOPE BACK IN MILESTONE s3 (act-d reverted)"
+    with pytest.raises(milestone.MilestoneError, match="already reverted"):
+        mu.revert(b, NAME, "act-d", reason="r", conn=conn, caller="c", approved_by="u")
+
+
+def test_reverting_a_move_after_removes_the_dep_it_added(fake, setup):
+    b, conn = setup
+    _candidates(fake, "s3", "s1")
+    fake.on("POST", "/api/scheduler/scopes/s3/move-after",
+            (200, scope_answer("move-after", "s3", after=["s1"])))
+    fake.on("POST", "/api/scheduler/actions/act-1/revert", (200, {"ok": True, "action_id": "act-2"}))
+    mu.act(b, NAME, "move-after", "s3", after=["s1"], reason="r", conn=conn, caller="c")
+    mu.revert(b, NAME, "act-1", reason="r", conn=conn, caller="c")
+    assert ("dep_remove", "s3", "s1") in b.calls and "s1" not in b.rows["s3"]["blocked_by"]
+
+
+def test_a_closed_abandoned_run_cannot_be_reverted(fake, setup):
+    b, conn = setup
+    fake.on("POST", "/api/scheduler/runs/run-9/close-abandoned", (200, run_answer()))
+    mu.act(b, NAME, "abandon", "s3", reason="r", conn=conn, caller="c")
+    with pytest.raises(milestone.MilestoneError, match="cannot be reverted"):
+        mu.revert(b, NAME, "act-r", reason="r", conn=conn, caller="c")
+
+
+# --------------------------------------------------------------------------- #
+# the CLI
+# --------------------------------------------------------------------------- #
+
+def _cli(b, monkeypatch, *argv):
+    monkeypatch.setattr(cli_milestone, "_board", lambda args: b)
+    p = argparse.ArgumentParser()
+    cli_milestone.register(p.add_subparsers())
+    args = p.parse_args(["milestone", "unlock", "--spec", NAME, *argv])
+    return args.func(args)
+
+
+def test_the_cli_exits_3_with_nothing_written_outside_the_discretion(fake, setup, monkeypatch,
+                                                                      capsys):
+    b, _ = setup
+    fake.on("POST", "/api/scheduler/scopes/s3/defer",
+            (200, scope_answer("defer", "s3", in_ms=False)))
+    assert _cli(b, monkeypatch, "defer", "s3", "--reason", "r", "--json") == 3
+    out = json.loads(capsys.readouterr().out)
+    assert out["result"] == "ask" and out["dry_run"]["after"]["in_milestone"] is False
+    assert writes(b) == []
+
+
+def test_the_cli_maps_a_gds6_refusal_and_an_unreachable_server(fake, setup, monkeypatch,
+                                                                capsys):
+    b, _ = setup
+    fake.on("POST", "/api/scheduler/scopes/s3/defer",
+            (409, {"ok": False, "error": "runs open", "code": "open_runs"}))
+    assert _cli(b, monkeypatch, "defer", "s3", "--reason", "r", "--json") == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "open_runs"
+    fake.httpd.shutdown()
+    fake.httpd.server_close()
+    assert _cli(b, monkeypatch, "defer", "s3", "--reason", "r") == 2
+
+
+def test_the_cli_reads_candidates_with_their_scopes(fake, setup, monkeypatch, capsys):
+    b, _ = setup
+    _candidates(fake, "s3", "s1", "zz")
+    assert _cli(b, monkeypatch, "candidates", "s3", "--json") == 0
+    rows = json.loads(capsys.readouterr().out)["candidates"]
+    assert [(r["frame_id"], r["scope"]) for r in rows] == [("s1", "s1"), ("zz", "")]
+
+
+def test_the_cli_needs_a_reason_for_a_write(setup, monkeypatch):
+    b, _ = setup
+    assert _cli(b, monkeypatch, "abandon", "s3") == 64

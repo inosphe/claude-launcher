@@ -85,6 +85,7 @@ argparse 오류는 2.
 | `base [--no-fetch]` | 묶음의 반영 모드가 읽는 기준 master(local: 로컬 `refs/heads/<base>`, pr: fetch 뒤 `refs/remotes/<remote>/<base>`) |
 | `request open\|list\|confirm\|poll\|end` | 사용자 추가 요청의 기록과 판정(11절). `open` 은 키마다 한 번, `confirm --verdict in --paths <파일...>` 은 gds6 프레임 없는 직접 범위(`scope:direct`)를 만들고 「한 판 확인」이 그것을 기다리게 한다, `--verdict out` 은 알림만. `poll` 은 답 없는 요청을 기한에 expired 로 끝낸다. `end --how cancelled\|withdrawn --reason` |
 | `gds6 <op> [--frame --branch --root \| --remote --sha --stage --run --timeout --poll]` | 범위 워크플로의 gds6 호출(planner 계약 v2, 다른 호스트는 v3 의 `--remote --sha` — 10절). op 는 `scan`·`design`·`wait`·`status`·`packet`. 연결은 에픽 planner 블록의 `server`·`workspace`·`milestone`. 종료 코드는 5절 「gds6 호출의 종료 코드」다(이 표의 0/1/2 와 다르다) |
+| `unlock abandon\|move-after\|defer\|revert\|actions\|candidates` | 막힌 범위 해소(12절). gds6 스케줄러 API 를 부른다. 쓰기는 dry_run 을 먼저 보내 재량을 판정하고, 재량 밖이면 아무것도 쓰지 않고 exit 3 이다. 종료 코드는 12절이다 |
 
 ### 한 번만 다른 시험 명령 — 보드의 에픽을 고친다
 
@@ -640,3 +641,90 @@ HEAD 에서 확인을 다시 요청한다(8절). side 런은 확인을 다시 �
 | `poll` | `request poll`. 끝났거나 기한이 지났으면 대기를 끝낸다 |
 | `notify` | 요청 thread 에 끝 알림 한 줄 |
 
+## 12. 막힌 범위 해소 (`unlock`, claunch-6m94o)
+
+선행 상태가 코드에 없어 gds6 의 설계가 포기된 범위(첫 사례 shelter-zero-2-2ne)는 스케줄러가
+gds6 의 스케줄러 API(gds6-0qw1.13)로 푼다. 클라이언트는 `src/claude_launcher/planner_scheduler.py`,
+정책과 보드 반영은 `src/claude_launcher/milestone_unlock.py` 다. Fleet 창이 읽는 `planner_http` 는
+GET 만 보내는 채로 둔다.
+
+### gds6 API
+
+경로는 계약 v2 와 같은 `/w/<workspace>` 아래다(`planner_scheduler.UNDER_WORKSPACE`). 연결과 토큰은
+에픽 planner 블록의 `server`·`workspace` 와 기계 토큰(10절 「gds6 인증」)이다.
+
+| 호출 | 하는 일 |
+|---|---|
+| `POST /api/scheduler/runs/<run>/close-abandoned` | 포기한 설계 회차를 사유와 함께 닫는다. 되돌릴 수 없다 |
+| `POST /api/scheduler/scopes/<frame>/move-after` | 범위를 `after` 의 범위들 뒤로 옮긴다(`milestone` 을 주면 그 마일스톤으로) |
+| `POST /api/scheduler/scopes/<frame>/defer` | 범위를 마일스톤 밖으로 뺀다 |
+| `POST /api/scheduler/actions/<id>/revert` | defer·move-after 를 되돌린다 |
+| `GET /api/scheduler/actions` | 기록된 action 목록(`frame_id`·`run_id`·`caller`·`limit`·`before`) |
+| `GET /api/scheduler/scopes/<frame>/prereq-candidates` | 범위가 뒤에 설 수 있는 후보(`shared_anchors`) |
+
+쓰기 본문은 `{caller, reason(1~500자), request_id, dry_run?}` 이다. `caller` 는 `claunch:<세션>`,
+`request_id` 는 지정하지 않으면 새로 만든다. 연결이 끊기면 같은 `request_id` 로 한 번 다시 보낸다
+(gds6 가 같은 값에는 처음 응답을 돌려준다).
+
+### 재량 — 사용자에게 묻지 않고 부르는 조건
+
+쓰기 세 종류는 언제나 dry_run 을 먼저 보내고 그 응답으로 판정한다. 모두 만족할 때만 실제로 보낸다.
+
+- 범위가 hold·결정 대기가 아니다.
+- abandon: dry_run 응답의 `before.give_up.blocker_kind` 가 `missing_prerequisite` 다.
+- move-after: `--after` 가 3개 이하(`AFTER_MAX`)이고 모두 gds6 prereq 후보의 앞 10개(`CANDIDATES_TOP`,
+  gds6 가 공유 앵커 많은 순으로 준 순서) 안이며, `--milestone` 이 없다. 응답이 마일스톤을 바꾸는
+  이동도 재량이다(`MILESTONE_CHANGE_ON_DISCRETION = True`, 사용자 결정 th-cfea91 m-6fea052e 1-a).
+  스케줄러는 옮긴 뒤 사용자 스레드에 알린다(되돌릴 수 있음: `unlock revert`).
+- defer: `DEFER_ON_DISCRETION` 일 때만이다(False, 같은 결정 2-a — 사용자 확인).
+- 범위당 같은 종류(abandon / move-after·defer)의 재량 action 은 1회다(되돌린 것도 센다). 마일스톤
+  하나에서 재량 action 이 있는 범위는 5개까지다.
+
+어느 후보 뒤에 둘지(포기 기록의 needed_action 과 후보 제목의 일치)는 스케줄러가 고르고, 명령은
+개수와 앞 10개만 강제한다. 첫 사례 2ne 의 후보는 117개였다 — 전부 뒤로 미는 호출은 사실상 맨 끝으로
+보내는 것이라 재량 밖이다.
+
+두 상수는 따로 바뀐다. 그 밖의 경우 명령은
+아무것도 쓰지 않고 exit 3 으로 이유와 dry_run 응답을 낸다. 스케줄러는 범위를 hold 하고 hold
+카드로 묻고, 승인되면 `--approved-by <답한 사람>` 으로 다시 부른다(이때 판정을 건너뛴다).
+
+순서는 abandon 먼저다. 열린 회차가 있으면 move-after·defer 가 409 `open_runs` 로 거절된다.
+사람의 질문을 기다리는 회차는 gds6 가 409 `waiting_human` 으로 거절한다 — 이 명령에는 질문에
+답하는 경로가 없다.
+
+### 보드 반영
+
+실제로 쓴 action 마다 범위에 코멘트가 남는다(dry_run 은 남지 않는다).
+
+```
+SCHEDULER ACTION <kind> <action_id> — <reason>
+- caller: claunch:<세션>
+- target: frame <frame> | run <run>
+- before: <JSON>
+- after: <JSON>
+- request: <request_id>
+- revertible: yes|no
+- approved by: discretion | <사람>
+- board: dep+<범위>; left <마일스톤|OUT> | -
+```
+
+- move-after 가 같은 마일스톤의 범위 뒤로 옮기면 보드에도 그 범위를 blocks dep 로 건다(`dep+`).
+- 마일스톤을 떠나면(`milestone_changed`, `after.in_milestone` false, 또는 다른 milestone) 범위를
+  닫고 「한 판 확인」의 dep 에서 빼며, 에픽에 `SCOPE LEFT MILESTONE <범위> → <마일스톤|OUT>
+  (<action_id>)` 를 남긴다. 실패 상한의 `deferred` 상태는 마일스톤을 wait 에 두므로 쓰지 않는다.
+- revert 는 `SCHEDULER ACTION REVERTED <action_id> by <새 action_id>` 를 남기고 `board:` 줄의 반영을
+  되돌린다(dep 제거, 범위 다시 열기, 「한 판 확인」 dep 복원, 에픽에 `SCOPE BACK IN MILESTONE`).
+  재량 action 은 스케줄러가 되돌릴 수 있고, 사용자가 승인한 action 은 `--approved-by` 가 필요하다.
+
+gds6 가 쓴 뒤 보드 쓰기가 실패하면 명령은 exit 1 로 「gds6 written <action_id>, board not」 과
+쓰지 못한 `claunch beads` 호출(`pending`)과 감사 코멘트 원문(`audit`)을 낸다. 같은 unlock 을 다시
+부르지 않고 그 호출을 순서대로 한다 — 감사 코멘트가 빠지면 상한 셈과 revert 가 그 action 을 보지
+못한다.
+
+사용자 답으로 방향이 이미 정해진 hold(예: 2ne 의 「선행 범위 뒤로 미룬다」)는 그 답을 근거로
+`hold --release` 한 뒤 부르거나, hold 를 둔 채 `--approved-by <답한 사람>` 으로 부른다.
+
+### 종료 코드
+
+0 썼다(또는 `--dry-run` 이 허용됐다), 1 gds6 나 보드가 거절했다(`--json` 의 `code` 가 gds6 의 오류
+코드), 2 gds6 연결 불가, 3 재량 밖(아무것도 쓰지 않았다), 64 사용 오류.
