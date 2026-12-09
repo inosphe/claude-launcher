@@ -59,15 +59,21 @@ CONTRACT = (
     ("GET", re.compile(r"^/api/delivery/[^/?#]+$")),
     ("GET", re.compile(r"^/api/delivery/[^/?#]+/packet$")),
     ("POST", re.compile(r"^/api/delivery/[^/?#]+/retry$")),
+    ("GET", re.compile(r"^/api/milestone-spec/[^/?#]+$")),
 )
+
+#: Exit code of ``spec`` when gds6 answers 409 (the milestone cannot be
+#: exported as asked, e.g. a predecessor is not included). Not one of
+#: gds6-worker's codes: 1 stays "refused" for every other refusal.
+EXIT_SPEC_CONFLICT = 8
 
 
 def call(server: str, workspace: str, method: str, path: str, body: Optional[dict] = None,
          query: Optional[Dict[str, str]] = None, *, timeout: float = CALL_TIMEOUT,
-         opener: planner_http.Opener = planner_http._open) -> dict:
+         opener: planner_http.Opener = planner_http._open, raw: bool = False):
     """One planner contract v2 call: ``<method> <server>/w/<workspace><path>``
     with a JSON body for POST. A method and path outside :data:`CONTRACT`
-    is refused before anything is sent."""
+    is refused before anything is sent. ``raw`` returns the body as text."""
     if not any(m == method and p.match(path) for m, p in CONTRACT):
         raise ValueError(f"not a planner contract v2 call: {method} {path}")
     url = planner_http._base(server, workspace) + path
@@ -78,7 +84,32 @@ def call(server: str, workspace: str, method: str, path: str, body: Optional[dic
     if data is not None:
         headers["content-type"] = "application/json"
     req = urllib.request.Request(url, method=method, data=data, headers=headers)
-    return planner_http._request(req, timeout, opener, refuse_redirect=True)
+    return planner_http._request(req, timeout, opener, refuse_redirect=True, raw=raw)
+
+
+def spec(conn: dict, milestone: str, out: Out, err: Out, *, dest: str = "",
+         opener=planner_http._open) -> int:
+    """``GET /api/milestone-spec/<milestone>`` -- the milestone's spec yaml,
+    read only. A 200 writes the yaml to ``dest`` (or prints it); a 409 prints
+    gds6's error and returns :data:`EXIT_SPEC_CONFLICT`. Any other refusal
+    (the 302 login answer included) is raised for :func:`run` to map."""
+    path = "/api/milestone-spec/" + urllib.parse.quote(milestone, safe="")
+    try:
+        text = call(conn["server"], conn["workspace"], "GET", path, None,
+                    timeout=CALL_TIMEOUT, opener=opener, raw=True)
+    except planner_http.Refused as exc:
+        if exc.status != 409:
+            raise
+        err(f"gds6 서버가 명세를 거절했다({milestone}): {exc}")
+        return EXIT_SPEC_CONFLICT
+    if dest:
+        # newline="" writes the yaml exactly as gds6 sent it (no \r\n on Windows).
+        with open(dest, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        out(f"명세 {milestone} 를 {dest} 에 썼다")
+    else:
+        out(text.rstrip("\n"))
+    return EXIT["ok"]
 
 
 
@@ -373,10 +404,15 @@ def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
         conn = connection(planner)
         need = {"scan": ("branch",), "design": ("frame", "branch"),
                 "wait": ("run",), "status": ("run",), "packet": ("run",),
-                "retry": ("run",)}[op]
+                "retry": ("run",), "spec": ()}[op]
         missing = [k for k in need if not opts.get(k)]
         if missing:
             raise Usage(f"{op} needs " + ", ".join(f"--{k}" for k in missing))
+        if op == "spec":
+            milestone = opts.get("milestone") or conn["milestone"]
+            if not milestone:
+                raise Usage("spec needs --milestone (the epic's planner has no milestone)")
+            return spec(conn, milestone, out, err, dest=opts.get("out") or "", opener=opener)
         if op in ("scan", "design"):
             tree = where(opts.get("root") or "", opts.get("remote") or "",
                          (opts.get("sha") or "").strip())

@@ -409,7 +409,7 @@ def _cmd_gds6(args) -> int:
     opts = {"frame": args.frame, "branch": args.branch, "root": args.root,
             "remote": args.remote, "sha": args.sha,
             "stage": args.stage, "run": args.run, "timeout": args.timeout,
-            "poll": args.poll}
+            "poll": args.poll, "milestone": args.milestone, "out": args.out}
     return milestone_gds6.run(args.op, planner, opts, print,
                               lambda line: print(line, file=sys.stderr))
 
@@ -880,11 +880,17 @@ def register(sub) -> None:
     s.add_argument("--no-fetch", action="store_true")
     s = verb("gds6", _cmd_gds6,
              "the scope workflow's planner calls over HTTP (planner contract v2): "
-             "scan, design, wait, status, packet, retry; exit 0 ok, 1 refused, 2 unreachable, "
+             "scan, design, wait, status, packet, retry, spec (the milestone's spec yaml, read only); "
+             "exit 0 ok, 1 refused, 2 unreachable, "
              "3 decision wait, 4 outside the milestone, 5 wait timed out, 6 open old run, "
              "7 retry needed (design, status, or wait: the run's last turn failed; the first line "
-             "is the retry command), 64 usage. Nothing here answers a decision")
-    s.add_argument("op", choices=("scan", "design", "wait", "status", "packet", "retry"))
+             "is the retry command), 8 spec refused with 409 (gds6's error is printed), "
+             "64 usage. Nothing here answers a decision")
+    s.add_argument("op", choices=("scan", "design", "wait", "status", "packet", "retry", "spec"))
+    s.add_argument("--milestone", default="",
+                   help="spec: the milestone id (default: the epic's planner milestone)")
+    s.add_argument("--out", default="",
+                   help="spec: write the yaml to this file (default: print it)")
     s.add_argument("--frame", default="", help="design: the scope's frame id")
     s.add_argument("--branch", default="", help="scan, design: the work branch")
     s.add_argument("--root", default="",

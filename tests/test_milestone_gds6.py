@@ -678,3 +678,43 @@ def test_status_of_a_reviewing_run_with_no_decision_body_prints_no_decision_line
     code, out, _ = _go("status", _planner(fake.url), run="run.a")
     assert code == 3
     assert not any(line.startswith("결정 ") and not line.startswith("결정 대기") for line in out)
+
+
+# ------------------------------------------------------------- milestone spec (read only)
+
+SPEC_YAML = b"milestone: M1\nscopes:\n  - id: s-1\n"
+
+
+def test_spec_prints_the_200_yaml_as_text_and_writes_it_with_out(fake, tmp_path):
+    fake.on("GET", "/api/milestone-spec/M1", (200, SPEC_YAML))
+    code, out, _ = _go("spec", _planner(fake.url))
+    assert code == 0
+    assert out == ["milestone: M1\nscopes:\n  - id: s-1"]
+    assert fake.seen[-1][:2] == ("GET", "/w/ws%20one/api/milestone-spec/M1")
+    dest = tmp_path / "m1.yaml"
+    code, out, _ = _go("spec", _planner(fake.url), out=str(dest))
+    assert code == 0 and dest.read_bytes() == SPEC_YAML
+    assert out == [f"명세 M1 를 {dest} 에 썼다"]
+
+
+def test_spec_409_prints_gds6_error_and_exits_8(fake):
+    fake.on("GET", "/api/milestone-spec/M1",
+            (409, {"error": "predecessor scope s-0 is not included"}))
+    code, out, err = _go("spec", _planner(fake.url), milestone="M1")
+    assert code == milestone_gds6.EXIT_SPEC_CONFLICT == 8
+    assert out == []
+    assert len(err) == 1 and "predecessor scope s-0 is not included" in err[0]
+
+
+def test_spec_302_login_answer_is_refused_with_the_login_guidance(monkeypatch):
+    import urllib.error
+    monkeypatch.setattr(planner_http, "auth_headers", lambda: {"Authorization": "Bearer t"})
+
+    def opener(r, t):
+        raise urllib.error.HTTPError(r.full_url, 302, "Found", {}, None)
+
+    out, err = [], []
+    code = milestone_gds6.run("spec", _planner("http://gds6.invalid"), {"milestone": "M1"},
+                              out.append, err.append, opener=opener)
+    assert code == milestone_gds6.EXIT["refused"] == 1
+    assert out == [] and "로그인으로 돌려보냈다" in err[0]

@@ -144,11 +144,12 @@ def _login_message(req: urllib.request.Request, status: int) -> str:
 
 
 def _request(req: urllib.request.Request, timeout: float, opener: Opener, *,
-             refuse_redirect: bool = False) -> dict:
+             refuse_redirect: bool = False, raw: bool = False):
     """One GET or POST. urllib follows a redirect by itself. With
     ``refuse_redirect`` (the milestone wrapper's calls only) a 3xx is the
     planner's login page and is refused with the login guidance; every other
-    caller keeps the redirect as it always was."""
+    caller keeps the redirect as it always was. With ``raw`` the answer body
+    is returned as text (a YAML spec), not parsed as JSON."""
     for key, value in auth_headers().items():
         if not req.has_header(key.capitalize()):
             req.add_header(key.capitalize(), value)
@@ -158,6 +159,8 @@ def _request(req: urllib.request.Request, timeout: float, opener: Opener, *,
             if refuse_redirect and final != req.full_url:
                 raise Refused(_login_message(req, getattr(res, "status", 0)))
             text = res.read().decode("utf-8", "replace")
+            if raw:
+                return text
     except urllib.error.HTTPError as exc:
         if refuse_redirect and 300 <= exc.code < 400:
             raise Refused(_login_message(req, exc.code), status=exc.code) from None
