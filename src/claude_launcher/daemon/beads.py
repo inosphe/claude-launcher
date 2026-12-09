@@ -4556,15 +4556,17 @@ class Board:
             return await self._fork_listing(root, key)
         return await self._shared_listing(root, key)
 
-    async def _show_on(self, root: Path, iid: str, backend) -> Tuple[str, object]:
-        """One ``show`` of ``iid`` through ``backend``: ``("found", row)``,
-        ``("absent", None)`` when that board says it has no such issue, or
-        ``("unreadable", error)``."""
+    async def _show_on(self, root: Path, iid: str,
+                       backend=None) -> Tuple[str, object]:
+        """One ``show`` of ``iid``: through the board's own path
+        (:meth:`br`) when ``backend`` is None, else through ``backend``.
+        ``("found", row)``, ``("absent", None)`` when that board says it has
+        no such issue, or ``("unreadable", error)``."""
         try:
-            if backend is self.backend_for(root):
+            if backend is None:
                 data = await self.br(root, ["show", iid])
             else:
-                ref = self.ref_for(root)
+                ref = await asyncio.to_thread(self.ref_for, root)
                 data = json.loads(await self._run_planned(
                     ref, root, ["show", iid], None, backend) or "null")
         except Exception as exc:  # noqa: BLE001 -- sorted here
@@ -4599,10 +4601,11 @@ class Board:
         cached = self._cache.get(key)
         age = (self._clock() - cached[0]) if cached else None
         mark = self._marks.get(key)
-        backend = self.backend_for(root)
+        # Off the loop: it reads the settings file (as _run_planned does).
+        backend = await asyncio.to_thread(self.backend_for, root)
         machine = getattr(backend, "machine", None)
         via = str(getattr(backend, "transport", "") or "?") + (f" via {machine}" if machine else "")
-        state, got = await self._show_on(root, iid, backend)
+        state, got = await self._show_on(root, iid)
         if state == "found":
             log.warning(
                 "beads: the cached listing of %s lacked issue %r that its show "
@@ -4619,7 +4622,7 @@ class Board:
             return None, f"issue {iid!r} could not be read from the board at {root} ({via}): {got}"
         if getattr(backend, "transport", "") != "remote":
             return None, ""
-        ref = self.ref_for(root)
+        ref = await asyncio.to_thread(self.ref_for, root)
         local = ref is not None and await asyncio.to_thread(ref.exists)
         if not local:
             return None, (f"issue {iid!r} is not on the copy of board {ref.name if ref else root!s} "
