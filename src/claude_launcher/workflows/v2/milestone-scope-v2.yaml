@@ -214,7 +214,9 @@ nodes:
       시험한다. 범위 밖 일은 하지 않는다. 직접 범위(direct)는 패킷이 없다 — 범위 본문이
       일감이고 「허용 파일:」 줄이 허용 파일이다. 그 밖의 파일은 아래 허용 파일 밖 규칙
       그대로 고치기 전에 `outside` 로 기록한다. integrate 가 직접 범위의 결과 diff 를 그
-      허용 파일(과 OUTSIDE ALLOWLIST 기록)에 맞춰 보고, 밖의 파일이 있으면 실패로 돌려준다.
+      허용 파일(과 OUTSIDE ALLOWLIST 기록)에 맞춰 본다. 밖의 파일은 경고(`OUTSIDE WARNING`
+      코멘트와 결과의 outside_warning)로 두고 통과시키며, excluded_globs 에 걸리거나 다른 진행
+      중 범위의 허용 파일과 겹치는 파일이 있을 때만 실패로 돌려준다.
       · 사람 몫(claunch-2h20a): 이 범위의 구현 책임, 리소스 요청, 사용자와의 직접 논의는
         이 워커가 진다. 패킷을 읽을 때와 구현 중에 사람이 해야 하는 일을 찾는다. 대상은
         범위 안에서 끝나는 셋이다:
@@ -286,15 +288,17 @@ nodes:
         sz-l86.1: 회피 입력 바인딩이 허용 파일 밖 MasterCharacter.cpp 에 있어 범위가
         partial 로 멈췄다).
         - recorded: excluded_globs 에 걸리지 않고 다른 진행 중 범위의 허용 파일과
-          겹치지 않는다. 명령이 범위에 `OUTSIDE ALLOWLIST` 코멘트(경로·이유)를 남겼다.
-          고치고 계속한다 — 이것만으로 partial 이 되지 않는다. 에픽 planner 의 shared_globs
+          겹치지 않는다. 허용 파일 밖이라는 것만으로는 멈추지 않는다 — 경고다. 명령이 범위에
+          `OUTSIDE ALLOWLIST` 코멘트(경로·이유)를 남겼고, 알 수 없는 것(planner 에 excluded_globs
+          없음, 아직 설계가 없는 범위)은 출력의 warnings 에 있다. 고치고 계속한다 — 이것만으로
+          partial 이 되지 않는다. 에픽 planner 의 shared_globs
           (공용 등록 파일, claunch-wzqg0)에 맞는 경로는 다른 범위와 겹쳐도 recorded 이고
           코멘트에 `(shared: …)` 로 표시된다. 그 파일은 등록 줄만 더한다 — 다른 범위도 같은
           파일에 줄을 더하므로, 나중에 병합되는 쪽이 앞 범위의 줄 위로 rebase 한다(integrate
           의 충돌 처리 그대로, 자동 병합은 없다).
-        - excluded·overlap·pending·unknown: 고치지 않는다(명령은 아무것도 쓰지 않았다).
-          pending 은 배정됐지만 아직 DESIGN 코멘트가 없는 범위가 있어 그 허용 파일을
-          모른다는 뜻이다.
+        - excluded·overlap: 고치지 않는다(명령은 아무것도 쓰지 않았다). excluded 는
+          사람이 정한 고치지 않는 파일(저장소 밖 경로 포함), overlap 은 다른 진행 중 범위의
+          허용 파일과의 동시 편집이다.
           출력 그대로(경로, 걸린 glob 이나 겹친 범위·워커)를 스케줄러에게 보내고
           답을 기다린다 — 스케줄러가 그 범위를 hold 하고 사용자에게 묻는다.
           overlap 이면 경로마다 고칠 내용이 「등록 줄 추가뿐」인지도 함께 보낸다
