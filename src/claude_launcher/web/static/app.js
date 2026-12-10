@@ -72453,7 +72453,18 @@ async function openSpawnSame(s) {
    that silently lost a screenshot would read as "same setup" when it is not,
    but a lost attachment is not a reason to stop the operator from opening
    the form. A missing file (the record still names it, the bytes are gone)
-   is counted the same way. */
+   is counted the same way.
+
+   The two byte reads ask for a direct request (`noBatch`), claunch-swlri.
+   `api` otherwise sends a read through the batch and control-socket
+   transports, and their answers are the plain objects `batchResponse` and
+   `batchKeptResponse` build -- `json` and `text` only, no `blob`. Calling
+   `resp.blob()` on one throws, the catch below counts the attachment as
+   skipped, and the seed carries no image while the button still reads
+   "same setup". A binary route is no batch path: the batch route answers it
+   with no body at all. `noBatch` keeps the 401 re-login and the page's
+   connection budget `api` gives every request -- it only skips the read
+   batching, which cannot carry these bytes. */
 async function spawnSameAttachments(name) {
   const out = { images: [], files: [], images_skipped: 0, files_skipped: 0 };
   if (!name) return out;
@@ -72468,7 +72479,9 @@ async function spawnSameAttachments(name) {
   if (!doc) return out;
   const one = async (path, fileName, type) => {
     try {
-      const resp = await api(path);
+      // A direct read: the batching transports answer json/text only and this
+      // one needs the bytes (see the note above).
+      const resp = await api(path, { noBatch: true });
       if (!resp.ok) return null;
       const blob = await resp.blob();
       if (!blob || !blob.size) return null;
