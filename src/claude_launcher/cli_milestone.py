@@ -399,7 +399,15 @@ def _cmd_base(args) -> int:
 def _cmd_gds6(args) -> int:
     """Planner contract v2 calls (claunch-n73rk): gds6-worker's exit codes,
     over HTTP, with the epic's planner block as the connection."""
-    from . import milestone_gds6
+    from . import milestone_gds6, permissions
+    from .cli_spec import _actor
+    if args.op == "export":
+        # Before any request leaves: gds6 records the export, so an agent is
+        # refused here by the permissions table (milestone.export, default deny).
+        allowed, why = permissions.allows("milestone.export", _actor())
+        if not allowed:
+            print(f"error: {why}", file=sys.stderr)
+            return 3
     try:
         board = _board(args)
         planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
