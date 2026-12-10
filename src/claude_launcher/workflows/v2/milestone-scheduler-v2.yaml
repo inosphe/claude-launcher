@@ -281,7 +281,8 @@ nodes:
     title: 범위 배정·병합 한 바퀴
     prompt: |
       한 바퀴는 지금 쌓인 사건을 모두 처리하고 `claunch milestone state` 의 next 를
-      보고하는 것이다. 사건은 셋이다: 워커의 메시 보고, 사용자의 지시, 주기적 재조회.
+      보고하는 것이다. 사건은 넷이다: 워커의 메시 보고, 사용자의 지시, 데몬이 보내는 워커
+      사건(child-stalled·child-restarted), 주기적 재조회.
       명령에는 언제나 `--spec ${data.inputs.spec}` 를 준다.
 
       1. 워커 보고 처리 (메시로 온 것 전부)
@@ -575,6 +576,16 @@ nodes:
            요청은 그 런의 `request confirm` 이 gds6 프레임 없는 직접 범위(scope:direct)로 만들고,
            다음 state 가 다른 범위와 같이 배정한다. 이 dispatch 는 요청으로 범위를 만들지 않는다.
            state 의 direct 는 그런 범위의 목록이다 — gds6 마일스톤 기록과 동결에 들지 않는다.
+         · 데몬의 워커 사건(claunch-tb1ux): 블록의 `event:` 줄로 가른다.
+           - `event: child-stalled`: 워커(`session:`)가 같은 대기(`wait:`)에서 입력 없이 멈춰
+             있다. 데몬이 대기마다 한 번 보내고, 결정 대기·hold 범위에는 보내지 않는다. 그
+             워커에게 메시로 진행 확인을 한 번 보낸다(「<범위> 진행 확인: 지금 task 를
+             flow_status 로 읽고 이어 가라」). 다음 바퀴에 그 워커의 런이 같은 대기에
+             있으면(`claunch cflow2 status -t <워커> --json` 의 active 가 블록의 `wait:` 와
+             같다) 사용자 스레드에 워커·범위·대기 task 를 한 줄로 올린다. 범위를 다른 워커에
+             옮기거나 워커를 끝내지 않는다.
+           - `event: child-restarted`: 워커가 재시작됐고(`why:` daemon_restart 또는 respawn)
+             런을 flow_status 에서 이어 간다. 아무것도 보내지 않고 summary 에 한 줄만 적는다.
       2. 배정: `claunch milestone workers --spec ${data.inputs.spec} --concurrency
          ${data.inputs.concurrency} --json` 을 읽는다(state 의 next·ready 와 이 세션 자식 워커의
          class, 위임 여유 room 이 함께 온다 — claunch-rlta1). class 는 셋이다: idle(열린 범위가
@@ -654,9 +665,11 @@ nodes:
     # 보내지 않는다. 대기는 타이머가 끝낸다(claunch-trh9f.5.1).
     standby: true
     prompt: |
-      다음 사건을 기다린다: 워커의 메시 보고, 사용자의 지시, 또는 범위가 풀렸다는
-      `[claunch milestone]` 줄(결정 대기·hold 해제 때 데몬이 보낸다)이 이 터미널에 오면
-      이 작업을 보고한다(무엇이 왔는지 한 줄). 사건이 없으면 턴을 끝내고 기다린다 —
+      다음 사건을 기다린다: 워커의 메시 보고, 사용자의 지시, 범위가 풀렸다는
+      `[claunch milestone]` 줄(결정 대기·hold 해제 때 데몬이 보낸다), 또는 데몬이 보내는
+      워커 사건 블록 — `event: child-stalled`(워커가 같은 대기에서 멈춰 있다)와
+      `event: child-restarted`(워커가 재시작됐다, claunch-tb1ux) — 이 이 터미널에 오면
+      이 작업을 보고한다(무엇이 왔는지 한 줄, 워커 사건이면 event 와 session). 사건이 없으면 턴을 끝내고 기다린다 —
       재조회 타이머(아래 wake 의 timer)가 지나면 이 대기는 저절로 끝나고 재조회가 돈다.
       타이머는 600초에서 시작해 변화 없는 바퀴마다 길어지고(최대 3000초), 열린 범위가
       결정 대기·hold 뿐이면 서지 않는다 — 그때는 사건이나 데몬 재기동만 이 대기를 끝낸다.

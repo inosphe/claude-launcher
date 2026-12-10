@@ -737,3 +737,31 @@ def test_the_verifier_is_a_child_session_with_one_judging_command():
                 "verify judge", "--record", "human_steps"):
         assert cmd in check, cmd
 
+
+
+def _prompt(name, node):
+    return " ".join(chart(name).nodes[node].props["prompt"].split())
+
+
+def test_the_scheduler_wakes_for_the_daemon_s_worker_events():
+    """claunch-tb1ux: the daemon types child-stalled / child-restarted into
+    the scheduler's terminal (the cflow2 clock, daemon/child_restart); the
+    standby ``woke`` names both as events to report, and ``dispatch`` says
+    what each one asks of the scheduler."""
+    woke = _prompt("milestone-scheduler-v2", "woke")
+    assert "event: child-stalled" in woke and "event: child-restarted" in woke
+    assert chart("milestone-scheduler-v2").nodes["woke"].props.get("standby") is True
+    dispatch = _prompt("milestone-scheduler-v2", "dispatch")
+    assert "사건은 넷이다" in dispatch
+    assert "`event: child-stalled`" in dispatch and "진행 확인" in dispatch
+    assert "사용자 스레드에 워커·범위·대기 task 를 한 줄로 올린다" in dispatch
+    assert "`event: child-restarted`" in dispatch and "summary 에 한 줄만" in dispatch
+
+
+def test_the_scope_run_picks_up_where_it_stood_after_a_restart():
+    """claunch-tb1ux: a restarted or compacted worker reads the open task
+    with flow_status and carries on -- in the description and in build."""
+    head = " ".join(text("milestone-scope-v2").split("\nnodes:", 1)[0].split())
+    assert "flow_status 로 지금 열린 task 를 읽고 그 자리에서 이어 간다" in head
+    build = _prompt("milestone-scope-v2", "build")
+    assert build.startswith("재시작·압축 뒤에는 flow_status 로 이 task 를 다시 읽고")
