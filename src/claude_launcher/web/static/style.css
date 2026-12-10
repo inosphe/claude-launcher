@@ -8365,6 +8365,70 @@ body.embed #main { width: 100%; }
     flex: none; padding: 6px 11px; font-size: 12px; cursor: pointer;
     color: #fff; border: none; border-radius: 6px; background: #8b2e2e;
   }
+  /* The notice bell is not an `m-act` (it must not wear kill's red), so the
+     bar gives it its own box. `.notice-bell` already says how it looks --
+     neutral, grayscale until it has news. Its square tap target is set with
+     the other bar buttons in the 600px block below
+     (`#mobile-top :is(#m-menu, #m-more, #m-notice-bell)`), so only the
+     box's own shape and the rail's dimming need saying here
+     (claunch-flugu). */
+  #mobile-top #m-notice-bell {
+    flex: none; display: inline-flex; align-items: center; justify-content: center;
+    padding: 0; border-radius: 6px;
+  }
+  /* A control on a bar, not the rail's quiet row: `.notice-bell`'s
+     `opacity: .75` would read as "disabled" beside the live buttons. The
+     colour stays neutral, which is the point. */
+  #mobile-top #m-notice-bell { opacity: 1; }
+  /* The link chip is `m-act` too (added by app.js's syncLinkChip), and its
+     own states were losing the same specificity fight as the bell: an amber
+     `reconnecting` and a dusky red `lost` both came out as the bar's
+     destructive red -- the word said "try again", the fill said "ending
+     this session" (claunch-flugu). These two restate the chip's own pair
+     at bar weight; they sit after the `.m-act` block above, so the later
+     rule wins at equal specificity. */
+  #mobile-top .link-chip.reconnecting { background: #4d3800; color: #d29922; }
+  #mobile-top .link-chip.lost { background: #442022; color: #ff7b72; }
+  /* Below 360px the title lost the space it is for (claunch-flugu): fixed
+     items and gaps left it 0 at 272px. The bar keeps room for the title by
+     yielding in a fixed order:
+       1. the title keeps at least three characters (`5ch` -- a session
+          name's `s101` worth). It is the one field that still says WHICH
+          session or page this is, so it is defended first;
+       2. the link chip yields next -- its own rule further down sets
+          `flex: 0 1 auto; min-width: 0`, so it is what shrinks while the
+          title holds 5ch. Do not restate it here: an earlier rule of the
+          same specificity would be overridden by that one, and a comment
+          claiming otherwise is what the review of s7528-a caught;
+       3. the size knob (up on the terminal page) yields last and goes away
+          when what is left is too narrow to draw it. A terminal keeps Ctrl
+          +/- and the rail keeps the setting, so nothing is lost that only
+          it could do.
+     The knob's step is a CONTAINER query, not a viewport one: the width
+     that matters is this bar's own (a split screen narrows the page
+     without changing the viewport), and tools/check_breakpoints.py holds
+     the shell to its three viewport steps. `container-type` on a flex row
+     measures its content box; measured, the bar is 272px of viewport wide
+     with a 252px content box. 390px measured: menu 44 + dot 9 + bell 44 +
+     link 64 + zoom 74 + more 44 + 5 gaps of 6 + 20 padding = 329, leaving
+     the title 61. At 272px the knob's 74 goes and the title keeps 45.
+     `tests/web/mobiletop_browser.cjs` holds this at 272, 320 and 390 with a
+     40px title floor and a no-overflow assertion -- deleting the `5ch`
+     rule or the `@container` block reddens it. */
+  #mobile-top {
+    container-type: inline-size; container-name: phonebar;
+  }
+  #m-title { min-width: 5ch; }
+  @container phonebar (max-width: 330px) {
+    #mobile-top #m-zoom { display: none; }
+  }
+  /* The floor: 240px is the narrowest split-screen viewport seen in use, and
+     with the title's 5ch and the link chip's 1ch kept the bar still runs 8px
+     over there. The state dot goes last -- the title beside it still names
+     the session, and `⋯` must stay on screen. */
+  @container phonebar (max-width: 225px) {
+    #mobile-top #m-dot { display: none; }
+  }
   #mobile-top #m-resume { background: #1f6feb; }
   #mobile-top #m-kill.kill-winddown {
     background: #b33a3a !important; box-shadow: 0 0 0 1px #ff7b72 inset;
@@ -8389,8 +8453,11 @@ body.embed #main { width: 100%; }
      session's socket, so it follows the badge. */
   body:not([data-page="terminal"]) #mobile-top #m-zoom { display: none; }
   body:not([data-page="terminal"]):not([data-page="session"]) #mobile-top :is(#m-status, #m-link) { display: none; }
-  /* The link chip's words ("reconnecting… 4/8") give up width before the
-     title and the buttons do. */
+  /* The link chip is the first thing the title takes width from
+     (claunch-flugu): `flex: 0 1 auto` lets it shrink and `min-width: 0`
+     lets it shrink to nothing, so at 272px it is 36px and at 240px 22px
+     while the title keeps its `5ch` floor above. It is the bar's least
+     important word -- the terminal's own overlay says the same thing. */
   #mobile-top #m-link {
     flex: 0 1 auto; min-width: 0;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;

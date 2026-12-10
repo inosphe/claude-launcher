@@ -795,6 +795,7 @@ CHECKS = [
         "webdebugsetting_check.js",
         "noticehistory_check.js",
         "noticepaint_check.js",
+        "noticebell_check.js",
         "termcache_check.js",
         "gpurender_check.js",
         "theme_check.js",

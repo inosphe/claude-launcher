@@ -104,6 +104,95 @@ const barBoxes = (page) => page.evaluate(() => {
       assert.equal(m.zoom, m.page === "terminal", `${hash}: size knob up=${m.zoom} on page ${m.page}`);
     }
 
+    /* The narrow widths (claunch-flugu, review of s7528-a). The 390px loop
+       above ran ONE viewport, and 390px keeps a 55px title with or without
+       the fix: a mutation that deletes `#m-title { min-width: 5ch }` left
+       every assertion here green. Measured before the fix: the title was
+       0px at 272px and the bar ran 155px past the column. The floor this
+       holds is the issue's own completion evidence -- the title keeps more
+       than nothing, and the bar does not overflow, at 272, 320 and 390. */
+    for (const width of [272, 320, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      await page.evaluate(() => { location.hash = "#/s/s101"; });
+      await page.waitForTimeout(400);
+      const m = await page.evaluate(() => {
+        const bar = document.getElementById("mobile-top");
+        return {
+          title: document.getElementById("m-title").getBoundingClientRect().width,
+          barScroll: bar.scrollWidth, barClient: bar.clientWidth,
+          dot: document.getElementById("m-dot").getBoundingClientRect().width > 0,
+        };
+      });
+      assert.ok(m.title >= 40,
+        `${width}px: the title is squeezed to ${m.title}px -- the narrow-width ` +
+        "yield rules (#m-title min-width: 5ch, the @container phonebar steps) are what keep it. " +
+        "Measured without them: 17px at 272px, 0px at 240px");
+      assert.ok(m.barScroll <= m.barClient,
+        `${width}px: the bar overflows (${m.barScroll} > ${m.barClient})`);
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
+
+    /* The notice bell is not a destructive control (claunch-flugu): the bar's
+       `m-act` colour is kill's red, and the bell wore it until the markup
+       stopped saying `m-act`. Held here in a real render, because the rule
+       that leaked is a cascade question -- which declaration wins -- and a
+       source check cannot answer it. The bell's own fill must stay one of
+       the neutral ones (transparent, here), never the kill colour. */
+    await page.evaluate(() => { location.hash = "#/s/s101"; });
+    await page.waitForTimeout(400);
+    const bellPaint = await page.evaluate(() => {
+      const bell = document.getElementById("m-notice-bell");
+      const kill = document.getElementById("m-kill");
+      return { bell: getComputedStyle(bell).backgroundColor,
+               kill: getComputedStyle(kill).backgroundColor,
+               bellClass: bell.className };
+    });
+    assert.ok(!/\bm-act\b/.test(bellPaint.bellClass),
+      `#m-notice-bell must not wear m-act: ${bellPaint.bellClass}`);
+    assert.notEqual(bellPaint.bell, bellPaint.kill,
+      `the bell is painted the same as kill (${bellPaint.bell}) -- the bar's destructive colour`);
+    assert.match(bellPaint.bell, /^rgba\(0, 0, 0, 0\)$|^transparent$/,
+      `the bell must keep the neutral .notice-bell fill; got ${bellPaint.bell}`);
+
+    /* The link chip's own states reach the bar too (claunch-flugu): app.js
+       gives it `m-act`, so the destructive fill overrode the amber
+       `reconnecting` and the dusky `lost` both. A chip that says "try
+       again" must not be painted the colour of ending the session. */
+    for (const [state, want] of [["reconnecting", /^rgb\(77, 56, 0\)$/], ["lost", /^rgb\(68, 32, 34\)$/]]) {
+      const paint = await page.evaluate((st) => {
+        const chip = document.getElementById("m-link");
+        chip.className = `m-act link-chip ${st}`;
+        const bell = document.getElementById("m-notice-bell");
+        return { bg: getComputedStyle(chip).backgroundColor,
+                 kill: getComputedStyle(document.getElementById("m-kill")).backgroundColor,
+                 bell: getComputedStyle(bell).backgroundColor };
+      }, state);
+      assert.match(paint.bg, want, `#m-link.${state} must keep its own fill, got ${paint.bg}`);
+      assert.notEqual(paint.bg, paint.kill, `#m-link.${state} wears kill's red (${paint.bg})`);
+    }
+
+    /* The count is readable in both themes. The light page is where it broke:
+       theme.js inverted the amber badge and its dark text into amber on
+       near-white (1.73:1). The fix is a data-theme-own sheet, so this reads
+       the rendered colours rather than the source. */
+    for (const theme of ["dark", "light"]) {
+      await page.evaluate((t) => { window.claunchTheme?.set(t); }, theme);
+      await page.waitForTimeout(200);
+      const count = await page.evaluate(() => {
+        const badge = document.querySelector("#m-notice-bell .notice-bell-count");
+        badge.textContent = "92";
+        const s = getComputedStyle(badge);
+        const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+        const lum = (c) => { const p = c.match(/[\d.]+/g).map(Number).slice(0, 3);
+          return 0.2126 * f(p[0]) + 0.7152 * f(p[1]) + 0.0722 * f(p[2]); };
+        const [x, y] = [s.color, s.backgroundColor].map(lum).sort((a, b) => b - a);
+        return { fg: s.color, bg: s.backgroundColor, theme: document.documentElement.dataset.theme,
+                 ratio: (x + 0.05) / (y + 0.05) };
+      });
+      assert.ok(count.ratio >= 4.5,
+        `${theme}: the count badge is ${count.ratio.toFixed(2)}:1 (${count.fg} on ${count.bg})`);
+    }
+
     // ⋯ opens the menu; the session's rare moves and the chip are in it.
     await page.evaluate(() => { location.hash = "#/s/s101"; });
     await page.waitForTimeout(400);
