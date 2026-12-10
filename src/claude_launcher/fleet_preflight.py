@@ -488,8 +488,9 @@ def excluded_globs_check(planner: Optional[dict], planner_error: str, *,
     """``(ok, detail)`` of the ``excluded-globs`` check (claunch-rlta1, s1433
     msg-994369e0fa4b): the epic's planner records ``excluded_globs``
     (``none`` -- an empty set -- counts). Without it, the first scope that must
-    touch a file outside its allowed set stops at ``milestone outside`` as
-    unknown; the detail carries the command that records it."""
+    touch a file outside its allowed set gets a ``milestone outside`` warning
+    and no excluded-file check (claunch-5yo74); the detail carries the command
+    that records it."""
     if planner is None:
         why = "no planner block on the epic"
         return False, f"{why} ({planner_error})" if planner_error else why
@@ -498,7 +499,7 @@ def excluded_globs_check(planner: Optional[dict], planner_error: str, *,
         shown = ", ".join(value) if isinstance(value, list) else str(value or "")
         return True, f"excluded_globs: {shown or 'none'}"
     return False, ("에픽 planner 에 excluded_globs 가 없다 — 허용 파일 밖 수정이 처음 필요한 "
-                   "범위에서 milestone outside 가 unknown 으로 멈춘다. 기록: "
+                   "범위에서 milestone outside 가 경고만 내고 고치지 않는 파일을 가려내지 못한다. 기록: "
                    f"claunch milestone planner --spec {spec or '<spec>'} "
                    "--set excluded_globs=<globs|none> --by <사람>")
 

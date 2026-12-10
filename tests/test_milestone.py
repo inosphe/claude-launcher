@@ -1967,28 +1967,44 @@ def test_an_absolute_path_is_outside_the_repository_root(given, reported):
 
 
 @pytest.mark.parametrize("path", ["../x.cpp", "/etc/passwd"])
-def test_a_root_escape_is_unknown_while_no_excluded_globs_are_known(path):
-    """``unknown`` is checked before ``excluded``: with no ``excluded_globs``
-    key on the planner and none given, even a path outside the root comes
-    back ``unknown``, and nothing is written (claunch-pirmt.2)."""
+def test_a_root_escape_is_excluded_even_while_no_excluded_globs_are_known(path):
+    """A path outside the repository root is never edited: with no
+    ``excluded_globs`` key on the planner and none given it is still
+    ``excluded`` (claunch-5yo74; it came back ``unknown`` before,
+    claunch-pirmt.2), and nothing is written."""
     b = _outside_board()   # PLANNER has no excluded_globs
     out = milestone.outside(b, NAME, "s1", [path], "r")
-    assert out["result"] == "unknown"
-    assert "excluded" not in out
+    assert out["result"] == "excluded" and out["excluded"][0]["glob"] == ".."
     assert not any(t.startswith("OUTSIDE") for t in b.rows["s1"]["comments"])
 
 
-def test_unknown_excluded_globs_hold_and_name_the_planner_edit():
+def test_unknown_excluded_globs_record_with_a_warning_naming_the_planner_edit():
     b = _outside_board()   # PLANNER has no excluded_globs
     out = milestone.outside(b, NAME, "s1", ["Source/Game/Hud.cpp"], "r")
-    assert out["result"] == "unknown"
-    assert "--set excluded_globs=" in out["why"]
-    # A flag makes them known; ``none`` on the epic declares an empty set.
-    assert milestone.outside(b, NAME, "s1", ["Source/Game/Hud.cpp"], "r",
-                             excluded=["*.uasset"])["result"] == "recorded"
+    assert out["result"] == "recorded"
+    assert any("--set excluded_globs=" in w for w in out["warnings"])
+    assert b.rows["s1"]["comments"][-1].startswith("OUTSIDE ALLOWLIST: Source/Game/Hud.cpp")
+    # A flag makes them known and a matching file is excluded; ``none`` on
+    # the epic declares an empty set and the warning goes.
+    assert milestone.outside(b, NAME, "s1", ["Content/Hero.uasset"], "r",
+                             excluded=["**/*.uasset"])["result"] == "excluded"
     milestone.set_planner(b, NAME, {"excluded_globs": "none"}, by="s9")
-    assert milestone.outside(b, NAME, "s1", ["Source/Game/Other.cpp"], "r")["result"] \
-        == "recorded"
+    out = milestone.outside(b, NAME, "s1", ["Source/Game/Other.cpp"], "r")
+    assert out["result"] == "recorded" and "warnings" not in out
+
+
+def test_a_file_outside_every_list_is_a_warning_even_with_an_undesigned_scope_around():
+    """claunch-5yo74: a registration line (a CMake list) held by nobody is not
+    a stop; s2 has no design, so its allowlist is unknown, and the edit is
+    recorded with a warning that says so."""
+    b = milestone_board(planner={**PLANNER, "excluded_globs": "Content/**"})
+    milestone.assign(b, NAME, "s1", "w1", concurrency=2)
+    milestone.assign(b, NAME, "s2", "w2", concurrency=2)   # no DESIGN yet
+    out = milestone.outside(b, NAME, "s1", ["Source/CMakeLists.txt"], "register the file")
+    assert out["result"] == "recorded"
+    assert any("no DESIGN comment" in w and "s2" in w for w in out["warnings"])
+    assert b.rows["s1"]["comments"][-1] == \
+        "OUTSIDE ALLOWLIST: Source/CMakeLists.txt — register the file"
 
 
 def test_outside_needs_paths_and_a_reason():
@@ -2061,8 +2077,10 @@ def test_only_shared_paths_are_not_pending_on_an_undesigned_scope():
     milestone.assign(b, NAME, "s1", "w1", concurrency=2)
     milestone.assign(b, NAME, "s2", "w2", concurrency=2)   # no DESIGN yet
     assert milestone.outside(b, NAME, "s1", ["Tests/CMakeLists.txt"], "r")["result"] == "recorded"
-    assert milestone.outside(b, NAME, "s1", ["Tests/CMakeLists.txt", "x.cpp"],
-                             "r")["result"] == "pending"
+    out = milestone.outside(b, NAME, "s1", ["Tests/CMakeLists.txt", "x.cpp"], "r")
+    assert out["result"] == "recorded" and "warnings" not in milestone.outside(
+        b, NAME, "s1", ["Tests/CMakeLists.txt"], "r")
+    assert any("no DESIGN comment" in w for w in out["warnings"])
 
 
 def test_shared_globs_is_edited_like_excluded_globs():
@@ -2095,24 +2113,33 @@ def test_a_held_scope_with_no_design_is_not_pending_but_its_design_still_overlap
     milestone.assign(b2, NAME, "s2", "w2", concurrency=2)
     milestone.hold(b2, NAME, "s2", "q")
     milestone.hold(b2, NAME, "s2", "a", release=True)
-    assert milestone.outside(b2, NAME, "s1", ["x.cpp"], "r")["result"] == "pending"
+    out = milestone.outside(b2, NAME, "s1", ["x.cpp"], "r")
+    assert out["result"] == "recorded"
+    assert any("no DESIGN comment" in w for w in out["warnings"])
 
 
-def test_a_scope_with_no_design_yet_makes_the_answer_pending_not_recorded():
+def test_a_scope_with_no_design_yet_is_a_warning_and_its_design_check_finds_the_overlap():
     # Review of 52bad21e3: s2 assigned, packet not yet in -- its allowlist is
-    # unknown, and reading it as [] recorded MasterCharacter.cpp for s1 that
-    # s2's later packet then also held.
+    # unknown. It used to answer ``pending`` and hold s1 (claunch-5yo74 makes
+    # it a warning): the edit is recorded and s2's own design check, run once
+    # its DESIGN comment is written, reports the file it then finds taken.
     b = milestone_board(planner={**PLANNER, "excluded_globs": "none"})
     milestone.assign(b, NAME, "s1", "w1", concurrency=2)
     milestone.assign(b, NAME, "s2", "w2", concurrency=2)
-    before = len(b.writes())
     out = milestone.outside(b, NAME, "s1", ["Source/Game/MasterCharacter.cpp"], "dodge")
-    assert out["result"] == "pending"
-    assert out["pending"] == [{"scope": "s2", "assignee": "w2"}]
-    assert len(b.writes()) == before
-    b.comment("s2", DESIGN_S2.replace("MasterCharacter.cpp", "Other.cpp"))
-    assert milestone.outside(b, NAME, "s1", ["Source/Game/MasterCharacter.cpp"],
-                             "dodge")["result"] == "recorded"
+    assert out["result"] == "recorded"
+    assert any("s2 (w2)" in w and "no DESIGN comment" in w for w in out["warnings"])
+    assert b.rows["s1"]["comments"][-1].startswith("OUTSIDE ALLOWLIST: Source/Game/MasterCharacter.cpp")
+    b.comment("s2", DESIGN_S2)
+    check = milestone.allowlist_check(b, NAME, "s2")
+    assert check["result"] == "overlap" and check["overlaps"][0]["scope"] == "s1"
+    # A design that does not cover it: nothing to report.
+    b2 = milestone_board(planner={**PLANNER, "excluded_globs": "none"})
+    milestone.assign(b2, NAME, "s1", "w1", concurrency=2)
+    milestone.assign(b2, NAME, "s2", "w2", concurrency=2)
+    b2.comment("s2", DESIGN_S2.replace("MasterCharacter.cpp", "Other.cpp"))
+    out = milestone.outside(b2, NAME, "s1", ["Source/Game/MasterCharacter.cpp"], "dodge")
+    assert out["result"] == "recorded" and "warnings" not in out
 
 
 def test_the_design_check_finds_a_file_another_scope_already_took_outside():
@@ -2335,18 +2362,37 @@ def _direct_s1(b, allow):
 
 
 def test_a_direct_result_outside_its_files_fails_before_the_candidate(repo):
-    b = milestone_board()
+    b = milestone_board(planner={**PLANNER, "excluded_globs": "b.*"})
     _direct_s1(b, "c.txt")
     milestone.assign(b, NAME, "s1", "w1")
     head = git(repo["wt"], "rev-parse", "HEAD")
     out = _integrate(b, repo, _py("pass"))
     assert out["result"] == "failed" and out["stage"] == "allowlist"
     assert out["outside"] == ["b.txt"]
+    assert out["stops"][0]["glob"] == "b.*"
     assert git(repo["wt"], "rev-parse", "HEAD") == head
     assert b.rows["s1"]["status"] == "open"
-    # Recording the file (outside) lets the same result through.
-    b.comment("s1", "OUTSIDE ALLOWLIST: b.txt — the request needs it")
-    assert _integrate(b, repo, _py("pass"))["result"] == "merged"
+    # The excluded glob lifted, the same result goes through and the edit
+    # outside the allowlist is a warning (claunch-5yo74).
+    milestone.set_planner(b, NAME, {"excluded_globs": "none"}, by="u")
+    out = _integrate(b, repo, _py("pass"))
+    assert out["result"] == "merged" and out["outside_warning"] == ["b.txt"]
+    assert any(t.startswith("OUTSIDE WARNING: b.txt @ ") for t in b.rows["s1"]["comments"])
+    assert b.rows["s1"]["status"] == "closed"
+
+
+def test_a_direct_result_in_another_scopes_allowlist_still_fails(repo):
+    b = milestone_board(planner={**PLANNER, "excluded_globs": "none"})
+    _direct_s1(b, "c.txt")
+    milestone.assign(b, NAME, "s1", "w1", concurrency=2)
+    milestone.assign(b, NAME, "s2", "w2", concurrency=2)
+    b.comment("s2", "DESIGN run.a @ " + "a" * 40 + "\n허용 파일: b.txt")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    out = _integrate(b, repo, _py("pass"))
+    assert out["result"] == "failed" and out["stage"] == "allowlist"
+    assert out["stops"][0]["scope"] == "s2"
+    assert git(repo["wt"], "rev-parse", "HEAD") == head
+    assert not any(t.startswith("OUTSIDE WARNING") for t in b.rows["s1"]["comments"])
 
 
 def test_a_direct_scope_goes_through_the_same_candidate_test(repo):
