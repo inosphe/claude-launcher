@@ -1134,6 +1134,82 @@ def _issue_order(issues: List[dict]) -> List[dict]:
     return out + [i for i in issues if i.get("type") != "epic"]
 
 
+def spec_edges(doc: dict) -> List[tuple]:
+    """Every ``blocked_by`` line of the spec as ``(issue key, blocked_by
+    key)``, in file order -- what ``--drop-edge`` may name. Read off the
+    document as written, so it answers for a spec :func:`validate` refuses
+    (a cycle inside the spec is a reason to drop an edge)."""
+    out: List[tuple] = []
+    for it in _list(doc, "issues"):
+        if not isinstance(it, dict):
+            continue
+        for b in it.get("blocked_by") or []:
+            out.append((str(it.get("key")), str(b)))
+    return out
+
+
+def parse_drop_edge(doc: dict, text: str) -> tuple:
+    """``<from>:<to>`` as one of the spec's edges (:func:`spec_edges`).
+
+    A key may itself hold ``:`` (``_KEY``; a contract issue is
+    ``contract:<id>``), so every split point is tried and the one that names
+    an edge of the spec wins. No split naming an edge, or more than one, is a
+    :class:`SpecError` -- the import never guesses which edge was meant
+    (claunch-8ue0a)."""
+    edges = set(spec_edges(doc))
+    parts = text.split(":")
+    hits = []
+    for i in range(1, len(parts)):
+        pair = (":".join(parts[:i]), ":".join(parts[i:]))
+        if pair in edges:
+            hits.append(pair)
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        raise SpecError(
+            f"--drop-edge {text}: the spec has no such edge — give "
+            "<issue key>:<blocked_by key> of a blocked_by line in the spec")
+    raise SpecError(
+        f"--drop-edge {text}: names more than one edge of the spec ("
+        + ", ".join(f"{a} blocked_by {b}" for a, b in hits) + ")")
+
+
+def drop_edges(doc: dict, texts) -> tuple:
+    """``(doc', dropped)``: a copy of ``doc`` without the ``blocked_by``
+    lines ``texts`` (``--drop-edge`` values) name, and those edges as
+    ``(issue key, blocked_by key)`` in the order given, each once.
+
+    Only a person's ``--drop-edge`` removes an edge: nothing here decides to
+    leave one out (claunch-8ue0a). Every value must name an edge of the spec
+    (:func:`parse_drop_edge`); one that does not refuses them all."""
+    dropped: List[tuple] = []
+    errs: List[str] = []
+    for text in texts or ():
+        try:
+            pair = parse_drop_edge(doc, str(text))
+        except SpecError as exc:
+            errs.append(str(exc))
+            continue
+        if pair not in dropped:
+            dropped.append(pair)
+    if errs:
+        raise SpecError("\n".join(errs))
+    if not dropped:
+        return doc, []
+    gone = set(dropped)
+    out = dict(doc)
+    issues = []
+    for it in _list(doc, "issues"):
+        if isinstance(it, dict) and it.get("blocked_by"):
+            key = str(it.get("key"))
+            keep = [b for b in it["blocked_by"] if (key, str(b)) not in gone]
+            if len(keep) != len(it["blocked_by"]):
+                it = {**it, "blocked_by": keep}
+        issues.append(it)
+    out["issues"] = issues
+    return out, dropped
+
+
 def plan(doc: dict, leader_choice: str = "") -> List[dict]:
     """The ordered actions an import performs. Raises if ``doc`` is invalid.
 

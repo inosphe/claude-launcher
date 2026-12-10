@@ -32,18 +32,37 @@ def _load(path: str) -> dict:
     return workspec.load(_read(path))
 
 
+def _drops(args: argparse.Namespace) -> list:
+    return list(getattr(args, "drop_edge", None) or [])
+
+
+def _dropped_lines(path: str, text: str, dropped: list) -> list:
+    """One line per ``--drop-edge`` edge, at the ``blocked_by`` line of the
+    spec it leaves out: ``<file>:<line>: dropped: issues.<a>.blocked_by: <b>``."""
+    errs = [f"issues.{a}.blocked_by: {b}" for a, b in dropped]
+    lines = workspec.locate(text, errs) if text else [None] * len(errs)
+    return [(f"{path}:{line}: " if line else "") + f"dropped: {e}"
+            for e, line in zip(errs, lines)]
+
+
 def _cmd_check(args: argparse.Namespace) -> int:
     """Each error as ``<file>:<line>: <error>`` (the line the error is
-    about, :func:`workspec.locate`), so an editor or an agent jumps to it."""
+    about, :func:`workspec.locate`), so an editor or an agent jumps to it.
+    ``--drop-edge`` checks the spec without those ``blocked_by`` lines and
+    names each one it left out (claunch-8ue0a)."""
     text = ""
+    dropped: list = []
     try:
         text = _read(args.file)
-        errs = workspec.validate(workspec.load(text))
+        doc, dropped = workspec.drop_edges(workspec.load(text), _drops(args))
+        errs = workspec.validate(doc)
     except workspec.SpecError as exc:
-        errs = [str(exc)]
+        errs = str(exc).split("\n") if text else [str(exc)]
     for e, line in zip(errs, workspec.locate(text, errs) if text else
                        [None] * len(errs)):
         print(f"{args.file}:{line}: {e}" if line else e)
+    for line in _dropped_lines(args.file, text, dropped):
+        print(line)
     if not errs:
         print("ok")
     return 1 if errs else 0
@@ -121,11 +140,13 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     what the board already holds (``board=new|exists|unknown``,
     claunch-3oipp). ``--diff`` prints only the new ones and a count."""
     try:
-        doc = _load(args.file)
+        doc, dropped = workspec.drop_edges(_load(args.file), _drops(args))
         actions = workspec.plan(doc, args.leader or "")
     except workspec.SpecError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    gone = [{"do": "dep", "issue": a, "blocked_by": b,
+             "board": workspec_import.DROPPED} for a, b in dropped]
     view, why = _read_board(doc)
     if view is None:
         print(f"note: the board was not read, so issues and dependencies are "
@@ -140,13 +161,15 @@ def _cmd_plan(args: argparse.Namespace) -> int:
             return EXIT_BOARD_UNREAD
         marked = [a for a in marked if a.get("board") == workspec_import.NEW]
     if args.json:
-        body = {"actions": marked, "summary": summary} if diff else marked
+        body = ({"actions": marked, "summary": summary, "dropped": gone}
+                if diff else marked + gone)
         print(json.dumps(body, ensure_ascii=False, indent=2))
         return 0
-    for act in marked:
+    for act in marked + gone:
         print(workspec_import.describe(act))
     if diff:
-        print(_summary_line(summary))
+        print(_summary_line(summary)
+              + (f"; dropped: {len(gone)} dependency edge(s)" if gone else ""))
     return 0
 
 
@@ -171,9 +194,13 @@ def _cmd_import(args: argparse.Namespace) -> int:
     if not allowed:
         print(f"error: {why}", file=sys.stderr)
         return 3
+    text = ""
     try:
-        doc = _load(args.file)
-        workspec.plan(doc, args.leader or "")  # refuse before connecting
+        text = _read(args.file)
+        doc = workspec.load(text)
+        # refuse before connecting
+        workspec.plan(workspec.drop_edges(doc, _drops(args))[0],
+                      args.leader or "")
         base = workspec_import.board_dir(doc)
     except workspec.SpecError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -183,10 +210,14 @@ def _cmd_import(args: argparse.Namespace) -> int:
     try:
         log = workspec_import.execute(
             doc, backend, leader_choice=args.leader or "",
-            profile=args.profile or "", base_dir=base)
+            profile=args.profile or "", base_dir=base,
+            drop_edges=_drops(args))
     except (workspec_import.SpecImportError, DaemonClientError) as exc:
         log = getattr(exc, "log", [])
         print(f"error: {exc}", file=sys.stderr)
+        for line in _cycle_lines(args.file, text,
+                                 getattr(exc, "cycle", None) or []):
+            print(line, file=sys.stderr)
         if isinstance(exc, workspec_import.SpecRefused):
             print("nothing was written; rerunning the same spec refuses "
                   "again", file=sys.stderr)
@@ -207,6 +238,25 @@ def _cmd_import(args: argparse.Namespace) -> int:
         print(f"fleet proposal: {proposal.get('status')} — {proposal.get('why')}",
               file=sys.stderr if args.json else sys.stdout)
     return code
+
+
+def _cycle_lines(path: str, text: str, cycle: list) -> list:
+    """The spec lines of a refused cycle (claunch-8ue0a), each at its YAML
+    line: ``<file>:<line>: issues.<a>.blocked_by: <b> (spec|board ...)``."""
+    errs = [f"issues.{e['from']}.blocked_by: {e['to']}" for e in cycle
+            if e.get("in_spec")]
+    lines = iter(workspec.locate(text, errs) if text else [None] * len(errs))
+    out = []
+    for e in cycle:
+        if not e.get("in_spec"):
+            continue
+        line = next(lines)
+        where = (f"spec edge; --drop-edge {e['from']}:{e['to']}"
+                 if e["source"] == "spec" else
+                 f"on the board too ({e['from_id']} blocked by {e['to_id']})")
+        out.append((f"{path}:{line}: " if line else "")
+                   + f"issues.{e['from']}.blocked_by: {e['to']} ({where})")
+    return out
 
 
 def _import_proposal(backend, doc: dict, profile: str) -> Optional[dict]:
@@ -289,6 +339,15 @@ def _cmd_delete(args: argparse.Namespace) -> int:
     return 1
 
 
+def _drop_edge_arg(p) -> None:
+    p.add_argument(
+        "--drop-edge", action="append", default=[], metavar="FROM:TO",
+        help="leave the spec's 'FROM blocked_by TO' line out (repeatable): "
+             "FROM is the blocked issue's key, TO the key it waits on. An "
+             "edge the spec does not have is refused; a dropped edge is "
+             "printed and, on import, commented on the spec's epic")
+
+
 def register(sub) -> None:
     p = sub.add_parser(
         "spec",
@@ -298,6 +357,7 @@ def register(sub) -> None:
 
     c = ssub.add_parser("check", help="validate a work spec; exit 1 on errors")
     c.add_argument("file")
+    _drop_edge_arg(c)
     c.set_defaults(func=_cmd_check)
 
     v = ssub.add_parser(
@@ -320,6 +380,7 @@ def register(sub) -> None:
             help="own | shared:<session> — overrides the spec's leader.mode "
                  "(required when it is 'ask')")
         s.add_argument("--json", action="store_true")
+        _drop_edge_arg(s)
         if name == "plan":
             s.add_argument(
                 "--diff", action="store_true",
