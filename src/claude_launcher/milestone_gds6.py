@@ -503,7 +503,9 @@ def decision_answer(conn: dict, decision_id: str, chosen: int, revision: int, re
             return _conflict(exc, err, f"decision {decision_id}")
         raise
     card = data.get("decision") or {}
-    out(f"decision {decision_id} answered: option {chosen}, revision {card.get('revision', '')}")
+    # gds6 counts options from 0; the card shows them from 1 (the CLI converted
+    # the typed number), so the line reports the number the person typed.
+    out(f"decision {decision_id} answered: option {chosen + 1}, revision {card.get('revision', '')}")
     return EXIT["ok"]
 
 
@@ -546,7 +548,7 @@ def decision(sub: str, conn: dict, opts: dict, out: Out, err: Out, *,
         raise Usage("decision needs --session <scheduler session> (or CLAUNCH_SESSION)")
     if sub == "answer":
         if not opts.get("decision") or opts.get("chosen") is None or opts.get("revision") is None:
-            raise Usage("decision answer needs --decision, --option <ordinal>, --revision")
+            raise Usage("decision answer needs --decision, --option <number>, --revision")
         return decision_answer(conn, opts["decision"], opts["chosen"], opts["revision"],
                                ref, session, out, err, opener=opener)
     if sub == "new":
