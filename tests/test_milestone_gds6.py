@@ -36,7 +36,8 @@ class Fake:
                 n = int(self.headers.get("content-length") or 0)
                 raw = self.rfile.read(n) if n else b""
                 fake.seen.append((self.command, self.path, json.loads(raw) if raw else None))
-                script = fake.routes.get((self.command, self.path.split("?")[0]))
+                script = (fake.routes.get((self.command, self.path))
+                          or fake.routes.get((self.command, self.path.split("?")[0])))
                 if not script:
                     status, body = 404, {"error": "no such route"}
                 else:
