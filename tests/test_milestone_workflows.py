@@ -610,3 +610,29 @@ def test_a_retry_exit_reruns_the_failed_round_once():
     part = design[i:i + 400]
     assert "`claunch milestone gds6 --spec ${params.spec} retry --run <run id>` 를 한 번 부르고" in part
     assert "`wait` 로 돌아간다" in part and "retry 가 1(거절)로 끝나면 fail 로 보고한다" in part
+
+
+def test_the_scheduler_does_not_repeat_an_unchanged_report():
+    """claunch-08f43 (th-636741 m-11e26776): while only a human answer is awaited,
+    each timer round must not post the same summary to the thread again. A new
+    decision request still goes to the thread (claunch-j6itv)."""
+    dispatch = _prompt("milestone-scheduler-v2", "dispatch")
+    i = dispatch.index("바뀐 것이 없는 바퀴는 다시 올리지 않는다(claunch-08f43")
+    rule = dispatch[i:i + 900]
+    for want in ("th-636741 m-11e26776",
+                 "배정(진행 중 범위와 그 워커)·결정",
+                 "열린 카드(승인·결정 카드)",
+                 "하나도 바뀌지 않았으면 새 메시지를 올리지 않고 열린 카드도 그대로 둔다",
+                 "새 결정 요청은 이 규칙과 관계없이 위 「사용자 요청은 스레드로」 대로",
+                 "계속 스레드로 올린다",
+                 "사용자 스레드에 올리는 메시지만 건너뛴다"):
+        assert want in rule, want
+    # the thread rule it must not contradict is still there, and comes first
+    assert dispatch.index("사용자 요청은 스레드로(claunch-j6itv") < i
+
+
+def test_the_milestone_doc_states_the_no_repeat_report_rule():
+    doc = (WORKFLOWS.parents[3] / "docs" / "milestone.md").read_text(encoding="utf-8")
+    assert "claunch-08f43" in doc
+    assert "같은 요약을 다시 올리지 않는다" in doc
+    assert "새 결정 요청은 위 규칙대로 계속\n스레드로 올라간다" in doc
