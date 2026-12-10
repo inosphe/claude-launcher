@@ -198,6 +198,38 @@ def test_a_failure_at_another_head_reuses_the_open_follow_up():
     assert b.rows["check"]["blocked_by"].count(first["followup"]) == 1
 
 
+def test_a_failure_on_a_landed_milestone_is_refused():
+    b = merged_board()
+    item = milestone.verify_items(b, NAME)[0]["id"]
+    b.comment("E", f"{milestone.ON_MASTER}\n- master: {'9' * 40}")
+    before = len(b.writes())
+    with pytest.raises(milestone.MilestoneError, match="on master already"):
+        milestone.record_verify(b, NAME, item, "failed", head=HEAD, evidence="red")
+    assert len(b.writes()) == before
+    # Recording a pass is still allowed: it only writes on the item's scope.
+    out = milestone.record_verify(b, NAME, item, "passed", head=HEAD, evidence="ok")
+    assert out["state"] == "verified"
+
+
+def test_a_retry_after_a_partial_failure_reuses_the_labelled_follow_up(monkeypatch):
+    b = merged_board()
+    item = milestone.verify_items(b, NAME)[0]["id"]
+
+    def broken(*a, **k):
+        raise milestone.MilestoneError("board went away")
+    real = milestone.record_failure
+    monkeypatch.setattr(milestone, "record_failure", broken)
+    with pytest.raises(milestone.MilestoneError, match="went away"):
+        milestone.record_verify(b, NAME, item, "failed", head=HEAD, evidence="red")
+    made = [c for c in b.calls if c[0] == "create"]
+    assert len(made) == 1
+    monkeypatch.setattr(milestone, "record_failure", real)
+    again = milestone.record_verify(b, NAME, item, "failed", head=HEAD, evidence="red")
+    assert again["reused"] is True
+    assert [c for c in b.calls if c[0] == "create"] == made
+    assert b.rows["s1"]["comments"][-1].endswith(f"- followup: {again['followup']}")
+
+
 def test_a_failure_after_the_follow_up_closed_makes_a_new_one():
     b = merged_board()
     item = milestone.verify_items(b, NAME)[0]["id"]

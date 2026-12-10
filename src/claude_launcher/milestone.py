@@ -3635,8 +3635,10 @@ def record_verify(board, name: str, item_id: str, result: str, *, head: str,
     follow-up. The same item failing again at the same head makes nothing
     (``repeat``); failing again at another head while a follow-up it made is
     still open makes no second scope -- that follow-up gets the new head and
-    evidence as a comment and the scope its ``play`` failure (``reused``). A
-    result that is neither (the play check found no test) is
+    evidence as a comment and the scope its ``play`` failure (``reused``; a
+    follow-up is known by the item's PLAY FAILED lines and by its
+    ``play-of:<item>`` label). A failure on a milestone already on master is
+    refused, nothing written. A result that is neither (the play check found no test) is
     not recorded: the item stays open. Open to an agent: the verifier session
     records its own checks."""
     if result not in VERIFY_RESULTS:
@@ -3663,13 +3665,24 @@ def record_verify(board, name: str, item_id: str, result: str, *, head: str,
                              f"- evidence: {evidence}")
         return {"item": item_id, "result": "passed", "repeat": False,
                 "state": "verified", "head": head, "scope": scope}
+    epic = find_epic(board, name)["id"]
+    if _on_master(board, epic):
+        # The checks close before confirm (.2); a landed milestone takes no
+        # follow-up scope, as confirm_request and report_problem refuse too.
+        raise MilestoneError(f"{name} is on master already: a failure after landing "
+                             "is a new issue, not a follow-up scope of this milestone")
     for t in _comments(board, scope):
         m = _PLAY_FAILED_LINE.match(t)
         if m and m.group(2) == item_id and _same_commit(m.group(1), head):
             return {"item": item_id, "result": "failed", "repeat": True,
                     "state": "failed", "head": head, "scope": scope,
                     "followup": (_FOLLOWUP_LINE.findall(t) or [""])[0]}
-    open_followup = next((f for f in item["followups"] if _still_open(board, f)), "")
+    kids = children(board, name, epic)
+    # A follow-up made by a call that failed before its PLAY FAILED line was
+    # written is still found by its play-of label, so a retry reuses it.
+    labelled = [r["id"] for r in kids if f"{LABEL_PLAY_OF}{item_id}" in _labels(r)]
+    known = list(dict.fromkeys(list(item["followups"]) + labelled))
+    open_followup = next((f for f in known if _still_open(board, f)), "")
     if open_followup:
         # The item failed again before its follow-up landed: the same fix is
         # still pending, so that scope hears of it instead of a second one.
@@ -3687,8 +3700,7 @@ def record_verify(board, name: str, item_id: str, result: str, *, head: str,
     if not allow:
         raise MilestoneError(f"{item_id}: {scope} records no allowlist; name the files "
                              "the follow-up may touch (--paths)")
-    epic = find_epic(board, name)["id"]
-    checks = [r["id"] for r in children(board, name, epic) if is_check(r)]
+    checks = [r["id"] for r in kids if is_check(r)]
     followup = board.create(
         f"확인 실패 후속: {item['what'][:60]}", parent=epic,
         labels=[f"spec:{name}", LABEL_DIRECT, f"{LABEL_PLAY_OF}{item_id}"],
