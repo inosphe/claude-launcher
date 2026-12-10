@@ -541,7 +541,7 @@ nodes:
            import 가 순환으로 거절되었거나 사용자가 두 범위의 순서를 정했을 때, 범위의 선행 프레임을
            뒤집기(flip)하거나 빼기(remove)한다. 순서는 항상 같다.
            1. dry run: `claunch milestone gds6 pred-override --spec ${data.inputs.spec} --frame <범위>
-              --pred <선행 범위> --mode flip|remove --reason "<근거>" --dry-run`. 출력의
+              --pred <선행 범위> --mode flip|remove --reason "<근거>"`(--apply 없이는 쓰지 않는다). 출력의
               바뀔 선행과 cycles 를 본다. 결과를 사용자 thread 에 알린다(범위, 선행, 모드, cycles, 근거).
            2. apply: cycles 가 비어 있을 때만 같은 명령에 `--apply` 를 붙이고 `--request-id <범위>-<선행>-<모드>`
               를 준다. 같은 request_id 는 다시 불러도 한 번만 쓰인다. 출력의 action_id 를 thread 에 적는다.
