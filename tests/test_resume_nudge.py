@@ -388,6 +388,78 @@ def test_a_v2_users_choice_holds_the_nudge(proj, require_run):
     assert resume.gate(str(proj), "w1", require_run=require_run) is False
 
 
+V2_CALLER = """cflow: 2
+name: v2caller
+nodes:
+  work: {title: Work, prompt: call it, calls: [v2callee]}
+body: work
+"""
+
+V2_CALLEE = """cflow: 2
+name: v2callee
+kind: procedure
+nodes:
+  design: {title: Design, prompt: design it}
+body: design
+"""
+
+V2_CALLEE_USER = """cflow: 2
+name: v2callee
+kind: procedure
+nodes:
+  a: {title: Step A, prompt: do a}
+body:
+  choose:
+    prompt: which way?
+    chooser: user
+    options:
+      left: {then: a}
+"""
+
+
+def _open_call(cwd, callee):
+    """A v2 run parked on an inline call: its own tasks are empty and the
+    work waits in the callee's slot ``w1@main~c1`` (claunch-lbmqd.1)."""
+    from pathlib import Path
+
+    from claude_launcher.cflow2 import runtime
+    v2 = Path(cwd) / ".claunch" / "workflows" / "v2"
+    v2.mkdir(parents=True, exist_ok=True)
+    (v2 / "v2callee.yaml").write_text(callee, encoding="utf-8")
+    _start_v2(cwd, V2_CALLER)
+    out = runtime.call("v2callee", "work", None, mode="inline", cwd=cwd, scope="w1")
+    assert out["called"]["scope"] == "w1@main~c1"
+    parent = runtime.status(cwd=cwd, scope="w1", tick=False)
+    assert parent["tasks"] == [] and parent["choices"] == []
+
+
+@pytest.mark.parametrize("require_run", [False, True])
+def test_a_v2_callees_task_is_the_agents_to_move(proj, require_run):
+    """The run waits on its driver inside the callee: before claunch-lbmqd.1
+    the gate read only the caller's slot and held the restart nudge."""
+    _open_call(str(proj), V2_CALLEE)
+    assert resume.gate(str(proj), "w1", require_run=require_run) is True
+
+
+@pytest.mark.parametrize("require_run", [False, True])
+def test_a_v2_callees_users_choice_holds_the_nudge(proj, require_run):
+    _open_call(str(proj), V2_CALLEE_USER)
+    assert resume.gate(str(proj), "w1", require_run=require_run) is False
+
+
+def test_an_unreadable_v2_callee_is_not_an_answer(proj, monkeypatch):
+    _open_call(str(proj), V2_CALLEE)
+    real = resume.cflow2_runtime.status
+
+    def _status(*a, scope, **kw):
+        if scope != "w1":
+            raise RuntimeError("callee store locked")
+        return real(*a, scope=scope, **kw)
+
+    monkeypatch.setattr(resume.cflow2_runtime, "status", _status)
+    assert resume.gate(str(proj), "w1", require_run=True) is None
+
+
 def test_an_unreadable_v2_run_is_not_an_answer(proj, monkeypatch):
     def _boom(*a, **kw):
         raise RuntimeError("run store locked")

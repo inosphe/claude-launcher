@@ -209,7 +209,11 @@ def gate(cwd: str, scope: str, *, require_run: bool = False) -> Optional[bool]:
     if payload2.get("status") in cflow2_runtime.LIVE_STATUSES:
         # An idle session's run (``require_run``) must wait on more than a
         # standby task: a standing intake loop always waits (claunch-trh9f.5).
-        return cflow2_clock._waits_on_driver(payload2, standby=not require_run)
+        if cflow2_clock._waits_on_driver(payload2, standby=not require_run):
+            return True
+        # Parked on an inline call, the run waits in the callee's slot, not in
+        # its own: read that run too (claunch-lbmqd.1).
+        return _callee_waits(cwd, payload2, standby=not require_run)
     try:
         payload = cflow_engine.status(cflow_state.resolve_cwd(cwd), scope=scope)
     except Exception as exc:  # noqa: BLE001 — CflowError, StateError, OSError
@@ -218,6 +222,45 @@ def gate(cwd: str, scope: str, *, require_run: bool = False) -> Optional[bool]:
     if payload.get("status") == "idle" and not payload.get("step_id"):
         return not require_run  # no run here; nothing to be parked on
     return bool(cflow_clock._actionable(payload))
+
+
+# A call nested deeper than this is not followed (a guard, not a limit any
+# workflow reaches: procedures that call procedures stop a few levels down).
+CALL_DEPTH = 8
+
+
+def _callee_waits(cwd: str, payload: Dict[str, Any], *, standby: bool,
+                  depth: int = 0) -> Optional[bool]:
+    """Whether a running inline call of this run waits on the driver.
+
+    The caller task of an open call is ``calling``: the run's own tasks are
+    empty while the callee run ``<scope>~c<n>`` holds the work. Only inline
+    calls count -- a fork-mode callee is driven by the quick-fork session, not
+    by this one. ``None`` when a callee's state could not be read, like the
+    run's own."""
+    if depth >= CALL_DEPTH:
+        return False
+    unread = False
+    for call in payload.get("calls") or []:
+        if not isinstance(call, dict) or call.get("status") != "running":
+            continue
+        if call.get("mode") == "fork" or not call.get("scope"):
+            continue
+        try:
+            callee = cflow2_runtime.status(cwd=cwd, scope=call["scope"], tick=False)
+        except Exception as exc:  # noqa: BLE001 — FlowError, StoreError, OSError
+            log.debug("resume nudge: callee %r unreadable: %s", call["scope"], exc)
+            unread = True
+            continue
+        if callee.get("status") not in cflow2_runtime.LIVE_STATUSES:
+            continue
+        if cflow2_clock._waits_on_driver(callee, standby=standby):
+            return True
+        deeper = _callee_waits(cwd, callee, standby=standby, depth=depth + 1)
+        if deeper:
+            return True
+        unread = unread or deeper is None
+    return None if unread else False
 
 
 def _stamp_seconds(stamp: Any) -> Optional[float]:
