@@ -537,6 +537,19 @@ nodes:
            로 닫지 않는다). 워커가 in_progress 로 쥔 범위면 그 워커와 먼저 맞추고 다시 부른다.
            dry-run 의 errors 에 predicted 가 있으면 실제 실행이 그 자리에서 멈출 것이다.
            범위를 옮기는 판단은 하지 않는다 — gds6 배치가 정본이다.
+         · 선행 뒤집기·제거(claunch-smu29, 사용자 지시: 스케줄러가 도구를 직접 쓴다): export 나
+           import 가 순환으로 거절되었거나 사용자가 두 범위의 순서를 정했을 때, 범위의 선행 프레임을
+           뒤집기(flip)하거나 빼기(remove)한다. 순서는 항상 같다.
+           1. dry run: `claunch milestone gds6 pred-override --spec ${data.inputs.spec} --frame <범위>
+              --pred <선행 범위> --mode flip|remove --reason "<근거>" --dry-run`. 출력의
+              바뀔 선행과 cycles 를 본다. 결과를 사용자 thread 에 알린다(범위, 선행, 모드, cycles, 근거).
+           2. apply: cycles 가 비어 있을 때만 같은 명령에 `--apply` 를 붙이고 `--request-id <범위>-<선행>-<모드>`
+              를 준다. 같은 request_id 는 다시 불러도 한 번만 쓰인다. 출력의 action_id 를 thread 에 적는다.
+           3. 400 cycle: 쓰지 않는다. 출력의 cycle_path 를 사용자 thread 에 알리고 다른 순서를 묻는 hold
+              카드를 만든다. 같은 범위를 바퀴마다 다시 시도하지 않는다.
+           4. 끝나면 export 를 다시 부른다(`claunch milestone gds6 export --spec ${data.inputs.spec}`).
+           잘못 썼으면 `claunch milestone gds6 pred-override revert --action <action_id> --reason "<사유>"`
+           로 되돌리고 thread 에 알린다. 사용자가 승인한 action 의 되돌림은 사용자에게 묻는다.
          · 스케줄러 판단의 범위 추가(claunch-po8mi, 사용자 결정 th-acf77d m-6b4287c1): 마일스톤을
            끝내는 데 필요한 일이 어느 범위에도 없으면(partial 의 남은 일, 워커가 요청한 에픽 직속
            일 등) 사용자에게 묻지 않고 `claunch beads create "<제목>" --type task --parent <에픽>`
