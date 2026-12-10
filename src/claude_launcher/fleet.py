@@ -134,9 +134,10 @@ PLANNER_SHOWN = (
 #: waits by reason, read now -- a launch onto zero ready scopes starts a
 #: scheduler with nothing to hand out. ``excluded-globs`` (claunch-rlta1,
 #: s1433 msg-994369e0fa4b, the user's case th-6d7a4d m-5603cf8a): the epic's
-#: planner records ``excluded_globs`` (``none`` counts) -- without it the first
-#: scope that must touch a file outside its allowed set stops at ``milestone
-#: outside`` as unknown. Both read the board and the planner themselves.
+#: planner records ``excluded_globs`` (``none`` counts) -- without it
+#: ``milestone outside`` cannot tell an excluded file from an ordinary one, so
+#: it records the edit with a warning that excluded_globs is unset (claunch-5yo74).
+#: Both read the board and the planner themselves.
 CHECKS = ("epic", "which", "http", "path", "candidate-test", "planner", "scopes",
           "excluded-globs")
 #: The checks that read the epic (and its planner) themselves: no value.
