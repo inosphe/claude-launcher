@@ -810,7 +810,18 @@ def test_decision_answer_sends_ordinal_revision_request_id_and_source(fake):
     assert body["expected_revision"] == 5
     assert body["source"] == {"session": "s6451-hx", "ref": "thr-1"}
     assert len(body["request_id"]) == 32
-    assert "answered: option 2, revision 6" in out[0]
+    # chosen=2 is gds6's ordinal; the card shows that option as 3, and the
+    # success line must print what the person sees.
+    assert "answered: option 3, revision 6" in out[0]
+
+
+def test_decision_answer_usage_names_the_card_number_and_sends_nothing(fake):
+    code, out, err = _go("decision", _planner(fake.url), sub="answer", decision="d-1",
+                         chosen=None, revision=5, ref="thr-1", session="s6451-hx")
+    assert code == 64
+    assert fake.seen == [], "a usage error sends no request"
+    assert "--option <number>" in " ".join(err)
+    assert "ordinal" not in " ".join(err)
 
 
 def test_decision_answer_409_exits_10_once_and_sends_nothing_more(fake):

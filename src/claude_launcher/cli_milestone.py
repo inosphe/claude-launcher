@@ -1107,7 +1107,7 @@ def register(sub) -> None:
              "9 export refused by the permissions table (an agent; no request is sent), "
              "10 decision answer or new refused with 409 (gds6's current state is printed; "
              "nothing is written), 64 usage; "
-             "decision answer --decision <id> --option <ordinal> --revision <n> --ref <where>: "
+             "decision answer --decision <id> --option <number> --revision <n> --ref <where>: "
              "answers a gds6 card; decision new --question <q> --option label=proposal (2 to 4) "
              "--rule <lineage id> --ref <where>: opens a card the scheduler raised")
     s.add_argument("op", choices=("scan", "design", "wait", "status", "packet", "retry", "export",
