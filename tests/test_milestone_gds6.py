@@ -726,6 +726,30 @@ def test_export_passes_server_frames_and_drop_unincluded_as_query(fake):
     assert "frames=f-1%2Cf-2" in path and "drop_unincluded=1" in path
 
 
+PENDING = [{"decision_id": "dec-7", "revision": 2, "question": "범위?", "options": ["a", "b"]}]
+
+
+def test_export_summary_passes_pending_decisions_through_as_gds6_sent_them(fake):
+    fake.on("GET", "/api/milestones", (200, {"milestones": [], "pending_decisions": PENDING}))
+    fake.on("GET", "/api/milestone-spec/M1", (200, EXPORT_200))
+    code, out, err = _go("export", _planner(fake.url))
+    assert code == 0
+    assert out == ["milestone: M1\nscopes:\n  - id: s-1"]
+    line = next(x for x in err if x.startswith("pending_decisions: "))
+    assert json.loads(line[len("pending_decisions: "):]) == PENDING
+    assert not any(x.startswith("pending_decisions_error") for x in err)
+    assert fake.paths()[0] == ("GET", "/api/milestones?preds=1")
+    assert fake.seen[-1][1].startswith("/w/ws%20one/api/milestone-spec/M1")
+
+
+def test_export_surfaces_pending_decisions_error_when_the_preds_read_fails(fake):
+    fake.on("GET", "/api/milestone-spec/M1", (200, EXPORT_200))
+    code, out, err = _go("export", _planner(fake.url))
+    assert code == 0 and out
+    assert any(x.startswith("pending_decisions_error: refused") for x in err)
+    assert not any(x.startswith("pending_decisions: ") for x in err)
+
+
 def test_spec_409_prints_gds6_error_and_exits_8(fake):
     fake.on("GET", "/api/milestone-spec/M1",
             (409, {"error": "predecessor scope s-0 is not included"}))
