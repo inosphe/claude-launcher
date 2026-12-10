@@ -1874,7 +1874,12 @@ def request_confirm(board, name: str, head: str = "") -> dict:
     the epic records a ``build_command``, while the engine build at ``head``
     has not passed (:func:`build_line`). The request names the build: passed,
     or ``build not run`` for an epic with no build command. Asked again at
-    a new ``head`` (the newest request is the one the card reads)."""
+    a new ``head`` (the newest request is the one the card reads).
+
+    The request also names the verify items (:func:`play_summary`, a
+    ``- play:`` line after the build line) and the answer carries them as
+    ``play``. Open items are a warning, never a refusal (claunch-hj97k.2,
+    user decision th-636741 [27]); a waived item is not counted."""
     st = state(board, name)
     if st["next"] != "confirm":
         raise MilestoneError(
@@ -1883,7 +1888,9 @@ def request_confirm(board, name: str, head: str = "") -> dict:
             f"(deferred {st['deferred']}, decision {st['decision']}, "
             f"active {st['active']}, blocked {st['blocked']}, ready {st['ready']})")
     head = _full_head(board, name, head)
-    line = f"{CONFIRM_REQUESTED} @ {head}".rstrip(" @") + "\n" + build_line(board, name, head)
+    play = play_summary(board, name)
+    line = (f"{CONFIRM_REQUESTED} @ {head}".rstrip(" @") + "\n"
+            + build_line(board, name, head) + "\n" + play["line"])
     # Once per HEAD: after 「문제 있음」 the follow-up scope moves the
     # integration HEAD, and the card must show the new HEAD's build line
     # (claunch-f92qg). Without a head the request is made once.
@@ -1891,8 +1898,8 @@ def request_confirm(board, name: str, head: str = "") -> dict:
     if not any(t.split("\n", 1)[0] == line.split("\n", 1)[0] for t in asked) \
             and not (asked and not head):
         board.comment(st["check"], line)
-        return {"check": st["check"], "requested": True}
-    return {"check": st["check"], "requested": False}
+        return {"check": st["check"], "requested": True, "play": play}
+    return {"check": st["check"], "requested": False, "play": play}
 
 
 # --------------------------------------------------------------------------- #
@@ -2023,14 +2030,16 @@ def _check_records(texts: List[str]) -> dict:
     """What the check chore's comments say: the request's HEAD and build
     line, the approvals (oldest first), the landings and failures by
     approval id, and the problems reported."""
-    out: dict = {"requested_head": "", "requested_build": "", "approvals": [],
-                 "landed": {}, "failed": {}, "problems": []}
+    out: dict = {"requested_head": "", "requested_build": "", "requested_play": "",
+                 "approvals": [], "landed": {}, "failed": {}, "problems": []}
     for t in texts:
         m = _REQUESTED_LINE.match(t)
         if m or t.startswith(CONFIRM_REQUESTED):
             out["requested_head"] = m.group(1) if m else out["requested_head"]
             b = re.search(r"^- build: (.*)$", t, re.M)
             out["requested_build"] = b.group(1).strip() if b else ""
+            p = re.search(r"^- play: (.*)$", t, re.M)
+            out["requested_play"] = p.group(1).strip() if p else ""
             continue
         m = _APPROVED_LINE.match(t)
         if m:
@@ -2186,6 +2195,12 @@ def check_request(board, name: str, *, read_heads=None, ledger=None) -> Optional
         "build": {"state": "stale" if request_stale else _build_state(build_line_),
                   "line": build_line_},
         "request_stale": request_stale,
+        # The verify items as the request named them, and as they stand now:
+        # a check recorded after the request (same HEAD, so no new request)
+        # shows in ``play_now`` only (claunch-hj97k.2).
+        "requested_play": {"state": _play_state(rec["requested_play"]),
+                           "line": rec["requested_play"]},
+        "play_now": play_summary(board, name),
         "scopes": {"closed": closed, "split": split, "open": open_scopes,
                    "total": len(scopes)},
         "clerk": {"state": ck.get("state"), "error": ck.get("error"),
@@ -3914,6 +3929,70 @@ def build_line(board, name: str, head: str) -> str:
         raise MilestoneError(f"the engine build failed @ {head} ({last}): the play "
                              "check is not requested")
     return f"- build: passed @ {head}"
+
+
+#: How many open items the ``- play:`` line names before ``외 n개``; the
+#: ``play`` object carries them all.
+PLAY_LINE_ITEMS = 3
+PLAY_STATES = ("open", "passed", "not-run")
+
+
+def play_summary(board, name: str) -> dict:
+    """The verify items of milestone ``name`` as the confirm request reads
+    them (claunch-hj97k.2, user decision th-636741 [27]: warn, never refuse).
+    Fixed keys, for a person and for the scheduler alike:
+
+    ``state`` -- ``open`` while any item is open or failed (a waived item is
+    not counted), else ``passed`` when some item passed its play check, else
+    ``not-run`` (no item, or every item waived); ``open`` -- the open count;
+    ``items`` -- every open item (``id``, ``scope``, ``what``, ``method``,
+    ``state``); ``scopes`` -- the scopes of those items, in order; ``heads``
+    -- the integration HEADs the passed items were checked on, in order;
+    ``line`` -- the ``- play:`` line made from the rest (:func:`play_line`)."""
+    items = verify_items(board, name, everything=True)
+    open_ = [i for i in items if i["open"]]
+    heads: List[str] = []
+    for i in items:
+        if i["state"] == "verified" and i["head"] and i["head"] not in heads:
+            heads.append(i["head"])
+    scopes: List[str] = []
+    for i in open_:
+        if i["scope"] not in scopes:
+            scopes.append(i["scope"])
+    out = {"state": "open" if open_ else ("passed" if heads else "not-run"),
+           "open": len(open_),
+           "items": [{"id": i["id"], "scope": i["scope"],
+                      "what": " ".join(str(i["what"]).split()),
+                      "method": i["method"], "state": i["state"]} for i in open_],
+           "scopes": scopes, "heads": heads}
+    out["line"] = play_line(out)
+    return out
+
+
+def play_line(play: dict) -> str:
+    """The ``- play:`` line of the check request, made from a
+    :func:`play_summary` object: ``- play: open <n> (<scopes>) <items>`` --
+    the first :data:`PLAY_LINE_ITEMS` items, then ``외 <k>개`` --,
+    ``- play: passed @ <heads>`` or ``- play: not-run``."""
+    if play["state"] == "open":
+        shown = [f"{i['id']} {i['what']} [{i['method']}]"
+                 + (" (failed)" if i["state"] == "failed" else "")
+                 for i in play["items"][:PLAY_LINE_ITEMS]]
+        rest = len(play["items"]) - len(shown)
+        if rest > 0:
+            shown.append(f"외 {rest}개")
+        return (f"- play: open {play['open']} ({', '.join(play['scopes'])}) "
+                + "; ".join(shown))
+    if play["state"] == "passed":
+        return f"- play: passed @ {', '.join(play['heads'])}"
+    return "- play: not-run"
+
+
+def _play_state(line: str) -> str:
+    """The state word of a recorded ``- play:`` value; ``""`` when the
+    request carries none (one made before claunch-hj97k.2)."""
+    word = str(line or "").split(" ", 1)[0]
+    return word if word in PLAY_STATES else ""
 
 
 def _merged_scopes(board, name: str) -> List[dict]:

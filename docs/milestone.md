@@ -83,7 +83,7 @@ argparse 오류는 2.
 | `adopt <범위> --commits <SHA...> --by <사람>` | 배정 전 커밋 채택의 사용자 승인 기록(6절) |
 | `outside <범위> --paths <파일...> --reason <이유> [--excluded <glob>]` | 허용 파일 밖 수정의 판정과 기록(9절). `recorded` 면 `OUTSIDE ALLOWLIST` 코멘트를 남기고 exit 0, `excluded`·`overlap`·`pending`·`unknown` 이면 아무것도 쓰지 않고 exit 1 |
 | `outside <범위> --check` | design 뒤 반대 방향 확인(9절). 이 범위의 허용 파일이 다른 진행 중 범위의 `OUTSIDE ALLOWLIST` 경로와 겹치면 `overlap`, 설계 전이면 `undesigned`(둘 다 exit 1), 아니면 `clear`(exit 0). 아무것도 쓰지 않는다 |
-| `confirm [--head <sha>]` | 모든 범위가 닫혔을 때만 「한 판 확인」 요청. 요청 코멘트에 `- build:` 줄(통과 또는 build not run). 에픽에 build_command 가 있으면 같은 HEAD 의 빌드가 통과해야 한다 |
+| `confirm [--head <sha>]` | 모든 범위가 닫혔을 때만 「한 판 확인」 요청. 요청 코멘트에 `- build:` 줄(통과 또는 build not run)과 `- play:` 줄(확인 항목, 아래)을 싣는다. 에픽에 build_command 가 있으면 같은 HEAD 의 빌드가 통과해야 한다. 열린 확인 항목은 경고만 하고 요청을 막지 않는다(사용자 결정 th-636741 [27], claunch-hj97k.2) |
 | `worktree --dir <dir>` | 마일스톤 저장소(보드가 있는 workspace 의 저장소)에서 통합 브랜치 워크트리를 만들거나 재사용. 묶음의 `LANDING MODE` 를 처음 한 번 남긴다. 새 통합 브랜치는 그 모드의 기준 master 에서 자른다(pr 이면 fetch 뒤 원격 기준 브랜치) |
 | `planner [--set KEY=VALUE ...] [--by <세션>]` | 에픽의 planner 값을 보인다. `--set` 은 `candidate_test`·`command`·`server`·`base_branch`·`integration_branch`·`landing`·`build_command`·`remote`·`excluded_globs`·`shared_globs` 를 고치고 `PLANNER CHANGED` 코멘트를 남긴다. `landing` 은 `local`·`pr` 만 받는다. `--add excluded_globs|shared_globs=<glob>` 은 목록에 덧붙인다, `--why` 는 근거, `--discretion` 은 스케줄러 재량 표시(`--why` 필요). `--by` 기본값은 `CLAUNCH_SESSION` 이고 비면 거절한다 |
 | `build --worktree <dir>` | 엔진 빌드(8절). 에픽에 build_command 가 없으면 돌지 않는다(not-run). 실패면 exit 1 |
@@ -582,6 +582,18 @@ milestone` 에 승인 동사가 없고, 데몬의 승인 경로는 대시보드 
   계획 저장소에서 40자리로 풀어 요청 줄에 적는다. 이전에 짧은 sha 로 적힌 요청은 지금 통합 HEAD 의
   접두사일 때 같은 HEAD 로 본다. 같은 HEAD 쌍을 다시 승인하면(두 번 누름, 재시도) 기록은 하나다(`again`). 승인자는
   서버가 적는다(`user (dashboard login)`).
+- 확인 요청의 `- play:` 줄(claunch-hj97k.2)은 그 마일스톤의 확인 항목(`verify list --all`)을 요약한다.
+  열린 항목(open·failed, waive 된 항목은 세지 않는다)이 있으면
+  `- play: open <n> (<범위 id, ...>) <항목 id> <무엇> [<방식>]; ...` — 항목은 앞의 3개만 적고 나머지는
+  `외 <k>개` 로 줄인다. failed 항목은 끝에 `(failed)` 가 붙는다. 열린 항목이 없고 통과한 항목이 있으면
+  `- play: passed @ <HEAD, ...>`(항목이 통과한 통합 HEAD 들, `PLAY VERIFIED` 기록의 HEAD), 항목이 없거나
+  전부 waive 됐으면 `- play: not-run` 이다. 줄은 경고이고 요청을 막지 않는다. `confirm --json` 의 `play`
+  객체가 같은 값을 고정 키로 싣는다: `state`(`open`·`passed`·`not-run`), `open`(열린 수), `items`(열린
+  항목 전부: `id`, `scope`, `what`, `method`, `state`), `scopes`, `heads`, `line`.
+- 카드 기록(`milestone check --json` 의 `step`)은 `requested_play`(요청 코멘트에 적힌 값: `state`, `line`)와
+  `play_now`(지금 다시 계산한 `play` 객체)를 함께 싣는다. 요청 뒤 같은 HEAD 에서 항목이 통과하면 새 요청이
+  서지 않으므로(요청은 HEAD 하나에 한 번) 두 값이 다를 수 있다. `- play:` 줄이 없는 옛 요청은
+  `requested_play.state` 가 빈 문자열이다.
 - 병합은 스케줄러의 `land` 가 한다. 승인하면 데몬이 스케줄러 세션에 `[claunch fleet]` 줄을 보내고,
   카드는 CONFIRM LANDED 가 남을 때까지 「승인됨 · 병합 대기」, 그 뒤 「병합됨 <sha>」, 병합이
   거절되면 「LAND FAILED <이유>」를 보인다.
