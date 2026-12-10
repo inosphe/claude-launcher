@@ -104,6 +104,34 @@ const barBoxes = (page) => page.evaluate(() => {
       assert.equal(m.zoom, m.page === "terminal", `${hash}: size knob up=${m.zoom} on page ${m.page}`);
     }
 
+    /* The narrow widths (claunch-flugu, review of s7528-a). The 390px loop
+       above ran ONE viewport, and 390px keeps a 55px title with or without
+       the fix: a mutation that deletes `#m-title { min-width: 5ch }` left
+       every assertion here green. Measured before the fix: the title was
+       0px at 272px and the bar ran 155px past the column. The floor this
+       holds is the issue's own completion evidence -- the title keeps more
+       than nothing, and the bar does not overflow, at 272, 320 and 390. */
+    for (const width of [272, 320, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      await page.evaluate(() => { location.hash = "#/s/s101"; });
+      await page.waitForTimeout(400);
+      const m = await page.evaluate(() => {
+        const bar = document.getElementById("mobile-top");
+        return {
+          title: document.getElementById("m-title").getBoundingClientRect().width,
+          barScroll: bar.scrollWidth, barClient: bar.clientWidth,
+          dot: document.getElementById("m-dot").getBoundingClientRect().width > 0,
+        };
+      });
+      assert.ok(m.title >= 40,
+        `${width}px: the title is squeezed to ${m.title}px -- the narrow-width ` +
+        "yield rules (#m-title min-width: 5ch, the @container phonebar steps) are what keep it. " +
+        "Measured without them: 17px at 272px, 0px at 240px");
+      assert.ok(m.barScroll <= m.barClient,
+        `${width}px: the bar overflows (${m.barScroll} > ${m.barClient})`);
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
+
     /* The notice bell is not a destructive control (claunch-flugu): the bar's
        `m-act` colour is kill's red, and the bell wore it until the markup
        stopped saying `m-act`. Held here in a real render, because the rule
