@@ -77,6 +77,7 @@ argparse 오류는 2.
 | `integrate <범위> --worktree <dir> --worker-sha <sha> [--worker-ref <브랜치> [--remote <r>]] --base-sha <sha> [--partial] [--unverified <확인 못 한 것>] [--verify <항목> ...] [--limit N]` | 병합 후보 시험과 병합(3절). 시험 명령은 에픽의 planner `candidate_test`(있으면 우선), 없으면 후보의 `.claunch/pool.yaml` `test` 에서 읽는다. `--partial` 은 기능 미완, `--unverified` 는 검증 환경 제한(9절), `--verify` 는 실행 확인 항목(13절). `--worker-ref` 면 그 브랜치를 fetch 해 끝이 `--worker-sha`(전체 SHA)와 같을 때만 진행한다(10절) |
 | `publish --workdir <dir> --branch <브랜치> [--sha <sha>] [--remote <r>] [--integration]` | 커밋 하나를 원격 브랜치에 올리고 `git ls-remote` 로 확인한다(10절). master·`main`·base_branch 는 거절, 통합 브랜치는 `--integration` 일 때만(fast-forward) |
 | `verify list\|record\|waive` | 병합된 범위의 확인 항목(13절). `record --result failed` 는 후속 직접 범위를 만들고 한도에 들지 않는 `play` 실패를 남긴다. `waive` 는 사람의 것이고 permissions 표가 에이전트를 거절하면 exit 9 |
+| `verify target\|checkout\|run\|judge\|next` | verifier 와 스케줄러가 쓰는 실행 확인 단계(13절 「verifier」). `judge` 는 결과 JSON 을 열린 항목과 정확 일치로 판정하고 `--record` 면 기록한다. `next` 는 스케줄러의 갈래(confirm·dispatch·ask) |
 | `fail <범위> --kind worker\|candidate\|unreachable --detail ...` / `fail <범위> --retract --why <근거> [--by <누구>]` | 실패 하나 기록, 한도면 미룸. `--retract` 는 잘못 센 실패 한 건 철회(3절 5b) |
 | `decision <범위> --url <주소> [--reason ...]` / `--clear` | 결정 대기 표시와 해제. 해제가 라벨을 바꾸면 데몬을 거쳐 스케줄러를 깨운다(깨운 세션이 없으면 `warning:` 한 줄) |
 | `hold <범위> --reason <묻는 것>` / `--release [--reason <답 요지>]` | 사용자 질문 동안의 보류와 해제(6절). 해제가 라벨을 바꾸면 데몬을 거쳐 스케줄러를 깨운다(스케줄러 자신이 부르면 건너뛴다, 깨운 세션이 없으면 `warning:` 한 줄) |
@@ -989,7 +990,8 @@ Fleet 범위 행도 그것을 세지 않는다.
 
 엔진 빌드가 통과한 통합 HEAD 에서 실제로 실행해 확인할 것을 범위마다 기록한다. 항목은 병합 때
 `integrate --verify` 로 `MILESTONE MERGED` 코멘트에 쓰이고, `verify list|record|waive` 가 읽고 닫는다.
-「한 판 확인」 게이트(claunch-hj97k.2)와 확인 워크플로(claunch-hj97k.3)는 이 절의 범위에 들지 않는다.
+「한 판 확인」 게이트(claunch-hj97k.2)는 이 절의 범위에 들지 않는다. 항목을 실제로 돌려 기록하는
+verifier(claunch-hj97k.3)는 이 절 끝의 「verifier」다.
 
 | 항목 | 규칙 |
 |---|---|
@@ -997,9 +999,64 @@ Fleet 범위 행도 그것을 세지 않는다.
 | 기록 | `MILESTONE MERGED` 코멘트 끝에 항목마다 `- verify: <확인할 것> :: <방식>` 줄 하나. integrate 의 결과(`--json`)에 `verify` 목록이 실린다 |
 | 기존 `--unverified` | `- unverified:` 문장(여러 줄 포함) 하나를 `visual` 항목 하나로 읽는다. 항목이 생기기 전에 쓰인 코멘트도 같다 |
 | 항목 id | `<범위 id>:<병합 SHA 앞 7자리>:v<n>`. `n` 은 그 `MILESTONE MERGED` 코멘트 안의 순번이다(`unverified` 와 `verify` 줄을 쓰인 순서대로 센다). 같은 범위에 `MILESTONE MERGED` 가 하나 더 쓰여도 병합 SHA 가 달라 기존 id 는 바뀌지 않는다 |
-| 상태 | `PLAY WAIVED` 가 있으면 `waived`. 없으면 `PLAY VERIFIED`·`PLAY FAILED` 가운데 마지막 기록이 `verified` 또는 `failed` 를 정한다. 기록이 없으면 `open`. 열린 항목은 `open` 과 `failed` 다 — 실패한 항목은 이후의 통과나 면제가 기록될 때까지 후속 범위 id 를 달고 남는다 |
+| 상태 | `PLAY WAIVED` 가 있으면 `waived`. 없으면 `PLAY VERIFIED`·`PLAY FAILED` 가운데 마지막 기록이 `verified` 또는 `failed` 를 정한다. 기록이 없으면 `open`. 열린 항목은 `open` 과 `failed` 다 — 실패한 항목은 이후의 통과나 면제가 기록될 때까지 후속 범위 id 를 달고 남는다. `failures` 는 그 항목의 `PLAY FAILED` 기록이 나타내는 수정 시도 수다(스케줄러의 `play_fail_limit`): 기록이 가리키는 서로 다른 후속 범위마다 1이다. 같은 후속 범위가 열린 동안 HEAD 만 바뀌어 다시 실패한 기록은 같은 시도이므로 더하지 않는다. 후속 범위를 싣지 않은 기록은 HEAD 마다 1이다 |
 | `verify list [--all]` | 닫힌 범위들의 항목과 상태. 기본은 열린 항목만, `--all` 이면 전부. 읽기만 한다 |
 | `verify record <항목> --result passed\|failed --head <sha> --evidence <텍스트\|파일> [--paths ...] [--by ...]` | 실행 확인 한 번의 결과. 에이전트(확인 세션)가 부를 수 있다. 결과는 `passed`·`failed` 만 받는다 — 시험을 찾지 못한 확인은 기록하지 않고 항목이 열린 채 남는다. `--evidence` 가 파일이면 끝 40줄과 경로를 싣는다 |
 | passed | 항목의 범위에 `PLAY VERIFIED @ <head>: <항목>` 과 증거. 같은 HEAD(앞 12자리 비교)로 이미 통과했으면 쓰지 않는다 |
 | failed | 에픽 아래 후속 직접 범위(`scope:direct`, `play-of:<항목>` 라벨)를 만든다. 본문에 실패 항목·방식·증거·원 범위와 병합 SHA 를 싣고, 허용 파일은 원 범위의 허용 파일(`allowlist_of`)이며 그것이 비면 `--paths` 가 필요하다(없으면 아무것도 쓰지 않고 거절). `DESIGN direct` 코멘트와 확인 chore 의 의존을 더한 뒤 원 범위에 `PLAY FAILED: @ <head> <항목>`(`- followup: <후속 범위>`)을 기록한다. 이 실패는 `fail` 의 한도에 들지 않고 범위를 미루지 않는다(`failures` 의 `play` 수). 같은 항목이 같은 HEAD 에서 다시 실패하면 아무것도 쓰지 않는다(`repeat`). 다른 HEAD 에서 다시 실패했는데 그 항목이 만든 후속 범위 가운데 닫히지 않은 것이 있으면 새 범위를 만들지 않는다: 그 후속 범위에 새 HEAD 와 증거를 코멘트(`PLAY FAILED again @ <head>: <항목>`)로 덧붙이고, 원 범위에는 `PLAY FAILED` 기록만 남긴다(`reused: true`). 후속 범위가 닫힌 뒤 다시 실패하면 새로 만든다. 후속 범위는 `PLAY FAILED` 기록의 `- followup:` 줄과 `play-of:<항목>` 라벨로 찾는다(앞선 호출이 범위만 만들고 실패했어도 재호출이 그 범위를 다시 쓴다). 마일스톤이 이미 master 에 착지했으면(`MILESTONE ON MASTER`) failed 는 아무것도 쓰지 않고 거절한다: 확인 항목은 confirm 전에 닫히는 것이고, 착지 뒤의 실패는 새 이슈다 |
 | `verify waive <항목> --why <근거> --by <사람>` | 사람이 항목을 실행 확인 없이 닫는다(`PLAY WAIVED: <항목> (by <사람>): <근거>`). permissions 표의 `milestone.verify.waive`(기본 `agent: deny`, work-spec 의 permissions 절)가 에이전트를 거절하고, 그때 아무것도 쓰지 않고 exit 9 로 끝난다. `--by` 는 기록에 남는 이름이다. 면제된 항목에는 `record` 를 거절한다 |
+
+### verifier (`milestone-verify-v2`, claunch-hj97k.3)
+
+열린 항목을 실제로 돌리는 것은 스케줄러의 자식 세션 verifier 다. 스케줄러 런의 side 런이 아니다
+(`docs/cflow-v2.md` 2.9): play-check 는 에디터를 띄워 오래 돌고(실측 669 s) 자기 체크아웃을 쥐므로
+통합 디렉터리와 스케줄러의 턴에서 떨어져 있어야 한다. 결과 JSON 계약은 ue-setup play-check
+schema 1(unreal-setup-dtk, th-636741 CONTRACT FINAL·정정·NOTE 두 건)이다.
+
+| 단계 | 규칙 |
+|---|---|
+| `verify target` | 대상은 planner 저장소의 통합 브랜치 HEAD 다. 에픽에 `build_command` 가 있으면 그 HEAD 에 `ENGINE BUILD passed @ <head>` 가 있을 때만 `ready` 다. 에픽 planner 의 `play_check_command`(2절 `planner --set` 으로 고친다)가 없으면 `not-run` 이고 항목은 열린 채 confirm 요청에 실린다 |
+| `verify start --head <sha>` | verifier 가 요청을 받을 때 에픽에 `PLAY CHECK STARTED @ <head>` 를 남긴다. 그 HEAD 에 STARTED 나 `PLAY CHECK RUN` 줄이 이미 있으면 쓰지 않는다. 출력의 `checked` 가 `run` 이면 그 HEAD 의 결과가 이미 보드에 있으므로 verifier 는 다시 돌지 않고 그 줄의 counts 로 보고한다(`reused`). `verify target` 도 같은 `checked`·`run`·`counts` 를 싣는다 |
+| `verify checkout --head <전체 SHA> [--path]` | verifier 의 체크아웃. 브랜치 `milestone/<명세>-verify`, 기본 경로는 저장소 claunch worktree 디렉터리의 `milestone-<명세>-verify`(생성 훅의 블록 클론이 같은 볼륨에서만 되므로). 있으면 `reset --hard` 로 옮기고, 추적 파일이 고쳐져 있으면 거절한다. push 하지 않는다 |
+| `verify run --worktree <dir> --out <파일>` | `play_check_command` 를 그 체크아웃에서 돌리고 출력의 결과 JSON 을 파일에 쓴다. 명령의 `{exec}` 자리는 열린 dump 항목마다 ` --exec "<명령>"` 로 바뀐다(없으면 그대로 돈다). 출력에 결과 JSON 이 없으면 `status: error` 결과를 쓴다 |
+| play-check 한 번의 시간 | 실측 shelter-zero-2 `milestone/sz-m1` @ c8427c9: 빌드 포함 206.5 s(에디터 빌드 118.2 s, 시험 2건). 에디터 빌드를 건너뛰는 `--skip-build` 는 `ENGINE BUILD passed` 를 근거로 쓰지 않는다: 엔진 빌드는 원격 빌드라 verifier 체크아웃의 로컬 에디터 바이너리가 그 HEAD 로 만들어졌다는 보장이 없다. 건너뛸 수 있는 경우는 verifier 가 자기 체크아웃에서 같은 HEAD 로 play-check 빌드를 이미 통과했을 때(직전 결과 JSON 의 `head` 일치와 `build.ok`)뿐이고, 같은 HEAD 는 다시 돌지 않으므로(`verify start`) 실제로는 대부분 빌드를 포함한다. `verify run` 은 이 플래그를 붙이지 않는다 |
+| `verify judge --result <파일> --head <sha> [--post] [--record]` | automation 항목은 `tests[].name` 이 항목의 시험 이름과 정확히 같은 행만 판정한다 — passed/failed. 행이 없거나 skipped 이거나 같은 이름의 행끼리 결과가 다르면 `missing`(미확인, 다음 확인에서 다시 본다). dump 항목은 같은 `command` 의 `dumps[]` 행이 있으면 `judge`(verifier 가 출력 파일을 읽어 기록), 없으면 `missing`. visual 은 `visual` |
+| 결과 전체를 미확인으로 두는 경우 | 결과의 `head` 가 대상 HEAD 가 아니거나 `status` 가 `timeout`·`no_tests`·`error`·`build_failed`(또는 모르는 값)면 automation·dump 항목은 모두 `missing` 이고 `unconfirmed` 에 사유가 실린다. timeout 결과의 끝난 `tests[]` 는 `partial` 근거로만 남고 passed 로 기록되지 않는다 |
+| `build_failed` | 위처럼 미확인이고, 더해서 `build_mismatch` 가 선다: ENGINE BUILD passed 인 HEAD 에서 play-check 의 에디터 빌드가 실패했다는 것은 두 빌드의 대상이 다르다는 신호다. verifier 가 스케줄러에 `BUILD MISMATCH` 줄로, 스케줄러가 사용자 thread 에 따로 올린다 |
+| 기록 | `--record` 는 passed/failed automation 항목마다 `verify record` 를 부르고(실패는 play-of 후속 범위), 에픽에 `PLAY CHECK RUN @ <head>: <status> -- passed n, failed n, missing n, judge n, visual n` 과 미확인·빌드 불일치·실패 항목 줄을 남긴다. `--post` 는 기록 없이 이 코멘트만 쓴다 |
+| dump 판정 | `--exec` 는 테스트 뒤 에디터를 한 번 더 띄워 얻은 출력이라 테스트 시점의 런타임 상태가 없다. 설정값·CVar 같은 정적 값만 dump 로 판정하고, 런타임 수치는 automation 시험 안에서 잰다 |
+| visual | verifier 가 `human_steps` 스크린샷 카드로 사람에게 넘기고, 답(스크린샷 경로)을 근거로 기록한다 |
+
+스케줄러(`milestone-scheduler-v2`)는 모든 범위가 닫히면 build → verify → confirm 순서로 간다. verify
+작업이 verifier 를 확인하고(없으면 `spawn` 에 `workflow`·`cflow_inputs`·`issue_pending` 만 주어 Fleet
+위임으로 만든다), `VERIFY <명세> @ <head>` 를 보내고 `VERIFIED` 줄을 기다린 뒤 `verify next
+--fail-limit <play_fail_limit> --head <줄의 HEAD> --sent <보낸 head>` 의 갈래를 따른다. 줄의 HEAD 가
+보낸 head 와 다르면(중간 확인 등 다른 요청의 결과) next 는 `wait`(`stale: true`)이고, 스케줄러는 그
+줄을 summary 에 옮긴 뒤 자기 head 의 줄을 계속 기다린다.
+
+| next | 조건 | 스케줄러 |
+|---|---|---|
+| `dispatch` | 실패한 항목의 play-of 후속 범위가 열려 있다 | confirm 으로 가지 않고 배정으로 돌아간다. 후속 범위가 닫히면 다시 build → verify |
+| `ask` | 열린 항목 하나의 `failures`(수정 시도 수)가 `play_fail_limit`(기본 3) 이상 | 사람이 고른다(`verify-ask`: 고친 뒤 다시 돌기·그대로 confirm·정지). `PLAY FAILED` 는 범위 실패 한도에 들지 않으므로 이 상한이 없으면 같은 실패가 되풀이된다 |
+| `confirm` | 남은 것이 missing·dump·visual(또는 후속 범위가 닫힌 실패)뿐 | confirm 요청. 남은 항목은 확인 요청의 경고에 실린다 |
+
+confirm 요청 뒤와 스케줄러가 멈출 때(배정 대기·반영 대기·`verify-ask` 의 정지) `verifier-end` 가
+verifier 에게 `VERIFY END` 를 보내고 `kill` 로 끝낸다 — 에디터나 체크아웃을 쥔 채 남지 않는다.
+verifier 가 확인 중이면(보낸 VERIFY 의 VERIFIED 줄이 아직 오지 않았다) 그 줄을 받은 뒤에 보낸다.
+
+중간 확인: `verify target` 이 ready 이고 열린 항목이 `verify_min`(기본 5) 이상이며 그 HEAD 의 `checked`
+가 비어 있으면 dispatch 가 confirm 전에도 verifier 에게 확인을 보낸다(결과를 기다리지 않는다). 그
+HEAD 에 STARTED 나 RUN 줄이 있으면 다시 보내지 않는다. 조건은 두 가지다.
+
+- `build_command` 가 있는 에픽은 `ENGINE BUILD passed @ <head>` 가 있어야 ready 인데, 그 기록은 모든
+  범위가 닫힌 뒤의 build 단계에서만 생긴다. 그래서 그런 에픽에서는 중간 확인이 사실상 돌지 않고, 확인은
+  confirm 직전의 verify 에서 한 번 돈다. 범위 일부가 닫힌 시점의 중간 엔진 빌드는 claunch-hj97k.5 가
+  다룬다. `build_command` 가 없는 에픽은 통합 HEAD 가 있으면 ready 다.
+- verifier 가 확인 도중 끝나면 그 HEAD 에 STARTED 만 남아 중간 확인이 그 HEAD 로 다시 보내지 않는다.
+  confirm 직전의 verify 는 `checked` 와 관계없이 보내고, verifier 는 STARTED 만 있는 HEAD 를 처음부터
+  다시 돈다.
+
+Fleet 프리셋 `milestone` 은 verifier 를 lazy 그룹 `v`(`max: 1`, `handle: verify`, workflow
+`milestone-verify-v2`)로 위임한다. 이 그룹이 생기기 전에 시작된 launch 의 위임 행에는 `v` 가 없으므로,
+그 스케줄러의 verifier spawn 은 위임 밖이 되어 사람의 승인 카드로 간다(새로 시작한 launch 부터
+카드 없이 만든다).

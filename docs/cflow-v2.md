@@ -1343,7 +1343,8 @@ gds-job-v2의 give-up). 선택 하나에 구조화된 사유를 싣는다.
 재기동 때 idle 세션의 resume 예외(`resume.gate(require_run=True)`), 세션 reminder
 (`cflow_clock._waits_on_driver`, claunch-trh9f.5.1). 표시된 작업은 coordinate와
 milestone-host-v2 `woke`, milestone-scheduler-v2 `woke`·`land-woke`,
-milestone-request-v2 `answered`다 — 뒤의 넷은 대기를 타이머가 끝내고 다시 돈다.
+milestone-request-v2 `answered`, milestone-verify-v2 `await-check`다 — host·scheduler·request의
+넷은 대기를 타이머가 끝내고 다시 돌고, `await-check`는 스케줄러의 메시만 끝낸다.
 choose에는 이 키가 없다: 드라이버에게 아무것도 치지 않는 choose는 `quiet`다. 런이 실제로 움직인
 알림(tick, 위임 종료)과 재기동 직전 바쁘던 세션의 resume은 그대로 간다. 값은 true/false
 이고 그 밖은 컴파일 오류다. `flow_status`의 작업 행에 `standby: true`가 실린다.
@@ -1864,8 +1865,12 @@ sync_project_layer.py`가 쓰는 방식과 같다). 생성기는 이 표 블록�
 | milestone-scheduler-v2 | spec | string | true | - | - |
 | milestone-scheduler-v2 | concurrency | int |  | 1 | user |
 | milestone-scheduler-v2 | fail_limit | int |  | 3 | user |
+| milestone-scheduler-v2 | play_fail_limit | int |  | 3 | user |
+| milestone-scheduler-v2 | verify_min | int |  | 5 | user |
 | milestone-scheduler-v2 | hosts | string |  | "" | - |
 | milestone-scheduler-v2 | worktree | string |  | "" | - |
+| milestone-verify-v2 | spec | string |  | "" | agent |
+| milestone-verify-v2 | scheduler | string |  | "" | agent |
 | milestone-worker-v2 | issue | string |  | "" | agent |
 | milestone-worker-v2 | spec | string |  | "" | agent |
 | oneshot-job-v2 | delegation | string |  | "" | - |

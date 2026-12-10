@@ -636,6 +636,54 @@ def _cmd_verify(args) -> int:
               + (" (repeat, nothing written)" if out.get("repeat") else "")
               + (f" -> followup {out['followup']}" if out.get("followup") else ""))
         return 0
+    if args.verify_cmd == "target":
+        out = milestone.play_check_target(board, args.spec)
+        _emit(args, {"ok": True, **out},
+              f"head {out['head'] or '(none)'} build {out['build'] or '-'} "
+              f"open {out['open']} command {out['command'] or '(none: not-run)'}"
+              + ("" if out["ready"] and not out["why"] else f" -- {out['why']}"))
+        return 0
+    if args.verify_cmd == "start":
+        out = milestone.verify_start(board, args.spec, head=args.head)
+        _emit(args, {"ok": True, **out},
+              f"{out['head'][:12]}: " + ("started" if out["started"]
+                                         else f"{out['checked']} already ({out['run'] or 'no run line'})"))
+        return 0
+    if args.verify_cmd == "checkout":
+        out = milestone.verify_checkout(board, args.spec, head=args.head, path=args.path)
+        _emit(args, {"ok": True, **out},
+              f"{out['worktree']} {out['branch']} @ {out['head'][:12]}"
+              + (" (created)" if out["created"] else " (moved)" if out["moved"] else ""))
+        return 0
+    if args.verify_cmd == "run":
+        out = milestone.run_play_check(board, args.spec, worktree=args.worktree,
+                                       out=args.out, timeout=args.timeout)
+        _emit(args, {"ok": True, **out},
+              f"{out['result']}" + (f": status {out['status']} exit {out['exit']} -> "
+                                    f"{out['out']}" if out["result"] == "ran"
+                                    else f" -- {out['why']}"))
+        return 0
+    if args.verify_cmd == "judge":
+        with open(args.result, encoding="utf-8") as fh:
+            result = milestone.read_play_check(fh.read())
+        out = milestone.judge_and_record(board, args.spec, result, head=args.head,
+                                         post=args.post, record=args.record, by=args.by)
+        _emit(args, {"ok": not out["errors"], **out},
+              milestone.play_check_line(out)
+              + "".join(f"\nerror: {e['item']}: {e['error']}" for e in out["errors"]))
+        return 1 if out["errors"] else 0
+    if args.verify_cmd == "next":
+        out = milestone.verify_next(board, args.spec, fail_limit=args.fail_limit,
+                                    head=args.head, sent=args.sent)
+        if out["stale"]:
+            _emit(args, {"ok": True, **out},
+                  f"wait: stale reply @ {out['head']} (sent @ {out['sent']})")
+            return 0
+        _emit(args, {"ok": True, **out},
+              f"{out['next']}: open {out['open']}, failed {len(out['failed'])}, "
+              f"over limit {len(out['over_limit'])}, follow-up open "
+              f"{len(out['followup_open'])}")
+        return 0
     from . import permissions
     from .cli_spec import _actor
     allowed, why = permissions.allows("milestone.verify.waive", _actor())
@@ -671,7 +719,8 @@ def register(sub) -> None:
     verb("epic", _cmd_epic, "the milestone epic and its recorded planner block")
     vp = msub.add_parser(
         "verify", help="the verify items of merged scopes: list, record a play check's "
-                       "result, or waive one (a person's; exit 9 when the permissions "
+                       "result, the verifier's target/checkout/run/judge, the "
+                       "scheduler's next, or waive one (a person's; exit 9 when the permissions "
                        "table refuses it)")
     vsub = vp.add_subparsers(dest="verify_cmd", required=True)
 
@@ -707,6 +756,43 @@ def register(sub) -> None:
     s.add_argument("item", help="<scope>:<merge sha, 7>:v<n>")
     s.add_argument("--why", required=True)
     s.add_argument("--by", required=True, help="the person who waives it (recorded)")
+    vverb("target", "the verifier's target: the integration HEAD (ready only with "
+                    "ENGINE BUILD passed there when the epic has a build_command), the "
+                    "epic's play_check_command (none: not-run) and the open items")
+    s = vverb("start", "the verifier takes a request: PLAY CHECK STARTED @ <head> on the "
+                       "epic unless that HEAD has a STARTED or RUN line (checked: run means "
+                       "the result is on the board; do not run again)")
+    s.add_argument("--head", required=True, help="the requested integration HEAD")
+    s = vverb("checkout", "the verifier's own checkout (branch milestone/<spec>-verify) "
+                          "moved to the target HEAD")
+    s.add_argument("--head", required=True, help="the full SHA (verify target)")
+    s.add_argument("--path", default="",
+                   help="default: <repo worktrees dir>/milestone-<spec>-verify")
+    s = vverb("run", "run the epic's play_check_command in the verify checkout and "
+                     "write its result JSON ({exec} becomes --exec per open dump item)")
+    s.add_argument("--worktree", required=True, help="the verify checkout")
+    s.add_argument("--out", required=True, help="where the result JSON goes")
+    s.add_argument("--timeout", type=int, default=4 * 3600)
+    s = vverb("judge", "read a play-check result JSON against the open items: exact "
+                       "tests[].name match; timeout/no_tests/error/build_failed and a "
+                       "result of another HEAD confirm nothing (exit 1: a record refused)")
+    s.add_argument("--result", required=True, help="the result JSON file")
+    s.add_argument("--head", required=True, help="the target HEAD")
+    s.add_argument("--post", action="store_true",
+                   help="leave PLAY CHECK RUN @ <head> on the epic")
+    s.add_argument("--record", action="store_true",
+                   help="record each passed/failed automation item (verify record); "
+                        "implies --post")
+    s.add_argument("--by", default=os.environ.get("CLAUNCH_SESSION", ""))
+    s = vverb("next", "where the scheduler goes after the check: ask (an item failed "
+                      "--fail-limit times), dispatch (a play-of follow-up is open) or "
+                      "confirm")
+    s.add_argument("--fail-limit", type=int, default=3)
+    s.add_argument("--head", default="",
+                   help="the HEAD of the VERIFIED line that came back (with --sent)")
+    s.add_argument("--sent", default="",
+                   help="the HEAD the scheduler asked for: a reply about another HEAD is "
+                        "stale (next: wait)")
     s = verb("state", _cmd_state, "what the scheduler does next: assign, wait, "
                                   "confirm or done")
     s.add_argument("--concurrency", type=int, default=milestone.DEFAULT_CONCURRENCY)

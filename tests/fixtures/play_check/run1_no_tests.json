@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "ok": false,
+  "status": "no_tests",
+  "head": "35e024796bfdc9a70841decb919fd56f56969ebe",
+  "project": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348",
+  "started_at": "2026-12-10T06:09:03+00:00",
+  "seconds": 669.839,
+  "build": {
+    "ok": true,
+    "status": "passed",
+    "seconds": 25.713,
+    "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run1/build.log"
+  },
+  "tests": [],
+  "summary": {
+    "passed": 0,
+    "failed": 0,
+    "skipped": 0
+  },
+  "filter": [
+    "EcsSample.Play."
+  ],
+  "report_dir": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run1/report",
+  "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run1/editor.log",
+  "source": "log",
+  "dumps": [
+    {
+      "command": "stat unit",
+      "output": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run1/report/dump-1.txt"
+    }
+  ],
+  "screenshots": [],
+  "error": null
+}

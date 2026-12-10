@@ -40,6 +40,7 @@ def test_reminder_still_counts_an_agent_choice():
     ("milestone-scheduler-v2", "woke"),
     ("milestone-scheduler-v2", "land-woke"),
     ("milestone-request-v2", "answered"),
+    ("milestone-verify-v2", "await-check"),
     ("improv-coordinator-v2", "coordinate"),
 ])
 def test_standing_event_waits_are_standby(workflow, task):

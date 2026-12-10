@@ -1,0 +1,320 @@
+{
+  "schema": 1,
+  "ok": true,
+  "status": "passed",
+  "head": "35e024796bfdc9a70841decb919fd56f56969ebe",
+  "project": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348",
+  "started_at": "2026-12-10T06:23:46+00:00",
+  "seconds": 109.009,
+  "build": {
+    "ok": true,
+    "status": "passed",
+    "seconds": 15.101,
+    "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/build.log"
+  },
+  "tests": [
+    {
+      "name": "System.Core.Math.Evaluate.Invalid Expressions",
+      "result": "passed",
+      "seconds": 0.014,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.Evaluate.Valid Expressions",
+      "result": "passed",
+      "seconds": 0.016,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.Evaluate.Valid Expressions With Whitespaces",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.Evaluate.Valid Grouped Expressions",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.FColor.Smoke Test",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.FLinearColor.Smoke Test",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.GenericOctree.ApplyOffset",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.Bitcast",
+      "result": "passed",
+      "seconds": 0.016,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.Box Test",
+      "result": "passed",
+      "seconds": 0.016,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.ColorConversion",
+      "result": "passed",
+      "seconds": 0.013,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.ColorConversionHeavy",
+      "result": "passed",
+      "seconds": 8.075,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.FInt32Vector2",
+      "result": "passed",
+      "seconds": 0.008,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.FInt32Vector3",
+      "result": "passed",
+      "seconds": 0.016,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.FInt32Vector4",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.FInt64Vector2",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.FInt64Vector3",
+      "result": "passed",
+      "seconds": 0.014,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.FInt64Vector4",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.FUint32Vector2",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.FUint32Vector3",
+      "result": "passed",
+      "seconds": 0.016,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.FUint32Vector4",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.FUint64Vector2",
+      "result": "passed",
+      "seconds": 0.016,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.FUint64Vector3",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.FUint64Vector4",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.InitVector",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.IntegerFunctions",
+      "result": "passed",
+      "seconds": 0.014,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.Interpolation Function Test",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.IsNearlyEqualByULP",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.NaNandInfTest",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.Range",
+      "result": "passed",
+      "seconds": 0.014,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.RangeBound",
+      "result": "passed",
+      "seconds": 0.016,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.RangeSet",
+      "result": "passed",
+      "seconds": 0.014,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.Round HalfFromZero",
+      "result": "passed",
+      "seconds": 0.016,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.Round HalfToZero",
+      "result": "passed",
+      "seconds": 0.016,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.RoundToIntHalfToEven Vector",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.TruncationFunctions",
+      "result": "passed",
+      "seconds": 0.688,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.Unit Conversion",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.Unit Parsing",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.Vector Register Abstraction Test",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.Wrap",
+      "result": "passed",
+      "seconds": 0.016,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "System.Core.Math.WrapExclusive",
+      "result": "passed",
+      "seconds": 0.015,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+      "detail": ""
+    }
+  ],
+  "summary": {
+    "passed": 40,
+    "failed": 0,
+    "skipped": 0
+  },
+  "filter": [
+    "System.Core.Math"
+  ],
+  "report_dir": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/report",
+  "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/editor.log",
+  "source": "report",
+  "dumps": [
+    {
+      "command": "stat unit",
+      "output": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/report/dump-1.txt"
+    },
+    {
+      "command": "obj list class=World",
+      "output": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/dtk-run2/report/dump-2.txt"
+    }
+  ],
+  "screenshots": [],
+  "error": null
+}
