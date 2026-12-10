@@ -816,11 +816,12 @@ def test_decision_answer_sends_ordinal_revision_request_id_and_source(fake):
 def test_decision_answer_409_exits_10_once_and_sends_nothing_more(fake):
     fake.on("POST", ANSWER, (409, {"ok": False, "error": "선택 상태가 변경되었습니다.",
                                    "revision": 6, "chosen": 1}))
-    code, out, _ = _go("decision", _planner(fake.url), sub="answer", decision="d-1",
-                       chosen=2, revision=5, ref="thr-1", session="s6451-hx")
+    code, out, err = _go("decision", _planner(fake.url), sub="answer", decision="d-1",
+                         chosen=2, revision=5, ref="thr-1", session="s6451-hx")
     assert code == milestone_gds6.EXIT_DECISION_CONFLICT == 10
     assert len(_posts(fake, ANSWER)) == 1, "a 409 is not retried"
-    assert "current:" in out[1] and '"revision": 6' in out[1]
+    assert out == [], "a 409 prints to stderr only, as export's 409 does"
+    assert "current:" in err[1] and '"revision": 6' in err[1]
 
 
 def test_decision_answer_same_inputs_give_the_same_request_id(fake):
@@ -864,11 +865,90 @@ def test_decision_new_replay_is_200_and_keeps_the_same_request_id(fake):
 
 def test_decision_new_409_exits_10(fake):
     fake.on("POST", NEW, (409, {"ok": False, "error": "같은 질문이 열려 있습니다."}))
-    code, out, _ = _go("decision", _planner(fake.url), sub="new", question="q?",
-                       options=[("A", "a"), ("B", "b")], rules=["L-1"],
-                       ref="msg-7", session="s6451-hx")
+    code, out, err = _go("decision", _planner(fake.url), sub="new", question="q?",
+                         options=[("A", "a"), ("B", "b")], rules=["L-1"],
+                         ref="msg-7", session="s6451-hx")
     assert code == milestone_gds6.EXIT_DECISION_CONFLICT
-    assert "같은 질문이 열려 있습니다." in out[0]
+    assert out == [] and "같은 질문이 열려 있습니다." in err[0]
+
+
+def _person_cli(argv, monkeypatch):
+    """Runs the real ``claunch milestone gds6`` parser and handler with the
+    permission gate live and no ``CLAUNCH_SESSION`` -- a person's shell. Only the
+    board lookups are stubbed; the gds6 request goes to the fake server."""
+    import argparse
+    from claude_launcher import cli_milestone, milestone
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    monkeypatch.setattr(milestone, "CliBoard", lambda root: object())
+    monkeypatch.setattr(milestone, "find_epic", lambda board, spec: {"id": "e1"})
+    p = argparse.ArgumentParser()
+    cli_milestone.register(p.add_subparsers(dest="cmd"))
+    args = p.parse_args(["milestone", "gds6", "--spec", "sz"] + argv)
+    return args
+
+
+def test_a_person_answer_without_a_session_sends_the_named_scheduler_session(fake, monkeypatch):
+    """A person runs the printed command from a shell with no CLAUNCH_SESSION.
+    ``--session`` names the scheduler; the gate passes for a person and the
+    request reaches gds6 with that name in ``source.session`` (review th-b0bd38)."""
+    from claude_launcher import milestone
+    monkeypatch.setattr(milestone, "planner_of", lambda board, epic: _planner(fake.url))
+    fake.on("POST", ANSWER, (200, DEC_OK))
+    args = _person_cli(["decision", "answer", "--decision", "d-1", "--option", "1",
+                        "--revision", "5", "--ref", "th-b0bd38",
+                        "--session", "s6451-hx"], monkeypatch)
+    assert args.func(args) == 0
+    ((_, body),) = _posts(fake, ANSWER)
+    assert body["source"] == {"session": "s6451-hx", "ref": "th-b0bd38"}
+    assert body["chosen"] == 0, "--option 1 is the card's first option, ordinal 0"
+
+
+@pytest.mark.parametrize("number,ordinal", [("1", 0), ("2", 1), ("4", 3)])
+def test_option_number_is_sent_as_the_ordinal_gds6_counts(fake, monkeypatch, number, ordinal):
+    """The card shows options from 1; gds6 stores ordinals from 0 (gds6
+    decisions.ts forEach((o, i) => insOpt.run(id, i, ...)). The CLI converts."""
+    from claude_launcher import milestone
+    monkeypatch.setattr(milestone, "planner_of", lambda board, epic: _planner(fake.url))
+    fake.on("POST", ANSWER, (200, DEC_OK))
+    args = _person_cli(["decision", "answer", "--decision", "d-1", "--option", number,
+                        "--revision", "5", "--ref", "th-b0bd38",
+                        "--session", "s6451-hx"], monkeypatch)
+    assert args.func(args) == 0
+    ((_, body),) = _posts(fake, ANSWER)
+    assert body["chosen"] == ordinal
+
+
+@pytest.mark.parametrize("number", ["0", "x"])
+def test_option_zero_or_a_word_is_a_usage_error_and_sends_nothing(fake, monkeypatch, number):
+    from claude_launcher import milestone
+    monkeypatch.setattr(milestone, "planner_of", lambda board, epic: _planner(fake.url))
+    args = _person_cli(["decision", "answer", "--decision", "d-1", "--option", number,
+                        "--revision", "5", "--ref", "th-b0bd38",
+                        "--session", "s6451-hx"], monkeypatch)
+    assert args.func(args) == 64
+    assert fake.seen == []
+
+
+def test_a_person_new_card_without_a_session_sends_the_named_reporter(fake, monkeypatch):
+    from claude_launcher import milestone
+    monkeypatch.setattr(milestone, "planner_of", lambda board, epic: _planner(fake.url))
+    fake.on("POST", NEW, (200, {"ok": True, "decision": {"decision_id": "d-9", "revision": 1}}))
+    args = _person_cli(["decision", "new", "--question", "q?", "--option", "A=a",
+                        "--option", "B=b", "--rule", "L-1", "--ref", "th-b0bd38",
+                        "--session", "s6451-hx"], monkeypatch)
+    assert args.func(args) == 0
+    ((_, body),) = _posts(fake, NEW)
+    assert body["reporter"] == "s6451-hx" and body["source_session"] == "s6451-hx"
+    assert body["source"] == "스케줄러"
+
+
+def test_a_person_with_no_session_at_all_is_a_usage_error_and_sends_nothing(fake, monkeypatch):
+    from claude_launcher import milestone
+    monkeypatch.setattr(milestone, "planner_of", lambda board, epic: _planner(fake.url))
+    args = _person_cli(["decision", "answer", "--decision", "d-1", "--option", "1",
+                        "--revision", "5", "--ref", "th-b0bd38"], monkeypatch)
+    assert args.func(args) == 64
+    assert fake.seen == []
 
 
 @pytest.mark.parametrize("sub,opts", [

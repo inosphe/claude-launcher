@@ -408,13 +408,15 @@ def _cmd_gds6(args) -> int:
     if getattr(args, "sub", "") and args.op != "decision":
         print(f"error: {args.op} takes no {args.sub!r}", file=sys.stderr)
         return milestone_gds6.EXIT["usage"]
-    # decision answer takes the ordinal, decision new takes label=proposal pairs.
+    # decision answer takes the number the card shows (1 is the first option) and
+    # sends gds6's ordinal, which counts from 0; decision new takes label=proposal.
     chosen, pairs = None, []
     if args.op == "decision" and args.sub == "answer" and args.option:
-        if len(args.option) != 1 or not args.option[0].isdigit():
-            print("error: decision answer takes one --option <ordinal>", file=sys.stderr)
+        if len(args.option) != 1 or not args.option[0].isdigit() or int(args.option[0]) < 1:
+            print("error: decision answer takes one --option <number>, the number the card "
+                  "shows (1 is the first)", file=sys.stderr)
             return milestone_gds6.EXIT["usage"]
-        chosen = int(args.option[0])
+        chosen = int(args.option[0]) - 1
     if args.op == "decision" and args.sub == "new":
         for text in args.option:
             label, sep, proposal = text.partition("=")
@@ -450,7 +452,7 @@ def _cmd_gds6(args) -> int:
             "sub": args.sub, "decision": args.decision, "chosen": chosen,
             "revision": args.revision, "ref": args.ref, "question": args.question,
             "options": pairs, "rules": list(args.rule),
-            "session": os.environ.get("CLAUNCH_SESSION", "")}
+            "session": args.session or os.environ.get("CLAUNCH_SESSION", "")}
     return milestone_gds6.run(args.op, planner, opts, print,
                               lambda line: print(line, file=sys.stderr))
 
@@ -1119,13 +1121,19 @@ def register(sub) -> None:
     s.add_argument("--decision", default="",
                    help="decision answer: the gds6 decision id")
     s.add_argument("--option", action="append", default=[],
-                   help="decision answer: the option's ordinal (once); decision new: "
-                        "label=proposal (repeat, 2 to 4)")
+                   help="decision answer: the option's number as the gds6 card shows it "
+                        "(1 is the first; the CLI sends gds6's ordinal, number minus 1), "
+                        "once; decision new: label=proposal (repeat, 2 to 4)")
     s.add_argument("--revision", type=int, default=None,
                    help="decision answer: the card revision the answer was read at")
     s.add_argument("--ref", default="",
                    help="decision answer, new: where the answer or question came from "
                         "(a thread or message id); it feeds the request id")
+    s.add_argument("--session", default="",
+                   help="decision answer, new: the scheduler session the call is made for, "
+                        "printed with the command. A person runs it from a shell with no "
+                        "session, so it names one here; default CLAUNCH_SESSION. The permission "
+                        "gate still reads the caller from the shell, not from this flag")
     s.add_argument("--question", default="", help="decision new: the planning question")
     s.add_argument("--rule", action="append", default=[],
                    help="decision new: a rule lineage id the question is about (repeat)")

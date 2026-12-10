@@ -113,7 +113,7 @@ def _export_args(**over):
     base = dict(op="export", spec="sz-m1", frame="", branch="", root="", remote="",
                 sha="", stage="", run="", timeout=0, poll=0, milestone="M1", out="",
                 server="", frames="", drop_unincluded=False, sub="", decision="",
-                option=[], revision=None, ref="", question="", rule=[])
+                option=[], revision=None, ref="", question="", rule=[], session="")
     base.update(over)
     return argparse.Namespace(**base)
 
@@ -159,7 +159,7 @@ def _decision_args(sub, **over):
                 sha="", stage="", run="", timeout=0, poll=0, milestone="M1", out="",
                 server="", frames="", drop_unincluded=False, decision="d-1", option=["2"],
                 revision=5, ref="thr-1", question="", rule=[], pred="", mode="",
-                action="", reason="", request_id="", apply=False)
+                action="", reason="", request_id="", apply=False, session="")
     base.update(over)
     return argparse.Namespace(**base)
 

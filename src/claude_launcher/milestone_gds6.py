@@ -474,19 +474,20 @@ def _request_id(*parts: str) -> str:
     return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:32]
 
 
-def _conflict(exc: Refused, out: Out, what: str) -> int:
+def _conflict(exc: Refused, err: Out, what: str) -> int:
     """gds6 answered 409: print its error and the state it names (the card's
-    current revision and answer, when it sent them). Nothing is written here."""
+    current revision and answer, when it sent them) to ``err``, the channel
+    the export 409 uses. Nothing is written here."""
     body = exc.body or {}
-    out(f"{what}: gds6 answered 409 -- {body.get('error', exc)}")
+    err(f"{what}: gds6 answered 409 -- {body.get('error', exc)}")
     detail = {k: v for k, v in body.items() if k not in ("ok", "error")}
     if detail:
-        out("current: " + json.dumps(detail, ensure_ascii=False))
+        err("current: " + json.dumps(detail, ensure_ascii=False))
     return EXIT_DECISION_CONFLICT
 
 
 def decision_answer(conn: dict, decision_id: str, chosen: int, revision: int, ref: str,
-                    session: str, out: Out, *, opener=planner_http._open) -> int:
+                    session: str, out: Out, err: Out, *, opener=planner_http._open) -> int:
     """``POST /api/plane/decisions/<id>/resolve`` -- answers one card with an
     option's ordinal. ``revision`` is the card revision the answer was read at;
     gds6 answers 409 when it has moved. ``ref`` names where the answer came
@@ -499,7 +500,7 @@ def decision_answer(conn: dict, decision_id: str, chosen: int, revision: int, re
         data = _call(conn, "POST", path, body, opener=opener, timeout=CALL_TIMEOUT)
     except Refused as exc:
         if exc.status == 409:
-            return _conflict(exc, out, f"decision {decision_id}")
+            return _conflict(exc, err, f"decision {decision_id}")
         raise
     card = data.get("decision") or {}
     out(f"decision {decision_id} answered: option {chosen}, revision {card.get('revision', '')}")
@@ -507,7 +508,7 @@ def decision_answer(conn: dict, decision_id: str, chosen: int, revision: int, re
 
 
 def decision_new(conn: dict, question: str, options: list, rules: list, ref: str,
-                 session: str, out: Out, *, opener=planner_http._open) -> int:
+                 session: str, out: Out, err: Out, *, opener=planner_http._open) -> int:
     """``POST /api/plane/decisions/external`` -- opens a card the scheduler
     raised. ``options`` is ``[(label, proposal), ...]``; ``rules`` are lineage
     ids (gds6 refuses a lineage that is not current). The same question from
@@ -525,7 +526,7 @@ def decision_new(conn: dict, question: str, options: list, rules: list, ref: str
                      opener=opener, timeout=CALL_TIMEOUT)
     except Refused as exc:
         if exc.status == 409:
-            return _conflict(exc, out, "decision new")
+            return _conflict(exc, err, "decision new")
         raise
     card = data.get("decision") or {}
     replayed = " (replayed)" if data.get("replayed") else ""
@@ -533,7 +534,8 @@ def decision_new(conn: dict, question: str, options: list, rules: list, ref: str
     return EXIT["ok"]
 
 
-def decision(sub: str, conn: dict, opts: dict, out: Out, *, opener=planner_http._open) -> int:
+def decision(sub: str, conn: dict, opts: dict, out: Out, err: Out, *,
+             opener=planner_http._open) -> int:
     """``decision answer`` or ``decision new`` (claunch-by2wu.1). Usage errors
     raise :class:`Usage`, which :func:`run` prints and maps to 64."""
     ref = opts.get("ref") or ""
@@ -541,12 +543,12 @@ def decision(sub: str, conn: dict, opts: dict, out: Out, *, opener=planner_http.
     if not ref:
         raise Usage("decision needs --ref (where the answer or question came from)")
     if not session:
-        raise Usage("decision needs CLAUNCH_SESSION (the session that makes the call)")
+        raise Usage("decision needs --session <scheduler session> (or CLAUNCH_SESSION)")
     if sub == "answer":
         if not opts.get("decision") or opts.get("chosen") is None or opts.get("revision") is None:
             raise Usage("decision answer needs --decision, --option <ordinal>, --revision")
         return decision_answer(conn, opts["decision"], opts["chosen"], opts["revision"],
-                               ref, session, out, opener=opener)
+                               ref, session, out, err, opener=opener)
     if sub == "new":
         if not opts.get("question") or not opts.get("rules"):
             raise Usage("decision new needs --question and --rule <lineage id>")
@@ -554,7 +556,7 @@ def decision(sub: str, conn: dict, opts: dict, out: Out, *, opener=planner_http.
             raise Usage(f"decision new needs --option label=proposal, "
                         f"{2} to {MAX_DECISION_OPTIONS} of them")
         return decision_new(conn, opts["question"], opts["options"], opts["rules"],
-                            ref, session, out, opener=opener)
+                            ref, session, out, err, opener=opener)
     raise Usage("decision takes answer or new")
 
 
@@ -578,7 +580,7 @@ def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
                           server=opts.get("server") or "", frames=opts.get("frames") or "",
                           drop_unincluded=bool(opts.get("drop_unincluded")), opener=opener)
         if op == "decision":
-            return decision(opts.get("sub") or "", conn, opts, out, opener=opener)
+            return decision(opts.get("sub") or "", conn, opts, out, err, opener=opener)
         if op in ("scan", "design"):
             tree = where(opts.get("root") or "", opts.get("remote") or "",
                          (opts.get("sha") or "").strip())
