@@ -184,21 +184,39 @@ def requalify(state: Dict[str, Any], daemon: str) -> Dict[str, Any]:
     return out
 
 
+#: Whether the slot directory is renamed while its lock is held. The Windows
+#: lock keeps a descriptor open on ``<slot>/.lock`` for as long as it is held
+#: (:func:`.store._excl_lock`, claunch-2kfj8), and Windows refuses to rename a
+#: directory with an open file inside it (WinError 5) -- the holder is the
+#: renaming process itself, so no retry clears it (claunch-7ah5x).
+RENAME_UNDER_LOCK = os.name != "nt"
+
+
 def move(path: Path, target_name: str, daemon: str) -> Path:
     """Move the old slot ``path`` to ``target_name`` beside it, under its lock,
-    rewrite its scope strings and leave a link at the old name."""
+    rewrite its scope strings and leave a link at the old name.
+
+    Where the lock cannot be held across the rename (:data:`RENAME_UNDER_LOCK`
+    false), the rename happens between two holds: the run is read again under
+    the lock at the new name, so a write another process made in between is
+    requalified with the rest."""
     target = path.parent / target_name
     st = store_mod.RunStore.at(path)
+    event = [{"event": EVENT, "from": path.name, "to": target_name}]
     with st.lock():
         if target.exists():
             raise store_mod.StoreError(f"{target} already exists")
         state = st.load_state()
-        # a scanner or indexer may hold a handle inside the slot for a moment
-        # (WinError 5 / 32): the retry absorbs that, a real conflict still raises
+        if RENAME_UNDER_LOCK:
+            # a scanner or indexer may hold a handle inside the slot for a moment
+            # (WinError 5 / 32): the retry absorbs that, a real conflict still raises
+            atomic.replace(path, target)
+            store_mod.RunStore.at(target).commit(requalify(state, daemon), event)
+    if not RENAME_UNDER_LOCK:
         atomic.replace(path, target)
         moved = store_mod.RunStore.at(target)
-        moved.commit(requalify(state, daemon),
-                     [{"event": EVENT, "from": path.name, "to": target_name}])
+        with moved.lock():
+            moved.commit(requalify(moved.load_state(), daemon), event)
     try:
         os.symlink(target_name, path, target_is_directory=True)
     except OSError as exc:  # Windows without the privilege: old processes lose the run

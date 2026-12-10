@@ -306,6 +306,39 @@ def test_migrate_moves_a_slot_a_scanner_holds_for_a_moment(tmp_path, monkeypatch
     assert (runs / "s15@main").is_dir()
 
 
+def test_migrate_renames_between_two_holds_where_the_lock_pins_the_slot(tmp_path, monkeypatch):
+    # The Windows lock keeps <slot>/.lock open while held, so the slot cannot be
+    # renamed under it (WinError 5, claunch-7ah5x): the move releases the lock,
+    # renames, and reads the run again under the lock at the new name. A write
+    # made in between is kept and requalified with the rest.
+    _start(tmp_path, "s15", monkeypatch)
+    old = _legacy(tmp_path, "s15@main")
+    runs = tmp_path / ".cflow2" / "runs"
+    monkeypatch.setattr(slot_migration, "RENAME_UNDER_LOCK", False)
+    real_replace = atomic.replace
+    between = []
+
+    def replace(src, dest):
+        if os.fspath(src) == os.fspath(old) and not between:
+            st = RunStore.at(old)
+            with st.lock(timeout=0.5):  # free: the move does not hold it here
+                state = st.load_state()
+                state["written_between"] = True
+                st.commit(state, [])
+            between.append(True)
+        return real_replace(src, dest)
+
+    monkeypatch.setattr(atomic, "replace", replace)
+    done = slot_migration.migrate([str(tmp_path)], "main", _sessions(main={"s15": (None, None)}),
+                                  apply=True)
+    assert [(e.slot, e.action) for e in done.entries] == [("s15", "move")], done.entries
+    assert between == [True]
+    state = RunStore.at(runs / "s15@main").load_state()
+    assert state["written_between"] is True
+    assert state["scope"] == "s15@main" and state[cstore.DAEMON_KEY] == "main"
+    assert (runs / "s15").is_symlink()
+
+
 def test_migrate_leaves_a_slot_whose_target_exists(tmp_path, monkeypatch):
     _start(tmp_path, "s15", monkeypatch)
     _legacy(tmp_path, "s15@main")
