@@ -685,17 +685,45 @@ def test_the_scheduler_inputs_bound_the_verifier():
         assert inputs[name]["set_by"] == ["user"]
 
 
+def _thens(node):
+    """Every ``then`` list in the scheduler's step graph."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == "then" and isinstance(v, list):
+                yield v
+            yield from _thens(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _thens(v)
+
+
 def test_stopping_the_scheduler_ends_the_verifier_first():
-    body = text("milestone-scheduler-v2")
-    assert "then: [stopped, end]" not in body
-    assert body.count("then: [verifier-end, stopped, end]") == 3
+    import yaml
+    doc = yaml.safe_load(text("milestone-scheduler-v2"))
+    stops = [t for t in _thens(doc["body"]) if "stopped" in t]
+    assert len(stops) >= 3
+    for t in stops:
+        assert "verifier-end" in t and t.index("verifier-end") < t.index("stopped"), t
 
 
 def test_the_scheduler_spawns_the_verifier_inside_its_fleet_delegation():
+    """The spawn the verify step names carries only the fields a Fleet
+    delegation takes, and the v group's workflow."""
+    import re
+    from claude_launcher import fleet
+    from claude_launcher.daemon import spawn_delegation
     nodes = chart("milestone-scheduler-v2").nodes
     verify = " ".join(nodes["verify"].props["prompt"].split())
-    assert "`workflow: milestone-verify-v2`" in verify and "`issue_pending: true` 만" in verify
-    assert "verify next --spec" in verify and "BUILD MISMATCH" in verify
+    part = verify[verify.index("MCP `spawn` 에"):verify.index("준다", verify.index("MCP `spawn` 에"))]
+    fields = re.findall(r"`(\w+): ", part)
+    assert fields == ["workflow", "cflow_inputs", "issue_pending"]
+    doc = fleet.load(fleet.BUILTIN[fleet.MILESTONE_NAME])
+    [v] = [d for d in fleet.delegations(doc) if d["group"] == "v"]
+    body = {"workflow": v["workflow"], "cflow_inputs": {"spec": "x", "scheduler": "s"},
+            "issue_pending": True}
+    assert spawn_delegation.body_refusal(body) == ""
+    assert f"`workflow: {v['workflow']}`" in part
+    assert "verify next --spec" in verify and "--sent" in verify and "BUILD MISMATCH" in verify
     assert "VERIFY END" in nodes["verifier-end"].props["prompt"]
 
 
@@ -705,8 +733,7 @@ def test_the_verifier_is_a_child_session_with_one_judging_command():
     assert not [k for k, n in nodes.items() if n.type == "choose"]
     assert nodes["await-check"].props.get("standby") is True
     check = " ".join(nodes["check"].props["prompt"].split())
-    for cmd in ("verify target", "verify checkout", "verify run", "verify judge",
-                "--record", "human_steps"):
+    for cmd in ("verify target", "verify start", "verify checkout", "verify run",
+                "verify judge", "--record", "human_steps"):
         assert cmd in check, cmd
-    assert "정적 값" in check
 

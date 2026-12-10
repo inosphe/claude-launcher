@@ -617,10 +617,13 @@ nodes:
          못하는 것(clerk.errors 의 서버 오류를 함께 적는다), design_stopped 는 그 범위의 설계가
          움직여야 서기가 기록할 것이 생기는 것, unknown 은 대기열을 읽지 못한 것이다.
          중간 확인(claunch-hj97k.3): `claunch milestone verify target --spec ${data.inputs.spec}
-         --json` 이 ready 이고 open 이 ${data.inputs.verify_min} 이상이며 에픽에 그 head 의
-         `PLAY CHECK RUN @ <head>` 가 아직 없으면, 아래 verify 작업의 1–2(verifier 확인·생성,
-         `VERIFY <명세> @ <head>` 전송)만 한다 — 결과를 기다리지 않는다. VERIFIED 줄이 오면
-         summary 에 옮기고, 그 줄의 failed 가 만든 play-of 후속 범위는 다음 바퀴의 ready 에
+         --json` 이 ready 이고 open 이 ${data.inputs.verify_min} 이상이며 출력의 checked 가
+         비어 있으면(그 head 에 `PLAY CHECK STARTED`·`PLAY CHECK RUN` 줄이 없다 — verifier 가
+         요청을 받으면 STARTED 를 남긴다), 아래 verify 작업의 1–2(verifier 확인·생성,
+         `VERIFY <명세> @ <head>` 전송)만 한다 — 결과를 기다리지 않는다. checked 가 started·run
+         이면 그 head 로 다시 보내지 않는다. 엔진 빌드 passed 가 있어야 ready 이므로
+         build_command 가 있는 에픽에서는 이 중간 확인이 build 단계 전에는 돌지 않는다
+         (docs/milestone.md). VERIFIED 줄이 오면 summary 에 옮기고, 그 줄의 failed 가 만든 play-of 후속 범위는 다음 바퀴의 ready 에
          오른다. BUILD MISMATCH 줄은 아래 verify 의 3 처럼 사용자 thread 에 따로 올린다.
          마지막으로 state 를 한 번 더 읽어 next 를 보고한다. wait 는 「끝」이 아니다:
          미룸·결정 대기·막힌·진행 중 범위가 남아 있다. 같은 출력의 digest 와 parked 도
@@ -681,9 +684,12 @@ nodes:
          이미 시작된 Fleet launch 의 위임에는 v 그룹이 없어 카드로 간다(docs/milestone.md).
          verifier 는 하나만 둔다.
       2. 그 verifier 에게 `VERIFY ${data.inputs.spec} @ <target 의 head>` 를 메시로 보내고
-         `VERIFIED` 줄을 기다린다(play-check 는 수십 분 걸릴 수 있다 — 기다리는 동안 다른
-         사건이 오면 처리하고 다시 기다린다). `stale` 이면 target 을 다시 읽어 새 head 로
-         보낸다.
+         (target 의 checked 와 관계없이 보낸다 — verifier 가 그 head 의 RUN 줄이 있으면 다시
+         돌지 않고 그 결과를 보낸다) 보낸 head 의 `VERIFIED` 줄을 기다린다(play-check 는 수십 분
+         걸릴 수 있다 — 기다리는 동안 다른 사건이 오면 처리하고 다시 기다린다). VERIFIED 줄이
+         오면 4 의 명령에 `--head <그 줄의 HEAD> --sent <보낸 head>` 를 붙여 먼저 읽는다: next 가
+         wait(stale true)면 중간 확인 등 다른 head 의 결과다 — summary 에 옮기고 계속 기다린다.
+         줄의 result 가 `stale` 이면 target 을 다시 읽어 새 head 로 보낸다.
       3. 줄에 `BUILD MISMATCH` 가 있으면 사용자에게 thread 로 따로 알린다: ENGINE BUILD passed 인
          HEAD 에서 play-check 의 에디터 빌드가 실패했다 — 엔진 빌드(build_command)와
          play-check 가 다른 대상을 빌드하고 있다. 항목은 미확인으로 남았다.
@@ -703,7 +709,8 @@ nodes:
     title: verifier 끝내기
     prompt: |
       이 마일스톤의 확인이 끝났다(confirm 을 요청했거나 스케줄러가 멈춘다). MCP `children` 에서
-      workflow 가 milestone-verify-v2 인 자식이 있으면 그 세션에게 `VERIFY END` 를 보내고
+      workflow 가 milestone-verify-v2 인 자식이 있으면, 그 세션이 확인 중일 때(보낸 VERIFY 의
+      VERIFIED 줄이 아직 오지 않았다) 그 줄을 받은 뒤에, 아니면 바로 `VERIFY END` 를 보내고
       `VERIFY ENDED` 줄을 받은 뒤(또는 그 세션이 대기 중이면 바로) MCP `kill` 로 끝낸다 —
       에디터나 체크아웃을 쥔 채 남기지 않는다. kill 이 승인 카드로 가면 기다리지 않고 summary
       에 적는다. 없으면 아무것도 하지 않는다.
