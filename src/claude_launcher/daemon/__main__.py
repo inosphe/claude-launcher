@@ -854,6 +854,13 @@ async def _serve(
                                             window=app.get("window"))
     landing_audit_clock.start()
     app["landing_audit_clock"] = landing_audit_clock
+    # The leader checkout's git activity, posted to its fixed thread
+    # (claunch-llc2m): read from the reflogs, so a stopped leader or a person
+    # running git in the same folder is recorded too.
+    from .git_activity_clock import install as install_git_activity
+
+    git_activity_clock = install_git_activity(app, manager, mesh_manager)
+    git_activity_clock.start()
     # A HOLD-UNTIL is released when its prerequisite lands (claunch-wq4z6).
     from .hold_until_clock import install as install_hold_until
 
@@ -1183,6 +1190,7 @@ async def _serve(
         await teardown.step("delayed_sweep_clock", delayed_sweep_clock.shutdown())
         await teardown.step("merge_train_clock", merge_train_clock.shutdown())
         await teardown.step("landing_audit_clock", landing_audit_clock.shutdown())
+        await teardown.step("git_activity_clock", git_activity_clock.shutdown())
         await teardown.step("hold_until_clock", hold_until_clock.shutdown())
         await teardown.step("reminder_clock", reminder_clock.shutdown())
         await teardown.step("ask_clock", ask_clock.shutdown())
