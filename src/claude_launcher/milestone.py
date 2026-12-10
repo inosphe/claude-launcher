@@ -111,8 +111,14 @@ ASSIGN_SLACK = 60
 #: Comment prefixes that count toward a scope's failure limit. An
 #: unreachable planner is counted apart and never defers a scope.
 COUNTED_FAILURES = (CANDIDATE_FAILED, SCOPE_FAILED)
+#: A verify item that failed its play check (claunch-hj97k.1): recorded on the
+#: scope it was merged from, never counted toward the defer limit -- the scope
+#: is merged and closed, and the fix goes to a follow-up direct scope.
+PLAY_FAILED = "PLAY FAILED"
 FAILURE_KINDS = {"candidate": CANDIDATE_FAILED, "worker": SCOPE_FAILED,
-                 "unreachable": UNREACHABLE}
+                 "unreachable": UNREACHABLE, "play": PLAY_FAILED}
+#: The kinds that count toward a scope's failure limit and can defer it.
+COUNTED_KINDS = ("candidate", "worker")
 #: One counted failure taken back (claunch-7rmck): ``FAILURE RETRACTED by
 #: <who>: <why>``. Each one takes one off the count, never below zero.
 FAILURE_RETRACTED = "FAILURE RETRACTED"
@@ -153,6 +159,7 @@ def count_failures(texts: List[str]) -> Dict[str, int]:
             retracted += 1
     return {"counted": counted,
             "unreachable": sum(t.startswith(UNREACHABLE) for t in texts),
+            "play": sum(t.startswith(PLAY_FAILED) for t in texts),
             "repeated": repeated, "retracted": retracted}
 
 
@@ -1500,7 +1507,8 @@ def record_failure(board, name: str, scope: str, kind: str, detail: str, *,
                    limit: int = DEFAULT_FAIL_LIMIT) -> dict:
     """One failure on ``scope``. ``candidate``/``worker`` count toward
     ``limit`` and defer the scope when it is reached; ``unreachable`` (the
-    planner could not be reached) is counted apart and never defers."""
+    planner could not be reached) and ``play`` (a verify item that failed its
+    play check, claunch-hj97k.1) are counted apart and never defer."""
     if kind not in FAILURE_KINDS:
         raise MilestoneError(f"kind: one of {', '.join(FAILURE_KINDS)}")
     _scope(board, name, scope)
@@ -1509,7 +1517,7 @@ def record_failure(board, name: str, scope: str, kind: str, detail: str, *,
     counts = failures(board, scope)
     # A repeat of a candidate already counted adds nothing, so it does not
     # defer either (claunch-7rmck: the same candidate called again with --json).
-    deferred = (kind != "unreachable" and counts["counted"] >= limit
+    deferred = (kind in COUNTED_KINDS and counts["counted"] >= limit
                 and counts["counted"] > before["counted"])
     if deferred:
         board.defer(scope)
@@ -3147,12 +3155,13 @@ def _restore_assignee(board, issue: str, assignee: str) -> bool:
 
 def _merged_text(*, base: str, worker: str, merge: str, branch: str, was: str,
                  assignee: str, fetched: str = "", unverified: str = "",
-                 recovered: bool = False) -> str:
+                 verify=(), recovered: bool = False) -> str:
     return (f"{MERGED}\n- design base: {base}\n- worker result: {worker}\n"
             f"- merge: {merge}\n- integration branch: {branch} (was {was})\n"
             f"- worker: {assignee or '-'}"
             + (f"\n- fetched: {fetched}" if fetched else "")
             + (f"\n- unverified: {unverified.strip()}" if unverified.strip() else "")
+            + "".join(f"\n- verify: {verify_line(v)}" for v in verify or ())
             + ("\n- recovered: the board writes were finished by a re-call; the "
                "merge was tested when it was made" if recovered else ""))
 
@@ -3177,7 +3186,8 @@ def _last_assigned(board, scope: str) -> str:
 
 
 def _recover(board, scope: str, row: dict, *, worktree: str, branch: str, head: str,
-             base: str, worker: str, fetched: str, unverified: str) -> dict:
+             base: str, worker: str, fetched: str, unverified: str,
+             verify=()) -> dict:
     """Finish the board writes of a merge already on the branch. A scope
     still claimed is not touched (:func:`integrate` answers ``claimed``
     before reaching here, claunch-5vnz8)."""
@@ -3193,7 +3203,7 @@ def _recover(board, scope: str, row: dict, *, worktree: str, branch: str, head: 
                                       branch=branch, was=was,
                                       assignee=assignee or _last_assigned(board, scope),
                                       fetched=fetched, unverified=unverified,
-                                      recovered=True))
+                                      verify=verify, recovered=True))
     return {"scope": scope, "result": "merged", "recovered": True, "head": was,
             "base": base, "worker": worker, "merge": head,
             **({"fetched": fetched} if fetched else {})}
@@ -3204,7 +3214,7 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
               scratch: Optional[str] = None, partial: bool = False,
               limit: int = DEFAULT_FAIL_LIMIT, timeout: int = 3600,
               unverified: str = "", worker_ref: str = "", remote: str = "origin",
-              checkout_root: str = "") -> dict:
+              checkout_root: str = "", verify=()) -> dict:
     """Merge one worker result into the integration branch, or leave it.
 
     ``worktree`` is the scheduler's worktree of ``branch``. The candidate is
@@ -3227,6 +3237,13 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
     ``MILESTONE MERGED`` comment for the engine build to confirm
     (claunch-84jf1).
 
+    ``verify`` are the result's verify items (claunch-hj97k.1): each a
+    ``<what>::automation:<test>|dump:<command>|visual`` text (or an item
+    :func:`parse_verify` returned), written as ``- verify:`` lines on the
+    ``MILESTONE MERGED`` comment for the play check to run on an integration
+    HEAD whose engine build passed (:func:`verify_items`). One that does not
+    parse raises before anything is read or written.
+
     ``worker_ref`` is the scope branch the worker pushed (claunch-u5ql1): the
     worker may be on another host, so the result comes in by ``remote`` and
     full SHA only (``docs/remote-commit-protocol.md``). Before anything else
@@ -3235,6 +3252,7 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
     with the protocol's ``NOT FOUND`` line and writes nothing. Without it the
     worker's commit must already be in this clone -- the same-clone shortcut
     of a worker on the scheduler's own machine."""
+    verify = [v if isinstance(v, dict) else parse_verify(v) for v in verify or ()]
     row = _scope(board, name, scope)
     labels = _labels(row)
     # One ``show`` of the scope answers both its comments and its dependents
@@ -3299,7 +3317,8 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
         # test is not run again -- only the board writes are finished.
         return _recover(board, scope, row, worktree=worktree, branch=branch,
                         head=head, base=base_full,
-                        worker=worker_full, fetched=fetched, unverified=unverified)
+                        worker=worker_full, fetched=fetched, unverified=unverified,
+                        verify=verify)
     if row.get("status") == "closed":
         raise MilestoneError(f"{scope}: already closed (no {MERGED} comment, and "
                              f"{branch} is not its merge of {worker_full[:12]})")
@@ -3402,7 +3421,7 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
             board.comment(scope, _merged_text(base=base_full, worker=worker_full,
                                               merge=candidate, branch=branch, was=head,
                                               assignee=worker, fetched=fetched,
-                                              unverified=unverified))
+                                              unverified=unverified, verify=verify))
         except Exception as exc:  # noqa: BLE001
             return {"scope": scope, "result": "failed", "stage": "board-comment",
                     "head": head, "merge": candidate, "error": str(exc),
@@ -3411,13 +3430,290 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
         return {"scope": scope, "result": "merged", "head": head,
                 "base": base_full, "worker": worker_full, "merge": candidate,
                 **({"fetched": fetched} if fetched else {}),
-                **({"unverified": unverified.strip()} if unverified.strip() else {})}
+                **({"unverified": unverified.strip()} if unverified.strip() else {}),
+                **({"verify": [verify_line(v) for v in verify]} if verify else {})}
 
     try:
         out = run()
     finally:
         _drop_checkout(worktree, tmp)
     return {**out, "checkout": ck}
+
+
+# --------------------------------------------------------------------------- #
+# verify items: what a play check runs after the engine build (claunch-hj97k.1)
+# --------------------------------------------------------------------------- #
+
+#: The ways a verify item is checked: an Automation test the play check runs
+#: by name, a dump command whose output is read, or a person looking at the
+#: screen.
+VERIFY_KINDS = ("automation", "dump", "visual")
+PLAY_VERIFIED = "PLAY VERIFIED"
+PLAY_WAIVED = "PLAY WAIVED"
+VERIFY_RESULTS = ("passed", "failed")
+#: The label a follow-up scope made from a failed item carries, with the item.
+LABEL_PLAY_OF = "play-of:"
+#: How many trailing lines of an evidence file go on the board.
+EVIDENCE_LINES = 40
+#: ``<what>::<kind>[:<arg>]`` -- the first ``::`` followed by a known kind
+#: splits it, so a test or command naming ``Foo::Bar`` stays in one piece.
+_VERIFY_SPEC = re.compile(r"^(.*?)::\s*(automation|dump|visual)\b(?::(.*))?$", re.S)
+#: A ``MILESTONE MERGED`` field line (``- <key>: <value>``); the lines after
+#: one that are not fields continue its value.
+_FIELD_LINE = re.compile(r"^- ([a-z][a-z ]*): ?(.*)$")
+_ITEM_ID = re.compile(r"^(\S+):([0-9a-f]{7}):v([0-9]+)$")
+_VERIFIED_LINE = re.compile(rf"^{PLAY_VERIFIED} @ ([0-9a-f]{{7,40}}): (\S+)")
+_PLAY_FAILED_LINE = re.compile(rf"^{PLAY_FAILED}:\s*@\s*([0-9a-f]{{7,40}})\s+(\S+)")
+_WAIVED_LINE = re.compile(rf"^{PLAY_WAIVED}: (\S+)")
+_FOLLOWUP_LINE = re.compile(r"^- followup: (\S+)", re.M)
+_HEAD = re.compile(r"^[0-9a-f]{7,40}$")
+
+
+def parse_verify(text: str) -> dict:
+    """One ``--verify`` value: ``<what>::automation:<test>``,
+    ``<what>::dump:<command>`` or ``<what>::visual``. Answers
+    ``{what, kind, arg}``; anything else raises :class:`MilestoneError`."""
+    raw = str(text or "").strip()
+    m = _VERIFY_SPEC.match(raw)
+    if not m:
+        raise MilestoneError(
+            f"--verify {raw!r}: \"<what>::automation:<test>\", \"<what>::dump:<command>\" "
+            "or \"<what>::visual\"")
+    what = " ".join(m.group(1).split())
+    kind = m.group(2)
+    arg = " ".join(str(m.group(3) or "").split())
+    if not what:
+        raise MilestoneError(f"--verify {raw!r}: say what is checked before '::'")
+    if kind == "visual" and arg:
+        raise MilestoneError(f"--verify {raw!r}: visual takes nothing after it")
+    if kind != "visual" and not arg:
+        raise MilestoneError(f"--verify {raw!r}: {kind} names the "
+                             + ("test" if kind == "automation" else "command"))
+    return {"what": what, "kind": kind, "arg": arg}
+
+
+def verify_method(item: dict) -> str:
+    """``automation:<test>``, ``dump:<command>`` or ``visual``."""
+    return item["kind"] + (f":{item['arg']}" if item.get("arg") else "")
+
+
+def verify_line(item: dict) -> str:
+    """The value of the item's ``- verify:`` line on ``MILESTONE MERGED``."""
+    return f"{item['what']} :: {verify_method(item)}"
+
+
+def _merged_fields(text: str) -> List[Tuple[str, str]]:
+    """The ``(key, value)`` fields of one ``MILESTONE MERGED`` comment, in
+    order; a value runs on over the lines that are not fields (a multi-line
+    ``--unverified`` text)."""
+    out: List[Tuple[str, str]] = []
+    for ln in text.split("\n")[1:]:
+        m = _FIELD_LINE.match(ln)
+        if m:
+            out.append((m.group(1), m.group(2)))
+        elif out:
+            out[-1] = (out[-1][0], out[-1][1] + "\n" + ln)
+    return [(k, v.strip()) for k, v in out]
+
+
+def _merged_items(scope: str, text: str) -> List[dict]:
+    """The verify items one ``MILESTONE MERGED`` comment carries. Its
+    ``- verify:`` lines are read as written; an ``- unverified:`` text (what
+    the worker's machine could not check, claunch-84jf1 -- the comments
+    written before verify items existed among them) is one ``visual`` item.
+    The id is ``<scope>:<merge sha, 7>:v<n>``, ``n`` counting the items of
+    this comment in its order: a second ``MILESTONE MERGED`` on the scope (a
+    re-integration) has its own merge sha, so no id ever moves."""
+    fields = _merged_fields(text)
+    merge = next((v for k, v in fields if k == "merge" and _HEAD.match(v)), "")
+    if not merge:
+        return []
+    items: List[dict] = []
+    for key, value in fields:
+        if key == "verify":
+            m = re.match(r"^(.*?) :: (automation|dump|visual)(?::(.*))?$", value, re.S)
+            if not m:
+                continue
+            item = {"what": m.group(1).strip(), "kind": m.group(2),
+                    "arg": str(m.group(3) or "").strip(), "source": "verify"}
+        elif key == "unverified" and value:
+            item = {"what": " ".join(value.split()), "kind": "visual", "arg": "",
+                    "source": "unverified"}
+        else:
+            continue
+        n = len(items) + 1
+        items.append({"id": f"{scope}:{merge[:7]}:v{n}", "scope": scope,
+                      "merge": merge, **item, "method": verify_method(item)})
+    return items
+
+
+def _item_state(item: dict, texts: List[str]) -> dict:
+    """``item`` with its state from the scope's comment texts: ``waived``
+    once a ``PLAY WAIVED`` names it; else the last of its ``PLAY VERIFIED``
+    / ``PLAY FAILED`` records decides ``verified`` or ``failed``; else
+    ``open``. ``followups`` are the scopes its failures made."""
+    state, head, followups, waived = "open", "", [], None
+    for t in texts:
+        m = _WAIVED_LINE.match(t)
+        if m and m.group(1) == item["id"]:
+            waived = t
+            continue
+        m = _VERIFIED_LINE.match(t)
+        if m and m.group(2) == item["id"]:
+            state, head = "verified", m.group(1)
+            continue
+        m = _PLAY_FAILED_LINE.match(t)
+        if m and m.group(2) == item["id"]:
+            state, head = "failed", m.group(1)
+            followups += _FOLLOWUP_LINE.findall(t)
+    if waived is not None:
+        state = "waived"
+    return {**item, "state": state, "head": head, "followups": followups,
+            "open": state in ("open", "failed")}
+
+
+def verify_items(board, name: str, *, everything: bool = False) -> List[dict]:
+    """The verify items of milestone ``name``: every item on the
+    ``MILESTONE MERGED`` comments of its closed scopes, with its state
+    (:func:`_item_state`). Only the open ones (``open`` and ``failed`` -- a
+    failed item stays open until a later check passes or a person waives it)
+    unless ``everything``. Reads only."""
+    board = _snapshot(board)
+    epic = find_epic(board, name)["id"]
+    closed = [r for r in children(board, name, epic)
+              if is_scope(r) and r.get("status") == "closed"]
+    _prefetch(board, [r["id"] for r in closed])
+    out: List[dict] = []
+    for r in closed:
+        texts = _comments(board, r["id"])
+        for t in texts:
+            if t.startswith(MERGED):
+                for item in _merged_items(r["id"], t):
+                    item = _item_state(item, texts)
+                    if everything or item["open"]:
+                        out.append(item)
+    return out
+
+
+def _verify_item(board, name: str, item_id: str) -> dict:
+    """The item ``item_id`` of milestone ``name``, any state."""
+    m = _ITEM_ID.match(str(item_id or "").strip())
+    if not m:
+        raise MilestoneError(f"{item_id!r}: an item id is <scope>:<merge sha, 7>:v<n> "
+                             "(claunch milestone verify list)")
+    _scope(board, name, m.group(1))
+    texts = _comments(board, m.group(1))
+    for t in texts:
+        if t.startswith(MERGED):
+            for item in _merged_items(m.group(1), t):
+                if item["id"] == item_id:
+                    return _item_state(item, texts)
+    raise MilestoneError(f"{item_id}: no such verify item on {m.group(1)}")
+
+
+def evidence_text(value: str, *, lines: int = EVIDENCE_LINES) -> str:
+    """``--evidence``: a file's last ``lines`` lines (with its path) when it
+    names a file, else the text itself."""
+    raw = str(value or "").strip()
+    if raw and os.path.isfile(raw):
+        with open(raw, encoding="utf-8", errors="replace") as fh:
+            body = _tail(fh.read(), lines)
+        return f"(file {raw}, last {lines} lines)\n{body}"
+    return raw
+
+
+def record_verify(board, name: str, item_id: str, result: str, *, head: str,
+                  evidence: str, paths=(), by: str = "") -> dict:
+    """Record one play check of a verify item at integration HEAD ``head``.
+
+    ``passed``: ``PLAY VERIFIED @ <head>: <item>`` on the item's scope, with
+    the evidence. ``failed``: a follow-up direct scope (:data:`LABEL_DIRECT`)
+    under the epic -- the failed item, the evidence and the item's scope in
+    its body, the item's scope's allowlist (or ``paths``) as its own, the
+    check made to wait on it -- then a ``play`` failure on the item's scope
+    (:func:`record_failure`, never counted toward the defer limit) naming the
+    follow-up. The same item failing again at the same head makes nothing
+    (``repeat``). A result that is neither (the play check found no test) is
+    not recorded: the item stays open. Open to an agent: the verifier session
+    records its own checks."""
+    if result not in VERIFY_RESULTS:
+        raise MilestoneError(f"--result {result!r}: passed or failed (a check that ran "
+                             "nothing is not recorded; the item stays open)")
+    head = str(head or "").strip().lower()
+    if not _HEAD.match(head):
+        raise MilestoneError(f"--head {head!r}: the integration HEAD the check ran on "
+                             "(7-40 hex)")
+    evidence = str(evidence or "").strip()
+    if not evidence:
+        raise MilestoneError("--evidence: what the check showed (text or a file)")
+    item = _verify_item(board, name, item_id)
+    scope = item["scope"]
+    if item["state"] == "waived":
+        raise MilestoneError(f"{item_id}: waived already; nothing to record")
+    who = f" (by {by.strip()})" if str(by or "").strip() else ""
+    if result == "passed":
+        if item["state"] == "verified" and _same_commit(item["head"], head):
+            return {"item": item_id, "result": "passed", "repeat": True,
+                    "state": "verified", "head": item["head"]}
+        board.comment(scope, f"{PLAY_VERIFIED} @ {head}: {item_id}{who}\n"
+                             f"- what: {item['what']}\n- method: {item['method']}\n"
+                             f"- evidence: {evidence}")
+        return {"item": item_id, "result": "passed", "repeat": False,
+                "state": "verified", "head": head, "scope": scope}
+    for t in _comments(board, scope):
+        m = _PLAY_FAILED_LINE.match(t)
+        if m and m.group(2) == item_id and _same_commit(m.group(1), head):
+            return {"item": item_id, "result": "failed", "repeat": True,
+                    "state": "failed", "head": head, "scope": scope,
+                    "followup": (_FOLLOWUP_LINE.findall(t) or [""])[0]}
+    allow = list(dict.fromkeys(_split(" ".join(paths or [])))) or allowlist_of(board, scope)
+    if not allow:
+        raise MilestoneError(f"{item_id}: {scope} records no allowlist; name the files "
+                             "the follow-up may touch (--paths)")
+    epic = find_epic(board, name)["id"]
+    checks = [r["id"] for r in children(board, name, epic) if is_check(r)]
+    followup = board.create(
+        f"확인 실패 후속: {item['what'][:60]}", parent=epic,
+        labels=[f"spec:{name}", LABEL_DIRECT, f"{LABEL_PLAY_OF}{item_id}"],
+        description=(f"## 목표\n확인 항목 {item_id} 이 통합 HEAD {head} 의 실행 확인에서 "
+                     f"실패했다. 이 실패를 고친다.\n- 항목: {item['what']}\n"
+                     f"- 방식: {item['method']}\n- 원 범위: {scope} (병합 {item['merge']})\n\n"
+                     f"## 증거\n{evidence}\n\n"
+                     f"## 설계\ngds6 프레임 없음({LABEL_DIRECT}, 확인 실패 후속). 이 본문이 "
+                     "명세다.\n\n"
+                     f"## 건드릴 파일\n허용 파일: {', '.join(allow)}\n\n"
+                     f"## 출처\nclaunch milestone verify record {item_id} --result failed"
+                     f" --head {head}{who}"))
+    board.comment(followup, f"{DESIGN} direct @ 기준 커밋 없음\n"
+                            f"- gds6 프레임 없음({LABEL_DIRECT}, 확인 항목 {item_id} 실패 후속)\n"
+                            f"허용 파일: {', '.join(allow)}")
+    for check in checks:
+        board.dep_add(check, followup)
+    rec = record_failure(board, name, scope, "play",
+                         f"@ {head} {item_id}{who}\n- what: {item['what']}\n"
+                         f"- method: {item['method']}\n- evidence: {evidence}\n"
+                         f"- followup: {followup}")
+    return {"item": item_id, "result": "failed", "repeat": False, "state": "failed",
+            "head": head, "scope": scope, "followup": followup,
+            "allowlist": allow, "counted": rec["counted"], "deferred": rec["deferred"]}
+
+
+def waive_verify(board, name: str, item_id: str, *, why: str, by: str) -> dict:
+    """A person waives a verify item: ``PLAY WAIVED: <item> (by <by>): <why>``
+    on its scope; the item is no longer open. The permissions table keeps an
+    agent from calling it (``milestone.verify.waive``, the CLI's check)."""
+    if not str(why or "").strip():
+        raise MilestoneError("verify waive: --why says why the item needs no check "
+                             "(it goes on the board)")
+    if not str(by or "").strip():
+        raise MilestoneError("verify waive: --by names the person who waives it")
+    item = _verify_item(board, name, item_id)
+    if item["state"] == "waived":
+        return {"item": item_id, "waived": False, "state": "waived",
+                "note": "waived already; nothing written"}
+    board.comment(item["scope"], f"{PLAY_WAIVED}: {item_id} (by {by.strip()}): "
+                                 f"{' '.join(why.split())}")
+    return {"item": item_id, "waived": True, "state": "waived", "scope": item["scope"]}
 
 
 # --------------------------------------------------------------------------- #

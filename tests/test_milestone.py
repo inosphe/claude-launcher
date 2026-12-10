@@ -631,7 +631,7 @@ def test_nothing_in_the_milestone_cli_answers_a_decision():
     assert verbs == {"epic", "state", "ready", "assign", "integrate", "fail",
                      "decision", "hold", "adopt", "outside", "confirm", "worktree", "planner",
                      "build", "land", "freeze", "base", "gds6", "publish", "check",
-                     "request", "unlock", "workers", "reconcile"}
+                     "request", "unlock", "workers", "reconcile", "verify"}
     assert not verbs & {"answer", "approve", "reject", "skip", "next"}
 
 
@@ -1332,7 +1332,7 @@ def test_an_environment_shortage_is_reported_apart_and_a_passing_build_is_named(
     out = milestone.build(b, NAME, worktree=str(repo["wt"]))
     assert out["kind"] == "environment"
     assert "범위 실패로 세지 않는다" in b.rows["E"]["comments"][-1]
-    assert milestone.failures(b, "s1") == {"counted": 0, "unreachable": 0,
+    assert milestone.failures(b, "s1") == {"counted": 0, "unreachable": 0, "play": 0,
                                           "repeated": 0, "retracted": 0}
     milestone.set_planner(b, NAME, {"build_command": _py("pass")}, by="u")
     assert milestone.build(b, NAME, worktree=str(repo["wt"]))["result"] == "passed"
@@ -2518,7 +2518,7 @@ def test_count_failures_keys_on_head_and_worker_and_takes_retractions_off():
              "SCOPE FAILED: worker gave up", "SCOPE FAILED: worker gave up",
              "FAILURE RETRACTED by sched: env", "GDS6 UNREACHABLE: x"]
     assert milestone.count_failures(texts) == {
-        "counted": 3, "unreachable": 1, "repeated": 1, "retracted": 1}
+        "counted": 3, "unreachable": 1, "play": 0, "repeated": 1, "retracted": 1}
     # A retraction with nothing counted before it takes nothing off.
     assert milestone.count_failures(["FAILURE RETRACTED by x: y",
                                      "SCOPE FAILED: z"])["counted"] == 1

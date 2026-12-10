@@ -96,6 +96,7 @@ def test_the_defaults_are_narrower_than_the_behaviour_they_replace():
         "spec.plan": "allow",
         "fleet.launch": "deny",
         "workspace.register": "deny",
+        "milestone.verify.waive": "deny",
     }
     assert permissions.table({}) == permissions.DEFAULTS
 

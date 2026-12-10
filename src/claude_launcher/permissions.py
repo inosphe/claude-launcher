@@ -16,6 +16,12 @@ The table lives in ``~/.claude-launcher/.claunch.yaml``::
       spec.plan:          {agent: allow}
       fleet.launch:       {agent: deny}
       workspace.register: {agent: deny}
+      milestone.verify.waive: {agent: deny}
+
+``milestone.verify.waive`` takes a milestone's verify item out of the play
+check without running it (claunch-hj97k.1): that is a person's call, so an
+agent may not make it unless a person allows it. Recording a check's result
+(``verify record``) is not governed: the verifier session records its own.
 
 Only the ``agent`` axis is governed. A person — a request with no actor
 header, or the dashboard's cookie — is always allowed: this table asks what
@@ -55,6 +61,7 @@ ACTIONS = (
     "spec.plan",
     "fleet.launch",
     "workspace.register",
+    "milestone.verify.waive",
 )
 
 #: The default per action when the config's ``permissions`` block is absent
@@ -66,6 +73,7 @@ DEFAULTS: Dict[str, str] = {
     "spec.plan": "allow",
     "fleet.launch": "deny",
     "workspace.register": "deny",
+    "milestone.verify.waive": "deny",
 }
 
 #: What an action the table does not name at all answers. Named separately
