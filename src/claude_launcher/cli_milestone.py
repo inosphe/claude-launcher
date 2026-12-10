@@ -407,7 +407,7 @@ def _cmd_gds6(args) -> int:
         allowed, why = permissions.allows("milestone.export", _actor())
         if not allowed:
             print(f"error: {why}", file=sys.stderr)
-            return 3
+            return 9
     try:
         board = _board(args)
         planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
@@ -895,7 +895,9 @@ def register(sub) -> None:
              "exit 0 ok, 1 refused, 2 unreachable, "
              "3 decision wait, 4 outside the milestone, 5 wait timed out, 6 open old run, "
              "7 retry needed (design, status, or wait: the run's last turn failed; the first line "
-             "is the retry command), 8 export refused with 409 (gds6's error is printed), "
+             "is the retry command), "
+             "8 export refused with 409 (gds6's error is printed), "
+             "9 export refused by the permissions table (an agent; no request is sent), "
              "64 usage. Nothing here answers a decision")
     s.add_argument("op", choices=("scan", "design", "wait", "status", "packet", "retry", "export"))
     s.add_argument("--milestone", default="",

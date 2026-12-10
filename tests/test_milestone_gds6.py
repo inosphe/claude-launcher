@@ -686,7 +686,7 @@ def test_status_of_a_reviewing_run_with_no_decision_body_prints_no_decision_line
 # gds6's ?format=json answer (s6451 msg-a90af65c3a4b is the contract).
 SPEC_YAML = "milestone: M1\nscopes:\n  - id: s-1\n"
 EXPORT_200 = {"ok": True, "milestone": "M1", "file": "M1.yaml", "yaml": SPEC_YAML,
-              "full": True, "adopted": [], "warnings": ["w-1"],
+              "full": True, "adopted": [{"frame_id": "f-7", "beads": "b-7"}], "warnings": ["w-1"],
               "dropped": [{"frame_id": "f-9", "needed_by": ["s-2"]}], "excluded": [],
               "spec": {"planner": {"server": "https://gds6.example"}}}
 
@@ -701,6 +701,7 @@ def test_export_prints_the_yaml_and_the_summary_with_the_sha256_of_its_bytes(fak
     assert f"sha256: {hashlib.sha256(raw).hexdigest()}" in err
     assert f"bytes: {len(raw)}" in err
     assert "file: M1.yaml" in err and "server: https://gds6.example" in err
+    assert "adopted: 1 (f-7)" in err
     assert "dropped: 1 (f-9)" in err and "excluded: 0" in err and "warnings: w-1" in err
     method, path, _ = fake.seen[-1]
     assert (method, path) == ("GET", "/w/ws%20one/api/milestone-spec/M1?format=json")

@@ -120,14 +120,17 @@ def _export_args(**over):
 def test_milestone_export_from_a_managed_shell_is_refused_before_any_request(
         home, monkeypatch, capsys):
     """gds6 records the export, so an agent's export is refused by the table
-    (milestone.export defaults to deny): exit 3, and no request leaves."""
-    from claude_launcher import cli_milestone, planner_http
+    (milestone.export defaults to deny): exit 9, and nothing past the gate
+    runs -- no board lookup and no gds6 request."""
+    from claude_launcher import cli_milestone, milestone_gds6
     _managed(monkeypatch)
-    sent = []
-    monkeypatch.setattr(planner_http, "_open",
-                        lambda *a, **k: sent.append(a) or pytest.fail("a request left"))
-    assert cli_milestone._cmd_gds6(_export_args()) == 3
-    assert sent == []
+
+    def reached(*a, **k):
+        pytest.fail("the export went past the permission gate")
+
+    monkeypatch.setattr(cli_milestone, "_board", reached)
+    monkeypatch.setattr(milestone_gds6, "run", reached)
+    assert cli_milestone._cmd_gds6(_export_args()) == 9
     assert "milestone.export" in capsys.readouterr().err
 
 
