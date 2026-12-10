@@ -33,6 +33,7 @@ from .. import beads_db, beads_service
 from . import basetemp_reaper
 from . import session_seq
 from . import host_watch
+from . import child_restart
 from . import pr_stamps
 from . import cflow2_clock as cflow2_clock_mod
 from . import cflow_clock, paths, pools, profiling, restart_notice, resume, runtime_state, window as window_mod
@@ -1032,6 +1033,18 @@ async def _serve(
         mesh_mgr=mesh_manager,
     )
     resume_nudge.start()
+    # Their parents hear of it too (claunch-tb1ux): a milestone scheduler
+    # parked on a worker's run has no other event saying the worker came
+    # back. A person's respawn or resume, and a delayed record started
+    # later, are told the same way; a held wake is not a restart.
+    # Kept referenced: a bare task may be collected before it runs.
+    child_restart_tasks = [asyncio.create_task(child_restart.announce(
+        manager,
+        [*manager.resumed_busy, *manager.resumed_idle, *manager.resumed_blank],
+        child_restart.WHY_DAEMON_RESTART,
+    ))]
+    manager.respawn_hooks.append(child_restart.respawn_hook(manager))
+    manager.delayed_wake_hooks.append(child_restart.delayed_hook(manager))
 
     def _delayed_woken(session) -> None:
         # Whether a codex restore came back blank is decided by its launch,
@@ -1085,6 +1098,10 @@ async def _serve(
         )
         nudge.start()
         host_followups.append(nudge)
+        child_restart_tasks.append(asyncio.create_task(child_restart.announce(
+            manager, [*result.busy, *result.idle, *result.blank],
+            child_restart.WHY_DAEMON_RESTART,
+        )))
 
     host_watch_task = (
         asyncio.create_task(host_watch.watch(
