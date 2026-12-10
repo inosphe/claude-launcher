@@ -1069,7 +1069,25 @@ def push_landing(manager: Any, mesh: Any, *, cwd: str, session: str, target: str
             route["owner_run"] = owner_state["run_id"]
             route["request_id"] = landing_receipts.routed_request_id(owner_state, tid)
         runtime.record_landing_route(cwd=origin[0], scope=origin[1], tid=tid, route=route)
-    return ok, found.note() + detail
+    return ok, found.note() + detail + _nudge_route_note(mesh, session, found.owner)
+
+
+def _nudge_route_note(mesh: Any, worker: str, owner: Any) -> str:
+    """Where the worker's nudge to the queue's owner session must go, when that
+    differs from the owner's name as a handle (claunch-ayloh): a same-spelled
+    handle in the worker's own mesh may be another daemon's member."""
+    route = getattr(mesh, "landing_route", None)
+    if not route or not owner:
+        return ""
+    try:
+        found = route(worker, str(owner))
+    except Exception:  # noqa: BLE001 - the note is advice, never a failure
+        return ""
+    if not found:
+        return ""
+    return (f" -- nudge route: `claunch mesh send {found['mesh']} {found['to']} \"...\"`"
+            f" ({owner!r} is that member of {found['mesh']!r} on this daemon; a"
+            f" same-named handle in another mesh may be a different daemon's session)")
 
 
 # -- one trigger ----------------------------------------------------------------
@@ -1197,8 +1215,14 @@ async def landing_nudge(mesh: Any, driver: Optional[str], trig: Dict[str, Any]) 
     name = str(landing.get("mesh") or "")
     if mesh is None or not name:
         return False, "the run has no mesh to send the reminder on"
+    to = str(req["owner"])
+    route = getattr(mesh, "landing_route", None)
+    found = route(driver, to, name) if route else None
+    if found:
+        name, driver, to = found["mesh"], found["from"], found["to"]
     try:
-        sent = await mesh.send(name, driver, str(req["owner"]), text, type="nudge")
+        sent = await mesh.send(name, driver, to, text, type="nudge",
+                               **({"sender_is_handle": True} if found else {}))
     except Exception as exc:  # noqa: BLE001 - a failed send is reported, not raised
         return False, f"reminder to {req['owner']} not sent: {exc}"
     return True, f"reminder #{landing.get('nudge')} sent to {req['owner']} ({sent.get('id')})"

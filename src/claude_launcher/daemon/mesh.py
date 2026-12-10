@@ -5173,6 +5173,34 @@ class MeshManager:
                 return m
         return None
 
+    def landing_route(
+        self, sender_session: str, owner_session: str, prefer: str = ""
+    ) -> Optional[dict]:
+        """The mesh and handles on which ``sender_session`` reaches the
+        session that holds its landing queue (claunch-ayloh).
+
+        The landing owner is known by *session*. A handle that spells the same
+        as that session in the run's mesh can be another daemon's member (gds6
+        has ``s29`` = shared-daemon-kimyori/s29 while this daemon's s29 sits in
+        ``claunch``), so the owner is looked up by session among this daemon's
+        own members, ``prefer`` first, and only meshes where the sender is a
+        connected local member count. ``None`` when no such mesh exists; the
+        caller then keeps the name it had.
+        """
+        if not sender_session or not owner_session:
+            return None
+        names = ([prefer] if prefer in self._meshes else []) + sorted(
+            n for n in self._meshes if n != prefer)
+        for name in names:
+            mesh = self._meshes[name]
+            me = self.member_for_session(mesh, sender_session)
+            target = self.member_for_session(mesh, owner_session)
+            if me is None or target is None or me.handle == target.handle:
+                continue
+            if mesh.connected(me.handle, target.handle):
+                return {"mesh": mesh.name, "from": me.handle, "to": target.handle}
+        return None
+
     def _sender_member(
         self,
         mesh: Mesh,
