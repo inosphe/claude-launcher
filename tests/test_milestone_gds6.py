@@ -780,3 +780,161 @@ def test_spec_302_login_answer_is_refused_with_the_login_guidance(monkeypatch):
                               out.append, err.append, opener=opener)
     assert code == milestone_gds6.EXIT["refused"] == 1
     assert out == [] and "로그인으로 돌려보냈다" in err[0]
+
+
+# --------------------------------------------------------------------------- #
+# decision answer / decision new (claunch-by2wu.1): the two gds6 card writes.
+# The fake server answers gds6's routes; each test reads the request body gds6
+# received and the exit code. gds6 answers 409 for a moved card; that exit is
+# exactly EXIT_DECISION_CONFLICT (10), and nothing is sent twice.
+# --------------------------------------------------------------------------- #
+
+ANSWER = "/api/plane/decisions/d-1/resolve"
+NEW = "/api/plane/decisions/external"
+DEC_OK = {"ok": True, "ref_sync": None, "message": "ok",
+          "decision": {"decision_id": "d-1", "revision": 6, "status": "answered"}}
+
+
+def _posts(fake, path):
+    return [(p, b) for m, p, b in fake.seen if m == "POST" and p.endswith(path)]
+
+
+def test_decision_answer_sends_ordinal_revision_request_id_and_source(fake):
+    fake.on("POST", ANSWER, (200, DEC_OK))
+    code, out, _ = _go("decision", _planner(fake.url), sub="answer", decision="d-1",
+                       chosen=2, revision=5, ref="thr-1", session="s6451-hx")
+    assert code == 0
+    ((path, body),) = _posts(fake, ANSWER)
+    assert path == "/w/ws%20one" + ANSWER
+    assert body["chosen"] == 2
+    assert body["expected_revision"] == 5
+    assert body["source"] == {"session": "s6451-hx", "ref": "thr-1"}
+    assert len(body["request_id"]) == 32
+    assert "answered: option 2, revision 6" in out[0]
+
+
+def test_decision_answer_409_exits_10_once_and_sends_nothing_more(fake):
+    fake.on("POST", ANSWER, (409, {"ok": False, "error": "선택 상태가 변경되었습니다.",
+                                   "revision": 6, "chosen": 1}))
+    code, out, _ = _go("decision", _planner(fake.url), sub="answer", decision="d-1",
+                       chosen=2, revision=5, ref="thr-1", session="s6451-hx")
+    assert code == milestone_gds6.EXIT_DECISION_CONFLICT == 10
+    assert len(_posts(fake, ANSWER)) == 1, "a 409 is not retried"
+    assert "current:" in out[1] and '"revision": 6' in out[1]
+
+
+def test_decision_answer_same_inputs_give_the_same_request_id(fake):
+    fake.on("POST", ANSWER, (200, DEC_OK))
+    for _ in range(2):
+        _go("decision", _planner(fake.url), sub="answer", decision="d-1",
+            chosen=2, revision=5, ref="thr-1", session="s6451-hx")
+    first, second = [b["request_id"] for _, b in _posts(fake, ANSWER)]
+    assert first == second, "a retried answer must replay, not make a new one"
+
+
+def test_decision_new_sends_the_scheduler_card_and_prints_the_id(fake):
+    fake.on("POST", NEW, (201, {"ok": True, "decision": {"decision_id": "d-9", "revision": 1}}))
+    code, out, _ = _go("decision", _planner(fake.url), sub="new", question="어느 순서로 열까?",
+                       options=[("A", "앞부터"), ("B", "뒤부터")], rules=["L-1"],
+                       ref="msg-7", session="s6451-hx")
+    assert code == 0
+    ((_, body),) = _posts(fake, NEW)
+    assert body["source"] == "스케줄러"
+    assert body["question"] == "어느 순서로 열까?"
+    assert body["options"] == [{"label": "A", "proposal": "앞부터"},
+                               {"label": "B", "proposal": "뒤부터"}]
+    assert body["refs"] == ["L-1"]
+    assert body["evidence"] == "msg-7" and body["reporter"] == "s6451-hx"
+    assert body["source_session"] == "s6451-hx"
+    assert "decision d-9 revision 1" in out[0]
+
+
+def test_decision_new_replay_is_200_and_keeps_the_same_request_id(fake):
+    fake.on("POST", NEW, (201, {"ok": True, "decision": {"decision_id": "d-9", "revision": 1}}),
+            (200, {"ok": True, "replayed": True,
+                   "decision": {"decision_id": "d-9", "revision": 1}}))
+    kw = dict(sub="new", question="q?", options=[("A", "a"), ("B", "b")], rules=["L-1"],
+              ref="msg-7", session="s6451-hx")
+    _, first_out, _ = _go("decision", _planner(fake.url), **kw)
+    code, second_out, _ = _go("decision", _planner(fake.url), **kw)
+    bodies = [b for _, b in _posts(fake, NEW)]
+    assert bodies[0]["create_request_id"] == bodies[1]["create_request_id"]
+    assert code == 0 and "(replayed)" in second_out[0] and "(replayed)" not in first_out[0]
+
+
+def test_decision_new_409_exits_10(fake):
+    fake.on("POST", NEW, (409, {"ok": False, "error": "같은 질문이 열려 있습니다."}))
+    code, out, _ = _go("decision", _planner(fake.url), sub="new", question="q?",
+                       options=[("A", "a"), ("B", "b")], rules=["L-1"],
+                       ref="msg-7", session="s6451-hx")
+    assert code == milestone_gds6.EXIT_DECISION_CONFLICT
+    assert "같은 질문이 열려 있습니다." in out[0]
+
+
+@pytest.mark.parametrize("sub,opts", [
+    ("answer", dict(decision="d-1", chosen=2, ref="thr-1", session="s")),          # no revision
+    ("answer", dict(decision="d-1", revision=5, ref="thr-1", session="s")),       # no option
+    ("answer", dict(decision="d-1", chosen=2, revision=5, session="s")),          # no ref
+    ("new", dict(options=[("A", "a"), ("B", "b")], rules=["L-1"], ref="m", session="s")),
+    ("new", dict(question="q?", options=[("A", "a"), ("B", "b")], ref="m", session="s")),
+    ("new", dict(question="q?", rules=["L-1"], options=[("A", "a")], ref="m", session="s")),
+    ("new", dict(question="q?", options=[("A", "a"), ("B", "b")], rules=["L-1"], session="s")),
+    ("answer", dict(decision="d-1", chosen=2, revision=5, ref="thr-1")),          # no session
+    ("bogus", dict(ref="m", session="s")),
+])
+def test_decision_usage_errors_send_nothing(fake, sub, opts):
+    code, _, err = _go("decision", _planner(fake.url), sub=sub, **opts)
+    assert code == 64
+    assert fake.seen == []
+
+
+def test_the_contract_admits_only_the_two_decision_writes():
+    assert milestone_gds6.call  # the write client is the module under test
+    assert any(m == "POST" and p.match(NEW) for m, p in milestone_gds6.CONTRACT)
+    assert any(m == "POST" and p.match(ANSWER) for m, p in milestone_gds6.CONTRACT)
+    with pytest.raises(ValueError):
+        milestone_gds6.call("http://gds6.invalid", "ws", "GET", ANSWER)
+    with pytest.raises(ValueError):
+        milestone_gds6.call("http://gds6.invalid", "ws", "POST", "/api/plane/decisions/d-1")
+
+
+def test_decision_verb_parses_and_runs_through_the_cli(fake, monkeypatch, capsys):
+    from claude_launcher import cli_milestone, milestone
+    monkeypatch.setattr(milestone, "CliBoard", lambda root: object())
+    monkeypatch.setattr(milestone, "find_epic", lambda board, spec: {"id": "e1"})
+    monkeypatch.setattr(milestone, "planner_of", lambda board, epic: _planner(fake.url))
+    monkeypatch.setenv("CLAUNCH_SESSION", "s6451-hx")
+    fake.on("POST", ANSWER, (200, DEC_OK))
+    fake.on("POST", NEW, (201, {"ok": True, "decision": {"decision_id": "d-9", "revision": 1}}))
+    import argparse
+    p = argparse.ArgumentParser()
+    cli_milestone.register(p.add_subparsers(dest="cmd"))
+    args = p.parse_args(["milestone", "gds6", "--spec", "sz", "decision", "answer",
+                         "--decision", "d-1", "--option", "2", "--revision", "5",
+                         "--ref", "thr-1"])
+    assert args.func(args) == 0
+    args = p.parse_args(["milestone", "gds6", "--spec", "sz", "decision", "new",
+                         "--question", "q?", "--option", "A=a", "--option", "B=b",
+                         "--rule", "L-1", "--ref", "msg-7"])
+    assert args.func(args) == 0
+    assert "decision d-9 revision 1" in capsys.readouterr().out
+    args = p.parse_args(["milestone", "gds6", "--spec", "sz", "decision", "new",
+                         "--question", "q?", "--option", "no-equals", "--rule", "L-1",
+                         "--ref", "msg-7"])
+    assert args.func(args) == 64
+
+
+def test_decision_new_option_without_a_proposal_is_a_usage_error(fake, monkeypatch):
+    from claude_launcher import cli_milestone, milestone
+    monkeypatch.setattr(milestone, "CliBoard", lambda root: object())
+    monkeypatch.setattr(milestone, "find_epic", lambda board, spec: {"id": "e1"})
+    monkeypatch.setattr(milestone, "planner_of", lambda board, epic: _planner(fake.url))
+    monkeypatch.setenv("CLAUNCH_SESSION", "s6451-hx")
+    import argparse
+    p = argparse.ArgumentParser()
+    cli_milestone.register(p.add_subparsers(dest="cmd"))
+    args = p.parse_args(["milestone", "gds6", "--spec", "sz", "decision", "new",
+                         "--question", "q?", "--option", "A=", "--option", "B=b",
+                         "--rule", "L-1", "--ref", "msg-7"])
+    assert args.func(args) == 64
+    assert fake.seen == []
