@@ -439,7 +439,7 @@ def planner_of(board, epic: str) -> dict:
 #: is the import's and is not edited here.
 PLANNER_EDITABLE = ("candidate_test", "command", "server",
                     "base_branch", "integration_branch", "landing", "build_command",
-                    "remote", "excluded_globs", "shared_globs")
+                    "remote", "excluded_globs", "shared_globs", "play_check_command")
 PLANNER_CHANGED = "PLANNER CHANGED"
 #: The planner keys that hold a glob list: ``--add`` appends to them.
 PLANNER_LISTS = ("excluded_globs", "shared_globs")
@@ -3551,8 +3551,10 @@ def _item_state(item: dict, texts: List[str]) -> dict:
     """``item`` with its state from the scope's comment texts: ``waived``
     once a ``PLAY WAIVED`` names it; else the last of its ``PLAY VERIFIED``
     / ``PLAY FAILED`` records decides ``verified`` or ``failed``; else
-    ``open``. ``followups`` are the scopes its failures made."""
-    state, head, followups, waived = "open", "", [], None
+    ``open``. ``followups`` are the scopes its failures made; ``failures``
+    counts its ``PLAY FAILED`` records (the scheduler's play-fail limit,
+    claunch-hj97k.3)."""
+    state, head, followups, waived, nfailed = "open", "", [], None, 0
     for t in texts:
         m = _WAIVED_LINE.match(t)
         if m and m.group(1) == item["id"]:
@@ -3565,11 +3567,12 @@ def _item_state(item: dict, texts: List[str]) -> dict:
         m = _PLAY_FAILED_LINE.match(t)
         if m and m.group(2) == item["id"]:
             state, head = "failed", m.group(1)
+            nfailed += 1
             followups += _FOLLOWUP_LINE.findall(t)
     if waived is not None:
         state = "waived"
     return {**item, "state": state, "head": head, "followups": followups,
-            "open": state in ("open", "failed")}
+            "failures": nfailed, "open": state in ("open", "failed")}
 
 
 def verify_items(board, name: str, *, everything: bool = False) -> List[dict]:
@@ -3752,6 +3755,369 @@ def waive_verify(board, name: str, item_id: str, *, why: str, by: str) -> dict:
     board.comment(item["scope"], f"{PLAY_WAIVED}: {item_id} (by {by.strip()}): "
                                  f"{' '.join(why.split())}")
     return {"item": item_id, "waived": True, "state": "waived", "scope": item["scope"]}
+
+
+# --------------------------------------------------------------------------- #
+# the verifier (claunch-hj97k.3): what it checks, where, and how a play-check
+# result reads against the open items
+# --------------------------------------------------------------------------- #
+
+#: Epic comment the verifier leaves after judging one play-check result:
+#: ``PLAY CHECK RUN @ <head>: <status> ...`` with the counts and, when the
+#: result confirmed nothing, why.
+PLAY_CHECK_RUN = "PLAY CHECK RUN"
+#: The branch of the verifier's own checkout of the integration HEAD.
+VERIFY_BRANCH = "milestone/{name}-verify"
+#: Play-check statuses whose tests[] decide nothing: the run did not finish
+#: (``timeout`` -- its finished tests are evidence only), matched no test
+#: (``no_tests``), broke (``error``), or could not build the editor
+#: (``build_failed``). Every item stays open (``missing``).
+PLAY_CHECK_UNCONFIRMED = ("timeout", "no_tests", "error", "build_failed")
+#: The statuses whose tests[] are read item by item.
+PLAY_CHECK_DECIDED = ("passed", "failed")
+#: What a judged item comes out as: recorded as passed / failed, left open
+#: (``missing``), read by the verifier from a dump output (``judge``), or a
+#: screenshot card for a person (``visual``).
+JUDGE_VERDICTS = ("passed", "failed", "missing", "judge", "visual")
+#: The placeholder a ``play_check_command`` may carry for the dump commands
+#: of the open ``dump:`` items: replaced by `` --exec "<command>"`` per item.
+EXEC_PLACEHOLDER = "{exec}"
+
+
+def verify_branch(name: str) -> str:
+    return VERIFY_BRANCH.format(name=name)
+
+
+def play_check_target(board, name: str) -> dict:
+    """What the verifier checks: the integration branch's HEAD in the
+    planner's repository, the epic's ``play_check_command`` and the open
+    verify items. ``ready`` is false -- with ``why`` -- when the epic records
+    a ``build_command`` and that HEAD has no ``ENGINE BUILD passed`` (the
+    check runs only on a built HEAD), or the branch does not exist. No
+    ``play_check_command`` is ``command: ""``: the check is not run
+    (``not-run``) and the items stay open. Reads only."""
+    epic = find_epic(board, name)["id"]
+    planner = planner_of(board, epic)
+    repo, branch = str(planner.get("repo") or ""), str(planner.get("integration_branch") or "")
+    command = str(planner.get("play_check_command") or "").strip()
+    items = verify_items(board, name)
+    out = {"epic": epic, "branch": branch, "verify_branch": verify_branch(name),
+           "command": command, "open": len(items),
+           "kinds": {k: sum(1 for i in items if i["kind"] == k) for k in VERIFY_KINDS},
+           "head": "", "build": "", "ready": False, "why": ""}
+    if not (repo and branch):
+        return {**out, "why": "planner: repo and integration_branch are required"}
+    head = _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}",
+                check=False).stdout.strip()
+    if not head:
+        return {**out, "why": f"{repo}: no branch {branch} (nothing integrated yet)"}
+    out["head"] = head
+    if not str(planner.get("build_command") or "").strip():
+        out["build"] = "not-run"
+    else:
+        recs = _build_records(board, epic, head)
+        last = recs[-1] if recs else ""
+        out["build"] = ("passed" if last.startswith(f"{ENGINE_BUILD} passed")
+                        else "failed" if last else "none")
+        if out["build"] != "passed":
+            return {**out, "why": f"no {ENGINE_BUILD} passed @ {head} (build {out['build']}): "
+                                  "the play check runs on a built HEAD"}
+    if not command:
+        return {**out, "ready": True, "result": "not-run",
+                "why": "the epic records no play_check_command: the items stay open"}
+    return {**out, "ready": True}
+
+
+def verify_checkout(board, name: str, *, head: str, path: str = "") -> dict:
+    """The verifier's own checkout of the planner's repository on branch
+    :func:`verify_branch`, moved to ``head`` (a full SHA of the integration
+    branch). ``path`` defaults to ``<repo worktrees dir>/milestone-<name>-
+    verify``, beside the repository's other claunch worktrees (the create
+    hook's block clone works only on the repository's volume). An existing
+    checkout of that branch is moved with ``reset --hard`` unless it has
+    tracked changes (refused: a person's edit there is not thrown away);
+    another branch there is refused. Nothing is pushed."""
+    from pathlib import Path
+
+    from . import worktree as worktree_mod
+
+    epic = find_epic(board, name)["id"]
+    planner = planner_of(board, epic)
+    repo = str(planner.get("repo") or "")
+    if not repo:
+        raise MilestoneError("planner: repo is required")
+    head = str(head or "").strip().lower()
+    if not re.match(r"^[0-9a-f]{40}$", head):
+        raise MilestoneError(f"--head {head!r}: the full SHA the check runs on "
+                             "(claunch milestone verify target)")
+    if not _git(repo, "cat-file", "-e", f"{head}^{{commit}}", check=False).returncode == 0:
+        raise MilestoneError(f"{repo}: no commit {head}")
+    branch = verify_branch(name)
+    if not path:
+        root = worktree_mod.repo_root(repo) or Path(repo)
+        wdir = worktree_mod.worktrees_dir(Path(root))
+        wdir.mkdir(parents=True, exist_ok=True)
+        worktree_mod.hide_worktrees(Path(root))
+        path = str(wdir / ("milestone-" + re.sub(r"[^A-Za-z0-9._-]+", "-", name) + "-verify"))
+    path = os.path.abspath(path)
+    if os.path.isdir(path) and os.listdir(path):
+        have = _git(path, "symbolic-ref", "--short", "HEAD", check=False).stdout.strip()
+        if have != branch:
+            raise MilestoneError(f"{path}: exists and is not a checkout of {branch} "
+                                 f"(HEAD {have or 'detached/none'})")
+        dirty = _git(path, "status", "--porcelain", "--untracked-files=no").stdout.strip()
+        before = _git(path, "rev-parse", "HEAD").stdout.strip()
+        if dirty and before != head:
+            raise MilestoneError(f"{path}: tracked changes in the verify checkout; "
+                                 f"not moved to {head[:12]}:\n{_tail(dirty, 10)}")
+        if before != head:
+            _git(path, "reset", "--quiet", "--hard", head)
+        created = False
+    else:
+        exists = _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}",
+                      check=False).returncode == 0
+        if exists:
+            _git(repo, "branch", "--force", branch, head)
+        _checkout(repo, path, branch, new_branch=not exists, start="" if exists else head)
+        before, created = "", True
+    now = _git(path, "rev-parse", "HEAD").stdout.strip()
+    return {"worktree": path, "branch": branch, "head": now, "moved": before != now,
+            "created": created}
+
+
+def play_check_command(command: str, items: List[dict]) -> str:
+    """``command`` with :data:`EXEC_PLACEHOLDER` replaced by one
+    `` --exec "<command>"`` per open ``dump:`` item (none: the placeholder
+    goes away). A command without the placeholder runs as written."""
+    if EXEC_PLACEHOLDER not in command:
+        return command
+    cmds = list(dict.fromkeys(i["arg"] for i in items if i["kind"] == "dump" and i.get("arg")))
+    execs = "".join(' --exec "' + c.replace('"', '\\"') + '"' for c in cmds)
+    return command.replace(EXEC_PLACEHOLDER, execs.strip())
+
+
+def read_play_check(text: str) -> dict:
+    """The result JSON of one play check from the command's output: the
+    whole text when it parses, else the last line-start ``{`` from which the
+    rest parses (a command that logs before its JSON). Nothing readable is a
+    synthetic ``error`` result, so the items stay open."""
+    raw = str(text or "").strip()
+    starts = [0] + [m.start() + 1 for m in re.finditer(r"\n\{", raw)]
+    for at in sorted(set(starts)):
+        try:
+            got = json.loads(raw[at:])
+        except ValueError:
+            continue
+        if isinstance(got, dict):
+            return got
+    return {"schema": 1, "ok": False, "status": "error", "head": None, "tests": [],
+            "dumps": [], "error": "no result JSON in the play check's output: "
+                                  + (_tail(raw, 5) or "(empty)")}
+
+
+def run_play_check(board, name: str, *, worktree: str, out: str,
+                   timeout: int = 4 * 3600) -> dict:
+    """Run the epic's ``play_check_command`` in the verifier's checkout
+    ``worktree`` (:func:`play_check_command` fills ``{exec}`` from the open
+    dump items) and write its result JSON to ``out`` (:func:`read_play_check`:
+    output with no result JSON is an ``error`` result). No command is
+    ``not-run``: nothing runs, nothing is written. The board is not written
+    here -- ``verify judge`` reads ``out``."""
+    epic = find_epic(board, name)["id"]
+    command = str(planner_of(board, epic).get("play_check_command") or "").strip()
+    head = _git(worktree, "rev-parse", "HEAD").stdout.strip()
+    if not command:
+        return {"result": "not-run", "head": head,
+                "why": "the epic records no play_check_command: the items stay open"}
+    cmd = play_check_command(command, verify_items(board, name))
+    proc = _run_test(cmd, worktree, timeout)
+    result = read_play_check(proc.stdout or "")
+    if proc.returncode not in (0, 1, 2, 3) and result.get("status") in PLAY_CHECK_DECIDED:
+        result = {**result, "status": "error",
+                  "error": f"exit {proc.returncode} with status {result.get('status')}"}
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    with open(out, "w", encoding="utf-8") as fh:
+        json.dump(result, fh, ensure_ascii=False, indent=2)
+    return {"result": "ran", "command": cmd, "exit": proc.returncode, "head": head,
+            "status": result.get("status"), "out": os.path.abspath(out),
+            **({"stderr": _tail(proc.stderr or "", 20)} if proc.returncode else {})}
+
+
+def _same_head(a, b) -> bool:
+    a, b = str(a or "").strip().lower(), str(b or "").strip().lower()
+    return bool(a and b and _HEAD.match(a) and _HEAD.match(b)) and _same_commit(a, b)
+
+
+def judge_play_check(items: List[dict], result: dict, *, head: str) -> dict:
+    """Read one play-check result (schema 1, unreal-setup-dtk) against the
+    open verify ``items`` for the integration HEAD ``head``. Pure: writes
+    nothing.
+
+    Each item comes out as one of :data:`JUDGE_VERDICTS`:
+
+    * ``automation:<test>`` -- the ``tests[]`` row whose ``name`` is exactly
+      ``<test>`` decides: ``passed`` / ``failed``; ``skipped``, no row, or two
+      rows that disagree is ``missing``.
+    * ``dump:<command>`` -- the ``dumps[]`` row whose ``command`` is exactly
+      ``<command>`` is ``judge`` (the verifier reads its output; a dump shows
+      static values only, never the runtime of the test run); none is
+      ``missing``.
+    * ``visual`` -- always ``visual`` (a screenshot card, outside the play
+      check).
+
+    The whole result confirms nothing -- every automation and dump item
+    ``missing``, with ``unconfirmed`` saying why -- when its ``head`` is not
+    ``head`` or its ``status`` is one of :data:`PLAY_CHECK_UNCONFIRMED` (a
+    ``timeout`` result's finished tests are kept as ``partial`` evidence
+    only). ``build_mismatch`` is set on ``build_failed``: the engine build
+    passed at that HEAD and the play check's own editor build did not, so the
+    two build different targets -- the scheduler reports it apart."""
+    head = str(head or "").strip().lower()
+    status = str(result.get("status") or "")
+    rhead = str(result.get("head") or "")
+    why = ""
+    if not _same_head(rhead, head):
+        why = f"result head {rhead or '(none)'} is not the target HEAD {head}"
+    elif status not in PLAY_CHECK_DECIDED:
+        detail = str(result.get("error") or "").strip()
+        why = (f"status {status or '(none)'}" + (f": {detail}" if detail else "")
+               + ("" if status in PLAY_CHECK_UNCONFIRMED else " (not a known status)"))
+    tests: Dict[str, List[dict]] = {}
+    for t in result.get("tests") or []:
+        if isinstance(t, dict) and isinstance(t.get("name"), str):
+            tests.setdefault(t["name"], []).append(t)
+    dumps: Dict[str, dict] = {}
+    for d in result.get("dumps") or []:
+        if isinstance(d, dict) and isinstance(d.get("command"), str):
+            dumps.setdefault(d["command"], d)
+    out: List[dict] = []
+    for item in items:
+        row = {"id": item["id"], "scope": item.get("scope", ""), "what": item.get("what", ""),
+               "method": item.get("method") or verify_method(item), "kind": item["kind"],
+               "failures": int(item.get("failures") or 0)}
+        if item["kind"] == "visual":
+            out.append({**row, "verdict": "visual", "why": "a person checks the screen"})
+            continue
+        if item["kind"] == "dump":
+            d = dumps.get(item["arg"])
+            if why:
+                out.append({**row, "verdict": "missing", "why": why})
+            elif d is None:
+                out.append({**row, "verdict": "missing",
+                            "why": f"no dumps[] row for command {item['arg']!r}"})
+            else:
+                out.append({**row, "verdict": "judge", "output": str(d.get("output") or ""),
+                            "why": "read the dump output: static values only"})
+            continue
+        rows = tests.get(item["arg"], [])
+        results = {str(r.get("result") or "") for r in rows}
+        if why:
+            partial = [f"{r.get('name')}: {r.get('result')}" for r in rows]
+            out.append({**row, "verdict": "missing", "why": why,
+                        **({"partial": partial} if partial else {})})
+        elif not rows:
+            out.append({**row, "verdict": "missing",
+                        "why": f"no tests[] row named exactly {item['arg']!r}"})
+        elif len(results) > 1:
+            out.append({**row, "verdict": "missing",
+                        "why": f"{len(rows)} tests[] rows named {item['arg']!r} disagree: "
+                               + ", ".join(sorted(results))})
+        elif results <= {"passed", "failed"}:
+            r = rows[0]
+            verdict = r["result"]
+            evidence = (f"play-check {status} @ {head}: {r['name']} {verdict}"
+                        + (f" ({r.get('seconds')}s)" if r.get("seconds") is not None else "")
+                        + (f"\n- detail: {r.get('detail')}" if r.get("detail") else "")
+                        + (f"\n- log: {r.get('log')}" if r.get("log") else "")
+                        + (f"\n- report: {result.get('report_dir')}"
+                           if result.get("report_dir") else ""))
+            out.append({**row, "verdict": verdict, "evidence": evidence,
+                        "why": f"tests[] row {r['name']!r} {verdict}"})
+        else:
+            out.append({**row, "verdict": "missing",
+                        "why": f"tests[] row {item['arg']!r} is {', '.join(sorted(results))}"})
+    counts = {v: sum(1 for r in out if r["verdict"] == v) for v in JUDGE_VERDICTS}
+    return {"head": head, "result_head": rhead, "status": status,
+            "unconfirmed": why, "build_mismatch": status == "build_failed",
+            "items": out, "counts": counts}
+
+
+def play_check_line(judged: dict) -> str:
+    """The ``PLAY CHECK RUN`` epic comment of one judged result."""
+    c = judged["counts"]
+    lines = [f"{PLAY_CHECK_RUN} @ {judged['head']}: {judged['status'] or '(no status)'} -- "
+             + ", ".join(f"{k} {c[k]}" for k in JUDGE_VERDICTS)]
+    if judged["unconfirmed"]:
+        lines.append(f"- unconfirmed: {judged['unconfirmed']} (모든 automation·dump 항목은 "
+                     "미확인으로 남는다)")
+    if judged["build_mismatch"]:
+        lines.append(f"- build mismatch: {ENGINE_BUILD} passed 인 HEAD 에서 play-check 의 "
+                     "에디터 빌드가 실패했다 -- 두 빌드의 대상이 다르다")
+    for r in judged["items"]:
+        if r["verdict"] in ("missing", "failed"):
+            lines.append(f"- {r['verdict']}: {r['id']} ({r['method']}): {r['why']}")
+    return "\n".join(lines)
+
+
+def judge_and_record(board, name: str, result: dict, *, head: str, post: bool = False,
+                     record: bool = False, by: str = "") -> dict:
+    """:func:`judge_play_check` over the milestone's open items; ``record``
+    writes each ``passed`` / ``failed`` automation verdict through
+    :func:`record_verify` (one that the board refuses is reported in
+    ``errors``, the rest still go) and implies ``post``, which leaves the
+    :func:`play_check_line` comment on the epic. ``missing``, ``judge`` and
+    ``visual`` items are never recorded here."""
+    items = verify_items(board, name)
+    judged = judge_play_check(items, result, head=head)
+    recorded, errors = [], []
+    if record:
+        for r in judged["items"]:
+            if r["verdict"] not in VERIFY_RESULTS:
+                continue
+            try:
+                got = record_verify(board, name, r["id"], r["verdict"], head=head,
+                                    evidence=r["evidence"], by=by)
+                recorded.append({"item": r["id"], "result": r["verdict"],
+                                 "repeat": got.get("repeat", False),
+                                 **({"followup": got["followup"]} if got.get("followup")
+                                    else {})})
+            except MilestoneError as exc:
+                errors.append({"item": r["id"], "error": str(exc)})
+    if record or post:
+        board.comment(find_epic(board, name)["id"], play_check_line(judged))
+    return {**judged, "recorded": recorded, "errors": errors, "posted": bool(record or post)}
+
+
+def verify_next(board, name: str, *, fail_limit: int) -> dict:
+    """Where the scheduler goes after the verifier's report (claunch-hj97k.3),
+    read from the board: ``ask`` when an open item has failed ``fail_limit``
+    times or more (a PLAY FAILED never counts toward the defer limit, so the
+    same failure would go round without a person); else ``dispatch`` when an
+    open item has a follow-up scope still open (its ``play-of`` scope is work
+    to dispatch, and the check runs again after it lands); else ``confirm``
+    (what is left -- missing, dump, visual, a failure whose follow-up is
+    closed -- goes on the confirm request). Reads only."""
+    if int(fail_limit) < 1:
+        raise MilestoneError(f"--fail-limit {fail_limit}: 1 or more")
+    items = verify_items(board, name)
+    failed = [i for i in items if i["state"] == "failed"]
+    over = [i["id"] for i in failed if int(i.get("failures") or 0) >= int(fail_limit)]
+    pending = [i["id"] for i in failed
+               if any(_still_open(board, f) for f in _followups_of(board, name, i))]
+    nxt = "ask" if over else "dispatch" if pending else "confirm"
+    return {"next": nxt, "open": len(items), "failed": [i["id"] for i in failed],
+            "over_limit": over, "followup_open": pending,
+            "kinds": {k: sum(1 for i in items if i["kind"] == k) for k in VERIFY_KINDS}}
+
+
+def _followups_of(board, name: str, item: dict) -> List[str]:
+    """The follow-up scopes of a failed item: the ones its PLAY FAILED lines
+    name and the ones labelled ``play-of:<item>`` (a follow-up whose PLAY
+    FAILED line was never written)."""
+    epic = find_epic(board, name)["id"]
+    labelled = [r["id"] for r in children(board, name, epic)
+                if f"{LABEL_PLAY_OF}{item['id']}" in _labels(r)]
+    return list(dict.fromkeys(list(item.get("followups") or []) + labelled))
 
 
 # --------------------------------------------------------------------------- #
