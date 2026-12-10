@@ -525,3 +525,31 @@ def test_the_cli_files_and_does_not_wait(home, monkeypatch, capsys):
     assert cli.main(["execute-request", "milestone.export", "--arg", "spec=m1"]) == 64
     assert len(posted) == 1
     assert "directly" in capsys.readouterr().err
+
+
+def test_milestone_export_argv_parses_with_the_real_cli(home, tmp_path):
+    """The argv the daemon runs is one the CLI's own parser takes, with every
+    field landing on its option (the executor is never faked here)."""
+    from claude_launcher import cli
+
+    act = execute_gate.action("milestone.export")
+    args = execute_gate.normalise(act, {"spec": "m1", "milestone": "M2",
+                                        "server": "http://gds6:8080", "frames": "a,b",
+                                        "drop_unincluded": True})
+    argv = act.command(args, str(tmp_path), tmp_path / "x1")
+    assert argv[1:3] == ["-m", "claude_launcher.cli"]
+    parser = cli.build_parser(argv[3:])
+    # TODO(claunch-8p9oy): drop once this branch is rebased on claunch-y1m97,
+    # which adds `milestone gds6 export`; this branch lands after it.
+    try:
+        parser.parse_args(["milestone", "gds6", "export", "--spec=m1"])
+    except SystemExit:
+        pytest.skip("this base has no `milestone gds6 export` yet (claunch-y1m97)")
+    try:
+        ns = parser.parse_args(argv[3:])
+    except SystemExit:
+        pytest.fail(f"the CLI refused {argv[3:]}")
+    assert (ns.op, ns.spec, ns.board, ns.milestone, ns.server, ns.frames,
+            ns.drop_unincluded, ns.out) == (
+        "export", "m1", str(tmp_path), "M2", "http://gds6:8080", "a,b", True,
+        str(tmp_path / "x1" / "spec.yaml"))
