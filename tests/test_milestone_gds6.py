@@ -729,25 +729,34 @@ def test_export_passes_server_frames_and_drop_unincluded_as_query(fake):
 PENDING = [{"decision_id": "dec-7", "revision": 2, "question": "범위?", "options": ["a", "b"]}]
 
 
-def test_export_summary_passes_pending_decisions_through_as_gds6_sent_them(fake):
-    fake.on("GET", "/api/milestones", (200, {"milestones": [], "pending_decisions": PENDING}))
-    fake.on("GET", "/api/milestone-spec/M1", (200, EXPORT_200))
+def test_export_prints_the_envelope_pending_decisions_and_makes_one_request(fake):
+    fake.on("GET", "/api/milestone-spec/M1",
+            (200, {**EXPORT_200, "pending_decisions": PENDING}))
     code, out, err = _go("export", _planner(fake.url))
     assert code == 0
     assert out == ["milestone: M1\nscopes:\n  - id: s-1"]
     line = next(x for x in err if x.startswith("pending_decisions: "))
     assert json.loads(line[len("pending_decisions: "):]) == PENDING
     assert not any(x.startswith("pending_decisions_error") for x in err)
-    assert fake.paths()[0] == ("GET", "/api/milestones?preds=1")
-    assert fake.seen[-1][1].startswith("/w/ws%20one/api/milestone-spec/M1")
+    assert fake.paths() == [("GET", "/api/milestone-spec/M1?format=json")]
 
 
-def test_export_surfaces_pending_decisions_error_when_the_preds_read_fails(fake):
+def test_export_prints_pending_decisions_error_even_with_an_empty_list(fake):
+    fake.on("GET", "/api/milestone-spec/M1",
+            (200, {**EXPORT_200, "pending_decisions": [],
+                   "pending_decisions_error": "plane unreadable"}))
+    code, _, err = _go("export", _planner(fake.url))
+    assert code == 0
+    assert "pending_decisions: []" in err
+    assert "pending_decisions_error: plane unreadable" in err
+
+
+def test_export_from_an_older_gds6_prints_pending_decisions_as_absent(fake):
     fake.on("GET", "/api/milestone-spec/M1", (200, EXPORT_200))
-    code, out, err = _go("export", _planner(fake.url))
-    assert code == 0 and out
-    assert any(x.startswith("pending_decisions_error: refused") for x in err)
-    assert not any(x.startswith("pending_decisions: ") for x in err)
+    code, _, err = _go("export", _planner(fake.url))
+    assert code == 0
+    assert "pending_decisions: (absent from the answer)" in err
+    assert not any(x.startswith("pending_decisions_error") for x in err)
 
 
 def test_spec_409_prints_gds6_error_and_exits_8(fake):

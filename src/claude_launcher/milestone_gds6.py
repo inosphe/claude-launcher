@@ -94,19 +94,21 @@ def _listed(items, key: str) -> str:
     return f"{len(rows)} ({', '.join(rows)})" if rows else "0"
 
 
-def _pending_decisions(conn: dict, opener) -> list:
-    """The summary lines for the workspace's ``pending_decisions``, passed
-    through as gds6 sends them (claunch-by2wu). Read without the cache (ttl 0)
-    so the export never prints an old list. A failed read prints
-    ``pending_decisions_error`` in place of the list."""
-    got = planner_http.milestone_preds(conn, opener=opener, ttl=0)
-    if got["state"] != "ok":
-        return [f"pending_decisions_error: {got['state']}: {got.get('error') or ''}"]
-    body = got["body"] or {}
-    if "pending_decisions" not in body:
+def _pending_lines(data: dict) -> list:
+    """The summary lines for the export envelope's ``pending_decisions`` and
+    ``pending_decisions_error`` (claunch-by2wu). gds6 sends both keys in the
+    same envelope; an error is printed even when the list is empty, so an
+    unreadable plane is never read as "no pending decisions". An envelope with
+    neither key comes from an older gds6 and is printed as absent."""
+    if "pending_decisions" not in data and "pending_decisions_error" not in data:
         return ["pending_decisions: (absent from the answer)"]
-    return ["pending_decisions: "
-            + json.dumps(body["pending_decisions"], ensure_ascii=False)]
+    lines = []
+    if "pending_decisions" in data:
+        lines.append("pending_decisions: "
+                     + json.dumps(data["pending_decisions"], ensure_ascii=False))
+    if data.get("pending_decisions_error"):
+        lines.append(f"pending_decisions_error: {data['pending_decisions_error']}")
+    return lines
 
 
 def export(conn: dict, milestone: str, out: Out, err: Out, *, dest: str = "",
@@ -117,8 +119,8 @@ def export(conn: dict, milestone: str, out: Out, err: Out, *, dest: str = "",
     records the export; the server does both, and this op prints that effect.
     A 200 writes the yaml to ``dest`` (or prints it); a 409 prints gds6's
     error and returns :data:`EXIT_SPEC_CONFLICT`. Any other refusal (the 302
-    login answer included) is raised for :func:`run` to map. The workspace's
-    pending decisions are read first (``?preds=1``) and printed in the summary."""
+    login answer included) is raised for :func:`run` to map. The pending
+    decisions come in the same envelope and are printed in the summary."""
     path = "/api/milestone-spec/" + urllib.parse.quote(milestone, safe="")
     query = {"format": "json"}
     if server:
@@ -127,7 +129,6 @@ def export(conn: dict, milestone: str, out: Out, err: Out, *, dest: str = "",
         query["frames"] = frames
     if drop_unincluded:
         query["drop_unincluded"] = "1"
-    pending = _pending_decisions(conn, opener)
     try:
         data = call(conn["server"], conn["workspace"], "GET", path, None,
                     query=query, timeout=CALL_TIMEOUT, opener=opener)
@@ -153,7 +154,7 @@ def export(conn: dict, milestone: str, out: Out, err: Out, *, dest: str = "",
         f"dropped: {_listed(data.get('dropped'), 'frame_id')}",
         f"excluded: {_listed(data.get('excluded'), 'frame_id')}",
         f"warnings: {'; '.join(data.get('warnings') or []) or '0'}",
-    ] + pending
+    ] + _pending_lines(data)
     if dest:
         with open(dest, "wb") as fh:
             fh.write(raw)
