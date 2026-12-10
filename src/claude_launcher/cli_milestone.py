@@ -133,7 +133,7 @@ def _cmd_integrate(args) -> int:
         worker_sha=args.worker_sha, base_sha=args.base_sha, test_cmd=test,
         scratch=os.environ.get("CLAUNCH_SCRATCH") or None, partial=args.partial,
         limit=args.limit, timeout=args.timeout, unverified=args.unverified,
-        worker_ref=args.worker_ref,
+        worker_ref=args.worker_ref, verify=args.verify or (),
         remote=args.remote or milestone._remote(planner),
         checkout_root=milestone.checkout_root())
     _emit(args, {"ok": out["result"] == "merged", **out},
@@ -594,6 +594,45 @@ def _cmd_request(args) -> int:
     return 0
 
 
+#: ``verify waive`` refused by the permissions table (an agent; nothing written).
+WAIVE_REFUSED = 9
+
+
+@_run
+def _cmd_verify(args) -> int:
+    board = _board(args)
+    if args.verify_cmd == "list":
+        items = milestone.verify_items(board, args.spec, everything=args.all)
+        _emit(args, {"ok": True, "items": items, "open": sum(i["open"] for i in items)},
+              "\n".join(f"{i['id']} [{i['state']}] {i['method']} -- {i['what']}"
+                        + (f" (followup {', '.join(i['followups'])})" if i["followups"] else "")
+                        for i in items) or "(no open verify item)")
+        return 0
+    if args.verify_cmd == "record":
+        out = milestone.record_verify(
+            board, args.spec, args.item, args.result, head=args.head,
+            evidence=milestone.evidence_text(args.evidence),
+            paths=args.paths or [], by=args.by)
+        _emit(args, {"ok": True, **out},
+              f"{args.item}: {out['result']}"
+              + (" (repeat, nothing written)" if out.get("repeat") else "")
+              + (f" -> followup {out['followup']}" if out.get("followup") else ""))
+        return 0
+    from . import permissions
+    from .cli_spec import _actor
+    allowed, why = permissions.allows("milestone.verify.waive", _actor())
+    if not allowed:
+        if args.json:
+            print(json.dumps({"ok": False, "error": why, "refused": "permissions"},
+                             ensure_ascii=False))
+        print(f"error: {why}", file=sys.stderr)
+        return WAIVE_REFUSED
+    out = milestone.waive_verify(board, args.spec, args.item, why=args.why, by=args.by)
+    _emit(args, {"ok": True, **out}, f"{args.item}: waived"
+          + ("" if out["waived"] else " already (nothing written)"))
+    return 0
+
+
 def register(sub) -> None:
     p = sub.add_parser(
         "milestone",
@@ -612,6 +651,44 @@ def register(sub) -> None:
         return s
 
     verb("epic", _cmd_epic, "the milestone epic and its recorded planner block")
+    vp = msub.add_parser(
+        "verify", help="the verify items of merged scopes: list, record a play check's "
+                       "result, or waive one (a person's; exit 9 when the permissions "
+                       "table refuses it)")
+    vsub = vp.add_subparsers(dest="verify_cmd", required=True)
+
+    def vverb(name, helptext):
+        s = vsub.add_parser(name, help=helptext)
+        s.add_argument("--spec", required=True,
+                       help="the milestone spec's name (its epic is spec:<name>:milestone)")
+        s.add_argument("--board", default="",
+                       help="a directory inside the repository whose board holds "
+                            "the milestone (default: the current directory)")
+        s.add_argument("--json", action="store_true")
+        s.set_defaults(func=_cmd_verify)
+        return s
+
+    s = vverb("list", "the open verify items (open, or failed with its follow-up): "
+                      "item id, scope, method, merge sha, state")
+    s.add_argument("--all", action="store_true", help="the verified and waived ones too")
+    s = vverb("record", "record a play check: passed (PLAY VERIFIED) or failed (a play "
+                        "failure on the scope, uncounted, and a follow-up direct scope)")
+    s.add_argument("item", help="<scope>:<merge sha, 7>:v<n>")
+    s.add_argument("--result", required=True, choices=milestone.VERIFY_RESULTS)
+    s.add_argument("--head", required=True,
+                   help="the integration HEAD the check ran on")
+    s.add_argument("--evidence", required=True,
+                   help="what the check showed: text, or a file (its last "
+                        f"{milestone.EVIDENCE_LINES} lines go on the board)")
+    s.add_argument("--paths", nargs="*", default=[],
+                   help="failed: the follow-up's allowlist when the scope records none")
+    s.add_argument("--by", default=os.environ.get("CLAUNCH_SESSION", ""))
+    s = vverb("waive", "a person takes a verify item out of the play check "
+                       "(PLAY WAIVED); refused to an agent by permissions "
+                       "milestone.verify.waive (exit 9)")
+    s.add_argument("item", help="<scope>:<merge sha, 7>:v<n>")
+    s.add_argument("--why", required=True)
+    s.add_argument("--by", required=True, help="the person who waives it (recorded)")
     s = verb("state", _cmd_state, "what the scheduler does next: assign, wait, "
                                   "confirm or done")
     s.add_argument("--concurrency", type=int, default=milestone.DEFAULT_CONCURRENCY)
@@ -659,6 +736,11 @@ def register(sub) -> None:
     s.add_argument("--remote", default="",
                    help="the remote --worker-ref was pushed to (default: the planner's "
                         "remote, else origin)")
+    s.add_argument("--verify", action="append", default=[], metavar="ITEM",
+                   help="a verify item for the play check after the engine build "
+                        "(repeatable): \"<what>::automation:<test>\", "
+                        "\"<what>::dump:<command>\" or \"<what>::visual\"; written on "
+                        "MILESTONE MERGED (claunch milestone verify list)")
     s.add_argument("--limit", type=int, default=milestone.DEFAULT_FAIL_LIMIT)
     s.add_argument("--timeout", type=int, default=3600)
     s = verb("publish", _cmd_publish,

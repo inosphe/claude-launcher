@@ -74,8 +74,9 @@ argparse 오류는 2.
 | `ready` | 고정 조회의 결과 |
 | `workers [--session S] [--concurrency N]` | 스케줄러(기본 `CLAUNCH_SESSION`)의 살아 있는 자식 워커를 `idle`(열린 범위 없음)·`active`·`parked`(쥔 범위가 전부 decision·held)로 나누고, Fleet 위임이 카드 없이 더 허용하는 수 `room`(위임이 없으면 null)과 state 의 next·ready 를 함께 낸다(claunch-rlta1) |
 | `assign <범위> --to <워커> [--host <호스트>]` | ready 인 범위 하나에 assignee 와 배정 코멘트. 동시 수를 넘으면 거절. `--host` 면 `--to` 는 그 호스트의 sub-lead 이고 코멘트가 `MILESTONE ASSIGNED: <sub-lead> @ <호스트>` 다(10절) |
-| `integrate <범위> --worktree <dir> --worker-sha <sha> [--worker-ref <브랜치> [--remote <r>]] --base-sha <sha> [--partial] [--unverified <확인 못 한 것>] [--limit N]` | 병합 후보 시험과 병합(3절). 시험 명령은 에픽의 planner `candidate_test`(있으면 우선), 없으면 후보의 `.claunch/pool.yaml` `test` 에서 읽는다. `--partial` 은 기능 미완, `--unverified` 는 검증 환경 제한(9절). `--worker-ref` 면 그 브랜치를 fetch 해 끝이 `--worker-sha`(전체 SHA)와 같을 때만 진행한다(10절) |
+| `integrate <범위> --worktree <dir> --worker-sha <sha> [--worker-ref <브랜치> [--remote <r>]] --base-sha <sha> [--partial] [--unverified <확인 못 한 것>] [--verify <항목> ...] [--limit N]` | 병합 후보 시험과 병합(3절). 시험 명령은 에픽의 planner `candidate_test`(있으면 우선), 없으면 후보의 `.claunch/pool.yaml` `test` 에서 읽는다. `--partial` 은 기능 미완, `--unverified` 는 검증 환경 제한(9절), `--verify` 는 실행 확인 항목(13절). `--worker-ref` 면 그 브랜치를 fetch 해 끝이 `--worker-sha`(전체 SHA)와 같을 때만 진행한다(10절) |
 | `publish --workdir <dir> --branch <브랜치> [--sha <sha>] [--remote <r>] [--integration]` | 커밋 하나를 원격 브랜치에 올리고 `git ls-remote` 로 확인한다(10절). master·`main`·base_branch 는 거절, 통합 브랜치는 `--integration` 일 때만(fast-forward) |
+| `verify list\|record\|waive` | 병합된 범위의 확인 항목(13절). `record --result failed` 는 후속 직접 범위를 만들고 한도에 들지 않는 `play` 실패를 남긴다. `waive` 는 사람의 것이고 permissions 표가 에이전트를 거절하면 exit 9 |
 | `fail <범위> --kind worker\|candidate\|unreachable --detail ...` / `fail <범위> --retract --why <근거> [--by <누구>]` | 실패 하나 기록, 한도면 미룸. `--retract` 는 잘못 센 실패 한 건 철회(3절 5b) |
 | `decision <범위> --url <주소> [--reason ...]` / `--clear` | 결정 대기 표시와 해제. 해제가 라벨을 바꾸면 데몬을 거쳐 스케줄러를 깨운다(깨운 세션이 없으면 `warning:` 한 줄) |
 | `hold <범위> --reason <묻는 것>` / `--release [--reason <답 요지>]` | 사용자 질문 동안의 보류와 해제(6절). 해제가 라벨을 바꾸면 데몬을 거쳐 스케줄러를 깨운다(스케줄러 자신이 부르면 건너뛴다, 깨운 세션이 없으면 `warning:` 한 줄) |
@@ -971,3 +972,22 @@ Fleet 범위 행도 그것을 세지 않는다.
 
 0 썼다(또는 `--dry-run` 이 허용됐다), 1 gds6 나 보드가 거절했다(`--json` 의 `code` 가 gds6 의 오류
 코드), 2 gds6 연결 불가, 3 재량 밖(아무것도 쓰지 않았다), 64 사용 오류.
+
+## 13. 확인 항목 (`verify`, claunch-hj97k.1)
+
+엔진 빌드가 통과한 통합 HEAD 에서 실제로 실행해 확인할 것을 범위마다 기록한다. 항목은 병합 때
+`integrate --verify` 로 `MILESTONE MERGED` 코멘트에 쓰이고, `verify list|record|waive` 가 읽고 닫는다.
+「한 판 확인」 게이트(claunch-hj97k.2)와 확인 워크플로(claunch-hj97k.3)는 이 절의 범위에 들지 않는다.
+
+| 항목 | 규칙 |
+|---|---|
+| 형식 | `--verify "<확인할 것>::automation:<시험 이름>"`, `"<확인할 것>::dump:<명령>"`, `"<확인할 것>::visual"`(여러 번 줄 수 있다). 처음 나오는 `::<방식>` 이 나누므로 명령 안의 `Foo::Bar` 는 그대로 남는다. 형식이 틀리면 아무것도 읽거나 쓰기 전에 거절한다 |
+| 기록 | `MILESTONE MERGED` 코멘트 끝에 항목마다 `- verify: <확인할 것> :: <방식>` 줄 하나. integrate 의 결과(`--json`)에 `verify` 목록이 실린다 |
+| 기존 `--unverified` | `- unverified:` 문장(여러 줄 포함) 하나를 `visual` 항목 하나로 읽는다. 항목이 생기기 전에 쓰인 코멘트도 같다 |
+| 항목 id | `<범위 id>:<병합 SHA 앞 7자리>:v<n>`. `n` 은 그 `MILESTONE MERGED` 코멘트 안의 순번이다(`unverified` 와 `verify` 줄을 쓰인 순서대로 센다). 같은 범위에 `MILESTONE MERGED` 가 하나 더 쓰여도 병합 SHA 가 달라 기존 id 는 바뀌지 않는다 |
+| 상태 | `PLAY WAIVED` 가 있으면 `waived`. 없으면 `PLAY VERIFIED`·`PLAY FAILED` 가운데 마지막 기록이 `verified` 또는 `failed` 를 정한다. 기록이 없으면 `open`. 열린 항목은 `open` 과 `failed` 다 — 실패한 항목은 이후의 통과나 면제가 기록될 때까지 후속 범위 id 를 달고 남는다 |
+| `verify list [--all]` | 닫힌 범위들의 항목과 상태. 기본은 열린 항목만, `--all` 이면 전부. 읽기만 한다 |
+| `verify record <항목> --result passed\|failed --head <sha> --evidence <텍스트\|파일> [--paths ...] [--by ...]` | 실행 확인 한 번의 결과. 에이전트(확인 세션)가 부를 수 있다. 결과는 `passed`·`failed` 만 받는다 — 시험을 찾지 못한 확인은 기록하지 않고 항목이 열린 채 남는다. `--evidence` 가 파일이면 끝 40줄과 경로를 싣는다 |
+| passed | 항목의 범위에 `PLAY VERIFIED @ <head>: <항목>` 과 증거. 같은 HEAD(앞 12자리 비교)로 이미 통과했으면 쓰지 않는다 |
+| failed | 에픽 아래 후속 직접 범위(`scope:direct`, `play-of:<항목>` 라벨)를 만든다. 본문에 실패 항목·방식·증거·원 범위와 병합 SHA 를 싣고, 허용 파일은 원 범위의 허용 파일(`allowlist_of`)이며 그것이 비면 `--paths` 가 필요하다(없으면 아무것도 쓰지 않고 거절). `DESIGN direct` 코멘트와 확인 chore 의 의존을 더한 뒤 원 범위에 `PLAY FAILED: @ <head> <항목>`(`- followup: <후속 범위>`)을 기록한다. 이 실패는 `fail` 의 한도에 들지 않고 범위를 미루지 않는다(`failures` 의 `play` 수). 같은 항목이 같은 HEAD 에서 다시 실패하면 아무것도 쓰지 않는다(`repeat`). 다른 HEAD 에서 다시 실패했는데 그 항목이 만든 후속 범위 가운데 닫히지 않은 것이 있으면 새 범위를 만들지 않는다: 그 후속 범위에 새 HEAD 와 증거를 코멘트(`PLAY FAILED again @ <head>: <항목>`)로 덧붙이고, 원 범위에는 `PLAY FAILED` 기록만 남긴다(`reused: true`). 후속 범위가 닫힌 뒤 다시 실패하면 새로 만든다. 후속 범위는 `PLAY FAILED` 기록의 `- followup:` 줄과 `play-of:<항목>` 라벨로 찾는다(앞선 호출이 범위만 만들고 실패했어도 재호출이 그 범위를 다시 쓴다). 마일스톤이 이미 master 에 착지했으면(`MILESTONE ON MASTER`) failed 는 아무것도 쓰지 않고 거절한다: 확인 항목은 confirm 전에 닫히는 것이고, 착지 뒤의 실패는 새 이슈다 |
+| `verify waive <항목> --why <근거> --by <사람>` | 사람이 항목을 실행 확인 없이 닫는다(`PLAY WAIVED: <항목> (by <사람>): <근거>`). permissions 표의 `milestone.verify.waive`(기본 `agent: deny`, work-spec 의 permissions 절)가 에이전트를 거절하고, 그때 아무것도 쓰지 않고 exit 9 로 끝난다. `--by` 는 기록에 남는 이름이다. 면제된 항목에는 `record` 를 거절한다 |
