@@ -56,6 +56,7 @@ WRITES = ("defer", "move-after", "close-abandoned")
 CONTRACT = (
     ("POST", re.compile(rf"^/api/scheduler/scopes/{_SEG}/defer$")),
     ("POST", re.compile(rf"^/api/scheduler/scopes/{_SEG}/move-after$")),
+    ("POST", re.compile(rf"^/api/scheduler/scopes/{_SEG}/pred-override$")),
     ("POST", re.compile(rf"^/api/scheduler/runs/{_SEG}/close-abandoned$")),
     ("POST", re.compile(rf"^/api/scheduler/actions/{_SEG}/revert$")),
     ("GET", re.compile(r"^/api/scheduler/actions$")),
@@ -148,6 +149,22 @@ def move_after(conn: dict, frame: str, after: List[str], *, milestone: str = "",
     if milestone:
         extra["milestone"] = milestone
     return _write(conn, f"/api/scheduler/scopes/{_q(frame)}/move-after", extra, **kw)
+
+
+#: The modes of a predecessor override (claunch-smu29): ``flip`` makes
+#: ``frame`` follow ``pred`` where it did not and the reverse, ``remove`` drops
+#: ``pred`` from ``frame``'s predecessors.
+PRED_MODES = ("flip", "remove")
+
+
+def pred_override(conn: dict, frame: str, pred: str, mode: str, **kw) -> dict:
+    """Flip or remove the predecessor ``pred`` of ``frame`` (400 cycle with
+    ``cycle_path``, 409 open_runs, 404). ``dry_run=True`` answers what would
+    change, including ``cycles``, and writes nothing."""
+    if mode not in PRED_MODES:
+        raise ValueError(f"mode must be one of {', '.join(PRED_MODES)}, not {mode!r}")
+    return _write(conn, f"/api/scheduler/scopes/{_q(frame)}/pred-override",
+                  {"pred": pred, "mode": mode}, **kw)
 
 
 def close_abandoned(conn: dict, run_id: str, **kw) -> dict:
