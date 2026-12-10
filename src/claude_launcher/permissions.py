@@ -18,6 +18,8 @@ The table lives in ``~/.claude-launcher/.claunch.yaml``::
       workspace.register: {agent: deny}
       milestone.verify.waive: {agent: deny}
       milestone.export:   {agent: deny}
+      milestone.decision.answer: {agent: deny}
+      milestone.decision.new:    {agent: deny}
 
 ``milestone.verify.waive`` takes a milestone's verify item out of the play
 check without running it (claunch-hj97k.1): that is a person's call, so an
@@ -27,6 +29,11 @@ agent may not make it unless a person allows it. Recording a check's result
 ``milestone.export`` is the gds6 milestone export: gds6 reopens the
 milestone's ended scopes and records the export, so an agent may not call it
 unless a person allows it.
+
+``milestone.decision.answer`` and ``milestone.decision.new`` are the gds6 decision
+verbs (``milestone gds6 decision``): an answer writes a person's choice onto a
+card, and a new card puts a question in front of a person. Both write to the
+real gds6 plane, so an agent may not call either unless a person allows it.
 
 Only the ``agent`` axis is governed. A person — a request with no actor
 header, or the dashboard's cookie — is always allowed: this table asks what
@@ -68,6 +75,8 @@ ACTIONS = (
     "workspace.register",
     "milestone.verify.waive",
     "milestone.export",
+    "milestone.decision.answer",
+    "milestone.decision.new",
 )
 
 #: The default per action when the config's ``permissions`` block is absent
@@ -81,6 +90,8 @@ DEFAULTS: Dict[str, str] = {
     "workspace.register": "deny",
     "milestone.verify.waive": "deny",
     "milestone.export": "deny",
+    "milestone.decision.answer": "deny",
+    "milestone.decision.new": "deny",
 }
 
 #: What an action the table does not name at all answers. Named separately

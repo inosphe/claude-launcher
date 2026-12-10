@@ -112,7 +112,8 @@ def _export_args(**over):
     import argparse
     base = dict(op="export", spec="sz-m1", frame="", branch="", root="", remote="",
                 sha="", stage="", run="", timeout=0, poll=0, milestone="M1", out="",
-                server="", frames="", drop_unincluded=False)
+                server="", frames="", drop_unincluded=False, sub="", decision="",
+                option=[], revision=None, ref="", question="", rule=[])
     base.update(over)
     return argparse.Namespace(**base)
 
@@ -147,3 +148,55 @@ def test_milestone_export_passes_the_gate_for_a_person(home, monkeypatch):
                         lambda op, planner, opts, out, err: ran.append(op) or 0)
     assert cli_milestone._cmd_gds6(_export_args()) == 0
     assert ran == ["export"]
+
+
+# ------------------------------------------------- gds6 decision verbs (claunch-by2wu.1)
+
+
+def _decision_args(sub, **over):
+    import argparse
+    base = dict(op="decision", sub=sub, spec="sz-m1", frame="", branch="", root="", remote="",
+                sha="", stage="", run="", timeout=0, poll=0, milestone="M1", out="",
+                server="", frames="", drop_unincluded=False, decision="d-1", option=["2"],
+                revision=5, ref="thr-1", question="", rule=[], pred="", mode="",
+                action="", reason="", request_id="", apply=False)
+    base.update(over)
+    return argparse.Namespace(**base)
+
+
+@pytest.mark.parametrize("sub", ["answer", "new"])
+def test_decision_verbs_from_a_managed_shell_are_refused_before_any_request(
+        sub, home, monkeypatch, capsys):
+    """A card answer or a new card writes to the real gds6 plane, so an agent is
+    refused by the table (milestone.decision.<sub> defaults to deny): exit 9,
+    and nothing past the gate runs -- no board lookup and no gds6 request."""
+    from claude_launcher import cli_milestone, milestone_gds6
+    _managed(monkeypatch)
+
+    def reached(*a, **k):
+        pytest.fail(f"decision {sub} went past the permission gate")
+
+    monkeypatch.setattr(cli_milestone, "_board", reached)
+    monkeypatch.setattr(milestone_gds6, "run", reached)
+    opts = _decision_args(sub, option=["2"] if sub == "answer" else ["A=a", "B=b"],
+                          question="q?", rule=["L-1"])
+    assert cli_milestone._cmd_gds6(opts) == 9
+    assert f"milestone.decision.{sub}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("sub", ["answer", "new"])
+def test_decision_verbs_pass_the_gate_for_a_person(sub, home, monkeypatch):
+    from claude_launcher import cli_milestone, milestone, milestone_gds6
+    _person(monkeypatch)
+    monkeypatch.setattr(cli_milestone, "_board", lambda args: {})
+    monkeypatch.setattr(milestone, "find_epic", lambda board, spec: {"id": "E"})
+    monkeypatch.setattr(milestone, "planner_of",
+                        lambda board, epic: {"server": "http://gds6.invalid",
+                                             "workspace": "ws", "milestone": "M1"})
+    ran = []
+    monkeypatch.setattr(milestone_gds6, "run",
+                        lambda op, planner, opts, out, err: ran.append((op, opts["sub"])) or 0)
+    opts = _decision_args(sub, option=["2"] if sub == "answer" else ["A=a", "B=b"],
+                          question="q?", rule=["L-1"])
+    assert cli_milestone._cmd_gds6(opts) == 0
+    assert ran == [("decision", sub)]

@@ -98,6 +98,8 @@ def test_the_defaults_are_narrower_than_the_behaviour_they_replace():
         "workspace.register": "deny",
         "milestone.verify.waive": "deny",
         "milestone.export": "deny",
+        "milestone.decision.answer": "deny",
+        "milestone.decision.new": "deny",
     }
     assert permissions.table({}) == permissions.DEFAULTS
 

@@ -429,6 +429,12 @@ def _cmd_gds6(args) -> int:
         if not allowed:
             print(f"error: {why}", file=sys.stderr)
             return 9
+    if args.op == "decision" and args.sub in ("answer", "new"):
+        # Both write to the real gds6 plane: the same default as export (deny for an agent).
+        allowed, why = permissions.allows(f"milestone.decision.{args.sub}", _actor())
+        if not allowed:
+            print(f"error: {why}", file=sys.stderr)
+            return 9
     try:
         board = _board(args)
         planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])

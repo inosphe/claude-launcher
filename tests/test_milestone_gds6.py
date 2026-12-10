@@ -899,7 +899,10 @@ def test_the_contract_admits_only_the_two_decision_writes():
 
 
 def test_decision_verb_parses_and_runs_through_the_cli(fake, monkeypatch, capsys):
-    from claude_launcher import cli_milestone, milestone
+    from claude_launcher import cli_milestone, milestone, permissions
+    # CLAUNCH_SESSION makes this shell an agent; the permission gate is tested in
+    # test_permissions_cli. Here the gate is allowed so the parse and the request run.
+    monkeypatch.setattr(permissions, "allows", lambda action, actor, doc=None: (True, ""))
     monkeypatch.setattr(milestone, "CliBoard", lambda root: object())
     monkeypatch.setattr(milestone, "find_epic", lambda board, spec: {"id": "e1"})
     monkeypatch.setattr(milestone, "planner_of", lambda board, epic: _planner(fake.url))
