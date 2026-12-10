@@ -208,3 +208,63 @@ def test_json_output_carries_the_result_word(fake, board, monkeypatch, capsys):
                            "--pred", "s1", "--mode", "flip", "--reason", "r", "--json")
     assert code == 0
     assert json.loads(out)["result"] == "dry_run"
+
+
+# --------------------------------------------------------------------------- #
+# the positional ``sub`` must not stop the other ops (claunch-ypusp)
+# --------------------------------------------------------------------------- #
+
+
+def _parse(*argv):
+    p = argparse.ArgumentParser()
+    cli_milestone.register(p.add_subparsers())
+    return p.parse_args(["milestone", "gds6", "--spec", NAME, *argv])
+
+
+@pytest.mark.parametrize("op", ["scan", "design", "wait", "status", "packet", "retry",
+                                "export", "pred-override"])
+def test_every_op_parses_without_the_revert_positional(op):
+    # argparse checks an omitted positional's string default against
+    # choices=, so a choices=("revert",) there failed every op with exit 2
+    args = _parse("--run", "run.1", "--json", op)
+    assert args.op == op and args.sub == ""
+
+
+def test_pred_override_revert_still_parses():
+    args = _parse("pred-override", "revert", "--action", "a1", "--reason", "r")
+    assert (args.op, args.sub, args.action) == ("pred-override", "revert", "a1")
+
+
+def test_pred_override_refuses_a_sub_other_than_revert(fake, board, monkeypatch, capsys):
+    code, _, err = run_cli(board, monkeypatch, capsys, "pred-override", "undo",
+                           "--action", "a1", "--reason", "r")
+    assert code == 64 and "'undo'" in err
+    assert fake.seen == []
+
+
+def test_another_op_with_a_sub_is_still_a_usage_error(monkeypatch, capsys):
+    args = _parse("status", "revert")
+    assert cli_milestone._cmd_gds6(args) == 64
+    assert "status takes no 'revert'" in capsys.readouterr().err
+
+
+def test_no_positional_has_a_default_outside_its_choices():
+    # Python 3.12/3.13 argparse checks an omitted positional's string default
+    # against choices= (3.14 does not), so the live claunch (3.13) failed
+    # every gds6 op while this suite (3.14) stayed green. Read the parser's
+    # shape instead of parsing, so the check holds on any Python.
+    p = argparse.ArgumentParser()
+    cli_milestone.register(p.add_subparsers())
+    bad = []
+
+    def walk(parser, path):
+        for act in parser._actions:
+            if isinstance(act, argparse._SubParsersAction):
+                for name, sub in act.choices.items():
+                    walk(sub, path + [name])
+            elif (not act.option_strings and act.choices is not None
+                  and isinstance(act.default, str) and act.default not in act.choices):
+                bad.append((" ".join(path), act.dest, act.default))
+
+    walk(p, [])
+    assert bad == []
