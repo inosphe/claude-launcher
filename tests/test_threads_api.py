@@ -2242,6 +2242,38 @@ def test_an_ask_gate_is_posted_and_the_answer_moves_the_run(tmp_path):
     run(tmp_path, scenario)
 
 
+def test_a_gate_whose_option_is_named_approve_is_answerable_from_the_thread(tmp_path):
+    """claunch-q8wgu: an ask with ``options`` may offer one named ``approve``
+    (improv-worker-v2's landing-channel-join-gate does). ``thread_gates.apply``
+    folded that name into the approval default, so the run refused the press
+    the thread card itself offered ("is a decision: name an option ..."). An
+    answer the ask names is that option; only a name it does not offer reads
+    as the card's shorthand."""
+    flow = {"cflow": 2, "name": "gates", "returns": {"ok": {}, "no-join": {}},
+            "nodes": {"askme": {"ask": {"prompt": "join?", "otherwise": "human",
+                                        "options": {"approve": {"outcome": "ok"},
+                                                    "reject": {"outcome": "no-join"}}}}},
+            "body": ["askme"]}
+    chart = cflow_frontend.compile_text(json.dumps(flow, ensure_ascii=False))
+    cflow_runtime.start(chart, caps={}, now=1_000.0, cwd=str(tmp_path), scope="s1")
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Gate"}))["thread"]["id"]
+        (ask,) = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["asks"]
+        m = (await req("POST", f"/api/threads/{tid}/asks",
+                       {"session": "s1", "gate": ask["ask"], "cwd": str(tmp_path)}))["message"]
+        assert m["data"]["type"] == "choice" and m["data"]["choices"] == ["approve", "reject"]
+
+        out = await req("POST", f"/api/threads/{tid}/asks/{m['seq']}/answer",
+                        {"decision": "approve", "text": "join it"})
+        receipt = out["message"]["data"]["gate"]["result"]
+        assert receipt["kind"] == "ask" and receipt["decision"] == "approve"
+        assert receipt["run_status"] == "done"
+        st = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)
+        assert st["outcome"] == "ok"
+    run(tmp_path, scenario)
+
+
 def test_a_user_choice_gate_and_one_answered_elsewhere(tmp_path):
     """claunch-1kd6q: a `chooser: user` choice is posted with its options, and
     a gate the person answered in the run panel stops offering buttons here
