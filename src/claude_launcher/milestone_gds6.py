@@ -22,8 +22,10 @@ One behaviour differs from gds6-worker on purpose: a design ``409`` without
 (contract v2 「design」: "먼저 scan 을 부른다"), so ``design`` calls ``scan``
 once and asks again instead of stopping on a refusal.
 
-Nothing here answers a decision. The calls are :data:`CONTRACT` and nothing
-else. The write-capable client lives here and not in :mod:`planner_http`,
+The decision verbs (``decision answer`` answers a gds6 card, ``decision new``
+opens a card the scheduler raised; claunch-by2wu.1) are the two calls in
+:data:`CONTRACT` that write a decision. Every call is in :data:`CONTRACT` and
+nothing else. The write-capable client lives here and not in :mod:`planner_http`,
 which the Fleet panel reads through and which stays GET-only
 (tests/test_fleet_status.py test_the_client_has_no_way_to_write).
 """
@@ -61,12 +63,26 @@ CONTRACT = (
     ("GET", re.compile(r"^/api/delivery/[^/?#]+/packet$")),
     ("POST", re.compile(r"^/api/delivery/[^/?#]+/retry$")),
     ("GET", re.compile(r"^/api/milestone-spec/[^/?#]+$")),
+    ("POST", re.compile(r"^/api/plane/decisions/external$")),
+    ("POST", re.compile(r"^/api/plane/decisions/[^/?#]+/resolve$")),
 )
 
 #: Exit code of ``spec`` when gds6 answers 409 (the milestone cannot be
 #: exported as asked, e.g. a predecessor is not included). Not one of
 #: gds6-worker's codes: 1 stays "refused" for every other refusal.
 EXIT_SPEC_CONFLICT = 8
+
+#: Exit code of ``decision answer`` and ``decision new`` when gds6 answers 409
+#: (the card's revision moved, or it is answered already; an open card with the
+#: same question exists). Nothing is written. 1 stays "refused" for the rest.
+EXIT_DECISION_CONFLICT = 10
+
+#: Most options a gds6 decision card takes (gds6 plane gaps.ts MAX_OPTIONS).
+MAX_DECISION_OPTIONS = 4
+
+#: The source gds6 files a scheduler-raised decision under (gds6
+#: external-decisions.ts EXTERNAL_SOURCES).
+SCHEDULER_SOURCE = "스케줄러"
 
 
 def call(server: str, workspace: str, method: str, path: str, body: Optional[dict] = None,
@@ -452,6 +468,98 @@ def packet(conn: dict, run_id: str, out: Out, *, opener=planner_http._open,
     return EXIT["ok"]
 
 
+def _request_id(*parts: str) -> str:
+    """An idempotence key from the call's own inputs: the same answer or the
+    same new question sent again carries the same key, so gds6 replays it."""
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:32]
+
+
+def _conflict(exc: Refused, err: Out, what: str) -> int:
+    """gds6 answered 409: print its error and the state it names (the card's
+    current revision and answer, when it sent them) to ``err``, the channel
+    the export 409 uses. Nothing is written here."""
+    body = exc.body or {}
+    err(f"{what}: gds6 answered 409 -- {body.get('error', exc)}")
+    detail = {k: v for k, v in body.items() if k not in ("ok", "error")}
+    if detail:
+        err("current: " + json.dumps(detail, ensure_ascii=False))
+    return EXIT_DECISION_CONFLICT
+
+
+def decision_answer(conn: dict, decision_id: str, chosen: int, revision: int, ref: str,
+                    session: str, out: Out, err: Out, *, opener=planner_http._open) -> int:
+    """``POST /api/plane/decisions/<id>/resolve`` -- answers one card with an
+    option's ordinal. ``revision`` is the card revision the answer was read at;
+    gds6 answers 409 when it has moved. ``ref`` names where the answer came
+    from and feeds the request id, so a retry of the same answer replays."""
+    path = f"/api/plane/decisions/{urllib.parse.quote(decision_id, safe='')}/resolve"
+    body = {"chosen": chosen, "expected_revision": revision,
+            "request_id": _request_id("resolve", decision_id, str(revision), str(chosen), ref),
+            "source": {"session": session, "ref": ref}}
+    try:
+        data = _call(conn, "POST", path, body, opener=opener, timeout=CALL_TIMEOUT)
+    except Refused as exc:
+        if exc.status == 409:
+            return _conflict(exc, err, f"decision {decision_id}")
+        raise
+    card = data.get("decision") or {}
+    out(f"decision {decision_id} answered: option {chosen}, revision {card.get('revision', '')}")
+    return EXIT["ok"]
+
+
+def decision_new(conn: dict, question: str, options: list, rules: list, ref: str,
+                 session: str, out: Out, err: Out, *, opener=planner_http._open) -> int:
+    """``POST /api/plane/decisions/external`` -- opens a card the scheduler
+    raised. ``options`` is ``[(label, proposal), ...]``; ``rules`` are lineage
+    ids (gds6 refuses a lineage that is not current). The same question from
+    the same ``ref`` replays: gds6 answers 200 with ``replayed: true`` and the
+    card it made first, instead of a second one."""
+    body = {"source": SCHEDULER_SOURCE, "question": question,
+            "options": [{"label": label, "proposal": proposal} for label, proposal in options],
+            "refs": list(rules), "evidence": ref,
+            "reporter": session, "source_session": session,
+            "create_request_id": _request_id("new", question,
+                                             json.dumps(options, ensure_ascii=False),
+                                             ",".join(rules), ref)}
+    try:
+        data = _call(conn, "POST", "/api/plane/decisions/external", body,
+                     opener=opener, timeout=CALL_TIMEOUT)
+    except Refused as exc:
+        if exc.status == 409:
+            return _conflict(exc, err, "decision new")
+        raise
+    card = data.get("decision") or {}
+    replayed = " (replayed)" if data.get("replayed") else ""
+    out(f"decision {card.get('decision_id', '')} revision {card.get('revision', '')}{replayed}")
+    return EXIT["ok"]
+
+
+def decision(sub: str, conn: dict, opts: dict, out: Out, err: Out, *,
+             opener=planner_http._open) -> int:
+    """``decision answer`` or ``decision new`` (claunch-by2wu.1). Usage errors
+    raise :class:`Usage`, which :func:`run` prints and maps to 64."""
+    ref = opts.get("ref") or ""
+    session = opts.get("session") or ""
+    if not ref:
+        raise Usage("decision needs --ref (where the answer or question came from)")
+    if not session:
+        raise Usage("decision needs --session <scheduler session> (or CLAUNCH_SESSION)")
+    if sub == "answer":
+        if not opts.get("decision") or opts.get("chosen") is None or opts.get("revision") is None:
+            raise Usage("decision answer needs --decision, --option <ordinal>, --revision")
+        return decision_answer(conn, opts["decision"], opts["chosen"], opts["revision"],
+                               ref, session, out, err, opener=opener)
+    if sub == "new":
+        if not opts.get("question") or not opts.get("rules"):
+            raise Usage("decision new needs --question and --rule <lineage id>")
+        if not 2 <= len(opts.get("options") or []) <= MAX_DECISION_OPTIONS:
+            raise Usage(f"decision new needs --option label=proposal, "
+                        f"{2} to {MAX_DECISION_OPTIONS} of them")
+        return decision_new(conn, opts["question"], opts["options"], opts["rules"],
+                            ref, session, out, err, opener=opener)
+    raise Usage("decision takes answer or new")
+
+
 def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
         opener=planner_http._open) -> int:
     """One operation; returns the exit code. Refusals and unreachable
@@ -460,7 +568,7 @@ def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
         conn = connection(planner)
         need = {"scan": ("branch",), "design": ("frame", "branch"),
                 "wait": ("run",), "status": ("run",), "packet": ("run",),
-                "retry": ("run",), "export": ()}[op]
+                "retry": ("run",), "export": (), "decision": ()}[op]
         missing = [k for k in need if not opts.get(k)]
         if missing:
             raise Usage(f"{op} needs " + ", ".join(f"--{k}" for k in missing))
@@ -471,6 +579,8 @@ def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
             return export(conn, milestone, out, err, dest=opts.get("out") or "",
                           server=opts.get("server") or "", frames=opts.get("frames") or "",
                           drop_unincluded=bool(opts.get("drop_unincluded")), opener=opener)
+        if op == "decision":
+            return decision(opts.get("sub") or "", conn, opts, out, err, opener=opener)
         if op in ("scan", "design"):
             tree = where(opts.get("root") or "", opts.get("remote") or "",
                          (opts.get("sha") or "").strip())

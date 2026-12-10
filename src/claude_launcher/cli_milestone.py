@@ -6,9 +6,11 @@ JSON object with ``--json``, else a short line. Exit 0 on success, 1 when the
 step refuses (no epic, not a scope, not ready, a failed candidate), 2 on a
 usage or board error.
 
-There is no verb that answers a planner decision: the answer is a person's,
-on the planner's own screen. ``hold`` and ``adopt`` record what the scheduler
-asked the user and what the user approved; they answer nothing either.
+No verb here answers a planner decision: the answer is a person's, on the
+planner's own screen. ``hold`` and ``adopt`` record what the scheduler asked
+the user and what the user approved; they answer nothing either. The one
+exception is ``gds6 decision answer``, which relays an answer a person gave
+(claunch-by2wu.1), and it lives in :mod:`milestone_gds6`.
 """
 from __future__ import annotations
 
@@ -403,13 +405,35 @@ def _cmd_gds6(args) -> int:
     from .cli_spec import _actor
     if args.op == "pred-override":
         return _cmd_pred_override(args)
-    if getattr(args, "sub", ""):
+    if getattr(args, "sub", "") and args.op != "decision":
         print(f"error: {args.op} takes no {args.sub!r}", file=sys.stderr)
         return milestone_gds6.EXIT["usage"]
+    # decision answer takes the number the card shows (1 is the first option) and
+    # sends gds6's ordinal, which counts from 0; decision new takes label=proposal.
+    chosen, pairs = None, []
+    if args.op == "decision" and args.sub == "answer" and args.option:
+        if len(args.option) != 1 or not args.option[0].isdigit() or int(args.option[0]) < 1:
+            print("error: decision answer takes one --option <number>, the number the card "
+                  "shows (1 is the first)", file=sys.stderr)
+            return milestone_gds6.EXIT["usage"]
+        chosen = int(args.option[0]) - 1
+    if args.op == "decision" and args.sub == "new":
+        for text in args.option:
+            label, sep, proposal = text.partition("=")
+            if not sep or not label.strip() or not proposal.strip():
+                print(f"error: --option {text!r} is not label=proposal", file=sys.stderr)
+                return milestone_gds6.EXIT["usage"]
+            pairs.append((label.strip(), proposal.strip()))
     if args.op == "export":
         # Before any request leaves: gds6 records the export, so an agent is
         # refused here by the permissions table (milestone.export, default deny).
         allowed, why = permissions.allows("milestone.export", _actor())
+        if not allowed:
+            print(f"error: {why}", file=sys.stderr)
+            return 9
+    if args.op == "decision" and args.sub in ("answer", "new"):
+        # Both write to the real gds6 plane: the same default as export (deny for an agent).
+        allowed, why = permissions.allows(f"milestone.decision.{args.sub}", _actor())
         if not allowed:
             print(f"error: {why}", file=sys.stderr)
             return 9
@@ -424,7 +448,11 @@ def _cmd_gds6(args) -> int:
             "stage": args.stage, "run": args.run, "timeout": args.timeout,
             "poll": args.poll, "milestone": args.milestone, "out": args.out,
             "server": args.server, "frames": args.frames,
-            "drop_unincluded": args.drop_unincluded}
+            "drop_unincluded": args.drop_unincluded,
+            "sub": args.sub, "decision": args.decision, "chosen": chosen,
+            "revision": args.revision, "ref": args.ref, "question": args.question,
+            "options": pairs, "rules": list(args.rule),
+            "session": args.session or os.environ.get("CLAUNCH_SESSION", "")}
     return milestone_gds6.run(args.op, planner, opts, print,
                               lambda line: print(line, file=sys.stderr))
 
@@ -1077,14 +1105,38 @@ def register(sub) -> None:
              "is the retry command), "
              "8 export refused with 409 (gds6's error is printed), "
              "9 export refused by the permissions table (an agent; no request is sent), "
-             "64 usage. Nothing here answers a decision")
+             "10 decision answer or new refused with 409 (gds6's current state is printed; "
+             "nothing is written), 64 usage; "
+             "decision answer --decision <id> --option <ordinal> --revision <n> --ref <where>: "
+             "answers a gds6 card; decision new --question <q> --option label=proposal (2 to 4) "
+             "--rule <lineage id> --ref <where>: opens a card the scheduler raised")
     s.add_argument("op", choices=("scan", "design", "wait", "status", "packet", "retry", "export",
-                                  "pred-override"))
+                                  "pred-override", "decision"))
     # No choices= here: argparse (3.14) checks an omitted positional's string
     # default against choices too, so '' failed every other op with exit 2
     # (claunch-ypusp). The value is checked in _cmd_gds6 / _cmd_pred_override.
     s.add_argument("sub", nargs="?", default="",
-                   help="pred-override: revert (undo a recorded flip or remove by --action)")
+                   help="pred-override: revert (undo a recorded flip or remove by --action); "
+                        "decision: answer or new")
+    s.add_argument("--decision", default="",
+                   help="decision answer: the gds6 decision id")
+    s.add_argument("--option", action="append", default=[],
+                   help="decision answer: the option's number as the gds6 card shows it "
+                        "(1 is the first; the CLI sends gds6's ordinal, number minus 1), "
+                        "once; decision new: label=proposal (repeat, 2 to 4)")
+    s.add_argument("--revision", type=int, default=None,
+                   help="decision answer: the card revision the answer was read at")
+    s.add_argument("--ref", default="",
+                   help="decision answer, new: where the answer or question came from "
+                        "(a thread or message id); it feeds the request id")
+    s.add_argument("--session", default="",
+                   help="decision answer, new: the scheduler session the call is made for, "
+                        "printed with the command. A person runs it from a shell with no "
+                        "session, so it names one here; default CLAUNCH_SESSION. The permission "
+                        "gate still reads the caller from the shell, not from this flag")
+    s.add_argument("--question", default="", help="decision new: the planning question")
+    s.add_argument("--rule", action="append", default=[],
+                   help="decision new: a rule lineage id the question is about (repeat)")
     s.add_argument("--pred", default="",
                    help="pred-override: the predecessor scope (or frame id)")
     s.add_argument("--mode", default="", choices=("flip", "remove"),
