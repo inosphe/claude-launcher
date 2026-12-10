@@ -209,6 +209,9 @@ def test_the_milestone_preset_starts_the_scheduler_and_delegates_the_workers():
     dels = fleet.delegations(MILESTONE, {"workers": 3})
     assert [(d["group"], d["workflow"], d["max"], d["max_param"], d["root_workflow"])
             for d in dels] == [("w", "milestone-worker-v2", 3, "workers",
+                                "milestone-scheduler-v2"),
+                               # claunch-hj97k.3: one verifier, a literal cap.
+                               ("v", "milestone-verify-v2", 1, "",
                                 "milestone-scheduler-v2")]
     # D1 (th-cfea91 m-5cbb8540): concurrency's default 1 + 2, at most 6.
     assert fleet.delegations(MILESTONE)[0]["max"] == 3, "the cap's default is the param's"
@@ -233,7 +236,8 @@ def test_the_milestone_root_makes_no_epic_and_takes_the_spec_name():
     assert not any(c[0] == "create_issue" for c in fake.calls)
     spawns = [c for c in fake.calls if c[0] == "spawn"]
     assert len(spawns) == 1 and spawns[0][2]["cflow_inputs"] == inputs
-    (d,) = out["delegations"]
+    d, verifier = out["delegations"]
+    assert (verifier["group"], verifier["max"], verifier["handle"]) == ("v", 1, "verify")
     assert (d["max"], d["profile"], d["model"], d["role"], d["workspace"], d["mesh"],
             d["holder_handle"]) == (2, "glm-flash", "small", "worker", "ws",
                                     workspec.mesh_name(out["spec"]), "sched")
@@ -277,7 +281,7 @@ def test_a_lazy_group_below_the_first_level_is_refused():
 def test_the_flood_bound_counts_a_delegation_cap():
     doc = copy.deepcopy(MILESTONE)
     doc["params"]["workers"].update(max=12, default=12)
-    doc["root"]["children"].append({"id": "v", "kind": "worker", "spawn": "lazy", "max": 12,
+    doc["root"]["children"].append({"id": "s", "kind": "worker", "spawn": "lazy", "max": 12,
                                     "workflow": "milestone-worker-v2"})
     doc["root"]["children"].append({"id": "u", "kind": "worker", "spawn": "lazy", "max": 12,
                                     "workflow": "milestone-worker-v2"})
@@ -312,7 +316,7 @@ def test_the_milestone_preset_gives_the_scheduler_and_workers_beads():
     (root,) = out["spec"]["agents"]
     assert root["prompt_packs"] == ["beads"]
     assert out["delegations"][0]["prompt_packs"] == ["beads"]
-    assert [g["prompt_packs"] for g in fleet.groups(MILESTONE)] == [["beads"], ["beads"]]
+    assert [g["prompt_packs"] for g in fleet.groups(MILESTONE)] == [["beads"]] * 3
     fake = FakeBackend()
     wi.execute(out["spec"], fake)
     (spawn,) = [c for c in fake.calls if c[0] == "spawn"]

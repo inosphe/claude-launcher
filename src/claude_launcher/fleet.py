@@ -245,6 +245,8 @@ description: |
   바꾸려면 보드의 에픽을 고친다(claunch milestone planner). 루트는 이슈를 만들지 않는다.
   launch 는 스케줄러만 만든다. 워커는 스케줄러가 배정할 범위가 있을 때 상한까지 직접
   만들고, 일을 쥐지 않은 워커는 정리한다 — 시작 승인이 이 위임을 포함한다(claunch-rlta1).
+  verifier(milestone-verify-v2, 하나)는 엔진 빌드 뒤 스케줄러가 직접 만들어 열린 확인 항목을
+  실행 확인하게 하고, 확인이 끝나면 끝낸다(claunch-hj97k.3).
 params:
   workers: {label: 워커 상한, default: 3, min: 1, max: 6}
 inputs:
@@ -324,6 +326,15 @@ root:
       max: workers
       handle: "w{n}"
       workflow: milestone-worker-v2
+      issue: pending
+      prompt_packs: [beads]
+    - id: v
+      kind: worker
+      label: verifier
+      spawn: lazy
+      max: 1
+      handle: verify
+      workflow: milestone-verify-v2
       issue: pending
       prompt_packs: [beads]
 """}

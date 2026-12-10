@@ -15,7 +15,7 @@ from claude_launcher.cflow2 import frontend
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / "src" / "claude_launcher" / "workflows" / "v2"
 NAMES = ("milestone-scheduler-v2", "milestone-worker-v2", "milestone-scope-v2",
-         "milestone-host-v2", "milestone-request-v2")
+         "milestone-host-v2", "milestone-request-v2", "milestone-verify-v2")
 #: gds6-worker's commands (gds6 PR #23, issue-gen/bin/gds6-worker.mjs).
 PLANNER_COMMANDS = {"scan", "design", "wait", "status", "packet"}
 ANSWERS = {"answer", "approve", "reject", "skip", "next"}
@@ -282,8 +282,8 @@ class _Scheduler:
         self.st = self.rt.report(hit[0]["instance"], outcome, value or {}, now=T0,
                                  verify_runner=lambda *a: (0, "green", False), **self.kw)
 
-    def select(self, option, caller="user"):
-        self.st = self.rt.select("push-gate", option, "r", caller=caller, now=T0, **self.kw)
+    def select(self, option, caller="user", node="push-gate"):
+        self.st = self.rt.select(node, option, "r", caller=caller, now=T0, **self.kw)
 
     def prepared(self, same_host):
         self.report("locate", value=LOCATED)
@@ -627,3 +627,86 @@ def test_the_scheduler_does_not_repeat_an_unchanged_report():
 def test_the_milestone_doc_states_the_no_repeat_report_rule():
     doc = (WORKFLOWS.parents[3] / "docs" / "milestone.md").read_text(encoding="utf-8")
     assert "claunch-08f43" in doc
+
+
+# ── the verifier between the build and the confirm request (claunch-hj97k.3) ──
+
+def _built(tmp_path, monkeypatch):
+    d = _Scheduler(tmp_path, monkeypatch)
+    d.prepared(same_host=True)
+    d.report("scan-local", value={"exit": 0})
+    d.report("dispatch", value={"next": "confirm", "summary": "all closed"})
+    d.report("build", value={"result": "passed", "head": "a" * 40})
+    assert d.labels() == ["verify"]
+    return d
+
+
+def test_a_failed_item_sends_the_scheduler_back_to_dispatch(tmp_path, monkeypatch):
+    d = _built(tmp_path, monkeypatch)
+    d.report("verify", value={"next": "dispatch", "head": "a" * 40, "summary": "1 failed"})
+    assert d.labels() == ["dispatch"]
+    # The follow-up closed: build and verify run again before the confirm request.
+    d.report("dispatch", value={"next": "confirm", "summary": "all closed"})
+    d.report("build", value={"result": "passed", "head": "b" * 40})
+    d.report("verify", value={"next": "confirm", "head": "b" * 40, "summary": "missing 1"})
+    assert d.labels() == ["confirm"]
+    d.report("confirm", value={"head": "b" * 40})
+    assert d.labels() == ["verifier-end"]
+    d.report("verifier-end", value={"summary": "killed verify"})
+    assert d.labels() == ["land"]
+
+
+def test_the_play_fail_limit_goes_to_a_person(tmp_path, monkeypatch):
+    d = _built(tmp_path, monkeypatch)
+    d.report("verify", value={"next": "ask", "head": "a" * 40, "summary": "s1:aaaaaaa:v1"})
+    gate = d.choices()["verify-ask"]
+    assert d.labels() == [] and gate["chooser"] in ("user", ["user"])
+    assert [o["name"] for o in gate["options"]] == ["retry", "confirm", "stop"]
+    with pytest.raises(Exception):
+        d.select("confirm", caller="agent", node="verify-ask")
+    d.select("retry", node="verify-ask")
+    assert d.labels() == ["dispatch"]
+
+
+def test_confirming_past_the_limit_still_ends_the_verifier(tmp_path, monkeypatch):
+    d = _built(tmp_path, monkeypatch)
+    d.report("verify", value={"next": "ask", "head": "a" * 40, "summary": "x"})
+    d.select("confirm", node="verify-ask")
+    assert d.labels() == ["confirm"]
+    d.report("confirm", value={"head": "a" * 40})
+    assert d.labels() == ["verifier-end"]
+
+
+def test_the_scheduler_inputs_bound_the_verifier():
+    inputs = chart("milestone-scheduler-v2").meta["inputs"]
+    assert inputs["play_fail_limit"]["default"] == 3
+    assert inputs["verify_min"]["default"] == 5
+    for name in ("play_fail_limit", "verify_min"):
+        assert inputs[name]["set_by"] == ["user"]
+
+
+def test_stopping_the_scheduler_ends_the_verifier_first():
+    body = text("milestone-scheduler-v2")
+    assert "then: [stopped, end]" not in body
+    assert body.count("then: [verifier-end, stopped, end]") == 3
+
+
+def test_the_scheduler_spawns_the_verifier_inside_its_fleet_delegation():
+    nodes = chart("milestone-scheduler-v2").nodes
+    verify = " ".join(nodes["verify"].props["prompt"].split())
+    assert "`workflow: milestone-verify-v2`" in verify and "`issue_pending: true` 만" in verify
+    assert "verify next --spec" in verify and "BUILD MISMATCH" in verify
+    assert "VERIFY END" in nodes["verifier-end"].props["prompt"]
+
+
+def test_the_verifier_is_a_child_session_with_one_judging_command():
+    nodes = chart("milestone-verify-v2").nodes
+    assert {"await-check", "check", "report", "ended"} <= set(nodes)
+    assert not [k for k, n in nodes.items() if n.type == "choose"]
+    assert nodes["await-check"].props.get("standby") is True
+    check = " ".join(nodes["check"].props["prompt"].split())
+    for cmd in ("verify target", "verify checkout", "verify run", "verify judge",
+                "--record", "human_steps"):
+        assert cmd in check, cmd
+    assert "정적 값" in check
+

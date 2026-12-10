@@ -574,6 +574,8 @@ def test_reap_must_name_a_lazy_group_and_workers_needs_one():
     doc["actions"].append({"id": "reap-x", "label": "x", "run": "reap sched"})
     assert any("reap names a spawn: lazy group" in e for e in fleet.validate(doc))
     doc = json.loads(json.dumps(fleet.get_preset("milestone")[0]))
+    # Only the workers group: the verifier group (claunch-hj97k.3) is lazy too.
+    doc["root"]["children"] = doc["root"]["children"][:1]
     doc["root"]["children"][0].pop("spawn")
     doc["root"]["children"][0].pop("max")
     doc["root"]["children"][0]["count"] = 1
