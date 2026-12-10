@@ -272,8 +272,14 @@ def _cmd_adopt(args) -> int:
 @_run
 def _cmd_confirm(args) -> int:
     out = milestone.request_confirm(_board(args), args.spec, args.head)
+    play = out["play"]
+    # Open verify items warn and never refuse (claunch-hj97k.2).
+    warn = (f"\nwarning: {play['open']} verify item(s) still open -- the check is "
+            "requested anyway ('claunch milestone verify list')"
+            if play["state"] == "open" else "")
     _emit(args, {"ok": True, **out},
-          f"{out['check']}: " + ("requested" if out["requested"] else "already requested"))
+          f"{out['check']}: " + ("requested" if out["requested"] else "already requested")
+          + f"\n{play['line']}" + warn)
     return 0
 
 
@@ -287,6 +293,8 @@ def _cmd_check(args) -> int:
     _emit(args, {"ok": True, "step": rec, "approve": milestone.APPROVE_WHERE},
           f"{rec['check']}: {rec['state']} — 통합 {rec['integration_head'][:12] or '-'} · "
           f"master {rec['master_head'][:12] or '-'} · build {rec['build']['state']}\n"
+          f"play (요청 시점): {rec['requested_play']['line'] or '-'}\n"
+          f"play (현재): {rec['play_now']['line'][len('- play: '):]}\n"
           f"{milestone.APPROVE_WHERE}")
     return 0
 

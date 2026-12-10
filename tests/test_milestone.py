@@ -479,6 +479,7 @@ def test_confirm_is_requested_once_when_every_scope_is_closed():
     assert milestone.request_confirm(b, NAME, "def456")["requested"] is False
     assert b.rows["check"]["comments"] == [
         f"CONFIRM REQUESTED @ {h}\n- build: build not run (the epic records no build_command)"
+        "\n- play: not-run"
         for h in ("abc123", "def456")]
     b.rows["check"]["status"] = "closed"
     assert milestone.state(b, NAME)["next"] == "done"
@@ -1278,8 +1279,8 @@ def test_local_landing_merges_no_ff_records_on_master_and_pushes_nothing(repo, t
     head = git(repo["wt"], "rev-parse", "HEAD")
     # The milestone does not land until a person approves the play check.
     assert milestone.request_confirm(b, NAME, head)["requested"] is True
-    assert b.rows["check"]["comments"][-1].endswith(
-        "- build: build not run (the epic records no build_command)")
+    assert "- build: build not run (the epic records no build_command)" in \
+        b.rows["check"]["comments"][-1].split("\n")
     held = _land(b, repo)
     assert held["result"] == "held" and held["unapproved"] is True
     assert "승인 기록 없음" in held["why"] and milestone.APPROVE_WHERE in held["why"]
@@ -1337,7 +1338,7 @@ def test_an_environment_shortage_is_reported_apart_and_a_passing_build_is_named(
     milestone.set_planner(b, NAME, {"build_command": _py("pass")}, by="u")
     assert milestone.build(b, NAME, worktree=str(repo["wt"]))["result"] == "passed"
     milestone.request_confirm(b, NAME, head)
-    assert b.rows["check"]["comments"][-1].endswith(f"- build: passed @ {head}")
+    assert f"- build: passed @ {head}" in b.rows["check"]["comments"][-1].split("\n")
 
 
 def test_a_build_that_prints_and_then_times_out_is_a_failed_build(repo):

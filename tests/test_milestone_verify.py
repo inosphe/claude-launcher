@@ -346,3 +346,120 @@ def test_record_and_list_are_open_to_an_agent(monkeypatch, capsys):
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] and out["state"] == "verified"
     assert f"(by s1433-ab)" in b.rows["s1"]["comments"][-1].splitlines()[0]
+
+
+# --------------------------------------------------------------------------- #
+# confirm warns about open items and never refuses (claunch-hj97k.2)
+# --------------------------------------------------------------------------- #
+
+def confirm_board(**kw):
+    """merged_board with every scope closed: the check can be requested."""
+    b = merged_board(**kw)
+    b.rows["s2"]["status"] = "closed"
+    return b
+
+
+def _requests(b):
+    return [t for t in b.rows["check"]["comments"] if t.startswith("CONFIRM REQUESTED")]
+
+
+def test_open_items_warn_on_the_request_and_do_not_refuse_it():
+    b = confirm_board()
+    ids = [i["id"] for i in milestone.verify_items(b, NAME)]
+    out = milestone.request_confirm(b, NAME, HEAD)
+    assert out["requested"] is True
+    play = out["play"]
+    assert set(play) == {"state", "open", "items", "scopes", "heads", "line"}
+    assert (play["state"], play["open"], play["scopes"], play["heads"]) == \
+        ("open", 2, ["s1"], [])
+    assert [i["id"] for i in play["items"]] == ids
+    assert play["items"][0] == {"id": ids[0], "scope": "s1", "what": "PIE 시작 화면",
+                                "method": "automation:Proj.Smoke.Boot", "state": "open"}
+    assert play["line"] == (f"- play: open 2 (s1) {ids[0]} PIE 시작 화면 "
+                            f"[automation:Proj.Smoke.Boot]; {ids[1]} 적 스폰 수 "
+                            "[dump:ue-dump spawns]")
+    assert _requests(b)[-1].split("\n")[2] == play["line"]
+
+
+def test_a_waived_item_leaves_the_warning_and_a_failed_one_stays_in_it():
+    b = confirm_board()
+    ids = [i["id"] for i in milestone.verify_items(b, NAME)]
+    milestone.waive_verify(b, NAME, ids[0], why="화면 없이 확인됨", by="yu")
+    milestone.record_verify(b, NAME, ids[1], "failed", head=HEAD, evidence="red",
+                            paths=["Source/Foo.cpp"])
+    # The failure made a follow-up scope; close it so the check can be asked.
+    for r in b.rows.values():
+        if r.get("parent") == "E" and r["id"] not in ("s1", "s2", "check"):
+            r["status"] = "closed"
+    play = milestone.request_confirm(b, NAME, HEAD)["play"]
+    assert (play["state"], play["open"]) == ("open", 1)
+    assert [(i["id"], i["state"]) for i in play["items"]] == [(ids[1], "failed")]
+    assert play["line"].endswith("[dump:ue-dump spawns] (failed)")
+
+
+def test_every_item_passed_names_the_heads_it_passed_on():
+    b = confirm_board()
+    ids = [i["id"] for i in milestone.verify_items(b, NAME)]
+    milestone.record_verify(b, NAME, ids[0], "passed", head=M2, evidence="ok")
+    milestone.record_verify(b, NAME, ids[1], "passed", head=HEAD, evidence="ok")
+    play = milestone.request_confirm(b, NAME, HEAD)["play"]
+    assert (play["state"], play["open"], play["items"], play["heads"]) == \
+        ("passed", 0, [], [M2, HEAD])
+    assert play["line"] == f"- play: passed @ {M2}, {HEAD}"
+
+
+@pytest.mark.parametrize("waive_all", [False, True])
+def test_no_item_or_only_waived_ones_reads_not_run(waive_all):
+    b = confirm_board(unverified="") if not waive_all else confirm_board()
+    if not waive_all:
+        b.rows["s1"]["comments"] = [t for t in b.rows["s1"]["comments"]
+                                    if not t.startswith("MILESTONE MERGED")]
+    for i in milestone.verify_items(b, NAME):
+        milestone.waive_verify(b, NAME, i["id"], why="x", by="yu")
+    play = milestone.request_confirm(b, NAME, HEAD)["play"]
+    assert (play["state"], play["open"], play["line"]) == ("not-run", 0, "- play: not-run")
+
+
+def test_a_long_item_list_is_cut_on_the_line_and_whole_in_the_object():
+    b = confirm_board(verify=[f"동작 {n} :: visual" for n in range(5)])
+    play = milestone.request_confirm(b, NAME, HEAD)["play"]
+    assert play["open"] == 5 and len(play["items"]) == 5
+    assert play["line"].count(":: ") == 0 and play["line"].count("[visual]") == 3
+    assert play["line"].endswith("; 외 2개")
+
+
+def _card(b):
+    return milestone.check_request(b, NAME, read_heads=lambda planner, mode: {
+        "integration_head": HEAD, "master_head": M2, "error": ""})
+
+
+def test_the_card_shows_the_request_time_play_and_the_play_now():
+    b = confirm_board()
+    ids = [i["id"] for i in milestone.verify_items(b, NAME)]
+    milestone.request_confirm(b, NAME, HEAD)
+    for item in ids:  # the verifier passes both at the same HEAD after the request
+        milestone.record_verify(b, NAME, item, "passed", head=HEAD, evidence="ok")
+    assert milestone.request_confirm(b, NAME, HEAD)["requested"] is False
+    rec = _card(b)
+    assert rec["requested_play"]["state"] == "open"
+    assert rec["requested_play"]["line"].startswith("open 2 (s1) ")
+    assert (rec["play_now"]["state"], rec["play_now"]["heads"]) == ("passed", [HEAD])
+
+
+def test_a_request_made_before_play_lines_reads_no_state():
+    b = confirm_board()
+    b.comment("check", f"CONFIRM REQUESTED @ {HEAD}\n- build: build not run (x)")
+    rec = _card(b)
+    assert rec["requested_play"] == {"state": "", "line": ""}
+    assert rec["play_now"]["state"] == "open"
+
+
+def test_confirm_cli_warns_and_carries_the_play_object(monkeypatch, capsys):
+    b = confirm_board()
+    assert _cli(["confirm", "--spec", NAME, "--head", HEAD], monkeypatch, b) == 0
+    text = capsys.readouterr().out
+    assert "- play: open 2 (s1)" in text and "warning: 2 verify item(s) still open" in text
+    assert _cli(["confirm", "--spec", NAME, "--head", HEAD, "--json"], monkeypatch, b) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True and out["requested"] is False
+    assert (out["play"]["state"], out["play"]["open"]) == ("open", 2)
