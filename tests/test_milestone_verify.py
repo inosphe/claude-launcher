@@ -178,11 +178,36 @@ def test_the_same_failure_at_the_same_head_makes_nothing_new():
     again = milestone.record_verify(b, NAME, item, "failed", head=HEAD, evidence="red")
     assert again["repeat"] and again["followup"] == first["followup"]
     assert len(b.writes()) == n
-    # A later head that passes closes it; one that fails again makes a new follow-up.
-    other = milestone.record_verify(b, NAME, item, "failed", head="1" * 40, evidence="red")
-    assert other["followup"] != first["followup"]
     milestone.record_verify(b, NAME, item, "passed", head="2" * 40, evidence="green")
     assert item not in [i["id"] for i in milestone.verify_items(b, NAME)]
+
+
+def test_a_failure_at_another_head_reuses_the_open_follow_up():
+    b = merged_board()
+    item = milestone.verify_items(b, NAME)[0]["id"]
+    first = milestone.record_verify(b, NAME, item, "failed", head=HEAD, evidence="red 1")
+    made = [c for c in b.calls if c[0] == "create"]
+    again = milestone.record_verify(b, NAME, item, "failed", head="1" * 40, evidence="red 2")
+    assert again["reused"] is True and again["repeat"] is False
+    assert again["followup"] == first["followup"]
+    assert [c for c in b.calls if c[0] == "create"] == made
+    note = b.rows[first["followup"]]["comments"][-1]
+    assert note.startswith(f"PLAY FAILED again @ {'1' * 40}: {item}") and "red 2" in note
+    assert b.rows["s1"]["comments"][-1].startswith(f"PLAY FAILED: @ {'1' * 40} {item}")
+    assert milestone.failures(b, "s1")["play"] == 2
+    assert b.rows["check"]["blocked_by"].count(first["followup"]) == 1
+
+
+def test_a_failure_after_the_follow_up_closed_makes_a_new_one():
+    b = merged_board()
+    item = milestone.verify_items(b, NAME)[0]["id"]
+    first = milestone.record_verify(b, NAME, item, "failed", head=HEAD, evidence="red 1")
+    b.rows[first["followup"]]["status"] = "closed"
+    again = milestone.record_verify(b, NAME, item, "failed", head="1" * 40, evidence="red 2")
+    assert again["reused"] is False and again["followup"] != first["followup"]
+    assert b.rows[again["followup"]]["status"] == "open"
+    [listed] = [i for i in milestone.verify_items(b, NAME) if i["id"] == item]
+    assert listed["followups"] == [first["followup"], again["followup"]]
 
 
 def test_a_failure_with_no_allowlist_needs_paths_and_writes_nothing_first():

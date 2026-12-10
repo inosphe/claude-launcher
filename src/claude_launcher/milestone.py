@@ -3633,7 +3633,10 @@ def record_verify(board, name: str, item_id: str, result: str, *, head: str,
     check made to wait on it -- then a ``play`` failure on the item's scope
     (:func:`record_failure`, never counted toward the defer limit) naming the
     follow-up. The same item failing again at the same head makes nothing
-    (``repeat``). A result that is neither (the play check found no test) is
+    (``repeat``); failing again at another head while a follow-up it made is
+    still open makes no second scope -- that follow-up gets the new head and
+    evidence as a comment and the scope its ``play`` failure (``reused``). A
+    result that is neither (the play check found no test) is
     not recorded: the item stays open. Open to an agent: the verifier session
     records its own checks."""
     if result not in VERIFY_RESULTS:
@@ -3666,6 +3669,20 @@ def record_verify(board, name: str, item_id: str, result: str, *, head: str,
             return {"item": item_id, "result": "failed", "repeat": True,
                     "state": "failed", "head": head, "scope": scope,
                     "followup": (_FOLLOWUP_LINE.findall(t) or [""])[0]}
+    open_followup = next((f for f in item["followups"] if _still_open(board, f)), "")
+    if open_followup:
+        # The item failed again before its follow-up landed: the same fix is
+        # still pending, so that scope hears of it instead of a second one.
+        board.comment(open_followup, f"{PLAY_FAILED} again @ {head}: {item_id}{who}\n"
+                                     f"- evidence: {evidence}")
+        rec = record_failure(board, name, scope, "play",
+                             f"@ {head} {item_id}{who}\n- what: {item['what']}\n"
+                             f"- method: {item['method']}\n- evidence: {evidence}\n"
+                             f"- followup: {open_followup}")
+        return {"item": item_id, "result": "failed", "repeat": False, "reused": True,
+                "state": "failed", "head": head, "scope": scope,
+                "followup": open_followup, "counted": rec["counted"],
+                "deferred": rec["deferred"]}
     allow = list(dict.fromkeys(_split(" ".join(paths or [])))) or allowlist_of(board, scope)
     if not allow:
         raise MilestoneError(f"{item_id}: {scope} records no allowlist; name the files "
@@ -3693,9 +3710,18 @@ def record_verify(board, name: str, item_id: str, result: str, *, head: str,
                          f"@ {head} {item_id}{who}\n- what: {item['what']}\n"
                          f"- method: {item['method']}\n- evidence: {evidence}\n"
                          f"- followup: {followup}")
-    return {"item": item_id, "result": "failed", "repeat": False, "state": "failed",
-            "head": head, "scope": scope, "followup": followup,
+    return {"item": item_id, "result": "failed", "repeat": False, "reused": False,
+            "state": "failed", "head": head, "scope": scope, "followup": followup,
             "allowlist": allow, "counted": rec["counted"], "deferred": rec["deferred"]}
+
+
+def _still_open(board, issue: str) -> bool:
+    """Whether follow-up ``issue`` is on the board and not closed (one the
+    board no longer answers for is not waited on)."""
+    try:
+        return str(board.show(issue).get("status") or "") != "closed"
+    except MilestoneError:
+        return False
 
 
 def waive_verify(board, name: str, item_id: str, *, why: str, by: str) -> dict:
