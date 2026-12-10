@@ -299,7 +299,7 @@ def test_an_epic_without_excluded_globs_says_how_to_record_them(tmp_path):
         http=_ok_http, planner_check=_ok_planner)}
     row = rows["excluded-globs"]
     assert row["ok"] is False and row["severity"] == "warning"
-    assert "milestone outside 가 unknown 으로 멈춘다" in row["detail"]
+    assert "milestone outside 가 경고만 내고" in row["detail"]
     assert ("claunch milestone planner --spec sz-M1 --set excluded_globs=<globs|none> "
             "--by <사람>") in row["detail"]
     assert fleet_preflight.blocking(list(rows.values())) == []

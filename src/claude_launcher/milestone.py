@@ -97,6 +97,9 @@ ADOPT_APPROVED = "ADOPT APPROVED"
 #: A worker's record of files it edits outside its packet's allowlist
 #: (claunch-84jf1): ``OUTSIDE ALLOWLIST: <path>, ... — <reason>``.
 OUTSIDE = "OUTSIDE ALLOWLIST"
+#: A direct scope's result changed files outside its allowlist and integrate
+#: let it through (claunch-5yo74); only a record, nothing reads it back.
+OUTSIDE_WARNING = "OUTSIDE WARNING"
 #: The scope run's design comment (``DESIGN <run> @ <base>``); its ``허용 파일:``
 #: lines, copied from the packet, are the scope's allowlist.
 DESIGN = "DESIGN "
@@ -1755,76 +1758,15 @@ def _shared(path: str, globs: List[str]) -> bool:
     return any(_matches(path, g) for g in globs)
 
 
-def outside(board, name: str, scope: str, paths: List[str], reason: str, *,
-            excluded: Optional[List[str]] = None, by: str = "") -> dict:
-    """Check, and record when clear, a worker's edit of ``paths`` outside
-    ``scope``'s packet allowlist (claunch-84jf1, gds6 sz-l86.1: the dodge
-    binding lived in a file outside the allowlist and the scope stopped as
-    partial). :func:`integrate` does not read allowlists, so this is where the
-    rule is decided, not in the worker's reading of the board.
-
-    ``result`` is ``recorded`` (no excluded glob and no other in-progress
-    scope's allowlist covers a path: one ``OUTSIDE ALLOWLIST`` comment is
-    written and the worker proceeds), or -- nothing written, the worker does
-    not edit and the scheduler holds -- ``excluded`` (a path matches an
-    excluded glob, or lies outside the repository root -- ``..`` that still
-    climbs after folding, or an absolute path (:func:`_escapes`) -- reported
-    with the glob ``..``: workers never edit it), ``overlap`` (another
-    assigned, unclosed scope's allowlist covers it), ``pending`` (such a
-    scope has no ``DESIGN`` comment yet, so its allowlist is unknown -- an
-    empty list is not an answer; a held one is not counted, claunch-l2lv8) or ``unknown`` (no excluded globs are known:
-    the epic's planner has no ``excluded_globs`` and none were given;
-    ``excluded_globs: none`` declares an empty set). Globs follow gds6
-    (:func:`glob_re`).
-
-    The checks run in this order and the first that fires is the answer:
-    ``unknown``, ``excluded``, ``overlap``, ``pending``. So a path outside
-    the root is ``excluded`` only once excluded globs are known -- declared,
-    ``none`` included, or given with ``excluded`` -- and ``unknown`` while
-    the planner has no ``excluded_globs`` key at all.
-
-    A path matching the planner's ``shared_globs`` (claunch-wzqg0, user
-    decision shelter-zero-2 th-6d7a4d option A) is shared: it is left out of
-    ``overlap`` and ``pending`` and recorded with the others, marked
-    ``(shared: ...)`` in the comment. ``excluded`` comes first: a path both
-    excluded and shared is excluded."""
-    row = _scope(board, name, scope)
-    if row.get("status") == "closed":
-        raise MilestoneError(f"{scope}: already closed")
-    files = list(dict.fromkeys(p for p in (_path(x) for x in paths) if p))
-    if not files:
-        raise MilestoneError("outside: --paths names the files outside the allowlist")
-    if not str(reason or "").strip():
-        raise MilestoneError("outside: --reason says why the scope needs them")
-    epic = find_epic(board, name)
-    declared = planner_of(board, epic["id"]).get("excluded_globs")
-    globs = [g for g in (excluded or []) if _path(g)]
-    known = declared is not None or bool(globs)
-    if declared is not None and str(declared).strip().lower() != "none":
-        globs = (_split(declared) if isinstance(declared, str)
-                 else [_path(g) for g in declared]) + globs
-    base = {"scope": scope, "paths": files, "excluded_globs": globs}
-    warnings = _allow_warnings(board, scope)
-    if warnings:
-        base["warnings"] = warnings
-    if not known:
-        return {**base, "result": "unknown",
-                "why": f"no excluded globs known: {epic['id']}'s planner has no "
-                       "excluded_globs and none were given (--excluded); a person "
-                       f"records them with 'claunch milestone planner --spec {name} "
-                       "--set excluded_globs=<globs|none> --by <you>'"}
-    hits = [{"path": p, "glob": ".."} for p in files if _escapes(p)]
-    hits += [{"path": p, "glob": g} for p in files if not _escapes(p)
-             for g in globs if _matches(p, g)]
-    if hits:
-        return {**base, "result": "excluded", "excluded": hits,
-                "why": "workers never edit " + ", ".join(h["path"] for h in hits)}
-    shared_set = _planner_globs(planner_of(board, epic["id"]).get("shared_globs"))
-    shared = [p for p in files if _shared(p, shared_set)]
-    own = [p for p in files if p not in shared]
-    base["shared"] = shared
+def _others_holding(board, name: str, epic_id: str, scope: str,
+                    own: List[str]) -> Tuple[List[dict], List[dict]]:
+    """``(overlaps, pending)`` of ``own`` paths against the other live scopes:
+    an overlap is a path another assigned, unclosed scope's allowlist covers;
+    pending is such a scope with no ``DESIGN`` comment yet, so its allowlist is
+    unknown (a held one is not counted, claunch-l2lv8). Shared by
+    :func:`outside` and :func:`integrate` (claunch-5yo74)."""
     overlaps, pending = [], []
-    for other in (_live_others(board, name, epic["id"], scope) if own else []):
+    for other in (_live_others(board, name, epic_id, scope) if own else []):
         # A held scope with no design is not pending (claunch-l2lv8): its
         # design was given up or a question about it is open, and it starts
         # only once a person releases it -- then its own design and
@@ -1835,14 +1777,97 @@ def outside(board, name: str, scope: str, paths: List[str], reason: str, *,
         for entry in allowlist_of(board, other["id"]):
             overlaps += [{"path": p, "scope": other["id"], "assignee": other["assignee"],
                           "entry": entry} for p in own if _covers(p, entry)]
+    return overlaps, pending
+
+
+def _excluded_globs(board, epic_id: str, given: Optional[List[str]] = None) -> Tuple[List[str], bool]:
+    """``(globs, known)``: the planner's ``excluded_globs`` plus ``given``;
+    ``known`` is false when the planner has no such key and none were given."""
+    declared = planner_of(board, epic_id).get("excluded_globs")
+    globs = [g for g in (given or []) if _path(g)]
+    known = declared is not None or bool(globs)
+    if declared is not None and str(declared).strip().lower() != "none":
+        globs = (_split(declared) if isinstance(declared, str)
+                 else [_path(g) for g in declared]) + globs
+    return globs, known
+
+
+def outside(board, name: str, scope: str, paths: List[str], reason: str, *,
+            excluded: Optional[List[str]] = None, by: str = "") -> dict:
+    """Record a worker's edit of ``paths`` outside ``scope``'s packet
+    allowlist (claunch-84jf1, gds6 sz-l86.1: the dodge binding lived in a
+    file outside the allowlist and the scope stopped as partial).
+
+    An edit outside the allowlist is a warning, not a refusal (claunch-5yo74,
+    user decision th-ed80dc, th-636741): ``result`` is ``recorded`` -- one
+    ``OUTSIDE ALLOWLIST`` comment is written and the worker proceeds -- unless
+    the edit is one of two things. Only these stop it, with nothing written,
+    the worker not editing and the scheduler holding: ``excluded`` (a path
+    matches an excluded glob, or lies outside the repository root -- ``..``
+    that still climbs after folding, or an absolute path (:func:`_escapes`) --
+    reported with the glob ``..``: workers never edit it) and ``overlap``
+    (another assigned, unclosed scope's allowlist covers it: a concurrent
+    edit). Globs follow gds6 (:func:`glob_re`).
+
+    What used to stop is recorded with a ``warnings`` line instead: ``unknown``
+    (the epic's planner has no ``excluded_globs`` and none were given, so only
+    a path outside the root is checked; a person records them with
+    ``claunch milestone planner --spec <name> --set excluded_globs=<globs|none>``)
+    and ``pending`` (another live scope has no ``DESIGN`` comment yet, so its
+    allowlist is unknown and may still cover a path; its design's
+    :func:`allowlist_check` sees the overlap later).
+
+    The checks run in this order and the first that fires is the answer:
+    ``excluded``, ``overlap``.
+
+    A path matching the planner's ``shared_globs`` (claunch-wzqg0, user
+    decision shelter-zero-2 th-6d7a4d option A) is shared: it is left out of
+    ``overlap`` and recorded with the others, marked ``(shared: ...)`` in the
+    comment. ``excluded`` comes first: a path both excluded and shared is
+    excluded."""
+    row = _scope(board, name, scope)
+    if row.get("status") == "closed":
+        raise MilestoneError(f"{scope}: already closed")
+    files = list(dict.fromkeys(p for p in (_path(x) for x in paths) if p))
+    if not files:
+        raise MilestoneError("outside: --paths names the files outside the allowlist")
+    if not str(reason or "").strip():
+        raise MilestoneError("outside: --reason says why the scope needs them")
+    epic = find_epic(board, name)
+    globs, known = _excluded_globs(board, epic["id"], excluded)
+    base = {"scope": scope, "paths": files, "excluded_globs": globs}
+    warnings = _allow_warnings(board, scope)
+    if not known:
+        warnings.append(
+            f"no excluded globs known: {epic['id']}'s planner has no excluded_globs "
+            "and none were given (--excluded); only a path outside the repository "
+            f"root was checked. A person records them with 'claunch milestone planner "
+            f"--spec {name} --set excluded_globs=<globs|none> --by <you>'")
+    hits = [{"path": p, "glob": ".."} for p in files if _escapes(p)]
+    hits += [{"path": p, "glob": g} for p in files if not _escapes(p)
+             for g in globs if _matches(p, g)]
+    if hits:
+        if warnings:
+            base["warnings"] = warnings
+        return {**base, "result": "excluded", "excluded": hits,
+                "why": "workers never edit " + ", ".join(h["path"] for h in hits)}
+    shared_set = _planner_globs(planner_of(board, epic["id"]).get("shared_globs"))
+    shared = [p for p in files if _shared(p, shared_set)]
+    own = [p for p in files if p not in shared]
+    base["shared"] = shared
+    overlaps, pending = _others_holding(board, name, epic["id"], scope, own)
     if overlaps:
+        if warnings:
+            base["warnings"] = warnings
         return {**base, "result": "overlap", "overlaps": overlaps,
                 "why": "; ".join(f"{o['path']} is in {o['scope']}'s allowlist "
                                  f"({o['assignee']})" for o in overlaps)}
     if pending:
-        return {**base, "result": "pending", "pending": pending,
-                "why": "allowlist not yet recorded (no DESIGN comment) for "
-                       + ", ".join(f"{o['scope']} ({o['assignee']})" for o in pending)}
+        warnings.append("allowlist not yet recorded (no DESIGN comment) for "
+                        + ", ".join(f"{o['scope']} ({o['assignee']})" for o in pending)
+                        + "; recorded anyway, its design checks the overlap later")
+    if warnings:
+        base["warnings"] = warnings
     who = f" (by {by})" if by else ""
     mark = f" (shared: {', '.join(shared)})" if shared else ""
     board.comment(scope, f"{OUTSIDE}: {', '.join(files)} — {reason.strip()}{mark}{who}")
@@ -3039,11 +3064,31 @@ def _older_than_assignment(board, scope: str, worktree: str, head: str,
 def direct_outside(board, scope: str, repo: str, base: str, result: str) -> List[str]:
     """The files the result ``base..result`` changes that ``scope``'s
     allowlist (:func:`allowlist_of`) does not cover. Used for a direct scope,
-    whose allowlist is the files its request named."""
+    whose allowlist is the files its request named. :func:`integrate` warns
+    about them and stops only for :func:`_outside_stops` (claunch-5yo74)."""
     allow = allowlist_of(board, scope)
     names = _git(repo, "diff", "--name-only", f"{base}...{result}").stdout.split("\n")
     return [p for p in (_path(n) for n in names) if p
             and not any(_covers(p, e) for e in allow)]
+
+
+def _outside_stops(board, name: str, scope: str, files: List[str]) -> List[dict]:
+    """The ``files`` a scope may not edit although they lie outside its
+    allowlist (claunch-5yo74): a path matching the planner's ``excluded_globs``
+    or an unshared path another live scope's allowlist covers. Each entry has
+    ``path``, ``why`` and the glob or the other scope. Everything else outside
+    the allowlist is a warning."""
+    epic = find_epic(board, name)
+    globs, _ = _excluded_globs(board, epic["id"])
+    stops = [{"path": p, "glob": g, "why": f"matches excluded glob {g}"}
+             for p in files for g in globs if _matches(p, g)]
+    stopped = {s["path"] for s in stops}
+    shared_set = _planner_globs(planner_of(board, epic["id"]).get("shared_globs"))
+    own = [p for p in files if p not in stopped and not _shared(p, shared_set)]
+    overlaps, _ = _others_holding(board, name, epic["id"], scope, own)
+    stops += [{"path": o["path"], "scope": o["scope"],
+               "why": f"in {o['scope']}'s allowlist ({o['assignee']})"} for o in overlaps]
+    return stops
 
 
 def _base_control(worktree: str, head: str, test_cmd: str, timeout: int,
@@ -3345,18 +3390,28 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
                         "commits needs the user's approval "
                         f"(claunch milestone adopt {scope} --commits ... --by <user>)")}
 
+    outside_warning, out_files = "", []
     if is_direct(row):
         # A direct scope has no planner packet: the files the request named
         # (its DESIGN direct line) and its OUTSIDE ALLOWLIST records are the
         # allowlist, and a result reaching past them fails like a candidate.
         out = direct_outside(board, scope, worktree, base_full, worker_full)
-        if out:
+        stops = _outside_stops(board, name, scope, out) if out else []
+        if stops:
             detail = (f"@ {base_full[:12]}..{worker_full[:12]}: scope:direct result "
-                      f"touches files outside its allowlist: {', '.join(out)} "
-                      f"(claunch milestone outside {scope} --paths ... records them)")
+                      f"touches files outside its allowlist that it may not edit: "
+                      f"{'; '.join(s['path'] + ' (' + s['why'] + ')' for s in stops)} "
+                      f"(claunch milestone outside {scope} --paths ... checks them)")
             return {"scope": scope, "result": "failed", "stage": "allowlist",
-                    "head": head, "outside": out,
+                    "head": head, "outside": out, "stops": stops,
                     **record_failure(board, name, scope, "candidate", detail, limit=limit)}
+        # Outside the allowlist, not excluded and not another scope's: a
+        # warning on the board and in the result, the merge goes on.
+        out_files = out
+        outside_warning = (f"{OUTSIDE_WARNING}: {', '.join(out)} @ "
+                           f"{base_full[:12]}..{worker_full[:12]} — "
+                           "not in the scope's allowlist, no excluded glob or other "
+                           "scope's allowlist covers them (integrate)") if out else ""
 
     tmp, ck = _temp_path(worktree, "c", scratch, root=checkout_root, timeout=timeout)
 
@@ -3433,6 +3488,8 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
                     "reverted": reverted, "assignee_restored": restored,
                     "uncounted": True}
         try:
+            if outside_warning:
+                board.comment(scope, outside_warning)
             board.comment(scope, _merged_text(base=base_full, worker=worker_full,
                                               merge=candidate, branch=branch, was=head,
                                               assignee=worker, fetched=fetched,
@@ -3446,7 +3503,8 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
                 "base": base_full, "worker": worker_full, "merge": candidate,
                 **({"fetched": fetched} if fetched else {}),
                 **({"unverified": unverified.strip()} if unverified.strip() else {}),
-                **({"verify": [verify_line(v) for v in verify]} if verify else {})}
+                **({"verify": [verify_line(v) for v in verify]} if verify else {}),
+                **({"outside_warning": out_files} if outside_warning else {})}
 
     try:
         out = run()

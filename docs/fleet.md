@@ -234,7 +234,7 @@ preflight:
 | `path` | `value` 경로가 있다 |
 | `candidate-test` | 마일스톤의 병합 후보 시험 명령이 있다(아래) |
 | `scopes` | 지금 배정할 수 있는 범위(`milestone.state` 의 ready)가 1건 이상이다. 상세에 ready 수, 서기 확인 대기 수와 그 사유별 수(4f절), 진행 중·결정 대기·hold·미룸·선행 대기 수를 적는다(claunch-rlta1) |
-| `excluded-globs` | 에픽 planner 에 `excluded_globs` 키가 있다(`none` 도 기록으로 친다). 없으면 허용 파일 밖 수정이 처음 필요한 범위에서 `milestone outside` 가 unknown 으로 멈추므로, 상세가 `claunch milestone planner --spec <명세> --set excluded_globs=<globs\|none> --by <사람>` 을 안내한다(claunch-rlta1, 사용자 사례 th-6d7a4d) |
+| `excluded-globs` | 에픽 planner 에 `excluded_globs` 키가 있다(`none` 도 기록으로 친다). 없으면 허용 파일 밖 수정이 처음 필요한 범위에서 `milestone outside` 가 경고만 내고 고치지 않는 파일(excluded)을 가려내지 못하므로, 상세가 `claunch milestone planner --spec <명세> --set excluded_globs=<globs\|none> --by <사람>` 을 안내한다(claunch-rlta1, 사용자 사례 th-6d7a4d) |
 | `planner` | 에픽 planner 의 `server`·`workspace` 로 `GET /w/<workspace>/api/health` 를 planner 토큰(`planner_token.resolve`, 스케줄러가 보내는 것과 같은 값)을 실어 부르고, 15초(`PLANNER_TIMEOUT`) 안에 JSON 2xx 를 받는다(claunch-571cs). milestone-progress 는 첫 호출이 25–90초 걸려 검사 경로로 쓰지 않는다(claunch-ck617). 토큰 없이 JSON 을 받으면(같은 호스트의 gds6) 통과한다 |
 
 - 치환할 값이 비면(에픽이 없어 planner 가 없음 등) 그 점검은 무엇이 비었는지와 함께 실패한다.
