@@ -9217,6 +9217,7 @@ body.embed #main { width: 100%; }
    just be swatted away, and a stray click on a decision is a restart. */
 .notice.gate { cursor: default; }
 .gate-reason { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; }
+.gate-command code { white-space: pre-wrap; overflow-wrap: anywhere; }
 /* A gate body drawn as markdown (claunch-ns4kd): the ask writes headings,
    lists and the plan's own breaks, and the card renders them as elements —
    so pre-wrap would turn the newlines between those elements into blank

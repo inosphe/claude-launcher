@@ -234,7 +234,12 @@ def sha256_of(path: Path) -> str:
 
 
 def command_line(argv: Sequence[str]) -> str:
-    """The argv as one line a person can read (and paste in a POSIX shell)."""
+    """The argv as one line a person can read and paste into this machine's
+    shell (POSIX quoting, or the Windows command-line rules)."""
+    if os.name == "nt":
+        import subprocess
+
+        return subprocess.list2cmdline([str(a) for a in argv])
     import shlex
 
     return " ".join(shlex.quote(str(a)) for a in argv)

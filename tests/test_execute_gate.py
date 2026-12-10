@@ -119,7 +119,8 @@ def test_filing_is_pending_and_runs_nothing(home, tmp_path):
     rec = _file(gate)
     assert rec["status"] == "pending"
     assert rec["argv"][:3] == ["tool", "make", "box"]
-    assert rec["command"].startswith("tool make box --out=")
+    assert rec["command"] == execute_gate.command_line(rec["argv"])
+    assert rec["command"].startswith("tool make box ")
     assert "deadline" not in rec
     assert runner.calls == [] and told == []
     reply = execute_gate.pending_reply(rec)
