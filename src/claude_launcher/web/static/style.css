@@ -8410,8 +8410,10 @@ body.embed #main { width: 100%; }
      the shell to its three viewport steps. `container-type` on a flex row
      measures its content box; measured, the bar is 272px of viewport wide
      with a 252px content box. 390px measured: menu 44 + dot 9 + bell 44 +
-     link 64 + zoom 74 + more 44 + 5 gaps of 6 + 20 padding = 329, leaving
-     the title 61. At 272px the knob's 74 goes and the title keeps 45.
+     link 64 + zoom 74 + more 44 + 6 gaps of 6 (seven items are up, the title
+     included) + 20 padding = 335, leaving the title 55. At 272px the knob's
+     74 goes and the title keeps its 5ch floor (44.5) while the link chip
+     absorbs the rest.
      `tests/web/mobiletop_browser.cjs` holds this at 272, 320 and 390 with a
      40px title floor and a no-overflow assertion -- deleting the `5ch`
      rule or the `@container` block reddens it. */
@@ -8422,10 +8424,18 @@ body.embed #main { width: 100%; }
   @container phonebar (max-width: 330px) {
     #mobile-top #m-zoom { display: none; }
   }
-  /* The floor: 240px is the narrowest split-screen viewport seen in use, and
-     with the title's 5ch and the link chip's 1ch kept the bar still runs 8px
-     over there. The state dot goes last -- the title beside it still names
-     the session, and `⋯` must stay on screen. */
+  /* The floor: the state dot goes last -- the title beside it still names the
+     session, and `⋯` must stay on screen. There is no lower step, so below
+     this width the bar overflows rather than dropping anything else.
+     Measured on this tree (fixture daemon, session page, hasTouch/isMobile):
+     the bar first runs over at a 232px viewport (1px), then 8px at 225px and
+     33px at 200px; at 233px and up it fits exactly, including 240px -- the
+     narrowest split-screen viewport seen in use -- where nothing is over.
+     The title holds its `5ch` (44.5px) all the way down to 200px: it is the
+     one item that never yields, which is the point of the order above.
+     This 225px step is a CONTENT width, so it fires at a 245px viewport --
+     the bar's content box is the viewport minus its 20px padding. That is
+     why the dot is already gone at 240px, and why it returns at 246px. */
   @container phonebar (max-width: 225px) {
     #mobile-top #m-dot { display: none; }
   }
