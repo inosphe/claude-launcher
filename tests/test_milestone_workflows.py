@@ -610,3 +610,20 @@ def test_a_retry_exit_reruns_the_failed_round_once():
     part = design[i:i + 400]
     assert "`claunch milestone gds6 --spec ${params.spec} retry --run <run id>` 를 한 번 부르고" in part
     assert "`wait` 로 돌아간다" in part and "retry 가 1(거절)로 끝나면 fail 로 보고한다" in part
+
+
+def test_the_scheduler_does_not_repeat_an_unchanged_report():
+    """claunch-08f43 (th-636741 m-11e26776): while only a human answer is awaited,
+    each timer round must not post the same summary to the thread again. A new
+    decision request still goes to the thread (claunch-j6itv)."""
+    dispatch = _prompt("milestone-scheduler-v2", "dispatch")
+    i = dispatch.index("바뀐 것이 없는 바퀴는 다시 올리지 않는다(claunch-08f43")
+    # the thread rule it must not contradict is still there, and comes first
+    assert dispatch.index("사용자 요청은 스레드로(claunch-j6itv") < i
+    # the item defers to that section for new decision requests
+    assert "「사용자 요청은 스레드로」" in dispatch[i:i + 1400]
+
+
+def test_the_milestone_doc_states_the_no_repeat_report_rule():
+    doc = (WORKFLOWS.parents[3] / "docs" / "milestone.md").read_text(encoding="utf-8")
+    assert "claunch-08f43" in doc
