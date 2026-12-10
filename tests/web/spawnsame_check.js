@@ -544,6 +544,61 @@ check("...and a start-input seed with it",
   check("...and no 'could not be copied' note",
         !bareSeed.opening_images_note && !bareSeed.opening_files_note, bareSeed);
 
+  /* ---- 4b. the bytes come over a transport that can carry them (claunch-swlri)
+     The copy above stubbed `api` with whatever shape the caller wanted, so it
+     passed while the browser did not: `api(path)` sends a read through the
+     batch/control-socket path, whose answers are built by `batchResponse` and
+     `batchKeptResponse` -- `json` and `text` only, no `blob`. `resp.blob()`
+     threw, the catch counted the attachment as skipped, and the opening's
+     images never reached the form.
+
+     So this models the two transports the way the page really builds them: a
+     batched read is `batchResponse`'s own object (taken from app.js, not a
+     copy of it), and only a direct read (`noBatch`) is a fetch Response with
+     bytes. A copy that asks the batch path must fail here. */
+  {
+    const model = {};
+    vm.createContext(model);
+    vm.runInContext(slice("batchResponse") + "\nthis.batch = batchResponse;", model);
+    const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+    const askedWith = [];
+    const tctx = {
+      File, Blob,
+      api: async (path, opts) => {
+        askedWith.push([path, !!(opts && opts.noBatch)]);
+        if (path === "/api/sessions/s9/opening/attachments") {
+          return {
+            ok: true,
+            json: async () => ({
+              images: [{ name: "shot.png", type: "image/png" }],
+              files: [{ id: "a".repeat(20), name: "log.txt", bytes: 3 }],
+            }),
+          };
+        }
+        // The batch route answers a binary route with no body: its payload is
+        // null, and `batchResponse` gives an object without `blob`. That is
+        // exactly what the page held while the copy silently failed.
+        if (!(opts && opts.noBatch)) return model.batch(null, true, 200);
+        const image = path.includes("/opening/images/");
+        return new Response(new Blob([image ? PNG : Buffer.from("log")],
+                                     { type: image ? "image/png" : "text/plain" }),
+                            { status: 200 });
+      },
+    };
+    vm.createContext(tctx);
+    vm.runInContext(slice("spawnSameAttachments")
+      + "\nthis.f = spawnSameAttachments;", tctx);
+    const got = await tctx.f("s9");
+    check("over the real transports the image is copied and not counted as skipped",
+          got.images.length === 1 && first(got.images, "name") === "shot.png"
+          && got.images_skipped === 0, got);
+    check("...and so is the uploaded file",
+          got.files.length === 1 && first(got.files, "name") === "log.txt"
+          && got.files_skipped === 0, got);
+    check("...both bytes read directly, off the batch transport that cannot carry them",
+          askedWith.filter(([, direct]) => direct).length === 2, askedWith);
+  }
+
   if (failures) {
     console.log(`spawnsame_check: ${failures} failure(s)`);
     process.exit(1);
