@@ -1157,6 +1157,14 @@ DAEMON_DEFAULTS = {
     "landing_audit_enqueue": False,
     "landing_audit_interval": 300.0,
     "landing_audit_base": "master",
+    # The leader checkout's git activity on the daemon's clock
+    # (daemon/git_activity_clock.py, claunch-llc2m): every
+    # git_activity_interval seconds the reflogs of each improv-leader-v2
+    # session's checkout are read and checkout/merge/pull/push/rebase/reset
+    # entries are posted to that session's thread titled "git 활동 기록".
+    # git_activity_clock=false turns the pass off.
+    "git_activity_clock": True,
+    "git_activity_interval": 30.0,
     # HOLD-UNTIL release on the daemon's clock (daemon/hold_until_clock.py,
     # claunch-wq4z6): every hold_until_interval seconds it writes
     # `CLEARED: hold @ <tip>` for a HOLD-UNTIL whose prerequisite closed as
