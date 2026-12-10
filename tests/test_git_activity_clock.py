@@ -10,9 +10,15 @@ T5 a clock started again on the same state file (a daemon restart) posts nothing
    twice and still posts what happened since
 T6 a closed fixed thread is not written to: a new one is opened
 T7 git_activity_clock=false skips the pass; the defaults are declared
+T8 another worktree of the same repository shares the remote-tracking refs and
+   their reflogs: its pushes -- of its own branch, and of the leader's branch
+   that the leader then pulls -- are not the leader's push; the pull is
+T9 a push right before a switch to another branch is still posted
+T10 pull --rebase is one pull, not one per step
 """
 
 import subprocess
+import time
 
 import pytest
 
@@ -78,6 +84,9 @@ def test_t1_classify():
     assert G.classify("refs/remotes/origin/master", "update by push") == "push"
     assert G.classify("refs/remotes/origin/master", "fetch: fast-forward") is None
     assert G.classify("refs/remotes/origin/master", "pull --ff-only: fast-forward") is None
+    assert G.classify("HEAD", "pull --rebase (start): checkout 1234") is None
+    assert G.classify("HEAD", "pull --rebase (pick): mine") is None
+    assert G.classify("HEAD", "pull --rebase (finish): returning to refs/heads/master") == "pull"
 
 
 def test_t2_t3_t4_first_sight_then_activity(tmp_path, repo, threads):
@@ -162,3 +171,57 @@ def test_t7_off_and_defaults(tmp_path, repo, threads):
     assert cfg_store.DAEMON_DEFAULTS["git_activity_clock"] is True
     assert cfg_store.DAEMON_DEFAULTS["git_activity_interval"] == 30.0
     assert G.config({"git_activity_interval": -1})["interval"] == G.TICK
+
+
+def test_t8_another_worktrees_push_is_not_the_leaders(tmp_path, repo, threads):
+    main = repo["main"]
+    wt = tmp_path / "wt"
+    _git(main, "worktree", "add", "-q", "-b", "w", str(wt))
+    clock = _clock(tmp_path, main, threads)
+    clock.pass_once()
+
+    # the other worktree pushes its own branch, then the leader's branch
+    _git(wt, "commit", "-q", "--allow-empty", "-m", "theirs")
+    _git(wt, "push", "-q", "origin", "w")
+    _git(wt, "push", "-q", "origin", "w:master")
+    key = f"{SESSION}\t{main}"
+    assert clock.pass_once()["posted"] == {}
+    assert _fixed(threads) == []
+
+    # the leader pulls that commit later: a pull, not a push
+    time.sleep(1.1)        # reflog times are whole seconds (a documented limit)
+    _git(main, "pull", "-q", "--ff-only", "origin", "master")
+    assert clock.pass_once()["posted"][key] == ["pull"]
+
+    # and the leader's own push of its own commit still counts
+    _git(main, "commit", "-q", "--allow-empty", "-m", "mine")
+    _git(main, "push", "-q", "origin", "master")
+    assert clock.pass_once()["posted"][key] == ["commit", "push"]
+
+
+def test_t9_push_then_switch_in_one_pass(tmp_path, repo, threads):
+    main = repo["main"]
+    clock = _clock(tmp_path, main, threads)
+    clock.pass_once()
+    _git(main, "checkout", "-q", "-b", "feat")
+    _git(main, "commit", "-q", "--allow-empty", "-m", "feat work")
+    _git(main, "push", "-q", "-u", "origin", "feat")
+    _git(main, "checkout", "-q", "master")
+    rec = clock.pass_once()
+    # same-second events keep HEAD's first, so only the set is fixed
+    assert sorted(rec["posted"][f"{SESSION}\t{main}"]) == ["checkout", "checkout", "commit", "push"]
+    body = _bodies(threads, _fixed(threads)[0]["id"])[0]
+    assert "**push** `origin/feat`" in body
+
+
+def test_t10_pull_rebase_is_one_pull(tmp_path, repo, threads):
+    main, other = repo["main"], repo["other"]
+    clock = _clock(tmp_path, main, threads)
+    clock.pass_once()
+    _git(other, "commit", "-q", "--allow-empty", "-m", "theirs")
+    _git(other, "push", "-q", "origin", "master")
+    _git(main, "commit", "-q", "--allow-empty", "-m", "mine 1")
+    _git(main, "commit", "-q", "--allow-empty", "-m", "mine 2")
+    _git(main, "pull", "-q", "--rebase", "origin", "master")
+    kinds = clock.pass_once()["posted"][f"{SESSION}\t{main}"]
+    assert kinds == ["commit", "commit", "pull"]

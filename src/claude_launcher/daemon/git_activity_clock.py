@@ -14,10 +14,26 @@ one the landing audit uses), it reads the new reflog entries of
 * ``HEAD`` of the session's checkout -- ``checkout``, ``merge``, ``pull``,
   ``rebase`` (the finished rebase only), ``reset``, ``commit`` and
   ``cherry-pick``;
-* every remote-tracking ref (``refs/remotes/<remote>/<branch>``) -- the
-  ``update by push`` entries, which are what a push leaves behind locally.
-  Fetches move the same refs; they are not activity of the checkout and are
-  left out.
+* the remote-tracking refs this checkout pushes to -- the ``update by
+  push`` entries, which are what a push leaves behind locally. Fetches move
+  the same refs; they are not activity of the checkout and are left out.
+
+Remote-tracking refs and their reflogs live in the repository's common git
+directory: every linked worktree of the repository writes to the same ones.
+So the clock reads only the refs of branches this checkout had checked out --
+the ``@{upstream}`` and ``@{push}`` of the current branch and of each branch
+a ``checkout`` entry of this pass names, plus every ref the previous pass
+read (one pass more, so a push just before a switch is not lost) -- and a
+push entry counts only when this checkout's ``HEAD`` held the pushed commit
+at or before the push (its HEAD reflog has that sha no later than the push
+entry's time). A push by another worktree of a commit the leader pulls
+later is therefore not the leader's push; the pull is posted as a pull.
+
+Known limits: a push to a ref other than the current branch's upstream or
+push target (``git push origin other``, ``HEAD:refs/heads/x``) and a push
+from a detached HEAD are not recorded; reflog times are whole seconds, so a
+push by another worktree and the leader's pull of it in the same second
+cannot be ordered and that push counts as the leader's.
 
 and posts one message per pass into the session's thread titled
 :data:`TITLE` -- the first open one, or a new one when there is none. The
@@ -132,14 +148,43 @@ def reflog(cwd: str, ref: str, depth: int = DEPTH) -> List[Dict[str, Any]]:
     return entries
 
 
-def remote_refs(cwd: str) -> List[str]:
-    """The remote-tracking refs of the checkout's repository, without the
-    symbolic ``<remote>/HEAD``."""
-    out = _git(cwd, "for-each-ref", "--format=%(refname)", "refs/remotes")
-    if not out:
+def push_refs(cwd: str, branches: List[str]) -> List[str]:
+    """The remote-tracking refs the local ``branches`` track or push to
+    (``%(upstream)`` and ``%(push)`` of each), in one git call. A branch
+    that does not exist, or has neither, gives nothing."""
+    names = sorted({b for b in branches if b})
+    if not names:
         return []
-    return [r.strip() for r in out.splitlines()
-            if r.strip() and not r.strip().endswith("/HEAD")]
+    out = _git(cwd, "for-each-ref", f"--format=%(upstream){_SEP}%(push)",
+               *[f"refs/heads/{b}" for b in names])
+    refs: List[str] = []
+    for line in (out or "").splitlines():
+        for ref in line.split(_SEP):
+            ref = ref.strip()
+            if ref.startswith("refs/remotes/") and ref not in refs:
+                refs.append(ref)
+    return refs
+
+
+_CHECKOUT = re.compile(r"checkout: moving from (.+) to (.+)$")
+
+
+def checkout_branches(entries: List[Dict[str, Any]]) -> List[str]:
+    """The names a list of HEAD entries' ``checkout`` subjects move from and
+    to (a detached sha among them names no branch and is dropped later by
+    :func:`push_refs`)."""
+    names: List[str] = []
+    for e in entries:
+        m = _CHECKOUT.match(e.get("subject") or "")
+        if m:
+            names.extend([m.group(1).strip(), m.group(2).strip()])
+    return names
+
+
+def pushed_here(push: Dict[str, Any], head: List[Dict[str, Any]]) -> bool:
+    """Whether this checkout's HEAD held ``push``'s commit at or before the
+    push: a HEAD reflog entry with that sha no later than the push entry."""
+    return any(e["sha"] == push["sha"] and e["at"] <= push["at"] for e in head)
 
 
 def current_branch(cwd: str) -> str:
@@ -168,6 +213,11 @@ def classify(ref: str, subject: str) -> Optional[str]:
     if s.startswith("merge ") or s.startswith("commit (merge)"):
         return "merge"
     if s.startswith("pull"):
+        # ``pull --rebase`` leaves (start), one (pick) per commit and (finish);
+        # the pull is the finish, as for a rebase.
+        head = s.split(":", 1)[0]
+        if "(" in head and "(finish)" not in head:
+            return None
         return "pull"
     if s.startswith("rebase") and "(finish)" in s.split(":", 1)[0]:
         return "rebase"
@@ -231,7 +281,7 @@ def describe(event: Dict[str, Any]) -> str:
         return (f"{head} `{_ref_name(event['ref'])}` "
                 f"{_short(event.get('old')) or '?'} → {_short(event['sha'])}")
     if kind == "checkout":
-        m = re.match(r"checkout: moving from (.+) to (.+)$", subject)
+        m = _CHECKOUT.match(subject)
         if m:
             return f"{head} `{m.group(1)}` → `{m.group(2)}` (HEAD {_short(event['sha'])})"
     moved = f"{_short(event.get('old')) or '?'} → {_short(event['sha'])}"
@@ -253,8 +303,9 @@ def message(cwd: str, branch: str, head: str, events: List[Dict[str, Any]]) -> s
 # state
 # --------------------------------------------------------------------------- #
 class State:
-    """``{"<session>\\t<cwd>": {"refs": {ref: key}, "thread": tid}}`` in one
-    JSON file, rewritten whole (it is small: a few refs per leader)."""
+    """``{"<session>\\t<cwd>": {"refs": {ref: key}, "thread": tid, "at":
+    unix seconds of the pass}}`` in one JSON file, rewritten whole (it is
+    small: a few refs per leader)."""
 
     def __init__(self, path: Optional[Path] = None):
         self.path = Path(path) if path is not None else paths.daemon_dir() / STATE_FILE
@@ -363,8 +414,10 @@ class Clock:
             session, cwd = leader["session"], leader["cwd"]
             key = f"{session}\t{cwd}"
             entry = data.get(key) if isinstance(data.get(key), dict) else {}
+            started = int(time.time())
             try:
-                events, refs = self._scan(cwd, entry.get("refs") or {}, known=key in data)
+                events, refs = self._scan(cwd, entry.get("refs") or {}, known=key in data,
+                                          since=entry.get("at"))
             except Exception as exc:  # noqa: BLE001 -- a broken checkout does not stop the rest
                 log.warning("git activity: reading %s failed: %s", cwd, exc)
                 record["errors"][key] = str(exc)
@@ -379,7 +432,7 @@ class Clock:
                 record["posted"][key] = [e["kind"] for e in events]
             else:
                 tid = entry.get("thread")
-            new = {"refs": refs, "thread": tid}
+            new = {"refs": refs, "thread": tid, "at": started}
             if data.get(key) != new:
                 data[key] = new
                 changed = True
@@ -387,24 +440,47 @@ class Clock:
             self.state.save(data)
         return record
 
-    def _scan(self, cwd: str, seen: Dict[str, Any], *,
-              known: bool) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    def _scan(self, cwd: str, seen: Dict[str, Any], *, known: bool,
+              since: Any = None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """The new events of ``cwd`` (oldest first) and the refs' new
-        positions. ``known``: the checkout was recorded by an earlier pass."""
+        positions. ``known``: the checkout was recorded by an earlier pass;
+        ``since``: that pass's start (unix seconds), the bound for a
+        remote-tracking ref read for the first time."""
         events: List[Dict[str, Any]] = []
         refs: Dict[str, Any] = {}
-        for ref in ["HEAD", *remote_refs(cwd)]:
+        head = reflog(cwd, "HEAD")
+        if head:
+            fresh, _found = new_entries(head, seen.get("HEAD"), born=known and "HEAD" not in seen)
+            for e in fresh:
+                kind = classify("HEAD", e["subject"])
+                if kind:
+                    events.append({**e, "ref": "HEAD", "kind": kind})
+            refs["HEAD"] = _key(head[0])
+            branches = [current_branch(cwd), *checkout_branches(fresh)]
+        else:
+            if "HEAD" in seen:
+                refs["HEAD"] = seen["HEAD"]
+            branches = [current_branch(cwd)]
+        wanted = push_refs(cwd, branches)
+        # A ref the previous pass read is read once more, then dropped when
+        # nothing names it: a push right before a switch is still seen.
+        for ref in [*wanted, *[r for r in seen if r != "HEAD" and r not in wanted]]:
             entries = reflog(cwd, ref)
             if not entries:
-                if ref in seen:
+                if ref in seen and ref in wanted:
                     refs[ref] = seen[ref]
                 continue
-            fresh, _found = new_entries(entries, seen.get(ref), born=known and ref not in seen)
+            if ref in seen:
+                fresh, _found = new_entries(entries, seen[ref])
+            elif known and isinstance(since, (int, float)):
+                fresh = [e for e in new_entries(entries, None, born=True)[0] if e["at"] >= since]
+            else:
+                fresh = []
             for e in fresh:
-                kind = classify(ref, e["subject"])
-                if kind:
-                    events.append({**e, "ref": ref, "kind": kind})
-            refs[ref] = _key(entries[0])
+                if classify(ref, e["subject"]) == "push" and pushed_here(e, head):
+                    events.append({**e, "ref": ref, "kind": "push"})
+            if ref in wanted:
+                refs[ref] = _key(entries[0])
         events.sort(key=lambda e: (e["at"], 0 if e["ref"] == "HEAD" else 1))
         return events, refs
 
