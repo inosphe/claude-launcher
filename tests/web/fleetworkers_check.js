@@ -5,7 +5,11 @@
    exists, an input press sends {value}, and a value over the workers cap
    is asked about (409 needs_cap) and sent again with cap: true only when
    the person agrees. A scope whose clerk record carries pass_markers
-   (gds6-0qw1.9.1) gets the 「설계 전 통과」 chip; one without does not. */
+   (gds6-0qw1.9.1) gets the 「설계 전 통과」 chip; one without does not.
+   claunch-q2f9b: the cap line stands apart from the concurrency line, says
+   why there is no cap, shows 「여유 0(초과 n)」 over a lowered cap; a cap
+   press under the concurrency is confirmed before confirm: true goes; an
+   attach press lists every delegation row before confirm: true goes. */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -71,7 +75,22 @@ const S = {
   assert.deepStrictEqual(JSON.parse(JSON.stringify(pressed)), [['reap', {session: 'm-w3'}]]);
   assert(!labelled('동작 reap'), 'reap is not on the action bar');
   assert(!nodes.some(n => n.tag === 'button' && /추가/.test(n.textContent)), 'no add-worker button');
-  assert(nodes.some(n => n.textContent.includes('위임 상한 3 · 살아 있음 3 · 여유 0')));
+  assert.strictEqual(labelled('워커 상한').textContent, '워커 상한 3 · 살아 있음 3 · 여유 0');
+  assert(nodes.some(n => n.textContent === '동시 진행 1'), 'the concurrency is its own line');
+
+  // no delegation: the cap line still stands, with the reason
+  const none = {...S, workers: {...S.workers, rows: [], delegations: [], max: 0, live: 0, room: null,
+    why: '이 launch 에는 위임이 없어 새 워커는 모두 승인 카드'}};
+  const noneNodes = ctx.FleetPage.statusView(none, {press: () => {}, refresh: () => {}, busy: '', notice: ''}).flatMap(all);
+  assert.strictEqual(noneNodes.find(n => n.attributes['aria-label'] === '워커 상한').textContent,
+    '워커 상한: 없음 — 이 launch 에는 위임이 없어 새 워커는 모두 승인 카드');
+
+  // a cap lowered under the live workers: none is ended, the excess shows
+  const over = {...S, workers: {...S.workers, delegations: [{id: 'dl-1', group: 'w', max: 1, live: 3}],
+    max: 1, live: 3, room: 0, over: 2}};
+  const overNodes = ctx.FleetPage.statusView(over, {press: () => {}, refresh: () => {}, busy: '', notice: ''}).flatMap(all);
+  assert.strictEqual(overNodes.find(n => n.attributes['aria-label'] === '워커 상한').textContent,
+    '워커 상한 1 · 살아 있음 3 · 여유 0(초과 2)');
   const mark = labelled('범위 s1 설계 전 통과');
   assert(mark && mark.textContent === '설계 전 통과', 'a pass before any design is marked');
   assert.strictEqual(mark.title, '산출물 없음 — 설계 전 표식 통과');
@@ -108,5 +127,42 @@ const S = {
   prompted = null; calls.length = 0;
   assert.strictEqual(await ctx.FleetPage.pressAction('fl-1', S.actions[1]), null);
   assert.strictEqual(calls.length, 0);
+
+  // cap: the value goes; under the concurrency the person is asked first
+  const cap = action('cap', 'cap', 'w', {value: 3, group: 'w'});
+  confirmed = true; prompted = '1'; calls.length = 0;
+  answer = body => body.confirm ? [200, {ok: true, cap: {delegation: 'dl-1', max: 1, live: 3, over: 2}}]
+    : [409, {error: 'x', needs_confirm: {kind: 'below_concurrency', value: 1, concurrency: 2, max: 3, live: 3, ceiling: 6}}];
+  notice = await ctx.FleetPage.pressAction('fl-1', cap);
+  assert.deepStrictEqual(calls.map(c => c.body), [{value: 1}, {value: 1, confirm: true}]);
+  assert(asked.at(-1).includes('동시 진행 2 보다 낮다'));
+  assert.strictEqual(notice, 'cap: 1 · 살아 있는 워커 3 은 그대로(초과 2) — 새 워커는 승인 카드');
+  confirmed = false; calls.length = 0;
+  notice = await ctx.FleetPage.pressAction('fl-1', cap);
+  assert.deepStrictEqual(calls.map(c => c.body), [{value: 1}], 'declined: nothing sent again');
+  assert.strictEqual(notice, 'cap: 바꾸지 않음');
+  prompted = 'x'; calls.length = 0;
+  assert.match(await ctx.FleetPage.pressAction('fl-1', cap), /정수가 아니다/);
+  assert.strictEqual(calls.length, 0);
+
+  // attach: the server lists every row it would write; confirm: true after
+  const attach = action('attach', 'attach', 'all');
+  confirmed = true; calls.length = 0;
+  answer = body => body.confirm
+    ? [200, {ok: true, delegations: [{group: 'w', max: 2, created: ['m-w1', 'm-w2']}, {group: 'v', max: 1, created: []}]}]
+    : [409, {error: 'x', needs_confirm: {kind: 'attach', holder: 'm-sched', rows: [
+        {group: 'w', label: '워커', workflow: 'milestone-worker-v2', max: 2, members: ['m-w1', 'm-w2'],
+         skipped: [{session: 'm-w9', why: '부모가 루트(m-sched)가 아니다(x)'}]},
+        {group: 'v', label: '검증', workflow: 'milestone-verifier-v2', max: 1, members: [], skipped: []}]}}];
+  notice = await ctx.FleetPage.pressAction('fl-1', attach);
+  assert.deepStrictEqual(calls.map(c => c.body), [{}, {confirm: true}]);
+  const q = asked.at(-1);
+  for (const want of ['루트 m-sched', '워커 (w) · milestone-worker-v2 · 상한 2', '편입할 워커: m-w1, m-w2',
+    '제외: m-w9', '검증 (v) · milestone-verifier-v2 · 상한 1', '편입할 워커: 없음'])
+    assert(q.includes(want), `the attach question lists ${want}`);
+  assert.strictEqual(notice, 'attach: w 상한 2 · 편입 2, v 상한 1 · 편입 0');
+  confirmed = false; calls.length = 0;
+  assert.strictEqual(await ctx.FleetPage.pressAction('fl-1', attach), 'attach: 바꾸지 않음');
+  assert.deepStrictEqual(calls.map(c => c.body), [{}]);
   console.log('ok');
 })().catch(error => { console.error(error); process.exit(1); });

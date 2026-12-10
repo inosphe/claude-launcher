@@ -74,9 +74,11 @@ def main_slot(session: Optional[dict]) -> Optional[Dict[str, str]]:
     return None
 
 
-def _action_state(action: dict, run: Optional[dict]) -> dict:
+def _action_state(action: dict, run: Optional[dict], workers: Optional[dict] = None) -> dict:
     """Whether ``action`` can be pressed against the root run ``run``
-    (``runtime.status`` payload, tick off) and what it would answer."""
+    (``runtime.status`` payload, tick off) and what it would answer.
+    ``workers`` (:func:`workers_status`) decides the delegation actions
+    ``cap`` and ``attach`` (claunch-q2f9b)."""
     verb, target = fleet.action_verb(action.get("run") or "")
     out = {"id": action.get("id"), "label": action.get("label") or action.get("id"),
            "help": action.get("help") or "", "run": action.get("run"),
@@ -105,6 +107,25 @@ def _action_state(action: dict, run: Optional[dict]) -> dict:
         # Per worker row (the ``workers`` status says which may go); the
         # action itself is there while the run is.
         out.update(available=True, group=target)
+    elif verb == "cap":
+        # claunch-q2f9b: a person sets the group's workers cap. Only a launch
+        # with a live delegation for the group has a cap to set.
+        d = next((x for x in (workers or {}).get("delegations") or []
+                  if x.get("group") == target), None)
+        if d is None:
+            out["why"] = f"{target} 위임이 없다 — 먼저 「워커 위임 붙이기」로 위임을 붙인다"
+        else:
+            out.update(available=True, group=target, value=d.get("max"), delegation=d.get("id"))
+    elif verb == "attach":
+        # claunch-q2f9b: a person attaches a delegation to a launch that has
+        # none (a launch from before claunch-rlta1).
+        have = sorted({str(x.get("group")) for x in (workers or {}).get("delegations") or []})
+        if target != fleet.ATTACH_ALL and target in have:
+            out["why"] = f"{target} 위임이 이미 있다"
+        elif target == fleet.ATTACH_ALL and have:
+            out["why"] = f"위임이 이미 있다({', '.join(have)})"
+        else:
+            out.update(available=True, group=target)
     elif verb == "select":
         choice = next((c for c in run.get("choices") or []
                        if any(o.get("name") == target for o in c.get("options") or [])), None)
@@ -246,7 +267,7 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
         out["workers"] = workers_status(rec, st, lookup)
     out["root"] = root["session"] if root else ""
     out["root_run"] = slot
-    out["actions"] = [_action_state(a, run) for a in decl["actions"]]
+    out["actions"] = [_action_state(a, run, out.get("workers")) for a in decl["actions"]]
     return out
 
 
@@ -586,8 +607,8 @@ def workers_status(rec: dict, st: dict, lookup: Callable[[str], Optional[dict]])
     each row's cap and live count; ``room`` the members still allowed with no
     card. A state that could not be read makes no worker reapable."""
     from . import spawn_delegation
-    dels = [d for d in spawn_delegation.of_launch(str(rec.get("id") or ""))
-            if not d.get("revoked")]
+    every = spawn_delegation.of_launch(str(rec.get("id") or ""))
+    dels = [d for d in every if not d.get("revoked")]
     sessions: List[dict] = []
     summary: List[dict] = []
     for d in dels:
@@ -616,8 +637,19 @@ def workers_status(rec: dict, st: dict, lookup: Callable[[str], Optional[dict]])
             row["why"] = "범위를 쥐고 있다: " + ", ".join(
                 f"{x}({'결정 대기·hold' if x in waiting else '진행 중'})" for x in w["scopes"])
         rows.append(row)
+    # claunch-q2f9b: why there is no cap to show, and how far the live
+    # workers stand over a cap a person lowered below them (none is ended:
+    # only a new spawn goes to the card).
+    if summary:
+        why = ""
+    elif every:
+        why = "위임이 해지됐다(" + "; ".join(sorted({str(d.get("revoked")) for d in every})) + \
+              ") — 새 워커는 모두 승인 카드"
+    else:
+        why = "이 launch 에는 위임이 없어 새 워커는 모두 승인 카드"
     return {"rows": rows, "delegations": summary, "room": got["room"],
             "max": sum(d["max"] for d in summary), "live": sum(d["live"] for d in summary),
+            "over": sum(max(0, d["live"] - d["max"]) for d in summary), "why": why,
             "concurrency": (st or {}).get("concurrency")}
 
 
@@ -651,6 +683,110 @@ def cap_ceiling(preset: Optional[dict], group: str) -> Optional[int]:
         if node.get("id") == group:
             return int(node.get("max") or 0) or None
     return None
+
+
+def _member_pattern(row: dict) -> "re.Pattern[str]":
+    """The session names a delegation row's members carry:
+    ``<mesh>-<handle>`` with ``{n}`` any number (:func:`spawn_delegation.
+    member_name`)."""
+    template = row.get("handle") or (str(row.get("group") or "w") + "{n}")
+    template = template.replace("{id}", str(row.get("group") or ""))
+    base = f"{row['mesh']}-" if row.get("mesh") else ""
+    body = re.escape(base + template).replace(re.escape("{n}"), r"[0-9]+")
+    return re.compile("^" + body + "$")
+
+
+def attach_plan(rec: dict, preset: Optional[dict], *, root: str, target: str,
+                lookup: Callable[[str], Optional[dict]],
+                tiers: Optional[Callable[[str], object]] = None) -> dict:
+    """What attaching a delegation to launch ``rec`` would write
+    (claunch-q2f9b): ``{holder, rows, error}``. Each row is the delegation
+    a launch of the *current* preset would carry for one lazy group (its
+    ``fleet.expand`` row, re-run on the launch body the record kept, plus
+    the worktree template the launch would have given) and ``members``: the
+    sessions of the record that the launch made for that group -- a name of
+    the group's handle rule *and* a parent that is the launch's root -- with
+    ``skipped`` naming the others and why. ``target`` is a lazy group or
+    :data:`fleet.ATTACH_ALL`. A group that already holds a live delegation
+    is left out. Writes nothing."""
+    from . import spawn_delegation
+    from .. import workspec
+    out: dict = {"holder": root, "rows": [], "error": ""}
+    if preset is None:
+        out["error"] = f"프리셋 {rec.get('preset')!r} 을 읽지 못했다"
+        return out
+    if not root:
+        out["error"] = "launch 의 루트 세션(스케줄러)을 찾지 못했다"
+        return out
+    body = dict(rec.get("launch") or {})
+    if not body:
+        out["error"] = "이 실행 기록에 launch 값이 없어 위임을 다시 만들 수 없다"
+        return out
+    try:
+        got = fleet.expand(preset, {**body, "mesh_exists": True}, tiers=tiers)
+    except fleet.FleetError as exc:
+        out["error"] = f"지금 프리셋으로 이 launch 를 다시 펼치지 못했다: {exc}"
+        return out
+    live = {str(d.get("group")) for d in spawn_delegation.of_launch(str(rec.get("id") or ""))
+            if not d.get("revoked")}
+    spec = got["spec"]
+    holder = f"{workspec.mesh_name(spec)}-{got['delegations'][0]['holder_handle']}" \
+        if got["delegations"] else root
+    if holder != root:
+        out["error"] = (f"지금 프리셋이 정하는 루트({holder})가 이 launch 의 루트({root})와 "
+                        "다르다")
+        return out
+    keeps = _keeps_board(spec, str(rec.get("board") or ""))
+    names = [str(n) for n in rec.get("sessions") or [] if n and n != root]
+    for d in got["delegations"]:
+        group = str(d.get("group") or "")
+        if target != fleet.ATTACH_ALL and group != target:
+            continue
+        if group in live:
+            continue
+        pat = _member_pattern(d)
+        members, skipped = [], []
+        for name in names:
+            if not pat.match(name):
+                continue
+            info = lookup(name)
+            if info is None:
+                skipped.append({"session": name, "why": "세션 기록이 없어 부모를 확인하지 못했다"})
+            elif str(info.get("parent") or "") != root:
+                skipped.append({"session": name,
+                                "why": f"부모가 루트({root})가 아니다({info.get('parent') or '없음'})"})
+            else:
+                members.append(name)
+        # The same row the launch path records (fleet_api.delegate).
+        out["rows"].append({**d, "worktree": spawn_delegation.worktree_template(spec["name"], keeps),
+                            "members": members, "skipped": skipped})
+    if not out["rows"]:
+        out["error"] = ("붙일 위임이 없다 — 지금 프리셋에 spawn: lazy 그룹이 없거나 "
+                        "모든 그룹에 이미 위임이 있다")
+    return out
+
+
+def _keeps_board(spec: dict, board: str) -> bool:
+    from .. import workspec_import
+    try:
+        return bool(workspec_import.worktree_keeps_board(spec, board))
+    except Exception:  # noqa: BLE001 -- unknown: no automatic worktree (the safe side)
+        return False
+
+
+def apply_attach(rec: dict, plan: dict, *, by: str, by_actor: Optional[dict] = None) -> List[dict]:
+    """Write ``plan`` (:func:`attach_plan`): one delegation per row held by
+    the plan's holder, its members enrolled as ``created``."""
+    from . import spawn_delegation
+    made = []
+    for row in plan["rows"]:
+        group = {k: v for k, v in row.items() if k not in ("members", "skipped")}
+        d = spawn_delegation.record(launch=str(rec.get("id") or ""), holder=plan["holder"],
+                                    group=group, by=by, by_actor=by_actor)
+        for name in row["members"]:
+            d = spawn_delegation.add_created(d["id"], name) or d
+        made.append(d)
+    return made
 
 
 def apply_action(action: dict, run_slot: Dict[str, str], *, by: str = "",
@@ -835,6 +971,16 @@ def install(app, *, board: Callable[[str], object]) -> None:
         who = str(actor.get("name") or "web")
         if action["verb"] == "reap":
             return await reap(request, out, action, body, actor)
+        if action["verb"] in ("cap", "attach"):
+            # claunch-q2f9b: both move how many sessions an agent may make
+            # with no card -- a person's only (the dashboard's login cookie),
+            # as the human steps are.
+            why = person_refusal(request)
+            if why:
+                return web.json_response({"error": why, "action": action}, status=403)
+            if action["verb"] == "cap":
+                return await cap(request, out, action, body, who)
+            return await attach(request, out, action, body, actor, who)
         slot = out["root_run"]
         need = None
         if action["verb"] == "input":
@@ -903,6 +1049,85 @@ def install(app, *, board: Callable[[str], object]) -> None:
         if raised is not None:
             reply["cap"] = {"delegation": raised.get("id"), "max": raised.get("max")}
         return web.json_response(reply)
+
+    async def cap(request, out: dict, action: dict, body: dict, who: str):
+        """A person sets a lazy group's workers cap (claunch-q2f9b): ``{value}``,
+        1 up to the preset param's ``max``. A value under the concurrency is
+        answered 409 ``needs_confirm`` until the press comes again with
+        ``confirm: true``; a value under the live workers ends none of them
+        (``over`` says by how many they stand over it -- only a new spawn goes
+        to the card, :func:`spawn_delegation.match`)."""
+        lid = request.match_info["lid"]
+        group = str(action.get("target") or "")
+        W = out.get("workers") or {}
+        d = next((x for x in W.get("delegations") or [] if x.get("group") == group), None)
+        if d is None:
+            return web.json_response({"error": f"{group} 위임이 없다", "action": action},
+                                     status=409)
+        try:
+            value = int(body.get("value"))
+        except (TypeError, ValueError):
+            return web.json_response({"error": "a cap action needs {value}: a whole number",
+                                      "action": action}, status=400)
+        rec = await asyncio.to_thread(fleet_launches.get, lid)
+        ceiling = cap_ceiling(preset_of(rec or {}), group)
+        if ceiling is None:
+            return web.json_response(
+                {"error": "프리셋이 워커 상한의 최대값을 선언하지 않아 상한을 바꾸지 않는다",
+                 "action": action}, status=409)
+        if not 1 <= value <= ceiling:
+            return web.json_response(
+                {"error": f"워커 상한은 1 이상 {ceiling} 이하다({value})", "ceiling": ceiling,
+                 "action": action}, status=409)
+        # The concurrency the run uses: its input (what the 「동시 진행」 action
+        # shows and sets), else the one the milestone state recorded.
+        concurrency = next((a.get("value") for a in out.get("actions") or []
+                            if a.get("verb") == "input" and a.get("target") == CAPPED_INPUT
+                            and a.get("value") is not None), W.get("concurrency"))
+        if isinstance(concurrency, int) and value < concurrency and body.get("confirm") is not True:
+            return web.json_response(
+                {"error": f"워커 상한 {value} 이 동시 진행 {concurrency} 보다 낮다 — 확인이 필요하다",
+                 "needs_confirm": {"kind": "below_concurrency", "value": value,
+                                   "concurrency": concurrency, "max": d.get("max"),
+                                   "live": d.get("live"), "ceiling": ceiling},
+                 "action": action}, status=409)
+        from . import spawn_delegation
+        raised = await asyncio.to_thread(spawn_delegation.set_max, d["id"], value, by=who)
+        answers.pop(lid, None)
+        if raised is None:
+            return web.json_response({"error": f"위임 {d['id']} 이 없어졌다", "action": action},
+                                     status=409)
+        live = int(d.get("live") or 0)
+        return web.json_response({"ok": True, "action": action,
+                                  "cap": {"delegation": raised.get("id"), "max": raised.get("max"),
+                                          "live": live, "over": max(0, live - value)}})
+
+    async def attach(request, out: dict, action: dict, body: dict, actor: dict, who: str):
+        """A person attaches the current preset's delegations to a launch that
+        has none (claunch-q2f9b). The first press writes nothing and answers
+        409 ``needs_confirm`` with every row it would write (group, workflow,
+        cap, the members it would enrol and the sessions it leaves out);
+        the press with ``confirm: true`` writes them."""
+        lid = request.match_info["lid"]
+        rec = await asyncio.to_thread(fleet_launches.get, lid)
+        if rec is None:
+            return web.json_response({"error": f"no fleet launch {lid!r}"}, status=404)
+        from .fleet_api import _tiers
+        plan = await asyncio.to_thread(
+            attach_plan, rec, preset_of(rec), root=str(out.get("root") or ""),
+            target=str(action.get("target") or ""), lookup=deps()["lookup"], tiers=_tiers)
+        if plan["error"]:
+            return web.json_response({"error": plan["error"], "action": action}, status=409)
+        if body.get("confirm") is not True:
+            return web.json_response(
+                {"error": "붙일 위임을 확인해야 한다",
+                 "needs_confirm": {"kind": "attach", "holder": plan["holder"],
+                                   "rows": plan["rows"]},
+                 "action": action}, status=409)
+        made = await asyncio.to_thread(apply_attach, rec, plan, by=who, by_actor=actor)
+        answers.pop(lid, None)
+        return web.json_response({"ok": True, "action": action, "holder": plan["holder"],
+                                  "delegations": made})
 
     async def reap(request, out: dict, action: dict, body: dict, actor: dict):
         """A person ends one worker of the action's lazy group (claunch-rlta1):

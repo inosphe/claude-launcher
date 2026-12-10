@@ -288,6 +288,7 @@ actions:
   - id: <slug>
     label: <버튼 이름>
     run: "report <task>" | "select <option>" | "input <런 입력>" | "reap <lazy 그룹>"
+       | "cap <lazy 그룹>" | "attach <lazy 그룹 | all>"
     help: <한 줄>
 ```
 
@@ -295,8 +296,10 @@ actions:
   명령을 데몬이 실행하는 경로는 없다. `status.run` 은 `fleet.STATUS_KINDS` 중 하나이고
   `milestone`·`planner` 는 `candidates: milestone-epics` 입력이 있어야 한다(명세 이름을 그
   입력에서 읽는다). `workers` 는 `spawn: lazy` 그룹이 있어야 한다. `actions.run` 은
-  `report <task 이름>`, `select <선택지 이름>`, `input <런 입력 이름>`, `reap <lazy 그룹 id>` 이고,
-  `reap` 이 가리키는 그룹은 루트 아래의 `spawn: lazy` 그룹이어야 한다(claunch-rlta1).
+  `report <task 이름>`, `select <선택지 이름>`, `input <런 입력 이름>`, `reap <lazy 그룹 id>`,
+  `cap <lazy 그룹 id>`, `attach <lazy 그룹 id | all>` 이고, `reap`·`cap`·`attach` 가 가리키는 그룹은
+  루트 아래의 `spawn: lazy` 그룹이어야 한다(claunch-rlta1, claunch-q2f9b). `attach all` 은 모든
+  lazy 그룹이다.
 - `milestone`: 범위별 상태 표(`milestone.scope_rows`). 상태는 대기·진행·결정 대기·병합 후보·
   통합됨·실패(미룸) 여섯이고, 담당 워커, 브랜치, 설계 기준 SHA, 설계 run 을 싣는다. 결정 대기
   범위가 있으면 표 위에 배너가 서고, 표 아래에 워커별 배정(`state` 의 `assignments`)이 나온다.
@@ -327,6 +330,11 @@ actions:
   표시하지 않는다. 화면은 워커 표를 그리고, 범위를 쥔 워커의 정리 버튼은 비활성 + 이유
   (「범위를 쥐고 있다: s2(진행 중)」)로 보인다. 워커를 더하는 버튼은 없다 — 워커는 스케줄러가 위임
   상한까지 만든다(사용자 결정 th-cfea91).
+  워커 블록의 첫 줄은 상한 줄이고 늘 그린다(claunch-q2f9b): 위임이 있으면 「워커 상한 N · 살아
+  있음 n · 여유 k」, 상한을 살아 있는 워커 수보다 낮춘 경우는 「여유 0(초과 n)」(`workers.over`)이다.
+  위임이 없으면 「워커 상한: 없음 — <이유>」이고 이유는 `workers.why` 다(위임이 없으면 「이 launch
+  에는 위임이 없어 새 워커는 모두 승인 카드」, 해지됐으면 그 해지 사유). 동시 진행
+  (`concurrency`)은 그다음 줄이다.
 - `input <이름>`: 사람이 루트 런의 시작 입력을 바꾼다(`runtime.set_input`, caller user — 엔진이
   `set_by`·형식을 검사한다). 본문은 `{value}` 이고, 화면은 지금 값을 채운 입력 창을 띄운다. 루트
   런에 그 입력이 없으면 비활성이다. `concurrency`(`fleet_status.CAPPED_INPUT`)를 위임 상한보다 크게
@@ -337,14 +345,36 @@ actions:
   넘지 못한다 — 넘는 값은 확인해도 409 다(사용자 결정 D1, th-cfea91 m-5cbb8540). 프리셋이 그
   최대값을 선언하지 않으면 상한을 올리지 않고 409 로 거절한다(#2265 리뷰). 입력을 쓰면
   루트 세션에 `NUDGE_CFLOW2_INPUT_SET` 을 보낸다.
+- `cap <그룹>`(claunch-q2f9b): 사람이 그 그룹 위임 행의 `max` 를 정한다. 본문 `{value}`, 범위는 1
+  이상 프리셋 param 의 `max`(`cap_ceiling`) 이하이고 벗어나면 409, 최대값을 선언하지 않은 프리셋도
+  409 다. 값이 루트 런의 `concurrency` 보다 낮으면 409 `{needs_confirm: {kind: "below_concurrency",
+  value, concurrency, max, live, ceiling}}` 로 답하고 아무것도 쓰지 않는다. 화면이 확인을 받아
+  `confirm: true` 로 다시 보내면 `spawn_delegation.set_max` 로 기록한다(`max_changes`). 응답은
+  `cap: {delegation, max, live, over}` 다. 살아 있는 워커보다 낮춰도 워커를 끝내지 않는다 — 다음
+  spawn 만 `spawn_delegation.match` 가 상한에 걸려 승인 카드로 간다. 그룹에 위임이 없으면 비활성이고
+  이유는 「먼저 「워커 위임 붙이기」로 위임을 붙인다」이다.
+- `attach <그룹 | all>`(claunch-q2f9b): 위임 없이 launch 된 기록(claunch-rlta1 이전)에 위임을
+  붙인다. 해지되지 않은 위임이 이미 있는 그룹은 대상이 아니고, 대상이 없으면 비활성이다. 위임 행은
+  실행 기록에 남은 launch 값(`name`·`prefix`·`params` 포함)을 **지금 프리셋**으로 다시 펼친
+  `fleet.expand` 의 행이다(`fleet_status.attach_plan`, launch 경로의 `fleet_api.delegate` 와 같은
+  행에 worktree 템플릿을 붙인다). 그 위임의 holder 는 이 launch 의 루트이고, 다시 펼친 루트 이름이
+  기록의 루트와 다르면 409 로 거절한다. 기록의 세션 가운데 이름이 그룹의 handle 규칙
+  (`<mesh>-<prefix>-w<n>`)에 맞고 **부모가 루트인** 세션만 `created` 로 편입하고, 다른 세션은
+  `skipped` 와 이유로 보인다. 끝난 세션도 편입하지만 살아 있는 수에는 들지 않는다. 첫 요청은 쓰지
+  않고 409 `{needs_confirm: {kind: "attach", holder, rows}}` 로 생길 행(그룹·워크플로·상한·편입할
+  워커·제외한 세션) 전부를 돌려주며, 화면이 그 목록을 확인 창에 나열하고 확인을 받은 뒤
+  `confirm: true` 로 보내야 쓴다(`fleet_status.apply_attach` — `record` 뒤 `add_created`).
+  부착은 사람의 동작이다: 에이전트가 스스로 위임을 만드는 경로는 없다.
+- `cap`·`attach` 는 대시보드 로그인 쿠키로 들어온 요청만 받는다(`person_refusal`). 토큰 요청(셸,
+  MCP 서버, 에이전트 세션)과 에이전트·cflow 를 밝힌 요청은 403 이다.
 - `reap <그룹>`: 본문 `{session}`. 그 세션이 이 launch 의 그 그룹 워커이고 `workers` 가
   `reapable` 로 표시한 경우에만 사람의 kill 로 끝낸다(활성 이슈를 쥔 세션은 데몬의 정리 요청 뒤
   종료 — `_winding_down`). 아니면 409 와 이유. 에이전트가 스스로 워커를 끝내는 경로는 스케줄러의
   `kill`(위임 안이면 카드 없음, 4절 `spawn: lazy`)이고 이 동작과 별개다.
 - 내장 `milestone` 프리셋은 `scopes`(milestone)·`planner`·`workers` 현황과 `wake`(스케줄러 깨우기,
   `report woke`)·`stop`(스케줄러 정지, `select stop`)·`concurrency`(`input concurrency`)·
-  `fail-limit`(`input fail_limit`)·`reap`(`reap w`) 동작을 선언한다. `reap` 은 동작 줄이 아니라
-  워커 표의 행마다 그린다.
+  `fail-limit`(`input fail_limit`)·`reap`(`reap w`)·`cap`(「워커 상한」, `cap w`)·`attach`(「워커 위임
+  붙이기」, `attach all`) 동작을 선언한다. `reap` 은 동작 줄이 아니라 워커 표의 행마다 그린다.
 
 ### 4d. 세션 화면의 Fleet 창 (claunch-zjbjs)
 
