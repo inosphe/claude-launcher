@@ -2630,6 +2630,17 @@ function ThreadsPaneModule(deps) {
     meta.append(node("span", "th-ask-type",
                      gate ? (type === "approve" ? "승인 요청" : "선택") : (ASK_TYPE_LABEL[type] || type)),
                 node("span", "th-msg-at", stamp(m.at)));
+    /* The ask card answers like any other message (claunch-xo3bu): 답장 and
+       인용해서 새 쓰레드로 시작 stand on it in the same strip a plain bubble
+       carries. An ask is a message of its thread, and both routes take its
+       id -- `reply_to` for the reply, `from` for the new thread -- so the
+       card needs no route of its own. The answer, withdrawal and nudge
+       controls below are the ask's own and keep their meaning. */
+    if (m.id) {
+      const acts = node("span", "th-reply-actions");
+      acts.append(replyButton(t.id, m, t), quoteButton(t.id, m, t));
+      meta.append(acts);
+    }
     row.append(meta);
     row.append(bodyOf(m.body, t.id));
     /* A gate card folds to its question's first lines (claunch-jljmw): the
@@ -3184,6 +3195,44 @@ function ThreadsPaneModule(deps) {
         }));
       }
       li.append(acts);
+      /* 답장·인용 on the card (claunch-xo3bu): the ask's message bubble carries
+         the same two actions, and a reader working the ask list should not
+         have to find the bubble first. Both land on the bubble (the card's
+         jump, which reads the pages above until the ask is drawn) and then
+         set what the next step is about: the reply target, or the new-thread
+         form opened about this question. `jumpToAsk` clears both as it
+         starts, so they are set after it answers, not before. */
+      const acts2 = node("div", "th-askitem-acts th-askitem-reply");
+      const target = a.id ? {id: a.id, excerpt: a.text || a.body || ""} : null;
+      const reply = node("button", "term-btn th-askitem-reply-btn", "답장");
+      reply.type = "button";
+      reply.disabled = !target;
+      if (!target) reply.title = "이 카드에는 메시지 id가 아직 없습니다 — 본문 카드에서 답장하세요";
+      else reply.title = "이 질문 메시지에 답장합니다 — 보내는 메시지가 그 메시지를 인용합니다";
+      reply.addEventListener("click", (ev) => {
+        if (ev && ev.stopPropagation) ev.stopPropagation();
+        if (!target) return;
+        Promise.resolve(jumpToAsk(a)).then(() => {
+          replying.set(a.thread, {...target, who: name});
+          focusCompose = true;   // the next thing typed is the reply
+          drawn.main = "";
+          render();
+        });
+      });
+      const quote = node("button", "term-btn th-askitem-reply-btn th-askitem-quote-btn", "인용해서 새 쓰레드로 시작");
+      quote.type = "button";
+      quote.disabled = !target;
+      if (!target) quote.title = "이 카드에는 메시지 id가 아직 없습니다 — 본문 카드에서 인용하세요";
+      else quote.title = "이 질문을 인용해 새 쓰레드를 시작합니다 — 새 쓰레드 폼이 열릴 뿐이고, 실제 생성은 「시작」을 누를 때 일어납니다";
+      quote.addEventListener("click", (ev) => {
+        if (ev && ev.stopPropagation) ev.stopPropagation();
+        if (!target) return;
+        Promise.resolve(jumpToAsk(a)).then(() => {
+          openQuoteForm({thread: a.thread, id: target.id, who: name, excerpt: target.excerpt, session: name});
+        });
+      });
+      acts2.append(reply, quote);
+      li.append(acts2);
       li.title = `${a.thread} · ${a.title || ""}\n누르면 이 쓰레드로 이동해 카드 위치까지 스크롤합니다`;
       li.addEventListener("click", () => jumpToAsk(a));
       ul.append(li);

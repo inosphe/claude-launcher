@@ -316,6 +316,39 @@ def test_a_thread_is_opened_from_a_message_of_another_thread(tmp_path):
     run(tmp_path, scenario)
 
 
+def test_an_ask_is_answered_and_quoted_like_any_message(tmp_path):
+    """claunch-xo3bu: the ask card takes the reply and quote actions a plain
+    bubble has, and neither route is ask-specific -- ``reply_to`` names an ask
+    like any message of the thread, and ``from`` starts a thread from one.
+    The quote names the kind first, so a thread started from a question says
+    so."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "진행", "text": "시작합니다"}))["thread"]["id"]
+        ask = await req("POST", f"/api/threads/{tid}/asks", {"session": "s1", "text": "이대로 갈까요?"})
+        amsg, amid = ask["message"], ask["message"]["id"]
+
+        # reply_to an ask: recorded on the new message and the origin rides along
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"text": "그렇게 합시다", "reply_to": amid})
+        assert res["message"]["reply_to"] == amid
+        assert res["message"]["reply_to_message"]["kind"] == "ask"
+        assert res["message"]["reply_to_message"]["body"] == "이대로 갈까요?"
+
+        # from an ask: the copy names the kind, then the question
+        made = await req("POST", "/api/threads", {"to": "s1", "title": "이어서",
+                                                  "from": {"thread": tid, "message": amid}})
+        q = made["thread"]["quote"]
+        assert q["id"] == amid and q["thread"] == tid
+        assert q["text"] == "[승인 요청] 이대로 갈까요?", q
+        # a first message carries the origin's line into the block the session reads
+        told = await req("POST", "/api/threads", {"to": "s1", "title": "이어서", "text": "이야기해 봅시다",
+                                                  "from": {"thread": tid, "message": amid}})
+        block = mgr.sessions["s1"].delivered[-1]
+        assert "started this thread from message " + amid in block, block
+        assert "[승인 요청] 이대로 갈까요?" in block, block
+    run(tmp_path, scenario)
+
+
 def test_identity_rules(tmp_path):
     async def scenario(req, mgr):
         await req("POST", "/api/threads", {"title": "no target"}, status=400)
