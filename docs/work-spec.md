@@ -478,7 +478,7 @@ import 에 약 22분이 걸렸다. 쓰기마다 dolt commit 이 하나씩 생기
 | 같은 외부 참조인데 지문이 다름(한쪽에만 있는 것도 다름) | 거절. 범위가 바뀌었으면 새 key 로 내거나 보드 이슈를 먼저 정리한다 |
 | 마일스톤 에픽에 기록된 planner 와 명세의 planner 가 다름 | 거절. 에픽 하나는 연결 하나를 갖는다 |
 | `parent` 가 명세 안 key 인데 그 이슈가 아직 id 를 갖지 못함 | 거절(이슈 0). 실행기도 부모 id 없이 이슈를 만들지 않는다 — 예전에는 부모 epic 보다 앞에 적힌 자식 epic 이 부모 없이 생겼다(`workspec_import.py` `_do_issue`) |
-| 추가할 의존이 보드의 기존 의존과 합쳐 순환을 만듦 | 거절 |
+| 추가할 의존이 보드의 기존 의존과 합쳐 순환을 만듦 | 거절. 오류에 순환의 엣지마다 출처를 적는다(claunch-8ue0a): 보드에 아직 없는 명세 엣지는 `spec: issues.<a>.blocked_by: <b> … --drop-edge <a>:<b>`, 보드에 이미 있는 엣지는 `board: <id> (<a>) blocked by <id> (<b>)`(명세에도 있으면 그 사실을 덧붙인다). CLI 는 명세 엣지를 `<file>:<줄>:` 과 함께 한 줄씩 더 적는다. 사람이 뺄 엣지를 골라 `--drop-edge` 로 다시 import 한다 — import 가 스스로 엣지를 건너뛰지 않는다 |
 | 보드에 있는 의존이 명세에서 빠짐 | 지우지 않는다. 로그에 `kept` 행 |
 | 진행 중(`in_progress` 이거나 담당자 있음) 범위에 미완료 선행이 새로 생김 | 의존을 쓰지 않고 `reconcile` 행을 남긴다. 그 이슈에 `RECONCILE NEEDED: blocked_by <id> ...` 코멘트를 한 번 남긴다(재실행에서 반복하지 않는다) — 스케줄러가 이 코멘트로 재조정한다 |
 | 닫힌 범위에 미완료 선행이 새로 생김 | 의존을 쓰지 않고 `warned` 행만 남긴다 |
@@ -512,7 +512,27 @@ claunch spec preview <file> [--json]               # 띄울 세션 트리와 이
 claunch spec plan   <file> --leader shared:s29     # action 목록(쓰기 없음), 이슈·의존 줄마다 board=new|exists
 claunch spec plan   <file> --leader shared:s29 --diff   # board=new 줄만 출력하고 끝에 개수 요약
 claunch spec import <file> --leader own --profile <p>
+claunch spec import <file> --leader own --profile <p> --drop-edge F1:F2   # 그 blocked_by 줄을 빼고 import
 ```
+
+`--drop-edge <from>:<to>`(반복 가능)는 `check`·`plan`·`import` 가 받는다(claunch-8ue0a). `from` 은
+막힌 이슈의 key, `to` 는 그 이슈의 `blocked_by` 에 적힌 key 다. 세 명령은 명세에서 그 `blocked_by`
+줄만 뺀 사본으로 돈다. key 에 `:` 가 들어갈 수 있으므로 모든 `:` 위치에서 나눠 보고, 명세의 엣지와
+맞는 분할이 정확히 하나일 때만 받는다. 맞는 분할이 없거나 둘 이상이면 거절한다(`check` 는 exit 1,
+`plan`·`import` 는 exit 2, 아무것도 쓰지 않는다). 같은 엣지를 여러 번 주면 한 번으로 친다.
+뺀 엣지의 기록:
+
+- `check`: `<file>:<줄>: dropped: issues.<from>.blocked_by: <to>` 줄. 명세 안의 순환도 이 옵션으로 뺄 수 있다.
+- `plan`: `dep issue=<from> blocked_by=<to> board=dropped` 줄. `--diff` 는 이 줄을 `board=new` 목록과
+  따로 출력하고, 요약 끝에 `; dropped: N dependency edge(s)` 를 붙인다. `--diff --json` 은 `"dropped": [...]`
+  키에 싣는다.
+- `import`: 로그의 `drop <from> dropped …` 행. 명세의 `type: epic` 이슈마다
+  `DROPPED EDGE: <from> blocked_by <to> — … --drop-edge <from>:<to>` 코멘트를 한 번 남긴다(재실행에서
+  반복하지 않는다). epic 이 없는 명세는 로그에만 남긴다. 그 엣지가 보드에 이미 있으면 보드의 의존은
+  그대로 두고 행에 그 사실을 적는다.
+
+`--drop-edge` 는 `spec import` 의 사람 전용 권한(`permissions` 의 `spec.import`)을 바꾸지 않는다.
+대시보드의 「명세 import」 경로(`POST /api/spec/*`)는 아직 이 옵션을 받지 않는다.
 
 `spec plan` 은 명세의 보드(`workspace` 의 보드)를 읽기만 해서 이슈·의존 줄마다 `board` 를
 붙인다(claunch-3oipp). 이슈는 외부 참조 `spec:<name>:<key>`(채택한 이슈는 `beads:` id)가 보드에

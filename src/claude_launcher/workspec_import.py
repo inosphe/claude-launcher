@@ -51,6 +51,10 @@ KEPT = "kept"
 RECONCILE = "reconcile"
 #: A new blocker for a closed scope: not written, reported only.
 WARNED = "warned"
+#: A ``blocked_by`` line a person left out of this import with
+#: ``--drop-edge`` (claunch-8ue0a): not written, reported, and commented on
+#: the spec's epic. The import never drops an edge on its own.
+DROPPED = "dropped"
 
 #: Body section headings the import writes and reads back on a rerun.
 FINGERPRINT_HEADING = "## 명세 지문"
@@ -786,13 +790,18 @@ class Importer:
             if dep not in graph.setdefault(issue, []):
                 graph[issue].append(dep)
         loop = workspec._cycle(graph)
+        cycle: List[dict] = []
         if loop:
+            cycle = self._cycle_edges(loop, spec_edges, board_edges, rows)
             errs.append("issues: blocked_by cycle with the board's edges "
-                        + " -> ".join(loop))
+                        + " -> ".join(loop) + "; the edges that close it:\n"
+                        + "\n".join("    " + e["line"] for e in cycle))
         if errs:
-            raise SpecRefused(
+            exc = SpecRefused(
                 "refused before any write — the board holds another version "
                 "of this spec:\n- " + "\n- ".join(errs))
+            exc.cycle = cycle  # type: ignore[attr-defined]
+            raise exc
 
         for key, deps in sorted(board_edges.items()):
             for dep in sorted(deps):
@@ -818,6 +827,37 @@ class Importer:
                     RECONCILE, f"{row['id']} is under way "
                                f"({status}, {row.get('assignee') or '-'}); "
                                f"new blocker {dep} not written")
+
+    def _board_id(self, key: str, rows: Dict[str, dict]) -> str:
+        if key in rows:
+            return str(rows[key]["id"])
+        return str(self.issues.get(key, {}).get("beads") or "")
+
+    def _cycle_edges(self, loop: List[str], spec_edges: set,
+                     board_edges: Dict[str, set],
+                     rows: Dict[str, dict]) -> List[dict]:
+        """Each edge of a refused cycle and where it comes from
+        (claunch-8ue0a): ``spec`` -- a ``blocked_by`` line of the spec the
+        board does not have yet, which ``--drop-edge <from>:<to>`` leaves out
+        of this import; ``board`` -- an edge already on the board (the spec
+        may list it too), which only an edit of the board removes."""
+        out: List[dict] = []
+        for a, b in zip(loop, loop[1:]):
+            on_board = b in board_edges.get(a, set())
+            in_spec = (a, b) in spec_edges
+            ida, idb = self._board_id(a, rows), self._board_id(b, rows)
+            if on_board:
+                line = (f"board: {ida} ({a}) blocked by {idb} ({b})"
+                        + (" — also in the spec's issues."
+                           f"{a}.blocked_by" if in_spec else ""))
+            else:
+                line = (f"spec: issues.{a}.blocked_by: {b} — new on the "
+                        f"board; leave it out with --drop-edge {a}:{b}")
+            out.append({"from": a, "to": b,
+                        "source": "board" if on_board else "spec",
+                        "in_spec": in_spec, "from_id": ida, "to_id": idb,
+                        "line": line})
+        return out
 
     def _do_leader_check(self, act):
         members = self._member_map(act["mesh"], refresh=True)
@@ -1096,6 +1136,18 @@ class Importer:
                     "import does not own that body")
                 return
         self._note(act, ADOPTED, bead)
+
+    def _do_drop(self, act):
+        """Report one ``--drop-edge`` edge (:func:`with_dropped`)."""
+        a, b = act["issue"], act["blocked_by"]
+        detail = f"blocked_by {b} left out by --drop-edge {a}:{b}"
+        iid, dep = self.ids.get(a), self.ids.get(b)
+        if iid and dep and dep in self._board_blockers.get(iid, set()):
+            detail += (f" — {iid} is already blocked by {dep} on the board; "
+                       "the board keeps it")
+        if not act.get("epics"):
+            detail += " — the spec has no epic issue: recorded here only"
+        self._note(act, DROPPED, detail)
 
     def _do_comment(self, act):
         iid = self.ids[act["issue"]]
@@ -1603,7 +1655,8 @@ def worktree_keeps_board(doc: dict, base_dir: str) -> bool:
 def execute(doc: dict, backend: Backend, *, leader_choice: str = "",
             profile: str = "", base_dir: str = "",
             progress: Optional[Callable[[int, int, Optional[dict], List[dict]], None]] = None,
-            cancelled: Optional[Callable[[], bool]] = None) -> List[dict]:
+            cancelled: Optional[Callable[[], bool]] = None,
+            drop_edges=()) -> List[dict]:
     """Validate, plan and run. Raises :class:`workspec.SpecError` for an
     invalid spec (nothing written) and :class:`SpecImportError` when a step
     stops the run (what came before it stays, and a rerun continues).
@@ -1611,8 +1664,16 @@ def execute(doc: dict, backend: Backend, *, leader_choice: str = "",
     ``progress`` and ``cancelled`` are :meth:`Importer.run`'s: the dashboard's
     import job (``daemon/spec_api.py``) shows the count and current action and
     stops between actions with :class:`SpecCancelled`. Left out, the run is
-    the same as before they existed (the CLI, the milestone queue)."""
-    actions = workspec.plan(doc, leader_choice)
+    the same as before they existed (the CLI, the milestone queue).
+
+    ``drop_edges`` are a person's ``--drop-edge`` values (claunch-8ue0a):
+    those ``blocked_by`` lines are left out of this import
+    (:func:`workspec.drop_edges` refuses one the spec does not have), each
+    is a ``dropped`` row of the log, and the spec's epic issues get a
+    ``DROPPED EDGE:`` comment per edge. The import itself never leaves an
+    edge out."""
+    doc, dropped = workspec.drop_edges(doc, drop_edges)
+    actions = with_dropped(workspec.plan(doc, leader_choice), doc, dropped)
     imp = Importer(doc, backend, profile=profile, base_dir=base_dir)
     try:
         imp.run(actions, progress=progress, cancelled=cancelled)
@@ -1620,3 +1681,36 @@ def execute(doc: dict, backend: Backend, *, leader_choice: str = "",
         exc.log = imp.log  # type: ignore[attr-defined]
         raise
     return imp.log
+
+
+#: The comment an import leaves on the spec's epic for each ``--drop-edge``.
+DROPPED_MARK = "DROPPED EDGE"
+
+
+def dropped_comment(doc: dict, edge: tuple) -> str:
+    a, b = edge
+    return (f"{DROPPED_MARK}: {a} blocked_by {b} — left out of the import of "
+            f"work spec {doc['name']} by --drop-edge {a}:{b}")
+
+
+def with_dropped(actions: List[dict], doc: dict,
+                 dropped: List[tuple]) -> List[dict]:
+    """``actions`` with the record of the ``dropped`` edges: a ``dropped``
+    log row each (:meth:`Importer._do_drop`), placed after the board writes
+    so an epic created by this import already has its id, and a comment on
+    each epic issue the spec has. A spec without an epic records the edges
+    in the log only, and says so."""
+    if not dropped:
+        return actions
+    epics = [str(it["key"]) for it in workspec._list(doc, "issues")
+             if isinstance(it, dict) and it.get("type") == "epic"]
+    record: List[dict] = []
+    for edge in dropped:
+        record.append({"do": "drop", "issue": edge[0], "blocked_by": edge[1],
+                       "epics": epics})
+        for e in epics:
+            record.append({"do": "comment", "issue": e,
+                           "text": dropped_comment(doc, edge)})
+    last = max((i for i, a in enumerate(actions)
+                if a["do"] in BULK_ACTIONS), default=-1)
+    return actions[:last + 1] + record + actions[last + 1:]
