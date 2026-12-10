@@ -50,7 +50,7 @@ def _wait_of(payload: Dict[str, Any]) -> List[str]:
         for c in payload.get("choices") or []]
 
 
-def _runs(cwd: str, name: str) -> List[Tuple[str, Dict[str, Any]]]:
+def live_runs(cwd: str, name: str) -> List[Tuple[str, Dict[str, Any]]]:
     """``[(scope, payload)]`` of the session's live main run and the open
     calls under it, outermost first; empty when it drives no live run."""
     out: List[Tuple[str, Dict[str, Any]]] = []
@@ -73,7 +73,7 @@ def _runs(cwd: str, name: str) -> List[Tuple[str, Dict[str, Any]]]:
 
 def compose(name: str, cwd: str, why: str) -> Optional[str]:
     """The notice for ``name``, or None when it drives no live v2 run."""
-    runs = _runs(cwd, name)
+    runs = live_runs(cwd, name)
     if not runs:
         return None
     main_scope, main = runs[0]
@@ -204,5 +204,5 @@ def delayed_hook(manager: Any):
     return hook
 
 
-__all__ = ["WHY_DAEMON_RESTART", "WHY_RESPAWN", "compose", "notice_for", "tell",
+__all__ = ["WHY_DAEMON_RESTART", "WHY_RESPAWN", "compose", "live_runs", "notice_for", "tell",
            "tell_many", "announce", "respawn_hook", "delayed_hook"]
