@@ -127,11 +127,24 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
     const errors = [];
     let active = null;
     page.on('pageerror', e => errors.push(e.message));
+    // What the daemon answers for one GET path: the active kind's payload on
+    // its own endpoint, an empty list everywhere else.
+    const answerFor = (pathname) =>
+      active && FETCHED_BY[active] === pathname ? payloadFor(active) : {};
     await page.route('http://gate.test/**', async route => {
       const url = new URL(route.request().url());
+      if (url.pathname === '/api/batch') {
+        // A click opens an urgent-read window (claunch-az31y.2.1.2): the
+        // refresh a press starts goes to /api/batch, not to the GET route, so
+        // this answer has to carry the paths the way the daemon does --
+        // {answers, errors, statuses} keyed by path. A bare {} reads as "no
+        // such request" and drops the reminder the press just filed.
+        const { paths } = JSON.parse(route.request().postData() || '{}');
+        const answers = Object.fromEntries((paths || []).map(p => [p, answerFor(p)]));
+        return route.fulfill({ json: { answers, errors: {}, statuses: {} } });
+      }
       if (url.pathname.startsWith('/api/')) {
-        const json = active && FETCHED_BY[active] === url.pathname ? payloadFor(active) : {};
-        return route.fulfill({ json });
+        return route.fulfill({ json: answerFor(url.pathname) });
       }
       const name = url.pathname === '/' ? 'index.html' : url.pathname.replace('/static/', '');
       let content = fs.readFileSync(path.join(root, name));
