@@ -815,3 +815,185 @@ def test_a_rerun_reads_existing_edges_off_the_listing_not_per_issue():
     assert [r for r in fb.reads if r[0] == "blockers"] == []
     assert fb.calls[before:] == []
     assert {r["result"] for r in log if r["do"] == "dep"} == {wi.EXISTS}
+
+
+# -- spec plan: what the board already holds (claunch-3oipp) --------------- #
+
+TAG = "spec:night-sense"
+
+
+def _board(fb: FakeBackend, keys, deps=()):
+    """Put the example spec's ``keys`` on the fake board (as an earlier
+    import left them) with ``deps`` = [(issue key, blocked_by key)]."""
+    ids = {}
+    for k in keys:
+        iid = f"b-{k}"
+        ids[k] = iid
+        fb.issues[iid] = {"id": iid, "external_ref": f"{TAG}:{k}",
+                          "labels": [TAG], "deps": [], "comments": []}
+    for k, on in deps:
+        fb.issues[ids[k]]["deps"].append(ids[on])
+    return ids
+
+
+def _marked(fb):
+    acts = workspec.plan(example(), "shared:s29")
+    marked = wi.mark_board(acts, wi.BoardView.read(fb, example()))
+    issues = {a["key"]: a["board"] for a in marked if a["do"] == "issue"}
+    deps = {(a["issue"], a["blocked_by"]): a["board"]
+            for a in marked if a["do"] == "dep"}
+    return issues, deps, marked
+
+
+def test_plan_marks_each_issue_and_edge_new_or_existing():
+    fb = FakeBackend()
+    _board(fb, ["frame", "W1", "W2"], deps=[("W2", "W1")])
+    issues, deps, marked = _marked(fb)
+    assert issues == {"contract:C.store.night-multiplier": "new",
+                      "contract:C.seam.sense-update": "new",
+                      "frame": "exists", "W1": "exists", "W2": "exists",
+                      "human": "new"}
+    assert deps == {("W2", "W1"): "exists", ("human", "W1"): "new"}
+    # Only issue and dep actions carry the word.
+    assert all("board" not in a for a in marked
+               if a["do"] not in ("issue", "dep"))
+    assert wi.board_summary(marked) == {
+        "issues": {"new": 3, "exists": 3, "unknown": 0},
+        "deps": {"new": 1, "exists": 1, "unknown": 0}}
+
+
+def test_an_edge_between_two_existing_issues_is_new():
+    fb = FakeBackend()
+    _board(fb, ["frame", "W1", "W2", "human"])  # no edges on the board
+    issues, deps, _ = _marked(fb)
+    assert issues["W1"] == issues["W2"] == "exists"
+    assert deps[("W2", "W1")] == "new"
+    assert deps[("human", "W1")] == "new"
+
+
+def test_an_edge_to_an_issue_the_board_lacks_is_new_with_the_issue():
+    fb = FakeBackend()
+    _board(fb, ["frame", "W2", "human"])  # W1 is not on the board
+    issues, deps, _ = _marked(fb)
+    assert issues["W1"] == "new"
+    assert deps[("W2", "W1")] == "new"
+    assert deps[("human", "W1")] == "new"
+
+
+def test_an_adopted_issue_exists_by_its_id():
+    doc = example()
+    w1 = next(i for i in doc["issues"] if i["key"] == "W1")
+    w1["beads"] = "x-77"
+    for k in ("fingerprint",):
+        w1.pop(k, None)
+    fb = FakeBackend()
+    ids = _board(fb, ["W2"])
+    fb.issues["x-77"] = {"id": "x-77", "external_ref": "", "labels": [],
+                         "deps": [], "comments": []}
+    fb.issues[ids["W2"]]["deps"].append("x-77")
+    acts = workspec.plan(doc, "shared:s29")
+    marked = wi.mark_board(acts, wi.BoardView.read(fb, doc))
+    assert next(a for a in marked if a.get("key") == "W1")["board"] == "exists"
+    assert next(a for a in marked if a["do"] == "dep"
+                and a["issue"] == "W2")["board"] == "exists"
+
+
+def test_edges_carried_on_the_listing_row_are_believed():
+    fb = FakeBackend()
+    ids = _board(fb, ["W1", "W2"])
+    fb.issues[ids["W2"]].update(
+        dependencies=[{"issue_id": ids["W2"], "depends_on_id": ids["W1"],
+                       "type": "blocks"}], dependency_count=1)
+
+    def no_ask(issue):  # pragma: no cover - must not be reached
+        pytest.fail(f"asked the board for {issue}'s blockers")
+    fb.blockers = no_ask
+    _, deps, _ = _marked(fb)
+    assert deps[("W2", "W1")] == "exists"
+
+
+def test_plan_edges_lists_one_edge_per_dep_action():
+    acts = workspec.plan(example(), "shared:s29")
+    assert wi.plan_edges(acts) == [("W2", "W1"), ("human", "W1")]
+
+
+def _plan_args(**kw):
+    import argparse
+    return argparse.Namespace(**{"file": str(EXAMPLE), "leader": "shared:s29",
+                                 "json": False, "diff": False, **kw})
+
+
+class ReadOnlyBackend(FakeBackend):
+    """A board that fails the test on any write."""
+
+    def _w(self, *call):
+        pytest.fail(f"spec plan wrote to the board or daemon: {call}")
+
+    def create_graph(self, nodes, edges):
+        pytest.fail("spec plan called create_graph")
+
+    def add_deps(self, pairs):
+        pytest.fail("spec plan called add_deps")
+
+
+@pytest.fixture
+def board(monkeypatch):
+    fb = ReadOnlyBackend()
+    monkeypatch.setattr(cli_spec, "_board_backend", lambda doc: fb)
+    return fb
+
+
+def test_cli_plan_marks_lines_and_writes_nothing(board, capsys):
+    _board(board, ["frame", "W1", "W2"], deps=[("W2", "W1")])
+    assert cli_spec._cmd_plan(_plan_args()) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert any(line.startswith("issue") and "key=W1 " in line
+               and line.endswith("board=exists") for line in out)
+    assert any(line.startswith("dep") and "issue=human" in line
+               and line.endswith("board=new") for line in out)
+    assert any(line.startswith("mesh-join") for line in out)
+    assert board.calls == []
+
+
+def test_cli_plan_diff_prints_only_new_lines_and_the_count(board, capsys):
+    _board(board, ["frame", "W1", "W2"], deps=[("W2", "W1")])
+    assert cli_spec._cmd_plan(_plan_args(diff=True)) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[-1] == ("new: 3 issue(s), 1 dependency edge(s); "
+                       "exists: 3 issue(s), 1 dependency edge(s)")
+    body = out[:-1]
+    assert len(body) == 4 and all(line.endswith("board=new") for line in body)
+    assert not any("key=W1 " in line for line in body)
+    assert any("issue=human" in line for line in body)
+    assert board.calls == []
+
+
+def test_cli_plan_json_carries_the_board_word(board, capsys):
+    _board(board, ["frame", "W1", "W2"], deps=[("W2", "W1")])
+    import json
+    assert cli_spec._cmd_plan(_plan_args(json=True)) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert isinstance(rows, list)
+    assert {r["board"] for r in rows if r["do"] in ("issue", "dep")} == \
+        {"new", "exists"}
+    assert cli_spec._cmd_plan(_plan_args(json=True, diff=True)) == 0
+    body = json.loads(capsys.readouterr().out)
+    assert [a["board"] for a in body["actions"]] == ["new"] * 4
+    assert body["summary"]["issues"] == {"new": 3, "exists": 3, "unknown": 0}
+    assert body["summary"]["deps"] == {"new": 1, "exists": 1, "unknown": 0}
+    assert board.calls == []
+
+
+def test_cli_plan_without_the_board_marks_unknown_and_diff_exits_4(
+        monkeypatch, capsys):
+    def unread(doc):
+        raise workspec.SpecError("this spec names no workspace")
+    monkeypatch.setattr(cli_spec, "_board_backend", unread)
+    assert cli_spec._cmd_plan(_plan_args()) == 0
+    cap = capsys.readouterr()
+    assert "board was not read" in cap.err and "names no workspace" in cap.err
+    marked = [line for line in cap.out.splitlines()
+              if line.startswith(("issue", "dep"))]
+    assert marked and all(line.endswith("board=unknown") for line in marked)
+    assert cli_spec._cmd_plan(_plan_args(diff=True)) == cli_spec.EXIT_BOARD_UNREAD == 4
+    assert "--diff needs the board" in capsys.readouterr().err
