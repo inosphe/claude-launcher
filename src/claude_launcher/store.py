@@ -1352,6 +1352,15 @@ DAEMON_DEFAULTS = {
     # nudge. 0 or less disables the re-nudge. Read live by the clock on every
     # pass.
     "cflow2_renudge_interval": 600.0,
+    # The v2 clock's child-stalled notice (daemon/cflow2_clock.py,
+    # claunch-tb1ux): when a run's driver has sat idle at the same wait for
+    # ``cflow2_child_stall_after`` seconds (counted from when it went idle
+    # there; a busy turn starts it over), its parent session is told once per
+    # wait. A scope issue labelled decision-wait or hold is not reported.
+    # ``cflow2_child_stall: false`` or an interval of 0 turns it off. Read
+    # live by the clock on every pass.
+    "cflow2_child_stall": True,
+    "cflow2_child_stall_after": 1200.0,
     # The delivery strategy per daemon notice kind (claunch-2ybw3.1):
     # ``{enabled, kinds: {<kind>: {mode, ...}}, attach_max_delay}``, validated
     # and read at each delivery by ``daemon.delivery_strategy.notice_config``.

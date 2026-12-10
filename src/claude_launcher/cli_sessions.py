@@ -3184,6 +3184,8 @@ _LIVE_KEYS = (
     "cflow_reminder", "cflow_reminder_interval",
     # read by daemon/cflow2_clock.py at every re-nudge check (claunch-2ybw3.11)
     "cflow2_renudge_interval",
+    # read by daemon/cflow2_clock.py at every child-stalled check (claunch-tb1ux)
+    "cflow2_child_stall", "cflow2_child_stall_after",
     # read by daemon/cflow2_clock.py at every fork-pool check (claunch-az237.11.1)
     "cflow2_fork_queue_max",
     # read by daemon/cflow2_clock.py at every fork-callee check (claunch-i4fne)
