@@ -10,6 +10,25 @@
 <link rel="stylesheet" href="static/operator_fab.css">
 <link rel="stylesheet" href="static/chat.css">
 <link rel="stylesheet" href="static/chat-mode.css">
+<!-- The notification count's two palettes (claunch-flugu). A sheet marked
+     `data-theme-own` carries its own light and dark values and is left out
+     of theme.js's inversion (claunch-5cijd.20, ctxsum/path.css); the theme
+     is then chosen here by `data-theme`, which theme.js sets before the
+     first paint. Inline, so the page loads no sixth request for eight
+     declarations.
+
+     Why it cannot live in style.css: theme.js rewrites every colour
+     literal, custom properties included, at lightness 1 - L. The count's
+     dark pair (#d29922 fill, #0d1117 text) therefore came out of the
+     inversion as #dda42d on #dde3ec -- measured 1.73:1, unreadable. Naming
+     the pair through var() does not help: the inversion rewrites the
+     property's own value too. -->
+<style data-theme-own>
+  .notice-bell-count { color: #0d1117; background: #d29922; }
+  .notice-bell.unread .notice-bell-count { color: #0d1117; background: #58a6ff; }
+  [data-theme="light"] .notice-bell-count { color: #0d1117; background: #d29922; }
+  [data-theme="light"] .notice-bell.unread .notice-bell-count { color: #0d1117; background: #58a6ff; }
+</style>
 <!-- After the sheets: it rewrites their colours for the light theme before
      the first paint (theme.js). -->
 <script src="static/theme.js"></script>
@@ -80,7 +99,12 @@
     <button id="m-menu" type="button" aria-label="open menu">☰</button>
     <span id="m-dot" class="dot"></span>
     <span id="m-title">no session</span>
-    <button id="m-notice-bell" class="m-act notice-bell" type="button"
+    <!-- No `m-act`: that class is the bar's DESTRUCTIVE chip colour
+         (`#mobile-top .m-act { background: #8b2e2e }`, style.css), which is
+         kill's. The bell opens the notification history and is neutral -- it
+         wears `.notice-bell` like the rail's own bell, and the bar's own
+         sizing rules below give it its tap target (claunch-flugu). -->
+    <button id="m-notice-bell" class="notice-bell" type="button"
             title="notification history">🔔<span class="notice-bell-count"></span></button>
     <button id="observer-mobile-monitor" class="m-act" type="button">관찰 시작</button>
     <button id="observer-mobile-operator" class="m-act" type="button" aria-pressed="false" aria-controls="observer-dock">Operator</button>
