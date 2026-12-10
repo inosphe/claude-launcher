@@ -72,9 +72,6 @@ def recovery_held(state: Dict[str, Any]) -> bool:
                for a in state.get("approvals", []))
 
 LOCK_TIMEOUT = 10.0
-#: An O_EXCL lock file older than this is treated as abandoned (non-posix only;
-#: ``flock`` locks die with their holder).
-LOCK_STALE_AFTER = 120.0
 
 #: A scope is a session name qualified by its daemon (``<session>@<daemon>``,
 #: claunch-9jmdz); ``~`` joins a nested delegation run's scope to its
@@ -749,34 +746,60 @@ def _flock(path: Path, fcntl: Any, timeout: float) -> Iterator[None]:
 
 @contextlib.contextmanager
 def _excl_lock(path: Path, timeout: float) -> Iterator[None]:
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError:
-            try:
-                stale = (time.time() - path.stat().st_mtime) > LOCK_STALE_AFTER
-            except OSError:
-                stale = False
-            if stale:
-                with contextlib.suppress(OSError):
-                    path.unlink()
-                continue
-            if time.monotonic() >= deadline:
-                raise StoreError(
-                    f"another process is changing this cflow2 run "
-                    f"({path.parent}); try again in a moment"
-                )
-            time.sleep(0.02)
+    """Hold ``path`` exclusively without ``fcntl`` (Windows).
+
+    An OS byte lock on the first byte, held while the descriptor is open
+    (``msvcrt.locking``): the lock dies with its holder, which is the shape
+    :func:`_flock` gives on POSIX. **The file is created once and kept.**
+
+    The previous version created it with ``O_CREAT | O_EXCL`` and unlinked it
+    on release, so every acquisition was a create and a delete in the slot
+    directory -- and that directory is part of the signature
+    :func:`..daemon.thread_gates._signature` keys a cached status read by, so
+    a clock pass that wrote nothing still moved the signature. POSIX never
+    showed it (:func:`_flock` creates the file and leaves it); on the Windows
+    pool ``test_a_quiet_tick_and_a_journal_append_do_not_move_the_signature``
+    was red for exactly this reason (claunch-2kfj8).
+
+    A lock file left behind is not evidence of a holder: the OS lock, not the
+    file's existence, is what excludes. During a rolling upgrade a process on
+    the previous version excludes by existence alone, so the two can both
+    believe they hold one slot's lock; the overlap lasts only as long as the
+    old process does.
+    """
     try:
-        with contextlib.suppress(OSError):
-            os.write(fd, f"{os.getpid()} {utcnow()}".encode("utf-8"))
-        os.close(fd)
-        yield
+        import msvcrt  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover - this is the Windows branch
+        raise StoreError(f"no file locking on this platform for {path}") from None
+    try:
+        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError as exc:
+        raise StoreError(f"cflow2 lock {path}: {exc}") from exc
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise StoreError(
+                        f"another process is changing this cflow2 run "
+                        f"({path.parent}); try again in a moment"
+                    ) from None
+                time.sleep(0.02)
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            with contextlib.suppress(OSError):
+                os.write(fd, f"{os.getpid()} {utcnow()}".encode("utf-8"))
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
     finally:
-        with contextlib.suppress(OSError):
-            path.unlink()
+        os.close(fd)
 
 
 def legacy_dir(runs: Path, scope: str) -> Optional[Path]:

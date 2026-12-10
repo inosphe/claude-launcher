@@ -10,7 +10,6 @@ import sqlite3
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import unquote
 
 from aiohttp import web
 from aiohttp import ClientSession
@@ -2715,15 +2714,22 @@ def test_a_nudge_tick_is_not_answered_unchanged(tmp_path):
 
 
 def _as_path(target):
-    """The file a read or a sqlite connection names, from a path or a URI."""
+    """The file a read or a sqlite connection names, from a path or a URI.
+
+    A ``file:`` URI is handed to :meth:`Path.from_uri` rather than stripped
+    here: it drops the query, decodes the escaping **and knows what a Windows
+    file URI looks like**. A hand-rolled strip kept the slash before the
+    drive (``file:///C:/x`` -> ``/C:/x``), which the Windows path then read as
+    a root-relative name with no drive, so ``resolve()`` put the drive back on
+    a path that already had one (``C:\\C:\\t\\...``) and the comparison
+    against the real path never matched. That is what made this test red on
+    the Windows pool alone (claunch-2kfj8)."""
     text = os.fspath(target)
     if isinstance(text, bytes):
         text = text.decode()
-    if text.startswith("file://"):
-        text = text[len("file://"):]
-    elif text.startswith("file:"):
-        text = text[len("file:"):]
-    return Path(unquote(text.split("?", 1)[0]))
+    if text.startswith("file:"):
+        return Path.from_uri(text)
+    return Path(text)
 
 
 def _record_opened_reads(monkeypatch, opened):
