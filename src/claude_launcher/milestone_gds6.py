@@ -29,6 +29,7 @@ which the Fleet panel reads through and which stays GET-only
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -87,28 +88,64 @@ def call(server: str, workspace: str, method: str, path: str, body: Optional[dic
     return planner_http._request(req, timeout, opener, refuse_redirect=True, raw=raw)
 
 
-def spec(conn: dict, milestone: str, out: Out, err: Out, *, dest: str = "",
-         opener=planner_http._open) -> int:
-    """``GET /api/milestone-spec/<milestone>`` -- the milestone's spec yaml,
-    read only. A 200 writes the yaml to ``dest`` (or prints it); a 409 prints
-    gds6's error and returns :data:`EXIT_SPEC_CONFLICT`. Any other refusal
-    (the 302 login answer included) is raised for :func:`run` to map."""
+def _listed(items, key: str) -> str:
+    """``n (id, id)`` for a gds6 list of objects, ``0`` when it is empty."""
+    rows = [str(x.get(key, "")) for x in items or [] if isinstance(x, dict)]
+    return f"{len(rows)} ({', '.join(rows)})" if rows else "0"
+
+
+def export(conn: dict, milestone: str, out: Out, err: Out, *, dest: str = "",
+           server: str = "", frames: str = "", drop_unincluded: bool = False,
+           opener=planner_http._open) -> int:
+    """``GET /api/milestone-spec/<milestone>`` -- exports the milestone's spec
+    yaml. gds6 also reopens ended scopes of the milestone (gds6-5ogt) and
+    records the export; the server does both, and this op prints that effect.
+    A 200 writes the yaml to ``dest`` (or prints it); a 409 prints gds6's
+    error and returns :data:`EXIT_SPEC_CONFLICT`. Any other refusal (the 302
+    login answer included) is raised for :func:`run` to map."""
     path = "/api/milestone-spec/" + urllib.parse.quote(milestone, safe="")
+    query = {"format": "json"}
+    if server:
+        query["server"] = server
+    if frames:
+        query["frames"] = frames
+    if drop_unincluded:
+        query["drop_unincluded"] = "1"
     try:
-        text = call(conn["server"], conn["workspace"], "GET", path, None,
-                    timeout=CALL_TIMEOUT, opener=opener, raw=True)
+        data = call(conn["server"], conn["workspace"], "GET", path, None,
+                    query=query, timeout=CALL_TIMEOUT, opener=opener)
     except planner_http.Refused as exc:
         if exc.status != 409:
             raise
-        err(f"gds6 서버가 명세를 거절했다({milestone}): {exc}")
+        reason = (exc.body or {}).get("error") or str(exc)
+        err(f"gds6 서버가 명세를 거절했다({milestone}): {reason}")
         return EXIT_SPEC_CONFLICT
+    text = data.get("yaml")
+    if not isinstance(text, str):
+        raise planner_http.Refused("the export answer carries no yaml")
+    # The bytes written and the bytes hashed are the same UTF-8 encoding of the
+    # yaml string: gds6 sends no newline the client must add or strip.
+    raw = text.encode("utf-8")
+    spec_server = ((data.get("spec") or {}).get("planner") or {}).get("server", "")
+    summary = [
+        f"file: {data.get('file', '')}",
+        f"server: {spec_server}",
+        f"sha256: {hashlib.sha256(raw).hexdigest()}",
+        f"bytes: {len(raw)}",
+        f"dropped: {_listed(data.get('dropped'), 'frame_id')}",
+        f"excluded: {_listed(data.get('excluded'), 'frame_id')}",
+        f"warnings: {'; '.join(data.get('warnings') or []) or '0'}",
+    ]
     if dest:
-        # newline="" writes the yaml exactly as gds6 sent it (no \r\n on Windows).
-        with open(dest, "w", encoding="utf-8", newline="") as fh:
-            fh.write(text)
+        with open(dest, "wb") as fh:
+            fh.write(raw)
         out(f"명세 {milestone} 를 {dest} 에 썼다")
+        for line in summary:
+            out(line)
     else:
         out(text.rstrip("\n"))
+        for line in summary:
+            err(line)
     return EXIT["ok"]
 
 
@@ -404,15 +441,17 @@ def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
         conn = connection(planner)
         need = {"scan": ("branch",), "design": ("frame", "branch"),
                 "wait": ("run",), "status": ("run",), "packet": ("run",),
-                "retry": ("run",), "spec": ()}[op]
+                "retry": ("run",), "export": ()}[op]
         missing = [k for k in need if not opts.get(k)]
         if missing:
             raise Usage(f"{op} needs " + ", ".join(f"--{k}" for k in missing))
-        if op == "spec":
+        if op == "export":
             milestone = opts.get("milestone") or conn["milestone"]
             if not milestone:
-                raise Usage("spec needs --milestone (the epic's planner has no milestone)")
-            return spec(conn, milestone, out, err, dest=opts.get("out") or "", opener=opener)
+                raise Usage("export needs --milestone (the epic's planner has no milestone)")
+            return export(conn, milestone, out, err, dest=opts.get("out") or "",
+                          server=opts.get("server") or "", frames=opts.get("frames") or "",
+                          drop_unincluded=bool(opts.get("drop_unincluded")), opener=opener)
         if op in ("scan", "design"):
             tree = where(opts.get("root") or "", opts.get("remote") or "",
                          (opts.get("sha") or "").strip())

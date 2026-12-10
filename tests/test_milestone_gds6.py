@@ -36,7 +36,7 @@ class Fake:
                 n = int(self.headers.get("content-length") or 0)
                 raw = self.rfile.read(n) if n else b""
                 fake.seen.append((self.command, self.path, json.loads(raw) if raw else None))
-                script = fake.routes.get((self.command, self.path))
+                script = fake.routes.get((self.command, self.path.split("?")[0]))
                 if not script:
                     status, body = 404, {"error": "no such route"}
                 else:
@@ -680,27 +680,54 @@ def test_status_of_a_reviewing_run_with_no_decision_body_prints_no_decision_line
     assert not any(line.startswith("결정 ") and not line.startswith("결정 대기") for line in out)
 
 
-# ------------------------------------------------------------- milestone spec (read only)
+# ------------------------------------------------------------- milestone export
 
-SPEC_YAML = b"milestone: M1\nscopes:\n  - id: s-1\n"
+# gds6's ?format=json answer (s6451 msg-a90af65c3a4b is the contract).
+SPEC_YAML = "milestone: M1\nscopes:\n  - id: s-1\n"
+EXPORT_200 = {"ok": True, "milestone": "M1", "file": "M1.yaml", "yaml": SPEC_YAML,
+              "full": True, "adopted": [], "warnings": ["w-1"],
+              "dropped": [{"frame_id": "f-9", "needed_by": ["s-2"]}], "excluded": [],
+              "spec": {"planner": {"server": "https://gds6.example"}}}
 
 
-def test_spec_prints_the_200_yaml_as_text_and_writes_it_with_out(fake, tmp_path):
-    fake.on("GET", "/api/milestone-spec/M1", (200, SPEC_YAML))
-    code, out, _ = _go("spec", _planner(fake.url))
+def test_export_prints_the_yaml_and_the_summary_with_the_sha256_of_its_bytes(fake):
+    import hashlib
+    fake.on("GET", "/api/milestone-spec/M1", (200, EXPORT_200))
+    code, out, err = _go("export", _planner(fake.url))
     assert code == 0
     assert out == ["milestone: M1\nscopes:\n  - id: s-1"]
-    assert fake.seen[-1][:2] == ("GET", "/w/ws%20one/api/milestone-spec/M1")
+    raw = SPEC_YAML.encode("utf-8")
+    assert f"sha256: {hashlib.sha256(raw).hexdigest()}" in err
+    assert f"bytes: {len(raw)}" in err
+    assert "file: M1.yaml" in err and "server: https://gds6.example" in err
+    assert "dropped: 1 (f-9)" in err and "excluded: 0" in err and "warnings: w-1" in err
+    method, path, _ = fake.seen[-1]
+    assert (method, path) == ("GET", "/w/ws%20one/api/milestone-spec/M1?format=json")
+
+
+def test_export_with_out_writes_exactly_the_hashed_bytes_and_reports_it(fake, tmp_path):
+    fake.on("GET", "/api/milestone-spec/M1", (200, EXPORT_200))
     dest = tmp_path / "m1.yaml"
-    code, out, _ = _go("spec", _planner(fake.url), out=str(dest))
-    assert code == 0 and dest.read_bytes() == SPEC_YAML
-    assert out == [f"명세 M1 를 {dest} 에 썼다"]
+    code, out, err = _go("export", _planner(fake.url), out=str(dest))
+    assert code == 0 and dest.read_bytes() == SPEC_YAML.encode("utf-8")
+    assert out[0] == f"명세 M1 를 {dest} 에 썼다"
+    assert "bytes: " + str(len(SPEC_YAML.encode("utf-8"))) in out
+
+
+def test_export_passes_server_frames_and_drop_unincluded_as_query(fake):
+    fake.on("GET", "/api/milestone-spec/M1", (200, EXPORT_200))
+    code, _, _ = _go("export", _planner(fake.url), server="https://a.example",
+                     frames="f-1,f-2", drop_unincluded=True)
+    assert code == 0
+    _, path, _ = fake.seen[-1]
+    assert "server=https%3A%2F%2Fa.example" in path
+    assert "frames=f-1%2Cf-2" in path and "drop_unincluded=1" in path
 
 
 def test_spec_409_prints_gds6_error_and_exits_8(fake):
     fake.on("GET", "/api/milestone-spec/M1",
             (409, {"error": "predecessor scope s-0 is not included"}))
-    code, out, err = _go("spec", _planner(fake.url), milestone="M1")
+    code, out, err = _go("export", _planner(fake.url), milestone="M1")
     assert code == milestone_gds6.EXIT_SPEC_CONFLICT == 8
     assert out == []
     assert len(err) == 1 and "predecessor scope s-0 is not included" in err[0]
@@ -714,7 +741,7 @@ def test_spec_302_login_answer_is_refused_with_the_login_guidance(monkeypatch):
         raise urllib.error.HTTPError(r.full_url, 302, "Found", {}, None)
 
     out, err = [], []
-    code = milestone_gds6.run("spec", _planner("http://gds6.invalid"), {"milestone": "M1"},
+    code = milestone_gds6.run("export", _planner("http://gds6.invalid"), {"milestone": "M1"},
                               out.append, err.append, opener=opener)
     assert code == milestone_gds6.EXIT["refused"] == 1
     assert out == [] and "로그인으로 돌려보냈다" in err[0]
