@@ -509,9 +509,21 @@ claunch spec delete sz-m1 --workspace shelter-zero-2 --yes    # 삭제
 ```
 claunch spec check  <file>                         # 검증 오류 목록(<file>:<줄>: <오류>), 없으면 ok
 claunch spec preview <file> [--json]               # 띄울 세션 트리와 이슈의 착수 단계(쓰기 없음)
-claunch spec plan   <file> --leader shared:s29     # action 목록(쓰기 없음)
+claunch spec plan   <file> --leader shared:s29     # action 목록(쓰기 없음), 이슈·의존 줄마다 board=new|exists
+claunch spec plan   <file> --leader shared:s29 --diff   # board=new 줄만 출력하고 끝에 개수 요약
 claunch spec import <file> --leader own --profile <p>
 ```
+
+`spec plan` 은 명세의 보드(`workspace` 의 보드)를 읽기만 해서 이슈·의존 줄마다 `board` 를
+붙인다(claunch-3oipp). 이슈는 외부 참조 `spec:<name>:<key>`(채택한 이슈는 `beads:` id)가 보드에
+있으면 `exists`, 없으면 `new` 다. 의존은 `(issue, blocked_by)` 엣지 하나 단위로, 보드에서 두 이슈
+사이의 `blocks` 의존이 있으면 `exists` 다. 두 이슈가 모두 보드에 있어도 엣지가 없으면 `new` 이고,
+`blocked_by` 의 이슈가 보드에 없으면 그 이슈와 엣지가 모두 `new` 다. `new` 인 의존을 import 가 실제로
+쓸지 보류할지(`kept`/`reconcile`/`warned`)는 import 의 재import 검사가 정하며 이 표시에 들어가지 않는다.
+보드를 읽지 못하면(명세에 `workspace` 가 없음, 미등록 이름, `claunch beads` 실패) 표시는 `unknown`
+이고 stderr 에 이유를 적는다. 이때 `--diff` 는 무엇이 새것인지 말할 수 없으므로 exit 4 로 끝난다
+(2 는 명세 오류, 3 은 권한 거절이다). `--json` 은 줄마다 같은 `board` 필드를 싣고, `--diff --json` 은
+`{"actions": [<new 줄>], "summary": {"issues": {"new", "exists", "unknown"}, "deps": {...}}}` 이다.
 
 대시보드 Fleet 페이지의 「명세 import」 모달(`docs/fleet.md` 7c절, 옛 주소 `#/spec` 은 이 모달을 연다)은 같은 세 동작을 `POST /api/spec/check`·`plan`·`import` 로
 부른다. 바디는 `{"yaml": <명세 본문>, "leader": "own|shared:<세션>", "profile": "<p>",

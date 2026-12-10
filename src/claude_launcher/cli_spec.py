@@ -2,7 +2,9 @@
 
 ``check``, ``preview`` and ``plan`` have no side effects: they print the
 validator's errors (with the YAML line each is about), the sessions and work
-the spec describes, or the ordered actions an import would take. ``import`` runs them
+the spec describes, or the ordered actions an import would take -- ``plan``
+reads the board to mark each issue and dependency new or existing
+(:func:`workspec_import.mark_board`). ``import`` runs them
 (:mod:`claude_launcher.workspec_import`). ``delete`` removes an imported
 spec's issues from the board through the daemon's epic manager route
 (:mod:`claude_launcher.spec_delete`). The format is ``docs/work-spec.md``.
@@ -82,17 +84,69 @@ def _cmd_preview(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_plan(args: argparse.Namespace) -> int:
+#: ``spec plan --diff`` could not read the board, so it cannot say what is
+#: new. 2 is an invalid spec and 3 a permission refusal (``import``).
+EXIT_BOARD_UNREAD = 4
+
+
+def _board_backend(doc: dict) -> "workspec_import.Backend":
+    """The backend ``spec plan`` reads the board through: the spec's
+    workspace board via ``claunch beads``. Only its read methods are
+    called (:class:`workspec_import.BoardView`); no daemon is started or
+    asked, since the board reads do not go through the daemon API."""
+    return workspec_import.DaemonBackend(None, workspec_import.board_dir(doc))
+
+
+def _read_board(doc: dict):
+    """(:class:`workspec_import.BoardView`, None) or (None, why)."""
     try:
-        actions = workspec.plan(_load(args.file), args.leader or "")
+        return workspec_import.BoardView.read(_board_backend(doc), doc), None
+    except (workspec.SpecError, workspec_import.SpecImportError,
+            NotImplementedError, OSError) as exc:
+        return None, str(exc)
+
+
+def _summary_line(summary: dict) -> str:
+    i, d = summary["issues"], summary["deps"]
+    line = (f"new: {i['new']} issue(s), {d['new']} dependency edge(s); "
+            f"exists: {i['exists']} issue(s), {d['exists']} dependency edge(s)")
+    if i["unknown"] or d["unknown"]:
+        line += (f"; unknown: {i['unknown']} issue(s), "
+                 f"{d['unknown']} dependency edge(s)")
+    return line
+
+
+def _cmd_plan(args: argparse.Namespace) -> int:
+    """The actions an import would take, each issue and dep marked with
+    what the board already holds (``board=new|exists|unknown``,
+    claunch-3oipp). ``--diff`` prints only the new ones and a count."""
+    try:
+        doc = _load(args.file)
+        actions = workspec.plan(doc, args.leader or "")
     except workspec.SpecError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    view, why = _read_board(doc)
+    if view is None:
+        print(f"note: the board was not read, so issues and dependencies are "
+              f"marked unknown: {why}", file=sys.stderr)
+    marked = workspec_import.mark_board(actions, view)
+    summary = workspec_import.board_summary(marked)
+    diff = bool(getattr(args, "diff", False))
+    if diff:
+        if view is None:
+            print("error: --diff needs the board to tell what is new",
+                  file=sys.stderr)
+            return EXIT_BOARD_UNREAD
+        marked = [a for a in marked if a.get("board") == workspec_import.NEW]
     if args.json:
-        print(json.dumps(actions, ensure_ascii=False, indent=2))
-    else:
-        for act in actions:
-            print(workspec_import.describe(act))
+        body = {"actions": marked, "summary": summary} if diff else marked
+        print(json.dumps(body, ensure_ascii=False, indent=2))
+        return 0
+    for act in marked:
+        print(workspec_import.describe(act))
+    if diff:
+        print(_summary_line(summary))
     return 0
 
 
@@ -253,7 +307,9 @@ def register(sub) -> None:
     v.set_defaults(func=_cmd_preview)
 
     for name, func, helptext in (
-        ("plan", _cmd_plan, "print the actions an import would take (no writes)"),
+        ("plan", _cmd_plan, "print the actions an import would take, each issue "
+                            "and dependency marked board=new|exists against "
+                            "the board (no writes)"),
         ("import", _cmd_import, "create the issues, mesh and sessions a spec "
                                 "describes; rerunning continues it"),
     ):
@@ -264,6 +320,12 @@ def register(sub) -> None:
             help="own | shared:<session> — overrides the spec's leader.mode "
                  "(required when it is 'ask')")
         s.add_argument("--json", action="store_true")
+        if name == "plan":
+            s.add_argument(
+                "--diff", action="store_true",
+                help="print only the issues and dependency edges the board "
+                     "does not have yet (board=new) and a count of new and "
+                     "existing ones; exit 4 when the board cannot be read")
         if name == "import":
             s.add_argument(
                 "--profile", default="",

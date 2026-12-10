@@ -1429,6 +1429,118 @@ def row_blockers(row: dict) -> Optional[set]:
     return out
 
 
+# -- board comparison for ``claunch spec plan`` (claunch-3oipp) ------------ #
+
+#: Board words of a plan's issue and dep actions: what the board already
+#: holds of them, read before any write. ``exists`` is :data:`EXISTS`.
+NEW = "new"
+UNKNOWN = "unknown"
+
+
+def plan_edges(actions: List[dict]) -> List[tuple]:
+    """The dependency edges a plan writes, ``(issue key, blocked_by key)``
+    in plan order: one per ``dep`` action. An edge is the unit the board
+    comparison (:meth:`BoardView.has_edge`) and a caller that removes an
+    edge from the plan work on."""
+    return [(a["issue"], a["blocked_by"]) for a in actions if a["do"] == "dep"]
+
+
+class BoardView:
+    """What the board already holds of one spec, read once and never
+    written: the issues whose external ref is ``spec:<name>:*`` and the
+    ``blocks`` edges of those issues.
+
+    Built by :meth:`read` from a :class:`Backend`'s read methods
+    (``find_issues``, ``blockers``) only. A row that carries its edges
+    (:func:`row_blockers`) is believed; otherwise the board is asked once
+    per issue, and only for an issue a dep action starts from.
+    """
+
+    def __init__(self, rows: Dict[str, dict],
+                 blockers: Callable[[str], set]) -> None:
+        self.rows = rows                # external ref -> board row
+        self._by_id = {str(r.get("id")): r for r in rows.values()
+                       if isinstance(r, dict) and r.get("id")}
+        self._ask = blockers
+        self._blockers: Dict[str, set] = {}
+
+    @classmethod
+    def read(cls, backend: Backend, doc: dict) -> "BoardView":
+        rows = backend.find_issues(f"spec:{doc['name']}")
+        return cls(dict(rows), backend.blockers)
+
+    def issue_id(self, act: dict) -> Optional[str]:
+        """The board id of a plan ``issue`` action, or None when the board
+        has none. An adopted issue (``beads:``) names its id in the plan."""
+        if act.get("beads"):
+            return str(act["beads"])
+        row = self.rows.get(act.get("external_ref") or "")
+        return str(row["id"]) if row and row.get("id") else None
+
+    def blockers_of(self, issue_id: str) -> set:
+        if issue_id not in self._blockers:
+            row = self._by_id.get(issue_id)
+            known = row_blockers(row) if row is not None else None
+            self._blockers[issue_id] = (
+                {str(b) for b in known} if known is not None
+                else {str(b) for b in (self._ask(issue_id) or set())})
+        return self._blockers[issue_id]
+
+    def has_edge(self, issue_id: Optional[str], on_id: Optional[str]) -> bool:
+        """True when the board already has ``issue_id`` blocked by
+        ``on_id``. An edge with an end the board lacks is new."""
+        if not issue_id or not on_id:
+            return False
+        return on_id in self.blockers_of(issue_id)
+
+
+def mark_board(actions: List[dict],
+               view: Optional[BoardView]) -> List[dict]:
+    """``actions`` with a ``board`` word on each ``issue`` and ``dep``
+    action: :data:`NEW` (an import creates it), :data:`EXISTS` (the board
+    has it: an issue by its external ref or its ``beads:`` id, an edge by
+    the board's ``blocks`` dependency between the two issues), or
+    :data:`UNKNOWN` when ``view`` is None (the board could not be read).
+    The other actions are returned as they are; nothing is written.
+
+    A dep is ``new`` whenever the board lacks the edge, including when
+    both its issues exist. Whether the import then writes it or holds it
+    (``kept``/``reconcile``/``warned``, :meth:`Importer.preflight`) is the
+    import's decision and not part of this word.
+    """
+    ids: Dict[str, Optional[str]] = {}
+    out: List[dict] = []
+    for act in actions:
+        if act["do"] == "issue":
+            iid = view.issue_id(act) if view is not None else None
+            ids[act["key"]] = iid
+            word = UNKNOWN if view is None else (EXISTS if iid else NEW)
+            out.append({**act, "board": word})
+        else:
+            out.append(act)
+    for i, act in enumerate(out):
+        if act["do"] != "dep":
+            continue
+        if view is None:
+            word = UNKNOWN
+        else:
+            word = EXISTS if view.has_edge(ids.get(act["issue"]),
+                                           ids.get(act["blocked_by"])) else NEW
+        out[i] = {**act, "board": word}
+    return out
+
+
+def board_summary(actions: List[dict]) -> Dict[str, Dict[str, int]]:
+    """Counts of the ``board`` words :func:`mark_board` put on a plan:
+    ``{"issues": {"new": n, "exists": m, "unknown": k}, "deps": {...}}``."""
+    out = {kind: {NEW: 0, EXISTS: 0, UNKNOWN: 0} for kind in ("issues", "deps")}
+    for act in actions:
+        kind = {"issue": "issues", "dep": "deps"}.get(act["do"])
+        if kind and act.get("board") in out[kind]:
+            out[kind][act["board"]] += 1
+    return out
+
+
 def _what(act: dict) -> str:
     for key in ("key", "agent", "issue", "id", "mesh"):
         if act.get(key):
