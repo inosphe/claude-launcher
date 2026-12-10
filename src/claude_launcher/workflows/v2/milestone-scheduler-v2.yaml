@@ -543,11 +543,15 @@ nodes:
            1. dry run: `claunch milestone gds6 pred-override --spec ${data.inputs.spec} --frame <범위>
               --pred <선행 범위> --mode flip|remove --reason "<근거>"`(--apply 없이는 쓰지 않는다). 출력의
               바뀔 선행과 cycles 를 본다. 결과를 사용자 thread 에 알린다(범위, 선행, 모드, cycles, 근거).
-           2. apply: cycles 가 비어 있을 때만 같은 명령에 `--apply` 를 붙이고 `--request-id <범위>-<선행>-<모드>`
-              를 준다. 같은 request_id 는 다시 불러도 한 번만 쓰인다. 출력의 action_id 를 thread 에 적는다.
+           2. apply: dry run 이 400 cycle 거절 없이 끝났으면(200) 같은 명령에 `--apply` 를 붙이고
+              `--request-id <범위>-<선행>-<모드>` 를 준다. 출력의 cycles 는 그 뒤에도 남은 순환 전부이므로
+              비어 있지 않아도 apply 를 막지 않는다 — thread 에 함께 알린다. 같은 request_id 는 다시 불러도
+              한 번만 쓰인다. 출력의 action_id 를 thread 에 적는다.
            3. 400 cycle: 쓰지 않는다. 출력의 cycle_path 를 사용자 thread 에 알리고 다른 순서를 묻는 hold
               카드를 만든다. 같은 범위를 바퀴마다 다시 시도하지 않는다.
-           4. 끝나면 export 를 다시 부른다(`claunch milestone gds6 export --spec ${data.inputs.spec}`).
+           4. 끝나면 export 재실행은 사람이 한다: `claunch milestone gds6 export --spec ${data.inputs.spec}`
+              는 에이전트에게 막혀 있다(권한표 기본 agent deny, 종료 9). thread 카드로 사람에게 그 명령을
+              알리고 기다린다.
            잘못 썼으면 `claunch milestone gds6 pred-override revert --action <action_id> --reason "<사유>"`
            로 되돌리고 thread 에 알린다. 사용자가 승인한 action 의 되돌림은 사용자에게 묻는다.
          · 스케줄러 판단의 범위 추가(claunch-po8mi, 사용자 결정 th-acf77d m-6b4287c1): 마일스톤을
