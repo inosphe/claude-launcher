@@ -669,6 +669,7 @@ permissions:
   fleet.launch:       {agent: deny}
   workspace.register: {agent: deny}
   milestone.verify.waive: {agent: deny}
+  milestone.export:   {agent: deny}
 ```
 
 | 동작 | 기본값 | 뜻 |
@@ -678,6 +679,7 @@ permissions:
 | `fleet.launch` | deny | 사람이 고른 프로필로 자식을 만든다 |
 | `workspace.register` | deny | 디렉터리를 보증한다 |
 | `milestone.verify.waive` | deny | 마일스톤 확인 항목을 실행 확인 없이 닫는다(`claunch milestone verify waive`, 거절 시 exit 9). 결과 기록(`verify record`)은 이 표의 대상이 아니다 |
+| `milestone.export` | deny | gds6 명세를 내보내며 gds6의 끝난 묶음을 다시 연다 |
 
 **표에 없는 동작의 기본값은 `deny` 다**(`permissions.UNLISTED`). 표는 배포가 연 예외의
 목록이므로, 나중에 붙는 입구는 닫힌 채로 시작하고 사람이 일부러 연다. 반대 기본값이면

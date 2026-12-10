@@ -103,3 +103,47 @@ def test_the_config_can_open_the_cli_gate_too(home, monkeypatch, tmp_path):
     args = argparse.Namespace(path=str(d), name="new-ws")
     assert cli_workspace._cmd_add(args) == 0
     assert workspaces.get("new-ws") is not None
+
+
+# ----------------------------------------------------- gds6 milestone export
+
+
+def _export_args(**over):
+    import argparse
+    base = dict(op="export", spec="sz-m1", frame="", branch="", root="", remote="",
+                sha="", stage="", run="", timeout=0, poll=0, milestone="M1", out="",
+                server="", frames="", drop_unincluded=False)
+    base.update(over)
+    return argparse.Namespace(**base)
+
+
+def test_milestone_export_from_a_managed_shell_is_refused_before_any_request(
+        home, monkeypatch, capsys):
+    """gds6 records the export, so an agent's export is refused by the table
+    (milestone.export defaults to deny): exit 9, and nothing past the gate
+    runs -- no board lookup and no gds6 request."""
+    from claude_launcher import cli_milestone, milestone_gds6
+    _managed(monkeypatch)
+
+    def reached(*a, **k):
+        pytest.fail("the export went past the permission gate")
+
+    monkeypatch.setattr(cli_milestone, "_board", reached)
+    monkeypatch.setattr(milestone_gds6, "run", reached)
+    assert cli_milestone._cmd_gds6(_export_args()) == 9
+    assert "milestone.export" in capsys.readouterr().err
+
+
+def test_milestone_export_passes_the_gate_for_a_person(home, monkeypatch):
+    from claude_launcher import cli_milestone, milestone, milestone_gds6
+    _person(monkeypatch)
+    monkeypatch.setattr(cli_milestone, "_board", lambda args: {})
+    monkeypatch.setattr(milestone, "find_epic", lambda board, spec: {"id": "E"})
+    monkeypatch.setattr(milestone, "planner_of",
+                        lambda board, epic: {"server": "http://gds6.invalid",
+                                             "workspace": "ws", "milestone": "M1"})
+    ran = []
+    monkeypatch.setattr(milestone_gds6, "run",
+                        lambda op, planner, opts, out, err: ran.append(op) or 0)
+    assert cli_milestone._cmd_gds6(_export_args()) == 0
+    assert ran == ["export"]

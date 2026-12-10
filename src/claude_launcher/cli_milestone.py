@@ -399,7 +399,15 @@ def _cmd_base(args) -> int:
 def _cmd_gds6(args) -> int:
     """Planner contract v2 calls (claunch-n73rk): gds6-worker's exit codes,
     over HTTP, with the epic's planner block as the connection."""
-    from . import milestone_gds6
+    from . import milestone_gds6, permissions
+    from .cli_spec import _actor
+    if args.op == "export":
+        # Before any request leaves: gds6 records the export, so an agent is
+        # refused here by the permissions table (milestone.export, default deny).
+        allowed, why = permissions.allows("milestone.export", _actor())
+        if not allowed:
+            print(f"error: {why}", file=sys.stderr)
+            return 9
     try:
         board = _board(args)
         planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
@@ -409,7 +417,9 @@ def _cmd_gds6(args) -> int:
     opts = {"frame": args.frame, "branch": args.branch, "root": args.root,
             "remote": args.remote, "sha": args.sha,
             "stage": args.stage, "run": args.run, "timeout": args.timeout,
-            "poll": args.poll}
+            "poll": args.poll, "milestone": args.milestone, "out": args.out,
+            "server": args.server, "frames": args.frames,
+            "drop_unincluded": args.drop_unincluded}
     return milestone_gds6.run(args.op, planner, opts, print,
                               lambda line: print(line, file=sys.stderr))
 
@@ -880,11 +890,27 @@ def register(sub) -> None:
     s.add_argument("--no-fetch", action="store_true")
     s = verb("gds6", _cmd_gds6,
              "the scope workflow's planner calls over HTTP (planner contract v2): "
-             "scan, design, wait, status, packet, retry; exit 0 ok, 1 refused, 2 unreachable, "
+             "scan, design, wait, status, packet, retry, export (the milestone's spec yaml; "
+             "gds6 reopens ended scopes of the milestone and records the export); "
+             "exit 0 ok, 1 refused, 2 unreachable, "
              "3 decision wait, 4 outside the milestone, 5 wait timed out, 6 open old run, "
              "7 retry needed (design, status, or wait: the run's last turn failed; the first line "
-             "is the retry command), 64 usage. Nothing here answers a decision")
-    s.add_argument("op", choices=("scan", "design", "wait", "status", "packet", "retry"))
+             "is the retry command), "
+             "8 export refused with 409 (gds6's error is printed), "
+             "9 export refused by the permissions table (an agent; no request is sent), "
+             "64 usage. Nothing here answers a decision")
+    s.add_argument("op", choices=("scan", "design", "wait", "status", "packet", "retry", "export"))
+    s.add_argument("--milestone", default="",
+                   help="export: the milestone id (default: the epic's planner milestone)")
+    s.add_argument("--out", default="",
+                   help="export: write the yaml to this file (default: print it)")
+    s.add_argument("--server", default="",
+                   help="export: the server URL gds6 names in the export (query server=, "
+                        "no credentials)")
+    s.add_argument("--frames", default="",
+                   help="export: comma-separated frame ids to include (query frames=)")
+    s.add_argument("--drop-unincluded", action="store_true",
+                   help="export: drop the frames not included (query drop_unincluded=1)")
     s.add_argument("--frame", default="", help="design: the scope's frame id")
     s.add_argument("--branch", default="", help="scan, design: the work branch")
     s.add_argument("--root", default="",
