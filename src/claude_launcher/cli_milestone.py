@@ -401,6 +401,11 @@ def _cmd_gds6(args) -> int:
     over HTTP, with the epic's planner block as the connection."""
     from . import milestone_gds6, permissions
     from .cli_spec import _actor
+    if args.op == "pred-override":
+        return _cmd_pred_override(args)
+    if getattr(args, "sub", ""):
+        print(f"error: {args.op} takes no {args.sub!r}", file=sys.stderr)
+        return milestone_gds6.EXIT["usage"]
     if args.op == "export":
         # Before any request leaves: gds6 records the export, so an agent is
         # refused here by the permissions table (milestone.export, default deny).
@@ -422,6 +427,90 @@ def _cmd_gds6(args) -> int:
             "drop_unincluded": args.drop_unincluded}
     return milestone_gds6.run(args.op, planner, opts, print,
                               lambda line: print(line, file=sys.stderr))
+
+
+#: Exit codes of ``gds6 pred-override`` (claunch-smu29). 4 is a predecessor
+#: cycle gds6 refused; the other codes match the unlock verb's.
+PRED_EXIT = {"ok": 0, "refused": 1, "unreachable": 2, "cycle": 4, "usage": 64}
+
+
+def _cmd_pred_override(args) -> int:
+    """Flip or remove a frame's predecessor on gds6, or revert such a write
+    (claunch-smu29). A write is a dry run unless ``--apply`` is given. Exit 0
+    done, 1 refused, 2 unreachable, 4 gds6 refused a predecessor cycle
+    (``cycle_path`` is printed), 64 usage."""
+    from . import milestone_gds6, milestone_unlock as mu, planner_scheduler as ps
+    from .planner_http import Refused, Unreachable
+
+    def fail(result: str, msg: str, **extra) -> int:
+        if args.json:
+            print(json.dumps({"ok": False, "result": result, "error": msg, **extra},
+                             ensure_ascii=False, indent=2))
+        print(f"{result}: {msg}", file=sys.stderr)
+        return PRED_EXIT[result]
+
+    if not args.reason.strip():
+        return fail("usage", "pred-override: --reason is required")
+    try:
+        board = _board(args)
+        planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
+        conn = milestone_gds6.connection(planner)
+    except (milestone.MilestoneError, milestone_gds6.Usage) as exc:
+        return fail("usage", str(exc))
+    caller = ps.caller_name()
+    try:
+        if args.sub == "revert":
+            if not args.action:
+                return fail("usage", "pred-override revert: --action <id> is required")
+            if args.apply or args.mode or args.pred or args.frame:
+                return fail("usage", "pred-override revert takes only --action and --reason")
+            out = ps.revert(conn, args.action, caller=caller, reason=args.reason,
+                            request_id=args.request_id)
+            _emit(args, {"ok": True, "result": "reverted", **out},
+                  f"reverted {args.action}")
+            return PRED_EXIT["ok"]
+        if not args.frame or not args.pred or not args.mode:
+            return fail("usage", "pred-override: --frame, --pred and --mode are required")
+        frame = _scope_frame(board, args.spec, args.frame, mu)
+        pred = _scope_frame(board, args.spec, args.pred, mu)
+        dry = not args.apply
+        out = ps.pred_override(conn, frame, pred, args.mode, caller=caller,
+                               reason=args.reason, request_id=args.request_id, dry_run=dry)
+    except Refused as exc:
+        if ps.code_of(exc) == "cycle":
+            body = exc.body if isinstance(exc.body, dict) else {}
+            path = body.get("cycle_path") or []
+            return fail("cycle", f"gds6 refused a predecessor cycle: "
+                        f"{' -> '.join(str(p) for p in path) or '(no cycle_path)'}",
+                        cycle_path=path, body=exc.body)
+        code_ = ps.code_of(exc)
+        return fail("refused", f"{exc}" + (f" [{code_}]" if code_ else ""),
+                    code=code_, body=exc.body)
+    except Unreachable as exc:
+        return fail("unreachable", str(exc) or "no answer")
+    except ValueError as exc:
+        return fail("usage", str(exc))
+    except milestone.MilestoneError as exc:
+        return fail("refused", str(exc))
+    head =("dry run (nothing written)" if dry
+            else f"{args.mode} written {out.get('action_id') or ''}".rstrip())
+    lines = [f"{head}: {args.mode} {args.pred} on {args.frame} "
+             f"(request_id {out.get('request_id')})",
+             f"before: {json.dumps(out.get('before'), ensure_ascii=False)}",
+             f"after: {json.dumps(out.get('after'), ensure_ascii=False)}"]
+    if out.get("cycles"):
+        lines.append(f"cycles: {json.dumps(out['cycles'], ensure_ascii=False)}")
+    _emit(args, {"ok": True, "result": "dry_run" if dry else "written", **out}, "\n".join(lines))
+    return PRED_EXIT["ok"]
+
+
+def _scope_frame(board, spec: str, scope: str, mu) -> str:
+    """The frame id of a scope id, or ``scope`` itself when it names no scope
+    (a frame id given directly; gds6 answers 404 when it is unknown)."""
+    try:
+        return mu.target(board, spec, scope)["frame"] or scope
+    except milestone.MilestoneError:
+        return scope
 
 
 def _cmd_unlock(args) -> int:
@@ -977,7 +1066,9 @@ def register(sub) -> None:
     s = verb("gds6", _cmd_gds6,
              "the scope workflow's planner calls over HTTP (planner contract v2): "
              "scan, design, wait, status, packet, retry, export (the milestone's spec yaml; "
-             "gds6 reopens ended scopes of the milestone and records the export); "
+             "gds6 reopens ended scopes of the milestone and records the export), "
+             "pred-override (flip or remove a frame's predecessor: a dry run unless --apply; "
+             "revert --action <id> undoes one; exit 4 gds6 refused a predecessor cycle); "
              "exit 0 ok, 1 refused, 2 unreachable, "
              "3 decision wait, 4 outside the milestone, 5 wait timed out, 6 open old run, "
              "7 retry needed (design, status, or wait: the run's last turn failed; the first line "
@@ -985,7 +1076,22 @@ def register(sub) -> None:
              "8 export refused with 409 (gds6's error is printed), "
              "9 export refused by the permissions table (an agent; no request is sent), "
              "64 usage. Nothing here answers a decision")
-    s.add_argument("op", choices=("scan", "design", "wait", "status", "packet", "retry", "export"))
+    s.add_argument("op", choices=("scan", "design", "wait", "status", "packet", "retry", "export",
+                                  "pred-override"))
+    s.add_argument("sub", nargs="?", default="", choices=("revert",),
+                   help="pred-override: revert (undo a recorded flip or remove by --action)")
+    s.add_argument("--pred", default="",
+                   help="pred-override: the predecessor scope (or frame id)")
+    s.add_argument("--mode", default="", choices=("flip", "remove"),
+                   help="pred-override: flip the order with --pred, or remove --pred")
+    s.add_argument("--action", default="",
+                   help="pred-override revert: the action id to undo")
+    s.add_argument("--reason", default="",
+                   help="pred-override: why (1..500 characters, required)")
+    s.add_argument("--request-id", default="",
+                   help="pred-override: an idempotence key; the same id answers the first call")
+    s.add_argument("--apply", action="store_true",
+                   help="pred-override: write (the default is a dry run that writes nothing)")
     s.add_argument("--milestone", default="",
                    help="export: the milestone id (default: the epic's planner milestone)")
     s.add_argument("--out", default="",
