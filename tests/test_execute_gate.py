@@ -540,12 +540,6 @@ def test_milestone_export_argv_parses_with_the_real_cli(home, tmp_path):
     argv = act.command(args, str(tmp_path), tmp_path / "x1")
     assert argv[1:3] == ["-m", "claude_launcher.cli"]
     parser = cli.build_parser(argv[3:])
-    # TODO(claunch-8p9oy): drop once this branch is rebased on claunch-y1m97,
-    # which adds `milestone gds6 export`; this branch lands after it.
-    try:
-        parser.parse_args(["milestone", "gds6", "export", "--spec=m1"])
-    except SystemExit:
-        pytest.skip("this base has no `milestone gds6 export` yet (claunch-y1m97)")
     try:
         ns = parser.parse_args(argv[3:])
     except SystemExit:
