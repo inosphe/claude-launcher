@@ -4180,6 +4180,11 @@ class SessionManager:
         relaunched.resumed_by_human = True
         relaunched.resumed_at = time.time()
         action = "resume" if session.paused_at else "respawn"
+        # What kind of comeback this is, for the hooks below: a held wake
+        # is the same work continuing, not a restart (child_restart).
+        relaunched.relaunch_kind = ("delayed" if getattr(session, "delayed_at", None)
+                                    else "held" if getattr(session, "held_at", None)
+                                    else action)
         if getattr(session, "delayed_at", None):
             self.events.record(relaunched, "resume", "대기 중이던 세션 복원")
         elif getattr(session, "held_at", None):

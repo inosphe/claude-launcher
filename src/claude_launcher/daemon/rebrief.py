@@ -363,6 +363,7 @@ def compose(name: str, *, manager, mesh_mgr) -> str:
                 _parent_section(sdef, manager, mesh_mgr),
                 *_mesh_sections(name, mesh_mgr, inline_stance=inline_stance),
                 _cflow_section(sdef),
+                _milestone_section(sdef),
                 _asks_section(name),
                 _children_section(name, manager),
                 _loops_section(name, mesh_mgr),
@@ -552,6 +553,82 @@ def _cflow_section(sdef) -> str:
             "---",
         ]
     )
+    return "\n".join(lines)
+
+
+#: The longest part of the current task's prompt :func:`_milestone_section`
+#: quotes: its first paragraph, cut here.
+MILESTONE_PROMPT_LIMIT = 400
+
+
+def _milestone_section(sdef) -> str:
+    """The milestone v2 run this session drives, for picking it up after a
+    restart or a compaction (claunch-tb1ux).
+
+    A milestone worker that lost its context had only the generic resume
+    nudge; which scope it held, on what base, and which task of the scope
+    run stood open were in the run, two ``flow_status`` calls away (the
+    worker's run waits in the scope run it called). This section reads both,
+    follows the open call, and names: the run and its inputs, the scope the
+    worker holds (``data.scope``: issue, branch, head), the called scope
+    run's params and base (the ``rebase`` result's ``base_sha`` once it has
+    one), and the open task -- id, title and its prompt's first paragraph.
+    Read-only (``tick=False``); a session with no live ``milestone-*`` v2 run
+    gets nothing."""
+    if not sdef.cwd:
+        return ""
+    from ..cflow2 import store as cstore
+    from . import child_restart
+
+    try:
+        runs = child_restart.live_runs(str(sdef.cwd), sdef.name)
+    except Exception as exc:  # noqa: BLE001 — a broken slot must not sink the rest
+        log.warning("rebrief: milestone run read failed for %r: %s", sdef.name, exc)
+        return ""
+    if not runs or not str(runs[0][1].get("workflow") or "").startswith("milestone-"):
+        return ""
+    main_scope, main = runs[0]
+    inner_scope, inner = runs[-1]
+    lines = [
+        "---",
+        "# claunch cflow2: your milestone run -- machine-generated",
+        f"run: {main_scope} ({main.get('workflow')}, {main.get('run')})",
+    ]
+    inputs = {k: v for k, v in (main.get("inputs") or {}).items() if v not in (None, "", [])}
+    if inputs:
+        lines.append("inputs: " + ", ".join(f"{k}={v}" for k, v in sorted(inputs.items())))
+    held = (main.get("data") or {}).get("scope") or {}
+    if isinstance(held, dict) and held.get("issue"):
+        lines.append("scope: " + ", ".join(
+            f"{k}={held[k]}" for k in ("issue", "spec", "branch", "head", "repo")
+            if held.get(k)))
+    if inner_scope != main_scope:
+        params = {}
+        try:
+            params = cstore.RunStore(str(sdef.cwd), inner_scope).load_state().get("params") or {}
+        except Exception:  # noqa: BLE001
+            params = {}
+        lines.append(f"called: {inner_scope} ({inner.get('workflow')})"
+                     + ("; params: " + ", ".join(f"{k}={v}" for k, v in sorted(params.items())
+                                                 if v not in (None, ""))
+                        if params else ""))
+        rebase = ((inner.get("result") or {}).get("rebase") or {}).get("value") or {}
+        if isinstance(rebase, dict) and rebase.get("base_sha"):
+            lines.append(f"base: {rebase['base_sha']}")
+    for task in [t for t in inner.get("tasks") or [] if not t.get("standby")][:2]:
+        lines.append(f"task: {task.get('instance') or task.get('label')}"
+                     f" -- {task.get('title') or task.get('label') or ''}")
+        first = str(task.get("prompt") or "").strip().split("\n\n", 1)[0].strip()
+        if len(first) > MILESTONE_PROMPT_LIMIT:
+            first = first[:MILESTONE_PROMPT_LIMIT] + " [... flow_status has it whole]"
+        if first:
+            lines.append("  " + first.replace("\n", "\n  "))
+    lines.extend([
+        f"protocol: read the open task with flow_status (scope {inner_scope}) "
+        "and carry on from it -- do not start the scope over. The run is the "
+        "truth where it disagrees with what you remember.",
+        "---",
+    ])
     return "\n".join(lines)
 
 

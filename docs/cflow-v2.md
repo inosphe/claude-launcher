@@ -1349,6 +1349,18 @@ choose에는 이 키가 없다: 드라이버에게 아무것도 치지 않는 ch
 알림(tick, 위임 종료)과 재기동 직전 바쁘던 세션의 resume은 그대로 간다. 값은 true/false
 이고 그 밖은 컴파일 오류다. `flow_status`의 작업 행에 `standby: true`가 실린다.
 
+재 nudge가 드라이버에게 보내는 알림이라면, 드라이버의 **부모 세션**에게는 두 알림이
+간다(claunch-tb1ux). `child-stalled`: 데몬 clock이 드라이버가 같은 대기에서 idle로
+`cflow2_child_stall_after`(기본 1200초, `cflow2_child_stall: false`로 끔)를 넘긴 것을
+보면 대기 하나당 한 번 보낸다(`cflow2_clock._child_stall`). 시간은 그 대기에서 idle이
+시작된 때부터 재고 busy 한 번이면 다시 잰다. 시작 시각은 재 nudge 기록과 같은 파일에
+남아 재기동 뒤에도 이어 잰다. 열린 call을 기다리는 작업은 대기에서 빠지므로 판정은
+callee 슬롯(`<scope>~c<n>`)에서 하고, standby 작업, 부모 없는 드라이버, 런의 이슈(호출
+params 또는 시작 입력 `issue`)에 `decision-wait`·`hold` 라벨이 있는 경우는 보내지
+않는다. `child-restarted`: 런을 가진 세션이 데몬 재기동·지연 복원·host relaunch로
+돌아오면 `why: daemon_restart`, 사람의 respawn·resume이면 `why: respawn`으로 부모에게
+보낸다(`daemon/child_restart.py`). hold에서 깨어난 세션은 재시작이 아니므로 보내지 않는다.
+
 #### choose interval
 
 옵션의 `interval: SECONDS`는 에이전트가 그 옵션을 고를 수 있는 간격이다(v1
