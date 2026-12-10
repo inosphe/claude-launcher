@@ -8390,27 +8390,38 @@ body.embed #main { width: 100%; }
   #mobile-top .link-chip.reconnecting { background: #4d3800; color: #d29922; }
   #mobile-top .link-chip.lost { background: #442022; color: #ff7b72; }
   /* Below 360px the title lost the space it is for (claunch-flugu): fixed
-     items and gaps left it 0 at 272px. Two minimums keep it alive, each one
-     yielding before the bar overflows:
-       - the title keeps at least three characters (`5ch` -- a session
-         name's `s101` worth). It is the one field that still says WHICH
-         session or page this is, so it is defended first;
-       - the link chip (up on every page, `hidden` only while the socket is
-         well) yields next, to `1ch`.
-     The size knob goes before either: a terminal keeps Ctrl +/- and the
-     rail keeps the setting. 390px measured: menu 44 + dot 9 + bell 44 +
+     items and gaps left it 0 at 272px. The bar keeps room for the title by
+     yielding in a fixed order:
+       1. the title keeps at least three characters (`5ch` -- a session
+          name's `s101` worth). It is the one field that still says WHICH
+          session or page this is, so it is defended first;
+       2. the link chip (up on every page, `hidden` only while the socket is
+          well) yields next, to `1ch`;
+       3. the size knob (up on the terminal page) yields last and goes away
+          when what is left is too narrow to draw it. A terminal keeps Ctrl
+          +/- and the rail keeps the setting, so nothing is lost that only
+          it could do.
+     The knob's step is a CONTAINER query, not a viewport one: the width
+     that matters is this bar's own (a split screen narrows the page
+     without changing the viewport), and tools/check_breakpoints.py holds
+     the shell to its three viewport steps. `container-type` on a flex row
+     measures its content box; measured, the bar is 272px of viewport wide
+     with a 252px content box. 390px measured: menu 44 + dot 9 + bell 44 +
      link 64 + zoom 74 + more 44 + 5 gaps of 6 + 20 padding = 329, leaving
-     the title 61. */
+     the title 61. At 272px the knob's 74 goes and the title keeps 45. */
+  #mobile-top {
+    container-type: inline-size; container-name: phonebar;
+  }
   #m-title { min-width: 5ch; }
   #mobile-top #m-link { flex-shrink: 1; min-width: 1ch; }
-  @media (max-width: 359px) {
+  @container phonebar (max-width: 330px) {
     #mobile-top #m-zoom { display: none; }
   }
-  /* The floor for the above: 240px is already the narrowest split-screen
-     viewport in use, and with the title's 5ch kept the bar still runs 8px
-     over. The state dot goes next (9px + its gap) — the title beside it
-     still names the session, and `⋯` must stay on screen. */
-  @media (max-width: 259px) {
+  /* The floor: 240px is the narrowest split-screen viewport seen in use, and
+     with the title's 5ch and the link chip's 1ch kept the bar still runs 8px
+     over there. The state dot goes last -- the title beside it still names
+     the session, and `⋯` must stay on screen. */
+  @container phonebar (max-width: 225px) {
     #mobile-top #m-dot { display: none; }
   }
   #mobile-top #m-resume { background: #1f6feb; }

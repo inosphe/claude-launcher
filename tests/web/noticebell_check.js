@@ -64,6 +64,25 @@ const reconnectingAt = css.indexOf('#mobile-top .link-chip.reconnecting {');
 assert.ok(mActAt >= 0 && reconnectingAt > mActAt,
   'the link chip states must follow the .m-act rule: equal specificity, later wins');
 
+/* The bar's narrow-width steps are CONTAINER queries, never viewport ones.
+   tools/check_breakpoints.py holds the shell to three viewport steps and
+   refuses any other `max-width` in a `@media`; the phone bar's own width is
+   the quantity that matters (a split screen narrows it without changing the
+   viewport), so its steps live in a named container. The breakpoint gate
+   would refuse a `@media` step, but only after landing; this is the same
+   fact checked where the bar is written. */
+const barStart = css.indexOf('#mobile-top {');
+const barEnd = css.indexOf('#mobile-top #m-resume');
+const barRules = css.slice(barStart, barEnd > barStart ? barEnd : undefined);
+assert.match(barRules, /@container phonebar \(max-width: \d+px\)/,
+  "the bar narrows by a container query on its own box (container-name: phonebar)");
+assert.match(barRules, /#mobile-top \{[^}]*container-name:\s*phonebar/,
+  '#mobile-top must declare itself the phonebar container');
+for (const m of barRules.matchAll(/@media[^{]*\((?:max|min)-width: (\d+)px\)/g)) {
+  assert.ok(['600', '601', '820', '821', '1100', '1101'].includes(m[1]),
+    `the phone bar's own rule may only use the shell's viewport steps, not ${m[1]}px`);
+}
+
 /* The count's two palettes live in a sheet theme.js does not invert. */
 function themeOwnSheets(src) {
   const out = [];
