@@ -23,6 +23,9 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "play_check"
 RUN1 = json.loads((FIXTURES / "run1_no_tests.json").read_text(encoding="utf-8"))
 RUN2 = json.loads((FIXTURES / "run2_passed.json").read_text(encoding="utf-8"))
 HEAD = RUN2["head"]
+#: A real milestone HEAD (shelter-zero-2 milestone/sz-m1 @ c8427c9, unreal-setup-dtk
+#: comment of s1061-c, th-636741 m-7684f68a): build included, 206.5 s.
+RUN3 = json.loads((FIXTURES / "run3_sz_m1_passed.json").read_text(encoding="utf-8"))
 M1 = "a" * 40
 PASSING = "System.Core.Math.Evaluate.Valid Expressions With Whitespaces"
 
@@ -63,6 +66,19 @@ def test_the_measured_pass_matches_by_exact_name_only():
     assert judged["items"][2]["output"].endswith("dump-1.txt")
     assert judged["counts"] == {"passed": 1, "failed": 0, "missing": 2, "judge": 1,
                                 "visual": 1}
+
+
+def test_the_measured_milestone_head_passes_its_play_tests_by_exact_name():
+    b = board_with("배회가 집 근처에 머문다 :: automation:EcsSample.Play.Exploration.WanderStaysNearHome",
+                   "데디케이티드 PIE 시작 :: automation:EcsSample.Play.Smoke.DedicatedPieStarts",
+                   "필터 접두만 :: automation:EcsSample.Play.")
+    judged = milestone.judge_play_check(milestone.verify_items(b, NAME), RUN3,
+                                        head=RUN3["head"])
+    assert judged["unconfirmed"] == "" and judged["build_mismatch"] is False
+    assert [v for _, v in verdicts(judged)] == ["passed", "passed", "missing"]
+    # The same result read against run2's HEAD confirms nothing.
+    other = milestone.judge_play_check(milestone.verify_items(b, NAME), RUN3, head=HEAD)
+    assert other["counts"]["passed"] == 0 and other["unconfirmed"]
 
 
 def test_the_measured_no_tests_confirms_nothing():
@@ -165,17 +181,52 @@ def test_record_writes_passed_and_failed_and_the_scheduler_goes_back_to_dispatch
     assert milestone.verify_next(b, NAME, fail_limit=3)["next"] == "confirm"
 
 
-def test_the_same_item_failing_up_to_the_limit_goes_to_a_person():
+def _fail_at(b, head):
+    return milestone.judge_and_record(b, NAME, {**failing("Proj.Fails"), "head": head},
+                                      head=head, record=True)
+
+
+def test_three_fix_attempts_go_to_a_person():
+    """failures counts fix attempts: each failure here comes after the last
+    follow-up closed, so each one made a scope of its own."""
     b = board_with("실패 :: automation:Proj.Fails")
     for i in range(3):
-        head = f"{i + 1}" * 40
-        milestone.judge_and_record(b, NAME, {**failing("Proj.Fails"), "head": head},
-                                   head=head, record=True)
+        got = _fail_at(b, f"{i + 1}" * 40)
+        b.rows[got["recorded"][0]["followup"]]["status"] = "closed"
     [item] = milestone.verify_items(b, NAME)
-    assert item["failures"] == 3
-    assert milestone.verify_next(b, NAME, fail_limit=4)["next"] == "dispatch"
+    assert item["failures"] == 3 and len(set(item["followups"])) == 3
+    assert milestone.verify_next(b, NAME, fail_limit=4)["next"] == "confirm"
     nxt = milestone.verify_next(b, NAME, fail_limit=3)
     assert nxt["next"] == "ask" and nxt["over_limit"] == [item["id"]]
+
+
+def test_failing_again_while_the_follow_up_is_open_is_one_attempt():
+    """Review of hj97k.3 (th-109757): the HEAD moved three times under one open
+    follow-up -- the same fix is pending, so the limit is not reached."""
+    b = board_with("실패 :: automation:Proj.Fails")
+    made = {_fail_at(b, f"{i + 1}" * 40)["recorded"][0]["followup"] for i in range(3)}
+    assert len(made) == 1
+    [item] = milestone.verify_items(b, NAME)
+    assert item["failures"] == 1
+    assert milestone.verify_next(b, NAME, fail_limit=1)["next"] == "ask"
+    assert milestone.verify_next(b, NAME, fail_limit=2)["next"] == "dispatch"
+    # The follow-up landed and the item failed again: a second attempt.
+    b.rows[made.pop()]["status"] = "closed"
+    _fail_at(b, "4" * 40)
+    [item] = milestone.verify_items(b, NAME)
+    assert item["failures"] == 2 and len(set(item["followups"])) == 2
+
+
+def test_a_failure_with_no_follow_up_counts_once_per_head():
+    """A PLAY FAILED record that names no follow-up (written by hand or by an
+    older call) is one attempt per HEAD."""
+    b = board_with("실패 :: automation:Proj.Fails")
+    [item] = milestone.verify_items(b, NAME)
+    for head in ("1" * 40, "1" * 12, "2" * 40):
+        b.comment("s1", f"PLAY FAILED: @ {head} {item['id']}\n- evidence: x")
+    [item] = milestone.verify_items(b, NAME)
+    assert item["state"] == "failed" and item["followups"] == []
+    assert item["failures"] == 2
 
 
 def test_nothing_open_goes_to_confirm():
@@ -183,6 +234,46 @@ def test_nothing_open_goes_to_confirm():
     milestone.judge_and_record(b, NAME, RUN2, head=HEAD, record=True)
     nxt = milestone.verify_next(b, NAME, fail_limit=3)
     assert nxt == {**nxt, "next": "confirm", "open": 0}
+
+
+def test_judge_records_no_dump_item():
+    """dump output carries no runtime state of the test (NOTE m-83acd1d7):
+    judge leaves a dump item to the verifier's reading of static values and
+    records only automation verdicts."""
+    b = board_with(*ITEMS)
+    judged = milestone.judge_and_record(b, NAME, RUN2, head=HEAD, record=True)
+    dump_ids = {r["id"] for r in judged["items"] if r["kind"] == "dump"}
+    assert dump_ids and not dump_ids & {r["item"] for r in judged["recorded"]}
+    assert [r["kind"] for r in judged["items"] if r["id"] in
+            {x["item"] for x in judged["recorded"]}] == ["automation"]
+    still = {i["id"] for i in milestone.verify_items(b, NAME)}
+    assert dump_ids <= still
+
+
+def test_the_verifier_marks_a_head_started_once_and_reuses_its_run():
+    """Review of hj97k.3: the mid-dispatch check sends no second request for a
+    HEAD the verifier took (STARTED) or checked (RUN)."""
+    b = board_with(*ITEMS)
+    got = milestone.verify_start(b, NAME, head=HEAD)
+    assert got["started"] and got["checked"] == ""
+    assert b.rows["E"]["comments"][-1] == f"PLAY CHECK STARTED @ {HEAD}"
+    again = milestone.verify_start(b, NAME, head=HEAD)
+    assert not again["started"] and again["checked"] == "started"
+    assert sum(t.startswith("PLAY CHECK STARTED") for t in b.rows["E"]["comments"]) == 1
+    milestone.judge_and_record(b, NAME, RUN2, head=HEAD, record=True)
+    st = milestone.verify_start(b, NAME, head=HEAD)
+    assert not st["started"] and st["checked"] == "run"
+    assert st["counts"] == {"passed": 1, "failed": 0, "missing": 2, "judge": 1, "visual": 1}
+    # Another HEAD is not checked yet.
+    assert milestone.play_check_state(b, "E", "f" * 40)["checked"] == ""
+
+
+def test_a_verified_line_of_another_head_is_stale():
+    b = board_with(*ITEMS)
+    nxt = milestone.verify_next(b, NAME, fail_limit=3, head="1" * 40, sent="2" * 40)
+    assert nxt["next"] == "wait" and nxt["stale"] is True
+    same = milestone.verify_next(b, NAME, fail_limit=3, head="2" * 12, sent="2" * 40)
+    assert same["stale"] is False and same["next"] == "confirm"
 
 
 def _cli(argv, monkeypatch, board):
@@ -206,6 +297,12 @@ def test_judge_and_next_from_the_cli(monkeypatch, capsys, tmp_path):
     assert "(by s1433-ae-v)" in b.rows["s1"]["comments"][-1].splitlines()[0]
     assert _cli(["verify", "next", "--spec", NAME, "--json"], monkeypatch, b) == 0
     assert json.loads(capsys.readouterr().out)["next"] == "confirm"
+    assert _cli(["verify", "next", "--spec", NAME, "--head", "1" * 40, "--sent", HEAD,
+                 "--json"], monkeypatch, b) == 0
+    assert json.loads(capsys.readouterr().out)["next"] == "wait"
+    assert _cli(["verify", "start", "--spec", NAME, "--head", HEAD, "--json"],
+                monkeypatch, b) == 0
+    assert json.loads(capsys.readouterr().out)["checked"] == "run"
 
 
 # --------------------------------------------------------------------------- #
@@ -237,6 +334,9 @@ def test_the_target_needs_a_passed_build_at_the_integration_head(code):
     got = milestone.play_check_target(b, NAME)
     assert got["ready"] and got["command"] == "ue-setup play-check {exec}" and got["open"] == 1
     assert got["verify_branch"] == "milestone/shelter-M1-verify"
+    assert got["checked"] == ""
+    milestone.verify_start(b, NAME, head=code["second"])
+    assert milestone.play_check_target(b, NAME)["checked"] == "started"
 
 
 def test_no_play_check_command_is_not_run(code):

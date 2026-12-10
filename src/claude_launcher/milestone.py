@@ -3552,9 +3552,14 @@ def _item_state(item: dict, texts: List[str]) -> dict:
     once a ``PLAY WAIVED`` names it; else the last of its ``PLAY VERIFIED``
     / ``PLAY FAILED`` records decides ``verified`` or ``failed``; else
     ``open``. ``followups`` are the scopes its failures made; ``failures``
-    counts its ``PLAY FAILED`` records (the scheduler's play-fail limit,
-    claunch-hj97k.3)."""
-    state, head, followups, waived, nfailed = "open", "", [], None, 0
+    counts the fix attempts its ``PLAY FAILED`` records stand for (the
+    scheduler's play-fail limit, claunch-hj97k.3): one per distinct follow-up
+    scope they name -- a failure at a new HEAD while the same follow-up is
+    still open is the same attempt, not another -- and one per HEAD for a
+    record that names no follow-up."""
+    state, head, followups, waived = "open", "", [], None
+    attempts: List[str] = []
+    bare: List[str] = []   # HEADs of the records that name no follow-up
     for t in texts:
         m = _WAIVED_LINE.match(t)
         if m and m.group(1) == item["id"]:
@@ -3567,12 +3572,16 @@ def _item_state(item: dict, texts: List[str]) -> dict:
         m = _PLAY_FAILED_LINE.match(t)
         if m and m.group(2) == item["id"]:
             state, head = "failed", m.group(1)
-            nfailed += 1
-            followups += _FOLLOWUP_LINE.findall(t)
+            made = _FOLLOWUP_LINE.findall(t)
+            followups += made
+            if made:
+                attempts.append(made[0])
+            elif not any(_same_commit(h, m.group(1)) for h in bare):
+                bare.append(m.group(1))
     if waived is not None:
         state = "waived"
     return {**item, "state": state, "head": head, "followups": followups,
-            "failures": nfailed, "open": state in ("open", "failed")}
+            "failures": len(set(attempts)) + len(bare), "open": state in ("open", "failed")}
 
 
 def verify_items(board, name: str, *, everything: bool = False) -> List[dict]:
@@ -3766,6 +3775,14 @@ def waive_verify(board, name: str, item_id: str, *, why: str, by: str) -> dict:
 #: ``PLAY CHECK RUN @ <head>: <status> ...`` with the counts and, when the
 #: result confirmed nothing, why.
 PLAY_CHECK_RUN = "PLAY CHECK RUN"
+#: Epic comment the verifier leaves when it takes a request, before the
+#: play-check runs: ``PLAY CHECK STARTED @ <head>``. The scheduler's
+#: mid-dispatch check sends no second request for a HEAD that has one of
+#: these or a ``PLAY CHECK RUN`` (:func:`play_check_state`).
+PLAY_CHECK_STARTED = "PLAY CHECK STARTED"
+_CHECK_LINE = re.compile(rf"^({PLAY_CHECK_RUN}|{PLAY_CHECK_STARTED}) @ ([0-9a-f]{{7,40}})")
+_COUNT = re.compile(r"\b(" + "|".join(("passed", "failed", "missing", "judge", "visual"))
+                    + r") (\d+)\b")
 #: The branch of the verifier's own checkout of the integration HEAD.
 VERIFY_BRANCH = "milestone/{name}-verify"
 #: Play-check statuses whose tests[] decide nothing: the run did not finish
@@ -3788,6 +3805,42 @@ def verify_branch(name: str) -> str:
     return VERIFY_BRANCH.format(name=name)
 
 
+def play_check_state(board, epic: str, head: str) -> dict:
+    """What the epic records of the play check at ``head``: ``checked`` is
+    ``run`` (a ``PLAY CHECK RUN`` line -- its first line and counts come
+    along), ``started`` (only a ``PLAY CHECK STARTED`` line: a verifier took
+    the request and has not reported, or ended before it did) or ``""``."""
+    run, started = "", False
+    for t in _comments(board, epic):
+        m = _CHECK_LINE.match(t)
+        if not (m and _same_commit(m.group(2), head)):
+            continue
+        if m.group(1) == PLAY_CHECK_RUN:
+            run = t.splitlines()[0]
+        else:
+            started = True
+    counts = {k: int(v) for k, v in _COUNT.findall(run.split(":", 1)[-1])} if run else {}
+    return {"checked": "run" if run else "started" if started else "",
+            "run": run, "counts": counts}
+
+
+def verify_start(board, name: str, *, head: str) -> dict:
+    """The verifier takes a request for ``head``: ``PLAY CHECK STARTED @
+    <head>`` on the epic, unless the epic already has a STARTED or a
+    ``PLAY CHECK RUN`` line for it (then nothing is written). ``checked``
+    is what was there before (:func:`play_check_state`): ``run`` means the
+    check of that HEAD is on the board already and is not run again."""
+    head = str(head or "").strip().lower()
+    if not _HEAD.match(head):
+        raise MilestoneError(f"--head {head!r}: the integration HEAD (7-40 hex)")
+    epic = find_epic(board, name)["id"]
+    st = play_check_state(board, epic, head)
+    wrote = not st["checked"]
+    if wrote:
+        board.comment(epic, f"{PLAY_CHECK_STARTED} @ {head}")
+    return {"head": head, "started": wrote, **st}
+
+
 def play_check_target(board, name: str) -> dict:
     """What the verifier checks: the integration branch's HEAD in the
     planner's repository, the epic's ``play_check_command`` and the open
@@ -3804,7 +3857,8 @@ def play_check_target(board, name: str) -> dict:
     out = {"epic": epic, "branch": branch, "verify_branch": verify_branch(name),
            "command": command, "open": len(items),
            "kinds": {k: sum(1 for i in items if i["kind"] == k) for k in VERIFY_KINDS},
-           "head": "", "build": "", "ready": False, "why": ""}
+           "head": "", "build": "", "ready": False, "why": "",
+           "checked": "", "run": "", "counts": {}}
     if not (repo and branch):
         return {**out, "why": "planner: repo and integration_branch are required"}
     head = _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}",
@@ -3812,6 +3866,7 @@ def play_check_target(board, name: str) -> dict:
     if not head:
         return {**out, "why": f"{repo}: no branch {branch} (nothing integrated yet)"}
     out["head"] = head
+    out.update(play_check_state(board, epic, head))
     if not str(planner.get("build_command") or "").strip():
         out["build"] = "not-run"
     else:
@@ -4088,7 +4143,8 @@ def judge_and_record(board, name: str, result: dict, *, head: str, post: bool = 
     return {**judged, "recorded": recorded, "errors": errors, "posted": bool(record or post)}
 
 
-def verify_next(board, name: str, *, fail_limit: int) -> dict:
+def verify_next(board, name: str, *, fail_limit: int, head: str = "",
+                sent: str = "") -> dict:
     """Where the scheduler goes after the verifier's report (claunch-hj97k.3),
     read from the board: ``ask`` when an open item has failed ``fail_limit``
     times or more (a PLAY FAILED never counts toward the defer limit, so the
@@ -4096,16 +4152,24 @@ def verify_next(board, name: str, *, fail_limit: int) -> dict:
     open item has a follow-up scope still open (its ``play-of`` scope is work
     to dispatch, and the check runs again after it lands); else ``confirm``
     (what is left -- missing, dump, visual, a failure whose follow-up is
-    closed -- goes on the confirm request). Reads only."""
+    closed -- goes on the confirm request). Given both ``head`` (the HEAD of
+    the VERIFIED line that came back) and ``sent`` (the HEAD the scheduler
+    asked for), a reply about another HEAD is ``stale``: next is ``wait``
+    and nothing else is read -- that line goes in the summary and the
+    scheduler keeps waiting for its own. Reads only."""
     if int(fail_limit) < 1:
         raise MilestoneError(f"--fail-limit {fail_limit}: 1 or more")
+    if str(head or "").strip() and str(sent or "").strip() \
+            and not _same_commit(head, sent):
+        return {"next": "wait", "stale": True, "head": head.strip(), "sent": sent.strip()}
     items = verify_items(board, name)
     failed = [i for i in items if i["state"] == "failed"]
     over = [i["id"] for i in failed if int(i.get("failures") or 0) >= int(fail_limit)]
     pending = [i["id"] for i in failed
                if any(_still_open(board, f) for f in _followups_of(board, name, i))]
     nxt = "ask" if over else "dispatch" if pending else "confirm"
-    return {"next": nxt, "open": len(items), "failed": [i["id"] for i in failed],
+    return {"next": nxt, "stale": False, "open": len(items),
+            "failed": [i["id"] for i in failed],
             "over_limit": over, "followup_open": pending,
             "kinds": {k: sum(1 for i in items if i["kind"] == k) for k in VERIFY_KINDS}}
 

@@ -625,6 +625,12 @@ def _cmd_verify(args) -> int:
               f"open {out['open']} command {out['command'] or '(none: not-run)'}"
               + ("" if out["ready"] and not out["why"] else f" -- {out['why']}"))
         return 0
+    if args.verify_cmd == "start":
+        out = milestone.verify_start(board, args.spec, head=args.head)
+        _emit(args, {"ok": True, **out},
+              f"{out['head'][:12]}: " + ("started" if out["started"]
+                                         else f"{out['checked']} already ({out['run'] or 'no run line'})"))
+        return 0
     if args.verify_cmd == "checkout":
         out = milestone.verify_checkout(board, args.spec, head=args.head, path=args.path)
         _emit(args, {"ok": True, **out},
@@ -649,7 +655,12 @@ def _cmd_verify(args) -> int:
               + "".join(f"\nerror: {e['item']}: {e['error']}" for e in out["errors"]))
         return 1 if out["errors"] else 0
     if args.verify_cmd == "next":
-        out = milestone.verify_next(board, args.spec, fail_limit=args.fail_limit)
+        out = milestone.verify_next(board, args.spec, fail_limit=args.fail_limit,
+                                    head=args.head, sent=args.sent)
+        if out["stale"]:
+            _emit(args, {"ok": True, **out},
+                  f"wait: stale reply @ {out['head']} (sent @ {out['sent']})")
+            return 0
         _emit(args, {"ok": True, **out},
               f"{out['next']}: open {out['open']}, failed {len(out['failed'])}, "
               f"over limit {len(out['over_limit'])}, follow-up open "
@@ -730,6 +741,10 @@ def register(sub) -> None:
     vverb("target", "the verifier's target: the integration HEAD (ready only with "
                     "ENGINE BUILD passed there when the epic has a build_command), the "
                     "epic's play_check_command (none: not-run) and the open items")
+    s = vverb("start", "the verifier takes a request: PLAY CHECK STARTED @ <head> on the "
+                       "epic unless that HEAD has a STARTED or RUN line (checked: run means "
+                       "the result is on the board; do not run again)")
+    s.add_argument("--head", required=True, help="the requested integration HEAD")
     s = vverb("checkout", "the verifier's own checkout (branch milestone/<spec>-verify) "
                           "moved to the target HEAD")
     s.add_argument("--head", required=True, help="the full SHA (verify target)")
@@ -755,6 +770,11 @@ def register(sub) -> None:
                       "--fail-limit times), dispatch (a play-of follow-up is open) or "
                       "confirm")
     s.add_argument("--fail-limit", type=int, default=3)
+    s.add_argument("--head", default="",
+                   help="the HEAD of the VERIFIED line that came back (with --sent)")
+    s.add_argument("--sent", default="",
+                   help="the HEAD the scheduler asked for: a reply about another HEAD is "
+                        "stale (next: wait)")
     s = verb("state", _cmd_state, "what the scheduler does next: assign, wait, "
                                   "confirm or done")
     s.add_argument("--concurrency", type=int, default=milestone.DEFAULT_CONCURRENCY)

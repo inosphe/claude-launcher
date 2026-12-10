@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "ok": true,
+  "status": "passed",
+  "head": "c8427c9d8cf286f7e9e25e6ad78db24064ee8747",
+  "project": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348",
+  "started_at": "2026-12-10T08:45:18+00:00",
+  "seconds": 206.545,
+  "build": {
+    "ok": true,
+    "status": "passed",
+    "seconds": 118.166,
+    "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/sz-c8427c9/build.log"
+  },
+  "tests": [
+    {
+      "name": "EcsSample.Play.Exploration.WanderStaysNearHome",
+      "result": "passed",
+      "seconds": 21.741,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/sz-c8427c9/editor.log",
+      "detail": ""
+    },
+    {
+      "name": "EcsSample.Play.Smoke.DedicatedPieStarts",
+      "result": "passed",
+      "seconds": 8.444,
+      "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/sz-c8427c9/editor.log",
+      "detail": ""
+    }
+  ],
+  "summary": {
+    "passed": 2,
+    "failed": 0,
+    "skipped": 0
+  },
+  "filter": [
+    "EcsSample.Play."
+  ],
+  "report_dir": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/sz-c8427c9/report",
+  "log": "F:/works/shelter-zero-2/.claude/worktrees/s1061-s1061-f-20261210-010348/Saved/PlayCheck/sz-c8427c9/editor.log",
+  "source": "report",
+  "dumps": [],
+  "screenshots": [],
+  "error": null
+}
