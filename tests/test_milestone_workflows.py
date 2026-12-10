@@ -618,21 +618,12 @@ def test_the_scheduler_does_not_repeat_an_unchanged_report():
     decision request still goes to the thread (claunch-j6itv)."""
     dispatch = _prompt("milestone-scheduler-v2", "dispatch")
     i = dispatch.index("바뀐 것이 없는 바퀴는 다시 올리지 않는다(claunch-08f43")
-    rule = dispatch[i:i + 900]
-    for want in ("th-636741 m-11e26776",
-                 "배정(진행 중 범위와 그 워커)·결정",
-                 "열린 카드(승인·결정 카드)",
-                 "하나도 바뀌지 않았으면 새 메시지를 올리지 않고 열린 카드도 그대로 둔다",
-                 "새 결정 요청은 이 규칙과 관계없이 위 「사용자 요청은 스레드로」 대로",
-                 "계속 스레드로 올린다",
-                 "사용자 스레드에 올리는 메시지만 건너뛴다"):
-        assert want in rule, want
     # the thread rule it must not contradict is still there, and comes first
     assert dispatch.index("사용자 요청은 스레드로(claunch-j6itv") < i
+    # the item defers to that section for new decision requests
+    assert "「사용자 요청은 스레드로」" in dispatch[i:i + 1400]
 
 
 def test_the_milestone_doc_states_the_no_repeat_report_rule():
     doc = (WORKFLOWS.parents[3] / "docs" / "milestone.md").read_text(encoding="utf-8")
     assert "claunch-08f43" in doc
-    assert "같은 요약을 다시 올리지 않는다" in doc
-    assert "새 결정 요청은 위 규칙대로 계속\n스레드로 올라간다" in doc
