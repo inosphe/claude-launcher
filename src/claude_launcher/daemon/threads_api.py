@@ -284,15 +284,26 @@ def quote_record(thread: dict, message: dict) -> dict:
     """What a new thread keeps of the message it was started from
     (claunch-vkkmp.1.1.1): the source it names, who wrote it, when, and the
     first line as it read at that moment. The copy is what the two screens
-    draw, so the box survives the source thread being closed or renamed."""
+    draw, so the box survives the source thread being closed or renamed.
+
+    An ask's message carries its question and options as data, not as body
+    text alone (``thread_ask``, and a run gate whose whole question comes
+    from the run): the quoted box names the kind first (claunch-xo3bu) so a
+    thread started from a question says it was a question, and a bodyless
+    one still shows what was asked."""
     lines = [ln.strip() for ln in (message.get("body") or "").splitlines() if ln.strip()]
     who = (message.get("session") or "") if message.get("author") in ("agent", "guest") else ""
+    text = lines[0][:240] if lines else ""
+    if message.get("kind") == "ask":
+        ask = (message.get("data") or {}).get("type") or "text"
+        label = {"approve": "승인 요청", "choice": "선택"}.get(ask, "질문")
+        text = f"[{label}] {text}" if text else f"[{label}] (본문 없음)"
     return {"thread": thread.get("id") or message.get("thread") or "",
             "id": message.get("id") or "",
             "author": message.get("author") or "",
             "who": who,
             "at": message.get("at") or "",
-            "text": lines[0][:240] if lines else ""}
+            "text": text[:240]}
 
 
 def _from_lines(thread: dict) -> list[str]:

@@ -3315,6 +3315,104 @@ const bubbleFire = (node, type = "click") => {
     P.unmount();
   }
 
+  /* 답장·인용 on an ask card (claunch-xo3bu): the user asked that the ask
+     card take the same two actions a plain message bubble carries. The ask's
+     own bubble draws the strip in its meta line -- 답장 and 인용해서 새 쓰레드로
+     시작 -- and the ask tab's card offers both too: each jumps to the bubble
+     first (the card may be on a page the first read did not bring) and then
+     sets what the next step is about. Nothing new is posted. */
+  {
+    const at = {id: "th-ask", session: "s1", title: "진행?", status: "open", last_seq: 2,
+                last: {author: "agent", body: "이대로 갈까요?"}};
+    const aMsgs = () => [
+      {seq: 1, id: "m-00000001", author: "user", body: "준비됐습니다", at: "2026-10-21T00:00:00+00:00"},
+      {seq: 2, id: "m-00000002", author: "agent", kind: "ask", body: "이대로 갈까요?",
+       at: "2026-10-21T00:00:01+00:00",
+       data: {type: "approve", choices: [], answer: null}},
+    ];
+    const aCalls = [];
+    const aapi = async (p, opts = {}) => {
+      aCalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) {
+        doc = {session: "s1", threads: [{...at}], open: 1, agent_seq: 0, guest_threads: [],
+               asks: [{thread: "th-ask", title: "진행?", status: "open", seq: 2, id: "m-00000002",
+                       at: "2026-10-21T00:00:01+00:00", type: "approve", gate: null, text: "이대로 갈까요?"}]};
+      } else if (p.startsWith("/api/threads/th-ask?")) doc = {thread: {...at}, messages: aMsgs()};
+      else if (p.startsWith("/api/threads/forkable")) doc = {session: "s1", ok: false, why: "이 세션은 포크할 수 없습니다."};
+      else if (p === "/api/threads") doc = {thread: {id: "th-new", session: "s1", title: "새 주제"}};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const host = document.createElement("div");
+    P.mount(host, "s1", {api: aapi, storageKey: "xk"});
+    await settle();
+    const bubble = host.querySelector(".th-ask");
+    assert.ok(bubble, "the ask bubble renders");
+    const strip = bubble.querySelector(".th-reply-actions");
+    assert.ok(strip, "the ask bubble carries the same reply strip a plain bubble has");
+    assert.deepEqual(strip.querySelectorAll(".th-act").map((b) => b.textContent),
+                     ["답장", "인용해서 새 쓰레드로 시작"],
+                     "both actions stand on it, in the words the pane already uses");
+    // 답장 on the bubble puts the ask's own id in the composer's chip
+    strip.querySelectorAll(".th-act")[0].fire("click");
+    await settle();
+    const chip = host.querySelector(".th-reply-chip");
+    assert.ok(chip, "답장 on the ask sets the reply target");
+    assert.ok(chip.text().includes("m-00000002"), "the chip carries the ask message's id");
+    // ... and the send posts it as reply_to, through the route a plain reply uses
+    host.querySelector(".th-text").value = "그렇게 합시다";
+    host.querySelector(".th-text").fire("input");
+    host.querySelector(".th-send").fire("click");
+    await settle();
+    const sent = aCalls.find((c) => c[0] === "POST" && c[1].endsWith("/messages"));
+    assert.deepEqual(sent && sent[2], {text: "그렇게 합시다", reply_to: "m-00000002"},
+                     "the reply answers the ask message by its id");
+    // 인용 on the bubble opens the new-thread form about the ask
+    aCalls.length = 0;
+    // (the harness's selector stub handles two-part selectors; scope the
+    // lookup to the ask bubble rather than through a three-part path)
+    bubble.querySelectorAll(".th-reply-actions .th-act-quote")[0].fire("click");
+    await settle();
+    const about = host.querySelector(".th-about-from");
+    assert.ok(about, "인용 on the ask opens the form with the origin chip");
+    assert.ok(about.text().includes("m-00000002") && about.text().includes("이대로 갈까요?"),
+              "the chip names the ask message and its question");
+    assert.deepEqual(aCalls.filter((c) => c[0] === "POST"), [],
+                     "opening the form posts nothing -- 시작 is what writes the thread");
+    host.querySelector(".th-newform .th-send").fire("click");
+    await settle();
+    const made = aCalls.find((c) => c[0] === "POST" && c[1] === "/api/threads");
+    assert.deepEqual(made && made[2].from, {thread: "th-ask", message: "m-00000002"},
+                     "시작 sends the ask message as the thread's origin");
+
+    // The ask tab's card carries the same two actions, and each lands on the
+    // bubble first (the card's own jump) and then sets what the next step is.
+    aCalls.length = 0;
+    host.querySelectorAll(".th-side-tab")[1].fire("click");
+    await settle();
+    const card = host.querySelector(".th-askitem");
+    assert.ok(card, "the ask card is drawn");
+    const cardActs = card.querySelectorAll(".th-askitem-reply .th-askitem-reply-btn");
+    assert.deepEqual(cardActs.map((b) => b.textContent), ["답장", "인용해서 새 쓰레드로 시작"],
+                     "the ask card offers 답장 and 인용");
+    cardActs[0].fire("click");
+    for (let i = 0; i < 6; i++) await settle();
+    const landed = host.querySelectorAll(".th-msg").find((m) => m.dataset.seq === "2");
+    assert.ok(landed && landed.classList.contains("th-jump-hit"),
+              "the card's 답장 lands on the ask's bubble (marked as the landing)");
+    assert.ok(host.querySelector(".th-reply-chip").text().includes("m-00000002"),
+              "the target is the ask message the card named");
+    // the card's 인용 opens the form about the same message
+    host.querySelectorAll(".th-side-tab")[1].fire("click");
+    await settle();
+    host.querySelectorAll(".th-askitem-reply .th-askitem-quote-btn")[0].fire("click");
+    for (let i = 0; i < 6; i++) await settle();
+    const cardQuote = host.querySelector(".th-about-from");
+    assert.ok(cardQuote, "the card's 인용 opens the new-thread form");
+    assert.ok(cardQuote.text().includes("m-00000002"), "about the ask message the card named");
+    P.unmount();
+  }
+
   /* wiring */
   assert.ok(html.includes('id="term-threadsbtn"'));
   assert.ok(html.indexOf('src="static/threads-pane.js"') > 0
