@@ -449,6 +449,8 @@ def _cmd_pred_override(args) -> int:
         print(f"{result}: {msg}", file=sys.stderr)
         return PRED_EXIT[result]
 
+    if args.sub not in ("", "revert"):
+        return fail("usage", f"pred-override takes 'revert' or nothing, not {args.sub!r}")
     if not args.reason.strip():
         return fail("usage", "pred-override: --reason is required")
     try:
@@ -1078,7 +1080,10 @@ def register(sub) -> None:
              "64 usage. Nothing here answers a decision")
     s.add_argument("op", choices=("scan", "design", "wait", "status", "packet", "retry", "export",
                                   "pred-override"))
-    s.add_argument("sub", nargs="?", default="", choices=("revert",),
+    # No choices= here: argparse (3.14) checks an omitted positional's string
+    # default against choices too, so '' failed every other op with exit 2
+    # (claunch-ypusp). The value is checked in _cmd_gds6 / _cmd_pred_override.
+    s.add_argument("sub", nargs="?", default="",
                    help="pred-override: revert (undo a recorded flip or remove by --action)")
     s.add_argument("--pred", default="",
                    help="pred-override: the predecessor scope (or frame id)")
