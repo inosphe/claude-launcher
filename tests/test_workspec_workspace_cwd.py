@@ -79,7 +79,7 @@ def _sessions(ws_name: str) -> dict:
     wi.execute(spec, fb, profile="sr", base_dir=base)
     found = {c[2]["name"].removeprefix(c[2]["mesh"] + "-"): (c[1], c[2])
              for c in fb.calls if c[0] == "spawn"}
-    (d,) = out["delegations"]
+    (d,) = [r for r in out["delegations"] if r["group"] == "w"]
     row = {**d, "id": "dl-t", "holder": found["sched"][1]["name"],
            "worktree": sd.worktree_template(spec["name"], wi.worktree_keeps_board(spec, base))}
     name = f"{d['mesh']}-w1"

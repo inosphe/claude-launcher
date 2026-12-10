@@ -34,6 +34,9 @@ import 한 마일스톤 명세 하나를 진행하는 스케줄러 1 과, 스케
 실행 폼의 미리보기와 확인 창이 그 문장을 보여 준다. 스케줄러는 배정할 범위가 있고 받을 수 있는
 워커(idle)가 없을 때 위임 안에서 워커를 만들고, 배정할 범위가 없으면 idle 워커를 정리한다
 (`docs/milestone.md` 6절). 워커를 손으로 더하는 버튼은 없다.
+검증 세션(verifier, `milestone-verify-v2`, 상한 1)도 같은 위임 안의 `spawn: lazy` 그룹 `v`다.
+스케줄러가 엔진 빌드가 통과한 뒤 만들고, 확정 요청 뒤와 정지 경로에서 정리한다
+(`docs/milestone.md` 13절 verifier, claunch-hj97k.3).
 
 워커 상한은 스케줄러의 `concurrency`(동시 진행 범위 수)와 따로 둔다(사용자 결정 D1, th-cfea91
 m-5cbb8540, A안). 결정 대기·hold 범위를 쥔 워커는 concurrency 자리를 차지하지 않지만 세션으로
