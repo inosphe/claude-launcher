@@ -537,8 +537,22 @@ def apply(gate: Dict[str, Any], decision: Optional[str], note: Optional[str] = N
     reason = (note or "").strip() or None
     try:
         if gate.get("kind") == KIND_ASK:
-            deny = decision in ("deny", cflow_runtime.ASK_DECLINE)
-            given = None if decision in ("approve", "deny", cflow_runtime.ASK_DECLINE) else decision
+            # An answer the ask itself names is that option and goes through
+            # verbatim -- an ask with ``options`` may name one "approve" or
+            # "deny" (improv-worker-v2's landing-channel-join-gate offers
+            # approve/reject). Folding such a name into the approval default
+            # made the run refuse the press its own card offered ("is a
+            # decision: name an option ..."), the same trap
+            # ``cflow2_approve.approve`` kept. Only a name the ask does not
+            # offer is read as the card's shorthand: "deny" for the run's
+            # ``decline``, and nothing at all for the approval default.
+            names = {str(o.get("name") or "").casefold() for o in _options_of(gate)}
+            said = str(decision or "").strip()
+            if said.casefold() in names:
+                given, deny = said, False
+            else:
+                deny = said.casefold() in ("deny", cflow_runtime.ASK_DECLINE)
+                given = None
             payload = cflow_asks.human_approve(
                 gate.get("instance"), decision=given, decline=deny, reason=reason,
                 by="user", cwd=cwd, scope=scope)

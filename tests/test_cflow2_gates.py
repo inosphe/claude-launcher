@@ -856,6 +856,62 @@ def test_web_handler_decline_and_pending(tmp_path):
         cflow2_approve.approve(d.cwd, d.scope, {}, nudge_fn=lambda *a: None)
 
 
+ASK_NAMED_APPROVE = """
+    nodes:
+      a:
+        prompt: a
+        ask:
+          prompt: "join the channel?"
+          options:
+            approve: {outcome: ok}
+            reject: {outcome: no-join}
+      b: {prompt: b}
+      c: {prompt: c}
+    body:
+      try: [a, b]
+      catch: {no-join: c}
+"""
+
+
+def test_an_ask_option_named_approve_is_answerable_from_the_web(tmp_path):
+    """claunch-q8wgu: an ask with ``options`` may offer one named ``approve``
+    (improv-worker-v2's landing-channel-join-gate does). The web handler used
+    to fold that name into the approval default, so the press its own card
+    offered was refused -- "is a decision: name an option ..." -- and the run
+    stayed parked. The name is the answer; the option's outcome is what the
+    run takes."""
+    d = Drv(tmp_path, ASK_NAMED_APPROVE)
+    st = d.status()
+    (a,) = st["asks"]
+    assert a["kind"] == "decision" and [o["name"] for o in a["options"]] == ["approve", "reject"]
+    out = cflow2_approve.approve(d.cwd, d.scope,
+                                 {"node": a["instance"], "decision": "approve", "reason": ""},
+                                 nudge_fn=lambda *x: None)
+    assert out["answered"]["decision"] == "approve"
+    assert d.status()["tasks"][0]["label"] == "b"
+
+    # the other option still maps to its own outcome
+    d2 = Drv(tmp_path / "two", ASK_NAMED_APPROVE)
+    (b,) = d2.status()["asks"]
+    cflow2_approve.approve(d2.cwd, d2.scope,
+                           {"node": b["instance"], "decision": "reject", "reason": ""},
+                           nudge_fn=lambda *x: None)
+    assert d2.status()["tasks"][0]["label"] == "c"
+
+
+def test_the_approval_shorthands_still_mean_what_they_say(tmp_path):
+    """A plain approval ask (no options) keeps its default: ``approve`` enters
+    the task, ``decline`` takes ``on_decline``, and ``decline: true`` beside
+    ``decision: "decline"`` is one answer, not two."""
+    for body, then in (({"decision": "approve"}, "a"), ({"decision": "decline"}, "b"),
+                       ({"decline": True}, "b"), ({}, "a"),
+                       ({"decision": "decline", "decline": True}, "b")):
+        d = Drv(tmp_path / str(abs(hash(str(body)))), ASK_HUMAN)
+        cflow2_approve.approve(d.cwd, d.scope, {"node": "a", **body},
+                               nudge_fn=lambda *x: None)
+        assert d.status()["tasks"][0]["label"] == then, body
+
+
 def test_the_daemon_clock_routes_and_expires_asks(tmp_path):
     d = Drv(tmp_path, DELEGATED)
     session = SimpleNamespace(sdef=SimpleNamespace(name=SCOPE, cwd=d.cwd), exited=False,

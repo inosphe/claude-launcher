@@ -59,9 +59,16 @@ def approve(cwd: str, scope: Optional[str], args: Dict[str, Any], *,
         raise runtime.FlowError("cwd is required")
     decision = str(args.get("decision") or "").strip() or None
     decline = bool(args.get("decline"))
-    if decision == runtime.ASK_DECLINE:
-        decision, decline = None, True
-    elif decision == runtime.ASK_APPROVE:
+    # ``approve``/``decline`` are passed through as names, not folded into the
+    # ``None`` default. An ask with ``options`` may name an option ``approve``
+    # (improv-worker-v2's landing-channel-join-gate does), and the name is the
+    # answer there: folding it away left the run refusing the very press its
+    # own card offered ("is a decision: name an option ..."). The runtime
+    # matches a name against the ask's options either way -- an approval ask's
+    # options are ``approve``/``decline`` -- so both kinds answer the same.
+    # ``decline: true`` beside ``decision: "decline"`` says the same thing twice
+    # and must not read as two answers.
+    if decline and decision == runtime.ASK_DECLINE:
         decision = None
     node = str(args.get("node") or "").strip() or None
     reason = args.get("reason")
