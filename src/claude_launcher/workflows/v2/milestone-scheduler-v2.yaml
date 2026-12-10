@@ -22,9 +22,11 @@ description: >-
 # · ready 가 0 이어도 미룸·결정 대기·막힌 범위가 남으면 `wait` 이다(완료 아님).
 # · 병합은 integrate 하나다. 후보 시험이 실패하면 통합 브랜치 ref 와 범위 상태는
 #   그대로다.
-# · 결정 질문에 답하는 경로는 이 정의에도 워커에도 없다. 답은 사람이 계획 도구의
+# · 결정 질문의 답은 사람이 계획 도구의
 #   설계 진행 화면에서 한다. 답을 관측하는 쪽은 범위 워커의 `G wait` 이고, 워커가
 #   `claunch milestone decision --clear` 를 부르면 데몬이 이 세션을 깨운다(claunch-2ybw3.3).
+#   사람의 답을 gds6 결정 카드에 옮기는 것은 `claunch milestone gds6 decision answer`
+#   (카드 id·revision·선택지 번호)다 — 409 면 현재 상태로 다시 묻는다(claunch-by2wu.1).
 # · 합의된 규칙 바깥의 판단은 사용자에게 올린다(claunch-60fzx): 설계 시작 거절
 #   (gds6-worker 6·409)·패킷 기준 불일치의 재사용, 배정 전 커밋의 채택. 범위에 대해
 #   사용자에게 묻는 동안 그 범위는 hold 다 — integrate 가 held 로 답하므로 병합·
@@ -400,7 +402,12 @@ nodes:
            th-id 가 없으면(옛 워커, 형식 밖 메시) 이 세션이 위 「사용자 요청은 스레드로」
            대로 thread_ask 로 올린다: 결정할 것(범위 id 와 질문 요지), 답하는 곳(그 주소),
            권장안 한 줄. 답은 사람이
-           그 화면에서 한다 — 이 세션도 워커도 답하지 않는다. 다른 범위는 계속한다.
+           그 화면에서 한다 — 이 세션은 답을 짓지 않고, 사람의 답을 옮길 때만 `claunch milestone gds6
+           decision answer --decision <카드 id> --option <선택지 번호> --revision <카드 revision>
+           --ref <th-id>` 를 부른다. 범위의 질문에 맞는 카드가 없으면 `claunch milestone gds6
+           decision new --question <질문> --option <라벨=제안> ... --rule <계보 id> --ref <th-id>`
+           로 먼저 만들고, 선택지는 gds6 가 준 그대로 옮긴다. 409 면 `thread_ask_withdraw` 로
+           그 카드를 거두고 응답의 current 를 보고 현재 상태로 다시 묻는다. 다른 범위는 계속한다.
            결정이 풀렸다는 보고가 오면 `--clear`(이 세션이 올린 질문이면 그 스레드에 한 줄).
          · 설계 거절 보고(gds6-worker 6 또는 409, 또는 패킷 기준 불일치 — 워커가 보낸
            출력 그대로): `claunch milestone decision <범위> --url <설계 진행 화면 주소>
