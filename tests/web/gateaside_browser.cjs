@@ -48,6 +48,11 @@ const RECORDS = {
   // no deadline.
   adopt: () => ({ id: 'ad1', session: 'op1', target: 'old1', reason: 'it works my area',
     target_parent: 'op2', status: 'pending', requested_at: asked() }),
+  // An agent's request to run a person's action (claunch-8p9oy): no deadline.
+  execute: () => ({ id: 'x1', session: 'op1', action: 'milestone.export',
+    title: 'gds6 milestone spec export', command: 'claunch milestone gds6 export --spec=m1',
+    effects: 'reopens ended scopes', reason: 'the spec is needed', status: 'pending',
+    requested_at: asked() }),
   // An agent's fleet launch proposal (claunch-9t953): no deadline.
   fleet: () => ({ id: 'fp-1', session: 'op1', preset: 'alpha', status: 'pending',
     reason: 'the review queue is backed up', launch: { task: 'Fix the login bug' },
@@ -87,6 +92,7 @@ const FETCHED_BY = {
   resume: '/api/resume-requests',
   kill: '/api/kill-requests',
   adopt: '/api/adopt-requests',
+  execute: '/api/execute-requests',
   fleet: '/api/fleet/proposals',
   meshjoin: '/api/mesh-join-requests',
   nudge: '/api/flow-nudges',
@@ -107,6 +113,7 @@ const SAYS = {
   resume: 'session resume requested',
   kill: 'session kill requested',
   adopt: 'session adopt requested',
+  execute: 'action requested: gds6 milestone spec export',
   fleet: 'fleet launch proposed: alpha',
   meshjoin: 'asks to join mesh other',
   ask: 'waits on your pick: next step',
@@ -152,7 +159,7 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
       active = null;
       await page.evaluate(async () => {
         for (const refresh of [refreshRestartGate, refreshGotoGate, refreshReposyncGate,
-          refreshSpawnGate, refreshResumeGate, refreshKillGate, refreshAdoptGate, refreshFleetGate,
+          refreshSpawnGate, refreshResumeGate, refreshKillGate, refreshAdoptGate, refreshExecuteGate, refreshFleetGate,
           refreshMeshJoinGate,
           refreshNudgeGate, refreshWorkspaceGate, refreshBroadcastGate]) await refresh();
         applyRunGate([], []);
@@ -178,7 +185,7 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
         if (kind === 'ask') return applyRunGate([record], []);
         const refresh = { restart: refreshRestartGate, goto: refreshGotoGate,
           reposync: refreshReposyncGate, spawn: refreshSpawnGate, resume: refreshResumeGate,
-          kill: refreshKillGate, adopt: refreshAdoptGate, fleet: refreshFleetGate, meshjoin: refreshMeshJoinGate, nudge: refreshNudgeGate,
+          kill: refreshKillGate, adopt: refreshAdoptGate, execute: refreshExecuteGate, fleet: refreshFleetGate, meshjoin: refreshMeshJoinGate, nudge: refreshNudgeGate,
           workspace: refreshWorkspaceGate, broadcast: refreshBroadcastGate };
         await refresh[kind]();
       }, { kind, record: RECORDS[kind]() });

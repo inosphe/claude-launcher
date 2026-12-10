@@ -133,6 +133,7 @@ SUBCOMMAND_MODULES = (
     ("cli_merge_train", ("merge-train",)),
     ("cli_spec", ("spec",)),
     ("cli_milestone", ("milestone",)),
+    ("cli_execute", ("execute-request",)),
     ("cli_sim", ("sim",)),
     ("cli_shell", ("shell",)),
     ("cli_data_apply", ("data-apply",)),

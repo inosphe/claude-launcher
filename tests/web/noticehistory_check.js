@@ -230,7 +230,7 @@ function build(opts) {
   const apiCalls = [];
   const apiBodies = [];
   const gate = { restart: null, goto: [], reposync: [], nudges: [], meshjoin: [],
-                 spawn: [], resume: [], kill: [], adopt: [] };
+                 spawn: [], resume: [], kill: [], adopt: [], execute: [] };
   const apiStub = async (p, opts) => {
     apiCalls.push(p);
     if (opts && opts.body) apiBodies.push([p, JSON.parse(opts.body)]);
@@ -249,6 +249,7 @@ function build(opts) {
     if (p === "/api/resume-requests") return answer({ requests: gate.resume });
     if (p === "/api/kill-requests") return answer({ requests: gate.kill });
     if (p === "/api/adopt-requests") return answer({ requests: gate.adopt });
+    if (p === "/api/execute-requests") return answer({ requests: gate.execute });
     if (p === "/api/daemon/restart-request/reject") {
       gate.restart = { ...gate.restart, status: "rejected" };
       return answer({ ok: true });
@@ -322,10 +323,10 @@ function build(opts) {
     // The page modelled here already had each kind's first answer, so a
     // request a read lists arrives after it and puts up its card
     // (claunch-0a5nk.1.1: the first answer's requests are kept quiet).
-    "\nfor (const s of NOTICE_SOURCES) gateFirstLoadPrimed.add(s.id);" +
+    (o.unprimed ? "" : "\nfor (const s of NOTICE_SOURCES) gateFirstLoadPrimed.add(s.id);") +
     "\nreturn {notify, refreshRestartGate, refreshGotoGate, refreshReposyncGate, runGateSync," +
     " refreshNudgeGate, refreshMeshJoinGate, noticeGatePoll," +
-    " refreshSpawnGate, refreshResumeGate, refreshKillGate, refreshAdoptGate," +
+    " refreshSpawnGate, refreshResumeGate, refreshKillGate, refreshAdoptGate, refreshExecuteGate," +
     " noticePanelToggle, noticeHistory, qaNoticeSync, threadNoticeSync, threadNoticeClear," +
     " threadNudgeSync," +
     " noticeSyncTick, noticeSync, noticeMarkRead, noticeTabs, gateIsHidden," +
@@ -2337,6 +2338,11 @@ function gotoRec(rec) {
        (w) => { w.gate.adopt = [{ id: "ad1", session: "s3", target: "s4",
          status: "pending", reason: "it works my area" }]; },
        (w) => w.api.refreshAdoptGate()],
+      ["execute", "x1",
+       (w) => { w.gate.execute = [{ id: "x1", session: "s3", action: "milestone.export",
+         command: "claunch milestone gds6 export --spec=m1", status: "pending",
+         reason: "the spec is needed" }]; },
+       (w) => w.api.refreshExecuteGate()],
       // The id the page files a join under is "<mesh>/<id>" (two meshes may
       // hold the same request id).
       ["meshjoin", "m/req-1",
@@ -2368,6 +2374,46 @@ function gotoRec(rec) {
               w.api.gateIsHidden(type, rid) === false,
             [w.api.gateRemindDown(type, rid), w.api.gateIsHidden(type, rid)]);
     }
+  }
+
+  /* --- the execute gate on a page opened after the request (claunch-8p9oy)
+     An agent's request to run a person's action waits with no deadline, so
+     it is usually filed while no tab is open. Opening the page must show it
+     at once: the first read writes its one history row and counts it on the
+     bell. Its card follows the page's first-load rule (claunch-0a5nk.1.1,
+     d-closed): a request already waiting is quiet in the corner and the
+     panel lists it with Approve / Reject. A later poll and a reload add no
+     second row for the same id; a request filed after the first read puts
+     up its card. */
+  {
+    const rec = (id) => ({ id, session: "s3", action: "milestone.export",
+      title: "gds6 milestone spec export",
+      command: "claunch milestone gds6 export --spec=m1", effects: "reopens ended scopes",
+      status: "pending", reason: "the spec is needed" });
+    const rows = (w) => w.api.noticeHistory.filter((e) => e.source === "execute" ||
+      /gate:execute:|action requested/.test(JSON.stringify(e)));
+    const w = build({ unprimed: true });
+    w.gate.execute = [rec("x1")];
+    await w.api.refreshExecuteGate();
+    check("execute first load: one history row", rows(w).length === 1, w.api.noticeHistory);
+    check("execute first load: the row names the action",
+          /gds6 milestone spec export/.test(JSON.stringify(rows(w))), rows(w));
+    check("execute first load: counted as waiting",
+          (w.api.gatePending.execute || []).length === 1, w.api.gatePending.execute);
+    check("execute first load: no burst card", w.strip().length === 0, w.said());
+    await w.api.refreshExecuteGate();
+    check("execute: a second poll adds no row", rows(w).length === 1, w.api.noticeHistory);
+    w.gate.execute = [rec("x1"), rec("x2")];
+    await w.api.refreshExecuteGate();
+    check("execute: a new request puts up its card",
+          w.strip().length === 1 && /export --spec=m1/.test(w.said()) &&
+            /no deadline/.test(w.said()), w.said());
+    check("execute: and one more row", rows(w).length === 2, w.api.noticeHistory);
+    const again = build({ storage: w.storage, unprimed: true });
+    again.gate.execute = [rec("x1"), rec("x2")];
+    await again.api.refreshExecuteGate();
+    check("execute: a reload does not announce a seen id again",
+          rows(again).length === 2, again.api.noticeHistory);
   }
 
   /* --- the reminder counts from the press, not from the request -------- */
