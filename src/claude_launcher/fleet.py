@@ -161,10 +161,16 @@ _CHECK_KEYS = {"id", "label", "check", "input", "value", "cwd", "help", "severit
 #: an action ``input <run input>`` (a person writes that start input of the
 #: root run, one whose ``set_by`` names ``user``) and ``reap <lazy group>``
 #: (a person ends one worker of that group that holds no open scope).
+#: claunch-q2f9b adds ``cap <lazy group>`` (a person sets that group's workers
+#: cap, the delegation row's ``max``) and ``attach <lazy group | all>`` (a
+#: person gives a launch that has no delegation one -- a launch from before
+#: claunch-rlta1 -- and enrols the workers it already made).
 _COMMAND_KEYS = {"id", "label", "run", "help"}
 STATUS_KINDS = ("milestone", "planner", "workers")
-ACTION_VERBS = ("report", "select", "input", "reap")
-_ACTION_RUN = re.compile(r"^(report|select|input|reap) ([a-z0-9][a-z0-9_.-]{0,47})$")
+ACTION_VERBS = ("report", "select", "input", "reap", "cap", "attach")
+_ACTION_RUN = re.compile(r"^(report|select|input|reap|cap|attach) ([a-z0-9][a-z0-9_.-]{0,47})$")
+#: ``attach all``: every lazy group of root that holds no live delegation.
+ATTACH_ALL = "all"
 #: ``{inputs.<name>}`` and ``{planner.<key>}`` in a check's value or cwd.
 PLACEHOLDER = re.compile(r"\{(inputs|planner)\.([a-z][a-z0-9_]*)\}")
 
@@ -308,6 +314,14 @@ actions:
     label: 워커 정리
     run: reap w
     help: 열린 범위를 쥐지 않은 워커만 끝낸다. 결정 대기·hold 범위를 쥔 워커는 그 범위가 풀릴 때까지 남는다
+  - id: cap
+    label: 워커 상한
+    run: cap w
+    help: 위임이 승인 카드 없이 만들 수 있는 워커 수(1 이상, 워커 상한 param 의 최대값 이하). 동시 진행보다 낮추면 확인을 묻는다. 살아 있는 워커보다 낮춰도 워커를 끝내지 않고 새 워커만 승인 카드로 간다
+  - id: attach
+    label: 워커 위임 붙이기
+    run: attach all
+    help: 위임 없이 launch 된 기록(위임 방식 이전)에 지금 프리셋의 위임을 붙이고, launch 가 만든 워커(부모가 스케줄러인 세션)를 그 위임의 워커로 편입한다. 생길 위임을 보여 주고 확인을 받는다
 root:
   id: sched
   kind: coordinator
@@ -769,11 +783,16 @@ def _declaration_errors(doc: dict) -> List[str]:
                 errs.append(f"{where}.run: one of {', '.join(STATUS_KINDS)}")
             elif block == "actions" and not (isinstance(run, str) and _ACTION_RUN.match(run)):
                 errs.append(f"{where}.run: 'report <task>', 'select <option>', "
-                            "'input <run input>' or 'reap <lazy group>'")
-            elif block == "actions" and action_verb(run)[0] == "reap" \
+                            "'input <run input>', 'reap <lazy group>', 'cap <lazy group>' "
+                            "or 'attach <lazy group | all>'")
+            elif block == "actions" and action_verb(run)[0] in ("reap", "cap") \
                     and action_verb(run)[1] not in lazy_groups:
-                errs.append(f"{where}.run: reap names a spawn: lazy group of root "
-                            f"({', '.join(sorted(lazy_groups)) or 'none declared'})")
+                errs.append(f"{where}.run: {action_verb(run)[0]} names a spawn: lazy group "
+                            f"of root ({', '.join(sorted(lazy_groups)) or 'none declared'})")
+            elif block == "actions" and action_verb(run)[0] == "attach" \
+                    and action_verb(run)[1] not in lazy_groups | {ATTACH_ALL}:
+                errs.append(f"{where}.run: attach names a spawn: lazy group of root or "
+                            f"{ATTACH_ALL!r} ({', '.join(sorted(lazy_groups)) or 'none declared'})")
             elif block == "status" and run == "workers" and not lazy_groups:
                 errs.append(f"{where}.run: workers needs a spawn: lazy group under root")
             elif block == "status" and not has_planner:

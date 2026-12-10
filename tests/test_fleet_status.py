@@ -259,7 +259,8 @@ def test_status_and_actions_name_built_in_kinds_not_commands():
     decl = fleet.status_declaration(doc)
     assert [s["run"] for s in decl["status"]] == ["milestone", "planner", "workers"]
     assert [a["run"] for a in decl["actions"]] == [
-        "report woke", "select stop", "input concurrency", "input fail_limit", "reap w"]
+        "report woke", "select stop", "input concurrency", "input fail_limit", "reap w",
+        "cap w", "attach all"]
     bad = json.loads(json.dumps(doc))
     bad["status"][0]["run"] = "gds6-worker status"
     bad["actions"][0]["run"] = "sh -c 'rm -rf /'"
@@ -1136,3 +1137,214 @@ def test_the_play_check_drives_the_confirm_cell_and_the_blocker(home, progress_s
     assert c["confirm"]["done"] == 1 and c["confirm"]["note"] == "승인됨 · 병합 대기"
     assert (blk["code"], blk["turn"], blk["who"]) == ("land_wait", "agent", "sched"), \
         "the scheduler session is named as the one whose turn it is"
+
+
+# --------------------------------------------------------------------------- #
+# claunch-q2f9b: the workers cap line, the 「워커 상한」 action and attaching a
+# delegation to a launch that has none (a launch from before claunch-rlta1)
+# --------------------------------------------------------------------------- #
+
+def _serve_people(scenario, deps):
+    """``_serve_steps`` with the real apply_action stubbed out: the cap and
+    attach presses write the delegation file, never a run."""
+    _serve_steps(scenario, deps)
+
+
+def test_the_cap_line_says_why_there_is_none_and_attach_is_offered(home):
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
+                             **_deps(_board_with(_down()), "x"))
+    w = out["workers"]
+    assert w["delegations"] == [] and w["over"] == 0
+    assert w["why"] == "이 launch 에는 위임이 없어 새 워커는 모두 승인 카드"
+    acts = {a["id"]: a for a in out["actions"]}
+    assert acts["cap"]["available"] is False and "워커 위임 붙이기" in acts["cap"]["why"]
+    assert acts["attach"]["available"] is True and acts["attach"]["target"] == "all"
+
+
+def test_a_revoked_delegation_is_the_reason_given(home):
+    from claude_launcher.daemon import spawn_delegation
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    d = spawn_delegation.record(launch=rec["id"], holder="sched", by="web", group={
+        "group": "w", "label": "워커", "workflow": "milestone-worker-v2", "max": 3})
+    spawn_delegation.revoke(d["id"], "holder session ended")
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
+                             **_deps(_board_with(_down()), "x"))
+    assert out["workers"]["why"].startswith("위임이 해지됐다(holder session ended)")
+
+
+def _capped(home, concurrency=2):
+    rec, d, deps = _managed(home)
+    deps["run_status"] = lambda _cwd, _scope: dict(
+        _run_status(), inputs={"spec": NAME, "concurrency": concurrency, "fail_limit": 3})
+    return rec, d, deps
+
+
+def test_cap_is_a_persons_and_under_the_concurrency_asks_first(home):
+    from claude_launcher.daemon import spawn_delegation
+    rec, d, deps = _capped(home, concurrency=2)
+    url = f"/api/fleet/launches/{rec['id']}/actions/cap"
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **deps)
+    cap = next(a for a in out["actions"] if a["id"] == "cap")
+    assert cap["available"] is True and cap["value"] == 3 and cap["delegation"] == d["id"]
+
+    async def scenario(client):
+        # a token (a shell, an MCP server, an agent session) is refused
+        r = await client.post(url, json={"value": 4})
+        assert r.status == 403
+        agent = {actors.HEADER: actors.header_value(actors.AGENT, "sched")}
+        assert (await client.post(url, json={"value": 4}, headers={**COOKIE, **agent})).status == 403
+        assert spawn_delegation.get(d["id"])["max"] == 3
+        # out of 1..6
+        for bad in (0, 7):
+            r = await client.post(url, json={"value": bad}, headers=COOKIE)
+            assert r.status == 409 and (await r.json())["ceiling"] == 6
+        assert (await client.post(url, json={"value": "x"}, headers=COOKIE)).status == 400
+        # raising: written at once
+        r = await client.post(url, json={"value": 4}, headers=COOKIE)
+        assert r.status == 200, await r.text()
+        assert (await r.json())["cap"] == {"delegation": d["id"], "max": 4, "live": 2, "over": 0}
+        # under the concurrency (2): asks, writes nothing, then the confirm
+        r = await client.post(url, json={"value": 1}, headers=COOKIE)
+        body = await r.json()
+        assert r.status == 409 and body["needs_confirm"]["kind"] == "below_concurrency"
+        assert body["needs_confirm"]["concurrency"] == 2
+        assert spawn_delegation.get(d["id"])["max"] == 4
+        r = await client.post(url, json={"value": 1, "confirm": True}, headers=COOKIE)
+        assert r.status == 200
+        assert (await r.json())["cap"] == {"delegation": d["id"], "max": 1, "live": 2, "over": 1}
+    _serve_people(scenario, deps)
+    row = spawn_delegation.get(d["id"])
+    assert row["max"] == 1 and [c["to"] for c in row["max_changes"]] == [4, 1]
+
+
+def test_a_cap_under_the_live_workers_ends_none_and_sends_new_spawns_to_the_card(home):
+    from claude_launcher.daemon import spawn_delegation
+    rec, d, deps = _capped(home, concurrency=1)
+    spawn_delegation.set_max(d["id"], 1, by="web")
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **deps)
+    w = out["workers"]
+    assert {r["session"] for r in w["rows"]} == {"w2", "w4"}, "no worker is ended"
+    assert (w["max"], w["live"], w["room"], w["over"]) == (1, 2, 0, 1)
+    alive = lambda n: (deps["lookup"](n) or {}).get("status") not in (None, "exited")
+    got, why = spawn_delegation.match("sched", {"workflow": "milestone-worker-v2"},
+                                      alive=alive, run_state=lambda *_: "running")
+    assert got is None and "2 live of at most 1" in why
+
+
+# --- attach ---------------------------------------------------------------- #
+
+LAUNCH = {"project": "p", "workspace": "ws", "mesh": "mz", "params": {"workers": 2},
+          "default_profile": "nc", "inputs": {"spec": NAME},
+          "name": "fleet-milestone-1", "prefix": "f1"}
+
+
+def _legacy(home, *, looks=None):
+    """A launch from before claunch-rlta1: the record names the root and the
+    two eager workers it made, and no delegation exists. mz-f1-w3 matches
+    the handle rule but was spawned by someone else; mz-f1-w2 has ended."""
+    rec = _record(launch=dict(LAUNCH), mesh="mz",
+                  sessions=["mz-f1-sched", "mz-f1-w1", "mz-f1-w2", "mz-f1-w3"])
+    table = {"mz-f1-sched": {"status": "idle", "parent": "", "cwd": "/ws"},
+             "mz-f1-w1": {"status": "busy", "parent": "mz-f1-sched", "cwd": "/ws"},
+             "mz-f1-w2": {"status": "exited", "parent": "mz-f1-sched", "cwd": "/ws"},
+             "mz-f1-w3": {"status": "idle", "parent": "someone", "cwd": "/ws"}}
+    table.update(looks or {})
+    deps = _deps(_board_with(_down()), "x")
+    deps["lookup"] = table.get
+    deps["runs_of"] = lambda _cwd, s: ([{"scope": f"{s}@main", "workflow": "milestone-scheduler-v2",
+                                         "status": "running", "current": []}]
+                                       if s == "mz-f1-sched" else [])
+    return rec, deps
+
+
+def test_attach_plan_enrols_only_the_roots_workers_of_the_group_rule(home):
+    rec, deps = _legacy(home)
+    plan = fleet_status.attach_plan(rec, fleet.get_preset("milestone")[0], root="mz-f1-sched",
+                                    target="all", lookup=deps["lookup"])
+    assert plan["error"] == "" and plan["holder"] == "mz-f1-sched"
+    w = next(r for r in plan["rows"] if r["group"] == "w")
+    assert w["workflow"] == "milestone-worker-v2" and w["max"] == 2
+    assert w["members"] == ["mz-f1-w1", "mz-f1-w2"]
+    assert [(s["session"], "부모가 루트" in s["why"]) for s in w["skipped"]] == [("mz-f1-w3", True)]
+    from claude_launcher.daemon import spawn_delegation
+    assert spawn_delegation.of_launch(rec["id"]) == [], "a plan writes nothing"
+
+
+def test_attach_plan_covers_every_lazy_group_of_the_current_preset(home):
+    doc = json.loads(json.dumps(fleet.get_preset("milestone")[0]))
+    w = next(c for c in doc["root"]["children"] if c["id"] == "w")
+    doc["root"]["children"] = [w, {**w, "id": "x", "handle": "x{n}", "label": "둘째"}]
+    assert fleet.validate(doc) == []
+    rec, deps = _legacy(home)
+    plan = fleet_status.attach_plan(rec, doc, root="mz-f1-sched", target="all",
+                                    lookup=deps["lookup"])
+    assert sorted(r["group"] for r in plan["rows"]) == ["w", "x"]
+    assert next(r for r in plan["rows"] if r["group"] == "x")["members"] == []
+    one = fleet_status.attach_plan(rec, doc, root="mz-f1-sched", target="x",
+                                   lookup=deps["lookup"])
+    assert [r["group"] for r in one["rows"]] == ["x"]
+
+
+def test_attach_plan_refuses_a_root_the_launch_did_not_make(home):
+    rec, deps = _legacy(home)
+    plan = fleet_status.attach_plan(rec, fleet.get_preset("milestone")[0], root="other-sched",
+                                    target="all", lookup=deps["lookup"])
+    assert plan["rows"] == [] and "루트" in plan["error"]
+
+
+def test_attach_is_a_persons_lists_the_rows_then_writes_them(home):
+    from claude_launcher.daemon import spawn_delegation
+    rec, deps = _legacy(home)
+    url = f"/api/fleet/launches/{rec['id']}/actions/attach"
+
+    async def scenario(client):
+        assert (await client.post(url, json={"confirm": True})).status == 403
+        agent = {actors.HEADER: actors.header_value(actors.AGENT, "mz-f1-sched")}
+        r = await client.post(url, json={"confirm": True}, headers={**COOKIE, **agent})
+        assert r.status == 403
+        assert spawn_delegation.of_launch(rec["id"]) == []
+        r = await client.post(url, json={}, headers=COOKIE)
+        body = await r.json()
+        assert r.status == 409 and body["needs_confirm"]["kind"] == "attach"
+        # every lazy group of the preset (claunch-hj97k.3 adds a verifier v)
+        rows = {x["group"]: x for x in body["needs_confirm"]["rows"]}
+        lazy = {c["id"] for c in fleet.get_preset("milestone")[0]["root"]["children"]
+                if fleet.is_lazy(c)}
+        assert set(rows) == lazy
+        w = rows["w"]
+        assert (w["workflow"], w["max"], w["members"]) == (
+            "milestone-worker-v2", 2, ["mz-f1-w1", "mz-f1-w2"])
+        assert spawn_delegation.of_launch(rec["id"]) == [], "the first press writes nothing"
+        r = await client.post(url, json={"confirm": True}, headers=COOKIE)
+        assert r.status == 200, await r.text()
+        # attached: the cap line, cap open, attach closed
+        s = await (await client.get(f"/api/fleet/launches/{rec['id']}/status")).json()
+        ws = next(x for x in s["workers"]["delegations"] if x["group"] == "w")
+        assert (ws["max"], ws["live"]) == (2, 1) and s["workers"]["why"] == ""
+        acts = {a["id"]: a for a in s["actions"]}
+        assert acts["cap"]["available"] is True and acts["attach"]["available"] is False
+        r = await client.post(url, json={"confirm": True}, headers=COOKIE)
+        assert r.status == 409, "a second attach is refused"
+    _serve_people(scenario, deps)
+    made = spawn_delegation.of_launch(rec["id"])
+    d = next(x for x in made if x["group"] == "w")
+    assert d["holder"] == "mz-f1-sched" and d["group"] == "w" and d["max"] == 2
+    assert d["created"] == ["mz-f1-w1", "mz-f1-w2"] and d["mesh"] == "mz"
+    assert d["handle"] == "f1-w{n}" and d["root_workflow"] == "milestone-scheduler-v2"
+    # the ended w2 is not a live member: one spawn of room
+    alive = lambda n: (deps["lookup"](n) or {}).get("status") not in (None, "exited")
+    got, why = spawn_delegation.match("mz-f1-sched", {"workflow": "milestone-worker-v2"},
+                                      alive=alive, run_state=lambda *_: "running")
+    assert got is not None and got["id"] == d["id"], why
+
+
+def test_cap_and_attach_name_a_lazy_group():
+    doc = json.loads(json.dumps(fleet.get_preset("milestone")[0]))
+    doc["actions"].append({"id": "cap-x", "label": "x", "run": "cap sched"})
+    assert any("cap names a spawn: lazy group" in e for e in fleet.validate(doc))
+    doc = json.loads(json.dumps(fleet.get_preset("milestone")[0]))
+    doc["actions"].append({"id": "attach-x", "label": "x", "run": "attach sched"})
+    assert any("attach names a spawn: lazy group" in e for e in fleet.validate(doc))
+    runs = {a["run"] for a in fleet.status_declaration(fleet.get_preset("milestone")[0])["actions"]}
+    assert {"cap w", "attach all"} <= runs

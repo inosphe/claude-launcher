@@ -1475,11 +1475,38 @@ globalThis.FleetPage = (() => {
      current one prefilled); a value over the workers cap comes back 409
      `needs_cap`, and the person is asked whether to raise the cap with it
      (the user's decision D1) before the same press goes again with
-     `cap: true`. A `reap` press carries `extra.session`, the worker row's. */
+     `cap: true`. A `reap` press carries `extra.session`, the worker row's.
+
+     claunch-q2f9b: a `cap` press asks for the new workers cap (the current
+     one prefilled); a value under the concurrency comes back 409
+     `needs_confirm` and goes again with `confirm: true` only when the person
+     agrees. An `attach` press first asks the server what it would write --
+     409 `needs_confirm` lists every delegation row (group, workflow, cap,
+     the workers it enrols and the ones it leaves out) -- and sends
+     `confirm: true` only after the person read that list. */
+  function attachQuestion(a, need) {
+    const lines = [`${a.label} — 루트 ${need.holder} 가 들 위임:`];
+    for (const r of need.rows || []) {
+      lines.push(`· ${r.label || r.group} (${r.group}) · ${r.workflow} · 상한 ${r.max}`);
+      lines.push(`  편입할 워커: ${(r.members || []).length ? r.members.join(", ") : "없음"}`);
+      for (const k of r.skipped || []) lines.push(`  제외: ${k.session} — ${k.why}`);
+    }
+    lines.push("", "이 위임을 붙일까?");
+    return lines.join("\n");
+  }
+
   async function pressAction(launchId, a, onBusy = () => {}, extra = {}) {
     const url = `/api/fleet/launches/${encodeURIComponent(launchId)}/actions/${encodeURIComponent(a.id)}`;
     let body = { ...extra };
-    if (a.verb === "input") {
+    if (a.verb === "cap") {
+      if (typeof prompt !== "function") return null;
+      const raw = prompt(`${a.label}\n${a.help || ""}\n\n지금 값: ${a.value ?? "-"}`, String(a.value ?? ""));
+      if (raw === null || raw.trim() === "") return null;
+      if (!/^\d+$/.test(raw.trim())) return `${a.label}: 정수가 아니다 — ${raw.trim()}`;
+      body.value = Number(raw.trim());
+    } else if (a.verb === "attach") {
+      // the server's 409 needs_confirm below is the question
+    } else if (a.verb === "input") {
       if (typeof prompt !== "function") return null;
       const raw = prompt(`${a.label}\n${a.help || ""}\n\n지금 값: ${a.value ?? "-"}`, String(a.value ?? ""));
       if (raw === null || raw.trim() === "") return null;
@@ -1499,8 +1526,24 @@ globalThis.FleetPage = (() => {
       if (typeof confirm === "function" && confirm(q)) got = await call(url, "POST", { ...body, cap: true });
       else { onBusy(""); return `${a.label}: 바꾸지 않음 — 워커 상한 ${need.max}`; }
     }
+    const sure = !got.ok && got.status === 409 && got.body.needs_confirm;
+    if (sure) {
+      const q = sure.kind === "attach" ? attachQuestion(a, sure)
+        : `워커 상한 ${sure.value} 은 동시 진행 ${sure.concurrency} 보다 낮다.\n`
+          + `동시 진행 범위를 받을 워커가 모자라면 새 워커는 승인 카드로 간다. 그래도 ${sure.value} 로 바꿀까?`;
+      if (typeof confirm === "function" && confirm(q)) got = await call(url, "POST", { ...body, confirm: true });
+      else { onBusy(""); return `${a.label}: 바꾸지 않음`; }
+    }
     onBusy("");
     if (!got.ok) return `${a.label}: ${got.body.error || `HTTP ${got.status}`}`;
+    if (a.verb === "cap" && got.body.cap) {
+      const c = got.body.cap;
+      return `${a.label}: ${c.max}` + (c.over ? ` · 살아 있는 워커 ${c.live} 은 그대로(초과 ${c.over}) — 새 워커는 승인 카드` : "");
+    }
+    if (a.verb === "attach") {
+      const made = got.body.delegations || [];
+      return `${a.label}: ${made.map(d => `${d.group} 상한 ${d.max} · 편입 ${(d.created || []).length}`).join(", ") || "붙인 위임 없음"}`;
+    }
     if (got.body.cap) return `${a.label}: 반영됨 · 워커 상한 ${got.body.cap.max}`;
     if (a.verb === "reap") return `${a.label}: ${extra.session} ${got.body.winding_down ? "정리 요청 뒤 종료" : "종료"}`;
     return `${a.label}: 반영됨`;
@@ -1687,10 +1730,16 @@ globalThis.FleetPage = (() => {
     const box = node("section", "fl-st-block");
     box.setAttribute("aria-label", "워커");
     box.appendChild(node("h3", "fl-step", "워커"));
-    const live = (W.delegations || []).length
-      ? `위임 상한 ${W.max} · 살아 있음 ${W.live} · 여유 ${W.room ?? "-"}`
-      : "위임 없음 — 워커는 승인 카드로만 생긴다";
-    box.appendChild(node("p", "fl-muted", `${live} · 동시 진행 ${W.concurrency ?? "-"}`));
+    // claunch-q2f9b: the cap line stands on its own, always -- with the
+    // reason when there is no cap -- and the concurrency is the next line.
+    const room = W.over ? `여유 0(초과 ${W.over})` : `여유 ${W.room ?? "-"}`;
+    const capLine = (W.delegations || []).length
+      ? `워커 상한 ${W.max} · 살아 있음 ${W.live} · ${room}`
+      : `워커 상한: 없음 — ${W.why || "이 launch 에는 위임이 없어 새 워커는 모두 승인 카드"}`;
+    const cl = node("p", W.over ? "fl-st-alert" : "fl-muted", capLine);
+    cl.setAttribute("aria-label", "워커 상한");
+    box.appendChild(cl);
+    box.appendChild(node("p", "fl-muted", `동시 진행 ${W.concurrency ?? "-"}`));
     const reaps = (actions || []).filter(a => a.verb === "reap");
     for (const w of W.rows || []) {
       const row = node("div", "fl-st-session");
