@@ -148,9 +148,12 @@ let pollOk = false, pollWhy = "";
   else if (to < 0) pollWhy = "no cacheRows write in the poll";
   else {
     const build = body.slice(from, to + "cacheRows;".length);
+    /* `partial` is the roster's "not the whole fleet yet" flag
+       (claunch-fa83c.2): a partial answer keeps every row it does not list.
+       This harness is about the order, so it runs the whole-answer branch. */
     const run = new Function(
       "incoming", "ended", "sessionsCache", "matchesPollState",
-      "railSortByOrder",
+      "railSortByOrder", "partial",
       `${build}\nreturn sessionsCache;`
     );
     /* A cached archived row the poll does not own, and one that does (it
@@ -163,7 +166,7 @@ let pollOk = false, pollWhy = "";
     const rows = run(
       [LIVE_NEW, LIVE_OLD], [ENDED_MID],
       [archived, owned], (s) => !s.archived_at,
-      railSortByOrder
+      railSortByOrder, false
     );
     check("the poll writes the cache in creation order, ended rows mixed in",
       names(rows),
