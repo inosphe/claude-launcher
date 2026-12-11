@@ -747,6 +747,13 @@ def restart_state(session, *, boot_restoring: bool = False,
         and actor.get("reason") == "restart")
     exited = getattr(session, "exited", False)
     failed = bool(getattr(session, "failed_at", None))
+    # ``restore_failed`` is the current pass's list, and the pass clears it
+    # only when it starts again: a name that failed an hour ago and was
+    # revived since is still on it. The list means "this boot has not
+    # relaunched this name" only while this boot is restoring, which is
+    # exactly when the phase says so -- after that a stale name must not
+    # turn an ordinary later crash or hold into "restore failed".
+    boot_failed_now = bool(boot_failed and boot_restoring)
     # An ending comes before a pending relaunch: a record whose relaunch this
     # boot already failed is finished, whatever marker it still carries. Both
     # restart-backed failures land here -- a queued record whose relaunch
@@ -755,7 +762,7 @@ def restart_state(session, *, boot_restoring: bool = False,
     # whose record ``_retire`` keeps the registry's ``delayed_at``). The
     # restart fact is the ender or the pass's own list; ``failed_at`` alone
     # is an ordinary crash and stays off the axis.
-    if exited and (failed or boot_failed) and (ended_for_restart or boot_failed):
+    if exited and (failed or boot_failed_now) and (ended_for_restart or boot_failed_now):
         return RESTART_FAILED
     # ``delayed_at`` is written only by the boot's restore queue
     # (manager._defer_restore) and by a PTY-host relaunch's own queue, so its

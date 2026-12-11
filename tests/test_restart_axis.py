@@ -133,6 +133,17 @@ TABLE = [
     ("a queued relaunch that raised, after the boot is ready",
      {"exited": True, "failed_at": T0, "ended_by": dict(RESTART_ACTOR)},
      {}, RESTART_FAILED),
+    # -- a stale name from this boot's failed list (third review, s7531-a) --
+    # ``restore_failed`` is only cleared when the pass starts again, so a
+    # name it failed an hour ago -- revived since -- is still on it. Once
+    # the boot is ready that list no longer means "this boot owes it".
+    ("a stale failed name whose session crashed later",
+     {"exited": True, "failed_at": T0}, {"boot_failed": True}, RESTART_NONE),
+    ("a stale failed name a person put on hold",
+     {"exited": True, "held_at": T0}, {"boot_failed": True}, RESTART_NONE),
+    ("a stale failed name, while this boot still restores",
+     {"exited": True}, {"boot_restoring": True, "boot_failed": True},
+     RESTART_FAILED),
     # A live session that is merely being woken is running, and nothing on
     # this axis may say otherwise.
     ("a live session with a wake in flight", {"exited": False}, {"waking": True},
