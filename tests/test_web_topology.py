@@ -1135,6 +1135,8 @@ BROWSER_CHECKS = [
         "mobilefab_browser.cjs",
         "phonetabs_browser.cjs",
         "paneoverlay_browser.cjs",
+        "mobilepanerow_browser.cjs",
+        "framegroup_browser.cjs",
         "railroleline_browser.cjs",
         "sessionresources_browser.cjs",
         "sessview_browser.cjs",

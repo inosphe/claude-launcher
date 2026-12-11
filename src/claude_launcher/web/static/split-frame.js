@@ -4,10 +4,13 @@
    used to draw its own top edge, so only the conversation pane had ⤢ and ×;
    the frame gives every kind the same head row:
 
-     [lead ............................ ☐ float ⤢ ×]
+     [group | lead .................... ☐ float ⤢ ×]
      [body                                          ]
      [                                         grip ]
 
+   group  the session's other panes as tabs (claunch-u7mcb.3): empty and
+          hidden until the page fills it (app.js frameGroupPaint draws it in
+          the docked column only), so a frame with no group is as before
    lead   the pane's name (the header button's label), or whatever the pane
           puts there instead -- the conversation pane's tabs
    ☐ float  turns floating mode on (claunch-xkw8o/-arhf5): every open pane
@@ -78,6 +81,13 @@ globalThis.SplitFrame = (() => {
     const root = node("div", "split-frame");
     if (opts.kind) root.dataset.kind = opts.kind;
     const head = node("div", "split-frame-head");
+    // The group's tabs sit before the lead, outside it: the conversation pane
+    // replaces the lead's children with its own tabs (talk-pane.js), and the
+    // group must survive that.
+    const group = node("div", "split-frame-group");
+    group.setAttribute("role", "tablist");
+    group.setAttribute("aria-label", "panes");
+    group.hidden = true;
     const lead = node("div", "split-frame-lead");
     if (opts.title) lead.append(node("span", "split-frame-title", opts.title));
     const ctl = node("div", "split-frame-ctl");
@@ -108,7 +118,7 @@ globalThis.SplitFrame = (() => {
     shut.title = "close this pane — the terminal takes the column back";
     shut.setAttribute("aria-label", "close");
     ctl.append(scaleWrap, floatWrap, big, shut);
-    head.append(lead, ctl);
+    head.append(group, lead, ctl);
     const body = node("div", "split-frame-body");
     const grip = node("div", "split-frame-grip");
     grip.title = "drag to resize the floating pane";
@@ -144,7 +154,7 @@ globalThis.SplitFrame = (() => {
     }
 
     const frame = {
-      root, head, lead, body, grip,
+      root, head, group, lead, body, grip,
       max: () => max,
       float: () => float,
       scale: () => scale,

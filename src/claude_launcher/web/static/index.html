@@ -195,6 +195,18 @@
     </div>
   </div>
 
+  <!-- The phone's pane row (claunch-u7mcb.2): one line under the top bar that
+       names every pane this session can open, so a phone switches without
+       opening ⋯ and walking a menu group. A press opens that pane over the
+       terminal; a second press on the same tab closes it (togglePhonePane
+       already carries open, close, swap and the one history entry that makes
+       Back close the pane). It sits OUTSIDE #main for the same reason
+       #mobile-notice-row does — the pane overlay measures the terminal inside
+       #main and would not see this row. Filled by noticePaneRowPaint(); a
+       desktop draws nothing here, its panes are buttons in #term-header. -->
+  <div id="mobile-pane-row" class="hidden" role="tablist"
+       aria-label="pane 전환"></div>
+
   <!-- The phone's notice line (claunch-u7mcb B): a phone draws no corner
        cards — its notification surface is the panel — so this one row under
        the bar stands in their place. It says how many requests are waiting

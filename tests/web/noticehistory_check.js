@@ -334,7 +334,7 @@ function build(opts) {
     " NOTICE_SOURCES, gatePending, gateHistoryOpen, noticeSourceSet, noticePanelPaint," +
     " noticeSettingsToggle, noticeBellPaint, noticeSourceOf, noticeGateRefresh," +
     " noticeAgesPaint, gateHistorySettle, gateSeenAt, gateHistoryOpened," +
-    " noticeCursorMove, noticeCursorKeyOf, noticeCursorIndex, noticeStripCards," +
+    " noticeCursorMove, noticeCursorKeyOf, noticeCursorIndex, noticeStripCards, dismissNotice," +
     " noticePhoneRowPaint, noticePhoneRowHidden," +
     " gateRemind, gateRemindOf, gateRemindDown, gateRemindLabel, gateRemindClear," +
     " noticeRemindPaint, gateCardAside, NOTICE_REMIND_CHOICES, gateUnhide, gateHide," +
@@ -3898,6 +3898,32 @@ function gotoRec(rec) {
     check("back from the first card wraps to the last, so a press always answers",
           w.api.noticeCursorIndex(w.api.noticeStripCards()) === 2,
           w.api.noticeCursorIndex(w.api.noticeStripCards()));
+    // The cursor's card leaving keeps the cursor at its place (claunch-u7mcb.5,
+    // user th-45d639: answering the card at 2/18 went back to 1/17). On the
+    // second of three, the cursor goes to the card that was third, now second.
+    // The checks above leave the cursor on the last card; one press wraps it
+    // to the first, two more walk it to the third, one back to the second.
+    w.api.noticeCursorMove(1);
+    w.api.noticeCursorMove(1);
+    w.api.noticeCursorMove(1);
+    const third = w.api.noticeCursorKeyOf();
+    w.api.noticeCursorMove(-1);
+    const second = w.api.noticeCursorKeyOf();
+    check("the walk put the cursor on the second card",
+          w.api.noticeCursorIndex(w.api.noticeStripCards()) === 1 && second !== third,
+          [second, third]);
+    w.api.dismissNotice(second);
+    check("the cursor's card leaving hands the cursor to the card now at its place",
+          w.api.noticeCursorKeyOf() === third
+            && w.api.noticeCursorIndex(w.api.noticeStripCards()) === 1,
+          [w.api.noticeCursorKeyOf(), third]);
+    // The last card leaving hands it to the one before.
+    w.api.dismissNotice(third);
+    check("the last card leaving hands the cursor to the one before",
+          w.api.noticeStripCards().length === 1
+            && w.api.noticeCursorKeyOf() !== null
+            && w.api.noticeCursorIndex(w.api.noticeStripCards()) === 0,
+          w.api.noticeCursorKeyOf());
     // The old send-to-back press is gone from the CODE, and with it the map it
     // wrote: the order has one author now. The comments still name it, which
     // is why this strips them before looking.
@@ -3955,7 +3981,8 @@ function gotoRec(rec) {
           w.api.noticePhoneRowHidden() === false, w.api.noticePhoneRowHidden());
     check("and the source keeps the phone's line and hides the strip there",
           /mobile-notice-row/.test(html) &&
-            /@media \(max-width: 600px\)[\s\S]{0,220}#notices, #notice-head \{ display: none; \}/.test(css),
+            // 820px is MOBILE_MQ's step, where #mobile-top takes over (claunch-u7mcb.4).
+            /@media \(max-width: 820px\) \{\s*#notices, #notice-head \{ display: none; \}/.test(css),
           null);
   }
 

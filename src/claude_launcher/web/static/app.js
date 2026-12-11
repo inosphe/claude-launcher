@@ -9856,6 +9856,10 @@ function syncSessionResourceButtons() {
     if (cli.classList.contains("has-pending") !== (waiting > 0))
       cli.classList.toggle("has-pending", waiting > 0);
   }
+  // The two tab rows (phone row, docked frame's group) copy these buttons'
+  // shown state and lights, so they follow the same pass (claunch-u7mcb.3).
+  if (typeof noticePaneRowPaint === "function") noticePaneRowPaint();
+  if (typeof frameGroupPaint === "function") frameGroupPaint();
 }
 
 /* Session threads (threads-pane.js, daemon/threads_api.py, claunch-doj98):
@@ -33261,6 +33265,10 @@ function syncSplitPane() {
   document.body.classList.toggle("term-split", up);
   document.body.classList.toggle("split-float", float);
   document.body.classList.toggle("split-phone", phone);
+  // The phone's pane row marks the open pane; repaint it on every open/close.
+  if (typeof noticePaneRowPaint === "function") noticePaneRowPaint();
+  // The docked frame's group tabs follow the same open/close (claunch-u7mcb.3).
+  if (typeof frameGroupPaint === "function") frameGroupPaint();
   // Every kind of pane enlarges: ⤢ sits in the frame they all share. A
   // floating window is not in the column, so it has nothing to enlarge into.
   const max = up && remembered.max;
@@ -33388,6 +33396,10 @@ function syncSplitPane() {
     for (const kind of paneKinds()) closeSplitKind(kind);
     closeSessionWindow();
   }
+  // The docked frame now exists (openSplit, dockFromFloat): give it its group
+  // tabs (claunch-u7mcb.3). The call above, before the panes moved, drew the
+  // frames that were already there.
+  if (typeof frameGroupPaint === "function") frameGroupPaint();
   // The pane takes height off the terminal and gives it back, and no resize
   // event announces that — same deal as the detail rail docking beside it.
   // Floating moves the terminal into a window of its own (openSessionWindow
@@ -79972,7 +79984,7 @@ let noticeSeq = 0;
    named here; the card never grows to reach it), and a modal's head is not
    part of this stack either. */
 const NOTICE_BARS = [
-  "#mobile-top", "#session-tabs", "#term-header",
+  "#mobile-top", "#mobile-pane-row", "#mobile-notice-row", "#session-tabs", "#term-header",
   "#term-fatal-row", "#term-landing-row", "#term-subproc-row", "#mobile-landing-row",
   "#term-queued", "#term-window", "#term-timers", "#term-procs",
   "#term-cflow",
@@ -80350,7 +80362,7 @@ function noticeHeadCursorPaint() {
    숨길수 있는 기능을 만들어줘」).
 
    A phone draws no corner cards (style.css hides #notices and #notice-head
-   at 600px), so this row is the whole of the phone's notice surface outside
+   at 820px, the MOBILE_MQ step), so this row is the whole of the phone's notice surface outside
    the panel: the count of what is waiting, and one press that opens the
    panel. The × puts the row away and the choice is kept per browser like
    mute and the fold switch — but a request the reader has not seen brings
@@ -80485,6 +80497,115 @@ function noticePhoneRowPaint() {
   hide.setAttribute("aria-label", hide.title);
   hide.addEventListener("click", () => noticePhoneRowSetHidden(true));
   row.appendChild(hide);
+}
+
+/* The session's panes as tabs, for the two rows that draw them: the phone's
+   pane row under the top bar (claunch-u7mcb.2) and the group tabs on the
+   docked pane's frame head (claunch-u7mcb.3). The header's pane buttons are
+   the list (HEADER_PANES): the talk panes (chat, threads, qa) first, the rest
+   in header order. The briefing strip is no pane. A hidden button means this
+   session cannot show that pane (qa without a door, chart, fleet on a plain
+   session) — a tab row offers only what the desktop head offers. Each entry
+   carries the header button, so a row can copy its lights (has-resource,
+   has-news) as well as its label. */
+const PANE_TAB_LIGHTS = ["has-resource", "has-news"];
+function paneTabList() {
+  const TALK = ["chat", "threads", "qa"];
+  const rank = (kind) => (TALK.includes(kind) ? TALK.indexOf(kind) : TALK.length);
+  return Object.entries(HEADER_PANES)
+    .filter(([id]) => id !== "term-brief")
+    .map(([id, kind], i) => ({ id, kind, i, btn: $(id) }))
+    .filter((p) => !!p.btn && !p.btn.classList.contains("hidden"))
+    .sort((a, b) => rank(a.kind) - rank(b.kind) || a.i - b.i)
+    .map((p) => {
+      // The label is the header button's word without its glyph ("⬒ run" → "run").
+      const full = (SPLIT_PANES[p.kind] && SPLIT_PANES[p.kind].title)
+        || (p.btn.textContent || "").trim() || p.kind;
+      const lights = PANE_TAB_LIGHTS.filter((c) => p.btn.classList.contains(c));
+      return { ...p, full, label: full.replace(/^\S+\s+/, ""), lights };
+    });
+}
+
+/* One tab of either row. `onPress` is the row's own path: the phone row goes
+   through togglePhonePane, the frame's group through toggleSplitPane. */
+function paneTabButton(cls, p, active, onPress) {
+  const b = el("button", cls, p.label);
+  b.type = "button";
+  b.dataset.pane = p.kind;
+  b.setAttribute("role", "tab");
+  b.setAttribute("aria-selected", String(active));
+  b.title = p.btn.title || p.full;
+  for (const c of p.lights) b.classList.add(c);
+  b.addEventListener("click", onPress);
+  return b;
+}
+
+/* The phone's pane row (claunch-u7mcb.2): one tab per pane this session can
+   open (paneTabList). A press goes through togglePhonePane, so open, close,
+   swap between panes and the single history entry that makes Back close the
+   pane are all the code that already served the ⋯ menu. The active tab
+   follows phonePaneShown(), so the row says which pane is up and closes the
+   one it names on a second press. */
+function noticePaneRowPaint() {
+  const row = $("mobile-pane-row");
+  if (!row || !row.classList) return;
+  const name = currentName;
+  const active = typeof phonePaneShown === "function" && phonePaneShown()
+    ? (typeof phonePane !== "undefined" && phonePane ? phonePane.kind : null)
+    : null;
+  const panes = paneTabList();
+  const up = !!name && panes.length > 0;
+  row.classList.toggle("hidden", !up);
+  if (!up) return;
+  const sig = [name, active,
+    panes.map((p) => p.kind + ":" + p.lights.join("+")).join(",")].join("|");
+  if (row.__paneSig === sig) return;
+  row.__paneSig = sig;
+  row.replaceChildren();
+  for (const p of panes) {
+    row.appendChild(paneTabButton("mobile-pane-tab", p, p.kind === active,
+      () => togglePhonePane(currentName, p.kind)));
+  }
+}
+
+/* The docked pane's group tabs (claunch-u7mcb.3): the frame head of the pane
+   in the column lists the session's other panes, so a reader switches from
+   one to another without going back up to the header. A press is the header
+   button's own path (toggleSplitPane), so in the column it swaps the docked
+   pane, and on the active tab it closes it as the header button does. The
+   tabs wear the header buttons' lights.
+   Only the docked column draws it: a floating window stands for one kind (a
+   press there would open another window, which the header already does) and
+   the phone has its own row (#mobile-pane-row). While the conversation pane
+   is docked its own tabs (threads, QA, both) sit in the lead, so the group
+   leaves those two out rather than naming them twice. */
+function frameGroupPaint() {
+  if (typeof splitPanes === "undefined" || !splitPanes) return;
+  const body = document.body;
+  const docked = !!body && body.classList.contains("term-split")
+    && !body.classList.contains("split-phone");
+  for (const rec of splitPanes.values()) {
+    const group = rec.frame && rec.frame.group;
+    if (!group) continue;
+    const show = docked && !rec.win;
+    if (!show) {
+      if (!group.hidden) { group.hidden = true; group.replaceChildren(); group.__paneSig = ""; }
+      continue;
+    }
+    const talk = typeof isTalkPane === "function" && isTalkPane(rec.kind);
+    const panes = paneTabList()
+      .filter((p) => !(talk && (p.kind === "threads" || p.kind === "qa")));
+    const sig = [rec.kind,
+      panes.map((p) => p.kind + ":" + p.lights.join("+")).join(",")].join("|");
+    group.hidden = panes.length === 0;
+    if (group.__paneSig === sig) continue;
+    group.__paneSig = sig;
+    group.replaceChildren();
+    for (const p of panes) {
+      group.appendChild(paneTabButton("split-frame-tab", p, p.kind === rec.kind,
+        () => toggleSplitPane(p.kind)));
+    }
+  }
 }
 
 function noticeSetMuted(on) {
@@ -80860,10 +80981,18 @@ function dismissNotice(key, opts) {
     }
     return;
   }
+  // The cursor must not stay on a card that is gone, and it must not jump to
+  // the top either (claunch-u7mcb.5, user th-45d639: answering the card at
+  // 2/18 went back to 1/17). It takes the card now at the same place — the
+  // one after, or the one before when this was the last — so 2/18 reads 2/17.
+  // Read while this card is still in `notices`: noticeKeyOf needs it there.
+  if (noticeCursorKey === key) {
+    const cards = noticeStripCards();
+    const at = cards.indexOf(rec.node);
+    const heir = at < 0 ? null : (cards[at + 1] || cards[at - 1] || null);
+    noticeCursorKey = heir ? (noticeKeyOf(heir) ?? null) : null;
+  }
   notices.delete(key);
-  // The cursor must not stay on a card that is gone: noticeCursorIndex falls
-  // back to the top, which is where the card behind this one now is.
-  if (noticeCursorKey === key) noticeCursorKey = null;
   if (rec.timer) clearTimeout(rec.timer);
   // Marked, not only removed: a card still held by noticeCardAdd is not on
   // the page yet, and the release that puts held cards up must not revive
@@ -81719,8 +81848,9 @@ function noticeCursorIndex(cards) {
   if (!cards.length) return -1;
   const i = cards.findIndex((c) => noticeKeyOf(c) === noticeCursorKey);
   if (i >= 0) return i;
-  // The card the reader was on left (answered, dismissed, settled): stay where
-  // the eye is — the same place in the list, not the top.
+  // No cursor yet, or its card left with no card beside it: the first card.
+  // A card that leaves with neighbours hands the cursor to the one at its
+  // place (dismissNotice, claunch-u7mcb.5).
   return 0;
 }
 
@@ -83649,6 +83779,11 @@ function noticeBellPaint() {
   // same poll, so it is repainted here rather than on a second schedule: one
   // place that knows a count moved (claunch-u7mcb B).
   if (typeof noticePhoneRowPaint === "function") noticePhoneRowPaint();
+  // The pane row lists panes, not counts, but it is drawn from the same poll
+  // as the bell and changes when a session's panes do (a new kind, a pane
+  // closed from here) — one schedule keeps the two rows from disagreeing.
+  if (typeof noticePaneRowPaint === "function") noticePaneRowPaint();
+  if (typeof frameGroupPaint === "function") frameGroupPaint();
   for (const id of NOTICE_BELL_IDS) {
     const bell = $(id);
     if (!bell) continue;
