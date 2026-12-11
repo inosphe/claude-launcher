@@ -207,10 +207,117 @@ const ask = (id) => ({
     assert.equal(c.pos, "2/3 · 3 unread", `the press moves the position: ${JSON.stringify(c)}`);
     assert.equal(c.onCard, 1, `and the mark moves with it: ${JSON.stringify(c)}`);
     assert.deepEqual(await order(), arrival, "the order did not move");
+    // ---- and the LAYOUT follows the cursor (claunch-u7mcb.1.1) ----------
+    // The press above moved the mark; until now it did not move the card.
+    // The stack drew by DOM position, so `2/3` still showed the first card
+    // and the reader saw the number change and nothing else (user th-45d639:
+    // 「7일때와 8일때가 똑같은 메시지야」). app.js marks the cursor card
+    // `promoted`, the next two `edge`, the rest `off`, and style.css draws
+    // that. This reads what is drawn, not what is marked: the one card with
+    // its text showing is the one at the cursor's position.
+    // The card's × must stay the compact button it was. A promoted card is a
+    // flex container, and `float: right` does nothing on a flex item, so the
+    // press stretched across the card's whole width — measured 314 of 340px,
+    // over the title, and its handler is gateDelete (permanent), not the
+    // body's dismiss (s7528-c, th-7efe6e). What matters is that a press in
+    // the card's top band does not land on it.
+    const closeButton = (id) => page.evaluate((want) => {
+      const n = [...document.querySelectorAll("#notices > .notice")]
+        .find((c) => (c.textContent.match(/ask-\d/) || [""])[0] === want);
+      if (!n) return null;
+      const b = n.querySelector(".notice-close");
+      if (!b) return { missing: true };
+      const br = b.getBoundingClientRect(); const cr = n.getBoundingClientRect();
+      // A point in the card's top band, horizontally centred — where a reader
+      // would press the card's body, not the ×.
+      const x = Math.round(cr.left + cr.width / 2);
+      const y = Math.round(br.top + br.height / 2);
+      const at = document.elementFromPoint(x, y);
+      return {
+        btnW: Math.round(br.width), cardW: Math.round(cr.width),
+        share: Math.round((br.width / cr.width) * 100),
+        hit: at ? (at.className || at.tagName).toString() : null,
+        hitsClose: !!(at && at.closest && at.closest(".notice-close")),
+      };
+    }, id);
+    const drawn = () => page.evaluate(() => {
+      const rows = [...document.querySelectorAll("#notices > .notice")].map((n) => {
+        const r = n.getBoundingClientRect(); const cs = getComputedStyle(n);
+        const title = n.querySelector(".notice-title");
+        const tr = title ? title.getBoundingClientRect() : null;
+        return {
+          id: (n.textContent.match(/ask-\d/) || [""])[0],
+          h: Math.round(r.height), top: Math.round(r.top),
+          order: cs.order, shown: cs.display !== "none",
+          text: title ? getComputedStyle(title).visibility : "?",
+          // A card can be `display: flex` with its text `visible` and still be
+          // clipped to a 7px edge: the stack rule above sets `height: 7px` on
+          // `nth-child(n+2)` and a promoted card that sits at DOM position 2
+          // or later keeps that height unless its own rule sets one
+          // (s7528-c, th-7efe6e). So measure what a reader sees: the card's
+          // own height, and whether the title fits inside it.
+          clipped: !!tr && tr.bottom > r.bottom + 1,
+        };
+      }).filter((r) => r.shown);
+      rows.sort((a, b) => a.top - b.top);
+      return { open: rows.filter((r) => r.text === "visible").map((r) => r.id),
+               edges: rows.filter((r) => r.text !== "visible").length,
+               rows };
+    });
+    // The card the cursor names must be a whole card wherever it sits in the
+    // strip, not just in the first DOM slot.
+    const assertOpenWhole = (d, id, where) => {
+      const row = d.rows.find((r) => r.id === id);
+      assert.ok(row, `${where}: the ${id} card is drawn: ${JSON.stringify(d)}`);
+      assert.ok(row.h > 40, `${where}: ${id} is a whole card, not an edge: ${JSON.stringify(row)}`);
+      assert.equal(row.clipped, false,
+        `${where}: ${id}'s title fits inside the card: ${JSON.stringify(row)}`);
+    };
+    // The scenario above ended mid-list, so put the cursor on the first card
+    // before measuring the layout — these checks start from 1/3. Done
+    // unconditionally: an earlier version skipped it when the strip already
+    // looked right, and a mutation then failed on the position instead of on
+    // the layout it was meant to catch.
+    await page.evaluate(() => noticeCursorSet(noticeKeyOf(noticeStripCards()[0])));
+    await settle();
+    c = await cursor();
+    assert.equal(c.pos, "1/3 · 3 unread", `cursor reset to the first card: ${JSON.stringify(c)}`);
+    let d = await drawn();
+    assert.deepEqual(d.open, ["ask-3"],
+      `cursor 1/3 opens the first card: ${JSON.stringify(d)}`);
+    assert.equal(d.edges, 2, `with two edges under it: ${JSON.stringify(d)}`);
+    assertOpenWhole(d, "ask-3", "cursor 1/3 (DOM slot 1)");
+    await page.locator("#notice-head-next").click();
+    await settle();
+    c = await cursor(); d = await drawn();
+    assert.equal(c.pos, "2/3 · 3 unread", `the press moves the position: ${JSON.stringify(c)}`);
+    assert.equal(c.onCard, 1, `and the mark moves with it: ${JSON.stringify(c)}`);
+    assert.deepEqual(d.open, ["ask-2"],
+      `and the LAYOUT opens the card at 2/3, not the newest: ${JSON.stringify(d)}`);
+    assertOpenWhole(d, "ask-2", "cursor 2/3 (DOM slot 2)");
+    // The × on the promoted card must stay compact and must not catch a press
+    // meant for the card (its handler deletes the notification for good).
+    const cb = await closeButton("ask-2");
+    assert.ok(cb && !cb.missing, `the promoted card carries its × press: ${JSON.stringify(cb)}`);
+    assert.ok(cb.btnW < 40,
+      `the × stays a compact button, not a full-width band: ${JSON.stringify(cb)}`);
+    assert.equal(cb.hitsClose, false,
+      `a press on the card's top band does not land on ×: ${JSON.stringify(cb)}`);
+    await page.locator("#notice-head-next").click();
+    await settle();
+    c = await cursor(); d = await drawn();
+    assert.equal(c.pos, "3/3 · 3 unread", `and on to the last: ${JSON.stringify(c)}`);
+    assert.deepEqual(d.open, ["ask-1"],
+      `the oldest card is opened when the cursor reaches it: ${JSON.stringify(d)}`);
+    assertOpenWhole(d, "ask-1", "cursor 3/3 (DOM slot 3)");
     await page.locator("#notice-head-prev").click();
     await settle();
     c = await cursor();
-    assert.equal(c.pos, "1/3 · 3 unread", `and back again: ${JSON.stringify(c)}`);
+    assert.equal(c.pos, "2/3 · 3 unread", `and back again: ${JSON.stringify(c)}`);
+    await page.locator("#notice-head-prev").click();
+    await settle();
+    c = await cursor();
+    assert.equal(c.pos, "1/3 · 3 unread", `and once more to the first: ${JSON.stringify(c)}`);
     // Wrapping: back from the first goes to the last, so a press always answers.
     await page.locator("#notice-head-prev").click();
     await settle();
@@ -227,6 +334,13 @@ const ask = (id) => ({
       `a new card above moves the index but not the card: ${JSON.stringify(c)}`);
     assert.equal((await order())[0], "ask-9", "the arrival is on top");
     assert.equal(c.onCard, 3, `and the cursor is still on ask-1: ${JSON.stringify(c)}`);
+    // The layout followed it too: the new arrival is at the top of the list
+    // but NOT drawn, and ask-1 is still the card on screen (claunch-u7mcb.1.1).
+    d = await drawn();
+    assert.deepEqual(d.open, ["ask-1"],
+      `a new arrival above does not take the screen from ask-1: ${JSON.stringify(d)}`);
+    assert.ok(!d.rows.some((r) => r.id === "ask-9"),
+      `ask-9 is below the fold (off): ${JSON.stringify(d)}`);
     // Neither the strip nor the press writes storage: the cursor is where the
     // reader is looking, not a preference (and the old order key is gone).
     assert.equal(await page.evaluate(() => localStorage.getItem("claunch.noticeDeferred")), null,
@@ -363,12 +477,22 @@ const ask = (id) => ({
     // Opening it is the header's press, and it brings the rest back.
     await page.locator("#notice-head-fold").click();
     await settle();
-    const opened = await one.evaluate((n) => ({
-      folded: n.classList.contains("folded"),
-      hide: !!n.querySelector(".gate-hide")?.getClientRects().length,
-    }));
-    assert.deepEqual(opened, { folded: false, hide: true },
+    const opened = await one.evaluate((n) => {
+      const fold = n.querySelector(".notice-fold");
+      return {
+        folded: n.classList.contains("folded"),
+        hide: !!n.querySelector(".gate-hide")?.getClientRects().length,
+        // The switch promises "the cards are open". A body clamp that does not
+        // read the fold state would leave the promoted card cut to two lines
+        // while every other card opened (s7528-c, th-7efe6e).
+        foldH: fold ? Math.round(fold.getBoundingClientRect().height) : 0,
+        foldScrollH: fold ? Math.round(fold.scrollHeight) : 0,
+      };
+    });
+    assert.deepEqual({ folded: opened.folded, hide: opened.hide }, { folded: false, hide: true },
       "the header's switch opens the card and everything is back");
+    assert.ok(opened.foldH > 100 || opened.foldH >= opened.foldScrollH - 2,
+      `an open card's body is not clamped: ${JSON.stringify(opened)}`);
     // And closing it again from the same press.
     await page.locator("#notice-head-fold").click();
     await settle();

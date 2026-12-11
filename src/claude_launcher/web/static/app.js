@@ -81597,6 +81597,27 @@ function noticeCursorPaint() {
     // toggle; the real elements have both.
     if (card.classList && typeof card.classList.toggle === "function") {
       card.classList.toggle("cursor", n === i);
+      // The strip's layout follows the cursor (claunch-u7mcb.1.1, user
+      // th-45d639: the header showed `7/21` and `8/21` over the same card).
+      // The stack used to draw by DOM position alone — only the newest card
+      // whole, every other card a 7px edge — so moving the cursor changed the
+      // number and nothing else. These three classes are what the strip's
+      // `@media (min-width: 601px)` block draws by (style.css): the cursor
+      // card whole and on top, the next two as edges under it, the rest not
+      // drawn. The arrival order and `N/M` are untouched; only the drawing
+      // order changes (`order: -1`), so the card at position N is the card
+      // the header names.
+      card.classList.toggle("promoted", n === i);
+      card.classList.toggle("edge", n > i && n <= i + 2);
+      // The second edge is narrower than the first, the shape the stack had
+      // before it followed the cursor (claunch-y0qry). Two classes rather
+      // than `:nth-child`, because the two edges are the cursor's neighbours
+      // and not fixed DOM positions.
+      card.classList.toggle("edge2", n === i + 2);
+      // Cards ABOVE the cursor go too: the promoted card is drawn at the top
+      // (`order: -1`), so one left behind would sit under it and the strip
+      // would show two whole cards. `off` covers both sides.
+      card.classList.toggle("off", n < i || n > i + 2);
     }
   });
 }
