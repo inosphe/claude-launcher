@@ -40,7 +40,8 @@ const PRESETS = [
 
 function thread() {
   return {
-    id: "th-focus1", title: "포커스 확인", status: "open", session: "s1", links: [],
+    id: "th-focus1", title: "포커스 확인", status: "open", session: "s1",
+    links: [{kind: "qa", id: "qa-abc12345", label: "QA 질문"}],
     last_seq: state.lastSeq, agent_read: state.lastSeq, user_read: state.lastSeq,
     user_unread: 0, agent_unread: 0, typed_seq: state.lastSeq, typed_skipped_to: null,
     guests: [{ session: "s2", invited_by: "user", invited_at: "2026-12-11T10:00:00+00:00",
@@ -141,7 +142,13 @@ async function focusSelectAndPoll(page) {
     const column = rowNow && rowNow.parentNode;
     const kids = column ? Array.from(column.children) : [];
     const head = column ? column.querySelector(".th-convo-head") : null;
+    const linksBox = column ? column.querySelector(".th-links") : null;
+    const list = column ? column.querySelector(".th-messages") : null;
     return {
+      // The links stay above the list while the row is held (review,
+      // claunch-w5i49: appending the kept list first put them under it).
+      linksAboveList: !!linksBox && !!list && kids.indexOf(linksBox) < kids.indexOf(list),
+      order: kids.map((c) => c.className),
       focusedBefore,
       sameSelect,
       activeTag: active && active.tagName,
@@ -196,6 +203,8 @@ async function focusSelectAndPoll(page) {
     assert.equal(r.rowDetached, false, "the row is the same node after the poll");
     assert.equal(r.removed, 0, "the row was never taken out of the document");
     assert.equal(r.headRightAbove, true, "the head still sits directly above the row");
+    assert.equal(r.linksAboveList, true,
+      `the thread's links stay above the message list while the row is held: ${r.order.join(", ")}`);
 
     assert.deepEqual(errors, [], "the page raised no errors");
     console.log("threads guest focus checks passed");
