@@ -81093,28 +81093,17 @@ function noticeCursorMove(step) {
   const cur = noticeCursorIndex(cards);
   const next = (cur + step + cards.length) % cards.length;
   noticeCursorSet(noticeKeyOf(cards[next]));
-  noticeCursorReveal();
 }
 
-/* While the panel is open on In-order the reader is watching that list, so a
-   cursor press brings its row into view there too (claunch-u7mcb B). The
-   strip stays where it is; the two surfaces show one cursor. The In-order
-   list holds every shown notice newest-first, so the row at the cursor's
-   index is the card under the cursor whenever the strip and the list agree —
-   which they do, both being the arrival order. */
-function noticeCursorReveal() {
-  const panel = $("notice-panel");
-  const body = $("notice-panel-body");
-  if (!panel || !body || !panel.classList || panel.classList.contains("hidden")) return;
-  if (noticePanelTab !== "inorder") return;
-  if (typeof body.querySelectorAll !== "function") return;
-  const cards = noticeStripCards();
-  const i = noticeCursorIndex(cards);
-  if (i < 0) return;
-  const rows = body.querySelectorAll(".notice-row");
-  const row = rows[i];
-  if (row && typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "nearest" });
-}
+/* A cursor press used to also try to scroll the matching In-order row into
+   view (a `noticeCursorReveal` the first round added). No press can reach it:
+   while the panel is open the header's arrows are not drawn
+   (`#notice-head.panel-open`), and with the panel closed the function returned
+   at its first line. Had it been reached it would have scrolled the wrong row
+   anyway — it indexed the panel's `.notice-row` list by the STRIP's card index,
+   and the two lists differ (a card muted into the waiting box, a hidden kind).
+   Removed rather than quietly kept (claunch-u7mcb.1); a reveal that follows
+   the cursor would have to pair rows with cards by key, not by index. */
 
 /* Which key the card node is held under, or undefined for a node the map
    does not know (a stub world's card). Read live rather than stamped onto

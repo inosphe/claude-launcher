@@ -3904,6 +3904,15 @@ function gotoRec(rec) {
     const code = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
     check("the send-to-back press and its stamp map are gone from the code",
           !/noticeDeferredAt|noticeCardDefer|notice-back-box/.test(code), null);
+    // The dead reveal (claunch-u7mcb.1): the first round left a function that
+    // scrolled the In-order row under the cursor, and no press could reach it
+    // — the header's arrows are hidden while the panel is open, and with the
+    // panel closed it returned at its first line. It also indexed the panel's
+    // rows by the strip's card index, which the two lists do not share. The
+    // DEFINITION is what must stay gone (a comment may still name it, which is
+    // how the removal is explained here).
+    check("the unreachable cursor reveal is gone from the code",
+          !/function noticeCursorReveal/.test(code) && !/noticeCursorReveal\(\)/.test(code), null);
     // The header's position is `3/7 · 2 unread` (user th-45d639: 「위치
     // 표시에 unread를 함께」 — a bare total reads as "all seen" while some
     // are still waiting). The stub world has no header elements, so this
