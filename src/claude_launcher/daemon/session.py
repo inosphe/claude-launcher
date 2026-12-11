@@ -721,26 +721,36 @@ def restart_state(session, *, boot_restoring: bool = False,
 
     ``boot_restoring``, ``waking`` and ``boot_failed`` are the three facts
     the record cannot carry by itself: they belong to the daemon life rather
-    than to the record. The caller reads them once per answer (the shutdown
-    flag, ``SessionManager.is_waking``, and the restore pass's own failure
-    list) rather than per row, so a fleet-sized walk does not ask the manager
-    anything.
+    than to the record. The caller reads them once per answer (the boot's own
+    phase, ``SessionManager.is_waking``, and :attr:`SessionManager.restore_failed`
+    -- a pass that failed a relaunch) rather than per row, so a fleet-sized
+    walk does not ask the manager anything.
 
     The partition stays the single answer to "what is this record" -- this
     one only adds why it is not running, and it never reports a record as
-    running or ended on its own.
+    running or ended on its own. That promise is why every branch below is
+    tied to a *restart* fact and not to the record's ending: a crash nobody
+    asked for (``failed_at`` with no restart behind it) is an ordinary
+    failure and stays off the axis, a plain hold woken by hand is a wake and
+    stays off it, and an archived record keeps its own mark (a review of
+    claunch-fa83c.1 found all three drawn as "restoring"/"restore failed").
     """
-    if waking:
-        return RESTART_WAKING
+    if getattr(session, "archived_at", None):
+        # Archived wins over every marker in the partition (session_category
+        # reads it first); it must win here too, or the row loses the
+        # "archived" word the rail draws it by.
+        return RESTART_NONE
+    # ``delayed_at`` is written only by the boot's restore queue
+    # (manager._defer_restore) and by a PTY-host relaunch's own queue, so its
+    # presence IS the restart fact: the boot owes this record a relaunch.
     if getattr(session, "delayed_at", None):
-        return RESTART_QUEUED
-    if boot_failed:
-        return RESTART_FAILED
-    if getattr(session, "failed_at", None):
+        # A relaunch in flight for a queued record is still the queue's work;
+        # a hand wake of a plain hold has no delayed_at and never gets here.
+        return RESTART_WAKING if waking else RESTART_QUEUED
+    if boot_failed and getattr(session, "exited", False) and not waking:
         return RESTART_FAILED
     actor = getattr(session, "ended_by", None) or {}
-    if (not getattr(session, "archived_at", None)
-            and getattr(session, "exited", False)
+    if (getattr(session, "exited", False)
             and isinstance(actor, dict)
             and actor.get("kind") == "daemon"
             and actor.get("reason") == "restart"

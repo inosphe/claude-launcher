@@ -89,7 +89,11 @@ TABLE = [
      {"exited": True, "held_at": T0, "delayed_at": T0, "ended_by": RESTART_ACTOR},
      {"boot_restoring": True, "waking": True}, RESTART_WAKING),
     ("a queued relaunch that failed",
-     {"exited": True, "failed_at": T0}, {"boot_restoring": True}, RESTART_FAILED),
+     {"exited": True, "held_at": T0, "failed_at": T0}, {"boot_restoring": True},
+     RESTART_NONE),
+    ("a queued relaunch this boot failed",
+     {"exited": True, "held_at": T0, "failed_at": T0},
+     {"boot_restoring": True, "boot_failed": True}, RESTART_FAILED),
     ("a boot that gave up on the relaunch",
      {"exited": True, "ended_by": RESTART_ACTOR},
      {"boot_restoring": True, "boot_failed": True}, RESTART_FAILED),
@@ -98,6 +102,27 @@ TABLE = [
      {"boot_restoring": True}, RESTART_NONE),
     ("a person's hold", {"exited": True, "held_at": T0, "ended_by": RESTART_ACTOR},
      {"boot_restoring": True}, RESTART_NONE),
+    # -- the negative cases a review of claunch-fa83c.1 found (s7531-a) --
+    # None of these has a restart behind it, so none may be drawn as one:
+    # an ordinary crash read as "restore failed", a hand wake read as
+    # "restoring", an archived row losing its archived mark.
+    ("a crash nobody asked for, ended by a person",
+     {"exited": True, "failed_at": T0, "ended_by": {"kind": "user"}},
+     {"boot_restoring": True}, RESTART_NONE),
+    ("a crash nobody asked for, no ender recorded",
+     {"exited": True, "failed_at": T0}, {"boot_restoring": True}, RESTART_NONE),
+    ("an archived crash", {"exited": True, "failed_at": T0, "archived_at": T0},
+     {"boot_restoring": True}, RESTART_NONE),
+    ("a plain hold woken by hand",
+     {"exited": True, "held_at": T0, "ended_by": {"kind": "user"}},
+     {"boot_restoring": True, "waking": True}, RESTART_NONE),
+    ("a live session in a boot's failed list",
+     {"exited": False}, {"boot_restoring": True, "boot_failed": True},
+     RESTART_NONE),
+    # A live session that is merely being woken is running, and nothing on
+    # this axis may say otherwise.
+    ("a live session with a wake in flight", {"exited": False}, {"waking": True},
+     RESTART_NONE),
 ]
 
 

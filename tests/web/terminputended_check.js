@@ -170,6 +170,34 @@ check("only the current session's record counts",
         { name: "s1", status: "exited", pid: 100 }] })),
       FIELD.placeholder);
 
+/* --- an ended record the boot still owes a relaunch is not an ending ---
+   (claunch-fa83c.3, found by the review of s7531-a) A delayed record reads
+   exited like any other, and comingBack used to be set only by the missing
+   record branch -- so a session the restore queue was about to start kept
+   "session ended" on its line. The daemon's axis says the boot still owes
+   it a relaunch (claunch-fa83c.1). */
+for (const [state, label] of [["queued", "a delayed record in the restore queue"],
+                              ["draining", "a record the drain left for the next boot"],
+                              ["waking", "a queued relaunch in flight"]]) {
+  const text = paint({ name: "s1", ended: true, pid: 100, snapshot: null, restoring: true,
+    rows: [{ name: "s1", status: "exited", pid: 100, restart: { state, restarting: true } }] });
+  check(`${label} says coming back`, /^session is coming back/.test(text) && !/ended/.test(text),
+        text);
+  check(`...with the queued border (${state})`, classes.has("queued"));
+}
+/* ...and a failed relaunch IS an ending: that is what failed means. */
+check("a failed relaunch keeps the ended line",
+      ENDED.test(paint({ name: "s1", ended: true, pid: 100, snapshot: null, restoring: false,
+        rows: [{ name: "s1", status: "exited", pid: 100,
+                 restart: { state: "failed", restarting: true } }] })),
+      FIELD.placeholder);
+/* A record off the axis under a ready boot keeps the old reading. */
+check("an exited record off the axis under a ready boot still says ended",
+      ENDED.test(paint({ name: "s1", ended: true, pid: 100, snapshot: null, restoring: false,
+        rows: [{ name: "s1", status: "exited", pid: 100 }] })),
+      FIELD.placeholder);
+ctx.set({ restoring: false });
+
 /* --- a record the boot has not adopted yet is not an ending ------------
    (claunch-fa83c.2) A successor binds its port before it restores its fleet,
    so for a while after every restart `/api/sessions` answers without a row
