@@ -3415,6 +3415,7 @@ class Cflow2Clock:
             if not text:
                 shown += 1
                 continue
+            text = self._file_tree_request(cwd, scope, rec, driver) or text
             try:
                 session.notify(text, ttl=180.0, level="warn")
                 shown += 1
@@ -3422,6 +3423,32 @@ class Cflow2Clock:
                 log.exception("cflow2 clock: tree violation card for %r failed", driver)
                 break
         self._tree_told[key] = shown
+
+    #: Set by the daemon's boot to its :class:`.tree_requests.TreeRequests`
+    #: (claunch-bxqxw); None leaves an ownership refusal a card only.
+    tree_requests: Any = None
+
+    def _file_tree_request(self, cwd: str, scope: str, rec: dict, driver: str) -> str:
+        """File the request a person approves for an ownership refusal and
+        return the card text that points at it ("" when none was filed: not
+        an ownership refusal, an exit violation, or no request store)."""
+        store = self.tree_requests
+        if store is None or rec.get("kind") != "entry":
+            return ""
+        if rec.get("reason") not in ("not-owner", "co-writer") or not rec.get("tree"):
+            return ""
+        session = str(rec.get("driver") or cstore.session_of(driver) or "")
+        try:
+            row, _created = store.file(
+                session=session, tree=str(rec["tree"]), owner=str(rec.get("owner") or ""),
+                reason=str(rec["reason"]), node=str(rec.get("node") or ""),
+                label=str(rec.get("label") or ""), message=str(rec.get("message") or ""),
+                scope=scope, cwd=cwd)
+        except Exception:  # noqa: BLE001 - the card still shows the refusal
+            log.exception("cflow2 clock: tree request for %r failed", driver)
+            return ""
+        return (f"{rec.get('message')} -- request {row['id']} waits for a person in "
+                f"{session}'s detail panel (permissions) and the notice panel.")
 
     def _watch_lost(self, cwd: str, scope: str) -> None:
         st = cstore.RunStore(cwd, scope)

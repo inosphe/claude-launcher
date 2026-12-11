@@ -15264,3 +15264,24 @@ details.wb-section > summary { cursor: pointer; }
 .term-header.landingq-open [data-sh="term-landingq"] {position: absolute; left: 14px; right: var(--tb-reserve, 96px); bottom: 8px;
   max-width: none; height: var(--lq-row); align-items: center;}
 .term-header.landingq-open [data-sh="term-details"] {top: calc(50% - (var(--lq-row) + 8px) / 2);}
+
+/* Who may write (permissions-page.js, claunch-bxqxw): the detail panel's
+   권한 section and the #/permissions page share these. */
+.sess-tree-perms .perm-access, .perm-page .perm-note { color: #9da5b0; font-size: 12px; margin: 4px 0 8px; }
+.perm-page { padding: 16px 24px; max-width: 960px; }
+.perm-group { margin: 10px 0; }
+.perm-group-title { font-size: 12px; font-weight: 600; color: #c9d1d9; margin: 8px 0 6px; }
+.perm-group-requests, .perm-group-gates { border-left: 3px solid #3b4252; padding-left: 10px; }
+.perm-group-requests { border-left-color: #b08800; }
+.perm-group-gates { border-left-color: #2f81f7; }
+.perm-empty { color: #7d8590; font-size: 12px; margin: 2px 0; }
+.perm-req, .perm-gate, .perm-tree { padding: 6px 0; border-top: 1px solid #2a2e36; }
+.perm-req-title, .perm-gate-title, .perm-tree-head { font-weight: 600; font-size: 13px; }
+.perm-req-body > div, .perm-gate-prompt, .perm-gate-note, .perm-tree-owner, .perm-tree-writers {
+  font-size: 12px; color: #9da5b0; margin: 2px 0;
+}
+.perm-tree-owner.gone { color: #d29922; }
+.perm-chip { font-size: 11px; margin-left: 6px; padding: 0 6px; border: 1px solid #3b4252; border-radius: 8px; }
+.perm-writer { margin-right: 10px; }
+.perm-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+.perm-error { color: #f85149; }

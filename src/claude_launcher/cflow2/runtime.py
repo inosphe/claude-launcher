@@ -1011,11 +1011,18 @@ def _tree_guard_enter(r: "Run", iid: str, node: ir.Node) -> Optional[str]:
 
     if not tree_guard.watches(node):
         return None
-    refusal = tree_guard.entry_refusal(node, driver_of(r.state), str(r.store.cwd))
-    if refusal:
-        _record_tree_violation(r, iid, node, "entry", refusal)
+    found = tree_guard.entry_check(node, driver_of(r.state), str(r.store.cwd))
+    if found:
+        refusal = found["message"]
+        # The kind, tree and owner ride on the record so the daemon can file
+        # a request a person approves for an ownership refusal (claunch-bxqxw).
+        _record_tree_violation(r, iid, node, "entry", refusal,
+                               detail={"reason": found.get("reason") or "",
+                                       "tree": found.get("tree") or "",
+                                       "owner": found.get("owner") or "",
+                                       "driver": driver_of(r.state) or ""})
         r.emit("tree_violation", kind="entry", node=node.id, instance=iid,
-               message=refusal)
+               message=refusal, reason=found.get("reason") or "")
         return refusal
     snap = tree_guard.snapshot(str(r.store.cwd))
     if snap:
@@ -1057,7 +1064,8 @@ def _tree_guard_exit(r: "Run", iid: str, node: ir.Node) -> Optional[str]:
 
 
 def _record_tree_violation(r: "Run", iid: str, node: ir.Node, kind: str,
-                           message: str, changes: Optional[List[str]] = None) -> None:
+                           message: str, changes: Optional[List[str]] = None,
+                           detail: Optional[Dict[str, str]] = None) -> None:
     """One record per violation, kept in the run state: the dashboard card
     (``daemon/cflow2_clock.py``) reads the ones it has not shown yet."""
     rec: Dict[str, Any] = {
@@ -1068,6 +1076,8 @@ def _record_tree_violation(r: "Run", iid: str, node: ir.Node, kind: str,
     }
     if changes:
         rec["changes"] = list(changes)
+    if detail:
+        rec.update({k: v for k, v in detail.items() if v})
     r.state.setdefault("tree_violations", []).append(rec)
 
 

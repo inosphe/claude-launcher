@@ -81,6 +81,12 @@ const RECORDS = {
   broadcast: () => ({ id: 'b1', session: 'op1', mesh: 'alpha', from_handle: 'op1', to: ['*'],
     session_count: 6, preview: 'stop and rebase', recipients: ['w1', 'w2', 'w3', 'w4', 'w5', 'w6'],
     status: 'pending', deadline: soon() }),
+  // A cflow v2 node refused for not owning its worktree files a request
+  // (daemon/tree_requests.py, claunch-bxqxw): no deadline.
+  treereq: () => ({ id: 'tr-1', session: 'op1', tree: '/repo/.claude/worktrees/side',
+    owner: 'old1', owner_state: 'exited', session_state: 'live', reason: 'not-owner',
+    label: 'branch-reuse', actions: ['take-over', 'co-writer'], status: 'pending',
+    at: asked() }),
 };
 
 // The endpoint each kind's own poll reads, and the payload it answers with.
@@ -98,6 +104,7 @@ const FETCHED_BY = {
   nudge: '/api/flow-nudges',
   workspace: '/api/workspace-requests',
   broadcast: '/api/broadcast-requests',
+  treereq: '/api/tree-requests',
 };
 const payloadFor = (kind) => (kind === 'restart'
   ? { request: RECORDS.restart() }
@@ -120,6 +127,7 @@ const SAYS = {
   nudge: 'needs you: decide the gate',
   workspace: "register workspace 'alpha'?",
   broadcast: 'broadcast to 6 sessions requested',
+  treereq: '워크트리 쓰기 권한 요청: op1 → side',
 };
 
 // What the aside group is, in the order every builder draws it: Hide, then
@@ -174,7 +182,8 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
         for (const refresh of [refreshRestartGate, refreshGotoGate, refreshReposyncGate,
           refreshSpawnGate, refreshResumeGate, refreshKillGate, refreshAdoptGate, refreshExecuteGate, refreshFleetGate,
           refreshMeshJoinGate,
-          refreshNudgeGate, refreshWorkspaceGate, refreshBroadcastGate]) await refresh();
+          refreshNudgeGate, refreshWorkspaceGate, refreshBroadcastGate,
+          refreshTreeRequestGate]) await refresh();
         applyRunGate([], []);
       });
       await page.waitForFunction(() => document.querySelectorAll('.notice.gate').length === 0);
@@ -204,7 +213,8 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
         const refresh = { restart: refreshRestartGate, goto: refreshGotoGate,
           reposync: refreshReposyncGate, spawn: refreshSpawnGate, resume: refreshResumeGate,
           kill: refreshKillGate, adopt: refreshAdoptGate, execute: refreshExecuteGate, fleet: refreshFleetGate, meshjoin: refreshMeshJoinGate, nudge: refreshNudgeGate,
-          workspace: refreshWorkspaceGate, broadcast: refreshBroadcastGate };
+          workspace: refreshWorkspaceGate, broadcast: refreshBroadcastGate,
+          treereq: refreshTreeRequestGate };
         await refresh[kind]();
       }, { kind, record: RECORDS[kind]() });
       const card = page.locator('.notice.gate');

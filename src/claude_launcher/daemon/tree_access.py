@@ -76,6 +76,15 @@ DAEMON_WRITES_KEPT = 8
 CHANGE_HOW = ("a person sets it in the dashboard: the session's detail panel, "
               "ro/rw toggle (POST /api/sessions/<name>/access, dashboard login only)")
 
+#: Where a person changes who may write a linked worktree (claunch-bxqxw).
+#: The ro/rw toggle above does not touch the tree record, so an ownership
+#: refusal names this instead: the detail panel's permissions section, whose
+#: buttons call ``POST /api/trees/action``, and the request the refusal files.
+TREE_CHANGE_HOW = ("a person changes it in the dashboard: the session's detail panel, "
+                   "permissions section (take over / grant co-writer; "
+                   "POST /api/trees/action, dashboard login only) -- the refusal also "
+                   "files a request there for a person to approve")
+
 _lock = threading.Lock()
 
 
@@ -295,6 +304,47 @@ def grant_co_writer(path: str, session: str, *, by: str) -> Optional[Dict[str, A
         rec["co_writers"] = writers
         _save_trees(trees)
     return rec
+
+
+def revoke_co_writer(path: str, session: str, *, by: str) -> Optional[Dict[str, Any]]:
+    """Take ``session``'s co-writer grant off the linked worktree at ``path``
+    (claunch-bxqxw: the panel's revoke button). The record keeps who revoked
+    it. A tree with no record is left alone and ``None`` is returned; a
+    session that held no grant leaves the record unchanged."""
+    root = tree_root(path)
+    with _lock:
+        trees = load_trees()
+        rec = trees.get(root)
+        if rec is None:
+            return None
+        writers = [w for w in rec.get("co_writers") or [] if w.get("session") != session]
+        if len(writers) != len(rec.get("co_writers") or []):
+            rec["co_writers"] = writers
+            rec["co_writer_revoked"] = {"session": session, "by": by, "at": _now()}
+            _save_trees(trees)
+    return rec
+
+
+def related_to(session: str, cwd: str = "") -> List[Dict[str, Any]]:
+    """The tree records a session has to do with (claunch-bxqxw: the detail
+    panel's permissions section): the one it stands in, the ones it owns and
+    the ones it co-writes, in that order, each once."""
+    trees = load_trees()
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    here = tree_root(cwd) if cwd else ""
+    for root, rec in trees.items():
+        if root == here:
+            out.append(rec)
+            seen.add(root)
+    for root, rec in trees.items():
+        if root in seen:
+            continue
+        writers = {str(w.get("session") or "") for w in rec.get("co_writers") or []}
+        if rec.get("owner") == session or session in writers:
+            out.append(rec)
+            seen.add(root)
+    return out
 
 
 def owned_by(session: str) -> List[Dict[str, Any]]:
