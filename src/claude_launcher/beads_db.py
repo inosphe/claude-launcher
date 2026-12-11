@@ -404,6 +404,32 @@ def remote_host(name: str, doc: Optional[dict] = None) -> Optional[str]:
     return _remote_section(doc).get(str(name or "").strip()) or None
 
 
+def remote_shadow(name: str, root, doc: Optional[dict] = None, *,
+                  machine: Optional[str] = None) -> Optional[str]:
+    """The machine ``beads.remote`` sends board ``name`` to, when ``root``
+    also holds a board of its own (``.beads``); ``None`` otherwise.
+
+    That pair is two databases under one name: everything that follows the
+    setting (the daemon, and the command line since claunch-o6vb1) uses the
+    other machine's copy, and the local one is left behind (claunch-h4w6m).
+    Stats one directory. ``machine`` is the setting when the caller has
+    already read it (the daemon's board reads it through its own reader)."""
+    machine = machine if machine is not None else remote_host(name, doc)
+    if not machine or root is None or not (Path(root) / BEADS_DIR).is_dir():
+        return None
+    return machine
+
+
+def remote_shadow_text(name: str, root, machine: str) -> str:
+    """The warning :func:`remote_shadow` earns, said the same way by the
+    daemon and the command line. The setting is the operator's to change."""
+    return (f"board {name!r} has a local board at {root}, but beads.remote sends its "
+            f"reads and writes to {machine} -- the daemon and `claunch beads` use that "
+            f"machine's copy, and the local one is not used; they are separate "
+            f"databases (claunch-h4w6m). Remove the beads.remote entry or move the "
+            f"local board's issues to {machine} to make them one.")
+
+
 def set_remote(name: str, machine: str) -> str:
     """Declare board ``name`` as hosted by ``machine``; returns the machine.
 

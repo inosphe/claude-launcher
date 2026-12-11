@@ -3434,11 +3434,193 @@ def needs_declaration(args: Sequence[str]) -> bool:
     return False
 
 
+#: ``claunch beads --local <verb> ...``: run against this machine's own
+#: database even though ``beads.remote`` sends the board elsewhere
+#: (claunch-o6vb1). Reads only -- a write here would grow the very split the
+#: setting exists to end; ``export`` is the reason it exists (moving a local
+#: board to the host that the setting names starts from its export).
+LOCAL_FLAG = "--local"
+#: Verbs on the board call allow list (BOARD_CALL_ALLOWED) that work on the
+#: database FILE rather than through the tracker: they have no relay form, so
+#: on a remote board they are refused with what to do instead. ``import``,
+#: ``doctor`` and the other file verbs are not on the allow list at all and
+#: are refused before this (local and remote alike); ``init`` is answered by
+#: :func:`remote_board_error`.
+LOCAL_DB_VERBS = ("export",)
+#: The read verbs ``--local`` may run (``export`` included: see LOCAL_FLAG).
+LOCAL_READ_VERBS = ("list", "show", "search", "export", "count", "stats", "ready",
+                    "where", "comments", "dep")
+
+
+def take_local_flag(args: Sequence[str]) -> Tuple[bool, List[str]]:
+    """Whether ``args`` asks for ``--local``, and ``args`` without it.
+
+    The flag is read only where br's global options are read: before the
+    subcommand (:func:`call_subcommand`). From the subcommand on every word
+    is the subcommand's -- a comment body or a title that is exactly
+    ``--local`` reaches bd unchanged, on every host, whether or not
+    ``beads.remote`` is set."""
+    words = list(args or ())
+    local = False
+    i = 0
+    while i < len(words):
+        if words[i] == LOCAL_FLAG:
+            del words[i]
+            local = True
+            continue
+        rest = call_subcommand(words[i:])
+        used = len(words) - i - len(rest)
+        if used <= 0:
+            break
+        ended = "--" in words[i:i + used]
+        i += used
+        if ended:
+            break
+    return local, words
+
+
+def _local_read(args: Sequence[str]) -> bool:
+    """Whether ``args`` only reads (what ``--local`` may run)."""
+    verb = args[0] if args else ""
+    sub = args[1] if len(args) > 1 else ""
+    if verb not in LOCAL_READ_VERBS:
+        return False
+    if verb == "comments":
+        return sub != "add"
+    if verb == "dep":
+        return sub in ("list", "tree", "cycles")
+    return True
+
+
+def _caller_actor(args: Sequence[str]) -> Optional[str]:
+    """The actor a call is made as: its ``--actor`` (``--actor X`` or
+    ``--actor=X``), else the session (``CLAUNCH_SESSION``)."""
+    words = list(args)
+    for i, word in enumerate(words):
+        if word == "--actor" and i + 1 < len(words):
+            return words[i + 1] or None
+        if word.startswith("--actor="):
+            return word.split("=", 1)[1] or None
+    return request_context.getenv(SESSION_ENV) or None
+
+
+def _without_actor(args: Sequence[str]) -> List[str]:
+    out: List[str] = []
+    skip = False
+    for word in args:
+        if skip:
+            skip = False
+            continue
+        if word == "--actor":
+            skip = True
+            continue
+        if word.startswith("--actor="):
+            continue
+        out.append(word)
+    return out
+
+
+def remote_where_text(ref: beads_db.BoardRef, machine: str) -> str:
+    """``claunch beads where`` for a board ``beads.remote`` hosts elsewhere."""
+    local = (ref.root_path / BEADS_DIR).is_dir()
+    lines = [f"{ref.root_path / BEADS_DIR if local else ref.root_path}",
+             f"  board: {ref.name}",
+             f"  remote: {machine} (beads.remote) -- every claunch beads call goes there "
+             f"through the daemon's relay"]
+    if local:
+        lines.append(f"  local database: {ref.db} -- not used "
+                     f"(read it with 'claunch beads {LOCAL_FLAG} <read>')")
+    return "\n".join(lines)
+
+
+def _remote_next_step(ref: beads_db.BoardRef, machine: str) -> str:
+    """What to do when a remote board call could not be made (claunch-oyrb6.1):
+    the same sentence for an unreachable daemon and a refused relay, because
+    the reader's choices are the same -- bring the route back and retry, or
+    ask whoever owns the setting. Retrying is safe only because nothing fell
+    back to the local copy."""
+    return (f"Next: check that this machine's daemon is running and linked to {machine} "
+            f"('claunch beads where' shows the route), then retry the same command; "
+            f"if {machine} no longer hosts board {ref.name!r}, the beads.remote entry "
+            f"is the operator's to change.")
+
+
+def run_remote(ref: beads_db.BoardRef, machine: str, args: List[str],
+               *, client=None, out=None) -> int:
+    """One ``claunch beads`` call on a board ``beads.remote`` hosts on
+    ``machine``: sent to this machine's daemon (``POST
+    /api/beads/remote/run``), which carries it over the relay as it does its
+    own calls. The local ``.beads`` is never opened, and a daemon or relay
+    that cannot be reached is an error -- falling back to the local database
+    is the split this exists to end (claunch-o6vb1).
+
+    The answer is bd's JSON; it is printed as JSON whether or not the call
+    asked for ``--json``, because the relay answers nothing else."""
+    from . import daemon_client
+    words = [w for w in _without_actor(args) if w != "--json"]
+    actor = _caller_actor(args)
+    if client is None:
+        client, why = daemon_client.connect_with_diagnosis()
+        if client is None:
+            raise BeadsError(
+                f"board {ref.name!r} is hosted by {machine} (beads.remote) and is reached "
+                f"through this machine's daemon, which cannot be reached: "
+                f"{daemon_client.unreachable_reason(why)}. The local board is not used "
+                f"in its place and nothing was written. {_remote_next_step(ref, machine)}")
+    try:
+        got = client.post("/api/beads/remote/run",
+                          {"root": str(ref.root_path), "args": words, "actor": actor},
+                          timeout=120.0)
+    except daemon_client.DaemonClientError as exc:
+        raise BeadsError(
+            f"board {ref.name!r} is hosted by {machine} (beads.remote) and the call did not "
+            f"complete there: {exc}. The local board is not used in its place. "
+            f"{_remote_next_step(ref, machine)}") from None
+    data = got.get("data") if isinstance(got, dict) else None
+    print(json.dumps(data, ensure_ascii=False, indent=2), file=out or sys.stdout)
+    # No backup write stamp (beads_backup.note_write): the write landed on
+    # the host's database, whose own backup clock is that host's.
+    return 0
+
+
+def _remote_route(ref: beads_db.BoardRef, args: List[str], local: bool) -> Optional[int]:
+    """The answer for a board ``beads.remote`` hosts on another machine, or
+    ``None`` to run here (a local board, or ``--local`` with a read)."""
+    machine = beads_db.remote_host(ref.name)
+    if not machine:
+        return None
+    shadow = beads_db.remote_shadow(ref.name, ref.root_path, machine=machine)
+    if shadow and not local:
+        print(f"warning: {beads_db.remote_shadow_text(ref.name, ref.root_path, machine)}",
+              file=sys.stderr)
+    verb = args[0] if args else ""
+    if local:
+        if not shadow:
+            raise BeadsError(f"{LOCAL_FLAG}: there is no local board at {ref.root_path}")
+        if not _local_read(args):
+            raise BeadsError(
+                f"{LOCAL_FLAG} runs reads only ({', '.join(LOCAL_READ_VERBS)}); board "
+                f"{ref.name!r} is hosted by {machine} (beads.remote), and a write to the "
+                f"local copy would not reach it")
+        return None
+    if verb == "where":
+        print(remote_where_text(ref, machine))
+        return 0
+    if verb in LOCAL_DB_VERBS:
+        hint = (f" -- to read this machine's own copy use 'claunch beads {LOCAL_FLAG} export'"
+                if verb == "export" and shadow else "")
+        raise BeadsError(
+            f"'{verb}' works on a database file and board {ref.name!r} is hosted by "
+            f"{machine} (beads.remote): run it on that host{hint}")
+    return run_remote(ref, machine, args)
+
+
 def run(args: List[str], cwd: Optional[str] = None, expected_db: Optional[str] = None) -> int:
     """Resolve the board for ``cwd`` and run ``br`` with ``args`` against it."""
     # Before the policy and before plan(): the long form is what both read
     # and what runs (BD_SHORTHANDS).
     args = expand_shorthand(args)
+    local, args = take_local_flag(args)
     ref = None
     if expected_db is not None:
         try:
@@ -3450,7 +3632,6 @@ def run(args: List[str], cwd: Optional[str] = None, expected_db: Optional[str] =
             raise BeadsError("the session's original board now resolves to a different database")
     if wants_workspace_init(args):
         return init_workspace(list(args), cwd)
-    _require_br()
     check_call_policy(args)
     if expected_db is None:
         ref = resolve(cwd)
@@ -3470,6 +3651,14 @@ def run(args: List[str], cwd: Optional[str] = None, expected_db: Optional[str] =
             "holds a board — register the directory with 'claunch workspace "
             "add <dir>'"
         )
+    # beads.remote names another machine: the call goes there through the
+    # daemon's relay and this machine's database is not opened
+    # (claunch-o6vb1), unless --local asks to read it.
+    if args[:1] != ["init"]:
+        answered = _remote_route(ref, list(args), local)
+        if answered is not None:
+            return answered
+    _require_br()
     root = ref.root_path
     beads_dir = root / BEADS_DIR
     # A board the operator vouched for is brought into being before anything
