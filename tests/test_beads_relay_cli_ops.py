@@ -422,3 +422,38 @@ def test_a_label_list_is_filtered_not_answered_whole():
     be, _ = _backend(lambda body: {"items": [{"id": "a"}]})
     with pytest.raises(beads_mod.RemoteUnavailable, match="without labels"):
         asyncio.run(be.run(["bd", "list", "--label", "spec:x"], "."))
+
+
+def test_a_row_without_the_labels_key_is_an_unlabelled_issue():
+    """bd leaves ``labels`` out of an issue that has none (claunch-ggjkq:
+    one such row on shelter-zero-2 failed every remote ``--label`` read)."""
+    rows = [{"id": "a", "labels": ["spec:x"]}, {"id": "b"},
+            {"id": "c", "labels": ["spec:x", "y"]}]
+    be, _ = _backend(lambda body: {"items": rows})
+    _, out, _ = asyncio.run(be.run(
+        ["bd", "list", "--all", "--limit", "0", "--label", "spec:x", "--json"], "."))
+    assert [r["id"] for r in json.loads(out)["items"]] == ["a", "c"]
+
+
+def test_an_answer_where_no_row_carries_labels_is_still_refused():
+    be, _ = _backend(lambda body: {"items": [{"id": "a"}, {"id": "b"}]})
+    with pytest.raises(beads_mod.RemoteUnavailable, match="without labels"):
+        asyncio.run(be.run(["bd", "list", "--label", "spec:x", "--json"], "."))
+    be, _ = _backend(lambda body: {"items": []})
+    _, out, _ = asyncio.run(be.run(["bd", "list", "--label", "spec:x", "--json"], "."))
+    assert json.loads(out)["items"] == []
+
+
+def test_state_and_hold_read_a_board_with_an_unlabelled_issue(over_relay):
+    """``milestone state`` and ``milestone hold`` both find the epic with
+    ``list --label spec:<name>``; an unrelated unlabelled issue on the same
+    board (its row has no ``labels`` key, as bd answers it) does not fail
+    them (claunch-ggjkq)."""
+    board, host = over_relay
+    host.fb.add("loose", parent=None)
+    del host.fb.rows["loose"]["labels"]
+    st = milestone.state(board, NAME)
+    assert st["ready"], st
+    out = milestone.hold(board, NAME, "s1", "asked the user")
+    assert out == {"scope": "s1", "held": True, "changed": True}
+    assert milestone.LABEL_HOLD in host.fb.rows["s1"]["labels"]

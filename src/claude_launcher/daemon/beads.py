@@ -3076,9 +3076,15 @@ class RemoteBackend:
         evidence, and dropping ``--label`` answered the whole board as if it
         were the labelled rows (claunch-9t9bt, found by the milestone
         end-to-end test). The board is read in full (``limit=0``) and cut to
-        the rows that carry every asked label, then to the asked limit. A
-        row without a ``labels`` field is an error: filtering it out would
-        answer "no such rows" for a host that did not say.
+        the rows that carry every asked label, then to the asked limit.
+
+        bd leaves the ``labels`` key out of an issue that has no labels
+        (measured: 1 of 232 rows on shelter-zero-2, 186 of 694 on the
+        claunch board, none with ``labels: []``), so a row without the key
+        is an unlabelled issue as long as some row of the same answer
+        carries it (claunch-ggjkq). Only a non-empty answer in which NO row
+        carries the key is an error: filtering that would answer "no such
+        rows" for a host that does not report labels at all.
         """
         labels: List[str] = []
         others: List[str] = []
@@ -3094,7 +3100,7 @@ class RemoteBackend:
         limit = payload.get("limit") or 0
         payload["limit"] = 0
         rows = _envelope_rows(await self._call("list", payload))
-        if any("labels" not in r for r in rows):
+        if rows and not any("labels" in r for r in rows):
             raise RemoteUnavailable(
                 f"board {self.board!r}: the host's list answered rows without "
                 f"labels, so `--label {' '.join(labels)}` cannot be applied")
