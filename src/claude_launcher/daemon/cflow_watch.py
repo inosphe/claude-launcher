@@ -778,6 +778,44 @@ class WatchBoard:
             await asyncio.to_thread(self.runs, watcher, targets, since)
         )
 
+    def find_cwds(self, clock=None) -> List[str]:
+        """The directories an id lookup reads: the cflow2 clock's set (live
+        sessions' directories and those of sessionless runs it drives), or the
+        live sessions' directories when the clock is absent."""
+        if clock is not None:
+            try:
+                return list(clock.cwds())
+            except Exception:  # noqa: BLE001 - fall back to the sessions
+                log.exception("cflow watch: the cflow2 clock could not list its directories")
+        out: List[str] = []
+        try:
+            sessions = self.manager.list()
+        except Exception:  # noqa: BLE001
+            return out
+        for session in sessions:
+            if getattr(session, "exited", True):
+                continue
+            cwd = str(getattr(getattr(session, "sdef", None), "cwd", "") or "")
+            if cwd and cwd not in out:
+                out.append(cwd)
+        return out
+
+    def find(self, query: str, clock=None) -> dict:
+        """The runs of this daemon that ``query`` (a claunch run id or a gds6
+        run id) names -- :func:`..cflow_watch.find_runs` over
+        :meth:`find_cwds`. Open to every caller: the point of an id lookup is
+        a caller that does not know the session (claunch-ovb96, plan
+        decision d-access)."""
+        return watch_core.find_runs(self.find_cwds(clock), query)
+
+    async def h_find(self, request: web.Request) -> web.Response:
+        query = str(request.query.get("q") or "").strip()
+        if not query:
+            return _error(400, "q is required: a claunch run id or a gds6 run id (run.<id>)")
+        clock = request.app.get("cflow2_clock")
+        # Off the loop: the lookup reads run files (claunch-3gvfu).
+        return web.json_response(await asyncio.to_thread(self.find, query, clock))
+
     async def h_subscriptions(self, request: web.Request) -> web.Response:
         watcher = _session(request)
         if not watcher:

@@ -1973,6 +1973,7 @@ def build_app(
     r.add_get("/api/cflow-watch/subscriptions", h_cflow_watch_subscriptions)
     r.add_post("/api/cflow-watch/subscribe", h_cflow_watch_subscribe)
     r.add_post("/api/cflow-watch/unsubscribe", h_cflow_watch_unsubscribe)
+    r.add_get("/api/cflow-watch/find", h_cflow_watch_find)
     r.add_get("/api/mesh", h_mesh_list)
     r.add_post("/api/mesh", h_mesh_create)
     r.add_delete("/api/mesh/outgoing/{rid}", h_mesh_outgoing_cancel)
@@ -10414,6 +10415,13 @@ async def h_cflow_watch_unsubscribe(request: web.Request) -> web.Response:
     if board is None:
         return json_error(503, "cflow watch is not running in this daemon")
     return await board.h_unsubscribe(request)
+
+
+async def h_cflow_watch_find(request: web.Request) -> web.Response:
+    board = request.app.get("cflow_watch")
+    if board is None:
+        return json_error(503, "cflow watch is not running in this daemon")
+    return await board.h_find(request)
 
 
 def _operator_rail_fields(app, rows):

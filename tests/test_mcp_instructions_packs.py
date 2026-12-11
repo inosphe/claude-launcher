@@ -60,10 +60,10 @@ def test_the_cflow_watch_pack_ships_loadable_but_not_in_the_opening():
     # loadable_copy is the on-demand path; it refuses anything but mcp- packs
     assert prompt_packs.loadable_copy(None, "mcp-cflow-watch").body == pack.body
     body = pack.body
-    for tool in ("runs", "subscribe", "unsubscribe", "subscriptions"):
+    for tool in ("runs", "subscribe", "unsubscribe", "subscriptions", "run_find"):
         assert tool in body
     names = {t["name"] for t in mcp_server.TOOLS}
-    assert {"runs", "subscribe", "unsubscribe", "subscriptions"} <= names
+    assert {"runs", "subscribe", "unsubscribe", "subscriptions", "run_find"} <= names
 
 
 def test_the_cflow_watch_pack_quotes_the_frame_the_daemon_composes():

@@ -106,6 +106,27 @@ TOOLS = [
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "run_find",
+        "description": (
+            "Which cflow2 run of this daemon an id names, read-only: give a "
+            "claunch run id (20261211-044139-be2864 -- the live run's id or an "
+            "archived run's) or a gds6 run id (run.<id>, matched as a whole "
+            "token in a run's inputs or its journal's last events). Each match "
+            "carries the session, workflow, status, the waiting node "
+            "(active/current, what a person owes) and the last journal line. "
+            "No session name is needed and no subtree check applies. An empty "
+            "'matches' means not on this daemon; 'searched' says how many "
+            "directories and slots that covered and 'truncated' names what a "
+            "read ceiling left unread. Runs of another daemon are not searched."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string",
+                                  "description": "a claunch run id or a gds6 run id (run.<id>)"}},
+            "required": ["id"],
+        },
+    },
 ]
 
 
@@ -123,7 +144,21 @@ def _client():
     return client, session
 
 
+def _find(args: dict) -> dict:
+    """``run_find``: an id lookup needs no session -- its caller may be one
+    that knows only the id (claunch-ovb96)."""
+    query = str(args.get("id") or "").strip()
+    if not query:
+        raise CflowWatchMcpError("id is required: a claunch run id or a gds6 run id (run.<id>)")
+    client, why = daemon_client.connect_with_diagnosis()
+    if client is None:
+        raise CflowWatchMcpError(daemon_client.unreachable_reason(why))
+    return client.get("/api/cflow-watch/find?" + urlencode({"q": query}))
+
+
 def call_tool(name: str, args: dict) -> dict:
+    if name == "run_find":
+        return _find(args)
     client, session = _client()
     base = "/api/cflow-watch"
     if name == "runs":
