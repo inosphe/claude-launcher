@@ -215,6 +215,31 @@ const ask = (id) => ({
     // `promoted`, the next two `edge`, the rest `off`, and style.css draws
     // that. This reads what is drawn, not what is marked: the one card with
     // its text showing is the one at the cursor's position.
+    // The card's × must stay the compact button it was. A promoted card is a
+    // flex container, and `float: right` does nothing on a flex item, so the
+    // press stretched across the card's whole width — measured 314 of 340px,
+    // over the title, and its handler is gateDelete (permanent), not the
+    // body's dismiss (s7528-c, th-7efe6e). What matters is that a press in
+    // the card's top band does not land on it.
+    const closeButton = (id) => page.evaluate((want) => {
+      const n = [...document.querySelectorAll("#notices > .notice")]
+        .find((c) => (c.textContent.match(/ask-\d/) || [""])[0] === want);
+      if (!n) return null;
+      const b = n.querySelector(".notice-close");
+      if (!b) return { missing: true };
+      const br = b.getBoundingClientRect(); const cr = n.getBoundingClientRect();
+      // A point in the card's top band, horizontally centred — where a reader
+      // would press the card's body, not the ×.
+      const x = Math.round(cr.left + cr.width / 2);
+      const y = Math.round(br.top + br.height / 2);
+      const at = document.elementFromPoint(x, y);
+      return {
+        btnW: Math.round(br.width), cardW: Math.round(cr.width),
+        share: Math.round((br.width / cr.width) * 100),
+        hit: at ? (at.className || at.tagName).toString() : null,
+        hitsClose: !!(at && at.closest && at.closest(".notice-close")),
+      };
+    }, id);
     const drawn = () => page.evaluate(() => {
       const rows = [...document.querySelectorAll("#notices > .notice")].map((n) => {
         const r = n.getBoundingClientRect(); const cs = getComputedStyle(n);
@@ -270,6 +295,14 @@ const ask = (id) => ({
     assert.deepEqual(d.open, ["ask-2"],
       `and the LAYOUT opens the card at 2/3, not the newest: ${JSON.stringify(d)}`);
     assertOpenWhole(d, "ask-2", "cursor 2/3 (DOM slot 2)");
+    // The × on the promoted card must stay compact and must not catch a press
+    // meant for the card (its handler deletes the notification for good).
+    const cb = await closeButton("ask-2");
+    assert.ok(cb && !cb.missing, `the promoted card carries its × press: ${JSON.stringify(cb)}`);
+    assert.ok(cb.btnW < 40,
+      `the × stays a compact button, not a full-width band: ${JSON.stringify(cb)}`);
+    assert.equal(cb.hitsClose, false,
+      `a press on the card's top band does not land on ×: ${JSON.stringify(cb)}`);
     await page.locator("#notice-head-next").click();
     await settle();
     c = await cursor(); d = await drawn();

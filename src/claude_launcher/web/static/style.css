@@ -9908,6 +9908,17 @@ body.embed #main { width: 100%; }
     mask-image: linear-gradient(to bottom, #000 62%, transparent);
   }
   #notices:has(> .notice.promoted) > .notice.promoted > * { visibility: visible; }
+  /* The × must stay the compact button it is on every other card. It is the
+     card's first child and `.notice-close` floats it right, but `float` does
+     nothing on a flex item, so inside the promoted card it grew to the full
+     column width — measured 314 of 340px, over the title, and its handler is
+     `gateDelete` (permanent) while the card body's is a dismiss. A press on
+     the card's top band therefore deleted the notification (s7528-c,
+     th-7efe6e). `align-self: flex-end` puts it back at the right without
+     letting it take the row. */
+  #notices:has(> .notice.promoted) > .notice.promoted > .notice-close {
+    align-self: flex-end; float: none; order: -1; margin: 0 0 -2px;
+  }
   #notices:has(> .notice.promoted) > .notice.edge:not(.promoted) {
     display: flex; height: 7px; padding: 0; overflow: hidden; pointer-events: none;
     margin: 0 10px; border-top: none; border-radius: 0 0 6px 6px;
