@@ -58,13 +58,16 @@ def tier_of(manager) -> Callable[[str], str]:
     return tier
 
 
-def install(manager) -> Any:
-    """The daemon's index over ``manager``'s sessions, made current."""
+def install(manager, cache: Any = None) -> Any:
+    """The daemon's index over ``manager``'s sessions, made current.
+    ``cache`` (:class:`.run_cache.RunCache`) seeds it with the slots an
+    earlier daemon start read and keeps what this one reads
+    (claunch-l2jh0.1)."""
     from .cflow_clock import _V2Index
 
     global _index
     uninstall()
-    _index = _V2Index(tier_of=tier_of(manager))
+    _index = _V2Index(tier_of=tier_of(manager), cache=cache)
     cflow2_store.add_commit_listener(_index.invalidate)
     return _index
 

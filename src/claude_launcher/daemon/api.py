@@ -1964,6 +1964,7 @@ def build_app(
     # A session-side start in a directory no live session stands in tells the
     # clock to scan it (claunch-gwxi6).
     r.add_post("/api/cflow2/slot", h_cflow2_slot_register)
+    r.add_post("/api/cflow2/run-written", h_cflow2_run_written)
     # Where that slot lives, asked by a CLI command that was pointed at a
     # scope from a directory that holds no run (claunch-q5pmp).
     r.add_get("/api/cflow2/slots", h_cflow2_slots)
@@ -11447,6 +11448,30 @@ async def h_cflow2_slot_register(request: web.Request) -> web.Response:
     why = clock.take_cwd(cwd)
     return json_response({"remembered": why is None, "why": why or "",
                           "cwd": cwd, "scope": scope})
+
+
+async def h_cflow2_run_written(request: web.Request) -> web.Response:
+    """Another process wrote a run (cflow2/write_notice.py, claunch-l2jh0.1).
+    Body: cwd, scope. The daemon's run index re-reads that run on its next
+    pass whatever the tier of its session (``_V2Index.invalidate``); the
+    answer says whether an index took it (``indexed``)."""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 - malformed body
+        return json_error(400, "JSON body required")
+    if not isinstance(body, dict):
+        return json_error(400, "JSON body must be an object")
+    raw_cwd = str(body.get("cwd") or "").strip()
+    raw_scope = str(body.get("scope") or "").strip()
+    if not raw_cwd or not raw_scope:
+        return json_error(400, "'cwd' and 'scope' are required")
+    from . import run_index
+
+    index = run_index.current()
+    if index is None:
+        return json_response({"indexed": False})
+    index.invalidate(raw_cwd, raw_scope)
+    return json_response({"indexed": True})
 
 
 def _slot_row(cwd: str, name: str) -> Dict[str, Any]:

@@ -3220,6 +3220,28 @@ class _V2Slot:
         # texts -- past the 64-entry parsed-chart cache) (claunch-lrt95.8).
         self.rail: Optional[Tuple[List[str], Any]] = None
 
+    #: The fields :mod:`.run_cache` keeps on disk (everything but the store
+    #: and the rail entry, which is read when first asked for, as now).
+    FIELDS = ("run_id", "status", "parent", "next_round", "driver", "driver_parent",
+              "driver_parent_remote", "settle", "workflow")
+
+    def fields(self) -> Dict[str, Any]:
+        return {name: getattr(self, name) for name in self.FIELDS}
+
+    @classmethod
+    def from_fields(cls, st, scope: str, fields: Dict[str, Any]) -> Optional["_V2Slot"]:
+        """A slot rebuilt from :meth:`fields`; None when a field is missing
+        (a row written by other code)."""
+        if any(name not in fields for name in cls.FIELDS):
+            return None
+        slot = cls.__new__(cls)
+        slot.st = st
+        slot.scope = scope
+        for name in cls.FIELDS:
+            setattr(slot, name, fields[name])
+        slot.rail = None
+        return slot
+
 
 #: How long a run's identity check may be skipped, by the tier of the session
 #: that drives it (claunch-gq6pq). ``live`` (running, delayed, a session this
@@ -3256,7 +3278,7 @@ class _V2Index:
     identity check. Without ``tier_of`` every run is ``live``."""
 
     def __init__(self, tier_of: Optional[Callable[[str], str]] = None,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic, cache: Any = None) -> None:
         self._kept: Dict[Tuple[str, str], Tuple[tuple, _V2Slot]] = {}
         #: ``(dir, scope) -> (monotonic time of the last identity check, tier
         #: then)``.
@@ -3272,6 +3294,23 @@ class _V2Index:
         self._lock = threading.RLock()
         self.tier_of = tier_of
         self.clock = clock
+        #: The on-disk copy (:class:`.run_cache.RunCache`, claunch-l2jh0.1):
+        #: a slot read on an earlier daemon start whose identity has not
+        #: moved is used without reading its state. ``dir -> scope ->
+        #: (identity, fields)``, taken once and consumed per directory.
+        self.cache = cache
+        self._seed: Dict[str, Dict[str, Tuple[tuple, Dict[str, Any]]]] = {}
+        if cache is not None:
+            try:
+                for (d, scope), row in cache.index_rows().items():
+                    self._seed.setdefault(d, {})[scope] = row
+            except Exception:  # noqa: BLE001 -- an unreadable cache starts empty
+                log.exception("run cache: could not read the kept index")
+                self._seed = {}
+        self._to_put: Dict[Tuple[str, str], _V2Slot] = {}
+        self._to_drop: Set[Tuple[str, str]] = set()
+        #: Slots this pass rebuilt from the on-disk copy.
+        self.seeded = 0
         #: Reads this pass actually made (the rest came from the cache);
         #: read by the tests and the cost measurement.
         self.loads = 0
@@ -3308,6 +3347,7 @@ class _V2Index:
             self.loads = 0
             self.listings = 0
             self.skipped = 0
+            self.seeded = 0
             out: Dict[str, Dict[str, List[_V2Slot]]] = {}
             listed: Dict[str, Optional[Tuple[Dict[str, List[_V2Slot]], List[_V2Slot]]]] = {}
             for cwd in cwds:
@@ -3322,6 +3362,7 @@ class _V2Index:
                 if listed[key] is not None:
                     out[cwd] = listed[key][0]
             self._forget_idle()
+            self._flush()
             return out
 
     def slots(self, cwd: str) -> Optional[List[_V2Slot]]:
@@ -3333,7 +3374,24 @@ class _V2Index:
             except Exception:
                 return None
             got = self._list(cwd, key)
+            self._flush()
             return None if got is None else list(got[1])
+
+    def _flush(self) -> None:
+        """Write the slots this pass read and drop the runs that left their
+        directory, in the on-disk copy. A failure is logged; the index in
+        memory is unaffected."""
+        if self.cache is None or not (self._to_put or self._to_drop):
+            return
+        put, drop = self._to_put, self._to_drop
+        self._to_put, self._to_drop = {}, set()
+        try:
+            self.cache.put_index(
+                [(k[0], k[1], self._kept[k][0], slot.fields())
+                 for k, slot in put.items() if k in self._kept and self._kept[k][1] is slot],
+                [k for k in drop if k not in self._kept])
+        except Exception:  # noqa: BLE001 -- the cache is an optimisation
+            log.exception("run cache: could not write the index")
 
     def _forget_idle(self) -> None:
         now = self.clock()
@@ -3389,6 +3447,7 @@ class _V2Index:
         drivers: Dict[str, List[_V2Slot]] = {}
         every: List[_V2Slot] = []
         seen: Set[Tuple[str, str]] = set()
+        seeds = self._seed.pop(dirkey, None) or {}
         for scope in scopes:
             if cflow2_store.side_of(scope):
                 continue
@@ -3408,6 +3467,12 @@ class _V2Index:
             else:
                 self._dirty.discard(key)
                 ident = _v2_identity(st)
+                seed = seeds.pop(scope, None)
+                if kept is None and ident is not None and seed is not None and seed[0] == ident:
+                    rebuilt = _V2Slot.from_fields(st, scope, seed[1])
+                    if rebuilt is not None:
+                        kept = self._kept[key] = (ident, rebuilt)
+                        self.seeded += 1
                 if ident is not None and kept is not None and kept[0] == ident:
                     slot = kept[1]
                 else:
@@ -3416,13 +3481,16 @@ class _V2Index:
                     except Exception:
                         self._kept.pop(key, None)
                         self._checked.pop(key, None)
+                        self._to_drop.add(key)
                         continue
                     self.loads += 1
                     slot = _V2Slot(st, scope, state)
                     if ident is not None:
                         self._kept[key] = (ident, slot)
+                        self._to_put[key] = slot
                     else:
                         self._kept.pop(key, None)
+                        self._to_drop.add(key)
                 if ident is not None:
                     self._checked[key] = (now, tier)
                 else:
@@ -3435,6 +3503,11 @@ class _V2Index:
             self._kept.pop(key, None)
             self._checked.pop(key, None)
             self._dirty.discard(key)
+            self._to_drop.add(key)
+        # Kept rows of runs this listing no longer has (or whose state could
+        # not be read) leave the on-disk copy too.
+        self._to_drop.update((dirkey, scope) for scope in seeds
+                             if (dirkey, scope) not in self._kept)
         return drivers, every
 
 

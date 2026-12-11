@@ -114,14 +114,26 @@ def _category(session: Any) -> str:
         return ""
 
 
-def sweep(manager: Any) -> Dict[str, Any]:
+def sweep(manager: Any, cache: Any = None) -> Dict[str, Any]:
     """Check every eligible session's slot once. Returns a summary.
 
     A session is eligible when it is in :data:`CATEGORIES` and its own slot
     holds a live run (``runtime.LIVE_STATUSES``). Everything else is skipped
     without reading a chart.
+
+    ``cache`` (:class:`.run_cache.RunCache`, default the daemon's) keeps each
+    slot's answer across restarts (claunch-l2jh0.1): a slot whose run file,
+    definition files and compiler code are what they were when it was
+    answered takes that answer without reading its state or compiling its
+    definition (``reused`` in the summary). Any change is checked again.
     """
+    from . import run_cache
+
+    if cache is None:
+        cache = run_cache.current()
+    layer_stamps: Dict[str, tuple] = {}
     checked, skipped, failed = [], [], []
+    reused = 0
     for sess in manager.list():
         if _category(sess) not in CATEGORIES:
             continue
@@ -133,10 +145,17 @@ def sweep(manager: Any) -> Dict[str, Any]:
             st = runtime.RunStore(cwd, name)
             if not st.exists():
                 continue
-            state = st.load_state()
-            if state.get("status") not in runtime.LIVE_STATUSES:
-                continue
-            found = check(str(st.cwd), st.scope)
+            kept = _kept(cache, st, layer_stamps)
+            if kept is not None:
+                reused += 1
+                found = kept[0]
+                if found is None:           # not live when it was kept
+                    continue
+                remember(str(st.cwd), st.scope, found)
+            else:
+                found = _measure(cache, st, layer_stamps)
+                if found is None:
+                    continue
         except Exception as exc:  # noqa: BLE001
             failed.append({"session": name, "error": str(exc)})
             continue
@@ -148,10 +167,73 @@ def sweep(manager: Any) -> Dict[str, Any]:
         else:
             skipped.append(name)
     out = {"eligible": len(checked) + len(skipped), "needs_update": checked,
-           "unchanged": len(skipped), "failed": failed}
+           "unchanged": len(skipped), "failed": failed, "reused": reused}
     log.info("cflow2 definition sweep: %d run(s) need a definition update, "
-             "%d unchanged, %d failed", len(checked), len(skipped), len(failed))
+             "%d unchanged, %d failed, %d answer(s) reused from the last start",
+             len(checked), len(skipped), len(failed), reused)
     return out
+
+
+#: The verdicts kept across restarts: the ones the run and its definition
+#: files decide. ``unreadable`` (a load error, a file mid-write) is measured
+#: again next time.
+KEPT_STATES = ("same", "differs", "mismatch")
+
+
+def _kept(cache: Any, st: Any, layer_stamps: Dict[str, tuple]
+          ) -> Optional[Tuple[Optional[Dict[str, Any]]]]:
+    """``(verdict,)`` kept for ``st`` whose run, definition files and
+    compiler code are unchanged (``verdict`` None: the run was not live);
+    None when there is nothing to use."""
+    if cache is None:
+        return None
+    from . import run_cache
+    from .cflow_clock import _v2_identity
+
+    try:
+        ident = _v2_identity(st)
+        row = cache.verdict(str(st.cwd), st.scope, ident)
+        if row is None:
+            return None
+        refs, stamp, verdict = row
+        if run_cache.definition_stamp(refs, str(st.cwd), layer_stamps) != stamp:
+            return None
+    except Exception:  # noqa: BLE001 -- a cache read never stops the sweep
+        log.exception("run cache: could not read the definition verdict of %s", st.scope)
+        return None
+    return (verdict,)
+
+
+def _measure(cache: Any, st: Any, layer_stamps: Dict[str, tuple]) -> Optional[Dict[str, Any]]:
+    """Read the run and, when it is live, check its definition; keep the
+    answer in ``cache``. None for a run that is not live."""
+    from . import run_cache
+    from .cflow_clock import _v2_identity
+
+    # Taken before anything is read: a write landing in between leaves an
+    # older identity beside the answer, which the next start reads as
+    # changed (cflow_clock._v2_identity).
+    ident = _v2_identity(st) if cache is not None else None
+    state = st.load_state()
+    refs = runtime._definition_refs(state)
+    stamp = run_cache.definition_stamp(refs, str(st.cwd), layer_stamps) if ident else ""
+    if state.get("status") not in runtime.LIVE_STATUSES:
+        _keep(cache, st, ident, refs, stamp, None)
+        return None
+    found = check(str(st.cwd), st.scope)
+    if found.get("state") in KEPT_STATES:
+        _keep(cache, st, ident, refs, stamp, found)
+    return found
+
+
+def _keep(cache: Any, st: Any, ident: Optional[tuple], refs, stamp: str,
+          found: Optional[Dict[str, Any]]) -> None:
+    if cache is None or ident is None or not stamp:
+        return
+    try:
+        cache.put_verdict(str(st.cwd), st.scope, ident, refs, stamp, found)
+    except Exception:  # noqa: BLE001
+        log.exception("run cache: could not keep the definition verdict of %s", st.scope)
 
 
 async def start_sweep(app: Any) -> None:

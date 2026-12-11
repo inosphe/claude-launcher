@@ -300,6 +300,13 @@ def qa_db() -> Path:
     return daemon_dir() / "qa.sqlite3"
 
 
+def run_cache_db() -> Path:
+    """What the daemon worked out about cflow2 runs -- the run index's slots
+    and the definition sweep's verdicts -- kept across restarts
+    (daemon/run_cache.py, claunch-l2jh0.1)."""
+    return daemon_dir() / "run-cache.sqlite3"
+
+
 def plan_db() -> Path:
     """Each session's plan and the user's decisions on it (plan/store.py,
     claunch-7jzp8)."""
