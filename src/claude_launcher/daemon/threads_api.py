@@ -961,11 +961,16 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             log.exception("threads: could not leave the pause record of %s", name)
 
     def guest_settled(session) -> None:
-        """Settle hook: the pause became an ending (unpause, archive, remove,
-        claunch-nfj9a). A session with no ``paused_at`` is not this hook's --
-        every other ending already ran it from the exit hook."""
-        if not getattr(session, "paused_at", None):
-            return
+        """Settle hook: return the seats a pause kept (claunch-nfj9a).
+
+        It reads no marker. ``SessionManager.unpause`` clears ``paused_at``
+        *before* it runs the settle hooks, so a hook that returned unless the
+        marker was set never ran on that path: the operator's kill of a paused
+        record would have left its seats behind for good (found in review,
+        CHANGES REQUESTED @ 595bd3aac). Every other settle hook reads no
+        marker either (``beads.session_settled``); and calling ``release``
+        for a session that was never a guest is harmless -- ``drop_guest``
+        answers an empty list."""
         release(session.sdef.name)
 
     def paste_step(session, images: list[dict], text: str):
