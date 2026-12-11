@@ -217,6 +217,66 @@ def _retry_line(run: dict) -> str:
     return f"claunch milestone gds6 retry --run {run.get('run_id')}"
 
 
+#: gds6-0qw1.53: a job the retirement sweep folds to ``abandoned`` keeps its
+#: exhausted reason in ``job.error`` after this marker.
+LAST_REJECTION_MARK = " — 마지막 거절: "
+#: How ``job.error`` starts when a session's retirement wrote over the reason.
+SESSION_ENDED = "세션이 끝났다"
+UNREADABLE_REASON = "사유를 읽을 수 없음"
+OVERWRITTEN_NOTE = "(세션 종료로 덮인 값일 수 있음 — 시도별 사유는 아직 API에 없다)"
+
+
+def _dict(v) -> dict:
+    return v if isinstance(v, dict) else {}
+
+
+def _error_reason(error: str) -> tuple:
+    """(reason, maybe overwritten) from a ``job.error``-shaped string."""
+    if LAST_REJECTION_MARK in error:
+        return error.split(LAST_REJECTION_MARK, 1)[1].strip(), False
+    return error, error.startswith(SESSION_ENDED)
+
+
+def _failure_reason(job: dict, last_round: dict) -> tuple:
+    """The failed turn's reason, first found wins (claunch-7pbgz):
+    ``job.last_rejection`` (gds6-0qw1.52) → the reason after
+    :data:`LAST_REJECTION_MARK` in ``job.error`` (gds6-0qw1.53) →
+    ``job.error`` → the last ``failures[]`` entry of the last round (kept
+    after a retry nulls ``job.error``, gds6-0qw1.52) → unreadable. Returns
+    (reason, maybe overwritten); nothing is invented."""
+    lr = _dict(job.get("last_rejection"))
+    if lr.get("reason"):
+        rule = f" (규칙 {lr['rule']})" if lr.get("rule") else ""
+        return f"{lr['reason']}{rule}", False
+    if job.get("error"):
+        return _error_reason(str(job["error"]))
+    failures = [f for f in last_round.get("failures") or [] if isinstance(f, dict)]
+    if failures and failures[-1].get("error"):
+        reason, overwritten = _error_reason(str(failures[-1]["error"]))
+        return f"{reason} (retry 전 실패 job {failures[-1].get('job_id')})", overwritten
+    return UNREADABLE_REASON, False
+
+
+def _failed_turn_line(run: dict) -> str:
+    """One line on the failed turn of an exit-7 run: its stage and round
+    (the last of ``run.rounds``), the job's kind, status and attempts, and
+    the reason. A field the answer lacks is left out, never invented."""
+    job = _dict(run.get("job"))
+    rounds = [r for r in run.get("rounds") or [] if isinstance(r, dict)]
+    last = rounds[-1] if rounds else {}
+    where = str(last.get("stage") or run.get("stage") or "?")
+    if last.get("round") is not None:
+        where += f" round {last['round']}"
+    parts = [where]
+    if job:
+        parts.append(f"job {job.get('kind') or '?'} {job.get('status') or '?'}")
+        if job.get("attempts") is not None:
+            parts.append(f"시도 {job['attempts']}")
+    reason, overwritten = _failure_reason(job, last)
+    parts.append(f"사유: {reason}")
+    return "실패 회차 — " + " · ".join(parts) + (f" {OVERWRITTEN_NOTE}" if overwritten else "")
+
+
 def _decision_lines(run: dict) -> list:
     """The decision bodies of a reviewing run, read from ``run.proposal``
     (gds6 RunView: the body sits there, not at the top level). Only the
@@ -260,7 +320,7 @@ def _verdict_lines(conn: dict, run: dict, code: int) -> list:
     screen = planner_http.delivery_screen(conn["server"], conn["workspace"],
                                           str(run.get("frame_id") or ""))
     if code == EXIT["retry_needed"]:
-        return [f"재시도 필요 — 설계 진행 화면: {screen}"]
+        return [f"재시도 필요 — 설계 진행 화면: {screen}", _failed_turn_line(run)]
     if code == EXIT["ok"]:
         return [f"끝 — 패킷: claunch milestone gds6 packet --run {run.get('run_id')}"]
     if code == EXIT["refused"]:
