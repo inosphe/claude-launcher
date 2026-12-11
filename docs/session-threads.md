@@ -105,6 +105,14 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
   load가 시작될 때의 순번과 비교해 쓰기 응답 전에 출발한 대화 읽기의 응답을 버린다. 폴링은 응답을 기다리지
   않고 3초마다 load를 시작하므로 load 순번(`seq`)으로 비교하면 겹친 틱이 앞선 응답을 버려 새 메시지가
   반영되지 않는다(리뷰 th-b9635a). 하네스: `tests/web/threadswrite_check.js`.
+- 게스트 행은 포커스가 있어도 다시 그린다(claunch-w5i49): `render()`는 `.th-guests`에 포커스가 있으면 그
+  행을 통째로 건너뛰었다. 초대 박스가 열리면 자기 안에 포커스를 두므로(열 때와, 그린 뒤의 지연 포커스),
+  박스가 열려 있는 동안의 모든 재그리기가 막혔다 — 페이지의 첫 역할 편집기는 `/api/threads/guest-presets`
+  응답 전에 그려져 select가 빈 채로 남았고, 초대 응답이 새 게스트를 실어 와도 칩이 서지 않았다. 지금은
+  포커스된 `<select>`(브라우저 팝업이 그 노드에 속한다)에만 건너뛰기가 걸리고, 텍스트 필드는 재그리기 뒤
+  포커스·캐럿을 되돌린다(`guestFieldOf`/`restoreGuestField`). 프리셋 응답은 화면의 select를 제자리에서
+  채우고(`fillPresetSelect`), 초대·역할 저장 버튼의 진행 상태도 제자리에서 바뀐다(`paintBriefButtons`).
+  프리셋 없이 그린 select는 「불러오는 중…」을 비활성 항목으로 보여 준다. 하네스: `tests/web/threadspane_check.js`.
 - 게스트 전달은 `asyncio.to_thread`를 지나므로 `Session.queue_delivery`가 워커 스레드에서
   불린다. 그 함수는 보내기 task를 세션 자신의 이벤트 루프에 만들고, 루프가 없거나 닫혀
   있으면 메시지를 접수하지 않고 `False`를 돌려준다 — 조용히 접수해 두고 아무도 타이핑하지
