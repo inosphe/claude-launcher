@@ -22789,7 +22789,9 @@ def _tree_view(manager: SessionManager, rec: Dict[str, Any], session: str,
     }
 
 
-def _session_cwd(manager: SessionManager, name: str) -> str:
+def _named_session_cwd(manager: SessionManager, name: str) -> str:
+    """The recorded directory of the session called ``name`` ('' when there is
+    no such session). Not ``_session_cwd`` above, which takes the session."""
     try:
         session = manager.get(name)
     except ManagerError:
@@ -22806,7 +22808,7 @@ def session_permissions(app: web.Application, name: str) -> Optional[Dict[str, A
     if access is None:
         return None
     manager: SessionManager = app["manager"]
-    cwd = _session_cwd(manager, name)
+    cwd = _named_session_cwd(manager, name)
     cwd_root = tree_access.tree_root(cwd) if cwd else ""
     trees = [_tree_view(manager, rec, name, cwd_root)
              for rec in tree_access.related_to(name, cwd)]

@@ -229,8 +229,15 @@ stdio MCP·CLI는 `CLAUNCH_SESSION`이 같은 환경의 세션 토큰(`CLAUNCH_M
 진입: 런의 cwd가 linked worktree이면 그 트리의 기록(`daemon/tree_access.py`가 쓰는
 `trees.json`)을 읽어 드라이버가 owner이거나 co-writer grant를 가진 세션인지 본다.
 아니면 작업을 시작하지 않고 `fail` outcome의 reason에 그 사실을 적는다. 문구에는
-owner의 이름과 rw를 얻는 길(대시보드 세션 상세 패널의 ro/rw, 이 트리에 대한
-co-writer grant)을 적고 재시도를 안내하지 않는다. main checkout은 owner가 없으므로
+owner의 이름과 그 거절 사유를 바꾸는 길을 적고 재시도를 안내하지 않는다: 세션이
+ro면 상세 패널의 ro/rw 토글(`tree_access.CHANGE_HOW`), 소유 거절이면 상세 패널
+권한 절의 take over·co-writer 지정(`tree_access.TREE_CHANGE_HOW`, `POST
+/api/trees/action`, 대시보드 로그인만)이다 — ro/rw 토글은 소유 기록을 바꾸지
+않는다(claunch-bxqxw). 위반 기록에는 사유 종류(`reason`: `read-only`·`not-owner`·
+`co-writer`), `tree`, `owner`가 함께 남고, 데몬의 cflow2 clock이 소유 거절마다
+사람이 승인하는 워크트리 권한 요청(`daemon/tree_requests.py`)을 만든다. 승인되면
+기록이 바뀌고 세션에 다시 실행하라는 알림이 가며, 거절된 노드는 그대로 실패로
+남는다(docs/session-tree-permissions.md). main checkout은 owner가 없으므로
 이 소유 검사에서 빠지고(D9) 세션 ro/rw 검사만 적용한다. 기록이 없는 linked
 worktree도 거절하지 않는다. 거절은 이 데몬 인스턴스가 backfill
 (`tree_access.STATE.enforced`)을 끝낸 뒤에만 서고, 권한 값은 런 시작 검사와 같은

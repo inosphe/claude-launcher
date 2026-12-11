@@ -10881,6 +10881,7 @@ tr.cd-row:has(.cd-add) .cd-num, tr.cd-row:has(.cd-del) .cd-num { color: #8b949e;
 }
 /* ---- Worktrees page (worktrees-page.js) ---- */
 #worktrees-view { flex: 1; overflow-y: auto; padding: 18px 26px; min-height: 0; }
+#permissions-view { flex: 1; overflow-y: auto; min-height: 0; }
 /* Chart (#/chart, chart-page.js): every session as a bar on one time axis.
    Columns: name, track, lifetime, cflow. The track is positioned inline by
    the page; every colour is here so the light theme derives it. */
