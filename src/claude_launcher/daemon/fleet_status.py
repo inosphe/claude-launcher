@@ -256,6 +256,22 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
         except Exception:  # noqa: BLE001 -- unreadable threads leave the rows without links
             threads = []
         attach_threads(rows, threads, root["session"])
+    out.update(actions_of(rec, decl, sessions, st=st, lookup=lookup, run_status=run_status))
+    return out
+
+
+def actions_of(rec: dict, decl: dict, sessions: List[dict], *, st: dict,
+               lookup: Callable[[str], Optional[dict]],
+               run_status: Callable[[str, str], Optional[dict]]) -> dict:
+    """``{root, root_run, actions[, workers]}`` of launch ``rec``: whether
+    each declared action can be pressed now, read from the root session's
+    main run and (a preset with a ``workers`` status) the launch's
+    delegations against the milestone state ``st``. The one reading of
+    "can be pressed" that :func:`build` shows and :func:`action_view`
+    presses (claunch-3gvfu): two copies of it would let the button the
+    screen offers and the press the server takes disagree."""
+    out: dict = {}
+    root = root_session(sessions)
     run = None
     slot = main_slot(root)
     if slot:
@@ -263,11 +279,58 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
             run = run_status(slot["cwd"], slot["scope"])
         except Exception:  # noqa: BLE001 -- an unreadable run is "no run", not a 500
             run = None
-    if "workers" in kinds:
+    if any(r.get("run") == "workers" for r in decl["status"]):
         out["workers"] = workers_status(rec, st, lookup)
     out["root"] = root["session"] if root else ""
     out["root_run"] = slot
     out["actions"] = [_action_state(a, run, out.get("workers")) for a in decl["actions"]]
+    return out
+
+
+#: The action verbs whose press reads the milestone state: ``reap`` ends only
+#: a worker the state shows holding no open scope, and ``cap`` falls back to
+#: the state's concurrency. The others are decided by the root run and the
+#: delegation records alone.
+STATE_VERBS = ("reap", "cap")
+
+
+def action_view(rec: dict, *, preset: Optional[dict], aid: str,
+                board: Callable[[str], object],
+                lookup: Callable[[str], Optional[dict]],
+                runs_of: Callable[[str, str], List[dict]],
+                run_status: Callable[[str, str], Optional[dict]],
+                **_ignored) -> dict:
+    """What a press of action ``aid`` on launch ``rec`` needs, read now
+    (claunch-3gvfu): the launch, its sessions and :func:`actions_of`. A
+    press used to run the whole :func:`build` -- the scope rows, the human
+    steps, the progress bar and the planner panel, 28 s for a 227-scope
+    milestone, 20 s of it the scope rows -- and the page gave up on it at
+    30 s. None of that decides a press. The milestone state (one board
+    process) is read only for the verbs that look at it
+    (:data:`STATE_VERBS`); an unreadable state reaps no worker
+    (:func:`workers_status`). Every fact is read here, not taken from the
+    status cache, so a write is never decided on a stale answer."""
+    decl = fleet.status_declaration(preset or {})
+    out: Dict[str, object] = {
+        "launch": {k: rec.get(k) for k in ("id", "preset", "board", "sessions")},
+        "preset_found": preset is not None,
+    }
+    sessions = _session_rows(list(rec.get("sessions") or []), lookup, runs_of)
+    out["sessions"] = sessions
+    st: dict = {}
+    want = next((a for a in decl["actions"] if a.get("id") == aid), None)
+    verb = fleet.action_verb((want or {}).get("run") or "")[0]
+    kinds = {r["run"] for r in decl["status"]}
+    if verb in STATE_VERBS and "workers" in kinds:
+        given = fleet.normalize_inputs(preset or {}, {"inputs": dict(rec.get("inputs") or {})})
+        spec = str(given["inputs"].get(fleet.planner_source(preset or {}) or "spec") or "")
+        try:
+            if spec:
+                b = milestone._snapshot(board(str(rec.get("board") or "")))
+                st = milestone.state(b, spec, prereq=milestone.PREREQ_NOT_READ)
+        except (milestone.MilestoneError, OSError):
+            st = {}
+    out.update(actions_of(rec, decl, sessions, st=st, lookup=lookup, run_status=run_status))
     return out
 
 
@@ -952,10 +1015,19 @@ def install(app, *, board: Callable[[str], object]) -> None:
             return web.json_response(
                 {"error": "a Fleet action is a person's; an agent session may not press it"},
                 status=403)
-        out, err = await payload(request.match_info["lid"], fresh=True)
-        if err:
-            return err
-        aid = request.match_info["aid"]
+        # claunch-3gvfu: the body first -- a press whose connection is gone
+        # ends here, not after the reads below -- then only what the press
+        # needs, read now (action_view), not the whole status build.
+        try:
+            body = await request.json() if request.can_read_body else {}
+        except ValueError:
+            return web.json_response({"error": "the body is not JSON"}, status=400)
+        body = body if isinstance(body, dict) else {}
+        lid, aid = request.match_info["lid"], request.match_info["aid"]
+        rec = await asyncio.to_thread(fleet_launches.get, lid)
+        if rec is None:
+            return web.json_response({"error": f"no fleet launch {lid!r}"}, status=404)
+        out = await asyncio.to_thread(action_view, rec, preset=preset_of(rec), aid=aid, **deps())
         action = next((a for a in out["actions"] if a["id"] == aid), None)
         if action is None:
             return web.json_response({"error": f"the preset declares no action {aid!r}"},
@@ -963,11 +1035,6 @@ def install(app, *, board: Callable[[str], object]) -> None:
         if not action["available"] or not out.get("root_run"):
             return web.json_response({"error": action["why"] or "not available now",
                                       "action": action}, status=409)
-        try:
-            body = await request.json() if request.can_read_body else {}
-        except ValueError:
-            return web.json_response({"error": "the body is not JSON"}, status=400)
-        body = body if isinstance(body, dict) else {}
         who = str(actor.get("name") or "web")
         if action["verb"] == "reap":
             return await reap(request, out, action, body, actor)

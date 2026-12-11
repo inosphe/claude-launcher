@@ -1495,6 +1495,17 @@ globalThis.FleetPage = (() => {
     return lines.join("\n");
   }
 
+  /* The line for a press whose request threw. A deadline (apiFetch's
+     TimeoutError) does not mean the daemon did nothing: the write may have
+     gone through after the page stopped waiting, so the line says to check
+     the status -- read again right after -- before pressing again. */
+  function pressFailed(a, err) {
+    const why = String((err && err.message) || err || "요청 실패");
+    if (err && err.name === "TimeoutError")
+      return `${a.label}: 응답 시간 초과 — 데몬이 이미 반영했을 수 있다. 다시 읽은 현황을 확인한 뒤 누른다 (${why})`;
+    return `${a.label}: 요청 실패 — ${why}`;
+  }
+
   async function pressAction(launchId, a, onBusy = () => {}, extra = {}) {
     const url = `/api/fleet/launches/${encodeURIComponent(launchId)}/actions/${encodeURIComponent(a.id)}`;
     let body = { ...extra };
@@ -1517,24 +1528,37 @@ globalThis.FleetPage = (() => {
       const q = `${a.label}${who}\n${a.help || ""}\n\n지금 실행할까?`;
       if (typeof confirm === "function" && !confirm(q)) return null;
     }
+    // claunch-3gvfu: whatever the request does -- answers, fails, or is
+    // aborted at its deadline -- the button is let go and the person gets a
+    // line. A thrown call used to skip `onBusy("")`, and the button stayed
+    // busy with nothing said. The line is a notice (not null), so both
+    // callers read the status again: a press that timed out may have been
+    // written by the daemon, and the redrawn status is what the person
+    // checks before pressing again.
     onBusy(a.id);
-    let got = await call(url, "POST", body);
-    const need = !got.ok && got.status === 409 && got.body.needs_cap;
-    if (need) {
-      const q = `${a.label} ${need.wanted} 은 워커 상한 ${need.max} 보다 크다.\n`
-        + `워커 상한도 ${need.wanted} 로 함께 올릴까? (최대 ${need.ceiling ?? "-"})`;
-      if (typeof confirm === "function" && confirm(q)) got = await call(url, "POST", { ...body, cap: true });
-      else { onBusy(""); return `${a.label}: 바꾸지 않음 — 워커 상한 ${need.max}`; }
+    let got;
+    try {
+      got = await call(url, "POST", body);
+      const need = !got.ok && got.status === 409 && got.body.needs_cap;
+      if (need) {
+        const q = `${a.label} ${need.wanted} 은 워커 상한 ${need.max} 보다 크다.\n`
+          + `워커 상한도 ${need.wanted} 로 함께 올릴까? (최대 ${need.ceiling ?? "-"})`;
+        if (typeof confirm === "function" && confirm(q)) got = await call(url, "POST", { ...body, cap: true });
+        else return `${a.label}: 바꾸지 않음 — 워커 상한 ${need.max}`;
+      }
+      const sure = !got.ok && got.status === 409 && got.body.needs_confirm;
+      if (sure) {
+        const q = sure.kind === "attach" ? attachQuestion(a, sure)
+          : `워커 상한 ${sure.value} 은 동시 진행 ${sure.concurrency} 보다 낮다.\n`
+            + `동시 진행 범위를 받을 워커가 모자라면 새 워커는 승인 카드로 간다. 그래도 ${sure.value} 로 바꿀까?`;
+        if (typeof confirm === "function" && confirm(q)) got = await call(url, "POST", { ...body, confirm: true });
+        else return `${a.label}: 바꾸지 않음`;
+      }
+    } catch (err) {
+      return pressFailed(a, err);
+    } finally {
+      onBusy("");
     }
-    const sure = !got.ok && got.status === 409 && got.body.needs_confirm;
-    if (sure) {
-      const q = sure.kind === "attach" ? attachQuestion(a, sure)
-        : `워커 상한 ${sure.value} 은 동시 진행 ${sure.concurrency} 보다 낮다.\n`
-          + `동시 진행 범위를 받을 워커가 모자라면 새 워커는 승인 카드로 간다. 그래도 ${sure.value} 로 바꿀까?`;
-      if (typeof confirm === "function" && confirm(q)) got = await call(url, "POST", { ...body, confirm: true });
-      else { onBusy(""); return `${a.label}: 바꾸지 않음`; }
-    }
-    onBusy("");
     if (!got.ok) return `${a.label}: ${got.body.error || `HTTP ${got.status}`}`;
     if (a.verb === "cap" && got.body.cap) {
       const c = got.body.cap;

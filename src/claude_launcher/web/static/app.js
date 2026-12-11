@@ -113,7 +113,10 @@ const API_TIMEOUT_MS = 30000;
 // deadline loses the result even when the daemon completes the action. A
 // Fleet launch (POST /api/fleet/launch) creates several sessions in one
 // request and is held to the same deadline (claunch-c4xrk: 30.9 s, 200, the
-// page showed "signal is aborted without reason").
+// page showed "signal is aborted without reason"). A Fleet status action
+// (POST /api/fleet/launches/{lid}/actions/{aid}) is a person's press that
+// writes, and its answer came back after 45 s while the page aborted it at
+// 30 s with no word (claunch-3gvfu): it is held to the same deadline.
 const API_ACTION_TIMEOUT_MS = 180000;
 
 function apiFetch(path, opts) {
@@ -121,7 +124,8 @@ function apiFetch(path, opts) {
   const method = String(o.method || "GET").toUpperCase();
   const sessionAction = method === "POST" &&
     (/^\/api\/sessions(?:\/[^/?]+\/(?:children|kill))?(?:\?.*)?$/.test(path) ||
-     /^\/api\/fleet\/launch(?:\?.*)?$/.test(path));
+     /^\/api\/fleet\/launch(?:\?.*)?$/.test(path) ||
+     /^\/api\/fleet\/launches\/[^/?]+\/actions\/[^/?]+(?:\?.*)?$/.test(path));
   const defaultLimit = sessionAction ? API_ACTION_TIMEOUT_MS : API_TIMEOUT_MS;
   // `timeout: 0` turns the deadline off; a value that is not a number keeps
   // the default rather than silently meaning "no limit".

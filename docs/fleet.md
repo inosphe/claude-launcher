@@ -326,6 +326,11 @@ actions:
   를 보내고, 데몬은 루트 런(scope 에 `~`·`+` 가 없는 런)의 열린 task 를 사람으로 보고하거나
   열린 선택지를 사람으로 고른 뒤 그 세션을 깨운다. 열려 있지 않은 동작은 비활성 버튼과 이유로
   보인다. 에이전트 호출자는 403, 열려 있지 않으면 409.
+- 누름은 현황 전체를 다시 계산하지 않는다(claunch-3gvfu). 데몬은 요청 본문을 먼저 읽고,
+  `fleet_status.action_view` 로 판정에 필요한 사실(세션, 루트 런, 위임; `reap`·`cap` 이면 범위
+  현황)만 캐시 없이 새로 읽는다. 버튼을 그리는 현황과 누름은 같은 판정 함수(`actions_of`)를 쓴다.
+  화면은 이 요청을 180초까지 기다리고, 시간이 초과되면 「데몬이 이미 반영했을 수 있다」는 안내와
+  함께 현황을 다시 읽는다. 어느 경우든 버튼의 진행 표시는 풀린다.
 - `workers`(claunch-rlta1): 이 launch 의 위임(`spawn_delegation.of_launch`, 해지되지 않은 것)이
   만든 워커 가운데 아직 세션인 것마다 class(`milestone.workers`: idle·active·parked), 쥔 범위,
   정리 가능 여부(`reapable`, idle 일 때만)와 이유를 싣고(`fleet_status.workers_status`), 위임마다
