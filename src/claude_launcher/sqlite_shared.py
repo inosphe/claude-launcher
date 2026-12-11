@@ -32,10 +32,19 @@ from pathlib import Path
 from typing import Iterable, Iterator, Optional, Union
 
 #: The pragmas every WAL store set on each fresh connection.
+#:
+#: ``journal_size_limit`` caps what a checkpoint leaves of the ``-wal`` file.
+#: Without it SQLite keeps the file at its largest size ever, so one big
+#: transaction leaves it there for good: ``sessions.db-wal`` stayed at 229 MB
+#: after a single 54,571-page write while the live part of the log was 217
+#: frames (claunch-l2jh0.2). A store that wants a smaller cap appends its own
+#: pragma after these; the last one set wins.
+WAL_SIZE_LIMIT = 64 * 1024 * 1024
 WAL_PRAGMAS = (
     "PRAGMA journal_mode=WAL",
     "PRAGMA synchronous=NORMAL",
     "PRAGMA busy_timeout=30000",
+    f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT}",
 )
 
 

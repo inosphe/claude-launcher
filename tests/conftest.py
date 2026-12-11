@@ -928,11 +928,13 @@ def no_shared_run_index():
     ``daemon/run_index.install`` sets a module-level index and a RunStore
     commit listener for the daemon's life; a test that starts the daemon in
     process would leave both to the next test of the worker."""
-    from claude_launcher.daemon import run_index
+    from claude_launcher.daemon import run_cache, run_index
 
     run_index.uninstall()
+    run_cache.uninstall()
     yield
     run_index.uninstall()
+    run_cache.uninstall()
 
 
 @pytest.fixture(autouse=True)

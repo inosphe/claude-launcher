@@ -67,6 +67,11 @@ _MIGRATED_KEY = "migrated_sessions_json"
 #: cannot trust what it remembers writing, and writes every row.
 _WRITER_KEY = "last_writer"
 
+#: A save that cannot trust what it remembers and so writes at least this
+#: many rows logs a warning naming why (claunch-l2jh0.2): one such save of the
+#: 13,210-row registry wrote 54,571 pages in one transaction.
+FULL_REWRITE_WARN_ROWS = 100
+
 
 class SessionStore:
     """The durable session registry, one row per session keyed by name."""
@@ -227,10 +232,15 @@ class SessionStore:
                 row = conn.execute(
                     "SELECT value FROM meta WHERE key=?", (_WRITER_KEY,)
                 ).fetchone()
+                full_why = None
                 if self._token is None or (row[0] if row else None) != self._token:
                     # Another writer (an overlapping daemon, a second store on
                     # the same file) may have changed rows this object remembers:
                     # nothing remembered is evidence of what is on disk now.
+                    if self._token is None:
+                        full_why = "nothing saved or seeded yet, or the last save failed"
+                    else:
+                        full_why = "another writer's token is on the table"
                     written = {}
                 changed = False
                 for name, entry in rows:
@@ -253,6 +263,14 @@ class SessionStore:
                             conn.execute("DELETE FROM sessions WHERE name=?", (n,))
                             written.pop(n, None)
                             changed = True
+                if full_why is not None and len(rows) >= FULL_REWRITE_WARN_ROWS:
+                    # Every row goes out in this one transaction, and the WAL
+                    # file grows by about the whole table (claunch-l2jh0.2).
+                    log.warning(
+                        "session store: writing all %d row(s) again (%s)",
+                        len(rows),
+                        full_why,
+                    )
                 if changed:
                     token = f"{self._token_base}:{next(self._token_seq)}"
                     conn.execute(

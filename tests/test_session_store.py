@@ -297,3 +297,65 @@ def test_a_plain_load_remembers_nothing(tmp_path, monkeypatch):
     upserts = _traced(store, monkeypatch)
     store.save(entries)
     assert len(upserts) == 2
+
+
+# -- the WAL file's size and full rewrites (claunch-l2jh0.2) ---------------- #
+
+
+
+def _wal_bytes(path):
+    wal = path.with_name(path.name + "-wal")
+    return wal.stat().st_size if wal.exists() else 0
+
+
+def test_the_store_caps_what_a_checkpoint_leaves_of_the_wal(tmp_path):
+    path = tmp_path / "sessions.db"
+    store = db.SessionStore(path)
+    with store._connect() as conn:
+        limit = conn.execute("PRAGMA journal_size_limit").fetchone()[0]
+    assert limit == db.sqlite_shared.WAL_SIZE_LIMIT
+
+
+def test_a_large_write_leaves_the_wal_at_the_cap_after_a_checkpoint(tmp_path):
+    """The live failure: one transaction grew the file to 229 MB and no
+    later checkpoint shrank it. A capped store returns to the cap once the log
+    is checkpointed and written to again (a 64 KiB cap stands in for 64 MB)."""
+    path = tmp_path / "sessions.db"
+    shared = db.sqlite_shared.SharedConnection(
+        path,
+        pragmas=(*db.sqlite_shared.WAL_PRAGMAS, "PRAGMA journal_size_limit=65536"),
+    )
+    with shared.write() as conn:
+        conn.execute("CREATE TABLE t (v TEXT)")
+        conn.executemany("INSERT INTO t VALUES (?)", [("x" * 4000,)] * 300)
+    grown = _wal_bytes(path)
+    with shared.use() as conn:
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    with shared.write() as conn:
+        conn.execute("INSERT INTO t VALUES ('y')")
+    shared.close()
+    assert grown > 1024 * 1024
+    assert _wal_bytes(path) <= 65536
+
+
+def test_a_save_that_writes_every_row_says_why(tmp_path, caplog):
+    path = tmp_path / "sessions.db"
+    mine, other = db.SessionStore(path), db.SessionStore(path)
+    entries = [_entry(f"s{i}") for i in range(db.FULL_REWRITE_WARN_ROWS)]
+    mine.save(entries)
+    other.save([_entry("s0", exit_code=9)], prune=False)
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger=db.log.name):
+        mine.save(entries)
+    lines = [r.getMessage() for r in caplog.records]
+    assert any(
+        f"writing all {db.FULL_REWRITE_WARN_ROWS} row(s) again" in m
+        and "another writer" in m
+        for m in lines
+    ), lines
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger=db.log.name):
+        mine.save(entries)
+    assert not [r for r in caplog.records if "writing all" in r.getMessage()]

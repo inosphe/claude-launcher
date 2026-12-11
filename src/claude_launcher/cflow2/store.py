@@ -146,6 +146,7 @@ def session_of(scope: str) -> str:
 #: :meth:`RunStore.write_chart`). The daemon's run index listens, so a run
 #: the daemon writes is re-read on the index's next pass whatever the tier of
 #: its session (claunch-gq6pq). A listener that raises is logged and skipped.
+#: A write made outside the daemon is posted to it (:mod:`.write_notice`).
 _commit_listeners: List[Callable[[Path, str], None]] = []
 
 
@@ -165,6 +166,10 @@ def _committed(cwd: Path, scope: str) -> None:
             fn(cwd, scope)
         except Exception:  # noqa: BLE001 -- a listener never fails the write
             log.exception("cflow2 commit listener failed for %s", scope)
+    # Outside the daemon, tell it (claunch-l2jh0.1); inside, a no-op.
+    from . import write_notice
+
+    write_notice.notify(cwd, scope)
 
 
 def daemon_of(scope: str) -> Optional[str]:

@@ -908,8 +908,10 @@ async def _serve(
     # One cflow2 run index for the daemon (claunch-gq6pq): the run event
     # clock and merge_status.leader_runs (git activity, landing audit, merge
     # train) share it, and the daemon's own run writes reach it at once.
-    from . import run_index
-    shared_run_index = run_index.install(manager)
+    # Its slots, and the definition sweep's verdicts, are kept on disk
+    # across restarts (claunch-l2jh0.1).
+    from . import run_cache, run_index
+    shared_run_index = run_index.install(manager, cache=run_cache.install(paths.run_cache_db()))
     event_clock = cflow_clock.RunEventClock(manager, mesh_manager, run_index=shared_run_index)
     # A reviewer the workflow ends on its own is told to the person on the
     # notification channel, not asked (claunch-5aysr).
