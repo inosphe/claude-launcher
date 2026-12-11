@@ -18591,6 +18591,26 @@ async def _onboard_compose(request, session, body: dict, ob: _Onboarding, *,
                 + beads_mod.compose_none_note(none, session=name),
             )
 
+    # What the checkout's create hook warned about when it made the tree
+    # (claunch-alovc): the hook exited 0, so the creation went through, and
+    # its warnings are kept in the creation record for every session that
+    # starts in that checkout. Nothing is added when there are none -- no
+    # hook, an older hook, or a hook with nothing to say.
+    try:
+        hook_note = await asyncio.to_thread(
+            lambda: worktree_mod.compose_warnings_note(
+                worktree_mod.created_warnings(Path(cwd))
+            )
+        )
+    except Exception:  # noqa: BLE001 - a hint, never a refusal
+        log.warning("could not read the create-hook warnings of %s", cwd,
+                    exc_info=True)
+        hook_note = ""
+    if hook_note:
+        plan = replace(
+            plan, task=(plan.task + "\n\n" if plan.task else "") + hook_note
+        )
+
     # Where the landing request would go, when the session files one
     # (claunch-lrdva): reported in the response so the operator and the caller
     # both see the grade, and the form's own `POST /api/sessions/check` is what

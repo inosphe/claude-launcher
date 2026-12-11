@@ -50,7 +50,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 
 from . import herdr
 from claude_launcher import request_context
@@ -122,6 +122,12 @@ CREATE_RECORD = "claunch-create.json"
 #: of a large Unreal tree takes about a minute; a hook that falls back to a
 #: full copy can take far longer, and is still better finished than killed.
 DEFAULT_CREATE_TIMEOUT = 1800.0
+
+#: How much of a create hook's warnings a session opening carries: at most
+#: this many lines, each cut to this many characters. A hook that reports a
+#: compiler's output one warning per line would otherwise fill the opening.
+HOOK_WARNINGS_SHOWN = 20
+HOOK_WARNING_CHARS = 300
 
 #: Filesystems on which a Windows block clone (FSCTL_DUPLICATE_EXTENTS_TO_FILE)
 #: is possible. NTFS is not one of them: a "copy-on-write" hook run there copies
@@ -888,44 +894,151 @@ def _admin_dir(path: Path) -> Optional[Path]:
     return admin if admin.is_absolute() else Path(path) / admin
 
 
-def _record_creation(path: Path, mode: str, hook: Optional[CreateHook]) -> None:
-    """Note on the checkout how it was made. Best effort: a record that
-    cannot be written costs a badge, never a launch."""
+def _write_record(path: Path, record: dict) -> None:
+    """Write ``record`` as the checkout's creation record. Best effort: a
+    record that cannot be written costs a badge, never a launch."""
     admin = _admin_dir(path)
     if admin is None:
         return
     try:
-        (admin / CREATE_RECORD).write_text(json.dumps({
-            "mode": mode,
-            "command": list(hook.command) if hook else [],
-            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        }), encoding="utf-8")
+        (admin / CREATE_RECORD).write_text(json.dumps(record), encoding="utf-8")
     except OSError:
         pass
+
+
+def _record_creation(path: Path, mode: str, hook: Optional[CreateHook],
+                     warnings: Sequence[str] = ()) -> None:
+    """Note on the checkout how it was made, and what its create hook warned
+    about (:func:`hook_warnings`). The hook's own run already wrote the
+    warnings (:func:`_run_create_hook`); they are written again here because
+    this write replaces the whole record."""
+    record = {
+        "mode": mode,
+        "command": list(hook.command) if hook else [],
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    if warnings:
+        record["warnings"] = list(warnings)
+    _write_record(path, record)
+
+
+def _read_record(path: Path) -> dict:
+    """The creation record of the checkout at ``path``; ``{}`` when it has
+    none or it cannot be read."""
+    admin = _admin_dir(path)
+    if admin is None:
+        return {}
+    try:
+        data = json.loads((admin / CREATE_RECORD).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def created_mode(path: Path) -> str:
     """How the checkout at ``path`` was made, from its creation record.
 
     ``""`` for a checkout claunch did not make, or made before the record
-    existed -- unknown, which is not the same as ``git``.
+    existed -- unknown, which is not the same as ``git``. A record written by
+    a create hook run that no :func:`create` followed (milestone.py makes its
+    workers' checkouts that way) holds warnings and no mode, and reads ``""``
+    too.
     """
-    admin = _admin_dir(path)
-    if admin is None:
-        return ""
-    try:
-        data = json.loads((admin / CREATE_RECORD).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
-    mode = data.get("mode") if isinstance(data, dict) else None
+    mode = _read_record(path).get("mode")
     return mode if isinstance(mode, str) else ""
+
+
+def hook_warnings(stdout: str) -> List[str]:
+    """The warnings a create hook reported on its standard output.
+
+    The contract (claunch-alovc, agreed with ue-setup): in hook mode the hook
+    prints, as the last line of stdout, one compact JSON object whose
+    ``warnings`` is an array of strings. Anything else -- no output, a last
+    line that is not a JSON object, no ``warnings``, a ``warnings`` that is
+    not a list of strings -- is a hook that reports no warnings, so hooks
+    written before the contract keep working. Empty strings are dropped.
+    """
+    lines = [line for line in (stdout or "").splitlines() if line.strip()]
+    if not lines:
+        return []
+    try:
+        data = json.loads(lines[-1])
+    except ValueError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    warnings = data.get("warnings")
+    if not isinstance(warnings, list) or not all(isinstance(w, str) for w in warnings):
+        return []
+    return [w for w in warnings if w.strip()]
+
+
+def created_warnings(path: Path) -> dict:
+    """What the create hook of the checkout holding ``path`` warned about.
+
+    ``path`` may be the checkout or a directory inside it. The answer is
+    ``{"warnings": [...], "command": [...], "created_at": "..."}`` from its
+    creation record, or ``{}`` when the checkout has no record or the record
+    carries no warnings.
+    """
+    for candidate in (Path(path), *Path(path).parents):
+        if (candidate / ".git").exists():
+            record = _read_record(candidate)
+            warnings = record.get("warnings")
+            if not isinstance(warnings, list):
+                return {}
+            warnings = [w for w in warnings if isinstance(w, str) and w.strip()]
+            if not warnings:
+                return {}
+            command = record.get("command")
+            created_at = record.get("created_at")
+            return {
+                "warnings": warnings,
+                "command": command if isinstance(command, list) else [],
+                "created_at": created_at if isinstance(created_at, str) else "",
+            }
+    return {}
+
+
+def compose_warnings_note(found: dict) -> str:
+    """The session-opening block for a checkout's create-hook warnings
+    (:func:`created_warnings`); ``""`` when there are none.
+
+    At most :data:`HOOK_WARNINGS_SHOWN` lines of :data:`HOOK_WARNING_CHARS`
+    characters each; what is left over is counted, not shown.
+    """
+    warnings = list((found or {}).get("warnings") or [])
+    if not warnings:
+        return ""
+    command = " ".join(str(c) for c in (found.get("command") or []))
+    when = found.get("created_at") or "unknown time"
+    lines = [
+        f"[worktree] This checkout's create hook ({command or 'unknown command'}) "
+        f"succeeded at {when} but reported {len(warnings)} warning(s).",
+        "These are the warnings from when the checkout was made; they may "
+        "already be resolved. Check before relying on what they describe.",
+    ]
+    for warning in warnings[:HOOK_WARNINGS_SHOWN]:
+        text = " ".join(warning.split())
+        if len(text) > HOOK_WARNING_CHARS:
+            text = text[:HOOK_WARNING_CHARS - 3] + "..."
+        lines.append(f"- {text}")
+    rest = len(warnings) - HOOK_WARNINGS_SHOWN
+    if rest > 0:
+        lines.append(f"- ... and {rest} more")
+    return "\n".join(lines)
 
 
 def _run_create_hook(
     root: Path, hook: CreateHook, path: Path, name: str, *,
     new_branch: bool, start: str,
-) -> None:
+) -> List[str]:
     """Run the repository's create command and hold it to the contract.
+
+    Returns the warnings the command reported on success (:func:`hook_warnings`)
+    and, when there are any, writes them into the checkout's creation record
+    here -- milestone.py calls this without :func:`create`, and its checkouts
+    get no other record. :func:`create` writes the full record afterwards.
 
     The command gets the request in its environment -- ``CLAUNCH_WT_ROOT``
     (the main checkout), ``CLAUNCH_WT_PATH`` (where the checkout must be),
@@ -967,6 +1080,14 @@ def _run_create_hook(
             f"create hook {shown!r} exited 0 but {path} is not a registered "
             "worktree of this repository"
         )
+    warnings = hook_warnings(done.stdout)
+    if warnings:
+        _write_record(path, {
+            "command": list(hook.command),
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "warnings": warnings,
+        })
+    return warnings
 
 
 def create(root: Path, name: str, *, start: str = "") -> Worktree:
@@ -1008,10 +1129,11 @@ def create(root: Path, name: str, *, start: str = "") -> Worktree:
     # `git worktree add` refuses either if the branch is checked out somewhere
     # else, which is the refusal we want.
     reused_branch = _branch_exists(root, name)
+    warnings: List[str] = []
     if hook is not None:
         mode = creation_mode(root)["mode"]
-        _run_create_hook(root, hook, path, name,
-                         new_branch=not reused_branch, start=start)
+        warnings = _run_create_hook(root, hook, path, name,
+                                    new_branch=not reused_branch, start=start)
     else:
         mode = MODE_GIT
         args = (
@@ -1029,7 +1151,7 @@ def create(root: Path, name: str, *, start: str = "") -> Worktree:
             raise WorktreeError(
                 f"git worktree add failed (exit {done.returncode}): {detail}"
             )
-    _record_creation(path, mode, hook)
+    _record_creation(path, mode, hook, warnings)
     inherit_mcp_approval(root, path)
     return Worktree(
         path=path, name=name, branch=current_branch(path) or name, created=True,
