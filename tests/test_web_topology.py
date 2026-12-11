@@ -1093,6 +1093,7 @@ BROWSER_CHECKS = [
         "sessiongridlineage_browser.cjs",
         "railchildline_browser.cjs",
         "termfit_browser.cjs",
+        "clipanescroll_browser.cjs",
         "floatrefit_browser.cjs",
         "floatscale_browser.cjs",
         "renderbudget_browser.cjs",

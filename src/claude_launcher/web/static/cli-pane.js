@@ -302,7 +302,16 @@ function CliPaneModule(deps) {
       }
     });
     fitObserver = new ResizeObserver(() => refit());
-    fitObserver.observe(root);
+    // The box the grid is measured against is `.cli-pane-term`, the element
+    // FitAddon reads (it is xterm's parent). Observing the pane's root instead
+    // missed every change that moves the terminal's edge without changing the
+    // pane's own height: the proposal strip growing above the terminal takes
+    // its height off the box while the pane stays the same. The grid then kept
+    // the row count it had for the taller box, xterm drew past the bottom of
+    // the box, and the newest line (and the prompt under it) stayed outside
+    // the visible area until some other resize moved the pane's root — the
+    // "works only after you resize the panel once" report (claunch-0ujpi).
+    fitObserver.observe(termHost);
     refit();
     connect();
   }

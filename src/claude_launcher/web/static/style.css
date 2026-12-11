@@ -4599,6 +4599,29 @@ body.term-split[data-page="log"] #log-view { flex: var(--split-term, 0.6) 1 0; m
 .cli-pane-term .xterm-viewport {
   overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
 }
+/* The scrollbar is how a reader sees that there is more above: the shell's
+   output is long and the pane is short, and xterm's own bar only shows while
+   the wheel moves (its visibility controller hides it again when the wheel
+   stops). A shell pane's scrollback is the reason the terminal has one —
+   a prompt at the bottom and history above it — so this bar stays on screen
+   while there is anything to scroll, whether the reader is wheeling or not
+   (claunch-0ujpi).
+
+   The selector names the `.fade` state on purpose. xterm gives the bar one of
+   three classes (vendor/xterm.js, ScrollbarVisibilityController):
+   `invisible scrollbar vertical` when there is nothing to scroll,
+   `invisible scrollbar vertical fade` when there is scrollback but the wheel
+   has stopped, and `visible scrollbar vertical` while it turns. Only the
+   middle state is the one this feature is about; the first must keep xterm's
+   own hiding, or the empty 14px lane is painted and swallows clicks over the
+   terminal's right edge (measured: `rgb(67,68,71)` over the whole lane with
+   the bar's own opacity forced to 1, against `rgb(20,22,26)`, the terminal
+   background, when xterm's class is left alone). `.visible` already carries
+   the same opacity and hit area from xterm, so it is not named either. */
+.cli-pane-term .xterm .xterm-scrollable-element > .scrollbar.vertical.fade {
+  opacity: 1; pointer-events: auto;
+}
+
 .cli-suggest-row {
   display: flex; align-items: baseline; gap: 8px; padding: 4px 0;
   font-size: 12px; color: #c6cdd5; border-bottom: 1px solid #21262d;
