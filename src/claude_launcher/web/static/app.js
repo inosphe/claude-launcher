@@ -33261,6 +33261,8 @@ function syncSplitPane() {
   document.body.classList.toggle("term-split", up);
   document.body.classList.toggle("split-float", float);
   document.body.classList.toggle("split-phone", phone);
+  // The phone's pane row marks the open pane; repaint it on every open/close.
+  if (typeof noticePaneRowPaint === "function") noticePaneRowPaint();
   // Every kind of pane enlarges: ⤢ sits in the frame they all share. A
   // floating window is not in the column, so it has nothing to enlarge into.
   const max = up && remembered.max;
@@ -79972,7 +79974,7 @@ let noticeSeq = 0;
    named here; the card never grows to reach it), and a modal's head is not
    part of this stack either. */
 const NOTICE_BARS = [
-  "#mobile-top", "#session-tabs", "#term-header",
+  "#mobile-top", "#mobile-pane-row", "#mobile-notice-row", "#session-tabs", "#term-header",
   "#term-fatal-row", "#term-landing-row", "#term-subproc-row", "#mobile-landing-row",
   "#term-queued", "#term-window", "#term-timers", "#term-procs",
   "#term-cflow",
@@ -80350,7 +80352,7 @@ function noticeHeadCursorPaint() {
    숨길수 있는 기능을 만들어줘」).
 
    A phone draws no corner cards (style.css hides #notices and #notice-head
-   at 600px), so this row is the whole of the phone's notice surface outside
+   at 820px, the MOBILE_MQ step), so this row is the whole of the phone's notice surface outside
    the panel: the count of what is waiting, and one press that opens the
    panel. The × puts the row away and the choice is kept per browser like
    mute and the fold switch — but a request the reader has not seen brings
@@ -80485,6 +80487,56 @@ function noticePhoneRowPaint() {
   hide.setAttribute("aria-label", hide.title);
   hide.addEventListener("click", () => noticePhoneRowSetHidden(true));
   row.appendChild(hide);
+}
+
+/* The phone's pane row (claunch-u7mcb.2): one tab per pane this session can
+   open, drawn from SPLIT_PANES with the same button each pane already has in
+   the desktop header. The test for "can this session open it" is that
+   button's own state — a pane whose header button is hidden or absent is one
+   this session has nothing to show. A press goes through togglePhonePane, so
+   open, close, swap between panes and the single history entry that makes
+   Back close the pane are all the code that already served the ⋯ menu.
+   The active tab follows phonePaneShown(), so the row says which pane is up
+   and closes the one it names on a second press. */
+function noticePaneRowPaint() {
+  const row = $("mobile-pane-row");
+  if (!row || !row.classList) return;
+  const name = currentName;
+  const active = typeof phonePaneShown === "function" && phonePaneShown()
+    ? (typeof phonePane !== "undefined" && phonePane ? phonePane.kind : null)
+    : null;
+  // The header's pane buttons are the list (HEADER_PANES): the talk panes
+  // (chat, threads, qa) first, the rest in header order. The briefing strip is
+  // no pane. A hidden button means this session cannot show that pane (qa
+  // without a door, chart, fleet on a plain session) — the phone offers only
+  // what the desktop head offers.
+  const TALK = ["chat", "threads", "qa"];
+  const rank = (kind) => (TALK.includes(kind) ? TALK.indexOf(kind) : TALK.length);
+  const panes = Object.entries(HEADER_PANES)
+    .filter(([id]) => id !== "term-brief")
+    .map(([id, kind], i) => ({ id, kind, i, btn: $(id) }))
+    .filter((p) => !!p.btn && !p.btn.classList.contains("hidden"))
+    .sort((a, b) => rank(a.kind) - rank(b.kind) || a.i - b.i);
+  const up = !!name && panes.length > 0;
+  row.classList.toggle("hidden", !up);
+  if (!up) return;
+  const sig = [name, active, panes.map((p) => p.kind).join(",")].join("|");
+  if (row.__paneSig === sig) return;
+  row.__paneSig = sig;
+  row.replaceChildren();
+  for (const p of panes) {
+    // The label is the header button's word without its glyph ("⬒ run" → "run").
+    const full = (SPLIT_PANES[p.kind] && SPLIT_PANES[p.kind].title)
+      || (p.btn.textContent || "").trim() || p.kind;
+    const b = el("button", "mobile-pane-tab", full.replace(/^\S+\s+/, ""));
+    b.type = "button";
+    b.dataset.pane = p.kind;
+    b.setAttribute("role", "tab");
+    b.setAttribute("aria-selected", String(p.kind === active));
+    b.title = p.btn.title || full;
+    b.addEventListener("click", () => togglePhonePane(currentName, p.kind));
+    row.appendChild(b);
+  }
 }
 
 function noticeSetMuted(on) {
@@ -83649,6 +83701,10 @@ function noticeBellPaint() {
   // same poll, so it is repainted here rather than on a second schedule: one
   // place that knows a count moved (claunch-u7mcb B).
   if (typeof noticePhoneRowPaint === "function") noticePhoneRowPaint();
+  // The pane row lists panes, not counts, but it is drawn from the same poll
+  // as the bell and changes when a session's panes do (a new kind, a pane
+  // closed from here) — one schedule keeps the two rows from disagreeing.
+  if (typeof noticePaneRowPaint === "function") noticePaneRowPaint();
   for (const id of NOTICE_BELL_IDS) {
     const bell = $(id);
     if (!bell) continue;

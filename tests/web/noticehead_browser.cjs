@@ -184,8 +184,8 @@ const ask = (id) => ({
     // its notification surface is the panel, and #mobile-notice-row stands in
     // for the cards. What used to be checked here — that a collapsed header at
     // 390px is still one cell and stays on screen after a drag — describes a
-    // surface the phone no longer draws. The check that replaces it: at 600px
-    // and below the header is gone and the notice line is up.
+    // surface the phone no longer draws. The check that replaces it: at 820px
+    // (MOBILE_MQ, claunch-u7mcb.4) and below the header is gone and the notice line is up.
     await page.setViewportSize({ width: 390, height: 800 });
     await settle();
     const phone = await page.evaluate(() => ({
@@ -597,14 +597,15 @@ const ask = (id) => ({
     tallHead = await head();
     assert.ok(tallHead.at.bottom <= 892 && tallHead.at.bottom >= 891,
       `the header clamps to the bottom edge: ${JSON.stringify(tallHead)}`);
-    // 601px is the narrowest width that still draws the corner strip
-    // (claunch-u7mcb B hides it at 600 and below), so this is where the
-    // clamping on a narrow viewport can be measured at all.
-    await page.setViewportSize({ width: 601, height: 350 });
+    // 821px is the narrowest width that still draws the corner strip
+    // (claunch-u7mcb B hides it at 820 and below, MOBILE_MQ's step since
+    // claunch-u7mcb.4), so this is where the clamping on a narrow viewport
+    // can be measured at all.
+    await page.setViewportSize({ width: 821, height: 350 });
     await settle();
     tallHead = await head();
     assert.ok(tallHead.at.top >= 8 && tallHead.at.bottom <= 342
-      && tallHead.at.left >= 8 && tallHead.at.right <= 593,
+      && tallHead.at.left >= 8 && tallHead.at.right <= 813,
     `shrinking the viewport keeps the header inside: ${JSON.stringify(tallHead)}`);
 
     // The persisted offset was saved at the larger viewport's bottom.

@@ -3,12 +3,14 @@
 
    This file used to pin the phone's two-row fold (claunch-8czp7.4): a card's
    title on one line, its answers and the fold toggle on the next, the body
-   behind the toggle. That card does not exist any more — at 600px and below
+   behind the toggle. That card does not exist any more — at 820px and below
    #notices and #notice-head are hidden and #mobile-notice-row stands in
    their place — so the checks are about the replacement, which is what a
    phone's notification surface is now. The two-row fold itself still applies
-   to a card that IS drawn: at 601px and up, which noticestack_browser and
-   noticefold_browser measure.
+   to a card that IS drawn: at 821px and up, which noticestack_browser and
+   noticefold_browser measure. The step is MOBILE_MQ's 820px, where the
+   phone top bar takes over (claunch-u7mcb.4; it was 600px, and a 601-820px
+   screen drew the phone bar with the desktop's cards).
 
    Pinned here, in a real browser against the shipped stylesheet and app.js,
    at 390×844:
@@ -16,7 +18,7 @@
    2. the line counts what is waiting and opens the panel on a press;
    3. the line's × puts it away, and the choice survives a reload;
    4. a request arriving after the reader hid it brings the line back;
-   5. at 601px the strip is back and the line is gone. */
+   5. at 821px the strip is back and the line is gone. */
 const assert = require("node:assert/strict");
 const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
@@ -173,15 +175,15 @@ const SHORT_ASK = {
     assert.equal(m.row, false,
       `and it goes away again once that arrival has been on screen (${JSON.stringify(m)})`);
 
-    // 5. at 601px the strip is back and the line is gone.
-    await load(601, 844);
+    // 5. at 821px the strip is back and the line is gone.
+    await load(821, 844);
     await page.evaluate(() => applyRunGate([], []));
     await page.evaluate(() => refreshRestartGate());
     restartOn = true;
     await page.evaluate(() => refreshRestartGate());
     await settle();
     m = await line();
-    assert.notEqual(m.strip, "none", `601px draws the strip (${JSON.stringify(m)})`);
+    assert.notEqual(m.strip, "none", `821px draws the strip (${JSON.stringify(m)})`);
     assert.equal(m.row, false, `and not the phone's line (${JSON.stringify(m)})`);
 
     assert.deepEqual(errors, [], "no page errors");
