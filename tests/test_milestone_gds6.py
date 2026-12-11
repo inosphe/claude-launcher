@@ -602,8 +602,76 @@ def test_wait_of_a_failed_run_is_exit_7_with_the_retry_line_before_the_verdict(f
             (200, {"ok": True, "run": _run(phase="failed"), "base": BASE}))
     code, out, _ = _go("wait", _planner(fake.url), run="run.a", poll=0.01)
     assert code == 7
-    assert out[-2] == "claunch milestone gds6 retry --run run.a"
-    assert out[-1].startswith("재시도 필요 — 설계 진행 화면: ")
+    assert out[-3] == "claunch milestone gds6 retry --run run.a"
+    assert out[-2].startswith("재시도 필요 — 설계 진행 화면: ")
+    assert out[-1] == "실패 회차 — wiring · 사유: 사유를 읽을 수 없음"
+
+
+# --------------------------- exit 7: the failed turn's reason (claunch-7pbgz)
+#
+# Four answer shapes (th-636741 m-902cffc1, m-3732062a, m-cdf71455). Reason
+# order: job.last_rejection -> job.error after " — 마지막 거절: " -> job.error
+# -> the last round's failures[-1].error -> "사유를 읽을 수 없음".
+
+
+def _failed_wait(fake, run):
+    fake.on("GET", "/api/delivery/run.a", (200, {"ok": True, "run": run, "base": BASE}))
+    code, out, _ = _go("wait", _planner(fake.url), run="run.a", poll=0.01)
+    assert code == 7 and out[-2].startswith("재시도 필요 — 설계 진행 화면: ")
+    return out[-1]
+
+
+#: job and rounds[-1] as yqc run.8e95b82dbe77 answered (th-636741 m-902cffc1).
+#: That run's real phase is "stopped" (exit 1); only phase is changed to
+#: "failed" here so the answer takes the exit-7 path -- it is not a real
+#: exit-7 answer.
+YQC_JOB = {"job_id": "ff877e551954", "kind": "impact_design", "status": "abandoned",
+           "attempts": 3, "error": "세션이 끝났다: job-shelter-zero-ff877e551954"}
+YQC_ROUND = {"stage": "design", "round": 2, "job_id": "ff877e551954", "outcome": "stopped"}
+
+
+def test_exit_7_today_shape_prints_job_error_with_the_overwritten_note(fake):
+    line = _failed_wait(fake, _run(phase="failed", stage="design", job=dict(YQC_JOB),
+                                   rounds=[dict(YQC_ROUND)]))
+    assert line == ("실패 회차 — design round 2 · job impact_design abandoned · 시도 3 · "
+                    "사유: 세션이 끝났다: job-shelter-zero-ff877e551954 "
+                    "(세션 종료로 덮인 값일 수 있음 — 시도별 사유는 아직 API에 없다)")
+
+
+def test_exit_7_0qw1_53_error_shows_the_last_rejection_and_no_note(fake):
+    job = dict(YQC_JOB, error="세션이 끝났다: job-shelter-zero-ff877e551954"
+                              " — 마지막 거절: W2.contract.stores: 저장소 누락")
+    line = _failed_wait(fake, _run(phase="failed", job=job, rounds=[dict(YQC_ROUND)]))
+    assert line == ("실패 회차 — design round 2 · job impact_design abandoned · 시도 3 · "
+                    "사유: W2.contract.stores: 저장소 누락")
+
+
+def test_exit_7_last_rejection_comes_before_job_error(fake):
+    job = dict(YQC_JOB, last_rejection={"attempt": 3, "rule": "W2.contract.stores",
+                                        "reason": "저장소 누락", "at": "2026-12-11T04:40:00Z"})
+    line = _failed_wait(fake, _run(phase="failed", job=job, rounds=[dict(YQC_ROUND)]))
+    assert line == ("실패 회차 — design round 2 · job impact_design abandoned · 시도 3 · "
+                    "사유: 저장소 누락 (규칙 W2.contract.stores)")
+    assert "덮인 값" not in line
+
+
+def test_exit_7_after_retry_reads_the_round_failures_when_job_error_is_null(fake):
+    job = {"job_id": "da1090e8244d", "kind": "impact_design", "status": "failed",
+           "attempts": 0, "error": None, "last_rejection": None}
+    rnd = dict(YQC_ROUND, job_id="da1090e8244d", failures=[
+        {"job_id": "da1090e8244d", "status": "rejected", "error": "coverage: 규칙 6개 누락",
+         "attempts": 3, "at": "2026-12-11T04:40:00Z"}])
+    line = _failed_wait(fake, _run(phase="failed", job=job, rounds=[rnd]))
+    assert line == ("실패 회차 — design round 2 · job impact_design failed · 시도 0 · "
+                    "사유: coverage: 규칙 6개 누락 (retry 전 실패 job da1090e8244d)")
+
+
+def test_status_of_a_failed_run_prints_the_same_failed_turn_line(fake):
+    fake.on("GET", "/api/delivery/run.a",
+            (200, {"ok": True, "run": _run(phase="failed", job=dict(YQC_JOB),
+                                           rounds=[dict(YQC_ROUND)]), "base": BASE}))
+    code, out, _ = _go("status", _planner(fake.url), run="run.a")
+    assert code == 7 and out[-1].startswith("실패 회차 — design round 2 · ")
 
 
 def test_a_done_run_with_a_failed_phase_stays_exit_0_in_status(fake):
