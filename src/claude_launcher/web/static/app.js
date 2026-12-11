@@ -80576,6 +80576,10 @@ function noticePhoneRowPaint() {
    has-news) as well as its label. */
 const PANE_TAB_LIGHTS = ["has-resource", "has-news"];
 function paneTabList() {
+  // Read like currentName (claunch-ktniw): a web check that evaluates a slice
+  // of app.js without the header's tables gets no tabs, not a ReferenceError.
+  if (typeof HEADER_PANES === "undefined") return [];
+  const paneMeta = typeof SPLIT_PANES === "undefined" ? {} : SPLIT_PANES;
   const TALK = ["chat", "threads", "qa"];
   const rank = (kind) => (TALK.includes(kind) ? TALK.indexOf(kind) : TALK.length);
   return Object.entries(HEADER_PANES)
@@ -80585,7 +80589,7 @@ function paneTabList() {
     .sort((a, b) => rank(a.kind) - rank(b.kind) || a.i - b.i)
     .map((p) => {
       // The label is the header button's word without its glyph ("⬒ run" → "run").
-      const full = (SPLIT_PANES[p.kind] && SPLIT_PANES[p.kind].title)
+      const full = (paneMeta[p.kind] && paneMeta[p.kind].title)
         || (p.btn.textContent || "").trim() || p.kind;
       const lights = PANE_TAB_LIGHTS.filter((c) => p.btn.classList.contains(c));
       return { ...p, full, label: full.replace(/^\S+\s+/, ""), lights };
@@ -80615,7 +80619,9 @@ function paneTabButton(cls, p, active, onPress) {
 function noticePaneRowPaint() {
   const row = $("mobile-pane-row");
   if (!row || !row.classList) return;
-  const name = currentName;
+  // Guarded like the neighbours (claunch-ktniw): the web checks evaluate
+  // slices of app.js without the `currentName` binding.
+  const name = typeof currentName === "undefined" ? null : currentName;
   const active = typeof phonePaneShown === "function" && phonePaneShown()
     ? (typeof phonePane !== "undefined" && phonePane ? phonePane.kind : null)
     : null;
@@ -80630,7 +80636,8 @@ function noticePaneRowPaint() {
   row.replaceChildren();
   for (const p of panes) {
     row.appendChild(paneTabButton("mobile-pane-tab", p, p.kind === active,
-      () => togglePhonePane(currentName, p.kind)));
+      () => togglePhonePane(typeof currentName === "undefined" ? null : currentName,
+        p.kind)));
   }
 }
 
