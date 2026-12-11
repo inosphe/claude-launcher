@@ -1183,7 +1183,7 @@ DAEMON_DEFAULTS = {
     # no new session, restore or sweep (a sweep also stops at the guard's
     # 90% kill limit). Read on every check; set on the Settings page
     # (PUT /api/memory-admit-setting), 50-100.
-    "memory_admit_pct": 95.0,
+    "memory_admit_pct": 90.0,
     # World-model simulations (sim/store.py, claunch-efnbt): the pi profiles
     # a new simulation's interpreter (B) and judge (C) run on, and the model
     # of each (one its profile offers; the judge's belongs to the
@@ -1252,11 +1252,13 @@ DAEMON_DEFAULTS = {
     # Each one that would come back with its conversation is filed
     # "delayed" (a hold the restore queue owns) and relaunched in priority
     # order -- leaders, then the ones that were working, then parents, then
-    # the most recently active -- this many seconds apart. Using one first
+    # the most recently active -- one at a time: each waits until the
+    # previous one's harness is ready (its screen settled or a turn running,
+    # at most 180 s), then this many seconds more. Using one first
     # (attaching, a mesh message, a checks request, typing to it) relaunches
     # it at once. 0 restores everything up front, before listening, as
     # before.
-    "restore_stagger_seconds": 3.0,
+    "restore_stagger_seconds": 1.0,
     # A merge/handoff completion (daemon/handoff.py) waits this long for the
     # target to take the report before it gives up and KEEPS the source —
     # the target's keyboard may be busy, and the report is the only thing of

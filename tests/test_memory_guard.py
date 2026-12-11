@@ -36,7 +36,7 @@ def _use(pct: float) -> None:
 @pytest.fixture(autouse=True)
 def _admit_at_80(monkeypatch):
     """The cases below were written against an 80% admission limit (the
-    default before daemon.memory_admit_pct became a setting with default 95%);
+    default before daemon.memory_admit_pct became a setting, now 90%);
     pin it so their readings keep their meaning. test_memory_admit_setting.py
     covers the setting itself."""
     monkeypatch.setattr(memory_guard, "admit_pct", lambda: 80.0)

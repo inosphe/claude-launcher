@@ -11,7 +11,7 @@ Two thresholds, read off the machine's used share of physical memory
 (``(total - available) / total``):
 
 * :func:`admit_pct` (``daemon.memory_admit_pct``, default :data:`ADMIT_PCT`
-  95%, set on the web Settings page) -- the daemon refuses to start more: a new session,
+  90%, set on the web Settings page) -- the daemon refuses to start more: a new session,
   a restore of a paused, held or killed one (every path goes through
   ``SessionManager.launch``), and a new sweep grant of the measurement window
   (``WindowManager.acquire``; the delayed-sweep clock does not claim a job).
@@ -48,7 +48,7 @@ log = logging.getLogger(__name__)
 
 #: Default of ``daemon.memory_admit_pct``: at or above this used share
 #: (percent) nothing new is started.
-ADMIT_PCT = 95.0
+ADMIT_PCT = 90.0
 #: The range the setting accepts (the web Settings page and its PUT).
 MIN_ADMIT_PCT = 50.0
 MAX_ADMIT_PCT = 100.0

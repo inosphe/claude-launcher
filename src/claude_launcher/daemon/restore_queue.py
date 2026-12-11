@@ -9,7 +9,16 @@ timed out`` — filed as killed, their issues swept back to open (claunch-0j6gb)
 So :meth:`SessionManager.restore_all` now files each session that would come
 back with its conversation as *delayed* — a hold this queue owns
 (``Session.delayed_at`` beside ``held_at``) — and this module relaunches them
-:attr:`SessionManager.restore_stagger` seconds apart, in :func:`rank` order.
+one at a time, in :func:`rank` order: each relaunch waits until the previous
+one's harness is ready (:func:`ready`), then :attr:`SessionManager.restore_stagger`
+seconds more.
+
+The wait for readiness is what makes the memory guard see each session's real
+cost. On 2026-12-11 the queue started sessions 3 s apart; a resumed claude
+reads and parses its whole transcript after its process starts (955, 470 and
+460 MB transcripts there), so the guard's reading at each start was still 14%
+while memory went to 97% within 24 s, and the machine stopped answering. A
+fixed gap counted from the previous START let every one of them in.
 
 Being a hold is what makes "use it and it comes first" free: every path that
 wakes a held record — a viewer attaching (the web terminal, ``claunch
@@ -34,6 +43,46 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set
 from .manager import RESTORE_QUEUE, ManagerError
 
 log = logging.getLogger(__name__)
+
+#: Longest wait for one relaunched session to become ready before the queue
+#: goes on without it: a harness that never settles must not stop the rest.
+READY_TIMEOUT = 180.0
+#: Seconds between two readiness readings.
+READY_POLL = 0.2
+
+#: Status values of :class:`~.session.Session` read here.
+_STARTING = "starting"
+_IDLE = "idle"
+_EXITED = "exited"
+
+
+def ready(session) -> bool:
+    """Whether a relaunched session's harness has finished coming up.
+
+    Ready when it has exited, when its screen has settled after its first
+    output (status idle), or when a turn is visibly running (the harness has
+    loaded its conversation and is working). Not ready before its first output
+    or while its screen is still changing without a turn marker -- a resumed
+    harness painting its transcript. A record without a status (a test double,
+    a dead record) is ready."""
+    if getattr(session, "exited", False):
+        return True
+    status = getattr(session, "status", None)
+    if not callable(status):
+        return True
+    try:
+        current = status()
+    except Exception:  # noqa: BLE001 -- an unreadable session holds nobody up
+        return True
+    if current in (_IDLE, _EXITED):
+        return True
+    if current == _STARTING:
+        return False
+    in_flight = getattr(session, "_turn_in_flight", None)
+    try:
+        return bool(callable(in_flight) and in_flight())
+    except Exception:  # noqa: BLE001
+        return True
 
 #: ``role_of(name) -> roles`` — every mesh role the session holds on this
 #: daemon (:meth:`MeshManager.meshes_for_session`); empty when unknown.
@@ -140,10 +189,15 @@ class RestoreQueue:
         #: 2026-10-14 84 sessions 3s apart took about 7 minutes.
         self._began: Optional[float] = None
         self._last_start: Optional[float] = None
-        #: Monotonic time the last relaunch BEGAN (:meth:`_try`): the
-        #: interval is counted from it, so a relaunch's own seconds are part
-        #: of the gap rather than added to it (claunch-kkipf).
+        #: Monotonic time the last relaunch BEGAN (:meth:`_try`).
         self._tried_at: Optional[float] = None
+        #: Monotonic time the last relaunch ENDED -- its session ready, or
+        #: the relaunch refused, failed or timed out. The interval is counted
+        #: from it: the next relaunch never starts while the previous
+        #: harness is still coming up (2026-12-11).
+        self._settled_at: Optional[float] = None
+        #: Upper bound of one readiness wait (:data:`READY_TIMEOUT`).
+        self.ready_timeout = READY_TIMEOUT
         self._task: Optional[asyncio.Task] = None
 
     def start(self) -> None:
@@ -155,7 +209,8 @@ class RestoreQueue:
             roles_of=self.roles_of, busy=self.manager.resumed_busy,
         )
         log.info(
-            "restore queue: %d session(s) delayed, %.1fs apart: %s",
+            "restore queue: %d session(s) delayed, one at a time, "
+            "%.1fs after each is ready: %s",
             len(self.order), self.interval, ", ".join(self.order),
         )
         self._began = time.monotonic()
@@ -279,16 +334,16 @@ class RestoreQueue:
 
     async def _pace(self) -> bool:
         """Wait until :attr:`interval` has passed since the last relaunch
-        began; whether it waited at all.
+        settled (:attr:`_settled_at`); whether it waited at all.
 
-        The interval is the floor between two relaunches' STARTS -- what keeps
-        a restart from being one burst of harness processes (claunch-0j6gb).
-        Counting it from the end of the previous relaunch added that
-        relaunch's own 0.3-5 s to every gap: 13 sessions took 54 s on
-        2026-12-09 (claunch-kkipf)."""
-        if not self.interval or self._tried_at is None:
+        Relaunches are serial: :meth:`_try` returns only once its session is
+        ready, and the interval is the gap after that -- what keeps a restart
+        from being one burst of harness processes (claunch-0j6gb) and lets
+        the memory guard read each session's cost before the next starts."""
+        since = self._settled_at if self._settled_at is not None else self._tried_at
+        if not self.interval or since is None:
             return False
-        left = self.interval - (time.monotonic() - self._tried_at)
+        left = self.interval - (time.monotonic() - since)
         if left <= 0:
             return False
         await asyncio.sleep(left)
@@ -302,8 +357,33 @@ class RestoreQueue:
 
     async def _try(self, name: str) -> str:
         """One relaunch: ``"started"``, ``"failed"`` or ``"retry"`` (refused
-        for memory, still delayed and waiting out its backoff)."""
+        for memory, still delayed and waiting out its backoff). A started
+        session is waited for until it is :func:`ready`."""
         self._tried_at = time.monotonic()
+        try:
+            return await self._relaunch(name)
+        finally:
+            self._settled_at = time.monotonic()
+
+    async def _await_ready(self, name: str) -> None:
+        """Wait until ``name``'s harness is :func:`ready`, at most
+        :attr:`ready_timeout` seconds."""
+        deadline = time.monotonic() + self.ready_timeout
+        while True:
+            try:
+                session = self.manager.get(name)
+            except ManagerError:
+                return
+            if ready(session):
+                return
+            if time.monotonic() >= deadline:
+                log.warning(
+                    "restore queue: %r not ready after %.0fs; starting the next",
+                    name, self.ready_timeout)
+                return
+            await asyncio.sleep(READY_POLL)
+
+    async def _relaunch(self, name: str) -> str:
         try:
             await self.manager.wake_async(name, by=RESTORE_QUEUE)
         except asyncio.CancelledError:
@@ -320,6 +400,7 @@ class RestoreQueue:
         if not _delayed(self.manager, name):
             self.started.append(name)
             self._last_start = time.monotonic()
+            await self._await_ready(name)
         return "started"
 
 

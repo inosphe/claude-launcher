@@ -686,10 +686,10 @@ class _SlowWakeManager(_QueueManager):
         await super().wake_async(name, by=by)
 
 
-def test_the_interval_is_counted_from_the_previous_relaunchs_start():
-    """claunch-kkipf: the gap between two relaunches' starts is the interval,
-    not the interval plus the previous relaunch's own time (13 sessions took
-    54 s 3 s apart on 2026-12-09). The floor between starts stays."""
+def test_the_interval_is_counted_from_the_end_of_the_previous_relaunch():
+    """2026-12-11: relaunches are serial. The next one starts the interval
+    after the previous one ENDED (its session ready), so the gap between two
+    starts is the relaunch's own time plus the interval."""
     mgr = _SlowWakeManager("A", "B", "C", took=0.2)
 
     async def go():
@@ -701,16 +701,81 @@ def test_the_interval_is_counted_from_the_previous_relaunchs_start():
     queue = asyncio.run(go())
     assert queue.started == ["A", "B", "C"]
     gaps = [b - a for a, b in zip(mgr.began, mgr.began[1:])]
-    assert all(0.28 <= g < 0.45 for g in gaps), gaps
+    assert all(0.48 <= g < 0.7 for g in gaps), gaps
 
 
-def test_a_relaunch_longer_than_the_interval_is_followed_at_once():
-    mgr = _SlowWakeManager("A", "B", took=0.3)
+class _Booting(SimpleNamespace):
+    """A relaunched record whose harness reports ``state`` until ``at``."""
+
+    def status(self):
+        import time
+        if self.ready_at is not None and time.monotonic() >= self.ready_at:
+            return "idle"
+        return self.state
+
+    def _turn_in_flight(self):
+        return self.turn
+
+
+class _BootingManager(_QueueManager):
+    """A relaunch whose session comes up ``boot`` seconds after it starts."""
+
+    def __init__(self, *names, boot, state="starting", turn=False):
+        super().__init__(*names)
+        self.boot, self.state, self.turn = boot, state, turn
+        self.began = []
+
+    async def wake_async(self, name, by=None):
+        import time
+        now = time.monotonic()
+        self.began.append(now)
+        self.records[name] = _Booting(
+            exited=False, delayed_at=None, last_output_at=None,
+            state=self.state, turn=self.turn,
+            ready_at=None if self.boot is None else now + self.boot)
+
+
+def test_the_next_relaunch_waits_until_the_previous_session_is_ready():
+    """A resumed harness loads its conversation after its process starts; the
+    memory guard only sees that cost once it has loaded, so the queue does not
+    start the next one before then."""
+    mgr = _BootingManager("A", "B", boot=0.4)
 
     async def go():
         queue = restore_queue.RestoreQueue(mgr, interval=0.1)
         queue.order = ["A", "B"]
         await queue._run()
+        return queue
 
-    asyncio.run(go())
-    assert mgr.began[1] - mgr.began[0] < 0.4
+    queue = asyncio.run(go())
+    assert queue.started == ["A", "B"]
+    assert mgr.began[1] - mgr.began[0] >= 0.5
+
+
+def test_a_screen_still_painting_is_not_ready_but_a_running_turn_is():
+    painting = _Booting(exited=False, state="busy", turn=False, ready_at=None)
+    working = _Booting(exited=False, state="busy", turn=True, ready_at=None)
+    starting = _Booting(exited=False, state="starting", turn=True, ready_at=None)
+    idle = _Booting(exited=False, state="idle", turn=False, ready_at=None)
+    gone = _Booting(exited=True, state="starting", turn=False, ready_at=None)
+    assert not restore_queue.ready(painting)
+    assert restore_queue.ready(working)
+    assert not restore_queue.ready(starting)
+    assert restore_queue.ready(idle)
+    assert restore_queue.ready(gone)
+    assert restore_queue.ready(SimpleNamespace(exited=False))
+
+
+def test_a_session_that_never_settles_holds_the_queue_only_until_the_timeout():
+    mgr = _BootingManager("A", "B", boot=None)
+
+    async def go():
+        queue = restore_queue.RestoreQueue(mgr, interval=0.0)
+        queue.ready_timeout = 0.3
+        queue.order = ["A", "B"]
+        await queue._run()
+        return queue
+
+    queue = asyncio.run(go())
+    assert queue.started == ["A", "B"]
+    assert 0.28 <= mgr.began[1] - mgr.began[0] < 0.8

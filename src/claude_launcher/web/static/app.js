@@ -53962,7 +53962,7 @@ async function saveHoldUntilSetting(body) {
    guard reads the setting on every check, so a change applies without a
    restart. */
 let memoryAdmitSetting = {
-  pct: 95, defaultPct: 95, min: 50, max: 100, killPct: 90, usedPct: null,
+  pct: 90, defaultPct: 90, min: 50, max: 100, killPct: 90, usedPct: null,
   loaded: false, error: "", busy: false,
 };
 

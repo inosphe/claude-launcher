@@ -1,5 +1,5 @@
 """``daemon.memory_admit_pct``: the memory share at which the daemon starts no
-new session (default 95%), and ``GET``/``PUT /api/memory-admit-setting`` that
+new session (default 90%), and ``GET``/``PUT /api/memory-admit-setting`` that
 the web Settings page uses to change it without a restart."""
 from __future__ import annotations
 
@@ -31,14 +31,14 @@ def _save(value) -> None:
     store.update(_mutate)
 
 
-def test_the_default_limit_is_95(home):
-    assert store.DAEMON_DEFAULTS["memory_admit_pct"] == 95.0
-    assert memory_guard.admit_pct() == 95.0
-    _use(94.0)
+def test_the_default_limit_is_90(home):
+    assert store.DAEMON_DEFAULTS["memory_admit_pct"] == 90.0
+    assert memory_guard.admit_pct() == 90.0
+    _use(89.0)
     assert memory_guard.admission_refusal("a new session", fresh=True) is None
-    _use(95.0)
+    _use(90.0)
     why = memory_guard.admission_refusal("a new session", fresh=True)
-    assert why and "95%" in why
+    assert why and "90%" in why
 
 
 def test_a_saved_limit_applies_on_the_next_check(home):
@@ -53,6 +53,7 @@ def test_a_saved_limit_applies_on_the_next_check(home):
 
 
 def test_a_sweep_stops_at_the_kill_limit(home):
+    _save(95.0)  # an admission limit above the kill limit
     _use(92.0)
     assert memory_guard.admission_refusal("a new session", fresh=True) is None
     why = memory_guard.admission_refusal("a new sweep", fresh=True, sweep=True)
@@ -77,7 +78,7 @@ def _with_client(body):
 def test_get_and_put(home):
     async def body(client):
         data = await (await client.get(ROUTE, headers=BEARER)).json()
-        assert data["pct"] == 95.0 and data["default"] == 95.0
+        assert data["pct"] == 90.0 and data["default"] == 90.0
         assert data["min"] == memory_guard.MIN_ADMIT_PCT
         assert data["max"] == memory_guard.MAX_ADMIT_PCT
         assert data["kill_pct"] == memory_guard.KILL_PCT
