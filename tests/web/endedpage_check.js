@@ -149,9 +149,13 @@ async function main() {
   /* ---- the merge into the cache --------------------------------------- */
   const matchesPollState = (s) =>
     !s.archived_at && s.status !== "exited";
+  /* `partial` is the roster's "not the whole fleet yet" flag
+     (claunch-fa83c.2): a partial answer keeps every row it does not list,
+     which partialpoll_check.js holds. Here it is false -- this file is about
+     what a whole answer does with the pages. */
   const merge = new Function(
     "incoming", "ended", "sessionsCache", "matchesPollState",
-    "incomingNames", "endedNames", "railSortByOrder",
+    "incomingNames", "endedNames", "railSortByOrder", "partial",
     mergeBlock() + "\nreturn sessionsCache;"
   );
   const cached = [
@@ -167,7 +171,7 @@ async function main() {
   const names = (rows) => rows.map((r) => r.name);
   const merged = merge(incoming, ended, cached, matchesPollState,
                        new Set(names(incoming)), new Set(names(ended)),
-                       (rows) => rows);
+                       (rows) => rows, false);
   check("every answered row and the off-page survivors share one cache",
         [...names(merged)].sort(),
         ["arch", "e1-old", "e2", "gone", "live-new", "live-old"]);

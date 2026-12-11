@@ -179,6 +179,42 @@ def test_a_key_the_target_no_longer_warms_is_discarded(tmp_path):
     assert list(tmp_path.glob("*.json")) == []
 
 
+def test_an_answer_that_says_partial_is_not_restored(tmp_path):
+    """A "not the whole fleet yet" answer does not outlive its boot.
+
+    The roster says ``partial`` while a successor is still restoring its
+    fleet (claunch-fa83c.1), and the page reads that flag as "a record this
+    answer does not list is not known yet, not ended" (claunch-fa83c.2). A
+    restored copy of such an answer would hand the next, ready process a
+    fleet that is not there -- and the page would keep every row it cannot
+    see for the file's whole HARD_STALE life. So the file is dropped, not
+    served, and the first build writes a whole answer.
+    """
+    first = _reads(tmp_path)
+    partial = _response(b'{"sessions": [], "boot": {"phase": "restoring"},'
+                        b' "partial": true}')
+    assert first.publish("counted", _key(), partial) is not None
+
+    reads = _reads(tmp_path)
+    _second_process(reads)
+    assert reads.restore() == 0
+    assert reads._served_by_builder("counted", _key()) is None
+    assert list(tmp_path.glob("*.json")) == [], "the stale partial answer stayed on disk"
+
+
+def test_a_row_whose_text_says_partial_is_still_restored(tmp_path):
+    """The marker is the encoded member, so a session named "partial" is not
+    mistaken for one -- a word in a row's text never reaches the check."""
+    first = _reads(tmp_path)
+    body = b'{"partial": false, "sessions": [{"name": "partial", "note": "partial"}]}'
+    assert first.publish("counted", _key(), _response(body)) is not None
+
+    reads = _reads(tmp_path)
+    _second_process(reads)
+    assert reads.restore() == 1
+    assert reads._served_by_builder("counted", _key()).body == body
+
+
 def test_a_key_the_builder_does_not_warm_is_not_written(tmp_path):
     reads = _reads(tmp_path)
     other = ("counted", "/api/_test/elsewhere", ())

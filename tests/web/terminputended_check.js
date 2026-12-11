@@ -72,13 +72,14 @@ new Function(
 let sessionEndedBy = null, sessionEndedAt = null;
 let attachedPid = null, attachedBoot = null;
 let sessionsCache = [];
+let sessionsPollPartial = false, sessionsBootPhase = "";
 let lineSync = { session: null, mode: "local" };
 let termInputVerdictKey = null;
 function linkLog(kind, detail) { logged.push({ k: kind, ...(detail || {}) }); }
 function renderSizeChip() {}
 function refreshTermInput() { renderTermInputState(); }
-` + ["lineSyncShared", "termInputQueueNote", "termInputEnded", "termInputEndedWhy",
-     "termInputLogVerdict", "noteSessionEnded"].map(slice).join("\n") + "\n"
+` + ["lineSyncShared", "termInputQueueNote", "sessionsRestoringNow", "termInputEnded",
+     "termInputEndedWhy", "termInputLogVerdict", "noteSessionEnded"].map(slice).join("\n") + "\n"
   + (HAVE_REVIVE ? slice("reviveSession") : "function reviveSession(by, detail) {}\n")
   + ["shimEnded",
      "renderTermInputField", "renderTermInputState"].map(slice).join("\n") + `
@@ -93,6 +94,10 @@ Object.assign(exports, {
     if ("pid" in o) attachedPid = o.pid;
     if ("rows" in o) sessionsCache = o.rows;
     if ("shared" in o) lineSync = { session: currentName, mode: o.shared ? "remote" : "local" };
+    if ("restoring" in o) {
+      sessionsBootPhase = o.restoring ? "restoring" : "ready";
+      sessionsPollPartial = false;
+    }
   },
 });`
 )(ctx, $, logged);
@@ -164,6 +169,79 @@ check("only the current session's record counts",
         { name: "s2", status: "busy", pid: 999 },
         { name: "s1", status: "exited", pid: 100 }] })),
       FIELD.placeholder);
+
+/* --- an ended record the boot still owes a relaunch is not an ending ---
+   (claunch-fa83c.3, found by the review of s7531-a) A delayed record reads
+   exited like any other, and comingBack used to be set only by the missing
+   record branch -- so a session the restore queue was about to start kept
+   "session ended" on its line. The daemon's axis says the boot still owes
+   it a relaunch (claunch-fa83c.1). */
+for (const [state, label] of [["queued", "a delayed record in the restore queue"],
+                              ["draining", "a record the drain left for the next boot"],
+                              ["waking", "a queued relaunch in flight"]]) {
+  const text = paint({ name: "s1", ended: true, pid: 100, snapshot: null, restoring: true,
+    rows: [{ name: "s1", status: "exited", pid: 100, restart: { state, restarting: true } }] });
+  check(`${label} says coming back`, /^session is coming back/.test(text) && !/ended/.test(text),
+        text);
+  check(`...with the queued border (${state})`, classes.has("queued"));
+}
+/* ...and a failed relaunch IS an ending: that is what failed means. */
+check("a failed relaunch keeps the ended line",
+      ENDED.test(paint({ name: "s1", ended: true, pid: 100, snapshot: null, restoring: false,
+        rows: [{ name: "s1", status: "exited", pid: 100,
+                 restart: { state: "failed", restarting: true } }] })),
+      FIELD.placeholder);
+/* A record off the axis keeps the old reading, ready boot or restoring:
+   the record exists and says exited, so only the daemon's axis can turn
+   that into "coming back". A kill, a hold or a crash during a restore must
+   not be dressed up as a return (review of s7531-a, claunch-fa83c.3). */
+for (const [record, label] of [
+  [{ name: "s1", status: "exited", pid: 100 }, "a plain ended record"],
+  [{ name: "s1", status: "exited", pid: 100, held_at: "t" }, "a person's hold"],
+  [{ name: "s1", status: "exited", pid: 100, ended_by: { kind: "user" } }, "a kill"],
+  [{ name: "s1", status: "exited", pid: 100, failed_at: "t" }, "an ordinary crash"],
+  [{ name: "s1", status: "exited", pid: 100, archived_at: "t" }, "an archived record"],
+]) {
+  for (const restoring of [false, true]) {
+    const text = paint({ name: "s1", ended: true, pid: 100, snapshot: null, restoring,
+                         rows: [record] });
+    check(`${label} off the axis says ended (restoring=${restoring})`,
+          ENDED.test(text), text);
+  }
+}
+ctx.set({ restoring: false });
+
+/* --- a record the boot has not adopted yet is not an ending ------------
+   (claunch-fa83c.2) A successor binds its port before it restores its fleet,
+   so for a while after every restart `/api/sessions` answers without a row
+   for a session that is still coming back. The socket is bound to the
+   previous incarnation, so `sessionEnded` is true and there is no record:
+   the page used to draw "session ended" over a session that had not ended.
+   The roster's own word (`boot.phase`, or its `partial` flag) makes that
+   window "not known yet", which the line says as "coming back". */
+logged.length = 0;
+const comingBack = paint({ name: "s1", ended: true, pid: 100, snapshot: null,
+                            rows: [], restoring: true });
+check("a record not read yet while the boot restores says coming back",
+      /^session is coming back/.test(comingBack) && !/ended/.test(comingBack),
+      comingBack);
+check("...with the queued border", classes.has("queued"));
+check("...and the title says the session is not ended",
+      /not ended/.test(FIELD.title), FIELD.title);
+check("...and the verdict is logged as the restoring branch",
+      logged.some((e) => e.k === "input.verdict"
+        && e.why === "record not read yet (the daemon is restoring)"
+        && e.ended === false),
+      logged.filter((e) => e.k === "input.verdict"));
+/* The same answer without the boot's word is the old reading: no record
+   under a ready boot is an ended session. */
+check("the same answer with a ready boot still says ended",
+      ENDED.test(paint({ restoring: false })), FIELD.placeholder);
+check("...and the verdict is back to the no-record branch",
+      logged.some((e) => e.k === "input.verdict" && e.why === "no record"
+        && e.ended === true),
+      logged.filter((e) => e.k === "input.verdict"));
+ctx.set({ restoring: false });
 
 /* --- the link log says which branch held the notice (claunch-ink90.1) --- */
 /* The reports this answers are "session ended over a running session" after

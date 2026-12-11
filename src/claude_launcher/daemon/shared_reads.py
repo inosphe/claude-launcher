@@ -184,6 +184,16 @@ DISK_MAX_BYTES = 8 * 1024 * 1024
 #: slightly and a small lead is not a reason to throw an answer away.
 DISK_CLOCK_SKEW = 60.0
 
+#: The bytes of an answer that says "not the whole fleet yet" (claunch-fa83c.2).
+#: A persisted answer carrying them is dropped on restore instead of served: it
+#: was built by a boot that was still restoring, and this process may be ready
+#: -- a reader that froze its cache on that flag would keep the freeze for the
+#: file's whole HARD_STALE life. Spelled as the encoded member in both
+#: separators ``json.dumps`` can produce (the wire writes ``": "``, a compact
+#: encoder ``":"``), not as the word, so a row whose text happens to say
+#: "partial" cannot match.
+_PARTIAL_MARKERS = (b'"partial": true', b'"partial":true')
+
 #: Methods that do not change anything, and so never invalidate.
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
@@ -744,6 +754,17 @@ class SharedReads:
                 self._discard(path)
                 continue
             stored = record["stored"]
+            if any(marker in stored.body for marker in _PARTIAL_MARKERS):
+                # An answer that said "this is not the whole fleet yet"
+                # (``partial``, claunch-fa83c.2). It was built by a boot that
+                # was still restoring; this process may be ready, and a
+                # reader that froze its cache on that flag would keep the
+                # freeze for the file's whole HARD_STALE life. Dropped here,
+                # not served: the first build writes a whole answer.
+                LOG.info("shared-reads: %s not restored from %s -- the answer "
+                         "was partial", record["key"][0], path.name)
+                self._discard(path)
+                continue
             with self._lock:
                 if record["key"] in self._stored:
                     # Something in this process already answered this key;
