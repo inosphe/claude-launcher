@@ -425,7 +425,55 @@ def test_status_reads_share_one_build_and_a_press_builds_none(home, monkeypatch)
         assert len(calls) == 1, "a press does not build the status"
         assert (await (await client.get(url)).json())["n"] == 2, "the press dropped the answer"
         monkeypatch.setattr(fleet_status, "STATUS_TTL", 0.0)
-        assert (await (await client.get(url)).json())["n"] == 3, "an old answer is not"
+        old = await (await client.get(url)).json()
+        assert old["n"] == 2 and old["cache"]["refreshing"] is True, \
+            "an old answer comes at once while the next is built (claunch-nczcp)"
+        for _ in range(50):
+            if len(calls) == 3:
+                break
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.2)
+        assert (await (await client.get(url)).json())["n"] == 3, "the next read has it"
+    _serve(scenario, _deps(_board_with(_down()), "x"), [])
+
+
+def test_an_old_answer_comes_at_once_with_its_age_and_a_failure_keeps_it(home, monkeypatch):
+    """claunch-nczcp: the first build of a 255-scope milestone was 30 s, and
+    every read past the TTL waited for its own. A read past the TTL now
+    gets the last answer at once, says how old it is and that a new one is
+    being built; a build that fails leaves that answer in place."""
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    calls, gate, fail = [], threading.Event(), []
+
+    def slow(rec_, *, preset, **_deps):
+        calls.append(rec_["id"])
+        if len(calls) > 1:
+            gate.wait(10)
+        if fail:
+            raise milestone.MilestoneError("board gone")
+        return {"n": len(calls), "actions": [], "root_run": None}
+
+    monkeypatch.setattr(fleet_status, "build", slow)
+
+    async def scenario(client):
+        url = f"/api/fleet/launches/{rec['id']}/status"
+        first = await (await client.get(url)).json()
+        assert first["n"] == 1 and first["cache"] == {"age_s": 0.0, "refreshing": False}
+        monkeypatch.setattr(fleet_status, "STATUS_TTL", 0.0)
+        await asyncio.sleep(0.2)
+        stale = await asyncio.wait_for((await client.get(url)).json(), 2)
+        assert stale["n"] == 1 and stale["cache"]["refreshing"] is True
+        assert stale["cache"]["age_s"] >= 0.1
+        again = await asyncio.wait_for((await client.get(url)).json(), 2)
+        assert again["n"] == 1 and len(calls) == 2, "the running build is joined, not doubled"
+        fail.append(1)
+        gate.set()
+        for _ in range(50):
+            await asyncio.sleep(0.05)
+            kept = await (await client.get(url)).json()
+            if len(calls) >= 3:
+                break
+        assert kept["n"] == 1, "a failed build keeps the last answer"
     _serve(scenario, _deps(_board_with(_down()), "x"), [])
 
 

@@ -281,6 +281,15 @@ Fleet 페이지의 **현황** 탭(`#/fleet/status`)은 왼쪽에 실행 기록(4
 현황을 그린다. 현황은 `GET /api/fleet/launches/{id}/status` 이고 탭이 보이는 동안 30초마다 다시
 읽는다. 무엇을 그릴지는 그 기록의 프리셋이 선언한다.
 
+데몬은 launch 마다 마지막 답을 둔다(`fleet_status.STATUS_TTL`, 10초). 그보다 젊은 답은 그대로
+돌려주고, 오래된 답도 즉시 돌려주면서 뒤에서 새 답을 하나만 만든다. 답이 아직 없을 때만 계산을
+기다린다. 응답의 `cache: {age_s, refreshing}` 가 그 답의 나이와 새 답을 만드는 중인지를 적는다.
+계산이 실패하면 지난 답을 유지한다(claunch-nczcp). 범위 표는 보드를 export 한 번으로 읽는다
+(`milestone._Snapshot.load_board`). beads.remote 가 보내는 보드는 export 가 없으므로 종전대로
+`show` 묶음 읽기를 쓴다(첫 열람 시간은 줄지 않는다, 후속 claunch-xd5bn). export 에 빠진
+이슈(message)에 의존하는 범위 행은 `show` 로 다시 읽고, 라벨 목록은 `list --all` 이 내지 않는
+gate 를 뺀다.
+
 ```yaml
 status:
   - id: <slug>

@@ -278,6 +278,21 @@ def test_the_board_reads_publish_worktree_and_build_start_from(remote):
     assert remote["launched"] == [] and daemon.posts
 
 
+def test_a_remote_board_refuses_the_export_and_the_reads_cross_the_relay(remote):
+    """claunch-nczcp: the Fleet status reads a large milestone by one export
+    (``_Snapshot.load_board``). A board beads.remote hosts has no export --
+    it is a local database read -- so the snapshot says so and every read
+    goes over the relay as before, never to the checkout's own copy."""
+    fb, host, daemon = remote["use"](milestone_board())
+    board = cli_milestone._board(argparse.Namespace(board=None))
+    snap = milestone._snapshot(board)
+    assert snap.load_board() is False
+    assert milestone.find_epic(snap, NAME)["id"] == "E"
+    assert [r["id"] for r in milestone.scope_rows(snap, NAME)] == ["s1", "s2", "s3"]
+    assert remote["launched"] == [] and daemon.posts
+    assert (remote["root"] / ".beads" / "beads.db").read_bytes() == b"local"
+
+
 # --------------------------------------------------------------------------- #
 # s3a: who a remote write is recorded as
 # --------------------------------------------------------------------------- #

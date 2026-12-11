@@ -198,6 +198,112 @@ def _rows(data) -> List[dict]:
     return []
 
 
+#: From how many ids :meth:`_Snapshot.prefetch` reads the whole board with one
+#: export instead of chunked ``show`` calls (claunch-nczcp). Measured on this
+#: machine's largest board (claunch, 2090 issues, 2026-12-11): the export was
+#: 2.92 s, ``show`` of 2/10/50/100 ids 1.36/1.63/3.49/7.45 s -- even at about
+#: 38 ids. A smaller board's export is cheaper, so the bound only errs on the
+#: side of the ``show`` it replaced.
+EXPORT_MIN_IDS = 40
+
+#: The date ``show --brief-deps`` gives every row it nests (bd 1.3.4): the
+#: brief rows carry no timestamps of their own.
+_BRIEF_DATE = "0001-01-01T00:00:00Z"
+
+#: Issue types ``bd export`` writes and ``list --all`` leaves out (bd 1.3.4,
+#: measured on an empty board in review of claunch-nczcp): a gate is in the
+#: export and not in the list, so a label read over the export would add it.
+_LIST_HIDDEN_TYPES = frozenset({"gate"})
+
+
+def _brief(row: dict, iid: str, kind: str) -> dict:
+    """One nested row as ``show --brief-deps`` writes it: the other issue's
+    id, title, status, priority and type, and the dependency's type."""
+    return {"id": iid, "title": row.get("title"), "status": row.get("status"),
+            "priority": row.get("priority"), "issue_type": row.get("issue_type"),
+            "created_at": _BRIEF_DATE, "updated_at": _BRIEF_DATE, "dependency_type": kind}
+
+
+def show_rows_from_export(rows: List[dict]) -> Tuple[List[dict], Dict[str, dict]]:
+    """The rows of one ``bd export`` as the board's two reads answer them:
+    the ``list`` rows (the export's own, less its ``_type``) and ``{id:
+    row}`` as ``show --include-dependents --brief-deps --include-comments``
+    answers each (claunch-nczcp).
+
+    The export carries each issue with its labels, comments and the
+    dependencies it holds, as ``{issue_id, depends_on_id, type}``; its
+    ``dependency_count``/``dependent_count`` are written as 0. A ``show``
+    row has the dependencies as brief rows of the other issue, the issues
+    that depend on it (``dependents``, the same edges read the other way),
+    both counts, and ``parent`` (the parent-child dependency). ``revision``
+    is not in the export and no milestone read uses it, so it is left out;
+    neither are an epic's ``epic_total_children``/``epic_closed_children``/
+    ``epic_closeable``, which no reader uses either. The dependencies keep
+    the export's order: the order ``show`` gives them follows no field of
+    the rows (measured on 34 rows of this repository's board), and only the
+    order of a move's ``dep remove`` steps reads it.
+
+    The export and the board's other reads do not hold the same issues
+    (bd 1.3.4): the export leaves out a message (wisp) that ``show`` still
+    lists as a dependency, and writes a gate that ``list --all`` leaves out.
+    So a row with a dependency on a local issue the export does not hold is
+    not answered here -- it is left out of the second map, and the caller
+    reads it with ``show`` -- and the ``list`` rows leave out the types in
+    :data:`_LIST_HIDDEN_TYPES`. An issue the export leaves out that depends
+    on another is not seen at all: that one's ``dependents`` may lack it."""
+    exported: List[dict] = []
+    for r in rows:
+        if not isinstance(r, dict) or not r.get("id") or r.get("_type", "issue") != "issue":
+            continue
+        row = dict(r)
+        row.pop("_type", None)
+        exported.append(row)
+    listed = [r for r in exported if r.get("issue_type") not in _LIST_HIDDEN_TYPES]
+    by_id = {str(r["id"]): r for r in exported}
+    # ``show`` lists the dependents in the order those issues were
+    # created (bd 1.3.4); the id breaks a tie.
+    held: Dict[str, List[Tuple[str, str, dict]]] = {}
+    for r in exported:
+        for d in r.get("dependencies") or []:
+            if isinstance(d, dict) and d.get("depends_on_id"):
+                held.setdefault(str(d["depends_on_id"]), []).append(
+                    (str(r.get("created_at") or ""), str(r["id"]),
+                     _brief(r, str(r["id"]), str(d.get("type") or ""))))
+    shown: Dict[str, dict] = {}
+    for iid, r in by_id.items():
+        deps, parent, edges, unseen = [], None, 0, False
+        for d in r.get("dependencies") or []:
+            if not isinstance(d, dict) or not d.get("depends_on_id"):
+                continue
+            edges += 1
+            other, kind = str(d["depends_on_id"]), str(d.get("type") or "")
+            if other not in by_id:
+                # ``show`` joins each edge to the issue it names and leaves
+                # out one the board does not hold (``external:<project>:...``,
+                # measured with bd 1.3.4) from the list -- its count still
+                # counts it. A local id the export left out is one the board
+                # does hold: ``show`` lists it, so this row is not answered.
+                if not other.startswith("external:"):
+                    unseen = True
+                continue
+            deps.append(_brief(by_id[other], other, kind))
+            if kind == "parent-child" and parent is None:
+                parent = other
+        if unseen:
+            continue
+        dependents =[b for _at, _id, b in sorted(held.get(iid, []), key=lambda t: t[:2])]
+        row = {**r, "dependencies": deps, "dependency_count": edges,
+               "dependent_count": len(dependents)}
+        if dependents:
+            row["dependents"] = dependents
+        if not deps:
+            row.pop("dependencies")
+        if parent is not None:
+            row["parent"] = parent
+        shown[iid] = row
+    return listed, shown
+
+
 class _Snapshot:
     """A board's reads, each queried once, for the span of one public call.
 
@@ -223,13 +329,45 @@ class _Snapshot:
     def __init__(self, board) -> None:
         self._board = board
         self._memo: Dict[tuple, object] = {}
+        # The board's rows from one export (:meth:`load_board`): None until
+        # tried, [] when the board has no export or it failed.
+        self._listed: Optional[List[dict]] = None
 
     def _once(self, key: tuple, read, *args):
         if key not in self._memo:
             self._memo[key] = read(*args)
         return self._memo[key]
 
+    def load_board(self) -> bool:
+        """Read the whole board with one export (:meth:`CliBoard.export_rows`)
+        and answer every later ``show`` and ``list_label`` of this snapshot
+        from it (claunch-nczcp). The Fleet status read asks for the epic, its
+        planner, every scope and the state checks of one milestone: one
+        export of a 261-issue board was 1.8 s where three bulk ``show`` calls
+        of its 255 scopes were 30.5 s. Tried once per snapshot; False (and
+        the reads go to the board as before) when the board has no export or
+        it failed -- a board ``beads.remote`` hosts refuses ``export``."""
+        if self._listed is not None:
+            return bool(self._listed)
+        self._listed = []
+        many = getattr(self._board, "export_rows", None)
+        if not callable(many):
+            return False
+        try:
+            listed, shown = many()
+        except MilestoneError:
+            return False
+        for iid, row in shown.items():
+            self._memo.setdefault(("show", iid), row)
+        self._listed = listed
+        return bool(listed)
+
     def list_label(self, label: str) -> List[dict]:
+        if self._listed:
+            # ``list --all --limit 0 --label <label>`` over the export's rows:
+            # the same ids and fields as the board's own list (claunch-nczcp).
+            return self._once(("list_label", label), lambda: [
+                r for r in self._listed if label in (r.get("labels") or [])])
         return self._once(("list_label", label), self._board.list_label, label)
 
     def show(self, issue: str) -> dict:
@@ -247,9 +385,16 @@ class _Snapshot:
         thirty scopes asked one by one held a daemon worker for over twenty
         minutes (claunch-44l5z). A board without ``show_many``, or a bulk read
         that fails, leaves the memo as it was: the loop's own ``show`` calls
-        then read each issue as before and raise what they raise."""
+        then read each issue as before and raise what they raise.
+
+        From :data:`EXPORT_MIN_IDS` ids on, one export of the whole board
+        (:meth:`load_board`) is cheaper than the chunked ``show`` and is
+        tried first (claunch-nczcp); fewer ids -- the scheduler's and the
+        unlock's usual reads -- keep the bulk ``show``."""
         want = [i for i in dict.fromkeys(str(x) for x in issues if x)
                 if ("show", i) not in self._memo]
+        if len(want) >= EXPORT_MIN_IDS and self.load_board():
+            want = [i for i in want if ("show", i) not in self._memo]
         many = getattr(self._board, "show_many", None)
         if len(want) < 2 or not callable(many):
             return
@@ -352,6 +497,41 @@ class CliBoard:
                 if row.get("id"):
                     out[str(row["id"])] = row
         return out
+
+    def export_rows(self) -> Tuple[List[dict], Dict[str, dict]]:
+        """The whole board from one ``export -o <file>`` (the only export
+        shape the board call policy allows, ``cli_beads``), as the ``list``
+        rows and the ``show`` rows :func:`show_rows_from_export` makes of it
+        (claunch-nczcp). The file is a fresh temporary one under the
+        session's scratch directory when there is one, and is removed
+        whatever happened. A failed export raises :class:`MilestoneError`."""
+        where = os.environ.get("CLAUNCH_SCRATCH") or None
+        if where and not os.path.isdir(where):
+            where = None
+        fd, name = tempfile.mkstemp(prefix="milestone-export-", suffix=".jsonl", dir=where)
+        os.close(fd)
+        try:
+            self.run(["export", "-o", name])
+            rows = []
+            with open(name, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        continue
+        except OSError as exc:
+            raise MilestoneError(f"claunch beads export: {exc}") from exc
+        finally:
+            try:
+                os.unlink(name)
+            except OSError:
+                pass
+        if not rows:
+            raise MilestoneError("claunch beads export wrote no issues")
+        return show_rows_from_export(rows)
 
     def ready(self, epic: str) -> List[dict]:
         return _rows(self.run(ready_args(epic)))

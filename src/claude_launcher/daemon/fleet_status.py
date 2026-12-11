@@ -214,6 +214,13 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
             # steps -- is read-only, and asking each its own copy of the same
             # issues was a board process per question.
             b = milestone._snapshot(board(str(rec.get("board") or "")))
+            # One export answers all of them (claunch-nczcp): the scope rows
+            # alone were 30 s of chunked ``show`` on a 255-scope milestone,
+            # the export of its whole board 1.8 s. A board without one (a
+            # board beads.remote hosts) is read as before.
+            load = getattr(b, "load_board", None)
+            if callable(load):
+                load()
             epic = milestone.find_epic(b, spec)
             planner = milestone.planner_of(b, epic["id"])
             rows = milestone.scope_rows(b, spec)
@@ -935,8 +942,19 @@ def _steps_of(rec: dict, preset: Optional[dict], d: dict):
 
 #: How long a launch's status answer is reused by the next read
 #: (claunch-wg1xf). Shorter than the Fleet card's poll, so one card still sees
-#: a new answer each poll; several cards and tabs share one build.
+#: a new answer each poll; several cards and tabs share one build. An older
+#: answer is still the one a read gets at once, while a new build runs behind
+#: it (claunch-nczcp): the answer carries ``cache: {age_s, refreshing}``.
 STATUS_TTL = 10.0
+
+
+def _aged(out: dict, at: float, refreshing: bool) -> dict:
+    """``out`` with how old it is and whether a newer one is being built
+    (claunch-nczcp). A copy: the kept answer is shared by every reader."""
+    if not isinstance(out, dict):
+        return out
+    age = max(0.0, time.monotonic() - at)
+    return {**out, "cache": {"age_s": round(age, 1), "refreshing": bool(refreshing)}}
 
 
 def install(app, *, board: Callable[[str], object]) -> None:
@@ -975,8 +993,12 @@ def install(app, *, board: Callable[[str], object]) -> None:
 
     async def payload(lid: str, *, fresh: bool = False):
         """The launch's status. ``fresh`` (an action's press) builds its own
-        answer; a read joins the build already running for ``lid`` or takes
-        an answer younger than :data:`STATUS_TTL`."""
+        answer; a read takes an answer younger than :data:`STATUS_TTL`, or
+        an older one at once while a build for ``lid`` runs behind it
+        (claunch-nczcp: the first build of a large milestone was 30 s, and
+        every later read past the TTL waited for its own), and waits for
+        the build only when there is no answer yet. A failed build keeps
+        the last answer."""
         rec = await asyncio.to_thread(fleet_launches.get, lid)
         if rec is None:
             return None, web.json_response({"error": f"no fleet launch {lid!r}"}, status=404)
@@ -986,7 +1008,7 @@ def install(app, *, board: Callable[[str], object]) -> None:
             return out, None
         hit = answers.get(lid)
         if hit is not None and time.monotonic() - hit[0] < STATUS_TTL:
-            return hit[1], None
+            return _aged(hit[1], hit[0], lid in in_flight), None
         fut = in_flight.get(lid)
         if fut is None:
             fut = asyncio.ensure_future(
@@ -1000,10 +1022,12 @@ def install(app, *, board: Callable[[str], object]) -> None:
                     answers[lid] = (time.monotonic(), done.result())
 
             fut.add_done_callback(settle)
+        if hit is not None:
+            return _aged(hit[1], hit[0], True), None
         # shield: a reader that goes away must not cancel the build the
         # other readers are waiting on.
         out = await asyncio.shield(fut)
-        return out, None
+        return _aged(out, time.monotonic(), False), None
 
     async def status(request):
         out, err = await payload(request.match_info["lid"])
