@@ -1243,7 +1243,7 @@ function ThreadsPaneModule(deps) {
      before the write answered (loadThread): such an answer describes the
      thread as it was, and keeping it would put the head back at the next
      redraw (th-931fae m-45166657). */
-  const ADOPTED = ["status", "muted", "title", "guests", "updated_at"];
+  const ADOPTED = ["status", "muted", "title", "guests", "updated_at", "typed_seq", "typed_skipped_to"];
   function adopt(t) {
     const patch = (row) => { for (const k of ADOPTED) if (k in t) row[k] = t[k]; };
     for (const row of allThreads(list)) if (row.id === t.id) patch(row);
@@ -2331,6 +2331,62 @@ function ThreadsPaneModule(deps) {
   /* An embedded message's cards, if any (bullets only need the one entry). */
   function cardsOf(extra) {
     return extra && extra.cards && extra.cards.length ? extra.cards : null;
+  }
+
+  /* Where each session's delivery stopped, as markers between messages
+     (claunch-lzqdw.1). The cursor is one number per session -- ``typed_seq``,
+     how far messages were typed into it -- and not a state per message: a
+     marker sits under the newest drawn message at or before that number.
+     ``typed_skipped_to`` is the newest message the carry window left out when
+     the session was last typed; the cursor moved past it, so it gets its own
+     marker saying the session has to read it with thread_read and does not
+     count as delivered. A session with no recorded cursor (None) draws
+     nothing, and so does one whose cursor is older than the oldest message on
+     screen. Returns a Map of message seq -> [{name, skipped}]. */
+  function cursorMarks(t, messages) {
+    const marks = new Map();
+    if (!t || !(messages || []).length) return marks;
+    const seqs = messages.map((m) => Number(m.seq)).filter((n) => Number.isFinite(n));
+    const anchor = (upto) => {
+      let at = null;
+      for (const q of seqs) if (q <= upto && (at === null || q > at)) at = q;
+      return at;
+    };
+    const readers = [{name: t.session, typed: t.typed_seq, skipped: t.typed_skipped_to},
+                     ...(t.guests || []).map((g) => ({name: g && g.session, typed: g && g.typed_seq,
+                                                     skipped: g && g.typed_skipped_to}))];
+    const put = (seq, entry) => {
+      if (!marks.has(seq)) marks.set(seq, []);
+      marks.get(seq).push(entry);
+    };
+    for (const r of readers) {
+      if (!r.name || r.typed === null || r.typed === undefined) continue;
+      const at = anchor(Number(r.typed));
+      if (at !== null) put(at, {name: r.name, skipped: false});
+      if (r.skipped !== null && r.skipped !== undefined) {
+        const skipAt = anchor(Number(r.skipped));
+        if (skipAt !== null) put(skipAt, {name: r.name, skipped: true});
+      }
+    }
+    return marks;
+  }
+
+  function cursorSig(t) {
+    return [t && t.typed_seq, t && t.typed_skipped_to,
+            ((t && t.guests) || []).map((g) => [g && g.session, g && g.typed_seq, g && g.typed_skipped_to])];
+  }
+
+  function cursorStrip(entries) {
+    const strip = node("div", "th-cursors");
+    for (const e of entries) {
+      const chip = node("span", e.skipped ? "th-cursor th-cursor-skipped" : "th-cursor",
+                        e.skipped ? `${e.name} 건너뜀` : `▸ ${e.name}`);
+      chip.title = e.skipped
+        ? `${e.name}에게는 이 메시지까지 중 일부가 터미널에 전달되지 않았습니다(최신 10건 제한). thread_read로 읽어야 합니다.`
+        : `${e.name}에게 여기까지 전달됨`;
+      strip.append(chip);
+    }
+    return strip;
   }
 
   function bubble(author, text, when, state, images = [], files = [], tid = "", who = "", actions = [], flag = "", tag = null, extra = null, reply = null) {
@@ -3943,7 +3999,7 @@ function ThreadsPaneModule(deps) {
     // Reduced harnesses whose stub DOM cannot move a node rebuild as before.
     const kept = main.querySelector(".th-messages");
     const n = convo.messages.length;
-    const sig = JSON.stringify([entrySig(convo.messages), askInflightSig(convo)]);
+    const sig = JSON.stringify([entrySig(convo.messages), askInflightSig(convo), cursorSig(t)]);
     const keep = !!kept && kept._thread === t.id && kept._drawn <= n
       && (!kept._drawn || convo.messages[kept._drawn - 1].seq === kept._lastSeq)
       && kept._entrySig === sig
@@ -3978,14 +4034,26 @@ function ThreadsPaneModule(deps) {
     }
     // The pending bubble and the empty note always sit after the messages.
     if (keep) while (msgs.childNodes.length > from) msgs.removeChild(msgs.lastChild);
+    // The strips go inside the message's own row, under it, and not as rows of
+    // their own: the list is append-only and counts its children as messages
+    // (_drawn). A cursor change redraws the list through ``sig`` above.
+    const cursors = cursorMarks(t, convo.messages);
+    const marked = (row, m) => {
+      const here = cursors.get(Number(m.seq));
+      if (here && row && typeof row.append === "function") {
+        row.classList.add("th-has-cursor");
+        row.append(cursorStrip(here));
+      }
+      return row;
+    };
     for (const m of convo.messages.slice(from)) {
-      if (m.kind === "ask") { msgs.append(askBubble(t, m)); continue; }
-      if ((m.data || {}).fleet_proposal) { msgs.append(proposalBubble(t, m)); continue; }
+      if (m.kind === "ask") { msgs.append(marked(askBubble(t, m), m)); continue; }
+      if ((m.data || {}).fleet_proposal) { msgs.append(marked(proposalBubble(t, m), m)); continue; }
       const tag = m.author === "guest" ? tags.get(m.guest) : null;
-      msgs.append(bubble(m.author, m.body, stamp(m.at), "", (m.images || []).map((i) => imageSrc(t.id, i.name)),
+      msgs.append(marked(bubble(m.author, m.body, stamp(m.at), "", (m.images || []).map((i) => imageSrc(t.id, i.name)),
                          m.files || [], t.id, speaker(m, t.session), msgActions(t.id, m), msgFlag(m), tag,
                          msgExtra(t, m),
-                         m.id ? [replyButton(t.id, m, t), quoteButton(t.id, m, t)] : null));
+                         m.id ? [replyButton(t.id, m, t), quoteButton(t.id, m, t)] : null), m));
     }
     msgs._thread = t.id;
     msgs._drawn = n;

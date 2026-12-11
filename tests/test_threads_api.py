@@ -3518,6 +3518,58 @@ def test_the_carry_stops_at_ten_and_says_where_to_read_the_rest(tmp_path):
     run(tmp_path, scenario, names=("s1", "s2"))
 
 
+def test_the_thread_answer_carries_each_sessions_delivery_cursor(tmp_path):
+    """claunch-lzqdw.1: the thread's answer names, per session, how far
+    messages were typed into it (``typed_seq``) and the newest message the
+    carry window left out (``typed_skipped_to``), so a screen can draw one
+    marker per session and not a state per message. The cursor moves past a
+    skipped stretch; the second field is what says it was not delivered."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Cursor"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": "s2"})
+        view = (await req("GET", f"/api/threads/{tid}"))["thread"]
+        g = {x["session"]: x for x in view["guests"]}["s2"]
+        # A guest that has been typed nothing since it joined: a position,
+        # and no skipped stretch.
+        assert g["typed_seq"] is not None and g["typed_skipped_to"] is None
+        assert view["typed_skipped_to"] is None
+        for i in range(15):
+            await req("POST", f"/api/threads/{tid}/messages", {"text": f"@s1 메시지 {i}"})
+        res = await req("POST", f"/api/threads/{tid}/messages", {"text": "@s2 모두 봐 주세요"})
+        assert res["carried"]["s2"]["more"] == 5
+        msgs = (await req("GET", f"/api/threads/{tid}"))["messages"]
+        by_body = {m["body"]: m["seq"] for m in msgs}
+        view = (await req("GET", f"/api/threads/{tid}"))["thread"]
+        g = {x["session"]: x for x in view["guests"]}["s2"]
+        # Typed up to the message of this delivery ...
+        assert g["typed_seq"] == by_body["@s2 모두 봐 주세요"]
+        # ... and the five older messages the window dropped end at message 4.
+        assert g["typed_skipped_to"] == by_body["@s1 메시지 4"]
+        # The owner was never skipped over: its own delivery carried nothing out.
+        assert view["typed_skipped_to"] is None
+    run(tmp_path, scenario, names=("s1", "s2"))
+
+
+def test_a_cursor_only_moves_forward_and_a_clean_delivery_keeps_the_skipped_mark(tmp_path):
+    """claunch-lzqdw.1: ``set_typed_seq`` takes the skipped boundary in the
+    same write as the position that passes over it, and neither goes back."""
+    st = S.ThreadStore(tmp_path / "threads.sqlite3")
+    tid = st.open("s1", "s1", "Fwd")["thread"]["id"]
+    st.invite("s1", tid, "s2")
+    for i in range(6):
+        st.post("s1", tid, f"m{i}")
+    st.set_typed_seq(tid, "s2", 6, skipped_to=3)
+    st.set_typed_seq(tid, "s2", 8)                         # a later delivery that skipped nothing
+    g = {x["session"]: x for x in st.get(tid)["guests"]}["s2"]
+    assert (g["typed_seq"], g["typed_skipped_to"]) == (8, 3)
+    st.set_typed_seq(tid, "s2", 7, skipped_to=2)           # neither moves back
+    g = {x["session"]: x for x in st.get(tid)["guests"]}["s2"]
+    assert (g["typed_seq"], g["typed_skipped_to"]) == (8, 3)
+    st.set_typed_seq(tid, "s1", 5, skipped_to=4)           # the owner has the same pair
+    t = st.get(tid)
+    assert (t["typed_seq"], t["typed_skipped_to"]) == (5, 4)
+
+
 def test_messages_typed_before_the_column_existed_are_not_carried(tmp_path):
     """claunch-lzqdw: typed_seq is NULL on a row written before the column,
     and NULL means "nothing recorded". Reading it as 0 would paste a whole

@@ -123,7 +123,7 @@ from . import guest_brief
 USER = "user"
 AGENT = "agent"
 GUEST = "guest"
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 MAX_TITLE = 200
 MAX_TOPIC = 500
@@ -349,6 +349,11 @@ CREATE TABLE IF NOT EXISTS threads (
     -- column existed: nothing was recorded, so nothing is carried -- 0
     -- would mean everything was.
     typed_seq INTEGER,
+    -- claunch-lzqdw.1: the newest message the carry window left out when the
+    -- owner was last typed (NULL: none). The position above moves past it,
+    -- so a screen that only read ``typed_seq`` would draw those messages as
+    -- delivered.
+    typed_skipped_to INTEGER,
     qa TEXT,
     quote TEXT,
     muted INTEGER NOT NULL DEFAULT 0,
@@ -397,6 +402,8 @@ CREATE TABLE IF NOT EXISTS guests (
     -- claunch-lzqdw: the guest's own typed position, the owner's
     -- ``threads.typed_seq``. NULL when nothing was recorded.
     typed_seq INTEGER,
+    -- claunch-lzqdw.1: the same skipped boundary per guest.
+    typed_skipped_to INTEGER,
     brief TEXT NOT NULL DEFAULT '',
     preset TEXT NOT NULL DEFAULT '',
     brief_by TEXT NOT NULL DEFAULT '',
@@ -632,6 +639,20 @@ def _brief_fields(r) -> dict:
             "brief_at": (r["brief_at"] if "brief_at" in keys else "") or ""}
 
 
+def _typed_fields(r) -> dict:
+    """A reader's delivery cursor as a screen reads it (claunch-lzqdw.1):
+    ``typed_seq`` is how far messages were typed into it (None: nothing was
+    recorded) and ``typed_skipped_to`` the newest message the carry window
+    left out when it was last typed (None: none). The two are different
+    facts -- the cursor moves past a skipped stretch, so the cursor alone
+    would show those messages as delivered."""
+    keys = r.keys() if hasattr(r, "keys") else ()
+    ts = r["typed_seq"] if "typed_seq" in keys else None
+    sk = r["typed_skipped_to"] if "typed_skipped_to" in keys else None
+    return {"typed_seq": None if ts is None else int(ts),
+            "typed_skipped_to": None if sk is None else int(sk)}
+
+
 def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
             guests: Optional[list] = None, reads: Optional[list] = None,
             user_unread: int = 0, favorite: bool = False) -> dict:
@@ -643,6 +664,9 @@ def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
         "opened_by": r["opened_by"],
         "last_seq": r["last_seq"],
         "agent_read": r["agent_read"],
+        # how far the owner was typed this thread's messages, and the newest
+        # one its carry window skipped (claunch-lzqdw.1)
+        **_typed_fields(r),
         # where the person stopped reading (dashboard thread panel, th-e526d4)
         "user_read": r["user_read"] if "user_read" in r.keys() else 0,
         "user_read_at": r["user_read_at"] if "user_read_at" in r.keys() else None,
@@ -1114,7 +1138,15 @@ class ThreadStore:
                 # upgrade carries nothing on their account.
                 db.execute("ALTER TABLE threads ADD COLUMN typed_seq INTEGER")
                 cols = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
+            if cols and "typed_skipped_to" not in cols:
+                # v16 (claunch-lzqdw.1): the newest message the carry window
+                # left out, so a screen can tell "typed" from "skipped over".
+                db.execute("ALTER TABLE threads ADD COLUMN typed_skipped_to INTEGER")
+                cols = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
             gcols = {r[1] for r in db.execute("PRAGMA table_info(guests)")}
+            if gcols and "typed_skipped_to" not in gcols:
+                db.execute("ALTER TABLE guests ADD COLUMN typed_skipped_to INTEGER")
+                gcols = {r[1] for r in db.execute("PRAGMA table_info(guests)")}
             if gcols and "typed_seq" not in gcols:
                 # v15 (claunch-lzqdw): the same position per guest.
                 db.execute("ALTER TABLE guests ADD COLUMN typed_seq INTEGER")
@@ -1235,7 +1267,7 @@ class ThreadStore:
     @staticmethod
     def _guests(db, tid: str) -> list[dict]:
         return [{"session": r["session"], "invited_by": r["invited_by"], "invited_at": r["invited_at"],
-                 **_brief_fields(r)}
+                 **_typed_fields(r), **_brief_fields(r)}
                 for r in db.execute("SELECT * FROM guests WHERE thread = ? ORDER BY invited_at, session", (tid,))]
 
     @staticmethod
@@ -2015,7 +2047,7 @@ class ThreadStore:
                 ).fetchone()[0])
         return [_message(r) for r in reversed(rows[:limit])], more
 
-    def set_typed_seq(self, tid: str, reader: str, seq: int) -> None:
+    def set_typed_seq(self, tid: str, reader: str, seq: int, skipped_to: Optional[int] = None) -> None:
         """Record that messages up to ``seq`` were typed into ``reader``.
 
         Only moves forward, and only for a reader of this thread (the owner
@@ -2025,22 +2057,31 @@ class ThreadStore:
         session's queue counts as accepted: its text, carried rows included,
         is already in that queue and is typed when the session is back, so the
         position moves with it and the same rows are not carried a second
-        time. A delivery that was refused moves nothing (claunch-lzqdw)."""
+        time. A delivery that was refused moves nothing (claunch-lzqdw).
+
+        ``skipped_to`` is the newest message the carry window left out of this
+        delivery (claunch-lzqdw.1); it only moves forward too, and is recorded
+        in the same write as the position that passes over it."""
         try:
             seq = int(seq)
+            skipped_to = None if skipped_to is None else int(skipped_to)
         except (TypeError, ValueError):
-            raise ThreadError("seq is an integer") from None
+            raise ThreadError("seq and skipped_to are integers") from None
         with self._write() as db:
             row = self._row(db, tid)
             if str(reader or "") == row["session"]:
-                db.execute("UPDATE threads SET typed_seq = MAX(COALESCE(typed_seq, 0), ?) WHERE id = ?",
-                           (seq, tid))
+                db.execute("UPDATE threads SET typed_seq = MAX(COALESCE(typed_seq, 0), ?),"
+                           " typed_skipped_to = CASE WHEN ? IS NULL THEN typed_skipped_to"
+                           " ELSE MAX(COALESCE(typed_skipped_to, 0), ?) END WHERE id = ?",
+                           (seq, skipped_to, skipped_to, tid))
                 return
             g = self._guest_row(db, tid, reader)
             if g is None:
                 raise Forbidden(f"session {reader} is not a reader of thread {tid}")
-            db.execute("UPDATE guests SET typed_seq = MAX(COALESCE(typed_seq, 0), ?)"
-                       " WHERE thread = ? AND session = ?", (seq, tid, str(reader)))
+            db.execute("UPDATE guests SET typed_seq = MAX(COALESCE(typed_seq, 0), ?),"
+                       " typed_skipped_to = CASE WHEN ? IS NULL THEN typed_skipped_to"
+                       " ELSE MAX(COALESCE(typed_skipped_to, 0), ?) END"
+                       " WHERE thread = ? AND session = ?", (seq, skipped_to, skipped_to, tid, str(reader)))
 
     def list(self, session: str, *, closed: bool = True, exclude_asks: Any = ()) -> dict:
         with self._connect() as db:
