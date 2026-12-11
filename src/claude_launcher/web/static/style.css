@@ -12882,6 +12882,15 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .th-msg.th-sending, .th-msg.th-draft { opacity: 0.65; border-style: dashed; }
 .th-msg.th-failed { border-color: #f85149; background: #2a1215; }
 .th-msg-meta { display: flex; gap: 8px; align-items: baseline; margin-bottom: 4px; font-size: 11px; }
+/* Where each session's delivery stopped (claunch-lzqdw.1): a strip in the gap
+   under the message, so it reads as sitting between this message and the next.
+   The row gets the room it needs; the strip itself takes none. */
+.th-msg.th-has-cursor { margin-bottom: 12px; }
+.th-cursors { position: absolute; top: 100%; left: 4px; display: flex; flex-wrap: wrap; gap: 6px;
+  margin-top: 1px; font-size: 10px; line-height: 12px; white-space: nowrap; }
+.th-msg.th-user .th-cursors { left: auto; right: 4px; justify-content: flex-end; }
+.th-cursor { color: #7d8590; }
+.th-cursor-skipped { color: #d29922; }
 .th-msg.th-user .th-msg-meta { justify-content: flex-end; }
 .th-msg-who { color: #9da5b0; font-weight: 600; }
 .th-msg.th-agent .th-msg-who { color: #58a6ff; }

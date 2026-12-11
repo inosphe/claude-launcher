@@ -1272,14 +1272,31 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             owner = ""
         return carried_text({"id": tid, "session": owner}, rows, more), rows, more
 
-    def carry_advance(name: str, tid: str, upto: Optional[int]) -> None:
+    def carry_skipped(rows: list[dict], more: int) -> Optional[int]:
+        """The newest message the carry window left out, or None when it left
+        none out (claunch-lzqdw.1).
+
+        ``more`` older untyped messages wait before the window's oldest row,
+        so everything below that row's seq was passed over: the position
+        moves past it, and a screen that read only the position would draw it
+        as delivered."""
+        if not more or not rows:
+            return None
+        try:
+            return int(rows[0]["seq"]) - 1
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def carry_advance(name: str, tid: str, upto: Optional[int], skipped_to: Optional[int] = None) -> None:
         """Record that the messages up to ``upto`` reached ``name``: its own
         carried rows and the block it rides on all go together, so one write
-        covers them."""
+        covers them. ``skipped_to`` is the newest message the carry window
+        left out of this delivery (:func:`carry_skipped`), written with the
+        position that passes over it."""
         if upto is None:
             return
         try:
-            threads.set_typed_seq(tid, name, int(upto))
+            threads.set_typed_seq(tid, name, int(upto), skipped_to)
         except Exception:  # noqa: BLE001 -- bookkeeping, never the delivery
             log.exception("threads: typed position for %s in %s could not be recorded", name, tid)
 
@@ -1319,7 +1336,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if carry:
             res["carried"] = {"messages": len(carried), "more": more}
         if res["delivered"]:
-            carry_advance(name, thread, message.get("seq"))
+            carry_advance(name, thread, message.get("seq"), carry_skipped(carried, more))
 
     def guest_holds(res: dict, delivered: dict) -> None:
         """``guests_hold``: why a guest that accepted the message is not typed
@@ -1370,7 +1387,8 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             if carry:
                 carried[g["session"]] = {"messages": len(rows), "more": more}
             if delivered[g["session"]]:
-                carry_advance(g["session"], thread["id"], (res.get("message") or {}).get("seq"))
+                carry_advance(g["session"], thread["id"], (res.get("message") or {}).get("seq"),
+                              carry_skipped(rows, more))
         if carried:
             res["carried"] = carried
         if delivered:
@@ -1403,7 +1421,8 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             if carry:
                 carried[g["session"]] = {"messages": len(rows), "more": more}
             if out[g["session"]]:
-                carry_advance(g["session"], thread["id"], (res.get("message") or {}).get("seq"))
+                carry_advance(g["session"], thread["id"], (res.get("message") or {}).get("seq"),
+                              carry_skipped(rows, more))
         if carried:
             res["carried"] = carried
         if out:

@@ -1046,6 +1046,7 @@ BROWSER_CHECKS = [
     "threadsreplyactions_browser.cjs",
     "threadclosed_browser.cjs",
     "threadshead_browser.cjs",
+    "threadscursor_browser.cjs",
     "sessionprs_browser.cjs",
     "forkmergecheck_browser.cjs",
     "commandcopy_browser.cjs",
