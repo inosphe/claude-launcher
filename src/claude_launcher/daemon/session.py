@@ -750,10 +750,15 @@ def restart_state(session, *, boot_restoring: bool = False,
     # ``restore_failed`` is the current pass's list, and the pass clears it
     # only when it starts again: a name that failed an hour ago and was
     # revived since is still on it. The list means "this boot has not
-    # relaunched this name" only while this boot is restoring, which is
-    # exactly when the phase says so -- after that a stale name must not
-    # turn an ordinary later crash or hold into "restore failed".
-    boot_failed_now = bool(boot_failed and boot_restoring)
+    # relaunched this name" only while this boot is restoring -- after that a
+    # stale name must not turn an ordinary later crash or hold into "restore
+    # failed". The one exception is a record that still carries
+    # ``delayed_at``: an inline restore that raised (``restore_stagger`` off)
+    # is retired WITH the registry's delayed_at and never re-queued, so
+    # nothing will ever start it -- its queue place is a promise nobody keeps
+    # and the failure list is the truth, boot ready or not.
+    boot_failed_now = bool(
+        boot_failed and (boot_restoring or getattr(session, "delayed_at", None)))
     # An ending comes before a pending relaunch: a record whose relaunch this
     # boot already failed is finished, whatever marker it still carries. Both
     # restart-backed failures land here -- a queued record whose relaunch

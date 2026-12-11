@@ -144,6 +144,17 @@ TABLE = [
     ("a stale failed name, while this boot still restores",
      {"exited": True}, {"boot_restoring": True, "boot_failed": True},
      RESTART_FAILED),
+    # -- an inline restore that raised (fourth review, s7531-a) --
+    # With `restore_stagger` off, a relaunch that raises is retired WITH the
+    # registry's delayed_at and never re-queued: nothing will ever start it,
+    # so its queue place is a promise nobody keeps. The pass's failure list
+    # is the truth even after the boot is ready.
+    ("an inline restore that raised, while this boot restores",
+     {"exited": True, "held_at": T0, "delayed_at": T0},
+     {"boot_restoring": True, "boot_failed": True}, RESTART_FAILED),
+    ("an inline restore that raised, after the boot is ready",
+     {"exited": True, "held_at": T0, "delayed_at": T0},
+     {"boot_failed": True}, RESTART_FAILED),
     # A live session that is merely being woken is running, and nothing on
     # this axis may say otherwise.
     ("a live session with a wake in flight", {"exited": False}, {"waking": True},
