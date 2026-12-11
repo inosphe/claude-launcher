@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import os
 import subprocess
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 #: The workflow whose runs are listed whatever the session's mesh role.
 LEADER_WORKFLOW = "improv-leader-v2"
@@ -293,8 +293,42 @@ def read_master(repo: str) -> Optional[str]:
     return out.strip() if out else None
 
 
+def _scopes_by_session(cwd: str) -> Dict[str, List[Tuple[str, Optional[str]]]]:
+    """``cwd``'s main run slots by the session that drives each, with the
+    run's workflow when the daemon's run index knows it (else None).
+
+    Listed once per cwd per caller pass. The clocks call
+    :func:`leader_runs` for every session record that is not archived
+    (3,829 on 2026-12-11, 1,315 slots in the main checkout): matching every
+    slot against every session was 9.3 million ``main_scope`` calls, and
+    reading each run's state to learn its workflow 2,619 state reads, 2.8 s
+    CPU per git activity pass. Through the index (:mod:`daemon.run_index`)
+    a run's workflow is kept between passes, so only the runs of the asked
+    workflow are read (claunch-gq6pq)."""
+    from ..cflow2 import store as store2
+    from . import run_index
+
+    by_session: Dict[str, List[Tuple[str, Optional[str]]]] = {}
+    index = run_index.current()
+    slots = index.slots(cwd) if index is not None else None
+    if slots is not None:
+        for slot in slots:
+            if store2.main_scope(slot.scope) == slot.scope:
+                by_session.setdefault(store2.session_of(slot.scope), []).append(
+                    (slot.scope, slot.workflow))
+        return by_session
+    try:
+        listed = store2.list_scopes(cwd)
+    except (OSError, ValueError):
+        listed = []
+    for scope in listed:
+        if store2.main_scope(scope) == scope:
+            by_session.setdefault(store2.session_of(scope), []).append((scope, None))
+    return by_session
+
+
 def leader_runs(cwd: str, session: str,
-                scopes_cache: Optional[Dict[str, Dict[str, List[str]]]] = None, *,
+                scopes_cache: Optional[Dict[str, Any]] = None, *,
                 workflow: Optional[str] = None) -> List[Dict[str, Any]]:
     """The main-slot v2 runs of ``session`` in ``cwd`` (a side or nested run is
     not the session's merge state). ``scopes_cache`` keeps one directory
@@ -310,21 +344,10 @@ def leader_runs(cwd: str, session: str,
     out: List[Dict[str, Any]] = []
     cache = scopes_cache if scopes_cache is not None else {}
     if cwd not in cache:
-        # The listing indexed once per cwd by the session that drives each
-        # main slot. The clocks call this for every session record that is
-        # not archived (3,829 on 2026-12-11, 1,315 slots in the main
-        # checkout); matching every slot against every session was 9.3
-        # million main_scope calls and 2.8 s CPU per git activity pass.
-        by_session: Dict[str, List[str]] = {}
-        try:
-            listed = store2.list_scopes(cwd)
-        except (OSError, ValueError):
-            listed = []
-        for scope in listed:
-            if store2.main_scope(scope) == scope:
-                by_session.setdefault(store2.session_of(scope), []).append(scope)
-        cache[cwd] = by_session
-    for scope in cache[cwd].get(session, ()):
+        cache[cwd] = _scopes_by_session(cwd)
+    for scope, known in cache[cwd].get(session, ()):
+        if workflow is not None and known is not None and known != workflow:
+            continue
         try:
             st = store2.RunStore(cwd, scope)
             if not st.exists():

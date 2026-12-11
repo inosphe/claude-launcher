@@ -922,6 +922,20 @@ def no_session_memory_hard_limit():
 
 
 @pytest.fixture(autouse=True)
+def no_shared_run_index():
+    """No test reads runs through a daemon run index another test installed.
+
+    ``daemon/run_index.install`` sets a module-level index and a RunStore
+    commit listener for the daemon's life; a test that starts the daemon in
+    process would leave both to the next test of the worker."""
+    from claude_launcher.daemon import run_index
+
+    run_index.uninstall()
+    yield
+    run_index.uninstall()
+
+
+@pytest.fixture(autouse=True)
 def no_linux_clipboard_reads(monkeypatch):
     """Keep the daemon's clipboard history off the developer's clipboard on Linux.
 

@@ -56,6 +56,7 @@ import os
 import platform as platform_mod
 import subprocess
 import tempfile
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -3220,6 +3221,19 @@ class _V2Slot:
         self.rail: Optional[Tuple[List[str], Any]] = None
 
 
+#: How long a run's identity check may be skipped, by the tier of the session
+#: that drives it (claunch-gq6pq). ``live`` (running, delayed, a session this
+#: daemon does not know, another daemon's run) is checked every pass, as
+#: before. A held, paused or failed session's runs change rarely and a killed
+#: or archived one's almost never: the daemon's own writes reach the index at
+#: once (:meth:`_V2Index.invalidate`, from ``RunStore.commit``), a session that
+#: moves to another tier is checked on its next pass, and a write from
+#: outside the daemon is seen within these intervals.
+TIER_RECHECK = {"live": 0.0, "rest": 300.0, "frozen": 1800.0}
+#: A directory no pass has asked for in this long leaves the index.
+DIR_IDLE = 3600.0
+
+
 class _V2Index:
     """Each v2 main run under the scanned sessions' directories, read once
     per pass and re-read only when it was written (claunch-1jy63.1).
@@ -3231,45 +3245,105 @@ class _V2Index:
     reads for 3,620 distinct runs: 24.8 s of the 34 s a pass cost. The index
     lists each directory once, reads each run once, and between passes keeps
     a run's judged fields only while :func:`_v2_identity` is unchanged.
-    Runs that left the listing are dropped from the cache in the same pass."""
+    Runs that left a directory's listing are dropped when it is listed.
 
-    def __init__(self) -> None:
+    One index is shared by the daemon's clocks (claunch-gq6pq): the run event
+    clock and :func:`merge_status.leader_runs` (git activity, landing audit,
+    merge train) read the same slots, under one lock. ``tier_of(scope)``
+    names the tier of the session driving a run (:data:`TIER_RECHECK`); a
+    run kept from a pass within its tier's interval, whose tier has not
+    moved and that the daemon has not written since, is used without its
+    identity check. Without ``tier_of`` every run is ``live``."""
+
+    def __init__(self, tier_of: Optional[Callable[[str], str]] = None,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self._kept: Dict[Tuple[str, str], Tuple[tuple, _V2Slot]] = {}
+        #: ``(dir, scope) -> (monotonic time of the last identity check, tier
+        #: then)``.
+        self._checked: Dict[Tuple[str, str], Tuple[float, str]] = {}
+        #: Runs the daemon wrote since their last check (:meth:`invalidate`).
+        self._dirty: Set[Tuple[str, str]] = set()
         #: ``resolved cwd -> (runs/ stat, scopes, slots without state yet,
         #: {scope: RunStore})``: a directory's listing, kept while its
         #: ``runs/`` directory is unchanged (claunch-lrt95.8).
         self._dirs: Dict[str, Tuple[tuple, List[str], List[Any], Dict[str, Any]]] = {}
+        #: ``resolved cwd -> monotonic time a pass last asked for it``.
+        self._touched: Dict[str, float] = {}
+        self._lock = threading.RLock()
+        self.tier_of = tier_of
+        self.clock = clock
         #: Reads this pass actually made (the rest came from the cache);
         #: read by the tests and the cost measurement.
         self.loads = 0
         #: Directories this pass listed afresh (the rest were kept).
         self.listings = 0
+        #: Runs this pass used without their identity check (their tier).
+        self.skipped = 0
+
+    def invalidate(self, cwd: Any, scope: str) -> None:
+        """The daemon wrote run ``scope`` in ``cwd``: check it on the next
+        pass whatever its tier. Called from ``RunStore.commit`` on the
+        writer's thread; never raises."""
+        try:
+            key = (str(cflow2_store.resolve_cwd(str(cwd))), str(scope))
+        except Exception:  # noqa: BLE001 -- a bad path changes nothing kept
+            return
+        with self._lock:
+            self._dirty.add(key)
+
+    def _tier(self, scope: str) -> str:
+        if self.tier_of is None:
+            return "live"
+        try:
+            tier = self.tier_of(scope)
+        except Exception:  # noqa: BLE001 -- an unreadable tier is checked every pass
+            return "live"
+        return tier if tier in TIER_RECHECK else "live"
 
     def by_driver(self, cwds) -> Dict[str, Dict[str, List[_V2Slot]]]:
         """``raw cwd -> driver -> main runs`` for each directory in ``cwds``;
         a directory that cannot be listed is absent. Side runs and nested
         runs are left out, as both passes leave them out."""
-        self.loads = 0
-        self.listings = 0
-        out: Dict[str, Dict[str, List[_V2Slot]]] = {}
-        seen: Set[Tuple[str, str]] = set()
-        listed: Dict[str, Optional[Dict[str, List[_V2Slot]]]] = {}
-        for cwd in cwds:
-            if cwd in out:
-                continue
+        with self._lock:
+            self.loads = 0
+            self.listings = 0
+            self.skipped = 0
+            out: Dict[str, Dict[str, List[_V2Slot]]] = {}
+            listed: Dict[str, Optional[Tuple[Dict[str, List[_V2Slot]], List[_V2Slot]]]] = {}
+            for cwd in cwds:
+                if cwd in out:
+                    continue
+                try:
+                    key = str(cflow2_store.resolve_cwd(cwd))
+                except Exception:
+                    continue
+                if key not in listed:
+                    listed[key] = self._list(cwd, key)
+                if listed[key] is not None:
+                    out[cwd] = listed[key][0]
+            self._forget_idle()
+            return out
+
+    def slots(self, cwd: str) -> Optional[List[_V2Slot]]:
+        """Every run slot of ``cwd`` that is not a side run, nested ones
+        included; None when the directory cannot be listed."""
+        with self._lock:
             try:
                 key = str(cflow2_store.resolve_cwd(cwd))
             except Exception:
-                continue
-            if key not in listed:
-                listed[key] = self._list(cwd, seen)
-            if listed[key] is not None:
-                out[cwd] = listed[key]
-        for key in [k for k in self._kept if k not in seen]:
-            del self._kept[key]
-        for key in [k for k in self._dirs if k not in listed]:
-            del self._dirs[key]
-        return out
+                return None
+            got = self._list(cwd, key)
+            return None if got is None else list(got[1])
+
+    def _forget_idle(self) -> None:
+        now = self.clock()
+        for key in [k for k, t in self._touched.items() if now - t > DIR_IDLE]:
+            del self._touched[key]
+            self._dirs.pop(key, None)
+            for run in [r for r in self._kept if r[0] == key]:
+                self._kept.pop(run, None)
+                self._checked.pop(run, None)
+                self._dirty.discard(run)
 
     def _scopes(self, cwd: str, key: str) -> Tuple[List[str], Dict[str, Any]]:
         """``cwd``'s run scopes and the stores already built for them.
@@ -3304,14 +3378,17 @@ class _V2Index:
             self._dirs.pop(key, None)
         return scopes, stores
 
-    def _list(self, cwd: str, seen: Set[Tuple[str, str]]
-              ) -> Optional[Dict[str, List[_V2Slot]]]:
+    def _list(self, cwd: str, dirkey: str
+              ) -> Optional[Tuple[Dict[str, List[_V2Slot]], List[_V2Slot]]]:
         try:
-            key = str(cflow2_store.resolve_cwd(cwd))
-            scopes, stores = self._scopes(cwd, key)
+            scopes, stores = self._scopes(cwd, dirkey)
         except Exception:
             return None
+        now = self.clock()
+        self._touched[dirkey] = now
         drivers: Dict[str, List[_V2Slot]] = {}
+        every: List[_V2Slot] = []
+        seen: Set[Tuple[str, str]] = set()
         for scope in scopes:
             if cflow2_store.side_of(scope):
                 continue
@@ -3320,26 +3397,45 @@ class _V2Index:
                 st = stores[scope] = cflow2_runtime.RunStore(cwd, scope)
             key = (str(st.cwd), scope)
             seen.add(key)
-            ident = _v2_identity(st)
+            tier = self._tier(scope)
             kept = self._kept.get(key)
-            if ident is not None and kept is not None and kept[0] == ident:
+            checked = self._checked.get(key)
+            if (kept is not None and checked is not None and key not in self._dirty
+                    and checked[1] == tier and TIER_RECHECK[tier] > 0
+                    and now - checked[0] < TIER_RECHECK[tier]):
                 slot = kept[1]
+                self.skipped += 1
             else:
-                try:
-                    state = st.load_state()
-                except Exception:
-                    self._kept.pop(key, None)
-                    continue
-                self.loads += 1
-                slot = _V2Slot(st, scope, state)
-                if ident is not None:
-                    self._kept[key] = (ident, slot)
+                self._dirty.discard(key)
+                ident = _v2_identity(st)
+                if ident is not None and kept is not None and kept[0] == ident:
+                    slot = kept[1]
                 else:
-                    self._kept.pop(key, None)
+                    try:
+                        state = st.load_state()
+                    except Exception:
+                        self._kept.pop(key, None)
+                        self._checked.pop(key, None)
+                        continue
+                    self.loads += 1
+                    slot = _V2Slot(st, scope, state)
+                    if ident is not None:
+                        self._kept[key] = (ident, slot)
+                    else:
+                        self._kept.pop(key, None)
+                if ident is not None:
+                    self._checked[key] = (now, tier)
+                else:
+                    self._checked.pop(key, None)
+            every.append(slot)
             if slot.parent:
                 continue
             drivers.setdefault(slot.driver, []).append(slot)
-        return drivers
+        for key in [k for k in self._kept if k[0] == dirkey and k not in seen]:
+            self._kept.pop(key, None)
+            self._checked.pop(key, None)
+            self._dirty.discard(key)
+        return drivers, every
 
 
 class RunEventClock:
@@ -3430,7 +3526,8 @@ class RunEventClock:
     finished run as one bounded task, at most ``cflow_kill_on_end_grace``.
     """
 
-    def __init__(self, manager, mesh=None, *, poll: float = EVENT_POLL) -> None:
+    def __init__(self, manager, mesh=None, *, poll: float = EVENT_POLL,
+                 run_index: Optional["_V2Index"] = None) -> None:
         self.manager = manager
         self.mesh = mesh
         self.poll = poll
@@ -3455,7 +3552,7 @@ class RunEventClock:
         self._v2_gates: Dict[Tuple[str, str], tuple] = {}
         #: The v2 runs under the scanned sessions' directories, shared by the
         #: two v2 passes and re-read only when written (claunch-1jy63.1).
-        self._v2_index = _V2Index()
+        self._v2_index = run_index if run_index is not None else _V2Index()
         #: One-shot done runs whose session is queued for the end-sequence.
         #: scan() fills this; the loop drains it into :meth:`_finish_end`
         #: tasks. Same in-memory trade as the reminder's timers.

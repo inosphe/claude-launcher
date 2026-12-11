@@ -44,7 +44,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from .. import atomic
 from . import checkpoint, ir
@@ -139,6 +139,32 @@ def session_of(scope: str) -> str:
     """The session that drives ``scope``: its main slot's session name, without
     the daemon (``s15`` for ``s15@main+stack~d2``)."""
     return main_scope(scope).split(DAEMON_SEP, 1)[0]
+
+
+#: Called as ``fn(cwd, scope)`` after a run's checkpoint is written by this
+#: process (:meth:`RunStore.commit`, :meth:`RunStore.write_receipt`,
+#: :meth:`RunStore.write_chart`). The daemon's run index listens, so a run
+#: the daemon writes is re-read on the index's next pass whatever the tier of
+#: its session (claunch-gq6pq). A listener that raises is logged and skipped.
+_commit_listeners: List[Callable[[Path, str], None]] = []
+
+
+def add_commit_listener(fn: Callable[[Path, str], None]) -> None:
+    if fn not in _commit_listeners:
+        _commit_listeners.append(fn)
+
+
+def remove_commit_listener(fn: Callable[[Path, str], None]) -> None:
+    if fn in _commit_listeners:
+        _commit_listeners.remove(fn)
+
+
+def _committed(cwd: Path, scope: str) -> None:
+    for fn in list(_commit_listeners):
+        try:
+            fn(cwd, scope)
+        except Exception:  # noqa: BLE001 -- a listener never fails the write
+            log.exception("cflow2 commit listener failed for %s", scope)
 
 
 def daemon_of(scope: str) -> Optional[str]:
@@ -379,6 +405,7 @@ class RunStore:
         if self.chart_path.exists() or self.checkpoint_path.exists():
             raise StoreError(f"{self.chart_path} already exists; archive the run first")
         _atomic_write(self.chart_path, chart.to_json())
+        _committed(self.cwd, self.scope)
 
     def save_state(self, state: Dict[str, Any]) -> None:
         self.commit(state, [])
@@ -450,6 +477,7 @@ class RunStore:
                               replace_chart=replace)
         except (checkpoint.CheckpointError, OSError, ValueError) as exc:
             raise StoreError(f"cannot commit run {self.scope}: {exc}") from exc
+        _committed(self.cwd, self.scope)
         # The database has committed. Projection failure must not turn a
         # successful operation into a retry (and repeat its external effects).
         try:
@@ -493,6 +521,7 @@ class RunStore:
             except checkpoint.CheckpointError as exc:
                 raise StoreError(str(exc)) from exc
         _atomic_write(path, text)
+        _committed(self.cwd, self.scope)
         return path
 
     def recovery(self, *, apply: bool = False, expected: Optional[int] = None) -> Dict[str, Any]:

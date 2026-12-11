@@ -905,7 +905,12 @@ async def _serve(
     trigger_clock.start()
     round_clock = cflow_clock.RoundStartClock(manager)
     round_clock.start()
-    event_clock = cflow_clock.RunEventClock(manager, mesh_manager)
+    # One cflow2 run index for the daemon (claunch-gq6pq): the run event
+    # clock and merge_status.leader_runs (git activity, landing audit, merge
+    # train) share it, and the daemon's own run writes reach it at once.
+    from . import run_index
+    shared_run_index = run_index.install(manager)
+    event_clock = cflow_clock.RunEventClock(manager, mesh_manager, run_index=shared_run_index)
     # A reviewer the workflow ends on its own is told to the person on the
     # notification channel, not asked (claunch-5aysr).
     event_clock.on_reviewer_ended = (
@@ -1223,6 +1228,7 @@ async def _serve(
         await teardown.step("window_reminder_clock", window_reminder_clock.shutdown())
         await teardown.step("memory_guard_clock", memory_guard_clock.shutdown())
         session_memory_watch.stop()
+        run_index.uninstall()
         await teardown.step("heap_census_clock", heap_census_clock.shutdown())
         await teardown.step("verdict_clock", verdict_clock.shutdown())
         if unwindowed_clock is not None and hasattr(unwindowed_clock, "shutdown"):
