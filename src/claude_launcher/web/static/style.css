@@ -9861,6 +9861,48 @@ body.embed #main { width: 100%; }
   #notices:has(> .notice:nth-child(2)) > .notice:nth-child(n+2) > * { visibility: hidden; }
   #notices:has(> .notice:nth-child(2)) > .notice:nth-child(3) { margin: 0 20px; }
   #notices:has(> .notice:nth-child(2)) > .notice:nth-child(n+4) { display: none; }
+  /* The cursor owns the layout when it has moved (claunch-u7mcb.1.1, user
+     th-45d639: `7/21` and `8/21` drew the same card). The block above draws
+     by DOM position, so it always shows the newest card; app.js's
+     noticeCursorPaint marks the card under the cursor `promoted`, the next
+     two `edge`, the rest `off`, and these rules draw that instead. A strip
+     whose cursor has never moved has no `promoted` class, so the block above
+     still shapes it exactly as before — these rules add a state, they do not
+     replace one.
+     `order: -1` moves the promoted card to the top of the flex column
+     without touching the DOM: the arrival order and the header's `N/M` keep
+     saying what they said. The cap is the same three cards as the block
+     above — one whole card and two edges — just taken from the cursor
+     instead of from the newest. The selectors carry `:not(.promoted)` (and
+     `:not(.off)` above) so they outrank the nth-child rules whatever order
+     the two blocks end up in. */
+  #notices:has(> .notice.promoted) { gap: 0; }
+  #notices:has(> .notice.promoted) > .notice.promoted {
+    display: flex; flex-direction: column; order: -1; max-height: 70vh; overflow: hidden;
+    padding: 8px 11px; margin: 0; pointer-events: auto;
+    border-top: 1px solid #2a2e36; border-radius: 6px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  }
+  /* The body is what can run long, not the card: the fold clamp above is on
+     `.notice-fold`, so clamping the card's height alone left the body at its
+     full height inside (measured: a folded decision card came out 5393px
+     tall and pushed the strip off the viewport). The promoted card keeps its
+     own fold state — this only bounds what it can take of the screen. */
+  #notices:has(> .notice.promoted) > .notice.promoted > .notice-fold {
+    max-height: calc(2 * 1.55 * 1em); overflow: hidden;
+    -webkit-mask-image: linear-gradient(to bottom, #000 62%, transparent);
+    mask-image: linear-gradient(to bottom, #000 62%, transparent);
+  }
+  #notices:has(> .notice.promoted) > .notice.promoted > * { visibility: visible; }
+  #notices:has(> .notice.promoted) > .notice.edge:not(.promoted) {
+    display: flex; height: 7px; padding: 0; overflow: hidden; pointer-events: none;
+    margin: 0 10px; border-top: none; border-radius: 0 0 6px 6px;
+    box-shadow: 0 3px 8px rgba(0, 0, 0, 0.45);
+  }
+  #notices:has(> .notice.promoted) > .notice.edge:not(.promoted) > * { visibility: hidden; }
+  /* The second edge narrows, the shape the block above gives nth-child(3). */
+  #notices:has(> .notice.promoted) > .notice.edge2:not(.promoted) { margin: 0 20px; }
+  #notices:has(> .notice.promoted) > .notice.off:not(.promoted) { display: none; }
 }
 @media (max-width: 820px) {
   #notice-panel {
