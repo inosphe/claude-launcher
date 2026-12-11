@@ -4599,6 +4599,20 @@ body.term-split[data-page="log"] #log-view { flex: var(--split-term, 0.6) 1 0; m
 .cli-pane-term .xterm-viewport {
   overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
 }
+/* The scrollbar is how a reader sees that there is more above: the shell's
+   output is long and the pane is short, and xterm's own bar only shows while
+   the wheel moves (its visibility controller hides it again when the wheel
+   stops). A shell pane's scrollback is the reason the terminal has one —
+   a prompt at the bottom and history above it — so this bar stays on screen
+   while there is anything to scroll, whether the reader is wheeling or not
+   (claunch-0ujpi). It is xterm's own bar (14px, the lane FitAddon takes off
+   the width, cli-pane.js's scrollback keeps non-zero), only its visibility
+   and hit area are pinned. Nothing is drawn when there is no scrollback:
+   xterm's `isNeeded` still controls the height and the slider. */
+.cli-pane-term .xterm .xterm-scrollable-element > .scrollbar.vertical {
+  opacity: 1; pointer-events: auto;
+}
+
 .cli-suggest-row {
   display: flex; align-items: baseline; gap: 8px; padding: 4px 0;
   font-size: 12px; color: #c6cdd5; border-bottom: 1px solid #21262d;
