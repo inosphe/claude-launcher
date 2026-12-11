@@ -86,6 +86,10 @@ function makeDoc() {
         add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c),
         toggle: (c, on) => { const want = on === undefined ? !classes.has(c) : !!on; want ? classes.add(c) : classes.delete(c); },
       },
+      // The real DOM's `parentNode` (threads-pane.js decides whether a node
+      // is attached with it, claunch-w5i49): without it the pane read
+      // `undefined` here and the check never engaged.
+      get parentNode() { return n.parent; },
       get firstChild() { return n.children[0] || null; },
       get lastChild() { return n.children[n.children.length - 1] || null; },
       append(...kids) { for (const k of kids) { k.parent = n; n.children.push(k); } },
@@ -1839,6 +1843,35 @@ const bubbleFire = (node, type = "click") => {
                  "and is still the same node");
     assert.equal(gh.querySelector(".th-messages").children.length > drawnBefore9, true,
                  "a new message draws while the select holds the focus");
+    // (1b2) The held row is never taken out of the page: a browser drops
+    // the focus when a node leaves the document, so a redraw that detaches
+    // and re-inserts it loses the focus the hold exists for (review,
+    // claunch-w5i49 -- found with playwright, invisible to a DOM without
+    // focus loss). Counted on the row itself, so the check does not depend
+    // on the fake DOM modelling focus at all.
+    let detaches = 0;
+    const onDetach = () => { detaches += 1; };
+    const rowNow = gh.querySelector(".th-guests");
+    rowNow.addEventListener("detach", onDetach);
+    const realRemove = rowNow.parent.removeChild.bind(rowNow.parent);
+    rowNow.parent.removeChild = (k) => {
+      if (k === rowNow) rowNow.fire("detach");
+      return realRemove(k);
+    };
+    guestT.last_seq = 8;
+    guestMsgs.push({seq: 8, author: "agent", body: "kept attached", at: "2026-10-20T00:00:08+00:00"});
+    await poll();
+    assert.equal(detaches, 0, "a held row is never taken out of the page");
+    assert.equal(gh.querySelector(".th-guests") === rowNow, true,
+                 "and it is still the same row");
+    // The order is read from the row's own parent: the row lives under the
+    // conversation column, not under the pane host.
+    const column1b2 = rowNow.parentNode;
+    const kids1b2 = Array.from(column1b2.childNodes);
+    assert.equal(kids1b2.indexOf(column1b2.querySelector(".th-convo-head")) + 1,
+                 kids1b2.indexOf(rowNow),
+                 "and the head still sits directly above it");
+
     // (1c) ...but the held row is let go the moment it would be stale: a
     // guest arriving while the select is focused must still appear. Holding
     // the row for the focus's sake would otherwise reproduce the same

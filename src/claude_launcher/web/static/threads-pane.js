@@ -4219,7 +4219,23 @@ function ThreadsPaneModule(deps) {
     // Stamp what this row shows, so the next redraw can tell whether the row
     // it is holding is still current.
     if (guests) guests._rowSig = rowSig;
-    if (keep) {
+    // A held row is attached already, and a browser drops the focus the
+    // moment a node leaves the document: neither branch below may take it
+    // out of the page -- not through `removeChild` and not through
+    // `replaceChildren` (review, claunch-w5i49, found with playwright: the
+    // harness's DOM has no focus loss, so it could not see this).
+    const held = !!guests && guests.parentNode === main;
+    if (held) {
+      // Everything but the held row (and the kept list, when it is kept) is
+      // replaced. Both are already in the page and must stay there, and the
+      // row is never moved -- only the head goes in front of it. Everything
+      // else is appended in order after the row, since the anchors it used
+      // to sit among are gone by now.
+      const stay = keep ? msgs : null;
+      for (const c of Array.from(main.childNodes)) if (c !== guests && c !== stay) main.removeChild(c);
+      main.insertBefore(head, guests);
+      main.append(...[!keep ? msgs : null, links, fromBox, olderBar, compose].filter(Boolean));
+    } else if (keep) {
       // The kept list is never taken out of the page: a node that leaves
       // and comes back is laid out again whole.
       for (const c of Array.from(main.childNodes)) if (c !== msgs) main.removeChild(c);
