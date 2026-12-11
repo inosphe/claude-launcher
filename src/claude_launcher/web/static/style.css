@@ -9878,7 +9878,13 @@ body.embed #main { width: 100%; }
      the two blocks end up in. */
   #notices:has(> .notice.promoted) { gap: 0; }
   #notices:has(> .notice.promoted) > .notice.promoted {
-    display: flex; flex-direction: column; order: -1; max-height: 70vh; overflow: hidden;
+    display: flex; flex-direction: column; order: -1;
+    /* `height: auto` is not decoration: the block above sets `height: 7px` on
+       `nth-child(n+2)`, and the two selectors tie on specificity, so a
+       promoted card sitting at DOM position 2 or later kept the edge's
+       height — measured 18px with its title clipped, which is exactly the
+       `7/21` vs `8/21` report this round fixes (s7528-c, th-7efe6e). */
+    height: auto; max-height: 70vh; overflow: hidden;
     padding: 8px 11px; margin: 0; pointer-events: auto;
     border-top: 1px solid #2a2e36; border-radius: 6px;
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
@@ -9887,8 +9893,16 @@ body.embed #main { width: 100%; }
      `.notice-fold`, so clamping the card's height alone left the body at its
      full height inside (measured: a folded decision card came out 5393px
      tall and pushed the strip off the viewport). The promoted card keeps its
-     own fold state — this only bounds what it can take of the screen. */
-  #notices:has(> .notice.promoted) > .notice.promoted > .notice-fold {
+     own fold state — this only bounds what it can take of the screen.
+     `.folded` is the gate, and it has to be: without it the clamp applied
+     whether the card was folded or not, so the header's switch
+     (`#notice-head-fold`, whose title promises "the cards are open") opened
+     every card but this one — measured `folded: false` with the body still
+     cut to 50px of its 269 (s7528-c, th-7efe6e). The base rule at
+     `.notice.folded .notice-fold` and the two-row rule above gate on
+     `.folded` for the same reason; the card's `max-height: 70vh` still
+     bounds an open one. */
+  #notices:has(> .notice.promoted) > .notice.promoted.folded > .notice-fold {
     max-height: calc(2 * 1.55 * 1em); overflow: hidden;
     -webkit-mask-image: linear-gradient(to bottom, #000 62%, transparent);
     mask-image: linear-gradient(to bottom, #000 62%, transparent);
