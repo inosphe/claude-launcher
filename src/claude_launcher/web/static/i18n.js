@@ -1685,8 +1685,8 @@
       ko: "테스트 worker 풀",
     },
     "pool.setting.intro": {
-      en: "Daemon settings of the pool (daemon.pool_enabled, pool_heartbeat, pool_lease_timeout, pool_worker_timeout). A saved value applies on the next request or reaper pass, no restart needed.",
-      ko: "풀의 데몬 설정입니다(daemon.pool_enabled, pool_heartbeat, pool_lease_timeout, pool_worker_timeout). 저장한 값은 다음 요청 또는 회수 주기부터 적용되며 재기동이 필요 없습니다.",
+      en: "Daemon settings of the pool (daemon.pool_enabled, pool_heartbeat, pool_lease_timeout, pool_lease_limit, pool_worker_timeout). A saved value applies on the next request or reaper pass, no restart needed.",
+      ko: "풀의 데몬 설정입니다(daemon.pool_enabled, pool_heartbeat, pool_lease_timeout, pool_lease_limit, pool_worker_timeout). 저장한 값은 다음 요청 또는 회수 주기부터 적용되며 재기동이 필요 없습니다.",
     },
     "pool.setting.default": {
       en: "default {value}",
@@ -1717,8 +1717,16 @@
       ko: "lease 회수 시간",
     },
     "pool.setting.lease-timeout-detail": {
-      en: "A lease with no heartbeat, progress or result for this long is reclaimed and its job returns to the queue. Range 1-86400.",
-      ko: "heartbeat, 진행 보고, 결과가 이 시간 동안 없는 lease는 회수되고 작업은 큐로 돌아갑니다. 범위 1-86400.",
+      en: "A lease with no heartbeat, progress or result for this long is reclaimed and its job returns to the queue. Not the lease run limit below, which caps how long a lease may run. Range 1-86400.",
+      ko: "heartbeat, 진행 보고, 결과가 이 시간 동안 없는 lease는 회수되고 작업은 큐로 돌아갑니다. 실행 시간을 제한하는 아래의 lease 실행 상한과 다른 값입니다. 범위 1-86400.",
+    },
+    "pool.setting.lease-limit": {
+      en: "Lease run limit",
+      ko: "lease 실행 상한",
+    },
+    "pool.setting.lease-limit-detail": {
+      en: "The longest a lease may run from its start, even while its worker keeps reporting. Past it the worker ends the lease's processes, reports a timeout and frees its budget. Not the lease timeout above, which reclaims a lease that has gone silent. A job's own timeout still applies; the smaller ends the run. Range 60-604800.",
+      ko: "lease가 시작된 뒤 worker가 계속 보고하더라도 실행할 수 있는 최대 시간입니다. 넘으면 worker가 lease의 프로세스를 종료하고 timeout을 보고한 뒤 budget을 반납합니다. 응답이 끊긴 lease를 회수하는 위의 lease 회수 시간과 다른 값입니다. 작업 자체의 timeout도 그대로 적용되며 더 짧은 쪽이 실행을 끝냅니다. 범위 60-604800.",
     },
     "pool.setting.worker-timeout": {
       en: "Worker timeout",

@@ -133,18 +133,18 @@ const registry = {
       origin: { session: "s7" }, offered_at: iso(40) },
   ],
   setting: {
-    values: { enabled: true, heartbeat: 15, lease_timeout: 60, worker_timeout: 60,
+    values: { enabled: true, heartbeat: 15, lease_timeout: 60, lease_limit: 10800, worker_timeout: 60,
       schedule: true, dispatch_order: [], max_attempts: 3, claim_timeout: 900,
       push_remote: "origin", push_protected: ["master"], push_timeout: 120, require_platform: {},
       stall_timeout: 1800, stall_timeout_testing: 7200, baseline_retry_interval: 300 },
-    defaults: { enabled: true, heartbeat: 15, lease_timeout: 60, worker_timeout: 60,
+    defaults: { enabled: true, heartbeat: 15, lease_timeout: 60, lease_limit: 10800, worker_timeout: 60,
       schedule: true, dispatch_order: [], max_attempts: 3, claim_timeout: 900,
       push_remote: "origin", push_protected: ["master"], push_timeout: 120, require_platform: {},
       stall_timeout: 1800, stall_timeout_testing: 7200, baseline_retry_interval: 300 },
-    limits: { heartbeat: [1, 3600], lease_timeout: [1, 86400], worker_timeout: [1, 86400],
+    limits: { heartbeat: [1, 3600], lease_timeout: [1, 86400], lease_limit: [60, 604800], worker_timeout: [1, 86400],
       max_attempts: [1, 20], claim_timeout: [1, 86400], push_timeout: [1, 3600],
       stall_timeout: [60, 604800], stall_timeout_testing: [60, 604800], baseline_retry_interval: [1, 86400] },
-    kinds: { enabled: "bool", heartbeat: "number", lease_timeout: "number", worker_timeout: "number",
+    kinds: { enabled: "bool", heartbeat: "number", lease_timeout: "number", lease_limit: "number", worker_timeout: "number",
       schedule: "bool", dispatch_order: "order", max_attempts: "int", claim_timeout: "number",
       push_remote: "text", push_protected: "list", push_timeout: "number", require_platform: "platform",
       stall_timeout: "number", stall_timeout_testing: "number", baseline_retry_interval: "number" },
@@ -1029,10 +1029,11 @@ const server = http.createServer((req, res) => {
       "and is not printed a second time as a warning line");
     assert.equal(await reasons.first().getAttribute("data-unassignable"), "baseline");
     assert.ok((await row("w-a2").innerText()).includes(await T("pool.worker.not-taking")));
-    for (const key of ["stall_timeout", "stall_timeout_testing", "baseline_retry_interval"]) {
+    for (const key of ["lease_limit", "stall_timeout", "stall_timeout_testing", "baseline_retry_interval"]) {
       assert.equal(await page.locator(`#pool-setting-${key}`).count(), 1, `the settings card edits ${key}`);
     }
     assert.equal(await page.inputValue("#pool-setting-stall_timeout_testing"), "7200");
+    assert.equal(await page.inputValue("#pool-setting-lease_limit"), "10800");
     await page.fill("#pool-setting-stall_timeout", "900");
     await page.press("#pool-setting-stall_timeout", "Tab");
     for (let i = 0; i < 100 && !calls.some((c) => c[0] === "setting" && c[1].stall_timeout === 900); i++) await page.waitForTimeout(50);

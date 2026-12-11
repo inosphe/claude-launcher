@@ -97,6 +97,10 @@ TRANSPORTS = ("lan", "relay")
 STALL_TIMEOUT = 1800.0
 STALL_TIMEOUT_TESTING = 7200.0
 
+#: ``pool_lease_limit`` when the settings carry no value: how long a lease may
+#: run from its start, whatever its worker reports (claunch-i5bqz.48).
+LEASE_LIMIT = 10800.0
+
 #: The daemon settings the pool page edits (``/api/pool-setting``): setting
 #: field -> (``store.DAEMON_DEFAULTS`` key, kind, smallest value, largest value).
 #: One table, so a scheduler key (claunch-i5bqz.4) is one more row. A kind is
@@ -111,6 +115,7 @@ POOL_SETTING_KEYS = {
     "enabled": ("pool_enabled", "bool", None, None),
     "heartbeat": ("pool_heartbeat", "number", 1, 3600),
     "lease_timeout": ("pool_lease_timeout", "number", 1, 86400),
+    "lease_limit": ("pool_lease_limit", "number", 60, 604800),
     "worker_timeout": ("pool_worker_timeout", "number", 1, 86400),
     "stall_timeout": ("pool_stall_timeout", "number", 60, 604800),
     "stall_timeout_testing": ("pool_stall_timeout_testing", "number", 60, 604800),
@@ -187,6 +192,7 @@ def settings(doc: Optional[dict] = None) -> dict:
         "enabled": bool(cfg.get("pool_enabled", True)),
         "heartbeat": _num(cfg.get("pool_heartbeat"), 15.0),
         "lease_timeout": _num(cfg.get("pool_lease_timeout"), 60.0),
+        "lease_limit": _num(cfg.get("pool_lease_limit"), LEASE_LIMIT),
         "worker_timeout": _num(cfg.get("pool_worker_timeout"), 60.0),
         "stall_timeout": _num(cfg.get("pool_stall_timeout"), STALL_TIMEOUT),
         "stall_timeout_testing": _num(cfg.get("pool_stall_timeout_testing"), STALL_TIMEOUT_TESTING),
@@ -965,6 +971,8 @@ class WorkerPool:
         public_job = {k: v for k, v in job.items()
                       if k not in ("state", "result", "offered_at", "exclude_workers",
                                    "only_workers")}
+        # The limit as set now, for the run's whole length (claunch-i5bqz.48).
+        public_job["lease_limit"] = float(self.config().get("lease_limit") or LEASE_LIMIT)
         return {"lease_id": lease_id, "job": public_job,
                 "issued_at": _iso(lease["issued"]), "expires_at": _iso(lease["expires"])}
 

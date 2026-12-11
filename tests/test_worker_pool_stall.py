@@ -169,3 +169,33 @@ def test_a_lease_whose_worker_never_beats_again_is_reclaimed_after_the_grace(tmp
     clock.now += 2
     assert again.reap() == [lid]
     assert again.leases[lid]["state"] == "expired"
+
+
+# --------------------------------------------------------------------------- #
+# the lease's run limit (claunch-i5bqz.48)
+# --------------------------------------------------------------------------- #
+
+def test_a_granted_job_carries_the_run_limit_as_set_now(tmp_path):
+    """The limit is read when the lease is granted: a value saved in Settings
+    reaches the next lease's job and not the one already running."""
+    cfg = dict(CFG, lease_limit=7200.0)
+    pool = WorkerPool(tmp_path / "pool" / "workers.json", clock=Clock(), daemon_name=lambda: "d1",
+                      config=lambda: cfg)
+    _wid, _token, rec = _approved(pool)
+    pool.offer(dict(JOB))
+    first = _claim(pool, rec)
+    cfg["lease_limit"] = 900.0
+    pool.offer(dict(JOB, job_id="j-second"))
+    second = _claim(pool, rec)
+    assert (first["job"]["lease_limit"], second["job"]["lease_limit"]) == (7200.0, 900.0)
+
+
+def test_a_config_without_the_limit_grants_the_default(tmp_path):
+    """A config dict that predates the key still names a limit."""
+    assert "lease_limit" not in CFG
+    pool = WorkerPool(tmp_path / "pool" / "workers.json", clock=Clock(), daemon_name=lambda: "d1",
+                      config=lambda: dict(CFG))
+    _wid, _token, rec = _approved(pool)
+    pool.offer(dict(JOB))
+    assert _claim(pool, rec)["job"]["lease_limit"] == worker_pool.LEASE_LIMIT == 10800.0
+    assert worker_pool.settings({})["lease_limit"] == 10800.0

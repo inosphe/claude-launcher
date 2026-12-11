@@ -973,6 +973,12 @@ DAEMON_DEFAULTS = {
     "pool_enabled": True,
     "pool_heartbeat": 15,
     "pool_lease_timeout": 60,
+    # How long one lease may run in all, from its start (claunch-i5bqz.48).
+    # Different from pool_lease_timeout: that one reclaims a lease whose worker
+    # is silent; this one ends a lease whose worker is alive and keeps beating.
+    # The daemon puts it in the job (``lease_limit``); the worker kills the
+    # lease's processes past it, reports ``timeout`` and gives its budget back.
+    "pool_lease_limit": 10800,
     "pool_worker_timeout": 60,
     # A lease whose worker still beats but reports no phase and no output for
     # this long is reclaimed and its job goes back on the queue

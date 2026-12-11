@@ -64,6 +64,25 @@ log = logging.getLogger(__name__)
 KINDS = ("sweep", "shard", "targeted")
 
 
+#: How long a lease may run as a whole, in seconds (claunch-i5bqz.48). The
+#: daemon sends its setting ``pool_lease_limit`` in the job as ``lease_limit``;
+#: a job from a daemon older than the setting names none and gets this.
+DEFAULT_LEASE_LIMIT = 10800.0
+
+
+def lease_limit_of(job: dict) -> float:
+    """The job's ``lease_limit`` when it is a positive number, else
+    :data:`DEFAULT_LEASE_LIMIT`."""
+    value = job.get("lease_limit")
+    if isinstance(value, bool):
+        return float(DEFAULT_LEASE_LIMIT)
+    try:
+        limit = float(value)
+    except (TypeError, ValueError):
+        return float(DEFAULT_LEASE_LIMIT)
+    return limit if limit > 0 and limit == limit and limit != float("inf") else float(DEFAULT_LEASE_LIMIT)
+
+
 def runs_root() -> Path:
     return config.launcher_home() / "worker" / "runs"
 
@@ -494,7 +513,7 @@ class LeaseRun:
         pump = asyncio.ensure_future(self._pump())
         try:
             try:
-                body = await self._execute(workdir, clock)
+                body = await self._bounded(workdir, clock)
             except Release as exc:
                 self.outcome = "released"
                 self.note = str(exc)
@@ -536,9 +555,25 @@ class LeaseRun:
             if proc is not None and proc.returncode is None:
                 self._cut_short()
                 self._kill(proc)
-            await test_exec._uncancelled(asyncio.to_thread(
+            ended = await test_exec._uncancelled(asyncio.to_thread(
                 self._cleanup, self.state.get("repo"), workdir, self.state.get("basetemp")))
+            if ended is False:
+                self.log.line(self.phase, "[cleanup: git did not end; the slot is kept dirty]")
+                self._cut_short()
             await test_exec._uncancelled(asyncio.to_thread(self._release_slot))
+
+    async def _bounded(self, workdir: Path, clock: float) -> dict:
+        """:meth:`_execute` within the lease's limit. The limit counts from the
+        start of the run and covers every phase; a command under it is ended
+        by the cancel (``test_exec._run_proc``) and the run takes the
+        ``timeout`` path. ``job.timeout``, the testing command's own limit,
+        still applies inside it, so the smaller of the two ends the run."""
+        limit = lease_limit_of(self.job)
+        try:
+            return await asyncio.wait_for(self._execute(workdir, clock), limit)
+        except asyncio.TimeoutError:
+            raise test_exec.RunTimeout(f"the lease did not end in {limit:.0f}s "
+                                       f"(lease limit, phase {self.phase})") from None
 
     def _cut_short(self) -> None:
         """The run ended without its processes finishing: what they left in
@@ -553,14 +588,15 @@ class LeaseRun:
             worker_slots.release(slot, lambda line: log.info("lease %s: %s", self.lease_id, line))
 
     @staticmethod
-    def _cleanup(repo: Optional[str], workdir: Path, basetemp: Optional[Path]) -> None:
+    def _cleanup(repo: Optional[str], workdir: Path, basetemp: Optional[Path]) -> bool:
         """The checkout, the work directory and the lease's pytest basetemp.
         The daemon's basetemp reaper sweeps by session name and has no
         session for a pool lease on a worker machine, so nothing else
         removes ``pool-<lease_id>w`` (claunch-i5bqz.2 review R1)."""
-        test_exec.remove_checkout(repo, workdir, workdir / "checkout")
+        ended = test_exec.remove_checkout(repo, workdir, workdir / "checkout")
         if basetemp is not None:
             shutil.rmtree(basetemp, ignore_errors=True)
+        return ended
 
     def _result(self, outcome: str, exit_code: Optional[int], output: str,
                 clock: float, junit: Optional[str] = None,

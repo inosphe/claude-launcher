@@ -140,3 +140,19 @@ def test_a_saved_dispatch_order_is_read_as_distinct_words_and_an_old_key_is_igno
     saved["pool_dispatch_order"] = ["w-1", "local", "w-1", "", 3]
     assert pool_scheduler.settings()["dispatch_order"] == ["w-1", "local"]
     assert "targeted_after" not in pool_scheduler.settings()
+
+
+def test_the_lease_limit_is_a_default_a_row_and_an_api_field_apart_from_the_lease_timeout(saved):
+    """claunch-i5bqz.48: ``pool_lease_limit`` (how long a lease may run) is its
+    own key beside ``pool_lease_timeout`` (when a silent lease is reclaimed)."""
+    assert POOL_SETTING_KEYS["lease_limit"] == ("pool_lease_limit", "number", 60, 604800)
+    assert POOL_SETTING_KEYS["lease_timeout"][0] == "pool_lease_timeout"
+    assert store.DAEMON_DEFAULTS["pool_lease_limit"] == 10800
+    state = worker_pool.setting_state()
+    assert state["defaults"]["lease_limit"] == 10800 and state["values"]["lease_limit"] == 10800
+    assert "lease_limit" in state["limits"]
+    out = worker_pool.set_settings({"lease_limit": 3600})
+    assert saved["pool_lease_limit"] == 3600 and out["values"]["lease_limit"] == 3600
+    assert worker_pool.settings()["lease_limit"] == 3600.0
+    with pytest.raises(PoolError):
+        worker_pool.set_settings({"lease_limit": 59})

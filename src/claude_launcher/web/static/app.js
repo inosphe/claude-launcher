@@ -45755,7 +45755,7 @@ function windowPoolSection(pool) {
   return box;
 }
 
-/* The pool's daemon settings (pool_enabled, pool_heartbeat, pool_lease_timeout,
+/* The pool's daemon settings (pool_enabled, pool_heartbeat, pool_lease_timeout, pool_lease_limit,
    pool_worker_timeout and the scheduler's pool_schedule ... pool_require_platform): the same card on the Settings page and here, read live
    by the registry, so a saved value applies without a restart. */
 function takePoolSetting(data) {
@@ -46003,6 +46003,7 @@ function poolSettingCard() {
   card.appendChild(poolSettingField("enabled", tx("pool.setting.enabled"), "", tx("pool.setting.enabled-detail")));
   card.appendChild(poolSettingField("heartbeat", tx("pool.setting.heartbeat"), tx("pool.unit.seconds"), tx("pool.setting.heartbeat-detail")));
   card.appendChild(poolSettingField("lease_timeout", tx("pool.setting.lease-timeout"), tx("pool.unit.seconds"), tx("pool.setting.lease-timeout-detail")));
+  card.appendChild(poolSettingField("lease_limit", tx("pool.setting.lease-limit"), tx("pool.unit.seconds"), tx("pool.setting.lease-limit-detail")));
   card.appendChild(poolSettingField("worker_timeout", tx("pool.setting.worker-timeout"), tx("pool.unit.seconds"), tx("pool.setting.worker-timeout-detail")));
   card.appendChild(poolSettingField("stall_timeout", tx("pool.setting.stall-timeout"), tx("pool.unit.seconds"), tx("pool.setting.stall-timeout-detail")));
   card.appendChild(poolSettingField("stall_timeout_testing", tx("pool.setting.stall-timeout-testing"), tx("pool.unit.seconds"), tx("pool.setting.stall-timeout-testing-detail")));
