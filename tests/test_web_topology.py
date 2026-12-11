@@ -1018,6 +1018,13 @@ CHECKS = [
         "skipconfirm_check.js",
         "emptytask_check.js",
         "roleretry_check.js",
+        # a restarting session is not an ended one (claunch-fa83c.3)
+        "restartcopy_check.js",
+        # a roster answer that is not the whole fleet yet (claunch-fa83c.2)
+        "partialpoll_check.js",
+        # the seven-word lifecycle partition, in all four browser copies
+        # (claunch-fa83c.3)
+        "categorycopies_check.js",
 ]
 
 

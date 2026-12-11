@@ -15,6 +15,33 @@ let ws = null;
 let term = null;
 let fitAddon = null;
 let sessionsCache = [];
+// The last roster poll's boot reading (claunch-fa83c.2): `sessionsPollPartial`
+// is true while the daemon has not finished restoring its fleet, and
+// `sessionsBootPhase` is the daemon's own word for that ("restoring" or
+// "ready"). A record missing from a partial answer, or a terminal whose
+// record has not arrived yet while the boot is restoring, is "not known yet"
+// rather than "ended".
+let sessionsPollPartial = false;
+let sessionsBootPhase = "";
+
+/* Whether the daemon has not finished restoring its fleet (claunch-fa83c.2).
+   Three readings say so, newest first: the last roster poll's `boot.phase`,
+   its `partial` flag, and the control socket's own boot reading
+   (`daemonBootPhase`, claunch-9akgh) -- a page whose poll body does not
+   carry either field still knows from the socket that a successor is
+   filling its fleet. It is a helper rather than a bare comparison so a
+   reduced harness that lifts one of the callers without this file's state
+   gets `false` instead of a ReferenceError -- the same guard the other
+   late-defined helpers carry. */
+function sessionsRestoringNow() {
+  if (typeof sessionsBootPhase !== "undefined" && sessionsBootPhase === "restoring") {
+    return true;
+  }
+  if (typeof sessionsPollPartial !== "undefined" && sessionsPollPartial === true) {
+    return true;
+  }
+  return typeof daemonBootPhase !== "undefined" && daemonBootPhase === "restoring";
+}
 let attachedPid = null;           // pid of the incarnation this socket is bound to
 let snapshotName = null;          // the ended session drawn as a static snapshot (no xterm, no socket)
 let applyingRemoteResize = false; // guards against echoing a server-driven resize
@@ -3320,6 +3347,22 @@ function railMetaText(s) {
   const identity = s.borrow
     ? `${profileHarnessLabel(s.profile, s.harness)} → ${s.borrow}`
     : profileHarnessLabel(s.profile, s.harness);
+  // A row on the restart axis (claunch-fa83c.3): the daemon's own drain has
+  // no exit code to give, and the queue's place is a better sentence than
+  // one. "restoring · queued 48/84 · 12 ahead · ~2m", "restoring —
+  // restarting the daemon", "restore failed · exit 1". A page whose daemon
+  // does not send the axis yet gets the lines below unchanged.
+  const restart = typeof restartLabel === "function" ? restartLabel(s) : "";
+  const restartState = s.restart && s.restart.state ? s.restart.state : "";
+  if (restart) {
+    const queuePlace = restartState === "queued" || restartState === "waking"
+      ? restoreQueueText(s) : "";
+    const code = restartState === "failed" && s.exit_code != null
+      ? `exit ${s.exit_code}` : "";
+    const created = typeof railCreatedText === "function" ? railCreatedText(s) : "";
+    return [restart, queuePlace, code, identity, s.kind, created]
+      .filter(Boolean).join(" · ");
+  }
   // A paused record is an exited one by every other reading; here it says
   // so instead of its exit code, because the code is the kill's fact and
   // the pause is the operator's. A marker on a still-running row is a pause
@@ -3358,10 +3401,32 @@ function actorWho(a) {
 function railEndedText(s) {
   const a = s.ended_by;
   if (!a || !a.kind || s.archived_at || s.status !== "exited") return "";
+  // A record on the restart axis leads with where it stands on it
+  // (claunch-fa83c.3): the daemon's own drain leaves `ended_by` naming the
+  // restart, and the generic verb below would say "held by daemon [restart]"
+  // for a session the next boot is about to start -- an ending and a return
+  // in one line. The row's state segment (railMetaText) carries the queue
+  // place; this only stops the line from calling it an ending.
+  const restart = restartLabel(s);
+  if (restart) return restart;
   if (a.kind === "self") return a.reason === "handoff" ? "handed off" : "self-exit";
   if (a.kind === "os") return "OS shutdown";
   const verb = s.paused_at ? "paused" : s.held_at ? "held" : "killed";
   return `${verb} by ${actorWho(a)}`;
+}
+
+/* The word a row on the restart axis leads with, or "" for a row off it
+   (claunch-fa83c.3). Derived from the same `restart` object the daemon puts
+   on the row (claunch-fa83c.1); a page whose daemon does not send it yet
+   falls back to the old reading, so nothing here needs a version check. */
+function restartLabel(s) {
+  const r = s && s.restart;
+  if (!r || !r.state || r.state === "none") return "";
+  if (r.state === "draining") return "restoring — restarting the daemon";
+  if (r.state === "queued") return "restoring";
+  if (r.state === "waking") return "restoring — starting now";
+  if (r.state === "failed") return "restore failed";
+  return "restoring";
 }
 
 function railCreatedText(s) {
@@ -7723,6 +7788,14 @@ async function refreshSessions(options) {
     if (typeof sessionRowsJoin === "function") sessionRowsJoin(incoming, data.status_check_defs);
     pollDefs = data && data.status_check_defs;
     refreshSessions._defs = pollDefs;
+    // This answer is not the whole fleet yet (claunch-fa83c.2): the daemon
+    // binds its port before it restores sessions (claunch-9akgh), and says so
+    // with `partial` (api.fleet_partial) the way /api/cflow already did. A
+    // record missing from a partial answer is one this boot has not adopted
+    // yet -- not one that ended -- so the cache rules below keep it.
+    const partial = data && data.partial === true;
+    sessionsPollPartial = partial;
+    sessionsBootPhase = data && data.boot ? String(data.boot.phase || "") : "";
     const incomingNames = new Set(incoming.map((s) => s.name));
     const endedNames = new Set(ended.map((s) => s.name));
     // A request answers for one category of records. Keep every cached record
@@ -7741,8 +7814,13 @@ async function refreshSessions(options) {
     const cacheRows = [
       ...incoming,
       ...ended,
+      // A partial answer cannot say a row ended: the records it does not list
+      // are the ones this boot has not adopted yet (claunch-fa83c.2), so the
+      // filter that normally drops a row leaving the poll's category is not
+      // applied while the answer is partial.
       ...sessionsCache.filter((s) =>
-        !incomingNames.has(s.name) && !endedNames.has(s.name) && !matchesPollState(s)),
+        !incomingNames.has(s.name) && !endedNames.has(s.name)
+        && (partial || !matchesPollState(s))),
     ];
     sessionsCache = typeof railSortByOrder === "function"
       ? railSortByOrder(cacheRows) : cacheRows;
@@ -7767,7 +7845,11 @@ async function refreshSessions(options) {
     briefingLLM = data.llm_configured !== false;
     ragConfigured = data.rag_configured === true;
     if (typeof renderRestoreQueueBanner === "function") renderRestoreQueueBanner(data.restore_queue);
-    forgetDeadSessions();
+    // `forgetDeadSessions` drops the parked terminals and briefings of names
+    // this list does not hold -- which on a partial answer are the sessions
+    // the boot has not adopted yet (claunch-fa83c.2). Their parked screen and
+    // briefing would be thrown away and rebuilt when the record lands.
+    if (!partial) forgetDeadSessions();
     // The provider warning reads the row this poll just replaced (its
     // provider pair and the ignore record), so it is repainted here rather
     // than on a second request.
@@ -24495,9 +24577,27 @@ function paintHeaderState(name, status, find = $, host = "session", opts = null)
   const failed = exited && !held && !!record.failed_at;
   const marker = delayed ? "delayed" : held ? "hold" : failed ? "failed" : paused ? "paused" : "";
   const q = delayed && record.restore_queue;
+  // A record on the restart axis leads the badge (claunch-fa83c.3). Two
+  // reaches it: the row's own axis (draining/queued/waking/failed) and the
+  // window where the record has not been read yet while the boot restores
+  // -- the terminal's socket ended with the previous daemon, and the badge
+  // would otherwise draw the socket's `exited` word as an ending.
+  const restart = typeof restartLabel === "function" ? restartLabel(record) : "";
+  const unseen = !record.name && exited
+    && (typeof sessionsRestoringNow === "function"
+      ? sessionsRestoringNow()
+      : (typeof sessionsBootPhase !== "undefined" && sessionsBootPhase === "restoring"));
   if (badge) {
-    badge.textContent = q ? `queued ${q.rank}/${q.total}` : marker || status;
-    badge.className = `badge ${status}${held && !delayed ? " hold" : ""}${marker && marker !== "hold" ? ` ${marker}` : ""}`;
+    if (restart) {
+      badge.textContent = q ? `restoring — queued ${q.rank}/${q.total}` : restart;
+      badge.className = `badge ${status}${restart.includes("failed") ? " failed" : " delayed"}`;
+    } else if (unseen) {
+      badge.textContent = "restoring";
+      badge.className = "badge starting delayed";
+    } else {
+      badge.textContent = q ? `queued ${q.rank}/${q.total}` : marker || status;
+      badge.className = `badge ${status}${held && !delayed ? " hold" : ""}${marker && marker !== "hold" ? ` ${marker}` : ""}`;
+    }
     // The rail dot's grade in words (dotTitle): how many rows a busy session
     // moved in the last minute, how long an idle one has sat. Only when the
     // poll's record agrees with the socket's word, or the two would contradict.
@@ -25192,8 +25292,18 @@ function noteSessionEnded(by, detail) {
    the field's own placeholder (and its border, .queued), not the note beside
    it: a standing sentence in the note took up to 40% of the bar for as long
    as the session stayed ended and squeezed the field (claunch-tww0b). The
-   note is left to the outcome of a send. */
-function termInputQueueNote(ended) {
+   note is left to the outcome of a send.
+
+   A restart's window says "coming back" instead (claunch-fa83c.3): the
+   socket died with the previous daemon, and the record is either not read
+   yet or a delayed record the restore queue is about to start. "session
+   ended" over that window is the exact sentence the operator reported as
+   wrong. */
+function termInputQueueNote(ended, comingBack = false) {
+  if (comingBack) {
+    return "session is coming back — a line sent now is queued and typed " +
+      "when it is up";
+  }
   if (ended) {
     return "session ended — a line sent now is queued and typed when the " +
       "session is resumed";
@@ -25222,7 +25332,19 @@ function termInputEnded() {
 function termInputEndedWhy() {
   if (!sessionEnded) return { ended: false, why: "socket bound to a running child" };
   const rec = currentName && sessionsCache.find((s) => s.name === currentName);
-  if (!rec) return { ended: true, why: "no record", attached: attachedPid };
+  if (!rec) {
+    // No record -- but that is not the same as an ended one while the daemon
+    // is still restoring its fleet (claunch-fa83c.2): a successor binds its
+    // port before it adopts sessions, so the poll answers without this
+    // session's row for a while after every restart. Reading that window as
+    // "session ended" is what put the ended placeholder over a session that
+    // was still coming back.
+    if (typeof sessionsRestoringNow === "function" ? sessionsRestoringNow()
+        : (typeof sessionsBootPhase !== "undefined" && sessionsBootPhase === "restoring")) {
+      return { ended: false, coming_back: true, why: "record not read yet (the daemon is restoring)", attached: attachedPid };
+    }
+    return { ended: true, why: "no record", attached: attachedPid };
+  }
   const seen = { status: rec.status, pid: rec.pid || null, attached: attachedPid };
   if (rec.status === "exited") return { ended: true, why: "record exited", ...seen };
   if (snapshotName && snapshotName === currentName) {
@@ -25252,20 +25374,26 @@ function termInputLogVerdict(verdict) {
    poll and a parked terminal's return call this, since neither goes through
    a frame that would run refreshTermInput. */
 function renderTermInputState() {
+  // The verdict is taken once and logged here: `termInputEnded` is what
+  // records the branch that decided, and this path needs the whole verdict
+  // (it draws "coming back" from it too), so it must not take it twice.
+  const verdict = termInputEndedWhy();
+  termInputLogVerdict(verdict);
   renderTermInputField($("term-input-field"),
-    typeof lineSyncShared === "function" && lineSyncShared(), termInputEnded());
+    typeof lineSyncShared === "function" && lineSyncShared(), verdict.ended,
+    !!verdict.coming_back);
 }
 
-/* The field's placeholder, border and title for the session's state: ended
-   (queued, above) over remote-sync (shared) over the plain local line. The
-   one writer of the placeholder, called from renderLineSync and
-   refreshTermInput, so neither undoes the other. */
-function renderTermInputField(field, shared, ended) {
+/* The field's placeholder, border and title for the session's state: coming
+   back from a restart, ended (queued, above), over remote-sync (shared) over
+   the plain local line. The one writer of the placeholder, called from
+   renderLineSync and refreshTermInput, so neither undoes the other. */
+function renderTermInputField(field, shared, ended, comingBack = false) {
   if (!field || !field.classList) return;
   if (field.dataset && field.dataset.baseTitle === undefined) {
     field.dataset.baseTitle = field.title || "";
   }
-  const queueNote = termInputQueueNote(ended);
+  const queueNote = termInputQueueNote(ended, comingBack);
   field.classList.toggle("line-shared", shared);
   field.classList.toggle("queued", !!queueNote);
   field.placeholder = queueNote || (shared
@@ -25273,8 +25401,11 @@ function renderTermInputField(field, shared, ended) {
     : "type for this session — Enter to send, Ctrl+J for a newline");
   const base = field.dataset ? field.dataset.baseTitle : "";
   field.title = queueNote
-    ? "this session has ended — a line sent now is queued in the session " +
-      "input journal and typed when the session is resumed" +
+    ? (comingBack
+      ? "the daemon is restarting or restoring — this session is not ended, " +
+        "and a line sent now is queued in its input journal"
+      : "this session has ended — a line sent now is queued in the session " +
+        "input journal and typed when the session is resumed") +
       (base ? "\n" + base : "")
     : base;
 }

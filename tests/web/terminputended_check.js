@@ -72,13 +72,14 @@ new Function(
 let sessionEndedBy = null, sessionEndedAt = null;
 let attachedPid = null, attachedBoot = null;
 let sessionsCache = [];
+let sessionsPollPartial = false, sessionsBootPhase = "";
 let lineSync = { session: null, mode: "local" };
 let termInputVerdictKey = null;
 function linkLog(kind, detail) { logged.push({ k: kind, ...(detail || {}) }); }
 function renderSizeChip() {}
 function refreshTermInput() { renderTermInputState(); }
-` + ["lineSyncShared", "termInputQueueNote", "termInputEnded", "termInputEndedWhy",
-     "termInputLogVerdict", "noteSessionEnded"].map(slice).join("\n") + "\n"
+` + ["lineSyncShared", "termInputQueueNote", "sessionsRestoringNow", "termInputEnded",
+     "termInputEndedWhy", "termInputLogVerdict", "noteSessionEnded"].map(slice).join("\n") + "\n"
   + (HAVE_REVIVE ? slice("reviveSession") : "function reviveSession(by, detail) {}\n")
   + ["shimEnded",
      "renderTermInputField", "renderTermInputState"].map(slice).join("\n") + `
@@ -93,6 +94,10 @@ Object.assign(exports, {
     if ("pid" in o) attachedPid = o.pid;
     if ("rows" in o) sessionsCache = o.rows;
     if ("shared" in o) lineSync = { session: currentName, mode: o.shared ? "remote" : "local" };
+    if ("restoring" in o) {
+      sessionsBootPhase = o.restoring ? "restoring" : "ready";
+      sessionsPollPartial = false;
+    }
   },
 });`
 )(ctx, $, logged);
@@ -164,6 +169,38 @@ check("only the current session's record counts",
         { name: "s2", status: "busy", pid: 999 },
         { name: "s1", status: "exited", pid: 100 }] })),
       FIELD.placeholder);
+
+/* --- a record the boot has not adopted yet is not an ending ------------
+   (claunch-fa83c.2) A successor binds its port before it restores its fleet,
+   so for a while after every restart `/api/sessions` answers without a row
+   for a session that is still coming back. The socket is bound to the
+   previous incarnation, so `sessionEnded` is true and there is no record:
+   the page used to draw "session ended" over a session that had not ended.
+   The roster's own word (`boot.phase`, or its `partial` flag) makes that
+   window "not known yet", which the line says as "coming back". */
+logged.length = 0;
+const comingBack = paint({ name: "s1", ended: true, pid: 100, snapshot: null,
+                            rows: [], restoring: true });
+check("a record not read yet while the boot restores says coming back",
+      /^session is coming back/.test(comingBack) && !/ended/.test(comingBack),
+      comingBack);
+check("...with the queued border", classes.has("queued"));
+check("...and the title says the session is not ended",
+      /not ended/.test(FIELD.title), FIELD.title);
+check("...and the verdict is logged as the restoring branch",
+      logged.some((e) => e.k === "input.verdict"
+        && e.why === "record not read yet (the daemon is restoring)"
+        && e.ended === false),
+      logged.filter((e) => e.k === "input.verdict"));
+/* The same answer without the boot's word is the old reading: no record
+   under a ready boot is an ended session. */
+check("the same answer with a ready boot still says ended",
+      ENDED.test(paint({ restoring: false })), FIELD.placeholder);
+check("...and the verdict is back to the no-record branch",
+      logged.some((e) => e.k === "input.verdict" && e.why === "no record"
+        && e.ended === true),
+      logged.filter((e) => e.k === "input.verdict"));
+ctx.set({ restoring: false });
 
 /* --- the link log says which branch held the notice (claunch-ink90.1) --- */
 /* The reports this answers are "session ended over a running session" after

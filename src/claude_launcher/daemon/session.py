@@ -681,6 +681,109 @@ def session_category(session) -> str:
         )
     return CATEGORY_RUNNING
 
+
+#: The restart axis a row carries beside its lifecycle partition
+#: (claunch-fa83c.1). The partition answers "what is this record now"; this
+#: answers "is it on its way back, and why is it not running" -- a question
+#: the partition cannot answer without changing its own words. Nothing here
+#: is stored: every value is derived from the state fields and the boot's
+#: own reading, so a boot that dies before it restores a record leaves no
+#: stale "restarting" behind (a stored marker would -- the writer is the
+#: daemon that is going down, and the eraser is the one that may die with it,
+#: the reason daemon/restart_wait.py gives its marker a wall-clock deadline).
+RESTART_NONE = "none"
+#: Ended by the daemon itself for a restart, and the next boot owes it a
+#: relaunch: the drain window, between the old daemon's `shutdown_all` and
+#: whatever the next boot does with the record.
+RESTART_DRAINING = "draining"
+#: Waiting in the boot's restore queue (``delayed_at``). The queue's place
+#: in line rides beside it as ``restore_queue`` (daemon/restore_queue.py).
+RESTART_QUEUED = "queued"
+#: A relaunch is in flight right now (``SessionManager.is_waking``).
+RESTART_WAKING = "waking"
+#: The reboot tried to bring it back and could not: filed failed after a
+#: queued relaunch raised (``fail_delayed``), or retired without a marker by
+#: a boot that could not relaunch it (restore off, a conversation that cannot
+#: be reopened, a relaunch that raised). The ending is real -- the partition
+#: is failed or killed -- so this only says a restart is behind it.
+RESTART_FAILED = "failed"
+
+#: Every value :func:`restart_state` and :func:`restart_axis` answer.
+RESTART_STATES = (
+    RESTART_NONE, RESTART_DRAINING, RESTART_QUEUED, RESTART_WAKING,
+    RESTART_FAILED,
+)
+
+
+def restart_state(session, *, boot_restoring: bool = False,
+                  waking: bool = False, boot_failed: bool = False) -> str:
+    """Where ``session`` stands on the restart axis (:data:`RESTART_STATES`).
+
+    ``boot_restoring``, ``waking`` and ``boot_failed`` are the three facts
+    the record cannot carry by itself: they belong to the daemon life rather
+    than to the record. The caller reads them once per answer (the shutdown
+    flag, ``SessionManager.is_waking``, and the restore pass's own failure
+    list) rather than per row, so a fleet-sized walk does not ask the manager
+    anything.
+
+    The partition stays the single answer to "what is this record" -- this
+    one only adds why it is not running, and it never reports a record as
+    running or ended on its own.
+    """
+    if waking:
+        return RESTART_WAKING
+    if getattr(session, "delayed_at", None):
+        return RESTART_QUEUED
+    if boot_failed:
+        return RESTART_FAILED
+    if getattr(session, "failed_at", None):
+        return RESTART_FAILED
+    actor = getattr(session, "ended_by", None) or {}
+    if (not getattr(session, "archived_at", None)
+            and getattr(session, "exited", False)
+            and isinstance(actor, dict)
+            and actor.get("kind") == "daemon"
+            and actor.get("reason") == "restart"
+            and not getattr(session, "held_at", None)
+            and not getattr(session, "paused_at", None)):
+        # The old daemon ended it for a restart. Whether the next boot
+        # relaunches it is `restore`'s to say (a definition field, not a
+        # record one); while this boot still owes the restore it is draining,
+        # and one that keeps no conversation is left as an ordinary ending
+        # with no restart behind it.
+        sdef = getattr(session, "sdef", None)
+        if (boot_restoring
+                and bool(getattr(sdef, "restore", True))):
+            return RESTART_DRAINING
+    return RESTART_NONE
+
+
+def restart_axis(session, *, boot_restoring: bool = False,
+                 waking: bool = False, boot_failed: bool = False,
+                 reason: Optional[str] = None) -> Optional[dict]:
+    """The row's ``restart`` object, or ``None`` when it is not on the axis.
+
+    ``{"state", "restarting", "will_restore"?}``. ``restarting`` is the
+    boolean the operator asked for ("is this unavailable because of a
+    restart") -- derived from the state, never stored, so it cannot outlive
+    the condition it describes. ``will_restore`` is written only where the
+    answer is known from the state (a drain the next boot owes a relaunch),
+    because a record cannot promise a relaunch the next boot has not made.
+    """
+    state = restart_state(session, boot_restoring=boot_restoring,
+                          waking=waking, boot_failed=boot_failed)
+    if state == RESTART_NONE:
+        return None
+    row = {"state": state, "restarting": True}
+    if state == RESTART_DRAINING:
+        # Unknown to this process (the record has not been read yet) or known
+        # and awaiting the queue -- both are "the boot still owes it".
+        row["will_restore"] = True
+    if reason:
+        row["reason"] = str(reason)
+    return row
+
+
 #: A positive "a turn is in flight" marker the claude TUI paints into its
 #: footer iff a turn is running, and omits when it is awaiting input. The
 #: idle heuristic below is built to ignore exactly the rows that move during

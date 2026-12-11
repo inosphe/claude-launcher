@@ -3349,6 +3349,16 @@ class SessionManager:
         """Whether :meth:`wake_async` is relaunching ``name`` right now."""
         return name in self._waking
 
+    @property
+    def restore_failed(self) -> tuple:
+        """Names the current boot's restore pass could not relaunch.
+
+        A copy, not the live list: the roster's restart axis reads it once
+        per answer (``api._sessions_list``) and a pass that resets its list
+        while a row walk is in flight must not move under it.
+        """
+        return tuple(self._restore_failed)
+
     def message_restore_pending(self, name: str) -> bool:
         """Keep staged recipients on the same FIFO as the first wake message."""
         return self.is_waking(name) or name in self._wake_messages

@@ -275,4 +275,7 @@ def test_a_preset_answer_is_built_and_encoded_off_the_loop(
             expected["task_line"] = session_listing.task_line(source.get("task"))
         rows.append(expected)
     paging = {"total": doc["total"], "counts": doc["counts"], "fields": doc["fields"]}
-    assert text == real_dumps({"sessions": rows, **paging})
+    # Every projection carries this boot's reading (claunch-fa83c.1): a
+    # caller of any preset needs the same "not the whole fleet yet" fact.
+    assert doc["boot"] == {"phase": "ready", "done": 0, "total": 0}
+    assert text == real_dumps({"sessions": rows, **paging, "boot": doc["boot"]})

@@ -16482,6 +16482,8 @@ async def _sessions_mutation(request: web.Request, *, names: Sequence[str] = (),
     """
     rows: List[dict] = []
     manager: SessionManager = request.app["manager"]
+    boot_restoring = fleet_partial(request.app)
+    restore_failed = frozenset(manager.restore_failed)
     for name in dict.fromkeys(names):
         try:
             session = manager.get(name)
@@ -16491,6 +16493,15 @@ async def _sessions_mutation(request: web.Request, *, names: Sequence[str] = (),
             continue
         info = session.info()
         await asyncio.to_thread(work_checkout.attach, info, session.sdef)
+        # A patch replaces the row a client holds, so it has to answer the
+        # same question a poll row does (claunch-fa83c.1): the restart axis
+        # rides here too, or a mutation would drop the very mark the rail
+        # just drew. The version check is per name and one lookup each.
+        axis = session_mod.restart_axis(
+            session, boot_restoring=boot_restoring,
+            waking=manager.is_waking(name), boot_failed=name in restore_failed)
+        if axis is not None:
+            info["restart"] = axis
         rows.append(info)
     entry: Dict[str, object] = {"rows": rows}
     try:
@@ -16598,6 +16609,11 @@ RAIL_FIELDS = {
     "moved_rows", "tool_calls",
     "exited_at", "archived_at", "paused_at", "held_at", "delivery_hold",
     "delayed_at", "failed_at", "restore_queue",
+    # The restart axis (claunch-fa83c.1): why a row is not running when a
+    # daemon restart is the reason. Derived per answer, never stored; the
+    # rail draws "restoring — queued 48/84" from it instead of reading the
+    # drain's "killed by daemon [restart]" as an ending.
+    "restart",
     "pending_deliveries", "compacting", "fault",
     "context", "branch", "briefing", "winddown", "session_reminder",
     # What the conversation has spent so far, and its subagents beside it:
@@ -17119,6 +17135,15 @@ async def _sessions_list(request: web.Request) -> web.Response:
     if listing.fields and listing.fields != "all":
         keys = session_listing.FIELD_PRESETS[listing.fields]
         derived = session_listing.DERIVED_FIELDS.intersection(keys)
+        # The boot reading is per answer, not per row, so the preset path
+        # says it too (claunch-fa83c.1): a caller of any projection needs the
+        # same "this answer is not the whole fleet yet" fact. Same cut as the
+        # full body below -- no moving ``elapsed``, or the preset's bytes
+        # would never repeat. Built once outside the closure so the answer
+        # reads one boot.
+        preset_boot = boot_status(request.app)
+        preset_boot.pop("elapsed", None)
+        preset_partial = fleet_partial(request.app)
 
         def preset_payload() -> str:
             """One preset's whole answer -- rows, branches, encode -- off the
@@ -17142,7 +17167,10 @@ async def _sessions_list(request: web.Request) -> web.Response:
                 else:
                     info = s.info()
                 rows.append({k: info.get(k) for k in keys})
-            return _dumps({"sessions": rows, **paging})
+            body = {"sessions": rows, **paging, "boot": preset_boot}
+            if preset_partial:
+                body["partial"] = True
+            return _dumps(body)
 
         return json_text_response(await asyncio.to_thread(preset_payload))
 
@@ -17543,16 +17571,45 @@ async def _sessions_list(request: web.Request) -> web.Response:
         queue = request.app.get("restore_queue")
         queue_status = queue.status() if queue is not None else None
         queue_places = queue.positions() if queue_status else {}
+        # The restart axis's three daemon-life facts, read once for the answer
+        # (claunch-fa83c.1): a fleet-sized walk must not ask the manager three
+        # questions per row, and the names these answer for are the rows in
+        # hand. ``boot_restoring`` is this app's own boot phase (the same
+        # reading /api/health reports), ``restore_failed`` is the pass's list
+        # of names it could not relaunch, and ``waking`` is asked only of the
+        # rows whose records say they are on the axis at all.
+        boot_restoring = fleet_partial(request.app)
+        restore_failed = frozenset(manager.restore_failed)
+        waking = {
+            name: True for name in (
+                info.get("name") or "" for info in attached)
+            if name and manager.is_waking(name)
+        }
         for info in attached:
-            place = queue_places.get(info.get("name") or "")
+            name = info.get("name") or ""
+            place = queue_places.get(name)
             if place:
                 info["restore_queue"] = place
-            checks = check_digests.get(info.get("name") or "")
+            # The restart axis (claunch-fa83c.1): why this row is not
+            # running, when a daemon restart is the reason. Derived here,
+            # not stored -- the three facts it needs that a record cannot
+            # carry (the boot still restoring, a relaunch in flight, a
+            # relaunch this boot failed) are read once per answer above.
+            if name:
+                axis = session_mod.restart_axis(
+                    every_map.get(name),
+                    boot_restoring=boot_restoring,
+                    waking=waking.get(name, False),
+                    boot_failed=name in restore_failed,
+                )
+                if axis is not None:
+                    info["restart"] = axis
+            checks = check_digests.get(name)
             if checks:
                 info["status_checks"] = checks
             # What the session last said about its own progress; absent when it
             # never published any (daemon/progress.py).
-            prog = published.get(info.get("name") or "")
+            prog = published.get(name)
             if prog:
                 info["progress"] = prog
         for info in attached:
@@ -17562,6 +17619,26 @@ async def _sessions_list(request: web.Request) -> web.Response:
         body = {"llm_configured": llm_ok, "rag_configured": rag_ok, **paging}
         if queue_status:
             body["restore_queue"] = queue_status
+        # What this boot is still doing, for every reader of the roster
+        # (claunch-fa83c.1). The port answers before the fleet is restored
+        # (claunch-9akgh), so between those two moments this list holds only
+        # the records read so far -- and a reader that took "not listed" for
+        # "gone" dropped a live row's cache entry, its parked terminal and
+        # its briefing. /api/cflow and /api/cflow2/rail already say
+        # ``partial`` for exactly that window; the roster did not, and it is
+        # the one the rail polls.
+        # The roster answers a two-second poll whose bytes are its version
+        # (the collection ETag, claunch-4kysk) and whose rows are cut by
+        # digest (claunch-4thlk.3). ``elapsed`` moves on every call and would
+        # make every answer a new version, so this reading carries only the
+        # transition facts -- the readers of the roster want "is it still
+        # restoring, and how far", which is ``phase``/``done``/``total``.
+        # /api/health keeps the live ``elapsed`` for the boot banner.
+        boot = boot_status(request.app)
+        boot.pop("elapsed", None)
+        body["boot"] = boot
+        if boot_restoring:
+            body["partial"] = True
 
         def encode() -> tuple:
             """Cut the rows to the rail's fields and encode them (claunch-4p0st).

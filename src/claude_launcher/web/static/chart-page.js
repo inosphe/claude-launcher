@@ -78,12 +78,19 @@ globalThis.ChartPage = (() => {
   const TICK_CHAR_PX = 6.2;
   const TICK_GAP_PX = 6;
 
-  /* The rail's five categories (app.js sessionCategory), repeated here so the
-     model runs without app.js. */
+  /* The rail's seven categories (app.js sessionCategory), repeated here so
+     the model runs without app.js. This copy answered five: it had no
+     `delayed` and no `failed`, so a session waiting in the restore queue was
+     charted as a plain hold and one that died on its own as a killed record.
+     daemon/session.py's session_category docstring already names this copy
+     as drifted; claunch-fa83c.3 is where it is brought back in line, held to
+     the same case table the other three copies are (tests/
+     test_session_category_copies.py). */
   function category(s) {
     if (s && s.archived_at) return "archived";
     if (s && s.status === "exited") {
-      if (s.held_at) return "hold";
+      if (s.held_at) return s.delayed_at ? "delayed" : "hold";
+      if (s.failed_at) return "failed";
       return s.paused_at ? "paused" : "killed";
     }
     return "running";
