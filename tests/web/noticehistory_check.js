@@ -333,6 +333,8 @@ function build(opts) {
     " NOTICE_SOURCES, gatePending, gateHistoryOpen, noticeSourceSet, noticePanelPaint," +
     " noticeSettingsToggle, noticeBellPaint, noticeSourceOf, noticeGateRefresh," +
     " noticeAgesPaint, gateHistorySettle, gateSeenAt, gateHistoryOpened," +
+    " noticeCursorMove, noticeCursorKeyOf, noticeCursorIndex, noticeStripCards," +
+    " noticePhoneRowPaint, noticePhoneRowHidden," +
     " gateRemind, gateRemindOf, gateRemindDown, gateRemindLabel, gateRemindClear," +
     " noticeRemindPaint, gateCardAside, NOTICE_REMIND_CHOICES, gateUnhide, gateHide," +
     " railSkewOf, noteRailReconnect, openedOnThisClock," +
@@ -344,6 +346,10 @@ function build(opts) {
     " noticeClocksPaint," +
     " noticeCardAdd, noticeFlipRead, noticeFlipMove, noticeNewerFirst," +
     " noticePanelTabSet, noticeCriteriaOf," +
+    // The panel opens on In-order (claunch-u7mcb B), so every check that reads
+    // the History or Waiting list asks for that tab first. This keeps those
+    // checks about their list instead of about which tab an open lands on.
+    " setPanelTab: (t) => noticePanelTabSet(t)," +
     // A delete shared by every browser of the daemon (claunch-nc3lk): the
     // record the daemon answers with, what this page does with it, and the
     // local set's expiry.
@@ -532,6 +538,7 @@ function gotoRec(rec) {
     check("× does not read it", w.api.noticeHistory.find((e) => e.title === "two").read === false &&
             w.badge() === "2", w.badge());
     w.api.noticePanelToggle(true);
+    w.api.setPanelTab("history");
     const rowOf = (t) => w.panelRows().find((r) => r.querySelector(".notice-title").textContent === t);
     check("an unread row is marked so", rowOf("two").classList.contains("unread") &&
             rowOf("one").classList.contains("read"), [rowOf("two").className, rowOf("one").className]);
@@ -637,6 +644,7 @@ function gotoRec(rec) {
                                target: { thread: "th-1" }, open: () => { opened += 1; } });
     w.api.notify("three", "c", { key: "k3", sticky: true });
     w.api.noticePanelToggle(true);
+    w.api.setPanelTab("history");
     const rowOf = (t) => w.panelRows().find((r) => r.querySelector(".notice-title").textContent === t);
     const entry = (t) => w.api.noticeHistory.find((e) => e.title === t);
     const head = () => w.nodes["notice-panel-body"].children
@@ -668,6 +676,7 @@ function gotoRec(rec) {
     })(), [w.api.noticeHistory, w.badge()]);
     const second = build({ storage: w.storage });
     second.api.noticePanelToggle(true);
+    second.api.setPanelTab("history");
     check("a reload keeps the filter and the mark",
           second.panelRows().length === 1 && /two/.test(second.panel()), second.panel());
     w.press(rowOf("two"), "★").click();
@@ -689,6 +698,7 @@ function gotoRec(rec) {
     w.api.notify("two", "b", { key: "k2", sticky: true });
     w.api.notify("three", "c", { key: "k3", sticky: true });
     w.api.noticePanelToggle(true);
+    w.api.setPanelTab("history");
     const rowOf = (t) => w.panelRows().find((r) => r.querySelector(".notice-title").textContent === t);
     const entry = (t) => w.api.noticeHistory.find((e) => e.title === t);
     const head = () => w.nodes["notice-panel-body"].children
@@ -713,6 +723,7 @@ function gotoRec(rec) {
             w.panelRows().length === 1 && rowOf("three"), w.panel());
     const second = build({ storage: w.storage });
     second.api.noticePanelToggle(true);
+    second.api.setPanelTab("history");
     check("a reload keeps the Not read filter",
           second.panelRows().length === 1 && /three/.test(second.panel()), second.panel());
     w.press(head(), "Mark all read").click();
@@ -730,6 +741,7 @@ function gotoRec(rec) {
     const w = build({ storage });
     w.api.notify("one", "a", { key: "k1" });
     w.api.noticePanelToggle(true);
+    w.api.setPanelTab("history");
     const head = () => w.nodes["notice-panel-body"].children
       .find((c) => c.classList.contains("notice-panel-section-row"));
     check("a stored \"marked\" filter opens on Kept",
@@ -737,6 +749,7 @@ function gotoRec(rec) {
     storage.setItem("claunch.noticeFilter", JSON.stringify("bogus"));
     const v = build({ storage });
     v.api.noticePanelToggle(true);
+    v.api.setPanelTab("history");
     const vhead = v.nodes["notice-panel-body"].children
       .find((c) => c.classList.contains("notice-panel-section-row"));
     check("an unknown stored filter falls back to All",
@@ -807,6 +820,7 @@ function gotoRec(rec) {
           [w.badge(), w.nodes["notice-bell"].className]);
 
     w.api.noticePanelToggle(true);
+    w.api.setPanelTab("waiting");
     check("the panel lists it as waiting, with the reason and the countdown",
           w.waitingBadge() === 1 && /restart requested/.test(w.panel()) &&
             /serve master 1234abcd/.test(w.panel()) && /auto-approves in 5:00/.test(w.panel()),
@@ -840,6 +854,7 @@ function gotoRec(rec) {
     await w.api.refreshRestartGate();
     w.press(w.nodes.notices, "Hide").click();
     w.api.noticePanelToggle(true);
+    w.api.setPanelTab("waiting");
     w.press(w.nodes["notice-panel-body"], "+5 min").click();
     await new Promise((r) => setImmediate(r));
     check("+5 min in the panel posts the gate's extend",
@@ -870,6 +885,7 @@ function gotoRec(rec) {
     await w.api.refreshRestartGate();
     await w.api.refreshGotoGate();
     w.api.noticePanelToggle(true);
+    w.api.setPanelTab("waiting");
     const body = w.nodes["notice-panel-body"];
     check("two requests wait and the panel counts both",
           w.waitingBadge() === 2 && w.badge() === "2", [w.panel(), w.badge()]);
@@ -904,6 +920,7 @@ function gotoRec(rec) {
     await again.api.refreshRestartGate();
     await again.api.refreshGotoGate();
     again.api.noticePanelToggle(true);
+    again.api.setPanelTab("waiting");
     check("a reload keeps the read request read",
           again.waitingBadge() === 1 &&
             /Read, still open \(1\)/.test(again.panel()), again.panel());
@@ -969,6 +986,7 @@ function gotoRec(rec) {
     await w.api.refreshReposyncGate();
     check("and stay hidden on the next poll", w.strip().length === 0, w.said());
     w.api.noticePanelToggle(true);
+    w.api.setPanelTab("waiting");
     check("the panel lists both with their own words",
           /run move requested/.test(w.panel()) && /repository sync wants to push/.test(w.panel()) &&
             /expires \(as a refusal\)/.test(w.panel()),
@@ -1002,6 +1020,7 @@ function gotoRec(rec) {
     check("and neither comes back on the next poll", w.strip().length === 0 && w.badge() === "2",
           [w.said(), w.badge()]);
     w.api.noticePanelToggle(true);
+    w.api.setPanelTab("waiting");
     w.press(w.panelRows().find((r) => /run move requested/.test(r.text())), "Show card").click();
     await new Promise((r) => setImmediate(r));
     w.api.noticePanelToggle(false);
@@ -1669,6 +1688,7 @@ function gotoRec(rec) {
           w.strip().length === 1 && !!w.press(w.nodes.notices, "a") &&
             !!w.press(w.nodes.notices, "reframe"), w.said());
     w.api.noticePanelToggle(true);
+    w.api.setPanelTab("waiting");
     check("the panel lists it as waiting with an Open press",
           w.waitingBadge() === 1 && !!w.press(w.nodes["notice-panel-body"], "Open"),
           w.panel());
@@ -1981,6 +2001,7 @@ function gotoRec(rec) {
       w.api.notify("two", "2", {});
     }
     a.api.noticePanelToggle(true);
+    a.api.setPanelTab("history");
     a.press(a.nodes["notice-panel-body"], "Mark all read").click();
     await hub.flush();
     check("Mark all read in one tab reads every row in the other",
@@ -2015,6 +2036,7 @@ function gotoRec(rec) {
     await b.api.refreshGotoGate();
     check("and the other tab's next poll keeps it hidden", b.strip().length === 0, b.said());
     a.api.noticePanelToggle(true);
+    a.api.setPanelTab("waiting");
     a.press(a.panelRows().find((r) => /run move requested/.test(r.text())), "Show card").click();
     await hub.flush();
     check("Show card in one tab puts the card back in the other",
@@ -2027,11 +2049,13 @@ function gotoRec(rec) {
     check("the request waits in both tabs", a.badge() === "1" && b.badge() === "1",
           [a.badge(), b.badge()]);
     a.api.noticePanelToggle(true);
+    a.api.setPanelTab("waiting");
     a.press(a.nodes["notice-panel-body"], "Mark read").click();
     await hub.flush();
     check("Mark read in one tab takes the request off the other tab's count",
           b.badge() === "", b.badge());
     b.api.noticePanelToggle(true);
+    b.api.setPanelTab("waiting");
     check("and lists it as read there",
           b.waitingBadge() === 0 && /Read, still open \(1\)/.test(b.panel()),
           b.panel());
@@ -2265,6 +2289,7 @@ function gotoRec(rec) {
     await w.api.refreshGotoGate();
     w.press(w.strip()[0], "24h").click();
     w.api.noticePanelToggle(true);
+    w.api.setPanelTab("waiting");
     const row = () => w.panelRows().find((r) => r.classList.contains("pending"));
     w.clock.at += 60000;
     w.press(row(), "1h").click();
@@ -2438,6 +2463,7 @@ function gotoRec(rec) {
     await w.api.refreshGotoGate();
     w.press(w.nodes.notices, "1h").click();
     w.api.noticePanelToggle(true);
+    w.api.setPanelTab("waiting");
     const row = () => w.panelRows().find((r) => r.classList.contains("pending"));
     check("the row of a reminded request says which step is coming",
           !!row() && /remind 1h/.test(row().text()), row() && row().text());
@@ -2745,6 +2771,7 @@ function gotoRec(rec) {
     w.gate.restart = restartRec();
     await w.api.refreshRestartGate();
     w.api.noticePanelToggle(true);
+    w.api.setPanelTab("waiting");
     const row = () => w.panelRows().find((r) => r.classList.contains("pending"));
     check("the restart row says nothing about extensions yet",
           !!row() && !/extended/.test(row().text()), row() && row().text());
@@ -2947,6 +2974,7 @@ function gotoRec(rec) {
     w.gate.meshjoin = [joinRec({ mesh: "n" })];
     await w.api.refreshMeshJoinGate();
     w.api.noticePanelToggle(true);
+    w.api.setPanelTab("waiting");
     await new Promise((r) => setImmediate(r));
     const row = w.panelRows().find((r) => r.classList.contains("pending") && /mesh n/.test(r.text()));
     check("the panel lists the waiting request", !!row, w.panel());
@@ -3033,6 +3061,7 @@ function gotoRec(rec) {
           !!foot && foot.classList.contains("notice-when") &&
           /· 0s ago$/.test(foot.text().trim()), foot && foot.text());
     w.api.noticePanelToggle(true);
+    w.api.noticePanelTabSet("waiting");
     const waiting = w.panelRows().find((r) => r.classList.contains("pending"));
     const rowFoot = waiting && waiting.querySelector(".notice-when");
     check("a waiting request's panel row ends with the pair",
@@ -3722,16 +3751,21 @@ function gotoRec(rec) {
     const bar = w.tabBar();
     check("the panel has a tab bar as its first list row",
           !!bar && w.nodes["notice-panel-body"].children[0] === bar, w.panel());
-    check("Waiting on you is the first tab and History the second",
-          bar.children.map((c) => c.textContent).join("|") === "Waiting on you|History",
+    // In-order is the first tab and the one an open lands on (claunch-u7mcb B,
+    // user th-45d639): the panel is where a reader goes to see what happened.
+    check("In-order is the first tab, then Waiting on you, then History",
+          bar.children.map((c) => c.textContent).join("|") === "In-order|Waiting on you|History",
           bar.children.map((c) => c.textContent));
-    check("an open with requests waiting starts on Waiting on you",
-          w.tabOpen() === "Waiting on you", w.tabOpen());
+    check("an open lands on In-order, showing everything in order",
+          w.tabOpen() === "In-order" && /a plain notice/.test(w.panel()) &&
+            /In-order \(/.test(w.panel()), w.panel());
     check("the Waiting tab's badge counts the unread waiting requests",
           w.waitingBadge() === 2 && w.badge() === "3", [w.waitingBadge(), w.badge()]);
-    check("the badge sits on the Waiting tab, not on History",
-          !!bar.children[0].querySelector(".notice-tab-badge") &&
-            !bar.children[1].querySelector(".notice-tab-badge"), null);
+    check("the badge sits on the Waiting tab, not on In-order or History",
+          !bar.children[0].querySelector(".notice-tab-badge") &&
+            !!bar.children[1].querySelector(".notice-tab-badge") &&
+            !bar.children[2].querySelector(".notice-tab-badge"), null);
+    w.press(w.tabBar(), "Waiting on you").click();
     check("the Waiting tab lists both requests, deferrable or not, and no history row",
           w.panelRows().length === 2 &&
             w.panelRows().every((r) => r.classList.contains("pending")) &&
@@ -3756,8 +3790,8 @@ function gotoRec(rec) {
           w.waitingBadge() === 0 && !w.tabBar().querySelector(".notice-tab-badge"), w.panel());
     w.api.noticePanelToggle(false);
     w.api.noticePanelToggle(true);
-    check("read requests still open keep the open on Waiting on you",
-          w.tabOpen() === "Waiting on you", w.tabOpen());
+    check("a reopen lands on In-order again, not on the tab left behind",
+          w.tabOpen() === "In-order", w.tabOpen());
     check("the tab is not kept in storage",
           ![...w.storage.data.keys()].some((k) => /noticePanelTab|noticeWaitingFolded/.test(k)),
           [...w.storage.data.keys()]);
@@ -3766,8 +3800,11 @@ function gotoRec(rec) {
     const w = build();
     w.api.notify("only history", "", { key: "h-1", source: "page" });
     w.api.noticePanelToggle(true);
-    check("an open with nothing waiting starts on History",
-          w.tabOpen() === "History" && /only history/.test(w.panel()), w.panel());
+    check("an open with nothing waiting still lands on In-order",
+          w.tabOpen() === "In-order" && /only history/.test(w.panel()), w.panel());
+    // The reader's own press wins from there: a tab they chose is not taken
+    // back by a request arriving (claunch-slab3's rule, kept).
+    w.press(w.tabBar(), "History").click();
     w.api.runGateSync([{ id: "ask2-late", session: "s5", cwd: "/w/s5", scope: "s5",
       version: 2, kind: "ask", label: "landing-review", prompt: "land?", presses: [] }], []);
     w.api.noticePanelPaint();
@@ -3778,7 +3815,95 @@ function gotoRec(rec) {
     w.press(w.tabBar(), "Waiting on you").click();
     check("and the Waiting tab lists it",
           w.panelRows().length === 1 && /landing-review/.test(w.panel()), w.panel());
+    w.press(w.tabBar(), "In-order").click();
+    check("In-order lists the notice and the waiting request, newest first",
+          w.panelRows().length === 2 && /landing-review/.test(w.panel()) &&
+            /only history/.test(w.panel()), w.panel());
   }
+  /* --- the cursor: order fixed, position moves (claunch-u7mcb A) -------- */
+  /* The reader's answer in th-45d639: back/forward move a CURSOR, not the
+     order. So the strip stays in arrival order across every press, and the
+     position is a number the header draws. The stub world's strip is a child
+     list, so the checks read the key the cursor holds rather than classes. */
+  {
+    const w = build();
+    w.api.notify("one", "a", { key: "c1", sticky: true });
+    w.api.notify("two", "b", { key: "c2", sticky: true });
+    w.api.notify("three", "c", { key: "c3", sticky: true });
+    const said = () => w.said();
+    const order = () => said().split(" | ").map((t) => t.trim().slice(0, 5));
+    check("the strip keeps its arrival order before any press",
+          /three/.test(said()) && said().indexOf("three") < said().indexOf("one"), said());
+    check("with no cursor written, the strip's first card is the current one",
+          w.api.noticeCursorKeyOf() === null && w.api.noticeCursorIndex(w.api.noticeStripCards()) === 0,
+          w.api.noticeCursorKeyOf());
+    const before = order();
+    w.api.noticeCursorMove(1);
+    const afterOne = w.api.noticeCursorKeyOf();
+    check("a press moves the cursor and names the card it moved to",
+          afterOne !== null && afterOne !== before[0], afterOne);
+    w.api.noticeCursorMove(-1);
+    check("and the press back returns to where it was",
+          w.api.noticeCursorIndex(w.api.noticeStripCards()) === 0,
+          w.api.noticeCursorIndex(w.api.noticeStripCards()));
+    check("no press reordered the strip",
+          order().join(",") === before.join(","), [before, order()]);
+    w.api.noticeCursorMove(-1);
+    check("back from the first card wraps to the last, so a press always answers",
+          w.api.noticeCursorIndex(w.api.noticeStripCards()) === 2,
+          w.api.noticeCursorIndex(w.api.noticeStripCards()));
+    // The old send-to-back press is gone from the CODE, and with it the map it
+    // wrote: the order has one author now. The comments still name it, which
+    // is why this strips them before looking.
+    const code = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+    check("the send-to-back press and its stamp map are gone from the code",
+          !/noticeDeferredAt|noticeCardDefer|notice-back-box/.test(code), null);
+    // The header's position is `3/7 · 2 unread` (user th-45d639: 「위치
+    // 표시에 unread를 함께」 — a bare total reads as "all seen" while some
+    // are still waiting). The stub world has no header elements, so this
+    // checks the drawing code rather than the drawn text: the position string
+    // must carry the unread count, and the count must come from
+    // gateIsRead rather than from the history rows' own `read` flag.
+    check("the position draws the unread count beside the total",
+          /`\$\{i\}\/\$\{cards\.length\}` \+ \(unread \? ` · \$\{unread\} unread` : ""\)/
+            .test(code), null);
+    check("and counts unread from gateIsRead, the same mark the rows use",
+          /for \(const card of cards\) \{[\s\S]{0,400}gateIsRead\(gate\.type, String\(rid\)\)/
+            .test(code), null);
+    // A card's rid may be a getter (the restart card's `() => restartGateRid`),
+    // and `String(fn)` is the function's source — reading the mark with it
+    // always said "unread" (s7528-b, th-c1306e). The loop must resolve it the
+    // way gateHide and gateDelete do.
+    check("and resolves a getter rid before reading the mark",
+          /typeof gate\.rid === "function" \? gate\.rid\(\) : gate\.rid/.test(code), null);
+  }
+
+  /* --- In-order is the strip's order, drawn whole (claunch-u7mcb B) ----- */
+  {
+    const w = build();
+    w.api.notify("one", "a", { key: "i1", source: "page" });
+    w.api.notify("two", "b", { key: "i2", source: "page" });
+    w.api.runGateSync([{ id: "ask2-io", session: "s9", cwd: "/w/s9", scope: "s9",
+      version: 2, kind: "ask", label: "landing-review", prompt: "land?", presses: [] }], []);
+    w.api.noticePanelToggle(true);
+    check("In-order is what an open lands on",
+          w.tabOpen() === "In-order", w.tabOpen());
+    check("it holds every shown notice — a waiting request too",
+          w.panelRows().length === 3 && /landing-review/.test(w.panel()) &&
+            /two/.test(w.panel()) && /one/.test(w.panel()), w.panel().slice(0, 120));
+  }
+
+  /* --- the phone's notice line (claunch-u7mcb B) ------------------------ */
+  {
+    const w = build();
+    check("the line's hide choice is a stored preference, off by default",
+          w.api.noticePhoneRowHidden() === false, w.api.noticePhoneRowHidden());
+    check("and the source keeps the phone's line and hides the strip there",
+          /mobile-notice-row/.test(html) &&
+            /@media \(max-width: 600px\)[\s\S]{0,220}#notices, #notice-head \{ display: none; \}/.test(css),
+          null);
+  }
+
   check("the fold's code is gone",
         !/noticeWaitingFolded|noticeWaitingFoldSet|noticeFoldedShows/.test(src), null);
   check("the tab badge is styled", /\.notice-tab-badge\s*\{/.test(css), null);

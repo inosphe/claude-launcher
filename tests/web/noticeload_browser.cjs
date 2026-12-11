@@ -144,8 +144,10 @@ const ask = (id) => ({
     assert.equal(await known("ask-load-1"), false, "the one from before stays quiet");
     assert.equal(await bell(), "2", "the bell counts both");
 
-    // 5. Show card in the panel puts the quiet one up.
+    // 5. Show card in the panel puts the quiet one up. The panel opens on
+    // In-order (claunch-u7mcb B); the Show card row is the Waiting list's.
     await page.evaluate(() => noticePanelToggle());
+    await page.evaluate(() => noticePanelTabSet("waiting"));
     await settle();
     const shown = await page.evaluate(() => {
       const row = [...document.querySelectorAll("#notice-panel .notice-row.pending")]

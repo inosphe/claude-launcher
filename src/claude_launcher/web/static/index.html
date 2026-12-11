@@ -84,10 +84,30 @@
   <span id="notice-head-grip" aria-hidden="true">⠿</span>
   <span id="notice-head-title">Notifications</span>
   <span id="notice-head-count" class="notice-head-count">0</span>
+  <!-- The cursor (claunch-u7mcb A): the cards keep a fixed order — the
+       strip's arrival order, which is also what the panel's In-order tab
+       draws — and these two presses only move WHICH card the reader is on.
+       Before them the card's own ▾ back press reordered the strip, which
+       meant the position the reader had just found moved under them; the
+       reader asked for the opposite (th-45d639: 「forward/back 버튼의
+       동작이 카드의 order를 넘기는게 아니라, 현재 UI의 cursor position을
+       다루도록」). `notice-head-pos` says where the cursor is —
+       `3/7 · 2 unread` — so the press has an answer on screen. -->
+  <button id="notice-head-prev" class="notice-head-cursor" type="button"
+          aria-label="previous notification" title="the previous card — the order does not change">◀</button>
+  <span id="notice-head-pos" class="notice-head-pos"></span>
+  <button id="notice-head-next" class="notice-head-cursor" type="button"
+          aria-label="next notification" title="the next card — the order does not change">▶</button>
   <button id="notice-head-collapse" type="button" aria-pressed="false"
           aria-label="collapse notification cards to one button" title="collapse notification cards to one button">—</button>
+  <!-- less/more moved here from each card (claunch-u7mcb A, th-45d639):
+       whether the cards show their whole body is one answer for the whole
+       strip, not one per card. It still stores the choice as the default
+       for cards that arrive later (claunch-lseul.3), and now also applies
+       it to the cards already up — so the press always does what it says.
+       A second, card-level toggle is not built beside it. -->
   <button id="notice-head-fold" type="button" aria-pressed="false"
-          aria-label="cards open folded" title="cards open folded — click to open them expanded">▾</button>
+          aria-label="cards open folded" title="fold or open every notification card — the choice is kept for the next visit">▾</button>
   <button id="notice-head-mute" type="button" aria-pressed="false"
           aria-label="mute notification cards" title="mute notification cards">🔔</button>
 </div>
@@ -174,6 +194,18 @@
       </div>
     </div>
   </div>
+
+  <!-- The phone's notice line (claunch-u7mcb B): a phone draws no corner
+       cards — its notification surface is the panel — so this one row under
+       the bar stands in their place. It says how many requests are waiting
+       (the same number the bell carries) and opens the panel, whose
+       In-order tab is the list the strip used to stack. The reader can put
+       the row away and it stays away in this browser; a hidden row comes
+       back by itself when a request arrives that the reader has not seen.
+       A desktop hides it — the corner strip is there. It sits OUTSIDE
+       #main so it takes no height off the terminal: the phone pane overlay
+       measures the terminal inside #main and would not see this row. -->
+  <div id="mobile-notice-row" class="hidden"></div>
 
   <!-- The rail. Only things that move on their own live here: the session
        list is a monitor, not a menu — you watch it while working in a

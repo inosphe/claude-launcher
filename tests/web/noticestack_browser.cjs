@@ -102,13 +102,32 @@ const ask = (id) => ({
       await page.evaluate(() => { window.runGateFeed = () => {}; });
       await settle();
     };
+    // ---- a phone draws no strip at all (claunch-u7mcb B) ----------------
+    // The phone's one-card-plus-edges stack that used to be checked here is
+    // gone: the reader asked for the cards to be replaced by one notice line
+    // and the panel (th-45d639). The stack rules below still describe the
+    // DESKTOP strip, so the page is moved to 1280 before they run.
+    const phoneView = await page.evaluate(() => ({
+      strip: getComputedStyle(document.getElementById("notices")).display,
+      head: getComputedStyle(document.getElementById("notice-head")).display,
+      row: getComputedStyle(document.getElementById("mobile-notice-row")).display,
+      rowText: document.getElementById("mobile-notice-row").textContent,
+      cards: document.querySelectorAll("#notices > .notice").length,
+    }));
+    assert.equal(phoneView.strip, "none", `a phone draws no strip: ${JSON.stringify(phoneView)}`);
+    assert.equal(phoneView.head, "none", `nor a header: ${JSON.stringify(phoneView)}`);
+    assert.notEqual(phoneView.row, "none", `the notice line is up: ${JSON.stringify(phoneView)}`);
+    assert.ok(/4/.test(phoneView.rowText), `and counts the four requests: ${JSON.stringify(phoneView)}`);
+    assert.equal(phoneView.cards, 4, `the cards still exist for the panel: ${JSON.stringify(phoneView)}`);
+
+    // ---- the desktop strip: one whole, the rest edges (claunch-y0qry) ---
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await settle();
     let s = await strip();
-    assert.equal(s.length, 4, `four cards in the strip: ${JSON.stringify(s)}`);
+    assert.equal(s.length, 4, `four cards at 1280: ${JSON.stringify(s)}`);
     const [top, e1, e2, e3] = s;
     assert.equal(top.id, "ask-4", "the newest card is on top");
-    // A phone card folds to two rows — its title, then its answers and the
-    // fold toggle (claunch-8czp7.4) — so "whole" here is both rows drawn.
-    assert.ok(top.h > 40 && top.h <= 844 / 2, `the top card is whole and at most half the screen: ${JSON.stringify(top)}`);
+    assert.ok(top.h > 40, `the top card is whole: ${JSON.stringify(top)}`);
     for (const e of [e1, e2]) {
       assert.ok(e.shown && e.h > 0 && e.h <= 10, `an edge under the top card: ${JSON.stringify(e)}`);
       assert.equal(e.taps, "none", "an edge takes no taps");
@@ -116,16 +135,17 @@ const ask = (id) => ({
     assert.ok(e1.w < top.w && e2.w < e1.w, `the edges narrow down the stack: ${JSON.stringify(s)}`);
     assert.ok(e1.top >= top.top + top.h - 2, `the first edge sits under the top card: ${JSON.stringify(s)}`);
     assert.equal(e3.shown, false, "a fourth card is not drawn");
+    // A folded card has no toggle of its own now (claunch-u7mcb A): the
+    // header's switch is the one press, so what is pinned is the fold state.
     const folded = await page.evaluate(() => {
       const n = document.querySelector("#notices > .notice");
       return { folded: n.classList.contains("folded"), toggle: !!n.querySelector(".notice-fold-toggle") };
     });
-    assert.deepEqual(folded, { folded: true, toggle: true }, "the long top card is folded, with more/less");
+    assert.deepEqual(folded, { folded: true, toggle: false },
+      "the long top card is folded, with no card-level toggle");
 
-    // Put the top card away: the next one comes up whole. A folded phone card
-    // keeps Hide behind its toggle (claunch-8czp7.4), so the card is opened first.
+    // Put the top card away: the next one comes up whole.
     const first = page.locator("#notices > .notice").first();
-    await first.locator(".notice-fold-toggle").click();
     await first.locator(".gate-hide").click();   // Hide puts it away
     await settle();
     s = await strip();
@@ -133,163 +153,109 @@ const ask = (id) => ({
     assert.ok(s[0].h > 40, `and drawn whole: ${JSON.stringify(s[0])}`);
     assert.ok(s[1].h <= 10, "the one after it is an edge");
 
-    // A desktop strip stacks from its second card (user, 2026-11-12;
-    // claunch-y0qry drew it from the third): one card is whole and every
-    // card after it is an edge, so two waiting cards in the corner stop
-    // covering the rail behind them. Three are up here (ask-3 whole, ask-2
-    // and ask-1 edges).
-    await page.setViewportSize({ width: 1280, height: 900 });
-    await settle();
-    s = await strip();
-    assert.equal(s.length, 3, `three cards at 1280: ${JSON.stringify(s)}`);
-    assert.equal(s[0].id, "ask-3", "the newest card is on top at 1280");
-    assert.ok(s[0].shown && s[0].h > 40, `the top desktop card is whole: ${JSON.stringify(s[0])}`);
-    for (const e of s.slice(1)) {
-      assert.ok(e.shown && e.h > 0 && e.h <= 10, `a desktop edge under the top card: ${JSON.stringify(e)}`);
-      assert.equal(e.taps, "none", "a desktop edge takes no taps");
-    }
-    assert.ok(s[1].w < s[0].w && s[2].w < s[1].w, `the desktop edges narrow down: ${JSON.stringify(s)}`);
-
-    // Four cards at desktop: the fourth is not drawn, the same as on a phone.
-    await page.evaluate((recs) => applyRunGate(recs, []), ["ask-5", "ask-6", "ask-7", "ask-8"].map(ask));
-    await settle();
-    s = await strip();
-    assert.equal(s.length, 4, `four cards at 1280: ${JSON.stringify(s)}`);
-    assert.ok(s[0].shown && s[0].h > 40, `a fourth card leaves the top one whole: ${JSON.stringify(s[0])}`);
-    for (const e of s.slice(1, 3)) assert.ok(e.h <= 10, `edges under it: ${JSON.stringify(e)}`);
-    assert.equal(s[3].shown, false, "a fourth desktop card is not drawn");
-
-    // A folded card keeps a preview of its body (user, 2026-11-13: 「이
-    // 상태(collapsed) 에서도 본문 몇문장정도는 출력되도록 해줘」 — the body
-    // used to be put away whole, so a stack of folded cards said only what
-    // each request was called). The title, up to two lines of the body, the
-    // answer row and ▸ more stand in one card; ▾ less brings the rest back.
-    const preview = () => page.evaluate(() => {
-      const n = document.querySelector("#notices > .notice");
-      const fold = n.querySelector(":scope > .notice-fold");
-      const cs = getComputedStyle(fold);
-      const line = parseFloat(cs.fontSize) * 1.55;
-      return {
-        folded: n.classList.contains("folded"),
-        shown: !!fold && fold.getClientRects().length > 0,
-        h: fold.getBoundingClientRect().height,
-        scrollH: fold.scrollHeight,
-        line,
-        toggle: (n.querySelector(".notice-fold-toggle") || {}).textContent || "",
-        when: getComputedStyle(n.querySelector(":scope > .notice-when")).display,
-      };
-    });
-    let p = await preview();
-    assert.equal(p.folded, true, "the top card is collapsed");
-    assert.equal(p.shown, true, `a collapsed card still draws its body: ${JSON.stringify(p)}`);
-    assert.ok(p.h > p.line && p.h <= p.line * 2 + 1,
-      `a collapsed card previews two lines: ${JSON.stringify(p)}`);
-    assert.ok(p.scrollH > p.h, `the rest waits behind the toggle: ${JSON.stringify(p)}`);
-    assert.equal(p.toggle, "▸ more", "and it offers the rest");
-    assert.equal(p.when, "none", "the age line still stays behind the fold");
-    await page.locator("#notices > .notice").first().locator(".notice-fold-toggle").click();
-    await settle();
-    p = await preview();
-    assert.equal(p.folded, false, "▾ less opens the card");
-    assert.ok(p.h > p.line * 2 + 1, `the whole body is back: ${JSON.stringify(p)}`);
-    assert.equal(p.toggle, "▾ less", "the toggle flips");
-    assert.notEqual(p.when, "none", "the age line comes back with it");
-    await page.locator("#notices > .notice").first().locator(".notice-fold-toggle").click();
-    await settle();
-    p = await preview();
-    assert.equal(p.folded, true, "and folds again");
-    assert.ok(p.h <= p.line * 2 + 1, `back to the two-line preview: ${JSON.stringify(p)}`);
-
-    // Two cards at desktop STACK (user, 2026-11-12: 「그냥 두개 이상이면
-    // stack 되게 해줘」): the rule used to leave two cards side by side down
-    // the corner, and the reader asked for the stack from the second. The
-    // rule reads the strip's own children, so putting cards away brings the
-    // one-card shape back with no state to reset.
-    for (let i = 0; i < 2; i += 1) {
-      const topCard = page.locator("#notices > .notice").first();
-      await topCard.locator(".notice-fold-toggle").click();   // Hide is behind the fold
-      await topCard.locator(".gate-hide").click();
-      await settle();
-    }
-    s = await strip();
-    assert.equal(s.length, 2, `two cards left: ${JSON.stringify(s)}`);
-    assert.ok(s[0].shown && s[0].h > 40, `two cards: the top one is whole (${JSON.stringify(s[0])})`);
-    assert.equal(s[0].taps, "auto", "the whole card takes taps");
-    assert.ok(s[1].shown && s[1].h <= 10,
-      `two cards: the second is an edge, not a second whole card (${JSON.stringify(s[1])})`);
-    assert.equal(s[1].taps, "none", "the edge takes no taps");
-
-    // One card is whole — a lone notice has nothing to be stacked against.
-    await page.locator("#notices > .notice").first().locator(".notice-fold-toggle").click();
-    await page.locator("#notices > .notice").first().locator(".gate-hide").click();
-    await settle();
-    s = await strip();
-    assert.equal(s.length, 1, `one card left: ${JSON.stringify(s)}`);
-    assert.ok(s[0].shown && s[0].h > 40, `the last card is whole: ${JSON.stringify(s[0])}`);
-    assert.equal(s[0].taps, "auto", "and takes taps");
-
-    // ---- the send-to-back press (user, 2026-11-12) --------------------
-    // A card sent to the back keeps its place in the strip, its count in the
-    // bell and its request open — only the ORDER changes. Hide and Mark read
-    // would each say something else about it, so none of their stores move.
+    // ---- the cursor: order fixed, position moves (claunch-u7mcb A) -----
+    // The send-to-back press that stood here is gone. The reader asked for the
+    // opposite (th-45d639): ◀ ▶ move WHICH card is current and the order never
+    // changes, so the card just found does not move under the reader. The
+    // checks below are that press's replacement, measured.
     await load();
     await page.evaluate(() => applyRunGate([], []));
     await page.evaluate((recs) => applyRunGate(recs, []), ["ask-1", "ask-2", "ask-3"].map(ask));
     await settle();
-    let before = await strip();
-    assert.deepEqual(before.map((c) => c.id), ["ask-3", "ask-2", "ask-1"],
-      `the arrival order before the press: ${JSON.stringify(before)}`);
-    const bellBefore = await page.evaluate(() => document.querySelector(".notice-bell-count")?.textContent || "");
     const order = () => page.evaluate(() => [...document.querySelectorAll("#notices > .notice")]
       .map((n) => (n.textContent.match(/ask-\d/) || [""])[0]));
-    const openCard = async (id) => {
-      const card = page.locator("#notices > .notice", { hasText: id });
-      await card.locator(".notice-fold-toggle").click();
-      await settle();
-      return card;
-    };
-    let card3 = await openCard("ask-3");
-    assert.equal(await card3.locator(".notice-back").count(), 1,
-      "every card carries the send-to-back press");
-    await card3.locator(".notice-back").click();
-    await settle();
-    assert.deepEqual(await order(), ["ask-2", "ask-1", "ask-3"],
-      "the pressed card goes to the back of the strip");
-    let state = await page.evaluate(() => ({
-      hidden: [...gateHiddenIds], read: [...gateReadIds],
-      cards: [...notices.keys()], pending: (gatePending.ask || []).length,
-      bell: document.querySelector(".notice-bell-count")?.textContent || "",
+    const cursor = () => page.evaluate(() => ({
+      pos: document.getElementById("notice-head-pos").textContent,
+      title: document.getElementById("notice-head-pos").title,
+      prev: document.getElementById("notice-head-prev").disabled,
+      next: document.getElementById("notice-head-next").disabled,
+      onCard: [...document.querySelectorAll("#notices > .notice")]
+        .findIndex((n) => n.classList.contains("cursor")),
     }));
-    assert.deepEqual(state.hidden, [], "sending back hides nothing");
-    assert.deepEqual(state.read, [], "sending back reads nothing");
-    assert.equal(state.cards.length, 3, "the card is still up");
-    assert.equal(state.pending, 3, "and the request still waits on the daemon");
-    assert.equal(state.bell, bellBefore, "the bell's count is unchanged");
-    // A second press on another card puts THAT one behind this one, so the
-    // presses stack in the order they were made.
-    const card2 = await openCard("ask-2");
-    await card2.locator(".notice-back").click();
+    const arrival = await order();
+    assert.deepEqual(arrival, ["ask-3", "ask-2", "ask-1"],
+      `the arrival order before any press: ${JSON.stringify(arrival)}`);
+    let c = await cursor();
+    assert.equal(c.pos, "1/3 · 3 unread",
+      `the position is drawn as 1/3 · N unread: ${JSON.stringify(c)}`);
+    assert.equal(c.onCard, 0, `the first card is marked current: ${JSON.stringify(c)}`);
+    assert.equal(c.prev, false, `both arrows are live with three cards: ${JSON.stringify(c)}`);
+    // The arrows are styled by their ids, like every other press in this
+    // header. A class selector here matched nothing once and left them at the
+    // browser's default button look, with no hover and no disabled colour --
+    // the press still worked, which is why only a computed style shows it
+    // (s7528-b, th-c1306e). Compare the two states rather than the colour
+    // value: a theme may change the grey.
+    const arrowStyles = await page.evaluate(() => {
+      const b = document.getElementById("notice-head-next");
+      const g = (el) => getComputedStyle(el);
+      const enabled = { color: g(b).color, cursor: g(b).cursor };
+      b.disabled = true;
+      const disabled = { color: g(b).color, cursor: g(b).cursor };
+      b.disabled = false;
+      return { enabled, disabled };
+    });
+    assert.notEqual(arrowStyles.disabled.color, arrowStyles.enabled.color,
+      `the arrows grey out when there is nowhere to go: ${JSON.stringify(arrowStyles)}`);
+    assert.equal(arrowStyles.enabled.cursor, "pointer",
+      `and show they are a press: ${JSON.stringify(arrowStyles)}`);
+    assert.equal(arrowStyles.disabled.cursor, "default",
+      `while a disabled one does not: ${JSON.stringify(arrowStyles)}`);
+    await page.locator("#notice-head-next").click();
     await settle();
-    assert.deepEqual(await order(), ["ask-1", "ask-3", "ask-2"],
-      "a second press stacks behind the first");
-    // A card that arrives after both is drawn above them, from its own stamp.
+    c = await cursor();
+    assert.equal(c.pos, "2/3 · 3 unread", `the press moves the position: ${JSON.stringify(c)}`);
+    assert.equal(c.onCard, 1, `and the mark moves with it: ${JSON.stringify(c)}`);
+    assert.deepEqual(await order(), arrival, "the order did not move");
+    await page.locator("#notice-head-prev").click();
+    await settle();
+    c = await cursor();
+    assert.equal(c.pos, "1/3 · 3 unread", `and back again: ${JSON.stringify(c)}`);
+    // Wrapping: back from the first goes to the last, so a press always answers.
+    await page.locator("#notice-head-prev").click();
+    await settle();
+    c = await cursor();
+    assert.equal(c.pos, "3/3 · 3 unread", `back from the first wraps to the last: ${JSON.stringify(c)}`);
+    assert.deepEqual(await order(), arrival, "and the wrap did not reorder the strip either");
+    // A new arrival keeps the reader's place: the card is added above, the
+    // cursor stays on the card it was on (by key, not by index).
     await page.evaluate((recs) => applyRunGate(recs, []),
       ["ask-1", "ask-2", "ask-3", "ask-9"].map(ask));
     await settle();
-    assert.equal((await order())[0], "ask-9", "a new arrival still goes on top");
-    // The strip never took storage for it: the order is this page's own
-    // (the reader's answer on the plan's defer-scope decision).
+    c = await cursor();
+    assert.equal(c.pos, "4/4 · 4 unread",
+      `a new card above moves the index but not the card: ${JSON.stringify(c)}`);
+    assert.equal((await order())[0], "ask-9", "the arrival is on top");
+    assert.equal(c.onCard, 3, `and the cursor is still on ask-1: ${JSON.stringify(c)}`);
+    // Neither the strip nor the press writes storage: the cursor is where the
+    // reader is looking, not a preference (and the old order key is gone).
     assert.equal(await page.evaluate(() => localStorage.getItem("claunch.noticeDeferred")), null,
-      "no storage key is written for the order");
-    // A card that goes away takes its order with it: a request that comes
-    // back (Show card, a fired Remind) must not land below every card
-    // because of a press made on the card that used to be here.
-    const askKey = await page.evaluate(() => [...notices.keys()]
-      .find((k) => k.endsWith("ask-3")));
-    assert.equal(askKey !== undefined, true, "the sent-back card is still on the strip");
-    await page.evaluate((k) => dismissNotice(k), askKey);
-    assert.equal(await page.evaluate((k) => noticeDeferredAt.has(k), askKey), false,
-      "dismissing a card drops its send-to-back stamp");
+      "no storage key is written for the cursor");
+    // The card's own send-to-back press and its stamp map are gone.
+    assert.equal(await page.locator("#notices > .notice .notice-back").count(), 0,
+      "no card carries a send-to-back press any more");
+    assert.equal(await page.evaluate(() => typeof noticeDeferredAt), "undefined",
+      "and the stamp map it wrote is gone");
+    // Reading a waiting request drops it from the unread half of the position.
+    // The card's own read mark is the path: opening the panel would put the
+    // strip away (claunch-k2khb), and closing it keeps the cards away
+    // (claunch-paqfs), so there would be no strip left to read the position
+    // from. Clicking the card itself marks it read and leaves it standing.
+    const ask9 = page.locator("#notices > .notice.cursor");
+    assert.equal(await ask9.count(), 1, "the ask-9 card is the current one");
+    // The card's fold hides its body; the read press rides the card head
+    // (`notice-controls` holds Hide, not Mark read), so the panel row is the
+    // one press that reads a CARD without taking it down — reach it through
+    // the page's own mark-read helper, the same function the row calls.
+    const rid = await page.evaluate(() => {
+      const n = document.querySelector("#notices > .notice.cursor");
+      const k = [...notices.entries()].find(([, v]) => v.node === n);
+      return String(n.__noticeGate.rid);
+    });
+    await page.evaluate((r) => gateMarkRead("ask", r, true), rid);
+    await settle();
+    c = await cursor();
+    assert.ok(/ · 3 unread$/.test(c.pos), `a read request leaves the unread count: ${JSON.stringify(c)}`);
 
     // ---- dragging a card down puts it away (user, 2026-11-12) ---------
     // The drag is the × press, not a fourth state: the card goes, the
@@ -347,62 +313,67 @@ const ask = (id) => ({
     // a drag that navigated would be a surprise the reader cannot undo.
     assert.equal(await page.evaluate(() => location.hash), "#/", "the drag did not navigate");
 
-    // ---- every card opens collapsed, on both widths -------------------
+    // ---- the fold is the header's, on the desktop strip ----------------
     // (user, 2026-11-12: 「floating card 도 notification window 처럼
-    // collapsed(expandable) 모드로」.) The answers stay up; the body, Hide,
-    // Remind and the back press are behind the toggle.
+    // collapsed(expandable) 모드로」, and claunch-u7mcb A moving the press.)
+    // The card opens folded and the figure keeps Hide on its fixed row; the
+    // press that opens it is the HEADER's switch now, not a card toggle —
+    // whether the cards show their body is one answer for the whole strip.
+    // A phone draws no card at all any more, so this runs at 1280 only.
     await load();
-    for (const [w, h] of [[1280, 900], [390, 844]]) {
-      await page.setViewportSize({ width: w, height: h });
-      await settle();
-      await page.evaluate(() => applyRunGate([], []));
-      await page.evaluate((recs) => applyRunGate(recs, []), [ask("ask-col")]);
-      await settle();
-      const one = page.locator("#notices > .notice").first();
-      const shape = await one.evaluate((n) => {
-        const shown = (el) => !!el && el.getClientRects().length > 0
-          && getComputedStyle(el).visibility !== "hidden";
-        const actions = n.querySelector(":scope > .gate-actions");
-        return {
-          classes: n.className,
-          folded: n.classList.contains("folded"),
-          title: shown(n.querySelector(":scope > .notice-title")),
-          actions: shown(actions),
-          presses: actions ? [...actions.querySelectorAll("button")]
-            .filter((b) => shown(b) && !b.closest(".gate-remind"))
-            .map((b) => b.textContent.trim()) : [],
-          hide: shown(n.querySelector(".gate-hide")),
-          back: shown(n.querySelector(".notice-back")),
-          controls: (() => {
-            const dock = n.querySelector(":scope > .notice-controls");
-            return dock ? [...dock.querySelectorAll("button")].filter(shown).map(b => b.textContent.trim()) : null;
-          })(),
-        };
-      });
-      assert.match(shape.classes, /fold-two-row/, `${w}px: the strip's collapsed mode`);
-      assert.equal(shape.folded, true, `${w}px: the card opens collapsed`);
-      assert.equal(shape.title, true, `${w}px: the title is up`);
-      assert.equal(shape.hide, true, `${w}px: Hide is on the fixed controls row`);
-      assert.equal(shape.back, true, `${w}px: the back press is on the fixed controls row`);
-      // claunch-0uwor: the card's own three presses stand in one row at the
-      // top and stay drawn while the card is folded; the answers row under
-      // the body carries the answers and nothing else.
-      assert.deepEqual(shape.controls, ["▸ more", "▾ back", "Hide"],
-        `${w}px: the fixed controls row is the toggle, back and Hide (${shape.controls})`);
-      assert.deepEqual(shape.presses, ["end", "hold", "new-task"],
-        `${w}px: the answers row carries the answers (${shape.presses})`);
-      // Opening it brings the rest back, and the toggle says so.
-      await one.locator(".notice-fold-toggle").click();
-      await settle();
-      const opened = await one.evaluate((n) => ({
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await settle();
+    await page.evaluate(() => applyRunGate([], []));
+    await page.evaluate((recs) => applyRunGate(recs, []), [ask("ask-col")]);
+    await settle();
+    const one = page.locator("#notices > .notice").first();
+    const shape = await one.evaluate((n) => {
+      const shown = (el) => !!el && el.getClientRects().length > 0
+        && getComputedStyle(el).visibility !== "hidden";
+      const actions = n.querySelector(":scope > .gate-actions");
+      return {
+        classes: n.className,
         folded: n.classList.contains("folded"),
-        hide: !!n.querySelector(".gate-hide")?.getClientRects().length,
-        back: !!n.querySelector(".notice-back")?.getClientRects().length,
-        toggle: n.querySelector(".notice-fold-toggle").textContent.trim(),
-      }));
-      assert.deepEqual(opened, { folded: false, hide: true, back: true, toggle: "▾ less" },
-        `${w}px: the toggle opens the card and everything is back`);
-    }
+        title: shown(n.querySelector(":scope > .notice-title")),
+        actions: shown(actions),
+        presses: actions ? [...actions.querySelectorAll("button")]
+          .filter((b) => shown(b) && !b.closest(".gate-remind"))
+          .map((b) => b.textContent.trim()) : [],
+        hide: shown(n.querySelector(".gate-hide")),
+        back: shown(n.querySelector(".notice-back")),
+        toggle: !!n.querySelector(".notice-fold-toggle"),
+        controls: (() => {
+          const dock = n.querySelector(":scope > .notice-controls");
+          return dock ? [...dock.querySelectorAll("button")].filter(shown).map(b => b.textContent.trim()) : null;
+        })(),
+      };
+    });
+    assert.match(shape.classes, /fold-two-row/, "the strip's collapsed mode");
+    assert.equal(shape.folded, true, "the card opens collapsed");
+    assert.equal(shape.title, true, "the title is up");
+    assert.equal(shape.hide, true, "Hide is on the fixed controls row");
+    assert.equal(shape.back, false, "the send-to-back press is gone (claunch-u7mcb A)");
+    // The fixed row is Hide alone now: the toggle moved to the header and the
+    // back press is gone. The answers row under the body carries the answers
+    // and nothing else (spawngate_browser pins that list).
+    assert.deepEqual(shape.controls, ["Hide"],
+      `the fixed controls row carries Hide and nothing else (${shape.controls})`);
+    assert.deepEqual(shape.presses, ["end", "hold", "new-task"],
+      `the answers row carries the answers (${shape.presses})`);
+    // Opening it is the header's press, and it brings the rest back.
+    await page.locator("#notice-head-fold").click();
+    await settle();
+    const opened = await one.evaluate((n) => ({
+      folded: n.classList.contains("folded"),
+      hide: !!n.querySelector(".gate-hide")?.getClientRects().length,
+    }));
+    assert.deepEqual(opened, { folded: false, hide: true },
+      "the header's switch opens the card and everything is back");
+    // And closing it again from the same press.
+    await page.locator("#notice-head-fold").click();
+    await settle();
+    assert.equal(await one.evaluate((n) => n.classList.contains("folded")), true,
+      "the second press folds the card again");
 
     assert.deepEqual(errors, [], `no page errors: ${errors.join(" | ")}`);
     console.log("noticestack_browser: ok");

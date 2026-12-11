@@ -208,10 +208,15 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
     const heldCard = page.locator('.notice.spawn-gate', { hasText: 'waiting for the form' });
     await spawnCard.waitFor();
     // A card above the fold threshold opens folded — the presses stay up,
-    // the brief hides behind the toggle (claunch-qf41a). Expand every card
-    // before reading the body text the assertions below pin.
+    // the brief hides behind the fold (claunch-qf41a). Expand every card
+    // before reading the body text the assertions below pin. The press is the
+    // HEADER's switch now (claunch-u7mcb A): the cards have no toggle of
+    // their own, one press opens the whole strip.
     await page.evaluate(() => new Promise(done => {
-      for (const t of document.querySelectorAll(".notice .notice-fold-toggle")) t.click();
+      if (!noticeFoldDefaultExpanded()) {
+        noticeFoldDefaultSet(true);
+        noticeFoldScan();
+      }
       requestAnimationFrame(() => requestAnimationFrame(done));
     }));
     const spawnText = await spawnCard.innerText();

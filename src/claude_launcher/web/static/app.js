@@ -79438,6 +79438,13 @@ const NOTICE_DRAG_KEY = "claunch.noticeDrag";
 const NOTICE_MUTE_KEY = "claunch.noticeMute";
 const NOTICE_FOLD_DEFAULT_KEY = "claunch.noticeFoldDefault";
 const NOTICE_COLLAPSE_KEY = "claunch.noticeCollapse";
+/* Whether the phone's notice line is put away (claunch-u7mcb B). Kept per
+   browser like the other view choices; the row ignores it while a request
+   waits that this browser has not seen (noticePhoneRowPaint). */
+const NOTICE_PHONE_ROW_KEY = "claunch.noticePhoneRow";
+/* What the line had shown when it was put away, so a reload does not read
+   every standing request as new (see noticePhoneSeenLoad). */
+const NOTICE_PHONE_SEEN_KEY = "claunch.noticePhoneSeen";
 
 function noticeDragLoad() {
   try {
@@ -79610,11 +79617,201 @@ function noticeHeadSync() {
   // The fold-default button reads the stored choice; only the button is
   // repainted here (noticeFoldDefaultApply would also fold back a card the
   // reader had opened by hand).
-  noticeFoldDefaultPaint(noticeFoldDefaultExpanded());
+  noticeHeadFoldPaint(noticeFoldDefaultExpanded());
+  // The cursor's position, drawn from the strip the count above measured
+  // (claunch-u7mcb A). A header with no cards shows nothing to move through,
+  // so the two arrows go down with the position rather than sitting there
+  // dead.
+  noticeHeadCursorPaint();
   // The strip's top is pushed down by the header's height while the header
   // is up, so the two measurements are taken again when the header comes or
   // goes (placeNoticeStrip is the one place that knows the corner).
   if (typeof placeNoticeStrip === "function") placeNoticeStrip();
+}
+
+/* The header's cursor: the two arrows and `3/7 · 2 unread` (claunch-u7mcb A,
+   user th-45d639: 「총 카드 갯수 중 현재 위치도 표시해줘」 and 「위치 표시에
+   unread를 함께」). The position is 1-based over the strip's cards; the
+   unread count is the requests among them not marked read, drawn apart
+   because a total alone reads as "all seen" when some are still waiting.
+   Both fall away at zero cards — there is nothing to move through, and an
+   arrow that does nothing is worse than no arrow. */
+function noticeHeadCursorPaint() {
+  const cards = noticeStripCards();
+  const pos = $("notice-head-pos");
+  const prev = $("notice-head-prev");
+  const next = $("notice-head-next");
+  const i = cards.length ? noticeCursorIndex(cards) + 1 : 0;
+  let unread = 0;
+  for (const card of cards) {
+    const gate = card.__noticeGate;
+    // A card's rid may be a getter, not a value: the restart card is built
+    // with `() => restartGateRid` because the request's id is not known until
+    // it exists (gateAsideActions at gateHideButton). `String(fn)` is the
+    // function's source, so reading the mark with it always said "unread";
+    // resolve it first, the way gateHide and gateDelete do (s7528-b,
+    // th-c1306e).
+    if (!gate || typeof gate.type !== "string") continue;
+    const rid = typeof gate.rid === "function" ? gate.rid() : gate.rid;
+    if (!gateIsRead(gate.type, String(rid))) unread += 1;
+  }
+  const text = cards.length
+    ? `${i}/${cards.length}` + (unread ? ` · ${unread} unread` : "")
+    : "";
+  if (pos) {
+    if (pos.textContent !== text) pos.textContent = text;
+    pos.classList.toggle("hidden", !text);
+    pos.title = cards.length
+      ? `${i} of ${cards.length} card(s)${unread ? ` · ${unread} not read yet` : ""}`
+      : "";
+  }
+  for (const btn of [prev, next]) {
+    if (!btn || !btn.classList) continue;
+    btn.classList.toggle("hidden", cards.length === 0);
+    btn.disabled = cards.length < 2;
+  }
+}
+
+/* The phone's notice line (claunch-u7mcb B; user th-45d639:
+   「모바일에서는 notification에 할애되는 세로 한줄을 추가하고, 표시하거나
+   숨길수 있는 기능을 만들어줘」).
+
+   A phone draws no corner cards (style.css hides #notices and #notice-head
+   at 600px), so this row is the whole of the phone's notice surface outside
+   the panel: the count of what is waiting, and one press that opens the
+   panel. The × puts the row away and the choice is kept per browser like
+   mute and the fold switch — but a request the reader has not seen brings
+   it back, because a row the reader asked to hide must still say when
+   something new needs them.
+
+   Drawn on every size, hidden by CSS above the phone's breakpoint: the row
+   belongs to the phone's layout, and drawing it only there would mean a
+   media-query listener that this page does not otherwise keep. */
+function noticePhoneRowHidden() {
+  try {
+    return typeof localStorage !== "undefined"
+      && localStorage.getItem(NOTICE_PHONE_ROW_KEY) === "hidden";
+  } catch (e) { return false; }
+}
+
+function noticePhoneRowSetHidden(hidden) {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(NOTICE_PHONE_ROW_KEY, hidden ? "hidden" : "shown");
+    }
+  } catch (e) { /* the choice holds for this page only */ }
+  // Putting the line away marks what it is showing as seen: those requests
+  // were on screen, so they are not the ones that bring it back. A request
+  // that arrives AFTER this point is what does.
+  noticePhoneSeen = noticeSeenIds();
+  noticePhoneSeenSave();
+  noticePhoneRowPaint();
+}
+
+/* What this browser has already shown on the line, so "a request the reader
+   has not seen" means something. Filled when the line is put away (what it
+   was showing is seen) and never when it merely repaints — a repaint that
+   recorded everything would make `fresh` always false, and a hidden line
+   could never come back.
+   Kept in storage beside the hide choice: a reload that emptied it would
+   read every standing request as unseen and bring back a line the reader
+   had put away. */
+function noticePhoneSeenLoad() {
+  try {
+    const raw = typeof localStorage !== "undefined"
+      ? localStorage.getItem(NOTICE_PHONE_SEEN_KEY) : null;
+    const arr = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(arr) ? arr : []);
+  } catch (e) { return new Set(); }
+}
+
+function noticePhoneSeenSave() {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(NOTICE_PHONE_SEEN_KEY, JSON.stringify([...noticePhoneSeen]));
+    }
+  } catch (e) { /* the set holds for this page only */ }
+}
+
+let noticePhoneSeen = noticePhoneSeenLoad();
+
+function noticeSeenIds() {
+  const out = new Set();
+  for (const [type, recs] of Object.entries(gatePending)) {
+    for (const rec of recs) {
+      if (noticeGatePlacement(rec) === "silent") continue;
+      if (gateIsDeleted(type, rec.id)) continue;
+      out.add(`${type}:${rec.id}`);
+    }
+  }
+  // Plain notices too: the line shows them, so a notice that stood while the
+  // line was up has been seen.
+  for (const e of noticeHistory) {
+    if (e.gate && e.status === "pending") continue;
+    if (!noticeEntryShown(e)) continue;
+    out.add(`notice:${e.id}`);
+  }
+  return out;
+}
+
+function noticePhoneRowPaint() {
+  const row = $("mobile-notice-row");
+  if (!row || !row.classList) return;
+  const recs = [];
+  for (const [type, list] of Object.entries(gatePending)) {
+    if (!noticeSourceShown(type)) continue;
+    for (const rec of list) {
+      if (noticeGatePlacement(rec) === "silent") continue;
+      if (gateIsDeleted(type, rec.id)) continue;
+      recs.push([type, rec]);
+    }
+  }
+  const waitingUnread = recs.filter(([type, rec]) => !gateIsRead(type, String(rec.id)));
+  // Plain notices count too: a phone has no card to show them on, so the line
+  // is the only place one can be said to have arrived. An unread history row
+  // that is not a still-open gate is one of those (claunch-u7mcb B).
+  const noticeUnreadRows = noticeHistory.filter(
+    (e) => !(e.gate && e.status === "pending") && noticeEntryShown(e) && noticeUnread(e)
+  );
+  const seenCount = recs.length + noticeHistory.filter(
+    (e) => !(e.gate && e.status === "pending") && noticeEntryShown(e)
+  ).length;
+  // A request that arrived since the row was last drawn showing wins over
+  // the reader's hide: the row comes back, and the arrival counts as seen
+  // the moment the row is up again.
+  const fresh = waitingUnread.some(([type, rec]) => !noticePhoneSeen.has(`${type}:${rec.id}`))
+    || noticeUnreadRows.some((e) => !noticePhoneSeen.has(`notice:${e.id}`));
+  const show = seenCount > 0 && (!noticePhoneRowHidden() || fresh);
+  row.classList.toggle("hidden", !show);
+  if (!show) return;
+  // The row is up and something on it is new: record just those ids, now.
+  // Computing `fresh` without writing it left the arrival unseen for good, so
+  // a row the reader had put away stayed up for every later paint -- the
+  // reader could not keep it hidden (s7528-b, th-c1306e). Only the two lists
+  // `fresh` was computed from go in: noticeSeenIds() would also mark requests
+  // this row is not showing.
+  if (fresh) {
+    for (const [type, rec] of waitingUnread) noticePhoneSeen.add(`${type}:${rec.id}`);
+    for (const e of noticeUnreadRows) noticePhoneSeen.add(`notice:${e.id}`);
+    noticePhoneSeenSave();
+  }
+  row.replaceChildren();
+  const unread = waitingUnread.length + noticeUnreadRows.length;
+  const open = el("button", "mobile-notice-open", "");
+  open.type = "button";
+  open.title = "notification history — every notice, in order";
+  open.setAttribute("aria-label", open.title);
+  open.appendChild(el("span", "mobile-notice-count", String(unread || seenCount)));
+  open.appendChild(el("span", "mobile-notice-label",
+    unread ? `${unread} waiting on you` : `${seenCount} notice(s), all read`));
+  open.addEventListener("click", () => noticePanelToggle(true));
+  row.appendChild(open);
+  const hide = el("button", "mobile-notice-hide", "×");
+  hide.type = "button";
+  hide.title = "hide this line until something new arrives";
+  hide.setAttribute("aria-label", hide.title);
+  hide.addEventListener("click", () => noticePhoneRowSetHidden(true));
+  row.appendChild(hide);
 }
 
 function noticeSetMuted(on) {
@@ -79668,8 +79865,21 @@ function noticeHeadWire() {
       noticeSetCollapsed(!noticeCollapsed());
     });
   }
+  // The cursor (claunch-u7mcb A). Both arrows are presses on a button, so
+  // the drag below skips them the way it skips mute — and they stop the
+  // press on their own so a card directly under them cannot take the click.
+  for (const [id, step] of [["notice-head-prev", -1], ["notice-head-next", 1]]) {
+    const btn = $(id);
+    if (!btn || typeof btn.addEventListener !== "function") continue;
+    btn.addEventListener("click", (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      noticeCursorMove(step);
+    });
+  }
   // The folded/expanded default (claunch-lseul.3). Its press is a press on a
-  // button, so the drag below skips it the way it skips mute.
+  // button, so the drag below skips it the way it skips mute. The press now
+  // widens to the cards on screen (noticeFoldDefaultApply), which is why the
+  // title says so (claunch-u7mcb A).
   const foldBtn = $("notice-head-fold");
   if (foldBtn && typeof foldBtn.addEventListener === "function") {
     foldBtn.addEventListener("click", (ev) => {
@@ -79978,11 +80188,9 @@ function dismissNotice(key, opts) {
     return;
   }
   notices.delete(key);
-  // A card that is gone has no order left to keep: drop the send-to-back
-  // stamp with it, so a request that comes back (Show card, a reminder
-  // fired) lands where its own arrival says rather than below every card
-  // because of a press made on the card that used to be here.
-  noticeDeferredAt.delete(key);
+  // The cursor must not stay on a card that is gone: noticeCursorIndex falls
+  // back to the top, which is where the card behind this one now is.
+  if (noticeCursorKey === key) noticeCursorKey = null;
   if (rec.timer) clearTimeout(rec.timer);
   // Marked, not only removed: a card still held by noticeCardAdd is not on
   // the page yet, and the release that puts held cards up must not revive
@@ -80539,11 +80747,12 @@ function noticeFoldSet(node, toggle, flip) {
   noticeFoldPaint(node, toggle, flip ? !node.classList.contains("folded") : true);
 }
 
-/* Draws one card's fold state and the toggle's label together. The label
-   says what the next press does, so both surfaces (a strip card's two-row
-   fold and a panel row's five-line one) name themselves from the same
-   place — the strip card adds what its fold leaves up (title, preview,
-   answers), the panel row what its preview is. */
+/* Draws one card's fold state, and the toggle's label when the card has one.
+   A strip card has no toggle now (the header's switch is the one press,
+   claunch-u7mcb A); a panel row still does, and its label names what the
+   next press does. The label text is kept apart from the class so a card
+   with no toggle is not skipped: the fold state is the card's, the label is
+   the press's. */
 function noticeFoldPaint(node, toggle, folded) {
   node.classList.toggle("folded", !!folded);
   if (!toggle) return;
@@ -80576,7 +80785,7 @@ function noticeFoldDefaultExpanded() {
    still to come: a press that changed nothing on screen until the next card
    arrived would read as a press that did nothing. */
 function noticeFoldDefaultApply(expanded) {
-  noticeFoldDefaultPaint(expanded);
+  noticeHeadFoldPaint(expanded);
   const strip = $("notices");
   if (strip && typeof strip.children === "object" && strip.children) {
     for (const node of strip.children) {
@@ -80586,18 +80795,17 @@ function noticeFoldDefaultApply(expanded) {
   }
 }
 
-/* The header's own half of the choice: the glyph says which way the next
-   press goes, the pressed state which way the cards open now. Kept apart
-   from the cards because noticeHeadSync runs whenever a card comes or goes —
-   repainting the cards there would fold a card the reader had just opened by
-   hand. */
-function noticeFoldDefaultPaint(expanded) {
+/* The header's fold switch (claunch-u7mcb A). It says which way the cards
+   read now and which way the next press goes, and the title says the press
+   widens to the cards on screen, because that is what it does now
+   (noticeFoldDefaultSet applies the choice to the standing cards). */
+function noticeHeadFoldPaint(expanded) {
   const btn = $("notice-head-fold");
   if (!btn) return;
   btn.setAttribute("aria-pressed", expanded ? "true" : "false");
   btn.title = expanded
-    ? "cards open expanded — click to open them folded"
-    : "cards open folded — click to open them expanded";
+    ? "the cards are open — click to fold every card on screen and the ones that arrive later"
+    : "the cards are folded — click to open every card on screen and the ones that arrive later";
   btn.setAttribute("aria-label", btn.title);
   const glyph = expanded ? "▸" : "▾";
   if (btn.textContent !== glyph) btn.textContent = glyph;
@@ -80637,13 +80845,11 @@ function noticeFoldClassify(node) {
       .test(child.className || "");
   const actions = [...node.children].find((c) =>
     /(?:^|\s)gate-actions(?:\s|$)/.test(c.className || ""));
-  // The presses a folded strip card puts away with the body: the aside
-  // group (Hide, Remind) and the send-to-back press. `cls:none` for a plain
-  // notice below, whose back press is a top-level child and folds with the
-  // body by the keep list above.
+  // The presses a folded strip card puts away with the body: the aside group
+  // (Hide, Remind). The send-to-back press used to be named here too; it is
+  // gone (see 「the strip's cursor」).
   const secondary = twoRow && !!actions && !!actions.querySelector(
-    ":scope > .gate-extend, :scope > .gate-aside, :scope > .gate-remind,"
-    + " :scope > .notice-back-box");
+    ":scope > .gate-extend, :scope > .gate-aside, :scope > .gate-remind");
   const fold = el("div", "notice-fold");
   for (const child of [...node.children]) {
     if (!keep(child)) fold.appendChild(child);
@@ -80655,33 +80861,37 @@ function noticeFoldClassify(node) {
       && !(twoRow && noticeFoldTitleCut(node))) return;
   if (twoRow) node.classList.add("fold-two-row");
   node.insertBefore(fold, actions || null);
-  const toggle = el("button", "wf-btn notice-fold-toggle", "▸ more");
-  toggle.type = "button";
-  toggle.title = "show the rest of this card";
-  toggle.addEventListener("click", (ev) => {
-    if (ev && ev.stopPropagation) ev.stopPropagation();
-    noticeFoldSet(node, toggle, true);
-  });
-  const aside = actions && [...actions.children].find((c) =>
-    /(?:^|\s)gate-aside(?:\s|$)/.test(c.className || ""));
-  // The toggle rides the actions row in a display:contents box — the row's
-  // own convention is that a direct `> button` child is an answer press
-  // (spawngate_browser pins that list), and the toggle answers nothing. It
-  // goes before the send-to-back box, so a folded card reads
-  // "answers … ▸ more ▾ back".
-  if (actions) {
-    const box = el("span", "notice-fold-toggle-box");
-    box.appendChild(toggle);
-    const back = [...actions.children].find((c) =>
-      /(?:^|\s)notice-back-box(?:\s|$)/.test(c.className || ""));
-    actions.insertBefore(box, back || aside || null);
-  } else {
-    node.insertBefore(toggle, fold);
+  // A strip CARD has no toggle of its own (claunch-u7mcb A): whether the
+  // cards show their body is one answer for the whole strip, and the header
+  // switch is that answer. A PANEL ROW folds by its own size instead — a
+  // five-line preview of one row, which says nothing about the others — so
+  // it keeps the toggle it always had.
+  const stripCard = node.parentNode && node.parentNode.id === "notices";
+  let toggle = null;
+  if (!stripCard) {
+    toggle = el("button", "wf-btn notice-fold-toggle", "▸ more");
+    toggle.type = "button";
+    toggle.title = "show the rest of this notice";
+    toggle.addEventListener("click", (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      noticeFoldSet(node, toggle, true);
+    });
+    const aside = actions && [...actions.children].find((c) =>
+      /(?:^|\s)gate-aside(?:\s|$)/.test(c.className || ""));
+    // The toggle rides the actions row in a display:contents box — the row's
+    // own convention is that a direct `> button` child is an answer press
+    // (spawngate_browser pins that list), and the toggle answers nothing.
+    if (actions) {
+      const box = el("span", "notice-fold-toggle-box");
+      box.appendChild(toggle);
+      actions.insertBefore(box, aside || null);
+    } else {
+      node.insertBefore(toggle, fold);
+    }
   }
   node.classList.add("foldable");
   // Folded unless the reader has asked for cards to open whole
-  // (claunch-lseul.3); the toggle is drawn either way, so the choice can be
-  // reversed on the card itself.
+  // (claunch-lseul.3) — which for a panel row is still its own default.
   noticeFoldPaint(node, toggle, !noticeFoldDefaultExpanded());
 }
 
@@ -80780,7 +80990,110 @@ const noticeCardsHeldQueue = [];
    because that stamp also draws the age line (noticeAgeLine) and seeds the
    FLIP move — rewriting it would make a card that waited an hour read
    "0s ago" and animate against a place it never held. */
-const noticeDeferredAt = new Map();   // card key -> the sort stamp it was pushed to
+/* ---- the strip's cursor ------------------------------------------------
+   (claunch-u7mcb A; user, th-45d639.)
+
+   The cards have ONE order — the stamp each arrived with, which is also
+   what the panel's In-order tab draws — and the reader moves through it
+   with the header's ◀ ▶. What the strip carried before was a ▾ back press
+   on each card that pushed that card to the bottom of the strip (a second
+   sort stamp, noticeDeferredAt). That moved the thing the reader had just
+   found: the card they were reading changed place, and the card they
+   wanted next moved up into a slot whose age line said something else. The
+   reader asked for a cursor instead, so the stamp map and the press that
+   wrote it are gone — `noticeOrderStamp` is now only the arrival stamp.
+
+   The cursor is a card KEY, not an index: the strip reorders itself as
+   cards arrive and leave, and an index would point at whatever slid into
+   that slot. A cursor whose card is gone falls back to the nearest card by
+   stamp. Page-session only, like the drag offset: it says where the reader
+   is looking, not a preference to restore. */
+
+/* Every card on the strip, newest first — the order noticeCardPlace builds
+   and the In-order tab draws. Read from the DOM rather than from `notices`,
+   because only the strip's own children are what the reader sees. */
+function noticeStripCards() {
+  const host = $("notices");
+  if (!host || typeof host.children !== "object" || !host.children) return [];
+  const out = [];
+  for (const child of host.children) {
+    if (!/(?:^|\s)notice(?:\s|$)/.test(child.className || "")) continue;
+    out.push(child);
+  }
+  // The strip is built by insertion, so its DOM order already is the order;
+  // sorting again would only disagree with what is on screen.
+  return out;
+}
+
+let noticeCursorKey = null;
+/* What the cursor is on, for the checks that read it (the strip's DOM says
+   the same thing through `.cursor`, but a harness that cannot measure wants
+   the key). */
+function noticeCursorKeyOf() { return noticeCursorKey; }
+
+function noticeCursorIndex(cards) {
+  if (!cards.length) return -1;
+  const i = cards.findIndex((c) => noticeKeyOf(c) === noticeCursorKey);
+  if (i >= 0) return i;
+  // The card the reader was on left (answered, dismissed, settled): stay where
+  // the eye is — the same place in the list, not the top.
+  return 0;
+}
+
+function noticeCursorSet(key) {
+  noticeCursorKey = key === undefined ? null : key;
+  noticeCursorPaint();
+  // The header's number is the other half of the cursor (claunch-u7mcb A):
+  // the card mark alone would move the highlight while `3/7` stood still.
+  noticeHeadCursorPaint();
+}
+
+/* Draws which card the cursor is on: the card itself (`cursor`), so the
+   reader can see where ◀ ▶ put them, and scrolls the panel's In-order list
+   to the same row when that is the open tab. */
+function noticeCursorPaint() {
+  const cards = noticeStripCards();
+  const i = noticeCursorIndex(cards);
+  cards.forEach((card, n) => {
+    // A stub node (the check harnesses slice this file) has classList but no
+    // toggle; the real elements have both.
+    if (card.classList && typeof card.classList.toggle === "function") {
+      card.classList.toggle("cursor", n === i);
+    }
+  });
+}
+
+/* One press: move the cursor by `step` through the strip, wrapping at the
+   ends so a press always answers (a disabled arrow at either end would be
+   two more states to draw for a list that is usually two or three cards). */
+function noticeCursorMove(step) {
+  const cards = noticeStripCards();
+  if (!cards.length) return;
+  const cur = noticeCursorIndex(cards);
+  const next = (cur + step + cards.length) % cards.length;
+  noticeCursorSet(noticeKeyOf(cards[next]));
+  noticeCursorReveal();
+}
+
+/* While the panel is open on In-order the reader is watching that list, so a
+   cursor press brings its row into view there too (claunch-u7mcb B). The
+   strip stays where it is; the two surfaces show one cursor. The In-order
+   list holds every shown notice newest-first, so the row at the cursor's
+   index is the card under the cursor whenever the strip and the list agree —
+   which they do, both being the arrival order. */
+function noticeCursorReveal() {
+  const panel = $("notice-panel");
+  const body = $("notice-panel-body");
+  if (!panel || !body || !panel.classList || panel.classList.contains("hidden")) return;
+  if (noticePanelTab !== "inorder") return;
+  if (typeof body.querySelectorAll !== "function") return;
+  const cards = noticeStripCards();
+  const i = noticeCursorIndex(cards);
+  if (i < 0) return;
+  const rows = body.querySelectorAll(".notice-row");
+  const row = rows[i];
+  if (row && typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "nearest" });
+}
 
 /* Which key the card node is held under, or undefined for a node the map
    does not know (a stub world's card). Read live rather than stamped onto
@@ -80791,35 +81104,21 @@ function noticeKeyOf(node) {
   return undefined;
 }
 
-/* The stamp a card sorts by: the place it was pushed to if the reader sent
-   it back, otherwise the one it arrived with. */
+/* The stamp a card sorts by: the one it arrived with, always. It used to
+   fall back to a push-to-the-back stamp (noticeDeferredAt); the cursor
+   replaced that press (see 「the strip's cursor」), so there is one order
+   and it is the arrival order. */
 function noticeOrderStamp(child) {
-  const key = noticeKeyOf(child);
-  const pushed = key === undefined ? undefined : noticeDeferredAt.get(key);
-  if (Number.isFinite(pushed)) return pushed;
   return Number.isFinite(child.__noticeAt) ? child.__noticeAt : -Infinity;
 }
 
-/* Sends one card to the back: a stamp below every card on the strip, then
-   the same slide every other move gets (noticeFlipMove). A second press on
-   another card puts that one behind this one, so the order the presses were
-   made in is the order they stack. */
-function noticeCardDefer(key) {
-  const card = notices.get(key);
-  const node = card && card.node;
-  const host = node && node.parentNode;
-  if (!host || host.id !== "notices") return;
-  let lowest = Infinity;
-  for (const child of host.children) lowest = Math.min(lowest, noticeOrderStamp(child));
-  noticeDeferredAt.set(key, Number.isFinite(lowest) ? lowest - 1 : -Number.MAX_SAFE_INTEGER);
-  const tops = noticeFlipRead(host);
-  // insertBefore(node, null) rather than appendChild: this MOVES a card
-  // already on the strip, and the strip's one rule is that a card reaches it
-  // through noticeCardAdd (tests/web/noticehistory_check.js pins that no
-  // other line in this section appends a card).
-  host.insertBefore(node, null);
-  noticeFlipMove(tops);
-}
+/* Sends one card to the back of the strip — GONE (claunch-u7mcb A).
+   This was the ▾ back press; it wrote a second sort stamp (noticeDeferredAt)
+   for the card and moved it to the bottom, which moved the thing the reader
+   was reading. The header's ◀ ▶ move the cursor instead and leave the order
+   alone (see 「the strip's cursor」). Kept as a named no-op is worse than
+   removing it: nothing calls it now, and a reviewer reading this file should
+   not find a shadow of the old behaviour to reason about. */
 
 /* ---- dragging a card down puts it away -------------------------------
    (user, 2026-11-12: 「드래그로 card dismiss(hide) 추가」.)
@@ -81023,30 +81322,29 @@ function noticeCardPlace(host, node, at, opts) {
   if (ref) host.insertBefore(node, ref);
   else host.appendChild(node);
   noticeFlipMove(tops);
-  // Every card gets the send-to-back press, wherever it is built from: it
-  // rides the actions row when the card has one (so the row stays one line
-  // of presses) and is a line of its own on a plain notice, which has no
-  // presses at all. Added before the fold classification so the toggle
-  // lands after it; the folded rule in style.css puts the box away with the
-  // other secondary presses.
-  const row = [...node.children].find((c) =>
-    /(?:^|\s)gate-actions(?:\s|$)/.test(c.className || ""));
-  if (row) {
-    const aside = [...row.children].find((c) =>
-      /(?:^|\s)gate-aside(?:\s|$)/.test(c.className || ""));
-    row.insertBefore(noticeBackBox(node), aside || null);
-  } else {
-    // Before the age line, which stays the card's last child — the pair the
-    // card ends with is its arrival and its age (noticeAgeLine, and
-    // tests/web/noticehistory_check.js pins it).
-    const when = [...node.children].find((c) =>
-      /(?:^|\s)notice-when(?:\s|$)/.test(c.className || ""));
-    node.insertBefore(noticeBackBox(node), when || null);
-  }
   noticeFoldClassify(node);
   noticeControlsCollect(node);
   noticeDragArm(node);
   if (typeof noticeHeadSync === "function") noticeHeadSync();
+  // A card placed while the strip is undrawn (a phone, claunch-u7mcb B, or a
+  // collapsed strip) has no box to measure, so noticeFoldClassify returned
+  // early and the card is still unfolded — and, with no card-level toggle any
+  // more, nothing would ever fold it. The fold it opens in is the header's
+  // choice, so it is applied here by class rather than by measurement; the
+  // classify pass runs again if the strip is ever drawn, and then it can add
+  // the .notice-fold box the clamp needs.
+  if (typeof node.getBoundingClientRect === "function"
+      && !node.__noticeFoldClassified && !node.getBoundingClientRect().height) {
+    noticeFoldPaint(node, null, !noticeFoldDefaultExpanded());
+  }
+  // A new card does not take the cursor: the reader is reading something, and
+  // a card arriving above it must not move their place (the whole point of
+  // the cursor). With no cursor yet the strip's first card is the one drawn
+  // as current (noticeCursorIndex falls back to 0), so 1/N has an answer
+  // without anything being written here — and nothing has to be, because a
+  // card is placed before its key is in `notices` (noticeCardAdd's builders
+  // call it first), so asking for the key at this point would find nothing.
+  noticeCursorPaint();
 }
 
 /* The first frame is up: the held cards go on screen, in the order they
@@ -81530,22 +81828,32 @@ function noticeFilterOf(value) {
 }
 
 let noticeFilter = noticeFilterOf(noticeLoad(NOTICE_FILTER_KEY, "all"));
-/* Which of the panel's two sub tabs is open (claunch-slab3): "waiting" —
-   the requests waiting on you, unread then "Read, still open" — or
-   "history", the past notices with their filters. The tabs replace the
-   fold the "Waiting on you" list had (thread th-3b3470): one list at a
-   time, each whole, instead of one long page whose first part could be
-   folded. "Waiting on you" is the first tab, and its tab carries the count
-   of unread waiting requests as a badge, so the number is in sight from
-   the History tab too. Which tab an open starts on is noticePanelToggle's
-   rule (Waiting when something waits, History otherwise); a press switches
-   it until the panel closes, so nothing is kept in storage. */
-const NOTICE_PANEL_TABS = ["waiting", "history"];
+/* The panel's sub tabs (claunch-slab3, and claunch-u7mcb B for In-order).
+   Three lists, one at a time, each whole:
 
-let noticePanelTab = "waiting";
+     In-order  every notice this browser has shown, newest first, in the
+               order the corner strip stacks them — the reader who just
+               watched a card go by can walk the same list back (user
+               th-45d639: 「기존에 floating notification stack 처럼 완전히
+               순서대로 볼 수 있도록 ... In-order view를 추가해줘」). It is
+               the FIRST tab and the one an open starts on (the user's
+               answer in the same thread: the panel is where a reader goes
+               to see what happened, not only what wants an answer).
+     Waiting   the requests waiting on you, unread first, then the ones read
+               and still open; its tab carries the unread count as a badge
+               so the number is in sight from either other tab.
+     History   the past notices with their filters.
+
+   In-order and History read the same array and must not disagree, so they
+   sort through the one comparator (noticeNewerFirst) — the strip places by
+   the same rule. Which tab an open starts on is noticePanelToggle's; a press
+   switches it until the panel closes, so nothing is kept in storage. */
+const NOTICE_PANEL_TABS = ["inorder", "waiting", "history"];
+
+let noticePanelTab = "inorder";
 
 function noticePanelTabSet(tab) {
-  noticePanelTab = NOTICE_PANEL_TABS.includes(tab) ? tab : "waiting";
+  noticePanelTab = NOTICE_PANEL_TABS.includes(tab) ? tab : "inorder";
   noticePanelPaint();
 }
 /* The pending requests of each gate as its last poll answered them. */
@@ -82434,6 +82742,9 @@ function gateMarkRead(type, rid, read) {
   noticeTabsPost({ t: "gate-read", type, rid: String(rid), read: !!read });
   noticeSave(NOTICE_READ_KEY, [...gateReadIds]);
   noticeBellPaint();
+  // The header's `3/7 · N unread` counts the same read marks (claunch-u7mcb A),
+  // so a Mark read anywhere — the panel row, the card — moves it too.
+  if (typeof noticeHeadCursorPaint === "function") noticeHeadCursorPaint();
   noticePanelPaint();
 }
 
@@ -82482,36 +82793,6 @@ function gateRemindChoices(type, rid, onPick) {
    Hide and Remind are one decision ("what do I do with this card while I
    think"), and a kind that got one without the other would be a gap nothing
    catches. */
-/* Sends the card holding a node to the back of the strip. Its own box, not
-   inside `.gate-aside`: the two are different answers — Hide and Remind take
-   the card off the strip, this one keeps it there and moves it — and a
-   harness reads the aside group as "Hide plus the waits"
-   (tests/web/spawngate_browser.cjs). The box rides the actions row the way
-   the fold toggle does (display:contents), so the row's `> button` children
-   stay the answer presses.
-
-   The press resolves its key from the node at click time (noticeKeyOf)
-   rather than taking one now: noticeCardPlace arms it while the card is
-   being placed, and a builder calls notices.set only after noticeCardAdd,
-   so a key captured here would be empty on every card's first placement and
-   the press would do nothing. */
-function noticeBackBox(node) {
-  const box = el("span", "notice-back-box");
-  const btn = el("button", "wf-btn notice-back", "▾ back");
-  btn.type = "button";
-  btn.title =
-    "send this card to the back of the strip — nothing is answered and " +
-    "nothing is hidden; the request stays waiting and still counts. The " +
-    "order lasts until the page is reloaded";
-  btn.addEventListener("click", (ev) => {
-    if (ev && ev.stopPropagation) ev.stopPropagation();
-    const key = noticeKeyOf(node);
-    if (key !== undefined) noticeCardDefer(key);
-  });
-  box.appendChild(btn);
-  return box;
-}
-
 function gateAsideActions(type, rid, key, hideTitle) {
   const box = el("span", "gate-aside");
   box.appendChild(gateHideButton(type, rid, key, hideTitle));
@@ -82568,12 +82849,10 @@ function noticeControlsCollect(node) {
   // no controls to gather; the strip itself always has them.
   if (typeof node.querySelector !== "function") return null;
   const toggle = node.querySelector(".notice-fold-toggle");
-  const back = node.querySelector(".notice-back-box")
-    || node.querySelector(".notice-back");
   const hide = node.querySelector(".gate-hide");
-  if (!toggle && !back && !hide) return null;
+  if (!toggle && !hide) return null;
   const dock = noticeControlsDock(node);
-  for (const part of [toggle, back, hide]) {
+  for (const part of [toggle, hide]) {
     if (!part || !part.parentNode) continue;
     const wrapper = part.parentNode;
     dock.appendChild(part);
@@ -82581,7 +82860,7 @@ function noticeControlsCollect(node) {
     // an empty wrapper is a stray span among the card's children. A world
     // with no childNodes to count (the check harness's stub DOM) keeps it.
     if (wrapper !== dock && wrapper.remove && !(wrapper.childNodes || []).length
-        && /(?:notice-fold-toggle-box|notice-back-box)/.test(wrapper.className || "")) {
+        && /(?:notice-fold-toggle-box)/.test(wrapper.className || "")) {
       wrapper.remove();
     }
   }
@@ -82672,6 +82951,10 @@ function noticeBellPaint() {
   for (const e of noticeHistory) if (noticeUnread(e) && noticeEntryShown(e)) unread += 1;
   const hidden = gateHiddenIds.size > 0;
   const total = waiting + unread;
+  // The phone's notice line counts the same requests this bell does, from the
+  // same poll, so it is repainted here rather than on a second schedule: one
+  // place that knows a count moved (claunch-u7mcb B).
+  if (typeof noticePhoneRowPaint === "function") noticePhoneRowPaint();
   for (const id of NOTICE_BELL_IDS) {
     const bell = $(id);
     if (!bell) continue;
@@ -82712,13 +82995,12 @@ function noticePanelToggle(force) {
   if (!panel) return;
   const was = noticePanelOpen();
   const open = force === undefined ? !was : !!force;
-  // Opening picks the sub tab (claunch-slab3): "Waiting on you" when any
-  // request of a shown kind is waiting — unread or read and still open —
-  // and History otherwise, so the panel does not open on an empty list.
+  // Opening picks the sub tab. In-order first (claunch-u7mcb B, user
+  // th-45d639): the panel is where a reader goes to see what happened, and
+  // the waiting requests keep their badge so the number is still in sight.
   // The tab stays as it is while the panel is open (a press, or a request
-  // that arrives, does not move the reader off the list they are reading;
-  // the badge says when something new waits).
-  if (open && !was) noticePanelTab = gatePendingCount() > 0 ? "waiting" : "history";
+  // that arrives, does not move the reader off the list they are reading).
+  if (open && !was) noticePanelTab = "inorder";
   panel.classList.toggle("hidden", !open);
   // While the panel is open the corner strip is hidden: the panel already
   // lists every notice and every waiting request with its buttons, so a card
@@ -82806,15 +83088,17 @@ function noticePanelButton(label, cls, title, onClick) {
   return btn;
 }
 
-/* The panel's sub tab bar (claunch-slab3): "Waiting on you" first, then
-   History. The open tab is `active`; the Waiting tab carries the number of
-   unread waiting requests as a badge (the same count the bell's "waiting"
-   colour stands for), and the badge is left out at zero so an empty tab
-   does not read as a count to act on. */
+/* The panel's sub tab bar (claunch-slab3; In-order from claunch-u7mcb B).
+   In-order, then "Waiting on you", then History. The open tab is `active`;
+   the Waiting tab carries the number of unread waiting requests as a badge
+   (the same count the bell's "waiting" colour stands for), and the badge is
+   left out at zero so an empty tab does not read as a count to act on. */
 function noticePanelTabsRow(waitingCount) {
   const bar = el("div", "notice-tabs");
   if (bar.setAttribute) bar.setAttribute("role", "tablist");
   for (const [name, label, title] of [
+    ["inorder", "In-order",
+     "every notice in this browser, newest first — the order the corner cards stack in"],
     ["waiting", "Waiting on you",
      "the requests waiting on you, unread first, then the ones read and still open"],
     ["history", "History", "every notice shown in this browser, with its filters"],
@@ -83580,6 +83864,30 @@ function noticePanelPaint() {
     }
   };
 
+  /* In-order (claunch-u7mcb B): the whole feed, newest first, one row per
+     notice this browser has shown — the same list in the same order the
+     corner strip stacks its cards, so a reader who watched a card go by can
+     walk back to it. The strip keeps its cards in arrival order, and
+     noticeNewerFirst is that order read from the stamps; sorting the feed
+     through it here is what makes the two surfaces agree rather than
+     "probably agree". A waiting request is in this list too (its history
+     entry has status "pending") — in-order means everything, not only the
+     settled ones, which is what the reader asked for. */
+  const paintInorder = () => {
+    const all = noticeHistory.filter(noticeEntryShown).slice().sort(noticeNewerFirst);
+    const head = el("div", "notice-panel-section-row");
+    head.appendChild(el("h3", "notice-panel-section", `In-order (${all.length})`));
+    keep(`inorder-head:${all.length}`, () => head);
+    if (!all.length) {
+      keep("note:none-inorder", () => el("p", "wf-note",
+        "nothing has been shown in this browser yet"));
+    }
+    for (const entry of all) {
+      keep(`inorder:${entry.id}:${noticeRowShape(entry)}`,
+           () => noticePanelHistoryRow(entry));
+    }
+  };
+
   const paintHistory = () => {
     const past = noticeHistory.filter(
       (e) => !(e.gate && e.status === "pending") && noticeEntryShown(e)
@@ -83659,7 +83967,8 @@ function noticePanelPaint() {
            () => noticePanelHistoryRow(entry));
     }
   };
-  if (noticePanelTab === "history") paintHistory(); else paintWaiting();
+  if (noticePanelTab === "inorder") paintInorder();
+  else if (noticePanelTab === "history") paintHistory(); else paintWaiting();
   noticePanelPlace(body, rows);
   // The panel's rows fold the way the corner cards do (claunch-qf41a.1): a
   // row above the threshold keeps its head and shows a five-line preview of

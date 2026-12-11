@@ -9212,12 +9212,42 @@ body.embed #main { width: 100%; }
   color: #c9d1d9; font-size: 13px; line-height: 1;
 }
 #notice-head-collapse:hover { color: #e6edf3; }
+/* The cursor (claunch-u7mcb A): the two arrows and `3/7 · 2 unread`. The
+   arrows are quiet like the other header presses and grey out at one card,
+   where there is nowhere to go; the position is a small tabular number so it
+   does not wobble as the digits change.
+   The two buttons carry this in their ids, the way every other press in this
+   header is styled -- a class selector here matched nothing and left the
+   arrows at the browser's default button look, with no hover and no disabled
+   colour (s7528-b, th-c1306e). */
+#notice-head-prev,
+#notice-head-next {
+  padding: 0 3px; background: none; border: none; cursor: pointer;
+  color: #c9d1d9; font-size: 11px; line-height: 1;
+}
+#notice-head-prev:hover,
+#notice-head-next:hover { color: #e6edf3; }
+#notice-head-prev:disabled,
+#notice-head-next:disabled { color: #484f58; cursor: default; }
+#notice-head-pos {
+  color: #7d8590; font-size: 10.5px; line-height: 1;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+/* The card the cursor is on: a left edge in the same blue as the count, so
+   the reader can see where ◀ ▶ put them without reading the number. */
+#notices > .notice.cursor { box-shadow: inset 3px 0 0 #1f6feb; }
 #notices.collapsed { display: none; }
 #notice-head.collapsed { width: auto; gap: 5px; padding: 4px 7px; }
 #notice-head.collapsed #notice-head-grip,
 #notice-head.collapsed #notice-head-title,
 #notice-head.collapsed #notice-head-fold,
-#notice-head.collapsed #notice-head-mute { display: none; }
+#notice-head.collapsed #notice-head-mute,
+/* The cursor goes with them (claunch-u7mcb A): collapsed, the strip is
+   undrawn, so there is nothing on screen to move through and the header
+   stays the one small cell it was built to be. */
+#notice-head.collapsed #notice-head-prev,
+#notice-head.collapsed #notice-head-pos,
+#notice-head.collapsed #notice-head-next { display: none; }
 #notice-head.collapsed #notice-head-count { margin-left: 0; order: 2; }
 /* The folded/expanded default (claunch-lseul.3): the reader's answer to "do
    cards open collapsed or whole". It wears the same quiet button as mute,
@@ -9653,21 +9683,46 @@ body.embed #main { width: 100%; }
    the rule is by position. The history panel lists them all. A long body is
    folded shorter here (three lines, NOTICE_FOLD_PHONE_PX in app.js), and an
    unfolded card scrolls inside itself instead of growing past the screen. */
+/* A phone shows no corner cards at all (claunch-u7mcb B; user th-45d639:
+   「모바일에서는 floating notification 없이 notification panel로 통합하자」).
+   The strip used to draw its newest card whole with the next two as
+   narrow edges under it; that still ate the screen for something the
+   panel shows better. What stands in its place is #mobile-notice-row
+   below — one line under the phone's top bar with the unread count, which
+   opens the panel. The panel is where a phone reads notices, and its
+   In-order tab is the same list the strip used to stack. */
 @media (max-width: 600px) {
-  #notices { gap: 0; }
-  #notices > .notice:first-child {
-    max-height: calc(100vh - var(--notices-top, 8px) - 96px);
-    overflow-y: auto;
+  #notices, #notice-head { display: none; }
+}
+/* The phone's notice line (claunch-u7mcb B). It sits under #mobile-top as a
+   row of its own, spanning the width, and opens the panel on a press. A
+   desktop does not draw it — the corner strip is there. */
+#mobile-notice-row { display: none; }
+@media (max-width: 600px) {
+  #mobile-notice-row {
+    display: flex; align-items: stretch; gap: 4px;
+    padding: 3px 8px; background: #161b22;
+    border-bottom: 1px solid #30363d;
   }
-  #notices > .notice:nth-child(n+2) {
-    height: 7px; padding: 0; overflow: hidden; pointer-events: none;
-    margin: 0 10px; border-top: none; border-radius: 0 0 6px 6px;
-    box-shadow: 0 3px 8px rgba(0, 0, 0, 0.45);
+  #mobile-notice-row.hidden { display: none; }
+  #mobile-notice-row .mobile-notice-open {
+    flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 7px;
+    background: none; border: none; cursor: pointer; padding: 3px 2px;
+    color: #c9d1d9; font: inherit; font-size: 12px; text-align: left;
   }
-  #notices > .notice:nth-child(n+2) > * { visibility: hidden; }
-  #notices > .notice:nth-child(3) { margin: 0 20px; }
-  #notices > .notice:nth-child(n+4) { display: none; }
-  .notice.folded .notice-fold { max-height: calc(3 * 1.55 * 1em); }
+  #mobile-notice-row .mobile-notice-count {
+    flex: none; min-width: 18px; padding: 0 5px; border-radius: 9px;
+    background: #1f6feb; color: #ffffff; font-size: 10.5px; line-height: 17px;
+    text-align: center; font-variant-numeric: tabular-nums;
+  }
+  #mobile-notice-row .mobile-notice-label {
+    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  #mobile-notice-row .mobile-notice-hide {
+    flex: none; background: none; border: none; cursor: pointer;
+    color: #7d8590; font-size: 14px; line-height: 1; padding: 0 4px;
+  }
+  #mobile-notice-row .mobile-notice-hide:hover { color: #e6edf3; }
 }
 /* A corner card folds to a short collapsed shape on EVERY width
    (claunch-8czp7.4 for the phone, and the reader's request of 2026-11-12
