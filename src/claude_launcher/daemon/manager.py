@@ -39,6 +39,7 @@ from .. import profile as profile_mod
 from .. import profile_keys
 from .. import projects
 from .. import spawn as spawn_mod
+from .. import parent_ref
 from .. import transcripts
 from .. import auto_compact as auto_compact_mod
 from .. import codex_mode
@@ -59,6 +60,20 @@ from .session import (
 AnySession = Union[Session, DeadSession]
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+#: The fields a local reparent/detach clears so a session never holds a local
+#: and a remote parent at once (claunch-oyrb6.2, SessionDef.remote_parent).
+_NO_REMOTE_PARENT = dict(remote_parent=None, remote_parent_machine=None,
+                         remote_parent_mesh=None)
+
+
+def _remote_label(sdef) -> Optional[str]:
+    remote = parent_ref.remote_of_sdef(sdef)
+    return remote.label() if remote else None
+
+
+def previous_parent(sdef) -> Optional[str]:
+    return parent_ref.previous_label(sdef)
 
 #: Longest user note a session may carry. The note is stored in the session
 #: record and copied into the search corpus, so it is bounded rather than
@@ -2913,7 +2928,10 @@ class SessionManager:
                 "(spawn.max_depth) — move fewer or shallower sessions"
             )
         previous = target.sdef.parent
-        target.sdef = replace(target.sdef, parent=parent, orphan_of=None)
+        # A local parent replaces a remote one (claunch-oyrb6.2): the two are
+        # never held at once.
+        target.sdef = replace(target.sdef, parent=parent, orphan_of=None,
+                              **_NO_REMOTE_PARENT)
         self._tree_changed()
         self.persist()
         return {
@@ -2921,6 +2939,65 @@ class SessionManager:
             "parent": parent,
             "previous": previous,
             "depth": self.depth(child),
+        }
+
+    def adopt_remote(self, child: str, session: str, machine: str,
+                     mesh: str) -> dict:
+        """Record ``session`` on host ``machine`` as ``child``'s parent
+        (claunch-oyrb6.2, epic claunch-oyrb6 step 1).
+
+        Called only once a person on THIS host approved the remote adoption
+        card (daemon/adopt_gate): the authority is the child host's, so there
+        is no ``actor``. ``machine`` is the parent's mesh machine id
+        (``member.machine``), the address ``MeshManager._peer_call`` takes.
+
+        ``parent`` is cleared, never set to the remote name: every local path
+        compares parent *names*, and a local session sharing the name must not
+        become the parent (see ``SessionDef.remote_parent``). A target that
+        already has a parent — local or another remote one — is moved, not
+        refused; the card showed the person that previous parent, and the
+        answer names it in ``previous``.
+
+        Guards: ``spawn.max_depth`` with the remote parent counted as depth 0
+        (the child lands at 1, its subtree below it). A cycle through another
+        host cannot be seen from here — the parent's daemon holds the rest of
+        that chain — so only the local half is checked: the parent is on
+        another machine, so it is not under ``child`` here.
+        """
+        session, machine, mesh = (session or "").strip(), \
+            (machine or "").strip(), (mesh or "").strip()
+        if not session or not machine or not mesh:
+            raise ManagerError(
+                "a remote parent needs its session, machine and mesh")
+        target = self.get(child)
+        policy = spawn_mod.SpawnPolicy.load()
+        below = max(
+            (self.depth(d) - self.depth(child) for d in self.descendants(child)),
+            default=0,
+        )
+        deepest = 1 + below
+        if deepest > policy.max_depth:
+            raise ManagerError(
+                f"adopting {child!r} under {session!r} on {machine!r} would put "
+                f"a session {deepest} level(s) deep and the limit is "
+                f"{policy.max_depth} (spawn.max_depth)"
+            )
+        previous = previous_parent(target.sdef)
+        target.sdef = replace(
+            target.sdef, parent=None, orphan_of=None, remote_parent=session,
+            remote_parent_machine=machine, remote_parent_mesh=mesh)
+        self._tree_changed()
+        self.events.record(target, "adopt-remote", "원격 부모로 입양",
+                           parent=session, machine=machine, mesh=mesh,
+                           previous=previous)
+        self.persist()
+        return {
+            "session": child,
+            "parent": session,
+            "machine": machine,
+            "mesh": mesh,
+            "previous": previous,
+            "depth": 1,
         }
 
     def session_parent(self, name: str) -> Optional[str]:
@@ -2969,13 +3046,18 @@ class SessionManager:
                 f"session {child!r} cannot detach itself: a detach is done by "
                 "the session that commands it, or by an operator"
             )
-        previous = target.sdef.parent or target.sdef.orphan_of
+        previous = (target.sdef.parent or target.sdef.orphan_of
+                    or _remote_label(target.sdef))
         if not previous:
             raise ManagerError(f"session {child!r} has no parent to detach from")
         if actor:
             self.require_commands(actor, child)
-        # An orphan's detach is how an operator says it is a root after all.
-        target.sdef = replace(target.sdef, parent=None, orphan_of=None)
+        # An orphan's detach is how an operator says it is a root after all;
+        # a remote parent (claunch-oyrb6.2) is cut the same way. No agent here
+        # commands a session whose parent is remote (require_commands walks
+        # local parents), so that cut is the operator's on this host.
+        target.sdef = replace(target.sdef, parent=None, orphan_of=None,
+                              **_NO_REMOTE_PARENT)
         self._tree_changed()
         self.events.record(target, "detach", "부모-자식 관계 해제",
                            previous=previous, actor=actor or "operator")

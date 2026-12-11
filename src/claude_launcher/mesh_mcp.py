@@ -1321,7 +1321,14 @@ TOOLS = [
             "say why it should report to you. Refused for yourself, for a "
             "session already under you (use 'reparent', which needs no "
             "approval), for one above you, an exited one, or a quick-fork. "
-            "Asking again for the same target returns the same request."
+            "Asking again for the same target returns the same request. "
+            "A session on ANOTHER host (a remote member of a mesh you are in, "
+            "claunch-oyrb6.2): the request is relayed to its daemon and the "
+            "user on THAT host answers on its card; approved, it records you "
+            "as its remote parent, but its parent gates still go to a person "
+            "there and its run events are not relayed to you yet (epic "
+            "claunch-oyrb6). Give 'mesh' when it is a remote member of more "
+            "than one of your meshes."
         ),
         "inputSchema": {
             "type": "object",
@@ -1336,6 +1343,14 @@ TOOLS = [
                 "reason": {
                     "type": "string",
                     "description": "why it should become your child — the user reads this on the card",
+                },
+                "mesh": {
+                    "type": "string",
+                    "description": (
+                        "only for a session on another host that is a remote "
+                        "member of several of your meshes: the mesh to relay "
+                        "the request through"
+                    ),
                 },
             },
             "required": ["session"],
@@ -1803,10 +1818,10 @@ def call_tool(name: str, args: dict) -> dict:
         target = str(args.get("session") or "").strip()
         if not target:
             raise MeshMcpError("'session' is required")
-        return _client().post(
-            f"/api/sessions/{target}/adopt",
-            {"session": _session(), "reason": str(args.get("reason") or "")},
-        )
+        body = {"session": _session(), "reason": str(args.get("reason") or "")}
+        if str(args.get("mesh") or "").strip():
+            body["mesh"] = str(args["mesh"]).strip()
+        return _client().post(f"/api/sessions/{target}/adopt", body)
 
     mesh = str(args.get("mesh") or "")
     if not mesh:

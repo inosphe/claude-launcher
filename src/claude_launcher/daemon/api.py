@@ -1117,6 +1117,8 @@ def build_app(
         path=adopt_gate.path(),
         notify=functools.partial(_deliver_to_session, manager),
         move=functools.partial(_adopt_gate_move, app),
+        # a remote asker's outcome goes back over the relay (claunch-oyrb6.2)
+        remote_tell=lambda record: _adopt_outcome_relay(app, record),
     )
     #: The approval gate an agent's send to five or more sessions waits
     #: behind (claunch-gaz90); see broadcast_gate. Five minutes, unanswered
@@ -2146,6 +2148,8 @@ def build_app(
     r.add_post("/peer/ops/file", h_peer_ops_file)
     r.add_post("/peer/ops/git", h_peer_ops_git)
     r.add_post("/peer/ops/lease", h_peer_ops_lease)
+    r.add_post("/peer/adopt/request", h_peer_adopt_request)
+    r.add_post("/peer/adopt/outcome", h_peer_adopt_outcome)
     # The board relay (claunch-mfovj): a linked peer reads ONE of this
     # daemon's boards, named in the path by its board name. Link-token
     # authenticated like /peer/ops/*, NOT like /peer/sessions below -- the
@@ -14733,15 +14737,130 @@ async def h_session_adopt(request: web.Request) -> web.Response:
     its child (claunch-v5cav.2). Nothing moves here: the request waits, with
     no deadline, for a person's answer on the web UI's notification card."""
     body = await _json_body(request)
+    asker = str(body.get("session") or "")
+    target = request.match_info["name"]
+    remote = await _adopt_remote_route(request, asker, target, body)
+    if remote is not None:
+        return remote
     try:
         record = request.app["adopt_gate"].submit(
-            session=str(body.get("session") or ""),
-            target=request.match_info["name"],
+            session=asker,
+            target=target,
             reason=str(body.get("reason") or ""),
         )
     except adopt_gate.GateRefused as exc:
         return json_error(exc.status, str(exc))
     return json_response(adopt_gate.pending_reply(record), status=202)
+
+
+async def _adopt_remote_route(request: web.Request, asker: str, target: str,
+                              body: dict) -> Optional[web.Response]:
+    """The adopt route for a target on another host (claunch-oyrb6.2): when
+    ``target`` is not a session here but names a remote member of a mesh the
+    asker belongs to, the ask is relayed to that member's daemon, whose
+    person answers it. ``None`` sends the request down the local path (a
+    local target, an unknown one -- the local path says "no session" --, or
+    no mesh manager)."""
+    manager = request.app["manager"]
+    mesh_mgr = request.app.get("mesh")
+    if mesh_mgr is None or not asker or not target:
+        return None
+    try:
+        manager.get(target)
+        return None  # a local session: the local gate
+    except Exception:  # noqa: BLE001 -- not here: maybe on another host
+        pass
+    try:
+        manager.get(asker)
+    except Exception:  # noqa: BLE001 -- the local path reports it
+        return None
+    try:
+        found = mesh_mgr.remote_adopt_target(
+            asker, target, str(body.get("mesh") or "").strip())
+    except MeshError as exc:
+        return json_error(400, str(exc))
+    if found is None:
+        return None
+    mesh, me, member = found
+    try:
+        answer = await mesh_mgr.adopt_remote_request(
+            mesh, me, member, str(body.get("reason") or ""))
+    except MeshError as exc:
+        return json_error(400, str(exc))
+    except Exception as exc:  # noqa: BLE001 -- PeerUnreachable, transport
+        return json_error(502, f"could not reach {member.machine!r}: {exc}")
+    if answer.get("error"):
+        return json_error(int(answer.get("status") or 400), str(answer["error"]))
+    rid = answer.get("adopt_request")
+    return json_response({
+        "pending": True,
+        "remote": True,
+        "adopt_request": rid,
+        "target": member.session,
+        "machine": member.machine,
+        "mesh": mesh.name,
+        "existing": bool(answer.get("existing")),
+        "note": (
+            f"{member.session} is on host {member.machine}: the request {rid} "
+            "waits, with no deadline, for a person on THAT host's notification "
+            "card. Nothing has moved. The answer is typed into this terminal as "
+            "a [claunch adopt-request] block -- do not poll, and do not ask again. "
+            "Approved, that session records you as its remote parent; its "
+            "gates still go to a person there until the remote-child steps of "
+            "epic claunch-oyrb6 land."
+        ),
+    }, status=202)
+
+
+async def h_peer_adopt_request(request: web.Request) -> web.Response:
+    """A peer daemon relays its session's ask to adopt one of ours
+    (claunch-oyrb6.2). Filed on this host's adopt gate, for this host's
+    person to answer."""
+    body = await _json_body(request)
+    info = _mesh_mgr(request).peer_adopt_accept(
+        str(body.get("mesh") or ""),
+        str(body.get("machine") or ""),
+        str(body.get("token") or ""),
+        str(body.get("asker") or ""),
+        str(body.get("session") or ""),
+    )
+    try:
+        record = request.app["adopt_gate"].submit_remote(
+            session=info["asker"], machine=info["machine"], mesh=info["mesh"],
+            target=info["target"], reason=str(body.get("reason") or ""),
+            host=info.get("host") or "",
+        )
+    except adopt_gate.GateRefused as exc:
+        return json_response({"error": str(exc), "status": exc.status})
+    return json_response({"adopt_request": record.get("id"),
+                          "existing": bool(record.get("existing"))})
+
+
+async def h_peer_adopt_outcome(request: web.Request) -> web.Response:
+    """A peer daemon tells one of our sessions how its remote adoption ask
+    ended (claunch-oyrb6.2): typed into that session's terminal."""
+    body = await _json_body(request)
+    machine = str(body.get("machine") or "")
+    session = str(body.get("session") or "")
+    mesh = _mesh_mgr(request).peer_adopt_outcome_accept(
+        str(body.get("mesh") or ""), machine, str(body.get("token") or ""),
+        session,
+    )
+    record = dict(body.get("record") or {})
+    record["session"] = session
+    # the asker's own view: the other side is the remote one
+    record["remote"] = {"machine": machine, "mesh": mesh.name}
+    record.setdefault("host", machine)
+    told = _deliver_to_session(request.app["manager"], session,
+                               adopt_gate.outcome_message(record))
+    return json_response({"told": told})
+
+
+async def _adopt_outcome_relay(app, record: dict) -> bool:
+    mesh_mgr = app.get("mesh")
+    if mesh_mgr is None:
+        return False
+    return await mesh_mgr.adopt_outcome_send(record)
 
 
 async def h_adopt_requests_list(request: web.Request) -> web.Response:

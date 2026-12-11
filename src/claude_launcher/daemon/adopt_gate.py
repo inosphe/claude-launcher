@@ -36,6 +36,18 @@ Settlement:
   when the requests are read or at the moment of approval.
 * **Unanswered** -- stays pending, across daemon restarts (the records live
   in ``adopt-requests.json``).
+
+**Remote adoption** (claunch-oyrb6.2, epic claunch-oyrb6 step 1): the asker
+is a session on another host, whose daemon relayed the ask over the mesh
+(``/peer/adopt/request``, ``MeshManager.peer_adopt_accept``). The record
+carries ``remote: {machine, mesh}``; the asker is never looked up here (a
+local session that shares its name is not it). The card is this host's,
+and so is the answer. Approved, the target is recorded with the remote
+parent (:meth:`SessionManager.adopt_remote`) -- ``parent`` cleared, nothing
+moved under a local session -- and the asker hears the outcome over the
+relay (``/peer/adopt/outcome``). A target that already has a parent, local
+or remote, is moved; the card shows that parent. A local former parent is
+told here; telling a remote former parent is step 2.
 """
 
 from __future__ import annotations
@@ -105,6 +117,21 @@ def _where(parent: Optional[str]) -> str:
     return f"under {parent}" if parent else "top-level"
 
 
+def _remote(record: dict) -> Optional[dict]:
+    """The asker's host when the request came over the relay, else None."""
+    remote = record.get("remote")
+    if isinstance(remote, dict) and remote.get("machine"):
+        return remote
+    return None
+
+
+def asker_label(record: dict) -> str:
+    """The asker for prose: ``s1`` or ``s1 (host m1)``."""
+    name = record.get("session") or "?"
+    remote = _remote(record)
+    return f"{name} (host {remote['machine']})" if remote else name
+
+
 def outcome_message(record: dict) -> str:
     """The block typed into the asking session when its request settles."""
     rid = record.get("id") or "?"
@@ -112,7 +139,16 @@ def outcome_message(record: dict) -> str:
     status = record.get("status")
     head = f"[claunch adopt-request {rid}]"
     by = record.get("decided_by") or "?"
-    if status == APPROVED:
+    if status == APPROVED and _remote(record):
+        body = (
+            f"approved: session {target} on host {record.get('host') or '?'} "
+            f"(with its subtree) is now your remote child -- it was "
+            f"{_where(record.get('previous'))} (by {by}). Its daemon records you "
+            "as its parent; until the remote-child steps of epic claunch-oyrb6 "
+            "land, its gates go to a person on its host and its run events are "
+            "not relayed to you. Reach it over the mesh."
+        )
+    elif status == APPROVED:
         body = (
             f"approved: session {target} (with its subtree) is now your child "
             f"-- it was {_where(record.get('previous'))} (by {by}). Its edge to "
@@ -142,6 +178,16 @@ def outcome_message(record: dict) -> str:
 
 def adopted_message(record: dict) -> str:
     """The block typed into the session that was moved."""
+    if _remote(record):
+        return (
+            f"[claunch adopt {record.get('id') or '?'}] your parent is now "
+            f"{asker_label(record)}, a session on another host (you were "
+            f"{_where(record.get('previous'))}); the user on this host approved "
+            "it. Report to it over the mesh. Until the remote-child steps of "
+            "epic claunch-oyrb6 land, your run's parent gates go to a person "
+            "here, with the reason on the card. Your terminal, conversation, "
+            "mesh handle and cflow run are unchanged."
+        )
     return (
         f"[claunch adopt {record.get('id') or '?'}] you were moved, with your "
         f"subtree, under {record.get('session') or '?'} (you were "
@@ -157,7 +203,7 @@ def former_parent_message(record: dict) -> str:
     return (
         f"[claunch adopt {record.get('id') or '?'}] session "
         f"{record.get('target') or '?'} (with its subtree) was moved under "
-        f"{record.get('session') or '?'} at its request; the user approved it. "
+        f"{asker_label(record)} at its request; the user approved it. "
         "It is no longer your child. Your mesh edge to it was kept."
     )
 
@@ -166,6 +212,11 @@ def former_parent_message(record: dict) -> str:
 #: operator and opens the mesh edges (the reparent route's work). Raises on a
 #: refused move. Injected by api.build_app.
 MoveFn = Callable[[str, str], Awaitable[dict]]
+
+#: ``record -> bool``: carries a remote request's outcome back to the asking
+#: daemon over the mesh relay (``/peer/adopt/outcome``). Injected by
+#: api.build_app; True when the asker's daemon took it.
+RemoteTellFn = Callable[[dict], Awaitable[bool]]
 
 
 class AdoptGate:
@@ -183,11 +234,13 @@ class AdoptGate:
         path: Optional[Path] = None,
         notify: Optional[Callable[[str, str], bool]] = None,
         move: Optional[MoveFn] = None,
+        remote_tell: Optional[RemoteTellFn] = None,
     ) -> None:
         self.manager = manager
         self.path = Path(path) if path is not None else None
         self._notify = notify
         self._move = move
+        self._remote_tell = remote_tell
         self.records: Dict[str, dict] = {}
         self._load()
 
@@ -315,6 +368,81 @@ class AdoptGate:
         self._save()
         return dict(record)
 
+    def submit_remote(self, *, session: str, machine: str, mesh: str,
+                      target: str, reason: str = "", host: str = "") -> dict:
+        """File the adoption of local ``target`` by ``session`` on host
+        ``machine`` (claunch-oyrb6.2). The relay already checked the link
+        token and that both are members of ``mesh``
+        (``MeshManager.peer_adopt_accept``). ``host`` is this daemon's own
+        mesh machine id, named back to the asker in the outcome.
+
+        The asker is not looked up here: it is not a session of this daemon,
+        and a local session with its name is somebody else. So the subtree
+        checks of :meth:`submit` do not apply -- nothing here is under a
+        session on another host -- and the one cycle this host can see (the
+        target already being the asker's remote child) is refused as moot.
+        """
+        session = str(session or "").strip()
+        machine = str(machine or "").strip()
+        mesh = str(mesh or "").strip()
+        target = str(target or "").strip()
+        if not session or not machine or not mesh:
+            raise GateRefused(400, "a remote adoption needs the asking session, "
+                                   "its machine and the mesh")
+        if not target:
+            raise GateRefused(400, "target (the session to adopt) is required")
+        found = self._get(target)
+        if found is None:
+            raise GateRefused(404, f"no session named {target!r}")
+        origin = getattr(_sdef(found), "quick_fork_of", None)
+        if origin:
+            raise GateRefused(
+                403,
+                f"{target!r} is a quick-fork of {origin!r}: it belongs to the "
+                "person and is not adopted",
+            )
+        if found.exited:
+            raise GateRefused(
+                400, f"session {target!r} has exited: there is nothing to adopt"
+            )
+        from .. import parent_ref
+
+        now = parent_ref.remote_of_sdef(_sdef(found))
+        if now is not None and now.session == session and now.machine == machine:
+            raise GateRefused(409, f"session {target!r} is already your child")
+        self.reconcile()
+        for row in self.records.values():
+            if row.get("target") != target or row.get("status") not in OPEN:
+                continue
+            theirs = _remote(row)
+            if row.get("session") == session and theirs \
+                    and theirs.get("machine") == machine:
+                return {**row, "existing": True}
+            raise GateRefused(
+                409,
+                f"session {asker_label(row)!r} already asked to adopt "
+                f"{target!r} (request {row.get('id')}); it waits for the user",
+            )
+        record = {
+            "id": secrets.token_hex(6),
+            "session": session,
+            "remote": {"machine": machine, "mesh": mesh},
+            # this daemon's own mesh machine id, for the asker's outcome line
+            "host": str(host or "").strip() or None,
+            "target": target,
+            "reason": clean_reason(reason),
+            "requested_at": _utcnow(),
+            "status": PENDING,
+            "target_role": str(getattr(_sdef(found), "role", "") or ""),
+            "target_parent": parent_ref.previous_label(_sdef(found)),
+            "target_cwd": getattr(_sdef(found), "cwd", "") or "",
+            "decided_by": None,
+            "decided_at": None,
+        }
+        self.records[record["id"]] = record
+        self._save()
+        return dict(record)
+
     # ------------------------------------------------------------------ #
     # reading
     # ------------------------------------------------------------------ #
@@ -322,12 +450,20 @@ class AdoptGate:
         """Why a pending request can no longer be carried out, or None. A
         session the manager does not know is left alone: right after a daemon
         start the restore may not have put it back yet."""
-        for who, field in (("asking session", "session"), ("session", "target")):
+        for who, field in self._local_fields(row):
             name = row.get(field) or ""
             found = self._get(name)
             if found is not None and _gone(found):
                 return f"{who} {name} has exited"
         return None
+
+    @staticmethod
+    def _local_fields(row: dict):
+        """The record's sessions that live on this daemon: a remote asker is
+        not one of them, whatever a local session is called."""
+        if _remote(row):
+            return (("session", "target"),)
+        return (("asking session", "session"), ("session", "target"))
 
     def reconcile(self) -> None:
         """Close the pending requests whose asker or target exited."""
@@ -371,12 +507,13 @@ class AdoptGate:
         row = self.records.get(rid)
         if row is None or row.get("status") != PENDING:
             return None
-        if self._move is None:
+        remote = _remote(row)
+        if self._move is None and not remote:
             raise GateRefused(503, "this daemon cannot move sessions from the gate")
         # The wait has no deadline, so the world may have moved on: read it
         # again now, at the moment the answer acts.
         note = self._moot_reason(row)
-        for who, field in (("asking session", "session"), ("session", "target")):
+        for who, field in self._local_fields(row):
             if note:
                 break
             found = self._get(row.get(field) or "")
@@ -392,8 +529,16 @@ class AdoptGate:
             return dict(row)
         row["status"] = MOVING
         row["previous"] = self._parent_of(row["target"])
+        if remote:
+            row["previous_local"] = bool(
+                getattr(_sdef(self._get(row["target"])), "parent", None))
         try:
-            info = await self._move(row["target"], row["session"])
+            if remote:
+                info = self.manager.adopt_remote(
+                    row["target"], row["session"], remote["machine"],
+                    remote.get("mesh") or "")
+            else:
+                info = await self._move(row["target"], row["session"])
         except Exception as exc:  # noqa: BLE001 -- reported to the asker
             row["status"] = FAILED
             row["error"] = str(exc) or type(exc).__name__
@@ -439,8 +584,10 @@ class AdoptGate:
         return dict(row)
 
     def _parent_of(self, name: str) -> Optional[str]:
+        from .. import parent_ref
+
         found = self._get(name)
-        return getattr(_sdef(found), "parent", None) if found is not None else None
+        return parent_ref.previous_label(_sdef(found)) if found is not None else None
 
     def _say(self, to: str, message: str) -> bool:
         if self._notify is None or not to:
@@ -452,14 +599,49 @@ class AdoptGate:
             return False
 
     def _tell(self, row: dict) -> None:
-        if self._notify is None or not row.get("session"):
+        if not row.get("session"):
+            return
+        if _remote(row):
+            # Never typed into a local session of the asker's name: the
+            # outcome goes back over the relay, to the daemon that asked.
+            self._tell_remote(row)
+            return
+        if self._notify is None:
             return
         row["told"] = self._say(row["session"], outcome_message(row))
+
+    def _tell_remote(self, row: dict) -> None:
+        if self._remote_tell is None:
+            row["told"] = False
+            return
+        import asyncio
+
+        snapshot = dict(row)
+
+        async def send() -> None:
+            try:
+                told = bool(await self._remote_tell(snapshot))
+            except Exception:  # noqa: BLE001 -- the answer stands without it
+                log.exception("could not relay adopt outcome %s", snapshot.get("id"))
+                told = False
+            live = self.records.get(snapshot.get("id") or "")
+            if live is not None:
+                live["told"] = told
+                self._save()
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            row["told"] = False
+            return
+        loop.create_task(send())
 
     def _tell_moved(self, row: dict) -> None:
         row["told_target"] = self._say(row.get("target") or "", adopted_message(row))
         previous = row.get("previous")
-        if previous and previous != row.get("session"):
+        local_previous = row.get("previous_local", True) if _remote(row) else True
+        if previous and local_previous and (
+                _remote(row) or previous != row.get("session")):
             row["told_previous"] = self._say(previous, former_parent_message(row))
         self._save()
 

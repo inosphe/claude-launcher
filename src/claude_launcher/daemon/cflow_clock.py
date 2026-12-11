@@ -61,7 +61,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
-from .. import store
+from .. import parent_ref, store
 from ..cflow import engine as cflow_engine, landing as cflow_landing, model as cflow_model, state as cflow_state
 from ..cflow2 import runtime as cflow2_runtime, store as cflow2_store
 from . import actors, briefing, instance_manifest, landing_route, pools, restart_notice, session_fault, session_procs, status_checks
@@ -3195,7 +3195,8 @@ class _V2Slot:
     with the store to read the rest from when a pass needs it."""
 
     __slots__ = ("st", "scope", "run_id", "status", "parent", "next_round",
-                 "driver", "driver_parent", "settle", "workflow", "rail")
+                 "driver", "driver_parent", "driver_parent_remote", "settle",
+                 "workflow", "rail")
 
     def __init__(self, st, scope: str, state: dict) -> None:
         self.st = st
@@ -3206,6 +3207,8 @@ class _V2Slot:
         self.next_round = bool(state.get("next_round"))
         self.driver = cflow2_runtime.driver_of(state)
         self.driver_parent = str(state.get(cflow2_runtime.DRIVER_PARENT) or "")
+        remote = parent_ref.remote_of_state(state)
+        self.driver_parent_remote = remote.as_dict() if remote else None
         self.settle = settle_signalled(state)
         self.workflow = str(state.get("workflow") or "?")
         # ``(owed, answers)`` from the run's rail entry, read once per run
@@ -3791,8 +3794,12 @@ class RunEventClock:
                 st, scope = slot.st, slot.scope
                 key = (str(st.cwd), scope)
                 live.add(key)
+                remote = parent_ref.remote_of_sdef(sdef)
                 self._sync_driver_parent(
-                    st, {v2_runtime.DRIVER_PARENT: slot.driver_parent}, parent)
+                    st, {v2_runtime.DRIVER_PARENT: slot.driver_parent,
+                         parent_ref.DRIVER_PARENT_REMOTE:
+                             slot.driver_parent_remote},
+                    parent, remote.as_dict() if remote else None)
                 owed: List[str] = []
                 answers = None
                 if parent and slot.status in v2_runtime.LIVE_STATUSES:
@@ -3827,8 +3834,14 @@ class RunEventClock:
         return events
 
     @staticmethod
-    def _sync_driver_parent(st, state: dict, parent: str) -> None:
+    def _sync_driver_parent(st, state: dict, parent: str,
+                            remote: Optional[dict] = None) -> None:
         """Keep the run's copy of the session registry's parent edge current.
+
+        ``remote`` is the driver's parent on another host
+        (``{"session", "machine", "mesh"}``, claunch-oyrb6.2), kept under
+        ``parent_ref.DRIVER_PARENT_REMOTE`` beside ``driver_parent`` -- which
+        stays the LOCAL parent's name and so stays "" for a remote one.
 
         Under the run's lock: the state read above may already be stale, and
         the driver may be writing the same file this moment. A failure is
@@ -3836,15 +3849,27 @@ class RunEventClock:
         yesterday's answer, never a wrong one."""
         from ..cflow2 import runtime as v2_runtime
 
-        if str(state.get(v2_runtime.DRIVER_PARENT) or "") == parent:
+        key = parent_ref.DRIVER_PARENT_REMOTE
+        remote = remote or None
+        if (str(state.get(v2_runtime.DRIVER_PARENT) or "") == parent
+                and (state.get(key) or None) == remote):
             return
         try:
             # a short hold: this is a fact about the edge, not the run's work,
             # and a driver busy with its own mutation is asked again next pass
             with st.lock(timeout=2.0):
                 fresh = st.load_state()
+                changed = False
                 if str(fresh.get(v2_runtime.DRIVER_PARENT) or "") != parent:
                     fresh[v2_runtime.DRIVER_PARENT] = parent
+                    changed = True
+                if (fresh.get(key) or None) != remote:
+                    if remote:
+                        fresh[key] = dict(remote)
+                    else:
+                        fresh.pop(key, None)
+                    changed = True
+                if changed:
                     st.save_state(fresh)
         except Exception as exc:  # noqa: BLE001 - retried next pass
             log.debug("cflow2 driver_parent not refreshed for %s: %s", st.scope, exc)
@@ -4287,9 +4312,17 @@ class RunEventClock:
         a skip, never a guess.
         """
         try:
-            parent = self.manager.get(session_name(scope)).sdef.parent or ""
+            sdef = self.manager.get(session_name(scope)).sdef
         except Exception:
-            parent = ""
+            sdef = None
+        parent = (getattr(sdef, "parent", None) or "") if sdef else ""
+        if not parent and parent_ref.remote_of_sdef(sdef) is not None:
+            # A parent on another host (claunch-oyrb6.2): nobody here is the
+            # driver's parent, and the local leader is not who adopted it.
+            # Telling that leader would hand a remote child's events to a
+            # session that never took it on; relaying them to the remote
+            # parent is epic claunch-oyrb6 step 2. Until then: nobody.
+            return None
         if parent:
             try:
                 candidate = self.manager.get(parent)

@@ -210,6 +210,19 @@ class SessionDef:
     #: later under the same name is not its parent. Cleared by reparent and
     #: detach, the two explicit moves that say where it belongs now.
     orphan_of: Optional[str] = None
+    #: A parent on another host (claunch-oyrb6.2): the session name there,
+    #: the mesh machine id of its daemon (``member.machine`` — what
+    #: ``MeshManager._peer_call`` addresses, not a daemon instance id) and
+    #: the mesh both are members of. Set only by an approved remote adoption
+    #: (``manager.adopt_remote``); ``parent`` stays ``None`` then, so every
+    #: path that compares a local parent *name* reads "no local parent" and a
+    #: local session that happens to share the name never inherits the
+    #: parent's authority or its notices. ``@`` is not used to join the two:
+    #: it is the cflow2 daemon separator (cflow2/store.DAEMON_SEP). Cleared by
+    #: reparent and detach. Read it through :mod:`claude_launcher.parent_ref`.
+    remote_parent: Optional[str] = None
+    remote_parent_machine: Optional[str] = None
+    remote_parent_mesh: Optional[str] = None
     #: Who this session *is*, decided at creation and true for its whole life:
     #: its mesh handle, the run it drives. Appended to Claude's system prompt;
     #: role stance follows the harness-independent opening/reminder path.
@@ -528,6 +541,10 @@ class SessionDef:
             out["fork_affinity"] = self.fork_affinity
         if self.orphan_of:
             out["orphan_of"] = self.orphan_of
+        if self.remote_parent:
+            out["remote_parent"] = self.remote_parent
+            out["remote_parent_machine"] = self.remote_parent_machine
+            out["remote_parent_mesh"] = self.remote_parent_mesh
         if self.deep_think:
             out["deep_think"] = dict(self.deep_think)
         if self.self_merge_allowed:
@@ -592,6 +609,13 @@ class SessionDef:
             fork_session=bool(data.get("fork_session")),
             parent=str(data.get("parent") or "").strip() or None,
             orphan_of=str(data.get("orphan_of") or "").strip() or None,
+            remote_parent=str(data.get("remote_parent") or "").strip() or None,
+            remote_parent_machine=(
+                str(data.get("remote_parent_machine") or "").strip() or None
+            ),
+            remote_parent_mesh=(
+                str(data.get("remote_parent_mesh") or "").strip() or None
+            ),
             identity=str(data.get("identity") or "").strip() or None,
             borrow=str(data.get("borrow") or "").strip() or None,
             null_token=bool(data.get("null_token")),
