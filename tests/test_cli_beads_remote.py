@@ -80,7 +80,10 @@ def test_a_remote_board_is_reached_through_the_daemon_and_the_local_db_is_untouc
 
 
 def test_the_callers_actor_goes_with_the_remote_call(remote_board, monkeypatch):
-    """The holder checks (a worker releasing its own claim) read the actor."""
+    """The actor reaches this machine's daemon. The board host does not take
+    it: its relay records the machine it admitted the call from
+    (``beads_relay._with_actor``; tests/test_milestone_remote_board.py,
+    claunch-oyrb6.9)."""
     monkeypatch.setenv(cli_beads.SESSION_ENV, "w2")
     cli_beads.run(["update", "sz-1", "--assignee", ""], cwd=str(remote_board["root"]))
     cli_beads.run(["--actor", "lead", "update", "sz-1", "--status", "open"],

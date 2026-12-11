@@ -3506,6 +3506,18 @@ def remote_where_text(ref: beads_db.BoardRef, machine: str) -> str:
     return "\n".join(lines)
 
 
+def _remote_next_step(ref: beads_db.BoardRef, machine: str) -> str:
+    """What to do when a remote board call could not be made (claunch-oyrb6.1):
+    the same sentence for an unreachable daemon and a refused relay, because
+    the reader's choices are the same -- bring the route back and retry, or
+    ask whoever owns the setting. Retrying is safe only because nothing fell
+    back to the local copy."""
+    return (f"Next: check that this machine's daemon is running and linked to {machine} "
+            f"('claunch beads where' shows the route), then retry the same command; "
+            f"if {machine} no longer hosts board {ref.name!r}, the beads.remote entry "
+            f"is the operator's to change.")
+
+
 def run_remote(ref: beads_db.BoardRef, machine: str, args: List[str],
                *, client=None, out=None) -> int:
     """One ``claunch beads`` call on a board ``beads.remote`` hosts on
@@ -3527,13 +3539,16 @@ def run_remote(ref: beads_db.BoardRef, machine: str, args: List[str],
                 f"board {ref.name!r} is hosted by {machine} (beads.remote) and is reached "
                 f"through this machine's daemon, which cannot be reached: "
                 f"{daemon_client.unreachable_reason(why)}. The local board is not used "
-                f"in its place.")
+                f"in its place and nothing was written. {_remote_next_step(ref, machine)}")
     try:
         got = client.post("/api/beads/remote/run",
                           {"root": str(ref.root_path), "args": words, "actor": actor},
                           timeout=120.0)
     except daemon_client.DaemonClientError as exc:
-        raise BeadsError(f"board {ref.name!r} on {machine}: {exc}") from None
+        raise BeadsError(
+            f"board {ref.name!r} is hosted by {machine} (beads.remote) and the call did not "
+            f"complete there: {exc}. The local board is not used in its place. "
+            f"{_remote_next_step(ref, machine)}") from None
     data = got.get("data") if isinstance(got, dict) else None
     print(json.dumps(data, ensure_ascii=False, indent=2), file=out or sys.stdout)
     # No backup write stamp (beads_backup.note_write): the write landed on
