@@ -80912,10 +80912,18 @@ function dismissNotice(key, opts) {
     }
     return;
   }
+  // The cursor must not stay on a card that is gone, and it must not jump to
+  // the top either (claunch-u7mcb.5, user th-45d639: answering the card at
+  // 2/18 went back to 1/17). It takes the card now at the same place — the
+  // one after, or the one before when this was the last — so 2/18 reads 2/17.
+  // Read while this card is still in `notices`: noticeKeyOf needs it there.
+  if (noticeCursorKey === key) {
+    const cards = noticeStripCards();
+    const at = cards.indexOf(rec.node);
+    const heir = at < 0 ? null : (cards[at + 1] || cards[at - 1] || null);
+    noticeCursorKey = heir ? (noticeKeyOf(heir) ?? null) : null;
+  }
   notices.delete(key);
-  // The cursor must not stay on a card that is gone: noticeCursorIndex falls
-  // back to the top, which is where the card behind this one now is.
-  if (noticeCursorKey === key) noticeCursorKey = null;
   if (rec.timer) clearTimeout(rec.timer);
   // Marked, not only removed: a card still held by noticeCardAdd is not on
   // the page yet, and the release that puts held cards up must not revive
@@ -81771,8 +81779,9 @@ function noticeCursorIndex(cards) {
   if (!cards.length) return -1;
   const i = cards.findIndex((c) => noticeKeyOf(c) === noticeCursorKey);
   if (i >= 0) return i;
-  // The card the reader was on left (answered, dismissed, settled): stay where
-  // the eye is — the same place in the list, not the top.
+  // No cursor yet, or its card left with no card beside it: the first card.
+  // A card that leaves with neighbours hands the cursor to the one at its
+  // place (dismissNotice, claunch-u7mcb.5).
   return 0;
 }
 
