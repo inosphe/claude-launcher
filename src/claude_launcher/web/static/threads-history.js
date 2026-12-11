@@ -1887,7 +1887,44 @@
     // the conversation has rendered, so the "Loading…" paint does not decide
     // the position; a redraw keeps the reader's place (claunch-br084.1).
     settleBottom();
+    noteBottom(view);
   }
+
+  /* Keep the conversation at its end when the visible area shrinks
+     (claunch-q9e00). On a phone the on-screen keyboard shortens the page
+     (--app-h follows visualViewport), so #threads-view gets shorter while its
+     scrollTop stays where it was: the newest message goes under the fold.
+
+     Whether the reader was at the end is measured, not inferred from events:
+     an assignment to scrollTop on a conversation that fits fires no scroll
+     event, so a flag kept only by scroll events would never say "at the end"
+     for a short thread (review s7528-c). The gap is read after every render,
+     on every scroll of the list, and after each size change; a size change
+     re-pins the end only when the gap read before it was within STICK_PX.
+     A reader scrolled up to an earlier message keeps that place.
+
+     This is apart from settleBottom()'s mark: bottomNext says "open this
+     thread at its end" and is spent once; this says "the list was at its end
+     just before the box changed size" and is read on every change. */
+  const STICK_PX = 24;
+  const stick = { gap: Infinity };
+
+  function noteBottom(view) {
+    if (!view || !view.clientHeight) return;   // hidden: nothing to measure
+    stick.gap = view.scrollHeight - view.clientHeight - view.scrollTop;
+  }
+
+  function watchBottom() {
+    const view = typeof document !== "undefined" && document.getElementById("threads-view");
+    if (!view || typeof ResizeObserver !== "function") return;
+    view.addEventListener("scroll", () => noteBottom(view), { passive: true });
+    new ResizeObserver(() => {
+      if (!view.clientHeight) return;
+      if (stick.gap <= STICK_PX) view.scrollTop = view.scrollHeight;
+      noteBottom(view);
+    }).observe(view);
+  }
+  watchBottom();
 
   /* Put back what the reader opened (claunch-8aw16.4): a history page carries
      only each thread's newest messages, so a card whose 「이전 메시지」 was

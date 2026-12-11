@@ -3,7 +3,7 @@
 
    Held here, in a real browser with touch emulated (hasTouch, isMobile):
      1. without `?debug=viewport` no overlay exists and nothing is stored;
-     2. with `?debug=viewport` the overlay lists the nine readings, takes no
+     2. with `?debug=viewport` the overlay lists the thirteen readings, takes no
         pointer input, and its innerHeight reading follows a resize;
      3. the request is not stored: a later load without the parameter has no
         overlay, and nothing is written to localStorage;
@@ -38,7 +38,7 @@ const server = http.createServer((req, res) => {
 });
 
 const NAMES = ["innerHeight", "vv.height", "vv.scale", "vv.offsetTop", "clientHeight",
-  "--app-h", "#layout h", "safe top", "safe bottom"];
+  "--app-h", "#layout h", "safe top", "safe bottom", "--app-top", "scrollY", "segments", "posture"];
 
 async function open(context, query) {
   const page = await context.newPage();
@@ -86,11 +86,15 @@ const layoutHeight = (page) => page.evaluate(
       const { page, errors } = await open(context, "?debug=viewport");
       const rows = await readings(page);
       assert.ok(rows, "the overlay exists with ?debug=viewport");
-      assert.deepEqual(rows.map((r) => r[0]), NAMES, "the nine readings, in order");
+      assert.deepEqual(rows.map((r) => r[0]), NAMES, "the thirteen readings, in order");
       const value = (name) => rows.find((r) => r[0] === name)[1];
       assert.equal(value("innerHeight"), "800px", `innerHeight reads the window: ${JSON.stringify(rows)}`);
       assert.match(value("--app-h"), /^\d+px$/, `--app-h reads the variable: ${JSON.stringify(rows)}`);
       assert.match(value("safe top"), /^-?[\d.]+px$/, `safe top is in pixels: ${JSON.stringify(rows)}`);
+      assert.equal(value("--app-top"), "0px", `--app-top with no keyboard: ${JSON.stringify(rows)}`);
+      assert.equal(value("scrollY"), "0px", `the page is not scrolled: ${JSON.stringify(rows)}`);
+      assert.match(value("segments"), /^(n\/a|\d+: .*)$/, `segments reads the API or n/a: ${JSON.stringify(rows)}`);
+      assert.match(value("posture"), /^(n\/a|continuous|folded)$/, `posture reads the API or n/a: ${JSON.stringify(rows)}`);
       assert.equal(await page.evaluate(
         () => getComputedStyle(document.getElementById("viewport-debug")).pointerEvents), "none",
         "the overlay takes no pointer input");
@@ -120,7 +124,7 @@ const layoutHeight = (page) => page.evaluate(
       assert.deepEqual(old.errors, []);
       await context.close();
     }
-    console.log("viewportdebug: off by default, nine readings on, not stored, old value cleared, layout unchanged");
+    console.log("viewportdebug: off by default, thirteen readings on, not stored, old value cleared, layout unchanged");
   } finally {
     await browser.close();
     server.close();
