@@ -118,12 +118,14 @@ const ASK = {
       // card's presses land when the card is open, so open it first; the
       // collapsed row is what noticestack_browser and noticefold measure.
       if (/^#notices/.test(sel)) {
-        await page.evaluate((sel) => {
-          const row = document.querySelector(sel);
-          const card = row && row.closest(".notice");
-          const t = card && card.querySelector(".notice-fold-toggle");
-          if (t) t.click();
-        }, sel);
+        // The card has no toggle of its own now (claunch-u7mcb A): the
+        // header's switch opens every card on the strip.
+        await page.evaluate(() => {
+          if (!noticeFoldDefaultExpanded()) {
+            noticeFoldDefaultSet(true);
+            noticeFoldScan();
+          }
+        });
         await settle();
       }
       const m = await measure(sel);
@@ -175,6 +177,9 @@ const ASK = {
     await load();
     await page.evaluate(rec => applyRunGate([rec], []), ASK);
     await page.evaluate(() => noticePanelToggle(true));
+    // The panel opens on In-order now (claunch-u7mcb B); the row carrying
+    // Show card instead of Remind is the Waiting list's, so ask for it.
+    await page.evaluate(() => noticePanelTabSet("waiting"));
     for (const w of [380, 280]) {
       await page.evaluate(px => applyNoticeW(px), w);
       await settle();

@@ -180,31 +180,24 @@ const ask = (id) => ({
     assert.equal(c.cards, 5, `all cards are there: ${JSON.stringify(c)}`);
     assert.equal(c.count, "5");
     assert.equal(c.stored, "0");
-    // A phone is where this is for: the mobile rule stretches the header to
-    // the screen's width, and the collapsed one must still be one cell, kept
-    // on screen after a drag.
+    // A PHONE has neither the header nor the strip any more (claunch-u7mcb B):
+    // its notification surface is the panel, and #mobile-notice-row stands in
+    // for the cards. What used to be checked here — that a collapsed header at
+    // 390px is still one cell and stays on screen after a drag — describes a
+    // surface the phone no longer draws. The check that replaces it: at 600px
+    // and below the header is gone and the notice line is up.
     await page.setViewportSize({ width: 390, height: 800 });
     await settle();
-    await page.locator("#notice-head-collapse").click();
-    await settle();
-    const phoneBox = () => page.evaluate(() => {
-      const r = document.getElementById("notice-head").getBoundingClientRect();
-      return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top),
-        width: Math.round(r.width), vw: window.innerWidth };
-    });
-    let pb = await phoneBox();
-    assert.ok(pb.width < 100, `at 390px the collapsed header is one cell: ${JSON.stringify(pb)}`);
-    assert.ok(pb.right <= pb.vw && pb.left >= 0, `and inside the screen: ${JSON.stringify(pb)}`);
-    await page.mouse.move(pb.left + 10, pb.top + 8);
-    await page.mouse.down();
-    await page.mouse.move(pb.left + 10 - 120, pb.top + 8 + 40, { steps: 8 });
-    await page.mouse.up();
-    await settle();
-    pb = await phoneBox();
-    assert.ok(pb.width < 100 && pb.left >= 0 && pb.right <= pb.vw,
-      `a dragged collapsed header stays one cell on screen: ${JSON.stringify(pb)}`);
-    await page.evaluate(() => { localStorage.removeItem("claunch.noticeDrag"); });
-    await page.locator("#notice-head-collapse").click();
+    const phone = await page.evaluate(() => ({
+      head: getComputedStyle(document.getElementById("notice-head")).display,
+      strip: getComputedStyle(document.getElementById("notices")).display,
+      row: getComputedStyle(document.getElementById("mobile-notice-row")).display,
+      rowText: document.getElementById("mobile-notice-row").textContent,
+    }));
+    assert.equal(phone.head, "none", `a phone draws no corner header: ${JSON.stringify(phone)}`);
+    assert.equal(phone.strip, "none", `nor a corner strip: ${JSON.stringify(phone)}`);
+    assert.notEqual(phone.row, "none", `the notice line stands in their place: ${JSON.stringify(phone)}`);
+    assert.ok(/5/.test(phone.rowText), `and counts what is waiting: ${JSON.stringify(phone)}`);
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.reload();
     await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
@@ -518,7 +511,10 @@ const ask = (id) => ({
     assert.equal(f.pressed, "true", `the press reports the expanded default: ${JSON.stringify(f)}`);
     assert.equal(f.glyph, "▸", `the glyph flips to what the next press does: ${JSON.stringify(f)}`);
     assert.equal(f.stored, "expanded", `the choice is kept per browser: ${JSON.stringify(f)}`);
-    assert.ok(f.cards.every((c) => !c.folded && c.toggle === "▾ less"),
+    // A strip card has no toggle of its own any more (claunch-u7mcb A): the
+    // header switch is the one press, and it moved the standing cards rather
+    // than only the ones to come.
+    assert.ok(f.cards.every((c) => !c.folded && c.toggle === null),
       `the cards standing open with the press: ${JSON.stringify(f)}`);
 
     // A card raised after the choice arrives whole.
@@ -548,7 +544,7 @@ const ask = (id) => ({
     f = await folds();
     assert.equal(f.pressed, "false", `the second press is back to folded: ${JSON.stringify(f)}`);
     assert.equal(f.stored, "folded", `and the choice is kept: ${JSON.stringify(f)}`);
-    assert.ok(f.cards.every((c) => c.folded && c.toggle === "▸ more"),
+    assert.ok(f.cards.every((c) => c.folded && c.toggle === null),
       `the cards standing fold with the press: ${JSON.stringify(f)}`);
     await page.evaluate((recs) => applyRunGate(recs, []), ["ask-1", "ask-2", "ask-3"].map(ask));
     await settle();
@@ -572,7 +568,9 @@ const ask = (id) => ({
     await settle();
     await page.evaluate(() => { noticeDragApply({ x: -100, y: 60 }); placeNoticeStrip(); });
     const foldedHead = await head();
-    await page.locator("#notices > .notice .notice-fold-toggle").click();
+    // The header switch, not a card toggle (claunch-u7mcb A): one press for
+    // the whole strip.
+    await page.locator("#notice-head-fold").click();
     // Re-placement also happens on the next poll or a page bar resize.
     await page.evaluate(() => placeNoticeStrip());
     await settle();
@@ -599,11 +597,14 @@ const ask = (id) => ({
     tallHead = await head();
     assert.ok(tallHead.at.bottom <= 892 && tallHead.at.bottom >= 891,
       `the header clamps to the bottom edge: ${JSON.stringify(tallHead)}`);
-    await page.setViewportSize({ width: 600, height: 350 });
+    // 601px is the narrowest width that still draws the corner strip
+    // (claunch-u7mcb B hides it at 600 and below), so this is where the
+    // clamping on a narrow viewport can be measured at all.
+    await page.setViewportSize({ width: 601, height: 350 });
     await settle();
     tallHead = await head();
     assert.ok(tallHead.at.top >= 8 && tallHead.at.bottom <= 342
-      && tallHead.at.left >= 8 && tallHead.at.right <= 592,
+      && tallHead.at.left >= 8 && tallHead.at.right <= 593,
     `shrinking the viewport keeps the header inside: ${JSON.stringify(tallHead)}`);
 
     // The persisted offset was saved at the larger viewport's bottom.
@@ -617,7 +618,9 @@ const ask = (id) => ({
       `a restored position is clamped to the smaller viewport: ${JSON.stringify(tallHead)}`);
 
     // Even the unshifted corner needs clamping when page bars consume the
-    // viewport, and a muted empty strip still has an operable header.
+    // viewport, and a muted empty strip still has an operable header. It runs
+    // at the narrow viewport the block above left, which is what makes the
+    // 500px bar consume it.
     await page.evaluate(() => {
       noticeDragApply({ x: 0, y: 0 });
       const bar = document.createElement("div");

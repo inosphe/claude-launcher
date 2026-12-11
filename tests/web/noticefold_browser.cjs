@@ -183,36 +183,33 @@ const SHORT_ASK = {
     for (const want of ANSWERS) {
       assert(c.presses.includes(want), `folded: the answer ${want} is drawn`);
     }
-    assert(c.toggle === "▸ more", `folded: the toggle offers more (${c.toggle})`);
-    // The three card controls stand in one row at the card's top, above the
-    // title, and every one of them is drawn while the card is folded
-    // (claunch-0uwor: 「less(more), back, hide 버튼들을 항상 같은 위치에」).
+    // The card has no toggle of its own any more (claunch-u7mcb A): the
+    // header's switch is the one press, and whether a card shows its body is
+    // one answer for the whole strip. The card keeps Hide on its fixed row.
+    assert.equal(c.toggle, null, `folded: no card-level toggle (${c.toggle})`);
     assert(c.controls, "folded: the card carries a controls row");
-    assert.deepEqual(c.controls.presses, ["▸ more", "▾ back", "Hide"],
-      `folded: the controls row draws the toggle, back and Hide in that order (${c.controls.presses})`);
-    for (const name of ["toggle", "back", "hide"]) {
-      assert.equal(c.controls[name], c.controls.top,
-        `folded: ${name} stands on the controls row (${c.controls[name]} vs ${c.controls.top})`);
-    }
+    assert.deepEqual(c.controls.presses, ["Hide"],
+      `folded: the controls row carries Hide alone (${c.controls.presses})`);
+    assert.equal(c.controls.hide, c.controls.top,
+      `folded: Hide stands on the controls row (${c.controls.hide} vs ${c.controls.top})`);
     assert.deepEqual(c.presses, ANSWERS,
       `folded: the answers row carries the answers and nothing else (${c.presses})`);
     // The title line, the two-line preview, the answers row, the card's own
     // padding and borders, and the actions row's top margin.
     assert(c.height <= 150, `folded: title and answers plus the two-line preview (${c.height})`);
 
-    await page.click("#notices .run-gate .notice-fold-toggle");
+    await page.click("#notice-head-fold");
     await settle();
     c = await card();
-    assert(!/(?:^|\s)folded(?:\s|$)/.test(c.classes), "toggle: the card opens");
-    assert(c.foldShown, "toggle: the body is back");
-    assert(c.toggle === "▾ less", `toggle: the label flips (${c.toggle})`);
+    assert(!/(?:^|\s)folded(?:\s|$)/.test(c.classes), "the header's press opens the card");
+    assert(c.foldShown, "the press: the body is back");
     for (const want of ANSWERS) {
       assert(c.presses.includes(want), `open: the answer ${want} is still drawn`);
     }
     const openHeight = c.height;
     assert(openHeight > 260, `open: the unfolded card is taller than the collapsed one (${openHeight})`);
 
-    await page.click("#notices .run-gate .notice-fold-toggle");
+    await page.click("#notice-head-fold");
     await settle();
     c = await card();
     assert(/(?:^|\s)folded(?:\s|$)/.test(c.classes), "second press: the card folds again");
@@ -229,7 +226,7 @@ const SHORT_ASK = {
       `short card takes the strip's collapsed mode: ${c.classes}`);
     assert(/(?:^|\s)folded(?:\s|$)/.test(c.classes),
       `short card opens collapsed: ${c.classes}`);
-    assert(c.toggle === "▸ more", `short card folded: the toggle offers more (${c.toggle})`);
+    assert.equal(c.toggle, null, `short card folded: no card-level toggle (${c.toggle})`);
     assert(c.titleShown, "short card folded: the title is up");
     assert(await page.locator("#notices .run-gate > .notice-close").isVisible(),
       "Delete remains visible on the folded gate card");
@@ -292,6 +289,10 @@ const SHORT_ASK = {
         ).join("\n"),
       });
       noticePanelToggle(true);
+      // The panel opens on In-order (claunch-u7mcb B), which draws the same
+      // history rows; the tab is pinned so the row looked up is the one this
+      // check is about and not one that arrives with a later poll.
+      noticePanelTabSet("inorder");
     });
     await settle();
     const hrow = () => page.evaluate(() => {
@@ -372,12 +373,16 @@ const SHORT_ASK = {
     const shortAt = await controlOffsets(SHORT_ASK);
     assert(shortAt.height !== longAt.height,
       `the two cards differ in body length, or this measures nothing (${longAt.height} vs ${shortAt.height})`);
-    assert(longAt.inDock && longAt.inDock.length === 3,
-      `the long card's three controls are in one row (${JSON.stringify(longAt.inDock)})`);
-    assert(shortAt.inDock && shortAt.inDock.length === 3,
-      `the short card's three controls are in one row (${JSON.stringify(shortAt.inDock)})`);
+    // The row carries Hide alone now (claunch-u7mcb A): the toggle is the
+    // header's switch and the send-to-back press is gone. What the check
+    // pins is that the one press that IS the card's own stands at the same
+    // height whatever the body length.
+    assert(longAt.inDock && longAt.inDock.length === 1,
+      `the long card's control is in the row (${JSON.stringify(longAt.inDock)})`);
+    assert(shortAt.inDock && shortAt.inDock.length === 1,
+      `the short card's control is in the row (${JSON.stringify(shortAt.inDock)})`);
     assert.deepEqual(shortAt.inDock, longAt.inDock,
-      `all three controls stand at the same height on both cards (${JSON.stringify([longAt, shortAt])})`);
+      `Hide stands at the same height on both cards (${JSON.stringify([longAt, shortAt])})`);
 
     // 7. claunch-0uwor.1: the row is left-aligned, so the three presses start
     //    where the title starts and the card's right side stays free. Measured

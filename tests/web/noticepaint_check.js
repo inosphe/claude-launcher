@@ -195,6 +195,7 @@ function build() {
     "})();" +
     "\nreturn {noticePanelToggle, runGateSync, noticePanelBatch, noticePanelPaint," +
     " noticeClocksPaint, noticeClocks, noticeHistory, gatePending, noticeBellPaint," +
+    " noticePanelTabSet," +
     " refreshRestartGate, refreshSpawnGate};"
   )(
     (id) => nodes[id] || null,
@@ -251,6 +252,7 @@ function asks(n) {
   for (const n of [2, 12]) {
     const w = build();
     w.api.noticePanelToggle(true);
+    w.api.noticePanelTabSet("waiting");
     w.reset();
     w.api.runGateSync(asks(n), []);
     check(`a feed opening ${n} requests rebuilds the panel once`,
@@ -264,6 +266,7 @@ function asks(n) {
 {
   const w = build();
   w.api.noticePanelToggle(true);
+    w.api.noticePanelTabSet("waiting");
   const recs = asks(6);
   w.api.runGateSync(recs, []);
   w.reset();
@@ -289,6 +292,7 @@ function asks(n) {
 {
   const w = build();
   w.api.noticePanelToggle(true);
+    w.api.noticePanelTabSet("waiting");
   w.reset();
   w.api.noticePanelBatch(() => {
     w.api.runGateSync(asks(3), []);
@@ -307,6 +311,7 @@ function asks(n) {
 {
   const w = build();
   w.api.noticePanelToggle(true);
+    w.api.noticePanelTabSet("waiting");
   w.gate.restart = {
     id: "r1", session: "s9", reason: "serve master 1234abcd",
     requested_at: new Date(BASE).toISOString(),
@@ -343,6 +348,7 @@ function spawnRec(deadline) {
 {
   const w = build();
   w.api.noticePanelToggle(true);
+    w.api.noticePanelTabSet("waiting");
   w.spawn.requests = [spawnRec(BASE + 300000)];
   await w.api.refreshSpawnGate();
   check("the spawn row carries its countdown",
@@ -383,6 +389,9 @@ function spawnRec(deadline) {
   const w = build();
   w.nodes["notice-panel"].className = "hidden";
   w.api.runGateSync(asks(12), []);
+  // The tab is chosen before the open so it costs no rebuild of its own: the
+  // press is a repaint, and this check counts the open's.
+  w.api.noticePanelTabSet("waiting");
   w.reset();
   w.api.noticePanelToggle(true);
   check("opening with 12 waiting requests rebuilds once", w.rebuilds() === 1,
@@ -396,6 +405,8 @@ function spawnRec(deadline) {
 {
   const w = build();
   w.api.runGateSync(asks(3), []);
+  // An open lands on In-order (claunch-u7mcb B), so both opens draw the same
+  // list and the second is a fair comparison for the first.
   w.api.noticePanelToggle(true);
   const first = w.panel();
   w.api.noticePanelToggle(false);

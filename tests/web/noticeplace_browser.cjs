@@ -328,20 +328,27 @@ const server = http.createServer((req, res) => {
     assert.equal(home.bars.some(b => b.sel === "#term-header"), false,
       "the header is down on the home page");
 
-    // --- a phone: the status line owns the top, the header is down --------
+    // --- a phone: no strip at all any more (claunch-u7mcb B) --------------
+    // A phone used to draw the strip below its status line; the reader asked
+    // for the cards to be replaced by one notice line that opens the panel.
+    // So this is no longer a placement case: the strip and its header are
+    // hidden, the line is up, and the cards still exist (the panel and the
+    // bell count them) — the last part is what the checks below keep.
     await page.setViewportSize({ width: 390, height: 844 });
     await visit("s8");
     await showCard("phone");
-    const phone = await assertClear("phone");
-    assert(phone.bars.some(b => b.sel === "#mobile-top"), "the phone's status line is up");
-    assert.equal(phone.bars.some(b => b.sel === "#term-header"), false,
-      "the session header is down on a phone");
-
-    // --- the package's own drawing stays put ------------------------------
-    // The panel is hidden while the strip is up (claunch-k2khb) and this
-    // change does not touch that, but a card that never came back would
-    // pass every assertion above with an empty strip.
-    assert(phone.cards > 0, "cards stay up through a viewport change");
+    const phoneView = await page.evaluate(() => ({
+      strip: getComputedStyle(document.getElementById("notices")).display,
+      head: getComputedStyle(document.getElementById("notice-head")).display,
+      row: getComputedStyle(document.getElementById("mobile-notice-row")).display,
+      mobileTop: document.getElementById("mobile-top").getClientRects().length > 0,
+      cards: document.querySelectorAll("#notices > .notice").length,
+    }));
+    assert.equal(phoneView.mobileTop, true, "the phone's status line is up");
+    assert.equal(phoneView.strip, "none", `a phone draws no corner strip: ${JSON.stringify(phoneView)}`);
+    assert.equal(phoneView.head, "none", `nor its header: ${JSON.stringify(phoneView)}`);
+    assert.notEqual(phoneView.row, "none", `the notice line is up instead: ${JSON.stringify(phoneView)}`);
+    assert(phoneView.cards > 0, `and the cards still exist for the panel: ${JSON.stringify(phoneView)}`);
     assert.deepEqual(errors, []);
     console.log("noticeplace browser checks passed");
   } finally {
