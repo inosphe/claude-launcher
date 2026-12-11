@@ -398,10 +398,11 @@ def test_the_routes_answer_the_status_and_let_only_a_person_press(home, gds6):
     assert all(m == "GET" for m, _ in srv.seen)
 
 
-def test_status_reads_share_one_build_and_a_press_builds_its_own(home, monkeypatch):
+def test_status_reads_share_one_build_and_a_press_builds_none(home, monkeypatch):
     """claunch-wg1xf: the Fleet card polls the status every ~15 s; when a
     build ran longer, every poll started its own and 29 builds held the
-    daemon's interactive pool."""
+    daemon's interactive pool. claunch-3gvfu: a press reads only what it
+    needs (action_view), not the whole build, and the next read builds anew."""
     rec = _record(launch={"inputs": {"spec": NAME}})
     calls, gate = [], threading.Event()
 
@@ -420,11 +421,103 @@ def test_status_reads_share_one_build_and_a_press_builds_its_own(home, monkeypat
         assert [(await r.json())["n"] for r in await asyncio.gather(*reads)] == [1] * 5
         assert (await (await client.get(url)).json())["n"] == 1, "a young answer is reused"
         r = await client.post(f"/api/fleet/launches/{rec['id']}/actions/wake", json={})
-        assert r.status == 404
-        assert len(calls) == 2, "a press reads the status anew"
+        assert r.status == 200, await r.text()
+        assert len(calls) == 1, "a press does not build the status"
+        assert (await (await client.get(url)).json())["n"] == 2, "the press dropped the answer"
         monkeypatch.setattr(fleet_status, "STATUS_TTL", 0.0)
         assert (await (await client.get(url)).json())["n"] == 3, "an old answer is not"
     _serve(scenario, _deps(_board_with(_down()), "x"), [])
+
+
+def _no_display_reads(monkeypatch):
+    """Make the status build's display-only reads fail: a press that still
+    ran them is a 500. Counts the milestone state reads."""
+    def boom(*_a, **_k):
+        raise AssertionError("a press read what only the status screen shows")
+    for mod, name in ((milestone, "scope_rows"), (fleet_status, "human_steps"),
+                      (fleet_status, "progress"), (planner_http, "gds6_panel")):
+        monkeypatch.setattr(mod, name, boom)
+    states = []
+    orig = milestone.state
+    monkeypatch.setattr(milestone, "state", lambda *a, **k: states.append(1) or orig(*a, **k))
+    return states
+
+
+def test_a_press_reads_no_scope_rows_and_the_state_only_for_reap_and_cap(home, monkeypatch):
+    """claunch-3gvfu: a press ran the whole build (28 s for a 227-scope
+    milestone, 20 s of it the scope rows) before it read its body, and the
+    page gave up at 30 s. A report press reads the root run only; a reap
+    press also reads the milestone state, the one board read it needs."""
+    rec, _d, deps = _managed(home)
+    pressed = []
+    states = _no_display_reads(monkeypatch)
+
+    async def scenario(client):
+        r = await client.post(f"/api/fleet/launches/{rec['id']}/actions/wake", json={})
+        assert r.status == 200, await r.text()
+        assert states == [], "a report press reads no milestone state"
+        r = await client.post(f"/api/fleet/launches/{rec['id']}/actions/reap", json={"session": "w2"})
+        assert r.status == 409 and "범위를 쥐고 있다: s2" in (await r.json())["error"]
+        assert states == [1], "a reap press reads the state once"
+    _serve(scenario, deps, pressed)
+    assert pressed == [("report", "woke@87", "woke", {"cwd": "/ws", "scope": "sched@main"})]
+
+
+def test_a_press_reads_its_body_before_anything_else(home, monkeypatch):
+    """claunch-3gvfu: the body was read after the build, so a press whose
+    connection was gone ran the 45 s build and then died on request.json()."""
+    rec, _d, deps = _managed(home)
+    views = []
+    orig = fleet_status.action_view
+    monkeypatch.setattr(fleet_status, "action_view", lambda *a, **k: views.append(1) or orig(*a, **k))
+
+    async def scenario(client):
+        r = await client.post(f"/api/fleet/launches/{rec['id']}/actions/wake", data=b"{not json",
+                              headers={"Content-Type": "application/json"})
+        assert r.status == 400
+        assert views == [], "a bad body reads nothing"
+        r = await client.post(f"/api/fleet/launches/{rec['id']}/actions/wake", json={})
+        assert r.status == 200 and views == [1]
+    _serve(scenario, deps, [])
+
+
+def test_the_screen_and_the_press_judge_every_action_alike(home):
+    """claunch-3gvfu: build (what the screen offers) and action_view (what
+    a press takes) call one actions_of; for the same facts every action's
+    available and why agree."""
+    rec, _d, deps = _managed(home)
+    preset = fleet.get_preset("milestone")[0]
+    screen = fleet_status.build(rec, preset=preset, **deps)
+    for a in screen["actions"]:
+        press = fleet_status.action_view(rec, preset=preset, aid=a["id"], **deps)
+        got = next(x for x in press["actions"] if x["id"] == a["id"])
+        assert (got["available"], got["why"]) == (a["available"], a["why"]), a["id"]
+        assert press["root"] == screen["root"] and press["root_run"] == screen["root_run"]
+    reap = fleet_status.action_view(rec, preset=preset, aid="reap", **deps)
+    assert reap["workers"]["rows"] == screen["workers"]["rows"], "reap sees the same workers"
+
+
+def test_an_attach_press_is_judged_on_the_delegations_now_not_the_cached_status(home):
+    """claunch-3gvfu: the status cache may still offer attach after a
+    delegation was written (another tab, the scheduler); the press reads the
+    delegations again and refuses, so one launch never gets a group twice."""
+    from claude_launcher.daemon import spawn_delegation
+    rec, deps = _legacy(home)
+    url = f"/api/fleet/launches/{rec['id']}/actions/attach"
+
+    async def scenario(client):
+        s = await (await client.get(f"/api/fleet/launches/{rec['id']}/status")).json()
+        assert {a["id"]: a for a in s["actions"]}["attach"]["available"] is True
+        plan = fleet_status.attach_plan(rec, fleet.get_preset("milestone")[0], root="mz-f1-sched",
+                                        target="all", lookup=deps["lookup"])
+        fleet_status.apply_attach(rec, plan, by="elsewhere")  # behind the cache's back
+        s = await (await client.get(f"/api/fleet/launches/{rec['id']}/status")).json()
+        assert {a["id"]: a for a in s["actions"]}["attach"]["available"] is True, "still cached"
+        r = await client.post(url, json={"confirm": True}, headers=COOKIE)
+        assert r.status == 409 and "위임이 이미 있다" in (await r.json())["error"]
+    _serve_people(scenario, deps)
+    groups = [d["group"] for d in spawn_delegation.of_launch(rec["id"])]
+    assert sorted(groups) == sorted(set(groups)), "no group was attached twice"
 
 
 # --------------------------------------------------------------------------- #
