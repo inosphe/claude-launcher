@@ -1322,7 +1322,8 @@ def register(sub) -> None:
     q.set_defaults(func=_guarded(_cmd_slots))
 
     q = csub.add_parser("find", help="which run of this daemon an id names: a claunch run "
-                        "id, or a gds6 run id (run.<id>) in a run's inputs or journal. "
+                        "id, or a gds6 run id (run.<id>) in a run's inputs or journal "
+                        "or in the record of gds6 CLI calls. "
                         "Exit 0 found, 1 not on this daemon, 2 the lookup failed")
     q.add_argument("id", help="a claunch run id (20261211-044139-be2864) or run.<id>")
     q.add_argument("--json", action="store_true")
