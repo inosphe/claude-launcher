@@ -12240,7 +12240,7 @@ class MeshManager:
             and member_in_state(self._member_category(mesh, mesh.members[h]), state)
         ]
 
-    def mesh_rail_row(self, mesh: Mesh) -> dict:
+    def mesh_rail_row(self, mesh: Mesh, live: Optional[Iterable[str]] = None) -> dict:
         """What changes a rail answer, without building one (claunch-o5yp4).
 
         The rail poll answers :meth:`mesh_rail_info` once per mesh, which
@@ -12260,6 +12260,14 @@ class MeshManager:
         can move a row without a roster bump. A field this row cannot cover
         must not be in the answer -- a 304 hiding a stale value is worse
         than the read it saves.
+
+        ``live_members`` is the one field here that is not a stored value: a
+        session changing state (paused -> running, a resume, an archive)
+        bumps no roster counter, so without it a poll would answer 304 and
+        the home card would keep yesterday's count. It is read off the
+        state index (:meth:`mesh_live_member_count`) with the set the caller
+        already built for the poll -- ``live`` is that set, so the walk
+        happens once for the whole answer rather than once per mesh.
         """
         return {
             "name": mesh.name,
@@ -12268,6 +12276,7 @@ class MeshManager:
             "parent_channel": list(mesh.parent_channel),
             "primary": mesh.primary or None,
             "visibility": mesh.visibility if not mesh.primary else None,
+            "live_members": self.mesh_live_member_count(mesh, live),
             "member_count": len(mesh.members),
             "messages": len(mesh.messages),
             "requests": len(mesh.pending_requests) if not mesh.primary else 0,
@@ -12279,6 +12288,7 @@ class MeshManager:
     def mesh_rail_infos(
         self, wanted: Iterable[Tuple[str, int]],
         live: Optional[Iterable[str]] = None,
+        live_sessions: Optional[Iterable[str]] = None,
     ) -> Dict[str, dict]:
         """Rail rows for ``wanted`` (``(mesh name, revision)``), rebuilding
         only the meshes whose revision moved (claunch-riter).
@@ -12311,13 +12321,15 @@ class MeshManager:
             if mesh is None:
                 cache.pop(name, None)
                 continue
-            info = self.mesh_rail_info(mesh)
+            info = self.mesh_rail_info(mesh, live_sessions)
             cache[name] = (rev, info)
             out[name] = info
         self._rail_infos = cache
         return out
 
-    def mesh_rail_info(self, mesh: Mesh) -> dict:
+    def mesh_rail_info(
+        self, mesh: Mesh, live: Optional[Iterable[str]] = None
+    ) -> dict:
         """The dashboard rail's compact mesh summary.
 
         The rail needs local session memberships to label its rows and a few
@@ -12347,7 +12359,85 @@ class MeshManager:
             "messages": len(mesh.messages),
             "requests": len(mesh.pending_requests) if not mesh.primary else 0,
             "visibility": mesh.visibility if not mesh.primary else None,
+            # Above the member rows (claunch-gmjd2): the home card counts
+            # meshes by this, and must not derive it from a session cache the
+            # ended pages fill in a page at a time (see
+            # :meth:`mesh_live_member_count`). The set the poll built is
+            # passed through -- dropping it here made every rebuilt mesh
+            # rebuild the whole state index.
+            "live_members": self.mesh_live_member_count(mesh, live),
         }
+
+    def live_member_names(self) -> Optional[set]:
+        """Every session this daemon still has, by the roster's ``current``
+        partition -- :data:`CURRENT_CATEGORIES` (claunch-gmjd2).
+
+        Built once per rail answer and handed to
+        :meth:`mesh_live_member_count`, so a poll over thousands of meshes
+        reads one set instead of re-deriving a category per member. ``None``
+        when the manager has no registry (a test double): the count then
+        classifies per member, which is slower and never stale.
+
+        The index is ``state_lists``, the same one the daemon's own
+        ``?state=`` reads take names from, so the card and a roster read
+        cannot disagree about what "live" means. Classifying every member
+        with :meth:`_member_category` on each poll was 14,845 members on the
+        live fleet (5,112 in the ``claunch`` mesh alone).
+        """
+        lookup = getattr(self.manager, "state_lists", None)
+        if lookup is None:
+            return None
+        return set(lookup().names_for(CURRENT_CATEGORIES))
+
+    def mesh_live_member_count(
+        self, mesh: Mesh, live: Optional[Iterable[str]] = None
+    ) -> int:
+        """How many of this daemon's members in ``mesh`` are still live
+        sessions (claunch-gmjd2).
+
+        The home card cannot answer this itself: the live session poll
+        returns only running records and the ended ones arrive a page at a
+        time, so a page asking "is this member's session in my cache" reads a
+        paused member as ended before the cursor reaches it and as live after
+        -- one mesh changing partition with nothing resumed. The daemon has
+        the whole registry, so it answers and the page prints.
+
+        ``live`` is the roster's own ``current`` partition,
+        :data:`CURRENT_CATEGORIES` -- running, hold, delayed. A held member is
+        asleep and a delayed one is a held record the restore queue has not
+        reached; a message wakes both, so neither is gone. Paused is **not**
+        live: it is a session stopped with the pause marker, waiting for a
+        person to resume it, and the issue names it as ended. ``failed``,
+        ``killed``, ``archived`` and ``missing`` are out for the same reason
+        (nobody is behind a ``missing`` row).
+
+        An **other daemon's** member is always counted, before the ``live``
+        set is looked at: its death is never reported here ("unknown is not
+        dead", :meth:`_member_category`), and a count that dropped it would
+        file a mesh with only remote members as ended -- hiding a mesh
+        somebody may be working in. It is not in ``live`` at all (that set
+        holds this daemon's sessions), so this branch is the rule, not the
+        set: do not "add remote to the set" to fix a remote mesh.
+
+        ``live`` is the set :meth:`live_member_names` built for this answer
+        when the caller has one; without it the partition is read off the
+        state index here, and without an index at all (a test double) every
+        member is classified with :meth:`_member_category`.
+        """
+        count = 0
+        for member in mesh.members.values():
+            if not self._is_local(mesh, member):
+                # Another daemon's member: unknown, not dead. Counted here and
+                # not through `live`, which holds no session of theirs.
+                count += 1
+                continue
+            if live is not None:
+                if member.session in live:
+                    count += 1
+            elif member_in_state(self._member_category(mesh, member),
+                                 DEFAULT_MEMBER_STATE):
+                count += 1
+        return count
 
     def mesh_requests_info(self, mesh: Mesh) -> dict:
         """One mesh's pending join requests, and nothing else (claunch-9ou8p).

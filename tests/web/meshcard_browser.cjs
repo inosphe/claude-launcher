@@ -38,18 +38,26 @@ const { chromium } = require("playwright");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 
-// 300 meshes: the first four have a member the session poll still lists as
-// live, the rest have a member whose record is gone (killed). The page's
-// live set is `sessionsCache`, so a member absent from it is ended -- the
-// ended pages arrive one at a time (railEndedPage) and could not be asked.
+// 300 meshes: the first four have a live member, the rest do not. The
+// daemon answers "live" per mesh (`live_members`, claunch-gmjd2); the page
+// only prints it, so this fixture says what the daemon would say.
 const LIVE = 4;
 const MESHES = Array.from({ length: 300 }, (_, i) => ({
   name: `parent-${(0x0023c5d1dc80 + i * 7919).toString(16).padStart(12, "0")}`,
   member_count: 1,
   members: [{ session: `s${1000 + i}`, handle: `w${i}`, role: "worker", local: true }],
+  live_members: i < LIVE ? 1 : 0,
   roles: {},
 }));
-const SESSIONS = MESHES.slice(0, LIVE).map((m) => ({ name: m.members[0].session, status: "idle" }));
+// The session poll only ever answers running records (`state=current` on a
+// rail read), so a paused member is NOT here. The card must still call its
+// mesh live: if it falls back to guessing from this cache it would count
+// s1002 as ended and the "4 meshes with a live member" line would read 3.
+const SESSIONS = [
+  { name: "s1000", status: "idle" },
+  { name: "s1001", status: "busy" },
+  { name: "s1021", status: "idle" },
+];
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://fixture");
@@ -132,20 +140,25 @@ async function measure(browser, viewport) {
   assert.equal(c.head, "#/mesh", "the head still leads to the Mesh page");
   assert.equal(c.anchorAround, false, "the card is not inside a link");
 
-  // The dead meshes' sessions are killed, so their names are not rows.
+  // The dead meshes are not rows, and the card took the daemon's word: this
+  // fixture's dead members are not in the session cache either, so a card
+  // judging from the cache instead of `live_members` would have called every
+  // one of them live (the row it used to read, claunch-gmjd2 review).
   const deadNames = MESHES.slice(LIVE).map((m) => m.name);
   for (const name of deadNames.slice(0, 5)) {
     assert.ok(!c.names.includes(name), `${name} has only an ended member and is not a row at ${at(c)}`);
   }
 
   // More live meshes than the cap: the button opens the rest, and it is a
-  // touch target that stays on the page.
-  const everyLive = MESHES.map((m) => ({ name: m.members[0].session, status: "idle" }));
+  // touch target that stays on the page. The server says every mesh is live;
+  // the session cache says nothing about them -- the count must follow the
+  // server (claunch-gmjd2 review point 3).
+  const everyLive = MESHES.map((m) => ({ ...m, live_members: 1 }));
   await page.evaluate(([meshes, sessions]) => {
     meshCache = meshes;
     sessionsCache = sessions;
     renderHome();
-  }, [MESHES, everyLive]);
+  }, [everyLive, SESSIONS]);
   c = await card();
   assert.equal(c.items, 6, `collapsed, six names at ${at(c)}`);
   assert.ok(c.more, `${tag}: a button opens the rest`);
@@ -179,13 +192,13 @@ async function measure(browser, viewport) {
   // A mesh appears above the row in view between two renders: the same row
   // stays in view (restored by name, not by pixels).
   await page.evaluate((meshes) => {
-    meshCache = [{ name: "parent-000000000000", member_count: 2, members: [], roles: {} }, ...meshes];
+    meshCache = [{ name: "parent-000000000000", member_count: 2, members: [], live_members: 1, roles: {} }, ...meshes];
     renderHome();
-  }, MESHES);
+  }, everyLive);
   c = await card();
   assert.equal(c.topRow, before.topRow, `a mesh added above keeps the same row in view at ${at(c)}`);
   assert.ok(c.scrollTop > before.scrollTop, `the list moved down by the added row at ${at(c)}`);
-  await page.evaluate((meshes) => { meshCache = meshes; renderHome(); }, MESHES);
+  await page.evaluate((meshes) => { meshCache = meshes; renderHome(); }, everyLive);
 
   // Safari does not focus a button on a mouse press; model that with a
   // click that moves no focus, so the focus asserted after it is the page's.
@@ -203,11 +216,22 @@ async function measure(browser, viewport) {
     meshCache = meshes.slice(0, 3);
     sessionsCache = sessions.slice(0, 3);
     renderHome();
-  }, [MESHES, SESSIONS]);
+  }, [everyLive, SESSIONS]);
   c = await card();
   assert.equal(c.items, 3);
   assert.equal(c.more, null, `nothing hidden, no button at ${at(c)}`);
   assert.equal(c.subs[0], "3 meshes with a live member");
+
+  // The server flips one mesh between two polls (a member resumes, or ends):
+  // the card follows the answer, not a cache it happened to hold
+  // (claunch-gmjd2 review point 1 -- a 304 that froze this was the bug).
+  const flipped = everyLive.map((m, i) => ({ ...m, live_members: i === 0 ? 0 : 1 }));
+  await page.evaluate((meshes) => { meshCache = meshes; renderHome(); }, flipped);
+  c = await card();
+  assert.equal(c.subs[0], "299 meshes with a live member · 1 ended",
+    `a mesh the server reports ended moves to the count at ${at(c)}`);
+  assert.ok(!c.names.includes(MESHES[0].name),
+    `the mesh the server reports ended is not a row at ${at(c)}`);
 
   assert.deepEqual(errors, [], `${tag}: no page errors: ${errors.join(" | ")}`);
   await page.close();

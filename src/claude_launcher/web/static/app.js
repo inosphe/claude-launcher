@@ -38971,28 +38971,37 @@ function homeCard(title, href, subtitle) {
 
 /* Which meshes still have somebody in them (claunch-gmjd2).
 
-   Read from the roster rows the mesh poll already carries (`members` holds
-   only this daemon's members — claunch-wm2xp's rail row) and the live
-   sessions the session poll already holds.
+   The daemon answers it: each rail row carries `live_members`, how many of
+   this daemon's members are still live sessions (daemon/mesh.py
+   `mesh_live_member_count`, the roster's own `current` partition — running,
+   hold, delayed; paused, failed, killed and archived are ended).
 
-   The test is the live set, not the dead one, and that direction is what
-   makes it answerable: `/api/sessions?view=rail&state=current` returns
-   EVERY session that is not ended, so a member's session is in
-   `sessionsCache` exactly when it is alive. The ended ones arrive a page at
-   a time (`railEndedPage`, 200 rows a poll), so asking "is this one known
-   dead" would read most meshes as alive — measured on the live daemon,
-   3,848 meshes and a "+3848 more" button that said nothing.
+   It is computed there and not here because this page cannot: the live
+   session poll returns only running records and the ended ones arrive a
+   page at a time (`railEndedPage`, 200 a poll). Asking "is this member's
+   session in my cache" therefore read a paused member as ended before the
+   cursor reached it and as live after — one mesh changing partition with
+   nothing resumed. Measured on the live fleet, the cache-based version
+   showed 389 live meshes where the answer is 874.
 
-   A mesh with no local members is left alone: another daemon's members are
-   not in this answer, and the roster's own rule for them is that an unknown
-   session is not a dead one (app.js:73353).  */
+   An older daemon sends no `live_members`; the row then falls back to the
+   cache test, for the one poll it takes this page to reload after an
+   upgrade. */
+function homeMeshLive(m) {
+  const n = m && m.live_members;
+  if (typeof n === "number") return n > 0;
+  const live = homeMeshLiveSet();
+  const local = (m && m.members) || [];
+  // Another daemon's members are not in this browser's cache; the roster's
+  // rule is that an unknown session is not a dead one (app.js:73353).
+  return !local.length || local.some((mem) => live.has(mem.session));
+}
+
 function homeMeshLiveSet() {
   const live = new Set();
   for (const s of sessionsCache || []) {
-    // `sessionCategory` is the roster's own partition (app.js:6150); the
-    // ended words are the ones the roster's default filter leaves out.
-    const category = sessionCategory(s);
-    if (category === "killed" || category === "archived" || category === "failed") continue;
+    if (sessionCategory(s) === "killed" || sessionCategory(s) === "archived"
+        || sessionCategory(s) === "failed" || sessionCategory(s) === "paused") continue;
     live.add(s.name);
   }
   return live;
@@ -39002,14 +39011,9 @@ function homeMeshLiveSet() {
    ones that do not, each keeping the poll's order (name order, which is
    what the page has always drawn). */
 function homeMeshSplit() {
-  const live = homeMeshLiveSet();
   const up = [];
   const ended = [];
-  for (const m of meshCache || []) {
-    const local = (m && m.members) || [];
-    const alive = !local.length || local.some((mem) => live.has(mem.session));
-    (alive ? up : ended).push(m);
-  }
+  for (const m of meshCache || []) (homeMeshLive(m) ? up : ended).push(m);
   return { live: up, ended };
 }
 
@@ -39054,8 +39058,10 @@ function homeMeshCard() {
     // page stopped drawing rows for, and a reader looking for one needs to
     // know it was left out on purpose rather than never seen.
     const note = el("p", "home-sub home-ended-note",
-      `${homeCount(ended.length)} mesh${ended.length === 1 ? "" : "es"} have only `
-      + "ended members — listed on the Mesh page");
+      ended.length === 1
+        ? "1 mesh has only ended members — listed on the Mesh page"
+        : `${homeCount(ended.length)} meshes have only ended members — `
+          + "listed on the Mesh page");
     card.appendChild(note);
   }
   const hidden = Math.max(0, live.length - HOME_MESH_SHOWN);

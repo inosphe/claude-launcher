@@ -92,9 +92,9 @@ def test_a_304_is_decided_without_building_a_rail_row(home, tmp_path, monkeypatc
     calls = []
     real = MeshManager.mesh_rail_info
 
-    def spy(self, mesh):
+    def spy(self, mesh, live=None):
         calls.append(mesh.name)
-        return real(self, mesh)
+        return real(self, mesh, live)
 
     monkeypatch.setattr(MeshManager, "mesh_rail_info", spy)
 
@@ -126,9 +126,9 @@ def test_an_unchanged_mesh_answers_the_row_built_for_it(home, tmp_path, monkeypa
     calls = []
     real = MeshManager.mesh_rail_info
 
-    def spy(self, mesh):
+    def spy(self, mesh, live=None):
         calls.append(mesh.name)
-        return real(self, mesh)
+        return real(self, mesh, live)
 
     monkeypatch.setattr(MeshManager, "mesh_rail_info", spy)
 
@@ -328,5 +328,131 @@ def test_the_control_socket_carries_the_version_and_the_stamp(home, tmp_path):
         answer = data["answers"][RAIL]
         assert answer["partial"] is True and answer["meshes"] == []
         assert data.get("etags", {}).get(RAIL) == etag
+
+    _serve_run(tmp_path, scenario)
+
+
+def test_live_members_is_in_the_stamp_row_and_follows_a_session_state(home, tmp_path):
+    """``live_members`` is the one rail field that is not a stored value
+    (claunch-gmjd2). A session moving out of the live partition bumps no
+    roster counter, so if the stamp row did not carry the count a poll would
+    answer 304 and the home card would keep a stale number -- the failure a
+    reviewer named on the first version of this change.
+
+    Pins what "live" means too: the roster's ``current`` partition (running,
+    hold, delayed). ``missing`` is not live, and a paused session is not
+    either -- it waits for a person, and the issue names paused as ended.
+    """
+    import sys
+
+    from claude_launcher import store
+    from claude_launcher.daemon.harness import SessionDef
+
+    store.update(lambda doc: doc.update(
+        {"harnesses": {"py": {"command": [sys.executable, "-u", "-c",
+                                          "import sys\nprint('READY')\nfor _ in sys.stdin: pass\n"]}}}))
+
+    async def scenario(mm, client, _app):
+        mm.create("team")
+        _fill(mm.get("team"), 2)          # two members with no session behind them
+        first = await (await _get(client, RAIL)).json()
+        (row,) = first["meshes"]
+        assert row["live_members"] == 0, row   # ``missing`` is not live
+
+        # A session with a record joins: one live member, and the stamp moves
+        # even though member_count / roster_version answer the same bytes.
+        mm.manager.create(SessionDef(name="live1", harness="py", cwd=str(tmp_path)))
+        mm.get("team").members["live1"] = Member("live1", "live1", role="worker")
+        mm._roster_changed(mm.get("team"))
+        joined = await (await _get(client, RAIL)).json()
+        (row,) = joined["meshes"]
+        assert row["live_members"] == 1, row
+        assert joined["stamp"] != first["stamp"], "the count must move the stamp"
+
+        # Ending it (exited, no pause/hold marker -> killed) moves the stamp
+        # back, with no roster change at all. This is the 304 the first
+        # version of the change could not see.
+        mm.manager.get("live1").exited = True   # the state field's hook moves the index
+        ended = await (await _get(client, RAIL)).json()
+        (row,) = ended["meshes"]
+        assert row["live_members"] == 0, row
+        assert ended["stamp"] != joined["stamp"], "a session ending must move the stamp"
+
+    _serve_run(tmp_path, scenario)
+
+
+def test_the_live_set_is_built_once_per_poll(home, tmp_path, monkeypatch):
+    """The set is built once and threaded down, not rebuilt per mesh
+    (claunch-gmjd2). ``mesh_rail_info`` used to drop its ``live`` argument, so
+    every rebuilt mesh called ``state_lists().names_for`` again -- the cost
+    ``live_member_names`` exists to remove, and no test noticed because the
+    answer was the same.
+
+    Counts the builds: one per poll, whether the poll rebuilds one mesh or
+    many.
+    """
+    builds = []
+    per_member = []
+    real = MeshManager.live_member_names
+    real_cat = MeshManager._member_category
+
+    def spy(self):
+        builds.append(1)
+        return real(self)
+
+    def cat_spy(self, mesh, member):
+        # The per-member classifier is what the dropped `live` argument used
+        # to reach, once per member (the reviewer measured 9 calls on 3x3).
+        # Counting `live_member_names` alone did not catch that: api.py calls
+        # it once per poll either way.
+        per_member.append(member.handle)
+        return real_cat(self, mesh, member)
+
+    monkeypatch.setattr(MeshManager, "live_member_names", spy)
+    monkeypatch.setattr(MeshManager, "_member_category", cat_spy)
+
+    async def scenario(mm, client, _app):
+        for name in ("a", "b", "c"):
+            mm.create(name)
+            _fill(mm.get(name), 2)
+        await _get(client, RAIL)
+        assert len(builds) == 1, f"one live set per poll, got {len(builds)}"
+        assert per_member == [], (
+            f"the set was given, so no member is classified one by one: {per_member}")
+
+        builds.clear()
+        per_member.clear()
+        # A poll that rebuilds all three rows still builds the set once.
+        for name in ("a", "b", "c"):
+            mm.get(name).messages.append({"id": "x"})
+        await _get(client, RAIL)
+        assert len(builds) == 1, f"one live set per poll, got {len(builds)}"
+        assert per_member == [], (
+            f"a rebuilt row must not classify members: {per_member}")
+
+    _serve_run(tmp_path, scenario)
+
+
+def test_a_remote_member_keeps_its_mesh_live(home, tmp_path):
+    """Another daemon's member counts as live (claunch-gmjd2).
+
+    Its death is never reported here, so unknown is not dead. It is counted
+    before the ``live`` set is read -- that set holds this daemon's sessions
+    and never one of theirs -- so this pins the branch, not the set. Without
+    it a mesh whose only members are remote would read as ended.
+    """
+    async def scenario(mm, client, _app):
+        mm.create("team")
+        mm.mirror = "pcA"           # our machine, so "pcB" is somebody else's
+        row = mm.get("team")
+        # ``members`` in the rail answer is local-only, so a remote member is
+        # in the roster and not in that list: the count must still see it.
+        row.members["guest"] = Member("guest", "guest-on-pcB", role="worker",
+                                      machine="pcB")
+        mm._roster_changed(row)
+        doc = await (await _get(client, RAIL)).json()
+        (team,) = doc["meshes"]
+        assert team["members"] == [], team          # no local member
+        assert team["live_members"] == 1, team      # the remote one is not dead
 
     _serve_run(tmp_path, scenario)
