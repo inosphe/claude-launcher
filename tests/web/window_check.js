@@ -126,6 +126,11 @@ async function refreshWindowPool() {}
 let poolLogs = {};
 function poolLogsStick() {}
 function windowPoolSection() { return el("section", "window-pool"); }
+// The mesh locks section (claunch-0fm1r.1) is pinned by an API test
+// (tests/test_mesh_lease_queue.py::test_api_locks); here it is stubbed out.
+let windowLocks = null;
+async function refreshWindowLocks() {}
+function windowLocksSection() { return el("section", "window-locks"); }
 function sweepBatchSettingCard() { return el("section", "sweep-batch-settings"); }
 async function api(url, opts) {
   fetched.push(url);
