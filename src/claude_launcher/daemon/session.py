@@ -740,20 +740,31 @@ def restart_state(session, *, boot_restoring: bool = False,
         # reads it first); it must win here too, or the row loses the
         # "archived" word the rail draws it by.
         return RESTART_NONE
+    actor = getattr(session, "ended_by", None) or {}
+    ended_for_restart = (
+        isinstance(actor, dict)
+        and actor.get("kind") == "daemon"
+        and actor.get("reason") == "restart")
+    exited = getattr(session, "exited", False)
+    failed = bool(getattr(session, "failed_at", None))
+    # An ending comes before a pending relaunch: a record whose relaunch this
+    # boot already failed is finished, whatever marker it still carries. Both
+    # restart-backed failures land here -- a queued record whose relaunch
+    # raised (``fail_delayed``; it clears ``delayed_at`` but keeps
+    # ``ended_by``) and one this pass could not relaunch (``boot_failed``,
+    # whose record ``_retire`` keeps the registry's ``delayed_at``). The
+    # restart fact is the ender or the pass's own list; ``failed_at`` alone
+    # is an ordinary crash and stays off the axis.
+    if exited and (failed or boot_failed) and (ended_for_restart or boot_failed):
+        return RESTART_FAILED
     # ``delayed_at`` is written only by the boot's restore queue
     # (manager._defer_restore) and by a PTY-host relaunch's own queue, so its
-    # presence IS the restart fact: the boot owes this record a relaunch.
+    # presence IS the restart fact: the boot owes this record a relaunch. A
+    # hand wake of a plain hold has no delayed_at and never gets here.
     if getattr(session, "delayed_at", None):
-        # A relaunch in flight for a queued record is still the queue's work;
-        # a hand wake of a plain hold has no delayed_at and never gets here.
+        # A relaunch in flight for a queued record is still the queue's work.
         return RESTART_WAKING if waking else RESTART_QUEUED
-    if boot_failed and getattr(session, "exited", False) and not waking:
-        return RESTART_FAILED
-    actor = getattr(session, "ended_by", None) or {}
-    if (getattr(session, "exited", False)
-            and isinstance(actor, dict)
-            and actor.get("kind") == "daemon"
-            and actor.get("reason") == "restart"
+    if (exited and ended_for_restart
             and not getattr(session, "held_at", None)
             and not getattr(session, "paused_at", None)):
         # The old daemon ended it for a restart. Whether the next boot

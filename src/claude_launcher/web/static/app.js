@@ -25350,16 +25350,15 @@ function termInputEndedWhy() {
     // An ended record the boot still owes a relaunch is "not known yet" the
     // same way a missing one is (claunch-fa83c.3): a delayed record and the
     // drain window both read exited, and the line said "session ended" over
-    // a session the restore queue was about to start. The daemon's axis
-    // says which (claunch-fa83c.1); a record off it keeps the old reading.
+    // a session the restore queue was about to start. Only the daemon's
+    // axis decides this -- the record exists and says exited, so a kill, a
+    // hold or a crash with no restart behind it stays an ending even while
+    // the boot is restoring other sessions.
     const axis = rec.restart && rec.restart.state;
     const owed = axis === "queued" || axis === "draining" || axis === "waking";
-    const unseen = !axis && (typeof sessionsRestoringNow === "function"
-      ? sessionsRestoringNow()
-      : (typeof sessionsBootPhase !== "undefined" && sessionsBootPhase === "restoring"));
-    if (owed || unseen) {
+    if (owed) {
       return { ended: false, coming_back: true, ...seen,
-               why: owed ? `record on the restart axis (${axis})` : "record not read yet (the daemon is restoring)" };
+               why: `record on the restart axis (${axis})` };
     }
     return { ended: true, why: "record exited", ...seen };
   }

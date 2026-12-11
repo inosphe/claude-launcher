@@ -191,11 +191,24 @@ check("a failed relaunch keeps the ended line",
         rows: [{ name: "s1", status: "exited", pid: 100,
                  restart: { state: "failed", restarting: true } }] })),
       FIELD.placeholder);
-/* A record off the axis under a ready boot keeps the old reading. */
-check("an exited record off the axis under a ready boot still says ended",
-      ENDED.test(paint({ name: "s1", ended: true, pid: 100, snapshot: null, restoring: false,
-        rows: [{ name: "s1", status: "exited", pid: 100 }] })),
-      FIELD.placeholder);
+/* A record off the axis keeps the old reading, ready boot or restoring:
+   the record exists and says exited, so only the daemon's axis can turn
+   that into "coming back". A kill, a hold or a crash during a restore must
+   not be dressed up as a return (review of s7531-a, claunch-fa83c.3). */
+for (const [record, label] of [
+  [{ name: "s1", status: "exited", pid: 100 }, "a plain ended record"],
+  [{ name: "s1", status: "exited", pid: 100, held_at: "t" }, "a person's hold"],
+  [{ name: "s1", status: "exited", pid: 100, ended_by: { kind: "user" } }, "a kill"],
+  [{ name: "s1", status: "exited", pid: 100, failed_at: "t" }, "an ordinary crash"],
+  [{ name: "s1", status: "exited", pid: 100, archived_at: "t" }, "an archived record"],
+]) {
+  for (const restoring of [false, true]) {
+    const text = paint({ name: "s1", ended: true, pid: 100, snapshot: null, restoring,
+                         rows: [record] });
+    check(`${label} off the axis says ended (restoring=${restoring})`,
+          ENDED.test(text), text);
+  }
+}
 ctx.set({ restoring: false });
 
 /* --- a record the boot has not adopted yet is not an ending ------------

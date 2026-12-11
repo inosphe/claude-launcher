@@ -119,6 +119,20 @@ TABLE = [
     ("a live session in a boot's failed list",
      {"exited": False}, {"boot_restoring": True, "boot_failed": True},
      RESTART_NONE),
+    # -- an ending beats a pending relaunch (second review of s7531-a) --
+    # The pass retired a record it could not relaunch and kept the
+    # registry's delayed_at: it must read failed, not "still queued".
+    ("a queued record this boot could not relaunch",
+     {"exited": True, "held_at": T0, "delayed_at": T0, "ended_by": RESTART_ACTOR},
+     {"boot_restoring": True, "boot_failed": True}, RESTART_FAILED),
+    # fail_delayed clears delayed_at but keeps ended_by=daemon/restart: that
+    # record failed its relaunch and must not promise one, restoring or not.
+    ("a queued relaunch that raised, while this boot restores",
+     {"exited": True, "failed_at": T0, "ended_by": dict(RESTART_ACTOR)},
+     {"boot_restoring": True}, RESTART_FAILED),
+    ("a queued relaunch that raised, after the boot is ready",
+     {"exited": True, "failed_at": T0, "ended_by": dict(RESTART_ACTOR)},
+     {}, RESTART_FAILED),
     # A live session that is merely being woken is running, and nothing on
     # this axis may say otherwise.
     ("a live session with a wake in flight", {"exited": False}, {"waking": True},
