@@ -1896,13 +1896,17 @@ def _rail_answers(cwd: str, scope: str, state: dict) -> List[dict]:
         out.append({"kind": runtime.HOLD_LOOP, "instance": lim.get("instance"),
                     "label": lim.get("label") or lim.get("node"),
                     "count": lim.get("iterations"), "max": lim.get("max"),
+                    # the loop's limit_hold (claunch-1ltj1): the raises its
+                    # card offers instead of the ones sized from max, its
+                    # release and the deadline the timeout releases at
+                    **({"limit_hold": lim["limit_hold"]} if lim.get("limit_hold") else {}),
                     **_rail_opened(lim.get("opened_at"))})
     for lim in payload.get("visit_limits") or []:
         out.append({"kind": runtime.HOLD_VISIT, "instance": lim.get("instance"),
                     "label": lim.get("label") or lim.get("node"),
                     "count": lim.get("visits"), "max": lim.get("max"),
-                    # the loop's visit_hold policy (claunch-fb1ej): its raises,
-                    # its release and the deadline the timeout releases at
+                    # the loop's limit_hold policy (claunch-fb1ej, formerly
+                    # visit_hold): its raises, its release and the deadline
                     **({"visit_hold": lim["visit_hold"]} if lim.get("visit_hold") else {}),
                     **_rail_opened(lim.get("opened_at"))})
     if state.get("status") == runtime.ST_WAITING:

@@ -57,7 +57,7 @@ function sliceConst2(name) {
 
 const fns = new Function("document", "mdInto",
   [slice("el"), slice("cf2QuestionView"), sliceConst("CF2_ANSWER_MEANINGS"),
-   slice("cf2AnswerLegend"), slice("cf2AskLegendItems"), slice("cf2LimitPresses"),
+   slice("cf2AnswerLegend"), slice("cf2AskLegendItems"), slice("cf2LimitPresses"), slice("cf2LoopRaiseSteps"),
    sliceConst2("CF2_WORKTREE_INPUT"), slice("cf2OptionInput"),
    slice("cf2AnswerHeld"), slice("cf2AskKind")].join("\n") +
   "\nreturn { cf2QuestionView, cf2AnswerLegend, cf2AskLegendItems, cf2LimitPresses," +
@@ -165,6 +165,15 @@ check("a visit limit under loop.visit_hold offers its raises, the release and st
 check("...and the release names the input it turns off",
       /emergency_merge/.test(fns.cf2LimitPresses(true, 200, { extend: [], release: "emergency_merge" })[0][0]),
       true);
+check("a loop limit under loop.limit_hold offers its raises in place of the sized ones (claunch-1ltj1)",
+      fns.cf2LimitPresses(false, 500, { extend: [100, 500, 1000] }).map(([n, , b]) => [n, b]),
+      [["Allow 100 more", { by: 100 }], ["Allow 500 more", { by: 500 }],
+       ["Allow 1000 more", { by: 1000 }], ["Stop the loop", { stop: true }]]);
+check("...a release-only hold keeps the sized raises and adds the release",
+      fns.cf2LimitPresses(false, 25, { extend: [], release: "on", timeout: 60 }).map(([, , b]) => b),
+      [{ by: 5 }, { by: 15 }, { release: true }, { stop: true }]);
+check("...and the release names the input it turns off",
+      /\bon\b/.test(fns.cf2LimitPresses(false, 25, { release: "on" })[2][0]), true);
 const legend = fns.cf2AnswerLegend([["a", "does A"], ["b", ""], ["c", "does C"]]);
 check("the legend is a .cf2-legend list, one row per meaning, empty ones left out",
       [legend.tag, legend.className, legend.children.map((li) => li.children.map(text).join(""))],

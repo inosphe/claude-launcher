@@ -11255,11 +11255,12 @@ async def h_cflow2_input(request: web.Request) -> web.Response:
 
 async def h_cflow2_extend(request: web.Request) -> web.Response:
     """Answer a v2 ``loop_limit`` hold: allow ``by`` more iterations,
-    ``reset`` the loop's count (it gets its full ``max`` again), or ``stop``
-    the loop (it finishes ``fail``). With ``visits: true`` it answers a
+    ``reset`` the loop's count (it gets its full ``max`` again), ``stop``
+    the loop (it finishes ``fail``), or ``release`` it when the loop declares
+    ``limit_hold.release`` (claunch-1ltj1). With ``visits: true`` it answers a
     ``visit_limit`` hold instead (``runtime.extend_visits``: ``by`` more
-    visits of the node over the run, ``stop``, or ``release`` for a loop body
-    whose loop declares ``visit_hold.release``, claunch-fb1ej; no reset).
+    visits of the node, ``stop``, or ``release`` for a loop body whose loop
+    declares ``limit_hold.release``, claunch-fb1ej; no reset).
     Body: cwd, scope, node (optional with one hold), by, stop, reset, visits,
     release."""
     resolved, err = await _cflow_action_cwd(request)
@@ -11276,8 +11277,6 @@ async def h_cflow2_extend(request: web.Request) -> web.Response:
     release = bool(body.get("release"))
     if reset and body.get("visits"):
         return json_error(400, "'reset' answers a loop limit, not a visit limit")
-    if release and not body.get("visits"):
-        return json_error(400, "'release' answers a visit limit (visits: true)")
     # ``visits: true`` answers a ``visit_limit`` hold (the chart's
     # max_visits) instead of a loop's ``loop_limit``.
     if body.get("visits"):
@@ -11285,7 +11284,7 @@ async def h_cflow2_extend(request: web.Request) -> web.Response:
                                    **({"release": True} if release else {}))
     else:
         extend = functools.partial(cflow2_runtime.extend_loop, node, by, stop=stop,
-                                   reset=reset)
+                                   reset=reset, **({"release": True} if release else {}))
     payload = await asyncio.to_thread(extend, cwd=cwd, scope=scope)
     payload["nudge_scheduled_sessions"] = await _nudge_sessions(
         request.app["manager"], cwd, scope, NUDGE_CFLOW2_ANSWERED

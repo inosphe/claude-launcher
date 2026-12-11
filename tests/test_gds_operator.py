@@ -1,8 +1,8 @@
 """The gds6 operator: a second workflow on operator v2's surface.
 
 What has to hold (claunch-eyz0s):
-  - ``gds-operator-v2`` compiles with no finding but the declared
-    ``unbounded-visits`` (the same service loop operator-v2 runs), and its one
+  - ``gds-operator-v2`` compiles with no finding (its ``max_visits: 0`` has
+    no force_target to leave open, claunch-1ltj1), and its one
     ``observe`` task carries the run's gds6 address and the nudge rules;
   - the pack ``gds6-operator`` ships in the package and is not on-demand;
   - an operator record names its workflow (``operator-v2`` by default),
@@ -31,8 +31,8 @@ def _chart():
 
 
 # -- definition ---------------------------------------------------------------
-def test_compiles_with_only_the_declared_unbounded_visits():
-    assert [f.code for f in check.check(_chart())] == ["unbounded-visits"]
+def test_compiles_with_no_finding():
+    assert [f.code for f in check.check(_chart())] == []
 
 
 def test_the_loop_is_operator_v2s_with_a_ledger_pass():

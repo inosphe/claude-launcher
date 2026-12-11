@@ -28992,7 +28992,8 @@ function termCflow2Answers(r, a, session) {
     }));
   }
   if (a.kind === "loop_limit" || a.kind === "visit_limit") {
-    return withWake(cf2LimitPresses(a.kind === "visit_limit", a.max, a.visit_hold)
+    return withWake(cf2LimitPresses(a.kind === "visit_limit", a.max,
+                                    a.kind === "visit_limit" ? a.visit_hold : a.limit_hold)
       .map(([label, , extra]) => ({
         label,
         ...(extra.by || extra.release ? { cls: "approve" } : {}),
@@ -61306,14 +61307,28 @@ function cf2AskLegendItems(opts, isBrief) {
    await-landing loop at max 5 gets 1 and 3 -- 15 there would open three
    times the loop's own ceiling (claunch-gpgw1). Without a usable max the old
    fixed pair stands, so a card drawn from an older payload still works. A
-   visit limit raises by one -- unless its loop declares `visit_hold`
-   (claunch-fb1ej): then one press per declared raise, a release (the
-   declared input written false, the loop ends and the run goes on) and stop.
-   The engine's reset of a loop's count stays on the API and CLI, not on the
-   card (claunch-n6ms0). */
+   visit limit raises by one -- unless its loop declares `limit_hold`
+   (formerly `visit_hold`, claunch-fb1ej): then one press per declared raise,
+   a release (the declared input written false, the loop ends and the run
+   goes on) and stop. A loop limit whose loop declares `limit_hold`
+   (claunch-1ltj1) offers its declared raises in place of the two sized from
+   max, and its release. The engine's reset of a loop's count stays on the
+   API and CLI, not on the card (claunch-n6ms0). */
 function cf2LimitPresses(visitsKind, max, hold) {
   const stop = ["end it here: it finishes with outcome fail and the run follows that",
                 { stop: true }];
+  const release = (body) => [`Release: ${hold.release} off, continue`,
+    `write ${hold.release} false and end the loop: the run goes on normally` +
+    (hold.timeout ? ` (applied by itself after ${Math.round(hold.timeout)}s)` : ""), body];
+  if (!visitsKind && hold && ((hold.extend || []).length || hold.release)) {
+    const steps = (hold.extend || []).map(Number);
+    const out = (steps.length ? steps : cf2LoopRaiseSteps(max)).map((by) => [
+      `Allow ${by} more`, `raise the loop's max by ${by}: it runs ${by} more iterations`,
+      { by }]);
+    if (hold.release) out.push(release({ release: true }));
+    out.push(["Stop the loop", ...stop]);
+    return out;
+  }
   if (visitsKind && hold && ((hold.extend || []).length || hold.release)) {
     const out = (hold.extend || []).map((n) => [
       `Allow ${n} more visits`, `raise the limit by ${n}: the node may be entered ${n} more times`,
@@ -61333,15 +61348,23 @@ function cf2LimitPresses(visitsKind, max, hold) {
              { by: 1, visits: true }],
             ["Stop here", stop[0], { ...stop[1], visits: true }]];
   }
-  const n = Number(max);
-  const known = max != null && max !== "" && Number.isFinite(n) && n >= 1;
-  const small = known ? Math.max(1, Math.floor(n / 5)) : 5;
-  const big = known ? Math.max(small + 1, Math.floor(3 * n / 5)) : 15;
+  const [small, big] = cf2LoopRaiseSteps(max);
   return [[`Allow ${small} more`, `raise the loop's max by ${small}: it runs ${small} more iterations`,
            { by: small }],
           [`Allow ${big} more`, `raise the loop's max by ${big}: it runs ${big} more iterations`,
            { by: big }],
           ["Stop the loop", ...stop]];
+}
+
+/* A loop limit's two raises sized from its max: a fifth and three fifths,
+   at least one each, never the same twice; 5 and 15 without a usable max
+   (flow_nudge.loop_raise_steps is the same rule). */
+function cf2LoopRaiseSteps(max) {
+  const n = Number(max);
+  const known = max != null && max !== "" && Number.isFinite(n) && n >= 1;
+  const small = known ? Math.max(1, Math.floor(n / 5)) : 5;
+  const big = known ? Math.max(small + 1, Math.floor(3 * n / 5)) : 15;
+  return [small, big];
 }
 
 /* An option's declared input (claunch-9wghc): `need` is "required",
@@ -63539,10 +63562,10 @@ function renderCflow2Into(box, data, ui, force = false) {
   }
   const limitCard = (lim, title, visitsKind) => {
     const card = cf2Card("limit", lim.label || lim.node, title);
-    const hold = visitsKind ? lim.visit_hold : null;
+    const hold = visitsKind ? lim.visit_hold : lim.limit_hold;
     const presses = cf2LimitPresses(visitsKind, lim.max, hold);
     if (hold && hold.release && hold.deadline) {
-      // claunch-fb1ej: the hold releases by itself at its deadline
+      // claunch-fb1ej, claunch-1ltj1: the hold releases by itself at its deadline
       const left = Math.max(0, Math.round(Number(hold.deadline) - Date.now() / 1000));
       card.appendChild(el("div", "cf2-limit-timeout",
         `no answer by ${new Date(Number(hold.deadline) * 1000).toLocaleTimeString()} ` +

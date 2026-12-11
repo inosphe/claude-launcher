@@ -410,7 +410,7 @@ def test_mcp_side_argument(tmp_path, monkeypatch):
 # -- max_visits: 0 -----------------------------------------------------------------
 
 
-def test_max_visits_zero_is_unlimited_with_a_warning(tmp_path):
+def test_max_visits_zero_is_unlimited(tmp_path):
     text = """
 cflow: 2
 name: v
@@ -421,7 +421,9 @@ body:
 """
     chart = frontend.compile_text(text)
     assert chart.meta["max_visits"] == 0
-    assert [f.code for f in check.check(chart) if f.level == "warning"] == ["unbounded-visits"]
+    # no force_target: the loop's max bounds every re-entry, nothing to warn
+    # (claunch-1ltj1)
+    assert [f.code for f in check.check(chart) if f.level == "warning"] == []
     cwd = _cwd(tmp_path)
     runtime.start(chart, cwd=cwd, scope="v", caps={}, now=T0)
     for _ in range(250):
@@ -481,7 +483,7 @@ def test_stack_v2_and_worker_wiring():
     assert set(stack.meta["collections"]) == {"landing", "signals"}
     assert stack.meta["collections"]["landing"]["env"] == {"TARGET": "{session}-stack"}
     assert stack.meta["collections"]["landing"]["lifecycle"]["reset_at"] == ["cut"]
-    assert [f.code for f in check.check(stack)] == ["unbounded-visits"]
+    assert [f.code for f in check.check(stack)] == []
     worker = runtime.load_definition("improv-worker-v2")
     # review: the session header's review request button (claunch-72cmk.1)
     assert worker.meta["sides"] == {"stack": "stack-v2", "review": "review-request-v2"}

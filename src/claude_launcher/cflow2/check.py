@@ -42,8 +42,12 @@ Collections and triggers (docs/cflow-v2.md 2.7, 2.8; :func:`_collection_checks`)
 - ``peer-write``        a ``do:`` ``push``/``set``/``remove`` on a ``main:`` or
                         ``side:`` address: a run writes only its own
                         collections (doc 2.9); peers read and consume them
-- ``unbounded-visits`` (warning) ``max_visits: 0`` -- no node is ever held for
-                        a person by the visit limit
+- ``unbounded-visits`` (warning) ``max_visits: 0`` in a workflow with a
+                        ``force_target`` node: a forced move may enter it again
+                        and no visit limit holds the run (claunch-1ltj1; a loop
+                        bounds its own iterations with ``max``)
+- ``visit-hold-alias`` (warning) ``loop.visit_hold`` -- the former name of
+                        ``loop.limit_hold``, read the same
 - ``parent-outside-trigger`` a ``parent:``/``leader:`` address anywhere but a trigger
 - ``trigger-target``    a trigger ``push`` whose ``to`` is not ``parent:``/``leader:``
 - ``facts-outside-trigger`` ``$facts`` or ``$each`` in an expression that is
@@ -894,16 +898,22 @@ def check(chart: ir.Chart) -> List[Finding]:
             mx = n.get("max")
             if isinstance(mx, bool) or not isinstance(mx, int) or mx < 1:
                 out.append(Finding(ERROR, "unbounded-loop", f"loop {n.id} has no positive max", n.id))
-            # loop.visit_hold.release writes a start input false (claunch-fb1ej):
-            # it must name a declared bool input, or the release has nothing
-            # to turn off and the loop would run its body again.
-            release = (n.get("visit_hold") or {}).get("release")
+            # loop.limit_hold.release writes a start input false (claunch-fb1ej,
+            # claunch-1ltj1): it must name a declared bool input, or the
+            # release has nothing to turn off and the loop would run again.
+            hold = n.get("limit_hold") or n.get("visit_hold") or {}
+            hold_key = n.get("hold_key") or ("visit_hold" if n.get("visit_hold") else "limit_hold")
+            release = hold.get("release")
             if release:
                 decl = ((chart.meta or {}).get("inputs") or {}).get(release)
                 if not isinstance(decl, dict) or decl.get("type") != "bool":
                     out.append(Finding(ERROR, "visit-hold-release",
-                                       f"loop {n.id}: visit_hold.release {release!r} is not a "
+                                       f"loop {n.id}: {hold_key}.release {release!r} is not a "
                                        f"declared bool start input", n.id))
+            if hold and hold_key == "visit_hold":
+                out.append(Finding(WARNING, "visit-hold-alias",
+                                   f"loop {n.id}: visit_hold is the former name of limit_hold "
+                                   f"(read the same); write limit_hold", n.id))
 
     denials: List[Tuple[str, str, Optional[str], Optional[str]]] = []
     for name, inv in ((chart.spec or {}).get("invariants") or {}).items():
@@ -1014,9 +1024,17 @@ def check(chart: ir.Chart) -> List[Finding]:
 
     out.extend(_collection_checks(chart, nodes))
     if (chart.meta or {}).get("max_visits") == 0:
-        out.append(Finding(WARNING, "unbounded-visits",
-                           "max_visits: 0 -- no node is held by the visit limit; every loop "
-                           "still needs its own max"))
+        # claunch-1ltj1: a loop bounds its own iterations (every loop has a
+        # positive max), so the visit limit only guards a node entered again
+        # some other way -- a forced move. Without one there is no unbounded
+        # re-entry for max_visits: 0 to leave open.
+        targets = sorted(n.id for n in nodes if n.get(ir.FORCE_TARGET))
+        if targets:
+            shown = ", ".join(targets[:5]) + (f" (+{len(targets) - 5})" if len(targets) > 5 else "")
+            out.append(Finding(WARNING, "unbounded-visits",
+                               f"max_visits: 0 with {len(targets)} force_target node(s) ({shown}): "
+                               f"a forced move may enter them again with no visit limit to hold "
+                               f"the run"))
 
     out.extend(_input_checks(chart))
     out.extend(_declaration_checks(chart))

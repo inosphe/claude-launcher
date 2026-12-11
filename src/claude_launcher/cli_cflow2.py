@@ -536,25 +536,36 @@ def _print_status(payload: Dict[str, Any], as_json: bool) -> None:
     for lim in payload.get("visit_limits") or []:
         hold = lim.get("visit_hold") or {}
         answers = "--by N | --stop" + (" | --release" if hold.get("release") else "")
-        print(f"  visit limit {lim['instance']}: {lim['visits']}/{lim['max']} "
+        where = f" in one iteration of {lim['loop']}" if lim.get("per") == "iteration" else ""
+        print(f"  visit limit {lim['instance']}: {lim['visits']}/{lim['max']}{where} "
               f"(claunch cflow2 extend --visits {lim['instance']} [{answers}])")
         if hold.get("release"):
-            when = ""
-            if hold.get("deadline"):
-                import datetime as _dt
-                when = (" -- released by itself at " + _dt.datetime.fromtimestamp(
-                    float(hold["deadline"])).strftime("%H:%M:%S"))
-            print(f"    visit_hold: extend {hold.get('extend') or []}, release sets "
-                  f"{hold['release']} false{when}")
+            print(f"    limit_hold: extend {hold.get('extend') or []}, release sets "
+                  f"{hold['release']} false{_released_at(hold)}")
     for lim in payload.get("loop_limits") or []:
+        hold = lim.get("limit_hold") or {}
+        answers = "--by N | --stop" + (" | --release" if hold.get("release") else "")
         print(f"  loop limit {lim['instance']}: {lim['iterations']}/{lim['max']} "
-              f"(claunch cflow2 extend {lim['instance']} [--by N | --stop])")
+              f"(claunch cflow2 extend {lim['instance']} [{answers}])")
+        if hold:
+            rel = (f", release sets {hold['release']} false{_released_at(hold)}"
+                   if hold.get("release") else "")
+            print(f"    limit_hold: extend {hold.get('extend') or []}{rel}")
         gate = lim.get("self_answer") or {}
         if gate:
             # the session may open this one itself, once its check passes
             # (claunch-9poqc) -- worth saying next to the person's verb
             print(f"    self_answer: {gate.get('describe') or 'the loop declares a check'} "
                   f"(the session's flow_extend, only when it passes)")
+
+
+def _released_at(hold: Dict[str, Any]) -> str:
+    """`` -- released by itself at HH:MM:SS`` for a hold whose timeout runs."""
+    if not hold.get("deadline"):
+        return ""
+    import datetime as _dt
+    return " -- released by itself at " + _dt.datetime.fromtimestamp(
+        float(hold["deadline"])).strftime("%H:%M:%S")
 
 
 def _parse_params(items: List[str]) -> Dict[str, Any]:
@@ -886,17 +897,14 @@ def _cmd_extend(args: argparse.Namespace) -> int:
 
     cwd = _run_dir(args)
     _refuse_own_session(cwd, args.scope, "extend")
-    if args.visits:
-        if args.reset:
-            raise SystemExit("error: --reset answers a loop limit, not --visits")
-    elif args.release:
-        raise SystemExit("error: --release answers a visit limit (--visits)")
+    if args.visits and args.reset:
+        raise SystemExit("error: --reset answers a loop limit, not --visits")
     if args.visits:
         payload = runtime.extend_visits(args.node, args.by, stop=args.stop,
                                         release=args.release, cwd=cwd, scope=args.scope)
     else:
         payload = runtime.extend_loop(args.node, args.by, stop=args.stop, reset=args.reset,
-                                      cwd=cwd, scope=args.scope)
+                                      release=args.release, cwd=cwd, scope=args.scope)
     _print_status(payload, False)
     _nudge_driver(cwd, args.scope, NUDGE_EXTENDED)
     return 0
@@ -1384,8 +1392,9 @@ def register(sub) -> None:
                    help="reset the loop's count to 0: it gets its full max again and "
                    "earlier extensions are dropped (--by is ignored)")
     g.add_argument("--release", action="store_true",
-                   help="with --visits, for a loop body whose loop declares "
-                   "visit_hold.release: write that input false and end the loop normally")
+                   help="for a loop that declares limit_hold.release (its loop limit, or "
+                   "with --visits its body's visit limit): write that input false and end "
+                   "the loop normally")
     q.add_argument("--visits", action="store_true",
                    help="answer a visit_limit (a node past the run's max_visits) instead of "
                    "a loop's max: --by more visits, or --stop")

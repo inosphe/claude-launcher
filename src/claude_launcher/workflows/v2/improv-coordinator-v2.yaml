@@ -401,6 +401,10 @@ procedures:
         loop:
           while: "true"
           max: 500
+          # claunch-1ltj1: 오래 도는 루프라 max에 닿았을 때 카드의 연장 단위를
+          # max의 1/5·3/5가 아니라 100·500·1000회로 묻는다.
+          limit_hold:
+            extend: [100, 500, 1000]
           do:
             try:
               id: issue-action
@@ -451,6 +455,10 @@ body:
         loop:
           while: "true"
           max: 500
+          # claunch-1ltj1: 오래 도는 루프라 max에 닿았을 때 카드의 연장 단위를
+          # max의 1/5·3/5가 아니라 100·500·1000회로 묻는다.
+          limit_hold:
+            extend: [100, 500, 1000]
           do:
             - coordinate
 

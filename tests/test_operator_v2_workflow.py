@@ -1,8 +1,8 @@
 """The operator-v2 workflow and the watch probe it waits on (claunch-iw5i8.3).
 
 What has to hold:
-  - the definition compiles with no check finding but the declared
-    ``unbounded-visits`` (a service loop with no round boundary);
+  - the definition compiles with no check finding (its ``max_visits: 0`` has
+    no force_target to leave open, claunch-1ltj1);
   - answering the user is in every task (the inbox fragment and the
     ``inbox-anytime`` rule), so an operator whose watch is off still answers;
   - the run observes only while the watch probe says on (exit 0); with it off
@@ -40,8 +40,8 @@ def _chart():
 
 
 # -- definition ---------------------------------------------------------------
-def test_compiles_with_only_the_declared_unbounded_visits():
-    assert [f.code for f in check.check(_chart())] == ["unbounded-visits"]
+def test_compiles_with_no_finding():
+    assert [f.code for f in check.check(_chart())] == []
 
 
 def test_structure_and_the_operator_input():
