@@ -2357,10 +2357,11 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
    remembered per browser (app.js, RAIL_NAV_PIN_KEY). */
 @media (min-width: 601px) {
   #rail-nav-dock {
-    /* Must be at least the number of links in #rail-nav, or the rows past it
-       are unreachable while the dock is hovered (the pin shows them all).
-       29 links as of claunch-d0hji (the Fleet page added the last one; the
-       count had already passed 27 before it); keep this ahead of that count. */
+    /* The most rows the hover may open: a count of grid rows, not of links
+       (the links share each row between the nav's columns). It has to stay
+       ahead of the rows the links fill, or the rows past it are unreachable
+       while the dock is hovered (the pin shows them all). The window caps
+       the open nav as well: see the hover rule below. */
     --rail-nav-rows: 30;
     --rail-nav-row: 46px; --rail-nav-pin: 22px;
     position: relative; height: calc(var(--rail-nav-row) + 1px);
@@ -2400,8 +2401,14 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
 @media (min-width: 601px) and (hover: hover) {
   /* :focus-visible and not :focus-within -- a click focuses the link too,
      and the nav would stay open after the pointer has left it. */
+  /* The nav opens upward from the dock, which sits on the window's bottom
+     edge, so a window shorter than the open nav cut its farthest rows off
+     above the top edge (claunch-hdqjc: 30 of 31 links at a 720px-tall window,
+     26 of 31 as reported). The open height stops at the window and the rows
+     past it scroll inside the nav. */
   #rail-nav-dock:hover #rail-nav, #rail-nav:has(a:focus-visible) {
-    max-height: calc(var(--rail-nav-row) * var(--rail-nav-rows));
+    max-height: min(calc(var(--rail-nav-row) * var(--rail-nav-rows)), 100dvh);
+    overflow-y: auto;
     box-shadow: 0 0 12px rgba(0, 0, 0, 0.45);
   }
 }

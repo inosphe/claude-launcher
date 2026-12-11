@@ -15,7 +15,10 @@
         reload through localStorage, and unpinning folds it again;
      6. on a phone width the whole nav shows, as before, without the pin;
      7. on a touch screen wider than a phone the nav folds to one row, the
-        pin opens it, and the layout is as tall as the window, also when pinch-zoomed. */
+        pin opens it, and the layout is as tall as the window, also when pinch-zoomed;
+     8. the 601-820px band folds the same way (claunch-mhepa);
+     9. a window shorter than the open nav keeps every link reachable on hover
+        (claunch-hdqjc). */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -334,6 +337,43 @@ async function settle(page) {
       tabLinks: document.querySelectorAll("#mobile-tabs a").length }));
     assert.deepEqual(phone2, { dock: "none", tabs: "grid", tabLinks: 5 }, "390px: the phone keeps its tabs");
     await ph.close();
+
+    // 9. a window shorter than the open nav (claunch-hdqjc): the nav opens up
+    //    from the dock on the window's bottom edge, so its farthest rows used to
+    //    run past the top edge and no pointer could reach them. The open nav
+    //    stays inside the window and every link is reachable, at the scroll
+    //    it opens with or after a wheel turn. The count is read off the page,
+    //    not written here: the page list keeps growing.
+    for (const width of [821, 1024, 1280]) {
+      const shortWin = await browser.newContext({ viewport: { width, height: 600 } });
+      const sp = await shortWin.newPage();
+      sp.on("pageerror", (e) => errors.push(String(e)));
+      await sp.goto(base);
+      await sp.hover("#rail-nav a[data-page=observer]");
+      await settle(sp);
+      const seen = () => sp.evaluate(() => {
+        const nav = document.getElementById("rail-nav");
+        const box = nav.getBoundingClientRect();
+        const links = [...nav.querySelectorAll("a")];
+        return {
+          total: links.length, navTop: box.top,
+          shown: links.filter((a) => {
+            const r = a.getBoundingClientRect();
+            return r.height > 0 && r.top >= Math.max(box.top, 0) - 0.5
+              && r.bottom <= Math.min(box.bottom, window.innerHeight) + 0.5;
+          }).map((a) => a.dataset.page),
+        };
+      });
+      const first = await seen();
+      assert.ok(first.navTop >= -0.5, `${width}x600: the open nav stays in the window: ${first.navTop}`);
+      await sp.mouse.wheel(0, 2000);
+      await settle(sp);
+      const second = await seen();
+      const reached = new Set([...first.shown, ...second.shown]);
+      assert.equal(reached.size, first.total,
+        `${width}x600: every link is reachable on hover: ${JSON.stringify({ first, second })}`);
+      await shortWin.close();
+    }
 
     assert.deepEqual(errors, []);
     console.log("railnav_browser: ok");
