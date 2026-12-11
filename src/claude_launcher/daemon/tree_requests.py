@@ -153,13 +153,23 @@ class TreeRequests:
     # ------------------------------------------------------------------ #
     def file(self, *, session: str, tree: str, owner: str, reason: str,
              node: str = "", label: str = "", message: str = "", scope: str = "",
-             cwd: str = "") -> tuple:
+             cwd: str = "", violation: str = "") -> tuple:
         """``(record, created)``. A pending request for the same session and
         tree is refreshed (the newest refusal's node and text) rather than
-        filed twice."""
+        filed twice.
+
+        ``violation`` names the refusal that files it (the run's violation
+        record). A refusal already filed -- whatever became of its request --
+        returns that request unchanged: the clock that reads the run's
+        violations starts again from the first one after a daemon restart, and
+        a request the person already settled must not come back pending."""
         if not session or not tree:
             raise RequestError(400, "a tree request needs the session and the tree")
         with self._lock:
+            if violation:
+                for row in self.records.values():
+                    if violation in (row.get("violations") or ()):
+                        return dict(row), False
             for row in self.records.values():
                 if (row.get("status") == PENDING and row.get("session") == session
                         and row.get("tree") == tree):
@@ -167,13 +177,16 @@ class TreeRequests:
                                 "label": label, "message": message, "scope": scope,
                                 "cwd": cwd, "refreshed_at": _now(),
                                 "actions": actions_for(reason)})
+                    if violation:
+                        row["violations"] = [*(row.get("violations") or ()), violation]
                     self._save()
                     return dict(row), False
             rid = "tr-" + secrets.token_hex(4)
             row = {"id": rid, "status": PENDING, "session": session, "tree": tree,
                    "owner": owner, "reason": reason, "node": node, "label": label,
                    "message": message, "scope": scope, "cwd": cwd, "at": _now(),
-                   "actions": actions_for(reason)}
+                   "actions": actions_for(reason),
+                   "violations": [violation] if violation else []}
             self.records[rid] = row
             self._save()
             return dict(row), True

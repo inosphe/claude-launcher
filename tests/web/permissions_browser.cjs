@@ -17,7 +17,7 @@
    - the Details sub-tab bar has the 권한 tab;
    - the page draws the two groups and the tree records. */
 const { chromium } = require('playwright');
-const { budgeted } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');

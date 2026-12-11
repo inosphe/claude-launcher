@@ -190,6 +190,39 @@ def test_an_ownership_refusal_files_a_request_and_the_card_points_at_it(home, tm
                               "tree change outside the node's effects"]
 
 
+def test_a_daemon_restart_does_not_bring_a_settled_request_back(home, tmp_path):
+    # The clock's count of violations it has shown lives in memory: a restart
+    # reads the run's violations from the first again. The request a person
+    # already answered stays answered, and its card does not come back.
+    state = {"tree_violations": [
+        {"kind": "entry", "reason": "not-owner", "tree": "/t/wt", "owner": "s1",
+         "driver": "s2", "node": "branch-reuse", "instance": "branch-reuse@3",
+         "at": "2026-12-11T10:00:00+00:00", "message": "refused: not the owner"}]}
+    store = tree_requests.TreeRequests(path=tree_requests.path())
+    first = cflow2_clock.Cflow2Clock(FakeManager(FakeSession("s2")), poll=5,
+                                     probe_runner=None, threaded=False)
+    first.tree_requests = store
+    first._tree_cards(str(tmp_path), "s2", state, "s2")
+    (row,) = store.list()
+    store.reject(row["id"], decided_by="user")
+
+    sess = FakeSession("s2")
+    restarted = cflow2_clock.Cflow2Clock(FakeManager(sess), poll=5, probe_runner=None,
+                                         threaded=False)
+    restarted.tree_requests = tree_requests.TreeRequests(path=tree_requests.path())
+    restarted._tree_cards(str(tmp_path), "s2", state, "s2")
+    assert restarted.tree_requests.list() == []
+    assert sess.shown == []
+
+    # a new refusal of the same pair is a new request
+    state["tree_violations"].append(dict(state["tree_violations"][0],
+                                         instance="branch-reuse@9",
+                                         at="2026-12-11T11:00:00+00:00"))
+    restarted._tree_cards(str(tmp_path), "s2", state, "s2")
+    (again,) = restarted.tree_requests.list()
+    assert again["id"] != row["id"] and again["id"] in sess.shown[0]
+
+
 def test_without_a_store_the_card_is_the_refusal(home, tmp_path):
     sess = FakeSession("s2")
     clock = cflow2_clock.Cflow2Clock(FakeManager(sess), poll=5, probe_runner=None,
