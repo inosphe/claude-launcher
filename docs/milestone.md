@@ -727,8 +727,8 @@ planner 의 `repo` 가 아닐 때(다른 호스트) 작업 브랜치를 먼저 p
 (`docs/beads-shared-server-migration.md` 6절). 이 줄이 있으면 `claunch beads` 는 그 보드의 호출을 모두 이 머신의 데몬
 (`POST /api/beads/remote/run`)으로 보내고, 데몬은 그 호출을 relay(`/peer/beads/<보드>`)로 보드 호스트에
 전달한다(claunch-o6vb1). `milestone.CliBoard` 는 `claunch beads` 를 하위 프로세스로 부르므로 워커
-쪽 명령(`outside` 기록과 `--check`, `request`, `verify`, `publish`·`worktree`·`build` 가 읽는 에픽과
-planner)도 같은 경로로 보드 호스트의 보드를 쓴다. 코드에 별도 설정은 없다.
+쪽 명령(`outside` 기록과 `--check`, `request`, `verify`, `publish`·`worktree`·`build`·`gds6` 가 읽는
+에픽과 planner)도 같은 경로로 보드 호스트의 보드를 쓴다. 코드에 별도 설정은 없다.
 
 - 로컬 보드만 있는 호스트(`beads.remote` 줄이 없는 호스트, 스케줄러 머신 포함)의 동작은 바뀌지 않는다.
   `claunch beads` 는 지금처럼 그 머신의 `bd` 를 실행하고 데몬을 거치지 않는다.
@@ -746,6 +746,15 @@ planner)도 같은 경로로 보드 호스트의 보드를 쓴다. 코드에 별
   은 bd 의 author 를 읽지 않고 코멘트 본문의 `(by <세션>)`(`--by`, 기본 `CLAUNCH_SESSION`)으로 작성
   세션을 남기므로 판정이 바뀌지 않는다. hold-until 마커처럼 author 를 읽는 기록은 영향을 받는다
   (claunch-oyrb6.9).
+- `milestone gds6`(scan·design·wait·status·packet)가 읽는 에픽과 planner 블록도 같은 경로로 보드
+  호스트에서 온다. gds6 요청 자체는 보드 relay 를 거치지 않고 워커 호스트에서 planner 블록의 `server`
+  로 바로 간다. gds6 가 다른 호스트에 있으면 워커 호스트의 체크아웃 경로(`--root`, v2)는 gds6 가 읽을
+  수 없으므로 v3 의 `--remote <원격> --sha <전체 SHA>`(`milestone_gds6.where`)로 부르고, 그 SHA 는
+  먼저 원격에 올려 둔다(`publish`).
+- planner 토큰은 보드와 달리 relay 로 전달되지 않는다. 워커 호스트에 따로 둔다: 위 「gds6 인증 —
+  토큰」의 원천 가운데 하나(`CLAUNCH_PLANNER_TOKEN`, `CLAUNCH_PLANNER_TOKEN_FILE`, 또는 워커 호스트
+  데몬의 `<데몬 디렉터리>/secrets/planner-token` — 대시보드 Settings 의 「Planner machine token」
+  카드). 보드 호스트에 저장한 토큰은 워커 호스트에서 쓰이지 않는다.
 - 승인 장부(`milestone-approvals.jsonl`), 워크트리 소유 파일, build 로그는 여전히 명령을 실행한
   호스트의 로컬 파일이다. `land` 의 승인 장부 원격화는 이 절의 범위 밖이다.
 
