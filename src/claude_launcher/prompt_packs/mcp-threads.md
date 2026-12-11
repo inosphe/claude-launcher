@@ -276,7 +276,17 @@ thread and no session.
   handle first.
 - `@s1234` (one or more names): only the named sessions are typed into.
   The owner is included only when it is named, so a user who wants guest B
-  to answer first names B and the owner learns it later from the thread.
+  to answer first guest B names it, and the owner learns it later from the
+  thread.
+- A **reply** (`reply_to`) keeps the conversation it answers whole
+  (claunch-lzqdw): what the reply names, the author of the message it
+  answers, and the sessions that message named, are all typed into. So a
+  reply to a message several sessions were mentioned in reaches every one
+  of them, as reply-all does in mail. A reply to the user's message adds no
+  session for the user -- write `@user` to answer the person alone, and
+  that stays: an explicit `@user` outranks reply-all. The widening stops
+  three replies deep: past that a reply goes only where its own text names
+  it, so two agents answering each other cannot wake each other forever.
 - `@all`: the owner and every guest.
 - `@user`: nobody's terminal — the user reads it in the pane. As a guest,
   write `@user` when the answer is for the user alone: no mention would
@@ -294,6 +304,17 @@ thread and no session.
   participants it was typed into and those it was not (claunch-jr04t).
   When one that was not typed into needs it, name them in your reply
   rather than asking the user to pass it on.
+- A block may arrive with messages you were not sent at the time, pasted
+  ahead of it under `Earlier in this thread` (claunch-lzqdw): at most ten,
+  each with its id, author and time. Older ones are one line naming
+  `thread_read` -- read them with `after=<the id above>` and
+  `bodies="full"` instead of asking the poster to repeat them. The same
+  rule holds for a remote guest; nothing changes across daemons.
+- The answer to a write carries `delivery`, one entry per session it was
+  meant for: `{"ok": true}`, or `{"ok": false, "why": "..."}` when that
+  session could not be sent it (no such session, a terminal that did not
+  take it, an unreachable remote daemon). A failed delivery is a message
+  the person should hear about -- say so in your reply.
 
 - As the owner: a guest's message is typed into your terminal as a thread
   block. You decide what to act on, and the thread stays yours -- a

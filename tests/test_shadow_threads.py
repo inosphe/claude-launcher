@@ -239,7 +239,14 @@ def test_remote_guest_invite_mentions_both_ways(home, tmp_path):
             res = await resp.json()
             assert res["guests_delivered"] == {"sb@pcB": True}
             assert await _wait_for(lambda: "user-all" in _screen(sb))
-            assert "owner-quiet" not in _screen(sb)
+            # claunch-lzqdw: owner-quiet named nobody, so the guest was not
+            # sent it when it was posted -- but it is no longer silently
+            # skipped either: the @all delivery carries it ahead of itself,
+            # marked as an earlier message the guest was not sent at the
+            # time. The same rule holds for a local guest.
+            screen = _screen(sb)
+            assert "Earlier in this thread" in screen
+            assert "owner-quiet" in screen
 
             # B6: the guest names the owner by name from pcB
             resp = await client_b.post(f"/api/threads/{tid}/messages",
