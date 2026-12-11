@@ -2659,6 +2659,11 @@ class MeshManager:
         #: A :class:`_Roster`, so a mesh created, dropped or renamed bumps the
         #: epoch :meth:`meshes_for_session`'s index is keyed by.
         self._meshes: Dict[str, Mesh] = _Roster()
+        #: ``sink(mesh, events)``: where the authority's lease events go
+        #: (``daemon/lease_clock.install`` sets it; None drops them).
+        self.lease_sink: Optional[Callable[[Mesh, List[dict]], Any]] = None
+        #: ``alive(bind)`` -> True / False / None for a lease's bound target.
+        self.lease_alive: Optional[Callable[[dict], Optional[bool]]] = None
         #: Meshes with a guest flush in flight, and those changed since it
         #: started (:meth:`_flush_guests_soon`).
         self._flushing: Set[str] = set()
@@ -5129,10 +5134,26 @@ class MeshManager:
 
         A key held by a handle nobody wears any more would sit until its
         TTL ran out, and a rejoining session wearing the same handle would
-        inherit a lock it never took.
+        inherit a lock it never took. Its queue places go too; a ``stall``
+        key whose bound target may still run stays, stalled, for the arbiter
+        (:meth:`.mesh_ops.LeaseRegistry.holder_gone`).
         """
-        if mesh.leases.release_all(handle):
+        alive = getattr(self, "lease_alive", None)
+        before = mesh.leases.to_dict()
+        mesh.leases.release_all(handle, alive)
+        events = mesh.leases.drain_events()
+        if events or mesh.leases.to_dict() != before:
             self._persist_leases(mesh)
+        self._lease_events(mesh, events)
+
+    def _lease_events(self, mesh: Mesh, events: List[dict]) -> None:
+        """Hand the registry's events to the lock clock (claunch-0fm1r.1)."""
+        if not events or self.lease_sink is None:
+            return
+        try:
+            self.lease_sink(mesh, events)
+        except Exception:  # noqa: BLE001 -- a notice never fails the lease op
+            log.warning("mesh %r: lease notices failed", mesh.name, exc_info=True)
 
     def _roster_changed(self, mesh: Mesh) -> None:
         """Authority-side roster bump: persist and fan out to peers soon."""
@@ -10151,60 +10172,149 @@ class MeshManager:
             "machine": target.machine, **payload,
         }
 
+    #: Lease ops, and the optional arguments they read (claunch-0fm1r.1).
+    LEASE_OPS = ("acquire", "renew", "release", "list", "check",
+                 "force_release", "table")
+    LEASE_OPTS = ("wait", "wait_ttl", "on_expire", "bind", "token", "reason",
+                  "by_user")
+
+    def _lease_arbiter(self, mesh: Mesh, holder: str) -> str:
+        """The handle that settles ``holder``'s stalled key: its parent."""
+        try:
+            got = self._member_facts(mesh, [holder]).get(holder)
+        except Exception:  # noqa: BLE001 -- a double without lineage
+            return ""
+        return (got.parent or "") if got is not None else ""
+
     def _lease_apply(
         self, mesh: Mesh, op: str, key: str, holder: str, ttl, note: str,
+        opts: Optional[dict] = None,
     ) -> dict:
-        """Authority side: one lease operation, persisted."""
+        """Authority side: one lease operation, persisted; its events go to
+        :attr:`lease_sink`. ``holder`` is the calling member's handle."""
         reg = mesh.leases
+        opts = {k: v for k, v in (opts or {}).items() if k in self.LEASE_OPTS}
         try:
             if op == "acquire":
-                lease = reg.acquire(key, holder, ttl=ttl, note=note)
-                result = {"ok": True, "lease": lease}
+                got = reg.acquire(
+                    key, holder, ttl=ttl, note=note, wait=bool(opts.get("wait")),
+                    wait_ttl=opts.get("wait_ttl"), on_expire=opts.get("on_expire"),
+                    bind=opts.get("bind"),
+                )
+                if got.get("state") == "queued":
+                    result = {"ok": True, "queued": True, "waiter": got}
+                else:
+                    result = {"ok": True, "lease": got}
             elif op == "renew":
-                lease = reg.renew(key, holder, ttl=ttl)
+                lease = reg.renew(key, holder, ttl=ttl, token=opts.get("token"))
                 result = {"ok": True, "lease": lease}
             elif op == "release":
-                result = {"ok": True, **reg.release(key, holder)}
+                result = {"ok": True, **reg.release(key, holder, token=opts.get("token"))}
+            elif op == "check":
+                return {"ok": True, **reg.check(key, opts.get("token"))}
+            elif op == "force_release":
+                current = reg.get(key)
+                if current is not None and not opts.get("by_user"):
+                    arbiter = self._lease_arbiter(mesh, current["holder"])
+                    if holder != arbiter:
+                        raise MeshError(
+                            f"only {current['holder']!r}'s parent "
+                            f"({arbiter or 'none in this mesh'}) or a person may "
+                            f"force-release {key!r}"
+                        )
+                result = {"ok": True, **reg.force_release(
+                    key, "user" if opts.get("by_user") else holder,
+                    reason=str(opts.get("reason") or ""),
+                )}
             elif op == "list":
                 return {"ok": True, "leases": reg.list(holder=key)}
+            elif op == "table":
+                return {"ok": True, "rows": reg.table()}
             else:
                 raise MeshError(
-                    f"unknown lease op {op!r} (acquire, renew, release, list)"
+                    f"unknown lease op {op!r} ({', '.join(self.LEASE_OPS)})"
                 )
+        except mesh_ops.StaleToken as exc:
+            return {"ok": False, "stale": True, "lease": exc.lease,
+                    "token": exc.token, "error": str(exc)}
         except mesh_ops.LeaseHeld as exc:
             # Not an error to the caller: the answer IS the holder.
             return {"ok": False, "held_by": exc.lease["holder"],
                     "lease": exc.lease, "error": str(exc)}
         except mesh_ops.OpsError as exc:
             raise MeshError(str(exc)) from None
+        events = reg.drain_events()
         reg.prune()
+        events += reg.drain_events()
         self._persist_leases(mesh)
+        self._lease_events(mesh, events)
         return result
 
     async def lease(
         self, name: str, actor: str, op: str, key: str = "",
-        *, ttl=None, note: str = "",
+        *, ttl=None, note: str = "", **opts,
     ) -> dict:
-        """acquire / renew / release / list a coordination lease as ``actor``.
+        """acquire / renew / release / list / check / force_release a
+        coordination lease as ``actor``.
 
         The holder is always the calling member's handle — a session cannot
-        take or drop a key in somebody else's name. ``list`` takes ``key``
-        as an optional holder filter. On a mirror the call is forwarded to
-        the authority, which is the only daemon that may answer it.
+        take or drop a key in somebody else's name; ``force_release`` is
+        refused unless the caller is the holder's parent. ``list`` takes
+        ``key`` as an optional holder filter. ``opts`` are
+        :attr:`LEASE_OPTS` (``wait``, ``wait_ttl``, ``on_expire``, ``bind``,
+        ``token``, ``reason``); a ``bind`` without a machine is a target on
+        this daemon. On a mirror the call is forwarded to the authority,
+        which is the only daemon that may answer it. The answer carries
+        ``state``, ``token``, ``expires_in`` and ``next`` (one sentence on
+        what to do now, :func:`.lease_clock.describe`).
         """
+        from . import lease_clock
+
         mesh = self.get(name)
         me = self._ops_actor(mesh, actor)
+        opts = {k: v for k, v in opts.items()
+                if k in self.LEASE_OPTS and k != "by_user" and v not in (None, "")}
+        if isinstance(opts.get("bind"), dict) and not opts["bind"].get("machine"):
+            opts["bind"] = {**opts["bind"], "machine": self.machine or mesh.me}
         if mesh.primary:
             payload = await self._peer_call_primary(
                 mesh, "/peer/ops/lease",
                 {"op": op, "key": key, "holder": me.handle,
-                 "ttl": ttl, "note": note},
+                 "ttl": ttl, "note": note, "opts": opts},
             )
-            return {"holder": me.handle, "authority": mesh.authority, **payload}
-        return {
-            "holder": me.handle, "authority": mesh.authority,
-            **self._lease_apply(mesh, op, key, me.handle, ttl, note),
-        }
+        else:
+            payload = self._lease_apply(mesh, op, key, me.handle, ttl, note, opts)
+        return {"holder": me.handle, "authority": mesh.authority,
+                **lease_clock.describe(payload, op, key)}
+
+    async def lease_by_user(self, name: str, op: str, key: str = "", *,
+                            reason: str = "") -> dict:
+        """A person's lease call from this daemon's API: ``table`` or
+        ``force_release`` (a person is always an arbiter). On a mirror it
+        goes to the authority through one of this daemon's members."""
+        from . import lease_clock
+
+        if op not in ("table", "force_release"):
+            raise MeshError(f"a person's lease op is table or force_release, not {op!r}")
+        mesh = self.get(name)
+        opts = {"by_user": True, "reason": reason}
+        if mesh.primary:
+            local = next((h for h, m in mesh.members.items()
+                          if m.session and self._is_local(mesh, m)), "")
+            if not local:
+                raise MeshError(
+                    f"mesh {mesh.name!r}: no member on this daemon to ask the "
+                    f"authority {mesh.authority!r} through"
+                )
+            payload = await self._peer_call_primary(
+                mesh, "/peer/ops/lease",
+                {"op": op, "key": key, "holder": local, "ttl": None, "note": "",
+                 "opts": opts},
+            )
+        else:
+            payload = self._lease_apply(mesh, op, key, "", None, "", opts)
+        return {"mesh": mesh.name, "authority": mesh.authority,
+                **lease_clock.describe(payload, op, key)}
 
     def _peer_ops_session(self, mesh: Mesh, session: str) -> str:
         """cwd of ``session`` if it wears a member of ``mesh`` on this daemon.
@@ -10246,9 +10356,18 @@ class MeshManager:
 
     def peer_lease_accept(
         self, name: str, machine: str, token: str, op: str, key: str,
-        holder: str, ttl=None, note: str = "",
+        holder: str, ttl=None, note: str = "", opts: Optional[dict] = None,
     ) -> dict:
-        """A peer forwards one of its members' lease operations to us."""
+        """A peer forwards one of its members' lease operations to us.
+
+        Trust boundary: ``opts`` is taken as the peer sent it, ``by_user``
+        included. A daemon that passed ``_check_link_token`` is trusted to
+        have checked on its side that a person asked (its
+        ``/api/locks/force-release`` refuses agents), so ``by_user`` here
+        skips the arbiter check as it does locally. A linked daemon is
+        therefore as trusted as this one; step 5 (relay, claunch-0fm1r)
+        revisits who may force-release across machines.
+        """
         mesh = self._inbound(name, machine, token)
         self._require_authority(mesh, "leasing")
         self._check_link_token(mesh, machine, token)
@@ -10257,7 +10376,7 @@ class MeshManager:
             raise MeshError(
                 f"{holder!r} is not a member from daemon {machine!r}"
             )
-        return self._lease_apply(mesh, op, key, holder, ttl, note)
+        return self._lease_apply(mesh, op, key, holder, ttl, note, opts)
 
     # ------------------------------------------------------------------ #
     # remote adoption (claunch-oyrb6.2, epic claunch-oyrb6 step 1)

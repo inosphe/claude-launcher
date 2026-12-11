@@ -258,17 +258,31 @@ TOOLS = [
     {
         "name": "lease",
         "description": (
-            "Coordinate with members on other machines before touching a "
-            "shared thing: acquire a named lease (key) for a TTL, renew it "
-            "while you work, release it when done, or list who holds what. "
-            "The mesh's authority daemon is the single grantor, so two "
-            "members cannot both hold a key. acquire on a key somebody else "
-            "holds is NOT an error: the reply has ok:false and held_by — "
-            "wait, message them, or pick another key. Keys are plain strings "
-            "by convention: 'path:<repo-relative file>', 'issue:<id>', "
-            "'branch:<name>'. A lease expires on its own (default 15 min, "
-            "max 4 h) so a dead holder never blocks the mesh; renew before "
-            "it does. The holder is always you (your handle in the mesh)."
+            "A lock (잠금) shared with the mesh's members, also on other "
+            "machines: acquire a named key for a TTL, renew it while you "
+            "work, release it when done, list who holds what. The mesh's "
+            "authority daemon is the single grantor, so two members cannot "
+            "both hold a key. Every reply carries 'state' (held | queued | "
+            "stalled | free | stale ...) and 'next': ONE sentence saying "
+            "what to do now -- follow it. acquire on a key somebody else "
+            "holds is NOT an error: without wait the reply has ok:false and "
+            "held_by; with wait=true you join the key's FIFO queue "
+            "(state 'queued', 'position') and a '[claunch lock]' notice is "
+            "typed into your terminal when the key is yours -- do not poll. "
+            "Every grant carries a 'token' that only grows; pass it to "
+            "renew/release, and op=check tells whether it is still the "
+            "current grant (fencing). A lock expires on its own (default 15 "
+            "min, max 1 h; a 10-minute warning is typed first); renew "
+            "before it does. on_expire: 'release' hands an expired key on, "
+            "'stall' (default for ue-heavy@* keys) keeps it while the bound "
+            "process (bind_pid) or window grant (bind_window_grant) still "
+            "runs and asks the holder's parent to settle it; the parent "
+            "settles with op=force_release. Keys are plain strings: "
+            "'path:<file>', 'issue:<id>', 'integration:<branch>', "
+            "'<resource>@<machine>' (the machine is recorded as the key's "
+            "owner). The holder is always you (your handle in the mesh). "
+            "Locks are per mesh: the same key in two meshes does not "
+            "exclude each other."
         ),
         "inputSchema": {
             "type": "object",
@@ -276,19 +290,50 @@ TOOLS = [
                 "mesh": {"type": "string", "description": "mesh name"},
                 "op": {
                     "type": "string",
-                    "description": "acquire (default) | renew | release | list",
+                    "description": (
+                        "acquire (default) | renew | release | list | check | "
+                        "force_release (the holder's parent only)"
+                    ),
                 },
                 "key": {
                     "type": "string",
-                    "description": "the lease key (for list: optional holder filter)",
+                    "description": "the lock key (for list: optional holder filter)",
                 },
                 "ttl": {
                     "type": "number",
-                    "description": "seconds until the lease expires unless renewed (default 900)",
+                    "description": "seconds until the lock expires unless renewed (default 900, max 3600)",
                 },
                 "note": {
                     "type": "string",
                     "description": "what you are doing under it (shown to whoever is refused)",
+                },
+                "wait": {
+                    "type": "boolean",
+                    "description": "acquire: join the queue if the key is held (you are told when it is yours)",
+                },
+                "wait_ttl": {
+                    "type": "number",
+                    "description": "acquire with wait: seconds to stay in the queue (default and max 3600)",
+                },
+                "on_expire": {
+                    "type": "string",
+                    "description": "release | stall (default: stall for ue-heavy@*, else release)",
+                },
+                "bind_pid": {
+                    "type": "integer",
+                    "description": "the process doing the work under the lock (on this machine); a stall key waits for it",
+                },
+                "bind_window_grant": {
+                    "type": "string",
+                    "description": "a window grant id doing the work under the lock; a stall key waits for it",
+                },
+                "token": {
+                    "type": "integer",
+                    "description": "renew/release: the grant's token (a stale one is refused); check: the token to verify",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "force_release: why (shown to the holder)",
                 },
             },
             "required": ["mesh"],
@@ -1976,6 +2021,25 @@ def call_tool(name: str, args: dict) -> dict:
             payload["ttl"] = float(args["ttl"])
         if args.get("note"):
             payload["note"] = str(args["note"])
+        if args.get("wait"):
+            payload["wait"] = True
+        for field in ("wait_ttl", "on_expire", "token", "reason"):
+            if args.get(field) not in (None, ""):
+                payload[field] = args[field]
+        if args.get("bind_window_grant"):
+            payload["bind"] = {"window_grant": str(args["bind_window_grant"])}
+        elif args.get("bind_pid") not in (None, ""):
+            pid = int(args["bind_pid"])
+            bind: dict = {"pid": pid}
+            try:
+                from .daemon import window as window_mod
+
+                start = window_mod.pid_start(pid)
+            except Exception:  # noqa: BLE001 -- no procfs: no reuse guard
+                start = None
+            if start is not None:
+                bind["pid_start"] = str(start)
+            payload["bind"] = bind
         return _client().post(f"/api/mesh/{mesh}/leases", payload)
     raise MeshMcpError(f"unknown tool {name!r}")
 
