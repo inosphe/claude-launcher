@@ -3792,7 +3792,7 @@ function ThreadsPaneModule(deps) {
     return top + shown >= height - SCROLL_SLACK;
   }
 
-  function renderConvo(main) {
+  function renderConvo(main, holdRow) {
     if (!convo) {
       // A chosen thread on its way, or a list not read yet: the half is
       // held with a loading line rather than an invitation to choose.
@@ -3928,7 +3928,18 @@ function ThreadsPaneModule(deps) {
     head.append(acts);
 
     let guests = null;
-    if ((t.guests || []).length || inviting === t.id || t.session !== name) {
+    // What the row shows, so a held row is dropped the moment it would be
+    // stale (a guest arrived, a role was saved, the invite box opened or
+    // closed). Without this the row would wait for the focus to move too --
+    // the same staleness the panel-wide skip caused, one node down.
+    const rowSig = JSON.stringify([t.guests || [], t.session, inviting === t.id, briefing,
+                                   (guestPresets || []).length, remoteCands, !!remote]);
+    // A focused select holds its row, not the panel (review, claunch-w5i49):
+    // the row that is on screen stays the very node, so the popup it owns is
+    // not closed by a redraw, and everything else still draws.
+    const heldRow = holdRow && main.querySelector ? main.querySelector(".th-guests") : null;
+    if (heldRow && heldRow._rowSig === rowSig) guests = heldRow;
+    else if ((t.guests || []).length || inviting === t.id || t.session !== name) {
       guests = node("div", "th-guests");
       // The owner is named first, ahead of every guest (claunch-4jub5): the
       // reader sees whose thread this is before the sessions it invited, and
@@ -4205,6 +4216,9 @@ function ThreadsPaneModule(deps) {
     // started from, above the conversation and outside the message list, so
     // a thread opened with no first message still shows it.
     const fromBox = quoteBox(t);
+    // Stamp what this row shows, so the next redraw can tell whether the row
+    // it is holding is still current.
+    if (guests) guests._rowSig = rowSig;
     if (keep) {
       // The kept list is never taken out of the page: a node that leaves
       // and comes back is laid out again whole.
@@ -4335,17 +4349,21 @@ function ThreadsPaneModule(deps) {
     // The guests row is redrawn too (claunch-w5i49): a blanket skip here kept
     // the chips and the role select frozen until the focus left the invite
     // box, which for a person filling it in is a long time. A focused
-    // <select> is the exception -- the browser's own popup belongs to the
-    // node, and rebuilding it would close the list mid-pick. Text fields are
-    // redrawn and given their focus and caret back after the redraw.
-    if (selectInGuests(main)) return;
+    // <select> is the exception, and only for the row -- the browser's own
+    // popup belongs to the node, and rebuilding it would close the list
+    // mid-pick. The rest of the panel draws: a select keeps the focus after
+    // its popup closes, so skipping the whole of render() here left the
+    // panel frozen for everyone who had just picked a role (review,
+    // claunch-w5i49: new messages stopped drawing until the focus moved).
+    // Text fields are redrawn and given their focus and caret back after.
+    const holdGuests = selectInGuests(main);
     const guestsFocus = typingIn(main.querySelector(".th-guests")) ? guestFieldOf(main) : null;
     const oldTitleBox = main.querySelector(".th-rename-input");
     const titleFocused = !!oldTitleBox && document.activeElement === oldTitleBox;
     drawn.main = mainSig;
     const keep = main.querySelector(".th-compose textarea");
     const focused = keep && document.activeElement === keep;
-    renderConvo(main);
+    renderConvo(main, holdGuests);
     const box = main.querySelector(".th-compose textarea");
     if (box) fit(box);
     // The title box takes the focus when it opens and keeps it through a
