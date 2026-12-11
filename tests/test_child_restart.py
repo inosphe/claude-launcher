@@ -162,3 +162,100 @@ def test_respawned_marks_the_kind_before_its_hooks(old, kind):
     relaunched = SimpleNamespace(sdef=SimpleNamespace(name="w1"))
     mgr._respawned(SimpleNamespace(**old), relaunched)
     assert seen == [kind]
+
+
+# -- claunch-6l6v2: one notice per incarnation -------------------------------
+
+
+def _announce(mgr, *names):
+    return asyncio.run(child_restart.announce(
+        mgr, list(names), child_restart.WHY_DAEMON_RESTART))
+
+
+def _started(mgr, name, pid):
+    """The delayed record ``name`` started: a new running session object."""
+    old = mgr.sessions[name]
+    new = Sess(name, old.sdef.cwd, parent=old.sdef.parent)
+    new.pid = pid
+    mgr.sessions[name] = new
+    return new
+
+
+@pytest.mark.parametrize("announce_first", [True, False])
+def test_announce_and_the_delayed_hook_tell_one_incarnation_once(tmp_path, announce_first):
+    # The boot's announce read the session after the restore queue had
+    # already started it (or before the hook ran): both paths see the same
+    # running incarnation and the parent hears of it once.
+    _start(tmp_path, "nodes: {a: {prompt: A}}\nbody: a\n")
+    mgr, child, boss = _fleet(tmp_path)
+    child.pid = 101
+    if announce_first:
+        assert _announce(mgr, "w1") == 1
+        child_restart.delayed_hook(mgr)(child)
+    else:
+        child_restart.delayed_hook(mgr)(child)
+        assert _announce(mgr, "w1") == 0
+    assert len(boss.delivered) == 1
+
+
+def test_a_respawn_after_the_restart_is_a_new_incarnation(tmp_path):
+    _start(tmp_path, "nodes: {a: {prompt: A}}\nbody: a\n")
+    mgr, child, boss = _fleet(tmp_path)
+    child.pid = 101
+    _announce(mgr, "w1")
+    child_restart.delayed_hook(mgr)(child)
+    assert len(boss.delivered) == 1
+    again = _started(mgr, "w1", 202)
+    again.relaunch_kind = "respawn"
+    child_restart.respawn_hook(mgr)(again)
+    assert len(boss.delivered) == 2 and "why: respawn" in boss.delivered[-1]
+    child_restart.respawn_hook(mgr)(again)      # the same incarnation again
+    assert len(boss.delivered) == 2
+
+
+def test_a_delayed_record_is_told_exactly_once_when_it_starts(tmp_path):
+    # The boot files a delayed record in its resume lists while it is still
+    # a dead record: the announce skips it, and its start tells the parent.
+    _start(tmp_path, "nodes: {a: {prompt: A}}\nbody: a\n")
+    mgr, child, boss = _fleet(tmp_path)
+    child.exited = True
+    assert _announce(mgr, "w1") == 0
+    assert boss.delivered == []
+    started = _started(mgr, "w1", 303)
+    child_restart.delayed_hook(mgr)(started)
+    (text,) = boss.delivered
+    assert "why: daemon_restart" in text and "wait: a" in text
+
+
+def test_a_failed_delivery_leaves_the_incarnation_untold(tmp_path):
+    _start(tmp_path, "nodes: {a: {prompt: A}}\nbody: a\n")
+    mgr, child, boss = _fleet(tmp_path, exited=True)    # parent not running
+    assert not child_restart.tell(mgr, "w1", child_restart.WHY_DAEMON_RESTART)
+    mgr.sessions["boss"] = Sess("boss", str(tmp_path))
+    assert child_restart.tell(mgr, "w1", child_restart.WHY_DAEMON_RESTART)
+    assert len(mgr.sessions["boss"].delivered) == 1
+
+
+def test_announce_logs_what_it_tells(tmp_path, caplog):
+    _start(tmp_path, "nodes: {a: {prompt: A}}\nbody: a\n")
+    mgr, _child, _boss = _fleet(tmp_path)
+    with caplog.at_level("INFO", logger=child_restart.__name__):
+        _announce(mgr, "w1")
+    assert "child-restarted: 'w1' (daemon_restart) -> parent 'boss'" in caplog.text
+
+
+@pytest.mark.parametrize("key, entry, shown", [
+    ("waits", {"instance": "w@3", "node": "body.2.cut-wait", "kind": "until"}, "cut-wait"),
+    ("waits", {"instance": "w@4", "node": "body.2", "label": "tests-wait"}, "tests-wait"),
+    ("asks", {"instance": "landing-review-leader@9", "node": "body.5",
+              "label": "landing-review-leader"}, "landing-review-leader"),
+    ("asks", {"instance": "ask@7"}, "ask@7"),
+])
+def test_a_run_parked_on_a_wait_or_an_ask_names_it(tmp_path, monkeypatch, key, entry, shown):
+    # A run on a wait node or an ask has no task; the notice named only
+    # tasks and choices and printed 'wait: -' for it.
+    payload = {"status": next(iter(runtime.LIVE_STATUSES)), "scope": "w1",
+               "workflow": "t", "run": "r1", "tasks": [], "choices": [], key: [entry]}
+    monkeypatch.setattr(child_restart.runtime, "status", lambda **_kw: payload)
+    text = child_restart.compose("w1", str(tmp_path), child_restart.WHY_DAEMON_RESTART)
+    assert f"wait: {shown}" in text
