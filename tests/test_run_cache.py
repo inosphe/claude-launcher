@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import sqlite3
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -65,6 +67,39 @@ def test_a_restarted_index_takes_an_unchanged_run_from_the_cache(tmp_path, cache
     assert again.loads == 0 and again.seeded == 1
     assert after.fields() == before.fields()
     assert after.rail is None and after.st.scope == before.st.scope
+
+
+def test_slots_from_other_index_code_are_read_again(tmp_path, monkeypatch, cache):
+    """settle, driver and driver_parent_remote are computed from the state:
+    a row written by other slot code is not evidence of this build's values."""
+    cwd = str(tmp_path / "co")
+    (tmp_path / "co").mkdir()
+    _start(cwd, "w0")
+    _slot(cflow_clock._V2Index(cache=cache), cwd, "w0")
+    monkeypatch.setattr(run_cache, "_slot_code_stamp", "another build")
+    again = cflow_clock._V2Index(cache=cache)
+    _slot(again, cwd, "w0")
+    assert again.loads == 1 and again.seeded == 0
+    then = cflow_clock._V2Index(cache=cache)       # rewritten under this build
+    _slot(then, cwd, "w0")
+    assert then.loads == 0 and then.seeded == 1
+
+
+def test_a_cache_file_without_the_code_column_reuses_nothing(tmp_path):
+    path = tmp_path / "old.sqlite3"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE index_slots (dir TEXT NOT NULL, scope TEXT NOT NULL, "
+                "ident TEXT NOT NULL, fields TEXT NOT NULL, at REAL NOT NULL, "
+                "PRIMARY KEY (dir, scope))")
+    con.execute("INSERT INTO index_slots VALUES ('d', 's', '(1,)', '{}', ?)",
+                (time.time(),))
+    con.commit()
+    con.close()
+    old = run_cache.RunCache(path)
+    try:
+        assert old.index_rows() == {}
+    finally:
+        old.close()
 
 
 def test_a_run_written_since_is_read_again(tmp_path, cache):

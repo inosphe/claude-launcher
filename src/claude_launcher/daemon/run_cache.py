@@ -46,7 +46,7 @@ PRAGMAS = sqlite_shared.WAL_PRAGMAS + ("PRAGMA journal_size_limit=8388608",)
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS index_slots (
         dir TEXT NOT NULL, scope TEXT NOT NULL, ident TEXT NOT NULL,
-        fields TEXT NOT NULL, at REAL NOT NULL,
+        fields TEXT NOT NULL, at REAL NOT NULL, code TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (dir, scope))""",
     """CREATE TABLE IF NOT EXISTS definition_verdicts (
         cwd TEXT NOT NULL, scope TEXT NOT NULL, ident TEXT NOT NULL,
@@ -54,6 +54,14 @@ _SCHEMA = (
         at REAL NOT NULL,
         PRIMARY KEY (cwd, scope))""",
 )
+
+
+def _add_code_column(conn) -> None:
+    """A file made before ``index_slots.code`` existed gets the column; its
+    rows carry ``''``, which no build's stamp equals, so none is reused."""
+    have = {r[1] for r in conn.execute("PRAGMA table_info(index_slots)")}
+    if "code" not in have:
+        conn.execute("ALTER TABLE index_slots ADD COLUMN code TEXT NOT NULL DEFAULT ''")
 
 
 def encode_ident(ident: tuple) -> str:
@@ -79,6 +87,7 @@ class RunCache:
         with self._db.write() as conn:
             for stmt in _SCHEMA:
                 conn.execute(stmt)
+            _add_code_column(conn)
             cut = self.clock() - ROW_TTL
             conn.execute("DELETE FROM index_slots WHERE at < ?", (cut,))
             conn.execute("DELETE FROM definition_verdicts WHERE at < ?", (cut,))
@@ -89,10 +98,19 @@ class RunCache:
     # -- run index ---------------------------------------------------------
 
     def index_rows(self) -> Dict[Tuple[str, str], Tuple[tuple, Dict[str, Any]]]:
-        """``(dir, scope) -> (identity, fields)`` for every kept slot."""
+        """``(dir, scope) -> (identity, fields)`` for every kept slot written
+        by the slot code this process runs (:func:`slot_code_stamp`).
+
+        A slot's ``settle``, ``driver`` and ``driver_parent_remote`` are
+        computed from the run's state, so a row another build wrote is no
+        evidence of what this build computes from the same file: those rows
+        are not offered, and the run is read again (claunch-l2jh0.1 review).
+        """
         out: Dict[Tuple[str, str], Tuple[tuple, Dict[str, Any]]] = {}
         with self._db.use() as conn:
-            rows = conn.execute("SELECT dir, scope, ident, fields FROM index_slots").fetchall()
+            rows = conn.execute(
+                "SELECT dir, scope, ident, fields FROM index_slots WHERE code = ?",
+                (slot_code_stamp(),)).fetchall()
         for d, scope, ident, fields in rows:
             key = decode_ident(ident)
             try:
@@ -106,7 +124,8 @@ class RunCache:
     def put_index(self, rows: Iterable[Tuple[str, str, tuple, Dict[str, Any]]],
                   drop: Iterable[Tuple[str, str]] = ()) -> None:
         now = self.clock()
-        put = [(d, s, encode_ident(i), json.dumps(f, sort_keys=True), now)
+        code = slot_code_stamp()
+        put = [(d, s, encode_ident(i), json.dumps(f, sort_keys=True), now, code)
                for d, s, i, f in rows]
         drop = list(drop)
         if not put and not drop:
@@ -114,8 +133,8 @@ class RunCache:
         with self._db.write() as conn:
             if put:
                 conn.executemany(
-                    "INSERT OR REPLACE INTO index_slots (dir, scope, ident, fields, at) "
-                    "VALUES (?, ?, ?, ?, ?)", put)
+                    "INSERT OR REPLACE INTO index_slots (dir, scope, ident, fields, at, code) "
+                    "VALUES (?, ?, ?, ?, ?, ?)", put)
             if drop:
                 conn.executemany("DELETE FROM index_slots WHERE dir = ? AND scope = ?", drop)
 
@@ -158,6 +177,18 @@ class RunCache:
 
 
 _code_stamp: Optional[str] = None
+_slot_code_stamp: Optional[str] = None
+
+
+def _stat_stamp(paths: Iterable[Path]) -> str:
+    parts: List[tuple] = []
+    for path in sorted(paths):
+        try:
+            s = os.stat(path)
+        except OSError:
+            continue
+        parts.append((path.name, s.st_mtime_ns, s.st_size))
+    return hashlib.sha256(repr(parts).encode()).hexdigest()
 
 
 def code_stamp() -> str:
@@ -169,16 +200,25 @@ def code_stamp() -> str:
     if _code_stamp is None:
         from .. import cflow2
 
-        base = Path(cflow2.__file__).parent
-        parts: List[tuple] = []
-        for path in sorted(base.glob("*.py")):
-            try:
-                s = os.stat(path)
-            except OSError:
-                continue
-            parts.append((path.name, s.st_mtime_ns, s.st_size))
-        _code_stamp = hashlib.sha256(repr(parts).encode()).hexdigest()
+        _code_stamp = _stat_stamp(Path(cflow2.__file__).parent.glob("*.py"))
     return _code_stamp
+
+
+def slot_code_stamp() -> str:
+    """The code that computes a kept run-index slot's fields, taken once:
+    ``daemon/cflow_clock.py`` (``_V2Slot``, ``settle_signalled``),
+    ``parent_ref.py`` (``remote_of_state``) and the cflow2 package
+    (``driver_of``, the state loader). A daemon on other code may compute
+    other values from the same run file, so its rows are not reused."""
+    global _slot_code_stamp
+    if _slot_code_stamp is None:
+        from .. import cflow2, parent_ref
+        from . import cflow_clock
+
+        paths = list(Path(cflow2.__file__).parent.glob("*.py"))
+        paths += [Path(cflow_clock.__file__), Path(parent_ref.__file__)]
+        _slot_code_stamp = _stat_stamp(paths)
+    return _slot_code_stamp
 
 
 def definition_stamp(refs: List[str], cwd: str,
