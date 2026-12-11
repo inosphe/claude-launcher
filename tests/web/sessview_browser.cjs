@@ -52,6 +52,12 @@ const rect = (page, sel) => page.locator(sel).evaluate(n => {
     // the view memory and the split pane, not when a button leaves the row;
     // toolbar_browser.cjs measures that.
     const page = await browser.newPage({viewport: {width: 2600, height: 900}});
+    // The pane buttons are the sources of the header's one pane list
+    // (claunch-u7mcb.6) and never on the bar: a pane opens from that list.
+    const openFromList = async (id) => {
+      await page.locator("#term-panesbtn").click();
+      await page.locator(`#pane-menu .pane-menu-item[data-pane="${id}"]`).click();
+    };
     const errors = []; page.on("pageerror", e => errors.push(String(e)));
     await page.addInitScript(() => localStorage.setItem("claunch_token:/", "fixture"));
     // The rail's default filter holds running, hold, delayed and paused, so an
@@ -89,7 +95,7 @@ const rect = (page, sel) => page.locator(sel).evaluate(n => {
       && document.getElementById("log-view").classList.contains("in-session"));
 
     // The threads pane, opened on the HTML view.
-    await page.locator('#term-threadsbtn').click();
+    await openFromList("term-threadsbtn");
     await page.waitForFunction(() => !document.getElementById("term-wf").classList.contains("hidden"));
     const log = await box(page, "#log-view");
     const bar = await box(page, "#term-split");
@@ -156,7 +162,7 @@ const rect = (page, sel) => page.locator(sel).evaluate(n => {
               + JSON.stringify({win: threadsRect, line: composerFloat}));
 
     // A second pane opens beside the first — nothing is exclusive here.
-    await page.locator("#term-splitbtn").click();
+    await openFromList("term-splitbtn");
     await page.waitForFunction(() =>
       document.querySelectorAll("#term-wf .float-win").length === 2);
     const runWin = page.locator('#term-wf .float-win[data-kind="run"]');
@@ -277,7 +283,7 @@ const rect = (page, sel) => page.locator(sel).evaluate(n => {
     await page.locator("#term-wf .split-frame-floatbox").check();
     await page.waitForFunction(() =>
       document.body.classList.contains("split-float"));
-    await page.locator("#term-threadsbtn").click();
+    await openFromList("term-threadsbtn");
     await page.waitForFunction(() =>
       !!document.querySelector('#term-wf .float-win[data-kind="threads"]'));
     // The talk window's tabs: both columns in the same window, same host.
@@ -320,7 +326,7 @@ const rect = (page, sel) => page.locator(sel).evaluate(n => {
 
     // Pressing ? questions over the "both" window takes that column down and
     // leaves the run window — the others are not collateral.
-    await page.locator("#term-qabtn").click();
+    await openFromList("term-qabtn");
     await page.waitForFunction(() =>
       !!document.querySelector('#term-wf .float-win[data-kind="threads"]'));
     assert.equal(await page.locator('#term-wf .float-win[data-kind="run"]').count(), 1,

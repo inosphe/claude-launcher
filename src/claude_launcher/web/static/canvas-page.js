@@ -907,6 +907,10 @@ globalThis.CanvasPage = (() => {
     "term-procsbtn", "term-landingqbtn", "term-blockbar",
     // The data chips, on the tile's session (claunch-1ltfz.4), and the move.
     "term-timer", "term-timer-skip", "term-hold", "term-defupdate", "term-reparent",
+    // The pane list (claunch-u7mcb.6): the tile's copy opens the list of its
+    // own panes; a row presses the copy's hidden source button, which comes
+    // back through the pane branch above.
+    "term-panesbtn",
   ]);
   /* Controls a tile runs on its own grid rather than through a page verb:
      `take size` takes the session's size for THIS tile's window — forwarded,

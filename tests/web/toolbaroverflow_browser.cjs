@@ -305,13 +305,16 @@ const header = headerMarkup(html);
     // (user decision line-width ④), checked on its own below
     // (claunch-mlarx.1.3).
     const ORDER = [
-      "term-goto", "term-pin", "term-fork", "term-merge", "term-reparent", "term-retro", "term-rebrief",
+      "term-goto", "term-pin", "term-fork", "term-merge", "term-reparent", "term-retro",
       "term-landing",
       "term-webdebug", "term-observer", "term-blockbar", "term-procsbtn", "term-landingqbtn",
       "term-conn",
       "term-zoom", "term-view", "term-life",
-      "term-chartbtn", "term-categorybtn", "term-wrapupbtn", "term-planbtn", "term-chatbtn", "term-subprocbtn", "term-beadstreebtn", "term-fleetbtn", "term-reviewreq", "term-clibtn", "term-vmbtn", "term-splitbtn", "term-simsbtn",
-      "term-qabtn", "term-threadsbtn", "term-brief", "term-details",
+      // The pane buttons are the pane list's sources, never on the row
+      // (claunch-u7mcb.6); the one panes button stands where the talk panes'
+      // buttons stood.
+      "term-reviewreq",
+      "term-panesbtn", "term-brief", "term-details",
       "term-reminder", "term-hold", "term-link", "term-scroll", "term-size",
       "term-tps", "term-note", "term-handle", "term-status",
       "term-fatal",
@@ -348,8 +351,8 @@ const header = headerMarkup(html);
     // and so does a listed control that starts showing. These twelve were in
     // ORDER on master without ever being measured; showing them widens the
     // full row and moves the width the landing progress leaves at (ROW_LAST).
-    const NOT_SHOWN = ["term-fork", "term-merge", "term-blockbar", "term-procsbtn", "term-chartbtn",
-      "term-fleetbtn", "term-link", "term-scroll", "term-size", "term-tps", "term-note", "term-handle"];
+    const NOT_SHOWN = ["term-fork", "term-merge", "term-blockbar", "term-procsbtn",
+      "term-link", "term-scroll", "term-size", "term-tps", "term-note", "term-handle"];
     assert.deepEqual(ORDER.filter(k => !seen.includes(k)), NOT_SHOWN, "every name in the order is on the measured row, except NOT_SHOWN");
     // And ORDER against the product's MINIMIZE_ORDER, both ways and in
     // sequence. ORDER stays a pinned copy (a reordered product list fails
@@ -502,15 +505,18 @@ const header = headerMarkup(html);
         };
       }, id);
     };
-    assert.deepEqual(await lit(180, "term-qabtn", "has-resource"), { inMenu: true, more: ["has-resource"] },
-      "a lit QA button in the menu lights ⋯");
+    // The pane lights ride on the one panes button (claunch-u7mcb.6): app.js
+    // paintPanesButton folds the pane buttons' lights into it, so it is the
+    // lit control the row and the menu meet.
+    assert.deepEqual(await lit(180, "term-panesbtn", "has-resource"), { inMenu: true, more: ["has-resource"] },
+      "a lit panes button in the menu lights ⋯");
     await page.locator("#term-more").click();
     assert.equal(await page.locator("#term-overflow-menu .term-btn.has-resource").count(), 1,
-      "the QA button's proxy in the menu is lit too");
+      "the panes button's proxy in the menu is lit too");
     await page.keyboard.press("Escape");
-    assert.deepEqual(await lit(180, "term-threadsbtn", "has-news"), { inMenu: true, more: ["has-news"] },
-      "thread news in the menu lights ⋯ with the news colour");
-    assert.deepEqual(await lit(180, [["term-qabtn", "has-resource"], ["term-threadsbtn", "has-news"]]),
+    assert.deepEqual(await lit(180, "term-panesbtn", "has-news"), { inMenu: true, more: ["has-news"] },
+      "pane news in the menu lights ⋯ with the news colour");
+    assert.deepEqual(await lit(180, [["term-panesbtn", "has-resource"], ["term-panesbtn", "has-news"]]),
       { inMenu: true, more: ["has-news"] }, "news and a resource both in the menu: ⋯ wears news alone");
     assert.deepEqual(await lit(180, null), { inMenu: null, more: [] }, "nothing lit, ⋯ unlit");
     // The menu lists what it holds in row order, whatever order it was
@@ -525,10 +531,10 @@ const header = headerMarkup(html);
     await page.keyboard.press("Escape");
     assert(menuOrder.row.length > 2, `several buttons in the menu at 180px: ${menuOrder.row}`);
     assert.deepEqual(menuOrder.proxies, menuOrder.row, "the menu lists its buttons in row order");
-    // At the widest column with a menu, the QA button is still on the row.
+    // At the widest column with a menu, the panes button is still on the row.
     const roomy = rows[firstMenu].at;
-    const onRow = await lit(roomy, "term-qabtn", "has-resource");
-    assert.equal(onRow.inMenu, false, `QA is on the row at ${roomy}px`);
+    const onRow = await lit(roomy, "term-panesbtn", "has-resource");
+    assert.equal(onRow.inMenu, false, `the panes button is on the row at ${roomy}px`);
     assert.deepEqual(onRow.more, [], "a lit control on the row does not light ⋯");
     // The fatal badge in the menu reads as its wording and a dismiss button
     // that says what it dismisses (claunch-mlarx.1.2, review @ 153b19b14):

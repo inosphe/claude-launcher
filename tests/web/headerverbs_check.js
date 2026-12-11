@@ -37,6 +37,8 @@ const VERBS = [
   "term-blockbar",
   // the data chips and the move (claunch-1ltfz.4)
   "term-timer", "term-timer-skip", "term-hold", "term-defupdate", "term-reparent",
+  // the pane list (claunch-u7mcb.6)
+  "term-panesbtn",
 ];
 
 const a = src.indexOf("const HEADER_VERBS = {");
@@ -63,6 +65,9 @@ const stubs = {
   termTimerClick: rec("termTimerClick"), termTimerSkipClick: rec("termTimerSkipClick"),
   readTermTimer: (name) => ({ reading: name }),
   toggleHold: rec("toggleHold"), openReparentModal: rec("openReparentModal"),
+  // The pane list opens under the pressed button, with the mount's lookup.
+  paneMenuToggle: (btn, find) => calls.push({ fn: "paneMenuToggle", args: [btn && btn.id, find] }),
+  $: (id) => ({ id: "screen:" + id }),
   globalThis: { DefinitionUpdateUi: { apply: rec("DefinitionUpdateUi.apply") } },
   // the page's state the viewer verbs read: a size of 14 and both lines open
   fontSize: 14, FONT_STEP: 1, FONT_DEFAULT: 13,
@@ -77,7 +82,7 @@ try {
   check("the table evaluates", false, String(err));
 }
 
-check("the table holds the fifteen header verbs, six viewer verbs and five data-chip verbs",
+check("the table holds the fifteen header verbs, six viewer verbs, five data-chip verbs and the pane list",
       JSON.stringify(Object.keys(ctx.HEADER_VERBS).sort()) === JSON.stringify(VERBS.slice().sort()),
       Object.keys(ctx.HEADER_VERBS));
 
@@ -116,18 +121,38 @@ const EXPECT = {
   "term-hold": { session: ["toggleHold", undefined], canvas: ["toggleHold", "name"] },
   "term-defupdate": { session: ["DefinitionUpdateUi.apply", undefined], canvas: ["DefinitionUpdateUi.apply", "name"] },
   "term-reparent": { session: ["openReparentModal", "name"], canvas: ["openReparentModal", "name"] },
+  // The pane list (claunch-u7mcb.6): its argument is the pressed button; the
+  // lookup is checked below.
+  "term-panesbtn": { session: ["paneMenuToggle", "btn"], canvas: ["paneMenuToggle", "btn"] },
 };
 for (const host of ["session", "canvas"]) {
   for (const id of VERBS) {
     calls.length = 0;
-    const ran = ctx.runHeaderVerb(id, "s2", host, null);
+    // The pane list needs the pressed button: a tile's copy sits in a
+    // `.term-header` root whose controls answer by `data-sh`.
+    const root = { querySelector: (q) => ({ id: "tile:" + q }) };
+    const btn = id === "term-panesbtn"
+      ? { id: "term-panesbtn", closest: (q) => (q === ".term-header" ? root : null) } : null;
+    const ran = ctx.runHeaderVerb(id, "s2", host, btn);
     const [fn, arg] = EXPECT[id][host];
-    const want = arg === "name" ? "s2" : arg === "reading" ? { reading: "s2" } : arg;
+    const want = arg === "name" ? "s2" : arg === "reading" ? { reading: "s2" } : arg === "btn" ? "term-panesbtn" : arg;
     check(`${host}: ${id} runs ${fn}(${JSON.stringify(want)})`,
           ran === true && calls.length === 1 && calls[0].fn === fn
             && JSON.stringify(calls[0].args[0]) === JSON.stringify(want),
           calls);
   }
+}
+// The pane list's lookup is the mount's: the screen's ids on the session
+// screen, the tile copy's `data-sh` names on a tile.
+for (const [host, want] of [["session", "screen:term-pane-src"],
+  ["canvas", 'tile:[data-sh="term-pane-src"]']]) {
+  calls.length = 0;
+  const root = { querySelector: (q) => ({ id: "tile:" + q }) };
+  ctx.runHeaderVerb("term-panesbtn", "s2", host,
+    { id: "term-panesbtn", closest: (q) => (q === ".term-header" ? root : null) });
+  const find = calls[0] && calls[0].args[1];
+  check(`${host}: the pane list reads its sources through the mount's lookup`,
+        typeof find === "function" && find("term-pane-src").id === want, calls);
 }
 calls.length = 0;
 check("a press with no session runs nothing",

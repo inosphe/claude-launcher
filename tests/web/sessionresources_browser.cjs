@@ -48,6 +48,12 @@ const server = http.createServer((req, res) => {
     // harness is about what the buttons claim, not about when they leave the
     // row, which toolbar_browser.cjs measures.
     const page = await browser.newPage({viewport: {width: 2600, height: 900}});
+    // The pane buttons are the sources of the header's one pane list
+    // (claunch-u7mcb.6) and never on the bar: a pane opens from that list.
+    const openFromList = async (id) => {
+      await page.locator("#term-panesbtn").click();
+      await page.locator(`#pane-menu .pane-menu-item[data-pane="${id}"]`).click();
+    };
     const errors = []; page.on("pageerror", e => errors.push(String(e)));
     await page.addInitScript(() => localStorage.setItem("claunch_token:/", "fixture"));
     // The rail's default filter holds running, hold, delayed and paused, so an
@@ -57,8 +63,12 @@ const server = http.createServer((req, res) => {
       JSON.stringify(["running", "hold", "delayed", "paused", "killed"])));
     await page.goto(`http://127.0.0.1:${server.address().port}/#/s/s1`);
     await page.locator('#session-list [data-name="s1"] .sess-sims a').waitFor();
-    await page.locator('#term-simsbtn.has-resource').waitFor();
-    await page.locator('#term-splitbtn.has-resource').waitFor();
+    // The pane buttons are the pane list's sources, off the bar
+    // (claunch-u7mcb.6): their lights are read attached, and the bar's one
+    // panes button wears them.
+    await page.locator('#term-simsbtn.has-resource').waitFor({ state: "attached" });
+    await page.locator('#term-splitbtn.has-resource').waitFor({ state: "attached" });
+    await page.locator('#term-panesbtn.has-resource').waitFor();
     assert.equal(await page.locator('#term-simsbtn').getAttribute('aria-pressed'), 'false');
     assert.equal(await page.locator('#session-list .sess-sims a').textContent(), '◬ 긴 제목의 simulation <test> 확인 · 대기');
     assert.ok(await page.locator('.sess-sims').evaluate(n => n.scrollWidth <= n.clientWidth + 1));
@@ -76,7 +86,7 @@ const server = http.createServer((req, res) => {
     assert.equal(await page.locator('[data-name="s1"] .sess-sims').count(), 0);
     assert.equal(await page.locator('[data-name="s2"] .sess-sims a').count(), 1);
     assert.equal(await page.locator('.sess-sim-running').count(), 0);
-    await page.locator('#term-simsbtn.has-resource').waitFor();
+    await page.locator('#term-simsbtn.has-resource').waitFor({ state: "attached" });
     await page.locator('[data-name="s2"] .sess-sims a').click();
     assert.ok(page.url().endsWith('#/sims/sim-test'));
 
@@ -101,7 +111,7 @@ const server = http.createServer((req, res) => {
       document.getElementById("log-view").classList.contains("in-session"));
     assert.ok(!await chartHidden(), "the chart button stays on the HTML view");
     // Pressing it opens the chart pane under the conversation it is read with.
-    await page.locator("#term-chartbtn").click();
+    await openFromList("term-chartbtn");
     await page.waitForFunction(() => !document.getElementById("term-wf").classList.contains("hidden"));
     assert.equal(await page.locator("#term-chartbtn").getAttribute("aria-pressed"), "true");
     await page.locator("#term-wf .dfl-scroll").waitFor();
@@ -109,7 +119,7 @@ const server = http.createServer((req, res) => {
     const pane = await page.locator("#term-wf").evaluate(n => n.getBoundingClientRect().top);
     assert.ok(log <= pane + 1, "the chart pane sits under the conversation");
     // A second press closes it; the button stays where it was.
-    await page.locator("#term-chartbtn").click();
+    await openFromList("term-chartbtn");
     await page.waitForFunction(() => document.getElementById("term-wf").classList.contains("hidden"));
     assert.ok(!await chartHidden(), "closing the pane leaves the button");
 

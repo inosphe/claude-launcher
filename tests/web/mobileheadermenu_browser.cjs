@@ -8,11 +8,13 @@
      menu, except the ones that already have a mirror on the bar or in the
      menu, and those mirrors exist;
    - a control the header hides is not in the menu, nor is ⇱ card (no rail
-     on a phone); the twelve split-pane buttons are in it only while
-     PHONE_PANE_OVERLAY (claunch-8czp7.7) says the phone can show the pane;
+     on a phone); no pane is in it (claunch-u7mcb.6): the pane buttons are the
+     header's hidden list sources, the one panes button is left out, and the
+     phone reaches every pane through its pane row (#mobile-pane-row), which
+     is up under the bar;
    - each menu item's press reaches the header control it stands for (the
      desktop's handler), and the press closes the menu;
-   - the split-pane buttons are under 패널, the lifecycle pill under 종료,
+   - details and the briefing are under 패널, the lifecycle pill under 종료,
      the rest under 세션 조작;
    - a control added to the header after load shows up the next time the
      menu opens, and its press runs that control's own listener;
@@ -125,6 +127,8 @@ const menuItems = (page) => page.evaluate(() =>
     for (const id of controls) {
       if (id === "term-goto") {
         assert.equal(srcs.has(id), false, "⇱ card has no target on a phone and is not in the menu");
+      } else if (id === "term-panesbtn") {
+        assert.equal(srcs.has(id), false, "the panes button is not in the menu: the pane row is the phone's");
       } else if (MIRRORS[id]) {
         assert.equal(await page.locator(`#${MIRRORS[id]}`).count(), 1, `#${id} has its mirror #${MIRRORS[id]}`);
         assert.equal(srcs.has(id), false, `#${id} is not repeated in the menu`);
@@ -140,8 +144,7 @@ const menuItems = (page) => page.evaluate(() =>
 
     // Groups.
     const groupOf = Object.fromEntries(items.map((i) => [i.src, i.group]));
-    for (const id of ["term-threadsbtn", "term-planbtn", "term-qabtn", "term-clibtn",
-                      "term-wrapupbtn", "term-splitbtn", "term-rebrief", "term-details"]) {
+    for (const id of ["term-details", "term-brief"]) {
       assert.equal(groupOf[id], "panel", `${id} is under 패널`);
     }
     for (const id of ["term-pin", "term-retro", "term-webdebug"]) {
@@ -202,18 +205,27 @@ const menuItems = (page) => page.evaluate(() =>
       assert.equal(await page.locator("#m-more-menu").isVisible(), false, `${src}: a pick closes the menu`);
     }
 
-    // Without the overlay flag the fourteen pane buttons are left out and the
-    // rest stay.
-    const panes = await page.evaluate(() => [...MOBILE_HEADER_PANE_BUTTONS]);
-    assert.equal(panes.length, 14);
-    for (const id of panes) assert.ok(srcs.has(id), `with the flag: ${id} is in`);
+    // No pane is in the menu, with the overlay flag up or down
+    // (claunch-u7mcb.6): the pane row under the bar lists them.
+    const paneIds = await page.evaluate(() => Object.keys(HEADER_PANES).filter((id) => id !== "term-brief"));
+    assert.equal(paneIds.length, 15);
+    for (const id of paneIds) assert.equal(srcs.has(id), false, `${id} is in the ⋯ menu`);
     await page.evaluate(() => { delete globalThis.PHONE_PANE_OVERLAY; });
     await more.click();
     const now = new Set((await menuItems(page)).map((i) => i.src));
-    for (const id of panes) assert.equal(now.has(id), false, `without the flag: ${id} is out`);
-    for (const src of srcs) if (!panes.includes(src)) assert.ok(now.has(src), `without the flag: ${src} stays`);
+    for (const id of [...paneIds, "term-panesbtn"]) assert.equal(now.has(id), false, `without the flag: ${id} is in`);
+    for (const src of srcs) assert.ok(now.has(src), `without the flag: ${src} stays`);
     await page.keyboard.press("Escape");
     await page.evaluate(() => { globalThis.PHONE_PANE_OVERLAY = true; });
+    const row = await page.evaluate(() => {
+      const r = document.getElementById("mobile-pane-row");
+      return { up: !!r && r.getBoundingClientRect().height > 0,
+               tabs: r ? [...r.querySelectorAll(".mobile-pane-tab")].map((b) => b.dataset.pane) : [] };
+    });
+    assert.equal(row.up, true, "the pane row is not up under the bar");
+    for (const kind of ["chat", "threads", "qa", "plan", "run"]) {
+      assert.ok(row.tabs.includes(kind), `the pane row has no ${kind} tab: ${row.tabs}`);
+    }
 
     // A control added to the header later is in the menu, with its own handler.
     await page.evaluate(() => {
