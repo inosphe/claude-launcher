@@ -234,6 +234,107 @@ async function settle(page) {
     assert.ok(Math.abs(zoomed.layout - zoomed.inner) <= 1, `zoomed x2 the layout still fills the window: ${JSON.stringify(zoomed)}`);
     await touch.close();
 
+    // 8. the 601-820px band (claunch-mhepa): the stacked layout of narrow
+    //    windows and tablets. Unfolded the nav took five rows (300px) under
+    //    the session list there; it folds to one row like the desktop's.
+    //    Judged by the nav's height and the number of distinct row tops of
+    //    the links that show, not by visibility alone: a later equal-
+    //    specificity rule could keep a row height the fold did not re-declare.
+    const rowsShown = () => {
+      const nav = document.getElementById("rail-nav");
+      const box = nav.getBoundingClientRect();
+      const tops = new Set();
+      for (const a of nav.querySelectorAll("a")) {
+        const r = a.getBoundingClientRect();
+        if (r.height > 0 && r.top >= box.top - 0.5 && r.bottom <= box.bottom + 0.5
+          && r.bottom <= window.innerHeight + 0.5) tops.add(Math.round(r.top));
+      }
+      const link = nav.querySelector("a");
+      return { rows: tops.size, navHeight: box.height, rowHeight: parseFloat(
+        getComputedStyle(document.getElementById("rail-nav-dock")).getPropertyValue("--rail-nav-row")),
+        linkFits: link.scrollHeight <= link.getBoundingClientRect().height + 0.5 };
+    };
+    for (const width of [601, 700, 820]) {
+      const band = await browser.newContext({ viewport: { width, height: 1000 } });
+      const bp = await band.newPage();
+      bp.on("pageerror", (e) => errors.push(String(e)));
+      await bp.goto(base);
+      await bp.mouse.move(width / 2, 100);
+      await settle(bp);
+      const bfold = { ...(await bp.evaluate(measure)), ...(await bp.evaluate(rowsShown)) };
+      assert.equal(bfold.rows, 1, `${width}px: one row of links shows: ${JSON.stringify(bfold)}`);
+      assert.ok(Math.abs(bfold.navHeight - bfold.rowHeight) < 1,
+        `${width}px: the folded nav is one row tall: ${bfold.navHeight} / ${bfold.rowHeight}`);
+      assert.ok(Math.abs(bfold.dockHeight - (bfold.rowHeight + 1)) < 1,
+        `${width}px: the dock holds one row: ${bfold.dockHeight}`);
+      assert.ok(bfold.linkFits, `${width}px: a link's label fits in the folded row`);
+      assert.ok(bfold.total > bfold.visible.length, `${width}px: the rest is folded away`);
+      // hover opens every row; the dock (and the list above it) stays put
+      await bp.hover("#rail-nav a[data-page=observer]");
+      await settle(bp);
+      const bopen = await bp.evaluate(measure);
+      assert.equal(bopen.visible.length, bopen.total, `${width}px: every link shows on hover`);
+      assert.equal(bopen.dockHeight, bfold.dockHeight, `${width}px: hovering does not move the list`);
+      await bp.mouse.move(width / 2, 100);
+      await settle(bp);
+      assert.equal((await bp.evaluate(rowsShown)).rows, 1, `${width}px: folds when the pointer leaves`);
+      if (width !== 700) { await band.close(); continue; }
+      // keyboard focus opens it
+      await bp.focus("#rail-nav a[data-page=worktrees]");
+      await bp.keyboard.press("Tab");
+      await settle(bp);
+      assert.equal((await bp.evaluate(measure)).visible.length, bfold.total, "700px: focus opens it");
+      await bp.evaluate(() => document.activeElement.blur());
+      // the pin, under the same per-browser key
+      await bp.click("#rail-nav-pin");
+      await bp.mouse.move(width / 2, 100);
+      await settle(bp);
+      const bpin = await bp.evaluate(measure);
+      assert.ok(bpin.dockHeight > bfold.dockHeight * 2 && bpin.dockBottom <= bpin.innerHeight + 1,
+        `700px: the pin keeps every row shown in the window: ${JSON.stringify(bpin)}`);
+      assert.ok(bpin.scrolled >= bpin.total / bpin.columns * bfold.rowHeight - 1,
+        `700px: every row is in the pinned nav: ${bpin.scrolled}`);
+      assert.equal(await bp.evaluate(() => {
+        const k = Object.keys(localStorage).find((k) => k.startsWith("claunch_rail_nav_pinned:"));
+        return k ? localStorage.getItem(k) : null;
+      }), "1", "700px: the pin is stored under the desktop's key");
+      await bp.click("#rail-nav-pin");
+      await bp.mouse.move(width / 2, 100);  // the click left the pointer on the dock
+      await settle(bp);
+      assert.equal((await bp.evaluate(rowsShown)).rows, 1, "700px: unpinning folds it");
+      await band.close();
+    }
+    // a tablet at 700px has no hover: a tap on the pin is what opens it
+    const tab = await browser.newContext({
+      viewport: { width: 700, height: 1000 }, hasTouch: true, isMobile: true });
+    const tbp = await tab.newPage();
+    tbp.on("pageerror", (e) => errors.push(String(e)));
+    await tbp.goto(base);
+    await settle(tbp);
+    const ttfold = await tbp.evaluate(rowsShown);
+    assert.equal(ttfold.rows, 1, `touch 700px: one row of links shows: ${JSON.stringify(ttfold)}`);
+    await tbp.tap("#rail-nav-pin");
+    await settle(tbp);
+    const ttopen = await tbp.evaluate(measure);
+    assert.ok(ttopen.dockHeight > ttfold.navHeight * 2 && ttopen.dockBottom <= ttopen.innerHeight + 1,
+      `touch 700px: a tap on the pin opens every row in the window: ${JSON.stringify(ttopen)}`);
+    await tbp.tap("#rail-nav-pin");
+    await settle(tbp);
+    assert.equal((await tbp.evaluate(rowsShown)).rows, 1, "touch 700px: a second tap folds it");
+    await tab.close();
+    // a phone is unchanged: no dock, the five bottom tabs stand in for it
+    const ph = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+    const php = await ph.newPage();
+    php.on("pageerror", (e) => errors.push(String(e)));
+    await php.goto(base);
+    await settle(php);
+    const phone2 = await php.evaluate(() => ({
+      dock: getComputedStyle(document.getElementById("rail-nav-dock")).display,
+      tabs: getComputedStyle(document.getElementById("mobile-tabs")).display,
+      tabLinks: document.querySelectorAll("#mobile-tabs a").length }));
+    assert.deepEqual(phone2, { dock: "none", tabs: "grid", tabLinks: 5 }, "390px: the phone keeps its tabs");
+    await ph.close();
+
     assert.deepEqual(errors, []);
     console.log("railnav_browser: ok");
   } finally {

@@ -2345,14 +2345,17 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
    The nav is drawn upside down (and each link upside down again) so its
    first row is the bottom one: the row under the pointer stays where it
    was when the rest opens above it. Every cell is one fixed row tall --
-   the row height is what the collapsed nav is clipped to. A phone shows
-   the whole nav (the rail is the menu there). A touch screen wider than a
-   phone folds it too; with no hover the pin is what opens it.
+   the row height is what the collapsed nav is clipped to. A phone (600px
+   and less) has no dock: #mobile-tabs and #/menu stand in for it. The
+   601-820px band (the stacked "menu mode" layout, mostly tablets) folds
+   it too: unfolded there it took five 60px rows under the session list
+   (claunch-mhepa); its taller row is set in the 820px block. A touch
+   screen folds it the same way; with no hover the pin is what opens it.
    The pin at the dock's right end keeps every row shown: pinned, the nav
    stands in the rail's flow (still flipped, so the rows keep the order the
    hover shows) and the session list gives up its room. The choice is
    remembered per browser (app.js, RAIL_NAV_PIN_KEY). */
-@media (min-width: 821px) {
+@media (min-width: 601px) {
   #rail-nav-dock {
     /* Must be at least the number of links in #rail-nav, or the rows past it
        are unreachable while the dock is hovered (the pin shows them all).
@@ -2394,7 +2397,7 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
 /* Opening on hover or keyboard focus needs a pointer. A touch screen wider
    than a phone (an iPad) folds the nav the same way and has the pin as its
    only way to open it: tap it to show every row. */
-@media (min-width: 821px) and (hover: hover) {
+@media (min-width: 601px) and (hover: hover) {
   /* :focus-visible and not :focus-within -- a click focuses the link too,
      and the nav would stay open after the pointer has left it. */
   #rail-nav-dock:hover #rail-nav, #rail-nav:has(a:focus-visible) {
@@ -2402,7 +2405,7 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
     box-shadow: 0 0 12px rgba(0, 0, 0, 0.45);
   }
 }
-@media (min-width: 821px) and (prefers-reduced-motion: reduce) {
+@media (min-width: 601px) and (prefers-reduced-motion: reduce) {
   #rail-nav { transition: none; }
 }
 
@@ -8609,7 +8612,10 @@ body.embed #main { width: 100%; }
   #rail-ancestors li:last-child {
     border-bottom: 1px solid #2a2e36; box-shadow: 0 2px 6px rgba(0, 0, 0, .35);
   }
-  #rail-nav-dock { position: sticky; bottom: 0; }
+  /* The fold's one row (601px and up) is clipped to --rail-nav-row; the
+     thumb-sized links here are taller than the desktop's 46px, so the row
+     is re-declared or the folded row is cut through its labels. */
+  #rail-nav-dock { position: sticky; bottom: 0; --rail-nav-row: 60px; }
   #rail-nav { font-size: 12px; }
   #rail-nav a { padding: 12px 4px; }
 
