@@ -2372,8 +2372,18 @@ function ThreadsPaneModule(deps) {
   }
 
   function cursorSig(t) {
-    return [t && t.typed_seq, t && t.typed_skipped_to,
+    // The window the tooltip quotes is part of what is drawn: without it a
+    // changed `carry_max` would leave the old wording on screen.
+    return [t && t.typed_seq, t && t.typed_skipped_to, list && list.carry_max,
             ((t && t.guests) || []).map((g) => [g && g.session, g && g.typed_seq, g && g.typed_skipped_to])];
+  }
+
+  /* The size of the carry window, as the daemon states it (claunch-lzqdw.1.1).
+     A daemon older than the field sends none: the number is left out then,
+     because a copy of it here would go stale the day the constant moves. */
+  function carryLimit() {
+    const n = list && Number(list.carry_max);
+    return n > 0 ? `최신 ${n}건` : "최신 건수";
   }
 
   function cursorStrip(entries) {
@@ -2382,7 +2392,7 @@ function ThreadsPaneModule(deps) {
       const chip = node("span", e.skipped ? "th-cursor th-cursor-skipped" : "th-cursor",
                         e.skipped ? `${e.name} 건너뜀` : `▸ ${e.name}`);
       chip.title = e.skipped
-        ? `${e.name}에게는 이 메시지까지 중 일부가 터미널에 전달되지 않았습니다(최신 10건 제한). thread_read로 읽어야 합니다.`
+        ? `${e.name}에게는 이 메시지까지 중 일부가 터미널에 전달되지 않았습니다(${carryLimit()} 제한). thread_read로 읽어야 합니다.`
         : `${e.name}에게 여기까지 전달됨`;
       strip.append(chip);
     }
@@ -4223,6 +4233,10 @@ function ThreadsPaneModule(deps) {
                                             (guestPresets || []).length,
                                             entrySig(convo.messages),
                                             askInflightSig(convo),
+                                            // the delivery markers and the window their tooltip quotes
+                                            // (claunch-lzqdw.1.1): the owner's cursor and `carry_max` are
+                                            // not in `t.guests`, so a change of either alone drew nothing
+                                            cursorSig(t),
                                             inflight.has(convo.id), pending.get(convo.id) || null,
                                             (attached.get(convo.id) || []).length,
                                             editing, inflight.has(RENAME),
