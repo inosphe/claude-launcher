@@ -447,6 +447,10 @@ async function sessionActionsOutliveTheReadDeadline() {
     ["/api/fleet/launch", { method: "POST" }, Number(ACTION_TIMEOUT[1]), true],
     ["/api/fleet/launches", { method: "GET", noBatch: true }, Number(API_TIMEOUT[1]), false],
     ["/api/fleet/launch/x", { method: "POST" }, Number(API_TIMEOUT[1]), false],
+    // claunch-3gvfu: a Fleet status action is a press that writes.
+    ["/api/fleet/launches/fl-1/actions/attach", { method: "POST" }, Number(ACTION_TIMEOUT[1]), true],
+    ["/api/fleet/launches/fl-1/actions/attach/x", { method: "POST" }, Number(API_TIMEOUT[1]), false],
+    ["/api/fleet/launches/fl-1/status", { method: "GET", noBatch: true }, Number(API_TIMEOUT[1]), false],
     ["/api/fleet/preflight", { method: "POST" }, Number(API_TIMEOUT[1]), false],
     ["/api/sessions", { method: "GET", noBatch: true }, Number(API_TIMEOUT[1]), false],
     ["/api/sessions/check", { method: "POST" }, Number(API_TIMEOUT[1]), false],

@@ -164,5 +164,24 @@ const S = {
   confirmed = false; calls.length = 0;
   assert.strictEqual(await ctx.FleetPage.pressAction('fl-1', attach), 'attach: 바꾸지 않음');
   assert.deepStrictEqual(calls.map(c => c.body), [{}]);
+
+  // claunch-3gvfu: a press whose request throws -- the page's deadline
+  // (apiFetch's TimeoutError) or a dropped connection -- lets the button go
+  // and says so; it used to leave the button busy with no word. A deadline
+  // on the confirmed (writing) press says the daemon may already have
+  // written it and to check the status first.
+  const busy = [];
+  const timeout = () => { const e = new Error('Request timed out after 180 seconds.'); e.name = 'TimeoutError'; throw e; };
+  confirmed = true; calls.length = 0;
+  answer = body => body.confirm ? timeout()
+    : [409, {error: 'x', needs_confirm: {kind: 'attach', holder: 'm-sched', rows: []}}];
+  notice = await ctx.FleetPage.pressAction('fl-1', attach, id => busy.push(id));
+  assert.deepStrictEqual(busy, ['attach', '']);
+  assert.match(notice, /^attach: 응답 시간 초과 — 데몬이 이미 반영했을 수 있다\. 다시 읽은 현황을 확인한 뒤 누른다/);
+  busy.length = 0;
+  answer = () => { throw new Error('Failed to fetch'); };
+  notice = await ctx.FleetPage.pressAction('fl-1', S.actions[0], id => busy.push(id));
+  assert.deepStrictEqual(busy, ['wake', '']);
+  assert.strictEqual(notice, 'wake: 요청 실패 — Failed to fetch');
   console.log('ok');
 })().catch(error => { console.error(error); process.exit(1); });
