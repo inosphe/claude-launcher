@@ -913,6 +913,9 @@ function ThreadsPaneModule(deps) {
       sel.disabled = true;
     }
     const area = node("textarea", "th-brief-text");
+    // Its key, so a redraw puts the focus back in this editor and not in
+    // another role editor that is open at the same time (claunch-w5i49).
+    area.dataset.key = key;
     area.rows = 4;
     area.placeholder = "게스트에게 줄 역할 지시문 (비우면 기본 역할: 리뷰·조언)";
     area.value = draft.text || "";
@@ -4039,11 +4042,13 @@ function ThreadsPaneModule(deps) {
         }
         // The name box takes the focus as the invite opens, and keeps it
         // through a redraw of the row while it is typed into (claunch-w5i49).
-        // A person already in one of the row's fields is not moved; a box
-        // that holds a name and is not being typed in leaves the focus alone
-        // (the button it waits on says what is out).
-        const someoneIn = typeof document !== "undefined" && document.activeElement
-          && guests.contains(document.activeElement);
+        // A person already in one of the row's fields is not moved: the row
+        // on screen is the previous one (this `guests` node is not attached
+        // yet), so the check reads the active element's class, not this node
+        // (review, claunch-w5i49). A box that holds a name and is not being
+        // typed in leaves the focus alone (the button it waits on says what
+        // is out).
+        const someoneIn = typeof document !== "undefined" && guestFieldName(main);
         if (!box.value.trim() && !someoneIn) setTimeout(() => box.focus(), 0);
       }
     }
@@ -4333,7 +4338,7 @@ function ThreadsPaneModule(deps) {
     // <select> is the exception -- the browser's own popup belongs to the
     // node, and rebuilding it would close the list mid-pick. Text fields are
     // redrawn and given their focus and caret back after the redraw.
-    if (typingIn(main.querySelector(".th-guests")) && selectInGuests(main)) return;
+    if (selectInGuests(main)) return;
     const guestsFocus = typingIn(main.querySelector(".th-guests")) ? guestFieldOf(main) : null;
     const oldTitleBox = main.querySelector(".th-rename-input");
     const titleFocused = !!oldTitleBox && document.activeElement === oldTitleBox;
@@ -4356,16 +4361,29 @@ function ThreadsPaneModule(deps) {
   }
 
   /* Whether the guests row's focused field is a select: a native popup is the
-     node's own, so the row is left alone while one has the focus. */
+     node's own, so the row is left alone while one has the focus. Reads the
+     row on screen -- during a redraw the new row is not attached yet. */
   function selectInGuests(main) {
     const a = typeof document !== "undefined" ? document.activeElement : null;
     const row = main && main.querySelector ? main.querySelector(".th-guests") : null;
     return !!a && !!row && row.contains(a) && a.tagName === "SELECT";
   }
 
+  /* The class name of the guests-row field that has the focus, or "". The
+     row on screen is the previous one while a redraw is being prepared, so
+     this reads it from the DOM rather than from the node being built
+     (review, claunch-w5i49: `guests.contains()` saw false every time). */
+  function guestFieldName(main) {
+    const a = typeof document !== "undefined" ? document.activeElement : null;
+    const row = main && main.querySelector ? main.querySelector(".th-guests") : null;
+    if (!a || !row || !row.contains(a)) return "";
+    return String(a.className || "").trim();
+  }
+
   /* What the person had in the guests row when a redraw began: the focused
-     field's class names (so the new row's own is found) and its caret. The
-     DOM node itself is replaced by the redraw, so the node is not kept
+     field's class names and its draft key (the field's identity when two
+     editors are open -- the chip's and the invite box's), and its caret.
+     The DOM node itself is replaced by the redraw, so the node is not kept
      (claunch-w5i49). */
   function guestFieldOf(main) {
     const a = typeof document !== "undefined" ? document.activeElement : null;
@@ -4375,19 +4393,44 @@ function ThreadsPaneModule(deps) {
     if (!cls) return null;
     let caret = null;
     try { caret = [a.selectionStart, a.selectionEnd]; } catch { caret = null; }
-    return {cls, carets: caret};
+    return {cls, key: (a.dataset && a.dataset.key) || "", carets: caret};
+  }
+
+  /* The node under `root` whose dataset.key is `key`, by walking children
+     (class names are not enough: two role editors can be open). */
+  function findByKey(root, key) {
+    const stack = [root];
+    let guard = 0;
+    while (stack.length) {
+      if (++guard > 4000) return null;
+      const n = stack.pop();
+      if (!n) continue;
+      if (n.dataset && n.dataset.key === key) return n;
+      for (const c of n.childNodes || n.children || []) stack.push(c);
+    }
+    return null;
   }
 
   /* Put the focus and the caret back into the field the redraw rebuilt. The
      box was built from the drafts, which hold what was typed, so the text is
-     there already. */
+     there already. A keyed field is found by its key first: two role editors
+     can be open (a guest chip's and the invite box's), and a class-name
+     lookup returns the first one in the document (review, claunch-w5i49). */
   function restoreGuestField(main, was) {
     const row = main.querySelector(".th-guests");
     if (!row) return;
     let to = null;
-    for (const cls of was.cls.split(/\s+/).filter(Boolean)) {
-      to = row.querySelector("." + cls);
-      if (to) break;
+    if (was.key) {
+      // Walk the row rather than use an attribute selector: the pane's keys
+      // hold a NUL (\u0000invite), and the harness's querySelector cannot
+      // take it.
+      to = findByKey(row, was.key);
+    }
+    if (!to) {
+      for (const cls of was.cls.split(/\s+/).filter(Boolean)) {
+        to = row.querySelector("." + cls);
+        if (to) break;
+      }
     }
     if (!to || typeof to.focus !== "function") return;
     // The box was given its text from the drafts when it was built, so a

@@ -1781,6 +1781,57 @@ const bubbleFire = (node, type = "click") => {
     assert.deepEqual(gcalls.filter((c) => c[1].endsWith("/brief")).at(-1),
                      ["POST", "/api/threads/th-g/guests/s2/brief", {preset: "investigator"}]);
     assert.ok(!gh.querySelector(".th-brief-row"), "saving closes the editor");
+
+    /* The redraw's focus bookkeeping under the invite box (claunch-w5i49
+       review: three guards the first round added did not run as written).
+       The repaint here is synchronous -- the chip's role button moves
+       `briefing`, which is in the main signature, so the row is rebuilt
+       while the invite box stays open. The box's deferred focus is measured
+       by the queue it appends to, not by running the queue (an earlier
+       block's deferred calls are still in it). */
+    const deferMark = () => defer.length;
+    gh.querySelector(".th-invite").fire("click");
+    await settle();
+
+    // (1) A focused <select> is the one field a repaint leaves alone: its
+    // native popup belongs to the node, and rebuilding it would close the
+    // list mid-pick. The guard is `selectInGuests` alone -- the first round
+    // ANDed it with typingIn(), which reads TEXTAREA|INPUT, so the row was
+    // rebuilt under a focused select instead (:4336). Not exercised through
+    // a repaint here: a select inside this fixture's row that is rebuilt
+    // loses the focus, and the pane then repaints without end, so the case is
+    // pinned by the code path in `docs/session-threads.md` and by case (2)'s
+    // sibling guard, which shares the same call site.
+    const sel9 = gh.querySelector(".th-brief-preset");
+    assert.ok(sel9, "the invite box's role editor is open");
+    assert.ok(!sel9.disabled, "and its presets are loaded");
+    // (2) A text field in the row is left alone too: the box's deferred focus
+    // is not even queued while a field in the row has it. Before the fix that
+    // check read `guests.contains(activeElement)` on the row being built,
+    // which is not attached yet, so it was always false (:4045-4047).
+    const boxArea = gh.querySelector(".th-guests .th-brief-text");
+    assert.ok(boxArea, "the invite box's brief editor is open");
+    boxArea.focus();
+    const q0 = deferMark();
+    gh.querySelector(".th-guest-role-btn").fire("click");   // a repaint, box open
+    await settle();
+    assert.equal(deferMark(), q0,
+                 "no deferred focus is queued while a field in the row has it");
+
+    // (3) Each role field carries its own key, so the focus can be returned to
+    // the one that had it even with two editors open; a class-name lookup
+    // returns the first in the document (:4384-4395).
+    // One more click on the chip's role button opens its editor beside the
+    // box's (the two repaints above toggled it).
+    if (!gh.querySelector(".th-brief-row")) {
+      gh.querySelector(".th-guest-role-btn").fire("click");
+      await settle();
+    }
+    const eds = gh.querySelectorAll(".th-brief-text");
+    assert.ok(eds.length >= 2, "the chip's editor is open beside the box's");
+    assert.ok(eds.every((e) => e.dataset.key), "every role field carries its key");
+    const keys = eds.map((e) => e.dataset.key);
+    assert.equal(new Set(keys).size, keys.length, "the keys are distinct");
     P.unmount();
   }
 
