@@ -17,7 +17,10 @@
         #layout stays at the top;
      5. a scroll of the page itself is taken back to 0 on focus;
      6. above the phone breakpoint #layout does not move;
-     7. with the keyboard closed again #layout is back at the top. */
+     7. with the keyboard closed again #layout is back at the top;
+     8. the thread conversation (#threads-view) keeps its newest message in
+        view when the page gets shorter -- a conversation that fits and one
+        that overflows -- and a reader scrolled up keeps the place. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -30,6 +33,21 @@ const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 const TYPES = { ".js": "application/javascript", ".css": "text/css", ".html": "text/html" };
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://fixture");
+  const conv = url.pathname.match(/^\/api\/threads\/(th-(?:short|long))$/);
+  if (url.pathname === "/api/threads/index" || conv) {
+    res.setHeader("Content-Type", "application/json");
+    const at = "2026-12-12T00:00:00+00:00";
+    const row = (id) => ({ id, session: "s1", title: id, status: "open", updated_at: at, created_at: at });
+    if (!conv) {
+      return res.end(JSON.stringify({ threads: [row("th-short"), row("th-long")],
+        sessions: [{ session: "s1", threads: 2, open: 2, updated_at: at }],
+        all_sessions: [{ session: "s1", threads: 2 }], total: 2, truncated: false }));
+    }
+    const n = conv[1] === "th-short" ? SHORT : LONG;
+    const messages = Array.from({ length: n }, (_, i) => ({
+      seq: i + 1, thread: conv[1], author: i % 2 ? "s1" : "user", body: `message ${i + 1}`, at }));
+    return res.end(JSON.stringify({ thread: row(conv[1]), messages, more: false }));
+  }
   if (url.pathname.startsWith("/api/")) {
     res.statusCode = 404;
     res.setHeader("Content-Type", "application/json");
@@ -43,6 +61,11 @@ const server = http.createServer((req, res) => {
     res.end(body);
   } catch { res.statusCode = 404; res.end(); }
 });
+
+// Conversation lengths for the thread list axis (8): the short one fits the
+// open page, the long one overflows it.
+const SHORT = 2;
+const LONG = 60;
 
 // Replace the visual viewport's readings before the page's own script runs,
 // so syncViewportHeight reads the stand-ins from its first call.
@@ -157,6 +180,52 @@ const box = (page) => page.evaluate(() => {
       await context.close();
     }
 
+    // 8. the thread conversation (#threads-view) keeps its newest message in
+    //    view when the keyboard shortens the page, for a conversation that
+    //    fits (no scroll event ever fires for it) and one that overflows; a
+    //    reader scrolled up keeps that place (claunch-q9e00, review s7528-c).
+    for (const [id, scrolledUp] of [["th-short", false], ["th-long", false], ["th-long", true]]) {
+      const context = await phone();
+      const { page, errors } = await open(context, `#/threads/tree/${id}`);
+      await page.waitForFunction(() => {
+        const v = document.getElementById("threads-view");
+        return v && v.querySelectorAll(".thh-msg").length > 0 && v.clientHeight > 0;
+      }, null, { timeout: HARNESS_TIMEOUT });
+      await page.waitForTimeout(150);
+      const measure = () => page.evaluate(() => {
+        const v = document.getElementById("threads-view");
+        return { top: v.scrollTop, sh: v.scrollHeight, ch: v.clientHeight,
+          gap: v.scrollHeight - v.clientHeight - v.scrollTop };
+      });
+      const before = await measure();
+      if (scrolledUp) {
+        assert.ok(before.sh - before.ch > 300, `${id} overflows: ${JSON.stringify(before)}`);
+        await page.evaluate(() => { document.getElementById("threads-view").scrollTop = 100; });
+        await page.waitForTimeout(100);
+      } else {
+        assert.ok(before.gap <= 2, `${id} opens at its end: ${JSON.stringify(before)}`);
+      }
+      if (id === "th-short") {
+        // It fits: no scroll event has fired for it, so only a measured gap
+        // can say it is at its end.
+        assert.ok(before.sh <= before.ch, `the short conversation fits when open: ${JSON.stringify(before)}`);
+      }
+      await keyboard(page, { height: 380, offsetTop: 0, scale: 1 }, "resize");
+      await page.waitForTimeout(150);
+      const after = await measure();
+      assert.ok(after.ch < before.ch, `${id}: the list got shorter: ${JSON.stringify([before, after])}`);
+      if (id === "th-short") {
+        assert.ok(after.sh > after.ch, `the short conversation overflows once shortened: ${JSON.stringify(after)}`);
+      }
+      if (scrolledUp) {
+        assert.equal(after.top, 100, `a reader scrolled up keeps the place: ${JSON.stringify(after)}`);
+      } else {
+        assert.ok(after.gap <= 2, `${id} keeps its newest message in view: ${JSON.stringify([before, after])}`);
+      }
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
     // 6. desktop width: --app-top is not read
     {
       const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -167,7 +236,7 @@ const box = (page) => page.evaluate(() => {
       assert.deepEqual(errors, []);
       await context.close();
     }
-    console.log("viewportoffset: no page scroll, #layout on the visible rectangle, zoom and desktop unmoved");
+    console.log("viewportoffset: no page scroll, #layout on the visible rectangle, thread list keeps its end, zoom and desktop unmoved");
   } finally {
     await browser.close();
     server.close();
