@@ -89,6 +89,15 @@ const server = http.createServer((req, res) => {
       const slider = bar && bar.querySelector(".slider");
       const screen = box.querySelector(".xterm-screen").getBoundingClientRect();
       const area = box.getBoundingClientRect();
+      const barBox = bar ? bar.getBoundingClientRect() : null;
+      // What a click on the scrollbar's lane would land on: the bar has to own
+      // it only while the bar is shown, or the empty lane swallows presses
+      // meant for the terminal's right edge.
+      const inLane = barBox && barBox.width > 0
+        ? document.elementFromPoint(
+            Math.round(barBox.left + barBox.width / 2),
+            Math.round(barBox.top + barBox.height / 2))
+        : null;
       return {
         rows: term.rows, cols: term.cols,
         baseY: term.buffer.active.baseY,
@@ -97,11 +106,17 @@ const server = http.createServer((req, res) => {
         screenBottom: Math.round(screen.bottom - area.top),
         axis: term._core._renderService.dimensions.css.cell.height,
         bar: bar ? {
+          classes: String(bar.className),
           opacity: getComputedStyle(bar).opacity,
           events: getComputedStyle(bar).pointerEvents,
-          width: Math.round(bar.getBoundingClientRect().width),
-          height: Math.round(bar.getBoundingClientRect().height),
+          width: Math.round(barBox.width),
+          height: Math.round(barBox.height),
           slider: slider ? Math.round(slider.getBoundingClientRect().height) : 0,
+          // What is painted in the lane: the bar's own background when it is
+          // shown, the terminal's when it is not (xterm's classes are the
+          // switch; the CSS may only widen or narrow their effect).
+          inLane: inLane ? String(inLane.className || inLane.tagName) : null,
+          laneOwnsClick: !!(inLane && bar.contains(inLane)),
         } : null,
       };
     });
@@ -114,12 +129,21 @@ const server = http.createServer((req, res) => {
     };
 
     // ---- 1. at mount: the grid fits, and the bar says nothing is above ----
+    // A bar that is drawn here would be a lane of paint on an empty terminal
+    // and a click target over the grid's right edge, so the state xterm gives
+    // an empty buffer (`invisible scrollbar vertical`) has to be left alone.
     const mounted = await look();
     fits(mounted, "at mount");
     assert.equal(mounted.bar && mounted.bar.height, mounted.screenH,
                  `the scrollbar does not stand beside the grid: ${JSON.stringify(mounted)}`);
     assert.equal(mounted.bar.slider, mounted.bar.height,
                  `with no scrollback the slider fills the bar: ${JSON.stringify(mounted.bar)}`);
+    assert.equal(mounted.bar.opacity, "0",
+                 `no scrollback, but the bar is painted: ${JSON.stringify(mounted.bar)}`);
+    assert.equal(mounted.bar.events, "none",
+                 `no scrollback, but the bar takes presses: ${JSON.stringify(mounted.bar)}`);
+    assert.equal(mounted.bar.laneOwnsClick, false,
+                 `a press on the empty lane lands on the bar, not the terminal: ${JSON.stringify(mounted.bar)}`);
 
     // ---- 2. light output: still no scrollback, still nothing to point at ----
     await page.evaluate(async () => {
@@ -129,6 +153,10 @@ const server = http.createServer((req, res) => {
     const light = await look();
     fits(light, "after a line of output");
     assert.equal(light.baseY, 0, "two lines are no scrollback");
+    assert.equal(light.bar.opacity, "0",
+                 `two lines are no scrollback, but the bar is painted: ${JSON.stringify(light.bar)}`);
+    assert.equal(light.bar.laneOwnsClick, false,
+                 `the empty lane takes the press after two lines: ${JSON.stringify(light.bar)}`);
 
     // ---- 3. long output: the newest row stays inside the box, and the bar
     //         is on screen without the wheel (the report's "a scrollbar"). ----
@@ -146,6 +174,8 @@ const server = http.createServer((req, res) => {
               `the scrollbar is not on screen while idle: ${JSON.stringify(long.bar)}`);
     assert.ok(long.bar.slider > 0 && long.bar.slider < long.bar.height,
               `the slider does not show a history: ${JSON.stringify(long.bar)}`);
+    assert.equal(long.bar.laneOwnsClick, true,
+                 `the shown bar does not own its lane: ${JSON.stringify(long.bar)}`);
 
     // ---- 4. the proposal strip: it takes height off the terminal's box with
     //         no panel resize. The grid has to follow, or the newest line goes

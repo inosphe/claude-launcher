@@ -4605,11 +4605,20 @@ body.term-split[data-page="log"] #log-view { flex: var(--split-term, 0.6) 1 0; m
    stops). A shell pane's scrollback is the reason the terminal has one —
    a prompt at the bottom and history above it — so this bar stays on screen
    while there is anything to scroll, whether the reader is wheeling or not
-   (claunch-0ujpi). It is xterm's own bar (14px, the lane FitAddon takes off
-   the width, cli-pane.js's scrollback keeps non-zero), only its visibility
-   and hit area are pinned. Nothing is drawn when there is no scrollback:
-   xterm's `isNeeded` still controls the height and the slider. */
-.cli-pane-term .xterm .xterm-scrollable-element > .scrollbar.vertical {
+   (claunch-0ujpi).
+
+   The selector names the `.fade` state on purpose. xterm gives the bar one of
+   three classes (vendor/xterm.js, ScrollbarVisibilityController):
+   `invisible scrollbar vertical` when there is nothing to scroll,
+   `invisible scrollbar vertical fade` when there is scrollback but the wheel
+   has stopped, and `visible scrollbar vertical` while it turns. Only the
+   middle state is the one this feature is about; the first must keep xterm's
+   own hiding, or the empty 14px lane is painted and swallows clicks over the
+   terminal's right edge (measured: `rgb(67,68,71)` over the whole lane with
+   the bar's own opacity forced to 1, against `rgb(20,22,26)`, the terminal
+   background, when xterm's class is left alone). `.visible` already carries
+   the same opacity and hit area from xterm, so it is not named either. */
+.cli-pane-term .xterm .xterm-scrollable-element > .scrollbar.vertical.fade {
   opacity: 1; pointer-events: auto;
 }
 
