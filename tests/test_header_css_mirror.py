@@ -61,6 +61,27 @@ def test_the_check_catches_an_edit_to_the_mirrored_rule(tmp_path, monkeypatch):
     assert tool.main(["--check"]) == 1
 
 
+@pytest.mark.parametrize("appended", [
+    ".perm-page { padding: 16px 24px; }",
+    # Names the header class, so a selector-shape test would call it generated.
+    ".term-header .perm-x { color: red; }",
+])
+@pytest.mark.parametrize("mode", [[], ["--check"]])
+def test_a_rule_after_the_marker_is_refused_not_deleted(tmp_path, monkeypatch, appended, mode):
+    """Everything after the marker is rewritten, so a rule appended there was
+    deleted by the very rewrite `--check` told people to run (claunch-byk81:
+    the .perm-* rules of b2f776497). Both modes now name it, exit 3 and leave
+    the file as it was."""
+    tool = _load_tool()
+    style = tmp_path / "style.css"
+    before = STYLE.read_text(encoding="utf-8").rstrip("\n") + "\n" + appended + "\n"
+    style.write_text(before, encoding="utf-8")
+    monkeypatch.setattr(tool, "STYLE", style)
+
+    assert tool.main(mode) == 3
+    assert style.read_text(encoding="utf-8") == before
+
+
 def test_every_header_id_rule_has_a_mirror():
     """Every `#term-x` rule in the file has its `[data-sh="term-x"]` twin.
 

@@ -22,6 +22,9 @@ to the end of the file is owned by this tool.
 Usage:
     uv run --no-sync python tools/mirror_header_css.py           # rewrite
     uv run --no-sync python tools/mirror_header_css.py --check   # exit 1 if stale
+
+Both modes exit 3 and write nothing when a rule after the marker is not one
+this tool generates (see `foreign_rules`).
 """
 from __future__ import annotations
 
@@ -74,17 +77,21 @@ def header_ids(html: str) -> list[str]:
     return sorted(set(re.findall(r'id="([^"]+)"', block)) - {"term-header"})
 
 
-def rules(css: str, ids: list[str]) -> list[tuple[list[str], str, str]]:
+def rules(css: str, ids: list[str] | None) -> list[tuple[list[str], str, str]]:
     """Every style rule whose selector reaches the header.
 
     Each entry is (enclosing at-rules, selector, body). Comments inside a
             selector are kept with the rule's body so nothing is lost.
+    With `ids` None every style rule is returned (see `foreign_rules`).
     """
-    idpat = re.compile(
-        r"#(?:" + "|".join(re.escape(n) for n in sorted(ids, key=len, reverse=True))
-        + r")(?![a-zA-Z0-9_-])"
-    )
-    rootpat = re.compile(r"#term-header(?![a-zA-Z0-9_-])")
+    if ids is None:
+        idpat = rootpat = re.compile(r"")
+    else:
+        idpat = re.compile(
+            r"#(?:" + "|".join(re.escape(n) for n in sorted(ids, key=len, reverse=True))
+            + r")(?![a-zA-Z0-9_-])"
+        )
+        rootpat = re.compile(r"#term-header(?![a-zA-Z0-9_-])")
     found: list[tuple[list[str], str, str]] = []
     stack: list[str] = []
     i, n, buf = 0, len(css), ""
@@ -165,6 +172,25 @@ def render(found: list[tuple[list[str], str, str]], ids: list[str]) -> str:
     return "\n".join(out)
 
 
+def foreign_rules(tail: str, generated: str) -> list[str]:
+    """Selectors after the marker that this tool would not write there.
+
+    Everything from the marker to the end of the file is rewritten from the id
+    rules, so a rule someone appended after the marker is deleted by the next
+    rewrite (claunch-byk81: the .perm-* rules of b2f776497 went that way on a
+    rewrite run). A selector counts as this tool's when the block it would
+    generate now has the same selector inside the same at-rules; anything
+    else is foreign, including a hand-written `.term-header ...` rule. A
+    mirror left behind by an id rule that was since removed is reported too:
+    the tool cannot tell it from a hand-written rule, so a person decides.
+    """
+    own = {(tuple(stack), " ".join(sel.split()))
+           for stack, sel, _ in rules(generated, None)}
+    return [" ".join(sel.split())
+            for stack, sel, _ in rules(tail, None)
+            if (tuple(stack), " ".join(sel.split())) not in own]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--check", action="store_true",
@@ -180,7 +206,17 @@ def main(argv: list[str] | None = None) -> int:
     if not found:
         print("style.css: no header rules found", file=sys.stderr)
         return 2
-    want = head + "\n" + render(found, ids) + "\n"
+    block = render(found, ids)
+    want = head + "\n" + block + "\n"
+    foreign = foreign_rules(css[at:] if at >= 0 else "", block)
+    if foreign:
+        print("style.css: %d rule(s) after the header mirror marker are not "
+              "the tool's output; a rewrite would delete them. Move them "
+              "above the marker (\"%s\") and run the tool again:"
+              % (len(foreign), MARKER[3:].strip(" -")), file=sys.stderr)
+        for sel in foreign:
+            print("  " + sel, file=sys.stderr)
+        return 3
 
     if args.check:
         if css != want:
