@@ -70,6 +70,12 @@ every thread it was in and writes a ``system`` notice in each, so the
 thread itself says the guest is gone rather than its messages simply
 stopping (claunch-p9wes.1).
 
+A pause is not that ending (claunch-nfj9a). A session the harness stopped on
+an exhausted plan -- or an operator paused -- is filed ``paused_at`` and stays
+resumable, so its guest seats are kept and :meth:`ThreadStore.guest_paused`
+leaves one silent message per thread saying so; the seat is returned only
+when the pause becomes a real ending (unpause, archive, remove).
+
 Mentions (claunch-p9wes.1.1). A message body may name the sessions it is
 for: ``@<session>`` names one, ``@all`` names every participant of the
 thread (the owner and its guests), and ``@user`` names the person reading
@@ -149,6 +155,16 @@ def listen(fn: Optional[Callable[[str, int, str, tuple], None]]) -> None:
 
 #: Sessions one thread may have as guests (claunch-p9wes).
 MAX_GUESTS = 5
+
+#: The ``data`` flag of a message that is stored, not sent (claunch-nfj9a, the
+#: user's "silent 모드 쓰레드 메시지 발송"). A silent message is a record for
+#: the participants to read later, never a push: it is written ``author=
+#: system`` with this flag and no delivery path touches it -- the daemon types
+#: nothing into a terminal for it and the rail's notice cards only read
+#: ``author='agent'`` rows (see :meth:`ThreadStore.rail`). The one writer today
+#: is :meth:`ThreadStore.guest_paused`, which records that a session stopping
+#: on a usage limit (or an operator pause) is still the thread's guest.
+SILENT = "silent"
 PAGE = 500
 HISTORY_PAGE = 20
 HISTORY_MAX_PAGE = 100
@@ -3373,6 +3389,67 @@ class ThreadStore:
                 db.execute("DELETE FROM guests WHERE thread = ? AND session = ?", (row["id"], session))
                 left.append({**self._view(db, row), "guest": session})
         return left
+
+    def guest_paused(self, session: str, body_for: Callable[[dict], str],
+                     *, pause: Optional[dict] = None) -> list[dict]:
+        """Say ``session`` was paused, in every thread it is a guest in, and
+        keep its seats (claunch-nfj9a).
+
+        A pause is not the ending :meth:`drop_guest` records: the session is
+        filed ``paused_at`` and comes back with ``--resume``, so its guest
+        rows stay and the thread is told what happened instead. Each message
+        is a **silent** one -- ``author=system``, ``kind=system``, and
+        ``data[SILENT]`` true -- which is a record for a reader, not a push:
+        no delivery path types it into a terminal and the rail's notice cards
+        do not read it (see :data:`SILENT`). ``body_for(thread)`` builds each
+        message, so the daemon can name the stop the way only it can (the
+        fault's reset, the actor that paused it).
+
+        ``pause`` identifies the stop -- today ``{"session", "at"}`` with the
+        session's ``paused_at`` -- and is stored on the message so a second
+        call for the same stop (the exit hook running twice, a daemon restart
+        offering the paused record again) adds nothing: one message per stop
+        per thread. Returns the threads it wrote in, each with ``guest`` set
+        to ``session``, the same shape :meth:`drop_guest` returns.
+
+        A thread whose guest row is gone is not written to: this is about a
+        seat that is kept, and a session that already left has none."""
+        session = str(session or "")
+        stamp = dict(pause or {})
+        wrote = []
+        with self._write() as db:
+            rows = db.execute(
+                "SELECT t.* FROM guests g JOIN threads t ON t.id = g.thread WHERE g.session = ?"
+                " ORDER BY t.status = 'closed', t.id", (session,)).fetchall()
+            for row in rows:
+                if stamp and self._paused_notice(db, row["id"], session, stamp):
+                    continue
+                data = {SILENT: True}
+                if stamp:
+                    data["pause"] = stamp
+                self._append(db, row, session, body_for(self._view(db, row)),
+                             kind="system", author=SYSTEM, data=json.dumps(data, ensure_ascii=False),
+                             guest=session, reopen=False)
+                wrote.append({**self._view(db, row), "guest": session})
+        return wrote
+
+    @staticmethod
+    def _paused_notice(db, tid: str, session: str, stamp: dict) -> bool:
+        """Whether ``tid`` already holds the notice for ``stamp``'s pause.
+
+        Read from the stored messages, not from memory, so a daemon restart
+        (which empties whatever the hooks kept) does not write it twice."""
+        for r in db.execute(
+            "SELECT data FROM messages WHERE thread = ? AND guest = ? AND author = 'system'"
+            " AND data IS NOT NULL AND json_extract(data, '$.silent') = 1", (tid, session),
+        ).fetchall():
+            try:
+                seen = json.loads(r["data"] or "{}").get("pause") or {}
+            except ValueError:
+                continue
+            if all(seen.get(k) == v for k, v in stamp.items()):
+                return True
+        return False
 
     def delete_thread(self, tid: str) -> None:
         """Remove one thread with its messages and guests.

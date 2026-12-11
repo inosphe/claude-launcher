@@ -548,6 +548,35 @@ def test_t10_a_departure_notice_keeps_a_closed_thread_closed(st):
     assert [m["author"] for m in st.read(tid)["messages"]] == [S.SYSTEM]
 
 
+def test_t10_guest_paused_keeps_the_seat_and_writes_one_silent_record(st):
+    # claunch-nfj9a: a pause is not an ending -- the seats stay and each
+    # thread gets one silent, closed-thread-preserving system message.
+    a = st.open(S.USER, "s1", "A")["thread"]["id"]
+    b = st.open(S.USER, "s3", "B")["thread"]["id"]
+    for tid in (a, b):
+        st.invite(S.USER, tid, "s2")
+    st.set_status(S.USER, b, "closed")
+    stamp = {"session": "s2", "at": "2026-12-11T09:00:00+00:00"}
+    wrote = st.guest_paused("s2", lambda t: "s2 paused", pause=stamp)
+    assert sorted((t["id"], t["session"], t["guest"]) for t in wrote) == sorted(
+        [(a, "s1", "s2"), (b, "s3", "s2")])
+    assert st.guests_of(a) == ["s2"] and st.guests_of(b) == ["s2"]   # the seat stays
+    assert sorted(t["id"] for t in st.list("s2")["guest_threads"]) == sorted([a, b])
+    for tid in (a, b):
+        last = st.read(tid)["messages"][-1]
+        assert last["author"] == S.SYSTEM and last["kind"] == "system"
+        assert last["body"] == "s2 paused"
+        assert last["data"] == {S.SILENT: True, "pause": stamp}
+    assert st.get(b)["status"] == "closed"
+    # The same pause writes nothing a second time; a new pause writes again.
+    assert st.guest_paused("s2", lambda t: "again", pause=stamp) == []
+    assert len(st.read(a)["messages"]) == 1
+    st.guest_paused("s2", lambda t: "new", pause={"session": "s2", "at": "2026-12-12T00:00:00+00:00"})
+    assert [m["body"] for m in st.read(a)["messages"]] == ["s2 paused", "new"]
+    # A session with no guest row is someone else's; nothing is written.
+    assert st.guest_paused("s9", lambda t: "x", pause=stamp) == []
+
+
 def test_t10_guest_limits(st):
     tid = st.open(S.USER, "s1", "Review")["thread"]["id"]
     for i in range(S.MAX_GUESTS):

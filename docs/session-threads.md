@@ -437,6 +437,15 @@ ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해
   `MAX_GUESTS` 자리에서 빠지고, 그 세션이 쓴 메시지는 쓰레드에 남는다. 데몬 재기동은 종료가 아니므로 지우지 않는다.
   훅은 그 세션이 게스트였던 쓰레드마다 `author`가 `system`인 메시지를 하나 남기고(닫힌 쓰레드는 닫힌 채로 둔다),
   소유 세션에 그 사실을 한 줄로 전달한다(claunch-p9wes.1). 소유 세션이 이미 종료됐으면 전달만 생략된다.
+- 일시 정지: `paused_at`이 선 세션(usage-limit 자동 pause, 운영자 pause)은 종료가 아니다 — 레코드는 재개로 돌아오므로
+  종료 훅이 `guests` 행을 지우지 않고 자리를 유지한다(claunch-nfj9a). 대신 그 세션이 게스트인 쓰레드마다 **silent
+  모드** 메시지를 하나 남긴다: `author`·`kind`가 `system`이고 `data`에 `silent: true`와 그 pause를 식별하는
+  `pause: {session, at}`를 싣는다. silent 메시지는 저장만 되고 어떤 세션 터미널에도 타이핑되지 않으며 알림 카드도
+  세우지 않는다(레일의 카드는 `author='agent'` 행만 읽는다) — 참여자가 `thread_read`나 패널에서 수동으로 읽는다.
+  같은 pause(`pause.at`)에 대해서는 쓰레드마다 한 번만 쓰고, 데몬 재기동 뒤 다시 불려도 두 번 쓰지 않는다.
+  자리는 pause가 실제 종료가 될 때 회수된다: 운영자의 kill(`unpause`), archive, remove가 `manager.settle_hooks`의
+  훅을 태우고, 그 훅이 종료 훅과 같은 회수·소유자 통지를 한다. 문구는 `guest_paused_text`(`daemon/threads_api.py`)가
+  만든다. hold된 세션은 종료 훅 자체가 돌지 않아 같은 효과로 자리가 유지된다(변경 없음).
 - 목록: `GET /api/threads?session=<게스트>`와 `thread_list`는 게스트로 초대된 쓰레드를 `guest_threads`에 따로 싣는다.
   각 항목의 `guest`에 초대한 쪽, 초대 시각, 읽지 않은 메시지 수(`unread`, 자기 메시지와 system 메시지 제외),
   그중 소유 세션이 쓴 수(`owner_unread`, 게스트의 `read_seq` 뒤의 소유 세션 메시지)가 있다.

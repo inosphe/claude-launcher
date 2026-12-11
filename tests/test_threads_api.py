@@ -39,6 +39,14 @@ class FakeSession:
         self.delivered = []
         self.draft = False
         self.typing = False
+        # What a pause leaves on the record (claunch-nfj9a); the hooks read
+        # these, and a FakeSession with none of them is an ending as before.
+        self.paused_at = None
+        self.ended_by = None
+        self._fault = None
+
+    def fault(self):
+        return self._fault
 
     def draft_open(self):
         return self.draft
@@ -58,6 +66,7 @@ class FakeManager:
         self.sessions = {s.sdef.name: s for s in sessions}
         self.woken = []
         self.exit_hooks = []
+        self.settle_hooks = []
         self.launch_hooks = []
         self.spawn_blocked = []   # what spawn policy would refuse a child with
 
@@ -1401,6 +1410,94 @@ def test_an_ended_guest_leaves_its_threads(tmp_path):
         await req("POST", f"/api/threads/{tid}/messages", {"text": "still there?"})
         assert len(mgr.sessions["s2"].delivered) == n          # no longer typed into
     run(tmp_path, scenario, names=("s1", "s2", "s3"))
+
+
+def test_a_paused_guest_keeps_its_seat_and_leaves_a_silent_record(tmp_path):
+    """claunch-nfj9a: a pause is not an ending. The exit hook keeps the guest
+    rows and leaves one silent system message per thread -- stored, typed
+    nowhere, no card -- and the settle hooks return the seat when the pause
+    becomes an ending."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "Plan"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/guests", {"guest": "s2"})
+        guest = mgr.sessions["s2"]
+        guest.paused_at = "2026-12-11T09:00:00+00:00"
+        guest.ended_by = {"kind": "daemon", "reason": "usage-limit"}
+        guest._fault = {"kind": "usage_limit", "label": "usage limit",
+                        "reset": "2026-12-18T00:00:00+00:00", "active": True}
+        owner_told = len(mgr.sessions["s1"].delivered)
+        guest_told = len(guest.delivered)
+
+        for hook in mgr.exit_hooks:
+            hook(guest)
+        # The seat is kept, and neither session's terminal was typed into.
+        assert [g["session"] for g in (await req("GET", f"/api/threads/{tid}"))["thread"]["guests"]] == ["s2"]
+        assert len(mgr.sessions["s1"].delivered) == owner_told
+        assert len(guest.delivered) == guest_told
+        read = await req("GET", f"/api/threads/{tid}")
+        last = read["messages"][-1]
+        assert last["author"] == "system" and last["kind"] == "system"
+        assert last["data"]["silent"] is True
+        assert last["data"]["pause"] == {"session": "s2", "at": guest.paused_at}
+        assert "was paused" in last["body"] and "usage limit" in last["body"]
+
+        # The exit hook running again (a restart offering the paused record)
+        # writes nothing a second time.
+        for hook in mgr.exit_hooks:
+            hook(guest)
+        again = await req("GET", f"/api/threads/{tid}")
+        assert len(again["messages"]) == len(read["messages"])
+
+        # The pause becomes an ending (unpause/archive/remove): the seat goes
+        # and the owner hears it once.
+        for hook in mgr.settle_hooks:
+            hook(guest)
+        got = (await req("GET", f"/api/threads/{tid}"))["thread"]["guests"]
+        assert got == []
+        told = mgr.sessions["s1"].delivered[owner_told:]
+        assert len(told) == 1 and "Guest session s2 ended" in told[0]
+        # A second settle is a no-op: nothing left to leave or announce.
+        for hook in mgr.settle_hooks:
+            hook(guest)
+        assert len(mgr.sessions["s1"].delivered) == owner_told + 1
+    run(tmp_path, scenario, names=("s1", "s2"))
+
+
+def test_a_settled_session_that_was_not_a_guest_is_a_no_op(tmp_path):
+    """The settle hook returns whatever seats are left; a session that was
+    never a guest has none, so the call is harmless."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "Plan"}))["thread"]["id"]
+        other = mgr.sessions["s2"]                    # never invited anywhere
+        for hook in mgr.settle_hooks:
+            hook(other)
+        assert (await req("GET", f"/api/threads/{tid}"))["thread"]["guests"] == []
+    run(tmp_path, scenario, names=("s1", "s2"))
+
+
+def test_a_kill_settles_the_pause_and_returns_the_seat(tmp_path):
+    """claunch-nfj9a (review finding 1): the operator's kill of a paused
+    record runs ``SessionManager.unpause``, which clears ``paused_at`` BEFORE
+    it runs the settle hooks. The hook must not read that marker, or the seat
+    is leaked for good. This walks the real ordering: the marker goes first,
+    then the hooks -- so it is red if the hook returns on a missing marker."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "Plan"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/guests", {"guest": "s2"})
+        guest = mgr.sessions["s2"]
+        guest.paused_at = "2026-12-11T09:00:00+00:00"
+        for hook in mgr.exit_hooks:                  # the pause itself kept the seat
+            hook(guest)
+        assert [g["session"] for g in (await req("GET", f"/api/threads/{tid}"))["thread"]["guests"]] == ["s2"]
+        owner_told = len(mgr.sessions["s1"].delivered)
+        # `manager.unpause` order: clear the marker, then settle (manager.py:3084, :3091).
+        guest.paused_at = None
+        for hook in mgr.settle_hooks:
+            hook(guest)
+        assert (await req("GET", f"/api/threads/{tid}"))["thread"]["guests"] == []
+        told = mgr.sessions["s1"].delivered[owner_told:]
+        assert len(told) == 1 and "Guest session s2 ended" in told[0]
+    run(tmp_path, scenario, names=("s1", "s2"))
 
 
 def test_the_user_withdraws_an_ask_and_the_session_is_told(tmp_path):
