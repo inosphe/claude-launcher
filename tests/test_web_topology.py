@@ -1165,6 +1165,7 @@ BROWSER_CHECKS = [
         "noticestack_browser.cjs",
         "noticehead_browser.cjs",
         "meshcard_browser.cjs",
+        "homewait_browser.cjs",
         "noticephonefold_browser.cjs",
         "askprime_browser.cjs",
         "gatepartial_browser.cjs",

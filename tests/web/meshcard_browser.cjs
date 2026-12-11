@@ -1,21 +1,29 @@
-/* The home page's Mesh card on a narrow screen (claunch-xwmw2).
+/* The home page's Mesh card on a narrow screen (claunch-xwmw2, and what it
+   says since claunch-gmjd2).
 
    The card used to be one subtitle joining every mesh's name; with hundreds
-   of `parent-<id>` meshes it ran past the bottom of the screen. It now shows
-   a count, the first six names and a "+N more" button, and the opened list
-   scrolls inside a height cap. This harness serves 300 meshes and measures
-   the card where the home page is on screen: the report's screen (a folding
-   phone's inner screen held sideways, about 890 x 626 CSS px) and the
-   narrowest desktop layout (821 px; at 820 px and below the phone layout
-   shows the rail in place of the home page, app.js syncLayout, so the card
-   is not drawn there -- the 465 px outer screen included). It pins:
+   of `parent-<id>` meshes it ran past the bottom of the screen. Then it was
+   a count, the first six names and a "+N more" button — which on a fleet of
+   thousands still read "+3984 more" and never said which meshes had anybody
+   in them. Since claunch-gmjd2 the names are only the meshes whose local
+   members are still alive (the roster's own running/remote/hold/delayed/
+   paused rule), and the ended ones are a count line. This harness serves 300
+   meshes — 296 of them dead — and measures the card where the home page is
+   on screen: the report's screen (a folding phone's inner screen held
+   sideways, about 890 x 626 CSS px) and the narrowest desktop layout
+   (821 px; at 820 px and below the phone layout shows the rail in place of
+   the home page, app.js syncLayout, so the card is not drawn there — the
+   465 px outer screen included). It pins:
 
-   - the collapsed card is shorter than the viewport and lists six names;
+   - the card counts live meshes and says how many ended ones it left out;
+   - the collapsed card is shorter than the viewport and lists six names,
+     all of them live;
+   - a mesh whose only member is a killed session is not among them;
    - the button is a 44 px touch target and pressing it stays on the home
      page (only the card's head is a link);
-   - opened, every name is in the list and the card is still shorter than the
-     viewport; the open state survives a re-render (the dashboard poll
-     re-renders the home page);
+   - opened, every live name is in the list and the card is still shorter
+     than the viewport; the open state survives a re-render (the dashboard
+     poll re-renders the home page);
    - the opened list keeps its scroll position (by the row in view, so a mesh
      added above does not move it) and the button keeps the focus across a
      re-render and a press;
@@ -30,10 +38,18 @@ const { chromium } = require("playwright");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 
+// 300 meshes: the first four have a member the session poll still lists as
+// live, the rest have a member whose record is gone (killed). The page's
+// live set is `sessionsCache`, so a member absent from it is ended -- the
+// ended pages arrive one at a time (railEndedPage) and could not be asked.
+const LIVE = 4;
 const MESHES = Array.from({ length: 300 }, (_, i) => ({
   name: `parent-${(0x0023c5d1dc80 + i * 7919).toString(16).padStart(12, "0")}`,
-  member_count: 2, members: [], roles: {},
+  member_count: 1,
+  members: [{ session: `s${1000 + i}`, handle: `w${i}`, role: "worker", local: true }],
+  roles: {},
 }));
+const SESSIONS = MESHES.slice(0, LIVE).map((m) => ({ name: m.members[0].session, status: "idle" }));
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://fixture");
@@ -42,7 +58,7 @@ const server = http.createServer((req, res) => {
     if (url.pathname === "/api/batch") { res.statusCode = 404; return res.end("{}"); }
     let data = {};
     if (url.pathname === "/api/daemon") data = { version: "fixture", boot_id: "test" };
-    else if (url.pathname === "/api/sessions") data = { sessions: [], llm_configured: false };
+    else if (url.pathname === "/api/sessions") data = { sessions: SESSIONS, llm_configured: false };
     else if (url.pathname === "/api/mesh") data = { meshes: MESHES, outgoing: [] };
     else if (/^\/api\/(profiles|workspaces|cflow|harnesses|roles)$/.test(url.pathname)) data = [];
     return res.end(JSON.stringify(data));
@@ -63,9 +79,14 @@ async function measure(browser, viewport) {
   await page.addInitScript(() => localStorage.setItem("claunch_token:/", "fixture-token"));
   await page.goto(`http://127.0.0.1:${server.address().port}/#/`);
   await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
-  // The mesh poll fills meshCache on its own clock; set it from the
-  // fixture so the card is measured on the 300 meshes, then re-render.
-  await page.evaluate((meshes) => { meshCache = meshes; renderHome(); }, MESHES);
+  // The mesh poll fills meshCache and the session poll fills sessionsCache on
+  // their own clocks; set both from the fixture so the card is measured on
+  // the 300 meshes and the 300 member records, then re-render.
+  await page.evaluate(([meshes, sessions]) => {
+    meshCache = meshes;
+    sessionsCache = sessions;
+    renderHome();
+  }, [MESHES, SESSIONS]);
 
   const card = () => page.evaluate(() => {
     const c = document.querySelector("#home-view .home-mesh");
@@ -74,11 +95,13 @@ async function measure(browser, viewport) {
     const more = c.querySelector(".home-mesh-more");
     const list = c.querySelector(".home-mesh-list");
     const head = c.querySelector("a.home-card-head");
+    const items = [...c.querySelectorAll(".home-mesh-item")];
     return {
       height: Math.round(box.height),
       viewport: window.innerHeight,
-      items: c.querySelectorAll(".home-mesh-item").length,
-      sub: (c.querySelector(".home-sub") || {}).textContent,
+      items: items.length,
+      names: items.map((li) => li.title),
+      subs: [...c.querySelectorAll(".home-sub")].map((p) => p.textContent),
       more: more ? { text: more.textContent, h: Math.round(more.getBoundingClientRect().height),
                      expanded: more.getAttribute("aria-expanded") } : null,
       listScrolls: list ? list.scrollHeight > list.clientHeight : false,
@@ -99,15 +122,36 @@ async function measure(browser, viewport) {
   let c = await card();
   assert.ok(c, `${tag}: the home page has a Mesh card`);
   assert.ok(c.height > 0, `the card is on screen at ${at(c)}`);
-  assert.equal(c.sub, "300 meshes", `the card counts the meshes at ${at(c)}`);
+  assert.equal(c.subs[0], "4 meshes with a live member · 296 ended",
+    `the card counts live meshes and the ended ones at ${at(c)}`);
+  assert.ok(c.subs.some((s) => /296 meshes have only ended members/.test(s || "")),
+    `the card names what it left out at ${at(c)}`);
+  assert.equal(c.items, LIVE, `collapsed, every live name at ${at(c)}`);
+  assert.ok(!c.more, `four live meshes: nothing hidden, no button at ${at(c)}`);
+  assert.equal(c.height < c.viewport, true, `collapsed, the card fits the screen at ${at(c)}`);
+  assert.equal(c.head, "#/mesh", "the head still leads to the Mesh page");
+  assert.equal(c.anchorAround, false, "the card is not inside a link");
+
+  // The dead meshes' sessions are killed, so their names are not rows.
+  const deadNames = MESHES.slice(LIVE).map((m) => m.name);
+  for (const name of deadNames.slice(0, 5)) {
+    assert.ok(!c.names.includes(name), `${name} has only an ended member and is not a row at ${at(c)}`);
+  }
+
+  // More live meshes than the cap: the button opens the rest, and it is a
+  // touch target that stays on the page.
+  const everyLive = MESHES.map((m) => ({ name: m.members[0].session, status: "idle" }));
+  await page.evaluate(([meshes, sessions]) => {
+    meshCache = meshes;
+    sessionsCache = sessions;
+    renderHome();
+  }, [MESHES, everyLive]);
+  c = await card();
   assert.equal(c.items, 6, `collapsed, six names at ${at(c)}`);
-  assert.ok(c.height < c.viewport, `collapsed, the card fits the screen at ${at(c)}`);
   assert.ok(c.more, `${tag}: a button opens the rest`);
   assert.equal(c.more.text, "+294 more", `the button counts what is hidden at ${at(c)}`);
   assert.equal(c.more.expanded, "false");
   assert.ok(c.more.h >= 44, `the button is a 44px touch target at ${at(c)}`);
-  assert.equal(c.head, "#/mesh", "the head still leads to the Mesh page");
-  assert.equal(c.anchorAround, false, "the card is not inside a link");
 
   await page.locator("#home-view .home-mesh-more").click();
   c = await card();
@@ -154,12 +198,16 @@ async function measure(browser, viewport) {
   assert.equal(c.more.text, "+294 more");
   assert.ok(c.focused, `folding keeps the focus on the button at ${at(c)}`);
 
-  // A few meshes: no button, every name shown.
-  await page.evaluate((meshes) => { meshCache = meshes.slice(0, 3); renderHome(); }, MESHES);
+  // A few live meshes: no button, every name shown.
+  await page.evaluate(([meshes, sessions]) => {
+    meshCache = meshes.slice(0, 3);
+    sessionsCache = sessions.slice(0, 3);
+    renderHome();
+  }, [MESHES, SESSIONS]);
   c = await card();
   assert.equal(c.items, 3);
   assert.equal(c.more, null, `nothing hidden, no button at ${at(c)}`);
-  assert.equal(c.sub, "3 meshes");
+  assert.equal(c.subs[0], "3 meshes with a live member");
 
   assert.deepEqual(errors, [], `${tag}: no page errors: ${errors.join(" | ")}`);
   await page.close();
