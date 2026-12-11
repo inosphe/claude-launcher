@@ -3,9 +3,10 @@ name: editor-handoff
 kind: procedure
 forkable: true
 description: >-
-  코드만으로 끝낼 수 없는 Unreal 에디터 작업(에셋 생성, Blueprint 연결, Project
-  Settings, PIE 검증)을 사람 operator에게 넘기는 beads 이슈로 만든다. 규칙의 원문은
-  prompt pack unreal-operator다. 호출한 작업의 브랜치·워크트리를 그대로 쓰며 커밋하지
+  담당 에이전트가 무인 수단으로 끝낼 수 없거나 대상·값을 사람이 골라야 하는 Unreal
+  에디터 작업(후보 중 리소스 선택, 육안 검증, 되돌리기 어려운 대량 작업, 무인 수단이
+  없거나 막힌 경우 등)을 막힌 이유와 함께 사람 operator에게 넘기는 beads 이슈로 만든다.
+  규칙의 원문은 prompt pack unreal-operator다. 호출한 작업의 브랜치·워크트리를 그대로 쓰며 커밋하지
   않는다.
 
 params:
@@ -26,10 +27,18 @@ nodes:
     prompt: |
       넘길 일: ${params.summary}
 
-      prompt pack unreal-operator의 「operator 이슈를 만들어야 하는 경우」 목록과 대조한다
-      (rebrief pack=unreal-operator로 불러 읽는다). 코드 수정만으로 끝낼 수 있으면 이슈를
-      만들지 않고 fail(reason: code_only)로 돌아간다. 해당하면 라벨 후보(asset, blueprint,
-      settings, data, animation, hud, network, playtest)를 고른다.
+      prompt pack unreal-operator의 원칙과 「사람에게 넘기는 경우 (예시)」를 대조한다
+      (rebrief pack=unreal-operator로 불러 읽는다). 대상과 값이 지시나 원본 데이터로
+      특정되고 무인 수단(에디터 MCP, 에디터 Python, 헤드리스 실행)으로 끝낼 수 있으면 이슈를
+      만들지 않고 fail(reason: code_only)로 돌아간다 — 그 일은 호출한 작업이 직접 한다.
+      code_only는 「사람에게 넘길 필요가 없다」는 뜻이고, 에셋 생성·갱신 같은 에디터 작업도
+      포함한다(코드 수정만 남았다는 뜻이 아니다).
+      부모 세션이 있으면 넘기기 전에 부모에게 묻는다(prompt pack unreal-operator의 「보고
+      경로」). 부모가 대상·값을 정해 주면 fail(reason: code_only)로 돌아가 호출한 작업이 직접
+      한다. params.parent는 beads 부모 이슈이며 부모 세션이 아니다.
+      넘겨야 하면 막힌 이유(시도한 수단과 끝낼 수 없었던 이유, 또는 사람이 골라야 하는 선택)를
+      정리하고, 라벨 후보(asset, blueprint, settings, data, animation, hud, network,
+      playtest)를 고른다.
     returns:
       ok: {labels: list}
       fail: {reason: str}
@@ -40,6 +49,7 @@ nodes:
       --assignee operator --labels operator,unreal,manual,<classify의 라벨>`로 이슈를 만든다.
       부모 ${params.parent}가 있으면 `--parent`로 단다. 본문은 한국어 markdown이고 다음을 담는다:
       목적, 에디터에서 할 일(에셋 경로·클래스명·설정 키는 원문), 완료 확인 방법(PIE·로그·화면).
+      본문의 「위임 사유」에는 classify가 정리한 막힌 이유를 근거로 적는다.
       이 이슈를 에이전트 세션에 배정하지 않는다.
     returns:
       ok: {issue: str}
