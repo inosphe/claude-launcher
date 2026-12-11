@@ -1841,6 +1841,8 @@ def build_app(
     r.add_put("/api/hold-until-setting", h_hold_until_setting_set)
     r.add_get("/api/memory-admit-setting", h_memory_admit_setting_get)
     r.add_put("/api/memory-admit-setting", h_memory_admit_setting_set)
+    r.add_get("/api/session-memory-setting", h_session_memory_setting_get)
+    r.add_put("/api/session-memory-setting", h_session_memory_setting_set)
     r.add_get("/api/llm-retry-setting", h_llm_retry_setting_get)
     r.add_put("/api/llm-retry-setting", h_llm_retry_setting_set)
     r.add_get("/api/window-setup-setting", h_window_setup_setting_get)
@@ -3616,6 +3618,71 @@ async def h_memory_admit_setting_set(request: web.Request) -> web.Response:
     try:
         store.update(_mutate)
         return json_response(_memory_admit_setting_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_session_memory_setting_get(request: web.Request) -> web.Response:
+    """The session memory watch: its four settings, the hard limit's backend
+    on this platform, each session's tree now and at its peak, and the last
+    processes it ended (daemon/session_memory.py)."""
+    from . import session_memory
+
+    try:
+        # The first call probes the platform's hard-limit backend (a
+        # subprocess on Linux): off the loop.
+        return json_response(await asyncio.to_thread(session_memory.state))
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_session_memory_setting_set(request: web.Request) -> web.Response:
+    """Set any of ``watch`` (bool), ``limit_mb``, ``system_pct`` and
+    ``hard_limit_mb`` (0 = off). The watch reads them on every pass; the hard
+    limit applies to sessions started after the change."""
+    from . import session_memory as sm
+
+    body = await _json_body(request)
+    updates: dict = {}
+    if "watch" in body:
+        if not isinstance(body["watch"], bool):
+            return json_error(400, "'watch' must be true or false")
+        updates["session_memory_watch"] = body["watch"]
+    for field, key, (lo, hi), whole in (
+        ("limit_mb", "session_memory_limit_mb", sm.LIMIT_MB_RANGE, True),
+        ("system_pct", "session_memory_system_pct", sm.SYSTEM_PCT_RANGE, False),
+        ("hard_limit_mb", "session_memory_hard_limit_mb", sm.HARD_LIMIT_MB_RANGE, True),
+    ):
+        if field not in body:
+            continue
+        value = body[field]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not math.isfinite(value):
+            return json_error(400, f"'{field}' must be a finite number")
+        if whole and value != int(value):
+            return json_error(400, f"'{field}' must be a whole number")
+        if not lo <= value <= hi:
+            return json_error(400, f"'{field}' must be between {lo:g} and {hi:g}")
+        updates[key] = int(value) if whole else float(value)
+    if not updates:
+        return json_error(400, "nothing to set: give watch, limit_mb, system_pct "
+                               "or hard_limit_mb")
+    hard = updates.get("session_memory_hard_limit_mb", sm.settings()["hard_limit_mb"])
+    limit = updates.get("session_memory_limit_mb", sm.settings()["limit_mb"])
+    if hard and hard < limit:
+        return json_error(400, "'hard_limit_mb' must be 0 (off) or at least 'limit_mb': "
+                               "the hard limit is the backstop behind the watch's limit")
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get("daemon")
+        if not isinstance(block, dict):
+            block = {}
+            doc["daemon"] = block
+        block.update(updates)
+
+    try:
+        store.update(_mutate)
+        return json_response(await asyncio.to_thread(sm.state))
     except store.StoreError as exc:
         return json_error(500, str(exc))
 

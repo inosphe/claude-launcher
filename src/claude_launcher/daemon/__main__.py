@@ -467,6 +467,12 @@ def _build_session_manager(cfg: dict) -> SessionManager:
     One function so the start-up path and the save-then-start round trip in
     ``tests/test_background_render_setting.py`` build the manager the same way.
     """
+    # Whether a session's tree can be held under an operating-system memory
+    # limit is probed now, off this thread, so the first start finds the
+    # answer (daemon.session_memory_hard_limit_mb).
+    from . import memory_limit
+
+    memory_limit.warm()
     return SessionManager(
         idle_threshold=float(cfg["idle_threshold"]),
         scrollback=int(cfg["scrollback_lines"]),
@@ -809,6 +815,15 @@ async def _serve(
     if spawn_gate_clock is not None:
         spawn_gate_clock.install(memory_guard_clock)
     memory_guard_clock.start()
+    # Measures every session's process tree once a second and ends the
+    # process that takes it over its limit, on a thread of its own
+    # (daemon.session_memory_*; 2026-12-11).
+    from . import session_memory
+
+    session_memory_watch = session_memory.SessionMemoryWatch(
+        manager, loop=asyncio.get_running_loop())
+    session_memory.install(session_memory_watch)
+    session_memory_watch.start()
     # Logs which of the daemon's structures hold the heap, from a thread of
     # its own (claunch-lrt95.5).
     from . import heap_census
@@ -1204,6 +1219,7 @@ async def _serve(
         await teardown.step("ping_clock", ping_clock.shutdown())
         await teardown.step("window_reminder_clock", window_reminder_clock.shutdown())
         await teardown.step("memory_guard_clock", memory_guard_clock.shutdown())
+        session_memory_watch.stop()
         await teardown.step("heap_census_clock", heap_census_clock.shutdown())
         await teardown.step("verdict_clock", verdict_clock.shutdown())
         if unwindowed_clock is not None and hasattr(unwindowed_clock, "shutdown"):

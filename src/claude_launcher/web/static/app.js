@@ -39476,6 +39476,7 @@ function openSettings(section) {
   refreshHeapCensusSetting();
   refreshHoldUntilSetting();
   refreshMemoryAdmitSetting();
+  refreshSessionMemorySetting();
   refreshLlmRetrySetting();
   refreshWindowSetupSetting();
   refreshLoginLifetime();
@@ -50143,6 +50144,7 @@ function renderWorkspaces() {
   view.appendChild(heapCensusCard());
   view.appendChild(holdUntilCard());
   view.appendChild(memoryAdmitCard());
+  view.appendChild(sessionMemoryCard());
   view.appendChild(llmRetryCard());
   view.appendChild(windowSetupCard());
   view.appendChild(loginLifetimeCard());
@@ -54047,6 +54049,182 @@ function memoryAdmitCard() {
   card.appendChild(row);
   const now = st.usedPct == null ? "unknown" : `${st.usedPct.toFixed(1)}%`;
   card.appendChild(el("p", "wf-note", `Default: ${st.defaultPct}%. In use now: ${now}.`));
+  return card;
+}
+
+/* Session memory watch -- daemon.session_memory_watch, _limit_mb,
+   _system_pct and _hard_limit_mb, read and written with GET/PUT
+   /api/session-memory-setting. The daemon measures every session's process
+   tree once a second and ends the largest process (never the harness) of a
+   tree over its limit, or of the largest tree when the machine is over its
+   share. The hard limit is the operating system's own limit on the tree
+   (systemd scope on Linux, job object on Windows), set when a session
+   starts. */
+let sessionMemorySetting = {
+  watch: true, limitMb: 8192, systemPct: 90, hardLimitMb: 16384,
+  defaults: {}, ranges: {}, hardLimit: null, usedPct: null,
+  sessions: [], recent: [], loaded: false, error: "", busy: false,
+};
+
+function takeSessionMemorySetting(data) {
+  Object.assign(sessionMemorySetting, {
+    watch: !!data.watch, limitMb: Number(data.limit_mb),
+    systemPct: Number(data.system_pct), hardLimitMb: Number(data.hard_limit_mb),
+    defaults: data.defaults || {}, ranges: data.ranges || {},
+    hardLimit: data.hard_limit || null,
+    usedPct: data.used_pct == null ? null : Number(data.used_pct),
+    sessions: Array.isArray(data.sessions) ? data.sessions : [],
+    recent: Array.isArray(data.recent) ? data.recent : [],
+    loaded: true, error: "",
+  });
+}
+
+async function refreshSessionMemorySetting() {
+  try {
+    const resp = await api("/api/session-memory-setting");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeSessionMemorySetting(data);
+  } catch (err) {
+    sessionMemorySetting.error = String(err);
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+async function saveSessionMemorySetting(body) {
+  sessionMemorySetting.busy = true;
+  renderWorkspaces();
+  try {
+    const resp = await api("/api/session-memory-setting", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeSessionMemorySetting(data);
+  } catch (err) {
+    sessionMemorySetting.error = String(err);
+  }
+  sessionMemorySetting.busy = false;
+  renderWorkspaces();
+}
+
+function sessionMemoryGb(bytes) {
+  return `${(Number(bytes) / 1073741824).toFixed(1)} GB`;
+}
+
+function sessionMemoryCard() {
+  const st = sessionMemorySetting;
+  const card = el("section", "ws-add session-memory-settings");
+  card.appendChild(el("h3", null, "Session memory watch"));
+  card.appendChild(el("p", "wf-note",
+    "Every session's process tree (its harness and everything under it) is measured " +
+    "once a second. A tree over the per-session limit loses its largest process other " +
+    "than the harness; when the machine is at or over its share of memory in use, the " +
+    "largest tree does. The session is told what was ended. The hard limit is the " +
+    "operating system's own limit on the whole tree, set when a session starts " +
+    "(0 turns it off). Changes apply without a restart; the hard limit applies to " +
+    "sessions started after it. Same as daemon.session_memory_*."));
+  if (st.error) card.appendChild(el("p", "error", st.error));
+  if (!st.loaded) {
+    card.appendChild(el("p", "wf-note", "Reading…"));
+    return card;
+  }
+  const watchRow = el("div", "ws-add-row");
+  const watchLabel = el("label", null, "End processes over the limits ");
+  const watch = document.createElement("input");
+  watch.type = "checkbox";
+  watch.id = "session-memory-watch";
+  watch.checked = st.watch;
+  watch.disabled = st.busy;
+  watch.addEventListener("change", () => saveSessionMemorySetting({ watch: watch.checked }));
+  watchLabel.appendChild(watch);
+  watchRow.appendChild(watchLabel);
+  card.appendChild(watchRow);
+  const fields = [
+    ["limit_mb", "session-memory-limit-mb", "Per-session limit (MB) ", st.limitMb, "1"],
+    ["system_pct", "session-memory-system-pct", "Machine limit (% of memory) ", st.systemPct, "1"],
+    ["hard_limit_mb", "session-memory-hard-limit-mb", "Hard limit per session (MB, 0 = off) ",
+     st.hardLimitMb, "1"],
+  ];
+  const inputs = {};
+  for (const [key, id, label, value, step] of fields) {
+    const row = el("div", "ws-add-row");
+    row.appendChild(el("label", null, label));
+    const input = document.createElement("input");
+    input.type = "number";
+    input.id = id;
+    const range = st.ranges[key] || [];
+    if (range.length === 2) { input.min = String(range[0]); input.max = String(range[1]); }
+    input.step = step;
+    input.value = String(value);
+    input.disabled = st.busy;
+    row.appendChild(input);
+    inputs[key] = input;
+    card.appendChild(row);
+  }
+  const saveRow = el("div", "ws-add-row");
+  const save = el("button", null, "Save");
+  save.disabled = st.busy;
+  save.addEventListener("click", () => {
+    const body = {};
+    for (const [key] of fields) {
+      const n = Number(inputs[key].value);
+      const range = st.ranges[key] || [];
+      if (!Number.isFinite(n) || (range.length === 2 && (n < range[0] || n > range[1]))) {
+        st.error = range.length === 2
+          ? `${key} must be a number from ${range[0]} to ${range[1]}.`
+          : `${key} must be a number.`;
+        renderWorkspaces();
+        return;
+      }
+      body[key] = n;
+    }
+    if (body.hard_limit_mb && body.hard_limit_mb < body.limit_mb) {
+      st.error = "The hard limit must be 0 (off) or at least the per-session limit.";
+      renderWorkspaces();
+      return;
+    }
+    st.error = "";
+    saveSessionMemorySetting(body);
+  });
+  saveRow.appendChild(save);
+  card.appendChild(saveRow);
+  const d = st.defaults || {};
+  card.appendChild(el("p", "wf-note",
+    `Defaults: per-session ${d.limit_mb} MB, machine ${d.system_pct}%, ` +
+    `hard limit ${d.hard_limit_mb} MB.`));
+  const hl = st.hardLimit;
+  card.appendChild(el("p", "wf-note session-memory-backend", !hl
+    ? "Hard limit on this platform: unknown."
+    : hl.available
+      ? `Hard limit on this platform: ${hl.backend} (available).`
+      : `Hard limit on this platform: not available (${hl.backend}: ${hl.reason}). ` +
+        "The watch alone holds the trees."));
+  const now = st.usedPct == null ? "unknown" : `${st.usedPct.toFixed(1)}%`;
+  card.appendChild(el("p", "wf-note", `Memory in use now: ${now}.`));
+  if (st.sessions.length) {
+    const list = el("ul", "session-memory-trees");
+    for (const row of st.sessions) {
+      list.appendChild(el("li", null,
+        `${row.session}: ${sessionMemoryGb(row.bytes)} now, ${sessionMemoryGb(row.peak_bytes)} peak`));
+    }
+    card.appendChild(el("p", "wf-note", "Largest session trees:"));
+    card.appendChild(list);
+  }
+  if (st.recent.length) {
+    const list = el("ul", "session-memory-recent");
+    for (const ev of st.recent) {
+      const at = new Date(Number(ev.at) * 1000).toLocaleString();
+      const what = ev.ended
+        ? `ended pid ${ev.pid} (${sessionMemoryGb(ev.rss)}) ${ev.cmd || ""}`
+        : `harness over the limit (${sessionMemoryGb(ev.tree)}), nothing ended`;
+      list.appendChild(el("li", null, `${at} ${ev.session}: ${what} [${ev.reason}]`));
+    }
+    card.appendChild(el("p", "wf-note", "Recent actions:"));
+    card.appendChild(list);
+  }
   return card;
 }
 

@@ -905,6 +905,23 @@ def no_machine_memory_reading():
 
 
 @pytest.fixture(autouse=True)
+def no_session_memory_hard_limit():
+    """No session a test starts goes through ``systemd-run`` or a job object.
+
+    The hard limit (``daemon/memory_limit``) wraps a harness in the
+    platform's limit once its probe has passed; a probe run by one test (the
+    Settings route asks for the backend's status) would put every later
+    session of the run under a real systemd scope. Tests of the backends set
+    their own.
+    """
+    from claude_launcher.daemon import memory_limit
+
+    memory_limit.set_backend(memory_limit.NullBackend())
+    yield
+    memory_limit.set_backend(memory_limit.NullBackend())
+
+
+@pytest.fixture(autouse=True)
 def no_linux_clipboard_reads(monkeypatch):
     """Keep the daemon's clipboard history off the developer's clipboard on Linux.
 

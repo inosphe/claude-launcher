@@ -31,7 +31,7 @@ from .. import atomic
 from .. import harnesses as harness_registry
 from .. import pytest_basetemp, wsl_reg_stub
 from . import compacting, delivery_strategy, keys as keys_mod, notice_attach, process_priority, progress, session_fault
-from . import paths, pty_backend
+from . import memory_limit, paths, pty_backend
 from .harness import CLAUDE_HARNESS, SessionDef
 from .idle import RESIZE_REPAINT_GRACE, IdleTracker
 from .activity import Detector as ActivityDetector
@@ -1456,12 +1456,20 @@ class Session(_StateNotified):
         """Spawn the child and begin reading it. Called once, by the manager."""
         self.argv = argv
         self._started_mono = time.monotonic()
+        spawn_argv, spawn_env = self._spawn_command(argv, env)
         self._attach(pty_backend.spawn(
-            wsl_reg_stub.spawn_argv(argv),
-            env=env, cwd=cwd, cols=self.sdef.cols, rows=self.sdef.rows,
+            spawn_argv,
+            env=spawn_env, cwd=cwd, cols=self.sdef.cols, rows=self.sdef.rows,
             name=self.sdef.name,
         ))
+        memory_limit.after_spawn(self.pid, self.sdef.name)
         self._deliver_owed_ending()
+
+    def _spawn_command(self, argv: List[str], env: Dict[str, str]):
+        """What is spawned for ``argv``: through the reg.exe shim
+        (daemon.wsl_hide_reg_exe, WSL), under the session memory hard limit
+        (daemon.session_memory_hard_limit_mb, :mod:`.memory_limit`)."""
+        return memory_limit.spawn_argv(wsl_reg_stub.spawn_argv(argv), env, self.sdef.name)
 
     async def start_async(
         self, argv: List[str], env: Dict[str, str], cwd: str
@@ -1480,12 +1488,14 @@ class Session(_StateNotified):
         self._started_mono = time.monotonic()
         # ``self.argv`` stays the command the session asked for; only the
         # spawn goes through the reg.exe shim (daemon.wsl_hide_reg_exe, WSL).
+        spawn_argv, spawn_env = self._spawn_command(argv, env)
         self._attach(await asyncio.to_thread(
             pty_backend.spawn,
-            wsl_reg_stub.spawn_argv(argv),
-            env=env, cwd=cwd, cols=self.sdef.cols, rows=self.sdef.rows,
+            spawn_argv,
+            env=spawn_env, cwd=cwd, cols=self.sdef.cols, rows=self.sdef.rows,
             name=self.sdef.name,
         ))
+        memory_limit.after_spawn(self.pid, self.sdef.name)
         self._deliver_owed_ending()
 
     def adopt(

@@ -3070,6 +3070,41 @@ enforcement", `GET/PUT /api/window-enforcement`); none needs a daemon restart.
 A test tree detached with `setsid`/`nohup` keeps running after its session is
 killed; the scan keeps charging it as an orphan until someone ends it.
 
+### Memory limits (session trees and new starts)
+
+One runaway process can take the whole machine down: on 2026-12-11 a
+session's `node tests/web/threadspane_check.js` reached 37 GB in 17 seconds
+(a failed `assert.equal` on two fake DOM nodes diffed the whole page against
+itself) and the WSL VM stopped answering, four times, because the session ran
+the same command again each time it was restored. The daemon now holds memory
+at three levels:
+
+| Level | What it does | Setting (default) |
+|---|---|---|
+| New starts | At or above this share of physical memory in use, no new session, restore or sweep is started. A restart's sessions are restored one at a time: each waits until the previous one's harness is ready (its screen settled, or a turn running; at most 180 s), then `restore_stagger_seconds` more | `daemon.memory_admit_pct` (90), `daemon.restore_stagger_seconds` (1) |
+| Session watch | Once a second, on a thread of its own, every live session's process tree (its harness, every descendant and, on Linux, every process in its memory scope, which keeps one that detached from its parent) is measured. A tree over the per-session limit loses its largest process other than the harness, with that process's children (SIGTERM, SIGKILL after 1 s). At or above the machine share, the largest tree loses its largest process, if that holds at least 512 MB. The harness itself is never ended: a tree over its limit by the harness alone is reported, not cut. After an action the session is left alone for 10 s. The session gets a message naming the pid, the command and the reason; every action is logged and appended to `<daemon dir>/session-memory-events.jsonl`. Switched off, the watch still measures (current and peak per session) but ends nothing | `daemon.session_memory_watch` (true), `daemon.session_memory_limit_mb` (8192), `daemon.session_memory_system_pct` (90) |
+| Hard limit | The operating system's own limit on a session's whole tree, set when the session starts, as the backstop behind the watch (a watch that polls once a second lets a fast process overshoot by about its growth per second). 0 turns it off; it must be 0 or at least the per-session limit | `daemon.session_memory_hard_limit_mb` (16384) |
+
+How the hard limit is set depends on the platform (`daemon/memory_limit.py`):
+
+| Platform | Mechanism | At the limit |
+|---|---|---|
+| Linux with a systemd user manager | The harness starts as `systemd-run --user --scope -p MemoryMax=<limit> -p MemorySwapMax=0 -- <harness>` (the pid stays the harness's). At boot the daemon probes once that a user scope can be made and that it enforces `MemoryMax` (the memory controller is delegated); if not, it starts sessions without the scope and says why on the Settings page | The kernel's OOM killer ends the largest process in the scope. Swap is closed to the scope, so the tree is ended rather than pushed out to swap |
+| Windows | The harness is put in a job object with `JOB_OBJECT_LIMIT_JOB_MEMORY` right after it starts; its later children are in the job | An allocation that would pass the limit fails |
+| macOS, Linux without systemd | None | The session watch alone holds the tree |
+
+The process table with each process's resident memory is read per platform
+too (`daemon/proc_memory.py`): psutil when installed, else `/proc/<pid>/stat`
+on Linux, Toolhelp and `K32GetProcessMemoryInfo` on Windows, `ps -axo
+pid=,ppid=,rss=` on macOS and the BSDs.
+
+All of these are on the web UI's Settings page (cards "Memory limit for new
+sessions" and "Session memory watch", `GET/PUT /api/memory-admit-setting` and
+`GET/PUT /api/session-memory-setting`), which also shows the hard limit's
+mechanism on this machine, the largest session trees now and at their peak,
+and the last processes the watch ended. No change needs a daemon restart; a
+new hard limit applies to sessions started after it.
+
 ### When the daemon stops answering (capturing a stall)
 
 Collect evidence **before** asking the operator to restart: a restart replaces

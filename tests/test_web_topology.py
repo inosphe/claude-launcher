@@ -783,6 +783,7 @@ CHECKS = [
         "slowrequestsetting_check.js",
         "bgrendersetting_check.js",
         "holduntilsetting_check.js",
+        "sessionmemorysetting_check.js",
         "llmretrysetting_check.js",
         "windowsetupsetting_check.js",
         # the reminder/reply reduction and compaction card (claunch-2ybw3.9)

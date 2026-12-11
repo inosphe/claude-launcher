@@ -1184,6 +1184,22 @@ DAEMON_DEFAULTS = {
     # 90% kill limit). Read on every check; set on the Settings page
     # (PUT /api/memory-admit-setting), 50-100.
     "memory_admit_pct": 90.0,
+    # Session memory watch (daemon/session_memory.py): every session's process
+    # tree (its harness, the harness's descendants and, on Linux, the rest of
+    # its memory scope) is measured once a second. A tree over
+    # session_memory_limit_mb loses its largest process other than the
+    # harness; at session_memory_system_pct of physical memory in use the
+    # largest tree does. session_memory_watch false measures without acting.
+    # session_memory_hard_limit_mb (0 = off) is the operating system's own
+    # limit on the whole tree, set when the session starts
+    # (daemon/memory_limit.py: a systemd user scope on Linux, a job object on
+    # Windows, none on macOS). All four are read on every pass; the hard
+    # limit applies to sessions started after a change. Settings page:
+    # GET/PUT /api/session-memory-setting.
+    "session_memory_watch": True,
+    "session_memory_limit_mb": 8192,
+    "session_memory_system_pct": 90.0,
+    "session_memory_hard_limit_mb": 16384,
     # World-model simulations (sim/store.py, claunch-efnbt): the pi profiles
     # a new simulation's interpreter (B) and judge (C) run on, and the model
     # of each (one its profile offers; the judge's belongs to the
