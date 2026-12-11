@@ -3331,6 +3331,12 @@ verify가 사라져 작업이 `verifying`으로 남았다.
     런은 위임 없이 사람만 답한다(안전한 실패).
   - 데몬의 v2 스캔(`RunEventClock._scan_v2_gates`, 20초 주기)이 매 패스 갱신한다.
     reparent·orphan이 여기서 반영되므로 낡은 값은 최대 한 패스만 산다.
+  - 다른 호스트의 부모(claunch-oyrb6.2)는 `driver_parent`에 들어가지 않는다(빈 값).
+    같은 스캔이 상태 키 `driver_parent_remote`(`{session, machine, mesh}`)에 따로
+    쓰고, `runtime.driver_parent_ref`가 둘을 함께 읽는다. 식의 `$session.parent`는
+    원격 부모 이름을, `$session.parent_host`는 그 머신 식별자를 낸다. 권한
+    (`gate_authority`)은 로컬 부모에게만 있다. 규칙 전문은
+    `docs/session-hierarchy-management.md` 10절이다.
 - 위임되는 것은 답뿐이다. `flow_report`·`flow_fork`·`flow_input`·
   `flow_request_move`는 부모에게도 거절한다.
 - 답은 손을 구분해 남는다: 저널 `selected`에 `by: <부모 세션>`, `delegated: true`,
@@ -3418,7 +3424,9 @@ ask:
 - **해석**: `{role: parent}`는 메시 명부의 role이 아니다. 후보는 `driver_parent`
   (`runtime.driver_parent_of`)로 풀리고(`asks.plan_route`), 그룹에는 그 세션 하나만
   들어간다. 부모가 없는 런에서는 그 그룹이 「no parent session」 사유로 건너뛰어지고
-  질문은 다음 후보로, 후보가 없으면 `otherwise`대로 사람에게 간다. 같은 함수를 고친
+  질문은 다음 후보로, 후보가 없으면 `otherwise`대로 사람에게 간다. 부모가 다른 호스트에
+  있으면(`driver_parent_remote`) 같은 자리에서 그 부모 이름과 호스트를 적은 사유로
+  건너뛴다(`parent_ref.no_parent_reason`, 에픽 claunch-oyrb6 단계 3·4 전까지). 같은 함수를 고친
   `from`의 `scope` 처리(`responders.Pool.in_scope`, `ancestor`/`sibling`/`root` 순서)는
   건드리지 않는다.
 - **전달**: 부모는 메시 명부의 멤버가 아니므로 메시 `decide` 메시지를 보낼 자리가

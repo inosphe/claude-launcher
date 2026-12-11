@@ -339,3 +339,36 @@ coordinator가 쓰는 절차는 다음과 같다.
 - `src/claude_launcher/workflows/v2/improv-coordinator-v2.yaml:9-11,35-54,97-99,181-214`
 - `docs/mesh-design.md:1354-1382,1739-1790`
 - `docs/cflow-v2.md:1914-1990`
+
+## 10. 원격 부모 (claunch-oyrb6.2, 에픽 claunch-oyrb6 단계 1)
+
+다른 호스트의 데몬에서 실행되는 세션을 부모로 기록할 수 있다. 다른 호스트란 mesh relay로 연결된 다른 머신의 데몬을 말한다.
+
+### 10.1 표기
+
+- 자식 데몬의 세션 기록(`SessionDef`)에 세 필드를 둔다: `remote_parent`(부모 세션 이름), `remote_parent_machine`(부모 데몬의 mesh 머신 식별자, `member.machine`과 같은 값이며 `MeshManager._peer_call`이 받는 주소), `remote_parent_mesh`(두 세션이 함께 속한 mesh).
+- 원격 부모가 있으면 `parent`는 `None`이다. `parent`를 읽는 로컬 경로(트리 탐색, `children`, 고아 처리, `runtime.driver_parent_of`, `gate_authority`)는 모두 이름을 비교하므로, 원격 부모 이름이 `parent`에 들어가면 같은 이름의 로컬 세션이 부모 권한과 부모 알림을 받는다. 그래서 두 값을 한 필드에 섞지 않는다.
+- `name@host` 표기는 쓰지 않는다. `@`는 cflow2 scope의 데몬 구분자(`cflow2/store.DAEMON_SEP`)이고, 이 표기가 든 scope는 `is_own`에서 다른 데몬의 것으로 읽혀 버려진다.
+- 로컬 부모와 원격 부모는 동시에 존재하지 않는다. 원격 입양이 `parent`를 비우고, 로컬 `reparent`와 `detach`가 원격 필드를 지운다.
+- 두 값을 함께 읽는 곳은 `src/claude_launcher/parent_ref.py` 하나다(`of_sdef`, `of_state`, `previous_label`, `no_parent_reason`).
+
+### 10.2 입양 경로
+
+1. 부모 호스트의 세션이 MCP `adopt`를 호출한다. 대상이 이 데몬의 세션이 아니고 요청자가 속한 mesh의 원격 멤버이면, `/api/sessions/{name}/adopt`가 그 멤버의 데몬에 `/peer/adopt/request`를 보낸다. 대상이 여러 mesh의 원격 멤버이면 `mesh` 인자로 고른다.
+2. 자식 데몬의 `MeshManager.peer_adopt_accept`가 링크 토큰, 요청자가 그 머신에서 온 mesh 멤버인지, 대상이 이 데몬의 mesh 멤버인지, 멤버 그래프가 두 멤버를 잇는지 검사한다.
+3. 자식 데몬의 `adopt_gate.submit_remote`가 요청을 기록한다. 기록에는 `remote: {machine, mesh}`와 대상의 현재 부모(`target_parent`, 원격이면 `이름 (host 머신)`)가 들어간다. 요청자 이름으로 로컬 세션을 조회하지 않는다.
+4. 자식 호스트의 사람이 그 호스트의 웹 알림 카드에서 승인하거나 거절한다. 카드는 원격 요청자를 링크 대신 `이름 (host 머신)` 텍스트로 보인다.
+5. 승인하면 `manager.adopt_remote`가 세 필드를 기록하고 `parent`를 비운다. 깊이 제한(`spawn.max_depth`)은 원격 부모를 깊이 0으로 보고 검사한다. 대상에게 이미 부모가 있으면 거절하지 않고 옮기며, 결과의 `previous`에 이전 부모를 적는다.
+6. 이동한 세션과 로컬 이전 부모에게는 터미널로 알린다. 요청한 세션에게는 결과를 `/peer/adopt/outcome`으로 보내고, 부모 데몬이 그 세션의 터미널에 `[claunch adopt-request <id>]` 블록으로 적는다.
+7. 원격 부모를 떼는 경로는 자식 호스트 operator의 `detach`와 로컬 `reparent`다. 원격 부모가 있는 세션은 로컬 트리에서 그 세션을 지휘하는 에이전트가 없으므로 에이전트 `detach`는 거절된다.
+
+### 10.3 단계 1의 한계
+
+| 항목 | 단계 1의 동작 | 이후 단계 |
+|---|---|---|
+| 부모 게이트(`{role: parent}`) | 사람에게 간다. 카드 사유에 부모 이름과 호스트가 적힌다. `$session.parent`에는 원격 부모 이름이, `$session.parent_host`에는 머신 식별자가 들어가므로 parent-plan-accept 단계는 그대로 열린다 | 단계 3·4: 원격 부모에게 질문을 넘긴다 |
+| 런 이벤트 알림(`RunEventClock._recipient`) | 아무에게도 보내지 않는다. 로컬 mesh 리더에게도 보내지 않는다 | 단계 2: 원격 부모에게 relay |
+| 원격 이전 부모에게 알림 | 보내지 않는다 | 단계 2(claunch-oyrb6.3의 알림 목록) |
+| 부모 데몬의 원격 자식 목록 | 남기지 않는다. 정본은 자식 데몬의 세션 기록이다 | 단계 3(claunch-oyrb6.4)이 자식 데몬에 물어 만든다 |
+| 호스트를 넘는 순환 | 자식 데몬이 볼 수 있는 부분만 검사한다(대상이 이미 그 요청자의 원격 자식이면 거절) | 미정 |
+| 런 시작 직후 | `flow_start`는 로컬 부모만 읽는다. 원격 부모는 데몬의 v2 스캔(`_sync_driver_parent`)이 다음 주기에 런 상태의 `driver_parent_remote`로 쓴다 | — |

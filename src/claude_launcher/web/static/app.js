@@ -86103,7 +86103,13 @@ const ADOPT_GATE_REJECT_TITLE =
 
 function adoptGateSub(rec) {
   const sub = el("div", "notice-sub");
-  sub.appendChild(gateSessionLink(rec.session));
+  // A remote asker (claunch-oyrb6.2) is a session on another host: not a
+  // link, which would open a local session that only shares its name.
+  if (rec.remote && rec.remote.machine) {
+    sub.appendChild(el("span", null, `${rec.session} (host ${rec.remote.machine})`));
+  } else {
+    sub.appendChild(gateSessionLink(rec.session));
+  }
   sub.appendChild(el("span", null, " asks to adopt "));
   sub.appendChild(gateSessionLink(rec.target));
   sub.appendChild(el(

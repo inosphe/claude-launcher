@@ -402,8 +402,13 @@ class Run:
             # for a delegated run -- the parent's plan accept -- reads it in
             # a cond. "" (never null) when the driver has no parent, so
             # ``$session.parent != ''`` is false there.
-            "session": {"driver": driver_of(self.state),
-                        "parent": driver_parent_of(self.state)},
+            #
+            # A parent on another host (claunch-oyrb6.2) fills ``parent``
+            # with its session name too, so the parent's plan accept still
+            # stands for that run; ``parent_host`` is its mesh machine id
+            # ("" for a local parent). Authority does not follow the name:
+            # gate_authority reads the local parent only.
+            "session": _session_env(self.state),
         })
         if _col_specs(self):
             # ``${col.<name>}`` (prompts)
@@ -593,6 +598,29 @@ def driver_parent_of(state: Dict[str, Any]) -> str:
     value means nobody is delegated: the run's gates are a person's alone.
     """
     return str(state.get(DRIVER_PARENT) or "").strip()
+
+
+def driver_parent_ref(state: Dict[str, Any]):
+    """The run's driver parent, local or on another host
+    (:class:`claude_launcher.parent_ref.ParentRef`), or ``None``.
+
+    Beside :func:`driver_parent_of`, whose meaning (the LOCAL parent's name)
+    does not change: a remote parent is read from ``DRIVER_PARENT_REMOTE``,
+    kept in step with the driver's record by the daemon's v2 scan
+    (cflow_clock._sync_driver_parent). Use this where "no parent" and "a
+    parent elsewhere" must be told apart -- a remote parent is never a local
+    session, whatever its name.
+    """
+    from .. import parent_ref
+
+    return parent_ref.of_state(state, driver_parent_of(state))
+
+
+def _session_env(state: Dict[str, Any]) -> Dict[str, str]:
+    ref = driver_parent_ref(state)
+    return {"driver": driver_of(state),
+            "parent": ref.session if ref else "",
+            "parent_host": (ref.machine or "") if ref else ""}
 
 
 def gate_authority(state: Dict[str, Any], session: str) -> str:
@@ -10895,10 +10923,15 @@ def _open_ask(r: Run, iid: str, node: ir.Node) -> None:
         # for a routing pass that could only skip the group would leave the
         # ask in `routing` -- not `waiting_approval` -- so a person's card
         # never rose. `_gate_routable` makes the same call for a routed gate.
+        # A parent on another host (claunch-oyrb6.2) lands here too: the
+        # card says where it is and why it is not asked.
+        from .. import parent_ref
+
+        why = parent_ref.no_parent_reason(driver_parent_ref(r.state))
         rec["skipped"].append({"group": 0,
                                "candidate": f"{PARENT_ROLE} (driver's parent)",
-                               "reason": "the driving session has no parent session"})
-        _ask_fall(r, rec, "the driving session has no parent session")
+                               "reason": why})
+        _ask_fall(r, rec, why)
 
 
 def _ask_routable(r: Run, cands: List[Dict[str, Any]]) -> bool:

@@ -620,12 +620,27 @@ def _tree_owner(cwd: str) -> str:
     return str((rec or {}).get("owner") or "").strip()
 
 
+def _no_parent_reason(remote_parent: Any = None) -> str:
+    from .. import parent_ref
+
+    return parent_ref.no_parent_reason(remote_parent)
+
+
 def plan_route(rec: Dict[str, Any], pool: Any, *, parent: str = "",
                parent_alive: Optional[bool] = None,
                owner: str = "", owner_alive: Optional[bool] = None,
                driver: str = "",
-               expired: frozenset = frozenset()) -> Dict[str, Any]:
+               expired: frozenset = frozenset(),
+               remote_parent: Any = None) -> Dict[str, Any]:
     """Which group of ``rec`` answers, read off one roster (``pool``).
+
+    ``remote_parent`` (a :class:`claude_launcher.parent_ref.ParentRef`, or
+    ``None``) is the driver's parent when it is on another host
+    (claunch-oyrb6.2). ``parent`` is "" then. The ``{role: parent}`` group is
+    skipped with a reason naming that parent and its host -- carrying the
+    question to another host is epic claunch-oyrb6 steps 3-4 -- so the ask
+    falls to whatever follows (a person, under ``otherwise: human``), never
+    to a local session that shares the parent's name.
 
     ``parent`` is the driving session's parent (``runtime.driver_parent_of``),
     which is what a ``{role: parent}`` candidate names (claunch-vjp4y.2). That
@@ -728,7 +743,7 @@ def plan_route(rec: Dict[str, Any], pool: Any, *, parent: str = "",
                 break
             plan["skipped"].append({"group": group,
                                     "candidate": f"{runtime.PARENT_ROLE} (driver's parent)",
-                                    "reason": "the driving session has no parent session"})
+                                    "reason": _no_parent_reason(remote_parent)})
             group += 1
             continue
         cand = v1.Candidate(role=c["role"], scope=c.get("scope") or v1.SCOPE_ANY,
@@ -824,7 +839,8 @@ def who_answers(node_ref: str, *, role: str = "", cwd: Optional[str] = None,
             entry = {"candidate": f"{runtime.PARENT_ROLE} (driver's parent)",
                      "asks": [parent] if parent else [], "relations": {}}
             if not parent:
-                entry["reason"] = "the driving session has no parent session"
+                entry["reason"] = _no_parent_reason(
+                    runtime.driver_parent_ref(snap.state))
             groups.append(entry)
             continue
         cand = v1.Candidate(role=c["role"], scope=c["scope"] or v1.SCOPE_ANY,
@@ -920,9 +936,11 @@ def route(*, cwd: Optional[str] = None, scope: Optional[str] = None,
     parent_alive = _alive(alive_fn, parent)
     owner = _tree_owner(str(st.cwd))
     owner_alive = _alive(owner_alive_fn or alive_fn, owner)
+    remote_parent = None if parent else runtime.driver_parent_ref(snap.state)
     plans = [plan_route(rec, pool, parent=parent, parent_alive=parent_alive,
                         owner=owner, owner_alive=owner_alive, driver=session,
-                        expired=expired_in_run(snap.state, rec)) for rec in todo]
+                        expired=expired_in_run(snap.state, rec),
+                        remote_parent=remote_parent) for rec in todo]
     routed = runtime.ask_apply_route(plans, cwd=cwd, scope=scope, now=now)
     deliver = deliver_fn or default_deliver
     failures = []

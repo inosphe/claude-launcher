@@ -10259,6 +10259,128 @@ class MeshManager:
             )
         return self._lease_apply(mesh, op, key, holder, ttl, note)
 
+    # ------------------------------------------------------------------ #
+    # remote adoption (claunch-oyrb6.2, epic claunch-oyrb6 step 1)
+    # ------------------------------------------------------------------ #
+    def remote_adopt_target(self, actor: str, target: str,
+                            mesh_name: str = "") -> Optional[Tuple[Mesh, Member, Member]]:
+        """``(mesh, me, target)`` when ``target`` names a member on ANOTHER
+        daemon in a mesh ``actor`` (a session here) belongs to; ``None`` when
+        no such member exists (the adoption is a local one, or nothing).
+
+        ``target`` is read as :meth:`resolve_peer` reads it (handle, session
+        name, ``<machine>/<session>``). Two meshes each holding a remote
+        match is refused rather than guessed: name the mesh.
+        """
+        names = ([mesh_name] if mesh_name else
+                 sorted({row["mesh"] for row in self.meshes_for_session(actor)}))
+        found: List[Tuple[Mesh, Member, Member]] = []
+        for name in names:
+            try:
+                mesh = self.get(name)
+            except MeshError:
+                continue
+            me = self.member_for_session(mesh, actor)
+            if me is None:
+                continue
+            try:
+                member = self.resolve_peer(mesh, target)
+            except MeshError:
+                continue
+            if self._is_local(mesh, member):
+                continue
+            found.append((mesh, me, member))
+        if len(found) > 1:
+            raise MeshError(
+                f"{target!r} is a remote member of several meshes you are in "
+                f"({', '.join(m.name for m, _, _ in found)}) -- name the mesh"
+            )
+        return found[0] if found else None
+
+    async def adopt_remote_request(self, mesh: Mesh, me: Member, target: Member,
+                                   reason: str = "") -> dict:
+        """Ask ``target``'s daemon to file ``me``'s adoption of it.
+
+        The parent side of a remote adoption: nothing is decided here. The
+        child's daemon checks the link token and both memberships
+        (:meth:`peer_adopt_accept`) and puts the ask on ITS person's card
+        (adopt_gate.submit_remote); the outcome comes back over
+        ``/peer/adopt/outcome``. The member graph is the ACL, as for every
+        peer operation (:meth:`_ops_target`).
+        """
+        if not mesh.connected(me.handle, target.handle):
+            barred = mesh.blacklist_refusal(me.handle, target.handle)
+            raise MeshError(
+                (f"{barred} — " if barred else
+                 f"{me.handle!r} is not connected to {target.handle!r} — ")
+                + "the member graph decides who may ask to adopt whom"
+            )
+        payload = await self._peer_call(
+            mesh, target.machine, "/peer/adopt/request",
+            {"asker": me.session, "session": target.session,
+             "reason": str(reason or "")},
+        )
+        return {"member": target.handle, "session": target.session,
+                "machine": target.machine, "mesh": mesh.name,
+                **(payload if isinstance(payload, dict) else {})}
+
+    def peer_adopt_accept(self, name: str, machine: str, token: str,
+                          asker: str, session: str) -> dict:
+        """A peer daemon relays its session ``asker``'s ask to adopt our
+        ``session``. Admitted when the link token is right, ``asker`` is a
+        member of the mesh FROM ``machine``, ``session`` is a member here,
+        and the member graph connects the two. Returns what
+        adopt_gate.submit_remote files: the local mesh name and our own
+        machine id."""
+        mesh = self._inbound(name, machine, token)
+        self._check_link_token(mesh, machine, token)
+        asker_m = next(
+            (m for m in mesh.members.values()
+             if m.session == asker and m.machine == machine), None)
+        if asker_m is None:
+            raise MeshError(
+                f"{asker!r} is not a member from daemon {machine!r} in mesh "
+                f"{mesh.name!r}"
+            )
+        target_m = self.member_for_session(mesh, session)
+        if target_m is None:
+            raise MeshError(
+                f"session {session!r} is not a member of mesh {mesh.name!r} here"
+            )
+        if not mesh.connected(asker_m.handle, target_m.handle):
+            raise MeshError(
+                f"{asker_m.handle!r} is not connected to {target_m.handle!r} — "
+                "the member graph decides who may ask to adopt whom"
+            )
+        return {"mesh": mesh.name, "asker": asker, "machine": machine,
+                "target": session, "host": self._require_machine()}
+
+    async def adopt_outcome_send(self, record: dict) -> bool:
+        """Carry a remote adoption's outcome back to the asking daemon."""
+        remote = record.get("remote") or {}
+        mesh = self.get(str(remote.get("mesh") or ""))
+        keep = ("id", "session", "target", "status", "decided_by", "decided_at",
+                "previous", "error", "note", "host")
+        await self._peer_call(
+            mesh, str(remote.get("machine") or ""), "/peer/adopt/outcome",
+            {"session": record.get("session"),
+             "record": {k: record.get(k) for k in keep}},
+        )
+        return True
+
+    def peer_adopt_outcome_accept(self, name: str, machine: str, token: str,
+                                  session: str) -> Mesh:
+        """A peer daemon tells our ``session`` how its adoption ask ended.
+        Admitted when the link token is right and ``session`` is a member of
+        the mesh here; returns the mesh."""
+        mesh = self._inbound(name, machine, token)
+        self._check_link_token(mesh, machine, token)
+        if self.member_for_session(mesh, session) is None:
+            raise MeshError(
+                f"session {session!r} is not a member of mesh {mesh.name!r} here"
+            )
+        return mesh
+
     async def probe_remote_boards(self, machine: str) -> dict:
         """What ``machine`` says it serves, asked over the link (read-only).
 
