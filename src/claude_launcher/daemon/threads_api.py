@@ -731,6 +731,19 @@ def guest_ended_text(thread: dict, guest: str) -> str:
             f"stays in the thread -- thread_read(thread_id=\"{tid}\") has it. The work stays yours.")
 
 
+def guest_paused_text(thread: dict, guest: str, stop: str) -> str:
+    """The silent record left in a thread whose guest was paused (claunch-nfj9a).
+
+    Stored as a message, never typed anywhere: a paused session has no
+    terminal to act in, and the pause is something to read, not act on. It
+    says the seat is kept so a reader of the conversation does not read the
+    quiet as the guest having left."""
+    return (f"Guest session {guest} was paused{stop}. Its seat in this thread is kept -- a pause is not an "
+            f"ending, and the same conversation comes back when it resumes. This notice is a record: nothing "
+            f"is typed into any session for it. It is written as a silent message, so thread_read (and this "
+            f"conversation in the pane) shows it to whoever looks.")
+
+
 def owner_invited_text(thread: dict, guest: str) -> str:
     tid = thread["id"]
     brief = guest_brief_of(thread, guest)
@@ -892,17 +905,68 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         """Exit hook: a session that ended is no guest any more
         (claunch-tee5g) -- off the chips, the delivery list and the cap --
         and each thread it was in says so and tells its owner
-        (claunch-p9wes.1)."""
+        (claunch-p9wes.1).
+
+        A **paused** session did not end (claunch-nfj9a): its record is
+        ``paused_at`` and comes back with a resume, so its seats are kept and
+        each thread gets a silent message instead (nothing is typed). The
+        seats are returned when the pause becomes an ending -- kill, archive
+        or remove -- through :func:`guest_settled` on the manager's settle
+        hooks."""
+        if getattr(session, "paused_at", None):
+            guest_paused(session)
+            return
+        release(session.sdef.name)
+
+    def release(name: str) -> None:
+        """Return ``name``'s guest seats and tell each owner it ended."""
         try:
-            left = threads.drop_guest(session.sdef.name)
+            left = threads.drop_guest(name)
         except Exception:  # noqa: BLE001 -- never break the exit fan-out
-            log.exception("threads: could not drop the ended guest %s", getattr(session, "sdef", session))
+            log.exception("threads: could not drop the ended guest %s", name)
             return
         for thread in left:
             try:
                 deliver(thread["session"], guest_ended_text(thread, thread["guest"]))
             except Exception:  # noqa: BLE001 -- the notice is not the ending
                 log.exception("threads: could not tell %s its guest ended", thread.get("session"))
+
+    def pause_stop(session) -> str:
+        """The words that say what a paused session is waiting on, for the
+        silent record: the fault's label and reset when the harness painted
+        one (a usage limit usually does), else who paused it and when."""
+        try:
+            record = session.fault() if callable(getattr(session, "fault", None)) else None
+        except Exception:  # noqa: BLE001 -- a broken reading costs the words, not the record
+            record = None
+        if record and record.get("kind"):
+            line = f" ({record.get('label') or record.get('kind')}"
+            if record.get("reset"):
+                line += f"; reset {record['reset']}"
+            elif record.get("until"):
+                line += f"; until {record['until']}"
+            return line + ")"
+        ender = actors.label(getattr(session, "ended_by", None))
+        return f" by {ender}" if ender and ender != "unknown" else ""
+
+    def guest_paused(session) -> None:
+        """Leave the silent pause record in every thread ``session`` is a
+        guest in (claunch-nfj9a). Never raises into the exit fan-out."""
+        name = session.sdef.name
+        stamp = {"session": name, "at": getattr(session, "paused_at", "") or ""}
+        stop = pause_stop(session)
+        try:
+            threads.guest_paused(name, lambda thread: guest_paused_text(thread, name, stop), pause=stamp)
+        except Exception:  # noqa: BLE001 -- one hook must not silence the next
+            log.exception("threads: could not leave the pause record of %s", name)
+
+    def guest_settled(session) -> None:
+        """Settle hook: the pause became an ending (unpause, archive, remove,
+        claunch-nfj9a). A session with no ``paused_at`` is not this hook's --
+        every other ending already ran it from the exit hook."""
+        if not getattr(session, "paused_at", None):
+            return
+        release(session.sdef.name)
 
     def paste_step(session, images: list[dict], text: str):
         """``(before, text)`` for a message carrying images: the images go
@@ -978,6 +1042,11 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
     hooks = getattr(manager, "exit_hooks", None)
     if hooks is not None:
         hooks.append(guest_ended)
+    # A paused guest keeps its seats at the exit (claunch-nfj9a); the settle
+    # hooks are where that pause becomes a real ending.
+    settle = getattr(manager, "settle_hooks", None)
+    if settle is not None:
+        settle.append(guest_settled)
     launch_hooks = getattr(manager, "launch_hooks", None)
     if launch_hooks is not None:
         launch_hooks.append(flush_notices)
