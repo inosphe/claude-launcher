@@ -122,6 +122,14 @@ function makeDoc() {
       text() { return n.textContent + n.children.map((c) => c.text()).join(""); },
     };
     Object.defineProperty(n, "innerHTML", {set() { throw new Error("threads-pane.js assigned innerHTML"); }});
+    // A failed assert.equal on two nodes prints both at depth 1000 with
+    // getters run and custom inspectors ignored, then diffs the two texts:
+    // through the links between nodes that is the whole page twice, and the
+    // diff took 37 GB and the machine down four times on 2026-12-11. The links
+    // are kept out of the listing, so a node prints as itself.
+    for (const key of ["parent", "children", "childNodes", "firstChild", "lastChild"]) {
+      Object.defineProperty(n, key, {enumerable: false});
+    }
     return n;
   }
   doc.createElement = el;
@@ -723,7 +731,7 @@ const bubbleFire = (node, type = "click") => {
   let rbox = host.querySelector(".th-convo-head .th-rename-input");
   assert.ok(rbox, "a click on the title opens the box");
   assert.equal(rbox.value, "Log format", "the box starts with the title");
-  assert.equal(document.activeElement, rbox, "the box takes the focus");
+  assert.ok(document.activeElement === rbox, "the box takes the focus");
   rbox.fire("keydown", {key: "Escape"});
   assert.ok(!host.querySelector(".th-rename-input"), "Esc closes the box");
   assert.equal(host.querySelector(".th-convo-title").textContent, "Log format");
@@ -764,7 +772,7 @@ const bubbleFire = (node, type = "click") => {
                    ["th-convo-head", "th-guests", "th-messages", "th-compose"], "head, guest row, list, composer in order");
   rbox = host.querySelector(".th-rename-input");
   assert.equal(rbox.value, "Log format v2", "a poll keeps what is typed");
-  assert.equal(document.activeElement, rbox, "and the focus");
+  assert.ok(document.activeElement === rbox, "and the focus");
   // a poll does not pull the focus from the composer into the title box
   const composer = host.querySelector(".th-compose .th-text");
   composer.focus();
@@ -1339,7 +1347,7 @@ const bubbleFire = (node, type = "click") => {
                    "시작 with nothing typed opens an untitled, empty thread");
   assert.ok(!host2.querySelector(".th-pane").classList.contains("th-solo"), "the new thread takes the right half");
   assert.equal(host2.querySelector(".th-convo-title").textContent, "Thread #1");
-  assert.equal(document.activeElement, host2.querySelector(".th-compose .th-text"), "its composer has the focus");
+  assert.ok(document.activeElement === host2.querySelector(".th-compose .th-text"), "its composer has the focus");
   P.unmount();
 
   /* images on a message (claunch-shl2r) */
