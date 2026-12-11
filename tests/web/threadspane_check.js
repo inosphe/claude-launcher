@@ -1797,14 +1797,24 @@ const bubbleFire = (node, type = "click") => {
     // native popup belongs to the node, and rebuilding it would close the
     // list mid-pick. The guard is `selectInGuests` alone -- the first round
     // ANDed it with typingIn(), which reads TEXTAREA|INPUT, so the row was
-    // rebuilt under a focused select instead (:4336). Not exercised through
-    // a repaint here: a select inside this fixture's row that is rebuilt
-    // loses the focus, and the pane then repaints without end, so the case is
-    // pinned by the code path in `docs/session-threads.md` and by case (2)'s
-    // sibling guard, which shares the same call site.
+    // rebuilt under a focused select instead (:4336). The repaint trigger is
+    // the chip's role button, which moves `briefing` and so the main
+    // signature; the select node must come through it untouched.
     const sel9 = gh.querySelector(".th-brief-preset");
     assert.ok(sel9, "the invite box's role editor is open");
     assert.ok(!sel9.disabled, "and its presets are loaded");
+    sel9.focus();
+    const qSel = deferMark();
+    gh.querySelector(".th-guest-role-btn").fire("click");   // a repaint, select focused
+    await settle();
+    // Booleans, not the nodes: assert's failure message inspects both sides,
+    // and inspecting a node walks the whole fake DOM.
+    assert.equal(gh.querySelector(".th-brief-preset") === sel9, true,
+                 "a repaint leaves the focused select node in place");
+    assert.equal(document.activeElement === sel9, true,
+                 "and the select keeps the focus, so its popup stays open");
+    assert.equal(deferMark(), qSel,
+                 "and no deferred focus is queued over it");
     // (2) A text field in the row is left alone too: the box's deferred focus
     // is not even queued while a field in the row has it. Before the fix that
     // check read `guests.contains(activeElement)` on the row being built,
