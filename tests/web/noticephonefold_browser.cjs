@@ -163,6 +163,15 @@ const SHORT_ASK = {
     m = await line();
     assert.equal(m.row, true, `a new notice brings the line back (${JSON.stringify(m)})`);
     assert.ok(/waiting on you|notice/.test(m.label), `and the line says what (${JSON.stringify(m)})`);
+    // The arrival is seen the moment the line is back up: the next paint has
+    // nothing new to show, so the reader's hide takes over again. Without the
+    // write this stayed up for good and the reader could not put it away
+    // (s7528-b, th-c1306e).
+    await page.evaluate(() => refreshRestartGate());
+    await settle();
+    m = await line();
+    assert.equal(m.row, false,
+      `and it goes away again once that arrival has been on screen (${JSON.stringify(m)})`);
 
     // 5. at 601px the strip is back and the line is gone.
     await load(601, 844);

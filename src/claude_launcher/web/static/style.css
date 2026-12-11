@@ -9215,13 +9215,20 @@ body.embed #main { width: 100%; }
 /* The cursor (claunch-u7mcb A): the two arrows and `3/7 · 2 unread`. The
    arrows are quiet like the other header presses and grey out at one card,
    where there is nowhere to go; the position is a small tabular number so it
-   does not wobble as the digits change. */
-#notice-head-cursor {
+   does not wobble as the digits change.
+   The two buttons carry this in their ids, the way every other press in this
+   header is styled -- a class selector here matched nothing and left the
+   arrows at the browser's default button look, with no hover and no disabled
+   colour (s7528-b, th-c1306e). */
+#notice-head-prev,
+#notice-head-next {
   padding: 0 3px; background: none; border: none; cursor: pointer;
   color: #c9d1d9; font-size: 11px; line-height: 1;
 }
-#notice-head-cursor:hover { color: #e6edf3; }
-#notice-head-cursor:disabled { color: #484f58; cursor: default; }
+#notice-head-prev:hover,
+#notice-head-next:hover { color: #e6edf3; }
+#notice-head-prev:disabled,
+#notice-head-next:disabled { color: #484f58; cursor: default; }
 #notice-head-pos {
   color: #7d8590; font-size: 10.5px; line-height: 1;
   font-variant-numeric: tabular-nums; white-space: nowrap;

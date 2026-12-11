@@ -257,6 +257,26 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
     assert.deepEqual(Object.keys(RECORDS).sort(), gateKinds.slice().sort(),
       'every gate kind in NOTICE_SOURCES is drawn here');
 
+    // The restart card carries its request id as a getter, not a value
+    // (`() => restartGateRid`, because the id is not known when the card is
+    // built). The header's `3/7 · N unread` used to read the mark through
+    // String(rid) and so counted this card as unread for ever; resolve the
+    // getter the way the Hide press does and the mark lands (s7528-b,
+    // th-c1306e).
+    await clearAll();
+    active = 'restart';
+    await page.evaluate(() => refreshRestartGate());
+    await page.locator('.notice.gate').waitFor();
+    const restartPos = () => page.evaluate(() => document.getElementById('notice-head-pos').textContent);
+    assert.equal(await restartPos(), '1/1 · 1 unread',
+      'the restart card starts unread in the header position');
+    await page.evaluate(() => gateMarkRead('restart', 'r1', true));
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    assert.equal(await restartPos(), '1/1',
+      'and reading it drops out of the unread half, as for any other gate');
+    await page.evaluate(() => gateMarkRead('restart', 'r1', false));
+    await clearAll();
+
     assert.deepEqual(errors, []);
     console.log(`gateaside_browser: ok (${Object.keys(RECORDS).length} gate kinds: card aside group, panel row waits)`);
   } finally { await browser.close(); }

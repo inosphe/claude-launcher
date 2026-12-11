@@ -180,6 +180,27 @@ const ask = (id) => ({
       `the position is drawn as 1/3 · N unread: ${JSON.stringify(c)}`);
     assert.equal(c.onCard, 0, `the first card is marked current: ${JSON.stringify(c)}`);
     assert.equal(c.prev, false, `both arrows are live with three cards: ${JSON.stringify(c)}`);
+    // The arrows are styled by their ids, like every other press in this
+    // header. A class selector here matched nothing once and left them at the
+    // browser's default button look, with no hover and no disabled colour --
+    // the press still worked, which is why only a computed style shows it
+    // (s7528-b, th-c1306e). Compare the two states rather than the colour
+    // value: a theme may change the grey.
+    const arrowStyles = await page.evaluate(() => {
+      const b = document.getElementById("notice-head-next");
+      const g = (el) => getComputedStyle(el);
+      const enabled = { color: g(b).color, cursor: g(b).cursor };
+      b.disabled = true;
+      const disabled = { color: g(b).color, cursor: g(b).cursor };
+      b.disabled = false;
+      return { enabled, disabled };
+    });
+    assert.notEqual(arrowStyles.disabled.color, arrowStyles.enabled.color,
+      `the arrows grey out when there is nowhere to go: ${JSON.stringify(arrowStyles)}`);
+    assert.equal(arrowStyles.enabled.cursor, "pointer",
+      `and show they are a press: ${JSON.stringify(arrowStyles)}`);
+    assert.equal(arrowStyles.disabled.cursor, "default",
+      `while a disabled one does not: ${JSON.stringify(arrowStyles)}`);
     await page.locator("#notice-head-next").click();
     await settle();
     c = await cursor();

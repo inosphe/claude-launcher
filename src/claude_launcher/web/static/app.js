@@ -79645,7 +79645,15 @@ function noticeHeadCursorPaint() {
   let unread = 0;
   for (const card of cards) {
     const gate = card.__noticeGate;
-    if (gate && typeof gate.type === "string" && !gateIsRead(gate.type, String(gate.rid))) unread += 1;
+    // A card's rid may be a getter, not a value: the restart card is built
+    // with `() => restartGateRid` because the request's id is not known until
+    // it exists (gateAsideActions at gateHideButton). `String(fn)` is the
+    // function's source, so reading the mark with it always said "unread";
+    // resolve it first, the way gateHide and gateDelete do (s7528-b,
+    // th-c1306e).
+    if (!gate || typeof gate.type !== "string") continue;
+    const rid = typeof gate.rid === "function" ? gate.rid() : gate.rid;
+    if (!gateIsRead(gate.type, String(rid))) unread += 1;
   }
   const text = cards.length
     ? `${i}/${cards.length}` + (unread ? ` · ${unread} unread` : "")
@@ -79776,6 +79784,17 @@ function noticePhoneRowPaint() {
   const show = seenCount > 0 && (!noticePhoneRowHidden() || fresh);
   row.classList.toggle("hidden", !show);
   if (!show) return;
+  // The row is up and something on it is new: record just those ids, now.
+  // Computing `fresh` without writing it left the arrival unseen for good, so
+  // a row the reader had put away stayed up for every later paint -- the
+  // reader could not keep it hidden (s7528-b, th-c1306e). Only the two lists
+  // `fresh` was computed from go in: noticeSeenIds() would also mark requests
+  // this row is not showing.
+  if (fresh) {
+    for (const [type, rec] of waitingUnread) noticePhoneSeen.add(`${type}:${rec.id}`);
+    for (const e of noticeUnreadRows) noticePhoneSeen.add(`notice:${e.id}`);
+    noticePhoneSeenSave();
+  }
   row.replaceChildren();
   const unread = waitingUnread.length + noticeUnreadRows.length;
   const open = el("button", "mobile-notice-open", "");

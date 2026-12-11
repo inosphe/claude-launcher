@@ -3868,8 +3868,14 @@ function gotoRec(rec) {
           /`\$\{i\}\/\$\{cards\.length\}` \+ \(unread \? ` · \$\{unread\} unread` : ""\)/
             .test(code), null);
     check("and counts unread from gateIsRead, the same mark the rows use",
-          /for \(const card of cards\) \{[\s\S]{0,160}gateIsRead\(gate\.type, String\(gate\.rid\)\)/
+          /for \(const card of cards\) \{[\s\S]{0,400}gateIsRead\(gate\.type, String\(rid\)\)/
             .test(code), null);
+    // A card's rid may be a getter (the restart card's `() => restartGateRid`),
+    // and `String(fn)` is the function's source — reading the mark with it
+    // always said "unread" (s7528-b, th-c1306e). The loop must resolve it the
+    // way gateHide and gateDelete do.
+    check("and resolves a getter rid before reading the mark",
+          /typeof gate\.rid === "function" \? gate\.rid\(\) : gate\.rid/.test(code), null);
   }
 
   /* --- In-order is the strip's order, drawn whole (claunch-u7mcb B) ----- */
