@@ -5094,6 +5094,9 @@ claunch mesh ops file dev pc-b/s244 src/app.py     #   session; qualify when two
 claunch mesh lease dev acquire path:src/app.py --note "refactor"  # one holder at a
 claunch mesh lease dev ls                          #   time, mesh-wide; exit 2 = held
 claunch mesh lease dev release path:src/app.py
+claunch lock ls                   # every mesh's locks: holder, queue, token, state
+claunch lock acquire dev ue-heavy@pc1 --wait --bind-pid 4242  # queue; told on grant
+claunch lock force-release dev ue-heavy@pc1 --reason "build done"  # parent/person
 claunch mesh rank dev laptop 0    # move a peer; position 0 hands it authority
 claunch mesh cut dev laptop pc-b  # drop one direct link (falls back to rank 0)
 claunch spawn --mesh dev --as worker_2 --role worker --task "take the API"

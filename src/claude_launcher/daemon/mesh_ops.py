@@ -17,9 +17,16 @@ the relay, one link token per edge — see ``MeshManager._check_link_token``):
   authority (``peers[0]``, the one daemon that already sequences every
   message) keeps a registry of ``key -> holder`` with a TTL. Acquire
   succeeds when the key is free or expired, is idempotent for its holder,
-  and otherwise reports who holds it and until when. Keys are plain strings
-  by convention (``path:<repo-relative>``, ``issue:<id>``); the registry
-  does not interpret them.
+  and otherwise reports who holds it and until when -- or, with ``wait``,
+  queues the caller (FIFO) and grants it the key when it is given back.
+  Every grant carries a per-key token that only grows (fencing); an expired
+  lease is handed on (``on_expire: release``) or kept ``stalled`` while its
+  bound process / window grant may still run (``stall``, the default for
+  ``ue-heavy@*``). Keys are plain strings by convention
+  (``path:<repo-relative>``, ``issue:<id>``, ``<resource>@<machine>``); only
+  the ``@<machine>`` suffix is read, and only to record the key's owner.
+  Each mesh has its own registry: the same key in two meshes does not
+  exclude each other (claunch-0fm1r.1).
 
 This module is the pure part: no mesh, no transport. ``MeshManager`` resolves
 handles to sessions and machines, checks the member graph, and routes a call

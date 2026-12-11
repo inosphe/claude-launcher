@@ -139,6 +139,7 @@ SUBCOMMAND_MODULES = (
     ("cli_data_apply", ("data-apply",)),
     ("cli_commits", ("commits",)),
     ("cli_window", ("window",)),
+    ("cli_lock", ("lock",)),
     ("cli_nudge", ("nudge",)),
     ("cli_threads", ("thread",)),
     ("cli_worktree", ("worktree",)),

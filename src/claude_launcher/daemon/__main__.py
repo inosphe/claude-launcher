@@ -867,6 +867,11 @@ async def _serve(
 
     hold_until_clock = install_hold_until(app)
     hold_until_clock.start()
+    # Queued leases: timers, session-end cleanup and notices (claunch-0fm1r.1).
+    from .lease_clock import install as install_lease_clock
+
+    lease_clock = install_lease_clock(app, mesh_manager)
+    lease_clock.start()
     ping_clock = cflow_clock.StallPingClock(manager)
     ping_clock.start()
     window_clock = cflow_clock.WindowClock(manager)
@@ -1209,6 +1214,7 @@ async def _serve(
         await teardown.step("landing_audit_clock", landing_audit_clock.shutdown())
         await teardown.step("git_activity_clock", git_activity_clock.shutdown())
         await teardown.step("hold_until_clock", hold_until_clock.shutdown())
+        await teardown.step("lease_clock", lease_clock.shutdown())
         await teardown.step("reminder_clock", reminder_clock.shutdown())
         await teardown.step("ask_clock", ask_clock.shutdown())
         await teardown.step("mesh", mesh_manager.shutdown())

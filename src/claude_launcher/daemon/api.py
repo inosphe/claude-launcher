@@ -2045,6 +2045,11 @@ def build_app(
     r.add_post("/api/mesh/{mesh}/ops/git", h_mesh_ops_git)
     r.add_get("/api/mesh/{mesh}/leases", h_mesh_leases_list)
     r.add_post("/api/mesh/{mesh}/leases", h_mesh_lease)
+    # The lock screen (claunch-0fm1r.1): every mesh's locks and queues with
+    # the window holders; one key; a person's forced release.
+    r.add_get("/api/locks", h_locks)
+    r.add_post("/api/locks/force-release", h_locks_force)
+    r.add_get("/api/locks/{key:.+}", h_locks_key)
     r.add_get("/api/relays", h_relay_settings)
     r.add_post("/api/relays", h_relay_save)
     # The boards one relay may be handed (claunch-6hhbz.2). Its own route,
@@ -15675,9 +15680,56 @@ async def h_mesh_lease(request: web.Request) -> web.Response:
         return json_error(400, "'actor' required (the calling session)")
     if op != "list" and not key:
         return json_error(400, "'key' required")
+    opts = {k: body.get(k) for k in MeshManager.LEASE_OPTS if k != "by_user"}
     result = await _mesh_mgr(request).lease(
         request.match_info["mesh"], actor, op, key,
-        ttl=body.get("ttl"), note=str(body.get("note") or ""),
+        ttl=body.get("ttl"), note=str(body.get("note") or ""), **opts,
+    )
+    return json_response(result)
+
+
+async def _locks_view(request: web.Request, key: str = "") -> dict:
+    from . import lease_clock
+
+    mm = _mesh_mgr(request)
+    per_mesh: Dict[str, dict] = {}
+    for mesh in mm.list():
+        try:
+            per_mesh[mesh.name] = await mm.lease_by_user(mesh.name, "table")
+        except Exception as exc:  # noqa: BLE001 -- one mesh never hides the rest
+            per_mesh[mesh.name] = {"error": str(exc)}
+    holders: List[dict] = []
+    window = request.app.get("window")
+    if window is not None:
+        try:
+            holders = list(window.status().get("holders") or [])
+        except Exception:  # noqa: BLE001
+            holders = []
+    clock = request.app.get("lease_clock")
+    undelivered = list(clock.undelivered) if clock is not None else []
+    return lease_clock.locks_view(per_mesh, window_holders=holders,
+                                  undelivered=undelivered, key=key)
+
+
+async def h_locks(request: web.Request) -> web.Response:
+    """Every mesh's locks: holder, queue, policy, state, token (claunch-0fm1r.1)."""
+    return json_response(await _locks_view(request))
+
+
+async def h_locks_key(request: web.Request) -> web.Response:
+    """One key, one row per mesh that has it (claunch-0fm1r.6's lock card)."""
+    return json_response(await _locks_view(request, request.match_info["key"]))
+
+
+async def h_locks_force(request: web.Request) -> web.Response:
+    """A person takes a key from its holder: ``{mesh, key, reason}``."""
+    body = await _json_body(request)
+    mesh = str(body.get("mesh") or "")
+    key = str(body.get("key") or "")
+    if not mesh or not key:
+        return json_error(400, "'mesh' and 'key' required")
+    result = await _mesh_mgr(request).lease_by_user(
+        mesh, "force_release", key, reason=str(body.get("reason") or ""),
     )
     return json_response(result)
 
@@ -15968,6 +16020,7 @@ async def h_peer_ops_lease(request: web.Request) -> web.Response:
         str(body.get("holder") or ""),
         body.get("ttl"),
         str(body.get("note") or ""),
+        body.get("opts") if isinstance(body.get("opts"), dict) else None,
     )
     return json_response(result)
 

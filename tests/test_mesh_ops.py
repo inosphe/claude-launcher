@@ -381,7 +381,7 @@ def _dispatch_peer(mm: MeshManager, path: str, body: dict) -> dict:
         return mm.peer_lease_accept(
             body["mesh"], body["machine"], body["token"],
             body.get("op") or "", body.get("key") or "", body.get("holder") or "",
-            body.get("ttl"), body.get("note") or "",
+            body.get("ttl"), body.get("note") or "", body.get("opts"),
         )
     raise AssertionError(f"unexpected peer path {path!r}")
 

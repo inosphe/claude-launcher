@@ -354,3 +354,346 @@ def test_table_lists_leases_and_queues():
     assert row["key"] == UE and row["owner"] == "yusanghyun-D09"
     assert row["lease"]["holder"] == "w1" and row["token"] == 1
     assert [w["holder"] for w in row["waiters"]] == ["sched"]
+
+
+# --------------------------------------------------------------------------- #
+# B. through the mesh and the lock clock
+# --------------------------------------------------------------------------- #
+#  B1 bob (guest daemon) holds, alice queues; bob releases -> alice's terminal
+#     gets the grant notice (completion criterion 1)
+#  B2 a stall key bound to a live process is not handed on at expiry; once the
+#     process ends the waiter is granted it (completion criterion 2); a bind on
+#     another daemon's machine is cannot-tell and stays stalled
+#  B3 a stale token is refused through the mesh (completion criterion 3)
+#  B4 force_release: only the holder's parent, or a person
+#  B5 a holder whose session ended: its release key goes to the waiter
+#  B6 answers carry state / token / expires_in / next
+#  B7 GET /api/locks and /api/locks/<key>: columns, window holders, warnings
+import asyncio
+import os
+import subprocess
+import sys
+import time
+
+from claude_launcher.daemon import lease_clock
+from claude_launcher.daemon.harness import SessionDef
+from claude_launcher.daemon.mesh import MeshError, MeshManager
+
+from test_mesh_ops import _linked_pair, _manager, _register_py_harness, _wire
+
+
+class Sent:
+    """The plan_outbox stand-in: what was typed into which session."""
+
+    def __init__(self):
+        self.items = []
+
+    def __call__(self, session, key, kind, text):
+        self.items.append((session, kind, text))
+        return True
+
+    def to(self, session):
+        return [t for s, _, t in self.items if s == session]
+
+
+def _clock(mm, sent, **kw):
+    clock = lease_clock.LeaseClock(mm, deliver=sent, **kw)
+    mm.lease_sink = clock.dispatch
+    mm.lease_alive = clock.alive
+    return clock
+
+
+def test_mesh_queue_and_grant_notice(home, tmp_path):
+    _register_py_harness()
+    calls = []
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        sent = Sent()
+        clock = _clock(mm_a, sent)
+        key = "integration:milestone/sz-m1"
+        held = await mm_b.lease("m", "sb", "acquire", key, ttl=600)
+        assert held["state"] == "held" and held["token"] == 1
+        assert "release" in held["next"]
+        queued = await mm_a.lease("m", "sa", "acquire", key, wait=True)
+        assert queued["ok"] and queued["state"] == "queued" and queued["position"] == 1
+        assert "대기열 1번째" in queued["next"] and "bob" in queued["next"]
+        released = await mm_b.lease("m", "sb", "release", key)
+        assert released["granted_to"] == "alice"
+        assert released["next"] == "놓았습니다. 다음 보유자는 alice입니다."
+        [notice] = sent.to("sa")
+        assert notice.startswith(f"[claunch lock] m: {key} 를 이제 보유합니다(token 2")
+        assert "lease op=release" in notice
+        # the queued notice is the caller's own answer, nothing is typed for it
+        assert len(sent.items) == 1
+        assert mm_a.get("m").leases.get(key)["holder"] == "alice"
+        # the queue survives a reload of the authority
+        await mm_b.lease("m", "sb", "acquire", key, wait=True)
+        mm_a2 = MeshManager(mgr, settle=0.05, root=tmp_path / "meshA")
+        mm_a2.machine = "pcA"
+        mm_a2.load_all()
+        assert [w["holder"] for w in mm_a2.get("m").leases.waiters(key)] == ["bob"]
+        assert clock.undelivered == type(clock.undelivered)(maxlen=lease_clock.UNDELIVERED_KEEP)
+        await mm_a.shutdown()
+        await mm_b.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_stall_key_waits_for_the_bound_process(home, tmp_path):
+    _register_py_harness()
+    calls = []
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        sent = Sent()
+        clock = _clock(mm_a, sent, alive=lease_clock.make_alive(mm_a))
+        got = await mm_a.lease("m", "sa", "acquire", UE, ttl=60, bind={"pid": proc.pid})
+        assert got["on_expire"] == "stall"
+        assert got["lease"]["bind"]["machine"] == "pcA"
+        await mm_b.lease("m", "sb", "acquire", UE, wait=True)
+        mesh = mm_a.get("m")
+        later = time.time() + 61
+        clock.tick_mesh(mesh, now=later)
+        lease = mesh.leases.get(UE, now=later)
+        assert lease["holder"] == "alice" and lease["state"] == "stalled"
+        assert lease["alive"] is True
+        [notice] = sent.to("sa")
+        assert "멈춤(stalled)" in notice and "살아 있음" in notice
+        # bob is on pcB: its notice is kept as undelivered (relay is stage 5)
+        assert [u["to"] for u in clock.undelivered] == ["bob"]
+        proc.kill()
+        proc.wait()
+        clock.tick_mesh(mesh, now=later + 15)
+        assert mesh.leases.get(UE, now=later + 15)["holder"] == "bob"
+        await mm_a.shutdown()
+        await mm_b.shutdown()
+        await mgr.shutdown_all()
+
+    try:
+        asyncio.run(run())
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def test_bind_on_another_machine_is_cannot_tell(home, tmp_path):
+    _register_py_harness()
+    calls = []
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        sent = Sent()
+        clock = _clock(mm_a, sent, alive=lease_clock.make_alive(mm_a))
+        # bob's daemon fills in its own machine name
+        got = await mm_b.lease("m", "sb", "acquire", UE, ttl=60, bind={"pid": os.getpid()})
+        assert got["lease"]["bind"] == {"machine": "pcB", "pid": os.getpid()} or (
+            got["lease"]["bind"]["machine"] == "pcB")
+        alive = lease_clock.make_alive(mm_a)
+        assert alive({"machine": "pcB", "pid": os.getpid()}) is None
+        assert alive({"machine": "pcA", "pid": os.getpid()}) is True
+        mesh = mm_a.get("m")
+        later = time.time() + 61
+        clock.tick_mesh(mesh, now=later)
+        clock.tick_mesh(mesh, now=later + 3000)
+        lease = mesh.leases.get(UE, now=later + 3000)
+        assert lease["state"] == "stalled" and lease["alive"] is None
+        await mm_a.shutdown()
+        await mm_b.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_stale_token_through_the_mesh(home, tmp_path):
+    _register_py_harness()
+    calls = []
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        first = await mm_b.lease("m", "sb", "acquire", "k")
+        await mm_b.lease("m", "sb", "release", "k")
+        second = await mm_b.lease("m", "sb", "acquire", "k")
+        assert (first["token"], second["token"]) == (1, 2)
+        stale = await mm_b.lease("m", "sb", "renew", "k", token=1)
+        assert stale["ok"] is False and stale["state"] == "stale"
+        assert "token" in stale["next"]
+        stale = await mm_b.lease("m", "sb", "release", "k", token=1)
+        assert stale["ok"] is False and stale["stale"] is True
+        check = await mm_a.lease("m", "sa", "check", "k", token=1)
+        assert check["valid"] is False and check["current_token"] == 2
+        assert "멈추세요" in check["next"]
+        assert (await mm_a.lease("m", "sa", "check", "k", token=2))["valid"] is True
+        assert (await mm_b.lease("m", "sb", "release", "k", token=2))["released"] is True
+        await mm_a.shutdown()
+        await mm_b.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_force_release_only_by_parent_or_person(home, tmp_path):
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        mm = MeshManager(mgr, settle=0.05, root=tmp_path / "mesh")
+        _wire({"pcA": mm}, [])
+        for name, parent in (("sp", None), ("sc", "sp"), ("so", None)):
+            cwd = tmp_path / f"cwd_{name}"
+            cwd.mkdir()
+            mgr.create(SessionDef(name=name, harness="py", cwd=str(cwd), rows=80,
+                                  parent=parent))
+        mm.create("m")
+        await mm.join("m", "sp", handle="lead")
+        await mm.join("m", "sc", handle="kid")
+        await mm.join("m", "so", handle="other")
+        sent = Sent()
+        _clock(mm, sent)
+        await mm.lease("m", "sc", "acquire", "path:x")
+        await mm.lease("m", "so", "acquire", "path:x", wait=True)
+        with pytest.raises(MeshError, match="parent"):
+            await mm.lease("m", "so", "force_release", "path:x", reason="mine now")
+        out = await mm.lease("m", "sp", "force_release", "path:x", reason="kid is stuck")
+        assert out["released"] is True and out["granted_to"] == "other"
+        assert out["forced_by"] == "lead"
+        [forced] = sent.to("sc")
+        assert "lead가 강제로 해제" in forced and "kid is stuck" in forced
+        assert "이제 보유합니다" in sent.to("so")[0]
+        # a person may always
+        person = await mm.lease_by_user("m", "force_release", "path:x", reason="cleanup")
+        assert person["released"] is True and person["forced_by"] == "user"
+        with pytest.raises(MeshError):
+            await mm.lease_by_user("m", "acquire", "path:x")
+        await mm.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_ended_session_hands_its_key_to_the_waiter(home, tmp_path):
+    _register_py_harness()
+    calls = []
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        sent = Sent()
+        ended = set()
+        clock = _clock(mm_a, sent, session_ended=lambda s: s in ended)
+        await mm_a.lease("m", "sa", "acquire", "path:y")
+        await mm_a.lease("m", "sa", "acquire", UE, bind={"pid": os.getpid()})
+        await mm_b.lease("m", "sb", "acquire", "path:y", wait=True)
+        mesh = mm_a.get("m")
+        clock.tick_mesh(mesh)
+        assert mesh.leases.get("path:y")["holder"] == "alice"
+        ended.add("sa")
+        clock.tick_mesh(mesh)
+        assert mesh.leases.get("path:y")["holder"] == "bob"
+        # the stall key's bound process (this one) still runs: kept, stalled
+        assert mesh.leases.get(UE)["state"] == "stalled"
+        await mm_a.shutdown()
+        await mm_b.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_api_locks(home, tmp_path):
+    _register_py_harness()
+    calls = []
+
+    async def run():
+        from aiohttp.test_utils import TestClient, TestServer
+
+        from claude_launcher.daemon.api import build_app
+
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        mm_a.create("m2")
+        await mm_a.join("m2", "sx", handle="xavier")
+
+        class Window:
+            def status(self):
+                return {"holders": [{"grant_id": "g-1", "session": "sa", "cls": "targeted",
+                                     "label": "pytest", "pid": 11, "acquired_at": "t"}]}
+
+        app = build_app(mgr, "sekrit", started_at=time.monotonic(), mesh=mm_a)
+        # Only status() is read by the lock screen; the real window manager
+        # is not needed.
+        app["window"] = Window()
+        sent = Sent()
+        clock = _clock(mm_a, sent)
+        app["lease_clock"] = clock
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        auth = {"Authorization": "Bearer sekrit"}
+        try:
+            key = "integration:milestone/sz-m1"
+            await mm_a.lease("m", "sa", "acquire", UE, bind={"pid": os.getpid()}, note="build")
+            await mm_b.lease("m", "sb", "acquire", UE, wait=True)
+            await mm_a.lease("m", "sa", "acquire", key)
+            await mm_a.lease("m2", "sx", "acquire", key)
+            resp = await client.get("/api/locks", headers=auth)
+            assert resp.status == 200, await resp.text()
+            view = await resp.json()
+            assert view["columns"] == list(lease_clock.LOCK_COLUMNS)
+            rows = {(r["mesh"], r["key"]): r for r in view["locks"]}
+            ue = rows[("m", UE)]
+            assert ue["holder"] == "alice" and ue["owner"] == "yusanghyun-D09"
+            assert ue["on_expire"] == "stall" and ue["token"] == 1 and ue["state"] == "held"
+            assert [w["holder"] for w in ue["waiters"]] == ["bob"]
+            assert 0 < ue["expires_in"] <= 900
+            assert set(lease_clock.LOCK_COLUMNS) <= set(ue)
+            assert view["window"]["holders"][0]["grant_id"] == "g-1"
+            # the same key held in two meshes is warned about
+            [warning] = view["warnings"]
+            assert key in warning and "m:alice" in warning and "m2:xavier" in warning
+            # one key, one row per mesh
+            resp = await client.get(f"/api/locks/{key}", headers=auth)
+            one = await resp.json()
+            assert sorted(r["mesh"] for r in one["locks"]) == ["m", "m2"]
+            assert len(one["warnings"]) == 1
+            resp = await client.get(f"/api/locks/{UE}", headers=auth)
+            assert [r["key"] for r in (await resp.json())["locks"]] == [UE]
+            # a person's forced release
+            resp = await client.post("/api/locks/force-release", headers=auth,
+                                     json={"mesh": "m", "key": UE, "reason": "done"})
+            out = await resp.json()
+            assert out["released"] is True and out["granted_to"] == "bob"
+            resp = await client.post("/api/locks/force-release", headers=auth, json={})
+            assert resp.status == 400
+            # the old lease route takes the new arguments
+            resp = await client.post("/api/mesh/m/leases", headers=auth, json={
+                "actor": "sa", "op": "acquire", "key": UE, "wait": True})
+            assert (await resp.json())["state"] == "queued"
+        finally:
+            await client.close()
+            await mm_a.shutdown()
+            await mm_b.shutdown()
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_wait_timeout_and_unanswered_expiry_notices_say_what_to_do():
+    ev = {"event": "wait_timeout", "key": "k", "holder": "sched", "held_by": "w1"}
+    [(to, text)] = lease_clock.notices("m", ev)
+    assert to == "sched" and "다음 할 일" in text and "wait=true" in text and "w1" in text
+    ev = {"event": "expired", "key": "k", "holder": "w1", "unanswered": True,
+          "lease": {"token": 4}}
+    [(to, text)] = lease_clock.notices("m", ev)
+    assert "응답이 없어" in text and "다음 할 일" in text and "token 4" in text
+    ev = {"event": "stalled", "key": UE, "holder": "w1", "waiters": ["sched"],
+          "lease": {"token": 1, "bind": BIND, "alive": None}}
+    got = dict(lease_clock.notices("m", ev, arbiter="lead"))
+    assert set(got) == {"w1", "sched", "lead"}
+    assert "생존 미확인" in got["w1"] and "force_release" in got["lead"]
+    card = lease_clock.user_card_text("m", {"key": UE, "holder": "w1", "lease": {"token": 1}})
+    assert "claunch lock force-release" in card

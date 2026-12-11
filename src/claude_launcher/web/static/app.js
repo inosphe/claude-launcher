@@ -43683,8 +43683,66 @@ async function refreshWindow() {
     await refreshWindowBorrows();
     await refreshWindowDelayedSweeps();
     await refreshWindowPool();
+    await refreshWindowLocks();
   } catch { return; }   // api() owns auth and connection recovery
   if (windowPageOpen) renderWindow();
+}
+
+/* The mesh locks (claunch-0fm1r.1): GET /api/locks -- every mesh's keys with
+   holder, queue, expiry policy, state and token, shown next to the window
+   holders above. A daemon without the route answers 404 and the section is
+   left out. */
+let windowLocks = null;
+
+async function refreshWindowLocks() {
+  try {
+    const resp = await api("/api/locks");
+    if (!resp.ok) { windowLocks = null; return; }
+    const data = await resp.json().catch(() => null);
+    windowLocks = data && Array.isArray(data.locks) ? data : null;
+  } catch { /* api() owns auth and connection recovery */ }
+}
+
+function windowLocksSection(view) {
+  const box = el("section", "window-section window-locks");
+  box.dataset.morph = "children";
+  const head = el("div", "window-section-head");
+  head.appendChild(el("h3", null, "Locks"));
+  head.appendChild(el("span", "window-count", String(view.locks.length)));
+  box.appendChild(head);
+  box.appendChild(el("p", "wf-note",
+    "Keys granted by each mesh's authority daemon (claunch lock ls). Each " +
+    "mesh has its own lock table: the same key in two meshes does not " +
+    "exclude each other."));
+  for (const warning of view.warnings || []) {
+    box.appendChild(el("p", "window-lock-warning", warning));
+  }
+  if (!view.locks.length) box.appendChild(el("p", "wf-note", "no locks are held"));
+  for (const row of view.locks) {
+    const line = el("div", "window-entry window-lock");
+    line.dataset.key = `${row.mesh}/${row.key}`;
+    const waiters = (row.waiters || []).map((w) => w.holder).join(", ") || "-";
+    const alive = row.alive === true ? "alive" : row.alive === false ? "gone"
+      : row.state === "stalled" ? "cannot tell" : "";
+    line.appendChild(el("span", "window-lock-key", row.key));
+    line.appendChild(el("span", "window-lock-mesh", row.mesh + (row.owner ? ` @${row.owner}` : "")));
+    line.appendChild(el("span", "window-lock-holder", row.holder || "-"));
+    line.appendChild(el("span", `window-lock-state window-lock-${row.state || "free"}`,
+      row.state || "free"));
+    line.appendChild(el("span", "window-lock-left", windowSeconds(row.expires_in)));
+    line.appendChild(el("span", "window-lock-token", `token ${row.token || "-"}`));
+    line.appendChild(el("span", "window-lock-policy", row.on_expire || "-"));
+    line.appendChild(el("span", "window-lock-queue", `queue ${waiters}`));
+    if (alive) line.appendChild(el("span", "window-lock-alive", alive));
+    box.appendChild(line);
+  }
+  const missed = view.undelivered || [];
+  if (missed.length) {
+    box.appendChild(el("p", "wf-note",
+      `${missed.length} notice(s) for members on other daemons were not delivered ` +
+      "(cross-daemon delivery is a later stage)."));
+  }
+  return box;
 }
 
 function windowSeconds(value) {
@@ -46245,6 +46303,7 @@ function renderWindowInto(view) {
   if (windowBorrows.length) view.appendChild(windowBorrowsSection(windowBorrows));
   if (windowSweeps) view.appendChild(windowDelayedSweepsSection(windowSweeps));
   if (windowPool) view.appendChild(windowPoolSection(windowPool));
+  if (windowLocks) view.appendChild(windowLocksSection(windowLocks));
   if (windowCache.limits_control) {
     view.appendChild(windowLimitsSection(windowCache.limits_control));
   }

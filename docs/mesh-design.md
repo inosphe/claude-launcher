@@ -2297,15 +2297,40 @@ each handler scopes the call to the mesh the link belongs to.
 4. *Leases are granted by the authority.* A lock two daemons could each grant
    is no lock, so `peers[0]` — the daemon that already sequences every
    message — keeps the registry. A peer forwards `acquire`/`renew`/`release`
-   /`list` up its link like a send; the authority answers locally. The
-   registry is `key -> {holder, note, acquired_at, expires_at}`, persisted in
-   `leases.json` beside the roster so a restart does not silently free every
-   key mid-edit.
-5. *Every lease expires.* Default 15 minutes, cap 4 hours, renewable. The
-   holder may have been killed mid-edit, and a key held forever by a dead
-   session is the deadlock the primitive exists to prevent. A departed
-   member's leases go with it (`_drop_leases` on leave/kick), for the same
-   reason a rejoining handle does not inherit its predecessor's cut edges.
+   /`list`/`check`/`force_release` up its link like a send; the authority
+   answers locally. The registry is `key -> {holder, note, acquired_at,
+   expires_at, token, on_expire, bind, owner, state}` plus a FIFO queue per
+   key and a token counter per key, persisted in `leases.json` beside the
+   roster (a versioned document; the old flat map still loads) so a restart
+   does not silently free every key mid-edit or drop the queue.
+   A key's `@<machine>` suffix (`ue-heavy@pc1`) is recorded as its `owner`
+   and shown; the authority still decides it (claunch-0fm1r.1, decision
+   d-owner — moving the decision to that machine's daemon is stage 5).
+5. *Every lease expires.* Default 15 minutes, cap 1 hour, renewable; the
+   holder is told 10 minutes before (for a lease taken for longer than
+   that). The holder may have been killed mid-edit, and a key held forever
+   by a dead session is the deadlock the primitive exists to prevent. What an
+   expired lease does is its `on_expire`: `release` (the default) hands the
+   key on; `stall` (the default for `ue-heavy@*`) keeps it, `stalled`, while
+   the process or window grant it is bound to (`bind`) may still be running
+   — a build machine must not take the next job over a running one. A
+   stalled key moves on when the holder renews or releases it, when the bound
+   target is seen gone, or when the arbiter (the holder's parent; a person
+   always) force-releases it; a stall nobody settles for 10 minutes becomes a
+   user card. Only the authority's own machine can see a bound process, so a
+   bind on another machine is *cannot tell* and keeps the key stalled — it
+   never counts as dead. A member whose session ended (on the authority's
+   daemon) or who left the mesh loses its queue places and its `release`
+   keys; its `stall` keys follow the same bound-target rule
+   (`LeaseRegistry.holder_gone`, from `_drop_leases` and the lock clock).
+5a. *Queue and token.* `acquire` with `wait` joins the key's FIFO queue
+   instead of being refused; the first waiter is granted the key the moment
+   it is given back, and a `[claunch lock]` notice is typed into its
+   terminal (`daemon/lease_clock.py`, through `plan_outbox`; a member on
+   another daemon is not told until the relay of stage 5 and the notice is
+   listed as undelivered). Every grant takes the key's next token (never
+   reused); `renew`/`release` with a stale token are refused and `check`
+   says whether a token is still the current grant (fencing).
 6. *A refusal is an answer, not an error.* `acquire` on a key somebody else
    holds returns `ok: false` with `held_by`, the note they left, and the
    deadline — the caller's next move is to wait, message them, or pick
@@ -2321,9 +2346,9 @@ each handler scopes the call to the mesh the link belongs to.
 | layer | file | git | lease |
 |---|---|---|---|
 | peer (link-token auth) | `POST /peer/ops/file` | `POST /peer/ops/git` | `POST /peer/ops/lease` (authority only) |
-| local API (`actor` = calling session) | `POST /api/mesh/{m}/ops/file` | `POST /api/mesh/{m}/ops/git` | `GET`/`POST /api/mesh/{m}/leases` |
+| local API (`actor` = calling session) | `POST /api/mesh/{m}/ops/file` | `POST /api/mesh/{m}/ops/git` | `GET`/`POST /api/mesh/{m}/leases`; every mesh: `GET /api/locks`, `GET /api/locks/<key>`, `POST /api/locks/force-release` (a person) |
 | MCP (`claunch-mesh`) | `peer_file` | `peer_git` | `lease` |
-| CLI | `claunch mesh ops file M MEMBER PATH` | `claunch mesh ops git M MEMBER OP …` | `claunch mesh lease M acquire\|renew\|release\|ls KEY` |
+| CLI | `claunch mesh ops file M MEMBER PATH` | `claunch mesh ops git M MEMBER OP …` | `claunch mesh lease M acquire\|renew\|release\|ls KEY`; `claunch lock ls\|acquire\|renew\|release\|check\|force-release` |
 
 `MeshManager.ops_file` / `ops_git` resolve the caller by session, the target
 through `resolve_peer`, check the graph, and either read locally (`mesh_ops.read_file` /
@@ -2346,8 +2371,10 @@ board (the board is a repository file; a `doc` issue is still the way to
 share a rule, and a member on the other machine still gets the bundle by
 message — see the worker stance). Multi-hop: a member reads the checkouts of
 members it is linked to, on daemons its daemon is linked to, and nothing
-routes further. A web view of leases — the CLI `ls` and the MCP `lease
-list` are the readers for now.
+routes further. Mutual exclusion across meshes: each mesh has its own lock
+table, so the same physical resource locked in two meshes is not exclusive —
+`claunch lock ls` and the Window page's Locks section warn when one key is
+held in more than one mesh at once (claunch-0fm1r.1).
 
 ## Addressing a peer, and knowing which daemon it is on (phase 13 — implemented)
 
