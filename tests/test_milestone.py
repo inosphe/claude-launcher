@@ -594,14 +594,14 @@ def _export_row(iid, *, status="open", deps=(), created="2026-01-01T00:00:00Z", 
 
 def test_export_rows_become_the_rows_show_answers_edge_by_edge():
     """Each nested row is the other issue's brief: a closed blocker keeps
-    its status, an edge to an issue the board does not hold is left out as
-    ``show`` leaves it out, and the dependents are the same edges read from the other end, in the
+    its status, an edge to another board's issue (``external:``) is left out
+    as ``show`` leaves it out, and the dependents are the same edges read from the other end, in the
     order those issues were made."""
     rows = [_export_row("E", type="epic", created="2026-01-01T00:00:01Z"),
             _export_row("old", status="closed", created="2026-01-01T00:00:02Z"),
             _export_row("s2", deps=[("E", "parent-child")], created="2026-01-01T00:00:04Z"),
             _export_row("s1", deps=[("E", "parent-child"), ("old", "blocks"),
-                                    ("other-x1", "blocks")], created="2026-01-01T00:00:03Z"),
+                                    ("external:other:x1", "blocks")], created="2026-01-01T00:00:03Z"),
             {"_type": "memory", "id": "m1"}]
     listed, shown = milestone.show_rows_from_export(rows)
     assert [r["id"] for r in listed] == ["E", "old", "s2", "s1"]
@@ -621,6 +621,21 @@ def test_export_rows_become_the_rows_show_answers_edge_by_edge():
         ("s1", "blocks")]
     assert "dependencies" not in shown["E"] and "parent" not in shown["E"]
     assert shown["E"]["dependent_count"] == 2
+
+
+def test_a_row_whose_dependency_the_export_left_out_is_read_by_show():
+    """The export leaves out a message (wisp) that ``show`` still lists as a
+    dependency, and writes a gate that ``list --all`` leaves out (bd 1.3.4,
+    review of claunch-nczcp): the row that depends on the missing issue is
+    not answered from the export, and the gate is shown but not listed."""
+    rows = [_export_row("E", type="epic"),
+            _export_row("g", type="gate"),
+            _export_row("s1", deps=[("E", "parent-child"), ("g", "blocks")]),
+            _export_row("s2", deps=[("E", "parent-child"), ("bd-wisp-1", "blocks")])]
+    listed, shown = milestone.show_rows_from_export(rows)
+    assert [r["id"] for r in listed] == ["E", "s1", "s2"]
+    assert sorted(shown) == ["E", "g", "s1"]
+    assert [d["id"] for d in shown["s1"]["dependencies"]] == ["E", "g"]
 
 
 class ExportBoard(BulkBoard):
@@ -680,6 +695,22 @@ def test_a_loaded_snapshot_answers_every_read_and_lists_from_the_export():
     plain = milestone_board(board=CountingBoard())
     assert st == milestone.state(plain, NAME)
     assert rows == milestone.scope_rows(milestone_board(board=CountingBoard()), NAME)
+
+
+def test_scopes_the_export_cannot_answer_are_read_by_the_bulk_show():
+    n = milestone.EXPORT_MIN_IDS
+    b = _wide(n, ExportBoard())
+    real = b.export_rows
+
+    def export_rows():
+        listed, shown = real()
+        del shown["s3"], shown["s7"]
+        return listed, shown
+    b.export_rows = export_rows
+    rows = milestone.scope_rows(b, NAME)
+    assert [c for c in b.calls if c[0] in ("export", "show", "show_many")] == [
+        ("show", "E"), ("export",), ("show_many", ("s3", "s7"))]
+    assert rows == milestone.scope_rows(_wide(n, CountingBoard()), NAME)
 
 
 def test_cli_board_export_reads_a_scratch_file_and_removes_it(monkeypatch, tmp_path):

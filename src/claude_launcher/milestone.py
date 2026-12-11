@@ -210,6 +210,11 @@ EXPORT_MIN_IDS = 40
 #: brief rows carry no timestamps of their own.
 _BRIEF_DATE = "0001-01-01T00:00:00Z"
 
+#: Issue types ``bd export`` writes and ``list --all`` leaves out (bd 1.3.4,
+#: measured on an empty board in review of claunch-nczcp): a gate is in the
+#: export and not in the list, so a label read over the export would add it.
+_LIST_HIDDEN_TYPES = frozenset({"gate"})
+
 
 def _brief(row: dict, iid: str, kind: str) -> dict:
     """One nested row as ``show --brief-deps`` writes it: the other issue's
@@ -236,19 +241,29 @@ def show_rows_from_export(rows: List[dict]) -> Tuple[List[dict], Dict[str, dict]
     ``epic_closeable``, which no reader uses either. The dependencies keep
     the export's order: the order ``show`` gives them follows no field of
     the rows (measured on 34 rows of this repository's board), and only the
-    order of a move's ``dep remove`` steps reads it."""
-    listed: List[dict] = []
+    order of a move's ``dep remove`` steps reads it.
+
+    The export and the board's other reads do not hold the same issues
+    (bd 1.3.4): the export leaves out a message (wisp) that ``show`` still
+    lists as a dependency, and writes a gate that ``list --all`` leaves out.
+    So a row with a dependency on a local issue the export does not hold is
+    not answered here -- it is left out of the second map, and the caller
+    reads it with ``show`` -- and the ``list`` rows leave out the types in
+    :data:`_LIST_HIDDEN_TYPES`. An issue the export leaves out that depends
+    on another is not seen at all: that one's ``dependents`` may lack it."""
+    exported: List[dict] = []
     for r in rows:
         if not isinstance(r, dict) or not r.get("id") or r.get("_type", "issue") != "issue":
             continue
         row = dict(r)
         row.pop("_type", None)
-        listed.append(row)
-    by_id = {str(r["id"]): r for r in listed}
+        exported.append(row)
+    listed = [r for r in exported if r.get("issue_type") not in _LIST_HIDDEN_TYPES]
+    by_id = {str(r["id"]): r for r in exported}
     # ``show`` lists the dependents in the order those issues were
     # created (bd 1.3.4); the id breaks a tie.
     held: Dict[str, List[Tuple[str, str, dict]]] = {}
-    for r in listed:
+    for r in exported:
         for d in r.get("dependencies") or []:
             if isinstance(d, dict) and d.get("depends_on_id"):
                 held.setdefault(str(d["depends_on_id"]), []).append(
@@ -256,7 +271,7 @@ def show_rows_from_export(rows: List[dict]) -> Tuple[List[dict], Dict[str, dict]
                      _brief(r, str(r["id"]), str(d.get("type") or ""))))
     shown: Dict[str, dict] = {}
     for iid, r in by_id.items():
-        deps, parent, edges = [], None, 0
+        deps, parent, edges, unseen = [], None, 0, False
         for d in r.get("dependencies") or []:
             if not isinstance(d, dict) or not d.get("depends_on_id"):
                 continue
@@ -266,12 +281,17 @@ def show_rows_from_export(rows: List[dict]) -> Tuple[List[dict], Dict[str, dict]
                 # ``show`` joins each edge to the issue it names and leaves
                 # out one the board does not hold (``external:<project>:...``,
                 # measured with bd 1.3.4) from the list -- its count still
-                # counts it.
+                # counts it. A local id the export left out is one the board
+                # does hold: ``show`` lists it, so this row is not answered.
+                if not other.startswith("external:"):
+                    unseen = True
                 continue
             deps.append(_brief(by_id[other], other, kind))
             if kind == "parent-child" and parent is None:
                 parent = other
-        dependents = [b for _at, _id, b in sorted(held.get(iid, []), key=lambda t: t[:2])]
+        if unseen:
+            continue
+        dependents =[b for _at, _id, b in sorted(held.get(iid, []), key=lambda t: t[:2])]
         row = {**r, "dependencies": deps, "dependency_count": edges,
                "dependent_count": len(dependents)}
         if dependents:
