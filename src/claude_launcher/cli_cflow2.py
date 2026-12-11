@@ -326,6 +326,73 @@ def _refuse_own_session(cwd: Optional[str], scope: Optional[str], what: str) -> 
             f"session, or use the web UI")
 
 
+#: ``claunch cflow2 find`` exit codes: a run found, none on this daemon, and
+#: the lookup itself failed (no daemon, an API error) -- kept apart so a
+#: script does not read "the daemon is down" as "no such run".
+FIND_FOUND, FIND_NONE, FIND_ERROR = 0, 1, 2
+
+
+def _find_lines(answer: dict) -> List[str]:
+    """``claunch cflow2 find``'s human answer."""
+    out: List[str] = []
+    searched = answer.get("searched") or {}
+    for row in answer.get("matches") or []:
+        where = ", ".join(row.get("matched") or [])
+        head = f"{row.get('session')}  {row.get('workflow')}  run {row.get('run')}  " \
+               f"status {row.get('status')}  (matched: {where})"
+        out.append(head)
+        out.append(f"  scope:   {row.get('scope')}")
+        out.append(f"  cwd:     {row.get('cwd')}")
+        if row.get("archived"):
+            out.append(f"  archived: {row.get('archived')}")
+        active = ", ".join(row.get("active") or []) or "-"
+        current = ", ".join(row.get("current") or []) or "-"
+        out.append(f"  waiting: {active}  ({current})")
+        if row.get("owed"):
+            out.append(f"  owed:    {'; '.join(row.get('owed'))}")
+        last = row.get("last") or {}
+        if last:
+            out.append(f"  last:    [{last.get('ts')}] {last.get('event')} {last.get('detail') or ''}".rstrip())
+    if not answer.get("matches"):
+        out.append(str(answer.get("why") or "not on this daemon"))
+    else:
+        out.append(f"searched {searched.get('dirs', 0)} directories, "
+                   f"{searched.get('scopes', 0)} slots")
+    for cut in answer.get("truncated") or []:
+        place = cut.get("scope") or cut.get("cwd") or ""
+        out.append(f"truncated: {place} {cut.get('why')}".replace("  ", " "))
+    return out
+
+
+def _cmd_find(args: argparse.Namespace) -> int:
+    """Which run of this daemon an id names (claunch-ovb96)."""
+    from urllib.parse import urlencode
+
+    from . import daemon_client
+
+    query = str(args.id or "").strip()
+    if not query:
+        print("error: give a claunch run id or a gds6 run id (run.<id>)", file=sys.stderr)
+        return FIND_ERROR
+    try:
+        client, why = daemon_client.connect_with_diagnosis()
+        if client is None:
+            print(f"error: {daemon_client.unreachable_reason(why)}", file=sys.stderr)
+            return FIND_ERROR
+        answer = client.get("/api/cflow-watch/find?" + urlencode({"q": query}))
+    except Exception as exc:  # noqa: BLE001 -- any failure of the lookup itself
+        print(f"error: {exc}", file=sys.stderr)
+        return FIND_ERROR
+    if not isinstance(answer, dict):
+        print(f"error: unexpected answer {answer!r}", file=sys.stderr)
+        return FIND_ERROR
+    if args.json:
+        print(json.dumps(answer, ensure_ascii=False, indent=2))
+    else:
+        print("\n".join(_find_lines(answer)))
+    return FIND_FOUND if answer.get("matches") else FIND_NONE
+
+
 def _daemon_slots(scope: str) -> Optional[list]:
     """``GET /api/cflow2/slots``'s rows for ``scope``, or None when no daemon
     answered (the caller then answers this directory, as it always did)."""
@@ -1244,6 +1311,13 @@ def register(sub) -> None:
     q.add_argument("--cwd", default=None, help="directory (default: here)")
     q.add_argument("--json", action="store_true")
     q.set_defaults(func=_guarded(_cmd_slots))
+
+    q = csub.add_parser("find", help="which run of this daemon an id names: a claunch run "
+                        "id, or a gds6 run id (run.<id>) in a run's inputs or journal. "
+                        "Exit 0 found, 1 not on this daemon, 2 the lookup failed")
+    q.add_argument("id", help="a claunch run id (20261211-044139-be2864) or run.<id>")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=_cmd_find)
 
     q = scoped(csub.add_parser("journal", help="the run's event log"))
     q.add_argument("-n", type=int, default=None, help="last N events")

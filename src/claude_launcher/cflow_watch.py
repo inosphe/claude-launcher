@@ -18,6 +18,9 @@ subscription record and the terminal write (:mod:`..daemon.cflow_watch`).
 
 from __future__ import annotations
 
+import json
+import re
+import time
 from typing import Iterable, List, Optional, Sequence, Tuple
 
 from . import journal as journal_mod
@@ -106,15 +109,12 @@ def token(cwd: str, scope: str) -> str:
     return "|".join(parts)
 
 
-def _v2_slot(cwd: str, scope: str) -> Optional[dict]:
+def _v2_position(st, state: dict) -> Tuple[List[str], List[str]]:
+    """``(current, owed)`` of a v2 run: the titles of its active nodes, and
+    what a person owes it (a user choice, an approval). Shared by the watch
+    read (:func:`_v2_slot`) and the id lookup (:func:`find_runs`)."""
     from .cflow2 import ir as v2_ir, runtime as v2_runtime, store as v2_store
 
-    st = v2_store.RunStore(cwd, scope)
-    if not st.exists():
-        return None
-    state = st.load_state()
-    events = st.journal()
-    run = state.get("run_id")
     current: List[str] = []
     owed: List[str] = []
     try:
@@ -151,6 +151,19 @@ def _v2_slot(cwd: str, scope: str) -> Optional[dict]:
         if approval.get("monitor") == v2_store.RECOVERY_MONITOR:
             continue
         owed.append(f"{kind}: {approval.get('label') or approval.get('node') or ''}".strip())
+    return current, owed
+
+
+def _v2_slot(cwd: str, scope: str) -> Optional[dict]:
+    from .cflow2 import store as v2_store
+
+    st = v2_store.RunStore(cwd, scope)
+    if not st.exists():
+        return None
+    state = st.load_state()
+    events = st.journal()
+    run = state.get("run_id")
+    current, owed = _v2_position(st, state)
     return {
         "version": 2,
         "session": v2_store.session_of(scope) or scope,
@@ -535,3 +548,251 @@ def may_watch(descendant, connected, target: str, self_name: str) -> bool:
         return bool(connected(target))
     except Exception:  # noqa: BLE001
         return False
+
+
+# -- find a run by its id (claunch-ovb96) -----------------------------------
+#
+# ``runs`` needs the session's name. A person -- or a scheduler reading the
+# person's screen -- often has only an id: the claunch run id the dashboard
+# shows (``20261211-044139-be2864``), or the gds6 run id a workflow carries in
+# its inputs or journal (``run.8e95b82dbe77``). :func:`find_runs` walks the
+# directories the daemon knows and answers which run that is.
+#
+# Every cost has a constant ceiling, because the daemon answers this inside a
+# web request (claunch-3gvfu: a 45 s rebuild cut the request off). A run id is
+# matched against the live run's id and the archive directory names only (an
+# archived run is filed under its id, ``RunStore.archive``), so it reads no
+# journal. A gds6 id reads the inputs and the last FIND_JOURNAL_EVENTS events
+# of each run, and of the FIND_ARCHIVES latest archived runs per slot.
+# Whatever a ceiling left unread is named in ``truncated``.
+
+#: Journal events read from the end of each run for a gds6 id.
+FIND_JOURNAL_EVENTS = 2000
+#: Archived runs per slot whose contents a gds6 id is searched in (the
+#: latest ones; a run id is matched against every archive's name).
+FIND_ARCHIVES = 20
+#: Wall-clock budget of one lookup. Directories left when it runs out are
+#: skipped and named in ``truncated``.
+FIND_BUDGET_SECONDS = 10.0
+
+#: The prefix of a gds6 run id.
+GDS6_RUN_PREFIX = "run."
+
+#: Characters that continue an id: a token boundary is any other character.
+_ID_CHAR = r"A-Za-z0-9_\-"
+
+NOT_HERE = "not on this daemon"
+
+
+def query_kind(query: str) -> str:
+    """``gds6_run`` for a gds6 run id (``run.<hex>``), else ``run_id``."""
+    return "gds6_run" if str(query or "").startswith(GDS6_RUN_PREFIX) else "run_id"
+
+
+def token_pattern(query: str) -> "re.Pattern[str]":
+    """``query`` as a whole token: ``run.8e95b8`` must not match inside
+    ``run.8e95b82dbe77``. A dot after it ends the token only when no id
+    character follows (``run.ab.`` at the end of a sentence still matches)."""
+    return re.compile(
+        rf"(?<![{_ID_CHAR}.]){re.escape(query)}(?![{_ID_CHAR}]|\.[{_ID_CHAR}])")
+
+
+def _archive_groups(cwd: str) -> dict:
+    """This daemon's archived runs in ``cwd``, by slot name: ``{scope:
+    [run dirs, oldest first]}``. Read from ``.cflow2/archive/`` itself, the
+    layout :meth:`..cflow2.store.RunStore.archive` writes (one directory per
+    slot, one per run, named by the run id: name order is start order)."""
+    from .cflow2 import store as v2_store
+
+    root = v2_store.resolve_cwd(cwd) / v2_store.BASE_DIR / "archive"
+    out: dict = {}
+    try:
+        slots = [p for p in root.iterdir() if p.is_dir() and not p.is_symlink()]
+    except OSError:
+        return out
+    for slot in slots:
+        if not v2_store.is_own(slot.name):
+            continue
+        try:
+            runs = sorted(p for p in slot.iterdir() if p.is_dir())
+        except OSError:
+            continue
+        if runs:
+            out[slot.name] = runs
+    return out
+
+
+#: A whole claunch run id (``runtime`` builds it: UTC stamp + 6 hex).
+_RUN_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}")
+
+
+def _archive_is(name: str, run_id: str) -> bool:
+    """An archive directory holds ``run_id``: named by it, or by it plus the
+    ``-<n>`` the store adds when the name was taken (``RunStore.archive``).
+    The suffix is read only after a whole run id: ``20261211-044139`` must
+    not take ``20261211-044139-123456`` (an all-digit hex part) for a copy."""
+    if name == run_id:
+        return True
+    head, _, n = name.rpartition("-")
+    return head == run_id and n.isdigit() and bool(_RUN_ID.fullmatch(run_id))
+
+
+def _last_line(events: Sequence[dict]) -> Optional[dict]:
+    if not events:
+        return None
+    last = events[-1]
+    return {"ts": last.get("ts"), "event": last.get("event"), "detail": _detail(last)}
+
+
+def _found(st, state: dict, *, cwd: str, scope: str, archived: Optional[str],
+           where: List[str], tail: Sequence[dict]) -> dict:
+    from .cflow2 import store as v2_store
+
+    try:
+        current, owed = _v2_position(st, state)
+    except Exception:  # noqa: BLE001 - the identity still answers
+        current, owed = [], []
+    return {
+        "session": v2_store.session_of(scope) or scope,
+        "scope": scope,
+        "cwd": cwd,
+        "run": state.get("run_id"),
+        "workflow": state.get("workflow"),
+        "status": state.get("status"),
+        "round": state.get("round"),
+        "active": list(state.get("active") or []),
+        "current": current,
+        "owed": owed,
+        "updated": state.get("updated"),
+        "archived": archived,
+        "matched": where,
+        "last": _last_line(tail),
+    }
+
+
+def _search_run(st, pattern, limit: int) -> Tuple[Optional[dict], List[str], List[dict], bool]:
+    """Where ``pattern`` occurs in one run: ``(state, places, tail, cut)``.
+    ``cut`` is true when the journal holds more than ``limit`` events."""
+    state = st.load_state()
+    places: List[str] = []
+    inputs = (state.get("data") or {}).get("inputs")
+    if inputs and pattern.search(json.dumps(inputs, ensure_ascii=False, default=str)):
+        places.append("inputs")
+    tail = st.journal_tail(limit + 1) if limit > 0 else []
+    cut = len(tail) > limit
+    if cut:
+        tail = tail[1:]
+    for event in tail:
+        if pattern.search(json.dumps(event, ensure_ascii=False, default=str)):
+            places.append("journal")
+            break
+    return state, places, tail, cut
+
+
+def find_runs(cwds: Iterable[str], query: str, *,
+              journal_events: Optional[int] = None,
+              archives: Optional[int] = None,
+              budget: Optional[float] = None,
+              clock=time.monotonic) -> dict:
+    """The cflow2 runs of ``cwds`` that ``query`` names. Read-only.
+
+    ``query`` is a claunch run id (matched exactly against each slot's run
+    and its archives' names) or a gds6 run id ``run.<id>`` (matched as a
+    whole token in a run's inputs and its journal's last events). Only this
+    daemon's slots are read (:func:`..cflow2.store.is_own`).
+
+    The answer always carries ``searched`` -- the directories and slots read --
+    so an empty ``matches`` says what "not found" covered, and ``truncated``
+    names every run or directory a ceiling left unread.
+    """
+    from .cflow2 import store as v2_store
+
+    query = str(query or "").strip()
+    kind = query_kind(query)
+    limit = FIND_JOURNAL_EVENTS if journal_events is None else int(journal_events)
+    keep = FIND_ARCHIVES if archives is None else int(archives)
+    deadline = clock() + (FIND_BUDGET_SECONDS if budget is None else float(budget))
+    pattern = token_pattern(query) if kind == "gds6_run" else None
+    dirs = sorted({str(c) for c in cwds if c})
+    matches: List[dict] = []
+    truncated: List[dict] = []
+    read_dirs: List[str] = []
+    scopes_read = 0
+    archives_read = 0
+    for index, cwd in enumerate(dirs):
+        if clock() >= deadline:
+            truncated.append({"why": "time budget", "budget_s": budget if budget is not None
+                              else FIND_BUDGET_SECONDS, "skipped_dirs": dirs[index:]})
+            break
+        read_dirs.append(cwd)
+        try:
+            scopes = v2_store.list_scopes(cwd)
+        except Exception as exc:  # noqa: BLE001 - one unreadable directory
+            truncated.append({"cwd": cwd, "why": f"unreadable: {exc}"})
+            continue
+        live = [scope for scope in scopes if v2_store.is_own(scope)]
+        groups = _archive_groups(cwd)
+        scopes_read += len(set(live) | set(groups))
+        for scope in live:
+            st = v2_store.RunStore(cwd, scope)
+            try:
+                if kind == "run_id":
+                    state = st.load_state()
+                    if state.get("run_id") == query:
+                        matches.append(_found(st, state, cwd=cwd, scope=scope, archived=None,
+                                              where=["run_id"], tail=st.journal_tail(1)))
+                    continue
+                state, places, tail, cut = _search_run(st, pattern, limit)
+                if cut:
+                    truncated.append({"cwd": cwd, "scope": scope, "run": state.get("run_id"),
+                                      "why": f"journal read from its last {limit} events"})
+                if places:
+                    matches.append(_found(st, state, cwd=cwd, scope=scope, archived=None,
+                                          where=places, tail=tail))
+            except Exception as exc:  # noqa: BLE001 - one unreadable run
+                truncated.append({"cwd": cwd, "scope": scope, "why": f"unreadable: {exc}"})
+        # Archives are listed from the archive root itself: a slot whose last
+        # run was archived holds no live run and is not in list_scopes.
+        for scope, paths in sorted(groups.items()):
+            if kind == "run_id":
+                chosen = [p for p in paths if _archive_is(p.name, query)]
+            else:
+                if len(paths) > keep:
+                    truncated.append({"cwd": cwd, "scope": scope,
+                                      "why": f"{len(paths) - keep} older archived runs not read "
+                                             f"(the latest {keep} were)"})
+                chosen = paths[-keep:] if keep > 0 else []
+            for path in chosen:
+                old = v2_store.RunStore(cwd, scope)
+                old.dir = path
+                archives_read += 1
+                try:
+                    if kind == "run_id":
+                        matches.append(_found(old, old.load_state(), cwd=cwd, scope=scope,
+                                              archived=str(path), where=["archive"],
+                                              tail=old.journal_tail(1)))
+                        continue
+                    old_state, places, tail, cut = _search_run(old, pattern, limit)
+                except Exception as exc:  # noqa: BLE001 - one unreadable archive
+                    truncated.append({"cwd": cwd, "scope": scope, "archived": str(path),
+                                      "why": f"unreadable: {exc}"})
+                    continue
+                if cut:
+                    truncated.append({"cwd": cwd, "scope": scope, "archived": str(path),
+                                      "why": f"journal read from its last {limit} events"})
+                if places:
+                    matches.append(_found(old, old_state, cwd=cwd, scope=scope,
+                                          archived=str(path), where=places, tail=tail))
+    searched = {"dirs": len(read_dirs), "cwds": read_dirs, "scopes": scopes_read,
+                "archives": archives_read}
+    answer = {"query": query, "kind": kind, "matches": matches,
+              "on_this_daemon": bool(matches), "searched": searched, "truncated": truncated}
+    if not matches:
+        answer["why"] = (
+            f"{NOT_HERE}: no cflow2 run here has {query!r} "
+            f"({'as its run id or an archive name' if kind == 'run_id' else 'in its inputs or journal'}); "
+            f"read {len(read_dirs)} of {len(dirs)} directories, {scopes_read} slots, "
+            f"{archives_read} archived runs. A run in a directory no live session or "
+            "sessionless run of this daemon holds is not searched"
+            + ("; some reads were cut short, see truncated" if truncated else ""))
+    return answer

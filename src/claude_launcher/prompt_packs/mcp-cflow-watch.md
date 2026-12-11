@@ -1,6 +1,6 @@
 ---
 title: MCP — cflow watch
-description: How to use the runs/subscribe/unsubscribe/subscriptions tools — follow another session's cflow run by cursor instead of asking it for a status report, and recover what a missed delivery carried.
+description: How to use the runs/subscribe/unsubscribe/subscriptions/run_find tools — follow another session's cflow run by cursor instead of asking it for a status report, and recover what a missed delivery carried.
 ---
 ## Watching another session's run (runs / subscribe family)
 
@@ -26,6 +26,34 @@ be changed on either side.
 - `subscriptions` — your rows, with the event kinds, the stored cursor, since
   when, and the events the next delivery will carry (backfill, read-only).
   `unsubscribe` stops one and returns `removed: false` when there was none.
+
+### Finding a run by its id (run_find)
+
+`runs` needs the session's name. When all you have is an id -- the claunch run
+id a dashboard or a log shows (`20261211-044139-be2864`), or a gds6 run id
+(`run.8e95b82dbe77`) a workflow carries -- call `run_find(id=...)`. The same
+lookup is `claunch cflow2 find <id> [--json]` on the command line (exit 0
+found, 1 not on this daemon, 2 the lookup itself failed).
+
+- A claunch run id is matched exactly against each slot's live run and its
+  archived runs' directory names. A gds6 id is matched as a whole token
+  (`run.8e95b8` does not match `run.8e95b82dbe77`) in a run's `inputs` and the
+  last 2000 journal events, of the live run and the latest 20 archived runs
+  per slot. Runs of a workflow outside the package (a project or generated
+  definition) are found the same way.
+- Each match names `session`, `scope`, `cwd`, `run`, `workflow`, `status`,
+  `active` (the waiting instance, e.g. `round/rest@1293`), `current`, `owed`,
+  `archived` (a path when the match is an archived run), `matched` (where the
+  id was found) and `last` (the last journal line).
+- An empty `matches` is an answer: the run is **not on this daemon** within
+  what `searched` lists (the directories of its live sessions and sessionless
+  runs). A run whose session ended and whose directory no live session holds
+  is not searched; neither is another daemon's. `truncated` names every run or
+  directory a ceiling (journal length, archive count, a 10 s budget) left
+  unread -- read it before concluding.
+- No subtree or mesh check applies: the caller of an id lookup is usually one
+  that does not know the session. It answers where a run is and what it waits
+  on; following it is still `subscribe`, under that tool's rules.
 
 ### What you ever have to do
 
