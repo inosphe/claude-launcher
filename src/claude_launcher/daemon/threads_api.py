@@ -1776,6 +1776,11 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         # null when nothing is in the way, so a reader can tell "none" from a
         # daemon that does not answer the field.
         res["hold"] = hold_of(session)
+        # How many messages one delivery carries (claunch-lzqdw.1.1): the
+        # pane words the "skipped" chip's tooltip with it, so the number the
+        # chip quotes is the constant the carry uses and not a copy of it.
+        # An older daemon sends no such field and the pane drops the number.
+        res["carry_max"] = CARRY_MAX
         # The poll's answer carries a change cursor (claunch-8aw16.9): the pane
         # sends back the `rev` it holds and a poll that finds nothing changed
         # costs a short answer instead of the whole list. The cursor is

@@ -21,7 +21,11 @@
         holds exactly one row per message);
      5. a changed cursor moves the marker: drawn again with a later cursor, the
         session's marker is under the later message and no longer under the
-        earlier one.
+        earlier one;
+     6. the "skipped" marker's tooltip quotes the carry window the daemon
+        states (`carry_max` in the list answer, claunch-lzqdw.1.1): ten when
+        the daemon says ten, seven when it says seven, and no number at all
+        from a daemon that says nothing -- the pane keeps no copy of it.
 */
 const assert = require("node:assert/strict");
 const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
@@ -34,7 +38,7 @@ const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 const TYPES = { ".js": "application/javascript", ".css": "text/css", ".html": "text/html" };
 
-const state = { s2typed: 4 };
+const state = { s2typed: 4, carryMax: 10 };
 
 function thread() {
   return {
@@ -70,7 +74,10 @@ const server = http.createServer((req, res) => {
   if (url.pathname.startsWith("/api/")) {
     res.setHeader("Content-Type", "application/json");
     if (url.pathname === "/api/threads") {
-      return res.end(JSON.stringify({ open: 1, total: 1, threads: [thread()], guest_threads: [] }));
+      const answer = { open: 1, total: 1, threads: [thread()], guest_threads: [] };
+      // an older daemon states no carry window: the field is absent then
+      if (state.carryMax !== null) answer.carry_max = state.carryMax;
+      return res.end(JSON.stringify(answer));
     }
     if (url.pathname === "/api/threads/th-cursor1") return res.end(JSON.stringify(convo()));
     return res.end("{}");
@@ -107,7 +114,7 @@ async function mountAndRead(page) {
       bySeq[row.dataset.seq] = {
         marks: [...row.querySelectorAll(".th-cursor")].map((c) => ({
           text: c.textContent, skipped: c.classList.contains("th-cursor-skipped"),
-          colour: getComputedStyle(c).color,
+          colour: getComputedStyle(c).color, title: c.title,
         })),
         row: rect(row),
         strip: strip ? rect(strip) : null,
@@ -179,6 +186,25 @@ const names = (entry) => entry.marks.map((m) => m.text);
     assert.ok(names(second.bySeq["6"]).includes("▸ s2"), "s2's marker moved under message 6");
     assert.ok(!names(second.bySeq["4"]).includes("▸ s2"), "and left message 4");
     assert.equal(second.childCount, 6, "still one row per message");
+
+    // 6. the tooltip's number is the daemon's: read each time the list is read
+    const skippedTitle = (view) => view.bySeq["2"].marks.find((m) => m.skipped).title;
+    assert.ok(skippedTitle(second).includes("최신 10건 제한"),
+      `the tooltip quotes the stated window: ${skippedTitle(second)}`);
+    const titleOf = (needle) => page.waitForFunction((n) => {
+      const row = document.querySelector('#probe-host .th-messages .th-msg[data-seq="2"]');
+      const chip = row && row.querySelector(".th-cursor-skipped");
+      return !!chip && chip.title.includes(n);
+    }, needle, { timeout: HARNESS_TIMEOUT });
+    state.carryMax = 7;
+    await mountAndRead(page);
+    await titleOf("최신 7건 제한");
+    state.carryMax = null;
+    await mountAndRead(page);
+    await titleOf("최신 건수 제한");
+    const bare = await mountAndRead(page);
+    assert.ok(!/\d+건/.test(skippedTitle(bare)),
+      `a daemon that states no window leaves the number out: ${skippedTitle(bare)}`);
 
     assert.deepEqual(errors, [], "the page raised no errors");
     console.log("threads delivery cursor checks passed");

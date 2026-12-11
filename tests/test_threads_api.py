@@ -177,6 +177,17 @@ def test_user_opens_and_writes_and_the_session_is_told(tmp_path):
     run(tmp_path, scenario)
 
 
+def test_the_list_answer_states_how_many_messages_one_delivery_carries(tmp_path):
+    """claunch-lzqdw.1.1: the pane words the "skipped" marker's tooltip with
+    the carry window, so the list answer says it -- the constant itself, not a
+    number the pane has to copy."""
+    async def scenario(req, mgr):
+        await req("POST", "/api/threads", {"to": "s1", "title": "T", "text": "first"})
+        listed = await req("GET", "/api/threads?session=s1")
+        assert listed["carry_max"] == threads_api.CARRY_MAX
+    run(tmp_path, scenario)
+
+
 def test_a_read_pages_from_a_message_id(tmp_path):
     """claunch-ioter: the route takes the name a reader is given -- a
     message id -- where it used to take only the cursor behind it."""
