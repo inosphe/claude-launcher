@@ -156,6 +156,8 @@ const bubbleFire = (node, type = "click") => {
   const childGuests = [];
   const kinOf = {};   // owner -> {parent, children} the threadGuestKin hook answers
   const opened = [];   // [session, thread] the fork path asked app.js to open
+  const defer = [];
+  const runDeferred = () => { for (const fn of defer.splice(0)) fn(); };
   const ctx = vm.createContext({
     addEventListener: (type, fn, capture) => winKeys.push([type, fn, capture]),
     // app.js's hook (app.js claunchOpenThread): refresh the rail, then route
@@ -168,7 +170,10 @@ const bubbleFire = (node, type = "click") => {
     document, localStorage, console, JSON, Date, Map, Set, Error, Promise, mdInto,
     setInterval: (fn, ms) => { timers.push(fn); return timers.length; },
     clearInterval: (id) => { timers[id - 1] = null; },
-    setTimeout: () => 0,
+    // Deferred calls are queued, not dropped: the invite box puts its focus
+    // back with setTimeout, and whether that focus blocks a redraw is what
+    // the guests tests below watch (claunch-w5i49).
+    setTimeout: (fn) => { defer.push(fn); return defer.length; },
   });
   vm.runInContext(src, ctx);
   const P = vm.runInContext("ThreadsPane", ctx);
@@ -1526,17 +1531,32 @@ const bubbleFire = (node, type = "click") => {
     const gcalls = [];
     // What the next invite answers; null keeps the plain {added: true}.
     let dupGuest = null;
+    // The guests the daemon holds after the next invite (null: unchanged).
+    let seat = null;
+    // GET /api/threads/guest-presets waits on this until the harness lets it
+    // through: the first role editor of the page is built without the list
+    // (claunch-w5i49).
+    let openPresets = null;
     const gapi = async (p, opts = {}) => {
       gcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
       let doc = {};
       if (p.startsWith("/api/threads?session=")) doc = {session: "s2", threads: [own], guest_threads: [guestT], open: 1, agent_seq: 0};
-      else if (p === "/api/threads/guest-presets") doc = {presets: GUEST_PRESETS, default: "reviewer"};
+      else if (p === "/api/threads/guest-presets") {
+        if (openPresets) { const hold = openPresets; openPresets = null; await hold; }
+        doc = {presets: GUEST_PRESETS, default: "reviewer"};
+      }
       else if (p.endsWith("/brief")) doc = {thread: guestT, guest: "s2", changed: true, delivered: true};
       else if (p.startsWith("/api/threads/th-g?")) doc = {thread: guestT, messages: [
         {seq: 2, author: "agent", body: "plan A", at: "2026-10-20T00:00:00+00:00"},
         {seq: 3, author: "guest", guest: "s2", body: "try B", at: "2026-10-20T00:00:01+00:00"}]};
       else if (p.startsWith("/api/threads/th-o?")) doc = {thread: own, messages: []};
-      else if (p.endsWith("/guests")) doc = dupGuest || {thread: guestT, guest: "s3", added: true, delivered: true};
+      else if (p.endsWith("/guests")) {
+        const guest = JSON.parse(opts.body || "{}").guest;
+        doc = dupGuest || {thread: guestT, guest, added: true, delivered: true};
+        // `seat`: the guests the daemon holds after this invite, for the one
+        // invite whose answer is drawn without a reread (claunch-w5i49).
+        if (seat) doc = {thread: {...guestT, guests: seat}, guest, added: true, delivered: true};
+      }
       else if (p.endsWith("/remove")) doc = {thread: guestT, guest: "s2", removed: true};
       else if (p === "/api/shadows") doc = {shadows: [
         {machine: "pcB", session: "s29", meshes: [{mesh: "m", linked: true}]},
@@ -1567,17 +1587,39 @@ const bubbleFire = (node, type = "click") => {
     childGuest.fire("click");
     assert.equal(childGuests.at(-1).id, "th-g");
     assert.equal(childGuests.at(-1).session, "s1", "spawn under the thread owner even in a guest pane");
+    // The presets read is held from here on: the editor opened next is the
+    // first of the page, drawn before the list is in -- and the invite box
+    // takes the focus right after, which used to keep every redraw out
+    // (claunch-w5i49).
+    let letPresets = null;
+    openPresets = new Promise((r) => { letPresets = r; });
     gh.querySelector(".th-invite").fire("click");
     let ibox = gh.querySelector(".th-invite-input");
     assert.ok(ibox, "게스트 초대 opens a box");
-    // claunch-zh0l8: members of linked daemons are offered as session@machine
     await settle();
     ibox = gh.querySelector(".th-invite-input");
-    // The page's first editor is drawn before the presets arrive; once they
-    // do its brief holds the reviewer's words (claunch-c6uni review).
+    assert.ok(gcalls.some((c) => c[1] === "/api/threads/guest-presets"), "the box asks for the presets");
+    // The select says it is loading rather than standing empty, and is not
+    // offered for picking; the brief is still empty because its words are
+    // the presets'.
+    let sel0 = gh.querySelector(".th-brief-preset");
+    assert.deepEqual(sel0.querySelectorAll("option").map((o) => o.textContent), ["불러오는 중…"],
+                     "a select built without the presets says it is loading");
+    assert.ok(sel0.disabled, "and is not offered for picking");
+    runDeferred();   // the box's own focus, as a browser would run it
+    // The list lands while the box holds the focus: both the select and the
+    // brief fill in place, without the redraw render() would otherwise defer.
+    letPresets();
+    await settle();
+    const selFilled = gh.querySelector(".th-brief-preset");
+    assert.ok(!selFilled.disabled, "the select is live once the presets are read");
+    assert.deepEqual(selFilled.querySelectorAll("option").map((o) => o.value),
+                     ["reviewer", "investigator", "collaborator", "custom"],
+                     "the open editor's select is filled in place while the box has the focus");
     assert.equal(gh.querySelector(".th-brief-text").value, "Review only; s1 does the work.",
                  "the first editor of the page fills its brief when the presets arrive");
     assert.ok(gcalls.some((c) => c[1] === "/api/shadows"), "the box asks for the other daemons' members");
+    ibox = gh.querySelector(".th-invite-input");
     assert.equal(ibox.attrs.list, "th-invite-cands");
     assert.deepEqual(gh.querySelectorAll(".th-invite-cands option").map((o) => o.value), ["s29@pcB"],
                      "only a member of a linked daemon is offered");
@@ -1677,10 +1719,38 @@ const bubbleFire = (node, type = "click") => {
     sel.fire("change");
     assert.equal(gh.querySelector(".th-brief-text").value, "Work in your own worktree, never in s1's checkout.");
     let box = gh.querySelector(".th-invite-input");
+    seat = [{session: "s2", invited_by: "user"}, {session: "s5", invited_by: "user", role: "협업(직접 작업)"}];
+    // The write is slow and a redraw (a poll tick's) runs while it is out:
+    // the box keeps what it holds and the focus.
+    let openInvite = null;
+    inviteGate = new Promise((r) => { openInvite = r; });
     box.value = "s5";
     box.fire("input");
+    box.focus();
     box.fire("keydown", {key: "Enter"});
     await settle();
+    const typing = box;
+    runDeferred();
+    assert.equal(box.value, "s5", "a redraw mid-write keeps what the box holds");
+    assert.ok(document.activeElement === typing, "and the focus stays in it");
+    openInvite();
+    inviteGate = null;
+    await settle();
+    seat = null;
+    // claunch-w5i49: the answer drew the new guest at once. The box held the
+    // focus and puts it back after its own redraw (its deferred focus), and
+    // a redraw of the guests row while a field in it is focused used to be
+    // skipped whole -- the new chip stayed invisible until the person
+    // clicked another thread and came back.
+    runDeferred();
+    assert.deepEqual(gh.querySelectorAll(".th-guest-chip .th-guest-name").map((g) => g.textContent),
+                     ["s2", "s5"], "an invited guest is drawn while the invite box still has the focus");
+    assert.equal(gh.querySelector(".th-brief-text"), null, "and the box it answered closes");
+    // With the pane left alone, a poll tick and another redraw still show it.
+    runDeferred();
+    await settle();
+    assert.deepEqual(gh.querySelectorAll(".th-guest-chip .th-guest-name").map((g) => g.textContent),
+                     ["s2", "s5"], "the chip is still there after further redraws");
     assert.deepEqual(gcalls.filter((c) => c[1].endsWith("/guests")).at(-1),
                      ["POST", "/api/threads/th-g/guests", {guest: "s5", preset: "collaborator"}]);
     // Rewritten words go as the guest's own brief.
