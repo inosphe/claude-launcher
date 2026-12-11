@@ -63472,7 +63472,15 @@ function renderCflow2Into(box, data, ui, force = false) {
     // control is not an option of the ask -- `retry` says so in the payload.
     const shown = a.retry ? [...opts, { name: "retry", description:
       "put the question back to its candidates (e.g. a parent session that is available again)" }]
-      : opts;
+      : [...opts];
+    // claunch-17ytf: the person may hand the question to the run's spawn
+    // parent instead of answering it; the parent's silence or abstention
+    // brings it back here. `to_parent` names the parent when it is open.
+    if (a.to_parent) {
+      shown.push({ name: "to-parent", description:
+        `hand the question to the parent session ${a.to_parent}; ` +
+        "if it abstains or does not answer in time, it comes back to you" });
+    }
     const key = `${host}:ask:${a.instance}`;
     const presses = shown.map((o) => {
       const cls = o.name === "reframe" && q ? "cf2-reframe" : o.name === "decline" ? "" : "approve";
@@ -63505,6 +63513,8 @@ function renderCflow2Into(box, data, ui, force = false) {
         }
         const what = b.dataset.value === "retry"
           ? `Put the question of ${a.label || a.node} back to its candidates?`
+          : b.dataset.value === "to-parent"
+          ? `Hand the question of ${a.label || a.node} to the parent session ${a.to_parent}?`
           : `Answer '${b.dataset.value}' to ${a.label || a.node}?`;
         if (!confirm(what)) return;
         b.disabled = true;
@@ -63517,6 +63527,14 @@ function renderCflow2Into(box, data, ui, force = false) {
     const legend = cf2AnswerLegend(cf2AskLegendItems(opts, !!q));
     if (legend) card.appendChild(legend);
     yours.appendChild(card);
+  }
+  // claunch-17ytf: a question a person handed to the parent and the parent
+  // answered has no card any more; this note says who settled it and how.
+  for (const h of run.handed_answers || []) {
+    main.appendChild(el("p", "wf-note cf2-handed",
+      `${h.label || h.node}: parent ${h.by || h.parent} answered ` +
+      `'${h.decision}' (handed over by ${h.handed_by || "a person"})` +
+      (h.reason ? ` — ${h.reason}` : "")));
   }
   const limitCard = (lim, title, visitsKind) => {
     const card = cf2Card("limit", lim.label || lim.node, title);
