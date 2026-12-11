@@ -80476,6 +80476,8 @@ const NOTICE_SOURCES = [
     refresh: () => refreshKillGate(), row: noticeRowKill },
   { id: "adopt", label: "session adopt requests", gate: true,
     refresh: () => refreshAdoptGate(), row: noticeRowAdopt },
+  { id: "execute", label: "agent requests to run a person's action", gate: true,
+    refresh: () => refreshExecuteGate(), row: noticeRowExecute },
   { id: "broadcast", label: "agent messages to five or more sessions", gate: true,
     deadline: "expires as a refusal at its deadline (5 minutes): nothing is sent",
     refresh: () => refreshBroadcastGate(), row: noticeRowBroadcast },
@@ -83396,6 +83398,27 @@ function noticeRowKill(row, head, actions, rec) {
   ));
 }
 
+/* The panel's row for an execute request: the card's body and its two verbs. */
+function noticeRowExecute(row, head, actions, rec) {
+  head.appendChild(el("span", "notice-title", executeGateTitle(rec)));
+  row.appendChild(head);
+  executeGateBody(row, rec);
+  actions.appendChild(noticePanelButton(
+    "Approve", "approve", EXECUTE_GATE_APPROVE_TITLE,
+    async (btn) => {
+      await executeGatePost(rec, "approve", btn);
+      refreshExecuteGate();
+    }
+  ));
+  actions.appendChild(noticePanelButton(
+    "Reject", "clear", EXECUTE_GATE_REJECT_TITLE,
+    async (btn) => {
+      await executeGatePost(rec, "reject", btn);
+      refreshExecuteGate();
+    }
+  ));
+}
+
 /* The panel's row for an adopt request: the card's body and its two verbs. */
 function noticeRowAdopt(row, head, actions, rec) {
   head.appendChild(el("span", "notice-title", "session adopt requested: "));
@@ -86176,6 +86199,125 @@ async function refreshAdoptGate() {
   }
   for (const key of [...notices.keys()]) {
     if (key.startsWith(ADOPT_GATE_PREFIX) && !seen.has(key)) {
+      dismissNotice(key);
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* the execute gate: an agent asks for a person's action              */
+/* ------------------------------------------------------------------ */
+/* An agent's `claunch execute-request` (or the MCP execute_request tool)
+   files a request with daemon/execute_gate.py (claunch-8p9oy): an action
+   the permissions table keeps for a person, with the exact command it would
+   run. Nothing runs until a person answers here, and there is no deadline --
+   time never approves it. Approve makes the daemon run that command; the
+   result (exit, output, files and their sha256) is typed into the asking
+   session's terminal. The bell's history gets one row per request, the same
+   gateHistoryOpen path the restart card uses. */
+const EXECUTE_GATE_PREFIX = "execute-gate-";
+const EXECUTE_GATE_WAIT = "no deadline: waits until you answer — time never approves it";
+const EXECUTE_GATE_APPROVE_TITLE =
+  "the daemon runs the command shown, as you, and types the result into the asking session";
+const EXECUTE_GATE_REJECT_TITLE =
+  "nothing runs; the asking session is told no";
+
+function executeGateTitle(rec) {
+  return `action requested: ${rec.title || rec.action || "?"}` +
+    (rec.title && rec.action ? ` (${rec.action})` : "");
+}
+
+/* The card's and the panel row's body: who asks, the exact command, what it
+   does, and why the agent wants it. */
+function executeGateBody(node, rec) {
+  const sub = el("div", "notice-sub");
+  sub.appendChild(gateSessionLink(rec.session));
+  sub.appendChild(el("span", null, " asks to run it"));
+  const when = rec.requested_at ? new Date(rec.requested_at).getTime() : NaN;
+  if (!isNaN(when)) sub.appendChild(el("span", null, ` — asked at ${noticeStamp(when)}`));
+  node.appendChild(sub);
+  const cmd = el("div", "notice-sub gate-command");
+  cmd.appendChild(el("code", null, rec.command || "(no command)"));
+  node.appendChild(cmd);
+  if (rec.effects) node.appendChild(el("div", "notice-sub gate-effects", `effects: ${rec.effects}`));
+  node.appendChild(el(
+    "div", "notice-sub gate-reason", `reason: ${rec.reason || "(no reason given)"}`
+  ));
+  node.appendChild(el("div", "notice-sub gate-clock", EXECUTE_GATE_WAIT));
+}
+
+async function executeGatePost(rec, verb, btn) {
+  btn.disabled = true;
+  let resp;
+  let doc = {};
+  try {
+    resp = await api(`/api/execute-requests/${rec.id}/${verb}`, { method: "POST" });
+    doc = await resp.json().catch(() => ({}));
+  } catch {
+    btn.disabled = false;
+    return false;
+  }
+  if (!resp.ok) {
+    btn.disabled = false;
+    notify(`execute request ${rec.id}: ${verb} refused`, doc.error || `HTTP ${resp.status}`,
+      { source: "page", kind: "warn" });
+    return false;
+  }
+  return true;
+}
+
+async function refreshExecuteGate() {
+  const host = $("notices");
+  if (!host) return;
+  let body;
+  try {
+    body = await (await api("/api/execute-requests")).json();
+  } catch {
+    return;
+  }
+  const all = body && body.requests ? body.requests : [];
+  const pending = all.filter((r) => r.status === "pending");
+  gateHistorySync("execute", pending, all);
+  const seen = new Set();
+  for (const rec of pending) {
+    const key = EXECUTE_GATE_PREFIX + rec.id;
+    gateHistoryOpen(
+      "execute", String(rec.id), executeGateTitle(rec),
+      `${rec.session || "?"} asks to run: ${rec.command || "?"}`,
+      { session: rec.session }
+    );
+    if (gateCardAside("execute", rec.id)) continue;
+    seen.add(key);
+    const card = notices.get(key);
+    if (card && card.node.isConnected) continue;   // nothing on it changes
+    dismissNotice(key);
+    const node = el("div", "notice warn gate execute-gate");
+    node.appendChild(el("div", "notice-title", executeGateTitle(rec)));
+    executeGateBody(node, rec);
+    const actions = el("div", "gate-actions");
+    const approve = el("button", "wf-btn approve", "Approve");
+    const reject = el("button", "wf-btn clear", "Reject");
+    approve.title = EXECUTE_GATE_APPROVE_TITLE;
+    reject.title = EXECUTE_GATE_REJECT_TITLE;
+    approve.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      if (await executeGatePost(rec, "approve", approve)) dismissNotice(key);
+    });
+    reject.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      if (await executeGatePost(rec, "reject", reject)) dismissNotice(key);
+    });
+    actions.appendChild(approve);
+    actions.appendChild(reject);
+    actions.appendChild(gateAsideActions("execute", rec.id, key,
+      "close this card only — the request stays open with no deadline; the " +
+      "bell keeps it in the notification history"));
+    node.appendChild(actions);
+    noticeCardAdd(host, node, gateSeenAt("execute", rec.id));
+    notices.set(key, { node, timer: null });
+  }
+  for (const key of [...notices.keys()]) {
+    if (key.startsWith(EXECUTE_GATE_PREFIX) && !seen.has(key)) {
       dismissNotice(key);
     }
   }

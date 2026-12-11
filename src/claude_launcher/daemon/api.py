@@ -131,6 +131,7 @@ from . import mesh_roles
 from . import reposync_gate
 from . import resume_gate
 from . import kill_gate
+from . import execute_gate
 from . import adopt_gate
 from . import parent_notice
 from . import broadcast_gate
@@ -1109,6 +1110,15 @@ def build_app(
         notify=functools.partial(_deliver_to_session, manager),
         end=functools.partial(_kill_gate_end, app),
     )
+    #: The approval gate an agent's request to run a person's action waits
+    #: behind (claunch-8p9oy); see execute_gate. No deadline, kept on disk;
+    #: an approved action is run by the daemon and its result typed into the
+    #: asker's terminal.
+    app["execute_gate"] = execute_gate.ExecuteGate(
+        manager=manager,
+        path=execute_gate.path(),
+        notify=functools.partial(_deliver_to_session, manager),
+    )
     #: The approval gate an agent's adoption of a session outside its own
     #: subtree waits behind (claunch-v5cav.2); see adopt_gate. No deadline,
     #: kept on disk.
@@ -2072,6 +2082,16 @@ def build_app(
     r.add_get("/api/broadcast-requests", h_broadcast_requests_list)
     r.add_post("/api/broadcast-requests/{rid}/approve", h_broadcast_request_approve)
     r.add_post("/api/broadcast-requests/{rid}/reject", h_broadcast_request_reject)
+    # Agents' requests to run a person's action (claunch-8p9oy,
+    # :mod:`execute_gate`): filed by `claunch execute-request` and the MCP
+    # execute_request tool, answered from the web UI's notification card
+    # with no deadline by a person only; the daemon runs an approved one.
+    r.add_post("/api/execute-requests", h_execute_request_submit)
+    r.add_get("/api/execute-requests", h_execute_requests_list)
+    r.add_get("/api/execute-requests/{rid}", h_execute_request_get)
+    r.add_post("/api/execute-requests/{rid}/approve", h_execute_request_approve)
+    r.add_post("/api/execute-requests/{rid}/reject", h_execute_request_reject)
+    r.add_post("/api/execute-requests/{rid}/withdraw", h_execute_request_withdraw)
     r.add_get("/api/kill-requests", h_kill_requests_list)
     r.add_get("/api/kill-requests/{rid}", h_kill_request_get)
     r.add_post("/api/kill-requests/{rid}/approve", h_kill_request_approve)
@@ -14788,6 +14808,96 @@ async def h_adopt_request_withdraw(request: web.Request) -> web.Response:
         return json_error(exc.status, str(exc))
     if record is None:
         return json_error(409, "no pending adopt request with that id")
+    return json_response({"ok": True, "withdrawn": True, "request": record})
+
+
+def _execute_person_refusal(request: web.Request) -> Optional[web.Response]:
+    """A 403 when the request declares anything but a person: the asker and
+    the decider of an execute request must be different people
+    (:mod:`execute_gate`)."""
+    actor = actors.from_request(request)
+    if actor.get("kind") != actors.USER:
+        return json_error(
+            403, f"an execute request is answered by a person on the web UI's card; "
+                 f"refused to {actors.label(actor)}")
+    return None
+
+
+async def h_execute_request_submit(request: web.Request) -> web.Response:
+    """``POST /api/execute-requests`` ``{action, args, reason, request_id?}``:
+    an agent asks for a person's action. Nothing runs here: the request waits,
+    with no deadline, for a person's answer on the notification card."""
+    body = await _json_body(request)
+    actor = actors.for_request(request, body)
+    if actor.get("kind") != actors.AGENT or not actor.get("name"):
+        act = execute_gate.action(str(body.get("action") or ""))
+        return json_error(
+            400, "an execute request is an agent's ask for a person's action; a person "
+                 "runs the action directly"
+                 + (f" ({act.title})" if act is not None else ""))
+    try:
+        record = request.app["execute_gate"].submit(
+            session=actor["name"],
+            action_id=str(body.get("action") or ""),
+            args=body.get("args"),
+            reason=str(body.get("reason") or ""),
+            request_id=str(body.get("request_id") or ""),
+        )
+    except execute_gate.GateRefused as exc:
+        return json_error(exc.status, str(exc))
+    return json_response({**execute_gate.pending_reply(record), "request": record},
+                         status=200 if record.get("existing") else 202)
+
+
+async def h_execute_requests_list(request: web.Request) -> web.Response:
+    gate = request.app["execute_gate"]
+    return json_response({
+        "requests": gate.list(),
+        "actions": [a.describe() for a in execute_gate.actions().values()],
+    })
+
+
+async def h_execute_request_get(request: web.Request) -> web.Response:
+    record = request.app["execute_gate"].get(request.match_info["rid"])
+    if record is None:
+        return json_error(404, "no execute request with that id")
+    return json_response({"request": record})
+
+
+async def h_execute_request_approve(request: web.Request) -> web.Response:
+    refused = _execute_person_refusal(request)
+    if refused is not None:
+        return refused
+    record = request.app["execute_gate"].approve(request.match_info["rid"], decided_by="web")
+    if record is None:
+        return json_error(409, "no pending execute request with that id")
+    return json_response({"ok": True, "request": record})
+
+
+async def h_execute_request_reject(request: web.Request) -> web.Response:
+    refused = _execute_person_refusal(request)
+    if refused is not None:
+        return refused
+    record = request.app["execute_gate"].reject(request.match_info["rid"], decided_by="web")
+    if record is None:
+        return json_error(409, "no pending execute request with that id")
+    return json_response({"ok": True, "request": record})
+
+
+async def h_execute_request_withdraw(request: web.Request) -> web.Response:
+    """The asking session takes its request back; only the asker may."""
+    body = await _json_body(request)
+    actor = actors.for_request(request, body)
+    session = str(actor.get("name") or body.get("session") or "").strip()
+    if not session:
+        return json_error(400, "session (the withdrawing asker) is required")
+    try:
+        record = request.app["execute_gate"].withdraw(
+            request.match_info["rid"], session=session)
+    except execute_gate.GateRefused as exc:
+        return json_error(exc.status, str(exc))
+    if record is None:
+        return json_error(409, "no pending execute request with that id")
     return json_response({"ok": True, "withdrawn": True, "request": record})
 
 
