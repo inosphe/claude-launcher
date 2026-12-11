@@ -741,6 +741,11 @@ planner 의 `repo` 가 아닐 때(다른 호스트) 작업 브랜치를 먼저 p
 - 워커 호스트에 로컬 `.beads` 가 남아 있으면 `claunch beads` 와 데몬이 경고를 낸다(claunch-h4w6m).
   그 사본은 쓰이지 않는다. `claunch beads --local <읽기>` 로만 읽을 수 있다(`export` 포함). 보드
   호스트로 옮기는 절차는 `docs/beads-shared-server-migration.md` 6절(「Dump local → <host>」)이다.
+  `--local` 은 첫 동사 앞에서만 플래그로 읽힌다. 동사 뒤에 온 `--local`(코멘트 본문 등)은 그대로
+  bd 에 전달되고, `beads.remote` 가 없는 호스트에서도 같다.
+- 원격 보드 호출의 출력은 `--json` 을 주지 않아도 JSON 이다(`cli_beads.run_remote`, relay 가 JSON 만
+  돌려준다). 워커 호스트에서 사람이 `claunch beads comment ...` 같은 명령을 치면 로컬 보드에서 보던
+  텍스트 출력 대신 JSON 이 나온다.
 - 쓰기의 작성자: 보드 호스트의 relay 는 쓰기의 actor 와 코멘트 author 를 **호출을 받아 준 머신 이름**
   으로 기록한다(`beads_relay._with_actor`). 호출한 세션 이름은 보드 호스트에 전달되지 않는다. milestone
   은 bd 의 author 를 읽지 않고 코멘트 본문의 `(by <세션>)`(`--by`, 기본 `CLAUNCH_SESSION`)으로 작성

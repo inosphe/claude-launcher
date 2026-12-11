@@ -142,6 +142,41 @@ def test_local_reads_this_machines_copy_and_refuses_a_write(remote_board):
                       cwd=str(remote_board["root"]))
 
 
+@pytest.mark.parametrize("args, local, rest", [
+    (["--local", "export"], True, ["export"]),
+    (["--json", "--local", "list"], True, ["--json", "list"]),
+    (["--actor", "s1", "--local", "show", "sz-1"], True, ["--actor", "s1", "show", "sz-1"]),
+    # from the subcommand on, the word is the subcommand's
+    (["comments", "add", "sz-1", "--local"], False, ["comments", "add", "sz-1", "--local"]),
+    (["create", "--local", "--type", "task"], False, ["create", "--local", "--type", "task"]),
+    (["--", "--local"], False, ["--", "--local"]),
+    (["comments", "add", "sz-1", "--", "--local"], False,
+     ["comments", "add", "sz-1", "--", "--local"]),
+])
+def test_local_is_read_only_before_the_subcommand(args, local, rest):
+    assert cli_beads.take_local_flag(args) == (local, rest)
+
+
+def test_a_local_word_after_the_subcommand_reaches_bd_on_a_host_without_remote(
+        remote_board, monkeypatch):
+    """i1: with no beads.remote the argv bd receives is what was typed --
+    a comment body that is exactly ``--local`` (after ``--``, as the
+    flag-shaped-text check asks) included."""
+    monkeypatch.setattr(beads_db, "remote_host", lambda name, doc=None: None)
+    assert cli_beads.run(["comments", "add", "sz-1", "--", "--local"],
+                         cwd=str(remote_board["root"])) == 0
+    assert remote_board["client"].posts == []
+    assert remote_board["launched"][-1][-2:] == ["--", "--local"]
+
+
+def test_a_local_word_after_the_subcommand_is_sent_to_the_remote_board(remote_board):
+    assert cli_beads.run(["comments", "add", "sz-1", "--local"],
+                         cwd=str(remote_board["root"])) == 0
+    assert remote_board["launched"] == []
+    ((_, body),) = remote_board["client"].posts
+    assert body["args"] == ["comments", "add", "sz-1", "--local"]
+
+
 # --------------------------------------------------------------------------- #
 # the daemon's half: POST /api/beads/remote/run
 # --------------------------------------------------------------------------- #

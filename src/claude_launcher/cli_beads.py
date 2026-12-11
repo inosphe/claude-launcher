@@ -3452,6 +3452,33 @@ LOCAL_READ_VERBS = ("list", "show", "search", "export", "count", "stats", "ready
                     "where", "comments", "dep")
 
 
+def take_local_flag(args: Sequence[str]) -> Tuple[bool, List[str]]:
+    """Whether ``args`` asks for ``--local``, and ``args`` without it.
+
+    The flag is read only where br's global options are read: before the
+    subcommand (:func:`call_subcommand`). From the subcommand on every word
+    is the subcommand's -- a comment body or a title that is exactly
+    ``--local`` reaches bd unchanged, on every host, whether or not
+    ``beads.remote`` is set."""
+    words = list(args or ())
+    local = False
+    i = 0
+    while i < len(words):
+        if words[i] == LOCAL_FLAG:
+            del words[i]
+            local = True
+            continue
+        rest = call_subcommand(words[i:])
+        used = len(words) - i - len(rest)
+        if used <= 0:
+            break
+        ended = "--" in words[i:i + used]
+        i += used
+        if ended:
+            break
+    return local, words
+
+
 def _local_read(args: Sequence[str]) -> bool:
     """Whether ``args`` only reads (what ``--local`` may run)."""
     verb = args[0] if args else ""
@@ -3593,9 +3620,7 @@ def run(args: List[str], cwd: Optional[str] = None, expected_db: Optional[str] =
     # Before the policy and before plan(): the long form is what both read
     # and what runs (BD_SHORTHANDS).
     args = expand_shorthand(args)
-    local = LOCAL_FLAG in args
-    if local:
-        args = [a for a in args if a != LOCAL_FLAG]
+    local, args = take_local_flag(args)
     ref = None
     if expected_db is not None:
         try:
