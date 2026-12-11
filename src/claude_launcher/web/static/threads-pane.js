@@ -823,6 +823,10 @@ function ThreadsPaneModule(deps) {
     for (const d of briefDrafts.values()) {
       if (d && d.auto && !d.text && d.preset && d.preset !== "custom") d.text = presetText(d.preset, d.owner);
     }
+    // The editor on screen, filled in place: render() leaves the guests row
+    // alone while the invite box holds the focus (typingIn), and the box is
+    // open exactly then (claunch-w5i49).
+    fillPresetSelects();
     if (host && (inviting || briefing)) { drawn.main = ""; render(); }
   }
 
@@ -849,6 +853,38 @@ function ThreadsPaneModule(deps) {
     return {preset: "custom", brief: text};
   }
 
+  /* Fill a role editor's select from the presets it was built without
+     (claunch-w5i49). The first editor of a page opens before
+     /api/threads/guest-presets answers, so it is built from an empty list and
+     the person sees a select with no options until the pane is redrawn -- and
+     the redraw is held back while the invite box holds the focus (typingIn).
+     This writes the options into the select that is on screen, in place, so
+     the list lands as soon as it is read. */
+  function fillPresetSelect(sel) {
+    if (!sel || !sel.classList || !sel.classList.contains("th-brief-preset")) return false;
+    const list = guestPresets || [];
+    if (!list.length) return false;
+    const key = sel.dataset ? sel.dataset.key : "";
+    const draft = briefDrafts.get(key);
+    const want = (draft && draft.preset) || "reviewer";
+    sel.replaceChildren(...list.map((p) => {
+      const o = node("option", "", p.label);
+      o.value = p.id;
+      if (p.summary) o.title = p.summary;
+      if (p.id === want) o.selected = true;
+      return o;
+    }));
+    sel.value = want;
+    sel.disabled = false;
+    return true;
+  }
+
+  /* Every role editor on screen that the presets can now fill. */
+  function fillPresetSelects() {
+    if (!host || !host.querySelectorAll) return;
+    for (const sel of host.querySelectorAll(".th-brief-preset")) fillPresetSelect(sel);
+  }
+
   /* The role editor under the invite box or a guest chip: a preset select
      and the brief it fills, which the person may rewrite. */
   function briefEditor(key, owner) {
@@ -857,7 +893,10 @@ function ThreadsPaneModule(deps) {
     if (!briefDrafts.has(key)) briefDrafts.set(key, draft);
     const wrap = node("div", "th-brief");
     const sel = node("select", "th-brief-preset");
+    sel.dataset.key = key;
     sel.title = "게스트의 역할 프리셋 — 고르면 아래 지시문이 그 문구로 바뀌고, 문구는 고칠 수 있습니다";
+    // Built from a list that may still be in flight; fillPresetSelect writes
+    // the options into this very node once it is read (claunch-w5i49).
     for (const p of guestPresets || []) {
       const o = node("option", "", p.label);
       o.value = p.id;
@@ -865,7 +904,18 @@ function ThreadsPaneModule(deps) {
       if (p.id === draft.preset) o.selected = true;
       sel.append(o);
     }
+    if (!(guestPresets || []).length) {
+      const o = node("option", "", "불러오는 중…");
+      o.value = draft.preset || "reviewer";
+      o.selected = true;
+      o.disabled = true;
+      sel.append(o);
+      sel.disabled = true;
+    }
     const area = node("textarea", "th-brief-text");
+    // Its key, so a redraw puts the focus back in this editor and not in
+    // another role editor that is open at the same time (claunch-w5i49).
+    area.dataset.key = key;
     area.rows = 4;
     area.placeholder = "게스트에게 줄 역할 지시문 (비우면 기본 역할: 리뷰·조언)";
     area.value = draft.text || "";
@@ -1257,12 +1307,40 @@ function ThreadsPaneModule(deps) {
   async function once(key, fn) {
     if (inflight.has(key)) return;
     inflight.add(key);
+    paintBriefButtons();
     render();
     try {
       await fn();
     } finally {
       inflight.delete(key);
+      // In place, not by a render: the invite box still holds the focus,
+      // and render() leaves the guests row alone while a field in it is
+      // typing -- which kept the button at 초대 중… / 저장 중… until the
+      // focus left (claunch-w5i49). Same shape as fillPresetSelect.
+      paintBriefButtons();
       render();
+    }
+  }
+
+  /* The buttons that show a role write as out: the invite box's 초대 (key
+     INVITE) and each guest chip editor's 역할 저장 (key `<tid>\0<guest>`).
+     Repainted in place, so the state moves whether or not a redraw is
+     allowed right now (claunch-w5i49). */
+  function paintBriefButtons() {
+    if (!host || !host.querySelectorAll) return;
+    const go = host.querySelector(".th-invite-go");
+    if (go) {
+      const busy = inflight.has(INVITE);
+      const want = busy ? "초대 중…" : "초대";
+      if (go.textContent !== want) go.textContent = want;
+      go.disabled = busy;
+    }
+    for (const save of host.querySelectorAll(".th-brief-save")) {
+      const key = (save.dataset && save.dataset.key) || "";
+      const busy = !!key && inflight.has(key);
+      const want = busy ? "저장 중…" : "역할 저장";
+      if (save.textContent !== want) save.textContent = want;
+      save.disabled = busy;
     }
   }
 
@@ -3714,7 +3792,7 @@ function ThreadsPaneModule(deps) {
     return top + shown >= height - SCROLL_SLACK;
   }
 
-  function renderConvo(main) {
+  function renderConvo(main, holdRow) {
     if (!convo) {
       // A chosen thread on its way, or a list not read yet: the half is
       // held with a loading line rather than an invitation to choose.
@@ -3850,7 +3928,18 @@ function ThreadsPaneModule(deps) {
     head.append(acts);
 
     let guests = null;
-    if ((t.guests || []).length || inviting === t.id || t.session !== name) {
+    // What the row shows, so a held row is dropped the moment it would be
+    // stale (a guest arrived, a role was saved, the invite box opened or
+    // closed). Without this the row would wait for the focus to move too --
+    // the same staleness the panel-wide skip caused, one node down.
+    const rowSig = JSON.stringify([t.guests || [], t.session, inviting === t.id, briefing,
+                                   (guestPresets || []).length, remoteCands, !!remote]);
+    // A focused select holds its row, not the panel (review, claunch-w5i49):
+    // the row that is on screen stays the very node, so the popup it owns is
+    // not closed by a redraw, and everything else still draws.
+    const heldRow = holdRow && main.querySelector ? main.querySelector(".th-guests") : null;
+    if (heldRow && heldRow._rowSig === rowSig) guests = heldRow;
+    else if ((t.guests || []).length || inviting === t.id || t.session !== name) {
       guests = node("div", "th-guests");
       // The owner is named first, ahead of every guest (claunch-4jub5): the
       // reader sees whose thread this is before the sessions it invited, and
@@ -3905,6 +3994,7 @@ function ThreadsPaneModule(deps) {
         const save = node("button", "term-btn th-brief-save", inflight.has(key) ? "저장 중…" : "역할 저장");
         save.type = "button";
         save.disabled = inflight.has(key);
+        save.dataset.key = key;
         save.addEventListener("click", () => saveBrief(t.id, editing.session, t.session));
         const cancel = node("button", "term-btn th-brief-cancel", "취소");
         cancel.type = "button";
@@ -3961,7 +4051,16 @@ function ThreadsPaneModule(deps) {
           b.addEventListener("click", () => invite(t.id, who, t.session));
           guests.append(b);
         }
-        setTimeout(() => box.focus(), 0);
+        // The name box takes the focus as the invite opens, and keeps it
+        // through a redraw of the row while it is typed into (claunch-w5i49).
+        // A person already in one of the row's fields is not moved: the row
+        // on screen is the previous one (this `guests` node is not attached
+        // yet), so the check reads the active element's class, not this node
+        // (review, claunch-w5i49). A box that holds a name and is not being
+        // typed in leaves the focus alone (the button it waits on says what
+        // is out).
+        const someoneIn = typeof document !== "undefined" && guestFieldName(main);
+        if (!box.value.trim() && !someoneIn) setTimeout(() => box.focus(), 0);
       }
     }
 
@@ -4117,7 +4216,32 @@ function ThreadsPaneModule(deps) {
     // started from, above the conversation and outside the message list, so
     // a thread opened with no first message still shows it.
     const fromBox = quoteBox(t);
-    if (keep) {
+    // Stamp what this row shows, so the next redraw can tell whether the row
+    // it is holding is still current.
+    if (guests) guests._rowSig = rowSig;
+    // A held row is attached already, and a browser drops the focus the
+    // moment a node leaves the document: neither branch below may take it
+    // out of the page -- not through `removeChild` and not through
+    // `replaceChildren` (review, claunch-w5i49, found with playwright: the
+    // harness's DOM has no focus loss, so it could not see this).
+    const held = !!guests && guests.parentNode === main;
+    if (held) {
+      // Everything but the held row (and the kept list, when it is kept) is
+      // replaced. Both are already in the page and must stay there, and the
+      // row is never moved -- only the head goes in front of it. The rest is
+      // put back in the same order the other branches use: links, quote and
+      // the older bar ABOVE the list, the composer below it (review,
+      // claunch-w5i49: appending them after a kept list put the links under
+      // the messages). `compose` is detached by the loop above, so it is
+      // re-attached first and then used as the anchor -- anchoring on it
+      // before that throws NotFoundError.
+      const stay = keep ? msgs : null;
+      for (const c of Array.from(main.childNodes)) if (c !== guests && c !== stay) main.removeChild(c);
+      main.insertBefore(head, guests);
+      main.append(compose);
+      if (!keep) main.insertBefore(msgs, compose);
+      for (const n of [links, fromBox, olderBar]) if (n) main.insertBefore(n, msgs);
+    } else if (keep) {
       // The kept list is never taken out of the page: a node that leaves
       // and comes back is laid out again whole.
       for (const c of Array.from(main.childNodes)) if (c !== msgs) main.removeChild(c);
@@ -4244,13 +4368,24 @@ function ThreadsPaneModule(deps) {
                                             replying.get(convo.id) || null]
                                            : ["none", current, !!list]);
     if (mainSig === drawn.main && main.firstChild) return;
-    if (typingIn(main.querySelector(".th-guests"))) return;
+    // The guests row is redrawn too (claunch-w5i49): a blanket skip here kept
+    // the chips and the role select frozen until the focus left the invite
+    // box, which for a person filling it in is a long time. A focused
+    // <select> is the exception, and only for the row -- the browser's own
+    // popup belongs to the node, and rebuilding it would close the list
+    // mid-pick. The rest of the panel draws: a select keeps the focus after
+    // its popup closes, so skipping the whole of render() here left the
+    // panel frozen for everyone who had just picked a role (review,
+    // claunch-w5i49: new messages stopped drawing until the focus moved).
+    // Text fields are redrawn and given their focus and caret back after.
+    const holdGuests = selectInGuests(main);
+    const guestsFocus = typingIn(main.querySelector(".th-guests")) ? guestFieldOf(main) : null;
     const oldTitleBox = main.querySelector(".th-rename-input");
     const titleFocused = !!oldTitleBox && document.activeElement === oldTitleBox;
     drawn.main = mainSig;
     const keep = main.querySelector(".th-compose textarea");
     const focused = keep && document.activeElement === keep;
-    renderConvo(main);
+    renderConvo(main, holdGuests);
     const box = main.querySelector(".th-compose textarea");
     if (box) fit(box);
     // The title box takes the focus when it opens and keeps it through a
@@ -4261,7 +4396,91 @@ function ThreadsPaneModule(deps) {
       titleBox.select?.();
     } else if (titleBox && titleFocused) titleBox.focus();
     else if (focused || (focusCompose && convo)) box?.focus();
+    else if (guestsFocus) restoreGuestField(main, guestsFocus);
     if (convo) focusCompose = false;
+  }
+
+  /* Whether the guests row's focused field is a select: a native popup is the
+     node's own, so the row is left alone while one has the focus. Reads the
+     row on screen -- during a redraw the new row is not attached yet. */
+  function selectInGuests(main) {
+    const a = typeof document !== "undefined" ? document.activeElement : null;
+    const row = main && main.querySelector ? main.querySelector(".th-guests") : null;
+    return !!a && !!row && row.contains(a) && a.tagName === "SELECT";
+  }
+
+  /* The class name of the guests-row field that has the focus, or "". The
+     row on screen is the previous one while a redraw is being prepared, so
+     this reads it from the DOM rather than from the node being built
+     (review, claunch-w5i49: `guests.contains()` saw false every time). */
+  function guestFieldName(main) {
+    const a = typeof document !== "undefined" ? document.activeElement : null;
+    const row = main && main.querySelector ? main.querySelector(".th-guests") : null;
+    if (!a || !row || !row.contains(a)) return "";
+    return String(a.className || "").trim();
+  }
+
+  /* What the person had in the guests row when a redraw began: the focused
+     field's class names and its draft key (the field's identity when two
+     editors are open -- the chip's and the invite box's), and its caret.
+     The DOM node itself is replaced by the redraw, so the node is not kept
+     (claunch-w5i49). */
+  function guestFieldOf(main) {
+    const a = typeof document !== "undefined" ? document.activeElement : null;
+    const row = main && main.querySelector ? main.querySelector(".th-guests") : null;
+    if (!a || !row || !row.contains(a)) return null;
+    const cls = String(a.className || "").trim();
+    if (!cls) return null;
+    let caret = null;
+    try { caret = [a.selectionStart, a.selectionEnd]; } catch { caret = null; }
+    return {cls, key: (a.dataset && a.dataset.key) || "", carets: caret};
+  }
+
+  /* The node under `root` whose dataset.key is `key`, by walking children
+     (class names are not enough: two role editors can be open). */
+  function findByKey(root, key) {
+    const stack = [root];
+    let guard = 0;
+    while (stack.length) {
+      if (++guard > 4000) return null;
+      const n = stack.pop();
+      if (!n) continue;
+      if (n.dataset && n.dataset.key === key) return n;
+      for (const c of n.childNodes || n.children || []) stack.push(c);
+    }
+    return null;
+  }
+
+  /* Put the focus and the caret back into the field the redraw rebuilt. The
+     box was built from the drafts, which hold what was typed, so the text is
+     there already. A keyed field is found by its key first: two role editors
+     can be open (a guest chip's and the invite box's), and a class-name
+     lookup returns the first one in the document (review, claunch-w5i49). */
+  function restoreGuestField(main, was) {
+    const row = main.querySelector(".th-guests");
+    if (!row) return;
+    let to = null;
+    if (was.key) {
+      // Walk the row rather than use an attribute selector: the pane's keys
+      // hold a NUL (\u0000invite), and the harness's querySelector cannot
+      // take it.
+      to = findByKey(row, was.key);
+    }
+    if (!to) {
+      for (const cls of was.cls.split(/\s+/).filter(Boolean)) {
+        to = row.querySelector("." + cls);
+        if (to) break;
+      }
+    }
+    if (!to || typeof to.focus !== "function") return;
+    // The box was given its text from the drafts when it was built, so a
+    // redraw after an input event already carries what was typed.
+    if (document.activeElement !== to) to.focus();
+    if (was.carets && typeof to.setSelectionRange === "function" && Number.isInteger(was.carets[0])) {
+      const at = Math.min(was.carets[0], (to.value || "").length);
+      const end = Math.min(was.carets[1] ?? at, (to.value || "").length);
+      to.setSelectionRange(at, end);
+    }
   }
 
   /* The list cache's key: a remote member is filed under its daemon too, so

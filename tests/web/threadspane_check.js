@@ -86,6 +86,10 @@ function makeDoc() {
         add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c),
         toggle: (c, on) => { const want = on === undefined ? !classes.has(c) : !!on; want ? classes.add(c) : classes.delete(c); },
       },
+      // The real DOM's `parentNode` (threads-pane.js decides whether a node
+      // is attached with it, claunch-w5i49): without it the pane read
+      // `undefined` here and the check never engaged.
+      get parentNode() { return n.parent; },
       get firstChild() { return n.children[0] || null; },
       get lastChild() { return n.children[n.children.length - 1] || null; },
       append(...kids) { for (const k of kids) { k.parent = n; n.children.push(k); } },
@@ -164,6 +168,8 @@ const bubbleFire = (node, type = "click") => {
   const childGuests = [];
   const kinOf = {};   // owner -> {parent, children} the threadGuestKin hook answers
   const opened = [];   // [session, thread] the fork path asked app.js to open
+  const defer = [];
+  const runDeferred = () => { for (const fn of defer.splice(0)) fn(); };
   const ctx = vm.createContext({
     addEventListener: (type, fn, capture) => winKeys.push([type, fn, capture]),
     // app.js's hook (app.js claunchOpenThread): refresh the rail, then route
@@ -176,7 +182,10 @@ const bubbleFire = (node, type = "click") => {
     document, localStorage, console, JSON, Date, Map, Set, Error, Promise, mdInto,
     setInterval: (fn, ms) => { timers.push(fn); return timers.length; },
     clearInterval: (id) => { timers[id - 1] = null; },
-    setTimeout: () => 0,
+    // Deferred calls are queued, not dropped: the invite box puts its focus
+    // back with setTimeout, and whether that focus blocks a redraw is what
+    // the guests tests below watch (claunch-w5i49).
+    setTimeout: (fn) => { defer.push(fn); return defer.length; },
   });
   vm.runInContext(src, ctx);
   const P = vm.runInContext("ThreadsPane", ctx);
@@ -1531,20 +1540,38 @@ const bubbleFire = (node, type = "click") => {
                     guests: [{session: "s2", invited_by: "user"}],
                     guest: {invited_by: "user", unread: 1, owner_unread: 2},
                     last: {author: "guest", guest: "s2", body: "try B"}};
+    // The conversation the fake daemon serves; the select-holds cases below
+    // add a message to it (claunch-w5i49 review).
+    const guestMsgs = [
+      {seq: 2, author: "agent", body: "plan A", at: "2026-10-20T00:00:00+00:00"},
+      {seq: 3, author: "guest", guest: "s2", body: "try B", at: "2026-10-20T00:00:01+00:00"}];
     const gcalls = [];
     // What the next invite answers; null keeps the plain {added: true}.
     let dupGuest = null;
+    // The guests the daemon holds after the next invite (null: unchanged).
+    let seat = null;
+    // GET /api/threads/guest-presets waits on this until the harness lets it
+    // through: the first role editor of the page is built without the list
+    // (claunch-w5i49).
+    let openPresets = null;
     const gapi = async (p, opts = {}) => {
       gcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
       let doc = {};
       if (p.startsWith("/api/threads?session=")) doc = {session: "s2", threads: [own], guest_threads: [guestT], open: 1, agent_seq: 0};
-      else if (p === "/api/threads/guest-presets") doc = {presets: GUEST_PRESETS, default: "reviewer"};
+      else if (p === "/api/threads/guest-presets") {
+        if (openPresets) { const hold = openPresets; openPresets = null; await hold; }
+        doc = {presets: GUEST_PRESETS, default: "reviewer"};
+      }
       else if (p.endsWith("/brief")) doc = {thread: guestT, guest: "s2", changed: true, delivered: true};
-      else if (p.startsWith("/api/threads/th-g?")) doc = {thread: guestT, messages: [
-        {seq: 2, author: "agent", body: "plan A", at: "2026-10-20T00:00:00+00:00"},
-        {seq: 3, author: "guest", guest: "s2", body: "try B", at: "2026-10-20T00:00:01+00:00"}]};
+      else if (p.startsWith("/api/threads/th-g?")) doc = {thread: guestT, messages: guestMsgs};
       else if (p.startsWith("/api/threads/th-o?")) doc = {thread: own, messages: []};
-      else if (p.endsWith("/guests")) doc = dupGuest || {thread: guestT, guest: "s3", added: true, delivered: true};
+      else if (p.endsWith("/guests")) {
+        const guest = JSON.parse(opts.body || "{}").guest;
+        doc = dupGuest || {thread: guestT, guest, added: true, delivered: true};
+        // `seat`: the guests the daemon holds after this invite, for the one
+        // invite whose answer is drawn without a reread (claunch-w5i49).
+        if (seat) doc = {thread: {...guestT, guests: seat}, guest, added: true, delivered: true};
+      }
       else if (p.endsWith("/remove")) doc = {thread: guestT, guest: "s2", removed: true};
       else if (p === "/api/shadows") doc = {shadows: [
         {machine: "pcB", session: "s29", meshes: [{mesh: "m", linked: true}]},
@@ -1575,17 +1602,39 @@ const bubbleFire = (node, type = "click") => {
     childGuest.fire("click");
     assert.equal(childGuests.at(-1).id, "th-g");
     assert.equal(childGuests.at(-1).session, "s1", "spawn under the thread owner even in a guest pane");
+    // The presets read is held from here on: the editor opened next is the
+    // first of the page, drawn before the list is in -- and the invite box
+    // takes the focus right after, which used to keep every redraw out
+    // (claunch-w5i49).
+    let letPresets = null;
+    openPresets = new Promise((r) => { letPresets = r; });
     gh.querySelector(".th-invite").fire("click");
     let ibox = gh.querySelector(".th-invite-input");
     assert.ok(ibox, "게스트 초대 opens a box");
-    // claunch-zh0l8: members of linked daemons are offered as session@machine
     await settle();
     ibox = gh.querySelector(".th-invite-input");
-    // The page's first editor is drawn before the presets arrive; once they
-    // do its brief holds the reviewer's words (claunch-c6uni review).
+    assert.ok(gcalls.some((c) => c[1] === "/api/threads/guest-presets"), "the box asks for the presets");
+    // The select says it is loading rather than standing empty, and is not
+    // offered for picking; the brief is still empty because its words are
+    // the presets'.
+    let sel0 = gh.querySelector(".th-brief-preset");
+    assert.deepEqual(sel0.querySelectorAll("option").map((o) => o.textContent), ["불러오는 중…"],
+                     "a select built without the presets says it is loading");
+    assert.ok(sel0.disabled, "and is not offered for picking");
+    runDeferred();   // the box's own focus, as a browser would run it
+    // The list lands while the box holds the focus: both the select and the
+    // brief fill in place, without the redraw render() would otherwise defer.
+    letPresets();
+    await settle();
+    const selFilled = gh.querySelector(".th-brief-preset");
+    assert.ok(!selFilled.disabled, "the select is live once the presets are read");
+    assert.deepEqual(selFilled.querySelectorAll("option").map((o) => o.value),
+                     ["reviewer", "investigator", "collaborator", "custom"],
+                     "the open editor's select is filled in place while the box has the focus");
     assert.equal(gh.querySelector(".th-brief-text").value, "Review only; s1 does the work.",
                  "the first editor of the page fills its brief when the presets arrive");
     assert.ok(gcalls.some((c) => c[1] === "/api/shadows"), "the box asks for the other daemons' members");
+    ibox = gh.querySelector(".th-invite-input");
     assert.equal(ibox.attrs.list, "th-invite-cands");
     assert.deepEqual(gh.querySelectorAll(".th-invite-cands option").map((o) => o.value), ["s29@pcB"],
                      "only a member of a linked daemon is offered");
@@ -1685,10 +1734,38 @@ const bubbleFire = (node, type = "click") => {
     sel.fire("change");
     assert.equal(gh.querySelector(".th-brief-text").value, "Work in your own worktree, never in s1's checkout.");
     let box = gh.querySelector(".th-invite-input");
+    seat = [{session: "s2", invited_by: "user"}, {session: "s5", invited_by: "user", role: "협업(직접 작업)"}];
+    // The write is slow and a redraw (a poll tick's) runs while it is out:
+    // the box keeps what it holds and the focus.
+    let openInvite = null;
+    inviteGate = new Promise((r) => { openInvite = r; });
     box.value = "s5";
     box.fire("input");
+    box.focus();
     box.fire("keydown", {key: "Enter"});
     await settle();
+    const typing = box;
+    runDeferred();
+    assert.equal(box.value, "s5", "a redraw mid-write keeps what the box holds");
+    assert.ok(document.activeElement === typing, "and the focus stays in it");
+    openInvite();
+    inviteGate = null;
+    await settle();
+    seat = null;
+    // claunch-w5i49: the answer drew the new guest at once. The box held the
+    // focus and puts it back after its own redraw (its deferred focus), and
+    // a redraw of the guests row while a field in it is focused used to be
+    // skipped whole -- the new chip stayed invisible until the person
+    // clicked another thread and came back.
+    runDeferred();
+    assert.deepEqual(gh.querySelectorAll(".th-guest-chip .th-guest-name").map((g) => g.textContent),
+                     ["s2", "s5"], "an invited guest is drawn while the invite box still has the focus");
+    assert.equal(gh.querySelector(".th-brief-text"), null, "and the box it answered closes");
+    // With the pane left alone, a poll tick and another redraw still show it.
+    runDeferred();
+    await settle();
+    assert.deepEqual(gh.querySelectorAll(".th-guest-chip .th-guest-name").map((g) => g.textContent),
+                     ["s2", "s5"], "the chip is still there after further redraws");
     assert.deepEqual(gcalls.filter((c) => c[1].endsWith("/guests")).at(-1),
                      ["POST", "/api/threads/th-g/guests", {guest: "s5", preset: "collaborator"}]);
     // Rewritten words go as the guest's own brief.
@@ -1719,6 +1796,168 @@ const bubbleFire = (node, type = "click") => {
     assert.deepEqual(gcalls.filter((c) => c[1].endsWith("/brief")).at(-1),
                      ["POST", "/api/threads/th-g/guests/s2/brief", {preset: "investigator"}]);
     assert.ok(!gh.querySelector(".th-brief-row"), "saving closes the editor");
+
+    /* The redraw's focus bookkeeping under the invite box (claunch-w5i49
+       review: three guards the first round added did not run as written).
+       The repaint here is synchronous -- the chip's role button moves
+       `briefing`, which is in the main signature, so the row is rebuilt
+       while the invite box stays open. The box's deferred focus is measured
+       by the queue it appends to, not by running the queue (an earlier
+       block's deferred calls are still in it). */
+    const deferMark = () => defer.length;
+    gh.querySelector(".th-invite").fire("click");
+    await settle();
+
+    // (1) A focused <select> is the one field a repaint leaves alone: its
+    // native popup belongs to the node, and rebuilding it would close the
+    // list mid-pick. The guard is `selectInGuests` alone -- the first round
+    // ANDed it with typingIn(), which reads TEXTAREA|INPUT, so the row was
+    // rebuilt under a focused select instead (:4336). The repaint trigger is
+    // the chip's role button, which moves `briefing` and so the main
+    // signature; the select node must come through it untouched.
+    const sel9 = gh.querySelector(".th-brief-preset");
+    assert.ok(sel9, "the invite box's role editor is open");
+    assert.ok(!sel9.disabled, "and its presets are loaded");
+    sel9.focus();
+    const qSel = deferMark();
+    // A poll repaints the panel without touching what the row shows: the
+    // chip's role button would toggle `briefing`, which IS a change of the
+    // row (and the held row is dropped for exactly that reason).
+    guestT.last_seq = 7;
+    guestMsgs.push({seq: 7, author: "agent", body: "while picking", at: "2026-10-20T00:00:07+00:00"});
+    await poll();
+    // Booleans, not the nodes: assert's failure message inspects both sides,
+    // and inspecting a node walks the whole fake DOM.
+    assert.equal(gh.querySelector(".th-brief-preset") === sel9, true,
+                 "a repaint leaves the focused select node in place");
+    assert.equal(document.activeElement === sel9, true,
+                 "and the select keeps the focus, so its popup stays open");
+    assert.equal(deferMark(), qSel,
+                 "and no deferred focus is queued over it");
+    // (1b) ...and only the row is held: the rest of the panel still draws
+    // (review, claunch-w5i49). A select keeps the focus after its popup
+    // closes, so a guard that returned from render() whole left the panel
+    // frozen for everyone who had just picked a role -- new messages stopped
+    // appearing until the focus moved. The message list is the witness: a
+    // poll that brings a new message must grow it while the select holds.
+    const listBefore9 = gh.querySelector(".th-messages");
+    const drawnBefore9 = listBefore9.children.length;
+    guestT.last_seq = 5;
+    guestMsgs.push({seq: 5, author: "agent", body: "late line", at: "2026-10-20T00:00:05+00:00"});
+    await poll();
+    assert.equal(document.activeElement === sel9, true,
+                 "the select still holds the focus through the poll");
+    assert.equal(gh.querySelector(".th-brief-preset") === sel9, true,
+                 "and is still the same node");
+    assert.equal(gh.querySelector(".th-messages").children.length > drawnBefore9, true,
+                 "a new message draws while the select holds the focus");
+    // (1b2) The held row is never taken out of the page: a browser drops
+    // the focus when a node leaves the document, so a redraw that detaches
+    // and re-inserts it loses the focus the hold exists for (review,
+    // claunch-w5i49 -- found with playwright, invisible to a DOM without
+    // focus loss). Counted on the row itself, so the check does not depend
+    // on the fake DOM modelling focus at all.
+    let detaches = 0;
+    const onDetach = () => { detaches += 1; };
+    const rowNow = gh.querySelector(".th-guests");
+    rowNow.addEventListener("detach", onDetach);
+    const realRemove = rowNow.parent.removeChild.bind(rowNow.parent);
+    rowNow.parent.removeChild = (k) => {
+      if (k === rowNow) rowNow.fire("detach");
+      return realRemove(k);
+    };
+    guestT.last_seq = 8;
+    guestMsgs.push({seq: 8, author: "agent", body: "kept attached", at: "2026-10-20T00:00:08+00:00"});
+    await poll();
+    assert.equal(detaches, 0, "a held row is never taken out of the page");
+    assert.equal(gh.querySelector(".th-guests") === rowNow, true,
+                 "and it is still the same row");
+    // The order is read from the row's own parent: the row lives under the
+    // conversation column, not under the pane host.
+    const column1b2 = rowNow.parentNode;
+    const kids1b2 = Array.from(column1b2.childNodes);
+    assert.equal(kids1b2.indexOf(column1b2.querySelector(".th-convo-head")) + 1,
+                 kids1b2.indexOf(rowNow),
+                 "and the head still sits directly above it");
+
+    // (1c) ...but the held row is let go the moment it would be stale: a
+    // guest arriving while the select is focused must still appear. Holding
+    // the row for the focus's sake would otherwise reproduce the same
+    // staleness one node down.
+    const before1c = gh.querySelectorAll(".th-guest-chip").length;
+    guestT.guests = [...(guestT.guests || []), {session: "s8", invited_by: "user"}];
+    await poll();
+    assert.equal(gh.querySelectorAll(".th-guest-chip").length > before1c, true,
+                 "a guest who arrives while the select is focused is drawn");
+
+    // (2) A text field in the row keeps the focus through a repaint. Before
+    // the fix that check read `guests.contains(activeElement)` on the row
+    // being built, which is not attached yet, so it was always false and the
+    // box's deferred focus took the caret on every repaint (:4045-4047).
+    // Measured by RUNNING the deferred call, not by the queue's length: the
+    // queue alone did not tell the two panes apart (review, claunch-w5i49 --
+    // the length check passed on a copy with the old guard restored).
+    const boxArea = gh.querySelector(".th-guests .th-brief-text");
+    assert.ok(boxArea, "the invite box's brief editor is open");
+    // The name box must be EMPTY for this case to mean anything: the deferred
+    // focus is only queued when it is (`!box.value.trim() && !someoneIn`), so
+    // a name left in it makes the two guards agree and the case vacuous
+    // (review, claunch-w5i49: the queue-length check passed on the mutated
+    // pane for exactly this reason).
+    const nameBox = gh.querySelector(".th-invite-input");
+    nameBox.value = "";
+    nameBox.fire("input");
+    boxArea.focus();
+    const q0 = deferMark();
+    // A poll repaints the panel without closing either editor -- the chip's
+    // role button would toggle `briefing` and close one of them, which is not
+    // the repaint this case is about.
+    guestT.last_seq = 4;
+    guestMsgs.push({seq: 4, author: "agent", body: "another line", at: "2026-10-20T00:00:04+00:00"});
+    await poll();
+    assert.equal(deferMark(), q0,
+                 "no deferred focus is queued while a field in the row has it");
+    // Only what this repaint queued: the shared queue still holds calls from
+    // earlier blocks in this fixture, and running those would move the focus
+    // for reasons that have nothing to do with the guard.
+    for (const fn of defer.splice(q0)) fn();
+    // By key, not by class: the chip's editor is open beside the box's, and
+    // `querySelector` returns whichever comes first in the row.
+    assert.equal(document.activeElement, gh.querySelectorAll(".th-brief-text")
+                   .find((e) => e.dataset.key === "\u0000invite"),
+                 "the invite box's text field still has the focus after the deferred calls run");
+
+    // (3) Each role field carries its own key, so the focus can be returned to
+    // the one that had it even with two editors open; a class-name lookup
+    // returns the first in the document (:4384-4395).
+    // One more click on the chip's role button opens its editor beside the
+    // box's (the two repaints above toggled it).
+    if (!gh.querySelector(".th-brief-row")) {
+      gh.querySelector(".th-guest-role-btn").fire("click");
+      await settle();
+    }
+    const eds = gh.querySelectorAll(".th-brief-text");
+    assert.ok(eds.length >= 2, "the chip's editor is open beside the box's");
+    assert.ok(eds.every((e) => e.dataset.key), "every role field carries its key");
+    const keys = eds.map((e) => e.dataset.key);
+    assert.equal(new Set(keys).size, keys.length, "the keys are distinct");
+    // ...and the key is what the restore uses. Mere presence did not catch a
+    // disabled lookup (review, claunch-w5i49: `if (false && was.key)` still
+    // passed), so the focus is watched through a repaint with BOTH editors
+    // open: the invite box's field has it, and it must still have it after.
+    const inviteEd = eds.find((e) => e.dataset.key === "\u0000invite");
+    assert.ok(inviteEd, "the invite box's editor has its own key");
+    inviteEd.focus();
+    // A poll that brings a message repaints without closing either editor
+    // (the invite box is `inviting`, the chip's is `briefing`; neither moves).
+    guestT.last_seq = 6;
+    guestMsgs.push({seq: 6, author: "agent", body: "one more", at: "2026-10-20T00:00:06+00:00"});
+    await poll();
+    const afterKeys = gh.querySelectorAll(".th-brief-text").map((e) => e.dataset.key);
+    assert.ok(afterKeys.length >= 2, "both editors survive the repaint");
+    assert.equal(document.activeElement && document.activeElement.dataset
+                 && document.activeElement.dataset.key, "\u0000invite",
+                 "the focus comes back to the editor that had it, not the first in the document");
     P.unmount();
   }
 
