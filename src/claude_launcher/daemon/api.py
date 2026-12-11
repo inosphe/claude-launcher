@@ -12864,7 +12864,14 @@ def _mesh_rail_answer(
     state's, not the slice's, so a merged partial answers the next poll with
     a 304 just like a full one.
     """
-    entries = mm.rail_index.refresh(mm.mesh_rail_row(m) for m in mm.list())
+    # The live set is built once for the answer and handed to both the stamp
+    # row and the rail rows (claunch-gmjd2): `live_members` changes with a
+    # session's state, which no roster counter carries, so the stamp must
+    # cover it -- and one set makes that a single walk over the registry
+    # rather than one per mesh.
+    live_member_names = mm.live_member_names()
+    entries = mm.rail_index.refresh(
+        mm.mesh_rail_row(m, live_member_names) for m in mm.list())
     outgoing = mm.outgoing_list()
     relay = _relay_rail(request.app["relay_state"]())
     digest = hashlib.blake2b(
@@ -12894,7 +12901,9 @@ def _mesh_rail_answer(
             removed.append(row["name"])
     # Only the meshes whose revision moved rebuild their roster rows; the
     # rest answer the row this process built for them (claunch-riter).
-    infos = mm.mesh_rail_infos(wanted, live=[row["name"] for row, _ in entries])
+    infos = mm.mesh_rail_infos(
+        wanted, live=[row["name"] for row, _ in entries],
+        live_sessions=live_member_names)
     rows: List[dict] = [infos[name] for name, _rev in wanted if name in infos]
     body: Dict[str, Any] = {"meshes": rows, "stamp": stamp}
     if base is not None:

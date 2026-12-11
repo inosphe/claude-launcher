@@ -2484,6 +2484,32 @@ a.home-card-head:hover h3 { color: #58a6ff; }
   color: #58a6ff; font-size: 13px; cursor: pointer;
 }
 .home-mesh-more:hover { border-color: #3c444d; background: #1f232a; }
+/* The meshes the card left out (claunch-gmjd2): said, not only counted, so a
+   reader looking for one knows it was filtered and where it still is. */
+.home-ended-note { color: #6e7681; }
+
+/* home "Waiting on you" card (claunch-gmjd2): the run gates and unread
+   thread answers, one row each. A row is a button (it opens the session),
+   laid out like .home-row so the whole grid reads as one list of links. */
+.home-wait { cursor: default; }
+.home-wait:hover { border-color: #2a2e36; background: #1b1e24; }
+.home-wait-list { margin-top: 10px; }
+.home-wait-row {
+  display: flex; align-items: baseline; gap: 8px; width: 100%; padding: 6px 0;
+  background: none; border: 0; border-top: 1px solid #22262d;
+  font: inherit; font-size: 13px; color: #c6cdd5; text-align: left; cursor: pointer;
+}
+.home-wait-row:hover { color: #58a6ff; }
+.home-wait-kind {
+  flex: none; font-size: 10px; text-transform: uppercase; letter-spacing: .04em;
+  color: #d29922; border: 1px solid #3d2f12; border-radius: 4px; padding: 1px 5px;
+}
+.home-wait-row[data-kind="thread"] .home-wait-kind { color: #58a6ff; border-color: #1b3a5c; }
+.home-wait-session { flex: none; font-family: ui-monospace, monospace; color: #e6edf3; }
+.home-wait-text {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #7d8590;
+  min-width: 0;
+}
 
 /* Both readings of the Flows page draw the same card, so both lists wear
    the same rules -- the Orphans tab is a filter over the Runs list, not a

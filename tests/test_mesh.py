@@ -927,6 +927,10 @@ def test_mesh_api(home, tmp_path):
                 }],
                 "member_count": 1, "messages": 0, "requests": 0,
                 "visibility": "private",
+                # How many of this daemon's members are still live sessions --
+                # the home card filters meshes by it (claunch-gmjd2). w1 was
+                # created just above and is live.
+                "live_members": 1,
             }]
 
             resp = await client.get(

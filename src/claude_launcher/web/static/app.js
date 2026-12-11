@@ -38981,16 +38981,82 @@ function homeCard(title, href, subtitle) {
   return card;
 }
 
-/* The Mesh card (claunch-xwmw2). It used to be one subtitle joining every
-   mesh's name, and a machine with hundreds of `parent-<id>` meshes made it
-   taller than the screen. Now: a count, the first HOME_MESH_SHOWN names,
-   and a button for the rest. The opened list scrolls inside its own height
-   cap (style.css .home-mesh-list.open), so the card stays bounded either way.
+/* Which meshes still have somebody in them (claunch-gmjd2).
+
+   The daemon answers it: each rail row carries `live_members`, how many of
+   this daemon's members are still live sessions (daemon/mesh.py
+   `mesh_live_member_count`, the roster's own `current` partition — running,
+   hold, delayed; paused, failed, killed and archived are ended).
+
+   It is computed there and not here because this page cannot: the live
+   session poll returns only running records and the ended ones arrive a
+   page at a time (`railEndedPage`, 200 a poll). Asking "is this member's
+   session in my cache" therefore read a paused member as ended before the
+   cursor reached it and as live after — one mesh changing partition with
+   nothing resumed. Measured on the live fleet, the cache-based version
+   showed 389 live meshes where the answer is 874.
+
+   An older daemon sends no `live_members`; the row then falls back to the
+   cache test, for the one poll it takes this page to reload after an
+   upgrade. */
+function homeMeshLive(m, live) {
+  const n = m && m.live_members;
+  if (typeof n === "number") return n > 0;
+  // `live` is the caller's one set for the whole split (see homeMeshSplit).
+  // Building it per mesh cost 904 ms a poll at 3,997 meshes x 8,000 sessions
+  // while the page sat on an older daemon, and `renderHome` polls every 5s.
+  const set = live || homeMeshLiveSet();
+  const local = (m && m.members) || [];
+  // Another daemon's members are not in this browser's cache; the roster's
+  // rule is that an unknown session is not a dead one (app.js:73353).
+  return !local.length || local.some((mem) => set.has(mem.session));
+}
+
+function homeMeshLiveSet() {
+  const live = new Set();
+  for (const s of sessionsCache || []) {
+    if (sessionCategory(s) === "killed" || sessionCategory(s) === "archived"
+        || sessionCategory(s) === "failed" || sessionCategory(s) === "paused") continue;
+    live.add(s.name);
+  }
+  return live;
+}
+
+/* A mesh list split into the ones that still have somebody in them and the
+   ones that do not, each keeping the poll's order (name order, which is
+   what the page has always drawn). */
+function homeMeshSplit() {
+  const up = [];
+  const ended = [];
+  const rows = meshCache || [];
+  // Built once for the split, and only when a row actually needs it: a daemon
+  // that sends `live_members` never pays for it.
+  const live = rows.some((m) => typeof (m && m.live_members) !== "number")
+    ? homeMeshLiveSet() : null;
+  for (const m of rows) (homeMeshLive(m, live) ? up : ended).push(m);
+  return { live: up, ended };
+}
+
+/* The Mesh card (claunch-xwmw2, extended by claunch-gmjd2). It used to be
+   one subtitle joining every mesh's name, and a machine with hundreds of
+   `parent-<id>` meshes made it taller than the screen. Then it was a count,
+   the first six names and a button for the rest — which on a fleet of
+   thousands still opened with "+3984 more" and never said which of them had
+   anybody in them. Now the names are only the meshes whose local members are
+   still live sessions (homeMeshSplit), and the ones that have ended are one
+   count line: the roster is not gone (the Mesh page still lists every one),
+   it just stops leading the page with the dead. The opened list scrolls
+   inside its own height cap (style.css .home-mesh-list.open), so the card
+   stays bounded either way.
    The card is a div with only its head as the link: a button inside an <a>
    would navigate on press. The open state outlives the re-render every poll
    does. */
 const HOME_MESH_SHOWN = 6;
 let homeMeshOpen = false;
+
+function homeCount(n) {
+  return Number(n).toLocaleString("en-US");
+}
 
 function homeMeshCard() {
   const card = el("div", "home-card home-mesh");
@@ -39003,11 +39069,26 @@ function homeMeshCard() {
     card.appendChild(el("p", "home-sub", "no meshes yet"));
     return card;
   }
-  card.appendChild(el("p", "home-sub", plural(meshCache.length, "mesh", "meshes")));
-  const hidden = Math.max(0, meshCache.length - HOME_MESH_SHOWN);
+  const { live, ended } = homeMeshSplit();
+  const subtitle = plural(live.length, "mesh with a live member", "meshes with a live member");
+  card.appendChild(el("p", "home-sub", subtitle
+    + (ended.length ? ` · ${homeCount(ended.length)} ended` : "")));
+  if (ended.length) {
+    // Named, not merely counted: the dead meshes are exactly the ones the
+    // page stopped drawing rows for, and a reader looking for one needs to
+    // know it was left out on purpose rather than never seen.
+    const note = el("p", "home-sub home-ended-note",
+      ended.length === 1
+        ? "1 mesh has only ended members — listed on the Mesh page"
+        : `${homeCount(ended.length)} meshes have only ended members — `
+          + "listed on the Mesh page");
+    card.appendChild(note);
+  }
+  const hidden = Math.max(0, live.length - HOME_MESH_SHOWN);
   const open = homeMeshOpen && hidden > 0;
   const list = el("ul", "home-mesh-list" + (open ? " open" : ""));
-  for (const m of open ? meshCache : meshCache.slice(0, HOME_MESH_SHOWN)) {
+  const shown = open ? live : live.slice(0, HOME_MESH_SHOWN);
+  for (const m of shown) {
     const item = el("li", "home-mesh-item");
     item.appendChild(el("span", "home-row-name", m.name));
     item.appendChild(el("span", "meta", String(m.member_count ?? (m.members || []).length)));
@@ -39015,6 +39096,9 @@ function homeMeshCard() {
     list.appendChild(item);
   }
   card.appendChild(list);
+  if (!live.length) {
+    card.appendChild(el("p", "wf-note", "no mesh has a live member — see the Mesh page for every one"));
+  }
   if (hidden) {
     const more = el("button", "home-mesh-more", open ? "Show fewer" : `+${hidden} more`);
     more.type = "button";
@@ -39074,6 +39158,137 @@ function plural(n, one, many) {
   return `${n} ${n === 1 ? one : many || one + "s"}`;
 }
 
+/* The "Waiting on you" card (claunch-gmjd2): the two things this dashboard
+   already knows a person owes, in the one place a reader lands first.
+
+   Both are recomputed from caches the page already polls, each by its
+   existing rule rather than a second one:
+
+   - gates: `personGateRecords()` — the same records the corner cards and the
+     notification panel's "Waiting on you" are fed from (claunch-whm4e.1), so
+     a gate cannot appear here and be missing there.
+   - thread answers: `threadsRailCache` row by row with this browser's seen
+     mark (`loadThreadsSeen`), which is exactly `talkRowState`'s filter
+     (app.js:10199). It is read here once for the whole list instead of once
+     per session: the seen mark is parsed from localStorage, and a fleet has
+     over a thousand sessions with a rail row.
+
+   A row names the session and what is owed; pressing it opens that session
+   (the gate's strip and the thread pane are both on the session screen), so
+   the card is a way in, not a second place to answer. */
+const HOME_WAIT_SHOWN = 5;
+const HOME_WAIT_THREADS = 8;
+
+function homeGateList() {
+  if (typeof personGateRecords !== "function") return [];
+  let records = [];
+  try {
+    records = personGateRecords().pending || [];
+  } catch {
+    return [];   // a reduced page: no gate channel, nothing to show
+  }
+  // The same order the channel gives: what stops a run first, then the
+  // oldest wait — a card's age is the only thing that makes one urgent.
+  return records
+    .filter((r) => r && r.session)
+    .map((r) => ({
+      session: r.session,
+      kind: String(r.kind || "ask"),
+      optional: !!r.optional,
+      urgent: !!r.urgent,
+      label: String(r.label || r.instance || r.kind || ""),
+      text: String(r.prompt || r.label || "").replace(/\s+/g, " ").trim(),
+      opened: Number.isFinite(r.opened) ? r.opened : Infinity,
+    }))
+    .sort((a, b) => (a.optional - b.optional) || (a.opened - b.opened));
+}
+
+/* Unread agent answers, newest first: one entry per session, carrying its
+   newest unseen replies. */
+function homeThreadList() {
+  const cache = typeof threadsRailCache === "object" && threadsRailCache
+    ? threadsRailCache : null;
+  if (!cache) return [];
+  let seen = {};
+  try {
+    seen = typeof loadThreadsSeen === "function" ? loadThreadsSeen() : {};
+  } catch {
+    seen = {};
+  }
+  const out = [];
+  for (const name of Object.keys(cache)) {
+    const row = cache[name];
+    if (!row || !row.agent_seq) continue;
+    const mark = seen[name];
+    if (mark === undefined) continue;   // this browser has never shown it: not news
+    const fresh = (row.replies || []).filter((r) => Number(r.seq) > Number(mark));
+    if (!fresh.length) continue;
+    fresh.sort((a, b) => Number(b.seq) - Number(a.seq));
+    out.push({ session: name, replies: fresh, newest: Number(fresh[0].seq) || 0 });
+  }
+  out.sort((a, b) => b.newest - a.newest);
+  return out;
+}
+
+function homeWaitRow(kind, label, session, text, onPress) {
+  const row = el("button", "home-wait-row");
+  row.type = "button";
+  row.dataset.kind = kind;
+  row.appendChild(el("span", "home-wait-kind", label));
+  row.appendChild(el("span", "home-wait-session", session));
+  if (text) row.appendChild(el("span", "home-wait-text", text));
+  row.title = text ? `${session} — ${text}` : session;
+  row.addEventListener("click", onPress);
+  return row;
+}
+
+function homeWaitCard(gates, threads) {
+  const card = el("div", "home-card home-wait");
+  const head = el("a", "home-card-head");
+  head.href = "#/threads";
+  head.appendChild(el("h3", null, "Waiting on you"));
+  head.appendChild(el("span", "home-go", "›"));
+  card.appendChild(head);
+  const total = gates.length + threads.length;
+  const parts = [];
+  if (gates.length) parts.push(plural(gates.length, "run gate"));
+  if (threads.length) parts.push(plural(threads.length, "unread thread reply", "unread thread replies"));
+  card.appendChild(el("p", "home-sub",
+    total ? parts.join(" · ") : "nothing waits on you"));
+  if (!total) {
+    card.appendChild(el("p", "wf-note",
+      "no run is standing on a person and no thread has an answer this browser has not shown"));
+    return card;
+  }
+  const list = el("div", "home-wait-list");
+  for (const g of gates.slice(0, HOME_WAIT_SHOWN)) {
+    const text = g.text.length > 110 ? g.text.slice(0, 109) + "…" : g.text;
+    list.appendChild(homeWaitRow(
+      "gate", g.optional ? "optional" : g.kind, g.session, text,
+      () => { if (typeof openSession === "function") openSession(g.session); }
+    ));
+  }
+  for (const t of threads.slice(0, HOME_WAIT_THREADS)) {
+    const newest = t.replies[0];
+    const title = String(newest.title || newest.thread || "thread");
+    const excerpt = String(newest.excerpt || "").replace(/\s+/g, " ").trim();
+    const text = `「${title}」 ${excerpt.length > 90 ? excerpt.slice(0, 89) + "…" : excerpt}`
+      + (t.replies.length > 1 ? ` (+${t.replies.length - 1})` : "");
+    list.appendChild(homeWaitRow(
+      "thread", "thread", t.session, text,
+      () => {
+        if (typeof openTalkFromRail === "function") openTalkFromRail(t.session, "threads");
+        else if (typeof openSession === "function") openSession(t.session);
+      }
+    ));
+  }
+  card.appendChild(list);
+  const left = Math.max(0, gates.length - HOME_WAIT_SHOWN)
+    + Math.max(0, threads.length - HOME_WAIT_THREADS);
+  if (left > 0) card.appendChild(el("p", "wf-note", `+${left} more — see the bell and the Threads page`));
+  return card;
+}
+
 function renderHome() {
   if (currentPage !== "home") return;
   const view = $("home-view");
@@ -39081,6 +39296,14 @@ function renderHome() {
   view.innerHTML = "";
 
   const grid = el("div", "home-grid");
+
+  // What waits on the reader leads: a gate standing on a person and an
+  // answer nobody has read are the two things on this page that cost
+  // something for every poll they sit there. The rest of the grid is what
+  // the daemon is doing, which can wait a moment longer.
+  const gates = homeGateList();
+  const threads = homeThreadList();
+  grid.appendChild(homeWaitCard(gates, threads));
 
   // Sessions. The rail already lists them on a wide screen, but this page is
   // the menu on a narrow one, where the rail is all there is.
