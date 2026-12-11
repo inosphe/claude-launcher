@@ -176,10 +176,15 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
     // A corner card opens collapsed on every width now (user, 2026-11-12):
     // one row of title, one of answers, and Hide / Remind / the back press
     // behind the fold. Expand it before reading what it carries.
-    const expand = async (card) => {
-      await card.evaluate((node) => {
-        const t = node.querySelector(".notice-fold-toggle");
-        if (t) t.click();
+    // The card has no toggle of its own any more (claunch-u7mcb A): the
+    // header's switch opens every card on the strip, so "expand" is that one
+    // press rather than a press on this card.
+    const expand = async () => {
+      await page.evaluate(() => {
+        if (!noticeFoldDefaultExpanded()) {
+          noticeFoldDefaultSet(true);
+          noticeFoldScan();
+        }
       });
       await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
     };
