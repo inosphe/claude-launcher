@@ -15688,16 +15688,31 @@ async def h_mesh_lease(request: web.Request) -> web.Response:
     return json_response(result)
 
 
+# How long the lock screen waits on one mesh's table before drawing that mesh
+# as an error (a peer authority that does not answer).
+LOCKS_MESH_TIMEOUT = 5.0
+
+
 async def _locks_view(request: web.Request, key: str = "") -> dict:
     from . import lease_clock
 
     mm = _mesh_mgr(request)
-    per_mesh: Dict[str, dict] = {}
-    for mesh in mm.list():
+
+    async def one(name: str) -> dict:
+        # Each mesh is asked on its own clock: a mesh whose authority is a
+        # peer that does not answer is drawn as an error, and never holds up
+        # the others (claunch-nczcp is the same trap on the Fleet page).
         try:
-            per_mesh[mesh.name] = await mm.lease_by_user(mesh.name, "table")
+            return await asyncio.wait_for(mm.lease_by_user(name, "table"),
+                                          timeout=LOCKS_MESH_TIMEOUT)
+        except asyncio.TimeoutError:
+            return {"error": f"no answer within {LOCKS_MESH_TIMEOUT:g}s"}
         except Exception as exc:  # noqa: BLE001 -- one mesh never hides the rest
-            per_mesh[mesh.name] = {"error": str(exc)}
+            return {"error": str(exc)}
+
+    names = [mesh.name for mesh in mm.list()]
+    tables = await asyncio.gather(*(one(n) for n in names))
+    per_mesh: Dict[str, dict] = dict(zip(names, tables))
     holders: List[dict] = []
     window = request.app.get("window")
     if window is not None:
@@ -15722,7 +15737,26 @@ async def h_locks_key(request: web.Request) -> web.Response:
 
 
 async def h_locks_force(request: web.Request) -> web.Response:
-    """A person takes a key from its holder: ``{mesh, key, reason}``."""
+    """A person takes a key from its holder: ``{mesh, key, reason}``.
+
+    Only a person: a request that declares an agent, a cflow run or the
+    daemon (the actor header) is refused with 403, because ``by_user`` skips
+    the arbiter check (``_lease_arbiter``) that limits a session to the keys
+    its own children hold -- an agent force-releases through ``mesh.lease``
+    instead, where that check runs. A request with no header is a person (the
+    web UI, ``claunch lock force-release`` in the user's shell). An agent that
+    calls this route without the header to pass as a person is a bypass and
+    is forbidden all the same: being able to is not permission.
+    The session header alone (an agent's direct-HTTP fallback) is an agent
+    too, so the actor is read with ``actors.for_request``.
+    """
+    actor = actors.for_request(request)
+    if actor.get("kind") != actors.USER:
+        return json_error(
+            403, f"force-release is a person's action (the web UI or "
+                 f"'claunch lock force-release' in the user's shell); refused "
+                 f"to {actors.label(actor)} -- a session releases a child's key "
+                 f"with mesh lease op=force_release")
     body = await _json_body(request)
     mesh = str(body.get("mesh") or "")
     key = str(body.get("key") or "")

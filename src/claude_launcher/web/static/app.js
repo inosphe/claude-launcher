@@ -46175,7 +46175,7 @@ function windowRenderParts() {
       v.size, v.live, v.loaded, v.error]),
     { ...windowLimitsDraft }, windowLimitsBusy,
     windowLimitsMessage, [...windowCancelBusy].sort(), [...windowBorrowBusy].sort(),
-    [...windowSweepBusy].sort(), windowPageOpen,
+    [...windowSweepBusy].sort(), windowPageOpen, windowLocks,
     (sessionsCache || []).map((x) => x.name).join("\n"),
     windowClockTick([windowCache, windowHistory, windowRemote, windowBorrows, windowSweeps, windowPool]),
   ];

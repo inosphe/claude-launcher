@@ -325,7 +325,7 @@ const STATE = {
     input: ["windowCache", "windowHistory", "windowError", "windowRemote", "windowRemoteBusy",
       "windowBorrows", "windowSweeps", "windowLimitsDraft", "windowLimitsBusy", "windowLimitsMessage",
       "windowCancelBusy", "windowBorrowBusy", "windowSweepBusy", "windowPageOpen", "sessionsCache",
-      "windowPool", "poolMessage"],
+      "windowPool", "poolMessage", "windowLocks"],
     other: {},
   },
 };

@@ -662,7 +662,22 @@ def test_api_locks(home, tmp_path):
             assert len(one["warnings"]) == 1
             resp = await client.get(f"/api/locks/{UE}", headers=auth)
             assert [r["key"] for r in (await resp.json())["locks"]] == [UE]
-            # a person's forced release
+            # an agent is refused: by_user would skip the arbiter check, so
+            # only a person takes a key here -- whether it declares itself
+            # with the actor header or with the session header alone
+            from claude_launcher.daemon import actors
+            for header in ({actors.HEADER: "agent:sb"}, {actors.SESSION_HEADER: "sb"},
+                           {actors.HEADER: "cflow:sb"}):
+                resp = await client.post("/api/locks/force-release",
+                                         headers={**auth, **header},
+                                         json={"mesh": "m", "key": UE, "reason": "mine now"})
+                assert resp.status == 403, (header, await resp.text())
+                assert "person" in (await resp.json())["error"]
+            resp = await client.get(f"/api/locks/{UE}", headers=auth)
+            [row] = (await resp.json())["locks"]
+            assert row["holder"] == "alice" and row["token"] == 1
+            # a person's forced release (no actor header: the web UI, or
+            # 'claunch lock force-release' in the user's own shell)
             resp = await client.post("/api/locks/force-release", headers=auth,
                                      json={"mesh": "m", "key": UE, "reason": "done"})
             out = await resp.json()
@@ -677,6 +692,59 @@ def test_api_locks(home, tmp_path):
             await client.close()
             await mm_a.shutdown()
             await mm_b.shutdown()
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_locks_view_draws_a_silent_mesh_as_an_error(home, tmp_path, monkeypatch):
+    """The lock screen asks every mesh at once, each on its own timeout: a
+    mesh that does not answer is an error row, and the others are drawn."""
+    from claude_launcher.daemon import api
+
+    monkeypatch.setattr(api, "LOCKS_MESH_TIMEOUT", 0.2)
+
+    async def run():
+        from aiohttp.test_utils import TestClient, TestServer
+
+        mgr = _manager()
+        _register_py_harness()
+        mm = MeshManager(mgr, settle=0.05, root=tmp_path / "mesh")
+        _wire({"pcA": mm}, [])
+        cwd = tmp_path / "cwd_sa"
+        cwd.mkdir()
+        mgr.create(SessionDef(name="sa", harness="py", cwd=str(cwd), rows=80))
+        mm.create("m")
+        mm.create("slow")
+        await mm.join("m", "sa", handle="alice")
+        await mm.lease("m", "sa", "acquire", "path:x")
+        real = mm.lease_by_user
+        started = []
+
+        async def lease_by_user(name, op, *a, **kw):
+            started.append(name)
+            if name == "slow":
+                await asyncio.sleep(30)
+            return await real(name, op, *a, **kw)
+
+        mm.lease_by_user = lease_by_user
+        app = api.build_app(mgr, "sekrit", started_at=time.monotonic(), mesh=mm)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            t0 = time.monotonic()
+            resp = await client.get("/api/locks", headers={"Authorization": "Bearer sekrit"})
+            took = time.monotonic() - t0
+            assert resp.status == 200, await resp.text()
+            view = await resp.json()
+            assert sorted(started) == ["m", "slow"]
+            assert [(r["mesh"], r["key"]) for r in view["locks"]] == [("m", "path:x")]
+            assert took < 5, took
+            [err] = view["errors"]
+            assert err["mesh"] == "slow" and "no answer within" in err["error"]
+        finally:
+            await client.close()
+            await mm.shutdown()
             await mgr.shutdown_all()
 
     asyncio.run(run())

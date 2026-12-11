@@ -10358,7 +10358,16 @@ class MeshManager:
         self, name: str, machine: str, token: str, op: str, key: str,
         holder: str, ttl=None, note: str = "", opts: Optional[dict] = None,
     ) -> dict:
-        """A peer forwards one of its members' lease operations to us."""
+        """A peer forwards one of its members' lease operations to us.
+
+        Trust boundary: ``opts`` is taken as the peer sent it, ``by_user``
+        included. A daemon that passed ``_check_link_token`` is trusted to
+        have checked on its side that a person asked (its
+        ``/api/locks/force-release`` refuses agents), so ``by_user`` here
+        skips the arbiter check as it does locally. A linked daemon is
+        therefore as trusted as this one; step 5 (relay, claunch-0fm1r)
+        revisits who may force-release across machines.
+        """
         mesh = self._inbound(name, machine, token)
         self._require_authority(mesh, "leasing")
         self._check_link_token(mesh, machine, token)
