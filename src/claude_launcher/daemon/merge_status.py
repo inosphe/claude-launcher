@@ -294,7 +294,7 @@ def read_master(repo: str) -> Optional[str]:
 
 
 def leader_runs(cwd: str, session: str,
-                scopes_cache: Optional[Dict[str, List[str]]] = None, *,
+                scopes_cache: Optional[Dict[str, Dict[str, List[str]]]] = None, *,
                 workflow: Optional[str] = None) -> List[Dict[str, Any]]:
     """The main-slot v2 runs of ``session`` in ``cwd`` (a side or nested run is
     not the session's merge state). ``scopes_cache`` keeps one directory
@@ -310,13 +310,21 @@ def leader_runs(cwd: str, session: str,
     out: List[Dict[str, Any]] = []
     cache = scopes_cache if scopes_cache is not None else {}
     if cwd not in cache:
+        # The listing indexed once per cwd by the session that drives each
+        # main slot. The clocks call this for every session record that is
+        # not archived (3,829 on 2026-12-11, 1,315 slots in the main
+        # checkout); matching every slot against every session was 9.3
+        # million main_scope calls and 2.8 s CPU per git activity pass.
+        by_session: Dict[str, List[str]] = {}
         try:
-            cache[cwd] = store2.list_scopes(cwd)
+            listed = store2.list_scopes(cwd)
         except (OSError, ValueError):
-            cache[cwd] = []
-    for scope in cache[cwd]:
-        if store2.main_scope(scope) != scope or store2.session_of(scope) != session:
-            continue
+            listed = []
+        for scope in listed:
+            if store2.main_scope(scope) == scope:
+                by_session.setdefault(store2.session_of(scope), []).append(scope)
+        cache[cwd] = by_session
+    for scope in cache[cwd].get(session, ()):
         try:
             st = store2.RunStore(cwd, scope)
             if not st.exists():
