@@ -233,6 +233,34 @@ async function measure(browser, viewport) {
   assert.ok(!c.names.includes(MESHES[0].name),
     `the mesh the server reports ended is not a row at ${at(c)}`);
 
+  // An older daemon sends no `live_members` at all; the card then falls back
+  // to the session cache, and that path is a different rule — it must still
+  // call a member whose record is absent ended, and it must build its set
+  // ONCE for the split (a per-mesh rebuild was 904 ms a poll at 3,997 meshes,
+  // claunch-gmjd2 review).
+  const noServerField = MESHES.map((m) => { const c2 = { ...m }; delete c2.live_members; return c2; });
+  const fallback = await page.evaluate(([meshes, sessions]) => {
+    meshCache = meshes;
+    sessionsCache = sessions;
+    let built = 0;
+    const real = homeMeshLiveSet;
+    homeMeshLiveSet = function () { built += 1; return real(); };
+    renderHome();
+    homeMeshLiveSet = real;
+    const card = document.querySelector("#home-view .home-mesh");
+    return {
+      built,
+      subs: [...card.querySelectorAll(".home-sub")].map((p) => p.textContent),
+      names: [...card.querySelectorAll(".home-mesh-item")].map((li) => li.title),
+    };
+  }, [noServerField, SESSIONS]);
+  assert.equal(fallback.subs[0], "3 meshes with a live member · 297 ended",
+    `without the server field the card judges by the cache, and an absent record is ended: ${JSON.stringify(fallback)}`);
+  assert.equal(fallback.built, 1,
+    `the fallback set is built once for the whole split, not once per mesh: ${JSON.stringify(fallback)}`);
+  assert.ok(!fallback.names.includes(MESHES[2].name),
+    `s1002 is in no session record, so its mesh is ended on the fallback path: ${JSON.stringify(fallback)}`);
+
   assert.deepEqual(errors, [], `${tag}: no page errors: ${errors.join(" | ")}`);
   await page.close();
 }

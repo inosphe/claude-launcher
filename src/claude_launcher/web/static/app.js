@@ -38987,14 +38987,17 @@ function homeCard(title, href, subtitle) {
    An older daemon sends no `live_members`; the row then falls back to the
    cache test, for the one poll it takes this page to reload after an
    upgrade. */
-function homeMeshLive(m) {
+function homeMeshLive(m, live) {
   const n = m && m.live_members;
   if (typeof n === "number") return n > 0;
-  const live = homeMeshLiveSet();
+  // `live` is the caller's one set for the whole split (see homeMeshSplit).
+  // Building it per mesh cost 904 ms a poll at 3,997 meshes x 8,000 sessions
+  // while the page sat on an older daemon, and `renderHome` polls every 5s.
+  const set = live || homeMeshLiveSet();
   const local = (m && m.members) || [];
   // Another daemon's members are not in this browser's cache; the roster's
   // rule is that an unknown session is not a dead one (app.js:73353).
-  return !local.length || local.some((mem) => live.has(mem.session));
+  return !local.length || local.some((mem) => set.has(mem.session));
 }
 
 function homeMeshLiveSet() {
@@ -39013,7 +39016,12 @@ function homeMeshLiveSet() {
 function homeMeshSplit() {
   const up = [];
   const ended = [];
-  for (const m of meshCache || []) (homeMeshLive(m) ? up : ended).push(m);
+  const rows = meshCache || [];
+  // Built once for the split, and only when a row actually needs it: a daemon
+  // that sends `live_members` never pays for it.
+  const live = rows.some((m) => typeof (m && m.live_members) !== "number")
+    ? homeMeshLiveSet() : null;
+  for (const m of rows) (homeMeshLive(m, live) ? up : ended).push(m);
   return { live: up, ended };
 }
 
