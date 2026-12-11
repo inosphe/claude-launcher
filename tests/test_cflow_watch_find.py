@@ -313,3 +313,99 @@ def test_the_cli_exit_codes(monkeypatch, capsys):
     code, out = _cli(monkeypatch, capsys, None, "r3")
     assert code == cli_cflow2.FIND_ERROR and "no daemon" in out.err
     assert (cli_cflow2.FIND_FOUND, cli_cflow2.FIND_NONE, cli_cflow2.FIND_ERROR) == (0, 1, 2)
+
+
+# -- a quarantined archive (claunch-ovb96.3) ----------------------------------
+
+def test_a_corrupt_quarantined_archive_is_skipped_and_not_reported(tmp_path):
+    scope, first = _start(tmp_path, chart_text=INPUT_CHART, inputs={"run_id": "run.aa11"})
+    st = v2_store.RunStore(str(tmp_path), scope)
+    st.archive()
+    [archived] = cflow_watch._archive_groups(str(tmp_path))[scope]
+    quarantined = archived.with_name(archived.name + cflow_watch.QUARANTINE_SUFFIX)
+    archived.rename(quarantined)
+    (quarantined / "state.json").write_text("{not json", encoding="utf-8")
+    assert cflow_watch._archive_groups(str(tmp_path)) == {}
+    for query in ("run.aa11", first):
+        answer = cflow_watch.find_runs([str(tmp_path)], query)
+        assert answer["matches"] == [] and answer["truncated"] == []
+        assert answer["searched"]["archives"] == 0
+
+
+# -- the gds6 CLI call record (claunch-ovb96.3) -------------------------------
+
+def _row(run, session="w2", op="design", ts="2026-12-11T05:00:00Z", **over):
+    row = {"ts": ts, "run": run, "session": session, "milestone": "sz-m1",
+           "frame": "fr-1" if op == "design" else None, "op": op, "cwd": "/w", "exit": 0}
+    row.update(over)
+    return json.dumps(row, ensure_ascii=False)
+
+
+def test_cli_calls_are_grouped_by_session_and_a_cut_line_is_skipped(tmp_path):
+    record = tmp_path / "calls.jsonl"
+    record.write_text("\n".join([
+        _row("run.713a54e3c5ce"),
+        _row("run.other"),
+        '{"ts": "2026-12-11T05:00:01Z", "run": "run.713a5',   # a write cut short
+        _row("run.713a54e3c5ce", op="wait", ts="2026-12-11T05:00:02Z", exit=7),
+        _row("run.713a54e3c5ce", session="w3", op="retry"),
+    ]) + "\n", encoding="utf-8", newline="")
+    answer = cflow_watch.find_runs([], "run.713a54e3c5ce", cli_calls=record)
+    w2, w3 = answer["matches"]
+    assert (w2["session"], w2["calls"], w2["frame"], w2["milestone"]) == ("w2", 2, "fr-1", "sz-m1")
+    assert w2["last"] == {"ts": "2026-12-11T05:00:02Z", "event": "gds6 wait", "detail": "exit 7"}
+    assert w2["matched"] == ["gds6-cli"] and w2["run"] is None
+    assert w3["session"] == "w3" and answer["truncated"] == []
+    assert answer["searched"]["cli_calls"] == 5
+    # a token inside another id is not that id; a claunch run id never reads the record
+    assert cflow_watch.find_runs([], "run.713a54", cli_calls=record)["matches"] == []
+    assert cflow_watch.find_runs([], "20261211-050000-abcdef",
+                                 cli_calls=record)["searched"].get("cli_calls") == 0
+
+
+def test_the_cli_record_is_read_from_its_tail_only_and_says_so(tmp_path, monkeypatch):
+    record = tmp_path / "calls.jsonl"
+    early = _row("run.early")
+    late = _row("run.late")
+    record.write_bytes((early + "\n" + late + "\n").encode("utf-8"))
+    tail = len(late) + 1 + 5          # the late line and the end of the early one
+    read = []
+    real_open = open
+
+    def watched(path, mode="r", *a, **kw):
+        f = real_open(path, mode, *a, **kw)
+        if str(path) == str(record):
+            real_read = f.read
+            f.read = lambda n=-1: (read.append(n), real_read(n))[1]
+        return f
+
+    monkeypatch.setattr("builtins.open", watched)
+    answer = cflow_watch.find_runs([], "run.late", cli_calls=record, cli_tail_bytes=tail)
+    assert [row["session"] for row in answer["matches"]] == ["w2"]
+    assert read and all(0 <= n <= tail + 1 for n in read)
+    assert any("last %d bytes" % tail in cut["why"] for cut in answer["truncated"])
+    # the cut early line is neither matched nor counted
+    assert cflow_watch.find_runs([], "run.early", cli_calls=record,
+                                 cli_tail_bytes=tail)["matches"] == []
+    # a tail that starts exactly on a line keeps that line
+    exact = cflow_watch.find_runs([], "run.late", cli_calls=record, cli_tail_bytes=len(late) + 1)
+    assert exact["matches"] and exact["searched"]["cli_calls"] == 1
+
+
+def test_a_missing_cli_record_adds_nothing(tmp_path):
+    answer = cflow_watch.find_runs([], "run.none", cli_calls=tmp_path / "absent.jsonl")
+    assert answer["matches"] == [] and answer["truncated"] == []
+    assert "gds6 CLI call record" in answer["why"]
+
+
+def test_the_cli_prints_a_gds6_cli_match(monkeypatch, capsys):
+    row = {"session": "w2", "scope": None, "cwd": "/w", "run": None, "matched": ["gds6-cli"],
+           "gds6_run": "run.713a", "milestone": "sz-m1", "frame": "fr-1", "calls": 2,
+           "last": {"ts": "t", "event": "gds6 wait", "detail": "exit 7"}}
+    code, out = _cli(monkeypatch, capsys, {"matches": [row], "searched": {"dirs": 0, "scopes": 0},
+                                           "truncated": [{"cli_calls": "/d/c.jsonl", "why": "w"}]},
+                     "run.713a")
+    assert code == cli_cflow2.FIND_FOUND
+    assert "w2  gds6 CLI  run run.713a  calls 2  (matched: gds6-cli)" in out.out
+    assert "milestone: sz-m1  frame: fr-1" in out.out and "gds6 wait exit 7" in out.out
+    assert "truncated: /d/c.jsonl w" in out.out
