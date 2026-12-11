@@ -86,7 +86,7 @@ v1(`src/claude_launcher/cflow/`)과 병행한다.
 | `nodes` | 이름 붙은 작업(task) 정의 |
 | `body` | 조합자 트리. 런의 시작점 |
 | `spec` | 명세(8절) |
-| `max_visits` | 한 노드가 런 전체에서 들어갈 수 있는 횟수의 상한. 정수 0 이상, 기본 200. IR의 `meta.max_visits`. 넘으면 그 인스턴스가 `waiting_approval`(reason `visit_limit`)로 멈추고 사람이 `extend --visits`(웹 UI의 「Allow one more visit」, `POST /api/cflow2/extend` 본문 `visits: true`)로 답한다. `0`은 상한 없음이다(세션 수명의 side 런처럼 회차 경계가 없는 정의). 검사 경고 `unbounded-visits`가 붙고, 반복의 `max`는 그대로 필요하다 |
+| `max_visits` | 한 노드에 들어갈 수 있는 횟수의 상한. 정수 0 이상, 기본 200. IR의 `meta.max_visits`. 반복 안의 노드는 가장 가까운 반복의 현재 회차 안에서 센 횟수로, 반복 밖의 노드는 런 전체에서 센 횟수로 판정한다(4.2, claunch-1ltj1). 넘으면 그 인스턴스가 `waiting_approval`(reason `visit_limit`)로 멈추고 사람이 `extend --visits`(웹 UI의 「Allow one more visit」, `POST /api/cflow2/extend` 본문 `visits: true`)로 답한다. `0`은 상한 없음이다(세션 수명의 side 런처럼 회차 경계가 없는 정의). 반복의 `max`는 그대로 필요하고, `force_target` 노드가 있는 정의에만 검사 경고 `unbounded-visits`가 붙는다 |
 | `inputs` | 시작 입력 선언(2.6). IR의 `meta.inputs` |
 | `collections`, `collection_types` | 컬렉션 선언과 재사용할 선언(2.7). IR의 `meta.collections` |
 | `question_types` | 질문 형식 선언(2.10). IR의 `meta.question_types` |
@@ -1002,7 +1002,7 @@ body:
 | `cond` | `cond: [{if: EXPR, then: T}, …, {else: T}]` | 식으로 기계가 고르는 분기 |
 | `choose` | `choose: {prompt, chooser, options: {name: {description, then: T}}}` | 에이전트나 사용자가 고르는 분기. 옵션에 `when: EXPR`을 붙이면 거짓일 때 고를 수 없다. `interval: SECONDS`를 붙이면 에이전트의 선택이 그 간격으로 제한된다(아래 「choose interval」, 늘어나는 간격은 「대기 간격 전략」). 옵션의 `fields:`는 선택과 함께 넘길 값, `quiet: true`는 드라이버를 보내지 않는 에이전트 선택이다(아래 「choose fields·quiet」) |
 | `foreach` | `foreach: {in: EXPR, as: item, do: T, par: false}` | 목록의 항목마다 실행 |
-| `loop` | `loop: {while: EXPR \| until: EXPR, max: N, do: T, rounds: true, self_answer: {probe, describe}}` | 조건 루프. `max` 필수. `rounds: true`는 이 루프의 반복이 워크플로의 회차라는 선언이다(표시용 `round_now`가 이 값만 회차로 읽는다, 2.1). `self_answer`는 상한에 선 이 반복을 세션 에이전트가 `flow_extend`로 열 수 있게 하는 명령이다(4.2 — 통과할 때만 열린다). `visit_hold: {extend, timeout, release}`는 본문에 걸린 방문 상한의 답(연장 폭, 입력을 끄고 정상 종료, 시간 초과 시 그 종료)이다(4.2) |
+| `loop` | `loop: {while: EXPR \| until: EXPR, max: N, do: T, rounds: true, self_answer: {probe, describe}}` | 조건 루프. `max` 필수. `rounds: true`는 이 루프의 반복이 워크플로의 회차라는 선언이다(표시용 `round_now`가 이 값만 회차로 읽는다, 2.1). `self_answer`는 상한에 선 이 반복을 세션 에이전트가 `flow_extend`로 열 수 있게 하는 명령이다(4.2 — 통과할 때만 열린다). `limit_hold: {extend, timeout, release}`는 이 반복의 상한 카드와 본문에 걸린 방문 상한의 답(연장 폭, 입력을 끄고 정상 종료, 시간 초과 시 그 종료)이다(4.2). `visit_hold`는 `limit_hold`의 이전 이름이고 같은 뜻으로 읽힌다(검사 경고 `visit-hold-alias`) |
 | `par` | `par: {branches: {a: T, b: T}, settle: all}` | 병렬 실행. `settle`은 `all`, `allSettled`, `race`, `any`, `quorum:K` |
 | `retry` | `retry: {do: T, max: N, every: SECONDS, until: EXPR, between: T}` | 재시도. `between`은 시도 사이에 실행하는 트리 |
 | `timeout` | `timeout: {do: T, seconds: N, else: T}` | 기한 초과 시 `else`로 감. `seconds`는 시작 입력 참조도 받는다(아래 「seconds의 시작 입력 참조」) |
@@ -2567,7 +2567,8 @@ status, run, workflow, declared, how?}}`가 실린다(아직 없으면 `how`가 
 |---|---|
 | `unknown-side` | `sides:`를 선언한 차트에서 `side:<이름>:` 주소나 `side('<이름>')`이 선언에 없는 이름을 씀. side 런 정의 쪽의 `main:`·형제 주소는 실행 시점에 해석한다 |
 | `peer-write` | `do:`의 `push`·`set`·`remove`가 `main:`·`side:` 주소를 씀 |
-| `unbounded-visits` (경고) | `max_visits: 0` |
+| `unbounded-visits` (경고) | `max_visits: 0`이고 `force_target` 노드가 있다. 모든 반복은 `max`로 묶이므로, 상한 없이 다시 들어갈 수 있는 노드는 강제 이동의 대상뿐이다(claunch-1ltj1) |
+| `visit-hold-alias` (경고) | `loop.visit_hold`: `loop.limit_hold`의 이전 이름이다. 같은 뜻으로 읽힌다 |
 | `set-by-default` (경고) | `set_by: [agent]`를 선언한 입력에 비어 있지 않은 `default`가 있다. 시작 때부터 그 값을 가지므로 에이전트가 시작 뒤에 쓸 수 없다(2.6). `user`에는 해당하지 않는다 |
 | `set-by-unread` (경고) | `set_by`를 선언한 입력을 아무 노드·규칙도 읽지 않는다. 시작 뒤에 바꿔도 아무것도 바뀌지 않는다(2.6, claunch-cetzf.1) |
 | `never-effect-when` (경고) | 조건부 규칙(2.5 `when`)의 `effect.deny`가 작업의 선언된 효과와 겹친다. 조건이 참인 런에서만 금지된다 |
@@ -4087,10 +4088,11 @@ IR의 병렬 진행은 별도의 LLM 대화나 작업 디렉터리를 만들지 
 (그때 이 런을 abort한다). 진행 중 런을 강제 교체해 미완료 일감을 삭제하지 않는다. 실행 중인 서비스의 반영·재시작 조건은 각 일감에
 명시하며, 이 정의에 서비스 재시작 동작은 없다.
 
-정적 검사 경고 두 개는 의도한 구성이다. `par-write-overlap`은 동적 멤버의 파일
+정적 검사 경고 `par-write-overlap`은 의도한 구성이다. 동적 멤버의 파일
 경로를 검사기가 확정할 수 없어 발생한다. 실제 부모 파일 쓰기는 `direct` 슬롯으로
-직렬화하고 자식은 별도 워크트리를 사용한다. `unbounded-visits`는 세션 수명의 총
-노드 방문 수를 제한하지 않기 때문이며, 각 반복과 멤버 수에는 위의 상한이 있다.
+직렬화하고 자식은 별도 워크트리를 사용한다. `max_visits: 0`은 세션 수명의 총
+노드 방문 수를 제한하지 않는다는 선언이고, 각 반복과 멤버 수에는 위의 상한이 있다.
+`force_target` 노드가 없으므로 `unbounded-visits` 경고는 붙지 않는다(claunch-1ltj1).
 
 ### 2.14 레이아웃 메타데이터 (claunch-yklgu.1)
 
@@ -4746,18 +4748,40 @@ slot 이름에 접미(`runs/s15@main`)와 디렉터리 한 층(`runs/<daemon>/s1
   (`claunch cflow2 extend`). 상한에 걸린 항목과 대기 카드에는 그 선언이
   `self_answer`로 실려 `flow_status`의 `loop_limits`와 `waiting` 이벤트에서
   보인다. 재촉 타이머가 돌지 않아도, 통지로 깨어난 턴이 이 문으로 진행한다.
-- 방문 상한: 방문 수는 노드별로 런 전체에서 센다. 차트 최상위 `max_visits`(기본
-  200)를 넘는 진입은 그 노드의 본문이 시작되기 전에 멈추고, 런은
-  `waiting_approval`(reason `visit_limit`)가 된다. 사람이
+- 방문 상한: 차트 최상위 `max_visits`(기본 200)를 넘는 진입은 그 노드의 본문이
+  시작되기 전에 멈추고, 런은 `waiting_approval`(reason `visit_limit`)가 된다. 사람이
   `claunch cflow2 extend --visits [--by N | --stop]`(웹 `POST /api/cflow2/extend`,
   `kind: visits`)로 그 노드의 허용 방문 수를 늘리거나 그 인스턴스를 `fail`로 끝낸다.
-- 반복 본문의 방문 상한 정책(`loop.visit_hold`, claunch-fb1ej): 반복이
-  `visit_hold: {extend: [N...], timeout: 초, release: <bool 입력>}`를 선언하면 그
-  반복의 본문(`do`)에 걸린 방문 상한이 그 정책으로 답해진다. `extend`는 사람이 누를
-  연장 폭 목록(정수 1 이상, 1~6개)이다. `release`는 선언된 bool 시작 입력의 이름이고
-  (아니면 검사 오류 `visit-hold-release`), 답 「release」(`extend --visits --release`,
-  웹 본문 `release: true`)는 그 입력을 `false`로 쓰고 멈춘 본문을 실행하지 않은 채
-  `ok`로 끝낸다 — 그 입력을 읽는 `while`이 거짓이 되어 반복이 정상 종료된다.
+  비교하는 방문 수는 노드의 위치에 따라 다르다(claunch-1ltj1, 사용자 결정 th-c3e992).
+  - 반복 안의 노드: 부모 사슬에서 가장 가까운 반복의 현재 회차(병렬 `foreach`는 그
+    항목) 안에서 그 노드에 들어간 횟수다. 회차가 바뀌면 0부터 다시 센다. 그래서
+    회차마다 한 번씩 들어가는 본문은 반복의 `max`만 따르고, 한 회차 안에서 같은
+    노드에 다시 들어가는 순환(본문 노드로의 강제 이동 등)은 계속 상한에 걸린다.
+    실측: `milestone-scheduler-v2`의 `schedule` 반복(`max: 5000`)이 2026-12-11에
+    `schedule.do`·`dispatch`·`wake` 등의 201번째 진입에서 멈췄고 사람이 다섯 번
+    연장했다. 이 규칙에서는 그 반복이 `max`까지 돈다.
+  - 반복 밖의 노드: 런 전체에서 그 노드에 들어간 횟수다. v2에는 goto가 없으므로
+    이 경우는 강제 이동(`force_target`, 2.11)으로 다시 들어가는 노드다.
+  표시용 `visits`(`$visits`)는 두 경우 모두 런 전체의 누적값이다. `visit_limits`
+  항목은 반복 안의 노드면 `per: "iteration"`, `loop`(센 반복), `visits_total`(누적값)을
+  함께 싣는다. 이 규칙은 엔진의 판정이므로, 데몬이 재기동되면 이미 실행 중인
+  런에도 적용된다.
+- 반복의 상한 정책(`loop.limit_hold`, claunch-1ltj1. 이전 이름 `loop.visit_hold`,
+  claunch-fb1ej): 반복이 `limit_hold: {extend: [N...], timeout: 초, release: <bool
+  입력>}`를 선언하면 그 반복의 `loop_limit` 카드와, 본문(`do`)에 걸린 방문 상한이 그
+  정책으로 답해진다. `extend`는 사람이 누를 연장 폭 목록(정수 1 이상, 1~6개)이다.
+  반복 상한 카드에서는 `max`의 1/5·3/5로 정하는 기본 연장 폭 대신 이 목록을 보여
+  주고, 목록이 없으면 기본 연장 폭을 그대로 쓴다. 오래 도는 반복
+  (`improv-coordinator-v2`의 `issue-loop`·`intake-loop`, `milestone-scheduler-v2`의
+  `schedule`·`landing`)은 `[100, 500, 1000]`을 선언한다. 선언하지 않은 반복은 기본
+  연장 폭을 쓴다. 기본 연장 폭은 `max`에 비례하므로 짧은 반복에는 맞는 크기다.
+  `release`는 선언된 bool 시작 입력의 이름이고(아니면 검사 오류
+  `visit-hold-release`), 답 「release」(`extend --release`, 방문 상한이면
+  `extend --visits --release`, 웹 본문 `release: true`)는 그 입력을 `false`로 쓴다.
+  반복 상한이면 반복을 마지막 값으로 `ok` 종료하고, 방문 상한이면 멈춘 본문을
+  실행하지 않은 채 `ok`로 끝내 그 입력을 읽는 `while`이 거짓이 되어 반복이 정상
+  종료된다. `visit_hold`로 쓴 정의도 같은 뜻으로 컴파일되고 검사 경고
+  `visit-hold-alias`가 붙는다. 두 키를 함께 쓰면 컴파일 오류다.
   release는 본문과 그 아래 노드마다 방문 예산을 새로 준다: `visits`는 그대로 두고
   `visit_extra`를 `max(현재 값, visits)`로 올려 상한을 지금 방문 수보다
   `max_visits`만큼 위에 둔다. 그래서 같은 런에서
@@ -4766,8 +4790,9 @@ slot 이름에 접미(`runs/s15@main`)와 디렉터리 한 층(`runs/<daemon>/s1
   늘어난다.
   `timeout`(초, `release` 필요)이 지나도록 답이 없으면 엔진이 그 release를 스스로
   적용한다(저널 `selected` `option: release, by: timeout`). `flow_status`의
-  `visit_limits` 항목은 `visit_hold`(`extend`, `release`, `timeout`, `deadline`)를
-  싣는다. 선언하지 않은 노드의 방문 상한은 위의 +1/stop 그대로다.
+  `loop_limits` 항목은 `limit_hold`를, `visit_limits` 항목은 `visit_hold`를 싣는다
+  (둘 다 `extend`, `release`, `timeout`, `deadline`). 선언하지 않은 노드의 방문 상한은
+  위의 +1/stop 그대로다.
 - 멈춤의 범위:
 
   | 대기 | 범위 |
@@ -5481,7 +5506,7 @@ spec:
   - 그 밖의 API: `GET /api/cflow2/runs`(v2 런 목록), `GET /api/cflow2/definition?name`
     (컴파일 트리, 검사 결과, 시작 입력 선언, 읽기 전용. `name`은 정의 이름만 받고
     경로면 400), `POST /api/cflow2/select`(사용자 선택, `caller=user`),
-    `POST /api/cflow2/extend`(`loop_limit` 응답: `by`·`reset`·`stop`, 본문에
+    `POST /api/cflow2/extend`(`loop_limit` 응답: `by`·`reset`·`stop`·`release`, 본문에
     `visits: true`면 `visit_limit` 응답이며 `reset`은 400), `POST /api/cflow2/input`
     (사람의 시작 입력 변경, `set_by: [user]`, 2.6), `POST /api/cflow2/nudge | abort | archive | report | move`
     (사람의 조작, 2.11). `GET /api/cflow2/slots?scope=`는 이 데몬이 아는 그 슬롯의

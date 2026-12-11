@@ -391,15 +391,18 @@ def test_a_guard_on_bad_run_data_fails_the_node_with_a_message(tmp_path):
 
 
 def test_a_node_past_max_visits_holds_for_a_person(tmp_path):
+    # outside every loop the run's count is compared (a loop body is counted
+    # per iteration, claunch-1ltj1): a forced move enters ``a`` again
     d = Drv(tmp_path, """
         max_visits: 2
         nodes:
-          a: {prompt: A}
+          a: {prompt: A, force_target: true}
+          z: {prompt: Z}
         body:
-          loop: {while: "true", max: 10, do: a}
+          seq: [a, z]
     """)
-    d.report(d.inst("a"))
-    d.report(d.inst("a"))
+    runtime.force_move("a", "again", **d.kw())
+    d.st = runtime.force_move("a", "again", **d.kw())
     st = d.st
     assert st["status"] == "waiting_approval" and st["reason"] == "visit_limit"
     assert st["visit_limits"][0]["visits"] == 3 and st["visit_limits"][0]["max"] == 2
@@ -407,7 +410,7 @@ def test_a_node_past_max_visits_holds_for_a_person(tmp_path):
         runtime.extend_loop(**d.kw())
     d.st = runtime.extend_visits(by=1, **d.kw())
     assert d.st["status"] == "running" and d.tasks() == ["a"]
-    d.report(d.inst("a"))
+    d.st = runtime.force_move("a", "again", **d.kw())
     assert d.st["reason"] == "visit_limit"
     d.st = cflow2_approve.extend(d.cwd, d.scope, {"kind": "visits", "stop": True})
     assert d.st["status"] == "failed"

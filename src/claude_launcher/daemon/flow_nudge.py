@@ -122,16 +122,30 @@ _V2_LIMIT_PRESSES = {
 }
 
 def visit_hold_presses(hold: dict) -> tuple:
-    """A visit limit's presses when its loop declares ``visit_hold``
-    (claunch-fb1ej), as app.js ``cf2LimitPresses`` draws them: one raise per
-    ``extend`` amount, the release (the input written false, the loop ends
-    normally) when it names one, then stop."""
+    """A visit limit's presses when its loop declares ``limit_hold``
+    (formerly ``visit_hold``, claunch-fb1ej), as app.js ``cf2LimitPresses``
+    draws them: one raise per ``extend`` amount, the release (the input
+    written false, the loop ends normally) when it names one, then stop."""
     out = [(f"Allow {n} more visits", {"by": int(n), "visits": True})
            for n in hold.get("extend") or []]
     if hold.get("release"):
         out.append((f"Release: set {hold['release']} false and continue",
                     {"release": True, "visits": True}))
     out.append(("Stop here", {"stop": True, "visits": True}))
+    return tuple(out)
+
+
+def limit_hold_presses(hold: dict, max_n=None) -> tuple:
+    """A loop limit's presses when the loop declares ``limit_hold``
+    (claunch-1ltj1), as app.js ``cf2LimitPresses`` draws them: one raise per
+    ``extend`` amount -- the raises sized from ``max`` when it lists none --
+    the release when it names one, then stop."""
+    steps = [int(n) for n in hold.get("extend") or []] or list(loop_raise_steps(max_n))
+    out = [(f"Allow {by} more", {"by": by}) for by in steps]
+    if hold.get("release"):
+        out.append((f"Release: set {hold['release']} false and continue",
+                    {"release": True}))
+    out.append(("Stop the loop", {"stop": True}))
     return tuple(out)
 
 
@@ -214,6 +228,8 @@ def v2_presses(entry: dict, answer: dict) -> list:
         return out
     if kind == "visit_limit" and answer.get("visit_hold"):
         presses = visit_hold_presses(answer["visit_hold"])
+    elif kind == "loop_limit" and answer.get("limit_hold"):
+        presses = limit_hold_presses(answer["limit_hold"], answer.get("max"))
     else:
         presses = (_loop_presses(answer.get("max")) if kind == "loop_limit"
                    else _V2_LIMIT_PRESSES.get(kind))

@@ -109,7 +109,7 @@ new Function(
      "sessCflowGated", "sessCflowLabel", "sessCflowGateStep", "fmtOpensAt",
      "sessionCategory", "gateWakeNote",
      "sessionInfoTooltip",
-     "termCflowAnswers", "termCflowQuestion", "cf2LimitPresses", "cf2OptionInput", "termCflow2Answers",
+     "termCflowAnswers", "termCflowQuestion", "cf2LimitPresses", "cf2LoopRaiseSteps", "cf2OptionInput", "termCflow2Answers",
      "termCflow2Question", "sessionLineOnPage", "runGateKindWord", "termCflowView", "pressGateAnswer", "renderTermCflow",
      "personGateRecords", "railOpenedSecs", "gateFeedPartialNote", "runGateFeed",
      "personGateNoticeDue", "openedOnThisClock",
@@ -256,7 +256,8 @@ function localStamp(s) { return String(s); }
     "exports", "pageEl",
     stub
     + ["scopeSession", "sessionCategory", "gateWakeNote", "cf2Card", "cf2AskKind",
-       "cf2Section", "cf2ReasonInput", "cf2LimitPresses", "cflow2RedrawAllowed",
+       "cf2Section", "cf2ReasonInput", "cf2LimitPresses", "cf2LoopRaiseSteps",
+       "cflow2RedrawAllowed",
        "renderCflow2Into"]
       .map(slice).join("\n")
     + `

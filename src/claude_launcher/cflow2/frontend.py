@@ -2613,7 +2613,7 @@ def _batch_spec(ctx, sc, raw: Any, what: str, line: int) -> Dict[str, Any]:
 def _loop_props(**kw: Any) -> Dict[str, Any]:
     base = {"mode": None, "guard": None, "max": None, "child": None, "between": None,
             "every": None, "items": None, "as_name": None, "parallel": False, "carry": None,
-            "rounds": False, "self_answer": None, "visit_hold": None}
+            "rounds": False, "self_answer": None, "limit_hold": None, "hold_key": None}
     base.update(kw)
     return base
 
@@ -2647,56 +2647,65 @@ def _self_answer(ctx, sc, spec, line) -> Optional[Dict[str, Any]]:
     return {"probe": probe, "describe": describe.strip()}
 
 
-VISIT_HOLD_KEYS = ("extend", "timeout", "release")
+LIMIT_HOLD_KEYS = ("extend", "timeout", "release")
 
 
-def _visit_hold(ctx, sc, spec, line) -> Optional[Dict[str, Any]]:
-    """``loop.visit_hold: {extend, timeout, release}`` -- how the run's visit
-    limit (``max_visits``) is answered when it parks this loop's body
-    (claunch-fb1ej). Without it the hold offers the plain one-more-visit and
-    stop presses and waits for a person indefinitely.
+def _limit_hold(ctx, sc, spec, line) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """``loop.limit_hold: {extend, timeout, release}`` -- how this loop's
+    ``loop_limit`` card is answered (claunch-1ltj1), and the visit limit of
+    its body when one parks it (claunch-fb1ej). Without it the card offers
+    the presses sized from ``max`` and waits for a person indefinitely.
 
     ``extend`` lists the raises a person may press (whole numbers, each at
-    least 1). ``release`` names a declared bool start input: the hold then
-    also offers "release" -- the input is written false and the parked body
-    finishes ``ok`` without running, so a ``while`` reading the input ends the
-    loop normally. ``timeout`` (seconds, needs ``release``) applies that
-    release by itself once nobody answered the hold in time."""
-    raw = spec.get("visit_hold")
-    if raw is None:
-        return None
-    m = _need_map(ctx, sc.file, raw, "loop.visit_hold", line)
-    _check_keys(ctx, sc.file, m, VISIT_HOLD_KEYS, "loop.visit_hold")
+    least 1). ``release`` names a declared bool start input: the card then
+    also offers "release" -- the input is written false and the loop finishes
+    ``ok``, as a ``while`` reading the input would end it. ``timeout``
+    (seconds, needs ``release``) applies that release by itself once nobody
+    answered the card in time.
+
+    Returns the policy and the key it was written under: ``visit_hold`` is
+    the former name, read the same (``cflow2 check`` warns on it)."""
+    given = [k for k in ("limit_hold", "visit_hold") if spec.get(k) is not None]
+    if not given:
+        return None, None
+    if len(given) > 1:
+        raise ctx.err(sc.file, _key_line(spec, "visit_hold", line),
+                      "loop: limit_hold and visit_hold are one key (visit_hold is the "
+                      "former name); write limit_hold only")
+    key = given[0]
+    what = f"loop.{key}"
+    m = _need_map(ctx, sc.file, spec[key], what, line)
+    _check_keys(ctx, sc.file, m, LIMIT_HOLD_KEYS, what)
     out: Dict[str, Any] = {"extend": [], "timeout": None, "release": None}
     ext = m.get("extend")
     if ext is not None:
         if not isinstance(ext, list) or not ext or len(ext) > 6:
             raise ctx.err(sc.file, _key_line(m, "extend", line),
-                          "loop.visit_hold.extend must be a list of 1 to 6 whole numbers")
+                          f"{what}.extend must be a list of 1 to 6 whole numbers")
         for v in ext:
             if isinstance(v, bool) or not isinstance(v, int) or v < 1:
                 raise ctx.err(sc.file, _key_line(m, "extend", line),
-                              f"loop.visit_hold.extend: {v!r} is not a whole number of at least 1")
+                              f"{what}.extend: {v!r} is not a whole number of at least 1")
         out["extend"] = sorted(set(int(v) for v in ext))
     rel = m.get("release")
     if rel is not None:
         if not isinstance(rel, str) or not rel.strip():
             raise ctx.err(sc.file, _key_line(m, "release", line),
-                          "loop.visit_hold.release must name a bool start input")
+                          f"{what}.release must name a bool start input")
         out["release"] = rel.strip()
     if m.get("timeout") is not None:
-        t = _number(ctx, sc.file, m.get("timeout"), "loop.visit_hold.timeout",
+        t = _number(ctx, sc.file, m.get("timeout"), f"{what}.timeout",
                     _key_line(m, "timeout", line))
         if t <= 0:
             raise ctx.err(sc.file, _key_line(m, "timeout", line),
-                          "loop.visit_hold.timeout must be a positive number of seconds")
+                          f"{what}.timeout must be a positive number of seconds")
         if out["release"] is None:
             raise ctx.err(sc.file, _key_line(m, "timeout", line),
-                          "loop.visit_hold.timeout needs release (what the timeout applies)")
+                          f"{what}.timeout needs release (what the timeout applies)")
         out["timeout"] = float(t)
     if not out["extend"] and out["release"] is None:
-        raise ctx.err(sc.file, line, "loop.visit_hold needs extend or release")
-    return out
+        raise ctx.err(sc.file, line, f"{what} needs extend or release")
+    return out, key
 
 
 def _b_foreach(ctx, sc, node, value, m, line):
@@ -2720,7 +2729,8 @@ def _b_loop(ctx, sc, node, value, m, line):
     node.type = ir.T_LOOP
     spec = _need_map(ctx, sc.file, value, "loop", line)
     _check_keys(ctx, sc.file, spec, ("while", "until", "max", "do", "between", "every",
-                                     "rounds", "self_answer", "visit_hold"), "loop")
+                                     "rounds", "self_answer", "limit_hold", "visit_hold"),
+                 "loop")
     has = [k for k in ("while", "until") if k in spec]
     if len(has) != 1:
         raise ctx.err(sc.file, line, "loop needs exactly one of while / until")
@@ -2736,9 +2746,10 @@ def _b_loop(ctx, sc, node, value, m, line):
     if not isinstance(rounds, bool):
         raise ctx.err(sc.file, _key_line(spec, "rounds", line),
                       "loop.rounds must be true or false")
+    hold, hold_key = _limit_hold(ctx, sc, spec, line)
     node.props = _loop_props(mode=mode, guard=guard, max=mx, every=every, rounds=rounds,
                              self_answer=_self_answer(ctx, sc, spec, line),
-                             visit_hold=_visit_hold(ctx, sc, spec, line))
+                             limit_hold=hold, hold_key=hold_key)
     lsc = _loop_scope(sc, node)
     node.props["child"] = _sub(ctx, lsc, node, _require(ctx, sc, spec, "do", "loop", line), "do", line)
     if spec.get("between") is not None:
