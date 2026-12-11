@@ -18,11 +18,22 @@ Two reasons, carried as ``why``:
 A held session that woke for a notice is the same incarnation's
 continuation, not a restart, and is not reported. A session with no parent,
 or with no live v2 run in its directory, is not reported either.
+
+One notice per incarnation (claunch-6l6v2). The boot files a delayed record
+in its resume lists as well as in the restore queue, so the boot's announce
+and the delayed start's hook both saw the same session, and every parent
+heard each such child twice. Two rules close it: a session that is not
+running now (the boot's dead record of a delayed restore) is not reported --
+the start reports it, with its run's wait read then -- and every path records
+which incarnation (the session object and its pid) it told the parent of,
+so a second path for the same incarnation sends nothing. A person's later
+respawn is a new incarnation and is told again.
 """
 
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ..cflow2 import runtime
@@ -43,11 +54,24 @@ _CALL_DEPTH = 4
 RESPAWN_KINDS = ("respawn", "resume")
 
 
+def _name_of(entry: Dict[str, Any]) -> str:
+    """A task, choice, wait or ask's name: its label, else the last segment
+    of its node id path, else its instance id."""
+    node = str(entry.get("node") or "")
+    return str(entry.get("label") or node.rsplit(".", 1)[-1]
+               or entry.get("instance") or "")
+
+
 def _wait_of(payload: Dict[str, Any]) -> List[str]:
-    return [str(t.get("label") or t.get("instance") or "")
-            for t in payload.get("tasks") or [] if not t.get("standby")] + [
-        str(c.get("label") or c.get("instance") or "")
-        for c in payload.get("choices") or []]
+    """Where the run stands: its active tasks (standby ones left out), its
+    open choices, the conditions it waits on and the asks it waits for. A
+    run parked on a wait node or an ask has no task, and naming only tasks
+    and choices printed '-' for it (claunch-6l6v2)."""
+    out = [_name_of(t) for t in payload.get("tasks") or []
+           if isinstance(t, dict) and not t.get("standby")]
+    for key in ("choices", "waits", "asks"):
+        out += [_name_of(e) for e in payload.get(key) or [] if isinstance(e, dict)]
+    return list(dict.fromkeys(w for w in out if w))
 
 
 def live_runs(cwd: str, name: str) -> List[Tuple[str, Dict[str, Any]]]:
@@ -89,7 +113,7 @@ def compose(name: str, cwd: str, why: str) -> Optional[str]:
     if inner_scope != main_scope:
         lines.append(f"called: {inner_scope} ({inner.get('workflow')})")
     lines += [
-        f"wait: {', '.join(w for w in _wait_of(inner) if w) or '-'}",
+        f"wait: {', '.join(_wait_of(inner)) or '-'}",
         "protocol: your child session restarted and picks its run up from "
         "flow_status; nothing is lost. Note it; if it stays silent, the "
         "child-stalled notice follows.",
@@ -122,12 +146,50 @@ def _deliver(manager: Any, parent: str, text: str) -> bool:
     return True
 
 
-def notice_for(manager: Any, name: str, why: str) -> Optional[Tuple[str, str]]:
-    """``(parent, text)`` for session ``name``, or None when nobody is owed
-    one (no such session, no parent, no live v2 run)."""
+_TOLD_LOCK = threading.Lock()
+
+
+def _incarnation(session: Any) -> Tuple[Any, Any]:
+    return session, getattr(session, "pid", None)
+
+
+def _claim(manager: Any, name: str, session: Any) -> bool:
+    """Record that this incarnation of ``name`` is told; False when a notice
+    for it already went out (or is going out) by another path."""
+    key = _incarnation(session)
+    with _TOLD_LOCK:
+        told = getattr(manager, "_child_restart_told", None)
+        if told is None:
+            told = {}
+            try:
+                manager._child_restart_told = told
+            except Exception:  # noqa: BLE001 - a manager that takes no attribute
+                return True
+        prev = told.get(name)
+        if prev is not None and prev[0] is key[0] and prev[1] == key[1]:
+            return False
+        told[name] = key
+        return True
+
+
+def _unclaim(manager: Any, name: str, session: Any) -> None:
+    """Forget a claim whose notice did not go out, so a later path may try."""
+    with _TOLD_LOCK:
+        told = getattr(manager, "_child_restart_told", None) or {}
+        prev = told.get(name)
+        if prev is not None and prev[0] is session:
+            told.pop(name, None)
+
+
+def _found(manager: Any, name: str, why: str) -> Optional[Tuple[str, str, Any]]:
+    """``(parent, text, session)`` for session ``name``, or None when
+    nobody is owed one: no such session, not running now, no parent, no
+    live v2 run."""
     try:
         session = manager.get(name)
     except Exception:  # noqa: BLE001
+        return None
+    if getattr(session, "exited", False):
         return None
     sdef = getattr(session, "sdef", None)
     parent = str(getattr(sdef, "parent", "") or "")
@@ -137,17 +199,36 @@ def notice_for(manager: Any, name: str, why: str) -> Optional[Tuple[str, str]]:
     text = compose(name, cwd, why)
     if text is None:
         return None
-    return parent, text
+    return parent, text, session
+
+
+def notice_for(manager: Any, name: str, why: str) -> Optional[Tuple[str, str]]:
+    """``(parent, text)`` for session ``name``, or None when nobody is owed
+    one (no such session, not running now, no parent, no live v2 run)."""
+    found = _found(manager, name, why)
+    return None if found is None else found[:2]
+
+
+def _send(manager: Any, name: str, why: str, parent: str, text: str, session: Any) -> bool:
+    """Deliver one composed notice unless this incarnation was told already."""
+    if not _claim(manager, name, session):
+        log.info("child-restarted: %r (%s) already told for this incarnation; skipped",
+                 name, why)
+        return False
+    log.info("child-restarted: %r (%s) -> parent %r", name, why, parent)
+    if _deliver(manager, parent, text):
+        return True
+    _unclaim(manager, name, session)
+    return False
 
 
 def tell(manager: Any, name: str, why: str) -> bool:
     """Compose and deliver the notice for ``name``; whether one went out."""
-    found = notice_for(manager, name, why)
+    found = _found(manager, name, why)
     if found is None:
         return False
-    parent, text = found
-    log.info("child-restarted: %r (%s) -> parent %r", name, why, parent)
-    return _deliver(manager, parent, text)
+    parent, text, session = found
+    return _send(manager, name, why, parent, text, session)
 
 
 def tell_many(manager: Any, names: Iterable[str], why: str) -> int:
@@ -167,21 +248,21 @@ async def announce(manager: Any, names: Iterable[str], why: str) -> int:
     clock types its own)."""
     from . import pools
 
-    def read() -> List[Tuple[str, str]]:
+    def read() -> List[Tuple[str, str, str, Any]]:
         found = []
         for name in dict.fromkeys(names):
             try:
-                hit = notice_for(manager, name, why)
+                hit = _found(manager, name, why)
             except Exception:  # noqa: BLE001
                 log.exception("child-restarted for %r failed", name)
                 continue
             if hit is not None:
-                found.append(hit)
+                found.append((name, *hit))
         return found
 
     sent = 0
-    for parent, text in await pools.background(read):
-        sent += bool(_deliver(manager, parent, text))
+    for name, parent, text, session in await pools.background(read):
+        sent += bool(_send(manager, name, why, parent, text, session))
     return sent
 
 
