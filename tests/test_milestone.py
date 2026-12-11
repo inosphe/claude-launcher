@@ -578,6 +578,172 @@ def test_show_many_answers_what_show_answers_on_a_real_bd_board(bd_board):
         assert got[iid] == board.show(iid)
 
 
+# --------------------------------------------------------------------------- #
+# the whole board from one export (claunch-nczcp)
+# --------------------------------------------------------------------------- #
+
+def _export_row(iid, *, status="open", deps=(), created="2026-01-01T00:00:00Z", **kw):
+    """A row as ``bd export`` writes it: the edges the issue holds, counts 0."""
+    return {"_type": "issue", "id": iid, "title": f"t-{iid}", "status": status,
+            "priority": 2, "issue_type": kw.pop("type", "task"), "labels": [f"spec:{NAME}"],
+            "comments": [], "created_at": created, "dependency_count": 0,
+            "dependent_count": 0,
+            "dependencies": [{"issue_id": iid, "depends_on_id": o, "type": t,
+                              "created_at": created} for o, t in deps], **kw}
+
+
+def test_export_rows_become_the_rows_show_answers_edge_by_edge():
+    """Each nested row is the other issue's brief: a closed blocker keeps
+    its status, an edge to an issue the board does not hold is left out as
+    ``show`` leaves it out, and the dependents are the same edges read from the other end, in the
+    order those issues were made."""
+    rows = [_export_row("E", type="epic", created="2026-01-01T00:00:01Z"),
+            _export_row("old", status="closed", created="2026-01-01T00:00:02Z"),
+            _export_row("s2", deps=[("E", "parent-child")], created="2026-01-01T00:00:04Z"),
+            _export_row("s1", deps=[("E", "parent-child"), ("old", "blocks"),
+                                    ("other-x1", "blocks")], created="2026-01-01T00:00:03Z"),
+            {"_type": "memory", "id": "m1"}]
+    listed, shown = milestone.show_rows_from_export(rows)
+    assert [r["id"] for r in listed] == ["E", "old", "s2", "s1"]
+    assert all("_type" not in r for r in listed)
+    brief = {"created_at": milestone._BRIEF_DATE, "updated_at": milestone._BRIEF_DATE}
+    assert shown["s1"]["dependencies"] == [
+        {"id": "E", "title": "t-E", "status": "open", "priority": 2, "issue_type": "epic",
+         **brief, "dependency_type": "parent-child"},
+        {"id": "old", "title": "t-old", "status": "closed", "priority": 2,
+         "issue_type": "task", **brief, "dependency_type": "blocks"}]
+    assert (shown["s1"]["parent"], shown["s1"]["dependency_count"],
+            shown["s1"]["dependent_count"]) == ("E", 3, 0), "bd counts the edge it leaves out"
+    assert "dependents" not in shown["s1"]
+    assert [(d["id"], d["status"], d["dependency_type"]) for d in shown["E"]["dependents"]] == [
+        ("s1", "open", "parent-child"), ("s2", "open", "parent-child")]
+    assert [(d["id"], d["dependency_type"]) for d in shown["old"]["dependents"]] == [
+        ("s1", "blocks")]
+    assert "dependencies" not in shown["E"] and "parent" not in shown["E"]
+    assert shown["E"]["dependent_count"] == 2
+
+
+class ExportBoard(BulkBoard):
+    """BulkBoard with :meth:`milestone.CliBoard.export_rows`: the export is
+    what ``show`` of every row answers, so the two read paths agree and the
+    tests below see which one the snapshot took."""
+
+    fail_export = False
+
+    def export_rows(self):
+        self.calls.append(("export",))
+        if self.fail_export:
+            raise milestone.MilestoneError("export refused")
+        return ([dict(r) for r in self.rows.values()],
+                {i: FakeBoard.show(self, i) for i in self.rows})
+
+
+def _wide(n, board):
+    return milestone_board(scopes=tuple(f"s{i}" for i in range(n)), board=board)
+
+
+def test_a_read_of_fewer_ids_than_the_bound_keeps_the_bulk_show():
+    n = milestone.EXPORT_MIN_IDS - 1
+    b = _wide(n, ExportBoard())
+    milestone.scope_rows(b, NAME)
+    assert ("export",) not in b.calls
+    assert [c[0] for c in b.calls if c[0] in ("show", "show_many")] == ["show", "show_many"]
+
+
+def test_a_read_of_the_bound_reads_the_board_once_by_export():
+    n = milestone.EXPORT_MIN_IDS
+    b = _wide(n, ExportBoard())
+    rows = milestone.scope_rows(b, NAME)
+    # The epic's own show (its children) comes before the scopes are known.
+    assert [c for c in b.calls if c[0] in ("export", "show", "show_many")] == [
+        ("show", "E"), ("export",)]
+    assert rows == milestone.scope_rows(_wide(n, CountingBoard()), NAME)
+
+
+def test_a_failed_export_falls_back_to_the_bulk_show():
+    n = milestone.EXPORT_MIN_IDS
+    b = _wide(n, ExportBoard())
+    b.fail_export = True
+    rows = milestone.scope_rows(b, NAME)
+    assert [c[0] for c in b.calls if c[0] in ("export", "show", "show_many")] == [
+        "show", "export", "show_many"]
+    assert rows == milestone.scope_rows(_wide(n, CountingBoard()), NAME)
+
+
+def test_a_loaded_snapshot_answers_every_read_and_lists_from_the_export():
+    b = milestone_board(board=ExportBoard())
+    snap = milestone._snapshot(b)
+    assert snap.load_board() is True and snap.load_board() is True
+    st = milestone.state(snap, NAME)
+    rows = milestone.scope_rows(snap, NAME)
+    assert [c for c in b.calls if c[0] in ("export", "show", "show_many", "list")] == [("export",)]
+    plain = milestone_board(board=CountingBoard())
+    assert st == milestone.state(plain, NAME)
+    assert rows == milestone.scope_rows(milestone_board(board=CountingBoard()), NAME)
+
+
+def test_cli_board_export_reads_a_scratch_file_and_removes_it(monkeypatch, tmp_path):
+    tmp_path = tmp_path / "scratch"
+    tmp_path.mkdir()
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path))
+    asked = []
+
+    def run(args):
+        asked.append(list(args))
+        Path(args[2]).write_text(
+            json.dumps(_export_row("a")) + "\n\nnot json\n"
+            + json.dumps(_export_row("b", deps=[("a", "blocks")])) + "\n", encoding="utf-8")
+    board = milestone.CliBoard("/nowhere")
+    monkeypatch.setattr(board, "run", run)
+    listed, shown = board.export_rows()
+    assert [a[:2] for a in asked] == [["export", "-o"]] and len(asked[0]) == 3
+    assert Path(asked[0][2]).parent == tmp_path and not Path(asked[0][2]).exists()
+    assert [r["id"] for r in listed] == ["a", "b"]
+    assert shown["a"]["dependents"][0]["id"] == "b"
+    monkeypatch.setattr(board, "run", lambda args: None)
+    with pytest.raises(milestone.MilestoneError, match="no issues"):
+        board.export_rows()
+    assert list(tmp_path.iterdir()) == []
+
+
+@needs_bd
+def test_export_rows_answer_what_show_answers_on_a_real_bd_board(bd_board):
+    """Field by field against bd's own ``show``, with a closed blocker and
+    an edge to an issue the board does not hold; the scope rows and the
+    state agree on both paths."""
+    tmp_path, (epic, scope, grand) = bd_board
+    env = {**os.environ, "BD_NON_INTERACTIVE": "1"}
+
+    def bd(*args):
+        out = subprocess.run(["bd", *args, "--json"], cwd=tmp_path, env=env, check=True,
+                             capture_output=True, text=True, timeout=60).stdout
+        data = json.loads(out) if out.strip() else None
+        return data[0] if isinstance(data, list) and data else data
+    old = bd("create", "old blocker", "--type", "task")["id"]
+    bd("dep", "add", scope, old)
+    bd("close", old, "--reason", "done")
+    bd("dep", "add", scope, "external:other-board:cap")
+    board = CountingBdBoard(str(tmp_path))
+    _listed, shown = board.export_rows()
+    ids = [epic, scope, grand, old]
+    got = board.show_many(ids)
+    for iid in ids:
+        want = {k: v for k, v in got[iid].items() if k != "revision"
+                and not k.startswith("epic_")}
+        have = dict(shown[iid])
+        for key in ("dependencies",):
+            want[key] = sorted(want.get(key) or [], key=lambda d: d["id"])
+            have[key] = sorted(have.get(key) or [], key=lambda d: d["id"])
+        assert have == want, iid
+    assert any(d["id"] == old and d["status"] == "closed"
+               for d in shown[scope]["dependencies"])
+    snap = milestone._snapshot(board)
+    assert snap.load_board()
+    plain = milestone._snapshot(CountingBdBoard(str(tmp_path)))
+    assert milestone.scope_rows(snap, NAME) == milestone.scope_rows(plain, NAME)
+    assert milestone.state(snap, NAME) == milestone.state(plain, NAME)
+
+
 def test_the_snapshot_answers_what_the_plain_reads_answer(monkeypatch):
     """The memoized path returns the same answer in full, not a summary of
     it. A mutation that hands the first answer to every question reds this
