@@ -1131,6 +1131,8 @@ BROWSER_CHECKS = [
         "mobiletokens_browser.cjs",
         "chipoverflow_browser.cjs",
         "viewportdebug_browser.cjs",
+        # the phone layout follows visualViewport.offsetTop (claunch-q9e00)
+        "viewportoffset_browser.cjs",
         "mobiledetail_browser.cjs",
         "mobilefab_browser.cjs",
         "phonetabs_browser.cjs",

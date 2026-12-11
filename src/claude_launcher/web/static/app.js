@@ -34209,20 +34209,63 @@ $("mobile-bottom").addEventListener("click", () => {
 
 /* The layout viewport doesn't shrink when the on-screen keyboard opens, so
    100dvh would push the prompt behind the keys. Track the visual viewport
-   instead and let the terminal fit what's actually visible. */
-function syncViewportHeight() {
+   instead and let the terminal fit what's actually visible.
+
+   The visible area is a rectangle, not only a height (claunch-q9e00): when
+   iOS raises the keyboard for a focused field it can also move that
+   rectangle down the page (visualViewport.offsetTop > 0), and a layout of the
+   right height left at the top of the page then shows its lower part over
+   blank space. On a phone two things follow:
+     1. a scroll of the page itself is taken back to the top -- the page is
+        laid out to fit the window and has nothing below it to show
+        (html/body overflow: hidden), and undoing the scroll also brings the
+        fixed-position overlays back with it;
+     2. whatever offset is left after that is written to --app-top, which
+        moves #layout down onto the visible rectangle (style.css, phone
+        block).
+   The same path covers a keyboard that takes the lower half of a folding
+   phone: the visible rectangle is the upper half. Viewport segments and
+   device posture are read by the debug overlay only, not here, until values
+   from a real device say what they report.
+
+   While the page is pinch-zoomed the offset follows the user's panning, not
+   the keyboard, so --app-top stays 0 (claunch-m5olr). Above the phone
+   breakpoint nothing reads --app-top. */
+function visibleViewport() {
   const vv = window.visualViewport;
-  document.documentElement.style.setProperty(
-    "--app-h", `${Math.round(vv ? vv.height : window.innerHeight)}px`
-  );
+  if (!vv) return { height: window.innerHeight, top: 0 };
+  const zoomed = vv.scale > 1.01;
+  return { height: vv.height, top: zoomed ? 0 : Math.max(0, vv.offsetTop) };
+}
+
+function unscrollPage() {
+  if (!MOBILE_MQ.matches) return;
+  if (window.scrollY !== 0 || window.scrollX !== 0) window.scrollTo(0, 0);
+}
+
+function syncViewportHeight() {
+  unscrollPage();
+  const { height, top } = visibleViewport();
+  const root = document.documentElement.style;
+  root.setProperty("--app-h", `${Math.round(height)}px`);
+  root.setProperty("--app-top", `${Math.round(top)}px`);
 }
 if (window.visualViewport) {
   window.visualViewport.addEventListener("resize", () => {
     syncViewportHeight();
     refitSoon();
   });
+  // The keyboard can move the visible area without resizing it.
+  window.visualViewport.addEventListener("scroll", syncViewportHeight);
 }
 window.addEventListener("resize", syncViewportHeight);
+window.addEventListener("scroll", () => { if (MOBILE_MQ.matches) syncViewportHeight(); });
+document.addEventListener("focusin", () => {
+  if (!MOBILE_MQ.matches) return;
+  // iOS scrolls the focused field into view after focus; measure once it has.
+  syncViewportHeight();
+  setTimeout(syncViewportHeight, 300);
+});
 syncViewportHeight();
 
 /* A readout of the heights the page is laid out against (claunch-npk4c).
@@ -34266,7 +34309,27 @@ function viewportDebugRows() {
     ["#layout h", layout ? px(layout.getBoundingClientRect().height) : "n/a"],
     ["safe top", inset("top")],
     ["safe bottom", inset("bottom")],
+    ["--app-top", root.style.getPropertyValue("--app-top") || "unset"],
+    ["scrollY", px(window.scrollY)],
+    ["segments", viewportSegmentsReading()],
+    ["posture", devicePostureReading()],
   ];
+}
+
+/* Viewport Segments (window.viewport.segments) and Device Posture
+   (navigator.devicePosture.type) are read here only, for a folding phone's
+   numbers to be reported from the device (claunch-q9e00); no layout depends
+   on them. Either is "n/a" where the browser does not offer it. */
+function viewportSegmentsReading() {
+  const segs = window.viewport && window.viewport.segments;
+  if (!segs) return "n/a";
+  return `${segs.length}: ` + [...segs].map((r) =>
+    `${Math.round(r.x)},${Math.round(r.y)} ${Math.round(r.width)}x${Math.round(r.height)}`).join(" | ");
+}
+
+function devicePostureReading() {
+  const dp = navigator.devicePosture;
+  return dp && dp.type ? String(dp.type) : "n/a";
 }
 
 function renderViewportDebug() {
@@ -34300,6 +34363,9 @@ function startViewportDebug() {
   if (window.visualViewport) {
     window.visualViewport.addEventListener("resize", again);
     window.visualViewport.addEventListener("scroll", again);
+  }
+  if (navigator.devicePosture && navigator.devicePosture.addEventListener) {
+    navigator.devicePosture.addEventListener("change", again);
   }
 }
 

@@ -8388,8 +8388,16 @@ body.embed #main { width: 100%; }
   /* --app-h is the *visual* viewport: an on-screen keyboard shrinks that
      but not 100dvh, and the terminal has to fit what's left or type into
      rows hidden behind the keys. JS keeps it current; 100dvh is the value
-     until the first measurement lands. */
-  #layout { flex-direction: column; height: 100vh; height: var(--app-h, 100dvh); }
+     until the first measurement lands. --app-top is how far down the page
+     the visible area starts (visualViewport.offsetTop, 0 while pinch-zoomed);
+     iOS can move it when the keyboard opens, and #layout follows it so the
+     visible area shows the app and not blank page (claunch-q9e00). `top`
+     on the relative box moves it without making it the containing block of
+     its fixed-position descendants, which a transform would. */
+  #layout {
+    flex-direction: column; height: 100vh; height: var(--app-h, 100dvh);
+    top: var(--app-top, 0px);
+  }
 
   /* ---- session mode ---- */
   #mobile-top {
