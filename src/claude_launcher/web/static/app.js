@@ -3407,7 +3407,7 @@ function railEndedText(s) {
   // for a session the next boot is about to start -- an ending and a return
   // in one line. The row's state segment (railMetaText) carries the queue
   // place; this only stops the line from calling it an ending.
-  const restart = restartLabel(s);
+  const restart = typeof restartLabel === "function" ? restartLabel(s) : "";
   if (restart) return restart;
   if (a.kind === "self") return a.reason === "handoff" ? "handed off" : "self-exit";
   if (a.kind === "os") return "OS shutdown";
