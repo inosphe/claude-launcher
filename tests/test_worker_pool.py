@@ -275,6 +275,25 @@ def test_release_requeues_and_withdraw_cancels(tmp_path):
     assert pool.heartbeat(other, {"protocol": 1, "leases": [{"lease_id": lid2}]})["cancel"] == [lid2]
 
 
+def test_withdraw_with_more_ended_leases_than_are_kept(tmp_path):
+    """Withdrawing a leased job ends its lease, and ending a lease trims the
+    ended ones beyond KEEP_FINISHED out of the table being walked: the walk
+    raised "dictionary changed size during iteration" on every scheduler
+    pass that withdrew a job (2026-12-11)."""
+    from claude_launcher.daemon import worker_pool as wp
+
+    pool = _pool(tmp_path)
+    wid, token, rec = _approved(pool)
+    for i in range(wp.KEEP_FINISHED + 1):
+        pool.leases[f"old-{i}"] = {"lease_id": f"old-{i}", "job_id": f"gone-{i}",
+                                   "state": "cancelled", "worker_id": wid}
+    jid = pool.offer(dict(JOB))
+    lid = _claim(pool, rec)["lease_id"]
+    assert pool.withdraw(jid)
+    assert pool.leases[lid]["state"] == "cancelled" and pool.jobs[jid]["state"] == "withdrawn"
+    assert sum(1 for x in pool.leases.values() if x["state"] != "active") <= wp.KEEP_FINISHED
+
+
 def test_a_released_job_is_not_leased_again_to_the_worker_that_released_it(tmp_path):
     """claunch-i5bqz.8: one worker would otherwise take it straight back."""
     pool = _pool(tmp_path)

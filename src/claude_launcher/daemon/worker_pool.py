@@ -929,7 +929,11 @@ class WorkerPool:
             return False
         if job_id in self._queue:
             self._queue.remove(job_id)
-        for lease in self.leases.values():
+        # A copy: _end_lease trims ended leases out of self.leases once more
+        # than KEEP_FINISHED are kept, which broke this loop with "dictionary
+        # changed size during iteration" on every scheduler pass that
+        # withdrew a job (2026-12-11).
+        for lease in list(self.leases.values()):
             if lease["job_id"] == job_id and lease["state"] == "active":
                 self._end_lease(lease, "cancelled", requeue=False)
         job["state"] = "withdrawn"
