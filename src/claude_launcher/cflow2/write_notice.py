@@ -19,7 +19,6 @@ a command at most one :data:`TIMEOUT`.
 
 from __future__ import annotations
 
-import os
 import threading
 import time
 from pathlib import Path
@@ -46,7 +45,7 @@ def notify(cwd: Path, scope: str) -> bool:
     """Post the write of ``scope`` in ``cwd``; True when the daemon took it.
     Never raises."""
     global _quiet_until
-    if request_context.mode() == request_context.DAEMON or os.environ.get(OFF_ENV):
+    if request_context.mode() == request_context.DAEMON or request_context.getenv(OFF_ENV):
         return False
     key = (str(cwd), str(scope))
     now = time.monotonic()
