@@ -246,12 +246,28 @@ def tree_of(checkout: Path) -> str:
     return reposync.git(str(checkout), "rev-parse", "HEAD^{tree}")
 
 
-def remove_checkout(repo: Optional[str], workdir: Path, checkout: Path) -> None:
+def _git_cleanup(argv: list) -> bool:
+    """One ``git worktree`` command of the cleanup, ended after
+    :data:`GIT_TIMEOUT`. Whoever waits for the cleanup is the lease's
+    ``finally``, which gives the worker's budget back only after it
+    (claunch-i5bqz.48); a git that never ends would keep the budget for
+    good. Returns False when it ran out of time: the checkout is then in an
+    unknown state and the caller marks its slot dirty."""
+    try:
+        subprocess.run(argv, capture_output=True, timeout=GIT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        log.warning("%s did not end in %.0fs", " ".join(argv[3:5]), GIT_TIMEOUT)
+        return False
+    return True
+
+
+def remove_checkout(repo: Optional[str], workdir: Path, checkout: Path) -> bool:
     """Remove the worktree ``checkout`` from ``repo`` and the whole
-    ``workdir`` around it."""
+    ``workdir`` around it. False when a git command of the cleanup ran out
+    of time (:func:`_git_cleanup`)."""
+    ended = True
     if repo and checkout.exists():
-        subprocess.run(["git", "-C", repo, "worktree", "remove", "--force",
-                        str(checkout)], capture_output=True)
+        ended = _git_cleanup(["git", "-C", repo, "worktree", "remove", "--force", str(checkout)]) and ended
     # A process killed a moment ago still holds its working directory on
     # Windows, so the first removal can fail silently; retry briefly.
     for attempt in range(25 if os.name == "nt" else 1):
@@ -260,7 +276,8 @@ def remove_checkout(repo: Optional[str], workdir: Path, checkout: Path) -> None:
             break
         time.sleep(0.2)
     if repo:
-        subprocess.run(["git", "-C", repo, "worktree", "prune"], capture_output=True)
+        ended = _git_cleanup(["git", "-C", repo, "worktree", "prune"]) and ended
+    return ended
 
 
 #: ``signal.SIGKILL``; Windows' ``signal`` has no such name, and the POSIX

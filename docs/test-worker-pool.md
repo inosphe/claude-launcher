@@ -778,7 +778,8 @@ worker 프로세스가 받은 값을 이 보고에 그대로 싣는다. 응답 `
 |---|---|---|
 | `pool_enabled` | `true` | false면 `/pool/*`이 모두 `503 pool_disabled`. 사람용 목록 API는 동작한다 |
 | `pool_heartbeat` | `15` | worker의 heartbeat·pending 재문의 간격(초), 데몬의 `reap()` 간격 |
-| `pool_lease_timeout` | `60` | 진행 보고·heartbeat 없이 이 초가 지나면 lease 회수 |
+| `pool_lease_timeout` | `60` | 진행 보고·heartbeat 없이 이 초가 지나면 lease 회수(응답이 끊긴 lease에만 해당. 실행 시간 상한은 `pool_lease_limit`) |
+| `pool_lease_limit` | `10800` | lease 하나가 시작부터 끝까지 실행될 수 있는 최대 시간(초, 60–604800). worker가 계속 보고해도 넘으면 worker가 lease의 프로세스 트리를 종료하고 `timeout` 결과를 보낸 뒤 budget을 반납한다. 데몬이 lease 발급 때 job의 `lease_limit`에 싣고, 없는 job(이 키 이전 데몬)에는 worker가 같은 10800을 쓴다. job의 `timeout`도 그대로 적용되어 짧은 쪽이 실행을 끝낸다. `pool_lease_timeout`(무응답 회수)과 다른 값이다 |
 | `pool_worker_timeout` | `60` | heartbeat 없이 이 초가 지나면 `liveness: offline` |
 | `pool_stall_timeout` | `1800` | `testing` 밖의 단계에서 진행 보고·출력 없이 이 초가 지나면 heartbeat가 와도 lease 회수 (60–604800) |
 | `pool_stall_timeout_testing` | `7200` | `testing` 단계의 같은 상한 (60–604800) |
@@ -789,9 +790,9 @@ worker 프로세스가 받은 값을 이 보고에 그대로 싣는다. 응답 `
 | `pool_log_keep_days` | `7` | 끝난 lease와 worker의 로그를 이 일수가 지나면 지운다 |
 | `pool_log_total_bytes` | `268435456` | 로그 전체가 이보다 크면 오래된 것부터 지운다. 실행 중인 lease는 지우지 않는다 |
 
-웹 UI의 설정 카드(Settings·Window 페이지)는 `PUT /api/pool-setting`으로 위 네
+웹 UI의 설정 카드(Settings·Window 페이지)는 `PUT /api/pool-setting`으로 위 다섯
 키와 10절의 스케줄러 키 여덟 개를 쓴다. 허용 범위: `pool_heartbeat` 1–3600,
-`pool_lease_timeout`·`pool_worker_timeout`·`pool_claim_timeout` 1–86400,
+`pool_lease_timeout`·`pool_worker_timeout`·`pool_claim_timeout` 1–86400, `pool_lease_limit` 60–604800,
 `pool_dispatch_order` 서로 다른 단어 50개까지의 목록(`local`과 worker id, 빈 목록 허용), `pool_max_attempts` 1–20(정수), `pool_push_timeout`
 1–3600, `pool_ref_grace` 1–604800, `pool_ref_sweep` 1–86400, `pool_snapshot_untracked` 불리언, `pool_push_remote` 1–255자 문자열, `pool_push_protected` 문자열 50개까지의 목록(빈 목록 허용),
 `pool_require_platform` `{os?, wsl?, python?}`(빈 객체는 모든 플랫폼),
