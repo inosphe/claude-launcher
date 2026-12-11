@@ -4047,6 +4047,64 @@ def test_the_opening_says_which_no_issue_answer_was_given(home, tmp_path, repo):
     asyncio.run(run())
 
 
+def test_the_opening_carries_the_checkouts_create_hook_warnings(home, tmp_path, repo):
+    """A checkout whose create hook exited 0 with warnings (claunch-alovc):
+    every session that starts in it reads them in its opening, once, as one
+    block. A checkout without them opens as before."""
+    from claude_launcher import worktree as worktree_mod
+    from claude_launcher.daemon import onboard
+
+    _register_py_harness()
+    br = FakeBr()
+    board = _board(br, repo)
+
+    # a linked checkout inside the board's directory: its `.git` file points
+    # at an admin directory holding the creation record the hook left
+    checkout = repo / "wt"
+    admin = tmp_path / "admin"
+    admin.mkdir()
+    checkout.mkdir()
+    (checkout / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+    (admin / worktree_mod.CREATE_RECORD).write_text(json.dumps({
+        "mode": "hook", "command": ["ue-setup", "worktree", "create"],
+        "created_at": "2026-12-11T05:00:00+00:00",
+        "warnings": ["post_step tsc failed: exit 2"],
+    }), encoding="utf-8")
+
+    seen = {}
+    real = onboard.arrange
+
+    async def spy(plan, **kw):
+        seen[kw["name"]] = plan.task
+        return await real(plan, **kw)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm, board)
+        onboard.arrange = spy
+        try:
+            for name, cwd in (("a", checkout), ("b", repo)):
+                await client.post(
+                    "/api/sessions",
+                    json={"name": name, "profile": "py", "cwd": str(cwd),
+                          "task": "just do this", "beads": False},
+                    headers=BEARER,
+                )
+            assert seen["a"].count("[worktree]") == 1
+            assert "ue-setup worktree create" in seen["a"]
+            assert "2026-12-11T05:00:00+00:00" in seen["a"]
+            assert "- post_step tsc failed: exit 2" in seen["a"]
+            assert "[worktree]" not in seen["b"]
+            assert seen["b"].startswith("just do this\n\nno issue:")
+            await mgr.shutdown_all()
+        finally:
+            onboard.arrange = real
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_a_bare_no_issue_session_still_gets_the_wait_note(home, tmp_path, repo):
     """`beads: false` with nothing else asked for still opens with the answer.
 

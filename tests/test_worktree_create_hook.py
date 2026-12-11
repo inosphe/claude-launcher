@@ -45,6 +45,8 @@ if not os.environ.get("HOOK_SKIP"):
         args += [env["CLAUNCH_WT_PATH"], env["CLAUNCH_WT_BRANCH"]]
     subprocess.run(args, cwd=env["CLAUNCH_WT_ROOT"], check=True,
                    capture_output=True)
+if os.environ.get("HOOK_STDOUT"):
+    sys.stdout.write(os.environ["HOOK_STDOUT"])
 '''
 
 
@@ -68,7 +70,7 @@ def repo(tmp_path, repo_template, monkeypatch):
     monkeypatch.delenv(worktree.SESSION_ENV, raising=False)
     monkeypatch.delenv(worktree.WORKTREE_DIR_ENV, raising=False)
     monkeypatch.setenv("HOOK_ENV_OUT", str(tmp_path / "hook-env.json"))
-    for name in ("HOOK_EXIT", "HOOK_SKIP"):
+    for name in ("HOOK_EXIT", "HOOK_SKIP", "HOOK_STDOUT"):
         monkeypatch.delenv(name, raising=False)
     return repo_template("create-hook", _build_repo, tmp_path / "repo")
 
@@ -253,6 +255,115 @@ def test_a_broken_config_refuses_rather_than_falling_back_to_git(repo):
     with pytest.raises(worktree.WorktreeError, match="non-empty list"):
         worktree.create(repo, "fallback")
     assert not (worktree.worktrees_dir(repo) / "fallback").exists()
+
+
+# --------------------------------------------------------------------------- #
+# warnings a successful hook reports (claunch-alovc)
+# --------------------------------------------------------------------------- #
+#: The hook-mode contract: the last non-empty stdout line is one compact JSON
+#: object whose `warnings` is a list of strings. Human output goes before it.
+WARNED = 'cloning...\n{"ok": true, "warnings": ["tsc post_step failed", "ddc cold"]}\n'
+
+
+@pytest.mark.parametrize("stdout, expected", [
+    (WARNED, ["tsc post_step failed", "ddc cold"]),
+    ('{"warnings": ["one"]}\n\n  \n', ["one"]),             # trailing blank lines
+    ('{"ok": true, "warnings": []}', []),
+    ('{"ok": true}', []),                                   # no warnings key
+    ('{"warnings": "one"}', []),                            # not a list
+    ('{"warnings": ["one", 2]}', []),                       # not all strings
+    ('{"warnings": ["", "  ", "x"]}', ["x"]),                # blanks dropped
+    ('["one"]', []),                                        # not an object
+    ('{"warnings": ["one"]}\ndone.', []),                   # JSON not last
+    ("plain old hook output\n", []),
+    ("", []),
+])
+def test_only_the_contract_line_is_read_as_warnings(stdout, expected):
+    assert worktree.hook_warnings(stdout) == expected
+
+
+def test_a_hooks_warnings_reach_the_record_beside_the_mode(repo, monkeypatch):
+    """create() writes the whole record after the hook wrote its warnings;
+    the second write keeps them, beside the mode."""
+    use_hook(repo)
+    monkeypatch.setenv("HOOK_STDOUT", WARNED)
+    wt = worktree.create(repo, "warned")
+    record = json.loads((worktree._admin_dir(wt.path) / worktree.CREATE_RECORD)
+                        .read_text(encoding="utf-8"))
+    assert record["mode"] == worktree.MODE_HOOK
+    assert record["warnings"] == ["tsc post_step failed", "ddc cold"]
+    assert worktree.created_mode(wt.path) == worktree.MODE_HOOK
+
+    found = worktree.created_warnings(wt.path)
+    assert found["warnings"] == ["tsc post_step failed", "ddc cold"]
+    assert found["created_at"]
+    # read from a directory inside the checkout too: a session may start there
+    inner = wt.path / "sub"
+    inner.mkdir()
+    assert worktree.created_warnings(inner) == found
+
+    note = worktree.compose_warnings_note(found)
+    assert note.startswith("[worktree]")
+    assert found["created_at"] in note
+    assert "may already be resolved" in note
+    assert "- tsc post_step failed" in note and "- ddc cold" in note
+
+
+@pytest.mark.parametrize("stdout", ['{"ok": true, "warnings": []}\n', "done\n", ""])
+def test_a_hook_without_warnings_leaves_the_record_as_before(repo, monkeypatch, stdout):
+    use_hook(repo)
+    monkeypatch.setenv("HOOK_STDOUT", stdout)
+    wt = worktree.create(repo, "quiet")
+    record = json.loads((worktree._admin_dir(wt.path) / worktree.CREATE_RECORD)
+                        .read_text(encoding="utf-8"))
+    assert set(record) == {"mode", "command", "created_at"}
+    assert worktree.created_warnings(wt.path) == {}
+    assert worktree.compose_warnings_note(worktree.created_warnings(wt.path)) == ""
+
+
+def test_no_hook_and_no_record_mean_no_warnings(repo):
+    wt = worktree.create(repo, "plain-quiet")
+    assert worktree.created_warnings(wt.path) == {}
+    assert worktree.created_warnings(repo) == {}  # the main checkout: no record
+
+
+def test_the_hook_run_alone_records_its_warnings_without_a_mode(repo, monkeypatch):
+    """milestone.py runs the hook without create(): the hook's own run is the
+    only record its checkouts get, and it holds warnings and no mode."""
+    use_hook(repo)
+    hook, _ = worktree.load_create_hook(repo)
+    path = worktree.worktrees_dir(repo) / "milestone-worker"
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("HOOK_STDOUT", WARNED)
+    got = worktree._run_create_hook(repo, hook, path, "milestone-worker",
+                                    new_branch=True, start="")
+    assert got == ["tsc post_step failed", "ddc cold"]
+    record = json.loads((worktree._admin_dir(path) / worktree.CREATE_RECORD)
+                        .read_text(encoding="utf-8"))
+    assert "mode" not in record
+    assert worktree.created_mode(path) == ""
+    assert worktree.created_warnings(path)["warnings"] == got
+
+    # and without warnings it writes nothing, as it did before
+    monkeypatch.setenv("HOOK_STDOUT", "done\n")
+    quiet = worktree.worktrees_dir(repo) / "milestone-quiet"
+    assert worktree._run_create_hook(repo, hook, quiet, "milestone-quiet",
+                                     new_branch=True, start="") == []
+    assert not (worktree._admin_dir(quiet) / worktree.CREATE_RECORD).exists()
+
+
+def test_the_opening_block_is_capped():
+    many = [f"warning {i} " + "x" * 400 for i in range(25)]
+    note = worktree.compose_warnings_note(
+        {"warnings": many, "command": ["ue-setup"], "created_at": "2026-12-11T05:00:00+00:00"}
+    )
+    items = [line for line in note.splitlines() if line.startswith("- ")]
+    assert len(items) == worktree.HOOK_WARNINGS_SHOWN + 1
+    assert items[-1] == "- ... and 5 more"
+    assert all(len(line) <= worktree.HOOK_WARNING_CHARS + 2 for line in items)
+    assert items[0].endswith("...")
+    assert "25 warning(s)" in note
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="volume probe is Windows-only")
