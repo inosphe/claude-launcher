@@ -325,12 +325,15 @@ def test_the_pane_is_reachable_from_the_session_header():
     # The button opens its pane through the header's pane table (claunch-1ltfz.2).
     assert '"term-threadsbtn": "threads", "term-beadstreebtn": "beadstree",' in app
     assert '$("term-beadstreebtn").addEventListener("click", () => openHeaderPane("term-beadstreebtn", currentName));' in app
-    assert '  "term-beadstreebtn", "term-fleetbtn",\n' in app    # MOBILE_HEADER_PANE_BUTTONS
-    # The toolbar's fit order and its overflow glyph, or the button stays in
-    # the row when the column narrows (or vanishes from the ⋯ menu's icon).
+    # The header's pane buttons are the sources of its one pane list
+    # (claunch-u7mcb.6): the button sits in #term-pane-src, so the list offers
+    # it (and the phone's pane row lists it through HEADER_PANES); the bar and
+    # its fitter see the panes button only.
+    src_at = html.index('<span id="term-pane-src"')
+    assert src_at < html.index('id="term-beadstreebtn"') < html.index("</template>", src_at)
     toolbar = (STATIC / "toolbar.js").read_text(encoding="utf-8")
-    assert '"term-beadstreebtn"' in toolbar
-    assert '"term-beadstreebtn": "🗂"' in toolbar
+    assert '"term-panesbtn"' in toolbar
+    assert '"term-beadstreebtn"' not in toolbar
     # A canvas tile's copy of the button opens a canvas window of the TILE's
     # session (claunch-canvas-implement-lntx1.5): canvas-page.js maps it to
     # the pane kind through the page's own table (app.js HEADER_PANES,

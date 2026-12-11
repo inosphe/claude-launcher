@@ -39,7 +39,9 @@ const header = headerMarkup(html);
         el.classList.remove("hidden");
       }
       window.clicks = 0;
-      document.getElementById("term-splitbtn").addEventListener("click", () => window.clicks++);
+      // The pane buttons are the pane list's sources and never on the row
+      // (claunch-u7mcb.6); the one panes button is the row's pane control.
+      document.getElementById("term-panesbtn").addEventListener("click", () => window.clicks++);
     });
     // The page loads quietdom.js before every other script (index.html); its
     // same-value guards are part of what the toolbar sees on each repaint.
@@ -177,7 +179,7 @@ const header = headerMarkup(html);
     await page.locator("#layout").evaluate(el => { el.style.width = "180px"; });
     await settle();
     await page.locator("#term-more").click();
-    await page.locator("#term-overflow-menu button").filter({ hasText: "⬒ run" }).click();
+    await page.locator("#term-overflow-menu button").filter({ hasText: "panes" }).click();
     assert.equal(await page.evaluate(() => window.clicks), 1, "overflow forwards original action");
     // The view switch folds in as one button per radio, pressed on the view
     // on screen, and pressing one selects that radio.

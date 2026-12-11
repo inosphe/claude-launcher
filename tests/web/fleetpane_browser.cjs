@@ -105,6 +105,12 @@ const server = http.createServer((req, res) => {
     // Wide enough that the pane buttons stay on the row (toolbar.js peels
     // them into the overflow menu as the column narrows).
     const page = await browser.newPage({ viewport: { width: 2600, height: 1000 } });
+    // The pane buttons are the sources of the header's one pane list
+    // (claunch-u7mcb.6) and never on the bar: a pane opens from that list.
+    const openFromList = async (id) => {
+      await page.locator("#term-panesbtn").click();
+      await page.locator(`#pane-menu .pane-menu-item[data-pane="${id}"]`).click();
+    };
     const errors = [], foreign = [];
     page.on("pageerror", (e) => errors.push(String(e)));
     page.on("request", (r) => { if (!r.url().startsWith(origin)) foreign.push(`${r.method()} ${r.url()}`); });
@@ -131,7 +137,7 @@ const server = http.createServer((req, res) => {
     // 2. a worker: the button, the pane, the status tab's blocks
     await go("s-w1");
     await page.waitForFunction(() => !document.getElementById("term-fleetbtn").classList.contains("hidden"));
-    await page.locator("#term-fleetbtn").click();
+    await openFromList("term-fleetbtn");
     await inPane("범위 sz-371.2").waitFor({ timeout: HARNESS_TIMEOUT });
     assert.equal(await page.locator("#term-fleetbtn").getAttribute("aria-pressed"), "true");
     for (const label of ["범위 현황", "계획 도구 패널", "세션", "동작"])
@@ -171,7 +177,7 @@ const server = http.createServer((req, res) => {
     await go("s-sched");
     await page.waitForFunction(() => !document.getElementById("term-fleetbtn").classList.contains("hidden"));
     if ((await page.locator("#term-fleetbtn").getAttribute("aria-pressed")) !== "true")
-      await page.locator("#term-fleetbtn").click();
+      await openFromList("term-fleetbtn");
     await page.waitForFunction(() => /s-sched · 스케줄러/.test(
       document.querySelector("#term-wf .fleet-pane-host .fl-pane-role")?.innerText || ""), null, { timeout: HARNESS_TIMEOUT });
     await inPane("범위 sz-371.1").waitFor({ timeout: HARNESS_TIMEOUT });

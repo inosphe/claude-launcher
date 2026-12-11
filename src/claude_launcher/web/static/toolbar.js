@@ -51,12 +51,16 @@ globalThis.Toolbar = (() => {
   // control never pushes a named one out of its place. The title never
   // moves; `details` floats in its own lane and only iconifies.
   const MINIMIZE_ORDER = [
-    "term-goto", "term-pin", "term-fork", "term-merge", "term-reparent", "term-retro", "term-rebrief",
+    "term-goto", "term-pin", "term-fork", "term-merge", "term-reparent", "term-retro",
     "term-webdebug", "term-observer", "term-blockbar", "term-procsbtn", "term-landingqbtn",
     "term-conn",
     "term-zoom", "term-view", "term-life",
-    "term-chartbtn", "term-categorybtn", "term-wrapupbtn", "term-planbtn", "term-chatbtn", "term-subprocbtn", "term-beadstreebtn", "term-fleetbtn", "term-reviewreq", "term-clibtn", "term-vmbtn", "term-splitbtn", "term-simsbtn",
-    "term-qabtn", "term-threadsbtn", "term-brief", "term-details",
+    "term-reviewreq",
+    // The one pane button (claunch-u7mcb.6) stands where the talk panes'
+    // buttons stood, the last of the panes to leave: it carries their lights.
+    // The pane buttons themselves are its list's sources in #term-pane-src,
+    // never on the row, so they are not named here.
+    "term-panesbtn", "term-brief", "term-details",
     "term-reminder", "term-hold", "term-link", "term-scroll", "term-size",
     "term-tps", "term-note", "term-handle", "term-status", "term-defupdate",
     "term-fatal",
@@ -109,12 +113,13 @@ globalThis.Toolbar = (() => {
     "term-note": "note",
     "term-timer-skip": "⏭", "term-hold": "⇥", "term-link": "↻", "term-conn": "⇄",
     "term-scroll": "↥", "term-resume": "▶", "term-brief": "▤",
-    "term-observer": "◉", "term-webdebug": "⧉", "term-blockbar": "☰", "term-rebrief": "↻",
+    "term-observer": "◉", "term-webdebug": "⧉", "term-blockbar": "☰",
     "term-fork": "⑂", "term-merge": "↩", "term-reparent": "↳", "term-idle-hold": "☾", "term-pause": "Ⅱ",
-    "term-kill": "×", "term-archive": "▣", "term-splitbtn": "⬒", "term-simsbtn": "◬",
-    "term-chartbtn": "◇", "term-categorybtn": "⌘", "term-qabtn": "?", "term-threadsbtn": "🗪",
-    "term-clibtn": "❯", "term-vmbtn": "🖥", "term-wrapupbtn": "✎", "term-planbtn": "☰", "term-chatbtn": "💬", "term-subprocbtn": "⤷", "term-beadstreebtn": "🗂", "term-fleetbtn": "⚑", "term-reviewreq": "⚖", "term-retro": "⟲", "term-procsbtn": "⚙", "term-landingqbtn": "⌛", "term-size": "⤢",
-    "term-details": "ⓘ", "term-zoom-level": "A", "term-defupdate": "⇧",
+    "term-kill": "×", "term-archive": "▣",
+    // The pane buttons are the pane list's sources and never on the row
+    // (claunch-u7mcb.6); the one panes button is the row's.
+    "term-reviewreq": "⚖", "term-retro": "⟲", "term-procsbtn": "⚙", "term-landingqbtn": "⌛", "term-size": "⤢", "term-details": "ⓘ", "term-defupdate": "⇧", "term-panesbtn": "▦",
+    "term-zoom-level": "A",
     // Already one character: described like the rest, but no glyph -- the
     // fixed glyph width would make them wider, not narrower.
     "term-zoom-out": null, "term-zoom-in": null,

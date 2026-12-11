@@ -34,8 +34,8 @@ const MINIMIZE_ORDER = stringsOf('MINIMIZE_ORDER', '[', '];');
 const ROW_PINNED = stringsOf('ROW_PINNED', 'new Set([', ']);');
 const FLATTEN = stringsOf('FLATTEN', '[', '];');
 // The glyph table's keys: `"term-x": "glyph"` pairs inside the icons object.
-const iconsAt = toolbar.indexOf('"term-clibtn": "❯"');
-assert.ok(iconsAt >= 0, 'toolbar.js glyph table not found (anchor "term-clibtn": "❯")');
+const iconsAt = toolbar.indexOf('"term-reviewreq": "⚖"');
+assert.ok(iconsAt >= 0, 'toolbar.js glyph table not found (anchor "term-reviewreq": "⚖")');
 const iconsLine = toolbar.slice(toolbar.lastIndexOf('\n', iconsAt), toolbar.indexOf('\n', iconsAt));
 const ICONS = [...iconsLine.matchAll(/"(term-[\w-]+)":\s*"/g)].map((m) => m[1]);
 assert.ok(MINIMIZE_ORDER.length > 20 && FLATTEN.length >= 1 && ICONS.length > 5,

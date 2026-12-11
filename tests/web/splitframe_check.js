@@ -250,8 +250,15 @@ function frameModule() {
     // which toggles the pane on the session screen.
     assert.ok(app.includes(`$("${id}").addEventListener("click", () => openHeaderPane("${id}", currentName));`), `${id} toggles the pane`);
     assert.ok(new RegExp(`"${id}": "[a-z]+"`).test(app.slice(app.indexOf("const HEADER_PANES = {"))), `${id} is in HEADER_PANES`);
-    assert.ok(new RegExp(`"${id}": "[^"]+"`).test(toolbar), `${id} has a compact-header glyph (toolbar.js)`);
+    // The pane buttons are the sources of the header's one pane list
+    // (claunch-u7mcb.6): each sits in #term-pane-src, off the bar, so the
+    // compact-header glyph belongs to the panes button instead.
+    const src = html.indexOf('<span id="term-pane-src"');
+    const at = html.indexOf(`<button id="${id}"`);
+    assert.ok(src > 0 && at > src && at < html.indexOf("</span>", html.indexOf('id="term-fleetbtn"')),
+      `${id} is a source of the pane list (#term-pane-src)`);
   }
+  assert.ok(/"term-panesbtn": "[^"]+"/.test(toolbar), "the panes button has a compact-header glyph (toolbar.js)");
   for (const [kind, spec] of Object.entries(ctx.SPLIT_PANES)) {
     // The briefing card is a pane with no button of its own (claunch-arhf5.5):
     // floating, the header's ▸ briefing opens its window, and in the column

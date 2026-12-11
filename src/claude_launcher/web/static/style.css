@@ -3246,6 +3246,34 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
    and its dot are the stronger claim, and two colours fighting over one
    border would read as neither. */
 #term-clibtn.has-pending:not(.has-news) { border-color: #1f6feb; color: #58a6ff; }
+/* The pane buttons are the sources of the header's one pane list
+   (claunch-u7mcb.6, app.js paneMenuFill): in the document, never on the bar.
+   `!important` because the fitter and the button rules set `display` on
+   their own. */
+#term-pane-src { display: none !important; }
+/* The one panes button wears its list's lights: blue while a pane holds
+   something, amber with a dot while one has something unread — the same two
+   claims, in the same colours, as the pane buttons it stands for. */
+#term-panesbtn.has-resource { background: #10203a; color: #58a6ff; border-color: #1f6feb; }
+#term-panesbtn.has-news { border-color: #d29922; color: #e3b341; }
+#term-panesbtn.has-news::after { content: " ●"; color: #d29922; }
+#term-panesbtn[aria-expanded="true"] { box-shadow: inset 0 -2px #58a6ff; }
+/* The list: one popover for the page, laid under the pressed button by
+   paneMenuPlace, so a narrow canvas tile does not cut it. A row carries its
+   pane's lights as the pane button did, and a left bar marks a pane that is
+   up now. */
+#pane-menu {
+  position: fixed; inset: auto; margin: 0; padding: 6px;
+  width: max-content; max-width: calc(100vw - 16px); max-height: min(70vh, 520px);
+  overflow-y: auto; overflow-x: hidden; background: #1b1e24;
+  border: 1px solid #3c444d; border-radius: 6px; color: #c6cdd5;
+}
+#pane-menu:popover-open { display: flex; flex-direction: column; gap: 4px; }
+#pane-menu .pane-menu-item { text-align: left; white-space: nowrap; }
+#pane-menu .pane-menu-item.pane-open { box-shadow: inset 3px 0 #58a6ff; }
+#pane-menu .pane-menu-item.has-resource { background: #10203a; color: #58a6ff; border-color: #1f6feb; }
+#pane-menu .pane-menu-item.has-news { border-color: #d29922; color: #e3b341; }
+#pane-menu .pane-menu-item.has-news::after { content: " ●"; color: #d29922; }
 /* Keep the toggle inside the terminal header when the detail panel opens.
    Header padding reserves its space in both full and compact layouts.
    Centred on the header's height rather than pinned 8px from its top: the
@@ -15407,6 +15435,11 @@ details.wb-section > summary { cursor: pointer; }
 [data-sh="term-clibtn"].has-news {border-color: #d29922; color: #e3b341;}
 [data-sh="term-clibtn"].has-news::after {content: " ●"; color: #d29922;}
 [data-sh="term-clibtn"].has-pending:not(.has-news) {border-color: #1f6feb; color: #58a6ff;}
+[data-sh="term-pane-src"] {display: none !important;}
+[data-sh="term-panesbtn"].has-resource {background: #10203a; color: #58a6ff; border-color: #1f6feb;}
+[data-sh="term-panesbtn"].has-news {border-color: #d29922; color: #e3b341;}
+[data-sh="term-panesbtn"].has-news::after {content: " ●"; color: #d29922;}
+[data-sh="term-panesbtn"][aria-expanded="true"] {box-shadow: inset 0 -2px #58a6ff;}
 [data-sh="term-details"] {position: absolute; top: 50%; right: 14px; z-index: 3;
   transform: translateY(-50%);}
 [data-sh="term-details"]:hover {color: #c6cdd5; border-color: #3c444d;}

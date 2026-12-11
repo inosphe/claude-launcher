@@ -847,11 +847,6 @@
         <button id="term-procsbtn" class="term-btn hidden" type="button" aria-pressed="true"
                 aria-controls="term-procs"
                 title="show or hide the processes the daemon started for this session (a restart command and what it left running)">procs</button>
-        <!-- rebrief: opens the briefing and prompt packs pane in the split
-             (packs-pane.js, SPLIT_PANES.packs); the briefing and each pack
-             are previewed and sent into the terminal from there. -->
-        <button id="term-rebrief" class="term-btn split-btn" type="button" aria-pressed="false"
-                title="this session's briefing and prompt packs — view them, and send one into the terminal">↻ rebrief</button>
         <!-- retro: the retrospective prompt pack, an on-demand pack typed into
              the running session (claunch retro) — for a session whose cflow
              run did not end normally, so its last node never asked for it. -->
@@ -918,89 +913,110 @@
         <button id="term-zoom-in" class="term-btn" type="button"
                 title="larger text — fewer columns and rows in this session">+</button>
       </span>
-      <!-- Split mode: the session's workflow run halved into the bottom of
-           this column, so the run and the agent driving it are read together.
-           Remembered per session; syncSplitPane owns the title and the
-           pressed state. -->
-      <button id="term-splitbtn" class="term-btn split-btn" type="button" aria-pressed="false"
-              title="this session's workflow run under the terminal">⬒ run</button>
-      <!-- The same pane, showing this session's simulations instead
-           (sim-page.js SimPane); one of the two at a time. -->
-      <button id="term-simsbtn" class="term-btn split-btn" type="button" aria-pressed="false"
-              title="this session's simulations under the terminal">◬ sims</button>
-      <!-- The same pane, showing where this session sits in its workspace's
-           category tree and the "Assign to tree" press (category-page.js
-           CategoryPane, daemon/category_api.py). -->
-      <button id="term-categorybtn" class="term-btn split-btn" type="button" aria-pressed="false"
-              title="this session's place in the category tree">⌘ category</button>
-      <!-- A pi-durable session's run as a flow chart of the events it logs
-           (durable-flow.js); shown only on such a session. -->
-      <button id="term-chartbtn" class="term-btn split-btn hidden" type="button" aria-pressed="false"
-              title="this pi-durable session's run as a flow chart">◇ chart</button>
-      <!-- The same pane, showing this session's own shell (cli-pane.js,
-           daemon/session_shells.py): a PTY with the user's privileges, the
-           input this session's agent proposes for the user to run or
-           dismiss, and the user's nudge button — it types a note into the
-           session's terminal saying where its unread output starts
-           (claunch-742jf). The CLI tab (#cli) is the user's own shell and
-           takes no agent input at all (claunch-jg8pt). -->
-      <button id="term-clibtn" class="term-btn split-btn" type="button" aria-pressed="false"
-              title="this session's own shell and the input its agent proposes">❯ cli</button>
-      <!-- The same pane, showing the glossary, category and knowledge
-           entries this session filed as drafts (wrapup-pane.js,
-           daemon/wrapup_api.py, claunch-ar8jn); lit while one waits on the
-           user. Nothing reaches the workspace until it is confirmed here. -->
-      <button id="term-wrapupbtn" class="term-btn split-btn" type="button" aria-pressed="false"
-              title="this session's wrap-up drafts">✎ wrap-up</button>
-      <!-- The same pane, showing this session's plan (plan-pane.js,
-           daemon/plan_api.py, claunch-7jzp8): its steps, the branches it
-           asks you to pick, and the checks and followups that keep it open;
-           lit while one waits on you. -->
-      <button id="term-planbtn" class="term-btn split-btn" type="button" aria-pressed="false"
-              title="this session's plan and the decisions it waits on">☰ plan</button>
-      <!-- Chat mode (chat-mode.js, SPLIT_PANES.chat, claunch-w4264): the
-           session's conversation as chat beside its terminal, read off the
-           agent's own stream through its provider strategy
-           (daemon/chat_stream.py); a message typed there goes to the session. -->
-      <button id="term-chatbtn" class="term-btn split-btn" type="button" aria-pressed="false"
-              title="this session's conversation as chat beside the terminal">💬 chat</button>
-      <!-- The sub procedures this session's v2 run can call (subprocs.js,
-           SPLIT_PANES.subprocs, claunch-8t5r0.4/.5): every one listed, the
-           ones that cannot run now disabled with the reason on hover, and
-           the procedure packs with their role filter. -->
-      <button id="term-subprocbtn" class="term-btn split-btn" type="button" aria-pressed="false"
-              title="the sub procedures this session's run can call">⤷ sub</button>
-      <!-- The same pane, showing the questions this session put to the user
-           (qa-pane.js, daemon/qa_api.py); lit while one waits on an answer,
-           and opened by itself when the session changes a question. This
-           and 🗪 threads open one conversation pane (talk-pane.js) whose
-           tabs show threads, QA, or both side by side. -->
-      <!-- The same pane, showing the VMs connected to this session: the VM
-           page's session mode in a frame (vm-session-pane.js, vm.js). -->
-      <button id="term-vmbtn" class="term-btn split-btn" type="button" aria-pressed="false"
-              title="the VMs connected to this session">🖥 vm</button>
-      <button id="term-qabtn" class="term-btn split-btn" type="button" aria-pressed="false"
-              title="questions this session put to you">? qa</button>
-      <!-- The same pane, holding this session's sub-topic threads
-           (threads-pane.js, daemon/threads_api.py): a conversation per
-           topic, typed into the session by thread id and answered there
-           with the thread_* tools. Lit while a thread is open. -->
-      <button id="term-threadsbtn" class="term-btn split-btn" type="button" aria-pressed="false"
-              title="talk to this session in sub-topic threads">🗪 threads</button>
-      <!-- The same pane, holding the issues this session and its child
-           sessions hold as one forest (beads-tree-pane.js,
-           daemon/beads.py session_tree, claunch-e8nos): a lead reads what its
-           children are on without opening each of them, and each row says
-           which session holds the issue. Read-only — the Beads page is where
-           a board is written. -->
-      <button id="term-beadstreebtn" class="term-btn split-btn" type="button" aria-pressed="false"
-              title="the beads issues this session and its child sessions hold, as a tree">🗂 beads</button>
-      <!-- The same pane, holding the milestone fleet launch this session is
-           the scheduler or a worker of (fleet-pane.js, claunch-zjbjs): the
-           #/fleet status tab's renderer over that launch. Hidden unless a
-           milestone launch named the session (/api/fleet/members). -->
-      <button id="term-fleetbtn" class="term-btn split-btn hidden" type="button" aria-pressed="false"
-              title="the milestone fleet this session belongs to — its scopes, planner and actions">⚑ fleet</button>
+      <!-- The panes (claunch-u7mcb.6): ONE button opens a list of every pane
+           this session can show, and wears their lights — blue while one of
+           them holds something (has-resource), amber with a dot while one has
+           something unread (has-news, or the cli's pending proposals). The
+           panes' own buttons below stay in the document as the sources: the
+           list is built from them (label, title, pressed, lit, hidden when the
+           session cannot show that pane), a row's press is their press, and
+           the phone's pane row and the docked frame's tabs copy them as
+           before. They are never on the bar itself. Owned by paneMenu*() and
+           paintPanesButton() in app.js; the tile copies use the same code
+           through HEADER_VERBS "term-panesbtn". -->
+      <button id="term-panesbtn" class="term-btn panes-btn" type="button"
+              aria-haspopup="menu" aria-expanded="false"
+              title="this session's panes — run, plan, threads, qa and the rest; lit while one of them has something for you">▦ panes ▾</button>
+      <span id="term-pane-src" class="term-pane-src" hidden>
+        <!-- rebrief: opens the briefing and prompt packs pane in the split
+             (packs-pane.js, SPLIT_PANES.packs); the briefing and each pack
+             are previewed and sent into the terminal from there. -->
+        <button id="term-rebrief" class="term-btn split-btn" type="button" aria-pressed="false"
+                title="this session's briefing and prompt packs — view them, and send one into the terminal">↻ rebrief</button>
+        <!-- Split mode: the session's workflow run halved into the bottom of
+             this column, so the run and the agent driving it are read together.
+             Remembered per session; syncSplitPane owns the title and the
+             pressed state. -->
+        <button id="term-splitbtn" class="term-btn split-btn" type="button" aria-pressed="false"
+                title="this session's workflow run under the terminal">⬒ run</button>
+        <!-- The same pane, showing this session's simulations instead
+             (sim-page.js SimPane); one of the two at a time. -->
+        <button id="term-simsbtn" class="term-btn split-btn" type="button" aria-pressed="false"
+                title="this session's simulations under the terminal">◬ sims</button>
+        <!-- The same pane, showing where this session sits in its workspace's
+             category tree and the "Assign to tree" press (category-page.js
+             CategoryPane, daemon/category_api.py). -->
+        <button id="term-categorybtn" class="term-btn split-btn" type="button" aria-pressed="false"
+                title="this session's place in the category tree">⌘ category</button>
+        <!-- A pi-durable session's run as a flow chart of the events it logs
+             (durable-flow.js); shown only on such a session. -->
+        <button id="term-chartbtn" class="term-btn split-btn hidden" type="button" aria-pressed="false"
+                title="this pi-durable session's run as a flow chart">◇ chart</button>
+        <!-- The same pane, showing this session's own shell (cli-pane.js,
+             daemon/session_shells.py): a PTY with the user's privileges, the
+             input this session's agent proposes for the user to run or
+             dismiss, and the user's nudge button — it types a note into the
+             session's terminal saying where its unread output starts
+             (claunch-742jf). The CLI tab (#cli) is the user's own shell and
+             takes no agent input at all (claunch-jg8pt). -->
+        <button id="term-clibtn" class="term-btn split-btn" type="button" aria-pressed="false"
+                title="this session's own shell and the input its agent proposes">❯ cli</button>
+        <!-- The same pane, showing the glossary, category and knowledge
+             entries this session filed as drafts (wrapup-pane.js,
+             daemon/wrapup_api.py, claunch-ar8jn); lit while one waits on the
+             user. Nothing reaches the workspace until it is confirmed here. -->
+        <button id="term-wrapupbtn" class="term-btn split-btn" type="button" aria-pressed="false"
+                title="this session's wrap-up drafts">✎ wrap-up</button>
+        <!-- The same pane, showing this session's plan (plan-pane.js,
+             daemon/plan_api.py, claunch-7jzp8): its steps, the branches it
+             asks you to pick, and the checks and followups that keep it open;
+             lit while one waits on you. -->
+        <button id="term-planbtn" class="term-btn split-btn" type="button" aria-pressed="false"
+                title="this session's plan and the decisions it waits on">☰ plan</button>
+        <!-- Chat mode (chat-mode.js, SPLIT_PANES.chat, claunch-w4264): the
+             session's conversation as chat beside its terminal, read off the
+             agent's own stream through its provider strategy
+             (daemon/chat_stream.py); a message typed there goes to the session. -->
+        <button id="term-chatbtn" class="term-btn split-btn" type="button" aria-pressed="false"
+                title="this session's conversation as chat beside the terminal">💬 chat</button>
+        <!-- The sub procedures this session's v2 run can call (subprocs.js,
+             SPLIT_PANES.subprocs, claunch-8t5r0.4/.5): every one listed, the
+             ones that cannot run now disabled with the reason on hover, and
+             the procedure packs with their role filter. -->
+        <button id="term-subprocbtn" class="term-btn split-btn" type="button" aria-pressed="false"
+                title="the sub procedures this session's run can call">⤷ sub</button>
+        <!-- The same pane, showing the questions this session put to the user
+             (qa-pane.js, daemon/qa_api.py); lit while one waits on an answer,
+             and opened by itself when the session changes a question. This
+             and 🗪 threads open one conversation pane (talk-pane.js) whose
+             tabs show threads, QA, or both side by side. -->
+        <!-- The same pane, showing the VMs connected to this session: the VM
+             page's session mode in a frame (vm-session-pane.js, vm.js). -->
+        <button id="term-vmbtn" class="term-btn split-btn" type="button" aria-pressed="false"
+                title="the VMs connected to this session">🖥 vm</button>
+        <button id="term-qabtn" class="term-btn split-btn" type="button" aria-pressed="false"
+                title="questions this session put to you">? qa</button>
+        <!-- The same pane, holding this session's sub-topic threads
+             (threads-pane.js, daemon/threads_api.py): a conversation per
+             topic, typed into the session by thread id and answered there
+             with the thread_* tools. Lit while a thread is open. -->
+        <button id="term-threadsbtn" class="term-btn split-btn" type="button" aria-pressed="false"
+                title="talk to this session in sub-topic threads">🗪 threads</button>
+        <!-- The same pane, holding the issues this session and its child
+             sessions hold as one forest (beads-tree-pane.js,
+             daemon/beads.py session_tree, claunch-e8nos): a lead reads what its
+             children are on without opening each of them, and each row says
+             which session holds the issue. Read-only — the Beads page is where
+             a board is written. -->
+        <button id="term-beadstreebtn" class="term-btn split-btn" type="button" aria-pressed="false"
+                title="the beads issues this session and its child sessions hold, as a tree">🗂 beads</button>
+        <!-- The same pane, holding the milestone fleet launch this session is
+             the scheduler or a worker of (fleet-pane.js, claunch-zjbjs): the
+             #/fleet status tab's renderer over that launch. Hidden unless a
+             milestone launch named the session (/api/fleet/members). -->
+        <button id="term-fleetbtn" class="term-btn split-btn hidden" type="button" aria-pressed="false"
+                title="the milestone fleet this session belongs to — its scopes, planner and actions">⚑ fleet</button>
+      </span>
       <!-- Review request (claunch-72cmk.1): one press ensures a reviewer
            (the improv-worker-v2 reviewer-ensure steps), and the daemon opens
            or reuses the '사전 리뷰 — <issue>' thread, invites the reviewer and

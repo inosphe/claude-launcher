@@ -397,6 +397,14 @@ const HEADER_VERBS = {
     globalThis.DefinitionUpdateUi?.apply?.(host === "canvas" ? name : undefined,
       host === "canvas" ? btn : null),
   "term-reparent": (name) => openReparentModal(name),
+  // The pane list (claunch-u7mcb.6): the session screen's list is built from
+  // its own sources; a tile's from the sources inside the pressed copy.
+  "term-panesbtn": (_name, host, btn) => {
+    if (!btn) return;
+    const root = host === "canvas" ? btn.closest(".term-header") : null;
+    const find = root ? (id) => root.querySelector(`[data-sh="${id}"]`) : $;
+    paneMenuToggle(btn, find);
+  },
 };
 
 /* Run one header verb on `name` from `host`. A control with no verb, or no
@@ -9801,21 +9809,37 @@ function syncSessionResourceButtons() {
   const name = typeof sessionLineOnPage === "function"
     ? (sessionLineOnPage(currentPage) ? currentName : null)
     : (currentPage === "terminal" ? currentName : null);
-  const chart = $("term-chartbtn");
+  if (typeof paintPaneLights === "function") paintPaneLights(name, $);
+  if (typeof paintPanesButton === "function") paintPanesButton($);
+  // The two tab rows (phone row, docked frame's group) copy these buttons'
+  // shown state and lights, so they follow the same pass (claunch-u7mcb.3).
+  if (typeof noticePaneRowPaint === "function") noticePaneRowPaint();
+  if (typeof frameGroupPaint === "function") frameGroupPaint();
+}
+
+/* The panes' lights for one session, painted on the pane buttons `find`
+   reaches (claunch-u7mcb.6): the session screen's own (`$`, through
+   syncSessionResourceButtons) or a canvas tile's copy (its mount's lookup,
+   through paintHeaderViewer), so a tile's list lights from ITS session. Which
+   panes the session can show (qa, threads, chart, fleet) is decided here too.
+   The fleet member map is read in the background; its answer re-runs the
+   session screen's pass, and a tile picks it up on its next header paint. */
+function paintPaneLights(name, find) {
+  const chart = find("term-chartbtn");
   if (chart && chart.classList.contains("hidden") === isPiDurable(name))
     chart.classList.toggle("hidden", !isPiDurable(name));
   const operator = isOperatorSession(name);
   const qaDoor = !operator || operatorQa(name);
   const hide = { "term-qabtn": !qaDoor, "term-threadsbtn": operator };
   for (const id of ["term-qabtn", "term-threadsbtn"]) {
-    const btn = $(id);
+    const btn = find(id);
     if (btn && btn.classList.contains("hidden") !== hide[id])
       btn.classList.toggle("hidden", hide[id]);
   }
   // The ⚑ fleet button is offered only to a session a milestone fleet
   // launch named, its scheduler or a worker (claunch-zjbjs). The member map
   // is read in the background; its answer re-runs this function.
-  const fleetBtn = $("term-fleetbtn");
+  const fleetBtn = find("term-fleetbtn");
   if (fleetBtn) {
     const member = !!name && !!globalThis.FleetPane?.memberOf(name, syncSessionResourceButtons);
     if (fleetBtn.classList.contains("hidden") === member) fleetBtn.classList.toggle("hidden", !member);
@@ -9830,17 +9854,17 @@ function syncSessionResourceButtons() {
     "term-planbtn": !!name && (planRailCache[name]?.waiting || 0) > 0,
   };
   for (const [id, hasResource] of Object.entries(present)) {
-    const btn = $(id);
+    const btn = find(id);
     if (btn && btn.classList.contains("has-resource") !== hasResource)
       btn.classList.toggle("has-resource", hasResource);
   }
-  const threads = $("term-threadsbtn");
+  const threads = find("term-threadsbtn");
   const news = !operator && threadsNews(name);
   if (threads && threads.classList.contains("has-news") !== news)
     threads.classList.toggle("has-news", news);
   // The cli pane's light: output or a proposal the user has not looked at
   // (refreshShellRail).
-  const cli = $("term-clibtn");
+  const cli = find("term-clibtn");
   const shellNew = shellNews(name);
   if (cli && cli.classList.contains("has-news") !== shellNew)
     cli.classList.toggle("has-news", shellNew);
@@ -9856,10 +9880,122 @@ function syncSessionResourceButtons() {
     if (cli.classList.contains("has-pending") !== (waiting > 0))
       cli.classList.toggle("has-pending", waiting > 0);
   }
-  // The two tab rows (phone row, docked frame's group) copy these buttons'
-  // shown state and lights, so they follow the same pass (claunch-u7mcb.3).
-  if (typeof noticePaneRowPaint === "function") noticePaneRowPaint();
-  if (typeof frameGroupPaint === "function") frameGroupPaint();
+}
+
+/* The header's one pane button (claunch-u7mcb.6) wears what its list holds:
+   blue while a pane has something (has-resource), amber with a dot while one
+   has something unread (has-news, or proposals waiting in the cli — the
+   proposals' own blue folds into has-resource here, because the bar has one
+   button and the reader opens the list either way). Its title names the lit
+   panes, so a hover answers "which one" without opening the list. */
+const PANE_MENU_LIGHTS = ["has-resource", "has-news"];
+// Which mount's list is up: its panes button and its lookup.
+const paneMenuState = { btn: null, find: null };
+function paneMenuSources(find) {
+  const box = find("term-pane-src");
+  if (!box || typeof box.querySelectorAll !== "function") return [];
+  return [...box.querySelectorAll("button")].filter((b) => !b.classList.contains("hidden"));
+}
+function paneMenuLights(btn) {
+  const lit = PANE_MENU_LIGHTS.filter((c) => btn.classList.contains(c));
+  if (btn.classList.contains("has-pending") && !lit.includes("has-resource")) lit.push("has-resource");
+  return lit;
+}
+function paintPanesButton(find) {
+  const btn = find("term-panesbtn");
+  if (!btn) return;
+  const sources = paneMenuSources(find);
+  const lit = sources.filter((b) => paneMenuLights(b).length > 0);
+  for (const cls of PANE_MENU_LIGHTS) {
+    const on = sources.some((b) => paneMenuLights(b).includes(cls));
+    if (btn.classList.contains(cls) !== on) btn.classList.toggle(cls, on);
+  }
+  const base = "this session's panes — run, plan, threads, qa and the rest";
+  const title = lit.length
+    ? `${base}; something for you in: ${lit.map((b) => (b.textContent || "").trim()).join(", ")}`
+    : base;
+  if (btn.title !== title) btn.title = title;
+  // The list, while it is up for this mount, follows the same pass.
+  if (paneMenuState.btn === btn) paneMenuFill(find);
+}
+
+/* The list itself: one popover for the page, opened under the pressed panes
+   button of whichever mount (the session screen's bar or a canvas tile's
+   copy), so a narrow tile's list is not cut by the tile. Each row is a copy
+   of one source button — its label, title, lights and pressed state — and a
+   press on the row is a press on that source, so the pane opens by the
+   mount's own path (openHeaderPane on the session screen, the tile's click
+   delegation on a canvas tile). */
+function paneMenuEl() {
+  let menu = $("pane-menu");
+  if (menu) return menu;
+  menu = document.createElement("div");
+  menu.id = "pane-menu";
+  menu.className = "pane-menu";
+  menu.setAttribute("role", "menu");
+  menu.setAttribute("aria-label", "panes");
+  menu.setAttribute("popover", "auto");
+  menu.addEventListener("beforetoggle", (e) => {
+    const open = e.newState === "open";
+    if (paneMenuState.btn) paneMenuState.btn.setAttribute("aria-expanded", String(open));
+    if (!open) { paneMenuState.btn = null; paneMenuState.find = null; }
+  });
+  document.body.append(menu);
+  return menu;
+}
+function paneMenuFill(find) {
+  const menu = paneMenuEl();
+  const rows = [];
+  for (const src of paneMenuSources(find)) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "term-btn pane-menu-item";
+    row.setAttribute("role", "menuitem");
+    row.dataset.pane = src.id || src.dataset.sh || "";
+    row.textContent = (src.textContent || "").trim();
+    if (src.title) row.title = src.title;
+    for (const cls of paneMenuLights(src)) row.classList.add(cls);
+    const pressed = src.getAttribute("aria-pressed") === "true";
+    row.setAttribute("aria-checked", String(pressed));
+    if (pressed) row.classList.add("pane-open");
+    row.disabled = !!src.disabled;
+    row.addEventListener("click", () => {
+      if (menu.matches(":popover-open")) menu.hidePopover();
+      src.click();
+    });
+    rows.push(row);
+  }
+  const sig = rows.map((r) => [r.dataset.pane, r.textContent, r.className, r.disabled].join(":")).join("|");
+  if (menu.__sig === sig) return;
+  menu.__sig = sig;
+  menu.replaceChildren(...rows);
+}
+function paneMenuPlace(btn) {
+  const menu = paneMenuEl();
+  let rect = btn.getBoundingClientRect();
+  // A panes button the bar's fitter moved into its ⋯ menu has no box: the
+  // list then opens under the bar it belongs to.
+  if (!rect.width && !rect.height) {
+    const bar = btn.closest(".term-header, #term-header") || btn.parentElement;
+    if (bar) rect = bar.getBoundingClientRect();
+  }
+  menu.style.top = `${Math.max(8, Math.min(rect.bottom + 4, innerHeight - menu.offsetHeight - 8))}px`;
+  menu.style.left = `${Math.max(8, Math.min(rect.left, innerWidth - menu.offsetWidth - 8))}px`;
+}
+function paneMenuToggle(btn, find) {
+  const menu = paneMenuEl();
+  if (menu.matches(":popover-open")) {
+    const same = paneMenuState.btn === btn;
+    menu.hidePopover();
+    if (same) return;
+  }
+  paneMenuState.btn = btn;
+  paneMenuState.find = find;
+  menu.__sig = "";
+  paneMenuFill(find);
+  menu.showPopover();
+  btn.setAttribute("aria-expanded", "true");
+  paneMenuPlace(btn);
 }
 
 /* Session threads (threads-pane.js, daemon/threads_api.py, claunch-doj98):
@@ -24665,6 +24801,10 @@ function paintHeaderViewer(name, host, find, opts) {
   paintHoldChip(find("term-hold"), live ? tileFetched(tileQueued, name, !!o.focused, "queued") : null,
     holdBusy);
   globalThis.DefinitionUpdateUi?.paint?.(find("term-defupdate"), name);
+  // The pane list's sources and its button, from the tile's session
+  // (claunch-u7mcb.6).
+  if (typeof paintPaneLights === "function") paintPaneLights(name, find);
+  if (typeof paintPanesButton === "function") paintPanesButton(find);
   return resized;
 }
 
@@ -34108,23 +34248,16 @@ const MOBILE_HEADER_PANELS = new Set([
   "term-subproc",
 ]);
 const MOBILE_HEADER_LIT = ["has-news", "has-resource"];
-// Header controls that show nothing on a phone today (claunch-8czp7.2,
-// PHONE-INOPERATIVE; user DECISION in comment 34424):
-// - the split-pane buttons: syncSplitPane() puts the pane up only on a wide
-//   screen (`up = docked && !float && wide`). claunch-8czp7.7 shows them as
-//   an overlay on a phone and sets `globalThis.PHONE_PANE_OVERLAY = true`
-//   where it does; until that flag is up these buttons stay out of the menu,
-//   since a press would only be recorded for the next desktop visit.
-// - ⇱ card: it scrolls the rail to the session's card, and the phone's
-//   session page has no rail. Always out.
-const MOBILE_HEADER_PANE_BUTTONS = new Set([
-  "term-splitbtn", "term-simsbtn", "term-categorybtn", "term-clibtn",
-  "term-wrapupbtn", "term-planbtn", "term-subprocbtn", "term-vmbtn",
-  "term-qabtn", "term-threadsbtn", "term-rebrief", "term-chatbtn",
-  "term-beadstreebtn", "term-fleetbtn",
-]);
+// The panes stay out of the phone's menu (claunch-u7mcb.6). The phone's pane
+// row under the top bar (#mobile-pane-row, claunch-u7mcb.2) is its way to
+// every pane and carries their lights, so the menu's 패널 group listing them
+// again was a second copy of that row. The pane buttons themselves sit in
+// the header's hidden source group (#term-pane-src) and are skipped with it;
+// the one panes button that opens the desktop list is left out here.
+const MOBILE_HEADER_PANE_BUTTONS = new Set(["term-panesbtn"]);
+// ⇱ card scrolls the rail to the session's card, and the phone's session
+// page has no rail (claunch-8czp7.2). Always out.
 const MOBILE_HEADER_NO_TARGET = new Set(["term-goto"]);
-const phonePaneOverlay = () => globalThis.PHONE_PANE_OVERLAY === true;
 
 function mobileHeaderGroupOf(el) {
   if (el.closest("#term-life")) return "end";
@@ -34174,7 +34307,7 @@ function syncMobileHeaderMenu() {
   for (const src of sources) {
     if (MOBILE_HEADER_MIRRORED.has(src.id) || mobileHeaderHides(src, header)) continue;
     if (MOBILE_HEADER_NO_TARGET.has(src.id)) continue;
-    if (MOBILE_HEADER_PANE_BUTTONS.has(src.id) && !phonePaneOverlay()) continue;
+    if (MOBILE_HEADER_PANE_BUTTONS.has(src.id)) continue;
     const proxy = document.createElement("button");
     proxy.type = "button";
     proxy.className = "m-act m-proxy";
@@ -35222,6 +35355,8 @@ $("term-qabtn").addEventListener("click", () => openHeaderPane("term-qabtn", cur
 $("term-threadsbtn").addEventListener("click", () => openHeaderPane("term-threadsbtn", currentName));
 $("term-beadstreebtn").addEventListener("click", () => openHeaderPane("term-beadstreebtn", currentName));
 $("term-fleetbtn").addEventListener("click", () => openHeaderPane("term-fleetbtn", currentName));
+$("term-panesbtn").addEventListener("click", () =>
+  runHeaderVerb("term-panesbtn", currentName, "session", $("term-panesbtn")));
 
 /* One pane, two contents: pressing the lit button closes it, pressing the
    other one switches what the open pane shows. */

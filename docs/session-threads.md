@@ -11,7 +11,7 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 | 저장소 | `src/claude_launcher/threads/store.py` | 데몬 SQLite `daemon_dir()/threads.sqlite3`. 표 `threads`(세션, 제목, open/closed, 연 쪽, 마지막 seq, 에이전트가 읽은 seq, 사용자가 읽은 seq와 그 시각 `user_read`·`user_read_at`, 닫힌 순간의 seq `closed_seq`)와 `messages`(전역 seq, author `user`/`agent`, 본문, 첨부 이미지) |
 | HTTP | `src/claude_launcher/daemon/threads_api.py` | `/api/threads` 라우트. 사용자 메시지를 세션 터미널에 전달 |
 | MCP | `src/claude_launcher/threads_mcp.py` | `thread_list` / `thread_read` / `thread_reply` / `thread_ask` / `thread_open` / `thread_close` / `thread_invite` / `thread_uninvite` |
-| 웹 | `src/claude_launcher/web/static/threads-pane.js` | 터미널 헤더의 `🗪 threads` 버튼, 분할 영역(`#term-wf`)의 쓰레드 목록·대화·입력창 |
+| 웹 | `src/claude_launcher/web/static/threads-pane.js` | 터미널 헤더 `▦ panes ▾` 목록의 `🗪 threads` 항목, 분할 영역(`#term-wf`)의 쓰레드 목록·대화·입력창 |
 
 ## 흐름
 
@@ -967,7 +967,7 @@ id는 무시한다(거절하지 않는다). 판정은 `talk_links.subject_in`이
 
 ### 화면: thread | qa | both
 
-터미널 헤더의 `🗪 threads`와 `? qa` 버튼은 같은 대화 창(`talk-pane.js`)을 연다. 창 위쪽의 서브 탭으로
+터미널 헤더의 `▦ panes ▾` 목록에 있는 `🗪 threads`와 `? qa` 항목은 같은 대화 창(`talk-pane.js`)을 연다(헤더의 pane 버튼은 이 목록 하나로 모였다. 목록의 각 항목은 원래 버튼을 누른 것과 같다, claunch-u7mcb.6). 창 위쪽의 서브 탭으로
 `쓰레드`, `QA`, `둘 다`(2열: 왼쪽 쓰레드, 오른쪽 QA)를 고른다. 고른 탭은 세션별로 기억된다(`sessLayout.pane`
 값 `threads`·`qa`·`both`).
 `둘 다`에서는 두 버튼이 모두 켜진 상태로 표시된다. 그 상태에서 버튼 하나를 누르면 그 버튼의 열만 닫히고 다른 쪽

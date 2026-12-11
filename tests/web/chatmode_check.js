@@ -213,12 +213,21 @@ check("its stylesheet is linked", html.includes('href="static/chat-mode.css"'));
 check("the HTML view has both filter checkboxes",
   html.includes('id="log-show-thinking"') && html.includes('id="log-show-tools"'));
 check("records carry what they hold for the filter", /box\.dataset\.only = only/.test(appSrc));
-check("the toolbar knows the button", toolbar.includes('"term-chatbtn"'));
-/* The phone ⋯ menu (claunch-8czp7.2) leaves the split-pane buttons out until a
-   phone overlay can show them; chat is a split pane, so it is one of them
-   (claunch-w4264.1). */
-check("the phone menu treats chat as a split-pane button",
-  /const MOBILE_HEADER_PANE_BUTTONS = new Set\(\[[^\]]*"term-chatbtn"[^\]]*\]\)/.test(appSrc));
+/* The header's pane buttons are the sources of its one pane list
+   (claunch-u7mcb.6): chat is one of them, so the list offers it, and the
+   toolbar fits the panes button instead of each pane's. */
+check("the pane list carries the button", (() => {
+  const box = html.indexOf('<span id="term-pane-src"');
+  const end = html.indexOf("</span>", html.indexOf('id="term-fleetbtn"'));
+  const at = html.indexOf('<button id="term-chatbtn"');
+  return box > 0 && at > box && at < end;
+})());
+check("the toolbar knows the panes button", toolbar.includes('"term-panesbtn"'));
+/* The phone reaches chat by its pane row (claunch-u7mcb.2), so the phone's ⋯
+   menu lists no pane button (claunch-u7mcb.6); the pane row lists HEADER_PANES,
+   chat included. */
+check("the phone menu leaves the panes to the pane row",
+  /const MOBILE_HEADER_PANE_BUTTONS = new Set\(\["term-panesbtn"\]\)/.test(appSrc));
 check("css hides a tools-only record", css.includes('.log-hide-tools .log-rec[data-only="tools"]'));
 /* theme.js derives the light theme by rewriting every colour literal in this
    sheet; a light-only rule's literals are rewritten as well and come out

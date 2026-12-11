@@ -810,8 +810,15 @@ const HARNESS = [
       wide && wide.width > 1000 && wide.overflowed === 0 && !wide.moreShown, wide);
     check("a wide tile's header shows the controls a trimmed bar hid",
       wide && ["term-goto", "term-brief", "term-view", "term-details", "term-conn",
-        "term-splitbtn", "term-threadsbtn", "term-pin", "term-kill"]
+        "term-panesbtn", "term-pin", "term-kill"]
         .every((k) => wide.visible.includes(k)),
+      wide && wide.visible);
+    // The panes are one button with a list (claunch-u7mcb.6), on a tile as on
+    // the session screen: a pane's own button is a source of that list and
+    // never on the bar, however wide the tile.
+    check("a wide tile's header shows no pane button but the panes button",
+      wide && !wide.visible.some((k) => ["term-splitbtn", "term-threadsbtn", "term-qabtn",
+        "term-planbtn", "term-rebrief"].includes(k)),
       wide && wide.visible);
 
     // The two lines of a tile (th-0cdcb8 m-7519da7b 「두 줄 중 위쪽으로」): the
