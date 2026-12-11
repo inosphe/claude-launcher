@@ -194,9 +194,9 @@ function renderWith(sub) {
 }
 
 /* ---- the bar ------------------------------------------------------------ */
-check("six sub-tabs, All first",
+check("seven sub-tabs, All first",
       ctx.SUBTABS.map(([, label]) => label),
-      ["All", "Overview", "Messages", "Mesh", "Work", "Settings"]);
+      ["All", "Overview", "Messages", "Mesh", "Work", "Settings", "권한"]);
 {
   store.clear();
   const bar = ctx.tabs("coder1");
@@ -210,7 +210,7 @@ check("six sub-tabs, All first",
         [true, "true", false]);
   check("...the rest live",
         tabs.slice(1).map((t) => !!t.handlers.click && !t.classes.has("on")),
-        [true, true, true, true, true]);
+        [true, true, true, true, true, true]);
   tabs[2].fire("click");
   check("picking one writes it down for this session", ctx.layout("coder1").sub,
         "messages");
@@ -219,7 +219,7 @@ check("six sub-tabs, All first",
   check("...or this one's panel radio", ctx.layout("coder1").rail, "detail");
   const again = ctx.tabs("coder1").kids;
   check("the rebuild lights the new choice alone",
-        again.map((t) => t.classes.has("on")), [false, false, true, false, false, false]);
+        again.map((t) => t.classes.has("on")), [false, false, true, false, false, false, false]);
 }
 {
   store.set("claunch_sesslayout:/", JSON.stringify({ coder1: { sub: "banana" } }));
@@ -257,6 +257,21 @@ check("Settings draws its group alone", renderWith("settings"),
       [...TOP, ...SETTINGS]);
 check("...and builds nothing else", built.slice().sort(),
       ["sessCompact", "sessMigrate", "sessPerms", "sessReborrow", "sessSandbox"]);
+
+/* The 권한 tab (claunch-bxqxw) draws permissions-page.js's section alone;
+   Overview draws the same section under Flags, and All does not draw it a
+   second time. Without the module loaded neither place draws it. */
+check("without permissions-page.js the 권한 tab draws nothing", renderWith("permissions"), TOP);
+globalThis.PermissionsPage = {
+  section() { built.push("permSection"); return el("div", "box-permSection"); },
+};
+check("the 권한 tab draws the permissions section alone", renderWith("permissions"),
+      [...TOP, "permSection"]);
+check("...and builds nothing else", built, ["permSection"]);
+check("Overview draws it under Flags", renderWith("overview"),
+      [...TOP, "sess-meta", "sessFlags", "permSection", ...OVERVIEW.slice(2)]);
+check("All draws it once", renderWith("all").filter((k) => k === "permSection").length, 1);
+delete globalThis.PermissionsPage;
 
 /* The sub-tabs belong to Details: the Workflow and Beads panels keep the
    column to themselves. */

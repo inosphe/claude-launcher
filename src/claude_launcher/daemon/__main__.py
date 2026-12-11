@@ -953,6 +953,9 @@ async def _serve(
             renudge_store=paths.daemon_dir() / cflow2_clock_mod.RENUDGE_STORE,
             mcp_idle=_mcp_idle,
         )
+        # An ownership refusal files a request a person approves
+        # (claunch-bxqxw); the store is the API's (api.create_app).
+        cflow2_clock.tree_requests = app.get("tree_requests")
         cflow2_clock.start()
         # The merger grant measures the same slot directories the landing
         # push does (claunch-c1l4x): a run whose only slot directory was

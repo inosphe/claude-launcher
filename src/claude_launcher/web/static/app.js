@@ -30148,6 +30148,10 @@ const DETAIL_SUBTABS = [
   ["mesh", "Mesh", "its rooms: memberships and roles, leave, join, pending join requests"],
   ["work", "Work", "what it did: beads, commits, and its role's panels"],
   ["settings", "Settings", "changing how it runs: auth, permissions, worktree"],
+  // Who may write (claunch-bxqxw): the same section Overview draws under
+  // Flags, on a tab of its own. All does not draw it a second time.
+  ["permissions", "권한", "who may write: ro/rw, each worktree's owner and co-writers, " +
+    "and what waits on a person (worktree requests, run gates)"],
 ];
 const DETAIL_SUBTAB_IDS = new Set(DETAIL_SUBTABS.map(([id]) => id));
 
@@ -33813,6 +33817,7 @@ function mobileTitle() {
       : beadsSection === "queues" ? "queues"
       : beadsSection === "held" ? "held" : "beads";
     case "worktrees": return "worktrees";
+    case "permissions": return "권한";
     case "artifacts": return "artifacts";
     case "commit": return "commit";
     case "threads": return "threads";
@@ -34291,6 +34296,9 @@ const VIEWS = {
   beads: "beads-view",
   category: "category-view",
   worktrees: "worktrees-view",
+  // Who may write which worktree, and what waits on a person for it
+  // (permissions-page.js, claunch-bxqxw).
+  permissions: "permissions-view",
   artifacts: "artifacts-view",
   commit: "commit-view",
   threads: "threads-view",
@@ -36490,6 +36498,7 @@ function parseHash(h) {
     : { page: "beads", id: parts[1] || "" };
   if (parts[0] === "reports") return { page: "beads", section: "reports" };
   if (parts[0] === "worktrees") return { page: "worktrees" };
+  if (parts[0] === "permissions") return { page: "permissions" };
   // #/artifacts: what artifact cleanup looks at, per session (artifacts-page.js).
   if (parts[0] === "artifacts") return { page: "artifacts" };
   // #/commit/<sha>?session=<name> (or ?cwd=<dir>): one commit and its diff
@@ -36635,6 +36644,7 @@ function route() {
   if (r.page !== "sysperf") globalThis.SysPerfPage?.stop();
   if (r.page !== "beads") { stopBeadsPoll(); stopReportsPoll(); }
   if (r.page !== "worktrees") globalThis.WorktreesPage?.stop();
+  if (r.page !== "permissions") globalThis.PermissionsPage?.stop();
   if (r.page !== "artifacts") globalThis.ArtifactsPage?.stop();
   if (r.page !== "work") globalThis.WorkboardPage?.stop();
   if (r.page !== "commit") globalThis.CommitPage?.stop();
@@ -36752,6 +36762,7 @@ function routeOpen(r, fresh) {
     case "workspaces": openSettings("workspaces"); break;
     case "beads": openBeads(r.id, r.section); break;
     case "worktrees": showView("worktrees"); globalThis.WorktreesPage.open(); break;
+    case "permissions": showView("permissions"); globalThis.PermissionsPage.open(); break;
     case "artifacts": showView("artifacts"); globalThis.ArtifactsPage.open(); break;
     case "commit": showView("commit");
       globalThis.CommitPage.open(r.sha, { session: r.session, cwd: r.cwd }); break;
@@ -67779,6 +67790,14 @@ function renderSession(data) {
     // can set on this session while reading it.
     if (s.name) view.appendChild(sessFlags(s));
 
+    // Who may write: the session's ro/rw, each worktree it stands in, owns
+    // or co-writes, and what waits on a person for it -- worktree requests
+    // and its run's gates, as two separate lists (claunch-bxqxw). Drawn by
+    // permissions-page.js, which the Permissions page draws with too.
+    if (s.name && globalThis.PermissionsPage) {
+      view.appendChild(globalThis.PermissionsPage.section(s));
+    }
+
     // The reader's own note, above everything the session itself supplies: it
     // is the one line in this panel written for the person, by the person, and
     // its whole reason for existing is to be read before the rest.
@@ -67869,6 +67888,12 @@ function renderSession(data) {
 
   // The plumbing last: each of these restarts or moves the session, so they
   // sit furthest from the reading above and have a tab of their own.
+  // The 권한 tab: the section Overview already draws under Flags, alone.
+  // Not a group of All, so All does not draw it twice (claunch-bxqxw).
+  if (sub === "permissions" && s.name && globalThis.PermissionsPage) {
+    view.appendChild(globalThis.PermissionsPage.section(s));
+  }
+
   if (show("settings")) {
     view.appendChild(sessReborrow(data));
     view.appendChild(sessPerms(data));
@@ -80789,6 +80814,15 @@ const NOTICE_SOURCES = [
     gate: true,
     deadline: "expires as a refusal at its deadline unless extended",
     refresh: () => refreshWorkspaceGate(), row: noticeRowWorkspace },
+  /* A cflow v2 node refused because its session neither owns nor co-writes
+     the worktree files a request (daemon/tree_requests.py, claunch-bxqxw):
+     the person makes the session the owner or a co-writer, or says no. The
+     same rows are in the session's detail panel (permissions) and on the
+     Permissions page; the buttons are PermissionsPage's. */
+  { id: "treereq", label: "worktree write permission requests (refused cflow nodes)",
+    gate: true,
+    deadline: "no deadline: waits until you answer",
+    refresh: () => refreshTreeRequestGate(), row: noticeRowTreeRequest },
 ];
 const NOTICE_SOURCE = new Map(NOTICE_SOURCES.map((s) => [s.id, s]));
 for (const s of NOTICE_SOURCES) {
@@ -83729,6 +83763,16 @@ function noticeRowWorkspace(row, head, actions, rec) {
       await workspaceGatePost(rec, verb, btn);
       refreshWorkspaceGate();
     }));
+  }
+}
+
+function noticeRowTreeRequest(row, head, actions, rec) {
+  head.appendChild(gateSessionLink(rec.session));
+  head.appendChild(el("span", "notice-title", ` ${treeRequestTitle(rec)}`));
+  row.appendChild(head);
+  row.appendChild(treeRequestBody(rec));
+  for (const btn of treeRequestButtons(rec, () => refreshTreeRequestGate())) {
+    actions.appendChild(btn);
   }
 }
 
@@ -86895,6 +86939,77 @@ async function refreshWorkspaceGate() {
   }
   for (const key of [...notices.keys()]) {
     if (key.startsWith(WORKSPACE_GATE_PREFIX) && !seen.has(key)) dismissNotice(key);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* worktree permission requests: a refused node asks for a tree       */
+/* ------------------------------------------------------------------ */
+/* An ownership refusal at a node's entry (cflow2/tree_guard) files one
+   request per session and tree (daemon/tree_requests.py, claunch-bxqxw).
+   Before it the refusal was a three-minute toast with nothing to press, and
+   the session that took over a tree whose owner had exited stayed stuck
+   (claunch-v3on9). The title, body and buttons are PermissionsPage's, so the
+   card, the panel row, the detail panel and the Permissions page answer one
+   request one way. No deadline. */
+const TREE_REQUEST_PREFIX = "treereq-gate-";
+
+function treeRequestTitle(rec) {
+  return globalThis.PermissionsPage
+    ? globalThis.PermissionsPage.requestTitle(rec)
+    : `worktree write requested: ${rec.session || "?"}`;
+}
+
+function treeRequestBody(rec) {
+  return globalThis.PermissionsPage
+    ? globalThis.PermissionsPage.requestBody(rec)
+    : el("div", "notice-sub gate-reason", rec.tree || "");
+}
+
+function treeRequestButtons(rec, after) {
+  return globalThis.PermissionsPage
+    ? globalThis.PermissionsPage.requestButtons(rec, after)
+    : [];
+}
+
+async function refreshTreeRequestGate() {
+  const host = $("notices");
+  if (!host) return;
+  let body;
+  try {
+    body = await (await api("/api/tree-requests")).json();
+  } catch {
+    return;
+  }
+  // The route returns pending requests only (TreeRequests.list).
+  const pending = (body && body.requests ? body.requests : []);
+  gateHistorySync("treereq", pending, pending);
+  const seen = new Set();
+  for (const rec of pending) {
+    const key = TREE_REQUEST_PREFIX + rec.id;
+    gateHistoryOpen("treereq", String(rec.id), treeRequestTitle(rec),
+      treeRequestBody(rec).textContent, {});
+    if (gateCardAside("treereq", rec.id)) continue;
+    seen.add(key);
+    const card = notices.get(key);
+    if (card && card.node.isConnected) continue;   // nothing on it changes
+    dismissNotice(key);
+    const node = el("div", "notice warn gate");
+    node.appendChild(el("div", "notice-title", treeRequestTitle(rec)));
+    node.appendChild(treeRequestBody(rec));
+    const actions = el("div", "gate-actions");
+    for (const btn of treeRequestButtons(rec, () => dismissNotice(key))) {
+      actions.appendChild(btn);
+    }
+    actions.appendChild(gateAsideActions("treereq", rec.id, key,
+      "close this card only — the request stays open until a person answers it; " +
+      "the bell, the session's detail panel and the Permissions page keep it"));
+    node.appendChild(actions);
+    noticeCardAdd(host, node, gateSeenAt("treereq", rec.id));
+    notices.set(key, { node, timer: null });
+  }
+  for (const key of [...notices.keys()]) {
+    if (key.startsWith(TREE_REQUEST_PREFIX) && !seen.has(key)) dismissNotice(key);
   }
 }
 

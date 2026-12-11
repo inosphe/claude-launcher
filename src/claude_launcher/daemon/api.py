@@ -132,6 +132,7 @@ from . import reposync_gate
 from . import resume_gate
 from . import kill_gate
 from . import execute_gate
+from . import tree_requests
 from . import adopt_gate
 from . import parent_notice
 from . import broadcast_gate
@@ -1104,6 +1105,13 @@ def build_app(
     app.on_shutdown.append(app["resume_gate"].cancel)
     #: The approval gate an agent's kill of another session waits behind
     #: (claunch-5aysr); see kill_gate. No deadline, kept on disk.
+    #: Worktree permission requests an ownership refusal files for a person
+    #: (claunch-bxqxw); see tree_requests. No deadline, kept on disk. The
+    #: cflow2 clock files them (``__main__`` hands it this store).
+    app["tree_requests"] = tree_requests.TreeRequests(
+        path=tree_requests.path(),
+        notify=functools.partial(_deliver_to_session, manager),
+    )
     app["kill_gate"] = kill_gate.KillGate(
         manager=manager,
         path=kill_gate.path(),
@@ -2325,6 +2333,13 @@ def build_app(
     r.add_get("/api/sessions/{name}/access", h_session_access)
     r.add_post("/api/sessions/{name}/access", h_session_access_set)
     r.add_get("/api/trees", h_trees)
+    # A person changes who may write a linked worktree, and answers the
+    # requests an ownership refusal files (claunch-bxqxw, daemon/tree_requests).
+    r.add_post("/api/trees/action", h_tree_action)
+    r.add_get("/api/sessions/{name}/permissions", h_session_permissions)
+    r.add_get("/api/permissions", h_permissions)
+    r.add_get("/api/tree-requests", h_tree_requests_list)
+    r.add_post("/api/tree-requests/{rid}/{verb}", h_tree_request_settle)
     r.add_get("/api/sessions/{name}/merge-check", h_session_merge_check)
     r.add_post("/api/sessions/{name}/pause", h_session_pause)
     r.add_post("/api/sessions/{name}/hold", h_session_idle_hold)
@@ -22990,6 +23005,207 @@ async def h_trees(request: web.Request) -> web.Response:
     return json_response({"trees": list(trees.values()),
                           "backfill": tree_access.STATE.report,
                           "enforced": tree_access.STATE.enforced})
+
+
+#: The tree-record changes ``POST /api/trees/action`` takes (claunch-bxqxw).
+TREE_ACTIONS = ("take-over", "grant", "revoke")
+
+
+def _person_refusal(request: web.Request, what: str) -> Optional[web.Response]:
+    """403 unless a person at a dashboard login asks: every session holds the
+    token, so a token request would be a session granting itself (the rule
+    ``h_session_access_set`` keeps for ro/rw, claunch-fnu6g B)."""
+    if request.get(actors.AUTH_VIA_KEY) != actors.AUTH_COOKIE:
+        return json_error(403, f"{what} is a person's change, made from the dashboard only "
+                               "(a session's detail panel or the notice panel); a "
+                               "token-authenticated request (a shell or an agent session) "
+                               "cannot make it")
+    if actors.from_request(request).get("kind") == actors.AGENT:
+        return json_error(403, f"an agent session cannot make this change: {what}")
+    return None
+
+
+def _person_name(request: web.Request) -> str:
+    who = actors.from_request(request)
+    return str(who.get("name") or who.get("kind") or "user")
+
+
+def _session_state(manager: SessionManager, name: str) -> str:
+    """``live`` / ``exited`` / ``unknown`` -- what a tree row says of a session."""
+    if not name:
+        return "unknown"
+    try:
+        session = manager.get(name)
+    except ManagerError:
+        return "unknown"
+    return "exited" if getattr(session, "exited", False) else "live"
+
+
+def _tree_view(manager: SessionManager, rec: Dict[str, Any], session: str,
+               cwd_root: str) -> Dict[str, Any]:
+    owner = str(rec.get("owner") or "")
+    writers = [dict(w) for w in rec.get("co_writers") or []]
+    for w in writers:
+        w["state"] = _session_state(manager, str(w.get("session") or ""))
+    names = {str(w.get("session") or "") for w in writers}
+    return {
+        "path": rec.get("path") or "",
+        "owner": owner,
+        "owner_state": _session_state(manager, owner),
+        "co_writers": writers,
+        "here": bool(cwd_root) and tree_access._norm(str(rec.get("path") or "")) == cwd_root,
+        "role": ("owner" if owner == session else
+                 "co-writer" if session in names else "none"),
+        "source": rec.get("source") or "",
+        "taken_over_from": rec.get("taken_over_from") or "",
+        "taken_over_by": rec.get("taken_over_by") or "",
+    }
+
+
+def _named_session_cwd(manager: SessionManager, name: str) -> str:
+    """The recorded directory of the session called ``name`` ('' when there is
+    no such session). Not ``_session_cwd`` above, which takes the session."""
+    try:
+        session = manager.get(name)
+    except ManagerError:
+        return ""
+    return str(getattr(session.sdef, "cwd", "") or "")
+
+
+def session_permissions(app: web.Application, name: str) -> Optional[Dict[str, Any]]:
+    """The detail panel's permissions section for one session: its ro/rw, the
+    worktrees it stands in, owns or co-writes (each with who may write it and
+    whether that owner is still running), and its pending tree requests.
+    None: no such session."""
+    access = session_access(app, name)
+    if access is None:
+        return None
+    manager: SessionManager = app["manager"]
+    cwd = _named_session_cwd(manager, name)
+    cwd_root = tree_access.tree_root(cwd) if cwd else ""
+    trees = [_tree_view(manager, rec, name, cwd_root)
+             for rec in tree_access.related_to(name, cwd)]
+    linked = bool(cwd_root) and tree_access.is_linked_worktree(cwd_root)
+    store = app.get("tree_requests")
+    requests = store.list(session=name) if store is not None else []
+    for row in requests:
+        row["session_state"] = _session_state(manager, name)
+        row["owner_state"] = _session_state(manager, str(row.get("owner") or ""))
+    return {"session": name, "access": access, "cwd": cwd, "cwd_tree": cwd_root,
+            "cwd_linked": linked, "trees": trees, "requests": requests,
+            "tree_change": tree_access.TREE_CHANGE_HOW}
+
+
+async def h_session_permissions(request: web.Request) -> web.Response:
+    name = request.match_info["name"]
+    doc = await asyncio.to_thread(session_permissions, request.app, name)
+    if doc is None:
+        return json_error(404, f"no session {name!r}")
+    return json_response(doc)
+
+
+def permissions_overview(app: web.Application) -> Dict[str, Any]:
+    """The Permissions page: every recorded worktree with who owns and
+    co-writes it and whether those sessions still run, and every pending tree
+    request. The main checkout has no record (D9) and so no row."""
+    manager: SessionManager = app["manager"]
+    trees = [_tree_view(manager, rec, "", "") for rec in tree_access.load_trees().values()]
+    trees.sort(key=lambda t: (t["owner_state"] != "exited", t["path"]))
+    store = app.get("tree_requests")
+    requests = store.list() if store is not None else []
+    for row in requests:
+        row["session_state"] = _session_state(manager, str(row.get("session") or ""))
+        row["owner_state"] = _session_state(manager, str(row.get("owner") or ""))
+    return {"trees": trees, "requests": requests, "enforced": tree_access.STATE.enforced,
+            "tree_change": tree_access.TREE_CHANGE_HOW}
+
+
+async def h_permissions(request: web.Request) -> web.Response:
+    return json_response(await asyncio.to_thread(permissions_overview, request.app))
+
+
+async def h_tree_action(request: web.Request) -> web.Response:
+    """A person changes a linked worktree's record (claunch-bxqxw): ``{path,
+    action, session}`` with action ``take-over`` (session becomes the owner),
+    ``grant`` (session becomes a co-writer) or ``revoke`` (its co-writer grant
+    is taken off). Only a tree that has a record is changed -- the main
+    checkout has none (D9) and gets none from here."""
+    refused = _person_refusal(request, "changing who may write a worktree")
+    if refused is not None:
+        return refused
+    body = await _json_body(request)
+    path = str(body.get("path") or "").strip()
+    action = str(body.get("action") or "").strip()
+    session = str(body.get("session") or "").strip()
+    if action not in TREE_ACTIONS:
+        return json_error(400, f"action must be one of {', '.join(TREE_ACTIONS)}")
+    if not path or not session:
+        return json_error(400, "path and session are required")
+    manager: SessionManager = request.app["manager"]
+    if action != "revoke" and _session_state(manager, session) == "unknown":
+        return json_error(404, f"no session {session!r}")
+
+    def apply() -> Tuple[int, Any]:
+        root = tree_access.tree_root(path)
+        if not root or not tree_access.is_linked_worktree(root):
+            return 400, (f"{path} is not a linked worktree; the main checkout has no "
+                         "owner record (claunch-fnu6g D9) and none is made here")
+        if tree_access.tree_of(root) is None:
+            return 404, f"{root} has no tree record; there is nothing to change"
+        by = _person_name(request)
+        if action == "take-over":
+            rec = tree_access.take_over(root, session, by=by)
+        elif action == "grant":
+            rec = tree_access.grant_co_writer(root, session, by=by)
+        else:
+            rec = tree_access.revoke_co_writer(root, session, by=by)
+        return 200, rec
+
+    status, rec = await asyncio.to_thread(apply)
+    if status != 200:
+        return json_error(status, str(rec))
+    return json_response({"ok": True, "action": action, "session": session,
+                          "tree": _tree_view(manager, rec, session, "")})
+
+
+async def h_tree_requests_list(request: web.Request) -> web.Response:
+    store = request.app.get("tree_requests")
+    if store is None:
+        return json_response({"requests": []})
+    session = request.query.get("session") or None
+    rows = store.list(session=session)
+    manager: SessionManager = request.app["manager"]
+    for row in rows:
+        row["session_state"] = _session_state(manager, str(row.get("session") or ""))
+        row["owner_state"] = _session_state(manager, str(row.get("owner") or ""))
+    return json_response({"requests": rows})
+
+
+async def h_tree_request_settle(request: web.Request) -> web.Response:
+    """A person answers a tree request: ``approve`` (body ``{action:
+    take-over|co-writer}``) or ``reject``."""
+    refused = _person_refusal(request, "answering a worktree permission request")
+    if refused is not None:
+        return refused
+    store = request.app.get("tree_requests")
+    if store is None:
+        return json_error(404, "this daemon keeps no tree requests")
+    verb = request.match_info["verb"]
+    rid = request.match_info["rid"]
+    body = await _json_body(request)
+    by = _person_name(request)
+    try:
+        if verb == "approve":
+            row = await asyncio.to_thread(store.approve, rid,
+                                          action=str(body.get("action") or ""),
+                                          decided_by=by)
+        elif verb == "reject":
+            row = await asyncio.to_thread(store.reject, rid, decided_by=by)
+        else:
+            return json_error(400, "verb must be approve or reject")
+    except tree_requests.RequestError as exc:
+        return json_error(exc.status, str(exc))
+    return json_response({"ok": True, "request": row})
 
 
 async def h_session_handoff_cancel(request: web.Request) -> web.Response:

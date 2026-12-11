@@ -146,6 +146,16 @@ def violation_text(node: Any, effects: Iterable[str], changes: List[str]) -> str
             f"effects declare (claunch-fnu6g D4).")
 
 
+#: Why an entry was refused (claunch-bxqxw). The dashboard reads the kind to
+#: decide what a person can do about it: an ``ro`` session is the ro/rw
+#: toggle's, the two ownership kinds are the tree record's -- and only those
+#: two file a request a person can approve.
+REFUSED_READ_ONLY = "read-only"
+REFUSED_CO_WRITER = "co-writer"
+REFUSED_NOT_OWNER = "not-owner"
+OWNERSHIP_REFUSALS = frozenset({REFUSED_CO_WRITER, REFUSED_NOT_OWNER})
+
+
 def entry_refusal(node: Any, driver: str, cwd: str) -> Optional[str]:
     """The refusal text when this node may not start here, else None.
 
@@ -154,6 +164,20 @@ def entry_refusal(node: Any, driver: str, cwd: str) -> Optional[str]:
     checkout (D9), no tree record, and a daemon that has not run its deploy
     backfill since it started.
     """
+    found = entry_check(node, driver, cwd)
+    return found["message"] if found else None
+
+
+def entry_check(node: Any, driver: str, cwd: str) -> Optional[Dict[str, Any]]:
+    """:func:`entry_refusal` with what it was about: ``{message, reason, tree,
+    owner, effects}``. ``reason`` is one of the ``REFUSED_*`` kinds; ``tree``
+    and ``owner`` are empty for a read-only refusal on a tree with no record.
+
+    Each refusal names the door that actually changes the fact it refused on
+    (claunch-bxqxw): the ro/rw toggle for a read-only session, the tree
+    record (take over, grant co-writer) for an ownership refusal -- the toggle
+    does not touch the tree record, and naming it there sent a person and the
+    agent to a lever that could not help (claunch-v3on9, claunch-5w4fg)."""
     effects = effects_of(node)
     if not watches(node):
         return None
@@ -172,9 +196,13 @@ def entry_refusal(node: Any, driver: str, cwd: str) -> Optional[str]:
     label = node.label or node.id
     if info.get("access") != ir.ACCESS_RW:
         how = info.get("change") or tree_access.CHANGE_HOW
-        return (f'refused: node "{label}" writes the working tree ({", ".join(effects)}) '
-                f'and {driver or "its driver"} is read-only (ro: '
-                f'{info.get("reason") or info.get("source") or "default"}). {how}.')
+        return {"reason": REFUSED_READ_ONLY, "tree": root, "owner": "",
+                "effects": list(effects),
+                "message": (f'refused: node "{label}" writes the working tree '
+                            f'({", ".join(effects)}) and {driver or "its driver"} is '
+                            f'read-only (ro: '
+                            f'{info.get("reason") or info.get("source") or "default"}). '
+                            f'{how}.')}
     if not tree_access.is_linked_worktree(root):
         return None  # the main checkout has no owner: D9 leaves it to the workflow
     rec = tree_access.tree_of(str(cwd))
@@ -183,18 +211,27 @@ def entry_refusal(node: Any, driver: str, cwd: str) -> Optional[str]:
     owner = str(rec.get("owner") or "")
     if owner and driver == owner:
         return None
+    how = tree_access.TREE_CHANGE_HOW
     writers = {str(w.get("session") or "") for w in rec.get("co_writers") or []}
     if driver in writers:
         forbidden = [e for e in effects if ir.effect_parts(e)[0] in CO_WRITER_FORBIDDEN]
         if not forbidden:
             return None
-        how = info.get("change") or tree_access.CHANGE_HOW
-        return (f'refused: node "{label}" declares {", ".join(forbidden)} and {driver} is a '
-                f"co-writer of {root}, not its owner ({owner or 'none'}); a co-writer does not "
-                f"commit or change branches (claunch-fnu6g D6). Only the owner commits there. "
-                f"A person makes {driver} the owner of this tree, and {how}.")
-    how = info.get("change") or tree_access.CHANGE_HOW
-    return (f'refused: node "{label}" writes the working tree ({", ".join(effects)}) and '
-            f"{driver or 'its driver'} is not the owner of {root} (owner: {owner or 'none'}); "
-            f"a linked worktree is written by its owner or a granted co-writer "
-            f"(claunch-fnu6g D). A person grants a co-writer on this tree, and {how}.")
+        return {"reason": REFUSED_CO_WRITER, "tree": root, "owner": owner,
+                "effects": list(effects),
+                "message": (f'refused: node "{label}" declares {", ".join(forbidden)} and '
+                            f"{driver} is a co-writer of {root}, not its owner "
+                            f"({owner or 'none'}); a co-writer does not commit or change "
+                            f"branches (claunch-fnu6g D6). Only the owner commits there. "
+                            f"A person makes {driver} the owner of this tree (take over): "
+                            f"{how}. The session's ro/rw toggle does not change "
+                            f"who owns a tree.")}
+    return {"reason": REFUSED_NOT_OWNER, "tree": root, "owner": owner,
+            "effects": list(effects),
+            "message": (f'refused: node "{label}" writes the working tree '
+                        f'({", ".join(effects)}) and {driver or "its driver"} is not the '
+                        f"owner of {root} (owner: {owner or 'none'}); a linked worktree is "
+                        f"written by its owner or a granted co-writer (claunch-fnu6g D). "
+                        f"A person makes {driver or 'it'} the owner (take over) or grants "
+                        f"it co-writer on this tree: {how}. The session's ro/rw toggle "
+                        f"does not change who owns a tree.")}

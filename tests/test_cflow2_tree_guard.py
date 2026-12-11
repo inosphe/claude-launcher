@@ -111,6 +111,41 @@ def test_a_foreign_tree_refuses_the_node_before_it_runs(home, repo, monkeypatch)
     assert "retry" not in text.lower()
 
 
+def test_each_refusal_names_the_door_that_changes_its_fact(home, repo, monkeypatch):
+    """claunch-bxqxw: an ownership refusal pointed at the ro/rw toggle, which
+    does not touch the tree record (claunch-v3on9, claunch-5w4fg). Now an
+    ownership refusal names the permissions section (take over / co-writer)
+    and says the toggle does not help; a read-only refusal keeps the toggle.
+    The record carries the kind, tree and owner the daemon files a request by."""
+    _main, wt = repo
+    tree_access.record_owner(str(wt), "w1", source="created")
+    tree_access.grant_co_writer(str(wt), "c1", by="user")
+    _enforced()
+    _lookup(monkeypatch, {"w1": _info(), "w2": _info(), "c1": _info(),
+                          "r1": _info("ro", reason="mesh role reviewer")})
+    monkeypatch.setattr(access_gate, "check_start", lambda *a, **k: None)
+    root = tree_access.tree_root(str(wt))
+
+    _start(wt, TASK_WRITE, driver="w2", scope="w2")
+    rec = _state(wt, "w2")["tree_violations"][0]
+    assert (rec["reason"], rec["tree"], rec["owner"], rec["driver"]) == \
+        ("not-owner", root, "w1", "w2")
+    assert "permissions section" in rec["message"] and "take over" in rec["message"]
+    assert "/api/trees/action" in rec["message"]
+    assert "/api/sessions/<name>/access" not in rec["message"]
+
+    _start(wt, TASK_COMMIT, driver="c1", scope="c1")
+    rec = _state(wt, "c1")["tree_violations"][0]
+    assert rec["reason"] == "co-writer" and "take over" in rec["message"]
+    assert "/api/sessions/<name>/access" not in rec["message"]
+
+    _start(wt, TASK_WRITE, driver="r1", scope="r1")
+    rec = _state(wt, "r1")["tree_violations"][0]
+    assert rec["reason"] == "read-only"
+    assert "/api/sessions/<name>/access" in rec["message"]
+    assert "/api/trees/action" not in rec["message"]
+
+
 def test_the_owner_runs_and_its_tree_facts_are_captured(home, repo, monkeypatch):
     _main, wt = repo
     tree_access.record_owner(str(wt), "w1", source="created")
