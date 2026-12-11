@@ -32,7 +32,9 @@ which the Fleet panel reads through and which stays GET-only
 from __future__ import annotations
 
 import hashlib
+import datetime
 import json
+import os
 import re
 import time
 import urllib.parse
@@ -396,8 +398,11 @@ def scan(conn: dict, root, branch: str, out: Out, *, opener=planner_http._open,
 
 
 def design(conn: dict, frame: str, branch: str, root, out: Out, *, stage: str = "wiring",
-           opener=planner_http._open, timeout: float = CALL_TIMEOUT) -> int:
-    """``root`` is a path (v2) or a :func:`where` dict (v2 or v3)."""
+           opener=planner_http._open, timeout: float = CALL_TIMEOUT,
+           ran: Optional[dict] = None) -> int:
+    """``root`` is a path (v2) or a :func:`where` dict (v2 or v3). ``ran``,
+    when given, receives ``run``: the id of the run this call started or
+    took up (not an open run of another base it was refused for)."""
     tree = root if isinstance(root, dict) else {"root": root}
     if not conn["milestone"]:
         raise Usage("planner.milestone is empty -- only milestone scopes are designed")
@@ -439,12 +444,15 @@ def design(conn: dict, frame: str, branch: str, root, out: Out, *, stage: str = 
             scan(conn, tree, branch, out, opener=opener, timeout=timeout)
             scanned = True
     run = r.get("run") if isinstance(r.get("run"), dict) else {}
+    if ran is not None and run.get("run_id"):
+        ran["run"] = str(run["run_id"])
     # 이어 붙은 실행의 마지막 회차가 failed면 wait 는 옛 실패만 돌려준다 — 성공처럼 찍지 않고
     # 재시도 명령을 첫 줄에 준다(gds6-worker design, gds6-0qw1.36.1).
+    # 사유는 wait·status 의 exit 7 과 같은 한 줄로 싣는다(claunch-v1o9n).
     if r.get("reused") and run.get("phase") == "failed":
-        error = f": {(run.get('job') or {}).get('error')}" if (run.get("job") or {}).get("error") else ""
         out(f"claunch milestone gds6 retry --run {run.get('run_id')}")
-        out(f"재시도 필요 — 같은 기준의 열린 실행 {run.get('run_id')} 의 마지막 회차가 실패했다{error}")
+        out(f"재시도 필요 — 같은 기준의 열린 실행 {run.get('run_id')} 의 마지막 회차가 실패했다")
+        out(_failed_turn_line(run))
         out("이어 쓰기만 했고 새 회차는 세우지 않았다 — 위 명령 한 줄이 회차를 다시 세운다"
             "(이번 입력·커밋으로). 그 뒤 wait.")
         out(planner_http.base_line(r.get("base")))
@@ -622,10 +630,71 @@ def decision(sub: str, conn: dict, opts: dict, out: Out, err: Out, *,
     raise Usage("decision takes answer or new")
 
 
+# -- the CLI call record (claunch-ovb96.3) ------------------------------------
+#
+# A gds6 design/wait/retry called from a shell, outside any cflow run, leaves
+# its run id nowhere a run lookup reads. Each such call appends one JSON line
+# to CLI_CALLS_FILE in the daemon directory, and ``cflow2 find <run.id>``
+# (:func:`..cflow_watch.find_runs`) reads its tail. Appended by many sessions
+# at once: one line is one write on a file opened for append, and a reader
+# skips a line that does not parse.
+
+#: The record, in :func:`cli_calls_path`'s directory.
+CLI_CALLS_FILE = "gds6-cli-calls.jsonl"
+#: The operations recorded: the ones that start, wait on or retry a run.
+RECORDED_OPS = ("design", "wait", "retry")
+
+
+def cli_calls_path():
+    """``<daemon dir>/gds6-cli-calls.jsonl`` of the active daemon instance."""
+    from .daemon import paths
+
+    return paths.daemon_dir() / CLI_CALLS_FILE
+
+
+def record_call(op: str, run_id: str, planner: dict, opts: dict, code: int, *,
+                path=None, clock: Callable[[], float] = time.time) -> None:
+    """Append one call of ``op`` on ``run_id`` to the record. Raises
+    ``OSError`` when it cannot be written; :func:`run` reports that and
+    keeps its exit code."""
+    row = {
+        "ts": datetime.datetime.fromtimestamp(clock(), datetime.timezone.utc)
+        .strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "run": run_id,
+        "session": (opts.get("session") or os.environ.get("CLAUNCH_SESSION") or None),
+        "milestone": planner.get("milestone") or None,
+        "frame": opts.get("frame") or None,
+        "op": op,
+        "cwd": os.getcwd(),
+        "exit": code,
+    }
+    target = cli_calls_path() if path is None else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(row, ensure_ascii=False) + "\n"
+    with open(target, "a", encoding="utf-8", newline="") as f:
+        f.write(line)
+
+
 def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
-        opener=planner_http._open) -> int:
+        opener=planner_http._open, calls_path=None) -> int:
     """One operation; returns the exit code. Refusals and unreachable
-    servers are printed to ``err`` and mapped to 1 and 2."""
+    servers are printed to ``err`` and mapped to 1 and 2. A design, wait
+    or retry that names a run is recorded (:func:`record_call`); a record
+    that cannot be written is one line on ``err`` and changes nothing else."""
+    ran: dict = {}
+    code = _run_op(op, planner, opts, out, err, opener=opener, ran=ran)
+    if op in RECORDED_OPS:
+        run_id = ran.get("run") if op == "design" else str(opts.get("run") or "")
+        if run_id:
+            try:
+                record_call(op, run_id, planner, opts, code, path=calls_path)
+            except OSError as exc:
+                err(f"gds6 호출 기록을 남기지 못했다(cflow2 find 가 이 호출을 찾지 못한다): {exc}")
+    return code
+
+
+def _run_op(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
+            opener, ran: dict) -> int:
     try:
         conn = connection(planner)
         need = {"scan": ("branch",), "design": ("frame", "branch"),
@@ -650,7 +719,7 @@ def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
             return scan(conn, tree, opts["branch"], out, opener=opener)
         if op == "design":
             return design(conn, opts["frame"], opts["branch"], tree, out,
-                          stage=opts.get("stage") or "wiring", opener=opener)
+                          stage=opts.get("stage") or "wiring", opener=opener, ran=ran)
         if op == "status":
             return status(conn, opts["run"], out, opener=opener)
         if op == "packet":

@@ -338,7 +338,16 @@ def _find_lines(answer: dict) -> List[str]:
     searched = answer.get("searched") or {}
     for row in answer.get("matches") or []:
         where = ", ".join(row.get("matched") or [])
-        head = f"{row.get('session')}  {row.get('workflow')}  run {row.get('run')}  " \
+        if "gds6-cli" in (row.get("matched") or []):
+            # A shell call of gds6 design/wait/retry, not a cflow2 run (claunch-ovb96.3).
+            last = row.get("last") or {}
+            out.append(f"{row.get('session') or '(no session)'}  gds6 CLI  "
+                       f"run {row.get('gds6_run')}  calls {row.get('calls')}  (matched: {where})")
+            out.append(f"  milestone: {row.get('milestone')}  frame: {row.get('frame') or '-'}")
+            out.append(f"  cwd:     {row.get('cwd')}")
+            out.append(f"  last:    [{last.get('ts')}] {last.get('event')} {last.get('detail') or ''}".rstrip())
+            continue
+        head =f"{row.get('session')}  {row.get('workflow')}  run {row.get('run')}  " \
                f"status {row.get('status')}  (matched: {where})"
         out.append(head)
         out.append(f"  scope:   {row.get('scope')}")
@@ -359,7 +368,7 @@ def _find_lines(answer: dict) -> List[str]:
         out.append(f"searched {searched.get('dirs', 0)} directories, "
                    f"{searched.get('scopes', 0)} slots")
     for cut in answer.get("truncated") or []:
-        place = cut.get("scope") or cut.get("cwd") or ""
+        place = cut.get("scope") or cut.get("cwd") or cut.get("cli_calls") or ""
         out.append(f"truncated: {place} {cut.get('why')}".replace("  ", " "))
     return out
 
@@ -1313,7 +1322,8 @@ def register(sub) -> None:
     q.set_defaults(func=_guarded(_cmd_slots))
 
     q = csub.add_parser("find", help="which run of this daemon an id names: a claunch run "
-                        "id, or a gds6 run id (run.<id>) in a run's inputs or journal. "
+                        "id, or a gds6 run id (run.<id>) in a run's inputs or journal "
+                        "or in the record of gds6 CLI calls. "
                         "Exit 0 found, 1 not on this daemon, 2 the lookup failed")
     q.add_argument("id", help="a claunch run id (20261211-044139-be2864) or run.<id>")
     q.add_argument("--json", action="store_true")

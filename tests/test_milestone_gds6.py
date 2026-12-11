@@ -475,7 +475,8 @@ def test_design_that_reuses_a_failed_run_is_exit_7_with_the_retry_line_first(fak
     code, out, err = _go("design", _planner(fake.url), frame=FRAME, branch="b", root="/r")
     assert code == 7 and err == []
     assert out[0] == "claunch milestone gds6 retry --run run.a"
-    assert out[1] == "재시도 필요 — 같은 기준의 열린 실행 run.a 의 마지막 회차가 실패했다: LLM quota"
+    assert out[1] == "재시도 필요 — 같은 기준의 열린 실행 run.a 의 마지막 회차가 실패했다"
+    assert out[2] == "실패 회차 — wiring · job ? ? · 사유: LLM quota"
     assert "설계 시작" not in "\n".join(out) and "이어 씀" not in "\n".join(out)
     assert [p for p in fake.paths() if p[0] == "POST"] == [("POST", "/api/delivery")]
 
@@ -1100,3 +1101,105 @@ def test_decision_new_option_without_a_proposal_is_a_usage_error(fake, monkeypat
                          "--rule", "L-1", "--ref", "msg-7"])
     assert args.func(args) == 64
     assert fake.seen == []
+
+
+# ------------- design reusing a failed run: the same reason line (claunch-v1o9n)
+#
+# design() takes up an open run of the same base; when its last turn failed it
+# prints the failed turn's line that wait and status print on exit 7, with the
+# same reason order and the same overwritten note (_failed_turn_line).
+
+
+def _reused_failed_design(fake, run):
+    _milestone(fake, FRAME)
+    fake.on("POST", "/api/delivery", (200, {"ok": True, "run": run, "reused": True, "base": BASE}))
+    code, out, err = _go("design", _planner(fake.url), frame=FRAME, branch="b", root="/r")
+    assert code == 7 and err == []
+    assert out[0] == "claunch milestone gds6 retry --run run.a"
+    assert out[1] == "재시도 필요 — 같은 기준의 열린 실행 run.a 의 마지막 회차가 실패했다"
+    return out[2]
+
+
+def test_design_reusing_a_failed_run_prints_the_overwritten_note_like_wait(fake):
+    run = _run(phase="failed", stage="design", job=dict(YQC_JOB), rounds=[dict(YQC_ROUND)])
+    line = _reused_failed_design(fake, run)
+    assert line == milestone_gds6._failed_turn_line(run)
+    assert line.endswith(milestone_gds6.OVERWRITTEN_NOTE)
+
+
+def test_design_reusing_a_failed_run_reads_the_last_rejection_first(fake):
+    job = dict(YQC_JOB, last_rejection={"attempt": 3, "rule": "W2.contract.stores",
+                                        "reason": "저장소 누락", "at": "2026-12-11T04:40:00Z"})
+    line = _reused_failed_design(fake, _run(phase="failed", job=job, rounds=[dict(YQC_ROUND)]))
+    assert line == ("실패 회차 — design round 2 · job impact_design abandoned · 시도 3 · "
+                    "사유: 저장소 누락 (규칙 W2.contract.stores)")
+
+
+def test_design_reusing_a_failed_run_reads_the_mark_and_the_round_failures(fake):
+    job = dict(YQC_JOB, error="세션이 끝났다: x — 마지막 거절: W2.contract.stores: 저장소 누락")
+    line = _reused_failed_design(fake, _run(phase="failed", job=job, rounds=[dict(YQC_ROUND)]))
+    assert line.endswith("사유: W2.contract.stores: 저장소 누락")
+    fake.routes.clear()
+    job = {"job_id": "da1090e8244d", "kind": "impact_design", "status": "failed",
+           "attempts": 0, "error": None}
+    rnd = dict(YQC_ROUND, failures=[{"job_id": "da1090e8244d", "error": "coverage: 규칙 6개 누락"}])
+    line = _reused_failed_design(fake, _run(phase="failed", job=job, rounds=[rnd]))
+    assert line.endswith("사유: coverage: 규칙 6개 누락 (retry 전 실패 job da1090e8244d)")
+
+
+# ------------------------------- the CLI call record (claunch-ovb96.3)
+
+
+def _rows():
+    path = milestone_gds6.cli_calls_path()
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_design_wait_and_retry_record_one_line_each_in_the_daemon_dir(fake, monkeypatch, home):
+    monkeypatch.setenv("CLAUNCH_SESSION", "w2")
+    _milestone(fake, FRAME)
+    fake.on("POST", "/api/delivery",
+            (201, {"ok": True, "run": {"run_id": "run.a", "scan_id": "scan.1", "branch": "b"},
+                   "reused": False, "base": BASE}))
+    assert _go("design", _planner(fake.url), frame=FRAME, branch="b", root="/r")[0] == 0
+    fake.on("GET", "/api/delivery/run.a",
+            (200, {"ok": True, "run": _run(status="done", phase="done"), "base": BASE}))
+    assert _go("wait", _planner(fake.url), run="run.a", poll=0.01, session="s-opt")[0] == 0
+    assert str(milestone_gds6.cli_calls_path()).startswith(str(home))
+    design, wait = _rows()
+    assert {k: design[k] for k in ("run", "session", "milestone", "frame", "op", "exit")} == \
+        {"run": "run.a", "session": "w2", "milestone": "M1", "frame": FRAME, "op": "design", "exit": 0}
+    assert design["ts"].endswith("Z") and design["cwd"]
+    assert (wait["op"], wait["session"], wait["frame"]) == ("wait", "s-opt", None)
+
+
+def test_a_design_refused_for_an_open_run_of_another_base_records_nothing(fake):
+    _milestone(fake, FRAME)
+    fake.on("POST", "/api/delivery", (409, {"error": "기준이 다르다", "open_run": dict(BASE)}))
+    code, _, _ = _go("design", _planner(fake.url), frame=FRAME, branch="b", root="/r")
+    assert code == 6 and not milestone_gds6.cli_calls_path().exists()
+
+
+def test_a_record_that_cannot_be_written_keeps_the_exit_code(fake, tmp_path):
+    fake.on("GET", "/api/delivery/run.a",
+            (200, {"ok": True, "run": _run(status="done", phase="done"), "base": BASE}))
+    out, err = [], []
+    code = milestone_gds6.run("wait", _planner(fake.url), {"run": "run.a", "poll": 0.01},
+                              out.append, err.append, calls_path=tmp_path)  # a directory
+    assert code == 0 and len(err) == 1 and "gds6 호출 기록을 남기지 못했다" in err[0]
+
+
+def test_cflow2_find_names_the_session_and_milestone_of_a_cli_design(fake, monkeypatch):
+    from claude_launcher import cflow_watch
+
+    monkeypatch.setenv("CLAUNCH_SESSION", "w2")
+    _milestone(fake, FRAME)
+    fake.on("POST", "/api/delivery",
+            (201, {"ok": True, "run": {"run_id": "run.713a54e3c5ce", "scan_id": "scan.1",
+                                       "branch": "b"}, "reused": False, "base": BASE}))
+    _go("design", _planner(fake.url), frame=FRAME, branch="b", root="/r")
+    answer = cflow_watch.find_runs([], "run.713a54e3c5ce")
+    [row] = answer["matches"]
+    assert row["matched"] == ["gds6-cli"] and row["session"] == "w2"
+    assert (row["milestone"], row["frame"], row["calls"]) == ("M1", FRAME, 1)
+    assert row["last"]["event"] == "gds6 design" and answer["searched"]["cli_calls"] == 1

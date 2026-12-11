@@ -19,6 +19,7 @@ subscription record and the terminal write (:mod:`..daemon.cflow_watch`).
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from typing import Iterable, List, Optional, Sequence, Tuple
@@ -578,6 +579,15 @@ FIND_BUDGET_SECONDS = 10.0
 #: The prefix of a gds6 run id.
 GDS6_RUN_PREFIX = "run."
 
+#: Bytes read from the end of the gds6 CLI call record for a gds6 id
+#: (claunch-ovb96.3): the file only grows, so it is read from its end.
+FIND_CLI_TAIL_BYTES = 4 * 1024 * 1024
+
+#: The suffix an archive directory is renamed with when it is quarantined by
+#: hand (``.cflow2/archive/s995/20261010-093442-0808f5-corrupt``). Such a
+#: directory is not a run any more: the lookup skips it (claunch-ovb96.3).
+QUARANTINE_SUFFIX = "-corrupt"
+
 #: Characters that continue an id: a token boundary is any other character.
 _ID_CHAR = r"A-Za-z0-9_\-"
 
@@ -614,7 +624,8 @@ def _archive_groups(cwd: str) -> dict:
         if not v2_store.is_own(slot.name):
             continue
         try:
-            runs = sorted(p for p in slot.iterdir() if p.is_dir())
+            runs = sorted(p for p in slot.iterdir()
+                          if p.is_dir() and not p.name.endswith(QUARANTINE_SUFFIX))
         except OSError:
             continue
         if runs:
@@ -689,11 +700,66 @@ def _search_run(st, pattern, limit: int) -> Tuple[Optional[dict], List[str], Lis
     return state, places, tail, cut
 
 
+def _cli_tail(path, limit: int) -> Tuple[List[bytes], bool]:
+    """The whole lines in the last ``limit`` bytes of ``path``, and whether
+    the file holds more before them. Seeks to the tail: the file is never read
+    whole. A missing file is no lines."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return [], False
+    start = max(0, size - max(0, int(limit)))
+    with open(path, "rb") as f:
+        # One byte before the tail says whether its first line is whole.
+        f.seek(max(0, start - 1))
+        data = f.read(size - max(0, start - 1))
+    if start > 0:
+        whole_first = data[:1] == b"\n"
+        data = data[1:]
+        if not whole_first:
+            data = data.split(b"\n", 1)[1] if b"\n" in data else b""
+    return [line for line in data.split(b"\n") if line.strip()], start > 0
+
+
+def _cli_calls(path, query: str, limit: int) -> Tuple[List[dict], int, bool]:
+    """The gds6 CLI calls (claunch-ovb96.3, ``milestone_gds6.record_call``)
+    on run ``query`` in the record's tail, one match per (session, milestone,
+    cwd): ``(matches, lines read, cut)``. A line that does not parse -- a
+    write cut short -- is skipped."""
+    lines, cut = _cli_tail(path, limit)
+    groups: dict = {}
+    for line in lines:
+        try:
+            row = json.loads(line.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(row, dict) or row.get("run") != query:
+            continue
+        key = (row.get("session"), row.get("milestone"), row.get("cwd"))
+        found = groups.get(key)
+        if found is None:
+            found = groups[key] = {
+                "session": row.get("session"), "scope": None, "cwd": row.get("cwd"),
+                "run": None, "workflow": None, "status": None, "round": None,
+                "active": [], "current": [], "owed": [], "updated": None,
+                "archived": None, "matched": ["gds6-cli"], "last": None,
+                "gds6_run": query, "milestone": row.get("milestone"),
+                "frame": None, "calls": 0}
+        found["calls"] += 1
+        found["frame"] = row.get("frame") or found["frame"]
+        found["updated"] = row.get("ts")
+        found["last"] = {"ts": row.get("ts"), "event": f"gds6 {row.get('op')}",
+                         "detail": f"exit {row.get('exit')}"}
+    return list(groups.values()), len(lines), cut
+
+
 def find_runs(cwds: Iterable[str], query: str, *,
               journal_events: Optional[int] = None,
               archives: Optional[int] = None,
               budget: Optional[float] = None,
-              clock=time.monotonic) -> dict:
+              clock=time.monotonic,
+              cli_calls=None,
+              cli_tail_bytes: Optional[int] = None) -> dict:
     """The cflow2 runs of ``cwds`` that ``query`` names. Read-only.
 
     ``query`` is a claunch run id (matched exactly against each slot's run
@@ -704,6 +770,12 @@ def find_runs(cwds: Iterable[str], query: str, *,
     The answer always carries ``searched`` -- the directories and slots read --
     so an empty ``matches`` says what "not found" covered, and ``truncated``
     names every run or directory a ceiling left unread.
+
+    A gds6 id is also looked up in the gds6 CLI call record ``cli_calls``
+    (default :func:`..milestone_gds6.cli_calls_path`): a design, wait or
+    retry called from a shell outside any run (claunch-ovb96.3). Those
+    matches carry ``matched: ["gds6-cli"]``, the calling session, the
+    milestone and frame, and no cflow2 run.
     """
     from .cflow2 import store as v2_store
 
@@ -783,14 +855,30 @@ def find_runs(cwds: Iterable[str], query: str, *,
                 if places:
                     matches.append(_found(old, old_state, cwd=cwd, scope=scope,
                                           archived=str(path), where=places, tail=tail))
+    cli_lines = 0
+    if kind == "gds6_run":
+        if cli_calls is None:
+            from .milestone_gds6 import cli_calls_path
+
+            cli_calls = cli_calls_path()
+        tail = FIND_CLI_TAIL_BYTES if cli_tail_bytes is None else int(cli_tail_bytes)
+        try:
+            found, cli_lines, cut = _cli_calls(cli_calls, query, tail)
+        except OSError as exc:
+            truncated.append({"cli_calls": str(cli_calls), "why": f"unreadable: {exc}"})
+        else:
+            matches.extend(found)
+            if cut:
+                truncated.append({"cli_calls": str(cli_calls),
+                                  "why": f"gds6 CLI record read from its last {tail} bytes"})
     searched = {"dirs": len(read_dirs), "cwds": read_dirs, "scopes": scopes_read,
-                "archives": archives_read}
+                "archives": archives_read, "cli_calls": cli_lines}
     answer = {"query": query, "kind": kind, "matches": matches,
               "on_this_daemon": bool(matches), "searched": searched, "truncated": truncated}
     if not matches:
         answer["why"] = (
             f"{NOT_HERE}: no cflow2 run here has {query!r} "
-            f"({'as its run id or an archive name' if kind == 'run_id' else 'in its inputs or journal'}); "
+            f"({'as its run id or an archive name' if kind == 'run_id' else 'in its inputs or journal, nor the gds6 CLI call record'}); "
             f"read {len(read_dirs)} of {len(dirs)} directories, {scopes_read} slots, "
             f"{archives_read} archived runs. A run in a directory no live session or "
             "sessionless run of this daemon holds is not searched"
