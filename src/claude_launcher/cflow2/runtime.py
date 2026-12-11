@@ -166,6 +166,14 @@ ASK_DECLINED = "declined"
 #: exited while it held the question -- and comes back later, respawned
 #: (claunch-m5frn).
 ASK_RETRY = "retry"
+#: A person's control on an ask that fell to them, beside ``retry``: hand the
+#: question to the driving session's spawn parent (``driver_parent_of``),
+#: whatever the parent's mesh role, instead of answering it (claunch-17ytf,
+#: user decision (b) in th-2d00e5). The parent is asked once, for the ask's
+#: own ``timeout``; its abstention or silence brings the question back to the
+#: person. Nothing in the ask's ``from`` changes: the parent is not made an
+#: automatic candidate.
+ASK_TO_PARENT = "to-parent"
 ASK_OTHERWISE_HUMAN = "human"
 ASK_OTHERWISE_SELF = "self"
 #: Where an open ask's resolution stands.
@@ -10079,6 +10087,9 @@ def describe(r: Run) -> Dict[str, Any]:
         out["waiting_window"] = windows
     if asks:
         out["asks"] = asks
+    handed = handed_answers(s)
+    if handed:
+        out["handed_answers"] = handed
     if driver_parent_of(s):
         out["driver_parent"] = driver_parent_of(s)
     out["data"] = s.get("data")
@@ -11217,6 +11228,7 @@ def _ask_sync_approval(r: Run, rec: Dict[str, Any]) -> None:
 
 def _ask_fall(r: Run, rec: Dict[str, Any], cause: str) -> None:
     """Every candidate group is spent: ``otherwise`` decides who answers."""
+    _to_parent_settle(rec, cause)
     rec["asked"], rec["deadline"], rec["retry_at"] = [], None, None
     rec["group"] = len(rec.get("from") or [])
     otherwise = rec.get("otherwise") or ASK_OTHERWISE_HUMAN
@@ -11257,6 +11269,7 @@ def _ask_retry(r: Run, rec: Dict[str, Any], *, by: str,
     _withdraw(r, rec, f"put back to its candidates by {by}")
     rec["retries"] = int(rec.get("retries") or 0) + 1
     rec["retry_reason"] = reason
+    _to_parent_settle(rec, f"put back to its candidates by {by}")
     rec["group"] = 0
     rec["asked"], rec["deadline"], rec["retry_at"] = [], None, None
     rec["abstained"], rec["passed"], rec["skipped"] = [], {}, []
@@ -11264,6 +11277,80 @@ def _ask_retry(r: Run, rec: Dict[str, Any], *, by: str,
     rec["resolution"] = RES_ROUTING
     r.emit("ask_retried", ask=rec["id"], node=rec["node"], instance=rec["instance"],
            by=by, reason=reason, count=rec["retries"])
+    _ask_sync_approval(r, rec)
+
+
+def _to_parent_pending(rec: Dict[str, Any]) -> bool:
+    """Whether a person handed ``rec`` to the driver's parent and the parent
+    has not settled it yet (claunch-17ytf)."""
+    return bool((rec.get("to_parent") or {}).get("pending"))
+
+
+def _to_parent_settle(rec: Dict[str, Any], why: str) -> None:
+    """A pending hand-over ends without the parent's answer (it abstained,
+    ran out its time, exited, or a person moved the question on): the record
+    stays on the ask for the journal and the card, marked as returned."""
+    tp = rec.get("to_parent")
+    if isinstance(tp, dict) and tp.get("pending"):
+        tp["pending"] = False
+        tp["returned"] = {"reason": why, "at": store_mod.utcnow()}
+
+
+def _to_parent_answered(rec: Dict[str, Any], decision: str, *, by: str,
+                        reason: Optional[str]) -> bool:
+    """The parent answered a question a person handed to it: record that on
+    the hand-over, so the person sees who settled their card and with what
+    (claunch-17ytf, review m-4bb40680 item 1). Returns whether it applied."""
+    if not _to_parent_pending(rec):
+        return False
+    tp = rec["to_parent"]
+    tp["pending"] = False
+    tp["answered"] = {"decision": decision, "by": by, "reason": reason,
+                      "at": store_mod.utcnow()}
+    return True
+
+
+def _fell_why(rec: Dict[str, Any]) -> Dict[str, str]:
+    """Why ``rec`` fell to a person, as the hand-over records it for the
+    parent (review m-4bb40680 item 2): ``timeout`` when a routed group ran
+    out its deadline, ``no-candidate`` when no group could be asked, with the
+    routing's own reasons as the detail."""
+    reasons = [str(x.get("reason") or "") for x in rec.get("skipped") or []
+               if x.get("reason")]
+    timed_out = any(x.startswith("no answer from ") for x in reasons)
+    kind = "timeout" if timed_out else "no-candidate"
+    detail = "; ".join(reasons[-3:]) or "the ask names no candidate group"
+    return {"kind": kind, "detail": detail}
+
+
+def _ask_to_parent_available(r: Run, rec: Dict[str, Any]) -> bool:
+    """Whether ``to-parent`` is open on this ask: it fell to a person, the
+    driving session has a parent, and the ask's own options leave the name
+    free (as ``retry`` does)."""
+    return (rec.get("resolution") == RES_HUMAN and bool(driver_parent_of(r.state))
+            and not _ask_names(rec, ASK_TO_PARENT))
+
+
+def _ask_to_parent(r: Run, rec: Dict[str, Any], *, by: str,
+                   reason: Optional[str] = None) -> None:
+    """A person hands the question to the driver's spawn parent
+    (claunch-17ytf). The routing pass asks the parent directly
+    (``asks.plan_route``, ``direct: parent``) for the ask's ``timeout``; its
+    answer closes the ask like any responder's, its abstention or silence
+    returns the question to the person (``_ask_escalate``).
+
+    The ``from`` groups are not touched and not asked again: they were spent
+    before the question fell to the person. Whether the parent is live is the
+    daemon's reading, checked by the caller before this runs."""
+    parent = driver_parent_of(r.state)
+    rec["to_parent"] = {"pending": True, "parent": parent, "by": by, "reason": reason,
+                        "at": store_mod.utcnow(), "fell": _fell_why(rec)}
+    rec["asked"], rec["deadline"], rec["retry_at"] = [], None, None
+    rec["abstained"], rec["passed"] = [], {}
+    rec["reminded"], rec["extensions"], rec["deferrals"] = [], 0, 0
+    rec["resolution"] = RES_ROUTING
+    r.emit("ask_to_parent", ask=rec["id"], node=rec["node"], instance=rec["instance"],
+           by=by, reason=reason, parent=parent)
     _ask_sync_approval(r, rec)
 
 
@@ -11335,6 +11422,12 @@ def _ask_escalate(r: Run, rec: Dict[str, Any], why: str) -> None:
     who = ", ".join(e.get("handle") or e.get("session") or "?" for e in rec.get("asked") or [])
     rec.setdefault("skipped", []).append(
         {"group": rec.get("group"), "candidate": who or "nobody", "reason": why})
+    if _to_parent_pending(rec):
+        # The parent a person handed the question to did not answer it: it
+        # goes back to that person, not on to any ``from`` group -- those
+        # were spent before the hand-over (claunch-17ytf).
+        _ask_fall(r, rec, f"{why}; handed to the parent by a person, so it returns to a person")
+        return
     if rec.get("single"):
         # A single-responder group (asks.SINGLE_RESPONDER_ROLES) asked one
         # member: the next untried member of the same group is asked before
@@ -11478,6 +11571,8 @@ def _ask_resolve(r: Run, rec: Dict[str, Any], decision: str, *, by: str,
     rec["status"] = "answered"
     rec["closed"] = store_mod.utcnow()
     rec["answer"] = {"decision": decision, "by": by, "reason": reason, "channel": channel}
+    if channel == "responder" and _to_parent_answered(rec, decision, by=by, reason=reason):
+        rec["answer"]["via"] = ASK_TO_PARENT
     _gate_tree_effect(r, rec, decision, by=by, channel=channel)
     r.state["approvals"] = [a for a in r.state.get("approvals") or []
                             if not (a.get("kind") == "ask" and a.get("ask") == rec["id"])]
@@ -11788,9 +11883,14 @@ def _ask_how(iid: str, rec: Dict[str, Any]) -> str:
                  f"puts the question back to {_cand_text(rec['from'][0])}"
                  f"{' and the groups after it' if len(rec['from']) > 1 else ''} instead of "
                  f"answering for it.")
+    handover = ""
+    if (rec.get("resolution") == RES_HUMAN and not _ask_names(rec, ASK_TO_PARENT)):
+        handover = (f" A person may also hand it to the driving session's parent with "
+                    f"'claunch cflow2 approve {iid} --option {ASK_TO_PARENT}' (when the run "
+                    f"has one); the parent's silence or abstention brings it back.")
     return (f"a person decides: {cli} from a terminal that is not the run's own session, or "
             f"the web UI. Do not work around it; tell the user what is waiting. "
-            f"{NUDGE_HINT}{retry}")
+            f"{NUDGE_HINT}{retry}{handover}")
 
 
 def parent_ask_how(view: Dict[str, Any], *, parent: str, scope: str,
@@ -11847,6 +11947,32 @@ def parent_ask_how(view: Dict[str, Any], *, parent: str, scope: str,
     return otherwise
 
 
+#: How many settled hand-overs the status payload carries (newest first).
+HANDED_SHOWN = 5
+
+
+def handed_answers(state: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Questions a person handed to the driver's parent that the parent
+    answered (claunch-17ytf, review m-4bb40680 item 1). The ask's card is gone
+    once it is answered, so this is where the person reads who settled it and
+    with what: the dashboard shows each as a note ("parent s1 answered
+    request: ..."). Newest first, at most :data:`HANDED_SHOWN`."""
+    out = []
+    for rec in (state.get("asks") or {}).values():
+        tp = rec.get("to_parent") or {}
+        done = tp.get("answered")
+        if not done:
+            continue
+        out.append({"ask": rec.get("id"), "instance": rec.get("instance"),
+                    "node": rec.get("node"), "label": rec.get("label"),
+                    "parent": tp.get("parent"), "handed_by": tp.get("by"),
+                    "handed_at": tp.get("at"), "decision": done.get("decision"),
+                    "by": done.get("by"), "reason": done.get("reason"),
+                    "at": done.get("at")})
+    out.sort(key=lambda x: str(x.get("at") or ""), reverse=True)
+    return out[:HANDED_SHOWN]
+
+
 def _describe_ask(r: Run, iid: str, node: ir.Node, rec: Dict[str, Any],
                   env: Dict[str, Any]) -> Dict[str, Any]:
     # The ask belongs to a task already under way, so its prompt comes from
@@ -11889,6 +12015,13 @@ def _describe_ask(r: Run, iid: str, node: ir.Node, rec: Dict[str, Any],
         # instead of answering it (``approve`` with ``retry``, claunch-m5frn):
         # it fell to them and names at least one group to put it back to.
         "retry": _ask_retry_available(rec),
+        # Whether a person may hand this question to the driver's parent
+        # (``approve`` with ``to-parent``, claunch-17ytf): the parent's name,
+        # or None. Liveness is the daemon's reading, checked when it is used.
+        "to_parent": driver_parent_of(r.state) if _ask_to_parent_available(r, rec) else None,
+        # The hand-over on record, if a person used it: who, when, why the
+        # question had fallen to them, and how it ended.
+        "handed": rec.get("to_parent"),
         # when the ask was opened (``_open_ask``): the notification's age is
         # this stamp, not when a browser first saw the card (claunch-l9znm.1)
         "opened_at": rec.get("opened_at"),
@@ -12031,6 +12164,31 @@ def approve(node: Optional[str] = None, *, decision: Optional[str] = None,
             answered.update({
                 "ask": rec["id"], "instance": iid, "node": rec["node"],
                 "label": rec.get("label"), "decision": ASK_RETRY,
+                "workflow": r.state.get("workflow"), "mesh": rec.get("mesh"),
+                "prompt": rec.get("prompt"), "pending": [],
+            })
+            return
+        if str(choice).strip().casefold() == ASK_TO_PARENT \
+                and not _ask_names(rec, ASK_TO_PARENT):
+            # A person's control beside ``retry`` (claunch-17ytf): hand the
+            # question to the driver's spawn parent instead of answering it.
+            if caller != CALLER_USER:
+                raise FlowError(f"{ASK_TO_PARENT!r} is the person's control on {rec['id']}: "
+                                f"a parent or the driver answers the question or leaves it "
+                                f"where it stands")
+            if rec.get("resolution") != RES_HUMAN:
+                raise FlowError(f"{rec['id']} has not fallen to a person (it is "
+                                f"{rec.get('resolution')!r}); the routing still moves it on "
+                                f"its own. Nothing was applied")
+            if not driver_parent_of(r.state):
+                raise FlowError(f"{rec['id']}: the driving session has no parent session to "
+                                f"hand the question to; answer it here. Nothing was applied")
+            who = by or CALLER_USER
+            _ask_to_parent(r, rec, by=who, reason=reason)
+            answered.update({
+                "ask": rec["id"], "instance": iid, "node": rec["node"],
+                "label": rec.get("label"), "decision": ASK_TO_PARENT,
+                "parent": driver_parent_of(r.state),
                 "workflow": r.state.get("workflow"), "mesh": rec.get("mesh"),
                 "prompt": rec.get("prompt"), "pending": [],
             })
@@ -12248,6 +12406,8 @@ def answer(ask_id: str, decision: str, reason: Optional[str] = None, *,
             rec["closed"] = store_mod.utcnow()
             rec["answer"] = {"decision": choice, "by": handle, "reason": reason,
                              "channel": "responder"}
+            if _to_parent_answered(rec, choice, by=handle, reason=reason):
+                rec["answer"]["via"] = ASK_TO_PARENT
             r.state["approvals"] = [a for a in r.state.get("approvals") or []
                                     if not (a.get("kind") == "ask"
                                             and a.get("ask") == rec["id"])]

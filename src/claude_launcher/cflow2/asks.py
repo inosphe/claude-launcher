@@ -225,6 +225,7 @@ def question_text(rec: Dict[str, Any], *, workflow: str, sender: str, cwd: str,
         *body,
         "",
         *because_lines(rec),
+        *handed_lines(rec),
         "Answer with one of:",
         opts,
         "  - abstain: you have no basis to decide -- passes it further up",
@@ -250,6 +251,25 @@ def question_text(rec: Dict[str, Any], *, workflow: str, sender: str, cwd: str,
                        "picking one is recorded as your abstention and the question goes to "
                        "a person. 'abstain' and 'reframe' are always yours.")
     return "\n".join(lines)
+
+
+def handed_lines(rec: Dict[str, Any]) -> List[str]:
+    """How a question a person handed to the parent got there (claunch-17ytf,
+    review m-4bb40680 item 2): that a person handed it over, and why it had
+    fallen to that person -- no group could be asked, or one ran out its
+    time. Nothing for a question routed the usual way."""
+    tp = rec.get("to_parent") or {}
+    if not tp.get("pending"):
+        return []
+    fell = tp.get("fell") or {}
+    kind = {"timeout": "a responder group ran out its time",
+            "no-candidate": "no responder could be asked"}.get(
+        str(fell.get("kind") or ""), "it fell to a person")
+    line = (f"Handed to you by {tp.get('by') or 'a person'} with 'to-parent': the question "
+            f"had fallen to a person because {kind} ({fell.get('detail') or 'no detail'}).")
+    if tp.get("reason"):
+        line += f" Their note: {tp['reason']}"
+    return [line, "If you abstain or do not answer, it goes back to that person.", ""]
 
 
 def _deadline_care_lines(rec: Dict[str, Any]) -> List[str]:
@@ -500,6 +520,34 @@ def _asks_one(cand: Any) -> bool:
 AliveFn = Callable[[str], Optional[bool]]
 
 
+def default_alive(session: str) -> Optional[bool]:
+    """The daemon's reading of ``session`` for a person's ``to-parent``
+    (claunch-17ytf), through its API (``GET /api/sessions/<name>``), so the
+    CLI outside the daemon reads the same as the web UI inside it: ``False``
+    when the daemon holds no such session or it ended without a hold, ``True``
+    when it is live or held, ``None`` when the daemon cannot be asked."""
+    from .. import daemon_client
+
+    name = str(session or "").strip()
+    if not name:
+        return None
+    try:
+        client = daemon_client.connect()
+    except Exception:  # noqa: BLE001 - no daemon: unknown, never "gone"
+        return None
+    if client is None:
+        return None
+    try:
+        info = client.get(f"/api/sessions/{name}")
+    except Exception as exc:  # noqa: BLE001 - only "no such session" reads as gone
+        return False if getattr(exc, "status", None) == 404 else None
+    if not isinstance(info, dict):
+        return None
+    held = bool(info.get("held_at"))
+    ended = str(info.get("status") or "") in ("exited", "archived")
+    return False if ended and not held else True
+
+
 def _alive(alive_fn: Optional[AliveFn], session: str) -> Optional[bool]:
     """``alive_fn``'s answer for one session; anything unclear is ``None``."""
     name = str(session or "").strip()
@@ -612,6 +660,23 @@ def plan_route(rec: Dict[str, Any], pool: Any, *, parent: str = "",
     if getattr(pool, "unreadable", False) and group < len(cands) \
             and int(rec.get("deferrals") or 0) < runtime.MAX_ROSTER_DEFERRALS:
         plan["defer"] = getattr(pool, "problem", "") or "the mesh roster could not be read"
+        return plan
+    if runtime._to_parent_pending(rec):
+        # A person handed the question to the driver's parent (claunch-17ytf):
+        # only the parent is asked, directly, and the ``from`` groups stay
+        # spent. A parent that is gone (or none) falls back to the person at
+        # once -- ``ask_apply_route`` takes the empty plan to ``_ask_fall``.
+        plan["group"] = group
+        cand = f"{runtime.PARENT_ROLE} (handed over by a person)"
+        if not parent:
+            plan["skipped"].append({"group": group, "candidate": cand,
+                                    "reason": "the driving session has no parent session"})
+        elif parent_alive is False:
+            plan["skipped"].append({"group": group, "candidate": cand,
+                                    "reason": f"the parent session {parent!r} has exited"})
+        else:
+            plan["asked"] = [{"session": parent, "handle": parent}]
+            plan["direct"] = "parent"
         return plan
     passed = rec.get("passed") or {}
     while group < len(cands):
@@ -1132,9 +1197,25 @@ def human_approve(node: Optional[str] = None, *, decision: Optional[str] = None,
                   by: Optional[str] = None, cwd: Optional[str] = None,
                   scope: Optional[str] = None, now: Optional[float] = None,
                   withdraw_fn: Optional[Callable[..., Any]] = None,
-                  nudge_fn: Optional[NudgeFn] = None) -> Dict[str, Any]:
+                  nudge_fn: Optional[NudgeFn] = None,
+                  alive_fn: Optional[AliveFn] = None) -> Dict[str, Any]:
     """A person's answer (CLI, web UI): apply it, tell the responders that
-    still had the question that it is closed, wake the run's session."""
+    still had the question that it is closed, wake the run's session.
+
+    ``to-parent`` hands the question to the driver's parent instead
+    (claunch-17ytf). A parent the daemon reads as gone is refused here, before
+    anything is written: only the daemon knows the sessions, and the runtime
+    applies the hand-over under the run lock without asking it."""
+    if str(decision or "").strip().casefold() == runtime.ASK_TO_PARENT:
+        st0 = RunStore(cwd, scope)
+        try:
+            parent = runtime.driver_parent_of(st0.load_state())
+        except store_mod.StoreError:
+            parent = ""
+        if parent and _alive(alive_fn or default_alive, parent) is False:
+            raise runtime.FlowError(
+                f"the driving session's parent {parent!r} has exited, so the question cannot "
+                f"be handed to it; answer it here. Nothing was applied")
     payload = runtime.approve(node, decision=decision, decline=decline, reason=reason,
                               caller=runtime.CALLER_USER, by=by, cwd=cwd, scope=scope, now=now)
     answered = payload.get("answered") or {}
@@ -1151,8 +1232,10 @@ def human_approve(node: Optional[str] = None, *, decision: Optional[str] = None,
     # A retry is not an answer: the question is back with its candidates and
     # the run has not moved on it, so the driver is told that instead
     # (claunch-m5frn).
-    what = ("put an ask of your run back to its candidates"
-            if str(answered.get("decision") or "").casefold() == runtime.ASK_RETRY
+    picked = str(answered.get("decision") or "").casefold()
+    what = ("put an ask of your run back to its candidates" if picked == runtime.ASK_RETRY
+            else f"handed an ask of your run to your parent {answered.get('parent')}"
+            if picked == runtime.ASK_TO_PARENT
             else f"answered an ask of your run ({answered.get('decision')})")
     try:
         payload["nudged"] = (nudge_fn or default_nudge)(
