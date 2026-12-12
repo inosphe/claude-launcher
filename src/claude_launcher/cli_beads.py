@@ -3089,7 +3089,6 @@ def init_workspace(args: List[str], cwd: Optional[str] = None) -> int:
             "has to be migrated). Re-run: claunch beads init --workspace "
             f"{ns.workspace} --shared-server"
         )
-    _require_br()
     ref = board_named(ns.workspace, cwd)
     if ref is None:
         names = [row["board"] for row in beads_db.listing(repo_root(cwd))]
@@ -3102,6 +3101,10 @@ def init_workspace(args: List[str], cwd: Optional[str] = None) -> int:
     refusal = remote_board_error(ref)
     if refusal:
         raise BeadsError(refusal)
+    # After the remote refusal, as in the daemon's Board.init_board: a board
+    # hosted by another machine cannot be set up here whether or not bd is
+    # installed, so that is the answer to give (claunch-0p37f).
+    _require_br()
     result = init_board(ref, _subprocess_runner,
                         shared_server=ns.shared_server)
     if ns.json:
