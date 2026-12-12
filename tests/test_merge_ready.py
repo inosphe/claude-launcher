@@ -68,6 +68,20 @@ def _git(repo, *args: str) -> str:
     return proc.stdout
 
 
+def _identity(repo) -> None:
+    """Give this repository its own committer identity.
+
+    A tested run does not always inherit one: the delayed sweep and the
+    engine's own children start without ``GIT_CONFIG_GLOBAL``, and ``git
+    commit`` in a scratch repository then dies with "Author identity
+    unknown". That was recorded beside a ``[gw1] linux`` run as well as a
+    Windows one, so this is not a platform guard -- every repository this
+    module creates configures its own name and address (claunch-aojyf.2).
+    """
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+
+
 def _commit(repo, message: str) -> str:
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", message)
@@ -1156,6 +1170,7 @@ def _root_and_worktree(tmp_path_factory, label):
     """A repo on ``master``; the candidate branch is in a linked worktree."""
     root = tmp_path_factory.mktemp(label)
     _git(root, "init", "-b", "master")
+    _identity(root)
     _write(root, "base.py", "base = 1\n")
     _commit(root, "base")
     wt = root.parent / (root.name + "-wt")
@@ -1307,6 +1322,7 @@ def _another_repository(tmp_path_factory, label, branch="elsewhere-feature"):
     """A second repository that has ``branch`` and is not checked out on it."""
     other = tmp_path_factory.mktemp(label)
     _git(other, "init", "-q", "-b", "master")
+    _identity(other)
     _write(other, "base.py", "base = 1\n")
     _commit(other, "base")
     _git(other, "checkout", "-q", "-b", branch)
@@ -1982,6 +1998,7 @@ def _build_remote_base(tmp_path):
     _git(tmp_path, "init", "--bare", "-b", "master", str(bare))
     worker = tmp_path / "worker"
     _git(tmp_path, "init", "-b", "master", str(worker))
+    _identity(worker)
     _write(worker, "base.txt", "base\n")
     _git(worker, "add", "base.txt")
     _git(worker, "commit", "-q", "-m", "base")
@@ -1995,6 +2012,7 @@ def _build_remote_base(tmp_path):
     _git(worker, "branch", "-q", "--set-upstream-to=ghe/master")
     other = tmp_path / "other"
     _git(tmp_path, "clone", "-q", str(bare), str(other))
+    _identity(other)
     _write(other, "other.txt", "other\n")
     _git(other, "add", "other.txt")
     _git(other, "commit", "-q", "-m", "other")

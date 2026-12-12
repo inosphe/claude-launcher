@@ -37,7 +37,7 @@ const server = http.createServer((req, res) => {
   const name = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/static\//, "");
   try {
     let body = fs.readFileSync(path.join(root, name));
-    if (name === "app.js") body = body.toString().replace(/^boot\(\);$/m, "");
+    if (name === "app.js") body = body.toString().replace(/^boot\(\);$/m, '');
     res.setHeader("Content-Type", name.endsWith(".js") ? "application/javascript"
       : name.endsWith(".css") ? "text/css" : "text/html");
     res.end(body);
