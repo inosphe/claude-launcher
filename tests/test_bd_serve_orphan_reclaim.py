@@ -84,8 +84,11 @@ def _manager(serves):
         spawned.append(argv)
         return serves[len(spawned) - 1]
 
+    # The records here name fake pids, which the adopt step's process check
+    # refuses (claunch-szrmi); that check has its own tests.
     manager = bd_serve.ServeManager(
         spawn=spawn, dial=lambda url: True, binary="bd",
+        identity=lambda record, beads_dir: "",
         kill_group=lambda pgid: (killed.append(pgid), True)[1])
     return manager, spawned, killed
 

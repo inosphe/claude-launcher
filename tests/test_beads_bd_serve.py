@@ -78,8 +78,14 @@ class FakeServe:
         return self._code
 
 
-def _manager(tmp_path, *, serve=None, dial=lambda url: True, clock=None):
+def _manager(tmp_path, *, serve=None, dial=lambda url: True, clock=None,
+             identity=lambda record, beads_dir: ""):
     """A manager whose spawn hands back ``serve`` and whose dial is scripted.
+
+    ``identity`` answers the adopt step's process check (claunch-szrmi). The
+    records these tests write name fake pids, which the shipped check refuses
+    (no ``/proc`` entry), so the default says "ours"; the tests of the check
+    itself pass their own.
 
     ``kill_group`` is stubbed out too: the record this manager writes names a
     pid from the fake (4321), and signalling that number on the machine
@@ -93,7 +99,7 @@ def _manager(tmp_path, *, serve=None, dial=lambda url: True, clock=None):
         spawned.append({"argv": argv, "cwd": cwd, "env": extra_env})
         return serve
 
-    kwargs = {"spawn": spawn, "dial": dial, "binary": "bd",
+    kwargs = {"spawn": spawn, "dial": dial, "binary": "bd", "identity": identity,
               "kill_group": lambda pgid: (killed.append(pgid), True)[1]}
     if clock is not None:
         kwargs["clock"] = clock
