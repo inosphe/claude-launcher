@@ -7,6 +7,12 @@ session has neither: only a person's respawn or the daemon's restore brings
 it back, and until then there is nothing to type into. Those notices are
 recorded here and typed in when the session is launched again.
 
+A **pinned** hold has the same shape and a different ending: no automatic
+wake ends it, so a block that arrives for it waits for a person's wake or
+respawn too, and recording it here is what lets it survive the daemon
+restart in between (claunch-aojyf.1.1: the manager's in-memory FIFO was
+erased by that restart, and the boot brings no pinned hold back to drain).
+
 The journal is the queue, exactly as in :mod:`claude_launcher.daemon.session_input`:
 each notice is one append-only record, so the queue survives a daemon
 restart with nothing else to persist, and an entry's latest status decides
@@ -14,7 +20,7 @@ whether :func:`flush` still owes it to the terminal.
 
 Statuses a notice moves through::
 
-    queued -> sent | failed
+    queued -> sent | failed | dropped
 """
 
 from __future__ import annotations
@@ -34,6 +40,13 @@ _lock = threading.Lock()
 _flush_locks: Dict[str, asyncio.Lock] = {}
 
 QUEUED = "queued"
+DROPPED = "dropped"
+
+#: Notice id prefix for a block a pinned hold kept. A thread message's id is
+#: ``<thread id>:m<seq>``; these carry a per-session running number instead,
+#: because a held block has no message id (a mesh message, a QA answer, a
+#: notice).
+HELD = "held:"
 
 
 def _now() -> str:
@@ -96,8 +109,67 @@ def queue(name: str, notice: str, text: str, *, thread: str = "") -> bool:
     with _lock:
         if any(r["notice"] == notice for r in _requests(journal.read(path(name)))):
             return True
-        _record(name, "notice_queued", notice=notice, text=text, status=QUEUED, thread=thread)
+        _record(name, "notice_queued", notice=notice, text=text, status=QUEUED,
+                thread=thread)
     return True
+
+
+def _held_key(taken: List[dict]) -> str:
+    """The notice id the next block a pinned hold keeps is recorded under.
+
+    A held block has no thread message id behind it: it can be a mesh
+    message, a QA answer, a notice. It gets a running number per session
+    instead, so two arrivals of the same line stay two blocks -- the text
+    is not an identity here, and swallowing the second "ping" would be the
+    loss this queue exists to prevent. The prefix keeps these apart from
+    thread ids (``<thread id>:m<seq>``) in one journal.
+    """
+    return f"{HELD}{len(taken) + 1}"
+
+
+def park(name: str, text: str) -> bool:
+    """Keep a block that reached a pinned hold and type it after the wake.
+
+    A pinned hold is ended only by a person's wake or a respawn
+    (claunch-oq0a8), so no wake is scheduled for a block that arrives
+    meanwhile. It used to be kept on the manager's in-memory FIFO, which a
+    daemon restart erased: the queue was not in the registry and the boot
+    does not bring a pinned hold back, so nothing was left to type
+    (claunch-aojyf.1.1). The journal is the queue here too, so the block
+    outlives the daemon and the next launch drains it.
+
+    Returns whether the block was recorded; it is not a delivery receipt.
+    """
+    if not text:
+        return False
+    with _lock:
+        rows = _requests(journal.read(path(name)))
+        held = [r for r in rows if r["notice"].startswith(HELD)]
+        _record(name, "notice_queued", notice=_held_key(held), text=text,
+                status=QUEUED)
+    return True
+
+
+def drop(name: str) -> int:
+    """Settle what a pinned hold kept: no launch will come to take it.
+
+    Called where the hold itself is dropped (:meth:`SessionManager.unhold`):
+    the record is ended for real, so the block must not be typed into some
+    later incarnation of the same name. Only the blocks a pinned hold kept
+    (``held:`` keys) are settled -- a notice queued because the session had
+    exited keeps its own contract (a respawn still types it in).
+
+    Returns how many were settled.
+    """
+    settled = 0
+    with _lock:
+        rows = [r for r in _requests(journal.read(path(name)))
+                if r["notice"].startswith(HELD) and r["status"] == QUEUED]
+        for row in rows:
+            _record(name, "notice_dropped", notice=row["notice"],
+                    text=row["text"], status=DROPPED)
+            settled += 1
+    return settled
 
 
 def _settle(name: str, notice: str, event: str, status: str, text: str) -> None:
