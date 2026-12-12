@@ -3585,6 +3585,13 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
 .badge.tps.stale { background: #1c1f24; color: #7d8590; }
 .badge.exited.paused { background: #172947; color: var(--life-paused); }
 .badge.exited.hold { background: #3a2f0b; color: var(--life-hold); }
+/* A pinned hold (claunch-oq0a8) is the one hold no automatic wake ends, so it
+   takes the person's-decision colour the delivery chip also uses for its own
+   pinned hold (`--life-failed`-adjacent red, not the amber that passes on its
+   own). The words are already in the badge text (`hold (pinned)`). */
+.badge.exited.hold.pinned {
+  background: #442022; color: #ff7b72; border: 1px solid #8b2e2e;
+}
 .badge.exited.delayed { background: #0d2a2e; color: var(--life-delayed); }
 .badge.exited.failed { background: #4a1d1d; color: var(--life-failed); }
 .restore-queue-banner {
