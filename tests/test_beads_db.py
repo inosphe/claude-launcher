@@ -555,6 +555,38 @@ def test_setting_up_a_remote_board_is_refused_before_anything_is_written(
     assert not (caller / ".beads").exists(), "the caller's directory was polluted"
 
 
+def test_a_remote_board_is_refused_as_remote_on_a_machine_without_bd(
+    ws, tmp_path, monkeypatch,
+):
+    """The remote refusal comes BEFORE ``_require_br()`` (claunch-0p37f).
+
+    A remote board cannot be set up here whether or not ``bd`` is installed,
+    so the actionable answer is the remote one. The daemon's half of this
+    guard (``Board.init_board``) already checks the remote host first; the
+    command line checked ``bd`` first, and on a machine without it (the
+    Windows pool) answered "'bd' is not installed" instead. ``which`` is
+    stubbed where ``fake_br`` stubs it, so this bites on every machine.
+    """
+    monkeypatch.setattr(cli_beads, "repo_root", lambda cwd=None: None)
+    monkeypatch.setattr(cli_beads.shutil, "which", lambda name: None)
+    beads_db.set_remote("stray", "wsl-host")
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.chdir(caller)
+
+    def never(*a, **k):  # pragma: no cover -- reaching this is the failure
+        raise AssertionError("the runner was asked to build a remote board")
+
+    monkeypatch.setattr(cli_beads, "_subprocess_runner", never)
+    with pytest.raises(cli_beads.BeadsError) as caught:
+        cli_beads.init_workspace(
+            ["init", "--workspace", "stray", "--shared-server"], str(caller))
+    message = str(caught.value)
+    assert "wsl-host" in message
+    assert "not installed" not in message
+    assert not (caller / ".beads").exists(), "the caller's directory was polluted"
+
+
 # --------------------------------------------------------------------------- #
 # setting a board up in full: claunch beads init --workspace / the Settings button
 # --------------------------------------------------------------------------- #
