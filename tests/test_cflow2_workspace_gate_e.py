@@ -514,6 +514,25 @@ def test_a_persons_override_records_the_driver_as_co_writer(repo):
     assert effects[-1]["decision"] == "override"
 
 
+def test_a_failed_tree_record_write_keeps_the_answer(repo, monkeypatch):
+    """claunch-0dxem: the record write is bookkeeping. When it raises, the
+    person's answer stands and the run goes on -- the except branch logs and
+    returns (it used to call a ``log`` the module never defined)."""
+    wt, kw = _gate_run(repo)
+
+    def boom(*_a, **_k):
+        raise OSError("trees.json is not writable")
+
+    monkeypatch.setattr(tree_access, "take_over", boom)
+    runtime.approve("workspace-gate", decision="take-over",
+                    caller=runtime.CALLER_USER, **kw)
+    assert tree_access.tree_of(str(wt))["owner"] == "boss"
+    events = runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
+    assert not [e for e in events if e.get("event") == "workspace_tree_effect"]
+    assert any(e.get("event") == "approved" or e.get("decision") == "take-over"
+               for e in events)
+
+
 def _route_step(obj):
     """The packaged workflow's ``branch-setup-route`` step, found anywhere."""
     if isinstance(obj, dict):

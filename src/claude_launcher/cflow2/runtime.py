@@ -81,6 +81,7 @@ import contextlib
 import contextvars
 import copy
 import json
+import logging
 import math
 import os
 import re
@@ -108,6 +109,8 @@ from . import question as q_mod
 from . import resources as res_mod
 from .inputs import RULES_HEADER
 from claude_launcher import git_identity, request_context
+
+log = logging.getLogger(__name__)
 
 ST_RUNNING = "running"
 ST_WAITING = "waiting_approval"
