@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_launcher import beads_db, cli_beads, milestone, store
+from claude_launcher import beads_db, cli_beads, file_carry, milestone, store
 from claude_launcher.daemon import beads as beads_mod
 from claude_launcher.daemon import beads_relay, relay_wire
 
@@ -68,9 +68,10 @@ def _relay(writes=()):
 
 
 def test_the_new_operations_pass_the_board_call_policy():
-    for op in ("show.many", "ready.parent", "dep.remove"):
+    for op in ("show.many", "ready.parent", "dep.remove", "export.rows"):
         assert cli_beads.call_policy_operation_reason(op) is None, op
         assert op in beads_relay.CLI_OPERATIONS
+    assert not beads_relay.is_write("export.rows")
     assert not beads_relay.is_write("show.many")
     assert not beads_relay.is_write("ready.parent")
     assert beads_relay.is_write("dep.remove")
@@ -190,6 +191,62 @@ def test_the_host_show_carries_comments_on_a_real_board(bd_board, monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
+# export.rows (claunch-xd5bn): the whole board, its bytes in the answer
+# --------------------------------------------------------------------------- #
+
+EXPORT = ('{"_type":"issue","id":"sz-1","title":"\ud55c\uae00"}\n'
+          '{"_type":"issue","id":"sz-2"}\n')
+
+
+def _export_runner(host, content=EXPORT, code=0):
+    def runner(argv, cwd):
+        host["runs"].append(list(argv))
+        if code == 0:
+            with open(argv[argv.index("-o") + 1], "w", encoding="utf-8", newline="") as fh:
+                fh.write(content)
+        return code, "", "no such board" if code else ""
+    return runner
+
+
+def test_export_rows_runs_one_fixed_export_into_a_host_file(host, monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path / "scratch"))
+    (tmp_path / "scratch").mkdir()
+    monkeypatch.setattr(beads_relay, "CLI_RUNNER", _export_runner(host))
+    _relay()
+    route = beads_relay.route_for("sz", operation="export.rows")
+    doc = route.request("export.rows", {}, actor="client-m")
+    assert file_carry.unpack(doc).decode("utf-8") == EXPORT
+    ((argv),) = host["runs"]
+    out = argv[5]
+    assert argv == [cli_beads.BINARY, "--db", host["db"], "export", "-o", out, "--json"]
+    assert out.startswith(str(tmp_path / "scratch")) and not os.path.exists(out)
+
+
+def test_export_rows_takes_no_key_from_the_caller(host, monkeypatch):
+    monkeypatch.setattr(beads_relay, "CLI_RUNNER", _export_runner(host))
+    _relay()
+    route = beads_relay.route_for("sz", operation="export.rows")
+    for payload in ({"path": "C:/elsewhere.jsonl"}, {"flags": ["--all"]}):
+        with pytest.raises(beads_relay.RelayError, match="carries no key"):
+            route.request("export.rows", payload)
+    assert host["runs"] == []
+
+
+@pytest.mark.parametrize("content, code, said", [
+    ("", 0, "wrote no rows"),
+    (EXPORT, 2, "answered 2: no such board"),
+    ("x" * 9, 0, "over the 8-byte limit"),
+])
+def test_export_rows_refuses_what_it_cannot_carry_whole(host, monkeypatch, content, code, said):
+    monkeypatch.setattr(file_carry, "MAX_BYTES", 8)
+    monkeypatch.setattr(beads_relay, "CLI_RUNNER", _export_runner(host, content, code))
+    _relay()
+    route = beads_relay.route_for("sz", operation="export.rows")
+    with pytest.raises(beads_relay.RelayError, match=said):
+        route.request("export.rows", {})
+
+
+# --------------------------------------------------------------------------- #
 # the client: mapping, chunking, an old host
 # --------------------------------------------------------------------------- #
 
@@ -211,6 +268,35 @@ def test_a_227_scope_read_is_three_round_trips():
     assert [r["id"] for r in json.loads(out)] == ids
     assert [c["op"] for c in calls] == ["show.many"] * 3
     assert [len(c["payload"]["ids"]) for c in calls] == [100, 100, 27]
+
+
+@pytest.mark.parametrize("rest", [["-o", "C:/mine.jsonl"], ["--output", "mine.jsonl"],
+                                  ["--output=mine.jsonl"]])
+def test_export_maps_to_export_rows_and_the_path_stays_here(rest):
+    packed = file_carry.pack(EXPORT.encode("utf-8"))
+    be, calls = _backend(lambda body: packed)
+    code, out, _ = asyncio.run(be.run(["bd", "export", *rest, "--json"], "."))
+    assert calls == [{"op": "export.rows", "payload": {}}]
+    assert json.loads(out) == packed
+
+
+@pytest.mark.parametrize("rest", [[], ["-o"], ["-o", "x", "--all"], ["--all", "-o", "x"],
+                                  ["-o", "--include-memories"]])
+def test_an_export_shape_the_host_does_not_run_is_refused(rest):
+    be, calls = _backend(lambda body: {})
+    with pytest.raises(beads_mod.RemoteUnsupported):
+        asyncio.run(be.run(["bd", "export", *rest], "."))
+    assert calls == []
+
+
+def test_an_old_host_refusing_export_rows_says_it_must_be_upgraded():
+    def answer(body):
+        raise RuntimeError("refused: 'export.rows': 'export.rows' is not one of the board "
+                           "operations claunch calls (19 allowed)")
+    be, calls = _backend(answer)
+    with pytest.raises(beads_mod.RemoteUnavailable, match="must be upgraded"):
+        asyncio.run(be.run(["bd", "export", "-o", "x.jsonl"], "."))
+    assert [c["op"] for c in calls] == ["export.rows"]
 
 
 def test_a_large_answer_crosses_the_relay_in_frames():
@@ -286,10 +372,28 @@ class _FakeHost:
     def __init__(self, fb: FakeBoard, monkeypatch, db: str):
         self.fb = fb
         self.trips: list = []
+        self.exports = 0
         self.route = beads_relay.BoardRoute(board="sz", db=db)
         monkeypatch.setattr(beads_relay.BoardRoute, "_send",
                             lambda route, op, payload: self._http(op, payload))
         monkeypatch.setattr(beads_relay, "CLI_RUNNER", self._bd)
+
+    def export_rows(self):
+        """The board as ``bd export`` writes it: each issue with the edges
+        it holds (``parent-child`` to its parent, ``blocks`` to each
+        blocker) and its comments."""
+        out = []
+        for row in self.fb.rows.values():
+            deps = ([(row["parent"], "parent-child")] if row.get("parent") else []) + [
+                (b, "blocks") for b in row.get("blocked_by") or []]
+            item = {k: v for k, v in row.items() if k not in ("parent", "blocked_by")}
+            item.update({"_type": "issue",
+                         "comments": [{"text": t} for t in row.get("comments") or []],
+                         "dependency_count": 0, "dependent_count": 0,
+                         "dependencies": [{"issue_id": row["id"], "depends_on_id": d,
+                                           "type": t} for d, t in deps]})
+            out.append(item)
+        return out
 
     async def link(self, machine, path, body):
         self.trips.append(body["op"])
@@ -345,6 +449,12 @@ class _FakeHost:
         if words[:2] == ["dep", "remove"]:
             self.fb.rows[words[2]]["blocked_by"].remove(words[3])
             return 0, json.dumps({"status": "removed"}), ""
+        if words[:2] == ["export", "-o"]:
+            self.exports += 1
+            with open(words[2], "w", encoding="utf-8", newline="") as fh:
+                for row in self.export_rows():
+                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            return 0, "", ""
         raise AssertionError(f"the fake bd has no {words}")
 
 

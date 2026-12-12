@@ -429,6 +429,9 @@ BOARD_CALL_ALLOWED_OPERATIONS: Tuple[str, ...] = (
     "show.many",
     "ready.parent",
     "dep.remove",
+    # the whole board as one export file, its bytes carried in the answer
+    # (beads_relay.CLI_OPERATIONS, claunch-xd5bn): a read
+    "export.rows",
     # the vocabulary bd serve advertises in its context endpoint. Only the
     # two this repository has evidence for are listed -- ``issues.list`` and
     # ``issues.sweep`` are what the relay's test server advertises, and
@@ -3448,8 +3451,11 @@ LOCAL_FLAG = "--local"
 #: on a remote board they are refused with what to do instead. ``import``,
 #: ``doctor`` and the other file verbs are not on the allow list at all and
 #: are refused before this (local and remote alike); ``init`` is answered by
-#: :func:`remote_board_error`.
-LOCAL_DB_VERBS = ("export",)
+#: :func:`remote_board_error`. ``export`` left this list with claunch-xd5bn:
+#: the host runs it into its own temporary file and answers with the bytes
+#: (``export.rows``), and :func:`run_remote_export` writes them to the ``-o``
+#: path here.
+LOCAL_DB_VERBS: Tuple[str, ...] = ()
 #: The read verbs ``--local`` may run (``export`` included: see LOCAL_FLAG).
 LOCAL_READ_VERBS = ("list", "show", "search", "export", "count", "stats", "ready",
                     "where", "comments", "dep")
@@ -3548,17 +3554,25 @@ def _remote_next_step(ref: beads_db.BoardRef, machine: str) -> str:
             f"is the operator's to change.")
 
 
-def run_remote(ref: beads_db.BoardRef, machine: str, args: List[str],
-               *, client=None, out=None) -> int:
-    """One ``claunch beads`` call on a board ``beads.remote`` hosts on
-    ``machine``: sent to this machine's daemon (``POST
-    /api/beads/remote/run``), which carries it over the relay as it does its
-    own calls. The local ``.beads`` is never opened, and a daemon or relay
-    that cannot be reached is an error -- falling back to the local database
-    is the split this exists to end (claunch-o6vb1).
+def export_target(rest: Sequence[str]) -> Optional[str]:
+    """The ``-o`` path of an ``export`` argv (the words after ``export``,
+    ``--json`` ignored), or ``None`` when it is not exactly the one shape the
+    board call policy allows: ``-o <file>``, ``--output <file>`` or
+    ``--output=<file>``."""
+    words = [w for w in rest if w != "--json"]
+    if len(words) == 1 and words[0].startswith("--output="):
+        path = words[0][len("--output="):]
+    elif len(words) == 2 and words[0] in ("-o", "--output"):
+        path = words[1]
+    else:
+        return None
+    return path if path and not path.startswith("-") else None
 
-    The answer is bd's JSON; it is printed as JSON whether or not the call
-    asked for ``--json``, because the relay answers nothing else."""
+
+def _remote_post(ref: beads_db.BoardRef, machine: str, args: List[str], *, client=None):
+    """POST one call to this machine's daemon for a remote board and answer
+    the ``data`` it returned (bd's JSON). Raises :class:`BeadsError` when the
+    daemon, the relay or the host cannot answer."""
     from . import daemon_client
     words = [w for w in _without_actor(args) if w != "--json"]
     actor = _caller_actor(args)
@@ -3579,7 +3593,52 @@ def run_remote(ref: beads_db.BoardRef, machine: str, args: List[str],
             f"board {ref.name!r} is hosted by {machine} (beads.remote) and the call did not "
             f"complete there: {exc}. The local board is not used in its place. "
             f"{_remote_next_step(ref, machine)}") from None
-    data = got.get("data") if isinstance(got, dict) else None
+    return got.get("data") if isinstance(got, dict) else None
+
+
+def run_remote_export(ref: beads_db.BoardRef, machine: str, args: List[str],
+                      *, client=None) -> int:
+    """``export -o <file>`` on a board ``beads.remote`` hosts on ``machine``
+    (claunch-xd5bn): the host exports into a temporary file of its own and
+    answers with the bytes (``export.rows``); they are checked against the
+    size and digest they came with and written to ``<file>`` HERE, whole or
+    not at all. The path never leaves this machine.
+
+    ``args`` has passed :func:`check_call_policy` already, the same check a
+    local export passes, so the shape is the allowed one; it is read again
+    here only to find the path."""
+    from . import file_carry
+    path = export_target(args[1:])
+    if path is None:
+        raise BeadsError("export is allowed only as `export -o <file>`")
+    data = _remote_post(ref, machine, args, client=client)
+    try:
+        payload = file_carry.unpack(data)
+    except file_carry.CarryError as exc:
+        raise BeadsError(
+            f"board {ref.name!r} is hosted by {machine} (beads.remote) and its export "
+            f"answer could not be used: {exc}. Nothing was written to {path}.") from None
+    try:
+        file_carry.write_to(path, payload)
+    except OSError as exc:
+        raise BeadsError(f"export: cannot write {path}: {exc}") from None
+    print(f"exported board {ref.name!r} from {machine}: {len(payload)} bytes to {path}",
+          file=sys.stderr)
+    return 0
+
+
+def run_remote(ref: beads_db.BoardRef, machine: str, args: List[str],
+               *, client=None, out=None) -> int:
+    """One ``claunch beads`` call on a board ``beads.remote`` hosts on
+    ``machine``: sent to this machine's daemon (``POST
+    /api/beads/remote/run``), which carries it over the relay as it does its
+    own calls. The local ``.beads`` is never opened, and a daemon or relay
+    that cannot be reached is an error -- falling back to the local database
+    is the split this exists to end (claunch-o6vb1).
+
+    The answer is bd's JSON; it is printed as JSON whether or not the call
+    asked for ``--json``, because the relay answers nothing else."""
+    data = _remote_post(ref, machine, args, client=client)
     print(json.dumps(data, ensure_ascii=False, indent=2), file=out or sys.stdout)
     # No backup write stamp (beads_backup.note_write): the write landed on
     # the host's database, whose own backup clock is that host's.
@@ -3610,11 +3669,11 @@ def _remote_route(ref: beads_db.BoardRef, args: List[str], local: bool) -> Optio
         print(remote_where_text(ref, machine))
         return 0
     if verb in LOCAL_DB_VERBS:
-        hint = (f" -- to read this machine's own copy use 'claunch beads {LOCAL_FLAG} export'"
-                if verb == "export" and shadow else "")
         raise BeadsError(
             f"'{verb}' works on a database file and board {ref.name!r} is hosted by "
-            f"{machine} (beads.remote): run it on that host{hint}")
+            f"{machine} (beads.remote): run it on that host")
+    if verb == "export":
+        return run_remote_export(ref, machine, args)
     return run_remote(ref, machine, args)
 
 

@@ -119,7 +119,8 @@ def test_where_names_the_remote_host_and_the_unused_local_database(remote_board,
 
 
 @pytest.mark.parametrize("verb, refusal", [
-    ("export", "run it on that host"),
+    # only the one export shape has a remote form (claunch-xd5bn)
+    ("export", "allowed only as `export -o <file>`"),
     # not on the board call allow list at all: refused before any routing
     ("import", "board call policy"),
     ("doctor", "board call policy"),
@@ -128,6 +129,42 @@ def test_a_database_file_verb_is_refused_on_a_remote_board(remote_board, verb, r
     with pytest.raises(cli_beads.BeadsError, match=refusal):
         cli_beads.run([verb], cwd=str(remote_board["root"]))
     assert remote_board["launched"] == [] and remote_board["client"].posts == []
+
+
+def test_a_remote_export_writes_the_hosts_bytes_to_the_path_here(remote_board, tmp_path):
+    """claunch-xd5bn: ``export -o <file>`` on a remote board goes to the
+    daemon in the shape a local export takes (the same call policy passed
+    it), and the bytes the host answered are written to ``<file>`` on THIS
+    machine. The local database is not read."""
+    from claude_launcher import file_carry
+    rows = '{"id":"sz-1","title":"한글"}\n{"id":"sz-2"}\n'.encode("utf-8")
+    remote_board["client"].data = file_carry.pack(rows)
+    out = tmp_path / "got.jsonl"
+    assert cli_beads.run(["export", "-o", str(out), "--json"],
+                         cwd=str(remote_board["root"])) == 0
+    assert out.read_bytes() == rows
+    ((path, body),) = remote_board["client"].posts
+    assert body["args"] == ["export", "-o", str(out)]
+    assert remote_board["launched"] == []
+
+
+@pytest.mark.parametrize("args", [["export", "-o", "x.jsonl", "--all"],
+                                  ["export", "--include-memories", "-o", "x.jsonl"]])
+def test_a_remote_export_passes_the_same_call_policy_as_a_local_one(remote_board, args):
+    with pytest.raises(cli_beads.BeadsError, match="board call policy"):
+        cli_beads.run(list(args), cwd=str(remote_board["root"]))
+    assert remote_board["client"].posts == [] and remote_board["launched"] == []
+
+
+def test_a_remote_export_answer_that_does_not_match_writes_nothing(remote_board, tmp_path):
+    from claude_launcher import file_carry
+    doc = file_carry.pack(b"one\ntwo\n")
+    doc["content"] = "one\n"
+    remote_board["client"].data = doc
+    out = tmp_path / "got.jsonl"
+    with pytest.raises(cli_beads.BeadsError, match="Nothing was written"):
+        cli_beads.run(["export", "-o", str(out)], cwd=str(remote_board["root"]))
+    assert not out.exists()
 
 
 def test_local_reads_this_machines_copy_and_refuses_a_write(remote_board):

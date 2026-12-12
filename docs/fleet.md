@@ -285,10 +285,30 @@ Fleet 페이지의 **현황** 탭(`#/fleet/status`)은 왼쪽에 실행 기록(4
 돌려주고, 오래된 답도 즉시 돌려주면서 뒤에서 새 답을 하나만 만든다. 답이 아직 없을 때만 계산을
 기다린다. 응답의 `cache: {age_s, refreshing}` 가 그 답의 나이와 새 답을 만드는 중인지를 적는다.
 계산이 실패하면 지난 답을 유지한다(claunch-nczcp). 범위 표는 보드를 export 한 번으로 읽는다
-(`milestone._Snapshot.load_board`). beads.remote 가 보내는 보드는 export 가 없으므로 종전대로
-`show` 묶음 읽기를 쓴다(첫 열람 시간은 줄지 않는다, 후속 claunch-xd5bn). export 에 빠진
-이슈(message)에 의존하는 범위 행은 `show` 로 다시 읽고, 라벨 목록은 `list --all` 이 내지 않는
-gate 를 뺀다.
+(`milestone._Snapshot.load_board`). export 에 빠진 이슈(message)에 의존하는 범위 행은 `show` 로
+다시 읽고, 라벨 목록은 `list --all` 이 내지 않는 gate 를 뺀다.
+
+beads.remote 가 다른 머신으로 보내는 보드도 export 한 번으로 읽는다(claunch-xd5bn). 요청 쪽
+`claunch beads export -o <파일>` 은 로컬 export 와 같은 호출 정책 검사를 통과한 뒤 relay 연산
+`export.rows` 한 번으로 보관 쪽에 간다. 보관 쪽 데몬은 `bd serve` 를 거치지 않고 자기 `bd` 로
+자기 임시 파일에 export 한 뒤 그 파일의 바이트를 응답에 담는다(`file_carry.pack`: 내용, 바이트 수,
+sha256). 요청 쪽은 바이트 수와 sha256 을 확인한 뒤 `-o` 경로에 쓴다. `-o` 경로는 relay 를 건너가지
+않고, 보관 쪽은 호출자에게서 인자를 받지 않는다. 한 응답의 상한은 64 MiB(`file_carry.MAX_BYTES`)
+이고, 시간 상한은 보관 쪽 `bd` 20 s 와 relay 왕복 30 s 다.
+
+다음 경우에는 export 를 쓰지 않고 종전의 `show` 묶음 읽기로 돌아간다(`load_board` 가 False).
+상태 계산은 실패하지 않는다.
+
+- 보관 쪽 데몬이 이 변경 전의 코드라서 `export.rows` 를 모른다.
+- 응답이 시간 상한이나 relay 서버의 크기 상한에 걸렸다. relay 서버(저장소 밖)의 크기 상한 값은
+  확인되지 않았다.
+- 받은 내용이 바이트 수나 sha256 과 맞지 않는다.
+
+**반영 경로.** 효과는 보관 쪽 데몬이 이 코드를 돌릴 때만 난다. 이 변경이 master 에 착지한 뒤
+사람이 보관 쪽(shelter-zero-2 보드는 D06, shared-daemon-main) 체크아웃을 갱신하고 그 데몬을
+재기동한다. 에이전트는 데몬을 재기동하지 않는다. 그 전까지는 위의 첫 번째 경우에 해당하므로
+속도가 종전과 같다. claunch 보드 규모(export 24.9 MB, 2096행)를 원격 보드로 쓰는 경우는 측정하지
+않았다.
 
 ```yaml
 status:
