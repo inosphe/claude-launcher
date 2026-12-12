@@ -222,11 +222,12 @@ def test_the_displayed_command_is_one_the_cli_accepts(monkeypatch):
     """The screen's sentence and the parser's shape must be the same one.
 
     This asserts BEHAVIOUR, not text: the displayed command is split and fed
-    to the real ``cli_beads.init_workspace``. ``_require_br`` is replaced with
+    to the real ``cli_beads.init_workspace``. ``board_named`` is replaced with
     a sentinel because it is the first call after the option check — so if the
     sentinel arrives, the command parsed; if a ``BeadsError`` about extra
     options arrives instead, the screen is recommending something the CLI
-    refuses.
+    refuses. (It was ``_require_br`` until claunch-0p37f moved that check
+    below the remote-board refusal.)
 
     **This test is RED on purpose until claunch-w7s0y lands.**
     ``init_workspace`` currently declares only ``--workspace`` and ``--json``
@@ -240,12 +241,12 @@ def test_the_displayed_command_is_one_the_cli_accepts(monkeypatch):
     from claude_launcher import cli_beads
 
     class Parsed(Exception):
-        """Raised where ``_require_br`` sits: proof the argv got that far."""
+        """Raised where ``board_named`` sits: proof the argv got that far."""
 
     def parsed(*_a, **_kw):
         raise Parsed
 
-    monkeypatch.setattr(cli_beads, "_require_br", parsed)
+    monkeypatch.setattr(cli_beads, "board_named", parsed)
     command = api_mod.INIT_WORKSPACE_COMMAND
     words = shlex.split(command)
     # ``claunch beads init ...`` -> the CLI sees ``init ...`` (args[0] is the
