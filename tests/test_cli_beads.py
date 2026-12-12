@@ -187,9 +187,24 @@ def test_from_a_worktree_the_command_runs_against_the_main_board(
     assert launch["cwd"] == str(worktree)
 
 
-def test_without_br_installed_the_answer_is_an_error_not_a_stack(monkeypatch, capsys):
+def _board(repo) -> str:
+    """A checkout that holds a board, for a test that calls ``_cmd``.
+
+    ``_cmd`` without ``board_cwd`` resolves the board from the process's
+    working directory. That passed wherever pytest ran inside a checkout
+    with a board and failed on the Windows pool, whose checkout holds none:
+    the answer was 'not inside a registered workspace ...' before the line
+    under test was reached (claunch-z9mz0)."""
+    (repo / ".beads").mkdir()
+    (repo / ".beads" / "beads.db").write_bytes(b"")
+    return str(repo)
+
+
+def test_without_br_installed_the_answer_is_an_error_not_a_stack(
+    repo, monkeypatch, capsys
+):
     monkeypatch.setattr(cli_beads.shutil, "which", lambda name: None)
-    ns = type("NS", (), {"args": ["list"]})()
+    ns = type("NS", (), {"args": ["list"], "board_cwd": _board(repo)})()
     assert cli_beads._cmd(ns) == 2
     assert "not installed" in capsys.readouterr().err
 
@@ -399,7 +414,7 @@ def test_a_typo_on_the_write_path_never_reaches_br(tmp_path):
         )
 
 
-def test_the_refusal_is_exit_2_with_the_message_on_stderr(monkeypatch, capsys):
+def test_the_refusal_is_exit_2_with_the_message_on_stderr(repo, monkeypatch, capsys):
     """A typo inside a comma list is still a refusal, and it exits 2.
 
     The value used to be ``in_progress,in_review`` -- which the check now
@@ -408,7 +423,8 @@ def test_the_refusal_is_exit_2_with_the_message_on_stderr(monkeypatch, capsys):
     actually reaches this path.
     """
     monkeypatch.setattr(cli_beads.shutil, "which", lambda name: r"C:\bin\bd.exe")
-    ns = type("NS", (), {"args": ["list", "--status", "in_progress,in_reviw"]})()
+    ns = type("NS", (), {"args": ["list", "--status", "in_progress,in_reviw"],
+                         "board_cwd": _board(repo)})()
     assert cli_beads._cmd(ns) == 2
     err = capsys.readouterr().err
     assert "unknown status" in err and "in_reviw" in err
