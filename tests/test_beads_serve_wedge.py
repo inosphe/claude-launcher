@@ -188,7 +188,10 @@ def _running(tmp_path, *, send_quit, spawned_serve, clock=None):
 
     kwargs = dict(spawn=spawn, dial=lambda u: True, binary="bd",
                   kill_group=lambda pgid: (killed.append(pgid), True)[1],
-                  send_quit=send_quit, sleep=lambda s: None)
+                  send_quit=send_quit, sleep=lambda s: None,
+                  # pid 999 is fake: the adopt step's process check
+                  # (claunch-szrmi) would refuse it.
+                  identity=lambda record, beads_dir: "")
     if clock is not None:
         kwargs["clock"] = clock
     manager = bd_serve.ServeManager(**kwargs)

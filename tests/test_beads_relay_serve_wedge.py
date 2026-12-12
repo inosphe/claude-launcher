@@ -183,7 +183,10 @@ def test_a_relay_timeout_restarts_the_serve_the_manager_runs(
         manager = bd_serve.ServeManager(
             spawn=lambda argv, cwd, env: fresh, dial=lambda u: True,
             binary="bd", kill_group=lambda pgid: (killed.append(pgid), True)[1],
-            send_quit=lambda pid: False, sleep=lambda s: None)
+            send_quit=lambda pid: False, sleep=lambda s: None,
+            # pid 999 has no /proc entry, so the shipped identity check
+            # (claunch-szrmi) would read this record as another owner's serve.
+            identity=lambda record, beads_dir: "")
         assert manager.start("alpha", ref).url == hang.url
         beads_db.set_bd_serve("alpha", hang.url)
         caplog.set_level(logging.INFO, logger="claunch.daemon.api")

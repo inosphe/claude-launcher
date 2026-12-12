@@ -683,8 +683,15 @@ class ServeManager:
         sleep: Callable[[float], None] = time.sleep,
         ready_timeout: float = READY_TIMEOUT,
         send_quit: Optional[Callable[[int], bool]] = None,
+        identity: Optional[Callable[[dict, Path], str]] = None,
     ) -> None:
         self._spawn = spawn or _popen_serve
+        #: ``(record, beads_dir) -> why the answering serve the record names
+        #: is NOT this daemon's to adopt; "" when it is``. Injected for tests,
+        #: whose records name fake pids; the shipped value is
+        #: :func:`_not_ours_to_adopt` (claunch-szrmi).
+        self._identity = identity or (lambda record, beads_dir: _not_ours_to_adopt(
+            record, beads_dir, self._binary))
         #: ``pid -> whether SIGQUIT was sent``. Injected for tests; the
         #: shipped value signals only a process whose command line is
         #: ``bd serve``, so a reused pid is never signalled.
@@ -738,6 +745,24 @@ class ServeManager:
         #: alias on the same directory shares them too -- spawning instead
         #: overwrote the adopted serve's record (review of 3a5c2414a).
         self._adopted: set = set()
+        #: board -> why its answering serve is NOT this daemon's (claunch-szrmi).
+        #: The record dialled but the process it names failed the identity
+        #: check -- another start time or command line (a reused pid), another
+        #: live daemon's child -- or the address is an operator's own serve
+        #: (:meth:`adopt`). Such a serve is READ through its address and never
+        #: owned: it is not in ``self._adopted``, a stop neither signals its
+        #: group nor clears its record, and the stuck-serve recovery never
+        #: SIGQUITs it. The mark is looked at again (:meth:`_recheck_external`)
+        #: whenever start, stop or recovery reaches the board: a serve that no
+        #: longer answers is released, so this daemon serves the board again,
+        #: and one that now passes the check (its old daemon has exited) is
+        #: adopted.
+        self._external: Dict[str, str] = {}
+        #: boards whose external serve was released because it stopped
+        #: answering, until this daemon serves them again. Their record still
+        #: names that dead serve's group, which a stop must not signal: the
+        #: number may belong to something else by now.
+        self._released: set = set()
         self._lock = threading.Lock()
 
     # -- reading ---------------------------------------------------------- #
@@ -784,15 +809,30 @@ class ServeManager:
         beads_dir = Path(ref.db).parent
         with self._lock:
             existing = self._states.get(board)
-            if existing is not None and existing.state == "running":
+            external = board in self._external
+            if (existing is not None and existing.state == "running"
+                    and not external):
                 return ServeState(**existing.__dict__)
+        if external:
+            settled = self._recheck_external(board)
+            if settled is not None:
+                return settled
+        with self._lock:
             self._dirs[board] = beads_dir
             self._states[board] = ServeState(
                 board=board, state="starting",
                 detail=f"starting bd serve for {workspace}")
-        # 1. adopt
+        # 1. adopt -- only a serve whose process is the one the record names
+        # and no other live daemon's child (claunch-szrmi). One that answers
+        # but fails the check is read, never owned: no spawn either, because
+        # a spawn would overwrite the record of a serve that is still there.
         record = read_record(beads_dir, board, dial=self._dial)
         if record is not None:
+            why = self._judge(record, beads_dir)
+            if why:
+                return self._mark_external(
+                    board, str(record["url"]), why,
+                    started_at=record.get("started_at"))
             state = ServeState(
                 board=board, state="running", url=str(record["url"]),
                 pid=int(record["pid"]), pgid=int(record["pgid"]),
@@ -801,6 +841,8 @@ class ServeManager:
             )
             with self._lock:
                 self._adopted.add(board)
+                self._external.pop(board, None)
+                self._released.discard(board)
             self._remember(state)
             return state
         if not beads_dir.is_dir():
@@ -852,6 +894,7 @@ class ServeManager:
         with self._lock:
             self._procs[board] = proc
             self._dirs[board] = beads_dir
+            self._released.discard(board)
         state = ServeState(
             board=board, state="running", url=url, pid=proc.pid,
             pgid=int(record["pgid"]), detail="",
@@ -874,7 +917,10 @@ class ServeManager:
         """
         here = _resolved(beads_dir)
         with self._lock:
-            held = sorted(set(self._procs) | self._adopted)
+            # An external serve (claunch-szrmi) is shared too: an alias owns
+            # no process and stops nothing, and spawning instead would
+            # overwrite the record of a serve that is still answering.
+            held = sorted(set(self._procs) | self._adopted | set(self._external))
             candidates = [
                 (other, self._procs.get(other), self._states.get(other))
                 for other in held
@@ -973,7 +1019,20 @@ class ServeManager:
                 with contextlib.suppress(Exception):
                     beads_db.clear_bd_serve(board)
             return state
+        if board in self._external:
+            # Look again first: a serve whose old daemon has exited since is
+            # adopted now and stopped like any other (claunch-szrmi).
+            self._recheck_external(board)
         with self._lock:
+            # A serve that is not ours -- still external, or released because
+            # it stopped answering -- is never signalled: its record's pgid
+            # names someone else's group, or a group that may be reused.
+            foreign = (board in self._external
+                       or (board in self._released
+                           and board not in self._adopted
+                           and board not in self._procs))
+            self._external.pop(board, None)
+            self._released.discard(board)
             self._states[board] = ServeState(board=board, state="stopping")
             proc = self._procs.pop(board, None)
             self._adopted.discard(board)
@@ -992,6 +1051,15 @@ class ServeManager:
             if not keep_setting:
                 with contextlib.suppress(Exception):
                     beads_db.clear_bd_serve(alias)
+        if foreign:
+            state = ServeState(
+                board=board, state="stopped",
+                detail="not this daemon's serve: left running, record kept")
+            self._remember(state)
+            if not keep_setting:
+                with contextlib.suppress(Exception):
+                    beads_db.clear_bd_serve(board)
+            return state
         if beads_dir is None and ref is not None:
             beads_dir = Path(ref.db).parent
         found = False
@@ -1130,6 +1198,26 @@ class ServeManager:
         about why it stopped accepting connections.
         """
         with self._lock:
+            external = board in self._external
+            pinned = self._states.get(board)
+        if external:
+            # Not ours: never SIGQUIT or restart a serve another owner runs
+            # (claunch-szrmi). One that stopped answering is released and the
+            # board served again; one whose owner has exited is adopted and
+            # recovered below like any other.
+            if url and pinned is not None and pinned.url and \
+                    url.rstrip("/") != pinned.url.rstrip("/"):
+                return "stale"
+            self._recheck_external(board)
+            with self._lock:
+                still = board in self._external
+                adopted = board in self._adopted
+            if still:
+                return "stale"
+            if not adopted:
+                state = self.start(board, ref)
+                return "restarted" if state.state == "running" else "failed"
+        with self._lock:
             state = self._states.get(board)
             if state is None or state.state != "running" or not state.pid:
                 return "stale"
@@ -1242,12 +1330,100 @@ class ServeManager:
                 detail="address given in the setting; nothing was started here",
                 started_at=record.get("started_at"),
             )
+            # An operator's own serve is read, never owned (claunch-szrmi):
+            # the stop and the stuck-serve recovery leave it alone. A board
+            # whose serve this manager already holds keeps it.
+            with self._lock:
+                if board not in self._procs and board not in self._adopted:
+                    self._external[board] = "address given in the setting"
         else:
             state = ServeState(
                 board=board, state="failed", url=target,
                 detail=f"nothing answers at {target}")
         self._remember(state)
         return state
+
+    # -- external serves (claunch-szrmi) ---------------------------------- #
+    def _judge(self, record: dict, beads_dir: Path) -> str:
+        """Why the serve ``record`` names is not this daemon's; ``""`` if it is.
+
+        A check that raised is a check that did not pass: "cannot tell" must
+        never become ownership, because ownership is what a stop kills.
+        """
+        try:
+            return str(self._identity(record, beads_dir) or "")
+        except Exception as exc:                    # noqa: BLE001
+            return f"its identity could not be checked: {exc}"
+
+    def _mark_external(self, board: str, url: str, why: str, *,
+                       started_at=None) -> ServeState:
+        """Record ``board``'s answering serve as somebody else's, read-only."""
+        state = ServeState(
+            board=board, state="running", url=url, pid=None, pgid=None,
+            detail=(f"reading a serve this daemon does not own ({why}); "
+                    "it is never stopped or signalled here"),
+            started_at=str(started_at) if started_at else None,
+        )
+        with self._lock:
+            self._external[board] = why
+            self._adopted.discard(board)
+            self._released.discard(board)
+        self._remember(state)
+        log.warning("bd serve: board %s: %s answers but is not this daemon's "
+                    "serve (%s); reading it, not adopting it", board, url, why)
+        return state
+
+    def _recheck_external(self, board: str) -> Optional[ServeState]:
+        """Look again at ``board``'s external serve; ``None`` once released.
+
+        * It no longer answers: the mark is dropped (``None``) and the caller
+          serves the board as usual. Nothing is signalled -- a process that
+          does not answer is not ours to kill, and its pid may be reused.
+        * It answers and its record now passes the check (the daemon that
+          owned it has exited since, e.g. a restart whose old daemon was
+          still alive at this one's boot): it is adopted.
+        * Otherwise it stays external and its state is returned unchanged.
+        """
+        with self._lock:
+            why = self._external.get(board)
+            beads_dir = self._dirs.get(board)
+            state = self._states.get(board)
+        if why is None:
+            return None
+        url = (state.url if state is not None else "") or ""
+        if not url or not self._dial(url):
+            with self._lock:
+                self._external.pop(board, None)
+                self._released.add(board)
+                # Not "running" any more, so the start that follows serves
+                # the board instead of answering this stale state.
+                self._states[board] = ServeState(
+                    board=board, state="stopped",
+                    detail=f"the external serve at {url or '?'} stopped answering")
+            log.info("bd serve: board %s: the external serve at %s no longer "
+                     "answers; serving the board again", board, url or "?")
+            return None
+        record = (read_record(beads_dir, board, dial=_always_ready)
+                  if beads_dir is not None else None)
+        if (record is not None and str(record.get("url") or "") == url
+                and not self._judge(record, beads_dir)):
+            adopted = ServeState(
+                board=board, state="running", url=url,
+                pid=int(record["pid"]), pgid=int(record["pgid"]),
+                detail="adopted a serve that was already answering",
+                started_at=str(record["started_at"]),
+            )
+            with self._lock:
+                self._external.pop(board, None)
+                self._released.discard(board)
+                self._adopted.add(board)
+            self._remember(adopted)
+            log.info("bd serve: board %s: the serve at %s now passes the "
+                     "identity check; adopted", board, url)
+            return adopted
+        with self._lock:
+            current = self._states.get(board)
+        return ServeState(**(current or state).__dict__)
 
     # -- internals -------------------------------------------------------- #
     def _await_address(self, proc: subprocess.Popen) -> str:
@@ -2035,6 +2211,44 @@ def _not_the_recorded_serve(record: dict, beads_dir: Path, binary: str) -> str:
     if cwd is not None and _resolved(cwd) != _resolved(Path(beads_dir).parent):
         return f"it runs in {cwd}, not the board's workspace {Path(beads_dir).parent}"
     return ""
+
+
+def _not_ours_to_adopt(record: dict, beads_dir: Path, binary: str) -> str:
+    """Why :meth:`ServeManager.start` must not adopt the answering serve
+    ``record`` names; ``""`` when it may (claunch-szrmi).
+
+    Two questions, in order. Is the process the one the record wrote
+    (:func:`_not_the_recorded_serve`: group, kernel start time, ``<bd> serve``,
+    workspace)? And is it not another LIVE daemon's child? The second is the
+    reaper's own test (:func:`_is_orphan_leader`) read the other way: a serve
+    whose parent is a live claunch daemon other than this process belongs to
+    that daemon, and adopting it would make this daemon's stop kill it. After
+    a SIGKILLed restart the old daemon is gone, so its serves are orphans and
+    pass. A parent that cannot be read does not refuse: the identity check
+    already passed, and refusing on an unreadable ``/proc`` would turn every
+    serve of this daemon's previous life into an external one.
+
+    A platform with no ``/proc`` (Windows) cannot answer either question, and
+    there the adopt stays as it was before this check: refusing would make
+    every serve of this daemon's previous life external, and with no reaper
+    on that platform nothing would ever stop it. The limit is the old one --
+    on Windows an answering recorded serve is adopted unchecked.
+    """
+    if not _identity_readable():
+        return ""
+    why = _not_the_recorded_serve(record, beads_dir, binary)
+    if why:
+        return why
+    ppid = _parent_ppid(int(record["pid"]))
+    if ppid is not None and ppid != os.getpid() and _is_a_daemon(ppid):
+        return f"its parent {ppid} is another live claunch daemon"
+    return ""
+
+
+def _identity_readable() -> bool:
+    """Whether this platform has the ``/proc`` reads :func:`_not_ours_to_adopt`
+    needs; a function so a test can stand in for the other platform."""
+    return os.name != "nt"
 
 
 def _parent_ppid(pid: int) -> Optional[int]:
