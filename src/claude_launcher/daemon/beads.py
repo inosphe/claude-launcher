@@ -2594,6 +2594,18 @@ class RemoteUnavailable(cli_beads.BeadsError):
     """The board could not be reached at all, naming the layer that failed."""
 
 
+class RemoteIssueNotFound(cli_beads.BeadsError):
+    """The board host answered, and it holds no issue with that id.
+
+    Not a :class:`RemoteUnavailable`: the link, the route and ``bd serve``
+    all worked, so the board must not be marked unreachable for it
+    (claunch-gjox8). The message keeps bd's own words
+    (:data:`beads_relay.ISSUE_NOT_FOUND_DETAIL`), which is what
+    :func:`_not_found` reads to look on the next board and what the API
+    turns into a 404 -- the same answer a local board gives for an unknown id.
+    """
+
+
 class RemoteUnsupported(cli_beads.BeadsError):
     """A ``br`` argv this backend cannot map onto the peer's HTTP surface.
 
@@ -2798,7 +2810,10 @@ class RemoteBackend:
             )
         except Exception as exc:  # noqa: BLE001 -- PeerError, MeshError, a 4xx
             error = _remote_error(exc, self.machine, self.board)
-            self._reason = str(error)
+            # A missing issue is an answer from a reachable board, not a
+            # failed layer: it leaves the board's reason clear.
+            self._reason = (None if isinstance(error, RemoteIssueNotFound)
+                            else str(error))
             raise error from None
         self._reason = None
         return doc if isinstance(doc, dict) else {}
@@ -3450,8 +3465,16 @@ def _remote_error(exc: BaseException, machine: str, board: str) -> cli_beads.Bea
             reason = "unknown_board"
         elif "not ready" in lowered:
             reason = "not_ready"
+    if reason == "no_route" and beads_relay.ISSUE_NOT_FOUND_DETAIL in text:
+        # A board host from before claunch-gjox8 labels every bd 404
+        # ``no_route``, an unknown issue included; bd's detail still rides
+        # in the message and says which one it was.
+        reason = "not_found"
     line = beads_relay.reason_text(reason, machine=machine, board=board)
-    return RemoteUnavailable(f"{line} — {beads_relay.strip_wire(text)}")
+    message = f"{line} — {beads_relay.strip_wire(text)}"
+    if reason == "not_found":
+        return RemoteIssueNotFound(message)
+    return RemoteUnavailable(message)
 
 
 class Board:

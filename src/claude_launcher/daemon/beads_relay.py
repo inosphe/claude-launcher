@@ -221,6 +221,14 @@ class BoardRouteNotAllowed(RelayError):
         super().__init__("refused", what)
 
 
+#: ``bd serve``'s detail for an issue id the board does not hold (measured,
+#: bd 1.3.4: ``GET /v0/beads/issues/<id>`` answers 404 ``{"code":
+#: "not_found", "detail": "no issue or wisp with that id"}``). An unknown
+#: route is ALSO 404 ``not_found`` (detail ``no such route on this server``),
+#: so this phrase is what :meth:`BoardRoute._send` splits the two on.
+ISSUE_NOT_FOUND_DETAIL = "no issue or wisp with that id"
+
+
 #: Every reason, spelled as the view prints it. The spelling is part of the
 #: contract: an operator greps for these to tell a missing binary from a dead
 #: link from a board route that was never added.
@@ -229,6 +237,7 @@ REASONS = {
     "no_link": "remote: no relay link to {machine}",
     "duplicate": "remote: {machine} is registered on more than one relay",
     "no_route": "remote: {machine} has no board route",
+    "not_found": "remote: board {board} has no such issue",
     "not_ready": "remote: bd serve not ready",
     "unauthorized": "remote: unauthorized",
     "unreachable": "remote: bd serve unreachable",
@@ -764,6 +773,13 @@ class BoardRoute:
             if exc.code == 401:
                 raise RelayError("unauthorized", detail) from None
             if exc.code == 404:
+                # bd serve answers 404 ``not_found`` for an unknown ROUTE and
+                # for an unknown ISSUE alike; only the detail tells them
+                # apart (claunch-gjox8). Reporting a missing issue as a
+                # missing route sent operators to check a board route that
+                # was fine.
+                if ISSUE_NOT_FOUND_DETAIL in detail:
+                    raise RelayError("not_found", detail) from None
                 raise RelayError("no_route", detail) from None
             if exc.code == 503:
                 raise RelayError("not_ready", detail) from None

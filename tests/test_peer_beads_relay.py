@@ -111,6 +111,13 @@ class _BDHandler(BaseHTTPRequestHandler):
         if self.command == "PATCH" and self.path.startswith("/v0/beads/issues"):
             self._answer(200, {"id": "x-1", "title": "t"})
             return
+        if self.path.startswith("/v0/beads/issues/no-such-issue"):
+            # bd 1.3.4's answer for an id the board does not hold: 404 with
+            # the SAME code as an unknown route; only the detail differs
+            # (claunch-gjox8).
+            self._answer(404, {"code": "not_found",
+                               "detail": "no issue or wisp with that id"})
+            return
         if self.path.startswith("/v0/beads/issues"):
             self._answer(200, {"has_more": False,
                                "items": [{"id": "x-1", "title": "one"}]})
@@ -1432,6 +1439,27 @@ def test_a_404_from_bd_is_a_no_route_failure(bd, monkeypatch):
     assert caught.value.reason == "no_route"
 
 
+def test_a_404_for_a_missing_issue_is_not_found_not_no_route(bd):
+    """bd serve answers 404 ``not_found`` for an unknown issue AND for an
+    unknown route; the detail is what tells them apart (claunch-gjox8).
+
+    Before the split every 404 was ``no_route``, so asking a remote board for
+    an id it does not hold sent the operator to look for a missing board
+    route. The route case stays ``no_route`` --
+    :func:`test_a_404_from_bd_is_a_no_route_failure` pins it.
+    """
+    route = _route()
+    with pytest.raises(beads_relay.RelayError) as caught:
+        route.request("get", {"id": "no-such-issue"})
+    assert caught.value.reason == "not_found", caught.value
+    assert beads_relay.ISSUE_NOT_FOUND_DETAIL in caught.value.detail
+    assert "route" not in beads_relay.reason_text(
+        "not_found", machine="host", board="shelter-zero")
+    # The request did reach bd's issue route: the 404 is bd's answer, not a
+    # refusal before the socket.
+    assert bd.seen[-1]["path"].startswith("/v0/beads/issues/no-such-issue")
+
+
 def test_a_401_from_bd_is_unauthorized(bd, monkeypatch):
     """A missing/unreadable token file is ``unauthorized``, not unreachable."""
     route = _route()
@@ -1757,6 +1785,83 @@ def test_the_board_host_puts_the_reason_on_the_wire(bd, monkeypatch):
     assert str(error).startswith(
         beads_relay.reason_text("no_route", machine="host",
                                 board="shelter-zero")), str(error)
+
+
+def test_a_missing_issue_crosses_the_hop_as_not_found(bd):
+    """Through the real ``peer_beads_accept``: bd answers 404 for an unknown
+    issue, the caller reads ``not_found``, and its error is neither a board
+    failure nor a word about a route (claunch-gjox8).
+
+    The message still carries bd's words, which is what :func:`beads._not_found`
+    reads to look on the next board and what the API turns into a 404.
+    """
+    mesh = _FakeMesh(links={"yusanghyun-D09": {"token_in": "right",
+                                               "token_out": "out"}})
+    manager = _manager(mesh)
+
+    async def accept():
+        return await manager.peer_beads_accept(
+            "gds6", "yusanghyun-D09", "right", "shelter-zero", "get",
+            {"id": "no-such-issue"})
+
+    import asyncio
+    with pytest.raises(mesh_mod.MeshError) as caught:
+        asyncio.run(accept())
+    assert beads_relay.reason_of(str(caught.value)) == "not_found", str(caught.value)
+    error = beads_mod._remote_error(caught.value, "host", "shelter-zero")
+    assert isinstance(error, beads_mod.RemoteIssueNotFound), repr(error)
+    assert not isinstance(error, beads_mod.RemoteUnavailable)
+    assert "route" not in str(error), str(error)
+    assert beads_mod.not_found(error), str(error)
+
+
+def test_an_older_host_labelling_a_missing_issue_no_route_still_reads_not_found():
+    """A board host from before claunch-gjox8 sends ``no_route`` for every
+    bd 404; bd's detail rides along and says it was a missing issue.
+
+    The two daemons of a link restart onto new code at different times, so
+    the caller cannot assume the host already splits the 404.
+    """
+    old_host = beads_relay.wire_reason(beads_relay.RelayError(
+        "no_route", "bd serve answered 404: no issue or wisp with that id"))
+    error = beads_mod._remote_error(
+        RuntimeError(f"peer 'host' rejected /peer/beads/b: {old_host}"),
+        "host", "b")
+    assert isinstance(error, beads_mod.RemoteIssueNotFound), repr(error)
+    assert "route" not in str(error).split(" — ")[0], str(error)
+    # ...and a real missing route from the same older host is still one.
+    route_gone = beads_relay.wire_reason(beads_relay.RelayError(
+        "no_route", "bd serve answered 404: no such route on this server"))
+    error = beads_mod._remote_error(RuntimeError(route_gone), "host", "b")
+    assert isinstance(error, beads_mod.RemoteUnavailable), repr(error)
+    assert str(error).startswith(
+        beads_relay.reason_text("no_route", machine="host", board="b"))
+
+
+def test_a_missing_issue_leaves_the_remote_board_reachable():
+    """``RemoteBackend._call`` keeps ``unavailable_reason`` clear for a missing
+    issue: the board answered, so the Beads page must not paint it as a board
+    that cannot be reached (claunch-gjox8). A real failure still sets it."""
+    wire = beads_relay.wire_reason(beads_relay.RelayError(
+        "not_found", "bd serve answered 404: no issue or wisp with that id"))
+
+    async def transport(machine, path, body):
+        raise RuntimeError(f"peer {machine!r} rejected {path}: {wire}")
+
+    backend = beads_mod.RemoteBackend("host", "b", transport=transport)
+    import asyncio
+    with pytest.raises(beads_mod.RemoteIssueNotFound):
+        asyncio.run(backend._call("get", {"id": "nope"}))
+    assert backend.unavailable_reason() is None
+
+    async def down(machine, path, body):
+        raise RuntimeError(beads_relay.wire_reason(
+            beads_relay.RelayError("not_ready", "bd serve answered 503")))
+
+    backend = beads_mod.RemoteBackend("host", "b", transport=down)
+    with pytest.raises(beads_mod.RemoteUnavailable):
+        asyncio.run(backend._call("get", {"id": "nope"}))
+    assert backend.unavailable_reason(), "a failed layer must still be named"
 
 
 def test_the_first_board_call_refuses_without_a_prior_listing():

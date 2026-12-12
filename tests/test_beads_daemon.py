@@ -3124,6 +3124,74 @@ class _Boards:
         return code, out, err
 
 
+@pytest.mark.parametrize("host_reason", ["not_found", "no_route"])
+def test_an_unknown_id_on_a_remote_board_answers_like_a_local_board(
+        home, tmp_path, repo, host_reason):
+    """``GET /api/beads/<id>`` for an id a REMOTE board does not hold answers
+    what a local board answers for its unknown id -- 404 with a not-found
+    message -- and the remote board is not marked unreachable (claunch-gjox8).
+
+    The host's refusal is the exact text the real hop carries:
+    ``peer_beads_accept`` raises ``MeshError(wire_reason(...))`` and the
+    worker's transport wraps it in ``peer <machine> rejected <path>: ...``.
+    Before the split it said ``no_route`` and arrived as
+    ``RemoteUnavailable("remote: host has no board route — ...")``; a host
+    still on that code (``host_reason="no_route"``) must read the same now.
+    The comment read the issue page makes beside the issue read gets the
+    same answer, as it would for an id the host does not hold -- a
+    successful one would clear the board's reason and hide the check.
+    """
+    from claude_launcher import workspaces
+    from claude_launcher.daemon import beads_relay
+
+    far = tmp_path / "far"
+    far.mkdir()
+    workspaces.add(str(far), "far")
+    wire = beads_relay.wire_reason(beads_relay.RelayError(
+        host_reason, "bd serve answered 404: no issue or wisp with that id"))
+    asked = []
+
+    async def transport(machine, path, body):
+        asked.append((machine, path, body["op"]))
+        raise RuntimeError(f"peer {machine!r} rejected {path}: {wire}")
+
+    runner = _Boards({repo: FakeBr()})
+    roots = [repo, far]
+    board = beads_mod.Board(
+        runner,
+        root_for=lambda cwd: next(
+            (r for r in roots if cwd and Path(cwd).is_relative_to(r)), None),
+        remote_for=lambda name: "host" if name == "far" else None,
+    )
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm, board)
+        # ``build_app`` binds the mesh's own transport, which has no relay
+        # here; the host's answer is put on the link after it.
+        board.bind_remote(transport)
+        try:
+            local = await client.get(
+                f"/api/beads/nowhere-1?cwd={repo}&strict=1", headers=BEARER)
+            local_doc = await local.json()
+            remote = await client.get(
+                f"/api/beads/nowhere-1?cwd={far}&strict=1", headers=BEARER)
+            remote_doc = await remote.json()
+        finally:
+            await client.close()
+        assert ("host", "/peer/beads/far", "get") in asked, (asked, remote.status, remote_doc)
+        assert local.status == remote.status == 404, (local_doc, remote_doc)
+        for doc in (local_doc, remote_doc):
+            assert beads_mod.not_found(RuntimeError(doc["error"])), doc
+        assert "route" not in remote_doc["error"], remote_doc
+        assert "no issue or wisp with that id" in remote_doc["error"], remote_doc
+        # The board answered: nothing marks it unreachable.
+        assert board.backend_for(far).unavailable_reason() is None
+
+    asyncio.run(run())
+
+
 def test_an_issue_of_another_board_opens_on_the_board_it_is_on(home, tmp_path, repo):
     """The detail pane asks with the board it is showing, and most links to an
     issue carry no board -- a rail pill, a report's "issue ↗", an address typed
