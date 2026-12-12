@@ -2227,7 +2227,15 @@ def _not_ours_to_adopt(record: dict, beads_dir: Path, binary: str) -> str:
     pass. A parent that cannot be read does not refuse: the identity check
     already passed, and refusing on an unreadable ``/proc`` would turn every
     serve of this daemon's previous life into an external one.
+
+    A platform with no ``/proc`` (Windows) cannot answer either question, and
+    there the adopt stays as it was before this check: refusing would make
+    every serve of this daemon's previous life external, and with no reaper
+    on that platform nothing would ever stop it. The limit is the old one --
+    on Windows an answering recorded serve is adopted unchecked.
     """
+    if not _identity_readable():
+        return ""
     why = _not_the_recorded_serve(record, beads_dir, binary)
     if why:
         return why
@@ -2235,6 +2243,12 @@ def _not_ours_to_adopt(record: dict, beads_dir: Path, binary: str) -> str:
     if ppid is not None and ppid != os.getpid() and _is_a_daemon(ppid):
         return f"its parent {ppid} is another live claunch daemon"
     return ""
+
+
+def _identity_readable() -> bool:
+    """Whether this platform has the ``/proc`` reads :func:`_not_ours_to_adopt`
+    needs; a function so a test can stand in for the other platform."""
+    return os.name != "nt"
 
 
 def _parent_ppid(pid: int) -> Optional[int]:

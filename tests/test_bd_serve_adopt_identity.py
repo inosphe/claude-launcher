@@ -278,6 +278,30 @@ def test_a_failed_identity_is_the_answer_whatever_the_parent(tmp_path, monkeypat
     assert bd_serve._not_ours_to_adopt({"pid": 999}, tmp_path, "bd") == "reused"
 
 
+def test_a_platform_without_proc_adopts_as_before(tmp_path, monkeypatch):
+    """Windows has no /proc to answer either question and no reaper: refusing
+    there would leave every serve of the previous daemon life unstoppable, so
+    the adopt stays as it was before the check."""
+    monkeypatch.setattr(bd_serve, "_identity_readable", lambda: False)
+    monkeypatch.setattr(bd_serve, "_not_the_recorded_serve", lambda *a: "no /proc stat")
+    monkeypatch.setattr(bd_serve, "_parent_ppid", lambda pid: 7777)
+    monkeypatch.setattr(bd_serve, "_is_a_daemon", lambda pid: True)
+    assert bd_serve._not_ours_to_adopt({"pid": 999}, tmp_path, "bd") == ""
+
+
+def test_an_unreadable_proc_on_a_proc_platform_still_refuses(tmp_path, monkeypatch):
+    """The Windows exception keys on the platform, never on a failed read: on
+    a /proc platform a stat that cannot be read (EACCES) still refuses."""
+    monkeypatch.setattr(bd_serve, "_identity_readable", lambda: True)
+    monkeypatch.setattr(bd_serve, "_proc_stat", lambda pid: None)
+    why = bd_serve._not_ours_to_adopt({"pid": 999, "pgid": 999}, tmp_path, "bd")
+    assert why and "cannot be read" in why
+
+
+def test_a_platform_with_proc_runs_the_check(monkeypatch):
+    assert bd_serve._identity_readable() is (os.name != "nt")
+
+
 def test_a_raising_check_refuses_ownership(tmp_path):
     ref = _ref(tmp_path)
     _write(Path(ref.db).parent)
