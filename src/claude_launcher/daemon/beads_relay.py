@@ -43,6 +43,7 @@ import ipaddress
 import json
 import logging
 import os
+import socket
 import subprocess
 import urllib.error
 import urllib.request
@@ -77,6 +78,20 @@ TOKEN_ENV = "CLAUNCH_BEADS_SERVE_TOKEN_FILE"
 #: bridged stream with its own timeout; this bounds the inner hop so a hung bd
 #: answers as an error instead of holding the bridge open.
 CALL_TIMEOUT = 20.0
+
+#: ``(route, url) -> None``, called when a call to a board's ``bd serve``
+#: timed out on the socket -- the serve accepted the connection (or not even
+#: that) and did not answer inside :data:`CALL_TIMEOUT`. ``url`` is the
+#: address stored under ``beads.bd_serve.<board>``, the one the daemon's
+#: :class:`ServeManager` started and wrote back (claunch-dbrdd).
+#:
+#: ``api.build_app`` sets it to the daemon's stuck-serve recovery, the same
+#: one a local read's timeout reaches (``Board._on_serve_wedged`` ->
+#: ``ServeManager.recover_wedged``). Before this a board read only through
+#: the relay stayed stuck: every peer call waited 20 s and answered 400, and
+#: nothing restarted the serve. ``None`` (a bare test, a tool) does nothing.
+#: Called from the relay's worker thread, so it must return at once.
+SERVE_TIMEOUT_HOOK = None
 
 #: Readiness probe. ``/healthz`` is LIVENESS only -- it answers from the
 #: process and never touches the database, so it stays green while the board
@@ -754,6 +769,8 @@ class BoardRoute:
                 raise RelayError("not_ready", detail) from None
             raise RelayError("refused", detail) from None
         except (urllib.error.URLError, OSError) as exc:
+            if _timed_out(exc):
+                self._serve_timed_out()
             raise RelayError("unreachable", str(exc)) from None
         if not raw:
             return {}
@@ -764,6 +781,44 @@ class BoardRoute:
                 "unreachable", f"bd serve answered non-JSON for {operation}"
             ) from None
         return doc if isinstance(doc, dict) else {"items": doc}
+
+
+    def _serve_timed_out(self) -> None:
+        """Hand this board's serve to :data:`SERVE_TIMEOUT_HOOK`, if one is set.
+
+        Only a STORED address is handed on: that is the serve the daemon
+        started and can restart, and the URL its recovery compares against
+        its own record (a different one is answered ``stale``). The env and
+        default fallback name a serve no manager here owns.
+
+        Every timeout reports; spacing restarts apart (and refusing one while
+        another runs) is :meth:`ServeManager.recover_wedged`'s rule, kept in
+        that one place.
+        """
+        hook = SERVE_TIMEOUT_HOOK
+        if hook is None:
+            return
+        url = beads_db.bd_serve_url(self.board)
+        if not url:
+            return
+        try:
+            hook(self, url.strip())
+        except Exception:  # noqa: BLE001 -- the caller's error stays the relay's
+            log.exception("beads relay: the stuck-serve hook failed for %s",
+                          self.board)
+
+
+def _timed_out(exc: BaseException) -> bool:
+    """Whether a urllib failure was the socket timing out.
+
+    Two shapes reach :meth:`BoardRoute._send`: a timeout while connecting or
+    sending arrives wrapped (``URLError(reason=timeout)``), and one while
+    reading the answer -- a serve that accepted and never wrote, the live
+    shape on shelter-zero-2 (claunch-dbrdd) -- arrives bare from
+    ``resp.read()``.
+    """
+    cause = getattr(exc, "reason", exc)
+    return isinstance(cause, (TimeoutError, socket.timeout))
 
 
 def _run_cli(argv: list, cwd: str) -> tuple:
