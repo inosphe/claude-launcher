@@ -47,7 +47,7 @@ from ..cflow2 import relocate as slot_relocate
 from . import tree_access
 from . import actors, briefing, codex_sessions, ctxsize, db, harness as harness_mod, pi_sessions
 from . import progress as progress_mod
-from . import line_sync, paths, pty_backend, search_records, session_events, session_input, session_states, spawn_events, vm_guard
+from . import line_sync, paths, pty_backend, search_records, session_events, session_input, session_states, spawn_events, thread_notices, vm_guard
 from . import session_seq
 from .harness import SessionDef
 from .screen import BACKGROUND_RENDER_BUDGET, RenderBudget
@@ -1815,28 +1815,33 @@ class SessionManager:
     def _flush_wake_messages(self, session: Session) -> None:
         """Launch hook: type the blocks a pinned hold kept queued.
 
-        :meth:`queue_message` keeps a block addressed to a pinned hold on the
-        name's FIFO and schedules no wake (claunch-aojyf.1). Nothing took it
-        off again: the drain lives inside the wake task, and a pinned hold
-        never starts one. A person's wake or respawn launches the session
-        through here, so this is where the queue reaches the terminal --
-        once, in arrival order, and never before the session is awake.
+        :meth:`queue_message` keeps a block addressed to a pinned hold in
+        the session's thread-notice journal and schedules no wake
+        (claunch-aojyf.1). Nothing takes it off again: the drain lives
+        inside the wake task, and a pinned hold never starts one. A
+        person's wake or respawn launches the session through here, so this
+        is where the queue reaches the terminal -- once, in arrival order,
+        and never before the session is awake.
 
-        A wake task in flight already owns the FIFO and drains it itself;
-        leaving that name alone keeps one hand on it.
+        The journal is a file, which is the whole reason it is used: a
+        daemon restart erased the in-memory FIFO this used to drain, and the
+        boot does not bring a pinned hold back (``_brings_back``), so the
+        block was gone by the time the person woke the session
+        (claunch-aojyf.1.1). The record and its journal survive; the launch
+        the wake performs is this same hook.
+
+        Scheduled, not awaited: the flush waits for the program to take
+        input, which is seconds after launch.
         """
-        name = session.sdef.name
-        if name in self._wake_message_tasks:
+        if session.exited or not thread_notices.pending(session.sdef.name):
             return
-        queued = self._wake_messages.pop(name, None)
-        if not queued:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
             return
-        if session.exited:
-            # The launch did not take. Put them back for the next one.
-            self._wake_messages[name] = queued
-            return
-        for message in queued:
-            session.queue_delivery(message)
+        task = loop.create_task(thread_notices.flush(session))
+        self._input_flush_tasks.add(task)
+        task.add_done_callback(self._input_flush_tasks.discard)
 
     def _run_launch_hooks(self, session: Session) -> None:
         """Tell :attr:`launch_hooks` a session is up: whatever was queued
@@ -3343,8 +3348,11 @@ class SessionManager:
             session.delayed_at = None
         # A held record is being ended for real, so no launch will come to
         # take a block a pinned hold kept waiting (claunch-aojyf.1). It is
-        # dropped with the hold, as it was before the queue kept it.
+        # settled with the hold, as a dropped block, so a later launch of a
+        # same-named session does not type it in (claunch-aojyf.1.1: the
+        # queue is a file now and would otherwise outlive the hold).
         self._wake_messages.pop(name, None)
+        thread_notices.drop(name)
         self.note_state(session)          # hold/failed -> killed (claunch-tyuio)
         self._delayed_busy.discard(name)
         # A hold freed the program and the asker now ends the session, so
@@ -3492,13 +3500,16 @@ class SessionManager:
         if self.hold_pinned(name) and not is_manual_wake(by):
             # A pinned hold is ended only by a person's wake or a respawn
             # (claunch-oq0a8), so nothing schedules a wake here. The block
-            # is kept on the name's FIFO instead of being dropped: the
-            # launch hook (_flush_wake_messages) types it in once the person
-            # wakes the session, and until then nothing does (claunch-aojyf.1).
-            # This used to answer False and drop it, and a person who woke
-            # the session afterwards found nothing to read.
-            self._wake_messages.setdefault(name, []).append(text)
-            return True
+            # is kept in the session's thread-notice journal instead of
+            # being dropped: the launch hook (_flush_wake_messages) types it
+            # in once the person wakes the session, and until then nothing
+            # does (claunch-aojyf.1). This used to answer False and drop it,
+            # and a person who woke the session afterwards found nothing to
+            # read. The journal is a file, so the block also outlives a
+            # daemon restart (claunch-aojyf.1.1) -- the FIFO this used to
+            # keep it on was in memory, and the boot brings no pinned hold
+            # back to drain it.
+            return thread_notices.park(name, text)
         if not getattr(session, "held_at", None) and not self.message_restore_pending(name):
             if session.exited:
                 return False
@@ -3581,8 +3592,8 @@ class SessionManager:
                 return False
             # No wake is scheduled -- a queue whose wake never comes would
             # have dropped it, which is exactly what happened (claunch-aojyf.1).
-            # queue_message keeps it on the name's FIFO and the launch hook
-            # types it in once a person wakes the session.
+            # queue_message keeps it in the thread-notice journal and the
+            # launch hook types it in once a person wakes the session.
             return self.queue_message(name, deliver, by=by)
         if deliver:
             # queue_message keeps it through a memory backoff (one wake task
@@ -4119,6 +4130,15 @@ class SessionManager:
         ancestors-first (shallowest depth first, measured before anything is
         deleted) so a chain of cleared records passes its live grandchildren
         all the way up to the first session that survives the clear.
+
+        A pinned hold's kept blocks are settled here too (claunch-aojyf.1.1).
+        They live in the session's journal, which is a file: dropping the
+        record alone would leave them queued for whatever session next holds
+        that name, and a hand-given name may be reused (see :meth:`_reserve`).
+        The other two ways a held record goes away reach :meth:`unhold`, which
+        settles them; this one deletes the record directly and did not.
+        ``logs`` deletes the session directory, which takes the journal with
+        it.
         """
         spared = set(keep)
         names = [
@@ -4135,6 +4155,8 @@ class SessionManager:
             line_sync.forget(name)
             if logs:
                 shutil.rmtree(paths.session_dir(name), ignore_errors=True)
+            else:
+                thread_notices.drop(name)
         # A clear that drops every exited record legitimately empties the set;
         # let this persist prune the store to empty past the empty-snapshot
         # guard, which otherwise keeps an unasked-for empty write from erasing.
