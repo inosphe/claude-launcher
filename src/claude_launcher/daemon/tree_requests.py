@@ -52,6 +52,18 @@ FILE = "tree-requests.json"
 #: How many settled requests are kept for the record.
 KEEP_SETTLED = 40
 
+#: How many runs keep a watermark of the refusals their pruned requests had
+#: answered (claunch-zf42r). One entry per run, oldest dropped first.
+KEEP_WATERMARKS = 200
+
+
+def _violation_run(violation: str) -> tuple:
+    """``(run key, at)`` of a violation key ``cwd|scope|instance|at`` -- the
+    run is everything before the instance, ``at`` the refusal's time."""
+    head, _, at = violation.rpartition("|")
+    run, _, _instance = head.rpartition("|")
+    return run, at
+
 PENDING = "pending"
 APPROVED = "approved"
 REJECTED = "rejected"
@@ -115,6 +127,12 @@ class TreeRequests:
         self._notify = notify
         self._lock = threading.Lock()
         self.records: Dict[str, dict] = {}
+        #: run key (``cwd|scope``) -> the latest refusal time among the
+        #: requests pruned from ``records``. A run's refusals are filed in time
+        #: order, so a refusal of that run at or before it was already filed
+        #: and settled; the clock re-reading the run after a restart must not
+        #: file it again (claunch-zf42r).
+        self.watermarks: Dict[str, str] = {}
         self._load()
 
     # ------------------------------------------------------------------ #
@@ -128,18 +146,40 @@ class TreeRequests:
         except (OSError, ValueError):
             log.warning("unreadable %s; starting with no tree requests", self.path)
             return
+        marks = {}
+        if isinstance(rows, dict):
+            marks = rows.get("watermarks") or {}
+            rows = rows.get("requests") or []
         for row in rows if isinstance(rows, list) else []:
             if isinstance(row, dict) and row.get("id"):
                 self.records[str(row["id"])] = row
+        if isinstance(marks, dict):
+            self.watermarks = {str(k): str(v) for k, v in marks.items() if k and v}
+
+    def _keep_watermark(self, row: dict) -> None:
+        for violation in row.get("violations") or ():
+            run, at = _violation_run(str(violation))
+            if run and at and at > self.watermarks.get(run, ""):
+                self.watermarks[run] = at
+
+    def _filed_before(self, violation: str) -> bool:
+        run, at = _violation_run(violation)
+        mark = self.watermarks.get(run)
+        return bool(run and at and mark and at <= mark)
 
     def _save(self) -> None:
         settled = [r for r in self.records.values() if r.get("status") != PENDING]
         settled.sort(key=lambda r: r.get("decided_at") or r.get("at") or "")
         for row in settled[:-KEEP_SETTLED] if len(settled) > KEEP_SETTLED else []:
+            self._keep_watermark(row)
             self.records.pop(row["id"], None)
+        if len(self.watermarks) > KEEP_WATERMARKS:
+            newest = sorted(self.watermarks.items(), key=lambda kv: kv[1])[-KEEP_WATERMARKS:]
+            self.watermarks = dict(newest)
         if self.path is None:
             return
-        body = json.dumps(list(self.records.values()), ensure_ascii=False, indent=1)
+        doc = {"requests": list(self.records.values()), "watermarks": self.watermarks}
+        body = json.dumps(doc, ensure_ascii=False, indent=1)
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with atomic.scratch(self.path) as tmp:
@@ -167,6 +207,9 @@ class TreeRequests:
             raise RequestError(400, "a tree request needs the session and the tree")
         with self._lock:
             if violation:
+                if self._filed_before(violation):
+                    return {"status": "pruned", "violations": [violation],
+                            "session": session, "tree": tree}, False
                 for row in self.records.values():
                     if violation in (row.get("violations") or ()):
                         return dict(row), False

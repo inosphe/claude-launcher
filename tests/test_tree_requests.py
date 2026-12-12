@@ -223,6 +223,58 @@ def test_a_daemon_restart_does_not_bring_a_settled_request_back(home, tmp_path):
     assert again["id"] != row["id"] and again["id"] in sess.shown[0]
 
 
+def _refusal(n):
+    return {"kind": "entry", "reason": "not-owner", "tree": f"/t/wt{n}", "owner": "s1",
+            "driver": "s2", "node": "branch-reuse", "instance": f"branch-reuse@{n}",
+            "at": f"2026-12-11T10:{n // 60:02d}:{n % 60:02d}+00:00",
+            "message": f"refused {n}"}
+
+
+def test_a_restart_after_pruning_does_not_bring_settled_requests_back(home, tmp_path):
+    """claunch-zf42r: more settled requests than KEEP_SETTLED prunes the oldest
+    rows and their violation keys. The run still holds those refusals, and the
+    clock reads them from the first again after a restart: none comes back."""
+    n = tree_requests.KEEP_SETTLED + 5
+    state = {"tree_violations": [_refusal(i) for i in range(n)]}
+    store = tree_requests.TreeRequests(path=tree_requests.path())
+    first = cflow2_clock.Cflow2Clock(FakeManager(FakeSession("s2")), poll=5,
+                                     probe_runner=None, threaded=False)
+    first.tree_requests = store
+    first._tree_cards(str(tmp_path), "s2", state, "s2")
+    for row in store.list():
+        store.reject(row["id"], decided_by="user")
+    assert len(store.list(pending_only=False)) == tree_requests.KEEP_SETTLED
+
+    sess = FakeSession("s2")
+    restarted = cflow2_clock.Cflow2Clock(FakeManager(sess), poll=5, probe_runner=None,
+                                         threaded=False)
+    restarted.tree_requests = tree_requests.TreeRequests(path=tree_requests.path())
+    restarted._tree_cards(str(tmp_path), "s2", state, "s2")
+    assert restarted.tree_requests.list() == []
+    assert sess.shown == []
+
+    # a refusal after the pruned ones is still a new request
+    state["tree_violations"].append(_refusal(n + 1))
+    restarted._tree_cards(str(tmp_path), "s2", state, "s2")
+    (again,) = restarted.tree_requests.list()
+    assert again["tree"] == f"/t/wt{n + 1}" and again["id"] in sess.shown[0]
+
+
+def test_the_pruned_refusal_record_is_bounded(home, monkeypatch):
+    """The watermarks are one entry per run, and only the newest KEEP_WATERMARKS
+    runs keep one: the file does not grow with the number of runs."""
+    monkeypatch.setattr(tree_requests, "KEEP_SETTLED", 1)
+    monkeypatch.setattr(tree_requests, "KEEP_WATERMARKS", 3)
+    store = tree_requests.TreeRequests(path=tree_requests.path())
+    for i in range(6):
+        row, _ = store.file(session="s2", tree=f"/t/{i}", owner="s1", reason="not-owner",
+                            violation=f"/r{i}|s2|n@{i}|2026-12-11T10:00:0{i}+00:00")
+        store.reject(row["id"], decided_by="user")
+    again = tree_requests.TreeRequests(path=tree_requests.path())
+    assert sorted(again.watermarks) == ["/r2|s2", "/r3|s2", "/r4|s2"]
+    assert len(again.list(pending_only=False)) == 1
+
+
 def test_without_a_store_the_card_is_the_refusal(home, tmp_path):
     sess = FakeSession("s2")
     clock = cflow2_clock.Cflow2Clock(FakeManager(sess), poll=5, probe_runner=None,
