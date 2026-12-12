@@ -763,8 +763,11 @@ class SessionManager:
         #: restore, resume) and the adopt of a surviving PTY. Registered by
         #: whoever has something queued for a session that was ended and has
         #: no terminal to type into (:mod:`claude_launcher.daemon.thread_notices`
-        #: is typed in from here).
-        self.launch_hooks: List[Callable[[Session], None]] = []
+        #: is typed in from here). :meth:`_flush_wake_messages` is the
+        #: manager's own, for the queue a pinned hold keeps.
+        self.launch_hooks: List[Callable[[Session], None]] = [
+            self._flush_wake_messages,
+        ]
         #: Called with the new incarnation after :meth:`respawn` /
         #: :meth:`respawn_async` -- a person's resume, a hold's wake, a
         #: delayed record's turn. The opening a session never received is
@@ -1808,6 +1811,32 @@ class SessionManager:
         self._input_flush_tasks.add(task)
         task.add_done_callback(self._input_flush_tasks.discard)
         return True
+
+    def _flush_wake_messages(self, session: Session) -> None:
+        """Launch hook: type the blocks a pinned hold kept queued.
+
+        :meth:`queue_message` keeps a block addressed to a pinned hold on the
+        name's FIFO and schedules no wake (claunch-aojyf.1). Nothing took it
+        off again: the drain lives inside the wake task, and a pinned hold
+        never starts one. A person's wake or respawn launches the session
+        through here, so this is where the queue reaches the terminal --
+        once, in arrival order, and never before the session is awake.
+
+        A wake task in flight already owns the FIFO and drains it itself;
+        leaving that name alone keeps one hand on it.
+        """
+        name = session.sdef.name
+        if name in self._wake_message_tasks:
+            return
+        queued = self._wake_messages.pop(name, None)
+        if not queued:
+            return
+        if session.exited:
+            # The launch did not take. Put them back for the next one.
+            self._wake_messages[name] = queued
+            return
+        for message in queued:
+            session.queue_delivery(message)
 
     def _run_launch_hooks(self, session: Session) -> None:
         """Tell :attr:`launch_hooks` a session is up: whatever was queued
@@ -3312,6 +3341,10 @@ class SessionManager:
         session.failed_at = None
         if hasattr(session, "delayed_at"):
             session.delayed_at = None
+        # A held record is being ended for real, so no launch will come to
+        # take a block a pinned hold kept waiting (claunch-aojyf.1). It is
+        # dropped with the hold, as it was before the queue kept it.
+        self._wake_messages.pop(name, None)
         self.note_state(session)          # hold/failed -> killed (claunch-tyuio)
         self._delayed_busy.discard(name)
         # A hold freed the program and the asker now ends the session, so
@@ -3457,9 +3490,15 @@ class SessionManager:
         """Keep notifications in arrival order across replacement staging."""
         session = self.get(name)
         if self.hold_pinned(name) and not is_manual_wake(by):
-            # Nothing queued for a pinned hold: a queue whose wake never
-            # comes would drop it anyway. The sender sees "not delivered".
-            return False
+            # A pinned hold is ended only by a person's wake or a respawn
+            # (claunch-oq0a8), so nothing schedules a wake here. The block
+            # is kept on the name's FIFO instead of being dropped: the
+            # launch hook (_flush_wake_messages) types it in once the person
+            # wakes the session, and until then nothing does (claunch-aojyf.1).
+            # This used to answer False and drop it, and a person who woke
+            # the session afterwards found nothing to read.
+            self._wake_messages.setdefault(name, []).append(text)
+            return True
         if not getattr(session, "held_at", None) and not self.message_restore_pending(name):
             if session.exited:
                 return False
@@ -3529,14 +3568,22 @@ class SessionManager:
 
     def wake_soon(self, name: str, *, by: str = "", deliver: str = "") -> bool:
         """Schedule :meth:`wake_async` from synchronous code on the loop, and
-        queue ``deliver`` into the woken session. Returns whether a wake was
-        scheduled (False when the record is not held or no loop is running)."""
+        queue ``deliver`` into the woken session. Returns whether the caller's
+        delivery was accepted -- a wake was scheduled, or (for a pinned hold,
+        which no automatic wake ends) the text was kept for the person's wake
+        (claunch-aojyf.1). False when there is nothing to schedule."""
         try:
             session = self.get(name)
         except ManagerError:
             return False
         if self.hold_pinned(name) and not is_manual_wake(by):
-            return False
+            if not deliver:
+                return False
+            # No wake is scheduled -- a queue whose wake never comes would
+            # have dropped it, which is exactly what happened (claunch-aojyf.1).
+            # queue_message keeps it on the name's FIFO and the launch hook
+            # types it in once a person wakes the session.
+            return self.queue_message(name, deliver, by=by)
         if deliver:
             # queue_message keeps it through a memory backoff (one wake task
             # waits it out); only a bare wake is skipped inside the wait.
