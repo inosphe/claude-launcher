@@ -1272,6 +1272,25 @@ def build_app(
                          daemon=True).start()
 
     board._serve_recover = _serve_recover
+
+    # The same recovery for a board read through the peer relay
+    # (claunch-dbrdd). A board no local reader asks for is only ever read by
+    # ``/peer/beads``, and before this its stuck serve was never restarted:
+    # every peer call waited ``CALL_TIMEOUT`` and answered 400.
+    def _relay_serve_timed_out(route, url):
+        _relay_serve_recover(_serve_recover, route, url)
+
+    from . import beads_relay as _beads_relay
+
+    _beads_relay.SERVE_TIMEOUT_HOOK = _relay_serve_timed_out
+
+    async def _drop_relay_hook(app_) -> None:
+        # The hook is module-wide; an app that is torn down (a test's, a
+        # restart's) must not leave a later relay call restarting through it.
+        if _beads_relay.SERVE_TIMEOUT_HOOK is _relay_serve_timed_out:
+            _beads_relay.SERVE_TIMEOUT_HOOK = None
+
+    app.on_cleanup.append(_drop_relay_hook)
     # Boards another daemon hosts (claunch-mfovj). The link lives on the mesh
     # manager, which is built above, so the board is handed its transport now
     # that both exist. A mesh double that is only a message sink has no link,
@@ -26893,6 +26912,22 @@ async def h_beads_serve_restart(request: web.Request) -> web.Response:
     state = await asyncio.to_thread(manager.restart, name, ref)
     _beads_views_changed(request.app)
     return json_response({"board": name, "serve": state.to_dict()})
+
+
+def _relay_serve_recover(recover, route, url) -> None:
+    """Hand a relay route's timed-out serve to ``recover(ref, url)``.
+
+    The ref is built from the route itself -- its board name and database,
+    the pair ``beads_relay.route_for`` resolved -- rather than looked up from
+    the route's directory: a ``beads.boards`` override outside a registered
+    workspace resolves by directory to a plain ref with another name, and the
+    recovery is keyed by name. ``ServeManager.start`` reads only ``ref.db``.
+    Whether to restart at all -- the URL still current, the last restart long
+    enough ago, none running -- is ``ServeManager.recover_wedged``'s to answer.
+    """
+    ref = beads_db.BoardRef(name=route.board, db=str(route.db),
+                            root=str(route.workspace))
+    recover(ref, url)
 
 
 def _beads_serve_manager(app):
