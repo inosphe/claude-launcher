@@ -24,7 +24,10 @@ holds the name, its role and its rooms to a single shrinking line — pinning
 which children are allowed to break the row, and that a tag may be
 abbreviated but never shrunk to a capsule with nothing in it — ``bulk_check`` on the
 rail's bulk bar — which of stop/resume/archive is offered on a given rail,
-and what each claims it would touch — ``killstate_check`` on the terminal's
+and what each claims it would touch — ``headbadgehold_check`` on the session
+header's status badge — which says `hold (pinned)` for the one hold no
+automatic wake ends, and leaves a plain hold, a delayed record and an unheld
+one reading as they always did — ``killstate_check`` on the terminal's
 kill action — immediate request feedback, the wind-down escalation action,
 the final exit wait, and API error recovery kept identical on desktop and
 mobile — ``sessionfilters_check`` on the
@@ -687,6 +690,7 @@ CHECKS = [
         "bulk_check.js",
         "cleanup_check.js",
         "killstate_check.js",
+        "headbadgehold_check.js",
         "handoff_check.js",
         "owed_check.js",
         "meshmessages_check.js",

@@ -24715,7 +24715,14 @@ function paintHeaderState(name, status, find = $, host = "session", opts = null)
   // (claunch-0j6gb.1); respawn is the way back.
   const delayed = held && !!record.delayed_at;
   const failed = exited && !held && !!record.failed_at;
-  const marker = delayed ? "delayed" : held ? "hold" : failed ? "failed" : paused ? "paused" : "";
+  // A pinned hold is a hold only a person's wake or respawn ends (claunch-oq0a8:
+  // no mesh message, notice, attach or restore queue reaches it). The badge is
+  // where a person asks "why did nothing arrive", so it says the same words the
+  // rail row already draws (railMetaText, `hold (pinned)`) rather than the
+  // plain `hold` every automatic wake also ends.
+  const pinned = held && !delayed && !!record.hold_pinned_at;
+  const marker = delayed ? "delayed" : pinned ? "hold (pinned)"
+    : held ? "hold" : failed ? "failed" : paused ? "paused" : "";
   const q = delayed && record.restore_queue;
   // A record on the restart axis leads the badge (claunch-fa83c.3). Two
   // reaches it: the row's own axis (draining/queued/waking/failed) and the
@@ -24736,13 +24743,19 @@ function paintHeaderState(name, status, find = $, host = "session", opts = null)
       badge.className = "badge starting delayed";
     } else {
       badge.textContent = q ? `queued ${q.rank}/${q.total}` : marker || status;
-      badge.className = `badge ${status}${held && !delayed ? " hold" : ""}${marker && marker !== "hold" ? ` ${marker}` : ""}`;
+      badge.className = `badge ${status}${held && !delayed ? " hold" : ""}${pinned ? " pinned" : ""}`
+        + `${marker && marker !== "hold" && !pinned ? ` ${marker}` : ""}`;
     }
     // The rail dot's grade in words (dotTitle): how many rows a busy session
     // moved in the last minute, how long an idle one has sat. Only when the
     // poll's record agrees with the socket's word, or the two would contradict.
-    badge.title = typeof dotTitle === "function" && record.status === status
-      ? dotTitle(record) : "";
+    // A pinned hold outranks the grade: it is the reason a message did not
+    // arrive, and the dot's "exited" would not say so.
+    badge.title = pinned
+      ? "hold (pinned) — nothing wakes this session but a person's wake or respawn; "
+        + "mesh messages, thread deliveries, notices and the restore queue do not reach it"
+      : typeof dotTitle === "function" && record.status === status
+        ? dotTitle(record) : "";
   }
   // Rebrief types into a live terminal; on an exited one there is nobody to
   // read it, so the button yields its spot to resume.
