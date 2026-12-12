@@ -207,12 +207,14 @@ class TreeRequests:
             raise RequestError(400, "a tree request needs the session and the tree")
         with self._lock:
             if violation:
-                if self._filed_before(violation):
-                    return {"status": "pruned", "violations": [violation],
-                            "session": session, "tree": tree}, False
+                # The records first: a request still pending may sit behind its
+                # run's watermark once a later refusal of that run was pruned.
                 for row in self.records.values():
                     if violation in (row.get("violations") or ()):
                         return dict(row), False
+                if self._filed_before(violation):
+                    return {"status": "pruned", "violations": [violation],
+                            "session": session, "tree": tree}, False
             for row in self.records.values():
                 if (row.get("status") == PENDING and row.get("session") == session
                         and row.get("tree") == tree):

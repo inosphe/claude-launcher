@@ -260,6 +260,34 @@ def test_a_restart_after_pruning_does_not_bring_settled_requests_back(home, tmp_
     assert again["tree"] == f"/t/wt{n + 1}" and again["id"] in sess.shown[0]
 
 
+def test_a_pending_request_comes_back_after_later_ones_are_pruned(home, tmp_path):
+    """claunch-xixdr: in one run, refusal 0 stays pending while later refusals
+    are settled and pruned, so the run's watermark passes refusal 0's time.
+    After a restart refusal 0 still finds its pending request and its card
+    comes back; the settled ones still do not."""
+    n = tree_requests.KEEP_SETTLED + 5
+    state = {"tree_violations": [_refusal(i) for i in range(n)]}
+    store = tree_requests.TreeRequests(path=tree_requests.path())
+    first = cflow2_clock.Cflow2Clock(FakeManager(FakeSession("s2")), poll=5,
+                                     probe_runner=None, threaded=False)
+    first.tree_requests = store
+    first._tree_cards(str(tmp_path), "s2", state, "s2")
+    pending = next(r for r in store.list() if r["tree"] == "/t/wt0")
+    for row in store.list():
+        if row["id"] != pending["id"]:
+            store.reject(row["id"], decided_by="user")
+    assert store.watermarks, "the later refusals were pruned into a watermark"
+
+    sess = FakeSession("s2")
+    restarted = cflow2_clock.Cflow2Clock(FakeManager(sess), poll=5, probe_runner=None,
+                                         threaded=False)
+    restarted.tree_requests = tree_requests.TreeRequests(path=tree_requests.path())
+    restarted._tree_cards(str(tmp_path), "s2", state, "s2")
+    (still,) = restarted.tree_requests.list()
+    assert still["id"] == pending["id"]
+    assert len(sess.shown) == 1 and pending["id"] in sess.shown[0]
+
+
 def test_the_pruned_refusal_record_is_bounded(home, monkeypatch):
     """The watermarks are one entry per run, and only the newest KEEP_WATERMARKS
     runs keep one: the file does not grow with the number of runs."""
