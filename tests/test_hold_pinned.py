@@ -371,6 +371,42 @@ def test_the_hold_being_dropped_settles_what_it_kept(home, tmp_path):
         "a thread notice"], "the exited-session notice was settled with the hold"
 
 
+def test_clearing_the_record_settles_what_its_hold_kept(home, tmp_path):
+    """``clear()`` is the third way a held record goes away, and it leaked.
+
+    ``remove`` and ``archive`` reach ``unhold``, which settles the blocks a
+    pinned hold kept. ``clear`` deletes the record from the dict directly, so
+    before this the journal kept them queued — and a hand-given name may be
+    reused (``_reserve``: a cleared session's directory does not stop a person
+    from reusing their own name), so the next session of that name would have
+    its launch hook type in a block nothing meant for it. Found in review
+    (s7540-a, th-a1531e m-98a0e17b) with a reproduction against the real
+    manager.
+    """
+    mgr = _manager()
+    add_dead(mgr, "cleared1", held_at=HELD_AT, hold_pinned_at=HELD_AT)
+    assert mgr.queue_message("cleared1", "kept for the person", by="thread") is True
+    assert thread_notices.queue("cleared1", "t1:m1", "a thread notice") is True
+    assert len(thread_notices.pending("cleared1")) == 2
+
+    assert mgr.clear() == ["cleared1"]
+    # The hold's block is settled; the exited-session notice keeps its own
+    # contract, as it does through ``unhold``.
+    assert [r["text"] for r in thread_notices.pending("cleared1")] == [
+        "a thread notice"], "the hold's block survived a clear"
+
+
+def test_clear_with_logs_takes_the_journal_with_the_directory(home, tmp_path):
+    """``logs=True`` removes the session directory, journal included."""
+    mgr = _manager()
+    add_dead(mgr, "cleared2", held_at=HELD_AT, hold_pinned_at=HELD_AT)
+    assert mgr.queue_message("cleared2", "kept for the person", by="thread") is True
+    assert thread_notices.path("cleared2").exists()
+
+    assert mgr.clear(logs=True) == ["cleared2"]
+    assert not thread_notices.path("cleared2").exists()
+
+
 def test_the_mesh_pass_leaves_a_pinned_recipient_held(home, tmp_path):
     async def run():
         mgr = _manager()

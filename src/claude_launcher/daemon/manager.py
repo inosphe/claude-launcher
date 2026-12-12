@@ -4130,6 +4130,15 @@ class SessionManager:
         ancestors-first (shallowest depth first, measured before anything is
         deleted) so a chain of cleared records passes its live grandchildren
         all the way up to the first session that survives the clear.
+
+        A pinned hold's kept blocks are settled here too (claunch-aojyf.1.1).
+        They live in the session's journal, which is a file: dropping the
+        record alone would leave them queued for whatever session next holds
+        that name, and a hand-given name may be reused (see :meth:`_reserve`).
+        The other two ways a held record goes away reach :meth:`unhold`, which
+        settles them; this one deletes the record directly and did not.
+        ``logs`` deletes the session directory, which takes the journal with
+        it.
         """
         spared = set(keep)
         names = [
@@ -4146,6 +4155,8 @@ class SessionManager:
             line_sync.forget(name)
             if logs:
                 shutil.rmtree(paths.session_dir(name), ignore_errors=True)
+            else:
+                thread_notices.drop(name)
         # A clear that drops every exited record legitimately empties the set;
         # let this persist prune the store to empty past the empty-snapshot
         # guard, which otherwise keeps an unasked-for empty write from erasing.
