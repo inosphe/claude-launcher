@@ -34176,18 +34176,30 @@ function syncMobileBars() {
   // status for its controls. The same holds for every word setStatusBadge
   // puts over an exited record — `delayed` and `failed` too (claunch-dba28):
   // left unfolded, a failed record lost resume and offered pause here while
-  // the header offered resume and kill.
-  const marker = ["paused", "hold", "delayed", "failed"].includes(status) ? status : "";
-  if (marker) status = "exited";
+  // the header offered resume and kill. The table below adds `hold (pinned)`
+  // (claunch-aojyf review): left out, a pinned hold was read as a live status
+  // and hid resume, the one move it needs.
+  // Kept inside the function so a harness that slices just this function runs.
+  const dead = ["paused", "hold (pinned)", "hold", "delayed", "failed"];
+  const word = dead.includes(status) ? status : "";
+  // The dot's marker is the state under the word, not the word: a pinned hold
+  // is a hold here, and "hold (pinned)" is not a class token (a space in one
+  // throws InvalidCharacterError on a real DOMTokenList).
+  const marker = word === "hold (pinned)" ? "hold" : word;
+  if (word) status = "exited";
   dot.className = sess && typeof dotClassOf === "function"
     ? dotClassOf(sess, status) : `dot ${status}`;
   if (marker) dot.classList.add(marker);
   dot.classList.toggle("hidden", !has);
   const badge = $("m-status");
-  badge.textContent = marker || status;
+  badge.textContent = word || status;
   // A delayed record is a hold the restore queue owns, and the header's
-  // badge carries both words — so the hold colour reaches this one too.
-  badge.className = `badge ${status}${marker === "delayed" ? " hold" : ""}${marker ? " " + marker : ""}`;
+  // badge carries both words — so the hold colour reaches this one too. A
+  // pinned hold takes `pinned` for the same reason: the header is red there
+  // (`.badge.exited.hold.pinned`) and a phone bar in the plain hold's amber
+  // would be the one place the two states looked alike (claunch-aojyf review).
+  badge.className = `badge ${status}${marker === "delayed" ? " hold" : ""}`
+    + `${marker ? " " + marker : ""}${word === "hold (pinned)" ? " pinned" : ""}`;
   badge.classList.toggle("hidden", !has);
   // Mirrors of the hidden header's buttons — see the click handlers below.
   $("m-resume").classList.toggle("hidden", status !== "exited");
