@@ -229,12 +229,11 @@ def test_the_displayed_command_is_one_the_cli_accepts(monkeypatch):
     refuses. (It was ``_require_br`` until claunch-0p37f moved that check
     below the remote-board refusal.)
 
-    **This test is RED on purpose until claunch-w7s0y lands.**
-    ``init_workspace`` currently declares only ``--workspace`` and ``--json``
-    and raises ``init --workspace takes no other options`` for anything else,
-    so ``--shared-server`` is refused. w7s0y is the change that makes the
-    parser accept it; this issue is stacked behind that one, and this test is
-    where the order is enforced — a red test instead of a note in a brief.
+    ``init_workspace`` accepts ``--shared-server`` (claunch-w7s0y added it to
+    the parser), and its option check still raises ``init --workspace takes
+    no other options`` for any flag it does not declare. A displayed command
+    that carries such a flag stops at that ``BeadsError`` and never reaches
+    the sentinel.
     """
     import shlex
 
