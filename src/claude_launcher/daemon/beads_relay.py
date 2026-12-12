@@ -52,7 +52,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import quote, urlencode, urlsplit
 
-from .. import beads_db, cli_beads, store, workspaces
+from .. import beads_db, cli_beads, file_carry, store, workspaces
 
 log = logging.getLogger(__name__)
 
@@ -475,7 +475,8 @@ OPERATIONS = {
 #: one fixed shape (``comments <id> --json``), nothing else from the caller.
 #: It is a READ: :func:`is_write` says no, so :func:`route_for` checks it
 #: against ``allow_boards`` and never against ``allow_writes``.
-CLI_OPERATIONS = frozenset({"comments.list", "show.many", "ready.parent", "dep.remove"})
+CLI_OPERATIONS = frozenset({"comments.list", "show.many", "ready.parent", "dep.remove",
+                            "export.rows"})
 
 #: The rest of :data:`CLI_OPERATIONS` (claunch-9t9bt): the milestone commands'
 #: board calls, carried in a constant number of round trips.
@@ -496,6 +497,16 @@ CLI_OPERATIONS = frozenset({"comments.list", "show.many", "ready.parent", "dep.r
 #:   ``--actor`` in the argv, where bd records it in the board's history.
 #:   ``bd serve`` 1.3.4 has no dependency-remove route.
 #:
+#: - ``export.rows {}`` (claunch-xd5bn) -- ``bd export -o <file> --json``,
+#:   the shape the board call policy allows for export, with ``<file>`` a
+#:   temporary file of THIS host's (:func:`file_carry.produce`). The answer
+#:   is the file's bytes (:func:`file_carry.pack`: ``content``, ``encoding``,
+#:   ``bytes``, ``sha256``); the caller writes them to the path it chose.
+#:   The caller sends no key at all, so no path or flag of its reaches bd.
+#:   A READ: export changes nothing on the board (``daemon.beads``'s read
+#:   verbs), and it runs the host's bd directly, so it answers while
+#:   ``bd serve`` is down.
+#:
 #: The argv is fixed here for each operation; the caller supplies ids only.
 SHOW_MANY_MAX = 100
 SHOW_MANY_FLAGS = ("--include-dependents", "--brief-deps", "--include-comments")
@@ -508,6 +519,7 @@ CLI_KEYS = {
     "show.many": ("ids",),
     "ready.parent": ("parent",),
     "dep.remove": ("issue", "depends_on", "actor"),
+    "export.rows": (),
 }
 
 #: ``(argv, cwd) -> (code, stdout, stderr)`` for :data:`CLI_OPERATIONS`.
@@ -662,6 +674,8 @@ class BoardRoute:
                 f"{operation} carries no key {', '.join(stray)} "
                 f"(it carries: {', '.join(allowed)})",
             )
+        if operation == "export.rows":
+            return self._export_rows()
         words = self._cli_words(operation, payload)
         argv = [cli_beads.BINARY, "--db", self.db, *words, "--json"]
         shown = words[2:] if words[:1] == ["--actor"] else words
@@ -687,6 +701,28 @@ class BoardRoute:
             doc.get("comments") or doc.get("items") or doc.get("issues") or []
             if isinstance(doc, dict) else [])
         return {"items": [r for r in rows if isinstance(r, dict)]}
+
+    def _export_rows(self) -> dict:
+        """``export.rows``: the whole board as one file, carried in the answer.
+
+        The argv is the one ``milestone.CliBoard.export_rows`` runs locally
+        (``export -o <file> --json``), the file is this host's own
+        temporary one, and the answer is :func:`file_carry.pack` of it."""
+        argv = [cli_beads.BINARY, "--db", self.db, "export", "-o", file_carry.OUT,
+                "--json"]
+        runner = CLI_RUNNER or _run_cli
+        try:
+            code, out, err, data = file_carry.produce(argv, str(self.workspace), runner)
+        except file_carry.CarryError as exc:
+            raise RelayError("refused", f"bd export: {exc}") from None
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RelayError("unreachable", f"bd export: {exc}") from None
+        if code != 0:
+            said = strip_wire((err or out or "").strip())[:300]
+            raise RelayError("refused", f"bd export answered {code}: {said}")
+        if not data.strip():
+            raise RelayError("refused", "bd export wrote no rows")
+        return file_carry.pack(data)
 
     @staticmethod
     def _cli_words(operation: str, payload: dict) -> list:

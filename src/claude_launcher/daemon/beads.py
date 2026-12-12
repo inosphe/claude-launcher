@@ -2721,6 +2721,8 @@ class RemoteBackend:
             doc = await self._list_local_order(rest)
         elif head == "dep" and rest[:1] == ["list"]:
             doc = await self._dep_list(rest[1:])
+        elif head == "export":
+            doc = await self._export(rest)
         elif head == "comments" and rest[:1] != ["add"]:
             # ``bd comments <id> --json`` prints a bare list; the relay
             # answers ``{"items": [...]}``. Handed back as the list, so the
@@ -3125,7 +3127,20 @@ class RemoteBackend:
     #: The operations claunch-9t9bt added on the board host. A host that runs
     #: older code refuses them by name; that refusal is turned into "upgrade
     #: the host" here rather than answered with a per-issue fallback.
-    NEW_OPERATIONS = ("show.many", "ready.parent", "dep.remove")
+    NEW_OPERATIONS = ("show.many", "ready.parent", "dep.remove", "export.rows")
+
+    async def _export(self, rest: List[str]) -> dict:
+        """``export -o <file>``: the whole board, as ``export.rows`` answers
+        it (claunch-xd5bn) -- the file's bytes, packed by
+        :func:`file_carry.pack`.
+
+        The ``-o`` path is the CALLER's, on the caller's disk: it is checked
+        for shape and never sent, so nothing the caller names reaches the
+        host's bd. The caller (``cli_beads``) writes the bytes there."""
+        words = ["export", *rest]
+        if cli_beads.export_target(rest) is None:
+            raise self._refuse(words, "export takes `-o <file>` only")
+        return await self._new_op("export.rows", {})
 
     async def _new_op(self, op: str, payload: dict) -> dict:
         try:

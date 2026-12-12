@@ -278,19 +278,66 @@ def test_the_board_reads_publish_worktree_and_build_start_from(remote):
     assert remote["launched"] == [] and daemon.posts
 
 
-def test_a_remote_board_refuses_the_export_and_the_reads_cross_the_relay(remote):
-    """claunch-nczcp: the Fleet status reads a large milestone by one export
-    (``_Snapshot.load_board``). A board beads.remote hosts has no export --
-    it is a local database read -- so the snapshot says so and every read
-    goes over the relay as before, never to the checkout's own copy."""
+def test_a_remote_board_reads_the_whole_board_by_one_export(remote):
+    """claunch-xd5bn: the Fleet status reads a large milestone by one export
+    (``_Snapshot.load_board``, claunch-nczcp). On a board beads.remote hosts
+    the export crosses the relay as ONE ``export.rows`` trip: the host
+    exports into its own temporary file, the bytes come back, and the
+    command line writes them to CliBoard's ``-o`` file here -- no show
+    bundle follows, and the checkout's own copy is never read."""
     fb, host, daemon = remote["use"](milestone_board())
+    board = cli_milestone._board(argparse.Namespace(board=None))
+    snap = milestone._snapshot(board)
+    assert snap.load_board() is True
+    assert milestone.find_epic(snap, NAME)["id"] == "E"
+    assert [r["id"] for r in milestone.scope_rows(snap, NAME)] == ["s1", "s2", "s3"]
+    assert host.trips == ["export.rows"] and host.exports == 1
+    assert all(p["args"][:2] == ["export", "-o"] for p in daemon.posts)
+    assert remote["launched"] == []
+    assert (remote["root"] / ".beads" / "beads.db").read_bytes() == b"local"
+
+
+def _scope_reads_without_export(remote):
+    fb, host, daemon = remote["state"]["fb"], remote["state"]["host"], remote["state"]["daemon"]
     board = cli_milestone._board(argparse.Namespace(board=None))
     snap = milestone._snapshot(board)
     assert snap.load_board() is False
     assert milestone.find_epic(snap, NAME)["id"] == "E"
     assert [r["id"] for r in milestone.scope_rows(snap, NAME)] == ["s1", "s2", "s3"]
-    assert remote["launched"] == [] and daemon.posts
+    assert "show.many" in host.trips, host.trips
+    assert remote["launched"] == []
     assert (remote["root"] / ".beads" / "beads.db").read_bytes() == b"local"
+
+
+def test_an_old_host_falls_back_to_the_show_bundles(remote, monkeypatch):
+    """A host on code before claunch-xd5bn refuses ``export.rows`` by name.
+    The snapshot says it could not load the board and reads the scopes by
+    show bundles over the relay, as before."""
+    fb, host, daemon = remote["use"](milestone_board())
+    real = cli_beads.call_policy_operation_reason
+    monkeypatch.setattr(
+        cli_beads, "call_policy_operation_reason",
+        lambda op: (f"{op!r} is not one of the board operations claunch calls (18 allowed)"
+                    if op == "export.rows" else real(op)))
+    _scope_reads_without_export(remote)
+    assert host.exports == 0
+
+
+@pytest.mark.parametrize("failure", ["timed out after 30s", "answer over the relay's limit"])
+def test_a_failed_export_trip_falls_back_to_the_show_bundles(remote, failure):
+    """An export answer that does not arrive (the relay's 30 s, a size the
+    relay server refuses) ends that one call; the snapshot reads by show
+    bundles and the scopes come out the same."""
+    fb, host, daemon = remote["use"](milestone_board())
+    link = host.link
+
+    async def failing(machine, path, body):
+        if body["op"] == "export.rows":
+            host.trips.append(body["op"])
+            raise RuntimeError(f"relay: {failure}")
+        return await link(machine, path, body)
+    daemon.backend._transport = failing
+    _scope_reads_without_export(remote)
 
 
 # --------------------------------------------------------------------------- #

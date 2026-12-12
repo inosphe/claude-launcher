@@ -2991,6 +2991,76 @@ def test_a_board_behind_the_relay_never_exports(tmp_path):
     assert Board.calls and all(argv[0] == "show" for argv in Board.calls)
 
 
+def test_a_remote_root_on_the_real_board_sends_no_export_over_the_relay(tmp_path, monkeypatch):
+    """claunch-xd5bn gave the remote backend an ``export`` (``export.rows``,
+    the packed bytes answered to the CLI, nothing written to ``-o``). The
+    corpus reads a remote root with show batches only: the ``transport_for``
+    it asks is the real board's, and the relay sees no ``export.rows`` trip
+    however many issues changed -- a pass would otherwise carry the whole
+    board and then read an empty file."""
+    from claude_launcher import beads_db
+    from claude_launcher.daemon import beads as beads_mod
+
+    root = tmp_path / "repo"
+    monkeypatch.setattr(beads_db, "configured",
+                        lambda n, doc=None: str(root / ".beads" / "beads.db"))
+    trips = []
+
+    async def link(machine, path, body):
+        trips.append(body.get("op") if isinstance(body, dict) else body)
+        return {"has_more": False, "items": []}
+
+    class _Local:
+        transport = "local"
+
+        async def run(self, argv, cwd):
+            raise AssertionError(f"a remote root reached local bd: {argv}")
+
+        async def exists(self, ref):
+            return False
+
+        async def ensure(self, beads_dir):
+            return False
+
+        def available(self):
+            return True
+
+        async def capabilities(self):
+            return set()
+
+    board = beads_mod.Board(None, root_for=lambda cwd: root, backend=_Local(),
+                            remote_for=lambda name: "host", remote_transport=link)
+    monkeypatch.setattr(board, "_remote_for", lambda name: "host")
+    assert board.transport_for(root) == "remote"
+
+    rows = _many_rows(search_anything.EXPORT_MIN)
+    sent = []
+
+    async def br(r, args):
+        sent.append(list(args))
+        return await board.br(r, args)
+
+    async def issues(r):
+        return [dict(x) for x in rows]
+
+    async def resolve(cwd, verdicts=None):
+        return root
+
+    service = SimpleNamespace(manager=None, known_roots=lambda: [root], resolve_root=resolve,
+                              config=lambda: {"index_comments": True},
+                              _root_dir=tmp_path / "rag",
+                              board=SimpleNamespace(issues=issues, br=br,
+                                                    transport_for=board.transport_for))
+    obs = SimpleNamespace(load_session=lambda n: {"events": [], "summary": ""},
+                          reports=SimpleNamespace(rows=lambda n: []),
+                          session_events=SimpleNamespace(rows=lambda s: []))
+    asyncio.run(search_anything.Corpus(service, obs).docs())
+
+    assert sent and all(argv[0] == "show" for argv in sent)
+    assert "export.rows" not in trips
+    assert not (tmp_path / "rag" / "export").exists()
+
+
 def test_an_export_read_without_comments_keeps_that_shape(tmp_path):
     """``rag.index_comments`` off: the export carries comments anyway, and the
     corpus drops them so the board's records stay of one shape."""
