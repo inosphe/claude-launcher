@@ -371,6 +371,8 @@ def _dispatch_peer(mm: MeshManager, path: str, body: dict) -> dict:
         return mm.peer_ops_file_accept(
             body["mesh"], body["machine"], body["token"],
             body.get("session") or "", body.get("path") or "", body.get("max_bytes"),
+            offset=body.get("offset"), length=body.get("length"),
+            size=body.get("size"), mtime_ns=body.get("mtime_ns"),
         )
     if path == "/peer/ops/git":
         return mm.peer_ops_git_accept(
@@ -750,3 +752,207 @@ def test_format_delivery_marks_the_sender_machine():
     assert block.count("machine:") == 2
     # a caller that asks nothing gets the block it always got
     assert "machine:" not in format_delivery("m", "bob", msgs)
+
+
+# --------------------------------------------------------------------------- #
+# peer_file: shared transfer fields and save_to (claunch-xd5bn.1)
+# --------------------------------------------------------------------------- #
+import hashlib  # noqa: E402
+
+from claude_launcher import file_carry  # noqa: E402
+from claude_launcher.daemon import paths  # noqa: E402
+
+PEER_FILE_FIELDS = {"path", "size", "content", "truncated", "sha256", "encoding"}
+
+
+def test_read_file_keeps_its_fields_and_adds_the_sent_bytes(tmp_path):
+    (tmp_path / "f.txt").write_bytes(b"0123456789")
+    whole = mesh_ops.read_file(str(tmp_path), "f.txt")
+    cut = mesh_ops.read_file(str(tmp_path), "f.txt", max_bytes=4)
+    for out in (whole, cut):
+        assert PEER_FILE_FIELDS <= set(out)
+        assert out["size"] == 10
+        assert out["sha256"] == hashlib.sha256(b"0123456789").hexdigest()
+    assert (whole["bytes"], whole["content_sha256"]) == (10, whole["sha256"])
+    # a cut answer: sha256 is the whole file's, content_sha256 the four bytes'
+    assert cut["truncated"] is True and cut["bytes"] == 4
+    assert cut["content_sha256"] == hashlib.sha256(b"0123").hexdigest()
+    assert cut["content_sha256"] != cut["sha256"]
+
+
+def test_a_cut_peer_file_answer_is_never_written_as_the_file(tmp_path):
+    """The shared check reads ``sha256`` as the carried bytes' digest; a cut
+    peer_file answer's ``sha256`` is the whole file's, so it is refused."""
+    (tmp_path / "f.txt").write_bytes(b"x" * 100)
+    cut = mesh_ops.read_file(str(tmp_path), "f.txt", max_bytes=10)
+    with pytest.raises(file_carry.CarryError):
+        file_carry.unpack(dict(cut, bytes=cut["bytes"]))
+
+
+def test_read_chunk_keeps_the_sandbox(tmp_path):
+    (tmp_path / "in").mkdir()
+    (tmp_path / "out.txt").write_text("secret", encoding="utf-8")
+    with pytest.raises(OpsError, match="outside"):
+        mesh_ops.read_chunk(str(tmp_path / "in"), "../out.txt", 0, 0)
+    with pytest.raises(OpsError, match="past the end"):
+        (tmp_path / "in" / "a").write_bytes(b"abc")
+        mesh_ops.read_chunk(str(tmp_path / "in"), "a", 4, 0)
+
+
+BIG = (bytes(range(256)) * 4096) + b"tail"      # 1 MiB + 4, binary
+
+
+def _big_file(tmp_path, session="sa"):
+    (tmp_path / f"cwd_{session}" / "big.bin").write_bytes(BIG)
+
+
+def test_save_to_fetches_a_file_over_the_inline_cap_across_the_link(home, tmp_path, monkeypatch):
+    _register_py_harness()
+    calls = []
+    sent = []
+    monkeypatch.setattr(file_carry, "CHUNK_MAX", 300_000)
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        _big_file(tmp_path)
+        inner = mm_b.peer_transport
+
+        async def spy(machine, path, body):
+            sent.append(dict(body))
+            return await inner(machine, path, body)
+
+        mm_b.peer_transport = spy
+        out = await mm_b.ops_file("m", "sb", "alice", "big.bin", save_to="got/big.bin")
+        dest = tmp_path / "cwd_sb" / "got" / "big.bin"
+        assert dest.read_bytes() == BIG
+        assert out["saved_to"] == str(dest.resolve())
+        assert out["size"] == len(BIG)
+        assert out["sha256"] == hashlib.sha256(BIG).hexdigest()
+        assert "content" not in out and out["machine"] == "pcA"
+        assert out["chunks"] == 4
+        # the relay carried the host's path and read positions -- never the
+        # caller's save_to or any path of the caller's machine
+        assert len(sent) == 5
+        for body in sent:
+            assert "save_to" not in body
+            assert all("got" not in str(v) and "cwd_sb" not in str(v)
+                       for v in body.values())
+        # without save_to the inline read is still cut at 1 MiB
+        inline = await mm_b.ops_file("m", "sb", "alice", "big.bin",
+                                     max_bytes=10 * 1024 * 1024)
+        assert inline["truncated"] is True
+        assert inline["bytes"] == mesh_ops.FILE_HARD_MAX
+        # a local member's file goes through the same pieces, no peer call
+        n = len(calls)
+        local = await mm_a.ops_file("m", "sa", "alice", "big.bin", save_to="copy.bin")
+        assert (tmp_path / "cwd_sa" / "copy.bin").read_bytes() == BIG
+        assert local["machine"] == "pcA" and len(calls) == n
+        await mm_a.shutdown()
+        await mm_b.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_save_to_must_stay_in_the_callers_own_space(home, tmp_path):
+    _register_py_harness()
+    calls = []
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        n = len(calls)
+        for bad in ("../cwd_sx/stolen", str(tmp_path / "elsewhere.bin"), "."):
+            with pytest.raises(MeshError, match="outside|directory"):
+                await mm_b.ops_file("m", "sb", "alice", "README.md", save_to=bad)
+        assert len(calls) == n                      # refused before any request
+        assert not (tmp_path / "elsewhere.bin").exists()
+        # the session's scratch directory is the other allowed place
+        scratch = paths.session_scratch_dir("sb")
+        out = await mm_b.ops_file("m", "sb", "alice", "README.md",
+                                  save_to=str(scratch / "readme.txt"))
+        assert (scratch / "readme.txt").read_text(encoding="utf-8") == "hello from sa\n"
+        assert out["saved_to"] == str((scratch / "readme.txt").resolve())
+        await mm_a.shutdown()
+        await mm_b.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_save_to_over_the_total_cap_writes_nothing(home, tmp_path, monkeypatch):
+    _register_py_harness()
+    calls = []
+    monkeypatch.setattr(file_carry, "TOTAL_MAX", 1000)
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        _big_file(tmp_path)
+        with pytest.raises(MeshError, match="over the 1000-byte limit"):
+            await mm_b.ops_file("m", "sb", "alice", "big.bin", save_to="big.bin")
+        assert sorted(p.name for p in (tmp_path / "cwd_sb").iterdir()) == ["README.md"]
+        await mm_a.shutdown()
+        await mm_b.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_save_to_from_an_old_host_asks_for_an_upgrade(home, tmp_path):
+    """A host before claunch-xd5bn.1 ignores the offset and answers an
+    inline read; the caller writes nothing and names the upgrade."""
+    _register_py_harness()
+    calls = []
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        _big_file(tmp_path)
+
+        async def old_host(machine, path, body):
+            assert path == "/peer/ops/file"
+            return mm_a.peer_ops_file_accept(
+                body["mesh"], body["machine"], body["token"],
+                body.get("session") or "", body.get("path") or "", body.get("max_bytes"),
+            )
+
+        mm_b.peer_transport = old_host
+        with pytest.raises(MeshError, match="upgrade the host"):
+            await mm_b.ops_file("m", "sb", "alice", "big.bin", save_to="big.bin")
+        assert sorted(p.name for p in (tmp_path / "cwd_sb").iterdir()) == ["README.md"]
+        await mm_a.shutdown()
+        await mm_b.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_save_to_round_trip_timeout_leaves_no_file(home, tmp_path, monkeypatch):
+    """A relay round trip that times out (peer_http's 30 s) mid-transfer
+    ends the fetch with an error and removes the temporary file."""
+    _register_py_harness()
+    calls = []
+    monkeypatch.setattr(file_carry, "CHUNK_MAX", 300_000)
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        _big_file(tmp_path)
+        inner = mm_b.peer_transport
+
+        async def slow(machine, path, body):
+            if body.get("offset"):
+                raise asyncio.TimeoutError()
+            return await inner(machine, path, body)
+
+        mm_b.peer_transport = slow
+        with pytest.raises(asyncio.TimeoutError):
+            await mm_b.ops_file("m", "sb", "alice", "big.bin", save_to="out/big.bin")
+        assert list((tmp_path / "cwd_sb" / "out").iterdir()) == []
+        await mm_a.shutdown()
+        await mm_b.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())

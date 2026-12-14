@@ -170,6 +170,12 @@ def read_file(cwd: str, path: str, *, max_bytes: Optional[int] = None) -> dict:
     ``sha256`` is over the WHOLE file even when the content was cut, so the
     reader can tell "same file" from "same prefix", and ``encoding`` is
     ``utf-8`` or ``base64`` (binary content is not typed into a terminal).
+
+    Two fields are added in the shared transfer shape (claunch-xd5bn.1,
+    file_carry) and the six above keep their names and meaning: ``bytes``,
+    the length of what ``content`` carries, and ``content_sha256``, the digest
+    of those bytes. When ``truncated`` they differ from ``size`` and
+    ``sha256``, which is how a reader knows the content is not the file.
     """
     limit = FILE_DEFAULT_MAX if not max_bytes else min(int(max_bytes), FILE_HARD_MAX)
     if limit <= 0:
@@ -200,7 +206,36 @@ def read_file(cwd: str, path: str, *, max_bytes: Optional[int] = None) -> dict:
         "truncated": len(raw) > limit,
         "sha256": digest,
         "encoding": encoding,
+        "bytes": len(cut),
+        "content_sha256": hashlib.sha256(cut).hexdigest(),
     }
+
+
+def read_chunk(cwd: str, path: str, offset, length, *, size=None,
+               mtime_ns=None) -> dict:
+    """One piece of a file under ``cwd`` for a chunked fetch (claunch-xd5bn.1).
+
+    The path rule is :func:`read_file`'s (the sandbox); the piece rules --
+    offset and length as read positions only, the per-piece cap, the
+    changed-file refusal -- are ``file_carry.read_chunk``'s. Answers its
+    result plus the cwd-relative ``path``.
+    """
+    from .. import file_carry
+
+    target = _sandbox(cwd, path)
+    if target.is_dir():
+        raise OpsError(f"{path!r} is a directory")
+    if not target.is_file():
+        raise OpsError(f"{path!r} does not exist")
+    try:
+        answer = file_carry.read_chunk(str(target), offset, length,
+                                       size=size, mtime_ns=mtime_ns)
+    except file_carry.CarryError as exc:
+        raise OpsError(str(exc)) from None
+    except OSError as exc:
+        raise OpsError(f"cannot read {path!r}: {exc}") from None
+    answer["path"] = target.relative_to(Path(cwd).resolve()).as_posix()
+    return answer
 
 
 # --------------------------------------------------------------------------- #

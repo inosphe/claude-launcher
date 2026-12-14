@@ -294,7 +294,10 @@ beads.remote 가 다른 머신으로 보내는 보드도 export 한 번으로 �
 자기 임시 파일에 export 한 뒤 그 파일의 바이트를 응답에 담는다(`file_carry.pack`: 내용, 바이트 수,
 sha256). 요청 쪽은 바이트 수와 sha256 을 확인한 뒤 `-o` 경로에 쓴다. `-o` 경로는 relay 를 건너가지
 않고, 보관 쪽은 호출자에게서 인자를 받지 않는다. 한 응답의 상한은 64 MiB(`file_carry.MAX_BYTES`)
-이고, 시간 상한은 보관 쪽 `bd` 20 s 와 relay 왕복 30 s 다.
+이고, 시간 상한은 보관 쪽 `bd` 20 s 와 relay 왕복 30 s 다. 이 응답은 `peer_file` 과 같은 공용
+전송 형식(형식 버전 `format`)이며, 형식과 분할 전송 규칙은
+[mesh-design.md의 「Moving a whole file」](mesh-design.md#moving-a-whole-file-across-the-relay-claunch-xd5bn1)
+에 있다. `export.rows` 는 분할하지 않고 한 응답으로 둔다.
 
 다음 경우에는 export 를 쓰지 않고 종전의 `show` 묶음 읽기로 돌아간다(`load_board` 가 False).
 상태 계산은 실패하지 않는다.

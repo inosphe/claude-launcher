@@ -186,7 +186,12 @@ TOOLS = [
             "that session's checkout; the reply carries the content (cut at "
             "max_bytes, default 64K), its size, whether it was truncated, and "
             "the sha256 of the WHOLE file, and the member/session/machine it "
-            "resolved to. Name the member by handle OR by session name — "
+            "resolved to. To get a file larger than the inline cap, give "
+            "save_to: the whole file (up to 1 GiB) is fetched in pieces and "
+            "written to that path on YOUR machine (under your working "
+            "directory or $CLAUNCH_SCRATCH), and the reply carries only "
+            "saved_to, size and sha256 — no content. "
+            "Name the member by handle OR by session name — "
             "the daemon to route to comes from the member row. Read-only. "
             "You must be connected to that member in the mesh (see "
             "'members' -> reachable)."
@@ -210,6 +215,15 @@ TOOLS = [
                 "max_bytes": {
                     "type": "number",
                     "description": "cut the content after this many bytes (default 65536, max 1048576)",
+                },
+                "save_to": {
+                    "type": "string",
+                    "description": (
+                        "write the whole file to this path on your machine "
+                        "instead of returning its content (relative to your "
+                        "working directory; must stay under it or "
+                        "$CLAUNCH_SCRATCH)"
+                    ),
                 },
             },
             "required": ["mesh", "member", "path"],
@@ -1999,6 +2013,8 @@ def call_tool(name: str, args: dict) -> dict:
         payload = {"actor": _session(), "member": member, "path": path}
         if args.get("max_bytes"):
             payload["max_bytes"] = int(args["max_bytes"])
+        if args.get("save_to"):
+            payload["save_to"] = str(args["save_to"])
         return _client().post(f"/api/mesh/{mesh}/ops/file", payload)
     if name == "peer_git":
         member = str(args.get("member") or "")
