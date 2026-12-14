@@ -2366,6 +2366,64 @@ and "same prefix" stay distinguishable — plus `encoding` (`utf-8`, or
 `output`, `truncated`; a non-zero `rc` is git's own message in `output`, not
 an exception, because an unknown ref *is* the answer the caller wanted.
 
+Two fields were added to the `file` reply in the shared transfer shape
+(below) and the six above keep their names and meaning: `bytes`, the length
+of what `content` carries, and `content_sha256`, the digest of those bytes.
+When `truncated`, they differ from `size` and `sha256`.
+
+### Moving a whole file across the relay (claunch-xd5bn.1)
+
+`peer_file`'s inline reply stays capped at 1 MiB because its content lands in
+an agent's context. A larger file is fetched with `save_to` (MCP `peer_file`,
+`POST /api/mesh/{m}/ops/file`, `claunch mesh ops file … --save-to`): the
+whole file, up to 1 GiB (`file_carry.TOTAL_MAX`), is written to that path on
+the *caller's* machine and the reply carries `saved_to`, `size`, `sha256`
+and `chunks` with no content.
+
+- *Direction.* Only host → caller. Nothing writes to the host's disk.
+- *Which files.* The same rule as the inline read: the host's
+  `mesh_ops._sandbox` keeps the path inside the target session's checkout,
+  and the member graph decides who may read whom. The board relay
+  (`beads_relay`) still offers fixed operations only; a caller never names a
+  path there.
+- *Where it lands.* `save_to` must resolve under the calling session's
+  working directory or its scratch directory (`$CLAUNCH_SCRATCH`); anything
+  else is refused before any request is sent. `save_to` is resolved by the
+  caller's daemon and never crosses the relay.
+- *Authentication.* Each operation keeps its own path's checks: `peer_file`
+  the link token (`_check_link_token`) and the member graph; `export.rows`
+  the board relay's `allow_boards`. The shape adds none.
+- *Pieces.* The caller's daemon (`file_carry.fetch_to`) asks
+  `/peer/ops/file` with `offset`/`length`: first `offset 0, length 0`,
+  answered with the file's `size`, `mtime_ns` and whole-file `file_sha256`;
+  then pieces of at most 8 MiB (`file_carry.CHUNK_MAX`, about 10.7 MB on the
+  wire once base64'd), each repeating `size` and `mtime_ns`. The host
+  (`mesh_ops.read_chunk`) refuses a piece when the file's size or mtime has
+  moved, and refuses a negative value, an offset past the end and a length
+  over the piece cap. Offset and length are read positions only, never a
+  command's argument. A file over the total cap is refused at the first
+  answer, before any piece.
+- *Whole or nothing.* Pieces are appended to a temporary file beside the
+  target and renamed over it only when the joined bytes match `file_sha256`.
+  A refused piece, a timed-out round trip (peer_http's 30 s) or a mismatch
+  removes the temporary file. A same-size rewrite on a filesystem whose
+  mtime does not move passes the per-piece check and is caught by the final
+  digest.
+- *Old hosts.* A host from before this change ignores `offset` and answers
+  an inline read (cut at `max_bytes`, which the caller sets to 1). Its reply
+  has no `offset`, and the caller answers "upgrade the host's daemon"
+  without writing anything.
+
+**The shared answer shape (`file_carry`).** `content` (UTF-8, or base64 for
+bytes that are not text), `encoding`, `bytes`, `sha256` of the carried bytes,
+and `format` (now 1; an answer without it is read as 1, one from a newer
+format is refused). `file_carry.unpack` checks the length and digest, so a
+cut answer is never written as if it were the file. `export.rows` (the
+remote board export, docs/fleet.md) answers in this shape as one reply of up
+to 64 MiB and is not split. A chunk answer is this shape plus `size`,
+`mtime_ns`, `offset` and, at offset 0, `file_sha256`. The relay server's own
+message size limit has not been measured; claunch-xd5bn.2 measures it.
+
 **What is deliberately out.** Remote writes. Reading another machine's
 board (the board is a repository file; a `doc` issue is still the way to
 share a rule, and a member on the other machine still gets the bundle by

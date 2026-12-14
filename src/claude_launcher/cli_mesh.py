@@ -10,6 +10,7 @@ status line so it is always visible whether the mesh can span machines.
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import sys
 from typing import List, Optional
@@ -1388,11 +1389,23 @@ def _cmd_ops_file(args: argparse.Namespace) -> int:
     payload = {"actor": session, "member": args.member, "path": args.path}
     if args.max_bytes:
         payload["max_bytes"] = args.max_bytes
+    if args.save_to:
+        # The daemon resolves a relative path from the session's working
+        # directory; the shell's own directory is what a person means here.
+        payload["save_to"] = os.path.abspath(args.save_to)
     result = client.post(f"/api/mesh/{args.mesh}/ops/file", payload)
     if args.json:
         import json
 
         print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if result.get("saved_to"):
+        print(
+            f"# {result.get('member')}@{result.get('machine') or 'local'}:"
+            f"{result.get('path')} -> {result.get('saved_to')}  "
+            f"{result.get('size')} bytes  sha256 {str(result.get('sha256'))[:12]}"
+            f"  ({result.get('chunks')} chunk(s))"
+        )
         return 0
     print(
         f"# {result.get('member')}@{result.get('machine') or 'local'}:"
@@ -2076,6 +2089,10 @@ def register(sub) -> None:
     p.add_argument("path", help="path relative to that session's working directory")
     p.add_argument("--max-bytes", type=int, default=0,
                    help="cut after this many bytes (default 65536)")
+    p.add_argument("--save-to", default="",
+                   help="write the whole file (up to 1 GiB, fetched in pieces) "
+                        "to this path instead of printing it; it must lie under "
+                        "the session's working directory or $CLAUNCH_SCRATCH")
     p.add_argument("--json", action="store_true", help="print the raw reply")
     p.add_argument("--session", help="who is asking (default: $CLAUNCH_SESSION)")
     p.set_defaults(func=_cmd_ops_file)

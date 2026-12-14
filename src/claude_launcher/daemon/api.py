@@ -15888,8 +15888,10 @@ async def h_mesh_ops_file(request: web.Request) -> web.Response:
         max_bytes = int(max_bytes) if max_bytes not in (None, "") else None
     except (TypeError, ValueError):
         return json_error(400, "'max_bytes' must be an integer")
+    save_to = str(body.get("save_to") or "").strip() or None
     result = await _mesh_mgr(request).ops_file(
-        request.match_info["mesh"], actor, handle, path, max_bytes=max_bytes
+        request.match_info["mesh"], actor, handle, path, max_bytes=max_bytes,
+        save_to=save_to,
     )
     return json_response(result)
 
@@ -16075,6 +16077,10 @@ async def h_peer_ops_file(request: web.Request) -> web.Response:
         str(body.get("session") or ""),
         str(body.get("path") or ""),
         body.get("max_bytes"),
+        offset=body.get("offset"),
+        length=body.get("length"),
+        size=body.get("size"),
+        mtime_ns=body.get("mtime_ns"),
     )
     return json_response(result)
 

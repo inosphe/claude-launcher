@@ -10114,14 +10114,95 @@ class MeshManager:
             raise MeshError(f"session {session!r} is not running here") from None
         return str(getattr(sess.sdef, "cwd", "") or "")
 
+    def _save_target(self, actor: str, save_to: str) -> str:
+        """Where a ``save_to`` fetch may write on THIS machine (claunch-xd5bn.1).
+
+        ``save_to`` names a file on the caller's machine, never the host's: it
+        is resolved here and never sent over the relay. It must lie under the
+        calling session's working directory or its scratch directory
+        (``$CLAUNCH_SCRATCH``); a relative path is taken from the working
+        directory. Anything else is refused, so a fetch cannot be pointed at
+        a file outside the caller's own space.
+        """
+        raw = str(save_to or "").strip()
+        if not raw:
+            raise MeshError("'save_to' is empty")
+        cwd = self._session_cwd(actor)
+        roots = [Path(r).resolve() for r in (cwd, str(paths.session_scratch_dir(actor))) if r]
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            if not cwd:
+                raise MeshError(f"session {actor!r} has no working directory "
+                                f"to resolve {raw!r} from")
+            candidate = Path(cwd) / candidate
+        try:
+            target = candidate.resolve()
+        except OSError as exc:
+            raise MeshError(f"cannot resolve save_to {raw!r}: {exc}") from None
+        if not any(target == r or r in target.parents for r in roots):
+            raise MeshError(
+                f"save_to {raw!r} is outside the session's working directory "
+                f"and its scratch directory ($CLAUNCH_SCRATCH)"
+            )
+        if target.is_dir() or target in roots:
+            raise MeshError(f"save_to {raw!r} is a directory")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        return str(target)
+
+    async def _ops_fetch_to(self, mesh: Mesh, me: Member, target: Member,
+                            path: str, dest: str) -> dict:
+        """Fetch ``path`` from ``target``'s checkout piece by piece into
+        ``dest`` (file_carry.fetch_to): read locally off the loop, or one
+        ``/peer/ops/file`` round trip per piece. Only the host's path and
+        the read positions travel; ``dest`` does not."""
+        from .. import file_carry
+
+        if self._is_local(mesh, target):
+            cwd = self._session_cwd(target.session)
+
+            async def fetch(offset, length, size, mtime_ns):
+                return await asyncio.to_thread(
+                    mesh_ops.read_chunk, cwd, path, offset, length,
+                    size=size, mtime_ns=mtime_ns,
+                )
+        else:
+            async def fetch(offset, length, size, mtime_ns):
+                # max_bytes 1 keeps an old host's (offset-blind) answer small;
+                # file_carry reads its missing offset as "upgrade the host".
+                return await self._peer_call(
+                    mesh, target.machine, "/peer/ops/file",
+                    {"session": target.session, "actor": me.handle,
+                     "path": path, "max_bytes": 1, "offset": offset,
+                     "length": length, "size": size, "mtime_ns": mtime_ns},
+                )
+        try:
+            return await file_carry.fetch_to(dest, fetch)
+        except (file_carry.CarryError, mesh_ops.OpsError) as exc:
+            raise MeshError(str(exc)) from None
+
     async def ops_file(
         self, name: str, actor: str, handle: str, path: str,
-        *, max_bytes: Optional[int] = None,
+        *, max_bytes: Optional[int] = None, save_to: Optional[str] = None,
     ) -> dict:
-        """Read ``path`` from inside member ``handle``'s working directory."""
+        """Read ``path`` from inside member ``handle``'s working directory.
+
+        With ``save_to`` the whole file (up to file_carry.TOTAL_MAX) is
+        fetched in pieces and written to that path on this machine; the
+        answer then carries where it went, its size and sha256, and no
+        content (claunch-xd5bn.1). Without it the answer is the inline read,
+        cut at ``max_bytes`` (hard cap 1 MiB) as before."""
         mesh = self.get(name)
         me = self._ops_actor(mesh, actor)
         target = self._ops_target(mesh, me, handle)
+        if save_to:
+            dest = self._save_target(actor, save_to)
+            got = await self._ops_fetch_to(mesh, me, target, path, dest)
+            return {
+                "member": target.handle, "session": target.session,
+                "machine": self.machine if self._is_local(mesh, target) else target.machine,
+                "path": path, "saved_to": dest, "size": got["bytes"],
+                "sha256": got["sha256"], "chunks": got["chunks"],
+            }
         if self._is_local(mesh, target):
             cwd = self._session_cwd(target.session)
             try:
@@ -10332,12 +10413,19 @@ class MeshManager:
 
     def peer_ops_file_accept(
         self, name: str, machine: str, token: str, session: str, path: str,
-        max_bytes=None,
+        max_bytes=None, *, offset=None, length=None, size=None, mtime_ns=None,
     ) -> dict:
+        """A peer's file read. With ``offset`` it is one piece of a chunked
+        fetch (mesh_ops.read_chunk); without it the inline read."""
         mesh = self._inbound(name, machine, token)
         self._check_link_token(mesh, machine, token)
         cwd = self._peer_ops_session(mesh, session)
         try:
+            if offset is not None:
+                return mesh_ops.read_chunk(
+                    cwd, path, offset, 0 if length is None else length,
+                    size=size, mtime_ns=mtime_ns,
+                )
             return mesh_ops.read_file(cwd, path, max_bytes=max_bytes)
         except mesh_ops.OpsError as exc:
             raise MeshError(str(exc)) from None
