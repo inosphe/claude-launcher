@@ -22,6 +22,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from . import basetemp_reaper as basetemp, open_files, paths
+from .. import atomic
 
 log = logging.getLogger(__name__)
 
@@ -630,7 +631,7 @@ class Cleanup:
             json.dump(record, stream, ensure_ascii=False, indent=2)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, target)
+        atomic.replace(temporary, target)
 
     def schedule(self, session, reason):
         """Remember that this session's cleanup must run when the window frees.
@@ -878,7 +879,12 @@ class Cleanup:
             json.dump(document, stream, ensure_ascii=False, indent=2)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, target)
+        # ``atomic.replace``, not ``os.replace``: a scanner or indexer holding
+        # the fresh temporary for a few milliseconds makes the rename a
+        # ``WinError 5`` on Windows, and a plan whose save raises leaves the
+        # cleanup pending (claunch-4iggu.1). ``_write_schedule`` above lands in
+        # the same window and takes the same retry.
+        atomic.replace(temporary, target)
         return str(target)
 
     def apply(self, session, token, only=None):

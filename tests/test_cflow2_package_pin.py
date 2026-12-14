@@ -145,6 +145,69 @@ def test_repin_replaces_the_previous_copy(package):
     assert layers.package_drift()["removed"] == []
 
 
+def test_the_pin_takes_the_windows_retry_not_a_bare_replace(package, monkeypatch):
+    """The pin's last step is a rename over a directory two processes may both
+    be pinning (a daemon and a test, or several pytest workers on one scratch
+    root). On Windows the loser sees ``WinError 5`` there while the winner's
+    rename is in flight, so it has to go through ``atomic.replace`` whose
+    budget absorbs that -- a bare ``os.replace`` turns it into a failed pin
+    (claunch-4iggu.1)."""
+    from claude_launcher import atomic
+
+    _live, _cwd, pinned = package
+    calls = []
+    real = atomic.replace
+
+    def counting(src, dest):
+        calls.append((str(src), str(dest)))
+        return real(src, dest)
+
+    monkeypatch.setattr(layers.atomic, "replace", counting)
+    layers.pin_package(pinned)
+
+    assert [dest for _src, dest in calls] == [str(pinned)]
+
+
+def test_a_surviving_destination_directory_is_removed_again(package, monkeypatch):
+    """The retry budget does not absorb this case, so the caller does
+    (claunch-4iggu.1). A *file* destination another process is holding is a
+    transition ``atomic.replace`` outlasts; a *directory* destination that
+    survived the ``rmtree`` above is not -- ``MoveFileEx`` cannot replace a
+    directory with a file, so the budget is spent and ``WinError 5`` raised
+    (measured: 0.316 s then ``PermissionError``, against 1 ms when the rmtree
+    had removed it). The receipt that started this had exactly that shape
+    (``pinned.74224.tmp -> pinned``), so ``_replace_dir`` removes the
+    survivor once more and renames again."""
+    from claude_launcher import atomic
+
+    _live, _cwd, pinned = package
+    layers.pin_package(pinned)  # the destination has to exist to survive
+    real_rmtree = layers.shutil.rmtree
+    survivors = []
+
+    def rmtree_survives_once(path, **kw):
+        # The first rmtree of ``dest`` leaves it behind, as a held child does.
+        if str(path) == str(pinned) and not survivors:
+            survivors.append(path)
+            return
+        return real_rmtree(path, **kw)
+
+    calls = []
+    real_replace = atomic.replace
+
+    def replace(src, dest):
+        calls.append(str(dest))
+        return real_replace(src, dest)
+
+    monkeypatch.setattr(layers.shutil, "rmtree", rmtree_survives_once)
+    monkeypatch.setattr(layers.atomic, "replace", replace)
+    layers.pin_package(pinned)
+
+    assert len(survivors) == 1, "the fixture did not leave the destination behind"
+    assert calls == [str(pinned), str(pinned)], "the second attempt must retry the rename"
+    assert (pinned / "flow.yaml").is_file()
+
+
 def test_startable_and_drift_view_carry_the_drift(package):
     live, cwd, pinned = package
     layers.pin_package(pinned)

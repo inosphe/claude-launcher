@@ -1789,3 +1789,30 @@ def test_a_read_in_progress_stops_when_the_tree_is_cancelled(tmp_path):
     base = os.fspath(tree)
     with pytest.raises(ac.CleanupError, match="another subtree"):
         ac._walk_part(base, base, False, tree, False, None, False, cancel)
+
+
+def test_the_cleanup_writes_take_the_windows_retry_not_a_bare_replace(tmp_path, monkeypatch):
+    """Both record writes end in a rename a scanner holding the fresh temporary
+    turns into ``WinError 5`` on Windows: the plan save raises before a row is
+    deleted, and the schedule write raises while the clock is being told to run.
+    They go through ``atomic.replace`` so the retry absorbs that (claunch-4iggu.1).
+    """
+    from claude_launcher import atomic
+
+    service = ac.Cleanup(manager=None)
+    monkeypatch.setattr(ac.paths, "session_dir", lambda s: tmp_path / s)
+    (tmp_path / "s1").mkdir()
+    calls = []
+    real = atomic.replace
+
+    def counting(src, dest):
+        calls.append(str(dest))
+        return real(src, dest)
+
+    monkeypatch.setattr(ac.atomic, "replace", counting)
+
+    service._save({"session": "s1", "plan_id": "abc"})
+    service._write_schedule({"session": "s1", "reason": "why"})
+
+    assert calls == [str(tmp_path / "s1" / "cleanup" / "abc.json"),
+                     str(tmp_path / "s1" / "cleanup" / "scheduled.json")]
