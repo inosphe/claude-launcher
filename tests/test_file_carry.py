@@ -272,3 +272,72 @@ def test_read_chunk_answers_the_whole_file_digest_only_at_offset_zero(tmp_path):
     piece = file_carry.read_chunk(str(src), 4, 3, size=10, mtime_ns=head["mtime_ns"])
     assert "file_sha256" not in piece
     assert file_carry.unpack(piece) == b"456"
+
+
+def test_the_first_data_piece_does_not_answer_the_whole_file_digest(tmp_path):
+    """Offset 0 with content is a data piece, not the head request: only the
+    head (length 0) answers ``file_sha256`` (claunch-xd5bn.1.2)."""
+    src = _file(tmp_path, b"0123456789")
+    head = file_carry.read_chunk(str(src), 0, 0)
+    first = file_carry.read_chunk(str(src), 0, 4, size=10, mtime_ns=head["mtime_ns"])
+    assert "file_sha256" not in first
+    assert file_carry.unpack(first) == b"0123"
+
+
+def test_one_fetch_reads_the_whole_file_for_its_digest_once(tmp_path, monkeypatch):
+    """The host hashes the whole file once per transfer, at the head request,
+    however many pieces follow (claunch-xd5bn.1.2)."""
+    data = bytes(range(256)) * 40
+    src = _file(tmp_path, data)
+    hashed: list = []
+    real = file_carry._whole_sha256
+
+    def counting(fh):
+        hashed.append(1)
+        return real(fh)
+
+    monkeypatch.setattr(file_carry, "_whole_sha256", counting)
+    got = asyncio.run(file_carry.fetch_to(
+        str(_dest_dir(tmp_path) / "out.bin"), _local_fetch(src), chunk=4096))
+    assert got["chunks"] == 3 and got["sha256"] == hashlib.sha256(data).hexdigest()
+    assert len(hashed) == 1
+
+
+def test_a_host_that_still_hashes_at_the_first_piece_is_read_the_same(tmp_path):
+    """A host from before claunch-xd5bn.1.2 also answers ``file_sha256`` on the
+    first data piece; the caller checks against the head's digest only, so the
+    fetch is unchanged (inv-peer-file-compat)."""
+    data = b"y" * 9000
+    src = _file(tmp_path, data)
+    inner = _local_fetch(src)
+
+    async def old_host(offset, length, size, mtime_ns):
+        doc = await inner(offset, length, size, mtime_ns)
+        if offset == 0:
+            doc["file_sha256"] = hashlib.sha256(data).hexdigest()
+        return doc
+
+    dest = _dest_dir(tmp_path) / "out.bin"
+    got = asyncio.run(file_carry.fetch_to(str(dest), old_host, chunk=4096))
+    assert dest.read_bytes() == data and got["chunks"] == 3
+
+
+@pytest.mark.parametrize("size, mtime_ns", [
+    ("ten", None),
+    (None, "later"),
+    ([10], None),
+    (None, {"ns": 1}),
+])
+def test_read_chunk_refuses_a_size_or_mtime_that_is_not_an_integer(tmp_path, size, mtime_ns):
+    """A malformed ``size``/``mtime_ns`` is a refused request, not an uncaught
+    ``ValueError``/``TypeError`` (claunch-xd5bn.1.1)."""
+    src = _file(tmp_path, b"x" * 10)
+    with pytest.raises(file_carry.CarryError, match="'size' and 'mtime_ns' must be integers"):
+        file_carry.read_chunk(str(src), 0, 4, size=size, mtime_ns=mtime_ns)
+
+
+def test_a_malformed_request_is_refused_before_the_file_is_opened(tmp_path):
+    """The argument checks come first: a missing path does not turn a
+    malformed request into an ``OSError``."""
+    with pytest.raises(file_carry.CarryError, match="must be integers"):
+        file_carry.read_chunk(str(tmp_path / "absent"), 0, 4, size="ten")

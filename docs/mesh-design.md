@@ -2421,7 +2421,10 @@ format is refused). `file_carry.unpack` checks the length and digest, so a
 cut answer is never written as if it were the file. `export.rows` (the
 remote board export, docs/fleet.md) answers in this shape as one reply of up
 to 64 MiB and is not split. A chunk answer is this shape plus `size`,
-`mtime_ns`, `offset` and, at offset 0, `file_sha256`. The relay server's own
+`mtime_ns`, `offset` and, on the head request only (offset 0, length 0),
+`file_sha256` -- the host reads the whole file once per transfer. A request
+whose `offset`, `length`, `size` or `mtime_ns` is not an integer is refused
+(400) before the file is opened. The relay server's own
 message size limit has not been measured; claunch-xd5bn.2 measures it.
 
 **What is deliberately out.** Remote writes. Reading another machine's
