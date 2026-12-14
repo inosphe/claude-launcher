@@ -6,10 +6,10 @@
    recent}; PUT saves and answers the same shape. Checked: "Reading..." first;
    the fields follow the saved values; the checkbox sends PUT {watch}; the
    kill-guard checkbox follows `kill_guard` both ways (`true` and `false` --
-   asserting one side leaves the field's default invisible, claunch-uvo8y), an
-   answer whose body omits the key still answers a checked box (that reading is
-   what `!!data.kill_guard` would reverse, claunch-uvo8y.1), and
-   sends PUT {kill_guard} alone; Save sends the three numbers; a value out of
+   asserting one side leaves the field's default invisible, claunch-uvo8y) and
+   sends PUT {kill_guard} alone; an answer whose body omits the key still
+   answers a checked box (the reading `!!data.kill_guard` would reverse,
+   claunch-uvo8y.1); Save sends the three numbers; a value out of
    its range or a hard limit below the per-session limit is refused in the page
    without a PUT; a refused PUT shows the error and keeps the saved values; the
    hard limit's backend and the largest trees and recent actions are shown. */
