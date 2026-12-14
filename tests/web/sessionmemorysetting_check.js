@@ -7,7 +7,9 @@
    the fields follow the saved values; the checkbox sends PUT {watch}; the
    kill-guard checkbox follows `kill_guard` both ways (`true` and `false` --
    asserting one side leaves the field's default invisible, claunch-uvo8y) and
-   sends PUT {kill_guard} alone; Save sends the three numbers; a value out of
+   sends PUT {kill_guard} alone; an answer whose body omits the key still
+   answers a checked box (the reading `!!data.kill_guard` would reverse,
+   claunch-uvo8y.1); Save sends the three numbers; a value out of
    its range or a hard limit below the per-session limit is refused in the page
    without a PUT; a refused PUT shows the error and keeps the saved values; the
    hard limit's backend and the largest trees and recent actions are shown. */
@@ -170,6 +172,22 @@ const allText = (card) => all(card).map((n) => n.text).join("\n");
           off.calls[1] && off.calls[1].method === "PUT"
           && JSON.stringify(off.calls[1].body) === JSON.stringify({ kill_guard: true }),
           off.calls);
+  }
+
+  {
+    // "the key is absent" and "the key is false" are different inputs.
+    // `app.js:54700`'s `killGuard: data.kill_guard !== false` reads an absent
+    // key as ON (`undefined !== false`); reversing it to `!!data.kill_guard`
+    // would read it as OFF, and the two branches above cannot catch that --
+    // both hand the key over explicitly. Only an answer whose body omits the
+    // key separates the two readings (claunch-uvo8y.1).
+    const missing = answer();
+    delete missing.body.kill_guard;
+    const abs = build([missing]);
+    await abs.w.refreshSessionMemorySetting();
+    check("kill_guard: an answer without the key still answers a checked kill-guard box",
+          byId(abs.w.sessionMemoryCard(), "session-memory-kill-guard").checked === true,
+          byId(abs.w.sessionMemoryCard(), "session-memory-kill-guard"));
   }
 
   {
