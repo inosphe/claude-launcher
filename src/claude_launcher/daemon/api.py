@@ -1863,6 +1863,7 @@ def build_app(
     r.add_get("/api/periodic-tasks-setting", h_periodic_tasks_setting_get)
     r.add_put("/api/periodic-tasks-setting", h_periodic_tasks_setting_set)
     r.add_get("/api/heap-census-setting", h_heap_census_setting_get)
+    r.add_get("/api/fd-census", h_fd_census)
     r.add_put("/api/heap-census-setting", h_heap_census_setting_set)
     r.add_get("/api/hold-until-setting", h_hold_until_setting_get)
     r.add_put("/api/hold-until-setting", h_hold_until_setting_set)
@@ -3512,6 +3513,32 @@ def _heap_census_setting_state(app) -> dict:
         "interval": heap_census.INTERVAL,
         "last": getattr(clock, "last", None),
     }
+
+
+async def h_fd_census(request: web.Request) -> web.Response:
+    """What the daemon's open descriptors point at, bounded (claunch-ked8t).
+
+    Read-only. ``?top=N`` (1-100, default 20) caps the targets listed;
+    ``?remember=0`` leaves the base of the next reading's ``delta`` where it
+    was. Without ``/proc/self/fd`` (Windows) the counts are ``null``: unknown.
+    """
+    from . import fd_census
+
+    try:
+        top = int(request.query.get("top", fd_census.TOP))
+    except ValueError:
+        return json_error(400, "'top' must be an integer")
+    top = max(1, min(100, top))
+    remember = request.query.get("remember", "1") not in ("0", "false", "no")
+    reading = await asyncio.to_thread(fd_census.census, top=top, remember=remember)
+    clock = request.app.get("fd_census_clock")
+    reading["clock"] = {
+        "interval": fd_census.INTERVAL,
+        "log_floor": fd_census.LOG_FLOOR,
+        "log_step": fd_census.LOG_STEP,
+        "last": getattr(clock, "last", None),
+    }
+    return json_response(reading)
 
 
 async def h_heap_census_setting_get(request: web.Request) -> web.Response:
