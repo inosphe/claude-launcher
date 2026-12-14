@@ -87,6 +87,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import sys
 import threading
@@ -162,6 +163,19 @@ COLLECTION = "index"
 #: segments / 38 MB in 3.9 s. A merge starts only past this many segments so
 #: a small corpus never pays for one.
 COMPACT_AT_SEGMENTS = 24
+
+#: How many files a collection's segments may hold before a pass merges them.
+#:
+#: Every flush adds two files to the segment being written
+#: (``scalar.<n>.ipc`` and ``embedding.index.<n>.proxima``), and an open
+#: collection keeps each of them open. The segment count does not see that:
+#: on 2026-12-14 the unified collection carried 21 segments, under
+#: ``COMPACT_AT_SEGMENTS``, with 16,522 files in them, and the daemon held
+#: 19,244 descriptors, all but about 200 of them these files. A descriptor
+#: past 1023 is what ``select()`` refuses (claunch-qc7oq). A merge leaves a
+#: segment with a handful of files, and the unified collection added about
+#: 440 files in 2.5 hours, so this bound asks for a merge a few times a day.
+COMPACT_AT_FILES = 2000
 
 #: How long shutdown lets a cancelled pass, an in-flight open and a
 #: collection close finish before it abandons them.
@@ -1095,9 +1109,31 @@ class VectorIndex:
         except OSError:
             return 0
 
+    def segment_file_count(self) -> int:
+        """How many files the collection's segment directories hold.
+
+        Each one is a descriptor the open collection keeps
+        (see ``COMPACT_AT_FILES``).
+        """
+        total = 0
+        try:
+            for child in self.path.iterdir():
+                if child.is_dir() and child.name.isdigit():
+                    with os.scandir(child) as entries:
+                        total += sum(1 for _ in entries)
+        except OSError:
+            pass
+        return total
+
+    def compaction_due(self, threshold: int = COMPACT_AT_SEGMENTS) -> bool:
+        """Whether the segments, or the files in them, have piled up."""
+        return (self.segment_count() >= threshold
+                or self.segment_file_count() >= COMPACT_AT_FILES)
+
     @_writing
     def compact(self, threshold: int = COMPACT_AT_SEGMENTS) -> bool:
-        """Merge the collection's segments when it carries ``threshold`` or more.
+        """Merge the collection's segments when it carries ``threshold`` or
+        more, or when they hold ``COMPACT_AT_FILES`` files or more.
 
         ``threshold`` <= 0 merges regardless -- the manual ``claunch rag
         compact`` path. The merge is zvec's own ``optimize``: it rewrites the
@@ -1111,7 +1147,7 @@ class VectorIndex:
         if self._closed:
             return False
         before = self.segment_count()
-        if threshold > 0 and before < threshold:
+        if threshold > 0 and not self.compaction_due(threshold):
             return False
         col = self._open(create=False)
         if col is None:
@@ -2352,7 +2388,7 @@ class RagService:
         it embedded under the index's write lock, and a merge holding that
         lock would keep the shutdown waiting on it (claunch-4rie4 review).
         """
-        if self._closed or index.segment_count() < COMPACT_AT_SEGMENTS:
+        if self._closed or not index.compaction_due():
             return
         await pools.background(index.compact)
 

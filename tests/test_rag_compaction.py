@@ -89,6 +89,44 @@ def test_compact_merges_only_past_the_threshold(tmp_path, monkeypatch):
     assert at._col.optimized == 1
 
 
+def _fill(index: rag.VectorIndex, segment: int, files: int) -> None:
+    directory = index.path / str(segment)
+    directory.mkdir(exist_ok=True)
+    for number in range(files):
+        (directory / f"scalar.{number}.ipc").touch()
+
+
+def test_compact_merges_a_few_segments_that_hold_many_files(tmp_path, monkeypatch):
+    """Each flush adds files to one segment and the open collection keeps
+    them all open: 21 segments held 16,522 files on the live daemon."""
+    _install_zvec(monkeypatch)
+    monkeypatch.setattr(rag, "COMPACT_AT_FILES", 6)
+    below = _index(tmp_path / "below", segments=2)
+    _fill(below, 0, 3)
+    _fill(below, 1, 2)
+    (below.path / "manifest.7").touch()
+    assert below.segment_file_count() == 5
+    assert below.compact() is False
+    at = _index(tmp_path / "at", segments=2)
+    _fill(at, 0, 3)
+    _fill(at, 1, 3)
+    assert at.compact() is True
+    assert at._col.optimized == 1
+
+
+def test_a_pass_compacts_when_files_pile_up(tmp_path, monkeypatch):
+    _install_zvec(monkeypatch)
+    monkeypatch.setattr(rag, "COMPACT_AT_FILES", 4)
+
+    async def run():
+        index = _index(tmp_path, segments=1)
+        _fill(index, 0, 4)
+        await _service(tmp_path)._compact_if_due(index)
+        assert index._col.optimized == 1
+
+    asyncio.run(run())
+
+
 def test_a_forced_merge_ignores_the_threshold(tmp_path, monkeypatch):
     _install_zvec(monkeypatch)
     index = _index(tmp_path, segments=2)
