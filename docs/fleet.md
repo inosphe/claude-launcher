@@ -364,8 +364,11 @@ actions:
   세션이 돌리는) workflow 의 런을 가진 세션이다. 리뷰어나 일회성 자식처럼 그런 런이 없는 세션은
   넣지 않는다(`fleet_status.fleet_sessions`, claunch-9xahu). 워커 블록은 위임으로 만들지 않은
   그 워커도 「위임 없음」 행으로 보이고, 여기서 정리하지 않는다.
-- 「동시 진행」은 루트 런의 `concurrency` 입력이다 — 「동시 진행 범위 수」 동작이 이미 읽은
-  값을 워커 블록과 `milestone.state.concurrency` 가 함께 쓴다(런을 다시 읽지 않는다).
+- 「동시 진행」은 루트 런의 `concurrency` 입력이다. 상태 빌드는 루트 런을 마일스톤 상태보다 먼저
+  한 번 읽고(`fleet_status.read_root_run`), 그 입력으로 `milestone.state(concurrency=…)`를 계산한다 —
+  그래서 `next`(배정 여부)와 표시된 동시 진행이 같은 값을 쓴다. 같은 런을 동작 목록에 넘기므로 런을
+  다시 읽지 않는다. 런이 없거나 읽지 못하면 기본값 1(`milestone.DEFAULT_CONCURRENCY`)로 계산한다.
+  스케줄러 자신의 `milestone.state` 호출은 이 경로와 관계없다.
 - 동작은 사람의 것이다. 버튼은 확인 창을 거쳐 `POST /api/fleet/launches/{id}/actions/{aid}`
   를 보내고, 데몬은 루트 런(scope 에 `~`·`+` 가 없는 런)의 열린 task 를 사람으로 보고하거나
   열린 선택지를 사람으로 고른 뒤 그 세션을 깨운다. 열려 있지 않은 동작은 비활성 버튼과 이유로
