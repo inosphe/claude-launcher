@@ -1,14 +1,16 @@
 /* The Settings card for the session memory watch (daemon.session_memory_*),
    run against stub nodes.
 
-   GET /api/session-memory-setting answers {watch, limit_mb, system_pct,
-   hard_limit_mb, defaults, ranges, hard_limit, used_pct, sessions, recent};
-   PUT saves and answers the same shape. Checked: "Reading..." first; the
-   fields follow the saved values; the checkbox sends PUT {watch}; Save sends
-   the three numbers; a value out of its range or a hard limit below the
-   per-session limit is refused in the page without a PUT; a refused PUT
-   shows the error and keeps the saved values; the hard limit's backend and
-   the largest trees and recent actions are shown. */
+   GET /api/session-memory-setting answers {watch, kill_guard, limit_mb,
+   system_pct, hard_limit_mb, defaults, ranges, hard_limit, used_pct, sessions,
+   recent}; PUT saves and answers the same shape. Checked: "Reading..." first;
+   the fields follow the saved values; the checkbox sends PUT {watch}; the
+   kill-guard checkbox follows `kill_guard` both ways (`true` and `false` --
+   asserting one side leaves the field's default invisible, claunch-uvo8y) and
+   sends PUT {kill_guard} alone; Save sends the three numbers; a value out of
+   its range or a hard limit below the per-session limit is refused in the page
+   without a PUT; a refused PUT shows the error and keeps the saved values; the
+   hard limit's backend and the largest trees and recent actions are shown. */
 require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
@@ -57,7 +59,7 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 const answer = (over = {}) => ({
   status: 200,
   body: Object.assign({
-    watch: true, limit_mb: 8192, system_pct: 90, hard_limit_mb: 16384,
+    watch: true, kill_guard: true, limit_mb: 8192, system_pct: 90, hard_limit_mb: 16384,
     defaults: { watch: true, limit_mb: 8192, system_pct: 90, hard_limit_mb: 16384 },
     ranges: { limit_mb: [256, 1048576], system_pct: [50, 100], hard_limit_mb: [0, 1048576] },
     hard_limit: { backend: "systemd-scope", available: true, reason: "" },
@@ -144,6 +146,30 @@ const allText = (card) => all(card).map((n) => n.text).join("\n");
           && JSON.stringify(calls[1].body) === JSON.stringify({ watch: false }), calls);
     check("after the PUT the checkbox is off",
           byId(w.sessionMemoryCard(), "session-memory-watch").checked === false);
+  }
+
+  {
+    const on = build([answer({ kill_guard: true })]);
+    await on.w.refreshSessionMemorySetting();
+    check("kill_guard: true answers a checked kill-guard box",
+          byId(on.w.sessionMemoryCard(), "session-memory-kill-guard").checked === true,
+          byId(on.w.sessionMemoryCard(), "session-memory-kill-guard"));
+  }
+
+  {
+    const off = build([answer({ kill_guard: false })]);
+    await off.w.refreshSessionMemorySetting();
+    const card = off.w.sessionMemoryCard();
+    const box = byId(card, "session-memory-kill-guard");
+    check("kill_guard: false answers an unchecked kill-guard box",
+          box.checked === false, box);
+    box.checked = true;
+    fire(box, "change");
+    await tick();
+    check("the kill-guard box sends PUT {kill_guard: true} and nothing else",
+          off.calls[1] && off.calls[1].method === "PUT"
+          && JSON.stringify(off.calls[1].body) === JSON.stringify({ kill_guard: true }),
+          off.calls);
   }
 
   {
