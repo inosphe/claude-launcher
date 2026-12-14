@@ -368,7 +368,8 @@ def test_check_all_profile_reads_every_profile(roots, tmp_path):
     install.install_into_profile(profile.require_selector("beta"))
 
     lines, gaps = install.check_all_profiles()
-    assert gaps == []
+    assert gaps.missing_skills == []
+    assert gaps.unchecked_profiles == []
     dirs = [reported_skills_dir(line) for line in lines
             if line.startswith("skills -> ")]
     assert dirs == [
@@ -392,7 +393,8 @@ def test_check_all_profile_fails_when_any_profile_is_missing_a_skill(roots, tmp_
     shutil.rmtree(profile.require_selector("beta").config_dir / "skills" / "round-report")
 
     lines, gaps = install.check_all_profiles()
-    assert gaps == ["round-report"]
+    assert gaps.missing_skills == ["round-report"]
+    assert gaps.unchecked_profiles == []
     joined = "\n".join(lines)
     assert "(profile alpha)" in joined
     assert "(profile beta)" in joined
@@ -417,7 +419,8 @@ def test_check_all_profile_with_no_profiles_says_so(roots, tmp_path):
     from claude_launcher import cli
 
     lines, gaps = install.check_all_profiles()
-    assert gaps == []
+    assert gaps.missing_skills == []
+    assert gaps.unchecked_profiles == []
     assert "no profiles exist" in lines[0]
     assert cli.run_install(None, None, all_=True, check=True) == 0
 
@@ -445,7 +448,8 @@ def test_check_all_profile_reports_an_invalid_name_and_checks_the_rest(roots, tm
     assert "'bad name'" in joined, joined
     assert "(profile alpha)" in joined, joined
     assert "ok: all 10 skills are installed" in joined
-    assert gaps == ["bad name"], gaps
+    assert gaps.unchecked_profiles == ["bad name"], gaps
+    assert gaps.missing_skills == [], gaps
     assert cli.run_install(None, None, all_=True, check=True) == 1
 
 
@@ -459,8 +463,85 @@ def test_check_all_profile_still_passes_with_only_valid_names(roots, tmp_path):
     install.install_into_profile(profile.require_selector("beta"))
 
     _, gaps = install.check_all_profiles()
-    assert gaps == []
+    assert gaps.missing_skills == []
+    assert gaps.unchecked_profiles == []
     assert cli.run_install(None, None, all_=True, check=True) == 0
+
+
+def test_check_all_profile_keeps_skill_names_and_unreadable_profiles_apart(roots, tmp_path):
+    """The two fields must each hold their own kind, even when both are present.
+
+    claunch-r0z6w.1.1.1.1: one list holding "a skill is missing" and "a
+    profile could not be read" makes a second consumer guess which it has.
+    This machine has both at once, so neither field can be inferred from the
+    other; the exit code still has to be 1, and asking a field by name must
+    return only that field's kind.
+    """
+    from claude_launcher import cli
+
+    import shutil
+
+    profile.create("alpha")
+    profile.create("beta")
+    install.install_into_profile(profile.require_selector("alpha"))
+    install.install_into_profile(profile.require_selector("beta"))
+    shutil.rmtree(profile.require_selector("beta").config_dir / "skills" / "round-report")
+    (config.profiles_dir() / "bad name").mkdir()
+
+    _, gaps = install.check_all_profiles()
+    assert gaps.missing_skills == ["round-report"], gaps
+    assert gaps.unchecked_profiles == ["bad name"], gaps
+    assert bool(gaps) is True
+    assert cli.run_install(None, None, all_=True, check=True) == 1
+
+
+def test_gaps_is_falsy_only_when_both_fields_are_empty(roots, tmp_path):
+    """The CLI's ``1 if gaps else 0`` reads this type's truthiness, not a field.
+
+    A split that left truthiness to the first field alone would report a
+    machine with an unreadable profile as clean. Each field on its own has to
+    make the value truthy, and an empty value has to compare equal to a fresh
+    one so ``ProfileGaps()`` reads the same everywhere.
+    """
+    assert bool(install.ProfileGaps()) is False
+    assert install.ProfileGaps() == install.ProfileGaps(missing_skills=[], unchecked_profiles=[])
+    assert bool(install.ProfileGaps(missing_skills=["cflow"])) is True
+    assert bool(install.ProfileGaps(unchecked_profiles=["bad name"])) is True
+    assert bool(install.ProfileGaps(missing_skills=["cflow"], unchecked_profiles=["bad name"])) is True
+
+
+def test_check_all_profile_reports_a_profile_whose_harness_pin_does_not_resolve(roots, tmp_path):
+    """A valid directory name is not enough: the pin has to resolve too.
+
+    claunch-r0z6w.1.1.1.2 reproduced this: ``harnesses: {agent: null}`` is the
+    documented tombstone that drops a packaged harness, and a profile that
+    pinned ``agent`` before the tombstone was written still names it.
+    ``lineage.effective_harness`` then raises ``LineageError`` -- not a
+    ``ProfileError`` -- and before this the whole fan-out ended with that
+    traceback and no profile after it was checked. What this pins: the name and
+    the reason are printed, the fix names the pin (not the directory), the good
+    profile still gets its block, the name lands in ``unchecked_profiles``, and
+    the exit code is 1.
+    """
+    from claude_launcher import cli, store
+
+    profile.create("alpha")
+    install.install_into_profile(profile.require_selector("alpha"))
+    store.update(lambda doc: doc.setdefault("harnesses", {}).__setitem__("agent", None))
+    dead = config.profiles_dir() / "pinned"
+    dead.mkdir()
+    store.ensure_profile("pinned")
+    store.set_profile_field("pinned", "harness", "agent")
+
+    lines, gaps = install.check_all_profiles()
+    joined = "\n".join(lines)
+    assert "'pinned'" in joined, joined
+    assert "unknown harness 'agent'" in joined, joined
+    assert "set-harness" in joined, joined
+    assert "(profile alpha)" in joined, joined
+    assert gaps.missing_skills == [], gaps
+    assert gaps.unchecked_profiles == ["pinned"], gaps
+    assert cli.run_install(None, None, all_=True, check=True) == 1
 
 
 def test_check_with_a_profile_and_all_profile_still_misses_a_named_profile(roots, tmp_path):

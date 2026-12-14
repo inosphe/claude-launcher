@@ -58,6 +58,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Tuple
 
@@ -411,7 +412,32 @@ def check_skills(profile_name: str = "") -> Tuple[List[str], List[str]]:
     return lines, gaps
 
 
-def check_all_profiles() -> Tuple[List[str], List[str]]:
+@dataclass(frozen=True)
+class ProfileGaps:
+    """What the ``--check --all-profile`` fan-out found, split by what a name is.
+
+    ``missing_skills`` holds the skill directory names a profile is short of;
+    ``unchecked_profiles`` holds the profile directory names the check could
+    not read at all. One list holding both is what this type exists to end
+    (claunch-r0z6w.1.1.1.1): "ten skills missing" and "one profile skipped"
+    are different problems with different fixes, and a second consumer —
+    a summary, a JSON output — reading one list would have to guess which it
+    was looking at. The reader that made this visible is the exit code alone,
+    which needs only "is there anything to report".
+
+    Truthiness answers exactly that question, so ``1 if gaps else 0`` keeps
+    working in every branch of the CLI: the exit code cannot be read from one
+    field and leave the other out. Ask the fields by name for anything else.
+    """
+
+    missing_skills: List[str] = field(default_factory=list)
+    unchecked_profiles: List[str] = field(default_factory=list)
+
+    def __bool__(self) -> bool:
+        return bool(self.missing_skills or self.unchecked_profiles)
+
+
+def check_all_profiles() -> Tuple[List[str], ProfileGaps]:
     """``claunch install --check --all-profile``: every profile, one block each.
 
     ``--all-profile`` is the profile scope fanned out (see the module
@@ -419,33 +445,43 @@ def check_all_profiles() -> Tuple[List[str], List[str]]:
     :func:`check_skills` keeps its contract -- the CLI calls it with one name
     -- and this is the entry point that loops, so the two cannot drift.
 
-    Returns ``(lines, gaps)`` like :func:`check_skills`, where ``gaps`` is the
-    union of every profile's missing names plus the directory name of any
-    profile that could not be read at all, so the caller still sets its exit
-    code from a value rather than from parsing its own output. A machine with
-    no profiles says so and reports nothing missing -- there is nothing to be
-    missing from (claunch-r0z6w.1.1: before this, ``--check --all-profile``
-    fell through to the user-scope branch and reported the *global* directory,
-    which reads as 10 of 10 missing on a machine whose profiles were all
-    complete).
+    Returns ``(lines, gaps)`` like :func:`check_skills`, where ``gaps`` is a
+    :class:`ProfileGaps` with the missing skill names and the unreadable
+    profile names kept apart, so the caller still sets its exit code from a
+    value rather than from parsing its own output. A machine with no profiles
+    says so and reports nothing missing -- there is nothing to be missing from
+    (claunch-r0z6w.1.1: before this, ``--check --all-profile`` fell through to
+    the user-scope branch and reported the *global* directory, which reads as
+    10 of 10 missing on a machine whose profiles were all complete).
 
-    A directory whose name no selector accepts is reported and skipped rather
-    than raised on (claunch-r0z6w.1.1.1). ``profile.list_all`` returns every
-    directory under ``profiles/``, including one a hand-made ``mkdir`` created
-    with a space in its name, and :func:`check_skills` validates the name it is
-    given -- so before this the whole fan-out died with a ``ProfileError``
-    traceback on the first bad directory, and no later profile was checked.
-    The name is still counted (``gaps`` holds it) because a profile the check
-    could not read is not a profile that passed: the CLI's exit code has to
-    stay 1 while one is there.
+    A profile the check cannot read is reported and skipped rather than raised
+    on, and the rest are still checked (claunch-r0z6w.1.1.1 and
+    claunch-r0z6w.1.1.1.2). Two ways that happens, both seen in a real
+    ``profiles/`` tree:
+
+    - a directory whose name no selector accepts -- ``profile.list_all``
+      returns every directory under ``profiles/``, including one a hand-made
+      ``mkdir "bad name"`` created, and :func:`check_skills` validates the
+      name it is given;
+    - a name that is valid but resolves to no declared harness --
+      :func:`lineage.effective_harness` raises ``LineageError`` for a pin the
+      config no longer declares, which a tombstoned packaged harness
+      (``harnesses: {agent: null}``) produces for a profile that pinned it.
+
+    Both are counted in ``gaps.unchecked_profiles`` because a profile the
+    check could not read is not a profile that passed: the exit code has to
+    stay 1 while one is there. Anything wider is not caught here — the two
+    exceptions above are what was reproduced, and a blanket catch would hide
+    the next defect behind a line that reads like a diagnosis.
     """
     from . import profile as profile_mod
 
     profiles = profile_mod.list_all()
     if not profiles:
-        return ["note: no profiles exist; nothing to check"], []
+        return ["note: no profiles exist; nothing to check"], ProfileGaps()
     lines: List[str] = []
-    gaps: List[str] = []
+    missing_skills: List[str] = []
+    unchecked_profiles: List[str] = []
     for p in profiles:
         try:
             block, missing = check_skills(p.name)
@@ -454,11 +490,23 @@ def check_all_profiles() -> Tuple[List[str], List[str]]:
             # other profiles' blocks are what this flag exists to report.
             lines.append(f"profile {p.name!r} -> cannot check: {exc}")
             lines.append(f"  fix: rename or remove {p.config_dir}")
-            gaps.append(p.name)
+            unchecked_profiles.append(p.name)
+            continue
+        except lineage.LineageError as exc:
+            # A valid directory whose harness pin no longer resolves. The
+            # directory name is right, so the fix is the pin, not the path.
+            lines.append(f"profile {p.name!r} -> cannot check: {exc}")
+            lines.append(
+                f"  fix: set a declared harness on profile {p.name!r} "
+                f"('claunch set-harness {p.name} <name>') or clear its pin"
+            )
+            unchecked_profiles.append(p.name)
             continue
         lines += block
-        gaps += missing
-    return lines, gaps
+        missing_skills += missing
+    return lines, ProfileGaps(
+        missing_skills=missing_skills, unchecked_profiles=unchecked_profiles
+    )
 
 
 def _skill_lines(skills_dir: Path) -> List[str]:
