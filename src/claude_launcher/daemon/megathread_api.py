@@ -24,11 +24,14 @@ Endpoints (``/api/megathreads``):
   DELETE /{id}/members/{thread}
   POST   /{id}/route       {text} judge, or {text, choose: [thread, ...]} deliver
   GET    /{id}/routes      the routing log, newest first
+  GET    /candidates       ?status=running,paused,...: the sessions the create
+                           panel and the add-member select may offer
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 from typing import Optional
@@ -39,6 +42,7 @@ from .. import store as store_mod
 from ..megathread import store as mega_store
 from ..threads import store as thread_store
 from . import beads as beads_mod, jev, megathread_route as route_mod, paths
+from . import session as session_mod
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +53,77 @@ log = logging.getLogger(__name__)
 #: the ceiling for the "score everything I can see" case, newest activity
 #: first.
 DRAFT_MAX_CANDIDATES = 40
+
+
+#: The picker's status chips (megathread-page.js ``CATEGORIES``), each read as
+#: the ``?state=`` word of the rail's session list that holds exactly that
+#: partition (``api._STATE_WORDS``; claunch-e303z.2). ``running`` is the rail's
+#: own ``state=current`` -- on a rail read that word is the live partition, and
+#: it is the key the shared-reads builder keeps warm, so the default candidate
+#: read is the rail poll's stored answer. Every other chip names its partition.
+CANDIDATE_STATES = {
+    session_mod.CATEGORY_RUNNING: "current",
+    session_mod.CATEGORY_HOLD: "hold",
+    session_mod.CATEGORY_PAUSED: "paused",
+    session_mod.CATEGORY_KILLED: "killed",
+    session_mod.CATEGORY_DELAYED: "delayed",
+    session_mod.CATEGORY_FAILED: "failed",
+    session_mod.CATEGORY_ARCHIVED: "archived",
+}
+
+#: The row keys the page reads (megathread-page.js: ``sessionLine``,
+#: ``metaLine``, ``roleOf``, ``briefLine``, ``matchesFilter``, ``SORTS``,
+#: ``hierarchyOrder``, ``sessionCategory``, ``statusTone``, ``filterChoices``).
+#: A key the page reads and this list leaves out would draw an empty column on
+#: every row; ``tests/test_megathread_candidates.py`` holds the two together.
+CANDIDATE_FIELDS = (
+    "name", "status", "role", "project", "parent", "issue", "branch", "note", "kind",
+    "progress", "briefing", "created_at", "last_activity_at", "exited_at",
+    "archived_at", "held_at", "delayed_at", "failed_at", "paused_at",
+)
+
+#: The briefing keys ``briefLine`` falls through, in its order. The rest of
+#: the briefing (its state, the summariser's other fields) is not drawn.
+CANDIDATE_BRIEFING = ("one_line", "one-line-job-description", "now", "goal")
+
+
+def candidate_row(row: dict) -> dict:
+    """One rail row cut to what the picker draws (:data:`CANDIDATE_FIELDS`).
+
+    ``progress`` keeps its ``text`` (the only key the page reads) and a
+    mapping ``briefing`` keeps :data:`CANDIDATE_BRIEFING`; a string briefing
+    is the digest itself and is kept whole. Keys the row does not carry stay
+    absent rather than written as null, as the rail sends them.
+    """
+    out = {}
+    for key in CANDIDATE_FIELDS:
+        if key not in row:
+            continue
+        value = row[key]
+        if key == "progress" and isinstance(value, dict):
+            value = {"text": value.get("text")} if value.get("text") else None
+        elif key == "briefing" and isinstance(value, dict):
+            value = {k: value[k] for k in CANDIDATE_BRIEFING if value.get(k)} or None
+        out[key] = value
+    return out
+
+
+def candidate_statuses(raw: str) -> list:
+    """The chips a ``?status=`` asks for, in order, without repeats.
+
+    Absent or blank is ``running``: the panel opens on it, and the
+    add-member select offers only it (th-48d96d m-531cbb63). An unknown word
+    raises ``ValueError`` -- a typo answered with an empty list would read as
+    "nobody is in that state".
+    """
+    words = [w.strip() for w in str(raw or "").split(",") if w.strip()]
+    if not words:
+        return [session_mod.CATEGORY_RUNNING]
+    unknown = [w for w in words if w not in CANDIDATE_STATES]
+    if unknown:
+        raise ValueError(f"unknown status: {', '.join(unknown)}; "
+                         f"one of {', '.join(CANDIDATE_STATES)}")
+    return list(dict.fromkeys(words))
 
 
 def _cfg() -> dict:
@@ -338,6 +413,75 @@ def install(app, store: Optional[mega_store.MegaThreadStore] = None):
                             "error": str(exc)})
         return out
 
+    # -- the picker's candidates (claunch-e303z.2) ---------------------------
+    async def carried(request: web.Request, path: str):
+        """One of this daemon's own GET reads, answered by its route.
+
+        The read goes through the router (``api._batch_one``), so it is the
+        same handler -- and the same shared-reads store and its invalidation
+        -- that answers the rail's direct poll. No answer is kept here: what
+        is stale here is stale there, and nowhere else.
+        """
+        from . import api as api_mod  # api installs this module; import at call time
+        answer = await api_mod._batch_one(request, path)  # noqa: SLF001
+        payload = answer.payload
+        if isinstance(payload, str):
+            payload = await asyncio.to_thread(json.loads, payload)
+        return payload if isinstance(payload, dict) else {}
+
+    async def h_candidates(request: web.Request) -> web.Response:
+        """The sessions the picker may offer, by status chip.
+
+        Starts from what the page asks for rather than the whole registry:
+        the panel opens on ``running`` and asks for another partition only
+        when its chip is ticked, so the archived records (13,392 rows and
+        17.5 MB with the rest on 2026-12-14, 25.6 s for the first read after
+        a boot) are read only by a reader who asked to see them. Each chip is
+        the rail's own partition read (:data:`CANDIDATE_STATES`) cut to
+        :data:`CANDIDATE_FIELDS`, joined with the mesh roster the page used
+        to read beside it.
+        """
+        try:
+            statuses = candidate_statuses(request.query.get("status") or "")
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        from . import api as api_mod
+        sessions: list = []
+        seen: set = set()
+        try:
+            for status in statuses:
+                doc = await carried(
+                    request, f"/api/sessions?view=rail&state={CANDIDATE_STATES[status]}")
+                for row in doc.get("sessions") or []:
+                    name = str((row or {}).get("name") or "")
+                    if not name or name in seen:
+                        continue
+                    seen.add(name)
+                    sessions.append(candidate_row(row))
+        except api_mod._ReadRefused as exc:  # noqa: SLF001
+            return web.json_response({"error": exc.message}, status=502)
+        mesh_of: dict = {}
+        mesh_names: list = []
+        try:
+            roster = await carried(request, "/api/mesh?view=rail")
+        except Exception as exc:  # noqa: BLE001 -- the join is optional, as it was
+            log.debug("megathread candidates: no mesh roster: %s", exc)
+            roster = {}
+        for mesh in roster.get("meshes") or []:
+            mname = str((mesh or {}).get("name") or "")
+            if mname and mname not in mesh_names:
+                mesh_names.append(mname)
+            for member in (mesh or {}).get("members") or []:
+                session = str((member or {}).get("session") or "")
+                if session in seen:
+                    mesh_of[session] = {"mesh": mname, "role": (member or {}).get("role") or ""}
+        return web.json_response({
+            "statuses": statuses,
+            "sessions": sessions,
+            "mesh_of": mesh_of,
+            "mesh_names": mesh_names,
+        })
+
     # -- the create form's preview -----------------------------------------
     def draft_candidates() -> list:
         """Every session a preview may score: the live fleet, newest
@@ -591,6 +735,7 @@ def install(app, store: Optional[mega_store.MegaThreadStore] = None):
     r.add_get("/api/megathreads", h_list)
     r.add_post("/api/megathreads", h_create)
     r.add_get("/api/megathreads/settings", h_settings)
+    r.add_get("/api/megathreads/candidates", h_candidates)
     r.add_put("/api/megathreads/settings", h_put_settings)
     # The preview's retry is a second POST of the same body: a separate
     # route would be the same handler under another name.

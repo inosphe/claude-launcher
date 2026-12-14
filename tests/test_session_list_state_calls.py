@@ -12,6 +12,11 @@ holds both halves:
   judges a live place, ``active`` where only running sessions will do).
 
 A new caller that changes the list is expected to add its line here.
+
+The mega thread picker left this table in claunch-e303z.2: it reads
+``/api/megathreads/candidates`` by status chip, and that route reads the
+rail's partition per chip (``megathread_api.CANDIDATE_STATES``, held by
+``tests/test_megathread_candidates.py``).
 """
 
 from __future__ import annotations
@@ -37,7 +42,6 @@ _WRITE = re.compile(r"\.post\(|\.delete\(|method\s*:\s*[\"'](?:POST|DELETE)[\"']
 
 #: caller (repo-relative) -> the state it names, and why that one.
 EXPECTED = {
-    "web/static/megathread-page.js": ("all", "the fleet picker draws archived rows too"),
     "cli_sessions.py": ("active", "_cmd_attach reads the running sessions"),
     "cli_worktree.py": ("all", "an archived record's checkout can still be on disk"),
     "wizard.py": ("all", "the picker shows exited and archived sessions"),

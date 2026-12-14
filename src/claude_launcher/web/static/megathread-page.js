@@ -220,9 +220,14 @@ globalThis.MegaThreadPage = (() => {
   // building a new one, so the poll's repaint does not throw away the
   // list's scroll position (claunch-wlk6g.1).
   let createOverlay = null;
-  // The fleet read open() starts after the clusters paint, while it is in
-  // flight. A preview asked for before it answers waits on it.
+  // The candidate reads in flight, as one promise. A preview asked for
+  // before they answer waits on it.
   let fleetLoad = null;
+  // The status chips whose candidates are in hand or on their way, and the
+  // page visit they belong to: open() starts both over, and an answer from an
+  // earlier visit is dropped (claunch-e303z.2).
+  let fleetAsked = new Set();
+  let fleetGen = 0;
 
   function view() {
     return typeof document !== "undefined" && document.getElementById("megathreads-view");
@@ -411,7 +416,7 @@ globalThis.MegaThreadPage = (() => {
     state.draftBusy = true;
     state.draftError = "";
     paintDraft(createParts);
-    if (state.sessions === null && fleetLoad) await fleetLoad;
+    if (fleetLoad) await fleetLoad;
     const scope = pickerRows(state.sessions || [], {
       query: state.filter,
       picked: state.picked,
@@ -1085,6 +1090,7 @@ globalThis.MegaThreadPage = (() => {
         if (state.statuses.has(category)) state.statuses.delete(category);
         else state.statuses.add(category);
         chip.classList.toggle("on", state.statuses.has(category));
+        ensureFleet();
         paintRows(parts);
       });
       statusBar.appendChild(chip);
@@ -1094,6 +1100,7 @@ globalThis.MegaThreadPage = (() => {
     all.addEventListener("click", () => {
       state.statuses.clear();
       for (const chip of statusBar.querySelectorAll(".mt-create-status")) chip.classList.remove("on");
+      ensureFleet();
       paintRows(parts);
     });
     statusBar.appendChild(all);
@@ -1376,8 +1383,14 @@ globalThis.MegaThreadPage = (() => {
     paintDraft(parts);
   }
 
+  /* The add-member select offers the sessions the status chips keep --
+     running ones unless the reader ticked others in the create panel
+     (th-48d96d m-531cbb63). */
   function sessionNames() {
-    return (state.sessions || []).map((s) => s.name).sort();
+    const wanted = state.statuses;
+    return (state.sessions || [])
+      .filter((s) => !wanted.size || wanted.has(sessionCategory(s)))
+      .map((s) => s.name).sort();
   }
 
   function stage(root) {
@@ -1590,38 +1603,68 @@ globalThis.MegaThreadPage = (() => {
       const el = page.querySelector(sel);
       if (el) el.scrollTop = top;
     }
+    // The candidates are read only where something draws them: the create
+    // panel and the add-member select of an open cluster.
+    if (state.mega || state.createOpen) ensureFleet();
   }
 
-  /* The fleet the picker draws, from two answers the dashboard already
-     polls for its own rail:
-     - `/api/sessions?view=rail&state=all` — the records (status, project, parent,
-       created_at, last_activity_at, issue, branch, briefing);
-     - `/api/mesh?view=rail` — which mesh a session is in and the role it
-       holds there. The rail's own `role` is empty on every live row
-       (claunch-cn8v6 measured 0/26), so the roster is the only source.
+  /* The fleet the picker draws, read per status chip from
+     `/api/megathreads/candidates?status=<chips>` (claunch-e303z.2). The page
+     used to read `/api/sessions?view=rail&state=all` -- every record,
+     archived ones included -- on every visit, whether or not anything drew
+     it: 13,392 rows, 17.5 MB, and 25.6 s for the first read after a daemon
+     boot (2026-12-14). The daemon answers each chip from the rail's own
+     partition read, cut to the fields the rows draw and joined with the mesh
+     roster (which mesh a session is in and the role it holds there -- the
+     rail's own `role` is empty on every live row, claunch-cn8v6). So the
+     panel opening on 실행 중 reads the running sessions only, and a chip the
+     reader ticks reads its partition once per visit.
      The v2 run each row drives (its meta line) is not read here: the
-     picker's rows in view ask for theirs by name (loadVisibleRuns).
-     The join is optional: a daemon that cannot answer it still lists
-     every session, with that column empty. */
-  async function loadSessions() {
-    const [sessions, meshes] = await Promise.all([
-      apiGet("/api/sessions?view=rail&state=all").catch(() => ({ sessions: [] })),
-      apiGet("/api/mesh?view=rail").catch(() => ({})),
-    ]);
-    runPagesGen += 1;
-    runsAsked = new Set();
-    state.sessions = sessions.sessions || [];
-    state.meshOf = {};
-    state.meshNames = [];
-    for (const mesh of meshes.meshes || []) {
-      const name = String(mesh.name || "");
-      if (name && !state.meshNames.includes(name)) state.meshNames.push(name);
-      for (const member of mesh.members || []) {
-        const session = String((member && member.session) || "");
-        if (session) state.meshOf[session] = { mesh: name, role: member.role || "" };
-      }
+     picker's rows in view ask for theirs by name (loadVisibleRuns). */
+  function wantedStatuses() {
+    return state.statuses.size ? [...state.statuses] : CATEGORIES.slice();
+  }
+
+  function ensureFleet() {
+    const missing = wantedStatuses().filter((c) => !fleetAsked.has(c));
+    if (!missing.length) return fleetLoad || Promise.resolve();
+    for (const c of missing) fleetAsked.add(c);
+    const read = loadCandidates(missing, fleetGen);
+    const all = Promise.all([fleetLoad, read]).then(() => {
+      if (fleetLoad === all) fleetLoad = null;
+    });
+    fleetLoad = all;
+    return all;
+  }
+
+  async function loadCandidates(statuses, gen) {
+    let doc = null;
+    try {
+      doc = await apiGet(`/api/megathreads/candidates?status=${encodeURIComponent(statuses.join(","))}`);
+    } catch {
+      doc = null;  // the list stays as it is; the chip is not asked again this visit
     }
-    state.cflowOf = {};
+    if (gen !== fleetGen) return;  // an answer for a visit that has ended
+    mergeCandidates(statuses, doc);
+    if (timer) paintFleet();
+  }
+
+  /* Fold one answer into the rows in hand. A row the answer's chips held
+     before but the answer does not carry has left those partitions: it is
+     dropped until the chip it moved to is read, so one session is never
+     drawn under two states. */
+  function mergeCandidates(statuses, doc) {
+    const asked = new Set(statuses);
+    const byName = new Map();
+    for (const row of state.sessions || []) {
+      if (!asked.has(sessionCategory(row))) byName.set(String(row.name || ""), row);
+    }
+    for (const row of (doc && doc.sessions) || []) byName.set(String(row.name || ""), row);
+    state.sessions = [...byName.values()];
+    Object.assign(state.meshOf, (doc && doc.mesh_of) || {});
+    for (const name of (doc && doc.mesh_names) || []) {
+      if (name && !state.meshNames.includes(name)) state.meshNames.push(name);
+    }
   }
 
   /* The run column, for the rows in view only (claunch-5nndb). The run
@@ -1718,25 +1761,24 @@ globalThis.MegaThreadPage = (() => {
       root.innerHTML = "";
       root.appendChild(node("p", "wf-note", "읽는 중…"));
     }
-    // The clusters first, the fleet after. Only the create panel and the
-    // add-member select read the fleet, and its first read is the slow one:
-    // `/api/sessions?view=rail&state=all` is every record, archived ones
-    // included, which no other poll keeps warm (measured 1.5-2.3 s on a
-    // 2303-record daemon, against 3 ms for /api/megathreads, claunch-wbs0i).
-    // Awaiting it first held the whole page on "읽는 중…" for that long, and
-    // reading both at once put them in one /api/batch, which answers its
-    // paths one after another.
-    await load();
+    // The clusters first; the candidates only when something draws them
+    // (render -> ensureFleet), and never before the clusters are on screen
+    // (claunch-wbs0i: awaiting the old fleet read first held the page on
+    // "읽는 중…" for its whole 1.5-2.3 s). Each visit reads the candidates
+    // again, from nothing: what a chip showed on the last visit is not this
+    // visit's answer.
+    fleetGen += 1;
+    fleetAsked = new Set();
+    fleetLoad = null;
+    state.sessions = null;
+    state.meshOf = {};
+    state.meshNames = [];
+    state.cflowOf = {};
+    runPagesGen += 1;
+    runsAsked = new Set();
     if (timer) clearInterval(timer);
     timer = setInterval(() => load(true), POLL_MS);
-    // A panel the reader is typing in is not rebuilt: its list, counters and
-    // select options are repainted in place.
-    fleetLoad = loadSessions();
-    fleetLoad.then(() => {
-      fleetLoad = null;
-      if (!timer) return;  // the reader left the page meanwhile
-      paintFleet();  // its rows in view ask for their run lines
-    });
+    await load();
   }
 
   function stop() {
