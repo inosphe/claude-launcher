@@ -28,7 +28,6 @@ import json
 import os
 import re
 import shlex
-import signal
 import subprocess
 import time
 from typing import Dict, List, Optional, Set, Tuple
@@ -58,8 +57,15 @@ _PKILL_ARG_SHARED = {"-g", "-G", "-P", "-s", "-t", "-u", "-U", "-F", "--pgroup",
 _PKILL_ARG_OWN = {"--signal", "-q", "--queue"}
 #: pkill-only flags, and ``-c`` (a count, not a listing): dropped.
 _PKILL_FLAG_OWN = {"-e", "--echo", "-H", "--require-handler", "-c", "--count"}
-_SIGNAL_NAMES = {name[3:] for name in dir(signal) if name.startswith("SIG") and "_" not in name
-                 and name[3:].isupper()} | {"RTMIN", "RTMAX"}
+#: POSIX signal names as procps pkill and psmisc killall accept them. A fixed list, not
+#: the ``signal`` module: Python on Windows has no SIGKILL, SIGHUP ... and the reading
+#: of a command must not depend on where the guard runs.
+_SIGNAL_NAMES = {
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "IOT", "BUS", "FPE", "KILL", "USR1", "SEGV",
+    "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CLD", "CONT", "STOP", "TSTP", "TTIN",
+    "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "POLL", "PWR", "SYS",
+    "RTMIN", "RTMAX",
+}
 
 
 def _is_signal(tok: str) -> bool:
