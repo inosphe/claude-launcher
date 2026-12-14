@@ -348,12 +348,24 @@ actions:
   run 중 그 범위의 것(root 가 `…/scope-<id>` 이거나 branch 가 같은 것)만 고른다. phase 가
   `reviewing` 이고 질문이 있으면 결정 대기로 강조하고 설계 진행 화면 링크를 단다.
 - 링크 주소는 `daemon.fleet_planner_public`(`{planner.server: 공개 주소}`, 예:
-  `{"http://127.0.0.1:8888": "https://relay.example/t/gds6"}`)의 공개 주소로 만든다. 표가 비어
-  있으면 링크 대신 「공개 주소 미설정」을 보이고 서버의 내부 주소를 내지 않는다. 토큰·자격 증명은
+  `{"http://127.0.0.1:8888": "https://relay.example/t/gds6"}`)의 공개 주소로 만든다. 표에 그
+  서버가 없고 `planner.server` 자체가 https 이며 루프백·사설·link-local 주소가 아니면 그 주소를
+  공개 주소로 쓴다(`planner_http.server_public`, 사용자 결정 ①, claunch-9xahu). 둘 다 아니면 링크
+  대신 「공개 주소 미설정」을 보이고 서버의 내부 주소를 내지 않는다. 토큰·자격 증명은
   어느 주소에도 싣지 않는다 — 사용자·암호가 들어간 주소는 거절한다.
+- 링크(claunch-9xahu): 범위 행의 이슈 id 는 `#/beads/<id>`, 공개 주소가 있으면 그 옆에 gds6
+  frame 화면(`/w/<ws>/plane/#/frames/<frame>`)을 단다. 막힌 이유 줄은 그 이유가 가리키는 범위마다
+  같은 두 링크를 단다(`blocker.scopes`). 설계 패널의 run 행은 결정 대기가 아니어도 frame 링크를
+  단다. 세션 목록의 세션 이름은 `#/s/<세션>` 이다.
 - planner 가 응답하지 않으면 패널만 「닿지 않음」이고 범위 표·세션·동작은 그대로 그려진다.
 - 세션 목록은 기록의 세션마다 상태와 지금 서 있는 런의 노드를 보여 준다. 루트는 부모가 fleet
-  밖인 세션이다.
+  밖인 세션이다. 기록의 세션 뒤에는 fleet 이 나중에 만든 세션(스케줄러가 띄운 워커 등)을
+  「나중에 생성」으로 붙인다: 기록 세션의 자손 중 종료되지 않았고 프리셋이 선언한(또는 기록
+  세션이 돌리는) workflow 의 런을 가진 세션이다. 리뷰어나 일회성 자식처럼 그런 런이 없는 세션은
+  넣지 않는다(`fleet_status.fleet_sessions`, claunch-9xahu). 워커 블록은 위임으로 만들지 않은
+  그 워커도 「위임 없음」 행으로 보이고, 여기서 정리하지 않는다.
+- 「동시 진행」은 루트 런의 `concurrency` 입력이다 — 「동시 진행 범위 수」 동작이 이미 읽은
+  값을 워커 블록과 `milestone.state.concurrency` 가 함께 쓴다(런을 다시 읽지 않는다).
 - 동작은 사람의 것이다. 버튼은 확인 창을 거쳐 `POST /api/fleet/launches/{id}/actions/{aid}`
   를 보내고, 데몬은 루트 런(scope 에 `~`·`+` 가 없는 런)의 열린 task 를 사람으로 보고하거나
   열린 선택지를 사람으로 고른 뒤 그 세션을 깨운다. 열려 있지 않은 동작은 비활성 버튼과 이유로
@@ -445,10 +457,12 @@ actions:
 | 확인 | 「한 판 확인」 승인·병합 두 단계 | 같은 화면의 확인 카드 |
 
 - gds6 응답 모양은 gds6-8mndu 의 CONTRACT v1 이다. `planner_http.milestone_progress` 가 읽고
-  timeout 은 3초, (server, workspace)마다 30초 캐시한다(오류 결과도 캐시). 캐시가 빈 때 여러
+  timeout 은 20초(`PROGRESS_TIMEOUT`; 2026-12-14 실측 4.2/4.2/11.7초에서 3초 제한이 응답하는 gds6
+  를 닿지 않음으로 셌다, claunch-9xahu), (server, workspace)마다 30초 캐시한다(오류 결과도 캐시). 캐시가 빈 때 여러
   build 가 함께 들어와도 키별 lock 으로 gds6 요청은 한 번이다. 창이 다시 그려질 때마다 gds6 를
   부르지 않는다.
-- gds6 가 답하지 않으면 설계·구현 칸만 비우고 사유를 적는다: 「gds6 응답 없음」(닿지 않음),
+- gds6 가 답하지 않으면 설계·구현 칸만 비우고 사유를 적는다: 「gds6 응답 느림(시간 초과 20s)」
+  (제한 안에 답이 없음, 칸 상태 `slow`), 「gds6 응답 없음」(닿지 않음),
   「gds6 인증 거절」(401·토큰 오류), 「gds6 응답 오류」, 「gds6 에 이 마일스톤 없음」. 착지·확인
   칸은 그대로 그린다.
 - 막힌 이유 한 줄은 앞에서부터 하나다: gds6 의 blocker(no_scopes, all_excluded, unassigned_rules,
