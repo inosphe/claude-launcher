@@ -4302,6 +4302,12 @@ params(워크플로에서는 같은 이름의 시작 입력): `issue`(필수, �
 `mismatch`·`unreadable`을 낸다. 비교는 차트의 내용이고, `source`(컴파일한 파일 경로)와
 `src`(파일:줄)는 빼고 센다 — 데몬이 패키지를 `<데몬 디렉터리>/cflow2-package`로
 고정하므로 그 두 값은 정의가 그대로여도 달라진다(`runtime.chart_digest`).
+컴파일러가 기본값으로 쓰는 키(`runtime.COMPILER_DEFAULT_KEYS`)도 값이 비어 있으면
+(`None`·`False`·`[]`·`{}`) 빼고 센다. 컴파일러가 새 키를 배우면 그 기본값을 모든 차트에
+쓰므로, 그 키가 없던 시절의 스냅숏이 정의가 그대로여도 `differs`로 읽혔다(claunch-l2jh0.5).
+빼는 자리는 그 키가 놓이는 위치(노드, 노드의 `ask`, `ask.from`의 항목, `meta.inputs`의 선언)뿐이다.
+그 밖의 항목은 값이 비어 있어도 비교에 든다 — 입력·param에 더한 `default: false`, 호출의
+`with`에 준 `false`, `data` 맵 안의 `lock: false`는 정의의 변경이다.
 
 데몬은 기동할 때 한 번만 검사한다(`daemon/cflow2_definition.py`). 대상은
 `session_category`가 running·hold·paused이고 그 슬롯에 살아 있는 런
