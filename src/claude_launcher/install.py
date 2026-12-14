@@ -411,6 +411,37 @@ def check_skills(profile_name: str = "") -> Tuple[List[str], List[str]]:
     return lines, gaps
 
 
+def check_all_profiles() -> Tuple[List[str], List[str]]:
+    """``claunch install --check --all-profile``: every profile, one block each.
+
+    ``--all-profile`` is the profile scope fanned out (see the module
+    docstring), so its check has to fan out the same way. The single-profile
+    :func:`check_skills` keeps its contract -- the CLI calls it with one name
+    -- and this is the entry point that loops, so the two cannot drift.
+
+    Returns ``(lines, gaps)`` like :func:`check_skills`, where ``gaps`` is the
+    union of every profile's missing names, so the caller still sets its exit
+    code from a value rather than from parsing its own output. A machine with
+    no profiles says so and reports nothing missing -- there is nothing to be
+    missing from (claunch-r0z6w.1.1: before this, ``--check --all-profile``
+    fell through to the user-scope branch and reported the *global* directory,
+    which reads as 10 of 10 missing on a machine whose profiles were all
+    complete).
+    """
+    from . import profile as profile_mod
+
+    profiles = profile_mod.list_all()
+    if not profiles:
+        return ["note: no profiles exist; nothing to check"], []
+    lines: List[str] = []
+    gaps: List[str] = []
+    for p in profiles:
+        block, missing = check_skills(p.name)
+        lines += block
+        gaps += missing
+    return lines, gaps
+
+
 def _skill_lines(skills_dir: Path) -> List[str]:
     """Write every skill into ``skills_dir``; report each in the shared voice."""
     return [
