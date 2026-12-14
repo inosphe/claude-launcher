@@ -1436,7 +1436,13 @@ def run_install(
     from .cflow import state as cflow_state
 
     if check:
-        lines, gaps = install_mod.check_skills(profile_name or "")
+        # --all-profile is the profile scope fanned out, so its check fans out
+        # too; without this branch it fell through to the user-scope check and
+        # reported the global directory (claunch-r0z6w.1.1).
+        if all_:
+            lines, gaps = install_mod.check_all_profiles()
+        else:
+            lines, gaps = install_mod.check_skills(profile_name or "")
         for line in lines:
             print(line)
         return 1 if gaps else 0

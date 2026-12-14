@@ -348,3 +348,97 @@ def test_check_names_the_machine_wide_home_for_agent_and_devin(roots, tmp_path):
     lines, gaps = install.check_skills(selector)
     assert gaps == []
     assert reported_skills_dir(lines[0]) == install.devin_home() / "skills"
+
+
+def test_check_all_profile_reads_every_profile(roots, tmp_path):
+    """`--check --all-profile` reports each profile's directory, not the global one.
+
+    Before claunch-r0z6w.1.1 the `--check` branch never looked at `all_`, so the
+    flag fell through to the user-scope check: on a machine with two installed
+    profiles it printed the *global* skills directory and "missing 10 of 10",
+    which reads as a broken install when both profiles were complete. The
+    per-profile blocks are what this asserts -- a check that printed one block
+    would still exit 0 here and so could not be caught by the exit code alone.
+    """
+    from claude_launcher import cli
+
+    profile.create("alpha")
+    profile.create("beta")
+    install.install_into_profile(profile.require_selector("alpha"))
+    install.install_into_profile(profile.require_selector("beta"))
+
+    lines, gaps = install.check_all_profiles()
+    assert gaps == []
+    dirs = [reported_skills_dir(line) for line in lines
+            if line.startswith("skills -> ")]
+    assert dirs == [
+        profile.require_selector("alpha").config_dir / "skills",
+        profile.require_selector("beta").config_dir / "skills",
+    ], dirs
+    assert cli.run_install(None, None, all_=True, check=True) == 0
+
+
+def test_check_all_profile_fails_when_any_profile_is_missing_a_skill(roots, tmp_path):
+    """One profile short a skill makes the whole fan-out exit 1, and names it."""
+    from claude_launcher import cli
+
+    profile.create("alpha")
+    profile.create("beta")
+    install.install_into_profile(profile.require_selector("alpha"))
+    install.install_into_profile(profile.require_selector("beta"))
+
+    import shutil
+
+    shutil.rmtree(profile.require_selector("beta").config_dir / "skills" / "round-report")
+
+    lines, gaps = install.check_all_profiles()
+    assert gaps == ["round-report"]
+    joined = "\n".join(lines)
+    assert "(profile alpha)" in joined
+    assert "(profile beta)" in joined
+    assert "missing 1 of 10 skill(s): round-report" in joined
+    assert cli.run_install(None, None, all_=True, check=True) == 1
+
+
+def test_check_all_profile_writes_nothing(roots, tmp_path):
+    """A check that repaired what it found would hide the next miss."""
+    profile.create("alpha")
+    install.install_into_profile(profile.require_selector("alpha"))
+    import shutil
+
+    shutil.rmtree(profile.require_selector("alpha").config_dir / "skills" / "work-spec")
+    before = snapshot(*roots)
+    install.check_all_profiles()
+    assert snapshot(*roots) == before
+
+
+def test_check_all_profile_with_no_profiles_says_so(roots, tmp_path):
+    """No profiles is not a failure, and it is not the global directory either."""
+    from claude_launcher import cli
+
+    lines, gaps = install.check_all_profiles()
+    assert gaps == []
+    assert "no profiles exist" in lines[0]
+    assert cli.run_install(None, None, all_=True, check=True) == 0
+
+
+def test_check_with_a_profile_and_all_profile_still_misses_a_named_profile(roots, tmp_path):
+    """The single-profile contract is unchanged -- this is what invariant 2 pins.
+
+    `--check --profile beta` must keep reading beta alone, even after
+    `check_all_profiles` exists; a fix that rewired `check_skills` into the
+    fan-out would make this report alpha too.
+    """
+    profile.create("alpha")
+    profile.create("beta")
+    install.install_into_profile(profile.require_selector("alpha"))
+    install.install_into_profile(profile.require_selector("beta"))
+
+    import shutil
+
+    shutil.rmtree(profile.require_selector("alpha").config_dir / "skills" / "round-report")
+
+    lines, gaps = install.check_skills("beta")
+    assert gaps == []
+    assert "(profile beta)" in lines[0]
+    assert "alpha" not in "\n".join(lines)
