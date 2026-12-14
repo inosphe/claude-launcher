@@ -35,11 +35,12 @@ from __future__ import annotations
 import atexit
 import os
 import shlex
-import shutil
 import signal
 import subprocess
 import time
 from pathlib import Path
+
+from claude_launcher import posix_shell
 
 #: Seconds a group gets after SIGTERM before what is left is killed.
 TERM_GRACE = 5.0
@@ -69,7 +70,7 @@ def write_marked_wrapper(where, real) -> Path:
     full path as ``$0``, so a ``bd`` found on PATH shows that path on its
     command line. ``exec -a`` is bash's (dash has none), hence bash.
     """
-    bash = shutil.which("bash")
+    bash = posix_shell.find_posix_bash()
     if bash is None:
         raise FileNotFoundError("no bash for the marked bd wrapper")
     path = Path(where) / SERVE_MARK / os.path.basename(real)

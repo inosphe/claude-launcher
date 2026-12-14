@@ -9,13 +9,13 @@ one under test whether it runs here or on master after landing.
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 import yaml
 
+from claude_launcher import posix_shell
 from claude_launcher.cflow2 import check, frontend, ir, runtime
 from claude_launcher.cflow2.store import RunStore
 
@@ -193,7 +193,7 @@ def _run_probe(tmp_path, listing: str) -> int:
     stub.chmod(0o755)
     env = dict(os.environ)
     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
-    bash = shutil.which("bash") or "bash"
+    bash = posix_shell.find_posix_bash() or "bash"
     proc = subprocess.run([bash, "-c", _probe_text()], cwd=str(tmp_path),
                           capture_output=True, text=True, env=env)
     return proc.returncode
