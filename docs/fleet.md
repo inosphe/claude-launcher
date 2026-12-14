@@ -373,7 +373,7 @@ actions:
   「나중에 생성」으로 붙인다: 기록 세션의 자손 중 종료되지 않았고 프리셋이 선언한(또는 기록
   세션이 돌리는) workflow 의 런을 가진 세션이다. 리뷰어나 일회성 자식처럼 그런 런이 없는 세션은
   넣지 않는다(`fleet_status.fleet_sessions`, claunch-9xahu). 워커 블록은 위임으로 만들지 않은
-  그 워커도 「위임 없음」 행으로 보이고, 여기서 정리하지 않는다.
+  그 워커도 한 행으로 보이고(그 행에 `delegated: false` 가 온다), 여기서 정리하지 않는다.
 - 「동시 진행」은 루트 런의 `concurrency` 입력이다. 상태 빌드는 루트 런을 마일스톤 상태보다 먼저
   한 번 읽고(`fleet_status.read_root_run`), 그 입력으로 `milestone.state(concurrency=…)`를 계산한다 —
   그래서 `next`(배정 여부)와 표시된 동시 진행이 같은 값을 쓴다. 같은 런을 동작 목록에 넘기므로 런을
@@ -395,11 +395,18 @@ actions:
   표시하지 않는다. 화면은 워커 표를 그리고, 범위를 쥔 워커의 정리 버튼은 비활성 + 이유
   (「범위를 쥐고 있다: s2(진행 중)」)로 보인다. 워커를 더하는 버튼은 없다 — 워커는 스케줄러가 위임
   상한까지 만든다(사용자 결정 th-cfea91).
+  쥔 범위가 전부 candidate 이면(작업자의 `SCOPE REPORT` 가 마지막 배정·후보 실패보다 새로워
+  스케줄러가 병합할 결과가 있다) 그 워커의 class 는 `merging` 이고 칩은 「병합 대기」다
+  (claunch-einu7 항목 2a, `fleet_status.WORKER_MERGING`). 판정 함수 `milestone.workers` 의 class 는
+  그대로 idle·active·parked 이고 `merging` 은 화면의 말이다 — 정리 가능 여부를 바꾸지 않는다.
+  candidate 와 진행 중 범위를 함께 쥔 워커는 `active` 다.
   워커 블록의 첫 줄은 상한 줄이고 늘 그린다(claunch-q2f9b): 위임이 있으면 「워커 상한 N · 살아
   있음 n · 여유 k」, 상한을 살아 있는 워커 수보다 낮춘 경우는 「여유 0(초과 n)」(`workers.over`)이다.
-  위임이 없으면 「워커 상한: 없음 — <이유>」이고 이유는 `workers.why` 다(위임이 없으면 「이 launch
+  위임이 없으면 「워커 상한: 없음(위임 없음) — <이유>」이고 이유는 `workers.why` 다(위임이 없으면 「이 launch
   에는 위임이 없어 새 워커는 모두 승인 카드」, 해지됐으면 그 해지 사유). 동시 진행
-  (`concurrency`)은 그다음 줄이다.
+  (`concurrency`)은 그다음 줄이다. 행마다의 「위임 없음」 칩은 그 블록에 위임이 하나도 없을 때
+  그리지 않는다 — 상한 줄이 이미 같은 말을 한다(claunch-einu7 항목 2c). 위임은 있는데 그 위임이
+  만들지 않은 워커일 때만 칩이 선다.
 - `input <이름>`: 사람이 루트 런의 시작 입력을 바꾼다(`runtime.set_input`, caller user — 엔진이
   `set_by`·형식을 검사한다). 본문은 `{value}` 이고, 화면은 지금 값을 채운 입력 창을 띄운다. 루트
   런에 그 입력이 없으면 비활성이다. `concurrency`(`fleet_status.CAPPED_INPUT`)를 위임 상한보다 크게
@@ -482,6 +489,15 @@ actions:
   run_failed, decision_wait, landing_wait) → 범위 결정 대기·실패·보류·착지 대기 → 확인 대기·LAND
   FAILED·병합 대기·확인 요청. 차례(사람·에이전트)와 그 일을 하는 자리의 링크가 함께 선다.
   에이전트 차례의 병합·확인 요청에는 스케줄러 세션 이름이 붙는다.
+- 앞의 하나가 뒤의 것을 가리지 않는다(claunch-einu7 항목 2b): gds6 의 blocker 가 서면 그 줄이
+  `progress.blocker` 이고(필드는 그대로다), 그 뒤에 서 있던 범위 차단 줄이 `progress.blocker.also`
+  배열에 함께 온다. 화면은 그것을 「뒤에 막힌 것」 줄로 하나 더 그린다. 지금은 gds6 줄 하나만
+  서고 뒤가 비면 `also` 키가 없다.
+- gds6 의 blocker 가 `run_failed` 이면 그 줄에 `scopes` 가 실린다(claunch-einu7 항목 1): 패널이 읽은
+  전달 실행 가운데 실패한 것(`phase: failed` 또는 `status: stopped`)마다 `{id, link, frame_link}` 로,
+  id 는 실행의 범위, `link` 는 그 프레임의 배달 탭, `frame_link` 는 프레임 화면이다. `count` 는 그
+  목록의 길이로, 목록과 같은 읽기에서 세어 줄과 링크가 어긋나지 않는다. 패널이 답하지 않았으면
+  `scopes` 는 빈 목록이고 `count` 는 gds6 가 준 값을 그대로 쓴다.
 - 창 맨 위 「누를 것 N건」은 이 실행 세션(기록의 `sessions` 와 현황의 세션)의 대기 중 spawn·kill
   요청과 런 게이트(답, 선택, 연장, 이동 요청 등), 그리고 사람을 기다리는 「한 판 확인」
   (`awaiting`, `closed-unapproved`, `land-failed`)을 모은다. 항목을 누르면 게이트는 알림 패널의

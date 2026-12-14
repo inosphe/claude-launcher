@@ -1767,18 +1767,24 @@ globalThis.FleetPage = (() => {
      reap press -- disabled with the reason when it holds an open scope. No
      add button: workers are the scheduler's to make under the cap (the
      user's decision th-cfea91). */
-  const WORKER_CLASS = { idle: "idle · 배정 가능", active: "진행 중", parked: "결정 대기·hold 범위를 쥠" };
+  /* claunch-einu7 item 2a: a worker whose result is in and waits for the
+     scheduler's merge is 「병합 대기」 -- "진행 중" said the opposite. */
+  const WORKER_CLASS = { idle: "idle · 배정 가능", active: "진행 중",
+    merging: "병합 대기", parked: "결정 대기·hold 범위를 쥠" };
 
   function workersBlock(W, actions, ctx) {
     const box = node("section", "fl-st-block");
     box.setAttribute("aria-label", "워커");
     box.appendChild(node("h3", "fl-step", "워커"));
-    // claunch-q2f9b: the cap line stands on its own, always -- with the
-    // reason when there is no cap -- and the concurrency is the next line.
+    // claunch-q2f9b: the cap line stands on its own -- with the reason when
+    // there is no cap -- and the concurrency is the next line.
+    // claunch-einu7 item 2c: when a launch has no delegation the cap line
+    // says so, and the per-worker 「위임 없음」 chip said the same thing a
+    // second time. The line keeps it; the chip is gone.
     const room = W.over ? `여유 0(초과 ${W.over})` : `여유 ${W.room ?? "-"}`;
     const capLine = (W.delegations || []).length
       ? `워커 상한 ${W.max} · 살아 있음 ${W.live} · ${room}`
-      : `워커 상한: 없음 — ${W.why || "이 launch 에는 위임이 없어 새 워커는 모두 승인 카드"}`;
+      : `워커 상한: 없음(위임 없음) — ${W.why || "이 launch 에는 위임이 없어 새 워커는 모두 승인 카드"}`;
     const cl = node("p", W.over ? "fl-st-alert" : "fl-muted", capLine);
     cl.setAttribute("aria-label", "워커 상한");
     box.appendChild(cl);
@@ -1789,7 +1795,12 @@ globalThis.FleetPage = (() => {
       row.setAttribute("aria-label", `워커 ${w.session}`);
       row.appendChild(node("strong", null, w.session));
       row.appendChild(node("span", `fl-chip fl-worker-${w["class"]}`, WORKER_CLASS[w["class"]] || w["class"]));
-      if (w.delegated === false) row.appendChild(node("span", "fl-chip fl-worker-undelegated", "위임 없음"));
+      // claunch-einu7 item 2c: with no delegation at all the cap line above
+      // already says 「위임 없음」 for the whole block, so the row chip would
+      // say it once per worker. It stays only where it says something the
+      // cap line does not: this worker is not one of a delegation that exists.
+      if (w.delegated === false && (W.delegations || []).length)
+        row.appendChild(node("span", "fl-chip fl-worker-undelegated", "위임 없음"));
       row.appendChild(node("span", "fl-muted", (w.scopes || []).length ? `범위 ${w.scopes.join(", ")}` : "범위 없음"));
       const reap = reaps.find(a => a.target === w.group);
       if (reap) {
@@ -2020,6 +2031,32 @@ globalThis.FleetPage = (() => {
     return cell;
   }
 
+  /* One blocker line (claunch-einu7): the turn chip, the message with its
+     link, and the scopes it names -- each as its board issue and (with a
+     public address) its gds6 frame, so a failed run is one press from the
+     line that names it. */
+  function blockerLine(b, label, cls) {
+    const why = node("p", `fl-pg-blocker${b ? ` fl-turn-${b.turn}` : ""}${cls ? ` ${cls}` : ""}`);
+    why.setAttribute("aria-label", label);
+    if (!b) { why.textContent = "막힌 것 없음"; return why; }
+    why.dataset.code = b.code;
+    why.appendChild(node("span", `fl-chip fl-turn-chip`, `${TURN_LABEL[b.turn] || b.turn}${b.who && b.turn === "agent" ? ` · ${b.who}` : ""}`));
+    why.appendChild(linkTo(` ${b.message}`, b.link, "fl-pg-why"));
+    /* claunch-9xahu: each scope the blocker names, as its board issue and
+       (with a public address) its gds6 frame. */
+    if ((b.scopes || []).length) {
+      const list = node("span", "fl-pg-scopes");
+      list.setAttribute("aria-label", "막힌 범위");
+      for (const sc of b.scopes) {
+        list.appendChild(document.createTextNode(" "));
+        list.appendChild(linkTo(sc.id, sc.link, "fl-pg-scope"));
+        if (sc.frame_link) list.appendChild(linkTo("(frame)", sc.frame_link, "fl-pg-scope-frame"));
+      }
+      why.appendChild(list);
+    }
+    return why;
+  }
+
   function progressBlock(pg) {
     const box = node("section", "fl-st-block fl-progress");
     box.setAttribute("aria-label", "마일스톤 진행률");
@@ -2027,28 +2064,12 @@ globalThis.FleetPage = (() => {
     const bar = node("div", "fl-pg-bar");
     for (const c of pg.cells || []) bar.appendChild(progressCell(c));
     box.appendChild(bar);
-    const b = pg.blocker;
-    const why = node("p", `fl-pg-blocker${b ? ` fl-turn-${b.turn}` : ""}`);
-    why.setAttribute("aria-label", "막힌 이유");
-    if (!b) why.textContent = "막힌 것 없음";
-    else {
-      why.dataset.code = b.code;
-      why.appendChild(node("span", `fl-chip fl-turn-chip`, `${TURN_LABEL[b.turn] || b.turn}${b.who && b.turn === "agent" ? ` · ${b.who}` : ""}`));
-      why.appendChild(linkTo(` ${b.message}`, b.link, "fl-pg-why"));
-      /* claunch-9xahu: each scope the blocker names, as its board issue and
-         (with a public address) its gds6 frame. */
-      if ((b.scopes || []).length) {
-        const list = node("span", "fl-pg-scopes");
-        list.setAttribute("aria-label", "막힌 범위");
-        for (const sc of b.scopes) {
-          list.appendChild(document.createTextNode(" "));
-          list.appendChild(linkTo(sc.id, sc.link, "fl-pg-scope"));
-          if (sc.frame_link) list.appendChild(linkTo("(frame)", sc.frame_link, "fl-pg-scope-frame"));
-        }
-        why.appendChild(list);
-      }
-    }
-    box.appendChild(why);
+    box.appendChild(blockerLine(pg.blocker, "막힌 이유"));
+    /* claunch-einu7 item 2b: the scope blocker behind gds6's own is drawn
+       too ("뒤에 막힌 것"), rather than hidden by it -- a run_failed line
+       and the landing_wait it stands in front of are both true at once. */
+    for (const b of pg.blocker && pg.blocker.also || [])
+      box.appendChild(blockerLine(b, "뒤에 막힌 것", "fl-pg-blocker-also"));
     return box;
   }
 
