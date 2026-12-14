@@ -51,6 +51,69 @@ def _session_rows(names: List[str], lookup: Callable[[str], Optional[dict]],
     return rows
 
 
+def _preset_workflows(node) -> set:
+    """Every ``workflow`` value a preset declares (its root and groups)."""
+    out: set = set()
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == "workflow" and isinstance(v, str) and v.strip():
+                out.add(v.strip())
+            else:
+                out |= _preset_workflows(v)
+    elif isinstance(node, list):
+        for v in node:
+            out |= _preset_workflows(v)
+    return out
+
+
+def fleet_sessions(rec: dict, preset: Optional[dict],
+                   lookup: Callable[[str], Optional[dict]],
+                   runs_of: Callable[[str, str], List[dict]],
+                   children_of: Optional[Callable[[str], List[str]]] = None) -> List[dict]:
+    """The launch's sessions (its record's ``sessions``) and, after them, the
+    sessions the fleet made later (claunch-9xahu: the scheduler's worker
+    ``-w3`` spawned after the launch was not on the panel). A later one is a
+    live descendant of a launch session that runs a fleet workflow -- one the
+    preset declares, or one a launch session runs; a reviewer or a one-off
+    child with no such run is not the fleet's and is left out. Rows of later
+    sessions carry ``late: True``."""
+    names = [str(n) for n in rec.get("sessions") or [] if n]
+    rows = _session_rows(names, lookup, runs_of)
+    if children_of is None:
+        return rows
+    flows = _preset_workflows(preset or {})
+    for r in rows:
+        flows |= {str(x.get("workflow") or "") for x in r.get("runs") or []} - {""}
+    seen = set(names)
+    queue = list(names)
+    late: List[str] = []
+    while queue:
+        name = queue.pop(0)
+        try:
+            kids = list(children_of(name) or [])
+        except Exception:  # noqa: BLE001 -- an unreadable tree adds nobody
+            kids = []
+        for kid in kids:
+            kid = str(kid or "")
+            if not kid or kid in seen:
+                continue
+            seen.add(kid)
+            queue.append(kid)
+            late.append(kid)
+    extra = []
+    for row in _session_rows(late, lookup, runs_of):
+        if row["status"] in ("exited", "unknown") or not row["known"]:
+            continue
+        if not any(str(x.get("workflow") or "") in flows for x in row.get("runs") or []):
+            continue
+        extra.append({**row, "late": True})
+    every = rows + extra
+    names_set = {r["session"] for r in every}
+    for r in every:
+        r["root"] = r["parent"] not in names_set
+    return every
+
+
 def _scope_session(scope: str) -> str:
     """The session a run slot belongs to: ``<session>@<run>`` -> session."""
     return str(scope or "").split("@", 1)[0]
@@ -167,7 +230,8 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
           threads_of: Optional[Callable[[str], List[dict]]] = None,
           opener: planner_http.Opener = planner_http._open,
           heads: Optional[Callable[[dict, str], dict]] = None,
-          progress_of: Optional[Callable[[dict], dict]] = None) -> dict:
+          progress_of: Optional[Callable[[dict], dict]] = None,
+          children_of: Optional[Callable[[str], List[str]]] = None) -> dict:
     """The status payload of launch record ``rec``. ``preset`` is the parsed
     preset document (``None`` when it no longer exists). ``board(dir)`` makes
     a milestone board, ``lookup(name)`` answers a session's info,
@@ -184,7 +248,9 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
 
     ``progress`` is the milestone's progress bar and the one thing holding
     it (:func:`progress`, claunch-t9sda); ``progress_of(planner)`` replaces
-    :func:`claude_launcher.planner_http.milestone_progress` (tests)."""
+    :func:`claude_launcher.planner_http.milestone_progress` (tests).
+    ``children_of(name)`` lists a session's children: with it the sessions
+    the fleet made after the launch are drawn too (:func:`fleet_sessions`)."""
     decl = fleet.status_declaration(preset or {})
     out: Dict[str, object] = {
         "launch": {k: rec.get(k) for k in ("id", "at", "by", "preset", "spec", "mesh",
@@ -194,12 +260,13 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
         "human_steps": [], "progress": None,
         "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
-    sessions = _session_rows(list(rec.get("sessions") or []), lookup, runs_of)
+    sessions = fleet_sessions(rec, preset, lookup, runs_of, children_of)
     out["sessions"] = sessions
     kinds = {s["run"] for s in decl["status"]}
     planner: dict = {}
     rows: List[dict] = []
     st: dict = {}
+    public = ""
     if kinds & {"milestone", "planner", "workers"}:
         # A record from before claunch-dwwyx keeps the value under the run
         # input's name (``spec``); normalize_inputs moves it to ``epic``.
@@ -231,6 +298,8 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
                 base_branch=planner.get("base_branch") or "")
         except (milestone.MilestoneError, OSError) as exc:
             ms["error"] = str(exc)
+        public = public_for(str(planner.get("server") or "")) if planner else ""
+        rows[:] = scope_links(mark_landed(rows), planner, public)
         if "milestone" in kinds:
             out["milestone"] = ms
             if not ms["error"]:
@@ -238,7 +307,7 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
                 out["progress"] = progress(
                     planner, epic=str(ms.get("epic") or ""), state=st, rows=rows,
                     steps=out["human_steps"],
-                    public=public_for(str(planner.get("server") or "")),
+                    public=public,
                     read=progress_of or (lambda p: planner_http.milestone_progress(
                         p, opener=opener)))
     if "planner" in kinds:
@@ -251,7 +320,7 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
                               "error": f"planner.kind {kind!r} 의 패널은 없다", "runs": []}
         else:
             out["planner"] = planner_http.gds6_panel(
-                planner, rows, public=public_for(str(planner.get("server") or "")), opener=opener)
+                planner, rows, public=public, opener=opener)
     root = root_session(sessions)
     if out["progress"] and out["progress"].get("blocker") and root:
         b_ = out["progress"]["blocker"]
@@ -264,7 +333,60 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
             threads = []
         attach_threads(rows, threads, root["session"])
     out.update(actions_of(rec, decl, sessions, st=st, lookup=lookup, run_status=run_status))
+    # claunch-9xahu: the run's 「동시 진행」 input is the concurrency; the
+    # state was read without it (DEFAULT_CONCURRENCY, 1). The value the
+    # action already carries is the one shown -- no second run read.
+    conc = concurrency_of(out.get("actions") or [])
+    if conc is not None:
+        if isinstance(out.get("milestone"), dict) and isinstance(out["milestone"].get("state"), dict):
+            out["milestone"]["state"]["concurrency"] = conc
+        if isinstance(out.get("workers"), dict):
+            out["workers"]["concurrency"] = conc
     return out
+
+
+def concurrency_of(actions: List[dict], fallback=None):
+    """The root run's concurrency input as the ``input concurrency`` action
+    carries it (:func:`_action_state` ``value``), else ``fallback``. The one
+    reading the panel and the cap press share."""
+    for a in actions or []:
+        if a.get("verb") == "input" and a.get("target") == CAPPED_INPUT \
+                and isinstance(a.get("value"), int) and not isinstance(a.get("value"), bool):
+            return a["value"]
+    return fallback
+
+
+def mark_landed(rows: List[dict]) -> List[dict]:
+    """Rows whose scope issue is closed keep their clerk line but no longer
+    wait (claunch-9xahu: 43 of 44 held clerk records on fl-7614f04462 were
+    closed scopes). Display only: the scheduler's own reading
+    (:func:`claude_launcher.milestone.state`) is not this."""
+    out = []
+    for r in rows:
+        ck = r.get("clerk") or {}
+        if r.get("status") == "closed" and ck.get("wait"):
+            ck = {**ck, "wait": False, "landed": True, "stale_wait": False,
+                  "text": "이미 착지됨 — " + str(ck.get("text") or ""), "unlock": ""}
+            r = {**r, "clerk": ck}
+        out.append(r)
+    return out
+
+
+def frame_link(public: str, ws: str, frame: str) -> str:
+    """The gds6 frame screen of ``frame`` under the public address, or ``""``."""
+    if not frame or not ws:
+        return ""
+    return planner_http.public_path(
+        public, f"/w/{urllib.parse.quote(ws, safe='')}/plane/#/frames/"
+        f"{urllib.parse.quote(frame, safe='')}")
+
+
+def scope_links(rows: List[dict], planner: dict, public: str) -> List[dict]:
+    """Each scope row with its board issue link (``issue_link``) and its gds6
+    frame link (``frame_link``, empty without a public address)."""
+    ws = str((planner or {}).get("workspace") or "")
+    return [{**r, "issue_link": f"#/beads/{urllib.parse.quote(str(r.get('id') or ''), safe='')}",
+             "frame_link": frame_link(public, ws, str(r.get("frame") or ""))} for r in rows]
 
 
 def actions_of(rec: dict, decl: dict, sessions: List[dict], *, st: dict,
@@ -287,7 +409,8 @@ def actions_of(rec: dict, decl: dict, sessions: List[dict], *, st: dict,
         except Exception:  # noqa: BLE001 -- an unreadable run is "no run", not a 500
             run = None
     if any(r.get("run") == "workers" for r in decl["status"]):
-        out["workers"] = workers_status(rec, st, lookup)
+        out["workers"] = workers_status(rec, st, lookup, others=[
+            s for s in sessions if not s.get("root")])
     out["root"] = root["session"] if root else ""
     out["root_run"] = slot
     out["actions"] = [_action_state(a, run, out.get("workers")) for a in decl["actions"]]
@@ -347,7 +470,7 @@ def action_view(rec: dict, *, preset: Optional[dict], aid: str,
 
 #: What the gds6 cells say when they could not be read: an unreachable server
 #: and a refused token are different fixes, so they are different words.
-GDS6_DOWN = {"unreachable": "gds6 응답 없음", "auth": "gds6 인증 거절",
+GDS6_DOWN = {"unreachable": "gds6 응답 없음", "timeout": "gds6 응답 느림", "auth": "gds6 인증 거절",
              "refused": "gds6 응답 오류", "missing": "gds6 에 이 마일스톤 없음",
              "unset": "gds6 연결 없음"}
 #: The play check's state words (the card's own, fleet-page.js STEP_STATE).
@@ -368,6 +491,14 @@ def _gds6_cells(got: dict, ws: str, name: str, public: str) -> List[dict]:
     (gds6-8mndu CONTRACT v1). Design = (covered + excluded) / features;
     implementation = delivery runs done / all runs (the issue's rule, plan
     d1), with the rules implemented beside it as a sub line."""
+    if got.get("state") == "timeout":
+        # claunch-9xahu: slow is not down -- the server answered too late for
+        # the read's limit, and says so with the limit it missed.
+        limit = got.get("timeout")
+        word = (f"gds6 응답 느림(시간 초과 {limit:g}s)" if isinstance(limit, (int, float))
+                else GDS6_DOWN["timeout"])
+        return [_cell(k, lbl, state="slow", note=word, sub=str(got.get("error") or ""))
+                for k, lbl in (("design", "설계"), ("implementation", "구현"))]
     if got.get("state") != "ok" or not isinstance(got.get("row"), dict):
         word = GDS6_DOWN.get(str(got.get("state")), "gds6 응답 오류")
         return [_cell(k, lbl, state="down", note=word, sub=str(got.get("error") or ""))
@@ -419,6 +550,14 @@ def _confirm_cell(step: Optional[dict]) -> dict:
                  state="error" if st in ("land-failed", "closed-unapproved") else "ok")
 
 
+def _scope_refs(rows: List[dict]) -> List[dict]:
+    """``[{id, link, frame_link}]`` of the scopes a blocker names: the board
+    issue and the gds6 frame of each (claunch-9xahu)."""
+    return [{"id": r["id"],
+             "link": r.get("issue_link") or f"#/beads/{urllib.parse.quote(str(r['id']), safe='')}",
+             "frame_link": r.get("frame_link") or ""} for r in rows]
+
+
 def _blocker(got: dict, ws: str, public: str, rows: List[dict], step: Optional[dict],
              state: dict) -> Optional[dict]:
     """The one thing holding the milestone, front first: gds6's own blocker
@@ -451,7 +590,7 @@ def _blocker(got: dict, ws: str, public: str, rows: List[dict], step: Optional[d
             return {"stage": "landing", "code": code, "turn": turn,
                     "who": "사람" if turn == "human" else "에이전트",
                     "message": f"{word}: {', '.join(r['id'] for r in hit)}",
-                    "count": len(hit),
+                    "count": len(hit), "scopes": _scope_refs(hit),
                     "link": str(first.get("decision_url") or "") if code == "scope_decision" else ""}
     # The clerk's records (claunch-bf53p): a scope waiting on them is a wait
     # with a named unlocker, so it is its own blocker rather than a silent
@@ -501,14 +640,14 @@ def _blocker(got: dict, ws: str, public: str, rows: List[dict], step: Optional[d
         return {"stage": "landing", "code": "clerk_wait", "turn": turn,
                 "who": "사람" if turn == "human" else "에이전트",
                 "message": message, "reasons": reasons,
-                "count": len(waiting), "link": ""}
+                "count": len(waiting), "link": "", "scopes": _scope_refs(waiting)}
     unchecked = [r for r in rows if (r.get("clerk") or {}).get("unchecked")]
     if unchecked:
         return {"stage": "landing", "code": "clerk_unchecked", "turn": "human",
                 "who": "사람",
                 "message": "서기 확인 없이 배정됨(GDS6 UNREACHABLE): "
                            + ", ".join(r["id"] for r in unchecked),
-                "count": len(unchecked), "link": ""}
+                "count": len(unchecked), "link": "", "scopes": _scope_refs(unchecked)}
     if step is None or step.get("error"):
         return None
     st = str(step.get("state") or "")
@@ -552,7 +691,7 @@ def progress(planner: dict, *, epic: str, state: dict, rows: List[dict], steps: 
     blocker = None if step is not None and step.get("state") == "landed" else \
         _blocker(got, ws, public, rows, step, state)
     return {"milestone": name, "gds6": {k: got.get(k) for k in (
-                "state", "error", "computed_at", "cached")},
+                "state", "error", "computed_at", "cached", "timeout")},
             "cells": cells, "blocker": blocker}
 
 
@@ -668,14 +807,20 @@ def members(records: List[dict], *, preset_of: Callable[[dict], Optional[dict]],
 CAPPED_INPUT = "concurrency"
 
 
-def workers_status(rec: dict, st: dict, lookup: Callable[[str], Optional[dict]]) -> dict:
+def workers_status(rec: dict, st: dict, lookup: Callable[[str], Optional[dict]],
+                   others: Optional[List[dict]] = None) -> dict:
     """The ``workers`` status of launch ``rec`` (claunch-rlta1): every worker
     its delegations made that is still a session, classed by
     :func:`claude_launcher.milestone.workers` (idle / active / parked) against
     the milestone state ``st``, and whether a person may end it now
     (``reapable``: idle -- assignee of no open scope). ``delegations`` carries
     each row's cap and live count; ``room`` the members still allowed with no
-    card. A state that could not be read makes no worker reapable."""
+    card. A state that could not be read makes no worker reapable.
+
+    ``others`` are the fleet's other non-root sessions (:func:`fleet_sessions`
+    rows): one that no delegation made is a worker all the same (the launch's
+    own workers, one the scheduler made on a card -- claunch-9xahu) and gets a
+    row with ``delegated: False``. It is not reaped from here."""
     from . import spawn_delegation
     every = spawn_delegation.of_launch(str(rec.get("id") or ""))
     dels = [d for d in every if not d.get("revoked")]
@@ -693,13 +838,26 @@ def workers_status(rec: dict, st: dict, lookup: Callable[[str], Optional[dict]])
         summary.append({"id": d.get("id"), "group": d.get("group"), "label": d.get("label"),
                         "holder": d.get("holder"), "max": int(d.get("max") or 0),
                         "live": live, "workflow": d.get("workflow")})
+    made = {s["name"] for s in sessions}
+    for o in others or []:
+        name = str(o.get("session") or "")
+        if not name or name in made:
+            continue
+        flow = next((str(r.get("workflow") or "") for r in o.get("runs") or []
+                     if r.get("workflow")), "")
+        sessions.append({"name": name, "status": str(o.get("status") or "unknown"),
+                         "workflow": flow, "group": "", "delegated": False})
     got = milestone.workers(st or {}, sessions, summary)
     group_of = {s["name"]: s["group"] for s in sessions}
+    undelegated = {s["name"] for s in sessions if s.get("delegated") is False}
     waiting = set((st or {}).get("decision") or []) | set((st or {}).get("held") or [])
     rows = []
     for w in got["workers"]:
-        row = {**w, "group": group_of.get(w["session"], ""), "reapable": False, "why": ""}
-        if not st:
+        row = {**w, "group": group_of.get(w["session"], ""), "reapable": False, "why": "",
+               "delegated": w["session"] not in undelegated}
+        if not row["delegated"]:
+            row["why"] = "위임으로 만든 워커가 아니어서 여기서 정리하지 않는다"
+        elif not st:
             row["why"] = "범위 현황을 읽지 못해 정리할 수 있는지 판단하지 않는다"
         elif w["class"] == milestone.WORKER_IDLE:
             row["reapable"] = True
@@ -921,9 +1079,26 @@ def _default_threads_of(app) -> Callable[[str], List[dict]]:
 def _default_public_for(server: str) -> str:
     from .. import store
     table = store.daemon_config().get("fleet_planner_public") or {}
-    if not isinstance(table, dict):
-        return ""
-    return str(table.get(server) or table.get(server.rstrip("/")) or "")
+    if isinstance(table, dict):
+        named = str(table.get(server) or table.get(server.rstrip("/")) or "")
+        if named:
+            return named
+    # claunch-9xahu, the user's decision ①: a planner.server that is already
+    # a public https address (not loopback, not private) is its own public
+    # address; the table above, when it names one, wins.
+    return planner_http.server_public(server)
+
+
+def _default_children_of(app) -> Callable[[str], List[str]]:
+    def children_of(name: str) -> List[str]:
+        manager = app.get("manager")
+        if manager is None:
+            return []
+        try:
+            return list(manager.children(name))
+        except Exception:  # noqa: BLE001 -- an unknown session has no children here
+            return []
+    return children_of
 
 
 def _steps_of(rec: dict, preset: Optional[dict], d: dict):
@@ -973,7 +1148,7 @@ def install(app, *, board: Callable[[str], object]) -> None:
     def deps() -> dict:
         d = {"board": board, "lookup": _default_lookup(app), "runs_of": _default_runs_of,
              "run_status": _default_run_status, "public_for": _default_public_for,
-             "threads_of": _default_threads_of(app)}
+             "threads_of": _default_threads_of(app), "children_of": _default_children_of(app)}
         d.update(app.get("fleet_status_deps") or {})
         return d
 
@@ -1172,9 +1347,7 @@ def install(app, *, board: Callable[[str], object]) -> None:
                  "action": action}, status=409)
         # The concurrency the run uses: its input (what the 「동시 진행」 action
         # shows and sets), else the one the milestone state recorded.
-        concurrency = next((a.get("value") for a in out.get("actions") or []
-                            if a.get("verb") == "input" and a.get("target") == CAPPED_INPUT
-                            and a.get("value") is not None), W.get("concurrency"))
+        concurrency = concurrency_of(out.get("actions") or [], W.get("concurrency"))
         if isinstance(concurrency, int) and value < concurrency and body.get("confirm") is not True:
             return web.json_response(
                 {"error": f"워커 상한 {value} 이 동시 진행 {concurrency} 보다 낮다 — 확인이 필요하다",

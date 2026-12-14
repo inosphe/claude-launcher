@@ -27,9 +27,11 @@ v1 exit meanings, first match wins, as gds6-worker.mjs ``judge`` does.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -69,6 +71,21 @@ KINDS = ("gds6",)
 class Unreachable(Exception):
     """The planner server did not answer (refused, timed out, a relay's
     502/504 with no planner body)."""
+
+
+class TimedOut(Unreachable):
+    """The planner server took longer than the call's timeout (claunch-9xahu):
+    a slow answer, which a reader may tell apart from no answer at all."""
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    """Whether ``exc`` (or the ``reason`` a URLError wraps) is a timeout."""
+    for e in (exc, getattr(exc, "reason", None)):
+        if isinstance(e, (TimeoutError, socket.timeout)):
+            return True
+        if isinstance(e, str) and "timed out" in e:
+            return True
+    return False
 
 
 class Refused(Exception):
@@ -184,6 +201,8 @@ def _request(req: urllib.request.Request, timeout: float, opener: Opener, *,
         raise Refused(f"HTTP {exc.code}: {msg}", status=exc.code,
                       body=data if isinstance(data, dict) else None) from None
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        if _is_timeout(exc):
+            raise TimedOut(str(getattr(exc, "reason", exc)) or "timed out") from None
         raise Unreachable(str(getattr(exc, "reason", exc))) from None
     try:
         data = json.loads(text)
@@ -350,6 +369,12 @@ def gds6_panel(planner: dict, rows: List[dict], *, public: str = "",
 #: that wait on each one; a failed answer is kept as long, so an unreachable
 #: server is not asked once per redraw either.
 PROGRESS_TTL = 30.0
+#: Seconds the progress read may take (claunch-9xahu). :data:`TIMEOUT` (3 s)
+#: counted gds6 as down while it answered: measured 4.2/4.2/11.7 s on
+#: 2026-12-14 (D09 -> https://yusanghyun-d06:8443/t/gds6). The status build
+#: runs behind the cached answer, so only a first read with no answer waits
+#: this long.
+PROGRESS_TIMEOUT = 20.0
 PROGRESS_PATH = "/api/milestone-progress"
 #: gds6's liveness read. machineGuard sits in front of routing, so a Bearer
 #: token answers 200 JSON (right token) or 401 (wrong token) in ~0.1 s, with
@@ -375,7 +400,8 @@ def progress_reset() -> None:
 
 def _progress_fetch(server: str, ws: str, *, opener: Opener, timeout: float) -> dict:
     """One ``GET`` of the summary as ``{state, error, body}``. ``state``:
-    ``ok``; ``unreachable`` (no answer, a relay 502/504, the timeout);
+    ``ok``; ``timeout`` (no answer within ``timeout`` -- slow, not down);
+    ``unreachable`` (no answer, a relay 502/504);
     ``auth`` (401: the relay's login gate or gds6 refusing the machine
     token -- not the same thing as no answer); ``refused`` (any other
     error, or an answer that is not the contract's)."""
@@ -385,6 +411,9 @@ def _progress_fetch(server: str, ws: str, *, opener: Opener, timeout: float) -> 
         return {"state": "auth", "error": str(exc), "body": None}
     except ValueError as exc:
         return {"state": "refused", "error": str(exc), "body": None}
+    except TimedOut as exc:
+        return {"state": "timeout", "error": str(exc) or "timed out", "body": None,
+                "timeout": timeout}
     except Unreachable as exc:
         return {"state": "unreachable", "error": str(exc) or "응답 없음", "body": None}
     except Refused as exc:
@@ -396,7 +425,8 @@ def _progress_fetch(server: str, ws: str, *, opener: Opener, timeout: float) -> 
     return {"state": "ok", "error": "", "body": body}
 
 
-def milestone_progress(planner: dict, *, opener: Opener = _open, timeout: float = TIMEOUT,
+def milestone_progress(planner: dict, *, opener: Opener = _open,
+                       timeout: float = PROGRESS_TIMEOUT,
                        ttl: float = PROGRESS_TTL, clock: Callable[[], float] = time.monotonic
                        ) -> dict:
     """The progress row of the planner's milestone, read from its server.
@@ -419,7 +449,8 @@ def milestone_progress(planner: dict, *, opener: Opener = _open, timeout: float 
             got = _progress_fetch(server, ws, opener=opener, timeout=timeout)
             _progress_cache[key] = (clock(), got)
     out = {"state": got["state"], "error": got["error"], "row": None, "computed_at": "",
-           "stages": None, "board_error": None, "cached": cached}
+           "stages": None, "board_error": None, "cached": cached,
+           "timeout": got.get("timeout")}
     body = got.get("body")
     if got["state"] == "ok" and isinstance(body, dict):
         out.update(computed_at=str(body.get("computed_at") or ""), stages=body.get("stages"),
@@ -555,6 +586,33 @@ def clerk_pending(planner: dict, *, opener: Opener = _open, timeout: float = TIM
     (``{frame_id, error}``)."""
     return _clerk_answer(planner, CLERK_PENDING_PATH, opener=opener, timeout=timeout,
                          ttl=ttl, clock=clock)
+
+
+def server_public(server: str) -> str:
+    """``server`` itself as the public address, or ``""`` (claunch-9xahu,
+    the user's decision ①): an https address with no credentials whose host
+    is neither loopback nor private (``localhost``, ``127.0.0.1``,
+    ``10.x``, ``192.168.x``, link-local) is one a person's browser can open,
+    so it serves the links when ``daemon.fleet_planner_public`` names
+    nothing for it. The table, when it does, wins (the caller asks it first)."""
+    server = str(server or "").strip().rstrip("/")
+    try:
+        parts = urllib.parse.urlsplit(server)
+        host = parts.hostname or ""
+        username, password = parts.username, parts.password
+    except ValueError:
+        return ""
+    if parts.scheme != "https" or not host or username or password:
+        return ""
+    if host == "localhost" or host.endswith(".localhost"):
+        return ""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return server
+    if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified:
+        return ""
+    return server
 
 
 def public_path(public: str, path: str) -> str:
