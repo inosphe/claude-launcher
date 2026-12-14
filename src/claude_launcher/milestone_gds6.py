@@ -34,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import contextlib
 import datetime
+import ipaddress
 import json
 import os
 import re
@@ -69,6 +70,7 @@ CONTRACT = (
     ("GET", re.compile(r"^/api/milestone-spec/[^/?#]+$")),
     ("POST", re.compile(r"^/api/plane/decisions/external$")),
     ("POST", re.compile(r"^/api/plane/decisions/[^/?#]+/resolve$")),
+    ("GET", re.compile(r"^/api/plane/ui-designs$")),
 )
 
 #: Exit code of ``spec`` when gds6 answers 409 (the milestone cannot be
@@ -538,6 +540,98 @@ def packet(conn: dict, run_id: str, out: Out, *, opener=planner_http._open,
     return EXIT["ok"]
 
 
+def _server_public(server: str) -> str:
+    """``server`` itself when it is a public https address, else ``""``: no
+    credentials, and a host that is neither loopback nor private (claunch-9xahu,
+    the user's decision (1)). The same rule as 9xahu's ``planner_http.server_public``,
+    kept here until that lands; when it does this calls it."""
+    server = str(server or "").strip().rstrip("/")
+    try:
+        parts = urllib.parse.urlsplit(server)
+        host, user, password = parts.hostname or "", parts.username, parts.password
+    except ValueError:
+        return ""
+    if parts.scheme != "https" or not host or user or password:
+        return ""
+    if host == "localhost" or host.endswith(".localhost"):
+        return ""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return server
+    if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified:
+        return ""
+    return server
+
+
+def _public_for(server: str) -> str:
+    """The public address of a planner server: ``daemon.fleet_planner_public``
+    when it names one (the table wins), else the server's own address when that
+    is public (:func:`_server_public`), else ``""``."""
+    from . import store
+    table = store.daemon_config().get("fleet_planner_public") or {}
+    if isinstance(table, dict):
+        named = str(table.get(server) or table.get(server.rstrip("/")) or "")
+        if named:
+            return named
+    return _server_public(server)
+
+
+def _draft_link(public: str, path: str) -> str:
+    """The draft's start link under ``public``, or ``""`` when none can be made.
+
+    gds6 puts the outside prefix (``X-Forwarded-Prefix``, ``mount``) in front of
+    ``path`` when a relay serves it (``/t/gds6/w/<ws>/plane/...``). A ``public``
+    that already ends with that mount (``https://relay/t/gds6``, the usual
+    ``planner.server``) takes the rest of the path once; one without it takes the
+    path whole, so the mount is never doubled and never lost."""
+    path = str(path or "")
+    cut = path.find("/w/")
+    if cut < 0:
+        return ""
+    mount, rest = path[:cut], path[cut:]
+    public = str(public or "").rstrip("/")
+    if mount and public.endswith(mount):
+        return planner_http.public_path(public, rest)
+    # ``public_path`` takes a ``/w/...`` path: a public without the mount gets the
+    # mount as part of its base, so the address check stays in one place.
+    return planner_http.public_path(public + mount, rest)
+
+
+def ui_drafts(conn: dict, out: Out, err: Out, *, public: str = "", opener=planner_http._open,
+              timeout: float = CALL_TIMEOUT) -> int:
+    """``GET /api/plane/ui-designs`` -- the UI design request drafts gds6 computes
+    on each read (gds6-0qw1.62), as one JSON line. Reads only; nothing is written.
+
+    Only a draft with a non-empty ``blocked_by`` is listed: the same set gds6's
+    menu badge and banner count (a draft from a document line alone blocks no
+    scope). ``url`` is the draft's ``path`` under ``public``; with no public
+    address it is ``""`` -- gds6 builds its own ``url`` from the Host header the
+    call used, which can be the internal address, so that field is not passed on.
+    ``draft_id`` is ``ui_id``: gds6 gives a draft no id of its own (the screen id
+    is the key of ``?draft=<ui_id>``).
+    """
+    r = _call(conn, "GET", "/api/plane/ui-designs", opener=opener, timeout=timeout)
+    rows = [d for d in (r.get("drafts") or []) if isinstance(d, dict)]
+    drafts = []
+    for d in rows:
+        blocked = [str(b) for b in (d.get("blocked_by") or [])]
+        if not blocked:
+            continue
+        ui_id = str(d.get("ui_id") or "")
+        drafts.append({"ui_id": ui_id, "draft_id": ui_id, "title": str(d.get("title") or ui_id),
+                       "url": _draft_link(public, d.get("path")),
+                       "blocked_by": blocked})
+    if drafts and not public:
+        err("공개 주소 미설정 — 시작 링크를 내지 않는다(daemon.fleet_planner_public)")
+    elif any(not x["url"] for x in drafts):
+        err("공개 주소는 있으나 일부 초안의 path 를 읽지 못해(/w/ 없음) 그 시작 링크를 내지 않는다")
+    out(json.dumps({"op": "ui-drafts", "count": len(drafts), "drafts": drafts,
+                    "unblocked_skipped": len(rows) - len(drafts)},
+                   ensure_ascii=False, sort_keys=True))
+    return EXIT["ok"]
+
+
 def _request_id(*parts: str) -> str:
     """An idempotence key from the call's own inputs: the same answer or the
     same new question sent again carries the same key, so gds6 replays it."""
@@ -837,7 +931,7 @@ def _run_op(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
         need = {"scan": ("branch",), "design": ("frame", "branch"),
                 "wait": ("run",), "status": ("run",), "packet": ("run",),
                 "retry": ("run",), "export": (), "decision": (),
-                "reject": ("run", "feedback")}[op]
+                "reject": ("run", "feedback"), "ui-drafts": ()}[op]
         missing = [k for k in need if not opts.get(k)]
         if missing:
             raise Usage(f"{op} needs " + ", ".join(f"--{k}" for k in missing))
@@ -850,6 +944,9 @@ def _run_op(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
                           drop_unincluded=bool(opts.get("drop_unincluded")), opener=opener)
         if op == "decision":
             return decision(opts.get("sub") or "", conn, opts, out, err, opener=opener)
+        if op == "ui-drafts":
+            public = opts["public"] if "public" in opts else _public_for(conn["server"])
+            return ui_drafts(conn, out, err, public=public, opener=opener)
         if op in ("scan", "design"):
             tree = where(opts.get("root") or "", opts.get("remote") or "",
                          (opts.get("sha") or "").strip())
