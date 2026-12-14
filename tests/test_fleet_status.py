@@ -575,7 +575,9 @@ def test_an_attach_press_is_judged_on_the_delegations_now_not_the_cached_status(
 
 def _managed(home, *, looks=None):
     """A launch with a delegation that made w2 (holds s2, running), w4 (idle)
-    and w9 (exited). On the r2 board s1 is a decision scope under w1."""
+    and w9 (exited). On the r2 board s1 is a decision scope under w1. gds6
+    refuses at once (:func:`_no_gds6`): a connect to the closed port cost each
+    of these tests ~4 s (claunch-hu9f6)."""
     from claude_launcher.daemon import spawn_delegation
     rec = _record(launch={"inputs": {"spec": NAME}}, sessions=["sched"])
     d = spawn_delegation.record(launch=rec["id"], holder="sched", by="web", group={
@@ -583,7 +585,7 @@ def _managed(home, *, looks=None):
     for name in ("w2", "w4", "w9"):
         spawn_delegation.add_created(d["id"], name)
     run = dict(_run_status(), inputs={"spec": NAME, "concurrency": 1, "fail_limit": 3})
-    deps = _deps(_board_with(_down()), "x", run=run)
+    deps = _deps(_board_with(_down()), "x", run=run, opener=_no_gds6)
     table = {"sched": {"status": "idle", "parent": "boss", "cwd": "/ws"},
              "w2": {"status": "busy", "parent": "sched", "cwd": "/ws"},
              "w4": {"status": "idle", "parent": "sched", "cwd": "/ws"},
@@ -1144,7 +1146,8 @@ def test_the_four_cells_count_from_gds6_and_the_board(home, progress_srv):
         "design", "implementation", "landing", "confirm"]
     assert (c["design"]["done"], c["design"]["total"]) == (7, 10), "covered + excluded / features"
     assert (c["implementation"]["done"], c["implementation"]["total"]) == (1, 3), "runs done / all"
-    assert "규칙 구현 3/8" in c["implementation"]["sub"] and "master 밖 1" in c["implementation"]["sub"]
+    assert c["implementation"]["sub"].startswith("규칙 구현 3 · 진행 중 2 / 8")
+    assert "master 밖 1" in c["implementation"]["sub"]
     # The R2 board: s4 closed of six scopes; the epic is the source.
     assert (c["landing"]["done"], c["landing"]["total"]) == (1, 6)
     assert c["landing"]["link"] == "#/beads/E"
@@ -1297,7 +1300,7 @@ def _serve_people(scenario, deps):
 def test_the_cap_line_says_why_there_is_none_and_attach_is_offered(home):
     rec = _record(launch={"inputs": {"spec": NAME}})
     out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
-                             **_deps(_board_with(_down()), "x"))
+                             **_deps(_board_with(_down()), "x", opener=_no_gds6))
     w = out["workers"]
     assert w["delegations"] == [] and w["over"] == 0
     assert w["why"] == "이 launch 에는 위임이 없어 새 워커는 모두 승인 카드"
@@ -1313,7 +1316,7 @@ def test_a_revoked_delegation_is_the_reason_given(home):
         "group": "w", "label": "워커", "workflow": "milestone-worker-v2", "max": 3})
     spawn_delegation.revoke(d["id"], "holder session ended")
     out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
-                             **_deps(_board_with(_down()), "x"))
+                             **_deps(_board_with(_down()), "x", opener=_no_gds6))
     assert out["workers"]["why"].startswith("위임이 해지됐다(holder session ended)")
 
 
@@ -1394,7 +1397,7 @@ def _legacy(home, *, looks=None):
              "mz-f1-w2": {"status": "exited", "parent": "mz-f1-sched", "cwd": "/ws"},
              "mz-f1-w3": {"status": "idle", "parent": "someone", "cwd": "/ws"}}
     table.update(looks or {})
-    deps = _deps(_board_with(_down()), "x")
+    deps = _deps(_board_with(_down()), "x", opener=_no_gds6)
     deps["lookup"] = table.get
     deps["runs_of"] = lambda _cwd, s: ([{"scope": f"{s}@main", "workflow": "milestone-scheduler-v2",
                                          "status": "running", "current": []}]
@@ -1716,3 +1719,100 @@ def test_an_unreadable_run_falls_back_to_the_default_concurrency(home, run_statu
 ])
 def test_run_concurrency_reads_a_running_runs_integer_input(run, want):
     assert fleet_status.run_concurrency(run) == want
+
+
+# --------------------------------------------------------------------------- #
+# the build's stage timings and the gds6 reads it starts early (claunch-hu9f6)
+# --------------------------------------------------------------------------- #
+
+def _progress_body():
+    return {"state": "ok", "error": "", "row": None, "computed_at": "", "stages": None,
+            "board_error": None, "cached": False, "timeout": None}
+
+
+def test_the_answer_carries_the_seconds_of_each_stage(home, gds6):
+    srv = gds6([_run("run.w1", "s1", root="/scratch/scope-s1", questions=5)])
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
+                             **_deps(_board_with(srv.url), srv.url,
+                                     progress_of=lambda p: _progress_body()))
+    t = out["timings"]
+    assert {"sessions", "root_run", "board_export", "planner_of", "scope_rows", "state",
+            "human_steps", "progress", "planner_panel", "threads", "actions", "total"} <= set(t)
+    assert all(isinstance(v, float) and v >= 0 for v in t.values())
+    assert t["total"] >= max(v for k, v in t.items() if k != "total")
+
+
+def test_only_a_slow_build_writes_its_stages_to_the_log(home, gds6, monkeypatch, caplog):
+    srv = gds6([])
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    deps = _deps(_board_with(srv.url), srv.url, progress_of=lambda p: _progress_body())
+    preset = fleet.get_preset("milestone")[0]
+    caplog.set_level("WARNING", logger="claunch.daemon.fleet_status")
+    monkeypatch.setattr(fleet_status, "SLOW_BUILD_LOG_S", 3600.0)
+    fleet_status.build(rec, preset=preset, **deps)
+    assert not [r for r in caplog.records if "slow fleet status build" in r.getMessage()]
+    monkeypatch.setattr(fleet_status, "SLOW_BUILD_LOG_S", 0.0)
+    fleet_status.build(rec, preset=preset, **deps)
+    lines = [r.getMessage() for r in caplog.records if "slow fleet status build" in r.getMessage()]
+    assert len(lines) == 1 and rec["id"] in lines[0] and "scope_rows=" in lines[0]
+
+
+def test_the_progress_read_waits_on_gds6_while_the_board_is_read(home, gds6, monkeypatch):
+    # The scope rows wait (up to 5 s) for the progress read to have started:
+    # read one after the other, the build would sit out the wait and find
+    # it never started.
+    srv = gds6([])
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    started = threading.Event()
+
+    def read(_planner):
+        started.set()
+        return _progress_body()
+
+    seen = {}
+    real = milestone.scope_rows
+
+    def scope_rows(b, spec):
+        seen["started"] = started.wait(5)
+        return real(b, spec)
+    monkeypatch.setattr(milestone, "scope_rows", scope_rows)
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
+                             **_deps(_board_with(srv.url), srv.url, progress_of=read))
+    assert seen == {"started": True}
+    assert out["progress"]["gds6"]["state"] == "ok"
+
+
+def test_a_progress_read_that_raises_marks_only_its_cells(home, gds6):
+    srv = gds6([_run("run.w1", "s1", root="/scratch/scope-s1", questions=5)])
+    rec = _record(launch={"inputs": {"spec": NAME}})
+
+    def read(_planner):
+        raise RuntimeError("boom")
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
+                             **_deps(_board_with(srv.url), srv.url, progress_of=read))
+    g = out["progress"]["gds6"]
+    assert g["state"] == "refused" and "boom" in g["error"]
+    cells = {c["key"]: c for c in out["progress"]["cells"]}
+    assert cells["design"]["state"] == cells["implementation"]["state"] == "down"
+    assert cells["landing"]["state"] == "ok", "the board's cells are drawn regardless"
+    assert out["milestone"]["rows"] and not out["milestone"]["error"]
+    assert out["planner"]["runs"][0]["questions"] == 5
+
+
+@pytest.mark.parametrize("status, want", [
+    ({"implemented": 0, "in_progress": 37, "unimplemented": 853}, "규칙 구현 0 · 진행 중 37 / 890"),
+    ({"implemented": 5, "in_progress": 0, "unimplemented": 885}, "규칙 구현 5 · 진행 중 0 / 890"),
+    ({"implemented": 5, "in_progress": None}, "규칙 구현 5 · 진행 중 0 / 890"),
+    ({"implemented": 5, "unimplemented": 885}, "규칙 구현 5/890"),
+    ({}, "규칙 구현 0/890"),
+], ids=["m1", "none-in-progress", "null", "no-field", "no-status"])
+def test_the_rules_in_progress_are_counted_apart(status, want):
+    # claunch-hu9f6, the user (th-37579e m-c3377187): M1 answered implemented
+    # 0, in_progress 37 of 890 rules; an answer without the field keeps the
+    # old line.
+    row = contract_v1_row()
+    row["implementation"].update(rules=890, status=status, off_master=0)
+    got = {"state": "ok", "row": row, "board_error": None}
+    impl = fleet_status._gds6_cells(got, "w", "M1", PUBLIC)[1]
+    assert impl["sub"] == want

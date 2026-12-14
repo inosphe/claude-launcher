@@ -288,6 +288,16 @@ Fleet 페이지의 **현황** 탭(`#/fleet/status`)은 왼쪽에 실행 기록(4
 (`milestone._Snapshot.load_board`). export 에 빠진 이슈(message)에 의존하는 범위 행은 `show` 로
 다시 읽고, 라벨 목록은 `list --all` 이 내지 않는 gate 를 뺀다.
 
+응답의 `timings` 는 그 답을 만든 계산의 단계별 시간(초)과 합계 `total` 이다(claunch-hu9f6).
+단계 이름은 `sessions`, `root_run`, `board_export`, `planner_of`, `scope_rows`, `state`,
+`human_steps`, `progress`, `planner_panel`, `threads`, `actions` 이고, 그 기록이 선언하지 않은
+단계는 빠진다. 합계가 `fleet_status.SLOW_BUILD_LOG_S`(5초) 이상인 계산만 daemon.log 에
+`slow fleet status build <id>: ...` 한 줄을 남긴다. 탭이 열려 있는 동안 계산이 10초마다 돌기
+때문에 모든 계산을 기록하면 로그가 계속 늘어난다. gds6 진행률과 clerk 기록 읽기는 planner 블록만
+있으면 되므로, planner 를 읽은 직후 별도 스레드에서 시작하고 그동안 보드를 읽는다. 두 읽기는
+`planner_http` 의 키별 락과 캐시를 그대로 쓰고, 보드 snapshot 은 계산하는 스레드 하나만 읽는다.
+먼저 시작한 진행률 읽기가 예외를 내면 진행률의 gds6 두 칸만 `gds6 응답 오류` 로 그린다.
+
 beads.remote 가 다른 머신으로 보내는 보드도 export 한 번으로 읽는다(claunch-xd5bn). 요청 쪽
 `claunch beads export -o <파일>` 은 로컬 export 와 같은 호출 정책 검사를 통과한 뒤 relay 연산
 `export.rows` 한 번으로 보관 쪽에 간다. 보관 쪽 데몬은 `bd serve` 를 거치지 않고 자기 `bd` 로
@@ -455,7 +465,7 @@ actions:
 | 칸 | 수 | 출처·링크 |
 |---|---|---|
 | 설계 | `design.counts` 의 (covered + excluded) / features, 보조 줄 「남음 N · 제외 N」 | gds6 `GET /w/<ws>/api/milestone-progress`, 링크는 공개 주소 아래 규칙 목록 |
-| 구현 | `implementation.runs` 의 done / 전체, 보조 줄 「규칙 구현 I/R」(master 밖, 원장 읽기 실패) | 같은 gds6 응답 |
+| 구현 | `implementation.runs` 의 done / 전체, 보조 줄 「규칙 구현 I · 진행 중 P / R」(gds6 응답에 `implementation.status.in_progress` 가 없으면 「규칙 구현 I/R」, 그 뒤에 master 밖, 원장 읽기 실패) | 같은 gds6 응답 |
 | 착지 | 에픽 범위 닫힘 / 전체, 보조 줄 「에픽 E · 진행 N」 | 보드, 링크 `#/beads/<에픽>` |
 | 확인 | 「한 판 확인」 승인·병합 두 단계 | 같은 화면의 확인 카드 |
 
