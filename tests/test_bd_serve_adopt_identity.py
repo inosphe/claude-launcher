@@ -243,7 +243,15 @@ def test_an_operators_serve_from_the_setting_is_read_and_never_stopped(tmp_path)
 # --------------------------------------------------------------------------- #
 # the shipped check
 # --------------------------------------------------------------------------- #
+def _on_a_proc_platform(monkeypatch):
+    """Stand in for a platform with /proc, so the identity and parent checks
+    below run on Windows too: there `_identity_readable()` is False and
+    `_not_ours_to_adopt` returns "" before reaching them (claunch-qc7oq.1)."""
+    monkeypatch.setattr(bd_serve, "_identity_readable", lambda: True)
+
+
 def _passes_identity(monkeypatch):
+    _on_a_proc_platform(monkeypatch)
     monkeypatch.setattr(bd_serve, "_not_the_recorded_serve", lambda *a: "")
 
 
@@ -273,6 +281,7 @@ def test_an_orphan_or_unreadable_parent_is_ours(tmp_path, monkeypatch):
 
 
 def test_a_failed_identity_is_the_answer_whatever_the_parent(tmp_path, monkeypatch):
+    _on_a_proc_platform(monkeypatch)
     monkeypatch.setattr(bd_serve, "_not_the_recorded_serve", lambda *a: "reused")
     monkeypatch.setattr(bd_serve, "_parent_ppid", lambda pid: os.getpid())
     assert bd_serve._not_ours_to_adopt({"pid": 999}, tmp_path, "bd") == "reused"
