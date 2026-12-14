@@ -657,6 +657,22 @@ def _cmd_guard(args) -> int:
     return 0
 
 
+def _cmd_kill_guard(args) -> int:
+    """The Claude Code PreToolUse hook for ``pkill``/``killall`` (``daemon/kill_guard``).
+    It sits beside the window guard because both are Bash hooks; it has nothing to do
+    with the test window. Any failure allows the call."""
+    try:
+        import json
+
+        from .daemon import kill_guard
+        reply = kill_guard.decide(json.loads(sys.stdin.read() or "{}"))
+        if reply is not None:
+            print(json.dumps(reply, ensure_ascii=False))
+    except Exception:  # noqa: BLE001 - fail-open
+        pass
+    return 0
+
+
 def _cmd_refs(args) -> int:
     """The measuring refs of window requests (claunch-i5bqz.19): the local
     ``refs/claunch/window/*`` and the remote ``refs/claunch/pool/*``. A dry
@@ -1228,3 +1244,5 @@ def register(sub) -> None:
 
     p = wsub.add_parser("guard", help=argparse.SUPPRESS)   # the PreToolUse hook; not for people
     p.set_defaults(func=_cmd_guard)
+    p = wsub.add_parser("kill-guard", help=argparse.SUPPRESS)   # the pkill/killall hook; not for people
+    p.set_defaults(func=_cmd_kill_guard)
