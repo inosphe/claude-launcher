@@ -420,13 +420,24 @@ def check_all_profiles() -> Tuple[List[str], List[str]]:
     -- and this is the entry point that loops, so the two cannot drift.
 
     Returns ``(lines, gaps)`` like :func:`check_skills`, where ``gaps`` is the
-    union of every profile's missing names, so the caller still sets its exit
+    union of every profile's missing names plus the directory name of any
+    profile that could not be read at all, so the caller still sets its exit
     code from a value rather than from parsing its own output. A machine with
     no profiles says so and reports nothing missing -- there is nothing to be
     missing from (claunch-r0z6w.1.1: before this, ``--check --all-profile``
     fell through to the user-scope branch and reported the *global* directory,
     which reads as 10 of 10 missing on a machine whose profiles were all
     complete).
+
+    A directory whose name no selector accepts is reported and skipped rather
+    than raised on (claunch-r0z6w.1.1.1). ``profile.list_all`` returns every
+    directory under ``profiles/``, including one a hand-made ``mkdir`` created
+    with a space in its name, and :func:`check_skills` validates the name it is
+    given -- so before this the whole fan-out died with a ``ProfileError``
+    traceback on the first bad directory, and no later profile was checked.
+    The name is still counted (``gaps`` holds it) because a profile the check
+    could not read is not a profile that passed: the CLI's exit code has to
+    stay 1 while one is there.
     """
     from . import profile as profile_mod
 
@@ -436,7 +447,15 @@ def check_all_profiles() -> Tuple[List[str], List[str]]:
     lines: List[str] = []
     gaps: List[str] = []
     for p in profiles:
-        block, missing = check_skills(p.name)
+        try:
+            block, missing = check_skills(p.name)
+        except profile_mod.ProfileError as exc:
+            # Name the directory, say why it was skipped, and keep going: the
+            # other profiles' blocks are what this flag exists to report.
+            lines.append(f"profile {p.name!r} -> cannot check: {exc}")
+            lines.append(f"  fix: rename or remove {p.config_dir}")
+            gaps.append(p.name)
+            continue
         lines += block
         gaps += missing
     return lines, gaps

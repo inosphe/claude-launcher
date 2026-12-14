@@ -66,7 +66,11 @@ What "isolated" covers, and why each variable is here
 
 The list is read from the environment *before* any of it is replaced -- it is
 the caller's real homes that get guarded, not the throwaway ones this file
-hands the child.
+hands the child. The caller's own ``CLAUNCH_CURSOR_HOME``/``CLAUNCH_DEVIN_HOME``
+are not read for this list at all (claunch-r0z6w.1.2.1): a reproduction started
+through this helper already has them pointing into a throwaway home, and a
+nested one would then guard its own throwaway paths. Those two entries are the
+*directories a lost override resolves to*, which is what the guard is for.
 
 Exit codes: the child's own status. The child asserts its own isolation before
 the reproduction body, so a lost isolation shows up as that assertion's failure
@@ -126,20 +130,30 @@ def real_homes(env: dict) -> list:
     with no overrides the first two entries are the same shape under different
     names only when ``$HOME`` itself is ``~/.claude-launcher``, which is rare
     but would otherwise make the guard's message ambiguous.
+
+    The two machine-wide skill homes are listed by their *defaults*, never by
+    whatever ``CLAUNCH_CURSOR_HOME``/``CLAUNCH_DEVIN_HOME`` the caller happens
+    to carry (claunch-r0z6w.1.2.1). Those two variables are cover paths: a
+    reproduction started through this helper is itself inside a throwaway home
+    and the child it starts inherits that, so reading the caller's values put a
+    throwaway directory on the list of "real homes" -- the list's meaning
+    inverted for exactly the nesting it is meant to protect. Losing an override
+    falls back to the *default* directory, which is what the guard has to
+    name; the caller's cover value is a path a lost override never resolves to.
     """
+    fallback = Path(env.get("HOME") or Path.home())
     seen = {}
     for value in (
         str(config._DEFAULT_HOME),
-        str(Path(env.get("HOME") or Path.home())),
+        str(fallback),
         env.get(config.LAUNCHER_HOME_ENV, ""),
         env.get("CLAUNCH_INSTANCE_BASE", ""),
-        # The two machine-wide skill homes. They are outside every path above,
-        # so a reproduction that unsets CLAUNCH_CURSOR_HOME/CLAUNCH_DEVIN_HOME
-        # (or never had them) resolves to these and the guard has to refuse
-        # them; install.cursor_home/devin_home pass their answer through
-        # config.guard_home for that reason (claunch-r0z6w.1.2).
-        env.get("CLAUNCH_CURSOR_HOME", "") or str(Path(env.get("HOME") or Path.home()) / ".cursor"),
-        env.get("CLAUNCH_DEVIN_HOME", "") or _devin_default(env),
+        # The two machine-wide skill homes, at the directory a reproduction
+        # that lost its overrides resolves to. ``install.cursor_home`` and
+        # ``install.devin_home`` pass their answer through
+        # ``config.guard_home`` for that reason (claunch-r0z6w.1.2).
+        str(fallback / ".cursor"),
+        _devin_default(env),
     ):
         value = value.strip()
         if not value:
