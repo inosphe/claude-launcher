@@ -264,6 +264,70 @@ def test_the_guard_lists_the_machine_wide_skill_homes(tmp_path):
     assert not any(str(base) in h for h in homes)
 
 
+def test_the_caller_cover_paths_are_not_listed_as_real_homes(tmp_path):
+    """A nested reproduction must not guard its own throwaway cover paths.
+
+    ``CLAUNCH_CURSOR_HOME``/``CLAUNCH_DEVIN_HOME`` are cover paths: this helper
+    sets them to a directory under the throwaway home, so a reproduction started
+    *from* a reproduction inherits cover paths in its caller environment. Reading
+    them into ``real_homes`` put throwaway directories on the list of real homes
+    (claunch-r0z6w.1.2.1): the guard then refuses the very paths the isolation
+    is supposed to allow, and the list no longer says what its name claims.
+    """
+    mod = _load()
+    outer = tmp_path / "outer" / "home"
+    caller = {
+        "HOME": str(tmp_path / "user-home"),
+        mod.CURSOR_HOME_ENV: str(outer / ".cursor"),
+        mod.DEVIN_HOME_ENV: str(outer / ".devin"),
+    }
+
+    homes = mod.real_homes(caller)
+
+    assert not any(str(outer) in h for h in homes), homes
+    # And the defaults a lost override resolves to are still on the list.
+    assert str(Path(tmp_path / "user-home") / ".cursor") in homes
+
+
+def test_the_guard_still_refuses_a_cover_path_that_fell_back(tmp_path):
+    """The removed entries were the cover paths; the fallbacks stay guarded.
+
+    Dropping the caller's values above must not drop the protection: with the
+    overrides unset, ``install.cursor_home`` resolves the user's real
+    ``~/.cursor``, and that is the path the list has to name.
+    """
+    mod = _load()
+    monkeypatch_home = tmp_path / "user-home"
+    homes = mod.real_homes({"HOME": str(monkeypatch_home)})
+    guarded = {os.path.normcase(os.path.abspath(h)) for h in homes}
+
+    assert os.path.normcase(os.path.abspath(str(monkeypatch_home / ".cursor"))) in guarded
+    assert os.path.normcase(os.path.abspath(str(config._DEFAULT_HOME))) in guarded
+
+
+def test_a_nested_run_lists_no_path_inside_its_own_throwaway_home(tmp_path):
+    """End to end: the child's guard list, read the way the child reads it."""
+    mod = _load()
+    base = tmp_path / "iso"
+    # The caller is itself an isolated run -- exactly the nesting that exposed
+    # the bug: its cover variables point under another throwaway home.
+    caller = mod.environment(tmp_path / "outer", {"HOME": str(tmp_path / "user-home")})
+
+    env = mod.environment(base, caller)
+
+    guarded = env[config.TEST_REAL_HOMES_ENV].split(os.pathsep)
+    home = base / "home"
+    assert not any(
+        os.path.normcase(os.path.abspath(entry)) == os.path.normcase(os.path.abspath(str(home / ".cursor")))
+        for entry in guarded
+    ), guarded
+    # The child's own cover paths are still the throwaway ones, so nothing an
+    # install writes leaves the throwaway home.
+    for name in (mod.CURSOR_HOME_ENV, mod.DEVIN_HOME_ENV):
+        resolved = Path(os.path.abspath(env[name]))
+        assert resolved == home or home in resolved.parents
+
+
 def test_verify_accepts_the_home_the_isolation_actually_points_at(tmp_path, monkeypatch):
     """The same call, with the environment the helper sets, passes.
 

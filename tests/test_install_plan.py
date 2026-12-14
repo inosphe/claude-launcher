@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_launcher import defender, fsplan, install, install_plan, profile, workspaces
+from claude_launcher import config, defender, fsplan, install, install_plan, profile, workspaces
 from claude_launcher.cflow import install as cflow_install
 from claude_launcher.cflow import state as cflow_state
 from claude_launcher.daemon import api
@@ -419,6 +419,47 @@ def test_check_all_profile_with_no_profiles_says_so(roots, tmp_path):
     lines, gaps = install.check_all_profiles()
     assert gaps == []
     assert "no profiles exist" in lines[0]
+    assert cli.run_install(None, None, all_=True, check=True) == 0
+
+
+def test_check_all_profile_reports_an_invalid_name_and_checks_the_rest(roots, tmp_path):
+    """A directory no selector accepts must not end the fan-out with a traceback.
+
+    ``profile.list_all`` returns every directory under ``profiles/``, and a
+    hand-made ``mkdir "bad name"`` is one of them; ``check_skills`` validates
+    the name, so before claunch-r0z6w.1.1.1 the whole check died on the first
+    bad directory and the later profiles were never read. What this pins: the
+    bad name is named in a line, the good profile still gets its own block, and
+    the exit code is 1 -- a directory the check could not read is not one that
+    passed.
+    """
+    from claude_launcher import cli
+
+    profile.create("alpha")
+    install.install_into_profile(profile.require_selector("alpha"))
+    bad = config.profiles_dir() / "bad name"
+    bad.mkdir()
+
+    lines, gaps = install.check_all_profiles()
+    joined = "\n".join(lines)
+    assert "'bad name'" in joined, joined
+    assert "(profile alpha)" in joined, joined
+    assert "ok: all 10 skills are installed" in joined
+    assert gaps == ["bad name"], gaps
+    assert cli.run_install(None, None, all_=True, check=True) == 1
+
+
+def test_check_all_profile_still_passes_with_only_valid_names(roots, tmp_path):
+    """The exception branch must not make a complete machine exit nonzero."""
+    from claude_launcher import cli
+
+    profile.create("alpha")
+    profile.create("beta")
+    install.install_into_profile(profile.require_selector("alpha"))
+    install.install_into_profile(profile.require_selector("beta"))
+
+    _, gaps = install.check_all_profiles()
+    assert gaps == []
     assert cli.run_install(None, None, all_=True, check=True) == 0
 
 
