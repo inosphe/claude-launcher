@@ -423,11 +423,19 @@ def _build(rec: dict, tm: _Timings, pool: ThreadPoolExecutor, *, preset, board, 
             with tm.stage("planner_panel"):
                 out["planner"] = planner_http.gds6_panel(
                     planner, rows, public=public, opener=opener)
+    # claunch-einu7 item 1: a run_failed line carries one link per failed
+    # delivery run, read from the planner panel -- the last gds6 read of the
+    # build, so the links are attached here.
+    if out.get("progress") and isinstance(out["progress"].get("blocker"), dict):
+        out["progress"]["blocker"] = _failed_runs_on(
+            out["progress"]["blocker"], out.get("planner"),
+            str(planner.get("workspace") or ""), public)
     root = root_session(sessions)
     if out["progress"] and out["progress"].get("blocker") and root:
-        b_ = out["progress"]["blocker"]
-        if b_.get("turn") == "agent" and b_.get("stage") in ("landing", "confirm"):
-            b_["who"] = root["session"]
+        stack = [out["progress"]["blocker"]] + list(out["progress"]["blocker"].get("also") or [])
+        for b_ in stack:
+            if b_.get("turn") == "agent" and b_.get("stage") in ("landing", "confirm"):
+                b_["who"] = root["session"]
     if rows and root and threads_of is not None:
         with tm.stage("threads"):
             try:
@@ -437,7 +445,8 @@ def _build(rec: dict, tm: _Timings, pool: ThreadPoolExecutor, *, preset, board, 
             attach_threads(rows, threads, root["session"])
     with tm.stage("actions"):
         out.update(actions_of(rec, decl, sessions, st=st, lookup=lookup,
-                              run_status=run_status, run=root_run))
+                              run_status=run_status, run=root_run,
+                              candidate=[r["id"] for r in rows if r.get("state") == "candidate"]))
     # claunch-9xahu: the state above was computed under the run's
     # concurrency input; the workers block shows that same value.
     if conc is not None and isinstance(out.get("workers"), dict):
@@ -523,14 +532,20 @@ def scope_links(rows: List[dict], planner: dict, public: str) -> List[dict]:
 def actions_of(rec: dict, decl: dict, sessions: List[dict], *, st: dict,
                lookup: Callable[[str], Optional[dict]],
                run_status: Callable[[str, str], Optional[dict]],
-               run: object = _UNREAD) -> dict:
+               run: object = _UNREAD,
+               candidate: Optional[List[str]] = None) -> dict:
     """``{root, root_run, actions[, workers]}`` of launch ``rec``: whether
     each declared action can be pressed now, read from the root session's
     main run and (a preset with a ``workers`` status) the launch's
     delegations against the milestone state ``st``. The one reading of
     "can be pressed" that :func:`build` shows and :func:`action_view`
     presses (claunch-3gvfu): two copies of it would let the button the
-    screen offers and the press the server takes disagree."""
+    screen offers and the press the server takes disagree.
+
+    ``candidate`` names the scopes whose row says ``candidate``; the workers
+    block uses it to say 「병합 대기」 rather than 「진행 중」 for a worker that
+    handed its result in (claunch-einu7 item 2a). It decides no press: a
+    merging worker is not idle either way, so it is never reapable."""
     out: dict = {}
     root = root_session(sessions)
     slot = main_slot(root)
@@ -538,7 +553,7 @@ def actions_of(rec: dict, decl: dict, sessions: List[dict], *, st: dict,
         run = read_root_run(sessions, run_status)
     if any(r.get("run") == "workers" for r in decl["status"]):
         out["workers"] = workers_status(rec, st, lookup, others=[
-            s for s in sessions if not s.get("root")])
+            s for s in sessions if not s.get("root")], candidate=candidate)
     out["root"] = root["session"] if root else ""
     out["root_run"] = slot
     out["actions"] = [_action_state(a, run, out.get("workers")) for a in decl["actions"]]
@@ -691,26 +706,74 @@ def _scope_refs(rows: List[dict]) -> List[dict]:
              "frame_link": r.get("frame_link") or ""} for r in rows]
 
 
+def _failed_run_refs(runs: Optional[List[dict]], ws: str, public: str) -> List[dict]:
+    """``[{id, link, frame_link}]`` of the delivery runs that failed
+    (claunch-einu7 item 1): the run's scope as the id, the run's delivery
+    screen as the link and its frame screen as ``frame_link``. A failed run
+    is :func:`planner_http.judge`'s refusing, final verdict (phase
+    ``failed`` or status ``stopped``), the same reading the ``run_failed``
+    blocker counts from the other side."""
+    out: List[dict] = []
+    for r in runs or []:
+        if not isinstance(r, dict):
+            continue
+        if planner_http.judge(r)[0] != planner_http.EXIT["refused"]:
+            continue
+        frame = str(r.get("frame") or "")
+        out.append({"id": str(r.get("scope") or ""),
+                    "link": str(r.get("link") or "") or frame_link(public, ws, frame),
+                    "frame_link": frame_link(public, ws, frame)})
+    return out
+
+
+def _failed_runs_on(blocker: Optional[dict], panel: Optional[dict], ws: str,
+                    public: str) -> Optional[dict]:
+    """A ``run_failed`` blocker with one ``{id, link, frame_link}`` per failed
+    delivery run of ``panel`` (claunch-einu7 item 1). The panel is read after
+    the progress bar (its stage is the last gds6 read of a build), so the
+    links are attached here instead of inside :func:`_blocker`; ``count`` is
+    then the list's length, taken from the same read as the links so the line
+    and the links cannot disagree."""
+    if not isinstance(blocker, dict) or blocker.get("code") != "run_failed":
+        return blocker
+    failed = _failed_run_refs((panel or {}).get("runs"), ws, public)
+    blocker["scopes"] = failed
+    if failed:
+        blocker["count"] = len(failed)
+    return blocker
+
+
 def _blocker(got: dict, ws: str, public: str, rows: List[dict], step: Optional[dict],
              state: dict) -> Optional[dict]:
     """The one thing holding the milestone, front first: gds6's own blocker
     (design and delivery), then the scopes (a decision, a failure, a hold, a
     result the scheduler has to merge), then the play check. ``turn`` is
     ``human`` or ``agent``; ``who`` names the agent when known (the caller
-    fills the scheduler's session)."""
+    fills the scheduler's session).
+
+    claunch-einu7: a gds6 blocker no longer hides the scope blocker behind
+    it. The gds6 one is still ``blocker`` itself (its fields are unchanged);
+    the scope one stands beside it as ``also``, so a ``run_failed`` line with
+    a ``landing_wait`` behind it says both. A ``run_failed`` blocker also
+    carries ``scopes``: one ``{id, link, frame_link}`` per failed delivery
+    run of the panel's own read, so a person goes to the run from the line.
+    """
     row = got.get("row") if got.get("state") == "ok" else None
     gb = row.get("blocker") if isinstance(row, dict) else None
+    front: Optional[dict] = None
     if isinstance(gb, dict) and gb.get("code"):
-        stage = "design" if gb["code"] in ("no_scopes", "all_excluded", "unassigned_rules") \
+        code = str(gb["code"])
+        stage = "design" if code in ("no_scopes", "all_excluded", "unassigned_rules") \
             else "implementation"
-        return {"stage": stage, "code": str(gb["code"]), "turn": str(gb.get("turn") or "human"),
-                "who": "사람" if gb.get("turn") != "agent" else "에이전트",
-                "message": str(gb.get("message") or gb["code"]),
-                "count": int(gb.get("count") or 0),
-                "link": planner_http.public_path(public, str(gb.get("path") or ""))}
+        front = {"stage": stage, "code": code, "turn": str(gb.get("turn") or "human"),
+                 "who": "사람" if gb.get("turn") != "agent" else "에이전트",
+                 "message": str(gb.get("message") or gb["code"]),
+                 "count": int(gb.get("count") or 0),
+                 "link": planner_http.public_path(public, str(gb.get("path") or ""))}
 
     def scopes(pred) -> List[dict]:
         return [r for r in rows if pred(r)]
+    behind: Optional[dict] = None
     for code, pred, turn, word in (
             ("scope_decision", lambda r: r.get("state") == "decision", "human", "결정 대기"),
             ("scope_failed", lambda r: r.get("state") == "failed", "human", "범위 실패 — 다시 시작"),
@@ -720,11 +783,16 @@ def _blocker(got: dict, ws: str, public: str, rows: List[dict], step: Optional[d
         hit = scopes(pred)
         if hit:
             first = hit[0]
-            return {"stage": "landing", "code": code, "turn": turn,
-                    "who": "사람" if turn == "human" else "에이전트",
-                    "message": f"{word}: {', '.join(r['id'] for r in hit)}",
-                    "count": len(hit), "scopes": _scope_refs(hit),
-                    "link": str(first.get("decision_url") or "") if code == "scope_decision" else ""}
+            behind = {"stage": "landing", "code": code, "turn": turn,
+                      "who": "사람" if turn == "human" else "에이전트",
+                      "message": f"{word}: {', '.join(r['id'] for r in hit)}",
+                      "count": len(hit), "scopes": _scope_refs(hit),
+                      "link": str(first.get("decision_url") or "") if code == "scope_decision" else ""}
+            break
+    if front is not None:
+        return {**front, "also": [behind]} if behind is not None else front
+    if behind is not None:
+        return behind
     # The clerk's records (claunch-bf53p): a scope waiting on them is a wait
     # with a named unlocker, so it is its own blocker rather than a silent
     # ready scope. A wait left open a day, or a clerk that is stopped or
@@ -939,9 +1007,17 @@ def members(records: List[dict], *, preset_of: Callable[[dict], Optional[dict]],
 #: raise the cap with it -- workers beyond the cap would be cards.
 CAPPED_INPUT = "concurrency"
 
+#: A worker class of the panel's own (claunch-einu7 item 2a): every scope it
+#: holds is a candidate -- the result is in and the scheduler has to merge it,
+#: so the worker is not running. :func:`claude_launcher.milestone.workers`
+#: knows only idle / active / parked (the dispatch's classes); this one is
+#: what the screen says, and it decides no press.
+WORKER_MERGING = "merging"
+
 
 def workers_status(rec: dict, st: dict, lookup: Callable[[str], Optional[dict]],
-                   others: Optional[List[dict]] = None) -> dict:
+                   others: Optional[List[dict]] = None,
+                   candidate: Optional[List[str]] = None) -> dict:
     """The ``workers`` status of launch ``rec`` (claunch-rlta1): every worker
     its delegations made that is still a session, classed by
     :func:`claude_launcher.milestone.workers` (idle / active / parked) against
@@ -953,7 +1029,14 @@ def workers_status(rec: dict, st: dict, lookup: Callable[[str], Optional[dict]],
     ``others`` are the fleet's other non-root sessions (:func:`fleet_sessions`
     rows): one that no delegation made is a worker all the same (the launch's
     own workers, one the scheduler made on a card -- claunch-9xahu) and gets a
-    row with ``delegated: False``. It is not reaped from here."""
+    row with ``delegated: False``. It is not reaped from here.
+
+    ``candidate`` names the scopes whose scope row says ``candidate`` (the
+    worker's ``SCOPE REPORT`` is in and the scheduler has a result to try).
+    A worker holding one of them is not "running" -- it handed the result in
+    and waits for the merge -- so its ``class`` is ``merging`` and the panel's
+    chip says 「병합 대기」 (claunch-einu7 item 2a). A worker holding both a
+    candidate and a running scope stays ``active``: it is working on one."""
     from . import spawn_delegation
     every = spawn_delegation.of_launch(str(rec.get("id") or ""))
     dels = [d for d in every if not d.get("revoked")]
@@ -984,16 +1067,26 @@ def workers_status(rec: dict, st: dict, lookup: Callable[[str], Optional[dict]],
     group_of = {s["name"]: s["group"] for s in sessions}
     undelegated = {s["name"] for s in sessions if s.get("delegated") is False}
     waiting = set((st or {}).get("decision") or []) | set((st or {}).get("held") or [])
+    merging = set(candidate or ())
     rows = []
     for w in got["workers"]:
         row = {**w, "group": group_of.get(w["session"], ""), "reapable": False, "why": "",
                "delegated": w["session"] not in undelegated}
+        # claunch-einu7 item 2a: a worker whose every held scope is a
+        # candidate handed its result in and waits for the merge -- it is not
+        # running. One holding any other scope is still working on that one.
+        if row["class"] == milestone.WORKER_ACTIVE and w["scopes"] and \
+                all(x in merging for x in w["scopes"]):
+            row["class"] = WORKER_MERGING
         if not row["delegated"]:
             row["why"] = "위임으로 만든 워커가 아니어서 여기서 정리하지 않는다"
         elif not st:
             row["why"] = "범위 현황을 읽지 못해 정리할 수 있는지 판단하지 않는다"
         elif w["class"] == milestone.WORKER_IDLE:
             row["reapable"] = True
+        elif row["class"] == WORKER_MERGING:
+            row["why"] = "범위를 쥐고 있다: " + ", ".join(
+                f"{x}({'결정 대기·hold' if x in waiting else '병합 대기'})" for x in w["scopes"])
         else:
             row["why"] = "범위를 쥐고 있다: " + ", ".join(
                 f"{x}({'결정 대기·hold' if x in waiting else '진행 중'})" for x in w["scopes"])

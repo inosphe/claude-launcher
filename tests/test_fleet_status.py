@@ -1816,3 +1816,127 @@ def test_the_rules_in_progress_are_counted_apart(status, want):
     got = {"state": "ok", "row": row, "board_error": None}
     impl = fleet_status._gds6_cells(got, "w", "M1", PUBLIC)[1]
     assert impl["sub"] == want
+
+
+# --------------------------------------------------------------------------- #
+# claunch-einu7: the failed runs' links, the merging chip, the blocker behind
+# --------------------------------------------------------------------------- #
+
+def _failed_run(rid, frame, scope, *, phase="failed", status="proposing"):
+    # ``root`` names the scope's worktree, which is how the panel tells the
+    # scope's own run from one someone opened on the same frame by hand
+    # (planner_http._owned); without it the panel lists the frame but no run.
+    return {"run_id": rid, "frame_id": frame, "stage": "wiring", "phase": phase,
+            "status": status, "questions": 0, "branch": None,
+            "root": f"/scratch/scope-{scope}",
+            "created_at": "2026-11-15T06:13:05Z", "updated_at": "2026-11-15T06:13:05Z"}
+
+
+def test_a_run_failed_blocker_links_every_failed_run_of_the_panels_read(home, gds6):
+    """claunch-einu7 item 1: the run_failed line named no run -- a person had
+    the frame's delivery tab and nothing per run. Each failed run of the
+    panel's own read is now one ``{id, link, frame_link}`` on the line, and
+    ``count`` is that list's length: the two come from the same read, so the
+    line never says two and links three (the parent's note on the moving
+    count)."""
+    # s2's board row names its design run (run.b2), s1 waits on a decision so
+    # the panel lists its frame, s3's run is one still going.
+    srv = gds6([_failed_run("run.b2", "s2", "s2"),
+                _failed_run("run.x1", "s1", "s1", status="stopped"),
+                _run("run.s3", "s3", root="/scratch/scope-s3")])
+    gb = {"code": "run_failed", "turn": "human", "message": "전달 실행이 실패했다",
+          "path": "/w/w/plane/#/frames/s1?tab=delivery", "frame_id": "s1", "count": 2}
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    deps = _deps(_board_with(srv.url), srv.url, progress_of=lambda _p: {
+        "state": "ok", "error": "", "row": contract_v1_row(blocker=gb),
+        "computed_at": "", "stages": None, "board_error": None, "cached": False})
+    b = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **deps)["progress"]["blocker"]
+    assert b["code"] == "run_failed"
+    got = [(s["id"], s["link"], s["frame_link"]) for s in b["scopes"]]
+    assert got == [("s1", f"{PUBLIC}/w/w/plane/#/frames/s1?tab=delivery",
+                    f"{PUBLIC}/w/w/plane/#/frames/s1"),
+                   ("s2", f"{PUBLIC}/w/w/plane/#/frames/s2?tab=delivery",
+                    f"{PUBLIC}/w/w/plane/#/frames/s2")], "the running run is not on the line"
+    assert b["count"] == 2
+
+
+def test_a_run_failed_blocker_left_alone_when_the_panel_read_failed(home):
+    """The panel and the progress answer are two reads of one server. A
+    progress answer that says run_failed with no panel behind it keeps the
+    blocker's own count and carries no invented links."""
+    gb = {"code": "run_failed", "turn": "human", "message": "전달 실행이 실패했다",
+          "path": "/w/w/plane/#/frames/s1?tab=delivery", "frame_id": "s1", "count": 3}
+    got = {"state": "ok", "row": contract_v1_row(blocker=gb), "board_error": None}
+    b = fleet_status._failed_runs_on(
+        fleet_status._blocker(got, "w", PUBLIC, [], None, {}), {"runs": []}, "w", PUBLIC)
+    assert b["code"] == "run_failed" and b["count"] == 3 and b["scopes"] == []
+
+
+def test_the_gds6_blocker_no_longer_hides_the_scope_blocker(home):
+    """claunch-einu7 item 2b: the blockers are one line, and gds6's own came
+    first and returned -- a landing_wait behind it was never drawn. The gds6
+    line is still ``blocker`` itself (its fields are what the tests and the
+    page read); the scope line stands beside it as ``also``."""
+    gb = {"code": "run_failed", "turn": "human", "message": "전달 실행이 실패했다",
+          "path": "/w/w/plane/#/frames/f1?tab=delivery", "frame_id": "f1", "count": 1}
+    got = {"state": "ok", "row": contract_v1_row(blocker=gb), "board_error": None}
+    rows = [{"id": "s3", "state": "candidate", "issue_link": "#/beads/s3",
+             "frame_link": f"{PUBLIC}/w/w/plane/#/frames/s3"}]
+    b = fleet_status._blocker(got, "w", PUBLIC, rows, None, {})
+    assert b["code"] == "run_failed" and b["stage"] == "implementation"
+    (also,) = b["also"]
+    assert (also["code"], also["turn"], also["stage"]) == ("landing_wait", "agent", "landing")
+    assert [s["id"] for s in also["scopes"]] == ["s3"]
+    # no second line when there is nothing behind
+    assert "also" not in fleet_status._blocker(got, "w", PUBLIC, [], None, {})
+
+
+def _merging_launch(home, board):
+    """A launch whose delegated workers w2 and w3 hold one assigned scope each."""
+    from claude_launcher.daemon import spawn_delegation
+    rec = _record(launch={"inputs": {"spec": NAME}}, sessions=["sched"])
+    d = spawn_delegation.record(launch=rec["id"], holder="sched", by="web", group={
+        "group": "w", "label": "워커", "workflow": "milestone-worker-v2", "max": 3})
+    for name in ("w2", "w3"):
+        spawn_delegation.add_created(d["id"], name)
+    run = dict(_run_status(), inputs={"spec": NAME, "concurrency": 2, "fail_limit": 3})
+    deps = _deps(board, "x", run=run, opener=_no_gds6)
+    deps["lookup"] = {"sched": {"status": "idle", "parent": "boss", "cwd": "/ws"},
+                      "w2": {"status": "busy", "parent": "sched", "cwd": "/ws"},
+                      "w3": {"status": "busy", "parent": "sched", "cwd": "/ws"}}.get
+    return rec, deps
+
+
+def test_a_worker_whose_scope_is_a_candidate_is_merging_not_running(home):
+    """claunch-einu7 item 2a: an assigned scope whose worker's ``SCOPE REPORT``
+    is newer than the assignment is a candidate -- the scheduler has a result
+    to merge -- and the worker row said 「진행 중」. It says 「병합 대기」 now."""
+    b = _board_with(_down())
+    b.rows["s6"]["assignee"] = "w2"
+    b.comment("s6", "MILESTONE ASSIGNED: w2")
+    b.comment("s6", "SCOPE REPORT: worker w2 — 브랜치 s6 에 결과")
+    b.rows["s2"]["assignee"] = "w3"
+    rec, deps = _merging_launch(home, b)
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **deps)
+    rows = {r["session"]: r for r in out["workers"]["rows"]}
+    assert rows["w2"]["scopes"] == ["s6"]
+    assert rows["w2"]["class"] == fleet_status.WORKER_MERGING
+    assert "s6(병합 대기)" in rows["w2"]["why"]
+    assert rows["w2"]["reapable"] is False, "a merging worker is not idle"
+    assert rows["w3"]["class"] == "active" and "s2(진행 중)" in rows["w3"]["why"]
+
+
+def test_a_worker_holding_a_candidate_and_a_running_scope_stays_active(home):
+    """The chip names the worker's work: one running scope is work, so a
+    candidate beside it does not make the worker 「병합 대기」."""
+    b = _board_with(_down())
+    b.rows["s6"]["assignee"] = "w2"
+    b.comment("s6", "MILESTONE ASSIGNED: w2")
+    b.comment("s6", "SCOPE REPORT: worker w2 — 브랜치 s6 에 결과")
+    b.rows["s2"]["assignee"] = "w2"
+    rec, deps = _merging_launch(home, b)
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **deps)
+    w2 = next(r for r in out["workers"]["rows"] if r["session"] == "w2")
+    assert w2["class"] == "active"
+    assert "s6(진행 중)" in w2["why"] and "s2(진행 중)" in w2["why"]
+

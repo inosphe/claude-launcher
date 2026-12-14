@@ -78,12 +78,35 @@ const S = {
   assert.strictEqual(labelled('워커 상한').textContent, '워커 상한 3 · 살아 있음 3 · 여유 0');
   assert(nodes.some(n => n.textContent === '동시 진행 1'), 'the concurrency is its own line');
 
-  // no delegation: the cap line still stands, with the reason
+  // no delegation: the cap line still stands, with the reason. claunch-einu7
+  // item 2c: the line itself now says 「위임 없음」 and the per-worker chip is
+  // gone -- the two said one thing twice.
   const none = {...S, workers: {...S.workers, rows: [], delegations: [], max: 0, live: 0, room: null,
     why: '이 launch 에는 위임이 없어 새 워커는 모두 승인 카드'}};
   const noneNodes = ctx.FleetPage.statusView(none, {press: () => {}, refresh: () => {}, busy: '', notice: ''}).flatMap(all);
   assert.strictEqual(noneNodes.find(n => n.attributes['aria-label'] === '워커 상한').textContent,
-    '워커 상한: 없음 — 이 launch 에는 위임이 없어 새 워커는 모두 승인 카드');
+    '워커 상한: 없음(위임 없음) — 이 launch 에는 위임이 없어 새 워커는 모두 승인 카드');
+
+  // claunch-einu7 item 2c: with no delegation at all, no row repeats
+  // 「위임 없음」; with a delegation that exists, a worker it did not make still
+  // says so (the cap line cannot say that for it).
+  const undeleg = {...S, workers: {...S.workers, rows: [
+    ...S.workers.rows, {session: 'm-w9', class: 'idle', scopes: [], group: '', reapable: true,
+      delegated: false, why: ''}]}};
+  const undelegNodes = ctx.FleetPage.statusView(undeleg, {press: () => {}, refresh: () => {}, busy: '', notice: ''}).flatMap(all);
+  assert(undelegNodes.some(n => n.textContent === '위임 없음'), 'a worker outside the delegation is marked');
+  const noDelegRows = {...undeleg, workers: {...undeleg.workers, delegations: [], max: 0, live: 0,
+    room: null, why: 'x'}};
+  const noDelegNodes = ctx.FleetPage.statusView(noDelegRows, {press: () => {}, refresh: () => {}, busy: '', notice: ''}).flatMap(all);
+  assert(!noDelegNodes.some(n => n.textContent === '위임 없음'), 'the cap line already said it for the block');
+
+  // claunch-einu7 item 2a: a merging worker says 「병합 대기」, not 「진행 중」
+  const merging = {...S, workers: {...S.workers, rows: [
+    ...S.workers.rows, {session: 'm-w4', class: 'merging', scopes: ['s3'], group: 'w',
+      reapable: false, why: '범위를 쥐고 있다: s3(병합 대기)'}]}};
+  const mergeNodes = ctx.FleetPage.statusView(merging, {press: () => {}, refresh: () => {}, busy: '', notice: ''}).flatMap(all);
+  const w4 = mergeNodes.find(n => n.attributes['aria-label'] === '워커 m-w4');
+  assert(w4.children.some(c => c.textContent === '병합 대기'), 'the chip says the merge is pending');
 
   // a cap lowered under the live workers: none is ended, the excess shows
   const over = {...S, workers: {...S.workers, delegations: [{id: 'dl-1', group: 'w', max: 1, live: 3}],
