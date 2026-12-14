@@ -13,6 +13,7 @@ fake spawn and a fake SIGQUIT: no process is signalled or killed.
 """
 import asyncio
 import json
+import os
 import signal
 import socket
 import time
@@ -174,7 +175,7 @@ def test_a_failing_hook_does_not_fail_the_read():
 # --------------------------------------------------------------------------- #
 # the daemon's recovery: dump, then restart
 # --------------------------------------------------------------------------- #
-def _running(tmp_path, *, send_quit, spawned_serve, clock=None):
+def _running(tmp_path, *, send_quit, spawned_serve, clock=None, snapshot=None):
     """A manager that adopted board ``alpha``'s serve (pid 999) and will
     spawn ``spawned_serve`` on a restart."""
     ref = _ref(tmp_path)
@@ -189,6 +190,9 @@ def _running(tmp_path, *, send_quit, spawned_serve, clock=None):
     kwargs = dict(spawn=spawn, dial=lambda u: True, binary="bd",
                   kill_group=lambda pgid: (killed.append(pgid), True)[1],
                   send_quit=send_quit, sleep=lambda s: None,
+                  # pid 999 is fake: its /proc entry, if any, is someone
+                  # else's process (claunch-qc7oq's snapshot reads /proc).
+                  snapshot=snapshot or (lambda pid, pgid: ""),
                   # pid 999 is fake: the adopt step's process check
                   # (claunch-szrmi) would refuse it.
                   identity=lambda record, beads_dir: "")
@@ -416,3 +420,191 @@ def test_without_sigquit_nothing_is_signalled_and_the_board_still_restarts(
     assert manager.recover_wedged("alpha", ref, "") == "restarted"
     assert spawned, "the restart does not depend on the dump"
     assert not list(beads.glob(bd_serve.WEDGE_DUMP_PREFIX + "*.txt"))
+
+
+
+# --------------------------------------------------------------------------- #
+# claunch-qc7oq: the drain survives a high descriptor; a missing dump says why
+# --------------------------------------------------------------------------- #
+def _high_fd_or_skip(fd: int, target: int = 1500) -> int:
+    """Duplicate ``fd`` to ``target`` (above FD_SETSIZE, 1024), raising the
+    soft descriptor limit to reach it; skip when the hard limit forbids it."""
+    resource = pytest.importorskip("resource")
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft <= target:
+        if hard != resource.RLIM_INFINITY and hard <= target:
+            pytest.skip(f"RLIMIT_NOFILE hard limit {hard} is below fd {target}")
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target + 1, hard))
+    return os.dup2(fd, target)
+
+
+@pytest.mark.skipif(os.name == "nt",
+                    reason="the drain reads a Windows pipe by iteration, never "
+                           "through a selector (ServeDrain._pump)")
+def test_a_drain_reads_a_pipe_numbered_above_fd_setsize(tmp_path):
+    """The defect: ``select.select`` refuses a descriptor of 1024 or more with
+    ValueError, the pump took that as the end, and nothing read the serve's
+    stderr again -- every board's log stopped and the SIGQUIT dump went into
+    an unread pipe. A pipe numbered 1500 must still reach the log."""
+    r, w = os.pipe()
+    high = _high_fd_or_skip(r)
+    os.close(r)
+    stream = os.fdopen(high, "rb", buffering=0)
+    log_file = tmp_path / "bd-serve.log"
+    drain = bd_serve.ServeDrain(stream, log_file).start()
+    try:
+        os.write(w, b"goroutine 1 [running]:\nmain.accept()\n")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if log_file.exists() and "main.accept()" in log_file.read_text():
+                break
+            time.sleep(0.02)
+        assert drain.error == ""
+        assert "goroutine 1 [running]:" in log_file.read_text()
+    finally:
+        os.close(w)
+        drain.close()
+
+
+@pytest.mark.skipif(os.name == "nt",
+                    reason="the selector path is POSIX-only (ServeDrain._pump)")
+def test_a_drain_that_cannot_watch_its_pipe_says_so(tmp_path, monkeypatch, caplog):
+    """A drain that stops on an error leaves the child's stderr unread; that
+    must reach the daemon log instead of ending silently."""
+    class Broken:
+        def register(self, *a, **k):
+            raise ValueError("filedescriptor out of range in select()")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bd_serve.selectors, "DefaultSelector", Broken)
+    r, w = os.pipe()
+    stream = os.fdopen(r, "rb", buffering=0)
+    drain = bd_serve.ServeDrain(stream, tmp_path / "bd-serve.log")
+    with caplog.at_level("WARNING", logger=bd_serve.log.name):
+        drain.start()
+        drain._thread.join(timeout=5)
+    os.close(w)
+    assert "out of range" in drain.error
+    assert any("stderr drain" in rec.getMessage() and "no reader" in rec.getMessage()
+               for rec in caplog.records), caplog.text
+    drain.close()
+
+
+def test_a_refused_signal_names_the_command_line(tmp_path, monkeypatch, caplog):
+    """(a) of the issue: the signal was never sent. The log says so and says
+    what the pid turned out to be."""
+    monkeypatch.setattr(beads_db, "set_bd_serve", lambda *a, **k: None)
+    monkeypatch.setattr(bd_serve.signal, "SIGQUIT", 3, raising=False)
+    monkeypatch.setattr(bd_serve, "_proc_cmdline",
+                        lambda pid: ["node", "/opt/bd/bin/bd.js", "serve"])
+    fresh = FakeServe(lines=["bd serve: listening on http://127.0.0.1:45310\n"])
+    manager, ref, _, _, _ = _running(
+        tmp_path, send_quit=lambda pid: False, spawned_serve=fresh)
+    with caplog.at_level("WARNING", logger=bd_serve.log.name):
+        assert manager.recover_wedged("alpha", ref, "") == "restarted"
+    text = caplog.text
+    assert "SIGQUIT not sent" in text and "bd.js serve" in text, text
+
+
+def test_a_signal_answered_by_nothing_is_told_apart(tmp_path, monkeypatch, caplog):
+    """(b) of the issue: the signal went out and nothing reached the log."""
+    monkeypatch.setattr(beads_db, "set_bd_serve", lambda *a, **k: None)
+    fresh = FakeServe(lines=["bd serve: listening on http://127.0.0.1:45311\n"])
+    ticks = [0.0]
+    manager, ref, _, _, _ = _running(
+        tmp_path, send_quit=lambda pid: True, spawned_serve=fresh,
+        clock=lambda: ticks[0])
+
+    def sleep(_s):
+        ticks[0] += 0.5
+
+    manager._sleep = sleep
+    with caplog.at_level("WARNING", logger=bd_serve.log.name):
+        assert manager.recover_wedged("alpha", ref, "") == "restarted"
+    assert "SIGQUIT sent to pid 999; nothing reached" in caplog.text, caplog.text
+
+
+def test_a_snapshot_is_kept_when_the_signal_yields_nothing(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(beads_db, "set_bd_serve", lambda *a, **k: None)
+    fresh = FakeServe(lines=["bd serve: listening on http://127.0.0.1:45312\n"])
+    manager, ref, beads, _, _ = _running(
+        tmp_path, send_quit=lambda pid: False, spawned_serve=fresh,
+        snapshot=lambda pid, pgid: f"pid {pid}: bd serve\n  thread 1: state S wchan pipe_write\n")
+    with caplog.at_level("WARNING", logger=bd_serve.log.name):
+        assert manager.recover_wedged("alpha", ref, "") == "restarted"
+    dumps = sorted(beads.glob(bd_serve.WEDGE_DUMP_PREFIX + "*.txt"))
+    assert len(dumps) == 1
+    body = dumps[0].read_text()
+    assert "# process snapshot (before SIGQUIT)" in body
+    assert "wchan pipe_write" in body
+    assert "process snapshot" in caplog.text and "thread dump not taken" in caplog.text
+
+
+def test_snapshot_and_dump_share_one_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(beads_db, "set_bd_serve", lambda *a, **k: None)
+    fresh = FakeServe(lines=["bd serve: listening on http://127.0.0.1:45313\n"])
+    beads = Path(_ref(tmp_path).db).parent
+    quit_fn, _ = _quit_writing(beads)
+    manager, ref, beads, _, _ = _running(
+        tmp_path, send_quit=quit_fn, spawned_serve=fresh,
+        snapshot=lambda pid, pgid: "pid 999: bd serve\n")
+    assert manager.recover_wedged("alpha", ref, "") == "restarted"
+    body = sorted(beads.glob(bd_serve.WEDGE_DUMP_PREFIX + "*.txt"))[0].read_text()
+    assert body.index("# process snapshot") < body.index("goroutine 1 [running]")
+
+
+def test_a_snapshot_that_raises_does_not_stop_the_restart(tmp_path, monkeypatch):
+    """The snapshot is evidence; the restart is the recovery. A failure in
+    the first must never cost the second."""
+    monkeypatch.setattr(beads_db, "set_bd_serve", lambda *a, **k: None)
+    fresh = FakeServe(lines=["bd serve: listening on http://127.0.0.1:45314\n"])
+
+    def boom(pid, pgid):
+        raise RuntimeError("proc vanished")
+
+    manager, ref, _, spawned, _ = _running(
+        tmp_path, send_quit=lambda pid: False, spawned_serve=fresh, snapshot=boom)
+    assert manager.recover_wedged("alpha", ref, "") == "restarted"
+    assert spawned
+
+
+def test_a_dump_step_that_raises_does_not_stop_the_restart(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(beads_db, "set_bd_serve", lambda *a, **k: None)
+    fresh = FakeServe(lines=["bd serve: listening on http://127.0.0.1:45315\n"])
+
+    def boom(pid):
+        raise RuntimeError("unexpected")
+
+    manager, ref, _, spawned, _ = _running(
+        tmp_path, send_quit=boom, spawned_serve=fresh)
+    with caplog.at_level("WARNING", logger=bd_serve.log.name):
+        assert manager.recover_wedged("alpha", ref, "") == "restarted"
+    assert spawned
+    assert "the dump step raised" in caplog.text
+
+
+def test_no_proc_means_no_snapshot(monkeypatch):
+    """Windows and macOS have no /proc: the snapshot is skipped quietly."""
+    monkeypatch.setattr(bd_serve.os.path, "isdir", lambda p: False)
+    assert bd_serve._proc_snapshot(os.getpid(), os.getpid(), "bd") == ""
+
+
+def test_a_pid_that_is_not_a_serve_is_not_described(monkeypatch):
+    monkeypatch.setattr(bd_serve.os.path, "isdir", lambda p: True)
+    monkeypatch.setattr(bd_serve, "_proc_cmdline", lambda pid: ["/usr/bin/vim", "x"])
+    assert bd_serve._proc_snapshot(4242, 4242, "bd") == ""
+
+
+@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="needs Linux /proc")
+def test_the_snapshot_reads_threads_and_stays_within_its_bounds(monkeypatch):
+    monkeypatch.setattr(bd_serve, "_looks_like_serve", lambda argv, binary: True)
+    me = os.getpid()
+    text = bd_serve._proc_snapshot(me, os.getpgid(me), "bd")
+    assert f"pid {me}:" in text and "thread " in text and "wchan" in text
+    assert len(text) <= bd_serve.WEDGE_SNAPSHOT_MAX_BYTES
+    ticks = iter([0.0] + [10.0] * 100000)
+    cut = bd_serve._proc_snapshot(me, os.getpgid(me), "bd", budget=1.0,
+                                  clock=lambda: next(ticks))
+    assert "budget used up" in cut
