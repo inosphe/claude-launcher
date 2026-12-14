@@ -267,6 +267,11 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
     rows: List[dict] = []
     st: dict = {}
     public = ""
+    # claunch-9xahu: the root run is read once, before the state, so the
+    # state's ``next`` is decided under the run's own concurrency input and
+    # the actions below show the same run (no second read).
+    root_run = read_root_run(sessions, run_status)
+    conc = run_concurrency(root_run)
     if kinds & {"milestone", "planner", "workers"}:
         # A record from before claunch-dwwyx keeps the value under the run
         # input's name (``spec``); normalize_inputs moves it to ``epic``.
@@ -291,7 +296,9 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
             epic = milestone.find_epic(b, spec)
             planner = milestone.planner_of(b, epic["id"])
             rows = milestone.scope_rows(b, spec)
-            st = milestone.state(b, spec, prereq=milestone.PREREQ_NOT_READ)
+            st = milestone.state(
+                b, spec, prereq=milestone.PREREQ_NOT_READ,
+                concurrency=conc if conc is not None else milestone.DEFAULT_CONCURRENCY)
             ms.update(epic=epic["id"], rows=rows, state={k: st.get(k) for k in (
                 "next", "scopes", "concurrency", "assignments", "check", "check_status")},
                 integration_branch=planner.get("integration_branch") or "",
@@ -332,17 +339,44 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
         except Exception:  # noqa: BLE001 -- unreadable threads leave the rows without links
             threads = []
         attach_threads(rows, threads, root["session"])
-    out.update(actions_of(rec, decl, sessions, st=st, lookup=lookup, run_status=run_status))
-    # claunch-9xahu: the run's 「동시 진행」 input is the concurrency; the
-    # state was read without it (DEFAULT_CONCURRENCY, 1). The value the
-    # action already carries is the one shown -- no second run read.
-    conc = concurrency_of(out.get("actions") or [])
-    if conc is not None:
-        if isinstance(out.get("milestone"), dict) and isinstance(out["milestone"].get("state"), dict):
-            out["milestone"]["state"]["concurrency"] = conc
-        if isinstance(out.get("workers"), dict):
-            out["workers"]["concurrency"] = conc
+    out.update(actions_of(rec, decl, sessions, st=st, lookup=lookup, run_status=run_status,
+                          run=root_run))
+    # claunch-9xahu: the state above was computed under the run's
+    # concurrency input; the workers block shows that same value.
+    if conc is not None and isinstance(out.get("workers"), dict):
+        out["workers"]["concurrency"] = conc
     return out
+
+
+#: ``actions_of`` was not handed the root run: it reads it itself.
+_UNREAD = object()
+
+
+def read_root_run(sessions: List[dict],
+                  run_status: Callable[[str, str], Optional[dict]]) -> Optional[dict]:
+    """The root session's main run (``runtime.status`` payload), or ``None``
+    when there is none or it cannot be read -- an unreadable run is "no
+    run", not a 500."""
+    slot = main_slot(root_session(sessions))
+    if not slot:
+        return None
+    try:
+        return run_status(slot["cwd"], slot["scope"])
+    except Exception:  # noqa: BLE001 -- an unreadable run is "no run", not a 500
+        return None
+
+
+def run_concurrency(run: Optional[dict]) -> Optional[int]:
+    """The root run's :data:`CAPPED_INPUT` input while the run is running
+    (the value the ``input concurrency`` action shows, :func:`_action_state`),
+    else ``None``: the panel then computes the state under
+    :data:`claude_launcher.milestone.DEFAULT_CONCURRENCY` as before."""
+    if not run or run.get("status") != "running":
+        return None
+    v = (run.get("inputs") or {}).get(CAPPED_INPUT)
+    if isinstance(v, int) and not isinstance(v, bool) and v >= 1:
+        return v
+    return None
 
 
 def concurrency_of(actions: List[dict], fallback=None):
@@ -391,7 +425,8 @@ def scope_links(rows: List[dict], planner: dict, public: str) -> List[dict]:
 
 def actions_of(rec: dict, decl: dict, sessions: List[dict], *, st: dict,
                lookup: Callable[[str], Optional[dict]],
-               run_status: Callable[[str, str], Optional[dict]]) -> dict:
+               run_status: Callable[[str, str], Optional[dict]],
+               run: object = _UNREAD) -> dict:
     """``{root, root_run, actions[, workers]}`` of launch ``rec``: whether
     each declared action can be pressed now, read from the root session's
     main run and (a preset with a ``workers`` status) the launch's
@@ -401,13 +436,9 @@ def actions_of(rec: dict, decl: dict, sessions: List[dict], *, st: dict,
     screen offers and the press the server takes disagree."""
     out: dict = {}
     root = root_session(sessions)
-    run = None
     slot = main_slot(root)
-    if slot:
-        try:
-            run = run_status(slot["cwd"], slot["scope"])
-        except Exception:  # noqa: BLE001 -- an unreadable run is "no run", not a 500
-            run = None
+    if run is _UNREAD:
+        run = read_root_run(sessions, run_status)
     if any(r.get("run") == "workers" for r in decl["status"]):
         out["workers"] = workers_status(rec, st, lookup, others=[
             s for s in sessions if not s.get("root")])

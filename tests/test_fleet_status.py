@@ -1666,3 +1666,53 @@ def test_a_closed_scopes_clerk_hold_does_not_block(home):
     assert rows[0]["clerk"]["wait"] is True, "the input rows are not changed"
     refs = fleet_status._scope_refs([dict(out[1], issue_link="#/beads/s2")])
     assert refs == [{"id": "s2", "link": "#/beads/s2", "frame_link": ""}]
+
+
+
+def test_next_is_decided_under_the_runs_concurrency_not_the_default(home):
+    # Review of claunch-9xahu (CHANGES REQUESTED @ e1e46b962): with only the
+    # shown number replaced, one active scope and a ready one under an input
+    # of 2 read 「next wait」 beside 「동시 진행 2」 while the run assigns.
+    rec, d, deps = _managed(home)
+    reads = []
+    deps["run_status"] = lambda _c, s: reads.append(s) or dict(
+        _run_status(), inputs={"spec": NAME, "concurrency": 2})
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **deps)
+    st = out["milestone"]["state"]
+    assert st["next"] == "assign"
+    assert st["concurrency"] == 2 and out["workers"]["concurrency"] == 2
+    assert len(reads) == 1, "the root run is read once, before the state"
+
+
+def test_the_same_board_waits_under_an_input_of_one(home):
+    rec, d, deps = _managed(home)
+    deps["run_status"] = lambda _c, _s: dict(_run_status(), inputs={"spec": NAME, "concurrency": 1})
+    st = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **deps)["milestone"]["state"]
+    assert st["next"] == "wait" and st["concurrency"] == 1
+
+
+def _raises(_c, _s):
+    raise RuntimeError("run unreadable")
+
+
+@pytest.mark.parametrize("run_status", [lambda _c, _s: None, _raises],
+                         ids=["no-run", "read-raises"])
+def test_an_unreadable_run_falls_back_to_the_default_concurrency(home, run_status):
+    rec, d, deps = _managed(home)
+    deps["run_status"] = run_status
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **deps)
+    st = out["milestone"]["state"]
+    assert not out["milestone"]["error"]
+    assert st["concurrency"] == milestone.DEFAULT_CONCURRENCY and st["next"] == "wait"
+
+
+@pytest.mark.parametrize("run,want", [
+    ({"status": "running", "inputs": {"concurrency": 3}}, 3),
+    ({"status": "running", "inputs": {"concurrency": True}}, None),
+    ({"status": "running", "inputs": {"concurrency": 0}}, None),
+    ({"status": "running", "inputs": {}}, None),
+    ({"status": "halted", "inputs": {"concurrency": 3}}, None),
+    (None, None),
+])
+def test_run_concurrency_reads_a_running_runs_integer_input(run, want):
+    assert fleet_status.run_concurrency(run) == want
