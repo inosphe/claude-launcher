@@ -102,15 +102,16 @@ vm.runInContext(
   // Workspaces left the strip for a page of its own (#/workspaces).
   // Beads joined the strip (claunch-6hhbz.2): the three board settings
   // (database, host machine, relay gates) became one screen there.
-  // Session usage joined after Beads (claunch-2ybw3.11).
-  assert.equal(tabs.children.length, 7);
+  // Session usage joined after Beads (claunch-2ybw3.11), Milestone after
+  // Session usage (claunch-4iggu).
+  assert.equal(tabs.children.length, 8);
   assert.deepEqual(tabs.children.map((t) => t.text),
                    ["General", "Profiles", "Providers", "Beads", "Session usage",
-                    "Install", "VS Code"]);
+                    "Milestone", "Install", "VS Code"]);
   assert.deepEqual(tabs.children.map((t) => t.href),
                    ["#/settings", "#/settings/profiles",
                     "#/settings/providers", "#/settings/beads",
-                    "#/settings/usage",
+                    "#/settings/usage", "#/settings/milestone",
                     "#/settings/install", "#/settings/vscode"]);
   // The section that is up is the one that is not a link away from itself.
   assert.equal(tabs.children[0].cls.includes("on"), true);
@@ -121,7 +122,7 @@ vm.runInContext(
   context.wsSection = "vscode";
   tabs = context.settingsTabs();
   assert.deepEqual(tabs.children.map((t) => t.cls.includes("on")),
-                   [false, false, false, false, false, false, true]);
+                   [false, false, false, false, false, false, false, true]);
 
   // --- the card, declared ------------------------------------------------
   response = { profiles: [], profile_details: details() };

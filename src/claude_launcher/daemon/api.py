@@ -2358,6 +2358,10 @@ def build_app(
     r.add_post("/api/trees/action", h_tree_action)
     r.add_get("/api/sessions/{name}/permissions", h_session_permissions)
     r.add_get("/api/permissions", h_permissions)
+    # Settings > Milestone: the milestone.* rows of the entry-action table
+    # (permissions.py); a person writes them (claunch-4iggu).
+    r.add_get("/api/permissions/milestone", h_milestone_permissions)
+    r.add_post("/api/permissions/milestone", h_milestone_permissions_set)
     r.add_get("/api/tree-requests", h_tree_requests_list)
     r.add_post("/api/tree-requests/{rid}/{verb}", h_tree_request_settle)
     r.add_get("/api/sessions/{name}/merge-check", h_session_merge_check)
@@ -23258,6 +23262,50 @@ def permissions_overview(app: web.Application) -> Dict[str, Any]:
 
 async def h_permissions(request: web.Request) -> web.Response:
     return json_response(await asyncio.to_thread(permissions_overview, request.app))
+
+
+#: The rows Settings > Milestone shows and writes (claunch-4iggu).
+MILESTONE_PERMISSION_PREFIX = "milestone."
+
+
+def milestone_permissions_view() -> Dict[str, Any]:
+    """Settings > Milestone: each ``milestone.*`` action's agent value, its
+    shipped default and where the value comes from, and the block's typos."""
+    from .. import permissions as permissions_mod
+
+    doc = store.load()
+    rows = permissions_mod.rows(MILESTONE_PERMISSION_PREFIX, doc)
+    problems = [line for line in permissions_mod.problems(doc)
+                if line.startswith("permissions." + MILESTONE_PERMISSION_PREFIX)]
+    return {"rows": rows, "problems": problems,
+            "values": list(permissions_mod.VALUES),
+            "config": str(store.path())}
+
+
+async def h_milestone_permissions(request: web.Request) -> web.Response:
+    return json_response(await asyncio.to_thread(milestone_permissions_view))
+
+
+async def h_milestone_permissions_set(request: web.Request) -> web.Response:
+    """A person sets one ``milestone.*`` action's agent value: ``{action,
+    agent}``. Read again by every caller of ``permissions.allows``, so it
+    applies without a daemon restart."""
+    from .. import permissions as permissions_mod
+
+    refused = _person_refusal(request, "changing what an agent may do in a milestone")
+    if refused is not None:
+        return refused
+    body = await _json_body(request)
+    action = str(body.get("action") or "").strip()
+    if not action.startswith(MILESTONE_PERMISSION_PREFIX):
+        return json_error(400, f"action must be a {MILESTONE_PERMISSION_PREFIX}* action")
+    try:
+        await asyncio.to_thread(permissions_mod.set_agent, action, body.get("agent"))
+    except permissions_mod.WriteError as exc:
+        return json_error(400, str(exc))
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+    return json_response(await asyncio.to_thread(milestone_permissions_view))
 
 
 async def h_tree_action(request: web.Request) -> web.Response:

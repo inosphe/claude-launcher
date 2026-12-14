@@ -62,6 +62,17 @@ whose route reaches an entry point it was not meant to take — not a caller
 that means to lie. Caller authentication is a separate concern
 (claunch-e6iew leaves it out of scope on purpose).
 
+The ``milestone.*`` rows can also be changed from the dashboard, Settings ▸
+Milestone (``GET``/``POST /api/permissions/milestone``, claunch-4iggu). That
+write is judged more narrowly than :func:`allows` judges a read: it takes a
+dashboard login (the cookie) and no agent actor, so a token request is refused
+even without the header — an agent must not open its own door, and every
+session holds the token. It is still policy, not a boundary, for the reason
+above. The write goes through :func:`set_agent` (``store.update``), which
+rewrites the file and so drops YAML comments, as every Settings save does.
+Each caller reads the table fresh (:func:`store.load`), so a change applies
+without a daemon restart.
+
 A malformed entry is read as ``deny`` rather than raising: the policy is
 consulted on a path a request just took, and a YAML typo must not turn into a
 500. :func:`problems` reports the typos so ``claunch validate`` and the tests
@@ -213,6 +224,81 @@ def allows(action: str, actor: Optional[dict],
         f"'permissions.{action}: {{agent: allow}}' in "
         "~/.claude-launcher/.claunch.yaml"
     )
+
+
+#: Where the value in force for an action comes from (:func:`rows`): the
+#: shipped default, the config's own row, or a row :func:`problems` reports
+#: (read as deny).
+SOURCE_DEFAULT = "default"
+SOURCE_CONFIG = "config"
+SOURCE_MALFORMED = "malformed"
+
+
+def rows(prefix: str = "", doc: Optional[dict] = None) -> List[dict]:
+    """One row per governed action whose name starts with ``prefix``: the
+    value in force, the shipped default, where the value comes from, and the
+    config's raw row (``None`` when it names nothing).
+
+    The Settings ▸ Milestone tab draws these (claunch-4iggu). ``value`` is
+    :func:`table`'s answer, so a malformed row reads ``deny`` here as it does
+    in :func:`allows`.
+    """
+    block = _block(doc)
+    in_force = table(doc)
+    out: List[dict] = []
+    for action in ACTIONS:
+        if not action.startswith(prefix):
+            continue
+        entry = _entry(block, action)
+        source = (SOURCE_DEFAULT if entry == UNSET
+                  else SOURCE_MALFORMED if entry == MALFORMED
+                  else SOURCE_CONFIG)
+        out.append({
+            "action": action,
+            "value": in_force[action],
+            "default": DEFAULTS[action],
+            "source": source,
+            "raw": block.get(action) if action in block else None,
+        })
+    return out
+
+
+class WriteError(ValueError):
+    """A write :func:`set_agent` refuses before touching the config."""
+
+
+def set_agent(action: str, value: str) -> dict:
+    """Write ``permissions.<action>.agent = value`` through :func:`store.update`.
+
+    Only that one value changes: the block's other rows, the row's other keys
+    and every other key of the document are carried over as :func:`store.load`
+    read them. The store rewrites the whole file (``yaml.safe_dump``), so YAML
+    comments in it are not kept — the same as every other Settings save
+    (claunch-4iggu, DECISION d-comments). Returns the saved document.
+
+    Who may call this is the caller's question: the HTTP route admits a person
+    at a dashboard login only (``daemon.api._person_refusal``).
+    """
+    if action not in ACTIONS:
+        raise WriteError(f"{action!r} is not in the permissions table "
+                         f"(known: {', '.join(ACTIONS)})")
+    value = str(value or "").strip().lower()
+    if value not in VALUES:
+        raise WriteError(f"agent must be one of {', '.join(VALUES)} (got {value!r})")
+
+    def mutate(doc: dict) -> None:
+        block = doc.get("permissions")
+        if block is None:
+            block = doc["permissions"] = {}
+        if not isinstance(block, dict):
+            raise WriteError("the config's permissions block is not a mapping; "
+                             "fix it in ~/.claude-launcher/.claunch.yaml first")
+        row = block.get(action)
+        row = dict(row) if isinstance(row, dict) else {}
+        row[AXIS] = value
+        block[action] = row
+
+    return store.update(mutate)
 
 
 def problems(doc: Optional[dict] = None) -> List[str]:

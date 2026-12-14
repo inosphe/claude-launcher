@@ -1170,6 +1170,7 @@ BROWSER_CHECKS = [
         "spawnmanualfirst_browser.cjs",
         "gateaside_browser.cjs",
         "permissions_browser.cjs",
+        "milestonesettings_browser.cjs",
         "filldefault_browser.cjs",
         "seedmesh_browser.cjs",
         "stats_browser.cjs",
