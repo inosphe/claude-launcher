@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -40,6 +41,17 @@ import claude_launcher
 from claude_launcher.cflow2 import frontend, layers, runtime
 
 V2 = Path(claude_launcher.__file__).parent / "workflows" / "v2" / "improv-worker-v2.yaml"
+
+#: The engine's ``do: run`` steps exec their argv without a shell, on whatever
+#: PATH the pytest process has. The sweep runs them under the daemon's PATH,
+#: which has no Git ``usr/bin`` -- so a step that calls a bare ``printf`` fails
+#: with ``cannot execute 'printf': [WinError 2]`` there and ``landing-target-now``
+#: folds to ``fail``, which broke the ten path assertions below while the same
+#: module passed on a shell PATH (claunch-m0cnx; claunch-ydx1e is the same
+#: defect in ``test_cflow2_run_effect.py``). ``sys.executable`` is the
+#: interpreter already running pytest, so this argv no longer depends on the
+#: host PATH.
+_PY = Path(sys.executable).as_posix()
 
 
 def _doc() -> Dict[str, Any]:
@@ -95,6 +107,19 @@ NOT_EXEMPT = {"code": 0, "value": {
 UNREAD = {"code": 2, "value": {"owner": None}}
 
 
+def _argv(*parts: str) -> List[str]:
+    """Render an argv as cflow2 expression strings.
+
+    Each argv item of a ``do: run`` step is a cflow2 expression, so a string
+    constant carries its own quoting. ``repr`` picks it; ``yaml.safe_dump``
+    (``_chart`` dumps the dict, it does not template YAML text) escapes it for
+    the scalar, so the value must not be quoted a second time here -- that is
+    the difference from ``tests/test_cflow2_run_effect.py``'s ``_cmd()``,
+    whose items go through an ``%s`` in a YAML flow sequence.
+    """
+    return [repr(part) for part in parts]
+
+
 def _landing_target_now(answer: Dict[str, Any]) -> Dict[str, Any]:
     """The engine task ``landing-target-now`` for the drive.
 
@@ -103,15 +128,21 @@ def _landing_target_now(answer: Dict[str, Any]) -> Dict[str, Any]:
     values under ``.value``. A guard one level up finds null and the branch
     dies silently while every non-exempt test still passes (claunch-6h3qc
     plan-accept condition 4): the exempt drive below is what pins it.
-    ``printf`` exits 0, so ``code`` is 0; the payload is ``value``.
+    The child exits 0, so ``code`` is 0; the payload is ``value``.
+
+    The child is ``sys.executable``, never a binary off PATH (claunch-m0cnx,
+    claunch-ydx1e): see ``_PY`` above. ``sys.stdout.write`` keeps the output
+    free of the trailing ``\\r\\n`` that ``print`` adds on Windows, which
+    ``parse: json`` would hand to ``json.loads`` unchanged.
     """
     payload = json.dumps(answer.get("value") or {}, ensure_ascii=False)
+    code = "import sys; sys.stdout.write(%s)" % json.dumps(payload)
     return {
         "title": "landing-target-now",
         "executor": ["engine"],
         "effects": ["process.run"],
         "do": [{
-            "run": {"cmd": ["'printf'", "'%s'", "'" + payload + "'"],
+            "run": {"cmd": _argv(_PY, "-c", code),
                     "into": "landing_target_now", "parse": "json",
                     "allow_exit": [0]},
             "at": "enter",
@@ -119,7 +150,13 @@ def _landing_target_now(answer: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _chart(tmp_path, landing=None, landing_now=None):
+def _flow(tmp_path, landing=None, landing_now=None) -> Dict[str, Any]:
+    """The chart ``_chart`` compiles, as the dict it dumps.
+
+    Split out so a test can inspect the steps the drive really execs
+    (``test_the_drive_runs_no_program_off_the_host_path``) instead of parsing
+    the compiled chart back.
+    """
     doc = _doc()
     land = doc["procedures"]["land"]
     align = _find(land["body"], "id", "align")
@@ -185,6 +222,11 @@ def _chart(tmp_path, landing=None, landing_now=None):
         "nodes": nodes,
         "body": [{"id": "land-call", "call": "land", "bind": "land_out"}],
     }
+    return flow
+
+
+def _chart(tmp_path, landing=None, landing_now=None):
+    flow = _flow(tmp_path, landing=landing, landing_now=landing_now)
     return frontend.compile_text(yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
                                  resolve_include=layers.resolver(str(tmp_path)))
 
@@ -421,6 +463,40 @@ def test_review_from_the_validation_reopens_submit(tmp_path, monkeypatch):
                       "integration-request": [{}]},
                      awaits=["landed"])
     assert path.count("peer-review") == 2
+
+
+def test_the_drive_runs_no_program_off_the_host_path():
+    """claunch-m0cnx, claunch-ydx1e: the drive's ``do: run`` step must exec
+    an interpreter this process already knows, never a name resolved through
+    PATH.
+
+    The sweep runs these tests under the daemon's PATH, which has no Git
+    ``usr/bin``. A bare ``printf`` there failed with ``cannot execute
+    'printf': [WinError 2]``, ``landing-target-now`` folded to ``fail``, and
+    the ten path assertions in this module broke while the same module passed
+    on a shell PATH -- so the defect is invisible to a run that merely looks
+    green. This pins the argv itself: every ``cmd`` first element is either
+    the running interpreter or a program the repository keeps on every host.
+    """
+    allowed = {"'git'", "'claunch'", "'uv'"}
+    here = repr(_PY)
+    flow = _flow(Path("."))
+    found: List[str] = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            run = node.get("run")
+            if isinstance(run, dict) and isinstance(run.get("cmd"), list) and run["cmd"]:
+                found.append(run["cmd"][0])
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(flow)
+    assert found, "the drive's chart carries no do: run step"
+    assert [p for p in found if p != here and p not in allowed] == [], found
 
 
 def test_the_request_cycle_has_no_browser_route():
