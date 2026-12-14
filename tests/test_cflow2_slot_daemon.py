@@ -336,7 +336,13 @@ def test_migrate_renames_between_two_holds_where_the_lock_pins_the_slot(tmp_path
     state = RunStore.at(runs / "s15@main").load_state()
     assert state["written_between"] is True
     assert state["scope"] == "s15@main" and state[cstore.DAEMON_KEY] == "main"
-    assert (runs / "s15").is_symlink()
+    # move() only warns when Windows withholds the symlink privilege (WinError
+    # 1314), so the old name is a link on POSIX and on a Windows host that has
+    # Developer Mode, and absent otherwise. The test just above guards the same
+    # assertion the same way; this one did not, and failed on every Windows
+    # host without the privilege (claunch-r0z6w).
+    if os.name != "nt" or (runs / "s15").is_symlink():
+        assert (runs / "s15").is_symlink()
 
 
 def test_migrate_leaves_a_slot_whose_target_exists(tmp_path, monkeypatch):
