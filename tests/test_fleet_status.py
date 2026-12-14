@@ -1146,7 +1146,8 @@ def test_the_four_cells_count_from_gds6_and_the_board(home, progress_srv):
         "design", "implementation", "landing", "confirm"]
     assert (c["design"]["done"], c["design"]["total"]) == (7, 10), "covered + excluded / features"
     assert (c["implementation"]["done"], c["implementation"]["total"]) == (1, 3), "runs done / all"
-    assert "규칙 구현 3/8" in c["implementation"]["sub"] and "master 밖 1" in c["implementation"]["sub"]
+    assert c["implementation"]["sub"].startswith("규칙 구현 3 · 진행 중 2 / 8")
+    assert "master 밖 1" in c["implementation"]["sub"]
     # The R2 board: s4 closed of six scopes; the epic is the source.
     assert (c["landing"]["done"], c["landing"]["total"]) == (1, 6)
     assert c["landing"]["link"] == "#/beads/E"
@@ -1797,3 +1798,21 @@ def test_a_progress_read_that_raises_marks_only_its_cells(home, gds6):
     assert cells["landing"]["state"] == "ok", "the board's cells are drawn regardless"
     assert out["milestone"]["rows"] and not out["milestone"]["error"]
     assert out["planner"]["runs"][0]["questions"] == 5
+
+
+@pytest.mark.parametrize("status, want", [
+    ({"implemented": 0, "in_progress": 37, "unimplemented": 853}, "규칙 구현 0 · 진행 중 37 / 890"),
+    ({"implemented": 5, "in_progress": 0, "unimplemented": 885}, "규칙 구현 5 · 진행 중 0 / 890"),
+    ({"implemented": 5, "in_progress": None}, "규칙 구현 5 · 진행 중 0 / 890"),
+    ({"implemented": 5, "unimplemented": 885}, "규칙 구현 5/890"),
+    ({}, "규칙 구현 0/890"),
+], ids=["m1", "none-in-progress", "null", "no-field", "no-status"])
+def test_the_rules_in_progress_are_counted_apart(status, want):
+    # claunch-hu9f6, the user (th-37579e m-c3377187): M1 answered implemented
+    # 0, in_progress 37 of 890 rules; an answer without the field keeps the
+    # old line.
+    row = contract_v1_row()
+    row["implementation"].update(rules=890, status=status, off_master=0)
+    got = {"state": "ok", "row": row, "board_error": None}
+    impl = fleet_status._gds6_cells(got, "w", "M1", PUBLIC)[1]
+    assert impl["sub"] == want

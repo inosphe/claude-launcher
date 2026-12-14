@@ -651,7 +651,12 @@ def _gds6_cells(got: dict, ws: str, name: str, public: str) -> List[dict]:
     runs = im.get("runs") if isinstance(im.get("runs"), dict) else {}
     total = sum(int(v or 0) for v in runs.values())
     status = im.get("status") if isinstance(im.get("status"), dict) else {}
-    sub = f"규칙 구현 {int(status.get('implemented') or 0)}/{int(im.get('rules') or 0)}"
+    done_rules, rules = int(status.get('implemented') or 0), int(im.get('rules') or 0)
+    # claunch-hu9f6 (the user, th-37579e m-c3377187): the rules in progress
+    # are said apart, also when there are none; an answer without the field
+    # keeps the old 「규칙 구현 I/R」.
+    sub = (f"규칙 구현 {done_rules} · 진행 중 {int(status.get('in_progress') or 0)} / {rules}"
+           if "in_progress" in status else f"규칙 구현 {done_rules}/{rules}")
     if im.get("off_master"):
         sub += f" · master 밖 {int(im['off_master'])}"
     if got.get("board_error"):
