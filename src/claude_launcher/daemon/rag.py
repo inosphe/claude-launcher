@@ -175,6 +175,17 @@ COMPACT_AT_SEGMENTS = 24
 #: past 1023 is what ``select()`` refuses (claunch-qc7oq). A merge leaves a
 #: segment with a handful of files, and the unified collection added about
 #: 440 files in 2.5 hours, so this bound asks for a merge a few times a day.
+#:
+#: Measured on zvec 0.7.0 (claunch-a90re, a scratch collection of 16-wide
+#: vectors): ``optimize`` on the collection object the daemon keeps open
+#: closes the descriptors of the files it merges away -- 610 descriptors to
+#: 210 with no reopen. It merges only when two or more segments hold rows:
+#: with every row in the one segment being written, ``optimize`` starts a new
+#: empty segment and leaves the full one as it was (400 files before and
+#: after, three calls in a row and a reopen alike). The next flush lands in
+#: the new segment, so the next pass merges both. The ``idmap.0`` directory
+#: also gained a descriptor per flush there and ``optimize`` left it alone; it
+#: is not counted here, and on the live daemon it held about 17 files.
 COMPACT_AT_FILES = 2000
 
 #: How long shutdown lets a cancelled pass, an in-flight open and a
@@ -1147,6 +1158,7 @@ class VectorIndex:
         if self._closed:
             return False
         before = self.segment_count()
+        files_before = self.segment_file_count()
         if threshold > 0 and not self.compaction_due(threshold):
             return False
         col = self._open(create=False)
@@ -1159,8 +1171,9 @@ class VectorIndex:
             log.warning("rag: compaction of %s failed: %s", self.path.name, exc)
             return False
         after = self.segment_count()
-        log.info("rag: compacted %s: %d segments -> %d in %.1fs",
-                 self.path.name, before, after, time.monotonic() - began)
+        log.info("rag: compacted %s: %d segments -> %d, %d files -> %d in %.1fs",
+                 self.path.name, before, after, files_before,
+                 self.segment_file_count(), time.monotonic() - began)
         return True
 
     @_writing

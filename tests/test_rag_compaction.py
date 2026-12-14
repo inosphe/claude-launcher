@@ -127,6 +127,29 @@ def test_a_pass_compacts_when_files_pile_up(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+def test_a_merge_logs_the_files_it_left(tmp_path, monkeypatch, caplog):
+    """The log line is what an operator reads after a restart to see the
+    descriptors drop, so it carries the file count on both sides."""
+    _install_zvec(monkeypatch)
+    monkeypatch.setattr(rag, "COMPACT_AT_FILES", 4)
+    index = _index(tmp_path, segments=2)
+    _fill(index, 0, 3)
+    _fill(index, 1, 2)
+    merged = index._col
+
+    def optimize(option=None):
+        merged.optimized += 1
+        for path in (index.path / "0").iterdir():
+            path.unlink()
+        for path in list((index.path / "1").iterdir())[1:]:
+            path.unlink()
+
+    merged.optimize = optimize
+    with caplog.at_level(logging.INFO, logger=rag.log.name):
+        assert index.compact() is True
+    assert "2 segments -> 2, 5 files -> 1 in" in caplog.text
+
+
 def test_a_forced_merge_ignores_the_threshold(tmp_path, monkeypatch):
     _install_zvec(monkeypatch)
     index = _index(tmp_path, segments=2)
