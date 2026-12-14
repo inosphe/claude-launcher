@@ -1406,6 +1406,12 @@ def add_install_scope_args(parser: argparse.ArgumentParser) -> None:
         help="install into every existing profile (not the user's global "
         "setup; that stays --global)",
     )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="read the installed skills and name any that are missing, "
+        "instead of installing; exits 1 when something is missing",
+    )
 
 
 def run_install(
@@ -1413,16 +1419,27 @@ def run_install(
     project: Optional[str],
     global_: bool = False,
     all_: bool = False,
+    check: bool = False,
 ) -> int:
     """Register the MCP server and every skill — the body of ``claunch install``.
 
     Shared with the ``cflow install`` / ``mesh install`` aliases, which now
     install the same lot: the tools ship in one server, so there is no half of
     it to register on its own.
+
+    ``check`` reads instead of writing: it names every skill the directory
+    lacks and exits 1 when any is missing. A skill that is not on disk cannot
+    open, and until this existed the only way to learn that was to watch it
+    fail (claunch-r0z6w.1).
     """
     from . import install as install_mod
     from .cflow import state as cflow_state
 
+    if check:
+        lines, gaps = install_mod.check_skills(profile_name or "")
+        for line in lines:
+            print(line)
+        return 1 if gaps else 0
     if all_:
         done = install_mod.install_into_all_profiles()
         if not done:
@@ -1453,7 +1470,8 @@ def run_install(
 
 
 def _cmd_install(args: argparse.Namespace) -> int:
-    return run_install(args.profile, args.project, args.global_, args.all_)
+    return run_install(args.profile, args.project, args.global_, args.all_,
+                       getattr(args, "check", False))
 
 
 def _cmd_mcp(_args: argparse.Namespace) -> int:

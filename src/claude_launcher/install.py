@@ -59,7 +59,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import List
+from typing import List, Tuple
 
 from . import (
     artifact_skill,
@@ -332,6 +332,85 @@ def _guard_lines(settings_path: Path) -> List[str]:
     ]
 
 
+def skill_names() -> List[str]:
+    """Every skill this installer writes, by the directory name it lands in.
+
+    One list, one source: :func:`_skill_lines` writes these and
+    :func:`skill_gaps` reads them back off the disk. Keeping the names here
+    rather than inferring them from whatever a run happened to print is what
+    lets a check say *which* skill is missing — a run that never happened
+    prints nothing, and an absent line is not a diagnosis.
+    """
+    return [
+        "cflow",
+        "cflow-author",
+        "mesh",
+        "mesh-wire",
+        "mesh-delegate",
+        "mesh-retopology",
+        "commit-stamp",
+        "round-report",
+        "claunch-artifact",
+        "work-spec",
+    ]
+
+
+def skill_gaps(skills_dir: Path) -> List[str]:
+    """The skills of :func:`skill_names` that ``skills_dir`` does not hold.
+
+    An empty list means every skill is on disk. This is the question a
+    session asks when a skill will not open (claunch-r0z6w.1): a skill that
+    is missing from its directory cannot be loaded by any tool, and "the
+    install has run" is a different fact from "the install code writes it".
+    """
+    return [name for name in skill_names()
+            if not (skills_dir / name / "SKILL.md").is_file()]
+
+
+def check_skills(profile_name: str = "") -> Tuple[List[str], List[str]]:
+    """What a check of the installed skills finds — the body of
+    ``claunch install --check``.
+
+    Reads only, and returns ``(lines, gaps)``: the lines to print and the
+    names that are missing, so the caller can set the exit code without
+    parsing its own output. With a profile name it checks that profile's
+    skills directory; without one it checks the user-scope directory the
+    plain ``claunch install --global`` writes, which is also the directory a
+    profile-less session loads from. Every miss is named, because the failure
+    this exists for (a skill that does not open) is otherwise
+    indistinguishable from a skill that was never installed.
+    """
+    if profile_name:
+        from . import profile as profile_mod
+
+        target = profile_mod.require_selector(profile_name)
+        harness_name = lineage.effective_harness(target)
+        harness = harnesses.get(harness_name)
+        assert harness is not None
+        # The same helper the install writes through: agent and devin read
+        # their skills from a machine-wide home, and reading the profile home
+        # instead reported a finished install as 10 of 10 missing.
+        skills_dir = skills_home_for(
+            harness_name, harness.profile_home(target.config_dir)
+        ) / "skills"
+        label = f"profile {target.name}"
+    else:
+        skills_dir = config.default_config_dir() / "skills"
+        label = "user scope"
+    gaps = skill_gaps(skills_dir)
+    lines = [f"skills -> {skills_dir} ({label})"]
+    if not gaps:
+        lines.append(f"ok: all {len(skill_names())} skills are installed")
+        return lines, gaps
+    lines.append(f"missing {len(gaps)} of {len(skill_names())} skill(s): "
+                 + ", ".join(gaps))
+    lines.append(
+        "fix: run 'claunch install --global' (or 'claunch install --profile "
+        f"{profile_name or '<name>'}'), then restart active agent sessions"
+    )
+    return lines, gaps
+
+
 def _skill_lines(skills_dir: Path) -> List[str]:
     """Write every skill into ``skills_dir``; report each in the shared voice."""
     return [
@@ -549,16 +628,38 @@ def install_into_user() -> List[str]:
     )
 
 
+def skills_home_for(harness_name: str, home: Path) -> Path:
+    """The directory a harness reads its skills from, given its profile home.
+
+    One place, because two callers must agree on it: the install writes there
+    (:func:`_profile_lines`) and the check reads there (:func:`check_skills`).
+    ``agent`` and ``devin`` resolve their skills from a machine-wide home of
+    their own rather than from the profile, so a check that assumed the
+    profile home reported every skill missing on a profile that had just been
+    installed (claunch-r0z6w.1, found by the round-2 reviewer: 10 of 10
+    "missing" on ``agent`` and ``devin`` against a directory holding all 10).
+    """
+    if harness_name == "agent":
+        # Cursor Agent's profile home holds cli-config.json only; MCP servers
+        # and user skills are read from ~/.cursor whatever CURSOR_CONFIG_DIR
+        # says, so both go there.
+        return cursor_home()
+    if harness_name == "devin":
+        # Devin reads neither a profile child nor Claude Code's files, so the
+        # profile-scope targets are its own machine-wide home.
+        return devin_home()
+    return home
+
+
 def _profile_lines(profile: Profile) -> List[str]:
     """The profile-scoped writes, routed to the selected harness's home."""
     harness_name = lineage.effective_harness(profile)
     harness = harnesses.get(harness_name)
     assert harness is not None  # effective_harness validates the registry
     home = harness.profile_home(profile.config_dir)
-    # Skills normally live inside the harness's profile home. Devin has no
-    # per-profile home to put them in, so it overrides this below; keeping
-    # the default here means the other four branches are untouched.
-    skills_home = home
+    # Skills normally live inside the harness's profile home; agent and devin
+    # redirect it, and the check reads the same answer from the same helper.
+    skills_home = skills_home_for(harness_name, home)
     if harness_name == "codex":
         mcp_lines = _codex_mcp_lines(home)
         guard_lines: List[str] = []
@@ -566,20 +667,13 @@ def _profile_lines(profile: Profile) -> List[str]:
         mcp_lines = _json_mcp_lines(home)
         guard_lines = []
     elif harness_name == "agent":
-        # Cursor Agent's profile home holds cli-config.json only; MCP servers
-        # and user skills are read from ~/.cursor whatever CURSOR_CONFIG_DIR
-        # says, so both go there.
-        skills_home = cursor_home()
         mcp_lines = [
             f"{line} (machine-wide)" for line in _json_mcp_lines(skills_home)
         ]
         guard_lines = []
     elif harness_name == "devin":
-        # Devin reads neither a profile child nor Claude Code's files, so the
-        # profile-scope targets are its own machine-wide home. Its permission
-        # format is likewise unmeasured, so no gate guard is claimed.
+        # Its permission format is unmeasured, so no gate guard is claimed.
         mcp_lines = _devin_mcp_lines()
-        skills_home = devin_home()
         guard_lines = []
     elif harness_name == "pi":
         # Pi intentionally has no MCP client.  Skills remain useful for the
