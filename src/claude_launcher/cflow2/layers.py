@@ -128,6 +128,38 @@ def _layer_files(base: Path):
         yield path, f"{PACK_DIR}/{path.name}"
 
 
+def _replace_dir(tmp: Path, dest: Path) -> None:
+    """Rename the finished ``tmp`` directory onto ``dest``, clearing a ``dest``
+    that outlived the caller's ``rmtree`` on the way.
+
+    ``atomic.replace`` absorbs a *file* destination that another process is
+    still holding: that is a transient state its retry budget outlasts. A
+    *directory* destination is a different failure with the same ``WinError 5``
+    -- ``MoveFileEx`` cannot replace a directory with a file, so the retry
+    spends its whole budget and raises. ``shutil.rmtree(..., ignore_errors=True)``
+    leaves the directory in place when a child is held, which is how this
+    arises: a stray process (this machine keeps children alive far past their
+    parent, see the browser frame stall in AGENTS.md) holds one of ``dest``'s
+    children, the first ``rmtree`` removes nothing, and the rename fails
+    (claunch-4iggu.1).
+
+    So the directory case is the caller's: remove ``dest`` again now that the
+    first attempt had a chance to fail, and rename once more. One retry, not a
+    loop -- a directory that survives two ``rmtree`` calls is not a transition
+    and the error belongs to the caller."""
+    try:
+        atomic.replace(tmp, dest)
+        return
+    except OSError as first:
+        if not dest.is_dir():
+            raise
+        shutil.rmtree(dest, ignore_errors=True)
+        try:
+            atomic.replace(tmp, dest)
+        except OSError:
+            raise first
+
+
 def pin_package(dest: Union[str, Path]) -> Path:
     """Copy the package layer's ``*.yaml`` into ``dest`` (replacing what is
     there) and read the package layer from that copy for the rest of this
@@ -162,10 +194,16 @@ def pin_package(dest: Union[str, Path]) -> Path:
     # root -- rename over the same ``dest``, and on Windows the loser's
     # ``MoveFileEx`` sees ``WinError 5`` while the winner's replace is in flight.
     # The retry absorbs that; a real conflict still raises (claunch-4iggu.1).
-    # Unlike the file replaces elsewhere, ``dest`` here is a directory and the
-    # ``rmtree`` above has just removed it, so the loser's window is a name that
-    # another process is re-creating, not an open handle on the destination.
-    atomic.replace(tmp, dest)
+    #
+    # The retry does NOT absorb the other way this rename fails: a FILE
+    # destination that a loser's handle keeps busy is a transient state the
+    # budget outlasts, but a DIRECTORY that survived the ``rmtree`` above fails
+    # with the same ``WinError 5`` and never clears, because ``MoveFileEx``
+    # cannot replace a directory with a file at all -- the budget is spent and
+    # the error raised (measured: 0.316 s then ``PermissionError``, while a
+    # destination the rmtree did remove succeeds in 1 ms). So the caller
+    # handles it: see ``_replace_dir`` below.
+    _replace_dir(tmp, dest)
     _PINNED = (dest, _digests(dest), time.time())
     return dest
 
