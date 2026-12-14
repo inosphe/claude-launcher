@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import time
 from types import SimpleNamespace
@@ -543,5 +544,8 @@ for (const [n, want] of cases) {{
 }}
 console.log("ok");
 """
-    out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=60)
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    out = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=60)
     assert out.returncode == 0, out.stderr or out.stdout
