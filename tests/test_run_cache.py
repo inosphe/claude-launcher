@@ -343,3 +343,197 @@ def test_a_sweep_without_a_cache_says_so(tmp_path, monkeypatch, caplog):
         out = cflow2_definition.sweep(mgr)
     assert out["unchanged"] == 1 and out["reused"] == 0
     assert any("no run cache" in r.getMessage() for r in caplog.records)
+
+
+# -- what a kept verdict depends on (claunch-l2jh0.4) -----------------------
+#
+# A kept verdict is reused only while everything that compiles the run's
+# definition is as it was. Each case below starts a live run, sweeps once
+# (the answer is kept), changes ONE input the compile reads, and sweeps
+# again: the slot must be measured again (not reused), and the answer must be
+# the one a sweep without any cache gives -- a stale "same" would leave the
+# person without the update notice. The control changes nothing and must
+# reuse.
+
+import os  # noqa: E402
+
+from claude_launcher import prompt_packs  # noqa: E402
+from claude_launcher.cflow2 import layers  # noqa: E402
+
+from test_cflow2_definition_sweep import BASE, T0  # noqa: E402
+
+PROC = "cflow: 2\nname: helper\nkind: procedure\nnodes:\n  h: {prompt: HELP}\nbody: [h]\n"
+WITH_CALL = ("cflow: 2\nname: live\nnodes:\n  one: {prompt: ONE}\n  two: {prompt: TWO}\n"
+             "body:\n  seq: [one, {call: helper}, two]\n")
+LAYOUT = ("layout: demo.l\nversion: 1\ntitle: L1\nblocks:\n"
+          "  - type: declaration_table\n    title: T\n")
+WITH_LAYOUT = BASE.replace("name: live\n", "name: live\nlayout: demo.l@1\n")
+PACK = "---\ntitle: demo\n---\n## Demo\n\n### Receipt {#receipt}\n\nQuote the receipt path.\n"
+WITH_PACK = BASE.replace("{prompt: TWO}", "{prompt: '${pack:demo-policy#receipt}'}")
+
+
+def _v2(d):
+    return d / ".claunch" / "workflows" / "v2"
+
+
+def _write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _start_chart(d, chart):
+    st = runtime.start(chart, cwd=str(d), scope="s1", caps={}, now=T0)
+    inst = [t["instance"] for t in st["tasks"] if t["label"] == "one"][0]
+    runtime.report(inst, "ok", None, cwd=str(d), scope="s1", now=T0)
+
+
+def _case_global_edit(d, tmp_path):
+    (_v2(d) / "live.yaml").unlink()
+    _write(layers.global_dir() / "live.yaml", BASE)
+    _live_run(d)
+    return lambda: _write(layers.global_dir() / "live.yaml", EDITED)
+
+
+def _case_project_shadows_global(d, tmp_path):
+    (_v2(d) / "live.yaml").unlink()
+    _write(layers.global_dir() / "live.yaml", BASE)
+    _live_run(d)
+    return lambda: _write(_v2(d) / "live.yaml", EDITED)
+
+
+def _case_project_removed(d, tmp_path):
+    _write(layers.global_dir() / "live.yaml", EDITED)
+    _live_run(d)                                     # project BASE wins
+    return lambda: (_v2(d) / "live.yaml").unlink()   # global EDITED now
+
+
+def _case_called_procedure(d, tmp_path):
+    _write(_v2(d) / "live.yaml", WITH_CALL)
+    _write(_v2(d) / "helper.yaml", PROC)
+    _live_run(d)
+    return lambda: _write(_v2(d) / "helper.yaml", PROC.replace("HELP", "HELP MORE"))
+
+
+def _case_layout(d, tmp_path):
+    _write(_v2(d) / "live.yaml", WITH_LAYOUT)
+    _write(_v2(d) / "layouts" / "demo.l.yaml", LAYOUT)
+    _live_run(d)
+    return lambda: _write(_v2(d) / "layouts" / "demo.l.yaml",
+                          LAYOUT.replace("title: L1", "title: L2 longer"))
+
+
+def _case_workspace_pack(d, tmp_path):
+    _write(_v2(d) / "live.yaml", WITH_PACK)
+    pack = prompt_packs.install_dir(d) / "demo-policy.md"
+    _write(pack, PACK)
+    _live_run(d)
+    return lambda: _write(pack, PACK.replace("receipt path", "receipt path, always"))
+
+
+def _case_shipped_pack(d, tmp_path):
+    _write(_v2(d) / "live.yaml", WITH_PACK)
+    pack = layers.shipped_pack_dir() / "demo-policy.md"
+    _write(pack, PACK)
+    _live_run(d)
+    return lambda: _write(pack, PACK.replace("receipt path", "receipt path, always"))
+
+
+def _case_generated_file(d, tmp_path):
+    # Named apart from the layers, as a generated procedure is
+    # (``<session>-<issue>``): ``current_chart`` tries the name first.
+    gen = d / cflow2_store.BASE_DIR / "generated" / "child.yaml"
+    _write(gen, BASE.replace("name: live", "name: s1-child"))
+    rel = str(gen.relative_to(d))
+    _start_chart(d, runtime.load_definition(rel, str(d)))
+    st = runtime.RunStore(str(d), "s1")
+    assert any("generated" in r for r in runtime._definition_refs(st.load_state()))
+    return lambda: _write(gen, EDITED.replace("name: live", "name: s1-child"))
+
+
+CHANGES = {
+    "global layer edited": _case_global_edit,
+    "project layer added over the global one": _case_project_shadows_global,
+    "project layer removed, the global one shows": _case_project_removed,
+    "called procedure edited": _case_called_procedure,
+    "layout edited": _case_layout,
+    "workspace prompt pack edited": _case_workspace_pack,
+    "shipped prompt pack edited": _case_shipped_pack,
+    "generated definition edited": _case_generated_file,
+}
+
+
+def _fresh_answer(mgr):
+    """What a sweep with no cache answers now (the reference)."""
+    cflow2_definition.clear()
+    layers._COMPILED.clear()
+    out = cflow2_definition.sweep(mgr, cache=_NoCache())
+    return out, cflow2_definition.verdict(*_slot_key(mgr))
+
+
+class _NoCache:
+    """A cache that never holds anything: ``sweep(cache=None)`` would take
+    the daemon's (``run_cache.current()``)."""
+
+    def verdict(self, *a):
+        return None
+
+    def put_verdict(self, *a):
+        return None
+
+
+def _slot_key(mgr):
+    [sess] = mgr.list()
+    return (sess.sdef.cwd, cflow2_store.normalize_scope(sess.sdef.name))
+
+
+def _bump(paths):
+    """Push mtimes forward so a same-tick rewrite cannot hide (the stamp is
+    stat-based; this measures the dependency, not the clock)."""
+    for p in paths:
+        if p.exists():
+            st = p.stat()
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000))
+
+
+@pytest.fixture
+def shipped(tmp_path, monkeypatch):
+    d = tmp_path / "shipped-packs"
+    d.mkdir()
+    monkeypatch.setattr(prompt_packs, "PACKAGE_DIR", d)
+    monkeypatch.setattr(layers, "shipped_pack_dir", lambda: d)
+    return d
+
+
+@pytest.mark.parametrize("change", sorted(CHANGES))
+def test_a_kept_verdict_is_measured_again_after(change, tmp_path, monkeypatch, cache, shipped):
+    d = _project(tmp_path, monkeypatch)
+    mutate = CHANGES[change](d, tmp_path)
+    mgr = SimpleNamespace(list=lambda: [_fake_session("s1", d, "running")])
+    first = cflow2_definition.sweep(mgr, cache)
+    assert first["unchanged"] == 1, first          # the run starts on its definition
+    before = set(p for p in tmp_path.rglob("*") if p.is_file())
+
+    mutate()
+    _bump(set(p for p in tmp_path.rglob("*") if p.is_file()) - before)
+    cflow2_definition.clear()
+    again = cflow2_definition.sweep(mgr, cache)
+    kept = cflow2_definition.verdict(*_slot_key(mgr))
+
+    fresh, reference = _fresh_answer(mgr)
+    assert again["reused"] == 0, change
+    assert reference["state"] in ("differs", "mismatch"), (change, reference)
+    assert kept["state"] == reference["state"]
+    assert again["needs_update"] == fresh["needs_update"]
+
+
+def test_a_kept_verdict_is_reused_when_nothing_changed(tmp_path, monkeypatch, cache, shipped):
+    d = _project(tmp_path, monkeypatch)
+    _live_run(d)
+    mgr = SimpleNamespace(list=lambda: [_fake_session("s1", d, "running")])
+    cflow2_definition.sweep(mgr, cache)
+    cflow2_definition.clear()
+    again = cflow2_definition.sweep(mgr, cache)
+    kept = cflow2_definition.verdict(*_slot_key(mgr))
+    fresh, reference = _fresh_answer(mgr)
+    assert again["reused"] == 1
+    assert kept == reference and again["needs_update"] == fresh["needs_update"]
