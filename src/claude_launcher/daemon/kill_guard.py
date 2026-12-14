@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import time
@@ -244,7 +245,7 @@ def record(name: str, argv: List[str], pids: Set[int], now: float) -> None:
             path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"at": now, "key": key(argv), "command": " ".join(argv)[:200],
+            fh.write(json.dumps({"at": now, "key": key(argv), "command": shlex.join(argv)[:200],
                                  "pids": sorted(pids)}) + "\n")
     except OSError:
         pass
@@ -282,7 +283,7 @@ def _listing(found: Dict[int, str]) -> str:
 def message_protected(argv: List[str], hits: Dict[int, Tuple[str, str]]) -> str:
     rows = "\n".join(f"    {pid} [{what}] {cmd[:160]}" for pid, (what, cmd) in sorted(hits.items()))
     return (
-        f"kill 가드: `{' '.join(argv)}`의 패턴이 claunch의 핵심 프로세스와 일치합니다. 이 명령은 실행하지 "
+        f"kill 가드: `{shlex.join(argv)}`의 패턴이 claunch의 핵심 프로세스와 일치합니다. 이 명령은 실행하지 "
         "않습니다. 이 프로세스가 종료되면 모든 세션이 함께 종료됩니다. 2026-12-14에 "
         "`pkill -f \"python3 -\"`가 데몬 명령줄(`.../bin/python3 -m claude_launcher.daemon`)과 일치해 "
         f"데몬이 종료되었습니다.\n\n{rows}\n\n"
@@ -295,7 +296,7 @@ def message_dry_run(argv: List[str], found: Dict[int, str], new: bool) -> str:
             if new else
             "kill 가드: 패턴으로 프로세스를 종료하는 명령은 먼저 dry run 목록을 확인해야 합니다. ")
     return (
-        head + f"`{' '.join(argv)}`가 지금 일치하는 프로세스입니다(가드가 `pgrep -a`로 확인).\n\n"
+        head + f"`{shlex.join(argv)}`가 지금 일치하는 프로세스입니다(가드가 `pgrep -a`로 확인).\n\n"
         f"{_listing(found)}\n\n"
         f"모두 종료해도 되는 프로세스이면 같은 명령을 {TTL // 60}분 안에 다시 실행하십시오. 그때 일치하는 "
         "프로세스가 이 목록 안에 있으면 실행됩니다. 다른 세션의 프로세스가 섞여 있으면 패턴 대신 "
