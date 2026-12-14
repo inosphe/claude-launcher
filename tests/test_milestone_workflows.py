@@ -18,7 +18,10 @@ NAMES = ("milestone-scheduler-v2", "milestone-worker-v2", "milestone-scope-v2",
          "milestone-host-v2", "milestone-request-v2", "milestone-verify-v2")
 #: gds6-worker's commands (gds6 PR #23, issue-gen/bin/gds6-worker.mjs).
 PLANNER_COMMANDS = {"scan", "design", "wait", "status", "packet"}
-ANSWERS = {"answer", "approve", "reject", "skip", "next"}
+#: A person's answers stay out of the wrapper. ``reject`` left this set when
+#: ``milestone gds6 reject`` was added (claunch-ncqpn): it is a preview unless
+#: --apply, and --apply passes the permissions table (milestone.reject).
+ANSWERS = {"answer", "approve", "skip", "next"}
 
 
 def chart(name):
@@ -52,7 +55,7 @@ def test_the_worker_side_has_no_choice_and_calls_only_the_scope_run():
 def test_the_planner_is_called_over_http_and_never_through_planner_command():
     """Planner contract v2 (claunch-n73rk): ``claunch milestone gds6`` (the
     planner's HTTP endpoints) takes the planner's read commands and refuses
-    every answer command."""
+    every answer command; ``reject`` is the one answer it takes, gated."""
     from claude_launcher import cli_milestone
     import argparse
     p = argparse.ArgumentParser()
@@ -62,6 +65,7 @@ def test_the_planner_is_called_over_http_and_never_through_planner_command():
     for op in ANSWERS:
         with pytest.raises(SystemExit):
             p.parse_args(["milestone", "gds6", "--spec", "s", op])
+    assert p.parse_args(["milestone", "gds6", "--spec", "s", "reject"]).op == "reject"
 
 
 def test_the_scope_run_works_in_its_own_worktree_of_the_planner_repo():
