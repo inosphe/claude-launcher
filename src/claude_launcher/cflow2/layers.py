@@ -33,6 +33,7 @@ from typing import Dict, List, Optional, Tuple, Union
 
 import yaml
 
+from .. import atomic
 from .. import config
 from . import ir
 from . import layouts
@@ -156,7 +157,15 @@ def pin_package(dest: Union[str, Path]) -> Path:
     for path in sorted(_pack_source(src).glob("*.md")):
         shutil.copy2(path, pack_dest / path.name)
     shutil.rmtree(dest, ignore_errors=True)
-    os.replace(tmp, dest)
+    # Through ``atomic`` and not ``os.replace``: two processes pinning at once --
+    # a daemon and a test process, or several pytest workers sharing a scratch
+    # root -- rename over the same ``dest``, and on Windows the loser's
+    # ``MoveFileEx`` sees ``WinError 5`` while the winner's replace is in flight.
+    # The retry absorbs that; a real conflict still raises (claunch-4iggu.1).
+    # Unlike the file replaces elsewhere, ``dest`` here is a directory and the
+    # ``rmtree`` above has just removed it, so the loser's window is a name that
+    # another process is re-creating, not an open handle on the destination.
+    atomic.replace(tmp, dest)
     _PINNED = (dest, _digests(dest), time.time())
     return dest
 

@@ -145,6 +145,29 @@ def test_repin_replaces_the_previous_copy(package):
     assert layers.package_drift()["removed"] == []
 
 
+def test_the_pin_takes_the_windows_retry_not_a_bare_replace(package, monkeypatch):
+    """The pin's last step is a rename over a directory two processes may both
+    be pinning (a daemon and a test, or several pytest workers on one scratch
+    root). On Windows the loser sees ``WinError 5`` there while the winner's
+    rename is in flight, so it has to go through ``atomic.replace`` whose
+    budget absorbs that -- a bare ``os.replace`` turns it into a failed pin
+    (claunch-4iggu.1)."""
+    from claude_launcher import atomic
+
+    _live, _cwd, pinned = package
+    calls = []
+    real = atomic.replace
+
+    def counting(src, dest):
+        calls.append((str(src), str(dest)))
+        return real(src, dest)
+
+    monkeypatch.setattr(layers.atomic, "replace", counting)
+    layers.pin_package(pinned)
+
+    assert [dest for _src, dest in calls] == [str(pinned)]
+
+
 def test_startable_and_drift_view_carry_the_drift(package):
     live, cwd, pinned = package
     layers.pin_package(pinned)
