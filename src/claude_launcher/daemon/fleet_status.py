@@ -24,12 +24,54 @@ only a person through.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import logging
 import re
 import time
 import urllib.parse
-from typing import Callable, Dict, List, Optional, Tuple
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 from .. import fleet, milestone, planner_http
+
+LOG = logging.getLogger("claunch.daemon.fleet_status")
+
+#: A build at least this long writes one daemon.log line with its stages
+#: (claunch-hu9f6). An open Fleet pane rebuilds every ~10 s, so a line per
+#: build would grow the log by itself; the answer's ``timings`` has the
+#: stages of every build.
+SLOW_BUILD_LOG_S = 5.0
+
+
+class _Timings:
+    """Seconds per stage of one :func:`build` (claunch-hu9f6): the answer's
+    ``timings``, ``{stage: s, ..., "total": s}``, each rounded to 10 ms."""
+
+    def __init__(self) -> None:
+        self._t0 = time.perf_counter()
+        self.stages: Dict[str, float] = {}
+
+    @contextlib.contextmanager
+    def stage(self, name: str) -> Iterator[None]:
+        t = time.perf_counter()
+        try:
+            yield
+        finally:
+            self.stages[name] = round(self.stages.get(name, 0.0) + time.perf_counter() - t, 3)
+
+    def done(self) -> Dict[str, float]:
+        out = {k: round(v, 2) for k, v in self.stages.items()}
+        out["total"] = round(time.perf_counter() - self._t0, 2)
+        return out
+
+
+def _settled(fut: "Future", what: str) -> dict:
+    """A prefetched gds6 read's answer; a read that raised is that read
+    ``refused`` (its cell says so), not a failed build (claunch-hu9f6)."""
+    try:
+        return fut.result()
+    except Exception as exc:  # noqa: BLE001 -- one read's failure stays in its cell
+        return {"state": "refused", "error": f"{what}: {exc!r}"}
 
 
 def _session_rows(names: List[str], lookup: Callable[[str], Optional[dict]],
@@ -250,7 +292,44 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
     it (:func:`progress`, claunch-t9sda); ``progress_of(planner)`` replaces
     :func:`claude_launcher.planner_http.milestone_progress` (tests).
     ``children_of(name)`` lists a session's children: with it the sessions
-    the fleet made after the launch are drawn too (:func:`fleet_sessions`)."""
+    the fleet made after the launch are drawn too (:func:`fleet_sessions`).
+
+    ``timings`` is the seconds each stage took and ``total`` (claunch-hu9f6);
+    a build of :data:`SLOW_BUILD_LOG_S` or more also writes them to the log."""
+    tm = _Timings()
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="fleet-status-gds6")
+    try:
+        out = _build(rec, tm, pool, preset=preset, board=board, lookup=lookup,
+                     runs_of=runs_of, run_status=run_status, public_for=public_for,
+                     threads_of=threads_of, opener=opener, heads=heads,
+                     progress_of=progress_of, children_of=children_of)
+    finally:
+        # A prefetch still asking gds6 when the build is done (an error
+        # above) finishes on its own and fills the cache; nobody waits on it.
+        pool.shutdown(wait=False, cancel_futures=True)
+    out["timings"] = timings = tm.done()
+    if timings["total"] >= SLOW_BUILD_LOG_S:
+        LOG.warning("slow fleet status build %s: %.1fs %s", rec.get("id"), timings["total"],
+                    " ".join(f"{k}={v}" for k, v in timings.items() if k != "total"))
+    return out
+
+
+def _gds6_planner(planner: dict) -> bool:
+    """The planner block names a gds6 server to ask (:func:`progress`'s test)."""
+    return str(planner.get("kind") or "") == "gds6" and bool(planner.get("server"))
+
+
+def _build(rec: dict, tm: _Timings, pool: ThreadPoolExecutor, *, preset, board, lookup,
+           runs_of, run_status, public_for, threads_of, opener, heads, progress_of,
+           children_of) -> dict:
+    """:func:`build`'s body, each stage timed in ``tm``. The gds6 reads that
+    need only the planner block -- the progress summary and the clerk's
+    records -- start on ``pool`` as soon as the planner is read, so they wait
+    on gds6 while the board is read (claunch-hu9f6: 3.4-3.7 s and 1.1 s of a
+    7.5-8.6 s first build, measured one after the other). Each has its own
+    per-key lock and cache in :mod:`claude_launcher.planner_http`; the reader
+    that needs the answer takes it from the cache or waits on that lock. The
+    board snapshot is read on this thread only."""
     decl = fleet.status_declaration(preset or {})
     out: Dict[str, object] = {
         "launch": {k: rec.get(k) for k in ("id", "at", "by", "preset", "spec", "mesh",
@@ -260,17 +339,20 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
         "human_steps": [], "progress": None,
         "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
-    sessions = fleet_sessions(rec, preset, lookup, runs_of, children_of)
+    with tm.stage("sessions"):
+        sessions = fleet_sessions(rec, preset, lookup, runs_of, children_of)
     out["sessions"] = sessions
     kinds = {s["run"] for s in decl["status"]}
     planner: dict = {}
     rows: List[dict] = []
     st: dict = {}
     public = ""
+    read_progress = progress_of or (lambda p: planner_http.milestone_progress(p, opener=opener))
     # claunch-9xahu: the root run is read once, before the state, so the
     # state's ``next`` is decided under the run's own concurrency input and
     # the actions below show the same run (no second read).
-    root_run = read_root_run(sessions, run_status)
+    with tm.stage("root_run"):
+        root_run = read_root_run(sessions, run_status)
     conc = run_concurrency(root_run)
     if kinds & {"milestone", "planner", "workers"}:
         # A record from before claunch-dwwyx keeps the value under the run
@@ -291,14 +373,25 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
             # the export of its whole board 1.8 s. A board without one (a
             # board beads.remote hosts) is read as before.
             load = getattr(b, "load_board", None)
-            if callable(load):
-                load()
-            epic = milestone.find_epic(b, spec)
-            planner = milestone.planner_of(b, epic["id"])
-            rows = milestone.scope_rows(b, spec)
-            st = milestone.state(
-                b, spec, prereq=milestone.PREREQ_NOT_READ,
-                concurrency=conc if conc is not None else milestone.DEFAULT_CONCURRENCY)
+            with tm.stage("board_export"):
+                if callable(load):
+                    load()
+            with tm.stage("planner_of"):
+                epic = milestone.find_epic(b, spec)
+                planner = milestone.planner_of(b, epic["id"])
+            prefetch: Dict[str, Future] = {}
+            if "milestone" in kinds and _gds6_planner(planner):
+                prefetch["progress"] = pool.submit(read_progress, dict(planner))
+                prefetch["clerk"] = pool.submit(milestone._read_clerk, dict(planner))
+            if prefetch:
+                read_progress = (lambda fut: lambda p: _settled(fut, "진행률 읽기 실패"))(
+                    prefetch["progress"])
+            with tm.stage("scope_rows"):
+                rows = milestone.scope_rows(b, spec)
+            with tm.stage("state"):
+                st = milestone.state(
+                    b, spec, prereq=milestone.PREREQ_NOT_READ,
+                    concurrency=conc if conc is not None else milestone.DEFAULT_CONCURRENCY)
             ms.update(epic=epic["id"], rows=rows, state={k: st.get(k) for k in (
                 "next", "scopes", "concurrency", "assignments", "check", "check_status")},
                 integration_branch=planner.get("integration_branch") or "",
@@ -310,13 +403,14 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
         if "milestone" in kinds:
             out["milestone"] = ms
             if not ms["error"]:
-                out["human_steps"] = human_steps(rec, b, spec, heads=heads)
-                out["progress"] = progress(
-                    planner, epic=str(ms.get("epic") or ""), state=st, rows=rows,
-                    steps=out["human_steps"],
-                    public=public,
-                    read=progress_of or (lambda p: planner_http.milestone_progress(
-                        p, opener=opener)))
+                with tm.stage("human_steps"):
+                    out["human_steps"] = human_steps(rec, b, spec, heads=heads)
+                with tm.stage("progress"):
+                    out["progress"] = progress(
+                        planner, epic=str(ms.get("epic") or ""), state=st, rows=rows,
+                        steps=out["human_steps"],
+                        public=public,
+                        read=read_progress)
     if "planner" in kinds:
         kind = str(planner.get("kind") or "")
         if not planner:
@@ -326,21 +420,24 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
             out["planner"] = {"kind": kind, "reachable": False,
                               "error": f"planner.kind {kind!r} 의 패널은 없다", "runs": []}
         else:
-            out["planner"] = planner_http.gds6_panel(
-                planner, rows, public=public, opener=opener)
+            with tm.stage("planner_panel"):
+                out["planner"] = planner_http.gds6_panel(
+                    planner, rows, public=public, opener=opener)
     root = root_session(sessions)
     if out["progress"] and out["progress"].get("blocker") and root:
         b_ = out["progress"]["blocker"]
         if b_.get("turn") == "agent" and b_.get("stage") in ("landing", "confirm"):
             b_["who"] = root["session"]
     if rows and root and threads_of is not None:
-        try:
-            threads = list(threads_of(root["session"]) or [])
-        except Exception:  # noqa: BLE001 -- unreadable threads leave the rows without links
-            threads = []
-        attach_threads(rows, threads, root["session"])
-    out.update(actions_of(rec, decl, sessions, st=st, lookup=lookup, run_status=run_status,
-                          run=root_run))
+        with tm.stage("threads"):
+            try:
+                threads = list(threads_of(root["session"]) or [])
+            except Exception:  # noqa: BLE001 -- unreadable threads leave the rows without links
+                threads = []
+            attach_threads(rows, threads, root["session"])
+    with tm.stage("actions"):
+        out.update(actions_of(rec, decl, sessions, st=st, lookup=lookup,
+                              run_status=run_status, run=root_run))
     # claunch-9xahu: the state above was computed under the run's
     # concurrency input; the workers block shows that same value.
     if conc is not None and isinstance(out.get("workers"), dict):
