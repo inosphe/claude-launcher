@@ -801,6 +801,12 @@ CLERK_UNCHECKED = "CLERK UNCHECKED"
 CLERK_STATE_WORDS = {"active": "동작 중", "held": "held(쉼)",
                      "stopped": "stopped(사람이 멈춤)", "absent": "absent(세대 없음)",
                      "unknown": "상태 알 수 없음"}
+#: What clears a held record (check_pending) and who does it (claunch-9xahu,
+#: s6451 th-c3e992 m-f1e359bb): the held line names an artifact the design
+#: does not mark, so a person re-designs the scope or has gds6 judge the
+#: existing designs at once. No gds6 decision id is fixed on the card.
+CLERK_HELD_UNLOCK = "그 범위를 다시 설계하거나 gds6 에서 기존 설계를 일괄 판정하면 풀린다(사람의 선택)"
+CLERK_HELD_WHO = "사람(다시 설계 또는 gds6 일괄 판정) — 기다림이나 서기의 재확인만으로는 풀리지 않는다"
 CLERK_STATE_NEXT = {"active": "서기가 스스로 다시 확인한다", "held": "깨우면 다음 확인을 한다",
                     "stopped": "사람이 마일스톤 화면에서 시작한다",
                     "absent": "사람이 다음 세대를 시작한다",
@@ -959,7 +965,7 @@ def _clerk_item(kind: str, row: dict, plan_revision: int, clerk: dict,
         unlock = "실패 줄을 고친 뒤 서기가 다시 기록"
     elif kind == CLERK_HELD:
         text = "서기 검사 보류 — 보류 줄: " + (", ".join(held_lines) or "-")
-        unlock = "보류 줄이 채워진 뒤 서기가 다시 기록(기다림만으로는 안 풀린다)"
+        unlock = CLERK_HELD_UNLOCK
     elif kind == CLERK_NO_RECORD:
         text = "서기 기록 없음 — 서버가 이 범위의 줄을 내지 않았다"
         unlock = "서기가 이 범위를 확인해 새 기록을 남겨야 풀린다(gds6 가 이 범위를 모르면 사람이 확인)"
@@ -971,7 +977,13 @@ def _clerk_item(kind: str, row: dict, plan_revision: int, clerk: dict,
         text = f"설계 전 통과 (판 r{plan_revision}) — " + "; ".join(
             m["reason"] or m["line"] for m in markers)
     session = clerk if isinstance(clerk, dict) else {}
-    if kind != CLERK_PASS:
+    if kind == CLERK_HELD:
+        # claunch-9xahu: a held line (artifact_unprocessed: no ``ui_needed``
+        # mark on an older design) is not filled by waiting, and not by the
+        # clerk on its own -- naming the clerk's state as the unlocker ("서기가
+        # 스스로 다시 확인한다") contradicted the unlock line beside it.
+        text += f" · 해제 주체: {CLERK_HELD_WHO}"
+    elif kind != CLERK_PASS:
         who = CLERK_STATE_WORDS.get(str(session.get("state") or ""), str(session.get("state") or ""))
         gen = f"g{session['generation']}" if session.get("generation") else "세대 기록 없음"
         nxt = CLERK_STATE_NEXT.get(str(session.get("state") or ""), "")

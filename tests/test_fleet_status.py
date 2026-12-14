@@ -288,7 +288,7 @@ def _run_status(woke=True, stop=True, status="running"):
                          "options": [{"name": "stop"}]}] if stop else []}
 
 
-def _deps(board, srv_url, run=None):
+def _deps(board, srv_url, run=None, **extra):
     looks = {"sched": {"status": "idle", "parent": "boss", "cwd": "/ws"},
              "w1": {"status": "busy", "parent": "sched", "cwd": "/ws"}}
     runs = {"sched": [{"scope": "sched@main", "workflow": "milestone-scheduler-v2",
@@ -301,7 +301,8 @@ def _deps(board, srv_url, run=None):
             "run_status": lambda _cwd, _scope: run if run is not None else _run_status(),
             "public_for": lambda server: PUBLIC if server == srv_url else "",
             "threads_of": lambda s: [{"id": "th-1", "title": "s3 부분 결과 — 누가 하나", "status": "open",
-                                      "updated_at": "t"}] if s == "sched" else []}
+                                      "updated_at": "t"}] if s == "sched" else [],
+            **extra}
 
 
 def _record(**kw):
@@ -1491,3 +1492,227 @@ def test_cap_and_attach_name_a_lazy_group():
     assert any("attach names a spawn: lazy group" in e for e in fleet.validate(doc))
     runs = {a["run"] for a in fleet.status_declaration(fleet.get_preset("milestone")[0])["actions"]}
     assert {"cap w", "attach all"} <= runs
+
+
+# ── claunch-9xahu: the five panel faults read off fl-7614f04462 (D09) ──
+
+def test_the_concurrency_shown_is_the_runs_input_in_both_blocks(home):
+    # The state was read with DEFAULT_CONCURRENCY (1) while the run's input
+    # said 2: the panel showed 1. The action's value is reused, no new read.
+    rec, d, deps = _managed(home)
+    deps["run_status"] = lambda _c, _s: dict(_run_status(), inputs={"spec": NAME, "concurrency": 2})
+    reads = []
+    real = deps["run_status"]
+    deps["run_status"] = lambda c, s: reads.append(s) or real(c, s)
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **deps)
+    assert out["workers"]["concurrency"] == 2
+    assert out["milestone"]["state"]["concurrency"] == 2
+    assert len(reads) == 1, "the root run is read once"
+
+
+def test_concurrency_of_takes_only_the_input_actions_integer():
+    acts = [{"verb": "input", "target": "fail_limit", "value": 9},
+            {"verb": "input", "target": fleet_status.CAPPED_INPUT, "value": True},
+            {"verb": "input", "target": fleet_status.CAPPED_INPUT, "value": 3}]
+    assert fleet_status.concurrency_of(acts) == 3
+    assert fleet_status.concurrency_of([], fallback=1) == 1
+
+
+def _no_gds6(_req, timeout):
+    """An opener that refuses at once: these tests are about sessions, and a
+    refused connection to a closed port costs ~2 s on Windows."""
+    import urllib.error
+    raise urllib.error.URLError("not asked")
+
+
+def test_a_later_fleet_worker_is_drawn_and_a_reviewer_child_is_not(home):
+    # w3 was spawned by the scheduler after the launch: it runs a workflow the
+    # preset declares, so it is the fleet's. rv is a reviewer child of w1 with
+    # no fleet run; x is a fleet-run child that has exited.
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    deps = _deps(_r2_board(), "x", opener=_no_gds6)
+    looks = {"sched": {"status": "idle", "parent": "boss", "cwd": "/ws"},
+             "w1": {"status": "busy", "parent": "sched", "cwd": "/ws"},
+             "w3": {"status": "busy", "parent": "sched", "cwd": "/ws"},
+             "rv": {"status": "idle", "parent": "w1", "cwd": "/ws"},
+             "x": {"status": "exited", "parent": "sched", "cwd": "/ws"}}
+    runs = {"sched": [{"scope": "sched@main", "workflow": "milestone-scheduler-v2",
+                       "status": "running", "current": []}],
+            "w1": [{"scope": "w1@main", "workflow": "milestone-worker-v2", "status": "running"}],
+            "w3": [{"scope": "w3@main", "workflow": "milestone-worker-v2", "status": "running"}],
+            "rv": [{"scope": "rv@main", "workflow": "review-request-v2", "status": "running"}],
+            "x": [{"scope": "x@main", "workflow": "milestone-worker-v2", "status": "done"}]}
+    kids = {"sched": ["w1", "w3", "x"], "w1": ["rv"]}
+    deps.update(lookup=looks.get, runs_of=lambda _c, s: runs.get(s, []),
+                children_of=lambda n: kids.get(n, []))
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **deps)
+    by = {s["session"]: s for s in out["sessions"]}
+    assert set(by) == {"sched", "w1", "w3"}
+    assert by["w3"].get("late") is True and by["w3"]["root"] is False
+    assert not by["w1"].get("late")
+    rows = {r["session"]: r for r in out["workers"]["rows"]}
+    assert "w3" in rows and rows["w3"]["delegated"] is False
+    assert rows["w3"]["reapable"] is False
+
+
+def test_without_children_of_only_the_launch_sessions_are_drawn(home):
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
+                             **_deps(_r2_board(), "x", opener=_no_gds6))
+    assert [s["session"] for s in out["sessions"]] == ["sched", "w1"]
+
+
+class _SlowServer:
+    def __init__(self, delay):
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                import time
+                time.sleep(delay)
+                try:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                except OSError:
+                    pass
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def test_a_slow_gds6_is_a_timeout_not_down(home):
+    planner_http.progress_reset()
+    srv = _SlowServer(1.0)
+    try:
+        planner = dict(PLANNER, server=srv.url, workspace="w")
+        got = planner_http.milestone_progress(planner, timeout=0.2)
+        assert got["state"] == "timeout" and got["timeout"] == 0.2
+        c = fleet_status._gds6_cells(got, "w", "M1", "")
+        assert [x["state"] for x in c] == ["slow", "slow"]
+        assert c[0]["note"] == "gds6 응답 느림(시간 초과 0.2s)"
+    finally:
+        srv.close()
+        planner_http.progress_reset()
+
+
+def test_the_progress_read_waits_twenty_seconds_by_default():
+    import inspect
+    sig = inspect.signature(planner_http.milestone_progress)
+    assert sig.parameters["timeout"].default == planner_http.PROGRESS_TIMEOUT == 20.0
+    assert planner_http.TIMEOUT == 3.0, "other planner reads keep their limit"
+
+
+def test_a_refused_connection_stays_unreachable(home):
+    planner_http.progress_reset()
+    got = planner_http.milestone_progress(dict(PLANNER, server=_down(), workspace="w"))
+    assert got["state"] == "unreachable"
+    planner_http.progress_reset()
+
+
+@pytest.mark.parametrize("server,public", [
+    ("https://gds6.example.com/t/gds6", "https://gds6.example.com/t/gds6"),
+    ("https://gds6.example.com/", "https://gds6.example.com"),
+    ("http://gds6.example.com", ""),
+    ("https://localhost:8443", ""),
+    ("https://127.0.0.1:8443", ""),
+    ("https://192.168.0.4", ""),
+    ("https://10.1.2.3", ""),
+    ("https://u:p@gds6.example.com", ""),
+    ("", ""),
+])
+def test_a_public_https_server_is_its_own_public_address(server, public):
+    assert planner_http.server_public(server) == public
+
+
+def test_the_table_wins_over_the_server_itself(home, monkeypatch):
+    from claude_launcher import store
+    monkeypatch.setattr(store, "daemon_config", lambda: {
+        "fleet_planner_public": {"https://gds6.example.com": "https://pub.example.org"}})
+    assert fleet_status._default_public_for("https://gds6.example.com") == "https://pub.example.org"
+    assert fleet_status._default_public_for("https://other.example.com") == "https://other.example.com"
+    assert fleet_status._default_public_for("http://127.0.0.1:9") == ""
+
+
+def test_scope_rows_link_their_issue_and_frame(home, gds6):
+    srv = gds6([_run("run.w1", "s1", root="/scratch/scope-s1", questions=5)])
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
+                             **_deps(_board_with(srv.url), srv.url))
+    s1 = next(r for r in out["milestone"]["rows"] if r["id"] == "s1")
+    assert s1["issue_link"] == "#/beads/s1"
+    if s1.get("frame"):
+        assert s1["frame_link"].startswith(PUBLIC + "/w/w/plane/#/frames/")
+    rows = fleet_status.scope_links([{"id": "a b", "frame": "f1"}], {"workspace": "w"}, "")
+    assert rows[0]["issue_link"] == "#/beads/a%20b" and rows[0]["frame_link"] == ""
+    rows = fleet_status.scope_links([{"id": "a", "frame": "f1"}], {"workspace": "w"}, PUBLIC)
+    assert rows[0]["frame_link"] == f"{PUBLIC}/w/w/plane/#/frames/f1"
+
+
+def test_a_closed_scopes_clerk_hold_does_not_block(home):
+    held = {"kind": milestone.CLERK_HELD, "text": "서기 검사 보류", "wait": True,
+            "unlock": milestone.CLERK_HELD_UNLOCK}
+    rows = [{"id": "s1", "status": "closed", "state": "merged", "clerk": dict(held)},
+            {"id": "s2", "status": "open", "state": "open", "clerk": dict(held)}]
+    out = fleet_status.mark_landed(rows)
+    assert out[0]["clerk"]["wait"] is False and out[0]["clerk"]["landed"] is True
+    assert out[0]["clerk"]["text"].startswith("이미 착지됨")
+    assert out[1]["clerk"]["wait"] is True and not out[1]["clerk"].get("landed")
+    assert rows[0]["clerk"]["wait"] is True, "the input rows are not changed"
+    refs = fleet_status._scope_refs([dict(out[1], issue_link="#/beads/s2")])
+    assert refs == [{"id": "s2", "link": "#/beads/s2", "frame_link": ""}]
+
+
+
+def test_next_is_decided_under_the_runs_concurrency_not_the_default(home):
+    # Review of claunch-9xahu (CHANGES REQUESTED @ e1e46b962): with only the
+    # shown number replaced, one active scope and a ready one under an input
+    # of 2 read 「next wait」 beside 「동시 진행 2」 while the run assigns.
+    rec, d, deps = _managed(home)
+    reads = []
+    deps["run_status"] = lambda _c, s: reads.append(s) or dict(
+        _run_status(), inputs={"spec": NAME, "concurrency": 2})
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **deps)
+    st = out["milestone"]["state"]
+    assert st["next"] == "assign"
+    assert st["concurrency"] == 2 and out["workers"]["concurrency"] == 2
+    assert len(reads) == 1, "the root run is read once, before the state"
+
+
+def test_the_same_board_waits_under_an_input_of_one(home):
+    rec, d, deps = _managed(home)
+    deps["run_status"] = lambda _c, _s: dict(_run_status(), inputs={"spec": NAME, "concurrency": 1})
+    st = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **deps)["milestone"]["state"]
+    assert st["next"] == "wait" and st["concurrency"] == 1
+
+
+def _raises(_c, _s):
+    raise RuntimeError("run unreadable")
+
+
+@pytest.mark.parametrize("run_status", [lambda _c, _s: None, _raises],
+                         ids=["no-run", "read-raises"])
+def test_an_unreadable_run_falls_back_to_the_default_concurrency(home, run_status):
+    rec, d, deps = _managed(home)
+    deps["run_status"] = run_status
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **deps)
+    st = out["milestone"]["state"]
+    assert not out["milestone"]["error"]
+    assert st["concurrency"] == milestone.DEFAULT_CONCURRENCY and st["next"] == "wait"
+
+
+@pytest.mark.parametrize("run,want", [
+    ({"status": "running", "inputs": {"concurrency": 3}}, 3),
+    ({"status": "running", "inputs": {"concurrency": True}}, None),
+    ({"status": "running", "inputs": {"concurrency": 0}}, None),
+    ({"status": "running", "inputs": {}}, None),
+    ({"status": "halted", "inputs": {"concurrency": 3}}, None),
+    (None, None),
+])
+def test_run_concurrency_reads_a_running_runs_integer_input(run, want):
+    assert fleet_status.run_concurrency(run) == want

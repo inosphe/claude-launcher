@@ -15073,6 +15073,8 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
 .fl-pg-sub { font-size: 11.5px; overflow-wrap: anywhere; }
 .fl-pg-down, .fl-pg-unknown, .fl-pg-none { border-style: dashed; }
 .fl-pg-down .fl-pg-count { color: color-mix(in srgb, var(--fl-bad) 70%, var(--fl-text)); }
+.fl-pg-slow { border-style: dashed; border-color: color-mix(in srgb, var(--fl-warn) 60%, var(--fl-line)); }
+.fl-pg-slow .fl-pg-count { color: color-mix(in srgb, var(--fl-warn) 75%, var(--fl-text)); }
 .fl-pg-error { border-color: var(--fl-bad); }
 .fl-pg-blocker { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; margin: 4px 0 0; font-size: 12.5px; }
 .fl-turn-human .fl-turn-chip { border-color: var(--fl-bad); color: color-mix(in srgb, var(--fl-bad) 70%, var(--fl-text)); }

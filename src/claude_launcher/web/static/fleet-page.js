@@ -1618,7 +1618,14 @@ globalThis.FleetPage = (() => {
       tr.dataset.state = r.state;
       tr.setAttribute("aria-label", `범위 ${r.id}`);
       const name = node("td");
-      name.appendChild(node("strong", null, r.id));
+      /* claunch-9xahu: the scope's board issue, and its gds6 frame when the
+         planner has a public address. */
+      const idEl = name.appendChild(linkTo(r.id, r.issue_link || "", "fl-scope-issue"));
+      if (idEl.tagName === "A") idEl.setAttribute("aria-label", `이슈 ${r.id}`);
+      if (r.frame_link) {
+        const fa = name.appendChild(linkTo(" gds6 frame", r.frame_link, "fl-scope-frame"));
+        fa.setAttribute("aria-label", `gds6 frame ${r.frame || r.id}`);
+      }
       name.appendChild(node("div", "fl-muted", r.title));
       tr.appendChild(name);
       const state = node("td");
@@ -1669,7 +1676,9 @@ globalThis.FleetPage = (() => {
       td.appendChild(p);
     }
     if (clerk) {
-      const p = node("p", "fl-hold-reason fl-clerk-wait", `서기: ${clerk.text}`);
+      const p = node("p", clerk.landed ? "fl-muted fl-clerk-landed" : "fl-hold-reason fl-clerk-wait",
+        `서기: ${clerk.text}`);
+      if (clerk.landed) p.dataset.landed = "true";
       if (clerk.unlock) p.appendChild(node("span", "fl-muted", ` — 해제: ${clerk.unlock}`));
       td.appendChild(p);
     }
@@ -1701,7 +1710,7 @@ globalThis.FleetPage = (() => {
     }
     box.dataset.reachable = "true";
     if (!pl.public) box.appendChild(node("p", "fl-muted fl-public-unset",
-      "공개 주소 미설정 — 설계 진행 화면 링크를 내지 않는다(daemon.fleet_planner_public)"));
+      "공개 주소 없음 — planner.server 가 공개 https 주소가 아니고 daemon.fleet_planner_public 에도 없어 gds6 링크를 내지 않는다"));
     if (!(pl.runs || []).length) box.appendChild(node("p", "fl-muted", "진행 중인 설계가 없다"));
     for (const r of pl.runs || []) {
       const row = node("div", `fl-prun${r.decision ? " fl-decision" : ""}`);
@@ -1721,6 +1730,11 @@ globalThis.FleetPage = (() => {
         } else {
           row.appendChild(node("span", "fl-muted", "공개 주소 미설정"));
         }
+      } else if (r.link) {
+        // claunch-9xahu: every run row links its frame, not only a decision.
+        const a = node("a", "fl-frame-link", "gds6 frame 열기");
+        a.href = r.link; a.target = "_blank"; a.rel = "noopener noreferrer";
+        row.appendChild(a);
       }
       box.appendChild(row);
     }
@@ -1734,8 +1748,13 @@ globalThis.FleetPage = (() => {
     for (const s of rows || []) {
       const row = node("div", "fl-st-session");
       row.setAttribute("aria-label", `세션 ${s.session}`);
-      row.appendChild(node("strong", null, s.session));
+      const nm = node("a", "fl-sess-link");
+      nm.href = `#/s/${encodeURIComponent(s.session)}`;
+      nm.appendChild(node("strong", null, s.session));
+      row.appendChild(nm);
       row.appendChild(node("span", `fl-chip fl-sess-${s.status}`, s.root ? `${s.status} · 루트` : s.status));
+      // claunch-9xahu: a session the fleet made after the launch.
+      if (s.late) row.appendChild(node("span", "fl-chip fl-sess-late", "나중에 생성"));
       const cur = (s.runs || []).flatMap(r => r.current || []);
       row.appendChild(node("span", "fl-muted", cur.length ? `지금: ${cur.join(" · ")}` : (s.known ? "진행 중인 런 없음" : "세션 기록 없음")));
       box.appendChild(row);
@@ -1770,6 +1789,7 @@ globalThis.FleetPage = (() => {
       row.setAttribute("aria-label", `워커 ${w.session}`);
       row.appendChild(node("strong", null, w.session));
       row.appendChild(node("span", `fl-chip fl-worker-${w["class"]}`, WORKER_CLASS[w["class"]] || w["class"]));
+      if (w.delegated === false) row.appendChild(node("span", "fl-chip fl-worker-undelegated", "위임 없음"));
       row.appendChild(node("span", "fl-muted", (w.scopes || []).length ? `범위 ${w.scopes.join(", ")}` : "범위 없음"));
       const reap = reaps.find(a => a.target === w.group);
       if (reap) {
@@ -1783,7 +1803,7 @@ globalThis.FleetPage = (() => {
       }
       box.appendChild(row);
     }
-    if (!(W.rows || []).length) box.appendChild(node("p", "fl-muted", "살아 있는 워커 없음"));
+    if (!(W.rows || []).length) box.appendChild(node("p", "fl-muted", "워커 없음 — fleet 에 살아 있는 워커 세션이 없다"));
     return box;
   }
 
@@ -2015,6 +2035,18 @@ globalThis.FleetPage = (() => {
       why.dataset.code = b.code;
       why.appendChild(node("span", `fl-chip fl-turn-chip`, `${TURN_LABEL[b.turn] || b.turn}${b.who && b.turn === "agent" ? ` · ${b.who}` : ""}`));
       why.appendChild(linkTo(` ${b.message}`, b.link, "fl-pg-why"));
+      /* claunch-9xahu: each scope the blocker names, as its board issue and
+         (with a public address) its gds6 frame. */
+      if ((b.scopes || []).length) {
+        const list = node("span", "fl-pg-scopes");
+        list.setAttribute("aria-label", "막힌 범위");
+        for (const sc of b.scopes) {
+          list.appendChild(document.createTextNode(" "));
+          list.appendChild(linkTo(sc.id, sc.link, "fl-pg-scope"));
+          if (sc.frame_link) list.appendChild(linkTo("(frame)", sc.frame_link, "fl-pg-scope-frame"));
+        }
+        why.appendChild(list);
+      }
     }
     box.appendChild(why);
     return box;
