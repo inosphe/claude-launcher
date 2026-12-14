@@ -146,7 +146,18 @@ def _replace_dir(tmp: Path, dest: Path) -> None:
     So the directory case is the caller's: remove ``dest`` again now that the
     first attempt had a chance to fail, and rename once more. One retry, not a
     loop -- a directory that survives two ``rmtree`` calls is not a transition
-    and the error belongs to the caller."""
+    and the error belongs to the caller.
+
+    Two things this does NOT claim. It does not narrow the race between two
+    processes pinning at once: A creates ``dest``, B's first rename fails, B
+    removes A's ``dest`` and lands its own -- last pin wins, which is what
+    happened before this helper existed, so this is the same outcome and not a
+    window this function opened. And the removal is not keyed to the *reason*
+    the rename failed: when ``dest`` is a directory but the failure was a held
+    handle on ``tmp``, this takes the same branch. ``atomic.replace``'s budget
+    already outlasts a ``tmp`` handle, so that path is hard to reach; if it is
+    reached, the behaviour is still the one above -- remove ``dest`` once more,
+    and raise the first error if the second rename fails too."""
     try:
         atomic.replace(tmp, dest)
         return
@@ -202,7 +213,7 @@ def pin_package(dest: Union[str, Path]) -> Path:
     # cannot replace a directory with a file at all -- the budget is spent and
     # the error raised (measured: 0.316 s then ``PermissionError``, while a
     # destination the rmtree did remove succeeds in 1 ms). So the caller
-    # handles it: see ``_replace_dir`` below.
+    # handles it: see ``_replace_dir`` above.
     _replace_dir(tmp, dest)
     _PINNED = (dest, _digests(dest), time.time())
     return dest
