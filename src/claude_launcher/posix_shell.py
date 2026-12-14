@@ -29,6 +29,8 @@ import shutil
 from pathlib import Path
 from typing import Iterator, Mapping, Optional
 
+from claude_launcher import request_context
+
 #: The environment names a Windows installation keeps its own directory under.
 ROOT_ENVS = ("SystemRoot", "windir")
 
@@ -62,8 +64,12 @@ def stub_directories(env: Optional[Mapping[str, str]] = None) -> tuple[str, ...]
 
     ``System32`` and ``SysWOW64`` under the Windows directory, and the Store's
     ``WindowsApps`` alias directory. Joined with :func:`_key` for comparison.
+
+    With no ``env`` given the caller's environment is read through
+    :func:`request_context.environ_view`, so a daemon serving many sessions
+    answers from the request rather than the daemon's own process.
     """
-    source = os.environ if env is None else env
+    source = request_context.environ_view() if env is None else env
     root = Path(_windows_root(source))
     dirs = [root.joinpath(*parts) for parts in STUB_DIRS]
     local = source.get("LOCALAPPDATA")
@@ -98,8 +104,11 @@ def find_posix_bash(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
     shell. On Windows every PATH directory is tried in order and the WSL
     launcher is passed over, so a launcher earlier on PATH than Git for Windows
     does not hide the shell behind it.
+
+    As in :func:`stub_directories`, a missing ``env`` is the caller's
+    environment from :func:`request_context.environ_view`.
     """
-    source = os.environ if env is None else env
+    source = request_context.environ_view() if env is None else env
     path = source.get("PATH", "")
     if os.name != "nt":
         return shutil.which("bash", path=path)
