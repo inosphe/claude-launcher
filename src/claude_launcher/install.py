@@ -59,7 +59,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import List
+from typing import List, Tuple
 
 from . import (
     artifact_skill,
@@ -330,6 +330,79 @@ def _guard_lines(settings_path: Path) -> List[str]:
         f"board guard (.beads/issues.jsonl not editable by file tools) "
         f"-> {settings_path}{note}",
     ]
+
+
+def skill_names() -> List[str]:
+    """Every skill this installer writes, by the directory name it lands in.
+
+    One list, one source: :func:`_skill_lines` writes these and
+    :func:`skill_gaps` reads them back off the disk. Keeping the names here
+    rather than inferring them from whatever a run happened to print is what
+    lets a check say *which* skill is missing — a run that never happened
+    prints nothing, and an absent line is not a diagnosis.
+    """
+    return [
+        "cflow",
+        "cflow-author",
+        "mesh",
+        "mesh-wire",
+        "mesh-delegate",
+        "mesh-retopology",
+        "commit-stamp",
+        "round-report",
+        "claunch-artifact",
+        "work-spec",
+    ]
+
+
+def skill_gaps(skills_dir: Path) -> List[str]:
+    """The skills of :func:`skill_names` that ``skills_dir`` does not hold.
+
+    An empty list means every skill is on disk. This is the question a
+    session asks when a skill will not open (claunch-r0z6w.1): a skill that
+    is missing from its directory cannot be loaded by any tool, and "the
+    install has run" is a different fact from "the install code writes it".
+    """
+    return [name for name in skill_names()
+            if not (skills_dir / name / "SKILL.md").is_file()]
+
+
+def check_skills(profile_name: str = "") -> Tuple[List[str], List[str]]:
+    """What a check of the installed skills finds — the body of
+    ``claunch install --check``.
+
+    Reads only, and returns ``(lines, gaps)``: the lines to print and the
+    names that are missing, so the caller can set the exit code without
+    parsing its own output. With a profile name it checks that profile's
+    skills directory; without one it checks the user-scope directory the
+    plain ``claunch install --global`` writes, which is also the directory a
+    profile-less session loads from. Every miss is named, because the failure
+    this exists for (a skill that does not open) is otherwise
+    indistinguishable from a skill that was never installed.
+    """
+    if profile_name:
+        from . import profile as profile_mod
+
+        target = profile_mod.require_selector(profile_name)
+        harness = harnesses.get(lineage.effective_harness(target))
+        assert harness is not None
+        skills_dir = harness.profile_home(target.config_dir) / "skills"
+        label = f"profile {target.name}"
+    else:
+        skills_dir = config.default_config_dir() / "skills"
+        label = "user scope"
+    gaps = skill_gaps(skills_dir)
+    lines = [f"skills -> {skills_dir} ({label})"]
+    if not gaps:
+        lines.append(f"ok: all {len(skill_names())} skills are installed")
+        return lines, gaps
+    lines.append(f"missing {len(gaps)} of {len(skill_names())} skill(s): "
+                 + ", ".join(gaps))
+    lines.append(
+        "fix: run 'claunch install --global' (or 'claunch install --profile "
+        f"{profile_name or '<name>'}'), then restart active agent sessions"
+    )
+    return lines, gaps
 
 
 def _skill_lines(skills_dir: Path) -> List[str]:

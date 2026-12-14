@@ -60,6 +60,30 @@ def test_install_registers_the_skill():
     assert "report_spec.write_skill" in src
 
 
+def test_the_install_check_knows_this_skill(tmp_path):
+    """The check that reports a missing skill must list this one (claunch-r0z6w.1).
+
+    A grep of ``install.py`` says the installer mentions the skill; it does not
+    say the check that a session runs when a skill will not open would name it.
+    The name comes from the writer here, so the two cannot drift: rename the
+    directory in ``report_spec`` and this fails rather than the check going
+    quietly blind.
+    """
+    from claude_launcher import install
+
+    name = report_spec.write_skill(tmp_path).parent.name
+    assert name in install.skill_names()
+    # The directory only has this one skill, so every other name is a gap and
+    # this one is not: the check reads what is there, not what was intended.
+    assert name not in install.skill_gaps(tmp_path)
+    assert set(install.skill_gaps(tmp_path)) == set(install.skill_names()) - {name}
+
+    # ...and it names this skill once its directory is gone, which is the
+    # state the profile in claunch-r0z6w.1 was in.
+    (tmp_path / name / "SKILL.md").unlink()
+    assert name in install.skill_gaps(tmp_path)
+
+
 def test_skill_frontmatter_is_valid():
     front = report_spec.SKILL_MD.split("---\n")[1]
     meta = pyyaml.safe_load(front)

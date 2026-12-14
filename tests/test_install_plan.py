@@ -226,3 +226,76 @@ def test_cflow_update_previews_a_retired_copy_as_a_delete(roots):
     install_plan.apply("cflow-update")
     assert not retired.exists()
     assert retired.name not in cflow_install.seed_record(layer)
+
+
+# --------------------------------------------------------------------------- #
+# the install check names a missing skill (claunch-r0z6w.1)
+#
+# The round-report skill did not open in a session, and nothing said why: the
+# install code writes it (`report_spec.write_skill` is in `_skill_lines`), but
+# that profile's skills directory never received it. "The code writes it" and
+# "it is on disk" are two facts, and only the second one decides whether a
+# skill loads. These tests pin the check that reads the second.
+# --------------------------------------------------------------------------- #
+
+
+def test_skill_names_is_every_path_skill_lines_writes(roots, tmp_path):
+    """The name list cannot drift from the writes: plant every name, then
+    require that one install leaves no gap."""
+    gaps_before = install.skill_gaps(tmp_path / "empty")
+    assert gaps_before == install.skill_names()
+    assert "round-report" in gaps_before
+
+    install_plan.apply("install:global")
+    user_skills = tmp_path / ".claude-config" / "skills"
+    assert install.skill_gaps(user_skills) == []
+
+
+def test_check_names_the_missing_skill_and_exits_nonzero(roots, tmp_path):
+    from claude_launcher import cli
+
+    install_plan.apply("install:global")
+    user_skills = tmp_path / ".claude-config" / "skills"
+    assert install.skill_gaps(user_skills) == []
+    assert cli.run_install(None, None, global_=False, check=True) == 0
+
+    # The failure this exists for: a skill directory that the install never
+    # wrote. Removing one is how the earlier profile looked.
+    import shutil
+
+    shutil.rmtree(user_skills / "round-report")
+    lines, gaps = install.check_skills("")
+    assert gaps == ["round-report"]
+    joined = "\n".join(lines)
+    assert "round-report" in joined
+    assert "install --global" in joined
+    assert cli.run_install(None, None, global_=False, check=True) == 1
+
+
+def test_check_does_not_write(roots, tmp_path):
+    """A check that repaired what it found would hide the next miss."""
+    install_plan.apply("install:global")
+    import shutil
+
+    user_skills = tmp_path / ".claude-config" / "skills"
+    shutil.rmtree(user_skills / "work-spec")
+    before = snapshot(*roots)
+    install.check_skills("")
+    assert snapshot(*roots) == before
+    assert not (user_skills / "work-spec").exists()
+
+
+def test_check_reads_a_named_profile(roots, tmp_path):
+    profile.create("work")
+    install_plan.apply("install:profile:work")
+    lines, gaps = install.check_skills("work")
+    assert gaps == []
+    assert "profile work" in lines[0]
+    assert lines[1].startswith("ok: all")
+
+    import shutil
+
+    skills_dir = profile.require_selector("work").config_dir / "skills"
+    shutil.rmtree(skills_dir / "round-report")
+    _, gaps = install.check_skills("work")
+    assert gaps == ["round-report"]
