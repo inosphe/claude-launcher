@@ -150,6 +150,33 @@ def test_a_merge_logs_the_files_it_left(tmp_path, monkeypatch, caplog):
     assert "2 segments -> 2, 5 files -> 1 in" in caplog.text
 
 
+def test_a_merge_that_removed_nothing_waits_for_the_next_write(tmp_path, monkeypatch):
+    """With every row in one segment zvec's optimize only starts an empty
+    segment and keeps every file; a collection nobody writes to must not
+    pay the write lock for that again every pass (claunch-a90re review)."""
+    _install_zvec(monkeypatch)
+    monkeypatch.setattr(rag, "COMPACT_AT_FILES", 4)
+    index = _index(tmp_path, segments=1)
+    _fill(index, 0, 4)
+    merged = index._col
+
+    def optimize(option=None):
+        merged.optimized += 1
+        (index.path / "1").mkdir(exist_ok=True)
+
+    merged.optimize = optimize
+    assert index.compact() is True
+    assert index.compaction_due() is False
+    assert index.compact() is False
+    assert merged.optimized == 1
+    (index.path / "1" / "scalar.0.ipc").touch()
+    assert index.compaction_due() is True
+    assert index.compact() is True
+    assert merged.optimized == 2
+    assert index.compact(0) is True
+    assert merged.optimized == 3
+
+
 def test_a_forced_merge_ignores_the_threshold(tmp_path, monkeypatch):
     _install_zvec(monkeypatch)
     index = _index(tmp_path, segments=2)

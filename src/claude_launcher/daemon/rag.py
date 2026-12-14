@@ -845,6 +845,9 @@ class VectorIndex:
         #: otherwise reopen the collection and hold its directory lock again.
         #: Read and written under ``_mutex``.
         self._closed = False
+        # The segment layout a merge left without removing a file (see
+        # ``compaction_due``); ``None`` until such a merge.
+        self._merge_settled: Optional[Tuple[Tuple[str, int], ...]] = None
         self._lock: Optional[asyncio.Lock] = None
         self._col = None
         #: Guards ``entries``, ``updated_at`` and the collection handle swap. A sync writes from a
@@ -1120,26 +1123,40 @@ class VectorIndex:
         except OSError:
             return 0
 
+    def _segment_layout(self) -> Tuple[Tuple[str, int], ...]:
+        """Each segment directory's name and file count, in name order."""
+        layout = []
+        try:
+            for child in self.path.iterdir():
+                if child.is_dir() and child.name.isdigit():
+                    with os.scandir(child) as entries:
+                        layout.append((child.name, sum(1 for _ in entries)))
+        except OSError:
+            pass
+        return tuple(sorted(layout))
+
     def segment_file_count(self) -> int:
         """How many files the collection's segment directories hold.
 
         Each one is a descriptor the open collection keeps
         (see ``COMPACT_AT_FILES``).
         """
-        total = 0
-        try:
-            for child in self.path.iterdir():
-                if child.is_dir() and child.name.isdigit():
-                    with os.scandir(child) as entries:
-                        total += sum(1 for _ in entries)
-        except OSError:
-            pass
-        return total
+        return sum(count for _, count in self._segment_layout())
 
     def compaction_due(self, threshold: int = COMPACT_AT_SEGMENTS) -> bool:
-        """Whether the segments, or the files in them, have piled up."""
-        return (self.segment_count() >= threshold
-                or self.segment_file_count() >= COMPACT_AT_FILES)
+        """Whether the segments, or the files in them, have piled up.
+
+        Not when the last merge removed no file and the segments are as it
+        left them: with every row in one segment ``optimize`` only starts an
+        empty one (see ``COMPACT_AT_FILES``), and a collection nobody writes
+        to would take the write lock for that every pass (claunch-a90re
+        review). The next flush changes the layout and makes it due again.
+        """
+        layout = self._segment_layout()
+        if self._merge_settled is not None and layout == self._merge_settled:
+            return False
+        return (len(layout) >= threshold
+                or sum(count for _, count in layout) >= COMPACT_AT_FILES)
 
     @_writing
     def compact(self, threshold: int = COMPACT_AT_SEGMENTS) -> bool:
@@ -1170,10 +1187,12 @@ class VectorIndex:
         except Exception as exc:  # noqa: BLE001 -- maintenance never fails a pass
             log.warning("rag: compaction of %s failed: %s", self.path.name, exc)
             return False
-        after = self.segment_count()
+        layout = self._segment_layout()
+        files_after = sum(count for _, count in layout)
+        self._merge_settled = layout if files_after >= files_before else None
         log.info("rag: compacted %s: %d segments -> %d, %d files -> %d in %.1fs",
-                 self.path.name, before, after, files_before,
-                 self.segment_file_count(), time.monotonic() - began)
+                 self.path.name, before, len(layout), files_before,
+                 files_after, time.monotonic() - began)
         return True
 
     @_writing
