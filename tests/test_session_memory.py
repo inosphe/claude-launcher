@@ -357,12 +357,15 @@ def test_get_and_put(home):
         saved = store.load()["daemon"]
         assert saved["session_memory_limit_mb"] == 4096
         assert saved["session_memory_hard_limit_mb"] == 0
+        assert data["kill_guard"] is True                     # daemon/kill_guard.py, on by default
+        data = await (await client.put(ROUTE, headers=BEARER, json={"kill_guard": False})).json()
+        assert data["kill_guard"] is False and store.load()["daemon"]["kill_guard"] is False
 
     _with_client(body)
 
 
 @pytest.mark.parametrize("payload", [
-    {}, {"watch": "yes"}, {"limit_mb": 100}, {"limit_mb": 4096.5}, {"system_pct": 101},
+    {}, {"watch": "yes"}, {"kill_guard": "no"}, {"limit_mb": 100}, {"limit_mb": 4096.5}, {"system_pct": 101},
     {"hard_limit_mb": -1}, {"limit_mb": True}, {"limit_mb": 8192, "hard_limit_mb": 4096},
 ])
 def test_put_refuses_and_writes_nothing(home, payload):

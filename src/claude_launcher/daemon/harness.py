@@ -86,6 +86,11 @@ WINDOW_GUARD_COMMAND = (
     '*" test"[!A-Za-z0-9_./]*|*--test[!A-Za-z0-9_-]*|*vitest*|*jest*|*mocha*|*ctest*) '
     'printf \'%s\' "$p" | claunch window guard;; esac; fi'
 )
+#: See :mod:`kill_guard` (literal for the same reason; a test pins the two equal).
+KILL_GUARD_COMMAND = (
+    'if [ -n "$CLAUNCH_SESSION" ]; then p=$(cat); case "$p" in *pkill*|*killall*) '
+    'printf \'%s\' "$p" | claunch window kill-guard;; esac; fi'
+)
 
 REBRIEF_HOOK_SETTINGS = {
     "hooks": {
@@ -100,12 +105,14 @@ REBRIEF_HOOK_SETTINGS = {
         # shell test per Bash call. A hook that fails allows the call.
         # Window guard (daemon/window_guard.py): non-pytest test runners outside
         # `claunch window run`; claunch starts only when the payload holds a runner word.
+        # Kill guard (daemon/kill_guard.py): pkill/killall run only after a dry run.
         "PreToolUse": [
             {
                 "matcher": "Bash",
                 "hooks": [
                     {"type": "command", "command": VM_GUARD_COMMAND},
                     {"type": "command", "command": WINDOW_GUARD_COMMAND},
+                    {"type": "command", "command": KILL_GUARD_COMMAND},
                 ],
             }
         ],

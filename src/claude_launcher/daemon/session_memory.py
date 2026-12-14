@@ -247,7 +247,17 @@ def message(action: Action, cmd: str, cfg: dict, used_pct: Optional[float]) -> s
                f"per-session limit of {cfg['limit_mb']} MB")
     return (head + f"The daemon ended pid {action.pid} ({_gb(action.rss)}): `{cmd or '?'}` "
             f"and its children, because {why}. If that was a command you ran, its result "
-            "is lost; find out what made it allocate this much before running it again.")
+            "is lost; find out what made it allocate this much before running it again. "
+            + CLEANUP)
+
+
+#: What a told session must not do next (claunch-qh2ez): on 2026-12-14 a session
+#: answered this notice with ``pkill -f "python3 -"``, which matched the daemon's
+#: own command line and ended the daemon.
+CLEANUP = ("That process and its children are already gone: there is nothing left to "
+           "end. If you still need to end a process, find its pid with `ps` and run "
+           "`kill <pid>`. Do not end processes by pattern (`pkill -f`, `killall`): the "
+           "pattern can match the claunch daemon and other sessions' processes.")
 
 
 class SessionMemoryWatch:
@@ -451,6 +461,17 @@ def current() -> Optional[SessionMemoryWatch]:
     return _watch
 
 
+def _kill_guard() -> bool:
+    """``daemon.kill_guard`` (daemon/kill_guard.py): shown and set on this card,
+    because the guard came out of this watch's notice (claunch-mcd89)."""
+    try:
+        from .. import store
+
+        return bool(store.daemon_config().get("kill_guard", True))
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def state() -> dict:
     """Settings, defaults, ranges, the hard limit's backend and what the
     watch sees: the body of ``GET /api/session-memory-setting``."""
@@ -465,6 +486,7 @@ def state() -> dict:
             "system_pct": list(SYSTEM_PCT_RANGE),
             "hard_limit_mb": list(HARD_LIMIT_MB_RANGE),
         },
+        "kill_guard": _kill_guard(),
         "hard_limit": memory_limit.backend().status(),
         "used_pct": memory_guard.used_pct(),
         "running": watch is not None,

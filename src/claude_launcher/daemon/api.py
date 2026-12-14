@@ -3676,8 +3676,8 @@ async def h_session_memory_setting_get(request: web.Request) -> web.Response:
 
 
 async def h_session_memory_setting_set(request: web.Request) -> web.Response:
-    """Set any of ``watch`` (bool), ``limit_mb``, ``system_pct`` and
-    ``hard_limit_mb`` (0 = off). The watch reads them on every pass; the hard
+    """Set any of ``watch`` (bool), ``kill_guard`` (bool, ``daemon/kill_guard``),
+    ``limit_mb``, ``system_pct`` and ``hard_limit_mb`` (0 = off). The watch reads them on every pass; the hard
     limit applies to sessions started after the change."""
     from . import session_memory as sm
 
@@ -3687,6 +3687,10 @@ async def h_session_memory_setting_set(request: web.Request) -> web.Response:
         if not isinstance(body["watch"], bool):
             return json_error(400, "'watch' must be true or false")
         updates["session_memory_watch"] = body["watch"]
+    if "kill_guard" in body:
+        if not isinstance(body["kill_guard"], bool):
+            return json_error(400, "'kill_guard' must be true or false")
+        updates["kill_guard"] = body["kill_guard"]
     for field, key, (lo, hi), whole in (
         ("limit_mb", "session_memory_limit_mb", sm.LIMIT_MB_RANGE, True),
         ("system_pct", "session_memory_system_pct", sm.SYSTEM_PCT_RANGE, False),
@@ -3704,8 +3708,8 @@ async def h_session_memory_setting_set(request: web.Request) -> web.Response:
             return json_error(400, f"'{field}' must be between {lo:g} and {hi:g}")
         updates[key] = int(value) if whole else float(value)
     if not updates:
-        return json_error(400, "nothing to set: give watch, limit_mb, system_pct "
-                               "or hard_limit_mb")
+        return json_error(400, "nothing to set: give watch, kill_guard, limit_mb, "
+                               "system_pct or hard_limit_mb")
     hard = updates.get("session_memory_hard_limit_mb", sm.settings()["hard_limit_mb"])
     limit = updates.get("session_memory_limit_mb", sm.settings()["limit_mb"])
     if hard and hard < limit:

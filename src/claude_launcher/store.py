@@ -1035,6 +1035,11 @@ DAEMON_DEFAULTS = {
     # wrapped command. Read LIVE by the hook, and only for the calls whose text
     # holds a runner word, so an edit applies to the next such call. Off = allow.
     "window_guard": True,
+    # Kill guard (daemon/kill_guard.py): a managed claude session's pkill/killall
+    # is denied once with the processes it matches (a dry run) and allowed when
+    # repeated within 10 minutes; a match on the daemon, the PTY host or a session
+    # harness is always denied. Read LIVE by the hook. Off = allow.
+    "kill_guard": True,
     # Test runners refuse to start without a window grant (window_enforce.py):
     # new sessions get a node preload in NODE_OPTIONS and a pytest guard in
     # PYTEST_PLUGINS. false = new sessions do not get them.

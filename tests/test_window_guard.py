@@ -13,7 +13,7 @@ import sys
 import pytest
 
 from claude_launcher import cli_window, profile, store
-from claude_launcher.daemon import harness, vm_guard, window_guard
+from claude_launcher.daemon import harness, kill_guard, vm_guard, window_guard
 
 SESSION = {"CLAUNCH_SESSION": "s1"}
 CFG = {"window_guard": True, "window_targeted_width": 4}
@@ -172,7 +172,8 @@ def test_the_hook_settings_carry_both_guards(home, tmp_path):
     (entry,) = settings["hooks"]["PreToolUse"]
     assert entry["matcher"] == "Bash"
     assert entry["hooks"] == [{"type": "command", "command": vm_guard.HOOK_COMMAND},
-                              {"type": "command", "command": window_guard.HOOK_COMMAND}]
+                              {"type": "command", "command": window_guard.HOOK_COMMAND},
+                              {"type": "command", "command": kill_guard.HOOK_COMMAND}]
 
 
 def test_the_literal_in_harness_is_the_one_in_window_guard():

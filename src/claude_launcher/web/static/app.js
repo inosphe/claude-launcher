@@ -54690,14 +54690,14 @@ function memoryAdmitCard() {
    (systemd scope on Linux, job object on Windows), set when a session
    starts. */
 let sessionMemorySetting = {
-  watch: true, limitMb: 8192, systemPct: 90, hardLimitMb: 16384,
+  watch: true, killGuard: true, limitMb: 8192, systemPct: 90, hardLimitMb: 16384,
   defaults: {}, ranges: {}, hardLimit: null, usedPct: null,
   sessions: [], recent: [], loaded: false, error: "", busy: false,
 };
 
 function takeSessionMemorySetting(data) {
   Object.assign(sessionMemorySetting, {
-    watch: !!data.watch, limitMb: Number(data.limit_mb),
+    watch: !!data.watch, killGuard: data.kill_guard !== false, limitMb: Number(data.limit_mb),
     systemPct: Number(data.system_pct), hardLimitMb: Number(data.hard_limit_mb),
     defaults: data.defaults || {}, ranges: data.ranges || {},
     hardLimit: data.hard_limit || null,
@@ -54771,6 +54771,21 @@ function sessionMemoryCard() {
   watchLabel.appendChild(watch);
   watchRow.appendChild(watchLabel);
   card.appendChild(watchRow);
+  const killRow = el("div", "ws-add-row");
+  const killLabel = el("label", null, "Dry run before pkill / killall ");
+  const kill = document.createElement("input");
+  kill.type = "checkbox";
+  kill.id = "session-memory-kill-guard";
+  kill.checked = st.killGuard;
+  kill.disabled = st.busy;
+  kill.addEventListener("change", () => saveSessionMemorySetting({ kill_guard: kill.checked }));
+  killLabel.appendChild(kill);
+  killRow.appendChild(killLabel);
+  card.appendChild(killRow);
+  card.appendChild(el("p", "wf-note",
+    "A session's pkill or killall is refused once with the processes it matches, and runs " +
+    "when repeated within 10 minutes. A match on the daemon, the PTY host or a session " +
+    "harness is always refused. Applies on the next call. Same as daemon.kill_guard."));
   const fields = [
     ["limit_mb", "session-memory-limit-mb", "Per-session limit (MB) ", st.limitMb, "1"],
     ["system_pct", "session-memory-system-pct", "Machine limit (% of memory) ", st.systemPct, "1"],
