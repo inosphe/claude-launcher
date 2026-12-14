@@ -7921,6 +7921,17 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
   padding: 1px 6px; text-align: center; }
 .key-help-text { color: #e6edf3; }
 .key-help-when { display: block; color: #7d8590; font-size: 12px; margin-top: 2px; }
+/* Settings ▸ Milestone (milestone-settings.js, claunch-4iggu) */
+.ms-perm-card .ms-perm-note, .ms-perm-card .ms-perm-path { color: #9da5b0; font-size: 12px; margin: 4px 0 8px; }
+.ms-perm-list { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+.ms-perm-row { display: grid; grid-template-columns: minmax(220px, auto) 1fr auto minmax(120px, auto); gap: 10px; align-items: center; }
+.ms-perm-desc { color: #9da5b0; font-size: 12px; }
+.ms-perm-source { font-size: 12px; color: #9da5b0; }
+.ms-perm-source-config { color: #7fb8e0; }
+.ms-perm-source-malformed { color: #e0a060; }
+.ms-perm-problems { border-left: 3px solid #e0a060; padding: 4px 8px; margin: 8px 0; font-size: 12px; }
+.ms-perm-ok { color: #7cc48a; font-size: 12px; }
+.ms-perm-error { color: #e07070; font-size: 12px; }
 
 .rail-stale-settings { margin: 14px 0; padding: 12px 16px; background: #1b1e24;
   border: 1px solid #30363d; border-radius: 6px; max-width: 760px; }
@@ -15520,15 +15531,3 @@ details.wb-section > summary { cursor: pointer; }
 .term-header.landingq-open [data-sh="term-landingq"] {position: absolute; left: 14px; right: var(--tb-reserve, 96px); bottom: 8px;
   max-width: none; height: var(--lq-row); align-items: center;}
 .term-header.landingq-open [data-sh="term-details"] {top: calc(50% - (var(--lq-row) + 8px) / 2);}
-
-/* Settings ▸ Milestone (milestone-settings.js, claunch-4iggu) */
-.ms-perm-card .ms-perm-note, .ms-perm-card .ms-perm-path { color: #9da5b0; font-size: 12px; margin: 4px 0 8px; }
-.ms-perm-list { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
-.ms-perm-row { display: grid; grid-template-columns: minmax(220px, auto) 1fr auto minmax(120px, auto); gap: 10px; align-items: center; }
-.ms-perm-desc { color: #9da5b0; font-size: 12px; }
-.ms-perm-source { font-size: 12px; color: #9da5b0; }
-.ms-perm-source-config { color: #7fb8e0; }
-.ms-perm-source-malformed { color: #e0a060; }
-.ms-perm-problems { border-left: 3px solid #e0a060; padding: 4px 8px; margin: 8px 0; font-size: 12px; }
-.ms-perm-ok { color: #7cc48a; font-size: 12px; }
-.ms-perm-error { color: #e07070; font-size: 12px; }
