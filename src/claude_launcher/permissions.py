@@ -20,6 +20,7 @@ The table lives in ``~/.claude-launcher/.claunch.yaml``::
       milestone.export:   {agent: deny}
       milestone.decision.answer: {agent: deny}
       milestone.decision.new:    {agent: deny}
+      milestone.reject:          {agent: deny}
 
 ``milestone.verify.waive`` takes a milestone's verify item out of the play
 check without running it (claunch-hj97k.1): that is a person's call, so an
@@ -34,6 +35,12 @@ unless a person allows it.
 verbs (``milestone gds6 decision``): an answer writes a person's choice onto a
 card, and a new card puts a question in front of a person. Both write to the
 real gds6 plane, so an agent may not call either unless a person allows it.
+
+``milestone.reject`` is ``milestone gds6 reject --apply`` (claunch-ncqpn): it sends a
+design round back to gds6, which closes the round and starts the next one. The
+preview (no ``--apply``) only reads and is not governed. It is opened the same
+way as the decision verbs: a person sets ``permissions.milestone.reject:
+{agent: allow}`` in the config of the machine the scheduler session runs on.
 
 Only the ``agent`` axis is governed. A person — a request with no actor
 header, or the dashboard's cookie — is always allowed: this table asks what
@@ -77,6 +84,7 @@ ACTIONS = (
     "milestone.export",
     "milestone.decision.answer",
     "milestone.decision.new",
+    "milestone.reject",
 )
 
 #: The default per action when the config's ``permissions`` block is absent
@@ -92,6 +100,7 @@ DEFAULTS: Dict[str, str] = {
     "milestone.export": "deny",
     "milestone.decision.answer": "deny",
     "milestone.decision.new": "deny",
+    "milestone.reject": "deny",
 }
 
 #: What an action the table does not name at all answers. Named separately

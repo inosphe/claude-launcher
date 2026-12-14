@@ -431,6 +431,12 @@ def _cmd_gds6(args) -> int:
         if not allowed:
             print(f"error: {why}", file=sys.stderr)
             return 9
+    if args.op == "reject" and args.apply:
+        # The write half of reject: the same default as the decision verbs. The preview only reads.
+        allowed, why = permissions.allows("milestone.reject", _actor())
+        if not allowed:
+            print(f"error: {why}", file=sys.stderr)
+            return 9
     if args.op == "decision" and args.sub in ("answer", "new"):
         # Both write to the real gds6 plane: the same default as export (deny for an agent).
         allowed, why = permissions.allows(f"milestone.decision.{args.sub}", _actor())
@@ -452,6 +458,8 @@ def _cmd_gds6(args) -> int:
             "sub": args.sub, "decision": args.decision, "chosen": chosen,
             "revision": args.revision, "ref": args.ref, "question": args.question,
             "options": pairs, "rules": list(args.rule),
+            "feedback": args.feedback, "keep": args.keep, "round": args.round,
+            "apply": args.apply,
             "session": args.session or os.environ.get("CLAUNCH_SESSION", "")}
     return milestone_gds6.run(args.op, planner, opts, print,
                               lambda line: print(line, file=sys.stderr))
@@ -1095,7 +1103,10 @@ def register(sub) -> None:
     s.add_argument("--no-fetch", action="store_true")
     s = verb("gds6", _cmd_gds6,
              "the scope workflow's planner calls over HTTP (planner contract v2): "
-             "scan, design, wait, status, packet, retry, export (the milestone's spec yaml; "
+             "scan, design, wait, status, packet, retry, "
+             "reject (send the run's open design round back with --feedback; a preview unless "
+             "--apply --round <n> --ref <where>; --keep also pins the reason on the frame; "
+             "JSON out; exit 10 the round moved since the preview), export (the milestone's spec yaml; "
              "gds6 reopens ended scopes of the milestone and records the export), "
              "pred-override (flip or remove a frame's predecessor: a dry run unless --apply; "
              "revert --action <id> undoes one; exit 4 gds6 refused a predecessor cycle); "
@@ -1111,7 +1122,7 @@ def register(sub) -> None:
              "answers a gds6 card; decision new --question <q> --option label=proposal (2 to 4) "
              "--rule <lineage id> --ref <where>: opens a card the scheduler raised")
     s.add_argument("op", choices=("scan", "design", "wait", "status", "packet", "retry", "export",
-                                  "pred-override", "decision"))
+                                  "pred-override", "decision", "reject"))
     # No choices= here: argparse (3.14) checks an omitted positional's string
     # default against choices too, so '' failed every other op with exit 2
     # (claunch-ypusp). The value is checked in _cmd_gds6 / _cmd_pred_override.
@@ -1127,7 +1138,8 @@ def register(sub) -> None:
     s.add_argument("--revision", type=int, default=None,
                    help="decision answer: the card revision the answer was read at")
     s.add_argument("--ref", default="",
-                   help="decision answer, new: where the answer or question came from "
+                   help="reject --apply: where the reject was decided; the same --ref on the same "
+                        "run is applied once. decision answer, new: where the answer or question came from "
                         "(a thread or message id); it feeds the request id")
     s.add_argument("--session", default="",
                    help="decision answer, new: the scheduler session the call is made for, "
@@ -1148,7 +1160,14 @@ def register(sub) -> None:
     s.add_argument("--request-id", default="",
                    help="pred-override: an idempotence key; the same id answers the first call")
     s.add_argument("--apply", action="store_true",
-                   help="pred-override: write (the default is a dry run that writes nothing)")
+                   help="pred-override, reject: write (the default is a dry run that writes nothing)")
+    s.add_argument("--feedback", default="",
+                   help="reject: the reason, 1 to 2000 characters; the next round reads it")
+    s.add_argument("--keep", action="store_true",
+                   help="reject: also keep the reason as a pin on the frame (default off)")
+    s.add_argument("--round", type=int, default=None,
+                   help="reject: the round the preview named; --apply needs it and sends nothing "
+                        "when the run is on another round")
     s.add_argument("--milestone", default="",
                    help="export: the milestone id (default: the epic's planner milestone)")
     s.add_argument("--out", default="",
@@ -1171,7 +1190,7 @@ def register(sub) -> None:
                    help="scan, design (contract v3): the full SHA pushed at --branch "
                         "(the branch's exact tip); with --remote, never with --root")
     s.add_argument("--stage", default="wiring", choices=("wiring", "design"))
-    s.add_argument("--run", default="", help="wait, status, packet, retry: the design run id")
+    s.add_argument("--run", default="", help="wait, status, packet, retry, reject: the design run id")
     s.add_argument("--timeout", type=float, default=1800,
                    help="wait: seconds before exit 5")
     s.add_argument("--poll", type=float, default=5.0, help="wait: seconds between reads")

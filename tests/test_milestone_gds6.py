@@ -1203,3 +1203,178 @@ def test_cflow2_find_names_the_session_and_milestone_of_a_cli_design(fake, monke
     assert row["matched"] == ["gds6-cli"] and row["session"] == "w2"
     assert (row["milestone"], row["frame"], row["calls"]) == ("M1", FRAME, 1)
     assert row["last"]["event"] == "gds6 design" and answer["searched"]["cli_calls"] == 1
+
+
+# ------------------------------------------------------ reject (claunch-ncqpn)
+
+
+def _open_run(round_=2, **over):
+    """A run whose ``round_`` is open (outcome pending)."""
+    rounds = [{"round": n, "outcome": "rejected", "job_id": f"job.{n}"} for n in range(1, round_)]
+    rounds.append({"round": round_, "outcome": "pending", "job_id": f"job.{round_}"})
+    return _run(phase="reviewing", round=round_, rounds=rounds, **over)
+
+
+def _after_reject(old, new):
+    """What gds6 answers a reject with: the same run one round further."""
+    rounds = [{"round": n, "outcome": "rejected", "job_id": f"job.{n}"} for n in range(1, new)]
+    rounds.append({"round": new, "outcome": "pending", "job_id": f"job.{new}"})
+    return {"ok": True, "run": _run(phase="designing", round=new, rounds=rounds)}
+
+
+def _reject(fake, calls, **opts):
+    fake.on("GET", "/api/delivery/run.a", (200, {"ok": True, "run": _open_run(), "base": BASE}))
+    out, err = [], []
+    code = milestone_gds6.run("reject", _planner(fake.url), {"run": "run.a", **opts},
+                              out.append, err.append, calls_path=calls)
+    return code, out, err
+
+
+def _reject_posts(fake):
+    return [s for s in fake.seen if s[0] == "POST"]
+
+
+def test_reject_without_apply_is_a_preview_that_sends_nothing(fake, tmp_path):
+    calls = tmp_path / "calls.jsonl"
+    code, out, err = _reject(fake, calls, feedback="이름이 틀렸다", session="sched")
+    assert (code, err) == (0, [])
+    doc = json.loads(out[0])
+    assert doc["applied"] is False and doc["preview"] is True
+    assert (doc["round"], doc["would_open_round"], doc["keep"]) == (2, 3, False)
+    assert doc["phase"] == "reviewing" and doc["feedback"] == "이름이 틀렸다"
+    assert _reject_posts(fake) == [] and not calls.exists()
+
+
+def test_reject_apply_posts_the_reason_with_keep_false_by_default(fake, tmp_path):
+    calls = tmp_path / "calls.jsonl"
+    fake.on("POST", "/api/delivery/run.a/reject", (200, _after_reject(2, 3)))
+    code, out, err = _reject(fake, calls, feedback=" 이름이 틀렸다 ", apply=True, round=2,
+                             ref="th-1#m-2", session="sched")
+    assert (code, err) == (0, [])
+    assert [(m, p, b) for m, p, b in fake.seen if m == "POST"] == [
+        ("POST", "/w/ws%20one/api/delivery/run.a/reject",
+         {"feedback": "이름이 틀렸다", "keep": False})]
+    doc = json.loads(out[0])
+    assert (doc["applied"], doc["replayed"], doc["rejected_round"], doc["outcome"],
+            doc["new_round"], doc["job_id"]) == (True, False, 2, "rejected", 3, "job.3")
+    assert doc["wait"] == "claunch milestone gds6 wait --run run.a"
+    rows = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
+    assert [(r["op"], r["session"], r["ref"], r["round"], r["apply"], r["exit"]) for r in rows] == [
+        ("reject", "sched", "th-1#m-2", 2, True, None), ("reject", "sched", "th-1#m-2", 2, True, 0)]
+
+
+def test_reject_keep_is_sent_only_when_asked(fake, tmp_path):
+    fake.on("POST", "/api/delivery/run.a/reject", (200, _after_reject(2, 3)))
+    _reject(fake, tmp_path / "c.jsonl", feedback="x", apply=True, round=2, ref="r", keep=True)
+    assert _reject_posts(fake)[0][2] == {"feedback": "x", "keep": True}
+
+
+@pytest.mark.parametrize("opts,why", [
+    ({"feedback": ""}, "--feedback"),
+    ({"feedback": "   "}, "--feedback"),
+    ({"feedback": "가" * 2001}, "2000"),
+    ({"feedback": "x", "apply": True, "round": 2}, "--ref"),
+    ({"feedback": "x", "apply": True, "ref": "r"}, "--round"),
+])
+def test_reject_usage_errors_send_nothing(fake, tmp_path, opts, why):
+    code, out, err = _reject(fake, tmp_path / "c.jsonl", **opts)
+    assert code == 64 and out == [] and why in err[0]
+    assert fake.seen == []
+
+
+def test_reject_apply_after_the_round_moved_posts_nothing_and_says_so(fake, tmp_path):
+    """The preview named round 2; auto-approval moved the run to round 3 in between."""
+    fake.on("GET", "/api/delivery/run.a", (200, {"ok": True, "run": _open_run(3), "base": BASE}))
+    out, err = [], []
+    code = milestone_gds6.run("reject", _planner(fake.url),
+                              {"run": "run.a", "feedback": "x", "apply": True, "round": 2, "ref": "r"},
+                              out.append, err.append, calls_path=tmp_path / "c.jsonl")
+    assert code == milestone_gds6.EXIT_DECISION_CONFLICT == 10
+    assert out == [] and "3회차" in err[0] and "2회차" in err[0]
+    assert _reject_posts(fake) == []
+
+
+def test_reject_of_a_run_with_no_open_round_is_refused_and_posts_nothing(fake, tmp_path):
+    closed = _run(phase="done", status="done", round=2,
+                  rounds=[{"round": 2, "outcome": "approved", "job_id": "job.2"}])
+    fake.on("GET", "/api/delivery/run.a", (200, {"ok": True, "run": closed, "base": BASE}))
+    for opts in ({}, {"apply": True, "round": 2, "ref": "r"}):
+        out, err = [], []
+        code = milestone_gds6.run("reject", _planner(fake.url), {"run": "run.a", "feedback": "x", **opts},
+                                  out.append, err.append, calls_path=tmp_path / "c.jsonl")
+        assert code == 1 and out == [] and "열려 있지 않다" in err[0]
+    assert _reject_posts(fake) == []
+
+
+def test_the_same_ref_on_the_same_run_is_applied_once(fake, tmp_path):
+    """gds6's reject has no request id, so the second call must not reject round 3."""
+    calls = tmp_path / "calls.jsonl"
+    fake.on("POST", "/api/delivery/run.a/reject", (200, _after_reject(2, 3)))
+    opts = dict(feedback="x", apply=True, round=2, ref="th-1#m-2")
+    assert _reject(fake, calls, **opts)[0] == 0
+    # gds6 is on round 3 now; the caller repeats the same call.
+    fake.on("GET", "/api/delivery/run.a",
+            (200, {"ok": True, "run": _after_reject(2, 3)["run"], "base": BASE}))
+    out, err = [], []
+    code = milestone_gds6.run("reject", _planner(fake.url), {"run": "run.a", **opts},
+                              out.append, err.append, calls_path=calls)
+    assert (code, err) == (0, [])
+    doc = json.loads(out[0])
+    assert (doc["applied"], doc["replayed"], doc["rejected_round"], doc["new_round"]) == (
+        False, True, 2, 3)
+    assert len(_reject_posts(fake)) == 1
+
+
+def test_an_intent_whose_post_never_landed_does_not_block_the_retry(fake, tmp_path):
+    """A call that died after writing its record but before gds6 closed the round:
+    the round is still pending, so the same --ref goes through."""
+    calls = tmp_path / "calls.jsonl"
+    calls.write_text(json.dumps({"op": "reject", "run": "run.a", "ref": "r", "round": 2,
+                                 "apply": True, "exit": None}) + "\n", encoding="utf-8")
+    fake.on("POST", "/api/delivery/run.a/reject", (200, _after_reject(2, 3)))
+    code, out, _ = _reject(fake, calls, feedback="x", apply=True, round=2, ref="r")
+    assert code == 0 and json.loads(out[0])["applied"] is True and len(_reject_posts(fake)) == 1
+
+
+def test_another_ref_or_run_is_not_a_replay(fake, tmp_path):
+    calls = tmp_path / "calls.jsonl"
+    calls.write_text(json.dumps({"op": "reject", "run": "run.a", "ref": "other", "round": 1,
+                                 "apply": True, "exit": 0}) + "\n", encoding="utf-8")
+    fake.on("POST", "/api/delivery/run.a/reject", (200, _after_reject(2, 3)))
+    code, out, _ = _reject(fake, calls, feedback="x", apply=True, round=2, ref="r")
+    assert code == 0 and json.loads(out[0])["replayed"] is False
+
+
+def test_the_call_record_lands_in_the_calling_machines_daemon_dir(home, fake, monkeypatch):
+    """No calls_path: the record goes to this machine's daemon directory, where
+    ``cflow2 find`` reads it, whatever machine the gds6 server is on."""
+    from claude_launcher.daemon import paths
+    fake.on("POST", "/api/delivery/run.a/reject", (200, _after_reject(2, 3)))
+    code, _, _ = _reject(fake, None, feedback="x", apply=True, round=2, ref="r")
+    assert code == 0
+    assert milestone_gds6.cli_calls_path() == paths.daemon_dir() / milestone_gds6.CLI_CALLS_FILE
+    assert milestone_gds6.cli_calls_path().exists()
+
+
+def test_a_gds6_refusal_of_the_reject_is_exit_1(fake, tmp_path):
+    fake.on("POST", "/api/delivery/run.a/reject",
+            (409, {"ok": False, "error": "열린 회차가 없다 — 승인·반려할 제안이 없다"}))
+    code, out, err = _reject(fake, tmp_path / "c.jsonl", feedback="x", apply=True, round=2, ref="r")
+    assert code == 1 and out == [] and "열린 회차가 없다" in err[0]
+
+
+def test_reject_is_a_contract_path_for_post_only():
+    for method, path, ok in (("POST", "/api/delivery/run.a/reject", True),
+                             ("GET", "/api/delivery/run.a/reject", False),
+                             ("POST", "/api/delivery/run.a/approve", False)):
+        if ok:
+            continue
+        with pytest.raises(ValueError):
+            milestone_gds6.call("http://127.0.0.1:1", "w", method, path)
+
+
+def test_there_is_no_approve_op():
+    from claude_launcher import cli_milestone
+    assert "approve" not in milestone_gds6.RECORDED_OPS
+    import inspect
+    assert '"approve"' not in inspect.getsource(milestone_gds6._run_op)

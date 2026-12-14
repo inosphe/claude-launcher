@@ -113,7 +113,8 @@ def _export_args(**over):
     base = dict(op="export", spec="sz-m1", frame="", branch="", root="", remote="",
                 sha="", stage="", run="", timeout=0, poll=0, milestone="M1", out="",
                 server="", frames="", drop_unincluded=False, sub="", decision="",
-                option=[], revision=None, ref="", question="", rule=[], session="")
+                option=[], revision=None, ref="", question="", rule=[], session="",
+                apply=False, feedback="", keep=False, round=None)
     base.update(over)
     return argparse.Namespace(**base)
 
@@ -159,7 +160,8 @@ def _decision_args(sub, **over):
                 sha="", stage="", run="", timeout=0, poll=0, milestone="M1", out="",
                 server="", frames="", drop_unincluded=False, decision="d-1", option=["2"],
                 revision=5, ref="thr-1", question="", rule=[], pred="", mode="",
-                action="", reason="", request_id="", apply=False, session="")
+                action="", reason="", request_id="", apply=False, session="",
+                feedback="", keep=False, round=None)
     base.update(over)
     return argparse.Namespace(**base)
 
@@ -200,3 +202,22 @@ def test_decision_verbs_pass_the_gate_for_a_person(sub, home, monkeypatch):
                           question="q?", rule=["L-1"])
     assert cli_milestone._cmd_gds6(opts) == 0
     assert ran == [("decision", sub)]
+
+
+def test_reject_apply_from_a_managed_shell_is_refused_but_the_preview_is_not(
+        home, monkeypatch, capsys):
+    """``reject --apply`` writes to the real gds6 plane (milestone.reject, default deny:
+    exit 9, no request); the preview only reads, so the gate lets it through."""
+    from claude_launcher import cli_milestone, milestone, milestone_gds6
+    _managed(monkeypatch)
+    monkeypatch.setattr(cli_milestone, "_board", lambda args: {})
+    monkeypatch.setattr(milestone, "find_epic", lambda board, spec: {"id": "E"})
+    monkeypatch.setattr(milestone, "planner_of", lambda board, epic: {"server": "http://x.invalid"})
+    ran = []
+    monkeypatch.setattr(milestone_gds6, "run",
+                        lambda op, planner, opts, out, err: ran.append(opts["apply"]) or 0)
+    apply = _decision_args("", op="reject", feedback="x", round=2, apply=True)
+    assert cli_milestone._cmd_gds6(apply) == 9
+    assert "milestone.reject" in capsys.readouterr().err and ran == []
+    preview = _decision_args("", op="reject", feedback="x")
+    assert cli_milestone._cmd_gds6(preview) == 0 and ran == [False]
