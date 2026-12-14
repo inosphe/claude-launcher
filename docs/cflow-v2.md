@@ -6309,6 +6309,17 @@ routing_slots:
   성질을 profile 없이 지정한다.
 - 설정(최상위 `routing_slots:` 블록, `{version, slots, cursors}`)의 모드:
   - `profile`: 엔트리 하나(`{profile, model?, harness?}`).
+  - `session`(claunch-zys4q): `{mode: session, model: <역할 단어>}`. 세우는 세션의
+    profile을 그대로 쓰고 모델 역할 하나만 고정한다 — 선언의 `default: {model: large}`
+    (claunch-diyqv)와 같은 형태를 설정으로도 쓸 수 있게 한 것이다. 해석은
+    `source=setting`, `mode=session`, `selector=""`, `model=<단어>`로 답하므로
+    소비자는 `selector`가 비어도 `model`을 스폰에 실어야 한다. profile을 이름하지
+    않으므로 저장 시 검사하는 것은 단어가 `provider_spec.MODEL_ROLES`인지뿐이고,
+    실제 id는 자식 스폰이 자식 profile의 표로 해석한다(`spawn._resolve_model_preset`)
+    — 그 profile이 선언하지 않은 역할이면 스폰 때 거절된다(claunch-61vj3).
+    `profile`·`harness`를 함께 주면 거절하고, 저장된 단어가 역할이 아니면 해석이
+    사유와 함께 실패한다. 카드는 `model: false`로 선언된 slot에 이 선택지를 내지
+    않는다(그 선언은 모델을 정하지 않는 자리다).
   - `tier`(수동 티어): slot이 자기 엔트리 목록과 `active`, 전략을 갖는다.
   - `inherit`(티어 상속): 전역 `model_tiers`의 티어 id 하나와 전략만 갖는다. 엔트리와
     `active`는 그 티어의 것을 읽으므로 전역 티어를 고치면 slot이 따라간다.

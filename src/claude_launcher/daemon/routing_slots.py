@@ -8,6 +8,12 @@ sweep watcher (``sweep-watch``). A slot's id is ``<workflow>/<slot>``.
 The settings page picks, per slot, one of three modes (claunch-cvife.1):
 
 - ``profile`` -- one fixed ``(profile, model, harness)``;
+- ``session`` -- the spawning session's own profile, with only the model
+  role fixed (``{mode: session, model: large}``): the same shape a workflow
+  declares as ``default: {model: large}`` (claunch-diyqv), now settable. No
+  profile is named, so the word is checked against
+  :data:`provider_spec.MODEL_ROLES` and resolved against the child's own
+  profile at spawn (:func:`claude_launcher.spawn._resolve_model_preset`);
 - ``tier``    -- the slot's own entry list plus a strategy;
 - ``inherit`` -- a global model tier (:mod:`.model_tiers`) by id: the entries
   are the tier's, read at every resolution (editing the tier applies at once),
@@ -69,9 +75,10 @@ from . import model_tiers
 VERSION = 1
 
 MODE_PROFILE = "profile"
+MODE_SESSION = "session"
 MODE_TIER = "tier"
 MODE_INHERIT = "inherit"
-MODES = (MODE_PROFILE, MODE_TIER, MODE_INHERIT)
+MODES = (MODE_PROFILE, MODE_SESSION, MODE_TIER, MODE_INHERIT)
 
 STRATEGIES = ("manual", "rotation", "random")
 
@@ -219,6 +226,15 @@ def _clean_slot(raw: object) -> Optional[Dict[str, Any]]:
         if not model_tiers.TIER_ID_RE.match(tier):
             return None
         return {"mode": mode, "tier": tier, "strategy": strategy}
+    if mode == MODE_SESSION:
+        # Kept as stored, unvalidated against the role list: a value that is
+        # no role (a hand-edited file, a word the list lost) must not vanish
+        # on read -- ``resolve`` fails on it and says why, instead of quietly
+        # answering the declared default (claunch-zys4q).
+        model = str(raw.get("model") or "").strip()
+        if not model:
+            return None
+        return {"mode": mode, "model": model}
     entries = [e.as_dict() for e in (model_tiers._clean_entry(x) for x in raw.get("entries") or []) if e]
     try:
         active = int(raw.get("active") or 0)
@@ -257,6 +273,40 @@ def load(doc: Optional[dict] = None) -> Dict[str, Any]:
     return _clean(doc.get("routing_slots"))
 
 
+def _model_roles() -> Tuple[str, ...]:
+    """The role words a session-mode model may be (read off the one table)."""
+    from .. import provider_spec
+
+    return tuple(provider_spec.MODEL_ROLES)
+
+
+def _check_session_setting(raw: object, where: str) -> str:
+    """The model role a ``session`` setting stores, or :class:`SlotError`.
+
+    The mode keeps the spawning session's own profile and fixes only the
+    model, so there is no profile to check the word against -- the one rule
+    that can be applied here is that the word is a role
+    (:data:`provider_spec.MODEL_ROLES`), which the child's harness resolves
+    against that profile at spawn (``spawn._resolve_model_preset``). A
+    ``profile`` or ``harness`` sent with the setting is refused rather than
+    dropped: the mode means the opposite of naming a profile.
+    """
+    if not isinstance(raw, dict):
+        raise SlotError(f"{where}: a session setting must be a mapping")
+    for key in ("profile", "harness"):
+        if str(raw.get(key) or "").strip():
+            raise SlotError(f"{where}: session mode takes no {key!r} -- it keeps the "
+                            f"spawning session's own profile; name the model only")
+    model = str(raw.get("model") or "").strip()
+    if not model:
+        raise SlotError(f"{where}: session mode needs a model role")
+    roles = _model_roles()
+    if model not in roles:
+        raise SlotError(f"{where}: model {model!r} is not a model role "
+                        f"(choose from: {', '.join(roles)})")
+    return model
+
+
 def validate(slots: object, doc: Optional[dict] = None,
              *, tolerate: Optional[set] = None) -> Dict[str, Dict[str, Any]]:
     """``slots`` (``{slot_id: setting}``) as storable settings, or
@@ -293,7 +343,7 @@ def validate(slots: object, doc: Optional[dict] = None,
         if mode not in MODES:
             raise SlotError(f"slot {slot_id!r}: mode must be one of {', '.join(MODES)}")
         strategy = str(raw.get("strategy") or "manual")
-        if mode != MODE_PROFILE and strategy not in STRATEGIES:
+        if mode in (MODE_TIER, MODE_INHERIT) and strategy not in STRATEGIES:
             raise SlotError(f"slot {slot_id!r}: strategy must be one of "
                             f"{', '.join(STRATEGIES)}")
         clean = _clean_slot(raw)
@@ -301,6 +351,8 @@ def validate(slots: object, doc: Optional[dict] = None,
             if clean is None:
                 raise SlotError(f"slot {slot_id!r}: profile mode needs a profile")
             check(clean, f"slot {slot_id!r}")
+        elif mode == MODE_SESSION:
+            _check_session_setting(raw, f"slot {slot_id!r}")
         elif mode == MODE_INHERIT:
             if clean is None:
                 raise SlotError(f"slot {slot_id!r}: inherit mode needs a tier id")
@@ -328,6 +380,8 @@ def save(slots: object) -> Dict[str, Any]:
     current = load(doc)
     stored = set()
     for setting in current["slots"].values():
+        if setting["mode"] in (MODE_SESSION, MODE_INHERIT):
+            continue
         for raw in ([setting] if setting["mode"] == MODE_PROFILE else setting.get("entries") or []):
             key = model_tiers._entry_key(raw)
             if key is not None:
@@ -562,7 +616,8 @@ def resolve(slot_id: str, selection: object = "", *,
     "profile", "harness", "model", "selector", "skipped", "error"}``. An empty
     ``profile`` with ``ok`` means: pass no profile (the session's own). A
     non-empty ``model`` alongside an empty ``profile`` is a model tier fixed
-    by a ``{model}`` default (claunch-diyqv) -- pass the model, not a profile.
+    by a ``{model}`` default (claunch-diyqv) or by a ``session`` setting
+    (claunch-zys4q) -- pass the model, not a profile.
     """
     doc = store.load() if doc is None else doc
     rng = rng or _random.Random()
@@ -594,6 +649,19 @@ def resolve(slot_id: str, selection: object = "", *,
         out["mode"] = setting["mode"]
         if setting["mode"] == MODE_PROFILE:
             entries = [{k: setting[k] for k in ("profile", "model", "harness") if setting.get(k)}]
+        elif setting["mode"] == MODE_SESSION:
+            # The spawning session's own profile, one model role fixed -- the
+            # same answer a ``{model}`` default gives (claunch-diyqv). A
+            # stored word that is no role fails here with its reason: falling
+            # through to the declared default would hide the broken setting.
+            model = str(setting.get("model") or "").strip()
+            roles = _model_roles()
+            if model not in roles:
+                out["error"] = (f"session setting: model {model!r} is not a model role "
+                                f"(choose from: {', '.join(roles)})")
+                return out
+            out.update(ok=True, mode=MODE_SESSION, model=model)
+            return out
         elif setting["mode"] == MODE_INHERIT:
             out.update(tier=setting["tier"], strategy=setting["strategy"])
         else:
