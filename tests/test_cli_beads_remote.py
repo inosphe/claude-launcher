@@ -79,6 +79,29 @@ def test_a_remote_board_is_reached_through_the_daemon_and_the_local_db_is_untouc
     assert json.loads(capsys.readouterr().out) == remote_board["client"].data
 
 
+D09_CREATE = ["create", "좀비 상태 정의 표와 상태별 눈 색", "--parent", "sz-5tq", "-p", "2",
+              "--description", "## 목표\n공백 든  설명"]
+
+
+def test_the_command_line_sends_each_argv_word_whole_with_its_description(remote_board):
+    """claunch-1p62i: the client side keeps the argv boundary -- a spaced
+    Korean title and the ``--description`` value are one list item each."""
+    cli_beads.run(list(D09_CREATE), cwd=str(remote_board["root"]))
+    ((_, body),) = remote_board["client"].posts
+    assert body["args"] == D09_CREATE
+
+
+def test_the_route_hands_the_argv_list_to_the_board_unchanged(tmp_path):
+    board = _Board("other-host")
+
+    async def scenario(client):
+        r = await client.post("/api/beads/remote/run", json={
+            "root": str(tmp_path), "args": D09_CREATE, "actor": "w2"})
+        assert r.status == 200
+    _route(board, scenario)
+    assert board.calls == [(str(tmp_path), D09_CREATE, "w2")]
+
+
 def test_the_callers_actor_goes_with_the_remote_call(remote_board, monkeypatch):
     """The actor reaches this machine's daemon. The board host does not take
     it: its relay records the machine it admitted the call from

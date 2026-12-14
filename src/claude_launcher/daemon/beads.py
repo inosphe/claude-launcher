@@ -2848,7 +2848,7 @@ class RemoteBackend:
 
     def _refuse(self, words: List[str], why: str) -> "RemoteUnsupported":
         return RemoteUnsupported(
-            f"board {self.board!r}: `bd {' '.join(words)[:60]}` has no remote "
+            f"board {self.board!r}: `bd {_shown(words)}` has no remote "
             f"form — {why}. Refused rather than answered empty, because a "
             f"board that looks empty and a call that failed must not be the "
             f"same answer (claunch-6hhbz)"
@@ -2964,7 +2964,7 @@ class RemoteBackend:
         raise self._refuse(cleaned, "no bd serve operation is mapped for it")
 
     def _create_payload(self, rest: List[str], words: List[str]) -> dict:
-        flags, pos = _flags(rest, _CREATE_FLAGS, self, words)
+        flags, pos = _flags(rest, _CREATE_FLAGS, self, words, _CREATE_SHORTS)
         # The title is a positional or ``--title=`` -- the flag form is what
         # carries a title that starts with a dash, which ``_flags`` would
         # otherwise read as a flag. Exactly one of the two.
@@ -3258,6 +3258,9 @@ _COUNT_FLAGS = ("--status", "--priority", "--assignee")
 _CREATE_FLAGS = ("--type", "--priority", "--labels", "--description",
                  "--status", "--parent", "--assignee", "--id", "--title",
                  "--notes")
+#: ``bd create``'s short spellings (``cli_beads.CREATE_VALUE_OPTIONS``).
+_CREATE_SHORTS = {"-t": "--type", "-p": "--priority", "-l": "--labels",
+                  "-d": "--description", "-a": "--assignee", "-s": "--status"}
 _UPDATE_FLAGS = ("--assignee", "--status", "--description", "--title",
                  "--notes", "--priority", "--add-label", "--remove-label",
                  "--force", "--type")
@@ -3268,8 +3271,17 @@ _DEP_ADD_FLAGS = ("--type",)
 _BARE_FLAGS = frozenset({"--force"})
 
 
+def _shown(words: List[str], limit: int = 400) -> str:
+    """The refused command line as the reader should see it: whole, or marked
+    as cut. A 60-character cut hid a ``--description`` and made a ``-p 2``
+    refusal read as a lost description (claunch-1p62i)."""
+    line = " ".join(words)
+    return line if len(line) <= limit else line[:limit] + "… (cut)"
+
+
 def _flags(rest: List[str], known: Sequence[str], backend: "RemoteBackend",
-           words: List[str]) -> Tuple[Dict[str, Optional[str]], List[str]]:
+           words: List[str], shorts: Optional[Dict[str, str]] = None,
+           ) -> Tuple[Dict[str, Optional[str]], List[str]]:
     """``(flags, positionals)`` of one verb's arguments, or a refusal.
 
     ``--flag value`` and ``--flag=value`` both read. A flag outside ``known``
@@ -3277,12 +3289,19 @@ def _flags(rest: List[str], known: Sequence[str], backend: "RemoteBackend",
     keeps only the last of a repeated value and the remote form would be
     narrower than the argv (``--status open --status closed`` -- measured
     for ``bd list``).
+
+    ``shorts`` maps a verb's short spellings (``-p``) to the long flag. A
+    dash word that is neither is refused: read as a positional it was counted
+    as one more title (``create T -p 2`` -- claunch-1p62i).
     """
     flags: Dict[str, Optional[str]] = {}
     pos: List[str] = []
     i = 0
     while i < len(rest):
-        word = rest[i]
+        word = (shorts or {}).get(rest[i], rest[i])
+        if word.startswith("-") and not word.startswith("--") and len(word) > 1:
+            raise backend._refuse(words, f"{word} is not a flag the remote "
+                                  f"form of {words[0]!r} carries")
         if word.startswith("--"):
             name, eq, value = word.partition("=")
             if name not in known:
