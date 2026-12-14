@@ -844,6 +844,13 @@ async def _serve(
     )
     app["heap_census_clock"] = heap_census_clock
     heap_census_clock.start()
+    # Counts what the daemon's own descriptors point at and logs it once the
+    # count is large and growing (claunch-ked8t).
+    from . import fd_census
+
+    fd_census_clock = fd_census.FdCensusClock()
+    app["fd_census_clock"] = fd_census_clock
+    fd_census_clock.start()
     # Ends a judged run's root that kept the window past the grace
     # (claunch-az237.8).
     from . import window_verdict
@@ -1242,6 +1249,7 @@ async def _serve(
         session_memory_watch.stop()
         run_index.uninstall()
         await teardown.step("heap_census_clock", heap_census_clock.shutdown())
+        await teardown.step("fd_census_clock", fd_census_clock.shutdown())
         await teardown.step("verdict_clock", verdict_clock.shutdown())
         if unwindowed_clock is not None and hasattr(unwindowed_clock, "shutdown"):
             await teardown.step("window_unwindowed_clock", unwindowed_clock.shutdown())
