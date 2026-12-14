@@ -321,8 +321,18 @@ def test_check_reads_where_the_install_wrote_for_every_harness(roots, tmp_path):
         assert lines[1].startswith("ok: all"), lines[1]
 
 
+def reported_skills_dir(line: str) -> Path:
+    """The directory `check_skills` says it read, parsed off its first line."""
+    return Path(line.split("skills -> ", 1)[1].split(" (profile ", 1)[0])
+
+
 def test_check_names_the_machine_wide_home_for_agent_and_devin(roots, tmp_path):
-    """The reported path is the one the install wrote, not the profile child."""
+    """The reported path is the one the install wrote, not the profile child.
+
+    The first test above would still pass if `skills_home_for` ignored the
+    harness: install and check would agree on the *wrong* directory and both
+    report no gaps. This one names the directory, so that cannot pass.
+    """
     from claude_launcher import profile as profile_mod
 
     profile.create("cur")
@@ -330,12 +340,11 @@ def test_check_names_the_machine_wide_home_for_agent_and_devin(roots, tmp_path):
     install.install_into_profile(profile_mod.require_selector(selector))
     lines, gaps = install.check_skills(selector)
     assert gaps == []
-    assert str(install.cursor_home()) in lines[0]
-    assert "agent" not in lines[0].split("-> ")[1].split(" (")[0].replace("cur", "")
+    assert reported_skills_dir(lines[0]) == install.cursor_home() / "skills"
 
     profile.create("dev")
     selector = "dev:devin"
     install.install_into_profile(profile_mod.require_selector(selector))
     lines, gaps = install.check_skills(selector)
     assert gaps == []
-    assert str(install.devin_home()) in lines[0]
+    assert reported_skills_dir(lines[0]) == install.devin_home() / "skills"
