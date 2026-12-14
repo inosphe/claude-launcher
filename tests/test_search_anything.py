@@ -3083,8 +3083,10 @@ def test_a_corpus_pass_asks_each_board_root_once_whatever_the_session_count(tmp_
 
     class Board:
         async def root_for(self, cwd):
-            return root_a if cwd.startswith(str(root_a) + "/") else (
-                root_b if cwd.startswith(str(root_b) + "/") else bare)
+            # Path containment, not a "/"-suffixed string prefix: on Windows
+            # str(root) uses "\\" and the prefix never matched (claunch-q9q9g).
+            return root_a if Path(cwd).is_relative_to(root_a) else (
+                root_b if Path(cwd).is_relative_to(root_b) else bare)
 
         async def has_board_async(self, root, doc=None):
             asked.append(str(root))
