@@ -1350,7 +1350,8 @@ def _cmd_install(args: argparse.Namespace) -> int:
 
     print("note: 'mesh install' is now 'claunch install'; installing every "
           "skill and the merged MCP server")
-    return run_install(args.profile, args.project, args.global_, args.all_)
+    return run_install(args.profile, args.project, args.global_, args.all_,
+                       getattr(args, "check", False))
 
 
 def _cmd_history(args: argparse.Namespace) -> int:
