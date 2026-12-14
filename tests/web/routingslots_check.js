@@ -128,7 +128,7 @@ const clone = (x) => JSON.parse(JSON.stringify(x));
     check("no setting: the mode select shows the default", modeSel && modeSel.value === "");
     check("the default option names the declared default",
           modeSel.children[0].textContent === "default (ds4@small)", modeSel.children[0].textContent);
-    check("modes after the default", optionValues(modeSel).join(",") === ",profile,tier,inherit");
+    check("modes after the default", optionValues(modeSel).join(",") === ",profile,session,tier,inherit");
     const preview0 = byClass(rows[0], "routing-slot-preview")[0];
     check("the preview says what the slot resolves to",
           preview0 && /now: ds4 @small \(default\)/.test(preview0.text), preview0 && preview0.text);
@@ -172,6 +172,63 @@ const clone = (x) => JSON.parse(JSON.stringify(x));
     check("a model-only preview keeps the tier visible",
           preview && /now: the spawning session's own profile @large \(default\)/.test(preview.text),
           preview && preview.text);
+  }
+
+  {
+    // session (claunch-zys4q): the spawning session's own profile with one
+    // model role fixed. The row draws one role select and no profile/harness
+    // select; the starting role is the slot's declared `{model}` default when
+    // that is a role (the reviewer declares `large`).
+    const SESSIONED = {
+      id: "improv-worker-v2/reviewer", workflow: "improv-worker-v2", slot: "reviewer",
+      label: "자식 리뷰어", help: "", input: "reviewer_route", model: true,
+      default: { model: "large" }, setting: null,
+      preview: { ok: true, source: "default", mode: "session", strategy: "",
+                 selector: "", model: "large", skipped: [], error: "" },
+    };
+    const after = clone(SESSIONED);
+    after.setting = { mode: "session", model: "large" };
+    after.preview = { ok: true, source: "setting", mode: "session", strategy: "",
+                      selector: "", model: "large", skipped: [], error: "" };
+    const { w, calls } = build([
+      { status: 200, body: state([clone(SESSIONED)]) },
+      { status: 200, body: state([after]) },
+    ]);
+    await w.refreshRoutingSlots();
+    const modeSel = byClass(byClass(w.routingSlotsCard(), "routing-slot")[0], "routing-slot-mode")[0];
+    check("session is one of the mode options", optionValues(modeSel).includes("session"));
+    change(modeSel, "session");
+    await new Promise((r) => setTimeout(r, 0));
+    const put = calls[1] && calls[1].body.slots["improv-worker-v2/reviewer"];
+    check("session mode starts at the declared role",
+          put && JSON.stringify(put) === JSON.stringify({ mode: "session", model: "large" }), put);
+    const row = byClass(w.routingSlotsCard(), "routing-slot")[0];
+    const roleSel = byClass(row, "routing-slot-model")[0];
+    check("a session row draws the role select", roleSel && roleSel.value === "large",
+          roleSel && roleSel.value);
+    check("a session row draws no profile select", byClass(row, "routing-slot-profile").length === 0);
+    const roles = roleSel ? optionValues(roleSel) : [];
+    check("the role select offers the presets the daemon checks",
+          roles.join(",") === CATALOG.presets.join(","), roles);
+    change(roleSel, "medium");
+    await new Promise((r) => setTimeout(r, 0));
+    const second = calls[2] && calls[2].body.slots["improv-worker-v2/reviewer"];
+    check("changing the role PUTs it", second && second.model === "medium", second);
+  }
+
+  {
+    // A slot the workflow declares `model: false` fixes no model, so the
+    // session option is not offered for it (the delegate declares model: true
+    // by default; the reviewer fixture below is the model: false one).
+    const NOMODEL = clone(DELEGATE);
+    NOMODEL.id = "improv-worker-v2/reviewer";
+    NOMODEL.slot = "reviewer";
+    NOMODEL.model = false;
+    const { w } = build([{ status: 200, body: state([NOMODEL]) }]);
+    await w.refreshRoutingSlots();
+    const modeSel = byClass(byClass(w.routingSlotsCard(), "routing-slot")[0], "routing-slot-mode")[0];
+    check("a model: false slot offers no session mode",
+          !optionValues(modeSel).includes("session"), optionValues(modeSel));
   }
 
   {

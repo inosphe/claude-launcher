@@ -386,6 +386,96 @@ def test_references_lists_slot_rows_for_inherited_tiers(home):
     assert {"kind": "slot", "name": DELEGATE, "where": "random", "label": DELEGATE} in rows
 
 
+# --- the session mode (claunch-zys4q): this session's profile, a model role ---
+
+def test_a_session_setting_round_trips(home):
+    rs.save({REVIEWER: {"mode": "session", "model": "large"}})
+    assert rs.load()["slots"][REVIEWER] == {"mode": "session", "model": "large"}
+
+
+def test_a_session_setting_answers_no_profile_and_that_model(home):
+    _profiles("ds4")
+    rs.save({REVIEWER: {"mode": "session", "model": "medium"}})
+    got = rs.resolve(REVIEWER, decl={"default": "session"})
+    assert got["ok"] and got["source"] == "setting"
+    assert got["mode"] == rs.MODE_SESSION
+    assert (got["profile"], got["harness"], got["selector"]) == ("", "", "")
+    assert got["model"] == "medium"
+
+
+def test_a_session_setting_beats_the_declared_default_and_the_input_beats_both(home):
+    _profiles("a")
+    rs.save({REVIEWER: {"mode": "session", "model": "small"}})
+    assert rs.resolve(REVIEWER, decl={"default": {"model": "large"}})["model"] == "small"
+    got = rs.resolve(REVIEWER, "a@large", decl={"default": "session"})
+    assert (got["source"], got["profile"], got["model"]) == ("input", "a", "large")
+
+
+def test_a_session_setting_with_no_profile_or_harness_is_accepted(home):
+    # A mapping that carries profile or harness is refused, but the empty
+    # strings a form may send are not a profile: only a non-empty one is.
+    rs.save({REVIEWER: {"mode": "session", "model": "large",
+                        "profile": "", "harness": ""}})
+    assert rs.load()["slots"][REVIEWER] == {"mode": "session", "model": "large"}
+
+
+@pytest.mark.parametrize("setting, needle", [
+    ({"mode": "session"}, "needs a model role"),
+    ({"mode": "session", "model": ""}, "needs a model role"),
+    ({"mode": "session", "model": "opus"}, "is not a model role"),
+    ({"mode": "session", "model": "large", "profile": "a"},
+     "session mode takes no 'profile'"),
+    ({"mode": "session", "model": "large", "harness": "claude"},
+     "session mode takes no 'harness'"),
+])
+def test_a_bad_session_setting_is_refused(home, setting, needle):
+    _profiles("a")
+    with pytest.raises(rs.SlotError, match=needle):
+        rs.save({REVIEWER: setting})
+
+
+def test_a_stored_session_word_that_is_no_role_fails_with_its_reason(home):
+    # A hand-edited file must not fall through to the declared default: the
+    # slot answers with the broken value named, so the card's preview can say
+    # what is wrong (the same rule a stale entry follows, claunch-jih5f.1).
+    _profiles("ds4")
+    rs.save({REVIEWER: {"mode": "session", "model": "large"}})
+    store.update(lambda doc: doc["routing_slots"]["slots"][REVIEWER].update(model="gone"))
+    got = rs.resolve(REVIEWER, decl={"default": {"model": "small"}})
+    assert not got["ok"] and got["source"] == "setting"
+    assert "'gone' is not a model role" in got["error"]
+
+
+def test_the_api_previews_a_session_setting(home):
+    _profiles("ds4")
+    status, body = _call(api.h_routing_slots_put,
+                         {"slots": {REVIEWER: {"mode": "session", "model": "xlarge"}}})
+    assert status == 200
+    rows = {r["id"]: r for r in body["slots"]}
+    preview = rows[REVIEWER]["preview"]
+    assert preview["ok"] and preview["source"] == "setting"
+    assert (preview["selector"], preview["model"]) == ("", "xlarge")
+    assert body["modes"] == list(rs.MODES)
+
+
+@pytest.mark.parametrize("stored", [{"mode": "session", "model": ""},
+                                    {"mode": "session", "model": "   "},
+                                    {"mode": "session"}])
+def test_a_stored_session_word_that_is_empty_fails_with_its_reason(home, stored):
+    # The setting must survive the read even with no model: dropping it in
+    # _clean_slot would let resolve answer the declared default, which the
+    # issue forbids for an empty value exactly as for a stale one
+    # (claunch-zys4q review). ``validate`` refuses to store this, so only a
+    # hand-edited file reaches it.
+    _profiles("ds4")
+    rs.save({REVIEWER: {"mode": "session", "model": "large"}})
+    store.update(lambda doc: doc["routing_slots"]["slots"].__setitem__(REVIEWER, dict(stored)))
+    assert rs.load()["slots"][REVIEWER] == {"mode": "session", "model": ""}
+    got = rs.resolve(REVIEWER, decl={"default": {"model": "small"}})
+    assert not got["ok"] and got["source"] == "setting"
+    assert "is not a model role" in got["error"]
+
+
 # --- settings validation ---------------------------------------------------------
 
 @pytest.mark.parametrize("setting, needle", [

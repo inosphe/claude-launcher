@@ -56462,12 +56462,30 @@ function routingSlotEntryFields(entry, withModel, onChange) {
   return wrap;
 }
 
+/* The role words session mode accepts -- the same list the daemon checks
+   (`daemon/routing_slots._model_roles`), a preset word being exactly what a
+   spawn resolves against the child's own profile. */
+function routingSlotSessionRoles(row) {
+  const presets = routingSlots.presets || [];
+  if (presets.length) return presets;
+  return ["default", "small", "medium", "large", "xlarge", "subagent"];
+}
+
 function routingSlotSetMode(row, mode) {
   const old = row.setting || {};
   if (!mode) row.setting = null;
   else if (mode === "profile") {
     const first = routingSlots.profiles[0] || "";
     row.setting = { mode, profile: old.profile || first };
+  } else if (mode === "session") {
+    /* The spawning session's own profile, one model role fixed
+       (claunch-zys4q). The starting role is what the slot resolved to before
+       (a `{model}` default or an earlier session setting), then medium. */
+    const roles = routingSlotSessionRoles(row);
+    const declared = row.default && row.default.model ? row.default.model : "";
+    const prior = old.mode === "session" && old.model ? old.model : declared;
+    const pick = roles.includes(prior) ? prior : (roles.includes("medium") ? "medium" : roles[0] || "");
+    row.setting = { mode, model: pick };
   } else if (mode === "tier") {
     const first = routingSlots.profiles[0] || "";
     row.setting = { mode, strategy: old.strategy || "manual", active: 0,
@@ -56512,14 +56530,22 @@ function routingSlotRow(row) {
   const setting = row.setting;
   const mode = setting ? setting.mode : "";
   const line = el("div", "routing-slot-line");
-  line.appendChild(routingSlotSelect("routing-slot-mode", mode, [
+  const modes = [
     ["", routingSlotDefaultLabel(row)],
     ["profile", "profile"],
+    /* A slot declared `model: false` carries the profile only; a session-mode
+       setting fixes a model, so the option is not offered there. */
+    ...(row.model === false ? [] : [["session", "session (this session's profile + model role)"]]),
     ["tier", "tier (own entries)"],
     ["inherit", "tier (inherit a global tier)"],
-  ], (v) => routingSlotSetMode(row, v)));
+  ];
+  line.appendChild(routingSlotSelect("routing-slot-mode", mode, modes,
+    (v) => routingSlotSetMode(row, v)));
   if (mode === "profile") {
     line.appendChild(routingSlotEntryFields(setting, row.model, saveRoutingSlots));
+  } else if (mode === "session") {
+    line.appendChild(routingSlotSelect("routing-slot-model", setting.model || "",
+      routingSlotSessionRoles(row), (v) => { setting.model = v; saveRoutingSlots(); }));
   } else if (mode === "inherit") {
     line.appendChild(routingSlotSelect("routing-slot-tier", setting.tier,
       routingSlots.tiers, (v) => { setting.tier = v; saveRoutingSlots(); }));

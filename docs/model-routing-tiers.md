@@ -165,7 +165,8 @@ def resolve(tier_id: str) -> Optional[Tuple[str, str, str]]:
 
 티어를 쓰는 자리는 워크플로가 선언하는 라우팅 slot이다. 규격 정본은 `docs/cflow-v2.md` 10f이고, 여기에는 티어 쪽에서 보이는 것만 적는다.
 
-- slot 설정의 모드는 셋이다: `profile`(엔트리 하나), `tier`(slot 자신의 엔트리 목록·active·전략), `inherit`(전역 티어 id와 전략만 저장하고 엔트리·active는 `model_tiers:`에서 읽는다).
+- slot 설정의 모드는 넷이다: `profile`(엔트리 하나), `session`(claunch-zys4q: 세우는 세션의 profile을 그대로 쓰고 모델 역할 단어 하나만 고정한다 — `{mode: session, model: large}`, 워크플로 선언의 `default: {model}`(claunch-diyqv)과 같은 형태), `tier`(slot 자신의 엔트리 목록·active·전략), `inherit`(전역 티어 id와 전략만 저장하고 엔트리·active는 `model_tiers:`에서 읽는다).
+- `session` 모드는 profile을 이름하지 않으므로 그 profile이 받는 모델 id를 저장 시점에 검사할 수 없다. 검사하는 것은 단어가 모델 역할(`provider_spec.MODEL_ROLES`)인지뿐이고, 실제 id 해석은 자식 스폰이 자식의 profile 표로 한다(`spawn._resolve_model_preset`). 그래서 codex처럼 선언된 역할이 좁은 profile에서는 저장은 되고 스폰 때 거절될 수 있다(claunch-61vj3의 기존 규칙). 저장된 단어가 역할이 아니면 해석이 사유와 함께 실패하고 선언 기본값으로 되돌아가지 않는다.
 - 전략은 `manual`·`rotation`·`random`이다. usage-min·usage-max는 범위 밖이다.
 - 모든 전략이 먼저 쓸 수 없는 엔트리를 뺀다: `_check_entry` 오류, 또는 `profile_usage.peek`(캐시만, provider 호출 없음)의 마지막 측정에 소진 창이 있는 엔트리. quota를 읽을 수 없으면 쓸 수 있는 것으로 본다. 남는 엔트리가 없으면 해석이 실패하고 엔트리별 사유를 남긴다. `manual`은 active 엔트리가 쓸 수 없으면 실패한다.
 - inherit `manual`은 전역 티어의 active 포인터를 쓴다. rotation 커서는 slot 블록의 `cursors`에 `<slot>|tier:<id>` 키로 저장하므로 전역 블록을 바꾸지 않는다.
