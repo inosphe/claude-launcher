@@ -182,8 +182,14 @@ def read_chunk(path: str, offset, length, *, size=None, mtime_ns=None,
     ``chunk_max`` (default :data:`CHUNK_MAX`) are refused. When ``size`` and
     ``mtime_ns`` are given (every request after the first) and the file no
     longer has them, the piece is refused: the file changed during the
-    transfer. ``offset`` 0 also answers ``file_sha256``, the whole file's
-    digest, which the caller checks the joined pieces against.
+    transfer. The head request -- ``offset`` 0 and ``length`` 0 -- also
+    answers ``file_sha256``, the whole file's digest, which the caller checks
+    the joined pieces against; no other request reads the whole file
+    (claunch-xd5bn.1.2).
+
+    Every argument is checked before the file is opened: a value that is not
+    an integer is a :class:`CarryError` like any other refused request,
+    never an uncaught ``ValueError`` (claunch-xd5bn.1.1).
 
     Answers :func:`pack` of the piece plus ``size``, ``mtime_ns``, ``offset``.
     """
@@ -192,23 +198,28 @@ def read_chunk(path: str, offset, length, *, size=None, mtime_ns=None,
         offset, length = int(offset), int(length)
     except (TypeError, ValueError):
         raise CarryError("'offset' and 'length' must be integers") from None
+    try:
+        size = None if size is None else int(size)
+        mtime_ns = None if mtime_ns is None else int(mtime_ns)
+    except (TypeError, ValueError):
+        raise CarryError("'size' and 'mtime_ns' must be integers") from None
     if offset < 0 or length < 0:
         raise CarryError("'offset' and 'length' must not be negative")
     if length > cap:
         raise CarryError(f"'length' {length} is over the {cap}-byte limit of one piece")
     with open(path, "rb") as fh:
         st = os.fstat(fh.fileno())
-        if size is not None and int(size) != st.st_size:
+        if size is not None and size != st.st_size:
             raise CarryError(f"the file changed during the transfer: it is "
                              f"{st.st_size} bytes, the transfer began at {size}")
-        if mtime_ns is not None and int(mtime_ns) != st.st_mtime_ns:
+        if mtime_ns is not None and mtime_ns != st.st_mtime_ns:
             raise CarryError("the file changed during the transfer: its "
                              "modification time moved")
         if offset > st.st_size:
             raise CarryError(f"'offset' {offset} is past the end of the "
                              f"{st.st_size}-byte file")
         answer = {}
-        if offset == 0:
+        if offset == 0 and length == 0:
             answer["file_sha256"] = _whole_sha256(fh)
         fh.seek(offset)
         data = fh.read(length)

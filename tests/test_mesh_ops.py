@@ -799,6 +799,39 @@ def test_read_chunk_keeps_the_sandbox(tmp_path):
         mesh_ops.read_chunk(str(tmp_path / "in"), "a", 4, 0)
 
 
+@pytest.mark.parametrize("size, mtime_ns", [("ten", None), (None, "later")])
+def test_read_chunk_names_a_size_that_is_not_an_integer(tmp_path, size, mtime_ns):
+    """A malformed ``size``/``mtime_ns`` comes out as OpsError -- the daemon's
+    refused-request path -- not as a ValueError the route would answer with
+    500 (claunch-xd5bn.1.1)."""
+    (tmp_path / "a").write_bytes(b"abcdef")
+    with pytest.raises(OpsError, match="must be integers"):
+        mesh_ops.read_chunk(str(tmp_path), "a", 0, 3, size=size, mtime_ns=mtime_ns)
+
+
+def test_peer_file_with_a_size_that_is_not_an_integer_is_a_refused_request(home, tmp_path):
+    """Over the link, the same malformed piece request is a MeshError, which
+    the daemon answers with 400 (claunch-xd5bn.1.1)."""
+    _register_py_harness()
+    calls = []
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
+        good = mm_a.get("m").links["pcB"]["token_in"]
+        with pytest.raises(MeshError, match="must be integers"):
+            mm_a.peer_ops_file_accept("m", "pcB", good, "sa", "README.md",
+                                      offset=0, length=4, size="ten", mtime_ns=1)
+        with pytest.raises(MeshError, match="must be integers"):
+            mm_a.peer_ops_file_accept("m", "pcB", good, "sa", "README.md",
+                                      offset=0, length=4, size=14, mtime_ns="later")
+        await mm_a.shutdown()
+        await mm_b.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 BIG = (bytes(range(256)) * 4096) + b"tail"      # 1 MiB + 4, binary
 
 
