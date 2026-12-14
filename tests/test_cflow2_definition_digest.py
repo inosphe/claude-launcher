@@ -72,8 +72,9 @@ EDITS = {
 #: and 2026-12-14 (f12a08ce2 loop.limit_hold/hold_key, c3480afe1 input
 #: round_reset/lock, the ask ``criteria`` and input ``options``/``group``/
 #: ``wide`` keys, ``rounds`` defaulting to ``False``).
-LOOP_NEW = ("limit_hold", "hold_key")
-ASK_NEW = ("criteria",)
+LOOP_NEW = ("limit_hold", "hold_key", "self_answer")
+ASK_NEW = ("criteria", "criteria_param", "delegate", "delegate_param", "on_unroutable",
+           "timeout_param", "urgent")
 INPUT_NEW = ("options", "group", "wide", "round_reset", "lock")
 
 
@@ -88,6 +89,8 @@ def _older_compiler(chart: ir.Chart) -> ir.Chart:
         if isinstance(node.get("ask"), dict):
             for key in ASK_NEW:
                 node["ask"].pop(key, None)
+            for entry in node["ask"].get("from") or ():
+                entry.pop("owner", None)
     for spec in ((data.get("meta") or {}).get("inputs") or {}).values():
         for key in INPUT_NEW:
             spec.pop(key, None)
@@ -190,17 +193,74 @@ def test_an_edited_called_procedure_still_differs(tmp_path, monkeypatch):
     assert _check(d)["state"] in ("differs", "mismatch")
 
 
-def test_a_value_set_to_true_or_a_non_empty_list_is_counted():
+def test_only_a_compiler_default_key_at_its_position_is_left_out():
     base = frontend.compile_text("cflow: 2\nname: x\nnodes:\n  a: {prompt: P}\nbody: [a]\n")
     digest = runtime.chart_digest(base)
-    for key, value in (("urgent", True), ("paths", ["x"]), ("max", 0), ("prompt2", "")):
+
+    def with_entry(key, value):
         other = base.to_dict()
         other["nodes"]["a"][key] = value
-        assert runtime.chart_digest(ir.Chart.from_dict(other)) != digest, key
-    for key, value in (("urgent", False), ("paths", []), ("hold", None), ("ask", {})):
-        other = base.to_dict()
-        other["nodes"]["a"][key] = value
-        assert runtime.chart_digest(ir.Chart.from_dict(other)) == digest, key
+        return runtime.chart_digest(ir.Chart.from_dict(other))
+
+    # An entry the compiler does not write with a default counts, unset or not.
+    for key, value in (("urgent", True), ("urgent", False), ("paths2", []), ("hold", None),
+                       ("extra", {}), ("max", 0), ("prompt2", "")):
+        assert with_entry(key, value) != digest, (key, value)
+    # A compiler-default key counts once set; only its unset value is left out.
+    for key in runtime.COMPILER_DEFAULT_KEYS["node"]:
+        assert with_entry(key, None) == digest, key
+        assert with_entry(key, "set") != digest, key
+
+
+SRC_UNSET = """\
+cflow: 2
+name: live
+data: {cfg: {name: n}}
+inputs:
+  v: {type: bool}
+nodes:
+  one: {prompt: ONE}
+  two: {prompt: TWO}
+body:
+  seq: [one, {call: helper, with: {p: true}}, two]
+"""
+PROC_P = ("cflow: 2\nname: helper\nkind: procedure\nparams:\n  p: {type: bool}\n"
+          "nodes:\n  h: {prompt: HELP}\nbody: [h]\n")
+
+#: Unset values a definition writes itself (s7539-b, CHANGES REQUESTED @
+#: 806036a10): ``"default" in decl`` changes what a param or input does, a
+#: call's ``with`` is the value passed, a data map is the definition's own.
+#: Each is ``(file, new text)``.
+UNSET_EDITS = {
+    "input default false added": (
+        "live.yaml", SRC_UNSET.replace("v: {type: bool}", "v: {type: bool, default: false}")),
+    "param default false added": (
+        "helper.yaml", PROC_P.replace("p: {type: bool}", "p: {type: bool, default: false}")),
+    "call with true -> false": (
+        "live.yaml", SRC_UNSET.replace("with: {p: true}", "with: {p: false}")),
+    "data map lock false added": (
+        "live.yaml", SRC_UNSET.replace("{cfg: {name: n}}", "{cfg: {name: n, lock: false}}")),
+    "data map options [] added": (
+        "live.yaml", SRC_UNSET.replace("{cfg: {name: n}}", "{cfg: {name: n, options: []}}")),
+    "data map group null added": (
+        "live.yaml", SRC_UNSET.replace("{cfg: {name: n}}", "{cfg: {name: n, group: null}}")),
+}
+
+
+@pytest.mark.parametrize("edit", sorted(UNSET_EDITS))
+def test_an_unset_value_the_definition_writes_is_a_change(edit, tmp_path, monkeypatch):
+    d = _project(tmp_path, monkeypatch, src=SRC_UNSET)
+    _write(_v2(d) / "helper.yaml", PROC_P)
+    _start_old(d)
+    assert _check(d)["state"] == "same"
+    name, text = UNSET_EDITS[edit]
+    _write(_v2(d) / name, text)
+    found = _check(d)
+    assert found["state"] in ("differs", "mismatch"), (edit, found)
+    # and the update is offered, not refused as already current
+    if found["state"] == "differs":
+        out = runtime.update_definition(cwd=str(d), scope="s1", now=T0)
+        assert out["applied"] is True, (edit, out)
 
 
 # -- the kept verdict (claunch-l2jh0.4) -------------------------------------

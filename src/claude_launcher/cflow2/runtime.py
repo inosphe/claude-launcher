@@ -7869,15 +7869,15 @@ def chart_digest(chart: ir.Chart) -> str:
     What is left is what a person means by "the definition changed": the node
     tree, its types, prompts, gates, capabilities and data.
 
-    Entries whose value is unset (``None``, ``False``, ``[]``, ``{}``) are
-    dropped at every depth (:func:`_set_only`). A compiler that learns a new
-    key writes it with its default into every chart it compiles (``hold_key:
-    None``, ``limit_hold: None`` on each loop, ``criteria: []`` on each ask,
-    ``options``/``group``/``wide``/``round_reset``/``lock`` on each input,
-    ``rounds: None`` -> ``False``); a snapshot written before that key existed
-    lacks it. Compared raw, every live run read as changed after each such
-    compiler change (claunch-l2jh0.5). A value a definition sets -- a string,
-    a number, ``True``, a non-empty list or map -- still counts.
+    A key in :data:`COMPILER_DEFAULT_KEYS` is dropped when its value is unset
+    (``None``, ``False``, ``[]``, ``{}``), and only at the position the
+    compiler writes it (:func:`_drop_compiler_defaults`). A compiler that
+    learns a new key writes it with its default into every chart it compiles;
+    a snapshot written before that key existed lacks it, and compared raw,
+    every live run read as changed after each such compiler change
+    (claunch-l2jh0.5). Any other entry counts as written, an unset one too: a
+    ``default: false`` added to an input or a param, a ``lit: false`` in a
+    call's ``with``, a data map's ``lock: false`` are definition changes.
     """
     import hashlib
 
@@ -7888,25 +7888,61 @@ def chart_digest(chart: ir.Chart) -> str:
         for node in nodes.values():
             if isinstance(node, dict):
                 node.pop("src", None)
-    text = json.dumps(_set_only(data), ensure_ascii=False, sort_keys=True, default=str)
+    _drop_compiler_defaults(data)
+    text = json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _set_only(value: Any) -> Any:
-    """``value`` with every map entry whose value is unset (``None``,
-    ``False``, ``[]``, ``{}`` -- after its own entries are dropped) left out,
-    at every depth. List items are kept, so their positions stay."""
-    if isinstance(value, dict):
-        out = {}
-        for key, item in value.items():
-            item = _set_only(item)
-            if item is None or item is False or item == [] or item == {}:
-                continue
-            out[key] = item
-        return out
-    if isinstance(value, list):
-        return [_set_only(item) for item in value]
-    return value
+#: The keys a compiler wrote with their default into every chart after the
+#: snapshots of then-live runs were taken, by the position they sit at
+#: (claunch-l2jh0.5). Measured by compiling each live run's definition, from
+#: the package tree of its start time, with the current compiler and listing
+#: every entry absent from the snapshot whose value is unset. A key added to
+#: the compiler later with a default joins the list at its position.
+COMPILER_DEFAULT_KEYS: Dict[str, Tuple[str, ...]] = {
+    # ``nodes.<id>``: loop hold_key/limit_hold/rounds/self_answer/visit_hold,
+    # a task's criteria, a group's allow
+    "node": ("allow", "criteria", "hold_key", "limit_hold", "rounds", "self_answer",
+             "visit_hold"),
+    # ``nodes.<id>.ask``
+    "ask": ("criteria", "criteria_param", "delegate", "delegate_param", "on_unroutable",
+            "timeout_param", "urgent"),
+    # each entry of ``nodes.<id>.ask.from``
+    "ask_from": ("owner",),
+    # ``meta.inputs.<name>`` (the declaration, not its value)
+    "input": ("group", "lock", "options", "round_reset", "wide"),
+}
+
+
+def _unset(value: Any) -> bool:
+    return value is None or value is False or value == [] or value == {}
+
+
+def _drop_unset(mapping: Any, keys: Tuple[str, ...]) -> None:
+    if isinstance(mapping, dict):
+        for key in keys:
+            if key in mapping and _unset(mapping[key]):
+                del mapping[key]
+
+
+def _drop_compiler_defaults(data: Dict[str, Any]) -> None:
+    """Drop, in place, the :data:`COMPILER_DEFAULT_KEYS` whose value is unset
+    from a chart dict -- at their own positions only, never inside a
+    definition's data, params, input values, ``default``, ``with`` or ``lit``."""
+    nodes = data.get("nodes")
+    for node in (nodes.values() if isinstance(nodes, dict) else ()):
+        if not isinstance(node, dict):
+            continue
+        _drop_unset(node, COMPILER_DEFAULT_KEYS["node"])
+        ask = node.get("ask")
+        if isinstance(ask, dict):
+            _drop_unset(ask, COMPILER_DEFAULT_KEYS["ask"])
+            for entry in ask.get("from") or ():
+                _drop_unset(entry, COMPILER_DEFAULT_KEYS["ask_from"])
+    meta = data.get("meta")
+    inputs = meta.get("inputs") if isinstance(meta, dict) else None
+    for decl in (inputs.values() if isinstance(inputs, dict) else ()):
+        _drop_unset(decl, COMPILER_DEFAULT_KEYS["input"])
 
 
 def _chart_parent(chart: ir.Chart, node_id: str) -> Optional[str]:
