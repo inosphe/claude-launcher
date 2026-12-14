@@ -187,6 +187,67 @@ def test_a_flag_the_mapping_does_not_carry_is_refused_not_dropped(argv):
         beads_mod.RemoteBackend("h", "b")._operation([BD, *argv])
 
 
+# --------------------------------------------------------------------------- #
+# create argv boundaries (claunch-1p62i)
+# --------------------------------------------------------------------------- #
+TITLE = "좀비 상태 정의 표와 상태별 눈 색"
+DESC = "## 목표\n공백 든 설명  두 칸"
+
+
+def _create(*argv):
+    return beads_mod.RemoteBackend("h", "b")._operation([BD, "create", *argv])
+
+
+@pytest.mark.parametrize("argv", [
+    [TITLE, "--parent", "sz-0", "-p", "2", "--description", DESC],
+    ["--title", TITLE, "-p", "2", "--parent", "sz-0", "--description", DESC],
+    ["--title=" + TITLE, "-p", "2", "--parent", "sz-0", "--description", DESC],
+    [TITLE, "-p", "2", "--parent", "sz-0", "-d", DESC],
+])
+def test_create_keeps_a_spaced_title_and_description_with_a_short_priority(argv):
+    """The three D09 repros: a title with spaces plus ``-p 2`` was refused as
+    three titles (``-p`` and ``2`` read as positionals)."""
+    op, payload = _create(*argv)
+    assert op == "create"
+    assert payload == {"title": TITLE, "issue_type": "task", "priority": 2,
+                       "parent_id": "sz-0", "description": DESC}
+
+
+def test_create_reads_every_short_spelling_bd_create_has():
+    op, payload = _create("t", "-t", "bug", "-p", "1", "-l", "a,b", "-d", "x y",
+                          "-a", "s1", "-s", "in_review")
+    assert payload == {"title": "t", "issue_type": "bug", "priority": 1,
+                       "labels": ["a", "b"], "description": "x y",
+                       "assignee": "s1", "status": "in_review"}
+
+
+@pytest.mark.parametrize("argv", [
+    ["one", "two"],                                  # really two titles
+    ["one", "--title", "two"],
+    ["one", "-p", "2", "two"],
+    [],
+])
+def test_create_with_other_than_one_title_is_still_refused(argv):
+    with pytest.raises(beads_mod.RemoteUnsupported, match="exactly one title"):
+        _create(*argv)
+
+
+def test_an_unknown_short_flag_is_refused_not_counted_as_a_title():
+    with pytest.raises(beads_mod.RemoteUnsupported, match="-z is not a flag"):
+        _create("t", "-z", "1")
+
+
+def test_a_refusal_shows_the_whole_command_line_or_says_it_was_cut():
+    """The 60-character cut hid ``--description`` behind ``-p 2 `` and read
+    as a description lost in transit."""
+    with pytest.raises(beads_mod.RemoteUnsupported) as whole:
+        _create("a", "b", "--description", DESC)
+    assert DESC in str(whole.value)
+    with pytest.raises(beads_mod.RemoteUnsupported) as cut:
+        _create("a", "b", "--description", "x" * 600)
+    assert "(cut)" in str(cut.value)
+
+
 def test_a_write_reaches_the_host_through_run():
     backend, host = _backend(**{"comment.add": {"id": "c-1"}})
     _run(backend, "comments", "add", "sz-1", "hello")
