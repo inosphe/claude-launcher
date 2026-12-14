@@ -177,6 +177,51 @@ def test_the_real_proc_is_readable_and_sees_a_new_pipe():
     assert after["delta"]["by_kind"].get("pipe") == 2
 
 
+def test_the_api_requires_auth_and_clamps_top(home, monkeypatch):
+    import time
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+    from claude_launcher.daemon.mesh import MeshManager
+
+    asked = []
+
+    def fake(**kw):
+        asked.append(kw)
+        n = kw["top"]
+        return {"supported": True, "total": 500, "by_kind": {"pipe": 500},
+                "top": [{"target": f"/d{i}", "count": 1} for i in range(n)], "delta": None}
+
+    monkeypatch.setattr(fd_census, "census", fake)
+    bearer = {"Authorization": "Bearer sekrit"}
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        app = build_app(mgr, "sekrit", started_at=time.monotonic(), mesh=MeshManager(mgr))
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            for headers in ({}, {"Authorization": "Bearer wrong"}):
+                resp = await client.get("/api/fd-census", headers=headers)
+                assert resp.status == 401
+            assert asked == []  # refused before reading anything
+            resp = await client.get("/api/fd-census?top=100000", headers=bearer)
+            assert len((await resp.json())["top"]) == 100
+            resp = await client.get("/api/fd-census?top=0", headers=bearer)
+            assert len((await resp.json())["top"]) == 1
+            resp = await client.get("/api/fd-census", headers=bearer)
+            assert len((await resp.json())["top"]) == fd_census.TOP
+            resp = await client.get("/api/fd-census?remember=0", headers=bearer)
+            assert asked[-1]["remember"] is False
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_the_api_answers_bounded_and_read_only(home):
     import time
 
