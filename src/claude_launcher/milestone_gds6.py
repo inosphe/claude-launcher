@@ -34,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import contextlib
 import datetime
+import ipaddress
 import json
 import os
 import re
@@ -539,14 +540,41 @@ def packet(conn: dict, run_id: str, out: Out, *, opener=planner_http._open,
     return EXIT["ok"]
 
 
+def _server_public(server: str) -> str:
+    """``server`` itself when it is a public https address, else ``""``: no
+    credentials, and a host that is neither loopback nor private (claunch-9xahu,
+    the user's decision (1)). The same rule as 9xahu's ``planner_http.server_public``,
+    kept here until that lands; when it does this calls it."""
+    server = str(server or "").strip().rstrip("/")
+    try:
+        parts = urllib.parse.urlsplit(server)
+        host, user, password = parts.hostname or "", parts.username, parts.password
+    except ValueError:
+        return ""
+    if parts.scheme != "https" or not host or user or password:
+        return ""
+    if host == "localhost" or host.endswith(".localhost"):
+        return ""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return server
+    if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified:
+        return ""
+    return server
+
+
 def _public_for(server: str) -> str:
-    """The public address ``daemon.fleet_planner_public`` names for a planner
-    server, ``""`` when none is set (the Fleet panel's rule, fleet_status)."""
+    """The public address of a planner server: ``daemon.fleet_planner_public``
+    when it names one (the table wins), else the server's own address when that
+    is public (:func:`_server_public`), else ``""``."""
     from . import store
     table = store.daemon_config().get("fleet_planner_public") or {}
-    if not isinstance(table, dict):
-        return ""
-    return str(table.get(server) or table.get(server.rstrip("/")) or "")
+    if isinstance(table, dict):
+        named = str(table.get(server) or table.get(server.rstrip("/")) or "")
+        if named:
+            return named
+    return _server_public(server)
 
 
 def ui_drafts(conn: dict, out: Out, err: Out, *, public: str = "", opener=planner_http._open,

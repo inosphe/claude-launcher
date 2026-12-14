@@ -1443,3 +1443,31 @@ def test_ui_drafts_reads_the_public_address_from_the_daemon_table(fake, monkeypa
     fake.on("GET", "/api/plane/ui-designs", (200, UI_DESIGNS))
     code, out, _ = _go("ui-drafts", _planner(fake.url))
     assert json.loads(out[0])["drafts"][0]["url"].startswith("https://relay.example/t/w/")
+
+
+@pytest.mark.parametrize("server,public", [
+    ("https://gds6.example.com", "https://gds6.example.com"),
+    ("https://gds6.example.com/", "https://gds6.example.com"),
+    ("https://8.8.8.8:8443", "https://8.8.8.8:8443"),
+    ("http://gds6.example.com", ""),
+    ("https://127.0.0.1:8888", ""),
+    ("https://localhost", ""),
+    ("https://10.1.2.3", ""),
+    ("https://192.168.0.5", ""),
+    ("https://169.254.1.1", ""),
+    ("https://user:pw@gds6.example.com", ""),
+    ("https://user@gds6.example.com", ""),
+    ("", ""),
+])
+def test_a_public_https_server_is_its_own_public_address(server, public):
+    assert milestone_gds6._server_public(server) == public
+
+
+def test_the_public_table_wins_over_the_servers_own_address(monkeypatch):
+    from claude_launcher import store
+    server = "https://gds6.example.com"
+    monkeypatch.setattr(store, "daemon_config", lambda: {"fleet_planner_public": {server: "https://relay.example/t"}})
+    assert milestone_gds6._public_for(server) == "https://relay.example/t"
+    monkeypatch.setattr(store, "daemon_config", lambda: {})
+    assert milestone_gds6._public_for(server) == server
+    assert milestone_gds6._public_for("http://127.0.0.1:8888") == ""
