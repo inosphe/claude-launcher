@@ -9,13 +9,15 @@
    claunch-q2f9b: the cap line stands apart from the concurrency line, says
    why there is no cap, shows 「여유 0(초과 n)」 over a lowered cap; a cap
    press under the concurrency is confirmed before confirm: true goes; an
-   attach press lists every delegation row before confirm: true goes. */
+   attach press lists every delegation row before confirm: true goes.
+   claunch-einu7 item 2b: a blocker's 「뒤에 막힌 것」 line is drawn as its
+   own line with its own scope links, beside the front blocker line. */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 class Element {
-  constructor(tag) { this.tag = tag; this.children = []; this.attributes = {}; this.textContent = ''; this.value = ''; this.disabled = false; this.style = {}; this.dataset = {}; }
+  constructor(tag) { this.tag = tag; this.children = []; this.attributes = {}; this.textContent = ''; this.className = ''; this.value = ''; this.disabled = false; this.style = {}; this.dataset = {}; }
   appendChild(child) { this.children.push(child); return child; }
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = items; }
@@ -33,7 +35,10 @@ async function api(raw, opts = {}) {
 }
 const asked = [];
 const ctx = vm.createContext({
-  document: {createElement: tag => new Element(tag), getElementById: () => root, body: new Element('body')},
+  document: {createElement: tag => new Element(tag),
+    createTextNode: text => ({tag: '#text', children: [], attributes: {}, textContent: String(text),
+      className: '', value: '', disabled: false, style: {}, dataset: {}}),
+    getElementById: () => root, body: new Element('body')},
   api, console, setTimeout: () => 0, clearTimeout: () => {},
   confirm: q => { asked.push(q); return confirmed; },
   prompt: (q, v) => { asked.push(q); return prompted; },
@@ -107,6 +112,30 @@ const S = {
   const mergeNodes = ctx.FleetPage.statusView(merging, {press: () => {}, refresh: () => {}, busy: '', notice: ''}).flatMap(all);
   const w4 = mergeNodes.find(n => n.attributes['aria-label'] === '워커 m-w4');
   assert(w4.children.some(c => c.textContent === '병합 대기'), 'the chip says the merge is pending');
+
+  // claunch-einu7 item 2b: the blocker behind gds6's own is drawn as its own
+  // line, 「뒤에 막힌 것」, with that line's own scope links. Each line names a
+  // different scope (f1 / a3) so neither line can stand in for the other's
+  // links; both links carry an href (linkTo falls back to a span without one).
+  const progress = {...S, progress: {cells: [], blocker: {
+    code: 'run_failed', turn: 'agent', message: '실행이 실패했다', link: '#/beads/run-1',
+    scopes: [{id: 'f1', link: '#/beads/f1', frame_link: '#/frame/f1'}],
+    also: [{code: 'landing_wait', turn: 'agent', message: '착지를 기다린다', link: '#/beads/run-2',
+      scopes: [{id: 'a3', link: '#/beads/a3'}]}]}}};
+  const pgNodes = ctx.FleetPage.statusView(progress, {press: () => {}, refresh: () => {}, busy: '', notice: ''}).flatMap(all);
+  const front = pgNodes.find(n => n.attributes['aria-label'] === '막힌 이유');
+  assert(front, 'the front blocker line stands');
+  assert.strictEqual(front.dataset.code, 'run_failed');
+  const behind = pgNodes.filter(n => n.attributes['aria-label'] === '뒤에 막힌 것');
+  assert.strictEqual(behind.length, 1, 'the blocker behind is drawn once');
+  assert(behind[0].className.split(' ').includes('fl-pg-blocker-also'), 'it is drawn as the behind line');
+  assert.strictEqual(behind[0].dataset.code, 'landing_wait');
+  const scoped = line => line.children
+    .flatMap(c => (c.className || '').split(' ').includes('fl-pg-scopes') ? c.children : [])
+    .filter(c => (c.className || '').split(' ').includes('fl-pg-scope'))
+    .map(n => [n.textContent, n.href]);
+  assert.deepStrictEqual(scoped(front), [['f1', '#/beads/f1']], 'the front line links its own scope');
+  assert.deepStrictEqual(scoped(behind[0]), [['a3', '#/beads/a3']], 'the behind line links its own scope');
 
   // a cap lowered under the live workers: none is ended, the excess shows
   const over = {...S, workers: {...S.workers, delegations: [{id: 'dl-1', group: 'w', max: 1, live: 3}],
