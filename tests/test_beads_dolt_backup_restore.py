@@ -722,6 +722,13 @@ def test_the_clone_command_in_the_runbook_restores_a_board(backup_rig):
     server_db = data_root / "rb"
     assert server_db.exists(), "the server's data dir is not where expected"
 
+    # Step 1 stops the server BEFORE step 2 moves its data dir, and the
+    # runbook says why: a live server holds the directory open. Only Windows
+    # refuses the rename (WinError 32); on POSIX the rename succeeded with
+    # the server still running and the test passed, which hid the missing
+    # step here (claunch-r0z6w). Stopping first is what the operator does.
+    _stop_server(rig)
+
     # Step 2 is mv, not rm -- the runbook promises the aside copy survives.
     kept = data_root / "rb.before-restore-test"
     server_db.rename(kept)
@@ -742,6 +749,42 @@ def test_the_clone_command_in_the_runbook_restores_a_board(backup_rig):
     rc, out, err = _run([bash, "-lc", script], rig["root"], rig["env"])
     assert rc == 0, (
         f"the runbook's own command failed: {script}\n{out}\n{err}")
+
+    # Step 4 opens the board with bd, which is what starts the server on the
+    # restored store again -- step 1 stopped it. Without this the export below
+    # talks to a server that is not there (measured, claunch-r0z6w). The port
+    # is named where start reads it for the same reason backup_rig does it: a
+    # clean stop removed dolt-server.port, and start would then take 3308 --
+    # the machine's own server's port.
+    (rig["home"] / ".beads" / "shared-server" / "dolt-server.port").write_text(
+        str(rig["port"]))
+    rc, out, err = _run(rig["db"] + ["dolt", "start"], rig["root"], rig["env"])
+    assert rc == 0, (out, err)
+
+    # bd's schema keeps the ignored tables out of the backup: the store's own
+    # dolt_ignore lists leases, events, wisps and five more, so refs/dolt/data
+    # carries 19 of the board's 32 tables. A freshly cloned store therefore
+    # has none of them, and bd recreates them a couple of seconds after the
+    # server starts -- measured on an isolated rig (claunch-r0z6w): none right
+    # after the clone, all three present 2.1 s and 3.4 s after ``dolt start``
+    # in two runs, with no bd call in between. A bd call inside that window
+    # dies with "Error 1146 (HY000): table not found: leases" and leaves the
+    # board readable only after the tables exist.
+    # So this waits for the store to be ready, the way an operator who ran
+    # step 1 and then step 4 would. It is a startup wait, not a retry of the
+    # board read: the assertion below still demands every row back.
+    deadline = time.monotonic() + 60
+    while True:
+        rc, out, err = _run(
+            rig["db"] + ["sql", "select table_name from information_schema.tables "
+                         "where table_schema='rb' and table_name='leases'"],
+            rig["root"], rig["env"])
+        if rc == 0 and "leases" in out:
+            break
+        if time.monotonic() > deadline:
+            pytest.fail("the restored store never grew its ignored tables "
+                        f"(leases) within 60 s of dolt start: {out!r} {err!r}")
+        time.sleep(0.25)
 
     after = _export(rig, "doc-after.jsonl")
     assert after == before, (
