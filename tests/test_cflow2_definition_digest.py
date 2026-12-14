@@ -225,6 +225,7 @@ body:
   seq: [one, {call: helper, with: {p: true}}, two]
 """
 PROC_P = ("cflow: 2\nname: helper\nkind: procedure\nparams:\n  p: {type: bool}\n"
+          "  q: {type: bool, required: false}\n"
           "nodes:\n  h: {prompt: HELP}\nbody: [h]\n")
 
 #: Unset values a definition writes itself (s7539-b, CHANGES REQUESTED @
@@ -238,6 +239,8 @@ UNSET_EDITS = {
         "helper.yaml", PROC_P.replace("p: {type: bool}", "p: {type: bool, default: false}")),
     "call with true -> false": (
         "live.yaml", SRC_UNSET.replace("with: {p: true}", "with: {p: false}")),
+    "call with false added": (
+        "live.yaml", SRC_UNSET.replace("with: {p: true}", "with: {p: true, q: false}")),
     "data map lock false added": (
         "live.yaml", SRC_UNSET.replace("{cfg: {name: n}}", "{cfg: {name: n, lock: false}}")),
     "data map options [] added": (
