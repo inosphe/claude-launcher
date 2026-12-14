@@ -288,7 +288,7 @@ def _run_status(woke=True, stop=True, status="running"):
                          "options": [{"name": "stop"}]}] if stop else []}
 
 
-def _deps(board, srv_url, run=None):
+def _deps(board, srv_url, run=None, **extra):
     looks = {"sched": {"status": "idle", "parent": "boss", "cwd": "/ws"},
              "w1": {"status": "busy", "parent": "sched", "cwd": "/ws"}}
     runs = {"sched": [{"scope": "sched@main", "workflow": "milestone-scheduler-v2",
@@ -301,7 +301,8 @@ def _deps(board, srv_url, run=None):
             "run_status": lambda _cwd, _scope: run if run is not None else _run_status(),
             "public_for": lambda server: PUBLIC if server == srv_url else "",
             "threads_of": lambda s: [{"id": "th-1", "title": "s3 부분 결과 — 누가 하나", "status": "open",
-                                      "updated_at": "t"}] if s == "sched" else []}
+                                      "updated_at": "t"}] if s == "sched" else [],
+            **extra}
 
 
 def _record(**kw):
@@ -1517,12 +1518,19 @@ def test_concurrency_of_takes_only_the_input_actions_integer():
     assert fleet_status.concurrency_of([], fallback=1) == 1
 
 
+def _no_gds6(_req, timeout):
+    """An opener that refuses at once: these tests are about sessions, and a
+    refused connection to a closed port costs ~2 s on Windows."""
+    import urllib.error
+    raise urllib.error.URLError("not asked")
+
+
 def test_a_later_fleet_worker_is_drawn_and_a_reviewer_child_is_not(home):
     # w3 was spawned by the scheduler after the launch: it runs a workflow the
     # preset declares, so it is the fleet's. rv is a reviewer child of w1 with
     # no fleet run; x is a fleet-run child that has exited.
     rec = _record(launch={"inputs": {"spec": NAME}})
-    deps = _deps(_board_with(_down()), "x")
+    deps = _deps(_r2_board(), "x", opener=_no_gds6)
     looks = {"sched": {"status": "idle", "parent": "boss", "cwd": "/ws"},
              "w1": {"status": "busy", "parent": "sched", "cwd": "/ws"},
              "w3": {"status": "busy", "parent": "sched", "cwd": "/ws"},
@@ -1550,7 +1558,7 @@ def test_a_later_fleet_worker_is_drawn_and_a_reviewer_child_is_not(home):
 def test_without_children_of_only_the_launch_sessions_are_drawn(home):
     rec = _record(launch={"inputs": {"spec": NAME}})
     out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
-                             **_deps(_board_with(_down()), "x"))
+                             **_deps(_r2_board(), "x", opener=_no_gds6))
     assert [s["session"] for s in out["sessions"]] == ["sched", "w1"]
 
 
