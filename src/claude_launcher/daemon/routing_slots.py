@@ -227,14 +227,13 @@ def _clean_slot(raw: object) -> Optional[Dict[str, Any]]:
             return None
         return {"mode": mode, "tier": tier, "strategy": strategy}
     if mode == MODE_SESSION:
-        # Kept as stored, unvalidated against the role list: a value that is
-        # no role (a hand-edited file, a word the list lost) must not vanish
-        # on read -- ``resolve`` fails on it and says why, instead of quietly
-        # answering the declared default (claunch-zys4q).
-        model = str(raw.get("model") or "").strip()
-        if not model:
-            return None
-        return {"mode": mode, "model": model}
+        # Kept exactly as stored, unvalidated against the role list: a value
+        # that is no role -- or no value at all (a hand-edited file, a word
+        # the list lost) -- must not vanish on read. Dropping it here would
+        # make ``resolve`` never see the broken setting and quietly answer
+        # the declared default; kept, ``resolve`` fails and says why
+        # (claunch-zys4q, claunch-zys4q review).
+        return {"mode": mode, "model": str(raw.get("model") or "").strip()}
     entries = [e.as_dict() for e in (model_tiers._clean_entry(x) for x in raw.get("entries") or []) if e]
     try:
         active = int(raw.get("active") or 0)

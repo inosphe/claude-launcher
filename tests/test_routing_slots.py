@@ -458,6 +458,24 @@ def test_the_api_previews_a_session_setting(home):
     assert body["modes"] == list(rs.MODES)
 
 
+@pytest.mark.parametrize("stored", [{"mode": "session", "model": ""},
+                                    {"mode": "session", "model": "   "},
+                                    {"mode": "session"}])
+def test_a_stored_session_word_that_is_empty_fails_with_its_reason(home, stored):
+    # The setting must survive the read even with no model: dropping it in
+    # _clean_slot would let resolve answer the declared default, which the
+    # issue forbids for an empty value exactly as for a stale one
+    # (claunch-zys4q review). ``validate`` refuses to store this, so only a
+    # hand-edited file reaches it.
+    _profiles("ds4")
+    rs.save({REVIEWER: {"mode": "session", "model": "large"}})
+    store.update(lambda doc: doc["routing_slots"]["slots"].__setitem__(REVIEWER, dict(stored)))
+    assert rs.load()["slots"][REVIEWER] == {"mode": "session", "model": ""}
+    got = rs.resolve(REVIEWER, decl={"default": {"model": "small"}})
+    assert not got["ok"] and got["source"] == "setting"
+    assert "is not a model role" in got["error"]
+
+
 # --- settings validation ---------------------------------------------------------
 
 @pytest.mark.parametrize("setting, needle", [
