@@ -609,6 +609,15 @@ async def _serve(
     # DISK_MAX_BYTES per warmed key -- two files today.
     app["shared_reads"].restore()
 
+    # The cflow2 run cache (claunch-l2jh0.1) opens before anything can read
+    # it. The definition sweep starts the moment the boot reads ``ready``
+    # (it waits for that, not for this) and takes ``run_cache.current()``
+    # then; opened after the restore -- the awaits between ``ready`` and the
+    # clocks below let the sweep run first -- every start swept without a
+    # cache, reusing and keeping nothing (claunch-l2jh0.4).
+    from . import run_cache
+    run_cache.install(paths.run_cache_db())
+
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     # aiohttp's own connection count, which the WebSocket registry cannot
@@ -909,9 +918,10 @@ async def _serve(
     # clock and merge_status.leader_runs (git activity, landing audit, merge
     # train) share it, and the daemon's own run writes reach it at once.
     # Its slots, and the definition sweep's verdicts, are kept on disk
-    # across restarts (claunch-l2jh0.1).
-    from . import run_cache, run_index
-    shared_run_index = run_index.install(manager, cache=run_cache.install(paths.run_cache_db()))
+    # across restarts (claunch-l2jh0.1) in the cache opened before the
+    # socket accepted (claunch-l2jh0.4).
+    from . import run_index
+    shared_run_index = run_index.install(manager, cache=run_cache.current())
     event_clock = cflow_clock.RunEventClock(manager, mesh_manager, run_index=shared_run_index)
     # A reviewer the workflow ends on its own is told to the person on the
     # notification channel, not asked (claunch-5aysr).

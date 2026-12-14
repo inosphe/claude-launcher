@@ -131,6 +131,12 @@ def sweep(manager: Any, cache: Any = None) -> Dict[str, Any]:
 
     if cache is None:
         cache = run_cache.current()
+    if cache is None:
+        # Every answer is measured and none is kept: the next start pays the
+        # whole sweep again. Said, because a cache opened too late looked
+        # exactly like a cold one (claunch-l2jh0.4).
+        log.warning("cflow2 definition sweep: no run cache is open; answers are "
+                    "measured and not kept for the next start")
     layer_stamps: Dict[str, tuple] = {}
     checked, skipped, failed = [], [], []
     reused = 0

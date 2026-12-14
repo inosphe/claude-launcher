@@ -295,3 +295,51 @@ def test_the_endpoint_marks_the_run_for_the_next_pass(tmp_path):
     status, body, bad = asyncio.run(run())
     assert (status, body, bad) == (200, {"indexed": True}, 400)
     assert (str(cflow2_store.resolve_cwd(str(tmp_path))), "s1@main") in index._dirty
+
+
+# -- the boot order (claunch-l2jh0.4) ----------------------------------------
+
+
+def _serve_lines():
+    """Line numbers, inside ``daemon.__main__._serve``, of the cache install
+    and of the statement that marks the boot ``ready``."""
+    import ast
+    import inspect
+
+    from claude_launcher.daemon import __main__ as main_mod
+
+    tree = ast.parse(inspect.getsource(main_mod))
+    [serve] = [n for n in ast.walk(tree)
+               if isinstance(n, ast.AsyncFunctionDef) and n.name == "_serve"]
+    installs, ready = [], []
+    for node in ast.walk(serve):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "install"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "run_cache"):
+            installs.append(node.lineno)
+        if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+                and node.value.value == "ready"):
+            ready.append(node.lineno)
+    return installs, ready
+
+
+def test_the_cache_is_open_before_the_boot_says_ready():
+    # The definition sweep starts as soon as the boot reads ``ready`` and
+    # takes ``run_cache.current()`` then. An install after that line ran the
+    # sweep of every start without a cache: nothing was reused or kept
+    # (live run-cache.sqlite3 held 0 verdicts after the 2026-12-12 start).
+    installs, ready = _serve_lines()
+    assert installs and ready
+    assert max(installs) < min(ready), (installs, ready)
+
+
+def test_a_sweep_without_a_cache_says_so(tmp_path, monkeypatch, caplog):
+    d = _project(tmp_path, monkeypatch)
+    _live_run(d)
+    mgr = SimpleNamespace(list=lambda: [_fake_session("s1", d, "running")])
+    run_cache.uninstall()
+    with caplog.at_level("WARNING", logger=cflow2_definition.log.name):
+        out = cflow2_definition.sweep(mgr)
+    assert out["unchanged"] == 1 and out["reused"] == 0
+    assert any("no run cache" in r.getMessage() for r in caplog.records)
