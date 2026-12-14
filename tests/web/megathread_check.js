@@ -608,6 +608,28 @@ for (const cls of [".mt-new-filter", ".mt-new-count", ".mt-new-session-row.on", 
   await fctx.ensure();
   assert.deepEqual(own(fctx.state.sessions.map((r) => r.name)), ["p1"],
     "a row its chip no longer answers is dropped");
+  // A failed read keeps the rows it asked about (claunch-e303z.2.1): the
+  // chip is not asked again this visit, so dropping them would leave its
+  // rows missing until the next open.
+  const okGet = fctx.apiGet;
+  fctx.apiGet = async (p) => { fctx.asked.push(p); throw new Error("503"); };
+  fctx.state.sessions = [running, paused];
+  fctx.state.statuses = new Set(["running"]);
+  fctx.fleetAsked = new Set(["paused"]);
+  const paintedBefore = fctx.painted;
+  await fctx.ensure();
+  assert.deepEqual(own(fctx.state.sessions.map((r) => r.name)), ["r1", "p1"],
+    "a failed chip read keeps that chip's rows");
+  assert.equal(fctx.painted, paintedBefore + 1, "a failed read still repaints");
+  const askedAfterFail = fctx.asked.length;
+  await fctx.ensure();
+  assert.equal(fctx.asked.length, askedAfterFail, "the failed chip is not asked again this visit");
+  // A failed first read leaves the loading state with an empty list.
+  fctx.state.sessions = null;
+  fctx.fleetAsked = new Set();
+  await fctx.ensure();
+  assert.deepEqual(own(fctx.state.sessions), [], "a failed first read shows an empty list");
+  fctx.apiGet = okGet;
   // The add-member select keeps the chips' rows: running only by default.
   fctx.state.sessions = [running, paused];
   fctx.state.statuses = new Set(["running"]);

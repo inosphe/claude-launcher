@@ -1642,10 +1642,17 @@ globalThis.MegaThreadPage = (() => {
     try {
       doc = await apiGet(`/api/megathreads/candidates?status=${encodeURIComponent(statuses.join(","))}`);
     } catch {
-      doc = null;  // the list stays as it is; the chip is not asked again this visit
+      doc = null;
     }
     if (gen !== fleetGen) return;  // an answer for a visit that has ended
-    mergeCandidates(statuses, doc);
+    if (doc) {
+      mergeCandidates(statuses, doc);
+    } else if (state.sessions === null) {
+      // A failed read keeps the rows in hand (merging would drop the asked
+      // chips' rows) and the chip is not asked again this visit. A list never
+      // read becomes empty so the panel leaves its loading note.
+      state.sessions = [];
+    }
     if (timer) paintFleet();
   }
 
