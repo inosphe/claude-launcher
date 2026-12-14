@@ -182,11 +182,29 @@ def test_the_two_meanings_of_check_pending_have_different_lines(monkeypatch):
     never, held = ck["scopes"]["s2"], ck["scopes"]["s1"]
     assert "아직 한 번도 확인하지 않았다" in never["text"]
     assert "보류 줄: consult_followed" in held["text"]
-    assert "기다림만으로는 안 풀린다" in held["unlock"]
-    # Both name the unlocker: the generation and the state a person acts on.
-    for item in (never, held):
-        assert "해제 주체: 서기 g3" in item["text"]
-        assert "stopped(사람이 멈춤)" in item["text"]
+    # The never-checked record waits on the clerk: its generation and state.
+    assert "해제 주체: 서기 g3" in never["text"]
+    assert "stopped(사람이 멈춤)" in never["text"]
+    # A held record is a person's to clear (claunch-9xahu): re-design the
+    # scope or have gds6 judge the existing designs. The clerk's state is not
+    # named as its unlocker -- 「서기가 스스로 다시 확인한다」 beside
+    # 「기다림만으로는 안 풀린다」 was the contradiction.
+    assert held["unlock"] == milestone.CLERK_HELD_UNLOCK
+    assert "다시 설계" in held["unlock"] and "gds6" in held["unlock"]
+    assert "해제 주체: 사람" in held["text"]
+    assert "서기 g3" not in held["text"]
+    for word in milestone.CLERK_STATE_NEXT.values():
+        assert word not in held["text"]
+
+
+def test_a_held_record_never_names_the_active_clerk_as_its_unlocker(monkeypatch):
+    rows = [_row("s1", state="check_pending", verdict="pass_held",
+                 held_lines=["artifact_unprocessed"])]
+    ck = _ck(monkeypatch, rows, session=_session())
+    held = ck["scopes"]["s1"]
+    assert held["kind"] == milestone.CLERK_HELD and held["wait"] is True
+    assert "서기가 스스로 다시 확인한다" not in held["text"]
+    assert "해제 주체: 사람" in held["text"]
 
 
 def test_the_unlocker_reads_held_from_the_session(monkeypatch):
