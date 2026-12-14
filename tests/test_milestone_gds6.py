@@ -1471,3 +1471,35 @@ def test_the_public_table_wins_over_the_servers_own_address(monkeypatch):
     monkeypatch.setattr(store, "daemon_config", lambda: {})
     assert milestone_gds6._public_for(server) == server
     assert milestone_gds6._public_for("http://127.0.0.1:8888") == ""
+
+
+def _mounted(mount):
+    d = _draft("lobby", "로비", ["s1"])
+    d["path"] = mount + d["path"]
+    d["url"] = "https://relay.example" + d["path"]
+    return {"ok": True, "drafts": [d]}
+
+
+def test_ui_drafts_with_a_relay_mount_puts_it_once_under_a_public_that_has_it(fake):
+    fake.on("GET", "/api/plane/ui-designs", (200, _mounted("/t/gds6")))
+    code, out, err = _go("ui-drafts", _planner(fake.url), public="https://relay.example/t/gds6")
+    assert (code, err) == (0, [])
+    assert json.loads(out[0])["drafts"][0]["url"] == \
+        "https://relay.example/t/gds6/w/ws%20one/plane/#/ui-design?draft=lobby"
+
+
+def test_ui_drafts_with_a_relay_mount_keeps_it_under_a_public_without_it(fake):
+    fake.on("GET", "/api/plane/ui-designs", (200, _mounted("/t/gds6")))
+    code, out, err = _go("ui-drafts", _planner(fake.url), public="https://relay.example")
+    assert (code, err) == (0, [])
+    assert json.loads(out[0])["drafts"][0]["url"] == \
+        "https://relay.example/t/gds6/w/ws%20one/plane/#/ui-design?draft=lobby"
+
+
+def test_ui_drafts_names_an_unreadable_path_apart_from_a_missing_public(fake):
+    d = _draft("lobby", "로비", ["s1"])
+    d["path"] = "/plane/#/ui-design?draft=lobby"
+    fake.on("GET", "/api/plane/ui-designs", (200, {"ok": True, "drafts": [d]}))
+    code, out, err = _go("ui-drafts", _planner(fake.url), public="https://relay.example")
+    assert code == 0 and json.loads(out[0])["drafts"][0]["url"] == ""
+    assert len(err) == 1 and "공개 주소 미설정" not in err[0] and "path" in err[0]

@@ -577,6 +577,27 @@ def _public_for(server: str) -> str:
     return _server_public(server)
 
 
+def _draft_link(public: str, path: str) -> str:
+    """The draft's start link under ``public``, or ``""`` when none can be made.
+
+    gds6 puts the outside prefix (``X-Forwarded-Prefix``, ``mount``) in front of
+    ``path`` when a relay serves it (``/t/gds6/w/<ws>/plane/...``). A ``public``
+    that already ends with that mount (``https://relay/t/gds6``, the usual
+    ``planner.server``) takes the rest of the path once; one without it takes the
+    path whole, so the mount is never doubled and never lost."""
+    path = str(path or "")
+    cut = path.find("/w/")
+    if cut < 0:
+        return ""
+    mount, rest = path[:cut], path[cut:]
+    public = str(public or "").rstrip("/")
+    if mount and public.endswith(mount):
+        return planner_http.public_path(public, rest)
+    # ``public_path`` takes a ``/w/...`` path: a public without the mount gets the
+    # mount as part of its base, so the address check stays in one place.
+    return planner_http.public_path(public + mount, rest)
+
+
 def ui_drafts(conn: dict, out: Out, err: Out, *, public: str = "", opener=planner_http._open,
               timeout: float = CALL_TIMEOUT) -> int:
     """``GET /api/plane/ui-designs`` -- the UI design request drafts gds6 computes
@@ -587,6 +608,8 @@ def ui_drafts(conn: dict, out: Out, err: Out, *, public: str = "", opener=planne
     scope). ``url`` is the draft's ``path`` under ``public``; with no public
     address it is ``""`` -- gds6 builds its own ``url`` from the Host header the
     call used, which can be the internal address, so that field is not passed on.
+    ``draft_id`` is ``ui_id``: gds6 gives a draft no id of its own (the screen id
+    is the key of ``?draft=<ui_id>``).
     """
     r = _call(conn, "GET", "/api/plane/ui-designs", opener=opener, timeout=timeout)
     rows = [d for d in (r.get("drafts") or []) if isinstance(d, dict)]
@@ -597,10 +620,12 @@ def ui_drafts(conn: dict, out: Out, err: Out, *, public: str = "", opener=planne
             continue
         ui_id = str(d.get("ui_id") or "")
         drafts.append({"ui_id": ui_id, "draft_id": ui_id, "title": str(d.get("title") or ui_id),
-                       "url": planner_http.public_path(public, str(d.get("path") or "")),
+                       "url": _draft_link(public, d.get("path")),
                        "blocked_by": blocked})
     if drafts and not public:
         err("공개 주소 미설정 — 시작 링크를 내지 않는다(daemon.fleet_planner_public)")
+    elif any(not x["url"] for x in drafts):
+        err("공개 주소는 있으나 일부 초안의 path 를 읽지 못해(/w/ 없음) 그 시작 링크를 내지 않는다")
     out(json.dumps({"op": "ui-drafts", "count": len(drafts), "drafts": drafts,
                     "unblocked_skipped": len(rows) - len(drafts)},
                    ensure_ascii=False, sort_keys=True))
