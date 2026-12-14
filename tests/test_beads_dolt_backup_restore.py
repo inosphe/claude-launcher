@@ -36,7 +36,7 @@ from pathlib import Path
 import pytest
 from _dolt_reaper import ServerReaper, kill_servers, server_pids
 
-from claude_launcher import beads_service
+from claude_launcher import beads_service, posix_shell
 
 
 def _rmtree(path: Path) -> None:
@@ -739,13 +739,12 @@ def test_the_clone_command_in_the_runbook_restores_a_board(backup_rig):
     script = script.replace("$SHARED/<db>", server_db.as_posix())
     assert "<" not in script, (
         f"a placeholder the test does not know survived: {script!r}")
-    # The bash on PATH, resolved here: Windows' CreateProcess looks in
-    # System32 before PATH, and System32\bash.exe is WSL's, whose PATH has no
-    # ``dolt`` (exit 127) and whose paths are not this checkout's.
-    import shutil
-    bash = shutil.which("bash")
+    # A POSIX shell, resolved through the guard: the ``bash`` Windows looks up
+    # in System32 first is WSL's launcher, whose PATH has no ``dolt`` (exit
+    # 127) and whose paths are not this checkout's (claunch-5d0ni).
+    bash = posix_shell.find_posix_bash()
     if bash is None:
-        pytest.skip("bash is not installed here")
+        pytest.skip("no POSIX shell (bash) is installed here")
     rc, out, err = _run([bash, "-lc", script], rig["root"], rig["env"])
     assert rc == 0, (
         f"the runbook's own command failed: {script}\n{out}\n{err}")

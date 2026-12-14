@@ -16,11 +16,11 @@ all, where the old behaviour is what remains.
 from __future__ import annotations
 
 import os
-import shutil
 from types import SimpleNamespace
 
 import pytest
 
+from claude_launcher import posix_shell
 from claude_launcher.cflow2 import runtime
 from claude_launcher.daemon import cflow2_clock
 
@@ -28,7 +28,7 @@ from claude_launcher.daemon import cflow2_clock
 POSIX_ONLY = 'echo "value=$CLAUNCH_SHELL_MARK"'
 MARK = "s1217-mark"
 
-BASH = shutil.which("bash")
+BASH = posix_shell.find_posix_bash()
 
 needs_bash = pytest.mark.skipif(
     BASH is None, reason="no POSIX shell on this machine to run the command with")
@@ -57,21 +57,21 @@ def test_posix_runs_the_platform_shell(on_posix):
 
 
 def test_windows_runs_a_bash_when_one_is_on_path(on_windows):
-    on_windows.setattr(runtime.shutil, "which", lambda name: "/usr/bin/bash")
+    on_windows.setattr(posix_shell, "find_posix_bash", lambda *a, **k: "/usr/bin/bash")
     command, shell = runtime.shell_command(POSIX_ONLY)
     assert command == ["/usr/bin/bash", "-c", POSIX_ONLY]
     assert shell is False
 
 
 def test_windows_without_bash_keeps_the_platform_shell(on_windows):
-    on_windows.setattr(runtime.shutil, "which", lambda name: None)
+    on_windows.setattr(posix_shell, "find_posix_bash", lambda *a, **k: None)
     command, shell = runtime.shell_command(POSIX_ONLY)
     assert command == POSIX_ONLY
     assert shell is True
 
 
 def test_an_argv_command_runs_without_a_shell(on_windows):
-    on_windows.setattr(runtime.shutil, "which", lambda name: "/usr/bin/bash")
+    on_windows.setattr(posix_shell, "find_posix_bash", lambda *a, **k: "/usr/bin/bash")
     argv = ["claunch", "reposync", "verify", "allow-local"]
     command, shell = runtime.shell_command(argv)
     assert command == argv
@@ -79,7 +79,7 @@ def test_an_argv_command_runs_without_a_shell(on_windows):
 
 
 def test_the_shell_variable_forces_the_platform_shell(on_windows):
-    on_windows.setattr(runtime.shutil, "which", lambda name: "/usr/bin/bash")
+    on_windows.setattr(posix_shell, "find_posix_bash", lambda *a, **k: "/usr/bin/bash")
     on_windows.setenv(runtime.SHELL_ENV, "cmd")
     command, shell = runtime.shell_command(POSIX_ONLY)
     assert command == POSIX_ONLY

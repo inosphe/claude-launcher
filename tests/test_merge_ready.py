@@ -31,7 +31,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import shlex
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -1163,6 +1162,7 @@ def test_master_is_the_target_when_nothing_says_otherwise(repo, capsys):
 # The second is why the check compares branches rather than names: with the
 # upstream set, the target arrives spelled ``origin/master`` and an equality
 # test against ``master`` does not fire.
+from claude_launcher import posix_shell  # noqa: E402
 from claude_launcher.cflow import checkout  # noqa: E402
 
 
@@ -2391,7 +2391,7 @@ def test_the_selection_rules_failing_to_load_re_measures(tmp_path, capsys, monke
 # must still be the gate's own value). Neither reads ``$?`` *after* a pipe --
 # that is the defect this whole section is about.
 # --------------------------------------------------------------------------- #
-BASH = shutil.which("bash")
+BASH = posix_shell.find_posix_bash()
 
 needs_shell = pytest.mark.skipif(
     BASH is None, reason="no POSIX shell on this machine to build the pipe with"

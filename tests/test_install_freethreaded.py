@@ -25,23 +25,19 @@ from pathlib import Path
 
 import pytest
 
+from claude_launcher import posix_shell
+
+
 def _posix_bash() -> str | None:
     """The bash that runs the script under test.
 
     On Windows a bare ``bash`` resolves to ``System32\bash.exe``, the WSL
     launcher, which cannot see a Windows path and fails when no distribution
-    is set up. Git for Windows ships a bash that can, so it is looked up
-    through ``git`` itself; where neither exists the cases are skipped.
+    is set up. ``posix_shell.find_posix_bash`` passes that launcher over and
+    finds the Git for Windows bash behind it; where there is none the cases
+    are skipped.
     """
-    if os.name != "nt":
-        return shutil.which("bash")
-    git = shutil.which("git")
-    if git:
-        for root in Path(git).resolve().parents:
-            candidate = root / "bin" / "bash.exe"
-            if candidate.is_file():
-                return str(candidate)
-    return None
+    return posix_shell.find_posix_bash()
 
 
 BASH = _posix_bash()

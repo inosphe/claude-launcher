@@ -108,7 +108,7 @@ from . import collections as col_mod
 from . import question as q_mod
 from . import resources as res_mod
 from .inputs import RULES_HEADER
-from claude_launcher import git_identity, request_context
+from claude_launcher import git_identity, posix_shell, request_context
 
 log = logging.getLogger(__name__)
 
@@ -4394,7 +4394,10 @@ def shell_command(command: Any) -> Tuple[Any, bool]:
     So a string command on Windows runs as ``bash -c <command>`` when a bash
     is on PATH (Git for Windows ships one) and as ``shell=True`` otherwise --
     on a machine with no POSIX shell, commands needing one could not have
-    worked under any policy. An argv command keeps running without a shell,
+    worked under any policy. The bash is :func:`posix_shell.find_posix_bash`,
+    not ``shutil.which``: the ``bash`` under ``System32`` is Windows' WSL
+    launcher and answers a command with an install notice instead of running
+    it (claunch-5d0ni). An argv command keeps running without a shell,
     as it already does. ``CLAUNCH_CFLOW_SHELL`` overrides the choice: one of
     ``cmd``, ``cmd.exe``, ``default``, ``platform`` keeps the platform shell;
     anything else is a shell to run instead of ``bash``, on every platform.
@@ -4411,7 +4414,7 @@ def shell_command(command: Any) -> Tuple[Any, bool]:
         return [override, "-c", command], False
     if os.name != "nt":
         return command, True
-    bash = shutil.which("bash")
+    bash = posix_shell.find_posix_bash()
     if not bash:
         return command, True
     return [bash, "-c", command], False

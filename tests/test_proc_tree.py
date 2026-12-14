@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 import _proc_tree
+from claude_launcher import posix_shell
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX")
 
@@ -124,7 +125,7 @@ def test_the_wrapper_runs_the_real_binary_with_the_marked_argv0(tmp_path):
     found on PATH through the wrapper, shows the marked path as argv[0] in
     the same pid; the base name the reaper compares stays ``bd``."""
     sleep = shutil.which("sleep")
-    if sleep is None or os.name == "nt" or shutil.which("bash") is None:
+    if sleep is None or os.name == "nt" or posix_shell.find_posix_bash() is None:
         pytest.skip("needs sleep and bash")
     real = tmp_path / "real" / "bd"
     real.parent.mkdir()

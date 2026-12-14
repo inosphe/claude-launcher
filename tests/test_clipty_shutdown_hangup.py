@@ -12,16 +12,16 @@ from __future__ import annotations
 
 import asyncio
 import os
-import shutil
 import sys
 import time
 
 import pytest
 
+from claude_launcher import posix_shell
 from claude_launcher.daemon import clipty
 
 pytestmark = pytest.mark.skipif(
-    sys.platform == "win32" or shutil.which("bash") is None,
+    sys.platform == "win32" or posix_shell.find_posix_bash() is None,
     reason="needs a POSIX pty and bash",
 )
 
