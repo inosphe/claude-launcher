@@ -87,6 +87,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import sys
 import threading
@@ -162,6 +163,30 @@ COLLECTION = "index"
 #: segments / 38 MB in 3.9 s. A merge starts only past this many segments so
 #: a small corpus never pays for one.
 COMPACT_AT_SEGMENTS = 24
+
+#: How many files a collection's segments may hold before a pass merges them.
+#:
+#: Every flush adds two files to the segment being written
+#: (``scalar.<n>.ipc`` and ``embedding.index.<n>.proxima``), and an open
+#: collection keeps each of them open. The segment count does not see that:
+#: on 2026-12-14 the unified collection carried 21 segments, under
+#: ``COMPACT_AT_SEGMENTS``, with 16,522 files in them, and the daemon held
+#: 19,244 descriptors, all but about 200 of them these files. A descriptor
+#: past 1023 is what ``select()`` refuses (claunch-qc7oq). A merge leaves a
+#: segment with a handful of files, and the unified collection added about
+#: 440 files in 2.5 hours, so this bound asks for a merge a few times a day.
+#:
+#: Measured on zvec 0.7.0 (claunch-a90re, a scratch collection of 16-wide
+#: vectors): ``optimize`` on the collection object the daemon keeps open
+#: closes the descriptors of the files it merges away -- 610 descriptors to
+#: 210 with no reopen. It merges only when two or more segments hold rows:
+#: with every row in the one segment being written, ``optimize`` starts a new
+#: empty segment and leaves the full one as it was (400 files before and
+#: after, three calls in a row and a reopen alike). The next flush lands in
+#: the new segment, so the next pass merges both. The ``idmap.0`` directory
+#: also gained a descriptor per flush there and ``optimize`` left it alone; it
+#: is not counted here, and on the live daemon it held about 17 files.
+COMPACT_AT_FILES = 2000
 
 #: How long shutdown lets a cancelled pass, an in-flight open and a
 #: collection close finish before it abandons them.
@@ -820,6 +845,9 @@ class VectorIndex:
         #: otherwise reopen the collection and hold its directory lock again.
         #: Read and written under ``_mutex``.
         self._closed = False
+        # The segment layout a merge left without removing a file (see
+        # ``compaction_due``); ``None`` until such a merge.
+        self._merge_settled: Optional[Tuple[Tuple[str, int], ...]] = None
         self._lock: Optional[asyncio.Lock] = None
         self._col = None
         #: Guards ``entries``, ``updated_at`` and the collection handle swap. A sync writes from a
@@ -1095,9 +1123,45 @@ class VectorIndex:
         except OSError:
             return 0
 
+    def _segment_layout(self) -> Tuple[Tuple[str, int], ...]:
+        """Each segment directory's name and file count, in name order."""
+        layout = []
+        try:
+            for child in self.path.iterdir():
+                if child.is_dir() and child.name.isdigit():
+                    with os.scandir(child) as entries:
+                        layout.append((child.name, sum(1 for _ in entries)))
+        except OSError:
+            pass
+        return tuple(sorted(layout))
+
+    def segment_file_count(self) -> int:
+        """How many files the collection's segment directories hold.
+
+        Each one is a descriptor the open collection keeps
+        (see ``COMPACT_AT_FILES``).
+        """
+        return sum(count for _, count in self._segment_layout())
+
+    def compaction_due(self, threshold: int = COMPACT_AT_SEGMENTS) -> bool:
+        """Whether the segments, or the files in them, have piled up.
+
+        Not when the last merge removed no file and the segments are as it
+        left them: with every row in one segment ``optimize`` only starts an
+        empty one (see ``COMPACT_AT_FILES``), and a collection nobody writes
+        to would take the write lock for that every pass (claunch-a90re
+        review). The next flush changes the layout and makes it due again.
+        """
+        layout = self._segment_layout()
+        if self._merge_settled is not None and layout == self._merge_settled:
+            return False
+        return (len(layout) >= threshold
+                or sum(count for _, count in layout) >= COMPACT_AT_FILES)
+
     @_writing
     def compact(self, threshold: int = COMPACT_AT_SEGMENTS) -> bool:
-        """Merge the collection's segments when it carries ``threshold`` or more.
+        """Merge the collection's segments when it carries ``threshold`` or
+        more, or when they hold ``COMPACT_AT_FILES`` files or more.
 
         ``threshold`` <= 0 merges regardless -- the manual ``claunch rag
         compact`` path. The merge is zvec's own ``optimize``: it rewrites the
@@ -1111,7 +1175,8 @@ class VectorIndex:
         if self._closed:
             return False
         before = self.segment_count()
-        if threshold > 0 and before < threshold:
+        files_before = self.segment_file_count()
+        if threshold > 0 and not self.compaction_due(threshold):
             return False
         col = self._open(create=False)
         if col is None:
@@ -1122,9 +1187,12 @@ class VectorIndex:
         except Exception as exc:  # noqa: BLE001 -- maintenance never fails a pass
             log.warning("rag: compaction of %s failed: %s", self.path.name, exc)
             return False
-        after = self.segment_count()
-        log.info("rag: compacted %s: %d segments -> %d in %.1fs",
-                 self.path.name, before, after, time.monotonic() - began)
+        layout = self._segment_layout()
+        files_after = sum(count for _, count in layout)
+        self._merge_settled = layout if files_after >= files_before else None
+        log.info("rag: compacted %s: %d segments -> %d, %d files -> %d in %.1fs",
+                 self.path.name, before, len(layout), files_before,
+                 files_after, time.monotonic() - began)
         return True
 
     @_writing
@@ -2352,7 +2420,7 @@ class RagService:
         it embedded under the index's write lock, and a merge holding that
         lock would keep the shutdown waiting on it (claunch-4rie4 review).
         """
-        if self._closed or index.segment_count() < COMPACT_AT_SEGMENTS:
+        if self._closed or not index.compaction_due():
             return
         await pools.background(index.compact)
 

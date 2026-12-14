@@ -89,6 +89,94 @@ def test_compact_merges_only_past_the_threshold(tmp_path, monkeypatch):
     assert at._col.optimized == 1
 
 
+def _fill(index: rag.VectorIndex, segment: int, files: int) -> None:
+    directory = index.path / str(segment)
+    directory.mkdir(exist_ok=True)
+    for number in range(files):
+        (directory / f"scalar.{number}.ipc").touch()
+
+
+def test_compact_merges_a_few_segments_that_hold_many_files(tmp_path, monkeypatch):
+    """Each flush adds files to one segment and the open collection keeps
+    them all open: 21 segments held 16,522 files on the live daemon."""
+    _install_zvec(monkeypatch)
+    monkeypatch.setattr(rag, "COMPACT_AT_FILES", 6)
+    below = _index(tmp_path / "below", segments=2)
+    _fill(below, 0, 3)
+    _fill(below, 1, 2)
+    (below.path / "manifest.7").touch()
+    assert below.segment_file_count() == 5
+    assert below.compact() is False
+    at = _index(tmp_path / "at", segments=2)
+    _fill(at, 0, 3)
+    _fill(at, 1, 3)
+    assert at.compact() is True
+    assert at._col.optimized == 1
+
+
+def test_a_pass_compacts_when_files_pile_up(tmp_path, monkeypatch):
+    _install_zvec(monkeypatch)
+    monkeypatch.setattr(rag, "COMPACT_AT_FILES", 4)
+
+    async def run():
+        index = _index(tmp_path, segments=1)
+        _fill(index, 0, 4)
+        await _service(tmp_path)._compact_if_due(index)
+        assert index._col.optimized == 1
+
+    asyncio.run(run())
+
+
+def test_a_merge_logs_the_files_it_left(tmp_path, monkeypatch, caplog):
+    """The log line is what an operator reads after a restart to see the
+    descriptors drop, so it carries the file count on both sides."""
+    _install_zvec(monkeypatch)
+    monkeypatch.setattr(rag, "COMPACT_AT_FILES", 4)
+    index = _index(tmp_path, segments=2)
+    _fill(index, 0, 3)
+    _fill(index, 1, 2)
+    merged = index._col
+
+    def optimize(option=None):
+        merged.optimized += 1
+        for path in (index.path / "0").iterdir():
+            path.unlink()
+        for path in list((index.path / "1").iterdir())[1:]:
+            path.unlink()
+
+    merged.optimize = optimize
+    with caplog.at_level(logging.INFO, logger=rag.log.name):
+        assert index.compact() is True
+    assert "2 segments -> 2, 5 files -> 1 in" in caplog.text
+
+
+def test_a_merge_that_removed_nothing_waits_for_the_next_write(tmp_path, monkeypatch):
+    """With every row in one segment zvec's optimize only starts an empty
+    segment and keeps every file; a collection nobody writes to must not
+    pay the write lock for that again every pass (claunch-a90re review)."""
+    _install_zvec(monkeypatch)
+    monkeypatch.setattr(rag, "COMPACT_AT_FILES", 4)
+    index = _index(tmp_path, segments=1)
+    _fill(index, 0, 4)
+    merged = index._col
+
+    def optimize(option=None):
+        merged.optimized += 1
+        (index.path / "1").mkdir(exist_ok=True)
+
+    merged.optimize = optimize
+    assert index.compact() is True
+    assert index.compaction_due() is False
+    assert index.compact() is False
+    assert merged.optimized == 1
+    (index.path / "1" / "scalar.0.ipc").touch()
+    assert index.compaction_due() is True
+    assert index.compact() is True
+    assert merged.optimized == 2
+    assert index.compact(0) is True
+    assert merged.optimized == 3
+
+
 def test_a_forced_merge_ignores_the_threshold(tmp_path, monkeypatch):
     _install_zvec(monkeypatch)
     index = _index(tmp_path, segments=2)
