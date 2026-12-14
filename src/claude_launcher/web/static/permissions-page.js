@@ -367,6 +367,15 @@ globalThis.PermissionsPage = (() => {
     page.appendChild(node("p", "perm-note",
       "워크트리를 쓸 수 있는 세션과 사람을 기다리는 요청. 소유자·공동 작성자 기록은 " +
       "세션의 ro/rw와 별개다. 바꾸는 것은 대시보드 로그인만 할 수 있다."));
+    // The milestone.* agent permissions are Settings ▸ Milestone's
+    // (milestone-settings.js, claunch-4iggu): linked, not drawn here.
+    const msLink = node("p", "perm-note perm-milestone-link");
+    msLink.appendChild(document.createTextNode("에이전트가 할 수 있는 milestone 동작은 "));
+    const msA = node("a", null, "Settings ▸ Milestone");
+    msA.href = "#/settings/milestone";
+    msLink.appendChild(msA);
+    msLink.appendChild(document.createTextNode("에서 켜고 끈다."));
+    page.appendChild(msLink);
     if (error) page.appendChild(node("p", "perm-error", `읽지 못했습니다: ${error}`));
     page.appendChild(requestsGroup(doc.requests || []));
     page.appendChild(gatesGroup(runGates(""), false));

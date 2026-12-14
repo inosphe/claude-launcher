@@ -40054,6 +40054,12 @@ function openSettings(section) {
     refreshSessionUsage();
     return;
   }
+  if (wsSection === "milestone") {
+    // Settings ▸ Milestone (claunch-4iggu): the milestone.* agent rows of
+    // the permissions table, drawn and written by milestone-settings.js.
+    globalThis.MilestoneSettings?.refresh();
+    return;
+  }
   if (wsSection === "workspaces") {
     // The registry itself came with openWorkspaces above; these are the two
     // cards keyed by it, and the VS Code buttons on its rows.
@@ -49489,6 +49495,7 @@ function settingsTabs() {
     ["providers", "Providers", "#/settings/providers"],
     ["beads", "Beads", "#/settings/beads"],
     ["usage", "Session usage", "#/settings/usage"],
+    ["milestone", "Milestone", "#/settings/milestone"],
     ["install", "Install", "#/settings/install"],
     ["vscode", "VS Code", "#/settings/vscode"],
   ]) {
@@ -50715,6 +50722,10 @@ function renderWorkspaces() {
   if (wsSection === "beads") {
     beadsConnectionPanel(view);
     refocusSettingsField(focused, sel);
+    return;
+  }
+  if (wsSection === "milestone") {
+    if (globalThis.MilestoneSettings) view.appendChild(globalThis.MilestoneSettings.panel());
     return;
   }
   if (wsSection === "usage") {

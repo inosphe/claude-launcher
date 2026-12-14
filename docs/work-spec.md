@@ -695,6 +695,19 @@ permissions:
 **사람은 표와 무관하게 통과한다.** 표가 판정하는 축은 `agent` 하나다. 사람(헤더 없는
 요청, 대시보드의 쿠키)의 클릭은 agent 의 요청이 올라가는 대상이지 표의 피고가 아니다.
 
+**`milestone.*` 행은 대시보드에서 바꾼다**(claunch-4iggu). Settings ▸ Milestone
+(`#/settings/milestone`)이 다섯 행의 agent 값, 기본값, 값의 출처(기본값 / 설정 파일 / 잘못
+적힌 줄)를 보여 주고, 사람이 값을 골라 저장한다(`GET`·`POST /api/permissions/milestone`,
+본문 `{action, agent}`). 이 쓰기의 사람 판정은 위의 읽기 판정보다 좁다: 대시보드 로그인
+(쿠키)이어야 하고 agent 액터가 아니어야 한다(`daemon/api._person_refusal`). 토큰으로 인증한
+요청은 액터 헤더가 없어도 403 이다 — 모든 세션이 토큰을 갖고 있으므로, 그렇지 않으면 agent 가
+스스로 자기 입구를 열 수 있다. 이 판정도 아래 절의 이유로 보안 경계가 아니라 정책이다.
+저장은 `permissions.set_agent`(`store.update`)가 그 행의 `agent` 값 하나만 바꾸고 다른 행과
+다른 키는 그대로 둔다. store 는 파일 전체를 다시 쓰므로 YAML 주석은 남지 않는다(다른
+Settings 저장과 같다). `permissions.allows` 는 호출마다 설정을 읽으므로(`store.load`) 저장한
+값은 데몬 재시작 없이 적용된다. 워크트리 쓰기 권한은 Permissions 페이지(`#/permissions`)의
+것이고, 두 화면은 서로 링크만 건다.
+
 ### 이건 보안이 아니라 정책이다
 
 **이 표는 보안 경계가 아니다.** actor 는 요청이 헤더(`X-Claunch-Actor`)로 **스스로 밝히는
