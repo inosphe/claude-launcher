@@ -32,6 +32,7 @@ which the Fleet panel reads through and which stays GET-only
 from __future__ import annotations
 
 import hashlib
+import contextlib
 import datetime
 import json
 import os
@@ -64,6 +65,7 @@ CONTRACT = (
     ("GET", re.compile(r"^/api/delivery/[^/?#]+$")),
     ("GET", re.compile(r"^/api/delivery/[^/?#]+/packet$")),
     ("POST", re.compile(r"^/api/delivery/[^/?#]+/retry$")),
+    ("POST", re.compile(r"^/api/delivery/[^/?#]+/reject$")),
     ("GET", re.compile(r"^/api/milestone-spec/[^/?#]+$")),
     ("POST", re.compile(r"^/api/plane/decisions/external$")),
     ("POST", re.compile(r"^/api/plane/decisions/[^/?#]+/resolve$")),
@@ -630,6 +632,135 @@ def decision(sub: str, conn: dict, opts: dict, out: Out, err: Out, *,
     raise Usage("decision takes answer or new")
 
 
+# -- reject: send a design round back (claunch-ncqpn) ---------------------------
+
+#: gds6's cap on a reject reason (delivery-service.ts ``reject``: 2000 characters).
+MAX_FEEDBACK = 2000
+
+
+def _round_of(run: dict, number) -> dict:
+    for row in run.get("rounds") or []:
+        if isinstance(row, dict) and row.get("round") == number:
+            return row
+    return {}
+
+
+def _reject_replay(run_id: str, ref: str, path) -> Optional[int]:
+    """The round an earlier ``reject --apply`` with this ``--ref`` was aimed at,
+    from the call record; ``None`` when there is none. gds6's reject takes no
+    request id, so this record is the only thing that tells a second call it
+    has been answered."""
+    target = cli_calls_path() if path is None else path
+    found = None
+    try:
+        lines = target.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(row, dict) and row.get("op") == "reject" and row.get("apply")
+                and row.get("run") == run_id and row.get("ref") == ref
+                and isinstance(row.get("round"), int)):
+            found = row["round"]
+    return found
+
+
+@contextlib.contextmanager
+def _reject_lock(path):
+    """One reject at a time on this machine: the record check, the POST and the
+    record write are one step, so two calls with the same ``--ref`` cannot both
+    pass the check. No ``fcntl`` (Windows): no lock."""
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    target = cli_calls_path() if path is None else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(str(target) + ".lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def reject(conn: dict, run_id: str, feedback: str, out: Out, err: Out, *, apply: bool = False,
+           keep: bool = False, ref: str = "", round_=None, intent: Callable[[], None] = None,
+           calls_path=None, opener=planner_http._open, timeout: float = CALL_TIMEOUT) -> int:
+    """``POST /api/delivery/<run>/reject`` -- send the run's open design round
+    back with a reason; gds6 closes it as ``rejected`` and opens the next round
+    with the reason in its prompt. ``keep`` also pins the reason on the frame.
+
+    Without ``apply`` this reads the run and prints what would happen; nothing
+    is written. ``apply`` needs ``--ref`` (where the reject was decided) and
+    ``--round`` (the round the preview named): if the run has moved on since,
+    nothing is sent and the call exits 10. The same ``--ref`` on the same run
+    is applied once: a repeat finds its round already closed and prints the
+    current state with ``replayed: true`` instead of rejecting the next round.
+    One JSON object on ``out``."""
+    reason = (feedback or "").strip()
+    if not reason:
+        raise Usage("reject needs --feedback <reason> (the next round reads it)")
+    if len(reason) > MAX_FEEDBACK:
+        raise Usage(f"reject --feedback is {len(reason)} characters; gds6 takes {MAX_FEEDBACK} at most")
+    if apply and not ref:
+        raise Usage("reject --apply needs --ref (where the reject was decided: a thread or message id)")
+    if apply and round_ is None:
+        raise Usage("reject --apply needs --round <n>, the round the preview named")
+    quoted = _run_path(run_id)
+
+    def emit(**fields):
+        out(json.dumps({"op": "reject", "run": run_id, **fields}, ensure_ascii=False, sort_keys=True))
+
+    def _run_view() -> dict:
+        v = _call(conn, "GET", quoted, opener=opener, timeout=timeout)
+        return v.get("run") if isinstance(v.get("run"), dict) else {}
+
+    with (_reject_lock(calls_path) if apply else contextlib.nullcontext()):
+        run = _run_view()
+        if apply:
+            earlier = _reject_replay(run_id, ref, calls_path)
+            if earlier is not None and _round_of(run, earlier).get("outcome") not in (None, "pending"):
+                emit(applied=False, replayed=True, ref=ref, rejected_round=earlier,
+                     outcome=_round_of(run, earlier).get("outcome"), new_round=run.get("round"),
+                     job_id=_round_of(run, run.get("round")).get("job_id"), phase=run.get("phase"))
+                return EXIT["ok"]
+        current = run.get("round")
+        open_round = _round_of(run, current).get("outcome") == "pending"
+        if round_ is not None and round_ != current:
+            err(f"reject: 실행 {run_id} 는 이제 {current}회차다 — 미리보기는 {round_}회차였다. "
+                "아무것도 보내지 않았다. 다시 미리보기로 확인한다.")
+            return EXIT_DECISION_CONFLICT
+        if not open_round:
+            raise planner_http.Refused(
+                f"반려하지 않는다 — 실행 {run_id} 의 {current}회차는 열려 있지 않다"
+                f"({run.get('phase')}, {run.get('status')}).")
+        if not apply:
+            emit(applied=False, preview=True, frame=run.get("frame_id"), stage=run.get("stage"),
+                 phase=run.get("phase"), status=run.get("status"), round=current,
+                 questions=int(run.get("questions") or 0), feedback=reason, keep=keep,
+                 would_open_round=int(current) + 1,
+                 apply_with=f"--apply --round {current} --ref <where>")
+            return EXIT["ok"]
+        if intent is not None:
+            try:
+                intent()
+            except OSError as exc:
+                err(f"gds6 호출 기록을 남기지 못했다(같은 --ref 의 두 번째 호출을 막지 못한다): {exc}")
+        data = _call(conn, "POST", quoted + "/reject", {"feedback": reason, "keep": bool(keep)},
+                     opener=opener, timeout=timeout)
+    after = data.get("run") if isinstance(data.get("run"), dict) else {}
+    emit(applied=True, replayed=False, ref=ref, keep=bool(keep), rejected_round=current,
+         outcome=_round_of(after, current).get("outcome"), new_round=after.get("round"),
+         job_id=_round_of(after, after.get("round")).get("job_id"), phase=after.get("phase"),
+         wait=f"claunch milestone gds6 wait --run {run_id}")
+    return EXIT["ok"]
+
+
 # -- the CLI call record (claunch-ovb96.3) ------------------------------------
 #
 # A gds6 design/wait/retry called from a shell, outside any cflow run, leaves
@@ -642,7 +773,7 @@ def decision(sub: str, conn: dict, opts: dict, out: Out, err: Out, *,
 #: The record, in :func:`cli_calls_path`'s directory.
 CLI_CALLS_FILE = "gds6-cli-calls.jsonl"
 #: The operations recorded: the ones that start, wait on or retry a run.
-RECORDED_OPS = ("design", "wait", "retry")
+RECORDED_OPS = ("design", "wait", "retry", "reject")
 
 
 def cli_calls_path():
@@ -668,6 +799,11 @@ def record_call(op: str, run_id: str, planner: dict, opts: dict, code: int, *,
         "cwd": os.getcwd(),
         "exit": code,
     }
+    if op == "reject":
+        # The idempotence key of an applied reject (see :func:`reject`): the
+        # caller's --ref and the round the reject was aimed at.
+        row.update({"ref": opts.get("ref") or None, "round": opts.get("round"),
+                    "apply": bool(opts.get("apply"))})
     target = cli_calls_path() if path is None else path
     target.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(row, ensure_ascii=False) + "\n"
@@ -682,8 +818,9 @@ def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
     or retry that names a run is recorded (:func:`record_call`); a record
     that cannot be written is one line on ``err`` and changes nothing else."""
     ran: dict = {}
-    code = _run_op(op, planner, opts, out, err, opener=opener, ran=ran)
-    if op in RECORDED_OPS:
+    code = _run_op(op, planner, opts, out, err, opener=opener, ran=ran, calls_path=calls_path)
+    # A reject preview writes nothing to gds6 and leaves no record either.
+    if op in RECORDED_OPS and not (op == "reject" and not opts.get("apply")):
         run_id = ran.get("run") if op == "design" else str(opts.get("run") or "")
         if run_id:
             try:
@@ -694,12 +831,13 @@ def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
 
 
 def _run_op(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
-            opener, ran: dict) -> int:
+            opener, ran: dict, calls_path=None) -> int:
     try:
         conn = connection(planner)
         need = {"scan": ("branch",), "design": ("frame", "branch"),
                 "wait": ("run",), "status": ("run",), "packet": ("run",),
-                "retry": ("run",), "export": (), "decision": ()}[op]
+                "retry": ("run",), "export": (), "decision": (),
+                "reject": ("run", "feedback")}[op]
         missing = [k for k in need if not opts.get(k)]
         if missing:
             raise Usage(f"{op} needs " + ", ".join(f"--{k}" for k in missing))
@@ -726,6 +864,13 @@ def _run_op(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
             return packet(conn, opts["run"], out, opener=opener)
         if op == "retry":
             return retry(conn, opts["run"], out, opener=opener)
+        if op == "reject":
+            return reject(conn, opts["run"], opts["feedback"], out, err, opener=opener,
+                          apply=bool(opts.get("apply")), keep=bool(opts.get("keep")),
+                          ref=opts.get("ref") or "", round_=opts.get("round"),
+                          intent=lambda: record_call("reject", opts["run"], planner, opts, None,
+                                                     path=calls_path),
+                          calls_path=calls_path)
         # 0 is a value here (wait once), so only a missing option takes the default.
         timeout = opts.get("timeout")
         poll = opts.get("poll")

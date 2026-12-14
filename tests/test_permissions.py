@@ -100,6 +100,7 @@ def test_the_defaults_are_narrower_than_the_behaviour_they_replace():
         "milestone.export": "deny",
         "milestone.decision.answer": "deny",
         "milestone.decision.new": "deny",
+        "milestone.reject": "deny",
     }
     assert permissions.table({}) == permissions.DEFAULTS
 
