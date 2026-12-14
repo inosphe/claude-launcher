@@ -15306,6 +15306,19 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
    the stronger signal: a plan card that could not be resolved keeps the
    missing edge. */
 .th-embed-plan { border-left-color: #7ec699; }
+/* A gds6 design decision card (claunch-gi2ru): a box with option buttons,
+   not an anchor -- the link to the gds6 delivery screen sits in its head. */
+.th-embed-gds6 { border-left-color: #8ab4f8; cursor: default; }
+.th-embed-link { margin-left: 8px; font-size: .9em; }
+.th-gds6-options { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.th-gds6-option { display: flex; flex-direction: column; gap: 2px; }
+.th-gds6-pick { align-self: flex-start; text-align: left; }
+.th-gds6-recommended .th-gds6-pick, .th-gds6-recommended .th-gds6-label { font-weight: 600; }
+.th-gds6-picked .th-gds6-pick, .th-gds6-picked .th-gds6-label,
+.th-gds6-chosen .th-gds6-pick, .th-gds6-chosen .th-gds6-label { outline: 1px solid #8ab4f8; }
+.th-gds6-desc { opacity: .7; font-size: .9em; padding-left: 4px; }
+.th-gds6-picked-by, .th-gds6-closed, .th-gds6-result { opacity: .8; font-size: .9em; margin-top: 4px; }
+.th-gds6-result:empty { display: none; }
 .th-embed-remote, .th-embed-missing { border-left-color: var(--warn, #d6a04a); }
 
 /* A work report (thread_work_report, claunch-z9bx5): one card, one row per

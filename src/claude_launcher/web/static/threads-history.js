@@ -1115,7 +1115,7 @@
     // anchor is the whole click: its address opens the thread (and the message)
     // in this page, so the pane's follow-the-reference branch stays out of it.
     if (m.embed_cards && m.embed_cards.length && typeof pane().embedCards === "function") {
-      const cards = pane().embedCards(m.embed_cards, (thread && thread.id) || m.thread);
+      const cards = pane().embedCards(m.embed_cards, (thread && thread.id) || m.thread, m.id);
       if (typeof cards.addEventListener === "function") {
         cards.addEventListener("click", (e) => { if (typeof e.stopPropagation === "function") e.stopPropagation(); });
       }

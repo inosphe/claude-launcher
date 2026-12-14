@@ -283,13 +283,18 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          **_TID, "text": {"type": "string", "description": "the message, in markdown"}, **_IMAGES,
          "embeds": {"type": "array", "items": {"type": "string"},
-                    "description": "messages and plan items to embed in this one, as references: "
-                                   "'m-xxxxxxxx', '<th-id>/m-xxxxxxxx' or 'plan:<session>/<item-id>'. "
+                    "description": "messages, plan items and gds6 design decisions to embed in this one, "
+                                   "as references: 'm-xxxxxxxx', '<th-id>/m-xxxxxxxx', "
+                                   "'plan:<session>/<item-id>' or 'gds6:<ws>/<run>/<key>'. "
                                    "Each renders as a card resolved when the thread is read -- an "
                                    "edited original shows through; a thread of another daemon shows "
                                    "title and session only; a card that cannot be resolved still links "
                                    "to its place. A plan item's card names its title, kind and state "
-                                   "and links to `#/s/<session>?pane=plan&item=<item-id>`. The body's "
+                                   "and links to `#/s/<session>?pane=plan&item=<item-id>`. A gds6 decision's "
+                                   "card shows the question, options and recommendation as gds6 holds them "
+                                   "now; the person picks an option on the card and the pick is recorded at "
+                                   "gds6 (an agent cannot pick; confirming stays on gds6's delivery tab) -- "
+                                   "embed it instead of copying the question into thread_ask. The body's "
                                    "plain th-/m- links stay links; embeds are the cards."},
          "reply_to": {"type": "string",
                       "description": "id of the message this one answers (m-xxxxxxxx, from thread_read or the "

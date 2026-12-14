@@ -753,6 +753,36 @@ embed와 **같은 저장소·같은 렌더러**를 쓰고, 참조 형식만 넓�
 | 다른 데몬 | 다른 데몬의 세션을 가리키는 참조는 이 데몬의 plan store에 그 세션이 없으므로 `missing` 카드가 되고, 링크는 이 데몬의 로컬 주소(`#/s/<session>?pane=plan&item=…`)로 간다 — 그 세션이 이 데몬에 없으면 페이지가 열리지 않는다(메시지 카드의 `remote` 같은 원격 해석은 plan 항목에 없다) |
 | 거절 | `plan:` 뒤가 `<session>/<item-id>` 꼴이 아니면(빈 세션·빈 item·슬래시가 더 있는 item) 400이다 |
 
+### 카드 종류 등록 구조 (claunch-gi2ru)
+
+embed 카드의 종류는 `src/claude_launcher/thread_cards.py`의 `KINDS` 한 곳에 선언한다. 종류마다
+`CardKind`가 참조 문법(`parse_token`·`parse_object`·`owns`·`dedupe`), 읽기 시점 해석
+(`resolve` — 한 페이지에 있는 그 종류의 참조를 한 번에 받는다), 선택적인 `action`(사람이 카드에서
+누른 동작을 원본에 기록)을 정한다. 웹 렌더러는 `threads-pane.js`의 `registerCardKind(<이름>, …)`로
+같은 이름에 등록한다. 카드는 최상위 키(`plan`, `gds6`)로 종류를 나타낸다 — plan 카드의 `kind`는
+plan 항목의 종류이므로 종류 구분자로 쓰지 않는다. 어느 종류도 받지 않은 문자열은 메시지 참조로 읽는다.
+
+| 부분 | 내용 |
+|---|---|
+| 기존 종류 | 메시지·plan 항목 카드는 이 구조로 옮겼고, 저장 형식과 카드 필드는 바뀌지 않았다(`store._embeds`와 `threads_api.resolve_embeds`는 등록 구조를 부른다) |
+| 실패 격리 | 한 종류의 resolve가 예외를 내면 그 종류의 카드만 `missing`이 되고 스레드 읽기는 계속된다 |
+| action 경로 | `POST /api/threads/<th>/messages/<mid>/cards/<n>` `{action, …}` — 그 메시지의 n번째 참조의 종류가 선언한 action으로 간다. 대시보드(쿠키) 요청만 받고, 에이전트(행위자 헤더·본문 `session`)와 bearer 요청은 403, action이 없는 종류는 400, 없는 카드는 404다 |
+
+### gds6 설계 결정 카드 (claunch-gi2ru)
+
+`thread_reply(…, embeds=["gds6:<ws>/<run>/<key>"])` — gds6의 설계 결정을 질문을 복사하지 않고
+참조로 싣는다. CONTRACT는 gds6-0qw1.63.2(API SHAPE @ 3f39f80f, th-c3e992 m-8d6fe80c)다.
+
+| 부분 | 내용 |
+|---|---|
+| 참조 | `gds6:<ws>/<run>/<key>` 또는 `{"gds6": {"ws", "run", "key"}}`. 스레드에는 참조만 저장한다(정본은 gds6) |
+| 서버 | 참조의 ws와 `planner.workspace`가 같은, 데몬이 아는 보드(등록된 워크스페이스)의 열린 마일스톤 에픽 planner 블록의 `server`. 새 설정 키는 없다. 목록은 읽기 경로 밖에서 300초마다 다시 만든다. 그 ws의 서버가 없거나 둘 이상이면 카드는 `missing`이고 이유(`why`)를 싣는다 |
+| 읽기 | `GET /w/<ws>/api/delivery/<run>/decisions/<key>`(machine token, `planner_http._request`). 카드: `question`, `rationale`(앞 240자), `options[{id,label,consequence}]`, `recommended`, `pick`, `chosen`, `round`, `state`(`open`·`answered`·`closed`, GET 409면 `proposing` — 「제안 대기」로 그리고 오류로 다루지 않는다), `link` |
+| 시간 상한·캐시 | 한 페이지의 gds6 카드 전부를 병렬로 묻고 전체에 2.5초 상한 하나를 둔다. 넘으면 그 카드는 `remote`(이유 포함). 답은 결정마다 15초 캐시하고 값에 round가 들어 있다. pick이 성공하거나 409를 받으면 그 결정의 캐시를 버린다 |
+| 링크 | `planner_http.delivery_link(milestone_gds6._public_for(server), ws, frame_id)`. 응답의 `path`는 공개 주소가 아닐 수 있어 쓰지 않는다. gds6가 지금 답하지 않는 카드도 전에 읽은 frame으로 링크를 유지한다 |
+| 고르기 | 카드의 선택지 버튼 → action 경로 → `POST …/decisions/<key>/pick {option, round, by}`. `by`는 `person:<OS 로그인 이름>`이다 — 대시보드 쿠키에 사람 이름이 없어서이고, 웹 로그인이 사람 신원을 갖게 되면 그 값으로 바꾼다(`thread_cards_gds6.person_name`). 응답은 기록 결과와 다시 읽은 카드이고, 409(회차가 바뀜·닫힘·이미 확정)면 지금 회차와 상태를 싣는다. 확정(승인)은 gds6 배달 탭에서 사람이 한다 |
+| 렌더 | `th-embed-gds6` 상자(링크가 아니다 — 버튼을 담는다). 머리에 질문·상태·회차와 「gds6에서 열기」 링크, 선택지마다 버튼과 consequence, 권장·선택됨·확정 표시, 고른 사람. `answered`·`closed`는 버튼 없이 그린다 |
+
 
 
 newest 모드의 오른쪽은 고른 스레드가 있으면 그것을, 없으면 목록의 첫 행(가장 최근 활동한 스레드)을 보인다.
