@@ -531,15 +531,23 @@ def devin_home() -> Path:
     test that installs a devin profile would write into the developer's own
     devin config and still pass, which is the exact failure the ``home``
     fixture exists to prevent. The fixture sets it for every test.
+
+    The answer goes through :func:`config.guard_home`, like the launcher home
+    does: with the fixture's override *unset*, the fallback would still resolve
+    to the developer's real ``%APPDATA%\\devin``, and a reproduction that lost
+    its isolation would write there silently. The guard turns that into a
+    failure at the point of resolution (claunch-r0z6w.1.2, reported by the
+    round-2 reviewer whose own probe wrote into the real ``~/.cursor/skills``
+    and ``%APPDATA%\\devin/skills`` for exactly this reason).
     """
     override = os.environ.get("CLAUNCH_DEVIN_HOME")
     if override:
-        return Path(override)
+        return config.guard_home(Path(override), "devin skills home")
     if sys.platform == "win32":
         roaming = os.environ.get("APPDATA")
         if roaming:
-            return Path(roaming) / "devin"
-    return Path.home() / ".config" / "devin"
+            return config.guard_home(Path(roaming) / "devin", "devin skills home")
+    return config.guard_home(Path.home() / ".config" / "devin", "devin skills home")
 
 
 def cursor_home() -> Path:
@@ -554,12 +562,15 @@ def cursor_home() -> Path:
     the same reason :func:`devin_home` does.
 
     ``CLAUNCH_CURSOR_HOME`` overrides it so the test fixture keeps installs
-    out of the developer's real ``~/.cursor``.
+    out of the developer's real ``~/.cursor``. Like :func:`devin_home`, the
+    answer is passed through :func:`config.guard_home` so that an unset
+    override in an isolated process fails at the point of resolution instead
+    of writing to the real ``~/.cursor`` (claunch-r0z6w.1.2).
     """
     override = os.environ.get("CLAUNCH_CURSOR_HOME")
     if override:
-        return Path(override)
-    return Path.home() / ".cursor"
+        return config.guard_home(Path(override), "cursor skills home")
+    return config.guard_home(Path.home() / ".cursor", "cursor skills home")
 
 
 def _devin_mcp_lines() -> List[str]:

@@ -48,10 +48,21 @@ What "isolated" covers, and why each variable is here
     ``CLAUNCH_INSTANCE_APPLIED``/``PREV`` are worse: ``cli.main`` uses them to
     undo an instance manifest, which restores the pre-manifest home over the
     throwaway one (claunch-egr6y). All six are removed, not overridden.
+``CLAUNCH_CURSOR_HOME`` and ``CLAUNCH_DEVIN_HOME``
+    The two machine-wide skill and MCP homes (``~/.cursor`` and
+    ``%APPDATA%\\devin``) that the ``agent`` and ``devin`` harnesses read from
+    rather than from their profile. ``install.cursor_home``/``devin_home``
+    honour these overrides, so pointing them under ``base/home`` keeps an
+    install of either harness inside the throwaway home and inside the rule
+    :func:`verify` already applies. They are *set*, not cleared: cleared, the
+    installer falls back to the real directories, which is the write this
+    covers (claunch-r0z6w.1.2).
 ``CLAUNCH_TEST_REAL_HOMES``
     The guard itself. ``config.guard_home``/``guard_config`` refuse a path in
     this list, so a reproduction that loses its isolation fails at the point of
-    resolution rather than after writing.
+    resolution rather than after writing. The two machine-wide homes above are
+    on the list too, so a reproduction that unsets their overrides is refused
+    instead of writing into the developer's real ``~/.cursor`` or devin config.
 
 The list is read from the environment *before* any of it is replaced -- it is
 the caller's real homes that get guarded, not the throwaway ones this file
@@ -98,6 +109,12 @@ HOME_ENV = "CLAUNCH_ISOLATED_HOME"
 #: write its fixtures under it rather than guessing.
 CHILD_HOME_ENV = "CLAUNCH_ISOLATED_HOME"
 
+#: The two machine-wide skill homes (``~/.cursor``, ``%APPDATA%\\devin``).
+#: ``install.cursor_home``/``devin_home`` read these; the names are repeated
+#: here rather than imported so this file stays independent of the installer.
+CURSOR_HOME_ENV = "CLAUNCH_CURSOR_HOME"
+DEVIN_HOME_ENV = "CLAUNCH_DEVIN_HOME"
+
 
 def real_homes(env: dict) -> list:
     """The machine's real homes, as the guard should list them.
@@ -116,6 +133,13 @@ def real_homes(env: dict) -> list:
         str(Path(env.get("HOME") or Path.home())),
         env.get(config.LAUNCHER_HOME_ENV, ""),
         env.get("CLAUNCH_INSTANCE_BASE", ""),
+        # The two machine-wide skill homes. They are outside every path above,
+        # so a reproduction that unsets CLAUNCH_CURSOR_HOME/CLAUNCH_DEVIN_HOME
+        # (or never had them) resolves to these and the guard has to refuse
+        # them; install.cursor_home/devin_home pass their answer through
+        # config.guard_home for that reason (claunch-r0z6w.1.2).
+        env.get("CLAUNCH_CURSOR_HOME", "") or str(Path(env.get("HOME") or Path.home()) / ".cursor"),
+        env.get("CLAUNCH_DEVIN_HOME", "") or _devin_default(env),
     ):
         value = value.strip()
         if not value:
@@ -125,6 +149,22 @@ def real_homes(env: dict) -> list:
         key = os.path.normcase(os.path.abspath(Path(value).expanduser()))
         seen.setdefault(key, str(Path(value).expanduser()))
     return list(seen.values())
+
+
+def _devin_default(env: dict) -> str:
+    """Devin's machine-wide home when ``CLAUNCH_DEVIN_HOME`` is unset.
+
+    Mirrors ``install.devin_home``'s fallback so the guard names the same
+    directory a lost isolation would write to (``%APPDATA%\\devin`` on Windows,
+    ``~/.config/devin`` elsewhere). Kept here as a path, not by importing
+    ``install``, so this file's "read the caller's environment before replacing
+    it" rule holds without pulling the installer in at import time.
+    """
+    if sys.platform == "win32":
+        roaming = env.get("APPDATA")
+        if roaming:
+            return str(Path(roaming) / "devin")
+    return str(Path(env.get("HOME") or Path.home()) / ".config" / "devin")
 
 
 def environment(base: Path, env: dict) -> dict:
@@ -141,6 +181,14 @@ def environment(base: Path, env: dict) -> dict:
     child[config.LAUNCHER_HOME_ENV] = str(base / "home")
     child[config.LAUNCHER_SEED_ENV] = str(base / "seed")
     child[config.CLAUDE_CONFIG_DIR_ENV] = str(base / ".claude-config")
+    # The two machine-wide skill homes, pointed under the throwaway home. Set,
+    # not cleared: cleared, install.cursor_home/devin_home fall back to the
+    # real ~/.cursor and %APPDATA%\devin, which is the write this covers
+    # (claunch-r0z6w.1.2). They sit *inside* the throwaway launcher home so
+    # :func:`verify`'s "everything under home" rule covers them with no special
+    # case -- nothing in an install needs them to be siblings of it.
+    child[CURSOR_HOME_ENV] = str(base / "home" / ".cursor")
+    child[DEVIN_HOME_ENV] = str(base / "home" / ".devin")
     child[config.TEST_REAL_HOMES_ENV] = os.pathsep.join(homes)
     child[CHILD_HOME_ENV] = str(base / "home")
     for name in INSTANCE_VARS:
@@ -170,6 +218,17 @@ def verify(home: Path) -> None:
         "launcher home": config.launcher_home(),
         "config file": config.sync_file(),
     }
+    try:
+        from claude_launcher import install as install_mod
+
+        # The two machine-wide skill homes. They are the only install targets
+        # outside ``home``, and a reproduction that lost the overrides above
+        # would resolve the developer's real ones and write there
+        # (claunch-r0z6w.1.2).
+        resolved["cursor skills home"] = install_mod.cursor_home()
+        resolved["devin skills home"] = install_mod.devin_home()
+    except Exception as exc:  # pragma: no cover - import guard only
+        raise RuntimeError(f"cannot import install to verify isolation: {exc}")
     try:
         from claude_launcher.daemon import paths as daemon_paths
 

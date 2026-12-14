@@ -205,16 +205,77 @@ def test_the_child_refuses_a_home_that_does_not_contain_the_resolved_paths(tmp_p
         mod.verify(tmp_path / "iso" / "home")
 
 
+def test_the_machine_wide_skill_homes_are_pointed_under_the_throwaway_home(tmp_path):
+    """``agent`` and ``devin`` write outside every other path -- so point these too.
+
+    ``install.cursor_home``/``devin_home`` are the two install targets that are
+    not under the launcher home, and the round-2 reviewer's probe wrote skill
+    directories into the real ``~/.cursor/skills`` and ``%APPDATA%\\devin/skills``
+    through exactly that gap (claunch-r0z6w.1.2). Pointed at, rather than
+    cleared: cleared, the installer falls back to the real directories.
+    """
+    mod = _load()
+    base = tmp_path / "iso"
+    home = base / "home"
+
+    env = mod.environment(base, {"HOME": str(tmp_path / "user-home")})
+
+    for name in (mod.CURSOR_HOME_ENV, mod.DEVIN_HOME_ENV):
+        assert name in env, f"{name} is not set for the child"
+        resolved = Path(os.path.abspath(env[name]))
+        assert resolved == home or home in resolved.parents, (
+            f"{name} -> {resolved} is outside the throwaway home {home}"
+        )
+
+
+def test_a_child_that_loses_the_machine_wide_overrides_is_refused(monkeypatch):
+    """The guard, not the override, is what stops the write.
+
+    A reproduction that unsets ``CLAUNCH_CURSOR_HOME``/``CLAUNCH_DEVIN_HOME``
+    resolves the developer's real homes -- so ``install.cursor_home`` and
+    ``install.devin_home`` pass their answer through ``config.guard_home`` and
+    the resolution fails. Asserted here rather than only by prose so a future
+    edit that drops the guard call turns red.
+    """
+    from claude_launcher import install
+
+    monkeypatch.setenv(config.TEST_REAL_HOMES_ENV, str(Path.home() / ".cursor"))
+    monkeypatch.delenv("CLAUNCH_CURSOR_HOME", raising=False)
+
+    with pytest.raises(config.RealHomeInTest):
+        install.cursor_home()
+
+
+def test_the_guard_lists_the_machine_wide_skill_homes(tmp_path):
+    """``CLAUNCH_TEST_REAL_HOMES`` names ``~/.cursor`` and the devin home too.
+
+    The guard list is what ``install.cursor_home``/``devin_home`` check against;
+    a list without them would leave the two writes the round-2 reviewer made
+    unguarded even after the overrides exist.
+    """
+    mod = _load()
+    base = tmp_path / "iso"
+    caller = {"HOME": str(tmp_path / "user-home")}
+
+    homes = mod.real_homes(caller)
+
+    assert str(Path(tmp_path / "user-home") / ".cursor") in homes
+    assert any("devin" in h for h in homes)
+    assert not any(str(base) in h for h in homes)
+
+
 def test_verify_accepts_the_home_the_isolation_actually_points_at(tmp_path, monkeypatch):
     """The same call, with the environment the helper sets, passes.
 
     Without this the test above would also pass on a ``verify`` that raised
-    unconditionally.
+    unconditionally. The environment comes from :func:`environment` itself, so
+    that a variable the helper sets later is covered here without this test
+    having to list it a second time.
     """
     mod = _load()
     base = tmp_path / "iso"
-    monkeypatch.setenv(config.LAUNCHER_HOME_ENV, str(base / "home"))
-    monkeypatch.delenv(daemon_paths.INSTANCE_BASE_ENV, raising=False)
+    for name, value in mod.environment(base, dict(os.environ)).items():
+        monkeypatch.setenv(name, value)
 
     mod.verify(base / "home")
 

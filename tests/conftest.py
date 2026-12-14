@@ -101,6 +101,14 @@ _DAEMON_INSTANCE_VARS = (
 #: instance variables are cleared below. The ``home`` fixture exports them as
 #: config.TEST_REAL_HOMES_ENV, so a test (or a process it starts) that
 #: resolves one of them fails instead of writing there (claunch-gziru).
+#:
+#: The two machine-wide skill homes are on the list too (claunch-r0z6w.1.2).
+#: ``install.cursor_home``/``devin_home`` are the only install targets outside
+#: the launcher home, and the fixture's overrides keep a *test* out of them --
+#: but the guard has to cover them as well, so a subprocess started with the
+#: overrides unset is refused at resolution instead of writing into the
+#: developer's real ``~/.cursor`` or devin config (the round-2 reviewer's probe
+#: did exactly that).
 _REAL_HOMES = os.pathsep.join(dict.fromkeys(
     str(Path(p).expanduser())
     for p in (
@@ -108,6 +116,13 @@ _REAL_HOMES = os.pathsep.join(dict.fromkeys(
         str(Path.home()),
         os.environ.get(config.LAUNCHER_HOME_ENV, ""),
         os.environ.get("CLAUNCH_INSTANCE_BASE", "").strip(),
+        os.environ.get("CLAUNCH_CURSOR_HOME", "").strip()
+        or str(Path.home() / ".cursor"),
+        os.environ.get("CLAUNCH_DEVIN_HOME", "").strip() or (
+            str(Path(os.environ["APPDATA"]) / "devin")
+            if sys.platform == "win32" and os.environ.get("APPDATA")
+            else str(Path.home() / ".config" / "devin")
+        ),
     )
     if p
 ))

@@ -56,12 +56,19 @@ def _real_homes() -> tuple:
     return tuple(os.path.normcase(os.path.abspath(p)) for p in raw.split(os.pathsep) if p)
 
 
-def guard_home(path: Path) -> Path:
-    """``path``, unless the test suite marked it as the machine's real home."""
+def guard_home(path: Path, what: str = "launcher home") -> Path:
+    """``path``, unless the test suite marked it as the machine's real home.
+
+    ``what`` names the home in the error, for the callers whose target is not
+    the launcher home itself -- the two machine-wide skill homes
+    (``~/.cursor``, ``%APPDATA%\\devin``) go through here as well, and a message
+    calling those "the launcher home" would send the reader to the wrong
+    fixture (claunch-r0z6w.1.2).
+    """
     real = _real_homes()
     if real and os.path.normcase(os.path.abspath(path)) in real:
         raise RealHomeInTest(
-            f"a test resolved the real launcher home {path}; the suite's home "
+            f"a test resolved the real {what} {path}; the suite's home "
             f"fixture lost its isolation ({TEST_REAL_HOMES_ENV}, claunch-gziru)"
         )
     return path
