@@ -15437,6 +15437,12 @@ details.wb-section > summary { cursor: pointer; }
 .perm-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
 .perm-error { color: #f85149; }
 
+/* Everything below this line is owned by tools/mirror_header_css.py: from the
+   marker down it rewrites the block from the id rules above, and --check
+   exits 3 on a rule it would not write there. Put new rules ABOVE this line
+   (claunch-95km0, claunch-byk81 — the .ms-perm-* rules landed below the
+   marker once and broke the build). */
+
 /* ---- The same header, mounted again (a canvas tile) ----
    A canvas tile mounts a second copy of the header, and that copy
    carries `data-sh="term-x"` instead of the ids (an id may appear once
