@@ -7868,6 +7868,16 @@ def chart_digest(chart: ir.Chart) -> str:
 
     What is left is what a person means by "the definition changed": the node
     tree, its types, prompts, gates, capabilities and data.
+
+    Entries whose value is unset (``None``, ``False``, ``[]``, ``{}``) are
+    dropped at every depth (:func:`_set_only`). A compiler that learns a new
+    key writes it with its default into every chart it compiles (``hold_key:
+    None``, ``limit_hold: None`` on each loop, ``criteria: []`` on each ask,
+    ``options``/``group``/``wide``/``round_reset``/``lock`` on each input,
+    ``rounds: None`` -> ``False``); a snapshot written before that key existed
+    lacks it. Compared raw, every live run read as changed after each such
+    compiler change (claunch-l2jh0.5). A value a definition sets -- a string,
+    a number, ``True``, a non-empty list or map -- still counts.
     """
     import hashlib
 
@@ -7878,8 +7888,25 @@ def chart_digest(chart: ir.Chart) -> str:
         for node in nodes.values():
             if isinstance(node, dict):
                 node.pop("src", None)
-    text = json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
+    text = json.dumps(_set_only(data), ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _set_only(value: Any) -> Any:
+    """``value`` with every map entry whose value is unset (``None``,
+    ``False``, ``[]``, ``{}`` -- after its own entries are dropped) left out,
+    at every depth. List items are kept, so their positions stay."""
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            item = _set_only(item)
+            if item is None or item is False or item == [] or item == {}:
+                continue
+            out[key] = item
+        return out
+    if isinstance(value, list):
+        return [_set_only(item) for item in value]
+    return value
 
 
 def _chart_parent(chart: ir.Chart, node_id: str) -> Optional[str]:
