@@ -469,7 +469,7 @@ for (const cls of [".mt-new-filter", ".mt-new-count", ".mt-new-session-row.on", 
    the rows by session and repaints; a name is asked once per open, and a
    newer open drops an older answer. */
 {
-  const load = slice("loadSessions");
+  const load = slice("loadCandidates");
   assert.ok(!load.includes("/api/cflow2/rail"), "the fleet load does not read the rail");
   assert.ok(!src.includes("rail?include=all"), "no page walks the include=all answer");
   assert.ok(/list\.addEventListener\("scroll", scheduleRuns/.test(src),
@@ -537,6 +537,106 @@ for (const cls of [".mt-new-filter", ".mt-new-count", ".mt-new-session-row.on", 
   pctx.runsAsked = new Set();
   await pctx.load();
   assert.equal(asked.length, 0, "nothing is asked once the reader left the page");
+
+  /* ---- the candidates, per status chip (claunch-e303z.2) -----------------
+     The page reads no session list on open. ensureFleet asks
+     /api/megathreads/candidates for the chips the reader keeps that were
+     not asked yet this visit (all seven when none is ticked); an answer
+     replaces the rows of the chips it answered, so a session that left a
+     partition is not drawn under it any more; an answer for an earlier
+     visit is dropped; the add-member select offers the kept chips' rows,
+     running ones by default. */
+  const own = (value) => JSON.parse(JSON.stringify(value));  // out of the vm realm
+  const fleetSrc = ["sessionCategory", "wantedStatuses", "ensureFleet", "loadCandidates",
+    "mergeCandidates", "sessionNames"].map((n) => (n === "loadCandidates" ? "async " : "") + slice(n))
+    .join("\n");
+  assert.ok(!/(?:apiGet|api)\(\s*[`"']\/api\/sessions/.test(src), "the page reads no session list itself");
+  const fctx = {
+    CATEGORIES: ["running", "hold", "paused", "killed", "delayed", "failed", "archived"],
+    state: { sessions: null, statuses: new Set(["running"]), meshOf: {}, meshNames: [] },
+    fleetAsked: new Set(), fleetLoad: null, fleetGen: 1, timer: 1, painted: 0,
+    encodeURIComponent, Promise, Map, Set, String,
+    answers: {}, asked: [],
+    apiGet: async (p) => {
+      fctx.asked.push(p);
+      const words = decodeURIComponent(p.split("status=")[1]).split(",");
+      if (fctx.hold) await fctx.hold;
+      return {
+        sessions: words.flatMap((w) => fctx.answers[w] || []),
+        mesh_of: { r1: { mesh: "m", role: "worker" } }, mesh_names: ["m"],
+      };
+    },
+  };
+  vm.createContext(fctx);
+  vm.runInContext(fleetSrc + "\nfunction paintFleet() { painted += 1; }"
+    + "\nthis.ensure = ensureFleet; this.names = sessionNames;", fctx);
+  const running = { name: "r1", status: "idle" };
+  const paused = { name: "p1", status: "exited", exited_at: "t", paused_at: "t" };
+  fctx.answers = { running: [running], paused: [paused] };
+  await fctx.ensure();
+  assert.deepEqual(fctx.asked, ["/api/megathreads/candidates?status=running"],
+    "the default asks for the running chip only");
+  assert.deepEqual(own(fctx.state.sessions.map((r) => r.name)), ["r1"]);
+  assert.deepEqual(own(fctx.state.meshOf.r1), { mesh: "m", role: "worker" }, "the roster join arrives with it");
+  assert.equal(fctx.painted, 1, "the answer repaints");
+  await fctx.ensure();
+  assert.equal(fctx.asked.length, 1, "a chip is asked once per visit");
+  fctx.state.statuses.add("paused");
+  await fctx.ensure();
+  assert.deepEqual(fctx.asked.slice(1), ["/api/megathreads/candidates?status=paused"],
+    "ticking a chip asks for that chip alone");
+  assert.deepEqual(own(fctx.state.sessions.map((r) => r.name)).sort(), ["p1", "r1"]);
+  fctx.state.statuses.clear();
+  await fctx.ensure();
+  assert.deepEqual(fctx.asked.slice(2),
+    [`/api/megathreads/candidates?status=${encodeURIComponent("hold,killed,delayed,failed,archived")}`],
+    "전체 asks for the chips not asked yet, in one read");
+  // A session that moved between partitions: r1 is paused now. Asking the
+  // running chip again drops it from there; asking paused draws it once.
+  const moved = { name: "r1", status: "exited", exited_at: "t", paused_at: "t" };
+  fctx.answers = { running: [], paused: [paused, moved] };
+  fctx.fleetAsked = new Set();
+  await fctx.ensure();
+  assert.deepEqual(own(fctx.state.sessions.map((r) => r.name)).sort(), ["p1", "r1"], "no row is drawn twice");
+  assert.equal(fctx.state.sessions.find((r) => r.name === "r1").paused_at, "t", "the newer row wins");
+  // A session that left the chip read again, for a chip not read: it is
+  // dropped rather than kept under the state it had.
+  fctx.state.sessions = [running, paused];
+  fctx.state.statuses = new Set(["running"]);
+  fctx.answers = { running: [] };
+  fctx.fleetAsked = new Set(["paused"]);
+  await fctx.ensure();
+  assert.deepEqual(own(fctx.state.sessions.map((r) => r.name)), ["p1"],
+    "a row its chip no longer answers is dropped");
+  // The add-member select keeps the chips' rows: running only by default.
+  fctx.state.sessions = [running, paused];
+  fctx.state.statuses = new Set(["running"]);
+  assert.deepEqual(own(fctx.names()), ["r1"], "the select offers the running sessions");
+  fctx.state.statuses = new Set();
+  assert.deepEqual(own(fctx.names()), ["p1", "r1"], "전체 offers every row in hand");
+  // An answer for an earlier visit is dropped.
+  let release;
+  fctx.hold = new Promise((ok) => { release = ok; });
+  fctx.state = { sessions: null, statuses: new Set(["running"]), meshOf: {}, meshNames: [] };
+  fctx.fleetAsked = new Set();
+  fctx.fleetLoad = null;
+  fctx.answers = { running: [running] };
+  const pendingFleet = fctx.ensure();
+  fctx.fleetGen += 1;  // the reader left and came back
+  release();
+  await pendingFleet;
+  assert.equal(fctx.state.sessions, null, "an earlier visit's answer is not drawn");
+  fctx.hold = null;
+  // A failed read leaves an empty list rather than "읽는 중…" for ever, and
+  // the chip is not asked again in a loop.
+  fctx.apiGet = async (p) => { fctx.asked.push(p); throw new Error("HTTP 502"); };
+  fctx.fleetAsked = new Set();
+  fctx.asked = [];
+  await fctx.ensure();
+  await fctx.ensure();
+  assert.deepEqual(own(fctx.state.sessions), [], "a failed read draws an empty list");
+  assert.equal(fctx.asked.length, 1, "and is not repeated on every repaint");
+
   console.log("megathread_check ok");
 })().catch((err) => {
   console.log(`FAIL megathread_check — ${err && err.stack ? err.stack : err}`);

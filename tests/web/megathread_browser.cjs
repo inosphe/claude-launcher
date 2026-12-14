@@ -55,47 +55,55 @@ function releaseFleet() {
 const drafts = [];
 // How often the fleet and the roster were read: the role filter must answer
 // from what the page already holds (claunch-kzudj).
-const reads = { sessions: 0, mesh: 0, rail: [] };
+const reads = { sessions: 0, mesh: 0, rail: [], candidates: [], list: [] };
+// The fleet by status chip, as /api/megathreads/candidates answers it
+// (claunch-e303z.2): the fields the rail poll really sends -- branch and
+// issue, no `task`, the two activity stamps the picker sorts by. `role` is
+// left out on purpose: the real rail sends it empty on every live row
+// (claunch-cn8v6), and the roster join below is where it comes from.
+const FLEET = {
+  running: [
+    { name: "s1", status: "idle", branch: "s1-log-format", project: "claunch",
+      created_at: "2026-01-01T00:00:00Z", last_activity_at: "2026-01-02T00:00:00Z",
+      briefing: { one_line: "로그 형식을 정한다",
+        now: "flow_report로 랜딩 상태를 확인하는 중" } },
+  ],
+  paused: [
+    { name: "s2", status: "exited", paused_at: "2026-01-03T00:00:00Z",
+      issue: "claunch-cn8v6", branch: "s2-deploy", project: "claunch",
+      created_at: "2026-01-02T00:00:00Z", last_activity_at: "2026-01-03T00:00:00Z" },
+  ],
+};
+const ROSTER = { s1: { mesh: "claunch", role: "worker" }, s2: { mesh: "claunch", role: "reviewer" } };
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://fixture");
   if (url.pathname.startsWith("/api/")) {
     res.setHeader("Content-Type", "application/json");
     if (url.pathname === "/api/batch") { res.statusCode = 404; return res.end("{}"); }
-    // The page's own fleet read is the one with `state=all` (every record,
-    // archived included -- claunch-0ephi.9 made the page name it, because
-    // the list's default is `current` now). It is held until the test lets
-    // it go, so the check below can see the clusters drawn before the fleet
-    // has arrived (claunch-wbs0i: on a live daemon that read took 1.5-2.3 s
-    // and the whole page waited for it).
-    if (url.pathname === "/api/sessions" && url.searchParams.get("state") === "all" && !fleetReleased) {
+    // The page's fleet read is the candidates route, one status chip set per
+    // request. The first is held until the test lets it go, so the check
+    // below can see the clusters drawn before the fleet has arrived
+    // (claunch-wbs0i: on a live daemon the old whole-registry read took
+    // 1.5-2.3 s and the whole page waited for it).
+    if (url.pathname === "/api/megathreads/candidates" && !fleetReleased) {
       fleetHeld.push(() => server.emit("request", req, res));
       return;
     }
-    if (url.pathname === "/api/sessions") {
+    if (url.pathname === "/api/megathreads/candidates") {
       reads.sessions += 1;
-      // The fields the rail poll really sends: branch and issue, no `task`,
-      // and the two activity stamps the picker sorts by. `role` is left out
-      // on purpose — the real rail sends it empty on every live row
-      // (claunch-cn8v6), and the roster below is where it comes from.
-      return res.end(JSON.stringify({ sessions: [
-        { name: "s1", status: "idle", branch: "s1-log-format", project: "claunch",
-          created_at: "2026-01-01T00:00:00Z", last_activity_at: "2026-01-02T00:00:00Z",
-          briefing: { one_line: "로그 형식을 정한다", state: "working",
-            now: "flow_report로 랜딩 상태를 확인하는 중" } },
-        { name: "s2", status: "exited", paused_at: "2026-01-03T00:00:00Z",
-          issue: "claunch-cn8v6", branch: "s2-deploy", project: "claunch",
-          created_at: "2026-01-02T00:00:00Z", last_activity_at: "2026-01-03T00:00:00Z" },
-      ] }));
+      const words = (url.searchParams.get("status") || "running").split(",");
+      reads.candidates.push(words.join(","));
+      const sessions = words.flatMap((w) => FLEET[w] || []);
+      const mesh_of = {};
+      for (const row of sessions) if (ROSTER[row.name]) mesh_of[row.name] = ROSTER[row.name];
+      return res.end(JSON.stringify({ statuses: words, sessions, mesh_of, mesh_names: ["claunch"] }));
     }
-    // The two joins the picker makes: the mesh roster (role + mesh) and the
-    // v2 run each session drives.
-    if (url.pathname === "/api/mesh") {
-      reads.mesh += 1;
-      return res.end(JSON.stringify({ meshes: [{
-        name: "claunch", project: "claunch",
-        members: [{ session: "s1", role: "worker" }, { session: "s2", role: "reviewer" }],
-      }] }));
+    // The dashboard around the page polls these for its own rail; the mega
+    // thread page itself reads neither any more.
+    if (url.pathname === "/api/sessions" || url.pathname === "/api/mesh") {
+      reads.list.push(url.pathname + url.search);
+      return res.end(JSON.stringify({ sessions: [], meshes: [] }));
     }
     if (url.pathname === "/api/cflow2/rail") {
       reads.rail.push(url.search);
@@ -231,13 +239,14 @@ const server = http.createServer((req, res) => {
     assert.deepEqual(await page.$$eval(`${early} .mt-create-mesh option`, (els) => els.map((e) => e.value)),
       ["", "claunch", "-"], "the mesh select is filled in place");
     assert.deepEqual(await page.$$eval(`${early} .mt-create-role-opt`, (els) => els.map((e) => e.value)),
-      ["reviewer", "worker", "-"], "the role list is filled in place");
+      ["worker", "-"], "the role list is filled in place, from the running sessions read so far");
+    assert.deepEqual(reads.candidates, ["running"], "the panel opening on 실행 중 read that chip alone");
     await page.click(`${early} .mt-create-close`);
 
-    await page.waitForFunction(() => document.querySelectorAll("#megathreads-view .mt-add-session option").length === 2,
+    await page.waitForFunction(() => document.querySelectorAll("#megathreads-view .mt-add-session option").length === 1,
       null, { timeout: HARNESS_TIMEOUT });
     const joinable = await page.$$eval("#megathreads-view .mt-add-session option", (els) => els.map((e) => e.value));
-    assert.deepEqual(joinable.sort(), ["s1", "s2"]);
+    assert.deepEqual(joinable, ["s1"], "the add-member select offers the running sessions (th-48d96d)");
 
     // 2b. The create panel opens over the page, and its picker filters,
     //     sorts, counts the ticks and says what the create button will do
@@ -249,6 +258,11 @@ const server = http.createServer((req, res) => {
       (els) => els.map((e) => e.textContent));
     assert.deepEqual(await pickerNames(), ["s1"], "the running filter hides the paused s2");
     await page.click(`${picker} .mt-create-status-all`);
+    // 전체 reads the chips not read yet, once; the list fills when it lands.
+    await page.waitForFunction((sel) => document.querySelectorAll(`${sel} .mt-new-session-row`).length === 2,
+      picker, { timeout: HARNESS_TIMEOUT });
+    assert.deepEqual(reads.candidates, ["running", "hold,paused,killed,delayed,failed,archived"],
+      `전체 asked for the other chips in one read: ${JSON.stringify(reads.candidates)}`);
     // Newest activity first: s2 (01-03) before s1 (01-02).
     assert.deepEqual(await pickerNames(), ["s2", "s1"], "the default order is the newest activity");
     // The second line comes from fields the daemon really sends (branch,
@@ -507,6 +521,8 @@ const server = http.createServer((req, res) => {
     const notice = await page.textContent("#megathreads-view .mt-notice");
     assert.ok(notice.includes("s1") && notice.includes("전달됨"), notice);
 
+    assert.deepEqual(reads.list.filter((p) => p.includes("state=all")), [],
+      `nothing read every session record: ${JSON.stringify(reads.list)}`);
     assert.deepEqual(errors, [], "the page raised nothing");
     console.log("megathread_browser ok");
   } finally {
