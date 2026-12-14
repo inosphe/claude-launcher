@@ -384,9 +384,15 @@ def check_skills(profile_name: str = "") -> Tuple[List[str], List[str]]:
         from . import profile as profile_mod
 
         target = profile_mod.require_selector(profile_name)
-        harness = harnesses.get(lineage.effective_harness(target))
+        harness_name = lineage.effective_harness(target)
+        harness = harnesses.get(harness_name)
         assert harness is not None
-        skills_dir = harness.profile_home(target.config_dir) / "skills"
+        # The same helper the install writes through: agent and devin read
+        # their skills from a machine-wide home, and reading the profile home
+        # instead reported a finished install as 10 of 10 missing.
+        skills_dir = skills_home_for(
+            harness_name, harness.profile_home(target.config_dir)
+        ) / "skills"
         label = f"profile {target.name}"
     else:
         skills_dir = config.default_config_dir() / "skills"
@@ -622,16 +628,38 @@ def install_into_user() -> List[str]:
     )
 
 
+def skills_home_for(harness_name: str, home: Path) -> Path:
+    """The directory a harness reads its skills from, given its profile home.
+
+    One place, because two callers must agree on it: the install writes there
+    (:func:`_profile_lines`) and the check reads there (:func:`check_skills`).
+    ``agent`` and ``devin`` resolve their skills from a machine-wide home of
+    their own rather than from the profile, so a check that assumed the
+    profile home reported every skill missing on a profile that had just been
+    installed (claunch-r0z6w.1, found by the round-2 reviewer: 10 of 10
+    "missing" on ``agent`` and ``devin`` against a directory holding all 10).
+    """
+    if harness_name == "agent":
+        # Cursor Agent's profile home holds cli-config.json only; MCP servers
+        # and user skills are read from ~/.cursor whatever CURSOR_CONFIG_DIR
+        # says, so both go there.
+        return cursor_home()
+    if harness_name == "devin":
+        # Devin reads neither a profile child nor Claude Code's files, so the
+        # profile-scope targets are its own machine-wide home.
+        return devin_home()
+    return home
+
+
 def _profile_lines(profile: Profile) -> List[str]:
     """The profile-scoped writes, routed to the selected harness's home."""
     harness_name = lineage.effective_harness(profile)
     harness = harnesses.get(harness_name)
     assert harness is not None  # effective_harness validates the registry
     home = harness.profile_home(profile.config_dir)
-    # Skills normally live inside the harness's profile home. Devin has no
-    # per-profile home to put them in, so it overrides this below; keeping
-    # the default here means the other four branches are untouched.
-    skills_home = home
+    # Skills normally live inside the harness's profile home; agent and devin
+    # redirect it, and the check reads the same answer from the same helper.
+    skills_home = skills_home_for(harness_name, home)
     if harness_name == "codex":
         mcp_lines = _codex_mcp_lines(home)
         guard_lines: List[str] = []
@@ -639,20 +667,13 @@ def _profile_lines(profile: Profile) -> List[str]:
         mcp_lines = _json_mcp_lines(home)
         guard_lines = []
     elif harness_name == "agent":
-        # Cursor Agent's profile home holds cli-config.json only; MCP servers
-        # and user skills are read from ~/.cursor whatever CURSOR_CONFIG_DIR
-        # says, so both go there.
-        skills_home = cursor_home()
         mcp_lines = [
             f"{line} (machine-wide)" for line in _json_mcp_lines(skills_home)
         ]
         guard_lines = []
     elif harness_name == "devin":
-        # Devin reads neither a profile child nor Claude Code's files, so the
-        # profile-scope targets are its own machine-wide home. Its permission
-        # format is likewise unmeasured, so no gate guard is claimed.
+        # Its permission format is unmeasured, so no gate guard is claimed.
         mcp_lines = _devin_mcp_lines()
-        skills_home = devin_home()
         guard_lines = []
     elif harness_name == "pi":
         # Pi intentionally has no MCP client.  Skills remain useful for the
