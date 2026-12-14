@@ -255,7 +255,7 @@ def test_the_linux_reader_takes_the_parent_and_rss_from_stat(tmp_path):
         (tmp_path / str(pid) / "stat").write_text(_stat(pid, comm, ppid, pages))
     (tmp_path / "self").mkdir()
     snap = proc_memory._read_linux(str(tmp_path))
-    page = os.sysconf("SC_PAGE_SIZE")
+    page = proc_memory._PAGE
     assert snap[10] == ProcMem(10, 1, 1000 * page)
     assert snap[12] == ProcMem(12, 10, 2000 * page)
 
