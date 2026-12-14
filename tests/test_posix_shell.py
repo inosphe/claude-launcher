@@ -191,6 +191,53 @@ def test_a_stub_only_path_leaves_the_step_command_on_the_platform_shell(
     assert str(stub) not in str(command)
 
 
+def test_the_caller_without_an_env_is_the_request_not_the_process(
+        tmp_path, monkeypatch):
+    """A daemon serves many sessions: with no ``env`` given, the shell is chosen
+    by the caller's ``PATH``, not by the daemon's own (claunch-5d0ni.1).
+
+    ``cflow2.runtime.shell_command`` reads its override through
+    ``request_context.getenv(SHELL_ENV)`` with the comment "in the daemon it
+    comes from the request, not from the daemon's environment", and then calls
+    :func:`posix_shell.find_posix_bash` with no ``env``. Read straight from
+    ``os.environ`` that call answered with the daemon's PATH instead — a
+    session's step found whichever bash the daemon happened to have.
+    """
+    from claude_launcher import request_context as rc
+
+    monkeypatch.setattr(posix_shell.os, "name", "nt")
+    root = tmp_path / "Windows"
+    stub_dir = root / "System32"
+    _make(stub_dir / "bash.exe")
+    caller_dir = tmp_path / "caller" / "bin"
+    caller_shell = _make(caller_dir / "bash.exe")
+    daemon_dir = tmp_path / "daemon" / "bin"
+    daemon_shell = _make(daemon_dir / "bash.exe")
+
+    # The daemon's own process PATH: a *different* shell.
+    monkeypatch.setenv("SystemRoot", str(root))
+    monkeypatch.setenv("windir", str(root))
+    monkeypatch.setenv("PATH", os.pathsep.join([str(stub_dir), str(daemon_dir)]))
+
+    rc.set_mode(rc.DAEMON)
+    try:
+        ctx = rc.RequestContext(
+            session="s-a", cwd=str(tmp_path), connection_id="conn-s-a",
+            env={"SystemRoot": str(root), "windir": str(root),
+                 "PATH": os.pathsep.join([str(stub_dir), str(caller_dir)])})
+        with rc.bind(ctx):
+            assert posix_shell.find_posix_bash() == str(caller_shell)
+            assert posix_shell.stub_directories() == posix_shell.stub_directories(
+                ctx.env)
+    finally:
+        rc.set_mode(rc.PROCESS)
+
+    # An explicit env still wins over the bound request.
+    with rc.bind(ctx):
+        assert posix_shell.find_posix_bash({"PATH": str(daemon_dir),
+                                           "SystemRoot": str(root)}) == str(daemon_shell)
+
+
 def test_a_stub_before_the_real_shell_runs_the_real_shell(
         tmp_path, monkeypatch):
     """With the launcher first and Git for Windows after, the step command goes
