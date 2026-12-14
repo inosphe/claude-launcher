@@ -1378,3 +1378,68 @@ def test_there_is_no_approve_op():
     assert "approve" not in milestone_gds6.RECORDED_OPS
     import inspect
     assert '"approve"' not in inspect.getsource(milestone_gds6._run_op)
+
+
+# ------------------------------------------------- ui-drafts (claunch-ztjcy)
+# The fake answers in the shape gds6 a1775aa4 sends for GET /api/plane/ui-designs
+# (plane/src/ui-design.ts UiDesignDraft; server.ts builds url from the request Host).
+
+def _draft(ui_id, title, blocked_by, kinds=("scope",)):
+    path = f"/w/ws%20one/plane/#/ui-design?draft={ui_id}"
+    return {"ui_id": ui_id, "title": title, "kind": "판 중", "purpose": "p", "evidence": [],
+            "blocked_by": blocked_by, "source_kinds": list(kinds), "path": path,
+            "url": "http://127.0.0.1:8888" + path}
+
+
+UI_DESIGNS = {"ok": True, "requests": [], "ui_missing": [], "procedure": {},
+              "drafts": [_draft("lobby", "로비", ["s1", "s2"]),
+                         _draft("doc-only", "문서 줄만", [], kinds=("doc",)),
+                         _draft("sim-only", "sim 출처", ["s3"], kinds=("scope", "doc"))]}
+
+
+def test_ui_drafts_lists_only_blocked_drafts_with_public_links(fake):
+    fake.on("GET", "/api/plane/ui-designs", (200, UI_DESIGNS))
+    code, out, err = _go("ui-drafts", _planner(fake.url), public="https://relay.example/t")
+    assert code == 0 and err == []
+    got = json.loads(out[0])
+    assert got["count"] == 2 and got["unblocked_skipped"] == 1
+    assert got["drafts"][0] == {
+        "ui_id": "lobby", "draft_id": "lobby", "title": "로비", "blocked_by": ["s1", "s2"],
+        "url": "https://relay.example/t/w/ws%20one/plane/#/ui-design?draft=lobby"}
+    assert [d["ui_id"] for d in got["drafts"]] == ["lobby", "sim-only"]
+
+
+def test_ui_drafts_never_passes_on_the_servers_own_url(fake):
+    fake.on("GET", "/api/plane/ui-designs", (200, UI_DESIGNS))
+    code, out, err = _go("ui-drafts", _planner(fake.url), public="")
+    assert code == 0 and "공개 주소 미설정" in err[0]
+    assert all(d["url"] == "" for d in json.loads(out[0])["drafts"])
+    assert "127.0.0.1" not in out[0]
+
+
+def test_ui_drafts_with_nothing_blocked_is_an_empty_list(fake):
+    fake.on("GET", "/api/plane/ui-designs", (200, {"ok": True, "drafts": [_draft("a", "A", [])]}))
+    code, out, err = _go("ui-drafts", _planner(fake.url), public="")
+    assert (code, err) == (0, [])
+    assert json.loads(out[0])["drafts"] == []
+
+
+def test_ui_drafts_only_reads(fake):
+    fake.on("GET", "/api/plane/ui-designs", (200, UI_DESIGNS))
+    _go("ui-drafts", _planner(fake.url), public="")
+    assert fake.paths() == [("GET", "/api/plane/ui-designs")]
+
+
+def test_ui_drafts_maps_gds6_errors_to_the_exit_codes(fake):
+    fake.on("GET", "/api/plane/ui-designs", (500, {"error": "boom"}))
+    assert _go("ui-drafts", _planner(fake.url), public="")[0] == 1
+    assert _go("ui-drafts", _planner("http://127.0.0.1:1"), public="")[0] == 2
+
+
+def test_ui_drafts_reads_the_public_address_from_the_daemon_table(fake, monkeypatch):
+    from claude_launcher import store
+    monkeypatch.setattr(store, "daemon_config",
+                        lambda: {"fleet_planner_public": {fake.url: "https://relay.example/t"}})
+    fake.on("GET", "/api/plane/ui-designs", (200, UI_DESIGNS))
+    code, out, _ = _go("ui-drafts", _planner(fake.url))
+    assert json.loads(out[0])["drafts"][0]["url"].startswith("https://relay.example/t/w/")

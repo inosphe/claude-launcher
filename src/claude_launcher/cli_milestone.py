@@ -1109,7 +1109,8 @@ def register(sub) -> None:
              "JSON out; exit 10 the round moved since the preview), export (the milestone's spec yaml; "
              "gds6 reopens ended scopes of the milestone and records the export), "
              "pred-override (flip or remove a frame's predecessor: a dry run unless --apply; "
-             "revert --action <id> undoes one; exit 4 gds6 refused a predecessor cycle); "
+             "revert --action <id> undoes one; exit 4 gds6 refused a predecessor cycle), "
+            "ui-drafts (read only: the UI design request drafts that block a scope, as one JSON line); "
              "exit 0 ok, 1 refused, 2 unreachable, "
              "3 decision wait, 4 outside the milestone, 5 wait timed out, 6 open old run, "
              "7 retry needed (design, status, or wait: the run's last turn failed; the first line "
@@ -1122,7 +1123,7 @@ def register(sub) -> None:
              "answers a gds6 card; decision new --question <q> --option label=proposal (2 to 4) "
              "--rule <lineage id> --ref <where>: opens a card the scheduler raised")
     s.add_argument("op", choices=("scan", "design", "wait", "status", "packet", "retry", "export",
-                                  "pred-override", "decision", "reject"))
+                                  "pred-override", "decision", "reject", "ui-drafts"))
     # No choices= here: argparse (3.14) checks an omitted positional's string
     # default against choices too, so '' failed every other op with exit 2
     # (claunch-ypusp). The value is checked in _cmd_gds6 / _cmd_pred_override.

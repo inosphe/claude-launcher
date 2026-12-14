@@ -69,6 +69,7 @@ CONTRACT = (
     ("GET", re.compile(r"^/api/milestone-spec/[^/?#]+$")),
     ("POST", re.compile(r"^/api/plane/decisions/external$")),
     ("POST", re.compile(r"^/api/plane/decisions/[^/?#]+/resolve$")),
+    ("GET", re.compile(r"^/api/plane/ui-designs$")),
 )
 
 #: Exit code of ``spec`` when gds6 answers 409 (the milestone cannot be
@@ -538,6 +539,46 @@ def packet(conn: dict, run_id: str, out: Out, *, opener=planner_http._open,
     return EXIT["ok"]
 
 
+def _public_for(server: str) -> str:
+    """The public address ``daemon.fleet_planner_public`` names for a planner
+    server, ``""`` when none is set (the Fleet panel's rule, fleet_status)."""
+    from . import store
+    table = store.daemon_config().get("fleet_planner_public") or {}
+    if not isinstance(table, dict):
+        return ""
+    return str(table.get(server) or table.get(server.rstrip("/")) or "")
+
+
+def ui_drafts(conn: dict, out: Out, err: Out, *, public: str = "", opener=planner_http._open,
+              timeout: float = CALL_TIMEOUT) -> int:
+    """``GET /api/plane/ui-designs`` -- the UI design request drafts gds6 computes
+    on each read (gds6-0qw1.62), as one JSON line. Reads only; nothing is written.
+
+    Only a draft with a non-empty ``blocked_by`` is listed: the same set gds6's
+    menu badge and banner count (a draft from a document line alone blocks no
+    scope). ``url`` is the draft's ``path`` under ``public``; with no public
+    address it is ``""`` -- gds6 builds its own ``url`` from the Host header the
+    call used, which can be the internal address, so that field is not passed on.
+    """
+    r = _call(conn, "GET", "/api/plane/ui-designs", opener=opener, timeout=timeout)
+    rows = [d for d in (r.get("drafts") or []) if isinstance(d, dict)]
+    drafts = []
+    for d in rows:
+        blocked = [str(b) for b in (d.get("blocked_by") or [])]
+        if not blocked:
+            continue
+        ui_id = str(d.get("ui_id") or "")
+        drafts.append({"ui_id": ui_id, "draft_id": ui_id, "title": str(d.get("title") or ui_id),
+                       "url": planner_http.public_path(public, str(d.get("path") or "")),
+                       "blocked_by": blocked})
+    if drafts and not public:
+        err("공개 주소 미설정 — 시작 링크를 내지 않는다(daemon.fleet_planner_public)")
+    out(json.dumps({"op": "ui-drafts", "count": len(drafts), "drafts": drafts,
+                    "unblocked_skipped": len(rows) - len(drafts)},
+                   ensure_ascii=False, sort_keys=True))
+    return EXIT["ok"]
+
+
 def _request_id(*parts: str) -> str:
     """An idempotence key from the call's own inputs: the same answer or the
     same new question sent again carries the same key, so gds6 replays it."""
@@ -837,7 +878,7 @@ def _run_op(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
         need = {"scan": ("branch",), "design": ("frame", "branch"),
                 "wait": ("run",), "status": ("run",), "packet": ("run",),
                 "retry": ("run",), "export": (), "decision": (),
-                "reject": ("run", "feedback")}[op]
+                "reject": ("run", "feedback"), "ui-drafts": ()}[op]
         missing = [k for k in need if not opts.get(k)]
         if missing:
             raise Usage(f"{op} needs " + ", ".join(f"--{k}" for k in missing))
@@ -850,6 +891,9 @@ def _run_op(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
                           drop_unincluded=bool(opts.get("drop_unincluded")), opener=opener)
         if op == "decision":
             return decision(opts.get("sub") or "", conn, opts, out, err, opener=opener)
+        if op == "ui-drafts":
+            public = opts["public"] if "public" in opts else _public_for(conn["server"])
+            return ui_drafts(conn, out, err, public=public, opener=opener)
         if op in ("scan", "design"):
             tree = where(opts.get("root") or "", opts.get("remote") or "",
                          (opts.get("sha") or "").strip())
