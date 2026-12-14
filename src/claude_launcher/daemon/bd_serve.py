@@ -46,6 +46,7 @@ import logging
 import os
 import queue
 import select
+import selectors
 import signal
 import subprocess
 import threading
@@ -157,6 +158,16 @@ WEDGE_DUMP_PREFIX = "bd-serve-wedge-"
 WEDGE_DUMP_KEEP = 5
 WEDGE_DUMP_MAX_BYTES = 256 * 1024
 
+#: How long the ``/proc`` snapshot of a stuck serve may take before the
+#: restart goes ahead with whatever was read (claunch-qc7oq). The snapshot is
+#: the evidence a SIGQUIT that yields nothing still leaves behind, and it must
+#: not hold up the recovery it precedes.
+WEDGE_SNAPSHOT_BUDGET = 1.0
+
+#: What the snapshot may contribute to the dump file. The dump as a whole is
+#: still cut at :data:`WEDGE_DUMP_MAX_BYTES`.
+WEDGE_SNAPSHOT_MAX_BYTES = 64 * 1024
+
 #: What one stderr line may contribute before it is cut. A child that prints a
 #: single enormous line must not turn into an enormous write.
 LOG_LINE_MAX = 4096
@@ -211,6 +222,9 @@ class ServeDrain:
         #: both; :meth:`ServeManager._exit_reason` finds the drain by it rather
         #: than by comparing stream identity (two children may share none).
         self.proc = None
+        #: Why the reader stopped on an error ("" while it runs or after a
+        #: clean stop). See :meth:`_died`.
+        self.error = ""
         #: Lines held in memory, newest last, capped. A start that FAILS
         #: reports upstream's sentence from here after the pipe is gone
         #: (:meth:`ServeManager._exit_reason`).
@@ -245,16 +259,38 @@ class ServeDrain:
             handle = open(self._path, "a", encoding="utf-8", errors="replace")
         except OSError:
             handle = None
+        # A selector, not ``select.select``: ``select()`` refuses any
+        # descriptor numbered FD_SETSIZE (1024) or more with ValueError, and a
+        # daemon holding a thousand sockets hands every new child a pipe above
+        # that line. The loop then ended on its first turn, nothing read the
+        # serve's stderr again, and every board's log stopped growing on the
+        # same day -- including the goroutine dump SIGQUIT writes there
+        # (claunch-qc7oq). ``DefaultSelector`` is epoll/kqueue/poll, with no
+        # such limit.
+        sel = None
+        try:
+            sel = selectors.DefaultSelector()
+            sel.register(fd, selectors.EVENT_READ)
+        except (OSError, ValueError) as exc:
+            self._died(f"cannot watch the pipe (fd {fd}): {exc!r}")
+            if sel is not None:
+                with contextlib.suppress(Exception):
+                    sel.close()
+            if handle is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    handle.close()
+            return
         try:
             buf = b""
             while True:
-                # ``select`` instead of a blocking read: it returns at least
+                # A timed wait instead of a blocking read: it returns at least
                 # every POLL seconds, so ``stop`` is a flag the loop reads and
                 # no thread has to close a file another thread is blocked on
                 # (closing an ``io`` object under a blocked read deadlocks).
                 try:
-                    ready, _, _ = select.select([fd], [], [], POLL)
-                except (OSError, ValueError):
+                    ready = sel.select(POLL)
+                except (OSError, ValueError) as exc:
+                    self._died(f"waiting on the pipe (fd {fd}) failed: {exc!r}")
                     break
                 if not ready:
                     # NOTHING ARRIVED THIS TURN. Only now may a stop take
@@ -290,12 +326,27 @@ class ServeDrain:
                         written = 0
             if buf.strip():
                 self._emit(buf, handle)
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            self._died(f"reading the pipe (fd {fd}) failed: {exc!r}")
         finally:
+            with contextlib.suppress(Exception):
+                sel.close()
             if handle is not None:
                 with contextlib.suppress(OSError, ValueError):
                     handle.close()
+
+    def _died(self, why: str) -> None:
+        """Say that this drain stopped reading while its child may still run.
+
+        A drain that ends on an error leaves the child's stderr pipe with no
+        reader: the log stops, a SIGQUIT dump is lost, and a child that keeps
+        writing blocks once the pipe is full. That ended silently before
+        (claunch-qc7oq), so the log that would show it was the one that
+        stopped. ``self.error`` keeps the reason for the manager to read.
+        """
+        self.error = why
+        log.warning("bd serve: the stderr drain for %s stopped: %s; the serve's "
+                    "stderr has no reader from here on", self._path, why)
 
     def _emit(self, raw, handle):
         """Record one line and append it to the log; returns the handle."""
@@ -684,8 +735,15 @@ class ServeManager:
         ready_timeout: float = READY_TIMEOUT,
         send_quit: Optional[Callable[[int], bool]] = None,
         identity: Optional[Callable[[dict, Path], str]] = None,
+        snapshot: Optional[Callable[[int, int], str]] = None,
     ) -> None:
         self._spawn = spawn or _popen_serve
+        #: ``(pid, pgid) -> the /proc state of a stuck serve's group`` as text,
+        #: "" where there is nothing to read. Injected for tests, whose pids
+        #: are fake; the shipped value is :func:`_proc_snapshot`
+        #: (claunch-qc7oq).
+        self._snapshot = snapshot or (lambda pid, pgid: _proc_snapshot(
+            pid, pgid, self._binary))
         #: ``(record, beads_dir) -> why the answering serve the record names
         #: is NOT this daemon's to adopt; "" when it is``. Injected for tests,
         #: whose records name fake pids; the shipped value is
@@ -1232,50 +1290,101 @@ class ServeManager:
             self._recovering.add(board)
             self._recovered_at[board] = now
             pid = state.pid
+            pgid = state.pgid or pid
         try:
             beads_dir = self._dirs.get(board) or Path(ref.db).parent
-            dump = self._dump_threads(beads_dir, pid)
+            try:
+                dump, why = self._dump_threads(beads_dir, pid, pgid)
+            except Exception as exc:  # noqa: BLE001 -- the restart comes first
+                # The dump is evidence for later; the restart is what the
+                # board needs now, so no failure while collecting it may
+                # stand in the way (claunch-qc7oq).
+                dump, why = None, f"the dump step raised {exc!r}"
+            if dump and not why:
+                taken = f"thread dump {dump}"
+            elif dump:
+                taken = f"process snapshot {dump}; thread dump not taken ({why})"
+            else:
+                taken = f"thread dump not taken ({why})"
             log.warning(
                 "bd serve: board %s did not answer within its read limit; "
-                "thread dump %s; restarting it", board,
-                dump if dump else "not taken")
+                "%s; restarting it", board, taken)
             state = self.restart(board, ref)
             return "restarted" if state.state == "running" else "failed"
         finally:
             with self._lock:
                 self._recovering.discard(board)
 
-    def _dump_threads(self, beads_dir: Path, pid: int) -> Optional[Path]:
-        """SIGQUIT ``pid``, collect what reached the serve log, write it to a
-        file beside the board; ``None`` when no dump was taken."""
+    def _dump_threads(self, beads_dir: Path, pid: int,
+                      pgid: int = 0) -> "tuple[Optional[Path], str]":
+        """Collect what a stuck serve can still tell, before it is restarted.
+
+        Answers ``(file, why)``: the file written beside the board (``None``
+        when nothing was collected) and why there is no goroutine dump in it
+        (``""`` when there is). Each way a dump goes missing gets its own
+        sentence, because the log line that reports it is the only record of
+        which one happened (claunch-qc7oq: six recoveries on one board all
+        said "not taken", and nothing told a SIGQUIT that was never sent from
+        one that was sent and answered by nothing).
+
+        Two sources, in this order:
+
+        1. **A /proc snapshot of the serve's group** (:func:`_proc_snapshot`)
+           -- read FIRST, because SIGQUIT makes Go print and exit, and the
+           process the snapshot describes would be gone.
+        2. **The goroutine dump** SIGQUIT makes ``bd`` write to stderr, which
+           the drain keeps in the serve log.
+
+        Either one alone is still written: a snapshot with no dump says where
+        the threads were waiting, and that is what the stall's own issue
+        (claunch-dbrdd) has had none of.
+        """
         logfile = log_path(beads_dir)
+        try:
+            snap = self._snapshot(pid, pgid or pid) or ""
+        except Exception as exc:  # noqa: BLE001 -- evidence, never a blocker
+            snap = f"(process snapshot failed: {exc!r})\n"
         try:
             before = logfile.stat().st_size
         except OSError:
             before = 0
+        text, why = "", ""
         try:
-            if not self._send_quit(pid):
-                return None
+            sent = self._send_quit(pid)
         except OSError as exc:
-            log.warning("bd serve: cannot signal pid %s for a dump: %s", pid, exc)
-            return None
-        text = ""
-        now = self._clock()
-        deadline = now + WEDGE_DUMP_WAIT
-        changed_at = now
-        while True:
-            seen = _log_tail_since(logfile, before)
+            sent, why = False, f"signalling pid {pid} failed: {exc}"
+        if not sent and not why:
+            why = _quit_refusal(pid, self._binary)
+        if sent:
             now = self._clock()
-            if seen != text:
-                text, changed_at = seen, now
-            # Done when the dump has started and then stopped growing (Go
-            # exits after writing it), or when the wait is used up.
-            if ("goroutine" in text and now - changed_at >= WEDGE_DUMP_QUIET) \
-                    or now >= deadline:
-                break
-            self._sleep(0.05)
-        if not text.strip():
-            return None
+            deadline = now + WEDGE_DUMP_WAIT
+            changed_at = now
+            while True:
+                seen = _log_tail_since(logfile, before)
+                now = self._clock()
+                if seen != text:
+                    text, changed_at = seen, now
+                # Done when the dump has started and then stopped growing (Go
+                # exits after writing it), or when the wait is used up.
+                if ("goroutine" in text and now - changed_at >= WEDGE_DUMP_QUIET) \
+                        or now >= deadline:
+                    break
+                self._sleep(0.05)
+            if not text.strip():
+                why = (f"SIGQUIT sent to pid {pid}; nothing reached {logfile} "
+                       f"within {WEDGE_DUMP_WAIT:g}s")
+            elif "goroutine" not in text:
+                why = (f"SIGQUIT sent to pid {pid}; the log grew by "
+                       f"{len(text)} chars with no goroutine line")
+        body = ""
+        if snap.strip():
+            body += "# process snapshot (before SIGQUIT)\n" + snap
+            if not body.endswith("\n"):
+                body += "\n"
+        if text.strip():
+            body += ("\n# serve log after SIGQUIT\n" if body else "") + text
+        if not body.strip():
+            return None, why
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         target = Path(beads_dir) / f"{WEDGE_DUMP_PREFIX}{stamp}.txt"
         try:
@@ -1284,7 +1393,7 @@ class ServeManager:
             # endings. ``write_text``'s default translation would turn every
             # ``\n`` of an existing ``\r\n`` into another ``\r\n`` on Windows
             # and the dump would hold ``\r\r\n`` (claunch-67um8).
-            target.write_text(text[:WEDGE_DUMP_MAX_BYTES], encoding="utf-8",
+            target.write_text(body[:WEDGE_DUMP_MAX_BYTES], encoding="utf-8",
                               newline="")
             old = sorted(Path(beads_dir).glob(WEDGE_DUMP_PREFIX + "*.txt"))
             for stale in old[:-WEDGE_DUMP_KEEP]:
@@ -1292,8 +1401,8 @@ class ServeManager:
                     stale.unlink()
         except OSError as exc:
             log.warning("bd serve: cannot write the thread dump %s: %s", target, exc)
-            return None
-        return target
+            return None, (why + "; " if why else "") + f"cannot write {target}: {exc}"
+        return target, why
 
     def adopt(
         self, board: str, ref: beads_db.BoardRef, url: Optional[str] = None,
@@ -1656,6 +1765,154 @@ def _send_quit_to_serve(pid: int, binary: str) -> bool:
     except ProcessLookupError:
         return False
     return True
+
+
+def _quit_refusal(pid: int, binary: str) -> str:
+    """Why :func:`_send_quit_to_serve` did not signal ``pid``, in one line.
+
+    The line names what was read, so a log that says the signal was refused
+    also says what the pid turned out to be (claunch-qc7oq).
+    """
+    if getattr(signal, "SIGQUIT", None) is None:
+        return "SIGQUIT not sent: this platform has no SIGQUIT"
+    if pid <= 0:
+        return f"SIGQUIT not sent: no pid ({pid})"
+    argv = _proc_cmdline(pid)
+    if not argv:
+        return f"SIGQUIT not sent: pid {pid} has no readable command line (gone?)"
+    if not _is_bd_serve(argv, binary):
+        return (f"SIGQUIT not sent: pid {pid} is not '{os.path.basename(binary)} "
+                f"serve' (cmdline {' '.join(argv)[:300]!r})")
+    return f"SIGQUIT not sent to pid {pid}"
+
+
+def _proc_snapshot(pid: int, pgid: int, binary: str, *,
+                   budget: float = WEDGE_SNAPSHOT_BUDGET,
+                   clock: Callable[[], float] = time.monotonic) -> str:
+    """What ``/proc`` says about a stuck serve's process group, as text.
+
+    For each process of group ``pgid`` (the serve and its ``bd
+    db-proxy-child``): its command line, the signal masks from ``status``
+    (whether ``bd`` catches SIGQUIT itself is one of the questions a missing
+    dump raises), and per thread its state and the kernel function it waits
+    in (``wchan``); then the TCP states of the sockets it holds. Every read
+    is world-readable for a process of the same user; nothing here needs
+    root, signals anything, or writes.
+
+    Bounded twice: it stops reading after ``budget`` seconds and keeps at most
+    :data:`WEDGE_SNAPSHOT_MAX_BYTES`. "" where there is no ``/proc`` (Windows,
+    macOS) or the pid is not the serve -- a pid reused by something else is
+    not described (claunch-qc7oq).
+    """
+    if not os.path.isdir("/proc"):
+        return ""
+    argv = _proc_cmdline(pid)
+    if not argv or not _looks_like_serve(argv, binary):
+        return ""
+    deadline = clock() + budget
+    out: list = []
+    size = 0
+
+    def put(line: str) -> bool:
+        nonlocal size
+        if size >= WEDGE_SNAPSHOT_MAX_BYTES:
+            return False
+        out.append(line)
+        size += len(line) + 1
+        return True
+
+    members = [pid]
+    for other in _proc_pids():
+        if clock() >= deadline:
+            put("(snapshot budget used up while listing the group)")
+            break
+        if other == pid:
+            continue
+        stat = _proc_stat(other)
+        if stat is not None and stat[1] == pgid:
+            members.append(other)
+    put(f"group {pgid}: pids {' '.join(str(m) for m in members)}")
+    inodes: Dict[str, int] = {}
+    for member in members:
+        if clock() >= deadline:
+            put("(snapshot budget used up)")
+            break
+        cmd = _proc_cmdline(member) or []
+        put(f"\npid {member}: {' '.join(cmd)[:300]}")
+        status = _read_small(f"/proc/{member}/status")
+        for line in status.splitlines():
+            if line.split(":", 1)[0] in ("State", "Threads", "SigBlk", "SigIgn",
+                                         "SigCgt", "VmRSS"):
+                put("  " + line.strip())
+        try:
+            tids = sorted(int(t) for t in os.listdir(f"/proc/{member}/task")
+                          if t.isdigit())
+        except OSError:
+            tids = []
+        for tid in tids:
+            if clock() >= deadline:
+                put("  (snapshot budget used up in the thread list)")
+                break
+            stat = _read_small(f"/proc/{member}/task/{tid}/stat")
+            state = stat[stat.rindex(")") + 2:].split(" ", 1)[0] if ")" in stat else "?"
+            wchan = _read_small(f"/proc/{member}/task/{tid}/wchan").strip() or "-"
+            if not put(f"  thread {tid}: state {state} wchan {wchan}"):
+                break
+        try:
+            fds = os.listdir(f"/proc/{member}/fd")
+        except OSError:
+            fds = []
+        put(f"  fds {len(fds)}")
+        for fd in fds:
+            try:
+                target = os.readlink(f"/proc/{member}/fd/{fd}")
+            except OSError:
+                continue
+            if target.startswith("socket:["):
+                inodes[target[8:-1]] = member
+    if inodes and clock() < deadline:
+        states: Dict[str, int] = {}
+        for table in ("tcp", "tcp6"):
+            for line in _read_small(f"/proc/{pid}/net/{table}").splitlines()[1:]:
+                parts = line.split()
+                if len(parts) > 9 and parts[9] in inodes:
+                    name = _TCP_STATES.get(parts[3], parts[3])
+                    states[name] = states.get(name, 0) + 1
+        put("\ntcp sockets held: " + (", ".join(
+            f"{k} {v}" for k, v in sorted(states.items())) or "none"))
+    text = "\n".join(out) + "\n"
+    return text[:WEDGE_SNAPSHOT_MAX_BYTES]
+
+
+#: ``/proc/net/tcp`` state codes, by their kernel names.
+_TCP_STATES = {
+    "01": "ESTABLISHED", "02": "SYN_SENT", "03": "SYN_RECV", "04": "FIN_WAIT1",
+    "05": "FIN_WAIT2", "06": "TIME_WAIT", "07": "CLOSE", "08": "CLOSE_WAIT",
+    "09": "LAST_ACK", "0A": "LISTEN", "0B": "CLOSING",
+}
+
+
+def _read_small(path: str, limit: int = 16384) -> str:
+    """At most ``limit`` bytes of a ``/proc`` file as text; "" if unread."""
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(limit).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _looks_like_serve(argv, binary: str) -> bool:
+    """Whether ``argv`` is a ``bd serve`` worth describing: what
+    :func:`_is_bd_serve` accepts, or any argument named after the binary
+    followed somewhere by ``serve`` (a wrapper such as ``node .../bd.js
+    serve``). Looser than the signal check on purpose -- reading /proc
+    changes nothing, signalling does."""
+    if _is_bd_serve(argv, binary):
+        return True
+    name = os.path.basename(binary)
+    names = [os.path.basename(a) for a in argv]
+    return "serve" in argv and any(
+        n == name or n.startswith(name + ".") for n in names)
 
 
 def _log_tail_since(path: Path, offset: int) -> str:
