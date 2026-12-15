@@ -101,7 +101,7 @@ def test_override_dir_inside_repo_is_registered_relative(tmp_path, monkeypatch):
 
     worktree.create(repo, "x")
 
-    assert "/wt/deep/" in _exclude_lines(repo)
+    assert f"/wt/deep/{repo.name}/" in _exclude_lines(repo)
     assert "/.claude/worktrees/" not in _exclude_lines(repo)
     assert runtime_state._dirty_paths(repo, head) == []
 
@@ -122,7 +122,7 @@ def test_override_dir_outside_repo_leaves_exclude_alone(tmp_path, monkeypatch):
 
     wt = worktree.create(repo, "x")
 
-    assert wt.path.parent == tmp_path / "elsewhere"
+    assert wt.path.parent == tmp_path / "elsewhere" / repo.name   # I15
     assert (repo / ".git" / "info" / "exclude").read_text(encoding="utf-8") == before
 
 

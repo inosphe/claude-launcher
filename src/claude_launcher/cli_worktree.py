@@ -53,6 +53,7 @@ import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
 from . import daemon_client
@@ -561,6 +562,63 @@ def _cmd_prune(args: argparse.Namespace) -> int:
     return EXIT_REFUSED if failed else EXIT_OK
 
 
+def info_of(path: str) -> dict:
+    """What ``claunch worktree info`` reports for the checkout holding
+    ``path``: its creation record (:func:`worktree.creation_summary`) and how
+    many ``??`` files its snapshot holds. ``{"path", "error"}`` when ``path``
+    is no linked checkout claunch can read."""
+    here = Path(os.path.abspath(path))
+    for candidate in (here, *here.parents):
+        if (candidate / ".git").is_file():
+            snap = worktree_mod.read_snapshot(candidate)
+            return {
+                "path": str(candidate),
+                "branch": worktree_mod.current_branch(candidate),
+                "create": worktree_mod.creation_summary(candidate),
+                "snapshot": {"taken_at": snap.get("taken_at", ""),
+                             "untracked": len(snap.get("entries") or [])} if snap else {},
+            }
+    return {"path": str(here), "error": "not inside a linked worktree"}
+
+
+def _cmd_info(args: argparse.Namespace) -> int:
+    found = info_of(args.path)
+    if args.json:
+        print(json.dumps(found, indent=2))
+        return EXIT_REFUSED if found.get("error") else EXIT_OK
+    if found.get("error"):
+        print(f"{found['path']}: {found['error']}", file=sys.stderr)
+        return EXIT_REFUSED
+    c = found["create"]
+    print(found["path"])
+    print(f"  branch:   {found['branch'] or '(detached)'}")
+    if not c:
+        print("  created:  no creation record (not made by claunch, or made before records)")
+        return EXIT_OK
+    print(f"  method:   {c.get('mode') or '?'}" + (f" ({c['why']})" if c.get("why") else ""))
+    print(f"  purpose:  {c.get('purpose', '?')}   owner: {c.get('owner') or '?'}   "
+          f"created: {c.get('created_at', '?')}")
+    if "total" in c:
+        print(f"  files:    {c['total']} (CoW: {c.get('cow', 0)}, fallback: {c.get('fallback', 0)}, "
+              f"errors: {c.get('errors', 0)})")
+    if c.get("read_tree"):
+        print(f"  read-tree: {c['read_tree']}")
+    if c.get("restored"):
+        print(f"  restored to HEAD: {c['restored']} tracked file(s)")
+    for step in c.get("post_steps") or []:
+        print(f"  post_steps[{step.get('index')}] {step.get('type')}"
+              f"{' (' + step['name'] + ')' if step.get('name') else ''}: {step.get('status')}"
+              f"{' -- ' + step['detail'] if step.get('detail') else ''}")
+    snap = found["snapshot"]
+    if snap:
+        print(f"  snapshot: {snap['untracked']} untracked file(s) at {snap['taken_at']}")
+    for w in c.get("warnings") or []:
+        print(f"  warning:  {w}")
+    if c.get("error"):
+        print(f"  error:    {c['error']}")
+    return EXIT_OK
+
+
 def register(sub) -> None:
     p = sub.add_parser(
         "worktree",
@@ -585,6 +643,15 @@ def register(sub) -> None:
                         help="skip the file/inode count (it walks every checkout)")
     p_list.add_argument("--json", action="store_true", help="dump rows as JSON")
     p_list.set_defaults(func=_cmd_list)
+
+    p_info = wsub.add_parser(
+        "info",
+        help="how one checkout was made: method, copy counts, warnings, post steps",
+    )
+    p_info.add_argument("path", nargs="?", default=".",
+                        help="the checkout, or a directory inside it (default: here)")
+    p_info.add_argument("--json", action="store_true", help="dump it as JSON")
+    p_info.set_defaults(func=_cmd_info)
 
     p_prune = wsub.add_parser(
         "prune",

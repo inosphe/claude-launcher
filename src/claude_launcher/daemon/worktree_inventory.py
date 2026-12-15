@@ -363,8 +363,13 @@ def default_bases(root: str) -> List[str]:
     reason for existing is the ones the page cannot see) -- those are real
     linked worktrees of the same repository, made by tools that cut into
     ``$CLAUNCH_SCRATCH`` rather than by :mod:`claude_launcher.worktree`.
+
+    Plus, while checkouts made before I15 remain, an absolute
+    ``CLAUNCH_WORKTREE_DIR`` read the old way (the value itself, not
+    ``<value>/<repo name>``): :func:`worktree.legacy_bases`.
     """
-    return [str(worktree_mod.worktrees_dir(Path(root)))]
+    return [str(worktree_mod.worktrees_dir(Path(root))),
+            *(str(p) for p in worktree_mod.legacy_bases(Path(root)))]
 
 
 def _name_in(path: str, bases: List[str]) -> Optional[str]:
@@ -431,6 +436,9 @@ def list_repo(root: str, sessions: List[dict],
             "created_at": created_at(path),
             # How claunch made it ("cow", "git", ...); "" when unrecorded.
             "create_mode": worktree_mod.created_mode(Path(path)),
+            # What its creation record says beyond the mode (a2): purpose,
+            # owner, copy counts, warnings, post steps, error; {} when none.
+            "create": worktree_mod.creation_summary(Path(path)),
             "sessions": joined,
             "state": _state(joined),
         })

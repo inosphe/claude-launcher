@@ -42,17 +42,21 @@ bare checkout" is not something to find out from the disk meter.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import secrets
+import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple, Union
 
-from . import herdr
+from . import herdr, worktree_clone
 from claude_launcher import request_context
 
 #: Where worktrees are created, relative to the repository root. The same path
@@ -137,9 +141,48 @@ BLOCK_CLONE_FILESYSTEMS = frozenset({"ReFS"})
 #: How a new checkout will be made, as :func:`creation_mode` reports it.
 MODE_GIT = "git"                    # git worktree add: tracked files only
 MODE_HOOK = "hook"                  # the repository's own command
-MODE_COW = "cow"                    # that command, block-cloning on ReFS
+MODE_COW = "cow"                    # block-cloned on ReFS (clone: or a cow hook)
+MODE_FULL_COPY = "full_copy"        # clone: with allow_full_copy, no block cloning
 MODE_COW_UNAVAILABLE = "cow-unavailable"  # declared cow, but cannot clone here
 MODE_INVALID = "invalid"            # the config is broken; creating fails
+
+#: What a checkout is for (``create(purpose=...)``). The purpose picks the
+#: short subdirectory of the worktrees root a default path goes in, and which
+#: ``post_steps`` run. ``session`` keeps the flat ``<root>/<name>`` layout every
+#: existing checkout has, so they are still found and reused.
+PURPOSE_SESSION = "session"
+PURPOSE_SCOPE = "scope"
+PURPOSE_INTEGRATION = "integration"
+PURPOSE_TEMP = "temp"
+PURPOSES = (PURPOSE_SESSION, PURPOSE_SCOPE, PURPOSE_INTEGRATION, PURPOSE_TEMP)
+PURPOSE_DIRS = {PURPOSE_SCOPE: "sc", PURPOSE_INTEGRATION: "in", PURPOSE_TEMP: "t"}
+
+#: The purposes a post step runs for when it names none: every one but
+#: ``temp``, whose checkouts are throwaway verification trees.
+DEFAULT_STEP_PURPOSES = (PURPOSE_SESSION, PURPOSE_SCOPE, PURPOSE_INTEGRATION)
+
+#: ue-setup's spec file, read (with a warning) when ``.claunch/worktree.yaml``
+#: declares neither ``clone:`` nor ``create:``.
+LEGACY_SPEC = Path(".cow-worktree-spec.yaml")
+
+#: Beside :data:`CREATE_RECORD`: the ``??`` files of a new checkout once its
+#: post steps ran, with what to compare them by (:func:`_snapshot`).
+CREATE_SNAPSHOT = "claunch-snapshot.json"
+
+#: Files larger than this are snapshotted by size and mtime only, no sha1.
+SNAPSHOT_HASH_LIMIT = 64 * 1024 * 1024
+
+#: A snapshot that takes longer than this many seconds says so in warnings.
+SNAPSHOT_SLOW_SECONDS = 30.0
+
+#: In ``<CLAUNCH_WORKTREE_DIR>/<repo name>/``: which repository owns that
+#: directory, so two clones with one name do not share it (:func:`worktree_root`).
+REPO_MARK = ".claunch-repo"
+
+#: The longest path (characters) a checkout's files may have; ``None`` where
+#: no limit is checked. Windows MAX_PATH is 260 including the terminator, and
+#: build tools (UBT, MSVC) are held to it whatever ``core.longpaths`` says.
+PATH_LIMIT: Optional[int] = 259 if os.name == "nt" else None
 
 
 class WorktreeError(Exception):
@@ -649,12 +692,111 @@ def spawn_choice(value: object) -> str:
 # creating
 # --------------------------------------------------------------------------- #
 def worktrees_dir(root: Path) -> Path:
-    """Directory holding this repository's launcher worktrees."""
+    """Directory holding this repository's launcher worktrees (I15): the one
+    root every checkout -- session, scope, integration, temp -- is made under.
+    See :func:`worktree_root` for how it is decided and what it warns about."""
+    return worktree_root(root)[0]
+
+
+def _override_root() -> Optional[Path]:
     override = os.environ.get(WORKTREE_DIR_ENV)  # mcp-env: process-global worktree root override, one value per process
-    if override:
-        expanded = Path(override).expanduser()
-        return expanded if expanded.is_absolute() else root / expanded
-    return root / WORKTREES_SUBDIR
+    return Path(override).expanduser() if override else None
+
+
+def _repo_identity(root: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(root)))
+
+
+def _read_mark(directory: Path) -> Optional[str]:
+    try:
+        return (directory / REPO_MARK).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def _repo_dir(base: Path, root: Path) -> Path:
+    """``<base>/<repo name>``, or ``<base>/<repo name>-<hash>`` when another
+    repository of the same name already owns the first (its :data:`REPO_MARK`
+    names another root). Read-only: :func:`_claim_repo_dir` writes the mark."""
+    plain = base / root.name
+    mark = _read_mark(plain)
+    if mark is None or mark == _repo_identity(root):
+        return plain
+    digest = hashlib.sha1(_repo_identity(root).encode("utf-8")).hexdigest()[:6]
+    return base / f"{root.name}-{digest}"
+
+
+def _claim_repo_dir(directory: Path, root: Path) -> Path:
+    """Write the owner mark of ``directory`` if nobody has (``O_EXCL``, so two
+    repositories creating their first checkout at once cannot both win), and
+    return the directory this repository ends up with."""
+    directory.mkdir(parents=True, exist_ok=True)
+    ident = _repo_identity(root)
+    try:
+        fd = os.open(str(directory / REPO_MARK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        if _read_mark(directory) == ident:
+            return directory
+        other = _repo_dir(directory.parent, root)
+        if other == directory:  # the mark is unreadable: do not share it
+            raise WorktreeError(f"{directory / REPO_MARK} exists but cannot be read")
+        return _claim_repo_dir(other, root)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(ident + "\n")
+    return directory
+
+
+def _block_clone_target(root: Path) -> bool:
+    """Whether new checkouts of ``root`` are meant to be block clones: it
+    declares ``clone:`` (or a ``cow: true`` hook) and sits on a volume that
+    can block-clone."""
+    cfg = load_config(root)
+    wants = cfg.kind == "clone" or (cfg.hook is not None and cfg.hook.cow)
+    return wants and volume_filesystem(root) in BLOCK_CLONE_FILESYSTEMS
+
+
+def worktree_root(root: Path) -> Tuple[Path, List[str]]:
+    """The worktrees root of ``root`` and the warnings deciding it raised.
+
+    * ``CLAUNCH_WORKTREE_DIR`` unset: ``<repo>/.claude/worktrees``.
+    * relative: under the repository root, as before.
+    * absolute: ``<value>/<repo name>/`` (a name another repository already
+      owns gets a hash suffix, :func:`_repo_dir`). When that is on another
+      volume and the repository is a block-clone target, the default is used
+      instead and a warning says so -- a clone cannot cross volumes.
+    """
+    default = root / WORKTREES_SUBDIR
+    override = _override_root()
+    if override is None:
+        return default, []
+    if not override.is_absolute():
+        return root / override, []
+    base = _repo_dir(override, root)
+    if _same_volume(root, base) is False and _block_clone_target(root):
+        return default, [
+            f"{WORKTREE_DIR_ENV}={override} is on another volume than {root}, "
+            f"which block-clones: using {default} so the checkout can share blocks"
+        ]
+    return base, []
+
+
+def legacy_bases(root: Path) -> List[Path]:
+    """Roots a launcher worktree of ``root`` may still sit in from before
+    I15: an absolute ``CLAUNCH_WORKTREE_DIR`` used to be taken as is."""
+    override = _override_root()
+    if override is None or not override.is_absolute():
+        return []
+    current = worktrees_dir(root)
+    return [] if _same_path(override, current) else [override]
+
+
+def checkout_path(root: Path, name: str, purpose: str = PURPOSE_SESSION) -> Path:
+    """Where :func:`create` puts the checkout ``name`` for ``purpose`` when
+    the caller names no path: ``<root>/<name>`` for a session,
+    ``<root>/<sc|in|t>/<name>`` for the rest."""
+    base = worktrees_dir(root)
+    sub = PURPOSE_DIRS.get(purpose)
+    return base / sub / name if sub else base / name
 
 
 def exclude_pattern(root: Path, directory: Path) -> Optional[str]:
@@ -718,44 +860,51 @@ def hide_worktrees(root: Path) -> bool:
         return False
 
 
-def load_create_hook(root: Path) -> Tuple[Optional[CreateHook], str]:
-    """The repository's create hook, and why it could not be read.
+@dataclass
+class WorktreeConfig:
+    """A repository's worktree settings, read by :func:`load_config`.
 
-    ``(None, "")`` when ``.claunch/worktree.yaml`` is absent or has no
-    ``create:`` -- the ordinary case, and ``git worktree add`` makes the
-    checkout. ``(None, reason)`` when the file is there but unusable: a
-    repository that asked for its own command must not silently get a bare
-    checkout instead, so :func:`create` refuses on it and the pickers say so.
+    ``kind`` is ``"clone"`` (a ``clone:`` block, or the legacy spec file),
+    ``"create"`` (a ``create:`` hook) or ``""`` (neither: ``git worktree
+    add``). ``error`` set means creating must refuse (I4: both declared, or a
+    block that does not parse)."""
 
-    The file::
+    kind: str = ""
+    hook: Optional[CreateHook] = None
+    spec: Optional[worktree_clone.CloneSpec] = None
+    #: Characters added to the longest tracked path in the I16 length check.
+    #: The check sees tracked paths only; build products sit deeper
+    #: (shelter-zero-2: 153 vs 128), and this key is how a repository covers
+    #: that difference. No default but 0 in code (I5).
+    path_margin: int = 0
+    error: str = ""
+    warnings: List[str] = field(default_factory=list)
+    #: The file the clone spec came from (``.claunch/worktree.yaml`` or the
+    #: legacy spec), for messages.
+    source: str = ""
 
-        create:
-          command: [pwsh, -NoProfile, -File, tools/cow-worktree.ps1]
-          timeout: 1800   # seconds, optional
-          cow: true       # the command block-clones; optional
 
-    ``command`` is an argv list, run from the repository root. It must leave a
-    worktree of this repository registered at ``$CLAUNCH_WT_PATH`` on the
-    branch ``$CLAUNCH_WT_BRANCH`` (see :func:`_run_create_hook`).
-    """
-    path = root / CREATE_CONFIG
+def _read_yaml(path: Path) -> Tuple[Optional[dict], str]:
+    """``(mapping, "")``, ``(None, "")`` when absent, ``(None, reason)``."""
+    rel = path.name if path.name == LEGACY_SPEC.name else CREATE_CONFIG.as_posix()
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None, ""
     except OSError as exc:
-        return None, f"cannot read {CREATE_CONFIG.as_posix()}: {exc}"
+        return None, f"cannot read {rel}: {exc}"
     import yaml
 
     try:
         data = yaml.safe_load(text) or {}
     except yaml.YAMLError as exc:
-        return None, f"{CREATE_CONFIG.as_posix()} is not valid YAML: {exc}"
+        return None, f"{rel} is not valid YAML: {exc}"
     if not isinstance(data, dict):
-        return None, f"{CREATE_CONFIG.as_posix()} must be a mapping"
-    spec = data.get("create")
-    if spec is None:
-        return None, ""
+        return None, f"{rel} must be a mapping"
+    return data, ""
+
+
+def _parse_hook(spec: object) -> Tuple[Optional[CreateHook], str]:
     where = f"{CREATE_CONFIG.as_posix()}: create"
     if not isinstance(spec, dict):
         return None, f"{where} must be a mapping"
@@ -771,6 +920,106 @@ def load_create_hook(root: Path) -> Tuple[Optional[CreateHook], str]:
     if not isinstance(cow, bool):
         return None, f"{where}.cow must be true or false"
     return CreateHook(command=list(command), timeout=float(timeout), cow=cow), ""
+
+
+def _parse_clone(data: object, where: str) -> Tuple[Optional[worktree_clone.CloneSpec], str]:
+    try:
+        spec = worktree_clone.CloneSpec.from_mapping(data)  # type: ignore[arg-type]
+    except worktree_clone.SpecError as exc:
+        return None, f"{where}: {exc}"
+    for i, step in enumerate(spec.post_steps):
+        purposes = step.get("purposes")
+        if purposes is None:
+            continue
+        if (not isinstance(purposes, list) or not purposes
+                or not all(isinstance(p, str) and p in PURPOSES for p in purposes)):
+            return None, (f"{where}: post_steps[{i}].purposes must be a non-empty list of "
+                          f"{', '.join(PURPOSES)}")
+    return spec, ""
+
+
+def load_config(root: Path) -> WorktreeConfig:
+    """The repository's worktree settings (``.claunch/worktree.yaml``).
+
+    ::
+
+        clone:                 # claunch makes the checkout itself (worktree_clone)
+          exclude: [.vs]
+          post_steps:
+            - type: shell
+              command: npx tsc
+              purposes: [session, scope]   # default: session, scope, integration
+        path_margin: 25        # optional, see WorktreeConfig.path_margin
+
+    or a ``create:`` hook (:func:`load_create_hook`) -- never both (I4). When
+    the file declares neither and ue-setup's ``.cow-worktree-spec.yaml`` is
+    there, that file is read as the ``clone:`` block (its ``version`` key
+    dropped) with a warning to move it.
+    """
+    cfg = WorktreeConfig()
+    data, error = _read_yaml(root / CREATE_CONFIG)
+    if error:
+        cfg.error = error
+        return cfg
+    data = data or {}
+    margin = data.get("path_margin", 0)
+    if isinstance(margin, bool) or not isinstance(margin, int) or margin < 0:
+        cfg.error = f"{CREATE_CONFIG.as_posix()}: path_margin must be a whole number >= 0"
+        return cfg
+    cfg.path_margin = margin
+    has_clone, has_create = "clone" in data, data.get("create") is not None
+    if has_clone and has_create:
+        cfg.error = (f"{CREATE_CONFIG.as_posix()} declares both clone: and create: -- "
+                     "a repository makes its checkouts one way; keep one of them")
+        return cfg
+    if has_create:
+        cfg.kind = "create"
+        cfg.hook, cfg.error = _parse_hook(data["create"])
+        return cfg
+    if has_clone:
+        cfg.kind, cfg.source = "clone", CREATE_CONFIG.as_posix()
+        cfg.spec, cfg.error = _parse_clone(data["clone"], f"{cfg.source}: clone")
+        return cfg
+    legacy, error = _read_yaml(root / LEGACY_SPEC)
+    if error:
+        cfg.error = error
+        return cfg
+    if legacy is None:
+        return cfg
+    legacy.pop("version", None)
+    cfg.kind, cfg.source = "clone", LEGACY_SPEC.as_posix()
+    cfg.spec, cfg.error = _parse_clone(legacy, cfg.source)
+    cfg.warnings.append(
+        f"{LEGACY_SPEC.as_posix()} is deprecated: move its rules under clone: in "
+        f"{CREATE_CONFIG.as_posix()}"
+    )
+    return cfg
+
+
+def load_create_hook(root: Path) -> Tuple[Optional[CreateHook], str]:
+    """The repository's create hook, and why it could not be read.
+
+    ``(None, "")`` when ``.claunch/worktree.yaml`` is absent or has no
+    ``create:`` -- the ordinary case. ``(None, reason)`` when the file is
+    there but unusable (including ``clone:`` and ``create:`` both declared,
+    I4): a repository that asked for its own command must not silently get a
+    bare checkout instead, so :func:`create` refuses on it and the pickers say so.
+
+    The file::
+
+        create:
+          command: [pwsh, -NoProfile, -File, tools/cow-worktree.ps1]
+          timeout: 1800   # seconds, optional
+          cow: true       # the command block-clones; optional
+
+    ``command`` is an argv list, run from the repository root. It must leave a
+    worktree of this repository registered at ``$CLAUNCH_WT_PATH`` on the
+    branch ``$CLAUNCH_WT_BRANCH`` (see :func:`_run_create_hook`).
+    """
+    cfg = load_config(root)
+    if cfg.error:
+        return None, cfg.error
+    return cfg.hook, ""
 
 
 def _existing_ancestor(path: Path) -> Path:
@@ -837,7 +1086,8 @@ def creation_mode(root: Path) -> dict:
     ("copy-on-write: block-cloned on ReFS by ..."); the rest are the facts it
     was decided from.
     """
-    hook, error = load_create_hook(root)
+    cfg = load_config(root)
+    hook, error = cfg.hook, cfg.error
     target = worktrees_dir(root)
     filesystem = volume_filesystem(target)
     same = _same_volume(root, target)
@@ -846,6 +1096,18 @@ def creation_mode(root: Path) -> dict:
     if error:
         mode = MODE_INVALID
         summary = f"{error} -- creating a worktree will fail until it is fixed"
+    elif cfg.kind == "clone" and cfg.spec is not None:
+        choice = worktree_clone.choose(root, target, cfg.spec)
+        mode = choice.method
+        if not choice.ok:
+            mode = MODE_INVALID
+            summary = f"{choice.refused} -- creating a worktree will fail here"
+        elif choice.method == worktree_clone.COW:
+            summary = f"block-cloned on {filesystem or 'ReFS'} by claunch ({cfg.source})"
+        elif choice.method == worktree_clone.FULL_COPY:
+            summary = f"every file copied by claunch, no block cloning: {choice.why}"
+        else:
+            summary = f"git worktree add, then untracked and ignored files copied: {choice.why}"
     elif hook is None:
         mode = MODE_GIT
         summary = ("tracked files only (no create hook in "
@@ -869,7 +1131,8 @@ def creation_mode(root: Path) -> dict:
         "summary": summary,
         "cow": mode == MODE_COW,
         "command": list(hook.command) if hook else [],
-        "config": (root / CREATE_CONFIG).as_posix() if (hook or error) else "",
+        "config": ((root / (cfg.source or CREATE_CONFIG)).as_posix()
+                   if (hook or error or cfg.kind) else ""),
         "filesystem": filesystem,
         "same_volume": same,
         "block_clone": block_clone,
@@ -906,22 +1169,6 @@ def _write_record(path: Path, record: dict) -> None:
         pass
 
 
-def _record_creation(path: Path, mode: str, hook: Optional[CreateHook],
-                     warnings: Sequence[str] = ()) -> None:
-    """Note on the checkout how it was made, and what its create hook warned
-    about (:func:`hook_warnings`). The hook's own run already wrote the
-    warnings (:func:`_run_create_hook`); they are written again here because
-    this write replaces the whole record."""
-    record = {
-        "mode": mode,
-        "command": list(hook.command) if hook else [],
-        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-    }
-    if warnings:
-        record["warnings"] = list(warnings)
-    _write_record(path, record)
-
-
 def _read_record(path: Path) -> dict:
     """The creation record of the checkout at ``path``; ``{}`` when it has
     none or it cannot be read."""
@@ -933,6 +1180,20 @@ def _read_record(path: Path) -> dict:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+#: The creation record fields :func:`creation_summary` hands on.
+SUMMARY_FIELDS = ("mode", "purpose", "owner", "scope", "created_at", "why", "total", "cow",
+                  "fallback", "errors", "restored", "read_tree", "untracked", "warnings",
+                  "post_steps", "error")
+
+
+def creation_summary(path: Path) -> dict:
+    """The checkout's creation record, reduced to :data:`SUMMARY_FIELDS`
+    (what the Worktrees list and ``claunch worktree info`` show); ``{}``
+    for a checkout without one."""
+    record = _read_record(path)
+    return {k: record[k] for k in SUMMARY_FIELDS if k in record}
 
 
 def created_mode(path: Path) -> str:
@@ -1090,7 +1351,257 @@ def _run_create_hook(
     return warnings
 
 
-def create(root: Path, name: str, *, start: str = "") -> Worktree:
+def _git_admin(cwd: Path) -> Optional[Path]:
+    """``git rev-parse --git-dir`` of ``cwd``, absolute."""
+    done = _git(["rev-parse", "--path-format=absolute", "--git-dir"], cwd=str(cwd),
+                timeout=_READ_TIMEOUT)
+    out = (done.stdout or "").strip()
+    return Path(out) if done.returncode == 0 and out else None
+
+
+def _head_commit(cwd: Path) -> str:
+    done = _git(["rev-parse", "--verify", "-q", "HEAD"], cwd=str(cwd), timeout=_READ_TIMEOUT)
+    return (done.stdout or "").strip() if done.returncode == 0 else ""
+
+
+def _longest_tracked(root: Path) -> int:
+    done = _git(["ls-files", "-z"], cwd=str(root))
+    if done.returncode != 0:
+        return 0
+    return max((len(p) for p in (done.stdout or "").split("\0") if p), default=0)
+
+
+def check_path_length(root: Path, dest: Path, margin: int = 0) -> List[str]:
+    """I16: refuse, before anything is made, a checkout whose files would not
+    fit :data:`PATH_LIMIT`; warn when they fit only without ``margin``.
+
+    The length is ``len(dest) + 1 + the longest tracked path``. Build products
+    are not tracked and sit deeper (shelter-zero-2: 153 characters against
+    128 tracked), so the check alone does not see them: ``path_margin`` in
+    ``.claunch/worktree.yaml`` is the key that covers that difference.
+    Returns the warnings; raises :class:`WorktreeError` over the limit.
+    """
+    limit = PATH_LIMIT
+    if limit is None:
+        return []
+    prefix = len(os.path.abspath(str(dest))) + 1
+    total = prefix + _longest_tracked(root)
+    if total > limit:
+        raise WorktreeError(
+            f"{dest} is too deep: its longest tracked file would be {total} characters, "
+            f"over the {limit}-character path limit -- set a shorter "
+            f"{WORKTREE_DIR_ENV} or a shorter name"
+        )
+    if margin and total + margin > limit:
+        return [
+            f"path length: the longest tracked file in {dest} is {total} characters; "
+            f"with path_margin {margin} (room for untracked build products, which this "
+            f"check does not see) it is over the {limit}-character limit"
+        ]
+    return []
+
+
+def _worktree_add(root: Path, dest: Path, name: str, *, start: str, detach: bool,
+                  reused_branch: bool, no_checkout: bool) -> None:
+    args = ["worktree", "add"] + (["--no-checkout"] if no_checkout else [])
+    if detach:
+        args += ["--detach", str(dest), start or "HEAD"]
+    elif reused_branch:
+        args += [str(dest), name]
+    else:
+        args += ["-b", name, str(dest), *([start] if start else [])]
+    done = _git(args, cwd=str(root))
+    if done.returncode != 0:
+        # git writes its progress line ("Preparing worktree ...") to
+        # stderr ahead of the refusal, and some failures leave stdout as
+        # the only place with a reason, so keep both and the exit status.
+        parts = [(done.stderr or "").strip(), (done.stdout or "").strip()]
+        detail = "\n".join(p for p in parts if p)
+        raise WorktreeError(f"git worktree add failed (exit {done.returncode}): {detail}")
+
+
+def _tracked_changes(dest: Path) -> List[str]:
+    """Tracked paths of ``dest`` whose index (column 1) or working tree
+    (column 2) differs from HEAD, conflict stages included."""
+    done = _git(["status", "--porcelain=v1", "-z", "--untracked-files=no", "--no-renames"],
+                cwd=str(dest))
+    if done.returncode != 0:
+        raise WorktreeError(f"git status failed in {dest}: {(done.stderr or '').strip()}")
+    return [e[3:] for e in (done.stdout or "").split("\0")
+            if len(e) > 3 and e[:2] not in ("??", "!!") and e[:2] != "  "]
+
+
+def _restore(dest: Path, paths: List[str]) -> str:
+    """Put ``paths`` back to HEAD in index and working tree; ``""`` or why not."""
+    done = subprocess.run(
+        ["git", "restore", "--source=HEAD", "--staged", "--worktree",
+         "--pathspec-from-file=-", "--pathspec-file-nul"],
+        cwd=str(dest), input="\0".join(paths), capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+    )
+    return "" if done.returncode == 0 else (done.stderr or done.stdout or "").strip()
+
+
+def _post_check(dest: Path, *, revert: bool) -> Tuple[int, List[str]]:
+    """The checkout must stand on its start commit: a clone copies the
+    source's working tree (and its index), so the source's staged changes,
+    uncommitted edits and conflict stages come along. With ``revert`` they
+    are put back to HEAD; a create hook's checkout is only checked (the hook
+    may change tracked files on purpose). Returns ``(reverted, warnings)``."""
+    changed = _tracked_changes(dest)
+    if not changed:
+        return 0, []
+    if not revert:
+        return 0, [f"{len(changed)} tracked file(s) differ from HEAD after the create hook "
+                   f"(first: {changed[0]}); left as the hook made them"]
+    warnings: List[str] = []
+    error = _restore(dest, changed)
+    if error:
+        warnings.append(f"restoring {len(changed)} tracked file(s) to HEAD failed: {error}")
+    left = _tracked_changes(dest)
+    reverted = len(changed) - len(left)
+    if reverted:
+        warnings.append(f"{reverted} tracked file(s) came from the source differing from HEAD "
+                        "and were restored to HEAD (they no longer share blocks)")
+    if left:
+        warnings.append(f"{len(left)} tracked file(s) still differ from HEAD (first: {left[0]})")
+    return reverted, warnings
+
+
+def _snapshot(dest: Path) -> Tuple[List[dict], List[str]]:
+    """The ``??`` files of ``dest`` with what to compare them by, read in
+    ``dest``: size, mtime_ns and -- up to :data:`SNAPSHOT_HASH_LIMIT` -- sha1.
+    A path under a link is recorded without being read."""
+    started = time.monotonic()
+    done = _git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=str(dest))
+    if done.returncode != 0:
+        return [], [f"snapshot: git status failed: {(done.stderr or '').strip()}"]
+    entries: List[dict] = []
+    for e in (done.stdout or "").split("\0"):
+        if not e.startswith("?? "):
+            continue
+        rel = e[3:]
+        item: dict = {"path": rel}
+        parent = str(Path(rel).parent)
+        if parent not in ("", ".") and worktree_clone.links.link_on_path(dest, parent) is not None:
+            item["via_link"] = True
+            entries.append(item)
+            continue
+        full = dest / rel
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue
+        item["size"], item["mtime_ns"] = st.st_size, st.st_mtime_ns
+        if worktree_clone.links.classify(full, st) in (worktree_clone.links.DIR_LINK,
+                                                        worktree_clone.links.FILE_LINK):
+            item["link"] = True
+        elif st.st_size <= SNAPSHOT_HASH_LIMIT:
+            h = hashlib.sha1()
+            try:
+                with open(full, "rb") as fh:
+                    for block in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(block)
+                item["sha1"] = h.hexdigest()
+            except OSError:
+                pass
+        entries.append(item)
+    warnings = []
+    spent = time.monotonic() - started
+    if spent > SNAPSHOT_SLOW_SECONDS:
+        warnings.append(f"snapshot of {len(entries)} untracked file(s) took {spent:.0f}s")
+    return entries, warnings
+
+
+def _write_snapshot(path: Path, entries: List[dict]) -> None:
+    admin = _admin_dir(path)
+    if admin is None:
+        return
+    try:
+        (admin / CREATE_SNAPSHOT).write_text(json.dumps({
+            "taken_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "entries": entries,
+        }), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def read_snapshot(path: Path) -> dict:
+    """The ``??`` snapshot :func:`create` took of the checkout at ``path``;
+    ``{}`` when there is none."""
+    admin = _admin_dir(path)
+    if admin is None:
+        return {}
+    try:
+        data = json.loads((admin / CREATE_SNAPSHOT).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _steps_for(spec: "worktree_clone.CloneSpec", purpose: str) -> List[dict]:
+    return [s for s in spec.post_steps
+            if purpose in (s.get("purposes") or DEFAULT_STEP_PURPOSES)]
+
+
+def _make_cloned(root: Path, dest: Path, name: str, cfg: WorktreeConfig,
+                 choice: "worktree_clone.Choice", record: dict, *, start: str,
+                 detach: bool, reused_branch: bool) -> None:
+    """``clone:`` order (I14): ``worktree add [--no-checkout]`` -> clone() ->
+    (cow/full_copy) the source index copied over the new one -> ``read-tree
+    -mu HEAD`` when the new HEAD is another commit than the source's
+    (ue-setup compared branch names; at one commit the only difference is
+    the source's staged changes, which :func:`_post_check` puts back to
+    HEAD) -> ``checkout -f`` when that fails. Fills ``record``; a failed copy
+    leaves the checkout in place and raises with its path."""
+    spec = cfg.spec
+    assert spec is not None
+    _worktree_add(root, dest, name, start=start, detach=detach,
+                  reused_branch=reused_branch, no_checkout=not choice.checkout)
+    try:
+        res = worktree_clone.clone(root, dest, spec, choice=choice)
+    except worktree_clone.CloneError as exc:
+        res = worktree_clone.CloneResult(choice.method, choice.why, error=str(exc))
+    record.update({"why": res.why, "total": res.total, "cow": res.cow,
+                   "fallback": res.fallback, "errors": res.errors})
+    record["warnings"].extend(res.warnings)
+    if res.error:
+        record["error"] = f"copy failed: {res.error}"
+        raise WorktreeError(f"{record['error']} -- the checkout at {dest} is left in place "
+                            "(registered, owner recorded) for removal")
+    if choice.method == worktree_clone.GIT:
+        return
+    source_admin, new_admin = _git_admin(root), _admin_dir(dest)
+    copied = False
+    if source_admin is not None and new_admin is not None and (source_admin / "index").is_file():
+        shutil.copy2(source_admin / "index", new_admin / "index")
+        copied = True
+    if copied and _head_commit(dest) == _head_commit(root):
+        record["read_tree"] = "skipped (same commit as the source)"
+        return
+    # The copied index carries the source files' stat data; a copy has new
+    # ctimes (git for Windows compares them), so read-tree would find every
+    # entry "not uptodate" and refuse. A refresh re-reads only the files whose
+    # stat differs and writes the index, never the working tree (I14).
+    _git(["update-index", "-q", "--refresh"], cwd=str(dest))
+    done = _git(["read-tree", "-mu", "HEAD"], cwd=str(dest))
+    if done.returncode == 0:
+        record["read_tree"] = "ran"
+        return
+    why = (done.stderr or done.stdout or "").strip()
+    forced = _git(["checkout", "-f"], cwd=str(dest))
+    record["read_tree"] = "failed; checkout -f"
+    record["warnings"].append(
+        f"read-tree -mu HEAD failed ({why}); checkout -f rewrote the tracked files, "
+        "so they no longer share blocks with the source"
+        + ("" if forced.returncode == 0 else
+           f"; checkout -f failed too: {(forced.stderr or '').strip()}")
+    )
+
+
+def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = None,
+           detach: bool = False, purpose: str = PURPOSE_SESSION,
+           owner: Optional[str] = None) -> Worktree:
     """Create -- or reuse -- the worktree ``name`` of the repository at ``root``.
 
     Reuse is deliberate: ``--worktree=review`` a second time should return to
@@ -1103,59 +1614,125 @@ def create(root: Path, name: str, *, start: str = "") -> Worktree:
     on its own branch, the way a stacked pull request begins on the one
     below it, names that branch here. Ignored when the branch already
     exists: a branch that has history is checked out as it stands.
+    ``detach`` makes a checkout on ``start`` (or HEAD) without a branch.
 
-    A new checkout is made by the repository's create hook when it has one
-    (:func:`load_create_hook`) and by ``git worktree add`` otherwise; either
-    way the checkout is stamped with how (:func:`created_mode`).
+    Where: ``path`` when the caller names one (never moved, I6), otherwise
+    :func:`checkout_path` for ``purpose`` under :func:`worktrees_dir` (I15).
+    Before anything is made the path length is checked (I16).
+
+    How (:func:`load_config`): a ``create:`` hook runs the repository's
+    command; a ``clone:`` block has claunch copy the source tree itself
+    (:func:`_make_cloned`, then the ``post_steps`` for ``purpose``); neither
+    is ``git worktree add``. Every new checkout is then held to its start
+    commit (:func:`_post_check`, before the post steps, whose changes are
+    meant), snapshotted (:func:`_snapshot`, after them) and stamped with a
+    creation record (owner, purpose, method, counts, warnings, post steps,
+    error) that :func:`created_mode` and ``claunch worktree info`` read.
     """
+    if purpose not in PURPOSES:
+        raise WorktreeError(f"purpose must be one of {', '.join(PURPOSES)}, not {purpose!r}")
+    if not name and purpose == PURPOSE_TEMP:
+        name = secrets.token_hex(3)
     name = validate_name(name)
-    path = worktrees_dir(root) / name
-    hide_worktrees(root)
-    if path.exists():
-        if not _registered(root, path):
+    explicit = path is not None
+    location_warnings: List[str] = []
+    if explicit:
+        dest = base = Path(os.path.abspath(str(path)))
+    else:
+        base, location_warnings = worktree_root(root)
+        sub = PURPOSE_DIRS.get(purpose)
+        dest = base / sub / name if sub else base / name
+        hide_worktrees(root)
+    if dest.exists():
+        if not _registered(root, dest):
             raise WorktreeError(
-                f"{path} already exists and is not a worktree of this repository"
+                f"{dest} already exists and is not a worktree of this repository"
             )
         return Worktree(
-            path=path, name=name, branch=current_branch(path) or name, created=False,
-            create_mode=created_mode(path),
+            path=dest, name=name, branch=current_branch(dest) or name, created=False,
+            create_mode=created_mode(dest),
         )
-    hook, error = load_create_hook(root)
-    if error:
-        raise WorktreeError(error)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    cfg = load_config(root)
+    if cfg.error:
+        raise WorktreeError(cfg.error)
+    warnings = list(cfg.warnings) + location_warnings
+    if not explicit and base != root / WORKTREES_SUBDIR and _override_root() is not None \
+            and _override_root().is_absolute():
+        # <CLAUNCH_WORKTREE_DIR>/<repo name>: mark it as this repository's,
+        # or move to the hashed name when another repository got there first.
+        owned = _claim_repo_dir(base, root)
+        if owned != base:
+            dest = owned / dest.relative_to(base)
+            if dest.exists():
+                raise WorktreeError(f"{dest} already exists")
+    warnings += check_path_length(root, dest, cfg.path_margin)
+    choice = None
+    if cfg.kind == "clone":
+        assert cfg.spec is not None
+        choice = worktree_clone.choose(root, dest, cfg.spec)
+        if not choice.ok:
+            raise WorktreeError(choice.refused)
+    dest.parent.mkdir(parents=True, exist_ok=True)
     # An existing branch is checked out as it stands (resuming named work); a
     # new one is cut from HEAD, or from `start` when the caller named one.
     # `git worktree add` refuses either if the branch is checked out somewhere
     # else, which is the refusal we want.
-    reused_branch = _branch_exists(root, name)
-    warnings: List[str] = []
-    if hook is not None:
-        mode = creation_mode(root)["mode"]
-        warnings = _run_create_hook(root, hook, path, name,
-                                    new_branch=not reused_branch, start=start)
-    else:
-        mode = MODE_GIT
-        args = (
-            ["worktree", "add", str(path), name]
-            if reused_branch
-            else ["worktree", "add", "-b", name, str(path), *([start] if start else [])]
-        )
-        done = _git(args, cwd=str(root))
-        if done.returncode != 0:
-            # git writes its progress line ("Preparing worktree ...") to
-            # stderr ahead of the refusal, and some failures leave stdout as
-            # the only place with a reason, so keep both and the exit status.
-            parts = [(done.stderr or "").strip(), (done.stdout or "").strip()]
-            detail = "\n".join(p for p in parts if p)
-            raise WorktreeError(
-                f"git worktree add failed (exit {done.returncode}): {detail}"
-            )
-    _record_creation(path, mode, hook, warnings)
-    inherit_mcp_approval(root, path)
+    reused_branch = not detach and _branch_exists(root, name)
+    record: dict = {
+        "mode": "",
+        "command": [],
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "purpose": purpose,
+        "owner": owner if owner is not None else os.environ.get(SESSION_ENV, ""),
+        "path_explicit": explicit,
+        "warnings": warnings,
+    }
+    if purpose == PURPOSE_SCOPE:
+        record["scope"] = name
+    hook = cfg.hook
+    try:
+        if cfg.kind == "clone":
+            assert choice is not None
+            record["mode"] = choice.method
+            _make_cloned(root, dest, name, cfg, choice, record, start=start,
+                         detach=detach, reused_branch=reused_branch)
+        elif hook is not None:
+            record["mode"] = creation_mode(root)["mode"]
+            record["command"] = list(hook.command)
+            warnings.extend(_run_create_hook(root, hook, dest, name,
+                                             new_branch=not reused_branch, start=start))
+        else:
+            record["mode"] = MODE_GIT
+            _worktree_add(root, dest, name, start=start, detach=detach,
+                          reused_branch=reused_branch, no_checkout=False)
+        record["restored"], checked = _post_check(dest, revert=hook is None)
+        warnings.extend(checked)
+        if cfg.kind == "clone" and cfg.spec is not None:
+            outcomes = worktree_clone.run_post_steps(_steps_for(cfg.spec, purpose), root, dest)
+            record["post_steps"] = [o.to_json() for o in outcomes]
+            failed = [o for o in outcomes if o.status == "failed"]
+            warnings.extend(f"{o.label}: {o.detail}" for o in failed)
+            stopped = [o for o in failed if o.required]
+            if stopped:
+                record["error"] = f"required {stopped[0].label} failed: {stopped[0].detail}"
+                raise WorktreeError(f"{record['error']} -- the checkout at {dest} is left "
+                                    "in place (registered, owner recorded) for removal")
+        entries, snap_warnings = _snapshot(dest)
+        warnings.extend(snap_warnings)
+        _write_snapshot(dest, entries)
+        record["untracked"] = len(entries)
+    except Exception as exc:
+        record.setdefault("error", str(exc))
+        raise
+    finally:
+        if not record["warnings"]:
+            del record["warnings"]  # the record without warnings reads as before
+        if _admin_dir(dest) is not None:
+            _write_record(dest, record)
+    inherit_mcp_approval(root, dest)
     return Worktree(
-        path=path, name=name, branch=current_branch(path) or name, created=True,
-        create_mode=mode,
+        path=dest, name=name, branch=current_branch(dest) or ("" if detach else name),
+        created=True, create_mode=record["mode"],
         # Only a branch this call cut started at ``start``; a branch that
         # already existed was checked out as it stands (claunch-lf9ks.1.1).
         cut_from="" if reused_branch else start,
@@ -1689,6 +2266,7 @@ MODE_WORDS = {
     MODE_GIT: "git worktree add",
     MODE_HOOK: "create hook",
     MODE_COW: "copy-on-write",
+    MODE_FULL_COPY: "full copy: no block cloning",
     MODE_COW_UNAVAILABLE: "full copy: copy-on-write unavailable",
     MODE_INVALID: "create config error",
 }

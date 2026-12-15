@@ -194,7 +194,8 @@ def test_the_directory_is_relocatable_by_env_and_refused_when_taken(
     elsewhere = tmp_path / "trees"
     monkeypatch.setenv(worktree.WORKTREE_DIR_ENV, str(elsewhere))
     wt = worktree.resolve(str(repo), "moved")
-    assert wt.path == elsewhere / "moved"
+    # I15: an absolute override holds one directory per repository
+    assert wt.path == elsewhere / repo.name / "moved"
 
 
 def test_a_failed_worktree_add_reports_stderr_stdout_and_exit_status(
