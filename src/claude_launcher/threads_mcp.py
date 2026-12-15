@@ -108,9 +108,10 @@ INSTRUCTIONS = """\
 Session threads (thread_* tools): answer a "[claunch thread th-... ]" block
 with thread_reply there, in markdown. thread_ask asks a simple question or
 posts a cflow run gate (qa_ask is for the QA pane); thread_topic states the
-thread's subject; thread_work_report posts a work list as a card. When the
-user must act now, alert them in a thread (each message there is a dashboard
-notice). Guide: 'mcp-threads' pack.
+thread's subject; thread_work_report posts a work list as a card;
+thread_shell_request posts a shell proposal the user must accept as a card.
+When the user must act now, alert them in a thread (each message there is a
+dashboard notice). Guide: 'mcp-threads' pack.
 """
 
 _TID = {"thread_id": {"type": "string", "description": "thread id (th-xxxxxx)"}}
@@ -398,6 +399,29 @@ TOOLS = [
                        "required": ["title", "state"]}},
          **_FULL},
          "required": ["items"]}},
+    {"name": "thread_shell_request",
+     "description": "Ask the user to run input in your session's shell, as a card in a thread (claunch-ontps). "
+                    "A proposal made with shell_suggest only waits in your session's CLI pane, which the "
+                    "user may not have open; this posts it where the user reads you -- every thread "
+                    "message is a dashboard notice -- and the card carries the input, your reason and "
+                    "accept / reject buttons that act on the same proposal (only the user's accept types "
+                    "it, as in the CLI pane). Give 'text' (and 'why') to propose and post in one call, or "
+                    "'suggestion' to post a proposal you already made. Give 'thread_id' to post in a "
+                    "thread whose topic this belongs to, or 'thread_title' to open a new one. 'lead' is "
+                    "your own line above the card (what it is for). The card reads the proposal's state "
+                    "when drawn, so it shows when the user has decided; withdraw with shell_withdraw.",
+     "inputSchema": {"type": "object", "properties": {
+         **_TID,
+         "thread_title": {"type": "string",
+                          "description": "instead of thread_id: open a new thread with this title and post "
+                                         "the card as its first message"},
+         "text": {"type": "string",
+                  "description": "the exact input to run; it is proposed first (as shell_suggest)"},
+         "why": {"type": "string", "description": "why you need it, one sentence (shown on the card)"},
+         "suggestion": {"type": "string",
+                        "description": "instead of text: a pending proposal of yours (sh-xxxxxx)"},
+         "lead": {"type": "string", "description": "your line above the card, in markdown (optional)"},
+         **_FULL}}},
     {"name": "thread_invite",
      "description": "Invite another session into one of your threads as a guest. Its role is the brief you "
                     "give it: a preset ('reviewer' -- the default: reads and advises, does not do the work; "
@@ -828,6 +852,45 @@ def _write(c, me: str, name: str, args: dict) -> dict:
         res = _masked(c.post(f"/api/threads/{tid}/messages", body))
         if opened is not None and isinstance(res, dict):
             res["opened"] = True
+        return res
+    if name == "thread_shell_request":
+        tid = str(args.get("thread_id") or "").strip()
+        title = str(args.get("thread_title") or "").strip()
+        if bool(tid) == bool(title):
+            raise ThreadMcpError("give thread_id (an existing thread) or thread_title (a new one), not both")
+        sid = str(args.get("suggestion") or "").strip()
+        text = str(args.get("text") or "").strip()
+        if bool(sid) == bool(text):
+            raise ThreadMcpError("give text (to propose it now) or suggestion (a proposal you made), not both")
+        if sid and not thread_store.SHELL_REQUEST_ID_RE.fullmatch(sid):
+            raise ThreadMcpError("suggestion is a proposal id (sh-xxxxxx), as shell_suggest returned it")
+        lead = args.get("lead")
+        if lead is not None and not isinstance(lead, str):
+            raise ThreadMcpError("lead must be a string")
+        shell_base = "/api/sessions/" + urllib.parse.quote(me, safe="") + "/shell"
+        proposed = None
+        if text:
+            # The proposal first: a thread opened for a refused proposal would
+            # be an empty thread left behind.
+            proposed = c.post(shell_base + "/suggestions",
+                              {"session": me, "text": text, "why": str(args.get("why") or "")})
+            sid = str(((proposed or {}).get("suggestion") or {}).get("id") or "")
+            if not sid:
+                raise ThreadMcpError("the proposal was not made: the daemon's answer names no suggestion id")
+        opened = None
+        if title:
+            opened = _masked(c.post("/api/threads", {"session": me, "title": title}))
+            tid = str(((opened or {}).get("thread") or {}).get("id") or "")
+            if not tid:
+                raise ThreadMcpError("the thread was not opened: the daemon's answer names no thread id")
+        body = {"session": me, "text": lead or "", "shell": sid}
+        res = _masked(c.post(f"/api/threads/{urllib.parse.quote(tid, safe='')}/messages", body))
+        if isinstance(res, dict):
+            res["suggestion"] = sid
+            if proposed is not None:
+                res["proposed"] = True
+            if opened is not None:
+                res["opened"] = True
         return res
     if name == "thread_invite":
         guest = str(args.get("session") or "").strip()

@@ -2169,6 +2169,8 @@ function ThreadsPaneModule(deps) {
     if (m.embed_cards && m.embed_cards.length) extra.cards = m.embed_cards;
     const work = workOf(m);
     if (work) extra.work = work;
+    const shell = shellOf(m);
+    if (shell) extra.shell = shell;
     if (m.reply_to) {
       const origin = m.reply_to_message
         || (convo && convo.messages || []).find((x) => x.id === m.reply_to);
@@ -2406,6 +2408,99 @@ function ThreadsPaneModule(deps) {
     return box;
   }
 
+  /* A shell request (thread_shell_request, claunch-ontps): input a session
+     proposed for its own shell, posted here so the user sees it where they
+     read the session. The input and reason are the daemon's proposal record,
+     copied when the message was posted; whether it still waits is read from
+     the shell's queue when the card is drawn, so a proposal decided in the
+     cli pane reads as decided here too. Accept and reject are the same
+     user requests the cli pane makes (cli-pane.js decide); only they type
+     the input into the shell. */
+  const SHELL_STATE_LABEL = {pending: "수락 대기", accepted: "수락됨", rejected: "거절됨",
+                             withdrawn: "철회됨", expired: "만료됨"};
+  const SHELL_QUEUE_TTL = 5000;
+  const shellQueues = new Map();       // session -> {at, rows: Promise}
+  function shellOf(m) {
+    const r = m && m.data && m.data.shell_request;
+    return r && r.suggestion && r.session && typeof r.text === "string" ? r : null;
+  }
+  function shellBase(session) { return `/api/sessions/${encodeURIComponent(session)}/shell`; }
+  function shellQueue(session, fresh) {
+    const held = shellQueues.get(session);
+    if (!fresh && held && Date.now() - held.at < SHELL_QUEUE_TTL) return held.rows;
+    const rows = api(`${shellBase(session)}/suggestions`, {noBatch: true})
+      .then((resp) => (resp && resp.ok ? resp.json() : null))
+      .then((doc) => (doc && Array.isArray(doc.suggestions) ? doc.suggestions : null))
+      .catch(() => null);
+    shellQueues.set(session, {at: Date.now(), rows});
+    return rows;
+  }
+  function openShellPane(session) {
+    if (typeof openTalkFromRail === "function") openTalkFromRail(session, "cli");
+    else location.hash = "#/s/" + encodeURIComponent(session);
+  }
+  function shellCard(req) {
+    const box = node("div", "th-shell");
+    box.dataset.suggestion = req.suggestion;
+    const head = node("div", "th-shell-head");
+    head.append(node("span", "th-shell-title", "실행 요청"),
+                node("span", "th-shell-where", `${req.session} 세션의 셸`));
+    const state = node("span", "th-shell-state", "상태 확인 중");
+    head.append(state);
+    box.append(head);
+    box.append(node("pre", "th-shell-text", req.text));
+    if (req.why) box.append(node("div", "th-shell-why", "이유: " + req.why));
+    const actions = node("div", "th-shell-actions");
+    const accept = node("button", "th-shell-accept", "수락·실행");
+    const reject = node("button", "th-shell-reject", "거절");
+    const open = node("button", "th-shell-open", "cli 창 열기");
+    for (const b of [accept, reject, open]) b.type = "button";
+    accept.title = "이 입력을 세션의 셸에 입력해 실행합니다";
+    open.title = "세션의 ❯ cli 창을 엽니다";
+    const note = node("div", "th-shell-note", "");
+    actions.append(accept, reject, open);
+    box.append(actions, note);
+    const paint = (row) => {
+      const st = row ? row.state : (row === null ? "" : "gone");
+      box.dataset.state = st || "unknown";
+      state.textContent = st === "gone" ? "대기열에 없음"
+        : st ? (SHELL_STATE_LABEL[st] || st) : "상태를 읽지 못함";
+      state.className = `th-shell-state th-shell-state-${st || "unknown"}`;
+      const waiting = st === "pending";
+      accept.hidden = !waiting;
+      reject.hidden = !waiting;
+    };
+    const refresh = (fresh) => shellQueue(req.session, fresh).then((rows) => {
+      paint(rows === null ? null : (rows.find((r) => r.id === req.suggestion) || undefined));
+    });
+    const decide = async (verb) => {
+      accept.disabled = reject.disabled = true;
+      note.textContent = "";
+      try {
+        const resp = await api(`${shellBase(req.session)}/suggestions/${encodeURIComponent(req.suggestion)}/${verb}`,
+                               {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+        if (!resp || !resp.ok) {
+          const doc = resp ? await resp.json().catch(() => ({})) : {};
+          note.textContent = (doc.error || `요청 실패 (${resp ? resp.status : "응답 없음"})`)
+            + (verb === "accept" && resp && resp.status === 409 ? " — cli 창을 열면 셸이 시작됩니다" : "");
+        }
+      } catch (e) {
+        note.textContent = String(e && e.message || e);
+      } finally {
+        accept.disabled = reject.disabled = false;
+        await refresh(true);
+      }
+    };
+    accept.addEventListener("click", () => decide("accept"));
+    reject.addEventListener("click", () => decide("reject"));
+    open.addEventListener("click", () => openShellPane(req.session));
+    // Until the queue answers, the card offers no decision: a button drawn
+    // before the state is known could act on a proposal already decided.
+    accept.hidden = reject.hidden = true;
+    refresh(false);
+    return box;
+  }
+
   /* An embedded message's cards, if any (bullets only need the one entry). */
   function cardsOf(extra) {
     return extra && extra.cards && extra.cards.length ? extra.cards : null;
@@ -2514,9 +2609,12 @@ function ThreadsPaneModule(deps) {
     row.append(meta);
     if (extra && extra.reply) row.append(quoteOf(extra.reply));
     const work = extra && extra.work ? extra.work : null;
-    const shown = work ? (work.lead || "") : text;
-    if (shown || !(images.length || files.length || work)) row.append(bodyOf(shown, tid));
+    const shell = extra && extra.shell ? extra.shell : null;
+    const card = work || shell;
+    const shown = card ? (card.lead || "") : text;
+    if (shown || !(images.length || files.length || card)) row.append(bodyOf(shown, tid));
     if (work) row.append(workCard(work));
+    if (shell) row.append(shellCard(shell));
     const cards = cardsOf(extra);
     if (cards) row.append(embedCards(cards, tid));
     if (images.length) row.append(picturesOf(images));
@@ -4743,7 +4841,7 @@ function ThreadsPaneModule(deps) {
 
   return {mount, unmount, remotePath: (path, body, where) => { const was = remote; remote = where; try { return remotePath(path, body); } finally { remote = was; } }, refresh: () => host && load(), select, focus, compose, composeQuote: composeFrom, excerpt, unseen, speaker, guestTags, presetText, briefBody, allThreads, sendKey, newlineKey, pick, linkLabel, splitLinks, stamp,
           imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, hasMention, fit, FOLD_KEY, SIDE_W_KEY,
-          GATE_FOLD_KEY, gateSettled, withdrawnLabel, gateFoldedOnArrival, gateFoldSet, gateFoldRemember, askControls, embedCards, workCard, workOf};
+          GATE_FOLD_KEY, gateSettled, withdrawnLabel, gateFoldedOnArrival, gateFoldSet, gateFoldRemember, askControls, embedCards, workCard, workOf, shellCard, shellOf};
 }
 /* The mounted panes of every instance, told of a thread's new seq. */
 ThreadsPaneModule.pushed = new Set();

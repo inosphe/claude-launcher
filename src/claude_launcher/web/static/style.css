@@ -15334,6 +15334,34 @@ a.th-work-issue:hover, a.th-work-session:hover { text-decoration: underline; }
 .th-work-done, .th-work-state-done { --work-c: #7ec699; }
 .th-work-stopped, .th-work-state-stopped { --work-c: #6e7681; }
 
+/* A shell request (thread_shell_request, claunch-ontps): the input a session
+   proposed for its own shell, its reason, the proposal's state as the shell's
+   queue reads now, and the user's decision. The amber edge is the cli
+   button's news light (#term-clibtn.has-news): the same claim, a decision the
+   user owes. A decided card drops the edge's colour. */
+.th-shell {
+  margin-top: 6px; padding: 8px 10px; border-radius: 6px;
+  border: 1px solid var(--line, #3338); border-left: 3px solid var(--shell-c, #d29922);
+  background: var(--panel-2, #ffffff08);
+}
+.th-shell:not([data-state="pending"]) { --shell-c: #6e7681; }
+.th-shell-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; margin-bottom: 6px; }
+.th-shell-title { font-weight: 600; }
+.th-shell-where { opacity: .7; font-size: .9em; }
+.th-shell-state {
+  margin-left: auto; padding: 0 6px; border-radius: 9px; font-size: .85em; white-space: nowrap;
+  color: var(--shell-c, #d29922); border: 1px solid var(--shell-c, #d29922);
+}
+.th-shell-text {
+  margin: 0; padding: 6px 8px; border-radius: 4px; background: #0006;
+  font-family: var(--mono, monospace); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.th-shell-why { margin-top: 4px; opacity: .85; overflow-wrap: anywhere; }
+.th-shell-actions { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+.th-shell-accept { border-color: #d29922; color: #d29922; font-weight: 600; }
+.th-shell-note:empty { display: none; }
+.th-shell-note { margin-top: 4px; color: var(--warn, #d6a04a); font-size: .9em; overflow-wrap: anywhere; }
+
 /* The item a plan link landed on (claunch-8aw16.11): the same outline the
    threads pane lights a message with (`.th-msg.th-jump-hit`), on the plan
    tree's branch. The pane removes it after 1800 ms. */

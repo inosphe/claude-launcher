@@ -69,7 +69,9 @@ _TOOLS = [
             "Propose input for your session's shell. It is queued in this "
             "session's CLI pane and typed into the shell ONLY if the user "
             "accepts it. One line or a short script; keep 'why' to one "
-            "sentence."
+            "sentence. The user may not have the pane open: post the "
+            "returned id as a thread card with thread_shell_request so "
+            "they see it (claunch-ontps)."
         ),
         "inputSchema": {
             "type": "object",

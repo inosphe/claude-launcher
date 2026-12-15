@@ -1039,6 +1039,64 @@ def test_thread_work_report_refuses_before_it_writes(monkeypatch, args, says):
     assert client.calls == []
 
 
+# -- thread_shell_request (claunch-ontps) --------------------------------------
+
+class ShellRequestClient(WorkClient):
+    def post(self, path, body):
+        if path.endswith("/shell/suggestions"):
+            self.calls.append(("POST", path, body))
+            return {"suggestion": {"id": "sh-abc123", "state": "pending", "text": body["text"]}}
+        return super().post(path, body)
+
+
+def test_thread_shell_request_proposes_then_posts_the_card(monkeypatch):
+    client = ShellRequestClient()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    res = threads_mcp.call_tool("thread_shell_request", {
+        "thread_title": "실행 요청", "text": "claunch daemon status", "why": "상태 확인", "lead": "부탁합니다"})
+    assert client.calls == [
+        ("POST", "/api/sessions/s7/shell/suggestions",
+         {"session": "s7", "text": "claunch daemon status", "why": "상태 확인"}),
+        ("POST", "/api/threads", {"session": "s7", "title": "실행 요청"}),
+        ("POST", "/api/threads/th-new/messages", {"session": "s7", "text": "부탁합니다", "shell": "sh-abc123"}),
+    ]
+    assert res["suggestion"] == "sh-abc123" and res["proposed"] is True and res["opened"] is True
+
+
+def test_thread_shell_request_posts_a_proposal_already_made(monkeypatch):
+    client = ShellRequestClient()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    res = threads_mcp.call_tool("thread_shell_request", {"thread_id": "th-1", "suggestion": "sh-0a1b2c"})
+    assert client.calls == [("POST", "/api/threads/th-1/messages",
+                             {"session": "s7", "text": "", "shell": "sh-0a1b2c"})]
+    assert res["suggestion"] == "sh-0a1b2c" and "proposed" not in res and "opened" not in res
+
+
+@pytest.mark.parametrize("args, says", [
+    ({"text": "ls"}, "thread_id (an existing thread) or thread_title"),
+    ({"thread_id": "th-1", "thread_title": "x", "text": "ls"}, "not both"),
+    ({"thread_id": "th-1"}, "give text"),
+    ({"thread_id": "th-1", "text": "ls", "suggestion": "sh-abc123"}, "not both"),
+    ({"thread_id": "th-1", "suggestion": "ls -la"}, "proposal id"),
+])
+def test_thread_shell_request_refuses_before_it_writes(monkeypatch, args, says):
+    client = ShellRequestClient()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    with pytest.raises(threads_mcp.ThreadMcpError) as err:
+        threads_mcp.call_tool("thread_shell_request", args)
+    assert says in str(err.value)
+    assert client.calls == []
+
+
+def test_the_shell_request_tool_is_listed():
+    names = [t["name"] for t in threads_mcp.TOOLS]
+    assert "thread_shell_request" in names
+    assert "thread_shell_request" in threads_mcp.INSTRUCTIONS
+
+
 def test_a_brief_read_does_not_carry_a_work_reports_rows_twice():
     doc = {"messages": [{"id": "m-1", "body": "**작업 현황** (1건)\n- [예정] x",
                          "data": {"work_report": {"items": [{"title": "x", "state": "todo"}]}}},

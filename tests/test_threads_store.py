@@ -1907,3 +1907,56 @@ def test_a_work_report_is_a_plain_message(st):
         st.post("s1", tid, "x", work=WORK, data={"a": 1})
     plain = st.post("s1", tid, "just text")["message"]
     assert "data" not in plain and plain["body"] == "just text"
+
+
+# -- shell request cards (claunch-ontps) ---------------------------------------
+
+SHELL = {"session": "s1", "suggestion": "sh-0a1b2c", "text": "claunch daemon status", "why": "데몬  상태\n확인"}
+
+
+def test_a_shell_request_is_kept_as_data_and_repeated_as_text(st):
+    """The card's fields live in ``data["shell_request"]``; the body carries
+    the author's lead and the same request as markdown for readers that draw
+    no card (a terminal block, a notice, thread_read)."""
+    tid = st.open(S.USER, "s1", "Run")["thread"]["id"]
+    msg = st.post("s1", tid, " 확인이 필요합니다 ", shell=SHELL)["message"]
+    assert msg["kind"] == "message"
+    assert msg["data"] == {"shell_request": {"session": "s1", "suggestion": "sh-0a1b2c",
+                                             "text": "claunch daemon status", "why": "데몬 상태 확인",
+                                             "lead": "확인이 필요합니다"}}
+    assert msg["body"].startswith("확인이 필요합니다\n\n**실행 요청** — `s1` 세션의 셸 (sh-0a1b2c)\n"
+                                  "```sh\nclaunch daemon status\n```\n이유: 데몬 상태 확인\n")
+    assert st.read(tid)["messages"][-1]["data"] == msg["data"]
+    bare = st.post("s1", tid, "", shell={k: v for k, v in SHELL.items() if k != "why"})["message"]
+    assert "lead" not in bare["data"]["shell_request"] and "why" not in bare["data"]["shell_request"]
+    assert "이유:" not in bare["body"]
+
+
+def test_a_shell_request_fence_outlasts_backticks_in_the_input():
+    body = S.shell_request_text({"session": "s1", "suggestion": "sh-0a1b2c", "text": "echo ```x```"})
+    assert "````sh\necho ```x```\n````" in body
+
+
+@pytest.mark.parametrize("shell, says", [
+    ("sh-0a1b2c", "must be an object"),
+    ({**SHELL, "state": "pending"}, "has no field state"),
+    ({**SHELL, "session": "s1@pcB"}, "session must be a session name"),
+    ({**SHELL, "suggestion": "rm -rf /"}, "suggestion id"),
+    ({**SHELL, "text": "  "}, "shell.text is required"),
+    ({**SHELL, "text": "x" * 4097}, "at most 4096"),
+    ({**SHELL, "why": "y" * 1001}, "at most 1000"),
+])
+def test_a_malformed_shell_request_is_refused_and_nothing_is_written(st, shell, says):
+    tid = st.open(S.USER, "s1", "Run")["thread"]["id"]
+    before = len(st.read(tid)["messages"])
+    with pytest.raises(S.ThreadError, match=re.escape(says)):
+        st.post("s1", tid, "lead", shell=shell)
+    assert len(st.read(tid)["messages"]) == before
+
+
+def test_a_shell_request_is_a_plain_message_and_not_a_work_report(st):
+    tid = st.open(S.USER, "s1", "Run")["thread"]["id"]
+    with pytest.raises(S.ThreadError, match="plain message"):
+        st.post("s1", tid, "x", shell=SHELL, data={"a": 1})
+    with pytest.raises(S.ThreadError, match="not both"):
+        st.post("s1", tid, "x", shell=SHELL, work=WORK)
