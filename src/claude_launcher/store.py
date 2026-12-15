@@ -920,6 +920,11 @@ DAEMON_DEFAULTS = {
     # run --class heavy -- <command>``) may hold at once. A heavy grant spends
     # no pytest worker budget and neither blocks nor waits on sweep/targeted.
     "window_heavy_cap": 1,
+    # A running session with no progress signal (no output, no window job,
+    # no declared wait) for this many seconds reads ``stalled`` in its
+    # state summary (daemon/session_state.py) and its parent is told once.
+    # A warning only -- nothing is stopped (claunch-hco3e, d-threshold: 15 min).
+    "session_stall_after": 900,
     # What one grant may spend, and what the machine may spend in total
     # (claunch-8kald). A grant's xdist width is the smallest of its class
     # ceiling, the requester's own ask and what is left of the budget; the

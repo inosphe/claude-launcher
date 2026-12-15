@@ -3395,7 +3395,20 @@ function railMetaText(s) {
   const ended = typeof railEndedText === "function" ? railEndedText(s) : "";
   const created = typeof railCreatedText === "function" ? railCreatedText(s) : "";
   if (ended) return [ended, state, identity, s.kind, created].filter(Boolean).join(" · ");
-  return [identity, s.kind, state, created].filter(Boolean).join(" · ");
+  const summary = typeof railStateText === "function" ? railStateText(s) : "";
+  return [summary, identity, s.kind, state, created].filter(Boolean).join(" · ");
+}
+
+/* The daemon's state summary of a running row (daemon/session_state.py,
+   claunch-hco3e): "waiting issue:claunch-abc12", "job window:3f2a",
+   "stalled", "waiting session:s12 (gone)". The same value the children
+   tool answers; a row without it (an older daemon, an exited session)
+   says nothing here. */
+function railStateText(s) {
+  if (!s || !s.state || s.status === "exited") return "";
+  const on = s.on && s.on.kind ? `${s.on.kind}:${String(s.on.id || "").slice(0, 16)}` : "";
+  const target = s.on && s.on.target && s.on.target !== "live" ? ` (${s.on.target})` : "";
+  return on ? `${s.state} ${on}${target}` : s.state;
 }
 
 /* Who did it, in the fewest words a rail row can spare (claunch-o6xws).

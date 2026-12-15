@@ -290,3 +290,22 @@ def test_the_notice_reaches_the_parent_terminal(tmp_path):
     boss = clock.manager.get("boss")
     assert len(boss.delivered) == 1 and "event: child-stalled" in boss.delivered[0]
     assert clock.manager.get("w1").delivered == []
+
+
+@pytest.mark.parametrize("state", ["job", "waiting"])
+def test_a_child_running_a_job_or_waiting_is_not_reported(tmp_path, monkeypatch, state):
+    """claunch-hco3e acceptance 3: the state summary says the child holds a
+    window grant or waits on a declared target, so its quiet terminal is the
+    wait and the parent is not told."""
+    from claude_launcher.daemon import session_state
+
+    cache = session_state.Cache()
+    cache.put("w1", {"state": state, "on": None})
+    monkeypatch.setattr(session_state, "latest", cache)
+    _start(tmp_path, TASK_RUN)
+    clock = _clock(tmp_path)
+    clock.scan(now=T0)
+    assert _to(clock.scan(now=T0 + 10 * AFTER), "boss") == []
+    cache.put("w1", {"state": "stalled", "on": None})
+    clock.scan(now=T0 + 10 * AFTER + 1)
+    assert len(_to(clock.scan(now=T0 + 12 * AFTER), "boss")) == 1

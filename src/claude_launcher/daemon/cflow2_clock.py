@@ -2879,6 +2879,15 @@ class Cflow2Clock:
         if idle_for < after:
             return
         driver = str(payload.get("driver") or "") or _name(scope)
+        # A child that runs a job (holds a window grant) or waits on a
+        # declared target is not stalled: its quiet terminal is the wait
+        # (claunch-hco3e acceptance 3). The time starts over.
+        from . import session_state
+
+        if session_state.latest_state(cstore.session_of(driver)) in (
+                session_state.JOB, session_state.WAITING):
+            rec["since"] = None
+            return
         try:
             session = self.manager.get(cstore.session_of(driver))
         except Exception:  # noqa: BLE001 - no session, nobody to name

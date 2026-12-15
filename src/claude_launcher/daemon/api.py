@@ -75,6 +75,7 @@ from . import actors, beads as beads_mod, channel, clipboard, connections, deliv
 from . import beads_views
 from . import board_dump
 from . import bd_serve
+from . import session_state
 from . import p2p
 from . import thread_push
 from . import opening_contexts, opening_images
@@ -1045,6 +1046,9 @@ def build_app(
 
     access_gate.set_provider(functools.partial(session_access, app))
     from . import mesh_chat, observer, operators_v2
+    # The state summaries (claunch-hco3e): the clock fills this, the rail and
+    # ``children`` read it. Made here, before the app starts.
+    app["session_state"] = session_state.Cache()
     observer.install(app)
     mesh_chat.install(app)
     operators_v2.install(app, create=_create_session, gates=_operator_gates,
@@ -2339,6 +2343,8 @@ def build_app(
     r.add_post("/api/sessions/{name}/reminder/skip", h_session_reminder_skip)
     r.add_post("/api/sessions/{name}/reminder/note", h_session_reminder_note)
     r.add_get("/api/sessions/{name}/children", h_session_children)
+    r.add_post("/api/sessions/{name}/on", h_session_on)
+    r.add_get("/api/sessions/{name}/state", h_session_state)
     r.add_post("/api/sessions/{name}/children", h_session_spawn)
     r.add_post("/api/sessions/{name}/children/{child}/kill", h_session_child_kill)
     r.add_post("/api/sessions/{name}/parent", h_session_reparent)
@@ -17077,6 +17083,11 @@ RAIL_FIELDS = {
     # empty string for a missing key, so the rail drew none of the three
     # while they were absent (claunch-w8pwm.1). A few dozen bytes per row.
     "created_by", "ended_by", "hold_pinned_at",
+    # The state summary (daemon/session_state.py, claunch-hco3e): what the
+    # session is doing (working/job/person/waiting/holding-result/stalled/
+    # error) and what it waits on. The same value the ``children`` tool
+    # answers; the rail chip draws it.
+    "state", "on",
 }
 
 #: What the session list answers when the caller names no ``fields`` and no
@@ -17991,6 +18002,7 @@ async def _sessions_list(request: web.Request) -> web.Response:
         # of names it could not relaunch, and ``waking`` is asked only of the
         # rows whose records say they are on the axis at all.
         boot_restoring = fleet_partial(request.app)
+        state_cache = session_state.cache_of(request.app)
         restore_failed = frozenset(manager.restore_failed)
         waking = {
             name: True for name in (
@@ -18026,6 +18038,14 @@ async def _sessions_list(request: web.Request) -> web.Response:
             prog = published.get(name)
             if prog:
                 info["progress"] = prog
+            # The state summary the clock last computed: read from the cache
+            # only, never computed on this poll (it reads run files and may
+            # ask the board).
+            summary = state_cache.get(name) if name else None
+            if summary:
+                info["state"] = summary["state"]
+                if summary.get("on"):
+                    info["on"] = summary["on"]
         for info in attached:
             marks = listed.marks.get(info.get("name") or "")
             if marks:
@@ -19680,6 +19700,48 @@ async def _tell_issue_holder(request: web.Request, *, joiner: str, linked: dict)
     return ""
 
 
+async def h_session_on(request: web.Request) -> web.Response:
+    """Declare (or clear) what a session waits on (claunch-hco3e).
+
+    Body ``{"on": "<kind>:<id>", "note": "..."}``; an empty ``on`` clears.
+    Only the session itself declares: the MCP tool sends its own name, and
+    another caller naming a different session is refused.
+    """
+    manager: SessionManager = request.app["manager"]
+    name = request.match_info["name"]
+    manager.get(name)
+    body = await _json_body(request)
+    actor = actors.for_request(request)
+    caller = str(actor.get("name") or "") if actor.get("kind") == actors.AGENT else ""
+    if caller and caller != name:
+        return json_response({"error": "a session declares only its own wait"}, status=403)
+    try:
+        decl = await asyncio.to_thread(
+            session_state.declare, name, str(body.get("on") or ""), str(body.get("note") or ""))
+    except ValueError as exc:
+        return json_response({"error": str(exc)}, status=400)
+    app = request.app
+
+    def refresh():
+        row = session_state.summarize(app, name)
+        session_state.cache_of(app).put(name, row)
+        return row
+
+    summary = await asyncio.to_thread(refresh)
+    return json_response({"session": name, "declared": decl, "summary": summary})
+
+
+async def h_session_state(request: web.Request) -> web.Response:
+    """A session's state summary: the value the rail and ``children`` show."""
+    manager: SessionManager = request.app["manager"]
+    name = request.match_info["name"]
+    manager.get(name)
+    app = request.app
+    row = await asyncio.to_thread(session_state.current, app, name)
+    return json_response({"session": name, "summary": row,
+                          "declared": session_state.declared(name)})
+
+
 async def h_session_children(request: web.Request) -> web.Response:
     """A session's subtree plus what it may still spawn.
 
@@ -19729,6 +19791,13 @@ async def h_session_children(request: web.Request) -> web.Response:
             # (claunch-5aysr).
             if sess.sdef.quick_fork_of:
                 entry["quick_fork_of"] = sess.sdef.quick_fork_of
+            # The same summary the session list shows (claunch-hco3e).
+            summary = session_state.current(request.app, child)
+            if summary:
+                entry["state"] = summary["state"]
+                entry["on"] = summary.get("on")
+                if summary.get("why"):
+                    entry["state_why"] = summary["why"]
             children.append(entry)
         parent_cwd = manager.get(name).sdef.cwd or ""
         return {

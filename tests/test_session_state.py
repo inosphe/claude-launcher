@@ -1,0 +1,340 @@
+"""The session state summary (daemon/session_state.py, claunch-hco3e).
+
+One function judges what a session is doing -- working, job, person,
+waiting, holding-result, stalled, error -- and what it waits on; the
+``children`` tool, the session list and the parent alert read its value.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from types import SimpleNamespace
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+from claude_launcher import store
+from claude_launcher.daemon import session_state as ss
+from claude_launcher.daemon.api import build_app
+from claude_launcher.daemon.harness import SessionDef
+from claude_launcher.daemon.manager import SessionManager
+from claude_launcher.daemon.session import DeadSession
+
+BEARER = {"Authorization": "Bearer sekrit"}
+
+
+@pytest.fixture(autouse=True)
+def _no_latest(monkeypatch):
+    # A StateClock publishes its cache module-wide for cflow2_clock; keep one
+    # test's clock from answering for another's.
+    monkeypatch.setattr(ss, "latest", None)
+
+
+# --------------------------------------------------------------------------- #
+# the judgement
+# --------------------------------------------------------------------------- #
+def test_the_states_are_the_seven_of_the_acceptance():
+    assert set(ss.STATES) == {"working", "job", "person", "waiting",
+                              "holding-result", "stalled", "error"}
+    assert store.DAEMON_DEFAULTS["session_stall_after"] == 900
+
+
+@pytest.mark.parametrize("signals, state", [
+    ({"failed": True, "person": True, "window_holding": True}, "error"),
+    ({"fault": True, "person": True}, "error"),
+    ({"person": True, "on_target": "live", "window_holding": True}, "person"),
+    ({"on_target": "live", "window_holding": True, "busy": True}, "waiting"),
+    ({"on_target": "unknown"}, "waiting"),
+    ({"window_queued": True, "busy": True}, "waiting"),
+    ({"run_waiting": True}, "waiting"),
+    ({"window_holding": True, "busy": True}, "job"),
+    ({"busy": True}, "working"),
+    ({"quiet_for": 60}, "working"),
+    ({"run_finished": True, "quiet_for": 60}, "holding-result"),
+    ({"quiet_for": 901}, "stalled"),
+    ({"quiet_for": 100, "stall_after": 60}, "stalled"),
+    # A gone target does not hold a session in waiting.
+    ({"on_target": "gone", "quiet_for": 5000}, "stalled"),
+    ({"exited": True}, None),
+    ({"exited": True, "held": True}, "person"),
+])
+def test_the_judging_order(signals, state):
+    assert ss.judge(signals) == state
+
+
+def test_parse_on():
+    assert ss.parse_on("issue:claunch-abc12") == {"kind": "issue", "id": "claunch-abc12"}
+    assert ss.parse_on(" Window : g1 ") == {"kind": "window", "id": "g1"}
+    for bad in ("", "issue", "issue:", "bogus:1"):
+        with pytest.raises(ValueError):
+            ss.parse_on(bad)
+
+
+def test_a_declaration_is_kept_in_a_file(home):
+    assert ss.declared("w1") is None
+    ss.declare("w1", "session:s9", note="waits on s9's branch")
+    got = ss.declared("w1")
+    assert got["kind"] == "session" and got["id"] == "s9"
+    assert got["note"] == "waits on s9's branch"
+    assert ss._decl_path().is_file()
+    ss.declare("w1", "")
+    assert ss.declared("w1") is None
+
+
+# --------------------------------------------------------------------------- #
+# summarize over a stand-in app
+# --------------------------------------------------------------------------- #
+class _Sess:
+    def __init__(self, name, *, parent="", exited=False, busy=False, quiet=0.0,
+                 failed=False, fault=False):
+        self.sdef = SimpleNamespace(name=name, cwd="", parent=parent)
+        self.exited = exited
+        self.failed_at = "2026-12-15T00:00:00Z" if failed else None
+        self.held_at = None
+        self._busy = busy
+        self._fault = fault
+        stamp = time.time() - quiet
+        from datetime import datetime, timezone
+        self.last_output_at = datetime.fromtimestamp(stamp, timezone.utc).isoformat()
+        self.delivered = []
+
+    def status(self):
+        return "busy" if self._busy else "idle"
+
+    def fault(self):
+        return {"active": True} if self._fault else None
+
+    async def deliver(self, text):
+        self.delivered.append(text)
+        return True
+
+
+class _Manager:
+    def __init__(self, **sessions):
+        self.sessions = sessions
+
+    def get(self, name):
+        if name not in self.sessions:
+            raise KeyError(name)
+        return self.sessions[name]
+
+    def state_lists(self):
+        names = list(self.sessions)
+        return SimpleNamespace(names_for=lambda cats: names)
+
+
+class _Shell:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def suggestions(self, state=None):
+        return [r for r in self.rows if state is None or r["state"] == state]
+
+
+def _app(manager, window=None, shells=None):
+    app = {"manager": manager}
+    if window is not None:
+        app["window"] = window
+    if shells is not None:
+        app["session_shells"] = shells
+    return app
+
+
+def _none_run(name, cwd):
+    return {}
+
+
+def test_a_window_holder_is_a_job_with_an_implied_target(home):
+    window = SimpleNamespace(_holders=[{"session": "w1", "grant_id": "g1", "cls": "heavy"}],
+                             _queue=[])
+    app = _app(_Manager(w1=_Sess("w1", quiet=5000)), window=window)
+    row = ss.summarize(app, "w1", run=_none_run)
+    assert row["state"] == "job"
+    assert row["on"] == {"kind": "window", "id": "g1", "target": "live"}
+
+
+def test_a_queued_window_request_is_waiting(home):
+    window = SimpleNamespace(_holders=[], _queue=[{"session": "w1", "grant_id": "g2",
+                                                   "cls": "sweep"}])
+    app = _app(_Manager(w1=_Sess("w1", quiet=5000)), window=window)
+    assert ss.summarize(app, "w1", run=_none_run)["state"] == "waiting"
+
+
+def test_a_pending_shell_suggestion_is_a_persons_move(home):
+    shells = SimpleNamespace(get=lambda n: _Shell([
+        {"id": "sh-1", "session": "w1", "state": "pending"}]), _shells={})
+    shells._shells = {"w1": shells.get("w1")}
+    app = _app(_Manager(w1=_Sess("w1", busy=True)), shells=shells)
+    row = ss.summarize(app, "w1", run=_none_run)
+    assert row["state"] == "person"
+    assert row["on"]["kind"] == "shell" and row["on"]["id"] == "sh-1"
+
+
+def test_a_users_choice_in_the_run_is_a_persons_move(home):
+    app = _app(_Manager(w1=_Sess("w1", quiet=5000)))
+    row = ss.summarize(app, "w1", run=lambda n, c: {"person": "choice:merge"})
+    assert row["state"] == "person"
+
+
+def test_a_declared_session_target_waits_then_reads_gone(home):
+    manager = _Manager(w1=_Sess("w1", quiet=5000), s9=_Sess("s9", busy=True))
+    app = _app(manager)
+    ss.declare("w1", "session:s9")
+    row = ss.summarize(app, "w1", run=_none_run)
+    assert row["state"] == "waiting"
+    assert row["on"]["target"] == "live" and row["on"]["declared"]
+    manager.sessions["s9"].exited = True
+    row = ss.summarize(app, "w1", run=_none_run)
+    assert row["on"]["target"] == "gone"
+    assert row["state"] == "stalled"
+
+
+def test_thread_and_gds6_targets_read_unknown(home):
+    app = _app(_Manager(w1=_Sess("w1", quiet=5000)))
+    ss.declare("w1", "thread:th-1")
+    row = ss.summarize(app, "w1", run=_none_run)
+    assert row["on"]["target"] == "unknown" and row["state"] == "waiting"
+
+
+def test_a_declared_window_target_reads_gone_when_the_window_dropped_it(home):
+    window = SimpleNamespace(_holders=[], _queue=[])
+    app = _app(_Manager(w1=_Sess("w1", quiet=10)), window=window)
+    ss.declare("w1", "window:req-1")
+    assert ss.summarize(app, "w1", run=_none_run)["on"]["target"] == "gone"
+    window._queue.append({"session": "other", "request_id": "req-1", "grant_id": "g"})
+    assert ss.summarize(app, "w1", run=_none_run)["on"]["target"] == "live"
+
+
+def test_a_finished_run_holds_its_result(home):
+    app = _app(_Manager(w1=_Sess("w1", quiet=5000)))
+    row = ss.summarize(app, "w1", run=lambda n, c: {"run_finished": True})
+    assert row["state"] == "holding-result"
+
+
+def test_an_exited_session_has_no_summary(home):
+    app = _app(_Manager(w1=_Sess("w1", exited=True)))
+    assert ss.summarize(app, "w1", run=_none_run) is None
+    failed = _app(_Manager(w1=_Sess("w1", exited=True, failed=True)))
+    assert ss.summarize(failed, "w1", run=_none_run)["state"] == "error"
+
+
+# --------------------------------------------------------------------------- #
+# transitions and the clock
+# --------------------------------------------------------------------------- #
+def test_transitions_that_tell_the_parent():
+    working = {"state": "working", "on": None}
+    assert ss.transition(working, {"state": "stalled"}) == "stalled"
+    assert ss.transition(working, {"state": "error"}) == "error"
+    assert ss.transition({"state": "stalled"}, {"state": "stalled"}) is None
+    assert ss.transition(working, {"state": "job"}) is None
+    assert ss.transition(working, {"state": "waiting"}) is None
+    live = {"state": "waiting", "on": {"kind": "issue", "id": "x", "target": "live"}}
+    gone = {"state": "stalled", "on": {"kind": "issue", "id": "x", "target": "gone"}}
+    assert ss.transition(live, {"state": "working", "on": gone["on"]}) == "gone"
+    assert ss.transition(gone, gone) is None
+
+
+def test_the_clock_tells_the_parent_once_and_keeps_job_and_waiting_quiet(home):
+    lead = _Sess("lead", busy=True)
+    w1 = _Sess("w1", parent="lead", busy=True)
+    w2 = _Sess("w2", parent="lead", quiet=5000)
+    window = SimpleNamespace(_holders=[{"session": "w2", "grant_id": "g", "cls": "heavy"}],
+                             _queue=[])
+    app = _app(_Manager(lead=lead, w1=w1, w2=w2), window=window)
+    clock = ss.StateClock(app, summarize_fn=lambda a, n: ss.summarize(a, n, run=_none_run))
+    assert clock.scan() == []
+    assert ss.latest_state("w2") == "job"
+    # w1 goes quiet past the threshold: stalled, told once.
+    w1._busy = False
+    from datetime import datetime, timezone
+    w1.last_output_at = datetime.fromtimestamp(time.time() - 5000, timezone.utc).isoformat()
+    due = clock.scan()
+    assert [(p, c, k) for p, c, k, _, _ in due] == [("lead", "w1", "stalled")]
+    assert clock.scan() == []
+    block = ss.alert_block("w1", "stalled", due[0][3], old=due[0][4])
+    assert "event: child-stalled" in block and "session: w1" in block
+    asyncio.run(clock._deliver(*due[0]))
+    assert lead.delivered and "child-stalled" in lead.delivered[0]
+
+
+def test_a_restart_compares_against_what_the_last_daemon_saw(home):
+    w1 = _Sess("w1", parent="lead", quiet=10)
+    lead = _Sess("lead", busy=True)
+    app = _app(_Manager(lead=lead, w1=w1))
+    ss.declare("w1", "session:s9")   # s9 is not here: gone
+    first = ss.StateClock(app, summarize_fn=lambda a, n: ss.summarize(a, n, run=_none_run))
+    assert [(c, k) for _, c, k, _, _ in first.scan()] == [("w1", "gone")]
+    # A new clock (the next daemon) reads the stored rows: no second notice.
+    again = ss.StateClock(_app(_Manager(lead=lead, w1=w1)),
+                          summarize_fn=lambda a, n: ss.summarize(a, n, run=_none_run))
+    assert again.scan() == []
+
+
+# --------------------------------------------------------------------------- #
+# the API: children and the rail read the same value
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def mgr(home):
+    return SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+
+
+def test_children_and_the_rail_answer_the_same_state(mgr, tmp_path):
+    mgr._sessions["lead"] = DeadSession(
+        SessionDef(name="lead", harness="claude", cwd=str(tmp_path)), exit_code=0)
+    failed = DeadSession(SessionDef(name="w1", harness="claude", cwd=str(tmp_path),
+                                    parent="lead"), exit_code=1)
+    failed.failed_at = "2026-12-15T00:00:00Z"
+    mgr._sessions["w1"] = failed
+
+    async def scenario(client):
+        kids = await (await client.get("/api/sessions/lead/children", headers=BEARER)).json()
+        rail = await (await client.get("/api/sessions?view=rail&state=all",
+                                       headers=BEARER)).json()
+        state = await (await client.get("/api/sessions/w1/state", headers=BEARER)).json()
+        return kids, rail, state
+
+    async def run():
+        app = build_app(mgr, "sekrit", started_at=time.monotonic())
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            return await scenario(client)
+        finally:
+            await client.close()
+
+    kids, rail, state = asyncio.run(run())
+    (row,) = kids["children"]
+    assert row["state"] == "error"
+    assert state["summary"]["state"] == "error"
+    rail_rows = {r["name"]: r for r in rail["sessions"]}
+    if "w1" in rail_rows:
+        assert rail_rows["w1"].get("state") == "error"
+
+
+def test_the_on_endpoint_declares_and_refuses_bad_input(mgr, tmp_path):
+    mgr._sessions["w1"] = DeadSession(
+        SessionDef(name="w1", harness="claude", cwd=str(tmp_path)), exit_code=0)
+
+    async def run():
+        app = build_app(mgr, "sekrit", started_at=time.monotonic())
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            ok = await client.post("/api/sessions/w1/on", headers=BEARER,
+                                   json={"on": "issue:claunch-x", "note": "n"})
+            bad = await client.post("/api/sessions/w1/on", headers=BEARER,
+                                    json={"on": "nope:1"})
+            other = await client.post("/api/sessions/w1/on",
+                                      headers={**BEARER, "X-Claunch-Actor": "agent:w2"},
+                                      json={"on": "issue:claunch-x"})
+            return ok.status, (await ok.json()), bad.status, other.status
+        finally:
+            await client.close()
+
+    ok, body, bad, other = asyncio.run(run())
+    assert ok == 200 and body["declared"]["kind"] == "issue"
+    assert bad == 400
+    assert other == 403
+    assert ss.declared("w1")["id"] == "claunch-x"
