@@ -503,6 +503,11 @@ def check(
         from . import mcp_surface
 
         normalized = mcp_surface.normalize_tool_search(request["tool_search"])
+        if child.get("harness") != harnesses.CLAUDE_HARNESS:
+            raise ValueError(
+                "tool_search is claude's switch; this child runs "
+                f"{child.get('harness')!r}"
+            )
         child["env"] = mcp_surface.with_tool_search(child["env"], value=normalized)
 
     if request.get("auto_key_switch") is not None:

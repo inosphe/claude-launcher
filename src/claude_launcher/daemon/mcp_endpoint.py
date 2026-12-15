@@ -117,7 +117,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Mapping, Optional, Set, Tuple
 
-from .. import mcp_forward, request_context
+from .. import mcp_forward, mcp_surface, request_context
 
 log = logging.getLogger(__name__)
 
@@ -189,10 +189,9 @@ def slow_note(headers: Mapping[str, str], body) -> str:
             continue
         method = cut(msg.get("method") or "?")
         if msg.get("method") == "tools/call":
-            params = msg.get("params")
-            name = params.get("name") if isinstance(params, Mapping) else None
-            tool = cut(name or "?")
-            method += ":" + tool + ("[long]" if str(name) in LONG_TOOLS else "")
+            effective = mcp_surface.call_tool_name(msg)
+            tool = cut(effective or "?")
+            method += ":" + tool + ("[long]" if effective in LONG_TOOLS else "")
         parts.append(method)
     if len(messages) > NOTE_MESSAGES_MAX:
         parts.append("+%d" % (len(messages) - NOTE_MESSAGES_MAX))
@@ -402,7 +401,7 @@ class Endpoint:
         msg = body.get("msg")
         if not isinstance(msg, Mapping) or msg.get("method") != "tools/call":
             raise EndpointError(400, "bad-request", "msg must be a tools/call request")
-        tool = str((msg.get("params") or {}).get("name") or "")
+        tool = mcp_surface.call_tool_name(msg)
         if tool not in mcp_forward.FORWARD:
             raise EndpointError(400, "not-forwarded", f"tool {tool!r} is not run by the daemon")
         env = self._env(session, str(body.get("env_id") or ""))
@@ -716,7 +715,7 @@ class Endpoint:
         loop = asyncio.get_running_loop()
         if method != "tools/call":
             return await loop.run_in_executor(self.pool, self.execute, ctx, msg)
-        tool = str((msg.get("params") or {}).get("name") or "")
+        tool = mcp_surface.call_tool_name(msg)
         long = tool in LONG_TOOLS
         slots = self._long_slots if long else self._slots
         slot = slots.setdefault(entry.session, asyncio.Semaphore(PER_SESSION_LONG if long else PER_SESSION))

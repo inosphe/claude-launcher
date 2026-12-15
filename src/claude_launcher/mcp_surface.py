@@ -54,6 +54,30 @@ _AUTO_N = re.compile(r"^auto:\d+$")
 HELP_TOOL = "help"
 CALL_TOOL = "call"
 
+
+def call_tool_name(msg: Mapping) -> str:
+    """The tool a ``tools/call`` message names, unwrapping the eco dispatcher.
+
+    On the eco surface ``params.name`` is always :data:`CALL_TOOL` and the
+    real tool name is in ``params.arguments.tool``. Callers that classify or
+    forward by tool name (long waits, slow-request notes, the stdio proxy's
+    forward list, the daemon's envelope check) read the real name here.
+    """
+    if not isinstance(msg, Mapping):
+        return ""
+    params = msg.get("params")
+    if not isinstance(params, Mapping):
+        return ""
+    name = str(params.get("name") or "")
+    if name != CALL_TOOL:
+        return name
+    args = params.get("arguments")
+    if isinstance(args, Mapping):
+        inner = args.get("tool")
+        if isinstance(inner, str) and inner.strip():
+            return inner.strip()
+    return name
+
 _HELP_TOOL = {
     "name": HELP_TOOL,
     "description": (

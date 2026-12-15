@@ -70730,7 +70730,6 @@ function sessCompact(data) {
   box.appendChild(el("h3", null, "Auto compact"));
   if (s.harness !== "claude") {
     sessCompactBox = null;
-  sessToolSearchBox = null;
     box.appendChild(el(
       "p", "wf-note",
       `auto-compact is claude's switch; this session runs ${s.harness || "?"}`
@@ -70858,6 +70857,10 @@ function sessCompact(data) {
    surface. Empty means "inherit the profile's env". Restarting keeps the
    same name and conversation, like auto-compact and permissions above. */
 function toolSearchSentence(data) {
+  const s = (data && data.session) || {};
+  if (s.harness && s.harness !== "claude") {
+    return `not applicable — claude's switch (this session runs ${s.harness})`;
+  }
   const ts = (data && data.tool_search) || {};
   const surface = ts.surface || "legacy";
   if (ts.override) return `${ts.override} (session env) — MCP surface: ${surface}`;
@@ -70880,6 +70883,14 @@ function sessToolSearch(data) {
   const stats = data.mcp_surface;
   const box = el("div", "sess-perms sess-tool-search");
   box.appendChild(el("h3", null, "ENABLE_TOOL_SEARCH"));
+  if (s.harness !== "claude") {
+    sessToolSearchBox = null;
+    box.appendChild(el(
+      "p", "wf-note",
+      `ENABLE_TOOL_SEARCH is claude's switch; this session runs ${s.harness || "?"}`
+    ));
+    return box;
+  }
   const key = `${s.name}|${ts.override || ""}|${ts.profile || ""}|${ts.effective || ""}`;
   if (sessToolSearchBox && sessToolSearchBox.dataset.slot === key) {
     box.appendChild((typeof carried === "function" ? carried(sessToolSearchBox) : sessToolSearchBox));

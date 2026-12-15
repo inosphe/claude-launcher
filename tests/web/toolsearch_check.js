@@ -204,6 +204,22 @@ async function main() {
          text(inherited).includes("Last MCP tools/list")],
         [true, false]);
 
+  const codex = ctx.panel({
+    session: { name: "c1", harness: "codex", env: {} },
+    tool_search: { override: null, profile: null, effective: null,
+                   source: "default", surface: "legacy" },
+    mcp_surface: { connected: true, mode: "legacy", tools: 191, chars: 1,
+                   tokens: 1, listings: 1, invalidations: 0 },
+  });
+  check("another harness is told ENABLE_TOOL_SEARCH is claude's switch",
+        [text(codex).includes("ENABLE_TOOL_SEARCH is claude's switch; this session runs codex"),
+         all(codex).some((n) => n.tag === "select" || n.tag === "button")],
+        [true, false]);
+  check("...and the overview sentence is not applicable",
+        ctx.sentence({ session: { name: "c1", harness: "codex" },
+                       tool_search: { surface: "legacy" } }),
+        "not applicable — claude's switch (this session runs codex)");
+
   if (failures) {
     console.error(`${failures} check(s) failed`);
     process.exit(1);

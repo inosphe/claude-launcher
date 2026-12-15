@@ -32,7 +32,7 @@ import urllib.request
 import uuid
 from typing import Callable, Optional, Tuple
 
-from claude_launcher import mcp_forward, request_context
+from claude_launcher import mcp_forward, mcp_surface, request_context
 
 #: Seconds a forwarded call may take before the proxy stops waiting. The
 #: forwarded tools are short reads and one send.
@@ -174,7 +174,7 @@ class Proxy:
     # ------------------------------------------------------------ calls
     def forward(self, msg: dict) -> Optional[dict]:
         """The daemon's response to ``msg``, or None to run it locally."""
-        tool = str((msg.get("params") or {}).get("name") or "")
+        tool = mcp_surface.call_tool_name(msg)
         if tool not in mcp_forward.FORWARD or not self.enabled():
             return None
         try:

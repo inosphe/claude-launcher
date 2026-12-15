@@ -5047,6 +5047,11 @@ class SessionManager:
 
         session = self.get(name)
         old = session.sdef
+        if old.harness != harness_mod.CLAUDE_HARNESS:
+            raise ManagerError(
+                f"ENABLE_TOOL_SEARCH is claude's switch; session {name!r} runs "
+                f"{old.harness!r}"
+            )
         try:
             normalized = mcp_surface.normalize_tool_search(value)
         except ValueError as exc:

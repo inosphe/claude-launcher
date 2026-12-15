@@ -108,6 +108,27 @@ def test_resolve_surface_accepts_a_getter_like_request_context():
     assert mcp_surface.resolve_surface(lambda name: env.get(name)) == mcp_surface.ECO
 
 
+def test_call_tool_name_unwraps_the_eco_dispatcher():
+    assert mcp_surface.call_tool_name(
+        {"params": {"name": "call", "arguments": {"tool": " wait ", "arguments": {}}}}) == "wait"
+    assert mcp_surface.call_tool_name({"params": {"name": "call", "arguments": {}}}) == "call"
+    assert mcp_surface.call_tool_name({"params": {"name": "members"}}) == "members"
+    assert mcp_surface.call_tool_name({}) == ""
+
+
+def test_slow_note_names_the_inner_eco_tool_and_marks_long_waits():
+    headers = {mcp_endpoint.SESSION_HEADER: "s-eco"}
+    wait_call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                 "params": {"name": "call", "arguments": {"tool": "wait"}}}
+    note = mcp_endpoint.slow_note(headers, wait_call)
+    assert "mcp=tools/call:wait[long] session=s-eco" == note
+    members_call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "call", "arguments": {"tool": "members"}}}
+    note = mcp_endpoint.slow_note(headers, members_call)
+    assert "mcp=tools/call:members session=s-eco" == note
+
+
+
 @pytest.mark.parametrize("value, normalized", [
     (None, None),
     ("", None),
@@ -403,3 +424,86 @@ def test_eco_call_through_http_uses_the_session_tool_surface():
         assert _payload(answer) == {"session": "s-eco"}
     finally:
         rc.set_mode(rc.PROCESS)
+
+
+class _RecordingPool:
+    """Stand-in for a ThreadPoolExecutor that records which pool ran a call."""
+
+    def __init__(self, label, seen):
+        self.label = label
+        self.seen = seen
+
+    def submit(self, fn, *args, **kwargs):
+        from concurrent.futures import Future
+
+        self.seen.append((self.label, args[-1] if args else None))
+        future = Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except BaseException as exc:  # noqa: BLE001 -- handed to the awaiting caller
+            future.set_exception(exc)
+        return future
+
+
+def test_eco_call_uses_the_inner_tools_long_pool_and_name():
+    from types import SimpleNamespace
+
+    def dispatch(name, args):
+        return {"tool": name, "args": args}
+
+    def server():
+        return mcp_rpc.Server(
+            name="test",
+            tools=(
+                {"name": "wait", "description": "a long wait",
+                 "inputSchema": {"type": "object", "properties": {}}},
+                {"name": "whoami", "description": "a short call",
+                 "inputSchema": {"type": "object", "properties": {}}},
+            ),
+            dispatch=dispatch,
+            errors=(_Errors,),
+            surface_for=lambda: mcp_surface.resolve_surface(lambda name: rc.getenv(name)),
+        )
+
+    rc.set_mode(rc.DAEMON)
+    try:
+        endpoint = mcp_endpoint.Endpoint(KEY, server=server, workers=1)
+        seen = []
+        endpoint.pool = _RecordingPool("short", seen)
+        endpoint.long_pool = _RecordingPool("long", seen)
+        ctx = rc.RequestContext(
+            session="s-eco", cwd="/work/eco",
+            env={"CLAUNCH_SESSION": "s-eco", mcp_surface.TOOL_SEARCH_ENV: "false"})
+        entry = SimpleNamespace(session="s-eco", calls={})
+        wait_msg = _rpc("tools/call", 1, name="call",
+                        arguments={"tool": "wait", "arguments": {"seconds": 1}})
+        answer = asyncio.run(endpoint._http_one(entry, ctx, wait_msg))
+        assert _payload(answer) == {"tool": "wait", "args": {"seconds": 1}}
+        short_msg = _rpc("tools/call", 2, name="call",
+                         arguments={"tool": "whoami", "arguments": {}})
+        answer = asyncio.run(endpoint._http_one(entry, ctx, short_msg))
+        assert _payload(answer) == {"tool": "whoami", "args": {}}
+        assert seen == [("long", "wait"), ("short", "whoami")]
+    finally:
+        rc.set_mode(rc.PROCESS)
+
+
+def test_eco_call_envelope_checks_and_records_the_inner_tool():
+    endpoint = mcp_endpoint.Endpoint(KEY, server=_surface_server, workers=1,
+                                     daemon_env=lambda: {})
+    token = mcp_forward.session_token(KEY, "s-eco")
+    env_id = endpoint.put_env({
+        "protocol": mcp_forward.PROTOCOL, "session": "s-eco", "token": token,
+        "env": {"CLAUNCH_SESSION": "s-eco"},
+    })["env_id"]
+    msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+           "params": {"name": "call", "arguments": {"tool": "members", "arguments": {}}}}
+    body = {"protocol": mcp_forward.PROTOCOL, "session": "s-eco", "token": token,
+            "env_id": env_id, "cwd": "/work/eco", "call_id": "1", "msg": msg}
+    prepared = endpoint.prepare(body)
+    assert prepared["tool"] == "members"
+    bad = json.loads(json.dumps(body))
+    bad["msg"]["params"]["arguments"]["tool"] = "wait"
+    with pytest.raises(mcp_endpoint.EndpointError) as err:
+        endpoint.prepare(bad)
+    assert err.value.code == "not-forwarded" and "wait" in str(err.value)

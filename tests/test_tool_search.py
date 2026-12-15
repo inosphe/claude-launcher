@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import pytest
 
 from claude_launcher import mcp_surface, profile as profile_mod
-from claude_launcher import spawn, store
+from claude_launcher import lineage, spawn, store
 from claude_launcher.daemon import harness as harness_mod
 from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.harness import SessionDef
@@ -113,6 +113,17 @@ def test_a_malformed_spawn_tool_search_is_refused(home):
                     parent=CLAUDE_PARENT, depth=0)
 
 
+def test_a_non_claude_child_is_refused_tool_search(home):
+    store.update(lambda doc: doc.setdefault("harnesses", {}).update(
+        {"py": {"command": "python"}}))
+    work = profile_mod.create("work")
+    lineage.set_harness(work, "py")
+    parent = {**CLAUDE_PARENT, "harness": "py", "profile": "work"}
+    with pytest.raises(ValueError, match="claude's switch"):
+        spawn.check(spawn.SpawnPolicy.load(), {"tool_search": "false"},
+                    parent=parent, depth=0)
+
+
 # --------------------------------------------------------------------------- #
 # a running session: restart with the answer changed
 # --------------------------------------------------------------------------- #
@@ -154,6 +165,12 @@ def test_tool_search_refusals_touch_nothing(home, tmp_path, monkeypatch):
         mgr = _manager()
         s1 = mgr.create(SessionDef(
             name="s1", harness="claude", profile="p1", cwd=str(tmp_path)))
+        store.update(lambda doc: doc.setdefault("harnesses", {}).update(
+            {"py": {"command": "python"}}))
+        other = mgr.create(SessionDef(name="s2", harness="py", cwd=str(tmp_path)))
+        with pytest.raises(ManagerError, match="claude's switch"):
+            await mgr.tool_search("s2", "false")
+        assert not other.exited
         with pytest.raises(ManagerError, match="already runs"):
             await mgr.tool_search("s1", None)
         with pytest.raises(ManagerError):
