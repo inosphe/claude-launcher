@@ -1314,6 +1314,10 @@ class SessionManager:
         *exit* goes through since it was written; until now it was the one
         registry change that did not.
         """
+        # A delivery task cancelled before its first step cannot report back,
+        # so clear any wake-delivery count here: an ended session is not
+        # waking (claunch-dwde7 review).
+        self._wake_delivering.pop(session.sdef.name, None)
         if self.shutting_down:
             return
         self._attribute_ending(session)

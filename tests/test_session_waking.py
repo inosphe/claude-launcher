@@ -106,6 +106,18 @@ def test_waking_lasts_until_the_block_that_woke_it_is_typed(home):
     asyncio.run(run())
 
 
+def test_a_session_exit_drops_a_pending_waking_delivery(home):
+    async def run():
+        mgr = _manager()
+        _dead(mgr, "h0")
+        mgr._wake_delivering["h0"] = 1
+        assert mgr.waking_now("h0")
+        mgr._session_exited(mgr.get("h0"))
+        assert not mgr.waking_now("h0")
+
+    asyncio.run(run())
+
+
 def test_session_reads_report_a_wake_under_way(home):
     async def run():
         mgr = _manager()

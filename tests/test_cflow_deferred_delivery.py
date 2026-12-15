@@ -211,6 +211,25 @@ def test_a_queued_factory_is_read_at_send_time_and_reports_its_outcome(tmp_path)
     asyncio.run(run())
 
 
+def test_a_delivery_cancelled_before_its_first_step_still_reports_once(tmp_path):
+    async def run():
+        s = Terminal(tmp_path)
+        outcomes = []
+        assert s.queue_delivery("never", on_done=outcomes.append)
+        (pending,) = tuple(s._deferred_deliveries)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        await asyncio.sleep(0)
+        assert pending.cancelled()
+        assert outcomes == [False]
+        assert s.pending_deliveries() == []
+        assert not s._deferred_deliveries
+        assert not s.writes
+
+    asyncio.run(run())
+
+
 def test_deferred_http_delivery_reports_acceptance_before_draft_release(tmp_path):
     async def run():
         s = Terminal(tmp_path)
