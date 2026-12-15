@@ -3375,7 +3375,11 @@ function railMetaText(s) {
   // so instead of its exit code, because the code is the kill's fact and
   // the pause is the operator's. A marker on a still-running row is a pause
   // whose signal has not landed yet — the same window a kill has.
-  const state = s.archived_at ? "archived" : s.status === "exited"
+  // A wake under way (claunch-dwde7): the daemon reports `waking` while a
+  // held record's wake runs, so the row says so instead of `hold` (still
+  // asleep) or nothing (the staged `starting` row during the relaunch).
+  const waking = !!s.waking;
+  const state = s.archived_at ? "archived" : waking ? "waking" : s.status === "exited"
     ? (s.delayed_at ? restoreQueueText(s) : s.held_at ? (s.hold_pinned_at ? "hold (pinned)" : "hold") : s.failed_at ? `failed ${s.exit_code ?? "?"}`
       : s.paused_at ? "paused" : `exit ${s.exit_code ?? "?"}`)
     : s.paused_at ? "pausing" : s.winddown ? "winding down" : "";
@@ -3417,6 +3421,9 @@ function railEndedText(s) {
   // place; this only stops the line from calling it an ending.
   const restart = typeof restartLabel === "function" ? restartLabel(s) : "";
   if (restart) return restart;
+  // Waking is a return, not the ending that put this record on hold
+  // (claunch-dwde7): the state segment says `waking`.
+  if (s.waking) return "";
   if (a.kind === "self") return a.reason === "handoff" ? "handed off" : "self-exit";
   if (a.kind === "os") return "OS shutdown";
   const verb = s.paused_at ? "paused" : s.held_at ? "held" : "killed";
@@ -14412,13 +14419,16 @@ function dotGrade(s) {
    for a caller that holds a fresher one (the mobile bar). */
 function dotClassOf(s, status) {
   const st = status || (s && s.status) || "unknown";
+  // A wake under way (claunch-dwde7) outranks the held marker: the dot
+  // draws waking, not the hold the record still carries while it exits.
+  const waking = s && s.waking && !s.archived_at ? " waking" : "";
   // A delayed record carries the hold marker too, but is drawn as its own
   // state: it starts by itself (claunch-v4uyt).
   const paused = st === "exited" && s && s.delayed_at ? " delayed"
     : st === "exited" && s && s.held_at ? " hold"
     : st === "exited" && s && s.failed_at ? " failed"
     : st === "exited" && s && s.paused_at ? " paused" : "";
-  return `dot ${st}${paused}${dotGrade(s && { ...s, status: st })}`;
+  return `dot ${st}${waking || paused}${dotGrade(s && { ...s, status: st })}`;
 }
 
 /* What the grade means for this session, in words, for the dot's title. */
@@ -24720,8 +24730,12 @@ function paintHeaderState(name, status, find = $, host = "session", opts = null)
   // where a person asks "why did nothing arrive", so it says the same words the
   // rail row already draws (railMetaText, `hold (pinned)`) rather than the
   // plain `hold` every automatic wake also ends.
-  const pinned = held && !delayed && !!record.hold_pinned_at;
-  const marker = delayed ? "delayed" : pinned ? "hold (pinned)"
+  // Waking (claunch-dwde7): a held (or held-and-pinned) record whose wake is
+  // under way — the old program exiting or the relaunch staged. The badge
+  // says `waking` instead of `hold`, which read as still asleep.
+  const waking = !!record.waking && !archived && !delayed;
+  const pinned = held && !delayed && !waking && !!record.hold_pinned_at;
+  const marker = delayed ? "delayed" : waking ? "waking" : pinned ? "hold (pinned)"
     : held ? "hold" : failed ? "failed" : paused ? "paused" : "";
   const q = delayed && record.restore_queue;
   // A record on the restart axis leads the badge (claunch-fa83c.3). Two
@@ -24743,7 +24757,7 @@ function paintHeaderState(name, status, find = $, host = "session", opts = null)
       badge.className = "badge starting delayed";
     } else {
       badge.textContent = q ? `queued ${q.rank}/${q.total}` : marker || status;
-      badge.className = `badge ${status}${held && !delayed ? " hold" : ""}${pinned ? " pinned" : ""}`
+      badge.className = `badge ${status}${held && !delayed && !waking ? " hold" : ""}${pinned ? " pinned" : ""}`
         + `${marker && marker !== "hold" && !pinned ? ` ${marker}` : ""}`;
     }
     // The rail dot's grade in words (dotTitle): how many rows a busy session
@@ -24751,7 +24765,9 @@ function paintHeaderState(name, status, find = $, host = "session", opts = null)
     // poll's record agrees with the socket's word, or the two would contradict.
     // A pinned hold outranks the grade: it is the reason a message did not
     // arrive, and the dot's "exited" would not say so.
-    badge.title = pinned
+    badge.title = waking
+      ? "waking — a held session is being brought back; the conversation resumes when it starts"
+      : pinned
       ? "hold (pinned) — nothing wakes this session but a person's wake or respawn; "
         + "mesh messages, thread deliveries, notices and the restore queue do not reach it"
       : typeof dotTitle === "function" && record.status === status
@@ -34180,7 +34196,7 @@ function syncMobileBars() {
   // (claunch-aojyf review): left out, a pinned hold was read as a live status
   // and hid resume, the one move it needs.
   // Kept inside the function so a harness that slices just this function runs.
-  const dead = ["paused", "hold (pinned)", "hold", "delayed", "failed"];
+  const dead = ["paused", "waking", "hold (pinned)", "hold", "delayed", "failed"];
   const word = dead.includes(status) ? status : "";
   // The dot's marker is the state under the word, not the word: a pinned hold
   // is a hold here, and "hold (pinned)" is not a class token (a space in one
