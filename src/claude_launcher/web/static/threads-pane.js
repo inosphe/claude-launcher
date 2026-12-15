@@ -2415,23 +2415,44 @@ function ThreadsPaneModule(deps) {
      the shell's queue when the card is drawn, so a proposal decided in the
      cli pane reads as decided here too. Accept and reject are the same
      user requests the cli pane makes (cli-pane.js decide); only they type
-     the input into the shell. */
+     the input into the shell.
+
+     A proposal can make the shell's record before any child runs: the child
+     starts with the cli pane's first viewer, and the daemon refuses an
+     accept until then (409). So the card also reads the shell's status and,
+     while no child runs, keeps accept disabled and says to open the cli pane
+     first. It reads both again every SHELL_RECHECK ms while the proposal
+     waits on a stopped shell, so accept comes on once the pane has started
+     the shell. */
   const SHELL_STATE_LABEL = {pending: "수락 대기", accepted: "수락됨", rejected: "거절됨",
                              withdrawn: "철회됨", expired: "만료됨"};
   const SHELL_QUEUE_TTL = 5000;
-  const shellQueues = new Map();       // session -> {at, rows: Promise}
+  const SHELL_RECHECK = 3000;
+  const SHELL_STOPPED_NOTE = "셸이 실행 중이 아닙니다. 「cli 창 열기」로 셸을 시작하면 수락할 수 있습니다.";
+  const shellQueues = new Map();       // session -> {at, rows: Promise<{rows, running}>}
   function shellOf(m) {
     const r = m && m.data && m.data.shell_request;
     return r && r.suggestion && r.session && typeof r.text === "string" ? r : null;
   }
   function shellBase(session) { return `/api/sessions/${encodeURIComponent(session)}/shell`; }
+  const shellJson = (url) => api(url, {noBatch: true})
+    .then((resp) => (resp && resp.ok ? resp.json() : null))
+    .catch(() => null);
+  /* {rows, running}: rows is the queue (null: unreadable); running is true
+     while a child runs, false when none does, null when the status is
+     unreadable -- then the card offers accept and the daemon decides. */
+  // fresh: true reads now; a number is the oldest answer (ms) to reuse, so
+  // cards of one session rechecking together share one read.
   function shellQueue(session, fresh) {
     const held = shellQueues.get(session);
-    if (!fresh && held && Date.now() - held.at < SHELL_QUEUE_TTL) return held.rows;
-    const rows = api(`${shellBase(session)}/suggestions`, {noBatch: true})
-      .then((resp) => (resp && resp.ok ? resp.json() : null))
-      .then((doc) => (doc && Array.isArray(doc.suggestions) ? doc.suggestions : null))
-      .catch(() => null);
+    const ttl = fresh === true ? 0 : typeof fresh === "number" ? fresh : SHELL_QUEUE_TTL;
+    if (held && Date.now() - held.at < ttl) return held.rows;
+    const base = shellBase(session);
+    const rows = Promise.all([shellJson(`${base}/suggestions`), shellJson(base)])
+      .then(([queue, status]) => ({
+        rows: queue && Array.isArray(queue.suggestions) ? queue.suggestions : null,
+        running: status && typeof status.exited === "boolean" ? !status.exited : null,
+      }));
     shellQueues.set(session, {at: Date.now(), rows});
     return rows;
   }
@@ -2460,7 +2481,8 @@ function ThreadsPaneModule(deps) {
     const note = node("div", "th-shell-note", "");
     actions.append(accept, reject, open);
     box.append(actions, note);
-    const paint = (row) => {
+    let recheck = 0;
+    const paint = (row, running) => {
       const st = row ? row.state : (row === null ? "" : "gone");
       box.dataset.state = st || "unknown";
       state.textContent = st === "gone" ? "대기열에 없음"
@@ -2469,9 +2491,24 @@ function ThreadsPaneModule(deps) {
       const waiting = st === "pending";
       accept.hidden = !waiting;
       reject.hidden = !waiting;
+      const stopped = waiting && running === false;
+      box.dataset.shell = running === null ? "unknown" : running ? "running" : "stopped";
+      accept.disabled = stopped;
+      if (stopped) note.textContent = SHELL_STOPPED_NOTE;
+      else if (note.textContent === SHELL_STOPPED_NOTE) note.textContent = "";
+      return stopped;
     };
-    const refresh = (fresh) => shellQueue(req.session, fresh).then((rows) => {
-      paint(rows === null ? null : (rows.find((r) => r.id === req.suggestion) || undefined));
+    const refresh = (fresh) => shellQueue(req.session, fresh).then(({rows, running}) => {
+      const stopped = paint(rows === null ? null : (rows.find((r) => r.id === req.suggestion) || undefined),
+                            running);
+      // Read again while the proposal waits on a stopped shell; a card taken
+      // off the page stops reading.
+      if (stopped && !recheck && typeof setTimeout === "function") {
+        recheck = setTimeout(() => {
+          recheck = 0;
+          if (box.isConnected !== false) refresh(SHELL_RECHECK / 2);
+        }, SHELL_RECHECK) || -1;
+      }
     });
     const decide = async (verb) => {
       accept.disabled = reject.disabled = true;

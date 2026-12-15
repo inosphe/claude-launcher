@@ -37,8 +37,8 @@ it — the block's last lines say so too:
 
 1. `shell_suggest(text="<exact input>", why="<one sentence>")` queues it
    in the CLI pane and answers with its id (`sh-xxxxxx`).
-2. The pane may be closed: post it with `thread_shell_request(suggestion=<id>)`
-   in a thread, a card the user can accept (or give it `text` for 1 and 2).
+2. Post it in a thread as a card the user can accept:
+   `thread_shell_request(suggestion=<id>)` (or `text` for 1 and 2).
 3. `shell_suggestions` shows if it was accepted, rejected or still
    pending; `shell_withdraw` takes it back.
 4. Once it is accepted, `shell_read` with no `offset` reads its output.
@@ -51,6 +51,10 @@ act.
 
 The dashboard's **CLI tab** (`#cli`) is a different shell: the user's own,
 with no agent routes at all. Your tools never reach it.
+
+Use a proposal when you need a command whose output only that shell can show
+(an interactive login, a machine-local tool, a destructive step the user
+must own), and read its output with `shell_read` afterwards.
 
 Never say a command ran because you proposed it. Say you proposed it and
 which suggestion id; the output appears only if the user accepts.

@@ -15359,6 +15359,7 @@ a.th-work-issue:hover, a.th-work-session:hover { text-decoration: underline; }
 .th-shell-why { margin-top: 4px; opacity: .85; overflow-wrap: anywhere; }
 .th-shell-actions { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
 .th-shell-accept { border-color: #d29922; color: #d29922; font-weight: 600; }
+.th-shell-accept:disabled { opacity: .45; cursor: not-allowed; }
 .th-shell-note:empty { display: none; }
 .th-shell-note { margin-top: 4px; color: var(--warn, #d6a04a); font-size: .9em; overflow-wrap: anywhere; }
 
