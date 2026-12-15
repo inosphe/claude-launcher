@@ -273,5 +273,10 @@ const lit = () => cliBtn.classList.contains("has-news");
   assert.ok(/proxy\.textContent = source\.textContent\.trim\(\)/.test(toolbar),
             "and the menu copies the button's label verbatim");
 
+  // The panes button folds a waiting proposal into the amber news light
+  // (claunch-ontps), not the blue `has-resource` every open-able pane wears:
+  // an owed decision has to stand out from "a pane exists".
+  assert.ok(/btn\.classList\.contains\("has-pending"\) && !lit\.includes\("has-news"\)\) lit\.push\("has-news"\)/
+              .test(src), "paneMenuLights folds has-pending into has-news");
   console.log("shellnews_check OK");
 })().catch((e) => { console.error(e); process.exit(1); });
