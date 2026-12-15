@@ -5,8 +5,8 @@ repository reaches it through ``claunch gate regression-targets``. This file is 
 this repository's own gates (and ``claunch gate`` itself when it runs inside a
 claude-launcher checkout) reach the copy in the tree being checked rather than
 the installed one -- the rule ``tests/test_gates_run_this_checkout.py`` holds
-every gate under ``tools/`` to. Same flags and exit codes: 0 a failed job
-young enough for handle-regression, 1 none, 2 could not tell.
+every gate under ``tools/`` to. Same flags and exit codes: 0 a failed job that
+is a handle-regression target, 3 inconclusive only, 1 none, 2 could not tell.
 """
 
 from __future__ import annotations
