@@ -746,6 +746,16 @@ screens are how it gets one). `claunch run` never writes the file; when the
 flag is missing on a profile that has a credential it prints a hint naming
 `claunch onboard <name>`.
 
+Claude Code also asks a workspace trust question the first time it starts in
+a directory. A claunch session's terminal cannot answer that dialog, so the
+process exits before the session starts. When the daemon launches a
+claude-harness session it checks the profile's `.claude.json`
+(`projects[<directory>].hasTrustDialogAccepted`) for the session's working
+directory and writes that flag when it is missing, keeping the rest of the
+file intact. Fresh worktrees created for a session therefore need no manual
+trust confirmation; a `.claude.json` that cannot be parsed is left untouched
+and the session starts as before.
+
 ## Seeding (skip onboarding)
 
 A profile is a fresh `CLAUDE_CONFIG_DIR`, so Claude Code would replay onboarding /
