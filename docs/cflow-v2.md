@@ -187,6 +187,16 @@ nodes:
   형태의 값 참조는 렌더 시점에 런 데이터로 채운다. text id는 전개 후의 템플릿에서
   계산하므로 값 참조가 text id를 바꾸지 않는다.
 - `returns`가 없으면 결과는 `{outcome: ok}` 하나다.
+- `returns` 필드 형식 `commit`(`commit?`)은 커밋 해시다(claunch-ega6b). 검사는
+  `str`과 같고, 작업 보고(`flow_report`, 보고 이동 요청)에서 엔진이 값을 런
+  체크아웃(`data.workspace_move.worktree`가 있으면 그 워크트리)에서
+  `git rev-parse --verify <값>^{commit}`으로 풀어 40자 전체 해시를 기록한다.
+  16진수 4자 이상이 아니거나, 그 체크아웃에 없거나, 여러 커밋에 해당하면 보고를
+  거절하고 필드 이름과 이유를 돌려준다. 런 디렉터리가 git 체크아웃이 아니면 판정할
+  수 없으므로 값을 그대로 둔다. 정본 워크플로는 착지 기록으로 흐르는 tip(pr-open,
+  landing-reissue-mark, rebase, integration-request, landed)을 이 형식으로 선언한다
+  — 줄여 쓴 tip이 `data.landing.tip`에 그대로 남아 landed-check가 판정 불가를 낸
+  사고가 그 근거다.
 - `sims: deny`(선택, 값은 `deny` 하나): 이 작업이 활성인 동안 드라이버 세션의
   `sim_start`·`sim_round`를 sim API가 거절한다(claunch-efnbt.9). 컴파일러는 IR 작업
   노드의 `props["sims"]`에 싣고, 판정은 `sim/run_gate.py`가 한다. 같은 표시가 있는
@@ -1325,7 +1335,8 @@ v1 `checklist:`의 대응:
 gds-job-v2의 give-up). 선택 하나에 구조화된 사유를 싣는다.
 
 - 형식: `fields: {이름: 타입}`. 타입은 `returns`와 같다(`str`·`int`·`float`·`bool`·
-  `list`·`dict`·`any`, 끝의 `?`는 선택 필드). 문자열 목록(`[a, b, c]`)은 그 값 가운데
+  `list`·`dict`·`any`·`commit`, 끝의 `?`는 선택 필드. 선택지 필드의 `commit`은 `str`로만
+  검사하고 해시로 풀지 않는다). 문자열 목록(`[a, b, c]`)은 그 값 가운데
   하나여야 하는 필드다. 빈 `fields`, 모르는 타입, `interval`과 함께 쓰는 것은 컴파일
   오류다.
 - 고르기: `flow_select`의 `value`(객체)로 넘긴다. 엔진이 필수 필드·타입·목록 값과

@@ -290,7 +290,7 @@ SIBLINGS = {
     "call": ("with", "cases"),
     "return": ("value",),
 }
-RETURN_TYPES = ("str", "int", "float", "bool", "list", "dict", "any")
+RETURN_TYPES = ("str", "int", "float", "bool", "list", "dict", "any", "commit")
 PROC_KEYS = ("description", "params", "returns", "nodes", "body")
 PARAM_KEYS = ("type", "required", "default", "description")
 #: A procedure param of this type takes a tree (``with: {p: <tree>}``) that the
