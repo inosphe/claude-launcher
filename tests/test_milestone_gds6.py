@@ -1503,3 +1503,121 @@ def test_ui_drafts_names_an_unreadable_path_apart_from_a_missing_public(fake):
     code, out, err = _go("ui-drafts", _planner(fake.url), public="https://relay.example")
     assert code == 0 and json.loads(out[0])["drafts"][0]["url"] == ""
     assert len(err) == 1 and "공개 주소 미설정" not in err[0] and "path" in err[0]
+
+
+# ------------------------------------------------- resources (claunch-ucx1y)
+# The fake answers in the shape gds6-0qw1.64 gives GET /api/resource-needs/unsecured.
+
+def _need(need_id, kind, subject, uses, tried=()):
+    return {"need_id": need_id, "row_id": need_id, "engine_kind": kind, "subject": subject,
+            "status": "missing", "weak_only": all(u["strength"] == "weak" for u in uses),
+            "content": {"found": False, "tried": list(tried), "reason": "r", "ref": "master",
+                        "sha": "a" * 40, "checked_at": "2026-12-15T01:00:00Z", "checked_refs": []},
+            "uses": uses}
+
+
+def _use(frame, via, strength, place=None):
+    u = {"frame_id": frame, "milestone": "M1", "position": 1, "work_id": "w", "work_title": "t",
+         "via": via, "strength": strength, "evidence": "e"}
+    if place:
+        u["place"] = place
+    return u
+
+
+MEASURED = {"catalog_id": "c1", "ref": "master", "sha": "b" * 40,
+            "checked_at": "2026-12-15T01:00:00Z"}
+RESOURCES = {
+    "ok": True, "measured": MEASURED,
+    "counts": {"measured": 3, "found": 1, "missing": 2, "unmeasured": 0, "unsecured": 2},
+    "unsecured": [
+        _need("n1", "table", "items",
+              [_use("fr-a", "field", "strong", {"file": "data/items.csv", "fields": ["id", "name"]})],
+              tried=["items.csv", "items.json"]),
+        _need("n2", "sound", "bgm", [_use("fr-a", "future-via", "weak")]),
+    ],
+    "by_scope": [{"frame_id": "fr-a", "milestone": "M1", "position": 1,
+                  "rows": [{"need_id": "n1", "place": {"file": "data/items.csv",
+                                                        "fields": ["id", "name"]}},
+                           {"need_id": "n2"}]}],
+    "weak_only": False,
+}
+
+
+def test_resources_prints_meta_counts_and_rows_per_scope(fake):
+    fake.on("GET", "/api/resource-needs/unsecured", (200, RESOURCES))
+    code, out, err = _go("resources", _planner(fake.url))
+    assert (code, err) == (0, [])
+    text = "\n".join(out)
+    assert "master@" + "b" * 12 in text and "2026-12-15T01:00:00Z" in text
+    assert "counts: measured=3 found=1 missing=2 unmeasured=0 unsecured=2" in text
+    assert "M1 #1 fr-a" in text
+    assert "table:items" in text and "data/items.csv (id, name)" in text
+    assert "tried: items.csv, items.json" in text
+    assert fake.paths() == [("GET", "/api/resource-needs/unsecured")]
+
+
+def test_resources_shows_a_weak_row_as_linked_by_name_only_and_keeps_an_unknown_via(fake):
+    fake.on("GET", "/api/resource-needs/unsecured", (200, RESOURCES))
+    _, out, _ = _go("resources", _planner(fake.url))
+    weak = [line for line in out if "sound:bgm" in line][0]
+    assert "글에서 이름으로만 이어짐" in weak and "future-via" in weak
+    strong = [line for line in out if "table:items" in line][0]
+    assert "via field" in strong and "글에서 이름으로만" not in strong
+
+
+@pytest.mark.parametrize("answer", [
+    {"ok": True, "measured": None, "counts": {"measured": 0, "found": 0, "missing": 0,
+                                               "unmeasured": 211, "unsecured": 0},
+     "unsecured": [], "by_scope": []},
+    {"ok": True, "measured": MEASURED, "counts": {"measured": 0, "found": 0, "missing": 0,
+                                                   "unmeasured": 5, "unsecured": 0},
+     "unsecured": [], "by_scope": []},
+])
+def test_resources_before_a_measurement_says_so_and_exits_0(fake, answer):
+    fake.on("GET", "/api/resource-needs/unsecured", (200, answer))
+    code, out, err = _go("resources", _planner(fake.url))
+    assert (code, err) == (0, [])
+    assert out[-1] == milestone_gds6.RESOURCES_UNMEASURED
+    assert "카탈로그 다시 읽기 필요(사람 몫)" in out[-1]
+
+
+def test_resources_json_is_the_servers_answer_as_it_is(fake):
+    fake.on("GET", "/api/resource-needs/unsecured", (200, RESOURCES))
+    code, out, err = _go("resources", _planner(fake.url), json=True)
+    assert (code, err) == (0, []) and len(out) == 1
+    assert json.loads(out[0]) == RESOURCES
+
+
+def test_resources_never_posts_and_the_path_is_get_only(fake):
+    fake.on("GET", "/api/resource-needs/unsecured", (200, RESOURCES))
+    _go("resources", _planner(fake.url))
+    assert all(m == "GET" for m, _ in fake.paths())
+    for method in ("POST", "DELETE"):
+        with pytest.raises(ValueError):
+            milestone_gds6.call("http://127.0.0.1:1", "w", method, "/api/resource-needs/unsecured")
+    with pytest.raises(ValueError):
+        milestone_gds6.call("http://127.0.0.1:1", "w", "POST", "/api/catalog")
+
+
+def test_resources_404_names_an_older_gds6_and_a_server_error_is_refused(fake):
+    code, out, err = _go("resources", _planner(fake.url))  # fake answers 404 for an unknown route
+    assert code == 1 and out == [] and "옛 gds6" in err[0] and "404" in err[0]
+    fake.on("GET", "/api/resource-needs/unsecured", (500, {"error": "boom"}))
+    code, out, err = _go("resources", _planner(fake.url))
+    assert code == 1 and "boom" in err[0] and "옛 gds6" not in err[0]
+
+
+def test_resources_unreachable_server_is_exit_2():
+    assert _go("resources", _planner("http://127.0.0.1:1"))[0] == 2
+
+
+def test_resources_sends_the_same_bearer_header_as_the_other_ops(monkeypatch):
+    monkeypatch.setenv(planner_http.TOKEN_ENV, " tok-1 ")
+    monkeypatch.delenv(planner_http.TOKEN_FILE_ENV, raising=False)
+    seen = _Seen()
+    out, err = [], []
+    code = milestone_gds6.run("resources", _planner("http://gds6.invalid"), {},
+                              out.append, err.append, opener=seen)
+    assert code == 0
+    assert seen.reqs[0].get_header("Authorization") == "Bearer tok-1"
+    assert seen.reqs[0].full_url.endswith("/w/ws%20one/api/resource-needs/unsecured")

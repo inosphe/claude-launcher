@@ -417,6 +417,10 @@ run 응답의 판정은 위에서부터 처음 맞는 줄이다: `status == done
 `questions > 0` → 3(결정 대기), 그 밖 → 진행 중(`wait` 는 다시 읽는다).
 design 이 409 를 받으면 몸의 `open_run` 으로 가른다. 있으면 6(열린 옛 실행)이다. 없으면 그
 갈래·루트의 실측이 없다는 뜻이라 scan 을 한 번 부르고 다시 요청한다. 다시 409 면 1 이다.
+읽기 전용 `claunch milestone gds6 resources --spec <명세> [--json]` 은 리소스 미확보 목록
+(`GET /api/resource-needs/unsecured`)을 범위별로 보인다. 카탈로그를 다시 읽는 `POST /api/catalog`
+는 실데이터를 쓰므로 부르지 않고(사람 몫), 측정 전이면 그 안내를 내고 0 으로 끝난다. `--json` 은
+서버 응답 그대로다. 옛 gds6 은 404 라서 1 이다.
 종료 코드와 출력 줄은 참고 구현 `gds6-worker` 와 같다:
 
 | 코드 | 뜻 | `milestone-scope-v2` 의 처리 |
