@@ -1,0 +1,531 @@
+"""Removing a launcher checkout: the one deletion every caller goes through
+(claunch-t9ska.4, design th-a0dbf0 v3 section 3, invariants I2 I9 I10 I11).
+
+``claunch worktree remove``, the Worktrees page, ``claunch worktree prune``
+and ``claunch milestone scope-prune`` all end in :func:`remove`. It answers
+``{"state": removed|partial|kept, "reason", "left", "links", ...}`` and never
+raises for a checkout it decided to keep.
+
+**A link is never followed** (the user's first requirement, th-a0dbf0
+m-4b5f63a9; spec m-150dcc52). The rules this file keeps:
+
+1. Whether an entry is a link is read from ``os.lstat`` alone -- its reparse
+   attribute and tag -- through :func:`worktree_clone.links.classify`, the
+   one shared test. Any reparse point is a link, whatever its tag; nothing
+   here calls ``os.path.isdir``, ``Path.is_dir`` or ``DirEntry.is_junction``.
+2. A link is removed as itself with :func:`worktree_clone.links.remove_link`
+   (a directory link with ``os.rmdir``, a file link with ``os.unlink``). The
+   walk enters only an entry classified ``dir``.
+3. No ``shutil.rmtree``, ``Remove-Item -Recurse``, ``rd /s``, ``git clean``
+   or ``git worktree remove`` (with or without ``--force``): git is asked only
+   to list (``status``, ``worktree list``) and to ``worktree prune`` the
+   registration of a directory that is already gone.
+4. Before an entry is deleted, the real path of the directory holding it must
+   lie inside the real path of the checkout; otherwise the removal stops
+   there and the checkout is kept, with what was left.
+5. Proven by a real junction in ``tests/test_worktree_remove.py`` (I10) on
+   every deletion path: :func:`remove`, :func:`delete_entries` (a ``temp``
+   checkout's ``??`` cleanup), a second :func:`remove` of a ``partial`` one,
+   and a tree deeper than MAX_PATH (``\\\\?\\`` paths).
+
+What is kept (I11): a modified tracked file, and a ``??`` file that the
+creation snapshot (:func:`worktree.read_snapshot`) does not hold as it is now.
+Ignored files go. A checkout without a snapshot therefore keeps every ``??``
+file -- which is what ``git worktree remove`` without ``--force`` refused.
+
+Whose checkout (I9): the owner is the creation record's ``owner``
+(:func:`worktree.create`) or, for a scope checkout made before
+``worktree.create`` made them, the ``session`` of its scope owner record. An
+automatic removal (``explicit=False``) takes only its own session's; one with
+no record is kept as "owner unknown". An explicit removal takes a checkout with
+no record, and refuses another session's while it runs inside a session.
+"""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import os
+import stat
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from . import worktree as worktree_mod
+from .worktree_clone import links
+
+#: Whether a link inside a checkout is removed (as itself) or keeps the whole
+#: checkout. Off until the real-junction test (I10) passed on every deletion
+#: path; the test pins its value.
+REMOVE_LINKS = False
+
+#: The scope owner record milestone.py wrote before ``worktree.create`` made
+#: scope checkouts (claunch-l3pur.1); read here as a second owner source.
+SCOPE_OWNER = "claunch-scope-owner.json"
+
+#: Seconds before the one retry of a walk that met a held file (a file another
+#: process held made the first attempt fail and the second succeed on two of
+#: the checkouts removed by hand, claunch-l3pur.1; holder: cause unknown).
+RETRY_SECONDS = 3.0
+
+#: How many leftover paths an answer lists.
+LEFT_SHOWN = 20
+
+REMOVED, PARTIAL, KEPT = "removed", "partial", "kept"
+
+#: Why a checkout was kept (the answer's ``code``; ``removed``/``partial``
+#: otherwise): a guarded path (main checkout, the caller's own, a link at the
+#: path), not a worktree of the repository, its owner, changes that would be
+#: lost (I11), a link while :data:`REMOVE_LINKS` is off, and a walk stopped by
+#: the boundary check.
+GUARDED, NOT_WORKTREE, OWNER, CHANGES, LINK, OUTSIDE = (
+    "guarded", "not_worktree", "owner", "changes", "link", "outside")
+
+_HELD = {errno.EACCES, errno.EBUSY, errno.EPERM}
+_HELD_WINERRORS = {5, 32, 33, 145}  # denied, sharing, lock violation, not empty
+
+
+class _Outside(Exception):
+    """A directory the walk reached resolves outside the checkout."""
+
+
+def _ext(path: str) -> str:
+    """``path`` in the form every os call here uses: absolute, and on Windows
+    with the ``\\\\?\\`` prefix so a path over MAX_PATH works."""
+    p = os.path.abspath(path)
+    if sys.platform != "win32" or p.startswith("\\\\?\\"):
+        return p
+    if p.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + p[2:]
+    return "\\\\?\\" + p
+
+
+def _plain(path: str) -> str:
+    """``path`` without the extended prefix (what an answer reports)."""
+    if path.startswith("\\\\?\\UNC\\"):
+        path = "\\\\" + path[len("\\\\?\\UNC\\"):]
+    elif path.startswith("\\\\?\\"):
+        path = path[len("\\\\?\\"):]
+    return os.path.normpath(path)
+
+
+def _real(path: str) -> str:
+    """The real path of ``path``, normalised for comparison."""
+    return os.path.normcase(_plain(os.path.realpath(path)))
+
+
+def _within(child_real: str, parent_real: str) -> bool:
+    return child_real == parent_real or child_real.startswith(parent_real.rstrip(os.sep) + os.sep)
+
+
+def _held(exc: OSError) -> bool:
+    return exc.errno in _HELD or getattr(exc, "winerror", None) in _HELD_WINERRORS
+
+
+class _Walk:
+    """One deletion pass over entries of a checkout: what it removed, which
+    links it removed, what it could not."""
+
+    def __init__(self, boundary_real: str, remove_links: bool) -> None:
+        self.boundary = boundary_real
+        self.remove_links = remove_links
+        self.links: List[str] = []
+        self.left: List[str] = []
+        self.held = False
+
+    def _fail(self, path: str, exc: OSError) -> None:
+        self.left.append(_plain(path))
+        self.held = self.held or _held(exc)
+
+    def _check_dir(self, directory: str) -> None:
+        if not _within(_real(directory), self.boundary):
+            raise _Outside(_plain(directory))
+
+    def entry(self, path: str) -> None:
+        """Delete ``path`` -- a link as itself, a file, or a real directory
+        with everything under it -- never following a link."""
+        self._check_dir(os.path.dirname(path))
+        kind = links.classify(path)
+        if kind == links.MISSING:
+            return
+        if kind in (links.DIR_LINK, links.FILE_LINK):
+            if not self.remove_links:
+                self.left.append(_plain(path))
+                return
+            try:
+                links.remove_link(path)
+                self.links.append(_plain(path))
+            except OSError as exc:
+                self._fail(path, exc)
+            return
+        if kind == links.FILE:
+            self._unlink(path)
+            return
+        self._tree(path)
+
+    def _unlink(self, path: str) -> None:
+        try:
+            os.unlink(path)
+        except PermissionError:
+            try:  # a read-only file (git object, packed file) on Windows
+                os.chmod(path, stat.S_IWRITE)
+                os.unlink(path)
+            except OSError as exc:
+                self._fail(path, exc)
+        except OSError as exc:
+            self._fail(path, exc)
+
+    def _tree(self, top: str) -> None:
+        """Post-order over a real directory: enter only ``dir`` entries."""
+        stack: List[Tuple[str, bool]] = [(top, False)]
+        while stack:
+            directory, done = stack.pop()
+            if done:
+                try:
+                    os.rmdir(directory)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    if not any(p.startswith(_plain(directory) + os.sep) for p in self.left):
+                        self._fail(directory, exc)
+                continue
+            self._check_dir(directory)
+            stack.append((directory, True))
+            try:
+                names = os.listdir(directory)
+            except OSError as exc:
+                self._fail(directory, exc)
+                continue
+            for name in names:
+                path = os.path.join(directory, name)
+                kind = links.classify(path)
+                if kind == links.DIR:
+                    stack.append((path, False))
+                elif kind in (links.DIR_LINK, links.FILE_LINK):
+                    if not self.remove_links:
+                        self.left.append(_plain(path))
+                        continue
+                    try:
+                        links.remove_link(path)
+                        self.links.append(_plain(path))
+                    except OSError as exc:
+                        self._fail(path, exc)
+                elif kind == links.FILE:
+                    self._unlink(path)
+
+
+def find_link(path: str) -> str:
+    """The first link (any reparse point) under ``path``, not followed, else
+    ``""``; judged by :func:`links.classify` alone."""
+    stack = [_ext(path)]
+    while stack:
+        directory = stack.pop()
+        for name in os.listdir(directory):
+            entry = os.path.join(directory, name)
+            kind = links.classify(entry)
+            if kind in (links.DIR_LINK, links.FILE_LINK):
+                return _plain(entry)
+            if kind == links.DIR:
+                stack.append(entry)
+    return ""
+
+
+def _admin(path: Path) -> Optional[Path]:
+    return worktree_mod._admin_dir(path)
+
+
+def owner_of(path: Path) -> str:
+    """The session that owns the checkout at ``path``, ``""`` when no record
+    names one."""
+    owner = worktree_mod._read_record(path).get("owner")
+    if isinstance(owner, str) and owner:
+        return owner
+    admin = _admin(path)
+    if admin is None:
+        return ""
+    try:
+        data = json.loads((admin / SCOPE_OWNER).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    got = data.get("session") if isinstance(data, dict) else None
+    return got if isinstance(got, str) else ""
+
+
+def _status(path: Path) -> Tuple[Optional[List[str]], List[str], str]:
+    """``(tracked changes, ?? paths, error)`` of the checkout at ``path``."""
+    done = worktree_mod._git(["-c", "core.longpaths=true", "status", "--porcelain=v1", "-z",
+                              "--untracked-files=all"], cwd=str(path))
+    if done.returncode != 0:
+        return None, [], (done.stderr or done.stdout or "git status failed").strip()
+    tracked: List[str] = []
+    untracked: List[str] = []
+    tokens = (done.stdout or "").split("\0")
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        i += 1
+        if len(tok) < 4:
+            continue
+        code, rel = tok[:2], tok[3:]
+        if code == "??":
+            untracked.append(rel)
+            continue
+        tracked.append(rel)
+        if code[0] in "RC":
+            i += 1  # the rename's source path follows
+    return tracked, untracked, ""
+
+
+def _matches(path: Path, rel: str, item: dict) -> bool:
+    """Whether the ``??`` file ``rel`` is still what the snapshot recorded."""
+    full = _ext(str(path / rel))
+    if item.get("via_link") or item.get("link"):
+        return links.classify(full) != links.MISSING
+    try:
+        st = os.lstat(full)
+    except OSError:
+        return False
+    if "size" in item and st.st_size != item["size"]:
+        return False
+    if "sha1" in item:
+        h = hashlib.sha1()
+        try:
+            with open(full, "rb") as fh:
+                for block in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(block)
+        except OSError:
+            return False
+        return h.hexdigest() == item["sha1"]
+    return st.st_mtime_ns == item.get("mtime_ns")
+
+
+def unsaved(path: Path) -> Tuple[List[str], List[str], str]:
+    """What removing the checkout would lose (I11): ``(modified tracked
+    files, ?? files not as the creation snapshot holds them, error)``."""
+    tracked, untracked, error = _status(path)
+    if tracked is None:
+        return [], [], error
+    snap: Dict[str, dict] = {}
+    for item in worktree_mod.read_snapshot(path).get("entries") or []:
+        if isinstance(item, dict) and isinstance(item.get("path"), str):
+            snap[item["path"]] = item
+    changed = [rel for rel in untracked if rel not in snap or not _matches(path, rel, snap[rel])]
+    return tracked, changed, ""
+
+
+#: Written to the checkout's git admin directory before the first file is
+#: deleted; ``git worktree prune`` takes it with the admin directory.
+REMOVING = "claunch-removing.json"
+
+
+def _removing(path: Path) -> Optional[dict]:
+    admin = _admin(path)
+    if admin is None:
+        return None
+    try:
+        data = json.loads((admin / REMOVING).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _mark_removing(path: Path, session: str) -> None:
+    admin = _admin(path)
+    if admin is None:
+        return
+    try:
+        (admin / REMOVING).write_text(json.dumps({"session": session, "at": time.time()}),
+                                      encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _answer(root: Path, path: Path, state: str, reason: str = "", *, left=(), link_paths=(),
+            dry_run: bool = False, owner: str = "", code: str = "") -> dict:
+    left = list(left)
+    return {"path": str(path), "root": str(root), "state": state, "reason": reason,
+            "code": code or state,
+            "left": left[:LEFT_SHOWN], "left_count": len(left), "links": list(link_paths),
+            "owner": owner, "dry_run": dry_run}
+
+
+def _session() -> str:
+    return os.environ.get(worktree_mod.SESSION_ENV, "")
+
+
+def remove(root, path, *, session: Optional[str] = None, explicit: bool = False,
+           force: bool = False, dry_run: bool = False, owner_hint: str = "") -> dict:
+    """Remove the checkout ``path`` of the repository ``root`` (the branch
+    stays). See the module docstring for what is kept and why.
+
+    ``session`` defaults to ``CLAUNCH_SESSION``. ``explicit``: a person or a
+    command named this checkout (not a sweep). ``force``: lose modified and
+    ``??`` files too (the Worktrees page's "discard" -- a person's choice);
+    a link is still never followed, and the answer's ``discarded`` lists what
+    was lost. ``dry_run``: decide, delete nothing. ``owner_hint``: the owner
+    the caller's own record names, used when the checkout carries none (a
+    temporary checkout milestone.py made beside an ``<name>.owner.json``)."""
+    root = Path(os.path.abspath(str(root)))
+    path = Path(os.path.abspath(str(path)))
+    me = _session() if session is None else session
+
+    def kept(reason: str, code: str, **kw) -> dict:
+        return _answer(root, path, KEPT, reason, dry_run=dry_run, code=code, **kw)
+
+    main = worktree_mod.repo_root(str(root)) if links.classify(str(root)) == links.DIR else None
+    for guarded in (root, main):
+        if guarded is not None and _within(_real(str(guarded)), _real(str(path))):
+            return kept(f"{guarded} is that checkout or inside it (the repository's main "
+                        "checkout or the caller's own)", GUARDED)
+    if _within(_real(os.getcwd()), _real(str(path))):
+        return kept("this process runs inside that checkout", GUARDED)
+    if not os.path.lexists(_ext(str(path))):
+        if not dry_run:
+            worktree_mod._git(["worktree", "prune"], cwd=str(root))
+        return _answer(root, path, REMOVED, "the directory was already gone; "
+                       "git's record of it is pruned", dry_run=dry_run)
+    if not worktree_mod._registered(root, path):
+        return kept(f"not a worktree of {root} (not in git worktree list)", NOT_WORKTREE)
+    if links.classify(_ext(str(path))) != links.DIR:
+        return kept("the checkout path is itself a link or not a directory", GUARDED)
+    owner = owner_of(path) or owner_hint
+    if not explicit:
+        if not owner:
+            return kept("owner unknown: no owner record", OWNER, owner=owner)
+        if owner != me:
+            return kept(f"owned by {owner}, not {me or '?'}", OWNER, owner=owner)
+    elif owner and me and owner != me:
+        return kept(f"owned by {owner}; this session is {me}", OWNER, owner=owner)
+    # A removal that began and left files (partial) has deleted tracked
+    # files and perhaps the .gitignore: its changes were judged before the
+    # first attempt, and judging them again would keep it for ever.
+    resumed = _removing(path) is not None
+    tracked, changed, error = ([], [], "") if resumed else unsaved(path)
+    discarded = {"tracked": tracked, "untracked": changed} if force else None
+    if error and not force:
+        return kept(f"cannot read its changes: {error}", CHANGES, owner=owner)
+    if not force:
+        if tracked or changed:
+            first = (tracked or changed)[0]
+            return kept(f"{len(tracked)} modified tracked file(s) and {len(changed)} untracked "
+                        f"file(s) not in the creation snapshot would be lost (first: {first})",
+                        CHANGES, owner=owner)
+    if not REMOVE_LINKS:
+        try:
+            link = find_link(str(path))
+        except OSError as exc:
+            return kept(f"cannot scan for links: {exc}", LINK, owner=owner)
+        if link:
+            return kept(f"holds a link or junction: {link}", LINK, owner=owner)
+    def done(answer: dict) -> dict:
+        if discarded is not None:
+            answer["discarded"] = discarded
+        return answer
+
+    if dry_run:
+        return done(_answer(root, path, REMOVED, dry_run=True, owner=owner))
+    if not resumed:
+        _mark_removing(path, me)
+    left, link_paths, outside = _delete_checkout(path)
+    if outside:
+        return done(kept(f"stopped: {outside} resolves outside the checkout", OUTSIDE, left=left,
+                         link_paths=link_paths, owner=owner))
+    if left:
+        return done(_answer(root, path, PARTIAL, f"{len(left)} path(s) could not be removed "
+                            f"(first: {left[0]}); the checkout stays registered, run remove "
+                            "again", left=left, link_paths=link_paths, owner=owner))
+    worktree_mod._git(["-c", "core.longpaths=true", "worktree", "prune"], cwd=str(root))
+    return done(_answer(root, path, REMOVED, left=left, link_paths=link_paths, owner=owner))
+
+
+def _delete_checkout(path: Path) -> Tuple[List[str], List[str], str]:
+    """Delete everything in the checkout, its ``.git`` file last and only when
+    the rest is gone, then the checkout directory: ``(left, links, outside)``.
+    A walk that met a held file runs once more after :data:`RETRY_SECONDS`."""
+    top = _ext(str(path))
+    boundary = _real(top)
+    dotgit = os.path.join(top, ".git")
+    walk = _Walk(boundary, REMOVE_LINKS)
+    removed_links: List[str] = []
+    for attempt in (0, 1):
+        walk = _Walk(boundary, REMOVE_LINKS)
+        try:
+            for name in os.listdir(top):
+                if name != ".git":
+                    walk.entry(os.path.join(top, name))
+        except _Outside as exc:
+            return walk.left, removed_links + walk.links, str(exc)
+        except OSError as exc:
+            walk._fail(top, exc)
+        removed_links += walk.links
+        if not walk.left or not walk.held or attempt:
+            break
+        time.sleep(RETRY_SECONDS)
+    if walk.left:
+        return walk.left, removed_links, ""
+    if links.classify(dotgit) == links.FILE:
+        walk._unlink(dotgit)
+    try:
+        os.rmdir(top)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        walk._fail(top, exc)
+    return walk.left, removed_links, ""
+
+
+def delete_entries(checkout, rels: List[str]) -> dict:
+    """Delete the entries ``rels`` (relative paths) of ``checkout`` -- a
+    ``temp`` checkout's ``??`` cleanup -- the way :func:`remove` deletes:
+    a link as itself, never followed, inside the checkout only. An entry
+    below a link is skipped (writing or deleting there reaches the target).
+    Answers ``{"removed", "skipped", "left", "links"}``."""
+    top = _ext(str(checkout))
+    walk = _Walk(_real(top), REMOVE_LINKS)
+    removed: List[str] = []
+    skipped: List[str] = []
+    for rel in rels:
+        parent = str(Path(rel).parent)
+        if Path(rel).is_absolute() or ".." in Path(rel).parts:
+            skipped.append(rel)
+            continue
+        if parent not in ("", ".") and links.link_on_path(Path(top), parent) is not None:
+            skipped.append(rel)
+            continue
+        before = len(walk.left)
+        try:
+            walk.entry(os.path.join(top, rel))
+        except _Outside:
+            skipped.append(rel)
+            continue
+        if len(walk.left) == before:
+            removed.append(rel)
+    return {"removed": removed, "skipped": skipped, "left": walk.left, "links": walk.links}
+
+
+def delete_directory(path) -> dict:
+    """Delete a directory that is no checkout (a leftover git no longer
+    lists) the way :func:`remove` deletes: links as themselves, nothing
+    outside ``path``. Refuses a link at ``path`` itself and a directory that
+    still holds a ``.git`` (another repository's checkout). Answers
+    ``{"removed": bool, "left", "links", "reason"}``."""
+    top = _ext(str(path))
+    kind = links.classify(top)
+    if kind == links.MISSING:
+        return {"removed": True, "left": [], "links": [], "reason": ""}
+    if kind != links.DIR:
+        return {"removed": False, "left": [_plain(top)], "links": [],
+                "reason": "the path is a link or not a directory"}
+    if links.classify(os.path.join(top, ".git")) != links.MISSING:
+        return {"removed": False, "left": [_plain(top)], "links": [],
+                "reason": "it holds a .git: a checkout, not a leftover"}
+    walk = _Walk(_real(top), REMOVE_LINKS)
+    try:
+        walk._tree(top)  # the top itself is the boundary; entry() checks its parent
+    except _Outside as exc:
+        return {"removed": False, "left": walk.left, "links": walk.links,
+                "reason": f"stopped: {exc} resolves outside the directory"}
+    return {"removed": not walk.left, "left": walk.left, "links": walk.links,
+            "reason": "" if not walk.left else f"{len(walk.left)} path(s) left"}

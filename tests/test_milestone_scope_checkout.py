@@ -8,14 +8,13 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from claude_launcher import milestone
+from claude_launcher import milestone, worktree_remove
 from claude_launcher.cflow2 import frontend
 
 WORKFLOWS = Path(milestone.__file__).parent / "workflows" / "v2"
@@ -99,7 +98,7 @@ def _merge(repo, path):
 
 @pytest.fixture(autouse=True)
 def _no_retry_wait(monkeypatch):
-    monkeypatch.setattr(milestone, "SCOPE_REMOVE_RETRY_SECONDS", 0)
+    monkeypatch.setattr(worktree_remove, "RETRY_SECONDS", 0)
 
 
 def _prune(repo, board, session="w1", **kw):
@@ -248,7 +247,7 @@ def test_a_checkout_with_changes_stays_without_force(repo):
     (Path(out["worktree"]) / "a.txt").write_text("changed", encoding="utf-8")
     got = _prune(repo, Board(s1="closed"))
     assert got["removed"] == []
-    assert got["kept"][0]["reason"].startswith("git worktree remove:")
+    assert "would be lost (first: a.txt)" in got["kept"][0]["reason"]
     assert (Path(out["worktree"]) / "a.txt").read_text(encoding="utf-8") == "changed"
 
 
@@ -285,113 +284,78 @@ def _link(target: Path, at: Path) -> None:
         os.symlink(target, at, target_is_directory=True)
 
 
-def test_a_checkout_holding_a_link_stays_and_names_it(repo, tmp_path):
+def _linked_checkout(repo, tmp_path):
     out = _checkout(repo)
     shared = tmp_path / "shared"
     shared.mkdir()
     (shared / "keep.bin").write_text("x", encoding="utf-8")
     sub = Path(out["worktree"]) / "Engine"
     sub.mkdir()
+    (sub / ".gitignore").write_text("*\n", encoding="utf-8")
+    git(out["worktree"], "add", "-f", "Engine/.gitignore")
+    git(out["worktree"], "commit", "-qm", "ignore Engine")
+    _merge(repo, out["worktree"])
     _link(shared, sub / "Binaries")
+    return out, shared, sub / "Binaries"
+
+
+def test_with_link_removal_off_a_checkout_holding_a_link_stays(repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(worktree_remove, "REMOVE_LINKS", False)
+    out, shared, link = _linked_checkout(repo, tmp_path)
     got = _prune(repo, Board(s1="closed"))
     assert got["removed"] == []
-    assert got["kept"][0]["reason"] == f"holds a link or junction: {sub / 'Binaries'}"
+    assert got["kept"][0]["reason"] == f"holds a link or junction: {link}"
     assert (shared / "keep.bin").is_file() and Path(out["worktree"]).is_dir()
 
 
-def test_a_checkout_that_cannot_be_scanned_stays_and_the_rest_go_on(repo, monkeypatch):
-    """A locked or vanishing directory under one checkout (scandir raising)
-    keeps that checkout as undecidable; the other candidates are still judged."""
-    one = _checkout(repo, issue="s1")
-    two = _checkout(repo, issue="s2")
-    commit(two["worktree"], "b.txt")
-    _merge(repo, two["worktree"])
-    real = os.scandir
-
-    def scandir(path="."):
-        if "scope-s1" in str(path):
-            raise PermissionError(13, "Access is denied", str(path))
-        return real(path)
-
-    monkeypatch.setattr(milestone.os, "scandir", scandir)
-    got = _prune(repo, Board(s1="closed", s2="closed"))
-    assert got["removed"] == [two["worktree"]]
-    assert [k["scope"] for k in got["kept"]] == ["s1"]
-    assert got["kept"][0]["reason"].startswith("cannot scan for links:")
-    assert Path(one["worktree"]).is_dir() and not Path(two["worktree"]).exists()
-
-
-def _failing_remove(monkeypatch, outcomes, effect=None):
-    """``git worktree remove`` answers from ``outcomes`` in turn (``None``:
-    run the real git); every other git call is real. Returns the argv of each
-    remove asked for."""
-    real = milestone._git
-    asked = []
-
-    def fake(cwd, *args, check=True):
-        if "remove" in args and "worktree" in args:
-            asked.append(args)
-            answer = outcomes.pop(0)
-            if answer is None:
-                return real(cwd, *args, check=check)
-            if effect:
-                effect(args[-1])
-            return subprocess.CompletedProcess(["git", *args], 128, "", answer)
-        return real(cwd, *args, check=check)
-
-    monkeypatch.setattr(milestone, "_git", fake)
-    return asked
-
-
-def _unregister(path):
-    """What git leaves when it stops at a path too long: the ``.git`` file
-    and the admin entry are gone, the files are not."""
-    admin = git(path, "rev-parse", "--absolute-git-dir")
-    (Path(path) / ".git").unlink()
-    shutil.rmtree(admin)
-
-
-def test_remove_runs_with_long_paths_on(repo, monkeypatch):
-    out = _checkout(repo)
-    asked = _failing_remove(monkeypatch, [None])
+def test_a_link_in_a_scope_checkout_is_removed_as_itself(repo, tmp_path, monkeypatch):
+    """claunch-t9ska.4: the checkout goes, the link as itself; its target stays."""
+    monkeypatch.setattr(worktree_remove, "REMOVE_LINKS", True)
+    out, shared, _ = _linked_checkout(repo, tmp_path)
     got = _prune(repo, Board(s1="closed"))
-    assert got["removed"] == [out["worktree"]] and got["partial"] == []
-    assert asked[0][:2] == ("-c", "core.longpaths=true")
-    assert "--force" not in asked[0]
+    assert got["removed"] == [out["worktree"]], got
+    assert (shared / "keep.bin").read_text(encoding="utf-8") == "x"
+    assert not Path(out["worktree"]).exists()
 
 
-def test_files_left_after_git_unregistered_the_checkout_are_partial(repo, monkeypatch):
-    out = _checkout(repo)
-    asked = _failing_remove(monkeypatch, ["error: cannot remove: Filename too long"],
-                            effect=_unregister)
-    got = _prune(repo, Board(s1="closed"))
-    assert len(asked) == 1, "an unregistered checkout is not retried"
-    assert got["removed"] == [] and got["kept"] == []
-    [part] = got["partial"]
-    assert part["worktree"] == part["left"] == out["worktree"] and part["scope"] == "s1"
-    assert "Filename too long" in part["reason"]
-    assert (Path(out["worktree"]) / "a.txt").is_file(), "the files are not touched"
-    assert "scope-s1" not in git(repo["main"], "worktree", "list")
+def _held(monkeypatch, name, times):
+    """``os.unlink`` of a file named ``name`` fails ``times`` times, as a
+    file another process holds."""
+    real = os.unlink
+    left = [times]
+
+    def unlink(p, *a, **kw):
+        if os.path.basename(str(p)) == name and left[0]:
+            left[0] -= 1
+            raise PermissionError(13, "held", str(p))
+        return real(p, *a, **kw)
+
+    monkeypatch.setattr(worktree_remove.os, "unlink", unlink)
+    monkeypatch.setattr(worktree_remove.os, "chmod", lambda *a, **kw: None)
+    return left
 
 
 def test_a_held_file_is_retried_once_and_then_removed(repo, monkeypatch):
     out = _checkout(repo)
-    asked = _failing_remove(monkeypatch, ["error: Permission denied", None])
+    left = _held(monkeypatch, "a.txt", 1)
     got = _prune(repo, Board(s1="closed"))
-    assert len(asked) == 2
+    assert left == [0]
     assert got["removed"] == [out["worktree"]] and got["kept"] == got["partial"] == []
     assert not Path(out["worktree"]).exists()
 
 
-def test_a_checkout_still_held_after_the_retry_stays_with_gits_answer(repo, monkeypatch):
+def test_a_file_still_held_after_the_retry_leaves_a_partial_that_prunes_later(repo,
+                                                                              monkeypatch):
     out = _checkout(repo)
-    asked = _failing_remove(monkeypatch, ["error: Permission denied (1)",
-                                          "error: Permission denied (2)"])
+    _held(monkeypatch, "a.txt", 4)  # each walk tries twice (chmod, then unlink again)
     got = _prune(repo, Board(s1="closed"))
-    assert len(asked) == 2, "one retry only"
-    assert got["removed"] == [] and got["partial"] == []
-    assert got["kept"][0]["reason"] == "git worktree remove: error: Permission denied (2)"
-    assert Path(out["worktree"]).is_dir()
+    assert got["removed"] == [] and got["kept"] == []
+    [part] = got["partial"]
+    assert part["scope"] == "s1" and part["left"][0].endswith("a.txt")
+    assert "scope-s1" in git(repo["main"], "worktree", "list"), "still registered"
+    again = _prune(repo, Board(s1="closed"))
+    assert again["removed"] == [out["worktree"]], again
+    assert not Path(out["worktree"]).exists()
 
 
 def test_files_beside_the_checkout_are_kept(repo):
@@ -459,5 +423,5 @@ def test_the_commands_take_the_repo_and_branch_from_the_planner(repo, monkeypatc
     board.status["s2"] = "open"
     assert run("scope-prune", code=4)["kept"][0]["worktree"] == s2
     board.status["s2"] = "closed"
-    _failing_remove(monkeypatch, ["error: Filename too long"], effect=_unregister)
-    assert run("scope-prune", code=5)["partial"][0]["left"] == s2
+    _held(monkeypatch, "a.txt", 4)
+    assert run("scope-prune", code=5)["partial"][0]["worktree"] == s2

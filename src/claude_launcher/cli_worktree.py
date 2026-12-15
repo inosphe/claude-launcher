@@ -619,6 +619,51 @@ def _cmd_info(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _resolve_checkout(target: str) -> tuple:
+    """``(main checkout, checkout path)`` for ``remove``'s argument: a path
+    (the checkout or a directory inside it), or the directory name of one
+    of this repository's linked worktrees. ``(None, None)`` when neither."""
+    here = Path(os.path.abspath(target))
+    if os.path.lexists(target):
+        root = worktree_mod.repo_root(str(here)) if here.is_dir() else None
+        top = worktree_mod._git(["rev-parse", "--show-toplevel"], cwd=str(here))
+        if root is None or top.returncode != 0:
+            return None, None
+        return root, Path(os.path.abspath(top.stdout.strip()))
+    root = worktree_mod.repo_root(os.getcwd())
+    if root is None:
+        return None, None
+    done = worktree_mod._git(["worktree", "list", "--porcelain"], cwd=str(root))
+    named = [Path(line[len("worktree "):].strip())
+             for line in (done.stdout or "").splitlines() if line.startswith("worktree ")]
+    hits = [p for p in named if p.name == target and not worktree_mod._same_path(p, root)]
+    return (root, Path(os.path.abspath(str(hits[0])))) if len(hits) == 1 else (root, None)
+
+
+def _cmd_remove(args: argparse.Namespace) -> int:
+    from . import worktree_remove
+
+    root, path = _resolve_checkout(args.target)
+    if root is None or path is None:
+        print(f"{args.target}: not a checkout of a repository here (a path, or the "
+              "directory name of one of this repository's worktrees)", file=sys.stderr)
+        return EXIT_REFUSED
+    done = worktree_remove.remove(root, path, explicit=True, dry_run=args.dry_run)
+    if args.json:
+        print(json.dumps(done, indent=2))
+    else:
+        word = {"removed": "would remove" if args.dry_run else "removed",
+                "partial": "partial", "kept": "kept"}[done["state"]]
+        print(f"{word} {done['path']}" + (f": {done['reason']}" if done["reason"] else ""))
+        for link in done["links"]:
+            print(f"  link removed (its target untouched): {link}")
+        for left in done["left"]:
+            print(f"  left: {left}")
+        if done["left_count"] > len(done["left"]):
+            print(f"  ... {done['left_count'] - len(done['left'])} more")
+    return EXIT_OK if done["state"] == worktree_remove.REMOVED else EXIT_REFUSED
+
+
 def register(sub) -> None:
     p = sub.add_parser(
         "worktree",
@@ -652,6 +697,28 @@ def register(sub) -> None:
                         help="the checkout, or a directory inside it (default: here)")
     p_info.add_argument("--json", action="store_true", help="dump it as JSON")
     p_info.set_defaults(func=_cmd_info)
+
+    p_remove = wsub.add_parser(
+        "remove", aliases=["rm"],
+        help="remove one checkout (the branch stays); links are removed as "
+             "themselves, never followed",
+        description=(
+            "The one removal every claunch caller uses (claunch-t9ska.4). Refuses "
+            "the main checkout, a path that is not a registered worktree, another "
+            "session's checkout (inside a session), and a checkout with modified "
+            "tracked files or untracked files it was not created with; ignored "
+            "files go. A link or junction inside is removed as itself, never "
+            "followed. A file that cannot be removed leaves the checkout partial "
+            "and registered: run remove again. No git --force is used. Exit 0 "
+            "removed, 1 kept or partial."
+        ),
+    )
+    p_remove.add_argument("target", help="the checkout (path, or a directory inside "
+                          "it), or the directory name of one of this repository's worktrees")
+    p_remove.add_argument("--dry-run", action="store_true",
+                          help="decide, and remove nothing")
+    p_remove.add_argument("--json", action="store_true", help="dump the answer as JSON")
+    p_remove.set_defaults(func=_cmd_remove)
 
     p_prune = wsub.add_parser(
         "prune",
