@@ -37,7 +37,21 @@ source's git directory or a linked worktree's ``.git`` file at the root,
 and also a nested repository's ``.git`` directory and a submodule's ``.git``
 file, so those arrive as plain files without their git data -- and every
 registered worktree inside the source tree (the destination included). They are listed
-in :attr:`CloneResult.skipped`. ``.claude/settings.local.json`` gets no
+in :attr:`CloneResult.skipped`.
+
+File reparse points in the cow and full_copy methods (claunch-83xc9): the
+engine lists them with their reparse tag and never opens or copies them.
+A file symlink (``IO_REPARSE_TAG_SYMLINK``) is re-created as a symlink to
+the same target (:func:`links.copy_link`, the git-mode rule) and listed in
+:attr:`CloneResult.file_links`. Any other tag (a deduplicated file, a cloud
+placeholder, ...) is the file's own data, not a pointer to another path, so
+it cannot be re-created; it and a symlink that could not be re-created
+(no symlink right, WinError 1314) are not copied either: they are listed in
+:attr:`CloneResult.skipped` with a warning, and are missing from the new
+worktree. The caller's ``read-tree -mu HEAD`` does not bring a tracked one
+back -- the copied index matches HEAD, so it rewrites nothing and
+``git status`` shows the file deleted; ``git checkout -- <path>`` restores
+it from git. An untracked one has no copy anywhere but the source. ``.claude/settings.local.json`` gets no
 special treatment: the general rules copy it (git mode copies it as an
 ignored file) unless the spec excludes it.
 """
@@ -84,6 +98,7 @@ class CloneResult:
     copied: int = 0         # git mode: entries copied
     skipped: list[str] = field(default_factory=list)      # excluded paths that existed (posix)
     junctions: dict[str, str] = field(default_factory=dict)  # links made: source junctions + spec junctions
+    file_links: list[str] = field(default_factory=list)  # file symlinks re-created from the source
     plain_copied: list[str] = field(default_factory=list)
     cache_hit: bool = False
     warnings: list[str] = field(default_factory=list)
@@ -187,6 +202,8 @@ def clone(source: Path | str, dest: Path | str, spec: CloneSpec, *, choice: Choi
                 log(f"  [J] {rel} -> {target}")
             except OSError as e:
                 res.warnings.append(f"junction {rel} -> {target} not re-created: {e}")
+        for rel, tag in rep.file_links.items():
+            _file_link(source, dest, rel, tag, res, log)
         log(f"  files: {rep.total} (CoW: {rep.cow}, fallback: {rep.fallback}, errors: {rep.errors})")
         if rep.errors:
             res.warnings.append(f"copy: {rep.errors} file(s) not copied")
@@ -197,6 +214,33 @@ def clone(source: Path | str, dest: Path | str, spec: CloneSpec, *, choice: Choi
     res.junctions.update(steps.apply_junctions(spec.junctions, source, dest, log, res.warnings.append))
     res.plain_copied = steps.apply_plain_copy(spec.plain_copy, source, dest, log, res.warnings.append)
     return res
+
+
+def _file_link(source: Path, dest: Path, rel: str, tag: int, res: CloneResult, log: Log) -> None:
+    """A file reparse point the engine listed: re-create a symlink, report
+    anything else. Never reads through it and never copies its content."""
+    not_copied = (f"not copied; if git tracks it, the checkout shows it deleted "
+                  f"(read-tree -mu HEAD does not rewrite it) and `git checkout -- {rel}` restores it")
+    dst = dest / rel
+    if os.path.lexists(dst):
+        return  # never overwrite what is already there
+    if tag != links.IO_REPARSE_TAG_SYMLINK:
+        res.skipped.append(rel)
+        res.warnings.append(f"file reparse point {rel} (tag 0x{tag:08X}) is not a symlink: {not_copied}")
+        return
+    via = links.link_on_path(dest, str(Path(rel).parent)) if Path(rel).parent != Path(".") else None
+    if via is not None:
+        res.skipped.append(rel)
+        res.warnings.append(f"file symlink {rel} not re-created: {via} is a link; {not_copied}")
+        return
+    try:
+        links.copy_link(source / rel, dst)
+    except OSError as e:
+        res.skipped.append(rel)
+        res.warnings.append(f"file symlink {rel} not re-created ({e}); {not_copied}")
+        return
+    res.file_links.append(rel)
+    log(f"  [L] {rel}")
 
 
 def _copy_git_mode(source: Path, dest: Path, patterns: list[str], res: CloneResult, log: Log) -> None:
