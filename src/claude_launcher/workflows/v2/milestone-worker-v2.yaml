@@ -89,7 +89,10 @@ nodes:
       `claunch beads show <범위> --json` 의 assignee 가 이 세션(sub-lead 가 보냈으면 그
       sub-lead)인지 확인하고 보고한다. 이 호스트에서 보드를 읽을 수 없으면 배정 메시지의
       값으로 보고하고 그 사실을 함께 적는다.
-      스케줄러가 정지를 알리거나 「정리: 배정할 범위가 없다」를 보내면 stop 으로 보고한다(정리는
+      스케줄러가 정지를 알리거나 「정리: 배정할 범위가 없다」를 보내면 stop 으로 보고하기 전에
+      report 와 같은 `claunch milestone scope-prune` 을 한 번 부르고, `kept`·`partial` 이 있으면
+      같은 `SCOPE CHECKOUT KEPT`·`SCOPE CHECKOUT PARTIAL` 줄을 보낸다(claunch-l3pur.1). 그다음
+      stop 으로 보고한다(정리는
       스케줄러가 이 세션을 끝내는 것으로 마무리한다).
     done_when: 이 세션이 assignee 인 범위 하나의 id 와 통합 브랜치·HEAD 를 알고 있다(또는 정지 통지).
     returns:
@@ -182,7 +185,21 @@ nodes:
       failed(병합 후보 시험 실패 — ref·범위 상태는 그대로), held(일부만 끝남·재조정
       요청·결정 대기), deferred(한도에 닿아 미뤄짐). 받은 답을 보고한다. 범위를 직접
       닫거나 통합 브랜치에 push 하지 않는다.
-    done_when: 스케줄러의 병합 결과(merged·failed·held·deferred)를 받았다.
+      답을 받은 뒤 끝난 범위의 체크아웃을 지운다(claunch-l3pur.1):
+      `claunch milestone scope-prune --spec ${data.scope.spec} --repo <scope 의 repo, 없으면 생략> --json`.
+      이 명령은 이 세션이 scope-checkout 으로 만든 체크아웃 가운데 범위가 닫혔고 HEAD 가
+      통합 브랜치에 들어간 것만 `git worktree remove`(--force 없음)로 지운다 — 답이
+      merged 가 아니면 이번 범위의 것은 남고, 앞서 남았던 것이 이번에 지워질 수 있다.
+      미커밋 변경, 링크·junction, 다른 세션의 소유, 판정할 수 없는 상태는 지우지 않고
+      `kept` 에 이유와 함께 남긴다. `kept` 가 있으면 스케줄러에게 `SCOPE CHECKOUT KEPT
+      <경로> — <이유>` 한 줄씩 보낸다. git 이 등록은 지웠지만 파일을 다 지우지 못한
+      체크아웃(긴 경로 등)은 `partial` 에 남은 경로(`left`)와 함께 오고, 스케줄러에게
+      `SCOPE CHECKOUT PARTIAL <경로> — <left> — <이유>` 한 줄씩 보낸다. 종료 코드는 0(남은
+      것 없음), 4(`kept` 있음), 5(`partial` 있음)이다. 남은 파일도
+      손으로 지우거나 `--force` 로 다시 지우지 않는다.
+      작업 디렉터리 밖의 파일($CLAUNCH_SCRATCH 의 scope-report-* 등)은 이 명령이 건드리지
+      않는다.
+    done_when: 스케줄러의 병합 결과(merged·failed·held·deferred)를 받았고 scope-prune 을 불렀다.
     returns:
       ok: {result: str, detail: str}
     effects: [board.write, mesh.send]

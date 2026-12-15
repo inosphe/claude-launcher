@@ -155,6 +155,52 @@ def _cmd_publish(args) -> int:
     return 0
 
 
+def _scope_planner(args) -> dict:
+    board = _board(args)
+    return milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
+
+
+@_run
+def _cmd_scope_checkout(args) -> int:
+    planner = _scope_planner(args)
+    repo = args.repo or str(planner.get("repo") or "")
+    if not repo:
+        raise milestone.MilestoneError("scope-checkout: no --repo and the planner "
+                                       "names no repo")
+    out = milestone.scope_checkout(
+        repo, args.scope, args.sha,
+        scratch=args.scratch or os.environ.get("CLAUNCH_SCRATCH") or "",
+        session=os.environ.get("CLAUNCH_SESSION") or "")
+    _emit(args, {"ok": True, **out},
+          f"{out['worktree']}: {out['branch']} @ {out['head'][:12]} "
+          + ("created" if out["created"] else "reused")
+          + (f" (moved from {out['moved_from']})" if out.get("moved_from") else ""))
+    return 0
+
+
+@_run
+def _cmd_scope_prune(args) -> int:
+    board = _board(args)
+    planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
+    repo = args.repo or str(planner.get("repo") or "")
+    if not repo:
+        raise milestone.MilestoneError("scope-prune: no --repo and the planner "
+                                       "names no repo")
+    out = milestone.scope_prune(
+        repo, board, integration_branch=str(planner.get("integration_branch") or ""),
+        remote=args.remote or str(planner.get("remote") or "origin"),
+        session=os.environ.get("CLAUNCH_SESSION") or "", dry_run=args.dry_run)
+    lines = [("would remove " if args.dry_run else "removed ") + p for p in out["removed"]]
+    lines += [f"kept {k['worktree']}: {k['reason']}" for k in out["kept"]]
+    lines += [f"partial {p['worktree']}: files left at {p['left']} ({p['reason']})"
+              for p in out["partial"]]
+    _emit(args, {"ok": True, **out}, "\n".join(lines) or "no scope checkouts")
+    # 0: nothing left behind; 4: a checkout was kept; 5: git unregistered a
+    # checkout and left files (partial) -- so a caller cannot read past them.
+    # Not 1 or 2: those are this command group's refusal and argparse's error.
+    return 5 if out["partial"] else 4 if out["kept"] else 0
+
+
 @_run
 def _cmd_fail(args) -> int:
     if args.retract:
@@ -986,6 +1032,28 @@ def register(sub) -> None:
     s.add_argument("--integration", action="store_true",
                    help="the scheduler's publish of the integration branch "
                         "(fast-forward only) for workers on other hosts")
+    s = verb("scope-checkout", _cmd_scope_checkout,
+             "a worker's checkout of one scope: branch scope/<id> at --sha, reused "
+             "when it exists, else made through the repository's create hook -- "
+             "beside the repository when the hook block-clones and the scratch is "
+             "on another volume (claunch-l3pur.1)")
+    s.add_argument("--scope", required=True, help="the scope issue id")
+    s.add_argument("--sha", required=True, help="the integration tip to start from")
+    s.add_argument("--repo", default="",
+                   help="this host's clone (default: the planner's repo)")
+    s.add_argument("--scratch", default="",
+                   help="default: $CLAUNCH_SCRATCH")
+    s = verb("scope-prune", _cmd_scope_prune,
+             "remove this session's scope checkouts whose scope is closed and whose "
+             "HEAD is in the integration branch, with git worktree remove (no "
+             "--force, long paths on, one retry); a changed one, a linked one or "
+             "one that cannot be told stays, with the reason. Exit 0: none left; 4: "
+             "some kept; 5: some partial (unregistered, files left)")
+    s.add_argument("--repo", default="",
+                   help="this host's clone (default: the planner's repo)")
+    s.add_argument("--remote", default="",
+                   help="default: the planner's remote, else origin")
+    s.add_argument("--dry-run", action="store_true")
     s = verb("fail", _cmd_fail, "record one failure (defer at the limit), "
              "or --retract one counted wrongly")
     s.add_argument("scope")

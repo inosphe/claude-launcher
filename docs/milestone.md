@@ -75,6 +75,8 @@ argparse 오류는 2.
 | `workers [--session S] [--concurrency N]` | 스케줄러(기본 `CLAUNCH_SESSION`)의 살아 있는 자식 워커를 `idle`(열린 범위 없음)·`active`·`parked`(쥔 범위가 전부 decision·held)로 나누고, Fleet 위임이 카드 없이 더 허용하는 수 `room`(위임이 없으면 null)과 state 의 next·ready 를 함께 낸다(claunch-rlta1) |
 | `assign <범위> --to <워커> [--host <호스트>]` | ready 인 범위 하나에 assignee 와 배정 코멘트. 동시 수를 넘으면 거절. `--host` 면 `--to` 는 그 호스트의 sub-lead 이고 코멘트가 `MILESTONE ASSIGNED: <sub-lead> @ <호스트>` 다(10절) |
 | `integrate <범위> --worktree <dir> --worker-sha <sha> [--worker-ref <브랜치> [--remote <r>]] --base-sha <sha> [--partial] [--unverified <확인 못 한 것>] [--verify <항목> ...] [--limit N]` | 병합 후보 시험과 병합(3절). 시험 명령은 에픽의 planner `candidate_test`(있으면 우선), 없으면 후보의 `.claunch/pool.yaml` `test` 에서 읽는다. `--partial` 은 기능 미완, `--unverified` 는 검증 환경 제한(9절), `--verify` 는 실행 확인 항목(13절). `--worker-ref` 면 그 브랜치를 fetch 해 끝이 `--worker-sha`(전체 SHA)와 같을 때만 진행한다(10절) |
+| `scope-checkout --scope <범위> --sha <sha> [--repo <r>] [--scratch <dir>]` | 워커의 범위 체크아웃(`scope/<범위>`)을 만든다. 있으면 재사용해 `switch -C`, 없으면 생성 훅으로 만들고, 훅이 `cow: true` 이고 scratch 가 저장소와 다른 볼륨이면 저장소의 worktree 디렉터리 아래 `scope-<범위>` 에 만든다. git 관리 디렉터리에 소유 기록(`claunch-scope-owner.json`)을 남긴다(claunch-l3pur.1) |
+| `scope-prune [--repo <r>] [--remote <r>] [--dry-run]` | 이 세션 소유이고 범위가 닫혔으며 HEAD 가 통합 브랜치에 든 `scope-*` 체크아웃을 `git worktree remove`(--force 없음)로 지운다. 미커밋 변경, 링크·junction, 다른 세션 소유, 판정 불가는 `kept` 에 이유와 함께 남긴다. remove 는 `core.longpaths=true` 로 돌고, 등록이 남은 실패는 3초 뒤 한 번 다시 시도한다. 등록은 지워졌는데 파일이 남으면 `partial`(남은 경로 `left`)이다. 종료 코드는 이 절 머리의 0·1·2 와 별도로 0(남은 것 없음)·4(`kept`)·5(`partial`)(claunch-l3pur.1) |
 | `publish --workdir <dir> --branch <브랜치> [--sha <sha>] [--remote <r>] [--integration]` | 커밋 하나를 원격 브랜치에 올리고 `git ls-remote` 로 확인한다(10절). master·`main`·base_branch 는 거절, 통합 브랜치는 `--integration` 일 때만(fast-forward) |
 | `verify list\|record\|waive` | 병합된 범위의 확인 항목(13절). `record --result failed` 는 후속 직접 범위를 만들고 한도에 들지 않는 `play` 실패를 남긴다. `waive` 는 사람의 것이고 permissions 표가 에이전트를 거절하면 exit 9 |
 | `verify target\|checkout\|run\|judge\|next` | verifier 와 스케줄러가 쓰는 실행 확인 단계(13절 「verifier」). `judge` 는 결과 JSON 을 열린 항목과 정확 일치로 판정하고 `--record` 면 기록한다. `next` 는 스케줄러의 갈래(confirm·dispatch·ask) |
@@ -388,14 +390,14 @@ HTTP 를 부르지 않는다.
 ## 5. 워커 워크플로 `milestone-worker-v2`
 
 `await-scope`(배정 대기) → `scope`(`milestone-scope-v2` 동적 호출) → `report`(결과 보고와 병합
-결과 대기)를 범위마다 반복한다. 범위 하나는 `flow_call` 로 연 새 중첩 런(`<scope>~c<n>`)이고,
+결과 대기, 답을 받은 뒤 `scope-prune` 으로 끝난 범위의 체크아웃 정리)를 범위마다 반복한다. 범위 하나는 `flow_call` 로 연 새 중첩 런(`<scope>~c<n>`)이고,
 그 런의 입력은 범위 일감, 패킷, 연결 정보뿐이다.
 
 `milestone-scope-v2`:
 
 | 노드 | 하는 일 |
 |---|---|
-| `rebase` | 워커 몫의 마일스톤 저장소 워크트리(`$CLAUNCH_SCRATCH/scope-<범위>`)에 통합 브랜치 끝에서 작업 브랜치를 새로 만든다. 그 SHA 가 설계 기준. 세션 cwd(같은 명세의 워커들이 함께 쓰는 workspace)에서는 브랜치를 바꾸지 않는다(claunch-1yeul) |
+| `rebase` | 워커 몫의 마일스톤 저장소 워크트리(`claunch milestone scope-checkout` 이 만든다. 기본 `$CLAUNCH_SCRATCH/scope-<범위>`, 블록 복제 훅이면 저장소 볼륨)에 통합 브랜치 끝에서 작업 브랜치를 새로 만든다. 그 SHA 가 설계 기준. 세션 cwd(같은 명세의 워커들이 함께 쓰는 workspace)에서는 브랜치를 바꾸지 않는다(claunch-1yeul) |
 | `design` | `G design` → `G wait`(`G` = `claunch milestone gds6 --spec <명세>`). 3(결정 대기)이면 설계 진행 화면 주소를 스케줄러에게 보내고 다시 기다린다. 2(연결 불가)는 스케줄러에게 따로 알린다. 6(열린 옛 실행)이나 409 거절이면 옛 실행을 이어 쓰지 않고 출력 그대로 스케줄러에게 「설계 거절」로 올린 뒤 사용자의 답(새 설계 / 재사용 `<run id>`)을 기다린다. 0 이면 `G status` 의 설계 기준 줄을 읽고, 실측·브랜치·프레임 판이 이번 값과 다르면 같은 식으로 올린다. 그다음 `G packet`. 범위 일감에 `DESIGN <run id> @ <설계 기준 커밋>` 과 설계 기준 줄, 패킷의 「허용 파일: …」 줄 코멘트 하나 |
 | `build` | 구현·시험. 결과 커밋은 이 런에서 새로 만든다. 이미 있는 커밋을 넣으려면 스케줄러를 거쳐 사용자 승인을 받는다. 범위 밖 전제를 발견하면 선행 이슈를 만들어 범위를 막고 `blocked` 로 돌아간다. 허용 파일 밖 파일은 고치기 전에 `outside` 로 판정받는다. 기능 미완은 `partial`, 검증 환경 제한은 `unverified` 로 보고한다(9절) |
 

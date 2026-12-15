@@ -3097,6 +3097,277 @@ def ensure_worktree(planner: dict, path: str, *, start: str = "") -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# a worker's scope checkout (claunch-l3pur.1): made where the integration
+# checkout is (the create hook, its volume), removed when the scope is done
+# --------------------------------------------------------------------------- #
+
+#: The owner record of a scope checkout, in its git admin directory
+#: (``.git/worktrees/<name>/``): it goes with ``git worktree remove``.
+SCOPE_OWNER = "claunch-scope-owner.json"
+
+
+def scope_dir_name(issue: str) -> str:
+    """``scope-<issue>``: the checkout's directory name, wherever it is."""
+    return "scope-" + re.sub(r"[^A-Za-z0-9._-]+", "-", str(issue))
+
+
+def _same_path(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def _common_dir(path: str) -> str:
+    return _git(path, "rev-parse", "--path-format=absolute", "--git-common-dir",
+                check=False).stdout.strip()
+
+
+def _admin_dir(path: str) -> str:
+    """The git admin directory of the worktree at ``path``."""
+    return _git(path, "rev-parse", "--absolute-git-dir").stdout.strip()
+
+
+def _write_scope_owner(path: str, issue: str, session: str) -> dict:
+    record = {"session": session, "scope": issue,
+              "at": datetime.now().astimezone().isoformat(timespec="seconds")}
+    with open(os.path.join(_admin_dir(path), SCOPE_OWNER), "w", encoding="utf-8") as f:
+        json.dump(record, f, ensure_ascii=False)
+    return record
+
+
+def _read_scope_owner(path: str) -> Optional[dict]:
+    try:
+        with open(os.path.join(_admin_dir(path), SCOPE_OWNER), encoding="utf-8") as f:
+            record = json.load(f)
+    except (OSError, ValueError, MilestoneError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def scope_checkout(repo: str, issue: str, sha: str, *, scratch: str,
+                   session: str = "") -> dict:
+    """The worker's checkout of scope ``issue``: branch ``scope/<issue>`` at
+    ``sha`` in a worktree of ``repo`` (claunch-l3pur.1).
+
+    An existing checkout of the scope -- at ``<scratch>/scope-<issue>`` or,
+    for a block-cloning create hook, at ``<worktrees_dir>/scope-<issue>`` --
+    is reused: ``git switch -C scope/<issue> <sha>`` there. Otherwise it is
+    made the way the integration checkout is (:func:`ensure_worktree`,
+    claunch-f0rjn): through the repository's create hook, and beside the
+    repository when the hook block-clones (``cow: true``) and the scratch is
+    on another volume -- the clone works only on the repository's volume.
+    Without a hook, or with ``cow: false``, it goes in the scratch as before.
+
+    The checkout's git admin directory gets an owner record
+    (:data:`SCOPE_OWNER`: session, scope, at) that :func:`scope_prune` reads:
+    a session removes only its own checkouts."""
+    from . import worktree as worktree_mod
+
+    if not issue:
+        raise MilestoneError("scope-checkout: a scope id is required")
+    repo = os.path.abspath(repo)
+    sha = _full(repo, sha, "scope-checkout")
+    branch = f"scope/{issue}"
+    name = scope_dir_name(issue)
+    asked = os.path.abspath(os.path.join(scratch, name)) if scratch else ""
+    cow = _cow_root(repo)
+    beside = str(worktree_mod.worktrees_dir(cow) / name) if cow is not None else ""
+    # Reuse only a checkout git has registered for this repository: a
+    # directory left without its ``.git`` (a ``partial`` prune, a copy) inside
+    # the main checkout -- where ``worktrees_dir`` puts ``beside`` -- answers
+    # every git command as the main checkout, and ``switch -C`` there would
+    # move the main checkout's branch (claunch-l3pur.1 review).
+    registered = [p for p, _ in _scope_worktrees(repo)]
+    for path in (asked, beside):
+        if not (path and os.path.isdir(path) and os.listdir(path)):
+            continue
+        if not any(_same_path(path, p) for p in registered):
+            raise MilestoneError(f"{path}: exists and is not a worktree of {repo} "
+                                 "(not in git worktree list)")
+        _git(path, "switch", "-C", branch, sha)
+        owner = _write_scope_owner(path, issue, session)
+        return {"worktree": path, "branch": branch, "head": sha, "created": False,
+                "owner": owner}
+    moved_from = ""
+    path = asked
+    if cow is not None and (not asked or _volume(asked) != _volume(str(cow))):
+        worktree_mod.worktrees_dir(cow).mkdir(parents=True, exist_ok=True)
+        worktree_mod.hide_worktrees(cow)
+        moved_from, path = asked, beside
+    if not path:
+        raise MilestoneError("scope-checkout: no scratch directory (CLAUNCH_SCRATCH) "
+                             "and the repository's create hook does not block-clone")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    exists = _git(repo, "rev-parse", "--verify", "--quiet",
+                  f"refs/heads/{branch}", check=False).returncode == 0
+    if exists:
+        # A branch left by an earlier checkout of this scope: it starts over at
+        # the integration tip, as ``worktree add -B`` did.
+        _git(repo, "branch", "-f", branch, sha)
+    _checkout(repo, path, branch, new_branch=not exists, start="" if exists else sha)
+    owner = _write_scope_owner(path, issue, session)
+    head = _git(path, "rev-parse", "HEAD").stdout.strip()
+    return {"worktree": path, "branch": branch, "head": head, "created": True,
+            "owner": owner, **({"moved_from": moved_from} if moved_from else {})}
+
+
+def _first_link(path: str) -> str:
+    """The first symbolic link or junction (a reparse point) under ``path``,
+    not followed, else ``""``. A create hook (ue-setup) may link a checkout to
+    shared directories, and a remove that follows one deletes the target's
+    files (claunch-4m2s9)."""
+    stack = [path]
+    while stack:
+        with os.scandir(stack.pop()) as entries:
+            for entry in entries:
+                if entry.is_symlink() or entry.is_junction():
+                    return entry.path
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+    return ""
+
+
+def _scope_worktrees(repo: str) -> List[Tuple[str, str]]:
+    """``(path, branch)`` of each ``scope-*`` worktree of ``repo``; the
+    branch is ``""`` when detached."""
+    out: List[Tuple[str, str]] = []
+    path = ""
+    for line in _git(repo, "worktree", "list", "--porcelain").stdout.splitlines() + [""]:
+        if line.startswith("worktree "):
+            path = line[len("worktree "):]
+            branch = ""
+        elif line.startswith("branch "):
+            branch = line[len("branch "):].removeprefix("refs/heads/")
+        elif not line and path:
+            if os.path.basename(os.path.normpath(path)).startswith("scope-"):
+                out.append((os.path.abspath(path), branch))
+            path = ""
+    return out
+
+
+#: Seconds ``scope_prune`` waits before its one retry of a ``git worktree
+#: remove`` that failed with the checkout still registered: a file another
+#: process held made the first attempt fail and the second succeed on two of
+#: the checkouts removed by hand (holder: cause unknown).
+SCOPE_REMOVE_RETRY_SECONDS = 3.0
+
+
+def _remove_scope_worktree(repo: str, path: str) -> Tuple[str, str]:
+    """``git worktree remove`` of ``path`` without ``--force``, with long
+    paths on: ``("removed", "")``, ``("partial", <git's answer>)`` when git
+    dropped the registration and left files behind (it unlinks ``.git`` and
+    the admin entry first, then stops at a path over MAX_PATH; git cannot
+    remove such a directory again), or ``("failed", <git's answer>)`` when
+    the checkout is still registered after one retry."""
+    def attempt() -> subprocess.CompletedProcess:
+        return _git(repo, "-c", "core.longpaths=true", "worktree", "remove", path,
+                    check=False)
+
+    def registered() -> bool:
+        return any(_same_path(p, path) for p, _ in _scope_worktrees(repo))
+
+    proc = attempt()
+    for retry in (True, False):
+        if proc.returncode == 0 and not os.path.exists(path):
+            return "removed", ""
+        answer = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+        if not registered():
+            if not os.path.exists(path):
+                return "removed", ""
+            return "partial", answer
+        if not retry:
+            return "failed", answer
+        time.sleep(SCOPE_REMOVE_RETRY_SECONDS)
+        proc = attempt()
+    return "failed", answer  # pragma: no cover -- the loop always returns
+
+
+def scope_prune(repo: str, board, *, integration_branch: str, remote: str = "",
+                session: str = "", dry_run: bool = False) -> dict:
+    """Remove this session's finished scope checkouts of ``repo``
+    (claunch-l3pur.1): ``{"removed": [...], "kept": [{worktree, scope,
+    reason}], "partial": [{worktree, scope, reason, left}]}``. ``partial``
+    is a checkout git unregistered but could not empty (a path too long,
+    claunch-l3pur.1 review): its files are left at ``left`` for a person.
+
+    A ``scope-*`` worktree goes only when all of these hold, judged by what
+    it is and not by its path: its owner record names ``session``; it is on
+    ``scope/<id>`` for the ``<id>`` its directory names (a checkout reused for
+    another scope stays); scope ``<id>`` is closed on the board; its HEAD is
+    in ``integration_branch`` (local, or ``<remote>/<branch>``); no symbolic
+    link or junction is under it. Then ``git worktree remove`` without
+    ``--force``: a checkout with changes stays, with git's answer as the
+    reason (after one retry, :data:`SCOPE_REMOVE_RETRY_SECONDS` later, while
+    the checkout is still registered). Anything that cannot be told keeps
+    the checkout."""
+    repo = os.path.abspath(repo)
+    _git(repo, "worktree", "prune", check=False)
+    tips = [ref for ref in (f"refs/heads/{integration_branch}",
+                            f"refs/remotes/{remote}/{integration_branch}" if remote else "")
+            if ref and _git(repo, "rev-parse", "--verify", "--quiet", ref,
+                            check=False).returncode == 0]
+    removed: List[str] = []
+    kept: List[dict] = []
+    partial: List[dict] = []
+    for path, branch in _scope_worktrees(repo):
+        issue = os.path.basename(path)[len("scope-"):]
+
+        def keep(reason: str) -> None:
+            kept.append({"worktree": path, "scope": issue, "reason": reason})
+
+        if not os.path.isdir(path):
+            keep("the directory is missing")
+            continue
+        owner = _read_scope_owner(path)
+        if owner is None:
+            keep(f"no owner record ({SCOPE_OWNER})")
+            continue
+        if not session or owner.get("session") != session:
+            keep(f"owned by {owner.get('session') or '?'}, not {session or '?'}")
+            continue
+        issue = str(owner.get("scope") or issue)
+        if scope_dir_name(issue) != os.path.basename(path):
+            keep(f"the owner record names scope {issue}")
+            continue
+        if branch != f"scope/{issue}":
+            keep(f"on {branch or 'a detached HEAD'}, not scope/{issue}")
+            continue
+        try:
+            status = str(board.show(issue).get("status") or "")
+        except Exception as exc:  # noqa: BLE001 -- unreadable: keep it
+            keep(f"cannot read scope {issue}: {exc}")
+            continue
+        if status != "closed":
+            keep(f"scope {issue} is {status or 'unknown'}")
+            continue
+        head = _git(path, "rev-parse", "HEAD").stdout.strip()
+        if not any(_git(repo, "merge-base", "--is-ancestor", head, tip,
+                        check=False).returncode == 0 for tip in tips):
+            keep(f"HEAD {head[:12]} is not in {integration_branch}"
+                 + ("" if tips else " (the branch is not here)"))
+            continue
+        try:
+            link = _first_link(path)
+        except OSError as exc:
+            keep(f"cannot scan for links: {exc}")
+            continue
+        if link:
+            keep(f"holds a link or junction: {link}")
+            continue
+        if dry_run:
+            removed.append(path)
+            continue
+        state, answer = _remove_scope_worktree(repo, path)
+        if state == "partial":
+            partial.append({"worktree": path, "scope": issue, "left": path,
+                            "reason": "git worktree remove: " + answer})
+            continue
+        if state == "failed":
+            keep("git worktree remove: " + answer)
+            continue
+        removed.append(path)
+    return {"removed": removed, "kept": kept, "partial": partial, "dry_run": dry_run}
+
+
+# --------------------------------------------------------------------------- #
 # commits across hosts (claunch-u5ql1): push by the worker, fetch by the
 # scheduler, both by full SHA (docs/remote-commit-protocol.md)
 # --------------------------------------------------------------------------- #
