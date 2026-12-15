@@ -228,11 +228,16 @@ def gds6(monkeypatch):
     """The gds6 card resolver, answering with the cards a test sets."""
     from claude_launcher import thread_cards_gds6
     seen = []
-    answer = {"card": {"status": "ok", "gds6": {"state": "open"}}}
+    answer = {"data": {"state": "open"}, "card": None}
 
     def resolve(ctx, refs, *, budget=None):
+        # Cards come from the real builder, so the test reads the shape
+        # the resolver actually returns; ``card`` overrides it for the
+        # cards gds6 did not serve.
         seen.append((refs, budget))
-        return [dict(answer["card"]) for _ in refs]
+        if answer["card"] is not None:
+            return [dict(answer["card"]) for _ in refs]
+        return [thread_cards_gds6.card_of(ref, dict(answer["data"]), "") for ref in refs]
 
     monkeypatch.setattr(thread_cards_gds6, "resolve", resolve)
     monkeypatch.setattr(ss, "_gds6_cache", {})
@@ -247,10 +252,10 @@ def test_a_gds6_target_reads_live_while_open_and_gone_once_answered(home, gds6):
     assert budget == ss.GDS6_BUDGET
     for state in ("answered", "closed"):
         ss._gds6_cache.clear()
-        gds6.answer["card"] = {"status": "ok", "gds6": {"state": state}}
+        gds6.answer["data"] = {"state": state}
         assert ss.resolve({}, on) == "gone"
     ss._gds6_cache.clear()
-    gds6.answer["card"] = {"status": "ok", "gds6": {"state": "proposing"}}
+    gds6.answer["data"] = {"state": "proposing"}
     assert ss.resolve({}, {"kind": "gds6", "id": "gds6:ws/run1/k1"}) == "live"
 
 

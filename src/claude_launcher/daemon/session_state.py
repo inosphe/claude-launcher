@@ -305,7 +305,9 @@ def _gds6_target(app, ident: str) -> str:
     card = cards[0] if cards else {}
     verdict = UNKNOWN
     if card.get("status") == "ok":
-        state = str((card.get("gds6") or {}).get("state") or "")
+        # The card keeps the decision's state at its top level; its "gds6"
+        # key holds only the reference (thread_cards_gds6.card_of).
+        state = str(card.get("state") or "")
         verdict = GONE if state in ("answered", "closed") else LIVE
     _gds6_cache[ident] = (now, verdict)
     return verdict
