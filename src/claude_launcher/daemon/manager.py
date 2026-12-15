@@ -3529,8 +3529,16 @@ class SessionManager:
         return tuple(self._restore_failed)
 
     def message_restore_pending(self, name: str) -> bool:
-        """Keep staged recipients on the same FIFO as the first wake message."""
-        return self.is_waking(name) or name in self._wake_messages
+        """Keep staged recipients on the same FIFO as the first wake message.
+
+        Not ``is_waking``: that also counts the queued wake task, which is
+        still the task flushing these very messages. While it ran, the flush
+        read restore-pending and ``queue_delivery`` sent the message back to
+        ``queue_message``, where the task's ``finally`` dropped it
+        (claunch-rsq1x). Only the relaunch in flight or a non-empty staged
+        FIFO is a restore.
+        """
+        return name in self._waking or name in self._wake_messages
 
     def bind_loop(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
         """Remember the loop this daemon runs on (see ``_daemon_loop``).
@@ -3673,6 +3681,8 @@ class SessionManager:
             # waits it out); only a bare wake is skipped inside the wait.
             if getattr(session, "held_at", None) or self.message_restore_pending(name):
                 return self.queue_message(name, deliver, by=by)
+            # A live session has nothing to wake: callers try it directly first
+            # or gate on held/exited. False here means no wake was scheduled.
             return False
         if self._memory_backing_off(name, by):
             return False
