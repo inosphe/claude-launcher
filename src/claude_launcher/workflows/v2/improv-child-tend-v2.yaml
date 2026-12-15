@@ -1,0 +1,141 @@
+cflow: 2
+name: improv-child-tend-v2
+kind: procedure
+description: >-
+  일회성 조사 자식 하나를 관리하는 절차(claunch-zcimd). 마일스톤 스케줄러
+  (milestone-scheduler-v2)가 범위에 속하지 않는 조사 일감마다 group `one-off`의
+  멤버로 이 절차를 하나씩 연다. 자식 생성은 improv-child-spawn-v2에 맡기고
+  (round_mode investigation — 자식 회차는 브랜치·커밋·착지 없이 이슈의 ANSWER
+  코멘트로 끝난다), 그 뒤 자식이 부모에게 묻는 질문(계획 승인, 종료 질문)에 정해진
+  규칙으로 답하고, 이슈의 ANSWER 코멘트를 결과로 돌려준다. 코드를 바꾸는 일감은 이
+  절차의 대상이 아니다 — 스케줄러가 범위로 낸다.
+  `forkable`을 두지 않는다: 자식의 부모는 스케줄러 세션이어야 자식의 게이트가
+  스케줄러에 온다(improv-child-spawn-v2의 description, th-630137). 그래서 이 절차의
+  작업은 스케줄러 세션이 직접 진행한다.
+params:
+  board:
+    type: str
+    required: true
+    description: 일감이 있는 beads 보드의 절대 정규 경로(워크트리 경로가 아니다)
+  issue:
+    type: str
+    required: true
+    description: >-
+      일회성 조사 일감의 이슈 id. 마일스톤 에픽의 직계 task가 아니다 — 직계 task는
+      범위로 배정된다(milestone.ready)
+  difficulty:
+    type: str
+    required: true
+    description: >-
+      design | hard | easy. milestone-scheduler-v2가 선언한 같은 이름의 routing slot이
+      자식의 profile·모델을 정한다
+  key:
+    type: str
+    default: ""
+    description: 멤버를 가리키는 표시(`<board>#<issue>`). 보고와 코멘트에 쓴다
+
+returns:
+  ok: {issue: str, owner: str, outcome: str, summary: str, marker: "str?"}
+
+nodes:
+  spawn-child:
+    title: 조사 자식 세우기
+    prompt: |
+      일회성 조사 일감 ${params.board}의 ${params.issue}(난이도 「${params.difficulty}」)에
+      자식 세션을 세운다. 세우는 일은 sub procedure `improv-child-spawn-v2`가 한다 — 이
+      작업이 MCP `spawn`을 직접 부르지 않는다.
+      1. 부른다: `flow_call`(procedure: `improv-child-spawn-v2`, with: {board:
+         "${params.board}", issue: "${params.issue}", difficulty: "${params.difficulty}",
+         relation: independent, slot_owner: "milestone-scheduler-v2", round_mode:
+         investigation}). 이 작업의 호출이 이미 열려 있으면 다시 부르지 않는다.
+         round_mode investigation이 자식의 회차를 조사 회차로 고정한다 — 자식은 코드를
+         바꾸지 않고 결과를 이슈의 `ANSWER` 코멘트로 남긴다.
+      2. 진행한다: 이 호출은 inline이다. `calls[].scope`를 주고 `flow_status`·
+         `flow_report`로 callee의 작업을 직접 진행한다.
+      3. 옮긴다: call_result의 owner(세션 이름)와 evidence를 이 작업의 보고로 낸다.
+         spawn이 거절되어 자식이 없으면 owner를 빈 문자열로, 거절 사유를 evidence로 낸다.
+    done_when: 자식 세션 이름(또는 빈 값과 거절 사유)이 보고에 있다.
+    returns:
+      ok: {owner: str, evidence: str}
+    calls: [improv-child-spawn-v2]
+    effects: [session.spawn, board.write, mesh.send]
+
+  tend:
+    title: 자식의 질문에 답하기
+    # 상시 수신 대기 작업이다 — 자식의 게이트와 종료를 기다린다.
+    standby: true
+    prompt: |
+      자식 「${result['spawn-child'].value.owner}」가 ${params.board}의 ${params.issue}를
+      조사한다(조사 회차, round_mode investigation). 이 작업은 그 자식이 부모(이 세션)에게
+      묻는 질문에 아래 규칙으로 답하고, 자식이 끝나면 보고한다. 자식 이름이 비었으면
+      (spawn 거절) 바로 state gone으로 보고한다.
+      자식의 질문은 MCP `flow_gates`가 보여 준다. 답은 그 게이트가 안내하는 도구
+      (`flow_answer` 또는 `flow_select`, scope는 자식 런)로 한다. 사건이 없으면 턴을 끝내고
+      기다린다.
+
+      · 계획 승인(parent-plan-accept): 계획이 조사 범위 안이면(코드·브랜치·커밋 변경이
+        없다) accept로 답한다. 코드 변경을 계획하면 revise로 답하고 reason에 「조사 회차다,
+        코드를 바꾸지 않는다 — 결과는 ANSWER 코멘트로 남긴다」를 적는다.
+      · 종료 질문(end-decision, release-decision): 이슈 ${params.issue}에 `ANSWER`
+        코멘트가 있는지 먼저 확인한다(`claunch beads comments ${params.issue}`).
+        - ANSWER가 있으면 end를 고른다. reason에 그 코멘트의 첫 줄을 적는다.
+        - ANSWER가 없으면 이 질문에 답하지 않는다. 자식에게 메시로 「조사 결과를 이슈
+          ${params.issue}에 ANSWER 코멘트로 남기고 알려 달라」를 한 번 보낸다.
+          end-decision은 5분 기한 뒤 정리(auto-release)를 거쳐 기한 없는
+          release-decision으로 다시 서므로, 답은 그 질문에서 한다. 자식이 ANSWER를
+          남기면 end를 고른다. 자식이 남길 수 없다고 답하면(조사 불가 등) end를 고르고
+          reason에 그 사유를 적은 뒤 note에 「no-answer: <사유>」를 남긴다.
+        - release-decision이 선 때에도 ANSWER가 없으면 그 질문에서 기다리지 않고 end를
+          고른다. reason에 「ANSWER 없음」을, note에 「no-answer: release-decision까지
+          ANSWER 없음」을 적는다. 이 질문에는 기한이 없으므로, 답하지 않으면 이 호출은
+          스케줄러의 one-off-drain이 자식을 끝낼 때까지 열린 채로 남는다.
+        - new-task·hold·self-improve·auto-release는 고르지 않는다. new-task는 새 런을
+          시작하는데, round_mode는 회차가 바뀌면 auto로 돌아가므로 조사 회차 고정이
+          유지되지 않는다.
+      · 사람 몫 질문(자식의 게이트 가운데 chooser가 user여서 부모가 답할 수 없는 것,
+        `flow_gates`가 그렇게 표시한다): 대신 답하지 않는다. 스케줄러의 dispatch가 워커의
+        `USER ASK`를 처리하는 순서(「워커의 사용자 질문」의 카드·DECISION·전달)를 따르되,
+        범위 대신 이슈 ${params.issue}를 쓰고 hold는 걸지 않는다(일회성 일감에는 범위가
+        없다): 이 세션의 사용자 스레드에 카드를 올리고(결정할 것, 답하는 곳 = 자식 런 페이지
+        또는 그 게이트, 권장안 한 줄), 답이 오면 이슈에 DECISION을 쓰고 자식에게
+        `USER ANSWER ${params.issue} <스레드 id>/<답 메시지 id> — <답 요지>`를 보낸다.
+        사람이 그 게이트에 직접 답하면 카드에 한 줄을 남긴다.
+      · 끝: 자식 런이 done이 되었거나 세션이 끝났으면(`claunch cflow2 status -t <자식>
+        --json`, MCP `children`) 보고한다. 이슈에 `ONE-OFF DRAINED` 코멘트가 있으면
+        스케줄러의 one-off-drain이 자식을 끝낸 것이다 — state drained로 보고한다.
+    done_when: 자식이 끝났다(또는 자식이 없다) — state와 note가 보고에 있다.
+    returns:
+      ok: {state: str, note: "str?"}
+    effects: [fs.read, board.write, mesh.send]
+
+  collect:
+    title: 조사 결과 받기
+    prompt: |
+      ${params.board}의 ${params.issue}에서 결과를 읽는다(`claunch beads comments
+      ${params.issue}`). 앞 작업의 state는 「${result.tend.value.state}」, note는
+      「${result.tend.value.note}」다.
+      · `ANSWER` 코멘트가 있으면 outcome answered다. summary는 그 코멘트의 요지 한두 줄,
+        marker는 코멘트의 첫 줄이다.
+      · 없고 이슈에 `ONE-OFF DRAINED` 코멘트가 있으면 outcome drained다. summary에 그
+        코멘트의 사유를 적는다. 이슈는 닫지 않는다(답이 없는 질문이다).
+      · 둘 다 없으면 outcome no-answer다. summary에 tend의 note(사유)를 적는다. 자식이
+        없었으면(state gone) summary에 spawn 거절 사유를 적는다.
+      이 세션의 사용자 스레드에 한 줄을 남긴다: `ONE-OFF <outcome> ${params.issue} —
+      <summary>`. ANSWER를 사용자 대신 해석하거나 이슈를 닫지 않는다 — 이슈를 닫는 것은
+      자식(조사 회차의 마감)이거나 사람이다.
+    done_when: outcome(answered | drained | no-answer)과 summary가 보고에 있고 사용자 스레드에 한 줄이 있다.
+    returns:
+      ok: {outcome: str, summary: str, marker: "str?"}
+    effects: [fs.read, mesh.send]
+
+body:
+  - spawn-child
+  - tend
+  - collect
+  - return: ok
+    value:
+      issue: "$params.issue"
+      owner: "$result['spawn-child'].value.owner"
+      outcome: "$result.collect.value.outcome"
+      summary: "$result.collect.value.summary"
+      marker: "$result.collect.value.marker"

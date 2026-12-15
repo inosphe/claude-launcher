@@ -40,6 +40,14 @@ description: >-
 #   쓰고, 답을 워커에게 전한다. hold 인 범위는 state 가 held 로 세므로(자리 0, 재배정 없음,
 #   워커 parked) 다른 범위는 다른 워커에게 배정해 계속한다. 메시 줄 형식의 정본은
 #   milestone-worker-v2 머리 주석의 「조정자는 스케줄러다」다.
+# · 일회성 조사 일감(claunch-zcimd): 범위에 속하지 않고 코드를 바꾸지 않는 조사 일감은 범위로
+#   내지 않고 group `one-off` 의 멤버(improv-child-tend-v2)로 연다 — 멤버 하나가 improv-worker-v2
+#   조사 자식(round_mode investigation: 브랜치·커밋·착지 없이 ANSWER 코멘트로 끝난다) 하나를 세우고
+#   그 자식의 질문에 답한다. 그 이슈는 에픽의 직계 task 로 만들지 않는다(직계 task 는 범위로
+#   배정된다). 멤버는 배정·빌드·확인 루프(milestone)와 함께 돌고, 루프가 confirm 으로 나가기 전에
+#   one-off-drain 이 남은 자식을 정리한다 — 그래서 group 합류가 master 반영을 막지 않는다.
+#   자식의 profile·모델은 아래 routing_slots 의 design·hard·easy 가 정한다. 코드를 바꾸는 일감은
+#   지금처럼 범위로 낸다.
 # · 일감 추가 권한(claunch-po8mi, 사용자 결정 th-acf77d m-6b4287c1, 2026-12-09): 이 세션은
 #   사용자 결정 없이 마일스톤 에픽 아래에 범위(에픽의 직계 task)를 만들고 배정할 수 있다.
 #   만들 때마다 에픽에 `MILESTONE SCOPE ADDED: <새 범위 id> — <사유>` 코멘트를 남긴다 —
@@ -94,6 +102,27 @@ default_role: worker
 # 띄운다. side 런이라 이 런(dispatch·wake)은 그것을 기다리지 않는다(docs/cflow-v2.md 2.9).
 sides:
   request: milestone-request-v2
+# 일회성 조사 자식의 라우팅 자리(claunch-zcimd, docs/cflow-v2.md 10g). dispatch 가 일감마다
+# 난이도를 셋 중 하나로 고르고, improv-child-tend-v2 가 improv-child-spawn-v2 에
+# slot_owner milestone-scheduler-v2 로 넘긴다 — 범위 워커(milestone-worker-v2)는 Fleet
+# 위임이 프로필·모델을 채우므로 이 slot 을 쓰지 않는다. 설정 페이지 Routing slots 가 이 목록을
+# 읽는다. 우선순위: 설정 → 아래 default.
+routing_slots:
+  design:
+    label: 어려운 설계·Decision 조사
+    help: 정말 어려운 설계·Decision 조사를 맡는 일회성 자식. 기본값은 스케줄러 프로필에 `large`(opus) 등급 모델을 얹는다
+    model: true
+    default: {model: large}
+  hard:
+    label: 다소 어려운 조사
+    help: 다소 어려운 조사를 맡는 일회성 자식. 기본값은 스케줄러 프로필에 `medium`(sonnet) 등급 모델을 얹는다
+    model: true
+    default: {model: medium}
+  easy:
+    label: 쉬운 조사
+    help: 쉬운 조사를 맡는 일회성 자식. 기본값은 스케줄러 프로필에 `small`(haiku) 등급 모델을 얹는다
+    model: true
+    default: {model: small}
 inputs:
   spec:
     type: string
@@ -145,6 +174,13 @@ inputs:
 data:
   epic: {}
   tick: {}
+  # one-off-drain 이 「ANSWER 는 있으나 종료 질문이 아직 서지 않은」 자식을 기다리는 상한(초)
+  # (claunch-zcimd, 리뷰 CHANGES REQUESTED @ 73e5c05d5, th-866f59). 이 값이 없으면 그 자식이
+  # 남은 마감·wrapup 을 마칠 때까지 group 합류가 master 반영을 상한 없이 막는다. 600초는
+  # 자식의 end-decision 기한(5분)에 같은 길이의 여유를 더한 값이다 — ANSWER 뒤 마감이 그
+  # 안에 끝나지 않으면 자식을 끝내도 결과(ANSWER)는 보드에 남는다. 이 상한은 drain 작업의
+  # 지시이고 엔진이 재지 않는다.
+  one_off: {gate_wait_seconds: 600}
 
 nodes:
   locate:
@@ -615,6 +651,24 @@ nodes:
            요청은 그 런의 `request confirm` 이 gds6 프레임 없는 직접 범위(scope:direct)로 만들고,
            다음 state 가 다른 범위와 같이 배정한다. 이 dispatch 는 요청으로 범위를 만들지 않는다.
            state 의 direct 는 그런 범위의 목록이다 — gds6 마일스톤 기록과 동결에 들지 않는다.
+         · 일회성 일감(claunch-zcimd): 범위에 속하지 않는 일(사용자의 질문·조사 지시, 워커가
+           요청한 조사 등) 가운데 코드를 바꾸지 않는 조사만 이 경로로 연다. 코드를 바꾸는 일은
+           범위다 — 위 「스케줄러 판단의 범위 추가」나 사용자의 추가 요청으로 낸다. 판단이 서지
+           않으면 범위로 낸다.
+           1) 이슈: `claunch beads create "<제목>" --type task` 로 만든다. `--parent <에픽>` 을
+              주지 않는다 — 에픽의 직계 task 는 범위로 배정된다(milestone.ready). 본문에 질문·
+              조사 대상·완료 기준(ANSWER 코멘트에 무엇이 있어야 하는가)을 적는다. 에픽에
+              `ONE-OFF: <새 이슈 id> — <사유·출처>` 코멘트 하나를 남긴다.
+           2) 난이도: design(정말 어려운 설계·Decision 조사) | hard(다소 어려운 조사) | easy(쉬운
+              조사) 가운데 하나를 고르고 근거 한 줄을 그 이슈에 남긴다. 이 값이 routing_slots 의
+              같은 이름 slot 을 고른다.
+           3) 멤버: `flow_fork`(group: `one-off`, with: {board: <저장소 루트의 절대 정규 경로>,
+              issue: <새 이슈 id>, difficulty: <난이도>, key: "<board>#<id>"}). 멤버가
+              improv-child-tend-v2 를 돌아 자식을 세우고 그 자식의 질문에 답한다 — 이 작업은
+              멤버를 세우기만 하고 기다리지 않는다. group 이 받지 않으면(상한, 또는 배정·빌드·확인
+              루프가 이미 끝났다) 이슈에 그 사유를 남기고 사용자에게 thread 로 알린다.
+           4) 결과: 멤버의 collect 가 사용자 스레드에 `ONE-OFF <outcome> <이슈> — <요지>` 한 줄을
+              남긴다. 이 바퀴의 summary 에는 연 멤버와 끝난 멤버의 이슈 id 를 적는다.
          · 데몬의 워커 사건(claunch-tb1ux): 블록의 `event:` 줄로 가른다.
            - `event: child-stalled`: 워커(`session:`)가 같은 대기(`wait:`)에서 입력 없이 멈춰
              있다. 데몬이 대기마다 한 번 보내고, 결정 대기·hold 범위에는 보내지 않는다. 그
@@ -659,7 +713,9 @@ nodes:
          않는다 — 결정 대기·hold 범위를 쥔 워커도 그 범위가 풀릴 때까지 남는다. kill 이 카드로
          가면(위임 밖) 기다리지 않고 summary 에 적는다. clerk_wait 만 남은 경우도 같다 — 범위가
          다시 ready 가 되면 2 에서 새로 만든다. hosts 의 sub-lead 와 그 워커는 이 정리의 대상이
-         아니다.
+         아니다. `milestone workers` 는 범위 워커(milestone-worker-v2 자식)만 센다 — verifier
+         (milestone-verify-v2)는 verifier-end 가, 일회성 조사 자식(improv-worker-v2)은 그
+         멤버와 one-off-drain 이 끝내므로 이 정리의 대상이 아니다(claunch-zcimd).
       4. clerk_wait 가 남아 있으면 summary 에 state 의 clerk.reason_counts 를 사유별 수로 적는다
          (server_blocked 서버 막힘 · clerk_pending 서기 대기 · design_stopped 설계 단계에서 멈춤 ·
          unknown 사유 모름 — claunch-rlta1). 서기 세션의 문제로 단정하지 않는다: 서기의 다음
@@ -771,6 +827,39 @@ nodes:
       ok: {summary: str}
     effects: [session.kill, mesh.send]
 
+  one-off-drain:
+    title: 남은 일회성 자식 정리 (confirm 직전)
+    prompt: |
+      배정·빌드·확인 루프(milestone)가 끝난다(claunch-zcimd). 이 루프를 감싼 group `one-off`
+      은 남은 멤버가 모두 끝날 때까지 다음 단계(master 반영)로 가지 않으므로, 여기서 남은 일회성
+      조사 자식을 정리한다. `flow_status` 의 groups 에서 `one-off` 의 살아 있는 멤버를 읽고,
+      멤버마다 그 이슈와 자식(MCP `children` 에서 workflow 가 improv-worker-v2 인 자식)을 본다.
+      · 이슈에 `ANSWER` 코멘트가 있으면 결과가 있다. 그 멤버의 tend 가 아직 종료 질문에 답하지
+        않았으면 지금 end 로 답해(멤버의 규칙 그대로) 멤버를 끝까지 진행한다.
+        자식의 종료 질문(end-decision·release-decision)이 아직 서지 않았으면(ANSWER 뒤 이슈
+        마감·wrapup 이 진행 중이다) 이 작업을 시작한 시각부터 ${data.one_off.gate_wait_seconds}초
+        까지 그 질문을 기다린다(MCP `flow_gates` 로 다시 본다). 그 안에 서면 end 로 답한다.
+        서지 않으면 이슈에 `ONE-OFF DRAINED @ <통합 HEAD> — ANSWER 있음, 종료 게이트 미도달`
+        코멘트를 남기고 MCP `kill` 로 자식을 끝낸다. 이 이슈는 answered 에 넣고 drained 에는
+        넣지 않는다 — 결과(ANSWER)는 보드에 있고, 멤버의 collect 도 ANSWER 를 먼저 읽어
+        outcome answered 로 끝난다.
+      · ANSWER 가 없으면 이슈에 `ONE-OFF DRAINED @ <통합 HEAD> — <사유: 마일스톤 확인 단계로
+        넘어감>` 코멘트를 남기고 MCP `kill` 로 그 자식을 끝낸다. 멤버의 tend 는 자식이 끝난 것을
+        보고 state drained 로, collect 는 outcome drained 로 끝난다. 이슈는 닫지 않는다 — 답이 없는
+        질문이고, 세션이 끝나면 데몬이 담당자를 비우고 open 으로 돌려놓으므로 다음 마일스톤이나
+        사람이 다시 잡는다. kill 이 승인 카드로 가면 기다리지 않고 summary 에 적는다.
+      남은 멤버가 없으면 아무것도 하지 않는다. 정리한(drained) 이슈 id 와 결과를 받은(answered)
+      이슈 id 를 보고한다 — 다음 confirm 이 사용자 알림에 drained 를 싣는다.
+    done_when: >-
+      group one-off 의 살아 있는 멤버마다 셋 중 하나가 끝났다 — ANSWER 가 있어 종료 질문에
+      end 로 답했다, ANSWER 가 있으나 data.one_off.gate_wait_seconds 안에 종료 질문이 서지 않아
+      ONE-OFF DRAINED(종료 게이트 미도달)를 남기고 자식을 끝냈다(answered 로 분류), ANSWER 가
+      없어 ONE-OFF DRAINED 를 남기고 자식을 끝냈다(drained 로 분류). kill 이 승인 카드로 갔으면
+      그 기록이 summary 에 있다.
+    returns:
+      ok: {drained: list, answered: list, summary: str}
+    effects: [session.kill, board.write, mesh.send]
+
   confirm:
     title: 「한 판 확인」 요청
     prompt: |
@@ -784,7 +873,10 @@ nodes:
       미룸·결정 대기가 남았거나 같은 HEAD 의 빌드가 실패했으면
       명령이 거절한다 — 그때는 이 작업을 fail 로 보고한다. 사용자에게 thread 로 통합
       브랜치·HEAD·닫힌 범위 수·빌드 결과와 반영 모드(`claunch milestone base --spec
-      ${data.inputs.spec} --no-fetch` 의 mode)를 알린다. 같은 글에 승인 방법을 적는다:
+      ${data.inputs.spec} --no-fetch` 의 mode)를 알린다. 앞의 one-off-drain 이 정리한 일회성
+      일감(drained: 「${result['one-off-drain'].value.drained}」)이 비어 있지 않으면 같은 글에
+      이슈 id 를 한 줄씩 적는다 — 답을 받지 못한 채 open 으로 남은 조사 일감이다(claunch-zcimd).
+      같은 글에 승인 방법을 적는다:
       승인은 대시보드 Fleet 창의 「한 판 확인」 카드에서만 한다(세션·MCP·셸 CLI 로는
       승인할 수 없다). 승인은 카드에 보인 통합 HEAD·master HEAD 에 묶이고, 확인 chore 를
       닫는 것만으로는 승인되지 않는다(claunch-f92qg). 같은 기록을 MCP 도구 `human_steps`
@@ -893,9 +985,12 @@ nodes:
       결정 대기·미룸 범위를 코멘트 하나로 남기고 워커들에게 정지를 알린다.
       범위를 닫거나 배정을 지우지 않는다. 범위를 쥐지 않은 워커(`claunch milestone workers`
       의 idle)는 끝낸다 — 범위를 쥔 워커는 남긴다. verifier(milestone-verify-v2 자식)는 아래
-      verifier-end 가 끝낸다.
+      verifier-end 가 끝낸다. 일회성 조사 자식(improv-worker-v2 자식, claunch-zcimd)은 정지와
+      함께 엔진이 group `one-off` 의 멤버를 취소해도 세션이 남으므로, ANSWER 가 없는 자식의
+      이슈에 `ONE-OFF DRAINED @ <통합 HEAD> — 스케줄러 정지` 를 남기고 MCP `kill` 로 끝낸다.
+      ANSWER 가 있는 자식도 끝낸다(결과는 이슈에 있다). 이슈는 닫지 않는다.
     done_when: 에픽에 정지 기록이 있다.
-    effects: [board.write, mesh.send]
+    effects: [board.write, mesh.send, session.kill]
 
 body:
   - locate
@@ -945,94 +1040,108 @@ body:
                             - if: "$result['scan-wait'].value.scanned == true"
                               then: {break: first-scan}
                             - else: []
-  # 확인 루프(claunch-hj97k.3): 배정 → 빌드 → verifier 확인. 확인에서 실패한 항목이 있으면
-  # play-of 후속 범위가 열리므로 confirm 으로 가지 않고 배정으로 돌아간다.
-  - id: milestone
-    loop:
-      while: "true"
-      max: 200
+  # 일회성 조사 일감(claunch-zcimd): 확인 루프를 group `one-off` 로 감싼다. dispatch 가 조사
+  # 일감마다 flow_fork 로 멤버(improv-child-tend-v2)를 더하고, 멤버는 이 루프와 함께 돈다.
+  # 루프가 정상으로 끝나면 group 은 남은 멤버를 기다리므로, confirm 으로 나가는 자리마다
+  # one-off-drain 이 먼저 남은 자식을 정리한다. stop 의 end 는 런을 끝내 멤버를 취소한다
+  # (cflow2/runtime.py 머리 주석의 group).
+  - id: one-off-group
+    group:
+      name: one-off
+      run: improv-child-tend-v2
+      limit: 4
+      # 상한은 진행 중 멤버 수로 센다 — 끝난 멤버는 자리를 비운다(선례 improv-coordinator-v2 의 jobs).
+      limit_counts: live
+      settle: allSettled
       do:
-        - id: schedule
-          loop:
-            while: "true"
-            max: 5000
-            # claunch-1ltj1: 오래 도는 루프라 max에 닿았을 때 카드의 연장 단위를
-            # max의 1/5·3/5가 아니라 100·500·1000회로 묻는다.
-            limit_hold:
-              extend: [100, 500, 1000]
-            do:
-              - dispatch
-              - cond:
-                  - if: "$result.dispatch.value.next == 'confirm'"
-                    then: {break: schedule}
-                  - if: "$result.dispatch.value.next == 'done'"
-                    then: {break: schedule}
-                  - else:
-                      id: wake
-                      par:
-                        settle: race
-                        branches:
-                          # 주기적 재조회. wait 의 seconds 는 리터럴이라 입력으로 받지 않는다.
-                          # backoff(claunch-2ybw3.3): 직전 대기가 타이머로 끝났고 state digest 가
-                          # 같으면 간격이 두 배(최대 3000초 — 캐시 TTL 1시간보다 짧게). woke·stop 이
-                          # 이겼거나 digest 가 바뀌었거나 사람이 런에 입력했으면 600초로 돌아간다.
-                          # park: 열린 범위가 결정 대기·hold 뿐이면 타이머 없이 사건(woke)만
-                          # 기다린다 — 해제 때 `claunch milestone decision --clear`·`hold --release`
-                          # 가 데몬을 거쳐 이 세션을 깨우고, 데몬 재기동 뒤에는 한 번 저절로 끝난다.
-                          timer:
-                            wait:
-                              seconds: 600
-                              backoff: {same: "$result.dispatch.value.digest", factor: 2, max: 3000}
-                              park: "$result.dispatch.value.parked == true"
-                          event: woke
-                          stop:
+        # 확인 루프(claunch-hj97k.3): 배정 → 빌드 → verifier 확인. 확인에서 실패한 항목이 있으면
+        # play-of 후속 범위가 열리므로 confirm 으로 가지 않고 배정으로 돌아간다.
+        id: milestone
+        loop:
+          while: "true"
+          max: 200
+          do:
+            - id: schedule
+              loop:
+                while: "true"
+                max: 5000
+                # claunch-1ltj1: 오래 도는 루프라 max에 닿았을 때 카드의 연장 단위를
+                # max의 1/5·3/5가 아니라 100·500·1000회로 묻는다.
+                limit_hold:
+                  extend: [100, 500, 1000]
+                do:
+                  - dispatch
+                  - cond:
+                      - if: "$result.dispatch.value.next == 'confirm'"
+                        then: {break: schedule}
+                      - if: "$result.dispatch.value.next == 'done'"
+                        then: {break: schedule}
+                      - else:
+                          id: wake
+                          par:
+                            settle: race
+                            branches:
+                              # 주기적 재조회. wait 의 seconds 는 리터럴이라 입력으로 받지 않는다.
+                              # backoff(claunch-2ybw3.3): 직전 대기가 타이머로 끝났고 state digest 가
+                              # 같으면 간격이 두 배(최대 3000초 — 캐시 TTL 1시간보다 짧게). woke·stop 이
+                              # 이겼거나 digest 가 바뀌었거나 사람이 런에 입력했으면 600초로 돌아간다.
+                              # park: 열린 범위가 결정 대기·hold 뿐이면 타이머 없이 사건(woke)만
+                              # 기다린다 — 해제 때 `claunch milestone decision --clear`·`hold --release`
+                              # 가 데몬을 거쳐 이 세션을 깨우고, 데몬 재기동 뒤에는 한 번 저절로 끝난다.
+                              timer:
+                                wait:
+                                  seconds: 600
+                                  backoff: {same: "$result.dispatch.value.digest", factor: 2, max: 3000}
+                                  park: "$result.dispatch.value.parked == true"
+                              event: woke
+                              stop:
+                                choose:
+                                  chooser: [user, parent]
+                                  # 이 선택은 대기 구간마다 열려 있는 정지 수단이고 응답을 요구하지
+                                  # 않는다. 그래서 대시보드 알림을 만들지 않는다(claunch-9s0qb):
+                                  # `silent`는 코너 카드·알림 기록·대기 목록·종 배지 어디에도 서지
+                                  # 않는다는 선언이다(docs/cflow-v2.md의 criteria 절, 선례
+                                  # claunch-vdjds). 런 페이지(#/flows)와 터미널 스트립에서는 그대로
+                                  # 고를 수 있다.
+                                  criteria: [silent]
+                                  prompt: 스케줄러를 멈출지 고른다. 진행 중 범위와 배정은 그대로 남는다.
+                                  options:
+                                    stop: {description: 배정과 병합을 멈추고 정지를 기록한다, then: [verifier-end, stopped, end]}
+            - cond:
+                - if: "$result.dispatch.value.next == 'confirm'"
+                  then:
+                    - build
+                    - verify
+                    - cond:
+                        # 실패한 항목의 후속 범위가 열렸다: 배정으로 돌아간다(바깥 루프).
+                        - if: "$result.verify.value.next == 'dispatch'"
+                          then: []
+                        # 같은 항목이 play_fail_limit 번 실패했다: 사람이 고른다.
+                        - if: "$result.verify.value.next == 'ask'"
+                          then:
+                            id: verify-ask
                             choose:
-                              chooser: [user, parent]
-                              # 이 선택은 대기 구간마다 열려 있는 정지 수단이고 응답을 요구하지
-                              # 않는다. 그래서 대시보드 알림을 만들지 않는다(claunch-9s0qb):
-                              # `silent`는 코너 카드·알림 기록·대기 목록·종 배지 어디에도 서지
-                              # 않는다는 선언이다(docs/cflow-v2.md의 criteria 절, 선례
-                              # claunch-vdjds). 런 페이지(#/flows)와 터미널 스트립에서는 그대로
-                              # 고를 수 있다.
-                              criteria: [silent]
-                              prompt: 스케줄러를 멈출지 고른다. 진행 중 범위와 배정은 그대로 남는다.
+                              chooser: user
+                              prompt: >-
+                                같은 확인 항목이 실행 확인에서 play_fail_limit 번 실패했다(verify 의 summary 에
+                                항목 id). PLAY FAILED 는 범위 실패 한도에 들지 않으므로 이대로 두면 같은
+                                후속 범위가 되풀이된다. 어떻게 할지 고른다.
                               options:
-                                stop: {description: 배정과 병합을 멈추고 정지를 기록한다, then: [verifier-end, stopped, end]}
-        - cond:
-            - if: "$result.dispatch.value.next == 'confirm'"
-              then:
-                - build
-                - verify
-                - cond:
-                    # 실패한 항목의 후속 범위가 열렸다: 배정으로 돌아간다(바깥 루프).
-                    - if: "$result.verify.value.next == 'dispatch'"
-                      then: []
-                    # 같은 항목이 play_fail_limit 번 실패했다: 사람이 고른다.
-                    - if: "$result.verify.value.next == 'ask'"
-                      then:
-                        id: verify-ask
-                        choose:
-                          chooser: user
-                          prompt: >-
-                            같은 확인 항목이 실행 확인에서 play_fail_limit 번 실패했다(verify 의 summary 에
-                            항목 id). PLAY FAILED 는 범위 실패 한도에 들지 않으므로 이대로 두면 같은
-                            후속 범위가 되풀이된다. 어떻게 할지 고른다.
-                          options:
-                            retry:
-                              description: >-
-                                (권장) 사람이 후속 범위나 항목을 고친 뒤(예 verify waive, 후속 범위의
-                                명세 수정) 배정으로 돌아가 다시 build → verify 를 탄다. 사람: 고친 뒤 고른다
-                              then: []
-                            confirm:
-                              description: >-
-                                실패한 항목을 남긴 채 「한 판 확인」을 요청한다. 실패 항목은 confirm 요청의
-                                경고에 실린다. 사람: 고르기만 한다
-                              then: [confirm, verifier-end, {break: milestone}]
-                            stop:
-                              description: 스케줄러를 멈추고 정지를 기록한다
-                              then: [verifier-end, stopped, end]
-                    - else: [confirm, verifier-end, {break: milestone}]
-            - else: {break: milestone}
+                                retry:
+                                  description: >-
+                                    (권장) 사람이 후속 범위나 항목을 고친 뒤(예 verify waive, 후속 범위의
+                                    명세 수정) 배정으로 돌아가 다시 build → verify 를 탄다. 사람: 고친 뒤 고른다
+                                  then: []
+                                confirm:
+                                  description: >-
+                                    실패한 항목을 남긴 채 「한 판 확인」을 요청한다. 실패 항목은 confirm 요청의
+                                    경고에 실린다. 사람: 고르기만 한다
+                                  then: [one-off-drain, confirm, verifier-end, {break: milestone}]
+                                stop:
+                                  description: 스케줄러를 멈추고 정지를 기록한다
+                                  then: [verifier-end, stopped, end]
+                        - else: [one-off-drain, confirm, verifier-end, {break: milestone}]
+                - else: [one-off-drain, {break: milestone}]
   # master 반영(claunch-mrfkg, claunch-f92qg): 사람이 Fleet 카드에서 「한 판 확인」을
   # 승인하면(CONFIRM APPROVED, 확인한 HEAD 에 묶인다) 반영 모드대로
   # master 에 올리고, 범위마다 MILESTONE ON MASTER 를 남긴 뒤 gds6 동결을 부른다.

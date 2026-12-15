@@ -15,7 +15,8 @@ from claude_launcher.cflow2 import frontend
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / "src" / "claude_launcher" / "workflows" / "v2"
 NAMES = ("milestone-scheduler-v2", "milestone-worker-v2", "milestone-scope-v2",
-         "milestone-host-v2", "milestone-request-v2", "milestone-verify-v2")
+         "milestone-host-v2", "milestone-request-v2", "milestone-verify-v2",
+         "improv-child-tend-v2")
 #: gds6-worker's commands (gds6 PR #23, issue-gen/bin/gds6-worker.mjs).
 PLANNER_COMMANDS = {"scan", "design", "wait", "status", "packet"}
 #: A person's answers stay out of the wrapper. ``reject`` left this set when
@@ -722,6 +723,9 @@ def test_a_failed_item_sends_the_scheduler_back_to_dispatch(tmp_path, monkeypatc
     d.report("dispatch", value={"next": "confirm", "summary": "all closed"})
     d.report("build", value={"result": "passed", "head": "b" * 40})
     d.report("verify", value={"next": "confirm", "head": "b" * 40, "summary": "missing 1"})
+    # claunch-zcimd: the loop drains the one-off children before it leaves.
+    assert d.labels() == ["one-off-drain"]
+    d.report("one-off-drain", value={"drained": [], "answered": [], "summary": "none"})
     assert d.labels() == ["confirm"]
     d.report("confirm", value={"head": "b" * 40})
     assert d.labels() == ["verifier-end"]
@@ -745,6 +749,9 @@ def test_confirming_past_the_limit_still_ends_the_verifier(tmp_path, monkeypatch
     d = _built(tmp_path, monkeypatch)
     d.report("verify", value={"next": "ask", "head": "a" * 40, "summary": "x"})
     d.select("confirm", node="verify-ask")
+    # claunch-zcimd: the loop drains the one-off children before it leaves.
+    assert d.labels() == ["one-off-drain"]
+    d.report("one-off-drain", value={"drained": [], "answered": [], "summary": "none"})
     assert d.labels() == ["confirm"]
     d.report("confirm", value={"head": "a" * 40})
     assert d.labels() == ["verifier-end"]
@@ -858,3 +865,190 @@ def test_a_worker_waiting_on_an_adoption_waits_for_the_schedulers_answer():
     scope = _prompt("milestone-worker-v2", "scope")
     i = scope.index("build 가 기존 커밋 채택을 물었으면")
     assert scope[i:i + 80].startswith("build 가 기존 커밋 채택을 물었으면 스케줄러가 보내는 `USER ANSWER`")
+
+
+# --------------------------------------------------------------------------- #
+# one-off investigation children (claunch-zcimd)
+# --------------------------------------------------------------------------- #
+
+def test_workers_count_only_scope_workers():
+    """The verifier and a one-off investigation child hold no scope; classed
+    idle they would be handed a scope and killed by the cleanup. A child whose
+    workflow is unknown is classed as before, and any child that holds a scope
+    stays a worker."""
+    st = {"assignments": {"w1": ["s-1"], "odd": ["s-2"]}, "decision": [], "held": []}
+    sessions = [
+        {"name": "w1", "status": "busy", "workflow": "milestone-worker-v2"},
+        {"name": "w2", "status": "idle", "workflow": "milestone-worker-v2"},
+        {"name": "v", "status": "idle", "workflow": "milestone-verify-v2"},
+        {"name": "q", "status": "idle", "workflow": "improv-worker-v2"},
+        {"name": "odd", "status": "busy", "workflow": "improv-worker-v2"},
+        {"name": "bare", "status": "idle"},
+    ]
+    out = milestone.workers(st, sessions)
+    assert [r["session"] for r in out["workers"]] == ["w1", "w2", "odd", "bare"]
+    assert out["idle"] == ["w2", "bare"]
+    assert out["active"] == ["w1", "odd"]
+    assert milestone.SCOPE_WORKER_WORKFLOW == "milestone-worker-v2"
+
+
+def _raw(name):
+    import yaml
+    return yaml.safe_load(text(name))
+
+
+def _lists(tree):
+    """Every list anywhere in a loaded definition."""
+    if isinstance(tree, dict):
+        for v in tree.values():
+            yield from _lists(v)
+    elif isinstance(tree, list):
+        yield tree
+        for v in tree:
+            yield from _lists(v)
+
+
+def test_the_milestone_loop_is_the_one_off_groups_do():
+    """Members run beside the loop in the same run (no member_executor), as
+    the coordinator's jobs group does (runtime.fork)."""
+    nodes = chart("milestone-scheduler-v2").nodes
+    group = nodes["one-off-group"]
+    assert group.type == "group"
+    assert group.props["name"] == "one-off" and group.props["child"] == "milestone"
+    assert group.props["limit_counts"] == "live" and group.props["settle"] == "allSettled"
+    assert "member_executor" not in group.props
+    raw = next(n for n in _raw("milestone-scheduler-v2")["body"]
+               if isinstance(n, dict) and n.get("id") == "one-off-group")
+    assert raw["group"]["run"] == "improv-child-tend-v2"
+    assert raw["group"]["do"]["id"] == "milestone"
+    landing = [n.get("id") for n in _raw("milestone-scheduler-v2")["body"] if isinstance(n, dict)]
+    assert landing.index("one-off-group") < landing.index("landing"), "landing stays outside"
+
+
+def test_every_exit_of_the_milestone_loop_drains_the_one_off_children_first():
+    """A group waits for its live members once its do ends, so a one-off
+    child left running would hold the master landing. Each break out of the
+    loop runs one-off-drain first; confirm comes after the drain so its
+    notice can name the drained issues."""
+    exits = [lst for lst in _lists(_raw("milestone-scheduler-v2"))
+             if {"break": "milestone"} in lst]
+    assert len(exits) == 3
+    for lst in exits:
+        assert lst[0] == "one-off-drain", lst
+        if "confirm" in lst:
+            assert lst.index("one-off-drain") < lst.index("confirm"), lst
+    drain = _prompt("milestone-scheduler-v2", "one-off-drain")
+    assert "ONE-OFF DRAINED @ <통합 HEAD>" in drain and "MCP `kill`" in drain
+    assert "이슈는 닫지 않는다" in drain
+    confirm = _prompt("milestone-scheduler-v2", "confirm")
+    assert "${result['one-off-drain'].value.drained}" in text("milestone-scheduler-v2")
+    assert "drained" in confirm
+    stopped = _prompt("milestone-scheduler-v2", "stopped")
+    assert "ONE-OFF DRAINED" in stopped and "kill" in stopped
+
+
+def test_the_verifier_is_still_ended_on_every_confirm_and_stop_path():
+    """workers() no longer classes the verifier idle, so the dispatch cleanup
+    does not kill it; verifier-end does, on the two confirm paths and the
+    three stop paths."""
+    lists = list(_lists(_raw("milestone-scheduler-v2")))
+    confirm = [lst for lst in lists if "confirm" in lst and {"break": "milestone"} in lst]
+    stop = [lst for lst in lists if "stopped" in lst and "end" in lst]
+    assert len(confirm) == 2 and len(stop) == 3
+    for lst in confirm + stop:
+        assert "verifier-end" in lst, lst
+
+
+def test_the_scheduler_declares_the_three_difficulty_slots():
+    from claude_launcher.cflow2 import layers
+    slots = layers.load("milestone-scheduler-v2").meta["routing_slots"]
+    assert {k: v["default"] for k, v in slots.items()} == {
+        "design": {"model": "large"}, "hard": {"model": "medium"}, "easy": {"model": "small"}}
+
+
+def test_dispatch_opens_a_one_off_member_for_an_investigation_only():
+    dispatch = _prompt("milestone-scheduler-v2", "dispatch")
+    assert "flow_fork`(group: `one-off`" in dispatch
+    assert "`--parent <에픽>` 을 주지 않는다" in dispatch
+    assert "코드를 바꾸는 일은 범위다" in dispatch
+    assert "`ONE-OFF: <새 이슈 id>" in dispatch
+
+
+def test_the_tend_procedure_spawns_an_investigation_child_and_answers_by_rule():
+    from claude_launcher.cflow2 import check, layers
+    proc = layers.load("improv-child-tend-v2")
+    assert proc.kind == "procedure" and proc.meta.get("forkable") is not True
+    assert {"board", "issue", "difficulty"} <= set(proc.params)
+    assert not [f for f in check.check(proc) if f.level == "error"]
+    [spawn] = [n for n in proc.nodes.values() if n.label == "spawn-child"]
+    assert spawn.get("calls") == ["improv-child-spawn-v2"]
+    assert spawn.get("fork_calls") is not True
+    sp = " ".join(spawn.props["prompt"].split())
+    assert 'slot_owner: "milestone-scheduler-v2"' in sp and "round_mode: investigation" in sp
+    assert "relation: independent" in sp
+    tend = _prompt("improv-child-tend-v2", "tend")
+    assert "ANSWER가 있으면 end를 고른다" in tend
+    assert "ANSWER가 없으면 이 질문에 답하지 않는다" in tend
+    # The re-raised release-decision has no deadline: tend must not wait on it.
+    assert "release-decision이 선 때에도 ANSWER가 없으면 그 질문에서 기다리지 않고 end를" in tend
+    assert "no-answer: release-decision까지" in tend
+    assert "new-task·hold·self-improve·auto-release는 고르지 않는다" in tend
+    assert "대신 답하지 않는다" in tend and "`USER ASK`" in tend and "hold는 걸지 않는다" in tend
+    collect = _prompt("improv-child-tend-v2", "collect")
+    for outcome in ("answered", "drained", "no-answer"):
+        assert outcome in collect
+
+
+def test_a_live_one_off_member_holds_the_landing_until_the_drain_ends_it(tmp_path, monkeypatch):
+    """The delay the drain exists for, measured in the engine: with a member
+    still tending its child, the loop's confirm path ends but the group does
+    not settle -- land does not open. Once the member's child is drained (tend
+    reports drained, collect reports the outcome) the group settles and land
+    opens."""
+    d = _Scheduler(tmp_path, monkeypatch)
+    d.prepared(same_host=True)
+    d.report("scan-local", value={"exit": 0})
+    d.st = d.rt.fork("one-off", {"board": "/repo", "issue": "q-1", "difficulty": "easy",
+                                 "key": "/repo#q-1"}, now=T0, **d.kw)
+    d.report("spawn-child", value={"owner": "child-1", "evidence": "ASSIGN"})
+    assert sorted(d.labels()) == ["dispatch", "tend"]
+    d.report("dispatch", value={"next": "confirm", "summary": "all closed"})
+    d.report("build", value={"result": "passed", "head": "a" * 40})
+    d.report("verify", value={"next": "confirm", "head": "a" * 40, "summary": "none"})
+    assert sorted(d.labels()) == ["one-off-drain", "tend"]
+    d.report("one-off-drain", value={"drained": ["q-1"], "answered": [], "summary": "q-1"})
+    d.report("confirm", value={"head": "a" * 40})
+    d.report("verifier-end", value={"summary": "none"})
+    assert d.labels() == ["tend"], "the group waits on its live member: no land yet"
+    d.report("tend", value={"state": "drained", "note": "ONE-OFF DRAINED"})
+    d.report("collect", value={"outcome": "drained", "summary": "no answer before confirm"})
+    assert d.labels() == ["land"]
+
+
+def test_an_answered_member_without_its_end_gate_is_drained_within_the_wait_cap(tmp_path, monkeypatch):
+    """Review of 73e5c05d5 (th-866f59): a child that left its ANSWER but has not
+    yet raised its end question gave the drain nothing to answer, so the group
+    held the landing without a bound. The drain now waits at most
+    data.one_off.gate_wait_seconds, then marks and ends the child; the issue is
+    answered (its ANSWER is on the board), and land opens. The cap itself is an
+    instruction to the drain -- the engine checks the order around it and the
+    one value the rendered prompt carries."""
+    d = _Scheduler(tmp_path, monkeypatch)
+    d.prepared(same_host=True)
+    d.report("scan-local", value={"exit": 0})
+    d.st = d.rt.fork("one-off", {"board": "/repo", "issue": "q-1", "difficulty": "easy",
+                                 "key": "/repo#q-1"}, now=T0, **d.kw)
+    d.report("spawn-child", value={"owner": "child-1", "evidence": "ASSIGN"})
+    d.report("dispatch", value={"next": "confirm", "summary": "all closed"})
+    d.report("build", value={"result": "passed", "head": "a" * 40})
+    d.report("verify", value={"next": "confirm", "head": "a" * 40, "summary": "none"})
+    [drain] = [t for t in d.st["tasks"] if t["label"].endswith("one-off-drain")]
+    assert d.st["data"]["one_off"] == {"gate_wait_seconds": 600}
+    assert "600초" in " ".join(drain["prompt"].split())
+    d.report("one-off-drain", value={"drained": [], "answered": ["q-1"], "summary": "q-1 gate cap"})
+    d.report("confirm", value={"head": "a" * 40})
+    d.report("verifier-end", value={"summary": "none"})
+    assert d.labels() == ["tend"]
+    d.report("tend", value={"state": "drained", "note": "ONE-OFF DRAINED — 종료 게이트 미도달"})
+    d.report("collect", value={"outcome": "answered", "summary": "ANSWER on the board"})
+    assert d.labels() == ["land"]

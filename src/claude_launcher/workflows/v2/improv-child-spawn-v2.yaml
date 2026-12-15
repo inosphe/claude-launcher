@@ -4,7 +4,8 @@ kind: procedure
 description: >-
   자식 워커 세션을 세우는 절차(claunch-az237.17). improv-coordinator-v2가 멤버
   일감에 세울 때와 improv-worker-v2(work·wrapup)가 하위 워커를 세울 때
-  (claunch-day9l) 같은 절차를 쓴다. 난이도 파라미터(design|hard|easy)가 고르는
+  (claunch-day9l), 마일스톤 스케줄러의 일회성 자식 관리 절차(improv-child-tend-v2,
+  claunch-zcimd)가 조사 자식을 세울 때 같은 절차를 쓴다. 난이도 파라미터(design|hard|easy)가 고르는
   라우팅 slot을 `claunch route-slot resolve`로 해석해 그 profile·model로 MCP spawn을
   부르고, spawn-request 승인 대기와 착지 간선까지 마친 뒤 세션 이름을 돌려준다.
   slot의 소유자는 `slot_owner` 파라미터다 — 비우면 improv-coordinator-v2(조율자의
@@ -56,6 +57,15 @@ params:
       큐로 간다). 주면 spawn에 `rebase_onto: <stack>`을 실어 스택 위에서 자르고,
       task에 기준 브랜치 세 줄(기준 브랜치 @ <tip>, 통합 대상, 완료 보고·착지 요청
       수신자 = 나)을 적는다. relation이 stacked일 때만 뜻이 있다
+  round_mode:
+    type: str
+    default: auto
+    description: >-
+      자식 런의 시작 입력 round_mode(회차 성격). auto는 자식 런이 목표 수립 뒤
+      스스로 정한다(시작 입력에 싣지 않는다). investigation을 주면 자식의 첫 회차가
+      브랜치·커밋·착지 없이 ANSWER 코멘트로 끝나는 조사 회차로 고정된다 — 마일스톤
+      스케줄러의 일회성 자식(improv-child-tend-v2, claunch-zcimd)이 이 값을 준다.
+      coding·design도 같은 입력의 값이다
 
 returns:
   ok: {owner: str, evidence: str, slot: "str?", profile: "str?", model: "str?",
@@ -127,6 +137,10 @@ nodes:
            relation을 생략하지 않는다 — 자식 런은 받은 값을 그대로 쓰고 목표
            수립에서 다시 판단하지 않는다(빠뜨리면 그 런이 스스로 판단하지만,
            부르는 쪽의 결정이 사라진다).
+         · 회차 성격 「${params.round_mode}」가 auto가 아니면 같은 `cflow_inputs`에
+           `round_mode: ${params.round_mode}`를 더한다 — 자식의 첫 회차가 그 성격으로
+           고정된다(investigation이면 브랜치·커밋·착지 없이 ANSWER 코멘트로 끝난다).
+           auto면 싣지 않는다(자식 런이 목표 수립 뒤 정한다).
          · profile 「${data.child_route.profile}」, model 「${data.child_route.model}」.
            profile이 비었으면 넘기지 않는다(이 세션의 profile을 물려받는다).
            라우팅 해석이 실패했으면(failed=true) profile 없이 model만 넘긴다.

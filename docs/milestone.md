@@ -369,13 +369,14 @@ HTTP 를 부르지 않는다.
 | `locate` | `claunch milestone epic`. 에픽이 없으면 fail 과 thread 알림. gds6 명령 판과 서버 응답을 한 번 확인 |
 | `prepare` | `claunch milestone worktree` 로 통합 브랜치 워크트리를 만든다(스케줄러 소유). gds6 가 같은 호스트인지 판정한다(planner.server 가 loopback 일 때만 `same_host`) |
 | 첫 scan | `same_host` 면 `scan-local`(v2 `--root`). 아니면 `first-scan` 루프의 사람 게이트 `push-gate`(claunch-cai4o): `push`(권장 — 통합 브랜치만 `publish --integration` 뒤 v3 `--remote --sha` 로 scan, 에픽에 `INTEGRATION PUSH APPROVED @ <remote>/<통합 브랜치> — run <런 id>`) / `base-only`(push 없이 원격 base 끝으로 첫 scan 만) / `wait`(사람이 연결 쪽을 고친 뒤 알리면 한 번 판정: planner.server 가 loopback 이 됐으면 `--root`, 원격 통합 브랜치 끝이 HEAD 와 같으면(사람이 올렸다) 그 SHA 로 v3 scan — 승인 코멘트는 남기지 않는다, 둘 다 아니거나 실패하면 게이트가 다시 열린다. 다른 호스트의 gds6 에 `--root` 를 다시 보내지 않는다, claunch-rlta1). 승인은 같은 런에서만 유효하고 그 런의 이후 통합 브랜치 push(병합 뒤 재실측, hosts publish, build)는 다시 묻지 않는다. base(master) push 는 이 승인에 들지 않는다 |
-| `dispatch` | 쌓인 사건 처리(워커 보고 → integrate·fail·decision), 배정, 워커 정리, `state` 의 next 보고. 배정은 `claunch milestone workers` 의 class 로 한다(claunch-rlta1): idle 워커에 assign, idle 이 없고 Fleet 위임에 여유(`room`)가 있으면 워커를 spawn(`workflow: milestone-worker-v2`, `cflow_inputs {issue, spec}`, `issue_pending` 만 — 위임 안이라 카드 없음) 한 뒤 assign. parked 워커(쥔 범위가 전부 decision·held)는 concurrency 자리를 차지하지 않지만 범위를 하나만 도므로 배정 후보가 아니다. spawn 이 카드로 가면(위임 밖) 그 바퀴는 배정하지 않는다. ready 가 비면 idle 워커를 kill 로 정리한다(카드 없음) |
+| `dispatch` | 쌓인 사건 처리(워커 보고 → integrate·fail·decision), 배정, 워커 정리, `state` 의 next 보고. 배정은 `claunch milestone workers` 의 class 로 한다(claunch-rlta1): idle 워커에 assign, idle 이 없고 Fleet 위임에 여유(`room`)가 있으면 워커를 spawn(`workflow: milestone-worker-v2`, `cflow_inputs {issue, spec}`, `issue_pending` 만 — 위임 안이라 카드 없음) 한 뒤 assign. parked 워커(쥔 범위가 전부 decision·held)는 concurrency 자리를 차지하지 않지만 범위를 하나만 도므로 배정 후보가 아니다. spawn 이 카드로 가면(위임 밖) 그 바퀴는 배정하지 않는다. ready 가 비면 idle 워커를 kill 로 정리한다(카드 없음). `milestone workers` 는 범위 워커(milestone-worker-v2 자식)만 센다 — verifier 와 일회성 조사 자식은 이 정리의 대상이 아니다(14절). 범위에 속하지 않는 조사 일감은 group `one-off` 의 멤버로 연다(14절) |
 | `wake` | `par race`: 재조회 타이머(600초에서 시작해 state `digest`가 같은 바퀴마다 두 배, 최대 3000초. 열린 범위가 결정 대기·hold 뿐이면(`parked`) 타이머 없음 — `decision --clear`·`hold --release`가 데몬 `POST /api/milestone/wake`로 이 세션을 깨우고, 데몬 재기동 뒤 한 번 저절로 끝난다, claunch-2ybw3.3), `woke`(워커 메시 보고·사용자 지시·`[claunch milestone]` 해제 줄·데몬의 워커 사건 `child-stalled`/`child-restarted`, claunch-tb1ux), 사람·부모의 정지 선택(`criteria: [silent]` — 대시보드 알림을 만들지 않고 런 페이지·터미널 스트립에서 고른다, claunch-9s0qb) |
 | `build` | next 가 confirm 이면 먼저 `claunch milestone build`. 실패면 확인을 요청하지 않고 사용자에게 알린 뒤 답(재빌드)을 기다린다 |
+| `one-off-drain` | 확인 루프가 confirm 으로 나가기 전에 남은 일회성 조사 자식을 정리한다(14절) |
 | `confirm` | `claunch milestone confirm` 과 사용자 알림(승인은 대시보드 Fleet 창의 카드에서만 한다. chore 를 닫는 것은 승인이 아니다) |
 | `landing` | `loop`: `land` → landed 가 아니면 `land-wait`(600초 타이머, `land-woke`, 정지 선택의 race) |
 | `freeze` | `claunch milestone freeze` 결과를 사용자에게 알린다 |
-| `stopped` | 정지 기록. 범위·배정은 그대로 |
+| `stopped` | 정지 기록. 범위·배정은 그대로. 일회성 조사 자식은 `ONE-OFF DRAINED` 를 남기고 끝낸다(14절) |
 
 사용자의 추가 요청은 dispatch 가 `claunch milestone request open` 으로 에픽에 열고 side 런 `request`
 (`milestone-request-v2`, 11절)를 띄운다. dispatch 는 그 런을 기다리지 않고 배정으로 넘어간다.
@@ -1113,3 +1114,52 @@ Fleet 프리셋 `milestone` 은 verifier 를 lazy 그룹 `v`(`max: 1`, `handle: 
 `milestone-verify-v2`)로 위임한다. 이 그룹이 생기기 전에 시작된 launch 의 위임 행에는 `v` 가 없으므로,
 그 스케줄러의 verifier spawn 은 위임 밖이 되어 사람의 승인 카드로 간다(새로 시작한 launch 부터
 카드 없이 만든다).
+
+## 14. 일회성 조사 자식 (`improv-child-tend-v2`, claunch-zcimd)
+
+범위에 속하지 않고 코드를 바꾸지 않는 조사 일감(사용자의 질문, 워커가 요청한 조사 등)은 범위로 내지
+않고 일회성 조사 자식에게 맡긴다. 코드를 바꾸는 일감은 지금처럼 범위로 낸다(판단이 서지 않으면 범위).
+
+- **이슈**: 스케줄러가 `claunch beads create` 로 만들되 `--parent <에픽>` 을 주지 않는다. 에픽의 직계
+  task 는 `milestone.ready` 가 범위로 배정하기 때문이다. 에픽에는 `ONE-OFF: <이슈> — <사유>` 코멘트를
+  남긴다.
+- **멤버**: 배정·빌드·확인 루프(`milestone`)는 group `one-off`(`run: improv-child-tend-v2`, `limit: 4`,
+  `limit_counts: live`, `settle: allSettled`)의 `do` 다. dispatch 가 `flow_fork(group: one-off, with:
+  {board, issue, difficulty, key})` 로 멤버를 더하고, 멤버는 루프와 같은 런 안에서 함께 진행한다
+  (`member_executor` 없음, 선례 improv-coordinator-v2 의 `jobs`).
+- **자식**: 멤버의 `spawn-child` 가 `improv-child-spawn-v2` 를 `slot_owner: milestone-scheduler-v2`,
+  `relation: independent`, `round_mode: investigation` 으로 부른다. 조사 회차는 브랜치·커밋·착지 없이
+  이슈의 `ANSWER` 코멘트로 끝난다. 자식의 profile·모델은 스케줄러가 선언한 routing slot
+  `design`·`hard`·`easy`(기본 `large`·`medium`·`small`)가 정한다.
+- **질문에 답하기**(`tend`): 계획 승인은 조사 범위 안이면 accept, 코드 변경을 계획하면 revise 다. 종료
+  질문(end-decision·release-decision)은 이슈에 `ANSWER` 가 있을 때만 end 를 고른다. 없으면 답하지 않고
+  자식에게 ANSWER 를 요청한다 — end-decision 은 5분 뒤 정리를 거쳐 기한 없는 release-decision 으로 다시
+  서므로 그 질문에서 답한다. new-task 는 고르지 않는다: `round_mode` 는 회차가 바뀌면 auto 로 돌아가므로
+  새 런에서는 조사 회차 고정이 유지되지 않는다. 사람만 답할 수 있는 질문은 대신 답하지 않고, dispatch 가
+  워커의 `USER ASK` 를 처리하는 순서(카드·DECISION·`USER ANSWER`)로 올린다. 범위가 없으므로 hold 는 걸지
+  않는다.
+- **결과**(`collect`): outcome 은 `answered`(ANSWER 있음)·`drained`(아래 정리)·`no-answer` 셋이다. 사용자
+  스레드에 `ONE-OFF <outcome> <이슈> — <요지>` 한 줄을 남긴다.
+
+### 정리 — master 반영을 막지 않는다
+
+group 은 `do` 가 정상으로 끝나면 남은 멤버가 모두 끝날 때까지 기다린다(cflow2/runtime.py 머리 주석). 그래서
+루프를 나가는 세 자리(`verify` 의 confirm, `verify-ask` 의 confirm, dispatch 의 `done`)에서
+`{break: milestone}` 앞에 `one-off-drain` 이 돈다. ANSWER 가 있는 자식은 결과를 받고, 없는 자식은 이슈에
+`ONE-OFF DRAINED @ <통합 HEAD> — <사유>` 를 남긴 뒤 `kill` 한다. 그 이슈는 닫지 않는다 — 답이 없는
+질문이고, 세션이 끝나면 데몬이 담당자를 비우고 open 으로 돌려놓는다. ANSWER 는 있는데 자식의 종료
+질문이 아직 서지 않았으면(마감·wrapup 진행 중) drain 은 스케줄러 data 의 `one_off.gate_wait_seconds`
+(600초)까지 그 질문을 기다리고, 서지 않으면 `ONE-OFF DRAINED @ <통합 HEAD> — ANSWER 있음, 종료 게이트
+미도달` 을 남긴 뒤 `kill` 한다. 그 이슈는 answered 로 분류된다(ANSWER 가 보드에 있다). 이 상한은 drain
+작업의 지시이고 엔진이 재지 않는다. 정리한 이슈 id 는 confirm 의 사용자
+알림에 한 줄씩 실린다. 스케줄러를 멈추면(stop 의 `end`) 엔진이 멤버를 취소하지만 자식 세션은 남으므로
+`stopped` 가 같은 코멘트를 남기고 자식을 끝낸다.
+
+### `milestone workers` 는 범위 워커만 센다
+
+`milestone.workers()` 는 workflow 가 알려져 있고 `milestone-worker-v2` 가 아닌 자식을 행에서 뺀다(범위를
+쥐고 있으면 남긴다). workflow 를 모르는 자식은 전과 같이 분류한다. 이 필터가 없으면 verifier 와 일회성
+조사 자식이 범위를 쥐지 않아 idle 로 분류되고, dispatch 의 배정(idle 에 assign)과 워커 정리(idle 을
+kill)의 대상이 된다. verifier 는 `verifier-end`(confirm 경로 두 곳, 정지 경로 세 곳)가 끝내므로 정리
+대상에서 빠져도 남지 않는다. Fleet 창의 워커 표(`fleet_status.workers_status`)도 같은 함수를 쓰므로 그
+표에서도 두 종류의 자식은 행이 없다.
