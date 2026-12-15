@@ -12266,16 +12266,31 @@ function tpsAvgLatencyText(t) {
   return `avg ${ttftFmt(t.ttft_ms_mean)}`;
 }
 
-/* The cache's share of the last call's prompt: "97%" in the rail and on the
-   card chip, "cache 97%" where the line has room for a word. Empty -- drawn
-   as nothing -- for a record that cannot say (an old one without a path, or
-   one whose usage carried no input counts), because 0% is a measurement and
-   "cannot measure this" is not. A cache the call did not touch reads "0%". */
+/* The cache's share of the last call's prompt and, when it differs, the
+   window's share beside it: "97%" in the rail and on the card chip,
+   "cache 97%" where the line has room for a word. A prefix break is one cold
+   call among warm ones -- the last-call share reads low only for that call,
+   while the window share stays high -- so the window's own share
+   (`cache_hit_ratio_window`) and its miss count (`cache_miss_n`, calls with
+   under half the prompt cached) are shown whenever the last-call percentage
+   alone would hide them. Empty -- drawn as nothing -- for a record that
+   cannot say (an old one without a path, or one whose usage carried no input
+   counts), because 0% is a measurement and "cannot measure this" is not. A
+   cache the call did not touch reads "0%". */
 function tpsCacheText(t, compact) {
   const r = t && t.cache_hit_ratio;
   if (!Number.isFinite(r)) return "";
   const pct = Math.round(Math.min(1, Math.max(0, r)) * 100);
-  return compact ? `${pct}%` : `cache ${pct}%`;
+  const base = compact ? `${pct}%` : `cache ${pct}%`;
+  const window = t.cache_hit_ratio_window;
+  const n = Number.isFinite(t.cache_hit_n) ? t.cache_hit_n : 0;
+  const misses = Number.isFinite(t.cache_miss_n)
+    ? Math.max(0, Math.round(t.cache_miss_n)) : 0;
+  if (!Number.isFinite(window) || !(n > 1)) return base;
+  const winPct = Math.round(Math.min(1, Math.max(0, window)) * 100);
+  if (winPct === pct && misses === 0) return base;
+  const miss = misses > 0 ? `, ${misses} miss/${n}` : "";
+  return `${base} · win ${winPct}%${miss}`;
 }
 
 /* The one-line glance: "38.1 tok/s · ttft 0.7s · 97%". A last call that was
@@ -12553,9 +12568,14 @@ function tpsTooltip(t) {
      is a fact about that call, and the window says whether the session as a
      whole is warm. Named with both bounds like the median above it. */
   if (Number.isFinite(t.cache_hit_ratio_window) && t.cache_hit_n > 1) {
+    const misses = Number.isFinite(t.cache_miss_n)
+      ? Math.max(0, Math.round(t.cache_miss_n)) : 0;
     lines.push(`cache hit ${(t.cache_hit_ratio_window * 100).toFixed(1)}%` +
       ` over the last ${t.cache_hit_n} calls` +
-      (Number.isFinite(t.max_age_s) ? ` in ${fmtAge(t.max_age_s)}` : ""));
+      (Number.isFinite(t.max_age_s) ? ` in ${fmtAge(t.max_age_s)}` : "") +
+      (misses > 0
+        ? ` — ${misses} miss${misses === 1 ? "" : "es"} (under 50% cached)`
+        : ""));
   }
   if (Number.isFinite(t.tps_median) && t.tps_median_n > 1) {
     /* Both bounds named: the count is what the reader sees, the time is what
