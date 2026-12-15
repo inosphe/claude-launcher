@@ -44,6 +44,11 @@ APPS_ALIAS_DIR = ("Microsoft", "WindowsApps")
 #: ``CreateProcess`` would try them.
 WINDOWS_NAMES = ("bash.exe", "bash")
 
+#: Whether this host is Windows. Tests patch this seam instead of ``os.name``:
+#: changing ``os.name`` makes :class:`pathlib.Path` build the other platform's
+#: concrete class, which raises on this host.
+IS_WINDOWS = os.name == "nt"
+
 
 def _key(path: "os.PathLike[str] | str") -> str:
     """A path in the form two paths are compared in on this host: absolute,
@@ -82,7 +87,7 @@ def is_wsl_stub(candidate: "os.PathLike[str] | str",
                 env: Optional[Mapping[str, str]] = None) -> bool:
     """Is ``candidate`` the WSL launcher (or its Store alias)? Always False off
     Windows — every ``bash`` there is a shell."""
-    if os.name != "nt":
+    if not IS_WINDOWS:
         return False
     return _key(Path(candidate).parent) in stub_directories(env)
 
@@ -110,7 +115,7 @@ def find_posix_bash(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
     """
     source = request_context.environ_view() if env is None else env
     path = source.get("PATH", "")
-    if os.name != "nt":
+    if not IS_WINDOWS:
         return shutil.which("bash", path=path)
     for entry in _path_entries(path):
         for name in WINDOWS_NAMES:

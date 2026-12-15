@@ -38,6 +38,11 @@ _EPIC_REF = re.compile(r"^spec:(.+):" + re.escape(workspec.MILESTONE_KEY) + r"$"
 #: Seconds the ``http`` check waits for an answer.
 HTTP_TIMEOUT = 3.0
 
+#: Whether this host is Windows. Tests patch this seam instead of ``os.name``:
+#: changing ``os.name`` makes :class:`pathlib.Path` build the other platform's
+#: concrete class, which raises on this host.
+IS_WINDOWS = os.name == "nt"
+
 HttpProbe = Callable[[str], Tuple[bool, str]]
 #: The ``planner`` check's request: the epic's planner block in, ``(ok,
 #: detail)`` out (:func:`planner_probe`; tests pass a fake).
@@ -249,13 +254,13 @@ def _which(command: str, cwd: str) -> Tuple[bool, str]:
     # (C:\t\repo-test -> C:trepo-test), so on Windows split the way the
     # rest of claunch does and drop the quotes a non-POSIX split keeps.
     try:
-        words = shlex.split(command, posix=os.name != "nt")
+        words = shlex.split(command, posix=not IS_WINDOWS)
     except ValueError as exc:
         return False, f"cannot read the command line: {exc}"
     if not words:
         return False, "empty command"
     exe = words[0]
-    if os.name == "nt" and len(exe) >= 2 and exe[0] == exe[-1] and exe[0] in "\"'":
+    if IS_WINDOWS and len(exe) >= 2 and exe[0] == exe[-1] and exe[0] in "\"'":
         exe = exe[1:-1]
     exe = os.path.expanduser(exe)
     if os.sep in exe or (os.altsep and os.altsep in exe):
