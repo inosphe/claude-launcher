@@ -141,7 +141,7 @@ def parse_embeds(value: Any) -> Optional[List[dict]]:
     if value in (None, [], ()):
         return None
     if not isinstance(value, list):
-        raise EmbedError("embeds must be a list of message or plan references")
+        raise EmbedError(f"embeds must be a list of references: write {syntaxes()}")
     if len(value) > EMBED_MAX:
         raise EmbedError(f"embeds holds at most {EMBED_MAX} references")
     out, seen = [], set()
