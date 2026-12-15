@@ -97,6 +97,12 @@ def links_on(monkeypatch):
 # I10: the marker survives every deletion path
 # --------------------------------------------------------------------------- #
 
+def test_link_removal_is_on_after_the_junction_tests(monkeypatch):
+    """The gate (design v3 3.3): link removal is switched on only together
+    with the real-junction tests below, which run it on every path."""
+    assert worktree_remove.REMOVE_LINKS is True
+
+
 def test_with_links_off_a_checkout_holding_a_junction_stays_whole(repo, source, monkeypatch):
     monkeypatch.setattr(worktree_remove, "REMOVE_LINKS", False)
     wt = worktree.create(repo, "linked").path

@@ -57,9 +57,10 @@ from . import worktree as worktree_mod
 from .worktree_clone import links
 
 #: Whether a link inside a checkout is removed (as itself) or keeps the whole
-#: checkout. Off until the real-junction test (I10) passed on every deletion
-#: path; the test pins its value.
-REMOVE_LINKS = False
+#: checkout. Switched on once the real-junction tests (I10) passed on every
+#: deletion path (tests/test_worktree_remove.py pins the value); False keeps a
+#: checkout holding a link whole, as scope_prune did before.
+REMOVE_LINKS = True
 
 #: The scope owner record milestone.py wrote before ``worktree.create`` made
 #: scope checkouts (claunch-l3pur.1); read here as a second owner source.
