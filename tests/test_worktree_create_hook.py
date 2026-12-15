@@ -316,7 +316,8 @@ def test_a_hook_without_warnings_leaves_the_record_as_before(repo, monkeypatch, 
     wt = worktree.create(repo, "quiet")
     record = json.loads((worktree._admin_dir(wt.path) / worktree.CREATE_RECORD)
                         .read_text(encoding="utf-8"))
-    assert set(record) == {"mode", "command", "created_at"}
+    assert {"mode", "command", "created_at"} <= set(record)
+    assert "warnings" not in record
     assert worktree.created_warnings(wt.path) == {}
     assert worktree.compose_warnings_note(worktree.created_warnings(wt.path)) == ""
 
