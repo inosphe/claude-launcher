@@ -213,12 +213,21 @@ public static class RefsBlockClone
 
     const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x400u;
 
+    // The extended-length form of a full path (\\?\C:\..., \\?\UNC\server\...),
+    // so a path over MAX_PATH still resolves.
+    static string LongPath(string path)
+    {
+        if (path.StartsWith(@"\\?\")) return path;
+        if (path.StartsWith(@"\\")) return @"\\?\UNC\" + path.Substring(2);
+        return @"\\?\" + path;
+    }
+
     // The reparse tag of the entry at path, 0 when it cannot be read or the
     // entry is not a reparse point.
     public static uint ReparseTag(string path)
     {
         WIN32_FIND_DATA data;
-        IntPtr h = FindFirstFile(path, out data);
+        IntPtr h = FindFirstFile(LongPath(path), out data);
         if (h == new IntPtr(-1)) return 0;
         FindClose(h);
         return (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ? data.dwReserved0 : 0;
@@ -226,10 +235,15 @@ public static class RefsBlockClone
 
     // A file reparse point (symlink, dedup, cloud placeholder, ...): recorded
     // with its tag and left out of the copy. File.GetAttributes reads the
-    // entry's own attributes without following it.
+    // entry's own attributes without following it. When they cannot be read
+    // the file stays in the copy list, as before, and a failure there is
+    // counted in "errors" -- one unreadable entry does not end the clone.
     static bool IsFileReparsePoint(string path, string rel, CloneResult result)
     {
-        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0) return false;
+        FileAttributes attrs;
+        try { attrs = File.GetAttributes(path); }
+        catch { return false; }
+        if ((attrs & FileAttributes.ReparsePoint) == 0) return false;
         result.FileLinks[rel] = ReparseTag(path);
         return true;
     }

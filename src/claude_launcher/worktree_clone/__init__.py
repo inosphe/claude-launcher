@@ -222,8 +222,10 @@ def _file_link(source: Path, dest: Path, rel: str, tag: int, res: CloneResult, l
     not_copied = (f"not copied; if git tracks it, the checkout shows it deleted "
                   f"(read-tree -mu HEAD does not rewrite it) and `git checkout -- {rel}` restores it")
     dst = dest / rel
-    if os.path.lexists(dst):
-        return  # never overwrite what is already there
+    if os.path.lexists(dst):  # never overwrite what is already there
+        res.warnings.append(f"file reparse point {rel} (tag 0x{tag:08X}) not re-created: "
+                            f"{links.classify(dst)} already at the destination, left as it is")
+        return
     if tag != links.IO_REPARSE_TAG_SYMLINK:
         res.skipped.append(rel)
         res.warnings.append(f"file reparse point {rel} (tag 0x{tag:08X}) is not a symlink: {not_copied}")

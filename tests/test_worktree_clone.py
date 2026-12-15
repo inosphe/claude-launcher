@@ -737,3 +737,21 @@ def test_cow_recreates_a_file_symlink(refs_root):
     res = create(repo, dest, wc.CloneSpec(), branch="flcow", cache_dir=refs_root / "engine-cache")
     assert res.method == "cow"
     _assert_file_symlink_recreated(res, dest, outside)
+
+
+@pytest.mark.skipif(not WINDOWS, reason="reparse points are Windows only")
+@needs_engine
+def test_engine_reads_the_reparse_tag_past_max_path(tmp_path):
+    """FindFirstFile gets the \\\\?\\ form: past 260 characters the tag is still
+    read (a failed read would report a symlink as tag 0, not re-created)."""
+    src = tmp_path / "src"
+    deep = src
+    while len(str(deep)) < 280:
+        deep = deep / ("d" * 40)
+    os.makedirs("\\\\?\\" + str(deep))
+    target = Path("\\\\?\\" + str(deep / "tagged.bin"))
+    _third_party_reparse_point(target)
+    rep = engine.run(src, tmp_path / "dst", [], tmp_path / "req.json", cache_dir=tmp_path / "engine-cache")
+    rel = deep.relative_to(src).as_posix() + "/tagged.bin"
+    assert len(str(src / rel)) > 260
+    assert rep.file_links == {rel: THIRD_PARTY_TAG} and rep.errors == 0

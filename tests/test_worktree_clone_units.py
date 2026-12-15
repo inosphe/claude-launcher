@@ -416,7 +416,8 @@ def test_file_link_never_overwrites_what_is_there(tmp_path, monkeypatch):
     (dst / "y.bin").write_text("keep", encoding="utf-8")
     res = _clone_full_copy(src, dst)
     assert (dst / "x.lnk").read_text(encoding="utf-8") == "keep" and res.file_links == []
-    assert not res.warnings and res.skipped == []
+    assert (dst / "y.bin").read_text(encoding="utf-8") == "keep" and res.skipped == []
+    assert len(res.warnings) == 2 and all("already at the destination" in w for w in res.warnings)
 
 
 def test_file_symlink_under_a_link_in_dest_is_not_written_through(tmp_path, monkeypatch, marked_target):
