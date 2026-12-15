@@ -29,6 +29,8 @@ import tempfile
 from pathlib import Path
 from typing import Dict, Mapping, Optional, Tuple
 
+from claude_launcher import request_context
+
 TOKEN_ENV = "CLAUNCH_PLANNER_TOKEN"
 TOKEN_FILE_ENV = "CLAUNCH_PLANNER_TOKEN_FILE"
 
@@ -108,7 +110,7 @@ def resolve(environ: Optional[Mapping[str, str]] = None,
     (:data:`SOURCE_ENV`, :data:`SOURCE_FILE_ENV`, :data:`SOURCE_STORED`),
     or ``("", "")`` when no source is set. The winning value is checked
     against dypt-1 (:func:`check`); a lower source is not read at all."""
-    env = os.environ if environ is None else environ
+    env = request_context.environ_view() if environ is None else environ
     token = str(env.get(TOKEN_ENV) or "").strip()
     if token:
         return check(token), SOURCE_ENV
@@ -162,7 +164,7 @@ def state(environ: Optional[Mapping[str, str]] = None,
           path: Optional[Path] = None) -> Dict[str, object]:
     """What the settings page shows: every source with whether it is set
     and a masked value, which one wins, and any error -- never a token."""
-    env = os.environ if environ is None else environ
+    env = request_context.environ_view() if environ is None else environ
     path = stored_path() if path is None else path
     out: Dict[str, object] = {"path": str(path), "winner": "", "error": ""}
 

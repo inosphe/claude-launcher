@@ -43,7 +43,7 @@ import urllib.parse
 import urllib.request
 from typing import Callable, Dict, Optional
 
-from . import commit_ref, planner_http
+from . import commit_ref, planner_http, request_context
 from .planner_http import EXIT, Refused, Unreachable
 
 #: Seconds between two run reads while waiting (gds6-worker: 5000 ms).
@@ -962,11 +962,11 @@ def record_call(op: str, run_id: str, planner: dict, opts: dict, code: int, *,
         "ts": datetime.datetime.fromtimestamp(clock(), datetime.timezone.utc)
         .strftime("%Y-%m-%dT%H:%M:%SZ"),
         "run": run_id,
-        "session": (opts.get("session") or os.environ.get("CLAUNCH_SESSION") or None),
+        "session": (opts.get("session") or request_context.session() or None),
         "milestone": planner.get("milestone") or None,
         "frame": opts.get("frame") or None,
         "op": op,
-        "cwd": os.getcwd(),
+        "cwd": request_context.cwd(),
         "exit": code,
     }
     if op == "reject":
