@@ -2933,7 +2933,7 @@ nodes:
       PR의 제목을 `title`로 함께 보고한다(`gh pr view <번호> -R <repo> --json title`이
       주는 값 그대로) — 착지 기록이 그 값을 실어 PR 탭의 행이 제목을 갖는다.
     returns:
-      ok: {url: str, number: int, branch: str, base: str, tip: str, issues: list,
+      ok: {url: str, number: int, branch: str, base: str, tip: commit, issues: list,
            title: "str?"}
       failed: {reason: str}
     do:
@@ -2973,7 +2973,7 @@ nodes:
       보고에 적는다), 보고에 url·number·branch·base·tip 이 있다. 브랜치를
       다시 push 하지 않았고 더 커밋하지 않았다(동결 유지).
     returns:
-      ok: {url: str, number: int, branch: str, base: str, tip: str}
+      ok: {url: str, number: int, branch: str, base: str, tip: commit}
     effects: [board.write]
 
   pr-submitted-mark:
@@ -5303,7 +5303,7 @@ nodes:
     triggers:
       - {do: checks, at: leave}
     returns:
-      ok: {commits: list, tip: str, issues: "list?"}
+      ok: {commits: list, tip: commit, issues: "list?"}
     effects: [git.commit, "git.merge:worktree-branch", board.write, mesh.send]
 
   item-intake:
@@ -5780,7 +5780,7 @@ nodes:
       대신 TESTS SKIPPED 마커가 유지되는지와 그 근거.
       master는 건드리지 않았다.
     returns:
-      ok: {tip: str, action: str, tried: list, old_tip: "str?"}
+      ok: {tip: commit, action: str, tried: list, old_tip: "str?"}
     effects: [git.rebase, git.commit, fs.write, test.run, board.write]
     # 회차 브랜치가 다시 쓰였으면 stack 런에 알린다(claunch-yq80p.9): 스택
     # 브랜치가 옛 tip 위에 서 있으므로 옮기고 stacked 자식에게 통지한다.
@@ -6714,7 +6714,7 @@ nodes:
       - push: {to: signals, item: {name: "'frozen'", tip: "$result['integration-request'].value.tip"}}
         when: "$outcome == 'ok' and side('stack').live"
     returns:
-      ok: {tip: str, issues: list}
+      ok: {tip: commit, issues: list}
       retry: {reason: str}
       # claunch-improver-integration-request-blocked-o6paj: 차단 때문에 착지
       # 요청을 세우지 않는다는 처분. `land`의 landing choose가 낸 escalate의
@@ -7020,7 +7020,7 @@ nodes:
     triggers:
       - {do: checks, at: leave}
     returns:
-      ok: {tip: str, merge: str, target: str}
+      ok: {tip: commit, merge: str, target: str}
     effects: [fs.read]
 
   # ── bookkeeping: 카테고리·지식·용어집(claunch-az237.1) ─────────────────
@@ -7832,7 +7832,7 @@ nodes:
     verify: {run: "claunch gate review-marker", timeout: 120}
     executor: [inline]
     returns:
-      ok: {target: str, target_tip: str, tip: str, reviewed_tip: str, range_diff: str,
+      ok: {target: str, target_tip: str, tip: commit, reviewed_tip: str, range_diff: str,
            tests: str}
       review: {reason: str}
       target: {reason: str}

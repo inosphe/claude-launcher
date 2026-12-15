@@ -39,7 +39,7 @@ REFRAME = "reframe"
 RESERVED_NAMES = ("abstain", "approve", "decline", REFRAME)
 _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
 #: Names a question type cannot take: they are ``returns`` base types.
-BASE_TYPES = ("str", "int", "float", "bool", "list", "dict", "any")
+BASE_TYPES = ("str", "int", "float", "bool", "list", "dict", "any", "commit")
 
 
 class QuestionError(ValueError):

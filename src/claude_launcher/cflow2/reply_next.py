@@ -260,6 +260,7 @@ _CHECKS = {
     "list": lambda v: isinstance(v, list),
     "dict": lambda v: isinstance(v, dict),
     "object": lambda v: isinstance(v, dict),
+    "commit": lambda v: isinstance(v, str),
 }
 
 

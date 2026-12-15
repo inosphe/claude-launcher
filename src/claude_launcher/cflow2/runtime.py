@@ -853,7 +853,74 @@ _TYPES = {
     "list": lambda v: isinstance(v, list),
     "dict": lambda v: isinstance(v, dict),
     "any": lambda v: True,
+    # a string here; a report also resolves it in the run's checkout
+    # (:func:`resolve_commits`)
+    "commit": lambda v: isinstance(v, str),
 }
+
+#: The ``returns`` type of a commit a task reports (a landing's ``tip``): the
+#: report is refused unless the value names exactly one commit in the run's
+#: checkout, and the full 40-character hash is what gets recorded
+#: (claunch-ega6b). An abbreviated ``929c185370`` went into ``data.landing``
+#: as typed, and every landed-check against it was undecidable.
+COMMIT_TYPE = "commit"
+#: What a reported commit may be spelled as: a hash, abbreviated or not. A
+#: ref name (``HEAD``, a branch) would resolve to whatever it points at when
+#: the report lands, which is not a record of what was pushed.
+_COMMIT_SPELLING = re.compile(r"^[0-9a-fA-F]{4,64}$")
+_COMMIT_RESOLVE_TIMEOUT = 15.0
+
+
+def _commit_checkout(r: "Run") -> str:
+    """Where a reported commit is looked up: the round's chosen worktree when
+    the run works in another checkout (``data.workspace_move``), else the
+    run's own directory."""
+    move = (r.state.get("data") or {}).get("workspace_move")
+    tree = move.get("worktree") if isinstance(move, dict) else None
+    return str(tree) if tree else str(r.store.cwd)
+
+
+def _git_answer(cwd: str, *args: str) -> Tuple[Optional[int], str, str]:
+    try:
+        proc = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True,
+                              timeout=_COMMIT_RESOLVE_TIMEOUT, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, "", str(exc)
+    return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+
+
+def resolve_commits(schema: Dict[str, Any], outcome: str, value: Any, cwd: str) -> Any:
+    """``value`` with each field ``schema`` types ``commit`` replaced by the
+    full hash it names in the checkout at ``cwd``; raises :class:`FlowError`
+    naming the field when a value is not a hash, names no commit there, or
+    names more than one.
+
+    A directory that is not a git checkout cannot tell, so the value passes
+    as reported -- a run is only ever started outside one by a test."""
+    fields = (schema or {}).get(outcome)
+    if not isinstance(fields, dict) or not isinstance(value, dict):
+        return value
+    names = [f for f, t in fields.items()
+             if isinstance(t, str) and t.rstrip("?") == COMMIT_TYPE
+             and isinstance(value.get(f), str)]
+    if not names:
+        return value
+    code, _out, _err = _git_answer(cwd, "rev-parse", "--git-dir")
+    if code != 0:
+        return value
+    out = dict(value)
+    for name in names:
+        given = out[name].strip()
+        if not _COMMIT_SPELLING.match(given):
+            raise FlowError(f"field {name!r} must be a commit hash, got {out[name]!r}")
+        code, full, err = _git_answer(cwd, "rev-parse", "--verify", "--quiet",
+                                      f"{given}^{{commit}}")
+        if code != 0 or not re.match(r"^[0-9a-f]{40,64}$", full):
+            why = "ambiguous" if "ambiguous" in err else f"not a commit in {cwd}"
+            raise FlowError(f"field {name!r}: {given!r} is {why} -- report the full hash "
+                            f"(git rev-parse <branch>)")
+        out[name] = full
+    return out
 
 
 def fill_optional(returns: Dict[str, Any], outcome: str, value: Any) -> Any:
@@ -4810,9 +4877,11 @@ def report(node: Optional[str], outcome: str = ir.OUTCOME_OK, value: Any = None,
     return _with_verify_note(status(cwd=cwd, scope=scope, now=now, tick=False), job)
 
 
-def _check_report(r: Run, iid: str, outcome: str, value: Any) -> ir.Node:
+def _check_report(r: Run, iid: str, outcome: str, value: Any) -> Tuple[ir.Node, Any]:
     """The task ``iid`` may be reported with ``outcome``/``value`` now:
-    its restart (if any) is done and the result matches its ``returns``."""
+    its restart (if any) is done and the result matches its ``returns``.
+    Answers the node and the value to record -- ``commit`` fields resolved to
+    full hashes (:func:`resolve_commits`)."""
     n = r.node_of(iid)
     _require_restart_done(r, iid, n)
     errors = validate_result(returns_of(n), outcome, value,
@@ -4821,7 +4890,11 @@ def _check_report(r: Run, iid: str, outcome: str, value: Any) -> ir.Node:
     if errors:
         raise FlowError(f"report for {n.label or n.id} refused: " + "; ".join(errors)
                         + f". Declared returns: {json.dumps(returns_of(n))}")
-    return n
+    try:
+        value = resolve_commits(returns_of(n), outcome, value, _commit_checkout(r))
+    except FlowError as exc:
+        raise FlowError(f"report for {n.label or n.id} refused: {exc}") from None
+    return n, value
 
 
 def _report_task(r: Run, iid: str, outcome: str, value: Any, text: Optional[str],
@@ -4830,7 +4903,7 @@ def _report_task(r: Run, iid: str, outcome: str, value: Any, text: Optional[str]
     """Apply a report of the active task ``iid`` inside a mutation: an ``ok``
     of a task with ``verify`` starts the verify (``job`` is filled), any other
     report completes the task at once."""
-    n = _check_report(r, iid, outcome, value)
+    n, value = _check_report(r, iid, outcome, value)
     spec = verify_spec(n) if outcome == ir.OUTCOME_OK else None
     if spec:
         token = secrets.token_hex(4)
@@ -8353,14 +8426,14 @@ def _request_report(target: str, reason: str, outcome: str, value: Any, *, by: s
     def op(r: Run) -> None:
         _require_progress(r)
         iid = _task_for_report(r, target)
-        n = _check_report(r, iid, outcome, value)
+        n, recorded = _check_report(r, iid, outcome, value)
         previous = pending_move(r.state)
         _refuse_over_parent_request(previous)
         last = r.inst[iid]["frame"].get("last_verify") or None
         request = {
             "id": f"mr-{secrets.token_hex(3)}", "kind": MOVE_KIND_REPORT,
             "node": n.id, "instance": iid, "label": n.label or None,
-            "title": n.get("title") or None, "outcome": outcome, "value": value,
+            "title": n.get("title") or None, "outcome": outcome, "value": recorded,
             "reason": note, "by": by,
             "from": [iid], "at": _iso(r.now),
             **({"last_verify": last} if last else {}),
