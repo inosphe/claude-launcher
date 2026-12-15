@@ -133,7 +133,8 @@ milestone-worker-v2 가 조정자로 지정한 스케줄러에게 메시 줄로 
 워커는 parked 라 새 범위를 받지 않는다. 메시 줄 형식의 정본은 milestone-worker-v2 머리 주석이다.
 
 예외는 둘이다. 사용자가 워커에게 직접 물었으면 워커가 그 자리에서 답하고, 결정이 나왔으면 워커가 DECISION 을
-쓴 뒤 스케줄러에게 `답 반영 <범위> <스레드 id> — 사용자 직접: <요지>` 를 보낸다. gds6 `decision answer`
+쓴 뒤 스케줄러에게 `답 반영 <범위> <스레드 id> — 사용자 직접: <요지>` 를 보낸다(터미널에서 물었으면 스레드 id
+자리에 `terminal` 을 적고, 기록하려고 스레드를 열지 않는다). gds6 `decision answer`
 (설계 결정 카드에 답을 옮기는 명령)는 사람만 실행한다(권한 표가 agent 를 거절한다) — 스케줄러는 카드와
 shell_suggest 제안을 준비하고 사용자가 수락한다. 스케줄러에 닿지 않을 때만(메시 전송 실패, 다른 호스트의
 sub-lead 도 답하지 않는다) 워커가 같은 내용을 스레드에 직접 올리고, 닿는 대로 같은 줄 끝에 `(thread <th-id>)`
@@ -663,7 +664,7 @@ planner:
 - 다른 호스트의 범위는 그 호스트 데몬에 사는 sub-lead(`milestone-host-v2`)에 메시로 넘긴다.
   sub-lead 가 자기 데몬의 자식으로 `milestone-worker-v2` 를 띄우고 그 게이트를 받는다. 데몬 사이의
   spawn·kill·게이트 응답 경로는 쓰지 않는다. sub-lead 는 배정을 워커에게, 워커의 보고·질문을
-  스케줄러에게, 스케줄러의 답을 워커에게 옮기기만 한다 — integrate·close·hold·adopt·decision 은
+  스케줄러에게(`USER ASK`·`답 반영` 포함), 스케줄러의 답(`USER ANSWER` 포함)을 워커에게 옮기기만 한다 — integrate·close·hold·adopt·decision 은
   스케줄러만 부른다.
 - 허용 파일 겹침 판정(`outside`)은 호스트를 넘어 같은 보드에서 한다.
 - sub-lead 의 시작 입력: `scheduler`(스케줄러 핸들), `host`, `repo`(이 호스트의 planner 저장소
