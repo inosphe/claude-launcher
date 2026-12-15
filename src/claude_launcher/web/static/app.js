@@ -20255,7 +20255,8 @@ function renderRuntimeSummary() {
     const toolSearch = newClaudeToolSearchValue(f);
     if (toolSearch) bits.push(`tool search ${toolSearch}`);
   }
-  if (f.mcp_surface && speaks("mcp_surface") &&
+  if (claudePanel && !claudePanel.classList.contains("hidden") &&
+      f.mcp_surface && speaks("mcp_surface") &&
       typeof newClaudeMcpSurfaceValue === "function") {
     const surface = newClaudeMcpSurfaceValue(f);
     if (surface) bits.push(`MCP surface ${surface}`);

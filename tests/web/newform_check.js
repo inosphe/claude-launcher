@@ -764,13 +764,22 @@ const f = {
          options: [{ text: "(daemon cwd)" }] },
 };
 let parentSession = null;
+const claudeRuntimePanel = {
+  hidden: true,
+  classList: { contains: (c) => c === "hidden" ? claudeRuntimePanel.hidden : false },
+};
 const ctx = {};
 new Function("exports", "$", "spawnParent", "PICKER",
+  sliceFrom("function newClaudeToolSearchValue(") +
+  sliceFrom("function newClaudeMcpSurfaceValue(") +
+  sliceFrom("function newCompactWindow(") +
   sliceFrom("function borrowIsOwnToken(") +
   sliceFrom("function renderRuntimeSummary()") +
   "\nexports.render = renderRuntimeSummary;\n")(
   ctx,
-  (id) => (id === "new-runtime-sum" ? sumBox : id === "new-session" ? f : null),
+  (id) => (id === "new-runtime-sum" ? sumBox
+    : id === "new-session" ? f
+    : id === "new-claude-runtime" ? claudeRuntimePanel : null),
   () => parentSession,
   "@picker");
 
@@ -852,6 +861,27 @@ ctx.render();
 check("a tracked score goal is named on the fold's face",
       sumBox.textContent.endsWith("+args · score goal"), true);
 f.score_goal.checked = false;
+
+/* MCP surface is a Claude runtime row: switching to a codex/pi profile hides
+   the Claude panel while its select keeps its old value. The create sends no
+   CLAUNCH_MCP_SURFACE for those harnesses, so the summary must drop the bit
+   with the panel rather than name a setting that will not travel. */
+f.skip_permissions = ctl("");
+f.auto_compact = ctl("");
+f.auto_compact.checked = true;
+f.enable_tool_search = ctl("");
+f.mcp_surface = ctl("eco");
+claudeRuntimePanel.hidden = false;
+ctx.render();
+check("an open Claude panel names the selected MCP surface",
+      sumBox.textContent,
+      "— borrow work · --null · resume lead · +args · MCP surface eco");
+claudeRuntimePanel.hidden = true;
+ctx.render();
+check("...and a hidden Claude panel drops it for another harness",
+      sumBox.textContent,
+      "— borrow work · --null · resume lead · +args");
+f.mcp_surface.value = "";
 
 /* Served against a page that predates the fold (a daemon serving older
    assets), the summary has nowhere to go — and must not take the form
