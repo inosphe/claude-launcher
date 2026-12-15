@@ -20716,17 +20716,33 @@ def _session(request: web.Request):
     return manager.get(request.match_info["name"])
 
 
+def _waking_of(request: web.Request, session) -> bool:
+    """Whether ``session`` reads as ``waking`` on its row (claunch-dwde7).
+
+    A direct caller may hand a bare stand-in request with no app (the
+    operator test patches _session and calls this with object(),
+    claunch-rsq1x), and a stub record may carry no sdef (claunch-fo7xk); both
+    read False. The manager check comes before _row_waking, which would read
+    manager.waking_now/is_waking off None. _row_waking only calls the
+    manager's dict-membership lookups (waking_now -> is_waking ->
+    _waking/_wake_message_tasks; or the older manager.is_waking fallback),
+    so it raises no ManagerError -- the one 400 class h_session_get maps to
+    "no such session" (responders._NO_SUCH_SESSION).
+    """
+    app = getattr(request, "app", None)
+    manager = app.get("manager") if app is not None else None
+    sdef = getattr(session, "sdef", None)
+    name = getattr(sdef, "name", None)
+    if manager is None or name is None:
+        return False
+    return _row_waking(manager, name)
+
+
 async def h_session_get(request: web.Request) -> web.Response:
     session = _session(request)
     info = session.info()
     await asyncio.to_thread(work_checkout.attach, info, session.sdef)
-    # A direct caller may hand a bare stand-in request with no app (the
-    # operator test patches _session and calls this with object(), claunch-rsq1x):
-    # only a real app carries the manager, and without one the row has no
-    # wake state to report.
-    app = getattr(request, "app", None)
-    manager = app.get("manager") if app is not None else None
-    if manager is not None and _row_waking(manager, session.sdef.name):
+    if _waking_of(request, session):
         info["waking"] = True
     return json_response(info)
 

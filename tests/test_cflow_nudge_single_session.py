@@ -212,10 +212,16 @@ def test_an_unknown_name_is_the_400_the_nudge_reads_as_no_session(monkeypatch):
 def test_h_session_get_has_no_400_source_but_the_name_lookup():
     """Pin the handler's shape: the name lookup, the record, the work-checkout
     attach (which turns its own failure into ``work_cwd_error`` rather than
-    raising), and the response. A new call here needs a look at whether it can
-    raise one of ``error_middleware``'s 400 classes -- if it can, the nudge's
-    「400 = no such session」 reading (``responders._NO_SUCH_SESSION``) is no
-    longer true."""
+    raising), the waking lookup, and the response. A new call here needs a
+    look at whether it can raise one of ``error_middleware``'s 400 classes --
+    if it can, the nudge's 「400 = no such session」 reading
+    (``responders._NO_SUCH_SESSION``) is no longer true.
+
+    ``_waking_of`` raises no such class (claunch-fo7xk): it only reads
+    request.app/session.sdef and calls ``_row_waking``, which calls the
+    manager's ``waking_now`` (or older ``is_waking``) -- dict-membership
+    lookups (``_waking``, ``_wake_message_tasks``, ``_wake_delivering.get``)
+    with no ManagerError in that chain."""
     tree = ast.parse(textwrap.dedent(inspect.getsource(api_mod.h_session_get)))
     called = sorted({
         ast.unparse(node.func)
@@ -224,9 +230,30 @@ def test_h_session_get_has_no_400_source_but_the_name_lookup():
     })
     assert called == [
         "_session",
+        "_waking_of",
         "asyncio.to_thread",
         "json_response",
         "session.info",
     ], called
     # the attach is the one call handed to the thread, by name
     assert "work_checkout.attach" in ast.unparse(tree)
+
+
+def test_waking_of_guards_a_missing_manager_or_session_definition():
+    """The manager check runs before _row_waking: _row_waking(None, ...) would
+    raise AttributeError. A stub record with sdef None reads False too."""
+    class _Named:
+        class sdef:
+            name = "drv"
+
+    class _NoSdef:
+        sdef = None
+
+    class _Manager:
+        def waking_now(self, name):
+            return name == "drv"
+
+    request = type("_Request", (), {"app": {"manager": _Manager()}})()
+    assert api_mod._waking_of(request, _Named()) is True
+    assert api_mod._waking_of(request, _NoSdef()) is False
+    assert api_mod._waking_of(object(), _Named()) is False
