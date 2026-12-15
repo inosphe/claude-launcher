@@ -79,13 +79,13 @@ nodes:
            없음」으로 돌려보낸다.
          · 워커에게 배정 메시지를 그대로 보내고 `repo: ${data.inputs.repo}` 한 줄을 붙인다.
          · 스케줄러에게 `ACCEPTED <범위> -> <워커 세션> @ ${data.inputs.host}` 를 보낸다.
-      2. 워커의 보고·질문(완료 보고, 실패, 결정 대기 주소, 설계 거절, 채택 요청, 허용 파일 밖,
-         범위 밖 전제, gds6 연결 불가): 고치지 않고 스케줄러에게 보낸다. 앞에 `<범위>
+      2. 워커의 보고·질문(완료 보고, 실패, 결정 대기 주소, 설계 거절, 채택 요청, `USER ASK`,
+         `답 반영`, 허용 파일 밖, 범위 밖 전제, gds6 연결 불가): 고치지 않고 스케줄러에게 보낸다. 앞에 `<범위>
          via ${data.inputs.host}/<워커 세션>:` 을 붙인다. 완료 보고의 결과 줄
          `<SHA> @ <remote>/<브랜치>` 는 보내기 전에 원격이 그 SHA 를 그 브랜치에 가졌는지
          본다: `git -C ${data.inputs.repo} ls-remote <remote> refs/heads/<브랜치>` 의 SHA 가
          같아야 한다. 다르면 스케줄러에 보내지 않고 워커에게 다시 publish 하라고 돌려보낸다.
-      3. 스케줄러의 답(merged·failed·held·deferred, 사용자의 답, 재배정, 정지): 그 범위의
+      3. 스케줄러의 답(merged·failed·held·deferred, 사용자의 답(`USER ANSWER`), 재배정, 정지): 그 범위의
          워커에게 그대로 보낸다. 정지면 모든 자식 워커에게 보낸다.
       이 세션은 integrate·close·hold·adopt·decision 을 부르지 않는다 — 스케줄러의 몫이다.
       gds6 의 결정 질문에 답하지 않는다. 자식 워커의 cflow 게이트 가운데 부모가 고르는
