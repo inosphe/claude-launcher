@@ -1662,6 +1662,28 @@ class SessionManager:
             except Exception:  # noqa: BLE001 -- a session must not fail to start over it
                 log.warning("could not align the MCP transport of %r", session.sdef.name,
                             exc_info=True)
+            # Claude Code's workspace trust dialog cannot be answered from a
+            # session's PTY and exits the program before it starts. Check the
+            # profile's answer for this directory before the spawn and inject
+            # it when missing, so a fresh worktree needs no manual trust step.
+            try:
+                from .. import workspace_trust
+
+                trust_prof = (
+                    profile_mod.require_selector(session.sdef.profile)
+                    if session.sdef.profile
+                    else None
+                )
+                if (trust_prof is not None and session.sdef.cwd
+                        and workspace_trust.ensure(trust_prof, session.sdef.cwd)):
+                    log.info(
+                        "session %r: injected workspace trust for %s into %s",
+                        session.sdef.name, session.sdef.cwd,
+                        workspace_trust.config_path(trust_prof),
+                    )
+            except Exception:  # noqa: BLE001 -- a session must not fail to start over it
+                log.warning("could not inject workspace trust for %r",
+                            session.sdef.name, exc_info=True)
         argv, env, cwd = harness_mod.build_command(
             session.sdef, restoring=restoring, opening=opening
         )
