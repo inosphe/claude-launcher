@@ -5777,6 +5777,28 @@ independent로 읽고 `relation was empty; read as independent`를 남긴다.
   루트 리더 순, 세 그룹 모두 `connect: true` — wire되지 않은 리더는 질문이 열릴 때
   연결된다, claunch-u7nu3)다. 두 노드는 질문 문구·선택지·작업 프롬프트를 YAML 앵커로 공유하고 `from`만
   다르다. 30분 안에 답이 없으면 둘 다 사람 앞에 선다.
+- 착지 여부 질문의 선택지는 셋이다(claunch-5l7mj): `request`(착지 진행 — 통합 요청),
+  `hold`(착지 보류 — 동결하고 회차 마감), `retry`(재측정 — 요청도 마감도 하지 않고
+  착지 대상 확인과 응답자 탐색을 다시 한 뒤 같은 질문을 다시 세운다). 선택지 이름이
+  `retry`이므로 이 질문에서는 엔진의 사람 전용 제어 `retry`(질문을 후보 그룹에 되돌림,
+  claunch-m5frn)가 꺼지고 이 선택지가 그 자리를 쓴다(`runtime._ask_retry_available`).
+  `to-parent` 제어는 그대로다.
+- 질문 앞 재측정(`landing-review-ready`, claunch-5l7mj): 두 질문 노드는 루프
+  (`landing-review-leader-loop`/`landing-review-loop`, max 5) 안에서 먼저 wait checks
+  둘을 잰다 — `target`(`claunch gate landing-target --json`이 0 또는 1, 즉 판정 가능)과
+  `responders`(`claunch cflow2 responders <질문 노드>`가 0). `poll: 300`,
+  `seconds: 720`, `undecided_max: 3`이라 측정은 진입 즉시·300초·600초의 세 번이다
+  (같은 틱에서 마감 판정이 probe보다 먼저 서므로 seconds를 600으로 두면 셋째 측정이
+  돌지 않는다). 둘 다 서면 첫 측정에서 질문으로 가고(리더가 있는 정상 경로), 세 번
+  다 서지 않으면 그래도 질문을 세운다 — 그 질문이 지금처럼 사람 앞에 선다. 결과는
+  `data.landing_ready`(`state`: `ready` | `target-cannot-tell` |
+  `responders-cannot-tell` | `no-responders`, `why`)로 묶여 질문 문구에 실리고,
+  `ready`가 아니면 워커가 회차 이슈에 `LANDING ASK RECHECK: <state> — <why>`
+  코멘트를 남긴다. 측정마다의 항목별 종료 코드는 저널(`checks_passed`,
+  `checks_expired`, `probe_undecided`)에 있다. 답 `retry`는 루프를 다시 돌아 이
+  재측정부터 한다. 대기하는 동안에는 질문이 아직 없으므로 사람도 답할 수 없다.
+  의도된 비용: 리더가 원래 없는 메시에서는 모든 착지 질문이 사람 앞에 서기 전에 약
+  10분 기다린다(사용자 지시가 그 대기를 감수하기로 정했다).
 - stack 런(stack-v2)은 stacked 자식만 다룬다. 표에 올리기 전에 자식 런의 입력
   (`claunch cflow2 status -t <자식> --json`의 `inputs.relation`)을 읽는다. independent
   자식만 두면 stack 런을 세우지 않는다.
