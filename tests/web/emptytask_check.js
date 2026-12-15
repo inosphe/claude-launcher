@@ -58,9 +58,13 @@ function sliceFrom(marker) {
 /* The one piece under test, cut out of app.js and run against stubs: the
    form's task box, and showModal, which is where the question goes. */
 function harness() {
-  const state = { task: "", answer: null };
+  const state = { task: "", answer: null, beads: "new", issueText: "" };
   const modals = [];
-  const form = { get task() { return { value: state.task }; } };
+  const form = {
+    get task() { return { value: state.task }; },
+    get beads() { return { value: state.beads }; },
+    get issue_text() { return { value: state.issueText }; },
+  };
   const ctx = {};
   new Function(
     "exports", "showModal",
@@ -127,6 +131,63 @@ function harness() {
     h.state.answer = undefined;
     check("an unanswered modal (Escape, a backdrop press) is the same answer",
           await h.ctx.confirm(h.form), false);
+  }
+
+  /* ---- a blank task row with the Issue text filled in (claunch-hqec0.1) ---- */
+  /* The Issue text is the other place the operator writes what the session
+     is for: under Board "new" the submit sends it as the issue's body, and
+     the opening carries a note telling the session to read that issue. The
+     question is still asked (the task row is blank), but its body must say
+     that instead of claiming nothing tells the session what it is for. */
+  {
+    const h = harness();
+    h.state.answer = true;
+    h.state.task = "";
+    h.state.beads = "new";
+    h.state.issueText = "fix the parser\nand its tests";
+    check("a blank task beside a filled Issue text is still asked about",
+          [await h.ctx.confirm(h.form), h.modals.length], [true, 1]);
+    const asked = h.modals[0];
+    check("...with the same title and answers",
+          [asked.title, asked.actions.map((a) => [a.label, a.value]), asked.overForm],
+          ["Create this session with no opening task?",
+           [["Back to the form", null],
+            ["Create without an opening task", true]], true]);
+    check("...saying the Issue text is saved as the issue's body",
+          /Issue text/.test(asked.body) && /issue's body/.test(asked.body), true);
+    check("...and that the opening tells the session to read that issue",
+          /opening carries a note/.test(asked.body) &&
+          /read that issue/.test(asked.body), true);
+    check("...and not that nothing tells the session what it is for",
+          /nothing telling it what it is for/.test(asked.body), false);
+    check("...still warning that the opening is delivered once",
+          [/not replayed/.test(asked.body), /restart/.test(asked.body)],
+          [true, true]);
+
+    h.state.issueText = "   \n ";
+    check("whitespace-only Issue text is the plain blank question",
+          [await h.ctx.confirm(h.form), h.modals.length,
+           /nothing telling it what it is for/.test(h.modals[1].body)],
+          [true, 2, true]);
+
+    h.state.issueText = "fix the parser";
+    h.state.beads = "existing";
+    check("Issue text under another Board answer is not sent, so the plain "
+          + "question stands",
+          [await h.ctx.confirm(h.form), h.modals.length,
+           /nothing telling it what it is for/.test(h.modals[2].body)],
+          [true, 3, true]);
+
+    h.state.beads = "none";
+    check("...nor under the no-issue answer",
+          [await h.ctx.confirm(h.form), h.modals.length,
+           /nothing telling it what it is for/.test(h.modals[3].body)],
+          [true, 4, true]);
+
+    h.state.beads = "new";
+    h.state.task = "implement the parser";
+    check("a typed task is still never asked about, Issue text or not",
+          [await h.ctx.confirm(h.form), h.modals.length], [true, 4]);
   }
 
   /* ---- the handler: nothing is sent before the answer ---- */

@@ -103,12 +103,15 @@ const url = (path) => "/base/" + path;
 new Function("exports", "document", "el", "refreshSession", "sessOpeningActions",
   "api", "url",
   slice("taskIsLong") + slice("sessTask") + slice("sessOpeningAttachments") +
-  slice("uploadSize") + `
+  slice("sessOpeningRecordOf") + slice("uploadSize") + `
 const sessTaskOpen = new Set();
 const sessOpeningAttach = new Map();
 const OPENING_ATTACH_RETRY_MS = 30000;
+const sessOpeningRecord = new Map();
+const OPENING_RECORD_RETRY_MS = 30000;
 Object.assign(exports, {
   task: sessTask, long: taskIsLong, open: sessTaskOpen, attach: sessOpeningAttach,
+  record: sessOpeningRecord,
 });`)(ctx, document, el, () => { redraws++; }, sessOpeningActionsStub, api, url);
 
 let failures = 0;
@@ -293,6 +296,82 @@ async function attachments() {
   })(), 0);
 }
 
+/* ---- a blank task row beside an issue or an opening record (claunch-hqec0.1) */
+/* The operator can write the goal into the board record instead of the task
+   row (the form's Issue text), or the opening can exist with no task at all.
+   The panel must not then say the session was opened with nothing. */
+async function emptyTaskSources() {
+  await new Promise((r) => setTimeout(r, 0));
+  /* A linked issue is in the session payload itself: no request needed. */
+  box = ctx.task({ name: "s400", issue: "claunch-l3pur" });
+  check("a blank task with a linked issue names the issue",
+        box.words().includes("claunch-l3pur"), true);
+  check("...and does not say the session was opened with nothing",
+        box.words().includes("opened by hand"), false);
+  check("...and asks the daemon nothing for the opening record",
+        asked.filter((a) => a === "/api/sessions/s400/opening").length, 0);
+  await new Promise((r) => setTimeout(r, 0));   // let s400's attachments answer land
+
+  /* No issue in the payload: ask the daemon whether an opening record exists. */
+  answers.s401 = { source: "recorded", text: "prompt packs + issue note", chars: 26 };
+  answers.s402 = { source: "none", text: "", chars: 0 };
+  answers.s403 = { source: "recomposed", text: "rebuilt opening", chars: 15 };
+  const drawn = redraws;
+  box = ctx.task({ name: "s401" });
+  check("the first draw asks the daemon for the opening record",
+        asked.filter((a) => a === "/api/sessions/s401/opening").length, 1);
+  check("...and draws the hand-opened sentence while it waits",
+        box.words().includes("opened by hand"), true);
+  ctx.task({ name: "s401" });
+  check("a redraw while it waits does not ask again",
+        asked.filter((a) => a === "/api/sessions/s401/opening").length, 1);
+  ctx.task({ name: "s403" });
+  ctx.task({ name: "s402" });
+  await new Promise((r) => setTimeout(r, 0));
+  check("the answer asks for a redraw", redraws - drawn, 6);
+  box = ctx.task({ name: "s401" });
+  check("a rebuild does not ask again",
+        asked.filter((a) => a === "/api/sessions/s401/opening").length, 1);
+  check("a recorded opening is named as an opening record",
+        [box.words().includes("opening record exists"),
+         box.words().includes("opened by hand")], [true, false]);
+  check("...and points at the Copy opening button",
+        box.words().includes("Copy opening"), true);
+  check("a recomposed opening counts as an opening record",
+        ctx.task({ name: "s403" }).words().includes("opening record exists"), true);
+  check("no opening record keeps the hand-opened sentence",
+        ctx.task({ name: "s402" }).words().includes("opened by hand"), true);
+
+  /* A failed request is not held as "none" for the life of the page. */
+  ctx.task({ name: "s404" });
+  await new Promise((r) => setTimeout(r, 0));
+  const n404 = asked.filter((a) => a === "/api/sessions/s404/opening").length;
+  ctx.task({ name: "s404" });
+  check("a failed answer is not asked again at once",
+        asked.filter((a) => a === "/api/sessions/s404/opening").length - n404, 0);
+  ctx.record.get("s404\n").retryAt = Date.now() - 1;
+  ctx.task({ name: "s404" });
+  check("...but is asked again once its retry time has passed",
+        asked.filter((a) => a === "/api/sessions/s404/opening").length - n404, 1);
+  await new Promise((r) => setTimeout(r, 0));
+
+  /* A name can be used again for a new session: the answer is held per
+     creation, so the new one asks for its own record. */
+  const n401 = asked.filter((a) => a === "/api/sessions/s401/opening").length;
+  ctx.task({ name: "s401", created_at: "2026-10-29T10:00:00Z" });
+  check("the same name created again asks again",
+        asked.filter((a) => a === "/api/sessions/s401/opening").length - n401, 1);
+  await new Promise((r) => setTimeout(r, 0));
+
+  /* A task that is filled in needs no record lookup. */
+  ctx.task({ name: "s405", task: SHORT });
+  check("a filled task asks the daemon nothing for the record",
+        asked.filter((a) => a === "/api/sessions/s405/opening").length, 0);
+  check("a nameless row asks nothing", (() => {
+    const n = asked.length; ctx.task({}); return asked.length - n;
+  })(), 0);
+}
+
 /* ---- where it sits in the panel ---------------------------------------- */
 /* Source order, for the reason in this file's header: renderSession's only
    harness stubs this section out, so nothing else pins that the call is
@@ -305,7 +384,7 @@ check("after the facts list", body.indexOf("appendChild(dl)") < body.indexOf("se
 check("and before the briefing that summarises it",
       body.indexOf("sessTask(s)") < body.indexOf("sessBriefSection("), true);
 
-attachments().then(() => {
+emptyTaskSources().then(attachments).then(() => {
   if (failures) process.exit(1);
   console.log("sesstask_check ok");
 });

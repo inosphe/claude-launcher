@@ -22437,12 +22437,27 @@ async function confirmStartWithoutSkipPermissions(f, parent) {
 async function confirmEmptyOpeningTask(f) {
   const task = f && f.task ? String(f.task.value || "").trim() : "";
   if (task) return true;
+  // The Issue text row (Board: "new") is the other place the operator writes
+  // what the session is for. The submit sends it only under that radio
+  // (`beads === "new"`), where the daemon saves it as the issue's body and
+  // appends a link note telling the session to read that issue — so a blank
+  // task row beside a filled Issue text is not "nothing telling it what it
+  // is for" (claunch-hqec0.1). The form in older harnesses has neither row.
+  const beads = f && f.beads ? String(f.beads.value || "") : "";
+  const issueText = f && f.issue_text ? String(f.issue_text.value || "").trim() : "";
+  const issueBody = beads === "new" && !!issueText;
   const answer = await showModal({
     title: "Create this session with no opening task?",
-    body: "The Opening task row is blank, so this session is created with " +
-      "nothing telling it what it is for. Its first turn has no instruction " +
-      "to read, and the opening is delivered once — it is not replayed when " +
-      "the daemon restarts. Create it anyway?",
+    body: issueBody
+      ? "The Opening task row is blank, but the Issue text is filled in: it " +
+        "is saved as the issue's body, and the opening carries a note telling " +
+        "the session to read that issue — so the session is told what it is " +
+        "for through its board record. The opening is delivered once — it is " +
+        "not replayed when the daemon restarts. Create it anyway?"
+      : "The Opening task row is blank, so this session is created with " +
+        "nothing telling it what it is for. Its first turn has no instruction " +
+        "to read, and the opening is delivered once — it is not replayed when " +
+        "the daemon restarts. Create it anyway?",
     actions: [
       { label: "Back to the form", value: null },
       { label: "Create without an opening task", value: true },
@@ -67441,10 +67456,36 @@ function sessTask(s) {
   const text = String(s.task || "");
   const name = s.name || "";
   if (!text.trim()) {
-    box.appendChild(el(
-      "p", "wf-note",
-      "no opening task recorded — a session opened by hand often has none"
-    ));
+    // A blank task row does not mean the session was opened with nothing:
+    // the operator can write the goal into the board record instead (the
+    // form's Issue text, claunch-hqec0.1), or the opening can exist without
+    // a task (packs, a hand-composed opening). Say which of those holds
+    // before falling back to the hand-opened sentence.
+    const issue = String(s.issue || "").trim();
+    // Guarded with typeof: harnesses that slice this section alone do not
+    // carry the opening-record lookup.
+    const record = !issue && name && typeof sessOpeningRecordOf === "function"
+      ? sessOpeningRecordOf(s) : null;
+    const recorded = !!(record && record.source !== "none" &&
+                        String(record.text || "").trim());
+    if (issue) {
+      box.appendChild(el(
+        "p", "wf-note sess-task-empty",
+        `no opening task recorded — this session was opened with issue ${issue}; ` +
+        "the opening tells it to read that issue"
+      ));
+    } else if (recorded) {
+      box.appendChild(el(
+        "p", "wf-note sess-task-empty",
+        "no opening task recorded — an opening record exists; Copy opening " +
+        "below shows what the session was given"
+      ));
+    } else {
+      box.appendChild(el(
+        "p", "wf-note sess-task-empty",
+        "no opening task recorded — a session opened by hand often has none"
+      ));
+    }
   } else {
     const open = sessTaskOpen.has(name);
     const long = taskIsLong(text);
@@ -67657,6 +67698,37 @@ function sessOpeningAttachments(s) {
     box.appendChild(list);
   }
   return box;
+}
+
+/* Whether the daemon holds an opening record for a session whose task row is
+   blank (GET /api/sessions/<name>/opening). Same shape as the attachments
+   cache above: asked once per session, keyed by name AND creation time, held
+   outside the panel because the panel is rebuilt every 2s, and a failed
+   request is asked again after OPENING_RECORD_RETRY_MS rather than held as
+   "none". The first draw asks and draws nothing; the answer redraws. */
+const sessOpeningRecord = new Map();   // name + created_at -> {source, text, retryAt?} | "loading"
+const OPENING_RECORD_RETRY_MS = 30000;
+
+function sessOpeningRecordOf(s) {
+  const name = s.name || "";
+  if (!name) return null;
+  const key = `${name}\n${s.created_at || ""}`;
+  const got = sessOpeningRecord.get(key);
+  if (got === undefined || (got.retryAt && Date.now() >= got.retryAt)) {
+    sessOpeningRecord.set(key, "loading");
+    api(`/api/sessions/${encodeURIComponent(name)}/opening`)
+      .then((resp) => (resp.ok ? resp.json() : null))
+      .catch(() => null)
+      .then((doc) => {
+        sessOpeningRecord.set(key, doc
+          ? { source: String(doc.source || ""), text: String(doc.text || "") }
+          : { source: "", text: "", retryAt: Date.now() + OPENING_RECORD_RETRY_MS });
+        refreshSession();
+      });
+    return null;
+  }
+  if (got === "loading") return null;
+  return got;
 }
 
 /* A byte count for people (daemon/uploads.human_size). */
