@@ -915,6 +915,11 @@ DAEMON_DEFAULTS = {
     # default -- keeps the post-xavjh.5 behaviour.
     "window_sweep_cap": 1,
     "window_targeted_cap": 0,
+    # The heavy lane (claunch-hco3e, user decision d-heavy): how many heavy
+    # non-pytest runs (UBT, gen_dts, headless, PIE, GTest -- ``claunch window
+    # run --class heavy -- <command>``) may hold at once. A heavy grant spends
+    # no pytest worker budget and neither blocks nor waits on sweep/targeted.
+    "window_heavy_cap": 1,
     # What one grant may spend, and what the machine may spend in total
     # (claunch-8kald). A grant's xdist width is the smallest of its class
     # ceiling, the requester's own ask and what is left of the budget; the

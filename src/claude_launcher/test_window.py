@@ -31,7 +31,10 @@ from .daemon import paths
 
 SWEEP = "sweep"
 TARGETED = "targeted"
-CLASSES = (SWEEP, TARGETED)
+#: A heavy non-pytest run (UBT, gen_dts, PIE, GTest): its own lane of
+#: ``window_heavy_cap`` (default 1) beside the pytest classes (claunch-hco3e).
+HEAVY = "heavy"
+CLASSES = (SWEEP, TARGETED, HEAVY)
 
 WINDOW_MODE_ENV = "CLAUNCH_WINDOW"
 WINDOW_GRANT_ENV = "CLAUNCH_WINDOW_GRANT_ID"
@@ -843,6 +846,10 @@ def _acquire(
         return runner
     rejoin = runner  # a place in the queue handed to us (defer_waiting), or None
     inherited = inherited_grant()
+    if inherited is not None and inherited.cls == HEAVY and cls != HEAVY:
+        # A heavy grant spends no pytest worker budget, so a pytest started
+        # under it asks for its own grant instead of riding on it.
+        inherited = None
     if inherited is not None:
         if priority < 0:
             raise WindowUnavailable("background tests must request their own priority grant")

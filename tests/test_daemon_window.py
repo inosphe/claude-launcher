@@ -428,7 +428,7 @@ def test_limits_default_from_the_daemon_config(home, tmp_path):
     status = w.status()
     # The targeted cap is back as a configurable knob whose default is off
     # (claunch-eec8a): the key exists, the count cap does not bind by default.
-    assert status["caps"] == {"sweep": 1, "targeted": 0}
+    assert status["caps"] == {"sweep": 1, "targeted": 0, "heavy": 1}
     assert status["limits"] == window_mod.DEFAULT_LIMITS
     assert store.DAEMON_DEFAULTS["window_targeted_cap"] == 0
     assert window_mod.LIMIT_BOUNDS["targeted_cap"] == (0, 4096)
@@ -930,7 +930,7 @@ def test_window_api_status_acquire_release_and_cancel(home, tmp_path):
         try:
             assert (await client.get("/api/window")).status == 401
             status = await (await client.get("/api/window", headers=headers)).json()
-            assert status["caps"] == {"sweep": 1, "targeted": 0}
+            assert status["caps"] == {"sweep": 1, "targeted": 0, "heavy": 1}
             assert status["max_wait"] == 90 * 60
             assert status["reminder_interval"] == 30 * 60
             assert status["reminder_schedule"] == [1800.0, 3600.0, 7200.0,

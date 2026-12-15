@@ -1275,6 +1275,10 @@ async def _serve(
         if pty_host is None or pty_host.closed.is_set():
             mode = "stop" if mode == "keep" else mode
         log.info("teardown mode: %s", mode)
+        # Runs reaped while the sessions go down are recorded as ended by
+        # this teardown, not as crashes (claunch-hco3e).
+        with contextlib.suppress(Exception):
+            app["window"].note_teardown("restart" if app["restart_requested"] else "stop")
         await teardown.step("sessions", manager.shutdown_all(
             mode=mode, reason="restart" if app["restart_requested"] else "stop"))
         if pty_host is not None:

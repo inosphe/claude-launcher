@@ -1032,7 +1032,7 @@ def register(sub) -> None:
     p.add_argument(
         "--class",
         dest="cls",
-        choices=["sweep", "targeted"],
+        choices=["sweep", "targeted", "heavy"],
         default="sweep",
         help="sweep = a full-suite run, exclusive (default); targeted = a "
         "nodeid-selected run, shared up to the cap",
@@ -1075,10 +1075,12 @@ def register(sub) -> None:
         help="run one command under a grant: wait for the window, run, release "
         "(for tests that do not take the window themselves)",
     )
-    p.add_argument("--class", dest="cls", choices=["sweep", "targeted"],
+    p.add_argument("--class", dest="cls", choices=["sweep", "targeted", "heavy"],
                    default="targeted",
                    help="targeted (default) shares the window up to the cap; "
-                   "sweep runs alone")
+                   "sweep runs alone; heavy = a heavy non-pytest run (UBT, "
+                   "gen_dts, headless, PIE, GTest) in its own lane of "
+                   "window_heavy_cap (default 1)")
     p.add_argument("--wait", type=float, default=5400.0,  # test_window.DEFAULT_WAIT
                    metavar="SECONDS",
                    help="how long to queue for the grant (default 5400; the "
@@ -1188,7 +1190,7 @@ def register(sub) -> None:
         "(the daemon keeps 7 days of this log and drops older entries)",
     )
     p.add_argument("--days", type=float, help="look back this many days (at most 7)")
-    p.add_argument("--class", dest="cls", choices=["sweep", "targeted"])
+    p.add_argument("--class", dest="cls", choices=["sweep", "targeted", "heavy"])
     p.add_argument("--session", help="only this holder session")
     p.add_argument("--limit", type=int, default=20, help="entries to list (default 20)")
     p.add_argument("--json", action="store_true", help="the API answer as JSON")

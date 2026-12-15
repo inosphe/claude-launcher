@@ -34,7 +34,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "days": {"type": "number", "description": "look back (at most 7)"},
-                "class": {"type": "string", "enum": ["sweep", "targeted"]},
+                "class": {"type": "string", "enum": ["sweep", "targeted", "heavy"]},
                 "session": {"type": "string", "description": "only this holder"},
                 "limit": {"type": "integer", "description": "entries (default 20)"},
             },
