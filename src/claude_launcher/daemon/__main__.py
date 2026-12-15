@@ -814,6 +814,15 @@ async def _serve(
     reminder_clock.start()
     window_reminder_clock = window_mod.WindowReminderClock(manager, app["window"])
     window_reminder_clock.start()
+    # Each running session's state summary (working/job/person/waiting/
+    # holding-result/stalled/error) and the parent alert on a turn to
+    # stalled, error or a gone target (claunch-hco3e).
+    from . import session_state
+
+    session_state_clock = session_state.StateClock(app)
+    manager.exit_hooks.append(session_state_clock.session_exited)
+    manager.settle_hooks.append(session_state_clock.session_settled)
+    session_state_clock.start()
     # Ends the window's holders at 90% memory in use (claunch-yl2gy).
     from . import memory_guard
 
@@ -1245,6 +1254,7 @@ async def _serve(
             await teardown.step("cflow2_clock", cflow2_clock.shutdown())
         await teardown.step("ping_clock", ping_clock.shutdown())
         await teardown.step("window_reminder_clock", window_reminder_clock.shutdown())
+        await teardown.step("session_state_clock", session_state_clock.shutdown())
         await teardown.step("memory_guard_clock", memory_guard_clock.shutdown())
         session_memory_watch.stop()
         run_index.uninstall()
@@ -1275,6 +1285,10 @@ async def _serve(
         if pty_host is None or pty_host.closed.is_set():
             mode = "stop" if mode == "keep" else mode
         log.info("teardown mode: %s", mode)
+        # Runs reaped while the sessions go down are recorded as ended by
+        # this teardown, not as crashes (claunch-hco3e).
+        with contextlib.suppress(Exception):
+            app["window"].note_teardown("restart" if app["restart_requested"] else "stop")
         await teardown.step("sessions", manager.shutdown_all(
             mode=mode, reason="restart" if app["restart_requested"] else "stop"))
         if pty_host is not None:

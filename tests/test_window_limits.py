@@ -42,7 +42,7 @@ def test_a_sub_daemon_enforces_what_the_main_daemon_published(tmp_path):
     assert view["source"] == "published" and not view["editable"]
     assert view["values"]["sweep_cap"] == 1
     assert view["values"]["worker_budget"] == 12
-    assert sub.status()["caps"] == {"sweep": 1, "targeted": 0}
+    assert sub.status()["caps"] == {"sweep": 1, "targeted": 0, "heavy": 1}
     assert main.limits_view()["editable"]
 
 
@@ -58,14 +58,14 @@ def test_a_sub_daemon_uses_its_own_config_until_something_is_published(tmp_path)
 def test_a_legacy_one_item_caps_source_leaves_targeted_uncapped(tmp_path):
     """Callers that still pass (sweep_cap,) keep working."""
     w = _make(tmp_path / "window.json", "", True, caps=(1,))
-    assert w.status()["caps"] == {"sweep": 1, "targeted": 0}
+    assert w.status()["caps"] == {"sweep": 1, "targeted": 0, "heavy": 1}
     assert w.limits_view()["values"]["targeted_cap"] == 0
 
 
 def test_a_two_item_caps_source_reads_the_targeted_cap(tmp_path):
     """Callers that pass (sweep_cap, targeted_cap) set both (claunch-eec8a)."""
     w = _make(tmp_path / "window.json", "", True, caps=(1, 3))
-    assert w.status()["caps"] == {"sweep": 1, "targeted": 3}
+    assert w.status()["caps"] == {"sweep": 1, "targeted": 3, "heavy": 1}
     assert w.limits_view()["values"]["targeted_cap"] == 3
 
 
@@ -152,7 +152,7 @@ def test_a_targeted_cap_refuses_past_the_count_and_a_raise_admits_it(tmp_path):
             tmp_path / "window.json", "", True, caps=(1, 2),
             worker_budget=12, lane_targeted=0, lane_sweep=0,
         )
-        assert main.status()["caps"] == {"sweep": 1, "targeted": 2}
+        assert main.status()["caps"] == {"sweep": 1, "targeted": 2, "heavy": 1}
         held = [
             await main.acquire("targeted", session=f"s{i}", pid=os.getpid(),
                                workers=1)

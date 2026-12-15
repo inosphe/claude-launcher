@@ -186,7 +186,14 @@ log = logging.getLogger(__name__)
 #: exclusive and targeted is not, and why the caps are not CPU-derived.
 SWEEP = "sweep"
 TARGETED = "targeted"
-CLASSES = (SWEEP, TARGETED)
+#: A heavy non-pytest run -- a UBT build, gen_dts, a headless editor, PIE, a
+#: GTest binary (claunch-hco3e, user decision d-heavy). It is a lane of its
+#: own: at most ``heavy_cap`` (config ``window_heavy_cap``, default 1) hold at
+#: once, and a heavy grant neither spends the pytest worker budget nor blocks
+#: or is blocked by sweep and targeted runs. Before this class a UBT run
+#: queued as a sweep (2026-12-15, w2 ``997 ubt``: 1223 s in the sweep queue).
+HEAVY = "heavy"
+CLASSES = (SWEEP, TARGETED, HEAVY)
 
 #: ``advisory_n`` bounds: a run narrower than 2 pays xdist's fixed costs for
 #: nothing; wider than 8 buys nothing this suite can spend (the bottleneck is
@@ -219,6 +226,8 @@ DEFAULT_LIMITS = {
 #: as in the config keys they override.
 LIMIT_BOUNDS = {
     "sweep_cap": (1, 8),
+    # How many heavy runs may hold at once (claunch-hco3e, d-heavy).
+    "heavy_cap": (1, 16),
     # How many targeted grants may be held at once (0 = no cap). The default
     # keeps every run the lanes and the budget allow, as claunch-xavjh.5
     # decided; the operator sets a number to bound them (claunch-eec8a).
@@ -237,7 +246,7 @@ LIMIT_BOUNDS = {
 #: sweeps; ``targeted_cap`` 0 leaves targeted grants uncapped, so the worker
 #: budget (lanes A+C) and ``targeted_per_session`` are what bound them
 #: (claunch-xavjh.5) until the operator sets a number (claunch-eec8a).
-DEFAULT_CAPS = {"sweep_cap": 1, "targeted_cap": 0}
+DEFAULT_CAPS = {"sweep_cap": 1, "targeted_cap": 0, "heavy_cap": 1}
 
 
 class LimitsNotEditable(Exception):
@@ -1195,6 +1204,7 @@ class WindowManager:
         return (
             int(cfg.get("window_sweep_cap", DEFAULT_CAPS["sweep_cap"])),
             int(cfg.get("window_targeted_cap", DEFAULT_CAPS["targeted_cap"])),
+            int(cfg.get("window_heavy_cap", DEFAULT_CAPS["heavy_cap"])),
         )
 
     @staticmethod
@@ -1247,6 +1257,7 @@ class WindowManager:
         # A source that predates the targeted cap (a one-item tuple) reads as
         # "no cap", the value it stood for.
         merged["targeted_cap"] = int(caps[1]) if len(caps) > 1 else DEFAULT_CAPS["targeted_cap"]
+        merged["heavy_cap"] = int(caps[2]) if len(caps) > 2 else DEFAULT_CAPS["heavy_cap"]
         merged.update({k: int(v) for k, v in dict(self._limits_src()).items()})
         if self._config_limits_cacheable:
             self._config_limits = (now, merged)
@@ -1273,6 +1284,11 @@ class WindowManager:
         limits = self._all_limits()
         return max(0, int(limits.get("targeted_cap", DEFAULT_CAPS["targeted_cap"])))
 
+    def _heavy_cap(self) -> int:
+        """How many heavy grants may be held at once (at least 1)."""
+        limits = self._all_limits()
+        return max(1, int(limits.get("heavy_cap", DEFAULT_CAPS["heavy_cap"])))
+
     def _limits(self) -> dict:
         limits = self._all_limits()
         return {k: limits.get(k, v) for k, v in DEFAULT_LIMITS.items()}
@@ -1285,6 +1301,9 @@ class WindowManager:
         # A holder persisted before widths were recorded is charged its
         # class ceiling: over-counting delays a grant, under-counting
         # overloads the machine.
+        if holder.get("cls") == HEAVY:
+            # A heavy run is not a pytest run: it spends no worker budget.
+            return 0
         workers = holder.get("workers")
         return int(workers) if workers else self._class_width(holder.get("cls", TARGETED))
 
@@ -2041,13 +2060,30 @@ class WindowManager:
         pid = entry.get("pid") or 0
         return not pid_alive(pid)
 
+    def note_teardown(self, why: str) -> None:
+        """The daemon is tearing its sessions down (``why``: "restart" or
+        "stop"). A holder or waiter reaped from now on died with that
+        teardown, and its history row says so (claunch-hco3e): on 2026-12-15
+        16:42 a restart's teardown ended six runs (w2 ``997 ubt`` among them)
+        and the log read only ``holder exited``, the same as a crash."""
+        self._teardown = str(why or "stop")
+
+    def _teardown_reason(self, reason: Optional[str]) -> Optional[str]:
+        """``reason`` with the teardown named, while one is under way."""
+        why = getattr(self, "_teardown", None)
+        if not why:
+            return reason
+        label = f"daemon {why} teardown"
+        return f"{label}: {reason}" if reason else label
+
     def _reap(self) -> bool:
         """Drop dead holders and waiters. Returns True if anything changed."""
         before_h = len(self._holders)
         before_q = len(self._queue)
         dead = [h for h in self._holders if self._dead(h)]
         for holder in dead:
-            self._record(holder, "reaped", reason=bound_exit_reason(holder))
+            self._record(holder, "reaped",
+                         reason=self._teardown_reason(bound_exit_reason(holder)))
         self._holders = [h for h in self._holders if h not in dead]
         # A waiter dropped here is recorded like a holder: before, it left the
         # queue without a history row, so a run that lost its place to a
@@ -2055,7 +2091,8 @@ class WindowManager:
         # (claunch-jif51).
         gone = [q for q in self._queue if self._dead(q, waiting=True)]
         for entry in gone:
-            self._record(entry, "reaped", reason=bound_exit_reason(entry))
+            self._record(entry, "reaped",
+                         reason=self._teardown_reason(bound_exit_reason(entry)))
         self._queue = [q for q in self._queue if q not in gone]
         now = time.time()
         lapsed = [
@@ -2127,19 +2164,25 @@ class WindowManager:
         another instance are two sessions.
         """
         instance = self._instance if instance is None else instance
+        if cls == HEAVY:
+            return self._heavy_blocker(ahead)
+        # Heavy runs are a lane of their own: they neither block nor are
+        # blocked by the pytest classes below.
+        ahead = [q for q in ahead if q.get("cls") != HEAVY]
         if self._lanes() is not None:
             return self._lane_blocker(cls, session, ahead, instance, entry)
+        pytest_holders = [h for h in self._holders if h.get("cls") != HEAVY]
         if cls == SWEEP:
-            if self._holders:
+            if pytest_holders:
                 # Name what is holding it: an artifact cleanup asks as SWEEP and
                 # was told "a sweep is exclusive" while a targeted run held the
                 # window, which sent four sessions hunting for a sweep that was
                 # not there (claunch-q4cqy.2).
                 who = ", ".join(
                     f"{h['cls']}:{h.get('session') or h.get('label') or 'daemon'}"
-                    for h in self._holders[:4]
+                    for h in pytest_holders[:4]
                 )
-                more = "" if len(self._holders) <= 4 else f" (+{len(self._holders) - 4})"
+                more = "" if len(pytest_holders) <= 4 else f" (+{len(pytest_holders) - 4})"
                 return f"the window is held by {who}{more}; a sweep needs it empty"
             unwindowed = self._unwindowed_reason()
             if unwindowed:
@@ -2245,6 +2288,23 @@ class WindowManager:
             )
         return None
 
+    def _heavy_blocker(self, ahead: List[dict]) -> Optional[str]:
+        """Why a heavy request cannot be granted now (claunch-hco3e).
+
+        The heavy lane holds ``heavy_cap`` runs (default 1) and keeps FIFO
+        order among heavy requests; nothing of the pytest classes counts."""
+        cap = self._heavy_cap()
+        held = [h for h in self._holders if h.get("cls") == HEAVY]
+        if len(held) >= cap:
+            who = ", ".join(
+                f"{h.get('session') or 'daemon'} ({h.get('label') or h['grant_id']})"
+                for h in held[:4]
+            )
+            return f"the heavy lane ({cap}) is held by {who}"
+        if any(q.get("cls") == HEAVY for q in ahead):
+            return "a heavy run is queued ahead"
+        return None
+
     def _targeted_cap_blocker(self) -> Optional[str]:
         """Why a new targeted grant may not start now: the count cap is full.
 
@@ -2293,7 +2353,12 @@ class WindowManager:
     def _grant(self, entry: dict, *, forced: bool = False) -> dict:
         holder = dict(entry)
         requested = holder.pop("requested", None)
-        if forced:
+        if holder.get("cls") == HEAVY:
+            # One process, not an xdist pool: the width is advisory only.
+            holder["workers"] = 1
+            if forced:
+                holder["forced"] = True
+        elif forced:
             # Past every limit by definition; the width still honours the
             # class ceiling and the requester's own ask.
             width = self._class_width(holder["cls"])
@@ -2569,6 +2634,9 @@ class WindowManager:
             lent = self._pool_lend(entry) if wait > 0 else None
             if lent is None:
                 ahead = self._ahead_of(priority)
+                # The heavy lane and the pytest classes queue apart
+                # (claunch-hco3e): a waiter of the other lane is not ahead.
+                ahead = [q for q in ahead if (q.get("cls") == HEAVY) == (cls == HEAVY)]
                 blocker = self._blocker(cls, session, ahead, entry=entry)
                 # Under lanes the blocker already reads ``ahead`` (a queued
                 # sweep closes lane C, sweeps keep their order), so an entry of
@@ -3485,7 +3553,8 @@ class WindowManager:
         return {
             "holders": list(self._holders),
             "queue": [self._public(q) for q in self._queue],
-            "caps": {"sweep": sweep_cap, "targeted": targeted_cap},
+            "caps": {"sweep": sweep_cap, "targeted": targeted_cap,
+                     "heavy": self._heavy_cap()},
             "max_wait": self.max_wait(),
             "borrow_timeout": self._borrow_timeout_src(),
             "reminder_interval": REMINDER_INTERVAL,
@@ -3624,7 +3693,8 @@ class WindowManager:
         for index, entry in enumerate(self._queue):
             if not self._same_session(entry, session):
                 continue
-            ahead = [q for q in self._queue[:index] if not q.get("borrow")]
+            ahead = [q for q in self._queue[:index] if not q.get("borrow")
+                     and (q.get("cls") == HEAVY) == (entry.get("cls") == HEAVY)]
             enqueued = _parse_ts(entry.get("enqueued_at"))
             borrow = entry.get("borrow")
             reason = (
@@ -3676,7 +3746,8 @@ class WindowManager:
                 "holders": holders,
                 "queued": len(self._queue),
                 "sweep_queued": any(q["cls"] == SWEEP for q in self._queue),
-                "caps": {"sweep": sweep_cap, "targeted": self._targeted_cap()},
+                "caps": {"sweep": sweep_cap, "targeted": self._targeted_cap(),
+                         "heavy": self._heavy_cap()},
                 "workers_in_use": self.workers_in_use(),
                 "worker_budget": budget if budget > 0 else None,
                 "unwindowed_charge": self.unwindowed_charge(),

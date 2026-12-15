@@ -273,7 +273,7 @@ def test_eco_description_is_much_smaller_than_legacy():
 
     legacy = mcp_surface.metrics(mcp_server.SERVER.tools_for(mcp_surface.LEGACY))
     eco = mcp_surface.metrics(mcp_server.SERVER.tools_for(mcp_surface.ECO))
-    assert legacy["tools"] == 191 and eco["tools"] == 2
+    assert legacy["tools"] == 193 and eco["tools"] == 2
     assert eco["chars"] < legacy["chars"] / 10
     assert eco["tokens"] < legacy["tokens"] / 10
 

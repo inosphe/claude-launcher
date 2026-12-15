@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from . import (
     category_mcp, glossary_mcp, knowledge_mcp, observer_mcp, plan_mcp, qa_mcp, sim_mcp, operator_v2_mcp, mcp_rpc, mesh_mcp, reposync_mcp, search_mcp, status_checks_mcp, wait_mcp,
-    window_mcp, artifact_cleanup_mcp, threads_mcp, prompt_packs_mcp, webdebug_mcp, vm_mcp, session_env,
+    window_mcp, session_state_mcp, artifact_cleanup_mcp, threads_mcp, prompt_packs_mcp, webdebug_mcp, vm_mcp, session_env,
     cflow_watch_mcp, shell_mcp, timer_mcp, restart_wait_mcp, session_fault_mcp, contexts_mcp, emergency_nudge_mcp, wrapup_mcp,
     execute_mcp, mcp_surface,
 )
@@ -94,7 +94,7 @@ def allowed_tools() -> "frozenset | None":
 
 SERVERS = (
     cflow_mcp.SERVER, mesh_mcp.SERVER, status_checks_mcp.SERVER,
-    window_mcp.SERVER, wait_mcp.SERVER, observer_mcp.SERVER, operator_v2_mcp.SERVER, search_mcp.SERVER,
+    window_mcp.SERVER, session_state_mcp.SERVER, wait_mcp.SERVER, observer_mcp.SERVER, operator_v2_mcp.SERVER, search_mcp.SERVER,
     glossary_mcp.SERVER,
     knowledge_mcp.SERVER,
     category_mcp.SERVER,

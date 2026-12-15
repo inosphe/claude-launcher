@@ -349,7 +349,7 @@ def test_targeted_grants_have_no_count_cap_only_lanes_a_and_c(tmp_path):
         assert "targeted cap" not in sixth["reason"]
         # The count cap is off by default (claunch-eec8a): the cap is
         # reported, at 0, and the lanes are what refuse the sixth run.
-        assert w.status()["caps"] == {"sweep": 1, "targeted": 0}
+        assert w.status()["caps"] == {"sweep": 1, "targeted": 0, "heavy": 1}
 
     asyncio.run(run())
 

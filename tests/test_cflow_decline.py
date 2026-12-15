@@ -164,7 +164,7 @@ def test_children_rows_carry_no_role_as_the_worker_workflow_says(mgr, tmp_path):
     # route drop the key again without a red test.
     assert row["held"] is False
     named = {"name", "status", "children", "cflow", "cflow_declined", "quick_fork_of",
-             "held"}
+             "held", "state", "on", "state_why"}
     assert set(row) <= named
 
 

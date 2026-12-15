@@ -3395,7 +3395,20 @@ function railMetaText(s) {
   const ended = typeof railEndedText === "function" ? railEndedText(s) : "";
   const created = typeof railCreatedText === "function" ? railCreatedText(s) : "";
   if (ended) return [ended, state, identity, s.kind, created].filter(Boolean).join(" · ");
-  return [identity, s.kind, state, created].filter(Boolean).join(" · ");
+  const summary = typeof railStateText === "function" ? railStateText(s) : "";
+  return [summary, identity, s.kind, state, created].filter(Boolean).join(" · ");
+}
+
+/* The daemon's state summary of a running row (daemon/session_state.py,
+   claunch-hco3e): "waiting issue:claunch-abc12", "job window:3f2a",
+   "stalled", "waiting session:s12 (gone)". The same value the children
+   tool answers; a row without it (an older daemon, an exited session)
+   says nothing here. */
+function railStateText(s) {
+  if (!s || !s.state || s.status === "exited") return "";
+  const on = s.on && s.on.kind ? `${s.on.kind}:${String(s.on.id || "").slice(0, 16)}` : "";
+  const target = s.on && s.on.target && s.on.target !== "live" ? ` (${s.on.target})` : "";
+  return on ? `${s.state} ${on}${target}` : s.state;
 }
 
 /* Who did it, in the fewest words a rail row can spare (claunch-o6xws).
@@ -44395,6 +44408,8 @@ const WINDOW_LIMIT_ROWS = [
    "How many whole-suite sweeps may run at the same time; further sweep requests wait in the queue."],
   ["targeted_cap", "cap", "Targeted grants at once (0 = off)",
    "How many targeted (changed-files) runs may hold the window at the same time across every session; further targeted requests wait in the queue. 0 leaves them uncapped, so the worker budget and the per-session limit are what bound them."],
+  ["heavy_cap", "cap", "Heavy runs at once",
+   "How many heavy non-pytest runs (UBT, gen_dts, headless editor, PIE, GTest -- `claunch window run --class heavy`) may hold the heavy lane at the same time. They spend no worker budget and do not wait on sweeps or targeted runs."],
   ["worker_budget", "width", "Worker budget (0 = off)",
    "The most workers every test run on this machine may share. Each run's width is cut to what is left of this budget."],
   ["targeted_width", "width", "Targeted pytest -n",
