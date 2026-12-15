@@ -5242,23 +5242,24 @@ async def h_profiles(request: web.Request) -> web.Response:
         # ``efforts`` this setting is the only source of the value, and the
         # form cannot resolve the layers itself.
         effort = _EffortSource(p, doc, registry)
-        # The profile's own ENABLE_TOOL_SEARCH, resolved the way a launch
-        # resolves its env (inherited chain + harness_options.claude.env).
-        # The session form shows it as the default for the setting, and the
-        # detail panel names it as the source when the session has no override.
+        # The profile's own ENABLE_TOOL_SEARCH and CLAUNCH_MCP_SURFACE,
+        # resolved the way a launch resolves its env: template.env under the
+        # provider translation under the profile chain env +
+        # harness_options.claude.env. The session form shows them as the
+        # default for the setting, and the detail panel names the source
+        # when the session has no override.
         try:
-            profile_env = runner._claude_profile_env(p, doc)
+            mcp_layers = runner.claude_mcp_layers(p, doc)
+            profile_env = mcp_layers["profile"]
+            template_env = mcp_layers["template"]
         except (runner.RunnerError, providers.ProviderError, lineage.LineageError):
-            profile_env = {}
-        enable_tool_search = str(
-            profile_env.get(mcp_surface.TOOL_SEARCH_ENV) or ""
-        ).strip() or None
-        try:
-            profile_surface = mcp_surface.normalize_surface(
-                profile_env.get(mcp_surface.SURFACE_ENV)
-            )
-        except ValueError:
-            profile_surface = None
+            profile_env, template_env = {}, {}
+        enable_tool_search, enable_tool_search_source = mcp_surface.effective_setting(
+            None, profile_env, template_env
+        )
+        profile_surface, mcp_surface_source = mcp_surface.effective_surface_setting(
+            None, profile_env, template_env
+        )
         try:
             name = lineage.effective_harness(p, doc)
             default_name = name
@@ -5294,7 +5295,9 @@ async def h_profiles(request: web.Request) -> web.Response:
                     "tools": _profile_default_tools(p, registry.get(name), doc),
                     "model_ids": model_ids.get(name, {}),
                     "enable_tool_search": enable_tool_search,
+                    "enable_tool_search_source": enable_tool_search_source,
                     "mcp_surface": profile_surface,
+                    "mcp_surface_source": mcp_surface_source,
                     **effort.row(name),
                     # The profile's own declaration under the resolved value
                     # above: the page's editor writes this one, and needs it
@@ -5405,7 +5408,9 @@ async def h_profiles(request: web.Request) -> web.Response:
                     "tools": _profile_default_tools(p, registry.get(harness_name), doc),
                     "model_ids": model_ids.get(harness_name, {}),
                     "enable_tool_search": enable_tool_search,
+                    "enable_tool_search_source": enable_tool_search_source,
                     "mcp_surface": profile_surface,
+                    "mcp_surface_source": mcp_surface_source,
                     **effort.row(harness_name),
                 }
             )
@@ -21488,15 +21493,17 @@ async def h_session_meta(request: web.Request) -> web.Response:
 def _session_tool_search_view(session, facts) -> dict:
     """A session's MCP tool loading settings.
 
-    ``override``, ``profile``, ``effective`` and ``source`` describe
-    ENABLE_TOOL_SEARCH. ``surface_override``, ``surface_profile`` and
-    ``surface_source`` describe an explicit CLAUNCH_MCP_SURFACE choice.
-    ``surface`` is the resulting MCP surface: an explicit choice in either
-    layer wins, otherwise the ENABLE_TOOL_SEARCH value selects legacy or eco.
+    ``override``, ``profile``, ``template``, ``effective`` and ``source``
+    describe ENABLE_TOOL_SEARCH. ``surface_override``, ``surface_profile``,
+    ``surface_template`` and ``surface_source`` describe an explicit
+    CLAUNCH_MCP_SURFACE choice from the session, profile or template env.
+    ``surface`` is the resulting MCP surface: an explicit choice in any layer
+    wins, otherwise the ENABLE_TOOL_SEARCH value selects legacy or eco.
     """
     sdef = getattr(session, "sdef", None)
     session_env = dict(getattr(sdef, "env", None) or {}) if sdef is not None else {}
     profile_env: dict = {}
+    template_env: dict = {}
     # The caller may hand the ProfileFacts holder or one Facts snapshot.
     snapshot = facts.facts() if callable(getattr(facts, "facts", None)) else facts
     profile_name = str(getattr(sdef, "profile", "") or "").strip() if sdef is not None else ""
@@ -21505,15 +21512,21 @@ def _session_tool_search_view(session, facts) -> dict:
             base, _ = profile_mod.split_selector(profile_name)
             profile = next((p for p in snapshot.profiles if p.name == base), None)
             if profile is not None:
-                profile_env = dict(runner._claude_profile_env(profile, snapshot.doc) or {})
+                layers = runner.claude_mcp_layers(profile, snapshot.doc)
+                profile_env = dict(layers["profile"] or {})
+                template_env = dict(layers["template"] or {})
         except (ProfileError, ValueError, runner.RunnerError,
                 providers.ProviderError, lineage.LineageError):
-            profile_env = {}
+            profile_env, template_env = {}, {}
     raw_override = session_env.get(mcp_surface.TOOL_SEARCH_ENV)
     override = str(raw_override).strip() if raw_override is not None else ""
     raw_profile = profile_env.get(mcp_surface.TOOL_SEARCH_ENV)
     profile_value = str(raw_profile).strip() if raw_profile is not None else ""
-    effective, source = mcp_surface.effective_setting(session_env, profile_env)
+    raw_template = template_env.get(mcp_surface.TOOL_SEARCH_ENV)
+    template_value = str(raw_template).strip() if raw_template is not None else ""
+    effective, source = mcp_surface.effective_setting(
+        session_env, profile_env, template_env
+    )
     raw_surface_override = session_env.get(mcp_surface.SURFACE_ENV)
     surface_override = (
         str(raw_surface_override).strip()
@@ -21524,8 +21537,13 @@ def _session_tool_search_view(session, facts) -> dict:
         str(raw_surface_profile).strip()
         if raw_surface_profile is not None else ""
     )
+    raw_surface_template = template_env.get(mcp_surface.SURFACE_ENV)
+    surface_template = (
+        str(raw_surface_template).strip()
+        if raw_surface_template is not None else ""
+    )
     explicit_surface, surface_source = mcp_surface.effective_surface_setting(
-        session_env, profile_env
+        session_env, profile_env, template_env
     )
     surface_env = {}
     if effective:
@@ -21536,10 +21554,12 @@ def _session_tool_search_view(session, facts) -> dict:
     return {
         "override": override or None,
         "profile": profile_value or None,
+        "template": template_value or None,
         "effective": effective,
         "source": source,
         "surface_override": surface_override or None,
         "surface_profile": surface_profile or None,
+        "surface_template": surface_template or None,
         "surface_source": surface_source,
         "surface": surface,
     }

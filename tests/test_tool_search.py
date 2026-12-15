@@ -385,10 +385,12 @@ def test_meta_tool_search_view_names_override_profile_and_surface(home):
     assert view == {
         "override": None,
         "profile": "false",
+        "template": None,
         "effective": "false",
         "source": "profile",
         "surface_override": None,
         "surface_profile": None,
+        "surface_template": None,
         "surface_source": "tool-search",
         "surface": "eco",
     }
@@ -408,10 +410,12 @@ def test_meta_tool_search_view_names_override_profile_and_surface(home):
     assert view == {
         "override": None,
         "profile": None,
+        "template": None,
         "effective": None,
         "source": "default",
         "surface_override": None,
         "surface_profile": None,
+        "surface_template": None,
         "surface_source": "tool-search",
         "surface": "legacy",
     }
@@ -437,3 +441,56 @@ def test_meta_tool_search_view_names_override_profile_and_surface(home):
     assert view["surface_profile"] == "eco"
     assert view["surface_source"] == "session"
     assert view["surface"] == "legacy"
+
+
+def test_template_env_is_the_shared_default_for_launch_listing_and_session(home):
+    from claude_launcher import runner, settings, template
+    from claude_launcher.daemon import api, profile_facts
+
+    template.set_env({TS: "false", SE: "eco"})
+    p = profile_mod.create("templated")
+    facts = profile_facts.ProfileFacts(interval=0)
+    sdef = SessionDef(name="s1", harness="claude", profile="templated", cwd="/tmp")
+    view = api._session_tool_search_view(SimpleNamespace(sdef=sdef), facts)
+    env = runner.child_env(p, with_token=False, base_env={})
+    assert env[TS] == "false" and env[SE] == "eco"
+    assert view["template"] == "false"
+    assert view["effective"] == "false" and view["source"] == "template"
+    assert view["surface_template"] == "eco"
+    assert view["surface"] == "eco" and view["surface_source"] == "template"
+    rows = {
+        row["profile"]: row
+        for row in _listing()["profile_details"]
+        if row.get("explicit") is False
+    }
+    assert rows["templated"]["enable_tool_search"] == "false"
+    assert rows["templated"]["enable_tool_search_source"] == "template"
+    assert rows["templated"]["mcp_surface"] == "eco"
+    assert rows["templated"]["mcp_surface_source"] == "template"
+
+    settings.set_env(p, {TS: "true"})
+    env = runner.child_env(p, with_token=False, base_env={})
+    assert env[TS] == "true" and env[SE] == "eco"
+    facts = profile_facts.ProfileFacts(interval=0)
+    view = api._session_tool_search_view(SimpleNamespace(sdef=sdef), facts)
+    assert view["effective"] == "true" and view["source"] == "profile"
+    assert view["surface"] == "eco" and view["surface_source"] == "template"
+    rows = {
+        row["profile"]: row
+        for row in _listing()["profile_details"]
+        if row.get("explicit") is False
+    }
+    assert rows["templated"]["enable_tool_search"] == "true"
+    assert rows["templated"]["enable_tool_search_source"] == "profile"
+    assert rows["templated"]["mcp_surface"] == "eco"
+    assert rows["templated"]["mcp_surface_source"] == "template"
+
+    override = SessionDef(
+        name="s2", harness="claude", profile="templated", cwd="/tmp",
+        env={TS: "false", SE: "legacy"})
+    env = runner.child_env(p, with_token=False, base_env={})
+    env.update(override.env)
+    view = api._session_tool_search_view(SimpleNamespace(sdef=override), facts)
+    assert env[TS] == "false" and env[SE] == "legacy"
+    assert view["effective"] == "false" and view["source"] == "session"
+    assert view["surface"] == "legacy" and view["surface_source"] == "session"

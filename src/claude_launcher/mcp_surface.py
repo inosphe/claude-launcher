@@ -245,14 +245,20 @@ def with_surface(
 def effective_surface_setting(
     session_env: Optional[Mapping[str, str]],
     profile_env: Optional[Mapping[str, str]],
+    template_env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Optional[str], str]:
     """``(value, source)`` of an explicit CLAUNCH_MCP_SURFACE for a session.
 
-    Session env wins over profile env, matching the launch env layering. When
-    neither declares a valid choice the source is ``"tool-search"``: the
-    surface comes from the ENABLE_TOOL_SEARCH default rule.
+    Session env wins over profile env, which wins over the template's env —
+    the same layering the launch applies (runner.child_env). When none
+    declares a valid choice the source is ``"tool-search"``: the surface
+    comes from the ENABLE_TOOL_SEARCH default rule.
     """
-    for env, source in ((session_env, "session"), (profile_env, "profile")):
+    for env, source in (
+        (session_env, "session"),
+        (profile_env, "profile"),
+        (template_env, "template"),
+    ):
         raw = (env or {}).get(SURFACE_ENV)
         if raw is None or not str(raw).strip():
             continue
@@ -266,20 +272,23 @@ def effective_surface_setting(
 def effective_setting(
     session_env: Optional[Mapping[str, str]],
     profile_env: Optional[Mapping[str, str]],
+    template_env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Optional[str], str]:
     """``(value, source)`` of ENABLE_TOOL_SEARCH for a session.
 
     The session's own env is the last launch layer and wins; then the
-    profile's env; with neither, ``(None, "default")`` (Claude Code's auto
-    behaviour). An empty value counts as unset, as the launcher layers a
-    profile env over another.
+    profile's env; then the template's env; with none, ``(None, "default")``
+    (Claude Code's auto behaviour). An empty value counts as unset, as the
+    launcher layers a profile env over another.
     """
-    raw = (session_env or {}).get(TOOL_SEARCH_ENV)
-    if raw is not None and str(raw).strip():
-        return str(raw).strip().lower(), "session"
-    raw = (profile_env or {}).get(TOOL_SEARCH_ENV)
-    if raw is not None and str(raw).strip():
-        return str(raw).strip().lower(), "profile"
+    for env, source in (
+        (session_env, "session"),
+        (profile_env, "profile"),
+        (template_env, "template"),
+    ):
+        raw = (env or {}).get(TOOL_SEARCH_ENV)
+        if raw is not None and str(raw).strip():
+            return str(raw).strip().lower(), source
     return None, "default"
 
 

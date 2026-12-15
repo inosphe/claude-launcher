@@ -137,6 +137,133 @@ def _claude_profile_env(profile: Profile, doc: Optional[dict] = None) -> dict:
     return env
 
 
+def _claude_launcher_layers(
+    profile: Profile,
+    *,
+    with_token: bool,
+    borrow: Optional[Profile] = None,
+    provider_override: Optional[str] = None,
+    doc: Optional[dict] = None,
+) -> dict:
+    """The launcher env layers for a claude child, in precedence order.
+
+    ``template`` is ``template.env``; ``provider`` is the provider's Claude
+    translation; ``lender`` is a borrow's chain env; ``profile`` is the
+    profile chain env plus ``harness_options.claude.env`` with its backend
+    and borrowed-model rules applied. The session's own env sits above all of
+    them and is applied by the caller.
+
+    This is the one place :func:`child_env` and the daemon's MCP setting
+    views (:func:`claude_mcp_layers`) read the launcher layers from, so a
+    value shown for a profile is the value a launch applies.
+    """
+    # The template's common env is the lowest layer the launcher adds: under
+    # the provider's translation (which already carries the template's spec
+    # fields beneath the provider's own) and under the profile chain.
+    template_env = dict(lineage.env_layers(profile, doc)[0])
+    provider_env: dict = {}
+    lender_env: dict = {}
+    borrowed_models: dict = {}
+    provider_name: Optional[str] = None
+    auth_source = borrow if borrow is not None else profile
+    pins_apply = True
+    dynamic_routing = False
+    if with_token:
+        # A `--borrow` swaps auth, and the backend it talks to, to the lender:
+        # the running profile's config dir and skills stay put, but the lender's
+        # provider *and* its own env arrive as backend defaults — the lender's
+        # env fills keys the runner never set, while the runner's env below
+        # keeps final say over every key. An explicit --provider beats both.
+        provider_name = provider_override or providers.resolve_name(auth_source, doc)
+        pins_apply = _profile_backend_pins_apply(profile, provider_name, doc)
+        # The provider's Claude translation is a low-priority backend
+        # default: it sits above the shell but *below* the profile's own env,
+        # applied next, which can override any provider key. The profile's
+        # schema fields (models, context_window, auto_compact_at and
+        # reasoning_effort) are folded into that translation; its model pins
+        # only when the backend in play is the profile's own (see
+        # _profile_backend_pins_apply).
+        try:
+            provider_env = providers.claude_env(
+                profile,
+                provider_name,
+                doc,
+                overlay_models=pins_apply,
+            )
+        except providers.ProviderError as exc:
+            raise RunnerError(str(exc)) from exc
+        dynamic_routing = routing.dynamic(provider_name, doc)
+        if borrow is not None:
+            # The lender's profile env is one more fill layer: above the
+            # provider's defaults (borrowing a profile should behave like that
+            # profile's backend natively) but below the runner's own env
+            # (borrowing never surrenders a key the runner sets itself).
+            lender_env = dict(lineage.chain_env(borrow, doc))
+    # Per-profile env vars (inherited from any parent, then the profile's own)
+    # take precedence over the shell, the provider and a borrow's env — that is
+    # the point of an isolated profile. The exception is the backend keys when
+    # this run is not on the profile's own backend: those name a backend that
+    # is not the one being talked to (see the docstring).
+    profile_env = _claude_profile_env(profile, doc)
+    if with_token and not pins_apply:
+        profile_env = {
+            k: v for k, v in profile_env.items() if k not in BACKEND_ENV_KEYS
+        }
+    lender_models = with_token and borrow is not None and not dynamic_routing
+    if lender_models:
+        # A borrow moves the backend to the lender, so the model ids come from
+        # the lender too — the running profile's pins describe the other
+        # profile's tiers, and passing them on asks the lender's endpoint for
+        # ids it may not serve. They go entirely, including the ones the lender
+        # leaves unset, and the lender's own resolution takes their place:
+        # ``small``/``haiku`` from its ``small``, ``large``/``opus`` from its
+        # ``large``. This holds inside one provider as well, because the point
+        # of a borrow is to run as the lender does. A dynamic provider keeps
+        # its model vars off the wire entirely (see above), and the shim
+        # resolves the aliases per request instead.
+        borrowed_models = _borrowed_model_env(borrow, provider_name, doc)
+        profile_env = {
+            k: v
+            for k, v in profile_env.items()
+            if k not in provider_spec.CLAUDE_MODEL_KEYS
+        }
+    return {
+        "template": template_env,
+        "provider": provider_env,
+        "lender": lender_env,
+        "profile": profile_env,
+        "borrowed_models": borrowed_models,
+        "provider_name": provider_name,
+        "auth_source": auth_source,
+        "pins_apply": pins_apply,
+        "dynamic_routing": dynamic_routing,
+        "lender_models": lender_models,
+    }
+
+
+def claude_mcp_layers(
+    profile: Profile, doc: Optional[dict] = None
+) -> dict:
+    """The launcher env layers that decide the two Claude MCP settings.
+
+    Returns ``{"template": template_env, "profile": merged_profile_env}``:
+    ``template`` is ``template.env`` and ``profile`` is the provider's Claude
+    translation under the profile chain env and
+    ``harness_options.claude.env``, in the same order and with the same
+    values :func:`child_env` applies. The session's own env sits above both
+    and is applied last by the caller.
+    """
+    layers = _claude_launcher_layers(profile, with_token=True, doc=doc)
+    return {
+        "template": layers["template"],
+        "profile": {
+            **layers["provider"],
+            **layers["lender"],
+            **layers["profile"],
+        },
+    }
+
+
 def child_env(
     profile: Profile,
     *,
@@ -209,36 +336,20 @@ def child_env(
     # The template's common env is the lowest layer the launcher adds: under
     # the provider's translation (which already carries the template's spec
     # fields beneath the provider's own) and under the profile chain.
-    template_env = lineage.env_layers(profile)[0]
+    layers = _claude_launcher_layers(
+        profile,
+        with_token=with_token,
+        borrow=borrow,
+        provider_override=provider_override,
+    )
+    template_env = layers["template"]
     env.update(template_env)
-    provider_env: dict = {}
-    lender_env: dict = {}
-    borrowed_models: dict = {}
+    provider_env: dict = layers["provider"]
+    lender_env: dict = layers["lender"]
+    borrowed_models: dict = layers["borrowed_models"]
     if with_token:
-        # A `--borrow` swaps auth, and the backend it talks to, to the lender:
-        # the running profile's config dir and skills stay put, but the lender's
-        # provider *and* its own env arrive as backend defaults — the lender's
-        # env fills keys the runner never set, while the runner's env below
-        # keeps final say over every key. An explicit --provider beats both.
-        auth_source = borrow if borrow is not None else profile
-        provider = provider_override or providers.resolve_name(auth_source)
-        # The provider's Claude translation is a low-priority backend
-        # default: it sits above the shell but *below* the profile's own env,
-        # applied next, which can override any provider key. The profile's
-        # schema fields (models, context_window, auto_compact_at and
-        # reasoning_effort) are folded into that translation; its model pins
-        # only when the backend in play is the profile's own (see
-        # _profile_backend_pins_apply).
-        try:
-            provider_env = providers.claude_env(
-                profile,
-                provider,
-                overlay_models=_profile_backend_pins_apply(profile, provider),
-            )
-        except providers.ProviderError as exc:
-            raise RunnerError(str(exc)) from exc
         env.update(provider_env)
-        if routing.dynamic(provider):
+        if layers["dynamic_routing"]:
             # A dynamic provider resolves models per request at the shim from
             # the live route table; launch-time ids would only freeze the
             # picture the table exists to move. Dropping the provider
@@ -248,42 +359,9 @@ def child_env(
             for key in provider_spec.CLAUDE_MODEL_KEYS:
                 env.pop(key, None)
         if borrow is not None:
-            # The lender's profile env is one more fill layer: above the
-            # provider's defaults (borrowing a profile should behave like that
-            # profile's backend natively) but below the runner's own env
-            # (borrowing never surrenders a key the runner sets itself).
-            lender_env = lineage.chain_env(borrow)
             env.update(lender_env)
-    # Per-profile env vars (inherited from any parent, then the profile's own)
-    # take precedence over the shell, the provider and a borrow's env — that is
-    # the point of an isolated profile. The exception is the backend keys when
-    # this run is not on the profile's own backend: those name a backend that
-    # is not the one being talked to (see the docstring).
-    profile_env = _claude_profile_env(profile)
-    if with_token and not _profile_backend_pins_apply(profile, provider):
-        profile_env = {
-            k: v for k, v in profile_env.items() if k not in BACKEND_ENV_KEYS
-        }
-    lender_models = with_token and borrow is not None and not routing.dynamic(provider)
-    if lender_models:
-        # A borrow moves the backend to the lender, so the model ids come from
-        # the lender too — the running profile's pins describe the other
-        # profile's tiers, and passing them on asks the lender's endpoint for
-        # ids it may not serve. They go entirely, including the ones the lender
-        # leaves unset, and the lender's own resolution takes their place:
-        # ``small``/``haiku`` from its ``small``, ``large``/``opus`` from its
-        # ``large``. This holds inside one provider as well, because the point
-        # of a borrow is to run as the lender does. A dynamic provider keeps
-        # its model vars off the wire entirely (see above), and the shim
-        # resolves the aliases per request instead.
-        borrowed_models = _borrowed_model_env(borrow, provider)
-        profile_env = {
-            k: v
-            for k, v in profile_env.items()
-            if k not in provider_spec.CLAUDE_MODEL_KEYS
-        }
-    env.update(profile_env)
-    if lender_models:
+    env.update(layers["profile"])
+    if layers["lender_models"]:
         # Every model key still standing came from the running profile's own
         # ``models:`` (through the provider translation) or from the lender's
         # raw env, and the second source is already folded into
@@ -294,6 +372,14 @@ def child_env(
         for key in provider_spec.CLAUDE_MODEL_KEYS:
             env.pop(key, None)
         env.update(borrowed_models)
+    if with_token:
+        provider = layers["provider_name"]
+        auth_source = layers["auth_source"]
+        profile_env = layers["profile"]
+    else:
+        provider = None
+        auth_source = borrow if borrow is not None else profile
+        profile_env = layers["profile"]
     if with_token:
         if not providers.uses_anthropic_oauth(provider):
             # A provider is overriding the backend: auth comes from the

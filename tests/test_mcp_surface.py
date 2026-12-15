@@ -222,6 +222,14 @@ def test_effective_surface_setting_prefers_session_then_profile_then_rule():
         None, "tool-search")
     assert mcp_surface.effective_surface_setting({se: "bogus"}, {se: "eco"}) == (
         None, "tool-search")
+    assert mcp_surface.effective_surface_setting(
+        {}, {}, {se: "legacy"}) == ("legacy", "template")
+    assert mcp_surface.effective_surface_setting(
+        {}, {se: "eco"}, {se: "legacy"}) == ("eco", "profile")
+    assert mcp_surface.effective_surface_setting(
+        {se: "legacy"}, {se: "eco"}, {se: "eco"}) == ("legacy", "session")
+    assert mcp_surface.effective_surface_setting(
+        {se: ""}, {se: ""}, {se: "eco"}) == ("eco", "template")
 
 
 def test_parse_tool_search_route_body():
@@ -251,6 +259,14 @@ def test_effective_setting_prefers_session_then_profile_then_default():
     assert mcp_surface.effective_setting({}, {ts: "true"}) == ("true", "profile")
     assert mcp_surface.effective_setting({ts: ""}, {ts: "false"}) == ("false", "profile")
     assert mcp_surface.effective_setting({}, {}) == (None, "default")
+    assert mcp_surface.effective_setting(
+        {}, {}, {ts: "false"}) == ("false", "template")
+    assert mcp_surface.effective_setting(
+        {}, {ts: "true"}, {ts: "false"}) == ("true", "profile")
+    assert mcp_surface.effective_setting(
+        {ts: "false"}, {ts: "true"}, {ts: "true"}) == ("false", "session")
+    assert mcp_surface.effective_setting(
+        {ts: ""}, {ts: ""}, {ts: "false"}) == ("false", "template")
 
 
 # --------------------------------------------------------------------------- #

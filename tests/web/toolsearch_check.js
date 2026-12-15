@@ -67,7 +67,8 @@ new Function(
     slice("newClaudeToolSearchEnv"), slice("newClaudeMcpSurfaceEnv"),
     slice("newClaudeToolSearchOverride"), slice("newClaudeMcpSurfaceOverride"),
     slice("toolSearchDisabledValue"), slice("newClaudeToolSearchHint"),
-    slice("profileToolSearchDefault"), slice("profileMcpSurfaceDefault"),
+    slice("profileToolSearchDefault"), slice("profileToolSearchSource"),
+    slice("profileMcpSurfaceDefault"), slice("profileMcpSurfaceSource"),
     slice("renderNewClaudeToolSearch"), slice("renderNewClaudeMcpSurface"),
     slice("toolSearchSentence"), slice("mcpSurfaceSentence"),
     slice("sessToolSearch"),
@@ -203,6 +204,17 @@ ctx.render(solo, "claude", null);
 check("without profile or session value the hint says Claude default auto",
       ctx.hint(solo, "claude", null),
       "ENABLE_TOOL_SEARCH=auto (Claude default (auto)) · MCP surface: legacy (derived from ENABLE_TOOL_SEARCH)");
+profileDetail = {
+  enable_tool_search: "false", enable_tool_search_source: "template",
+  mcp_surface: "eco", mcp_surface_source: "template",
+};
+ctx.render(solo, "claude", null);
+check("a template default is named template env in the hint",
+      [ctx.hint(solo, "claude", null).includes(
+         "ENABLE_TOOL_SEARCH=false (template env)"),
+       ctx.hint(solo, "claude", null).includes(
+         "CLAUNCH_MCP_SURFACE=eco, template env")],
+      [true, true]);
 profileDetail = { enable_tool_search: "false" };
 
 /* ---- detail panel ---- */
@@ -220,6 +232,18 @@ async function main() {
         ctx.sentence(data),
         "ENABLE_TOOL_SEARCH=false (session env) · MCP surface: eco " +
         "(CLAUNCH_MCP_SURFACE not set — derived from ENABLE_TOOL_SEARCH)");
+  check("the sentence names a template value and source",
+        ctx.sentence({
+          session: { name: "s1", harness: "claude", env: {} },
+          tool_search: { override: null, profile: null, template: "false",
+                         effective: "false", source: "template",
+                         surface: "eco", surface_override: null,
+                         surface_profile: null, surface_template: "eco",
+                         surface_source: "template" },
+          mcp_surface: null,
+        }),
+        "ENABLE_TOOL_SEARCH=false (template env) · MCP surface: eco " +
+        "(CLAUNCH_MCP_SURFACE=eco (template env))");
   check("the surface sentence names mode, counts and invalidations",
         ctx.surfaceSentence(data.mcp_surface),
         "eco · 2 tools · 926 chars · ~232 tokens · cache invalidations 0");
