@@ -5032,6 +5032,32 @@ class SessionManager:
             )
         return await self.redefine(name, env=env)
 
+    async def tool_search(self, name: str, value) -> Session:
+        """Restart a session with its ENABLE_TOOL_SEARCH answer changed.
+
+        Claude Code reads ``ENABLE_TOOL_SEARCH`` from its launch environment
+        and the daemon's ``/mcp`` endpoint reads the same session env to pick
+        the MCP surface (legacy or eco). The value lives in the definition's
+        own env, the last layer of the spawn env, so it overrides the
+        profile's env and survives a daemon restart. ``value=None`` drops the
+        session's override and returns it to the profile's env. A no-op or a
+        value Claude Code cannot act on is refused before anything stops.
+        """
+        from .. import mcp_surface
+
+        session = self.get(name)
+        old = session.sdef
+        try:
+            normalized = mcp_surface.normalize_tool_search(value)
+        except ValueError as exc:
+            raise ManagerError(str(exc)) from exc
+        env = mcp_surface.with_tool_search(old.env, value=normalized)
+        if env == dict(old.env):
+            raise ManagerError(
+                f"session {name!r} already runs with that ENABLE_TOOL_SEARCH setting"
+            )
+        return await self.redefine(name, env=env)
+
     async def migrate(
         self, name: str, new_cwd: str, project: Optional[str] = None
     ) -> Tuple[Session, bool, List[str]]:

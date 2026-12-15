@@ -237,6 +237,14 @@ class Server:
     #: session, so guidance that depends on the session (a hidden family's
     #: paragraph) cannot be fixed at import (claunch-2tt2r.2).
     instructions_for: Optional[Callable[[], str]] = None
+    #: Which surface the request's caller gets: ``legacy`` (the tools in
+    #: :attr:`tools`) or ``eco`` (the two-tool dispatcher + help surface
+    #: derived from them, ``mcp_surface``). Read per request like :attr:`hide`,
+    #: because one daemon serves sessions with different environments.
+    surface_for: Optional[Callable[[], str]] = None
+    #: ``(tool name, family name)`` for every tool, filled by :func:`merge`: the
+    #: eco catalog groups tools by the feature server that owns them.
+    owners: Tuple[Tuple[str, str], ...] = ()
 
     def current_instructions(self) -> str:
         """The guidance for this request's caller."""
@@ -245,6 +253,70 @@ class Server:
     def hidden(self) -> frozenset:
         """The tool names hidden from this process right now."""
         return frozenset(self.hide() or ()) if self.hide is not None else frozenset()
+
+    def current_surface(self) -> str:
+        """``legacy`` or ``eco`` for this request's caller."""
+        from . import mcp_surface
+
+        raw = self.surface_for() if self.surface_for is not None else mcp_surface.LEGACY
+        return raw if raw in mcp_surface._SURFACES else mcp_surface.LEGACY
+
+    def visible_tools(self) -> List[dict]:
+        """The legacy tool list for this caller, hidden families removed."""
+        hidden = self.hidden()
+        return list(self.tools) if not hidden else [t for t in self.tools if t.get("name") not in hidden]
+
+    def tools_for(self, surface: Optional[str] = None) -> List[dict]:
+        """The tools ``tools/list`` publishes on ``surface`` for this caller."""
+        from . import mcp_surface
+
+        visible = self.visible_tools()
+        if (surface or self.current_surface()) == mcp_surface.ECO:
+            return mcp_surface.eco_tools(visible, self.owners)
+        return visible
+
+    def _eco_call(self, msg_id, name: str, args: dict):
+        """Answer one ``tools/call`` on the eco surface."""
+        from . import mcp_surface
+
+        try:
+            if name == mcp_surface.HELP_TOOL:
+                payload = mcp_surface.help_payload(args, self.visible_tools(), self.owners)
+            elif name == mcp_surface.CALL_TOOL:
+                tool = args.get("tool")
+                if not isinstance(tool, str) or not tool.strip():
+                    raise self.errors[0](
+                        "call requires 'tool' (a tool name from help)"
+                    )
+                tool = tool.strip()
+                if tool in (mcp_surface.HELP_TOOL, mcp_surface.CALL_TOOL):
+                    raise self.errors[0](
+                        f"tool {tool!r} is the eco surface itself; call it directly"
+                    )
+                visible = {t.get("name") for t in self.visible_tools()}
+                if tool in self.hidden() or tool not in visible:
+                    raise self.errors[0](f"tool {tool!r} is not available to this session")
+                inner = args.get("arguments")
+                if inner is None:
+                    inner = {}
+                if not isinstance(inner, dict):
+                    raise self.errors[0]("call.arguments must be an object")
+                payload = self.dispatch(tool, inner)
+            else:
+                raise self.errors[0](
+                    f"unknown tool {name!r} on the eco surface; use help for the "
+                    "catalog and call to run a tool"
+                )
+        except self.errors as exc:
+            record("refused", server=self.name, method="tools/call", tool=name,
+                   args=args, message=str(exc),
+                   diagnostic=getattr(exc, "diagnostic", None))
+            return _result(
+                msg_id,
+                {"content": [{"type": "text", "text": f"error: {exc}"}], "isError": True},
+            )
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+        return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": False})
 
     def handle(self, msg: dict) -> Optional[dict]:
         """Return a response dict, or ``None`` for notifications."""
@@ -277,16 +349,20 @@ class Server:
         if method == "ping":
             return _result(msg_id, {})
         if method == "tools/list":
-            hidden = self.hidden()
-            tools = self.tools if not hidden else [t for t in self.tools if t.get("name") not in hidden]
-            return _result(msg_id, {"tools": list(tools)})
+            return _result(msg_id, {"tools": self.tools_for()})
         if method == "tools/call":
             name = str(params.get("name") or "")
             args = params.get("arguments") or {}
+            if not isinstance(args, dict):
+                args = {}
+            from . import mcp_surface
+
+            if self.current_surface() == mcp_surface.ECO:
+                return self._eco_call(msg_id, name, args)
             try:
                 if name in self.hidden():
                     raise self.errors[0](f"tool {name!r} is not available to this session")
-                payload = self.dispatch(name, args if isinstance(args, dict) else {})
+                payload = self.dispatch(name, args)
                 text = json.dumps(payload, ensure_ascii=False, indent=2)
                 return _result(
                     msg_id,
@@ -453,7 +529,8 @@ def detach_stdin():
 def merge(name: str, servers: Sequence[Server],
           hide: Optional[Callable[[], Sequence[str]]] = None,
           instructions: Optional[str] = None,
-          instructions_for: Optional[Callable[[], str]] = None) -> Server:
+          instructions_for: Optional[Callable[[], str]] = None,
+          surface_for: Optional[Callable[[], str]] = None) -> Server:
     """One server offering every tool of ``servers``, dispatched by name.
 
     Tool names stay as they are — no prefixing. The agent-facing names are
@@ -466,6 +543,9 @@ def merge(name: str, servers: Sequence[Server],
     serves one session with a narrower surface decides it there, since the
     per-feature servers below it are shared by every session. ``instructions``
     likewise overrides the joined guidance, for the same reason.
+    ``surface_for`` chooses per request between the legacy tool list and the
+    compact eco surface (``mcp_surface``); the family map the eco catalog
+    needs is collected here from the servers that own each tool.
     """
     owner: Dict[str, Server] = {}
     tools: List[dict] = []
@@ -497,6 +577,9 @@ def merge(name: str, servers: Sequence[Server],
         instructions=(instructions if instructions is not None
                       else "\n\n".join(s.instructions for s in servers if s.instructions)),
         hide=hide, instructions_for=instructions_for,
+        surface_for=surface_for,
+        owners=tuple((str(t.get("name") or ""), server.name)
+                     for server in servers for t in server.tools),
     )
 
 

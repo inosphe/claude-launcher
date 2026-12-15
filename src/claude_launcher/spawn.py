@@ -495,6 +495,16 @@ def check(
             child["env"], enabled=enabled, window=window
         )
 
+    if request.get("tool_search") is not None:
+        # Ungated like auto_compact: one named key of the child's env (see
+        # claude_launcher.mcp_surface) that picks its MCP tool surface and
+        # grants it no credential, tool or argv. Applied over the env the
+        # child inherited from the parent.
+        from . import mcp_surface
+
+        normalized = mcp_surface.normalize_tool_search(request["tool_search"])
+        child["env"] = mcp_surface.with_tool_search(child["env"], value=normalized)
+
     if request.get("auto_key_switch") is not None:
         # Ungated on purpose, like auto_compact and --null above: it hands the
         # child no credential it would not already have had. The pool belongs

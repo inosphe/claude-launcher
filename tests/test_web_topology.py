@@ -834,6 +834,7 @@ CHECKS = [
         "railquiet_check.js",
         "spawnform_check.js",
         "autocompact_check.js",
+        "toolsearch_check.js",
         "sandboxpanel_check.js",
         "worktreepicker_check.js",
         "newflow_check.js",

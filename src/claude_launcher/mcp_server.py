@@ -27,7 +27,7 @@ from . import (
     category_mcp, glossary_mcp, knowledge_mcp, observer_mcp, plan_mcp, qa_mcp, sim_mcp, operator_v2_mcp, mcp_rpc, mesh_mcp, reposync_mcp, search_mcp, status_checks_mcp, wait_mcp,
     window_mcp, artifact_cleanup_mcp, threads_mcp, prompt_packs_mcp, webdebug_mcp, vm_mcp, session_env,
     cflow_watch_mcp, shell_mcp, timer_mcp, restart_wait_mcp, session_fault_mcp, contexts_mcp, emergency_nudge_mcp, wrapup_mcp,
-    execute_mcp,
+    execute_mcp, mcp_surface,
 )
 from .cflow import mcp as cflow_mcp
 from .cflow2 import mcp as cflow2_mcp
@@ -136,8 +136,18 @@ def _instructions() -> str:
     return "\n\n".join(parts)
 
 
+def _surface_for() -> str:
+    """The MCP surface for this request's caller (legacy or eco).
+
+    ``ENABLE_TOOL_SEARCH`` and ``CLAUNCH_MCP_SURFACE`` come from the caller's
+    environment: the process's own in a stdio server, the session's snapshot
+    in the daemon's ``/mcp`` endpoint (``request_context``).
+    """
+    return mcp_surface.resolve_surface(lambda name: request_context.getenv(name))
+
+
 SERVER = mcp_rpc.merge("claunch", SERVERS, hide=_hidden_tools, instructions=_instructions(),
-                       instructions_for=_instructions)
+                       instructions_for=_instructions, surface_for=_surface_for)
 
 #: The merged tool list, for callers that want to report what is offered
 #: without speaking JSON-RPC (the installer's summary line, tests).

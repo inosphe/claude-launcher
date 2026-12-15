@@ -1,0 +1,279 @@
+"""ENABLE_TOOL_SEARCH control for sessions (claunch-445ge.1).
+
+- The profile's env is the default and the session's own env is the last
+  launch layer; the session form inherits the profile value and may override
+  it, and a spawn may do the same for its child (ungated like auto_compact).
+- ``SessionManager.tool_search`` and ``POST /api/sessions/<name>/tool-search``
+  restart a running session with the answer changed, refuse a no-op or bad
+  value before stopping anything, and the answer survives a daemon restart.
+- ``GET /api/profiles`` publishes the profile env value the form starts from.
+- The detail meta view reports override, profile default, effective source
+  and the MCP surface that value selects.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from claude_launcher import mcp_surface, profile as profile_mod
+from claude_launcher import spawn, store
+from claude_launcher.daemon import harness as harness_mod
+from claude_launcher.daemon.api import build_app
+from claude_launcher.daemon.harness import SessionDef
+from claude_launcher.daemon.manager import ManagerError, SessionManager
+from claude_launcher.daemon.mesh import MeshManager
+
+TS = mcp_surface.TOOL_SEARCH_ENV
+BEARER = {"Authorization": "Bearer sekrit"}
+
+CHILD = (
+    "import sys\n"
+    "print('READY')\n"
+    "for line in sys.stdin:\n"
+    "    print('echo:' + line.strip())\n"
+)
+
+
+def _fake_claude_build_command(sdef, *, restoring=False, opening=""):
+    """Stand in for the claude launch: a real child process, no real claude."""
+    return [sys.executable, "-u", "-c", CHILD], {"CLAUNCH_SESSION": sdef.name}, sdef.cwd
+
+
+def _manager() -> SessionManager:
+    return SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+
+
+async def _serve(mgr, tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    mm = MeshManager(mgr, root=tmp_path / "mesh")
+    app = build_app(mgr, "sekrit", started_at=time.monotonic(), mesh=mm)
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    return client
+
+
+# --------------------------------------------------------------------------- #
+# env translation
+# --------------------------------------------------------------------------- #
+def test_with_tool_search_sets_and_clears_only_the_session_key():
+    base = {"KEEP": "1", TS: "true"}
+    assert mcp_surface.with_tool_search(base, value="false") == {"KEEP": "1", TS: "false"}
+    assert mcp_surface.with_tool_search(base, value=None) == {"KEEP": "1"}
+    assert base == {"KEEP": "1", TS: "true"}  # not mutated
+    with pytest.raises(ValueError):
+        mcp_surface.with_tool_search(base, value="nope")
+
+
+def test_route_body_parse_shapes():
+    assert mcp_surface.parse_tool_search({"value": "true"}) == "true"
+    assert mcp_surface.parse_tool_search({"value": False}) == "false"
+    assert mcp_surface.parse_tool_search({"value": None}) is None
+    for bad in ({}, {"value": "sometimes"}, None, []):
+        with pytest.raises(ValueError):
+            mcp_surface.parse_tool_search(bad)
+
+
+# --------------------------------------------------------------------------- #
+# a spawn
+# --------------------------------------------------------------------------- #
+CLAUDE_PARENT = {
+    "name": "lead", "harness": "claude", "profile": "talk", "cwd": "/tmp/p",
+    "args": [], "env": {"A": "1"}, "effort": None,
+}
+
+
+def test_a_child_inherits_the_parents_tool_search_answer(home):
+    profile_mod.create("talk")
+    parent = {**CLAUDE_PARENT, "env": {TS: "false", "A": "1"}}
+    child = spawn.check(spawn.SpawnPolicy.load(), {}, parent=parent, depth=0)
+    assert child["env"] == {TS: "false", "A": "1"}
+
+
+def test_a_child_may_answer_tool_search_ungated(home):
+    profile_mod.create("talk")
+    policy = spawn.SpawnPolicy.load()
+    assert not policy.allow_env
+    child = spawn.check(
+        policy, {"tool_search": "false"}, parent=CLAUDE_PARENT, depth=0,
+    )
+    assert child["env"] == {"A": "1", TS: "false"}
+
+
+def test_a_malformed_spawn_tool_search_is_refused(home):
+    profile_mod.create("talk")
+    with pytest.raises(ValueError):
+        spawn.check(spawn.SpawnPolicy.load(), {"tool_search": "perhaps"},
+                    parent=CLAUDE_PARENT, depth=0)
+
+
+# --------------------------------------------------------------------------- #
+# a running session: restart with the answer changed
+# --------------------------------------------------------------------------- #
+def test_tool_search_restart_sets_clears_and_survives(home, tmp_path, monkeypatch):
+    profile_mod.create("p1")
+    monkeypatch.setattr(harness_mod, "build_command", _fake_claude_build_command)
+
+    async def run():
+        mgr = _manager()
+        session = mgr.create(SessionDef(
+            name="s1", harness="claude", profile="p1", cwd=str(tmp_path),
+            env={"KEEP": "1"},
+        ))
+        off = await mgr.tool_search("s1", "false")
+        assert off.sdef.env == {"KEEP": "1", TS: "false"}
+        assert not off.exited
+        assert off.sdef.conversation_id == session.sdef.conversation_id
+        on = await mgr.tool_search("s1", "true")
+        assert on.sdef.env == {"KEEP": "1", TS: "true"}
+        cleared = await mgr.tool_search("s1", None)
+        assert cleared.sdef.env == {"KEEP": "1"}
+        await mgr.tool_search("s1", "false")
+        await mgr.shutdown_all()
+
+        restarted = _manager()
+        assert not restarted.restore_all()
+        assert restarted.get("s1").sdef.env == {"KEEP": "1", TS: "false"}
+        assert not restarted.get("s1").exited
+        await restarted.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_tool_search_refusals_touch_nothing(home, tmp_path, monkeypatch):
+    profile_mod.create("p1")
+    monkeypatch.setattr(harness_mod, "build_command", _fake_claude_build_command)
+
+    async def run():
+        mgr = _manager()
+        s1 = mgr.create(SessionDef(
+            name="s1", harness="claude", profile="p1", cwd=str(tmp_path)))
+        with pytest.raises(ManagerError, match="already runs"):
+            await mgr.tool_search("s1", None)
+        with pytest.raises(ManagerError):
+            await mgr.tool_search("s1", "sometimes")
+        assert not s1.exited
+        after = await mgr.tool_search("s1", "false")
+        with pytest.raises(ManagerError, match="already runs"):
+            await mgr.tool_search("s1", "false")
+        assert not after.exited and not mgr.get("s1").exited
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_api_tool_search(home, tmp_path, monkeypatch):
+    profile_mod.create("p1")
+    monkeypatch.setattr(harness_mod, "build_command", _fake_claude_build_command)
+
+    async def run():
+        mgr = _manager()
+        client = await _serve(mgr, tmp_path)
+        try:
+            mgr.create(SessionDef(
+                name="s1", harness="claude", profile="p1", cwd=str(tmp_path)))
+            resp = await client.post(
+                "/api/sessions/s1/tool-search",
+                json={"value": "false"}, headers=BEARER,
+            )
+            assert resp.status == 200
+            assert (await resp.json())["env"] == {TS: "false"}
+            for body in ({"value": "false"}, {"value": "sometimes"}, {}):
+                resp = await client.post(
+                    "/api/sessions/s1/tool-search", json=body, headers=BEARER)
+                assert resp.status == 400, body
+            assert not mgr.get("s1").exited
+            resp = await client.post(
+                "/api/sessions/s1/tool-search", json={"value": None}, headers=BEARER)
+            assert resp.status == 200
+            assert (await resp.json())["env"] == {}
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+# --------------------------------------------------------------------------- #
+# profile listing + meta view
+# --------------------------------------------------------------------------- #
+class _Request:
+    def __init__(self, payload=None):
+        from claude_launcher.daemon import profile_facts
+
+        self._payload = payload
+        self.app = {"profile_facts": profile_facts.ProfileFacts(interval=0)}
+
+    async def json(self):
+        if self._payload is None:
+            raise ValueError("no body")
+        return self._payload
+
+
+def _listing():
+    from claude_launcher.daemon import api
+
+    return json.loads(asyncio.run(api.h_profiles(_Request())).text)
+
+
+def test_profiles_api_reports_the_profile_env_default(home):
+    from claude_launcher import settings
+
+    off = profile_mod.create("omlx")
+    settings.set_env(off, {TS: "false"})
+    on = profile_mod.create("work")
+    settings.set_env(on, {TS: "true"})
+    profile_mod.create("plain")
+    rows = {
+        row["profile"]: row
+        for row in _listing()["profile_details"]
+        if row.get("explicit") is False
+    }
+    assert rows["omlx"]["enable_tool_search"] == "false"
+    assert rows["work"]["enable_tool_search"] == "true"
+    assert rows["plain"]["enable_tool_search"] is None
+
+
+def test_meta_tool_search_view_names_override_profile_and_surface(home):
+    from claude_launcher import settings
+    from claude_launcher.daemon import api, profile_facts
+
+    p = profile_mod.create("p1")
+    settings.set_env(p, {TS: "false"})
+    facts = profile_facts.ProfileFacts(interval=0)
+
+    inherited = SessionDef(name="s1", harness="claude", profile="p1", cwd="/tmp")
+    view = api._session_tool_search_view(SimpleNamespace(sdef=inherited), facts)
+    assert view == {
+        "override": None,
+        "profile": "false",
+        "effective": "false",
+        "source": "profile",
+        "surface": "eco",
+    }
+
+    overridden = SessionDef(
+        name="s2", harness="claude", profile="p1", cwd="/tmp", env={TS: "true"})
+    view = api._session_tool_search_view(SimpleNamespace(sdef=overridden), facts)
+    assert view["override"] == "true"
+    assert view["profile"] == "false"
+    assert view["effective"] == "true" and view["source"] == "session"
+    assert view["surface"] == "legacy"
+
+    plain = SessionDef(name="s3", harness="claude", profile="p2", cwd="/tmp")
+    profile_mod.create("p2")
+    facts = profile_facts.ProfileFacts(interval=0)
+    view = api._session_tool_search_view(SimpleNamespace(sdef=plain), facts)
+    assert view == {
+        "override": None,
+        "profile": None,
+        "effective": None,
+        "source": "default",
+        "surface": "legacy",
+    }
