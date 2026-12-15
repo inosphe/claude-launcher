@@ -353,7 +353,11 @@ def _answer(root: Path, path: Path, state: str, reason: str = "", *, left=(), li
 
 
 def _session() -> str:
-    return os.environ.get(worktree_mod.SESSION_ENV, "")
+    """The calling session: the request's in the daemon, the process's in a
+    shell (claunch-th97i)."""
+    from . import request_context
+
+    return request_context.session()
 
 
 def remove(root, path, *, session: Optional[str] = None, explicit: bool = False,
@@ -380,8 +384,13 @@ def remove(root, path, *, session: Optional[str] = None, explicit: bool = False,
         if guarded is not None and _within(_real(str(guarded)), _real(str(path))):
             return kept(f"{guarded} is that checkout or inside it (the repository's main "
                         "checkout or the caller's own)", GUARDED)
-    if _within(_real(os.getcwd()), _real(str(path))):
-        return kept("this process runs inside that checkout", GUARDED)
+    from . import request_context
+
+    here = os.getcwd()  # mcp-env: process-global the directory this process stands in
+    for cwd in (here, request_context.cwd()):
+        if cwd and _within(_real(cwd), _real(str(path))):
+            return kept(f"{cwd} (this process or its caller) is inside that checkout",
+                        GUARDED)
     if not os.path.lexists(_ext(str(path))):
         if not dry_run:
             worktree_mod._git(["worktree", "prune"], cwd=str(root))
