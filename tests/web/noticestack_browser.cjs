@@ -169,6 +169,8 @@ const ask = (id) => ({
       title: document.getElementById("notice-head-pos").title,
       prev: document.getElementById("notice-head-prev").disabled,
       next: document.getElementById("notice-head-next").disabled,
+      first: document.getElementById("notice-head-first").disabled,
+      last: document.getElementById("notice-head-last").disabled,
       onCard: [...document.querySelectorAll("#notices > .notice")]
         .findIndex((n) => n.classList.contains("cursor")),
     }));
@@ -324,6 +326,23 @@ const ask = (id) => ({
     c = await cursor();
     assert.equal(c.pos, "3/3 · 3 unread", `back from the first wraps to the last: ${JSON.stringify(c)}`);
     assert.deepEqual(await order(), arrival, "and the wrap did not reorder the strip either");
+    // « » jump to the ends (claunch-azo1l). They do not wrap, so each is
+    // disabled at its own end and live at the other.
+    assert.equal(c.last, true, `» is disabled on the last card: ${JSON.stringify(c)}`);
+    assert.equal(c.first, false, `« is live on the last card: ${JSON.stringify(c)}`);
+    await page.locator("#notice-head-first").click();
+    await settle();
+    c = await cursor();
+    assert.equal(c.pos, "1/3 · 3 unread", `« goes to the first card: ${JSON.stringify(c)}`);
+    assert.equal(c.onCard, 0, `and marks it: ${JSON.stringify(c)}`);
+    assert.equal(c.first, true, `« is disabled on the first card: ${JSON.stringify(c)}`);
+    assert.equal(c.last, false, `» is live on the first card: ${JSON.stringify(c)}`);
+    await page.locator("#notice-head-last").click();
+    await settle();
+    c = await cursor();
+    assert.equal(c.pos, "3/3 · 3 unread", `» goes to the last card: ${JSON.stringify(c)}`);
+    assert.equal(c.onCard, 2, `and marks it: ${JSON.stringify(c)}`);
+    assert.deepEqual(await order(), arrival, "and neither jump reordered the strip");
     // A new arrival keeps the reader's place: the card is added above, the
     // cursor stays on the card it was on (by key, not by index).
     await page.evaluate((recs) => applyRunGate(recs, []),

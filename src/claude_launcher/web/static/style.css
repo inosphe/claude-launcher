@@ -9377,15 +9377,21 @@ body.embed #main { width: 100%; }
    header is styled -- a class selector here matched nothing and left the
    arrows at the browser's default button look, with no hover and no disabled
    colour (s7528-b, th-c1306e). */
+#notice-head-first,
 #notice-head-prev,
-#notice-head-next {
+#notice-head-next,
+#notice-head-last {
   padding: 0 3px; background: none; border: none; cursor: pointer;
   color: #c9d1d9; font-size: 11px; line-height: 1;
 }
+#notice-head-first:hover,
 #notice-head-prev:hover,
-#notice-head-next:hover { color: #e6edf3; }
+#notice-head-next:hover,
+#notice-head-last:hover { color: #e6edf3; }
+#notice-head-first:disabled,
 #notice-head-prev:disabled,
-#notice-head-next:disabled { color: #484f58; cursor: default; }
+#notice-head-next:disabled,
+#notice-head-last:disabled { color: #484f58; cursor: default; }
 #notice-head-pos {
   color: #7d8590; font-size: 10.5px; line-height: 1;
   font-variant-numeric: tabular-nums; white-space: nowrap;
@@ -9402,9 +9408,11 @@ body.embed #main { width: 100%; }
 /* The cursor goes with them (claunch-u7mcb A): collapsed, the strip is
    undrawn, so there is nothing on screen to move through and the header
    stays the one small cell it was built to be. */
+#notice-head.collapsed #notice-head-first,
 #notice-head.collapsed #notice-head-prev,
 #notice-head.collapsed #notice-head-pos,
-#notice-head.collapsed #notice-head-next { display: none; }
+#notice-head.collapsed #notice-head-next,
+#notice-head.collapsed #notice-head-last { display: none; }
 #notice-head.collapsed #notice-head-count { margin-left: 0; order: 2; }
 /* The folded/expanded default (claunch-lseul.3): the reader's answer to "do
    cards open collapsed or whole". It wears the same quiet button as mute,

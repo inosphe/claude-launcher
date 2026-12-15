@@ -334,7 +334,7 @@ function build(opts) {
     " NOTICE_SOURCES, gatePending, gateHistoryOpen, noticeSourceSet, noticePanelPaint," +
     " noticeSettingsToggle, noticeBellPaint, noticeSourceOf, noticeGateRefresh," +
     " noticeAgesPaint, gateHistorySettle, gateSeenAt, gateHistoryOpened," +
-    " noticeCursorMove, noticeCursorKeyOf, noticeCursorIndex, noticeStripCards, dismissNotice," +
+    " noticeCursorMove, noticeCursorJump, noticeCursorKeyOf, noticeCursorIndex, noticeStripCards, dismissNotice," +
     " noticePhoneRowPaint, noticePhoneRowHidden," +
     " gateRemind, gateRemindOf, gateRemindDown, gateRemindLabel, gateRemindClear," +
     " noticeRemindPaint, gateCardAside, NOTICE_REMIND_CHOICES, gateUnhide, gateHide," +
@@ -3898,6 +3898,21 @@ function gotoRec(rec) {
     check("back from the first card wraps to the last, so a press always answers",
           w.api.noticeCursorIndex(w.api.noticeStripCards()) === 2,
           w.api.noticeCursorIndex(w.api.noticeStripCards()));
+    // « » (claunch-azo1l): jump to either end, without reordering.
+    w.api.noticeCursorJump("first");
+    check("« puts the cursor on the strip's first card",
+          w.api.noticeCursorIndex(w.api.noticeStripCards()) === 0,
+          w.api.noticeCursorIndex(w.api.noticeStripCards()));
+    w.api.noticeCursorJump("last");
+    check("» puts the cursor on the strip's last card",
+          w.api.noticeCursorIndex(w.api.noticeStripCards()) === 2,
+          w.api.noticeCursorIndex(w.api.noticeStripCards()));
+    w.api.noticeCursorJump("last");
+    check("» on the last card stays there (no wrap)",
+          w.api.noticeCursorIndex(w.api.noticeStripCards()) === 2,
+          w.api.noticeCursorIndex(w.api.noticeStripCards()));
+    check("and neither jump reordered the strip",
+          order().join(",") === before.join(","), [before, order()]);
     // The cursor's card leaving keeps the cursor at its place (claunch-u7mcb.5,
     // user th-45d639: answering the card at 2/18 went back to 1/17). On the
     // second of three, the cursor goes to the card that was third, now second.
