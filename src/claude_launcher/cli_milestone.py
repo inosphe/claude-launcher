@@ -136,8 +136,7 @@ def _cmd_integrate(args) -> int:
         scratch=os.environ.get("CLAUNCH_SCRATCH") or None, partial=args.partial,
         limit=args.limit, timeout=args.timeout, unverified=args.unverified,
         worker_ref=args.worker_ref, verify=args.verify or (),
-        remote=args.remote or milestone._remote(planner),
-        checkout_root=milestone.checkout_root())
+        remote=args.remote or milestone._remote(planner))
     _emit(args, {"ok": out["result"] == "merged", **out},
           f"{args.scope}: {out['result']}"
           + (f" {out.get('merge')}" if out.get("merge") else "")
@@ -174,7 +173,7 @@ def _cmd_scope_checkout(args) -> int:
     _emit(args, {"ok": True, **out},
           f"{out['worktree']}: {out['branch']} @ {out['head'][:12]} "
           + ("created" if out["created"] else "reused")
-          + (f" (moved from {out['moved_from']})" if out.get("moved_from") else ""))
+          + "".join(f"\n  note: {n}" for n in out.get("notes", [])))
     return 0
 
 
@@ -189,9 +188,12 @@ def _cmd_scope_prune(args) -> int:
     out = milestone.scope_prune(
         repo, board, integration_branch=str(planner.get("integration_branch") or ""),
         remote=args.remote or str(planner.get("remote") or "origin"),
-        session=os.environ.get("CLAUNCH_SESSION") or "", dry_run=args.dry_run)
+        session=os.environ.get("CLAUNCH_SESSION") or "", dry_run=args.dry_run,
+        scratch=os.environ.get("CLAUNCH_SCRATCH") or "")
     lines = [("would remove " if args.dry_run else "removed ") + p for p in out["removed"]]
     lines += [f"kept {k['worktree']}: {k['reason']}" for k in out["kept"]]
+    lines += [f"unlinked {p} (a link to the removed checkout; not followed)"
+              for p in out.get("unlinked", [])]
     lines += [f"partial {p['worktree']}: {len(p['left'])} path(s) left, first "
               f"{(p['left'] or ['?'])[0]} ({p['reason']})"
               for p in out["partial"]]
@@ -1035,15 +1037,17 @@ def register(sub) -> None:
                         "(fast-forward only) for workers on other hosts")
     s = verb("scope-checkout", _cmd_scope_checkout,
              "a worker's checkout of one scope: branch scope/<id> at --sha, reused "
-             "when it exists, else made through the repository's create hook -- "
-             "beside the repository when the hook block-clones and the scratch is "
-             "on another volume (claunch-l3pur.1)")
+             "wherever git has it registered, else made through claunch's worktree "
+             "creation at <worktrees_dir>/sc/scope-<id> (claunch-l3pur.1, "
+             "claunch-t9ska.3)")
     s.add_argument("--scope", required=True, help="the scope issue id")
     s.add_argument("--sha", required=True, help="the integration tip to start from")
     s.add_argument("--repo", default="",
                    help="this host's clone (default: the planner's repo)")
     s.add_argument("--scratch", default="",
-                   help="default: $CLAUNCH_SCRATCH")
+                   help="default: $CLAUNCH_SCRATCH. No longer where the checkout goes "
+                        "(CLAUNCH_WORKTREE_DIR moves every checkout); <scratch>/scope-<id> "
+                        "is only looked at, a link there never followed")
     s = verb("scope-prune", _cmd_scope_prune,
              "remove this session's scope checkouts whose scope is closed and whose "
              "HEAD is in the integration branch, through claunch's own removal "

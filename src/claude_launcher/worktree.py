@@ -1322,8 +1322,7 @@ def _run_create_hook(
 
     Returns the warnings the command reported on success (:func:`hook_warnings`)
     and, when there are any, writes them into the checkout's creation record
-    here -- milestone.py calls this without :func:`create`, and its checkouts
-    get no other record. :func:`create` writes the full record afterwards.
+    here; :func:`create` writes the full record afterwards.
 
     The command gets the request in its environment -- ``CLAUNCH_WT_ROOT``
     (the main checkout), ``CLAUNCH_WT_PATH`` (where the checkout must be),
@@ -1570,7 +1569,9 @@ def read_snapshot(path: Path) -> dict:
 def _clean_temp_untracked(dest: Path, spec: "Optional[worktree_clone.CloneSpec]") -> List[str]:
     """Delete the ``??`` files a ``temp`` checkout's copy brought from the
     source (th-a0dbf0 m-29807427): a test run there must see the commit, not
-    the source's work in progress. Listed by ``git ls-files --others
+    the source's work in progress. Run for a ``clone:`` block only -- a
+    ``create:`` hook decides what it brings (claunch-7rmck: the gitignored
+    build sources), and ``git worktree add`` brings no ``??`` file. Listed by ``git ls-files --others
     --exclude-standard`` (ignored files stay: build caches); the paths the
     clone spec declares as ``junctions`` or ``plain_copy`` and everything
     below a link are kept, and the deletion is
@@ -1780,15 +1781,28 @@ def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = Non
         elif hook is not None:
             record["mode"] = creation_mode(root)["mode"]
             record["command"] = list(hook.command)
-            warnings.extend(_run_create_hook(root, hook, dest, branch_name,
-                                             new_branch=not reused_branch, start=start))
+            if detach:
+                # The hook contract has no detach option: it gets the commit
+                # as an existing CLAUNCH_WT_BRANCH, which a hook running
+                # ``git worktree add <path> <branch>`` checks out detached.
+                at = _git(["rev-parse", "--verify", "--quiet", f"{start or 'HEAD'}^{{commit}}"],
+                          cwd=str(root))
+                if at.returncode != 0 or not (at.stdout or "").strip():
+                    raise WorktreeError(f"{start or 'HEAD'} is not a commit of {root}")
+                warnings.extend(_run_create_hook(root, hook, dest, at.stdout.strip(),
+                                                 new_branch=False, start=""))
+            else:
+                warnings.extend(_run_create_hook(root, hook, dest, branch_name,
+                                                 new_branch=not reused_branch, start=start))
         else:
             record["mode"] = MODE_GIT
             _worktree_add(root, dest, branch_name, start=start, detach=detach,
                           reused_branch=reused_branch, no_checkout=False)
         record["restored"], checked = _post_check(dest, revert=hook is None)
         warnings.extend(checked)
-        if purpose == PURPOSE_TEMP:
+        if purpose == PURPOSE_TEMP and cfg.kind == "clone":
+            # Only claunch's own copy: a create hook's untracked files are
+            # what it brings in on purpose (the build's ignored sources).
             warnings.extend(_clean_temp_untracked(dest, cfg.spec))
         if cfg.kind == "clone" and cfg.spec is not None:
             outcomes = worktree_clone.run_post_steps(_steps_for(cfg.spec, purpose), root, dest)

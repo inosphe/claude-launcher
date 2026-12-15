@@ -1317,14 +1317,6 @@ DAEMON_DEFAULTS = {
     # at the launcher home. The exit reaper reaps a session's whole subtree
     # under this root when the session ends. Read LIVE on every root call.
     "test_output_dir": "",
-    # Root of the milestone scheduler's temporary candidate/base checkouts
-    # (claunch-5psuz). A deep checkout path breaks Windows MAX_PATH in a
-    # CMake try-compile, so the default is short: C:/cm on Windows (a sibling
-    # of the test output root, never under it -- the basetemp reaper owns
-    # that tree), the session scratch on POSIX. A relative value is anchored
-    # at the launcher home. A block-cloning create hook gets the same path on
-    # the repository's drive. Read on every integrate.
-    "milestone_checkout_dir": "",
     # A session's own test run (``claunch window run``,
     # ``tools/changed_tests.py``) checks its work tree against the last setup
     # and prepares it when it changed -- ``.claunch/pool.yaml``'s setup, else

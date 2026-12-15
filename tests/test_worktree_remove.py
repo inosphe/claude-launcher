@@ -267,32 +267,29 @@ def test_a_junction_below_a_path_longer_than_max_path(repo, source, links_on):
 
 
 def _stale(repo, root: Path, name: str):
-    """A temporary checkout milestone.py's integrate left: registered, beside
-    an owner record of a process that has ended, older than the timeout."""
+    """A temporary checkout milestone.py's integrate left in the old C:/cm
+    root: registered, beside a ``.owner.json`` of a process that has ended."""
     path = root / name
     git("worktree", "add", "--detach", str(path), "HEAD", cwd=repo)
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
     proc.wait()
-    (root / (name + milestone.OWNER_SUFFIX)).write_text(json.dumps(
+    Path(str(path) + worktree_remove.LEGACY_OWNER_SUFFIX).write_text(json.dumps(
         {"pid": proc.pid, "host": socket.gethostname(), "session": "s0",
-         "started": time.time() - 3600 - milestone.STALE_SLACK - 60}), encoding="utf-8")
+         "started": time.time() - worktree_remove.TEMP_STALE_SECONDS - 60}), encoding="utf-8")
     return path
 
 
-def test_milestones_stale_cleanup_takes_the_junction_itself(repo, source, links_on, tmp_path):
+def test_the_temp_reaper_takes_the_junction_itself(repo, source, links_on, tmp_path):
+    """The reaper (claunch-t9ska.3, was milestone's stale cleanup): a legacy
+    C:/cm checkout of a dead run, a junction inside, a tracked edit."""
     root = tmp_path / "cm"
     root.mkdir()
     gone = _stale(repo, root, "c-aaaaaa")
     junction(source, gone / "shared")              # untracked: the dead run's
     (gone / "a.txt").write_text("edited\n", encoding="utf-8")
-    loose = root / "b-bbbbbb"                      # a leftover git does not list
-    junction(source, loose / "shared")
-    (root / ("b-bbbbbb" + milestone.OWNER_SUFFIX)).write_text(
-        (root / ("c-aaaaaa" + milestone.OWNER_SUFFIX)).read_text(encoding="utf-8"),
-        encoding="utf-8")
-    cleaned = milestone._clean_stale(str(repo), str(root), 3600)
-    assert sorted(Path(p).name for p in cleaned) == ["b-bbbbbb", "c-aaaaaa"]
-    assert not os.path.lexists(gone) and not os.path.lexists(loose)
+    cleaned = worktree_remove.reap_temp(repo)
+    assert [Path(p).name for p in cleaned] == ["c-aaaaaa"]
+    assert not os.path.lexists(gone)
     _survived(source)
 
 
