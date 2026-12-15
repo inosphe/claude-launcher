@@ -126,44 +126,59 @@ def test_outside_allowlist_partial_and_the_hold_card_are_in_the_prose():
     assert 'unverified: "$result.build.value.unverified"' in text("milestone-scope-v2")
 
 
-def test_the_scope_worker_owns_the_scope_and_nudges_the_user_itself():
-    """claunch-2h20a: the worker holding a scope owns its implementation and
-    asks the user directly for the scope's own human work -- packet
-    human_steps, a missing resource, an implementation decision inside the
-    scope -- holding the scope (by itself) before it asks and releasing it
-    after; milestone-level questions still go to the scheduler."""
-    build = " ".join(chart("milestone-scope-v2").nodes["build"].props["prompt"].split())
-    for want in ("human_steps", "present=0", "thread_open", "thread_ask", "flow_nudge",
-                 "무엇이 필요한가", "어디서 누르는가", "권장안 한 줄",
-                 "claunch milestone hold ${params.issue}", "--release",
-                 "USER ASK ${params.issue}", "hold 대행 요청",
-                 "(thread <th-id>) (by <이 세션>)", "user answered: <답 요지> (thread <th-id>)",
+def test_the_scope_worker_sends_its_user_asks_to_the_scheduler():
+    """claunch-gejaa (user th-c3e992 m-947b97b2): the worker holding a scope
+    owns its implementation (claunch-2h20a) but does not ask the user itself --
+    the scope's human work (packet human_steps, a missing resource, an
+    implementation decision inside the scope) goes to the scheduler as a
+    ``USER ASK`` line; the scheduler holds, asks and relays the answer."""
+    build = _prompt("milestone-scope-v2", "build")
+    i = build.index("· 사람 몫(claunch-2h20a")
+    part = build[i:build.index("· 범위 밖 전제를 발견")]
+    for want in ("human_steps", "present=0", "사용자에게 직접 묻지 않고",
+                 "`USER ASK ${params.issue} — <요지>`",
+                 "`필요: <무엇이 필요한가(결정할 것 한 줄)>`", "`답하는 곳: <어디서 누르는가",
+                 "`권장: <권장안 한 줄>`", "이 워커는 hold 를 걸지 않는다",
+                 "`USER ANSWER ${params.issue} <스레드 id>/<답 메시지 id> — <답 요지>`",
+                 "`답 반영 ${params.issue} <스레드 id> — <요지>`",
+                 "결과 보고는 hold 가 풀린 뒤에만", "범위를 반납하거나 blocked 로 보고하지 않는다",
                  "parked"):
-        assert want in build, want
-    # hold before the ask, release before the report; never hand the scope back
-    assert build.index("milestone hold ${params.issue}") < build.index("thread_open")
-    assert "결과 보고는 release 뒤에만" in build
-    assert "범위를 반납하거나 blocked 로 보고하지 않는다" in build
-    # what still goes to the scheduler
-    for want in ("허용 파일 밖", "채택", "설계 거절", "범위 밖 전제", "gds6 연결 불가"):
-        assert want in build.split("이 항목에 들지 않는 질문")[1], want
-    worker = " ".join(chart("milestone-worker-v2").nodes["scope"].props["prompt"].split())
-    assert "human_steps" in worker and "USER ASK" in worker and "반납하지 않는다" in worker
+        assert want in part, want
+    for gone in ("thread_open", "thread_ask", "flow_nudge", "hold 대행 요청", "(by <이 세션>)"):
+        assert gone not in part, gone
+    # what else still goes to the scheduler
+    rest = part.split("그 밖의 질문")[1]
+    for want in ("허용 파일 밖", "설계 거절", "범위 밖 전제", "gds6 연결 불가"):
+        assert want in rest, want
+    worker = _prompt("milestone-worker-v2", "scope")
+    for want in ("human_steps", "`USER ASK <범위> — <요지>`", "반납하지 않는다",
+                 "조정자인 스케줄러"):
+        assert want in worker, want
     assert "claunch-2h20a" in text("milestone-worker-v2")
 
 
-def test_the_scheduler_leaves_a_workers_own_user_ask_alone():
-    """claunch-2h20a: a hold the scope's worker put up for its own question is
-    not re-asked, released, merged or reassigned by the scheduler; the scope
-    takes no room and the other scopes go on to other workers."""
-    dispatch = " ".join(chart("milestone-scheduler-v2").nodes["dispatch"].props["prompt"].split())
-    i = dispatch.index("워커의 사용자 질문")
-    part = dispatch[i:i + 1600]
-    for want in ("USER ASK", "(by <그 범위의 assignee 워커>)", "다시 묻지 않고",
-                 "`--release` 하지 않으며", "재배정을 시도하지 않는다", "idle 워커",
-                 "parked", "hold 대행 요청", "(thread <th-id>) (by <그 범위의 assignee 워커>)",
-                 "idle 만 고르는"):
+def test_the_scheduler_handles_a_workers_user_ask_from_hold_to_release():
+    """claunch-gejaa: a ``USER ASK`` is the scheduler's to carry -- one item
+    defines it: hold in its own name, a card in its own thread, DECISION,
+    ``USER ANSWER`` back, release only on the worker's ``답 반영``. Other scopes
+    go on to other workers meanwhile."""
+    dispatch = _prompt("milestone-scheduler-v2", "dispatch")
+    assert dispatch.count("· 워커의 사용자 질문") == 1
+    i = dispatch.index("· 워커의 사용자 질문")
+    part = dispatch[i:dispatch.index("· hold 카드")]
+    steps = ("1) hold: `claunch milestone hold <범위> --reason \"user: <요지>\"`",
+             "2) 카드:", "3) 답이 오면", "4) 전달: 워커에게 `USER ANSWER <범위>",
+             "5) 끝: 워커가 `답 반영 <범위>")
+    at = [part.index(s) for s in steps]
+    assert at == sorted(at)
+    for want in ("--release --reason \"user answered: <답 요지> (thread <스레드 id>)\"",
+                 "이 줄을 받기 전에는 release 하지 않는다", "idle 워커", "parked",
+                 "idle 만 고르는", "한 스레드에 범위별 카드로 모은다",
+                 "비상 경로로 이미 올라간 질문은 다시 올리지 않는다",
+                 "사용자 직접:"):
         assert want in part, want
+    for gone in ("넛지하라고 돌려보낸다", "hold 대행 요청", "다시 묻지 않고"):
+        assert gone not in part, gone
 
 
 def test_a_workers_hold_takes_no_room_and_keeps_its_scope():
@@ -439,16 +454,17 @@ DECISION_ITEMS = ("질문(스레드 id·질문 메시지 id)", "배경(무엇이
                   "결정자(답한 사람", "이 결정이 바꾸는 것(파일·동작·후속 범위)")
 
 
-def test_the_worker_records_each_user_answer_as_a_decision_comment_before_acting():
-    """claunch-po8mi (user th-acf77d m-9f094239, case th-32be5d): an answer the
-    worker gets -- its own ask, a plain message in another thread, or one the
-    scheduler relays -- lands on the scope issue as a DECISION comment with a
-    fixed first line, before the work follows it; the report cites it."""
+def test_the_worker_writes_a_decision_only_for_a_question_put_to_it_directly():
+    """claunch-po8mi (user th-acf77d m-9f094239, case th-32be5d), with the
+    route of claunch-gejaa: the scheduler that asked writes the DECISION; the
+    worker writes one only for exception 1 (the user asked the worker
+    directly), with the same fixed first line and six items."""
     scope = _prompt("milestone-worker-v2", "scope")
     i = scope.index("결정 기록:")
-    part = scope[i:i + 900]
+    part = scope[i:i + 1600]
+    assert "스케줄러가 전한 답의 DECISION 은 스케줄러가 이미 범위 일감에 썼다" in part
+    assert "예외 1(사용자가 이 워커에게 직접 물었다)의 결정뿐이다" in part
     assert "그 답대로 작업하기 전에" in part
-    assert "다른 스레드의 일반 메시지로 온 답" in part and "스케줄러가 전해 온 답" in part
     assert "claunch beads comments add ${data.scope.issue}" in part
     assert "첫 줄은 " + DECISION_HEAD + " 로 고정한다" in part
     for want in DECISION_ITEMS:
@@ -456,27 +472,27 @@ def test_the_worker_records_each_user_answer_as_a_decision_comment_before_acting
     assert "이미 있으면 다시 쓰지 않는다" in part
     report = _prompt("milestone-worker-v2", "report")
     assert "SCOPE REPORT 가 그 첫 줄(`DECISION: <스레드 id>/<메시지 id> — <요지>`)을 근거로 인용한다" in report
-    # the scope run's own ask procedure writes it before applying the answer
+    # the scope run's ask procedure leaves the record to the scheduler
     build = _prompt("milestone-scope-v2", "build")
-    j = build.index("5) 답이 오면")
-    assert "반영하기 전에 범위 일감에 DECISION 코멘트를 쓴다" in build[j:j + 300]
-    assert "`DECISION: <스레드 id>/<답 메시지 id> — <요지>`" in build[j:j + 300]
+    j = build.index("3) 스케줄러가 `USER ANSWER")
+    assert "스케줄러가 DECISION 을 이미 썼다" in build[j:j + 300]
 
 
-def test_the_scheduler_records_its_user_answers_and_leaves_the_workers_alone():
+def test_the_scheduler_records_the_answers_to_what_it_asked():
     dispatch = _prompt("milestone-scheduler-v2", "dispatch")
     i = dispatch.index("결정 기록(claunch-po8mi")
-    part = dispatch[i:i + 1200]
+    part = dispatch[i:i + 1400]
     assert "그 답대로 처리하기 **전에**" in part
     assert "다른 스레드의 일반 메시지로 온 답" in part
     assert "범위에 대한 질문이면 그 범위 일감에" in part and "에픽에" in part
     assert "첫 줄은 " + DECISION_HEAD + " 로 고정한다" in part
     for want in DECISION_ITEMS:
         assert want in part, want
-    assert "워커가 직접 물은 질문(USER ASK)은 워커가 쓴다" in part
+    assert "워커가 보낸 질문(USER ASK·결정 대기)의 답도 이 세션이 쓴다" in part
+    assert "사용자가 워커에게 직접 물어 워커가 답한 결정(예외 1)만 워커가 쓴다" in part
     assert "DECISION 첫 줄을 근거로 인용한다" in part
     # the record is written before what the answer sets off
-    assert i < dispatch.index("워커의 사용자 질문")
+    assert i < dispatch.index("· 워커의 사용자 질문")
 
 
 def test_a_decision_comment_is_not_read_as_a_decision_wait():
@@ -521,39 +537,92 @@ def test_open_sub_issues_hold_the_merge_and_the_worker_closes_them_first():
 
 # claunch-j6itv (user th-a7c270 m-43a67942, draft m-be588785): an approval or
 # decision asked of the user goes out as a thread message -- terminal output
-# and a mesh line to the scheduler alone do not reach the user.
+# and a mesh line alone do not reach the user. claunch-gejaa (user th-c3e992
+# m-947b97b2): in a milestone that thread card is the scheduler's; a worker
+# sends its asks to the scheduler, the coordinator milestone-worker-v2 names.
 THREAD_RULE = ("결정할 것 한 줄", "답하는 곳(설계 진행 화면 주소, 에디터 경로, 명령)",
                "한 줄 권장안", "권장안을 첫 번째에 「(권장)」으로 둔다",
                "같은 스레드에 한 줄을 남긴다")
+MESH_LINES = ("USER ASK", "결정 대기", "USER ANSWER", "답 반영")
+ASK_TOOLS = ("thread_open", "thread_ask", "@user")
 
 
-def test_every_milestone_definition_states_the_thread_rule():
+def test_every_milestone_definition_states_the_thread_rule_and_its_owner():
     for name in ("milestone-scheduler-v2", "milestone-worker-v2", "milestone-scope-v2"):
         body = text(name)
         assert "claunch-j6itv" in body and "th-a7c270 m-43a67942" in body, name
-        assert "터미널 출력이나" in body and "스레드 메시지" in body, name
+        assert "스레드 메시지" in body, name
+        assert "claunch-gejaa" in body and "th-c3e992 m-947b97b2" in body, name
 
 
-def test_the_scope_run_asks_the_user_in_a_thread_with_three_items():
-    design = _prompt("milestone-scope-v2", "design")
-    i = design.index("사용자 요청은 스레드로(claunch-j6itv")
-    rule = design[i:i + 900]
-    for want in THREAD_RULE + ("열린 스레드가 있으면 그 스레드를 쓰고, 없으면 thread_open 으로 연다",
-                               "thread_ask, 또는 @user 를 붙인 thread_reply",
-                               "`USER ASK ${params.issue} <th-id> — <요지>`",
-                               "`결정 대기 ${params.issue} <주소> (thread <th-id>)`",
-                               "같은 질문은 한 번만 올린다"):
-        assert want in rule, want
+def test_the_coordinator_is_named_in_the_worker_definition_only():
+    """The packs carry one general sentence; which session is the coordinator
+    is written in milestone-worker-v2 alone, with the mesh line formats, the
+    two exceptions and the fallback."""
+    worker = text("milestone-worker-v2")
+    i = worker.index("# 조정자는 스케줄러다 (claunch-gejaa")
+    head = worker[i:worker.index("\nname:")] if "\nname:" in worker[i:] else worker[i:i + 4000]
+    for want in ("`USER ASK <범위> — <요지>`", "`결정 대기 <범위> <설계 진행 화면 주소> — <질문 요지>`",
+                 "`USER ANSWER <범위> <스레드 id>/<답 메시지 id> — <답 요지>`",
+                 "`답 반영 <범위> <스레드 id> — <요지>`",
+                 "# 1. 사용자가 이 워커에게 직접 물었으면", "# 2. gds6 `decision answer`",
+                 "# 비상 경로: 스케줄러에 닿지 않을 때만", "`(thread <th-id>)`"):
+        assert want in head, want
+    for name in ("milestone-scope-v2", "milestone-scheduler-v2"):
+        assert "milestone-worker-v2 머리 주석" in text(name), name
+        assert "# 조정자는 스케줄러다 (" not in text(name), name
 
 
-def test_a_decision_wait_is_posted_by_the_worker_with_the_thread_id_to_the_scheduler():
+def test_scope_and_scheduler_use_the_worker_defined_line_prefixes():
+    """claunch-gejaa (s1433 m-7f692f20): the mesh line formats are defined in
+    milestone-worker-v2; the scope run and the scheduler use the same prefixes."""
+    worker = text("milestone-worker-v2")
+    for p in MESH_LINES:
+        assert f"`{p} <범위>" in worker, p
+    scope = text("milestone-scope-v2")
+    for p in MESH_LINES:
+        assert f"`{p} ${{params.issue}}" in scope, p
+    dispatch = _prompt("milestone-scheduler-v2", "dispatch")
+    for p in MESH_LINES:
+        assert f"`{p} <범위>" in dispatch, p
+    # no older line shapes survive
+    for name in ("milestone-worker-v2", "milestone-scope-v2", "milestone-scheduler-v2"):
+        body = " ".join(text(name).split())
+        for old in ("USER ASK <범위> <th-id>", "USER ASK ${params.issue} <th-id>",
+                    "<주소> (thread <th-id>)`", "채택 승인 "):
+            assert old not in body, (name, old)
+
+
+def _ask_lines(name):
+    """Lines of a definition that name a thread-ask tool, outside the scheduler."""
+    return [ln for ln in text(name).splitlines() if any(t in ln for t in ASK_TOOLS)]
+
+
+def test_a_worker_is_told_to_ask_the_user_only_in_the_exceptions():
+    """Acceptance grep of claunch-gejaa: in the worker and scope definitions
+    every mention of thread_open, thread_ask or @user is a prohibition, the
+    scheduler's own card, or the unreachable-scheduler fallback."""
+    allowed = ("직접 묻지 않", "스케줄러", "비상 경로")
+    for name in ("milestone-worker-v2", "milestone-scope-v2"):
+        hits = _ask_lines(name)
+        assert hits, name
+        for ln in hits:
+            assert any(a in ln for a in allowed), (name, ln)
+    scope = _prompt("milestone-scope-v2", "design")
+    i = scope.index("· 사용자 요청은 스케줄러로(claunch-gejaa")
+    rule = scope[i:i + 900]
+    assert "이 워커는 thread_open·thread_ask·@user 로 사용자에게 직접 묻지 않는다" in rule
+    assert "milestone-worker-v2 머리 주석" in rule
+
+
+def test_a_decision_wait_goes_to_the_scheduler_without_a_thread():
     design = _prompt("milestone-scope-v2", "design")
     i = design.index("· 3(결정 대기)")
     part = design[i:design.index("· 2(연결 불가)")]
-    assert "이 워커가 사용자에게 스레드 메시지로 요청한다" in part
-    assert part.index("스레드 메시지로") < part.index("`결정 대기 ${params.issue} <주소> (thread <th-id>)`")
-    assert "다시 올리지 않는다" in part
-    assert "--clear` 를 부르고, 같은 스레드에 한 줄을 남긴다" in part
+    assert "`결정 대기 ${params.issue} <주소> — <질문 요지>`" in part
+    assert "사용자 스레드에 카드를 올리는 것은 스케줄러다" in part
+    assert "다시 보내지 않는다" in part
+    assert "--clear` 를 부른다" in part
 
 
 def test_a_refused_design_is_asked_by_the_scheduler_and_by_the_worker_only_as_fallback():
@@ -563,47 +632,45 @@ def test_a_refused_design_is_asked_by_the_scheduler_and_by_the_worker_only_as_fa
     assert "질문을 스레드에 올리는 것은 스케줄러다" in part
     assert "이 워커는 그 질문을 스레드에 올리지 않는다" in part
     assert "스케줄러에 닿지 않으면" in part and "`(thread <th-id>)`" in part
+    assert "milestone-worker-v2 의 비상 경로" in part
 
 
-def test_the_worker_asks_for_an_adoption_in_its_scope_thread():
+def test_the_worker_sends_an_adoption_to_the_scheduler():
     build = _prompt("milestone-scope-v2", "build")
     i = build.index("채택이고")
     part = build[i:i + 900]
-    for want in ("hold(by 이 세션)", "스레드 메시지", "작성 시각", "「(권장)」",
-                 "`USER ASK ${params.issue} <th-id> — 채택 <SHA...>`",
-                 "`채택 승인 ${params.issue} <SHA...> (thread <th-id>/<답 메시지 id>)`",
-                 "같은 스레드에 한 줄"):
+    for want in ("스케줄러에게 보낸다", "작성 시각", "「(권장)」",
+                 "`USER ASK ${params.issue} — 채택 <SHA...>`",
+                 "`claunch milestone adopt`", "`USER ANSWER`", "`답 반영`"):
         assert want in part, want
-    # human work names the same three items
-    for want in ("무엇이 필요한가(결정할 것 한 줄)", "어디서 누르는가(답하는 곳:",
-                 "이 범위의 열린 스레드가 있으면 그 스레드를 쓰고"):
-        assert want in build, want
-    worker = _prompt("milestone-worker-v2", "scope")
-    for want in ("`USER ASK <범위> <th-id> — <요지>`",
-                 "`결정 대기 <범위> <주소> (thread <th-id>)`",
-                 "기존 커밋 채택도 같은 순서로 이 워커가 묻는다",
-                 "터미널 출력이나 스케줄러 메시만으로 끝내지 않는다"):
-        assert want in worker, want
+    assert "hold(by 이 세션)" not in part
+    dispatch = _prompt("milestone-scheduler-v2", "dispatch")
+    adopt = dispatch[dispatch.index("· 채택 요청"):dispatch.index("· hold — ")]
+    for want in ("`USER ASK <범위> — 채택 <SHA...>`", "`claunch milestone adopt",
+                 "integrate 의 held 가 older 를 냈으면"):
+        assert want in adopt, want
 
 
-def test_the_scheduler_does_not_ask_again_what_a_worker_posted():
+def test_the_scheduler_posts_the_cards_once_and_prepares_the_gds6_answer():
     dispatch = _prompt("milestone-scheduler-v2", "dispatch")
     i = dispatch.index("사용자 요청은 스레드로(claunch-j6itv")
     rule = dispatch[i:dispatch.index("· 결정 질문 보고")]
-    for want in THREAD_RULE + ("워커가 이미 올렸다 — 이 세션은 다시 올리지 않고 기록(decision·hold)과 필요한 전달만 한다",
-                               "integrate 의 held 가 낸 older 채택",
-                               "마일스톤 단위 질문(설계 거절 뒤 새 설계·재사용"):
+    for want in THREAD_RULE + ("마일스톤의 사용자 카드는 이 세션 하나가 올린다",
+                               "thread_ask, 또는 @user 를 붙인 thread_reply",
+                               "카드는 그것 없이 선다",
+                               "`(thread <th-id>)` 가 있으면",
+                               "다시 올리지 않고"):
         assert want in rule, want
     j = dispatch.index("· 결정 질문 보고")
     decision = dispatch[j:dispatch.index("· 설계 거절 보고")]
-    assert "사용자에게 다시 올리지 않는다" in decision and "th-id 가 없으면" in decision
+    for want in ("`결정 대기 <범위> <설계 진행 화면 주소> — <질문 요지>`", "사람만 실행한다",
+                 "이 세션은 부르지 않는다", "shell_suggest", "「결정 답 옮기기」",
+                 "「결정 확인됨」"):
+        assert want in decision, want
     k = dispatch.index("· 설계 거절 보고")
     refused = dispatch[k:dispatch.index("· 채택 요청")]
     assert "마일스톤 단위 질문이라 이 세션이 올린다" in refused
     assert "「(권장)」" in refused
-    adopt = dispatch[dispatch.index("· 채택 요청"):dispatch.index("· hold — ")]
-    assert "이 세션은 다시 묻지 않는다" in adopt
-    assert "integrate 의 held 가 older 를 냈으면 th-id 가 없는 질문이다" in adopt
 
 
 def test_a_retry_exit_reruns_the_failed_round_once():

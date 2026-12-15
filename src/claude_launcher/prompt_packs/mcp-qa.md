@@ -7,6 +7,7 @@ check_default: true
 
 Put a question to the user as a record in your QA pane on the dashboard
 instead of asking in the terminal, where reminders and messages bury it.
+If your workflow names a coordinator, send to it instead of the user.
 
 - `qa_ask` files it (title, optional body and options; the pane opens itself).
 - `qa_update` rewrites it, `qa_close` settles it once acted on, `qa_delete`

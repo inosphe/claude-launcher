@@ -390,6 +390,8 @@ a row in its notification history, so the user sees it even when they are not
 watching this terminal. Text in the terminal does not. So when your work needs
 the user's action urgently, tell them in a thread.
 
+If your workflow names a coordinator, send to it instead of the user.
+
 Urgent means the work is stopped or something is at risk until a person acts,
 for example:
 
