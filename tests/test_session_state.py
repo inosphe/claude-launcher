@@ -546,3 +546,44 @@ def test_a_persons_ask_child_raises_no_stalled_notice(home):
     quiet = {"state": "person", "on": None}
     row = {"state": "person", "why": "a person's answer: ask:x"}
     assert ss.transition(quiet, row) is None
+
+
+def test_an_ask_a_person_handed_to_the_parent_is_not_a_persons(home, monkeypatch):
+    # ``to-parent`` (claunch-17ytf) puts the ask back in routing with the
+    # hand-over on record: the parent holds it, so the child is not a person's.
+    from claude_launcher.cflow2 import runtime
+
+    run = _ask_run(runtime.RES_ROUTING)
+    run["asks"][0]["handed"] = {"pending": True, "parent": "s1433", "by": "user"}
+    monkeypatch.setattr(runtime, "status", lambda **kw: run)
+    assert "person" not in ss._run_signals("w1", "/x")
+    run["asks"][0]["resolution"] = runtime.RES_ASKED
+    assert "person" not in ss._run_signals("w1", "/x")
+
+
+@pytest.mark.parametrize("probe", [
+    ["claunch", "gate", "plan-waiting"],
+    ["claunch", "gate", "plan-waiting", "--all-user", "--notify"],
+])
+def test_a_wait_on_the_plan_gate_reads_person(home, monkeypatch, probe):
+    from claude_launcher.cflow2 import runtime
+
+    monkeypatch.setattr(runtime, "status", lambda **kw: {
+        "status": "running", "tasks": [], "choices": [], "calls": [], "asks": [],
+        "waits": [{"instance": "round/item/plan-wait@1064", "node": "round/item/plan-wait",
+                   "kind": "wait", "probe": probe}]})
+    sig = ss._run_signals("w1", "/x")
+    assert sig["person"] == "plan:round/item/plan-wait@1064"
+    assert sig["run_waiting"] is True
+
+
+def test_a_wait_on_another_probe_is_not_a_persons(home, monkeypatch):
+    from claude_launcher.cflow2 import runtime
+
+    monkeypatch.setattr(runtime, "status", lambda **kw: {
+        "status": "running", "tasks": [], "choices": [], "calls": [], "asks": [],
+        "waits": [{"instance": "round/await-landing@9", "node": "round/await-landing",
+                   "kind": "wait", "probe": ["claunch", "gate", "landed"]}]})
+    sig = ss._run_signals("w1", "/x")
+    assert "person" not in sig
+    assert sig["run_waiting"] is True

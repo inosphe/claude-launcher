@@ -350,10 +350,20 @@ def _run_signals(name: str, cwd: str) -> Dict[str, Any]:
         # An ask every responder group ran out on falls to a person
         # (resolution "human"): the run waits on them, not on the session.
         # An ask still routed to agents, or one the driver approves itself
-        # ("self"), is not a person's (claunch-szhd4).
+        # ("self"), is not a person's (claunch-szhd4). An ask a person
+        # handed to the driver's parent is back in routing ("to-parent"),
+        # so it reads as the parent's, not the person's.
         for ask in payload.get("asks") or []:
             if ask.get("resolution") == runtime.RES_HUMAN:
                 out["person"] = "ask:" + str(ask.get("instance") or ask.get("node"))
+                break
+    if "person" not in out:
+        # A wait on the plan-waiting gate (plan-wait, closure-gate-precheck-
+        # wait): only the user's decision in the plan panel releases it --
+        # the same test the rail uses (``ir.is_plan_wait``).
+        for wait in payload.get("waits") or []:
+            if wait.get("kind") == "wait" and ir.is_plan_wait(wait):
+                out["person"] = "plan:" + str(wait.get("instance") or wait.get("node"))
                 break
     if payload.get("waits") or payload.get("waiting_window"):
         out["run_waiting"] = True
