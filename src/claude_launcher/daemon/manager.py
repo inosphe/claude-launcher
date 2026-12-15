@@ -1314,12 +1314,17 @@ class SessionManager:
         *exit* goes through since it was written; until now it was the one
         registry change that did not.
         """
-        # A delivery task cancelled before its first step cannot report back,
-        # so clear any wake-delivery count here: an ended session is not
-        # waking (claunch-dwde7 review).
-        self._wake_delivering.pop(session.sdef.name, None)
         if self.shutting_down:
             return
+        # A delivery task cancelled before its first step cannot report back,
+        # so clear any wake-delivery count here: an ended session is not
+        # waking (claunch-dwde7 review). The guard runs first because this
+        # funnel is also called on a bare stand-in without manager state
+        # (tests/test_basetemp_reaper.py, claunch-rsq1x); keep the lookup
+        # tolerant for the same reason.
+        waking = getattr(self, "_wake_delivering", None)
+        if waking is not None:
+            waking.pop(session.sdef.name, None)
         self._attribute_ending(session)
         # The record has left the running partition (it is exited by now);
         # a failure below moves it once more (claunch-tyuio).
