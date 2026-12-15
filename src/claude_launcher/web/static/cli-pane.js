@@ -96,7 +96,7 @@ function CliPaneModule(deps) {
       run.type = "button";
       run.title = "type this into this session's shell and press Enter";
       run.addEventListener("click", () => decide(item.id, "accept", row));
-      const dismiss = node("button", "cli-suggest-btn", "dismiss");
+      const dismiss = node("button", "cli-suggest-btn cli-suggest-dismiss", "dismiss");
       dismiss.type = "button";
       dismiss.title = "decline it — nothing is typed";
       dismiss.addEventListener("click", () => decide(item.id, "reject", row));

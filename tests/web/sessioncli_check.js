@@ -22,6 +22,13 @@ const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher", "web",
 const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8");
 const html = fs.readFileSync(path.join(STATIC, "index.html"), "utf8");
 const pane = fs.readFileSync(path.join(STATIC, "cli-pane.js"), "utf8");
+const css = fs.readFileSync(path.join(STATIC, "style.css"), "utf8");
+function cssRule(selector) {
+  const at = css.indexOf(selector + " {");
+  if (at < 0) return "";
+  const end = css.indexOf("}", at);
+  return css.slice(at, end + 1);
+}
 
 let failures = 0;
 function check(name, got, want) {
@@ -104,6 +111,26 @@ check("the one plural route is the header's shell rail",
       (src.match(/\/api\/shells/g) || []).length, 2);
 check("the CLI tab's socket handler no longer draws a suggestion frame",
       /msg\.type === "suggestions"/.test(src), false);
+
+/* The proposal row shows the command and its explanation on separate lines
+   and wraps long content instead of clipping it (claunch-2jukq). */
+const suggestRowCss = cssRule(".cli-suggest-row");
+const suggestTextCss = cssRule(".cli-suggest-text");
+const suggestWhyCss = cssRule(".cli-suggest-why");
+check("the proposal row lays command and text on separate grid rows",
+      /display:\s*grid/.test(suggestRowCss) &&
+      /grid-row:\s*1/.test(suggestTextCss) &&
+      /grid-row:\s*2/.test(suggestWhyCss), true);
+check("the command text wraps instead of clipping",
+      /white-space:\s*pre-wrap/.test(suggestTextCss) &&
+      /overflow-wrap:\s*anywhere/.test(suggestTextCss) &&
+      !/text-overflow:\s*ellipsis/.test(suggestTextCss) &&
+      !/white-space:\s*nowrap/.test(suggestTextCss), true);
+check("the explanation text wraps instead of clipping",
+      /white-space:\s*pre-wrap/.test(suggestWhyCss) &&
+      /overflow-wrap:\s*anywhere/.test(suggestWhyCss) &&
+      !/text-overflow:\s*ellipsis/.test(suggestWhyCss) &&
+      !/white-space:\s*nowrap/.test(suggestWhyCss), true);
 
 /* ---- 3. the pane itself, against a stub DOM and socket ------------------ */
 function node(tag) {
@@ -195,6 +222,8 @@ let rows = host.find("cli-suggest-row");
 check("the agent's proposal draws as a row", rows.length, 1);
 check("the row shows the exact text", rows[0].find("cli-suggest-text")[0].text, "make test");
 check("the row shows why", rows[0].find("cli-suggest-why")[0].text, "verify");
+check("the dismiss button carries its grid cell class",
+      rows[0].find("cli-suggest-dismiss").length, 1);
 
 const run = rows[0].find("cli-suggest-run")[0];
 check("the run button is the session's accept route",
