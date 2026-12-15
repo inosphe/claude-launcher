@@ -24,7 +24,7 @@ _EPOCH = {"epoch": {"type": "integer",
 
 INSTRUCTIONS = """\
 VMs (vm_* tools): ask for access with vm_request; the user approves. Guidance:
-prompt pack 'mcp-vm' (load it on demand, see Prompt packs).
+prompt pack 'mcp-vm'.
 """
 
 TOOLS = [
