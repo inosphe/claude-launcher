@@ -357,6 +357,21 @@ def _run_signals(name: str, cwd: str) -> Dict[str, Any]:
             if ask.get("resolution") == runtime.RES_HUMAN:
                 out["person"] = "ask:" + str(ask.get("instance") or ask.get("node"))
                 break
+    if "person" not in out and status == runtime.ST_WAITING:
+        # waiting_approval means a hold only a person releases is open
+        # (``runtime._sync_waiting``): a loop or visit limit, a halt, or the
+        # human ask above. Name the first hold the status lists; the run's
+        # ``reason`` stands in when it lists none.
+        held = [("loop", x) for x in payload.get("loop_limits") or []] \
+            + [("visit", x) for x in payload.get("visit_limits") or []] \
+            + [("halt", x) for x in payload.get("halted") or []]
+        if held:
+            kind, x = held[0]
+            what = x.get("instance") or x.get("node") or x.get("monitor") \
+                if isinstance(x, dict) else x
+            out["person"] = f"hold:{kind} {what}"
+        else:
+            out["person"] = "hold:" + str(payload.get("reason") or status)
     if "person" not in out:
         # A wait on the plan-waiting gate (plan-wait, closure-gate-precheck-
         # wait): only the user's decision in the plan panel releases it --

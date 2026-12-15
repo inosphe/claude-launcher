@@ -515,7 +515,10 @@ def _ask_run(resolution):
     no choice, no wait -- one ask whose responders are exhausted or not."""
     from claude_launcher.cflow2 import runtime
 
-    return {"status": runtime.ST_WAITING, "tasks": [], "choices": [], "calls": [],
+    # The run is waiting_approval only while the ask is a person's
+    # (runtime._sync_waiting); routed to agents it keeps running.
+    status = runtime.ST_WAITING if resolution == runtime.RES_HUMAN else "running"
+    return {"status": status, "tasks": [], "choices": [], "calls": [],
             "asks": [{"instance": "round/land/landing-review-leader@233",
                       "node": "round/land/landing-review-leader",
                       "resolution": resolution}]}
@@ -587,3 +590,26 @@ def test_a_wait_on_another_probe_is_not_a_persons(home, monkeypatch):
     sig = ss._run_signals("w1", "/x")
     assert "person" not in sig
     assert sig["run_waiting"] is True
+
+
+@pytest.mark.parametrize("extra, named", [
+    ({"loop_limits": [{"instance": "round/recheck@40", "node": "round/recheck"}]},
+     "hold:loop round/recheck@40"),
+    ({"visit_limits": [{"instance": "round/land@7", "node": "round/land"}]},
+     "hold:visit round/land@7"),
+    ({"halted": ["budget"], "reason": "halt"}, "hold:halt budget"),
+    ({"reason": "loop_limit"}, "hold:loop_limit"),
+])
+def test_a_run_held_for_a_person_reads_person_not_stalled(home, monkeypatch, extra, named):
+    # waiting_approval is only ever a hold a person releases (runtime._sync_waiting),
+    # so a quiet session there is the person's, not stalled (review m-aee85835).
+    from claude_launcher.cflow2 import runtime
+
+    run = {"status": runtime.ST_WAITING, "tasks": [], "choices": [], "calls": [],
+           "asks": [], "waits": [], **extra}
+    monkeypatch.setattr(runtime, "status", lambda **kw: run)
+    sig = ss._run_signals("w1", "/x")
+    assert sig["person"] == named
+    manager = _Manager(w1=_Sess("w1", quiet=5000))
+    row = ss.summarize(_app(manager), "w1", run=lambda n, c: sig)
+    assert row["state"] == "person"
