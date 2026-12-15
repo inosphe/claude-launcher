@@ -326,7 +326,7 @@ def _stall_after() -> float:
 
 
 def _run_signals(name: str, cwd: str) -> Dict[str, Any]:
-    """What the session's cflow v2 run says: a user's choice, a wait, done."""
+    """What the session's cflow v2 run says: a person's choice or ask, a wait, done."""
     if not cwd:
         return {}
     try:
@@ -346,6 +346,40 @@ def _run_signals(name: str, cwd: str) -> Dict[str, Any]:
         if ir.CHOOSER_USER in set(choice.get("choosers") or [choice.get("chooser")]):
             out["person"] = "choice:" + str(choice.get("instance") or choice.get("node"))
             break
+    if "person" not in out:
+        # An ask every responder group ran out on falls to a person
+        # (resolution "human"): the run waits on them, not on the session.
+        # An ask still routed to agents, or one the driver approves itself
+        # ("self"), is not a person's (claunch-szhd4). An ask a person
+        # handed to the driver's parent is back in routing ("to-parent"),
+        # so it reads as the parent's, not the person's.
+        for ask in payload.get("asks") or []:
+            if ask.get("resolution") == runtime.RES_HUMAN:
+                out["person"] = "ask:" + str(ask.get("instance") or ask.get("node"))
+                break
+    if "person" not in out and status == runtime.ST_WAITING:
+        # waiting_approval means a hold only a person releases is open
+        # (``runtime._sync_waiting``): a loop or visit limit, a halt, or the
+        # human ask above. Name the first hold the status lists; the run's
+        # ``reason`` stands in when it lists none.
+        held = [("loop", x) for x in payload.get("loop_limits") or []] \
+            + [("visit", x) for x in payload.get("visit_limits") or []] \
+            + [("halt", x) for x in payload.get("halted") or []]
+        if held:
+            kind, x = held[0]
+            what = x.get("instance") or x.get("node") or x.get("monitor") \
+                if isinstance(x, dict) else x
+            out["person"] = f"hold:{kind} {what}"
+        else:
+            out["person"] = "hold:" + str(payload.get("reason") or status)
+    if "person" not in out:
+        # A wait on the plan-waiting gate (plan-wait, closure-gate-precheck-
+        # wait): only the user's decision in the plan panel releases it --
+        # the same test the rail uses (``ir.is_plan_wait``).
+        for wait in payload.get("waits") or []:
+            if wait.get("kind") == "wait" and ir.is_plan_wait(wait):
+                out["person"] = "plan:" + str(wait.get("instance") or wait.get("node"))
+                break
     if payload.get("waits") or payload.get("waiting_window"):
         out["run_waiting"] = True
     try:
@@ -441,7 +475,7 @@ def summarize(app, name: str, *, run: Optional[Callable[[str, str], dict]] = Non
     run_sig = (run or _run_signals)(name, cwd) or {}
     if run_sig.get("person"):
         signals["person"] = True
-        why.append("user's choice " + str(run_sig["person"]))
+        why.append("a person's answer: " + str(run_sig["person"]))
     signals["run_waiting"] = bool(run_sig.get("run_waiting"))
     signals["run_finished"] = bool(run_sig.get("run_finished"))
     run_on_driver = bool(run_sig.get("run_on_driver"))
