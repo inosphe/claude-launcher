@@ -50,6 +50,7 @@ import os
 import stat
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -332,13 +333,17 @@ def _removing(path: Path) -> Optional[dict]:
     return data if isinstance(data, dict) else None
 
 
-def _mark_removing(path: Path, session: str) -> None:
+def _mark_removing(path: Path, session: str, force: bool) -> None:
+    """Record the first attempt: when, by whom, whether forced. Written only
+    once the checks passed (I11, or ``force``) and just before the first
+    file is deleted, so a checkout kept for its changes never carries one."""
     admin = _admin(path)
     if admin is None:
         return
     try:
-        (admin / REMOVING).write_text(json.dumps({"session": session, "at": time.time()}),
-                                      encoding="utf-8")
+        (admin / REMOVING).write_text(json.dumps({
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "session": session, "force": force}), encoding="utf-8")
     except OSError:
         pass
 
@@ -411,7 +416,10 @@ def remove(root, path, *, session: Optional[str] = None, explicit: bool = False,
     # A removal that began and left files (partial) has deleted tracked
     # files and perhaps the .gitignore: its changes were judged before the
     # first attempt, and judging them again would keep it for ever.
-    resumed = _removing(path) is not None
+    # Only the change check is skipped: ownership above, and the link test,
+    # link removal and boundary check of the walk below, run again as ever.
+    first = _removing(path)
+    resumed = first is not None
     tracked, changed, error = ([], [], "") if resumed else unsaved(path)
     discarded = {"tracked": tracked, "untracked": changed} if force else None
     if error and not force:
@@ -432,12 +440,14 @@ def remove(root, path, *, session: Optional[str] = None, explicit: bool = False,
     def done(answer: dict) -> dict:
         if discarded is not None:
             answer["discarded"] = discarded
+        if first is not None:
+            answer["resumed"] = first  # the first attempt: at, session, force
         return answer
 
     if dry_run:
         return done(_answer(root, path, REMOVED, dry_run=True, owner=owner))
     if not resumed:
-        _mark_removing(path, me)
+        _mark_removing(path, me, force)
     left, link_paths, outside = _delete_checkout(path)
     if outside:
         return done(kept(f"stopped: {outside} resolves outside the checkout", OUTSIDE, left=left,

@@ -655,6 +655,11 @@ def _cmd_remove(args: argparse.Namespace) -> int:
         word = {"removed": "would remove" if args.dry_run else "removed",
                 "partial": "partial", "kept": "kept"}[done["state"]]
         print(f"{word} {done['path']}" + (f": {done['reason']}" if done["reason"] else ""))
+        first = done.get("resumed")
+        if first:
+            print(f"  resumed a removal begun {first.get('at', '?')} by "
+                  f"{first.get('session') or '?'}{' (force)' if first.get('force') else ''}: "
+                  "its change check is not repeated")
         for link in done["links"]:
             print(f"  link removed (its target untouched): {link}")
         for left in done["left"]:

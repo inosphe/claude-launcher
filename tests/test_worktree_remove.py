@@ -155,30 +155,90 @@ def test_temp_untracked_cleanup_removes_the_junction_itself(repo, source, links_
     _survived(source)
 
 
-def test_a_partial_removal_run_again_keeps_the_target(repo, source, links_on, monkeypatch):
-    wt = worktree.create(repo, "partial").path
-    _ignored_junction(wt, source)
-    held = wt / "build" / "held.bin"
-    held.write_text("x", encoding="utf-8")
+def _hold(monkeypatch, name):
+    """``os.unlink`` of files named ``name`` fails, as a held file does;
+    answers the function that lets go."""
     real_unlink = os.unlink
 
     def busy(p, *a, **kw):
-        if str(p).endswith("held.bin"):
+        if os.path.basename(str(p)) == name:
             raise PermissionError(13, "held by another process", str(p))
         return real_unlink(p, *a, **kw)
 
     monkeypatch.setattr(worktree_remove.os, "unlink", busy)
     monkeypatch.setattr(worktree_remove.os, "chmod", lambda *a, **kw: None)
+    return lambda: monkeypatch.setattr(worktree_remove.os, "unlink", real_unlink)
+
+
+def _marker(wt: Path):
+    admin = worktree._admin_dir(wt)
+    path = admin / worktree_remove.REMOVING
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def test_a_partial_removal_run_again_keeps_the_target(repo, source, links_on, monkeypatch):
+    wt = worktree.create(repo, "partial").path
+    _ignored_junction(wt, source)
+    (wt / "build" / "held.bin").write_text("x", encoding="utf-8")
+    let_go = _hold(monkeypatch, "held.bin")
     first = worktree_remove.remove(repo, wt)
-    assert first["state"] == "partial"
+    assert first["state"] == "partial" and "resumed" not in first
     assert first["left"] and first["left"][0].endswith("held.bin")
     assert "partial" in git("worktree", "list", cwd=repo)  # still registered
     _survived(source)
-    monkeypatch.setattr(worktree_remove.os, "unlink", real_unlink)
+    mark = _marker(wt)
+    assert mark["session"] == "w1" and mark["force"] is False and mark["at"]
+    # The first pass deleted tracked files and the .gitignore: a second change
+    # check would keep the checkout for ever, so the rerun skips only that --
+    # and a link that appeared since is still removed as itself.
+    assert not (wt / "a.txt").exists() and not (wt / ".gitignore").exists()
+    junction(source, wt / "build" / "again")
+    let_go()
     second = worktree_remove.remove(repo, wt)
     assert second["state"] == "removed", second
+    assert second["resumed"] == mark
+    assert [Path(p).name for p in second["links"]] == ["again"]
     assert not os.path.lexists(wt)
     _survived(source)
+
+
+def test_a_rerun_still_stops_at_the_boundary(repo, source, links_on, monkeypatch):
+    """(b) the marker skips the change check, never the walk's guards."""
+    wt = worktree.create(repo, "rerun").path
+    (wt / "build").mkdir()
+    (wt / "build" / "held.bin").write_text("x", encoding="utf-8")
+    let_go = _hold(monkeypatch, "held.bin")
+    assert worktree_remove.remove(repo, wt)["state"] == "partial"
+    let_go()
+    junction(source, wt / "build" / "shared")
+    real = links.classify
+    monkeypatch.setattr(worktree_remove.links, "classify",
+                        lambda p, st=None: links.DIR if real(p, st) == links.DIR_LINK
+                        else real(p, st))
+    done = worktree_remove.remove(repo, wt)
+    assert done["code"] == worktree_remove.OUTSIDE and done["resumed"]
+    _survived(source)
+
+
+def test_the_marker_is_written_only_after_the_checks_pass(repo, monkeypatch):
+    """(a) a checkout kept for its changes, a dry run, and one kept for its
+    owner carry no marker; a forced removal records that it was forced."""
+    wt = worktree.create(repo, "marked").path
+    (wt / "a.txt").write_text("edited\n", encoding="utf-8")
+    assert worktree_remove.remove(repo, wt)["code"] == worktree_remove.CHANGES
+    assert worktree_remove.remove(repo, wt, explicit=True, force=True,
+                                  dry_run=True)["dry_run"]
+    assert worktree_remove.remove(repo, wt, session="w2")["code"] == worktree_remove.OWNER
+    assert _marker(wt) is None
+    (wt / "build").mkdir()
+    (wt / "build" / "held.bin").write_text("x", encoding="utf-8")
+    let_go = _hold(monkeypatch, "held.bin")
+    forced = worktree_remove.remove(repo, wt, explicit=True, force=True)
+    assert forced["state"] == "partial" and forced["discarded"]["tracked"] == ["a.txt"]
+    assert _marker(wt)["force"] is True
+    let_go()
+    again = worktree_remove.remove(repo, wt)
+    assert again["state"] == "removed" and again["resumed"]["force"] is True
 
 
 @pytest.mark.skipif(not WINDOWS, reason="MAX_PATH is a Windows limit")
