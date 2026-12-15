@@ -33,8 +33,8 @@ holds wins):
 ``on`` is ``{"kind", "id", "target"}``: what the session waits on, declared
 with the ``on`` MCP tool or implied by a window request it made. ``target``
 is ``live``, ``gone`` (the daemon looked and the target is not there any
-more) or ``unknown`` (no resolver for this kind yet: ``thread`` and
-``gds6`` wait on claunch-hco3e.1).
+more) or ``unknown`` (the look failed: a gds6 decision the resolver could
+not read stays ``unknown``, claunch-hco3e.1).
 
 Declarations are kept in one file under the daemon directory so a restart
 keeps them (a session waiting on an issue hold is still waiting on it after
@@ -252,11 +252,65 @@ def resolve(app, on: Dict[str, str], *, cwd: str = "") -> str:
                 return GONE
         if kind == "issue":
             return _issue_target(ident, cwd)
+        if kind == "thread":
+            return _thread_target(app, ident)
+        if kind == "gds6":
+            return _gds6_target(app, ident)
     except Exception:
         log.debug("session_state: resolving %s failed", on, exc_info=True)
         return UNKNOWN
-    # thread and gds6: no resolver yet (claunch-hco3e.1).
     return UNKNOWN
+
+
+def _thread_target(app, tid: str) -> str:
+    """``gone`` when the thread store has no such thread or it is closed."""
+    threads = app.get("threads") if hasattr(app, "get") else None
+    if threads is None:
+        return UNKNOWN
+    from ..threads.store import NotFound
+    try:
+        row = threads.get(tid)
+    except NotFound:
+        return GONE
+    return GONE if str((row or {}).get("status") or "") == "closed" else LIVE
+
+
+#: Seconds one gds6 look may take; past it the target stays ``unknown``.
+GDS6_BUDGET = 5.0
+_gds6_cache: Dict[str, tuple] = {}
+
+
+def _gds6_target(app, ident: str) -> str:
+    """A gds6 decision through the thread-card resolver (claunch-gi2ru).
+
+    ``live`` while the decision is open or proposing, ``gone`` once it is
+    answered or closed. A card gds6 did not serve (unreachable, refused,
+    timed out) leaves the target ``unknown``: the resolver does not tell a
+    deleted decision from a failed read, and a wrong ``gone`` would tell
+    the parent its child is stalled."""
+    hit = _gds6_cache.get(ident)
+    now = time.monotonic()
+    if hit and now - hit[0] < ISSUE_TTL:
+        return hit[1]
+    from .. import thread_cards, thread_cards_gds6
+    token = ident if ident.startswith("gds6:") else f"gds6:{ident}"
+    try:
+        ref = thread_cards_gds6.parse_token(token)
+    except thread_cards.EmbedError:
+        return UNKNOWN
+    if ref is None:
+        return UNKNOWN
+    ctx = thread_cards.ReadContext(app, app.get("threads") if hasattr(app, "get") else None, "")
+    cards = thread_cards_gds6.resolve(ctx, [ref], budget=GDS6_BUDGET)
+    card = cards[0] if cards else {}
+    verdict = UNKNOWN
+    if card.get("status") == "ok":
+        # The card keeps the decision's state at its top level; its "gds6"
+        # key holds only the reference (thread_cards_gds6.card_of).
+        state = str(card.get("state") or "")
+        verdict = GONE if state in ("answered", "closed") else LIVE
+    _gds6_cache[ident] = (now, verdict)
+    return verdict
 
 
 # --------------------------------------------------------------------------- #
