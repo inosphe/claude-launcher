@@ -294,6 +294,15 @@ def _run_signals(name: str, cwd: str) -> Dict[str, Any]:
             break
     if payload.get("waits") or payload.get("waiting_window"):
         out["run_waiting"] = True
+    try:
+        from .cflow2_clock import _stall_identity
+
+        if _stall_identity(payload):
+            # A task, choice or delegation waits on this session: cflow2's
+            # child-stalled notice covers that wait (it names the node).
+            out["run_on_driver"] = True
+    except Exception:
+        log.debug("session_state: reading %s's run tasks failed", name, exc_info=True)
     return out
 
 
@@ -347,8 +356,17 @@ def summarize(app, name: str, *, run: Optional[Callable[[str, str], dict]] = Non
             signals["busy"] = status == "busy"
         except Exception:
             status = None
+        # The quiet time is the one the idle hold measures: no meaningful
+        # screen change, keystroke or visit. ``last_output_at`` moves on every
+        # byte, and the TUI repaints a spinner and an elapsed-time counter
+        # while it waits, so a session judged on it never reads stalled.
         last = _epoch(getattr(sess, "last_output_at", None))
-        if last is not None:
+        if callable(getattr(sess, "quiet_for", None)):
+            try:
+                signals["quiet_for"] = float(sess.quiet_for())
+            except Exception:
+                log.debug("session_state: quiet_for(%s) failed", name, exc_info=True)
+        elif last is not None:
             signals["quiet_for"] = max(0.0, now - last)
         elif callable(getattr(sess, "idle_since", None)):
             idle = sess.idle_since()
@@ -372,6 +390,7 @@ def summarize(app, name: str, *, run: Optional[Callable[[str, str], dict]] = Non
         why.append("user's choice " + str(run_sig["person"]))
     signals["run_waiting"] = bool(run_sig.get("run_waiting"))
     signals["run_finished"] = bool(run_sig.get("run_finished"))
+    run_on_driver = bool(run_sig.get("run_on_driver"))
     window = app.get("window") if hasattr(app, "get") else None
     if window is not None:
         held = [h for h in list(getattr(window, "_holders", [])) if h.get("session") == name]
@@ -400,7 +419,10 @@ def summarize(app, name: str, *, run: Optional[Callable[[str, str], dict]] = Non
         return None
     if state == STALLED and signals.get("quiet_for") is not None:
         why.append(f"no output for {int(signals['quiet_for'])} s")
-    return {"state": state, "on": on, "why": "; ".join(why)}
+    row = {"state": state, "on": on, "why": "; ".join(why)}
+    if run_on_driver:
+        row["run_on_driver"] = True
+    return row
 
 
 class Cache:
@@ -509,13 +531,17 @@ def transition(old: Optional[dict], new: Optional[dict]) -> Optional[str]:
     first sight (a daemon restart), when a declared target is already gone.
     A child that waits or runs a job is never reported stalled: those
     states are judged before stalled, so it cannot read stalled at all.
+    Nor is one whose cflow v2 run has a task waiting on it
+    (``run_on_driver``): cflow2_clock's child-stalled notice is the one
+    told about that wait, and two notices for one quiet child is noise.
     """
     if new is None:
         return None
     state = new.get("state")
     old_state = (old or {}).get("state")
     if state in ALERT_STATES and state != old_state:
-        return state
+        if not (state == STALLED and new.get("run_on_driver")):
+            return state
     on = new.get("on") or {}
     if on.get("target") == GONE:
         prev = (old or {}).get("on") or {}
@@ -568,6 +594,27 @@ class StateClock:
             if isinstance(row, dict)
         }
         self._task = None
+
+    def session_exited(self, session) -> None:
+        """``manager.exit_hooks`` entry: an ended session's declaration goes,
+        so a later session of the same name does not wait on it.
+
+        A failed, paused or held record keeps it -- the process is meant to
+        come back to the same wait (the board keeps its issue in_progress
+        for the same reason); :meth:`session_settled` drops it once a person
+        ends the record. A daemon restart runs no exit hook (the manager's
+        exit funnel returns while it shuts down), so declarations outlive
+        restarts as before."""
+        if getattr(session, "failed_at", None) or getattr(session, "paused_at", None) \
+                or getattr(session, "held_at", None):
+            return
+        self.session_settled(session)
+
+    def session_settled(self, session) -> None:
+        """``manager.settle_hooks`` entry: the record ended for good."""
+        name = getattr(getattr(session, "sdef", None), "name", "") or ""
+        if name:
+            forget(name)
 
     def _names(self):
         manager = self.app["manager"]

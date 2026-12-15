@@ -820,6 +820,8 @@ async def _serve(
     from . import session_state
 
     session_state_clock = session_state.StateClock(app)
+    manager.exit_hooks.append(session_state_clock.session_exited)
+    manager.settle_hooks.append(session_state_clock.session_settled)
     session_state_clock.start()
     # Ends the window's holders at 90% memory in use (claunch-yl2gy).
     from . import memory_guard

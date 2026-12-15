@@ -273,6 +273,97 @@ def test_a_restart_compares_against_what_the_last_daemon_saw(home):
 
 
 # --------------------------------------------------------------------------- #
+# review (CHANGES REQUESTED @ 83019a474): the quiet time, one notice, forget
+# --------------------------------------------------------------------------- #
+class _Animated(_Sess):
+    """A stand-in carrying the real ``Session.quiet_for`` and a real tracker
+    that has watched a spinner repaint one row for ``quiet`` seconds."""
+
+    from claude_launcher.daemon.session import Session as _Session
+
+    quiet_for = _Session.quiet_for
+
+    def __init__(self, name, *, parent="", quiet=2000.0):
+        from claude_launcher.daemon.idle import IdleTracker
+
+        super().__init__(name, parent=parent)   # last output: just now
+        now = time.monotonic()
+        self._started_mono = now - quiet
+        self._last_human_input = 0.0
+        self._last_visit_mono = 0.0
+        self.tracker = IdleTracker()
+        t, frame = self._started_mono, 0
+        while t <= now:
+            # row 0 is the spinner, rows 1-2 the screen that does not move
+            self.tracker.sample((frame, 11, 12), t)
+            frame += 1
+            t += 5.0
+
+
+def test_a_spinning_tui_with_fresh_output_still_reads_stalled(home):
+    sess = _Animated("w1", quiet=2000.0)
+    assert time.time() - ss._epoch(sess.last_output_at) < 5   # raw output is fresh
+    assert sess.quiet_for() > 900
+    row = ss.summarize(_app(_Manager(w1=sess)), "w1", run=_none_run)
+    assert row["state"] == "stalled"
+    # and a screen that changed a moment ago is working
+    busy = _Animated("w2", quiet=30.0)
+    assert ss.summarize(_app(_Manager(w2=busy)), "w2", run=_none_run)["state"] == "working"
+
+
+def test_a_child_whose_run_waits_on_it_is_left_to_cflow2s_notice(home, monkeypatch):
+    working = {"state": "working", "on": None}
+    assert ss.transition(working, {"state": "stalled", "run_on_driver": True}) is None
+    assert ss.transition(working, {"state": "error", "run_on_driver": True}) == "error"
+    # the run reader sees a task on the driver
+    from claude_launcher.cflow2 import runtime
+
+    monkeypatch.setattr(runtime, "status", lambda **kw: {
+        "status": "running", "tasks": [{"instance": "work@1"}], "calls": []})
+    assert ss._run_signals("w1", "/x")["run_on_driver"] is True
+    monkeypatch.setattr(runtime, "status", lambda **kw: {
+        "status": "running", "tasks": [{"instance": "work@1"}],
+        "calls": [{"instance": "work@1", "status": runtime.CALL_OPEN}]})
+    assert "run_on_driver" not in ss._run_signals("w1", "/x")
+    # the clock: stalled shows, nobody is told by it
+    lead = _Sess("lead", busy=True)
+    w1 = _Sess("w1", parent="lead", quiet=5000)
+    app = _app(_Manager(lead=lead, w1=w1))
+    clock = ss.StateClock(app, summarize_fn=lambda a, n: ss.summarize(
+        a, n, run=lambda name, cwd: {"run_on_driver": name == "w1"}))
+    assert clock.scan() == []
+    assert ss.latest_state("w1") == "stalled"
+
+
+def test_an_ended_session_forgets_its_declaration(home):
+    clock = ss.StateClock(_app(_Manager()))
+    ss.declare("w1", "issue:claunch-x")
+    ss.declare("w2", "issue:claunch-y")
+    ss.declare("w3", "issue:claunch-z")
+    held = SimpleNamespace(sdef=SimpleNamespace(name="w2"), held_at="t",
+                           failed_at=None, paused_at=None)
+    failed = SimpleNamespace(sdef=SimpleNamespace(name="w3"), held_at=None,
+                             failed_at="t", paused_at=None)
+    clock.session_exited(SimpleNamespace(sdef=SimpleNamespace(name="w1")))
+    clock.session_exited(held)
+    clock.session_exited(failed)
+    assert ss.declared("w1") is None
+    assert ss.declared("w2") is not None and ss.declared("w3") is not None
+    clock.session_settled(failed)
+    assert ss.declared("w3") is None
+
+
+def test_the_daemon_registers_the_forget_hooks():
+    import inspect
+
+    from claude_launcher.daemon import __main__ as main
+
+    src = inspect.getsource(main)
+    assert "exit_hooks.append(session_state_clock.session_exited)" in src
+    assert "settle_hooks.append(session_state_clock.session_settled)" in src
+
+
+# --------------------------------------------------------------------------- #
 # the API: children and the rail read the same value
 # --------------------------------------------------------------------------- #
 @pytest.fixture
