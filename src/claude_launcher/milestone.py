@@ -3541,13 +3541,19 @@ def _older_than_assignment(board, scope: str, worktree: str, head: str,
     return out
 
 
-def direct_outside(board, scope: str, repo: str, base: str, result: str) -> List[str]:
-    """The files the result ``base..result`` changes that ``scope``'s
+def direct_outside(board, scope: str, repo: str, head: str, result: str) -> List[str]:
+    """The files the result changes (``head...result``: from the merge-base
+    of the integration branch's tip ``head`` and ``result``) that ``scope``'s
     allowlist (:func:`allowlist_of`) does not cover. Used for a direct scope,
     whose allowlist is the files its request named. :func:`integrate` warns
-    about them and stops only for :func:`_outside_stops` (claunch-5yo74)."""
+    about them and stops only for :func:`_outside_stops` (claunch-5yo74).
+
+    The diff starts at the tip, not at the scope's base: a worker that merged
+    the integration branch carries the other scopes' results landed since its
+    base, and ``base...result`` counted those as its own (claunch-a3isj). A
+    worker that did not merge it has the base as that merge-base, as before."""
     allow = allowlist_of(board, scope)
-    names = _git(repo, "diff", "--name-only", f"{base}...{result}").stdout.split("\n")
+    names = _git(repo, "diff", "--name-only", f"{head}...{result}").stdout.split("\n")
     return [p for p in (_path(n) for n in names) if p
             and not any(_covers(p, e) for e in allow)]
 
@@ -3875,10 +3881,10 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
         # A direct scope has no planner packet: the files the request named
         # (its DESIGN direct line) and its OUTSIDE ALLOWLIST records are the
         # allowlist, and a result reaching past them fails like a candidate.
-        out = direct_outside(board, scope, worktree, base_full, worker_full)
+        out = direct_outside(board, scope, worktree, head, worker_full)
         stops = _outside_stops(board, name, scope, out) if out else []
         if stops:
-            detail = (f"@ {base_full[:12]}..{worker_full[:12]}: scope:direct result "
+            detail = (f"@ {head[:12]}...{worker_full[:12]}: scope:direct result "
                       f"touches files outside its allowlist that it may not edit: "
                       f"{'; '.join(s['path'] + ' (' + s['why'] + ')' for s in stops)} "
                       f"(claunch milestone outside {scope} --paths ... checks them)")
@@ -3889,7 +3895,7 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
         # warning on the board and in the result, the merge goes on.
         out_files = out
         outside_warning = (f"{OUTSIDE_WARNING}: {', '.join(out)} @ "
-                           f"{base_full[:12]}..{worker_full[:12]} — "
+                           f"{head[:12]}...{worker_full[:12]} — "
                            "not in the scope's allowlist, no excluded glob or other "
                            "scope's allowlist covers them (integrate)") if out else ""
 

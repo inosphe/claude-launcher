@@ -2593,6 +2593,63 @@ def test_a_direct_result_in_another_scopes_allowlist_still_fails(repo):
     assert not any(t.startswith("OUTSIDE WARNING") for t in b.rows["s1"]["comments"])
 
 
+def _worker_merges_the_integration_branch(repo, *others):
+    """Another scope's result lands on the integration branch (``others``
+    on top of c.txt), and the worker merges that tip before it reports: the
+    worker's own change is still b.txt alone."""
+    for name in others:
+        commit(repo["wt"], name, f"another scope adds {name}")
+    git(repo["main"], "checkout", "-q", "worker")
+    git(repo["main"], "merge", "-q", "--no-edit", "milestone/shelter-M1")
+    repo["worker"] = git(repo["main"], "rev-parse", "HEAD")
+    git(repo["main"], "checkout", "-q", "master")
+
+
+def test_a_direct_scope_does_not_count_the_integration_branch_it_merged(repo):
+    """claunch-a3isj: the worker merged the integration branch, which by then
+    held other scopes' results (c.txt, d.txt). Only b.txt is the scope's own
+    change; c.txt, in live s2's allowlist, is no stop and d.txt no warning."""
+    _worker_merges_the_integration_branch(repo, "d.txt")
+    b = milestone_board(planner={**PLANNER, "excluded_globs": "none"})
+    _direct_s1(b, "b.txt")
+    milestone.assign(b, NAME, "s1", "w1", concurrency=2)
+    milestone.assign(b, NAME, "s2", "w2", concurrency=2)
+    b.comment("s2", "DESIGN run.a @ " + "a" * 40 + "\n허용 파일: c.txt")
+    out = _integrate(b, repo, _py("pass"))
+    assert out["result"] == "merged", out
+    assert "outside_warning" not in out
+    assert not any(t.startswith("OUTSIDE WARNING") for t in b.rows["s1"]["comments"])
+
+
+def test_a_direct_scope_that_merged_the_integration_branch_still_meets_its_allowlist(repo):
+    """The same merged worker, with b.txt outside its allowlist: b.txt -- its
+    own change -- is the one file outside, and the integration branch's
+    files are not."""
+    _worker_merges_the_integration_branch(repo, "d.txt")
+    b = milestone_board(planner={**PLANNER, "excluded_globs": "b.*"})
+    _direct_s1(b, "e.txt")
+    milestone.assign(b, NAME, "s1", "w1")
+    out = _integrate(b, repo, _py("pass"))
+    assert out["result"] == "failed" and out["stage"] == "allowlist"
+    assert out["outside"] == ["b.txt"]
+
+
+def test_a_direct_result_already_partly_on_the_tip_counts_only_the_rest(repo):
+    """An earlier result W0 (b.txt) of the scope is already on the
+    integration branch, and the scope comes back with W = W0 + e.txt: the
+    diff from the tip is e.txt alone -- b.txt was checked when W0 merged."""
+    git(repo["wt"], "merge", "-q", "--no-ff", "--no-edit", repo["worker"])
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    git(repo["main"], "checkout", "-q", "worker")
+    w = commit(repo["main"], "e.txt", "worker adds e")
+    git(repo["main"], "checkout", "-q", "master")
+    b = milestone_board()
+    _direct_s1(b, "c.txt")
+    assert milestone.direct_outside(b, "s1", str(repo["main"]), head, w) == ["e.txt"]
+    assert milestone.direct_outside(b, "s1", str(repo["main"]), repo["base"], w) \
+        == ["b.txt", "e.txt"]
+
+
 def test_a_direct_scope_goes_through_the_same_candidate_test(repo):
     """Inside its files, a direct result meets the same merge candidate test
     as any scope: the merge of b and c fails BOTH_FAIL and nothing moves."""
