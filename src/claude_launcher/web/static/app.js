@@ -80917,6 +80917,13 @@ function noticeHeadCursorPaint() {
     btn.classList.toggle("hidden", cards.length === 0);
     btn.disabled = cards.length < 2;
   }
+  // « » (claunch-azo1l) do not wrap, so each is dead at its own end: « on
+  // the first card, » on the last. Gone at zero cards like the arrows.
+  for (const [btn, end] of [[$("notice-head-first"), 1], [$("notice-head-last"), cards.length]]) {
+    if (!btn || !btn.classList) continue;
+    btn.classList.toggle("hidden", cards.length === 0);
+    btn.disabled = cards.length < 2 || i === end;
+  }
 }
 
 /* The phone's notice line (claunch-u7mcb B; user th-45d639:
@@ -81237,6 +81244,15 @@ function noticeHeadWire() {
     btn.addEventListener("click", (ev) => {
       if (ev && ev.stopPropagation) ev.stopPropagation();
       noticeCursorMove(step);
+    });
+  }
+  // « » jump to the strip's ends (claunch-azo1l); same press handling.
+  for (const [id, end] of [["notice-head-first", "first"], ["notice-head-last", "last"]]) {
+    const btn = $(id);
+    if (!btn || typeof btn.addEventListener !== "function") continue;
+    btn.addEventListener("click", (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      noticeCursorJump(end);
     });
   }
   // The folded/expanded default (claunch-lseul.3). Its press is a press on a
@@ -82476,6 +82492,15 @@ function noticeCursorMove(step) {
   const cur = noticeCursorIndex(cards);
   const next = (cur + step + cards.length) % cards.length;
   noticeCursorSet(noticeKeyOf(cards[next]));
+}
+
+/* « » (claunch-azo1l, user: 「<> 좌우 화살표에 양끝으로 이동하는 '<<',
+   '>>' 버튼도 추가해줘」): put the cursor on the strip's first or last card.
+   Only the position moves, as with ◀ ▶; the order is untouched. */
+function noticeCursorJump(end) {
+  const cards = noticeStripCards();
+  if (!cards.length) return;
+  noticeCursorSet(noticeKeyOf(cards[end === "last" ? cards.length - 1 : 0]));
 }
 
 /* A cursor press used to also try to scroll the matching In-order row into

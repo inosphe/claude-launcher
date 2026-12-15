@@ -93,11 +93,19 @@
        동작이 카드의 order를 넘기는게 아니라, 현재 UI의 cursor position을
        다루도록」). `notice-head-pos` says where the cursor is —
        `3/7 · 2 unread` — so the press has an answer on screen. -->
+  <!-- « » jump the cursor to the strip's first and last card
+       (claunch-azo1l, user: 「<> 좌우 화살표에 양끝으로 이동하는 '<<', '>>'
+       버튼도 추가해줘」). Like ◀ ▶ they move only the position; they do not
+       wrap, so each greys out when the cursor is already at its end. -->
+  <button id="notice-head-first" class="notice-head-cursor" type="button"
+          aria-label="first notification" title="the first card — the order does not change">«</button>
   <button id="notice-head-prev" class="notice-head-cursor" type="button"
           aria-label="previous notification" title="the previous card — the order does not change">◀</button>
   <span id="notice-head-pos" class="notice-head-pos"></span>
   <button id="notice-head-next" class="notice-head-cursor" type="button"
           aria-label="next notification" title="the next card — the order does not change">▶</button>
+  <button id="notice-head-last" class="notice-head-cursor" type="button"
+          aria-label="last notification" title="the last card — the order does not change">»</button>
   <button id="notice-head-collapse" type="button" aria-pressed="false"
           aria-label="collapse notification cards to one button" title="collapse notification cards to one button">—</button>
   <!-- less/more moved here from each card (claunch-u7mcb A, th-45d639):
