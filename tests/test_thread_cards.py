@@ -49,6 +49,16 @@ def test_a_malformed_reference_is_refused(bad):
         thread_cards.parse_embeds([bad])
 
 
+def test_an_embeds_value_that_is_not_a_list_names_every_written_form():
+    with pytest.raises(thread_cards.EmbedError) as err:
+        thread_cards.parse_embeds("plan:s-1")
+    text = str(err.value)
+    assert text.startswith("embeds must be a list of references: write ")
+    for kind in thread_cards.KINDS:
+        assert kind.syntax in text
+    assert "gds6:" in text
+
+
 def test_a_kind_that_fails_leaves_its_cards_missing_and_the_others_resolve():
     def boom(ctx, refs):
         raise RuntimeError("down")
@@ -146,7 +156,7 @@ def gds6(monkeypatch):
     table = {"ws1": [fake.url]}
     monkeypatch.setattr(G, "SERVERS", G.ServerTable(lambda: table))
     monkeypatch.setattr(G, "CACHE", G.Cache())
-    monkeypatch.setattr(G, "FRAMES", {})
+    monkeypatch.setattr(G, "FRAMES", G.Frames())
     monkeypatch.setattr("claude_launcher.milestone_gds6._public_for", lambda server: "https://relay.example/t/gds6")
     monkeypatch.setenv(planner_http.TOKEN_ENV, "tok-123")
     fake.table = table
@@ -227,6 +237,35 @@ def test_a_stale_round_is_409_with_the_open_round_and_a_fresh_card(gds6):
     gds6.decisions["d1"]["state"] = "closed"
     status, answer = G.pick({}, ref("d1"), {"option": "a", "round": 2}, "person:me")
     assert status == 409 and answer["round"] is None and answer["state"] == "closed"
+
+
+def test_the_frames_remembered_are_bounded_and_the_least_recent_goes_first():
+    frames = G.Frames(limit=2)
+    frames.put(("w", "r", "a"), "fa")
+    frames.put(("w", "r", "b"), "fb")
+    assert frames.get(("w", "r", "a")) == "fa"       # a is now the most recent
+    frames.put(("w", "r", "c"), "fc")
+    assert len(frames) == 2 and ("w", "r", "b") not in frames
+    assert frames.get(("w", "r", "b")) == "" and frames.get(("w", "r", "a")) == "fa"
+    assert G.FRAMES_MAX == 512 and G.Frames().limit == G.FRAMES_MAX
+
+
+def test_a_card_whose_frame_was_forgotten_is_drawn_without_a_link(monkeypatch, gds6):
+    monkeypatch.setattr(G, "FRAMES", G.Frames(limit=1))
+    gds6.add("d1")
+    gds6.add("d2")
+    G.resolve(ctx(), [ref("d1")])
+    G.resolve(ctx(), [ref("d2")])                     # d1's frame is dropped
+    assert ("ws1", "run-1", "d1") not in G.FRAMES
+    # gds6 cannot answer for d1 now: the card says so, without a link, and raises nothing.
+    del gds6.decisions["d1"]
+    monkeypatch.setattr(G, "CACHE", G.Cache())
+    (card,) = G.resolve(ctx(), [ref("d1")])
+    assert card["status"] == "missing" and card["link"] == ""
+    # Once gds6 answers again the frame comes back from the answer.
+    gds6.add("d1")
+    (card,) = G.resolve(ctx(), [ref("d1")])
+    assert card["status"] == "ok" and card["link"].endswith("/frames/fr-1?tab=delivery")
 
 
 def test_a_pick_needs_an_option_and_a_round(gds6):

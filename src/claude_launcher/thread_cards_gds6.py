@@ -53,6 +53,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -265,10 +266,49 @@ class Cache:
             self._rows.clear()
 
 
+#: How many decisions :class:`Frames` remembers before it forgets the one
+#: least recently used.
+FRAMES_MAX = 512
+
+
+class Frames:
+    """The frame of each decision last read, keyed by (ws, run, key), so a
+    card gds6 cannot answer now still links to its delivery screen. Memory
+    only, like the cache, and bounded: past :data:`FRAMES_MAX` entries the
+    least recently used one is dropped. A card whose frame was dropped is
+    drawn without a link until gds6 answers for it again."""
+
+    def __init__(self, limit: int = FRAMES_MAX) -> None:
+        self.limit = limit
+        self._lock = threading.Lock()
+        self._rows: "OrderedDict[tuple, str]" = OrderedDict()
+
+    def get(self, key: tuple) -> str:
+        with self._lock:
+            frame = self._rows.get(key)
+            if frame is None:
+                return ""
+            self._rows.move_to_end(key)
+            return frame
+
+    def put(self, key: tuple, frame: str) -> None:
+        with self._lock:
+            self._rows[key] = frame
+            self._rows.move_to_end(key)
+            while len(self._rows) > self.limit:
+                self._rows.popitem(last=False)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._rows)
+
+    def __contains__(self, key: object) -> bool:
+        with self._lock:
+            return key in self._rows
+
+
 CACHE = Cache()
-#: The frame of each decision last read, so a card gds6 cannot answer now
-#: still links to its delivery screen. Memory only, like the cache.
-FRAMES: Dict[tuple, str] = {}
+FRAMES = Frames()
 _POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="gds6-card")
 
 
@@ -316,9 +356,9 @@ def card_of(ref: dict, data: dict, server: str) -> dict:
     g = ref["gds6"]
     frame = str(data.get("frame_id") or "") or _frame_of(data.get("path"))
     if frame:
-        FRAMES[(g["ws"], g["run"], g["key"])] = frame
+        FRAMES.put((g["ws"], g["run"], g["key"]), frame)
     else:
-        frame = FRAMES.get((g["ws"], g["run"], g["key"]), "")
+        frame = FRAMES.get((g["ws"], g["run"], g["key"]))
     state = str(data.get("state") or "")
     return {"gds6": dict(g), "status": "ok",
             "question": str(data.get("question") or ""),
@@ -338,7 +378,7 @@ PROPOSING = {"state": "proposing", "options": [], "round": None}
 
 def failed_card(ref: dict, status: str, why: str, server: str = "") -> dict:
     g = ref["gds6"]
-    frame = FRAMES.get((g["ws"], g["run"], g["key"]), "")
+    frame = FRAMES.get((g["ws"], g["run"], g["key"]))
     return {"gds6": dict(g), "status": status, "why": why, "link": _link(server, g["ws"], frame)}
 
 
