@@ -484,3 +484,26 @@ def test_cow_create_keeps_blocks_shared_and_restores_only_the_dirty(refs_root, m
     assert _shared_clusters(wt.path / "big.bin") > 0               # I14
     assert _shared_clusters(wt.path / "Binaries" / "big.dll") > 0
     assert _shared_clusters(wt.path / "dirty.bin") == 0            # restored: rewritten
+
+
+@pytest.mark.parametrize("method", ["git", pytest.param("full_copy", marks=needs_engine)])
+def test_a_tracked_file_the_copy_left_out_is_restored_from_head(repo, no_refs, monkeypatch, method):
+    """th-a0dbf0 m-fcc4a291: since claunch-83xc9 clone() skips a tracked file
+    that is a file reparse point, and the new checkout lacks it (` D`). The
+    post-check puts it back from HEAD and counts it."""
+    configure(repo, "clone:\n  allow_full_copy: true\n" if method == "full_copy" else "clone: {}\n")
+    real = worktree.worktree_clone.clone
+
+    def leaves_one_out(source, dest, spec, **kw):
+        res = real(source, dest, spec, **kw)
+        Path(dest, "b.txt").unlink()           # as a skipped reparse point would
+        return res
+
+    monkeypatch.setattr(worktree.worktree_clone, "clone", leaves_one_out)
+    wt = worktree.create(repo, "missing")
+    assert wt.create_mode == method
+    assert (wt.path / "b.txt").read_text(encoding="utf-8").replace("\r\n", "\n") == "bee\n"
+    assert_at_head(wt.path)
+    rec = record_of(wt.path)
+    assert rec["restored"] == 1
+    assert any(w.startswith("1 tracked file(s)") and "restored to HEAD" in w for w in rec["warnings"])
