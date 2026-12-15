@@ -5249,11 +5249,15 @@ async def h_profiles(request: web.Request) -> web.Response:
         # default for the setting, and the detail panel names the source
         # when the session has no override.
         try:
+            template_env = dict(lineage.env_layers(p, doc)[0] or {})
+        except (runner.RunnerError, providers.ProviderError, lineage.LineageError):
+            template_env = {}
+        try:
             mcp_layers = runner.claude_mcp_layers(p, doc)
             profile_env = mcp_layers["profile"]
             template_env = mcp_layers["template"]
         except (runner.RunnerError, providers.ProviderError, lineage.LineageError):
-            profile_env, template_env = {}, {}
+            profile_env = {}
         enable_tool_search, enable_tool_search_source = mcp_surface.effective_setting(
             None, profile_env, template_env
         )
@@ -21512,12 +21516,27 @@ def _session_tool_search_view(session, facts) -> dict:
             base, _ = profile_mod.split_selector(profile_name)
             profile = next((p for p in snapshot.profiles if p.name == base), None)
             if profile is not None:
-                layers = runner.claude_mcp_layers(profile, snapshot.doc)
+                try:
+                    template_env = dict(lineage.env_layers(profile, snapshot.doc)[0] or {})
+                except (runner.RunnerError, providers.ProviderError, lineage.LineageError):
+                    template_env = {}
+                borrow_name = str(getattr(sdef, "borrow", "") or "").strip()
+                borrow_profile = None
+                if borrow_name:
+                    borrow_base, _ = profile_mod.split_selector(borrow_name)
+                    borrow_profile = next(
+                        (p for p in snapshot.profiles if p.name == borrow_base), None
+                    )
+                    if borrow_profile is None:
+                        borrow_profile = profile_mod.require_selector(borrow_name)
+                layers = runner.claude_mcp_layers(
+                    profile, snapshot.doc, borrow=borrow_profile
+                )
                 profile_env = dict(layers["profile"] or {})
                 template_env = dict(layers["template"] or {})
         except (ProfileError, ValueError, runner.RunnerError,
                 providers.ProviderError, lineage.LineageError):
-            profile_env, template_env = {}, {}
+            profile_env = {}
     raw_override = session_env.get(mcp_surface.TOOL_SEARCH_ENV)
     override = str(raw_override).strip() if raw_override is not None else ""
     raw_profile = profile_env.get(mcp_surface.TOOL_SEARCH_ENV)

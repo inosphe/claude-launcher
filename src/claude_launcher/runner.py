@@ -242,18 +242,27 @@ def _claude_launcher_layers(
 
 
 def claude_mcp_layers(
-    profile: Profile, doc: Optional[dict] = None
+    profile: Profile, doc: Optional[dict] = None, *, borrow: Optional[Profile] = None
 ) -> dict:
     """The launcher env layers that decide the two Claude MCP settings.
 
     Returns ``{"template": template_env, "profile": merged_profile_env}``:
     ``template`` is ``template.env`` and ``profile`` is the provider's Claude
-    translation under the profile chain env and
-    ``harness_options.claude.env``, in the same order and with the same
-    values :func:`child_env` applies. The session's own env sits above both
-    and is applied last by the caller.
+    translation under the lender env (when ``borrow`` is given), the profile
+    chain env and ``harness_options.claude.env``, in the same order and with
+    the same values :func:`child_env` applies. The session's own env sits
+    above both and is applied last by the caller.
+
+    Values the provider's translation or a borrow's lender env supplies are
+    reported under the ``profile`` source: the four sources are session,
+    profile, template and default.
     """
-    layers = _claude_launcher_layers(profile, with_token=True, doc=doc)
+    try:
+        layers = _claude_launcher_layers(
+            profile, with_token=True, borrow=borrow, doc=doc
+        )
+    except routing.RoutingError as exc:
+        raise RunnerError(str(exc)) from exc
     return {
         "template": layers["template"],
         "profile": {

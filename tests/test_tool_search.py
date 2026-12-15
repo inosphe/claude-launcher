@@ -494,3 +494,51 @@ def test_template_env_is_the_shared_default_for_launch_listing_and_session(home)
     assert env[TS] == "false" and env[SE] == "legacy"
     assert view["effective"] == "false" and view["source"] == "session"
     assert view["surface"] == "legacy" and view["surface_source"] == "session"
+
+
+def test_borrow_env_reaches_the_session_view_like_the_launch(home):
+    from claude_launcher import runner, settings
+    from claude_launcher.daemon import api, profile_facts
+
+    lender = profile_mod.create("lender")
+    settings.set_env(lender, {TS: "false", SE: "eco"})
+    borrower = profile_mod.create("borrower")
+    env = runner.child_env(
+        borrower, with_token=True, base_env={}, borrow=lender
+    )
+    assert env[TS] == "false" and env[SE] == "eco"
+    facts = profile_facts.ProfileFacts(interval=0)
+    sdef = SessionDef(
+        name="sb", harness="claude", profile="borrower", cwd="/tmp",
+        borrow="lender")
+    view = api._session_tool_search_view(SimpleNamespace(sdef=sdef), facts)
+    assert view["effective"] == "false" and view["source"] == "profile"
+    assert view["surface"] == "eco" and view["surface_source"] == "profile"
+
+
+def test_template_default_survives_a_broken_routing_config(home):
+    from claude_launcher import runner, store, template
+    from claude_launcher.daemon import api, profile_facts
+    from claude_launcher.profile import create
+
+    template.set_env({TS: "false", SE: "eco"})
+    store.update(lambda doc: doc.setdefault("providers", {}).update(
+        {"bad-routing": {"dynamic": "yes"}}))
+    p = create("routed")
+    store.set_profile_field("routed", "provider", "bad-routing")
+    with pytest.raises(runner.RunnerError):
+        runner.claude_mcp_layers(p)
+    rows = {
+        row["profile"]: row
+        for row in _listing()["profile_details"]
+        if row.get("explicit") is False
+    }
+    assert rows["routed"]["enable_tool_search"] == "false"
+    assert rows["routed"]["enable_tool_search_source"] == "template"
+    assert rows["routed"]["mcp_surface"] == "eco"
+    assert rows["routed"]["mcp_surface_source"] == "template"
+    facts = profile_facts.ProfileFacts(interval=0)
+    sdef = SessionDef(name="sr", harness="claude", profile="routed", cwd="/tmp")
+    view = api._session_tool_search_view(SimpleNamespace(sdef=sdef), facts)
+    assert view["effective"] == "false" and view["source"] == "template"
+    assert view["surface"] == "eco" and view["surface_source"] == "template"
