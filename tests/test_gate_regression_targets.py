@@ -406,6 +406,19 @@ def test_the_gate_is_registered_and_runs_the_installed_copy():
     assert "regression_targets" not in cli_gate.TREE_GATES
 
 
+def test_verdict_constants_stay_in_step_with_sweep_and_window():
+    """The constants sweep_verdict judges with are copies of the ones
+    tools/sweep.py and the window module define; a change to either side
+    must fail here instead of drifting silently (claunch-r0z6w.1.1.2.1)."""
+    from claude_launcher import test_window
+    from claude_launcher.daemon import window as window_mod
+    from claude_launcher.gates import sweep_verdict
+
+    assert sweep_verdict.HUMAN_VERDICT == sweep.HUMAN_VERDICT
+    assert sweep_verdict.ENDING_VERDICTS == window_mod.ENDING_VERDICTS
+    assert sweep_verdict.ENDING_VERDICTS == test_window.ENDING_VERDICTS
+
+
 def test_the_leader_reads_the_gate_for_the_choice_and_the_target_list():
     """Both places handle-regression is decided read the same gate, and the
     7-day rule and the receipt verdicts are stated where the leader reads them."""
