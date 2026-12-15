@@ -94,7 +94,9 @@ NUDGE_MAX_TEXT = 2000
 SUGGEST_HINT = (
     "If a command has to run in this shell (the user's privileges), ask the "
     "user with shell_suggest(text=<the exact input>, why=<one sentence>): it "
-    "runs only when the user accepts it in the CLI pane. shell_suggestions "
+    "runs only when the user accepts it in the CLI pane. The pane may be "
+    "closed: thread_shell_request posts the proposal as a thread card the "
+    "user can accept. shell_suggestions "
     "shows whether it was accepted; then shell_read reads its output. Do not "
     "say it ran until that output shows it.",
     "Guide: prompt pack 'mcp-shell' -- load it with rebrief(pack=\"mcp-shell\") "

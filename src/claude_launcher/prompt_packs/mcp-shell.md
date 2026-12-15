@@ -37,7 +37,8 @@ it — the block's last lines say so too:
 
 1. `shell_suggest(text="<exact input>", why="<one sentence>")` queues it
    in the CLI pane and answers with its id (`sh-xxxxxx`).
-2. Tell the user what you proposed and why, naming that id.
+2. Post it in a thread as a card the user can accept:
+   `thread_shell_request(suggestion=<id>)` (or `text` for 1 and 2).
 3. `shell_suggestions` shows if it was accepted, rejected or still
    pending; `shell_withdraw` takes it back.
 4. Once it is accepted, `shell_read` with no `offset` reads its output.

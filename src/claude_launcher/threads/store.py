@@ -995,6 +995,83 @@ def work_report_body(text, report: dict) -> str:
     return body
 
 
+#: A shell request card (claunch-ontps): a proposal an agent put in its own
+#: session's shell (``shell_suggest``), posted in a thread so the user sees it
+#: where they read the session and can accept it there. The fields come from
+#: the daemon's proposal record, never from the poster's own words, so the
+#: card shows the input the accept will type.
+SHELL_REQUEST_ID_RE = re.compile(r"sh-[0-9a-f]{1,32}")
+SHELL_REQUEST_MAX_TEXT = 4096
+SHELL_REQUEST_MAX_WHY = 1000
+
+
+def shell_request(value) -> Optional[dict]:
+    """A shell request as the store keeps it, or None when none was given.
+
+    ``{"session": str, "suggestion": "sh-...", "text": str, "why"?: str}``:
+    the session whose shell the proposal is in, its id in that shell's queue,
+    the exact input, and the proposer's one-sentence reason. Whether the
+    proposal is still waiting is not kept here: the pane reads the queue when
+    it draws the card, so the card says what the queue says now."""
+    if value in (None, {}):
+        return None
+    if not isinstance(value, dict):
+        raise ThreadError("shell must be an object with 'session', 'suggestion' and 'text'")
+    unknown = sorted(set(value) - {"session", "suggestion", "text", "why"})
+    if unknown:
+        raise ThreadError("shell has no field " + ", ".join(unknown)
+                          + ": it holds session, suggestion, text, why")
+    session = value.get("session")
+    if not isinstance(session, str) or not WORK_SESSION_RE.fullmatch(session.strip()) or "@" in session:
+        raise ThreadError("shell.session must be a session name")
+    sid = value.get("suggestion")
+    if not isinstance(sid, str) or not SHELL_REQUEST_ID_RE.fullmatch(sid.strip()):
+        raise ThreadError("shell.suggestion must be a suggestion id (sh-xxxxxx)")
+    text = value.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise ThreadError("shell.text is required")
+    if len(text) > SHELL_REQUEST_MAX_TEXT:
+        raise ThreadError(f"shell.text is at most {SHELL_REQUEST_MAX_TEXT} characters")
+    out = {"session": session.strip(), "suggestion": sid.strip(), "text": text.strip()}
+    why = value.get("why")
+    if why not in (None, ""):
+        if not isinstance(why, str):
+            raise ThreadError("shell.why must be a string")
+        if len(why) > SHELL_REQUEST_MAX_WHY:
+            raise ThreadError(f"shell.why is at most {SHELL_REQUEST_MAX_WHY} characters")
+        out["why"] = " ".join(why.split())
+    return out
+
+
+def shell_request_text(req: dict) -> str:
+    """The request as markdown, for every reader that draws no card (a block
+    typed into a terminal, a notice, ``thread_read``): what would run, why,
+    and where the user decides. The fence is longer than any run of
+    backticks in the input, so the input cannot close it."""
+    longest = max((len(m) for m in re.findall(r"`+", req["text"])), default=0)
+    fence = "`" * max(3, longest + 1)
+    lines = [f"**실행 요청** — `{req['session']}` 세션의 셸 ({req['suggestion']})",
+             fence + "sh", req["text"], fence]
+    if req.get("why"):
+        lines.append(f"이유: {req['why']}")
+    lines.append("수락하면 이 입력이 세션의 셸에 입력되어 실행됩니다. 이 카드나 세션의 "
+                 "❯ cli 창에서 수락·거절합니다.")
+    return "\n".join(lines)
+
+
+def shell_request_body(text, req: dict) -> str:
+    """The body of a shell request message: the author's lead, if any, then
+    the request's text form. Checked here, like a work report's body, so a
+    refusal comes before anything is written."""
+    if text is not None and not isinstance(text, str):
+        raise ThreadError("text must be a string")
+    lead = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    body = (lead + "\n\n" if lead else "") + shell_request_text(req)
+    if len(body) > MAX_BODY:
+        raise ThreadError(f"the shell request as text is {len(body)} characters, at most {MAX_BODY}")
+    return body
+
+
 def _kind(value) -> str:
     value = value or "message"
     if value not in KINDS:
@@ -1549,7 +1626,8 @@ class ThreadStore:
                     "message": message, "created": created}
 
     def post(self, actor: str, tid: str, text, *, images=None, kind=None, ref=None, data=None,
-             system: bool = False, files=None, reply_to=None, embeds=None, work=None) -> dict:
+             system: bool = False, files=None, reply_to=None, embeds=None, work=None,
+             shell=None) -> dict:
         """A message: text, attached ``images``, or both. ``kind``, ``ref``
         and ``data`` give it an operator conversation's structure; ``system``
         writes it as the daemon (``author`` ``system``) on ``actor``'s
@@ -1562,8 +1640,20 @@ class ThreadStore:
         work report (claunch-z9bx5, :func:`work_report`): the report is kept
         in ``data["work_report"]`` with the author's own text as its ``lead``,
         and the body carries the lead followed by the report's text form, so
-        every reader that draws no card still gets the report."""
+        every reader that draws no card still gets the report. ``shell``
+        makes it a shell request card (claunch-ontps, :func:`shell_request`)
+        the same way, in ``data["shell_request"]``; the caller resolves it
+        from the daemon's proposal queue, so this store trusts its fields."""
         report = work_report(work)
+        request = shell_request(shell)
+        if report is not None and request is not None:
+            raise ThreadError("a message is a work report or a shell request, not both")
+        if request is not None:
+            if data or kind not in (None, "message"):
+                raise ThreadError("a shell request is a plain message: it takes no kind or data")
+            lead = text.strip() if isinstance(text, str) else ""
+            text = shell_request_body(text, request)
+            data = {"shell_request": {**request, "lead": lead} if lead else request}
         if report is not None:
             if data or kind not in (None, "message"):
                 raise ThreadError("a work report is a plain message: it takes no kind or data")

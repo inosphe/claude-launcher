@@ -97,7 +97,7 @@ class FakeManager:
         return {"can_spawn": not self.spawn_blocked, "blocked_by": list(self.spawn_blocked)}
 
 
-def run(tmp_path, scenario, names=("s1", "s2"), sessions=None, shared=None, auth=False):
+def run(tmp_path, scenario, names=("s1", "s2"), sessions=None, shared=None, auth=False, app_keys=None):
     """Serve the thread routes over a throwaway store and run ``scenario``.
 
     ``shared`` puts a :class:`daemon.shared_reads.SharedReads` behind the app,
@@ -127,6 +127,8 @@ def run(tmp_path, scenario, names=("s1", "s2"), sessions=None, shared=None, auth
     app["manager"] = mgr
     if shared:
         app["shared_reads"] = shared
+    for key, value in (app_keys or {}).items():
+        app[key] = value
     threads_api.install(app, S.ThreadStore(tmp_path / "threads.sqlite3"))
 
     async def go():
@@ -4033,6 +4035,74 @@ def test_a_work_report_posts_a_card_message(tmp_path):
         # A post without ``work`` is what it was.
         plain = await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "plain"})
         assert "data" not in plain["message"]
+    run(tmp_path, scenario)
+
+
+class FakeShell:
+    """A session shell's proposal queue, as ``clipty.SessionShell`` answers it."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def suggestions(self, state=None):
+        return [dict(r) for r in self.rows if not state or r["state"] == state]
+
+
+class FakeShells:
+    def __init__(self, shells):
+        self.shells = shells
+
+    def get(self, name):
+        return self.shells.get(name)
+
+
+def test_a_shell_request_posts_a_card_from_the_proposal_record(tmp_path):
+    """claunch-ontps: ``shell`` on a post names a proposal in the posting
+    session's own shell; the card's input and reason come from that record,
+    the same input in the body as text, and only a waiting proposal gets one."""
+    shells = FakeShells({
+        "s1": FakeShell([
+            {"id": "sh-0a1b2c", "state": "pending", "text": "claunch daemon status", "why": "데몬 상태 확인"},
+            {"id": "sh-0d0d0d", "state": "accepted", "text": "ls", "why": ""}]),
+        "s2": FakeShell([{"id": "sh-222222", "state": "pending", "text": "rm -rf build", "why": ""}]),
+    })
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "Run this"}))["thread"]["id"]
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s1", "text": "확인이 필요합니다", "shell": "sh-0a1b2c"})
+        card = res["message"]["data"]["shell_request"]
+        assert card == {"session": "s1", "suggestion": "sh-0a1b2c", "text": "claunch daemon status",
+                        "why": "데몬 상태 확인", "lead": "확인이 필요합니다"}
+        msg = (await req("GET", f"/api/threads/{tid}"))["messages"][-1]
+        assert msg["body"].startswith("확인이 필요합니다\n\n**실행 요청**")
+        assert "```sh\nclaunch daemon status\n```" in msg["body"]
+        assert "이유: 데몬 상태 확인" in msg["body"]
+        before = len((await req("GET", f"/api/threads/{tid}"))["messages"])
+        # Another session's proposal, one that does not exist, one already
+        # decided, the user as poster, and a malformed id: refused, nothing written.
+        bad = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s1", "shell": "sh-222222"}, status=404)
+        assert "not a proposal in s1's shell" in bad["error"]
+        await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "shell": "sh-ffffff"}, status=404)
+        done = await req("POST", f"/api/threads/{tid}/messages",
+                         {"session": "s1", "shell": "sh-0d0d0d"}, status=409)
+        assert "already accepted" in done["error"]
+        await req("POST", f"/api/threads/{tid}/messages", {"text": "x", "shell": "sh-0a1b2c"}, status=400)
+        await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "shell": "rm -rf /"}, status=400)
+        # A work report and a shell request in one message is refused too.
+        both = await req("POST", f"/api/threads/{tid}/messages",
+                         {"session": "s1", "shell": "sh-0a1b2c",
+                          "work": {"items": [{"title": "x", "state": "todo"}]}}, status=400)
+        assert "not both" in both["error"]
+        assert len((await req("GET", f"/api/threads/{tid}"))["messages"]) == before
+    run(tmp_path, scenario, app_keys={"session_shells": shells})
+
+
+def test_a_shell_request_without_a_shell_registry_is_a_404(tmp_path):
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "Run this"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "shell": "sh-0a1b2c"}, status=404)
     run(tmp_path, scenario)
 
 

@@ -9869,18 +9869,21 @@ function paintPaneLights(name, find) {
   const news = !operator && threadsNews(name);
   if (threads && threads.classList.contains("has-news") !== news)
     threads.classList.toggle("has-news", news);
-  // The cli pane's light: output or a proposal the user has not looked at
-  // (refreshShellRail).
+  // The cli pane's light (refreshShellRail). How many proposals wait on the
+  // user (claunch-z7uo8.1) rides in the label, so the toolbar's menu proxy
+  // (`⋯`) copies it into the row it makes from this button.
   const cli = find("term-clibtn");
-  const shellNew = shellNews(name);
+  const waiting = shellPending(name);
+  // Amber (has-news): output or a proposal the user has not looked at, and —
+  // since claunch-ontps — any proposal still waiting on the user's decision.
+  // An owed decision is the one thing in this pane the user must act on; it
+  // used to show only in blue (has-pending), the colour every other pane's
+  // "has something" light also wears, and looking at the pane without
+  // deciding put the amber out. Now the light falls when the last proposal
+  // is decided.
+  const shellNew = waiting > 0 || shellNews(name);
   if (cli && cli.classList.contains("has-news") !== shellNew)
     cli.classList.toggle("has-news", shellNew);
-  // How many proposals wait on the user — a different claim from the light
-  // above: the light means "you have not looked", this means "your decision
-  // is owed", and opening the pane clears the first only (claunch-z7uo8.1).
-  // Both can be true at once; the count rides in the label so the toolbar's
-  // menu proxy (`⋯`) copies it into the row it makes from this button.
-  const waiting = shellPending(name);
   if (cli) {
     const label = waiting > 0 ? `${CLI_LABEL} ${waiting}` : CLI_LABEL;
     if (cli.textContent !== label) cli.textContent = label;
@@ -9891,9 +9894,9 @@ function paintPaneLights(name, find) {
 
 /* The header's one pane button (claunch-u7mcb.6) wears what its list holds:
    blue while a pane has something (has-resource), amber with a dot while one
-   has something unread (has-news, or proposals waiting in the cli — the
-   proposals' own blue folds into has-resource here, because the bar has one
-   button and the reader opens the list either way). Its title names the lit
+   has something unread or owed (has-news; proposals waiting in the cli fold
+   into it, claunch-ontps — a decision the user owes is not just "something
+   there"). Its title names the lit
    panes, so a hover answers "which one" without opening the list. */
 const PANE_MENU_LIGHTS = ["has-resource", "has-news"];
 // Which mount's list is up: its panes button and its lookup.
@@ -9905,7 +9908,10 @@ function paneMenuSources(find) {
 }
 function paneMenuLights(btn) {
   const lit = PANE_MENU_LIGHTS.filter((c) => btn.classList.contains(c));
-  if (btn.classList.contains("has-pending") && !lit.includes("has-resource")) lit.push("has-resource");
+  // A proposal waiting on the user is a decision owed: amber, the weight of
+  // unread news (claunch-ontps). paintPaneLights already lights the cli
+  // button so; this keeps a copied row that carries only has-pending amber.
+  if (btn.classList.contains("has-pending") && !lit.includes("has-news")) lit.push("has-news");
   return lit;
 }
 function paintPanesButton(find) {
@@ -10236,15 +10242,24 @@ function markShellSeen(name) {
    being closed, not a cursor the reader has to press to advance. */
 function shellNews(name) {
   const row = name && shellRailCache[name];
-  if (!row || row.exited) return false;
+  // ``exited`` does not end the question (claunch-ontps): a proposal made
+  // before the pane was ever opened creates the shell's record with no
+  // child, and that record reads ``exited: true`` (a CliShell starts exited
+  // until its first spawn). The proposal is exactly the news this light is
+  // for; only output stops counting once no child is running.
+  if (!row) return false;
   if (cliPaneUp(name)) { markShellSeen(name); return false; }
   const mark = shellMarkOf(row);
   const seen = loadShellSeen()[name];
   if (seen === undefined) { markShellSeen(name); return false; }
+  // A new proposal is news whichever child the shell has: ``suggested`` is
+  // the record's count and does not start over with a new child.
+  if (mark.suggested > seen.suggested) return true;
+  if (row.exited) return false;
   // Another child (the shell restarted): its numbering is new, so anything
   // it has printed since is new. A child with nothing printed yet is not.
   if (seen.pid !== mark.pid) return mark.total > 0;
-  return mark.total > seen.total || mark.suggested > seen.suggested;
+  return mark.total > seen.total;
 }
 
 /* How many of this session's agent proposals are still waiting on the user
@@ -10252,11 +10267,14 @@ function shellNews(name) {
    length: it falls when the user decides a row, which is exactly what makes
    it the wrong mark for the light above (that is why ``suggested`` counts
    ever made) and the right one for the count: the count is about what is
-   owed now, not about what arrived. A session with no shell, an exited one,
-   and an unknown row all answer 0. */
+   owed now, not about what arrived. A session with no shell and an unknown
+   row answer 0. A shell that is not running still owes its proposals
+   (claunch-ontps): the agent proposes before anyone opened the pane, which
+   leaves a record with no child (``exited: true``), and the count is what
+   asks the user to open it. */
 function shellPending(name) {
   const row = name && shellRailCache[name];
-  if (!row || row.exited) return 0;
+  if (!row) return 0;
   const n = Number(row.pending);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
 }

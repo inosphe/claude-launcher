@@ -1647,6 +1647,42 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         """A store error as the response every thread route answers it with."""
         return web.json_response({"error": str(exc)}, status=exc.status)
 
+    def shell_request_for(actor: str, sid):
+        """The shell request card a post names by ``shell`` (claunch-ontps):
+        ``(request, None)`` or ``(None, error response)``.
+
+        The card is built from the daemon's own proposal record in the
+        posting session's shell, never from the post's words, so what the
+        card shows is what the user's accept types. Only a session posts one,
+        only for a proposal in its own shell (the shell API has no other
+        address), and only while the proposal waits on the user."""
+        if actor == thread_store.USER:
+            return None, web.json_response(
+                {"error": "a shell request is posted by the session whose shell holds the proposal"},
+                status=400)
+        sid = str(sid or "").strip()
+        if not thread_store.SHELL_REQUEST_ID_RE.fullmatch(sid):
+            return None, web.json_response(
+                {"error": "shell must be a suggestion id (sh-xxxxxx) from shell_suggest"}, status=400)
+        shells = app.get("session_shells")
+        shell = shells.get(actor) if shells is not None else None
+        row = next((r for r in (shell.suggestions() if shell is not None else []) if r.get("id") == sid),
+                   None)
+        if row is None:
+            return None, web.json_response(
+                {"error": f"{sid} is not a proposal in {actor}'s shell (make it with shell_suggest)"},
+                status=404)
+        if row.get("state") != "pending":
+            return None, web.json_response(
+                {"error": f"{sid} was already {row.get('state')}: only a waiting proposal gets a card"},
+                status=409)
+        try:
+            return thread_store.shell_request({"session": actor, "suggestion": sid,
+                                               "text": row.get("text") or "",
+                                               "why": row.get("why") or ""}), None
+        except thread_store.ThreadError as exc:
+            return None, store_error(exc)
+
     async def call(fn, *args, **kw):
         """``fn`` and its answer's enrichment in one worker hop (claunch-jh22y):
         the enrichment used to take a hop per reply. A completed page that is
@@ -2465,6 +2501,11 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
 
         body = await body_of(request)
         actor = actor_of(request, body, require_declaration=True)
+        shell_req = None
+        if body.get("shell") not in (None, ""):
+            shell_req, err = shell_request_for(actor, body.get("shell"))
+            if err:
+                return err
         pointer = await asyncio.to_thread(shadow_threads.remote_pointer, app, actor, request.match_info["id"])
         mark("pointer")
         if pointer:
@@ -2472,6 +2513,14 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                 return web.json_response(
                     {"error": "attachments and embeds do not cross to a thread of another daemon"}, status=400)
             out = {"text": body.get("text")}
+            if shell_req is not None:
+                # A shell request crosses as its text form (claunch-ontps):
+                # the card's buttons reach this daemon's shell, which the
+                # other daemon's pane cannot.
+                try:
+                    out["text"] = thread_store.shell_request_body(body.get("text"), shell_req)
+                except thread_store.ThreadError as exc:
+                    return store_error(exc)
             if body.get("work"):
                 # A work report (claunch-z9bx5) crosses as its text form: the
                 # other daemon keeps the thread, and the card's data is this
@@ -2494,7 +2543,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             return err
         res, err = await call(threads.post, actor, request.match_info["id"], body.get("text"), images=images,
                               files=files, reply_to=body.get("reply_to"), embeds=body.get("embeds"),
-                              work=body.get("work"))
+                              work=body.get("work"), shell=shell_req)
         mark("store")
         if err:
             await unkeep_attachments(images, files)

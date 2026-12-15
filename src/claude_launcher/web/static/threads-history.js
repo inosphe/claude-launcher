@@ -1096,11 +1096,15 @@
     // A work report (claunch-z9bx5): the pane's card, from the same module.
     // The body repeats the rows as text for readers without the card, so the
     // card stands in its place and only the author's lead is drawn above it.
+    // A shell request (claunch-ontps) is drawn the same way: the pane's card
+    // with its accept / reject buttons, the body's text form left out.
     const work = typeof pane().workOf === "function" ? pane().workOf(m) : null;
-    const shown = work ? (work.lead || "") : m.body;
+    const shell = !work && typeof pane().shellOf === "function" ? pane().shellOf(m) : null;
+    const lead = work || shell;
+    const shown = lead ? (lead.lead || "") : m.body;
     if (shown) msg.append(body(node("div", "thh-body"), shown, thread && thread.id));
-    if (work) {
-      const card = pane().workCard(work);
+    if (lead) {
+      const card = work ? pane().workCard(work) : pane().shellCard(shell);
       if (typeof card.addEventListener === "function") {
         card.addEventListener("click", (e) => { if (typeof e.stopPropagation === "function") e.stopPropagation(); });
       }

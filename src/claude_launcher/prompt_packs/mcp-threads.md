@@ -92,6 +92,29 @@ time, with each issue and session as a link.
   `thread_reply`. Readers that draw no card (a guest's terminal block, a
   notice, `thread_read`) get the same rows as a markdown list in the body.
 
+### Asking the user to run something: thread_shell_request
+
+A proposal made with `shell_suggest` waits in your session's `❯ cli` pane,
+and the user may not have that pane open. When you need the user to run
+input in your session's shell, post it with `thread_shell_request`: the
+pane draws a card with the input, your reason, the proposal's current state
+and accept / reject buttons that act on the same proposal (only the user's
+accept types it into the shell).
+
+- Give `text` and `why` to propose and post in one call, or `suggestion`
+  (`sh-xxxxxx`) to post a proposal you already made. The card's input and
+  reason are read from the proposal itself, so they are exactly what runs.
+- Give `thread_id` when the request belongs to a thread's topic, or
+  `thread_title` to open a new thread. `lead` is your own line above the
+  card: what it is for. Do not repeat the input there.
+- The card reads the proposal's state when it is drawn: once the user
+  decides, here or in the cli pane, it shows that. Check with
+  `shell_suggestions`, read the output with `shell_read`, and say it ran
+  only when that output shows it. Take a proposal back with
+  `shell_withdraw`.
+- Only a waiting proposal of your own session gets a card; the daemon
+  refuses anything else.
+
 ### Asking the user: thread_ask vs qa_ask
 
 `thread_ask` asks the user a simple question in a thread — `type` 'approve'
