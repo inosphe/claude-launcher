@@ -167,7 +167,8 @@ def test_the_worker_definition_declares_its_landing_tips_as_commits():
     """The tips that flow into the landing record are the ones typed
     ``commit``; ``str`` there is how the abbreviated tip got recorded."""
     chart = layers.load("improv-worker-v2")
-    want = {"pr-open", "landing-reissue-mark", "rebase", "integration-request", "landed"}
+    want = {"commit", "pr-open", "landing-reissue-mark", "rebase", "integration-request",
+            "landed", "self-merge-prepare"}
     got = {}
     for node in chart.nodes.values():
         if node.label in want:

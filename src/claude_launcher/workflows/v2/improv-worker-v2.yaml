@@ -5303,7 +5303,7 @@ nodes:
     triggers:
       - {do: checks, at: leave}
     returns:
-      ok: {commits: list, tip: str, issues: "list?"}
+      ok: {commits: list, tip: commit, issues: "list?"}
     effects: [git.commit, "git.merge:worktree-branch", board.write, mesh.send]
 
   item-intake:
@@ -7832,7 +7832,7 @@ nodes:
     verify: {run: "claunch gate review-marker", timeout: 120}
     executor: [inline]
     returns:
-      ok: {target: str, target_tip: str, tip: str, reviewed_tip: str, range_diff: str,
+      ok: {target: str, target_tip: str, tip: commit, reviewed_tip: str, range_diff: str,
            tests: str}
       review: {reason: str}
       target: {reason: str}
