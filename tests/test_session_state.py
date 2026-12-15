@@ -191,11 +191,85 @@ def test_a_declared_session_target_waits_then_reads_gone(home):
     assert row["state"] == "stalled"
 
 
-def test_thread_and_gds6_targets_read_unknown(home):
+class _Threads:
+    """A thread store that knows the threads it is given."""
+
+    def __init__(self, **rows):
+        self.rows = rows
+
+    def get(self, tid):
+        from claude_launcher.threads.store import NotFound
+        if tid not in self.rows:
+            raise NotFound(f"no thread {tid!r}")
+        return {"id": tid, "status": self.rows[tid]}
+
+
+def test_a_thread_target_reads_live_then_gone_when_closed_or_removed(home):
+    threads = _Threads(**{"th-1": "open"})
+    app = {"threads": threads}
+    assert ss.resolve(app, {"kind": "thread", "id": "th-1"}) == "live"
+    threads.rows["th-1"] = "closed"
+    assert ss.resolve(app, {"kind": "thread", "id": "th-1"}) == "gone"
+    assert ss.resolve(app, {"kind": "thread", "id": "th-none"}) == "gone"
+    # No thread store: the daemon cannot look, so it does not say gone.
+    assert ss.resolve({}, {"kind": "thread", "id": "th-1"}) == "unknown"
+
+
+def test_a_declared_thread_target_shows_in_the_summary(home):
     app = _app(_Manager(w1=_Sess("w1", quiet=5000)))
+    app["threads"] = _Threads(**{"th-1": "open"})
     ss.declare("w1", "thread:th-1")
     row = ss.summarize(app, "w1", run=_none_run)
-    assert row["on"]["target"] == "unknown" and row["state"] == "waiting"
+    assert row["on"]["target"] == "live" and row["state"] == "waiting"
+
+
+@pytest.fixture
+def gds6(monkeypatch):
+    """The gds6 card resolver, answering with the cards a test sets."""
+    from claude_launcher import thread_cards_gds6
+    seen = []
+    answer = {"card": {"status": "ok", "gds6": {"state": "open"}}}
+
+    def resolve(ctx, refs, *, budget=None):
+        seen.append((refs, budget))
+        return [dict(answer["card"]) for _ in refs]
+
+    monkeypatch.setattr(thread_cards_gds6, "resolve", resolve)
+    monkeypatch.setattr(ss, "_gds6_cache", {})
+    return SimpleNamespace(answer=answer, seen=seen)
+
+
+def test_a_gds6_target_reads_live_while_open_and_gone_once_answered(home, gds6):
+    on = {"kind": "gds6", "id": "ws/run1/k1"}
+    assert ss.resolve({}, on) == "live"
+    ref, budget = gds6.seen[0][0][0], gds6.seen[0][1]
+    assert ref["gds6"] == {"ws": "ws", "run": "run1", "key": "k1"}
+    assert budget == ss.GDS6_BUDGET
+    for state in ("answered", "closed"):
+        ss._gds6_cache.clear()
+        gds6.answer["card"] = {"status": "ok", "gds6": {"state": state}}
+        assert ss.resolve({}, on) == "gone"
+    ss._gds6_cache.clear()
+    gds6.answer["card"] = {"status": "ok", "gds6": {"state": "proposing"}}
+    assert ss.resolve({}, {"kind": "gds6", "id": "gds6:ws/run1/k1"}) == "live"
+
+
+@pytest.mark.parametrize("status", ["remote", "missing"])
+def test_a_gds6_card_the_resolver_could_not_read_stays_unknown(home, gds6, status):
+    gds6.answer["card"] = {"status": status, "why": "x"}
+    assert ss.resolve({}, {"kind": "gds6", "id": "ws/run1/k1"}) == "unknown"
+
+
+def test_a_gds6_id_that_names_no_decision_stays_unknown(home, gds6):
+    assert ss.resolve({}, {"kind": "gds6", "id": "only-one-part"}) == "unknown"
+    assert gds6.seen == []
+
+
+def test_a_gds6_look_is_cached_for_the_issue_ttl(home, gds6):
+    on = {"kind": "gds6", "id": "ws/run1/k1"}
+    ss.resolve({}, on)
+    ss.resolve({}, on)
+    assert len(gds6.seen) == 1
 
 
 def test_a_declared_window_target_reads_gone_when_the_window_dropped_it(home):
