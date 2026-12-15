@@ -44390,6 +44390,8 @@ const WINDOW_LIMIT_ROWS = [
    "How many whole-suite sweeps may run at the same time; further sweep requests wait in the queue."],
   ["targeted_cap", "cap", "Targeted grants at once (0 = off)",
    "How many targeted (changed-files) runs may hold the window at the same time across every session; further targeted requests wait in the queue. 0 leaves them uncapped, so the worker budget and the per-session limit are what bound them."],
+  ["heavy_cap", "cap", "Heavy runs at once",
+   "How many heavy non-pytest runs (UBT, gen_dts, headless editor, PIE, GTest -- `claunch window run --class heavy`) may hold the heavy lane at the same time. They spend no worker budget and do not wait on sweeps or targeted runs."],
   ["worker_budget", "width", "Worker budget (0 = off)",
    "The most workers every test run on this machine may share. Each run's width is cut to what is left of this budget."],
   ["targeted_width", "width", "Targeted pytest -n",
