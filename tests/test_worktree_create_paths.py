@@ -10,6 +10,7 @@ file, and the marker survives (th-a0dbf0 m-4b5f63a9).
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -200,8 +201,92 @@ def test_reposyncs_rebase_checkout_goes_and_the_junction_target_stays(repo, sour
 # I1: no git worktree add/remove/move outside worktree.py
 # --------------------------------------------------------------------------- #
 
-#: ``"worktree", "add"`` (or remove/move) in an argv, flags between allowed.
-_ARGV = re.compile(r"""["']worktree["']\s*,\s*(?:["']-[^"']*["']\s*,\s*)*["'](add|remove|move)["']""")
+VERBS = {"add", "remove", "move"}
+#: A shell command string that runs git worktree add/remove/move.
+_SHELL = re.compile(r"^\s*git\b.*\bworktree\s+(add|remove|move)\b")
+
+
+def _gitty(call) -> bool:
+    """A call to something named ``git`` or ``_git`` (``reposync.git``,
+    ``milestone._git``, ``worktree_mod._git``...)."""
+    f = call.func
+    name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else ""
+    return name.lstrip("_") == "git"
+
+
+def _argv_hits(items, git_context: bool):
+    """``"worktree", <flags>, "add"`` in a sequence of argument nodes. A
+    verb that is not a constant is a hit only where the sequence is git's
+    (it holds ``"git"`` or is a git call's arguments): ``verb("worktree",
+    fn)`` and ``("worktree", args.worktree)`` elsewhere are not git."""
+    consts = [n.value if isinstance(n, ast.Constant) else None for n in items]
+    git_context = git_context or "git" in consts
+    hits = []
+    for i, value in enumerate(consts):
+        if value != "worktree":
+            continue
+        j = i + 1
+        while j < len(items) and isinstance(consts[j], str) and consts[j].startswith("-"):
+            j += 1
+        if j >= len(items):
+            continue
+        if consts[j] in VERBS:
+            hits.append(f"worktree {consts[j]}")
+        elif consts[j] is None and git_context:
+            hits.append("worktree <a verb that is not a constant>")
+    return hits
+
+
+def _text_of(node) -> str:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in node.values)
+    return ""
+
+
+def i1_violations(text: str):
+    """``(line, what)`` for each ``git worktree add/remove/move`` the code
+    runs, read from the AST so a call split over lines counts: an argv in a
+    call or a list/tuple literal, and a shell command string or f-string
+    passed to a call. Not seen: a verb built up apart from its list
+    (``argv = ["worktree"]; argv.append(verb)``), and a command read from
+    data -- a review still reads those."""
+    hits = []
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.Call):
+            hits += [(node.lineno, h) for h in _argv_hits(node.args, _gitty(node))]
+            for arg in node.args:  # the strings anywhere in it: "git ... " + p too
+                for part in ast.walk(arg):
+                    if _SHELL.search(_text_of(part)):
+                        hits.append((node.lineno, "shell: " + _text_of(part)[:60]))
+        elif isinstance(node, (ast.List, ast.Tuple)):
+            hits += [(node.lineno, h) for h in _argv_hits(node.elts, False)]
+    return hits
+
+
+@pytest.mark.parametrize("code", [
+    '_git(repo, "worktree",\n     "add", path)',
+    'git(repo, "-c", "core.longpaths=true", "worktree", "remove", "--force", p)',
+    'subprocess.run(["git", "-C", repo,\n                "worktree", "move", a, b])',
+    'subprocess.run(f"git -C {repo} worktree add {p}", shell=True)',
+    'os.system("git worktree remove " + p)',
+    'reposync.git(repo, "worktree", verb, p)',
+    'argv = ["git", "worktree", sub]',
+])
+def test_the_i1_check_sees_these_forms(code):
+    assert i1_violations(code), code
+
+
+@pytest.mark.parametrize("code", [
+    'git(repo, "worktree", "list", "--porcelain")',
+    '_git(repo, "worktree", "prune")',
+    'verb("worktree", _cmd_worktree, "help")',
+    'pairs = [("worktree", args.worktree)]',
+    'say(f"$ git -C {repo} worktree add {p}")',
+])
+def test_the_i1_check_lets_these_be(code):
+    assert i1_violations(code) == [], code
 
 
 def test_no_module_but_worktree_py_runs_git_worktree_add_remove_or_move():
@@ -209,9 +294,8 @@ def test_no_module_but_worktree_py_runs_git_worktree_add_remove_or_move():
     for path in sorted(SRC.rglob("*.py")):
         if path == SRC / "worktree.py":
             continue
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if _ARGV.search(line):
-                found.append(f"{path.relative_to(SRC)}:{number}: {line.strip()}")
+        for number, what in i1_violations(path.read_text(encoding="utf-8")):
+            found.append(f"{path.relative_to(SRC)}:{number}: {what}")
     assert found == []
 
 
