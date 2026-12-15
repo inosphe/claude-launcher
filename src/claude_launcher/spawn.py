@@ -510,6 +510,19 @@ def check(
             )
         child["env"] = mcp_surface.with_tool_search(child["env"], value=normalized)
 
+    if request.get("mcp_surface") is not None:
+        # Ungated like tool_search: one named env key (CLAUNCH_MCP_SURFACE)
+        # explicitly choosing legacy or eco for the child's MCP connection.
+        from . import mcp_surface
+
+        normalized = mcp_surface.normalize_surface(request["mcp_surface"])
+        if child.get("harness") != harnesses.CLAUDE_HARNESS:
+            raise ValueError(
+                "mcp_surface is claude's switch; this child runs "
+                f"{child.get('harness')!r}"
+            )
+        child["env"] = mcp_surface.with_surface(child["env"], value=normalized)
+
     if request.get("auto_key_switch") is not None:
         # Ungated on purpose, like auto_compact and --null above: it hands the
         # child no credential it would not already have had. The pool belongs

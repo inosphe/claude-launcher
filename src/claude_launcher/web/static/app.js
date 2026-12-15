@@ -19872,6 +19872,7 @@ function renderNewClaudeRuntime(f, harnessName, capabilities, parent = null) {
   }
   renderNewClaudeCompact(f, harnessName, parent);
   renderNewClaudeToolSearch(f, harnessName, parent);
+  renderNewClaudeMcpSurface(f, harnessName, parent);
 }
 
 /* Claude's auto-compact, as the two env keys claude reads at launch:
@@ -19967,12 +19968,14 @@ function newClaudeCompactOverride(f) {
   return { enabled, window: window || null };
 }
 
-/* Claude Code's ENABLE_TOOL_SEARCH: the profile env is the default and an
-   explicit true/false on the form travels as the session's own env. Empty
-   means "inherit" — for a child, its parent's env (which the spawn already
-   copies); for a standalone session, its profile's env. The MCP server reads
-   the effective value per session to serve the legacy or eco surface. */
+/* Claude Code's ENABLE_TOOL_SEARCH and claunch's CLAUNCH_MCP_SURFACE: the
+   profile env is the default and an explicit choice on the form travels as
+   the session's own env. Empty means "inherit" — for a child, its parent's
+   env (which the spawn already copies); for a standalone session, its
+   profile's env. CLAUNCH_MCP_SURFACE=legacy|eco wins over the default rule
+   derived from ENABLE_TOOL_SEARCH (false selects eco, anything else legacy). */
 const TOOL_SEARCH_ENV = "ENABLE_TOOL_SEARCH";
+const MCP_SURFACE_ENV = "CLAUNCH_MCP_SURFACE";
 
 function envToolSearchValue(env) {
   const raw = (env || {})[TOOL_SEARCH_ENV];
@@ -19980,8 +19983,20 @@ function envToolSearchValue(env) {
   return String(raw).trim().toLowerCase();
 }
 
+function envMcpSurfaceValue(env) {
+  const raw = (env || {})[MCP_SURFACE_ENV];
+  if (raw === undefined || raw === null) return "";
+  const value = String(raw).trim().toLowerCase();
+  return value === "legacy" || value === "eco" ? value : "";
+}
+
 function newClaudeToolSearchValue(f) {
   const select = f && f.enable_tool_search;
+  return select && !select.disabled ? String(select.value || "") : "";
+}
+
+function newClaudeMcpSurfaceValue(f) {
+  const select = f && f.mcp_surface;
   return select && !select.disabled ? String(select.value || "") : "";
 }
 
@@ -19992,11 +20007,30 @@ function newClaudeToolSearchEnv(f) {
   return value ? { [TOOL_SEARCH_ENV]: value } : {};
 }
 
+/* The env a standalone Create sends for CLAUNCH_MCP_SURFACE, on the same
+   profile-default rule. */
+function newClaudeMcpSurfaceEnv(f) {
+  const value = newClaudeMcpSurfaceValue(f);
+  return value ? { [MCP_SURFACE_ENV]: value } : {};
+}
+
 /* A child's answer as the spawn's `tool_search` field, or undefined while
    the row still inherits the parent's env. */
 function newClaudeToolSearchOverride(f) {
   const value = newClaudeToolSearchValue(f);
   return value || undefined;
+}
+
+/* A child's explicit surface choice as the spawn's `mcp_surface` field, or
+   undefined while the row still inherits the parent's env. */
+function newClaudeMcpSurfaceOverride(f) {
+  const value = newClaudeMcpSurfaceValue(f);
+  return value || undefined;
+}
+
+function toolSearchDisabledValue(value) {
+  return ["false", "0", "off", "no"].includes(
+    String(value || "").trim().toLowerCase());
 }
 
 function newClaudeToolSearchHint(f, harnessName, parent) {
@@ -20012,10 +20046,25 @@ function newClaudeToolSearchHint(f, harnessName, parent) {
       ? `inherited from ${parent.name}`
       : profileDefault ? "profile env" : "Claude default (auto)";
   }
-  const surface = effective === "false" || effective === "0" ||
-    effective === "off" || effective === "no" ? "eco" : "legacy";
   const toolSearch = value ? "session setting" : source;
-  return `${TOOL_SEARCH_ENV}=${effective} (${toolSearch}) — MCP surface: ${surface}`;
+  const surfaceValue = newClaudeMcpSurfaceValue(f);
+  const profileSurface = profileMcpSurfaceDefault(f, harnessName);
+  let explicitSurface = surfaceValue;
+  let surfaceSource = surfaceValue ? "session setting" : "";
+  if (!explicitSurface) {
+    const inheritedSurface = parent && harnessName === parent.harness
+      ? envMcpSurfaceValue(parent.env) : "";
+    explicitSurface = inheritedSurface || profileSurface;
+    surfaceSource = inheritedSurface
+      ? `inherited from ${parent.name}`
+      : profileSurface ? "profile env" : "";
+  }
+  const surface = explicitSurface ||
+    (toolSearchDisabledValue(effective) ? "eco" : "legacy");
+  const surfaceNote = explicitSurface
+    ? `CLAUNCH_MCP_SURFACE=${explicitSurface}, ${surfaceSource}`
+    : `derived from ${TOOL_SEARCH_ENV}`;
+  return `${TOOL_SEARCH_ENV}=${effective} (${toolSearch}) · MCP surface: ${surface} (${surfaceNote})`;
 }
 
 function profileToolSearchDefault(f, harnessName) {
@@ -20026,22 +20075,51 @@ function profileToolSearchDefault(f, harnessName) {
   return value ? String(value).trim().toLowerCase() : "";
 }
 
+function profileMcpSurfaceDefault(f, harnessName) {
+  if (!harnessName || harnessName !== "claude") return "";
+  const detail = typeof newProfileDetail === "function"
+    ? newProfileDetail(f, newProfileSelector(f)) : null;
+  const raw = detail && detail.mcp_surface;
+  if (raw === undefined || raw === null) return "";
+  const value = String(raw).trim().toLowerCase();
+  return value === "legacy" || value === "eco" ? value : "";
+}
+
 function renderNewClaudeToolSearch(f, harnessName, parent) {
   const select = f && f.enable_tool_search;
-  if (!select) return;
-  // A child starts on "inherit" (the parent's env is copied by the spawn);
-  // leaving the spawn mode puts the standalone default back. A choice the
-  // operator made on the standalone form is kept across polls and profile
-  // changes; switching into a child resets the row to inheritance once.
-  if (parent) {
-    const key = `child:${parent.name}:${harnessName}`;
-    if (f._claudeToolSearchFor !== key) {
-      f._claudeToolSearchFor = key;
+  if (select) {
+    // A child starts on "inherit" (the parent's env is copied by the spawn);
+    // leaving the spawn mode puts the standalone default back. A choice the
+    // operator made on the standalone form is kept across polls and profile
+    // changes; switching into a child resets the row to inheritance once.
+    if (parent) {
+      const key = `child:${parent.name}:${harnessName}`;
+      if (f._claudeToolSearchFor !== key) {
+        f._claudeToolSearchFor = key;
+        select.value = "";
+      }
+    } else if (f._claudeToolSearchFor) {
+      f._claudeToolSearchFor = null;
       select.value = "";
     }
-  } else if (f._claudeToolSearchFor) {
-    f._claudeToolSearchFor = null;
-    select.value = "";
+  }
+  const hint = $("new-claude-toolsearch-hint");
+  if (hint) hint.textContent = newClaudeToolSearchHint(f, harnessName, parent);
+}
+
+function renderNewClaudeMcpSurface(f, harnessName, parent) {
+  const select = f && f.mcp_surface;
+  if (select) {
+    if (parent) {
+      const key = `child:${parent.name}:${harnessName}`;
+      if (f._claudeMcpSurfaceFor !== key) {
+        f._claudeMcpSurfaceFor = key;
+        select.value = "";
+      }
+    } else if (f._claudeMcpSurfaceFor) {
+      f._claudeMcpSurfaceFor = null;
+      select.value = "";
+    }
   }
   const hint = $("new-claude-toolsearch-hint");
   if (hint) hint.textContent = newClaudeToolSearchHint(f, harnessName, parent);
@@ -20176,6 +20254,12 @@ function renderRuntimeSummary() {
       speaks("enable_tool_search")) {
     const toolSearch = newClaudeToolSearchValue(f);
     if (toolSearch) bits.push(`tool search ${toolSearch}`);
+  }
+  if (claudePanel && !claudePanel.classList.contains("hidden") &&
+      f.mcp_surface && speaks("mcp_surface") &&
+      typeof newClaudeMcpSurfaceValue === "function") {
+    const surface = newClaudeMcpSurfaceValue(f);
+    if (surface) bits.push(`MCP surface ${surface}`);
   }
   const codexPanel = $("new-codex-runtime");
   if (codexPanel && !codexPanel.classList.contains("hidden") &&
@@ -21806,7 +21890,8 @@ $("new-session").addEventListener("input", (event) => {
    the Claude runtime hint and the folded summary on it too. */
 $("new-session").addEventListener("change", (event) => {
   const f = $("new-session");
-  if (!event || event.target !== f.enable_tool_search) return;
+  if (!event || (event.target !== f.enable_tool_search &&
+                 event.target !== f.mcp_surface)) return;
   const harnessName = newProfileHarnessName(f) || "claude";
   const capabilities = (typeof harnessDetails !== "undefined"
     ? harnessDetails[harnessName] : null) || {};
@@ -21831,7 +21916,7 @@ const SPAWN_INHERITS = ["profile", "harness", "model", "effort", "borrow", "null
                         "project", "cwd",
                         "args", "resume", "fork", "skip_permissions",
                         "auto_compact", "auto_compact_window", "enable_tool_search",
-                        "codex_yolo", "codex_sandbox"];
+                        "mcp_surface", "codex_yolo", "codex_sandbox"];
 
 /* Of those, the rows that no longer live in the fold. They are still
    inherited — the spawn policy governs them exactly as before, and
@@ -21896,6 +21981,9 @@ function spawnUnlocked(report) {
     // Ungated like auto_compact: one env switch, traveling as `tool_search`
     // only once the child answers for itself.
     enable_tool_search: true,
+    // Ungated like enable_tool_search: one env key choosing legacy or eco,
+    // traveling as `mcp_surface` only once the child answers for itself.
+    mcp_surface: true,
     codex_yolo: may.includes("args"),
     codex_sandbox: may.includes("args"),
     // Not the policy's: a spawn has no --resume of its own, and the one
@@ -22081,7 +22169,8 @@ function syncSpawnMode() {
     };
     const runtimeVisible = (key) =>
       (key === "skip_permissions" || key === "auto_compact" ||
-       key === "auto_compact_window" || key === "enable_tool_search")
+       key === "auto_compact_window" || key === "enable_tool_search" ||
+       key === "mcp_surface")
         ? panelVisible("new-claude-runtime") :
       (key === "codex_yolo" || key === "codex_sandbox")
         ? panelVisible("new-codex-runtime") : true;
@@ -22337,6 +22426,8 @@ function spawnChildFields(f, body) {
     if (compact) body.auto_compact = compact;
     const toolSearch = newClaudeToolSearchOverride(f);
     if (toolSearch !== undefined) body.tool_search = toolSearch;
+    const surface = newClaudeMcpSurfaceOverride(f);
+    if (surface !== undefined) body.mcp_surface = surface;
   }
   // The tool ticks travel only when they differ from what the child would
   // inherit anyway — the same rule as model above — and only from an OPEN
@@ -22731,7 +22822,8 @@ $("new-session").addEventListener("submit", async (e) => {
       if (f.skip_permissions.checked) body.args.push(...permissionArgs);
       const compactEnv = newClaudeCompactEnv(f);
       const toolSearchEnv = newClaudeToolSearchEnv(f);
-      const env = { ...compactEnv, ...toolSearchEnv };
+      const surfaceEnv = newClaudeMcpSurfaceEnv(f);
+      const env = { ...compactEnv, ...toolSearchEnv, ...surfaceEnv };
       if (Object.keys(env).length) body.env = env;
     } else if (harnessName === "pi") {
       // Absent = the profile default, so the ticks travel only once they
@@ -68664,9 +68756,9 @@ function renderSession(data) {
     if (envKeys.length) metaRow(dl, "env", envKeys.join(", "));
     if (typeof toolSearchSentence === "function") {
       metaRow(
-        dl, "ENABLE_TOOL_SEARCH", toolSearchSentence(data),
-        "the session's MCP tool loading switch; a session override wins over the " +
-        "profile env (set it under Settings)"
+        dl, "MCP tool loading", toolSearchSentence(data),
+        "ENABLE_TOOL_SEARCH and CLAUNCH_MCP_SURFACE; an explicit surface wins, " +
+        "then the session override, profile env and default rule apply"
       );
     }
     if (typeof mcpSurfaceSentence === "function") {
@@ -70984,9 +71076,17 @@ function toolSearchSentence(data) {
   }
   const ts = (data && data.tool_search) || {};
   const surface = ts.surface || "legacy";
-  if (ts.override) return `${ts.override} (session env) — MCP surface: ${surface}`;
-  if (ts.profile) return `${ts.profile} (profile env) → MCP surface: ${surface}`;
-  return `not set — Claude Code default (auto) → MCP surface: ${surface}`;
+  const toolSearch = ts.override
+    ? `${TOOL_SEARCH_ENV}=${ts.override} (session env)`
+    : ts.profile
+      ? `${TOOL_SEARCH_ENV}=${ts.profile} (profile env)`
+      : `${TOOL_SEARCH_ENV} not set — Claude Code default (auto)`;
+  const surfaceSetting = ts.surface_override
+    ? `${MCP_SURFACE_ENV}=${ts.surface_override} (session env)`
+    : ts.surface_profile
+      ? `${MCP_SURFACE_ENV}=${ts.surface_profile} (profile env)`
+      : `${MCP_SURFACE_ENV} not set — derived from ${TOOL_SEARCH_ENV}`;
+  return `${toolSearch} · MCP surface: ${surface} (${surfaceSetting})`;
 }
 
 function mcpSurfaceSentence(stats) {
@@ -71003,7 +71103,7 @@ function sessToolSearch(data) {
   const ts = data.tool_search || {};
   const stats = data.mcp_surface;
   const box = el("div", "sess-perms sess-tool-search");
-  box.appendChild(el("h3", null, "ENABLE_TOOL_SEARCH"));
+  box.appendChild(el("h3", null, "MCP tool loading"));
   if (s.harness !== "claude") {
     sessToolSearchBox = null;
     box.appendChild(el(
@@ -71012,7 +71112,7 @@ function sessToolSearch(data) {
     ));
     return box;
   }
-  const key = `${s.name}|${ts.override || ""}|${ts.profile || ""}|${ts.effective || ""}`;
+  const key = `${s.name}|${ts.override || ""}|${ts.profile || ""}|${ts.effective || ""}|${ts.surface_override || ""}|${ts.surface_profile || ""}`;
   if (sessToolSearchBox && sessToolSearchBox.dataset.slot === key) {
     box.appendChild((typeof carried === "function" ? carried(sessToolSearchBox) : sessToolSearchBox));
     return box;
@@ -71031,20 +71131,33 @@ function sessToolSearch(data) {
 
   const select = document.createElement("select");
   select.className = "ws-input";
-  const addOption = (value, label) => {
+  const addOption = (target, value, label) => {
     const opt = document.createElement("option");
     opt.value = value;
     opt.textContent = label;
-    select.appendChild(opt);
+    target.appendChild(opt);
   };
-  addOption("", "Use profile default");
-  addOption("true", "true");
-  addOption("false", "false");
+  addOption(select, "", "Use profile default");
+  addOption(select, "true", "true");
+  addOption(select, "false", "false");
   select.value = ["true", "false"].includes(ts.override) ? ts.override : "";
   select.title = "ENABLE_TOOL_SEARCH for the next launch of this session";
+  const surfaceSelect = document.createElement("select");
+  surfaceSelect.className = "ws-input";
+  addOption(surfaceSelect, "", "Use profile default / ENABLE_TOOL_SEARCH rule");
+  addOption(surfaceSelect, "legacy", "legacy");
+  addOption(surfaceSelect, "eco", "eco");
+  surfaceSelect.value = ["legacy", "eco"].includes(ts.surface_override)
+    ? ts.surface_override : "";
+  surfaceSelect.title =
+    "CLAUNCH_MCP_SURFACE for the next launch of this session (wins over ENABLE_TOOL_SEARCH)";
+  const tsLabel = el("label", null, "ENABLE_TOOL_SEARCH ");
+  tsLabel.appendChild(select);
+  const surfaceLabel = el("label", null, "CLAUNCH_MCP_SURFACE ");
+  surfaceLabel.appendChild(surfaceSelect);
   const btn = el("button", "wf-btn option", "Apply and restart");
   const status = el("p", "wf-note hidden");
-  form.append(select, btn, status);
+  form.append(tsLabel, surfaceLabel, btn, status);
 
   const say = (msg, cls) => {
     status.className = cls || "wf-note";
@@ -71055,8 +71168,9 @@ function sessToolSearch(data) {
     if (btn.disabled) return;
     const name = s.name;
     const value = select.value || null;
+    const surface = surfaceSelect.value || null;
     btn.disabled = true;
-    say("restarting… (stopping it, relaunching with the new ENABLE_TOOL_SEARCH)");
+    say("restarting… (stopping it, relaunching with the new MCP settings)");
     let doc = {};
     let resp;
     try {
@@ -71065,7 +71179,7 @@ function sessToolSearch(data) {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ value }),
+          body: JSON.stringify({ value, surface }),
         }
       );
       doc = await resp.json().catch(() => ({}));
@@ -71079,10 +71193,16 @@ function sessToolSearch(data) {
       say(doc.error || `HTTP ${resp.status}`, "wf-warning");
       return;
     }
-    const now = (doc.env || {})[TOOL_SEARCH_ENV] || "";
-    say(now
-      ? `restarted — ENABLE_TOOL_SEARCH=${now}`
-      : "restarted — inheriting the profile's ENABLE_TOOL_SEARCH");
+    const nowEnv = doc.env || {};
+    const now = nowEnv[TOOL_SEARCH_ENV] || "";
+    const nowSurface = nowEnv[MCP_SURFACE_ENV] || "";
+    const tsMsg = now
+      ? `ENABLE_TOOL_SEARCH=${now}`
+      : "inheriting the profile's ENABLE_TOOL_SEARCH";
+    const surfaceMsg = nowSurface
+      ? `CLAUNCH_MCP_SURFACE=${nowSurface}`
+      : "MCP surface from profile / ENABLE_TOOL_SEARCH rule";
+    say(`restarted — ${tsMsg}; ${surfaceMsg}`);
     // Same as the other restart forms: the old PTY is gone.
     if (currentName === name) {
       detach();
@@ -72254,8 +72374,8 @@ function saveSpawnRecall(picks) {
 const NEW_FORM_DRAFT_FIELDS = [
   "cwd", "profile", "harness", "borrow", "null_token", "model", "effort",
   "skip_permissions", "codex_yolo", "codex_sandbox", "auto_compact",
-  "enable_tool_search", "score_goal", "args", "mesh", "role", "workflow",
-  "worktree_mode",
+  "enable_tool_search", "mcp_surface", "score_goal", "args", "mesh", "role",
+  "workflow", "worktree_mode",
 ];
 const NEW_FORM_DRAFT_CHECKS = [
   "skip_permissions", "codex_yolo", "codex_sandbox", "auto_compact",
@@ -72811,7 +72931,7 @@ function sessionFormConfig(mode) {
   const editable = ["project", "cwd", "name", "profile", "harness", "model", "effort",
     "mesh", "meshes", "handle", "role", "workflow", "context", "borrow", "null_token",
     "resume", "fork", "skip_permissions", "auto_compact", "auto_compact_window",
-    "enable_tool_search", "codex_yolo", "codex_sandbox", "args",
+    "enable_tool_search", "mcp_surface", "codex_yolo", "codex_sandbox", "args",
     "worktree_mode", "worktree_name", "worktree_existing", "worktree_session",
     "worktree_rebase", "worktree_from", "task", "note", "score_goal", "beads", "issue_text", "issue_filter", "issue", "pi_tool_*",
     "thread_title", "thread_text", "thread_guests",
@@ -72837,7 +72957,7 @@ function sessionFormConfig(mode) {
         "context", "task", "note", "opening_images", "opening_files", "opening_contexts", "score_goal", "beads", "issue", "issue_text", "prompt_packs",
         "thread_title", "thread_text", "thread_guests", "on_created",
         "daemon_prompt", "workspace_prompt", "prompter_contexts",
-        "fork", "connect", "auto_compact", "tool_search", "auto_key_switch"] },
+        "fork", "connect", "auto_compact", "tool_search", "mcp_surface", "auto_key_switch"] },
     fork: { title: "Quick fork", submit: "Fork", sections: ["new-quick-fork"],
       editable: ["quick_fork_place", "quick_fork_mesh", "quick_fork_role",
         "quick_fork_workflow", "quick_fork_task", "quick_fork_self_merge",

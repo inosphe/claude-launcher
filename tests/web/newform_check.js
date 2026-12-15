@@ -151,7 +151,7 @@ check("the form's controls read in the new order", named(form.text), [
   // default already answers, not a property of the task text, so it sits
   // here rather than beside the task box it used to be fenced with.
   "borrow", "null_token", "resume", "fork", "score_goal", "skip_permissions",
-  "auto_compact", "auto_compact_window", "enable_tool_search",
+  "auto_compact", "auto_compact_window", "enable_tool_search", "mcp_surface",
   "codex_yolo", "codex_sandbox", "args",
   // worktree selection is a create-only checkout choice, after the runtime
   // fold so it is not mistaken for an inherited spawn row. The narrowing box
@@ -314,7 +314,7 @@ const claudeRuntime = block(
 check("Claude keeps a separate runtime fieldset",
       named(claudeRuntime.text),
       ["skip_permissions", "auto_compact", "auto_compact_window",
-       "enable_tool_search"]);
+       "enable_tool_search", "mcp_surface"]);
 check("Claude starts compacting automatically, at the profile's threshold",
       [/name="auto_compact" checked/.test(claudeRuntime.text),
        /name="auto_compact_window"[^>]*value=/.test(claudeRuntime.text)],
@@ -427,10 +427,11 @@ check("standalone Codex Create serializes its specialised checkboxes",
 check("standalone Claude Create retains its own permission checkbox",
       /harnessName === "claude"/.test(submit) &&
         /f\.skip_permissions\.checked/.test(submit), true);
-check("standalone Claude Create sends its auto-compact and tool-search answers as env",
+check("standalone Claude Create sends its auto-compact, tool-search and surface answers as env",
       /newClaudeCompactEnv\(f\)/.test(submit) &&
         /newClaudeToolSearchEnv\(f\)/.test(submit) &&
-        /\{ \.\.\.compactEnv, \.\.\.toolSearchEnv \}/.test(submit) &&
+        /newClaudeMcpSurfaceEnv\(f\)/.test(submit) &&
+        /\{ \.\.\.compactEnv, \.\.\.toolSearchEnv, \.\.\.surfaceEnv \}/.test(submit) &&
         /body\.env = env/.test(submit),
       true);
 /* An absent key is the profile default, so the ticks are read through the
@@ -763,13 +764,22 @@ const f = {
          options: [{ text: "(daemon cwd)" }] },
 };
 let parentSession = null;
+const claudeRuntimePanel = {
+  hidden: true,
+  classList: { contains: (c) => c === "hidden" ? claudeRuntimePanel.hidden : false },
+};
 const ctx = {};
 new Function("exports", "$", "spawnParent", "PICKER",
+  sliceFrom("function newClaudeToolSearchValue(") +
+  sliceFrom("function newClaudeMcpSurfaceValue(") +
+  sliceFrom("function newCompactWindow(") +
   sliceFrom("function borrowIsOwnToken(") +
   sliceFrom("function renderRuntimeSummary()") +
   "\nexports.render = renderRuntimeSummary;\n")(
   ctx,
-  (id) => (id === "new-runtime-sum" ? sumBox : id === "new-session" ? f : null),
+  (id) => (id === "new-runtime-sum" ? sumBox
+    : id === "new-session" ? f
+    : id === "new-claude-runtime" ? claudeRuntimePanel : null),
   () => parentSession,
   "@picker");
 
@@ -851,6 +861,27 @@ ctx.render();
 check("a tracked score goal is named on the fold's face",
       sumBox.textContent.endsWith("+args · score goal"), true);
 f.score_goal.checked = false;
+
+/* MCP surface is a Claude runtime row: switching to a codex/pi profile hides
+   the Claude panel while its select keeps its old value. The create sends no
+   CLAUNCH_MCP_SURFACE for those harnesses, so the summary must drop the bit
+   with the panel rather than name a setting that will not travel. */
+f.skip_permissions = ctl("");
+f.auto_compact = ctl("");
+f.auto_compact.checked = true;
+f.enable_tool_search = ctl("");
+f.mcp_surface = ctl("eco");
+claudeRuntimePanel.hidden = false;
+ctx.render();
+check("an open Claude panel names the selected MCP surface",
+      sumBox.textContent,
+      "— borrow work · --null · resume lead · +args · MCP surface eco");
+claudeRuntimePanel.hidden = true;
+ctx.render();
+check("...and a hidden Claude panel drops it for another harness",
+      sumBox.textContent,
+      "— borrow work · --null · resume lead · +args");
+f.mcp_surface.value = "";
 
 /* Served against a page that predates the fold (a daemon serving older
    assets), the summary has nowhere to go — and must not take the form

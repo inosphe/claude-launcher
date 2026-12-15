@@ -1742,6 +1742,16 @@
                   <option value="true">true</option>
                   <option value="false">false</option>
                 </select></label>
+              <!-- CLAUNCH_MCP_SURFACE explicitly chooses the claunch MCP
+                   surface (legacy or eco), winning over ENABLE_TOOL_SEARCH.
+                   An empty value inherits the profile's env and then the
+                   default rule derived from ENABLE_TOOL_SEARCH. -->
+              <label>CLAUNCH_MCP_SURFACE
+                <select name="mcp_surface">
+                  <option value="">Profile default</option>
+                  <option value="legacy">legacy</option>
+                  <option value="eco">eco</option>
+                </select></label>
               <p id="new-claude-toolsearch-hint" class="wf-note"></p>
             </fieldset>
             <fieldset id="new-codex-runtime" class="harness-runtime hidden">

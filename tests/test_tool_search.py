@@ -3,12 +3,15 @@
 - The profile's env is the default and the session's own env is the last
   launch layer; the session form inherits the profile value and may override
   it, and a spawn may do the same for its child (ungated like auto_compact).
-- ``SessionManager.tool_search`` and ``POST /api/sessions/<name>/tool-search``
-  restart a running session with the answer changed, refuse a no-op or bad
-  value before stopping anything, and the answer survives a daemon restart.
-- ``GET /api/profiles`` publishes the profile env value the form starts from.
-- The detail meta view reports override, profile default, effective source
-  and the MCP surface that value selects.
+- ``CLAUNCH_MCP_SURFACE=legacy|eco`` is an independent explicit choice that
+  wins over the ENABLE_TOOL_SEARCH default rule in both directions.
+- ``SessionManager.mcp_settings`` (and the tool-search / mcp-surface routes)
+  restart a running session with either or both answers changed, refuse a
+  no-op or bad value before stopping anything, and the answers survive a
+  daemon restart.
+- ``GET /api/profiles`` publishes the profile env values the form starts from.
+- The detail meta view reports both settings' overrides, profile defaults,
+  effective sources and the MCP surface that results.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ from claude_launcher.daemon.manager import ManagerError, SessionManager
 from claude_launcher.daemon.mesh import MeshManager
 
 TS = mcp_surface.TOOL_SEARCH_ENV
+SE = mcp_surface.SURFACE_ENV
 BEARER = {"Authorization": "Bearer sekrit"}
 
 CHILD = (
@@ -106,6 +110,41 @@ def test_a_child_may_answer_tool_search_ungated(home):
     assert child["env"] == {"A": "1", TS: "false"}
 
 
+def test_a_child_may_answer_mcp_surface_ungated(home):
+    profile_mod.create("talk")
+    policy = spawn.SpawnPolicy.load()
+    assert not policy.allow_env
+    child = spawn.check(
+        policy, {"mcp_surface": "eco"}, parent=CLAUDE_PARENT, depth=0,
+    )
+    assert child["env"] == {"A": "1", SE: "eco"}
+
+
+def test_a_child_inherits_the_parents_mcp_surface_answer(home):
+    profile_mod.create("talk")
+    parent = {**CLAUDE_PARENT, "env": {SE: "legacy", "A": "1"}}
+    child = spawn.check(spawn.SpawnPolicy.load(), {}, parent=parent, depth=0)
+    assert child["env"] == {SE: "legacy", "A": "1"}
+
+
+def test_a_malformed_spawn_mcp_surface_is_refused(home):
+    profile_mod.create("talk")
+    with pytest.raises(ValueError):
+        spawn.check(spawn.SpawnPolicy.load(), {"mcp_surface": "both"},
+                    parent=CLAUDE_PARENT, depth=0)
+
+
+def test_a_non_claude_child_is_refused_mcp_surface(home):
+    store.update(lambda doc: doc.setdefault("harnesses", {}).update(
+        {"py": {"command": "python"}}))
+    work = profile_mod.create("work")
+    lineage.set_harness(work, "py")
+    parent = {**CLAUDE_PARENT, "harness": "py", "profile": "work"}
+    with pytest.raises(ValueError, match="claude's switch"):
+        spawn.check(spawn.SpawnPolicy.load(), {"mcp_surface": "eco"},
+                    parent=parent, depth=0)
+
+
 def test_a_malformed_spawn_tool_search_is_refused(home):
     profile_mod.create("talk")
     with pytest.raises(ValueError):
@@ -157,6 +196,61 @@ def test_tool_search_restart_sets_clears_and_survives(home, tmp_path, monkeypatc
     asyncio.run(run())
 
 
+def test_mcp_settings_restart_sets_both_and_survives(home, tmp_path, monkeypatch):
+    profile_mod.create("p1")
+    monkeypatch.setattr(harness_mod, "build_command", _fake_claude_build_command)
+
+    async def run():
+        mgr = _manager()
+        session = mgr.create(SessionDef(
+            name="s1", harness="claude", profile="p1", cwd=str(tmp_path),
+            env={"KEEP": "1"},
+        ))
+        surfaced = await mgr.mcp_surface("s1", "legacy")
+        assert surfaced.sdef.env == {"KEEP": "1", SE: "legacy"}
+        assert not surfaced.exited
+        assert surfaced.sdef.conversation_id == session.sdef.conversation_id
+        both = await mgr.mcp_settings(
+            "s1", tool_search="false", surface="eco")
+        assert both.sdef.env == {"KEEP": "1", TS: "false", SE: "eco"}
+        cleared = await mgr.mcp_settings("s1", tool_search=None, surface=None)
+        assert cleared.sdef.env == {"KEEP": "1"}
+        await mgr.mcp_settings("s1", tool_search="false", surface="legacy")
+        await mgr.shutdown_all()
+
+        restarted = _manager()
+        assert not restarted.restore_all()
+        assert restarted.get("s1").sdef.env == {
+            "KEEP": "1", TS: "false", SE: "legacy"}
+        await restarted.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_mcp_surface_refusals_touch_nothing(home, tmp_path, monkeypatch):
+    profile_mod.create("p1")
+    monkeypatch.setattr(harness_mod, "build_command", _fake_claude_build_command)
+
+    async def run():
+        mgr = _manager()
+        s1 = mgr.create(SessionDef(
+            name="s1", harness="claude", profile="p1", cwd=str(tmp_path)))
+        with pytest.raises(ManagerError, match="already runs"):
+            await mgr.mcp_surface("s1", None)
+        with pytest.raises(ManagerError):
+            await mgr.mcp_surface("s1", "both")
+        assert not s1.exited
+        after = await mgr.mcp_surface("s1", "eco")
+        with pytest.raises(ManagerError, match="already runs"):
+            await mgr.mcp_surface("s1", "eco")
+        with pytest.raises(ManagerError, match="already runs"):
+            await mgr.mcp_settings("s1", tool_search=None, surface="eco")
+        assert not after.exited and not mgr.get("s1").exited
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 def test_tool_search_refusals_touch_nothing(home, tmp_path, monkeypatch):
     profile_mod.create("p1")
     monkeypatch.setattr(harness_mod, "build_command", _fake_claude_build_command)
@@ -201,13 +295,31 @@ def test_api_tool_search(home, tmp_path, monkeypatch):
             )
             assert resp.status == 200
             assert (await resp.json())["env"] == {TS: "false"}
-            for body in ({"value": "false"}, {"value": "sometimes"}, {}):
+            resp = await client.post(
+                "/api/sessions/s1/tool-search",
+                json={"value": "false", "surface": "legacy"}, headers=BEARER,
+            )
+            assert resp.status == 200
+            assert (await resp.json())["env"] == {TS: "false", SE: "legacy"}
+            for body in ({"value": "false"},
+                         {"value": "false", "surface": "legacy"},
+                         {"value": "sometimes"}, {"surface": "both"}, {}):
                 resp = await client.post(
                     "/api/sessions/s1/tool-search", json=body, headers=BEARER)
                 assert resp.status == 400, body
             assert not mgr.get("s1").exited
             resp = await client.post(
-                "/api/sessions/s1/tool-search", json={"value": None}, headers=BEARER)
+                "/api/sessions/s1/mcp-surface",
+                json={"value": "eco"}, headers=BEARER)
+            assert resp.status == 200
+            assert (await resp.json())["env"] == {TS: "false", SE: "eco"}
+            resp = await client.post(
+                "/api/sessions/s1/mcp-surface",
+                json={"value": "both"}, headers=BEARER)
+            assert resp.status == 400
+            resp = await client.post(
+                "/api/sessions/s1/tool-search",
+                json={"value": None, "surface": None}, headers=BEARER)
             assert resp.status == 200
             assert (await resp.json())["env"] == {}
             await mgr.shutdown_all()
@@ -243,9 +355,9 @@ def test_profiles_api_reports_the_profile_env_default(home):
     from claude_launcher import settings
 
     off = profile_mod.create("omlx")
-    settings.set_env(off, {TS: "false"})
+    settings.set_env(off, {TS: "false", SE: "legacy"})
     on = profile_mod.create("work")
-    settings.set_env(on, {TS: "true"})
+    settings.set_env(on, {TS: "true", SE: "eco"})
     profile_mod.create("plain")
     rows = {
         row["profile"]: row
@@ -253,8 +365,11 @@ def test_profiles_api_reports_the_profile_env_default(home):
         if row.get("explicit") is False
     }
     assert rows["omlx"]["enable_tool_search"] == "false"
+    assert rows["omlx"]["mcp_surface"] == "legacy"
     assert rows["work"]["enable_tool_search"] == "true"
+    assert rows["work"]["mcp_surface"] == "eco"
     assert rows["plain"]["enable_tool_search"] is None
+    assert rows["plain"]["mcp_surface"] is None
 
 
 def test_meta_tool_search_view_names_override_profile_and_surface(home):
@@ -272,6 +387,9 @@ def test_meta_tool_search_view_names_override_profile_and_surface(home):
         "profile": "false",
         "effective": "false",
         "source": "profile",
+        "surface_override": None,
+        "surface_profile": None,
+        "surface_source": "tool-search",
         "surface": "eco",
     }
 
@@ -292,5 +410,30 @@ def test_meta_tool_search_view_names_override_profile_and_surface(home):
         "profile": None,
         "effective": None,
         "source": "default",
+        "surface_override": None,
+        "surface_profile": None,
+        "surface_source": "tool-search",
         "surface": "legacy",
     }
+
+    surfaced = profile_mod.create("p3")
+    settings.set_env(surfaced, {TS: "false", SE: "eco"})
+    facts = profile_facts.ProfileFacts(interval=0)
+    inherited_surface = SessionDef(
+        name="s4", harness="claude", profile="p3", cwd="/tmp")
+    view = api._session_tool_search_view(
+        SimpleNamespace(sdef=inherited_surface), facts)
+    assert view["surface_override"] is None
+    assert view["surface_profile"] == "eco"
+    assert view["surface_source"] == "profile"
+    assert view["surface"] == "eco"
+
+    overridden_surface = SessionDef(
+        name="s5", harness="claude", profile="p3", cwd="/tmp",
+        env={TS: "false", SE: "legacy"})
+    view = api._session_tool_search_view(
+        SimpleNamespace(sdef=overridden_surface), facts)
+    assert view["surface_override"] == "legacy"
+    assert view["surface_profile"] == "eco"
+    assert view["surface_source"] == "session"
+    assert view["surface"] == "legacy"

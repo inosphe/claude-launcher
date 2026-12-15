@@ -2407,6 +2407,7 @@ def build_app(
     )
     r.add_post("/api/sessions/{name}/auto-compact", h_session_auto_compact)
     r.add_post("/api/sessions/{name}/tool-search", h_session_tool_search)
+    r.add_post("/api/sessions/{name}/mcp-surface", h_session_mcp_surface)
     r.add_get("/api/compaction", h_compaction)
     r.add_post("/api/compaction/consume", h_compaction_consume)
     r.add_post("/api/sessions/{name}/runtime-mode", h_session_runtime_mode)
@@ -5253,6 +5254,12 @@ async def h_profiles(request: web.Request) -> web.Response:
             profile_env.get(mcp_surface.TOOL_SEARCH_ENV) or ""
         ).strip() or None
         try:
+            profile_surface = mcp_surface.normalize_surface(
+                profile_env.get(mcp_surface.SURFACE_ENV)
+            )
+        except ValueError:
+            profile_surface = None
+        try:
             name = lineage.effective_harness(p, doc)
             default_name = name
             default_offered = True
@@ -5287,6 +5294,7 @@ async def h_profiles(request: web.Request) -> web.Response:
                     "tools": _profile_default_tools(p, registry.get(name), doc),
                     "model_ids": model_ids.get(name, {}),
                     "enable_tool_search": enable_tool_search,
+                    "mcp_surface": profile_surface,
                     **effort.row(name),
                     # The profile's own declaration under the resolved value
                     # above: the page's editor writes this one, and needs it
@@ -5397,6 +5405,7 @@ async def h_profiles(request: web.Request) -> web.Response:
                     "tools": _profile_default_tools(p, registry.get(harness_name), doc),
                     "model_ids": model_ids.get(harness_name, {}),
                     "enable_tool_search": enable_tool_search,
+                    "mcp_surface": profile_surface,
                     **effort.row(harness_name),
                 }
             )
@@ -21477,10 +21486,13 @@ async def h_session_meta(request: web.Request) -> web.Response:
 
 
 def _session_tool_search_view(session, facts) -> dict:
-    """A session's ENABLE_TOOL_SEARCH: override, profile default, effective mode.
+    """A session's MCP tool loading settings.
 
-    ``source`` is ``session``, ``profile`` or ``default`` (Claude Code's auto).
-    ``surface`` is the MCP surface the effective value selects (legacy or eco).
+    ``override``, ``profile``, ``effective`` and ``source`` describe
+    ENABLE_TOOL_SEARCH. ``surface_override``, ``surface_profile`` and
+    ``surface_source`` describe an explicit CLAUNCH_MCP_SURFACE choice.
+    ``surface`` is the resulting MCP surface: an explicit choice in either
+    layer wins, otherwise the ENABLE_TOOL_SEARCH value selects legacy or eco.
     """
     sdef = getattr(session, "sdef", None)
     session_env = dict(getattr(sdef, "env", None) or {}) if sdef is not None else {}
@@ -21502,14 +21514,33 @@ def _session_tool_search_view(session, facts) -> dict:
     raw_profile = profile_env.get(mcp_surface.TOOL_SEARCH_ENV)
     profile_value = str(raw_profile).strip() if raw_profile is not None else ""
     effective, source = mcp_surface.effective_setting(session_env, profile_env)
-    surface = mcp_surface.resolve_surface(
-        {mcp_surface.TOOL_SEARCH_ENV: effective} if effective else {}
+    raw_surface_override = session_env.get(mcp_surface.SURFACE_ENV)
+    surface_override = (
+        str(raw_surface_override).strip()
+        if raw_surface_override is not None else ""
     )
+    raw_surface_profile = profile_env.get(mcp_surface.SURFACE_ENV)
+    surface_profile = (
+        str(raw_surface_profile).strip()
+        if raw_surface_profile is not None else ""
+    )
+    explicit_surface, surface_source = mcp_surface.effective_surface_setting(
+        session_env, profile_env
+    )
+    surface_env = {}
+    if effective:
+        surface_env[mcp_surface.TOOL_SEARCH_ENV] = effective
+    if explicit_surface:
+        surface_env[mcp_surface.SURFACE_ENV] = explicit_surface
+    surface = mcp_surface.resolve_surface(surface_env)
     return {
         "override": override or None,
         "profile": profile_value or None,
         "effective": effective,
         "source": source,
+        "surface_override": surface_override or None,
+        "surface_profile": surface_profile or None,
+        "surface_source": surface_source,
         "surface": surface,
     }
 
@@ -24403,21 +24434,38 @@ async def h_session_auto_compact(request: web.Request) -> web.Response:
 
 
 async def h_session_tool_search(request: web.Request) -> web.Response:
-    """Restart a session with its ENABLE_TOOL_SEARCH answer changed.
+    """Restart a session with its ENABLE_TOOL_SEARCH and/or surface changed.
 
-    Body: ``{"value": "true"|"false"|"auto"|null}``. ``null`` drops the
-    session's own override so the profile's env applies again. The change is
-    :meth:`SessionManager.tool_search` — an edit of the definition's env and a
-    relaunch, same name and conversation. The daemon's ``/mcp`` endpoint reads
-    the same env to choose legacy or eco for the session's connected client.
+    Body: ``{"value": "true"|"false"|"auto"|null, "surface":
+    "legacy"|"eco"|null}``; either key may be omitted, but not both.
+    ``null`` drops that session override so the profile's env and the default
+    rule apply again. One call restarts once even when both settings change.
+    The daemon's ``/mcp`` endpoint reads the same env to choose legacy or eco
+    for the session's connected client.
     """
     manager: SessionManager = request.app["manager"]
     body = await _json_body(request)
     try:
-        value = mcp_surface.parse_tool_search(body)
+        changes = mcp_surface.parse_mcp_settings(body)
     except ValueError as exc:
         return json_error(400, str(exc))
-    session = await manager.tool_search(request.match_info["name"], value)
+    session = await manager.mcp_settings(request.match_info["name"], **changes)
+    return json_response(session.info())
+
+
+async def h_session_mcp_surface(request: web.Request) -> web.Response:
+    """Restart a session with its explicit CLAUNCH_MCP_SURFACE changed.
+
+    Body: ``{"value": "legacy"|"eco"|null}``. ``null`` drops the session's
+    override so the profile env or ENABLE_TOOL_SEARCH rule applies again.
+    """
+    manager: SessionManager = request.app["manager"]
+    body = await _json_body(request)
+    try:
+        value = mcp_surface.parse_surface(body)
+    except ValueError as exc:
+        return json_error(400, str(exc))
+    session = await manager.mcp_surface(request.match_info["name"], value)
     return json_response(session.info())
 
 

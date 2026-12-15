@@ -3,8 +3,9 @@ observation of what tools/list offered (claunch-445ge.1).
 
 - One tool metadata source: the eco help catalog and dispatcher read the same
   server tools the legacy list publishes, and hidden families stay hidden.
-- ENABLE_TOOL_SEARCH chooses the surface: false selects eco; unset/true/auto
-  keeps legacy; CLAUNCH_MCP_SURFACE=eco picks eco while tool search is on.
+- CLAUNCH_MCP_SURFACE=legacy|eco wins in both directions; otherwise
+  ENABLE_TOOL_SEARCH chooses the surface: false selects eco and
+  unset/true/auto keeps legacy.
 - The daemon's /mcp endpoint records per-session mode, tool count, character
   and estimated token size, and the number of surface fingerprint changes
   (invalidations) from the claunch session in X-Claunch-Session.
@@ -95,9 +96,14 @@ def _payload(answer):
     ({mcp_surface.TOOL_SEARCH_ENV: "0"}, mcp_surface.ECO),
     ({mcp_surface.TOOL_SEARCH_ENV: "off"}, mcp_surface.ECO),
     ({mcp_surface.TOOL_SEARCH_ENV: "true", mcp_surface.SURFACE_ENV: "eco"}, mcp_surface.ECO),
-    ({mcp_surface.TOOL_SEARCH_ENV: "false", mcp_surface.SURFACE_ENV: "legacy"}, mcp_surface.ECO),
+    ({mcp_surface.TOOL_SEARCH_ENV: "false", mcp_surface.SURFACE_ENV: "legacy"}, mcp_surface.LEGACY),
+    ({mcp_surface.TOOL_SEARCH_ENV: "auto:5", mcp_surface.SURFACE_ENV: "eco"}, mcp_surface.ECO),
+    ({mcp_surface.TOOL_SEARCH_ENV: "false", mcp_surface.SURFACE_ENV: "ECO"}, mcp_surface.ECO),
+    ({mcp_surface.TOOL_SEARCH_ENV: "false", mcp_surface.SURFACE_ENV: "LEGACY"}, mcp_surface.LEGACY),
+    ({mcp_surface.TOOL_SEARCH_ENV: "false", mcp_surface.SURFACE_ENV: "bogus"}, mcp_surface.ECO),
     ({mcp_surface.SURFACE_ENV: "eco"}, mcp_surface.ECO),
     ({mcp_surface.SURFACE_ENV: "legacy"}, mcp_surface.LEGACY),
+    ({mcp_surface.SURFACE_ENV: "bogus"}, mcp_surface.LEGACY),
 ])
 def test_resolve_surface(env, surface):
     assert mcp_surface.resolve_surface(env) == surface
@@ -148,6 +154,74 @@ def test_normalize_tool_search(value, normalized):
 def test_normalize_tool_search_refuses_unknown_spellings(value):
     with pytest.raises(ValueError):
         mcp_surface.normalize_tool_search(value)
+
+
+@pytest.mark.parametrize("value, normalized", [
+    (None, None),
+    ("", None),
+    ("  ", None),
+    ("legacy", "legacy"),
+    ("ECO", "eco"),
+    (" Legacy ", "legacy"),
+])
+def test_normalize_surface(value, normalized):
+    assert mcp_surface.normalize_surface(value) == normalized
+
+
+@pytest.mark.parametrize("value", [True, False, "1", "both", [], {}])
+def test_normalize_surface_refuses_unknown_spellings(value):
+    with pytest.raises(ValueError):
+        mcp_surface.normalize_surface(value)
+
+
+def test_parse_surface_route_body():
+    assert mcp_surface.parse_surface({"value": "eco"}) == "eco"
+    assert mcp_surface.parse_surface({"value": None}) is None
+    with pytest.raises(ValueError):
+        mcp_surface.parse_surface({})
+    with pytest.raises(ValueError):
+        mcp_surface.parse_surface({"value": "both"})
+    with pytest.raises(ValueError):
+        mcp_surface.parse_surface(None)
+
+
+def test_parse_mcp_settings_route_body_accepts_either_or_both():
+    assert mcp_surface.parse_mcp_settings({"value": "false"}) == {
+        "tool_search": "false"}
+    assert mcp_surface.parse_mcp_settings({"surface": "eco"}) == {
+        "surface": "eco"}
+    assert mcp_surface.parse_mcp_settings(
+        {"value": None, "surface": "legacy"}) == {
+        "tool_search": None, "surface": "legacy"}
+    for bad in ({}, {"value": "maybe"}, {"surface": "both"}, None, []):
+        with pytest.raises(ValueError):
+            mcp_surface.parse_mcp_settings(bad)
+
+
+def test_with_surface_sets_and_removes_only_its_key():
+    base = {"A": "1"}
+    set_ = mcp_surface.with_surface(base, value="eco")
+    assert set_ == {"A": "1", mcp_surface.SURFACE_ENV: "eco"}
+    assert base == {"A": "1"}
+    assert mcp_surface.with_surface(set_, value=None) == {"A": "1"}
+    assert mcp_surface.with_surface(set_, value="LEGACY") == {
+        "A": "1", mcp_surface.SURFACE_ENV: "legacy"}
+    with pytest.raises(ValueError):
+        mcp_surface.with_surface(base, value="both")
+
+
+def test_effective_surface_setting_prefers_session_then_profile_then_rule():
+    se = mcp_surface.SURFACE_ENV
+    assert mcp_surface.effective_surface_setting(
+        {se: "legacy"}, {se: "eco"}) == ("legacy", "session")
+    assert mcp_surface.effective_surface_setting({}, {se: "eco"}) == (
+        "eco", "profile")
+    assert mcp_surface.effective_surface_setting({se: ""}, {se: "eco"}) == (
+        "eco", "profile")
+    assert mcp_surface.effective_surface_setting({}, {}) == (
+        None, "tool-search")
+    assert mcp_surface.effective_surface_setting({se: "bogus"}, {se: "eco"}) == (
+        None, "tool-search")
 
 
 def test_parse_tool_search_route_body():

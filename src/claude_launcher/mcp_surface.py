@@ -16,13 +16,14 @@ different clients reach it differently:
     demand through ``help`` and a tool runs through ``call``.
 
 The mode is chosen from the caller's own environment (``request_context``):
-``ENABLE_TOOL_SEARCH`` false (``0``/``false``/``no``/``off``) selects eco; every
-other value, including unset and ``auto``, keeps legacy, and
-``CLAUNCH_MCP_SURFACE=eco`` selects eco explicitly while tool search is
-enabled. This module also owns the per-session setting helpers used by the
-session form and the restart route (:func:`with_tool_search`,
-:func:`parse_tool_search`) and the metrics the detail panel shows
-(:func:`metrics`).
+an explicit ``CLAUNCH_MCP_SURFACE=legacy|eco`` always wins, independently of
+``ENABLE_TOOL_SEARCH``. When that variable is unset, ``ENABLE_TOOL_SEARCH``
+false (``0``/``false``/``no``/``off``) selects eco and every other value,
+including unset and ``auto``, keeps legacy. This module also owns the
+per-session setting helpers used by the session form and the restart routes
+(:func:`with_tool_search`, :func:`parse_tool_search`, :func:`with_surface`,
+:func:`parse_surface`, :func:`parse_mcp_settings`) and the metrics the detail
+panel shows (:func:`metrics`).
 """
 
 from __future__ import annotations
@@ -36,9 +37,9 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 #: lazily through tool search or inlined in the request.
 TOOL_SEARCH_ENV = "ENABLE_TOOL_SEARCH"
 
-#: Optional claunch-side override: ``legacy`` or ``eco``. It only matters while
-#: tool search is enabled; with ``ENABLE_TOOL_SEARCH=false`` the surface is eco
-#: whatever this says.
+#: Explicit claunch-side surface choice: ``legacy`` or ``eco``. When set it
+#: wins over the default rule derived from ``ENABLE_TOOL_SEARCH`` in both
+#: directions. Unset keeps the rule: false selects eco, everything else legacy.
 SURFACE_ENV = "CLAUNCH_MCP_SURFACE"
 
 LEGACY = "legacy"
@@ -176,6 +177,92 @@ def with_tool_search(
     return out
 
 
+def normalize_surface(value) -> Optional[str]:
+    """``value`` as the canonical ``CLAUNCH_MCP_SURFACE`` setting, or ``None``.
+
+    ``None`` (or an empty string) removes the session override. ``legacy``
+    and ``eco`` are accepted case-insensitively; anything else raises
+    :class:`ValueError`.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("CLAUNCH_MCP_SURFACE must be legacy, eco, or null")
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    if text in _SURFACES:
+        return text
+    raise ValueError("CLAUNCH_MCP_SURFACE must be legacy, eco, or null")
+
+
+def parse_surface(body) -> Optional[str]:
+    """The ``{"value": ...}`` body of the session surface restart route."""
+    if not isinstance(body, Mapping) or "value" not in body:
+        raise ValueError("mcp_surface is {'value': 'legacy'|'eco'|null}")
+    return normalize_surface(body.get("value"))
+
+
+def parse_mcp_settings(body) -> Dict[str, Optional[str]]:
+    """The combined MCP settings body of the session restart route.
+
+    ``value`` is ENABLE_TOOL_SEARCH and ``surface`` is CLAUNCH_MCP_SURFACE;
+    either may be omitted to leave that setting as it is. At least one must
+    be present. The returned keys match :meth:`SessionManager.mcp_settings`.
+    """
+    if not isinstance(body, Mapping):
+        raise ValueError("expected {'value': ..., 'surface': ...}")
+    out: Dict[str, Optional[str]] = {}
+    if "value" in body:
+        out["tool_search"] = normalize_tool_search(body.get("value"))
+    if "surface" in body:
+        out["surface"] = normalize_surface(body.get("surface"))
+    if not out:
+        raise ValueError(
+            "body must carry 'value' (ENABLE_TOOL_SEARCH) and/or 'surface' "
+            "(CLAUNCH_MCP_SURFACE)"
+        )
+    return out
+
+
+def with_surface(
+    env: Optional[Mapping[str, str]], *, value
+) -> Dict[str, str]:
+    """``env`` with the session's CLAUNCH_MCP_SURFACE answer written into it.
+
+    ``value=None`` removes the session's own key so the profile's env and the
+    default rule apply again. The returned copy never mutates ``env``.
+    """
+    out = {str(k): str(v) for k, v in (env or {}).items()}
+    normalized = normalize_surface(value)
+    if normalized is None:
+        out.pop(SURFACE_ENV, None)
+    else:
+        out[SURFACE_ENV] = normalized
+    return out
+
+
+def effective_surface_setting(
+    session_env: Optional[Mapping[str, str]],
+    profile_env: Optional[Mapping[str, str]],
+) -> Tuple[Optional[str], str]:
+    """``(value, source)`` of an explicit CLAUNCH_MCP_SURFACE for a session.
+
+    Session env wins over profile env, matching the launch env layering. When
+    neither declares a valid choice the source is ``"tool-search"``: the
+    surface comes from the ENABLE_TOOL_SEARCH default rule.
+    """
+    for env, source in ((session_env, "session"), (profile_env, "profile")):
+        raw = (env or {}).get(SURFACE_ENV)
+        if raw is None or not str(raw).strip():
+            continue
+        text = str(raw).strip().lower()
+        if text in _SURFACES:
+            return text, source
+        return None, "tool-search"
+    return None, "tool-search"
+
+
 def effective_setting(
     session_env: Optional[Mapping[str, str]],
     profile_env: Optional[Mapping[str, str]],
@@ -203,16 +290,16 @@ def resolve_surface(env) -> str:
     """The surface for the caller whose environment ``env`` describes.
 
     ``env`` is a mapping or a callable taking a variable name (as
-    :meth:`request_context.RequestContext.getenv` is). With tool search off
-    the compact eco surface is chosen regardless of any override; otherwise
-    ``CLAUNCH_MCP_SURFACE=eco`` picks eco and anything else stays legacy, so
-    an unchanged session keeps the surface it always had.
+    :meth:`request_context.RequestContext.getenv` is). An explicit
+    ``CLAUNCH_MCP_SURFACE=legacy|eco`` selects that surface regardless of
+    tool search. When it is unset or invalid, tool search off selects the
+    compact eco surface and every other value keeps legacy.
     """
     getter = env if callable(env) else (lambda name: (env or {}).get(name))
-    if str(getter(TOOL_SEARCH_ENV) or "").strip().lower() in _DISABLED:
-        return ECO
     explicit = str(getter(SURFACE_ENV) or "").strip().lower()
-    if explicit == ECO:
+    if explicit in _SURFACES:
+        return explicit
+    if str(getter(TOOL_SEARCH_ENV) or "").strip().lower() in _DISABLED:
         return ECO
     return LEGACY
 
