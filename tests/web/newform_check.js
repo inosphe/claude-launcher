@@ -151,7 +151,7 @@ check("the form's controls read in the new order", named(form.text), [
   // default already answers, not a property of the task text, so it sits
   // here rather than beside the task box it used to be fenced with.
   "borrow", "null_token", "resume", "fork", "score_goal", "skip_permissions",
-  "auto_compact", "auto_compact_window", "enable_tool_search",
+  "auto_compact", "auto_compact_window", "enable_tool_search", "mcp_surface",
   "codex_yolo", "codex_sandbox", "args",
   // worktree selection is a create-only checkout choice, after the runtime
   // fold so it is not mistaken for an inherited spawn row. The narrowing box
@@ -314,7 +314,7 @@ const claudeRuntime = block(
 check("Claude keeps a separate runtime fieldset",
       named(claudeRuntime.text),
       ["skip_permissions", "auto_compact", "auto_compact_window",
-       "enable_tool_search"]);
+       "enable_tool_search", "mcp_surface"]);
 check("Claude starts compacting automatically, at the profile's threshold",
       [/name="auto_compact" checked/.test(claudeRuntime.text),
        /name="auto_compact_window"[^>]*value=/.test(claudeRuntime.text)],
@@ -427,10 +427,11 @@ check("standalone Codex Create serializes its specialised checkboxes",
 check("standalone Claude Create retains its own permission checkbox",
       /harnessName === "claude"/.test(submit) &&
         /f\.skip_permissions\.checked/.test(submit), true);
-check("standalone Claude Create sends its auto-compact and tool-search answers as env",
+check("standalone Claude Create sends its auto-compact, tool-search and surface answers as env",
       /newClaudeCompactEnv\(f\)/.test(submit) &&
         /newClaudeToolSearchEnv\(f\)/.test(submit) &&
-        /\{ \.\.\.compactEnv, \.\.\.toolSearchEnv \}/.test(submit) &&
+        /newClaudeMcpSurfaceEnv\(f\)/.test(submit) &&
+        /\{ \.\.\.compactEnv, \.\.\.toolSearchEnv, \.\.\.surfaceEnv \}/.test(submit) &&
         /body\.env = env/.test(submit),
       true);
 /* An absent key is the profile default, so the ticks are read through the

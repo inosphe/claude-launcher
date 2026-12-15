@@ -61,6 +61,10 @@ AnySession = Union[Session, DeadSession]
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
+#: Distinguishes "leave this MCP setting alone" from the explicit ``None``
+#: that clears a session override in :meth:`SessionManager.mcp_settings`.
+_MCP_UNCHANGED = object()
+
 #: The fields a local reparent/detach clears so a session never holds a local
 #: and a remote parent at once (claunch-oyrb6.2, SessionDef.remote_parent).
 _NO_REMOTE_PARENT = dict(remote_parent=None, remote_parent_machine=None,
@@ -5103,33 +5107,67 @@ class SessionManager:
         return await self.redefine(name, env=env)
 
     async def tool_search(self, name: str, value) -> Session:
-        """Restart a session with its ENABLE_TOOL_SEARCH answer changed.
+        """Restart a session with its ENABLE_TOOL_SEARCH answer changed."""
+        return await self.mcp_settings(name, tool_search=value)
+
+    async def mcp_surface(self, name: str, value) -> Session:
+        """Restart a session with its CLAUNCH_MCP_SURFACE answer changed."""
+        return await self.mcp_settings(name, surface=value)
+
+    async def mcp_settings(
+        self,
+        name: str,
+        *,
+        tool_search=_MCP_UNCHANGED,
+        surface=_MCP_UNCHANGED,
+    ) -> Session:
+        """Restart a session with ENABLE_TOOL_SEARCH and/or MCP surface changed.
 
         Claude Code reads ``ENABLE_TOOL_SEARCH`` from its launch environment
-        and the daemon's ``/mcp`` endpoint reads the same session env to pick
-        the MCP surface (legacy or eco). The value lives in the definition's
-        own env, the last layer of the spawn env, so it overrides the
-        profile's env and survives a daemon restart. ``value=None`` drops the
-        session's override and returns it to the profile's env. A no-op or a
-        value Claude Code cannot act on is refused before anything stops.
+        and the daemon's ``/mcp`` endpoint reads both that and
+        ``CLAUNCH_MCP_SURFACE`` from the same session env to pick the MCP
+        surface (legacy or eco). Both values live in the definition's own
+        env, the last layer of the spawn env, so they override the profile's
+        env and survive a daemon restart. Passing ``None`` for a setting
+        drops the session's override and returns it to the profile's env /
+        the default rule. A no-op or a value the launcher cannot act on is
+        refused before anything stops.
         """
         from .. import mcp_surface
 
         session = self.get(name)
         old = session.sdef
         if old.harness != harness_mod.CLAUDE_HARNESS:
+            switch = "ENABLE_TOOL_SEARCH" if surface is _MCP_UNCHANGED else (
+                "CLAUNCH_MCP_SURFACE" if tool_search is _MCP_UNCHANGED
+                else "MCP settings"
+            )
             raise ManagerError(
-                f"ENABLE_TOOL_SEARCH is claude's switch; session {name!r} runs "
+                f"{switch} is claude's switch; session {name!r} runs "
                 f"{old.harness!r}"
             )
-        try:
-            normalized = mcp_surface.normalize_tool_search(value)
-        except ValueError as exc:
-            raise ManagerError(str(exc)) from exc
-        env = mcp_surface.with_tool_search(old.env, value=normalized)
+        env = dict(old.env)
+        if tool_search is not _MCP_UNCHANGED:
+            try:
+                normalized_ts = mcp_surface.normalize_tool_search(tool_search)
+            except ValueError as exc:
+                raise ManagerError(str(exc)) from exc
+            env = mcp_surface.with_tool_search(env, value=normalized_ts)
+        if surface is not _MCP_UNCHANGED:
+            try:
+                normalized_surface = mcp_surface.normalize_surface(surface)
+            except ValueError as exc:
+                raise ManagerError(str(exc)) from exc
+            env = mcp_surface.with_surface(env, value=normalized_surface)
         if env == dict(old.env):
+            if tool_search is not _MCP_UNCHANGED and surface is _MCP_UNCHANGED:
+                which = "ENABLE_TOOL_SEARCH"
+            elif surface is not _MCP_UNCHANGED and tool_search is _MCP_UNCHANGED:
+                which = "CLAUNCH_MCP_SURFACE"
+            else:
+                which = "MCP"
             raise ManagerError(
-                f"session {name!r} already runs with that ENABLE_TOOL_SEARCH setting"
+                f"session {name!r} already runs with that {which} setting"
             )
         return await self.redefine(name, env=env)
 
