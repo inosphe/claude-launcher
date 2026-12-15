@@ -317,3 +317,33 @@ def test_plain_copy_recreates_links_without_walking_in(tmp_path, marked_target):
     got = tmp_path / "dst" / "sub" / "jl"
     assert links.is_link(got) and Path(os.path.realpath(got)) == marked_target.resolve()
     assert (tmp_path / "dst" / "sub" / "a.txt").is_file()
+
+
+def test_excludes_name_matches_git_at_every_depth():
+    # .git is a name pattern: a nested repository's .git dir and a submodule's
+    # .git file are left out too, as with ue-setup's default exclude.
+    ex = spec.Excludes([".git"], fold=False)
+    assert ex.skips(".git") and ex.skips("Plugins/Foo/.git") and ex.skips("lib/sub/.git/HEAD")
+    assert not ex.skips("Plugins/Foo/.gitignore")
+
+
+def test_link_on_path_finds_the_first_link_below_root(tmp_path, marked_target):
+    root = tmp_path / "root"
+    (root / "a").mkdir(parents=True)
+    links.make_dir_link(marked_target, root / "a" / "j")
+    assert links.link_on_path(root, "a/j/deep/x") == root / "a" / "j"
+    assert links.link_on_path(root, "a/j") == root / "a" / "j"
+    assert links.link_on_path(root, "a/plain") is None
+    assert links.link_on_path(root, ".") is None
+
+
+def test_copy_plain_does_not_write_through_a_link_at_dst(tmp_path, marked_target):
+    src = tmp_path / "src"
+    (src / "deep").mkdir(parents=True)
+    (src / "deep" / "MARKER").write_text("overwritten", encoding="utf-8")
+    (src / "new.txt").write_text("n", encoding="utf-8")
+    dst = tmp_path / "dst"
+    links.make_dir_link(marked_target, dst)
+    links.copy_plain(src, dst, [])
+    assert (marked_target / "deep" / "MARKER").read_text(encoding="utf-8") == "keep me"
+    assert not (marked_target / "new.txt").exists()

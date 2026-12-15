@@ -588,3 +588,21 @@ def test_cow_does_not_walk_into_a_junction(refs_root):
     res = create(repo, dest, wc.CloneSpec(), branch="jcow", cache_dir=refs_root / "engine-cache")
     assert res.method == "cow" and "Plugins/Shared" in res.junctions
     _assert_link_recreated_not_copied(dest, outside)
+
+
+def test_plain_copy_and_junctions_under_a_recreated_junction_leave_its_target_alone(repo, gitmode, tmp_path):
+    # The copy re-creates Plugins/Shared as a link to Outside; plain_copy and
+    # spec junctions run after it, so a path below that link must not be
+    # written through it (CHANGES REQUESTED @ a2c4b7e84, claunch-t9ska.1).
+    outside = tmp_path / "Outside"
+    _source_with_a_junction(repo, outside)
+    before = sorted(p.relative_to(outside).as_posix() for p in outside.rglob("*"))
+    spec = wc.CloneSpec.from_mapping({"plain_copy": ["Plugins/Shared/deep"],
+                                      "junctions": [{"path": "Plugins/Shared/extra", "target": str(repo / "Plugins")}]})
+    dest = gitmode / "wt" / "jpc"
+    res = create(repo, dest, spec, branch="jpc")
+    assert res.plain_copied == [] and "Plugins/Shared/extra" not in res.junctions
+    assert any("plain_copy Plugins/Shared/deep skipped" in w for w in res.warnings), res.warnings
+    assert any("junction Plugins/Shared/extra skipped" in w for w in res.warnings), res.warnings
+    assert sorted(p.relative_to(outside).as_posix() for p in outside.rglob("*")) == before
+    assert (outside / "deep" / "MARKER").read_text(encoding="utf-8") == "keep me"

@@ -226,12 +226,28 @@ def copy_untracked(src_root: Path, dst_root: Path, entries: list[str], ex: Exclu
     return stats
 
 
+def link_on_path(root: Path, rel: str) -> Path | None:
+    """The first link among ``root/rel`` and its ancestors below ``root``
+    (``root`` itself is not checked), or None. Anything written at
+    ``root/rel`` would go through that link into its target."""
+    p = root
+    for part in Path(rel).parts:
+        p = p / part
+        if is_link(p):
+            return p
+    return None
+
+
 def copy_plain(src: Path, dst: Path, exclude: list[str]) -> None:
     """``plain_copy``: copy the tree ``src`` to ``dst``, leaving out directories
     named in ``exclude`` (``robocopy /E /XD names``) and overwriting files.
     Links are re-created as links, never walked into (``shutil.copytree``
     walks into junctions). Raises OSError."""
     names = {str(e) for e in exclude}
+    if is_link(dst):
+        # Writing here would land in the link's target (the source, or a tree
+        # shared with it). The caller checks the ancestors (link_on_path).
+        return
     kind = classify(src)
     if kind in (DIR_LINK, FILE_LINK):
         if not os.path.lexists(dst):

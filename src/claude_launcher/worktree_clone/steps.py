@@ -39,6 +39,10 @@ def apply_junctions(entries: list[dict[str, Any]], source: Path, dest: Path, log
                 warn(f"junction target missing: {target.as_posix()}")
             continue
         dst = dest / rel
+        via = links.link_on_path(dest, str(Path(rel).parent))
+        if via is not None:
+            warn(f"junction {rel} skipped: {via.as_posix()} is a link, the junction would be made in its target")
+            continue
         if os.path.lexists(dst):
             warn(f"junction destination already exists (it should have been left out of the copy): {dst.as_posix()}")
             continue
@@ -56,7 +60,10 @@ def apply_junctions(entries: list[dict[str, Any]], source: Path, dest: Path, log
 
 
 def apply_plain_copy(entries: list[dict[str, Any]], source: Path, dest: Path, log: Log, warn: Log) -> list[str]:
-    """Spec ``plain_copy``. Returns the paths copied."""
+    """Spec ``plain_copy``. Returns the paths copied. A path whose
+    destination, or an ancestor of it inside ``dest``, is a link (a junction
+    the copy re-created) is skipped with a warning: writing there would
+    change the link's target, which is the source or a tree shared with it."""
     done: list[str] = []
     for e in entries:
         rel = str(e["path"])
@@ -64,6 +71,10 @@ def apply_plain_copy(entries: list[dict[str, Any]], source: Path, dest: Path, lo
         if not src.exists():
             if not e.get("if_exists"):
                 warn(f"plain_copy source missing: {src.as_posix()}")
+            continue
+        via = links.link_on_path(dest, rel)
+        if via is not None:
+            warn(f"plain_copy {rel} skipped: {via.as_posix()} is a link, writing would change its target")
             continue
         log(f"  [CP] {rel} (plain copy)")
         try:

@@ -31,9 +31,12 @@ the source. It does not read yaml
 where the worktree goes, or run post steps (:func:`run_post_steps` is the
 caller's, when it chooses).
 
-Always left out, whatever the spec says: ``.git`` (the source's git
-directory, or a linked worktree's ``.git`` file) and every registered
-worktree inside the source tree (the destination included). They are listed
+Always left out, whatever the spec says: every entry named ``.git``, at any
+depth (it is a name pattern, like ue-setup's default exclude) -- the
+source's git directory or a linked worktree's ``.git`` file at the root,
+and also a nested repository's ``.git`` directory and a submodule's ``.git``
+file, so those arrive as plain files without their git data -- and every
+registered worktree inside the source tree (the destination included). They are listed
 in :attr:`CloneResult.skipped`. ``.claude/settings.local.json`` gets no
 special treatment: the general rules copy it (git mode copies it as an
 ignored file) unless the spec excludes it.
