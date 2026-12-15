@@ -566,7 +566,9 @@ def test_the_coordinator_is_named_in_the_worker_definition_only():
                  "`USER ANSWER <범위> <스레드 id>/<답 메시지 id> — <답 요지>`",
                  "`답 반영 <범위> <스레드 id> — <요지>`",
                  "# 1. 사용자가 이 워커에게 직접 물었으면", "# 2. gds6 `decision answer`",
-                 "# 비상 경로: 스케줄러에 닿지 않을 때만", "`(thread <th-id>)`"):
+                 "# 비상 경로: 스케줄러에 닿지 않을 때만", "`(thread <th-id>)`",
+                 "`DECISION: terminal — <요지>`",
+                 "`답 반영 <범위> terminal — 사용자 직접: <요지>`"):
         assert want in head, want
     for name in ("milestone-scope-v2", "milestone-scheduler-v2"):
         assert "milestone-worker-v2 머리 주석" in text(name), name
@@ -836,3 +838,23 @@ def test_the_scope_run_picks_up_where_it_stood_after_a_restart():
     assert "flow_status 로 지금 열린 task 를 읽고 그 자리에서 이어 간다" in head
     build = _prompt("milestone-scope-v2", "build")
     assert build.startswith("재시작·압축 뒤에는 flow_status 로 이 task 를 다시 읽고")
+
+
+def test_the_host_sub_lead_relays_the_ask_lines_both_ways():
+    """claunch-gejaa review (s1433-ba-1): on a multi-host milestone the worker's
+    `USER ASK` and `답 반영` reach the scheduler only through the sub-lead, and
+    the scheduler's `USER ANSWER` comes back the same way."""
+    relay = " ".join(chart("milestone-host-v2").nodes["relay"].props["prompt"].split())
+    up = relay[relay.index("2. 워커의 보고·질문("):relay.index("고치지 않고 스케줄러에게 보낸다")]
+    down = relay[relay.index("3. 스케줄러의 답("):relay.index("그 범위의 워커에게")]
+    for line in ("`USER ASK`", "`답 반영`"):
+        assert line in up, line
+    assert "`USER ANSWER`" in down
+
+
+def test_a_worker_waiting_on_an_adoption_waits_for_the_schedulers_answer():
+    """claunch-gejaa review (s1433-ba-1): the worker asked the scheduler, so it
+    waits for `USER ANSWER`, not for an answer in a thread of its own."""
+    scope = _prompt("milestone-worker-v2", "scope")
+    i = scope.index("build 가 기존 커밋 채택을 물었으면")
+    assert scope[i:i + 80].startswith("build 가 기존 커밋 채택을 물었으면 스케줄러가 보내는 `USER ANSWER`")
