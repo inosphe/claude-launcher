@@ -87,7 +87,8 @@ const sections = [
   "sessFlags", "sessNote", "sessReminderNote", "sessTask", "sessPromptPacks",
   "sessBriefSection", "sessInputJournal",
   "sessHandoff", "sessSend", "sessMeshesSection", "sessBeads", "sessCommits",
-  "sessReborrow", "sessPerms", "sessSandbox", "sessCompact", "sessMigrate",
+  "sessReborrow", "sessPerms", "sessSandbox", "sessCompact", "sessToolSearch",
+  "sessMigrate",
 ];
 const stubs = `
 let sessName = "coder1", sessRunFold = null;
@@ -232,7 +233,8 @@ const OVERVIEW = ["sess-meta", "sessFlags", "sessNote", "sessReminderNote", "ses
 const MESSAGES = ["sessInputJournal", "sessHandoff", "sessSend", "sessQueued"];
 const MESH = ["sessMeshesSection"];
 const WORK = ["sessBeads", "sessCommits", "roleQuickJob"];
-const SETTINGS = ["sessReborrow", "sessPerms", "sessSandbox", "sessCompact", "sessMigrate"];
+const SETTINGS = ["sessReborrow", "sessPerms", "sessSandbox", "sessCompact",
+                  "sessToolSearch", "sessMigrate"];
 const TOP = ["sess-head", "sess-tabs", "sess-subtabs"];
 
 check("All draws every group, in order, each under its name",
@@ -256,7 +258,8 @@ check("Work draws its group alone", renderWith("work"), [...TOP, ...WORK]);
 check("Settings draws its group alone", renderWith("settings"),
       [...TOP, ...SETTINGS]);
 check("...and builds nothing else", built.slice().sort(),
-      ["sessCompact", "sessMigrate", "sessPerms", "sessReborrow", "sessSandbox"]);
+      ["sessCompact", "sessMigrate", "sessPerms", "sessReborrow", "sessSandbox",
+       "sessToolSearch"]);
 
 /* The 권한 tab (claunch-bxqxw) draws permissions-page.js's section alone;
    Overview draws the same section under Flags, and All does not draw it a
