@@ -8426,14 +8426,14 @@ def _request_report(target: str, reason: str, outcome: str, value: Any, *, by: s
     def op(r: Run) -> None:
         _require_progress(r)
         iid = _task_for_report(r, target)
-        n, value = _check_report(r, iid, outcome, value)
+        n, recorded = _check_report(r, iid, outcome, value)
         previous = pending_move(r.state)
         _refuse_over_parent_request(previous)
         last = r.inst[iid]["frame"].get("last_verify") or None
         request = {
             "id": f"mr-{secrets.token_hex(3)}", "kind": MOVE_KIND_REPORT,
             "node": n.id, "instance": iid, "label": n.label or None,
-            "title": n.get("title") or None, "outcome": outcome, "value": value,
+            "title": n.get("title") or None, "outcome": outcome, "value": recorded,
             "reason": note, "by": by,
             "from": [iid], "at": _iso(r.now),
             **({"last_verify": last} if last else {}),
