@@ -165,6 +165,31 @@ def test_the_mark_is_claimed_exclusively(repo, tmp_path):
     assert worktree._claim_repo_dir(got, repo) == got
 
 
+def test_an_unmarked_directory_with_content_is_not_claimed(repo, tmp_path, monkeypatch):
+    """s469: <value>/<repo name> already holding files with no owner mark is
+    nobody's to take -- the hashed name is used and the record says why."""
+    trees = tmp_path / "trees"
+    (trees / "Game").mkdir(parents=True)
+    (trees / "Game" / "someone.txt").write_text("x\n", encoding="utf-8")
+    monkeypatch.setenv(worktree.WORKTREE_DIR_ENV, str(trees))
+    base = worktree.worktrees_dir(repo)
+    assert base.parent == trees and base.name.startswith("Game-")
+    wt = worktree.create(repo, "one")
+    assert wt.path == base / "one"
+    assert not (trees / "Game" / worktree.REPO_MARK).exists()
+    assert any("no " + worktree.REPO_MARK in w for w in record_of(wt.path)["warnings"])
+    # the claim itself refuses the directory too
+    assert worktree._claim_repo_dir(trees / "Game", repo) == base
+
+
+def test_an_empty_unmarked_directory_is_claimed(repo, tmp_path, monkeypatch):
+    trees = tmp_path / "trees"
+    (trees / "Game").mkdir(parents=True)
+    monkeypatch.setenv(worktree.WORKTREE_DIR_ENV, str(trees))
+    assert worktree.create(repo, "one").path == trees / "Game" / "one"
+    assert (trees / "Game" / worktree.REPO_MARK).is_file()
+
+
 def test_an_override_on_another_volume_falls_back_for_a_block_clone_target(repo, tmp_path, monkeypatch):
     configure(repo, "clone: {}\n")
     monkeypatch.setenv(worktree.WORKTREE_DIR_ENV, str(tmp_path / "trees"))
@@ -213,6 +238,28 @@ def test_a_too_deep_checkout_is_refused_before_anything_is_made(repo, monkeypatc
         worktree.create(repo, "deep")
     assert not dest.exists()
     assert len(git(repo, "worktree", "list").splitlines()) == 1
+
+
+def test_the_length_is_measured_on_the_start_tree(repo, monkeypatch):
+    """s469: the checkout holds the tree of its start, not the source's index."""
+    first = git(repo, "rev-parse", "HEAD")
+    deep = "d" * 40 + "/" + "f" * 40 + ".txt"
+    (repo / deep).parent.mkdir()
+    (repo / deep).write_text("deep\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "deep")
+    dest_old = worktree.worktrees_dir(repo) / "old"
+    # room for the old tree (longest: .gitignore), none for the deep file
+    monkeypatch.setattr(worktree, "PATH_LIMIT", len(str(dest_old)) + 1 + len(".gitignore"))
+    assert worktree.create(repo, "old", start=first).path == dest_old
+    with pytest.raises(worktree.WorktreeError, match="path limit"):
+        worktree.create(repo, "new")                     # HEAD holds the deep file
+    # a staged deep file in the source is not in the start tree
+    git(repo, "checkout", "-q", first)
+    (repo / deep).parent.mkdir(exist_ok=True)
+    (repo / deep).write_text("deep\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    assert worktree.create(repo, "ol2", start=first).created
 
 
 def test_path_margin_turns_a_near_miss_into_a_warning(repo, monkeypatch):

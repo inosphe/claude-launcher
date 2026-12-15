@@ -714,24 +714,48 @@ def _read_mark(directory: Path) -> Optional[str]:
         return None
 
 
-def _repo_dir(base: Path, root: Path) -> Path:
-    """``<base>/<repo name>``, or ``<base>/<repo name>-<hash>`` when another
-    repository of the same name already owns the first (its :data:`REPO_MARK`
-    names another root). Read-only: :func:`_claim_repo_dir` writes the mark."""
+def _has_entries(directory: Path) -> bool:
+    try:
+        with os.scandir(directory) as it:
+            return any(True for _ in it)
+    except OSError:
+        return False
+
+
+def _repo_dir_why(base: Path, root: Path) -> Tuple[Path, str]:
+    """``<base>/<repo name>``, or ``<base>/<repo name>-<hash>`` -- with the
+    reason -- when the first is not this repository's to take: its
+    :data:`REPO_MARK` names another root, or it has no mark but already holds
+    something (nobody can say whose it is). Read-only:
+    :func:`_claim_repo_dir` writes the mark."""
     plain = base / root.name
     mark = _read_mark(plain)
-    if mark is None or mark == _repo_identity(root):
-        return plain
+    if mark == _repo_identity(root):
+        return plain, ""
+    if mark is None and not _has_entries(plain):
+        return plain, ""
     digest = hashlib.sha1(_repo_identity(root).encode("utf-8")).hexdigest()[:6]
-    return base / f"{root.name}-{digest}"
+    why = (f"{plain} belongs to another repository ({mark})" if mark is not None else
+           f"{plain} already exists with content and no {REPO_MARK}")
+    return base / f"{root.name}-{digest}", why
+
+
+def _repo_dir(base: Path, root: Path) -> Path:
+    return _repo_dir_why(base, root)[0]
 
 
 def _claim_repo_dir(directory: Path, root: Path) -> Path:
     """Write the owner mark of ``directory`` if nobody has (``O_EXCL``, so two
     repositories creating their first checkout at once cannot both win), and
     return the directory this repository ends up with."""
-    directory.mkdir(parents=True, exist_ok=True)
     ident = _repo_identity(root)
+    if _read_mark(directory) is None and _has_entries(directory):
+        # someone's directory without a mark: never claim it (s469)
+        other = _repo_dir(directory.parent, root)
+        if other == directory:
+            raise WorktreeError(f"{directory} already holds files and has no {REPO_MARK}")
+        return _claim_repo_dir(other, root)
+    directory.mkdir(parents=True, exist_ok=True)
     try:
         fd = os.open(str(directory / REPO_MARK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
@@ -771,13 +795,13 @@ def worktree_root(root: Path) -> Tuple[Path, List[str]]:
         return default, []
     if not override.is_absolute():
         return root / override, []
-    base = _repo_dir(override, root)
+    base, why = _repo_dir_why(override, root)
     if _same_volume(root, base) is False and _block_clone_target(root):
         return default, [
             f"{WORKTREE_DIR_ENV}={override} is on another volume than {root}, "
             f"which block-clones: using {default} so the checkout can share blocks"
         ]
-    return base, []
+    return base, [f"using {base}: {why}"] if why else []
 
 
 def legacy_bases(root: Path) -> List[Path]:
@@ -1364,18 +1388,22 @@ def _head_commit(cwd: Path) -> str:
     return (done.stdout or "").strip() if done.returncode == 0 else ""
 
 
-def _longest_tracked(root: Path) -> int:
-    done = _git(["ls-files", "-z"], cwd=str(root))
+def _longest_tracked(root: Path, ref: str = "HEAD") -> int:
+    """The longest path in the tree of ``ref`` -- what the new checkout will
+    hold, which the source's index need not be (s469)."""
+    done = _git(["ls-tree", "-r", "-z", "--name-only", ref or "HEAD"], cwd=str(root))
     if done.returncode != 0:
         return 0
     return max((len(p) for p in (done.stdout or "").split("\0") if p), default=0)
 
 
-def check_path_length(root: Path, dest: Path, margin: int = 0) -> List[str]:
+def check_path_length(root: Path, dest: Path, margin: int = 0, ref: str = "HEAD") -> List[str]:
     """I16: refuse, before anything is made, a checkout whose files would not
     fit :data:`PATH_LIMIT`; warn when they fit only without ``margin``.
 
-    The length is ``len(dest) + 1 + the longest tracked path``. Build products
+    The length is ``len(dest) + 1 +`` the longest path in the tree of ``ref``
+    (what the checkout is made at: the start, the reused branch, or HEAD --
+    the source's index may hold other files). Build products
     are not tracked and sit deeper (shelter-zero-2: 153 characters against
     128 tracked), so the check alone does not see them: ``path_margin`` in
     ``.claunch/worktree.yaml`` is the key that covers that difference.
@@ -1385,7 +1413,7 @@ def check_path_length(root: Path, dest: Path, margin: int = 0) -> List[str]:
     if limit is None:
         return []
     prefix = len(os.path.abspath(str(dest))) + 1
-    total = prefix + _longest_tracked(root)
+    total = prefix + _longest_tracked(root, ref)
     if total > limit:
         raise WorktreeError(
             f"{dest} is too deep: its longest tracked file would be {total} characters, "
@@ -1665,7 +1693,13 @@ def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = Non
             dest = owned / dest.relative_to(base)
             if dest.exists():
                 raise WorktreeError(f"{dest} already exists")
-    warnings += check_path_length(root, dest, cfg.path_margin)
+    # An existing branch is checked out as it stands (resuming named work); a
+    # new one is cut from HEAD, or from `start` when the caller named one.
+    # `git worktree add` refuses either if the branch is checked out somewhere
+    # else, which is the refusal we want.
+    reused_branch = not detach and _branch_exists(root, name)
+    warnings += check_path_length(root, dest, cfg.path_margin,
+                                  ref=name if reused_branch else (start or "HEAD"))
     choice = None
     if cfg.kind == "clone":
         assert cfg.spec is not None
@@ -1673,11 +1707,6 @@ def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = Non
         if not choice.ok:
             raise WorktreeError(choice.refused)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    # An existing branch is checked out as it stands (resuming named work); a
-    # new one is cut from HEAD, or from `start` when the caller named one.
-    # `git worktree add` refuses either if the branch is checked out somewhere
-    # else, which is the refusal we want.
-    reused_branch = not detach and _branch_exists(root, name)
     record: dict = {
         "mode": "",
         "command": [],
