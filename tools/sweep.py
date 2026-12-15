@@ -141,6 +141,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -665,13 +666,48 @@ def known_failures_note(receipt) -> Optional[str]:
     return f"{excluded} known failure(s) excluded (baseline {where})"
 
 
+#: The one receipt verdict, shared with ``gates/regression_targets.py``
+#: (claunch-r0z6w.1.1.2). Loaded by path from this checkout: the delayed-sweep
+#: runner loads a snapshot's own ``tools/sweep.py`` while the installed
+#: ``claude_launcher`` may be older. When the file is absent (an older tree)
+#: ``is_green`` keeps the fallback rule below.
+VERDICT_MODULE = (
+    Path(__file__).resolve().parents[1] / "src" / "claude_launcher" / "gates" / "sweep_verdict.py"
+)
+_VERDICT_MODULES: dict = {}
+
+
+def _verdict_module():
+    path = VERDICT_MODULE
+    if path not in _VERDICT_MODULES:
+        module = None
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "_claude_launcher_sweep_verdict", path)
+            if spec is not None and spec.loader is not None:
+                candidate = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(candidate)
+                if callable(getattr(candidate, "judge", None)):
+                    module = candidate
+        except Exception:  # noqa: BLE001 -- a missing copy must not hide the rule below
+            module = None
+        _VERDICT_MODULES[path] = module
+    return _VERDICT_MODULES[path]
+
+
 def is_green(receipt: dict) -> bool:
     """A receipt that judged a clean tree and found nothing wrong.
 
+    The rule is :func:`claude_launcher.gates.sweep_verdict.judge`, loaded by
+    path from this checkout, so ``regression_targets`` reads the same verdict.
     A person's ``skip`` is green whatever the counts say (the run was ended
     part way, and whatever had failed by then was waved through); a
-    ``reject`` is red.
+    ``reject`` is red. Without the module (a tree that predates it) the rule
+    below is used unchanged.
     """
+    verdict_module = _verdict_module()
+    if verdict_module is not None:
+        return bool(verdict_module.judge(receipt).get("green") is True)
     verdict = human_verdict(receipt)
     if verdict is not None:
         return verdict == "skip" and not receipt.get("dirty")

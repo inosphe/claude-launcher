@@ -76,10 +76,13 @@ GATES = {
     # ok and merge itself (claunch-mhydc). 0 the last marker is a pass,
     # 1 it is not, 2 could not tell.
     "review-marker": "review_marker",
-    # Which failed delayed-sweep jobs are young enough for improv-leader-v2's
-    # handle-regression? Read by its standby choice and by the step's target
-    # list, so a job that failed more than 7 days ago (by its created time)
-    # stops being a target (claunch-cqaij). 0 some, 1 none, 2 cannot tell.
+    # Which failed delayed-sweep jobs are improv-leader-v2's
+    # handle-regression targets? Read by its standby choice and by the step's
+    # target list, so a job that failed more than 7 days ago (by its created
+    # time) stops being a target (claunch-cqaij), and a red receipt whose
+    # failing shards all ran on a borrowed pool worker is `borrowed`, while an
+    # incomplete receipt without a human verdict is `inconclusive`
+    # (claunch-r0z6w.1.1.2). 0 some, 3 inconclusive only, 1 none, 2 cannot tell.
     "regression-targets": "regression_targets",
     # Has the run's session been idle for --for seconds (or exited)? Polled
     # by gds-job-v2's one wait, the only thing that ends that task-less run
