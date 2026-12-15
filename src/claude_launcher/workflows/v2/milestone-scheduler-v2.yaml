@@ -174,6 +174,13 @@ inputs:
 data:
   epic: {}
   tick: {}
+  # one-off-drain 이 「ANSWER 는 있으나 종료 질문이 아직 서지 않은」 자식을 기다리는 상한(초)
+  # (claunch-zcimd, 리뷰 CHANGES REQUESTED @ 73e5c05d5, th-866f59). 이 값이 없으면 그 자식이
+  # 남은 마감·wrapup 을 마칠 때까지 group 합류가 master 반영을 상한 없이 막는다. 600초는
+  # 자식의 end-decision 기한(5분)에 같은 길이의 여유를 더한 값이다 — ANSWER 뒤 마감이 그
+  # 안에 끝나지 않으면 자식을 끝내도 결과(ANSWER)는 보드에 남는다. 이 상한은 drain 작업의
+  # 지시이고 엔진이 재지 않는다.
+  one_off: {gate_wait_seconds: 600}
 
 nodes:
   locate:
@@ -829,6 +836,13 @@ nodes:
       멤버마다 그 이슈와 자식(MCP `children` 에서 workflow 가 improv-worker-v2 인 자식)을 본다.
       · 이슈에 `ANSWER` 코멘트가 있으면 결과가 있다. 그 멤버의 tend 가 아직 종료 질문에 답하지
         않았으면 지금 end 로 답해(멤버의 규칙 그대로) 멤버를 끝까지 진행한다.
+        자식의 종료 질문(end-decision·release-decision)이 아직 서지 않았으면(ANSWER 뒤 이슈
+        마감·wrapup 이 진행 중이다) 이 작업을 시작한 시각부터 ${data.one_off.gate_wait_seconds}초
+        까지 그 질문을 기다린다(MCP `flow_gates` 로 다시 본다). 그 안에 서면 end 로 답한다.
+        서지 않으면 이슈에 `ONE-OFF DRAINED @ <통합 HEAD> — ANSWER 있음, 종료 게이트 미도달`
+        코멘트를 남기고 MCP `kill` 로 자식을 끝낸다. 이 이슈는 answered 에 넣고 drained 에는
+        넣지 않는다 — 결과(ANSWER)는 보드에 있고, 멤버의 collect 도 ANSWER 를 먼저 읽어
+        outcome answered 로 끝난다.
       · ANSWER 가 없으면 이슈에 `ONE-OFF DRAINED @ <통합 HEAD> — <사유: 마일스톤 확인 단계로
         넘어감>` 코멘트를 남기고 MCP `kill` 로 그 자식을 끝낸다. 멤버의 tend 는 자식이 끝난 것을
         보고 state drained 로, collect 는 outcome drained 로 끝난다. 이슈는 닫지 않는다 — 답이 없는
@@ -836,7 +850,12 @@ nodes:
         사람이 다시 잡는다. kill 이 승인 카드로 가면 기다리지 않고 summary 에 적는다.
       남은 멤버가 없으면 아무것도 하지 않는다. 정리한(drained) 이슈 id 와 결과를 받은(answered)
       이슈 id 를 보고한다 — 다음 confirm 이 사용자 알림에 drained 를 싣는다.
-    done_when: group one-off 의 살아 있는 멤버마다 결과를 받았거나 ONE-OFF DRAINED 를 남기고 자식을 끝냈다(또는 kill 이 카드로 갔다는 기록이 있다).
+    done_when: >-
+      group one-off 의 살아 있는 멤버마다 셋 중 하나가 끝났다 — ANSWER 가 있어 종료 질문에
+      end 로 답했다, ANSWER 가 있으나 data.one_off.gate_wait_seconds 안에 종료 질문이 서지 않아
+      ONE-OFF DRAINED(종료 게이트 미도달)를 남기고 자식을 끝냈다(answered 로 분류), ANSWER 가
+      없어 ONE-OFF DRAINED 를 남기고 자식을 끝냈다(drained 로 분류). kill 이 승인 카드로 갔으면
+      그 기록이 summary 에 있다.
     returns:
       ok: {drained: list, answered: list, summary: str}
     effects: [session.kill, board.write, mesh.send]

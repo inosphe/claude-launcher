@@ -1023,3 +1023,32 @@ def test_a_live_one_off_member_holds_the_landing_until_the_drain_ends_it(tmp_pat
     d.report("tend", value={"state": "drained", "note": "ONE-OFF DRAINED"})
     d.report("collect", value={"outcome": "drained", "summary": "no answer before confirm"})
     assert d.labels() == ["land"]
+
+
+def test_an_answered_member_without_its_end_gate_is_drained_within_the_wait_cap(tmp_path, monkeypatch):
+    """Review of 73e5c05d5 (th-866f59): a child that left its ANSWER but has not
+    yet raised its end question gave the drain nothing to answer, so the group
+    held the landing without a bound. The drain now waits at most
+    data.one_off.gate_wait_seconds, then marks and ends the child; the issue is
+    answered (its ANSWER is on the board), and land opens. The cap itself is an
+    instruction to the drain -- the engine checks the order around it and the
+    one value the rendered prompt carries."""
+    d = _Scheduler(tmp_path, monkeypatch)
+    d.prepared(same_host=True)
+    d.report("scan-local", value={"exit": 0})
+    d.st = d.rt.fork("one-off", {"board": "/repo", "issue": "q-1", "difficulty": "easy",
+                                 "key": "/repo#q-1"}, now=T0, **d.kw)
+    d.report("spawn-child", value={"owner": "child-1", "evidence": "ASSIGN"})
+    d.report("dispatch", value={"next": "confirm", "summary": "all closed"})
+    d.report("build", value={"result": "passed", "head": "a" * 40})
+    d.report("verify", value={"next": "confirm", "head": "a" * 40, "summary": "none"})
+    [drain] = [t for t in d.st["tasks"] if t["label"].endswith("one-off-drain")]
+    assert d.st["data"]["one_off"] == {"gate_wait_seconds": 600}
+    assert "600초" in " ".join(drain["prompt"].split())
+    d.report("one-off-drain", value={"drained": [], "answered": ["q-1"], "summary": "q-1 gate cap"})
+    d.report("confirm", value={"head": "a" * 40})
+    d.report("verifier-end", value={"summary": "none"})
+    assert d.labels() == ["tend"]
+    d.report("tend", value={"state": "drained", "note": "ONE-OFF DRAINED — 종료 게이트 미도달"})
+    d.report("collect", value={"outcome": "answered", "summary": "ANSWER on the board"})
+    assert d.labels() == ["land"]

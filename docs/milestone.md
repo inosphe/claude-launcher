@@ -1147,7 +1147,11 @@ group 은 `do` 가 정상으로 끝나면 남은 멤버가 모두 끝날 때까�
 루프를 나가는 세 자리(`verify` 의 confirm, `verify-ask` 의 confirm, dispatch 의 `done`)에서
 `{break: milestone}` 앞에 `one-off-drain` 이 돈다. ANSWER 가 있는 자식은 결과를 받고, 없는 자식은 이슈에
 `ONE-OFF DRAINED @ <통합 HEAD> — <사유>` 를 남긴 뒤 `kill` 한다. 그 이슈는 닫지 않는다 — 답이 없는
-질문이고, 세션이 끝나면 데몬이 담당자를 비우고 open 으로 돌려놓는다. 정리한 이슈 id 는 confirm 의 사용자
+질문이고, 세션이 끝나면 데몬이 담당자를 비우고 open 으로 돌려놓는다. ANSWER 는 있는데 자식의 종료
+질문이 아직 서지 않았으면(마감·wrapup 진행 중) drain 은 스케줄러 data 의 `one_off.gate_wait_seconds`
+(600초)까지 그 질문을 기다리고, 서지 않으면 `ONE-OFF DRAINED @ <통합 HEAD> — ANSWER 있음, 종료 게이트
+미도달` 을 남긴 뒤 `kill` 한다. 그 이슈는 answered 로 분류된다(ANSWER 가 보드에 있다). 이 상한은 drain
+작업의 지시이고 엔진이 재지 않는다. 정리한 이슈 id 는 confirm 의 사용자
 알림에 한 줄씩 실린다. 스케줄러를 멈추면(stop 의 `end`) 엔진이 멤버를 취소하지만 자식 세션은 남으므로
 `stopped` 가 같은 코멘트를 남기고 자식을 끝낸다.
 
