@@ -192,7 +192,8 @@ def _cmd_scope_prune(args) -> int:
         session=os.environ.get("CLAUNCH_SESSION") or "", dry_run=args.dry_run)
     lines = [("would remove " if args.dry_run else "removed ") + p for p in out["removed"]]
     lines += [f"kept {k['worktree']}: {k['reason']}" for k in out["kept"]]
-    lines += [f"partial {p['worktree']}: files left at {p['left']} ({p['reason']})"
+    lines += [f"partial {p['worktree']}: {len(p['left'])} path(s) left, first "
+              f"{(p['left'] or ['?'])[0]} ({p['reason']})"
               for p in out["partial"]]
     _emit(args, {"ok": True, **out}, "\n".join(lines) or "no scope checkouts")
     # 0: nothing left behind; 4: a checkout was kept; 5: git unregistered a
@@ -1045,10 +1046,10 @@ def register(sub) -> None:
                    help="default: $CLAUNCH_SCRATCH")
     s = verb("scope-prune", _cmd_scope_prune,
              "remove this session's scope checkouts whose scope is closed and whose "
-             "HEAD is in the integration branch, with git worktree remove (no "
-             "--force, long paths on, one retry); a changed one, a linked one or "
-             "one that cannot be told stays, with the reason. Exit 0: none left; 4: "
-             "some kept; 5: some partial (unregistered, files left)")
+             "HEAD is in the integration branch, through claunch's own removal "
+             "(links removed as themselves, never followed; long paths; one retry); "
+             "a changed one or one that cannot be told stays, with the reason. Exit 0: none left; 4: "
+             "some kept; 5: some partial (files left; still registered, prune again)")
     s.add_argument("--repo", default="",
                    help="this host's clone (default: the planner's repo)")
     s.add_argument("--remote", default="",

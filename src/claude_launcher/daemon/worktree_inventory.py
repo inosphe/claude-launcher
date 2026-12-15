@@ -24,16 +24,16 @@ Three states, from the sessions joined to a checkout:
 Removal never follows a link. ``git worktree remove`` deletes through a
 directory junction or symlink inside the checkout into the tree it points at
 (claunch-4m2s9: a borrowed ``node_modules`` junction took 562 tracked files of
-another worktree with it), so every link inside the checkout is unlinked
-first and only then is the checkout handed to git. The branch is kept: a
-branch is history, and whether it can go is a separate decision.
+another worktree with it), so the checkout is deleted by claunch's own walk
+(:mod:`claude_launcher.worktree_remove`, claunch-t9ska.4), which removes a
+link as itself. The branch is kept: a branch is history, and whether it can
+go is a separate decision.
 """
 
 from __future__ import annotations
 
 import bisect
 import os
-import stat
 import sys
 import threading
 import time
@@ -525,56 +525,6 @@ def inside(child: str, parent: str) -> bool:
     return _inside(child, parent)
 
 
-def _is_link(entry: os.DirEntry) -> bool:
-    try:
-        if entry.is_symlink():
-            return True
-        is_junction = getattr(entry, "is_junction", None)
-        if is_junction is not None and is_junction():
-            return True
-        attrs = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
-        return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
-    except OSError:
-        return False
-
-
-def unlink_links(path: str) -> List[str]:
-    """Remove every symlink and junction under ``path`` — the link itself,
-    never what it points at — and answer the paths removed.
-
-    Walks without following a link, so a borrowed tree is never entered.
-    """
-    removed: List[str] = []
-    stack = [path]
-    while stack:
-        current = stack.pop()
-        try:
-            entries = list(os.scandir(current))
-        except OSError:
-            continue
-        for entry in entries:
-            if _is_link(entry):
-                try:
-                    # A junction or directory symlink is removed with rmdir,
-                    # which deletes the link and not the target's contents.
-                    try:
-                        os.rmdir(entry.path)
-                    except OSError:
-                        os.unlink(entry.path)
-                    removed.append(entry.path)
-                except OSError as exc:
-                    raise RemoveError(
-                        f"could not unlink {entry.path} before removal: {exc}"
-                    ) from exc
-                continue
-            try:
-                if entry.is_dir(follow_symlinks=False):
-                    stack.append(entry.path)
-            except OSError:
-                continue
-    return removed
-
-
 def _hosts_this_daemon(path: str) -> bool:
     here = os.path.abspath(__file__)
     return _inside(here, path) or _inside(os.getcwd(), path)
@@ -583,40 +533,26 @@ def _hosts_this_daemon(path: str) -> bool:
 def remove(root: str, path: str, *, force: bool = False) -> dict:
     """Remove the launcher worktree ``path`` of ``root``; the branch stays.
 
-    Without ``force`` git refuses a checkout with modified or untracked
-    files, and that refusal is passed on as the answer. With it, those files
-    are discarded.
+    Through the one removal, :func:`worktree_remove.remove` (claunch-t9ska.4),
+    as a person's explicit choice: a link inside is removed as itself and
+    never followed. Without ``force`` a checkout with modified tracked files
+    or ``??`` files it was not made with is refused before anything is
+    touched (claunch-0n31r). With it those are discarded, and the answer's
+    ``discarded`` lists them.
     """
+    from .. import worktree_remove
+
     if _hosts_this_daemon(path):
         raise RemoveError("this daemon is running from that checkout")
-    if not os.path.isdir(path):
-        # The directory is already gone; only git's record of it is left.
-        done = _git(["worktree", "prune"], cwd=root, timeout=None)
-        if done.returncode != 0:
-            raise RemoveError((done.stderr or "git worktree prune failed").strip())
-        return {"path": path, "root": root, "unlinked": [], "pruned": True}
-    if not force:
-        # Ask the question git would refuse on *before* touching the tree:
-        # unlinking first and then being refused would leave the checkout
-        # standing with its links gone (claunch-0n31r).
-        status = _git(["status", "--porcelain"], cwd=path)
-        if status.returncode != 0:
-            detail = (status.stderr or "").strip()
-            raise RemoveError(detail or "git status failed")
-        if (status.stdout or "").strip():
-            raise RemoveError(
-                f"'{path}' contains modified or untracked files, "
-                "use --force to delete it"
-            )
-    links = unlink_links(path)
-    args = ["worktree", "remove", *(["--force"] if force else []), path]
-    done = _git(args, cwd=root, timeout=None)
-    if done.returncode != 0 and os.path.isdir(path):
-        # A session that was just archived can still hold a file open for a
-        # moment on Windows; one retry covers that without hiding a refusal.
-        time.sleep(1.0)
-        done = _git(args, cwd=root, timeout=None)
-    if done.returncode != 0:
-        detail = (done.stderr or done.stdout or "").strip()
-        raise RemoveError(detail or "git worktree remove failed")
-    return {"path": path, "root": root, "unlinked": links}
+    done = worktree_remove.remove(root, path, session="", explicit=True, force=force)
+    if done["code"] == worktree_remove.CHANGES and not force:
+        raise RemoveError(f"'{path}' contains modified or untracked files, use --force "
+                          f"to delete it ({done['reason']})")
+    if done["state"] != worktree_remove.REMOVED:
+        raise RemoveError(done["reason"])
+    answer = {"path": path, "root": root, "unlinked": done["links"]}
+    if done.get("discarded"):
+        answer["discarded"] = done["discarded"]
+    if "already gone" in done["reason"]:
+        answer["pruned"] = True
+    return answer

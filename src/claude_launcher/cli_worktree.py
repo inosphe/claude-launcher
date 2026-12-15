@@ -619,6 +619,70 @@ def _cmd_info(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _resolve_checkout(target: str) -> tuple:
+    """``(main checkout, checkout path, why)`` for ``remove``'s argument: a
+    path (the checkout or a directory inside it), or the directory name of
+    one of this repository's linked worktrees; ``why`` says why it is
+    neither. The checkout is found by walking up from the argument as it is
+    written, judging every step with ``os.lstat`` alone: an argument that is
+    a link, or that reaches the checkout through one, is refused --
+    ``Path.is_dir`` and ``git rev-parse --show-toplevel`` follow a junction
+    and would name the checkout it points at (claunch-t9ska.4 review)."""
+    from .worktree_clone import links
+
+    if os.path.lexists(target):
+        here = Path(os.path.abspath(target))
+        for step in (here, *here.parents):
+            kind = links.classify(str(step))
+            if kind in (links.DIR_LINK, links.FILE_LINK):
+                return None, None, f"{step} is a link or junction: name the checkout itself"
+            if kind == links.DIR and os.path.lexists(str(step / ".git")):
+                root = worktree_mod.repo_root(str(step))
+                if root is None:
+                    return None, None, f"{step} is not a checkout of a repository"
+                return root, step, ""
+        return None, None, f"{target} is not inside a checkout"
+    root = worktree_mod.repo_root(os.getcwd())
+    if root is None:
+        return None, None, "no repository here to look the name up in"
+    done = worktree_mod._git(["worktree", "list", "--porcelain"], cwd=str(root))
+    named = [Path(line[len("worktree "):].strip())
+             for line in (done.stdout or "").splitlines() if line.startswith("worktree ")]
+    hits = [p for p in named if p.name == target and not worktree_mod._same_path(p, root)]
+    if len(hits) != 1:
+        return root, None, f"{len(hits)} of this repository's worktrees are named {target}"
+    return root, Path(os.path.abspath(str(hits[0]))), ""
+
+
+def _cmd_remove(args: argparse.Namespace) -> int:
+    from . import worktree_remove
+
+    root, path, why = _resolve_checkout(args.target)
+    if root is None or path is None:
+        print(f"{args.target}: {why} (give a path, or the directory name of one of this "
+              "repository's worktrees)", file=sys.stderr)
+        return EXIT_REFUSED
+    done = worktree_remove.remove(root, path, explicit=True, dry_run=args.dry_run)
+    if args.json:
+        print(json.dumps(done, indent=2))
+    else:
+        word = {"removed": "would remove" if args.dry_run else "removed",
+                "partial": "partial", "kept": "kept"}[done["state"]]
+        print(f"{word} {done['path']}" + (f": {done['reason']}" if done["reason"] else ""))
+        first = done.get("resumed")
+        if first:
+            print(f"  resumed a removal begun {first.get('at', '?')} by "
+                  f"{first.get('session') or '?'}{' (force)' if first.get('force') else ''}: "
+                  "its change check is not repeated")
+        for link in done["links"]:
+            print(f"  link removed (its target untouched): {link}")
+        for left in done["left"]:
+            print(f"  left: {left}")
+        if done["left_count"] > len(done["left"]):
+            print(f"  ... {done['left_count'] - len(done['left'])} more")
+    return EXIT_OK if done["state"] == worktree_remove.REMOVED else EXIT_REFUSED
+
+
 def register(sub) -> None:
     p = sub.add_parser(
         "worktree",
@@ -652,6 +716,28 @@ def register(sub) -> None:
                         help="the checkout, or a directory inside it (default: here)")
     p_info.add_argument("--json", action="store_true", help="dump it as JSON")
     p_info.set_defaults(func=_cmd_info)
+
+    p_remove = wsub.add_parser(
+        "remove", aliases=["rm"],
+        help="remove one checkout (the branch stays); links are removed as "
+             "themselves, never followed",
+        description=(
+            "The one removal every claunch caller uses (claunch-t9ska.4). Refuses "
+            "the main checkout, a path that is not a registered worktree, another "
+            "session's checkout (inside a session), and a checkout with modified "
+            "tracked files or untracked files it was not created with; ignored "
+            "files go. A link or junction inside is removed as itself, never "
+            "followed. A file that cannot be removed leaves the checkout partial "
+            "and registered: run remove again. No git --force is used. Exit 0 "
+            "removed, 1 kept or partial."
+        ),
+    )
+    p_remove.add_argument("target", help="the checkout (path, or a directory inside "
+                          "it), or the directory name of one of this repository's worktrees")
+    p_remove.add_argument("--dry-run", action="store_true",
+                          help="decide, and remove nothing")
+    p_remove.add_argument("--json", action="store_true", help="dump the answer as JSON")
+    p_remove.set_defaults(func=_cmd_remove)
 
     p_prune = wsub.add_parser(
         "prune",
