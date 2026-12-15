@@ -926,7 +926,13 @@ class Cleanup:
                 row["status"] = "deleting"
                 self._save(document)  # intent and evidence survive a crash
                 if row["kind"] == "worktree":
-                    _git(repo, "worktree", "remove", str(path))
+                    # The one removal (claunch-t9ska.4, .3), without force as
+                    # before: a change stays, a link inside goes as itself.
+                    from .. import worktree_remove
+
+                    done = worktree_remove.remove(repo, path, explicit=True)
+                    if done["state"] != worktree_remove.REMOVED:
+                        raise OSError(done["reason"] or done["state"])
                 else:
                     import shutil
                     _unlink_links(path)

@@ -2807,40 +2807,40 @@ class SetupFailed(MilestoneError):
     (claunch-7rmck)."""
 
 
-def _checkout(cwd: str, path: str, branch: str, *, new_branch: bool,
-              start: str = "", detach: bool = False) -> None:
-    """Make the checkout ``path`` of the repository of ``cwd`` the way
-    ``claunch worktree`` makes one (claunch-7rmck): through the repository's
-    create hook (``.claunch/worktree.yaml``, which brings in what a build
-    needs and git does not track) when it has one, ``git worktree add``
-    otherwise. A hook that cannot be read or fails raises
-    :class:`SetupFailed`.
-
-    ``detach`` checks ``branch`` -- a full commit SHA -- out detached. The
-    hook contract has no detach option; it is given the SHA as an existing
-    ``CLAUNCH_WT_BRANCH`` (``CLAUNCH_WT_NEW_BRANCH=0``), which a hook running
-    ``git worktree add <path> <branch>`` checks out detached."""
+def _checkout(cwd: str, path: str, branch: str, *, purpose: str, start: str = "",
+              detach: bool = False, name: str = "", scope: Optional[str] = None,
+              owner: Optional[str] = None, plain: bool = False) -> str:
+    """Make a checkout of the repository of ``cwd`` through
+    :func:`worktree.create` (claunch-t9ska.3), the one way claunch makes a
+    checkout: the repository's create hook or clone block when it has one,
+    a creation record (owner, purpose, scope) in either case. ``path`` is
+    where (empty: :func:`worktree.checkout_path` for ``purpose``), ``name``
+    the checkout's name (default: the directory name). ``branch`` is checked
+    out as it stands when it exists, cut from ``start`` otherwise;
+    ``detach`` checks the commit ``start`` out without a branch; ``plain``
+    makes it with ``git worktree add`` only (a checkout only git reads). A failure of
+    a hook or clone block raises :class:`SetupFailed` (the environment, never
+    a scope's failure, claunch-7rmck); any other failure
+    :class:`MilestoneError`. Answers the checkout's path."""
     from pathlib import Path
 
     from . import worktree as worktree_mod
 
     root = worktree_mod.repo_root(cwd)
-    hook, error = worktree_mod.load_create_hook(root) if root else (None, "")
-    if error:
-        raise SetupFailed(error)
-    if hook is None:
-        if detach:
-            _git(cwd, "worktree", "add", "--detach", path, branch)
-        elif new_branch:
-            _git(cwd, "worktree", "add", "-b", branch, path, *([start] if start else []))
-        else:
-            _git(cwd, "worktree", "add", path, branch)
-        return
+    if root is None:
+        raise MilestoneError(f"{cwd}: not in a git repository")
+    name = name or os.path.basename(os.path.normpath(path))
     try:
-        worktree_mod._run_create_hook(root, hook, Path(path), branch,
-                                      new_branch=new_branch, start=start)
+        made = worktree_mod.create(
+            Path(root), name, start=start, path=Path(path) if path else None,
+            detach=detach, purpose=purpose, owner=owner, scope=scope, plain=plain,
+            branch=None if detach or branch == name else branch)
     except worktree_mod.WorktreeError as exc:
-        raise SetupFailed(str(exc)) from None
+        cfg = worktree_mod.load_config(Path(root))
+        if not plain and (cfg.kind or cfg.error):
+            raise SetupFailed(str(exc)) from None
+        raise MilestoneError(str(exc)) from None
+    return str(made.path)
 
 
 def _cow_root(cwd: str):
@@ -2865,182 +2865,45 @@ def _volume(path: str):
     return os.stat(p).st_dev
 
 
-#: The built-in Windows root of the temporary checkouts (claunch-5psuz):
-#: short, and a sibling of the test output root ``C:/t``, never under it.
-WINDOWS_CHECKOUT_ROOT = "C:/cm"
-#: A temporary checkout's name: ``c-`` candidate, ``b-`` base, six hex.
-_CHECKOUT_NAME = re.compile(r"^[cb]-[0-9a-f]{6}$")
-#: Its owner record beside it: ``<root>/<name>.owner.json``.
-OWNER_SUFFIX = ".owner.json"
-#: Seconds past the integrate timeout before a dead owner's checkout is
-#: cleaned up.
-STALE_SLACK = 600
+def _temp_path(cwd: str, kind: str) -> Tuple[str, dict]:
+    """Where a temporary checkout (``kind`` ``c`` candidate, ``b`` base,
+    ``l`` landing) of the repository of ``cwd`` goes, not yet created, and
+    what to report of it (claunch-t9ska.3): ``<worktrees_dir>/t/<kind>-<6
+    hex>``, the repository's own volume (a block-cloning hook works only
+    there, claunch-f0rjn) and a short name (a deep path breaks MAX_PATH in a
+    CMake try-compile, claunch-5psuz); ``CLAUNCH_WORKTREE_DIR`` moves it as
+    it moves every checkout (I15). Temporary checkouts of ended processes
+    are reaped first (:func:`worktree_remove.reap_temp`, ``cleaned``).
+    ``path_len`` is for reference only: what the test makes below it is not
+    known here."""
+    from pathlib import Path
 
-
-def checkout_root() -> str:
-    """The configured root of the temporary checkouts
-    (``daemon.milestone_checkout_dir``): the value, a relative one anchored at
-    the launcher home; empty, :data:`WINDOWS_CHECKOUT_ROOT` on Windows and
-    ``""`` (the session scratch) elsewhere."""
-    from . import config, store
-
-    value = str(store.daemon_config().get("milestone_checkout_dir") or "").strip()
-    if not value:
-        return WINDOWS_CHECKOUT_ROOT if sys.platform == "win32" else ""
-    path = os.path.expanduser(value)
-    return path if os.path.isabs(path) else str(config.launcher_home() / path)
-
-
-def _on_drive(path: str, drive: str) -> str:
-    """``path`` moved to ``drive`` (``F:``) on Windows; unchanged elsewhere."""
-    if not drive:
-        return path
-    return drive + os.path.splitdrive(os.path.abspath(path))[1]
-
-
-def _place(cwd: str, root: str, scratch: Optional[str]) -> Tuple[str, str, bool]:
-    """``(directory, fallback reason, managed)`` for a temporary checkout of
-    the repository of ``cwd``: ``root`` when given, on the repository's volume
-    when its create hook block-clones (claunch-f0rjn), else ``scratch``.
-    ``managed`` is a directory the checkouts own (a root, not the scratch or
-    the system temp), the only kind stale checkouts are cleaned from."""
     from . import worktree as worktree_mod
-
-    cow = _cow_root(cwd)
-    if root and cow is not None and _volume(root) != _volume(str(cow)):
-        drive = os.path.splitdrive(str(cow))[0]
-        root = _on_drive(root, drive) if drive else ""
-    if not root and cow is not None:
-        root = str(worktree_mod.worktrees_dir(cow))
-        worktree_mod.hide_worktrees(cow)
-    if not root:
-        return (scratch or tempfile.gettempdir()), "", False
-    try:
-        os.makedirs(root, exist_ok=True)
-    except OSError as exc:
-        return (scratch or tempfile.gettempdir()), f"cannot use {root}: {exc}", False
-    return root, "", True
-
-
-def _owner_alive(record: dict) -> Optional[bool]:
-    """Whether the process an owner record names still runs: None when it
-    cannot be told (another host, no pid, an unreadable pid)."""
-    import socket
-
-    from .daemon_client import process_alive
-
-    if record.get("host") != socket.gethostname():
-        return None
-    try:
-        pid = int(record.get("pid"))
-    except (TypeError, ValueError):
-        return None
-    return process_alive(pid)
-
-
-def _clean_stale(cwd: str, root: str, timeout: int) -> List[str]:
-    """Remove the temporary checkouts an interrupted integrate left in
-    ``root`` (claunch-5psuz): a ``c-``/``b-`` checkout whose owner record
-    says its process has ended, older than ``timeout`` + :data:`STALE_SLACK`.
-    No record, an unreadable one, a process that may still run, a checkout of
-    another repository or one that would not go: it stays. Answers the
-    paths removed."""
     from . import worktree_remove
 
-    _git(cwd, "worktree", "prune", check=False)
-    mine = {os.path.normcase(os.path.abspath(ln[len("worktree "):]))
-            for ln in _git(cwd, "worktree", "list", "--porcelain",
-                           check=False).stdout.splitlines()
-            if ln.startswith("worktree ")}
-    now = time.time()
-    removed: List[str] = []
-    try:
-        entries = os.listdir(root)
-    except OSError:
-        return removed
-    for entry in entries:
-        if not entry.endswith(OWNER_SUFFIX):
-            continue
-        name = entry[:-len(OWNER_SUFFIX)]
-        if not _CHECKOUT_NAME.match(name):
-            continue
-        record_path = os.path.join(root, entry)
-        try:
-            with open(record_path, encoding="utf-8") as f:
-                record = json.load(f)
-            started = float(record.get("started"))
-        except (OSError, ValueError, TypeError, AttributeError):
-            continue
-        if now - started < timeout + STALE_SLACK or _owner_alive(record) is not False:
-            continue
-        path = os.path.join(root, name)
-        key = os.path.normcase(os.path.abspath(path))
-        if os.path.lexists(path):
-            if key in mine:
-                # The dead process's checkout, through the one removal
-                # (claunch-t9ska.4): its owner is the record beside it; a
-                # temporary checkout of an ended run does not stay (I12), so
-                # its changes are discarded -- a link is still never followed.
-                who = str(record.get("session") or "") or \
-                    f"pid:{record.get('pid')}@{record.get('host')}"
-                done = worktree_remove.remove(cwd, path, session=who, owner_hint=who,
-                                              force=True)
-                if done["state"] != worktree_remove.REMOVED:
-                    continue  # kept or partial: next time
-            elif os.path.lexists(os.path.join(path, ".git")):
-                continue  # another repository's checkout: its own call cleans it
-            elif not worktree_remove.delete_directory(path)["removed"]:
-                continue  # an open handle, or a link at the path: next time
-        try:
-            os.remove(record_path)
-        except OSError:
-            pass
-        removed.append(path)
-    if removed:
-        _git(cwd, "worktree", "prune", check=False)
-    return removed
-
-
-def _temp_path(cwd: str, kind: str, scratch: Optional[str], *, root: str = "",
-               timeout: int = 3600) -> Tuple[str, dict]:
-    """Where a temporary checkout (``kind`` ``c`` candidate, ``b`` base) of
-    the repository of ``cwd`` goes, not yet created, and what to report of it.
-
-    Under ``root`` (:func:`checkout_root`, short on Windows: a deep path
-    breaks MAX_PATH in a CMake try-compile, claunch-5psuz) with a short name
-    ``<kind>-<6 hex>``; on the repository's volume when its create hook
-    block-clones (claunch-f0rjn); in ``scratch`` when no root is given or it
-    cannot be made (``fallback`` says why). An owner record
-    (``<name>.owner.json``: pid, host, session, start) goes beside it, and
-    stale checkouts of dead owners in that directory are removed first
-    (``cleaned``). ``path_len`` is for reference only: what the test makes
-    below it is not known here."""
-    import socket
-
-    where, fallback, managed = _place(cwd, root, scratch)
-    cleaned = _clean_stale(cwd, where, timeout) if managed else []
+    root = Path(worktree_mod.repo_root(cwd) or cwd)
+    cleaned = worktree_remove.reap_temp(root)
+    base, _ = worktree_mod.worktree_root(root)
+    where = base / worktree_mod.PURPOSE_DIRS[worktree_mod.PURPOSE_TEMP]
+    worktree_mod.hide_worktrees(root)
     while True:
-        name = f"{kind}-{os.urandom(3).hex()}"
-        path = os.path.join(where, name)
-        if not os.path.exists(path) and not os.path.exists(path + OWNER_SUFFIX):
+        path = str(where / f"{kind}-{os.urandom(3).hex()}")
+        if not os.path.lexists(path):
             break
-    try:
-        with open(path + OWNER_SUFFIX, "w", encoding="utf-8") as f:
-            json.dump({"pid": os.getpid(), "host": socket.gethostname(),
-                       "session": request_context.session(),
-                       "started": time.time()}, f)
-    except OSError:
-        pass  # no record: a leftover is never cleaned automatically, never wrongly
-    info = {"root": where, "path": path, "path_len": len(path),
-            **({"fallback": fallback} if fallback else {}),
+    info = {"root": str(where), "path": path, "path_len": len(path),
             **({"cleaned": cleaned} if cleaned else {})}
     return path, info
 
 
-def _temp_checkout(cwd: str, path: str, at: str) -> None:
+def _temp_checkout(cwd: str, path: str, at: str, *, plain: bool = False) -> None:
     """A temporary detached checkout of the full SHA ``at`` at ``path``
-    (:func:`_checkout`)."""
-    _checkout(cwd, path, at, new_branch=False, detach=True)
+    (:func:`_checkout`, purpose ``temp``: the creation record names this
+    process, so :func:`worktree_remove.reap_temp` takes it if the run dies).
+    ``plain``: ``git worktree add`` only, for a checkout only git reads."""
+    from . import worktree as worktree_mod
+
+    _checkout(cwd, path, at, purpose=worktree_mod.PURPOSE_TEMP, start=at, detach=True,
+              plain=plain)
 
 
 def _drop_checkout(cwd: str, path: str) -> None:
@@ -3058,11 +2921,6 @@ def _drop_checkout(cwd: str, path: str) -> None:
     elif os.path.lexists(path):
         worktree_remove.delete_directory(path)
     _git(cwd, "worktree", "prune", check=False)
-    if not os.path.lexists(path):
-        try:
-            os.remove(path + OWNER_SUFFIX)
-        except OSError:
-            pass
 
 
 def ensure_worktree(planner: dict, path: str, *, start: str = "") -> dict:
@@ -3108,8 +2966,8 @@ def ensure_worktree(planner: dict, path: str, *, start: str = "") -> dict:
                       f"refs/heads/{branch}", check=False).returncode == 0
         # The repository's create hook makes it, as for any claunch worktree:
         # the engine build runs here (claunch-7rmck).
-        _checkout(repo, path, branch, new_branch=not exists,
-                  start="" if exists else (start or base))
+        path = _checkout(repo, path, branch, purpose="integration",
+                         start="" if exists else (start or base))
         created = True
     head = _git(path, "rev-parse", "HEAD").stdout.strip()
     return {"worktree": path, "branch": branch, "head": head, "created": created,
@@ -3121,13 +2979,14 @@ def ensure_worktree(planner: dict, path: str, *, start: str = "") -> dict:
 # checkout is (the create hook, its volume), removed when the scope is done
 # --------------------------------------------------------------------------- #
 
-#: The owner record of a scope checkout, in its git admin directory
-#: (``.git/worktrees/<name>/``): it goes with ``git worktree remove``.
+#: The owner record scope checkouts carried in their git admin directory
+#: before the creation record held owner and scope (claunch-t9ska.3): read
+#: for a checkout made then, never written.
 SCOPE_OWNER = "claunch-scope-owner.json"  # worktree_remove.SCOPE_OWNER reads the same
 
 
 def scope_dir_name(issue: str) -> str:
-    """``scope-<issue>``: the checkout's directory name, wherever it is."""
+    """``scope-<issue>``: the checkout's directory name."""
     return "scope-" + re.sub(r"[^A-Za-z0-9._-]+", "-", str(issue))
 
 
@@ -3140,133 +2999,170 @@ def _common_dir(path: str) -> str:
                 check=False).stdout.strip()
 
 
-def _admin_dir(path: str) -> str:
-    """The git admin directory of the worktree at ``path``."""
-    return _git(path, "rev-parse", "--absolute-git-dir").stdout.strip()
+def _scope_owner(path: str) -> Optional[dict]:
+    """``{session, scope, at}`` of the scope checkout at ``path``: from its
+    creation record (owner, scope), else the legacy :data:`SCOPE_OWNER`;
+    None when neither says."""
+    from pathlib import Path
 
+    from . import worktree as worktree_mod
 
-def _write_scope_owner(path: str, issue: str, session: str) -> dict:
-    record = {"session": session, "scope": issue,
-              "at": datetime.now().astimezone().isoformat(timespec="seconds")}
-    with open(os.path.join(_admin_dir(path), SCOPE_OWNER), "w", encoding="utf-8") as f:
-        json.dump(record, f, ensure_ascii=False)
-    return record
-
-
-def _read_scope_owner(path: str) -> Optional[dict]:
+    record = worktree_mod._read_record(Path(path))
+    if record.get("purpose") == worktree_mod.PURPOSE_SCOPE:
+        return {"session": str(record.get("owner") or ""), "scope": str(record.get("scope") or ""),
+                "at": str(record.get("claimed_at") or record.get("created_at") or "")}
+    admin = worktree_mod._admin_dir(Path(path))
     try:
-        with open(os.path.join(_admin_dir(path), SCOPE_OWNER), encoding="utf-8") as f:
-            record = json.load(f)
-    except (OSError, ValueError, MilestoneError):
+        with open(os.path.join(str(admin), SCOPE_OWNER), encoding="utf-8") as f:
+            legacy = json.load(f)
+    except (OSError, ValueError, TypeError):
         return None
-    return record if isinstance(record, dict) else None
+    return legacy if isinstance(legacy, dict) else None
 
 
-def scope_checkout(repo: str, issue: str, sha: str, *, scratch: str,
+def _claim_scope(path: str, issue: str, session: str) -> dict:
+    """Make the creation record of the scope checkout at ``path`` name
+    ``session`` and ``issue`` (a reuse: the checkout is this run's now). A
+    checkout made before the record existed gets one, holding only that."""
+    from pathlib import Path
+
+    from . import worktree as worktree_mod
+
+    at = datetime.now().astimezone().isoformat(timespec="seconds")
+    record = worktree_mod._read_record(Path(path)) or {"mode": "", "adopted": True}
+    record.update({"purpose": worktree_mod.PURPOSE_SCOPE, "owner": session,
+                   "scope": issue, "claimed_at": at})
+    worktree_mod._write_record(Path(path), record)
+    return {"session": session, "scope": issue, "at": at}
+
+
+def _worktrees(repo: str) -> List[Tuple[str, str]]:
+    """``(path, branch)`` of each worktree git lists for ``repo``, the main
+    checkout first; the branch is ``""`` when detached."""
+    out: List[Tuple[str, str]] = []
+    path, branch = "", ""
+    for line in _git(repo, "worktree", "list", "--porcelain").stdout.splitlines() + [""]:
+        if line.startswith("worktree "):
+            path, branch = line[len("worktree "):], ""
+        elif line.startswith("branch "):
+            branch = line[len("branch "):].removeprefix("refs/heads/")
+        elif not line and path:
+            out.append((os.path.abspath(path), branch))
+            path = ""
+    return out
+
+
+def _scope_worktrees(repo: str) -> List[Tuple[str, str, str]]:
+    """``(path, branch, scope id)`` of each scope checkout of ``repo``, by
+    what git registered and not by where it is (claunch-t9ska.3): a
+    worktree on ``scope/<id>``, or one whose directory is ``scope-<id>`` (a
+    checkout left detached or on another branch). A checkout someone moved
+    by hand is found at its registered path; a link that points at it from
+    elsewhere is never the way in (th-a0dbf0 m-79c2ad96)."""
+    out: List[Tuple[str, str, str]] = []
+    for path, branch in _worktrees(repo)[1:]:
+        if branch.startswith("scope/"):
+            out.append((path, branch, branch[len("scope/"):]))
+        elif os.path.basename(os.path.normpath(path)).startswith("scope-"):
+            out.append((path, branch, os.path.basename(os.path.normpath(path))[len("scope-"):]))
+    return out
+
+
+def _scratch_alias(scratch: str, issue: str) -> Tuple[str, str]:
+    """``(path, kind)`` of ``<scratch>/scope-<issue>``, where scope checkouts
+    were made before claunch-t9ska.3, judged by ``os.lstat`` alone
+    (:func:`links.classify`): never followed."""
+    from .worktree_clone import links
+
+    if not scratch:
+        return "", links.MISSING
+    alias = os.path.join(os.path.abspath(scratch), scope_dir_name(issue))
+    return alias, links.classify(alias)
+
+
+def scope_checkout(repo: str, issue: str, sha: str, *, scratch: str = "",
                    session: str = "") -> dict:
     """The worker's checkout of scope ``issue``: branch ``scope/<issue>`` at
     ``sha`` in a worktree of ``repo`` (claunch-l3pur.1).
 
-    An existing checkout of the scope -- at ``<scratch>/scope-<issue>`` or,
-    for a block-cloning create hook, at ``<worktrees_dir>/scope-<issue>`` --
-    is reused: ``git switch -C scope/<issue> <sha>`` there. Otherwise it is
-    made the way the integration checkout is (:func:`ensure_worktree`,
-    claunch-f0rjn): through the repository's create hook, and beside the
-    repository when the hook block-clones (``cow: true``) and the scratch is
-    on another volume -- the clone works only on the repository's volume.
-    Without a hook, or with ``cow: false``, it goes in the scratch as before.
+    An existing checkout of the scope is reused wherever git has it
+    registered (:func:`_scope_worktrees`: on ``scope/<issue>``, or named
+    ``scope-<issue>``) -- one made in the scratch before claunch-t9ska.3, or
+    moved by hand -- with ``git switch -C scope/<issue> <sha>`` there.
+    Otherwise it is made through :func:`worktree.create` (purpose ``scope``,
+    the create hook or clone block when the repository has one) at
+    ``<worktrees_dir>/sc/scope-<issue>``: the repository's volume, where a
+    block clone works (claunch-f0rjn), moved only by ``CLAUNCH_WORKTREE_DIR``
+    (I15). ``scratch`` no longer places it; ``<scratch>/scope-<issue>`` is
+    only looked at, as a link at most, and never followed.
 
-    The checkout's git admin directory gets an owner record
-    (:data:`SCOPE_OWNER`: session, scope, at) that :func:`scope_prune` reads:
-    a session removes only its own checkouts."""
-    from . import worktree as worktree_mod
-
+    The creation record names ``session`` and the scope: :func:`scope_prune`
+    reads it, and a session removes only its own checkouts."""
     if not issue:
         raise MilestoneError("scope-checkout: a scope id is required")
     repo = os.path.abspath(repo)
     sha = _full(repo, sha, "scope-checkout")
     branch = f"scope/{issue}"
     name = scope_dir_name(issue)
-    asked = os.path.abspath(os.path.join(scratch, name)) if scratch else ""
-    cow = _cow_root(repo)
-    beside = str(worktree_mod.worktrees_dir(cow) / name) if cow is not None else ""
-    # Reuse only a checkout git has registered for this repository: a
-    # directory left without its ``.git`` (a ``partial`` prune, a copy) inside
-    # the main checkout -- where ``worktrees_dir`` puts ``beside`` -- answers
-    # every git command as the main checkout, and ``switch -C`` there would
-    # move the main checkout's branch (claunch-l3pur.1 review).
-    registered = [p for p, _ in _scope_worktrees(repo)]
-    for path in (asked, beside):
-        if not (path and os.path.isdir(path) and os.listdir(path)):
-            continue
-        if not any(_same_path(path, p) for p in registered):
-            raise MilestoneError(f"{path}: exists and is not a worktree of {repo} "
-                                 "(not in git worktree list)")
+    from .worktree_clone import links
+
+    alias, kind = _scratch_alias(scratch, issue)
+    notes: List[str] = []
+    if kind in (links.DIR_LINK, links.FILE_LINK):
+        notes.append(f"{alias} is a link; not followed -- the checkout is used at the "
+                     "path git registered")
+    found = [p for p, b, i in _scope_worktrees(repo) if b == branch] or \
+        [p for p, b, i in _scope_worktrees(repo)
+         if os.path.basename(os.path.normpath(p)) == name]
+    if found:
+        path = found[0]
+        if not os.path.isdir(path):
+            raise MilestoneError(f"{path}: registered for {branch} but the directory "
+                                 "is missing (git worktree prune, then retry)")
         _git(path, "switch", "-C", branch, sha)
-        owner = _write_scope_owner(path, issue, session)
+        owner = _claim_scope(path, issue, session)
         return {"worktree": path, "branch": branch, "head": sha, "created": False,
-                "owner": owner}
-    moved_from = ""
-    path = asked
-    if cow is not None and (not asked or _volume(asked) != _volume(str(cow))):
-        worktree_mod.worktrees_dir(cow).mkdir(parents=True, exist_ok=True)
-        worktree_mod.hide_worktrees(cow)
-        moved_from, path = asked, beside
-    if not path:
-        raise MilestoneError("scope-checkout: no scratch directory (CLAUNCH_SCRATCH) "
-                             "and the repository's create hook does not block-clone")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+                "owner": owner, **({"notes": notes} if notes else {})}
     exists = _git(repo, "rev-parse", "--verify", "--quiet",
                   f"refs/heads/{branch}", check=False).returncode == 0
     if exists:
         # A branch left by an earlier checkout of this scope: it starts over at
         # the integration tip, as ``worktree add -B`` did.
         _git(repo, "branch", "-f", branch, sha)
-    _checkout(repo, path, branch, new_branch=not exists, start="" if exists else sha)
-    owner = _write_scope_owner(path, issue, session)
+    path = _checkout(repo, "", branch, purpose="scope", name=name, scope=issue,
+                     start="" if exists else sha, owner=session or None)
+    owner = _scope_owner(path) or {"session": session, "scope": issue, "at": ""}
     head = _git(path, "rev-parse", "HEAD").stdout.strip()
     return {"worktree": path, "branch": branch, "head": head, "created": True,
-            "owner": owner, **({"moved_from": moved_from} if moved_from else {})}
-
-
-def _scope_worktrees(repo: str) -> List[Tuple[str, str]]:
-    """``(path, branch)`` of each ``scope-*`` worktree of ``repo``; the
-    branch is ``""`` when detached."""
-    out: List[Tuple[str, str]] = []
-    path = ""
-    for line in _git(repo, "worktree", "list", "--porcelain").stdout.splitlines() + [""]:
-        if line.startswith("worktree "):
-            path = line[len("worktree "):]
-            branch = ""
-        elif line.startswith("branch "):
-            branch = line[len("branch "):].removeprefix("refs/heads/")
-        elif not line and path:
-            if os.path.basename(os.path.normpath(path)).startswith("scope-"):
-                out.append((os.path.abspath(path), branch))
-            path = ""
-    return out
+            "owner": owner, **({"notes": notes} if notes else {})}
 
 
 def scope_prune(repo: str, board, *, integration_branch: str, remote: str = "",
-                session: str = "", dry_run: bool = False) -> dict:
+                session: str = "", dry_run: bool = False, scratch: str = "") -> dict:
     """Remove this session's finished scope checkouts of ``repo``
     (claunch-l3pur.1): ``{"removed": [...], "kept": [{worktree, scope,
-    reason}], "partial": [{worktree, scope, reason, left}]}``. ``partial``
-    is a checkout whose files could not all be removed (a held file, a
-    path the walk could not delete): it stays registered with what is left,
-    and the next prune tries it again.
+    reason}], "partial": [{worktree, scope, reason, left}], "unlinked":
+    [...]}``. ``partial`` is a checkout whose files could not all be removed
+    (a held file, a path the walk could not delete): it stays registered with
+    what is left, and the next prune tries it again.
 
-    A ``scope-*`` worktree goes only when all of these hold, judged by what
-    it is and not by its path: its owner record names ``session``; it is on
-    ``scope/<id>`` for the ``<id>`` its directory names (a checkout reused for
-    another scope stays); scope ``<id>`` is closed on the board; its HEAD is
-    in ``integration_branch`` (local, or ``<remote>/<branch>``). Then it goes
+    A scope checkout (:func:`_scope_worktrees`, by what git registered,
+    wherever it is) goes only when all of these hold: its owner record
+    (the creation record, or the legacy :data:`SCOPE_OWNER`) names
+    ``session``; the record's scope is the one its branch names; it is on
+    ``scope/<id>``; scope ``<id>`` is closed on the board; its HEAD is in
+    ``integration_branch`` (local, or ``<remote>/<branch>``). Then it goes
     through the one removal, :func:`worktree_remove.remove`
     (claunch-t9ska.4): a link inside is removed as itself and never followed,
     a checkout with modified tracked files or ``??`` files it was not made
     with stays with the reason, a held file is retried once. Anything that
-    cannot be told keeps the checkout."""
+    cannot be told keeps the checkout.
+
+    A removed scope's ``<scratch>/scope-<id>`` that is a link (a checkout
+    moved by hand and linked back, th-a0dbf0 m-79c2ad96) is removed as a link
+    (:func:`links.remove_link`), never followed: ``unlinked``."""
     from . import worktree_remove
+    from .worktree_clone import links
 
     repo = os.path.abspath(repo)
     _git(repo, "worktree", "prune", check=False)
@@ -3277,8 +3173,8 @@ def scope_prune(repo: str, board, *, integration_branch: str, remote: str = "",
     removed: List[str] = []
     kept: List[dict] = []
     partial: List[dict] = []
-    for path, branch in _scope_worktrees(repo):
-        issue = os.path.basename(path)[len("scope-"):]
+    unlinked: List[str] = []
+    for path, branch, issue in _scope_worktrees(repo):
 
         def keep(reason: str) -> None:
             kept.append({"worktree": path, "scope": issue, "reason": reason})
@@ -3286,17 +3182,14 @@ def scope_prune(repo: str, board, *, integration_branch: str, remote: str = "",
         if not os.path.isdir(path):
             keep("the directory is missing")
             continue
-        owner = _read_scope_owner(path)
+        owner = _scope_owner(path)
         if owner is None:
-            keep(f"no owner record ({SCOPE_OWNER})")
+            keep("no owner record (claunch-create.json or " + SCOPE_OWNER + ")")
             continue
         if not session or owner.get("session") != session:
             keep(f"owned by {owner.get('session') or '?'}, not {session or '?'}")
             continue
         issue = str(owner.get("scope") or issue)
-        if scope_dir_name(issue) != os.path.basename(path):
-            keep(f"the owner record names scope {issue}")
-            continue
         if branch != f"scope/{issue}":
             keep(f"on {branch or 'a detached HEAD'}, not scope/{issue}")
             continue
@@ -3323,7 +3216,15 @@ def scope_prune(repo: str, board, *, integration_branch: str, remote: str = "",
             keep(done["reason"])
             continue
         removed.append(path)
-    return {"removed": removed, "kept": kept, "partial": partial, "dry_run": dry_run}
+        alias, kind = _scratch_alias(scratch, issue)
+        if kind == links.DIR_LINK and not dry_run:
+            try:
+                links.remove_link(alias)
+                unlinked.append(alias)
+            except OSError as exc:
+                keep(f"{alias}: the link stays ({exc})")
+    return {"removed": removed, "kept": kept, "partial": partial, "unlinked": unlinked,
+            "dry_run": dry_run}
 
 
 # --------------------------------------------------------------------------- #
@@ -3536,14 +3437,13 @@ def _outside_stops(board, name: str, scope: str, files: List[str]) -> List[dict]
     return stops
 
 
-def _base_control(worktree: str, head: str, test_cmd: str, timeout: int,
-                  scratch: Optional[str], root: str = "") -> dict:
+def _base_control(worktree: str, head: str, test_cmd: str, timeout: int) -> dict:
     """Run the candidate test the same way on ``head`` alone -- the
     integration branch without the scope (claunch-7rmck). ``{result:
     passed|failed|unknown, command, exit, tail, why}``: ``unknown`` when it
     could not be run (no test for this platform on ``head``, a worktree that
     would not check out) -- the candidate's failure is then counted as before."""
-    tmp, ck = _temp_path(worktree, "b", scratch, root=root, timeout=timeout)
+    tmp, ck = _temp_path(worktree, "b")
     started = time.monotonic()
     try:
         try:
@@ -3719,7 +3619,7 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
               scratch: Optional[str] = None, partial: bool = False,
               limit: int = DEFAULT_FAIL_LIMIT, timeout: int = 3600,
               unverified: str = "", worker_ref: str = "", remote: str = "origin",
-              checkout_root: str = "", verify=()) -> dict:
+              verify=()) -> dict:
     """Merge one worker result into the integration branch, or leave it.
 
     ``worktree`` is the scheduler's worktree of ``branch``. The candidate is
@@ -3858,7 +3758,7 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
                            "not in the scope's allowlist, no excluded glob or other "
                            "scope's allowlist covers them (integrate)") if out else ""
 
-    tmp, ck = _temp_path(worktree, "c", scratch, root=checkout_root, timeout=timeout)
+    tmp, ck = _temp_path(worktree, "c")
 
     def run() -> dict:
         try:
@@ -3888,8 +3788,7 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
         if failed is not None:
             command, test = failed
             base = (_base_known_failed(board, name, head)
-                    or _base_control(worktree, head, test_cmd, timeout, scratch,
-                                     checkout_root))
+                    or _base_control(worktree, head, test_cmd, timeout))
             # The candidate's own command, exit and tail travel with the
             # result whatever the base says (claunch-5psuz: a test-base answer
             # carried only the base's tail).
@@ -4451,7 +4350,8 @@ def verify_checkout(board, name: str, *, head: str, path: str = "") -> dict:
                       check=False).returncode == 0
         if exists:
             _git(repo, "branch", "--force", branch, head)
-        _checkout(repo, path, branch, new_branch=not exists, start="" if exists else head)
+        path = _checkout(repo, path, branch, purpose="integration",
+                         start="" if exists else head)
         before, created = "", True
     now = _git(path, "rev-parse", "HEAD").stdout.strip()
     return {"worktree": path, "branch": branch, "head": now, "moved": before != now,
@@ -4978,10 +4878,9 @@ def _land_local(planner: dict, head: str, *, name: str, scratch: Optional[str]) 
     if _git(repo, "merge-base", "--is-ancestor", head, old, check=False).returncode == 0:
         master = old  # landed before (a rerun after the board write failed)
     else:
-        tmp = tempfile.mkdtemp(prefix="land-", dir=scratch)
-        os.rmdir(tmp)
+        tmp, _ = _temp_path(repo, "l")
         try:
-            _git(repo, "worktree", "add", "--detach", tmp, old)
+            _temp_checkout(repo, tmp, old, plain=True)  # a merge: git alone reads it
             merge = _git(tmp, *_IDENT, "merge", "--no-ff", "--no-edit", "-m",
                          f"milestone {name}: land {planner.get('integration_branch')} "
                          f"({head[:12]})", head, check=False)

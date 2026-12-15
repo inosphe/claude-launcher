@@ -75,8 +75,8 @@ argparse 오류는 2.
 | `workers [--session S] [--concurrency N]` | 스케줄러(기본 `CLAUNCH_SESSION`)의 살아 있는 자식 워커를 `idle`(열린 범위 없음)·`active`·`parked`(쥔 범위가 전부 decision·held)로 나누고, Fleet 위임이 카드 없이 더 허용하는 수 `room`(위임이 없으면 null)과 state 의 next·ready 를 함께 낸다(claunch-rlta1) |
 | `assign <범위> --to <워커> [--host <호스트>]` | ready 인 범위 하나에 assignee 와 배정 코멘트. 동시 수를 넘으면 거절. `--host` 면 `--to` 는 그 호스트의 sub-lead 이고 코멘트가 `MILESTONE ASSIGNED: <sub-lead> @ <호스트>` 다(10절) |
 | `integrate <범위> --worktree <dir> --worker-sha <sha> [--worker-ref <브랜치> [--remote <r>]] --base-sha <sha> [--partial] [--unverified <확인 못 한 것>] [--verify <항목> ...] [--limit N]` | 병합 후보 시험과 병합(3절). 시험 명령은 에픽의 planner `candidate_test`(있으면 우선), 없으면 후보의 `.claunch/pool.yaml` `test` 에서 읽는다. `--partial` 은 기능 미완, `--unverified` 는 검증 환경 제한(9절), `--verify` 는 실행 확인 항목(13절). `--worker-ref` 면 그 브랜치를 fetch 해 끝이 `--worker-sha`(전체 SHA)와 같을 때만 진행한다(10절) |
-| `scope-checkout --scope <범위> --sha <sha> [--repo <r>] [--scratch <dir>]` | 워커의 범위 체크아웃(`scope/<범위>`)을 만든다. 있으면 재사용해 `switch -C`, 없으면 생성 훅으로 만들고, 훅이 `cow: true` 이고 scratch 가 저장소와 다른 볼륨이면 저장소의 worktree 디렉터리 아래 `scope-<범위>` 에 만든다. git 관리 디렉터리에 소유 기록(`claunch-scope-owner.json`)을 남긴다(claunch-l3pur.1) |
-| `scope-prune [--repo <r>] [--remote <r>] [--dry-run]` | 이 세션 소유이고 범위가 닫혔으며 HEAD 가 통합 브랜치에 든 `scope-*` 체크아웃을 `git worktree remove`(--force 없음)로 지운다. 미커밋 변경, 링크·junction, 다른 세션 소유, 판정 불가는 `kept` 에 이유와 함께 남긴다. remove 는 `core.longpaths=true` 로 돌고, 등록이 남은 실패는 3초 뒤 한 번 다시 시도한다. 등록은 지워졌는데 파일이 남으면 `partial`(남은 경로 `left`)이다. 종료 코드는 이 절 머리의 0·1·2 와 별도로 0(남은 것 없음)·4(`kept`)·5(`partial`)(claunch-l3pur.1) |
+| `scope-checkout --scope <범위> --sha <sha> [--repo <r>] [--scratch <dir>]` | 워커의 범위 체크아웃(`scope/<범위>`)을 만든다. git 에 등록된 그 범위의 체크아웃(브랜치 `scope/<범위>` 또는 디렉터리 `scope-<범위>`)이 어디에 있든 재사용해 `switch -C`, 없으면 `worktree.create`(purpose `scope`, 생성 훅·복제 명세 포함)로 `<worktrees_dir>/sc/scope-<범위>` 에 만든다. 생성 기록(`claunch-create.json`)에 소유 세션과 범위를 적는다(claunch-l3pur.1, claunch-t9ska.3). `--scratch` 는 위치를 정하지 않는다: `<scratch>/scope-<범위>` 가 링크이면 따라가지 않고 `notes` 에 적는다 |
+| `scope-prune [--repo <r>] [--remote <r>] [--dry-run]` | 이 세션 소유이고 범위가 닫혔으며 HEAD 가 통합 브랜치에 든 범위 체크아웃(git 에 등록된 브랜치 `scope/<범위>` 또는 디렉터리 `scope-<범위>`, 위치 무관)을 `worktree_remove.remove`(claunch-t9ska.4)로 지운다. 소유는 생성 기록, 없으면 종전의 `claunch-scope-owner.json` 으로 판정한다. 미커밋 변경, 다른 세션 소유, 판정 불가는 `kept` 에 이유와 함께 남긴다. 안의 링크는 링크 자체만 지우고 따라가지 않으며, 지운 범위의 `$CLAUNCH_SCRATCH/scope-<범위>` 가 링크이면 그 링크만 지운다(`unlinked`). 잡힌 파일은 한 번 다시 시도한다. 등록은 지워졌는데 파일이 남으면 `partial`(남은 경로 `left`)이다. 종료 코드는 이 절 머리의 0·1·2 와 별도로 0(남은 것 없음)·4(`kept`)·5(`partial`)(claunch-l3pur.1) |
 | `publish --workdir <dir> --branch <브랜치> [--sha <sha>] [--remote <r>] [--integration]` | 커밋 하나를 원격 브랜치에 올리고 `git ls-remote` 로 확인한다(10절). master·`main`·base_branch 는 거절, 통합 브랜치는 `--integration` 일 때만(fast-forward) |
 | `verify list\|record\|waive` | 병합된 범위의 확인 항목(13절). `record --result failed` 는 후속 직접 범위를 만들고 한도에 들지 않는 `play` 실패를 남긴다. `waive` 는 사람의 것이고 permissions 표가 에이전트를 거절하면 exit 9 |
 | `verify target\|checkout\|run\|judge\|next` | verifier 와 스케줄러가 쓰는 실행 확인 단계(13절 「verifier」). `judge` 는 결과 JSON 을 열린 항목과 정확 일치로 판정하고 `--record` 면 기록한다. `next` 는 스케줄러의 갈래(confirm·dispatch·ask) |
@@ -289,23 +289,21 @@ HTTP 를 부르지 않는다.
    `CLAUNCH_WT_NEW_BRANCH=0` — `git worktree add <경로> <SHA>` 가 detached 로 선다). 훅이
    실패하면 `failed`(stage `setup`)이고 범위에 `CANDIDATE SETUP FAILED` 를 남기되 실패 수에 넣지
    않는다. 스케줄러의 통합 워크트리(`worktree`, 엔진 빌드가 도는 곳)도 같은 훅으로 만든다.
-   훅이 블록 복제(`cow: true`)이면 복제는 저장소와 같은 볼륨에서만 되므로(claunch-f0rjn) 임시
-   후보·base 워크트리는 `$CLAUNCH_SCRATCH` 대신 저장소의 claunch worktree 디렉터리
-   (`claunch worktree` 의 기본 위치) 아래 `cand-<범위>-…`·`base-…` 로 만들고, 통합 워크트리는
-   `--dir` 가 다른 볼륨이면 그 아래 `integration-<브랜치>` 로 만들어 출력의 `worktree`·`moved_from`
-   에 적는다. 훅이 없거나 cow 가 아니면 지금처럼 scratch 와 `--dir` 그대로다. 이것은 속도
-   개선이다 — ue-setup 의 다른 볼륨 fallback 이 들어오면 다른 볼륨에서도 훅은 실패하지 않는다.
-3b. 임시 후보·base 워크트리는 짧은 루트에 짧은 이름(`c-<6hex>`·`b-<6hex>`)으로 만든다(claunch-5psuz).
-   세션 scratch 경로만으로 약 120자라 후보 시험의 CMake try-compile 이 Windows MAX_PATH(LongPathsEnabled=0)를
-   넘었다. 루트는 설정 `daemon.milestone_checkout_dir` 이고, 비면 Windows `C:/cm`, POSIX 는 세션 scratch
-   다(상대 경로는 런처 홈 기준). 테스트 산출물 루트(`C:/t`) 아래에는 두지 않는다 — 그 아래는 basetemp
-   리퍼가 세션 산출물로 다룬다(claunch-rjy58). 생성 훅이 `cow: true` 이고 루트가 저장소와 다른 볼륨이면
-   저장소 드라이브의 같은 경로(`<드라이브>:/cm`)를 쓴다. 루트를 만들 수 없으면 scratch 를 쓰고 출력의
-   `checkout.fallback` 에 이유를 적는다. 출력 `checkout{root, path, path_len}` 의 `path_len` 은 참고값이다
-   (시험 명령이 그 아래에 만드는 경로 길이는 여기서 알 수 없다). 워크트리 옆에 소유 기록
-   `<이름>.owner.json`(pid·호스트·세션·시작 시각)을 두고, 다음 호출은 그 루트에서 소유 프로세스가 끝났다고
-   확인되고 timeout+10분보다 오래된 `c-`/`b-` 워크트리만 지운다(`checkout.cleaned`). 기록이 없거나 읽을 수
-   없거나, 다른 호스트이거나, 프로세스 생존을 판단할 수 없거나, 지우기에 실패하면 남긴다.
+   통합 워크트리는 훅이 블록 복제(`cow: true`)이고 `--dir` 가 저장소와 다른 볼륨이면(claunch-f0rjn)
+   저장소의 claunch worktree 디렉터리 아래 `integration-<브랜치>` 로 만들어 출력의 `worktree`·
+   `moved_from` 에 적는다.
+3b. 임시 후보·base·착지 워크트리는 `worktree.create`(purpose `temp`)로 `<worktrees_dir>/t/` 아래에
+   짧은 이름(`c-<6hex>`·`b-<6hex>`·`l-<6hex>`)으로 만든다(claunch-t9ska.3). 저장소와 같은 볼륨이라
+   블록 복제가 되고, 위치를 옮기는 것은 모든 체크아웃과 같이 `CLAUNCH_WORKTREE_DIR` 하나다(I15).
+   종전의 설정 `daemon.milestone_checkout_dir` 와 Windows 기본값 `C:/cm`(claunch-5psuz)은 없어졌다.
+   출력 `checkout{root, path, path_len}` 의 `path_len` 은 참고값이다(시험 명령이 그 아래에 만드는
+   경로 길이는 여기서 알 수 없다). 생성 기록(`claunch-create.json`)에 pid·호스트·시작 시각을 적고,
+   만든 쪽이 끝날 때 `worktree_remove.remove` 로 지운다. 만들기 전에는 `worktree_remove.reap_temp` 가
+   이 호스트에서 프로세스가 끝났다고 확인되고 10분보다 오래된 temp 체크아웃을 지운다
+   (`checkout.cleaned`). 종전 위치(`C:/cm`)에 남은 체크아웃은 옆의 `<이름>.owner.json` 을 소유 기록으로
+   읽어 같은 규칙으로 지운다. 다른 호스트이거나 프로세스 생존을 판단할 수 없거나 지우기에 실패하면 남긴다.
+   복사로 들어온 `??` 파일(원본의 작업 중 파일)은 만든 직후 지운다: 복제 명세가 선언한 `junctions`·
+   `plain_copy` 경로와 링크 아래는 남기고, 링크는 따라가지 않는다(`git clean` 을 쓰지 않는다).
 4. 후보에서 시험 명령을 실행한다. 명령은 먼저 에픽 planner 블록의 `candidate_test` 키(있으면
    그 값이 우선하는 한 번만 다른 명령)이고, 비어 있으면 후보 체크아웃의 `.claunch/pool.yaml`
    `test` 블록(`docs/test-worker-pool.md` 11.3a, 단계마다 `windows`·`linux`·`macos`·`default`)에서
@@ -397,7 +395,7 @@ HTTP 를 부르지 않는다.
 
 | 노드 | 하는 일 |
 |---|---|
-| `rebase` | 워커 몫의 마일스톤 저장소 워크트리(`claunch milestone scope-checkout` 이 만든다. 기본 `$CLAUNCH_SCRATCH/scope-<범위>`, 블록 복제 훅이면 저장소 볼륨)에 통합 브랜치 끝에서 작업 브랜치를 새로 만든다. 그 SHA 가 설계 기준. 세션 cwd(같은 명세의 워커들이 함께 쓰는 workspace)에서는 브랜치를 바꾸지 않는다(claunch-1yeul) |
+| `rebase` | 워커 몫의 마일스톤 저장소 워크트리(`claunch milestone scope-checkout` 이 만든다. `<worktrees_dir>/sc/scope-<범위>`)에 통합 브랜치 끝에서 작업 브랜치를 새로 만든다. 그 SHA 가 설계 기준. 세션 cwd(같은 명세의 워커들이 함께 쓰는 workspace)에서는 브랜치를 바꾸지 않는다(claunch-1yeul) |
 | `design` | `G design` → `G wait`(`G` = `claunch milestone gds6 --spec <명세>`). 3(결정 대기)이면 설계 진행 화면 주소를 스케줄러에게 보내고 다시 기다린다. 2(연결 불가)는 스케줄러에게 따로 알린다. 6(열린 옛 실행)이나 409 거절이면 옛 실행을 이어 쓰지 않고 출력 그대로 스케줄러에게 「설계 거절」로 올린 뒤 사용자의 답(새 설계 / 재사용 `<run id>`)을 기다린다. 0 이면 `G status` 의 설계 기준 줄을 읽고, 실측·브랜치·프레임 판이 이번 값과 다르면 같은 식으로 올린다. 그다음 `G packet`. 범위 일감에 `DESIGN <run id> @ <설계 기준 커밋>` 과 설계 기준 줄, 패킷의 「허용 파일: …」 줄 코멘트 하나 |
 | `build` | 구현·시험. 결과 커밋은 이 런에서 새로 만든다. 이미 있는 커밋을 넣으려면 스케줄러를 거쳐 사용자 승인을 받는다. 범위 밖 전제를 발견하면 선행 이슈를 만들어 범위를 막고 `blocked` 로 돌아간다. 허용 파일 밖 파일은 고치기 전에 `outside` 로 판정받는다. 기능 미완은 `partial`, 검증 환경 제한은 `unverified` 로 보고한다(9절) |
 

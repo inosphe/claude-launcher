@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -718,13 +717,21 @@ def _rebased_tip(p: Plan, scratch: str) -> str:
     """Rebase the local tip onto the upstream in a throwaway detached worktree,
     so neither the checked-out tree nor any other session's tree is touched
     until the result is known to be whole."""
+    from . import worktree as worktree_mod
+    from . import worktree_remove
+
     os.makedirs(scratch, exist_ok=True)
     where = tempfile.mkdtemp(prefix="reposync-", dir=scratch)
-    os.rmdir(where)  # worktree add wants to create it
-    # creating a worktree materialises a checkout, which the subcommand alone
-    # cannot distinguish from the read-only `worktree list`
-    git(p.repo, "worktree", "add", "--detach", "--quiet", where, p.local,
-        timeout=GIT_TIMEOUT)
+    os.rmdir(where)  # worktree.create wants to create it
+    root = worktree_mod.repo_root(p.repo) or Path(p.repo)
+    # through worktree.create (claunch-t9ska.3), git worktree add only: a
+    # rebase reads nothing the create hook brings
+    try:
+        worktree_mod.create(Path(root), os.path.basename(where), path=Path(where),
+                            start=p.local, detach=True, plain=True,
+                            purpose=worktree_mod.PURPOSE_TEMP)
+    except worktree_mod.WorktreeError as exc:
+        raise SyncError(str(exc)) from None
     try:
         if not _ok(where, "rebase", "--rebase-merges", "--quiet", p.upstream):
             files = _conflicts(where) or ["(unknown -- see git status)"]
@@ -732,9 +739,10 @@ def _rebased_tip(p: Plan, scratch: str) -> str:
             raise RebaseConflict(files)
         return git(where, "rev-parse", "HEAD")
     finally:
-        git(p.repo, "worktree", "remove", "--force", where, check=False,
-            timeout=GIT_TIMEOUT)
-        shutil.rmtree(where, ignore_errors=True)
+        # the one removal (claunch-t9ska.4): a link inside goes as itself
+        worktree_remove.remove(p.repo, where, explicit=True, force=True)
+        if os.path.lexists(where):
+            worktree_remove.delete_directory(where)
         git(p.repo, "worktree", "prune", check=False)
 
 

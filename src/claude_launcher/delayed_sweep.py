@@ -1572,7 +1572,13 @@ def run_one(queue, ident, scratch):
     checkout = root / "checkout"
     root.mkdir(parents=True, exist_ok=True)
     try:
-        git(row["repo"], "worktree", "add", "--detach", str(checkout), row["sha"])
+        # through worktree.create (claunch-t9ska.3), git worktree add only:
+        # the sweep has always run on a plain checkout of the commit
+        from . import worktree as worktree_mod
+
+        worktree_mod.create(Path(worktree_mod.repo_root(row["repo"]) or row["repo"]),
+                            checkout.name, path=checkout, start=row["sha"], detach=True,
+                            plain=True, purpose=worktree_mod.PURPOSE_TEMP)
         if git(checkout, "rev-parse", row["ref"]) != row["sha"]:
             raise ValueError("immutable checkpoint ref changed")
         command = row["command"]
@@ -1633,5 +1639,10 @@ def run_one(queue, ident, scratch):
         queue.finish(ident, "retry", detail=str(exc))
     finally:
         # Remove only this runner's checkout; logs and receipts stay available.
-        if checkout.exists():
-            subprocess.run(["git", "-C", row["repo"], "worktree", "remove", str(checkout)], capture_output=True)
+        if os.path.lexists(checkout):
+            # The one removal (claunch-t9ska.4), changes discarded: the sweep's
+            # own temporary checkout does not stay (I12); a link inside goes
+            # as itself, never followed.
+            from . import worktree_remove
+
+            worktree_remove.remove(row["repo"], checkout, explicit=True, force=True)

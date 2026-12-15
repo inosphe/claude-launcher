@@ -514,6 +514,10 @@ def home(tmp_path, monkeypatch):
     # (claunch-llmi1: 24 failures in the delayed sweep, none in a shell).
     for name in _DAEMON_INSTANCE_VARS:
         monkeypatch.delenv(name, raising=False)
+    # worktree.create puts a checkout under CLAUNCH_WORKTREE_DIR when it is an
+    # absolute path: left set from the developer's shell, a test's checkouts
+    # would land in that real directory (claunch-t9ska.3).
+    monkeypatch.delenv("CLAUNCH_WORKTREE_DIR", raising=False)
     # Harness availability is remembered per process (a miss for 30 s). A test
     # that asked about `pi` earlier in the same xdist worker leaves a miss that
     # hides the `shutil.which` patch of a later one (claunch-qpl.1.1).

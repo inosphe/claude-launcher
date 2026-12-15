@@ -54,7 +54,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import List, Optional, Tuple, Union
 
 from . import herdr, worktree_clone
 from claude_launcher import request_context
@@ -1322,8 +1322,7 @@ def _run_create_hook(
 
     Returns the warnings the command reported on success (:func:`hook_warnings`)
     and, when there are any, writes them into the checkout's creation record
-    here -- milestone.py calls this without :func:`create`, and its checkouts
-    get no other record. :func:`create` writes the full record afterwards.
+    here; :func:`create` writes the full record afterwards.
 
     The command gets the request in its environment -- ``CLAUNCH_WT_ROOT``
     (the main checkout), ``CLAUNCH_WT_PATH`` (where the checkout must be),
@@ -1567,6 +1566,41 @@ def read_snapshot(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _clean_temp_untracked(dest: Path, spec: "Optional[worktree_clone.CloneSpec]") -> List[str]:
+    """Delete the ``??`` files a ``temp`` checkout's copy brought from the
+    source (th-a0dbf0 m-29807427): a test run there must see the commit, not
+    the source's work in progress. Run for a ``clone:`` block only -- a
+    ``create:`` hook decides what it brings (claunch-7rmck: the gitignored
+    build sources), and ``git worktree add`` brings no ``??`` file. Listed by ``git ls-files --others
+    --exclude-standard`` (ignored files stay: build caches); the paths the
+    clone spec declares as ``junctions`` or ``plain_copy`` and everything
+    below a link are kept, and the deletion is
+    :func:`worktree_remove.delete_entries` -- a link removed as itself, never
+    followed; no ``git clean``. Answers the warning that counts them."""
+    from . import worktree_remove
+
+    done = _git(["ls-files", "--others", "--exclude-standard", "-z"], cwd=str(dest))
+    if done.returncode != 0:
+        return [f"temp: could not list untracked files: {(done.stderr or '').strip()}"]
+    rels = [r for r in (done.stdout or "").split("\0") if r]
+    if not rels:
+        return []
+    declared = []
+    if spec is not None:
+        for entry in list(spec.junctions) + list(spec.plain_copy):
+            if isinstance(entry, dict) and entry.get("path"):
+                declared.append(Path(str(entry["path"])).as_posix().strip("/"))
+    kept = [r for r in rels if any(r == d or r.startswith(d + "/") for d in declared)]
+    out = worktree_remove.delete_entries(dest, [r for r in rels if r not in kept])
+    skipped = len(kept) + len(out["skipped"])
+    note = (f"temp: deleted {len(out['removed'])} untracked file(s) the copy brought"
+            + (f"; kept {skipped} (declared junction/plain_copy, or below a link)"
+               if skipped else "")
+            + (f"; {len(out['left'])} could not be deleted (first: {out['left'][0]})"
+               if out["left"] else ""))
+    return [note]
+
+
 def _steps_for(spec: "worktree_clone.CloneSpec", purpose: str) -> List[dict]:
     return [s for s in spec.post_steps
             if purpose in (s.get("purposes") or DEFAULT_STEP_PURPOSES)]
@@ -1629,7 +1663,8 @@ def _make_cloned(root: Path, dest: Path, name: str, cfg: WorktreeConfig,
 
 def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = None,
            detach: bool = False, purpose: str = PURPOSE_SESSION,
-           owner: Optional[str] = None) -> Worktree:
+           owner: Optional[str] = None, branch: Optional[str] = None,
+           scope: Optional[str] = None, plain: bool = False) -> Worktree:
     """Create -- or reuse -- the worktree ``name`` of the repository at ``root``.
 
     Reuse is deliberate: ``--worktree=review`` a second time should return to
@@ -1656,6 +1691,20 @@ def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = Non
     meant), snapshotted (:func:`_snapshot`, after them) and stamped with a
     creation record (owner, purpose, method, counts, warnings, post steps,
     error) that :func:`created_mode` and ``claunch worktree info`` read.
+
+    ``branch`` names the branch when it is not ``name`` (a scope checkout:
+    directory ``scope-<id>``, branch ``scope/<id>``); ``scope`` is the scope
+    id the record keeps (default ``name``). A ``temp`` checkout records the
+    process that made it (pid, host, started) for :func:`worktree_remove.reap_temp`,
+    which runs first and takes the temporary checkouts of processes that
+    ended; the ``??`` files its copy brought are deleted
+    (:func:`_clean_temp_untracked`).
+
+    ``plain`` makes it with ``git worktree add`` whatever the repository
+    declares: for a checkout that only git reads (a merge, a rebase, a test
+    run that never had the hook's files), where a block clone and its post
+    steps would cost minutes and give nothing. The record and the snapshot
+    are written as for any other.
     """
     if purpose not in PURPOSES:
         raise WorktreeError(f"purpose must be one of {', '.join(PURPOSES)}, not {purpose!r}")
@@ -1680,7 +1729,7 @@ def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = Non
             path=dest, name=name, branch=current_branch(dest) or name, created=False,
             create_mode=created_mode(dest),
         )
-    cfg = load_config(root)
+    cfg = WorktreeConfig() if plain else load_config(root)
     if cfg.error:
         raise WorktreeError(cfg.error)
     warnings = list(cfg.warnings) + location_warnings
@@ -1697,9 +1746,15 @@ def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = Non
     # new one is cut from HEAD, or from `start` when the caller named one.
     # `git worktree add` refuses either if the branch is checked out somewhere
     # else, which is the refusal we want.
-    reused_branch = not detach and _branch_exists(root, name)
+    branch_name = validate_name(branch) if branch else name
+    reused_branch = not detach and _branch_exists(root, branch_name)
     warnings += check_path_length(root, dest, cfg.path_margin,
-                                  ref=name if reused_branch else (start or "HEAD"))
+                                  ref=branch_name if reused_branch else (start or "HEAD"))
+    if purpose == PURPOSE_TEMP:
+        from . import worktree_remove
+
+        for gone in worktree_remove.reap_temp(root):
+            warnings.append(f"reaped the temporary checkout of an ended process: {gone}")
     choice = None
     if cfg.kind == "clone":
         assert cfg.spec is not None
@@ -1717,25 +1772,44 @@ def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = Non
         "warnings": warnings,
     }
     if purpose == PURPOSE_SCOPE:
-        record["scope"] = name
+        record["scope"] = scope or name
+    if purpose == PURPOSE_TEMP:
+        import socket
+
+        record.update({"pid": os.getpid(), "host": socket.gethostname(), "started": time.time()})
     hook = cfg.hook
     try:
         if cfg.kind == "clone":
             assert choice is not None
             record["mode"] = choice.method
-            _make_cloned(root, dest, name, cfg, choice, record, start=start,
+            _make_cloned(root, dest, branch_name, cfg, choice, record, start=start,
                          detach=detach, reused_branch=reused_branch)
         elif hook is not None:
             record["mode"] = creation_mode(root)["mode"]
             record["command"] = list(hook.command)
-            warnings.extend(_run_create_hook(root, hook, dest, name,
-                                             new_branch=not reused_branch, start=start))
+            if detach:
+                # The hook contract has no detach option: it gets the commit
+                # as an existing CLAUNCH_WT_BRANCH, which a hook running
+                # ``git worktree add <path> <branch>`` checks out detached.
+                at = _git(["rev-parse", "--verify", "--quiet", f"{start or 'HEAD'}^{{commit}}"],
+                          cwd=str(root))
+                if at.returncode != 0 or not (at.stdout or "").strip():
+                    raise WorktreeError(f"{start or 'HEAD'} is not a commit of {root}")
+                warnings.extend(_run_create_hook(root, hook, dest, at.stdout.strip(),
+                                                 new_branch=False, start=""))
+            else:
+                warnings.extend(_run_create_hook(root, hook, dest, branch_name,
+                                                 new_branch=not reused_branch, start=start))
         else:
             record["mode"] = MODE_GIT
-            _worktree_add(root, dest, name, start=start, detach=detach,
+            _worktree_add(root, dest, branch_name, start=start, detach=detach,
                           reused_branch=reused_branch, no_checkout=False)
         record["restored"], checked = _post_check(dest, revert=hook is None)
         warnings.extend(checked)
+        if purpose == PURPOSE_TEMP and cfg.kind == "clone":
+            # Only claunch's own copy: a create hook's untracked files are
+            # what it brings in on purpose (the build's ignored sources).
+            warnings.extend(_clean_temp_untracked(dest, cfg.spec))
         if cfg.kind == "clone" and cfg.spec is not None:
             outcomes = worktree_clone.run_post_steps(_steps_for(cfg.spec, purpose), root, dest)
             record["post_steps"] = [o.to_json() for o in outcomes]
@@ -1758,9 +1832,10 @@ def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = Non
             del record["warnings"]  # the record without warnings reads as before
         if _admin_dir(dest) is not None:
             _write_record(dest, record)
-    inherit_mcp_approval(root, dest)
+    if not plain:  # no agent is launched in a checkout only git reads
+        inherit_mcp_approval(root, dest)
     return Worktree(
-        path=dest, name=name, branch=current_branch(dest) or ("" if detach else name),
+        path=dest, name=name, branch=current_branch(dest) or ("" if detach else branch_name),
         created=True, create_mode=record["mode"],
         # Only a branch this call cut started at ``start``; a branch that
         # already existed was checked out as it stands (claunch-lf9ks.1.1).

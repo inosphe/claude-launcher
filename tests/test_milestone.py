@@ -2915,7 +2915,7 @@ def test_the_candidate_checkout_is_made_by_the_repositorys_create_hook(repo):
     b = milestone_board()
     milestone.assign(b, NAME, "s1", "w1")
     out = _integrate(b, repo, NEEDS_IGNORED)
-    assert out["result"] == "merged"
+    assert out["result"] == "merged", {k: out.get(k) for k in ("stage", "why", "tail", "base", "checkout")}
     # The hook got the HEAD's SHA as an existing branch: detached, no branch made.
     assert {ln.strip("*+ ") for ln in git(repo["wt"], "branch", "--list").splitlines()} == {
         "master", "milestone/shelter-M1", "worker"}
@@ -2968,7 +2968,7 @@ def test_a_block_cloning_hook_gets_checkouts_beside_the_repository(repo, monkeyp
     milestone.assign(b, NAME, "s1", "w1")
     out = _integrate(b, repo, FAIL)
     assert out["stage"] == "test-base"
-    where = worktree_mod.worktrees_dir(main)
+    where = worktree_mod.worktrees_dir(main) / "t"
     assert [p.parent for p in seen] == [where, where]
     assert re.fullmatch(r"c-[0-9a-f]{6}", seen[0].name)
     assert re.fullmatch(r"b-[0-9a-f]{6}", seen[1].name)
@@ -3009,7 +3009,7 @@ def test_a_same_volume_path_or_a_plain_hook_keeps_the_asked_directory(tmp_path, 
 
 
 # --------------------------------------------------------------------------- #
-# short checkout root, owner records, stale cleanup (claunch-5psuz)
+# temporary checkouts through worktree.create (claunch-5psuz, claunch-t9ska.3)
 # --------------------------------------------------------------------------- #
 
 def _spy_checkouts(monkeypatch):
@@ -3018,19 +3018,29 @@ def _spy_checkouts(monkeypatch):
 
     def spy(cwd, path, at):
         seen.append(Path(path))
-        assert Path(path + milestone.OWNER_SUFFIX).is_file()
         return real(cwd, path, at)
 
     monkeypatch.setattr(milestone, "_temp_checkout", spy)
     return seen
 
 
-def test_checkouts_go_under_the_short_root_with_short_names(repo, tmp_path, monkeypatch):
+def test_checkouts_go_under_the_worktrees_dir_with_short_names(repo, monkeypatch):
+    from claude_launcher import worktree as worktree_mod
+
     seen = _spy_checkouts(monkeypatch)
-    root = tmp_path / "cm"
+    made = []
+    real_create = worktree_mod.create
+
+    def spy_create(*a, **kw):
+        wt = real_create(*a, **kw)
+        made.append(worktree_mod._read_record(wt.path))
+        return wt
+
+    monkeypatch.setattr(worktree_mod, "create", spy_create)
+    root = worktree_mod.worktrees_dir(repo["main"]) / "t"
     b = milestone_board()
     milestone.assign(b, NAME, "s1", "w1")
-    out = _integrate(b, repo, FAIL, checkout_root=str(root))
+    out = _integrate(b, repo, FAIL)
     assert out["stage"] == "test-base"
     assert [p.parent for p in seen] == [root, root]
     assert re.fullmatch(r"c-[0-9a-f]{6}", seen[0].name)
@@ -3038,7 +3048,10 @@ def test_checkouts_go_under_the_short_root_with_short_names(repo, tmp_path, monk
     assert out["checkout"] == {"root": str(root), "path": str(seen[0]),
                                "path_len": len(str(seen[0]))}
     assert out["base"]["checkout"]["path"] == str(seen[1])
-    # Both checkouts and their owner records are gone.
+    # Made by worktree.create: a temp creation record naming this process.
+    assert [r["purpose"] for r in made] == ["temp", "temp"]
+    assert all(r["pid"] == os.getpid() for r in made)
+    # Both checkouts are gone, and nothing went to the scratch.
     assert list(root.iterdir()) == []
     assert list(repo["scratch"].iterdir()) == []
 
@@ -3052,80 +3065,72 @@ def test_a_test_base_answer_carries_the_candidates_tail(repo):
     assert out["command"] == fail and "candidate says why" in out["tail"]
 
 
-def test_a_root_that_cannot_be_made_falls_back_to_scratch_and_says_so(repo, tmp_path):
-    blocker = tmp_path / "a-file"
-    blocker.write_text("x", encoding="utf-8")
-    b = milestone_board()
-    milestone.assign(b, NAME, "s1", "w1")
-    out = _integrate(b, repo, BOTH_PASS, checkout_root=str(blocker / "cm"))
-    assert out["result"] == "merged"
-    assert out["checkout"]["root"] == str(repo["scratch"])
-    assert out["checkout"]["fallback"].startswith(f"cannot use {blocker / 'cm'}")
-
-
-def _leftover(repo, root, name, *, pid, age, host=None):
-    """A checkout an interrupted integrate left: registered, with an owner
-    record ``age`` seconds old naming ``pid``."""
-    import socket
-    import time
-
-    path = root / name
-    git(repo["wt"], "worktree", "add", "--detach", str(path), "HEAD")
-    (root / (name + milestone.OWNER_SUFFIX)).write_text(json.dumps(
-        {"pid": pid, "host": host or socket.gethostname(), "session": "s0",
-         "started": time.time() - age}), encoding="utf-8")
-    return path
-
-
 def _dead_pid():
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
     proc.wait()
     return proc.pid
 
 
+def _age(path, *, pid, age, host=None):
+    """Make the temporary checkout's creation record name ``pid`` on
+    ``host``, started ``age`` seconds ago: what an interrupted integrate
+    leaves."""
+    import socket
+    import time
+
+    from claude_launcher import worktree as worktree_mod
+
+    record = worktree_mod._read_record(path)
+    record.update(pid=pid, started=time.time() - age, host=host or socket.gethostname())
+    worktree_mod._write_record(path, record)
+
+
 def test_a_dead_owners_old_checkout_is_cleaned_and_nothing_else(repo, tmp_path):
-    root = tmp_path / "cm"
-    root.mkdir()
-    old = 3600 + milestone.STALE_SLACK + 60
+    import socket
+    import time
+
+    from claude_launcher import worktree as worktree_mod
+    from claude_launcher import worktree_remove
+
+    old = worktree_remove.TEMP_STALE_SECONDS + 60
     dead = _dead_pid()
-    gone = _leftover(repo, root, "c-aaaaaa", pid=dead, age=old)
-    live = _leftover(repo, root, "c-bbbbbb", pid=os.getpid(), age=old)
-    young = _leftover(repo, root, "b-cccccc", pid=dead, age=60)
-    elsewhere = _leftover(repo, root, "b-dddddd", pid=dead, age=old, host="another-host")
-    unowned = root / "c-eeeeee"
+    # made first, aged after: a temp create reaps before it makes its own
+    gone, live, young, elsewhere = (
+        worktree_mod.create(repo["main"], n, detach=True, purpose=worktree_mod.PURPOSE_TEMP).path
+        for n in ("c-aaaaaa", "c-bbbbbb", "b-cccccc", "b-dddddd"))
+    _age(gone, pid=dead, age=old)
+    _age(live, pid=os.getpid(), age=old)
+    _age(young, pid=dead, age=60)
+    _age(elsewhere, pid=dead, age=old, host="another-host")
+    unowned = tmp_path / "unowned"
     git(repo["wt"], "worktree", "add", "--detach", str(unowned), "HEAD")
+    # A checkout the old C:/cm root left: no creation record, an owner file beside it.
+    cm = tmp_path / "cm"
+    legacy = cm / "c-ffffff"
+    git(repo["wt"], "worktree", "add", "--detach", str(legacy), "HEAD")
+    (cm / "c-ffffff.owner.json").write_text(json.dumps(
+        {"pid": dead, "host": socket.gethostname(), "session": "s0",
+         "started": time.time() - old}), encoding="utf-8")
     b = milestone_board()
     milestone.assign(b, NAME, "s1", "w1")
-    out = _integrate(b, repo, BOTH_PASS, checkout_root=str(root))
+    out = _integrate(b, repo, BOTH_PASS)
     assert out["result"] == "merged"
-    assert out["checkout"]["cleaned"] == [str(gone)]
-    assert not gone.exists() and not (root / ("c-aaaaaa" + milestone.OWNER_SUFFIX)).exists()
+    assert sorted(out["checkout"]["cleaned"]) == sorted([str(gone), str(legacy)])
+    assert not gone.exists() and not legacy.exists()
+    assert not (cm / "c-ffffff.owner.json").exists()
     for kept in (live, young, elsewhere, unowned):
         assert kept.is_dir(), kept
     listed = git(repo["wt"], "worktree", "list")
     assert "c-aaaaaa" not in listed and "c-bbbbbb" in listed
 
 
-def test_checkout_root_reads_the_setting(monkeypatch, tmp_path):
-    from claude_launcher import config, store
+def test_the_checkout_root_setting_and_the_c_cm_default_are_gone():
+    from claude_launcher import store
 
-    monkeypatch.setattr(store, "daemon_config", lambda: {"milestone_checkout_dir": ""})
-    monkeypatch.setattr(sys, "platform", "win32")
-    assert milestone.checkout_root() == "C:/cm"
-    monkeypatch.setattr(sys, "platform", "linux")
-    assert milestone.checkout_root() == ""
-    monkeypatch.setattr(store, "daemon_config", lambda: {"milestone_checkout_dir": "cm"})
-    assert milestone.checkout_root() == str(config.launcher_home() / "cm")
-    monkeypatch.setattr(store, "daemon_config",
-                        lambda: {"milestone_checkout_dir": str(tmp_path / "x")})
-    assert milestone.checkout_root() == str(tmp_path / "x")
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="drive letters")
-def test_a_root_moves_to_the_repositorys_drive_for_a_cow_hook():
-    assert milestone._on_drive("C:/cm", "F:") == "F:\\cm"
-    assert milestone._on_drive("C:/cm", "") == "C:/cm"
-
+    assert "milestone_checkout_dir" not in store.DAEMON_DEFAULTS
+    for name in ("checkout_root", "WINDOWS_CHECKOUT_ROOT", "_clean_stale", "_place",
+                 "OWNER_SUFFIX", "_on_drive"):
+        assert not hasattr(milestone, name), name
 
 
 # --------------------------------------------------------------------------- #

@@ -1,6 +1,6 @@
 """A worker's scope checkout (claunch-l3pur.1): ``milestone.scope_checkout``
-makes it where the integration checkout goes (the create hook, the
-repository's volume for a block-cloning hook) and ``milestone.scope_prune``
+makes it through ``worktree.create`` at ``<worktrees_dir>/sc`` (claunch-t9ska.3)
+or reuses the one git has registered, and ``milestone.scope_prune``
 removes it once the scope is closed and merged -- only this session's, never
 with ``--force``, never through a link."""
 
@@ -79,11 +79,6 @@ def _hooked(main: Path, cow: bool) -> None:
         + ("  cow: true\n" if cow else ""), encoding="utf-8")
 
 
-def _other_volume(monkeypatch, main: Path) -> None:
-    monkeypatch.setattr(milestone, "_volume",
-                        lambda p: 1 if str(p).startswith(str(main)) else 2)
-
-
 def _checkout(repo, issue="s1", session="w1", sha=None):
     return milestone.scope_checkout(str(repo["main"]), issue, sha or repo["tip"],
                                     scratch=str(repo["scratch"]), session=session)
@@ -107,58 +102,75 @@ def _prune(repo, board, session="w1", **kw):
 
 
 # --------------------------------------------------------------------------- #
-# where the checkout is made
+# where the checkout is made: worktree.create, <worktrees_dir>/sc (claunch-t9ska.3)
 # --------------------------------------------------------------------------- #
 
-def test_without_a_hook_the_checkout_stays_in_the_scratch(repo):
+def _sc(repo) -> Path:
+    from claude_launcher import worktree as worktree_mod
+
+    return worktree_mod.worktrees_dir(repo["main"]) / "sc" / "scope-s1"
+
+
+def _record(path) -> dict:
+    from claude_launcher import worktree as worktree_mod
+
+    return worktree_mod._read_record(Path(path))
+
+
+def test_the_checkout_is_made_under_the_worktrees_dir(repo):
     out = _checkout(repo)
-    want = repo["scratch"] / "scope-s1"
-    assert out["worktree"] == str(want) and out["created"] and "moved_from" not in out
+    want = _sc(repo)
+    assert out["worktree"] == str(want) and out["created"]
     assert git(want, "symbolic-ref", "--short", "HEAD") == "scope/s1"
     assert out["head"] == repo["tip"] and out["owner"]["session"] == "w1"
+    record = _record(want)
+    assert (record["purpose"], record["owner"], record["scope"]) == ("scope", "w1", "s1")
+    assert not (repo["scratch"] / "scope-s1").exists()
+    assert git(repo["main"], "branch", "--list", "scope-s1") == ""
 
 
-def test_a_plain_hook_makes_it_in_the_scratch(repo, monkeypatch):
-    _hooked(repo["main"], cow=False)
-    _other_volume(monkeypatch, repo["main"])
-    out = _checkout(repo)
-    want = repo["scratch"] / "scope-s1"
-    assert out["worktree"] == str(want) and (want / "ignored.txt").is_file()
-
-
-def test_a_cow_hook_moves_it_beside_the_repository_on_another_volume(repo, monkeypatch):
-    from claude_launcher import worktree as worktree_mod
-
-    _hooked(repo["main"], cow=True)
-    _other_volume(monkeypatch, repo["main"])
-    out = _checkout(repo)
-    want = worktree_mod.worktrees_dir(repo["main"]) / "scope-s1"
-    assert out["worktree"] == str(want)
-    assert out["moved_from"] == str(repo["scratch"] / "scope-s1")
-    assert (want / "ignored.txt").is_file() and not (repo["scratch"] / "scope-s1").exists()
-    assert git(want, "symbolic-ref", "--short", "HEAD") == "scope/s1"
-
-
-def test_a_cow_hook_on_the_same_volume_keeps_the_scratch(repo):
+def test_a_hook_makes_it_there_too(repo):
     _hooked(repo["main"], cow=True)
     out = _checkout(repo)
-    assert out["worktree"] == str(repo["scratch"] / "scope-s1")
-    assert "moved_from" not in out
+    assert out["worktree"] == str(_sc(repo)) and (_sc(repo) / "ignored.txt").is_file()
+    assert _record(out["worktree"])["purpose"] == "scope"
 
 
-def test_an_existing_checkout_is_reused_and_switched(repo, monkeypatch):
-    from claude_launcher import worktree as worktree_mod
-
-    _hooked(repo["main"], cow=True)
-    _other_volume(monkeypatch, repo["main"])
+def test_an_existing_checkout_is_reused_and_switched(repo):
     first = _checkout(repo)
     commit(first["worktree"], "b.txt")
     tip = commit(repo["main"], "c.txt")
     again = _checkout(repo, session="w2", sha=tip)
     assert again["worktree"] == first["worktree"] and again["created"] is False
     assert git(again["worktree"], "rev-parse", "HEAD") == tip
-    assert again["owner"]["session"] == "w2"
-    assert str(worktree_mod.worktrees_dir(repo["main"])) in again["worktree"]
+    assert again["owner"]["session"] == "w2" and _record(again["worktree"])["owner"] == "w2"
+
+
+def test_a_scope_made_in_the_old_scratch_place_is_reused_there(repo):
+    """A live milestone's scope from before claunch-t9ska.3: registered at
+    ``<scratch>/scope-<id>`` with the legacy owner file. It is reused where it
+    is; nothing new is made under the worktrees dir."""
+    old = repo["scratch"] / "scope-s1"
+    git(repo["main"], "worktree", "add", "-q", "-b", "scope/s1", str(old), repo["tip"])
+    admin = Path(git(old, "rev-parse", "--absolute-git-dir"))
+    (admin / milestone.SCOPE_OWNER).write_text(json.dumps({"session": "w1", "scope": "s1"}),
+                                               encoding="utf-8")
+    tip = commit(repo["main"], "c.txt")
+    out = _checkout(repo, sha=tip)
+    assert out["worktree"] == str(old) and out["created"] is False
+    assert git(old, "rev-parse", "HEAD") == tip and not _sc(repo).exists()
+    # and the old place prunes through the same rules
+    _merge(repo, str(old))
+    got = _prune(repo, Board(s1="closed"))
+    assert got["removed"] == [str(old)] and not old.exists()
+
+
+def test_a_scope_found_by_its_branch_wherever_it_was_moved(repo, tmp_path):
+    moved = tmp_path / "elsewhere" / "w2-s1"
+    git(repo["main"], "worktree", "add", "-q", "-b", "scope/s1", str(moved), repo["tip"])
+    out = _checkout(repo)
+    assert out["worktree"] == str(moved) and out["created"] is False
+    assert not _sc(repo).exists()
 
 
 def test_a_left_branch_starts_over_at_the_tip(repo):
@@ -168,36 +180,31 @@ def test_a_left_branch_starts_over_at_the_tip(repo):
     assert out["created"] and git(out["worktree"], "rev-parse", "HEAD") == tip
 
 
-def test_a_leftover_directory_inside_the_repository_is_refused(repo, monkeypatch):
+def test_a_leftover_directory_inside_the_repository_is_refused(repo):
     """A directory without its ``.git`` under the main checkout (what a
-    ``partial`` prune leaves at ``<worktrees_dir>/scope-<id>``) is not reused:
-    git there answers as the main checkout, and ``switch -C`` would move the
-    main checkout's branch."""
-    from claude_launcher import worktree as worktree_mod
-
-    _hooked(repo["main"], cow=True)
-    _other_volume(monkeypatch, repo["main"])
-    leftover = worktree_mod.worktrees_dir(repo["main"]) / "scope-s1"
+    ``partial`` prune leaves at ``<worktrees_dir>/sc/scope-<id>``) is not
+    reused: git there answers as the main checkout, and ``switch -C`` would
+    move the main checkout's branch."""
+    leftover = _sc(repo)
     assert repo["main"] in leftover.parents, "the case is a directory inside the checkout"
     leftover.mkdir(parents=True)
     (leftover / "f.txt").write_text("leftover", encoding="utf-8")
     before = (git(repo["main"], "symbolic-ref", "--short", "HEAD"),
               git(repo["main"], "rev-parse", "HEAD"))
-    with pytest.raises(milestone.MilestoneError, match="not in git worktree list"):
+    with pytest.raises(milestone.MilestoneError, match="not a worktree"):
         _checkout(repo)
     assert (git(repo["main"], "symbolic-ref", "--short", "HEAD"),
             git(repo["main"], "rev-parse", "HEAD")) == before
     assert git(repo["main"], "branch", "--list", "scope/s1") == ""
-    assert not (Path(git(repo["main"], "rev-parse", "--absolute-git-dir"))
-                / milestone.SCOPE_OWNER).exists()
 
 
-def test_a_foreign_directory_at_the_path_is_refused(repo):
+def test_a_foreign_directory_in_the_scratch_is_not_touched(repo):
     other = repo["scratch"] / "scope-s1"
     other.mkdir()
     (other / "x").write_text("x", encoding="utf-8")
-    with pytest.raises(milestone.MilestoneError, match="not a worktree"):
-        _checkout(repo)
+    out = _checkout(repo)
+    assert out["worktree"] == str(_sc(repo))
+    assert (other / "x").read_text(encoding="utf-8") == "x"
 
 
 # --------------------------------------------------------------------------- #
@@ -318,6 +325,60 @@ def test_a_link_in_a_scope_checkout_is_removed_as_itself(repo, tmp_path, monkeyp
     assert not Path(out["worktree"]).exists()
 
 
+def _moved_and_linked(repo, tmp_path):
+    """th-a0dbf0 m-79c2ad96 (w2, sz-m1): the scope checkout was moved by
+    hand to another place, registered there, and ``<scratch>/scope-<id>``
+    is a junction to it. Inside it, a junction to a shared tree with a
+    marker file (I10)."""
+    moved = tmp_path / "elsewhere" / "w2-s1"
+    git(repo["main"], "worktree", "add", "-q", "-b", "scope/s1", str(moved), repo["tip"])
+    admin = Path(git(moved, "rev-parse", "--absolute-git-dir"))
+    (admin / milestone.SCOPE_OWNER).write_text(json.dumps({"session": "w1", "scope": "s1"}),
+                                               encoding="utf-8")
+    alias = repo["scratch"] / "scope-s1"
+    _link(moved, alias)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "marker.txt").write_text("keep", encoding="utf-8")
+    (moved / ".gitignore").write_text("Binaries\n", encoding="utf-8")
+    git(moved, "add", ".gitignore")
+    git(moved, "commit", "-qm", "ignore Binaries")
+    _link(shared, moved / "Binaries")
+    return moved, alias, shared
+
+
+def test_a_scratch_junction_to_a_moved_checkout_is_never_followed(repo, tmp_path):
+    from claude_launcher.worktree_clone import links
+
+    moved, alias, shared = _moved_and_linked(repo, tmp_path)
+    out = _checkout(repo, sha=git(moved, "rev-parse", "HEAD"))
+    assert out["worktree"] == str(moved) and out["created"] is False
+    assert any("is a link; not followed" in n for n in out["notes"])
+    assert links.classify(alias) == links.DIR_LINK
+    # removing through the link is refused: the checkout and the marker stay
+    refused = worktree_remove.remove(str(repo["main"]), str(alias), session="w1")
+    assert refused["state"] == worktree_remove.KEPT, refused
+    assert links.classify(alias) == links.DIR_LINK and (moved / "a.txt").is_file()
+    # an unfinished scope keeps both
+    got = _prune(repo, Board(s1="open"), scratch=str(repo["scratch"]))
+    assert got["removed"] == [] and got["unlinked"] == []
+    assert links.classify(alias) == links.DIR_LINK and (moved / "a.txt").is_file()
+    assert (shared / "marker.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_a_done_moved_checkout_goes_by_its_registered_path_and_the_link_by_itself(repo,
+                                                                                  tmp_path):
+    from claude_launcher.worktree_clone import links
+
+    moved, alias, shared = _moved_and_linked(repo, tmp_path)
+    _merge(repo, str(moved))
+    got = _prune(repo, Board(s1="closed"), scratch=str(repo["scratch"]))
+    assert got["removed"] == [str(moved)] and got["unlinked"] == [str(alias)], got
+    assert not os.path.lexists(moved) and links.classify(alias) == links.MISSING
+    assert (shared / "marker.txt").read_text(encoding="utf-8") == "keep"
+    assert repo["scratch"].is_dir()
+
+
 def _held(monkeypatch, name, times):
     """``os.unlink`` of a file named ``name`` fails ``times`` times, as a
     file another process holds."""
@@ -411,7 +472,7 @@ def test_the_commands_take_the_repo_and_branch_from_the_planner(repo, monkeypatc
         return json.loads(capsys.readouterr().out)
 
     out = run("scope-checkout", "--scope", "s1", "--sha", repo["tip"])
-    assert out["worktree"] == str(repo["scratch"] / "scope-s1")
+    assert out["worktree"] == str(_sc(repo))
     assert out["owner"]["session"] == "w1"
     commit(out["worktree"], "b.txt")
     _merge(repo, out["worktree"])
