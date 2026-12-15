@@ -3153,12 +3153,18 @@ def scope_checkout(repo: str, issue: str, sha: str, *, scratch: str,
     asked = os.path.abspath(os.path.join(scratch, name)) if scratch else ""
     cow = _cow_root(repo)
     beside = str(worktree_mod.worktrees_dir(cow) / name) if cow is not None else ""
-    common = _common_dir(repo)
+    # Reuse only a checkout git has registered for this repository: a
+    # directory left without its ``.git`` (a ``partial`` prune, a copy) inside
+    # the main checkout -- where ``worktrees_dir`` puts ``beside`` -- answers
+    # every git command as the main checkout, and ``switch -C`` there would
+    # move the main checkout's branch (claunch-l3pur.1 review).
+    registered = [p for p, _ in _scope_worktrees(repo)]
     for path in (asked, beside):
         if not (path and os.path.isdir(path) and os.listdir(path)):
             continue
-        if not (common and _same_path(_common_dir(path), common)):
-            raise MilestoneError(f"{path}: exists and is not a worktree of {repo}")
+        if not any(_same_path(path, p) for p in registered):
+            raise MilestoneError(f"{path}: exists and is not a worktree of {repo} "
+                                 "(not in git worktree list)")
         _git(path, "switch", "-C", branch, sha)
         owner = _write_scope_owner(path, issue, session)
         return {"worktree": path, "branch": branch, "head": sha, "created": False,
@@ -3220,11 +3226,50 @@ def _scope_worktrees(repo: str) -> List[Tuple[str, str]]:
     return out
 
 
+#: Seconds ``scope_prune`` waits before its one retry of a ``git worktree
+#: remove`` that failed with the checkout still registered: a file another
+#: process held made the first attempt fail and the second succeed on two of
+#: the checkouts removed by hand (holder: cause unknown).
+SCOPE_REMOVE_RETRY_SECONDS = 3.0
+
+
+def _remove_scope_worktree(repo: str, path: str) -> Tuple[str, str]:
+    """``git worktree remove`` of ``path`` without ``--force``, with long
+    paths on: ``("removed", "")``, ``("partial", <git's answer>)`` when git
+    dropped the registration and left files behind (it unlinks ``.git`` and
+    the admin entry first, then stops at a path over MAX_PATH; git cannot
+    remove such a directory again), or ``("failed", <git's answer>)`` when
+    the checkout is still registered after one retry."""
+    def attempt() -> subprocess.CompletedProcess:
+        return _git(repo, "-c", "core.longpaths=true", "worktree", "remove", path,
+                    check=False)
+
+    def registered() -> bool:
+        return any(_same_path(p, path) for p, _ in _scope_worktrees(repo))
+
+    proc = attempt()
+    for retry in (True, False):
+        if proc.returncode == 0 and not os.path.exists(path):
+            return "removed", ""
+        answer = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+        if not registered():
+            if not os.path.exists(path):
+                return "removed", ""
+            return "partial", answer
+        if not retry:
+            return "failed", answer
+        time.sleep(SCOPE_REMOVE_RETRY_SECONDS)
+        proc = attempt()
+    return "failed", answer  # pragma: no cover -- the loop always returns
+
+
 def scope_prune(repo: str, board, *, integration_branch: str, remote: str = "",
                 session: str = "", dry_run: bool = False) -> dict:
     """Remove this session's finished scope checkouts of ``repo``
     (claunch-l3pur.1): ``{"removed": [...], "kept": [{worktree, scope,
-    reason}]}``.
+    reason}], "partial": [{worktree, scope, reason, left}]}``. ``partial``
+    is a checkout git unregistered but could not empty (a path too long,
+    claunch-l3pur.1 review): its files are left at ``left`` for a person.
 
     A ``scope-*`` worktree goes only when all of these hold, judged by what
     it is and not by its path: its owner record names ``session``; it is on
@@ -3233,7 +3278,9 @@ def scope_prune(repo: str, board, *, integration_branch: str, remote: str = "",
     in ``integration_branch`` (local, or ``<remote>/<branch>``); no symbolic
     link or junction is under it. Then ``git worktree remove`` without
     ``--force``: a checkout with changes stays, with git's answer as the
-    reason. Anything that cannot be told keeps the checkout."""
+    reason (after one retry, :data:`SCOPE_REMOVE_RETRY_SECONDS` later, while
+    the checkout is still registered). Anything that cannot be told keeps
+    the checkout."""
     repo = os.path.abspath(repo)
     _git(repo, "worktree", "prune", check=False)
     tips = [ref for ref in (f"refs/heads/{integration_branch}",
@@ -3242,6 +3289,7 @@ def scope_prune(repo: str, board, *, integration_branch: str, remote: str = "",
                             check=False).returncode == 0]
     removed: List[str] = []
     kept: List[dict] = []
+    partial: List[dict] = []
     for path, branch in _scope_worktrees(repo):
         issue = os.path.basename(path)[len("scope-"):]
 
@@ -3290,12 +3338,16 @@ def scope_prune(repo: str, board, *, integration_branch: str, remote: str = "",
         if dry_run:
             removed.append(path)
             continue
-        proc = _git(repo, "worktree", "remove", path, check=False)
-        if proc.returncode != 0:
-            keep("git worktree remove: " + (proc.stderr or proc.stdout).strip())
+        state, answer = _remove_scope_worktree(repo, path)
+        if state == "partial":
+            partial.append({"worktree": path, "scope": issue, "left": path,
+                            "reason": "git worktree remove: " + answer})
+            continue
+        if state == "failed":
+            keep("git worktree remove: " + answer)
             continue
         removed.append(path)
-    return {"removed": removed, "kept": kept, "dry_run": dry_run}
+    return {"removed": removed, "kept": kept, "partial": partial, "dry_run": dry_run}
 
 
 # --------------------------------------------------------------------------- #

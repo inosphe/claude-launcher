@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -96,6 +97,11 @@ def _merge(repo, path):
     return head
 
 
+@pytest.fixture(autouse=True)
+def _no_retry_wait(monkeypatch):
+    monkeypatch.setattr(milestone, "SCOPE_REMOVE_RETRY_SECONDS", 0)
+
+
 def _prune(repo, board, session="w1", **kw):
     return milestone.scope_prune(str(repo["main"]), board, integration_branch=INTEGRATION,
                                  session=session, **kw)
@@ -161,6 +167,30 @@ def test_a_left_branch_starts_over_at_the_tip(repo):
     tip = commit(repo["main"], "c.txt")
     out = _checkout(repo, sha=tip)
     assert out["created"] and git(out["worktree"], "rev-parse", "HEAD") == tip
+
+
+def test_a_leftover_directory_inside_the_repository_is_refused(repo, monkeypatch):
+    """A directory without its ``.git`` under the main checkout (what a
+    ``partial`` prune leaves at ``<worktrees_dir>/scope-<id>``) is not reused:
+    git there answers as the main checkout, and ``switch -C`` would move the
+    main checkout's branch."""
+    from claude_launcher import worktree as worktree_mod
+
+    _hooked(repo["main"], cow=True)
+    _other_volume(monkeypatch, repo["main"])
+    leftover = worktree_mod.worktrees_dir(repo["main"]) / "scope-s1"
+    assert repo["main"] in leftover.parents, "the case is a directory inside the checkout"
+    leftover.mkdir(parents=True)
+    (leftover / "f.txt").write_text("leftover", encoding="utf-8")
+    before = (git(repo["main"], "symbolic-ref", "--short", "HEAD"),
+              git(repo["main"], "rev-parse", "HEAD"))
+    with pytest.raises(milestone.MilestoneError, match="not in git worktree list"):
+        _checkout(repo)
+    assert (git(repo["main"], "symbolic-ref", "--short", "HEAD"),
+            git(repo["main"], "rev-parse", "HEAD")) == before
+    assert git(repo["main"], "branch", "--list", "scope/s1") == ""
+    assert not (Path(git(repo["main"], "rev-parse", "--absolute-git-dir"))
+                / milestone.SCOPE_OWNER).exists()
 
 
 def test_a_foreign_directory_at_the_path_is_refused(repo):
@@ -291,6 +321,79 @@ def test_a_checkout_that_cannot_be_scanned_stays_and_the_rest_go_on(repo, monkey
     assert Path(one["worktree"]).is_dir() and not Path(two["worktree"]).exists()
 
 
+def _failing_remove(monkeypatch, outcomes, effect=None):
+    """``git worktree remove`` answers from ``outcomes`` in turn (``None``:
+    run the real git); every other git call is real. Returns the argv of each
+    remove asked for."""
+    real = milestone._git
+    asked = []
+
+    def fake(cwd, *args, check=True):
+        if "remove" in args and "worktree" in args:
+            asked.append(args)
+            answer = outcomes.pop(0)
+            if answer is None:
+                return real(cwd, *args, check=check)
+            if effect:
+                effect(args[-1])
+            return subprocess.CompletedProcess(["git", *args], 128, "", answer)
+        return real(cwd, *args, check=check)
+
+    monkeypatch.setattr(milestone, "_git", fake)
+    return asked
+
+
+def _unregister(path):
+    """What git leaves when it stops at a path too long: the ``.git`` file
+    and the admin entry are gone, the files are not."""
+    admin = git(path, "rev-parse", "--absolute-git-dir")
+    (Path(path) / ".git").unlink()
+    shutil.rmtree(admin)
+
+
+def test_remove_runs_with_long_paths_on(repo, monkeypatch):
+    out = _checkout(repo)
+    asked = _failing_remove(monkeypatch, [None])
+    got = _prune(repo, Board(s1="closed"))
+    assert got["removed"] == [out["worktree"]] and got["partial"] == []
+    assert asked[0][:2] == ("-c", "core.longpaths=true")
+    assert "--force" not in asked[0]
+
+
+def test_files_left_after_git_unregistered_the_checkout_are_partial(repo, monkeypatch):
+    out = _checkout(repo)
+    asked = _failing_remove(monkeypatch, ["error: cannot remove: Filename too long"],
+                            effect=_unregister)
+    got = _prune(repo, Board(s1="closed"))
+    assert len(asked) == 1, "an unregistered checkout is not retried"
+    assert got["removed"] == [] and got["kept"] == []
+    [part] = got["partial"]
+    assert part["worktree"] == part["left"] == out["worktree"] and part["scope"] == "s1"
+    assert "Filename too long" in part["reason"]
+    assert (Path(out["worktree"]) / "a.txt").is_file(), "the files are not touched"
+    assert "scope-s1" not in git(repo["main"], "worktree", "list")
+
+
+def test_a_held_file_is_retried_once_and_then_removed(repo, monkeypatch):
+    out = _checkout(repo)
+    asked = _failing_remove(monkeypatch, ["error: Permission denied", None])
+    got = _prune(repo, Board(s1="closed"))
+    assert len(asked) == 2
+    assert got["removed"] == [out["worktree"]] and got["kept"] == got["partial"] == []
+    assert not Path(out["worktree"]).exists()
+
+
+def test_a_checkout_still_held_after_the_retry_stays_with_gits_answer(repo, monkeypatch):
+    out = _checkout(repo)
+    asked = _failing_remove(monkeypatch, ["error: Permission denied (1)",
+                                          "error: Permission denied (2)"])
+    got = _prune(repo, Board(s1="closed"))
+    assert len(asked) == 2, "one retry only"
+    assert got["removed"] == [] and got["partial"] == []
+    assert got["kept"][0]["reason"] == "git worktree remove: error: Permission denied (2)"
+    assert Path(out["worktree"]).is_dir()
+
+
 def test_files_beside_the_checkout_are_kept(repo):
     out = _checkout(repo)
     report = repo["scratch"] / "scope-report-s1.md"
@@ -336,11 +439,11 @@ def test_the_commands_take_the_repo_and_branch_from_the_planner(repo, monkeypatc
     monkeypatch.setenv("CLAUNCH_SESSION", "w1")
     monkeypatch.setenv("CLAUNCH_SCRATCH", str(repo["scratch"]))
 
-    def run(*argv):
+    def run(*argv, code=0):
         p = argparse.ArgumentParser()
         cli_milestone.register(p.add_subparsers())
         args = p.parse_args(["milestone", *argv, "--spec", "shelter-M1", "--json"])
-        assert args.func(args) == 0
+        assert args.func(args) == code
         return json.loads(capsys.readouterr().out)
 
     out = run("scope-checkout", "--scope", "s1", "--sha", repo["tip"])
@@ -350,3 +453,11 @@ def test_the_commands_take_the_repo_and_branch_from_the_planner(repo, monkeypatc
     _merge(repo, out["worktree"])
     got = run("scope-prune")
     assert got["removed"] == [out["worktree"]] and got["kept"] == []
+
+    # what is left behind shows in the exit code: 4 kept, 5 partial
+    s2 = run("scope-checkout", "--scope", "s2", "--sha", repo["tip"])["worktree"]
+    board.status["s2"] = "open"
+    assert run("scope-prune", code=4)["kept"][0]["worktree"] == s2
+    board.status["s2"] = "closed"
+    _failing_remove(monkeypatch, ["error: Filename too long"], effect=_unregister)
+    assert run("scope-prune", code=5)["partial"][0]["left"] == s2
