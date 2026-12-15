@@ -1356,22 +1356,38 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
 #: s1433 m-924e8ad0).
 WORKER_IDLE, WORKER_ACTIVE, WORKER_PARKED = "idle", "active", "parked"
 
+#: The workflow of a scope worker (claunch-zcimd). The scheduler has other
+#: children -- the verifier (milestone-verify-v2) and one-off investigation
+#: children (improv-worker-v2) -- that hold no scope and must not be classed
+#: idle: an idle worker is the one a scope is assigned to and the one the
+#: dispatch's cleanup kills.
+SCOPE_WORKER_WORKFLOW = "milestone-worker-v2"
+
 
 def workers(st: dict, sessions: List[dict], delegations: Optional[List[dict]] = None) -> dict:
-    """Each live child session of the scheduler, classed for dispatch.
+    """Each live scope worker among the scheduler's children, classed for
+    dispatch.
 
     ``st`` is :func:`state`'s answer; ``sessions`` the children
     (``{name, status, workflow?}``, as ``GET /api/sessions/<s>/children``
     lists them); ``delegations`` the spawn delegations the scheduler holds
     there. ``{workers, idle, active, parked, room}``: ``room`` is how many
     more members the delegations allow with no card (``None``: no
-    delegation -- a spawn goes to the card)."""
+    delegation -- a spawn goes to the card).
+
+    A child whose ``workflow`` is known and is not
+    :data:`SCOPE_WORKER_WORKFLOW` is no worker and gets no row, unless it
+    holds a scope (the assignment is the record that it works on one). A child whose
+    workflow is unknown (empty) is classed as before."""
     waiting = set(st.get("decision") or []) | set(st.get("held") or [])
     holding = st.get("assignments") or {}
     rows: List[dict] = []
     for s in sessions:
         name = str(s.get("name") or "")
         if not name or str(s.get("status") or "") in ("exited", "unknown", ""):
+            continue
+        flow = str(s.get("workflow") or "")
+        if flow and flow != SCOPE_WORKER_WORKFLOW and not holding.get(name):
             continue
         scopes = list(holding.get(name) or [])
         if not scopes:

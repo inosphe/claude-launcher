@@ -6382,7 +6382,7 @@ routing_slots:
 자식 워커를 세우는 자리가 셋으로 갈린다. 일감마다 부르는 쪽이 난이도를 고르고, 그
 이름의 slot이 자식의 profile·모델을 정한다. 세 slot은 10f의 선언·설정·API를 그대로
 쓰므로 설정 페이지 Routing slots에 추가 UI 없이 나타난다. 절차 `improv-child-spawn-v2`
-하나가 조율자 둘과 워커가 쓴다 — 어느 워크플로의 slot인지는 `slot_owner`
+하나가 조율자 둘과 워커, 마일스톤 스케줄러(claunch-zcimd)가 쓴다 — 어느 워크플로의 slot인지는 `slot_owner`
 파라미터가 정한다.
 
 | slot | 뜻 | 내장 기본값 |
@@ -6396,6 +6396,9 @@ routing_slots:
 | `improv-coordinator-picker-v2/design` | 정말 어려운 설계·Decision 과제 | 조율자의 profile `@large` |
 | `improv-coordinator-picker-v2/hard` | 다소 어려운 과제 | 조율자의 profile `@medium` |
 | `improv-coordinator-picker-v2/easy` | 쉬운 과제 | 조율자의 profile `@small` |
+| `milestone-scheduler-v2/design` | 일회성 조사 자식 — 정말 어려운 설계·Decision 조사(claunch-zcimd) | 스케줄러의 profile `@large` |
+| `milestone-scheduler-v2/hard` | 일회성 조사 자식 — 다소 어려운 조사 | 스케줄러의 profile `@medium` |
+| `milestone-scheduler-v2/easy` | 일회성 조사 자식 — 쉬운 조사 | 스케줄러의 profile `@small` |
 
 - 선언은 각 워크플로 yaml의 `routing_slots:`다(`improv-coordinator-v2.yaml`,
   `improv-worker-v2.yaml`, `improv-coordinator-picker-v2.yaml`). 시작 입력은 두지 않는다 —
@@ -6409,7 +6412,7 @@ routing_slots:
   쪽도 `fork_calls`를 두지 않고 inline으로 진행한다. spawn 지시 산문은 부르는 노드에
   두지 않는다.
 - procedure의 파라미터: `board`·`issue`·`difficulty`·`relation`(필수)와
-  `slot_owner`(기본 `improv-coordinator-v2`)·`stack`(기본 `""`).
+  `slot_owner`(기본 `improv-coordinator-v2`)·`stack`(기본 `""`)·`round_mode`(기본 `auto`).
   - `slot_owner` — 난이도 slot을 소유한 워크플로. resolve는 `<slot_owner>/<difficulty>`로
     부른다. 값을 넘기지 않는 호출자(`improv-coordinator-v2`의 `assign`)는 조율자 slot을
     쓴다. `improv-coordinator-picker-v2`의 `assign`은 자기 이름을 넘긴다(claunch-day9l.1).
@@ -6417,13 +6420,17 @@ routing_slots:
     independent 자식(체크아웃이 트렁크에서 잘리고 착지 요청이 리더 착지 큐로 간다).
     주면 spawn에 `rebase_onto: <stack>`을 실어 스택 위에서 자르고, task에 기준 브랜치
     세 줄(기준 브랜치 `@ <tip>`, 통합 대상, 완료 보고·착지 요청 수신자 = 나)을 적는다.
+  - `round_mode` — 자식 런의 시작 입력 `round_mode`. `auto`면 싣지 않고(자식 런이 목표
+    수립 뒤 정한다), 그 밖의 값이면 `cflow_inputs`에 함께 싣는다. 마일스톤 스케줄러의
+    일회성 자식은 `investigation`을 준다 — 첫 회차가 브랜치·커밋·착지 없이 ANSWER
+    코멘트로 끝나는 조사 회차로 고정된다(claunch-zcimd).
 - procedure의 노드 둘:
   - `route` — `claunch route-slot resolve <slot_owner>/<난이도> --json`을 실행해
     `selector`(profile)·`model`·`source`·`skipped`를 보고한다. 값은 프롬프트가
     `${data.child_route.*}`로 다음 노드에 넘기므로 에이전트가 모델 이름을 기억해
     붙이지 않는다.
   - `spawn` — 그 값으로 MCP `spawn`을 부르고(`profile`·`model`, `workflow:
-    improv-worker-v2`, `role: worker`, `cflow_inputs: {issue, relation}`, `stack`이
+    improv-worker-v2`, `role: worker`, `cflow_inputs: {issue, relation}`(`round_mode`가 auto가 아니면 그 값도), `stack`이
     있으면 `rebase_onto`와 기준 세 줄 task, 세션 접두사 worktree), ASSIGN 코멘트에
     `난이도 → slot(<slot_owner>/<난이도>) → profile·model → relation → 근거`를
     남기고, `[claunch spawn-request <id>]` 승인 대기와 착지 간선 확인을 마친다.
@@ -6449,6 +6456,12 @@ routing_slots:
     두 노드 모두 `calls: [improv-child-spawn-v2]`이고 `fork_calls`는 두지 않는다.
     돌아온 `owner`를 자식으로 쓰고, fail이면 그 이슈는 wrapup의 self/pool 갈래로 간다.
     난이도는 호출하는 쪽이 이슈 규격을 보고 셋 중 하나 고르고 근거를 한 줄 남긴다.
+  - **milestone-scheduler-v2** (claunch-zcimd) — 범위에 속하지 않는 조사 일감마다
+    group `one-off`의 멤버 procedure **`improv-child-tend-v2`**를 연다. 그 `spawn-child`
+    작업이 이 procedure를 `slot_owner: milestone-scheduler-v2`, `relation: independent`,
+    `round_mode: investigation`으로 부르고, `tend` 작업이 자식의 계획 승인·종료 질문에
+    답한다(종료 질문의 end는 이슈에 ANSWER 코멘트가 있을 때만). 세부는
+    docs/milestone.md 14절.
 - 해석 실패(종료 1·2, 명령 없음)의 처리: **profile은 빼고 model은 그 난이도의 기본
   등급**(design=large, hard=medium, easy=small)으로 세운다. model을 비운 spawn은
   데몬이 사람 승인 대기로 보내고 무응답이면 취소하므로(`daemon/spawn_gate.expire`가

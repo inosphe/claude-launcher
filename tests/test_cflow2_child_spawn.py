@@ -38,8 +38,9 @@ WORK_PROC = "improv-work-v2"
 CHILD_SPAWN = "improv-child-spawn-v2"
 SLOTS = {"design": "large", "hard": "medium", "easy": "small"}
 REQUIRED_PARAMS = {"board", "issue", "difficulty", "relation"}
-# claunch-day9l: both default to what a coordinator caller gets.
-OPTIONAL_PARAMS = {"slot_owner": COORDINATOR, "stack": ""}
+# claunch-day9l: both default to what a coordinator caller gets; round_mode
+# (claunch-zcimd) defaults to leaving the child's own judgment in place.
+OPTIONAL_PARAMS = {"slot_owner": COORDINATOR, "stack": "", "round_mode": "auto"}
 
 
 def _one_profile(name: str) -> None:
@@ -430,3 +431,15 @@ def test_the_picker_passes_its_own_slot_owner_and_the_coordinator_does_not():
     assert "procedure: `improv-child-spawn-v2`" in own
     assert "slot_owner" not in own
     assert _doc(CHILD_SPAWN)["params"]["slot_owner"]["default"] == COORDINATOR
+
+
+def test_round_mode_is_passed_only_when_it_is_not_auto():
+    """claunch-zcimd: the milestone scheduler's one-off child is fixed to an
+    investigation round through the child's start input. ``auto`` passes
+    nothing, so every caller that omits the parameter spawns as before."""
+    proc = _doc(CHILD_SPAWN)
+    assert proc["params"]["round_mode"]["default"] == "auto"
+    spawn = " ".join(_find_node(proc, "spawn")["prompt"].split())
+    assert "「${params.round_mode}」가 auto가 아니면" in spawn
+    assert "`round_mode: ${params.round_mode}`를 더한다" in spawn
+    assert "auto면 싣지 않는다" in spawn
