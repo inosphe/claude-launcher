@@ -508,3 +508,41 @@ def test_the_on_endpoint_declares_and_refuses_bad_input(mgr, tmp_path):
     assert bad == 400
     assert other == 403
     assert ss.declared("w1")["id"] == "claunch-x"
+
+
+def _ask_run(resolution):
+    """A run payload like s1433-bc's on 2026-12-15 (claunch-szhd4): no task,
+    no choice, no wait -- one ask whose responders are exhausted or not."""
+    from claude_launcher.cflow2 import runtime
+
+    return {"status": runtime.ST_WAITING, "tasks": [], "choices": [], "calls": [],
+            "asks": [{"instance": "round/land/landing-review-leader@233",
+                      "node": "round/land/landing-review-leader",
+                      "resolution": resolution}]}
+
+
+def test_an_ask_that_fell_to_a_person_reads_person_not_stalled(home, monkeypatch):
+    from claude_launcher.cflow2 import runtime
+
+    monkeypatch.setattr(runtime, "status", lambda **kw: _ask_run(runtime.RES_HUMAN))
+    sig = ss._run_signals("w1", "/x")
+    assert sig["person"] == "ask:round/land/landing-review-leader@233"
+    manager = _Manager(w1=_Sess("w1", quiet=5000))
+    row = ss.summarize(_app(manager), "w1", run=lambda n, c: sig)
+    assert row["state"] == "person"
+    assert "landing-review-leader@233" in row["why"]
+
+
+@pytest.mark.parametrize("resolution", ["routing", "asked", "self", None])
+def test_an_ask_still_with_agents_or_the_driver_is_not_a_persons(home, monkeypatch, resolution):
+    from claude_launcher.cflow2 import runtime
+
+    monkeypatch.setattr(runtime, "status", lambda **kw: _ask_run(resolution))
+    assert "person" not in ss._run_signals("w1", "/x")
+
+
+def test_a_persons_ask_child_raises_no_stalled_notice(home):
+    # transition() is what the parent alert reads: person never becomes stalled.
+    quiet = {"state": "person", "on": None}
+    row = {"state": "person", "why": "a person's answer: ask:x"}
+    assert ss.transition(quiet, row) is None
