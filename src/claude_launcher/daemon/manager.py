@@ -3592,6 +3592,10 @@ class SessionManager:
                     return
                 # No await between removing the restore FIFO and transferring
                 # it to the live FIFO: incoming calls cannot overtake it.
+                # The queue_delivery loop below must stay await-free too
+                # (claunch-rsq1x): another message arriving meanwhile takes
+                # the direct path in queue_message and has to land behind
+                # these blocks in the session's FIFO.
                 messages = self._wake_messages.pop(name, [])
                 if not messages:
                     return
