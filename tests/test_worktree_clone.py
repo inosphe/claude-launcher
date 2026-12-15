@@ -453,7 +453,7 @@ def test_engine_copies_and_reports_one_json_line(tmp_path):
     lines = out.stdout.strip().splitlines()
     assert len(lines) == 1
     data = json.loads(lines[0])
-    assert set(data) == {"total", "cow", "fallback", "errors", "error", "junctions", "skipped", "cache_hit"}
+    assert set(data) == {"total", "cow", "fallback", "errors", "error", "junctions", "file_links", "skipped", "cache_hit"}
     assert data["total"] == 2 and data["errors"] == 0 and data["error"] is None
     assert sorted(data["skipped"]) == [".git", "a/skip"]
     assert (tmp_path / "dst" / "a" / "f.txt").is_file() and (tmp_path / "dst" / "한글.txt").is_file()
@@ -606,3 +606,152 @@ def test_plain_copy_and_junctions_under_a_recreated_junction_leave_its_target_al
     assert any("junction Plugins/Shared/extra skipped" in w for w in res.warnings), res.warnings
     assert sorted(p.relative_to(outside).as_posix() for p in outside.rglob("*")) == before
     assert (outside / "deep" / "MARKER").read_text(encoding="utf-8") == "keep me"
+
+
+# --- file reparse points (claunch-83xc9): the engine never opens them; clone()
+# re-creates a file symlink and reports every other tag without copying it --------
+
+THIRD_PARTY_TAG = 0x00001234  # no filter driver owns it: opening the file fails
+
+
+def _third_party_reparse_point(path: Path, content: str = "secret\n") -> None:
+    """Put a reparse point with a third-party tag on the file ``path``. Unlike
+    a symlink this needs no privilege, and with no filter driver for the tag
+    the file cannot be opened for its data -- the engine must not try."""
+    import ctypes
+    import ctypes.wintypes as w
+    import struct
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = w.HANDLE
+    k.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
+    k.DeviceIoControl.argtypes = [w.HANDLE, w.DWORD, w.LPVOID, w.DWORD, w.LPVOID, w.DWORD,
+                                  ctypes.POINTER(w.DWORD), w.LPVOID]
+    k.CloseHandle.argtypes = [w.HANDLE]
+    # GENERIC_WRITE | FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    h = k.CreateFileW(str(path), 0x40000000 | 0x100, 0, None, 3, 0x02000000 | 0x00200000, None)
+    if h in (None, w.HANDLE(-1).value):
+        pytest.skip(f"cannot open {path} to set a reparse point: WinError {ctypes.get_last_error()}")
+    data = b"t"
+    buf = (struct.pack("<IHH", THIRD_PARTY_TAG, len(data), 0)
+           + uuid.UUID("6f9b0c1e-3a5d-4b8e-9c71-2d4e5f6a7b8c").bytes_le + data)
+    n = w.DWORD()
+    try:
+        ok = k.DeviceIoControl(h, 0x000900A4, buf, len(buf), None, 0, ctypes.byref(n), None)  # FSCTL_SET_REPARSE_POINT
+        err = ctypes.get_last_error()
+    finally:
+        k.CloseHandle(h)
+    if not ok:
+        pytest.skip(f"cannot set a third-party reparse point on {path}: WinError {err}")
+    assert os.lstat(path).st_reparse_tag == THIRD_PARTY_TAG
+
+
+def _file_symlink(target: Path, link: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(str(target), str(link))
+    except OSError as e:  # Windows without the symlink right (WinError 1314): visible, not a pass (I13)
+        pytest.skip(f"cannot create a file symlink here (needs the symlink right or developer mode): {e}")
+
+
+def _source_with_file_reparse_points(repo: Path) -> None:
+    """An ignored third-party-tag file (untracked) and the tracked
+    Source/a.txt turned into one."""
+    add_untracked(repo)
+    _third_party_reparse_point(repo / "Saved" / "tagged.bin")
+    os.unlink(repo / "Source" / "a.txt")
+    _third_party_reparse_point(repo / "Source" / "a.txt", "one\n")
+
+
+def _assert_file_reparse_points_reported(res: wc.CloneResult, dest: Path) -> None:
+    assert res.errors == 0, res                                         # nothing was opened
+    for rel in ("Saved/tagged.bin", "Source/a.txt"):
+        assert rel in res.skipped, res.skipped
+        assert any(rel in w and "0x00001234" in w and f"git checkout -- {rel}" in w for w in res.warnings), \
+            res.warnings
+    assert not os.path.lexists(dest / "Saved" / "tagged.bin")           # untracked: missing
+    # tracked: the copied index matches HEAD, so read-tree -mu HEAD leaves it
+    # deleted (measured, claunch-83xc9); the warning's remedy brings it back
+    assert not os.path.lexists(dest / "Source" / "a.txt")
+    assert git(dest, "status", "--porcelain", "--untracked-files=no") == "D Source/a.txt"
+    git(dest, "checkout", "--", "Source/a.txt")
+    assert links.classify(dest / "Source" / "a.txt") == links.FILE
+    assert (dest / "Source" / "a.txt").read_text(encoding="utf-8") == "one\n"
+    assert (dest / "Binaries" / "Game.exe").is_file()                   # the rest was copied
+
+
+@pytest.mark.skipif(not WINDOWS, reason="reparse points are Windows only")
+@needs_engine
+def test_engine_leaves_other_file_reparse_tags_uncopied(repo, gitmode):
+    _source_with_file_reparse_points(repo)
+    dest = gitmode / "wt" / "rp"
+    res = create(repo, dest, wc.CloneSpec(allow_full_copy=True), branch="rp", cache_dir=gitmode / "engine-cache")
+    assert res.method == "full_copy" and res.file_links == []
+    _assert_file_reparse_points_reported(res, dest)
+
+
+def test_cow_leaves_other_file_reparse_tags_uncopied(refs_root):
+    repo = make_repo(refs_root / "Game")
+    _source_with_file_reparse_points(repo)
+    dest = refs_root / "wt-rp"
+    res = create(repo, dest, wc.CloneSpec(), branch="rpcow", cache_dir=refs_root / "engine-cache")
+    assert res.method == "cow" and res.file_links == []
+    _assert_file_reparse_points_reported(res, dest)
+
+
+def _source_with_a_file_symlink(repo: Path, outside: Path) -> Path:
+    add_untracked(repo)
+    outside.mkdir(parents=True, exist_ok=True)
+    (outside / "big.pak").write_text("target data\n", encoding="utf-8")
+    link = repo / "Plugins" / "big.pak"
+    _file_symlink(outside / "big.pak", link)
+    return link
+
+
+def _assert_file_symlink_recreated(res: wc.CloneResult, dest: Path, outside: Path) -> None:
+    got = dest / "Plugins" / "big.pak"
+    assert res.file_links == ["Plugins/big.pak"] and res.errors == 0
+    assert links.classify(got) == links.FILE_LINK, links.classify(got)
+    assert Path(os.path.realpath(got)) == (outside / "big.pak").resolve()
+    links.remove_link(got)                                              # the new checkout's link goes ...
+    assert (outside / "big.pak").read_text(encoding="utf-8") == "target data\n"  # ... the target stays
+
+
+@pytest.mark.skipif(not WINDOWS, reason="the engine and its file-link listing are Windows only")
+@needs_engine
+def test_engine_recreates_a_file_symlink(repo, gitmode, tmp_path):
+    outside = tmp_path / "Outside"
+    _source_with_a_file_symlink(repo, outside)
+    dest = gitmode / "wt" / "fl"
+    res = create(repo, dest, wc.CloneSpec(allow_full_copy=True), branch="fl", cache_dir=gitmode / "engine-cache")
+    _assert_file_symlink_recreated(res, dest, outside)
+
+
+def test_cow_recreates_a_file_symlink(refs_root):
+    repo = make_repo(refs_root / "Game")
+    outside = refs_root / "Outside"
+    _source_with_a_file_symlink(repo, outside)
+    dest = refs_root / "wt-fl"
+    res = create(repo, dest, wc.CloneSpec(), branch="flcow", cache_dir=refs_root / "engine-cache")
+    assert res.method == "cow"
+    _assert_file_symlink_recreated(res, dest, outside)
+
+
+@pytest.mark.skipif(not WINDOWS, reason="reparse points are Windows only")
+@needs_engine
+def test_engine_reads_the_reparse_tag_past_max_path(tmp_path):
+    """FindFirstFile gets the \\\\?\\ form: past 260 characters the tag is still
+    read (a failed read would report a symlink as tag 0, not re-created)."""
+    src = tmp_path / "src"
+    deep = src
+    while len(str(deep)) < 280:
+        deep = deep / ("d" * 40)
+    os.makedirs("\\\\?\\" + str(deep))
+    target = Path("\\\\?\\" + str(deep / "tagged.bin"))
+    _third_party_reparse_point(target)
+    rep = engine.run(src, tmp_path / "dst", [], tmp_path / "req.json", cache_dir=tmp_path / "engine-cache")
+    rel = deep.relative_to(src).as_posix() + "/tagged.bin"
+    assert len(str(src / rel)) > 260
+    assert rep.file_links == {rel: THIRD_PARTY_TAG} and rep.errors == 0

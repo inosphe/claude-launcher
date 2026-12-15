@@ -7,9 +7,14 @@ PowerShell. The script's contract (its header has the same text):
   ``{"source", "destination", "exclude", "parallelism", "cache_dir"}``
   (UTF-8 JSON);
 * out: progress on stderr, then one JSON line on stdout:
-  ``{"total", "cow", "fallback", "errors", "error", "junctions", "skipped",
-  "cache_hit"}``;
+  ``{"total", "cow", "fallback", "errors", "error", "junctions", "file_links",
+  "skipped", "cache_hit"}``;
 * exit 0 when the copy ran, 2 for a bad request or an enumeration error.
+
+``file_links`` maps each file reparse point the engine met (a file
+symlink, a deduplicated file, a cloud placeholder, ...) to its reparse tag,
+read from the directory entry without opening the file (0 if unread). The
+engine never opens or copies those entries (claunch-83xc9).
 
 The C# engine is compiled once into ``<cache_dir>/cow-engine-<key>.dll``
 (key = sha256 of the C# source, the PowerShell edition/version and the .NET
@@ -43,6 +48,7 @@ class EngineReport:
     errors: int = 0
     error: str | None = None
     junctions: dict[str, str] = field(default_factory=dict)
+    file_links: dict[str, int] = field(default_factory=dict)  # rel -> reparse tag
     skipped: list[str] = field(default_factory=list)
     cache_hit: bool = False  # the compiled engine came from the DLL cache
 
@@ -53,9 +59,17 @@ class EngineReport:
             fallback=int(data.get("fallback") or 0), errors=int(data.get("errors") or 0),
             error=data.get("error") or None,
             junctions={str(k): str(v) for k, v in (data.get("junctions") or {}).items()},
+            file_links={str(k): _tag(v) for k, v in (data.get("file_links") or {}).items()},
             skipped=[str(s) for s in (data.get("skipped") or [])],
             cache_hit=data.get("cache_hit") is True,
         )
+
+
+def _tag(v: Any) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
 
 
 def default_cache_dir() -> Path:

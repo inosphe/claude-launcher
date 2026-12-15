@@ -347,3 +347,85 @@ def test_copy_plain_does_not_write_through_a_link_at_dst(tmp_path, marked_target
     links.copy_plain(src, dst, [])
     assert (marked_target / "deep" / "MARKER").read_text(encoding="utf-8") == "keep me"
     assert not (marked_target / "new.txt").exists()
+
+
+# --- file reparse points from the engine (claunch-83xc9): a file symlink is
+# re-created, any other tag is reported, and neither is ever copied ---------------
+
+
+def _engine_with_file_links(monkeypatch, file_links: dict[str, int]):
+    def fake_run(source, dest, exclude, request_file, **kw):
+        dest.mkdir(parents=True, exist_ok=True)
+        return wc.engine.EngineReport(file_links=dict(file_links))
+    monkeypatch.setattr(wc.engine, "run", fake_run)
+    monkeypatch.setattr(wc, "_nested_worktrees", lambda source, dest: [])
+
+
+def _clone_full_copy(src: Path, dst: Path) -> wc.CloneResult:
+    return wc.clone(src, dst, wc.CloneSpec(allow_full_copy=True), choice=wc.Choice("full_copy", "test"))
+
+
+def test_engine_report_reads_file_links():
+    rep = wc.engine.EngineReport.from_json({"file_links": {"a/b.lnk": 2684354572, "c": "x"}})
+    assert rep.file_links == {"a/b.lnk": links.IO_REPARSE_TAG_SYMLINK, "c": 0}
+    assert wc.engine.EngineReport.from_json({}).file_links == {}
+
+
+def test_file_symlink_is_recreated_through_copy_link(tmp_path, monkeypatch):
+    _engine_with_file_links(monkeypatch, {"Plugins/x.lnk": links.IO_REPARSE_TAG_SYMLINK})
+    made = []
+    monkeypatch.setattr(links, "copy_link", lambda s, d: made.append((s, d)))
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    (dst / "Plugins").mkdir(parents=True)
+    res = _clone_full_copy(src, dst)
+    assert made == [(src / "Plugins" / "x.lnk", dst / "Plugins" / "x.lnk")]
+    assert res.file_links == ["Plugins/x.lnk"] and res.ok and not res.warnings
+
+
+@pytest.mark.parametrize("tag", [0x9000001A, 0x80000013, 0x00001234, 0])  # cloud, dedup, third party, unread
+def test_other_file_reparse_tags_are_reported_not_copied(tmp_path, monkeypatch, tag):
+    _engine_with_file_links(monkeypatch, {"Saved/data.bin": tag})
+    monkeypatch.setattr(links, "copy_link", lambda s, d: pytest.fail("copy_link on a non-symlink tag"))
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    res = _clone_full_copy(src, dst)
+    assert res.file_links == [] and "Saved/data.bin" in res.skipped and res.ok
+    assert len(res.warnings) == 1 and f"0x{tag:08X}" in res.warnings[0]
+    assert "git checkout -- Saved/data.bin" in res.warnings[0]
+    assert not os.path.lexists(dst / "Saved" / "data.bin")
+
+
+def test_file_symlink_that_cannot_be_made_is_reported_not_copied(tmp_path, monkeypatch):
+    _engine_with_file_links(monkeypatch, {"x.lnk": links.IO_REPARSE_TAG_SYMLINK})
+
+    def refuse(s, d):
+        raise OSError(1314, "A required privilege is not held by the client")
+    monkeypatch.setattr(links, "copy_link", refuse)
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    res = _clone_full_copy(src, dst)
+    assert res.file_links == [] and res.skipped == ["x.lnk"] and res.ok
+    assert "not re-created" in res.warnings[0] and "git checkout -- x.lnk" in res.warnings[0]
+    assert not os.path.lexists(dst / "x.lnk")
+
+
+def test_file_link_never_overwrites_what_is_there(tmp_path, monkeypatch):
+    _engine_with_file_links(monkeypatch, {"x.lnk": links.IO_REPARSE_TAG_SYMLINK, "y.bin": 0x9000001A})
+    monkeypatch.setattr(links, "copy_link", lambda s, d: pytest.fail("overwrote"))
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    dst.mkdir()
+    (dst / "x.lnk").write_text("keep", encoding="utf-8")
+    (dst / "y.bin").write_text("keep", encoding="utf-8")
+    res = _clone_full_copy(src, dst)
+    assert (dst / "x.lnk").read_text(encoding="utf-8") == "keep" and res.file_links == []
+    assert (dst / "y.bin").read_text(encoding="utf-8") == "keep" and res.skipped == []
+    assert len(res.warnings) == 2 and all("already at the destination" in w for w in res.warnings)
+
+
+def test_file_symlink_under_a_link_in_dest_is_not_written_through(tmp_path, monkeypatch, marked_target):
+    _engine_with_file_links(monkeypatch, {"Shared/x.lnk": links.IO_REPARSE_TAG_SYMLINK})
+    monkeypatch.setattr(links, "copy_link", lambda s, d: pytest.fail("wrote through a link"))
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    dst.mkdir()
+    links.make_dir_link(marked_target, dst / "Shared")
+    res = _clone_full_copy(src, dst)
+    assert res.skipped == ["Shared/x.lnk"] and "is a link" in res.warnings[0]
+    assert sorted(p.name for p in marked_target.iterdir()) == ["deep"]

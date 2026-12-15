@@ -28,6 +28,7 @@ from typing import Callable
 from .spec import Excludes
 
 IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003  # a junction
+IO_REPARSE_TAG_SYMLINK = 0xA000000C      # a symbolic link
 FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 FILE_ATTRIBUTE_DIRECTORY = getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0x10)
 

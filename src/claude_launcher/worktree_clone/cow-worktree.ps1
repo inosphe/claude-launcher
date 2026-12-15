@@ -17,10 +17,14 @@
             is never copied.
     Output: progress and a per-folder report on stderr; one JSON line on
             stdout, last: {"total", "cow", "fallback", "errors", "error",
-            "junctions": {"<rel>": "<target>"}, "skipped": ["<rel>", ...],
-            "cache_hit": true|false}.
+            "junctions": {"<rel>": "<target>"}, "file_links": {"<rel>": <tag>},
+            "skipped": ["<rel>", ...], "cache_hit": true|false}.
             Junctions met in the source are listed, not followed or made:
-            the caller re-creates them.
+            the caller re-creates them. File reparse points (a file symlink,
+            a deduplicated file, a cloud placeholder, ...) are listed with
+            their reparse tag (read from the directory entry, 0 if unread)
+            and never opened or copied: the caller re-creates a symlink
+            and reports the rest.
     Exit:   0 the copy ran (per-file errors are counted in "errors"),
             2 bad request or enumeration error ("error" says which).
     Cache:  the C# engine is compiled once to
@@ -53,7 +57,7 @@ function Out-Result($Result, [int]$Code) {
 
 function Out-Failure([string]$Message) {
     Out-Result ([ordered]@{ total = 0; cow = 0; fallback = 0; errors = 0; error = $Message;
-                            junctions = @{}; skipped = @(); cache_hit = $false }) 2
+                            junctions = @{}; file_links = @{}; skipped = @(); cache_hit = $false }) 2
 }
 
 try {
@@ -95,6 +99,10 @@ public class CloneResult
     public Dictionary<string, string> Junctions = new Dictionary<string, string>();
     // Directories skipped by exclude rules (only first-level matches)
     public List<string> Skipped = new List<string>();
+    // File reparse points found: relative path -> reparse tag (0 if unread).
+    // Never opened or copied: the caller re-creates a symlink and reports
+    // every other tag (claunch-83xc9).
+    public Dictionary<string, uint> FileLinks = new Dictionary<string, uint>();
     // Per-folder stats (up to 3 depth): folder -> (cow, fallback) counts
     public ConcurrentDictionary<string, int[]> FolderStats = new ConcurrentDictionary<string, int[]>();
 }
@@ -175,6 +183,69 @@ public static class RefsBlockClone
             return result;
         }
         finally { CloseHandle(h); }
+    }
+
+    // FindFirstFile reads the directory entry only: it never opens the file,
+    // so a cloud placeholder is not hydrated. dwReserved0 holds the reparse
+    // tag when (and only when) the entry has FILE_ATTRIBUTE_REPARSE_POINT.
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WIN32_FIND_DATA
+    {
+        public uint dwFileAttributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
+        public uint nFileSizeHigh;
+        public uint nFileSizeLow;
+        public uint dwReserved0;
+        public uint dwReserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string cFileName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+        public string cAlternateFileName;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr FindFirstFile(string lpFileName, out WIN32_FIND_DATA lpFindFileData);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool FindClose(IntPtr hFindFile);
+
+    const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x400u;
+
+    // The extended-length form of a full path (\\?\C:\..., \\?\UNC\server\...),
+    // so a path over MAX_PATH still resolves.
+    static string LongPath(string path)
+    {
+        if (path.StartsWith(@"\\?\")) return path;
+        if (path.StartsWith(@"\\")) return @"\\?\UNC\" + path.Substring(2);
+        return @"\\?\" + path;
+    }
+
+    // The reparse tag of the entry at path, 0 when it cannot be read or the
+    // entry is not a reparse point.
+    public static uint ReparseTag(string path)
+    {
+        WIN32_FIND_DATA data;
+        IntPtr h = FindFirstFile(LongPath(path), out data);
+        if (h == new IntPtr(-1)) return 0;
+        FindClose(h);
+        return (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ? data.dwReserved0 : 0;
+    }
+
+    // A file reparse point (symlink, dedup, cloud placeholder, ...): recorded
+    // with its tag and left out of the copy. File.GetAttributes reads the
+    // entry's own attributes without following it. When they cannot be read
+    // the file stays in the copy list, as before, and a failure there is
+    // counted in "errors" -- one unreadable entry does not end the clone.
+    static bool IsFileReparsePoint(string path, string rel, CloneResult result)
+    {
+        FileAttributes attrs;
+        try { attrs = File.GetAttributes(path); }
+        catch { return false; }
+        if ((attrs & FileAttributes.ReparsePoint) == 0) return false;
+        result.FileLinks[rel] = ReparseTag(path);
+        return true;
     }
 
     // SetFileTime: set timestamps on an already-open handle (no extra open/close)
@@ -414,6 +485,7 @@ public static class RefsBlockClone
                 // copy it over the destination's own
                 if (relFile.Equals(".git", StringComparison.OrdinalIgnoreCase)
                     || excludePaths.Contains(relFile)) { result.Skipped.Add(relFile); continue; }
+                if (IsFileReparsePoint(f, relFile, result)) continue;
                 files.Add(relFile);
             }
             // Subdirectory files
@@ -425,6 +497,7 @@ public static class RefsBlockClone
                     // a path exclude can name a single file (".claude/settings.local.json")
                     var relFile = Path.Combine(d, Path.GetFileName(f));
                     if (excludePaths.Contains(relFile)) { result.Skipped.Add(relFile); continue; }
+                    if (IsFileReparsePoint(f, relFile, result)) continue;
                     files.Add(relFile);
                 }
             }
@@ -591,6 +664,8 @@ if ($result.FolderStats.Count -gt 0) {
 
 $junctions = [ordered]@{}
 foreach ($j in $result.Junctions.GetEnumerator()) { $junctions[$j.Key.Replace('\', '/')] = $j.Value }
+$fileLinks = [ordered]@{}
+foreach ($l in $result.FileLinks.GetEnumerator()) { $fileLinks[$l.Key.Replace('\', '/')] = [uint64]$l.Value }
 Out-Result ([ordered]@{
     total     = $result.Total
     cow       = $result.CowSuccess
@@ -598,6 +673,7 @@ Out-Result ([ordered]@{
     errors    = $result.Errors
     error     = $result.ErrorMessage
     junctions = $junctions
+    file_links = $fileLinks
     skipped   = @($result.Skipped | ForEach-Object { $_.Replace('\', '/') })
     cache_hit = [bool]$cacheHit
 }) $(if ($result.ErrorMessage) { 2 } else { 0 })
