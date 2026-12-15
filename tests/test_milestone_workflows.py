@@ -989,6 +989,9 @@ def test_the_tend_procedure_spawns_an_investigation_child_and_answers_by_rule():
     tend = _prompt("improv-child-tend-v2", "tend")
     assert "ANSWER가 있으면 end를 고른다" in tend
     assert "ANSWER가 없으면 이 질문에 답하지 않는다" in tend
+    # The re-raised release-decision has no deadline: tend must not wait on it.
+    assert "release-decision이 선 때에도 ANSWER가 없으면 그 질문에서 기다리지 않고 end를" in tend
+    assert "no-answer: release-decision까지" in tend
     assert "new-task·hold·self-improve·auto-release는 고르지 않는다" in tend
     assert "대신 답하지 않는다" in tend and "`USER ASK`" in tend and "hold는 걸지 않는다" in tend
     collect = _prompt("improv-child-tend-v2", "collect")

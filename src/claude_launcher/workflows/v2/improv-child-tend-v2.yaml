@@ -85,6 +85,10 @@ nodes:
           release-decision으로 다시 서므로, 답은 그 질문에서 한다. 자식이 ANSWER를
           남기면 end를 고른다. 자식이 남길 수 없다고 답하면(조사 불가 등) end를 고르고
           reason에 그 사유를 적은 뒤 note에 「no-answer: <사유>」를 남긴다.
+        - release-decision이 선 때에도 ANSWER가 없으면 그 질문에서 기다리지 않고 end를
+          고른다. reason에 「ANSWER 없음」을, note에 「no-answer: release-decision까지
+          ANSWER 없음」을 적는다. 이 질문에는 기한이 없으므로, 답하지 않으면 이 호출은
+          스케줄러의 one-off-drain이 자식을 끝낼 때까지 열린 채로 남는다.
         - new-task·hold·self-improve·auto-release는 고르지 않는다. new-task는 새 런을
           시작하는데, round_mode는 회차가 바뀌면 auto로 돌아가므로 조사 회차 고정이
           유지되지 않는다.
