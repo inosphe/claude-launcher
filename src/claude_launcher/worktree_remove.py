@@ -516,7 +516,8 @@ def delete_entries(checkout, rels: List[str]) -> dict:
             continue
         before = len(walk.left)
         try:
-            walk.entry(os.path.join(top, rel))
+            # git lists with "/"; a \\?\ path takes no "/" separator
+            walk.entry(os.path.join(top, str(Path(rel))))
         except _Outside:
             skipped.append(rel)
             continue
@@ -549,3 +550,82 @@ def delete_directory(path) -> dict:
                 "reason": f"stopped: {exc} resolves outside the directory"}
     return {"removed": not walk.left, "left": walk.left, "links": walk.links,
             "reason": "" if not walk.left else f"{len(walk.left)} path(s) left"}
+
+
+#: Seconds a temporary checkout of an ended process is left before
+#: :func:`reap_temp` takes it: a pid that has just ended may belong to a run
+#: whose caller still reads the checkout's results (milestone's STALE_SLACK).
+TEMP_STALE_SECONDS = 600
+
+#: A temporary checkout's owner record beside it, as milestone.py wrote it
+#: before ``worktree.create`` recorded temporary checkouts (claunch-5psuz):
+#: ``<path>.owner.json`` with pid, host, session, started. Read by
+#: :func:`reap_temp` for a checkout without a creation record.
+LEGACY_OWNER_SUFFIX = ".owner.json"
+
+
+def _temp_record(path: Path) -> Tuple[Optional[dict], str]:
+    """``(record, legacy file)`` of a temporary checkout: the creation
+    record when it says ``purpose: temp``, else a legacy ``<path>.owner.json``
+    (its path second, to delete with the checkout); ``(None, "")`` for any
+    other checkout."""
+    record = worktree_mod._read_record(path)
+    if record:
+        return (record if record.get("purpose") == worktree_mod.PURPOSE_TEMP else None), ""
+    legacy = str(path) + LEGACY_OWNER_SUFFIX
+    try:
+        data = json.loads(Path(legacy).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, ""
+    return (data if isinstance(data, dict) else None), legacy
+
+
+def _ended(record: dict, now: float) -> bool:
+    """The process the record names ran on this host, has ended, and started
+    long enough ago; anything that cannot be told is not ended."""
+    import socket
+
+    from .daemon_client import process_alive
+
+    if record.get("host") != socket.gethostname():
+        return False
+    try:
+        pid, started = int(record.get("pid")), float(record.get("started"))
+    except (TypeError, ValueError):
+        return False
+    return now - started >= TEMP_STALE_SECONDS and process_alive(pid) is False
+
+
+def reap_temp(root, *, now: Optional[float] = None) -> List[str]:
+    """Remove the temporary checkouts of ``root`` whose process has ended
+    (I12; replaces milestone's ``_clean_stale``): every registered worktree,
+    wherever it is, whose creation record (or legacy ``.owner.json``) says
+    temp and names a process of this host that is gone. Removal is
+    :func:`remove` with ``force`` (a temporary checkout of an ended run does
+    not stay), as the dead process's session; a link inside is removed as
+    itself, and a path that is itself a link is not followed. Answers the
+    paths removed."""
+    root = Path(os.path.abspath(str(root)))
+    now = time.time() if now is None else now
+    done = worktree_mod._git(["worktree", "list", "--porcelain"], cwd=str(root))
+    if done.returncode != 0:
+        return []
+    paths = [Path(line[len("worktree "):].strip()) for line in (done.stdout or "").splitlines()
+             if line.startswith("worktree ")]
+    reaped: List[str] = []
+    for path in paths[1:]:  # the first is the main checkout
+        record, legacy = _temp_record(path)
+        if record is None or not _ended(record, now):
+            continue
+        who = str(record.get("owner") or record.get("session") or "") or \
+            f"pid:{record.get('pid')}@{record.get('host')}"
+        answer = remove(root, path, session=who, owner_hint=who, force=True)
+        if answer["state"] != REMOVED:
+            continue
+        if legacy:
+            try:
+                os.remove(legacy)
+            except OSError:
+                pass
+        reaped.append(str(path))
+    return reaped
