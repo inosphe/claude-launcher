@@ -273,7 +273,11 @@ def test_eco_description_is_much_smaller_than_legacy():
 
     legacy = mcp_surface.metrics(mcp_server.SERVER.tools_for(mcp_surface.LEGACY))
     eco = mcp_surface.metrics(mcp_server.SERVER.tools_for(mcp_surface.ECO))
-    assert legacy["tools"] == 193 and eco["tools"] == 2
+    # Legacy tools grow whenever a tool is added, so no exact total is pinned.
+    # 100 (~half of the current catalogue) catches an accidentally empty
+    # surface while leaving room for growth; exact membership is checked by
+    # name elsewhere.
+    assert legacy["tools"] >= 100 and eco["tools"] == 2
     assert eco["chars"] < legacy["chars"] / 10
     assert eco["tokens"] < legacy["tokens"] / 10
 
