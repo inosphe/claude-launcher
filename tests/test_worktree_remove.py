@@ -477,6 +477,63 @@ def test_the_cli_removes_by_name_and_reports_a_refusal(repo, monkeypatch, capsys
     assert not wt.exists()
 
 
+def _cli(target, dry_run=False):
+    from claude_launcher import cli_worktree
+
+    args = type("A", (), {"target": str(target), "dry_run": dry_run, "json": False})
+    return cli_worktree._cmd_remove(args)
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_the_cli_refuses_a_junction_to_another_checkout(repo, tmp_path, dry_run, capsys):
+    """claunch-t9ska.4 review: an argument that is a junction outside any
+    checkout, or reaches one through a junction, names nothing -- following
+    it named the checkout it points at, and removed that."""
+    other = worktree.create(repo, "target-b").path
+    here = worktree.create(repo, "holder-a").path
+    outside = tmp_path / "alias"
+    junction(other, outside)
+    (here / "build").mkdir()
+    junction(other, here / "build" / "to-b")
+    for arg in (outside, outside / "a.txt", here / "build" / "to-b"):
+        assert _cli(arg, dry_run=dry_run) == 1, arg
+        assert "is a link or junction" in capsys.readouterr().err
+    assert (other / "a.txt").is_file() and (here / "a.txt").is_file()
+    assert "target-b" in git("worktree", "list", cwd=repo)
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_every_caller_refuses_a_junction_named_as_the_checkout(repo, tmp_path, dry_run):
+    """The web page / prune (worktree_inventory.remove), a sweep
+    (worktree_remove.remove) and milestone's own cleanup (_drop_checkout)
+    take a path, never resolve it: a junction given as the checkout is
+    refused, and the checkout it points at stays whole."""
+    from claude_launcher.daemon import worktree_inventory as inv
+
+    other = worktree.create(repo, "pointed-at").path
+    (other / "build").mkdir()
+    (other / "build" / "marker.txt").write_text("keep\n", encoding="utf-8")
+    alias = tmp_path / "alias"
+    junction(other, alias)
+    answer = worktree_remove.remove(repo, alias, explicit=True, force=True, dry_run=dry_run)
+    assert answer["state"] == "kept" and answer["code"] == worktree_remove.GUARDED
+    assert worktree_remove.remove(repo, alias, dry_run=dry_run)["state"] == "kept"
+    if not dry_run:
+        with pytest.raises(inv.RemoveError, match="itself a link"):
+            inv.remove(str(repo), str(alias), force=True)
+        milestone._drop_checkout(str(repo), str(alias))
+    assert (other / "build" / "marker.txt").read_text(encoding="utf-8") == "keep\n"
+    assert (other / "a.txt").is_file()
+    assert "pointed-at" in git("worktree", "list", cwd=repo)
+
+
+def test_the_cli_takes_a_directory_inside_the_checkout(repo, monkeypatch):
+    wt = worktree.create(repo, "inner").path
+    (wt / "sub").mkdir()
+    assert _cli(wt / "sub" / ".." / "sub") == 0
+    assert not wt.exists()
+
+
 # --------------------------------------------------------------------------- #
 # invariant 3: no deletion tool that can follow a link
 # --------------------------------------------------------------------------- #
@@ -490,9 +547,16 @@ def test_the_removal_paths_use_no_following_deletion():
     for banned in ("rmtree", "Remove-Item", "rd /s", '"clean"', '"remove"', "--force",
                    "is_junction", "isdir", "is_dir("):
         assert banned not in body, banned
-    milestone_text = (root / "milestone.py").read_text(encoding="utf-8")
-    assert '"worktree", "remove"' not in milestone_text.replace(
-        '"-c", "core.longpaths=true", "worktree", "remove"', "")
-    assert "shutil.rmtree" not in milestone_text
-    inventory = (root / "daemon" / "worktree_inventory.py").read_text(encoding="utf-8")
-    assert '"worktree", "remove"' not in inventory and "rmtree" not in inventory
+    import inspect
+
+    from claude_launcher import cli_worktree
+
+    for fn in (cli_worktree._resolve_checkout, cli_worktree._cmd_remove):
+        src = inspect.getsource(fn)
+        src = src.split('"""', 2)[2] if src.count('"""') >= 2 else src
+        for banned in ("isdir", "is_dir(", "show-toplevel", "resolve(", "realpath"):
+            assert banned not in src, (fn.__name__, banned)
+    for rel in ("milestone.py", "cli_worktree.py", "daemon/worktree_inventory.py"):
+        other = (root / rel).read_text(encoding="utf-8")
+        assert '"worktree", "remove"' not in other, rel
+        assert "rmtree" not in other, rel

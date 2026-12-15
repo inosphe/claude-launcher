@@ -620,33 +620,47 @@ def _cmd_info(args: argparse.Namespace) -> int:
 
 
 def _resolve_checkout(target: str) -> tuple:
-    """``(main checkout, checkout path)`` for ``remove``'s argument: a path
-    (the checkout or a directory inside it), or the directory name of one
-    of this repository's linked worktrees. ``(None, None)`` when neither."""
-    here = Path(os.path.abspath(target))
+    """``(main checkout, checkout path, why)`` for ``remove``'s argument: a
+    path (the checkout or a directory inside it), or the directory name of
+    one of this repository's linked worktrees; ``why`` says why it is
+    neither. The checkout is found by walking up from the argument as it is
+    written, judging every step with ``os.lstat`` alone: an argument that is
+    a link, or that reaches the checkout through one, is refused --
+    ``Path.is_dir`` and ``git rev-parse --show-toplevel`` follow a junction
+    and would name the checkout it points at (claunch-t9ska.4 review)."""
+    from .worktree_clone import links
+
     if os.path.lexists(target):
-        root = worktree_mod.repo_root(str(here)) if here.is_dir() else None
-        top = worktree_mod._git(["rev-parse", "--show-toplevel"], cwd=str(here))
-        if root is None or top.returncode != 0:
-            return None, None
-        return root, Path(os.path.abspath(top.stdout.strip()))
+        here = Path(os.path.abspath(target))
+        for step in (here, *here.parents):
+            kind = links.classify(str(step))
+            if kind in (links.DIR_LINK, links.FILE_LINK):
+                return None, None, f"{step} is a link or junction: name the checkout itself"
+            if kind == links.DIR and os.path.lexists(str(step / ".git")):
+                root = worktree_mod.repo_root(str(step))
+                if root is None:
+                    return None, None, f"{step} is not a checkout of a repository"
+                return root, step, ""
+        return None, None, f"{target} is not inside a checkout"
     root = worktree_mod.repo_root(os.getcwd())
     if root is None:
-        return None, None
+        return None, None, "no repository here to look the name up in"
     done = worktree_mod._git(["worktree", "list", "--porcelain"], cwd=str(root))
     named = [Path(line[len("worktree "):].strip())
              for line in (done.stdout or "").splitlines() if line.startswith("worktree ")]
     hits = [p for p in named if p.name == target and not worktree_mod._same_path(p, root)]
-    return (root, Path(os.path.abspath(str(hits[0])))) if len(hits) == 1 else (root, None)
+    if len(hits) != 1:
+        return root, None, f"{len(hits)} of this repository's worktrees are named {target}"
+    return root, Path(os.path.abspath(str(hits[0]))), ""
 
 
 def _cmd_remove(args: argparse.Namespace) -> int:
     from . import worktree_remove
 
-    root, path = _resolve_checkout(args.target)
+    root, path, why = _resolve_checkout(args.target)
     if root is None or path is None:
-        print(f"{args.target}: not a checkout of a repository here (a path, or the "
-              "directory name of one of this repository's worktrees)", file=sys.stderr)
+        print(f"{args.target}: {why} (give a path, or the directory name of one of this "
+              "repository's worktrees)", file=sys.stderr)
         return EXIT_REFUSED
     done = worktree_remove.remove(root, path, explicit=True, dry_run=args.dry_run)
     if args.json:
