@@ -269,6 +269,28 @@ def test_a_checkout_holding_a_link_stays_and_names_it(repo, tmp_path):
     assert (shared / "keep.bin").is_file() and Path(out["worktree"]).is_dir()
 
 
+def test_a_checkout_that_cannot_be_scanned_stays_and_the_rest_go_on(repo, monkeypatch):
+    """A locked or vanishing directory under one checkout (scandir raising)
+    keeps that checkout as undecidable; the other candidates are still judged."""
+    one = _checkout(repo, issue="s1")
+    two = _checkout(repo, issue="s2")
+    commit(two["worktree"], "b.txt")
+    _merge(repo, two["worktree"])
+    real = os.scandir
+
+    def scandir(path="."):
+        if "scope-s1" in str(path):
+            raise PermissionError(13, "Access is denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr(milestone.os, "scandir", scandir)
+    got = _prune(repo, Board(s1="closed", s2="closed"))
+    assert got["removed"] == [two["worktree"]]
+    assert [k["scope"] for k in got["kept"]] == ["s1"]
+    assert got["kept"][0]["reason"].startswith("cannot scan for links:")
+    assert Path(one["worktree"]).is_dir() and not Path(two["worktree"]).exists()
+
+
 def test_files_beside_the_checkout_are_kept(repo):
     out = _checkout(repo)
     report = repo["scratch"] / "scope-report-s1.md"
