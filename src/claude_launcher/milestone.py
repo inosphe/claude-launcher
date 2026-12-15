@@ -2809,7 +2809,7 @@ class SetupFailed(MilestoneError):
 
 def _checkout(cwd: str, path: str, branch: str, *, purpose: str, start: str = "",
               detach: bool = False, name: str = "", scope: Optional[str] = None,
-              owner: Optional[str] = None) -> str:
+              owner: Optional[str] = None, plain: bool = False) -> str:
     """Make a checkout of the repository of ``cwd`` through
     :func:`worktree.create` (claunch-t9ska.3), the one way claunch makes a
     checkout: the repository's create hook or clone block when it has one,
@@ -2817,7 +2817,8 @@ def _checkout(cwd: str, path: str, branch: str, *, purpose: str, start: str = ""
     where (empty: :func:`worktree.checkout_path` for ``purpose``), ``name``
     the checkout's name (default: the directory name). ``branch`` is checked
     out as it stands when it exists, cut from ``start`` otherwise;
-    ``detach`` checks the commit ``start`` out without a branch. A failure of
+    ``detach`` checks the commit ``start`` out without a branch; ``plain``
+    makes it with ``git worktree add`` only (a checkout only git reads). A failure of
     a hook or clone block raises :class:`SetupFailed` (the environment, never
     a scope's failure, claunch-7rmck); any other failure
     :class:`MilestoneError`. Answers the checkout's path."""
@@ -2832,11 +2833,11 @@ def _checkout(cwd: str, path: str, branch: str, *, purpose: str, start: str = ""
     try:
         made = worktree_mod.create(
             Path(root), name, start=start, path=Path(path) if path else None,
-            detach=detach, purpose=purpose, owner=owner, scope=scope,
+            detach=detach, purpose=purpose, owner=owner, scope=scope, plain=plain,
             branch=None if detach or branch == name else branch)
     except worktree_mod.WorktreeError as exc:
         cfg = worktree_mod.load_config(Path(root))
-        if cfg.kind or cfg.error:
+        if not plain and (cfg.kind or cfg.error):
             raise SetupFailed(str(exc)) from None
         raise MilestoneError(str(exc)) from None
     return str(made.path)
@@ -2894,13 +2895,15 @@ def _temp_path(cwd: str, kind: str) -> Tuple[str, dict]:
     return path, info
 
 
-def _temp_checkout(cwd: str, path: str, at: str) -> None:
+def _temp_checkout(cwd: str, path: str, at: str, *, plain: bool = False) -> None:
     """A temporary detached checkout of the full SHA ``at`` at ``path``
     (:func:`_checkout`, purpose ``temp``: the creation record names this
-    process, so :func:`worktree_remove.reap_temp` takes it if the run dies)."""
+    process, so :func:`worktree_remove.reap_temp` takes it if the run dies).
+    ``plain``: ``git worktree add`` only, for a checkout only git reads."""
     from . import worktree as worktree_mod
 
-    _checkout(cwd, path, at, purpose=worktree_mod.PURPOSE_TEMP, start=at, detach=True)
+    _checkout(cwd, path, at, purpose=worktree_mod.PURPOSE_TEMP, start=at, detach=True,
+              plain=plain)
 
 
 def _drop_checkout(cwd: str, path: str) -> None:
@@ -4877,7 +4880,7 @@ def _land_local(planner: dict, head: str, *, name: str, scratch: Optional[str]) 
     else:
         tmp, _ = _temp_path(repo, "l")
         try:
-            _temp_checkout(repo, tmp, old)
+            _temp_checkout(repo, tmp, old, plain=True)  # a merge: git alone reads it
             merge = _git(tmp, *_IDENT, "merge", "--no-ff", "--no-edit", "-m",
                          f"milestone {name}: land {planner.get('integration_branch')} "
                          f"({head[:12]})", head, check=False)

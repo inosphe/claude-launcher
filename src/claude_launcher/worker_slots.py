@@ -31,7 +31,6 @@ from __future__ import annotations
 import contextlib
 import os
 import re
-import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -109,13 +108,39 @@ def _is_worktree_of(checkout: Path, repo: str) -> bool:
 
 def _remove_tree(path: Path) -> bool:
     """Remove a directory; False when something stays (Windows keeps a file
-    a process still maps). Retries briefly where that is common."""
+    a process still maps). Retries briefly where that is common. The walk is
+    :func:`worktree_remove.delete_directory` (claunch-t9ska.3): a link inside
+    goes as itself, never followed; a directory that is itself a checkout
+    (its own ``.git``) is refused and stays."""
+    from . import worktree_remove
+    from .worktree_clone import links
+
     for _ in range(25 if os.name == "nt" else 1):
-        shutil.rmtree(path, ignore_errors=True)
-        if not path.exists():
+        worktree_remove.delete_directory(path)
+        if not os.path.lexists(path):
             return True
+        if links.classify(path) != links.DIR or links.classify(path / ".git") != links.MISSING:
+            return False  # refused, not held: waiting changes nothing
         time.sleep(0.2)
-    return not path.exists()
+    return not os.path.lexists(path)
+
+
+def _remove_foreign(checkout: Path) -> bool:
+    """Remove a slot checkout that is not of the slot's repository: a
+    checkout of another clone through that clone's removal
+    (:func:`worktree_remove.remove`, changes discarded, a link inside as
+    itself), a leftover directory through the walk."""
+    from . import worktree_remove
+    from .worktree_clone import links
+
+    if links.classify(checkout) == links.DIR and \
+            links.classify(checkout / ".git") != links.MISSING:
+        common = _common_dir(checkout)
+        if common is not None and common.name == ".git":
+            worktree_remove.remove(str(common.parent), checkout, explicit=True, force=True)
+        if not os.path.lexists(checkout):
+            return True
+    return _remove_tree(checkout)
 
 
 def _reset(checkout: Path, sha: str) -> None:
@@ -198,12 +223,11 @@ def acquire(workspace: str, repo: str, sha: str, say: Say, *,
             checkout = slot.checkout
             if checkout.exists() and not _is_worktree_of(checkout, repo):
                 say(f"slot {number}: {checkout} is not a worktree of {repo}; recreating it")
-                os_run(["git", "-C", repo, "worktree", "remove", "--force", str(checkout)])
-                if not _remove_tree(checkout):
+                if not _remove_foreign(checkout):
                     raise OSError(f"{checkout} could not be removed")
             if not checkout.exists():
                 os_run(["git", "-C", repo, "worktree", "prune"])
-                say(f"$ git -C {repo} worktree add --detach {checkout} {sha[:12]}")
+                say(f"worktree create (git worktree add) --detach {checkout} {sha[:12]}")
                 test_exec.add_detached(repo, checkout, sha)
                 slot.created = True
             else:

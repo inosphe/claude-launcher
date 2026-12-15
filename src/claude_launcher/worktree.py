@@ -1664,7 +1664,7 @@ def _make_cloned(root: Path, dest: Path, name: str, cfg: WorktreeConfig,
 def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = None,
            detach: bool = False, purpose: str = PURPOSE_SESSION,
            owner: Optional[str] = None, branch: Optional[str] = None,
-           scope: Optional[str] = None) -> Worktree:
+           scope: Optional[str] = None, plain: bool = False) -> Worktree:
     """Create -- or reuse -- the worktree ``name`` of the repository at ``root``.
 
     Reuse is deliberate: ``--worktree=review`` a second time should return to
@@ -1699,6 +1699,12 @@ def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = Non
     which runs first and takes the temporary checkouts of processes that
     ended; the ``??`` files its copy brought are deleted
     (:func:`_clean_temp_untracked`).
+
+    ``plain`` makes it with ``git worktree add`` whatever the repository
+    declares: for a checkout that only git reads (a merge, a rebase, a test
+    run that never had the hook's files), where a block clone and its post
+    steps would cost minutes and give nothing. The record and the snapshot
+    are written as for any other.
     """
     if purpose not in PURPOSES:
         raise WorktreeError(f"purpose must be one of {', '.join(PURPOSES)}, not {purpose!r}")
@@ -1723,7 +1729,7 @@ def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = Non
             path=dest, name=name, branch=current_branch(dest) or name, created=False,
             create_mode=created_mode(dest),
         )
-    cfg = load_config(root)
+    cfg = WorktreeConfig() if plain else load_config(root)
     if cfg.error:
         raise WorktreeError(cfg.error)
     warnings = list(cfg.warnings) + location_warnings
@@ -1826,7 +1832,8 @@ def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = Non
             del record["warnings"]  # the record without warnings reads as before
         if _admin_dir(dest) is not None:
             _write_record(dest, record)
-    inherit_mcp_approval(root, dest)
+    if not plain:  # no agent is launched in a checkout only git reads
+        inherit_mcp_approval(root, dest)
     return Worktree(
         path=dest, name=name, branch=current_branch(dest) or ("" if detach else branch_name),
         created=True, create_mode=record["mode"],

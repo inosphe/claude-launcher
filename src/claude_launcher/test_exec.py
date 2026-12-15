@@ -19,7 +19,6 @@ import contextlib
 import logging
 import os
 import posixpath
-import shutil
 import signal
 import subprocess
 import time
@@ -238,8 +237,20 @@ def _fetch(repo: str, args: tuple, say: Callable[[str], None]) -> None:
 
 
 def add_detached(repo: str, checkout: Path, sha: str) -> None:
-    reposync.git(repo, "worktree", "add", "--detach", str(checkout), sha,
-                 timeout=GIT_TIMEOUT)
+    """A detached checkout of ``sha`` at ``checkout``, through
+    :func:`worktree.create` (claunch-t9ska.3) with ``git worktree add`` only
+    (``plain``: a test run here never had the create hook's files). Its
+    purpose is ``session``, not ``temp``: the run that uses it may outlive
+    the process that made it (a daemon restart), so the temp reaper must not
+    take it; :func:`remove_checkout` and the slot code remove it."""
+    from . import worktree as worktree_mod
+
+    root = worktree_mod.repo_root(repo) or Path(repo)
+    try:
+        worktree_mod.create(Path(root), checkout.name, path=checkout, start=sha, detach=True,
+                            plain=True, owner="")
+    except worktree_mod.WorktreeError as exc:
+        raise reposync.SyncError(str(exc)) from None
 
 
 def tree_of(checkout: Path) -> str:
@@ -265,14 +276,21 @@ def remove_checkout(repo: Optional[str], workdir: Path, checkout: Path) -> bool:
     """Remove the worktree ``checkout`` from ``repo`` and the whole
     ``workdir`` around it. False when a git command of the cleanup ran out
     of time (:func:`_git_cleanup`)."""
+    from . import worktree_remove
+
     ended = True
-    if repo and checkout.exists():
-        ended = _git_cleanup(["git", "-C", repo, "worktree", "remove", "--force", str(checkout)]) and ended
+    if repo and os.path.lexists(checkout):
+        # The one removal (claunch-t9ska.4): a link inside goes as itself,
+        # never followed; a held file is retried once.
+        try:
+            worktree_remove.remove(repo, checkout, explicit=True, force=True)
+        except Exception as exc:  # noqa: BLE001 -- the directory pass below still runs
+            log.warning("removing %s: %s", checkout, exc)
     # A process killed a moment ago still holds its working directory on
     # Windows, so the first removal can fail silently; retry briefly.
     for attempt in range(25 if os.name == "nt" else 1):
-        shutil.rmtree(workdir, ignore_errors=True)
-        if not workdir.exists():
+        worktree_remove.delete_directory(workdir)
+        if not os.path.lexists(workdir):
             break
         time.sleep(0.2)
     if repo:
