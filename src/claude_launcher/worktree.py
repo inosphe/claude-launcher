@@ -1712,7 +1712,7 @@ def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = Non
         "command": [],
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "purpose": purpose,
-        "owner": owner if owner is not None else os.environ.get(SESSION_ENV, ""),
+        "owner": owner if owner is not None else request_context.getenv(SESSION_ENV, ""),
         "path_explicit": explicit,
         "warnings": warnings,
     }
