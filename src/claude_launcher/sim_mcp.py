@@ -83,8 +83,7 @@ Rules:
 
 INSTRUCTIONS = """\
 Simulations (sim_* tools): world models the daemon walks for gaps; call
-sim_guide before writing one. Full guidance: prompt pack 'mcp-sim' (load it
-on demand, see Prompt packs).
+sim_guide before writing one. Guidance: prompt pack 'mcp-sim'.
 """
 
 TOOLS = [

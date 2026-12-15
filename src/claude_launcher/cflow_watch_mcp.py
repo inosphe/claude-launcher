@@ -16,8 +16,8 @@ from claude_launcher import request_context
 INSTRUCTIONS = """\
 Watching other sessions' runs (runs/subscribe family): follow another
 session's cflow run by cursor instead of asking it for a status report, and
-recover what a missed delivery carried. Full guidance: prompt pack
-'mcp-cflow-watch' (load it on demand, see Prompt packs).
+recover what a missed delivery carried. Guidance: prompt pack
+'mcp-cflow-watch'.
 """
 
 

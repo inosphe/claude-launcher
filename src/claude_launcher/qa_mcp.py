@@ -19,7 +19,7 @@ from claude_launcher import request_context
 INSTRUCTIONS = """\
 Session QA (qa_* tools): ask the user through records in your dashboard QA
 pane, not in the terminal; their answer arrives as a "[claunch qa]" block.
-Full guidance: prompt pack 'mcp-qa' (load it on demand, see Prompt packs).
+Guidance: prompt pack 'mcp-qa'.
 """
 
 _ID = {"id": {"type": "string", "description": "question id (qa-xxxxxxxx)"}}
