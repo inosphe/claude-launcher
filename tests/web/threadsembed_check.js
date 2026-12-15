@@ -108,7 +108,22 @@ const embedCards = [
   {plan: {session: 's2', item: 'p-read'}, status: 'ok', session: 's2',
    title: '기존 링크·포커스 경로 읽기', kind: 'step', state: 'doing', detail: 'app.js 파서'},
   {plan: {session: 's3', item: 'n-gone'}, status: 'missing', session: 's3'},
+  /* A gds6 design decision (claunch-gi2ru): question, options with their
+     consequence, the recommended one and the person's pick as gds6 holds
+     them; buttons record a pick. A confirmed decision draws no buttons; one
+     gds6 could not answer says why and keeps its delivery link. */
+  {gds6: {ws: 'ws1', run: 'run-1', key: 'd1'}, status: 'ok', question: '저장 형식은?',
+   rationale: '두 안이 있다', recommended: 'a', round: 3, state: 'open',
+   options: [{id: 'a', label: 'JSON', consequence: '사람이 읽는다'}, {id: 'b', label: 'SQLite', consequence: '빠르다'}],
+   pick: {option: 'b', by: 'person:kim', at: '2026-11-27T09:00:00+00:00'}, chosen: null,
+   link: 'https://relay.example/w/ws1/plane/#/frames/fr-1?tab=delivery'},
+  {gds6: {ws: 'ws1', run: 'run-1', key: 'd2'}, status: 'ok', question: '확정된 것', recommended: 'a',
+   round: 1, state: 'answered', options: [{id: 'a', label: 'A'}], pick: null, chosen: {option: 'a', source: 'person'},
+   link: ''},
+  {gds6: {ws: 'ws1', run: 'run-1', key: 'd3'}, status: 'remote', why: 'timed out',
+   link: 'https://relay.example/w/ws1/plane/#/frames/fr-3?tab=delivery'},
 ];
+const posts = [];
 
 const ctx = vm.createContext({
   document: { hidden: false, addEventListener: () => {}, createElement: t => new Node(t) },
@@ -119,9 +134,15 @@ const ctx = vm.createContext({
   setTimeout: (fn) => { if (fn) fn(); return 0; },
   CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o && o.detail; } },
   dispatchEvent: () => true,
-  api: async (url) => {
+  api: async (url, opts) => {
     const u = String(url);
     calls.push(u);
+    if (u.includes('/cards/')) {
+      const body = JSON.parse(opts.body);
+      posts.push({u, method: opts.method, body});
+      return {ok: true, status: 200, json: async () => ({result: 'recorded', previous: {option: 'b'},
+        card: {...embedCards[5], pick: {option: body.option, by: 'person:me', at: ''}}})};
+    }
     if (u.startsWith('/api/threads?')) {
       return {ok: true, status: 200, json: async () => ({
         session: 's1', threads: [trow(hostTid, 's1'), trow(localTid, 's1')], guest_threads: [], asks: [],
@@ -156,7 +177,7 @@ const settle = async () => { for (let i = 0; i < 8; i++) await tick(); };
   pane.mount(host, 's1', {api: ctx.api});
   await settle();
   const cards = host.byClass('th-embed');
-  assert.strictEqual(cards.length, 5, `five cards are drawn (got ${cards.length})`);
+  assert.strictEqual(cards.length, 8, `eight cards are drawn (got ${cards.length})`);
 
   const [okCard, remoteCard, missingCard, planCard, planMissing] = cards;
   assert.ok(okCard.href.includes('/m-00000001'), `the ok card names its message (got ${okCard.href})`);
@@ -207,6 +228,36 @@ const settle = async () => { for (let i = 0; i < 8; i++) await tick(); };
                                   target: missingCard, preventDefault: () => { prevented += 1; }});
   await settle();
   assert.strictEqual(prevented, prevented2, 'a Ctrl-click is left to the browser');
+
+  // The gds6 decision cards (claunch-gi2ru).
+  const [g1, g2, g3] = cards.slice(5);
+  assert.ok(g1.className.includes('th-embed-gds6'), `the gds6 card is its kind's (got ${g1.className})`);
+  assert.ok(g1.textContent.includes('저장 형식은?') && g1.textContent.includes('두 안이 있다'),
+            'the gds6 card shows the question and rationale');
+  assert.ok(g1.textContent.includes('사람이 읽는다'), 'each option shows its consequence');
+  assert.ok(g1.textContent.includes('회차 3') && g1.textContent.includes('답 대기'), 'round and state are shown');
+  const links = g1.all(n => n.tagName === 'A');
+  assert.strictEqual(links.length, 1, 'the card has one link, in its head');
+  assert.strictEqual(links[0].href, 'https://relay.example/w/ws1/plane/#/frames/fr-1?tab=delivery');
+  const buttons = g1.byClass('th-gds6-pick');
+  assert.strictEqual(buttons.length, 2, 'an open decision draws a button per option');
+  assert.ok(buttons[0].textContent.includes('권장') && buttons[1].textContent.includes('선택됨'),
+            `the recommended and picked options are marked (got ${buttons.map(b => b.textContent)})`);
+  assert.ok(g1.textContent.includes('person:kim'), 'who picked is shown');
+  buttons[0].listeners.click[0]({stopPropagation: () => {}});
+  await settle();
+  assert.strictEqual(posts.length, 1, 'a click posts once');
+  assert.strictEqual(posts[0].u, `/api/threads/${hostTid}/messages/m-00000010/cards/5`);
+  assert.deepStrictEqual(posts[0].body, {action: 'pick', option: 'a', round: 3});
+  assert.ok(g1.textContent.includes('기록했습니다: JSON') && g1.textContent.includes('이전 선택 b'),
+            `the card says what was recorded (got ${g1.textContent})`);
+  assert.ok(g1.byClass('th-gds6-pick')[0].textContent.includes('선택됨'), 'the card is redrawn with the new pick');
+
+  assert.strictEqual(g2.byClass('th-gds6-pick').length, 0, 'a confirmed decision draws no buttons');
+  assert.ok(g2.textContent.includes('확정'), 'the confirmed decision says so');
+  assert.ok(g3.textContent.includes('timed out'), 'an unanswered card says why');
+  assert.strictEqual(g3.all(n => n.tagName === 'A')[0].href,
+                     'https://relay.example/w/ws1/plane/#/frames/fr-3?tab=delivery', 'and keeps its link');
 
   pane.unmount();
   process.stdout.write('ok\n');

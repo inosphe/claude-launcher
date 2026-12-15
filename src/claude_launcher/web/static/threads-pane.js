@@ -2284,9 +2284,11 @@ function ThreadsPaneModule(deps) {
      the same rules as a body reference (claunch-8aw16.7): a thread of this
      pane's session opens in place, another one floats; on the threads page
      the anchor's address does the work. */
-  function embedCards(cards, tid) {
+  function embedCards(cards, tid, mid) {
     const box = node("div", "th-embeds");
-    for (const c of cards || []) {
+    (cards || []).forEach((c, i) => {
+      const kind = cardKindOf(c);
+      if (kind) { box.append(kind(c, {tid, mid: mid || "", index: i})); return; }
       const plan = c.plan && typeof c.plan === "object" ? c.plan : null;
       const proj = c.session ? projectOf.get(c.session) : "";
       const link = node("a", `th-embed th-embed-${c.status || "ok"}${plan ? " th-embed-plan" : ""}`);
@@ -2338,9 +2340,148 @@ function ThreadsPaneModule(deps) {
         });
       }
       box.append(link);
-    }
+    });
     return box;
   }
+
+  /* Card kinds beyond the built-in message and plan cards (claunch-gi2ru).
+     The daemon declares each kind in thread_cards.py and a card names its
+     kind by its top-level key (`gds6: {...}`), the way a plan card is told
+     from a message card by `plan` -- a card's `kind` field is a plan item's
+     own kind, so it is not the discriminator. A renderer here is registered
+     under the same name; a card no renderer claims is drawn as a message. */
+  const CARD_KINDS = {};
+  function registerCardKind(name, render) { CARD_KINDS[name] = render; }
+  function cardKindOf(c) {
+    for (const name of Object.keys(CARD_KINDS)) {
+      if (c && c[name] && typeof c[name] === "object") return CARD_KINDS[name];
+    }
+    return null;
+  }
+
+  /* A card action goes to the daemon as the person (the dashboard's
+     cookie); an agent cannot press it (403). The pane's `api` is the
+     page's fetch wrapper when mounted; the history page may draw cards
+     without mounting the pane, so plain fetch stands in there. */
+  async function cardAction(where, body) {
+    const path = `/api/threads/${encodeURIComponent(where.tid)}/messages/`
+      + `${encodeURIComponent(where.mid)}/cards/${where.index}`;
+    const opts = {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)};
+    const resp = api ? await api(path, opts) : await fetch(path, {...opts, credentials: "same-origin"});
+    const doc = await resp.json().catch(() => ({}));
+    return {status: resp.status, doc};
+  }
+
+  /* A gds6 design decision (claunch-gi2ru): the question, its options and
+     the recommended one as gds6 holds them at the read, and the pick
+     recorded there. Pressing an option records the pick at gds6 (the
+     confirmation stays on the gds6 delivery tab), and the card is redrawn
+     from the answer: the new pick, a round that moved on (409), or the
+     reason gds6 refused. A closed decision draws its options without
+     buttons. A card gds6 could not answer says why and keeps its link. */
+  const GDS6_STATE_LABEL = {open: "답 대기", answered: "확정됨", closed: "닫힘", proposing: "제안 대기"};
+  function gds6Card(c, where) {
+    const g = c.gds6 || {};
+    const card = node("div", `th-embed th-embed-gds6 th-embed-${c.status || "ok"}`);
+    card.dataset.gds6 = `${g.ws || ""}/${g.run || ""}/${g.key || ""}`;
+    const head = node("div", "th-embed-head");
+    head.append(node("span", "th-embed-who", "gds6 설계 결정"));
+    head.append(node("span", "th-embed-title", c.question || `${g.run || ""} / ${g.key || ""}`));
+    if (c.status === "ok") {
+      const chip = [GDS6_STATE_LABEL[c.state] || c.state || "",
+                    c.round !== undefined && c.round !== null ? `회차 ${c.round}` : ""].filter(Boolean).join(" · ");
+      if (chip) head.append(node("span", "th-embed-at", chip));
+    }
+    if (c.link) {
+      const a = node("a", "th-embed-link", "gds6에서 열기");
+      a.href = c.link;
+      a.setAttribute("target", "_blank");
+      a.setAttribute("rel", "noopener");
+      head.append(a);
+    }
+    card.append(head);
+    if (c.status !== "ok") {
+      const lead = c.status === "remote" ? "gds6가 지금 답하지 않습니다" : "gds6 결정을 읽지 못했습니다";
+      card.append(node("div", "th-embed-body", c.why ? `${lead}: ${c.why}` : `${lead}.`));
+      card.title = "링크가 있으면 gds6 배달 화면으로 갑니다";
+      return card;
+    }
+    if (c.rationale) card.append(node("div", "th-embed-body", c.rationale));
+    if (c.state === "proposing") {
+      card.append(node("div", "th-embed-body", "gds6가 아직 선택지를 제안하지 않았습니다."));
+      return card;
+    }
+    const picked = c.pick && c.pick.option ? c.pick : null;
+    const chosen = c.chosen && c.chosen.option ? c.chosen : null;
+    // A confirmed (answered) or closed decision takes no pick: gds6 answers
+    // 409 for both, so the card draws no buttons for them.
+    const closed = c.state === "closed" || c.state === "answered";
+    const opts = node("div", "th-gds6-options");
+    const note = node("div", "th-gds6-result");
+    const buttons = [];
+    for (const o of c.options || []) {
+      const row = node("div", "th-gds6-option");
+      const marks = [];
+      if (o.id === c.recommended) marks.push("권장");
+      if (picked && o.id === picked.option) marks.push("선택됨");
+      if (chosen && o.id === chosen.option) marks.push("확정");
+      if (marks.length) row.classList.add(...marks.map((m) => m === "권장" ? "th-gds6-recommended" : m === "확정" ? "th-gds6-chosen" : "th-gds6-picked"));
+      const label = `${o.label || o.id}${marks.length ? ` (${marks.join(", ")})` : ""}`;
+      if (closed || !where.mid) {
+        row.append(node("span", "th-gds6-label", label));
+      } else {
+        const b = node("button", "th-gds6-pick", label);
+        b.type = "button";
+        b.dataset.option = o.id;
+        buttons.push(b);
+        b.addEventListener("click", async (e) => {
+          if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+          for (const x of buttons) x.disabled = true;
+          note.textContent = "gds6에 기록하는 중…";
+          let res;
+          try {
+            res = await cardAction(where, {action: "pick", option: o.id, round: c.round});
+          } catch (err) {
+            res = {status: 0, doc: {error: String(err && err.message || err)}};
+          }
+          const doc = res.doc || {};
+          if (doc.card && doc.card.gds6) {
+            const fresh = gds6Card(doc.card, where);
+            const msg = res.status === 200 ? `기록했습니다: ${o.label || o.id}`
+              + (doc.previous && doc.previous.option ? ` (이전 선택 ${doc.previous.option}을 바꿈)` : "")
+              : res.status === 409 ? (doc.state === "answered" ? "이미 확정된 결정입니다."
+                : doc.state === "closed" ? "닫힌 결정입니다."
+                : `회차가 바뀌었습니다 (지금 회차 ${doc.round ?? "없음"}). 다시 고르세요.`)
+              : (doc.error || `HTTP ${res.status}`);
+            const r = fresh.querySelectorAll(".th-gds6-result")[0];
+            if (r) r.textContent = msg;
+            if (typeof card.replaceWith === "function") card.replaceWith(fresh);
+            else { card.replaceChildren(...fresh.children); }
+            return;
+          }
+          note.textContent = res.status === 403 ? "에이전트 세션은 이 카드를 누를 수 없습니다."
+            : `기록하지 못했습니다: ${doc.error || `HTTP ${res.status}`}`;
+          for (const x of buttons) x.disabled = false;
+        });
+        row.append(b);
+      }
+      if (o.consequence) row.append(node("div", "th-gds6-desc", o.consequence));
+      opts.append(row);
+    }
+    card.append(opts);
+    if (picked) {
+      card.append(node("div", "th-gds6-picked-by",
+        `고른 값: ${picked.option}${picked.by ? ` — ${picked.by}` : ""}${picked.at ? ` · ${stamp(picked.at)}` : ""}`));
+    }
+    if (chosen) card.append(node("div", "th-gds6-picked-by", `확정: ${chosen.option}${chosen.source ? ` (${chosen.source})` : ""}`));
+    if (closed) {
+      card.append(node("div", "th-gds6-closed", c.state === "answered"
+        ? "확정된 결정입니다. 바꾸려면 gds6 배달 탭에서 하세요." : "닫힌 결정입니다. 고를 수 없습니다."));
+    }
+    card.append(note);
+    return card;
+  }
+  registerCardKind("gds6", gds6Card);
 
   /* A plan item's kind and state as the card's chip (claunch-8aw16.11): the
      plan store's own words, so the card says what the pane would say. An
@@ -2653,7 +2794,7 @@ function ThreadsPaneModule(deps) {
     if (work) row.append(workCard(work));
     if (shell) row.append(shellCard(shell));
     const cards = cardsOf(extra);
-    if (cards) row.append(embedCards(cards, tid));
+    if (cards) row.append(embedCards(cards, tid, extra && extra.id));
     if (images.length) row.append(picturesOf(images));
     if (files.length) row.append(filesOf(tid, files));
     return row;
