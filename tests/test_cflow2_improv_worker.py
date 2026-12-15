@@ -2880,7 +2880,7 @@ def test_every_branch_that_lands_records_the_merged_status():
 # -- landing-review asks whoever takes the landing request (claunch-yq80p.12) -
 
 
-def _review_route(tmp_path, relation):
+def _review_route(tmp_path, relation, **start):
     """The escalate branch's route as it is in the definition, with the two
     question nodes, run for one relation."""
     import json
@@ -2906,10 +2906,44 @@ def _review_route(tmp_path, relation):
     flow = {"cflow": 2, "name": "review-route",
             "inputs": {"relation": doc["inputs"]["relation"]},
             "returns": {"held": {"reason": "str?", "rework": "bool"}},
+            "data": {"claim": {"issue": "claunch-x"}},
+            "procedures": {"landing-review-ready": doc["procedures"]["landing-review-ready"]},
             "nodes": nodes, "body": [find(doc["body"]) or find(doc["procedures"]), "after"]}
     chart = inputs_mod.apply(frontend.compile_text(json.dumps(flow, ensure_ascii=False)),
                              {"relation": relation} if relation else {})
-    return runtime.start(chart, cwd=str(tmp_path), scope="m", caps={}, now=1.0)
+    return runtime.start(chart, cwd=str(tmp_path), scope="m", caps={}, now=1.0, **start)
+
+
+def _ready_probe(target=0, responders=0, calls=None):
+    """A probe runner for landing-review-ready's two checks. ``target`` and
+    ``responders`` are the commands' exit codes, or lists of them (one per
+    measurement, the last repeated). The target check is a shell wrapper that
+    turns 0/1 into 0 and anything else into 1 -- emulated here."""
+    calls = calls if calls is not None else []
+
+    def code(v, n):
+        return v[min(n, len(v) - 1)] if isinstance(v, list) else v
+
+    def probe(command, *a, **k):
+        text = " ".join(command) if isinstance(command, (list, tuple)) else str(command)
+        if "landing-target" in text:
+            n = sum(1 for c in calls if c == "target")
+            calls.append("target")
+            return (0 if code(target, n) in (0, 1) else 1, "")
+        if "responders" in text:
+            n = sum(1 for c in calls if c == "responders")
+            calls.append("responders")
+            return (code(responders, n), "")
+        return (2, "unexpected probe " + text)
+    return probe
+
+
+def _drive_ready(tmp_path, probe, times):
+    from claude_launcher.cflow2 import runtime
+
+    for at in times:
+        runtime.wait_tick(at, probe_runner=probe, cwd=str(tmp_path), scope="m")
+    return runtime.status(cwd=str(tmp_path), scope="m", now=times[-1], tick=False)
 
 
 @pytest.mark.parametrize("relation,label,first", [
@@ -2924,6 +2958,10 @@ def test_landing_review_asks_by_relation(tmp_path, monkeypatch, relation, label,
 
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     st = _review_route(tmp_path, relation)
+    # the recheck stands first (claunch-5l7mj); with a leader on the roster
+    # its first measurement passes and the question opens at once
+    assert not st.get("asks")
+    st = _drive_ready(tmp_path, _ready_probe(), [1.5])
     [ask] = st["asks"]
     assert ask["label"] == label
     chart = runtime.load_definition("improv-worker-v2")
@@ -8530,3 +8568,160 @@ def test_an_engine_task_may_not_hand_work_to_somebody_else():
     with pytest.raises(frontend.FrontendError) as err:
         compile_text(doc)
     assert "executor 'engine'" in str(err.value)
+
+
+# -- claunch-5l7mj: retry option and the recheck before a person ------------
+
+
+def _ask_node(label):
+    from claude_launcher.cflow2 import runtime
+
+    chart = runtime.load_definition("improv-worker-v2")
+    return next(n for n in chart.nodes.values() if n.label == label)
+
+
+def test_landing_question_offers_request_hold_retry_with_distinct_intents():
+    """The card separates the three intents: request lands, hold freezes and
+    closes the round, retry re-measures and asks again. ``retry`` being an
+    option name switches the engine's person-only ``retry`` control off for
+    this ask; ``to-parent`` stays."""
+    from claude_launcher.cflow2 import runtime
+
+    for label in ("landing-review", "landing-review-leader"):
+        node = _ask_node(label)
+        opts = node.get("ask")["options"]
+        names = [o["name"] for o in opts] if isinstance(opts, list) else list(opts)
+        assert names == ["request", "hold", "retry"], names
+        by = {o["name"]: o for o in opts} if isinstance(opts, list) else opts
+        assert by["retry"]["outcome"] == "retry"
+        descs = [by[n]["description"] for n in names]
+        assert descs[0].startswith("착지 진행")
+        assert descs[1].startswith("착지 보류")
+        assert descs[2].startswith("재측정") and "통합 요청도 회차 마감도 하지 않는다" in descs[2]
+        prompt = node.get("ask")["prompt"]
+        assert "고를 것은 셋이고 의도가 서로 다르다" in prompt
+        assert "- retry — 아직 정하지 않는다" in prompt
+        rec = {"resolution": runtime.RES_HUMAN, "from": node.get("ask")["from"],
+               "options": opts}
+        assert runtime._ask_retry_available(rec) is False
+        assert runtime._ask_names(rec, runtime.ASK_TO_PARENT) is False
+
+
+def test_the_recheck_measures_both_checks_at_five_minute_intervals():
+    doc = _tracked_yaml(V2)
+    proc = doc["procedures"]["landing-review-ready"]
+    wait = proc["body"][0]["wait"]
+    assert wait["poll"] == 300 and wait["seconds"] == 720 and wait["undecided_max"] == 3
+    assert [c["id"] for c in wait["checks"]] == ["target", "responders"]
+    assert "claunch gate landing-target --json" in wait["checks"][0]["probe"]
+    assert wait["checks"][1]["probe"] == ["claunch", "cflow2", "responders", "$CFLOW_IN_NODE"]
+
+
+@pytest.mark.parametrize("target,responders,state", [
+    (0, 1, "no-responders"),
+    (2, 0, "target-cannot-tell"),
+    (2, 1, "target-cannot-tell"),
+    (0, 2, "responders-cannot-tell"),
+])
+def test_no_responder_or_cannot_tell_asks_only_after_two_more_measurements(
+        tmp_path, monkeypatch, target, responders, state):
+    """The question opens only after three measurements (entry, +300 s,
+    +600 s) all failed; before that there is no question for a person to
+    answer. The verdict that kept it from the leader is named in
+    ``data.landing_ready`` and in the question text."""
+    from claude_launcher.cflow2 import runtime
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    _review_route(tmp_path, "independent")
+    calls = []
+    probe = _ready_probe(target, responders, calls)
+    st = _drive_ready(tmp_path, probe, [1.5, 150.0, 301.5, 450.0])
+    assert not st.get("asks"), "the question opened before the second retry"
+    # nothing to answer yet: a person cannot pre-empt the recheck
+    with pytest.raises(runtime.FlowError):
+        runtime.approve(None, decision="request", cwd=str(tmp_path), scope="m", now=451.0)
+    st = _drive_ready(tmp_path, probe, [601.5, 730.0])
+    assert calls.count("target") == 3 and calls.count("responders") == 3, calls
+    [ask] = st["asks"]
+    assert ask["label"] == "landing-review-leader"
+    data = st.get("data") or {}
+    assert data["landing_ready"]["state"] == state, data.get("landing_ready")
+    assert f"`{state}`" in ask["prompt"]
+
+
+def test_a_leader_found_on_a_retry_is_asked_without_waiting_further(tmp_path, monkeypatch):
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    _review_route(tmp_path, "independent")
+    calls = []
+    probe = _ready_probe(0, [1, 0], calls)
+    st = _drive_ready(tmp_path, probe, [1.5])
+    assert not st.get("asks")
+    st = _drive_ready(tmp_path, probe, [301.5])
+    [ask] = st["asks"]
+    assert (st.get("data") or {})["landing_ready"]["state"] == "ready"
+    assert calls.count("responders") == 2
+
+
+def test_a_retry_answer_rechecks_and_asks_the_same_question_again(tmp_path, monkeypatch):
+    from claude_launcher.cflow2 import runtime
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    _review_route(tmp_path, "independent")
+    calls = []
+    probe = _ready_probe(0, 0, calls)
+    st = _drive_ready(tmp_path, probe, [1.5])
+    [ask] = st["asks"]
+    runtime.approve(None, decision="retry", reason="daemon restarted",
+                    cwd=str(tmp_path), scope="m", now=2.0)
+    st = runtime.status(cwd=str(tmp_path), scope="m", now=2.0, tick=False)
+    assert st["status"] == "running" and not st.get("asks"), st.get("outcome")
+    st = _drive_ready(tmp_path, probe, [2.5])
+    [again] = st["asks"]
+    assert again["label"] == "landing-review-leader"
+    assert calls.count("responders") == 2
+    runtime.approve(None, decision="request", cwd=str(tmp_path), scope="m", now=3.0)
+    st = runtime.status(cwd=str(tmp_path), scope="m", now=3.0, tick=False)
+    assert [t["label"] for t in st["tasks"]] == ["after"], st["tasks"]
+
+
+def test_to_parent_still_hands_the_landing_question_over(tmp_path, monkeypatch):
+    """The person's ``to-parent`` control is untouched by the new option:
+    once the question fell to a person (no leader after the recheck), the
+    card still offers it and it asks the driver's parent directly."""
+    from claude_launcher.cflow2 import asks, runtime
+    from claude_launcher.cflow2.store import RunStore
+
+    class NoOne:
+        mesh = "m"
+        unreadable = False
+        problem = ""
+        wired = None
+
+        def eligible(self, cand):
+            return []
+
+        def match(self, cand, **kw):
+            return [], "nobody holds the role"
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    _review_route(tmp_path, "independent", driver="w1", driver_parent="boss")
+    st = _drive_ready(tmp_path, _ready_probe(0, 1), [1.5, 301.5, 601.5, 730.0])
+    assert st["data"]["landing_ready"]["state"] == "no-responders"
+
+    def rec():
+        return next(iter((RunStore(str(tmp_path), "m").load_state().get("asks")
+                          or {}).values()))
+
+    plan = asks.plan_route(rec(), NoOne(), parent="boss")
+    runtime.ask_apply_route([plan], cwd=str(tmp_path), scope="m", now=731.0)
+    assert rec()["resolution"] == runtime.RES_HUMAN
+    card = runtime.status(cwd=str(tmp_path), scope="m", now=732.0, tick=False)["asks"][0]
+    assert card["to_parent"] == "boss"
+    assert "--option to-parent" in card["how"]
+    out = runtime.approve(None, decision=runtime.ASK_TO_PARENT, reason="you know it",
+                          caller=runtime.CALLER_USER, by="user",
+                          cwd=str(tmp_path), scope="m", now=733.0)
+    assert out["answered"]["decision"] == runtime.ASK_TO_PARENT
+    plan = asks.plan_route(rec(), NoOne(), parent="boss")
+    assert plan["direct"] == "parent"
+    assert plan["asked"] == [{"session": "boss", "handle": "boss"}]

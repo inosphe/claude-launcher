@@ -5390,11 +5390,20 @@ nodes:
       prompt: &landing_review_ask |
         워커 세션 하나가 이번 회차의 착지를 스스로 정하지 못하고 묻는다. 그
         세션은 이 질문을 보낸 세션이다(질문 목록의 from_session. 사람이
-        받았으면 이 질문이 떠 있는 세션). 고를 것은 둘이다:
-        - request — 그 브랜치를 상위 세션의 통합 대기 표에 올리게 한다(워커는
-          먼저 통합 대상 위로 rebase한 뒤 증거 묶음을 만들어 요청을 보낸다).
-        - hold — 브랜치를 동결해 두고 이 회차를 마감하게 한다. 착지할 것이
-          없거나, 이 브랜치를 통합 대기 표 밖의 경로로 착지시킬 계획일 때다.
+        받았으면 이 질문이 떠 있는 세션). 고를 것은 셋이고 의도가 서로 다르다:
+        - request — 착지를 진행한다: 그 브랜치를 상위 세션의 통합 대기 표에
+          올리게 한다(워커는 먼저 통합 대상 위로 rebase한 뒤 증거 묶음을 만들어
+          요청을 보낸다).
+        - hold — 착지를 미룬다: 브랜치를 동결해 두고 이 회차를 마감하게 한다.
+          착지할 것이 없거나, 이 브랜치를 통합 대기 표 밖의 경로로 착지시킬
+          계획일 때다.
+        - retry — 아직 정하지 않는다: 통합 요청을 올리지도 회차를 마감하지도
+          않고, 착지 대상 확인(`claunch gate landing-target`)과 응답자(리더)
+          탐색을 다시 한 뒤 이 질문을 다시 세운다. 질문이 일시적인 상태(데몬
+          재기동 직후 데몬 무응답, 메시 명부를 읽지 못함 등) 때문에 열렸거나
+          응답할 상위 세션을 찾지 못해 사람에게 왔을 때 고른다. 재측정은 이
+          선택지 하나로 한다 — 사람 카드에서 엔진이 주던 `retry` 제어(질문을
+          후보 그룹에 되돌림)는 이 질문에서는 이 선택지가 대신한다.
 
         ── 먼저 볼 것: 왜 열렸는가 ──
         질문 위에 워커가 남긴 사유가 붙어 있다(웹 카드의 「Why this is open」,
@@ -5413,6 +5422,14 @@ nodes:
            운영자가 다른 경로를 지시했다 등). 경로를 아는 쪽이 답한다.
         사유 줄이 없거나 더 필요하면 `claunch cflow2 journal -t <그 세션> -n 10`.
 
+        질문 앞 재측정(claunch-5l7mj)의 결과: `${data.landing_ready.state}` —
+        ${data.landing_ready.why}
+        ready가 아니면 이 질문은 5분 간격 세 번의 측정이 모두 실패한 뒤에 섰다.
+        target-cannot-tell·responders-cannot-tell은 지금 잴 수 없었다는 뜻이라
+        일시적 상태가 풀렸을 수 있다 — retry가 맞는 경우가 많다.
+        no-responders는 응답할 리더가 메시에 없다는 뜻이다 — 사유 줄로 request·
+        hold를 정하거나, `to-parent`로 부모에게 넘긴다.
+
         ── 나머지 근거 ──
         이슈 id는 `claunch cflow2 status -t <그 세션> --json`의 data.claim.issue,
         바꾼 파일과 요지는 같은 출력의 data.work_report다. 브랜치·커밋 해시·tip·
@@ -5427,7 +5444,12 @@ nodes:
         이 질문은 먼저 그 워커의 상위 세션(스택을 둔 부모 워커, 또는 리더)에게
         간다. 응답할 상위 세션이 없거나, 모두 abstain했거나, 30분 안에 답이
         없으면 사람에게 온다(거쳐 온 경로는 웹 카드의 「Who was asked before
-        you」). 판단 기준은 사람이든 상위 세션이든 같다. 사용자가 먼저 답하면 상위
+        you」). 다만 질문을 세우기 전에 워커의 런이 착지 대상이 판정 가능한지와
+        응답할 상위 세션이 있는지를 먼저 잰다: 둘 중 하나라도 서지 않으면 사람
+        개입 없이 5분 간격으로 최대 2회 더 재고, 그 안에 상위 세션이 잡히면 그
+        세션에게 묻는다. 사람에게 온 카드라면 그 세 번의 측정이 모두 실패했다는
+        뜻이다(측정 기록: `claunch cflow2 journal -t <그 세션>`의
+        `checks_expired`·`probe_undecided`). 판단 기준은 사람이든 상위 세션이든 같다. 사용자가 먼저 답하면 상위
         세션의 답은 성립하지 않고, 충돌하면 사용자 지침이 이긴다.
         사람에게 온 카드에서는 답하는 대신 `to-parent`로 이 런의 spawn 부모에게
         넘길 수 있다(claunch-17ytf). 부모가 abstain하거나 기한 안에 답하지 않으면
@@ -5448,17 +5470,31 @@ nodes:
       otherwise: human
       timeout: 1800
       options: &landing_review_options
-        request: {outcome: ok, description: 지금 상위 세션에 통합 요청 — 먼저 통합 대상 브랜치로 rebase해 최신화한 뒤 증거 묶음을 만들어 올린다(머지 실행은 상위 세션)}
-        hold: {outcome: hold, description: 브랜치 동결(추가 커밋 없음) — 통합은 나중에}
+        request: {outcome: ok, description: 착지 진행 — 지금 상위 세션에 통합 요청을 올린다. 먼저 통합 대상 브랜치로 rebase해 최신화한 뒤 증거 묶음을 만들어 올린다(머지 실행은 상위 세션)}
+        hold: {outcome: hold, description: 착지 보류 — 브랜치를 동결하고(추가 커밋 없음) 이 회차를 마감한다. 통합은 나중에 다른 경로로}
+        # claunch-5l7mj(사용자 지시): 일시적인 상태로 열린 질문에 사람이 request로
+        # 답하던 것을 의도별로 가른다. 이 이름이 options에 있으면 엔진의 사람 전용
+        # 제어 retry(runtime.ASK_RETRY, 질문을 후보 그룹에 되돌림)는 이 질문에서
+        # 꺼지고 이 선택지가 그 자리를 쓴다(runtime._ask_retry_available) — 후보
+        # 그룹에 되돌리는 것에 더해 착지 대상도 다시 잰다. to-parent 제어는 그대로다.
+        retry: {outcome: retry, description: 재측정 — 통합 요청도 회차 마감도 하지 않는다. 착지 대상 확인과 응답자(리더) 탐색을 다시 한 뒤(5분 간격 최대 2회 더) 같은 질문을 다시 세운다}
     prompt: &landing_review_prompt |
       착지 여부를 상위 세션에 물었다(아래 질문). 워커는 이 결정을 사용자에게
       올려 세워 두고 기다리지 않는다 — 질문이 상위에게 나가 있다는 사실과,
       사용자가 원하면 `claunch cflow2 select`로 직접 답할 수 있다는 한 줄만
       보고에 남긴다. 결과는 상위(또는 사용자)의 답 그대로다: request면 ok,
-      hold면 hold.
+      hold면 hold, retry면 retry(런이 재측정한 뒤 같은 질문을 다시 세운다).
+
+      질문 앞 재측정(claunch-5l7mj) 결과는 `${data.landing_ready.state}`다.
+      ready가 아니면 회차 이슈(`${data.claim.issue}`)에 코멘트 한 줄을 남긴다:
+      `claunch beads comments add <이슈> "LANDING ASK RECHECK: ${data.landing_ready.state}
+      — ${data.landing_ready.why}"`. 그 코멘트에 제동 마커 낱말(BLOCKED, HOLD,
+      CHANGES REQUESTED)을 넣지 않는다 — landing의 넷째 확인이 그 낱말을 제동
+      마커로 읽는다.
     returns:
       ok: {}
       hold: {reason: "str?"}
+      retry: {reason: "str?"}
     effects: [mesh.send]
 
   landing-review-leader:
@@ -5496,6 +5532,7 @@ nodes:
     returns:
       ok: {}
       hold: {reason: "str?"}
+      retry: {reason: "str?"}
     effects: [mesh.send]
 
   merge-ready:
@@ -9548,6 +9585,75 @@ procedures:
               return: ok
               value: {}
 
+  landing-review-ready:
+    description: >-
+      착지 질문(landing-review, landing-review-leader) 앞의 재측정
+      (claunch-5l7mj, 사용자 지시). 질문이 사람에게 떨어지는 조건 — 응답자
+      그룹이 모두 빔, 또는 착지 대상 확인이 판정 불가 — 이면 사람 앞에 세우기
+      전에 사람 개입 없이 5분 간격으로 최대 2회 더 잰다. 측정 시각은 진입
+      즉시·300초·600초다. 둘 다 서면(대상 판정 가능, 응답자 있음) 그 자리에서
+      ok로 끝나 질문이 응답자에게 간다 — 리더가 있는 정상 경로는 첫 측정에서
+      지나간다. 세 번 다 서지 않으면 timeout(또는 응답자 탐색이 세 번 연속
+      판정 불가면 undecidable)이고, 호출부는 그래도 질문을 세운다 — 그 질문이
+      지금처럼 사람 앞에 선다. 횟수·항목별 종료 코드·출력은 엔진 저널
+      (checks_passed, checks_expired, probe_undecided)과 flow_status의 대기
+      항목 checks에 남는다.
+
+      seconds가 720인 이유: 엔진은 같은 틱에서 마감을 probe보다 먼저 판정하므로
+      (runtime._tick_time) seconds가 600이면 600초 측정이 돌지 않는다. 클럭
+      패스가 늦게 닿는 여유 120초를 더해 세 번째 측정이 마감 안에 들게 한다.
+    params:
+      node: {type: str, description: "응답자를 찾을 질문 노드(landing-review 또는 landing-review-leader)"}
+    returns:
+      ok: {state: str, why: str}
+    body:
+      - id: landing-review-ready-wait
+        wait:
+          checks:
+            # 착지 대상 확인이 판정 가능한가: 0(대상 있음)과 1(대상 없음)은
+            # 판정이고, 2(데몬 무응답 등)와 그 밖의 코드는 판정 불가다. 판정
+            # 불가는 「아직」(1)으로 바꿔 재측정하게 한다. 대상 유무는 이 대기가
+            # 정하지 않는다 — 그 판정은 질문을 받는 쪽이 사유 줄로 읽는다.
+            - id: target
+              describe: 착지 대상 확인(claunch gate landing-target)이 판정 가능하다(0 또는 1)
+              probe: 'claunch gate landing-target --json >/dev/null 2>&1; case $? in 0|1) exit 0 ;; *) exit 1 ;; esac'
+            # 그 질문의 응답자 그룹 중 하나라도 답할 세션이 있는가: 0 있음,
+            # 1 없음(아직), 2 판정 불가(명부를 읽지 못함 — undecided로 센다).
+            - id: responders
+              describe: 이 질문에 답할 상위 세션(응답자)이 있다
+              probe: [claunch, cflow2, responders, "$CFLOW_IN_NODE"]
+          poll: 300
+          seconds: 720
+          undecided_max: 3
+          describe: "착지 질문 앞 재측정 — 착지 대상이 판정 가능하고 응답자가 있는지 5분 간격으로 최대 2회 더 잰다(서지 않으면 질문이 사람 앞에 선다)"
+        # 둘 다 빈 트리로 받는다: 재측정이 실패해도 질문은 선다(사람 앞에).
+        on:
+          timeout: []
+          undecidable: []
+      # 결과를 갈라 이름을 붙인다(s1433 요청): 사람이 카드에서 retry와
+      # request를 고를 근거가 「응답자가 없었다」인지 「착지 대상을 재지
+      # 못했다」인지에 따라 다르다. checks의 순서는 위 선언 순서(target,
+      # responders)이고 마지막 측정의 판정을 읽는다. 값은 호출부가
+      # data.landing_ready로 묶고, 질문 문구(landing_review_ask)의 「왜
+      # 열렸는가」 절과 작업 프롬프트의 이슈 코멘트가 그 값을 싣는다.
+      - id: landing-review-ready-verdict
+        cond:
+          - if: "$result['landing-review-ready-wait'].outcome == 'ok'"
+            then:
+              return: ok
+              value: {state: ready, why: "착지 대상 판정 가능, 응답자 있음 — 질문이 응답자에게 간다"}
+          - if: "$result['landing-review-ready-wait'].value.checks[0].verdict != 'holds'"
+            then:
+              return: ok
+              value: {state: target-cannot-tell, why: "세 번 측정(5분 간격) 모두 착지 대상 확인(claunch gate landing-target)이 판정 불가였다 — 데몬 무응답 같은 일시적 상태일 수 있다"}
+          - if: "$result['landing-review-ready-wait'].value.checks[1].verdict == 'undecided'"
+            then:
+              return: ok
+              value: {state: responders-cannot-tell, why: "응답자 탐색(claunch cflow2 responders)이 연속으로 판정 불가였다 — 메시 명부를 읽지 못했다(일시적 상태일 수 있다)"}
+          - else:
+              return: ok
+              value: {state: no-responders, why: "세 번 측정(5분 간격) 모두 응답할 상위 세션(리더)이 없었다 — 착지 대상 확인은 판정됐다"}
+
   landing-target-retry-now:
     description: >-
       landing-target-gate의 재측정(claunch-304cj). 사람이 retry를 골랐거나
@@ -10589,22 +10695,55 @@ procedures:
               # stacked는 부모 워커부터, independent는 리더부터. 비교는
               # `!= 'stacked'`로 한다(claunch-7l7z7): 빈 값은 independent로
               # 읽으므로 else(부모 우선)로 보내지 않는다.
+              #
+              # 질문 앞에 landing-review-ready가 선다(claunch-5l7mj, 사용자 지시):
+              # 착지 대상이 판정 가능하고 응답자가 있으면 첫 측정에서 바로
+              # 지나가고(정상 경로), 아니면 5분 간격으로 2회 더 잰 뒤 질문을
+              # 세운다 — 그때도 응답자가 없으면 지금처럼 사람 앞에 선다. 답
+              # retry는 그 대기부터 다시 돈다(같은 질문을 다시 세운다). max는
+              # retry 답의 반복 상한이고, 넘으면 엔진의 loop_limit 카드가 선다.
+              # 의도된 비용: 리더가 원래 없는 메시(예: 운영자가 리더 없이 띄운
+              # 메시)에서는 모든 착지 질문이 사람 앞에 서기 전에 약 10분(측정
+              # 0·300·600초) 기다린다. 사용자 지시(claunch-5l7mj)가 그 대기를
+              # 감수하고 일시적 상태로 사람을 부르는 것을 줄이기로 정했다.
               then:
                 id: landing-review-route
                 cond:
                   - if: "$data.inputs.relation != 'stacked'"
                     then:
-                      seq: [landing-review-leader]
-                      on:
-                        hold:
-                          return: held
-                          value: {reason: "$result['landing-review-leader'].value.reason", rework: false}
+                      id: landing-review-leader-loop
+                      loop:
+                        while: "true"
+                        max: 5
+                        do:
+                          - id: landing-review-leader-ready
+                            call: landing-review-ready
+                            with: {node: landing-review-leader}
+                            bind: landing_ready
+                          - seq: [landing-review-leader]
+                            on:
+                              hold:
+                                return: held
+                                value: {reason: "$result['landing-review-leader'].value.reason", rework: false}
+                              retry: {continue: landing-review-leader-loop}
+                          - {break: landing-review-leader-loop}
                   - else:
-                      seq: [landing-review]
-                      on:
-                        hold:
-                          return: held
-                          value: {reason: "$result['landing-review'].value.reason", rework: false}
+                      id: landing-review-loop
+                      loop:
+                        while: "true"
+                        max: 5
+                        do:
+                          - id: landing-review-stacked-ready
+                            call: landing-review-ready
+                            with: {node: landing-review}
+                            bind: landing_ready
+                          - seq: [landing-review]
+                            on:
+                              hold:
+                                return: held
+                                value: {reason: "$result['landing-review'].value.reason", rework: false}
+                              retry: {continue: landing-review-loop}
+                          - {break: landing-review-loop}
       - id: submit
         loop:
           while: "true"
