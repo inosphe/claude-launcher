@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -45,13 +46,23 @@ def _make(path: Path) -> Path:
 
 
 @pytest.mark.parametrize("stub_dir", [
-    r"C:\Windows\System32",
-    r"C:\Windows\SysWOW64",
-    r"C:\Users\someone\AppData\Local\Microsoft\WindowsApps",
+    ("Windows", "System32"),
+    ("Windows", "SysWOW64"),
+    ("Local", "Microsoft", "WindowsApps"),
 ])
-def test_the_stub_directories_are_the_wsl_launcher_and_its_store_alias(stub_dir):
-    """Every directory whose ``bash`` starts WSL instead of a shell."""
-    assert os.path.normcase(stub_dir) in posix_shell.stub_directories(WINDOWS_ENV)
+def test_the_stub_directories_are_the_wsl_launcher_and_its_store_alias(
+        tmp_path, stub_dir):
+    """Every directory whose ``bash`` starts WSL instead of a shell: the names
+    and the environment variables they come from, in this host's path form."""
+    root = tmp_path / "Windows"
+    local = tmp_path / "Local"
+    env = {
+        "SystemRoot": str(root),
+        "windir": str(root),
+        "LOCALAPPDATA": str(local),
+    }
+    expected = os.path.normcase(os.path.abspath(str(tmp_path.joinpath(*stub_dir))))
+    assert expected in posix_shell.stub_directories(env)
 
 
 def test_a_git_bash_is_not_a_stub():
@@ -63,7 +74,7 @@ def test_a_git_bash_is_not_a_stub():
 def test_off_windows_no_bash_is_ever_a_stub(monkeypatch):
     """Posix hosts have no launcher to tell apart — ``is_wsl_stub`` is False
     for every path there, so the guard never hides a real shell."""
-    monkeypatch.setattr(posix_shell.os, "name", "posix")
+    monkeypatch.setattr(posix_shell, "IS_WINDOWS", False)
     assert not posix_shell.is_wsl_stub("/usr/bin/bash", WINDOWS_ENV)
 
 
@@ -71,7 +82,7 @@ def test_the_launcher_earlier_on_path_does_not_hide_the_shell(tmp_path, monkeypa
     """The measured defect: ``System32`` precedes Git for Windows on PATH, so
     ``shutil.which`` hands back the launcher. The guard passes it over and
     returns the shell behind it."""
-    monkeypatch.setattr(posix_shell.os, "name", "nt")
+    monkeypatch.setattr(posix_shell, "IS_WINDOWS", True)
     root = tmp_path / "Windows"
     stub_dir = root / "System32"
     stub = _make(stub_dir / "bash.exe")
@@ -89,7 +100,7 @@ def test_the_launcher_earlier_on_path_does_not_hide_the_shell(tmp_path, monkeypa
 def test_only_the_launcher_on_path_means_no_posix_shell(tmp_path, monkeypatch):
     """A host with nothing but the launcher has no POSIX shell — the callers
     then skip, rather than running a command the launcher will swallow."""
-    monkeypatch.setattr(posix_shell.os, "name", "nt")
+    monkeypatch.setattr(posix_shell, "IS_WINDOWS", True)
     root = tmp_path / "Windows"
     stub = _make(root / "System32" / "bash.exe")
     env = {"SystemRoot": str(root), "windir": str(root), "PATH": str(stub.parent)}
@@ -100,7 +111,7 @@ def test_only_the_launcher_on_path_means_no_posix_shell(tmp_path, monkeypatch):
 def test_require_raises_where_find_returns_none(tmp_path, monkeypatch):
     """``require_posix_bash`` is the raising form, for the wrapper script whose
     shebang has to name a shell."""
-    monkeypatch.setattr(posix_shell.os, "name", "nt")
+    monkeypatch.setattr(posix_shell, "IS_WINDOWS", True)
     root = tmp_path / "Windows"
     _make(root / "System32" / "bash.exe")
     env = {"SystemRoot": str(root), "windir": str(root), "PATH": str(root / "System32")}
@@ -111,7 +122,7 @@ def test_require_raises_where_find_returns_none(tmp_path, monkeypatch):
 def test_a_registry_path_bash_carrying_quotes_is_still_found(tmp_path, monkeypatch):
     """A Windows PATH entry sometimes carries its own quotes; the guard strips
     them instead of looking for a directory literally named ``"C:\\dir"``."""
-    monkeypatch.setattr(posix_shell.os, "name", "nt")
+    monkeypatch.setattr(posix_shell, "IS_WINDOWS", True)
     git_dir = tmp_path / "Git" / "usr" / "bin"
     shell = _make(git_dir / "bash.exe")
     env = {
@@ -178,8 +189,8 @@ def test_a_stub_only_path_leaves_the_step_command_on_the_platform_shell(
     root = tmp_path / "Windows"
     stub_dir = root / "System32"
     stub = _make(stub_dir / "bash.exe")
-    monkeypatch.setattr(posix_shell.os, "name", "nt")
-    monkeypatch.setattr(runtime.os, "name", "nt")
+    monkeypatch.setattr(posix_shell, "IS_WINDOWS", True)
+    monkeypatch.setattr(runtime, "os", SimpleNamespace(name="nt", environ=os.environ))
     monkeypatch.setenv("SystemRoot", str(root))
     monkeypatch.setenv("windir", str(root))
     monkeypatch.setenv("PATH", str(stub_dir))
@@ -205,7 +216,7 @@ def test_the_caller_without_an_env_is_the_request_not_the_process(
     """
     from claude_launcher import request_context as rc
 
-    monkeypatch.setattr(posix_shell.os, "name", "nt")
+    monkeypatch.setattr(posix_shell, "IS_WINDOWS", True)
     root = tmp_path / "Windows"
     stub_dir = root / "System32"
     _make(stub_dir / "bash.exe")
@@ -250,8 +261,8 @@ def test_a_stub_before_the_real_shell_runs_the_real_shell(
     stub = _make(stub_dir / "bash.exe")
     git_dir = tmp_path / "Git" / "usr" / "bin"
     shell = _make(git_dir / "bash.exe")
-    monkeypatch.setattr(posix_shell.os, "name", "nt")
-    monkeypatch.setattr(runtime.os, "name", "nt")
+    monkeypatch.setattr(posix_shell, "IS_WINDOWS", True)
+    monkeypatch.setattr(runtime, "os", SimpleNamespace(name="nt", environ=os.environ))
     monkeypatch.setenv("SystemRoot", str(root))
     monkeypatch.setenv("windir", str(root))
     monkeypatch.setenv("PATH", os.pathsep.join([str(stub_dir), str(git_dir)]))

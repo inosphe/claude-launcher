@@ -45,9 +45,9 @@ def test_a_quoted_windows_path_with_a_space_is_one_word(tmp_path):
 
 
 def test_the_posix_split_is_unchanged(monkeypatch, tmp_path):
-    # Only the split mode depends on os.name, so the POSIX branch can be
-    # read on any host: quotes are removed and a backslash escapes.
-    monkeypatch.setattr(fleet_preflight.os, "name", "posix")
+    # Only the split mode depends on the platform seam, so the POSIX branch can
+    # be read on any host: quotes are removed and a backslash escapes.
+    monkeypatch.setattr(fleet_preflight, "IS_WINDOWS", False)
     seen = []
     monkeypatch.setattr(fleet_preflight.shutil, "which",
                         lambda exe: seen.append(exe) or None)
@@ -56,6 +56,17 @@ def test_the_posix_split_is_unchanged(monkeypatch, tmp_path):
     seen.clear()
     fleet_preflight._which("repo\\-test -q", str(tmp_path))
     assert seen == ["repo-test"]
+
+
+def test_the_windows_split_keeps_backslashes_and_drops_the_quotes(monkeypatch, tmp_path):
+    # The Windows branch is the non-POSIX split: a backslash is not an escape,
+    # and the quotes around an executable with a space are removed. Both hold
+    # on any host because the seam selects the split, not os.path.
+    monkeypatch.setattr(fleet_preflight, "IS_WINDOWS", True)
+    ok, detail = fleet_preflight._which(r"C:\t\repo-test -q", str(tmp_path))
+    assert not ok and r"C:\t\repo-test" in detail
+    ok, detail = fleet_preflight._which(r'"C:\Program Files\repo-test" -q', str(tmp_path))
+    assert not ok and r"C:\Program Files\repo-test" in detail and '"' not in detail
 
 
 def test_the_running_interpreter_passes_and_a_missing_name_does_not(tmp_path):
