@@ -173,6 +173,12 @@ check("a pause says paused by",
 check("an idle hold says held by the daemon",
       ctx.text(ex({ held_at: "t", ended_by: { kind: "daemon", reason: "idle" } })),
       "held by daemon · hold · nc/claude");
+check("a hold being woken says waking, not still held (claunch-dwde7)",
+      ctx.text(ex({ held_at: "t", waking: true, ended_by: { kind: "daemon", reason: "idle" } })),
+      "nc/claude · waking");
+check("a staged starting row with a wake under way says waking",
+      ctx.text({ ...base, status: "starting", waking: true }),
+      "nc/claude · waking");
 check("an archived row says archived, and no ender",
       ctx.text(ex({ archived_at: "t", ended_by: { kind: "user" } })),
       "nc/claude · archived");

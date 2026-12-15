@@ -16845,6 +16845,14 @@ SESSIONS_COLLECTION_QUERY = tuple(
 )
 
 
+def _row_waking(manager, name: str) -> bool:
+    """Whether the row should read `waking` (claunch-dwde7): a wake in flight
+    or the block that woke the session still being typed into the resumed
+    program. Older managers answer the in-flight half only."""
+    fn = getattr(manager, "waking_now", None)
+    return bool(fn(name)) if callable(fn) else bool(manager.is_waking(name))
+
+
 async def _sessions_mutation(request: web.Request, *, names: Sequence[str] = (),
                              removed: Sequence[str] = ()) -> dict:
     """The ``changed``/``removed`` envelope a session mutation answers with.
@@ -16878,9 +16886,12 @@ async def _sessions_mutation(request: web.Request, *, names: Sequence[str] = (),
         # same question a poll row does (claunch-fa83c.1): the restart axis
         # rides here too, or a mutation would drop the very mark the rail
         # just drew. The version check is per name and one lookup each.
+        waking = _row_waking(manager, name)
+        if waking:
+            info["waking"] = True
         axis = session_mod.restart_axis(
             session, boot_restoring=boot_restoring,
-            waking=manager.is_waking(name), boot_failed=name in restore_failed)
+            waking=waking, boot_failed=name in restore_failed)
         if axis is not None:
             info["restart"] = axis
         rows.append(info)
@@ -16995,6 +17006,11 @@ RAIL_FIELDS = {
     # rail draws "restoring — queued 48/84" from it instead of reading the
     # drain's "killed by daemon [restart]" as an ending.
     "restart",
+    # A wake under way (claunch-dwde7): derived per answer from the manager's
+    # wake state, so the rail and the header draw `waking` instead of a hold
+    # that still reads asleep. Left out of this whitelist, the rail never
+    # sees it.
+    "waking",
     "pending_deliveries", "compacting", "fault",
     "context", "branch", "briefing", "winddown", "session_reminder",
     # What the conversation has spent so far, and its subagents beside it:
@@ -17964,7 +17980,7 @@ async def _sessions_list(request: web.Request) -> web.Response:
         waking = {
             name: True for name in (
                 info.get("name") or "" for info in attached)
-            if name and manager.is_waking(name)
+            if name and _row_waking(manager, name)
         }
         for info in attached:
             name = info.get("name") or ""
@@ -17977,6 +17993,8 @@ async def _sessions_list(request: web.Request) -> web.Response:
             # carry (the boot still restoring, a relaunch in flight, a
             # relaunch this boot failed) are read once per answer above.
             if name:
+                if waking.get(name):
+                    info["waking"] = True
                 axis = session_mod.restart_axis(
                     every_map.get(name),
                     boot_restoring=boot_restoring,
@@ -20687,6 +20705,8 @@ async def h_session_get(request: web.Request) -> web.Response:
     session = _session(request)
     info = session.info()
     await asyncio.to_thread(work_checkout.attach, info, session.sdef)
+    if _row_waking(request.app["manager"], session.sdef.name):
+        info["waking"] = True
     return json_response(info)
 
 

@@ -125,10 +125,12 @@ AUTOMATIC_WAKES = frozenset({
 
 
 #: The wakes that end a pinned hold (claunch-oq0a8): the explicit wake route
-#: (``POST /api/sessions/{name}/wake``, the web UI's Wake button) and nothing
-#: else. A viewer's attach is not one -- the web UI attaches to whatever it
-#: shows -- and neither is typing to it or any daemon clock.
-MANUAL_WAKES = frozenset({"api"})
+#: (``POST /api/sessions/{name}/wake``, the web UI's Wake button) and a
+#: person's own action in the plan panel (``plan``: a decision, feedback or
+#: a stance choice, claunch-dwde7) and nothing else. A viewer's attach is
+#: not one -- the web UI attaches to whatever it shows -- and neither is
+#: typing to it or any daemon clock.
+MANUAL_WAKES = frozenset({"api", "plan"})
 
 
 def is_manual_wake(by: str) -> bool:
@@ -839,6 +841,11 @@ class SessionManager:
         #: while the new child spawns, and a reader in that gap must not
         #: take the session for removed (:meth:`is_waking`).
         self._waking: Set[str] = set()
+        #: Blocks a wake queued for the returned session that are still
+        #: waiting to be typed in -- the resumed TUI settling can take
+        #: seconds, and the row reads `waking` until the block lands
+        #: (:meth:`waking_now`, claunch-dwde7).
+        self._wake_delivering: Dict[str, int] = {}
         # A harness can write the file that names its conversation well after
         # the moment claunch would like to know it: codex writes its rollout
         # after the launch wait expires, pi writes the file ``/new`` creates
@@ -1307,6 +1314,10 @@ class SessionManager:
         *exit* goes through since it was written; until now it was the one
         registry change that did not.
         """
+        # A delivery task cancelled before its first step cannot report back,
+        # so clear any wake-delivery count here: an ended session is not
+        # waking (claunch-dwde7 review).
+        self._wake_delivering.pop(session.sdef.name, None)
         if self.shutting_down:
             return
         self._attribute_ending(session)
@@ -3374,6 +3385,7 @@ class SessionManager:
         # same-named session does not type it in (claunch-aojyf.1.1: the
         # queue is a file now and would otherwise outlive the hold).
         self._wake_messages.pop(name, None)
+        self._wake_delivering.pop(name, None)
         thread_notices.drop(name)
         self.note_state(session)          # hold/failed -> killed (claunch-tyuio)
         self._delayed_busy.discard(name)
@@ -3418,43 +3430,47 @@ class SessionManager:
                 return session
             if self._memory_backing_off(name, by):
                 return session  # refused for memory a moment ago: wait it out
-            # hold marks the record before the asynchronous process exit.
-            # Messages in that interval must wait rather than enter the dying PTY.
-            if not session.exited:
-                await session.wait_for("exited", timeout=10.0, threshold=self.idle_threshold)
-                session = self.get(name)
-                if not session.exited or not getattr(session, "held_at", None):
-                    return session
-            delayed = bool(getattr(session, "delayed_at", None))
+            # A wake is under way from here on: the daemon reports `waking` on
+            # the row while the dying program exits and the relaunch runs
+            # (claunch-dwde7), so the UI can tell it from a hold still asleep.
             self._waking.add(name)
             try:
-                relaunched = await self.respawn_async(name)
-            except MemoryRefused:
-                # Not a failure: memory will free up. The record stays held
-                # (a delayed one stays delayed, for the queue to retry), and
-                # an automatic caller is answered with it instead of an
-                # error it would only log; a person sees the refusal.
+                # hold marks the record before the asynchronous process exit.
+                # Messages in that interval must wait rather than enter the dying PTY.
+                if not session.exited:
+                    await session.wait_for("exited", timeout=10.0, threshold=self.idle_threshold)
+                    session = self.get(name)
+                    if not session.exited or not getattr(session, "held_at", None):
+                        return session
+                delayed = bool(getattr(session, "delayed_at", None))
+                try:
+                    relaunched = await self.respawn_async(name)
+                except MemoryRefused:
+                    # Not a failure: memory will free up. The record stays held
+                    # (a delayed one stays delayed, for the queue to retry), and
+                    # an automatic caller is answered with it instead of an
+                    # error it would only log; a person sees the refusal.
+                    if by in AUTOMATIC_WAKES:
+                        return self.get(name)
+                    raise
+                except Exception as exc:
+                    # A delayed record whose relaunch raised is failed, whoever
+                    # woke it (claunch-f9ene). Left delayed, nothing would try it
+                    # again: the queue passes a record it finds mid-wake (it is
+                    # out of the registry then), and a use-wake does not retry.
+                    if delayed:
+                        self.fail_delayed(name, reason=str(exc))
+                    raise
                 if by in AUTOMATIC_WAKES:
-                    return self.get(name)
-                raise
-            except Exception as exc:
-                # A delayed record whose relaunch raised is failed, whoever
-                # woke it (claunch-f9ene). Left delayed, nothing would try it
-                # again: the queue passes a record it finds mid-wake (it is
-                # out of the registry then), and a use-wake does not retry.
+                    # _respawned marked a person's respawn; nobody asked for this.
+                    relaunched.resumed_by_human = False
                 if delayed:
-                    self.fail_delayed(name, reason=str(exc))
-                raise
+                    self._delayed_woken(relaunched, by)
+                else:
+                    log.info("held session %r woken (%s)", name, by or "respawn")
+                return relaunched
             finally:
                 self._waking.discard(name)
-            if by in AUTOMATIC_WAKES:
-                # _respawned marked a person's respawn; nobody asked for this.
-                relaunched.resumed_by_human = False
-            if delayed:
-                self._delayed_woken(relaunched, by)
-            else:
-                log.info("held session %r woken (%s)", name, by or "respawn")
-            return relaunched
 
     def _delayed_woken(self, session: Session, by: str) -> None:
         """Book-keeping for a delayed record that just came back."""
@@ -3491,8 +3507,16 @@ class SessionManager:
         return True
 
     def is_waking(self, name: str) -> bool:
-        """Whether :meth:`wake_async` is relaunching ``name`` right now."""
-        return name in self._waking
+        """Whether a wake of ``name`` is under way right now: ``wake_async``
+        is relaunching it, or a queued wake task is waiting to (a held one
+        exiting, a memory backoff, claunch-dwde7)."""
+        return name in self._waking or name in self._wake_message_tasks
+
+    def waking_now(self, name: str) -> bool:
+        """Whether a row should draw ``name`` as waking (claunch-dwde7): a
+        wake in flight, or the block that woke it still waiting to be typed
+        into the resumed program."""
+        return self.is_waking(name) or bool(self._wake_delivering.get(name))
 
     @property
     def restore_failed(self) -> tuple:
@@ -3560,8 +3584,35 @@ class SessionManager:
                     return
                 # No await between removing the restore FIFO and transferring
                 # it to the live FIFO: incoming calls cannot overtake it.
-                for message in self._wake_messages.pop(name, []):
-                    current.queue_delivery(message)
+                messages = self._wake_messages.pop(name, [])
+                if not messages:
+                    return
+                # The row stays `waking` until the block is typed in: a
+                # resumed TUI takes seconds to settle and the send waits for
+                # that (:meth:`Session._await_readable`, claunch-dwde7).
+                self._wake_delivering[name] = len(messages)
+
+                def typed(_ok, _name=name):
+                    left = self._wake_delivering.get(_name, 0) - 1
+                    if left > 0:
+                        self._wake_delivering[_name] = left
+                    else:
+                        self._wake_delivering.pop(_name, None)
+
+                for message in messages:
+                    try:
+                        accepted = current.queue_delivery(message, on_done=typed)
+                    except TypeError:
+                        # A double or stand-in whose queue_delivery takes text
+                        # alone; nothing reports back, so stop showing waking.
+                        accepted = current.queue_delivery(message)
+                        if accepted:
+                            typed(True)
+                    except Exception:
+                        self._wake_delivering.pop(name, None)
+                        raise
+                    if not accepted:
+                        typed(False)
             except Exception:  # noqa: BLE001 -- acceptance is not a delivery receipt
                 log.exception("message wake of held session %r failed", name)
             finally:

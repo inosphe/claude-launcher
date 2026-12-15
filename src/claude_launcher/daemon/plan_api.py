@@ -68,6 +68,7 @@ from ..plan import overview as plan_overview
 from ..plan import store as plan_store
 from . import actors, paths
 from .qa_api import Outbox
+from .session import delivery_wake
 
 log = logging.getLogger(__name__)
 
@@ -814,7 +815,10 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
             # 결정(선택·검증 판정·후속 처분)은 plan-waiting 게이트가 기다리던
             # 바로 그 답이므로 clock이 그 런의 plan-wait를 지금 다시 잰다.
             wake_clock(session, f"decide {node['id']}")
-        outbox.send(key, session, "decide", lambda: text)
+        # A person's pick is their own action on the session (claunch-dwde7):
+        # it wakes a held one and, being a person's, ends a pinned hold.
+        with delivery_wake("plan"):
+            outbox.send(key, session, "decide", lambda: text, by="plan")
         res["delivery"] = outbox.view(key)
         res["delivered"] = res["delivery"]["state"] != "failed"
         return web.json_response(res)
@@ -837,7 +841,8 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
                                "forced": False, "kind": "stance"}
             res["delivered"] = False
             return web.json_response(res)
-        outbox.send(key, session, "stance", lambda: text)
+        with delivery_wake("plan"):
+            outbox.send(key, session, "stance", lambda: text, by="plan")
         res["delivery"] = outbox.view(key)
         res["delivered"] = res["delivery"]["state"] != "failed"
         return web.json_response(res)
@@ -857,7 +862,8 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
                                                    "settled_at": None, "forced": False,
                                                    "kind": "feedback"},
                                       "delivered": False})
-        outbox.send(key, session, "feedback", lambda: text)
+        with delivery_wake("plan"):
+            outbox.send(key, session, "feedback", lambda: text, by="plan")
         delivery = outbox.view(key)
         return web.json_response({"delivery": delivery, "delivered": delivery["state"] != "failed"})
 

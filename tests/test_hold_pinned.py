@@ -34,8 +34,9 @@ def add_dead(mgr, name: str, **markers) -> DeadSession:
     return record
 
 
-def test_only_the_wake_route_is_a_manual_wake():
+def test_only_the_wake_route_and_a_plan_action_are_manual_wakes():
     assert is_manual_wake("api")
+    assert is_manual_wake("plan")
     for by in ("mesh", "attach", "input", "cflow2", "notice", "restore-queue",
                "thread", "qa", "timer", "message", ""):
         assert not is_manual_wake(by), by

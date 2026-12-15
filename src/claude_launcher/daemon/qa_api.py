@@ -226,9 +226,12 @@ class Outbox:
                 out["draft"] = False
         return out
 
-    def send(self, key: str, session: str, kind: str, make: Callable[[], str]) -> dict:
+    def send(self, key: str, session: str, kind: str, make: Callable[[], str], *,
+             by: str = "qa") -> dict:
         """Queue ``make()`` for ``session`` as ``key``'s latest notification;
-        one still waiting for ``key`` is replaced (typed never)."""
+        one still waiting for ``key`` is replaced (typed never). ``by`` is the
+        wake word when the fallback wake_soon runs (a caller whose accepted
+        path goes through queue_delivery names itself with delivery_wake)."""
         old = self.latest.get(key)
         if old is not None and old["state"] in ("pending", "held"):
             old["state"] = "replaced"
@@ -277,7 +280,7 @@ class Outbox:
             rec["state"] = "held"   # typed when the session is woken
         elif not accepted:
             try:
-                woke = bool(self.manager.wake_soon(session, by="qa", deliver=make()))
+                woke = bool(self.manager.wake_soon(session, by=by, deliver=make()))
             except Exception:  # noqa: BLE001
                 woke = False
             if woke:

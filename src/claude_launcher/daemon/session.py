@@ -2903,6 +2903,27 @@ class Session(_StateNotified):
         }
         queue.append(record)
 
+        reported = False
+
+        def report(delivered: bool) -> None:
+            nonlocal reported
+            if reported:
+                return
+            reported = True
+            if on_done is not None:
+                try:
+                    on_done(bool(delivered))
+                except Exception:  # noqa: BLE001 -- a sender's bookkeeping
+                    log.exception("queued notification callback for %r failed", self.sdef.name)
+
+        def drop_record() -> None:
+            # Cancelled, failed or delivered, it is no longer waiting --
+            # a queue that only ever grows would be worse than none.
+            try:
+                queue.remove(record)
+            except ValueError:
+                pass
+
         async def send() -> None:
             delivered = False
             try:
@@ -2913,17 +2934,8 @@ class Session(_StateNotified):
                     self.sdef.name, "delivered" if delivered else "failed",
                 )
             finally:
-                if on_done is not None:
-                    try:
-                        on_done(bool(delivered))
-                    except Exception:  # noqa: BLE001 -- a sender's bookkeeping
-                        log.exception("queued notification callback for %r failed", self.sdef.name)
-                # Cancelled, failed or delivered, it is no longer waiting --
-                # a queue that only ever grows would be worse than none.
-                try:
-                    queue.remove(record)
-                except ValueError:
-                    pass
+                report(delivered)
+                drop_record()
 
         # The task belongs to this session's loop, which is not necessarily
         # the caller's: ``threads_api`` and ``megathread_api`` reach
@@ -2943,7 +2955,17 @@ class Session(_StateNotified):
             """Create the send task on the loop that owns it."""
             task = loop.create_task(send())
             self._deferred_deliveries.add(task)
-            task.add_done_callback(self._deferred_deliveries.discard)
+
+            def settled(t: asyncio.Task) -> None:
+                self._deferred_deliveries.discard(t)
+                # A task cancelled before its first step never enters
+                # send(), so send()'s finally does not run. The done callback
+                # always does: report the outcome and drop the queue record
+                # here (claunch-dwde7 review).
+                report(False)
+                drop_record()
+
+            task.add_done_callback(settled)
 
         if running is not None and running is loop:
             start()

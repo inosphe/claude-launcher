@@ -77,6 +77,21 @@ check("a pinned hold's title says what does not reach it",
       /nothing wakes this session but a person's wake or respawn/.test(pinned.title),
       true);
 
+// A wake under way (claunch-dwde7) reads `waking`, not the hold it is
+// leaving; the pinned words and class drop while the person's wake runs.
+const waking = paint({ held_at: "2026-12-12T00:00:00Z", waking: true });
+check("a waking hold says `waking`, not `hold`", waking.textContent, "waking");
+check("a waking hold takes the waking class instead of the hold one",
+      waking.className, "badge exited waking");
+check("a waking hold's title says it is coming back",
+      /waking/.test(waking.title) && /conversation resumes/.test(waking.title), true);
+
+const wakingPinned = paint({ held_at: "2026-12-12T00:00:00Z",
+                             hold_pinned_at: "2026-12-12T00:00:00Z", waking: true });
+check("a waking pinned hold also says `waking`", wakingPinned.textContent, "waking");
+check("a waking pinned hold drops the pinned class",
+      wakingPinned.className, "badge exited waking");
+
 // A delayed record outranks both: it is the boot's restore queue and opens by
 // itself, so the pin (or its absence) does not describe it.
 const delayed = paint({ held_at: "2026-12-12T00:00:00Z",
@@ -95,6 +110,8 @@ check("an unheld record takes no pinned class",
 // The colour rule exists and is not the plain hold's.
 check("the pinned hold has its own colour rule",
       /\.badge\.exited\.hold\.pinned\s*\{[^}]*background:/s.test(css), true);
+check("waking has its own badge colour rule",
+      /\.badge\.exited\.waking\s*\{[^}]*background:/s.test(css), true);
 
 /* ---- the phone bar reads the badge back (claunch-aojyf review) ------------
    `syncMobileBars` takes `#term-status`'s text as the session's status and
@@ -115,7 +132,7 @@ const dotEnd = src.indexOf("\n}\n", dotA) + 3;
 const mobileSrc = src.slice(gradeA, gradeEnd) + src.slice(dotA, dotEnd)
   + src.slice(mobA, mobB);
 
-function mobileBars(text) {
+function mobileBars(text, extra = {}) {
   const els = {};
   const mk = (id) => {
     const classes = new Set();
@@ -138,7 +155,8 @@ function mobileBars(text) {
   const named = {
     currentName: "s1",
     sessionsCache: [{ name: "s1", status: "exited", held_at: "t",
-                      hold_pinned_at: text === "hold (pinned)" ? "t" : null }],
+                      hold_pinned_at: text === "hold (pinned)" ? "t" : null,
+                      ...extra }],
     mobileTitle: () => "s1",
     syncSessionKillControls: () => {},
     profileHarnessLabel: () => "claude",
@@ -160,6 +178,15 @@ const mobileHeld = mobileBars("hold");
 check("a plain hold on the phone bar keeps resume and hides pause",
       [mobileHeld.badge, mobileHeld.resume, mobileHeld.pause],
       ["hold", false, true]);
+
+const mobileWaking = mobileBars("waking", { waking: true });
+check("a waking hold on the phone bar keeps resume and hides pause",
+      [mobileWaking.badge, mobileWaking.resume, mobileWaking.pause],
+      ["waking", false, true]);
+check("the phone bar's waking dot takes the waking marker",
+      mobileWaking.dot, "dot exited waking");
+check("the phone bar's waking badge carries the waking class",
+      mobileWaking.badgeClass, "badge exited waking");
 
 const mobilePinned = mobileBars("hold (pinned)");
 check("a pinned hold still shows the header's words on the phone bar",
