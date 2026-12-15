@@ -19969,7 +19969,8 @@ function newClaudeCompactOverride(f) {
 }
 
 /* Claude Code's ENABLE_TOOL_SEARCH and claunch's CLAUNCH_MCP_SURFACE: the
-   profile env is the default and an explicit choice on the form travels as
+   profile env (including template.env, resolved by the daemon the way a launch
+   resolves it) is the default and an explicit choice on the form travels as
    the session's own env. Empty means "inherit" — for a child, its parent's
    env (which the spawn already copies); for a standalone session, its
    profile's env. CLAUNCH_MCP_SURFACE=legacy|eco wins over the default rule
@@ -20036,6 +20037,8 @@ function toolSearchDisabledValue(value) {
 function newClaudeToolSearchHint(f, harnessName, parent) {
   const value = newClaudeToolSearchValue(f);
   const profileDefault = profileToolSearchDefault(f, harnessName);
+  const profileSource = profileToolSearchSource(f, harnessName);
+  const profileLabel = profileSource === "template" ? "template env" : "profile env";
   let effective = value;
   let source = value ? "set on this session" : "";
   if (!effective) {
@@ -20044,11 +20047,14 @@ function newClaudeToolSearchHint(f, harnessName, parent) {
     effective = inherited || profileDefault || "auto";
     source = inherited
       ? `inherited from ${parent.name}`
-      : profileDefault ? "profile env" : "Claude default (auto)";
+      : profileDefault ? profileLabel : "Claude default (auto)";
   }
   const toolSearch = value ? "session setting" : source;
   const surfaceValue = newClaudeMcpSurfaceValue(f);
   const profileSurface = profileMcpSurfaceDefault(f, harnessName);
+  const profileSurfaceSource = profileMcpSurfaceSource(f, harnessName);
+  const profileSurfaceLabel = profileSurfaceSource === "template"
+    ? "template env" : "profile env";
   let explicitSurface = surfaceValue;
   let surfaceSource = surfaceValue ? "session setting" : "";
   if (!explicitSurface) {
@@ -20057,7 +20063,7 @@ function newClaudeToolSearchHint(f, harnessName, parent) {
     explicitSurface = inheritedSurface || profileSurface;
     surfaceSource = inheritedSurface
       ? `inherited from ${parent.name}`
-      : profileSurface ? "profile env" : "";
+      : profileSurface ? profileSurfaceLabel : "";
   }
   const surface = explicitSurface ||
     (toolSearchDisabledValue(effective) ? "eco" : "legacy");
@@ -20075,6 +20081,14 @@ function profileToolSearchDefault(f, harnessName) {
   return value ? String(value).trim().toLowerCase() : "";
 }
 
+function profileToolSearchSource(f, harnessName) {
+  if (!harnessName || harnessName !== "claude") return "";
+  const detail = typeof newProfileDetail === "function"
+    ? newProfileDetail(f, newProfileSelector(f)) : null;
+  const source = detail && detail.enable_tool_search_source;
+  return source ? String(source).trim().toLowerCase() : "";
+}
+
 function profileMcpSurfaceDefault(f, harnessName) {
   if (!harnessName || harnessName !== "claude") return "";
   const detail = typeof newProfileDetail === "function"
@@ -20083,6 +20097,14 @@ function profileMcpSurfaceDefault(f, harnessName) {
   if (raw === undefined || raw === null) return "";
   const value = String(raw).trim().toLowerCase();
   return value === "legacy" || value === "eco" ? value : "";
+}
+
+function profileMcpSurfaceSource(f, harnessName) {
+  if (!harnessName || harnessName !== "claude") return "";
+  const detail = typeof newProfileDetail === "function"
+    ? newProfileDetail(f, newProfileSelector(f)) : null;
+  const source = detail && detail.mcp_surface_source;
+  return source ? String(source).trim().toLowerCase() : "";
 }
 
 function renderNewClaudeToolSearch(f, harnessName, parent) {
@@ -68758,7 +68780,7 @@ function renderSession(data) {
       metaRow(
         dl, "MCP tool loading", toolSearchSentence(data),
         "ENABLE_TOOL_SEARCH and CLAUNCH_MCP_SURFACE; an explicit surface wins, " +
-        "then the session override, profile env and default rule apply"
+        "then the session override, profile env, template env and default rule apply"
       );
     }
     if (typeof mcpSurfaceSentence === "function") {
@@ -71076,16 +71098,30 @@ function toolSearchSentence(data) {
   }
   const ts = (data && data.tool_search) || {};
   const surface = ts.surface || "legacy";
-  const toolSearch = ts.override
-    ? `${TOOL_SEARCH_ENV}=${ts.override} (session env)`
-    : ts.profile
-      ? `${TOOL_SEARCH_ENV}=${ts.profile} (profile env)`
-      : `${TOOL_SEARCH_ENV} not set — Claude Code default (auto)`;
-  const surfaceSetting = ts.surface_override
-    ? `${MCP_SURFACE_ENV}=${ts.surface_override} (session env)`
-    : ts.surface_profile
-      ? `${MCP_SURFACE_ENV}=${ts.surface_profile} (profile env)`
-      : `${MCP_SURFACE_ENV} not set — derived from ${TOOL_SEARCH_ENV}`;
+  const tsSource = ts.source || "";
+  const toolSearch = (tsSource === "session" || (!tsSource && ts.override)) &&
+      (ts.effective || ts.override)
+    ? `${TOOL_SEARCH_ENV}=${ts.effective || ts.override} (session env)`
+    : (tsSource === "profile" || (!tsSource && ts.profile)) &&
+        (ts.effective || ts.profile)
+      ? `${TOOL_SEARCH_ENV}=${ts.effective || ts.profile} (profile env)`
+      : (tsSource === "template" || (!tsSource && ts.template)) &&
+          (ts.effective || ts.template)
+        ? `${TOOL_SEARCH_ENV}=${ts.effective || ts.template} (template env)`
+        : `${TOOL_SEARCH_ENV} not set — Claude Code default (auto)`;
+  const ss = ts.surface_source || "";
+  const surfaceSource = (ss === "session" || (!ss && ts.surface_override)) &&
+      ts.surface_override ? "session"
+    : (ss === "profile" || (!ss && ts.surface_profile)) && ts.surface_profile
+      ? "profile"
+      : (ss === "template" || (!ss && ts.surface_template)) && ts.surface_template
+        ? "template"
+        : "";
+  const surfaceValue = surfaceSource === "session" ? ts.surface_override
+    : surfaceSource === "profile" ? ts.surface_profile : ts.surface_template;
+  const surfaceSetting = surfaceSource
+    ? `${MCP_SURFACE_ENV}=${surfaceValue} (${surfaceSource} env)`
+    : `${MCP_SURFACE_ENV} not set — derived from ${TOOL_SEARCH_ENV}`;
   return `${toolSearch} · MCP surface: ${surface} (${surfaceSetting})`;
 }
 
@@ -71112,7 +71148,7 @@ function sessToolSearch(data) {
     ));
     return box;
   }
-  const key = `${s.name}|${ts.override || ""}|${ts.profile || ""}|${ts.effective || ""}|${ts.surface_override || ""}|${ts.surface_profile || ""}`;
+  const key = `${s.name}|${ts.override || ""}|${ts.profile || ""}|${ts.template || ""}|${ts.effective || ""}|${ts.surface_override || ""}|${ts.surface_profile || ""}|${ts.surface_template || ""}`;
   if (sessToolSearchBox && sessToolSearchBox.dataset.slot === key) {
     box.appendChild((typeof carried === "function" ? carried(sessToolSearchBox) : sessToolSearchBox));
     return box;
