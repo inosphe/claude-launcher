@@ -71,6 +71,7 @@ CONTRACT = (
     ("POST", re.compile(r"^/api/plane/decisions/external$")),
     ("POST", re.compile(r"^/api/plane/decisions/[^/?#]+/resolve$")),
     ("GET", re.compile(r"^/api/plane/ui-designs$")),
+    ("GET", re.compile(r"^/api/resource-needs/unsecured$")),
 )
 
 #: Exit code of ``spec`` when gds6 answers 409 (the milestone cannot be
@@ -632,6 +633,81 @@ def ui_drafts(conn: dict, out: Out, err: Out, *, public: str = "", opener=planne
     return EXIT["ok"]
 
 
+#: Shown when the catalog has not been measured; re-reading it writes real data
+#: (POST /api/catalog), so it is a person's step and ``resources`` never does it.
+RESOURCES_UNMEASURED = ("아직 재지 않음 — gds6 리소스 요구 목록에서 카탈로그 다시 읽기 필요(사람 몫)")
+
+
+def _resource_row(row: dict) -> str:
+    place = row.get("place") if isinstance(row.get("place"), dict) else None
+    text = f"  - {row.get('need_id', '')}"
+    if place:
+        fields = ", ".join(str(f) for f in place.get("fields") or [])
+        text += f"  넣을 자리: {place.get('file', '')}" + (f" ({fields})" if fields else "")
+    return text
+
+
+def _resource_lines(data: dict) -> list:
+    """The human summary of ``GET /api/resource-needs/unsecured``. ``via`` and
+    ``strength`` are gds6's own words: a value this client does not know is
+    printed as given and only ``strength == "weak"`` is told apart."""
+    counts = data.get("counts") if isinstance(data.get("counts"), dict) else {}
+    measured = data.get("measured") if isinstance(data.get("measured"), dict) else None
+    count_line = "counts: " + " ".join(
+        f"{k}={counts[k]}" for k in ("measured", "found", "missing", "unmeasured", "unsecured")
+        if k in counts)
+    if measured is None or counts.get("unmeasured"):
+        head = ["측정: 없음" if measured is None else
+                f"측정: {measured.get('ref', '')}@{str(measured.get('sha', ''))[:12]} "
+                f"({measured.get('checked_at', '')})"]
+        return head + [count_line, RESOURCES_UNMEASURED]
+    lines = [f"측정: {measured.get('ref', '')}@{str(measured.get('sha', ''))[:12]} "
+             f"({measured.get('checked_at', '')})", count_line]
+    needs = {n.get("need_id"): n for n in data.get("unsecured") or [] if isinstance(n, dict)}
+    for scope in data.get("by_scope") or []:
+        if not isinstance(scope, dict):
+            continue
+        lines.append(f"{scope.get('milestone', '')} #{scope.get('position', '')} "
+                     f"{scope.get('frame_id', '')}")
+        for row in scope.get("rows") or []:
+            need = needs.get(row.get("need_id"), {})
+            kind = f"{need.get('engine_kind', '')}:{need.get('subject', '')}"
+            line = _resource_row({**row, "need_id": kind if need else row.get("need_id")})
+            uses = [u for u in need.get("uses") or [] if isinstance(u, dict)
+                    and u.get("frame_id") == scope.get("frame_id")]
+            for u in uses:
+                via = str(u.get("via", ""))
+                if u.get("strength") == "weak":
+                    line += f"  [근거 약함: via {via} — 글에서 이름으로만 이어짐]"
+                else:
+                    line += f"  [via {via}]"
+            content = need.get("content") if isinstance(need.get("content"), dict) else {}
+            if content.get("tried"):
+                line += "  tried: " + ", ".join(str(t) for t in content["tried"])
+            lines.append(line)
+    return lines
+
+
+def resources(conn: dict, out: Out, *, as_json: bool = False, opener=planner_http._open,
+              timeout: float = CALL_TIMEOUT) -> int:
+    """``GET /api/resource-needs/unsecured`` -- the resource needs nothing secures
+    yet (gds6-0qw1.64). Reads only: re-reading the catalog (``POST /api/catalog``)
+    writes real data and is not here. An older gds6 answers 404 for the path."""
+    try:
+        r = _call(conn, "GET", "/api/resource-needs/unsecured", opener=opener, timeout=timeout)
+    except Refused as exc:
+        if exc.status == 404:
+            raise Refused(f"{exc} — 이 gds6 에는 리소스 미확보 목록(GET /api/resource-needs/unsecured)이 "
+                          "없다(옛 gds6)", status=404, body=exc.body) from None
+        raise
+    if as_json:
+        out(json.dumps(r, ensure_ascii=False, sort_keys=True))
+    else:
+        for line in _resource_lines(r):
+            out(line)
+    return EXIT["ok"]
+
+
 def _request_id(*parts: str) -> str:
     """An idempotence key from the call's own inputs: the same answer or the
     same new question sent again carries the same key, so gds6 replays it."""
@@ -931,7 +1007,7 @@ def _run_op(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
         need = {"scan": ("branch",), "design": ("frame", "branch"),
                 "wait": ("run",), "status": ("run",), "packet": ("run",),
                 "retry": ("run",), "export": (), "decision": (),
-                "reject": ("run", "feedback"), "ui-drafts": ()}[op]
+                "reject": ("run", "feedback"), "ui-drafts": (), "resources": ()}[op]
         missing = [k for k in need if not opts.get(k)]
         if missing:
             raise Usage(f"{op} needs " + ", ".join(f"--{k}" for k in missing))
@@ -944,6 +1020,8 @@ def _run_op(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
                           drop_unincluded=bool(opts.get("drop_unincluded")), opener=opener)
         if op == "decision":
             return decision(opts.get("sub") or "", conn, opts, out, err, opener=opener)
+        if op == "resources":
+            return resources(conn, out, as_json=bool(opts.get("json")), opener=opener)
         if op == "ui-drafts":
             public = opts["public"] if "public" in opts else _public_for(conn["server"])
             return ui_drafts(conn, out, err, public=public, opener=opener)
