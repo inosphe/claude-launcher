@@ -33,7 +33,9 @@
      the last call's (claunch-k196e.1). Both are absent rather than zero when
      the record cannot say, and neither is claimed for a call in flight: its
      usage arrives at the end. The rail and the card chip keep the compact
-     forms (a bare percentage) because a 260px row has no room for a word.
+     forms (a bare percentage) because a 260px row has no room for a word;
+     when the window share or its miss count says something the last call
+     does not (a single prefix break), it rides beside that percentage.
    - The overlay is two stacked areas (claunch-k196e.2): what is running now,
      and how the last finished call went. The second is drawn either way; the
      first only while a call is in flight. */
@@ -177,6 +179,14 @@ const WHOLE = { ...FAST, tps: 2.41, ttft_ms: null, ttfb_ms: 3158 };
 const CACHED = { ...FAST, cache_read: 124570, cache_write: 0,
                  prompt_tokens: 128393, cache_hit_ratio: 0.9702,
                  cache_hit_ratio_window: 0.9684, cache_hit_n: 4 };
+/* A real prefix break: the last call paid 297,433 fresh tokens of 327,897
+   (9.3%), while its ten-call window still averaged 90.1% cached and held
+   one call under half cached. The glance shows the last call's share alone
+   only while the window says the same thing. */
+const CACHE_BREAK = { ...FAST, cache_read: 30464, cache_write: 0,
+                      prompt_tokens: 327897, cache_hit_ratio: 0.0929,
+                      cache_hit_ratio_window: 0.9008, cache_hit_n: 10,
+                      cache_miss_n: 1 };
 
 const PI = { name: "pi", harness: "pi", tps: FAST };
 const CLAUDE = { name: "ds4", harness: "claude", tps: BIG };
@@ -239,6 +249,14 @@ check("a record that cannot give a share draws nothing extra",
       [ctx.text({ ...FAST, cache_hit_ratio: null }),
        ctx.text({ ...FAST, cache_hit_ratio: null }, true)],
       ["38.1 tok/s · ttft 715ms", "38.1 tok/s · ttft 715ms"]);
+check("a single cache break shows the window share and miss count beside the low last call",
+      ctx.text(CACHE_BREAK), "38.1 tok/s · ttft 715ms · cache 9% · win 90%, 1 miss/10");
+check("...and in the compact rail form too", ctx.text(CACHE_BREAK, true),
+      "38.1 tok/s · ttft 715ms · 9% · win 90%, 1 miss/10");
+check("a window share that differs without a miss rides without a miss count",
+      ctx.text({ ...CACHE_BREAK, cache_miss_n: 0, cache_hit_n: 5,
+                 cache_hit_ratio_window: 0.97 }),
+      "38.1 tok/s · ttft 715ms · cache 9% · win 97%");
 
 /* ---- the window's mean time to first token (claunch-k196e.1) ---- */
 const AVG = { ...FAST, ttft_ms_mean: 900, ttft_ms_n: 4 };
@@ -272,6 +290,12 @@ check("the tooltip names the share and the two counts behind it",
       cachedTip.includes("cache hit 97.0%: 124570 of 128393 prompt tokens"), true);
 check("...and the share over the window, with both of its bounds",
       cachedTip.includes("cache hit 96.8% over the last 4 calls in 10m"), true);
+check("...and the window's miss count, with what counts as a miss",
+      ctx.tooltip(CACHE_BREAK).includes(
+        "cache hit 90.1% over the last 10 calls in 10m — 1 miss (under 50% cached)"),
+      true);
+check("a window with no misses carries no miss count",
+      ctx.tooltip({ ...CACHED, cache_miss_n: 0 }).includes("miss"), false);
 check("a record without a share says nothing about the cache",
       ctx.tooltip(FAST).includes("cache hit"), false);
 check("one call in the window is not a window: no share line",
@@ -312,6 +336,9 @@ check("a session that never went through the shim gets no line at all",
 check("the rail line carries the share in its compact form",
       ctx.rail({ name: "cached", tps: CACHED }).kids.map((k) => k.textContent),
       ["⚡", "38.1 tok/s · ttft 715ms · 97%", "45s ago"]);
+check("...and adds the window share and miss count when the last call hides a break",
+      ctx.rail({ name: "break", tps: CACHE_BREAK }).kids.map((k) => k.textContent),
+      ["⚡", "38.1 tok/s · ttft 715ms · 9% · win 90%, 1 miss/10", "45s ago"]);
 // Quiet and never-measured are two states: one draws "none", the other nothing.
 
 /* ---- the card chip ---- */

@@ -343,6 +343,27 @@ def test_the_envelope_carries_this_session_and_its_cwd(session_with_token, tmp_p
     assert snapshot["CLAUNCH_SESSION"] == "s-a"
 
 
+def test_an_eco_call_forwards_by_its_inner_tool(session_with_token):
+    ok = {"jsonrpc": "2.0", "id": 1, "result": {"content": [], "isError": False}}
+    t = _FakeTransport([(200, ok)])
+    eco = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+           "params": {"name": "call", "arguments": {"tool": "send",
+                                                      "arguments": {"to": "x"}}}}
+    assert _proxy(t).forward(eco) == ok
+    body = t.sent()[0]
+    assert body["msg"]["params"]["name"] == "call"
+    assert body["msg"]["params"]["arguments"]["tool"] == "send"
+    assert len(t.sent()) == 1
+
+
+def test_an_eco_call_for_a_local_tool_is_not_forwarded(session_with_token):
+    t = _FakeTransport([])
+    eco = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+           "params": {"name": "call", "arguments": {"tool": "wait", "arguments": {}}}}
+    assert _proxy(t).forward(eco) is None
+    assert t.calls == []
+
+
 # ------------------------------------------------------------ the session token in the env
 
 def test_the_token_is_scrubbed_from_what_a_session_starts():

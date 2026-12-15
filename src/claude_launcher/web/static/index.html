@@ -1724,6 +1724,17 @@
                 <input type="number" name="auto_compact_window" min="1" step="1000"
                        inputmode="numeric" placeholder="profile default"></label>
               <p id="new-claude-compact-hint" class="wf-note"></p>
+              <!-- ENABLE_TOOL_SEARCH decides how Claude Code loads MCP tool
+                   definitions (tool search deferred vs inline) and therefore
+                   which claunch MCP surface answers the session. An empty
+                   value inherits the profile's env. -->
+              <label>ENABLE_TOOL_SEARCH
+                <select name="enable_tool_search">
+                  <option value="">Profile default</option>
+                  <option value="true">true</option>
+                  <option value="false">false</option>
+                </select></label>
+              <p id="new-claude-toolsearch-hint" class="wf-note"></p>
             </fieldset>
             <fieldset id="new-codex-runtime" class="harness-runtime hidden">
               <legend>Codex runtime</legend>

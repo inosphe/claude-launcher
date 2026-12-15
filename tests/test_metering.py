@@ -1098,6 +1098,27 @@ def test_the_window_ratio_weights_calls_by_their_prompt_not_by_call_count(home):
     assert got["cache_hit_ratio_window"] == 0.989  # 99,000 of 100,100 prompt tokens
     assert got["prompt_tokens"] == 100 and got["cache_read"] == 0
     assert got["cache_write"] == 0
+    assert got["cache_miss_n"] == 1
+
+
+def test_a_prefix_break_is_counted_as_a_miss_while_the_window_share_stays_high(home):
+    """One cold call among warm ones leaves the window share near 90%; the
+    miss count is what keeps that single break visible in the summary."""
+    metering.append("fp1", _rec(session="s1", ts=_ago(30),
+                                 input_tokens=1000, cache_read=99_000, cache_write=0))
+    metering.append("fp1", _rec(session="s1", ts=_ago(20),
+                                 input_tokens=300_000, cache_read=30_000, cache_write=0))
+    metering.append("fp1", _rec(session="s1", ts=_ago(10),
+                                 input_tokens=1000, cache_read=320_000, cache_write=0))
+    got = metering.session_summary("s1")
+    assert got["cache_hit_n"] == 3
+    assert got["cache_hit_ratio"] == round(320_000 / 321_000, 4)  # last call warm
+    assert got["cache_hit_ratio_window"] > 0.5                    # window still high
+    assert got["cache_miss_n"] == 1                               # the cold call is counted
+    # A call that cannot measure a share is not a miss.
+    metering.append("fp1", _rec(session="s1", ts=_ago(5),
+                                 input_tokens=None, cache_read=0, cache_write=None))
+    assert metering.session_summary("s1")["cache_miss_n"] == 1
 
 
 def test_an_idle_summary_carries_no_cache_ratio_either(home):
@@ -1110,6 +1131,7 @@ def test_an_idle_summary_carries_no_cache_ratio_either(home):
     assert got["cache_hit_ratio"] is None and got["cache_hit_ratio_window"] is None
     assert got["cache_hit_n"] == 0 and got["prompt_tokens"] is None
     assert got["cache_write"] is None
+    assert got["cache_miss_n"] == 0
 
 
 def test_the_summary_carries_the_mean_time_to_first_token_and_its_count(home):

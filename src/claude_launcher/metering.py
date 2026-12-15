@@ -778,6 +778,20 @@ def _ratio_over(records: Iterable[dict]) -> Optional[float]:
     return round(cached / total, 4) if n and total else None
 
 
+def _misses_over(records: Iterable[dict]) -> int:
+    """Calls in ``records`` whose cache share is below :data:`CACHE_MISS_RATIO`.
+
+    Only calls that can measure a share enter, the same rule as
+    :func:`_ratio_over`: an unknown count is not a miss.
+    """
+    n = 0
+    for rec in records:
+        ratio = cache_hit_ratio(rec)
+        if ratio is not None and ratio < CACHE_MISS_RATIO:
+            n += 1
+    return n
+
+
 def by_key(records: Iterable[dict], key: str) -> Dict[str, dict]:
     """``summarize`` per distinct value of ``key`` (``model``, ``session``...)."""
     groups: Dict[str, List[dict]] = {}
@@ -812,6 +826,13 @@ SUMMARY_WINDOW = 10
 #: the point it was already being disclaimed, rather than at a new one.
 #: Override with ``metering.summary_max_age``; ``0`` switches the bound off.
 SUMMARY_MAX_AGE = 600.0
+
+#: A call counts as a cache miss when less than half its prompt came from the
+#: cache (:func:`cache_hit_ratio`). A prefix break is one call paying for the
+#: full prompt and the next calls warm again, so the window share alone stays
+#: high; counting those calls is what makes a single break visible in the
+#: summary.
+CACHE_MISS_RATIO = 0.5
 
 
 def summary_max_age(doc: Optional[dict] = None) -> float:
@@ -999,6 +1020,9 @@ def session_summary(
     ``cache_hit_ratio_window`` the summed share over the window
     (:func:`_ratio_over`); ``prompt_tokens`` is the denominator the first one
     was taken over, so a reader can show the two counts behind the percentage.
+    ``cache_miss_n`` counts the window's calls below
+    :data:`CACHE_MISS_RATIO`, so one cold call in a warm window stays
+    visible beside the window share.
 
     ``now`` and ``max_age`` are injection points for tests and for a caller
     that already knows both; left out, the clock and the config file answer.
@@ -1035,7 +1059,7 @@ def session_summary(
             tps=None, ttft_ms=None, ttfb_ms=None,
             output_tokens=None, input_tokens=None, cache_read=None,
             cache_write=None, prompt_tokens=None, cache_hit_ratio=None,
-            cache_hit_ratio_window=None, cache_hit_n=0,
+            cache_hit_ratio_window=None, cache_hit_n=0, cache_miss_n=0,
             tps_median=None, tps_median_n=0, ttft_ms_median=None,
             ttft_ms_mean=None, ttft_ms_n=0,
         )
@@ -1060,6 +1084,7 @@ def session_summary(
         cache_hit_ratio_window=_ratio_over(window),
         cache_hit_n=sum(1 for r in window
                         if r.get("cache_read") is not None and prompt_tokens(r)),
+        cache_miss_n=_misses_over(window),
         tps_median=round(statistics.median(tps), 2) if tps else None,
         tps_median_n=len(tps),
         ttft_ms_median=int(statistics.median(ttft)) if ttft else None,

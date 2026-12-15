@@ -12273,16 +12273,31 @@ function tpsAvgLatencyText(t) {
   return `avg ${ttftFmt(t.ttft_ms_mean)}`;
 }
 
-/* The cache's share of the last call's prompt: "97%" in the rail and on the
-   card chip, "cache 97%" where the line has room for a word. Empty -- drawn
-   as nothing -- for a record that cannot say (an old one without a path, or
-   one whose usage carried no input counts), because 0% is a measurement and
-   "cannot measure this" is not. A cache the call did not touch reads "0%". */
+/* The cache's share of the last call's prompt and, when it differs, the
+   window's share beside it: "97%" in the rail and on the card chip,
+   "cache 97%" where the line has room for a word. A prefix break is one cold
+   call among warm ones -- the last-call share reads low only for that call,
+   while the window share stays high -- so the window's own share
+   (`cache_hit_ratio_window`) and its miss count (`cache_miss_n`, calls with
+   under half the prompt cached) are shown whenever the last-call percentage
+   alone would hide them. Empty -- drawn as nothing -- for a record that
+   cannot say (an old one without a path, or one whose usage carried no input
+   counts), because 0% is a measurement and "cannot measure this" is not. A
+   cache the call did not touch reads "0%". */
 function tpsCacheText(t, compact) {
   const r = t && t.cache_hit_ratio;
   if (!Number.isFinite(r)) return "";
   const pct = Math.round(Math.min(1, Math.max(0, r)) * 100);
-  return compact ? `${pct}%` : `cache ${pct}%`;
+  const base = compact ? `${pct}%` : `cache ${pct}%`;
+  const window = t.cache_hit_ratio_window;
+  const n = Number.isFinite(t.cache_hit_n) ? t.cache_hit_n : 0;
+  const misses = Number.isFinite(t.cache_miss_n)
+    ? Math.max(0, Math.round(t.cache_miss_n)) : 0;
+  if (!Number.isFinite(window) || !(n > 1)) return base;
+  const winPct = Math.round(Math.min(1, Math.max(0, window)) * 100);
+  if (winPct === pct && misses === 0) return base;
+  const miss = misses > 0 ? `, ${misses} miss/${n}` : "";
+  return `${base} · win ${winPct}%${miss}`;
 }
 
 /* The one-line glance: "38.1 tok/s · ttft 0.7s · 97%". A last call that was
@@ -12560,9 +12575,14 @@ function tpsTooltip(t) {
      is a fact about that call, and the window says whether the session as a
      whole is warm. Named with both bounds like the median above it. */
   if (Number.isFinite(t.cache_hit_ratio_window) && t.cache_hit_n > 1) {
+    const misses = Number.isFinite(t.cache_miss_n)
+      ? Math.max(0, Math.round(t.cache_miss_n)) : 0;
     lines.push(`cache hit ${(t.cache_hit_ratio_window * 100).toFixed(1)}%` +
       ` over the last ${t.cache_hit_n} calls` +
-      (Number.isFinite(t.max_age_s) ? ` in ${fmtAge(t.max_age_s)}` : ""));
+      (Number.isFinite(t.max_age_s) ? ` in ${fmtAge(t.max_age_s)}` : "") +
+      (misses > 0
+        ? ` — ${misses} miss${misses === 1 ? "" : "es"} (under 50% cached)`
+        : ""));
   }
   if (Number.isFinite(t.tps_median) && t.tps_median_n > 1) {
     /* Both bounds named: the count is what the reader sees, the time is what
@@ -19820,6 +19840,7 @@ function renderNewClaudeRuntime(f, harnessName, capabilities, parent = null) {
     hint.textContent = `permission skipping ${mode}${source}`;
   }
   renderNewClaudeCompact(f, harnessName, parent);
+  renderNewClaudeToolSearch(f, harnessName, parent);
 }
 
 /* Claude's auto-compact, as the two env keys claude reads at launch:
@@ -19913,6 +19934,86 @@ function newClaudeCompactOverride(f) {
   if (enabled === original.enabled &&
       (!enabled || window === original.window)) return undefined;
   return { enabled, window: window || null };
+}
+
+/* Claude Code's ENABLE_TOOL_SEARCH: the profile env is the default and an
+   explicit true/false on the form travels as the session's own env. Empty
+   means "inherit" — for a child, its parent's env (which the spawn already
+   copies); for a standalone session, its profile's env. The MCP server reads
+   the effective value per session to serve the legacy or eco surface. */
+const TOOL_SEARCH_ENV = "ENABLE_TOOL_SEARCH";
+
+function envToolSearchValue(env) {
+  const raw = (env || {})[TOOL_SEARCH_ENV];
+  if (raw === undefined || raw === null) return "";
+  return String(raw).trim().toLowerCase();
+}
+
+function newClaudeToolSearchValue(f) {
+  const select = f && f.enable_tool_search;
+  return select && !select.disabled ? String(select.value || "") : "";
+}
+
+/* The env a standalone Create sends for ENABLE_TOOL_SEARCH: nothing while the
+   row says "profile default", the picked value once it names one. */
+function newClaudeToolSearchEnv(f) {
+  const value = newClaudeToolSearchValue(f);
+  return value ? { [TOOL_SEARCH_ENV]: value } : {};
+}
+
+/* A child's answer as the spawn's `tool_search` field, or undefined while
+   the row still inherits the parent's env. */
+function newClaudeToolSearchOverride(f) {
+  const value = newClaudeToolSearchValue(f);
+  return value || undefined;
+}
+
+function newClaudeToolSearchHint(f, harnessName, parent) {
+  const value = newClaudeToolSearchValue(f);
+  const profileDefault = profileToolSearchDefault(f, harnessName);
+  let effective = value;
+  let source = value ? "set on this session" : "";
+  if (!effective) {
+    const inherited = parent && harnessName === parent.harness
+      ? envToolSearchValue(parent.env) : "";
+    effective = inherited || profileDefault || "auto";
+    source = inherited
+      ? `inherited from ${parent.name}`
+      : profileDefault ? "profile env" : "Claude default (auto)";
+  }
+  const surface = effective === "false" || effective === "0" ||
+    effective === "off" || effective === "no" ? "eco" : "legacy";
+  const toolSearch = value ? "session setting" : source;
+  return `${TOOL_SEARCH_ENV}=${effective} (${toolSearch}) — MCP surface: ${surface}`;
+}
+
+function profileToolSearchDefault(f, harnessName) {
+  if (!harnessName || harnessName !== "claude") return "";
+  const detail = typeof newProfileDetail === "function"
+    ? newProfileDetail(f, newProfileSelector(f)) : null;
+  const value = detail && detail.enable_tool_search;
+  return value ? String(value).trim().toLowerCase() : "";
+}
+
+function renderNewClaudeToolSearch(f, harnessName, parent) {
+  const select = f && f.enable_tool_search;
+  if (!select) return;
+  // A child starts on "inherit" (the parent's env is copied by the spawn);
+  // leaving the spawn mode puts the standalone default back. A choice the
+  // operator made on the standalone form is kept across polls and profile
+  // changes; switching into a child resets the row to inheritance once.
+  if (parent) {
+    const key = `child:${parent.name}:${harnessName}`;
+    if (f._claudeToolSearchFor !== key) {
+      f._claudeToolSearchFor = key;
+      select.value = "";
+    }
+  } else if (f._claudeToolSearchFor) {
+    f._claudeToolSearchFor = null;
+    select.value = "";
+  }
+  const hint = $("new-claude-toolsearch-hint");
+  if (hint) hint.textContent = newClaudeToolSearchHint(f, harnessName, parent);
 }
 
 /* --fork-session is claude's own "use with --resume or --continue": with
@@ -20039,6 +20140,11 @@ function renderRuntimeSummary() {
     else if (newCompactWindow(f)) {
       bits.push(`auto-compact at ${newCompactWindow(f)}`);
     }
+  }
+  if (claudePanel && !claudePanel.classList.contains("hidden") &&
+      speaks("enable_tool_search")) {
+    const toolSearch = newClaudeToolSearchValue(f);
+    if (toolSearch) bits.push(`tool search ${toolSearch}`);
   }
   const codexPanel = $("new-codex-runtime");
   if (codexPanel && !codexPanel.classList.contains("hidden") &&
@@ -21665,6 +21771,18 @@ $("new-session").addEventListener("input", (event) => {
   syncOpeningImages();
 });
 
+/* A select fires `change` where some browsers do not fire `input`; refresh
+   the Claude runtime hint and the folded summary on it too. */
+$("new-session").addEventListener("change", (event) => {
+  const f = $("new-session");
+  if (!event || event.target !== f.enable_tool_search) return;
+  const harnessName = newProfileHarnessName(f) || "claude";
+  const capabilities = (typeof harnessDetails !== "undefined"
+    ? harnessDetails[harnessName] : null) || {};
+  renderNewClaudeRuntime(f, harnessName, capabilities, spawnParent());
+  renderRuntimeSummary();
+});
+
 /* ------------------------------------------------------------------ */
 /* the create form as `claunch spawn`: a CHILD of a session            */
 /* ------------------------------------------------------------------ */
@@ -21681,8 +21799,8 @@ $("new-session").addEventListener("input", (event) => {
 const SPAWN_INHERITS = ["profile", "harness", "model", "effort", "borrow", "null_token",
                         "project", "cwd",
                         "args", "resume", "fork", "skip_permissions",
-                        "auto_compact", "auto_compact_window", "codex_yolo",
-                        "codex_sandbox"];
+                        "auto_compact", "auto_compact_window", "enable_tool_search",
+                        "codex_yolo", "codex_sandbox"];
 
 /* Of those, the rows that no longer live in the fold. They are still
    inherited — the spawn policy governs them exactly as before, and
@@ -21744,6 +21862,9 @@ function spawnUnlocked(report) {
     // and travel as `auto_compact` only once they differ from it.
     auto_compact: true,
     auto_compact_window: true,
+    // Ungated like auto_compact: one env switch, traveling as `tool_search`
+    // only once the child answers for itself.
+    enable_tool_search: true,
     codex_yolo: may.includes("args"),
     codex_sandbox: may.includes("args"),
     // Not the policy's: a spawn has no --resume of its own, and the one
@@ -21929,7 +22050,8 @@ function syncSpawnMode() {
     };
     const runtimeVisible = (key) =>
       (key === "skip_permissions" || key === "auto_compact" ||
-       key === "auto_compact_window") ? panelVisible("new-claude-runtime") :
+       key === "auto_compact_window" || key === "enable_tool_search")
+        ? panelVisible("new-claude-runtime") :
       (key === "codex_yolo" || key === "codex_sandbox")
         ? panelVisible("new-codex-runtime") : true;
     const shut = SPAWN_INHERITS.filter(
@@ -22182,6 +22304,8 @@ function spawnChildFields(f, body) {
       !claudePanel.classList.contains("hidden")) {
     const compact = newClaudeCompactOverride(f);
     if (compact) body.auto_compact = compact;
+    const toolSearch = newClaudeToolSearchOverride(f);
+    if (toolSearch !== undefined) body.tool_search = toolSearch;
   }
   // The tool ticks travel only when they differ from what the child would
   // inherit anyway — the same rule as model above — and only from an OPEN
@@ -22560,7 +22684,9 @@ $("new-session").addEventListener("submit", async (e) => {
       body.args = withoutArgGroups(body.args, [permissionArgs]);
       if (f.skip_permissions.checked) body.args.push(...permissionArgs);
       const compactEnv = newClaudeCompactEnv(f);
-      if (Object.keys(compactEnv).length) body.env = compactEnv;
+      const toolSearchEnv = newClaudeToolSearchEnv(f);
+      const env = { ...compactEnv, ...toolSearchEnv };
+      if (Object.keys(env).length) body.env = env;
     } else if (harnessName === "pi") {
       // Absent = the profile default, so the ticks travel only once they
       // differ from it — and `[]` (no builtin tools) travels as itself.
@@ -66452,6 +66578,7 @@ let sessReborrowBox = null; // and the borrow picker — same reason again
 let sessPermsBox = null;    // and the permissions toggle — same reason again
 let sessSandboxBox = null;  // and the sandbox toggle — same reason again
 let sessCompactBox = null;  // and the auto-compact form — it holds a typed threshold
+let sessToolSearchBox = null; // and the ENABLE_TOOL_SEARCH picker — same reason
 let sessNoteBox = null;     // and the note editor — it holds a half-typed note
 let sessReminderNoteBox = null;  // and the temporary-instructions editor, likewise
 let sessRunFold = null;   // reused across polls too: it holds open/shut
@@ -66483,6 +66610,7 @@ function dropDetail() {
   sessPermsBox = null;
   sessSandboxBox = null;
   sessCompactBox = null;
+  sessToolSearchBox = null;
   sessQuickJobBox = null;
   sessKidsBox = null;
   sessBeadsBox = null;
@@ -66526,6 +66654,7 @@ function repointDetail(name) {
   sessPermsBox = null;
   sessSandboxBox = null;
   sessCompactBox = null;
+  sessToolSearchBox = null;
   sessQuickJobBox = null;
   sessKidsBox = null;
   sessBeadsBox = null;
@@ -68428,6 +68557,20 @@ function renderSession(data) {
     if ((s.args || []).length) metaRow(dl, "args", s.args.join(" "));
     const envKeys = Object.keys(s.env || {});
     if (envKeys.length) metaRow(dl, "env", envKeys.join(", "));
+    if (typeof toolSearchSentence === "function") {
+      metaRow(
+        dl, "ENABLE_TOOL_SEARCH", toolSearchSentence(data),
+        "the session's MCP tool loading switch; a session override wins over the " +
+        "profile env (set it under Settings)"
+      );
+    }
+    if (typeof mcpSurfaceSentence === "function") {
+      metaRow(
+        dl, "MCP surface", mcpSurfaceSentence(data.mcp_surface),
+        "what the daemon's /mcp endpoint last offered this session on tools/list: " +
+        "processing mode, tool-definition size and surface changes (cache invalidations)"
+      );
+    }
     metaRow(dl, "size", `${s.cols}×${s.rows}`);
     metaRow(dl, "restore", s.restore ? "yes (relaunched with the daemon)" : "no");
     // `keep-alive` used to be the row under this one, and the two are still the
@@ -68574,6 +68717,7 @@ function renderSession(data) {
     view.appendChild(sessPerms(data));
     view.appendChild(sessSandbox(data));
     view.appendChild(sessCompact(data));
+    view.appendChild(sessToolSearch(data));
     view.appendChild(sessMigrate(data));
   }
   keepScroll();
@@ -70723,6 +70867,130 @@ function sessCompact(data) {
   return box;
 }
 
+/* ---- ENABLE_TOOL_SEARCH: read and restart the session with it changed ----
+   The value lives in the session definition's env (the launch's last layer)
+   and is what the daemon's /mcp endpoint reads to pick the legacy or eco MCP
+   surface. Empty means "inherit the profile's env". Restarting keeps the
+   same name and conversation, like auto-compact and permissions above. */
+function toolSearchSentence(data) {
+  const s = (data && data.session) || {};
+  if (s.harness && s.harness !== "claude") {
+    return `not applicable — claude's switch (this session runs ${s.harness})`;
+  }
+  const ts = (data && data.tool_search) || {};
+  const surface = ts.surface || "legacy";
+  if (ts.override) return `${ts.override} (session env) — MCP surface: ${surface}`;
+  if (ts.profile) return `${ts.profile} (profile env) → MCP surface: ${surface}`;
+  return `not set — Claude Code default (auto) → MCP surface: ${surface}`;
+}
+
+function mcpSurfaceSentence(stats) {
+  if (!stats) {
+    return "not observed yet — no tools/list on this session's HTTP MCP connection";
+  }
+  const n = (v) => Number(v || 0).toLocaleString("en-US");
+  return `${stats.mode} · ${stats.tools} tools · ${n(stats.chars)} chars · ` +
+    `~${n(stats.tokens)} tokens · cache invalidations ${stats.invalidations}`;
+}
+
+function sessToolSearch(data) {
+  const s = data.session || {};
+  const ts = data.tool_search || {};
+  const stats = data.mcp_surface;
+  const box = el("div", "sess-perms sess-tool-search");
+  box.appendChild(el("h3", null, "ENABLE_TOOL_SEARCH"));
+  if (s.harness !== "claude") {
+    sessToolSearchBox = null;
+    box.appendChild(el(
+      "p", "wf-note",
+      `ENABLE_TOOL_SEARCH is claude's switch; this session runs ${s.harness || "?"}`
+    ));
+    return box;
+  }
+  const key = `${s.name}|${ts.override || ""}|${ts.profile || ""}|${ts.effective || ""}`;
+  if (sessToolSearchBox && sessToolSearchBox.dataset.slot === key) {
+    box.appendChild((typeof carried === "function" ? carried(sessToolSearchBox) : sessToolSearchBox));
+    return box;
+  }
+  const form = el("div", "sess-perms-form sess-tool-search-form");
+  form.dataset.slot = key;
+  sessToolSearchBox = form;
+  box.appendChild(form);
+
+  form.appendChild(el(
+    "p", "wf-note",
+    toolSearchSentence(data) +
+    (stats ? `. Last MCP tools/list: ${mcpSurfaceSentence(stats)}` : "") +
+    ". Applying a change stops the session and relaunches it — same name, same conversation"
+  ));
+
+  const select = document.createElement("select");
+  select.className = "ws-input";
+  const addOption = (value, label) => {
+    const opt = document.createElement("option");
+    opt.value = value;
+    opt.textContent = label;
+    select.appendChild(opt);
+  };
+  addOption("", "Use profile default");
+  addOption("true", "true");
+  addOption("false", "false");
+  select.value = ["true", "false"].includes(ts.override) ? ts.override : "";
+  select.title = "ENABLE_TOOL_SEARCH for the next launch of this session";
+  const btn = el("button", "wf-btn option", "Apply and restart");
+  const status = el("p", "wf-note hidden");
+  form.append(select, btn, status);
+
+  const say = (msg, cls) => {
+    status.className = cls || "wf-note";
+    status.textContent = msg;
+  };
+
+  btn.addEventListener("click", async () => {
+    if (btn.disabled) return;
+    const name = s.name;
+    const value = select.value || null;
+    btn.disabled = true;
+    say("restarting… (stopping it, relaunching with the new ENABLE_TOOL_SEARCH)");
+    let doc = {};
+    let resp;
+    try {
+      resp = await api(
+        `/api/sessions/${encodeURIComponent(name)}/tool-search`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ value }),
+        }
+      );
+      doc = await resp.json().catch(() => ({}));
+    } catch {
+      say("could not reach the daemon — nothing was changed", "wf-warning");
+      btn.disabled = false;
+      return;
+    }
+    btn.disabled = false;
+    if (!resp.ok) {
+      say(doc.error || `HTTP ${resp.status}`, "wf-warning");
+      return;
+    }
+    const now = (doc.env || {})[TOOL_SEARCH_ENV] || "";
+    say(now
+      ? `restarted — ENABLE_TOOL_SEARCH=${now}`
+      : "restarted — inheriting the profile's ENABLE_TOOL_SEARCH");
+    // Same as the other restart forms: the old PTY is gone.
+    if (currentName === name) {
+      detach();
+      await refreshSessions();
+      attach(name);
+    } else {
+      refreshSessions();
+    }
+  });
+
+  return box;
+}
+
 /* ---- move this session to another checkout ----
    `claunch migrate-session`, from the panel that names the session. Claude
    keeps transcripts per working directory, so this is more than a cwd edit:
@@ -71881,7 +72149,7 @@ function saveSpawnRecall(picks) {
 const NEW_FORM_DRAFT_FIELDS = [
   "cwd", "profile", "harness", "borrow", "null_token", "model", "effort",
   "skip_permissions", "codex_yolo", "codex_sandbox", "auto_compact",
-  "score_goal", "args", "mesh", "role", "workflow",
+  "enable_tool_search", "score_goal", "args", "mesh", "role", "workflow",
   "worktree_mode",
 ];
 const NEW_FORM_DRAFT_CHECKS = [
@@ -72438,7 +72706,7 @@ function sessionFormConfig(mode) {
   const editable = ["project", "cwd", "name", "profile", "harness", "model", "effort",
     "mesh", "meshes", "handle", "role", "workflow", "context", "borrow", "null_token",
     "resume", "fork", "skip_permissions", "auto_compact", "auto_compact_window",
-    "codex_yolo", "codex_sandbox", "args",
+    "enable_tool_search", "codex_yolo", "codex_sandbox", "args",
     "worktree_mode", "worktree_name", "worktree_existing", "worktree_session",
     "worktree_rebase", "worktree_from", "task", "note", "score_goal", "beads", "issue_text", "issue_filter", "issue", "pi_tool_*",
     "thread_title", "thread_text", "thread_guests",
@@ -72464,7 +72732,7 @@ function sessionFormConfig(mode) {
         "context", "task", "note", "opening_images", "opening_files", "opening_contexts", "score_goal", "beads", "issue", "issue_text", "prompt_packs",
         "thread_title", "thread_text", "thread_guests", "on_created",
         "daemon_prompt", "workspace_prompt", "prompter_contexts",
-        "fork", "connect", "auto_compact", "auto_key_switch"] },
+        "fork", "connect", "auto_compact", "tool_search", "auto_key_switch"] },
     fork: { title: "Quick fork", submit: "Fork", sections: ["new-quick-fork"],
       editable: ["quick_fork_place", "quick_fork_mesh", "quick_fork_role",
         "quick_fork_workflow", "quick_fork_task", "quick_fork_self_merge",

@@ -136,6 +136,7 @@ function sessBackpressure() { return null; }
 function sessReborrow() { return el("div", "sess-reborrow"); }
 function sessPerms() { return el("div", "sess-perms"); }
 function sessCompact() { return el("div", "sess-compact"); }
+function sessToolSearch() { return el("div", "sess-tool-search"); }
 function sessSandbox() { return el("div", "sess-sandbox"); }
 function sessMigrate() { return el("div", "sess-migrate"); }
 function sessNote() { return el("div", "sess-note"); }

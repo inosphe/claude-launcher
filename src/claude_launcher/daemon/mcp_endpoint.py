@@ -117,7 +117,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Mapping, Optional, Set, Tuple
 
-from .. import mcp_forward, request_context
+from .. import mcp_forward, mcp_surface, request_context
 
 log = logging.getLogger(__name__)
 
@@ -189,10 +189,9 @@ def slow_note(headers: Mapping[str, str], body) -> str:
             continue
         method = cut(msg.get("method") or "?")
         if msg.get("method") == "tools/call":
-            params = msg.get("params")
-            name = params.get("name") if isinstance(params, Mapping) else None
-            tool = cut(name or "?")
-            method += ":" + tool + ("[long]" if str(name) in LONG_TOOLS else "")
+            effective = mcp_surface.call_tool_name(msg)
+            tool = cut(effective or "?")
+            method += ":" + tool + ("[long]" if effective in LONG_TOOLS else "")
         parts.append(method)
     if len(messages) > NOTE_MESSAGES_MAX:
         parts.append("+%d" % (len(messages) - NOTE_MESSAGES_MAX))
@@ -269,6 +268,10 @@ class Endpoint:
         self._lock = threading.Lock()
         self._snapshots: Dict[Tuple[str, str], Dict[str, str]] = {}
         self._connections: Dict[str, _Connection] = {}
+        #: Per-claunch-session MCP surface observations for the detail panel:
+        #: which mode (legacy/eco) answered tools/list, the size and estimated
+        #: tokens of that list, and how many times its fingerprint changed.
+        self._surface_stats: Dict[str, Dict[str, object]] = {}
         self._slots: Dict[str, asyncio.Semaphore] = {}
         self._long_slots: Dict[str, asyncio.Semaphore] = {}
         self._mcp: Dict[str, _McpSession] = {}
@@ -383,6 +386,7 @@ class Endpoint:
         with self._lock:
             for k in [k for k in self._snapshots if k[0] == session]:
                 del self._snapshots[k]
+            self._surface_stats.pop(session, None)
             ended = [m for m in self._mcp.values() if m.session == session]
             for m in ended:
                 del self._mcp[m.id]
@@ -397,7 +401,7 @@ class Endpoint:
         msg = body.get("msg")
         if not isinstance(msg, Mapping) or msg.get("method") != "tools/call":
             raise EndpointError(400, "bad-request", "msg must be a tools/call request")
-        tool = str((msg.get("params") or {}).get("name") or "")
+        tool = mcp_surface.call_tool_name(msg)
         if tool not in mcp_forward.FORWARD:
             raise EndpointError(400, "not-forwarded", f"tool {tool!r} is not run by the daemon")
         env = self._env(session, str(body.get("env_id") or ""))
@@ -448,7 +452,10 @@ class Endpoint:
             mcp_rpc._current.cancel = cancel or threading.Event()
             mcp_rpc._current.progress = None
             try:
-                return server.handle(msg)
+                answer = server.handle(msg)
+                if msg.get("method") == "tools/list" and isinstance(answer, dict):
+                    self._observe_tools_list(server, ctx.session, answer)
+                return answer
             except BaseException:  # noqa: BLE001 -- one call's bug, not the daemon's
                 mcp_rpc._record_crash(getattr(server, "name", "claunch"), msg)
                 log.exception("mcp: %s crashed for session %s", tool or msg.get("method"), ctx.session)
@@ -459,6 +466,54 @@ class Endpoint:
             finally:
                 mcp_rpc._current.cancel = None
                 mcp_rpc._current.progress = None
+
+    def _observe_tools_list(self, server: object, session: str, answer: Mapping) -> None:
+        """Record what one session's MCP connection was just offered.
+
+        The server's ``current_surface`` says which list answered; the tools
+        it carries are the legacy list or the eco pair. ``invalidations``
+        counts tools/list answers whose serialized fingerprint differs from
+        what the session last saw — the change of the tools array that makes
+        a client's prompt-cache prefix differ.
+        """
+        from .. import mcp_surface
+
+        result = answer.get("result")
+        tools = result.get("tools") if isinstance(result, Mapping) else None
+        if not isinstance(tools, list):
+            return
+        surface_fn = getattr(server, "current_surface", None)
+        try:
+            surface = surface_fn() if surface_fn is not None else mcp_surface.LEGACY
+        except Exception:  # noqa: BLE001 -- a bad surface callback must not fail the list
+            surface = mcp_surface.LEGACY
+        if surface not in mcp_surface._SURFACES:
+            surface = mcp_surface.LEGACY
+        measured = mcp_surface.metrics(tools)
+        with self._lock:
+            prev = self._surface_stats.get(session)
+            invalidations = 0 if prev is None else int(prev["invalidations"]) + (
+                1 if prev.get("fingerprint") != measured["fingerprint"] else 0
+            )
+            self._surface_stats[session] = {
+                "mode": surface,
+                "tools": measured["tools"],
+                "chars": measured["chars"],
+                "tokens": measured["tokens"],
+                "fingerprint": measured["fingerprint"],
+                "listings": 1 if prev is None else int(prev["listings"]) + 1,
+                "invalidations": invalidations,
+            }
+
+    def surface_stats(self, session: str) -> Optional[Dict[str, object]]:
+        """What this endpoint last offered ``session`` on tools/list, or None."""
+        with self._lock:
+            entry = self._surface_stats.get(session)
+        if entry is None:
+            return None
+        out = {k: v for k, v in entry.items() if k != "fingerprint"}
+        out["connected"] = self.mcp_session_count(session) > 0
+        return out
 
     async def call(self, body: Mapping) -> dict:
         """Check, wait for the session's slot on the loop, run on the pool."""
@@ -660,7 +715,7 @@ class Endpoint:
         loop = asyncio.get_running_loop()
         if method != "tools/call":
             return await loop.run_in_executor(self.pool, self.execute, ctx, msg)
-        tool = str((msg.get("params") or {}).get("name") or "")
+        tool = mcp_surface.call_tool_name(msg)
         long = tool in LONG_TOOLS
         slots = self._long_slots if long else self._slots
         slot = slots.setdefault(entry.session, asyncio.Semaphore(PER_SESSION_LONG if long else PER_SESSION))
