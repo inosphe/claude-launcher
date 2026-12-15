@@ -22,13 +22,16 @@ const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher", "web",
 const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8");
 const html = fs.readFileSync(path.join(STATIC, "index.html"), "utf8");
 const pane = fs.readFileSync(path.join(STATIC, "cli-pane.js"), "utf8");
-const css = fs.readFileSync(path.join(STATIC, "style.css"), "utf8");
-function cssRule(selector) {
-  const at = css.indexOf(selector + " {");
-  if (at < 0) return "";
-  const end = css.indexOf("}", at);
-  return css.slice(at, end + 1);
+const rawCss = fs.readFileSync(path.join(STATIC, "style.css"), "utf8");
+function stripCssComments(text) {
+  return text.replace(/\/\*[\s\S]*?\*\//g, "");
 }
+function cssRule(cssText, selector) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = new RegExp(`(?:^|[}])\\s*${escaped}\\s*\\{([^}]*)\\}`).exec(cssText);
+  return match ? match[1] : "";
+}
+const css = stripCssComments(rawCss);
 
 let failures = 0;
 function check(name, got, want) {
@@ -113,14 +116,41 @@ check("the CLI tab's socket handler no longer draws a suggestion frame",
       /msg\.type === "suggestions"/.test(src), false);
 
 /* The proposal row shows the command and its explanation on separate lines
-   and wraps long content instead of clipping it (claunch-2jukq). */
-const suggestRowCss = cssRule(".cli-suggest-row");
-const suggestTextCss = cssRule(".cli-suggest-text");
-const suggestWhyCss = cssRule(".cli-suggest-why");
-check("the proposal row lays command and text on separate grid rows",
-      /display:\s*grid/.test(suggestRowCss) &&
-      /grid-row:\s*1/.test(suggestTextCss) &&
-      /grid-row:\s*2/.test(suggestWhyCss), true);
+   and wraps long content instead of clipping it (claunch-2jukq). The rules
+   are read from CSS with comments stripped so a commented-out rule cannot
+   satisfy a check (claunch-2jukq.1). */
+check("a rule that exists only inside a CSS comment is not read",
+      cssRule(stripCssComments("/* .cli-suggest-row { display: grid; } */"),
+              ".cli-suggest-row"), "");
+check("the real proposal row rule is read once comments are stripped",
+      /display:\s*grid/.test(cssRule(css, ".cli-suggest-row")), true);
+
+const suggestRowCss = cssRule(css, ".cli-suggest-row");
+const suggestWhoCss = cssRule(css, ".cli-suggest-who");
+const suggestTextCss = cssRule(css, ".cli-suggest-text");
+const suggestWhyCss = cssRule(css, ".cli-suggest-why");
+const suggestRunCss = cssRule(css, ".cli-suggest-run");
+const suggestDismissCss = cssRule(css, ".cli-suggest-dismiss");
+function gridPlacement(rule, column, row) {
+  const col = column.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`grid-column:\\s*${col}\\s*;`).test(rule) &&
+         new RegExp(`grid-row:\\s*${row}\\s*;`).test(rule);
+}
+check("the proposal row has a four-column grid with a shrinkable text track",
+      /grid-template-columns:\s*auto\s+minmax\(\s*0\s*,\s*1fr\s*\)\s+auto\s+auto\s*;/
+        .test(suggestRowCss), true);
+check("the flexible text track uses minmax(0, 1fr)",
+      /minmax\(\s*0\s*,\s*1fr\s*\)/.test(suggestRowCss), true);
+check("who sits in the first column of the first row",
+      gridPlacement(suggestWhoCss, "1", "1"), true);
+check("the command sits in the second column of the first row",
+      gridPlacement(suggestTextCss, "2", "1"), true);
+check("the explanation spans the lower row under the command",
+      gridPlacement(suggestWhyCss, "2 / -1", "2"), true);
+check("run sits in the third column of the first row",
+      gridPlacement(suggestRunCss, "3", "1"), true);
+check("dismiss sits in the fourth column of the first row",
+      gridPlacement(suggestDismissCss, "4", "1"), true);
 check("the command text wraps instead of clipping",
       /white-space:\s*pre-wrap/.test(suggestTextCss) &&
       /overflow-wrap:\s*anywhere/.test(suggestTextCss) &&

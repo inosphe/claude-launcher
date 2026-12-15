@@ -1107,6 +1107,7 @@ BROWSER_CHECKS = [
         "railchildline_browser.cjs",
         "termfit_browser.cjs",
         "clipanescroll_browser.cjs",
+        "sessionclilayout_browser.cjs",
         "floatrefit_browser.cjs",
         "floatscale_browser.cjs",
         "renderbudget_browser.cjs",
