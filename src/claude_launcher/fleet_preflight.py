@@ -31,8 +31,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import yaml
 
-from . import (fleet, milestone, planner_http, planner_token, pool_setup, tls, workspec,
-               workspec_import)
+from . import (fleet, milestone, planner_http, planner_token, pool_setup, request_context,
+               tls, workspec, workspec_import)
 
 _EPIC_REF = re.compile(r"^spec:(.+):" + re.escape(workspec.MILESTONE_KEY) + r"$")
 #: Seconds the ``http`` check waits for an answer.
@@ -264,7 +264,7 @@ def _which(command: str, cwd: str) -> Tuple[bool, str]:
         exe = exe[1:-1]
     exe = os.path.expanduser(exe)
     if os.sep in exe or (os.altsep and os.altsep in exe):
-        path = os.path.normpath(exe if os.path.isabs(exe) else os.path.join(cwd or os.getcwd(), exe))
+        path = os.path.normpath(exe if os.path.isabs(exe) else os.path.join(cwd or request_context.cwd(), exe))
         if os.path.isfile(path) and os.access(path, os.X_OK):
             return True, path
         return False, f"{path}: no executable file there"

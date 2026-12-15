@@ -57,7 +57,8 @@ import urllib.request
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
-from . import commit_ref, planner_http, pool_setup, tls, workspec, workspec_import
+from . import (commit_ref, planner_http, pool_setup, request_context, tls, workspec,
+               workspec_import)
 
 #: A scope whose design waits on a question only a person answers.
 LABEL_DECISION = "decision-wait"
@@ -431,7 +432,7 @@ class CliBoard:
     board holds the milestone; a worktree resolves to its root's board)."""
 
     def __init__(self, cwd: Optional[str] = None) -> None:
-        self.cwd = cwd or os.getcwd()
+        self.cwd = cwd or request_context.cwd()
         self._repo: Optional[str] = None
 
     def repo_dir(self) -> str:
@@ -505,7 +506,7 @@ class CliBoard:
         (claunch-nczcp). The file is a fresh temporary one under the
         session's scratch directory when there is one, and is removed
         whatever happened. A failed export raises :class:`MilestoneError`."""
-        where = os.environ.get("CLAUNCH_SCRATCH") or None
+        where = request_context.getenv("CLAUNCH_SCRATCH") or None
         if where and not os.path.isdir(where):
             where = None
         fd, name = tempfile.mkstemp(prefix="milestone-export-", suffix=".jsonl", dir=where)
@@ -3017,7 +3018,7 @@ def _temp_path(cwd: str, kind: str, scratch: Optional[str], *, root: str = "",
     try:
         with open(path + OWNER_SUFFIX, "w", encoding="utf-8") as f:
             json.dump({"pid": os.getpid(), "host": socket.gethostname(),
-                       "session": os.environ.get("CLAUNCH_SESSION", ""),
+                       "session": request_context.session(),
                        "started": time.time()}, f)
     except OSError:
         pass  # no record: a leftover is never cleaned automatically, never wrongly
