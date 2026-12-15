@@ -20720,7 +20720,13 @@ async def h_session_get(request: web.Request) -> web.Response:
     session = _session(request)
     info = session.info()
     await asyncio.to_thread(work_checkout.attach, info, session.sdef)
-    if _row_waking(request.app["manager"], session.sdef.name):
+    # A direct caller may hand a bare stand-in request with no app (the
+    # operator test patches _session and calls this with object(), claunch-rsq1x):
+    # only a real app carries the manager, and without one the row has no
+    # wake state to report.
+    app = getattr(request, "app", None)
+    manager = app.get("manager") if app is not None else None
+    if manager is not None and _row_waking(manager, session.sdef.name):
         info["waking"] = True
     return json_response(info)
 

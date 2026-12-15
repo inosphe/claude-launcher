@@ -168,3 +168,37 @@ def test_session_reads_report_a_wake_under_way(home):
             await mgr.shutdown_all()
 
     asyncio.run(run())
+
+
+def test_restore_pending_does_not_count_the_flush_task_itself(home):
+    """The task flushing a wake's staged messages is still in
+    ``_wake_message_tasks``; ``message_restore_pending`` must not read that
+    as a restore. If it did, the flushed block took the restore path back
+    into ``queue_message`` and the task's ``finally`` dropped it
+    (claunch-rsq1x)."""
+    async def run():
+        mgr = _manager()
+        _dead(mgr, "h0")
+        back = _Back("h0")
+        pending = []
+        plain = back.queue_delivery
+
+        def spy(text, on_done=None):
+            pending.append(mgr.message_restore_pending("h0"))
+            return plain(text, on_done=on_done)
+
+        back.queue_delivery = spy
+
+        async def fake_respawn(name):
+            return back
+
+        mgr.respawn_async = fake_respawn
+        assert mgr.queue_message("h0", "go", by="cflow") is True
+        for _ in range(200):
+            if pending:
+                break
+            await asyncio.sleep(0.01)
+        assert pending == [False]
+        assert back.delivered == ["go"]
+
+    asyncio.run(run())

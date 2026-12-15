@@ -1314,12 +1314,17 @@ class SessionManager:
         *exit* goes through since it was written; until now it was the one
         registry change that did not.
         """
-        # A delivery task cancelled before its first step cannot report back,
-        # so clear any wake-delivery count here: an ended session is not
-        # waking (claunch-dwde7 review).
-        self._wake_delivering.pop(session.sdef.name, None)
         if self.shutting_down:
             return
+        # A delivery task cancelled before its first step cannot report back,
+        # so clear any wake-delivery count here: an ended session is not
+        # waking (claunch-dwde7 review). The guard runs first because this
+        # funnel is also called on a bare stand-in without manager state
+        # (tests/test_basetemp_reaper.py, claunch-rsq1x); keep the lookup
+        # tolerant for the same reason.
+        waking = getattr(self, "_wake_delivering", None)
+        if waking is not None:
+            waking.pop(session.sdef.name, None)
         self._attribute_ending(session)
         # The record has left the running partition (it is exited by now);
         # a failure below moves it once more (claunch-tyuio).
@@ -3529,8 +3534,16 @@ class SessionManager:
         return tuple(self._restore_failed)
 
     def message_restore_pending(self, name: str) -> bool:
-        """Keep staged recipients on the same FIFO as the first wake message."""
-        return self.is_waking(name) or name in self._wake_messages
+        """Keep staged recipients on the same FIFO as the first wake message.
+
+        Not ``is_waking``: that also counts the queued wake task, which is
+        still the task flushing these very messages. While it ran, the flush
+        read restore-pending and ``queue_delivery`` sent the message back to
+        ``queue_message``, where the task's ``finally`` dropped it
+        (claunch-rsq1x). Only the relaunch in flight or a non-empty staged
+        FIFO is a restore.
+        """
+        return name in self._waking or name in self._wake_messages
 
     def bind_loop(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
         """Remember the loop this daemon runs on (see ``_daemon_loop``).
@@ -3584,6 +3597,10 @@ class SessionManager:
                     return
                 # No await between removing the restore FIFO and transferring
                 # it to the live FIFO: incoming calls cannot overtake it.
+                # The queue_delivery loop below must stay await-free too
+                # (claunch-rsq1x): another message arriving meanwhile takes
+                # the direct path in queue_message and has to land behind
+                # these blocks in the session's FIFO.
                 messages = self._wake_messages.pop(name, [])
                 if not messages:
                     return
@@ -3673,6 +3690,8 @@ class SessionManager:
             # waits it out); only a bare wake is skipped inside the wait.
             if getattr(session, "held_at", None) or self.message_restore_pending(name):
                 return self.queue_message(name, deliver, by=by)
+            # A live session has nothing to wake: callers try it directly first
+            # or gate on held/exited. False here means no wake was scheduled.
             return False
         if self._memory_backing_off(name, by):
             return False
