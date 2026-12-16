@@ -78,13 +78,24 @@ SHALLOW_ENTRIES = 1000
 UNPUSHED, NO_REPO = "unpushed", "no_repo"
 
 
-def _linked_worktree(directory: str) -> bool:
+def _same(a: str, b: str) -> bool:
+    """Two paths as written, compared without resolving a link."""
+    def key(p: str) -> str:
+        return os.path.normcase(os.path.normpath(os.path.abspath(p)))
+    return key(a) == key(b)
+
+
+def _linked_worktree(directory: str, here: bool = True) -> bool:
     """``directory`` is a linked worktree ``git worktree add`` made: its
-    ``.git`` is a file (not a link) naming ``gitdir: <admin>``, and that
-    admin directory holds a ``commondir`` file. A submodule checkout's admin
-    (``<repo>/.git/modules/<name>``) has none, and a ``gitdir:`` file whose
-    admin is gone names no repository: both are ordinary files of the tree
-    (claunch-t9ska.17 review, s1433-bl (f)(g))."""
+    ``.git`` is a file (not a link) naming ``gitdir: <admin>``, that admin
+    directory holds a ``commondir`` file, and -- ``here`` -- the admin's own
+    ``gitdir`` file names this directory's ``.git`` (compared as written,
+    no link resolved). A submodule checkout's admin
+    (``<repo>/.git/modules/<name>``) has no ``commondir``, and a ``gitdir:``
+    file whose admin is gone names no repository: both are ordinary files of
+    the tree (claunch-t9ska.17 review, s1433-bl (f)(g)). ``here=False`` is
+    for a tree moved away from where git registered it (the trash): the
+    back reference cannot match there, the admin still says it is one."""
     dotgit = os.path.join(directory, ".git")
     if links.classify(dotgit) != links.FILE:
         return False
@@ -100,7 +111,17 @@ def _linked_worktree(directory: str) -> bool:
         return False
     if not os.path.isabs(admin):
         admin = os.path.join(directory, admin)
-    return links.classify(os.path.join(admin, "commondir")) == links.FILE
+    if links.classify(os.path.join(admin, "commondir")) != links.FILE:
+        return False
+    if not here:
+        return True
+    try:
+        with open(os.path.join(admin, "gitdir"), "r", encoding="utf-8",
+                  errors="replace") as fh:
+            back = fh.read(4096).strip()
+    except OSError:
+        return False
+    return bool(back) and _same(back, dotgit)
 
 
 def may_hold_worktree(top) -> bool:
@@ -132,15 +153,15 @@ def may_hold_worktree(top) -> bool:
     return False
 
 
-def find_worktrees(top) -> list:
+def find_worktrees(top, here: bool = True) -> list:
     """Every linked worktree under ``top`` (``top`` included; see
-    :func:`_linked_worktree`), found without following a link and without
-    descending into one it found."""
+    :func:`_linked_worktree`, ``here`` passed on), found without following
+    a link and without descending into one it found."""
     found = []
     stack = [os.fspath(top)]
     while stack:
         directory = stack.pop()
-        if _linked_worktree(directory):
+        if _linked_worktree(directory, here):
             found.append(directory)
             continue
         try:
@@ -214,6 +235,34 @@ def remove_worktrees(top, session: str) -> list:
     return kept
 
 
+#: Beside the kept tree's own files: the paths of the last notice it caused.
+NOTICE_MARK = "kept-tree-notice.txt"
+
+
+def kept_digest(kept: list) -> str:
+    import hashlib
+
+    return hashlib.sha1("\n".join(sorted(r["path"] for r in kept)).encode()).hexdigest()[:12]
+
+
+def first_notice(top, kept: list) -> bool:
+    """Whether ``kept`` is news for the tree ``top``: not the set its last
+    notice named (``top/NOTICE_MARK``). Records it when it is. A mark that
+    cannot be written lets the notice go (a repeat over a silence)."""
+    mark = Path(top) / NOTICE_MARK
+    digest = kept_digest(kept)
+    try:
+        if mark.read_text(encoding="utf-8").strip() == digest:
+            return False
+    except OSError:
+        pass
+    try:
+        mark.write_text(digest + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return True
+
+
 def notice_text(name: str, how: str, kept: list) -> str:
     """The notice for a person: which worktrees kept ``name``'s directory
     and why, at most five listed."""
@@ -234,15 +283,12 @@ def notice_hook(app):
     notice card for the user on the session's own thread list -- the
     recipients :mod:`hold_until_clock` and :mod:`lease_clock` use. One notice
     per session and set of kept paths (the thread ``ref``)."""
-    import hashlib
-
     def hook(name: str, how: str, kept: list) -> None:
         from ..threads import store as thread_store
 
         manager = app["manager"]
         text = notice_text(name, how, kept)
-        digest = hashlib.sha1("\n".join(sorted(r["path"] for r in kept)).encode()).hexdigest()[:12]
-        ref = f"session-tree-kept:{name}:{digest}"
+        ref = f"session-tree-kept:{name}:{kept_digest(kept)}"
         parent = ""
         try:
             parent = str(getattr(manager.get(name).sdef, "parent", None) or "")

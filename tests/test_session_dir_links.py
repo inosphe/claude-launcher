@@ -674,3 +674,61 @@ def test_a_gitdir_file_naming_no_repository_goes_with_the_tree(home, tmp_path):
     left.mkdir(parents=True)
     (left / ".git").write_text("gitdir: ../../nowhere\n", encoding="utf-8")
     assert [p.name for p in sweep_sessions_trash(pid=999999)] == ["old.1.2"]
+
+
+def test_a_copy_whose_admin_names_another_directory_is_no_worktree(home, tmp_path):
+    """The admin's ``gitdir`` must name this directory's ``.git``: a copy of
+    a registered worktree's ``.git`` file elsewhere (same admin, back
+    reference pointing at the original) is an ordinary file of the tree, and
+    the original stays registered with its files."""
+    import shutil as _shutil  # copying a file in the test, not deleting
+
+    from claude_launcher.daemon import paths, tree_delete
+
+    repo = _repo_with_remote(tmp_path)
+    original = _scope_worktree(repo, tmp_path / "works" / "orig", owner="sz")
+    mgr = _manager()
+    _dead(mgr, "sz")
+    copy = _scratch("sz") / "copy"
+    copy.mkdir()
+    _shutil.copyfile(original / ".git", copy / ".git")
+    assert tree_delete.find_worktrees(paths.session_dir("sz")) == []
+
+    mgr.archive("sz")
+
+    assert not paths.session_dir("sz").exists()
+    assert _registered(repo, original) and (original / "README").exists()
+
+
+def test_a_second_archive_of_the_same_kept_tree_sends_no_second_notice(home, tmp_path):
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "sz")
+    _scope_worktree(repo, _scratch("sz") / "scope-a", owner="sz", dirty=True)
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+    mgr.archive("sz")
+
+    assert len(seen) == 1
+
+
+def test_the_trash_sweep_leaves_a_worktree_moved_there_with_its_session(home, tmp_path):
+    """A daemon that moved a session directory to the trash before this
+    change parted its worktree from its registration: the back reference no
+    longer matches, the admin still names a worktree -- left for a person."""
+    import os as _os
+
+    from claude_launcher.daemon import paths
+    from claude_launcher.daemon.manager import sweep_sessions_trash
+
+    repo = _repo_with_remote(tmp_path)
+    wt = _scope_worktree(repo, _scratch("old") / "scope-a", owner="old")
+    trash = paths.sessions_trash_root()
+    trash.mkdir(parents=True, exist_ok=True)
+    moved = trash / "old.1.2"
+    _os.replace(paths.session_dir("old"), moved)
+
+    assert sweep_sessions_trash(pid=999999) == []
+    assert (moved / "scratch" / "scope-a" / "README").exists()
+    assert not wt.exists()

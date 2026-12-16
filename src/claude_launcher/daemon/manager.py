@@ -258,8 +258,9 @@ def sweep_sessions_trash(pid: Optional[int] = None) -> list[Path]:
             continue
         # A worktree moved here with its session directory no longer matches
         # its git registration: no removal can judge it, so the tree stays
-        # for a person (claunch-t9ska.17).
-        holding = tree_delete.find_worktrees(entry) \
+        # for a person (claunch-t9ska.17). here=False: a moved worktree's
+        # admin still names its old place, so only commondir is asked.
+        holding = tree_delete.find_worktrees(entry, here=False) \
             if links.classify(entry) == links.DIR else []
         if holding:
             log.warning("archive: %s in the trash holds %d worktree(s), left for a "
@@ -4612,6 +4613,10 @@ class SessionManager:
         if session is not None:
             self.events.record(session, "session_tree_kept",
                                "세션 디렉터리에 남은 worktree", how=how, kept=kept)
+        # One notice per set of kept paths: the directory stays with them, so
+        # the mark beside it makes a second archive of the same tree quiet.
+        if not tree_delete.first_notice(paths.session_dir(name), kept):
+            return
         for hook in list(self.kept_tree_hooks):
             try:
                 hook(name, how, kept)
