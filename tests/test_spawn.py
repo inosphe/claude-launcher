@@ -1778,3 +1778,21 @@ def test_child_window_keepwarm_travels_only_when_asked():
     assert child["window_keepwarm"] is True
     with pytest.raises(ValueError, match="window_keepwarm"):
         spawn.check(_policy(), {"window_keepwarm": "maybe"}, parent=PARENT, depth=0)
+
+
+def test_child_auto_key_switch_reads_on_off():
+    # claunch-2qrdr: bool("false") is True, so a string from an HTTP body
+    # turned the switch on. Read it the way window_keepwarm is read.
+    assert "auto_key_switch" not in spawn.check(_policy(), {}, parent=PARENT, depth=0)
+    for value, expected in ((True, True), (False, False), ("on", True), ("true", True)):
+        child = spawn.check(
+            _policy(), {"auto_key_switch": value}, parent=PARENT, depth=0
+        )
+        assert child["auto_key_switch"] is expected, value
+    for text in ("off", "false", "0", "no"):
+        child = spawn.check(
+            _policy(), {"auto_key_switch": text}, parent=PARENT, depth=0
+        )
+        assert child["auto_key_switch"] is False, text
+    with pytest.raises(ValueError, match="auto_key_switch"):
+        spawn.check(_policy(), {"auto_key_switch": "maybe"}, parent=PARENT, depth=0)
