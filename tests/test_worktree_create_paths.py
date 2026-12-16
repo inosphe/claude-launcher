@@ -243,6 +243,45 @@ def test_create_refuses_an_existing_name_unless_reuse(repo, capsys):
     assert (got["path"], got["created"]) == (first, False)
 
 
+def test_create_refuses_an_existing_branch_before_making_anything(repo, capsys):
+    """An existing branch would be checked out at its own tip with --start
+    ignored, where `git worktree add -b` refused: refused, nothing made."""
+    from claude_launcher import cli_worktree
+
+    git("branch", "old-stack", cwd=repo)
+    before = git("worktree", "list", "--porcelain", cwd=repo)
+    assert _create(repo, "old-stack", start="master") == cli_worktree.EXIT_REFUSED
+    assert "branch old-stack already exists" in capsys.readouterr().err
+    assert _create(repo, "elsewhere", branch="old-stack") == cli_worktree.EXIT_REFUSED
+    assert "branch old-stack already exists" in capsys.readouterr().err
+    assert git("worktree", "list", "--porcelain", cwd=repo) == before
+    assert not worktree.checkout_path(repo, "old-stack").exists()
+    assert not worktree.checkout_path(repo, "elsewhere").exists()
+
+
+def test_create_reuse_returns_an_existing_branch_and_says_so(repo, capsys):
+    from claude_launcher import cli_worktree
+
+    git("branch", "resume-me", cwd=repo)
+    tip = git("rev-parse", "resume-me", cwd=repo)
+    assert _create(repo, "resume-me", reuse=True) == cli_worktree.EXIT_OK
+    got = _answer(capsys)
+    assert (got["created"], got["reused_branch"]) == (True, True)
+    assert git("rev-parse", "HEAD", cwd=got["path"]) == tip
+    assert _create(repo, "fresh") == cli_worktree.EXIT_OK
+    assert _answer(capsys)["reused_branch"] is False
+
+
+def test_create_detached_ignores_a_branch_of_the_same_name(repo, capsys):
+    from claude_launcher import cli_worktree
+
+    git("branch", "same", cwd=repo)
+    head = git("rev-parse", "HEAD", cwd=repo)
+    assert _create(repo, "same", detach=True, start=head) == cli_worktree.EXIT_OK
+    got = _answer(capsys)
+    assert (got["detached"], got["reused_branch"]) == (True, False)
+
+
 def test_create_detached_and_plain(repo, tmp_path, capsys):
     from claude_launcher import cli_worktree
 

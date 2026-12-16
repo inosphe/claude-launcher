@@ -629,11 +629,29 @@ def _cmd_create(args: argparse.Namespace) -> int:
     ``temp`` is not offered: its record names the process that made it, and
     this process ends at once, so the next temp creation would reap it.
     An existing checkout of that name is refused unless ``--reuse``: an agent
-    asking for a new checkout must not be handed someone's work."""
+    asking for a new checkout must not be handed someone's work. So is an
+    existing branch (``-b`` or the name, without ``--detach``):
+    :func:`worktree.create` checks it out at its own tip and ignores
+    ``--start``, where ``git worktree add -b`` refused -- the canonicals ask
+    for a branch cut from their base (claunch-t9ska.5 review). The check runs
+    before anything is made; the answer's ``reused_branch`` says which."""
     root = worktree_mod.repo_root(os.path.abspath(args.repo or os.getcwd()))
     if root is None:
         print(f"{args.repo or os.getcwd()}: not inside a repository", file=sys.stderr)
         return EXIT_REFUSED
+    reused_branch = False
+    if not args.detach:
+        try:
+            branch_name = worktree_mod.validate_name(args.branch or args.name)
+        except worktree_mod.WorktreeError as exc:
+            print(f"{args.name}: {exc}", file=sys.stderr)
+            return EXIT_REFUSED
+        reused_branch = worktree_mod._branch_exists(root, branch_name)
+        if reused_branch and not args.reuse:
+            print(f"{args.name}: branch {branch_name} already exists (it would be checked "
+                  "out at its own tip and --start ignored; pick another branch, or pass "
+                  "--reuse to return to it)", file=sys.stderr)
+            return EXIT_REFUSED
     try:
         made = worktree_mod.create(
             root, args.name, start=args.start or "", detach=args.detach,
@@ -646,7 +664,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
     answer = {
         "path": str(made.path), "name": made.name,
         "branch": "" if args.detach else made.branch, "detached": bool(args.detach),
-        "created": made.created, "mode": made.create_mode,
+        "created": made.created, "reused_branch": reused_branch, "mode": made.create_mode,
         "owner": worktree_mod.creation_summary(made.path).get("owner", ""),
     }
     if not made.created and not args.reuse:
@@ -773,8 +791,9 @@ def register(sub) -> None:
             "it is made (clone: block, create: hook, or git), it goes under the "
             "repository's worktrees directory (no path argument, I15) and gets a "
             "creation record owned by $CLAUNCH_SESSION (no owner outside a "
-            "session). An existing checkout of that name is refused unless "
-            "--reuse. Exit 0 made (or reused), 1 refused."
+            "session). An existing checkout of that name, or an existing branch "
+            "(it would stay at its own tip and --start would not apply), is "
+            "refused unless --reuse. Exit 0 made (or reused), 1 refused."
         ),
     )
     p_create.add_argument("name", help="the checkout's directory name (and its branch "
@@ -792,9 +811,12 @@ def register(sub) -> None:
              "rebase). It says what this checkout is for; it does not change or "
              "override the repository's worktree.yaml (I5)")
     p_create.add_argument("--reuse", action="store_true",
-                          help="return an existing checkout of that name instead of refusing")
+                          help="return an existing checkout or branch of that name instead "
+                          "of refusing (an existing branch stays at its own tip; --start "
+                          "is not applied)")
     p_create.add_argument("--json", action="store_true",
-                          help="dump the answer (path, branch, created, mode, owner) as JSON")
+                          help="dump the answer (path, branch, created, reused_branch, mode, "
+                          "owner) as JSON")
     p_create.set_defaults(func=_cmd_create)
 
     p_remove = wsub.add_parser(
