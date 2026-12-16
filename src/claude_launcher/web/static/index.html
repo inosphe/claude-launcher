@@ -725,11 +725,14 @@
               aria-pressed="false"
               title="pin this session as a tab">📌</button>
       <span id="term-status" class="badge"></span>
-      <!-- This session's latest throughput through the metering shim
-           (tokens/s of the last answer), from the same record the rail row
-           and the card show. Hidden for a session that has none (the OAuth
-           routes never go through the shim). -->
+      <!-- This session's aggregated throughput through the metering shim
+           (tokens/s over the cumulative window), from the same summary the
+           rail row and the card show. Hidden for a session that has none
+           (the OAuth routes never go through the shim). The state word
+           (waiting/working/waiting for input/idle) is its own badge beside
+           it, so the rate stays visible while the state changes. -->
       <span id="term-tps" class="badge tps hidden"></span>
+      <span id="term-tps-state" class="badge tps-state hidden"></span>
       <!-- The reminder controls, framed as one group: the countdown/switch
            and the skip beside it act on the same clock, and loose in a row
            of a dozen chips they read as two unrelated widgets. The frame

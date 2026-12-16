@@ -136,7 +136,7 @@ window.renders = 0;
 function renderTermTps() {
   window.renders++;
   const overlay = document.getElementById("term-tps-overlay");
-  const lastBox = el("div", "term-tps-last");
+  const lastBox = el("div", "term-tps-rate");
   lastBox.appendChild(el("span", "term-tps-big", "42 tok/s"));
   lastBox.appendChild(el("span", "term-tps-small", "last call 3s ago"));
   const usageBox = el("div", "term-usage");
@@ -192,7 +192,7 @@ renderTermTps();
       const chartBox = document.querySelector("#term-tps-overlay .term-series");
       const style = getComputedStyle(chartBox);
       return {
-        line: box("#term-tps-overlay .term-tps-last").toJSON(),
+        line: box("#term-tps-overlay .term-tps-rate").toJSON(),
         chart: box("#term-tps-overlay .term-series-chart").toJSON(),
         cursor: style.cursor,
         background: style.backgroundColor,

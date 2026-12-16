@@ -12345,24 +12345,87 @@ function tpsCacheText(t, compact) {
    read from the cache arrive with its usage at the end, so the only share
    known then is the previous call's, and on the line that says "≈42 tok/s"
    it would read as this call's. */
+function tpsRateInfo(t) {
+  if (!t) return null;
+  const l = t.live;
+  /* The live board's rate is the cumulative window estimate over the calls
+     active inside it (claunch-7tehu). While a call is in flight and has
+     produced tokens it is the current aggregate. */
+  if (l && Number.isFinite(l.rate) && l.rate > 0) {
+    return { value: l.rate, estimated: true };
+  }
+  /* The daemon's finished-call aggregate over the same 30-second window
+     (tps_window), for a session between calls or one the live file no longer
+     describes. */
+  if (Number.isFinite(t.tps_window) && t.tps_window > 0) {
+    return { value: t.tps_window, estimated: false };
+  }
+  /* A payload from a daemon that predates the window aggregate: fall back to
+     the last call's rate the row already carried. */
+  if (!t.idle && t.counted && Number.isFinite(t.tps) && t.tps > 0) {
+    return { value: t.tps, estimated: false };
+  }
+  return null;
+}
+
+/* The rate half of the glance: the aggregated tokens/s (with its latency,
+   average and cache share where they fit), never the state words. State --
+   waiting, working, waiting for input, idle -- lives in tpsStateText and is
+   drawn in its own area, so the rate stays visible while the state changes
+   (claunch-7tehu). */
 function tpsText(t, compact) {
   if (!t) return "";
   const err = typeof tpsErrorText === "function" ? tpsErrorText(t) : "";
-  const live = typeof tpsLiveText === "function" ? tpsLiveText(t.live, t, compact) : "";
+  const info = typeof tpsRateInfo === "function" ? tpsRateInfo(t) : null;
   /* Only this session's own reading (claunch-waakh): the shim's other
      sessions are not drawn here. Their totals made this line -- the rail's
      and the card chip's -- as wide as the number of peers on the shim
      ("≈0.0 tok/s · ×8 (1+1+1+1+1+1+1+1) Σ≈530 avg≈66.2"). The session's own
      subagent calls are already in these figures: they run under this
      session's name on the shim. */
-  if (live) return err ? `${err} · ${live}` : live;
-  if (t.idle) return "idle";
-  if (!t.counted || !Number.isFinite(t.tps)) return err || "tps ?";
+  if (!info) {
+    if (err) return err;
+    if (t.idle || (t.live && t.live.state === "waiting")) return "";
+    return "tps ?";
+  }
+  const base = `${info.estimated ? "≈" : ""}${tpsFmt(info.value)} tok/s`;
+  if (info.estimated) return err ? `${err} · ${base}` : base;
+  if (t.idle) return err ? `${err} · ${base}` : base;
   const lat = tpsLatencyText(t);
   const avg = typeof tpsAvgLatencyText === "function" ? tpsAvgLatencyText(t) : "";
   const cache = typeof tpsCacheText === "function" ? tpsCacheText(t, compact) : "";
-  return `${tpsFmt(t.tps)} tok/s` + (err ? ` · ${err}` : "") + (lat ? ` · ${lat}` : "") +
+  return base + (err ? ` · ${err}` : "") + (lat ? ` · ${lat}` : "") +
     (avg ? ` · ${avg}` : "") + (cache ? ` · ${cache}` : "");
+}
+
+/* The state half of the glance: waiting / working / waiting for input / idle
+   / streaming, drawn separately from the aggregated rate (claunch-7tehu).
+   The precedence is the one the overlay already used: an input prompt
+   outranks both, an endpoint wait outranks local work, local work outranks
+   idle, and a quiet session with no live view reads idle from its summary. */
+function tpsStateText(s, t, compact) {
+  if (!t) return "";
+  const awaiting = typeof tpsAwaiting === "function" ? tpsAwaiting(s) : null;
+  if (awaiting) return awaiting.text;
+  const l = t.live;
+  if (l) {
+    if (l.state === "waiting") {
+      return typeof tpsLiveText === "function" ? tpsLiveText(l, t, compact) : "waiting";
+    }
+    if (l.state === "streaming") return "streaming";
+    if (l.state === "idle") {
+      if (s && s.status === "busy") {
+        return typeof tpsWorkingText === "function" ? tpsWorkingText(s) : "working";
+      }
+      return "idle";
+    }
+  }
+  if (s && s.status === "busy") {
+    return typeof tpsWorkingText === "function" ? tpsWorkingText(s) : "working";
+  }
+  if (t.idle) return "idle";
+  if (s && s.status === "idle") return "idle";
+  return "";
 }
 
 /* How the last call failed, when it did (claunch-waakh.1).
@@ -12654,20 +12717,28 @@ function tpsRailLine(s) {
   /* Compact: the row is 260px by default, and a spelled-out "cache 97%"
      beside the rate, the latency and the age does not fit (see tpsText). */
   const num = el("span", "rail-tps", tpsText(t, true));
+  const state = typeof tpsStateText === "function" ? tpsStateText(s, t, true) : "";
   const age = tpsAgeSecs(t);
   line.append(el("span", "rail-tps-bolt", "⚡"), num);
+  /* The state word is its own span, beside the rate rather than inside it:
+     the aggregated rate keeps its place while the state changes. */
+  if (state) line.appendChild(el("span", "rail-tps-state", state));
   if (age !== null) line.appendChild(el("span", "rail-tps-age", fmtAge(age) + " ago"));
   line.title = tpsTooltip(t);
   return line;
 }
 
-/* The chip on an open card's head, beside the context chip. */
+/* The chip on an open card's head, beside the context chip. Two areas: the
+   aggregated rate and, when there is one, the state word. */
 function tpsChip(name) {
   const s = sessionsCache.find((x) => x.name === name);
   const t = s && s.tps;
   if (!t) return null;
   const errCls = typeof tpsErrorClass === "function" ? tpsErrorClass(t) : "";
-  const chip = el("span", "sess-brief-tps" + tpsStaleClass(t) + errCls, tpsText(t, true));
+  const chip = el("span", "sess-brief-tps" + tpsStaleClass(t) + errCls);
+  chip.appendChild(el("span", "sess-brief-tps-rate", tpsText(t, true)));
+  const state = typeof tpsStateText === "function" ? tpsStateText(s, t, true) : "";
+  if (state) chip.appendChild(el("span", "sess-brief-tps-state", state));
   chip.title = tpsTooltip(t);
   return chip;
 }
@@ -13428,20 +13499,33 @@ function termUsageParts(data, now = Date.now()) {
 
 function renderTermTps() {
   const badge = $("term-tps");
+  const stateBadge = $("term-tps-state");
   const overlay = $("term-tps-overlay");
   const s = currentName ? sessionsCache.find((x) => x.name === currentName) : null;
   // Guarded like the callers of this function: the node harnesses slice it
   // without the live-view half.
   const t = typeof termTpsReading === "function" ? termTpsReading(s) : (s && s.tps) || null;
   if (overlay && typeof ensureTermLivePoll === "function") ensureTermLivePoll();
+  const rateText = t && typeof tpsText === "function" ? tpsText(t) : "";
+  const stateText = t && typeof tpsStateText === "function" ? tpsStateText(s, t) : "";
+  const errCls = t && typeof tpsErrorClass === "function" ? tpsErrorClass(t) : "";
   if (badge) {
-    badge.classList.toggle("hidden", !t);
-    if (t) {
-      const text = tpsText(t);
-      if (badge.textContent !== text) badge.textContent = text;
-      const errCls = typeof tpsErrorClass === "function" ? tpsErrorClass(t) : "";
+    badge.classList.toggle("hidden", !t || !rateText);
+    if (t && rateText) {
+      if (badge.textContent !== rateText) badge.textContent = rateText;
       badge.className = "badge tps" + tpsStaleClass(t) + errCls;
       badge.title = tpsTooltip(t);
+    }
+  }
+  /* The state word sits in its own badge beside the rate (claunch-7tehu), so
+     the rate stays visible while waiting, working, awaiting input or idle. */
+  if (stateBadge) {
+    stateBadge.classList.toggle("hidden", !t || !stateText);
+    if (t && stateText) {
+      if (stateBadge.textContent !== stateText) stateBadge.textContent = stateText;
+      stateBadge.className = "badge tps-state" + tpsStaleClass(t);
+      const awaiting = typeof tpsAwaiting === "function" ? tpsAwaiting(s) : null;
+      stateBadge.title = awaiting ? awaiting.title : tpsTooltip(t);
     }
   }
   if (overlay) {
@@ -13464,65 +13548,35 @@ function renderTermTps() {
     const avgLat = t && !t.idle && typeof tpsAvgLatencyText === "function" ? tpsAvgLatencyText(t) : "";
     const cache = t && !t.idle && typeof tpsCacheText === "function" ? tpsCacheText(t, false) : "";
     const age = t && tpsAgeSecs(t) !== null ? fmtAge(tpsAgeSecs(t)) + " ago" : "";
-    /* Why the last call failed, when it did (claunch-waakh.1). It rides in
-       the lower area: the `big` line of the non-live layout already carries
-       it for an uncounted answer (tpsText), so it is named there only when
-       the rate took that place. */
+    /* Why the last call failed, when it did (claunch-waakh.1). */
     const err = t && typeof tpsErrorText === "function" ? tpsErrorText(t) : "";
-    const rateShown = !!(t && !t.idle && t.counted && Number.isFinite(t.tps));
-    const errCls = t && typeof tpsErrorClass === "function" ? tpsErrorClass(t) : "";
-    /* What the big line means when no rate is being drawn (claunch-i6xl2.1).
-       The shim's live board knows only its own calls: "idle" there means no
-       call is out, not that the harness has nothing to do. A turn running a
-       local tool (bash, a build, a test run) has no call in flight for
-       minutes, and read as "idle" -- the same word a session waiting for a
-       prompt gets. `status` is the harness turn signal, so the two are read
-       together: a call out is the endpoint's wait, no call but busy is local
-       work, neither is idle. */
-    const liveCall = !!(t && t.live &&
-      (t.live.state === "waiting" || t.live.state === "streaming"));
-    const working = !liveCall && !!(s && s.status === "busy");
-    /* How long that local work has run (claunch-xzaza), from the session's
-       last non-animated screen change: "working" alone cannot say whether a
-       session is mid-build or parked, and the length of the park is the part
-       a reader acts on. Guarded like the rest of this builder -- the node
-       harnesses slice it without the helper. */
-    const workingText = typeof tpsWorkingText === "function" ? tpsWorkingText(s) : "working";
-    /* A prompt waiting for a keystroke outranks both readings above: the
+    const info = t && typeof tpsRateInfo === "function" ? tpsRateInfo(t) : null;
+    const speed = info ? `${info.estimated ? "≈" : ""}${tpsFmt(info.value)} tok/s` : "";
+    /* A prompt waiting for a keystroke outranks every other reading: the
        session has a call out (the tool request it is asking about) and reads
-       busy by the turn signal, yet it moves for nobody but its person. Named
-       first so the tool-request wait is not drawn as a provider stall. */
+       busy by the turn signal, yet it moves for nobody but its person. */
     const awaitingText = typeof tpsAwaiting === "function" ? tpsAwaiting(s) : null;
     let parts = null;
     if (show && !t) {
-      parts = { live: false, usageOnly: true, cls: "term-tps-overlay" };
-    } else if (show && t.live && typeof tpsSparkline === "function") {
-      /* Live: the state and its chart on top, the last finished call under
-         them in its own area. */
-      const l = t.live;
-      const model = l.model || t.model;
-      parts = {
-        live: true,
-        cls: "term-tps-overlay" + tpsStaleClass(t) + errCls,
-        big: awaitingText ? awaitingText.text : (working ? workingText : tpsLiveText(l, t)),
-        series: Array.isArray(l.series) ? l.series : [],
-        when: [model ? modelShort(model) : "",
-          rateShown ? `last ${tpsFmt(t.tps)} tok/s` : "",
-          err, age].filter(Boolean).join(" · "),
-        metrics: [lastLat, avgLat, cache].filter(Boolean).join(" · "),
-        title: awaitingText ? awaitingText.title : "",
-      };
+      parts = { usageOnly: true, cls: "term-tps-overlay" };
     } else if (show) {
+      /* Two areas (claunch-7tehu): the aggregated rate (big, its chart, the
+         last call's metrics) and the state word in its own block. The rate
+         stays on screen whichever state the session is in; a session with no
+         rate yet keeps only the state block. */
+      const l = t.live;
+      const model = (l && l.model) || t.model;
+      const series = l && Array.isArray(l.series) ? l.series : [];
       parts = {
-        live: false,
         cls: "term-tps-overlay" + tpsStaleClass(t) + errCls,
-        big: awaitingText ? awaitingText.text : (working ? workingText : (rateShown ? `${tpsFmt(t.tps)} tok/s` : tpsText(t))),
-        when: [t.model ? modelShort(t.model) : "",
-          working && rateShown ? `last ${tpsFmt(t.tps)} tok/s` : "",
-          rateShown ? err : "", age]
+        big: speed || err,
+        when: [model ? modelShort(model) : "", speed ? err : "", age]
           .filter(Boolean).join(" · "),
         metrics: [lastLat, avgLat, cache].filter(Boolean).join(" · "),
-        title: awaitingText ? awaitingText.title : tpsTooltip(t),
+        state: stateText,
+        series,
+        title: (l ? (awaitingText ? awaitingText.title : "")
+          : (awaitingText ? awaitingText.title : tpsTooltip(t))),
       };
     }
     if (parts && usage) parts.usage = usage;
@@ -13547,16 +13601,10 @@ function renderTermTps() {
     if (parts && overlay._tpsKey !== key) {
       overlay._tpsKey = key;
       overlay.className = parts.cls;
-      /* Two stacked areas: what is running now, and how the last finished
-         call went. They answer different questions and are read at different
-         moments, so they are two blocks rather than one run-on line -- and
-         the divider between them is drawn only when both have something to
-         say (a session with nothing in flight keeps the second area alone).
-         A session whose live file exists but has no finished call yet has
-         nothing for the second area either: it would be a divider with no
-         line under it, so the area is not built at all (claunch-k196e.3).
-         The non-live branch always has `big` for it, so only the live one
-         can come up empty. */
+      /* Two areas (claunch-7tehu): the aggregated rate block and the state
+         block are separate, so the rate keeps its place while waiting,
+         working, awaiting input or idle. The divider between them is drawn
+         only when both exist. */
       const usageBox = parts.usage ? el("div", "term-usage") : null;
       if (usageBox) {
         usageBox.title = parts.usage.title;
@@ -13579,33 +13627,22 @@ function renderTermTps() {
         overlay.title = parts.usage.title;
         return;
       }
-      const lastHas = !parts.live || !!(parts.when || parts.metrics);
-      const lastBox = lastHas ? el("div", "term-tps-last") : null;
-      if (lastBox) {
-        if (!parts.live) lastBox.appendChild(el("span", "term-tps-big", parts.big));
-        if (parts.when) lastBox.appendChild(el("span", "term-tps-small term-tps-when", parts.when));
-        if (parts.metrics) {
-          lastBox.appendChild(el("span", "term-tps-small term-tps-metrics", parts.metrics));
+      const rateHas = !!(parts.big || (parts.series && parts.series.length) || parts.when || parts.metrics);
+      const rateBox = rateHas ? el("div", "term-tps-rate") : null;
+      if (rateBox) {
+        if (parts.big) rateBox.appendChild(el("span", "term-tps-big", parts.big));
+        if (parts.series && parts.series.length && typeof tpsSparkline === "function") {
+          rateBox.appendChild(tpsSparkline(parts.series));
         }
+        if (parts.when) rateBox.appendChild(el("span", "term-tps-small term-tps-when", parts.when));
+        if (parts.metrics) rateBox.appendChild(el("span", "term-tps-small term-tps-metrics", parts.metrics));
       }
-      if (parts.live) {
-        const liveBox = el("div", "term-tps-live");
-        liveBox.appendChild(el("span", "term-tps-big", parts.big));
-        liveBox.appendChild(tpsSparkline(parts.series));
-        overlay.replaceChildren(...[liveBox, lastBox, usageBox, chart].filter(Boolean));
-        /* The live branch used to set no tooltip at all. It is now set from
-           `parts.title` every pass, empty included: a prompt that was
-           answered leaves this branch with no title, and a stale one would
-           keep saying "waiting for a keystroke" beside an `idle` big line
-           (peer review, claunch-xzaza.1). The else branch below already
-           cleared its own the same way. */
-        overlay.title = parts.title || "";
-      } else {
-        overlay.replaceChildren(...[lastBox, usageBox, chart].filter(Boolean));
-        overlay.title = parts.title
-          ? (parts.usage ? `${parts.title}\n\n${parts.usage.title}` : parts.title)
-          : "";
-      }
+      const stateBox = parts.state ? el("div", "term-tps-state") : null;
+      if (stateBox) stateBox.appendChild(el("span", "term-tps-state-text", parts.state));
+      overlay.replaceChildren(...[rateBox, stateBox, usageBox, chart].filter(Boolean));
+      overlay.title = parts.title
+        ? (parts.usage && !(t && t.live) ? `${parts.title}\n\n${parts.usage.title}` : parts.title)
+        : "";
     }
   }
 }

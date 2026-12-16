@@ -219,9 +219,9 @@ html[data-theme="light"] #term-tps-overlay .term-series-legend { color: var(--te
 html[data-theme="light"] #term-tps-overlay .term-usage-item.mid { color: var(--term-tps); }
 html[data-theme="light"] #term-tps-overlay .term-usage-item.high { color: var(--term-tps-err); }
 html[data-theme="light"] #term-tps-overlay.idle .term-tps-chart polyline { stroke: var(--term-line-idle); }
-html[data-theme="light"] #term-tps-overlay .term-tps-live + .term-tps-last,
-html[data-theme="light"] #term-tps-overlay .term-tps-live + .term-usage,
-html[data-theme="light"] #term-tps-overlay .term-tps-last + .term-usage,
+html[data-theme="light"] #term-tps-overlay .term-tps-rate + .term-tps-state,
+html[data-theme="light"] #term-tps-overlay .term-tps-rate + .term-usage,
+html[data-theme="light"] #term-tps-overlay .term-tps-state + .term-usage,
 html[data-theme="light"] #term-tps-overlay .term-series-block { border-top-color: var(--term-divider); }
 html[data-theme="light"] #term-tps-overlay .term-series-compaction { stroke: var(--term-tps-err); }
 html[data-theme="light"] #term-tps-overlay .term-series-swap line { stroke: var(--term-swap); }
@@ -1935,12 +1935,18 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
   padding: 0 5px; line-height: 16px;
 }
 .sess-brief-ctx.unknown { color: #6e7681; font-style: italic; }
-/* The last call's tokens/s on the card head, beside the context chip. */
+/* The aggregated tokens/s on the card head, beside the context chip. Two
+   areas: the rate and, when there is one, the state word (claunch-7tehu). */
 .sess-brief-tps {
-  flex: none; font-family: SFMono-Regular, Consolas, monospace;
+  flex: none; display: inline-flex; align-items: baseline; gap: 4px;
+  font-family: SFMono-Regular, Consolas, monospace;
   font-size: 11px; color: #e3b341; background: #161b22;
   border: 1px solid #21262d; border-radius: 4px;
   padding: 0 5px; line-height: 16px;
+}
+.sess-brief-tps-rate { color: inherit; }
+.sess-brief-tps-state {
+  color: #8b949e; border-left: 1px solid #30363d; padding-left: 4px;
 }
 .sess-brief-tps.stale { color: #7d8590; }
 /* The same fact on the rail row itself, as the one line each row spends on
@@ -2046,6 +2052,10 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
   flex: 1 1 auto; min-width: 0; font-family: SFMono-Regular, Consolas, monospace;
   font-size: 11px; color: #c9d1d9;
 }
+/* The state word sits in its own span beside the rate (claunch-7tehu). */
+#session-list .rail-tps-state {
+  flex: none; font-size: 11px; color: #8b949e;
+}
 #session-list .rail-tps-age { flex: none; font-size: 11px; color: #7d8590; }
 #session-list .rail-tps-line.stale .rail-tps { color: #7d8590; }
 #session-list .rail-tps-line.stale .rail-tps-bolt { color: #6e7681; }
@@ -2053,8 +2063,10 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
    now, so the line reads "idle" beside the age of the last call. Dimmer
    again than a merely stale number, because it is not a number. */
 #session-list .rail-tps-line.idle .rail-tps,
+#session-list .rail-tps-line.idle .rail-tps-state,
 .sess-brief-tps.idle,
 .badge.tps.idle,
+.badge.tps-state.idle,
 #term-tps-overlay.idle { color: #6e7681; }
 /* The token-usage line under the throughput line: a stacked bar of the four
    components (fresh input, cache read, cache write, output) beside the
@@ -3587,6 +3599,14 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
   font-family: SFMono-Regular, Consolas, monospace;
 }
 .badge.tps.stale { background: #1c1f24; color: #7d8590; }
+/* The state word beside the throughput badge (claunch-7tehu): its own area,
+   so the aggregated rate stays visible while the state changes. */
+.badge.tps-state {
+  background: #161b22; color: #8b949e;
+  border: 1px solid #21262d;
+  font-family: SFMono-Regular, Consolas, monospace;
+}
+.badge.tps-state.stale { background: #1c1f24; color: #7d8590; }
 .badge.exited.paused { background: #172947; color: var(--life-paused); }
 .badge.exited.hold { background: #3a2f0b; color: var(--life-hold); }
 /* A pinned hold (claunch-oq0a8) is the one hold no automatic wake ends, so it
@@ -4116,14 +4136,15 @@ html[data-theme="light"] .term-offline-note { color: #c9d1d9; }
    other sessions are not drawn, claunch-waakh). The divider is drawn only
    when both are on screen: one area plus an empty sliver would read as a
    second thing that has nothing to say. */
-#term-tps-overlay .term-tps-live,
-#term-tps-overlay .term-tps-last {
+#term-tps-overlay .term-tps-rate,
+#term-tps-overlay .term-tps-state {
   display: flex; flex-direction: column; align-items: flex-end; gap: 1px;
 }
-#term-tps-overlay .term-tps-live + .term-tps-last {
+#term-tps-overlay .term-tps-rate + .term-tps-state {
   margin-top: 2px; padding-top: 3px;
   border-top: 1px solid rgba(139, 148, 158, 0.28);
 }
+#term-tps-overlay .term-tps-state-text { font-size: 11px; line-height: 14px; color: #c9d1d9; }
 #term-tps-overlay .term-tps-when,
 #term-tps-overlay .term-tps-metrics { white-space: nowrap; }
 /* The account's usage under the throughput (claunch-f5w4x.2), each window
@@ -4136,8 +4157,8 @@ html[data-theme="light"] .term-offline-note { color: #c9d1d9; }
 }
 #term-tps-overlay .term-usage-row { display: flex; gap: 8px; }
 #term-tps-overlay .term-usage-who { color: #c9d1d9; }
-#term-tps-overlay .term-tps-live + .term-usage,
-#term-tps-overlay .term-tps-last + .term-usage {
+#term-tps-overlay .term-tps-rate + .term-usage,
+#term-tps-overlay .term-tps-state + .term-usage {
   margin-top: 2px; padding-top: 3px;
   border-top: 1px solid rgba(139, 148, 158, 0.28);
 }
