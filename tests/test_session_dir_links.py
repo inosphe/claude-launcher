@@ -676,14 +676,15 @@ def test_a_gitdir_file_naming_no_repository_goes_with_the_tree(home, tmp_path):
     assert [p.name for p in sweep_sessions_trash(pid=999999)] == ["old.1.2"]
 
 
-def test_a_copy_whose_admin_names_another_directory_is_no_worktree(home, tmp_path):
-    """The admin's ``gitdir`` must name this directory's ``.git``: a copy of
-    a registered worktree's ``.git`` file elsewhere (same admin, back
-    reference pointing at the original) is an ordinary file of the tree, and
-    the original stays registered with its files."""
+def test_a_copy_of_a_worktrees_git_file_is_kept_by_its_back_reference(home, tmp_path):
+    """A ``.git`` file copied from a registered worktree names a real admin
+    (``commondir``), so it is a candidate; its admin names the original, so
+    the copy is kept as ``backref``. A back reference that does not match is
+    never read as "delete it" (s1433-bl @2549fa528): the directory stays,
+    with one notice, and the original keeps its files and registration."""
     import shutil as _shutil  # copying a file in the test, not deleting
 
-    from claude_launcher.daemon import paths, tree_delete
+    from claude_launcher.daemon import paths
 
     repo = _repo_with_remote(tmp_path)
     original = _scope_worktree(repo, tmp_path / "works" / "orig", owner="sz")
@@ -692,12 +693,76 @@ def test_a_copy_whose_admin_names_another_directory_is_no_worktree(home, tmp_pat
     copy = _scratch("sz") / "copy"
     copy.mkdir()
     _shutil.copyfile(original / ".git", copy / ".git")
-    assert tree_delete.find_worktrees(paths.session_dir("sz")) == []
+    (copy / "only-here.txt").write_text("unique\n", encoding="utf-8")
+    seen = _kept_spy(mgr)
 
     mgr.archive("sz")
 
-    assert not paths.session_dir("sz").exists()
+    assert (copy / "only-here.txt").read_text(encoding="utf-8") == "unique\n"
+    assert [r["code"] for r in seen[0][2]] == ["backref"]
+    assert paths.session_dir("sz").exists()
     assert _registered(repo, original) and (original / "README").exists()
+
+
+def test_a_worktree_added_through_an_ancestor_junction_is_still_found(home, tmp_path):
+    """s1433-bl @2549fa528 (1): the session tree lies under a junction and
+    the worktree was added by that path; git writes the resolved path into
+    the admin's gitdir. The worktree is still found; its back reference does
+    not match as written, so it is kept (``backref``) with its unsaved file."""
+    repo = _repo_with_remote(tmp_path)
+    real = tmp_path / "real"
+    (real / "s2" / "scratch").mkdir(parents=True)
+    alias = junction(real, tmp_path / "alias")
+    top = alias / "s2"
+    wt = _scope_worktree(repo, top / "scratch" / "via-alias", owner="s2", dirty=True)
+    mgr = _manager()
+    _dead(mgr, "s2")
+    seen = _kept_spy(mgr)
+
+    assert mgr._take_session_tree("s2", top, "archive") is False
+
+    assert (wt / "notes.txt").read_text(encoding="utf-8") == "unsaved\n"
+    assert [r["code"] for r in seen[0][2]] == ["backref"]
+    assert _registered(repo, real / "s2" / "scratch" / "via-alias")
+
+
+def test_a_clean_worktree_through_an_ancestor_junction_is_kept_too(home, tmp_path):
+    """Kept even with nothing unsaved: the judgment errs toward keeping."""
+    repo = _repo_with_remote(tmp_path)
+    real = tmp_path / "real"
+    (real / "s2" / "scratch").mkdir(parents=True)
+    alias = junction(real, tmp_path / "alias")
+    wt = _scope_worktree(repo, alias / "s2" / "scratch" / "via-alias", owner="s2")
+    mgr = _manager()
+    _dead(mgr, "s2")
+
+    assert mgr._take_session_tree("s2", alias / "s2", "archive") is False
+    assert (wt / "README").exists()
+
+
+def test_a_worktree_with_a_relative_gitdir_is_still_found(home, tmp_path):
+    """s1433-bl @2549fa528 (2): ``worktree add --relative-paths`` writes
+    relative gitdir files both ways. The worktree is found and its unsaved
+    file stays."""
+    from claude_launcher.daemon import paths
+
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "s1")
+    at = _scratch("s1") / "scope-rel"
+    done = subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "--relative-paths",
+                           "-b", "scope/rel", str(at), "master"], capture_output=True, text=True)
+    if done.returncode:
+        pytest.skip(f"git has no --relative-paths: {done.stderr.strip()}")
+    assert not os.path.isabs((at / ".git").read_text(encoding="utf-8")[len("gitdir:"):].strip())
+    (at / "notes.txt").write_text("unsaved\n", encoding="utf-8")
+    seen = _kept_spy(mgr)
+
+    mgr.archive("s1")
+
+    assert (at / "notes.txt").read_text(encoding="utf-8") == "unsaved\n"
+    assert [r["code"] for r in seen[0][2]] == ["changes"]
+    assert paths.session_dir("s1").exists()
 
 
 def test_a_second_archive_of_the_same_kept_tree_sends_no_second_notice(home, tmp_path):

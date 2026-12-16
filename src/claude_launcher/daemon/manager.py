@@ -258,9 +258,8 @@ def sweep_sessions_trash(pid: Optional[int] = None) -> list[Path]:
             continue
         # A worktree moved here with its session directory no longer matches
         # its git registration: no removal can judge it, so the tree stays
-        # for a person (claunch-t9ska.17). here=False: a moved worktree's
-        # admin still names its old place, so only commondir is asked.
-        holding = tree_delete.find_worktrees(entry, here=False) \
+        # for a person (claunch-t9ska.17).
+        holding = tree_delete.find_worktrees(entry) \
             if links.classify(entry) == links.DIR else []
         if holding:
             log.warning("archive: %s in the trash holds %d worktree(s), left for a "

@@ -75,27 +75,21 @@ SHALLOW_ENTRIES = 1000
 
 #: Why a worktree found in a session tree stayed (the ``code`` of a kept
 #: row): its own :func:`worktree_remove.remove` answer code, or one of these.
-UNPUSHED, NO_REPO = "unpushed", "no_repo"
+UNPUSHED, NO_REPO, BACKREF = "unpushed", "no_repo", "backref"
 
 
-def _same(a: str, b: str) -> bool:
-    """Two paths as written, compared without resolving a link."""
-    def key(p: str) -> str:
-        return os.path.normcase(os.path.normpath(os.path.abspath(p)))
-    return key(a) == key(b)
-
-
-def _linked_worktree(directory: str, here: bool = True) -> bool:
+def _linked_worktree(directory: str) -> bool:
     """``directory`` is a linked worktree ``git worktree add`` made: its
-    ``.git`` is a file (not a link) naming ``gitdir: <admin>``, that admin
-    directory holds a ``commondir`` file, and -- ``here`` -- the admin's own
-    ``gitdir`` file names this directory's ``.git`` (compared as written,
-    no link resolved). A submodule checkout's admin
-    (``<repo>/.git/modules/<name>``) has no ``commondir``, and a ``gitdir:``
-    file whose admin is gone names no repository: both are ordinary files of
-    the tree (claunch-t9ska.17 review, s1433-bl (f)(g)). ``here=False`` is
-    for a tree moved away from where git registered it (the trash): the
-    back reference cannot match there, the admin still says it is one."""
+    ``.git`` is a file (not a link) naming ``gitdir: <admin>``, and that
+    admin directory holds a ``commondir`` file. A submodule checkout's admin
+    (``<repo>/.git/modules/<name>``) has none, and a ``gitdir:`` file whose
+    admin is gone names no repository: both are ordinary files of the tree
+    (claunch-t9ska.17 review, s1433-bl (f)(g)).
+
+    The admin's back reference (its own ``gitdir`` file) is not asked here
+    -- only whether the candidate may be removed (:func:`back_reference`):
+    a candidate is never deleted as an ordinary directory, whatever its back
+    reference says (s1433-bl @2549fa528)."""
     dotgit = os.path.join(directory, ".git")
     if links.classify(dotgit) != links.FILE:
         return False
@@ -111,17 +105,7 @@ def _linked_worktree(directory: str, here: bool = True) -> bool:
         return False
     if not os.path.isabs(admin):
         admin = os.path.join(directory, admin)
-    if links.classify(os.path.join(admin, "commondir")) != links.FILE:
-        return False
-    if not here:
-        return True
-    try:
-        with open(os.path.join(admin, "gitdir"), "r", encoding="utf-8",
-                  errors="replace") as fh:
-            back = fh.read(4096).strip()
-    except OSError:
-        return False
-    return bool(back) and _same(back, dotgit)
+    return links.classify(os.path.join(admin, "commondir")) == links.FILE
 
 
 def may_hold_worktree(top) -> bool:
@@ -153,15 +137,15 @@ def may_hold_worktree(top) -> bool:
     return False
 
 
-def find_worktrees(top, here: bool = True) -> list:
+def find_worktrees(top) -> list:
     """Every linked worktree under ``top`` (``top`` included; see
-    :func:`_linked_worktree`, ``here`` passed on), found without following
-    a link and without descending into one it found."""
+    :func:`_linked_worktree`), found without following a link and without
+    descending into one it found."""
     found = []
     stack = [os.fspath(top)]
     while stack:
         directory = stack.pop()
-        if _linked_worktree(directory, here):
+        if _linked_worktree(directory):
             found.append(directory)
             continue
         try:
@@ -173,6 +157,38 @@ def find_worktrees(top, here: bool = True) -> list:
             if links.classify(path) == links.DIR:
                 stack.append(path)
     return sorted(found)
+
+
+def _key(path: str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+
+
+def back_reference(directory: str) -> str:
+    """Why the admin of the worktree candidate ``directory`` does not name
+    it back, ``""`` when it does: its ``gitdir`` file read (a relative one
+    taken from the admin directory, ``--relative-paths``) and compared with
+    ``directory/.git`` as written -- normalised, no link resolved. git
+    writes the resolved path, so a checkout reached through a junction does
+    not match: it is kept and reported, never deleted (s1433 msg-6d3f77a9)."""
+    dotgit = os.path.join(directory, ".git")
+    try:
+        with open(dotgit, "r", encoding="utf-8", errors="replace") as fh:
+            admin = fh.read(4096).strip()[len("gitdir:"):].strip()
+        if not os.path.isabs(admin):
+            admin = os.path.join(directory, admin)
+        with open(os.path.join(admin, "gitdir"), "r", encoding="utf-8",
+                  errors="replace") as fh:
+            back = fh.read(4096).strip()
+    except OSError as exc:
+        return f"its admin's back reference cannot be read: {exc}"
+    if not back:
+        return "its admin's back reference is empty"
+    if not os.path.isabs(back):
+        back = os.path.join(admin, back)
+    if _key(back) != _key(dotgit):
+        return (f"its admin names {os.path.normpath(back)}, not this path (moved, copied, "
+                "or reached through a link): left for a person")
+    return ""
 
 
 def _git(cwd: str, *args: str):
@@ -201,12 +217,17 @@ def _pushed(path: str) -> bool:
 def remove_worktree(path: str, session: str) -> dict:
     """Take one linked worktree found in ``session``'s tree through
     :func:`worktree_remove.remove` -- changes, owner and links judged there.
-    Another session's checkout stays (``session`` is passed); one with no
+    One whose admin does not name it back stays (``backref``, see
+    :func:`back_reference`). Another session's checkout stays (``session``
+    is passed); one with no
     owner record goes only when its HEAD is on a remote as well
     (``unpushed`` otherwise): a commit only it holds is never lost.
     Answers ``{"path", "state", "code", "reason"}``."""
     from .. import worktree_remove
 
+    why = back_reference(path)
+    if why:
+        return {"path": path, "state": "kept", "code": BACKREF, "reason": why}
     root = _repo_root(path)
     if not root:
         return {"path": path, "state": "kept", "code": NO_REPO,
