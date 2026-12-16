@@ -24,7 +24,6 @@ and a session kill ends them (:meth:`DetachedTasks.end_session`).
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import os
 import subprocess
@@ -93,26 +92,33 @@ def _memory_limit() -> int:
         return 0
 
 
+def _memory_note(limit: int) -> str:
+    """How the run is held to the session's hard memory limit.
+
+    The run carries the session's value on a limit of its own: its named job
+    (Windows) or its scope (POSIX). It does not join the harness's memory
+    job: that job nests inside the session's kill-on-close job, and a member
+    of a nested job is a member of every job above it, so the run would end
+    with the harness's PTY -- and the run's own innermost job hides that
+    from its durability check (claunch-0wuyj MEASURE 2). The two trees
+    together may therefore hold twice the hard limit; the session memory
+    watch counts them as one tree, and it is what holds their sum."""
+    if limit <= 0:
+        return "none"
+    return "own job" if os.name == "nt" else "own scope"
+
+
 class DetachedTasks:
     """Start, find and end the detached runs of this daemon's sessions."""
 
     def __init__(self, *, instance: str = "",
                  tasks_dir: Callable[[str], Path] = window_task.tasks_dir,
                  memory_limit: Callable[[], int] = _memory_limit,
-                 settings: Callable[[], dict] = _settings,
-                 session_root: Callable[[str], Optional[int]] = lambda _s: None,
-                 join_memory: Optional[Callable[[int, int], bool]] = None) -> None:
+                 settings: Callable[[], dict] = _settings) -> None:
         self.instance = instance
         self._tasks_dir = tasks_dir
         self._memory_limit = memory_limit
         self._settings = settings
-        #: The session's harness pid: the run joins its hard memory limit.
-        self._session_root = session_root
-        if join_memory is None:
-            from . import memory_limit as memory_limit_mod
-
-            join_memory = memory_limit_mod.join
-        self._join_memory = join_memory
         self._lock = threading.Lock()
         #: Popen objects of the runs this daemon started, so they are reaped.
         self._procs: Dict[str, subprocess.Popen] = {}
@@ -220,10 +226,9 @@ class DetachedTasks:
             "fingerprint": fingerprint,
             "commit": commit,
             "retry": cfg["retry"],
-            # Set below, once it is known whether the run shares the
-            # session's limit or carries one of its own.
-            "memory_limit": 0,
-            "memory": "none" if limit <= 0 else "pending",
+            # The run's own limit, the session's value (_memory_note).
+            "memory_limit": limit,
+            "memory": _memory_note(limit),
             "job": window_task.job_name(self.instance, session, task_id),
             # Names only: the values are handed to the process, not stored.
             "env_names": sorted(env),
@@ -245,11 +250,7 @@ class DetachedTasks:
         argv_task = [exe, "-m", "claude_launcher.window_task", str(spec_path)]
         kw: dict = {}
         if os.name == "nt":
-            # Suspended until it is under the session's memory limit, so no
-            # process it starts escapes the limit.
-            from . import win_job
-
-            kw["creationflags"] = _creationflags() | win_job.CREATE_SUSPENDED
+            kw["creationflags"] = _creationflags()
         else:
             kw["start_new_session"] = True
             argv_task, child_env = self._posix_limit(argv_task, child_env, session)
@@ -268,23 +269,7 @@ class DetachedTasks:
             return {"error": f"the task process did not start: {exc}"}
         finally:
             log_fh.close()
-        if os.name == "nt":
-            spec.update(self._windows_memory(session, proc.pid, limit))
-            window_task.write_json(spec_path, spec)
-            from . import win_job
-
-            if not win_job.resume_process(proc.pid):
-                with contextlib.suppress(OSError):
-                    proc.kill()
-                window_task.update_record(f["record"], state=window_task.DONE,
-                                          outcome="error", exit_code=None,
-                                          reason="the task process could not be resumed",
-                                          ended_at=window_task._now_iso())
-                return {"error": "the task process could not be resumed"}
-        elif limit > 0:
-            spec.update({"memory": "own scope", "memory_limit": limit})
-            window_task.write_json(spec_path, spec)
-        window_task.update_record(f["record"], spawned_pid=proc.pid, spec=spec)
+        window_task.update_record(f["record"], spawned_pid=proc.pid)
         with self._lock:
             self._procs[task_id] = proc
         threading.Thread(target=self._reap, args=(task_id, proc), daemon=True,
@@ -292,25 +277,6 @@ class DetachedTasks:
         return {"id": task_id, "reattached": False, "state": window_task.STARTING,
                 "dir": str(directory), "pid": proc.pid,
                 "env_withheld": spec["env_withheld"]}
-
-    def _windows_memory(self, session: str, pid: int, limit: int) -> dict:
-        """Put the suspended task under its session's hard memory limit.
-
-        The harness's job carries ``JobMemoryLimit``; the task joins that job,
-        so the harness's tree and the run's tree share one limit, and the job
-        the task makes nests inside it with no limit of its own. When the
-        task cannot join (no harness pid, the harness had no job, the OS
-        refused), its own job carries the same value: then each tree has a
-        limit of its own and the two together may hold twice it -- the
-        session memory watch, which counts both, is what holds the sum."""
-        if limit <= 0:
-            return {"memory": "none", "memory_limit": 0}
-        root = None
-        with contextlib.suppress(Exception):
-            root = self._session_root(session)
-        if root and self._join_memory(int(root), int(pid)):
-            return {"memory": "shared", "memory_limit": 0, "memory_root": int(root)}
-        return {"memory": "own job", "memory_limit": limit}
 
     def _posix_limit(self, argv: List[str], env: Dict[str, str], session: str):
         limit = int(self._memory_limit() or 0)

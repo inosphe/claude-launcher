@@ -564,41 +564,42 @@ def test_an_open_window_of_a_detached_run_names_its_wd_id(monkeypatch, tmp_path)
     assert "claunch window wait wd-0123456789ab" in line
 
 
-@pytest.mark.skipif(os.name != "nt", reason="the job memory limit is Windows'")
-def test_a_run_shares_its_harness_memory_job_so_one_limit_holds_both(env):
+@pytest.mark.skipif(os.name != "nt", reason="kill-on-close jobs are Windows'")
+def test_a_run_stays_out_of_its_harness_jobs_and_outlives_their_close(env):
+    """The harness's memory job nests inside its kill-on-close job; a run that
+    joined the memory job would end with the harness's PTY, and its own
+    innermost job would hide that from its durability check (claunch-0wuyj
+    MEASURE 2). The run carries the limit on its own job instead."""
     from claude_launcher.daemon import memory_limit
 
     limit = 640 * 1024 * 1024
     harness = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    outer = win_job.ProcessJob.create()
     backend = memory_limit.JobObjectBackend()
     try:
+        assert outer.assign(harness.pid)
         assert backend.after_spawn(harness.pid, SESSION, limit)
-        tasks = _tasks(memory_limit=lambda: limit, session_root=lambda s: harness.pid,
-                       join_memory=backend.join)
+        memory_limit.set_backend(backend)
+        tasks = _tasks(memory_limit=lambda: limit)
         made = tasks.create(session=SESSION, cwd=str(env),
                             argv=[sys.executable, "-c", "import time; time.sleep(60)"],
                             env=dict(os.environ), options={"no_lend": True})
         rec = _wait_for(lambda: (r := _state(made["id"])["record"]).get("job") and r,
                         what="the run's job")
-        assert rec["spec"]["memory"] == "shared"
-        assert rec["spec"]["memory_limit"] == 0
-        own = win_job.ProcessJob.open_named(rec["job"])
-        try:
-            assert own.limits()["job_memory"] == 0          # no second limit
-            assert not own.limits()["flags"] & 0x200
-        finally:
-            own.close()
-        shared = win_job.ProcessJob(backend._jobs[harness.pid], win_job._kernel32())
-        try:
-            members = shared.running_members()
-            assert harness.pid in members and int(rec["pid"]) in members
-            assert shared.limits()["job_memory"] == limit
-        finally:
-            shared._handle = None          # the backend's handle, not ours to close
+        assert rec["spec"]["memory"] == "own job" and rec["spec"]["memory_limit"] == limit
+        task_pid = int(rec["pid"])
+        assert task_pid not in outer.running_members()
+        outer.close()                      # the harness's PTY closed
+        _wait_for(lambda: not win_job.pid_running(harness.pid), timeout=10,
+                  what="the harness to end")
+        time.sleep(0.5)
+        assert win_job.pid_running(task_pid)
         tasks.end(SESSION, made["id"], by="test", reason="done")
     finally:
-        harness.kill()
-        harness.wait()
+        memory_limit.set_backend(None)
+        outer.close()
+        if harness.poll() is None:
+            harness.kill()
         for handle in backend._jobs.values():
             win_job._kernel32().CloseHandle(handle)
 
