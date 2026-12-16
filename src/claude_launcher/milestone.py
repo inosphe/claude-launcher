@@ -175,11 +175,21 @@ def epic_ref(name: str) -> str:
     return f"spec:{name}:{workspec.MILESTONE_KEY}"
 
 
+#: bd's ``ready`` limit when none is given (``bd ready --help``: "default
+#: 100"). A board host on code from before claunch-thulc still answers with it.
+READY_DEFAULT_LIMIT = 100
+#: The warning a ready answer that may be cut carries (claunch-thulc): a board
+#: host on older code answered exactly :data:`READY_DEFAULT_LIMIT` rows.
+READY_CUT_WARNING = "호스트 갱신 필요(ready 100건 잘림)"
+
+
 def ready_args(epic: str) -> List[str]:
     """The fixed ready query. Direct children only: no ``--recursive``, no
-    ``--epic`` (``docs/milestone.md``)."""
+    ``--epic`` (``docs/milestone.md``). Every row (``--limit 0``,
+    claunch-thulc): bd's default limit of 100 cut sz-m1's ready set and the
+    scopes past the hundredth read as blocked."""
     return ["ready", "--parent", epic, "--unassigned", "--type", "task",
-            "--sort", "priority"]
+            "--sort", "priority", "--limit", "0"]
 
 
 # --------------------------------------------------------------------------- #
@@ -376,6 +386,14 @@ class _Snapshot:
     def ready(self, epic: str) -> List[dict]:
         return self._once(("ready", epic), self._board.ready, epic)
 
+    def ready_cut(self, epic: str) -> str:
+        """The warning of a ready answer for ``epic`` that may be cut
+        (:data:`READY_CUT_WARNING`); ``""`` when it is whole or the board
+        cannot say."""
+        self.ready(epic)
+        fn = getattr(self._board, "ready_cut", None)
+        return str(fn(epic) or "") if callable(fn) else ""
+
     def prefetch(self, issues) -> None:
         """Read the ``show`` of every issue in ``issues`` not yet asked, in as
         few board calls as the board allows (``show_many``), so a loop that
@@ -534,7 +552,18 @@ class CliBoard:
         return show_rows_from_export(rows)
 
     def ready(self, epic: str) -> List[dict]:
-        return _rows(self.run(ready_args(epic)))
+        data = self.run(ready_args(epic))
+        # A board host on older code answers at most 100 rows; the daemon
+        # marks that answer ``truncated`` (daemon.beads _ready_parent).
+        cut = self.__dict__.setdefault("_ready_cut", {})
+        if isinstance(data, dict) and data.get("truncated"):
+            cut[epic] = str(data.get("warning") or READY_CUT_WARNING)
+        else:
+            cut.pop(epic, None)
+        return _rows(data)
+
+    def ready_cut(self, epic: str) -> str:
+        return self.__dict__.get("_ready_cut", {}).get(epic, "")
 
     def update(self, issue: str, *args: str) -> None:
         self.run(["update", issue, *args])
@@ -1149,6 +1178,55 @@ BLOCKED_OUTSIDE = "blocked_outside_milestone"
 BLOCKED_OUTSIDE_NOTE = "ASSIGN REFUSED"
 
 
+#: The dependency kinds bd's ready reads as holding an issue back that
+#: :func:`_ready_by_rows` can judge from a row: ``blocks`` (an open one holds
+#: it) and ``parent-child`` (the epic is the parent; it holds nothing here).
+_READY_DEP_KINDS = ("blocks", "parent-child")
+
+
+def _ready_by_rows(board, scopes: List[str]) -> Dict[str, Optional[bool]]:
+    """``{scope: True | False | None}``: whether each of ``scopes`` is ready
+    by bd's ready rule, read from the rows (claunch-thulc) -- status
+    ``open``, no assignee, type ``task``, and every ``blocks`` dependency
+    closed. ``False``: an open ``blocks`` dependency holds it. ``None``
+    (cannot tell): a row or a dependency that cannot be read, a status other
+    than ``open``, or a dependency kind other than :data:`_READY_DEP_KINDS`
+    (bd may hold an issue on it by a rule this does not repeat). Used only
+    when the ready answer may be cut; the scopes passed in are the
+    candidates :func:`state` would otherwise call blocked."""
+    if not scopes:
+        return {}
+    _prefetch(board, scopes)
+    rows: Dict[str, dict] = {}
+    out: Dict[str, Optional[bool]] = {}
+    for sid in scopes:
+        try:
+            rows[sid] = board.show(sid)
+        except MilestoneError:
+            out[sid] = None
+    _prefetch(board, [b for r in rows.values() for b in _blocks_of(r)])
+    for sid, r in rows.items():
+        kinds = {str(d.get("dependency_type") or "blocks")
+                 for d in r.get("dependencies") or [] if isinstance(d, dict)}
+        if (r.get("status") != "open" or r.get("assignee")
+                or r.get("issue_type", "task") != "task"
+                or not kinds <= set(_READY_DEP_KINDS)):
+            out[sid] = None
+            continue
+        verdict: Optional[bool] = True
+        for b in _blocks_of(r):
+            try:
+                status = board.show(b).get("status")
+            except MilestoneError:
+                verdict = None
+                continue
+            if status != "closed":
+                verdict = False
+                break
+        out[sid] = verdict
+    return out
+
+
 def _outside_blockers(board, scopes: List[str], kids: List[dict]) -> Dict[str, List[dict]]:
     """``{scope: [{issue, spec, frame, status}]}``: the open issues each of
     ``scopes`` waits on (blocks) that are not children of the milestone epic.
@@ -1433,11 +1511,16 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
     # scope 3). A priority that is not an int sorts last, after every real
     # one, as in :func:`scope_rows`; a row with no ``created_at`` sorts after
     # the timed ones. Neither falls back to the query's order.
-    ready_rows = board.ready(epic["id"])
+    ready_rows = list(board.ready(epic["id"]))
     order = [r.get("id") for r in ready_rows]
+    cut_fn = getattr(board, "ready_cut", None)
+    cut = str(cut_fn(epic["id"]) or "") if callable(cut_fn) else ""
     out: Dict[str, List[str]] = {k: [] for k in (
         "closed", "deferred", "decision", "reconcile", "held", "active", "ready",
-        "blocked", "direct", "clerk_wait", "moved")}
+        "blocked", "direct", "clerk_wait", "moved", "unknown")}
+    #: Candidates the ready answer left out while it may be cut: judged from
+    #: their own rows below rather than read as blocked.
+    unsure: List[str] = []
     # Moved away (claunch-zgrbz): listed apart, never closed, active or ready.
     out["moved"] = [r["id"] for r in kids if is_moved(r)]
     for r in scopes:
@@ -1465,8 +1548,23 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
                 out["reconcile"].append(sid)
         elif sid in order:
             out["ready"].append(sid)
+        elif cut:
+            unsure.append(sid)
         else:
             out["blocked"].append(sid)
+    # A ready answer that may be cut (claunch-thulc: a board host on older
+    # code answers at most 100 rows) does not make the scopes it left out
+    # blocked: each is judged from its own row by bd's ready rule, and one
+    # that cannot be judged is ``unknown`` -- assign does not refuse it.
+    for sid, verdict in _ready_by_rows(board, unsure).items():
+        if verdict is True:
+            out["ready"].append(sid)
+            ready_rows.append(board.show(sid))
+        elif verdict is False:
+            out["blocked"].append(sid)
+        else:
+            out["unknown"].append(sid)
+    warnings = [cut] if cut else []
 
     def _rank(sid: str) -> tuple:
         # The lookup is a scan per scope, so the sort is O(n^2) in the ready
@@ -1581,10 +1679,14 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
             "check_status": check.get("status") if check else None,
             "scopes": len(scopes), "concurrency": max(1, concurrency),
             "assignments": assignments, "parked": parked, "clerk": clerk_out,
+            "warnings": warnings,
             "blocked_kinds": blocked_kinds,
             "prereq": {"state": str(pq.get("state") or ""), "error": str(pq.get("error") or ""),
                        "ledger_error": str(pq.get("ledger_error") or "")},
-            "digest": state_digest(nxt, out, assignments,
+            # An empty ``unknown`` (claunch-thulc) is left out, so a whole
+            # ready answer keeps the digest it had before the group existed.
+            "digest": state_digest(nxt, {k: v for k, v in out.items()
+                                         if k != "unknown" or v}, assignments,
                                    extra={"clerk": {s: i["kind"] for s, i in items.items()},
                                           **({"prereq": {s: [p["frame"] for p in b["prereqs"]]
                                                          for s, b in blocked_kinds.items()}}
@@ -1924,15 +2026,21 @@ def assign(board, name: str, scope: str, worker: str, *,
         except MilestoneError:
             pass  # the refusal below still says it
         raise MilestoneError(text)
-    if scope not in st["ready"]:
+    # A scope the cut ready answer could not settle (claunch-thulc) is not
+    # refused as "not ready": the board host's old limit is not the scope's.
+    unknown = scope in (st.get("unknown") or [])
+    if scope not in st["ready"] and not unknown:
         raise MilestoneError(f"{scope}: not ready (status {row.get('status')}, "
                              f"assignee {row.get('assignee') or '-'})")
-    if st["next"] != "assign":
+    if (st["next"] != "assign" if not unknown
+            else len(st["active"]) >= st["concurrency"]):
         raise MilestoneError(f"{scope}: {len(st['active'])} scope(s) in progress "
                              f"already, concurrency {st['concurrency']}")
+    warned = " — ".join(st.get("warnings") or []) if unknown else ""
     board.update(scope, "--assignee", worker)
     board.comment(scope, f"{ASSIGNED}: {worker}" + (f" @ {host}" if host else "")
-                  + (f" (by {by})" if by else ""))
+                  + (f" (by {by})" if by else "")
+                  + (f"\nready 여부 미확인으로 배정: {warned}" if warned else ""))
     # The records could not be read, so this assignment went out unchecked
     # (decision d1: one outage does not stop every milestone). The comment is
     # the trace the Fleet card reads back. ``unset`` -- no planner block, no
@@ -1943,7 +2051,9 @@ def assign(board, name: str, scope: str, worker: str, *,
                               f"({clerk.get('state') or 'unknown'}"
                               + (f": {clerk['error']}" if clerk.get("error") else "") + ")")
     return {"scope": scope, "worker": worker, **({"host": host} if host else {}),
-            **({"clerk_unchecked": True} if unchecked else {})}
+            **({"clerk_unchecked": True} if unchecked else {}),
+            **({"ready_unknown": True, "warnings": list(st.get("warnings") or [])}
+               if unknown else {})}
 
 
 def failures(board, scope: str) -> Dict[str, int]:
