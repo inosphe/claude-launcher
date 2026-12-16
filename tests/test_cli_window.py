@@ -295,15 +295,32 @@ def test_replay_remote_does_not_crash_on_characters_the_console_cannot_encode(
         "exit_code": 1, "machine": "pool:horde-uba-1", "platform": "windows",
         "tree": "c" * 40, "output": "prefix \ufffd FAILED t.py::x\n"})
     raw = io.BytesIO()
-    stream = io.TextIOWrapper(raw, encoding="cp949", errors="strict")
+    stream = io.TextIOWrapper(raw, encoding="cp949", errors="strict", newline="")
     err = io.StringIO()
     monkeypatch.setattr(sys, "stdout", stream)
     monkeypatch.setattr(sys, "stderr", err)
     assert cli_window._replay_remote(exc) == 1
     stream.flush()
     written = raw.getvalue().decode("cp949")
-    assert "prefix ? FAILED t.py::x" in written
+    assert written == "prefix ? FAILED t.py::x\n"
     assert "window run: REMOTE RESULT exit 1 on pool:horde-uba-1" in err.getvalue()
+
+
+def test_replay_remote_keeps_the_truncation_note_and_line_end(monkeypatch):
+    from claude_launcher import test_window
+
+    exc = test_window.RemoteResult({
+        "exit_code": 0, "machine": "pool:horde-uba-1", "platform": "windows",
+        "tree": "d" * 40, "output": "tail �", "output_truncated": True})
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="cp949", errors="strict", newline="")
+    monkeypatch.setattr(sys, "stdout", stream)
+    monkeypatch.setattr(sys, "stderr", io.StringIO())
+    assert cli_window._replay_remote(exc) == 0
+    stream.flush()
+    assert raw.getvalue().decode("cp949") == (
+        "[... earlier output cut; the tail follows]\ntail ?\n")
+    assert cli_window._stdout_writable("plain pass\n") == "plain pass\n"
 
 
 def test_window_run_refusal_and_missing_command(monkeypatch, capsys):
