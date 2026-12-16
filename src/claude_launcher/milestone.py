@@ -1683,7 +1683,10 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
             "blocked_kinds": blocked_kinds,
             "prereq": {"state": str(pq.get("state") or ""), "error": str(pq.get("error") or ""),
                        "ledger_error": str(pq.get("ledger_error") or "")},
-            "digest": state_digest(nxt, out, assignments,
+            # An empty ``unknown`` (claunch-thulc) is left out, so a whole
+            # ready answer keeps the digest it had before the group existed.
+            "digest": state_digest(nxt, {k: v for k, v in out.items()
+                                         if k != "unknown" or v}, assignments,
                                    extra={"clerk": {s: i["kind"] for s, i in items.items()},
                                           **({"prereq": {s: [p["frame"] for p in b["prereqs"]]
                                                          for s, b in blocked_kinds.items()}}
