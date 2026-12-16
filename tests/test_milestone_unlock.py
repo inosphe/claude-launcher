@@ -305,6 +305,21 @@ def test_a_move_after_a_candidate_in_the_milestone_is_discretion_and_dep_follows
     assert "- board: dep+s1" in b.rows["s3"]["comments"][-1]
 
 
+def test_a_move_after_does_not_write_a_dependency_the_board_already_has(fake, setup):
+    # The scope's list row carries no edges (bd 1.3.4): reading the existing
+    # dependencies there found none and wrote s1 again (claunch-1spa0).
+    b, conn = setup
+    b.rows["s3"]["blocked_by"] = ["s1"]
+    _candidates(fake, "s3", "s1")
+    fake.on("POST", "/api/scheduler/scopes/s3/move-after",
+            (200, scope_answer("move-after", "s3", after=["s1"])))
+    out = mu.act(b, NAME, "move-after", "s3", after=["s1"], reason="2ne 선행", conn=conn,
+                 caller="c")
+    assert out["board"]["effects"] == []
+    assert not [c for c in b.calls if c[0] == "dep_add"]
+    assert b.rows["s3"]["blocked_by"] == ["s1"]
+
+
 def test_a_move_after_a_frame_gds6_did_not_offer_goes_to_the_user(fake, setup):
     b, conn = setup
     _candidates(fake, "s3", "s1")

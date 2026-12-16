@@ -127,6 +127,14 @@ def _ids(row: dict) -> List[str]:
     return [x for x in out if x]
 
 
+def waits_on(board, scope: str) -> set:
+    """The issues ``scope`` already waits on (blocks), read with ``show``: a
+    ``list`` row -- what :func:`target`'s ``row`` is -- carries no edges on
+    bd 1.3.4 (claunch-apctp), so reading it there finds none and a
+    dependency already on the board is written again (claunch-1spa0)."""
+    return set(_ids(board.show(scope)))
+
+
 def target(board, name: str, scope: str, *, moved: bool = False) -> dict:
     """``{row, frame, epic, check, frames}``: the scope, its planner frame,
     the epic, the human check's id and every framed scope's ``{frame: id}``
@@ -403,7 +411,7 @@ def act(board, name: str, op: str, scope: str, *, reason: str, conn: dict,
         effects, steps, info = _leave(board, name, tgt, scope, plan,
                                       str(real.get("action_id") or ""))
     elif op == "move-after":
-        have = set(_ids(row))
+        have = waits_on(board, scope)
         for f in after_frames:
             other = tgt["frames"].get(f)
             if other and other != scope and other not in have:
@@ -503,8 +511,7 @@ def record_prereqs(board, name: str, scope: str, blockers: List[str], *, reason:
             frames.setdefault(f, b)
         else:
             plain.append(b)
-    # A list row carries no edges (bd 1.3.4, claunch-apctp): show the scope.
-    have = set(_ids(board.show(scope)))
+    have = waits_on(board, scope)
     added = [b for b in blockers if b not in have]
     out = {"scope": scope, "gds6": "none", "added": added, "frames": sorted(frames),
            "plain": plain, "open_runs": [], "answer": None}
