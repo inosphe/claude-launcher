@@ -2727,26 +2727,47 @@ def base_receipt_path(
     )
 
 
-def _drop_base_worktree(repo: Path, where: Path, admin: Optional[Path]) -> None:
-    """Undo one throwaway worktree when ``git worktree remove`` would not.
+def _add_temp_worktree(repo, commit: str, kind: str) -> Tuple[Optional[Path], str]:
+    """A detached checkout of ``commit`` through ``worktree.create``
+    (claunch-t9ska.14) at ``<worktrees_dir>/t/<kind>-<6 hex>``
+    (``worktree.temp_path``): ``git worktree add`` only, no create hook, a
+    ``temp`` creation record naming this process -- so the temp reaper takes
+    it if this process dies before :func:`_drop_base_worktree`. Answers
+    ``(path, "")`` or ``(None, why it could not be made)``."""
+    from claude_launcher import worktree as worktree_mod
 
-    Only this worktree: its directory and its own admin entry under
-    ``<common dir>/worktrees/``. ``git worktree prune`` would do the second
-    half for *every* entry whose directory is not visible right now --
-    another session's worktree on a drive that is briefly away included --
-    and the cleanup rules (claunch-u87as) do not prune globally. What could
-    not be removed is named on stderr, so it is found rather than guessed.
-    """
-    shutil.rmtree(where, ignore_errors=True)
-    if admin is not None and admin.parent.name == "worktrees":
-        shutil.rmtree(admin, ignore_errors=True)
-    left = [str(p) for p in (where, admin) if p is not None and p.exists()]
+    root = Path(worktree_mod.repo_root(str(repo)) or repo)
+    try:
+        where, _ = worktree_mod.temp_path(root, kind)
+        worktree_mod.create(root, Path(where).name, path=Path(where), start=commit,
+                            detach=True, plain=True, purpose=worktree_mod.PURPOSE_TEMP)
+    except worktree_mod.WorktreeError as exc:
+        return None, str(exc)
+    return Path(where), ""
+
+
+def _drop_base_worktree(repo, where: Path) -> List[str]:
+    """Remove one throwaway checkout this run made, through the one removal
+    (``worktree_remove.remove``, claunch-t9ska.4): a link inside goes as
+    itself and is never followed, nothing outside the checkout is touched.
+    A directory git no longer lists goes through ``delete_directory``, under
+    the same rules. What could not be removed is named on stderr and
+    returned, so it is found rather than guessed."""
+    from claude_launcher import worktree_remove
+
+    answer = worktree_remove.remove(repo, where, explicit=True, force=True)
+    left: List[str] = []
+    if answer.get("state") != worktree_remove.REMOVED and os.path.lexists(where):
+        rest = worktree_remove.delete_directory(where)
+        if not rest["removed"]:
+            left = list(answer.get("left") or rest["left"] or [str(where)])
     if left:
         print(
-            f"WARNING: the base worktree was not fully removed; left: "
-            f"{', '.join(left)}",
+            f"WARNING: the base worktree was not fully removed "
+            f"({answer.get('reason') or answer.get('state')}); left: {', '.join(left[:5])}",
             file=sys.stderr,
         )
+    return left
 
 
 def _module_of(nodeid: str) -> str:
@@ -2959,23 +2980,11 @@ def base_failures(
     )
     if targets:
         session = session_name()
-        scratch = os.environ.get("CLAUNCH_SCRATCH") or None
-        if scratch:
-            Path(scratch).mkdir(parents=True, exist_ok=True)
-        where = Path(tempfile.mkdtemp(prefix=f"{session}-base-", dir=scratch))
-        try:
-            _git(repo, "worktree", "add", "--detach", "--force", str(where), commit)
-            result["worktree"] = str(where)
-        except LookupError as exc:
-            print(f"WARNING: no worktree at base {commit[:12]}: {exc}", file=sys.stderr)
-            shutil.rmtree(where, ignore_errors=True)
+        where, failed = _add_temp_worktree(repo, commit, "cb")
+        if where is None:
+            print(f"WARNING: no worktree at base {commit[:12]}: {failed}", file=sys.stderr)
             return None
-        try:
-            admin: Optional[Path] = Path(
-                _git(where, "rev-parse", "--absolute-git-dir")
-            )
-        except LookupError:
-            admin = None
+        result["worktree"] = str(where)
         try:
             if requested is not None:
                 collected = _collected_at(
@@ -3052,10 +3061,7 @@ def base_failures(
                 if budget is not None:
                     budget.record["base"] = "ran"
         finally:
-            try:
-                _git(repo, "worktree", "remove", "--force", str(where))
-            except LookupError:
-                _drop_base_worktree(repo, where, admin)
+            _drop_base_worktree(repo, where)
         if proc is not None:
             output = proc.stdout or ""
             result.update(

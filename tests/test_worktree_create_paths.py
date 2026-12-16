@@ -202,23 +202,58 @@ def test_reposyncs_rebase_checkout_goes_and_the_junction_target_stays(repo, sour
 # --------------------------------------------------------------------------- #
 
 VERBS = {"add", "remove", "move"}
-#: A shell command string that runs git worktree add/remove/move.
-_SHELL = re.compile(r"^\s*git\b.*\bworktree\s+(add|remove|move)\b")
+#: A shell command that runs git worktree add/remove/move, anywhere in a
+#: string: ``bash -c "git ..."`` and ``cmd /c "cd x && git ..."`` too.
+_SHELL = re.compile(r"\bgit\b[^\n]*?\bworktree\s+(add|remove|move)\b")
+#: Calls whose string arguments are shown to a person, not run: a log line
+#: that echoes the command it is about to run (``say(f"$ git ...")``).
+_OUTPUT = {"print", "say", "echo", "write", "warn", "warning", "info", "error",
+           "debug", "exception", "log", "line", "fail", "skip"}
+#: Where an argv holds ``"worktree"`` followed by something that is not a
+#: constant, with no sign of git (no ``"git"`` in it, not a git call), and is
+#: still not git -- by file and function. Any other such place fails: it may
+#: be ``run(["worktree", verb, p])`` behind a wrapper this check cannot name.
+SUSPECT_ALLOWED = {
+    # ReadonlyPlan("worktree", [notes...]): a plan's name and its notes
+    ("src/claude_launcher/cflow2/caps.py", "plan_readonly"),
+    # verb("worktree", _cmd_worktree, help): an argparse sub-command
+    ("src/claude_launcher/cli_milestone.py", "register"),
+    # ("worktree", args.worktree): a request field and its value
+    ("src/claude_launcher/cli_sessions.py", "_cmd_spawn"),
+    # ("worktree", snap) and _preview_one(..., "worktree", snap, ...): the
+    # candidate named "worktree" (--worktree previews the uncommitted tree)
+    ("tools/preview_land.py", "main"),
+}
+#: Strings outside an output call that name the command for a person: by
+#: file and function.
+SHELL_ALLOWED = {
+    # the [worktrees] report line tells a person what to run by hand
+    ("tools/test_debris_index.py", "render"),
+}
 
 
-def _gitty(call) -> bool:
-    """A call to something named ``git`` or ``_git`` (``reposync.git``,
-    ``milestone._git``, ``worktree_mod._git``...)."""
-    f = call.func
-    name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else ""
-    return name.lstrip("_") == "git"
+def _name(func) -> str:
+    return (func.attr if isinstance(func, ast.Attribute)
+            else func.id if isinstance(func, ast.Name) else "").lstrip("_")
+
+
+def _flat(node):
+    """The items of a list/tuple, or of ``a + b`` of lists/tuples (an argv
+    put together in parts); ``None`` for anything else."""
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return list(node.elts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _flat(node.left), _flat(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
 
 
 def _argv_hits(items, git_context: bool):
-    """``"worktree", <flags>, "add"`` in a sequence of argument nodes. A
-    verb that is not a constant is a hit only where the sequence is git's
-    (it holds ``"git"`` or is a git call's arguments): ``verb("worktree",
-    fn)`` and ``("worktree", args.worktree)`` elsewhere are not git."""
+    """``(what, suspect)`` for each ``"worktree", <flags>, <verb>`` in a
+    sequence of argument nodes. A constant verb in VERBS is a hit. A verb that
+    is not a constant is a hit where the sequence is git's (it holds
+    ``"git"`` or is a git call's arguments), and a suspect elsewhere."""
     consts = [n.value if isinstance(n, ast.Constant) else None for n in items]
     git_context = git_context or "git" in consts
     hits = []
@@ -231,38 +266,87 @@ def _argv_hits(items, git_context: bool):
         if j >= len(items):
             continue
         if consts[j] in VERBS:
-            hits.append(f"worktree {consts[j]}")
-        elif consts[j] is None and git_context:
-            hits.append("worktree <a verb that is not a constant>")
+            hits.append((f"worktree {consts[j]}", False))
+        elif consts[j] is None:
+            hits.append(("worktree <a verb that is not a constant>", not git_context))
     return hits
 
 
 def _text_of(node) -> str:
+    """The text of a string, an f-string, or a ``+`` of them, with ``{}``
+    for each part that is not a constant (``"git -C " + r + " worktree add"``)."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     if isinstance(node, ast.JoinedStr):
         return "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _text_of(node.left), _text_of(node.right)
+        if left or right:
+            return (left or "{}") + (right or "{}")
     return ""
 
 
-def i1_violations(text: str):
-    """``(line, what)`` for each ``git worktree add/remove/move`` the code
-    runs, read from the AST so a call split over lines counts: an argv in a
-    call or a list/tuple literal, and a shell command string or f-string
-    passed to a call. Not seen: a verb built up apart from its list
-    (``argv = ["worktree"]; argv.append(verb)``), and a command read from
-    data -- a review still reads those."""
-    hits = []
-    for node in ast.walk(ast.parse(text)):
+def i1_findings(text: str):
+    """``(line, what, function, kind)`` for each ``git worktree
+    add/remove/move`` the code may run, read from the AST so a call split over
+    lines counts. ``kind`` is ``"run"``, ``"suspect"`` (a non-constant verb
+    with no sign of git) or ``"shell"`` (a string, not in an output call).
+
+    Seen: an argv in a call's arguments, in a list/tuple literal, or put
+    together with ``+``; any string or f-string (not a docstring, not a
+    ``help=``, not an argument of an output call) holding a git worktree
+    add/remove/move command, wherever in it. Not seen: an argv grown by
+    ``append``/``extend`` or ``*`` unpacking of a name, and a command read
+    from data -- a review still reads those."""
+    tree = ast.parse(text)
+    docs, quiet = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            first = node.body[0] if node.body else None
+            if isinstance(first, ast.Expr) and isinstance(first.value, (ast.Constant, ast.JoinedStr)):
+                docs.add(id(first.value))
+        if isinstance(node, ast.Call) and _name(node.func) in _OUTPUT:
+            for arg in [*node.args, *(k.value for k in node.keywords)]:
+                quiet.update(id(part) for part in ast.walk(arg))
+        if isinstance(node, ast.keyword) and node.arg == "help":
+            quiet.update(id(part) for part in ast.walk(node.value))
+    found = []
+
+    def visit(node, func: str) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            func = node.name
+        seqs = []
         if isinstance(node, ast.Call):
-            hits += [(node.lineno, h) for h in _argv_hits(node.args, _gitty(node))]
-            for arg in node.args:  # the strings anywhere in it: "git ... " + p too
-                for part in ast.walk(arg):
-                    if _SHELL.search(_text_of(part)):
-                        hits.append((node.lineno, "shell: " + _text_of(part)[:60]))
-        elif isinstance(node, (ast.List, ast.Tuple)):
-            hits += [(node.lineno, h) for h in _argv_hits(node.elts, False)]
-    return hits
+            seqs.append((node.args, _name(node.func) == "git"))
+        flat = _flat(node)
+        if flat is not None:
+            seqs.append((flat, False))
+        for items, gitty in seqs:
+            for what, suspect in _argv_hits(items, gitty):
+                found.append((node.lineno, what, func, "suspect" if suspect else "run"))
+        if isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp)) and id(node) not in docs \
+                and id(node) not in quiet and _SHELL.search(_text_of(node)):
+            found.append((node.lineno, "shell: " + _text_of(node)[:60], func, "shell"))
+        for child in ast.iter_child_nodes(node):
+            if isinstance(node, ast.JoinedStr):
+                continue  # its parts are read with it
+            visit(child, func)
+
+    visit(tree, "")
+    return sorted(set(found))
+
+
+def i1_violations(text: str, rel: str = ""):
+    """The findings that fail the check: every ``run``, and a ``suspect`` or
+    ``shell`` one not allowed for ``rel`` and its function."""
+    out = []
+    for line, what, func, kind in i1_findings(text):
+        if kind == "suspect" and (rel, func) in SUSPECT_ALLOWED:
+            continue
+        if kind == "shell" and (rel, func) in SHELL_ALLOWED:
+            continue
+        out.append((line, what))
+    return out
 
 
 @pytest.mark.parametrize("code", [
@@ -273,6 +357,16 @@ def i1_violations(text: str):
     'os.system("git worktree remove " + p)',
     'reposync.git(repo, "worktree", verb, p)',
     'argv = ["git", "worktree", sub]',
+    # claunch-t9ska.14 done criteria: a shell string that does not start
+    # with git, an argv put together with +, a variable verb with no git
+    'subprocess.run(["bash", "-c", f"cd {r} && git worktree add {p}"])',
+    'subprocess.run(["cmd", "/c", "git -C " + r + " worktree remove --force " + p])',
+    'CMD = "bash -lc \'git worktree move a b\'"',
+    'subprocess.run(("git", "worktree") + (verb, p))',
+    'run(["git", "-C", r] + ["worktree", "add", p])',
+    'argv = ["git"] + ["worktree"] + [sub, p]',
+    '_run(["worktree", verb, p])',
+    'def f(v):\n    helper(r, "worktree", v, p)',
 ])
 def test_the_i1_check_sees_these_forms(code):
     assert i1_violations(code), code
@@ -281,22 +375,49 @@ def test_the_i1_check_sees_these_forms(code):
 @pytest.mark.parametrize("code", [
     'git(repo, "worktree", "list", "--porcelain")',
     '_git(repo, "worktree", "prune")',
-    'verb("worktree", _cmd_worktree, "help")',
-    'pairs = [("worktree", args.worktree)]',
     'say(f"$ git -C {repo} worktree add {p}")',
+    'self._line("checkout", f"$ git -C {repo} worktree add --detach {c} {s}")',
+    'def f():\n    """Runs git worktree add, once."""',
+    'ap.add_argument("--x", help="as git worktree remove does")',
 ])
 def test_the_i1_check_lets_these_be(code):
     assert i1_violations(code) == [], code
 
 
+def test_a_suspect_is_let_be_only_where_it_is_allowed():
+    code = 'def register(s):\n    verb("worktree", _cmd_worktree, "help")'
+    assert i1_violations(code, "src/claude_launcher/cli_milestone.py") == []
+    assert i1_violations(code, "src/claude_launcher/other.py")
+
+
+def _scanned():
+    repo = SRC.parents[1]
+    paths = [p for p in sorted(SRC.rglob("*.py")) if p != SRC / "worktree.py"]
+    return repo, paths + sorted((repo / "tools").glob("*.py"))
+
+
 def test_no_module_but_worktree_py_runs_git_worktree_add_remove_or_move():
+    """src and tools/ (claunch-t9ska.14)."""
+    repo, paths = _scanned()
+    assert any(p.parent.name == "tools" for p in paths)
     found = []
-    for path in sorted(SRC.rglob("*.py")):
-        if path == SRC / "worktree.py":
-            continue
-        for number, what in i1_violations(path.read_text(encoding="utf-8")):
-            found.append(f"{path.relative_to(SRC)}:{number}: {what}")
+    for path in paths:
+        rel = path.relative_to(repo).as_posix()
+        for number, what in i1_violations(path.read_text(encoding="utf-8"), rel):
+            found.append(f"{rel}:{number}: {what}")
     assert found == []
+
+
+def test_every_allowed_place_is_still_there():
+    """An allow-list entry whose finding went away is removed with it."""
+    repo, paths = _scanned()
+    seen = set()
+    for path in paths:
+        rel = path.relative_to(repo).as_posix()
+        for _, _, func, kind in i1_findings(path.read_text(encoding="utf-8")):
+            seen.add((kind, rel, func))
+    assert {("suspect", *k) for k in SUSPECT_ALLOWED} <= seen
+    assert {("shell", *k) for k in SHELL_ALLOWED} <= seen
 
 
 def test_the_moved_deletion_paths_call_the_one_removal():
