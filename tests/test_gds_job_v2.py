@@ -846,8 +846,9 @@ def test_a_quiet_choice_is_not_driver_work_and_a_plain_one_is():
 # the tools a job session gets
 # --------------------------------------------------------------------------- #
 def test_claunch_mcp_offers_only_the_listed_tools(monkeypatch):
-    from claude_launcher import mcp_server
+    from claude_launcher import mcp_server, mcp_surface
 
+    monkeypatch.setenv(mcp_surface.SURFACE_ENV, mcp_surface.LEGACY)
     monkeypatch.setenv(mcp_server.TOOLS_ENV, "flow_status, flow_select")
     listed = mcp_server.SERVER.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert sorted(t["name"] for t in listed["result"]["tools"]) == ["flow_select", "flow_status"]
