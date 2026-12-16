@@ -829,8 +829,8 @@ steps:
       --git-dir`와 `--git-common-dir`가 같은지 확인한다. 같으면 메인
       체크아웃이므로 공유로 간주한다.
 
-      공유면 `git worktree add .claude/worktrees/<이름> -b <피처 브랜치>
-      <기준>`으로 새 워크트리와 브랜치를 함께 만들고 그 경로로 이동한다.
+      공유면 `claunch worktree create <이름> -b <피처 브랜치> --start <기준>
+      --json`으로 새 워크트리와 브랜치를 함께 만들고 답의 `path`로 이동한다.
       공유가 아니면 깨끗한 작업 트리인지 `git status --short`로 확인한 뒤
       `git switch -c <피처 브랜치> <기준>`을 실행한다. 미커밋 변경이 있으면
       버리거나 다른 회차의 브랜치에 새 목표를 올리지 않는다. 변경의 소유자와
@@ -2215,7 +2215,7 @@ steps:
         그것을 받는다 — 실제로 일어날 머지를 만들어 그 위에서 다시 재면
         브랜치 자체는 안 움직이므로 리뷰어가 승인한 tip이 그대로 착지한다:
           uv run --no-sync python tools/preview_land.py --branch <브랜치> --base <대상>
-        이 한 줄이 실제로 일어날 머지를 임시 워크트리에 만들고(`git worktree add`·
+        이 한 줄이 실제로 일어날 머지를 임시 워크트리에 만들고(`worktree.create`·
         `merge --no-ff`), 그 트리에서 `uv sync`와 `changed_tests.py --repo <tmp>`로
         재고, 녹색이면 `refs/claunch/preview/<브랜치>`를 남기고 워크트리를 지운다
         (claunch-az237.8.4). 직접 다섯 줄로 치던 방식은 사람이 헤더바 Defer를 눌러도
@@ -3327,9 +3327,11 @@ steps:
          hold로 동결한 회차는 그 수치가 아직 착지 심사에 쓰이지 않았으므로
          같은 줄을 이 회차 이슈에도 코멘트로 남긴다.
       3. 대상 중 git 워크트리(`git worktree list`에 그 경로가 나오는 것 —
-         미리보기 체크아웃 등)는 `git worktree remove --force <경로>`로
-         지우고 `git worktree prune`을 돌린다. 디렉터리만 지우면 저장소에
-         고아 워크트리 등록이 남는다. 미리보기 ref
+         미리보기 체크아웃 등)는 `claunch worktree remove <경로>`로
+         지운다. git으로 직접 지우거나 강제(`--force`)로 지우지 않는다.
+         거절(kept·partial)되면 강제로 지우지 않고 그 경로와 이유를 최종
+         보고에 싣는다. 그 뒤 `git worktree prune`을 돌린다. 디렉터리만
+         지우면 저장소에 고아 워크트리 등록이 남는다. 미리보기 ref
          `refs/claunch/preview/<브랜치>`는 회차가 착지했을 때만 지운다.
          hold로 동결한 회차는 그 ref를 남긴다 — 리더의 integrate가
          `tools/merge_ready.py`로 그 ref를 착지 근거로 읽고(워크트리

@@ -188,7 +188,7 @@ nodes:
       답을 받은 뒤 끝난 범위의 체크아웃을 지운다(claunch-l3pur.1):
       `claunch milestone scope-prune --spec ${data.scope.spec} --repo <scope 의 repo, 없으면 생략> --json`.
       이 명령은 이 세션이 scope-checkout 으로 만든 체크아웃 가운데 범위가 닫혔고 HEAD 가
-      통합 브랜치에 들어간 것만 `git worktree remove`(--force 없음)로 지운다 — 답이
+      통합 브랜치에 들어간 것만 `claunch worktree remove`와 같은 삭제(`worktree.remove`, 강제 없음)로 지운다 — 답이
       merged 가 아니면 이번 범위의 것은 남고, 앞서 남았던 것이 이번에 지워질 수 있다.
       미커밋 변경, 링크·junction, 다른 세션의 소유, 판정할 수 없는 상태는 지우지 않고
       `kept` 에 이유와 함께 남긴다. `kept` 가 있으면 스케줄러에게 `SCOPE CHECKOUT KEPT

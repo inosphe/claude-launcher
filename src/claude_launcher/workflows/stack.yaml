@@ -62,8 +62,8 @@ steps:
 
       - 스택 브랜치: `<세션>-stack`을 입력 `base`(내 회차 브랜치의 지금
         tip)에서 자르고, 전용 워크트리에 체크아웃한다 —
-        `git worktree add <내 워크트리의 형제 경로>/<세션>-stack -b
-        <세션>-stack <base>`. 착지는 전부 그 워크트리에서 하고, 내 회차
+        `claunch worktree create <세션>-stack --start <base> --json`(경로는
+        답의 `path`에서 읽는다. 위치는 저장소의 worktrees 디렉터리로 정해진다). 착지는 전부 그 워크트리에서 하고, 내 회차
         워크트리는 건드리지 않는다: 두 런이 한 워크트리를 나눠 쓰면 한
         쪽의 미커밋 변경이 다른 쪽의 판정에 섞인다.
         **스택 브랜치에는 머지 커밋만 쌓인다.** 기능 커밋은 자식의 몫이다.
@@ -293,7 +293,7 @@ steps:
   seal:
     title: 스택 마감
     instructions: |
-      스택 워크트리를 치운다(`git worktree remove <경로>`). 스택 브랜치는
+      스택 워크트리를 치운다(`claunch worktree remove <경로>`). 스택 브랜치는
       지우지 않는다 — 착지한 머지들의 기록이다. 마지막 `STACK @ <tip>`
       표에 「마감」을 적는다. 이 런이 끝나면 메인 런의 settle-check가 이
       서브 런을 더 기다리지 않는다.

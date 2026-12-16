@@ -222,6 +222,132 @@ def test_reposyncs_rebase_checkout_goes_and_the_junction_target_stays(repo, sour
 
 
 # --------------------------------------------------------------------------- #
+# claunch worktree create: the command the canonicals direct an agent to
+# (claunch-t9ska.5)
+# --------------------------------------------------------------------------- #
+
+def _create(repo, name, **kw):
+    from claude_launcher import cli_worktree
+
+    args = SimpleNamespace(name=name, repo=str(repo), branch=None, start=None, detach=False,
+                           plain=False, reuse=False, json=True)
+    for k, v in kw.items():
+        setattr(args, k, v)
+    return cli_worktree._cmd_create(args)
+
+
+def _answer(capsys):
+    return json.loads(capsys.readouterr().out)
+
+
+def test_create_makes_a_session_checkout_the_one_removal_takes_away(repo, capsys):
+    from claude_launcher import cli_worktree
+
+    assert _create(repo, "feat", branch="w1-feat", start="master") == cli_worktree.EXIT_OK
+    got = _answer(capsys)
+    path = Path(got["path"])
+    assert path == worktree.checkout_path(repo, "feat")
+    assert (got["branch"], got["created"], got["owner"]) == ("w1-feat", True, "w1")
+    assert worktree._read_record(path)["purpose"] == worktree.PURPOSE_SESSION
+    assert git("rev-parse", "--abbrev-ref", "HEAD", cwd=path) == "w1-feat"
+    args = SimpleNamespace(target=str(path), dry_run=False, json=False)
+    assert cli_worktree._cmd_remove(args) == cli_worktree.EXIT_OK
+    assert not path.exists()
+
+
+def test_create_refuses_an_existing_name_unless_reuse(repo, capsys):
+    from claude_launcher import cli_worktree
+
+    assert _create(repo, "again") == cli_worktree.EXIT_OK
+    first = _answer(capsys)["path"]
+    assert _create(repo, "again") == cli_worktree.EXIT_REFUSED
+    assert "already exists" in capsys.readouterr().err
+    assert _create(repo, "again", reuse=True) == cli_worktree.EXIT_OK
+    got = _answer(capsys)
+    assert (got["path"], got["created"]) == (first, False)
+
+
+def test_create_refuses_an_existing_branch_before_making_anything(repo, capsys):
+    """An existing branch would be checked out at its own tip with --start
+    ignored, where `git worktree add -b` refused: refused, nothing made."""
+    from claude_launcher import cli_worktree
+
+    git("branch", "old-stack", cwd=repo)
+    before = git("worktree", "list", "--porcelain", cwd=repo)
+    assert _create(repo, "old-stack", start="master") == cli_worktree.EXIT_REFUSED
+    assert "branch old-stack already exists" in capsys.readouterr().err
+    assert _create(repo, "elsewhere", branch="old-stack") == cli_worktree.EXIT_REFUSED
+    assert "branch old-stack already exists" in capsys.readouterr().err
+    assert git("worktree", "list", "--porcelain", cwd=repo) == before
+    assert not worktree.checkout_path(repo, "old-stack").exists()
+    assert not worktree.checkout_path(repo, "elsewhere").exists()
+
+
+def test_create_reuse_returns_an_existing_branch_and_says_so(repo, capsys):
+    from claude_launcher import cli_worktree
+
+    git("branch", "resume-me", cwd=repo)
+    tip = git("rev-parse", "resume-me", cwd=repo)
+    assert _create(repo, "resume-me", reuse=True) == cli_worktree.EXIT_OK
+    got = _answer(capsys)
+    assert (got["created"], got["reused_branch"]) == (True, True)
+    assert git("rev-parse", "HEAD", cwd=got["path"]) == tip
+    assert _create(repo, "fresh") == cli_worktree.EXIT_OK
+    assert _answer(capsys)["reused_branch"] is False
+
+
+def test_create_detached_ignores_a_branch_of_the_same_name(repo, capsys):
+    from claude_launcher import cli_worktree
+
+    git("branch", "same", cwd=repo)
+    head = git("rev-parse", "HEAD", cwd=repo)
+    assert _create(repo, "same", detach=True, start=head) == cli_worktree.EXIT_OK
+    got = _answer(capsys)
+    assert (got["detached"], got["reused_branch"]) == (True, False)
+
+
+def test_create_detached_and_plain(repo, tmp_path, capsys):
+    from claude_launcher import cli_worktree
+
+    log = _hook(repo, tmp_path)
+    head = git("rev-parse", "HEAD", cwd=repo)
+    assert _create(repo, "chk", detach=True, start=head, plain=True) == cli_worktree.EXIT_OK
+    got = _answer(capsys)
+    assert not log.exists(), "--plain made it with git alone"
+    assert (got["detached"], got["branch"], got["mode"]) == (True, "", worktree.MODE_GIT)
+    assert git("rev-parse", "HEAD", cwd=got["path"]) == head
+    assert git("branch", "--show-current", cwd=got["path"]) == ""
+
+
+def test_create_records_no_owner_outside_a_session(repo, monkeypatch, capsys):
+    from claude_launcher import cli_worktree
+
+    monkeypatch.delenv(worktree.SESSION_ENV)
+    assert _create(repo, "nobody") == cli_worktree.EXIT_OK
+    assert _answer(capsys)["owner"] == ""
+
+
+def test_create_refuses_outside_a_repository(tmp_path, capsys):
+    from claude_launcher import cli_worktree
+
+    (tmp_path / "plain").mkdir()
+    assert _create(tmp_path / "plain", "x") == cli_worktree.EXIT_REFUSED
+    assert "not inside a repository" in capsys.readouterr().err
+
+
+def test_create_has_no_path_argument():
+    """I15: the checkout goes under worktrees_dir; a caller cannot name it."""
+    from claude_launcher import cli_worktree
+
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    cli_worktree.register(ap.add_subparsers())
+    with pytest.raises(SystemExit):
+        ap.parse_args(["worktree", "create", "n", "--path", "x"])
+
+
+# --------------------------------------------------------------------------- #
 # I1: no git worktree add/remove/move outside worktree.py
 # --------------------------------------------------------------------------- #
 
@@ -451,3 +577,101 @@ def test_the_moved_deletion_paths_call_the_one_removal():
                 "test_exec.py", "milestone.py"):
         text = (SRC / rel).read_text(encoding="utf-8")
         assert "worktree_remove.remove(" in text, rel
+
+
+# --------------------------------------------------------------------------- #
+# I3: no workflow canonical or prompt pack tells an agent to run git worktree
+# add/remove/move (claunch-t9ska.5). They direct `claunch worktree create` /
+# `claunch worktree remove`. src and tools/ are I1's (above); this reads prose.
+# --------------------------------------------------------------------------- #
+
+#: The command in prose, after backticks are dropped and every run of
+#: whitespace (a line break in a wrapped paragraph too) is one space.
+_PROSE = re.compile(r"\bgit\b(?:\s+-[Cc]\s+\S+)*\s+worktree\s+(add|remove|move)\b")
+#: Sentences that name the command and are not an instruction to run it: by
+#: file name (the package canonical and its project-layer copy alike) and a
+#: fragment of the collapsed text around the match.
+PROSE_ALLOWED = {
+    # a prohibition: the scope checkout is made by the milestone command
+    ("milestone-scope-v2.yaml", "git worktree add 를 직접 부르지 않는다"),
+    # a measurement record: 12 worktree creations inside a shared folder
+    ("mcp-vm.md", "git worktree add 12 times"),
+}
+
+
+def _prose_roots():
+    repo = SRC.parents[1]
+    return repo, [SRC / "workflows", SRC / "prompt_packs", repo / ".claunch" / "workflows"]
+
+
+def i3_findings(text: str):
+    """``(match, context)`` for each git worktree add/remove/move in ``text``,
+    on the collapsed text (so a command wrapped over two lines counts)."""
+    flat = re.sub(r"\s+", " ", text.replace("`", " "))
+    return [(m.group(0), flat[max(0, m.start() - 60): m.end() + 60])
+            for m in _PROSE.finditer(flat)]
+
+
+def i3_violations(text: str, name: str = ""):
+    return [(what, around) for what, around in i3_findings(text)
+            if not any(name == n and frag in around for n, frag in PROSE_ALLOWED)]
+
+
+def _prose_files():
+    repo, roots = _prose_roots()
+    out = []
+    for root in roots:
+        if root.is_dir():
+            out += [p for p in sorted(root.rglob("*")) if p.suffix in (".yaml", ".yml", ".md")]
+    return repo, out
+
+
+@pytest.mark.parametrize("text", [
+    "공유면 `git worktree add .claude/worktrees/<이름> -b <브랜치>`로 만든다",
+    "    git worktree add --detach \"$CLAUNCH_SCRATCH/self-merge\" <T>",
+    "`git -C <repo> worktree remove --force <경로>`로 지운다",
+    "분리 워크트리(`git worktree add\n      --detach <경로> <tip>`)에서",
+    "스택 워크트리를 치운다(`git worktree\nremove <경로>`).",
+    "git worktree move a b",
+])
+def test_the_i3_check_sees_these_forms(text):
+    assert i3_violations(text, "x.yaml"), text
+
+
+@pytest.mark.parametrize("text", [
+    "`claunch worktree create <이름> --json`으로 만든다",
+    "`claunch worktree remove <경로>`로 지운다",
+    "`git worktree list`에 그 경로가 나오는 것",
+    "그 뒤 `git worktree prune`을 돌린다",
+    "git으로 직접 지우거나 강제(`--force`)로 지우지 않는다",
+])
+def test_the_i3_check_lets_these_be(text):
+    assert i3_violations(text, "x.yaml") == [], text
+
+
+def test_an_allowed_sentence_is_let_be_only_in_its_file():
+    text = "기록으로 자기 체크아웃만 지운다. `git worktree add` 를 직접 부르지 않는다 — 생성 훅과"
+    assert i3_violations(text, "milestone-scope-v2.yaml") == []
+    assert i3_violations(text, "stack-v2.yaml")
+
+
+def test_no_workflow_or_prompt_pack_tells_an_agent_to_run_git_worktree_add_remove_or_move():
+    """workflows/*.yaml, workflows/v2/*.yaml, prompt_packs/*.md and this
+    repository's project layer (claunch-t9ska.5)."""
+    repo, paths = _prose_files()
+    assert any(p.suffix == ".md" for p in paths) and any(p.parent.name == "v2" for p in paths)
+    found = []
+    for path in paths:
+        for what, around in i3_violations(path.read_text(encoding="utf-8"), path.name):
+            found.append(f"{path.relative_to(repo).as_posix()}: {what} -- ...{around}...")
+    assert found == []
+
+
+def test_every_allowed_sentence_is_still_there():
+    """A PROSE_ALLOWED entry whose sentence went away is removed with it."""
+    _, paths = _prose_files()
+    seen = set()
+    for path in paths:
+        for _, around in i3_findings(path.read_text(encoding="utf-8")):
+            seen.update((n, frag) for n, frag in PROSE_ALLOWED if n == path.name and frag in around)
+    assert seen == PROSE_ALLOWED
