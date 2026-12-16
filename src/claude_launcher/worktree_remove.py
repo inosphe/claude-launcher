@@ -18,8 +18,13 @@ m-4b5f63a9; spec m-150dcc52). The rules this file keeps:
    walk enters only an entry classified ``dir``.
 3. No ``shutil.rmtree``, ``Remove-Item -Recurse``, ``rd /s``, ``git clean``
    or ``git worktree remove`` (with or without ``--force``): git is asked only
-   to list (``status``, ``worktree list``) and to ``worktree prune`` the
-   registration of a directory that is already gone.
+   to list (``status``, ``worktree list``, ``rev-parse``). The registration
+   of the removed checkout goes with its own admin entry only
+   (:func:`_unregister`): ``git worktree prune`` would unregister *every*
+   worktree whose directory is out of sight at that moment -- another
+   session's on a drive that is briefly away included -- and the cleanup
+   rules do not prune globally (claunch-u87as, claunch-wuaup.1,
+   claunch-t9ska.14).
 4. Before an entry is deleted, the real path of the directory holding it must
    lie inside the real path of the checkout; otherwise the removal stops
    there and the checkout is kept, with what was left.
@@ -318,7 +323,7 @@ def unsaved(path: Path) -> Tuple[List[str], List[str], str]:
 
 
 #: Written to the checkout's git admin directory before the first file is
-#: deleted; ``git worktree prune`` takes it with the admin directory.
+#: deleted; :func:`_unregister` takes it with the admin directory.
 REMOVING = "claunch-removing.json"
 
 
@@ -397,10 +402,9 @@ def remove(root, path, *, session: Optional[str] = None, explicit: bool = False,
             return kept(f"{cwd} (this process or its caller) is inside that checkout",
                         GUARDED)
     if not os.path.lexists(_ext(str(path))):
-        if not dry_run:
-            worktree_mod._git(["worktree", "prune"], cwd=str(root))
+        gone = "" if dry_run else _unregister(root, path)
         return _answer(root, path, REMOVED, "the directory was already gone; "
-                       "git's record of it is pruned", dry_run=dry_run)
+                       + (gone or "git's record of it is removed"), dry_run=dry_run)
     if not worktree_mod._registered(root, path):
         return kept(f"not a worktree of {root} (not in git worktree list)", NOT_WORKTREE)
     if links.classify(_ext(str(path))) != links.DIR:
@@ -456,8 +460,39 @@ def remove(root, path, *, session: Optional[str] = None, explicit: bool = False,
         return done(_answer(root, path, PARTIAL, f"{len(left)} path(s) could not be removed "
                             f"(first: {left[0]}); the checkout stays registered, run remove "
                             "again", left=left, link_paths=link_paths, owner=owner))
-    worktree_mod._git(["-c", "core.longpaths=true", "worktree", "prune"], cwd=str(root))
-    return done(_answer(root, path, REMOVED, left=left, link_paths=link_paths, owner=owner))
+    gone = _unregister(root, path)
+    return done(_answer(root, path, REMOVED, gone, left=left, link_paths=link_paths,
+                        owner=owner))
+
+
+def _unregister(root, path) -> str:
+    """Remove the git registration of the checkout ``path``, whose directory
+    is gone: its own entry under ``<common dir>/worktrees/`` -- the one whose
+    ``gitdir`` file names ``<path>/.git`` -- through :func:`delete_directory`
+    (a plain directory; a link in it goes as itself). Never ``git worktree
+    prune``, which takes every entry whose directory is not visible now.
+    Answers ``""`` or what was left registered and why."""
+    done = worktree_mod._git(["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                             cwd=str(root))
+    common = (done.stdout or "").strip() if done.returncode == 0 else ""
+    admin = Path(common) / "worktrees" if common else None
+    if admin is None or links.classify(str(admin)) != links.DIR:
+        return "git's record of it is left: no worktrees admin directory found"
+    for entry in sorted(admin.iterdir()):
+        if links.classify(str(entry)) != links.DIR:
+            continue
+        try:
+            named = (entry / "gitdir").read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        named_path = Path(named) if os.path.isabs(named) else entry / named
+        if not worktree_mod._same_path(named_path.parent, Path(path)):
+            continue
+        result = delete_directory(entry)
+        if result["removed"]:
+            return ""
+        return f"git's record of it is left at {entry}: {result['reason']}"
+    return "git's record of it is left: no admin entry names it"
 
 
 def _delete_checkout(path: Path) -> Tuple[List[str], List[str], str]:

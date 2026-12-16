@@ -460,6 +460,54 @@ def test_a_directory_already_gone_is_pruned(repo):
     assert "worktrees/gone" not in git("worktree", "list", cwd=repo).replace("\\", "/")
 
 
+@pytest.mark.parametrize("already_gone", [False, True])
+def test_a_removal_unregisters_only_its_own_checkout(repo, tmp_path, already_gone):
+    """No repository-wide ``git worktree prune`` (claunch-u87as,
+    claunch-t9ska.14): another worktree whose directory is out of sight at that
+    moment -- here renamed away -- stays registered."""
+    other = worktree.create(repo, "other").path
+    away = tmp_path / "other-away"
+    wt = worktree.create(repo, "mine").path
+    if already_gone:
+        for child in wt.iterdir():
+            child.unlink()
+        wt.rmdir()
+    other.rename(away)
+    try:
+        done = worktree_remove.remove(repo, wt)
+    finally:
+        away.rename(other)
+    assert done["state"] == "removed", done
+    listed = git("worktree", "list", "--porcelain", cwd=repo).replace("\\", "/")
+    assert "worktrees/other" in listed and "worktrees/mine" not in listed
+    assert "prunable" not in listed
+
+
+def test_the_admin_entry_taken_is_the_one_whose_gitdir_names_the_checkout(repo, tmp_path):
+    """Two checkouts with one directory name: git names their admin entries
+    ``same`` and ``same1``. Removing the second takes the entry whose
+    ``gitdir`` file names it, whatever the entry is called, and only it."""
+    first = worktree.create(repo, "same", path=tmp_path / "a" / "same").path
+    second = worktree.create(repo, "same-b", path=tmp_path / "b" / "same").path
+    common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir",
+                      cwd=repo).strip())
+
+    def entry_of(checkout):
+        for entry in (common / "worktrees").iterdir():
+            named = Path((entry / "gitdir").read_text(encoding="utf-8").strip())
+            if worktree._same_path(named.parent, checkout):
+                return entry
+        return None
+
+    keep, take = entry_of(first), entry_of(second)
+    assert keep is not None and take is not None and keep != take
+    assert worktree_remove.remove(repo, second)["state"] == "removed"
+    assert not take.exists() and keep.is_dir()
+    assert (keep / "gitdir").is_file()
+    listed = git("worktree", "list", "--porcelain", cwd=repo)
+    assert "prunable" not in listed and len(listed.split("worktree ")) == 3
+
+
 def test_the_cli_removes_by_name_and_reports_a_refusal(repo, monkeypatch, capsys):
     from claude_launcher import cli_worktree
 
