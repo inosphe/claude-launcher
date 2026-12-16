@@ -319,8 +319,12 @@ def _children_map() -> Dict[int, List[int]]:
 
 def _same(born: Dict[int, Optional[int]], first: Dict[int, Optional[int]], p: int) -> bool:
     """Is pid ``p`` in ``born`` still the process ``first`` recorded for it?
-    A pid missing from the snapshot, or with another birth time, is not."""
-    return p in born and p in first and born[p] == first[p]
+    A pid missing from the snapshot, with another birth time, or with a birth
+    time unreadable in either reading (None) is not: identity that cannot be
+    confirmed is never acted on (claunch-iw67w review (a))."""
+    if p not in born or p not in first:
+        return False
+    return born[p] is not None and first[p] is not None and born[p] == first[p]
 
 
 def process_tree(pid: int) -> List[int]:

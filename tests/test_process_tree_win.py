@@ -183,6 +183,21 @@ def test_a_reused_descendant_pid_is_not_killed_again(monkeypatch):
     assert killed == [r, c] and c not in left and r not in left
 
 
+def test_an_unreadable_birth_time_is_never_the_same(monkeypatch):
+    # Identity that cannot be confirmed (birth None: protected or another
+    # user's process) is never acted on again, and the re-read adds nothing.
+    r, c, u = 4300, 4301, 4302
+    first = ({r: [c]}, {r: None, c: None})
+    later = ({r: [u]}, {r: None, u: None})
+    _snapshots(monkeypatch, [first, later])
+    killed = []
+    monkeypatch.setattr(memory_guard.os, "kill", lambda pid, sig: killed.append(pid))
+    monkeypatch.setattr(memory_guard, "_alive", lambda pid: True)
+    sent, left = memory_guard.end_tree_report(r, grace=0)
+    assert killed == [r, c] and sent == 2 and left == []
+    assert u not in killed and killed.count(r) == 1
+
+
 # ---- the reclaim notice ---------------------------------------------------- #
 
 def test_the_notice_names_the_children_left_alive():
