@@ -629,6 +629,46 @@ def test_the_mktemp_widening_does_not_count_for_a_session_own_worktree(home, tmp
     assert paths.session_dir("sz").exists()
 
 
+def test_a_worktree_of_a_repository_outside_the_tree_stays(home, tmp_path):
+    """The base repository outside the session tree is another repository's
+    worktree, even when it has no remote and the worktree's only untracked
+    files are claunch's own: kept as unpushed (s1433-bl CHANGES REQUESTED A)."""
+    from claude_launcher.daemon import paths
+
+    mgr = _manager()
+    _dead(mgr, "sz")
+    scratch = _scratch("sz")
+    repo = _own_repo(tmp_path, "outside/Game")
+    wt = _own_worktree(repo, scratch / "work" / "wt" / "js", claunch=True)
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert (wt / ".claunch" / "worktree.yaml").exists()
+    assert [(Path(r["path"]).name, r["code"]) for r in seen[0][2]] == [("js", "unpushed")]
+    assert paths.session_dir("sz").exists()
+
+
+def test_a_worktree_whose_repository_config_cannot_be_read_stays(home, tmp_path):
+    """A base repository whose config cannot be read is not judged the
+    session's own: kept as unpushed (s1433-bl CHANGES REQUESTED B)."""
+    from claude_launcher.daemon import paths
+
+    mgr = _manager()
+    _dead(mgr, "sz")
+    scratch = _scratch("sz")
+    repo = _own_repo(scratch)
+    wt = _own_worktree(repo, repo.parent / "wt" / "js", claunch=True)
+    os.replace(repo / ".git" / "config", repo / ".git" / "config.bak")
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert (wt / ".claunch" / "worktree.yaml").exists()
+    assert [(Path(r["path"]).name, r["code"]) for r in seen[0][2]] == [("js", "unpushed")]
+    assert paths.session_dir("sz").exists()
+
+
 def test_a_junction_in_a_session_own_worktree_leaves_its_target(home, tmp_path):
     from claude_launcher.daemon import paths
 
