@@ -503,6 +503,7 @@ def _cmd_gds6(args) -> int:
         held = _design_prereq_gate(board, args.spec, args.frame)
         if held is not None:
             return held
+        _design_external_sync(board, args.spec, args.frame, planner)
     opts = {"frame": args.frame, "branch": args.branch, "root": args.root,
             "remote": args.remote, "sha": args.sha,
             "stage": args.stage, "run": args.run, "timeout": args.timeout,
@@ -561,6 +562,38 @@ def _design_prereq_gate(board, spec: str, frame: str) -> Optional[int]:
         print(f"warning: {sid} 에 {milestone.PREREQ_MISMATCH} 코멘트를 남기지 못했다: {exc}",
               file=sys.stderr)
     return milestone.EXIT_PREREQ_MISMATCH
+
+
+def _design_external_sync(board, spec: str, frame: str, planner: dict) -> None:
+    """Before ``gds6 design``, after the prerequisite gate: the external
+    prerequisites' states gds6 holds brought to the board's (claunch-uxf8y,
+    :func:`milestone_unlock.sync_external_states`). Never holds the design:
+    a failure, whole or per prerequisite, is a warning line."""
+    from . import milestone_gds6, milestone_unlock as mu, planner_scheduler as ps
+    try:
+        # The session header and the caller must name the same session
+        # (claunch-px83d): both come from the CLI's caller.
+        sess = _caller_session()
+        rows = mu.sync_external_states(board, spec, frame,
+                                       conn=milestone_gds6.connection(planner, sess),
+                                       caller=ps.caller_name(sess))
+    except Exception as exc:  # noqa: BLE001 -- cannot sync: the design goes on
+        print(f"warning: 외부 선행 상태를 맞추지 못했다 — 설계는 진행한다: "
+              f"{exc or type(exc).__name__}", file=sys.stderr)
+        return
+    for r in rows:
+        if r["result"] == "updated":
+            print(f"외부 선행 {r['issue']}: gds6 상태를 {r['state']} 로 갱신했다"
+                  f" ({r.get('action_id') or '-'})", file=sys.stderr)
+        elif r["result"] == "not_recorded":
+            print(f"warning: 외부 선행 {r['issue']} 이 gds6 에 기록되어 있지 않다 — "
+                  f"`claunch milestone dep add <scope> {r['issue']} --spec {spec} --reason ...`"
+                  " 로 기록한다. 설계는 진행한다", file=sys.stderr)
+        elif r["result"] == "failed":
+            print(f"warning: 외부 선행 {r['issue']} 상태를 맞추지 못했다 — 설계는 진행한다: "
+                  f"{r.get('error') or '-'}", file=sys.stderr)
+        if r.get("error") and r["result"] == "updated":
+            print(f"warning: {r['error']}", file=sys.stderr)
 
 
 #: Exit codes of ``gds6 pred-override`` (claunch-smu29). 4 is a predecessor
@@ -817,6 +850,9 @@ def _cmd_dep(args) -> int:
         line += f" ({(out['answer'] or {}).get('action_id')}: after {' '.join(out['frames'])})"
     if out["plain"]:
         line += f"; no planner frame, board only: {' '.join(out['plain'])}"
+    for e in out.get("external") or []:
+        line += (f"\nexternal prerequisite {e['issue']}: state={e['state']} {e['result']}"
+                 + (f" ({e['action_id']})" if e.get("action_id") else ""))
     if out["gds6"] == "pending":
         line += (f"\n{milestone.PREREQ_GDS6_PENDING}: open runs "
                  f"{', '.join(out['open_runs']) or '-'} — run this again once they are closed")

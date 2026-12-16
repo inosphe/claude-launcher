@@ -97,7 +97,7 @@ def kind_of(kind) -> str:
     every comparison, and the audit comment, reads the hyphen form."""
     return str(kind or "").strip().lower().replace("_", "-")
 #: The kinds gds6 can revert.
-REVERTIBLE = ("defer", "move-after")
+REVERTIBLE = ("defer", "move-after", "external-pred")
 
 EXIT = {"ok": 0, "refused": 1, "unreachable": 2, "ask": 3, "usage": 64}
 
@@ -148,7 +148,8 @@ def target(board, name: str, scope: str, *, moved: bool = False) -> dict:
               if (milestone.is_scope(r) or milestone.is_moved(r))
               and milestone._frame_of(r, name)}
     return {"row": row, "frame": milestone._frame_of(row, name), "epic": epic["id"],
-            "check": checks[0]["id"] if checks else "", "frames": frames}
+            "check": checks[0]["id"] if checks else "", "frames": frames,
+            "kids": {str(r["id"]) for r in kids}}
 
 
 _RUN_ID = re.compile(r"\b(run\.[0-9a-f]{6,})\b")
@@ -458,6 +459,27 @@ class DepRefused(MilestoneError):
         self.code = code
 
 
+#: An external prerequisite's text limit in gds6 (scheduler-actions.ts LINE_MAX).
+EXTERNAL_LINE_MAX = 300
+
+
+def external_kind(brow: dict, name: str, kids) -> str:
+    """How ``brow``, a prerequisite with no gds6 frame, may be recorded
+    (claunch-uxf8y): ``external`` -- a ``scope:direct`` scope or an issue
+    outside the milestone, which gds6 takes as an external prerequisite --
+    or ``frameless`` -- a planner scope of this milestone that lost its
+    frame, which is no external prerequisite."""
+    if milestone.LABEL_DIRECT in (brow.get("labels") or []):
+        return "external"
+    return "frameless" if str(brow.get("id") or "") in kids else "external"
+
+
+def external_state(brow: dict) -> str:
+    """The state an external prerequisite is sent with: ``merged`` once the
+    board closed it, ``open`` before."""
+    return "merged" if brow.get("status") == "closed" else "open"
+
+
 def _open_runs(exc) -> List[str]:
     body = exc.body if isinstance(getattr(exc, "body", None), dict) else {}
     out = []
@@ -487,8 +509,20 @@ def record_prereqs(board, name: str, scope: str, blockers: List[str], *, reason:
     audit comment (``approved by`` :data:`DEP_RECORD`, so no discretion limit
     counts it). An unreachable gds6 raises before anything is written.
 
-    Answers ``{scope, gds6: none|recorded|pending, added, frames, plain,
-    open_runs, answer}``."""
+    A prerequisite with no frame that :func:`external_kind` calls
+    ``external`` (a ``scope:direct`` scope such as sz-m1 5tq.48, or an issue
+    outside the milestone) goes to gds6 as an external prerequisite
+    (claunch-uxf8y, gds6-0qw1.67) with the state the board gives it
+    (:func:`external_state`); one gds6 already holds in that state is not
+    written again, one in the other state is updated with ``issue`` and
+    ``state`` only. Its dry run goes with the others before any write; a
+    refusal (400 bad_*, 404 not_in_milestone) writes nothing. A frameless
+    scope of this milestone (``frameless``) raises :class:`DepRefused`
+    (``scope_without_frame``) with nothing written.
+
+    Answers ``{scope, gds6: none|recorded|unchanged|pending, added, frames,
+    plain, external, open_runs, answer}``; ``external`` rows are ``{issue,
+    state, result: recorded|updated|unchanged, action_id?}``."""
     from .planner_http import Refused
     board = milestone._snapshot(board)
     reason = planner_scheduler.check_reason(reason)
@@ -504,18 +538,27 @@ def record_prereqs(board, name: str, scope: str, blockers: List[str], *, reason:
         raise MilestoneError(f"{scope}: a scope does not wait on itself")
     frames: Dict[str, str] = {}
     plain: List[str] = []
+    externals: Dict[str, dict] = {}
     milestone._prefetch(board, blockers)
     for b in blockers:
         brow = board.show(b)
         f = milestone._frame_of(brow, name) or milestone._any_frame(brow)
         if f and tgt["frame"]:
             frames.setdefault(f, b)
-        else:
+        elif not tgt["frame"]:
             plain.append(b)
+        elif external_kind(brow, name, tgt.get("kids") or ()) == "external":
+            externals[b] = brow
+        else:
+            raise DepRefused(
+                f"{b} is a scope of this milestone with no gds6 frame and no "
+                f"{milestone.LABEL_DIRECT} label: gds6 cannot record it — give it its gds6 "
+                f"frame (import the milestone spec again), or label it {milestone.LABEL_DIRECT} "
+                "if it is a scope made outside gds6; nothing written", "scope_without_frame")
     have = waits_on(board, scope)
     added = [b for b in blockers if b not in have]
     out = {"scope": scope, "gds6": "none", "added": added, "frames": sorted(frames),
-           "plain": plain, "open_runs": [], "answer": None}
+           "plain": plain, "external": [], "open_runs": [], "answer": None}
     blocker_line = "- blockers: " + " ".join(frames.values())
 
     def board_deps() -> list:
@@ -531,7 +574,7 @@ def record_prereqs(board, name: str, scope: str, blockers: List[str], *, reason:
                 raise MilestoneError(f"{exc} — not done: "
                                      + "; ".join(lbl for lbl, _ in steps[i:])) from None
 
-    if not frames:
+    if not frames and not externals:
         board_only(board_deps())
         return out
     rid = request_id or planner_scheduler.new_request_id(caller)
@@ -539,6 +582,55 @@ def record_prereqs(board, name: str, scope: str, blockers: List[str], *, reason:
     if opener is not None:
         kw["opener"] = opener
     after = sorted(frames)
+
+    # External prerequisites (claunch-uxf8y): every dry run before any write.
+    ext_plan = []
+    for b, brow in externals.items():
+        state = external_state(brow)
+        try:
+            dry_e = client.external_pred(conn, tgt["frame"], b, state, dry_run=True,
+                                         request_id=f"{rid}:ext:{b}:dry",
+                                         title=str(brow.get("title") or b)[:EXTERNAL_LINE_MAX],
+                                         provides=reason[:EXTERNAL_LINE_MAX], **kw)
+        except Refused as exc:
+            code = planner_scheduler.code_of(exc)
+            raise DepRefused(f"gds6 refused the external prerequisite {b} ({exc.status} "
+                             f"{code or '-'}): {exc} — nothing written (board nor gds6)",
+                             code) from None
+        prev = dry_e.get("previous") if isinstance(dry_e.get("previous"), dict) else None
+        ext_plan.append((b, brow, state, prev))
+
+    def ext_writes() -> List[str]:
+        effects = []
+        for b, brow, state, prev in ext_plan:
+            if prev and prev.get("state") == state:
+                out["external"].append({"issue": b, "state": state, "result": "unchanged"})
+                continue
+            first = {} if prev else {
+                "title": str(brow.get("title") or b)[:EXTERNAL_LINE_MAX],
+                "provides": reason[:EXTERNAL_LINE_MAX]}
+            ans = client.external_pred(conn, tgt["frame"], b, state,
+                                       request_id=f"{rid}:ext:{b}", **first, **kw)
+            result = "updated" if prev else "recorded"
+            out["external"].append({"issue": b, "state": state, "result": result,
+                                    "action_id": ans.get("action_id")})
+            effects.append(f"external:{b}={state}")
+            # dep+ only when this call added the board's dependency: revert
+            # takes back what the audit says the call added, never a
+            # dependency that was there before (claunch-uxf8y review A, A2).
+            effects = ([f"dep+{b}"] if b in added else []) + [f"external:{b}={state}"]
+            audit = audit_text(ans, reason=reason, caller=caller, approved_by=DEP_RECORD,
+                               effects=effects)
+            _apply([(f"comments add {scope} <external audit>",
+                     lambda audit=audit: board.comment(scope, audit))], ans, audit)
+        return effects
+
+    if not frames:
+        ext_writes()
+        board_only(board_deps())
+        out["gds6"] = "recorded" if any(e["result"] != "unchanged"
+                                        for e in out["external"]) else "unchanged"
+        return out
 
     def send(**k):
         return client.move_after(conn, tgt["frame"], after, **k, **kw)
@@ -556,6 +648,7 @@ def record_prereqs(board, name: str, scope: str, blockers: List[str], *, reason:
             f"- frames: {' '.join(after)}",
             blocker_line,
         ])
+        ext_writes()
         board_only(board_deps() + [(f"comments add {scope} <pending>",
                                     lambda: board.comment(scope, text))])
         out.update(gds6="pending", open_runs=runs)
@@ -581,6 +674,7 @@ def record_prereqs(board, name: str, scope: str, blockers: List[str], *, reason:
         if exc.status == 409 and planner_scheduler.code_of(exc) == "open_runs":
             return pending(exc)   # a run opened between the dry run and the call
         raise
+    ext_writes()
     effects = [f"dep+{b}" for b in added]
     audit = audit_text(real, reason=reason, caller=caller, approved_by=DEP_RECORD,
                        effects=effects)
@@ -594,6 +688,73 @@ def record_prereqs(board, name: str, scope: str, blockers: List[str], *, reason:
     _apply(steps, real, audit, {"action": NONE, "effects": effects})
     out.update(gds6="recorded", answer=real)
     return out
+
+
+def sync_external_states(board, name: str, frame: str, *, conn: dict, caller: str = "",
+                         client=planner_scheduler, opener=None) -> List[dict]:
+    """Before a design (claunch-uxf8y): bring the state of each external
+    prerequisite gds6 holds for ``frame``'s scope to the board's. gds6 reads
+    that state into the design input only (gds6 delivery-service.ts), so
+    this is the moment it is used, whichever road closed the prerequisite.
+
+    For every board prerequisite of the scope that :func:`external_kind`
+    calls ``external``: a dry run reads the one gds6 holds (``previous``);
+    the same state is ``unchanged``, another is updated with ``issue`` and
+    ``state`` (``updated``, an audit comment on the scope), none is
+    ``not_recorded`` (``dep add`` records it; nothing written here). A
+    failure of one is ``failed`` with its ``error``; the others go on.
+    Answers ``[{issue, state, result, error?, action_id?}]`` -- the caller
+    warns and the design goes on whatever it holds."""
+    from .planner_http import Refused, Unreachable
+    caller = caller or planner_scheduler.caller_name()
+    sid = next((r["id"] for r in milestone.children(board, name,
+                                                     milestone.find_epic(board, name)["id"])
+                if milestone._frame_of(r, name) == frame), "")
+    if not sid:
+        return []
+    kids = {str(r["id"]) for r in milestone.children(board, name,
+                                                      milestone.find_epic(board, name)["id"])}
+    kw = {"caller": caller}
+    if opener is not None:
+        kw["opener"] = opener
+    rows: List[dict] = []
+    for b in sorted(waits_on(board, sid)):
+        brow = board.show(b)
+        if milestone._frame_of(brow, name) or milestone._any_frame(brow):
+            continue
+        if external_kind(brow, name, kids) != "external":
+            continue
+        state = external_state(brow)
+        reason = f"설계 직전 외부 선행 상태 갱신 — 보드 {b} {brow.get('status') or '-'}"
+        row = {"issue": b, "state": state}
+        try:
+            rid = planner_scheduler.new_request_id(caller)
+            dry = client.external_pred(conn, frame, b, state, dry_run=True,
+                                       request_id=f"{rid}:dry", reason=reason,
+                                       title=str(brow.get("title") or b)[:EXTERNAL_LINE_MAX],
+                                       provides="-", **kw)
+            prev = dry.get("previous") if isinstance(dry.get("previous"), dict) else None
+            if not prev:
+                rows.append({**row, "result": "not_recorded"})
+                continue
+            if prev.get("state") == state:
+                rows.append({**row, "result": "unchanged"})
+                continue
+            ans = client.external_pred(conn, frame, b, state, request_id=rid,
+                                       reason=reason, **kw)
+        except (Refused, Unreachable, ValueError) as exc:
+            rows.append({**row, "result": "failed", "error": str(exc) or type(exc).__name__,
+                         "code": planner_scheduler.code_of(exc)
+                         if isinstance(exc, Refused) else ""})
+            continue
+        rows.append({**row, "result": "updated", "action_id": ans.get("action_id")})
+        audit = audit_text(ans, reason=reason, caller=caller, approved_by=DEP_RECORD,
+                           effects=[f"external:{b}={state}"])
+        try:
+            board.comment(sid, audit)
+        except MilestoneError as exc:
+            rows[-1]["error"] = f"gds6 updated, audit comment not written: {exc}"
+    return rows
 
 
 def retry_pending(board, name: str, scope: str, *, reason: str, conn: dict,
@@ -1022,7 +1183,9 @@ def _back(board, name: str, tgt: dict, scope: str, effects: List[str], why: str)
 def revert(board, name: str, action_id: str, *, reason: str, conn: dict,
            approved_by: str = "", caller: str = "", client=planner_scheduler,
            opener=None) -> dict:
-    """Revert a recorded defer or move-after and undo its board effects. The
+    """Revert a recorded defer, move-after or external-pred and undo its board
+    effects. gds6 is reverted first: when that is refused (or unreachable)
+    the board is left as it was and the error is raised as it is. The
     scheduler may revert its own discretionary action; one a person approved
     needs ``approved_by``. A scope that left the milestone opens again ready
     (no assignee restored) and its ``moved`` label comes off."""

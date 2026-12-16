@@ -57,6 +57,7 @@ CONTRACT = (
     ("POST", re.compile(rf"^/api/scheduler/scopes/{_SEG}/defer$")),
     ("POST", re.compile(rf"^/api/scheduler/scopes/{_SEG}/move-after$")),
     ("POST", re.compile(rf"^/api/scheduler/scopes/{_SEG}/pred-override$")),
+    ("POST", re.compile(rf"^/api/scheduler/scopes/{_SEG}/external-pred$")),
     ("POST", re.compile(rf"^/api/scheduler/runs/{_SEG}/close-abandoned$")),
     ("POST", re.compile(rf"^/api/scheduler/runs/{_SEG}/stop$")),
     ("POST", re.compile(rf"^/api/scheduler/actions/{_SEG}/revert$")),
@@ -161,6 +162,30 @@ def move_after(conn: dict, frame: str, after: List[str], *, milestone: str = "",
     return _write(conn, f"/api/scheduler/scopes/{_q(frame)}/move-after", extra, **kw)
 
 
+#: The states of an external prerequisite (gds6-0qw1.67): the caller reads
+#: them off the board -- gds6 does not.
+EXTERNAL_STATES = ("open", "merged")
+
+
+def external_pred(conn: dict, frame: str, issue: str, state: str, *,
+                  title: Optional[str] = None, provides: Optional[str] = None,
+                  **kw) -> dict:
+    """Attach the board issue ``issue`` to ``frame`` as an external
+    prerequisite, or update its ``state`` (gds6-0qw1.67): outside gds6's
+    order and cycle checks, no 409 on open runs (400 bad_*, 404
+    not_in_milestone). ``title`` and ``provides`` are required the first
+    time; an update sends ``issue`` and ``state`` only. A dry run answers
+    the one already attached as ``previous``."""
+    if state not in EXTERNAL_STATES:
+        raise ValueError(f"state must be one of {', '.join(EXTERNAL_STATES)}, not {state!r}")
+    extra: dict = {"issue": issue, "state": state}
+    if title is not None:
+        extra["title"] = title
+    if provides is not None:
+        extra["provides"] = provides
+    return _write(conn, f"/api/scheduler/scopes/{_q(frame)}/external-pred", extra, **kw)
+
+
 #: The modes of a predecessor override (claunch-smu29): ``flip`` makes
 #: ``frame`` follow ``pred`` where it did not and the reverse, ``remove`` drops
 #: ``pred`` from ``frame``'s predecessors.
@@ -208,7 +233,7 @@ def stop_run(conn: dict, run_id: str, *, person: str = "", expect: Optional[dict
 
 
 def revert(conn: dict, action_id: str, **kw) -> dict:
-    """Revert a defer or move-after (409 stale, already_reverted). gds6 takes
+    """Revert a defer, move-after or external-pred (409 stale, already_reverted). gds6 takes
     no dry run here."""
     if kw.pop("dry_run", False):
         raise ValueError("revert takes no dry run")
