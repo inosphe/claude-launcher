@@ -1207,7 +1207,8 @@ def is_green(data):
     mod.run_one(q, job["id"], tmp_path / "scratch")
     assert q.get(job["id"])["status"] == ("retry" if setup_fails else "passed")
     assert not q.status(repo)["pauses"]
-    assert "checkout" == synced[0]["cwd"].name
+    # a temporary checkout under the worktrees root (claunch-t9ska.12)
+    assert synced[0]["cwd"].name.startswith("ds-")
     assert not synced[0]["cwd"].exists()
 
 

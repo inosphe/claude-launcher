@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import signal
@@ -17,6 +18,9 @@ import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Optional
+
+log = logging.getLogger(__name__)
 
 #: Runner-reported retries a job gets before it is parked as ``stuck``. Each
 #: one waits twice as long as the last (60 s, 120 s, ... up to RETRY_MAX_DELAY).
@@ -1569,16 +1573,20 @@ def run_one(queue, ident, scratch):
         queue.skip_for_script(ident, script_skip_detail(row["tool"], str(exc)), "running")
         return
     root = Path(scratch) / ("delayed-sweep-" + ident) / str(row["attempts"])
-    checkout = root / "checkout"
     root.mkdir(parents=True, exist_ok=True)
+    # The checkout is a temporary one under the worktrees root (kind ``ds``,
+    # claunch-t9ska.12), where its removal is allowed; the attempt's root
+    # (logs, browser scratch) stays in the scratch directory.
+    from . import worktree as worktree_mod
+
+    checkout: Optional[Path] = None
     try:
+        repo_root = Path(worktree_mod.repo_root(row["repo"]) or row["repo"])
+        checkout = Path(worktree_mod.temp_path(repo_root, "ds")[0])
         # through worktree.create (claunch-t9ska.3), git worktree add only:
         # the sweep has always run on a plain checkout of the commit
-        from . import worktree as worktree_mod
-
-        worktree_mod.create(Path(worktree_mod.repo_root(row["repo"]) or row["repo"]),
-                            checkout.name, path=checkout, start=row["sha"], detach=True,
-                            plain=True, purpose=worktree_mod.PURPOSE_TEMP)
+        worktree_mod.create(repo_root, checkout.name, path=checkout, start=row["sha"],
+                            detach=True, plain=True, purpose=worktree_mod.PURPOSE_TEMP)
         if git(checkout, "rev-parse", row["ref"]) != row["sha"]:
             raise ValueError("immutable checkpoint ref changed")
         command = row["command"]
@@ -1639,10 +1647,15 @@ def run_one(queue, ident, scratch):
         queue.finish(ident, "retry", detail=str(exc))
     finally:
         # Remove only this runner's checkout; logs and receipts stay available.
-        if os.path.lexists(checkout):
+        if checkout is not None and os.path.lexists(checkout):
             # The one removal (claunch-t9ska.4), changes discarded: the sweep's
             # own temporary checkout does not stay (I12); a link inside goes
             # as itself, never followed.
             from . import worktree_remove
 
-            worktree_remove.remove(row["repo"], checkout, explicit=True, force=True)
+            gone = worktree_remove.remove(row["repo"], checkout, explicit=True, force=True)
+            if gone["state"] != worktree_remove.REMOVED:
+                # Warned only: the job's verdict and receipt are already
+                # written and do not depend on it (claunch-t9ska.12 Q2).
+                log.warning("delayed sweep %s: checkout %s %s (%s): %s", ident, checkout,
+                            gone["state"], gone["code"], gone["reason"])

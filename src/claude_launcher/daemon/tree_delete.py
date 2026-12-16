@@ -79,33 +79,11 @@ UNPUSHED, NO_REPO, BACKREF = "unpushed", "no_repo", "backref"
 
 
 def _linked_worktree(directory: str) -> bool:
-    """``directory`` is a linked worktree ``git worktree add`` made: its
-    ``.git`` is a file (not a link) naming ``gitdir: <admin>``, and that
-    admin directory holds a ``commondir`` file. A submodule checkout's admin
-    (``<repo>/.git/modules/<name>``) has none, and a ``gitdir:`` file whose
-    admin is gone names no repository: both are ordinary files of the tree
-    (claunch-t9ska.17 review, s1433-bl (f)(g)).
+    """``directory`` is a linked worktree: :func:`worktree_remove.linked_checkout`,
+    the same test the deletion walk stops at (claunch-t9ska.12)."""
+    from .. import worktree_remove
 
-    The admin's back reference (its own ``gitdir`` file) is not asked here
-    -- only whether the candidate may be removed (:func:`back_reference`):
-    a candidate is never deleted as an ordinary directory, whatever its back
-    reference says (s1433-bl @2549fa528)."""
-    dotgit = os.path.join(directory, ".git")
-    if links.classify(dotgit) != links.FILE:
-        return False
-    try:
-        with open(dotgit, "r", encoding="utf-8", errors="replace") as fh:
-            text = fh.read(4096).strip()
-    except OSError:
-        return False
-    if not text.startswith("gitdir:"):
-        return False
-    admin = text[len("gitdir:"):].strip()
-    if not admin:
-        return False
-    if not os.path.isabs(admin):
-        admin = os.path.join(directory, admin)
-    return links.classify(os.path.join(admin, "commondir")) == links.FILE
+    return worktree_remove.linked_checkout(directory)
 
 
 def may_hold_worktree(top) -> bool:

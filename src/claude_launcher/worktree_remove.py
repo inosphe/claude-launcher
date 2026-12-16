@@ -86,9 +86,17 @@ REMOVED, PARTIAL, KEPT = "removed", "partial", "kept"
 #: otherwise): a guarded path (main checkout, the caller's own, a link at the
 #: path), not a worktree of the repository, its owner, changes that would be
 #: lost (I11), a link while :data:`REMOVE_LINKS` is off, and a walk stopped by
-#: the boundary check.
-GUARDED, NOT_WORKTREE, OWNER, CHANGES, LINK, OUTSIDE = (
-    "guarded", "not_worktree", "owner", "changes", "link", "outside")
+#: the boundary check; a checkout with a creation record outside the
+#: worktrees root (claunch-t9ska.12).
+GUARDED, NOT_WORKTREE, OWNER, CHANGES, LINK, OUTSIDE, OUTSIDE_ROOT = (
+    "guarded", "not_worktree", "owner", "changes", "link", "outside", "outside_root")
+
+#: How :func:`remove` decided the checkout is one it may take (the answer's
+#: ``judged_by``): its creation record and the worktrees root, the record's
+#: named path (``worktree.create(named_path=True)``), or -- no record -- its
+#: git registration alone. ``registration`` rows are the exception path the
+#: epic counts down to zero (claunch-t9ska.12 DESIGN).
+BY_RECORD, BY_NAMED_PATH, BY_REGISTRATION = "record", "named_path", "registration"
 
 _HELD = {errno.EACCES, errno.EBUSY, errno.EPERM}
 _HELD_WINERRORS = {5, 32, 33, 145}  # denied, sharing, lock violation, not empty
@@ -131,15 +139,57 @@ def _held(exc: OSError) -> bool:
     return exc.errno in _HELD or getattr(exc, "winerror", None) in _HELD_WINERRORS
 
 
+def linked_checkout(directory: str) -> bool:
+    """``directory`` is a linked worktree ``git worktree add`` made: its
+    ``.git`` is a file (not a link) naming ``gitdir: <admin>``, and that
+    admin directory holds a ``commondir`` file. A submodule checkout's admin
+    (``<repo>/.git/modules/<name>``) has none, and a ``gitdir:`` file whose
+    admin is gone names no repository: both are ordinary files of a tree
+    (claunch-t9ska.17 review, s1433-bl (f)(g)). Judged by
+    :func:`links.classify` and the file's text; nothing followed.
+
+    The admin's back reference (its own ``gitdir`` file) is not asked: a
+    candidate is never deleted as an ordinary directory, whatever that says
+    (s1433-bl @2549fa528)."""
+    dotgit = os.path.join(directory, ".git")
+    if links.classify(dotgit) != links.FILE:
+        return False
+    try:
+        with open(dotgit, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read(4096).strip()
+    except OSError:
+        return False
+    if not text.startswith("gitdir:"):
+        return False
+    admin = text[len("gitdir:"):].strip()
+    if not admin:
+        return False
+    if not os.path.isabs(admin):
+        # normpath: under an extended (``\\?\``) path Windows takes ``..``
+        # literally and refuses the name (WinError 123)
+        admin = os.path.normpath(os.path.join(directory, admin))
+    try:
+        return links.classify(os.path.join(admin, "commondir")) == links.FILE
+    except OSError:
+        return True  # cannot tell: a candidate, which is kept, never deleted
+
+
 class _Walk:
     """One deletion pass over entries of a checkout: what it removed, which
-    links it removed, what it could not."""
+    links it removed, what it could not.
+
+    A directory below the top that is a linked worktree
+    (:func:`linked_checkout`) is never entered: it goes to ``left`` and
+    ``nested``, whatever depth a caller searched to before deleting (the
+    last line of defence, claunch-t9ska.12). Its files and its git
+    registration stay; :func:`remove` is the way to take it."""
 
     def __init__(self, boundary_real: str, remove_links: bool) -> None:
         self.boundary = boundary_real
         self.remove_links = remove_links
         self.links: List[str] = []
         self.left: List[str] = []
+        self.nested: List[str] = []
         self.held = False
 
     def _fail(self, path: str, exc: OSError) -> None:
@@ -199,6 +249,10 @@ class _Walk:
                         self._fail(directory, exc)
                 continue
             self._check_dir(directory)
+            if linked_checkout(directory):
+                self.left.append(_plain(directory))
+                self.nested.append(_plain(directory))
+                continue
             stack.append((directory, True))
             try:
                 names = os.listdir(directory)
@@ -354,12 +408,59 @@ def _mark_removing(path: Path, session: str, force: bool) -> None:
 
 
 def _answer(root: Path, path: Path, state: str, reason: str = "", *, left=(), link_paths=(),
-            dry_run: bool = False, owner: str = "", code: str = "") -> dict:
+            dry_run: bool = False, owner: str = "", code: str = "",
+            judged_by: str = "") -> dict:
     left = list(left)
     return {"path": str(path), "root": str(root), "state": state, "reason": reason,
             "code": code or state,
             "left": left[:LEFT_SHOWN], "left_count": len(left), "links": list(link_paths),
-            "owner": owner, "dry_run": dry_run}
+            "owner": owner, "dry_run": dry_run, "judged_by": judged_by}
+
+
+def _as_written(path) -> str:
+    """``path`` for a comparison that resolves no link: absolute, normalised,
+    case-folded where the file system folds case."""
+    return os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
+
+
+def _under(path, base) -> bool:
+    child, parent = _as_written(path), _as_written(base)
+    return child == parent or child.startswith(parent.rstrip(os.sep) + os.sep)
+
+
+def _registered_as_written(root: Path, path: Path) -> bool:
+    """Whether git lists ``path`` as a worktree of ``root``, compared as
+    written: a path reached through a junction is not the one git recorded
+    (git records the resolved path) and does not match."""
+    done = worktree_mod._git(["worktree", "list", "--porcelain"], cwd=str(root))
+    if done.returncode != 0:
+        return False
+    want = _as_written(path)
+    return any(_as_written(line[len("worktree "):].strip()) == want
+               for line in (done.stdout or "").splitlines() if line.startswith("worktree "))
+
+
+def _boundary(root: Path, main: Optional[Path], path: Path, record: dict) -> Tuple[str, str]:
+    """``(judged_by, refusal)`` for a checkout with a creation record
+    (claunch-t9ska.12, DESIGN option 2 + DECISION iii): inside the worktrees
+    root (or a legacy base) -> ``record``; at the path its record names as
+    the one a person or the planner chose -> ``named_path``; else a refusal
+    saying why and what to do. Compared as written: no link resolved."""
+    repo = main or root
+    bases = [worktree_mod.worktrees_dir(repo), *worktree_mod.legacy_bases(repo)]
+    if any(_under(path, base) for base in bases):
+        return BY_RECORD, ""
+    named = record.get("path_named")
+    if record.get("named_path") and isinstance(named, str) and named \
+            and _as_written(named) == _as_written(path):
+        return BY_NAMED_PATH, ""
+    return BY_RECORD, (
+        f"claunch made this checkout (it has a creation record) but it is not under the "
+        f"worktrees root {bases[0]}"
+        + (f" or {', '.join(str(b) for b in bases[1:])}" if bases[1:] else "")
+        + ": if CLAUNCH_WORKTREE_DIR changed after it was made, set it back; check the path "
+        "git worktree list records for it; a path through a link or junction is refused -- "
+        "name the checkout by the path git lists")
 
 
 def _session() -> str:
@@ -405,10 +506,28 @@ def remove(root, path, *, session: Optional[str] = None, explicit: bool = False,
         gone = "" if dry_run else _unregister(root, path)
         return _answer(root, path, REMOVED, "the directory was already gone; "
                        + (gone or "git's record of it is removed"), dry_run=dry_run)
-    if not worktree_mod._registered(root, path):
-        return kept(f"not a worktree of {root} (not in git worktree list)", NOT_WORKTREE)
+    record = worktree_mod._read_record(path)
+    if record:
+        if not worktree_mod._registered(root, path):
+            return kept(f"not a worktree of {root} (not in git worktree list)", NOT_WORKTREE)
+    elif not _registered_as_written(root, path):
+        return kept(f"not a worktree of {root} as written (git worktree list does not name "
+                    "this path; a path through a link is not the one git records)",
+                    NOT_WORKTREE, judged_by=BY_REGISTRATION)
     if links.classify(_ext(str(path))) != links.DIR:
         return kept("the checkout path is itself a link or not a directory", GUARDED)
+    if record:
+        judged, refusal = _boundary(root, main, path, record)
+        if refusal:
+            return kept(refusal, OUTSIDE_ROOT, judged_by=judged)
+    else:
+        judged = BY_REGISTRATION
+    note = "" if record else "no creation record: judged by its git registration"
+
+    def kept(reason: str, code: str, **kw) -> dict:  # noqa: F811 -- judged_by from here on
+        kw.setdefault("judged_by", judged)
+        return _answer(root, path, KEPT, reason, dry_run=dry_run, code=code, **kw)
+
     owner = owner_of(path) or owner_hint
     if not explicit:
         if not owner:
@@ -449,7 +568,8 @@ def remove(root, path, *, session: Optional[str] = None, explicit: bool = False,
         return answer
 
     if dry_run:
-        return done(_answer(root, path, REMOVED, dry_run=True, owner=owner))
+        return done(_answer(root, path, REMOVED, note, dry_run=True, owner=owner,
+                            judged_by=judged))
     if not resumed:
         _mark_removing(path, me, force)
     left, link_paths, outside = _delete_checkout(path)
@@ -459,10 +579,11 @@ def remove(root, path, *, session: Optional[str] = None, explicit: bool = False,
     if left:
         return done(_answer(root, path, PARTIAL, f"{len(left)} path(s) could not be removed "
                             f"(first: {left[0]}); the checkout stays registered, run remove "
-                            "again", left=left, link_paths=link_paths, owner=owner))
+                            "again", left=left, link_paths=link_paths, owner=owner,
+                            judged_by=judged))
     gone = _unregister(root, path)
-    return done(_answer(root, path, REMOVED, gone, left=left, link_paths=link_paths,
-                        owner=owner))
+    return done(_answer(root, path, REMOVED, "; ".join(x for x in (gone, note) if x),
+                        left=left, link_paths=link_paths, owner=owner, judged_by=judged))
 
 
 def _unregister(root, path) -> str:
@@ -486,7 +607,10 @@ def _unregister(root, path) -> str:
         except OSError:
             continue
         named_path = Path(named) if os.path.isabs(named) else entry / named
-        if not worktree_mod._same_path(named_path.parent, Path(path)):
+        # As written, no link resolved (claunch-t9ska.12, s1433 Q1): an
+        # entry that names the same place through a junction is another
+        # registration and stays.
+        if _as_written(named_path.parent) != _as_written(path):
             continue
         result = delete_directory(entry)
         if result["removed"]:
@@ -565,8 +689,9 @@ def delete_directory(path) -> dict:
     """Delete a directory that is no checkout (a leftover git no longer
     lists) the way :func:`remove` deletes: links as themselves, nothing
     outside ``path``. Refuses a link at ``path`` itself and a directory that
-    still holds a ``.git`` (another repository's checkout). Answers
-    ``{"removed": bool, "left", "links", "reason"}``."""
+    still holds a ``.git`` (another repository's checkout); a linked
+    worktree below it is left whole (:class:`_Walk`, ``nested``). Answers
+    ``{"removed": bool, "left", "links", "nested", "reason"}``."""
     top = _ext(str(path))
     kind = links.classify(top)
     if kind == links.MISSING:
@@ -582,9 +707,15 @@ def delete_directory(path) -> dict:
         walk._tree(top)  # the top itself is the boundary; entry() checks its parent
     except _Outside as exc:
         return {"removed": False, "left": walk.left, "links": walk.links,
+                "nested": walk.nested,
                 "reason": f"stopped: {exc} resolves outside the directory"}
+    if walk.nested:
+        reason = (f"holds {len(walk.nested)} linked worktree(s), left with their files and "
+                  f"registration (first: {walk.nested[0]}); remove them as worktrees first")
+    else:
+        reason = "" if not walk.left else f"{len(walk.left)} path(s) left"
     return {"removed": not walk.left, "left": walk.left, "links": walk.links,
-            "reason": "" if not walk.left else f"{len(walk.left)} path(s) left"}
+            "nested": walk.nested, "reason": reason}
 
 
 #: Seconds a temporary checkout of an ended process is left before

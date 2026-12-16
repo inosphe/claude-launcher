@@ -247,8 +247,11 @@ def add_detached(repo: str, checkout: Path, sha: str) -> None:
 
     root = worktree_mod.repo_root(repo) or Path(repo)
     try:
+        # No creation record (claunch-t9ska.12): outside the worktrees root
+        # its removal is judged by its git registration alone until it moves
+        # (claunch-t9ska.15).
         worktree_mod.create(Path(root), checkout.name, path=checkout, start=sha, detach=True,
-                            plain=True, owner="")
+                            plain=True, owner="", record=False)
     except worktree_mod.WorktreeError as exc:
         raise reposync.SyncError(str(exc)) from None
 
