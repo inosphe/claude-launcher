@@ -233,7 +233,7 @@ def stop_run(conn: dict, run_id: str, *, person: str = "", expect: Optional[dict
 
 
 def revert(conn: dict, action_id: str, **kw) -> dict:
-    """Revert a defer or move-after (409 stale, already_reverted). gds6 takes
+    """Revert a defer, move-after or external-pred (409 stale, already_reverted). gds6 takes
     no dry run here."""
     if kw.pop("dry_run", False):
         raise ValueError("revert takes no dry run")

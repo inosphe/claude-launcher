@@ -65,6 +65,7 @@ def test_a_direct_scope_goes_to_gds6_as_an_external_prerequisite(fake, setup):
     assert b.rows["s3"]["blocked_by"] == ["t48"]
     audit = next(c for c in b.rows["s3"]["comments"] if c.startswith(mu.ACTION))
     assert "- approved by: dep-record" in audit and "external:t48=open" in audit
+    assert "dep+t48" in audit
     assert not any(mu._discretionary(r) for r in mu.records(b.rows["s3"]["comments"]))
 
 
@@ -221,6 +222,9 @@ def test_a_merged_prerequisite_is_updated_before_the_design(fake, setup):
     rows = mu.sync_external_states(b, NAME, "s3", conn=conn, caller="c")
     assert rows == [{"issue": "t48", "state": "merged", "result": "updated",
                      "action_id": "act-e"}]
+    # the first call is a dry run: without the flag an unrecorded one is attached
+    assert posts(fake)[0][1]["dry_run"] is True
+    assert posts(fake)[0][1]["request_id"].endswith(":dry")
     real = posts(fake)[1][1]
     assert real["state"] == "merged" and "title" not in real and "provides" not in real
     assert any("external:t48=merged" in c for c in b.rows["s3"]["comments"])
@@ -233,6 +237,7 @@ def test_the_same_state_before_the_design_writes_nothing(fake, setup):
     fake.on("POST", EXT, (200, ext_answer(previous={"issue": "t48", "state": "open"})))
     rows = mu.sync_external_states(b, NAME, "s3", conn=conn, caller="c")
     assert rows[0]["result"] == "unchanged" and len(posts(fake)) == 1 and writes(b) == []
+    assert posts(fake)[0][1]["dry_run"] is True
 
 
 def test_one_gds6_does_not_hold_is_reported_and_not_attached(fake, setup):
@@ -242,6 +247,7 @@ def test_one_gds6_does_not_hold_is_reported_and_not_attached(fake, setup):
     fake.on("POST", EXT, (200, ext_answer("merged")))
     rows = mu.sync_external_states(b, NAME, "s3", conn=conn, caller="c")
     assert rows[0]["result"] == "not_recorded" and len(posts(fake)) == 1
+    assert posts(fake)[0][1]["dry_run"] is True
 
 
 def test_framed_prerequisites_are_left_to_the_gate(fake, setup):
@@ -306,3 +312,45 @@ def test_the_design_sync_carries_the_callers_session(setup, monkeypatch):
                         lambda *a, **k: seen.update(k) or [])
     cli_milestone._design_external_sync(b, NAME, "s3", milestone.planner_of(b, "E"))
     assert seen["conn"]["session"] == "s9" and seen["caller"] == ps.caller_name("s9")
+
+
+# --------------------------------------------------------------------------- #
+# revert of an external prerequisite (review A)
+# --------------------------------------------------------------------------- #
+
+def _revert_answer(action="act-r", target="act-e"):
+    return {"ok": True, "action_id": action, "kind": "defer", "frame_id": "s3",
+            "revertible": False, "reverted_at": "2026-12-16T00:00:00Z",
+            "target_action_id": target}
+
+
+def test_an_external_prerequisite_reverts_in_gds6_first_and_takes_the_board_dep_off(fake, setup):
+    b, conn = setup
+    _direct(b)
+    fake.on("POST", EXT, (201, ext_answer()))
+    mu.record_prereqs(b, NAME, "s3", ["t48"], reason=REASON, conn=conn, caller="c")
+    assert b.rows["s3"]["blocked_by"] == ["t48"]
+    fake.on("POST", "/api/scheduler/actions/act-e/revert", (200, _revert_answer()))
+    out = mu.revert(b, NAME, "act-e", reason="더는 기다리지 않는다", conn=conn,
+                    approved_by="user", caller="c")
+    assert [p for p, _ in posts(fake)][-1] == "/api/scheduler/actions/act-e/revert"
+    assert out["scope"] == "s3" and out["answer"]["action_id"] == "act-r"
+    assert "t48" not in b.rows["s3"]["blocked_by"]
+    assert any(c.startswith(mu.REVERTED) for c in b.rows["s3"]["comments"])
+
+
+def test_a_refused_gds6_revert_leaves_the_board_dep_in_place(fake, setup):
+    from claude_launcher.planner_http import Refused
+
+    b, conn = setup
+    _direct(b)
+    fake.on("POST", EXT, (201, ext_answer()))
+    mu.record_prereqs(b, NAME, "s3", ["t48"], reason=REASON, conn=conn, caller="c")
+    fake.on("POST", "/api/scheduler/actions/act-e/revert", _refuse(409, "stale"))
+    before = list(writes(b))
+    with pytest.raises(Refused):
+        mu.revert(b, NAME, "act-e", reason="되돌린다", conn=conn, approved_by="user",
+                  caller="c")
+    assert b.rows["s3"]["blocked_by"] == ["t48"]
+    assert writes(b) == before
+    assert not any(c.startswith(mu.REVERTED) for c in b.rows["s3"]["comments"])

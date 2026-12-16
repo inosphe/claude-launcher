@@ -97,7 +97,7 @@ def kind_of(kind) -> str:
     every comparison, and the audit comment, reads the hyphen form."""
     return str(kind or "").strip().lower().replace("_", "-")
 #: The kinds gds6 can revert.
-REVERTIBLE = ("defer", "move-after")
+REVERTIBLE = ("defer", "move-after", "external-pred")
 
 EXIT = {"ok": 0, "refused": 1, "unreachable": 2, "ask": 3, "usage": 64}
 
@@ -615,8 +615,10 @@ def record_prereqs(board, name: str, scope: str, blockers: List[str], *, reason:
             out["external"].append({"issue": b, "state": state, "result": result,
                                     "action_id": ans.get("action_id")})
             effects.append(f"external:{b}={state}")
+            # dep+ too: revert takes the board's dependency back off when gds6
+            # reverts the external prerequisite (claunch-uxf8y review A).
             audit = audit_text(ans, reason=reason, caller=caller, approved_by=DEP_RECORD,
-                               effects=[f"external:{b}={state}"])
+                               effects=[f"dep+{b}", f"external:{b}={state}"])
             _apply([(f"comments add {scope} <external audit>",
                      lambda audit=audit: board.comment(scope, audit))], ans, audit)
         return effects
@@ -1179,7 +1181,9 @@ def _back(board, name: str, tgt: dict, scope: str, effects: List[str], why: str)
 def revert(board, name: str, action_id: str, *, reason: str, conn: dict,
            approved_by: str = "", caller: str = "", client=planner_scheduler,
            opener=None) -> dict:
-    """Revert a recorded defer or move-after and undo its board effects. The
+    """Revert a recorded defer, move-after or external-pred and undo its board
+    effects. gds6 is reverted first: when that is refused (or unreachable)
+    the board is left as it was and the error is raised as it is. The
     scheduler may revert its own discretionary action; one a person approved
     needs ``approved_by``. A scope that left the milestone opens again ready
     (no assignee restored) and its ``moved`` label comes off."""
