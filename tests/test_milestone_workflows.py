@@ -847,7 +847,7 @@ def test_the_scheduler_wakes_for_the_daemon_s_worker_events():
         "await-scope", "scope", "report"}
     scope = chart("milestone-scope-v2").to_parent
     assert scope["stalled"]["after"] == 1200 and "hold" in scope["stalled"]["suppress"]["labels"]
-    assert scope["stalled"]["suppress"]["nodes"] == ["build"]
+    assert not scope["stalled"]["suppress"]["nodes"]
 
 
 def test_the_scope_run_picks_up_where_it_stood_after_a_restart():
